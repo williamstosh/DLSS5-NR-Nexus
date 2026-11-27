@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <utility>
 #include "../temporal_vulkan_api.hpp"
+#include "vk_completion.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::vulkan::sdk {
 struct QueueBinding {
@@ -22,11 +23,29 @@ struct QueueBinding {
   std::shared_ptr<std::shared_mutex> private_calls;
 };
 
+struct WindowWork {
+  QueueReceipts receipts;
+  PhysicalBinaryWait present_wait;
+
+  explicit WindowWork(const Device& device)
+      : receipts{.device = device.device, .proc = device.device_proc},
+        present_wait{.device = device.device, .proc = device.device_proc} {}
+};
+
+inline thread_local WindowWork* active_window_work = nullptr;
+
+struct WindowWorkScope {
+  WindowWork* previous = nullptr;
+  explicit WindowWorkScope(WindowWork* owner) : previous(std::exchange(active_window_work, owner)) {}
+  ~WindowWorkScope() { active_window_work = previous; }
+};
+
 struct Registry {
   std::shared_mutex mutex;
   std::unordered_map<VkDevice, Device> devices;
   std::unordered_map<VkQueue, QueueBinding> queues;
   std::unordered_map<VkCommandBuffer, VkDevice> commands;
+  std::unordered_map<VkSwapchainKHR, std::shared_ptr<WindowWork>> windows;
 };
 inline Registry registry;
 inline thread_local VkSwapchainKHR* created_native = nullptr;
@@ -39,10 +58,21 @@ struct NativePresentHook {
   const void* extensions = nullptr;
   void (*completed)(void*, bool, VkResult) noexcept = nullptr;
   bool generated = false;
+  WindowWork* owner = nullptr;
 };
 inline thread_local NativePresentHook native_present;
 inline thread_local VkCommandBuffer generation_commands = VK_NULL_HANDLE;
 inline thread_local SdkDependency generation_dependency;
+
+inline void RegisterWindow(VkSwapchainKHR swapchain, const std::shared_ptr<WindowWork>& work) {
+  std::unique_lock lock(registry.mutex);
+  registry.windows[swapchain] = work;
+}
+
+inline void UnregisterWindow(VkSwapchainKHR swapchain) {
+  std::unique_lock lock(registry.mutex);
+  registry.windows.erase(swapchain);
+}
 
 inline void Register(const Device& input) {
   std::unique_lock lock(registry.mutex);
@@ -144,13 +174,36 @@ inline VkResult vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
   const auto present = reinterpret_cast<PFN_vkQueuePresentKHR>(sdk::Resolve(queue, "vkQueuePresentKHR"));
   if (present == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
   const auto armed = std::exchange(sdk::native_present, {});
-  if (armed.context == nullptr || info->swapchainCount != 1 || info->pSwapchains[0] != armed.swapchain) {
-    return sdk::WithPrivateQueue(queue, [&] { return present(queue, info); });
-  }
   auto native_info = *info;
-  native_info.pNext = armed.extensions;
-  const auto result = sdk::WithPrivateQueue(queue, [&] { return present(queue, &native_info); });
-  armed.completed(armed.context, armed.generated, result);
+  const bool matched = armed.context != nullptr && info->swapchainCount == 1 && info->pSwapchains[0] == armed.swapchain;
+  std::shared_ptr<sdk::WindowWork> owner;
+  if (info->swapchainCount == 1) {
+    std::shared_lock lock(sdk::registry.mutex);
+    if (const auto found = sdk::registry.windows.find(info->pSwapchains[0]); found != sdk::registry.windows.end()) {
+      owner = found->second;
+    }
+  }
+  if (matched) {
+    native_info.pNext = armed.extensions;
+  }
+  VkResult result = VK_SUCCESS;
+  if (owner != nullptr && native_info.waitSemaphoreCount != 0) {
+    const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(sdk::Resolve(queue, "vkQueueSubmit"));
+    if (submit == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+    // These are the SDK's physical rendering binaries. Its game-facing waits
+    // have already been consumed by the owner's own submitted work.
+    result = owner->present_wait.Consume(native_info, [&](const VkSubmitInfo* commands, VkFence fence) {
+      return sdk::WithPrivateQueue(queue, [&] { return submit(queue, 1, commands, fence); });
+    });
+    native_info.waitSemaphoreCount = 0;
+    native_info.pWaitSemaphores = nullptr;
+  }
+  if (result == VK_SUCCESS) {
+    result = sdk::WithPrivateQueue(queue, [&] { return present(queue, &native_info); });
+  }
+  if (matched) {
+    armed.completed(armed.context, armed.generated, result);
+  }
   return result;
 }
 
@@ -158,10 +211,29 @@ inline VkResult vkQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo*
   namespace sdk = renodx::addons::dlss5::temporal_backend::vulkan::sdk;
   const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(sdk::Resolve(queue, "vkQueueSubmit"));
   if (submit == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+  const auto native_submit = [&](const VkSubmitInfo* request) {
+    auto* window = sdk::active_window_work;
+    if (window == nullptr) {
+      window = sdk::native_present.owner;
+    }
+    if (window == nullptr) {
+      return sdk::WithPrivateQueue(queue, [&] { return submit(queue, count, request, fence); });
+    }
+    if (fence != VK_NULL_HANDLE) {
+      const auto accepted = sdk::WithPrivateQueue(queue, [&] { return submit(queue, count, request, fence); });
+      if (accepted != VK_SUCCESS) return accepted;
+      return window->receipts.Submit([&](VkFence completion) {
+        return sdk::WithPrivateQueue(queue, [&] { return submit(queue, 0, nullptr, completion); });
+      });
+    }
+    return window->receipts.Submit([&](VkFence completion) {
+      return sdk::WithPrivateQueue(queue, [&] { return submit(queue, count, request, completion); });
+    });
+  };
   if (count != 1 || info->commandBufferCount != 1
       || info->pCommandBuffers[0] != sdk::generation_commands
       || sdk::generation_dependency.semaphore == VK_NULL_HANDLE) {
-    return sdk::WithPrivateQueue(queue, [&] { return submit(queue, count, info, fence); });
+    return native_submit(info);
   }
   // FidelityFX 1.1.4 submits the callback's one command buffer with a
   // timeline descriptor and at most six internal waits. Append the GPU fence
@@ -191,13 +263,16 @@ inline VkResult vkQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo*
   request.pNext = &timeline;
   request.pWaitSemaphores = waits.data();
   request.pWaitDstStageMask = stages.data();
-  return sdk::WithPrivateQueue(queue, [&] { return submit(queue, count, &request, fence); });
+  return native_submit(&request);
 }
 
 inline VkResult vkQueueWaitIdle(VkQueue queue) {
   namespace sdk = renodx::addons::dlss5::temporal_backend::vulkan::sdk;
-  const auto wait = reinterpret_cast<PFN_vkQueueWaitIdle>(sdk::Resolve(queue, "vkQueueWaitIdle"));
-  return wait != nullptr ? sdk::WithPrivateQueue(queue, [&] { return wait(queue); }) : VK_ERROR_INITIALIZATION_FAILED;
+  // Fixed FFX calls this only after its own window's real timeline waits.
+  // The operation that follows those waits belongs to that window too.
+  if (auto* window = sdk::active_window_work; window != nullptr) return window->receipts.Wait();
+  static_cast<void>(queue);
+  return VK_ERROR_INITIALIZATION_FAILED;
 }
 
 inline VkResult vkCreateImage(VkDevice device, const VkImageCreateInfo* info,
@@ -232,6 +307,24 @@ inline VkResult vkCreateImage(VkDevice device, const VkImageCreateInfo* info,
     replacement.pQueueFamilyIndices = swapchain->pQueueFamilyIndices;
   }
   return create(device, &replacement, allocator, output);
+}
+
+inline VkResult vkDeviceWaitIdle(VkDevice device) {
+  namespace sdk = renodx::addons::dlss5::temporal_backend::vulkan::sdk;
+  if (auto* window = sdk::active_window_work; window != nullptr) return window->receipts.Wait();
+  static_cast<void>(device);
+  return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+inline void vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* allocator) {
+  namespace sdk = renodx::addons::dlss5::temporal_backend::vulkan::sdk;
+  if (auto* window = sdk::active_window_work; window != nullptr) {
+    // The vendor joins this owner's presenter before releasing its physical
+    // chain. Drain possessions added since its earlier timeline wait as well.
+    window->receipts.Wait();
+  }
+  const auto destroy = reinterpret_cast<PFN_vkDestroySwapchainKHR>(sdk::Resolve(device, "vkDestroySwapchainKHR"));
+  destroy(device, swapchain, allocator);
 }
 
 #define NEXUS_SDK_NATIVE(name) \
@@ -278,8 +371,6 @@ NEXUS_SDK_NATIVE(vkDestroyPipelineLayout)
 NEXUS_SDK_NATIVE(vkDestroyRenderPass)
 NEXUS_SDK_NATIVE(vkDestroySemaphore)
 NEXUS_SDK_NATIVE(vkDestroyShaderModule)
-NEXUS_SDK_NATIVE(vkDestroySwapchainKHR)
-NEXUS_SDK_NATIVE(vkDeviceWaitIdle)
 NEXUS_SDK_NATIVE(vkEndCommandBuffer)
 NEXUS_SDK_NATIVE(vkFreeDescriptorSets)
 NEXUS_SDK_NATIVE(vkFreeMemory)

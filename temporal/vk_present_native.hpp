@@ -52,6 +52,8 @@ inline uint32_t RecordNativePresentGuides(
   }
   if (owner == nullptr || owner->device.game_queue == VK_NULL_HANDLE
       || !((nr && owner->nr_capable) || (fg && owner->proxy != nullptr))) return 0;
+  std::shared_lock calls(owner->calls);
+  if (!owner->accepting) return 0;
   // The native write must cover the same actual output. The exact image
   // match above is the identity; these checks only describe valid geometry.
   const auto& extent = owner->extent;

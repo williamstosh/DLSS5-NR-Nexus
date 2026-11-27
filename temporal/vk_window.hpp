@@ -66,7 +66,10 @@ struct PresentWindow {
   VkFormat format = VK_FORMAT_UNDEFINED;
   VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
   VkImageUsageFlags usage = 0;
-  VkQueue source_queue = VK_NULL_HANDLE;
+  std::shared_mutex calls;
+  bool accepting = true;
+  vulkan_backend::QueueReceipts work;
+  vulkan_backend::PhysicalBinaryWait present_wait;
   std::vector<PresentSlot> images;
   std::shared_mutex native_guides_mutex;
   std::shared_ptr<temporal_backend::client::Module> module;
@@ -195,13 +198,6 @@ inline void RetirePresentWindows(VkDevice device, VkSwapchainKHR swapchain = VK_
         ++it;
         continue;
       }
-      {
-        std::unique_lock image_lock(replacement_images.mutex);
-        for (const auto& slot : window->images) {
-          replacement_images.images.erase(slot.image);
-        }
-        replacement_images.active.store(!replacement_images.images.empty(), std::memory_order_relaxed);
-      }
       retired.push_back(std::move(window));
       it = present_windows.windows.erase(it);
     }
@@ -212,12 +208,15 @@ inline void RetirePresentWindows(VkDevice device, VkSwapchainKHR swapchain = VK_
         }), std::memory_order_relaxed);
   }
   for (const auto& window : retired) {
-    if (window->source_queue != VK_NULL_HANDLE) {
-      const auto wait = reinterpret_cast<PFN_vkQueueWaitIdle>(window->device.device_proc(
-          window->device.device, "vkQueueWaitIdle"));
-      if (wait != nullptr) {
-        wait(window->source_queue);
+    std::unique_lock calls(window->calls);
+    window->accepting = false;
+    window->work.Wait();
+    {
+      std::unique_lock image_lock(replacement_images.mutex);
+      for (const auto& slot : window->images) {
+        replacement_images.images.erase(slot.image);
       }
+      replacement_images.active.store(!replacement_images.images.empty(), std::memory_order_relaxed);
     }
     if (window->proxy != nullptr || window->analyzed_sources != 0) {
       vulkan_backend::SdkPresentCounts frames{};
@@ -233,6 +232,10 @@ inline void RetirePresentWindows(VkDevice device, VkSwapchainKHR swapchain = VK_
           + " native_motion_nr=" + std::to_string(window->native_motion_read)
           + " native_depth_nr=" + std::to_string(window->native_depth_read)
           + " pre_effects_source=" + std::to_string(window->pre_effects_sources));
+    }
+    if (window->proxy != nullptr) {
+      window->sdk.destroy(window->proxy);
+      window->proxy = nullptr;
     }
   }
 }
@@ -395,6 +398,8 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
   try {
     window = std::make_shared<PresentWindow>();
     window->device = *device;
+    window->work.device = window->present_wait.device = device->device;
+    window->work.proc = window->present_wait.proc = device->device_proc;
     window->extent = info->imageExtent;
     window->format = info->imageFormat;
     window->color_space = info->imageColorSpace;
@@ -515,7 +520,6 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
   using namespace reshade::api;
   PreparedPresent prepared;
   auto& slot = window->images[request.pImageIndices[0]];
-  window->source_queue = native_queue;
   bool edited = false;
   const bool active = temporal_callbacks_active.load(std::memory_order_acquire);
   const bool fg = active && window->proxy != nullptr && independent_fg_enabled.load(std::memory_order_relaxed) != 0;
@@ -601,7 +605,6 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
                   .destroy = module.destroy}, native_queue, window->extent, window->format,
               temporal_backend::Shader{.data = __temporal_guides.data(), .size = __temporal_guides.size()}, module.assets.c_str(),
               std::move(window->prepared_interop), UnwrapPresentInteropDevice);
-          window->source_queue = native_queue;
         } catch (const std::exception& error) {
           window->estimator_unavailable = true;
           Log(reshade::log::level::warning, error.what());
@@ -658,11 +661,14 @@ struct PreEffectsPresent {
   uint32_t index = 0;
   uint64_t acquire = 0;
   bool prepared = false;
+  std::shared_lock<std::shared_mutex> calls;
   PreparedPresent frame;
 };
 
 struct HostPresentScope {
   VkQueue queue = VK_NULL_HANDLE;
+  PresentWindow* gate_owner = nullptr;
+  VkSemaphore gate = VK_NULL_HANDLE;
   std::vector<PreEffectsPresent> targets;
 };
 inline thread_local HostPresentScope* host_present_scope = nullptr;
@@ -680,11 +686,14 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
   if (!nr && !fg) return real(queue, original);
   HostPresentScope scoped{.queue = queue};
   VkSemaphore gate = VK_NULL_HANDLE;
+  PresentWindow* gate_owner = nullptr;
   for (uint32_t i = 0; i < original->swapchainCount; ++i) {
     auto window = PresentWindowFor(device->dispatch.device, original->pSwapchains[i]);
     const auto index = original->pImageIndices[i];
     if (window == nullptr || index >= window->images.size() || window->module == nullptr
         || !((nr && window->nr_capable) || (fg && window->proxy != nullptr))) continue;
+    std::shared_lock calls(window->calls);
+    if (!window->accepting) continue;
     auto& image = window->images[index];
     if (image.acquire_id == 0 || image.acquire_id == image.presented_acquire || image.delivered == VK_NULL_HANDLE) continue;
     if (gate == VK_NULL_HANDLE) {
@@ -695,8 +704,10 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
         if (semaphore == nullptr || semaphore(device->dispatch.device, &info, nullptr, &image.host_gate) != VK_SUCCESS) continue;
       }
       gate = image.host_gate;
+      gate_owner = window.get();
     }
-    scoped.targets.push_back({.owner = std::move(window), .index = index, .acquire = image.acquire_id});
+    scoped.targets.push_back({.owner = std::move(window), .index = index, .acquire = image.acquire_id,
+                              .calls = std::move(calls)});
   }
   if (scoped.targets.empty()) return real(queue, original);
   // ReShade copies present info before its add-on callbacks. Give it a
@@ -705,8 +716,12 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
   const VkSubmitInfo handoff{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = original->waitSemaphoreCount,
       .pWaitSemaphores = original->pWaitSemaphores, .pWaitDstStageMask = stages.data(),
       .signalSemaphoreCount = 1, .pSignalSemaphores = &gate};
-  const auto status = device->dispatch.submit(queue, 1, &handoff, VK_NULL_HANDLE);
+  const auto status = gate_owner->work.Submit([&](VkFence completion) {
+    return device->dispatch.submit(queue, 1, &handoff, completion);
+  });
   if (status != VK_SUCCESS) return status;
+  scoped.gate_owner = gate_owner;
+  scoped.gate = gate;
   auto effective = *original;
   effective.waitSemaphoreCount = 1;
   effective.pWaitSemaphores = &gate;
@@ -741,6 +756,12 @@ inline void OnPresentBeforeEffects(reshade::api::command_queue* queue, reshade::
 
 inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue,
     reshade::api::command_queue* host_queue, const VkPresentInfoKHR& original) {
+  std::shared_lock<std::shared_mutex> calls;
+  if (host_present_scope == nullptr || !std::ranges::any_of(host_present_scope->targets,
+          [window](const auto& item) { return item.owner.get() == window; })) {
+    calls = std::shared_lock(window->calls);
+  }
+  if (!window->accepting) return VK_ERROR_OUT_OF_DATE_KHR;
   auto request = original;
   auto& slot = window->images[request.pImageIndices[0]];
   const bool fg = temporal_callbacks_active.load(std::memory_order_acquire) && window->proxy != nullptr
@@ -799,10 +820,21 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   if (waits_consumed) {
     const VkSubmitInfo signal{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .signalSemaphoreCount = 1, .pSignalSemaphores = &slot.delivered};
-    const auto submitted = submit(native_queue, 1, &signal, VK_NULL_HANDLE);
+    const auto submitted = window->work.Submit([&](VkFence completion) {
+      return submit(native_queue, 1, &signal, completion);
+    });
     if (submitted != VK_SUCCESS) return submitted;
     request.waitSemaphoreCount = 1;
     request.pWaitSemaphores = &slot.delivered;
+  }
+  // Record the application's actual queue position while this output is still
+  // submitting and externally synchronized. Destruction never touches VkQueue.
+  if (!waits_consumed && (prepared.source.color != VK_NULL_HANDLE
+          || (host_present_scope != nullptr && host_present_scope->gate_owner == window))) {
+    const auto accepted = window->work.Submit([&](VkFence completion) {
+      return submit(native_queue, 0, nullptr, completion);
+    });
+    if (accepted != VK_SUCCESS) return accepted;
   }
   {
     std::unique_lock lock(window->native_guides_mutex);
@@ -821,6 +853,29 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
     return window->sdk.present(window->proxy, native_queue, &request, &config);
   }
   const auto present = reinterpret_cast<PFN_vkQueuePresentKHR>(window->device.device_proc(window->device.device, "vkQueuePresentKHR"));
+  const auto producer_waits = std::span(request.pWaitSemaphores, request.waitSemaphoreCount);
+  const auto owns = [&](VkSemaphore dependency) {
+    return dependency == slot.gate || dependency == slot.delivered || dependency == slot.host_gate
+        || (host_present_scope != nullptr && dependency == host_present_scope->gate);
+  };
+  if (!std::ranges::any_of(producer_waits, owns)) return present(native_queue, &request);
+  std::vector<VkSemaphore> plugin_waits, foreign_waits;
+  for (const auto dependency : producer_waits) {
+    if (owns(dependency)) {
+      plugin_waits.push_back(dependency);
+    } else {
+      foreign_waits.push_back(dependency);
+    }
+  }
+  auto owned_dependencies = request;
+  owned_dependencies.waitSemaphoreCount = static_cast<uint32_t>(plugin_waits.size());
+  owned_dependencies.pWaitSemaphores = plugin_waits.data();
+  const auto consumed = window->present_wait.Consume(owned_dependencies, [&](const VkSubmitInfo* consume, VkFence completion) {
+    return submit(native_queue, 1, consume, completion);
+  });
+  if (consumed != VK_SUCCESS) return consumed;
+  request.waitSemaphoreCount = static_cast<uint32_t>(foreign_waits.size());
+  request.pWaitSemaphores = foreign_waits.data();
   return present(native_queue, &request);
 }
 
@@ -882,12 +937,19 @@ inline const vulkan_backend::Services PRESENT_SERVICES{
     .destroy = [](void*, VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks*) noexcept {
       const auto window = PresentWindowFor(device, swapchain);
       if (window == nullptr) return false;
+      bool has_proxy;
+      {
+        std::shared_lock calls(window->calls);
+        has_proxy = window->proxy != nullptr;
+      }
       RetirePresentWindows(device, swapchain);
-      return window->proxy != nullptr;
+      return has_proxy;
     },
     .images = [](void*, VkDevice device, VkSwapchainKHR swapchain, uint32_t* count, VkImage* images, VkResult* result) noexcept {
       const auto window = PresentWindowFor(device, swapchain);
-      if (window == nullptr || window->proxy == nullptr) return false;
+      if (window == nullptr) return false;
+      std::shared_lock calls(window->calls);
+      if (!window->accepting || window->proxy == nullptr) return false;
       *result = window->sdk.images(window->proxy, count, images);
       return true;
     },
@@ -895,14 +957,18 @@ inline const vulkan_backend::Services PRESENT_SERVICES{
                   VkSemaphore semaphore, VkFence fence, uint32_t* index, VkResult* result) noexcept {
       const auto window = PresentWindowFor(device, swapchain);
       if (window == nullptr) return false;
-      *result = AcquireTemporalImage(window.get(), timeout, semaphore, fence, index, nullptr);
+      std::shared_lock calls(window->calls);
+      *result = (window->accepting ? AcquireTemporalImage(window.get(), timeout, semaphore, fence, index, nullptr)
+                                   : VK_ERROR_OUT_OF_DATE_KHR);
       return true;
     },
     .acquire2 = [](void*, VkDevice device, const VkAcquireNextImageInfoKHR* info, uint32_t* index, VkResult* result) noexcept {
       if (info == nullptr) return false;
       const auto window = PresentWindowFor(device, info->swapchain);
       if (window == nullptr) return false;
-      *result = AcquireTemporalImage(window.get(), info->timeout, info->semaphore, info->fence, index, info);
+      std::shared_lock calls(window->calls);
+      *result = (window->accepting ? AcquireTemporalImage(window.get(), info->timeout, info->semaphore, info->fence, index, info)
+                                   : VK_ERROR_OUT_OF_DATE_KHR);
       return true;
     },
     .present = [](void*, VkQueue queue, const VkPresentInfoKHR* info, VkResult* result) noexcept {
@@ -963,6 +1029,8 @@ inline const vulkan_backend::Services PRESENT_SERVICES{
             window = std::make_shared<PresentWindow>();
             window->device = {.instance = device->dispatch.instance, .physical = device->dispatch.physical,
                 .device = device->dispatch.device, .instance_proc = device->dispatch.instance_proc, .device_proc = NativeDeviceProc};
+            window->work.device = window->present_wait.device = device->dispatch.device;
+            window->work.proc = window->present_wait.proc = NativeDeviceProc;
             window->images.resize(count);
             std::unique_lock lock(present_windows.mutex);
             window->identity = {.device = device->dispatch.device, .native = chain, .generation = ++present_windows.next_generation};
@@ -1013,6 +1081,8 @@ inline const vulkan_backend::Services PRESENT_SERVICES{
       for (uint32_t i = 0; i < count; ++i) {
         const auto window = PresentWindowFor(device, swapchains[i]);
         if (window != nullptr) {
+          std::unique_lock calls(window->calls);
+          if (!window->accepting) continue;
           window->min_luminance = metadata[i].minLuminance;
           window->max_luminance = metadata[i].maxLuminance;
           if (window->proxy != nullptr) {

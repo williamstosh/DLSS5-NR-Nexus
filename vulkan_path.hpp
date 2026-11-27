@@ -42,6 +42,7 @@
 #include <vulkan/vk_layer.h>
 #include "../../utils/directx.hpp"
 #include "temporal/vk_device.hpp"
+#include "temporal/vk_completion.hpp"
 #include "temporal_vulkan_api.hpp"
 #include "temporal/vk_generator.hpp"
 #include "temporal/vk_present_extensions.hpp"

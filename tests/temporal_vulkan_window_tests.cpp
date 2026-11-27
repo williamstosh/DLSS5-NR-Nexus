@@ -4,6 +4,11 @@
 #include <windows.h>
 #include <d3d12sdklayers.h>
 #include <algorithm>
+#include <atomic>
+#include <thread>
+#if __has_include(<reshade.hpp>)
+#include <reshade.hpp>
+#endif
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -25,6 +30,26 @@ void Require(VkResult result, const char* step) {
     throw std::runtime_error(std::string(step) + ": " + std::to_string(result));
   }
 }
+
+#if __has_include(<reshade.hpp>)
+struct BatchRetirementProbe {
+  VkSwapchainKHR target = VK_NULL_HANDLE;
+  VkQueue queue = VK_NULL_HANDLE;
+  PFN_vkQueueSubmit submit = nullptr;
+  const VkSubmitInfo* request = nullptr;
+  VkFence done = VK_NULL_HANDLE;
+  VkResult queued = VK_NOT_READY;
+};
+static BatchRetirementProbe* retirement_probe = nullptr;
+
+// ReShade has reset its own effect runtime but has not yet forwarded the
+// native destroy. Only the unrelated second window's GPU work is gated here.
+static void DelayOtherWindowAtDestroy(reshade::api::swapchain* chain, bool resize) {
+  auto* probe = retirement_probe;
+  if (probe == nullptr || resize || reinterpret_cast<VkSwapchainKHR>(chain->get_native()) != probe->target) return;
+  probe->queued = probe->submit(probe->queue, 1, probe->request, probe->done);
+}
+#endif
 
 struct VulkanWindow {
   HMODULE loader = LoadLibraryW(L"vulkan-1.dll");
@@ -144,7 +169,7 @@ struct VulkanWindow {
     const VkDeviceQueueCreateInfo queue{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = native.queue_family,
         .queueCount = 1, .pQueuePriorities = &priority};
     const void* feature_chain = &timeline;
-    if (host) {
+    if (host && mode != L"host-batch-retire") {
       feature_chain = (id ? &id_features : nullptr);
     }
     const VkDeviceCreateInfo create{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = feature_chain,
@@ -298,7 +323,8 @@ int wmain(int argc, wchar_t** argv) {
           .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
           .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = caps.currentTransform,
           .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE};
-      if (mode == L"host-batch") {
+      if (mode == L"host-batch" || mode == L"host-batch-retire") {
+        const bool retire_one = mode == L"host-batch-retire";
         struct Chain {
           VkSurfaceKHR surface = VK_NULL_HANDLE;
           VkSwapchainKHR handle = VK_NULL_HANDLE;
@@ -391,6 +417,27 @@ int wmain(int argc, wchar_t** argv) {
         VkCommandBuffer command = VK_NULL_HANDLE;
         Require(window.Device<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(device, &allocate, &command), "batch app commands");
         const auto barrier = window.Device<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+        const auto render = [&](VkCommandBuffer commands, uint32_t i, uint32_t index, uint64_t n) {
+          auto& chain = chains[i];
+          VkImageMemoryBarrier image{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+              .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = chain.layouts[index],
+              .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+              .image = chain.images[index], .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1}};
+          barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              0, 0, nullptr, 0, nullptr, 1, &image);
+          const VkClearColorValue color{{0.1f + 0.2f * static_cast<float>(i),
+              0.2f + 0.01f * static_cast<float>(n), 0.7f - 0.3f * static_cast<float>(i), 1.f}};
+          window.Device<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image.image,
+              image.newLayout, &color, 1, &image.subresourceRange);
+          image.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+          image.dstAccessMask = 0;
+          image.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+          image.newLayout = chain.layouts[index] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+          barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+              0, 0, nullptr, 0, nullptr, 1, &image);
+        };
+        uint32_t first_open = 0;
         for (uint64_t n = 1; n <= frames; ++n) {
           MSG message;
           while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
@@ -398,7 +445,7 @@ int wmain(int argc, wchar_t** argv) {
             DispatchMessageW(&message);
           }
           uint32_t indices[2]{};
-          for (uint32_t i = 0; i < chains.size(); ++i) {
+          for (uint32_t i = first_open; i < chains.size(); ++i) {
             const auto& chain = chains[i];
             Require(reset_fence(device, 1, &chain.acquire), "reset acquire fence");
             Require(acquire(device, chain.handle, UINT64_MAX, VK_NULL_HANDLE, chain.acquire, &indices[i]), "cached batch acquire");
@@ -411,26 +458,8 @@ int wmain(int argc, wchar_t** argv) {
           Require(window.Device<PFN_vkResetCommandBuffer>("vkResetCommandBuffer")(command, 0), "reset batch app buffer");
           const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
           Require(window.Device<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(command, &begin), "begin batch app buffer");
-          for (uint32_t i = 0; i < chains.size(); ++i) {
-            auto& chain = chains[i];
-            const auto index = indices[i];
-            VkImageMemoryBarrier image{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = chain.layouts[index],
-                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = chain.images[index], .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1}};
-            barrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                0, 0, nullptr, 0, nullptr, 1, &image);
-            const VkClearColorValue color{{0.1f + 0.2f * static_cast<float>(i),
-                0.2f + 0.01f * static_cast<float>(n), 0.7f - 0.3f * static_cast<float>(i), 1.f}};
-            window.Device<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(command, image.image,
-                image.newLayout, &color, 1, &image.subresourceRange);
-            image.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            image.dstAccessMask = 0;
-            image.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            image.newLayout = chain.layouts[index] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-            barrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                0, 0, nullptr, 0, nullptr, 1, &image);
+          for (uint32_t i = first_open; i < chains.size(); ++i) {
+            render(command, i, indices[i], n);
           }
           Require(window.Device<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(command), "end batch application buffer");
           const auto* signal = &frame_signals[n - 1];
@@ -438,20 +467,105 @@ int wmain(int argc, wchar_t** argv) {
               .commandBufferCount = 1, .pCommandBuffers = &command, .signalSemaphoreCount = 1, .pSignalSemaphores = signal};
           Require(window.Device<PFN_vkQueueSubmit>("vkQueueSubmit")(native.game_queue, 1, &submit, rendered), "submit both sources once");
           const uint64_t ids[]{n, n + 1000};
-          const VkPresentIdKHR count_ids{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 2, .pPresentIds = ids};
+          const VkPresentIdKHR count_ids{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR,
+              .swapchainCount = 2 - first_open, .pPresentIds = ids + first_open};
           VkResult results[2]{VK_NOT_READY, VK_NOT_READY};
           const VkPresentInfoKHR info{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = (window.id ? &count_ids : nullptr),
-              .waitSemaphoreCount = 1, .pWaitSemaphores = signal, .swapchainCount = 2, .pSwapchains = swapchains,
-              .pImageIndices = indices, .pResults = results};
+              .waitSemaphoreCount = 1, .pWaitSemaphores = signal,
+              .swapchainCount = 2 - first_open, .pSwapchains = swapchains + first_open,
+              .pImageIndices = indices + first_open, .pResults = results + first_open};
           Require(present(native.game_queue, &info), "cached real batch present");
-          for (const auto result : results) {
-            Require(result, "individual batch member result routed");
+          for (uint32_t i = first_open; i < chains.size(); ++i) {
+            Require(results[i], "individual batch member result routed");
+          }
+          if (retire_one && n == 36) {
+#if __has_include(<reshade.hpp>)
+            if (!window.id) throw std::runtime_error("independent A and B native endpoint IDs unavailable");
+            const auto wait_present = window.Device<PFN_vkWaitForPresentKHR>("vkWaitForPresentKHR");
+            Require(wait_present(device, swapchains[0], ids[0], 2'000'000'000ull), "A already presented before retirement");
+            Require(wait_present(device, swapchains[1], ids[1], 2'000'000'000ull), "B previous source displayed");
+            Require(wait_fence(device, 1, &rendered, VK_TRUE, 2'000'000'000ull), "all unchanged preceding application work completed");
+
+            uint32_t other_index = 0;
+            Require(reset_fence(device, 1, &chains[1].acquire), "reset next B acquire");
+            Require(acquire(device, chains[1].handle, UINT64_MAX, VK_NULL_HANDLE, chains[1].acquire, &other_index), "acquire actual delayed B");
+            Require(wait_fence(device, 1, &chains[1].acquire, VK_TRUE, 2'000'000'000ull), "wait for actual B image");
+            VkCommandBuffer other_commands = VK_NULL_HANDLE;
+            Require(window.Device<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(device, &allocate, &other_commands), "allocate delayed B command");
+            Require(window.Device<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(other_commands, &begin), "begin delayed B draw");
+            render(other_commands, 1, other_index, n + 1);
+            Require(window.Device<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(other_commands), "record delayed B draw");
+
+            VkSemaphore delayed = VK_NULL_HANDLE;
+            VkFence delivered = VK_NULL_HANDLE;
+            const VkSemaphoreTypeCreateInfo type{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+            const VkSemaphoreCreateInfo gate_info{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type};
+            Require(create_semaphore(device, &gate_info, nullptr, &delayed), "owner B timeline");
+            Require(create_fence(device, &fence, nullptr, &delivered), "owner B completion");
+            const uint64_t release_value = 1, binary_value = 0;
+            const VkTimelineSemaphoreSubmitInfo payload{.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &release_value,
+                .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &binary_value};
+            const VkPipelineStageFlags wait_all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            const auto& b_signal = frame_signals[n];
+            const VkSubmitInfo delayed_work{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &payload,
+                .waitSemaphoreCount = 1, .pWaitSemaphores = &delayed, .pWaitDstStageMask = &wait_all,
+                .commandBufferCount = 1, .pCommandBuffers = &other_commands, .signalSemaphoreCount = 1, .pSignalSemaphores = &b_signal};
+            BatchRetirementProbe probe{.target = swapchains[0], .queue = native.game_queue,
+                .submit = window.Device<PFN_vkQueueSubmit>("vkQueueSubmit"), .request = &delayed_work, .done = delivered};
+            const auto reshade_module = GetModuleHandleW(L"ReShade64.dll");
+            if (!reshade::register_addon(GetModuleHandleW(nullptr), reshade_module)) throw std::runtime_error("attach fixture's public ReShade observer");
+            reshade::register_event<reshade::addon_event::destroy_swapchain>(DelayOtherWindowAtDestroy);
+            retirement_probe = &probe;
+            HANDLE permit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (permit == nullptr) throw std::runtime_error("fixture timeline host event");
+            std::atomic_bool early_release{false};
+            std::atomic<VkResult> signal_status{VK_NOT_READY};
+            const auto signal_cpu = window.Device<PFN_vkSignalSemaphore>("vkSignalSemaphore");
+            std::jthread release_b([&] {
+              early_release.store(WaitForSingleObject(permit, 750) != WAIT_OBJECT_0);
+              const VkSemaphoreSignalInfo signal_info{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+                  .semaphore = delayed, .value = release_value};
+              signal_status.store(signal_cpu(device, &signal_info));
+            });
+            window.Device<PFN_vkDestroySwapchainKHR>("vkDestroySwapchainKHR")(device, chains[0].handle, nullptr);
+            chains[0].handle = VK_NULL_HANDLE;
+            const auto b_before = window.Device<PFN_vkGetFenceStatus>("vkGetFenceStatus")(device, delivered);
+            SetEvent(permit);
+            release_b.join();
+            CloseHandle(permit);
+            retirement_probe = nullptr;
+            reshade::unregister_event<reshade::addon_event::destroy_swapchain>(DelayOtherWindowAtDestroy);
+            reshade::unregister_addon(GetModuleHandleW(nullptr), reshade_module);
+            Require(probe.queued, "B was actually queued after host runtime reset");
+            Require(signal_status.load(), "release only window B");
+            Require(wait_fence(device, 1, &delivered, VK_TRUE, 2'000'000'000ull), "B gated draw completed after A retired");
+            window.Device<PFN_vkDestroyFence>("vkDestroyFence")(device, delivered, nullptr);
+            window.Device<PFN_vkDestroySemaphore>("vkDestroySemaphore")(device, delayed, nullptr);
+
+            const uint64_t b_id = n + 1001;
+            const VkPresentIdKHR resumed_id{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &b_id};
+            const VkPresentInfoKHR resumed{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = &resumed_id,
+                .waitSemaphoreCount = 1, .pWaitSemaphores = &b_signal, .swapchainCount = 1,
+                .pSwapchains = swapchains + 1, .pImageIndices = &other_index};
+            Require(present(native.game_queue, &resumed), "present the actual delayed B after A destroy");
+            Require(wait_present(device, swapchains[1], b_id, 2'000'000'000ull), "driver observed continued B present ID");
+            std::printf("vulkan_scoped_retire A_id=%llu delayed_B_id=%llu B_at_A_exit=%d fallback_host_release=%d\n",
+                static_cast<unsigned long long>(ids[0]), static_cast<unsigned long long>(b_id), b_before, int(early_release.load()));
+            if (early_release.load() || b_before != VK_NOT_READY) throw std::runtime_error("A retirement waited for unrelated B GPU work");
+            first_open = 1;
+            ++n;
+#else
+            throw std::runtime_error("ReShade public header needed for the actual retirement fixture");
+#endif
           }
           Sleep(24);
         }
         if (window.id) {
           const auto wait = window.Device<PFN_vkWaitForPresentKHR>("vkWaitForPresentKHR");
-          Require(wait(device, swapchains[0], frames, 2'000'000'000ull), "first exact driver ID from shared batch");
+          if (!retire_one) {
+            Require(wait(device, swapchains[0], frames, 2'000'000'000ull), "first exact driver ID from shared batch");
+          }
           Require(wait(device, swapchains[1], frames + 1000, 2'000'000'000ull), "second exact driver ID from shared batch");
         }
         std::printf("host_batch_count=%llu native_windows=2 original_waits_per_batch=1 driver_ids=%d\n",

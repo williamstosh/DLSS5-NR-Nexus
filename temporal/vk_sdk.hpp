@@ -28,6 +28,7 @@ struct Swapchain {
   std::shared_mutex mutex;
   Device device;
   FrameInterpolationSwapChainVK sdk;
+  std::shared_ptr<WindowWork> work;
   VkSwapchainKHR native = VK_NULL_HANDLE;
   VkAllocationCallbacks allocator{};
   bool custom_allocator = false;
@@ -39,7 +40,7 @@ struct Swapchain {
   std::atomic<VkResult> unreported_result{VK_SUCCESS};
 
   Swapchain(const Device& device, const VkAllocationCallbacks* callbacks)
-      : device(device), custom_allocator(callbacks != nullptr) {
+      : device(device), work(std::make_shared<WindowWork>(device)), custom_allocator(callbacks != nullptr) {
     if (callbacks != nullptr) {
       allocator = *callbacks;
     }
@@ -47,7 +48,9 @@ struct Swapchain {
 
   ~Swapchain() {
     if (initialized) {
+      const WindowWorkScope scoped(work.get());
       sdk.destroySwapchain(device.device, custom_allocator ? &allocator : nullptr);
+      UnregisterWindow(native);
     }
   }
 
@@ -89,7 +92,7 @@ struct Swapchain {
     const auto* submit = completing.submission.get();
     native_present = {.context = self, .swapchain = self->native,
         .extensions = (submit == nullptr ? nullptr : info->isInterpolatedFrame ? submit->generated.first : submit->base.first),
-        .completed = Complete, .generated = info->isInterpolatedFrame};
+        .completed = Complete, .generated = info->isInterpolatedFrame, .owner = self->work.get()};
 
     if (info->currentUI.resource != nullptr) return ffxFrameInterpolationUiComposition(info, nullptr);
     // The input already contains any inseparable game HUD or subtitles. Copy
@@ -154,6 +157,7 @@ struct Swapchain {
   }
 
   VkResult Present(VkQueue queue, const VkPresentInfoKHR& original, const SdkConfiguration& config) {
+    const WindowWorkScope scoped(work.get());
     auto submission = std::make_shared<SubmittedPresent>(original, config);
     // Actual Present failure may prevent an SDK compositor callback. Retire
     // exceptional backlog against SDK completion instead of a frame-age guess.
@@ -238,9 +242,11 @@ inline const SdkApi API{
             .imageAcquireQueue = {input->acquire_queue, input->queue_family, nullptr},
             .compositionMode = VK_COMPOSITION_MODE_PRESENT_QUEUE_FFX, .pAllocator = allocator};
         owner->initialized = true;
+        const WindowWorkScope scoped(owner->work.get());
         const auto result = owner->sdk.init(&adjusted, &queues);
         if (result != VK_SUCCESS) return result;
         if (owner->native == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
+        RegisterWindow(owner->native, owner->work);
         *native = owner->native;
         *output = owner.release();
         return VK_SUCCESS;
@@ -255,6 +261,7 @@ inline const SdkApi API{
     },
     .acquire = [](void* context, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t* index) noexcept {
       auto* owner = static_cast<Swapchain*>(context);
+      const WindowWorkScope scoped(owner->work.get());
       return owner->sdk.acquireNextImage(owner->device.device, reinterpret_cast<VkSwapchainKHR>(&owner->sdk),
           timeout, semaphore, fence, index);
     },
@@ -270,7 +277,11 @@ inline const SdkApi API{
       auto* owner = static_cast<Swapchain*>(context);
       owner->sdk.setHdrMetadata(owner->device.device, metadata);
     },
-    .wait = [](void* context) noexcept { return static_cast<Swapchain*>(context)->sdk.waitForPresents(); },
+    .wait = [](void* context) noexcept {
+      auto* owner = static_cast<Swapchain*>(context);
+      const WindowWorkScope scoped(owner->work.get());
+      return owner->sdk.waitForPresents();
+    },
     .counts = [](void* context, SdkPresentCounts* output) noexcept {
       const auto* owner = static_cast<Swapchain*>(context);
       *output = {.base = owner->base_count.load(std::memory_order_relaxed),
