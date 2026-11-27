@@ -12,6 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kTr[] = {
+    {"Independent frame generation", "Independent frame generation"},
+    {"Media: base frames only", "Video: yalnızca temel kareler"},
+    {"Generate an intermediate frame between application frames using estimated motion and depth. Works independently of Neural Rendering. Restart the game after enabling it for the first time.", "Generate an intermediate frame between application frames using estimated motion and depth. Works independently of Neural Rendering. Restart the game after enabling it for the first time."},
     {"x2 edit reuse (experimental)", "x2 düzenleme yeniden kullanımı (deneysel)"},
     {"Refresh NR once per two base frames and reproject its edit onto the next frame to reduce GPU work. Upscaling still runs every frame; x2 is separate from the FG multiplier. Turn off if motion, lighting or frame pacing looks worse.", "GPU işini azaltmak için NR'yi iki temel karede bir yeniler ve düzenlemeyi sonraki kareye yeniden yansıtır. Yükseltme her karede çalışmaya devam eder; x2, FG çarpanından bağımsızdır. Hareket, aydınlatma veya kare düzeni kötüleşirse kapatın."},
     {"D3D12 Render and Upscaled support x2 for one or more passes at the same hook point. Present x2 uses one pass with a single XeFG backbuffer or verified scRGB Game frames.", "D3D12'de Render ve Upscaled, aynı ekleme noktasında bir veya daha fazla geçişle x2'yi destekler. Present'te x2, tek bir XeFG Backbuffer ile veya “Oyun kareleri” modundaki doğrulanmış scRGB kareleriyle tek geçiş kullanır."},
@@ -310,8 +313,8 @@ inline constexpr Translation kTr[] = {
      "NR'li kareler aras\xc4\xb1nda NR'siz %llu sunum | %llu yuva beklemesi, %llu zaman a\xc5\x9f\xc4\xb1m\xc4\xb1 | %llu ge\xc3\xa7mi\xc5\x9f yeniden ba\xc5\x9flatma | %llu kare \xc3\xbcretimi a\xc3\xa7ma/kapama ge\xc3\xa7i\xc5\x9fi"},
     {"No frame generation (%.1f presents per game frame)",
      "Kare \xc3\xbcretimi yok (oyun karesi ba\xc5\x9f\xc4\xb1na %.1f sunum)"},
-    {"NR on %llu presents: %llu with the game's depth and motion, %llu neutral",
-     "NR %llu sunumda: %llu oyunun derinlik ve hareketiyle, %llu n\xc3\xb6tr"},
+    {"NR on %llu presents: %llu with the game's depth and motion, %llu neutral, %llu estimated",
+     "NR %llu sunumda: %llu oyunun derinlik ve hareketiyle, %llu n\xc3\xb6tr, %llu tahmini"},
     {"Without NR: %llu busy, %llu repeated game frames, %llu without depth and motion",
      "NR olmadan: %llu me\xc5\x9fgul, %llu tekrarlanan oyun karesi, %llu derinlik ve hareket olmadan"},
     {"%llu presents took an older capture: the newest was still being written on another queue",
@@ -1632,8 +1635,7 @@ inline constexpr Translation kTr[] = {
      "Karakter maskesi ve bağımsız ten, gönderilen yapıyı 1,00 ile sınırlar. Kaydedilen değer korunur."},
     {"Selects a resource policy for Present NR, not proof that depth and motion were captured. Other frame, resource and compatibility checks still apply.",
      "Present NR kaynak politikasını seçer; derinlik ve hareketin alındığını doğrulamaz. Diğer kontroller sürer."},
-    {"Prefer matching game depth and motion; use neutral data when unavailable. Recommended for most games, including scenes without usable DLSS resources. Other checks may still skip NR.",
-     "Eşleşen oyun derinlik/hareketini tercih eder; yoksa nötr veri kullanır. Kullanılabilir DLSS kaynağı olmayan sahneler dahil çoğu oyun için önerilir. Diğer kontroller NR işlemini atlayabilir."},
+    {"Use matching game depth and motion when available. Estimate missing inputs from consecutive frames; use neutral inputs while estimates are unavailable.", "Eşleşen oyun derinliği ve hareket verilerini kullanır. Eksik verileri ardışık karelerden tahmin eder. Tahmin yokken nötr verileri kullanır."},
     {"Run Present NR only with matching depth and motion; otherwise skip this frame. Avoids neutral guides. This does not directly detect whether DLSS is enabled.",
      "Yalnız eşleşen derinlik ve hareket ile Present NR çalıştırır; yoksa kareyi atlar. Nötr veriyi önler; DLSS açılmasını doğrudan algılamaz."},
     {"Always use neutral depth and motion, ignoring captured game guides. Useful for unreliable or incompatible resources, including games with DLSS. Motion stability may be affected.",
@@ -1724,8 +1726,8 @@ inline constexpr Translation kTr[] = {
     {"Return to your saved NR settings for editing.",
      "Düzenlemek için kaydedilen NR ayarlarınıza döner."},
 
-    {"These are legacy Present guide counters. Native FG/XeFG Pre-FG guide use is not included; do not treat them as whole-chain resource availability.",
-     "Eski Present kılavuz sayaçlarıdır; yerel FG/XeFG Pre-FG kullanımını içermez ve tüm zincirin kaynak durumunu göstermez."},
+    {"Guide use on the ordinary Present path. Native FG and XeFG have their own inputs.",
+     "Normal Present yolunda kullanılan kılavuzlar. Yerel FG ve XeFG kendi girdilerini kullanır."},
     {"Interface theme",
      "Arayüz teması"},
     {"Restore default theme",

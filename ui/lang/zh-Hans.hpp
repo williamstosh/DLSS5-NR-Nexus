@@ -12,6 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kZhHans[] = {
+    {"Independent frame generation", "独立帧生成"},
+    {"Media: base frames only", "视频：仅基础帧"},
+    {"Generate an intermediate frame between application frames using estimated motion and depth. Works independently of Neural Rendering. Restart the game after enabling it for the first time.", "使用估算的运动与深度，在应用帧之间生成中间帧；可独立于 NR 工作。首次开启后请重启游戏。"},
     {"x2 edit reuse (experimental)", "隔帧编辑复用 x2（实验）"},
     {"Refresh NR once per two base frames and reproject its edit onto the next frame to reduce GPU work. Upscaling still runs every frame; x2 is separate from the FG multiplier. Turn off if motion, lighting or frame pacing looks worse.", "每两个基础帧刷新一次 NR，并将编辑重投影到下一帧，以降低 GPU 工作量。超分辨率仍逐帧运行；x2 与 FG 倍率分开。若运动、光照或帧节奏变差，请关闭。"},
     {"D3D12 Render and Upscaled support x2 for one or more passes at the same hook point. Present x2 uses one pass with a single XeFG backbuffer or verified scRGB Game frames.", "D3D12 的 Render 和 Upscaled 支持在同一插入点对一个或多个 Pass 使用 x2。Present 的 x2 只使用一个 Pass，输入为单个 XeFG Backbuffer 或「游戏帧」模式下经验证的 scRGB 帧。"},
@@ -303,8 +306,8 @@ inline constexpr Translation kZhHans[] = {
      "NR \xe5\xb8\xa7\xe4\xb9\x8b\xe9\x97\xb4\xe6\x97\xa0 NR \xe7\x9a\x84\xe5\x91\x88\xe7\x8e\xb0 %llu \xe6\xac\xa1 | \xe6\xa7\xbd\xe4\xbd\x8d\xe7\xad\x89\xe5\xbe\x85 %llu \xe6\xac\xa1\xef\xbc\x8c\xe8\xb6\x85\xe6\x97\xb6 %llu \xe6\xac\xa1 | \xe5\x8e\x86\xe5\x8f\xb2\xe9\x87\x8d\xe7\xbd\xae %llu \xe6\xac\xa1 | \xe5\xb8\xa7\xe7\x94\x9f\xe6\x88\x90\xe5\xbc\x80/\xe5\x85\xb3\xe5\x88\x87\xe6\x8d\xa2 %llu \xe6\xac\xa1"},
     {"No frame generation (%.1f presents per game frame)",
      "\xe6\x97\xa0\xe5\xb8\xa7\xe7\x94\x9f\xe6\x88\x90\xef\xbc\x88\xe6\xaf\x8f\xe4\xb8\xaa\xe6\xb8\xb8\xe6\x88\x8f\xe5\xb8\xa7\xe5\x91\x88\xe7\x8e\xb0 %.1f \xe6\xac\xa1\xef\xbc\x89"},
-    {"NR on %llu presents: %llu with the game's depth and motion, %llu neutral",
-     "NR \xe4\xbd\x9c\xe7\x94\xa8\xe4\xba\x8e %llu \xe6\xac\xa1\xe5\x91\x88\xe7\x8e\xb0\xef\xbc\x9a%llu \xe6\xac\xa1\xe4\xbd\xbf\xe7\x94\xa8\xe6\xb8\xb8\xe6\x88\x8f\xe7\x9a\x84\xe6\xb7\xb1\xe5\xba\xa6\xe4\xb8\x8e\xe8\xbf\x90\xe5\x8a\xa8\xef\xbc\x8c%llu \xe6\xac\xa1\xe4\xbd\xbf\xe7\x94\xa8\xe4\xb8\xad\xe6\x80\xa7\xe6\x95\xb0\xe6\x8d\xae"},
+    {"NR on %llu presents: %llu with the game's depth and motion, %llu neutral, %llu estimated",
+     "NR \xe4\xbd\x9c\xe7\x94\xa8\xe4\xba\x8e %llu \xe6\xac\xa1\xe5\x91\x88\xe7\x8e\xb0\xef\xbc\x9a%llu \xe6\xac\xa1\xe4\xbd\xbf\xe7\x94\xa8\xe6\xb8\xb8\xe6\x88\x8f\xe7\x9a\x84\xe6\xb7\xb1\xe5\xba\xa6\xe4\xb8\x8e\xe8\xbf\x90\xe5\x8a\xa8\xef\xbc\x8c%llu \xe6\xac\xa1\xe4\xbd\xbf\xe7\x94\xa8\xe4\xb8\xad\xe6\x80\xa7\xe6\x95\xb0\xe6\x8d\xae，%llu 次使用估算数据"},
     {"Without NR: %llu busy, %llu repeated game frames, %llu without depth and motion",
      "\xe6\x9c\xaa\xe8\xbf\x90\xe8\xa1\x8c NR\xef\xbc\x9a\xe5\xbf\x99\xe7\xa2\x8c %llu \xe6\xac\xa1\xef\xbc\x8c\xe9\x87\x8d\xe5\xa4\x8d\xe6\xb8\xb8\xe6\x88\x8f\xe5\xb8\xa7 %llu \xe6\xac\xa1\xef\xbc\x8c\xe7\xbc\xba\xe5\xb0\x91\xe6\xb7\xb1\xe5\xba\xa6\xe4\xb8\x8e\xe8\xbf\x90\xe5\x8a\xa8 %llu \xe6\xac\xa1"},
     {"%llu presents took an older capture: the newest was still being written on another queue",
@@ -1637,8 +1640,7 @@ inline constexpr Translation kZhHans[] = {
      "角色遮罩和独立肤色将结构发送值限制为 1.00；已保存的值保持不变。"},
     {"Selects a resource policy for Present NR, not proof that depth and motion were captured. Other frame, resource and compatibility checks still apply.",
      "选择呈现 NR 的资源使用策略，不表示深度和运动已成功获取；仍需满足其他帧、资源及兼容性条件。"},
-    {"Prefer matching game depth and motion; use neutral data when unavailable. Recommended for most games, including scenes without usable DLSS resources. Other checks may still skip NR.",
-     "优先使用匹配当前画面的游戏深度和运动；不可用时使用中性数据。推荐多数游戏使用，也适用于缺少可用 DLSS 资源的场景；其他条件仍可能导致跳过 NR。"},
+    {"Use matching game depth and motion when available. Estimate missing inputs from consecutive frames; use neutral inputs while estimates are unavailable.", "有匹配的游戏深度或运动数据时优先使用；缺失项从连续画面估算。暂时无法估算时使用中性输入。"},
     {"Run Present NR only with matching depth and motion; otherwise skip this frame. Avoids neutral guides. This does not directly detect whether DLSS is enabled.",
      "仅在有匹配深度和运动时执行 呈现 NR，否则跳过本帧，避免中性引导数据。它不直接检测是否开启了 DLSS。"},
     {"Always use neutral depth and motion, ignoring captured game guides. Useful for unreliable or incompatible resources, including games with DLSS. Motion stability may be affected.",
@@ -1729,8 +1731,8 @@ inline constexpr Translation kZhHans[] = {
     {"Return to your saved NR settings for editing.",
      "返回已保存的个人 NR 设置并进行编辑。"},
 
-    {"These are legacy Present guide counters. Native FG/XeFG Pre-FG guide use is not included; do not treat them as whole-chain resource availability.",
-     "这些是旧 呈现 路径的引导数据计数，不包含原生 FG／XeFG 的 Pre-FG 引导数据使用情况；不能代表整条处理链的资源可用性。"},
+    {"Guide use on the ordinary Present path. Native FG and XeFG have their own inputs.",
+     "普通呈现路径上的数据来源。原生 FG 和 XeFG 另用各自的输入。"},
     {"Interface theme",
      "界面主题"},
     {"Restore default theme",

@@ -12,6 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kDe[] = {
+    {"Independent frame generation", "Independent frame generation"},
+    {"Media: base frames only", "Medien: nur Basisframes"},
+    {"Generate an intermediate frame between application frames using estimated motion and depth. Works independently of Neural Rendering. Restart the game after enabling it for the first time.", "Generate an intermediate frame between application frames using estimated motion and depth. Works independently of Neural Rendering. Restart the game after enabling it for the first time."},
     {"x2 edit reuse (experimental)", "x2-Edit-Wiederverwendung (experimentell)"},
     {"Refresh NR once per two base frames and reproject its edit onto the next frame to reduce GPU work. Upscaling still runs every frame; x2 is separate from the FG multiplier. Turn off if motion, lighting or frame pacing looks worse.", "Aktualisiert NR einmal pro zwei Basisframes und projiziert die Änderung auf den nächsten Frame, um GPU-Arbeit zu sparen. Die Hochskalierung läuft weiterhin in jedem Frame; x2 ist unabhängig vom FG-Multiplikator. Bei schlechterer Bewegung, Beleuchtung oder Frame-Ausgabe ausschalten."},
     {"D3D12 Render and Upscaled support x2 for one or more passes at the same hook point. Present x2 uses one pass with a single XeFG backbuffer or verified scRGB Game frames.", "Unter D3D12 unterstützen Render und Upscaled x2 mit einem oder mehreren Durchläufen am selben Einfügepunkt. Present nutzt für x2 genau einen Durchlauf mit einem einzelnen XeFG-Backbuffer oder verifizierten scRGB-Frames im Modus „Spielbilder“."},
@@ -310,8 +313,8 @@ inline constexpr Translation kDe[] = {
      "%llu Ausgaben ohne NR zwischen NR-Bildern | %llu Slot-Wartezeiten, %llu abgelaufen | %llu Verlaufs-Neustarts | %llu Wechsel der Frame Generation an/aus"},
     {"No frame generation (%.1f presents per game frame)",
      "Keine Frame Generation (%.1f Ausgaben pro Spielbild)"},
-    {"NR on %llu presents: %llu with the game's depth and motion, %llu neutral",
-     "NR auf %llu Ausgaben: %llu mit Tiefe und Bewegung des Spiels, %llu neutral"},
+    {"NR on %llu presents: %llu with the game's depth and motion, %llu neutral, %llu estimated",
+     "NR auf %llu Ausgaben: %llu mit Tiefe und Bewegung des Spiels, %llu neutral, %llu geschätzt"},
     {"Without NR: %llu busy, %llu repeated game frames, %llu without depth and motion",
      "Ohne NR: %llu belegt, %llu wiederholte Spielbilder, %llu ohne Tiefe und Bewegung"},
     {"%llu presents took an older capture: the newest was still being written on another queue",
@@ -1632,8 +1635,7 @@ inline constexpr Translation kDe[] = {
      "Charaktermaske und unabhängige Haut begrenzen den gesendeten Strukturwert auf 1,00. Der gespeicherte Wert bleibt erhalten."},
     {"Selects a resource policy for Present NR, not proof that depth and motion were captured. Other frame, resource and compatibility checks still apply.",
      "Wählt die Ressourcenstrategie für Present NR. Dies bestätigt keine erfassten Tiefen-/Bewegungsdaten. Weitere Prüfungen gelten weiterhin."},
-    {"Prefer matching game depth and motion; use neutral data when unavailable. Recommended for most games, including scenes without usable DLSS resources. Other checks may still skip NR.",
-     "Passende Spiel-Tiefen- und Bewegungsdaten bevorzugen, sonst neutrale Daten. Für die meisten Spiele empfohlen, auch ohne nutzbare DLSS-Ressourcen. Andere Prüfungen können NR weiterhin überspringen."},
+    {"Use matching game depth and motion when available. Estimate missing inputs from consecutive frames; use neutral inputs while estimates are unavailable.", "Verwendet passende Tiefen- und Bewegungsdaten des Spiels. Fehlende Daten werden aus aufeinanderfolgenden Bildern geschätzt. Bis dahin gelten neutrale Eingaben."},
     {"Run Present NR only with matching depth and motion; otherwise skip this frame. Avoids neutral guides. This does not directly detect whether DLSS is enabled.",
      "Present NR nur mit passenden Tiefen- und Bewegungsdaten ausführen, sonst dieses Bild auslassen. Vermeidet neutrale Daten; erkennt nicht direkt, ob DLSS aktiviert ist."},
     {"Always use neutral depth and motion, ignoring captured game guides. Useful for unreliable or incompatible resources, including games with DLSS. Motion stability may be affected.",
@@ -1724,8 +1726,8 @@ inline constexpr Translation kDe[] = {
     {"Return to your saved NR settings for editing.",
      "Zu eigenen gespeicherten NR-Werten zum Bearbeiten zurückkehren."},
 
-    {"These are legacy Present guide counters. Native FG/XeFG Pre-FG guide use is not included; do not treat them as whole-chain resource availability.",
-     "Diese Zähler betreffen den alten Present-Pfad. Native FG/XeFG-Pre-FG-Daten sind nicht enthalten; sie belegen keine Ressourcenverfügbarkeit der ganzen Kette."},
+    {"Guide use on the ordinary Present path. Native FG and XeFG have their own inputs.",
+     "Eingaben für den regulären Present-Pfad. Natives FG und XeFG haben eigene Eingaben."},
     {"Interface theme",
      "Oberflächendesign"},
     {"Restore default theme",

@@ -12,6 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kRu[] = {
+    {"Independent frame generation", "Independent frame generation"},
+    {"Media: base frames only", "Видео: только базовые кадры"},
+    {"Generate an intermediate frame between application frames using estimated motion and depth. Works independently of Neural Rendering. Restart the game after enabling it for the first time.", "Generate an intermediate frame between application frames using estimated motion and depth. Works independently of Neural Rendering. Restart the game after enabling it for the first time."},
     {"x2 edit reuse (experimental)", "Повторное использование изменений x2 (экспериментально)"},
     {"Refresh NR once per two base frames and reproject its edit onto the next frame to reduce GPU work. Upscaling still runs every frame; x2 is separate from the FG multiplier. Turn off if motion, lighting or frame pacing looks worse.", "Обновляет NR один раз на два базовых кадра и перепроецирует изменения на следующий кадр, снижая нагрузку на GPU. Масштабирование по-прежнему выполняется для каждого кадра; x2 не связан с множителем FG. Отключите, если движение, освещение или равномерность кадров ухудшаются."},
     {"D3D12 Render and Upscaled support x2 for one or more passes at the same hook point. Present x2 uses one pass with a single XeFG backbuffer or verified scRGB Game frames.", "В D3D12 Render и Upscaled поддерживают x2 с одним или несколькими проходами в одной точке вставки. В Present режим x2 использует один проход с единственным Backbuffer XeFG или с подтверждёнными кадрами scRGB в режиме «Кадры игры»."},
@@ -310,8 +313,8 @@ inline constexpr Translation kRu[] = {
      "%llu \xd0\xb2\xd1\x8b\xd0\xb2\xd0\xbe\xd0\xb4\xd0\xbe\xd0\xb2 \xd0\xb1\xd0\xb5\xd0\xb7 NR \xd0\xbc\xd0\xb5\xd0\xb6\xd0\xb4\xd1\x83 \xd0\xba\xd0\xb0\xd0\xb4\xd1\x80\xd0\xb0\xd0\xbc\xd0\xb8 \xd1\x81 NR | %llu \xd0\xbe\xd0\xb6\xd0\xb8\xd0\xb4\xd0\xb0\xd0\xbd\xd0\xb8\xd0\xb9 \xd1\x81\xd0\xbb\xd0\xbe\xd1\x82\xd0\xb0, %llu \xd0\xbf\xd0\xbe \xd1\x82\xd0\xb0\xd0\xb9\xd0\xbc\xd0\xb0\xd1\x83\xd1\x82\xd1\x83 | %llu \xd0\xbf\xd0\xb5\xd1\x80\xd0\xb5\xd0\xb7\xd0\xb0\xd0\xbf\xd1\x83\xd1\x81\xd0\xba\xd0\xbe\xd0\xb2 \xd0\xb8\xd1\x81\xd1\x82\xd0\xbe\xd1\x80\xd0\xb8\xd0\xb8 | %llu \xd0\xbf\xd0\xb5\xd1\x80\xd0\xb5\xd0\xba\xd0\xbb\xd1\x8e\xd1\x87\xd0\xb5\xd0\xbd\xd0\xb8\xd0\xb9 \xd0\xb3\xd0\xb5\xd0\xbd\xd0\xb5\xd1\x80\xd0\xb0\xd1\x86\xd0\xb8\xd0\xb8 \xd0\xba\xd0\xb0\xd0\xb4\xd1\x80\xd0\xbe\xd0\xb2"},
     {"No frame generation (%.1f presents per game frame)",
      "\xd0\x93\xd0\xb5\xd0\xbd\xd0\xb5\xd1\x80\xd0\xb0\xd1\x86\xd0\xb8\xd0\xb8 \xd0\xba\xd0\xb0\xd0\xb4\xd1\x80\xd0\xbe\xd0\xb2 \xd0\xbd\xd0\xb5\xd1\x82 (%.1f \xd0\xb2\xd1\x8b\xd0\xb2\xd0\xbe\xd0\xb4\xd0\xbe\xd0\xb2 \xd0\xbd\xd0\xb0 \xd0\xba\xd0\xb0\xd0\xb4\xd1\x80 \xd0\xb8\xd0\xb3\xd1\x80\xd1\x8b)"},
-    {"NR on %llu presents: %llu with the game's depth and motion, %llu neutral",
-     "NR \xd0\xbd\xd0\xb0 %llu \xd0\xb2\xd1\x8b\xd0\xb2\xd0\xbe\xd0\xb4\xd0\xb0\xd1\x85: %llu \xd1\x81 \xd0\xb3\xd0\xbb\xd1\x83\xd0\xb1\xd0\xb8\xd0\xbd\xd0\xbe\xd0\xb9 \xd0\xb8 \xd0\xb4\xd0\xb2\xd0\xb8\xd0\xb6\xd0\xb5\xd0\xbd\xd0\xb8\xd0\xb5\xd0\xbc \xd0\xb8\xd0\xb3\xd1\x80\xd1\x8b, %llu \xd1\x81 \xd0\xbd\xd0\xb5\xd0\xb9\xd1\x82\xd1\x80\xd0\xb0\xd0\xbb\xd1\x8c\xd0\xbd\xd1\x8b\xd0\xbc\xd0\xb8"},
+    {"NR on %llu presents: %llu with the game's depth and motion, %llu neutral, %llu estimated",
+     "NR \xd0\xbd\xd0\xb0 %llu \xd0\xb2\xd1\x8b\xd0\xb2\xd0\xbe\xd0\xb4\xd0\xb0\xd1\x85: %llu \xd1\x81 \xd0\xb3\xd0\xbb\xd1\x83\xd0\xb1\xd0\xb8\xd0\xbd\xd0\xbe\xd0\xb9 \xd0\xb8 \xd0\xb4\xd0\xb2\xd0\xb8\xd0\xb6\xd0\xb5\xd0\xbd\xd0\xb8\xd0\xb5\xd0\xbc \xd0\xb8\xd0\xb3\xd1\x80\xd1\x8b, %llu \xd1\x81 \xd0\xbd\xd0\xb5\xd0\xb9\xd1\x82\xd1\x80\xd0\xb0\xd0\xbb\xd1\x8c\xd0\xbd\xd1\x8b\xd0\xbc\xd0\xb8, %llu оценённых"},
     {"Without NR: %llu busy, %llu repeated game frames, %llu without depth and motion",
      "\xd0\x91\xd0\xb5\xd0\xb7 NR: %llu \xd0\xb7\xd0\xb0\xd0\xbd\xd1\x8f\xd1\x82\xd0\xbe, %llu \xd0\xbf\xd0\xbe\xd0\xb2\xd1\x82\xd0\xbe\xd1\x80\xd0\xbe\xd0\xb2 \xd0\xba\xd0\xb0\xd0\xb4\xd1\x80\xd0\xbe\xd0\xb2 \xd0\xb8\xd0\xb3\xd1\x80\xd1\x8b, %llu \xd0\xb1\xd0\xb5\xd0\xb7 \xd0\xb3\xd0\xbb\xd1\x83\xd0\xb1\xd0\xb8\xd0\xbd\xd1\x8b \xd0\xb8 \xd0\xb4\xd0\xb2\xd0\xb8\xd0\xb6\xd0\xb5\xd0\xbd\xd0\xb8\xd1\x8f"},
     {"%llu presents took an older capture: the newest was still being written on another queue",
@@ -1632,8 +1635,7 @@ inline constexpr Translation kRu[] = {
      "Маска персонажей и независимая кожа ограничивают передаваемую структуру значением 1,00. Сохранённое значение не меняется."},
     {"Selects a resource policy for Present NR, not proof that depth and motion were captured. Other frame, resource and compatibility checks still apply.",
      "Выбирает политику ресурсов Present NR, не подтверждая их захват. Остальные проверки сохраняются."},
-    {"Prefer matching game depth and motion; use neutral data when unavailable. Recommended for most games, including scenes without usable DLSS resources. Other checks may still skip NR.",
-     "Предпочитает подходящие глубину и движение игры, иначе использует нейтральные данные. Рекомендуется большинству игр, в том числе без доступных ресурсов DLSS. Другие проверки могут пропустить NR."},
+    {"Use matching game depth and motion when available. Estimate missing inputs from consecutive frames; use neutral inputs while estimates are unavailable.", "Использует соответствующие данные глубины и движения игры. Оценивает недостающие данные по соседним кадрам; пока оценка недоступна, используются нейтральные данные."},
     {"Run Present NR only with matching depth and motion; otherwise skip this frame. Avoids neutral guides. This does not directly detect whether DLSS is enabled.",
      "Выполняет Present NR только с подходящими глубиной и движением, иначе пропускает кадр. Исключает нейтральные данные; не определяет напрямую включение DLSS."},
     {"Always use neutral depth and motion, ignoring captured game guides. Useful for unreliable or incompatible resources, including games with DLSS. Motion stability may be affected.",
@@ -1724,8 +1726,8 @@ inline constexpr Translation kRu[] = {
     {"Return to your saved NR settings for editing.",
      "Возвращает сохранённые настройки NR для редактирования."},
 
-    {"These are legacy Present guide counters. Native FG/XeFG Pre-FG guide use is not included; do not treat them as whole-chain resource availability.",
-     "Счётчики старого пути Present без направляющих Pre-FG нативного FG/XeFG. Они не показывают доступность ресурсов всей цепочки."},
+    {"Guide use on the ordinary Present path. Native FG and XeFG have their own inputs.",
+     "Направляющие обычного пути Present. У нативного FG и XeFG собственные входы."},
     {"Interface theme",
      "Тема интерфейса"},
     {"Restore default theme",

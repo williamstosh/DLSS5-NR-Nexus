@@ -95,7 +95,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
   if (!RegisterAddon(module, reshade_module)) return false;
   nr::RegisterReShadeCallbacks();
   // Device teardown can remove these hooks before the next Vulkan device is created.
-  nr::internal::vk::InstallContextHooks();
+  nr::internal::vk::InstallContextHooks(reshade_module);
 #if defined(NR_NEXUS_IME_DIAGNOSTICS)
   reshade::register_overlay(NR_NEXUS_NAME " IME diagnostics", nr_ime_trace::Draw);
 #endif
@@ -104,8 +104,10 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
 
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshade_module) {
   if (!addon_registered) return;
+  nr::internal::OnTemporalHostUnload();
   nr::update::OnHostUnload();
   nr::internal::vk::UnregisterDeviceEvents();
+  nr::internal::vk::UninstallContextHooks();
   // Removing the entry makes the next device load acquire its own DLL reference.
   reshade::unregister_addon(module, reshade_module);
   addon_registered = false;

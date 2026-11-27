@@ -12,6 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kSl[] = {
+    {"Independent frame generation", "Independent frame generation"},
+    {"Media: base frames only", "Video: samo osnovne sličice"},
+    {"Generate an intermediate frame between application frames using estimated motion and depth. Works independently of Neural Rendering. Restart the game after enabling it for the first time.", "Generate an intermediate frame between application frames using estimated motion and depth. Works independently of Neural Rendering. Restart the game after enabling it for the first time."},
     {"x2 edit reuse (experimental)", "Ponovna uporaba sprememb x2 (poskusno)"},
     {"Refresh NR once per two base frames and reproject its edit onto the next frame to reduce GPU work. Upscaling still runs every frame; x2 is separate from the FG multiplier. Turn off if motion, lighting or frame pacing looks worse.", "Osveži NR enkrat na dva osnovna okvirja in njegovo spremembo ponovno projicira na naslednji okvir, da zmanjša delo GPU. Povečevanje ločljivosti še vedno poteka za vsak okvir; x2 je neodvisen od množilnika FG. Izklopite, če se gibanje, osvetlitev ali enakomernost okvirjev poslabša."},
     {"D3D12 Render and Upscaled support x2 for one or more passes at the same hook point. Present x2 uses one pass with a single XeFG backbuffer or verified scRGB Game frames.", "V D3D12 Render in Upscaled podpirata x2 z enim ali več prehodi na isti točki vstavljanja. Pri Present x2 uporablja en sam prehod z enim Backbufferjem XeFG ali s potrjenimi sličicami scRGB v načinu »Sličice igre«."},
@@ -310,8 +313,8 @@ inline constexpr Translation kSl[] = {
      "%llu prikazov brez NR med sli\xc4\x8dicami z NR | %llu \xc4\x8d" "akanj na mesto, %llu poteklih | %llu ponovnih zagonov zgodovine | %llu preklopov generiranja sli\xc4\x8dic"},
     {"No frame generation (%.1f presents per game frame)",
      "Brez generiranja sli\xc4\x8dic (%.1f prikazov na sli\xc4\x8dico igre)"},
-    {"NR on %llu presents: %llu with the game's depth and motion, %llu neutral",
-     "NR na %llu prikazih: %llu z globino in gibanjem igre, %llu nevtralnih"},
+    {"NR on %llu presents: %llu with the game's depth and motion, %llu neutral, %llu estimated",
+     "NR na %llu prikazih: %llu z globino in gibanjem igre, %llu nevtralnih, %llu ocenjenih"},
     {"Without NR: %llu busy, %llu repeated game frames, %llu without depth and motion",
      "Brez NR: %llu zasedenih, %llu ponovljenih sli\xc4\x8dic igre, %llu brez globine in gibanja"},
     {"%llu presents took an older capture: the newest was still being written on another queue",
@@ -1632,8 +1635,7 @@ inline constexpr Translation kSl[] = {
      "Maska likov in neodvisna koža omejita poslano strukturo na 1,00. Shranjena vrednost ostane."},
     {"Selects a resource policy for Present NR, not proof that depth and motion were captured. Other frame, resource and compatibility checks still apply.",
      "Izbere politiko virov za Present NR, ne potrjuje zajema globine in gibanja. Druge preverbe ostajajo."},
-    {"Prefer matching game depth and motion; use neutral data when unavailable. Recommended for most games, including scenes without usable DLSS resources. Other checks may still skip NR.",
-     "Prednost imajo ujemajoči podatki igre o globini in gibanju; sicer nevtralni. Priporočeno za večino iger, tudi brez uporabnih virov DLSS. Druge preverbe lahko NR preskočijo."},
+    {"Use matching game depth and motion when available. Estimate missing inputs from consecutive frames; use neutral inputs while estimates are unavailable.", "Uporabi ustrezne podatke igre o globini in gibanju. Manjkajoče podatke oceni iz zaporednih sličic. Dokler ocena ni na voljo, uporabi nevtralne podatke."},
     {"Run Present NR only with matching depth and motion; otherwise skip this frame. Avoids neutral guides. This does not directly detect whether DLSS is enabled.",
      "Present NR izvede le z ujemajočimi podatki o globini in gibanju; sicer sličico preskoči. Izogne se nevtralnim podatkom; ne zazna neposredno vklopa DLSS."},
     {"Always use neutral depth and motion, ignoring captured game guides. Useful for unreliable or incompatible resources, including games with DLSS. Motion stability may be affected.",
@@ -1724,8 +1726,8 @@ inline constexpr Translation kSl[] = {
     {"Return to your saved NR settings for editing.",
      "Vrne shranjene nastavitve NR za urejanje."},
 
-    {"These are legacy Present guide counters. Native FG/XeFG Pre-FG guide use is not included; do not treat them as whole-chain resource availability.",
-     "Števci stare poti Present ne vključujejo vodil Pre-FG izvornega FG/XeFG in ne dokazujejo virov celotne verige."},
+    {"Guide use on the ordinary Present path. Native FG and XeFG have their own inputs.",
+     "Vodila običajne poti Present. Izvorni FG in XeFG uporabljata svoja vhoda."},
     {"Interface theme",
      "Tema vmesnika"},
     {"Restore default theme",

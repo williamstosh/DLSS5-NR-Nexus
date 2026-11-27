@@ -178,10 +178,16 @@ git clone --branch dev https://github.com/williamstosh/RenoDX-DLSSNR-Nexus.git
 cd RenoDX-DLSSNR-Nexus
 pwsh ./tools/setup-build-tools.ps1
 pwsh ./tools/setup-host.ps1
+pwsh ./tools/setup-vulkan-headers.ps1
+pwsh ./tools/setup-temporal.ps1
 pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 ```
 
-The output is **`build/Release/renodx-dlss5.addon64`**.
+On the development branch, use a D-drive checkout for the fixed temporal dependency preparation.
+[host/temporal-lock.json](host/temporal-lock.json) pins the frame-generation, estimation and depth assets.
+The output is **`build/Release/renodx-dlss5.addon64`** with its companion DLL and assets in the same build folder.
+For an unpublished build, package the candidate with `./tools/package.ps1` and keep its companion files in the
+same layout when testing it. The package includes its depth model and FG provider.
 
 Run software regressions with `pwsh ./tools/run-tests.ps1 -Suite all -SoftwareOnly`.
 Vulkan tests prepare pinned, SHA-256-checked public headers under `.local/`.
@@ -422,10 +428,14 @@ git clone --branch dev https://github.com/williamstosh/RenoDX-DLSSNR-Nexus.git
 cd RenoDX-DLSSNR-Nexus
 pwsh ./tools/setup-build-tools.ps1
 pwsh ./tools/setup-host.ps1
+pwsh ./tools/setup-vulkan-headers.ps1
+pwsh ./tools/setup-temporal.ps1
 pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 ```
 
-产物为 **`build/Release/renodx-dlss5.addon64`**。
+开发分支在 D 盘目录准备时域依赖。[host/temporal-lock.json](host/temporal-lock.json) 固定帧生成、估算和深度模型版本。
+产物为 **`build/Release/renodx-dlss5.addon64`**，同目录包含所需的伴随 DLL 和资源。
+测试未发布构建时，用 `./tools/package.ps1` 打包候选并保持包内的伴随文件布局。包内已包含深度模型与 FG 组件。
 
 软件回归入口为 `pwsh ./tools/run-tests.ps1 -Suite all -SoftwareOnly`。
 Vulkan 测试会在 `.local/` 准备固定且校验 SHA-256 的公开头文件；`SoftwareOnly`

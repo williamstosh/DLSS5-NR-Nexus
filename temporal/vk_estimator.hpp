@@ -1,0 +1,410 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <array>
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include "../temporal_backend_api.hpp"
+#include "vk_native_guides.hpp"
+
+namespace renodx::addons::dlss5::temporal_backend::vulkan {
+
+struct EstimatorApi {
+  CreateDx12Fn create = nullptr;
+  RecordDx12Fn record = nullptr;
+  CommitDx12Fn commit = nullptr;
+  DestroyDx12Fn destroy = nullptr;
+};
+
+struct EstimateReceipt {
+  Guides guides;
+  OutputDx12 dx12;
+  uint64_t completion_value = 0;
+  bool source_submitted = false;
+  bool guides_submitted = false;
+  bool native_motion = false, native_depth = false;
+};
+
+struct EstimatorSlot {
+  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands;
+  VkCommandBuffer source_commands = VK_NULL_HANDLE, guide_commands = VK_NULL_HANDLE;
+  VkFence source_complete = VK_NULL_HANDLE, guides_complete = VK_NULL_HANDLE;
+  NativeGuideTransfer native_motion, native_depth;
+  uint64_t dx12_value = 0;
+  bool source_submitted = false, guides_submitted = false;
+};
+
+struct Estimator {
+  InteropDevice device;
+  EstimatorApi api;
+  void* context = nullptr;
+  VkExtent2D extent{};
+  VkFormat source_format = VK_FORMAT_UNDEFINED;
+  DXGI_FORMAT dx12_format = DXGI_FORMAT_UNKNOWN;
+  VkQueue graphics_queue = VK_NULL_HANDLE;
+  uint32_t queue_family = UINT32_MAX;
+  VkCommandPool pool = VK_NULL_HANDLE;
+  std::array<EstimatorSlot, RING_SIZE> slots;
+  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+  Microsoft::WRL::ComPtr<ID3D12Resource> color;
+  struct SourceTransfer {
+    std::unique_ptr<SharedBuffer> buffer;
+    uint64_t read_complete = 0;
+  };
+  std::vector<SourceTransfer> source_transfers;
+  uint64_t source_bytes = 0;
+  std::unique_ptr<SharedBuffer> motion_buffer, depth_buffer;
+  std::unique_ptr<SharedFence> source_ready, guides_ready;
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT source_footprint{}, motion_footprint{}, depth_footprint{};
+  PFN_vkCreateCommandPool create_pool = nullptr;
+  PFN_vkDestroyCommandPool destroy_pool = nullptr;
+  PFN_vkAllocateCommandBuffers allocate_commands = nullptr;
+  PFN_vkBeginCommandBuffer begin = nullptr;
+  PFN_vkEndCommandBuffer end = nullptr;
+  PFN_vkResetCommandBuffer reset = nullptr;
+  PFN_vkCreateFence create_fence = nullptr;
+  PFN_vkDestroyFence destroy_fence = nullptr;
+  PFN_vkResetFences reset_fences = nullptr;
+  PFN_vkWaitForFences wait_fences = nullptr;
+  PFN_vkGetFenceStatus fence_status = nullptr;
+  PFN_vkQueueSubmit submit = nullptr;
+  PFN_vkCmdPipelineBarrier barrier = nullptr;
+  PFN_vkCmdCopyImageToBuffer image_to_buffer = nullptr;
+  PFN_vkCmdCopyBuffer copy_buffer = nullptr;
+  PFN_vkCmdCopyBufferToImage buffer_to_image = nullptr;
+  PFN_vkCmdClearColorImage clear_image = nullptr;
+  uint64_t next_value = 0;
+  bool failed = false;
+  HANDLE event = nullptr;
+
+  Estimator(const Device& native, const EstimatorApi& functions, VkQueue game_queue,
+      VkExtent2D size, VkFormat format, Shader shader, const wchar_t* assets,
+      std::unique_ptr<InteropDevice> prepared_device = nullptr, InteropDevice::UnwrapDevice unwrap = nullptr)
+      : device(prepared_device != nullptr ? std::move(*prepared_device) : InteropDevice(native, unwrap)),
+        api(functions), extent(size), source_format(format), graphics_queue(game_queue), queue_family(native.queue_family) {
+    if (extent.width == 0 || extent.height == 0 || api.create == nullptr || api.record == nullptr
+        || api.commit == nullptr || api.destroy == nullptr || graphics_queue == VK_NULL_HANDLE || queue_family == UINT32_MAX) {
+      throw std::runtime_error("Invalid Vulkan estimator producer or backend contract");
+    }
+    switch (source_format) {
+      case VK_FORMAT_R8G8B8A8_UNORM:
+      case VK_FORMAT_R8G8B8A8_SRGB: dx12_format = DXGI_FORMAT_R8G8B8A8_UNORM; break;
+      case VK_FORMAT_B8G8R8A8_UNORM:
+      case VK_FORMAT_B8G8R8A8_SRGB: dx12_format = DXGI_FORMAT_B8G8R8A8_UNORM; break;
+      case VK_FORMAT_A2B10G10R10_UNORM_PACK32: dx12_format = DXGI_FORMAT_R10G10B10A2_UNORM; break;
+      case VK_FORMAT_R16G16B16A16_SFLOAT: dx12_format = DXGI_FORMAT_R16G16B16A16_FLOAT; break;
+      default: throw std::runtime_error("Vulkan source wire format has no matching D3D12 analysis format");
+    }
+    const auto get = [&](const char* name) { return native.device_proc(native.device, name); };
+    create_pool = reinterpret_cast<PFN_vkCreateCommandPool>(get("vkCreateCommandPool"));
+    destroy_pool = reinterpret_cast<PFN_vkDestroyCommandPool>(get("vkDestroyCommandPool"));
+    allocate_commands = reinterpret_cast<PFN_vkAllocateCommandBuffers>(get("vkAllocateCommandBuffers"));
+    begin = reinterpret_cast<PFN_vkBeginCommandBuffer>(get("vkBeginCommandBuffer"));
+    end = reinterpret_cast<PFN_vkEndCommandBuffer>(get("vkEndCommandBuffer"));
+    reset = reinterpret_cast<PFN_vkResetCommandBuffer>(get("vkResetCommandBuffer"));
+    create_fence = reinterpret_cast<PFN_vkCreateFence>(get("vkCreateFence"));
+    destroy_fence = reinterpret_cast<PFN_vkDestroyFence>(get("vkDestroyFence"));
+    reset_fences = reinterpret_cast<PFN_vkResetFences>(get("vkResetFences"));
+    wait_fences = reinterpret_cast<PFN_vkWaitForFences>(get("vkWaitForFences"));
+    fence_status = reinterpret_cast<PFN_vkGetFenceStatus>(get("vkGetFenceStatus"));
+    submit = reinterpret_cast<PFN_vkQueueSubmit>(get("vkQueueSubmit"));
+    barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(get("vkCmdPipelineBarrier"));
+    image_to_buffer = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(get("vkCmdCopyImageToBuffer"));
+    copy_buffer = reinterpret_cast<PFN_vkCmdCopyBuffer>(get("vkCmdCopyBuffer"));
+    buffer_to_image = reinterpret_cast<PFN_vkCmdCopyBufferToImage>(get("vkCmdCopyBufferToImage"));
+    clear_image = reinterpret_cast<PFN_vkCmdClearColorImage>(get("vkCmdClearColorImage"));
+    if (!create_pool || !destroy_pool || !allocate_commands || !begin || !end || !reset || !create_fence || !destroy_fence
+        || !reset_fences || !wait_fences || !fence_status || !submit || !barrier || !image_to_buffer || !buffer_to_image || !clear_image) {
+      throw std::runtime_error("Vulkan estimator command dispatch incomplete");
+    }
+    const D3D12_COMMAND_QUEUE_DESC queue_description{};
+    if (FAILED(device.dx12->CreateCommandQueue(&queue_description, IID_PPV_ARGS(&queue)))) throw std::runtime_error("Vulkan estimator D3D12 queue failed");
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC description{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        .Width = extent.width, .Height = extent.height, .DepthOrArraySize = 1, .MipLevels = 1,
+        .Format = dx12_format, .SampleDesc = {1, 0}};
+    if (FAILED(device.dx12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&color)))) throw std::runtime_error("Vulkan estimator source texture failed");
+    uint64_t bytes = 0;
+    device.dx12->GetCopyableFootprints(&description, 0, 1, 0, &source_footprint, nullptr, nullptr, &bytes);
+    source_bytes = bytes;
+    description.Format = DXGI_FORMAT_R16G16_FLOAT;
+    device.dx12->GetCopyableFootprints(&description, 0, 1, 0, &motion_footprint, nullptr, nullptr, &bytes);
+    motion_buffer = std::make_unique<SharedBuffer>(&device, bytes);
+    description.Format = DXGI_FORMAT_R16_FLOAT;
+    device.dx12->GetCopyableFootprints(&description, 0, 1, 0, &depth_footprint, nullptr, nullptr, &bytes);
+    depth_buffer = std::make_unique<SharedBuffer>(&device, bytes);
+    source_ready = std::make_unique<SharedFence>(&device);
+    guides_ready = std::make_unique<SharedFence>(&device);
+    try {
+    const VkCommandPoolCreateInfo pool_info{.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = queue_family};
+    if (create_pool(native.device, &pool_info, nullptr, &pool) != VK_SUCCESS) throw std::runtime_error("Vulkan estimator pool failed");
+    for (auto& slot : slots) {
+      const VkCommandBufferAllocateInfo allocation{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+          .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+      const VkFenceCreateInfo fence_info{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
+      if (allocate_commands(native.device, &allocation, &slot.source_commands) != VK_SUCCESS
+          || allocate_commands(native.device, &allocation, &slot.guide_commands) != VK_SUCCESS
+          || create_fence(native.device, &fence_info, nullptr, &slot.source_complete) != VK_SUCCESS
+          || create_fence(native.device, &fence_info, nullptr, &slot.guides_complete) != VK_SUCCESS
+          || FAILED(device.dx12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)))
+          || FAILED(device.dx12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr, IID_PPV_ARGS(&slot.commands)))
+          || FAILED(slot.commands->Close())) throw std::runtime_error("Vulkan estimator submission ring failed");
+    }
+    event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (event == nullptr) throw std::runtime_error("Vulkan estimator completion event failed");
+    const float analysis_scale = std::min(1.f, 960.f / static_cast<float>(extent.width));
+    const CreateDx12 create{.device = device.dx12.Get(), .width = extent.width, .height = extent.height,
+        .analysis_width = std::max(64u, (static_cast<uint32_t>(extent.width * analysis_scale) + 7u) & ~7u),
+        .analysis_height = std::max(64u, (static_cast<uint32_t>(extent.height * analysis_scale) + 7u) & ~7u),
+        .format = dx12_format, .guides_shader = shader, .asset_directory = assets, .normalize_native_depth = true};
+    if (api.create(&create, &context) != Result::READY || context == nullptr) throw std::runtime_error("Vulkan shared AMD estimator unavailable");
+    } catch (...) { Retire(); throw; }
+  }
+  Estimator(const Estimator&) = delete;
+  Estimator& operator=(const Estimator&) = delete;
+
+  ~Estimator() { Retire(); }
+
+  void Retire() {
+    for (auto& slot : slots) {
+      if (slot.source_submitted) wait_fences(device.native.device, 1, &slot.source_complete, VK_TRUE, UINT64_MAX);
+      if (slot.guides_submitted) wait_fences(device.native.device, 1, &slot.guides_complete, VK_TRUE, UINT64_MAX);
+      if (slot.source_complete != VK_NULL_HANDLE) destroy_fence(device.native.device, slot.source_complete, nullptr);
+      if (slot.guides_complete != VK_NULL_HANDLE) destroy_fence(device.native.device, slot.guides_complete, nullptr);
+      slot.source_complete = slot.guides_complete = VK_NULL_HANDLE;
+      slot.source_submitted = slot.guides_submitted = false;
+    }
+    if (guides_ready != nullptr && next_value != 0 && guides_ready->dx12->GetCompletedValue() < next_value && event != nullptr) {
+      if (SUCCEEDED(guides_ready->dx12->SetEventOnCompletion(next_value, event))) WaitForSingleObject(event, INFINITE);
+    }
+    if (context != nullptr) api.destroy(context);
+    if (pool != VK_NULL_HANDLE) destroy_pool(device.native.device, pool, nullptr);
+    if (event != nullptr) CloseHandle(event);
+    context = nullptr; pool = VK_NULL_HANDLE; event = nullptr;
+  }
+
+  EstimateReceipt Record(const Source& source, const Guides& targets, const VkPresentInfoKHR& pending,
+      bool import_guides = true, const NativeGuides* native = nullptr) {
+    EstimateReceipt receipt;
+    const auto cancel = [&](int*) { if (receipt.source_submitted && receipt.completion_value == 0) { failed = true; } };
+    int cancellation_key = 0;
+    const std::unique_ptr<int, decltype(cancel)> cancellation(&cancellation_key, cancel);
+    if (failed || source.color == VK_NULL_HANDLE || source.extent.width != extent.width || source.extent.height != extent.height
+        || (import_guides && (targets.motion == VK_NULL_HANDLE || targets.depth == VK_NULL_HANDLE)) || source.source_sequence == 0
+        || source.source_epoch == 0) return receipt;
+    const uint32_t slot_index = static_cast<uint32_t>(source.source_sequence % RING_SIZE);
+    auto& slot = slots[slot_index];
+    // Saturation makes this estimate unavailable, not the base presentation.
+    if ((slot.source_submitted && fence_status(device.native.device, slot.source_complete) != VK_SUCCESS)
+        || (slot.guides_submitted && fence_status(device.native.device, slot.guides_complete) != VK_SUCCESS)
+        || (slot.dx12_value != 0 && guides_ready->dx12->GetCompletedValue() < slot.dx12_value)) return receipt;
+    const auto complete = guides_ready->dx12->GetCompletedValue();
+    if (complete == UINT64_MAX) return receipt;
+    auto transfer = std::ranges::find_if(source_transfers, [complete](const auto& candidate) {
+      return candidate.read_complete <= complete;
+    });
+    if (transfer == source_transfers.end()) {
+      if (source_transfers.size() == slots.size()) return receipt;
+      try {
+        transfer = source_transfers.emplace(source_transfers.end(),
+            SourceTransfer{.buffer = std::make_unique<SharedBuffer>(&device, source_bytes)});
+      } catch (const std::exception&) {
+        return receipt;
+      }
+    }
+    // FG-only omits the guide-import wait on the graphics queue. A source
+    // buffer cannot be overwritten before the corresponding D3D12 read.
+    auto* source_buffer = transfer->buffer.get();
+    const bool native_motion = native != nullptr && copy_buffer != nullptr
+        && (!native->motion_jittered || native->jitter_known) && slot.native_motion.Ensure(&device, native->motion);
+    const bool native_depth = native != nullptr && copy_buffer != nullptr && slot.native_depth.Ensure(&device, native->depth);
+    const VkCommandBufferBeginInfo begin_info{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    if (reset(slot.source_commands, 0) != VK_SUCCESS || begin(slot.source_commands, &begin_info) != VK_SUCCESS) return receipt;
+    const VkImageSubresourceRange range{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1};
+    const VkImageMemoryBarrier source_barrier{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+        .oldLayout = source.layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = source.color, .subresourceRange = range};
+    VkBufferMemoryBarrier buffer_barrier{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL, .dstQueueFamilyIndex = queue_family,
+        .buffer = source_buffer->buffer, .size = source_buffer->bytes};
+    barrier(slot.source_commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+        0, nullptr, 1, &buffer_barrier, 1, &source_barrier);
+    const uint32_t source_pixel_bytes = (dx12_format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u);
+    const VkBufferImageCopy source_copy{.bufferOffset = 0,
+        .bufferRowLength = source_footprint.Footprint.RowPitch / source_pixel_bytes,
+        .bufferImageHeight = extent.height, .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
+        .imageExtent = {extent.width, extent.height, 1}};
+    image_to_buffer(slot.source_commands, source.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, source_buffer->buffer, 1, &source_copy);
+    auto restored = source_barrier;
+    restored.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT; restored.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+    restored.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; restored.newLayout = source.layout;
+    buffer_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; buffer_barrier.dstAccessMask = 0;
+    buffer_barrier.srcQueueFamilyIndex = queue_family; buffer_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+    barrier(slot.source_commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+        0, nullptr, 1, &buffer_barrier, 1, &restored);
+    const auto export_native = [&](const NativeGuidePlane& plane, const NativeGuideTransfer& transfer) {
+      VkBufferMemoryBarrier memory[] = {
+          {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+           .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+           .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+           .buffer = plane.buffer, .size = transfer.staging->bytes},
+          {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+           .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
+           .dstQueueFamilyIndex = queue_family, .buffer = transfer.staging->buffer, .size = transfer.staging->bytes}};
+      barrier(slot.source_commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+          0, nullptr, 2, memory, 0, nullptr);
+      const VkBufferCopy region{.size = transfer.staging->bytes};
+      copy_buffer(slot.source_commands, plane.buffer, transfer.staging->buffer, 1, &region);
+      auto release = memory[1];
+      release.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      release.dstAccessMask = 0;
+      std::swap(release.srcQueueFamilyIndex, release.dstQueueFamilyIndex);
+      barrier(slot.source_commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+          0, nullptr, 1, &release, 0, nullptr);
+    };
+    if (native_motion) {
+      export_native(native->motion, slot.native_motion);
+    }
+    if (native_depth) {
+      export_native(native->depth, slot.native_depth);
+    }
+    if (end(slot.source_commands) != VK_SUCCESS) return receipt;
+    const uint64_t value = next_value + 1;
+    const VkD3D12FenceSubmitInfoKHR source_values{.sType = VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR,
+        .signalSemaphoreValuesCount = 1, .pSignalSemaphoreValues = &value};
+    const std::vector<VkPipelineStageFlags> stages(pending.waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    const VkSubmitInfo source_submission{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &source_values,
+        .waitSemaphoreCount = pending.waitSemaphoreCount, .pWaitSemaphores = pending.pWaitSemaphores,
+        .pWaitDstStageMask = stages.data(), .commandBufferCount = 1, .pCommandBuffers = &slot.source_commands,
+        .signalSemaphoreCount = 1, .pSignalSemaphores = &source_ready->semaphore};
+    if (reset_fences(device.native.device, 1, &slot.source_complete) != VK_SUCCESS
+        || submit(graphics_queue, 1, &source_submission, slot.source_complete) != VK_SUCCESS) return receipt;
+    slot.source_submitted = true;
+    receipt.source_submitted = true;
+    if (FAILED(slot.allocator->Reset()) || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))
+        || FAILED(queue->Wait(source_ready->dx12.Get(), value))) return receipt;
+    source_buffer->Transition(slot.commands.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+    const D3D12_TEXTURE_COPY_LOCATION source_location{.pResource = source_buffer->dx12.Get(),
+        .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = source_footprint};
+    const D3D12_TEXTURE_COPY_LOCATION color_location{.pResource = color.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    slot.commands->CopyTextureRegion(&color_location, 0, 0, 0, &source_location, nullptr);
+    source_buffer->Transition(slot.commands.Get(), D3D12_RESOURCE_STATE_COMMON);
+    const auto color_space = (source.color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT
+        ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : source.color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
+        ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    if (native_motion) {
+      slot.native_motion.Import(slot.commands.Get());
+    }
+    if (native_depth) {
+      slot.native_depth.Import(slot.commands.Get());
+    }
+    const FrameDx12 input{.commands = slot.commands.Get(), .color = color.Get(),
+        .color_state = D3D12_RESOURCE_STATE_COPY_DEST, .color_space = color_space,
+        .source_generation = source.source_epoch, .source_sequence = source.source_sequence,
+        .slot = slot_index, .minimum_luminance = source.minimum_luminance,
+        .maximum_luminance = source.maximum_luminance, .reset = source.reset,
+        .native_motion = (native_motion ? slot.native_motion.texture.Get() : nullptr),
+        .native_depth = (native_depth ? slot.native_depth.texture.Get() : nullptr),
+        .motion_to_uv_x = (native_motion ? native->motion_to_uv_x : 1.f),
+        .motion_to_uv_y = (native_motion ? native->motion_to_uv_y : 1.f),
+        .native_depth_inverted = (native_depth && native->depth_inverted),
+        .visible_x = static_cast<uint32_t>(std::max(0, source.visible.offset.x)),
+        .visible_y = static_cast<uint32_t>(std::max(0, source.visible.offset.y)),
+        .visible_width = source.visible.extent.width, .visible_height = source.visible.extent.height,
+        .motion_includes_jitter = (native_motion && native->motion_jittered),
+        .native_jitter_known = (native != nullptr && native->jitter_known),
+        .native_jitter_u = (native != nullptr ? native->jitter_u : 0.f),
+        .native_jitter_v = (native != nullptr ? native->jitter_v : 0.f)};
+    const auto result = api.record(context, &input, &receipt.dx12);
+    if (result != Result::READY && result != Result::WARMING) { slot.commands->Close(); return receipt; }
+    const auto copy_guide = [&](ID3D12Resource* texture, SharedBuffer* buffer, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint) {
+      D3D12_RESOURCE_BARRIER transition{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+          .Transition = {.pResource = texture, .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+              .StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
+      slot.commands->ResourceBarrier(1, &transition);
+      buffer->Transition(slot.commands.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+      const D3D12_TEXTURE_COPY_LOCATION destination{.pResource = buffer->dx12.Get(),
+          .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = footprint};
+      const D3D12_TEXTURE_COPY_LOCATION origin{.pResource = texture, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+      slot.commands->CopyTextureRegion(&destination, 0, 0, 0, &origin, nullptr);
+      std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
+      slot.commands->ResourceBarrier(1, &transition);
+      buffer->Transition(slot.commands.Get(), D3D12_RESOURCE_STATE_COMMON);
+    };
+    if (import_guides) {
+      copy_guide(receipt.dx12.motion, motion_buffer.get(), motion_footprint);
+      copy_guide(receipt.dx12.depth, depth_buffer.get(), depth_footprint);
+    }
+    if (FAILED(slot.commands->Close())) return receipt;
+    ID3D12CommandList* commands[]{slot.commands.Get()};
+    queue->ExecuteCommandLists(1, commands);
+    if (FAILED(queue->Signal(guides_ready->dx12.Get(), value))) return receipt;
+    next_value = slot.dx12_value = transfer->read_complete = value;
+    const SubmittedDx12 submitted{.fence = guides_ready->dx12.Get(), .value = value,
+        .source_generation = source.source_epoch, .source_sequence = source.source_sequence, .slot = slot_index};
+    api.commit(context, &submitted);
+    receipt.completion_value = value;
+    receipt.native_motion = native_motion && receipt.dx12.motion_ready;
+    receipt.native_depth = native_depth && receipt.dx12.depth_ready;
+    // Independent FG consumes these textures on the same D3D12 queue. It must
+    // not insert an estimator read-back/wait into Vulkan's base present lane.
+    if (!import_guides) return receipt;
+    if (reset(slot.guide_commands, 0) != VK_SUCCESS || begin(slot.guide_commands, &begin_info) != VK_SUCCESS) return receipt;
+    const auto import_guide = [&](VkImage destination, VkImageLayout layout, SharedBuffer* buffer,
+                                  const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, uint32_t pixel_bytes) {
+      VkBufferMemoryBarrier acquired{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+          .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL, .dstQueueFamilyIndex = queue_family,
+          .buffer = buffer->buffer, .size = buffer->bytes};
+      const VkImageMemoryBarrier writable{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+          .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+          .oldLayout = layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+          .image = destination, .subresourceRange = range};
+      barrier(slot.guide_commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+          0, nullptr, 1, &acquired, 1, &writable);
+      const VkBufferImageCopy copy{.bufferOffset = 0,
+          .bufferRowLength = footprint.Footprint.RowPitch / pixel_bytes, .bufferImageHeight = extent.height,
+          .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1}, .imageExtent = {extent.width, extent.height, 1}};
+      buffer_to_image(slot.guide_commands, buffer->buffer, destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+      auto readable = writable;
+      readable.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; readable.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      readable.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; readable.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      acquired.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT; acquired.dstAccessMask = 0;
+      acquired.srcQueueFamilyIndex = queue_family; acquired.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+      barrier(slot.guide_commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+          0, nullptr, 1, &acquired, 1, &readable);
+    };
+    import_guide(targets.motion, targets.motion_layout, motion_buffer.get(), motion_footprint, 4);
+    import_guide(targets.depth, targets.depth_layout, depth_buffer.get(), depth_footprint, 2);
+    if (end(slot.guide_commands) != VK_SUCCESS) return receipt;
+    const VkD3D12FenceSubmitInfoKHR guide_values{.sType = VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR,
+        .waitSemaphoreValuesCount = 1, .pWaitSemaphoreValues = &value};
+    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    const VkSubmitInfo guide_submission{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &guide_values,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &guides_ready->semaphore, .pWaitDstStageMask = &wait_stage,
+        .commandBufferCount = 1, .pCommandBuffers = &slot.guide_commands};
+    if (reset_fences(device.native.device, 1, &slot.guides_complete) != VK_SUCCESS
+        || submit(graphics_queue, 1, &guide_submission, slot.guides_complete) != VK_SUCCESS) return receipt;
+    slot.guides_submitted = true;
+    receipt.guides_submitted = true;
+    receipt.guides = targets;
+    receipt.guides.motion_layout = receipt.guides.depth_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    receipt.guides.source_epoch = source.source_epoch;
+    receipt.guides.source_sequence = source.source_sequence;
+    receipt.guides.motion_ready = receipt.dx12.motion_ready;
+    receipt.guides.depth_ready = receipt.dx12.depth_ready;
+    return receipt;
+  }
+};
+
+}  // namespace renodx::addons::dlss5::temporal_backend::vulkan

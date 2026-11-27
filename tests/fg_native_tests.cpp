@@ -1,6 +1,7 @@
 #define DEBUG_LEVEL_0
 #define NR_NEXUS_TEST_SUBMISSION_FAILURE
 #define NR_NEXUS_TEST_NATIVE_SDK_CLOCK
+#include <numeric>
 #include <windows.h>
 #include <d3d12sdklayers.h>
 #include <algorithm>
@@ -231,7 +232,7 @@ int RunNativeGuideContractTest();
 int RunPresentGuideModelsTest(bool native_ngx = false, const char* project_id_path = nullptr, bool handoff_only = false,
                               bool ordinary_signal_loss_only = false, bool bridge_shared_provider = false,
                               bool bridge_original_warm = false, bool legacy_private_checks = false,
-                              bool bridge_fg_first = false);
+                              bool bridge_fg_first = false, bool temporal_guides = false);
 int RunNativePresentDecisionTest();
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
 // The case needs the real helper bodies that follow the test main.
@@ -959,6 +960,9 @@ int main(int argc, char** argv) {
   if (argc == 3 && std::strcmp(argv[1], "--control-mask-native-ngx-toggle-rgb") == 0) {
     return control_mask_gpu_cases::RunNativeNgx(
         argv[2], true, renodx::addons::dlss5::internal::kControlMaskRgb);
+  }
+  if (argc == 3 && std::strcmp(argv[1], "--temporal-guides-native") == 0) {
+    return RunPresentGuideModelsTest(true, argv[2], false, false, false, false, false, false, true);
   }
   if (argc == 3 && std::strcmp(argv[1], "--control-mask-native-ngx-fg") == 0) {
     return RunPresentGuideModelsTest(true, argv[2]);
@@ -4863,7 +4867,7 @@ void UnregisterOutputSampling() {
 
 int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool handoff_only,
                               bool ordinary_signal_loss_only, bool bridge_shared_provider,
-                              bool bridge_original_warm, bool legacy_private_checks, bool bridge_fg_first) {
+                              bool bridge_original_warm, bool legacy_private_checks, bool bridge_fg_first, bool temporal_guides) {
   try {
 #if !defined(NR_NEXUS_TEST_NATIVE_NGX)
     (void)bridge_fg_first;
@@ -5005,6 +5009,206 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
     owner.prefg_target.diagnostic.bypass_host_look = true;
     owner.prefg_target.pass_transfer_strength[0] = 1.f;
     owner.prefg_target.pass_color_strength[0] = 1.f;
+    if (temporal_guides) {
+      namespace addon = renodx::addons::dlss5;
+      addon::temporal_backend::client::Load();
+      {
+        std::shared_lock lock(addon::temporal_backend::client::modules.mutex);
+        Check(addon::temporal_backend::client::modules.current != nullptr, "packaged production estimator module loaded");
+      }
+      submit();
+      auto neutral_motion = gpu.Texture(width, height, DXGI_FORMAT_R16G16_FLOAT);
+      auto neutral_depth = gpu.Texture(width, height, DXGI_FORMAT_R32_FLOAT);
+      gpu.Write(neutral_motion.Get(), 0); gpu.Write(neutral_depth.Get(), 0);
+      gpu.Transition(neutral_motion.Get(), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE);
+      gpu.Transition(neutral_depth.Get(), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE);
+      submit();
+      const auto output_key = reinterpret_cast<uintptr_t>(&owner);
+      const std::array color_buffers{reinterpret_cast<uintptr_t>(color.Get())};
+      addon::output_framerate::RegisterPresentOutput(output_key, reinterpret_cast<uintptr_t>(gpu.device.Get()),
+          output_key, color_buffers);
+      owner.application_output = addon::output_framerate::MatchPresentOutput(output_key, color_buffers[0]);
+      Check(owner.application_output && addon::output_framerate::IsCurrentOutput(owner.application_output),
+          "fixture uses an actual registered output generation");
+      owner.output = owner.application_output;
+      native::PresentTarget target;
+      target.output_state = NATIVE_INPUT_STATE;
+      target.domain = addon::present_restore_scope::Domain::FINAL_PRESENT;
+      target.adaptive_output = owner.output;
+      target.hdr_mode = 1;
+      target.hdr_color_space = reshade::api::color_space::scrgb;
+      target.units = {native::codec::Encoding::Linear, true, 80.f, false};
+      target.workset_key = reinterpret_cast<const ID3D12Resource*>(&owner);
+      native::SnapshotPresentRestoreConfiguration(&target);
+      native::FeatureState contract;
+      contract.input_width = width; contract.input_height = height;
+      contract.has_motion_scale_x = contract.has_motion_scale_y = true;
+      contract.motion_scale_x = static_cast<float>(width); contract.motion_scale_y = static_cast<float>(height);
+      contract.create_flags = NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
+      auto transfer = gpu.CreateTextureTransfer(color.Get());
+      std::vector<uint16_t> pixels(static_cast<size_t>(width) * height * 4);
+      struct Series {
+        std::vector<float> base_ms;
+        std::vector<float> interior, edge, reveal, stationary;
+        std::vector<float> contrast, mean;
+        uint32_t motion_reads = 0, depth_reads = 0, delivered = 0;
+      };
+      const auto run = [&](bool estimate) {
+        Series evaluation;
+        std::vector<uint8_t> previous;
+        uint32_t previous_actor = 0;
+        native::present_guides.store(estimate ? native::kPresentGuidesOptional : native::kPresentGuidesNever);
+        if (!estimate) {
+          const addon::RuntimeLock lock(native::runtime_mutex);
+          native::ResetPresentStreamHistory(&owner);
+          owner.temporal.reset();
+        }
+        for (uint32_t frame = 0; frame < 120; ++frame) {
+          const uint32_t actor = width / 5 + (frame * 8) % (width / 3);
+          const uint32_t actor_width = width / 7;
+          for (uint32_t y = 0; y < height; ++y) {
+            for (uint32_t x = 0; x < width; ++x) {
+              const bool foreground = x >= actor && x < actor + actor_width && y > height / 5 && y < height * 4 / 5;
+              const float pattern = ((x / 6 + y / 6) & 1u) != 0 ? 0.18f : 0.45f;
+              const float textile = foreground ? static_cast<float>(((x - actor) / 3 + y / 5) & 1u) * .17f : 0.f;
+              const auto offset = (static_cast<size_t>(y) * width + x) * 4;
+              pixels[offset] = DirectX::PackedVector::XMConvertFloatToHalf(foreground ? .62f + textile : pattern);
+              pixels[offset + 1] = DirectX::PackedVector::XMConvertFloatToHalf(foreground ? .12f + textile : pattern * .8f);
+              pixels[offset + 2] = DirectX::PackedVector::XMConvertFloatToHalf(foreground ? .06f + textile : pattern * .6f);
+              pixels[offset + 3] = DirectX::PackedVector::XMConvertFloatToHalf(1.f);
+            }
+          }
+          gpu.Transition(color.Get(), NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_DEST);
+          gpu.UploadTexture(color.Get(), transfer, reinterpret_cast<const uint8_t*>(pixels.data()),
+              pixels.size() * sizeof(uint16_t), uint64_t(width) * 8);
+          gpu.Transition(color.Get(), D3D12_RESOURCE_STATE_COPY_DEST, NATIVE_INPUT_STATE);
+          submit();
+          {
+            const addon::ngx_serial::PresentTurn turn;
+            Check(turn.owns(), "estimated NR owns the actual NGX turn");
+            const addon::RuntimeLock lock(native::runtime_mutex);
+            Check(native::EnsurePresentRing(gpu.device.Get()), "actual estimator NR recording ring");
+            owner.application_sequence = frame + 1;
+            owner.application_time_ns = native::SteadyNowNs();
+            target.base_frame = {.kind = addon::internal::present_frame_policy::SourceKind::APPLICATION,
+                .source = owner.application_output.swapchain, .generation = (estimate ? 1u : 2u),
+                .sequence = frame + 1, .output_epoch = owner.application_output.generation};
+            auto& parameters = native::FillPresentBlock(&owner, color.Get(), neutral_motion.Get(), neutral_depth.Get(),
+                contract, width, height, 1.f, frame == 0 ? 1 : 0, true);
+            auto& ring = native::present_ring;
+            auto* slot = &ring.slots[(ring.submitted + 1) % native::kPresentRing];
+            wait_present_fence(ring.fence, slot->value);
+            const auto calls_before = native_runtime_evaluations.size();
+            const auto started = std::chrono::steady_clock::now();
+            evaluation.delivered += native::SubmitPresentGroup(gpu.queue.Get(), nullptr, slot, owner,
+                parameters, nullptr, target, true, {});
+            wait_present_fence(ring.fence, ring.submitted);
+            if (frame >= 48) {
+              evaluation.base_ms.push_back(std::chrono::duration<float, std::milli>(
+                  std::chrono::steady_clock::now() - started).count());
+            }
+            if (native_runtime_evaluations.size() > calls_before) {
+              const auto& read = native_runtime_evaluations.back();
+              Check(NVSDK_NGX_SUCCEED(native_runtime_evaluation_results.back()), "real NR Evaluate succeeded");
+              if (slot->temporal_output.motion_ready) {
+                Check(estimate && read.motion == slot->temporal_output.motion,
+                    "real NR first read uses this source's AMD motion resource");
+                ++evaluation.motion_reads;
+              }
+              if (slot->temporal_output.depth_ready) {
+                Check(estimate && read.depth == slot->temporal_output.depth,
+                    "real NR first read uses this source's learned temporal depth");
+                ++evaluation.depth_reads;
+              }
+            }
+          }
+          if (frame >= 48) {
+            gpu.Transition(color.Get(), NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            gpu.RecordTextureReadback(color.Get(), transfer);
+            gpu.Transition(color.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, NATIVE_INPUT_STATE);
+            submit();
+            auto current = gpu.ReadTexture(transfer);
+            const auto luma = [width](const auto& bytes, uint32_t x, uint32_t y) {
+              std::array<uint16_t, 4> pixel{};
+              std::memcpy(pixel.data(), bytes.data() + (static_cast<size_t>(y) * width + x) * 8, sizeof(pixel));
+              using DirectX::PackedVector::XMConvertHalfToFloat;
+              return .2126f * XMConvertHalfToFloat(pixel[0]) + .7152f * XMConvertHalfToFloat(pixel[1])
+                  + .0722f * XMConvertHalfToFloat(pixel[2]);
+            };
+            if (!previous.empty() && actor == previous_actor + 8) {
+              for (uint32_t y = height / 4; y < height * 3 / 4; y += 11) {
+                for (uint32_t x = actor + 9; x < actor + actor_width - 9; x += 7) {
+                  evaluation.interior.push_back(std::abs(luma(current, x, y) - luma(previous, x - 8, y)));
+                }
+                for (uint32_t dx = 0; dx < 5; ++dx) {
+                  const auto x = actor + actor_width - 3 + dx;
+                  evaluation.edge.push_back(std::abs(luma(current, x, y) - luma(previous, x - 8, y)));
+                }
+                // Immediately exposed background is compared with the same
+                // stationary checker color class, safely away from the actor.
+                for (uint32_t dx = 1; dx < 6; ++dx) {
+                  const auto x = actor - dx;
+                  const auto equal_pattern = 24 + (x % 12);
+                  evaluation.reveal.push_back(std::abs(luma(current, x, y) - luma(current, equal_pattern, y)));
+                }
+                evaluation.stationary.push_back(std::abs(luma(current, 28, y) - luma(previous, 28, y)));
+                evaluation.contrast.push_back(std::abs(luma(current, 27, y) - luma(current, 33, y)));
+                evaluation.mean.push_back(.5f * (luma(current, 27, y) + luma(current, 33, y)));
+              }
+            }
+            previous = std::move(current);
+            previous_actor = actor;
+          }
+          Sleep(16);
+        }
+        return evaluation;
+      };
+      auto estimated = run(true);
+      auto neutral = run(false);
+      native::present_guides.store(native::kPresentGuidesOptional);
+      const auto average = [](const std::vector<float>& values) {
+        return values.empty() ? 0.f : std::accumulate(values.begin(), values.end(), 0.f) / values.size();
+      };
+      const auto compare = [&](const char* domain, std::vector<float>& reference, std::vector<float>& guides) {
+        std::ranges::sort(reference);
+        std::ranges::sort(guides);
+        const auto percentile = [](const auto& values, double percent) {
+          return values.empty() ? 0.f : values[static_cast<size_t>((values.size() - 1) * percent)];
+        };
+        std::cout << "NR_QUALITY domain=" << domain << " samples=" << reference.size()
+                  << " neutral=" << average(reference) << " estimated=" << average(guides)
+                  << " neutral_p50=" << percentile(reference, 0.50) << " estimated_p50=" << percentile(guides, 0.50)
+                  << " neutral_p95=" << percentile(reference, 0.95) << " estimated_p95=" << percentile(guides, 0.95) << '\n';
+      };
+      compare("interior_motion_residual", neutral.interior, estimated.interior);
+      compare("moving_edge_residual", neutral.edge, estimated.edge);
+      compare("newly_visible_detail_deviation", neutral.reveal, estimated.reveal);
+      compare("stationary_residual", neutral.stationary, estimated.stationary);
+      compare("stationary_contrast", neutral.contrast, estimated.contrast);
+      compare("stationary_luminance", neutral.mean, estimated.mean);
+      compare("ordered_base_submit_through_GPU_done_ms", neutral.base_ms, estimated.base_ms);
+      const uint32_t motion_reads = estimated.motion_reads, depth_reads = estimated.depth_reads, delivered = estimated.delivered;
+      std::cout << "TEMPORAL_NR_COUNTS motion=" << motion_reads << " depth=" << depth_reads << " delivered=" << delivered << '\n';
+      Check(motion_reads > 0 && depth_reads > 0 && delivered > 0,
+          "actual NR Runtime consumed AMD motion and learned depth and delivered color");
+      std::cout << "TEMPORAL_NR_NATIVE sources=120 amd_motion_reads=" << motion_reads
+                << " learned_depth_reads=" << depth_reads << " delivered=" << delivered << '\n';
+      if (info != nullptr) {
+        for (UINT64 index = 0; index < info->GetNumStoredMessagesAllowedByRetrievalFilter(); ++index) {
+          SIZE_T bytes = 0; info->GetMessage(index, nullptr, &bytes);
+          std::vector<uint8_t> data(bytes);
+          auto* message = reinterpret_cast<D3D12_MESSAGE*>(data.data());
+          Check(SUCCEEDED(info->GetMessage(index, message, &bytes)), "read native NR GPU diagnostic");
+          if (message->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) {
+            std::cerr << message->pDescription << '\n';
+            throw std::runtime_error("native estimator NR GPU debug error");
+          }
+        }
+      }
+      Check(native::ReleasePresentPath(), "estimated NR resources retire after real GPU completion");
+      std::cout << "PASS production AMD plus learned depth consumed by actual NR; quality/window/FG not inferred\n";
+      return 0;
+    }
     renodx::addons::dlss5::bridge::OwnedParameters fg_parameters;
     fg_parameters.Set(NVSDK_NGX_DLSSG_Parameter_Backbuffer, color.Get());
     fg_parameters.Set(NVSDK_NGX_DLSSG_Parameter_HUDLess, hudless.Get());

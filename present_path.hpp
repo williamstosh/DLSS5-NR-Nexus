@@ -181,6 +181,7 @@ inline std::atomic_uint64_t present_frames_seen{0};
 inline std::atomic_uint64_t present_prefg_attempts{0};
 inline std::atomic_uint64_t present_guides_real{0};
 inline std::atomic_uint64_t present_guides_neutral{0};
+inline std::atomic_uint64_t present_guides_estimated{0};
 inline std::atomic_uint64_t present_captures{0};
 inline std::atomic_uint64_t present_capture_busy{0};
 inline std::atomic_uint64_t present_guide_waits{0};
@@ -461,6 +462,9 @@ struct PresentGuideSet {
 };
 
 struct PresentSlot {
+  std::shared_ptr<temporal_backend::client::Dx12Context> temporal;
+  temporal_backend::OutputDx12 temporal_output;
+
   ID3D12CommandAllocator* allocator = nullptr;
   ID3D12GraphicsCommandList* list = nullptr;
   uint64_t value = 0;
@@ -547,6 +551,30 @@ struct OrdinaryRecordingFace {
 // Streamline path keys its synthetic streams the same way; never
 // dereferenced).
 struct PresentStream {
+  output_framerate::OutputIdentity application_output;
+  uint64_t application_sequence = 0;
+  uint8_t temporal_guide_sources = 0;
+  int64_t application_time_ns = 0;
+  float application_interval_ms = 0.f;
+  temporal_guides::Sequence temporal_source;
+  temporal_media::Resolution temporal_media_source;
+  temporal_media::PresentationTiming temporal_media_timing;
+  temporal_media::PresentationMoment temporal_media_due;
+  uint64_t temporal_epoch = 0;
+  bool temporal_source_new = false;
+  bool temporal_source_pending = false;
+  temporal_backend::client::Delivery temporal_body_delivery;
+  temporal_backend::client::GuideSubmission temporal_body_submission;
+  bool temporal_fg_owner = false;
+  bool temporal_provider_consumer = false;
+  uintptr_t temporal_frontend = 0;
+  std::optional<temporal_backend::WindowResult> temporal_fg_status;
+  uint64_t temporal_color_version = 0;
+  temporal_backend::client::Delivery temporal_delivery;
+  temporal_backend::client::Delivery standalone_guides;
+  temporal_backend::client::GuideSubmission standalone_submission;
+  std::shared_ptr<temporal_backend::client::Dx12Context> temporal;
+
   output_framerate::OutputIdentity output;
   WarmPresentColor warm_color;
   WarmPresentNeutralGuides warm_neutral_guides;
@@ -1098,6 +1126,8 @@ inline bool ReleasePresentRing(bool wait_for_handoff = false) {
       slot.control_mask_depth_proof->Unmap(0, nullptr);
     }
     ReleaseCom(slot.control_mask_depth_proof);
+    slot.temporal.reset();
+    slot.temporal_output = {};
   }
   ReleaseCom(present_ring.fence);
   ReleaseCom(present_ring.queue);
@@ -1221,17 +1251,14 @@ inline bool SharesWarmPresentRuntime(const PresentTarget& target, uintptr_t back
 
 inline bool EnsureOrdinaryPresentRing(ID3D12Resource* backbuffer, IUnknown* game_device) {
   if (backbuffer == nullptr) return false;
-  ID3D12Device* face = nullptr;
   if (direct_device != nullptr && !direct_api.private_instance
-      && renodx::utils::directx::SameNativeObject(direct_device, game_device)) {
-    face = direct_device;
-    face->AddRef();
-  } else if (FAILED(backbuffer->GetDevice(IID_PPV_ARGS(&face)))) {
-    face = nullptr;
+      && (direct_device == game_device || renodx::utils::directx::SameNativeObject(direct_device, game_device))) {
+    // runtime_mutex keeps the signed binding alive. The ring takes its own
+    // reference only when it builds; a frame need not lock the host's device map.
+    return EnsurePresentRing(direct_device);
   }
-  const bool ready = face != nullptr && EnsurePresentRing(face);
-  ReleaseCom(face);
-  return ready;
+  Microsoft::WRL::ComPtr<ID3D12Device> face;
+  return SUCCEEDED(backbuffer->GetDevice(IID_PPV_ARGS(&face))) && EnsurePresentRing(face.Get());
 }
 
 inline bool WarmPresentSlotContractMatches(const NrFeatureSlot& slot, uint32_t pass,
@@ -1522,6 +1549,7 @@ inline void RetirePresentStream(const void* swapchain, bool keep_source_observat
   const auto it = present_streams.find(swapchain);
   if (it == present_streams.end()) return;
   PresentStream& stream = it->second;
+  stream.temporal.reset();
   OnNativePresentStreamRetired(&stream);
   for (const bool neutral : {false, true}) {
     owner_resident_nr_handles.erase(stream.Handle(neutral));
@@ -2042,11 +2070,13 @@ inline void CapturePresentGuides(
   ID3D12Resource* const motion =
       GetD3D12Resource(parameters, NVSDK_NGX_Parameter_MotionVectors);
   ID3D12Resource* const depth = GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Depth);
-  if (motion == nullptr || depth == nullptr || output == nullptr) return;
-  const D3D12_RESOURCE_DESC motion_desc = motion->GetDesc();
-  const D3D12_RESOURCE_DESC depth_desc = depth->GetDesc();
+  if ((motion == nullptr && depth == nullptr) || output == nullptr
+      || (mixed_predecessor && (motion == nullptr || depth == nullptr))) return;
+  const D3D12_RESOURCE_DESC motion_desc = (motion != nullptr ? motion->GetDesc() : D3D12_RESOURCE_DESC{});
+  const D3D12_RESOURCE_DESC depth_desc = (depth != nullptr ? depth->GetDesc() : D3D12_RESOURCE_DESC{});
   const D3D12_RESOURCE_DESC output_desc = output->GetDesc();
   for (const D3D12_RESOURCE_DESC* desc : {&motion_desc, &depth_desc}) {
+    if (desc->Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN) continue;
     if (desc->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
         || desc->DepthOrArraySize != 1 || desc->SampleDesc.Count != 1) {
       return;
@@ -2063,7 +2093,7 @@ inline void CapturePresentGuides(
     return;
   }
   PresentBaseFrame base_frame;
-  if (successful_dlss_sr && !mixed_predecessor && ObservesPresentBaseFrames()
+  if (successful_dlss_sr && !mixed_predecessor && motion != nullptr && depth != nullptr && ObservesPresentBaseFrames()
       && std::ranges::any_of(present_streams, [](const auto& entry) { return entry.second.base_frame_epoch != 0; })
       && submission::list_identity_fallbacks.load(std::memory_order_relaxed) == 0) {
     const auto source = features.find(handle);
@@ -2139,9 +2169,11 @@ inline void CapturePresentGuides(
     (*clone)->SetName(name);
     return true;
   };
+  if (motion == nullptr) RetirePresentResource(&target->motion);
+  if (depth == nullptr) RetirePresentResource(&target->depth);
   const bool cloned =
-      ensure_clone(&target->motion, motion_desc, L"" NR_NEXUS_NAME " present motion capture")
-      && ensure_clone(&target->depth, depth_desc, L"" NR_NEXUS_NAME " present depth capture");
+      (motion == nullptr || ensure_clone(&target->motion, motion_desc, L"" NR_NEXUS_NAME " present motion capture"))
+      && (depth == nullptr || ensure_clone(&target->depth, depth_desc, L"" NR_NEXUS_NAME " present depth capture"));
   if (cloned) {
     target->device_identity = device_identity;
     target->source_handle = handle;
@@ -2157,6 +2189,7 @@ inline void CapturePresentGuides(
         {motion, motion_state}, {depth, depth_state}};
     ID3D12Resource* const clones[] = {target->motion, target->depth};
     for (size_t i = 0; i < 2; ++i) {
+      if (sources[i].first == nullptr) continue;
       Transition(command_list, sources[i].first, sources[i].second,
                  D3D12_RESOURCE_STATE_COPY_SOURCE, 0u);
       Transition(command_list, clones[i], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -2175,10 +2208,11 @@ inline void CapturePresentGuides(
   target->base_frame = base_frame;
   target->marker = reinterpret_cast<const void*>(kPresentGuideMarkerPrefix | target->serial);
   submission::SetRecordingOwner(command_list, submission::RecordingOwner::kBorrowedGame);
-  submission::TrackUse(command_list, target->motion, submission::UseKind::kIndependentGuide);
-  submission::TrackUse(command_list, target->depth, submission::UseKind::kIndependentGuide);
+  if (target->motion != nullptr) submission::TrackUse(command_list, target->motion, submission::UseKind::kIndependentGuide);
+  if (target->depth != nullptr) submission::TrackUse(command_list, target->depth, submission::UseKind::kIndependentGuide);
   submission::TrackUse(command_list, target->marker, submission::UseKind::kIndependentGuide);
-  if (successful_dlss_sr && !mixed_predecessor && capture_output && WarmPresentColorConfigured()) {
+  if (successful_dlss_sr && !mixed_predecessor && motion != nullptr && depth != nullptr
+      && capture_output && WarmPresentColorConfigured()) {
     const auto owner = output_framerate::FindPresentColorOwnerForRoute(capture_output);
     if (owner && owner.device == reinterpret_cast<uintptr_t>(device_identity)
         && SubrectFits(contract.motion_x, contract.motion_y, contract.input_width, contract.input_height, motion_desc)
@@ -2276,18 +2310,19 @@ inline void CapturePresentGuides11(
   ID3D11Texture2D* const motion = texture(NVSDK_NGX_Parameter_MotionVectors);
   ID3D11Texture2D* const depth = texture(NVSDK_NGX_Parameter_Depth);
   ID3D11Texture2D* const output = texture(NVSDK_NGX_Parameter_Output);
-  if (motion == nullptr || depth == nullptr || output == nullptr) return;
+  if ((motion == nullptr && depth == nullptr) || output == nullptr) return;
   D3D11_TEXTURE2D_DESC motion_desc = {};
   D3D11_TEXTURE2D_DESC depth_desc = {};
   D3D11_TEXTURE2D_DESC output_desc = {};
   D3D11_TEXTURE2D_DESC color_desc = {};
-  motion->GetDesc(&motion_desc);
-  depth->GetDesc(&depth_desc);
+  if (motion != nullptr) motion->GetDesc(&motion_desc);
+  if (depth != nullptr) depth->GetDesc(&depth_desc);
   output->GetDesc(&output_desc);
   if (ID3D11Texture2D* const color = texture(NVSDK_NGX_Parameter_Color); color != nullptr) {
     color->GetDesc(&color_desc);
   }
   for (const D3D11_TEXTURE2D_DESC* desc : {&motion_desc, &depth_desc}) {
+    if (desc->Width == 0) continue;
     if (desc->ArraySize != 1 || desc->SampleDesc.Count != 1) return;
   }
   // The block holds D3D11 pointers, so its contract is read through a view
@@ -2333,16 +2368,18 @@ inline void CapturePresentGuides11(
                    + ')');
     return false;
   };
-  const bool cloned = ensure_clone(&target->motion11, motion_desc)
-                      && ensure_clone(&target->depth11, depth_desc);
+  if (motion == nullptr) ReleaseCom(target->motion11);
+  if (depth == nullptr) ReleaseCom(target->depth11);
+  const bool cloned = (motion == nullptr || ensure_clone(&target->motion11, motion_desc))
+                      && (depth == nullptr || ensure_clone(&target->depth11, depth_desc));
   if (cloned) {
     target->device_identity = device_identity;
     target->source_handle = handle;
   }
   device->Release();
   if (!cloned) return;
-  native->CopySubresourceRegion(target->motion11, 0, 0, 0, 0, motion, 0, nullptr);
-  native->CopySubresourceRegion(target->depth11, 0, 0, 0, 0, depth, 0, nullptr);
+  if (motion != nullptr) native->CopySubresourceRegion(target->motion11, 0, 0, 0, 0, motion, 0, nullptr);
+  if (depth != nullptr) native->CopySubresourceRegion(target->depth11, 0, 0, 0, 0, depth, 0, nullptr);
   StampPresentCapture(target, contract, output_desc.Width, output_desc.Height, true);
 }
 
@@ -3750,6 +3787,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       }
     }
     RetireWorkset({handle, reinterpret_cast<const ID3D12Resource*>(&stream)});
+    if (slot->temporal != nullptr && slot->temporal == stream.temporal) stream.temporal.reset();
     ResetPresentStreamHistory(&stream);
   };
   int cancellation_key = 0;
@@ -3854,6 +3892,106 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       target.control_mask_depth_proof = slot->control_mask_depth_proof;
     }
   }
+  slot->temporal.reset();
+  slot->temporal_output = {};
+  const bool estimate_nr = present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional;
+  const bool missing_guides = guides == nullptr || guides->motion == nullptr || guides->depth == nullptr;
+  const uint64_t source_generation = (target.temporal_source_generation != 0
+      ? target.temporal_source_generation : stream.application_output.generation);
+  const uint64_t source_sequence = (target.temporal_source_sequence != 0
+      ? target.temporal_source_sequence : stream.application_sequence);
+  if (((estimate_nr && missing_guides) || target.temporal_fg_consumer)
+      && !mixed && target.domain == present_restore_scope::Domain::FINAL_PRESENT
+      && stream.fg_multiplier == 1 && stream.application_output == target.adaptive_output
+      && source_sequence != 0 && backbuffer != nullptr
+      && !stream.temporal_source_pending
+      && (stream.temporal_source_new || !temporal_guides::Known(stream.temporal_source.pair.current))) {
+    const auto source = backbuffer->GetDesc();
+    // The SDK and its asynchronous worker use the native device. ReShade's
+    // application face remains the authority for the existing NR runtime.
+    auto* estimator_device = present_ring.device;
+    renodx::utils::directx::NativeFromReShadeProxy(&estimator_device);
+    if (stream.temporal == nullptr || stream.temporal->device != estimator_device
+        || stream.temporal->width != source.Width || stream.temporal->height != source.Height
+        || stream.temporal->format != source.Format
+        || stream.temporal->depth_width != DeriveFeatureState(&block).input_width
+        || stream.temporal->depth_height != DeriveFeatureState(&block).input_height
+        || !stream.temporal->estimates_depth) {
+      stream.temporal = std::make_shared<temporal_backend::client::Dx12Context>(estimator_device,
+          static_cast<uint32_t>(source.Width), source.Height, source.Format,
+          temporal_backend::Shader{.data = __temporal_guides.data(), .size = __temporal_guides.size()},
+          DeriveFeatureState(&block).input_width, DeriveFeatureState(&block).input_height, true, true);
+    }
+    slot->temporal = stream.temporal;
+    if (slot->temporal->native != nullptr) {
+      const auto color_space = (target.hdr_color_space == reshade::api::color_space::hdr10_pq
+          ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : target.hdr_color_space == reshade::api::color_space::scrgb
+          ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+      auto* estimator_commands = slot->list;
+      renodx::utils::directx::NativeFromReShadeProxy(&estimator_commands);
+      temporal_backend::FrameDx12 source_frame{.commands = estimator_commands, .color = backbuffer,
+          .color_state = target.output_state, .color_space = color_space,
+          .source_generation = source_generation, .source_sequence = source_sequence,
+          .slot = static_cast<uint32_t>(slot - present_ring.slots),
+          .reset = target.temporal_reset,
+          .visible_x = target.temporal_visible.x, .visible_y = target.temporal_visible.y,
+          .visible_width = target.temporal_visible.width, .visible_height = target.temporal_visible.height};
+      if (guides != nullptr) {
+        const auto& native_contract = guides->contract;
+        if (guides->motion != nullptr) {
+          const auto extent = guides->motion->GetDesc();
+          const bool low_resolution = (native_contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+          const float view_width = static_cast<float>(low_resolution ? native_contract.input_width : source.Width);
+          const float view_height = static_cast<float>(low_resolution ? native_contract.input_height : source.Height);
+          source_frame.native_motion = guides->motion;
+          source_frame.motion_view_scale_x = view_width / static_cast<float>(extent.Width);
+          source_frame.motion_view_scale_y = view_height / static_cast<float>(extent.Height);
+          source_frame.motion_view_offset_x = static_cast<float>(native_contract.motion_x) / extent.Width;
+          source_frame.motion_view_offset_y = static_cast<float>(native_contract.motion_y) / extent.Height;
+          source_frame.motion_to_uv_x = native_contract.motion_scale_x / view_width;
+          source_frame.motion_to_uv_y = native_contract.motion_scale_y / view_height;
+          source_frame.motion_includes_jitter =
+              (native_contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+          source_frame.native_jitter_known = native_contract.has_jitter
+              && native_contract.input_width != 0 && native_contract.input_height != 0;
+          if (source_frame.native_jitter_known) {
+            source_frame.native_jitter_u = native_contract.jitter_x / native_contract.input_width;
+            source_frame.native_jitter_v = native_contract.jitter_y / native_contract.input_height;
+          }
+        }
+        if (guides->depth != nullptr) {
+          const auto extent = guides->depth->GetDesc();
+          source_frame.native_depth = guides->depth;
+          source_frame.native_depth_inverted =
+              (native_contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
+          source_frame.depth_view_scale_x = static_cast<float>(native_contract.input_width) / extent.Width;
+          source_frame.depth_view_scale_y = static_cast<float>(native_contract.input_height) / extent.Height;
+          source_frame.depth_view_offset_x = static_cast<float>(native_contract.depth_x) / extent.Width;
+          source_frame.depth_view_offset_y = static_cast<float>(native_contract.depth_y) / extent.Height;
+        }
+      }
+      const auto estimated = slot->temporal->module->record(slot->temporal->native, &source_frame, &slot->temporal_output);
+      if (estimated == temporal_backend::Result::READY || estimated == temporal_backend::Result::WARMING) {
+        if (estimate_nr && slot->temporal_output.motion_ready && (guides == nullptr || guides->motion == nullptr)) {
+          target.temporal_confidence = slot->temporal_output.confidence;
+          motion = slot->temporal_output.motion;
+          block.Set(NVSDK_NGX_Parameter_MotionVectors, motion);
+        }
+        if (estimate_nr && slot->temporal_output.depth_ready && (guides == nullptr || guides->depth == nullptr)) {
+          depth = slot->temporal_output.depth;
+          block.Set(NVSDK_NGX_Parameter_Depth, depth);
+        }
+      } else {
+        stream.temporal.reset();
+      }
+    }
+  }
+  const std::array temporal_models{stream.Handle(), stream.Handle(true)};
+  ObserveTemporalGuideSources(temporal_models, &stream.temporal_guide_sources,
+      static_cast<uint8_t>((guides != nullptr && guides->motion != nullptr ? 1u : 0u)
+          | (guides != nullptr && guides->depth != nullptr ? 2u : 0u)
+          | (estimate_nr && slot->temporal_output.motion_ready && (guides == nullptr || guides->motion == nullptr) ? 4u : 0u)
+          | (estimate_nr && slot->temporal_output.depth_ready && (guides == nullptr || guides->depth == nullptr) ? 8u : 0u)));
   // Our own list has no host state for the restore-target gate to wait on.
   gate_ever_opened.store(true, std::memory_order_relaxed);
   bool touched = false;
@@ -3941,7 +4079,16 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   if (base_frame && recording.model_invoked && !recording.output_ready) return false;
   std::unique_lock<std::shared_mutex> present_order;
   bool frame_ordered = false;
-  if (base_frame || identified_frame) {
+  const bool observed_application_source = !base_frame && target.temporal_source_generation != 0
+      && target.temporal_source_sequence != 0 && static_cast<bool>(target.ordinary_attempt)
+      && stream.application_output == target.adaptive_output;
+  if (observed_application_source) {
+    const auto owner = ordinary_present_attempts.find(reinterpret_cast<const void*>(target.ordinary_attempt.owner));
+    frame_ordered = owner != ordinary_present_attempts.end() && owner->second.attempt == target.ordinary_attempt
+        && owner->second.pre_effects_full_color && owner->second.queue ==
+            reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(native_queue));
+  }
+  if (base_frame || (identified_frame && !observed_application_source)) {
     if (base_order != nullptr && guides != nullptr) {
       present_order = std::unique_lock(base_order->submit_mutex, std::try_to_lock);
       frame_ordered = present_order && base_order->entered.load() == guides->base_frame.queue_entry;
@@ -3963,7 +4110,9 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   }
   // Add-on work recorded earlier through ReShade's immediate list keeps its
   // place ahead of NR.
-  if (queue != nullptr && !base_frame && !identified_frame) queue->flush_immediate_command_list();
+  if (queue != nullptr && !base_frame && (!identified_frame || observed_application_source)) {
+    queue->flush_immediate_command_list();
+  }
   ID3D12CommandList* list = slot->list;
   renodx::utils::directx::NativeFromReShadeProxy(&list);
   const uint32_t depth_current = (frame_ordered ? 1u : 0u);
@@ -4007,6 +4156,23 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   submitted = true;
   slot->value = ++present_ring.submitted;
   const bool signaled = SUCCEEDED(native_queue->Signal(present_ring.fence, slot->value));
+  if (signaled && slot->temporal != nullptr && slot->temporal->native != nullptr) {
+    const temporal_backend::SubmittedDx12 temporal_submission{.fence = present_ring.fence, .value = slot->value,
+        .source_generation = slot->temporal_output.source_generation,
+        .source_sequence = slot->temporal_output.source_sequence,
+        .slot = static_cast<uint32_t>(slot - present_ring.slots)};
+    slot->temporal->module->commit(slot->temporal->native, &temporal_submission);
+  }
+  if (signaled && target.temporal_delivery != nullptr) {
+    auto& published = *target.temporal_delivery;
+    published.edited = frame_ordered && recording.output_ready && recording.group_complete;
+    if (slot->temporal != nullptr && slot->temporal_output.source_sequence != 0) {
+      published.context = slot->temporal;
+      published.guides = slot->temporal_output;
+      published.fence = present_ring.fence;
+      published.value = slot->value;
+    }
+  }
   const fg::xefg::OrdinarySubmissionFact submission_fact{
       .reason = (signaled ? "submitted" : "signal_failed"), .recording = submission::RecordingIdentity(slot->list),
       .queue = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(native_queue)),
@@ -4106,8 +4272,10 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   } else if (!identified_frame && stream.base_frame_epoch != 0) {
     stream.base_history_unbound = true;
   }
-  if (guides != nullptr) {
-    stream.consumed_serial = guides->serial;
+  if (guides != nullptr) stream.consumed_serial = guides->serial;
+  if ((stream.temporal_guide_sources & 12u) != 0) {
+    present_guides_estimated.fetch_add(1, std::memory_order_relaxed);
+  } else if (guides != nullptr) {
     present_guides_real.fetch_add(1, std::memory_order_relaxed);
   } else {
     present_guides_neutral.fetch_add(1, std::memory_order_relaxed);
@@ -4418,13 +4586,133 @@ inline void UnhookNativePremiseBarriers() {
 }
 #endif
 
+using NativeMediaClearFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, D3D12_CPU_DESCRIPTOR_HANDLE,
+                                                    const FLOAT[4], UINT, const D3D12_RECT*);
+inline void* real_native_media_color_clear = nullptr;
+inline detour_guard::Record native_media_color_clear_hook;
+
+struct MediaColorViews {
+  ID3D12Device* native = nullptr;
+  std::unordered_map<uint64_t, uint64_t> registered_targets;
+};
+inline std::shared_mutex media_color_device_mutex;
+inline std::unordered_map<reshade::api::device*, MediaColorViews> media_color_devices;
+inline std::unordered_map<const ID3D12CommandList*, reshade::api::device*> media_color_lists;
+
+inline void RememberMediaColorDevice(reshade::api::device* device) {
+  auto* native = reinterpret_cast<ID3D12Device*>(device->get_native());
+  if (native == nullptr) return;
+  renodx::utils::directx::NativeFromReShadeProxy(&native);
+  std::unique_lock lock(media_color_device_mutex);
+  media_color_devices.insert_or_assign(device, MediaColorViews{.native = native});
+}
+
+inline void ForgetMediaColorDevice(reshade::api::device* device) {
+  std::unique_lock lock(media_color_device_mutex);
+  std::erase_if(media_color_lists, [device](const auto& entry) { return entry.second == device; });
+  media_color_devices.erase(device);
+}
+
+inline void RememberMediaColorList(reshade::api::command_list* commands) {
+  if (commands == nullptr) return;
+  auto* device = commands->get_device();
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
+  const auto* native = reinterpret_cast<const ID3D12CommandList*>(commands->get_native());
+  if (native == nullptr) return;
+  std::unique_lock lock(media_color_device_mutex);
+  if (media_color_devices.contains(device)) {
+    media_color_lists.insert_or_assign(native, device);
+  }
+}
+
+inline void ForgetMediaColorList(const ID3D12CommandList* list) {
+  std::unique_lock lock(media_color_device_mutex);
+  media_color_lists.erase(list);
+}
+
+inline void RememberMediaColorView(reshade::api::device* device, reshade::api::resource resource,
+                                   reshade::api::resource_usage usage, const reshade::api::resource_view_desc&,
+                                   reshade::api::resource_view view) {
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12
+      || usage != reshade::api::resource_usage::render_target || view.handle == 0) return;
+  std::unique_lock lock(media_color_device_mutex);
+  if (auto found = media_color_devices.find(device); found != media_color_devices.end()) {
+    found->second.registered_targets.insert_or_assign(view.handle, resource.handle);
+  }
+}
+
+inline void ForgetMediaColorResource(reshade::api::device* device, reshade::api::resource resource) {
+  if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12 || resource.handle == 0) return;
+  std::unique_lock lock(media_color_device_mutex);
+  if (auto found = media_color_devices.find(device); found != media_color_devices.end()) {
+    // The host does not publish D3D12 descriptor destruction events.
+    std::erase_if(found->second.registered_targets,
+                  [resource](const auto& entry) { return entry.second == resource.handle; });
+  }
+}
+
+inline void STDMETHODCALLTYPE HookedNativeMediaColorClear(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE descriptor,
+                                                          const FLOAT color[4], UINT rect_count, const D3D12_RECT* rects) {
+  const PresentCommandScope clear_scope;
+  reinterpret_cast<NativeMediaClearFn>(real_native_media_color_clear)(list, descriptor, color, rect_count, rects);
+  if (!clear_scope.outermost || !temporal_media::registry.HasBindings()
+      || descriptor.ptr == 0 || color == nullptr || (rect_count != 0 && rects == nullptr)) return;
+  CallbackScope callback;
+  if (!callback) return;
+  GuardHook([&] {
+    if (SuppressCommandStateObservation()) return;
+    std::shared_lock lock(media_color_device_mutex);
+    const auto list_owner = media_color_lists.find(list);
+    if (list_owner == media_color_lists.end()) return;
+    auto* device = list_owner->second;
+    const auto owner = media_color_devices.find(device);
+    if (owner == media_color_devices.end() || !owner->second.registered_targets.contains(descriptor.ptr)) return;
+    const reshade::api::resource_view view{descriptor.ptr};
+
+    // Registration only proves the host knows this slot. Resolve the actual
+    // current view through the host after native Clear; RTV copies can rebind it.
+    const auto resource = device->get_resource_from_view(view);
+    if (resource.handle == 0) return;
+    const auto view_desc = device->get_resource_view_desc(view);
+    using View = reshade::api::resource_view_type;
+    if (view_desc.type != View::texture_2d && view_desc.type != View::texture_2d_array
+        && view_desc.type != View::texture_2d_multisample && view_desc.type != View::texture_2d_multisample_array) return;
+    auto* target = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(resource.handle));
+    const auto desc = target->GetDesc();
+    const auto mip = view_desc.texture.first_level;
+    const auto first = view_desc.texture.first_layer;
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || mip >= desc.MipLevels
+        || first >= desc.DepthOrArraySize) return;
+    // ReShade's portable view description does not retain a plane index.
+    D3D12_FEATURE_DATA_FORMAT_INFO format{.Format = desc.Format};
+    if (FAILED(owner->second.native->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &format, sizeof(format)))
+        || format.PlaneCount != 1) return;
+    lock.unlock();
+    const auto inferred_default = view_desc.texture.layer_count == UINT32_MAX;
+    const auto array_view = view_desc.type == View::texture_2d_array || view_desc.type == View::texture_2d_multisample_array;
+    const auto layers = ((inferred_default || array_view)
+                             ? (std::min)(view_desc.texture.layer_count, static_cast<uint32_t>(desc.DepthOrArraySize) - first)
+                             : 1u);
+    for (uint32_t layer = 0; layer < layers; ++layer) {
+      temporal_media::native_color_writes.Clear(list,
+                                                {.handle = static_cast<uintptr_t>(resource.handle), .subresource = mip + ((first + layer) * desc.MipLevels)},
+                                                std::span<const D3D12_RECT>(rects, rect_count));
+    }
+  });
+}
+
 inline void STDMETHODCALLTYPE HookedMixedCopyResource(ID3D12GraphicsCommandList* list,
-    ID3D12Resource* destination, ID3D12Resource* source) {
+                                                      ID3D12Resource* destination, ID3D12Resource* source) {
   const PresentCommandScope copy_scope;
   real_mixed_copy_resource(list, destination, source);
   if (!copy_scope.outermost) return;
   CallbackScope callback;
-  if (callback) GuardHook([&] { ObservePresentSourceCopy(list, source, destination, true); });
+  if (callback) GuardHook([&] {
+    if (!SuppressCommandStateObservation()) {
+      temporal_media::native_color_writes.Copy(list, source, destination, UINT32_MAX, UINT32_MAX, nullptr);
+    }
+    ObservePresentSourceCopy(list, source, destination, true);
+  });
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (auto* tag = native_ui_alpha_observation::TagCopy::active) {
     GuardHook([&] { tag->Record(list, source, destination, true); });
@@ -4449,7 +4737,14 @@ inline void STDMETHODCALLTYPE HookedMixedCopyRegion(ID3D12GraphicsCommandList* l
       && source->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && source->SubresourceIndex == 0
       && destination->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && destination->SubresourceIndex == 0;
   CallbackScope callback;
-  if (callback) GuardHook([&] { ObservePresentSourceCopy(list, source->pResource, destination->pResource, full); });
+  if (callback) GuardHook([&] {
+    if (x == 0 && y == 0 && z == 0 && source->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
+        && destination->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && !SuppressCommandStateObservation()) {
+      temporal_media::native_color_writes.Copy(list, source->pResource, destination->pResource,
+          source->SubresourceIndex, destination->SubresourceIndex, box);
+    }
+    ObservePresentSourceCopy(list, source->pResource, destination->pResource, full);
+  });
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (auto* tag = native_ui_alpha_observation::TagCopy::active) {
     GuardHook([&] { tag->Record(list, source->pResource, destination->pResource, full); });
@@ -4465,13 +4760,22 @@ inline void STDMETHODCALLTYPE HookedMixedCopyRegion(ID3D12GraphicsCommandList* l
 }
 inline bool InstallMixedPresentCopyHooks(ID3D12GraphicsCommandList* list, [[maybe_unused]] bool ui_alpha_only) {
   std::lock_guard lock(mixed_copy_hook_mutex);
+  renodx::utils::directx::NativeFromReShadeProxy(&list);
+  if (list == nullptr) return false;
+  if (native_media_color_clear_hook.target == nullptr) {
+    constexpr size_t CLEAR_TARGET_SLOT = 48;
+    real_native_media_color_clear = (*reinterpret_cast<void***>(list))[CLEAR_TARGET_SLOT];
+    const detour_guard::Hook hook{
+        .name = "D3D12 native media color clear", .real = &real_native_media_color_clear, .detour = reinterpret_cast<void*>(&HookedNativeMediaColorClear), .record = &native_media_color_clear_hook};
+    size_t failed = 0;
+    detour_guard::AttachAll(std::span(&hook, 1), &failed);
+  }
   if (mixed_copy_hooks_installed) {
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (!ui_alpha_only) ui_alpha_only_copy_hooks.store(false, std::memory_order_relaxed);
 #endif
     return true;
   }
-  renodx::utils::directx::NativeFromReShadeProxy(&list);
   auto** table = *reinterpret_cast<void***>(list);
   real_mixed_copy_resource = reinterpret_cast<MixedCopyResourceFn>(table[kCmdSlotCopyResource]);
   real_mixed_copy_region = reinterpret_cast<MixedCopyRegionFn>(table[kCmdSlotCopyTextureRegion]);
@@ -4497,6 +4801,7 @@ inline void UnhookMixedPresentCopyHooks() {
   UnhookNativePremiseBarriers();
 #endif
   std::lock_guard lock(mixed_copy_hook_mutex);
+  detour_guard::Detach({.name = "D3D12 native media color clear", .real = &real_native_media_color_clear, .detour = reinterpret_cast<void*>(&HookedNativeMediaColorClear), .record = &native_media_color_clear_hook});
   if (!mixed_copy_hooks_installed) return;
   std::lock_guard transaction(renodx::utils::vtable::TransactionMutex());
   if (!renodx::utils::vtable::BeginTransaction()) return;
@@ -5482,8 +5787,7 @@ inline void RunPresentPath(
   }
   DrainPresentRetired();
   if (!d3d11) {
-    const bool ring_ready = EnsureOrdinaryPresentRing(back,
-        reinterpret_cast<IUnknown*>(api_device->get_native()));
+    const bool ring_ready = EnsureOrdinaryPresentRing(back, reinterpret_cast<IUnknown*>(api_device->get_native()));
     if (!ring_ready) {
       // A present without its ring cannot run NR, like one whose swapchain
       // cannot be served, and falls back the same way: the evaluates run the
@@ -5932,7 +6236,9 @@ inline void RunPresentPath(
                " complete capture instead of waiting for it on the GPU, which would"
                " deadlock both queues (present[in_flight=])");
   }
-  if (guides == nullptr && guides_mode == kPresentGuidesRequired) {
+  if (guides_mode == kPresentGuidesRequired && (guides == nullptr
+      || (d3d11 ? guides->motion11 == nullptr || guides->depth11 == nullptr
+                 : guides->motion == nullptr || guides->depth == nullptr))) {
     if (comparing_clean_frame) {
       // In flight on a game's other queue is not proof of an untouched
       // presented source. Keep the request armed until that raw frame's
@@ -5949,6 +6255,13 @@ inline void RunPresentPath(
     // Only the accepted request-stamped, presentation-ordered passthrough
     // frame retires the uncertainty from an earlier inline fallback.
     present_inline_fallback_pending = false;
+  }
+  if (guides_mode == kPresentGuidesOptional && guides != nullptr && stream.fg_multiplier == 1
+      && stream.temporal_source_new && identified.guides != guides && guides->serial == stream.consumed_serial) {
+    // A previous source's guides are not current merely because the game
+    // has stopped updating SR while it presents a new scene or video.
+    guides = nullptr;
+    waits.clear();
   }
   const bool new_frame = guides != nullptr && guides->serial != stream.consumed_serial;
   if (present_frames.load() == 1 && guides != nullptr && !new_frame) {
@@ -5969,7 +6282,7 @@ inline void RunPresentPath(
     CountNrDecline(NrDeclineReason::kPresentBusy);
     return;
   }
-  if (!late_bridge && !deferred && d3d11 && guides == nullptr
+  if (!stream.temporal_fg_owner && !late_bridge && !deferred && d3d11 && guides == nullptr
       && guides_mode == kPresentGuidesOptional && !auto_fallback
       && hook_point.load(std::memory_order_relaxed) == kHookPresent
       && fg::xefg::OrdinarySdkInactive(ordinary_access) && output && !screenshot::HasPending()) {
@@ -5991,7 +6304,7 @@ inline void RunPresentPath(
       }
     }
   }
-  if (guides == nullptr && d3d11) {
+  if (d3d11 && (guides == nullptr || guides->motion11 == nullptr || guides->depth11 == nullptr)) {
     // The same neutral guides on the swapchain's native D3D11 device,
     // cleared to zero once (D3D11 leaves a texture created without data
     // undefined); the bridge copies them into its twins like a capture.
@@ -6034,7 +6347,8 @@ inline void RunPresentPath(
           reinterpret_cast<uintptr_t>(swapchain), back_width, back_height)
       : std::nullopt);
   target.warm_neutral_guides = warm_neutral_contract.has_value();
-  if (!d3d11 && guides == nullptr && !target.warm_neutral_guides) {
+  if (!d3d11 && (guides == nullptr || guides->motion == nullptr || guides->depth == nullptr)
+      && !target.warm_neutral_guides) {
     // Neutral guides at the back buffer's size: zero-initialized committed
     // textures (no render-target or depth flags), so zero motion and depth
     // 0, which DepthInverted below reads as the far plane.
@@ -6063,28 +6377,40 @@ inline void RunPresentPath(
     ResetPresentStreamHistory(&stream, kResetSourceChange);
   }
 
-  ID3D12Resource* motion = (guides != nullptr ? guides->motion : stream.neutral_motion);
-  ID3D12Resource* depth = (guides != nullptr ? guides->depth : stream.neutral_depth);
+  ID3D12Resource* motion = (guides != nullptr && guides->motion != nullptr ? guides->motion : stream.neutral_motion);
+  ID3D12Resource* depth = (guides != nullptr && guides->depth != nullptr ? guides->depth : stream.neutral_depth);
   if (target.warm_neutral_guides) {
     motion = stream.warm_neutral_guides.motion;
     depth = stream.warm_neutral_guides.depth;
   }
   ID3D11Texture2D* const motion11 =
-      guides != nullptr ? guides->motion11 : stream.neutral_motion11;
-  ID3D11Texture2D* const depth11 = guides != nullptr ? guides->depth11 : stream.neutral_depth11;
+      guides != nullptr && guides->motion11 != nullptr ? guides->motion11 : stream.neutral_motion11;
+  ID3D11Texture2D* const depth11 = guides != nullptr && guides->depth11 != nullptr ? guides->depth11 : stream.neutral_depth11;
   const FeatureState neutral_contract = [&] {
     FeatureState contract;
     contract.input_width = back_width;
     contract.input_height = back_height;
     contract.has_motion_scale_x = true;
     contract.has_motion_scale_y = true;
-    contract.motion_scale_x = static_cast<float>(back_width);
-    contract.motion_scale_y = static_cast<float>(back_height);
+    contract.motion_scale_x = static_cast<float>(contract.input_width);
+    contract.motion_scale_y = static_cast<float>(contract.input_height);
     contract.create_flags = NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
     return contract;
   }();
-  const FeatureState& contract = (guides != nullptr ? guides->contract
+  FeatureState contract = (guides != nullptr ? guides->contract
       : (warm_neutral_contract ? *warm_neutral_contract : neutral_contract));
+  if (guides != nullptr && (d3d11 ? guides->motion11 == nullptr : guides->motion == nullptr)) {
+    contract.motion_x = contract.motion_y = 0;
+    contract.motion_scale_x = static_cast<float>(back_width);
+    contract.motion_scale_y = static_cast<float>(back_height);
+    contract.has_motion_scale_x = contract.has_motion_scale_y = true;
+    contract.create_flags &= ~NVSDK_NGX_DLSS_Feature_Flags_MVJittered;
+    contract.create_flags |= NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
+  }
+  if (guides != nullptr && (d3d11 ? guides->depth11 == nullptr : guides->depth == nullptr)) {
+    contract.depth_x = contract.depth_y = 0;
+    contract.create_flags |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
+  }
   // Optional guides can alternate while a capture is in flight. Keep the two
   // incompatible model contracts resident instead of cold-creating on each
   // transition; their temporal histories still reset on source changes.
@@ -6101,6 +6427,26 @@ inline void RunPresentPath(
       motion_share, new_frame ? contract.frame_reset : 0, neutral_model,
       guides != nullptr ? guides->source_handle : nullptr);
   target.workset_key = reinterpret_cast<const ID3D12Resource*>(&stream);
+  const auto& temporal_pair = stream.temporal_source.pair;
+  if (stream.temporal_source_new && temporal_guides::Known(temporal_pair.current) && stream.fg_multiplier == 1) {
+    target.temporal_source_generation = stream.temporal_epoch;
+    target.temporal_source_sequence = temporal_pair.current.source.sequence;
+    target.temporal_source_time_ns = stream.application_time_ns;
+    target.temporal_visible = temporal_pair.current.region;
+    target.temporal_reset = !temporal_pair.continuous;
+    target.temporal_fg_consumer = (stream.temporal_fg_owner || stream.temporal_provider_consumer)
+        && independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+    target.temporal_delivery = &stream.temporal_delivery;
+    if (!present_frame_policy::Known(target.base_frame)) {
+      const auto group = RequestedStagePlan().At(stage_plan::Stage::PRESENT);
+      target.base_frame = temporal_pair.current.source;
+      target.base_frame.pass_begin = group.begin;
+      target.base_frame.pass_count = group.count;
+      target.base_frame.roles = static_cast<uint32_t>(((uint64_t{1} << group.count) - 1) << group.begin);
+    }
+  }
+  target.temporal_native_motion = guides != nullptr && (d3d11 ? guides->motion11 != nullptr : guides->motion != nullptr);
+  target.temporal_native_depth = guides != nullptr && (d3d11 ? guides->depth11 != nullptr : guides->depth != nullptr);
   target.guide_serial = (guides != nullptr ? guides->serial : 0u);
   // This route observes SR-to-BB correspondence independently of x2 eligibility.
   if (!d3d11 && ordinary_base_frames && target.hdr_mode == 1
@@ -6139,11 +6485,17 @@ inline void RunPresentPath(
     context->Release();
     if (!delivered) return;
     lock.emplace(runtime_mutex);
+    if (target.temporal_delivery != nullptr) target.temporal_delivery->edited = true;
     gap.ran = true;
     ++stream.nr_presents;
     if (serial != 0) stream.consumed_serial = serial;
-    (serial != 0 ? present_guides_real : present_guides_neutral)
-        .fetch_add(1, std::memory_order_relaxed);
+    if (target.temporal_delivery != nullptr && target.temporal_delivery->nr_used_estimated_guides) {
+      present_guides_estimated.fetch_add(1, std::memory_order_relaxed);
+    } else if (serial != 0) {
+      present_guides_real.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      present_guides_neutral.fetch_add(1, std::memory_order_relaxed);
+    }
     return;
   }
 

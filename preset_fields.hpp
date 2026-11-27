@@ -130,6 +130,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       RENODX_DLSS5_PRESET_PASS_RULES(4),
 
       {.key = "NRHookPoint", .label = "Hook point", .group = "Hook", .minimum = 0, .maximum = 2, .category = FieldRule::QUALITY},
+      {.key = "NRIndependentFG", .label = "Independent frame generation", .group = "Hook", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRPresentGuides", .label = "Depth and motion", .group = "Hook", .minimum = 0, .maximum = 2, .category = FieldRule::COMPATIBILITY},
       {.key = "NRPresentEncoding", .label = "Frame encoding", .group = "HDR", .minimum = 0, .maximum = 3, .category = FieldRule::COMPATIBILITY},
       {.key = "NRPresentWhiteNits", .label = "HDR paper white", .group = "HDR", .minimum = 0, .maximum = 10000, .category = FieldRule::COMPATIBILITY},

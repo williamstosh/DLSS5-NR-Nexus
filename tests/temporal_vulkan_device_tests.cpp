@@ -1,0 +1,308 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#define VK_NO_PROTOTYPES
+#define VK_USE_PLATFORM_WIN32_KHR
+#include <d3d12sdklayers.h>
+#include <windows.h>
+#include <vulkan/vulkan.h>
+#include <nvsdk_ngx_vk.h>
+
+#include <algorithm>
+#include <cstring>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "../temporal/vk_device.hpp"
+#include "../temporal/vk_interop.hpp"
+
+namespace temporal = renodx::addons::dlss5::temporal::vulkan;
+
+int wmain(int argument_count, wchar_t** arguments) {
+  const auto require = [](bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+  };
+  try {
+    HMODULE loader = LoadLibraryW(L"vulkan-1.dll");
+    require(loader != nullptr, "Vulkan loader unavailable");
+    const auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr"));
+    require(gipa != nullptr, "Vulkan GIPA unavailable");
+    const auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    const VkApplicationInfo application{.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "temporal-vulkan-device-test", .apiVersion = VK_API_VERSION_1_3};
+    const VkInstanceCreateInfo instance_info{.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &application};
+    VkInstance instance = VK_NULL_HANDLE;
+    require(create_instance(&instance_info, nullptr, &instance) == VK_SUCCESS, "Native Vulkan instance failed");
+    const auto enumerate_physical = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(gipa(instance, "vkEnumeratePhysicalDevices"));
+    const auto physical_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(gipa(instance, "vkGetPhysicalDeviceProperties"));
+    const auto enumerate_extensions = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(gipa(instance, "vkEnumerateDeviceExtensionProperties"));
+    const auto queue_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(gipa(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
+    const auto create_device = reinterpret_cast<PFN_vkCreateDevice>(gipa(instance, "vkCreateDevice"));
+    const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(instance, "vkGetDeviceProcAddr"));
+    uint32_t count = 0;
+    require(enumerate_physical(instance, &count, nullptr) == VK_SUCCESS && count != 0, "No native Vulkan physical device");
+    std::vector<VkPhysicalDevice> physicals(count);
+    require(enumerate_physical(instance, &count, physicals.data()) == VK_SUCCESS, "Physical-device enumeration failed");
+    VkPhysicalDevice physical = physicals.front();
+    for (const auto candidate : physicals) {
+      VkPhysicalDeviceProperties properties{};
+      physical_properties(candidate, &properties);
+      if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { physical = candidate; break; }
+    }
+    VkPhysicalDeviceProperties properties{};
+    physical_properties(physical, &properties);
+    std::cout << "GPU=" << properties.deviceName << " api=" << VK_VERSION_MAJOR(properties.apiVersion)
+              << '.' << VK_VERSION_MINOR(properties.apiVersion) << " driver=" << properties.driverVersion << '\n';
+    require(enumerate_extensions(physical, nullptr, &count, nullptr) == VK_SUCCESS, "Extension count failed");
+    std::vector<VkExtensionProperties> available(count);
+    require(enumerate_extensions(physical, nullptr, &count, available.data()) == VK_SUCCESS, "Extension enumeration failed");
+    queue_properties(physical, &count, nullptr);
+    std::vector<VkQueueFamilyProperties> families(count);
+    queue_properties(physical, &count, families.data());
+    uint32_t graphics = UINT32_MAX;
+    for (uint32_t index = 0; index < families.size(); ++index) {
+      std::cout << "queue_family=" << index << " flags=" << families[index].queueFlags << " count=" << families[index].queueCount << '\n';
+      if (graphics == UINT32_MAX && (families[index].queueFlags & 3u) == 3u) graphics = index;
+    }
+    require(graphics != UINT32_MAX, "No native graphics/compute queue family");
+    const float priority = 1.f;
+    const VkDeviceQueueCreateInfo queue_info{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = graphics, .queueCount = 1, .pQueuePriorities = &priority};
+    const char* initial_extensions[]{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    const VkDeviceCreateInfo original{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue_info,
+        .enabledExtensionCount = 1, .ppEnabledExtensionNames = initial_extensions};
+    temporal::DeviceCreation prepared(original);
+    std::vector<std::string> required{"VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32"};
+    HMODULE runtime = nullptr;
+    if (argument_count > 1) {
+      runtime = LoadLibraryExW(arguments[1], nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+      require(runtime != nullptr, "Specified real NR runtime unavailable");
+      const auto query = reinterpret_cast<decltype(&NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements)>(
+          GetProcAddress(runtime, "NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements"));
+      require(query != nullptr, "Real feature-18 requirement export missing");
+      NVSDK_NGX_FeatureDiscoveryInfo discovery{};
+      discovery.SDKVersion = NVSDK_NGX_Version_API;
+      discovery.FeatureID = static_cast<NVSDK_NGX_Feature>(18);
+      discovery.Identifier.IdentifierType = NVSDK_NGX_Application_Identifier_Type_Application_Id;
+      discovery.Identifier.v.ApplicationId = 0x0;
+      discovery.ApplicationDataPath = L".";
+      VkExtensionProperties* requested = nullptr;
+      uint32_t requested_count = 0;
+      const auto result = query(instance, physical, &discovery, &requested_count, &requested);
+      std::cout << "feature18_pre_device_query=" << std::hex << static_cast<uint32_t>(result) << std::dec << '\n';
+      require(NVSDK_NGX_SUCCEED(result), "Real feature-18 pre-device query failed");
+      require(requested_count == 0 || requested != nullptr, "Invalid NR requirements output");
+      for (uint32_t index = 0; index < requested_count; ++index) {
+        required.emplace_back(requested[index].extensionName);
+        std::cout << "feature18_extension=" << required.back() << '\n';
+      }
+    }
+    prepared.AddExtensions(required, available);
+    require(prepared.unavailable.empty(), "Real feature-18 device extension unsupported");
+    require(std::ranges::find(prepared.extensions, VK_KHR_SWAPCHAIN_EXTENSION_NAME) != prepared.extensions.end(), "Original game extension lost");
+    prepared.ReservePresentationQueues(families);
+    require(prepared.game_family != UINT32_MAX && prepared.present_index != UINT32_MAX, "No reserved SDK queue on native device");
+    require(queue_info.queueCount == 1 && queue_info.pQueuePriorities[0] == 1.f, "Input queue descriptor was modified");
+    VkDevice device = VK_NULL_HANDLE;
+    require(create_device(physical, &prepared.info, nullptr, &device) == VK_SUCCESS, "Native augmented device creation failed");
+    const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(device, "vkGetDeviceQueue"));
+    VkQueue game_queue = VK_NULL_HANDLE, present_queue = VK_NULL_HANDLE, acquire_queue = VK_NULL_HANDLE;
+    get_queue(device, graphics, 0, &game_queue);
+    get_queue(device, prepared.game_family, prepared.present_index, &present_queue);
+    get_queue(device, prepared.game_family, prepared.acquire_index, &acquire_queue);
+    require(game_queue != VK_NULL_HANDLE && present_queue != VK_NULL_HANDLE && acquire_queue != VK_NULL_HANDLE
+        && game_queue != present_queue && game_queue != acquire_queue && present_queue != acquire_queue,
+        "SDK queues are not independent of the application queue");
+    for (const char* name : {"vkCreateSwapchainKHR", "vkGetSwapchainImagesKHR", "vkAcquireNextImageKHR", "vkQueuePresentKHR", "vkDestroySwapchainKHR"}) {
+      require(gdpa(device, name) != nullptr, "Native WSI command missing");
+    }
+    {
+      Microsoft::WRL::ComPtr<ID3D12Debug> debug;
+      if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
+      namespace interop = renodx::addons::dlss5::temporal_backend::vulkan;
+      const interop::Device descriptor{.instance = instance, .physical = physical, .device = device,
+          .instance_proc = gipa, .device_proc = gdpa, .queue_family = graphics};
+      interop::InteropDevice shared_device(descriptor);
+      interop::SharedBuffer shared(&shared_device, 1024);
+      interop::SharedFence shared_fence(&shared_device);
+      const auto native = [&]<typename T>(const char* name) { return reinterpret_cast<T>(gdpa(device, name)); };
+      const auto create_pool = native.template operator()<PFN_vkCreateCommandPool>("vkCreateCommandPool");
+      const auto allocate_commands = native.template operator()<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers");
+      const auto begin = native.template operator()<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer");
+      const auto end = native.template operator()<PFN_vkEndCommandBuffer>("vkEndCommandBuffer");
+      const auto barrier = native.template operator()<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+      const auto fill = native.template operator()<PFN_vkCmdFillBuffer>("vkCmdFillBuffer");
+      const auto submit = native.template operator()<PFN_vkQueueSubmit>("vkQueueSubmit");
+      const VkCommandPoolCreateInfo pool_info{.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+          .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = graphics};
+      VkCommandPool pool = VK_NULL_HANDLE;
+      require(create_pool(device, &pool_info, nullptr, &pool) == VK_SUCCESS, "Interop Vulkan command pool failed");
+      const VkCommandBufferAllocateInfo commands_info{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+          .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+      VkCommandBuffer commands = VK_NULL_HANDLE;
+      require(allocate_commands(device, &commands_info, &commands) == VK_SUCCESS, "Interop Vulkan commands failed");
+      const VkCommandBufferBeginInfo begin_info{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+          .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+      require(begin(commands, &begin_info) == VK_SUCCESS, "Interop first begin failed");
+      VkBufferMemoryBarrier ownership{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+          .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL, .dstQueueFamilyIndex = graphics,
+          .buffer = shared.buffer, .offset = 0, .size = shared.bytes};
+      barrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+          0, nullptr, 1, &ownership, 0, nullptr);
+      fill(commands, shared.buffer, 0, shared.bytes, 0x12345678u);
+      ownership.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; ownership.dstAccessMask = 0;
+      ownership.srcQueueFamilyIndex = graphics; ownership.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+      barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+          0, nullptr, 1, &ownership, 0, nullptr);
+      require(end(commands) == VK_SUCCESS, "Interop first end failed");
+      uint64_t external_value = 1;
+      const VkD3D12FenceSubmitInfoKHR signal_values{.sType = VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR,
+          .signalSemaphoreValuesCount = 1, .pSignalSemaphoreValues = &external_value};
+      const VkSubmitInfo vk_submit{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &signal_values,
+          .commandBufferCount = 1, .pCommandBuffers = &commands,
+          .signalSemaphoreCount = 1, .pSignalSemaphores = &shared_fence.semaphore};
+      require(submit(game_queue, 1, &vk_submit, VK_NULL_HANDLE) == VK_SUCCESS, "Vulkan external-fence source submit failed");
+      Microsoft::WRL::ComPtr<ID3D12CommandQueue> dx_queue;
+      Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+      Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+      Microsoft::WRL::ComPtr<ID3D12Fence> completed;
+      const D3D12_COMMAND_QUEUE_DESC queue_description{};
+      require(SUCCEEDED(shared_device.dx12->CreateCommandQueue(&queue_description, IID_PPV_ARGS(&dx_queue)))
+          && SUCCEEDED(shared_device.dx12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))
+          && SUCCEEDED(shared_device.dx12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)))
+          && SUCCEEDED(shared_device.dx12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&completed))), "Interop D3D12 submission objects failed");
+      const D3D12_HEAP_PROPERTIES read_heap{.Type = D3D12_HEAP_TYPE_READBACK};
+      const D3D12_RESOURCE_DESC buffer_description{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+          .Width = shared.bytes, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
+          .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+      Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+      require(SUCCEEDED(shared_device.dx12->CreateCommittedResource(&read_heap, D3D12_HEAP_FLAG_NONE,
+          &buffer_description, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))), "Interop D3D12 readback failed");
+      shared.Transition(list.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+      list->CopyBufferRegion(readback.Get(), 0, shared.dx12.Get(), 0, shared.bytes);
+      shared.Transition(list.Get(), D3D12_RESOURCE_STATE_COMMON);
+      require(SUCCEEDED(list->Close()) && SUCCEEDED(dx_queue->Wait(shared_fence.dx12.Get(), 1)), "D3D12 wait for real Vulkan source failed");
+      ID3D12CommandList* dx_commands[]{list.Get()};
+      dx_queue->ExecuteCommandLists(1, dx_commands);
+      require(SUCCEEDED(dx_queue->Signal(completed.Get(), 1)), "Interop D3D12 readback signal failed");
+      HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+      require(event != nullptr && SUCCEEDED(completed->SetEventOnCompletion(1, event))
+          && WaitForSingleObject(event, 10000) == WAIT_OBJECT_0, "Interop D3D12 source completion failed");
+      uint32_t* mapped = nullptr;
+      const D3D12_RANGE read_range{0, 1024};
+      require(SUCCEEDED(readback->Map(0, &read_range, reinterpret_cast<void**>(&mapped))), "Interop source map failed");
+      for (uint32_t index = 0; index < 256; ++index) require(mapped[index] == 0x12345678u, "Vulkan->D3D12 shared GPU bytes mismatch");
+      readback->Unmap(0, nullptr);
+      std::cout << "Vulkan_to_D3D12_shared_bytes=1024 matches=256 gpu_fence_value=1\n";
+      const D3D12_HEAP_PROPERTIES upload_heap{.Type = D3D12_HEAP_TYPE_UPLOAD};
+      Microsoft::WRL::ComPtr<ID3D12Resource> upload;
+      require(SUCCEEDED(shared_device.dx12->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE,
+          &buffer_description, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload))), "Interop reverse upload failed");
+      const D3D12_RANGE no_read{0, 0};
+      require(SUCCEEDED(upload->Map(0, &no_read, reinterpret_cast<void**>(&mapped))), "Interop reverse upload map failed");
+      for (uint32_t index = 0; index < 256; ++index) mapped[index] = 0xBAADF00Du;
+      upload->Unmap(0, nullptr);
+      require(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)), "Interop reverse D3D12 reset failed");
+      shared.Transition(list.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+      list->CopyBufferRegion(shared.dx12.Get(), 0, upload.Get(), 0, shared.bytes);
+      shared.Transition(list.Get(), D3D12_RESOURCE_STATE_COMMON);
+      require(SUCCEEDED(list->Close()), "Interop reverse list close failed");
+      dx_queue->ExecuteCommandLists(1, dx_commands);
+      require(SUCCEEDED(dx_queue->Signal(shared_fence.dx12.Get(), 2)), "D3D12 external output signal failed");
+      const auto create_buffer = native.template operator()<PFN_vkCreateBuffer>("vkCreateBuffer");
+      const auto memory_requirements = native.template operator()<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements");
+      const auto allocate_memory = native.template operator()<PFN_vkAllocateMemory>("vkAllocateMemory");
+      const auto bind_memory = native.template operator()<PFN_vkBindBufferMemory>("vkBindBufferMemory");
+      const VkBufferCreateInfo host_buffer_info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+          .size = 1024, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+      VkBuffer host_buffer = VK_NULL_HANDLE;
+      VkDeviceMemory host_memory = VK_NULL_HANDLE;
+      require(create_buffer(device, &host_buffer_info, nullptr, &host_buffer) == VK_SUCCESS, "Interop Vulkan readback buffer failed");
+      VkMemoryRequirements memory_info{};
+      memory_requirements(device, host_buffer, &memory_info);
+      uint32_t host_type = UINT32_MAX;
+      for (uint32_t index = 0; index < shared_device.memory_properties.memoryTypeCount; ++index) {
+        if ((memory_info.memoryTypeBits & (1u << index)) != 0
+            && (shared_device.memory_properties.memoryTypes[index].propertyFlags
+                & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+                    == (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) { host_type = index; break; }
+      }
+      require(host_type != UINT32_MAX, "Interop Vulkan coherent readback type unavailable");
+      const VkMemoryAllocateInfo host_allocation{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+          .allocationSize = memory_info.size, .memoryTypeIndex = host_type};
+      require(allocate_memory(device, &host_allocation, nullptr, &host_memory) == VK_SUCCESS
+          && bind_memory(device, host_buffer, host_memory, 0) == VK_SUCCESS, "Interop Vulkan readback allocation failed");
+      require(native.template operator()<PFN_vkResetCommandPool>("vkResetCommandPool")(device, pool, 0) == VK_SUCCESS
+          && begin(commands, &begin_info) == VK_SUCCESS, "Interop reverse Vulkan reset failed");
+      ownership.srcAccessMask = 0; ownership.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+      ownership.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL; ownership.dstQueueFamilyIndex = graphics;
+      barrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+          0, nullptr, 1, &ownership, 0, nullptr);
+      const VkBufferCopy copy{.srcOffset = 0, .dstOffset = 0, .size = 1024};
+      native.template operator()<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, shared.buffer, host_buffer, 1, &copy);
+      ownership.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT; ownership.dstAccessMask = 0;
+      ownership.srcQueueFamilyIndex = graphics; ownership.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+      barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+          0, nullptr, 1, &ownership, 0, nullptr);
+      const VkMemoryBarrier host_read{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+          .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+      barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+          1, &host_read, 0, nullptr, 0, nullptr);
+      require(end(commands) == VK_SUCCESS, "Interop reverse end failed");
+      external_value = 2;
+      const VkD3D12FenceSubmitInfoKHR wait_values{.sType = VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR,
+          .waitSemaphoreValuesCount = 1, .pWaitSemaphoreValues = &external_value};
+      const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+      const VkSubmitInfo reverse_submit{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &wait_values,
+          .waitSemaphoreCount = 1, .pWaitSemaphores = &shared_fence.semaphore, .pWaitDstStageMask = &wait_stage,
+          .commandBufferCount = 1, .pCommandBuffers = &commands};
+      VkFence vk_completed = VK_NULL_HANDLE;
+      const VkFenceCreateInfo completed_info{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+      require(native.template operator()<PFN_vkCreateFence>("vkCreateFence")(device, &completed_info, nullptr, &vk_completed) == VK_SUCCESS
+          && submit(game_queue, 1, &reverse_submit, vk_completed) == VK_SUCCESS
+          && native.template operator()<PFN_vkWaitForFences>("vkWaitForFences")(device, 1, &vk_completed, VK_TRUE, 10'000'000'000ull) == VK_SUCCESS,
+          "Vulkan wait for real D3D12 output failed");
+      void* vk_mapped = nullptr;
+      require(native.template operator()<PFN_vkMapMemory>("vkMapMemory")(device, host_memory, 0, 1024, 0, &vk_mapped) == VK_SUCCESS, "Interop Vulkan readback map failed");
+      for (uint32_t index = 0; index < 256; ++index) require(static_cast<const uint32_t*>(vk_mapped)[index] == 0xBAADF00Du,
+          "D3D12->Vulkan shared GPU bytes mismatch");
+      native.template operator()<PFN_vkUnmapMemory>("vkUnmapMemory")(device, host_memory);
+      std::cout << "D3D12_to_Vulkan_shared_bytes=1024 matches=256 gpu_fence_value=2\n";
+      Microsoft::WRL::ComPtr<ID3D12InfoQueue> info_queue;
+      shared_device.dx12.As(&info_queue);
+      uint64_t errors = 0;
+      if (info_queue != nullptr) {
+        for (uint64_t index = 0; index < info_queue->GetNumStoredMessages(); ++index) {
+          SIZE_T size = 0;
+          info_queue->GetMessage(index, nullptr, &size);
+          std::vector<uint8_t> storage(size);
+          auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+          info_queue->GetMessage(index, message, &size);
+          if (message->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) { ++errors; std::cerr << message->pDescription << '\n'; }
+        }
+      }
+      require(errors == 0, "D3D12 interop validation errors");
+      std::cout << "D3D12_debug_errors=" << errors << " debug=" << (debug != nullptr) << '\n';
+      native.template operator()<PFN_vkDestroyFence>("vkDestroyFence")(device, vk_completed, nullptr);
+      native.template operator()<PFN_vkDestroyBuffer>("vkDestroyBuffer")(device, host_buffer, nullptr);
+      native.template operator()<PFN_vkFreeMemory>("vkFreeMemory")(device, host_memory, nullptr);
+      native.template operator()<PFN_vkDestroyCommandPool>("vkDestroyCommandPool")(device, pool, nullptr);
+      CloseHandle(event);
+    }
+    temporal::DeviceCreation negative(original);
+    const std::vector<std::string> absent{"VK_NEXUS_test_missing_extension"};
+    negative.AddExtensions(absent, available);
+    require(negative.unavailable == absent && negative.extensions.size() == 1, "Unsupported requirements altered valid game extensions");
+    reinterpret_cast<PFN_vkDestroyDevice>(gdpa(device, "vkDestroyDevice"))(device, nullptr);
+    if (runtime != nullptr) FreeLibrary(runtime);
+    reinterpret_cast<PFN_vkDestroyInstance>(gipa(instance, "vkDestroyInstance"))(instance, nullptr);
+    FreeLibrary(loader);
+    std::cout << "PASS NATIVE_GPU Vulkan pre-device requirements, distinct SDK queues, bidirectional GPU buffer/fence interop; NR execution/FG display not tested\n";
+    return 0;
+  } catch (const std::exception& exception) {
+    std::cerr << "FAIL " << exception.what() << '\n';
+    return 1;
+  }
+}

@@ -294,7 +294,8 @@ The add-on reports locations available through the actual input path. Standalone
 
 | Control | Default / options or range | Use |
 | --- | --- | --- |
-| Depth and motion | **Optional** / Required / Never | Optional prefers matching game guides and uses neutral data when unavailable. Required skips without matching guides. Never ignores captured guides and always uses neutral ones; useful when guides are unreliable, but motion stability may suffer. |
+| Independent frame generation | **Off** / On | Unreleased in-development feature. In a compatible window, it inserts an intermediate frame without the game supplying its own FG. It can run with NR off. Select it and restart the game to let NR Nexus take ownership of the window. Nexus preserves the existing FG owner and the game or OptiScaler settings. Interpolation can add input lag. For video, a late intermediate frame is skipped without delaying the base frame. |
+| Depth and motion | **Optional** / Required / Never | Optional uses matching game depth or motion first and estimates missing inputs from consecutive frames. During warm-up or where estimation is unavailable, it uses neutral inputs. Required skips frames without matching game guides. Never always uses neutral inputs. |
 | Keep the HUD | **On** | Uses model UI correction for the presented frame. If HUD elements still change, compare Upscaled instead. |
 | Frame encoding | **Auto** / SDR / HDR10 / scRGB | Auto uses swapchain colour-space evidence. Override only for incorrect declarations. |
 | HDR paper white | **0**, **0–1000 nits** | Zero follows a loaded, tone-mapping RenoDX HDR mod's game brightness, otherwise Windows SDR content brightness. A positive value overrides it. |
@@ -901,7 +902,8 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 | 控件 | 默认／选项或范围 | 用途 |
 | --- | --- | --- |
-| 深度与运动 | **Optional／可选**；Required／必需；Never／从不 | 可选优先匹配真实资源，缺失用中性数据；必需缺失则跳过；从不忽略捕获资源、始终用中性数据，适合不可靠资源，但可能损失运动稳定性。 |
+| 独立帧生成 | **关** / 开 | 开发版功能，尚未随正式版本发布。在兼容窗口插入一张中间帧，无需游戏提供 FG；也可在关闭 NR 时使用。首次开启后重启游戏。已经使用原生或 OptiScaler 帧生成时，Nexus 保留现有呈现链和设置。插帧可能增加操作延迟。播放视频时，来不及生成的中间帧会跳过，基础帧照常显示。 |
+| 深度与运动 | **Optional／可选**；Required／必需；Never／从不 | 可选优先使用匹配的游戏深度或运动数据，再从连续画面估算缺失项；预热期间或暂时无法估算时使用中性输入。必需在没有匹配的游戏数据时跳过。选「从不」时始终使用中性输入。 |
 | 保留 HUD | **开** | 请求模型修正已经包含 HUD 的呈现帧，HUD 仍有变化时可改用 Upscaled。 |
 | 帧编码 | **Auto**／SDR／HDR10／scRGB | Auto 根据交换链色彩空间证据判断，只有错误声明时才覆盖。 |
 | HDR 纸白 | **0**，**0–1000 nits** | 0 跟随已加载且进行色调映射的 RenoDX HDR Mod 的游戏亮度，否则用 Windows SDR 内容亮度；正数覆盖。 |

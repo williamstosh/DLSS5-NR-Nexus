@@ -1,0 +1,145 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <vulkan/vulkan.h>
+#include <vulkan/vk_layer.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace renodx::addons::dlss5::temporal::vulkan {
+
+inline VkLayerDeviceLink* NextDeviceLink(const VkDeviceCreateInfo& info) {
+  for (auto* node = static_cast<const VkBaseInStructure*>(info.pNext); node != nullptr; node = node->pNext) {
+    if (node->sType != VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO) continue;
+    const auto* layer = reinterpret_cast<const VkLayerDeviceCreateInfo*>(node);
+    if (layer->function == VK_LAYER_LINK_INFO) return layer->u.pLayerInfo;
+  }
+  return nullptr;
+}
+
+struct DeviceCreation {
+  VkDeviceCreateInfo info{};
+  std::vector<std::string> extensions;
+  std::vector<const char*> extension_names;
+  std::vector<VkDeviceQueueCreateInfo> queues;
+  std::vector<std::vector<float>> priorities;
+  uint32_t game_family = UINT32_MAX;
+  uint32_t present_index = UINT32_MAX;
+  uint32_t acquire_index = UINT32_MAX;
+  std::vector<std::string> unavailable;
+  VkPhysicalDeviceTimelineSemaphoreFeatures additional_timeline{
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
+
+  explicit DeviceCreation(const VkDeviceCreateInfo& original) : info(original) {
+    extensions.reserve(original.enabledExtensionCount + 16);
+    for (uint32_t index = 0; index < original.enabledExtensionCount; ++index) {
+      extensions.emplace_back(original.ppEnabledExtensionNames[index]);
+    }
+    if (original.queueCreateInfoCount != 0) {
+      queues.assign(original.pQueueCreateInfos, original.pQueueCreateInfos + original.queueCreateInfoCount);
+      priorities.resize(queues.size());
+      for (size_t index = 0; index < queues.size(); ++index) {
+        priorities[index].assign(queues[index].pQueuePriorities,
+            queues[index].pQueuePriorities + queues[index].queueCount);
+      }
+    }
+  }
+
+  // Existing names stay intact. Unsupported plugin requirements are reported
+  // separately and do not make a previously valid game device fail creation.
+  void AddExtensions(std::span<const std::string> required, std::span<const VkExtensionProperties> available) {
+    for (const auto& name : required) {
+      if (std::ranges::find(extensions, name) != extensions.end()) continue;
+      const bool supported = std::ranges::any_of(available, [&](const auto& value) {
+        return std::strncmp(value.extensionName, name.c_str(), VK_MAX_EXTENSION_NAME_SIZE) == 0;
+      });
+      if (supported) extensions.push_back(name);
+      else unavailable.push_back(name);
+    }
+    extension_names.clear();
+    extension_names.reserve(extensions.size());
+    for (const auto& name : extensions) extension_names.push_back(name.c_str());
+    info.enabledExtensionCount = static_cast<uint32_t>(extension_names.size());
+    info.ppEnabledExtensionNames = extension_names.data();
+  }
+
+  // Only append a timeline feature when the engine has not supplied either
+  // spelling. Duplicating a feature already covered by Vulkan12Features is
+  // invalid, and mutating the engine's shared pNext storage is unnecessary.
+  bool UsePresentationTimeline(bool can_append) {
+    for (auto* node = static_cast<const VkBaseInStructure*>(info.pNext); node != nullptr; node = node->pNext) {
+      if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+        return reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(node)->timelineSemaphore == VK_TRUE;
+      }
+      if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES) {
+        return reinterpret_cast<const VkPhysicalDeviceTimelineSemaphoreFeatures*>(node)->timelineSemaphore == VK_TRUE;
+      }
+    }
+    if (!can_append) return false;
+    additional_timeline.pNext = const_cast<void*>(info.pNext);
+    additional_timeline.timelineSemaphore = VK_TRUE;
+    info.pNext = &additional_timeline;
+    return true;
+  }
+
+  // The SDK's present thread must not share an engine-owned queue. Reserve
+  // native queues at device creation; public Vulkan cannot add them later.
+  void ReservePresentationQueues(std::span<const VkQueueFamilyProperties> families, bool reserve = true) {
+    for (size_t index = 0; index < queues.size(); ++index) {
+      auto& queue = queues[index];
+      if (queue.queueFamilyIndex >= families.size() || queue.flags != 0) continue;
+      const auto& family = families[queue.queueFamilyIndex];
+      if ((family.queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))
+              != (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)
+          || queue.queueCount == 0) continue;
+      game_family = queue.queueFamilyIndex;
+      if (!reserve) break;
+      if (family.queueCount < queue.queueCount + 2) continue;
+      present_index = queue.queueCount;
+      acquire_index = queue.queueCount + 1;
+      priorities[index].resize(queue.queueCount + 2, 1.f);
+      queue.queueCount += 2;
+      break;
+    }
+    for (size_t index = 0; index < queues.size(); ++index) queues[index].pQueuePriorities = priorities[index].data();
+    info.queueCreateInfoCount = static_cast<uint32_t>(queues.size());
+    info.pQueueCreateInfos = queues.data();
+  }
+};
+
+struct DeviceDispatch {
+  VkInstance instance = VK_NULL_HANDLE;
+  VkPhysicalDevice physical = VK_NULL_HANDLE;
+  VkDevice device = VK_NULL_HANDLE;
+  PFN_vkGetInstanceProcAddr instance_proc = nullptr;
+  PFN_vkGetDeviceProcAddr device_proc = nullptr;
+  PFN_vkCreateSwapchainKHR create_swapchain = nullptr;
+  PFN_vkDestroySwapchainKHR destroy_swapchain = nullptr;
+  PFN_vkGetSwapchainImagesKHR get_images = nullptr;
+  PFN_vkAcquireNextImageKHR acquire = nullptr;
+  PFN_vkAcquireNextImage2KHR acquire2 = nullptr;
+  PFN_vkQueuePresentKHR present = nullptr;
+  PFN_vkQueueSubmit submit = nullptr;
+  PFN_vkSetHdrMetadataEXT set_hdr = nullptr;
+  PFN_vkGetDeviceQueue get_queue = nullptr;
+  PFN_vkGetDeviceQueue2 get_queue2 = nullptr;
+  PFN_vkDestroyDevice destroy_device = nullptr;
+  VkQueue game_queue = VK_NULL_HANDLE;
+  VkQueue present_queue = VK_NULL_HANDLE;
+  VkQueue acquire_queue = VK_NULL_HANDLE;
+  uint32_t queue_family = UINT32_MAX;
+  uint32_t present_index = UINT32_MAX;
+  uint32_t acquire_index = UINT32_MAX;
+  std::vector<std::string> enabled_extensions;
+  std::vector<std::string> missing_nr_extensions;
+};
+
+}  // namespace renodx::addons::dlss5::temporal::vulkan

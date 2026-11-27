@@ -125,6 +125,11 @@
 #include "edit_reuse.hpp"
 #include "edit_reuse_policy.hpp"
 #include "present_frame_policy.hpp"
+#include "temporal_client.hpp"
+#include "temporal_guides.hpp"
+#include "temporal/opti_ffx.hpp"
+#include "temporal/media_mf.hpp"
+#include "temporal_media_commands.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "nr_fg_output_marker.hpp"
 #endif
@@ -899,7 +904,8 @@ constexpr uint32_t kDescriptorControlMaskMotionSrv = kDescriptorControlMaskMotio
 constexpr uint32_t kControlMaskDepthProofRingSize = 8;
 constexpr uint32_t kDescriptorControlMaskDepthProofNullCbv = kDescriptorControlMaskMotionSrv + kMotionRingSize;
 constexpr uint32_t kDescriptorControlMaskDepthProofCbv = kDescriptorControlMaskDepthProofNullCbv + 1;
-constexpr uint32_t kDescriptorHeapSize = kDescriptorControlMaskDepthProofCbv + kControlMaskDepthProofRingSize;
+constexpr uint32_t kDescriptorTemporalConfidence = kDescriptorControlMaskDepthProofCbv + kControlMaskDepthProofRingSize;
+constexpr uint32_t kDescriptorHeapSize = kDescriptorTemporalConfidence + kMotionRingSize;
 
 // FinalResources::look_surfaces bits: what a workset allocated for the look.
 constexpr uint32_t kLookSurfaceOutput = 1u;     // look_output, the look set
@@ -1047,6 +1053,7 @@ struct FinalResources {
   // The motion ring's resources, each holding a reference so the write-once
   // view can never outlive (or be aliased by a successor of) what it views.
   ID3D12Resource* motion_views[kMotionRingSize] = {};
+  ID3D12Resource* temporal_confidence_views[kMotionRingSize] = {};
   // Each descriptor has its own tracker key, stable across workset moves.
   std::unique_ptr<std::array<uint8_t, kMotionRingSize>> look_motion_slots;
   // The exposure ring's resources, held for the same reason.
@@ -1208,6 +1215,13 @@ struct PresentTarget {
   uint64_t diagnostic_source_generation = 0;
   NVSDK_NGX_Feature diagnostic_source_feature = NVSDK_NGX_Feature_Reserved_Unknown;
   uint32_t guide_mode = 0;
+  uint64_t temporal_source_generation = 0, temporal_source_sequence = 0;
+  int64_t temporal_source_time_ns = 0;
+  temporal_guides::Rect temporal_visible;
+  bool temporal_native_motion = false, temporal_native_depth = false;
+  bool temporal_reset = false, temporal_fg_consumer = false;
+  temporal_backend::client::Delivery* temporal_delivery = nullptr;
+  ID3D12Resource* temporal_confidence = nullptr;
   uintptr_t swapchain_identity = 0;
   fg::xefg::OrdinaryPresentAttempt ordinary_attempt;
   DXGI_FORMAT swapchain_format = DXGI_FORMAT_UNKNOWN;
@@ -2307,6 +2321,8 @@ struct PreSrSelection {
 inline constexpr PreSrSelection nr_before_upscale{};
 // The Present hook point's settings (defaults:: explains each).
 inline std::atomic_uint32_t present_guides = defaults::kPresentGuides;
+inline std::atomic_uint32_t independent_fg_enabled{0};
+inline std::atomic_bool temporal_vulkan_present_ready{false};
 inline std::atomic_uint32_t present_encoding = defaults::kPresentEncoding;
 inline std::atomic<float> present_white_nits = defaults::kPresentWhiteNits;
 inline std::atomic_uint32_t present_white_source = defaults::kPresentWhiteSource;
@@ -2768,7 +2784,8 @@ inline stage_plan::Capabilities CurrentStageCapabilities(capability::Api api, bo
           || (api == capability::Api::UNKNOWN && !D3D11OnlySession() && !vulkan_present_seen.load()),
       .mixed_dx11 = api == capability::Api::DX11 && Dx11NativeRoute(),
       .ray_reconstruction = ray_reconstruction,
-      .present_available = api != capability::Api::VULKAN && (!D3D11OnlySession() || Dx11NativeRoute()),
+      .present_available = (api == capability::Api::VULKAN ? temporal_vulkan_present_ready.load()
+          : (!D3D11OnlySession() || Dx11NativeRoute())),
       .fg_owns_input = fg::xefg::OwnsStream() || auto_fg_fallback_active.load()
           || (experimental_present_chain.load() && (fg::xefg::Enabled() || mixed_present_fg_seen.load() || native_fg_owns.load()
               || native_fg_declaration.load() == NativeFgDeclaration::kOn)),
@@ -5777,6 +5794,7 @@ inline void ReleaseFinalResources(FinalResources& resources) {
   ReleaseCom(resources.look_trace_histogram);
   ReleaseCom(resources.look_trace_blocks);
   for (auto*& motion : resources.motion_views) ReleaseLookMotionView(&motion);
+  for (auto*& confidence : resources.temporal_confidence_views) ReleaseLookMotionView(&confidence);
   for (ID3D12Resource*& exposure : resources.exposure_views) ReleaseCom(exposure);
   for (ID3D12Resource*& depth : resources.control_mask_depth_views) ReleaseCom(depth);
   for (ID3D12Resource*& motion : resources.control_mask_motion_views) ReleaseCom(motion);
@@ -11420,7 +11438,8 @@ inline LookRoute RunLookStage(
 #if defined(NR_NEXUS_DEV_CONTROL)
     , uint64_t bridge_model_capture_serial = 0
 #endif
-    , const edit_reuse::Inputs* anchor_inputs = nullptr
+    , const edit_reuse::Inputs* anchor_inputs = nullptr,
+    ID3D12Resource* estimated_confidence = nullptr
 ) {
   const uint32_t codec_set = pass * kCodecSrvSetStride;
   const LookRoute unchanged{
@@ -11579,6 +11598,20 @@ inline LookRoute RunLookStage(
   // past the end of that small buffer.
   look::Settings shaping = settings;
   if (!temporal) shaping.stabilize = 0;
+  if (estimated_confidence != nullptr) {
+    const uint32_t ring = RingSlot(res.temporal_confidence_views, estimated_confidence);
+    if (ring < kMotionRingSize) {
+      if (res.temporal_confidence_views[ring] == nullptr) {
+        estimated_confidence->AddRef();
+        res.temporal_confidence_views[ring] = estimated_confidence;
+        SetSourceView(device, res, estimated_confidence, kDescriptorTemporalConfidence + ring);
+      }
+      submission::TrackUse(command_list, estimated_confidence);
+      bindings.estimated_confidence = DescriptorHeapSlot(
+          heap_gpu, kDescriptorTemporalConfidence + ring, res.descriptor_size);
+      look_frame.estimated_confidence = true;
+    }
+  }
   const look::Constants constants = look::MakeConstants(shaping, look_frame);
   look::AnchorCapture capture;
   auto& pipeline = codec_pipeline.look;
@@ -17562,7 +17595,8 @@ inline bool RecordInline(
 #if defined(NR_NEXUS_DEV_CONTROL)
           , bridge_model_serial
 #endif
-          , capture_edit_in_look ? &edit.inputs : nullptr
+          , capture_edit_in_look ? &edit.inputs : nullptr,
+          present != nullptr ? present->temporal_confidence : nullptr
       );
     }
     if (capture_edit_in_look) {
@@ -21805,6 +21839,7 @@ inline HRESULT STDMETHODCALLTYPE HookedCmdReset(
       // records the deterministic post-Reset baseline (PSO = the argument,
       // everything else unbound) instead of dropping to unknown.
       const auto* native_list = submission::OnCommandListReset(command_list);
+      temporal_media::native_color_writes.Forget(native_list);
       // End observations of this recording, including Resets through a
       // proxy. A sealed source keeps its original submission receipt.
       for (auto& watched : present_source_lists) {
@@ -23169,6 +23204,9 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
 #endif
   const auto ordered = control_mask_execution::ExecuteOrdered(queue, count, command_lists,
       reinterpret_cast<QueueExecuteCommandListsFn>(real_queue_execute_command_lists));
+  if (ordered.forward_calls != 0 && ordered.unsafe_lists == 0) {
+    GuardHook([&] { temporal_media::native_color_writes.Submit(count, command_lists); });
+  }
   const auto queue_order = (present_submit.isolated && ordered.forward_calls != 0
                             && present_order->entered.load() == present_submit.entry
       ? submission::QueueOrderProof{.domain = present_order->domain_id, .entry = present_submit.entry}
@@ -25243,6 +25281,20 @@ inline bool ProcessModuleSetChanged() {
 }
 
 // Path B: the D3D11 NGX detours and the Direct3D 11 bridge.
+inline void ObserveTemporalGuideSources(std::span<const NVSDK_NGX_Handle* const> handles,
+    uint8_t* previous_sources, uint8_t sources) {
+  if (*previous_sources == sources) return;
+  *previous_sources = sources;
+  for (const auto* handle : handles) {
+    if (const auto feature = features.find(handle); feature != features.end()) {
+      for (auto& slot : feature->second.slots) {
+        slot.pending_reset = true;
+        slot.pending_reset_reasons |= kResetSourceChange;
+      }
+    }
+  }
+}
+
 #include "d3d11_bridge.hpp"
 #include "selected_status.hpp"
 
@@ -25250,6 +25302,7 @@ inline bool ProcessModuleSetChanged() {
 inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::OutputIdentity& output,
     const stage_plan::Group& group, int64_t now);
 #include "present_path.hpp"
+#include "temporal_window.hpp"
 // The NGX Vulkan detours (second inclusion: the body, v8.1).
 #include "vulkan_path.hpp"
 
@@ -26245,6 +26298,8 @@ inline void OnDestroyCommandListEvent(reshade::api::command_list* cmd_list) {
   auto* const native = reinterpret_cast<ID3D12GraphicsCommandList*>(
       static_cast<uintptr_t>(cmd_list->get_native()));
   if (native == nullptr) return;
+  ForgetMediaColorList(native);
+  temporal_media::native_color_writes.Forget(native);
   submission::OnCommandListDestroyed(native);
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (NativePremiseEnabled()) {
@@ -26360,6 +26415,30 @@ inline void PreloadNrRuntime(ID3D12Device* device) {
 inline std::atomic_bool dx11_source_off_device_deferred{false};
 
 inline void OnInitDevice(reshade::api::device* device) {
+  if (device != nullptr && !bridge_creating_device && hooks_enabled.load(std::memory_order_relaxed)) {
+    temporal_backend::client::Load();
+    if (device->get_api() == reshade::api::device_api::d3d12
+        && independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+      std::shared_ptr<temporal_backend::client::Module> module;
+      {
+        std::shared_lock lock(temporal_backend::client::modules.mutex);
+        module = temporal_backend::client::modules.current;
+      }
+      if (module != nullptr) {
+        const auto library = module->assets / L"amd_fidelityfx_dx12.dll";
+        temporal_backend::opti_ffx::Configure(module->image, library.c_str());
+      }
+    }
+    temporal_media::mf::Install();
+    if (device->get_api() == reshade::api::device_api::d3d12) {
+      RememberMediaColorDevice(device);
+    }
+    if (device->get_api() == reshade::api::device_api::d3d11) {
+      auto* native = reinterpret_cast<ID3D11Device*>(device->get_native());
+      renodx::utils::directx::NativeFromReShadeProxy(&native);
+      temporal_media::mf::ObserveDevice(native);
+    }
+  }
   fg::native_options::Configure(OnNativeFgOptions, OnNativePresentObserved);
   fg::native_options::Poll();
   // The Direct3D 11 bridge's own private device (ReShade wraps it like any
@@ -26892,6 +26971,7 @@ inline FunnelInputs CollectSessionFunnelInputs() {
                          || ngx11_dlss_evaluate_seen.load(std::memory_order_relaxed);
   in.d3d11_bridge = ngx11_ever_hooked.load(std::memory_order_relaxed);
   in.nr_feature_ready = active_features.load(std::memory_order_relaxed) > 0
+      || vk::live_nr_features.load(std::memory_order_relaxed) > 0
       || nr_feature_ever_ready.load(std::memory_order_relaxed);
   in.gate_ever_opened = gate_ever_opened.load(std::memory_order_relaxed);
   in.d3d11_only = d3d11_present_seen.load(std::memory_order_relaxed)
@@ -26906,7 +26986,10 @@ inline FunnelInputs CollectSessionFunnelInputs() {
                ? SessionApi::kOther
                : SessionApi::kUnknown;
 
-  in.present_hook = PresentHookServes();
+  const bool vulkan_window = (in.api == SessionApi::kVulkan && hook_point.load(std::memory_order_relaxed) == kHookPresent
+      && temporal_vulkan_present_ready.load(std::memory_order_relaxed));
+  in.present_hook = PresentHookServes() || vulkan_window;
+  in.gate_ever_opened |= vulkan_window && vk::nr_evaluates.load(std::memory_order_relaxed) != 0;
   in.seen = intercepted_evaluations.load(std::memory_order_relaxed)
       + present_frames_seen.load(std::memory_order_relaxed)
       + present_prefg_attempts.load(std::memory_order_relaxed);
@@ -27651,7 +27734,8 @@ inline ui::CardInputs CollectCardInputs(const NrVerdict& verdict, int64_t now_ns
   // Ray Reconstruction keeps the after path under pre-SR (PreSrTakes).
   in.pre_sr = nr_before_upscale.load(std::memory_order_relaxed)
       && !logged_pre_sr_rr.load(std::memory_order_relaxed);
-  in.present = PresentHookServes();
+  in.present = PresentHookServes() || (hook_point.load(std::memory_order_relaxed) == kHookPresent
+      && temporal_vulkan_present_ready.load(std::memory_order_relaxed));
   in.streamline_hooks_on = streamline_hooks_enabled.load(std::memory_order_relaxed);
   in.streamline_shape = static_cast<ui::StreamlineShape>(
       streamline_hint_shape.load(std::memory_order_relaxed));
@@ -29008,6 +29092,7 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
     line << " present[seen=" << present_seen
          << " real=" << present_guides_real.load(std::memory_order_relaxed)
          << " neutral=" << present_guides_neutral.load(std::memory_order_relaxed)
+         << " estimated=" << present_guides_estimated.load(std::memory_order_relaxed)
          << " captures=" << present_captures.load(std::memory_order_relaxed)
          << " capture_busy=" << present_capture_busy.load(std::memory_order_relaxed)
          << " waits=" << present_guide_waits.load(std::memory_order_relaxed)
@@ -29592,6 +29677,7 @@ inline void OnPresent(
   if (shutting_down.load(std::memory_order_acquire)) return;
   CancelLateBridgePresent(swapchain);
   GuardHook([&] {
+    ObserveTemporalApplication(queue, swapchain);
     BeginOrdinaryPresentAttempt(queue, swapchain, source, destination, dirty_rect_count, dirty_rects);
   });
   StartAsyncAutoscalePreparation();
@@ -29871,7 +29957,18 @@ inline void OnPresent(
   // before RunPresentPath's turn reads unlocked_in_flight, so a game call
   // either saw it armed and locked, or is counted and drained.
   ngx_serial::armed.store(PresentHookServes() || experimental_present_chain.load());
-  GuardHook([&] { RunPresentPath(queue, swapchain, fg_fallback); });
+  GuardHook([&] {
+    std::optional<fg::xefg::ScopedSourceTemporalColor> temporal_color;
+    if (queue != nullptr && swapchain != nullptr && queue->get_device() != nullptr
+        && queue->get_device()->get_api() == reshade::api::device_api::d3d12
+        && independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+      const auto color = swapchain->get_current_back_buffer();
+      const auto output = output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), color.handle);
+      temporal_color.emplace(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()), output);
+    }
+    RunPresentPath(queue, swapchain, fg_fallback);
+    RecordStandaloneD3D12Source(queue, swapchain);
+  });
   {
     std::scoped_lock lock(overlay_listener_mutex);
     // The event vector can only be changed before its sole runtime starts
@@ -30287,6 +30384,8 @@ inline constexpr Setting kSetHookPoint{
 inline constexpr Setting kSetPresentGuides{
     "NRPresentGuides", &present_guides, defaults::kPresentGuides,
     SettingEffect::kHistory};
+inline constexpr Setting kSetIndependentFg{
+    "NRIndependentFG", &independent_fg_enabled, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetPresentEncoding{
     "NRPresentEncoding", &present_encoding, defaults::kPresentEncoding,
     SettingEffect::kHistory};
@@ -30885,7 +30984,7 @@ inline constexpr const Setting* kLookResultSettings[] = {
 // point lit "Reset performance" on a section whose rows were all stock, and
 // the link reset a control drawn outside it.
 inline constexpr const Setting* kHookPointSettings[] = {
-    &kSetHookPoint,    &kSetPresentGuides,       &kSetPresentEncoding,
+    &kSetHookPoint,    &kSetPresentGuides,       &kSetPresentEncoding, &kSetIndependentFg,
     &kSetPresentWhite, &kSetPresentUiCorrection, &kSetPresentFrames, &kSetPresentFgSource,
     &kSetPresentSdrRestorePolicy, &kSetPresentBlockHudless};
 inline constexpr const Setting* kPerformanceSettings[] = {
@@ -30975,6 +31074,7 @@ inline capability::Result QueryConfigurationCapability(const presets::Json& valu
   if (input.api == capability::Api::VULKAN) {
     vulkan_configuration = vk::ReadConfigurationFactsLocked();
     input.runtime = vulkan_configuration.runtime;
+    input.vulkan_present_route = temporal_vulkan_present_ready.load(std::memory_order_relaxed);
   } else {
     const auto funnel = CollectSessionFunnelInputs();
     input.runtime = (funnel.runtime_available ? capability::Runtime::AVAILABLE
@@ -32129,7 +32229,7 @@ inline void DrawFgRoute(bool stacking = false, bool detailed = false) {
         break;
       case ui::FgRoute::kUnknown: break;
     }
-    if (vulkan_present_seen.load()) {
+    if (vulkan_present_seen.load() && !temporal_vulkan_present_ready.load()) {
       message = brief = ui::text::kHookPresentVulkan;
       warning = true;
     } else if (D3D11OnlySession() && !Dx11NativeRoute()) {
@@ -32169,6 +32269,10 @@ inline void DrawFgRoute(bool stacking = false, bool detailed = false) {
 }
 
 inline void DrawPresentControls(const ui::PanelText& text) {
+  constexpr const char* kFgToggleValues[] = {"Off", "On"};
+  ChoiceSetting(text, kSetIndependentFg, "Independent frame generation", kFgToggleValues,
+      "Generate an intermediate frame between application frames using estimated motion and depth. "
+      "Works independently of Neural Rendering. Restart the game after enabling it for the first time.");
   if (hook_point.load() == kHookPresent) {
     if (text.modern) {
       if (ui_open_present_settings) {
@@ -33590,13 +33694,14 @@ inline void DrawSectionDiagnosticsRaw() {
   if (const uint64_t present_seen = present_frames_seen.load(std::memory_order_relaxed);
       present_seen != 0) {
     ImGui::TextWrapped(
-        "Present: seen=%llu real=%llu neutral=%llu captures=%llu capture_busy=%llu"
+        "Present: seen=%llu real=%llu neutral=%llu estimated=%llu captures=%llu capture_busy=%llu"
         " waits=%llu in_flight=%llu starved=%llu unusable=%llu ngx_busy=%llu"
         " cadence=%.2f fg=%u fg_flips=%llu gaps=%llu slot_waits=%llu"
         " slot_timeouts=%llu resets=%llu",
         static_cast<unsigned long long>(present_seen),
         static_cast<unsigned long long>(present_guides_real.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(present_guides_neutral.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(present_guides_estimated.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(present_captures.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(present_capture_busy.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(present_guide_waits.load(std::memory_order_relaxed)),
@@ -34569,6 +34674,46 @@ inline DWORD WINAPI OpenLogFolderMain(void* module) {
 // the report buttons; the alpha44 counters stay one click down.
 inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runtime* runtime) {
   ui::SectionCaption(ui::text::kResources, nullptr, false);
+  if (independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+    std::optional<temporal_backend::WindowResult> status;
+    const auto* device = (runtime != nullptr ? runtime->get_device() : nullptr);
+    if (device != nullptr && device->get_api() == reshade::api::device_api::vulkan
+        && runtime->get_back_buffer_count() != 0) {
+      const auto receipt = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(device->get_native()),
+          reinterpret_cast<VkImage>(runtime->get_current_back_buffer().handle));
+      if (receipt.driver) {
+        const auto result = receipt.driver->native_result;
+        if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
+          status = (receipt.driver->generated != 0 ? temporal_backend::WindowResult::READY
+                                                   : temporal_backend::WindowResult::WARMING);
+        } else {
+          status = temporal_backend::WindowResult::FAILED;
+        }
+      }
+    } else if (const auto output = MatchRuntimeOutput(runtime); output) {
+      RuntimeTryLock lock(runtime_mutex);
+      if (lock.owns_lock()) {
+        const auto entry = std::ranges::find_if(present_streams, [&](const auto& item) {
+          return item.second.application_output == output && item.second.temporal_fg_owner;
+        });
+        if (entry != present_streams.end()) status = entry->second.temporal_fg_status;
+      }
+    }
+    if (status) {
+      const char* label = "Waiting for first valid frame";
+      switch (*status) {
+        case temporal_backend::WindowResult::READY: label = "Ready"; break;
+        case temporal_backend::WindowResult::DISABLED: label = "Off"; break;
+        case temporal_backend::WindowResult::INVALID_INPUT: label = "Unsupported"; break;
+        case temporal_backend::WindowResult::FAILED: label = "not running"; break;
+        case temporal_backend::WindowResult::MEDIA_BASE_ONLY: label = ui::text::kIndependentFgMediaBaseOnly; break;
+        case temporal_backend::WindowResult::WARMING:
+        case temporal_backend::WindowResult::REPEATED: break;
+      }
+      ui::RowLabel("Independent frame generation");
+      ImGui::TextWrapped("%s", ui::Tr(label));
+    }
+  }
   bool reset_history = false;
   if (ui::SectionHeader("Working resolution history", nullptr, nullptr, false, &reset_history)) {
     const auto pass = static_cast<uint32_t>(std::clamp(ui_selected_pass, 0,
@@ -34606,9 +34751,10 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
     ui::RowLabel(ui::text::kFixesGuides, ui::text::kPresentGuideCountersTip);
     const auto real = present_guides_real.load(std::memory_order_relaxed);
     const auto neutral = present_guides_neutral.load(std::memory_order_relaxed);
+    const auto estimated = present_guides_estimated.load(std::memory_order_relaxed);
     ImGui::TextWrapped(ui::Tr(ui::text::kPresentRuns),
-                       static_cast<unsigned long long>(real + neutral), static_cast<unsigned long long>(real),
-                       static_cast<unsigned long long>(neutral));
+                       static_cast<unsigned long long>(real + neutral + estimated), static_cast<unsigned long long>(real),
+                       static_cast<unsigned long long>(neutral), static_cast<unsigned long long>(estimated));
   }
   ImGui::TextWrapped("%s", ui::Tr(ui::text::kResourceNote));
   bool reset = false;
@@ -34682,10 +34828,12 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
                              present_history_resets.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(
                              present_fg_flips.load(std::memory_order_relaxed)));
+      const auto estimated = present_guides_estimated.load(std::memory_order_relaxed);
       ImGui::TextWrapped(ui::Tr(ui::text::kPresentRuns),
-                         static_cast<unsigned long long>(real + neutral),
+                         static_cast<unsigned long long>(real + neutral + estimated),
                          static_cast<unsigned long long>(real),
-                         static_cast<unsigned long long>(neutral));
+                         static_cast<unsigned long long>(neutral),
+                         static_cast<unsigned long long>(estimated));
       ImGui::TextWrapped(ui::Tr(ui::text::kPresentSkips), declines(NrDeclineReason::kPresentBusy),
                          declines(NrDeclineReason::kPresentRepeat),
                          declines(NrDeclineReason::kPresentNoGuides));
@@ -35881,6 +36029,7 @@ inline void LoadConfiguration() {
   bool saved_enabled = defaults::kEnabled;
   bool saved_pre_upscale = defaults::kPreSr;
   uint32_t saved_present_guides = defaults::kPresentGuides;
+  uint32_t saved_independent_fg = 0;
   bool saved_debug_restore = false;
   bool saved_debug_hdr_pedestal = false;
   bool saved_debug_look = false;
@@ -36003,6 +36152,7 @@ inline void LoadConfiguration() {
   configuration::Get(nullptr, kConfigSection, "NRHookPoint", saved_hook_point);
   configuration::Get(
       nullptr, kConfigSection, "NRPresentGuides", saved_present_guides);
+  configuration::Get(nullptr, kConfigSection, "NRIndependentFG", saved_independent_fg);
   configuration::Get(nullptr, kConfigSection, "NRDebugBypassSdrRestore", saved_debug_restore);
   configuration::Get(nullptr, kConfigSection, "NRDebugBypassHdrPedestal", saved_debug_hdr_pedestal);
   configuration::Get(nullptr, kConfigSection, "NRDebugBypassHostLook", saved_debug_look);
@@ -36868,6 +37018,7 @@ inline void LoadConfiguration() {
       saved_hook_point, defaults::kHookPoint, 0u, 2u, "NRHookPoint");
   present_guides = SanitizeEnumKey(
       saved_present_guides, defaults::kPresentGuides, 0u, 2u, "NRPresentGuides");
+  independent_fg_enabled = SanitizeEnumKey(saved_independent_fg, 0u, 0u, 1u, "NRIndependentFG");
   debug_bypass_sdr_restore = saved_debug_restore;
   debug_bypass_hdr_pedestal = saved_debug_hdr_pedestal;
   debug_bypass_host_look = saved_debug_look;
@@ -37065,8 +37216,16 @@ inline bool Shutdown(bool proof_gated);
 inline void OnDestroyDevice(reshade::api::device* device) {
   // The bridge releasing its private device's ReShade proxy.
   if (bridge_releasing_device) return;
-  if (shutting_down.load(std::memory_order_acquire)) return;
   if (device == nullptr) return;
+  if (device->get_api() == reshade::api::device_api::d3d12) {
+    ForgetMediaColorDevice(device);
+  }
+  if (shutting_down.load(std::memory_order_acquire)) return;
+  if (device->get_api() == reshade::api::device_api::d3d11) {
+    auto* native = reinterpret_cast<ID3D11Device*>(device->get_native());
+    renodx::utils::directx::NativeFromReShadeProxy(&native);
+    temporal_media::mf::RetireBodyDevice(native);
+  }
   destroy_device_events.fetch_add(1, std::memory_order_relaxed);
   const bool is_d3d12 = device->get_api() == reshade::api::device_api::d3d12;
   // The Vulkan device whose DLSS evaluates the Vulkan hooks serve takes the
@@ -37108,6 +37267,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     Log(reshade::log::level::info, message.str());
   }
   if (is_vk_game) {
+    const ngx_serial::Call ngx_turn;
     RuntimeLock lock(runtime_mutex);
     vk::OnDestroyGameDevice();
   }
@@ -37767,10 +37927,21 @@ inline bool Shutdown(bool proof_gated) {
 inline void RegisterReShadeCallbacks() {
   // Each registration starts before ReShade creates any effect runtimes.
   // The previous generation's listeners were removed with its add-on entry.
+  internal::temporal_callbacks_active.store(true, std::memory_order_release);
+  fg::xefg::ConfigureSourceTemporalFeed(internal::SubmitOptiTemporalFrame,
+      temporal_backend::opti_ffx::Retire, temporal_backend::opti_ffx::Ready, temporal_backend::opti_ffx::Finish);
   internal::overlay_listeners = {};
   internal::hud_overlay_open.store(false, std::memory_order_relaxed);
 
+  reshade::register_event<reshade::addon_event::create_device>(internal::OnCreateTemporalDevice);
   reshade::register_event<reshade::addon_event::init_device>(internal::OnInitDevice);
+  reshade::register_event<reshade::addon_event::init_command_list>(internal::RememberMediaColorList);
+  reshade::register_event<reshade::addon_event::init_resource_view>(internal::RememberMediaColorView);
+  reshade::register_event<reshade::addon_event::destroy_resource>(
+      +[](reshade::api::device* device, reshade::api::resource resource) {
+        temporal_media::registry.RetireImage(static_cast<uintptr_t>(resource.handle));
+        internal::ForgetMediaColorResource(device, resource);
+      });
   reshade::register_event<reshade::addon_event::destroy_device>(internal::OnDestroyDevice);
   reshade::register_event<reshade::addon_event::init_swapchain>(internal::OnInitSwapchain);
   reshade::register_event<reshade::addon_event::destroy_swapchain>(internal::OnDestroySwapchain);

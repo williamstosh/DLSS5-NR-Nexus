@@ -132,6 +132,31 @@ using InvalidateOrdinaryPresent = void (*)(uintptr_t) noexcept;
 using FindOrdinaryPresentAttempt = OrdinaryPresentAttempt (*)(uintptr_t, uintptr_t) noexcept;
 using EndOrdinaryPresent = void (*)(OrdinaryPresentAttempt, HRESULT) noexcept;
 
+// Borrowed only for the outer application's Present. The SDK still owns the
+// physical output; a feed cannot create a second presenter for this identity.
+struct SourceTemporalAccess {
+  IDXGISwapChain* swapchain = nullptr;
+  ID3D12CommandQueue* queue = nullptr;
+  output_framerate::OutputIdentity output;
+  uintptr_t source_owner = 0;
+  uint64_t source_generation = 0;
+  uintptr_t context = 0;
+  uint64_t epoch = 0;
+  uintptr_t backbuffer = 0;
+  bool native_guides = false;
+};
+using SourceTemporalFeed = bool (*)(const SourceTemporalAccess&, UINT,
+                                    const DXGI_PRESENT_PARAMETERS*) noexcept;
+using SourceTemporalReady = bool (*)(const SourceTemporalAccess&) noexcept;
+using RetireSourceTemporalFeed = void (*)(uintptr_t) noexcept;
+using FinishSourceTemporalFeed = void (*)(const SourceTemporalAccess&, HRESULT) noexcept;
+struct SourceTemporalCallbacks {
+  SourceTemporalFeed feed = nullptr;
+  SourceTemporalReady ready = nullptr;
+  RetireSourceTemporalFeed retire = nullptr;
+  FinishSourceTemporalFeed finish = nullptr;
+};
+
 struct BridgeSourceIdentity {
   uintptr_t device11 = 0;
   uintptr_t handle = 0;
@@ -498,6 +523,8 @@ struct Context {
   uint32_t last_id = 0;
   bool fresh_id = false;
   bool last_id_known = false;
+  uint32_t source_native_guide_id = 0;
+  uint8_t source_native_guides = 0;
   bool enabled = false;
   ComPtr<IUnknown> bridge_application_device11;
   ComPtr<IUnknown> bridge_proxy_device11;
@@ -593,6 +620,7 @@ struct BridgeSourceSwapchain {
   ComPtr<IUnknown> device12;
   uint32_t source_present_thread_id = 0;
   uint32_t source_present_proxy_entry_depth = 0;
+  std::weak_ptr<Context> temporal_context;
 };
 struct State {
   std::shared_mutex mutex;
@@ -602,6 +630,7 @@ struct State {
   std::map<uintptr_t, std::shared_ptr<BridgeSourceSwapchain>> bridge_swapchains;
   uint64_t bridge_source_generation = 0;
   uint64_t bridge_link_generation = 0;
+  SourceTemporalCallbacks temporal;
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::array<BridgeEvent, 32> bridge_events{};
   uint64_t bridge_event_sequence = 0;
@@ -609,6 +638,10 @@ struct State {
 #endif
 };
 inline State state;
+inline SourceTemporalCallbacks SourceCallbacks() {
+  std::shared_lock lock(state.mutex);
+  return state.temporal;
+}
 inline std::shared_mutex install_mutex;
 inline std::atomic<DWORD> module_bytes{0};
 
@@ -1407,6 +1440,66 @@ struct OrdinaryOffTurnScope {
   ~OrdinaryOffTurnScope() { ordinary_off_present = previous; }
 };
 
+struct SourceTemporalSnapshot {
+  SourceTemporalAccess access;
+  ComPtr<ID3D12CommandQueue> queue;
+  std::shared_ptr<Context> context;
+};
+
+inline SourceTemporalSnapshot FindSourceTemporal(uintptr_t owner,
+    const output_framerate::OutputIdentity& output = {}, bool require_hook = true) {
+  SourceTemporalSnapshot snapshot;
+  std::shared_lock lock(state.mutex);
+  for (const auto& [candidate_owner, source] : state.bridge_swapchains) {
+    if ((owner != 0 && owner != candidate_owner) || (require_hook && !source->hook_ready)
+        || source->device12 == nullptr) continue;
+    const auto mapped = source->temporal_context.lock();
+    for (const auto& [handle, candidate] : state.contexts) {
+      if ((candidate->proxy_identity != source->identity && candidate != mapped)
+          || candidate->queue == nullptr || candidate->device_identity.Get() != source->device12.Get()
+          || !candidate->output_identity || (output && candidate->output_identity != output)) continue;
+      if (snapshot.context != nullptr) return {};
+      snapshot.context = candidate;
+      snapshot.queue = candidate->queue;
+      snapshot.access = {.queue = snapshot.queue.Get(), .output = candidate->output_identity,
+          .source_owner = candidate_owner, .source_generation = source->generation,
+          .context = reinterpret_cast<uintptr_t>(handle), .epoch = candidate->epoch,
+          .native_guides = candidate->source_native_guides == 3};
+    }
+  }
+  return snapshot;
+}
+
+
+inline thread_local uintptr_t source_temporal_sdk_context = 0;
+struct SourceTemporalSdkCall {
+  uintptr_t previous = source_temporal_sdk_context;
+  bool active = false;
+  explicit SourceTemporalSdkCall(const SourceTemporalAccess& access) noexcept {
+    try {
+      const auto snapshot = FindSourceTemporal(access.source_owner);
+      if (snapshot.context == nullptr || snapshot.access.context != access.context
+          || snapshot.access.source_generation != access.source_generation
+          || snapshot.access.output.swapchain != access.output.swapchain
+          || snapshot.access.output.device != access.output.device || access.context == 0) return;
+      source_temporal_sdk_context = access.context;
+      active = true;
+    } catch (...) {
+    }
+  }
+  ~SourceTemporalSdkCall() {
+    if (active) {
+      source_temporal_sdk_context = previous;
+    }
+  }
+  SourceTemporalSdkCall(const SourceTemporalSdkCall&) = delete;
+  SourceTemporalSdkCall& operator=(const SourceTemporalSdkCall&) = delete;
+};
+inline bool PreserveSourceSdkCaller(void* handle, uint32_t enabled) noexcept {
+  return enabled != 0 && source_temporal_sdk_context != 0
+      && source_temporal_sdk_context == reinterpret_cast<uintptr_t>(handle);
+}
+
 // A registration owns its device, never the swapchain. The actual Present
 // argument is borrowed only on this thread's call stack, including on unwind.
 struct BridgeSourcePresent : BridgeSourcePresentMapping {
@@ -1417,6 +1510,11 @@ struct BridgeSourcePresent : BridgeSourcePresentMapping {
   IDXGISwapChain* borrowed_swapchain = nullptr;
   D3D12ProxyPresentObservation* outer_proxy = nullptr;
   uint32_t proxy_calls = 0;
+  std::shared_ptr<Context> temporal_context;
+  SourceTemporalAccess temporal_access;
+  SourceTemporalCallbacks temporal_callbacks;
+  bool temporal_feeding = false;
+  bool temporal_fed = false;
   bool test = false;
   bool finished = false;
 
@@ -1490,6 +1588,36 @@ struct BridgeSourcePresent : BridgeSourcePresentMapping {
     current = this;
   }
 
+  void FeedTemporal(UINT flags, const DXGI_PRESENT_PARAMETERS* parameters = nullptr) noexcept {
+    const auto callbacks = SourceCallbacks();
+    if (callbacks.feed == nullptr || callbacks.ready == nullptr || root != this || test || registration == nullptr
+        || registration->device12 == nullptr || failure != nullptr) return;
+    try {
+      auto snapshot = FindSourceTemporal(registration->owner);
+      snapshot.access.swapchain = borrowed_swapchain;
+      if (snapshot.context == nullptr) return;
+      if (snapshot.access.native_guides) {
+        if (callbacks.retire != nullptr) {
+          callbacks.retire(snapshot.access.source_owner);
+        }
+        return;
+      }
+      if (!callbacks.ready(snapshot.access)) return;
+      ComPtr<IDXGISwapChain3> chain;
+      ComPtr<ID3D12Resource> color;
+      if (FAILED(borrowed_swapchain->QueryInterface(IID_PPV_ARGS(&chain)))
+          || FAILED(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&color)))) return;
+      snapshot.access.backbuffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color.Get()));
+      temporal_access = snapshot.access;
+      temporal_callbacks = callbacks;
+      temporal_feeding = true;
+      temporal_fed = callbacks.feed(temporal_access, flags, parameters);
+      temporal_feeding = false;
+    } catch (...) {
+      temporal_feeding = false;
+    }
+  }
+
   void Finish(HRESULT status) noexcept {
     if (finished) return;
     finished = true;
@@ -1502,6 +1630,26 @@ struct BridgeSourcePresent : BridgeSourcePresentMapping {
     }
     if (registration == nullptr || test) return;
     try {
+      if (temporal_fed) {
+        if (const auto finish = temporal_callbacks.finish; finish != nullptr) {
+          finish(temporal_access, status);
+        }
+      }
+      {
+        std::unique_lock lock(state.mutex);
+        if (registration->device12 != nullptr) {
+          registration->temporal_context.reset();
+          if (SUCCEEDED(status) && proxy_calls == 1 && temporal_context != nullptr
+              && temporal_context->device_identity.Get() == registration->device12.Get()) {
+            registration->temporal_context = temporal_context;
+          }
+          for (const auto& [handle, candidate] : state.contexts) {
+            if (candidate->proxy_identity == registration->identity || candidate == temporal_context) {
+              candidate->source_native_guides = 0;
+            }
+          }
+        }
+      }
       BridgeSourceObservation after;
       const bool native12 = registration->device12 != nullptr;
       const auto expected = (native12 ? registration->device12.Get() : registration->device11.Get());
@@ -1590,6 +1738,10 @@ struct BridgeProxyPresent {
         std::shared_lock lock(state.mutex);
         for (const auto& [candidate_handle, candidate] : state.contexts) {
           if (proxy == 0 || candidate->proxy_identity != proxy) continue;
+          if (source != nullptr && source->registration != nullptr && source->registration->device12 != nullptr
+              && candidate->device_identity.Get() == source->registration->device12.Get()) {
+            source->temporal_context = candidate;
+          }
           if (context != nullptr || !candidate->bridge_context_ready || !candidate->bridge_proxy_ready) {
             if (source != nullptr) {
               source->failure = "proxy_context_ambiguous_or_unready";
@@ -1695,6 +1847,7 @@ struct BridgeProxyPresent {
 };
 
 struct SourcePresentSlot {
+  std::array<void*, 2> targets{};
   std::array<void*, 2> real{};
   std::array<detour_guard::Record, 2> records;
   bool installed = false;
@@ -1719,6 +1872,7 @@ struct SourcePresentHooks {
             .thread_id = GetCurrentThreadId(), .proxy_entry_depth = proxy_entry_depth, .interval = interval, .flags = flags}
 #endif
     );
+    present.FeedTemporal(flags);
     const auto status = reinterpret_cast<PresentFn>(source_present_slots[Index].real[0])(swapchain, interval, flags);
     present.Finish(status);
     if (status != S_OK && attempt) {
@@ -1744,6 +1898,7 @@ struct SourcePresentHooks {
 #endif
     );
     present.update = update;
+    present.FeedTemporal(flags, parameters);
     const auto status = reinterpret_cast<Present1Fn>(source_present_slots[Index].real[1])(swapchain, interval, flags, parameters);
     present.Finish(status);
     if (status != S_OK && attempt) {
@@ -1758,7 +1913,7 @@ inline std::array<void*, 2> SourcePresentDetours() {
   return {reinterpret_cast<void*>(&SourcePresentHooks<Index>::Present), reinterpret_cast<void*>(&SourcePresentHooks<Index>::Present1)};
 }
 
-inline bool InstallSourcePresent(IDXGISwapChain* swapchain) {
+inline bool InstallSourcePresent(IDXGISwapChain* swapchain, bool allow_sdk_proxy = false) {
   auto** table = *reinterpret_cast<void***>(swapchain);
   std::array<void*, 2> targets{table[8], nullptr};
   ComPtr<IDXGISwapChain1> swapchain1;
@@ -1767,12 +1922,13 @@ inline bool InstallSourcePresent(IDXGISwapChain* swapchain) {
   }
   std::unique_lock install(install_mutex);
   for (const auto& slot : proxies) {
-    if (slot.installed && slot.records[0].target == targets[0]) return false;
+    if (slot.installed && slot.records[0].target == targets[0]
+        && !allow_sdk_proxy) return false;
   }
   for (size_t index = 0; index < source_present_slots.size(); ++index) {
     auto& slot = source_present_slots[index];
     if (slot.installed) {
-      if (slot.records[0].target == targets[0]) return slot.complete;
+      if (slot.targets == targets) return slot.complete;
       continue;
     }
     if (!PinRuntimeCallback()) return false;
@@ -1784,6 +1940,7 @@ inline bool InstallSourcePresent(IDXGISwapChain* swapchain) {
           reinterpret_cast<LPCWSTR>(target), &pinned)) return false;
     }
     slot.real = targets;
+    slot.targets = targets;
     const auto detours = (index == 0 ? SourcePresentDetours<0>() : index == 1 ? SourcePresentDetours<1>()
         : index == 2 ? SourcePresentDetours<2>() : SourcePresentDetours<3>());
     std::array<detour_guard::Hook, 2> hooks;
@@ -1797,6 +1954,57 @@ inline bool InstallSourcePresent(IDXGISwapChain* swapchain) {
   }
   return false;
 }
+
+struct SourceTemporalColor {
+  inline static thread_local SourceTemporalColor* current = nullptr;
+  SourceTemporalColor* previous = nullptr;
+  SourceTemporalAccess access;
+  bool active = false;
+
+  SourceTemporalColor(IDXGISwapChain* swapchain, const output_framerate::OutputIdentity& output) noexcept {
+    try {
+      const auto callbacks = SourceCallbacks();
+      if (swapchain == nullptr || callbacks.ready == nullptr || callbacks.feed == nullptr
+          || stopped.load(std::memory_order_acquire)) return;
+      renodx::utils::directx::NativeFromReShadeProxy(&swapchain);
+      const auto identity = Identity(swapchain);
+      auto snapshot = FindSourceTemporal(0, output, false);
+      if (snapshot.context == nullptr || !callbacks.ready(snapshot.access)) return;
+      {
+        std::shared_lock lock(state.mutex);
+        const auto registered = state.bridge_swapchains.find(snapshot.access.source_owner);
+        if (registered == state.bridge_swapchains.end() || registered->second->identity != identity
+            || registered->second->generation != snapshot.access.source_generation) return;
+      }
+      if (!InstallSourcePresent(swapchain, true)) return;
+      {
+        std::unique_lock lock(state.mutex);
+        const auto registered = state.bridge_swapchains.find(snapshot.access.source_owner);
+        if (registered == state.bridge_swapchains.end()
+            || registered->second->generation != snapshot.access.source_generation) return;
+        registered->second->hook_ready = true;
+      }
+      ComPtr<IDXGISwapChain3> chain;
+      ComPtr<ID3D12Resource> color;
+      if (FAILED(swapchain->QueryInterface(IID_PPV_ARGS(&chain)))
+          || FAILED(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&color)))) return;
+      snapshot.access.swapchain = swapchain;
+      snapshot.access.backbuffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color.Get()));
+      access = snapshot.access;
+      previous = current;
+      current = this;
+      active = true;
+    } catch (...) {
+    }
+  }
+  ~SourceTemporalColor() {
+    if (active) {
+      current = previous;
+    }
+  }
+  SourceTemporalColor(const SourceTemporalColor&) = delete;
+  SourceTemporalColor& operator=(const SourceTemporalColor&) = delete;
+};
 
 struct PresentFrame {
   std::shared_ptr<Context> context;
@@ -1940,7 +2148,10 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
     }
   };
   const std::unique_ptr<PresentFrame, decltype(abandon_call)> entered_call(&present, abandon_call);
-  const bool service_requested = Requested();
+  const auto* source_present = BridgeSourcePresent::current;
+  const bool temporal_delivered = source_present != nullptr && source_present->root->temporal_fed
+      && source_present->root->temporal_access.output.swapchain == Identity(swapchain);
+  const bool service_requested = Requested() && !temporal_delivered;
   const auto identity = Identity(swapchain);
   bool repeated = false;
   {
@@ -3013,6 +3224,20 @@ struct SdkHooks {
       }
     }
     try {
+      const auto* source = BridgeSourcePresent::current;
+      const bool temporal_tag = source != nullptr && (source->root->temporal_feeding || source->root->temporal_fed)
+          && source->root->temporal_access.context == reinterpret_cast<uintptr_t>(handle);
+      if (!temporal_tag && status == 0 && data != nullptr && data->resource != nullptr
+          && (data->type == 1 || data->type == 2) && data->size.x != 0 && data->size.y != 0) {
+        std::unique_lock lock(state.mutex);
+        if (const auto it = state.contexts.find(handle); it != state.contexts.end()) {
+          if (it->second->source_native_guide_id != id) {
+            it->second->source_native_guide_id = id;
+            it->second->source_native_guides = 0;
+          }
+          it->second->source_native_guides |= static_cast<uint8_t>(1u << (data->type - 1));
+        }
+      }
       if (frame != nullptr && data != nullptr) {
         std::unique_lock lock(state.mutex);
         if (data->type == 4 && status == 0) {
@@ -3420,12 +3645,55 @@ struct SdkHooks {
 #endif
 };
 
+// The Opti public FFX owner already performs this caller-sensitive SDK call.
+// A tail jump preserves its real return address; an ordinary C++ forwarding
+// call would make Opti misclassify its own XeLL context as the game's context.
+inline void* CreateSdkEnableDispatch(void** original, void* observed) noexcept {
+  std::array<uint8_t, 71> code{
+      0x48, 0x83, 0xec, 0x38,
+      0x48, 0x89, 0x4c, 0x24, 0x20,
+      0x48, 0x89, 0x54, 0x24, 0x28,
+      0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,
+      0xff, 0xd0,
+      0x48, 0x8b, 0x4c, 0x24, 0x20,
+      0x48, 0x8b, 0x54, 0x24, 0x28,
+      0x48, 0x83, 0xc4, 0x38,
+      0x84, 0xc0, 0x74, 0x0f,
+      0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,
+      0x48, 0x8b, 0x00, 0xff, 0xe0,
+      0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,
+      0xff, 0xe0};
+  const auto predicate = reinterpret_cast<uintptr_t>(&PreserveSourceSdkCaller);
+  const auto address = reinterpret_cast<uintptr_t>(original);
+  const auto observer = reinterpret_cast<uintptr_t>(observed);
+  std::memcpy(code.data() + 16, &predicate, sizeof(predicate));
+  std::memcpy(code.data() + 46, &address, sizeof(address));
+  std::memcpy(code.data() + 61, &observer, sizeof(observer));
+  void* memory = VirtualAlloc(nullptr, code.size(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  if (memory == nullptr) return nullptr;
+  std::memcpy(memory, code.data(), code.size());
+  DWORD prior = 0;
+  if (!VirtualProtect(memory, code.size(), PAGE_EXECUTE_READ, &prior)
+      || !FlushInstructionCache(GetCurrentProcess(), memory, code.size())) {
+    VirtualFree(memory, 0, MEM_RELEASE);
+    return nullptr;
+  }
+  // Like the Detours trampoline, the forwarding code can remain reachable
+  // beneath another add-on after unregister. Its allocation is process-lived.
+  return memory;
+}
+inline std::array<void*, 2> sdk_enable_dispatch{};
+
 template <size_t Index>
 inline std::array<void*, EXPORTS.size()> SdkDetours() {
+  if (sdk_enable_dispatch[Index] == nullptr) {
+    sdk_enable_dispatch[Index] = CreateSdkEnableDispatch(&modules[Index].real[6],
+        reinterpret_cast<void*>(&SdkHooks<Index>::Enable));
+  }
   return {reinterpret_cast<void*>(&SdkHooks<Index>::Init), reinterpret_cast<void*>(&SdkHooks<Index>::InitDesc),
       reinterpret_cast<void*>(&SdkHooks<Index>::GetSwapchain), reinterpret_cast<void*>(&SdkHooks<Index>::Resource),
       reinterpret_cast<void*>(&SdkHooks<Index>::Constants), reinterpret_cast<void*>(&SdkHooks<Index>::PresentId),
-      reinterpret_cast<void*>(&SdkHooks<Index>::Enable), reinterpret_cast<void*>(&SdkHooks<Index>::UiState),
+      sdk_enable_dispatch[Index], reinterpret_cast<void*>(&SdkHooks<Index>::UiState),
       reinterpret_cast<void*>(&SdkHooks<Index>::Destroy), reinterpret_cast<void*>(&SdkHooks<Index>::NumInterpolated)
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
       , reinterpret_cast<void*>(&SdkHooks<Index>::Debug)
@@ -3668,6 +3936,63 @@ inline void ConfigureD3D12Source(BridgeSourceObserver observer) noexcept {
   internal::d3d12_source_observer.store(observer, std::memory_order_release);
 }
 
+inline void ConfigureSourceTemporalFeed(SourceTemporalFeed feed, RetireSourceTemporalFeed retire,
+    SourceTemporalReady ready = nullptr, FinishSourceTemporalFeed finish = nullptr) noexcept {
+  std::unique_lock lock(internal::state.mutex);
+  internal::state.temporal = {.feed = feed, .ready = ready, .retire = retire, .finish = finish};
+}
+
+inline bool HasSourceTemporalFeed(const output_framerate::OutputIdentity& output) noexcept {
+  const auto callbacks = internal::SourceCallbacks();
+  if (!output || callbacks.ready == nullptr || callbacks.feed == nullptr
+      || internal::stopped.load(std::memory_order_acquire)) return false;
+  try {
+    auto snapshot = internal::FindSourceTemporal(0, output);
+    return snapshot.context != nullptr && callbacks.ready(snapshot.access);
+  } catch (...) {
+    return false;
+  }
+}
+
+inline bool ObserveSourceTemporalStatus(const SourceTemporalAccess& access) noexcept {
+  try {
+    const auto snapshot = internal::FindSourceTemporal(access.source_owner, access.output);
+    if (snapshot.context == nullptr || snapshot.access.context != access.context
+        || snapshot.access.source_generation != access.source_generation || snapshot.context->get_status == nullptr) return false;
+    abi::PresentStatus actual{};
+    if (snapshot.context->get_status(reinterpret_cast<void*>(access.context), &actual) != 0) return false;
+    {
+      std::unique_lock lock(internal::state.mutex);
+      const auto current = internal::state.contexts.find(reinterpret_cast<void*>(access.context));
+      if (current == internal::state.contexts.end() || current->second != snapshot.context
+          || current->second->output_identity != access.output || current->second->epoch != snapshot.access.epoch) return false;
+      current->second->enabled = actual.enabled != 0;
+      if (actual.enabled == 0) {
+        current->second->bridge_present_fg_on = false;
+      }
+      // A completed SDK status is an enable-state fact, not a successful
+      // Disable call. It cannot create an old Bridge/off-turn receipt.
+    }
+    internal::RefreshOwnership();
+    ReconcileNrService();
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+inline bool CanWriteSourceTemporalColor(const output_framerate::OutputIdentity& output) noexcept {
+  if (const auto* color = internal::SourceTemporalColor::current; color != nullptr && color->active) {
+    return color->access.output == output && !color->access.native_guides;
+  }
+  const auto* present = internal::BridgeSourcePresent::current;
+  return present != nullptr && present->root->temporal_feeding && !present->root->temporal_access.native_guides
+      && present->root->temporal_access.output == output;
+}
+
+using ScopedSourceTemporalColor = internal::SourceTemporalColor;
+using ScopedSourceTemporalSdkCall = internal::SourceTemporalSdkCall;
+
 inline void ForgetBridgeSourceSwapchain(uintptr_t owner) noexcept {
   try {
     std::shared_ptr<internal::BridgeSourceSwapchain> removed;
@@ -3683,6 +4008,9 @@ inline void ForgetBridgeSourceSwapchain(uintptr_t owner) noexcept {
       }
       removed = std::move(found->second);
       internal::state.bridge_swapchains.erase(found);
+    }
+    if (const auto retire = internal::SourceCallbacks().retire; retire != nullptr) {
+      retire(owner);
     }
   } catch (...) {
     internal::stopped.store(true, std::memory_order_release);
@@ -3704,7 +4032,28 @@ inline bool RegisterSourceSwapchain(uintptr_t owner, IDXGISwapChain* swapchain, 
       source->device11 = BridgeDeviceIdentity(swapchain);
     }
     if (source->identity == 0 || (native12 ? source->device12 == nullptr : source->device11 == nullptr)) return false;
-    source->hook_ready = InstallSourcePresent(swapchain);
+    bool temporal_owner = false;
+    const auto callbacks = SourceCallbacks();
+    if (native12 && callbacks.feed != nullptr && callbacks.ready != nullptr) {
+      SourceTemporalAccess access;
+      ComPtr<ID3D12CommandQueue> queue;
+      {
+        std::shared_lock lock(state.mutex);
+        for (const auto& [handle, context] : state.contexts) {
+          if (context->proxy_identity != source->identity || context->device_identity.Get() != source->device12.Get()) continue;
+          if (access.context != 0) {
+            access = {};
+            break;
+          }
+          queue = context->queue;
+          access = {.swapchain = swapchain, .queue = queue.Get(), .output = context->output_identity,
+              .source_owner = owner, .context = reinterpret_cast<uintptr_t>(handle), .epoch = context->epoch,
+              .native_guides = context->source_native_guides == 3};
+        }
+      }
+      temporal_owner = access.context != 0 && callbacks.ready(access);
+    }
+    source->hook_ready = InstallSourcePresent(swapchain, temporal_owner);
     source->reason = (source->hook_ready ? "source_present_unobserved" : "source_hook_unavailable");
     const bool ready = source->hook_ready;
     std::shared_ptr<BridgeSourceSwapchain> replaced;
@@ -3888,8 +4237,18 @@ inline OrdinaryPresentAccess QueryOrdinaryPresentLocked(uintptr_t swapchain, uin
     }
     if (!same_swapchain && !same_output && !same_backbuffer && active_call == 0) continue;
     if (access.context != 0) return access;
+    const auto* source = BridgeSourcePresent::current;
+    const auto* color = SourceTemporalColor::current;
+    const auto* temporal = (color != nullptr && color->active ? &color->access
+        : source != nullptr && source->root->temporal_feeding ? &source->root->temporal_access : nullptr);
+    const bool temporal_owned = temporal != nullptr && !temporal->native_guides && active_call == 0
+        && temporal->context == reinterpret_cast<uintptr_t>(handle) && temporal->epoch == context->epoch
+        && temporal->output == output && temporal->backbuffer == backbuffer;
     blocked = blocked_call || (service_requested && (context->enabled || context->bridge_present_fg_on
         || context->bridge_enable_inflight != 0 || context->bridge_enable_ambiguous));
+    if (temporal_owned && !blocked_call && context->bridge_enable_inflight == 0 && !context->bridge_enable_ambiguous) {
+      blocked = false;
+    }
     access.context = reinterpret_cast<uintptr_t>(handle);
     access.owner = reinterpret_cast<uintptr_t>(context.get());
     access.epoch = context->epoch;
@@ -3897,7 +4256,7 @@ inline OrdinaryPresentAccess QueryOrdinaryPresentLocked(uintptr_t swapchain, uin
     // Explicit post-FG compatibility can deliver several actual Presents
     // within one SDK call. The ordinary path tracks those versions itself.
     access.call = (service_requested ? active_call : 0);
-    access.requires_off_turn = service_requested;
+    access.requires_off_turn = service_requested && !temporal_owned;
   }
   access.allowed = !blocked;
   return access;
@@ -4176,6 +4535,7 @@ inline uint64_t SubmittedFrames() noexcept {
 }
 
 inline void Stop() noexcept {
+  SourceTemporalCallbacks temporal_callbacks;
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
   xefg_present_probe::Observe([] { xefg_present_probe::Stop(); });
 #endif
@@ -4186,12 +4546,18 @@ inline void Stop() noexcept {
   {
     std::unique_lock lock(internal::state.mutex);
     internal::stopped.store(true, std::memory_order_release);
+    temporal_callbacks = std::exchange(internal::state.temporal, {});
     for (const auto& [handle, context] : internal::state.contexts) {
       internal::RevokeBridgeSourceLinkLocked(context.get(), "source_observation_stopped");
       output_framerate::ReleaseXeFGOutput(context->output_identity);
       context->output_identity = {};
     }
     removed_sources.swap(internal::state.bridge_swapchains);
+  }
+  if (temporal_callbacks.retire != nullptr) {
+    for (const auto& [owner, source] : removed_sources) {
+      temporal_callbacks.retire(owner);
+    }
   }
   if (const auto invalidate = internal::invalidate_ordinary_present.load(std::memory_order_acquire); invalidate != nullptr) {
     invalidate(0);

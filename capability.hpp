@@ -94,6 +94,7 @@ struct Input {
   Delivery delivery = Delivery::ORDINARY;
   uint32_t required_roles = 1;  // Bitmask of model roles for each source output.
   uint32_t source_outputs = 1;
+  bool vulkan_present_route = false;
   bool independent_size_bindings = true;  // The consumer can bind a separate workset for each pass.
   std::array<Size, stage_plan::kMaxPasses> applied_sizes{};  // Execution-only selected grids, indexed by logical pass.
 };
@@ -283,7 +284,8 @@ inline Result Query(const Input& input) {
     covered += group.count;
   }
   if (covered != plan.pass_count) return reject(Status::UNSUPPORTED, Reason::INVALID_PLAN);
-  if (native_vk && (plan.mixed || plan.groups[0].stage != stage_plan::Stage::UPSCALED)) {
+  if (native_vk && (plan.mixed || (plan.groups[0].stage != stage_plan::Stage::UPSCALED
+      && (plan.groups[0].stage != stage_plan::Stage::PRESENT || !input.vulkan_present_route)))) {
     return reject(Status::UNSUPPORTED, Reason::BACKEND_UNSUPPORTED);
   }
   if (streamline && (plan.mixed || plan.groups[0].stage == stage_plan::Stage::RENDER)) {

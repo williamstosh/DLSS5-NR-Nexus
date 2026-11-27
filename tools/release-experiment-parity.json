@@ -1,6 +1,33 @@
 {
   "rows": [
     {
+      "id": "temporal-guides",
+      "state": "ready",
+      "intent": ["NRIndependentFG"],
+      "commands": [],
+      "producer": "The ordinary presentation adapters identify an application frame or a displayed media sample before the shared estimator advances.",
+      "consumer": "Present NR retains native fields and can substitute only missing fields; the independent presenter consumes the same source pair and a later final-color version.",
+      "success": "A matching native field takes precedence. Valid neighboring source frames share an estimator; physical interpolation does not advance it.",
+      "refusal": "Stale or cross-output fields, duplicate sample identities, and invalid source pairs do not provide new guides.",
+      "fallback": "Warm-up or missing estimates retain the existing neutral NR policy, while the window can still present its own base frames.",
+      "sources": [
+        ["temporal_guides.hpp", "Observation Observe("],
+        ["temporal_guides.hpp", "inline Selection Select("],
+        ["temporal_window.hpp", "inline void ObserveTemporalApplication("],
+        ["present_path.hpp", "target.temporal_source_generation = stream.temporal_epoch;"]
+      ],
+      "cases": [
+        {
+          "suite": "temporal-guides", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^Temporal guides contracts: [1-9][0-9]* checks, 0 failures$",
+          "scenarios": ["source-identity-and-consumer-policy"],
+          "expect": {
+            "source-identity-and-consumer-policy": "^Temporal guides contracts: [1-9][0-9]* checks, 0 failures$"
+          }
+        }
+      ]
+    },
+    {
       "id": "d3d12-look-motion-ring",
       "state": "ready",
       "intent": [],

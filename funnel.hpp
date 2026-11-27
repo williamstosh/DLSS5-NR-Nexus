@@ -329,10 +329,9 @@ inline NrVerdict ComputeNrVerdict(const FunnelInputs& in) {
   // with the addon inert by DX11Source=off it has none.
   out.api = SessionApiName(in.api);
   if (in.present_hook
-      && (in.api == SessionApi::kD3D12 || in.api == SessionApi::kD3D11)) {
+      && (in.api == SessionApi::kD3D12 || in.api == SessionApi::kD3D11 || in.api == SessionApi::kVulkan)) {
     out.path = "present";
   } else if (in.api == SessionApi::kD3D12 || in.api == SessionApi::kVulkan) {
-    // Vulkan runs inside the game's own evaluate, in its command buffer.
     out.path = "inline";
   } else if (in.api == SessionApi::kD3D11 && !in.dx11_source_off
              && in.d3d11_bridge) {

@@ -1,5 +1,9 @@
 #include "look_common.hlsli"
 
+#if !defined(RENODX_VULKAN)
+Texture2D<float> EstimatedConfidence : register(t6);
+#endif
+
 #if defined(NR_EDIT_REUSE_CAPTURE)
 Texture2D<float> AnchorDepth : register(t5);
 RWByteAddressBuffer EditAnchor : register(u11);
@@ -75,6 +79,15 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
   EditAnchor.Store4(address + 16u, asuint(float4(x.p, depth)));
 #endif
   float3 c = x.c;
+  float guide_confidence = 1.0;
+#if !defined(RENODX_VULKAN)
+  if ((Flags & (1u << 8)) != 0u) {
+    uint2 guide_size;
+    EstimatedConfidence.GetDimensions(guide_size.x, guide_size.y);
+    const uint2 guide_texel = min(uint2((float2(pixel) + 0.5) * float2(guide_size) / float2(NrSize)), guide_size - 1u);
+    guide_confidence = smoothstep(0.20, 0.65, EstimatedConfidence.Load(int3(guide_texel, 0)));
+  }
+#endif
 
   if ((Flags & kFlagTemporal) != 0u) {
     float4 filtered = current;
@@ -145,7 +158,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
           ? max(max(i_lo - history_i, history_i - i_hi), 0.0)
           : abs(x.I - history_i);
       const float confidence = onscreen ? 1.0 - smoothstep(0.1, 0.3, input_change) : 0.0;
-      const float beta = max(Alpha, 1.0 - confidence);
+      const float beta = max(Alpha, 1.0 - confidence * guide_confidence);
       const float4 clipped = clamp(history, lo, hi);
       filtered = clipped + beta * (current - clipped);
       const float clipped_m = clamp(history_m, lo_m, hi_m);
@@ -196,5 +209,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     }
     guide = log2(max(Luminance(sum / max(weight, 1e-12)), kGuideFloor));
   }
-  LookOutput[pixel] = float4(SrgbEncode(x.n * exp2(x.t * (shaped - x.e))), guide);
+  // An uncertain disocclusion still gets this frame's NR edit. Limit its
+  // influence locally rather than replaying an unrelated old surface.
+  const float trim = 0.30 * (1.0 - guide_confidence);
+  LookOutput[pixel] = float4(SrgbEncode(x.n * exp2(x.t * (shaped * (1.0 - trim) - x.e))), guide);
 }

@@ -151,6 +151,9 @@ inline const char* BridgeStateName(BridgeState state) {
 }
 
 struct BridgeSlot {
+  std::shared_ptr<temporal_backend::client::Dx12Context> temporal;
+  temporal_backend::OutputDx12 temporal_output;
+
   ID3D12CommandAllocator* allocator = nullptr;
   ID3D12GraphicsCommandList* list = nullptr;
   // The fence value of the last submission recorded on this pair.
@@ -250,6 +253,9 @@ inline uint64_t bridge_pending_delivery_value = 0;
 // rebuilt only when that stage's surfaces change shape. runtime_mutex guards
 // the map, completion counters and retired list.
 struct BridgeSurfaceSet {
+  std::shared_ptr<temporal_backend::client::Dx12Context> temporal;
+  uint8_t temporal_guide_sources = 0;
+
   D3D11_TEXTURE2D_DESC descs[bridge::kResourceKeyCount] = {};
   bool has_exposure = false;
   // The insertion point the set was built for (NRPreUpscale): it decides
@@ -300,6 +306,8 @@ struct BridgeSurfaceSet {
 inline std::unordered_map<const NVSDK_NGX_Handle*, std::array<BridgeSurfaceSet, 2>> bridge_sets;
 
 struct BridgeRetired {
+  std::shared_ptr<temporal_backend::client::Dx12Context> temporal;
+
   std::vector<ID3D12Resource*> resources;
   uint64_t value = 0;
 };
@@ -415,12 +423,13 @@ inline void RetireBridgeSet(BridgeSurfaceSet&& set) {
   ReleaseCom(set.depth_uav);
   ReleaseCom(set.exposure11);
   BridgeRetired retired;
+  retired.temporal = std::move(set.temporal);
   retired.value = set.last_value;
   for (ID3D12Resource* resource :
        {set.color12, set.output12, set.motion12, set.depth12, set.exposure12}) {
     if (resource != nullptr) retired.resources.push_back(resource);
   }
-  if (!retired.resources.empty()) bridge_retired.push_back(std::move(retired));
+  if (!retired.resources.empty() || retired.temporal != nullptr) bridge_retired.push_back(std::move(retired));
 }
 
 inline void RetireBridgeSetLocked(const NVSDK_NGX_Handle* handle) {
@@ -1044,6 +1053,8 @@ inline void ReleaseBridgeObjects() {
     bridge.completion_event = nullptr;
   }
   for (BridgeSlot& slot : bridge.ring) {
+    slot.temporal.reset();
+    slot.temporal_output = {};
     ReleaseCom(slot.list);
     ReleaseCom(slot.allocator);
     slot.value = 0;
@@ -1146,7 +1157,7 @@ inline void STDMETHODCALLTYPE HookedBridgeCopyRegion(ID3D11DeviceContext* contex
 // Called from the game's D3D11 evaluate, outside every lock: the bring-up
 // loads DLLs (d3d12.dll, the NR runtime) and takes the Detours transaction.
 // One thread brings the bridge up; any other evaluate meanwhile declines.
-inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context) {
+inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context, bool need_nr_runtime = true) {
   BridgeState state = bridge_state.load(std::memory_order_acquire);
   if (state == BridgeState::kUp) return kBridgeReady;
   if (state == BridgeState::kLost) return NrDeclineReason::kBridgeLost;
@@ -1163,12 +1174,10 @@ inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context) {
            : state == BridgeState::kLost ? NrDeclineReason::kBridgeLost
                                          : NrDeclineReason::kBridgeDown;
   }
-  // The runtime first: with no signed runtime there is nothing to bridge
-  // to, and no reason to create a device.  That also means no D3D12 device
-  // exists to derive the requirements' GPU identity from, so it stays
-  // "unknown" on the D3D11 route.
-  PreloadNrRuntime(nullptr);
-  {
+  // Independent FG uses the same device and submission queue without
+  // loading or requiring the neural rendering runtime.
+  if (need_nr_runtime) {
+    PreloadNrRuntime(nullptr);
     RuntimeLock lock(runtime_mutex);
     if (direct_load_state == DirectLoadState::Failed) {
       bridge_state.store(BridgeState::kDown, std::memory_order_release);
@@ -1806,6 +1815,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
               "every bridge submission in the ring is still on the GPU");
       return;
     }
+    slot.temporal.reset();
+    slot.temporal_output = {};
     NrDeclineReason refusal = NrDeclineReason::kBridgeFormat;
     BridgeSurfaceSet* const set =
         EnsureBridgeSet(handle, textures, pre, present != nullptr, &refusal);
@@ -1969,9 +1980,89 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         Transition(slot.list, set->exposure12, D3D12_RESOURCE_STATE_COMMON,
                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       }
-      ID3D12Resource* const twins[bridge::kResourceKeyCount] = {
-          set->color12, set->output12, set->motion12, set->depth12,
-          set->exposure12};
+      ID3D12Resource* twins[bridge::kResourceKeyCount] = {
+          set->color12, set->output12, set->motion12, set->depth12, set->exposure12};
+      const bool estimate_nr = present != nullptr && present->guide_mode == 0;
+      if (present != nullptr && present->temporal_source_generation != 0
+          && present->temporal_source_sequence != 0
+          && (present->temporal_fg_consumer
+              || (estimate_nr && (!present->temporal_native_motion || !present->temporal_native_depth)))) {
+        const auto color = nr_twin->GetDesc();
+        if (set->temporal == nullptr || set->temporal->device != bridge.device12
+            || set->temporal->width != color.Width || set->temporal->height != color.Height
+            || set->temporal->format != color.Format
+            || !set->temporal->estimates_depth) {
+          const bridge::ParameterView contract_view(parameters, twins);
+          const auto contract = DeriveFeatureState(&contract_view);
+          set->temporal = std::make_shared<temporal_backend::client::Dx12Context>(bridge.device12,
+              static_cast<uint32_t>(color.Width), color.Height, color.Format,
+              temporal_backend::Shader{.data = __temporal_guides.data(), .size = __temporal_guides.size()},
+              contract.input_width, contract.input_height, true, true);
+        }
+        slot.temporal = set->temporal;
+        if (slot.temporal->native != nullptr) {
+          const auto color_space = (present->hdr_color_space == reshade::api::color_space::hdr10_pq
+              ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : present->hdr_color_space == reshade::api::color_space::scrgb
+              ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+          temporal_backend::FrameDx12 source_frame{.commands = slot.list, .color = nr_twin,
+              .color_state = nr_twin_state, .color_space = color_space,
+              .source_generation = present->temporal_source_generation, .source_sequence = present->temporal_source_sequence,
+              .slot = static_cast<uint32_t>(value % kBridgeRing), .reset = present->temporal_reset,
+              .visible_x = present->temporal_visible.x, .visible_y = present->temporal_visible.y,
+              .visible_width = present->temporal_visible.width, .visible_height = present->temporal_visible.height};
+          const bridge::ParameterView contract_view(parameters, twins);
+          const auto contract = DeriveFeatureState(&contract_view);
+          if (present->temporal_native_motion) {
+            const auto extent = set->motion12->GetDesc();
+            const bool low_resolution = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+            const float view_width = static_cast<float>(low_resolution ? contract.input_width : color.Width);
+            const float view_height = static_cast<float>(low_resolution ? contract.input_height : color.Height);
+            source_frame.native_motion = set->motion12;
+            source_frame.motion_view_scale_x = view_width / static_cast<float>(extent.Width);
+            source_frame.motion_view_scale_y = view_height / static_cast<float>(extent.Height);
+            source_frame.motion_view_offset_x = static_cast<float>(contract.motion_x) / extent.Width;
+            source_frame.motion_view_offset_y = static_cast<float>(contract.motion_y) / extent.Height;
+            source_frame.motion_to_uv_x = contract.motion_scale_x / view_width;
+            source_frame.motion_to_uv_y = contract.motion_scale_y / view_height;
+            source_frame.motion_includes_jitter =
+                (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+            source_frame.native_jitter_known = contract.has_jitter
+                && contract.input_width != 0 && contract.input_height != 0;
+            if (source_frame.native_jitter_known) {
+              source_frame.native_jitter_u = contract.jitter_x / contract.input_width;
+              source_frame.native_jitter_v = contract.jitter_y / contract.input_height;
+            }
+          }
+          if (present->temporal_native_depth) {
+            const auto extent = set->depth12->GetDesc();
+            source_frame.native_depth = set->depth12;
+            source_frame.native_depth_inverted = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
+            source_frame.depth_view_scale_x = static_cast<float>(contract.input_width) / extent.Width;
+            source_frame.depth_view_scale_y = static_cast<float>(contract.input_height) / extent.Height;
+            source_frame.depth_view_offset_x = static_cast<float>(contract.depth_x) / extent.Width;
+            source_frame.depth_view_offset_y = static_cast<float>(contract.depth_y) / extent.Height;
+          }
+          const auto estimated = slot.temporal->module->record(slot.temporal->native, &source_frame, &slot.temporal_output);
+          if (estimated == temporal_backend::Result::READY || estimated == temporal_backend::Result::WARMING) {
+            if (estimate_nr && !present->temporal_native_motion && slot.temporal_output.motion_ready) {
+              twins[at(ResourceKey::kMotionVectors)] = slot.temporal_output.motion;
+            }
+            if (estimate_nr && !present->temporal_native_depth && slot.temporal_output.depth_ready) {
+              twins[at(ResourceKey::kDepth)] = slot.temporal_output.depth;
+            }
+          } else {
+            set->temporal.reset();
+          }
+        }
+      }
+      if (present != nullptr) {
+        const std::array temporal_models{handle};
+        ObserveTemporalGuideSources(temporal_models, &set->temporal_guide_sources,
+            static_cast<uint8_t>((present->temporal_native_motion ? 1u : 0u)
+                | (present->temporal_native_depth ? 2u : 0u)
+                | (estimate_nr && !present->temporal_native_motion && slot.temporal_output.motion_ready ? 4u : 0u)
+                | (estimate_nr && !present->temporal_native_depth && slot.temporal_output.depth_ready ? 8u : 0u)));
+      }
       const bridge::ParameterView view(parameters, twins);
       // There is no host state on the bridge's own list to restore, so the
       // restore-target gate has nothing to wait for.
@@ -2002,6 +2093,9 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         PresentTarget at_present = present != nullptr ? *present : PresentTarget{};
         at_present.output_state = nr_twin_state;
         at_present.d3d11_bridge = true;
+        if (estimate_nr && present != nullptr && !present->temporal_native_motion && slot.temporal_output.motion_ready) {
+          at_present.temporal_confidence = slot.temporal_output.confidence;
+        }
         // The Bridge uses the ordinary signed runtime on its own legal native
         // lists. The XeFG service does not replace this provider.
         at_present.independent_resolution_pair = independent_present_pair;
@@ -2020,6 +2114,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                                   present == nullptr ? &bridge_source : nullptr);
 #endif
       }
+      touched |= slot.temporal_output.source_sequence != 0;
       RecordInjectionCpu(started_ns);
       Transition(slot.list, nr_twin, nr_twin_state, D3D12_RESOURCE_STATE_COMMON);
       Transition(slot.list, set->motion12,
@@ -2134,6 +2229,21 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       issued = true;
       bridge_submits.fetch_add(1, std::memory_order_relaxed);
       submitted = SUCCEEDED(bridge.queue->Signal(bridge.fence_done12, value));
+      if (submitted && slot.temporal != nullptr && slot.temporal->native != nullptr) {
+        const temporal_backend::SubmittedDx12 temporal_submission{.fence = bridge.fence_done12, .value = value,
+            .source_generation = slot.temporal_output.source_generation,
+            .source_sequence = slot.temporal_output.source_sequence,
+            .slot = static_cast<uint32_t>(value % kBridgeRing)};
+        slot.temporal->module->commit(slot.temporal->native, &temporal_submission);
+        if (present != nullptr && present->temporal_delivery != nullptr && slot.temporal_output.source_sequence != 0) {
+          auto& published = *present->temporal_delivery;
+          published.context = slot.temporal;
+          published.guides = slot.temporal_output;
+          published.fence = bridge.fence_done12;
+          published.value = value;
+          published.nr_used_estimated_guides = (set->temporal_guide_sources & 12u) != 0;
+        }
+      }
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (bridge_recording.inline_restore_serial != 0) {

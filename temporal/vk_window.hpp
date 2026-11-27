@@ -1,0 +1,1026 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+// Included inside vk after the existing NR command recorder and ownership
+// code. WSI's driver identity does not depend on an NGX feature handle.
+namespace vulkan_backend = temporal_backend::vulkan;
+
+struct PresentTexture {
+  reshade::api::device* device = nullptr;
+  reshade::api::resource image{};
+  reshade::api::resource_view view{};
+  reshade::api::format format{};
+
+  PresentTexture(reshade::api::device* owner, VkExtent2D extent, reshade::api::format pixel_format, bool writable)
+      : device(owner), format(pixel_format) {
+    using namespace reshade::api;
+    const auto usage = (writable ? resource_usage::unordered_access : resource_usage::shader_resource);
+    const resource_desc desc(extent.width, extent.height, 1, 1, format, 1, memory_heap::gpu_only,
+        usage | resource_usage::shader_resource | resource_usage::copy_source | resource_usage::copy_dest);
+    if (!device->create_resource(desc, nullptr, resource_usage::undefined, &image)) {
+      throw std::runtime_error("Vulkan Present NR texture allocation failed");
+    }
+    if (!device->create_resource_view(image, usage, resource_view_desc(format, 0, 1, 0, 1), &view)) {
+      device->destroy_resource(image);
+      throw std::runtime_error("Vulkan Present NR texture view allocation failed");
+    }
+  }
+
+  ~PresentTexture() {
+    device->destroy_resource_view(view);
+    device->destroy_resource(image);
+  }
+};
+
+struct PresentNativeRecording {
+  reshade::api::device* api = nullptr;
+  std::shared_ptr<GuideSubmitProof> proof;
+  uint64_t acquire = 0;
+  std::array<reshade::api::resource, 2> buffers{};
+  std::array<uint64_t, 2> capacity{};
+  vulkan_backend::NativeGuides guides;
+
+  ~PresentNativeRecording() {
+    for (const auto buffer : buffers) {
+      if (buffer.handle != 0) {
+        api->destroy_resource(buffer);
+      }
+    }
+  }
+};
+
+struct PresentSlot {
+  std::vector<std::unique_ptr<PresentNativeRecording>> native_guides;
+  VkImage image = VK_NULL_HANDLE;
+  VkSemaphore gate = VK_NULL_HANDLE;
+  VkSemaphore host_gate = VK_NULL_HANDLE;
+  VkSemaphore delivered = VK_NULL_HANDLE;
+  uint64_t acquire_id = 0;
+  uint64_t presented_acquire = 0;
+};
+
+struct PresentWindow {
+  vulkan_backend::Device device;
+  vulkan_backend::Window identity;
+  VkExtent2D extent{};
+  VkFormat format = VK_FORMAT_UNDEFINED;
+  VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+  VkImageUsageFlags usage = 0;
+  VkQueue source_queue = VK_NULL_HANDLE;
+  std::vector<PresentSlot> images;
+  std::shared_mutex native_guides_mutex;
+  std::shared_ptr<temporal_backend::client::Module> module;
+  vulkan_backend::SdkApi sdk;
+  void* proxy = nullptr;
+  std::unique_ptr<vulkan_backend::InteropDevice> prepared_interop;
+  std::unique_ptr<vulkan_backend::Estimator> estimator;
+  std::unique_ptr<vulkan_backend::Generator> generator;
+  std::unique_ptr<PresentTexture> color, motion, depth, neutral_motion, neutral_depth;
+  vulkan_backend::Guides targets;
+  // This key never crosses to NGX. The recorder only looks it up in the
+  // existing per-feature bookkeeping; real Feature18 handles stay vendor-owned.
+  const NVSDK_NGX_Handle* nr_key = reinterpret_cast<const NVSDK_NGX_Handle*>(this);
+  temporal_guides::Sequence timeline;
+  temporal_media::PresentationTiming media_timing;
+  temporal_media::PresentationMoment media_last;
+  uint64_t source_epoch = 0, acquisitions = 0, source_seq = 0, color_version = 0;
+  uint64_t nr_submitted = 0, analyzed_sources = 0, media_missed = 0;
+  uint64_t native_motion_read = 0, native_depth_read = 0, pre_effects_sources = 0;
+  std::atomic_int64_t nr_last_submitted_ns{0};
+  uint32_t nr_guide_mask = 0;
+  bool color_initialized = false;
+  std::atomic_bool estimator_unavailable{false};
+  bool generator_unavailable = false;
+  bool nr_capable = false;
+  bool nr_ready = false;
+  float min_luminance = 0.f, max_luminance = 1000.f;
+
+  ~PresentWindow() {
+    if (proxy != nullptr) {
+      sdk.destroy(proxy);
+    }
+    generator.reset();
+    estimator.reset();
+    const auto free = reinterpret_cast<PFN_vkDestroySemaphore>(device.device_proc(device.device, "vkDestroySemaphore"));
+    if (free != nullptr) {
+      for (const auto& slot : images) {
+        if (slot.gate != VK_NULL_HANDLE) {
+          free(device.device, slot.gate, nullptr);
+        }
+        if (slot.host_gate != VK_NULL_HANDLE) {
+          free(device.device, slot.host_gate, nullptr);
+        }
+        if (slot.delivered != VK_NULL_HANDLE) {
+          free(device.device, slot.delivered, nullptr);
+        }
+      }
+    }
+    {
+      const ngx_serial::Call turn;
+      RuntimeLock lock(runtime_mutex);
+      const auto found = features.find(nr_key);
+      if (found != features.end()) {
+        if (configuration_facts.source == nr_key) {
+          ClearConfigurationFactsLocked();
+        }
+        FreeFeatureNr(&found->second);
+        features.erase(found);
+      }
+    }
+  }
+};
+
+struct PresentWindows {
+  std::shared_mutex mutex;
+  std::unordered_map<VkSwapchainKHR, std::shared_ptr<PresentWindow>> windows;
+  std::unordered_map<VkQueue, reshade::api::command_queue*> queues;
+  uint64_t next_generation = 0;
+};
+inline PresentWindows present_windows;
+inline std::atomic_bool present_queue_events{false};
+
+inline std::shared_ptr<PresentWindow> PresentWindowFor(VkDevice device, VkSwapchainKHR swapchain) {
+  std::shared_lock lock(present_windows.mutex);
+  const auto found = present_windows.windows.find(swapchain);
+  if (found == present_windows.windows.end() || found->second->device.device != device) return nullptr;
+  return found->second;
+}
+
+struct PresentOutputReceipt {
+  std::optional<int64_t> last_nr_submission_ns;
+  std::optional<vulkan_backend::SdkPresentCounts> driver;
+};
+
+inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage image) {
+  std::shared_lock lock(present_windows.mutex);
+  for (const auto& [swapchain, window] : present_windows.windows) {
+    if (window->device.device != device || !std::ranges::any_of(window->images,
+            [image](const PresentSlot& slot) { return slot.image == image; })) continue;
+    PresentOutputReceipt receipt;
+    if (const auto ns = window->nr_last_submitted_ns.load(std::memory_order_relaxed); ns != 0) {
+      receipt.last_nr_submission_ns = ns;
+    }
+    if (window->proxy != nullptr) {
+      vulkan_backend::SdkPresentCounts submitted;
+      window->sdk.counts(window->proxy, &submitted);
+      if (submitted.base != 0 || submitted.generated != 0) {
+        receipt.driver = submitted;
+      }
+    }
+    return receipt;
+  }
+  return {};
+}
+
+inline void OnInitPresentQueue(reshade::api::command_queue* queue) {
+  if (queue == nullptr || queue->get_device()->get_api() != reshade::api::device_api::vulkan) return;
+  std::unique_lock lock(present_windows.mutex);
+  present_windows.queues[reinterpret_cast<VkQueue>(queue->get_native())] = queue;
+}
+
+inline void OnDestroyPresentQueue(reshade::api::command_queue* queue) {
+  if (queue == nullptr || queue->get_device()->get_api() != reshade::api::device_api::vulkan) return;
+  std::unique_lock lock(present_windows.mutex);
+  present_windows.queues.erase(reinterpret_cast<VkQueue>(queue->get_native()));
+}
+
+inline void RetirePresentWindows(VkDevice device, VkSwapchainKHR swapchain = VK_NULL_HANDLE) {
+  std::vector<std::shared_ptr<PresentWindow>> retired;
+  {
+    std::unique_lock lock(present_windows.mutex);
+    for (auto it = present_windows.windows.begin(); it != present_windows.windows.end();) {
+      auto& [native, window] = *it;
+      if ((device != VK_NULL_HANDLE && window->device.device != device)
+          || (swapchain != VK_NULL_HANDLE && native != swapchain)) {
+        ++it;
+        continue;
+      }
+      {
+        std::unique_lock image_lock(replacement_images.mutex);
+        for (const auto& slot : window->images) {
+          replacement_images.images.erase(slot.image);
+        }
+        replacement_images.active.store(!replacement_images.images.empty(), std::memory_order_relaxed);
+      }
+      retired.push_back(std::move(window));
+      it = present_windows.windows.erase(it);
+    }
+    temporal_vulkan_present_ready.store(std::ranges::any_of(present_windows.windows,
+        [](const auto& entry) {
+          const auto& [_, window] = entry;
+          return window->nr_capable;
+        }), std::memory_order_relaxed);
+  }
+  for (const auto& window : retired) {
+    if (window->source_queue != VK_NULL_HANDLE) {
+      const auto wait = reinterpret_cast<PFN_vkQueueWaitIdle>(window->device.device_proc(
+          window->device.device, "vkQueueWaitIdle"));
+      if (wait != nullptr) {
+        wait(window->source_queue);
+      }
+    }
+    if (window->proxy != nullptr || window->analyzed_sources != 0) {
+      vulkan_backend::SdkPresentCounts frames{};
+      if (window->proxy != nullptr && window->sdk.wait(window->proxy)) {
+        window->sdk.counts(window->proxy, &frames);
+      }
+      Log(reshade::log::level::info, "Vulkan Present retired: source=" + std::to_string(window->source_seq)
+          + " analyzed=" + std::to_string(window->analyzed_sources)
+          + " nr_write_submitted=" + std::to_string(window->nr_submitted)
+          + " driver_base=" + std::to_string(frames.base) + " driver_generated=" + std::to_string(frames.generated)
+          + " media_missed=" + std::to_string(window->media_missed)
+          + " last_driver_result=" + std::to_string(frames.native_result)
+          + " native_motion_nr=" + std::to_string(window->native_motion_read)
+          + " native_depth_nr=" + std::to_string(window->native_depth_read)
+          + " pre_effects_source=" + std::to_string(window->pre_effects_sources));
+    }
+  }
+}
+
+#include "vk_present_native.hpp"
+
+inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* queue,
+    const vulkan_backend::Source& source, vulkan_backend::Guides guides, const stage_plan::Plan& plan,
+    bool native_motion, bool native_depth, bool before_effects) {
+  using namespace reshade::api;
+  auto* command = queue->get_immediate_command_list();
+  if (command == nullptr) return false;
+  auto* device = command->get_device();
+  const auto view_format = PresentViewFormat(source.format);
+  if (view_format == format::unknown) return false;
+  if (window->color == nullptr) {
+    window->color = std::make_unique<PresentTexture>(device, source.extent, view_format, true);
+  }
+  const auto buffer = reinterpret_cast<VkCommandBuffer>(command->get_native());
+  const bool matching_source = guides.source_epoch == source.source_epoch && guides.source_sequence == source.source_sequence;
+  const uint32_t guide_mask = (matching_source
+      ? (guides.motion_ready ? (native_motion ? 4u : 1u) : 0u) | (guides.depth_ready ? (native_depth ? 8u : 2u) : 0u)
+      : 0u);
+  guides.extent = source.extent;
+  if (!matching_source || !guides.motion_ready || !guides.depth_ready) {
+    const auto clear = reinterpret_cast<PFN_vkCmdClearColorImage>(
+        window->device.device_proc(window->device.device, "vkCmdClearColorImage"));
+    if (clear == nullptr) return false;
+    const auto neutral = [&](std::unique_ptr<PresentTexture>* field, format pixel_format) {
+      if (*field != nullptr) return field->get();
+      *field = std::make_unique<PresentTexture>(device, source.extent, pixel_format, false);
+      const auto image = (*field)->image;
+      const VkClearColorValue zero{};
+      const VkImageSubresourceRange range{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1};
+      command->barrier(image, resource_usage::undefined, resource_usage::copy_dest);
+      clear(buffer, reinterpret_cast<VkImage>(image.handle), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+      command->barrier(image, resource_usage::copy_dest, resource_usage::shader_resource);
+      return field->get();
+    };
+    if (!matching_source || !guides.motion_ready) {
+      const auto* motion = neutral(&window->neutral_motion, format::r16g16_float);
+      guides.motion = reinterpret_cast<VkImage>(motion->image.handle);
+      guides.motion_view = reinterpret_cast<VkImageView>(motion->view.handle);
+    }
+    if (!matching_source || !guides.depth_ready) {
+      const auto* depth = neutral(&window->neutral_depth, format::r16_float);
+      guides.depth = reinterpret_cast<VkImage>(depth->image.handle);
+      guides.depth_view = reinterpret_cast<VkImageView>(depth->view.handle);
+    }
+  }
+  const auto native_image = resource{reinterpret_cast<uint64_t>(source.color)};
+  const auto read = window->proxy != nullptr ? resource_usage::shader_resource : resource_usage::present;
+  const resource target = window->color->image;
+  const resource images[]{native_image, target};
+  const resource_usage before[]{read, window->color_initialized ? resource_usage::unordered_access : resource_usage::undefined};
+  const resource_usage copied[]{resource_usage::copy_source, resource_usage::copy_dest};
+  const resource_usage input[]{read, resource_usage::unordered_access};
+  command->barrier(2, images, before, copied);
+  command->copy_texture_region(native_image, 0, nullptr, target, 0, nullptr);
+  command->barrier(2, images, copied, input);
+  window->color_initialized = true;
+
+  {
+    RuntimeLock lock(runtime_mutex);
+    if (!features.contains(window->nr_key)) {
+      Feature item;
+      item.id = kFeatureDlss;
+      item.device = command->get_device();
+      item.create_flags = NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
+      if (window->color_space != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+        item.create_flags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
+      }
+      item.ngx.source_generation = ++source_generation;
+      item.ngx.declared_output_width = source.extent.width;
+      item.ngx.declared_output_height = source.extent.height;
+      features.emplace(window->nr_key, std::move(item));
+    }
+  }
+  const auto source_format = (source.format == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM
+      : source.format == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM : source.format);
+  auto output = ImageResource(window->color->view, target, source.extent.width, source.extent.height, true, source_format);
+  auto motion = ImageResource({reinterpret_cast<uint64_t>(guides.motion_view)}, {reinterpret_cast<uint64_t>(guides.motion)},
+      guides.extent.width, guides.extent.height, false, VK_FORMAT_R16G16_SFLOAT);
+  auto depth = ImageResource({reinterpret_cast<uint64_t>(guides.depth_view)}, {reinterpret_cast<uint64_t>(guides.depth)},
+      guides.extent.width, guides.extent.height, false, VK_FORMAT_R16_SFLOAT);
+  bridge::OwnedParameters parameters;
+  parameters.Set(NVSDK_NGX_Parameter_Output, static_cast<void*>(&output));
+  parameters.Set(NVSDK_NGX_Parameter_MotionVectors, static_cast<void*>(&motion));
+  parameters.Set(NVSDK_NGX_Parameter_Depth, static_cast<void*>(&depth));
+  parameters.Set(NVSDK_NGX_Parameter_Width, guides.extent.width);
+  parameters.Set(NVSDK_NGX_Parameter_Height, guides.extent.height);
+  parameters.Set(NVSDK_NGX_Parameter_MV_Scale_X, static_cast<float>(guides.extent.width));
+  parameters.Set(NVSDK_NGX_Parameter_MV_Scale_Y, static_cast<float>(guides.extent.height));
+  parameters.Set(NVSDK_NGX_Parameter_Reset, static_cast<int>(source.reset || window->nr_guide_mask != guide_mask));
+  capability::Input capability{
+      .api = capability::Api::VULKAN, .backend = capability::Backend::NATIVE, .plan = plan,
+      .main_resolution = {.follow_input = nr_follow_input_res.load(), .scale = nr_resolution_scale.load()},
+      .mode = capability::GeometryMode::EXECUTION, .vulkan_present_route = true};
+  for (uint32_t pass = 1; pass < plan.pass_count; ++pass) {
+    capability.resolutions[pass - 1].mode = pass_resolution_mode[pass - 1].load();
+  }
+  const auto result = ProcessNr(buffer, window->nr_key, &parameters, capability, command);
+  if (result == NrDeclineReason::kCount) {
+    const resource_usage write_back[]{resource_usage::copy_dest, resource_usage::copy_source};
+    command->barrier(2, images, input, write_back);
+    command->copy_texture_region(target, 0, nullptr, native_image, 0, nullptr);
+    command->barrier(2, images, write_back, input);
+    if (before_effects) {
+      // The ReShade input binary was signaled before our NR write. The
+      // host's first real consumer can be a transfer rather than a shader.
+      const auto barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(
+          window->device.device_proc(window->device.device, "vkCmdPipelineBarrier"));
+      const VkImageMemoryBarrier handoff{
+          .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+          .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+          .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+          .oldLayout = source.layout, .newLayout = source.layout,
+          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+          .image = source.color, .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1}};
+      if (barrier != nullptr) {
+        barrier(buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+            0, nullptr, 0, nullptr, 1, &handoff);
+      }
+    }
+  }
+  PresentSubmitProof proof{.commands = buffer};
+  auto* previous = std::exchange(present_submit_proof, &proof);
+  queue->flush_immediate_command_list();
+  present_submit_proof = previous;
+  if (result == NrDeclineReason::kCount && proof.accepted) {
+    ++window->nr_submitted;
+    window->native_motion_read += native_motion;
+    window->native_depth_read += native_depth;
+    window->nr_last_submitted_ns.store(SteadyNowNs(), std::memory_order_relaxed);
+    submitted_injections.fetch_add(1, std::memory_order_relaxed);
+    window->nr_guide_mask = guide_mask;
+    if (!window->nr_ready) {
+      window->nr_ready = true;
+      Log(reshade::log::level::info, "Vulkan Present NR first write accepted by the actual graphics queue");
+    }
+    return true;
+  }
+  if (result != NrDeclineReason::kCount) {
+    CountNrDecline(result);
+  }
+  return false;
+}
+
+inline ID3D12Device* UnwrapPresentInteropDevice(ID3D12Device* device) {
+  renodx::utils::directx::NativeFromReShadeProxy(&device);
+  return device;
+}
+
+inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
+    const VkSwapchainCreateInfoKHR* info, const VkAllocationCallbacks* allocations,
+    VkSwapchainKHR* swapchain, VkResult* result) noexcept {
+  if (device == nullptr || info == nullptr || swapchain == nullptr || device->device_proc == nullptr || !temporal_callbacks_active.load()) return false;
+  bool created = false;
+  std::shared_ptr<PresentWindow> window;
+  try {
+    window = std::make_shared<PresentWindow>();
+    window->device = *device;
+    window->extent = info->imageExtent;
+    window->format = info->imageFormat;
+    window->color_space = info->imageColorSpace;
+    auto adjusted = *info;
+    const auto capabilities = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
+        device->instance_proc(device->instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+    VkSurfaceCapabilitiesKHR surface{};
+    if (capabilities != nullptr && capabilities(device->physical, info->surface, &surface) == VK_SUCCESS) {
+      adjusted.imageUsage |= surface.supportedUsageFlags & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    }
+    window->usage = adjusted.imageUsage;
+    {
+      std::shared_lock lock(temporal_backend::client::modules.mutex);
+      window->module = temporal_backend::client::modules.current;
+    }
+    if (const auto owner = NativeWsiDeviceFor(device->device); owner != nullptr) {
+      constexpr VkImageUsageFlags transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      window->nr_capable = window->module != nullptr && NgxLoaderView().nr_ready && device->game_queue != VK_NULL_HANDLE
+          && owner->dispatch.missing_nr_extensions.empty() && (window->usage & transfer) == transfer
+          && PresentViewFormat(window->format) != reshade::api::format::unknown;
+    }
+    if (window->module != nullptr && independent_fg_enabled.load(std::memory_order_relaxed) != 0
+        && device->present_queue != VK_NULL_HANDLE && device->acquire_queue != VK_NULL_HANDLE
+        && !NrYieldsToForeign()) {
+      const auto query = reinterpret_cast<vulkan_backend::QuerySdkApi>(
+          GetProcAddress(window->module->image, "NexusTemporalQueryVulkanSdk"));
+      if (query != nullptr && query(&window->sdk)) {
+        *result = window->sdk.create(device, &adjusted, allocations, &window->proxy, swapchain);
+        if (*result != VK_SUCCESS && *result != VK_ERROR_FEATURE_NOT_PRESENT && *result != VK_ERROR_FORMAT_NOT_SUPPORTED) {
+          return true;
+        }
+      }
+    }
+    if (window->proxy == nullptr) {
+      const auto create = reinterpret_cast<PFN_vkCreateSwapchainKHR>(device->device_proc(device->device, "vkCreateSwapchainKHR"));
+      *result = create(device->device, &adjusted, allocations, swapchain);
+      if (*result != VK_SUCCESS) return true;
+    }
+    created = true;
+    uint32_t count = 0;
+    const auto get_images = reinterpret_cast<PFN_vkGetSwapchainImagesKHR>(device->device_proc(device->device, "vkGetSwapchainImagesKHR"));
+    const auto images = [&](uint32_t* size, VkImage* output) {
+      if (window->proxy != nullptr) return window->sdk.images(window->proxy, size, output);
+      return get_images(device->device, *swapchain, size, output);
+    };
+    if (images(&count, nullptr) == VK_SUCCESS && count != 0) {
+      std::vector<VkImage> native_images(count);
+      if (images(&count, native_images.data()) == VK_SUCCESS) {
+        window->images.resize(count);
+        for (uint32_t i = 0; i < count; ++i) {
+          window->images[i].image = native_images[i];
+        }
+      }
+    }
+    if (window->images.empty()) {
+      if (window->proxy == nullptr) return true;
+      *swapchain = VK_NULL_HANDLE;
+      *result = VK_ERROR_INITIALIZATION_FAILED;
+      return true;
+    }
+    const bool estimate_nr = window->nr_capable && enabled.load(std::memory_order_relaxed)
+        && hook_point.load(std::memory_order_relaxed) == kHookPresent
+        && present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional
+        && !NrYieldsToForeign();
+    if (window->proxy != nullptr || estimate_nr) {
+      try {
+        // The real lower WSI create already runs outside ReShade's D3D12
+        // wrapping path. Extension resources and model work remain lazy.
+        window->prepared_interop = std::make_unique<vulkan_backend::InteropDevice>(*device, UnwrapPresentInteropDevice);
+      } catch (const std::exception& error) {
+        Log(reshade::log::level::warning, error.what());
+      }
+    }
+    {
+      std::unique_lock lock(present_windows.mutex);
+      window->identity = {.device = device->device, .native = *swapchain, .generation = ++present_windows.next_generation};
+      if (window->proxy != nullptr) {
+        std::unique_lock image_lock(replacement_images.mutex);
+        for (const auto& slot : window->images) {
+          replacement_images.images.emplace(slot.image);
+        }
+        replacement_images.active.store(true, std::memory_order_relaxed);
+      }
+      present_windows.windows.emplace(*swapchain, window);
+      if (window->nr_capable) {
+        temporal_vulkan_present_ready.store(true, std::memory_order_relaxed);
+      }
+    }
+    return true;
+  } catch (...) {
+    if (!created) return false;
+    if (window->proxy != nullptr) {
+      std::unique_lock lock(replacement_images.mutex);
+      for (const auto& slot : window->images) {
+        replacement_images.images.erase(slot.image);
+      }
+      replacement_images.active.store(!replacement_images.images.empty(), std::memory_order_relaxed);
+      *swapchain = VK_NULL_HANDLE;
+      *result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    // A successful ordinary native create is still owned by the app. Do not
+    // call the driver again just because optional Nexus bookkeeping failed.
+    return true;
+  }
+}
+
+struct PreparedPresent {
+  vulkan_backend::Source source;
+  vulkan_backend::EstimateReceipt guides;
+  VkResult status = VK_SUCCESS;
+  float frame_ms = 0.f;
+  bool nr_edited = false, waits_consumed = false;
+};
+
+inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue native_queue,
+    reshade::api::command_queue* host_queue, const VkPresentInfoKHR& request,
+    bool before_effects = false) {
+  using namespace reshade::api;
+  PreparedPresent prepared;
+  auto& slot = window->images[request.pImageIndices[0]];
+  window->source_queue = native_queue;
+  bool edited = false;
+  const bool active = temporal_callbacks_active.load(std::memory_order_acquire);
+  const bool fg = active && window->proxy != nullptr && independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  stage_plan::Plan plan;
+  {
+    std::shared_lock lock(present_restore_configuration.mutex);
+    stage_plan::Configuration config{.pass_count = stack_passes.load(), .hook_point = hook_point.load()};
+    for (uint32_t pass = 0; pass < kMaxNrPasses - 1; ++pass) {
+      config.stages[pass] = pass_stage[pass].load();
+    }
+    plan = stage_plan::Build(config, {.mixed_dx12 = false, .present_available = true});
+  }
+  const auto guide_policy = present_guides.load(std::memory_order_relaxed);
+  const bool estimate_nr = guide_policy == kPresentGuidesOptional;
+  const bool require_native = guide_policy == kPresentGuidesRequired;
+  const bool nr = active && window->nr_capable && enabled.load(std::memory_order_relaxed) && !NrYieldsToForeign() && plan.valid
+      && plan.group_count == 1 && plan.groups[0].stage == stage_plan::Stage::PRESENT;
+  const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(window->device.device_proc(window->device.device, "vkQueueSubmit"));
+  const auto api = host_queue != nullptr ? host_queue->get_device() : nullptr;
+  const bool new_acquire = slot.acquire_id != 0 && slot.acquire_id != slot.presented_acquire;
+  const bool transfer = (window->usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+      == (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+  if ((nr || fg) && new_acquire && transfer && window->module != nullptr && api != nullptr
+      && native_queue == window->device.game_queue && slot.delivered != VK_NULL_HANDLE && submit != nullptr) {
+    const auto output = output_framerate::OutputIdentity{.swapchain = reinterpret_cast<uintptr_t>(window->identity.native),
+        .device = reinterpret_cast<uintptr_t>(window->device.device), .generation = window->identity.generation};
+    const auto now = SteadyNowNs();
+    const temporal_guides::Frame application{.output = output,
+        .source = {.kind = present_frame_policy::SourceKind::APPLICATION, .source = output.swapchain,
+            .generation = output.generation, .sequence = ++window->source_seq, .output_epoch = output.generation},
+        .time = {.ticks = now}, .region = {.width = window->extent.width, .height = window->extent.height},
+        .encoding = (window->color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? temporal_guides::Encoding::PQ
+            : window->color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? temporal_guides::Encoding::SCRGB
+            : temporal_guides::Encoding::SDR)};
+    const auto resolved = temporal_media::registry.Resolve({reinterpret_cast<uintptr_t>(slot.image), 0}, application);
+    if (window->timeline.Observe(resolved.frame) == temporal_guides::Observation::NEW_FRAME) {
+      const auto& pair = window->timeline.pair;
+      if (!pair.continuous) {
+        ++window->source_epoch;
+      }
+      temporal_media::PresentationMoment media;
+      int64_t middle_due = 0;
+      if (resolved.associated) {
+        LARGE_INTEGER clock{}, frequency{};
+        if (QueryPerformanceCounter(&clock) && QueryPerformanceFrequency(&frequency)) {
+          media = window->media_timing.Map(resolved, clock.QuadPart, frequency.QuadPart);
+          if (pair.continuous && window->media_last.base_due_qpc > 0 && window->media_last.clock == media.clock
+              && media.base_due_qpc > window->media_last.base_due_qpc) {
+            middle_due = window->media_last.base_due_qpc + (media.base_due_qpc - window->media_last.base_due_qpc) / 2;
+          }
+        }
+      }
+      window->media_last = media;
+      vulkan_backend::NativeGuides native;
+      if (fg || (nr && (estimate_nr || require_native))) {
+        std::shared_lock lock(window->native_guides_mutex);
+        uint64_t newest = 0;
+        for (const auto& capture : slot.native_guides) {
+          if (capture->acquire != slot.acquire_id) continue;
+          const auto submitted = capture->proof->latest.load(std::memory_order_acquire);
+          if (submitted > newest) {
+            native = capture->guides;
+            newest = submitted;
+          }
+        }
+      }
+      const bool native_pair = native.motion.buffer != VK_NULL_HANDLE && native.depth.buffer != VK_NULL_HANDLE
+          && (!native.motion_jittered || native.jitter_known);
+      const bool import_guides = nr && (estimate_nr || (require_native && native_pair));
+      const bool estimate = import_guides || fg;
+      if (estimate && window->estimator == nullptr && !window->estimator_unavailable) {
+        try {
+          window->motion = std::make_unique<PresentTexture>(api, window->extent, format::r16g16_float, false);
+          window->depth = std::make_unique<PresentTexture>(api, window->extent, format::r16_float, false);
+          window->targets = {
+              .motion = reinterpret_cast<VkImage>(window->motion->image.handle),
+              .motion_view = reinterpret_cast<VkImageView>(window->motion->view.handle),
+              .depth = reinterpret_cast<VkImage>(window->depth->image.handle),
+              .depth_view = reinterpret_cast<VkImageView>(window->depth->view.handle), .extent = window->extent};
+          const auto& module = *window->module;
+          window->estimator = std::make_unique<vulkan_backend::Estimator>(window->device,
+              vulkan_backend::EstimatorApi{.create = module.create, .record = module.record, .commit = module.commit,
+                  .destroy = module.destroy}, native_queue, window->extent, window->format,
+              temporal_backend::Shader{.data = __temporal_guides.data(), .size = __temporal_guides.size()}, module.assets.c_str(),
+              std::move(window->prepared_interop), UnwrapPresentInteropDevice);
+          window->source_queue = native_queue;
+        } catch (const std::exception& error) {
+          window->estimator_unavailable = true;
+          Log(reshade::log::level::warning, error.what());
+        }
+      }
+      const auto time = pair.current.time.Seconds();
+      const auto previous = pair.previous.time.Seconds();
+      const float frame_ms = (pair.continuous && time && previous ? static_cast<float>((*time - *previous) * 1000.L) : 0.f);
+      const vulkan_backend::Source source{.window = window->identity, .queue = native_queue,
+          .color = slot.image, .layout = (window->proxy != nullptr ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
+          .extent = window->extent, .format = window->format, .color_space = window->color_space,
+          .source_epoch = window->source_epoch, .source_sequence = pair.current.source.sequence,
+          .observed_ns = (time ? static_cast<int64_t>(*time * 1'000'000'000.L) : now), .reset = !pair.continuous,
+          .minimum_luminance = window->min_luminance, .maximum_luminance = window->max_luminance,
+          .visible = {.offset = {static_cast<int32_t>(pair.current.region.x), static_cast<int32_t>(pair.current.region.y)},
+              .extent = {pair.current.region.width, pair.current.region.height}},
+          .media_base_due_qpc = media.base_due_qpc, .media_middle_due_qpc = middle_due,
+          .media_clock = media.clock, .media_identified = resolved.associated};
+      vulkan_backend::EstimateReceipt receipt;
+      if (estimate && window->estimator != nullptr) {
+        receipt = window->estimator->Record(source, window->targets, request, import_guides, &native);
+      }
+      if (receipt.completion_value != 0) {
+        ++window->analyzed_sources;
+      }
+      if (receipt.guides_submitted) {
+        window->targets = receipt.guides;
+      }
+      bool waits_consumed = receipt.source_submitted;
+      if (nr && !waits_consumed && request.waitSemaphoreCount != 0) {
+        const std::vector<VkPipelineStageFlags> stages(request.waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        const VkSubmitInfo sync{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = request.waitSemaphoreCount,
+            .pWaitSemaphores = request.pWaitSemaphores, .pWaitDstStageMask = stages.data()};
+        const auto waited = submit(native_queue, 1, &sync, VK_NULL_HANDLE);
+        if (waited != VK_SUCCESS) return {.status = waited};
+        waits_consumed = true;
+      }
+      if (nr && (!require_native || (receipt.native_motion && receipt.native_depth))) {
+        present_frames_seen.fetch_add(1, std::memory_order_relaxed);
+        GuardHook([&] {
+          edited = RecordPresentNr(window, host_queue, source, receipt.guides, plan, import_guides && receipt.native_motion,
+                                   import_guides && receipt.native_depth, before_effects);
+        });
+      }
+      prepared = {.source = source, .guides = receipt, .frame_ms = frame_ms, .nr_edited = edited,
+          .waits_consumed = waits_consumed};
+    }
+  }
+  return prepared;
+}
+
+struct PreEffectsPresent {
+  std::shared_ptr<PresentWindow> owner;
+  uint32_t index = 0;
+  uint64_t acquire = 0;
+  bool prepared = false;
+  PreparedPresent frame;
+};
+
+struct HostPresentScope {
+  VkQueue queue = VK_NULL_HANDLE;
+  std::vector<PreEffectsPresent> targets;
+};
+inline thread_local HostPresentScope* host_present_scope = nullptr;
+
+inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, const VkPresentInfoKHR* original) {
+  if (original == nullptr || original->swapchainCount == 0 || !temporal_callbacks_active.load(std::memory_order_acquire)) {
+    return real(queue, original);
+  }
+  const auto device = NativeWsiDeviceFor(queue);
+  if (device == nullptr || queue != device->dispatch.game_queue || device->dispatch.submit == nullptr) {
+    return real(queue, original);
+  }
+  const bool nr = enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent;
+  const bool fg = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  if (!nr && !fg) return real(queue, original);
+  HostPresentScope scoped{.queue = queue};
+  VkSemaphore gate = VK_NULL_HANDLE;
+  for (uint32_t i = 0; i < original->swapchainCount; ++i) {
+    auto window = PresentWindowFor(device->dispatch.device, original->pSwapchains[i]);
+    const auto index = original->pImageIndices[i];
+    if (window == nullptr || index >= window->images.size() || window->module == nullptr
+        || !((nr && window->nr_capable) || (fg && window->proxy != nullptr))) continue;
+    auto& image = window->images[index];
+    if (image.acquire_id == 0 || image.acquire_id == image.presented_acquire || image.delivered == VK_NULL_HANDLE) continue;
+    if (gate == VK_NULL_HANDLE) {
+      if (image.host_gate == VK_NULL_HANDLE) {
+        const auto semaphore = reinterpret_cast<PFN_vkCreateSemaphore>(
+            device->dispatch.device_proc(device->dispatch.device, "vkCreateSemaphore"));
+        const VkSemaphoreCreateInfo info{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        if (semaphore == nullptr || semaphore(device->dispatch.device, &info, nullptr, &image.host_gate) != VK_SUCCESS) continue;
+      }
+      gate = image.host_gate;
+    }
+    scoped.targets.push_back({.owner = std::move(window), .index = index, .acquire = image.acquire_id});
+  }
+  if (scoped.targets.empty()) return real(queue, original);
+  // ReShade copies present info before its add-on callbacks. Give it a
+  // replacement binary now; the original app waits are consumed only once.
+  const std::vector<VkPipelineStageFlags> stages(original->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+  const VkSubmitInfo handoff{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = original->waitSemaphoreCount,
+      .pWaitSemaphores = original->pWaitSemaphores, .pWaitDstStageMask = stages.data(),
+      .signalSemaphoreCount = 1, .pSignalSemaphores = &gate};
+  const auto status = device->dispatch.submit(queue, 1, &handoff, VK_NULL_HANDLE);
+  if (status != VK_SUCCESS) return status;
+  auto effective = *original;
+  effective.waitSemaphoreCount = 1;
+  effective.pWaitSemaphores = &gate;
+  auto* previous = std::exchange(host_present_scope, &scoped);
+  const auto restore_scope = [&](int*) { host_present_scope = previous; };
+  int active = 0;
+  const std::unique_ptr<int, decltype(restore_scope)> reset(&active, restore_scope);
+  return real(queue, &effective);
+}
+
+inline void OnPresentBeforeEffects(reshade::api::command_queue* queue, reshade::api::swapchain* output,
+    const reshade::api::rect*, const reshade::api::rect*, uint32_t, const reshade::api::rect*) noexcept {
+  auto* scoped = host_present_scope;
+  if (scoped == nullptr || queue == nullptr || output == nullptr || reinterpret_cast<VkQueue>(queue->get_native()) != scoped->queue) return;
+  const auto native = reinterpret_cast<VkSwapchainKHR>(output->get_native());
+  for (auto& target : scoped->targets) {
+    if (target.prepared || target.owner->identity.native != native || target.owner->images[target.index].acquire_id != target.acquire) continue;
+    target.prepared = true;
+    GuardHook([&] {
+      // This callback occurs under ReShade's actual queue lock, immediately
+      // before that window's effects record and the host's subsequent flush.
+      const VkPresentInfoKHR acquired{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1,
+          .pSwapchains = &native, .pImageIndices = &target.index};
+      target.frame = PrepareTemporalFrame(target.owner.get(), scoped->queue, queue, acquired, true);
+      if (target.frame.status == VK_SUCCESS && target.frame.source.color != VK_NULL_HANDLE) {
+        ++target.owner->pre_effects_sources;
+      }
+    });
+    return;
+  }
+}
+
+inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue,
+    reshade::api::command_queue* host_queue, const VkPresentInfoKHR& original) {
+  auto request = original;
+  auto& slot = window->images[request.pImageIndices[0]];
+  const bool fg = temporal_callbacks_active.load(std::memory_order_acquire) && window->proxy != nullptr
+      && independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(window->device.device_proc(window->device.device, "vkQueueSubmit"));
+  const PreparedPresent* upstream = nullptr;
+  if (const auto* scoped = host_present_scope; scoped != nullptr && scoped->queue == native_queue) {
+    for (const auto& item : scoped->targets) {
+      if (item.prepared && item.owner.get() == window && item.acquire == slot.acquire_id && item.index == request.pImageIndices[0]) {
+        upstream = &item.frame;
+        break;
+      }
+    }
+  }
+  const auto prepared = (upstream != nullptr ? *upstream : PrepareTemporalFrame(window, native_queue, host_queue, request));
+  if (prepared.status != VK_SUCCESS) return prepared.status;
+  bool waits_consumed = upstream == nullptr && prepared.waits_consumed;
+  auto generated = vulkan_backend::Generated{};
+  const auto& source = prepared.source;
+  const auto& receipt = prepared.guides;
+  const bool finalized_after_estimate = upstream != nullptr;
+  if (fg && receipt.completion_value != 0 && receipt.dx12.motion_ready && receipt.dx12.depth_ready) {
+    // The source copy ran before ReShade. FG's first color read must instead
+    // follow the exact after-effects dependency furnished by the lower WSI.
+    if (!waits_consumed && request.waitSemaphoreCount != 0) {
+      const std::vector<VkPipelineStageFlags> stages(request.waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+      const VkSubmitInfo after_fx{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = request.waitSemaphoreCount,
+          .pWaitSemaphores = request.pWaitSemaphores, .pWaitDstStageMask = stages.data()};
+      const auto waited = submit(native_queue, 1, &after_fx, VK_NULL_HANDLE);
+      if (waited != VK_SUCCESS) return waited;
+      waits_consumed = true;
+    }
+    if (window->generator == nullptr && !window->generator_unavailable) {
+      try {
+        const auto& module = *window->module;
+        const vulkan_backend::GeneratorApi functions{
+            .create = reinterpret_cast<temporal_backend::CreateGeneratorDx12Fn>(GetProcAddress(module.image, "NexusTemporalCreateGeneratorDx12")),
+            .record = reinterpret_cast<temporal_backend::RecordGeneratorDx12Fn>(GetProcAddress(module.image, "NexusTemporalRecordGeneratorDx12")),
+            .destroy = reinterpret_cast<temporal_backend::DestroyGeneratorDx12Fn>(GetProcAddress(module.image, "NexusTemporalDestroyGeneratorDx12"))};
+        const auto library = module.assets / L"amd_fidelityfx_dx12.dll";
+        window->generator = std::make_unique<vulkan_backend::Generator>(window->estimator.get(), functions,
+            window->color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                : window->color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            library.c_str());
+      } catch (const std::exception& error) {
+        window->generator_unavailable = true;
+        Log(reshade::log::level::warning, error.what());
+      }
+    }
+    if (window->generator != nullptr) {
+      generated = window->generator->Record(source, receipt, ++window->color_version, prepared.frame_ms,
+          prepared.nr_edited, finalized_after_estimate);
+    }
+  }
+  if (waits_consumed) {
+    const VkSubmitInfo signal{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .signalSemaphoreCount = 1, .pSignalSemaphores = &slot.delivered};
+    const auto submitted = submit(native_queue, 1, &signal, VK_NULL_HANDLE);
+    if (submitted != VK_SUCCESS) return submitted;
+    request.waitSemaphoreCount = 1;
+    request.pWaitSemaphores = &slot.delivered;
+  }
+  {
+    std::unique_lock lock(window->native_guides_mutex);
+    slot.presented_acquire = slot.acquire_id;
+  }
+  if (window->proxy != nullptr) {
+    bool ready = (generated.status == temporal_backend::WindowResult::READY);
+    if (ready && !window->generator->CanPresentInTime(generated)) {
+      ready = false;
+      ++window->media_missed;
+      generated.status = temporal_backend::WindowResult::MEDIA_BASE_ONLY;
+    }
+    const vulkan_backend::SdkConfiguration config{
+        .backend_sequence = generated.backend_sequence, .extent = window->extent, .enabled = ready,
+        .generate = vulkan_backend::Generator::RecordImport, .context = window->generator.get()};
+    return window->sdk.present(window->proxy, native_queue, &request, &config);
+  }
+  const auto present = reinterpret_cast<PFN_vkQueuePresentKHR>(window->device.device_proc(window->device.device, "vkQueuePresentKHR"));
+  return present(native_queue, &request);
+}
+
+inline VkResult AcquireTemporalImage(PresentWindow* window, uint64_t timeout, VkSemaphore semaphore,
+    VkFence fence, uint32_t* index, const VkAcquireNextImageInfoKHR* info) {
+  VkResult result;
+  if (window->proxy != nullptr) {
+    if (info != nullptr && info->deviceMask != 1) return VK_ERROR_FEATURE_NOT_PRESENT;
+    result = window->sdk.acquire(window->proxy, timeout, semaphore, fence, index);
+  } else if (info != nullptr) {
+    const auto call = reinterpret_cast<PFN_vkAcquireNextImage2KHR>(window->device.device_proc(
+        window->device.device, "vkAcquireNextImage2KHR"));
+    result = call(window->device.device, info, index);
+  } else {
+    const auto call = reinterpret_cast<PFN_vkAcquireNextImageKHR>(
+        window->device.device_proc(window->device.device, "vkAcquireNextImageKHR"));
+    result = call(window->device.device, window->identity.native, timeout, semaphore, fence, index);
+  }
+  if ((result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) && *index < window->images.size()) {
+    auto& slot = window->images[*index];
+    {
+      std::unique_lock lock(window->native_guides_mutex);
+      slot.acquire_id = ++window->acquisitions;
+    }
+    if ((slot.delivered == VK_NULL_HANDLE || slot.gate == VK_NULL_HANDLE) && window->module != nullptr) {
+      const auto create = reinterpret_cast<PFN_vkCreateSemaphore>(window->device.device_proc(window->device.device, "vkCreateSemaphore"));
+      const VkSemaphoreCreateInfo create_info{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+      if (slot.delivered == VK_NULL_HANDLE) {
+        create(window->device.device, &create_info, nullptr, &slot.delivered);
+      }
+      if (slot.gate == VK_NULL_HANDLE) {
+        create(window->device.device, &create_info, nullptr, &slot.gate);
+      }
+    }
+  }
+  return result;
+}
+
+inline const vulkan_backend::Services PRESENT_SERVICES{
+    .device_destroyed = [](void*, VkDevice device) noexcept {
+      RetirePresentWindows(device);
+      {
+        const ngx_serial::Call turn;
+        RuntimeLock lock(runtime_mutex);
+        if (runtime.present_owned && runtime.device == device) {
+          ShutdownNr(device);
+        }
+      }
+      std::shared_lock lock(temporal_backend::client::modules.mutex);
+      const auto& module = temporal_backend::client::modules.current;
+      if (module == nullptr) return;
+      const auto query = reinterpret_cast<vulkan_backend::QuerySdkApi>(GetProcAddress(module->image, "NexusTemporalQueryVulkanSdk"));
+      vulkan_backend::SdkApi sdk;
+      if (query != nullptr && query(&sdk)) {
+        sdk.release_device(device);
+      }
+    },
+    .create = CreateTemporalSwapchain,
+    .destroy = [](void*, VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks*) noexcept {
+      const auto window = PresentWindowFor(device, swapchain);
+      if (window == nullptr) return false;
+      RetirePresentWindows(device, swapchain);
+      return window->proxy != nullptr;
+    },
+    .images = [](void*, VkDevice device, VkSwapchainKHR swapchain, uint32_t* count, VkImage* images, VkResult* result) noexcept {
+      const auto window = PresentWindowFor(device, swapchain);
+      if (window == nullptr || window->proxy == nullptr) return false;
+      *result = window->sdk.images(window->proxy, count, images);
+      return true;
+    },
+    .acquire = [](void*, VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
+                  VkSemaphore semaphore, VkFence fence, uint32_t* index, VkResult* result) noexcept {
+      const auto window = PresentWindowFor(device, swapchain);
+      if (window == nullptr) return false;
+      *result = AcquireTemporalImage(window.get(), timeout, semaphore, fence, index, nullptr);
+      return true;
+    },
+    .acquire2 = [](void*, VkDevice device, const VkAcquireNextImageInfoKHR* info, uint32_t* index, VkResult* result) noexcept {
+      if (info == nullptr) return false;
+      const auto window = PresentWindowFor(device, info->swapchain);
+      if (window == nullptr) return false;
+      *result = AcquireTemporalImage(window.get(), info->timeout, info->semaphore, info->fence, index, info);
+      return true;
+    },
+    .present = [](void*, VkQueue queue, const VkPresentInfoKHR* info, VkResult* result) noexcept {
+      if (info == nullptr || info->swapchainCount == 0) return false;
+      const auto device = NativeWsiDeviceFor(queue);
+      if (device == nullptr) return false;
+      reshade::api::command_queue* host_queue = nullptr;
+      {
+        std::shared_lock lock(present_windows.mutex);
+        const auto found = present_windows.queues.find(queue);
+        if (found != present_windows.queues.end()) {
+          host_queue = found->second;
+        }
+      }
+      try {
+        if (info->swapchainCount == 1) {
+          const auto window = PresentWindowFor(device->dispatch.device, info->pSwapchains[0]);
+          if (window == nullptr || info->pImageIndices[0] >= window->images.size()) return false;
+          *result = PresentTemporalFrame(window.get(), queue, host_queue, *info);
+          if (info->pResults != nullptr) {
+            info->pResults[0] = *result;
+          }
+          return true;
+        }
+        std::vector<std::shared_ptr<PresentWindow>> windows;
+        std::vector<vulkan_backend::PresentExtensions> extensions;
+        std::vector<VkSemaphore> split;
+        windows.reserve(info->swapchainCount);
+        extensions.reserve(info->swapchainCount);
+        split.reserve(info->swapchainCount);
+        for (uint32_t i = 0; i < info->swapchainCount; ++i) {
+          windows.push_back(PresentWindowFor(device->dispatch.device, info->pSwapchains[i]));
+        }
+        const bool has_proxy = std::ranges::any_of(windows, [](const auto& window) {
+          return window != nullptr && window->proxy != nullptr;
+        });
+        const bool all_observed = std::ranges::all_of(windows, [](const auto& window) { return window != nullptr; });
+        if (!has_proxy && (!all_observed || !enabled.load(std::memory_order_relaxed) || hook_point.load() != kHookPresent)) {
+          return false;
+        }
+        const auto create_gate = reinterpret_cast<PFN_vkCreateSemaphore>(
+            NativeDeviceProc(device->dispatch.device, "vkCreateSemaphore"));
+        const VkSemaphoreCreateInfo semaphore_info{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        for (uint32_t i = 0; i < info->swapchainCount; ++i) {
+          auto& window = windows[i];
+          if (window == nullptr) {
+            // A late-observed ordinary chain can share this app submission
+            // with a Nexus proxy. A raw retry of the batch would submit the
+            // proxy's logical image index to a different driver image.
+            const auto chain = info->pSwapchains[i];
+            const auto get_images = device->dispatch.get_images;
+            uint32_t count = 0;
+            if (get_images == nullptr || get_images(device->dispatch.device, chain, &count, nullptr) != VK_SUCCESS
+                || info->pImageIndices[i] >= count) {
+              *result = VK_ERROR_OUT_OF_DATE_KHR;
+              return true;
+            }
+            window = std::make_shared<PresentWindow>();
+            window->device = {.instance = device->dispatch.instance, .physical = device->dispatch.physical,
+                .device = device->dispatch.device, .instance_proc = device->dispatch.instance_proc, .device_proc = NativeDeviceProc};
+            window->images.resize(count);
+            std::unique_lock lock(present_windows.mutex);
+            window->identity = {.device = device->dispatch.device, .native = chain, .generation = ++present_windows.next_generation};
+            present_windows.windows.emplace(chain, window);
+          }
+          if (info->pImageIndices[i] >= window->images.size()) {
+            *result = VK_ERROR_OUT_OF_DATE_KHR;
+            return true;
+          }
+          auto& slot = window->images[info->pImageIndices[i]];
+          if (slot.gate == VK_NULL_HANDLE) {
+            *result = create_gate(device->dispatch.device, &semaphore_info, nullptr, &slot.gate);
+            if (*result != VK_SUCCESS) return true;
+          }
+          extensions.emplace_back(*info, i, false);
+          split.push_back(slot.gate);
+        }
+        const std::vector<VkPipelineStageFlags> stages(info->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        const VkSubmitInfo fanout{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .waitSemaphoreCount = info->waitSemaphoreCount, .pWaitSemaphores = info->pWaitSemaphores,
+            .pWaitDstStageMask = stages.data(), .signalSemaphoreCount = static_cast<uint32_t>(split.size()),
+            .pSignalSemaphores = split.data()};
+        *result = device->dispatch.submit(queue, 1, &fanout, VK_NULL_HANDLE);
+        if (*result != VK_SUCCESS) return true;
+        for (uint32_t i = 0; i < info->swapchainCount; ++i) {
+          const VkPresentInfoKHR single{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+              .pNext = extensions[i].first, .waitSemaphoreCount = 1, .pWaitSemaphores = &split[i],
+              .swapchainCount = 1, .pSwapchains = info->pSwapchains + i, .pImageIndices = info->pImageIndices + i};
+          const auto status = PresentTemporalFrame(windows[i].get(), queue, host_queue, single);
+          if (info->pResults != nullptr) {
+            info->pResults[i] = status;
+          }
+          if (*result >= 0 && status < 0) {
+            *result = status;
+          } else if (*result == VK_SUCCESS && status == VK_SUBOPTIMAL_KHR) {
+            *result = status;
+          }
+        }
+        return true;
+      } catch (...) {
+        *result = VK_ERROR_UNKNOWN;
+        return true;
+      }
+    },
+    .hdr = [](void*, VkDevice device, uint32_t count, const VkSwapchainKHR* swapchains, const VkHdrMetadataEXT* metadata) noexcept {
+      const auto owner = NativeWsiDeviceFor(device);
+      if (owner == nullptr) return false;
+      for (uint32_t i = 0; i < count; ++i) {
+        const auto window = PresentWindowFor(device, swapchains[i]);
+        if (window != nullptr) {
+          window->min_luminance = metadata[i].minLuminance;
+          window->max_luminance = metadata[i].maxLuminance;
+          if (window->proxy != nullptr) {
+            window->sdk.hdr(window->proxy, &metadata[i]);
+            continue;
+          }
+        }
+        owner->dispatch.set_hdr(device, 1, swapchains + i, metadata + i);
+      }
+      return true;
+    }};

@@ -11,6 +11,7 @@ $taskPackage = Join-Path $taskRoot 'tools/package.ps1'
 $taskBinary = (Resolve-Path -LiteralPath $BinaryPath).Path
 $taskHost = (Resolve-Path -LiteralPath $HostRoot).Path
 $taskVersion = & (Join-Path $taskRoot 'tools/check-version.ps1') -BinaryPath $taskBinary
+$taskTemporalLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/temporal-lock.json') -Raw | ConvertFrom-Json
 # 仅在新项目的隔离输出下生成测试夹具；不替换真实输入或安装环境。
 . (Join-Path $PSScriptRoot 'test-support.ps1')
 $taskOutput = Initialize-TestOutput $OutputDirectory
@@ -110,6 +111,9 @@ try {
         'licenses/ReShade/LICENSE.md', 'licenses/DearImGui/LICENSE.txt', 'licenses/nlohmann-json/LICENSE.MIT',
         'licenses/nlohmann-json/NOTICE.txt', 'licenses/Streamline/license.txt', 'licenses/Streamline/NOTICE.txt',
         'licenses/NVIDIA-DLSS/LICENSE.txt')
+    $taskExpected += @('nexus-temporal.dll', 'nexus-temporal/DEPENDENCIES.json')
+    $taskExpected += @($taskTemporalLock.redistributables | ForEach-Object package)
+    $taskExpected += @($taskTemporalLock.licenses | ForEach-Object package)
     $taskImageNames = @('quality', 'multipass', 'results', 'diagnostics', 'advanced', 'themes', 'presets',
         'quality-zh', 'multipass-zh', 'results-zh', 'diagnostics-zh', 'advanced-zh', 'themes-zh', 'presets-zh',
         'overview', 'overview-zh')
@@ -117,7 +121,25 @@ try {
     Assert-Test ($taskNames.Count -eq $taskExpected.Count -and
         -not (Compare-Object $taskExpected $taskNames -CaseSensitive)) 'Complete ZIP whitelist mismatch.'
     $taskBinaries = @($taskNames | Where-Object { $_ -match '(?i)\.(addon64|dll|exe|pdb|lib|exp|ini|bin|onnx|safetensors)$' })
-    Assert-Test ($taskBinaries.Count -eq 1 -and $taskBinaries[0] -ceq 'renodx-dlss5.addon64') 'Unexpected binary/config/model in ZIP.'
+    $taskExpectedBinaries = @('renodx-dlss5.addon64', 'nexus-temporal.dll') + @($taskTemporalLock.redistributables | ForEach-Object package)
+    Assert-Test ($taskBinaries.Count -eq $taskExpectedBinaries.Count -and
+        -not (Compare-Object $taskBinaries $taskExpectedBinaries -CaseSensitive)) 'Unexpected binary/config/model in ZIP.'
+    foreach ($taskTemporalInput in @($taskTemporalLock.redistributables) + @($taskTemporalLock.licenses)) {
+        $taskInputStream = $taskZip.GetEntry($taskTemporalInput.package).Open()
+        $taskHasher = [Security.Cryptography.SHA256]::Create()
+        try { $taskHash = [Convert]::ToHexString($taskHasher.ComputeHash($taskInputStream)) }
+        finally { $taskHasher.Dispose(); $taskInputStream.Dispose() }
+        Assert-Test ($taskHash -ieq $taskTemporalInput.sha256) "Temporal input identity changed: $($taskTemporalInput.package)"
+    }
+    $taskTemporalSummary = Read-ZipText 'nexus-temporal/DEPENDENCIES.json' | ConvertFrom-Json
+    Assert-Test ($taskTemporalSummary.FidelityFX.Commit -ceq $taskTemporalLock.fidelityfx.commit -and
+        $taskTemporalSummary.Depth.GraphSHA256 -ieq $taskTemporalLock.depth.graph.sha256 -and
+        $taskTemporalSummary.VisualCRuntime -ceq $taskTemporalLock.msvc.version) 'Temporal source metadata mismatch.'
+    $taskCompanionStream = $taskZip.GetEntry('nexus-temporal.dll').Open()
+    $taskHasher = [Security.Cryptography.SHA256]::Create()
+    try { $taskCompanionHash = [Convert]::ToHexString($taskHasher.ComputeHash($taskCompanionStream)) }
+    finally { $taskHasher.Dispose(); $taskCompanionStream.Dispose() }
+    Assert-Test ($taskCompanionHash -ceq (Get-FileHash -LiteralPath (Join-Path (Split-Path $taskBinary -Parent) 'nexus-temporal.dll')).Hash) 'Archived companion differs from this candidate.'
     foreach ($taskEntry in $taskZip.Entries) {
         Assert-Test ($taskEntry.FullName -notmatch '\\|(^|/)\.\.(/|$)|^/') 'Invalid archive path.'
         Assert-Test ($taskEntry.Length -gt 0) "Empty ZIP entry: $($taskEntry.FullName)"
@@ -270,14 +292,35 @@ $taskNegative.BinaryPath = $taskDebugPath
 Assert-PackageRejected $taskNegative 'Debug binaries cannot'
 Assert-Test (-not (Test-Path -LiteralPath $taskNegative.OutputDirectory)) 'Rejected inputs left package output.'
 
+# A valid add-on without its companion, or with a mismatched vendor DLL,
+# must not produce a seemingly complete player package.
+$taskTemporalFixture = Join-Path $taskOutput 'temporal-candidate'
+[void][IO.Directory]::CreateDirectory($taskTemporalFixture)
+$taskTemporalBinary = Join-Path $taskTemporalFixture 'renodx-dlss5.addon64'
+Copy-Item -LiteralPath $taskBinary -Destination $taskTemporalBinary
+$taskNegative.BinaryPath = $taskTemporalBinary
+Assert-PackageRejected $taskNegative 'Missing temporal companion'
+Copy-Item -LiteralPath (Join-Path (Split-Path $taskBinary -Parent) 'nexus-temporal.dll') -Destination $taskTemporalFixture
+$taskFirstTemporalInput = $taskTemporalLock.redistributables[0]
+$taskWrongRuntime = Join-Path $taskTemporalFixture $taskFirstTemporalInput.package
+[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($taskWrongRuntime))
+[IO.File]::WriteAllText($taskWrongRuntime, 'Not the pinned runtime.')
+Assert-PackageRejected $taskNegative 'Temporal candidate input differs'
+$taskNegative.BinaryPath = $taskBinary
+
 # 复制最小源码夹具以验证文档门禁；不删除或改写生产指南。
 $taskFixture = Join-Path $taskOutput 'missing-guide-source'
 foreach ($taskDirectory in @('tools', 'host', 'docs')) {
     [IO.Directory]::CreateDirectory((Join-Path $taskFixture $taskDirectory)) | Out-Null
 }
-foreach ($taskFile in @('tools/package.ps1', 'tools/check-version.ps1', 'host/lock.json',
+foreach ($taskFile in @('tools/package.ps1', 'tools/check-version.ps1', 'host/lock.json', 'host/temporal-lock.json',
     'version.h', 'brand.h', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md')) {
     Copy-Item -LiteralPath (Join-Path $taskRoot $taskFile) -Destination (Join-Path $taskFixture $taskFile)
+}
+foreach ($taskTemporalLicense in $taskTemporalLock.licenses) {
+    $taskLicenseTarget = Join-Path $taskFixture $taskTemporalLicense.source
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($taskLicenseTarget))
+    Copy-Item -LiteralPath (Join-Path $taskRoot $taskTemporalLicense.source) -Destination $taskLicenseTarget
 }
 [IO.File]::WriteAllText((Join-Path $taskFixture 'dlssnr.hpp'), '#include "version.h"' + "`n" + 'constexpr char kAddonVersion[] = "v" NR_NEXUS_VERSION;')
 $taskOriginalPackage = $taskPackage

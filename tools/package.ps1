@@ -70,6 +70,47 @@ foreach ($taskFile in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
     $taskFiles[$taskFile] = [IO.File]::ReadAllBytes((Join-Path $taskRoot $taskFile))
     if ($taskFiles[$taskFile].Length -eq 0) { throw "Empty package input: $taskFile" }
 }
+# Temporal files come from this exact candidate tree, not a mutable game
+# installation or a different build. The lock checks vendor/model identities;
+# the compiled companion is built beside the add-on by the same target graph.
+$taskTemporalLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/temporal-lock.json') -Raw | ConvertFrom-Json
+$taskBinaryDirectory = Split-Path -Parent $taskBinary
+$taskCompanion = Join-Path $taskBinaryDirectory 'nexus-temporal.dll'
+if (-not (Test-Path -LiteralPath $taskCompanion -PathType Leaf)) { throw 'Missing temporal companion in the candidate tree: nexus-temporal.dll' }
+$taskFiles['nexus-temporal.dll'] = [IO.File]::ReadAllBytes($taskCompanion)
+if ($taskFiles['nexus-temporal.dll'].Length -lt 64 -or [BitConverter]::ToUInt16($taskFiles['nexus-temporal.dll'], 0) -ne 0x5a4d) {
+    throw 'Temporal companion is not a PE DLL.'
+}
+foreach ($taskTemporalInput in $taskTemporalLock.redistributables) {
+    $taskInputPath = [IO.Path]::GetFullPath((Join-Path $taskBinaryDirectory $taskTemporalInput.package))
+    if (-not $taskInputPath.StartsWith($taskBinaryDirectory + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or
+        -not (Test-Path -LiteralPath $taskInputPath -PathType Leaf)) {
+        throw "Missing temporal candidate input: $($taskTemporalInput.package)"
+    }
+    $taskFiles[$taskTemporalInput.package] = [IO.File]::ReadAllBytes($taskInputPath)
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskFiles[$taskTemporalInput.package])) -ine $taskTemporalInput.sha256) {
+        throw "Temporal candidate input differs from its fixed source: $($taskTemporalInput.package)"
+    }
+}
+foreach ($taskTemporalLicense in $taskTemporalLock.licenses) {
+    $taskLicensePath = Join-Path $taskRoot $taskTemporalLicense.source
+    if (-not (Test-Path -LiteralPath $taskLicensePath -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $taskLicensePath -Algorithm SHA256).Hash -ine $taskTemporalLicense.sha256) {
+        throw "Missing or changed temporal license: $($taskTemporalLicense.source)"
+    }
+    $taskFiles[$taskTemporalLicense.package] = [IO.File]::ReadAllBytes($taskLicensePath)
+}
+$taskTemporalSummary = [ordered]@{
+    FidelityFX = [ordered]@{Version = $taskTemporalLock.fidelityfx.version; Commit = $taskTemporalLock.fidelityfx.commit}
+    RuntimePackages = @($taskTemporalLock.packages | Select-Object id, version)
+    Depth = [ordered]@{Model = $taskTemporalLock.depth.name; SourceCommit = $taskTemporalLock.depth.source_commit;
+        WeightsSHA256 = $taskTemporalLock.depth.weights.sha256; GraphSHA256 = $taskTemporalLock.depth.graph.sha256;
+        Shape = $taskTemporalLock.depth.graph.shape; Opset = $taskTemporalLock.depth.graph.opset; License = $taskTemporalLock.depth.license}
+    VisualCRuntime = $taskTemporalLock.msvc.version
+    Inputs = @($taskTemporalLock.redistributables | Select-Object package, sha256)
+}
+$taskFiles['nexus-temporal/DEPENDENCIES.json'] = [Text.Encoding]::UTF8.GetBytes(($taskTemporalSummary | ConvertTo-Json -Depth 8) + "`n")
+
 $taskDocuments = [ordered]@{ 'README.md' = 'README.md'; 'docs/USER_GUIDE.md' = 'USER_GUIDE.md' }
 $taskDocumentInputs = @{}
 foreach ($taskDocument in $taskDocuments.Keys) {

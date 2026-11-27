@@ -1,0 +1,935 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#include <d3d11.h>
+#include <d3d11sdklayers.h>
+#include <d3d12.h>
+#include <d3d12sdklayers.h>
+#include <dxgi1_6.h>
+#include <windows.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <set>
+#include <shared_mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../temporal/dx11_frontend.hpp"
+#include "../temporal/fg_dx12.hpp"
+
+using Microsoft::WRL::ComPtr;
+namespace backend = renodx::addons::dlss5::temporal_backend;
+
+struct Observed {
+  ComPtr<ID3D12Resource> pixels;
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+  backend::WindowObservationDx12 frame;
+};
+struct Observations {
+  std::shared_mutex mutex;
+  std::vector<Observed> frames;
+  std::atomic_uint32_t count{0};
+  ComPtr<IDXGISwapChain4> driver;
+  std::map<uintptr_t, uint32_t> latest_write;
+  std::set<uint32_t> consumed_writes;
+  std::map<uint32_t, uint32_t> presented;
+};
+
+struct DisplayEvents {
+  std::atomic_bool stopping{false};
+  std::thread worker;
+  std::vector<DXGI_FRAME_STATISTICS> displayed;
+
+  explicit DisplayEvents(IDXGISwapChain4* driver) {
+    worker = std::thread([this, chain = ComPtr<IDXGISwapChain4>(driver)] {
+      uint32_t previous = 0;
+      while (!stopping.load()) {
+        DXGI_FRAME_STATISTICS statistics{};
+        if (SUCCEEDED(chain->GetFrameStatistics(&statistics)) && statistics.PresentCount != previous) {
+          displayed.push_back(statistics);
+          previous = statistics.PresentCount;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    });
+  }
+
+  ~DisplayEvents() {
+    stopping.store(true);
+    if (worker.joinable()) worker.join();
+  }
+};
+
+class DriverSwapchain final : public IDXGISwapChain4 {
+  std::atomic_ulong references{1};
+  ComPtr<IDXGISwapChain4> original;
+  Observations* observations;
+
+ public:
+  DriverSwapchain(IDXGISwapChain4* chain, Observations* data) : original(chain), observations(data) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** value) override {
+    if (value == nullptr) return E_POINTER;
+    *value = nullptr;
+    if (iid == __uuidof(IUnknown) || iid == __uuidof(IDXGIObject) || iid == __uuidof(IDXGIDeviceSubObject) || iid == __uuidof(IDXGISwapChain) || iid == __uuidof(IDXGISwapChain1) || iid == __uuidof(IDXGISwapChain2) || iid == __uuidof(IDXGISwapChain3) || iid == __uuidof(IDXGISwapChain4)) {
+      *value = static_cast<IDXGISwapChain4*>(this);
+      AddRef();
+      return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const auto remaining = --references;
+    if (remaining == 0) delete this;
+    return remaining;
+  }
+  HRESULT STDMETHODCALLTYPE Present(UINT sync, UINT flags) override {
+    ComPtr<ID3D12Resource> buffer;
+    original->GetBuffer(original->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&buffer));
+    uint32_t capture = UINT32_MAX;
+    {
+      std::unique_lock lock(observations->mutex);
+      if (const auto found = observations->latest_write.find(reinterpret_cast<uintptr_t>(buffer.Get()));
+          found != observations->latest_write.end() && !observations->consumed_writes.contains(found->second)) {
+        capture = found->second;
+        observations->consumed_writes.insert(capture);
+      }
+    }
+    const auto result = original->Present(sync, flags);
+    if (result == S_OK && (flags & DXGI_PRESENT_TEST) == 0 && capture != UINT32_MAX) {
+      uint32_t count = 0;
+      original->GetLastPresentCount(&count);
+      std::unique_lock lock(observations->mutex);
+      observations->presented[count] = capture;
+    }
+    return result;
+  }
+  HRESULT STDMETHODCALLTYPE Present1(UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) override {
+    return original->Present1(sync, flags, parameters);
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override { return original->SetPrivateData(name, size, data); }
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID name, const IUnknown* value) override { return original->SetPrivateDataInterface(name, value); }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override { return original->GetPrivateData(name, size, data); }
+  HRESULT STDMETHODCALLTYPE GetParent(REFIID iid, void** value) override { return original->GetParent(iid, value); }
+  HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid, void** value) override { return original->GetDevice(iid, value); }
+  HRESULT STDMETHODCALLTYPE GetBuffer(UINT index, REFIID iid, void** value) override { return original->GetBuffer(index, iid, value); }
+  HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL enabled, IDXGIOutput* output) override { return original->SetFullscreenState(enabled, output); }
+  HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL* enabled, IDXGIOutput** output) override { return original->GetFullscreenState(enabled, output); }
+  HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC* value) override { return original->GetDesc(value); }
+  HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) override { return original->ResizeBuffers(count, width, height, format, flags); }
+  HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC* value) override { return original->ResizeTarget(value); }
+  HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput** value) override { return original->GetContainingOutput(value); }
+  HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS* value) override { return original->GetFrameStatistics(value); }
+  HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT* value) override { return original->GetLastPresentCount(value); }
+  HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_SWAP_CHAIN_DESC1* value) override { return original->GetDesc1(value); }
+  HRESULT STDMETHODCALLTYPE GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC* value) override { return original->GetFullscreenDesc(value); }
+  HRESULT STDMETHODCALLTYPE GetHwnd(HWND* value) override { return original->GetHwnd(value); }
+  HRESULT STDMETHODCALLTYPE GetCoreWindow(REFIID iid, void** value) override { return original->GetCoreWindow(iid, value); }
+  BOOL STDMETHODCALLTYPE IsTemporaryMonoSupported() override { return original->IsTemporaryMonoSupported(); }
+  HRESULT STDMETHODCALLTYPE GetRestrictToOutput(IDXGIOutput** value) override { return original->GetRestrictToOutput(value); }
+  HRESULT STDMETHODCALLTYPE SetBackgroundColor(const DXGI_RGBA* value) override { return original->SetBackgroundColor(value); }
+  HRESULT STDMETHODCALLTYPE GetBackgroundColor(DXGI_RGBA* value) override { return original->GetBackgroundColor(value); }
+  HRESULT STDMETHODCALLTYPE SetRotation(DXGI_MODE_ROTATION value) override { return original->SetRotation(value); }
+  HRESULT STDMETHODCALLTYPE GetRotation(DXGI_MODE_ROTATION* value) override { return original->GetRotation(value); }
+  HRESULT STDMETHODCALLTYPE SetSourceSize(UINT width, UINT height) override { return original->SetSourceSize(width, height); }
+  HRESULT STDMETHODCALLTYPE GetSourceSize(UINT* width, UINT* height) override { return original->GetSourceSize(width, height); }
+  HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT value) override { return original->SetMaximumFrameLatency(value); }
+  HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT* value) override { return original->GetMaximumFrameLatency(value); }
+  HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override { return original->GetFrameLatencyWaitableObject(); }
+  HRESULT STDMETHODCALLTYPE SetMatrixTransform(const DXGI_MATRIX_3X2_F* value) override { return original->SetMatrixTransform(value); }
+  HRESULT STDMETHODCALLTYPE GetMatrixTransform(DXGI_MATRIX_3X2_F* value) override { return original->GetMatrixTransform(value); }
+  UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return original->GetCurrentBackBufferIndex(); }
+  HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE space, UINT* flags) override { return original->CheckColorSpaceSupport(space, flags); }
+  HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE space) override { return original->SetColorSpace1(space); }
+  HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags, const UINT* nodes, IUnknown* const* queues) override { return original->ResizeBuffers1(count, width, height, format, flags, nodes, queues); }
+  HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE type, UINT size, void* value) override { return original->SetHDRMetaData(type, size, value); }
+};
+
+class DriverFactory final : public IDXGIFactory5 {
+  std::atomic_ulong references{1};
+  ComPtr<IDXGIFactory5> original;
+  Observations* observations;
+
+ public:
+  DriverFactory(IDXGIFactory5* factory, Observations* data) : original(factory), observations(data) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** value) override {
+    if (value == nullptr) return E_POINTER;
+    *value = nullptr;
+    if (iid == __uuidof(IUnknown) || iid == __uuidof(IDXGIObject) || iid == __uuidof(IDXGIFactory) || iid == __uuidof(IDXGIFactory1) || iid == __uuidof(IDXGIFactory2) || iid == __uuidof(IDXGIFactory3) || iid == __uuidof(IDXGIFactory4) || iid == __uuidof(IDXGIFactory5)) {
+      *value = static_cast<IDXGIFactory5*>(this);
+      AddRef();
+      return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const auto remaining = --references;
+    if (remaining == 0) delete this;
+    return remaining;
+  }
+  HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IUnknown* device, HWND window, const DXGI_SWAP_CHAIN_DESC1* desc,
+                                                   const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* restrict_output, IDXGISwapChain1** output) override {
+    ComPtr<IDXGISwapChain1> created;
+    const auto result = original->CreateSwapChainForHwnd(device, window, desc, fullscreen, restrict_output, &created);
+    if (FAILED(result)) return result;
+    ComPtr<IDXGISwapChain4> driver;
+    if (FAILED(created.As(&driver))) return E_NOINTERFACE;
+    observations->driver = driver;
+    *output = new DriverSwapchain(driver.Get(), observations);
+    return result;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override { return original->SetPrivateData(name, size, data); }
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID name, const IUnknown* value) override { return original->SetPrivateDataInterface(name, value); }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override { return original->GetPrivateData(name, size, data); }
+  HRESULT STDMETHODCALLTYPE GetParent(REFIID iid, void** value) override { return original->GetParent(iid, value); }
+  HRESULT STDMETHODCALLTYPE EnumAdapters(UINT index, IDXGIAdapter** value) override { return original->EnumAdapters(index, value); }
+  HRESULT STDMETHODCALLTYPE MakeWindowAssociation(HWND window, UINT flags) override { return original->MakeWindowAssociation(window, flags); }
+  HRESULT STDMETHODCALLTYPE GetWindowAssociation(HWND* window) override { return original->GetWindowAssociation(window); }
+  HRESULT STDMETHODCALLTYPE CreateSwapChain(IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** value) override { return original->CreateSwapChain(device, desc, value); }
+  HRESULT STDMETHODCALLTYPE CreateSoftwareAdapter(HMODULE module, IDXGIAdapter** value) override { return original->CreateSoftwareAdapter(module, value); }
+  HRESULT STDMETHODCALLTYPE EnumAdapters1(UINT index, IDXGIAdapter1** value) override { return original->EnumAdapters1(index, value); }
+  BOOL STDMETHODCALLTYPE IsCurrent() override { return original->IsCurrent(); }
+  BOOL STDMETHODCALLTYPE IsWindowedStereoEnabled() override { return original->IsWindowedStereoEnabled(); }
+  HRESULT STDMETHODCALLTYPE CreateSwapChainForCoreWindow(IUnknown* device, IUnknown* window, const DXGI_SWAP_CHAIN_DESC1* desc, IDXGIOutput* restrict_output, IDXGISwapChain1** value) override { return original->CreateSwapChainForCoreWindow(device, window, desc, restrict_output, value); }
+  HRESULT STDMETHODCALLTYPE GetSharedResourceAdapterLuid(HANDLE resource, LUID* value) override { return original->GetSharedResourceAdapterLuid(resource, value); }
+  HRESULT STDMETHODCALLTYPE RegisterStereoStatusWindow(HWND window, UINT message, DWORD* cookie) override { return original->RegisterStereoStatusWindow(window, message, cookie); }
+  HRESULT STDMETHODCALLTYPE RegisterStereoStatusEvent(HANDLE event, DWORD* cookie) override { return original->RegisterStereoStatusEvent(event, cookie); }
+  void STDMETHODCALLTYPE UnregisterStereoStatus(DWORD cookie) override { original->UnregisterStereoStatus(cookie); }
+  HRESULT STDMETHODCALLTYPE RegisterOcclusionStatusWindow(HWND window, UINT message, DWORD* cookie) override { return original->RegisterOcclusionStatusWindow(window, message, cookie); }
+  HRESULT STDMETHODCALLTYPE RegisterOcclusionStatusEvent(HANDLE event, DWORD* cookie) override { return original->RegisterOcclusionStatusEvent(event, cookie); }
+  void STDMETHODCALLTYPE UnregisterOcclusionStatus(DWORD cookie) override { original->UnregisterOcclusionStatus(cookie); }
+  HRESULT STDMETHODCALLTYPE CreateSwapChainForComposition(IUnknown* device, const DXGI_SWAP_CHAIN_DESC1* desc, IDXGIOutput* restrict_output, IDXGISwapChain1** value) override { return original->CreateSwapChainForComposition(device, desc, restrict_output, value); }
+  UINT STDMETHODCALLTYPE GetCreationFlags() override { return original->GetCreationFlags(); }
+  HRESULT STDMETHODCALLTYPE EnumAdapterByLuid(LUID luid, REFIID iid, void** value) override { return original->EnumAdapterByLuid(luid, iid, value); }
+  HRESULT STDMETHODCALLTYPE EnumWarpAdapter(REFIID iid, void** value) override { return original->EnumWarpAdapter(iid, value); }
+  HRESULT STDMETHODCALLTYPE CheckFeatureSupport(DXGI_FEATURE feature, void* value, UINT size) override { return original->CheckFeatureSupport(feature, value, size); }
+};
+
+static void Observe(const backend::WindowObservationDx12* frame, void* context) noexcept {
+  auto* observations = static_cast<Observations*>(context);
+  const auto index = observations->count.fetch_add(1);
+  if (index >= observations->frames.size()) return;
+  auto& capture = observations->frames[index];
+  capture.frame = *frame;
+  {
+    std::unique_lock lock(observations->mutex);
+    observations->latest_write[reinterpret_cast<uintptr_t>(frame->color)] = index;
+  }
+  const D3D12_RESOURCE_BARRIER to_copy{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                       .Transition = {.pResource = frame->color, .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = frame->color_state, .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
+  frame->commands->ResourceBarrier(1, &to_copy);
+  const D3D12_TEXTURE_COPY_LOCATION source{.pResource = frame->color, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+  const D3D12_TEXTURE_COPY_LOCATION destination{.pResource = capture.pixels.Get(),
+                                                .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                                .PlacedFootprint = capture.footprint};
+  const D3D12_BOX row{0, 80, 0, capture.footprint.Footprint.Width, 81, 1};
+  frame->commands->CopyTextureRegion(&destination, 0, 0, 0, &source, &row);
+  auto restored = to_copy;
+  std::swap(restored.Transition.StateBefore, restored.Transition.StateAfter);
+  frame->commands->ResourceBarrier(1, &restored);
+}
+
+int wmain(int count, wchar_t** arguments) {
+  if (count != 2) return 2;
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  std::cout << std::unitbuf;
+  std::cerr << std::unitbuf;
+  std::wcout << std::unitbuf;
+  const auto require = [](bool condition, const char* message) { if (!condition) throw std::runtime_error(message); };
+  HWND hwnd = nullptr;
+  void* window = nullptr;
+  ComPtr<IDXGISwapChain4> swapchain;
+  Observations observations, dx11_observations;
+  try {
+    ComPtr<ID3D12Debug> debug;
+    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
+    ComPtr<IDXGIFactory6> factory;
+    require(SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))), "DXGI unavailable");
+    ComPtr<IDXGIAdapter1> adapter;
+    require(SUCCEEDED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter))), "Native adapter missing");
+    DXGI_ADAPTER_DESC1 adapter_description{};
+    adapter->GetDesc1(&adapter_description);
+    std::wcout << L"Adapter=" << adapter_description.Description << L'\n';
+    ComPtr<ID3D12Device> device;
+    require(SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))), "Device creation failed");
+    ComPtr<ID3D12InfoQueue> errors;
+    device.As(&errors);
+    ComPtr<ID3D12CommandQueue> queue;
+    const D3D12_COMMAND_QUEUE_DESC queue_description{};
+    require(SUCCEEDED(device->CreateCommandQueue(&queue_description, IID_PPV_ARGS(&queue))), "Queue creation failed");
+    const auto instance = GetModuleHandleW(nullptr);
+    const WNDCLASSW window_class{.lpfnWndProc = DefWindowProcW, .hInstance = instance, .lpszClassName = L"NexusTemporalNativeWindow"};
+    RegisterClassW(&window_class);
+    constexpr uint32_t width = 512, height = 288;
+    hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOPMOST, window_class.lpszClassName, L"Temporal FG native test",
+                           WS_POPUP, 32, 32, width, height, nullptr, nullptr, instance, nullptr);
+    require(hwnd != nullptr, "Own test window creation failed");
+    const DXGI_SWAP_CHAIN_DESC1 description{.Width = width, .Height = height, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3, .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .AlphaMode = DXGI_ALPHA_MODE_IGNORE};
+    const auto create_readbacks = [&](Observations* result) {
+      result->frames.resize(256);
+      const D3D12_HEAP_PROPERTIES read_heap{.Type = D3D12_HEAP_TYPE_READBACK};
+      for (auto& observed : result->frames) {
+        observed.footprint = {.Footprint = {.Format = description.Format, .Width = width, .Height = 1, .Depth = 1, .RowPitch = width * 4}};
+        const D3D12_RESOURCE_DESC row{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = width * 4, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        require(SUCCEEDED(device->CreateCommittedResource(&read_heap, D3D12_HEAP_FLAG_NONE, &row,
+                                                          D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&observed.pixels))),
+                "Observer storage failed");
+      }
+    };
+    create_readbacks(&observations);
+    ComPtr<DriverFactory> observed_factory;
+    observed_factory.Attach(new DriverFactory(factory.Get(), &observations));
+    const backend::CreateWindowDx12 information{.queue = queue.Get(), .factory = observed_factory.Get(), .window = hwnd, .description = &description, .library_path = arguments[1], .observer = Observe, .observer_context = &observations};
+    const auto created = NexusTemporalCreateWindowDx12(&information, &window, &swapchain);
+    require(created == backend::WindowResult::READY, "Real SDK window creation failed");
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    DXGI_FRAME_STATISTICS initial_statistics{};
+    swapchain->GetFrameStatistics(&initial_statistics);
+    DisplayEvents display(observations.driver.Get());
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> commands;
+    require(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))
+                && SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&commands))),
+            "Source list failed");
+    commands->Close();
+    ComPtr<ID3D12Fence> producer;
+    require(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&producer))), "Source fence failed");
+    const auto completed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    uint64_t producer_value = 0;
+    const D3D12_HEAP_PROPERTIES upload_heap{.Type = D3D12_HEAP_TYPE_UPLOAD};
+    const D3D12_HEAP_PROPERTIES default_heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+    std::array<ComPtr<ID3D12Resource>, 3> textures;
+    std::array<ComPtr<ID3D12Resource>, 3> uploads;
+    std::array<void*, 3> mapped{};
+    const std::array<DXGI_FORMAT, 3> formats{description.Format, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32_FLOAT};
+    const std::array<uint32_t, 3> bytes_per_pixel{4, 8, 4};
+    for (uint32_t index = 0; index < 3; ++index) {
+      const D3D12_RESOURCE_DESC texture{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = width, .Height = height, .DepthOrArraySize = 1, .MipLevels = 1, .Format = formats[index], .SampleDesc = {1, 0}};
+      require(SUCCEEDED(device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &texture,
+                                                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&textures[index]))),
+              "Guide texture failed");
+      const D3D12_RESOURCE_DESC upload{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+                                       .Width = uint64_t{width} * height * bytes_per_pixel[index],
+                                       .Height = 1,
+                                       .DepthOrArraySize = 1,
+                                       .MipLevels = 1,
+                                       .SampleDesc = {1, 0},
+                                       .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+      require(SUCCEEDED(device->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &upload,
+                                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uploads[index]))),
+              "Source upload failed");
+      const D3D12_RANGE no_read{};
+      require(SUCCEEDED(uploads[index]->Map(0, &no_read, &mapped[index])), "Source mapping failed");
+    }
+    uint64_t epoch = 1;
+    uint64_t sequence = 0;
+    uint32_t scheduled = 0;
+    for (uint32_t frame = 0; frame < 80; ++frame) {
+      const auto started = std::chrono::steady_clock::now();
+      MSG message{};
+      while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+      }
+      const uint32_t object_x = 48 + (frame % 40) * 8;
+      if (frame != 0 && frame % 40 == 0) {
+        ++epoch;
+        sequence = 0;
+      }
+      ++sequence;
+      auto* color = static_cast<uint8_t*>(mapped[0]);
+      auto* motion = static_cast<float*>(mapped[1]);
+      auto* depth = static_cast<float*>(mapped[2]);
+      for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+          const auto pixel = y * width + x;
+          const bool object = x >= object_x && x < object_x + 64 && y >= 48 && y < 144;
+          color[pixel * 4] = (object ? 230 : 10);
+          color[pixel * 4 + 1] = (object ? 20 : 35);
+          color[pixel * 4 + 2] = (object ? (frame >= 20 && frame < 40 ? 180 : 40) : 80);
+          color[pixel * 4 + 3] = 255;
+          motion[pixel * 2] = (object ? -8.f / width : 0.f);
+          motion[pixel * 2 + 1] = 0.f;
+          depth[pixel] = (object ? 0.8f : 0.1f);
+        }
+      }
+      require(SUCCEEDED(allocator->Reset()) && SUCCEEDED(commands->Reset(allocator.Get(), nullptr)), "Source reset failed");
+      for (uint32_t index = 0; index < 3; ++index) {
+        if (frame != 0) {
+          const D3D12_RESOURCE_BARRIER to_copy{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                               .Transition = {.pResource = textures[index].Get(), .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, .StateAfter = D3D12_RESOURCE_STATE_COPY_DEST}};
+          commands->ResourceBarrier(1, &to_copy);
+        }
+        const D3D12_TEXTURE_COPY_LOCATION source{.pResource = uploads[index].Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = {.Footprint = {.Format = formats[index], .Width = width, .Height = height, .Depth = 1, .RowPitch = width * bytes_per_pixel[index]}}};
+        const D3D12_TEXTURE_COPY_LOCATION destination{.pResource = textures[index].Get(), .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+        const D3D12_RESOURCE_BARRIER to_read{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                             .Transition = {.pResource = textures[index].Get(), .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = D3D12_RESOURCE_STATE_COPY_DEST, .StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE}};
+        commands->ResourceBarrier(1, &to_read);
+      }
+      ComPtr<ID3D12Resource> backbuffer;
+      require(SUCCEEDED(swapchain->GetBuffer(swapchain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&backbuffer))), "Application buffer unavailable");
+      const D3D12_RESOURCE_BARRIER back_to_copy{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                                .Transition = {.pResource = backbuffer.Get(), .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = D3D12_RESOURCE_STATE_PRESENT, .StateAfter = D3D12_RESOURCE_STATE_COPY_DEST}};
+      commands->ResourceBarrier(1, &back_to_copy);
+      const D3D12_RESOURCE_BARRIER color_to_copy{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                                 .Transition = {.pResource = textures[0].Get(), .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
+      commands->ResourceBarrier(1, &color_to_copy);
+      commands->CopyResource(backbuffer.Get(), textures[0].Get());
+      auto color_to_read = color_to_copy;
+      std::swap(color_to_read.Transition.StateBefore, color_to_read.Transition.StateAfter);
+      auto back_to_present = back_to_copy;
+      std::swap(back_to_present.Transition.StateBefore, back_to_present.Transition.StateAfter);
+      commands->ResourceBarrier(1, &color_to_read);
+      commands->ResourceBarrier(1, &back_to_present);
+      require(SUCCEEDED(commands->Close()), "Source close failed");
+      ID3D12CommandList* lists[]{commands.Get()};
+      queue->ExecuteCommandLists(1, lists);
+      require(SUCCEEDED(queue->Signal(producer.Get(), ++producer_value)), "Source signal failed");
+      backend::WindowReceiptDx12 receipt;
+      const backend::WindowFrameDx12 input{.final_color = backbuffer.Get(), .motion = textures[1].Get(), .depth = textures[2].Get(), .producer_fence = producer.Get(), .producer_value = producer_value, .source_epoch = epoch, .source_sequence = sequence, .color_version = frame + 1, .source_time_ns = int64_t{frame} * 33'333'333, .frame_time_ms = 1000.f / 30.f, .motion_scale_x = width, .motion_scale_y = height, .enabled = !(frame >= 60 && frame < 68), .nr_edited = frame >= 20 && frame < 40};
+      if (frame % 20 == 0) std::cout << "source=" << frame << " prepare\n";
+      const auto prepared = NexusTemporalPrepareWindowDx12(window, &input, &receipt);
+      require(prepared == backend::WindowResult::READY || prepared == backend::WindowResult::WARMING || prepared == backend::WindowResult::DISABLED,
+              "Real window FG preparation failed");
+      scheduled += receipt.generation_scheduled;
+      const auto presented = swapchain->Present(0, 0);
+      NexusTemporalObserveWindowPresentDx12(window, presented);
+      require(SUCCEEDED(presented), "Real window Present failed");
+      // The synthetic source upload is CPU-owned and reused, independently of
+      // the production provider's asynchronous frame/physical-present lifetime.
+      require(SUCCEEDED(producer->SetEventOnCompletion(producer_value, completed))
+                  && WaitForSingleObject(completed, 30000) == WAIT_OBJECT_0,
+              "Synthetic source upload still busy");
+      std::this_thread::sleep_until(started + std::chrono::microseconds(33333));
+    }
+    std::cout << "sources done; drain\n";
+    NexusTemporalDisableWindowDx12(window);
+    static_cast<backend::fg_dx12::Window*>(window)->Wait();
+    backend::WindowStatusDx12 status;
+    NexusTemporalQueryWindowDx12(window, &status);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    display.stopping.store(true);
+    display.worker.join();
+    std::set<uint32_t> seen_presentations;
+    for (const auto& event : display.displayed) seen_presentations.insert(event.PresentCount);
+    uint32_t physical_count = 0;
+    swapchain->GetLastPresentCount(&physical_count);
+    uint32_t pixel_generated = 0, distinct_generated = 0, displayed_generated = 0, color_errors = 0;
+    for (uint32_t index = 0; index < std::min<uint32_t>(observations.count.load(), static_cast<uint32_t>(observations.frames.size())); ++index) {
+      const auto& observed = observations.frames[index];
+      if (!observed.frame.generated) continue;
+      ++pixel_generated;
+      const uint8_t* pixels = nullptr;
+      const D3D12_RANGE range{0, width * 4};
+      if (SUCCEEDED(observed.pixels->Map(0, &range, reinterpret_cast<void**>(const_cast<uint8_t**>(&pixels))))) {
+        double sum = 0, blue_sum = 0;
+        uint32_t total = 0;
+        for (uint32_t x = 0; x < width; ++x) {
+          if (pixels[x * 4] > 150 && pixels[x * 4 + 1] < 80) {
+            sum += x;
+            blue_sum += pixels[x * 4 + 2];
+            ++total;
+          }
+        }
+        if (total > 40 && total < 90) {
+          const bool edited = observed.frame.color_version >= 21 && observed.frame.color_version <= 40;
+          if ((blue_sum / total > 120.0) != edited) ++color_errors;
+          const double left = sum / total - 31.5;
+          const double remainder = std::fmod(left, 8.0);
+          if (remainder > 1.5 && remainder < 6.5) {
+            ++distinct_generated;
+            for (const auto& [ordinal, capture] : observations.presented) {
+              if (capture == index && seen_presentations.contains(ordinal)) ++displayed_generated;
+            }
+          }
+        }
+        observed.pixels->Unmap(0, nullptr);
+      }
+    }
+    std::cout << "FG_NATIVE scheduled=" << scheduled << " dispatches=" << status.generated_dispatches
+              << " base_callbacks=" << status.base_callbacks << " generated_callbacks=" << status.generated_callbacks
+              << " generated_pixels=" << pixel_generated << " distinct_midpoints=" << distinct_generated
+              << " actual_last_present=" << physical_count << " stats_valid=" << status.display_statistics_valid
+              << " actual_displayed=" << status.display_statistics.PresentCount
+              << " independent_display_events=" << display.displayed.size()
+              << " pixel_paired_displayed_intermediates=" << displayed_generated
+              << " final_color_version_errors=" << color_errors << '\n';
+    require(scheduled > 20 && status.generated_dispatches > 20 && pixel_generated > 20 && distinct_generated > 10,
+            "Real generated outputs are missing or duplicate whole base positions");
+    require(color_errors == 0, "FG read a color version from before or after the actual controlled edit");
+    require(physical_count > 100, "Physical chain did not submit additional presentations");
+    require(status.display_statistics_valid && status.display_statistics.PresentCount > 100,
+            "Actual DXGI display statistics did not confirm the physical presentations");
+    require(displayed_generated > 10,
+            "Independent real-driver display events did not confirm the pixel-paired generated presentations");
+
+    NexusTemporalBeginWindowResizeDx12(window);
+    require(SUCCEEDED(swapchain->ResizeBuffers(3, 640, 360, description.Format, description.Flags)), "Actual SDK resize failed");
+    require(NexusTemporalEndWindowResizeDx12(window, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) == backend::WindowResult::READY,
+            "FG context did not recover at the actual new size");
+    ComPtr<ID3D12DescriptorHeap> targets;
+    const D3D12_DESCRIPTOR_HEAP_DESC target_heap{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1};
+    require(SUCCEEDED(device->CreateDescriptorHeap(&target_heap, IID_PPV_ARGS(&targets))), "Resize RTV heap failed");
+    std::array<ComPtr<ID3D12Resource>, 2> resized_guides;
+    std::array<ComPtr<ID3D12Resource>, 2> resized_uploads;
+    std::array<void*, 2> resized_mapping{};
+    constexpr uint32_t guide_width = 320, guide_height = 180;
+    for (uint32_t index = 0; index < 2; ++index) {
+      const auto bytes = (index == 0 ? 8u : 4u);
+      const auto format = (index == 0 ? DXGI_FORMAT_R32G32_FLOAT : DXGI_FORMAT_R32_FLOAT);
+      const D3D12_RESOURCE_DESC texture{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = guide_width, .Height = guide_height, .DepthOrArraySize = 1, .MipLevels = 1, .Format = format, .SampleDesc = {1, 0}};
+      require(SUCCEEDED(device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &texture,
+                                                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&resized_guides[index]))),
+              "Resized guide creation failed");
+      const D3D12_RESOURCE_DESC upload{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = uint64_t{guide_width} * guide_height * bytes, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+      require(SUCCEEDED(device->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &upload,
+                                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&resized_uploads[index]))),
+              "Resized guide upload failed");
+      const D3D12_RANGE no_read{};
+      require(SUCCEEDED(resized_uploads[index]->Map(0, &no_read, &resized_mapping[index])), "Resize upload mapping failed");
+      std::fill_n(static_cast<float*>(resized_mapping[index]), guide_width * guide_height * (index == 0 ? 2 : 1), index == 0 ? 0.f : 0.5f);
+    }
+    for (uint32_t frame = 0; frame < 8; ++frame) {
+      require(SUCCEEDED(allocator->Reset()) && SUCCEEDED(commands->Reset(allocator.Get(), nullptr)), "Resize list reset failed");
+      if (frame == 0) {
+        for (uint32_t index = 0; index < 2; ++index) {
+          const D3D12_TEXTURE_COPY_LOCATION source{.pResource = resized_uploads[index].Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = {.Footprint = {.Format = (index == 0 ? DXGI_FORMAT_R32G32_FLOAT : DXGI_FORMAT_R32_FLOAT), .Width = guide_width, .Height = guide_height, .Depth = 1, .RowPitch = guide_width * (index == 0 ? 8u : 4u)}}};
+          const D3D12_TEXTURE_COPY_LOCATION destination{.pResource = resized_guides[index].Get(), .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+          commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+          const D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                               .Transition = {.pResource = resized_guides[index].Get(), .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = D3D12_RESOURCE_STATE_COPY_DEST, .StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE}};
+          commands->ResourceBarrier(1, &barrier);
+        }
+      }
+      ComPtr<ID3D12Resource> image;
+      require(SUCCEEDED(swapchain->GetBuffer(swapchain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&image))), "Resized buffer missing");
+      require(image->GetDesc().Width == 640 && image->GetDesc().Height == 360, "Old-sized SDK buffer survived resize");
+      const auto target = targets->GetCPUDescriptorHandleForHeapStart();
+      device->CreateRenderTargetView(image.Get(), nullptr, target);
+      D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                     .Transition = {.pResource = image.Get(), .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = D3D12_RESOURCE_STATE_PRESENT, .StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET}};
+      commands->ResourceBarrier(1, &barrier);
+      const float color[]{0.1f, 0.2f, 0.4f, 1.f};
+      commands->ClearRenderTargetView(target, color, 0, nullptr);
+      std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+      commands->ResourceBarrier(1, &barrier);
+      require(SUCCEEDED(commands->Close()), "Resize source close failed");
+      ID3D12CommandList* lists[]{commands.Get()};
+      queue->ExecuteCommandLists(1, lists);
+      require(SUCCEEDED(queue->Signal(producer.Get(), ++producer_value)), "Resize source signal failed");
+      const backend::WindowFrameDx12 input{.final_color = image.Get(), .motion = resized_guides[0].Get(), .depth = resized_guides[1].Get(), .producer_fence = producer.Get(), .producer_value = producer_value, .source_epoch = 3, .source_sequence = frame + 1, .color_version = 100 + frame, .frame_time_ms = 1000.f / 30.f, .motion_scale_x = guide_width, .motion_scale_y = guide_height};
+      backend::WindowReceiptDx12 receipt;
+      const auto result = NexusTemporalPrepareWindowDx12(window, &input, &receipt);
+      require(result == (frame < 6 ? backend::WindowResult::WARMING : backend::WindowResult::READY), "Resize reset/recovery history is wrong");
+      require(SUCCEEDED(swapchain->Present(0, 0)), "New-sized SDK Present failed");
+      producer->SetEventOnCompletion(producer_value, completed);
+      WaitForSingleObject(completed, 30000);
+    }
+    for (uint32_t index = 0; index < 2; ++index) resized_uploads[index]->Unmap(0, nullptr);
+    NexusTemporalDisableWindowDx12(window);
+    static_cast<backend::fg_dx12::Window*>(window)->Wait();
+    std::cout << "RESIZE_NATIVE 512x288->640x360 guide_grid=320x180 source_frames=8 reset_scratch=1 resumed_generated=2\n";
+    std::cout << "release DX12 primary chain, then provider\n";
+    swapchain.Reset();
+    NexusTemporalDestroyWindowDx12(window);
+    window = nullptr;
+    DestroyWindow(hwnd);
+    hwnd = nullptr;
+    observations.driver.Reset();
+
+    hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOPMOST, window_class.lpszClassName, L"Temporal D3D11 FG native test",
+                           WS_POPUP, 32, 32, width, height, nullptr, nullptr, instance, nullptr);
+    require(hwnd != nullptr, "Own D3D11 test window creation failed");
+    ComPtr<ID3D11Device> device11;
+    ComPtr<ID3D11DeviceContext> context11;
+    auto created11 = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_DEBUG,
+                                       nullptr, 0, D3D11_SDK_VERSION, &device11, nullptr, &context11);
+    if (created11 == DXGI_ERROR_SDK_COMPONENT_MISSING) {
+      created11 = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
+                                    nullptr, 0, D3D11_SDK_VERSION, &device11, nullptr, &context11);
+    }
+    require(SUCCEEDED(created11), "Native D3D11 device or immediate context failed");
+    ComPtr<ID3D11InfoQueue> errors11;
+    device11.As(&errors11);
+    create_readbacks(&dx11_observations);
+    ComPtr<DriverFactory> factory11;
+    factory11.Attach(new DriverFactory(factory.Get(), &dx11_observations));
+    auto description11 = description;
+    description11.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    description11.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+
+    struct SourceCallbackState {
+      ID3D12Resource* guides[2]{};
+      ID3D11Texture2D* application_color = nullptr;
+      uint32_t width = 0, height = 0;
+      uint32_t prepared = 0, accepted = 0, scheduled = 0, errors = 0;
+      uint64_t epoch = 0;
+      void* owner = nullptr;
+    } state11{.guides = {textures[1].Get(), textures[2].Get()}, .width = width, .height = height};
+    const backend::Dx11Callbacks callbacks11{
+        .prepare = +[](const backend::Dx11SourceFrame* source, backend::WindowFrameDx12* input, void* context) noexcept -> bool {
+          auto* state = static_cast<SourceCallbackState*>(context);
+          if (source->application != state->owner || source->application_color != state->application_color
+              || source->application->GetCurrentBackBufferIndex() != 0 || source->shared_color == nullptr
+              || source->producer_fence == nullptr || source->producer_value == 0
+              || source->shared_color->GetDesc().Format != DXGI_FORMAT_R8G8B8A8_UNORM) {
+            ++state->errors;
+            return false;
+          }
+          ++state->prepared;
+          state->epoch = source->buffer_generation;
+          input->motion = state->guides[0];
+          input->depth = state->guides[1];
+          input->source_time_ns = static_cast<int64_t>(source->application_attempt) * 33'333'333;
+          input->frame_time_ms = 1000.f / 30.f;
+          input->motion_scale_x = static_cast<float>(state->width);
+          input->motion_scale_y = static_cast<float>(state->height);
+          input->nr_edited = source->buffer_generation == 1 && source->application_attempt >= 21 && source->application_attempt <= 40;
+          input->enabled = true;
+          return true;
+        },
+        .submitted = +[](const backend::Dx11SourceFrame* source, const backend::WindowReceiptDx12* receipt, HRESULT result, void* context) noexcept {
+          auto* state = static_cast<SourceCallbackState*>(context);
+          if (result != S_OK || !receipt->first_color_read_submitted || receipt->source_epoch != source->buffer_generation
+              || receipt->source_sequence != source->application_attempt || receipt->color_version != source->application_attempt) {
+            ++state->errors;
+          }
+          state->accepted += result == S_OK;
+          state->scheduled += receipt->generation_scheduled; },
+        .context = &state11};
+    const backend::CreateFrontendDx11 create11{
+        .application_device = device11.Get(), .application_context = context11.Get(), .bridge_device = device.Get(), .window = {.queue = queue.Get(), .factory = factory11.Get(), .window = hwnd, .description = &description11, .library_path = arguments[1], .observer = Observe, .observer_context = &dx11_observations}, .callbacks = callbacks11};
+    require(NexusTemporalCreateFrontendDx11(&create11, &state11.owner, &swapchain) == backend::WindowResult::READY,
+            "D3D11 application frontend or unique physical SDK chain failed");
+    require(NexusTemporalOwnsFrontendDx11(swapchain.Get()) && NexusTemporalActiveFrontendsDx11() == 1
+                && !NexusTemporalOwnsFrontendDx11(dx11_observations.driver.Get()),
+            "D3D11 frontend's actual COM identity not tracked");
+    ComPtr<ID3D11Device> retained_device;
+    require(SUCCEEDED(swapchain->GetDevice(IID_PPV_ARGS(&retained_device))) && retained_device.Get() == device11.Get(),
+            "D3D11 frontend did not preserve the application device");
+    ComPtr<ID3D11Texture2D> retained_texture;
+    require(SUCCEEDED(swapchain->GetBuffer(0, IID_PPV_ARGS(&retained_texture))), "Application-side D3D11 texture missing");
+    state11.application_color = retained_texture.Get();
+    ComPtr<ID3D11RenderTargetView> retained_target;
+    require(SUCCEEDED(device11->CreateRenderTargetView(retained_texture.Get(), nullptr, &retained_target)),
+            "Application-side D3D11 RTV cannot be retained");
+    require(swapchain->GetFrameLatencyWaitableObject() == nullptr, "Frontend exposed an unrequested physical waitable handle");
+    DXGI_SWAP_CHAIN_DESC1 application_description{};
+    require(SUCCEEDED(swapchain->GetDesc1(&application_description)) && application_description.Format == description11.Format,
+            "Application format not preserved");
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    DisplayEvents display11(dx11_observations.driver.Get());
+    require(SUCCEEDED(swapchain->Present(0, DXGI_PRESENT_TEST)) && state11.prepared == 0 && state11.accepted == 0,
+            "D3D11 TEST created a source transaction");
+    std::vector<std::array<uint8_t, 4>> application_pixels(width * height);
+    auto* motion = static_cast<float*>(mapped[1]);
+    auto* depth = static_cast<float*>(mapped[2]);
+    uint32_t last_object_x = 0;
+    for (uint32_t frame = 0; frame < 48; ++frame) {
+      const auto started = std::chrono::steady_clock::now();
+      MSG message{};
+      while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+      }
+      const uint32_t object_x = 48 + frame * 8;
+      last_object_x = object_x;
+      for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+          const auto pixel = y * width + x;
+          const bool object = x >= object_x && x < object_x + 64 && y >= 48 && y < 144;
+          const uint8_t blue = (object ? (frame >= 20 && frame < 40 ? 180 : 40) : 80);
+          application_pixels[pixel] = {blue, static_cast<uint8_t>(object ? 20 : 35), static_cast<uint8_t>(object ? 230 : 10), 255};
+          motion[pixel * 2] = (object ? -8.f / width : 0.f);
+          motion[pixel * 2 + 1] = 0.f;
+          depth[pixel] = (object ? 0.8f : 0.1f);
+        }
+      }
+      require(SUCCEEDED(allocator->Reset()) && SUCCEEDED(commands->Reset(allocator.Get(), nullptr)), "D3D11 guide list reset failed");
+      for (uint32_t index = 1; index < 3; ++index) {
+        D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                       .Transition = {.pResource = textures[index].Get(), .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, .StateAfter = D3D12_RESOURCE_STATE_COPY_DEST}};
+        commands->ResourceBarrier(1, &barrier);
+        const D3D12_TEXTURE_COPY_LOCATION source{.pResource = uploads[index].Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = {.Footprint = {.Format = formats[index], .Width = width, .Height = height, .Depth = 1, .RowPitch = width * bytes_per_pixel[index]}}};
+        const D3D12_TEXTURE_COPY_LOCATION destination{.pResource = textures[index].Get(), .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        commands->ResourceBarrier(1, &barrier);
+      }
+      require(SUCCEEDED(commands->Close()), "D3D11 guide list close failed");
+      ID3D12CommandList* lists[]{commands.Get()};
+      queue->ExecuteCommandLists(1, lists);
+      require(SUCCEEDED(queue->Signal(producer.Get(), ++producer_value)), "D3D11 guide signal failed");
+      context11->UpdateSubresource(retained_texture.Get(), 0, nullptr, application_pixels.data(), width * 4, 0);
+      ID3D11RenderTargetView* target = retained_target.Get();
+      context11->OMSetRenderTargets(1, &target, nullptr);
+      require(swapchain->Present(0, 0) == S_OK, "D3D11 application Present failed");
+      ComPtr<ID3D11Texture2D> queried;
+      ComPtr<ID3D11RenderTargetView> after;
+      context11->OMGetRenderTargets(1, &after, nullptr);
+      require(SUCCEEDED(swapchain->GetBuffer(0, IID_PPV_ARGS(&queried))) && queried.Get() == retained_texture.Get()
+                  && after == nullptr,
+              "Flip changed retained D3D11 texture identity or failed to unbind its RTV");
+      require(SUCCEEDED(producer->SetEventOnCompletion(producer_value, completed))
+                  && WaitForSingleObject(completed, 30000) == WAIT_OBJECT_0,
+              "D3D11 guide upload still busy");
+      std::this_thread::sleep_until(started + std::chrono::microseconds(33333));
+    }
+    require(state11.prepared == 48 && state11.accepted == 48 && state11.errors == 0 && state11.scheduled > 20,
+            "D3D11 frontend did not commit each accepted source once");
+
+    // The dirty rectangle overlays part of the scroll destination. Its
+    // untouched red edge distinguishes the previous base from the last I.
+    RECT dirty{412, 64, 416, 96};
+    RECT scroll{400, 68, 480, 94};
+    POINT offset{-16, 0};
+    for (uint32_t y = 0; y < height; ++y) {
+      for (uint32_t x = 0; x < width; ++x) {
+        const bool changed = x >= static_cast<uint32_t>(dirty.left) && x < static_cast<uint32_t>(dirty.right)
+                             && y >= static_cast<uint32_t>(dirty.top) && y < static_cast<uint32_t>(dirty.bottom);
+        application_pixels[y * width + x] = (changed ? std::array<uint8_t, 4>{9, 218, 33, 255}
+                                                     : std::array<uint8_t, 4>{240, 70, 25, 255});
+      }
+    }
+    context11->UpdateSubresource(retained_texture.Get(), 0, nullptr, application_pixels.data(), width * 4, 0);
+    const DXGI_PRESENT_PARAMETERS regions{.DirtyRectsCount = 1, .pDirtyRects = &dirty, .pScrollRect = &scroll, .pScrollOffset = &offset};
+    NexusTemporalClearAllFrontendsDx11(&regions);
+    require(swapchain->Present1(0, 0, &regions) == S_OK && state11.accepted == 49, "D3D11 partial Present1 failed");
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    UINT before_clear = 0;
+    require(SUCCEEDED(swapchain->GetLastPresentCount(&before_clear)), "D3D11 physical present count unavailable");
+    NexusTemporalClearAllFrontendsDx11(&state11);
+    for (uint32_t frame = 0; frame < 4; ++frame) {
+      context11->UpdateSubresource(retained_texture.Get(), 0, nullptr, application_pixels.data(), width * 4, 0);
+      require(swapchain->Present(0, 0) == S_OK, "D3D11 base-only present after callback clear failed");
+      std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    }
+    UINT after_clear = 0;
+    require(SUCCEEDED(swapchain->GetLastPresentCount(&after_clear)) && after_clear == before_clear + 4
+                && state11.prepared == 49 && state11.accepted == 49 && state11.errors == 0,
+            "Callback removal did not leave exactly one native base present per submission");
+    display11.stopping.store(true);
+    display11.worker.join();
+    std::set<uint32_t> dx11_displayed;
+    for (const auto& event : display11.displayed) dx11_displayed.insert(event.PresentCount);
+    uint32_t dx11_midpoints = 0, dx11_paired = 0, dx11_color_errors = 0, dirty_checked = 0;
+    for (const auto& [ordinal, capture] : dx11_observations.presented) {
+      if (!dx11_displayed.contains(ordinal)) continue;
+      const auto& observed = dx11_observations.frames[capture];
+      const auto& frame = observed.frame;
+      const std::array<uint8_t, 4>* pixels = nullptr;
+      const D3D12_RANGE range{0, width * 4};
+      require(SUCCEEDED(observed.pixels->Map(0, &range, reinterpret_cast<void**>(const_cast<std::array<uint8_t, 4>**>(&pixels)))),
+              "D3D11 physical output row read failed");
+      if (frame.generated && frame.color_version <= 48) {
+        double x_sum = 0, blue_sum = 0;
+        uint32_t red = 0;
+        for (uint32_t x = 0; x < width; ++x) {
+          if (pixels[x][0] > 150 && pixels[x][1] < 80) {
+            x_sum += x;
+            blue_sum += pixels[x][2];
+            ++red;
+          }
+        }
+        if (red > 40 && red < 90) {
+          const bool edited = frame.color_version >= 21 && frame.color_version <= 40;
+          if ((blue_sum / red > 120.0) != edited) ++dx11_color_errors;
+          const auto remainder = std::fmod(x_sum / red - 31.5, 8.0);
+          if (remainder > 1.5 && remainder < 6.5) ++dx11_midpoints;
+        }
+        ++dx11_paired;
+      } else if (!frame.generated && frame.color_version == 49) {
+        for (uint32_t x = 0; x < width; ++x) {
+          const auto source_x = (x >= static_cast<uint32_t>(scroll.left) && x < static_cast<uint32_t>(scroll.right) ? x + 16 : x);
+          const bool object = source_x >= last_object_x && source_x < last_object_x + 64;
+          auto expected = (object ? std::array<uint8_t, 4>{230, 20, 40, 255} : std::array<uint8_t, 4>{10, 35, 80, 255});
+          if (x >= static_cast<uint32_t>(dirty.left) && x < static_cast<uint32_t>(dirty.right)) {
+            expected = {33, 218, 9, 255};
+          }
+          require(pixels[x] == expected, "D3D11 scroll did not come from the last accepted application base");
+          ++dirty_checked;
+        }
+      }
+      observed.pixels->Unmap(0, nullptr);
+    }
+    std::cout << "DX11_FG_NATIVE application_sources=" << state11.accepted << " scheduled=" << state11.scheduled
+              << " actual_presented=" << after_clear << " independent_display_events=" << display11.displayed.size()
+              << " pixel_paired=" << dx11_paired << " distinct_midpoints=" << dx11_midpoints
+              << " final_color_version_errors=" << dx11_color_errors << " scroll_base_pixels=" << dirty_checked
+              << " base_after_clear=" << after_clear - before_clear << '\n';
+    require(dx11_paired > 20 && dx11_midpoints > 15 && dx11_color_errors == 0 && dirty_checked == width,
+            "D3D11 physical display, same-base color or dirty/scroll result missing");
+
+    require(swapchain->ResizeBuffers(3, 640, 360, description11.Format, description11.Flags) == DXGI_ERROR_INVALID_CALL,
+            "D3D11 resize allowed outstanding application buffer references");
+    retained_target.Reset();
+    retained_texture.Reset();
+    require(swapchain->ResizeBuffers(3, 640, 360, description11.Format, description11.Flags) == S_OK,
+            "D3D11 frontend/SDK resize failed after releasing app references");
+    require(SUCCEEDED(swapchain->GetBuffer(0, IID_PPV_ARGS(&retained_texture))), "New D3D11 application buffer unavailable");
+    D3D11_TEXTURE2D_DESC resized11{};
+    retained_texture->GetDesc(&resized11);
+    require(resized11.Width == 640 && resized11.Height == 360 && resized11.Format == description11.Format,
+            "D3D11 new buffer does not match application size/format");
+    state11.application_color = retained_texture.Get();
+    state11.guides[0] = resized_guides[0].Get();
+    state11.guides[1] = resized_guides[1].Get();
+    state11.width = guide_width;
+    state11.height = guide_height;
+    const auto before_recovery = state11.scheduled;
+    NexusTemporalConfigureFrontendDx11(state11.owner, &callbacks11);
+    application_pixels.assign(size_t{640} * 360, {52, 79, 34, 255});
+    for (uint32_t frame = 0; frame < 8; ++frame) {
+      context11->UpdateSubresource(retained_texture.Get(), 0, nullptr, application_pixels.data(), 640 * 4, 0);
+      require(swapchain->Present(0, 0) == S_OK, "D3D11 resized app present failed");
+      std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    }
+    require(state11.epoch == 2 && state11.scheduled == before_recovery + 2 && state11.errors == 0,
+            "D3D11 resize did not establish a new source epoch with actual FG recovery");
+    const auto* dx11_identity = swapchain.Get();
+    swapchain.Reset();
+    retained_texture.Reset();
+    require(NexusTemporalActiveFrontendsDx11() == 0 && !NexusTemporalOwnsFrontendDx11(dx11_identity),
+            "D3D11 frontend did not retire its lifetime record");
+    DestroyWindow(hwnd);
+    hwnd = nullptr;
+    dx11_observations.driver.Reset();
+    if (errors11 != nullptr) {
+      uint64_t invalid = 0;
+      for (uint64_t index = 0; index < errors11->GetNumStoredMessagesAllowedByRetrievalFilter(); ++index) {
+        size_t length = 0;
+        errors11->GetMessage(index, nullptr, &length);
+        std::vector<uint8_t> storage(length);
+        auto* message = reinterpret_cast<D3D11_MESSAGE*>(storage.data());
+        errors11->GetMessage(index, message, &length);
+        if (message->Severity <= D3D11_MESSAGE_SEVERITY_ERROR) {
+          std::cerr << message->pDescription << '\n';
+          ++invalid;
+        }
+      }
+      require(invalid == 0, "D3D11 debug layer reported invalid resource or queue behavior");
+    }
+    std::cout << "DX11_RESIZE_NATIVE 512x288->640x360 guide_grid=320x180 resumed_generated=2 debug11="
+              << (errors11 != nullptr ? "clean" : "unavailable") << '\n';
+    // The Vulkan interop caller owns both scheduling and any generated-image
+    // presentation. Test its compute-side ABI with distinct caller states.
+    {
+      constexpr uint32_t image_width = 640, image_height = 360, row_pitch = image_width * 4;
+      const backend::CreateGeneratorDx12 compute_creation{
+          .device = device.Get(), .width = image_width, .height = image_height, .format = description.Format, .library_path = arguments[1]};
+      void* pure_context = nullptr;
+      require(NexusTemporalCreateGeneratorDx12(&compute_creation, &pure_context) == backend::WindowResult::READY,
+              "FI-only context setup failed");
+      std::unique_ptr<void, decltype(&NexusTemporalDestroyGeneratorDx12)> compute(pure_context, NexusTemporalDestroyGeneratorDx12);
+      auto texture_description = D3D12_RESOURCE_DESC{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                                     .Width = image_width,
+                                                     .Height = image_height,
+                                                     .DepthOrArraySize = 1,
+                                                     .MipLevels = 1,
+                                                     .Format = description.Format,
+                                                     .SampleDesc = {1, 0}};
+      ComPtr<ID3D12Resource> native_input, native_output, upload, read;
+      require(SUCCEEDED(device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &texture_description,
+                                                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&native_input))),
+              "FI-only input failed");
+      texture_description.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+      require(SUCCEEDED(device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &texture_description,
+                                                        D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr, IID_PPV_ARGS(&native_output))),
+              "FI-only output failed");
+      D3D12_RESOURCE_DESC payload{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = uint64_t{row_pitch} * image_height, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+      require(SUCCEEDED(device->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &payload,
+                                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload))),
+              "FI-only source upload failed");
+      payload.Width = row_pitch;
+      const D3D12_HEAP_PROPERTIES read_heap{.Type = D3D12_HEAP_TYPE_READBACK};
+      require(SUCCEEDED(device->CreateCommittedResource(&read_heap, D3D12_HEAP_FLAG_NONE, &payload,
+                                                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&read))),
+              "FI-only output readback failed");
+      uint32_t ready = 0;
+      for (uint32_t frame = 0; frame < 16; ++frame) {
+        const bool edited = frame >= 8;
+        const auto encoded = (edited ? std::array<uint8_t, 4>{95, 135, 230, 255}
+                                     : std::array<uint8_t, 4>{190, 78, 51, 255});
+        void* pixels = nullptr;
+        const D3D12_RANGE no_read{};
+        require(SUCCEEDED(upload->Map(0, &no_read, &pixels)), "FI-only input map failed");
+        std::fill_n(static_cast<std::array<uint8_t, 4>*>(pixels), image_width * image_height, encoded);
+        upload->Unmap(0, nullptr);
+        require(SUCCEEDED(allocator->Reset()) && SUCCEEDED(commands->Reset(allocator.Get(), nullptr)), "FI-only list reset failed");
+        const D3D12_TEXTURE_COPY_LOCATION texture_input{.pResource = native_input.Get(),
+                                                        .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        const D3D12_TEXTURE_COPY_LOCATION staged_input{.pResource = upload.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = {.Footprint = {.Format = description.Format, .Width = image_width, .Height = image_height, .Depth = 1, .RowPitch = row_pitch}}};
+        commands->CopyTextureRegion(&texture_input, 0, 0, 0, &staged_input, nullptr);
+        const backend::WindowFrameDx12 input{.final_color = native_input.Get(), .color_state = D3D12_RESOURCE_STATE_COPY_DEST, .motion = resized_guides[0].Get(), .depth = resized_guides[1].Get(), .source_epoch = 1, .source_sequence = frame + 1, .color_version = frame + 1, .frame_time_ms = 1000.f / 30.f, .motion_scale_x = guide_width, .motion_scale_y = guide_height, .nr_edited = edited};
+        const backend::GeneratorFrameDx12 compute_frame{.commands = commands.Get(), .input = &input, .output = native_output.Get(), .output_state = D3D12_RESOURCE_STATE_COPY_SOURCE, .backend_sequence = frame + 1};
+        const auto result = NexusTemporalRecordGeneratorDx12(compute.get(), &compute_frame);
+        require(result == ((frame % 8) < 6 ? backend::WindowResult::WARMING : backend::WindowResult::READY),
+                "FI-only matched guide grid, continuous ID or edited-color reset failed");
+        if (result == backend::WindowResult::READY) {
+          const D3D12_TEXTURE_COPY_LOCATION output{.pResource = native_output.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+          const D3D12_TEXTURE_COPY_LOCATION output_row{.pResource = read.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = {.Footprint = {.Format = description.Format, .Width = image_width, .Height = 1, .Depth = 1, .RowPitch = row_pitch}}};
+          const D3D12_BOX row{0, 80, 0, image_width, 81, 1};
+          commands->CopyTextureRegion(&output_row, 0, 0, 0, &output, &row);
+        }
+        require(SUCCEEDED(commands->Close()), "FI-only list close failed");
+        ID3D12CommandList* compute_lists[]{commands.Get()};
+        queue->ExecuteCommandLists(1, compute_lists);
+        require(SUCCEEDED(queue->Signal(producer.Get(), ++producer_value))
+                    && SUCCEEDED(producer->SetEventOnCompletion(producer_value, completed))
+                    && WaitForSingleObject(completed, 30000) == WAIT_OBJECT_0,
+                "FI-only output not completed");
+        if (result == backend::WindowResult::READY) {
+          const D3D12_RANGE read_range{0, row_pitch};
+          const std::array<uint8_t, 4>* samples = nullptr;
+          require(SUCCEEDED(read->Map(0, &read_range, reinterpret_cast<void**>(const_cast<std::array<uint8_t, 4>**>(&samples)))),
+                  "FI-only native output not readable");
+          const auto sample = samples[image_width / 2];
+          read->Unmap(0, nullptr);
+          require((sample[2] > sample[0]) == edited && sample[0] > 50,
+                  "FI-only used the wrong closed base color domain");
+          ++ready;
+        }
+      }
+      require(ready == 4, "FI-only expected four generated results across two histories");
+      std::cout << "DX12_FI_COMPUTE grid=320x180 display=640x360 prepared=16 ready=4 color_domains=2 original_copy_states_restored=1\n";
+    }
+
+    if (errors != nullptr) {
+      uint64_t invalid = 0;
+      for (uint64_t index = 0; index < errors->GetNumStoredMessagesAllowedByRetrievalFilter(); ++index) {
+        size_t length = 0;
+        errors->GetMessage(index, nullptr, &length);
+        std::vector<uint8_t> storage(length);
+        auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+        errors->GetMessage(index, message, &length);
+        if (message->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) {
+          std::cerr << message->pDescription << '\n';
+          ++invalid;
+        }
+      }
+      require(invalid == 0, "D3D12 debug layer reported invalid resource or queue behavior");
+    }
+    for (uint32_t index = 0; index < 3; ++index) uploads[index]->Unmap(0, nullptr);
+    CloseHandle(completed);
+    UnregisterClassW(window_class.lpszClassName, instance);
+    std::cout << "PASS real SDK FG pixels, real-driver Presents and independent display events paired to each output resource/version; human visual acceptance remains separate\n";
+    return 0;
+  } catch (const std::exception& error) {
+    std::cerr << "FAIL " << error.what() << '\n';
+    swapchain.Reset();
+    if (window != nullptr) NexusTemporalDestroyWindowDx12(window);
+    if (hwnd != nullptr) DestroyWindow(hwnd);
+    return 1;
+  }
+}

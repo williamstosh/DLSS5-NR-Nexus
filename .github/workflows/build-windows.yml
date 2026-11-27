@@ -51,6 +51,10 @@ jobs:
         run: ./tools/setup-build-tools.ps1
       - name: Prepare pinned RenoDX host and dependencies
         run: ./tools/setup-host.ps1
+      - name: Prepare pinned temporal inputs for the release package
+        run: |
+          ./tools/setup-vulkan-headers.ps1
+          ./tools/setup-temporal.ps1
       - name: Build clean Publishing Release x64
         run: |
           if (Test-Path -LiteralPath build) { throw 'Publishing requires a fresh build directory.' }

@@ -144,7 +144,13 @@ int main() {
         "Vulkan can submit its effective Upscaled fallback for a Present request");
   vulkan_after.plan = stage::Build({.pass_count = 2, .hook_point = 2});
   check(capability::Query(vulkan_after).configuration.reason == capability::Reason::BACKEND_UNSUPPORTED,
-        "Vulkan cannot submit an effective Present group");
+        "a Vulkan device without the native Present consumer cannot submit that group");
+  vulkan_after.vulkan_present_route = true;
+  vulkan_after.geometry[static_cast<unsigned>(stage::Stage::PRESENT)] =
+      {.reference_width = 1920, .reference_height = 1080, .guide_width = 1920, .guide_height = 1080};
+  check(capability::Query(vulkan_after).CanSubmit()
+            && capability::Query(vulkan_after).working_sizes[0] == capability::Size{1920, 1080},
+        "Vulkan native Present requires its own live consumer and output geometry");
   for (const auto settings : {capability::EffectiveResolution{.follow_input = false, .scale = .67f},
                               capability::EffectiveResolution{.follow_input = true, .scale = 1.f}}) {
     vulkan.main_resolution = settings;

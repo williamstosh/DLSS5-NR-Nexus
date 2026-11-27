@@ -1,0 +1,17 @@
+Microsoft Visual C++ Runtime 2015-2022
+Copyright Microsoft Corporation. All rights reserved.
+
+Unmodified x64 Release runtime 14.44.35211.0:
+msvcp140.dll, msvcp140_1.dll, vcruntime140.dll, vcruntime140_1.dll.
+
+Source: the Visual Studio 2022 Microsoft.VC143.CRT redistribution directory.
+No debug, compiler, SDK or installer binaries are included.
+Redistribution is subject to the applicable Microsoft Visual Studio license
+and its Distributable Code list. This notice does not grant a separate license.
+https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution#visual-c-runtime-files
+https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files
+
+The accompanying LICENSE.txt preserves the official Visual C++ Runtime
+2015-2022 terms (unchanged paragraph text extracted from the Word document; layout
+and list formatting are omitted).
+https://visualstudio.microsoft.com/license-terms/vs2022-cruntime/

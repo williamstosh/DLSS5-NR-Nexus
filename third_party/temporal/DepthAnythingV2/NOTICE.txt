@@ -1,0 +1,20 @@
+Depth Anything V2 Small (Apache-2.0)
+Source: https://github.com/DepthAnything/Depth-Anything-V2
+Source commit: a561b849ebae10a6f5ef49e26c83cbbcd36c71bf
+Official Small weights SHA-256:
+715fade13be8f229f8a70cc02066f656f2423a59effd0579197bbf57860e1378
+
+NR Nexus converts the official Small weights to a fixed-shape ONNX graph
+using tools/export-temporal-depth.py. Input: RGB NCHW 1x3x294x518;
+ONNX opset 17; output: relative inverse depth. The graph conversion is an
+adaptation; no Base, Large or Giant weights are included.
+
+Original included DINOv2 source notice:
+Copyright (c) Meta Platforms, Inc. and affiliates.
+All rights reserved.
+This source code is licensed under the license found in the
+LICENSE file in the root directory of this source tree.
+
+The source README at the pinned commit states:
+Depth-Anything-V2-Small model is under the Apache-2.0 license.
+Depth-Anything-V2-Base/Large/Giant models are under the CC-BY-NC-4.0 license.

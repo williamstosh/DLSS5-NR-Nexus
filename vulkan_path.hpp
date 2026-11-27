@@ -30,146 +30,21 @@
 #ifndef RENODX_DLSS5_VULKAN_DECLS
 #define RENODX_DLSS5_VULKAN_DECLS
 
-// The subset of vulkan_core.h (Vulkan SDK 1.4.350) the NGX Vulkan header
-// and this file use, copied verbatim; the addon has no Vulkan SDK include
-// path, and nvsdk_ngx_defs_vk.h expects the types to be declared already.
-#ifndef VULKAN_CORE_H_
-#define VULKAN_CORE_H_ 1
-#define VKAPI_CALL __stdcall
-#define VKAPI_PTR VKAPI_CALL
-#define VK_DEFINE_HANDLE(object) typedef struct object##_T* object;
-#define VK_DEFINE_NON_DISPATCHABLE_HANDLE(object) typedef struct object##_T* object;
-#define VK_MAX_EXTENSION_NAME_SIZE 256U
-VK_DEFINE_HANDLE(VkInstance)
-VK_DEFINE_HANDLE(VkPhysicalDevice)
-VK_DEFINE_HANDLE(VkDevice)
-VK_DEFINE_HANDLE(VkCommandBuffer)
-VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkBuffer)
-VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkImage)
-VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkImageView)
-VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkEvent)
-typedef uint32_t VkFlags;
-typedef VkFlags VkImageAspectFlags;
-typedef VkFlags VkImageUsageFlags;
-typedef VkFlags VkBufferUsageFlags;
-typedef VkFlags VkAccessFlags;
-typedef VkFlags VkPipelineStageFlags;
-typedef VkFlags VkDependencyFlags;
-typedef int32_t VkResult;
-typedef int32_t VkStructureType;
-typedef int32_t VkImageLayout;
-typedef struct VkMemoryBarrier {
-  VkStructureType sType;
-  const void* pNext;
-  VkAccessFlags srcAccessMask;
-  VkAccessFlags dstAccessMask;
-} VkMemoryBarrier;
-typedef struct VkBufferMemoryBarrier {
-  VkStructureType sType;
-  const void* pNext;
-  VkAccessFlags srcAccessMask;
-  VkAccessFlags dstAccessMask;
-  uint32_t srcQueueFamilyIndex;
-  uint32_t dstQueueFamilyIndex;
-  VkBuffer buffer;
-  uint64_t offset;
-  uint64_t size;
-} VkBufferMemoryBarrier;
-typedef enum VkFormat {
-  VK_FORMAT_UNDEFINED = 0,
-  VK_FORMAT_R8G8B8A8_UNORM = 37,
-  VK_FORMAT_R16_SFLOAT = 76,
-  VK_FORMAT_R16G16_UNORM = 77,
-  VK_FORMAT_R16G16_SNORM = 78,
-  VK_FORMAT_R16G16_SFLOAT = 83,
-  VK_FORMAT_R16G16B16A16_SFLOAT = 97,
-  VK_FORMAT_R32_SFLOAT = 100,
-  VK_FORMAT_R32G32_SFLOAT = 103,
-  VK_FORMAT_R32G32B32A32_SFLOAT = 109,
-  VK_FORMAT_B10G11R11_UFLOAT_PACK32 = 122,
-  VK_FORMAT_D16_UNORM = 124,
-  VK_FORMAT_X8_D24_UNORM_PACK32 = 125,
-  VK_FORMAT_D32_SFLOAT = 126,
-  VK_FORMAT_D16_UNORM_S8_UINT = 128,
-  VK_FORMAT_D24_UNORM_S8_UINT = 129,
-  VK_FORMAT_D32_SFLOAT_S8_UINT = 130,
-  VK_FORMAT_MAX_ENUM = 0x7FFFFFFF
-} VkFormat;
-typedef enum VkImageAspectFlagBits {
-  VK_IMAGE_ASPECT_COLOR_BIT = 0x00000001,
-  VK_IMAGE_ASPECT_FLAG_BITS_MAX_ENUM = 0x7FFFFFFF
-} VkImageAspectFlagBits;
-typedef struct VkImageSubresourceRange {
-  VkImageAspectFlags aspectMask;
-  uint32_t baseMipLevel;
-  uint32_t levelCount;
-  uint32_t baseArrayLayer;
-  uint32_t layerCount;
-} VkImageSubresourceRange;
-typedef struct VkImageMemoryBarrier {
-  VkStructureType sType;
-  const void* pNext;
-  VkAccessFlags srcAccessMask;
-  VkAccessFlags dstAccessMask;
-  VkImageLayout oldLayout;
-  VkImageLayout newLayout;
-  uint32_t srcQueueFamilyIndex;
-  uint32_t dstQueueFamilyIndex;
-  VkImage image;
-  VkImageSubresourceRange subresourceRange;
-} VkImageMemoryBarrier;
-typedef struct VkImageMemoryBarrier2 {
-  VkStructureType sType;
-  const void* pNext;
-  uint64_t srcStageMask;
-  uint64_t srcAccessMask;
-  uint64_t dstStageMask;
-  uint64_t dstAccessMask;
-  VkImageLayout oldLayout;
-  VkImageLayout newLayout;
-  uint32_t srcQueueFamilyIndex;
-  uint32_t dstQueueFamilyIndex;
-  VkImage image;
-  VkImageSubresourceRange subresourceRange;
-} VkImageMemoryBarrier2;
-struct VkMemoryBarrier2;
-struct VkBufferMemoryBarrier2;
-typedef struct VkDependencyInfo {
-  VkStructureType sType;
-  const void* pNext;
-  VkDependencyFlags dependencyFlags;
-  uint32_t memoryBarrierCount;
-  const VkMemoryBarrier2* pMemoryBarriers;
-  uint32_t bufferMemoryBarrierCount;
-  const VkBufferMemoryBarrier2* pBufferMemoryBarriers;
-  uint32_t imageMemoryBarrierCount;
-  const VkImageMemoryBarrier2* pImageMemoryBarriers;
-} VkDependencyInfo;
-struct VkCommandBufferBeginInfo;
-typedef VkResult(VKAPI_PTR* PFN_vkBeginCommandBuffer)(
-    VkCommandBuffer, const VkCommandBufferBeginInfo*);
-typedef VkResult(VKAPI_PTR* PFN_vkResetCommandBuffer)(VkCommandBuffer, VkFlags);
-typedef void(VKAPI_PTR* PFN_vkCmdPipelineBarrier)(
-    VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
-    uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*,
-    uint32_t, const VkImageMemoryBarrier*);
-typedef void(VKAPI_PTR* PFN_vkCmdPipelineBarrier2)(VkCommandBuffer, const VkDependencyInfo*);
-typedef void(VKAPI_PTR* PFN_vkCmdWaitEvents)(
-    VkCommandBuffer, uint32_t, const VkEvent*, VkPipelineStageFlags, VkPipelineStageFlags,
-    uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*,
-    uint32_t, const VkImageMemoryBarrier*);
-typedef void(VKAPI_PTR* PFN_vkCmdWaitEvents2)(
-    VkCommandBuffer, uint32_t, const VkEvent*, const VkDependencyInfo*);
-typedef struct VkExtensionProperties {
-  char extensionName[VK_MAX_EXTENSION_NAME_SIZE];
-  uint32_t specVersion;
-} VkExtensionProperties;
-typedef void(VKAPI_PTR* PFN_vkVoidFunction)(void);
-typedef PFN_vkVoidFunction(VKAPI_PTR* PFN_vkGetInstanceProcAddr)(VkInstance instance,
-                                                                 const char* pName);
-typedef PFN_vkVoidFunction(VKAPI_PTR* PFN_vkGetDeviceProcAddr)(VkDevice device,
-                                                               const char* pName);
-#endif  // VULKAN_CORE_H_
+// Full locked Khronos definitions are shared with native WSI and interop.
+// Keep the driver entry points explicit; the addon does not link the loader.
+#ifndef VK_NO_PROTOTYPES
+#define VK_NO_PROTOTYPES
+#endif
+#ifndef VK_USE_PLATFORM_WIN32_KHR
+#define VK_USE_PLATFORM_WIN32_KHR
+#endif
+#include <vulkan/vulkan.h>
+#include <vulkan/vk_layer.h>
+#include "../../utils/directx.hpp"
+#include "temporal/vk_device.hpp"
+#include "temporal_vulkan_api.hpp"
+#include "temporal/vk_generator.hpp"
+#include "temporal/vk_present_extensions.hpp"
 
 #include <nvsdk_ngx_vk.h>
 
@@ -541,25 +416,219 @@ inline PFN_vkVoidFunction VKAPI_CALL HookedLayerGipa(VkInstance instance, const 
   }
   return real_layer_gipa(instance, name);
 }
+#include "temporal/vk_wsi.hpp"
+
+
+inline void* InstallNativeWsiEntry(const char* name, void* entry) {
+  if (entry == nullptr) return nullptr;
+  std::unique_lock lock(native_wsi_mutex);
+  const auto found = std::ranges::find_if(native_wsi_hooks, [&](const auto& current) {
+    return current->record.target == entry;
+  });
+  if (found != native_wsi_hooks.end()) {
+    // Core/KHR aliases with identical function bodies share one trampoline.
+    // The driver may also return a common implementation for both spellings.
+    return (*found)->original;
+  }
+  const size_t slot = static_cast<size_t>(std::ranges::count_if(native_wsi_hooks, [name](const auto& entry) {
+    return entry->name == name;
+  }));
+  void* callback = NativeWsiCallback(name, slot, std::make_index_sequence<MAX_NATIVE_WSI_IMPLEMENTATIONS>{});
+  if (callback == nullptr) return entry;
+  auto current = std::make_unique<NativeWsiHook>();
+  current->name = name;
+  current->slot = slot;
+  current->original = entry;
+  current->callback = callback;
+  const detour_guard::Hook request{name, &current->original, callback, &current->record};
+  size_t failed = 0;
+  if (detour_guard::AttachAll(std::span{&request, 1}, &failed) != 1) return entry;
+  entry = current->original;
+  native_wsi_hooks.push_back(std::move(current));
+  return entry;
+}
+
 inline int32_t VKAPI_CALL HookedLayerCreateDevice(
     VkPhysicalDevice physical, const void* info, const void* allocator, VkDevice* out) {
   VkInstance instance = nullptr;
   if (physical != nullptr) {
     std::lock_guard lock(context_mutex);
     if (const auto found = instances_by_dispatch.find(*reinterpret_cast<void**>(physical));
-        found != instances_by_dispatch.end()) {
-      instance = found->second;
+        found != instances_by_dispatch.end()) instance = found->second;
+  }
+  if (info == nullptr) return real_layer_create_device(physical, info, allocator, out);
+  const auto& original = *static_cast<const VkDeviceCreateInfo*>(info);
+  // ReShade advances this link while forwarding CreateDevice. Capture both
+  // next-layer functions before that mutation, not from a later loader query.
+  const auto* link = temporal::vulkan::NextDeviceLink(original);
+  const auto instance_proc = (link != nullptr ? link->pfnNextGetInstanceProcAddr : nullptr);
+  const auto device_proc = (link != nullptr ? link->pfnNextGetDeviceProcAddr : nullptr);
+  const bool reserve = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  bool timeline_available = false;
+  std::vector<std::string> required{"VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32"};
+  std::vector<VkExtensionProperties> available;
+  std::vector<VkQueueFamilyProperties> families;
+  if (instance_proc != nullptr && instance != VK_NULL_HANDLE) {
+    const auto enumerate = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+        instance_proc(instance, "vkEnumerateDeviceExtensionProperties"));
+    uint32_t count = 0;
+    if (enumerate != nullptr && enumerate(physical, nullptr, &count, nullptr) == VK_SUCCESS) {
+      available.resize(count);
+      if (enumerate(physical, nullptr, &count, available.data()) != VK_SUCCESS) available.clear();
+    }
+    // Feature 18's extension request is made while the device can still enable
+    // it. No-SR applications never have to reach a DLSS Evaluate to discover it.
+    PreloadNrRuntime(nullptr);
+    const auto& symbols = NgxLoaderView();
+    const auto query = (symbols.nr_ready
+        ? reinterpret_cast<decltype(&NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements)>(
+            GetProcAddress(symbols.nr_module, "NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements")) : nullptr);
+    if (query != nullptr) {
+      NVSDK_NGX_FeatureDiscoveryInfo feature{};
+      feature.SDKVersion = NVSDK_NGX_Version_API;
+      feature.FeatureID = kFeatureDlssNr;
+      feature.Identifier.IdentifierType = NVSDK_NGX_Application_Identifier_Type_Application_Id;
+      feature.Identifier.v.ApplicationId = kDirectApplicationId;
+      const auto directory = AddonDirectory();
+      feature.ApplicationDataPath = directory.c_str();
+      uint32_t extension_count = 0;
+      VkExtensionProperties* extensions = nullptr;
+      DirectCallScope direct;
+      if (NVSDK_NGX_SUCCEED(query(instance, physical, &feature, &extension_count, &extensions))
+          && (extension_count == 0 || extensions != nullptr)) {
+        for (uint32_t index = 0; index < extension_count; ++index) required.emplace_back(extensions[index].extensionName);
+      }
+    }
+    if (reserve && std::ranges::any_of(available, [](const auto& property) {
+          return std::strcmp(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, property.extensionName) == 0;
+        })) {
+      const auto features = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+          instance_proc(instance, "vkGetPhysicalDeviceFeatures2"));
+      if (features != nullptr) {
+        VkPhysicalDeviceTimelineSemaphoreFeatures timeline{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
+        VkPhysicalDeviceFeatures2 query_features{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &timeline};
+        features(physical, &query_features);
+        timeline_available = timeline.timelineSemaphore != VK_FALSE;
+      }
+    }
+    {
+      const auto queue_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+          instance_proc(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
+      uint32_t count = 0;
+      if (queue_properties != nullptr) {
+        queue_properties(physical, &count, nullptr);
+        families.resize(count);
+        queue_properties(physical, &count, families.data());
+      }
     }
   }
+  // ReShade must still wrap and select its original application queues. Add
+  // the SDK's private queues only at the real downstream CreateDevice call,
+  // after ReShade has prepared its own effective device parameters.
+  const auto next_create = (instance_proc != nullptr && instance != VK_NULL_HANDLE
+      ? reinterpret_cast<void*>(instance_proc(instance, "vkCreateDevice")) : nullptr);
+  if (next_create != nullptr && next_create != context_records[1].target) {
+    InstallNativeWsiEntry("vkCreateDevice", next_create);
+  }
+  PendingDeviceCreation pending{
+      .physical = physical, .required = required, .available = available, .families = families,
+      .reserve = reserve, .timeline_available = timeline_available};
+  const auto previous = std::exchange(pending_device_creation, &pending);
   const int32_t result = real_layer_create_device(physical, info, allocator, out);
-  if (result >= 0 && out != nullptr && *out != nullptr && instance != nullptr) {
-    NoteInstance(instance, physical, *out);
-    static std::atomic_bool logged{false};
-    if (!logged.exchange(true)) {
-      Log(reshade::log::level::info,
-          "Vulkan device creation supplied NR context independently of NGX Init");
+  pending_device_creation = previous;
+  if (result < 0 || out == nullptr || *out == VK_NULL_HANDLE || instance == VK_NULL_HANDLE) return result;
+  NoteInstance(instance, physical, *out);
+  InstallHostPresentHook(*out);
+  if (device_proc == nullptr) return result;
+  temporal::vulkan::DeviceCreation unadjusted(original);
+  if (pending.native == nullptr) {
+    unadjusted.ReservePresentationQueues(families, false);
+  }
+  const auto& creation = (pending.native != nullptr ? *pending.native : unadjusted);
+  auto owner = std::make_shared<NativeWsiDevice>();
+  owner->dispatch.instance = instance;
+  owner->dispatch.physical = physical;
+  owner->dispatch.device = *out;
+  owner->dispatch.instance_proc = instance_proc;
+  owner->dispatch.device_proc = device_proc;
+  owner->dispatch.queue_family = creation.game_family;
+  owner->dispatch.present_index = creation.present_index;
+  owner->dispatch.acquire_index = creation.acquire_index;
+  owner->dispatch.enabled_extensions = creation.extensions;
+  owner->dispatch.missing_nr_extensions = creation.unavailable;
+  const auto hook = [&](const char* name) {
+    return InstallNativeWsiEntry(name, reinterpret_cast<void*>(device_proc(*out, name)));
+  };
+  auto& dispatch = owner->dispatch;
+  dispatch.create_swapchain = reinterpret_cast<PFN_vkCreateSwapchainKHR>(hook("vkCreateSwapchainKHR"));
+  dispatch.destroy_swapchain = reinterpret_cast<PFN_vkDestroySwapchainKHR>(hook("vkDestroySwapchainKHR"));
+  dispatch.get_images = reinterpret_cast<PFN_vkGetSwapchainImagesKHR>(hook("vkGetSwapchainImagesKHR"));
+  dispatch.acquire = reinterpret_cast<PFN_vkAcquireNextImageKHR>(hook("vkAcquireNextImageKHR"));
+  dispatch.acquire2 = reinterpret_cast<PFN_vkAcquireNextImage2KHR>(hook("vkAcquireNextImage2KHR"));
+  dispatch.submit = reinterpret_cast<PFN_vkQueueSubmit>(hook("vkQueueSubmit"));
+  for (const char* name : {"vkQueueSubmit2", "vkQueueSubmit2KHR"}) {
+    owner->other.emplace(name, reinterpret_cast<PFN_vkVoidFunction>(hook(name)));
+  }
+  dispatch.present = reinterpret_cast<PFN_vkQueuePresentKHR>(hook("vkQueuePresentKHR"));
+  dispatch.set_hdr = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(hook("vkSetHdrMetadataEXT"));
+  dispatch.get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(hook("vkGetDeviceQueue"));
+  dispatch.get_queue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(hook("vkGetDeviceQueue2"));
+  dispatch.destroy_device = reinterpret_cast<PFN_vkDestroyDevice>(hook("vkDestroyDevice"));
+  if (creation.present_index != UINT32_MAX) {
+    for (const char* name : {
+      "vkCreateRenderPass",
+      "vkCreateRenderPass2",
+      "vkCreateRenderPass2KHR",
+      "vkDestroyRenderPass",
+      "vkCreateFramebuffer",
+      "vkDestroyFramebuffer",
+      "vkCreateImageView",
+      "vkDestroyImageView",
+      "vkCmdBeginRenderPass",
+      "vkCmdBeginRenderPass2",
+      "vkCmdBeginRenderPass2KHR",
+      "vkCmdPipelineBarrier",
+      "vkCmdPipelineBarrier2",
+      "vkCmdPipelineBarrier2KHR"}) {
+      owner->other.emplace(name, reinterpret_cast<PFN_vkVoidFunction>(hook(name)));
     }
   }
+  {
+    std::unique_lock lock(native_wsi_mutex);
+    native_wsi_devices[*out] = owner;
+  }
+  // ReShade may have obtained the game's queues during its own CreateDevice.
+  // Register those exact native objects as well as later GetDeviceQueue calls.
+  for (const auto& queue : creation.queues) {
+    for (uint32_t index = 0; index < queue.queueCount; ++index) {
+      VkQueue native_queue = VK_NULL_HANDLE;
+      if (queue.flags == 0 && dispatch.get_queue != nullptr) {
+        dispatch.get_queue(*out, queue.queueFamilyIndex, index, &native_queue);
+      } else if (dispatch.get_queue2 != nullptr) {
+        const VkDeviceQueueInfo2 queue_info{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2,
+            .flags = queue.flags, .queueFamilyIndex = queue.queueFamilyIndex, .queueIndex = index};
+        dispatch.get_queue2(*out, &queue_info, &native_queue);
+      }
+      if (native_queue != VK_NULL_HANDLE) {
+        std::unique_lock lock(native_wsi_mutex);
+        native_wsi_queues[native_queue] = owner;
+        if (queue.queueFamilyIndex == creation.game_family && index == 0) dispatch.game_queue = native_queue;
+        if (queue.queueFamilyIndex == creation.game_family && index == creation.present_index) dispatch.present_queue = native_queue;
+        if (queue.queueFamilyIndex == creation.game_family && index == creation.acquire_index) dispatch.acquire_queue = native_queue;
+      }
+    }
+  }
+  const temporal_backend::vulkan::Device created{.instance = instance, .physical = physical, .device = *out,
+      .instance_proc = instance_proc, .device_proc = NativeDeviceProc,
+      .game_queue = dispatch.game_queue, .present_queue = dispatch.present_queue, .acquire_queue = dispatch.acquire_queue,
+      .queue_family = dispatch.queue_family};
+  InvokeTemporalVulkanService([&](const auto& services) {
+    if (services.device_created != nullptr) services.device_created(services.context, &created);
+    return true;
+  });
+  Log(reshade::log::level::info, std::string("Vulkan next-layer device/WSI captured before the application received the device")
+      + (pending.native != nullptr ? "; downstream device preparation applied" : "; original device parameters retained"));
   return result;
 }
 inline const detour_guard::Hook kContextHooks[] = {
@@ -568,9 +637,9 @@ inline const detour_guard::Hook kContextHooks[] = {
     {"vkCreateDevice", reinterpret_cast<void**>(&real_layer_create_device),
      reinterpret_cast<void*>(&HookedLayerCreateDevice), &context_records[1]},
 };
-inline void InstallContextHooks() {
+inline void InstallContextHooks(HMODULE host = nullptr) {
   if (context_hooks_installed || !hooks_enabled.load(std::memory_order_relaxed)) return;
-  const HMODULE layer = reshade::internal::get_reshade_module_handle();
+  const HMODULE layer = (host != nullptr ? host : reshade::internal::get_reshade_module_handle());
   const auto gipa = layer != nullptr
       ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(
             GetProcAddress(layer, "vkGetInstanceProcAddr"))
@@ -590,7 +659,30 @@ inline void InstallContextHooks() {
         "Vulkan device context hooks unavailable; NGX Init observation remains the fallback");
     return;
   }
+  {
+    std::lock_guard lock(host_present_hook_mutex);
+    active_vulkan_host = layer;
+  }
   context_hooks_installed = true;
+}
+
+inline void UninstallContextHooks() {
+  {
+    std::lock_guard lock(host_present_hook_mutex);
+    if (host_present_hook_record.target != nullptr) {
+      NoteDetourRemoval(detour_guard::Detach(kHostPresentHook));
+    }
+    active_vulkan_host = nullptr;
+  }
+  if (context_hooks_installed) {
+    for (const detour_guard::Hook& hook : kContextHooks) {
+      NoteDetourRemoval(detour_guard::Detach(hook));
+    }
+    context_hooks_installed = false;
+  }
+  std::lock_guard lock(context_mutex);
+  instances_by_dispatch.clear();
+  device_contexts.clear();
 }
 
 inline std::pair<VkInstance, VkPhysicalDevice> ContextFor(VkDevice device) {
@@ -747,16 +839,18 @@ inline void CheckExtensions() {
       reinterpret_cast<decltype(&NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements)>(
           GetProcAddress(symbols.nr_module,
                          "NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements"));
-  const HMODULE loader = GetModuleHandleW(L"vulkan-1.dll");
-  const auto device_proc = loader == nullptr ? nullptr
-      : reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetProcAddress(loader, "vkGetDeviceProcAddr"));
+  const auto next = NativeWsiDeviceFor(device);
+  const HMODULE loader = (next == nullptr ? GetModuleHandleW(L"vulkan-1.dll") : nullptr);
+  const auto device_proc = (next != nullptr ? &NativeDeviceProc : loader == nullptr ? nullptr
+      : reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetProcAddress(loader, "vkGetDeviceProcAddr")));
   if (query == nullptr || device_proc == nullptr || device == nullptr) return;
   NVSDK_NGX_FeatureDiscoveryInfo info{};
   info.SDKVersion = NVSDK_NGX_Version_API;
   info.FeatureID = kFeatureDlssNr;
   info.Identifier.IdentifierType = NVSDK_NGX_Application_Identifier_Type_Application_Id;
   info.Identifier.v.ApplicationId = kDirectApplicationId;
-  info.ApplicationDataPath = AddonDirectory().c_str();
+  const auto data_path = AddonDirectory();
+  info.ApplicationDataPath = data_path.c_str();
   uint32_t count = 0;
   VkExtensionProperties* extensions = nullptr;
   NVSDK_NGX_Result result = NVSDK_NGX_Result_Fail;
@@ -858,6 +952,7 @@ struct NrRuntime {
   ReleaseFn release = nullptr;
   ShutdownDeviceFn shutdown = nullptr;
   VkDevice device = nullptr;  // the device the runtime is initialized on
+  bool present_owned = false;
   bool failed = false;
 };
 inline NrRuntime runtime;
@@ -1054,18 +1149,30 @@ inline void VKAPI_CALL HookedBarrier(
     uint32_t buffers, const VkBufferMemoryBarrier* buffer, uint32_t images,
     const VkImageMemoryBarrier* image) {
   CallbackScope callback_scope;
-  real_barrier(cmd, src, dst, flags, memories, memory, buffers, buffer, images, image);
-  if (callback_scope) ObserveImageBarriers(cmd, images, image);
+  const auto translated = TranslatePresentLayouts(images, image);
+  const auto* effective = (translated.empty() ? image : translated.data());
+  real_barrier(cmd, src, dst, flags, memories, memory, buffers, buffer, images, effective);
+  if (callback_scope) ObserveImageBarriers(cmd, images, effective);
 }
 inline void VKAPI_CALL HookedBarrier2(VkCommandBuffer cmd, const VkDependencyInfo* info) {
   CallbackScope callback_scope;
-  real_barrier2(cmd, info);
-  if (callback_scope) ObserveImageBarriers(cmd, info->imageMemoryBarrierCount, info->pImageMemoryBarriers);
+  const auto translated = TranslatePresentLayouts(info->imageMemoryBarrierCount, info->pImageMemoryBarriers);
+  auto effective = *info;
+  if (!translated.empty()) {
+    effective.pImageMemoryBarriers = translated.data();
+  }
+  real_barrier2(cmd, &effective);
+  if (callback_scope) ObserveImageBarriers(cmd, effective.imageMemoryBarrierCount, effective.pImageMemoryBarriers);
 }
 inline void VKAPI_CALL HookedBarrier2KHR(VkCommandBuffer cmd, const VkDependencyInfo* info) {
   CallbackScope callback_scope;
-  real_barrier2_khr(cmd, info);
-  if (callback_scope) ObserveImageBarriers(cmd, info->imageMemoryBarrierCount, info->pImageMemoryBarriers);
+  const auto translated = TranslatePresentLayouts(info->imageMemoryBarrierCount, info->pImageMemoryBarriers);
+  auto effective = *info;
+  if (!translated.empty()) {
+    effective.pImageMemoryBarriers = translated.data();
+  }
+  real_barrier2_khr(cmd, &effective);
+  if (callback_scope) ObserveImageBarriers(cmd, effective.imageMemoryBarrierCount, effective.pImageMemoryBarriers);
 }
 inline void VKAPI_CALL HookedWaitEvents(
     VkCommandBuffer cmd, uint32_t count, const VkEvent* events,
@@ -1619,6 +1726,7 @@ inline void ServiceReleasedFeatures() {
 }
 
 inline void ConfirmRecordingReset(VkCommandBuffer buffer) {
+  guide_submissions.Retire(buffer);
   {
     std::shared_lock lock(command_lists_mutex);
     if (const auto found = command_lists.find(buffer);
@@ -1775,6 +1883,7 @@ inline void ForgetCommandList(reshade::api::command_list* cmd_list) {
   RetireScaleSamples(cmd_list);
   ForgetRecordedUses(cmd_list);
   const uint64_t native = cmd_list->get_native();
+  guide_submissions.Retire(reinterpret_cast<VkCommandBuffer>(native));
   if (cmd_list->get_private_data<ComputeShadow>() != nullptr) {
     cmd_list->destroy_private_data<ComputeShadow>();
   }
@@ -1789,24 +1898,36 @@ inline void ForgetCommandList(reshade::api::command_list* cmd_list) {
 // `device`, else the decline for this evaluate (a runtime not loaded yet or a
 // context not observed yet retries on the next one; a failed Init is latched
 // and logged once).
-inline NrDeclineReason EnsureRuntime(VkDevice device) {
+inline NrDeclineReason EnsureRuntime(VkDevice device, bool present_owned) {
   if (runtime.device == device) return NrDeclineReason::kCount;
   if (runtime.failed || !LoadDirectApi()) return NrDeclineReason::kNrRuntimeUnavailable;
-  const auto [instance, physical] = ContextFor(device);
+  const auto next = (present_owned ? NativeWsiDeviceFor(device) : nullptr);
+  const auto [instance, physical] = (next != nullptr
+      ? std::pair{next->dispatch.instance, next->dispatch.physical} : ContextFor(device));
   if (instance == nullptr || physical == nullptr) return NrDeclineReason::kVkNrPending;
   const auto resolve = [](const char* name) { return GetProcAddress(direct_api.module, name); };
+  const auto init_with_dispatch = reinterpret_cast<InitExt2Fn>(resolve("NVSDK_NGX_VULKAN_Init_Ext2"));
   runtime.init = reinterpret_cast<DirectInitVkFn>(resolve("NVSDK_NGX_VULKAN_Init_Ext"));
   runtime.create = reinterpret_cast<Create1Fn>(resolve("NVSDK_NGX_VULKAN_CreateFeature1"));
   runtime.evaluate = reinterpret_cast<EvaluateFn>(resolve("NVSDK_NGX_VULKAN_EvaluateFeature"));
   runtime.release = reinterpret_cast<ReleaseFn>(resolve("NVSDK_NGX_VULKAN_ReleaseFeature"));
   runtime.shutdown = reinterpret_cast<ShutdownDeviceFn>(resolve("NVSDK_NGX_VULKAN_Shutdown1"));
   NVSDK_NGX_Result result = NVSDK_NGX_Result_FAIL_FeatureNotSupported;
-  if (runtime.init != nullptr && runtime.create != nullptr && runtime.evaluate != nullptr
-      && runtime.release != nullptr && runtime.shutdown != nullptr) {
+  if (runtime.create != nullptr && runtime.evaluate != nullptr && runtime.release != nullptr && runtime.shutdown != nullptr) {
     DirectCallScope direct;
     try {
-      result = runtime.init(kDirectApplicationId, AddonDirectory().c_str(), instance,
-                            physical, device, NVSDK_NGX_Version_API, nullptr);
+      const auto path = AddonDirectory();
+      if (next != nullptr) {
+        if (init_with_dispatch != nullptr) {
+          // A layer physical handle is not the application loader wrapper.
+          // Default lookup can fast-fail on it before the first evaluation.
+          result = init_with_dispatch(kDirectApplicationId, path.c_str(), instance, physical, device,
+              next->dispatch.instance_proc, NativeDeviceProc, NVSDK_NGX_Version_API, nullptr);
+        }
+      } else if (runtime.init != nullptr) {
+        result = runtime.init(kDirectApplicationId, path.c_str(), instance,
+            physical, device, NVSDK_NGX_Version_API, nullptr);
+      }
     } catch (...) {
       result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
     }
@@ -1823,9 +1944,10 @@ inline NrDeclineReason EnsureRuntime(VkDevice device) {
     return NrDeclineReason::kNrRuntimeUnavailable;
   }
   runtime.device = device;
-  Log(reshade::log::level::info,
-      "NR runtime initialized on the game's Vulkan device (Init_Ext with the"
-      " matching instance and physical device)");
+  runtime.present_owned = present_owned;
+  Log(reshade::log::level::info, next != nullptr
+      ? "NR runtime initialized on the game's Vulkan device with matching next-layer handles and dispatch"
+      : "NR runtime initialized on the game's Vulkan device with the observed NGX instance and physical device");
   return NrDeclineReason::kCount;
 }
 
@@ -1977,6 +2099,19 @@ inline void SetControlMaskParameters(NVSDK_NGX_Parameter* parameters,
   NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.MaskBlendMode", blend);
 }
 
+inline reshade::api::format PresentViewFormat(VkFormat native_format) {
+  using reshade::api::format;
+  switch (native_format) {
+    case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_R8G8B8A8_UNORM: return format::r8g8b8a8_unorm;
+    case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_B8G8R8A8_UNORM: return format::b8g8r8a8_unorm;
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return format::r10g10b10a2_unorm;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: return format::r16g16b16a16_float;
+    default: return format::unknown;
+  }
+}
+
 inline NVSDK_NGX_Resource_VK ImageResource(reshade::api::resource_view view,
                                            reshade::api::resource image, uint32_t width,
                                            uint32_t height, bool read_write,
@@ -2080,10 +2215,11 @@ inline capability::Input UpscaledExecutionInput(bool ray_reconstruction) {
 inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                                  const NVSDK_NGX_Handle* handle,
                                  const NVSDK_NGX_Parameter* parameters,
-                                 capability::Input input) {
+                                 capability::Input input,
+                                 reshade::api::command_list* immediate = nullptr) {
   using namespace reshade::api;
-  command_list* cmd = nullptr;
-  {
+  command_list* cmd = immediate;
+  if (cmd == nullptr) {
     std::shared_lock lock(command_lists_mutex);
     const auto found = command_lists.find(command_buffer);
     if (found != command_lists.end()) cmd = found->second.list;
@@ -2151,7 +2287,13 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   if (output == nullptr || !output->ReadWrite) return NrDeclineReason::kNgxOutputGeometry;
   const NVSDK_NGX_ImageViewInfo_VK& out = output->Resource.ImageViewInfo;
   const resource output_image = {reinterpret_cast<uint64_t>(out.Image)};
-  const resource_desc output_desc = api_device->get_resource_desc(output_image);
+  resource_desc output_desc = api_device->get_resource_desc(output_image);
+  if (input.vulkan_present_route) {
+    // The Present owner created this view from the actual swapchain format.
+    // ReShade reports a mutable resource family as typeless, even though this
+    // particular view has a concrete Vulkan representation.
+    output_desc.texture.format = PresentViewFormat(out.Format);
+  }
   if (out.SubresourceRange.baseMipLevel >= output_desc.texture.levels
       || out.SubresourceRange.baseArrayLayer >= output_desc.texture.depth_or_layers) {
     return NrDeclineReason::kNgxOutputGeometry;
@@ -2225,7 +2367,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                    ? 2u
                    : std::max(hdr_mode, 1u);
   }
-  if (const NrDeclineReason decline = EnsureRuntime(game_device.load(std::memory_order_relaxed));
+  if (const NrDeclineReason decline = EnsureRuntime(
+          game_device.load(std::memory_order_relaxed), input.vulkan_present_route);
       decline != NrDeclineReason::kCount) {
     return decline;
   }
@@ -3267,14 +3410,21 @@ inline void ShutdownNr(VkDevice device) {
     runtime.shutdown(runtime.device);
   }
   runtime.device = nullptr;
-  Log(reshade::log::level::info, "NR runtime shut down with the game's NGX Vulkan Shutdown");
+  Log(reshade::log::level::info, runtime.present_owned
+      ? "Vulkan Present's NR runtime shut down while its real device was alive"
+      : "NR runtime shut down with the game's NGX Vulkan Shutdown");
 }
 
 // Caller holds runtime_mutex.  The game's device is going away: every Vulkan
 // NR object dies with it (vkDestroyDevice requires its work complete).
 inline void OnDestroyGameDevice() {
   reshade::api::device* const device = game_api_device.load(std::memory_order_relaxed);
-  if (runtime.device != nullptr) {
+  if (runtime.device != nullptr && runtime.present_owned) {
+    // No-SR games never initialize or shut down NGX. This add-on owns the
+    // runtime initialized by Present, and the Vulkan device is still valid
+    // in ReShade's destroy-device callback.
+    ShutdownNr(runtime.device);
+  } else if (runtime.device != nullptr) {
     Log(reshade::log::level::warning,
         "the game destroyed its Vulkan device without an NGX Vulkan Shutdown; NR's"
         " runtime state is left to die with the device");
@@ -3334,11 +3484,24 @@ inline void OnDestroyGameDevice() {
   game_device.store(nullptr, std::memory_order_relaxed);
 }
 
+#include "temporal/vk_window.hpp"
+
 // Metadata exists before an evaluate selects the NR owner. Clean up every
 // Vulkan device, including auxiliary devices that never owned NR objects.
 inline void OnDestroyDeviceContext(reshade::api::device* device) {
-  RuntimeLock runtime_lock(runtime_mutex);
   const VkDevice destroyed = reinterpret_cast<VkDevice>(device->get_native());
+  if (const auto owner = NativeWsiDeviceFor(destroyed); owner != nullptr) {
+    InvokeTemporalVulkanService([&](const auto& services) {
+      if (services.device_destroyed != nullptr) {
+        services.device_destroyed(services.context, destroyed);
+      }
+      return true;
+    });
+    ReleaseNativeWsiDevice(destroyed, owner);
+  } else {
+    RetirePresentWindows(destroyed);
+  }
+  RuntimeLock runtime_lock(runtime_mutex);
   for (auto it = features.begin(); it != features.end();) {
     if (it->second.device == device) {
       if (configuration_facts.source == it->first) {
@@ -3374,7 +3537,7 @@ inline void OnDestroyDeviceContext(reshade::api::device* device) {
     std::lock_guard lock(layouts_mutex);
     layout_dynamic_sets.erase(device);
   }
-  std::vector<reshade::api::command_list*> destroyed_lists;
+  std::vector<std::pair<VkCommandBuffer, reshade::api::command_list*>> destroyed_lists;
   {
     std::unique_lock lock(command_lists_mutex);
     for (auto it = command_lists.begin(); it != command_lists.end();) {
@@ -3382,11 +3545,12 @@ inline void OnDestroyDeviceContext(reshade::api::device* device) {
         ++it;
         continue;
       }
-      destroyed_lists.push_back(it->second.list);
+      destroyed_lists.emplace_back(it->first, it->second.list);
       it = command_lists.erase(it);
     }
   }
-  for (auto* list : destroyed_lists) {
+  for (const auto& [native, list] : destroyed_lists) {
+    guide_submissions.Retire(native);
     RetireScaleSamples(list);
     ForgetRecordedUses(list);
   }
@@ -3505,7 +3669,8 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
     CountNrDecline(NrDeclineReason::kGameEvaluateFailed);
     return result;
   }
-  if (!enabled.load()) {
+  const bool nr_requested = enabled.load(std::memory_order_relaxed);
+  if (!nr_requested && independent_fg_enabled.load(std::memory_order_relaxed) == 0) {
     nr_off_seen_ns.store(SteadyNowNs(), std::memory_order_relaxed);
     CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
     return result;
@@ -3551,6 +3716,8 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
     return result;
   }
   bool ray_reconstruction = false;
+  uint32_t native_create_flags = 0;
+  FeatureState native_contract;
   {
     RuntimeLock lock(runtime_mutex);
     const auto feature = features.find(handle);
@@ -3560,6 +3727,17 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
       return result;
     }
     ray_reconstruction = feature->second.id == kFeatureDlssd;
+    native_create_flags = feature->second.create_flags;
+    native_contract.declared_output_width = feature->second.ngx.declared_output_width;
+    native_contract.declared_output_height = feature->second.ngx.declared_output_height;
+    native_contract.output_subrects_enabled = feature->second.ngx.output_subrects_enabled;
+  }
+  uint32_t captured = 0;
+  GuardHook([&] { captured = RecordNativePresentGuides(command_buffer, parameters, native_contract, native_create_flags); });
+  if (!nr_requested) {
+    nr_off_seen_ns.store(SteadyNowNs(), std::memory_order_relaxed);
+    CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
+    return result;
   }
   if (dlss_evaluates.fetch_add(1, std::memory_order_relaxed) == 0) {
     Log(reshade::log::level::info,
@@ -3567,11 +3745,32 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
   }
   GuardHook([&] {
     const auto input = UpscaledExecutionInput(ray_reconstruction);
-    if (input.plan.valid && input.plan.requested[0] == stage_plan::Stage::PRESENT
-        && present_fallback.fetch_add(1, std::memory_order_relaxed) == 0) {
-      Log(reshade::log::level::warning,
-          "NRHookPoint=Present is not served on Vulkan; NR runs at the Upscaled"
-          " hook point (vk[present_fallback=] counts these evaluates)");
+    if (input.plan.valid && input.plan.requested[0] == stage_plan::Stage::PRESENT) {
+      VkDevice evaluating_device = VK_NULL_HANDLE;
+      {
+        std::shared_lock lock(command_lists_mutex);
+        const auto commands = command_lists.find(command_buffer);
+        if (commands != command_lists.end() && commands->second.list != nullptr) {
+          evaluating_device = reinterpret_cast<VkDevice>(commands->second.list->get_device()->get_native());
+        }
+      }
+      bool present_owns_nr = false;
+      const auto guide_policy = present_guides.load(std::memory_order_relaxed);
+      if (evaluating_device != VK_NULL_HANDLE && (guide_policy == kPresentGuidesOptional || guide_policy == kPresentGuidesNever
+          || (guide_policy == kPresentGuidesRequired && captured == 3))) {
+        std::shared_lock lock(present_windows.mutex);
+        present_owns_nr = std::ranges::any_of(present_windows.windows, [&](const auto& entry) {
+          const auto& [identity, window] = entry;
+          return window->device.device == evaluating_device && window->nr_capable;
+        });
+      }
+      // The present route owns the one write. We must not feed its estimator
+      // a scene already edited by this older Vulkan Upscaled fallback.
+      if (present_owns_nr) return;
+      if (present_fallback.fetch_add(1, std::memory_order_relaxed) == 0) {
+        Log(reshade::log::level::warning,
+            "No compatible Vulkan Present route for this device; NR uses the existing Upscaled hook point");
+      }
     }
     const NrDeclineReason decline = ProcessNr(command_buffer, handle, parameters, input);
     if (decline == NrDeclineReason::kStagePlanUnavailable) {
@@ -3723,17 +3922,7 @@ inline void HookModules(const Candidates& candidates) {
 
 // UnhookInstalledDetours' Vulkan half.  Fully re-armable.
 inline void Unhook() {
-  if (context_hooks_installed) {
-    for (const detour_guard::Hook& hook : kContextHooks) {
-      NoteDetourRemoval(detour_guard::Detach(hook));
-    }
-    context_hooks_installed = false;
-  }
-  {
-    std::lock_guard lock(context_mutex);
-    instances_by_dispatch.clear();
-    device_contexts.clear();
-  }
+  UninstallContextHooks();
   {
     std::lock_guard install(barrier_install_mutex);
     layout_observation_complete.store(false, std::memory_order_release);
@@ -3773,6 +3962,14 @@ inline void Unhook() {
 }
 
 inline void OnInitDevice(reshade::api::device* device) {
+  temporal_backend::client::Load();
+  SetTemporalVulkanServices(&PRESENT_SERVICES);
+  if (!present_queue_events.exchange(true)) {
+    reshade::register_event<reshade::addon_event::present>(OnPresentBeforeEffects);
+    host_present_source.store(AroundHostPresent, std::memory_order_release);
+    reshade::register_event<reshade::addon_event::init_command_queue>(OnInitPresentQueue);
+    reshade::register_event<reshade::addon_event::destroy_command_queue>(OnDestroyPresentQueue);
+  }
   // Prime outside the NGX evaluate detour: LoadLibrary can run the runtime's
   // DllMain, whose NGX callback would re-enter the prime and deadlock.
   PreloadNrRuntime(nullptr);
@@ -3806,6 +4003,12 @@ inline void OnInitDevice(reshade::api::device* device) {
 }
 
 inline void UnregisterDeviceEvents() {
+  if (present_queue_events.exchange(false)) {
+    host_present_source.store(nullptr, std::memory_order_release);
+    reshade::unregister_event<reshade::addon_event::present>(OnPresentBeforeEffects);
+    reshade::unregister_event<reshade::addon_event::init_command_queue>(OnInitPresentQueue);
+    reshade::unregister_event<reshade::addon_event::destroy_command_queue>(OnDestroyPresentQueue);
+  }
   if (command_lists_registered.exchange(false)) {
     reshade::unregister_event<reshade::addon_event::reset_command_list>(OnResetCommandList);
   }

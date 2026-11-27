@@ -1,0 +1,129 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: MIT
+ */
+#include <cmath>
+#include <iostream>
+#include <limits>
+#include <string_view>
+
+#include <funnel.hpp>
+#include <temporal_guides.hpp>
+#include <temporal_media.hpp>
+
+int main() {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  std::cout << "Temporal guides fixture mode: DEV\n";
+#else
+  std::cout << "Temporal guides fixture mode: ordinary\n";
+#endif
+  namespace temporal = renodx::addons::dlss5::temporal_guides;
+  namespace frame_policy = renodx::addons::dlss5::internal::present_frame_policy;
+  unsigned checks = 0, failures = 0;
+  const auto check = [&](bool result, std::string_view message) {
+    ++checks;
+    if (!result) {
+      ++failures;
+      std::cerr << "FAIL temporal guides: " << message << '\n';
+    }
+  };
+  temporal::Frame first{
+      .output = {.swapchain = 7, .device = 5, .generation = 1},
+      .source = {.kind = frame_policy::SourceKind::APPLICATION, .source = 7, .generation = 1, .sequence = 1},
+      .time = {.ticks = 0, .numerator = 1, .denominator = 1000},
+      .region = {.width = 1920, .height = 1080}};
+  temporal::Sequence sequence;
+  check(sequence.Observe(first) == temporal::Observation::NEW_FRAME && !sequence.pair.continuous, "zero timestamp is valid, first frame has no history");
+  auto repeated = first;
+  repeated.source.pass_begin = 2;
+  check(sequence.Observe(repeated) == temporal::Observation::REPEATED && sequence.accepted == 1, "another stage is the same source frame");
+  auto second = first;
+  second.source.sequence = 2;
+  second.time.ticks = 40;
+  check(sequence.Observe(second) == temporal::Observation::NEW_FRAME && sequence.pair.continuous, "new application frame advances even when its pixels are identical");
+  auto generated = second;
+  generated.content = temporal::Content::GENERATED;
+  generated.source.sequence = 3;
+  check(sequence.Observe(generated) == temporal::Observation::GENERATED && sequence.accepted == 2, "generated frame never advances source history");
+  check(sequence.Observe(first) == temporal::Observation::STALE && sequence.accepted == 2, "late source cannot rewind history");
+  auto slot = temporal::Interpolate(sequence.pair, .5f, .04L, .04L, .045L);
+  check(slot && std::abs(slot->display_seconds - .06L) < 1e-8L, "content time maps into bounded delayed output clock");
+  check(!temporal::Interpolate(sequence.pair, .5f, 0.L, .04L, .04L), "missed intermediate is not replayed late");
+  check(!temporal::Interpolate(sequence.pair, .5f, .04L, .04L, .07L), "late computation does not displace timely base frame");
+  temporal::Signals native, estimated;
+  estimated.motion = {.origin = temporal::Origin::ESTIMATED, .frame = second, .region = second.region, .ready = true};
+  native.depth = {.origin = temporal::Origin::NATIVE, .frame = second, .region = second.region, .ready = true};
+  auto selected = temporal::Select(second, native, estimated, temporal::Policy::ALLOW_ESTIMATED);
+  check(selected.motion == temporal::Origin::ESTIMATED && selected.depth == temporal::Origin::NATIVE && selected.usable, "estimate only missing motion, preserve true depth");
+  check(!temporal::Select(second, native, estimated, temporal::Policy::REQUIRE_NATIVE).usable, "estimated input does not relax Required");
+  selected = temporal::Select(second, native, estimated, temporal::Policy::NEUTRAL_ONLY);
+  check(selected.motion == temporal::Origin::NEUTRAL && selected.depth == temporal::Origin::NEUTRAL, "Never preserves neutral NR intent");
+  auto demand = temporal::Missing(second, native, {.nr_policy = temporal::Policy::NEUTRAL_ONLY, .nr = true, .fg = true});
+  check(demand.motion == temporal::Origin::ESTIMATED && demand.depth == temporal::Origin::UNKNOWN, "FG independently requests missing motion under NR Never");
+  demand = temporal::Missing(second, native, {.nr = true, .fg = false});
+  check(demand.motion == temporal::Origin::ESTIMATED && demand.usable, "turning FG off retains NR estimator demand");
+  check(!temporal::Missing(second, native, {}).usable, "no consumers means no estimator work");
+  estimated.motion.frame = first;
+  check(temporal::Select(second, native, estimated, temporal::Policy::ALLOW_ESTIMATED).motion == temporal::Origin::NEUTRAL, "an old-frame field cannot be relabelled current");
+  const auto scaled = temporal::ScaleMotion({.x = -4.f, .y = 3.f}, 960, 540, 1920, 2160);
+  check(scaled.x == -8.f && scaled.y == 12.f, "motion grid displacement scales once independently on each axis");
+  const auto near = temporal::DeviceDepth(1.f, {}), far = temporal::DeviceDepth(0.f, {});
+  check(near && far && *near == 1.f && *far == 0.f, "synthetic inverted Z preserves near/far order");
+  check(!temporal::DeviceDepth(.5f, {.near_plane = 0.f}), "invalid projection has no made-up depth");
+  check(!temporal::DeviceDepth(std::numeric_limits<float>::quiet_NaN(), {}), "invalid estimated depth is unavailable");
+  auto cut = second;
+  cut.source.sequence = 3;
+  cut.time.ticks = 80;
+  cut.discontinuity = true;
+  check(sequence.Observe(cut) == temporal::Observation::NEW_FRAME && !sequence.pair.continuous, "cut shows current base without cross-shot interpolation");
+  auto fourth = cut;
+  fourth.source.sequence = 4;
+  fourth.time.ticks = 120;
+  fourth.discontinuity = false;
+  check(sequence.Observe(fourth) == temporal::Observation::NEW_FRAME && sequence.pair.continuous, "next valid same-shot pair resumes normally");
+  auto media = fourth;
+  media.source.generation++;
+  media.source.sequence = 1;
+  media.time = {.ticks = -40, .numerator = 1, .denominator = 1000, .kind = temporal::ClockKind::MEDIA_PTS, .clock = 19};
+  media.content = temporal::Content::MEDIA;
+  check(sequence.Observe(media) == temporal::Observation::NEW_FRAME && !sequence.pair.continuous, "seek and source PTS restart independently of backend/display IDs");
+  auto resize = media;
+  resize.source.sequence++;
+  resize.time.ticks = 0;
+  resize.region = {.x = 32, .y = 16, .width = 1280, .height = 720};
+  check(sequence.Observe(resize) == temporal::Observation::NEW_FRAME && !sequence.pair.continuous, "viewport change invalidates incompatible histories");
+  namespace media_contract = renodx::addons::dlss5::temporal_media;
+  media_contract::PresentationTiming timing;
+  media_contract::Resolution playback{
+      .frame = media, .metadata = {.public_pts = true}, .associated = true};
+  const auto first_due = timing.Map(playback, 100'000, 1'000);
+  check(first_due.base_due_qpc == 100'000 && first_due.clock == 0,
+        "without a clock only observed relative timing is used");
+  playback.frame.time.ticks += 80;
+  const auto next_due = timing.Map(playback, 100'096, 1'000);
+  check(next_due.base_due_qpc == 100'080 && next_due.clock == 0,
+        "a late observation does not drag the relative media target");
+  playback.clock = media_contract::ClockSample{.clock = 9, .media_100ns = 0, .rate = 2.f, .rate_known = true, .qpc_ticks = 90'000, .qpc_frequency = 1'000, .running = true};
+  const auto clock_due = timing.Map(playback, 100'096, 1'000);
+  check(clock_due.base_due_qpc == 90'020 && clock_due.clock == 9,
+        "an actual associated clock and rate determine PTS display time");
+  playback.metadata.public_pts = false;
+  check(timing.Map(playback, 100'000, 1'000).base_due_qpc == 0,
+        "no PTS does not invent a display deadline");
+  namespace nexus = renodx::addons::dlss5;
+  nexus::FunnelInputs window;
+  window.hooks_enabled = window.nr_enabled = window.runtime_available = true;
+  window.present_hook = true;
+  window.api = nexus::SessionApi::kVulkan;
+  window.nr_feature_ready = true;
+  window.seen = window.eligible = window.injected = window.submitted_ok = 2;
+  const auto presenting = nexus::ComputeNrVerdict(window);
+  check(presenting.state == nexus::NrState::kEngaged && std::string_view(presenting.path) == "present",
+        "Vulkan window-owned NR reports the actual Present route without a game SR hook");
+  window.present_hook = false;
+  const auto inline_path = nexus::ComputeNrVerdict(window);
+  check(inline_path.state == nexus::NrState::kNotEngaged && std::string_view(inline_path.path) == "inline",
+        "ordinary Vulkan inline NR still needs a game producer");
+  std::cout << "Temporal guides contracts: " << checks << " checks, " << failures << " failures\n";
+  return failures == 0 ? 0 : 1;
+}

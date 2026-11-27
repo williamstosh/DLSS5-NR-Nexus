@@ -1,0 +1,205 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <d3d11_4.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <cstdint>
+
+namespace renodx::addons::dlss5::temporal_backend {
+
+inline constexpr uint32_t WINDOW_ABI_VERSION = 3;
+enum class WindowResult : uint32_t { READY,
+                                     WARMING,
+                                     DISABLED,
+                                     REPEATED,
+                                     INVALID_INPUT,
+                                     FAILED,
+                                     MEDIA_BASE_ONLY };
+
+struct WindowObservationDx12 {
+  ID3D12GraphicsCommandList* commands = nullptr;
+  ID3D12Resource* color = nullptr;
+  D3D12_RESOURCE_STATES color_state = D3D12_RESOURCE_STATE_COMMON;
+  uint64_t backend_sequence = 0;
+  uint64_t source_epoch = 0, source_sequence = 0, color_version = 0;
+  bool generated = false;
+};
+using WindowObserverDx12 = void (*)(const WindowObservationDx12*, void*) noexcept;
+
+struct CreateWindowDx12 {
+  uint32_t abi_version = WINDOW_ABI_VERSION;
+  ID3D12CommandQueue* queue = nullptr;
+  IDXGIFactory* factory = nullptr;
+  HWND window = nullptr;
+  const DXGI_SWAP_CHAIN_DESC1* description = nullptr;
+  const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen = nullptr;
+  const wchar_t* library_path = nullptr;
+  DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  WindowObserverDx12 observer = nullptr;
+  void* observer_context = nullptr;
+};
+
+struct WindowMediaTimingDx12 {
+  bool identified = false;
+  // Absolute QueryPerformanceCounter ticks in this process's clock domain.
+  // A zero target is unknown; a zero clock is an observed relative anchor,
+  // not an audio clock. Actual source PTS remains in source_time_ns.
+  int64_t base_due_qpc = 0;
+  uintptr_t clock = 0;
+  // Only when trusted for this midpoint. Known null is deliberately empty;
+  // unknown cannot substitute the following base's timed subtitle layer.
+  bool interpolation_ui_known = false;
+  ID3D12Resource* interpolation_ui = nullptr;
+};
+
+struct WindowFrameDx12 {
+  ID3D12Resource* final_color = nullptr;
+  D3D12_RESOURCE_STATES color_state = D3D12_RESOURCE_STATE_PRESENT;
+  ID3D12Resource* motion = nullptr;
+  ID3D12Resource* depth = nullptr;
+  ID3D12Fence* producer_fence = nullptr;
+  uint64_t producer_value = 0;
+  uint64_t source_epoch = 0, source_sequence = 0, color_version = 0;
+  int64_t source_time_ns = 0;
+  float frame_time_ms = 0.f;
+  float motion_scale_x = 0.f, motion_scale_y = 0.f;
+  float near_plane = 0.1f, far_plane = 1000.f;
+  float vertical_fov = 1.0471975512f, world_units_to_meters = 1.f;
+  float jitter_x = 0.f, jitter_y = 0.f;
+  float minimum_luminance = 0.f, maximum_luminance = 1000.f;
+  DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  bool inverted_depth = true;
+  bool enabled = true;
+  bool discontinuity = false;
+  bool nr_edited = false;
+  // When supplied, this is a real independent UI layer. It selects SDK UI
+  // composition. In this case final_color is the scene WITHOUT this UI.
+  // With no ui, final_color is the complete already-composited base image.
+  ID3D12Resource* ui = nullptr;
+  bool premultiplied_ui = true;
+  WindowMediaTimingDx12 media;
+};
+
+struct WindowReceiptDx12 {
+  WindowResult result = WindowResult::FAILED;
+  uint64_t backend_sequence = 0;
+  uint64_t source_epoch = 0, source_sequence = 0, color_version = 0;
+  ID3D12Fence* first_read_fence = nullptr;
+  uint64_t first_read_value = 0;
+  bool first_color_read_submitted = false;
+  bool generation_scheduled = false;
+  bool reset_to_scratch = false;
+};
+
+struct WindowStatusDx12 {
+  uint64_t backend_sequence = 0;
+  uint64_t prepared_sources = 0, reset_dispatches = 0;
+  uint64_t generated_dispatches = 0, base_callbacks = 0, generated_callbacks = 0;
+  uint64_t accepted_app_presents = 0;
+  uint64_t last_source_epoch = 0, last_source_sequence = 0;
+  uint64_t gpu_memory_bytes = 0;
+  uint32_t sdk_return_code = 0;
+  bool enabled = false;
+  bool display_statistics_valid = false;
+  DXGI_FRAME_STATISTICS display_statistics{};
+  HRESULT last_present_result = S_OK;
+  uint64_t media_generation_misses = 0;
+  uint64_t media_generated_presents = 0;
+};
+
+struct CreateGeneratorDx12 {
+  uint32_t abi_version = WINDOW_ABI_VERSION;
+  ID3D12Device* device = nullptr;
+  uint32_t width = 0, height = 0;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  bool inverted_depth = true;
+  const wchar_t* library_path = nullptr;
+};
+
+struct GeneratorFrameDx12 {
+  ID3D12GraphicsCommandList* commands = nullptr;
+  const WindowFrameDx12* input = nullptr;
+  ID3D12Resource* output = nullptr;
+  D3D12_RESOURCE_STATES output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  uint64_t backend_sequence = 0;
+  bool reset = false;
+};
+
+using CreateGeneratorDx12Fn = WindowResult (*)(const CreateGeneratorDx12*, void**) noexcept;
+using RecordGeneratorDx12Fn = WindowResult (*)(void*, const GeneratorFrameDx12*) noexcept;
+// The bridge/presentation owner must finish its final GPU read before destroy.
+using DestroyGeneratorDx12Fn = void (*)(void*) noexcept;
+
+struct Dx11SourceFrame {
+  IDXGISwapChain4* application = nullptr;
+  ID3D11Texture2D* application_color = nullptr;
+  ID3D12Resource* shared_color = nullptr;
+  D3D12_RESOURCE_STATES shared_state = D3D12_RESOURCE_STATE_COMMON;
+  ID3D12Fence* producer_fence = nullptr;
+  uint64_t producer_value = 0;
+  uint64_t buffer_generation = 0, application_attempt = 0;
+  DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  const DXGI_PRESENT_PARAMETERS* presentation_parameters = nullptr;
+
+  // Closed application input before host effects, distinct from shared_color.
+  // If provided, queue reads on the existing Bridge queue during Prepare;
+  // the frontend signals completion only after those reads were enqueued.
+  ID3D12Resource* pre_effects_color = nullptr;
+  D3D12_RESOURCE_STATES pre_effects_state = D3D12_RESOURCE_STATE_COMMON;
+  ID3D12Fence* pre_effects_fence = nullptr;
+  uint64_t pre_effects_value = 0;
+  DXGI_COLOR_SPACE_TYPE pre_effects_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+};
+using PrepareDx11Frame = bool (*)(const Dx11SourceFrame*, WindowFrameDx12*, void*) noexcept;
+using SubmittedDx11Frame = void (*)(const Dx11SourceFrame*, const WindowReceiptDx12*, HRESULT, void*) noexcept;
+
+struct Dx11Callbacks {
+  PrepareDx11Frame prepare = nullptr;
+  SubmittedDx11Frame submitted = nullptr;
+  void* context = nullptr;
+};
+
+struct CreateFrontendDx11 {
+  uint32_t abi_version = WINDOW_ABI_VERSION;
+  ID3D11Device* application_device = nullptr;
+  ID3D11DeviceContext* application_context = nullptr;
+  ID3D12Device* bridge_device = nullptr;
+  CreateWindowDx12 window;
+  Dx11Callbacks callbacks;
+};
+
+using CreateFrontendDx11Fn = WindowResult (*)(const CreateFrontendDx11*, void**, IDXGISwapChain4**) noexcept;
+// The owner is borrowed from the returned COM frontend; hold that COM object
+// while calling Configure/Clear. Clear detaches new calls. An admitted call
+// retains its code module and needs a context that survives that callback.
+using ConfigureFrontendDx11Fn = void (*)(void*, const Dx11Callbacks*) noexcept;
+using ClearFrontendDx11Fn = void (*)(void*) noexcept;
+// nullptr detaches all; a token detaches only registrations with that context.
+using ClearAllFrontendsDx11Fn = void (*)(const void*) noexcept;
+using ActiveFrontendsDx11Fn = uint32_t (*)() noexcept;
+// Compare the exact native frontend COM identity without taking a reference.
+using OwnsFrontendDx11Fn = bool (*)(const IDXGISwapChain4*) noexcept;
+// Called before host effects on an owned, live frontend for this application
+// attempt. TEST and nonblocking retries do not fire the host present event.
+using CapturePreEffectsFrontendDx11Fn = bool (*)(IDXGISwapChain4*) noexcept;
+
+using CreateWindowDx12Fn = WindowResult (*)(const CreateWindowDx12*, void**, IDXGISwapChain4**) noexcept;
+using PrepareWindowDx12Fn = WindowResult (*)(void*, const WindowFrameDx12*, WindowReceiptDx12*) noexcept;
+// Submits at most one new application base. Any physical interpolation is
+// performed by this same window owner before the base and updates the receipt.
+// The caller still observes the returned base result exactly once.
+using PresentWindowDx12Fn = HRESULT (*)(void*, UINT, UINT, WindowReceiptDx12*) noexcept;
+using DisableWindowDx12Fn = void (*)(void*) noexcept;
+using ObserveWindowPresentDx12Fn = void (*)(void*, HRESULT) noexcept;
+using BeginWindowResizeDx12Fn = void (*)(void*) noexcept;
+using EndWindowResizeDx12Fn = WindowResult (*)(void*, DXGI_COLOR_SPACE_TYPE) noexcept;
+using QueryWindowDx12Fn = void (*)(void*, WindowStatusDx12*) noexcept;
+// First release the returned DXGI primary reference; the SDK context's extra
+// reference keeps it alive. Destroy then drains that context and releases its
+// last reference before unloading its implementation DLL. A COM frontend owns
+// both and performs this order in its destructor, not an early host event.
+using DestroyWindowDx12Fn = void (*)(void*) noexcept;
+
+}  // namespace renodx::addons::dlss5::temporal_backend

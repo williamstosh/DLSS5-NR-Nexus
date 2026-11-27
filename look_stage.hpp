@@ -36,6 +36,7 @@ constexpr uint32_t kFlagTransport = 1u << 4;
 constexpr uint32_t kFlagRefLinear = 1u << 5;
 constexpr uint32_t kFlagHistoryValid = 1u << 6;
 constexpr uint32_t kFlagRangeConfidence = 1u << 7;
+constexpr uint32_t kFlagEstimatedConfidence = 1u << 8;
 
 // Root parameters.
 enum : uint32_t {
@@ -45,7 +46,8 @@ enum : uint32_t {
   kRootHistoryIn = 3,   // u10: root UAV
   kRootHistoryOut = 4,  // u9: root UAV
   kRootMotion = 5,      // t4: one motion-vector view
-  kRootParameterCount = 6,
+  kRootGuideConfidence = 6,  // t6: matching confidence for this estimated source
+  kRootParameterCount = 7,
   kRootAnchorDepth = kRootParameterCount,  // t5: source depth
   kRootAnchor,                            // u11: raw anchor buffer
   kRootAnchorConstants,                   // b1: guide raster and jitter
@@ -209,6 +211,7 @@ struct Frame {
   float frame_seconds = 1.f / 60.f;
   bool history_valid = false;
   bool motion = false;
+  bool estimated_confidence = false;
   float motion_scale[2] = {0.f, 0.f};  // MV texel -> NR pixels
   uint32_t motion_base[2] = {0, 0};
   uint32_t motion_grid[2] = {1, 1};
@@ -235,7 +238,8 @@ inline Constants MakeConstants(const Settings& s, const Frame& f) {
       | (f.transport ? kFlagTransport : 0u)
       | (f.reference_linear ? kFlagRefLinear : 0u)
       | (temporal && f.history_valid ? kFlagHistoryValid : 0u)
-      | (temporal && s.stabilize_alpha > 0.f ? kFlagRangeConfidence : 0u);
+      | (temporal && s.stabilize_alpha > 0.f ? kFlagRangeConfidence : 0u)
+      | (f.estimated_confidence ? kFlagEstimatedConfidence : 0u);
   c.strength = s.strength;
   c.brighten = s.brighten;
   c.darken = s.darken;
@@ -284,7 +288,7 @@ inline HRESULT SerializeRootSignature(
     ID3DBlob** blob,
     ID3DBlob** errors,
     bool capture_anchor = false) {
-  D3D12_DESCRIPTOR_RANGE ranges[4]{};
+  D3D12_DESCRIPTOR_RANGE ranges[5]{};
   ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
   ranges[0].NumDescriptors = 4;
   ranges[0].BaseShaderRegister = 0;
@@ -311,10 +315,13 @@ inline HRESULT SerializeRootSignature(
   parameters[kRootMotion].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
   parameters[kRootMotion].DescriptorTable.NumDescriptorRanges = 1;
   parameters[kRootMotion].DescriptorTable.pDescriptorRanges = &ranges[2];
+  ranges[3] = {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 1, .BaseShaderRegister = 6};
+  parameters[kRootGuideConfidence].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  parameters[kRootGuideConfidence].DescriptorTable = {1, &ranges[3]};
   if (capture_anchor) {
-    ranges[3] = {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 1, .BaseShaderRegister = 5};
+    ranges[4] = {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 1, .BaseShaderRegister = 5};
     parameters[kRootAnchorDepth].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    parameters[kRootAnchorDepth].DescriptorTable = {1, &ranges[3]};
+    parameters[kRootAnchorDepth].DescriptorTable = {1, &ranges[4]};
     parameters[kRootAnchor].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
     parameters[kRootAnchor].Descriptor.ShaderRegister = 11;
     parameters[kRootAnchorConstants].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -361,6 +368,7 @@ struct Bindings {
   D3D12_GPU_DESCRIPTOR_HANDLE motion{};
   D3D12_GPU_VIRTUAL_ADDRESS history_in = 0;
   D3D12_GPU_VIRTUAL_ADDRESS history_out = 0;
+  D3D12_GPU_DESCRIPTOR_HANDLE estimated_confidence{};
 };
 
 inline void Bind(
@@ -379,6 +387,8 @@ inline void Bind(
   list->SetComputeRootUnorderedAccessView(kRootHistoryIn, bindings.history_in);
   list->SetComputeRootUnorderedAccessView(kRootHistoryOut, bindings.history_out);
   list->SetComputeRootDescriptorTable(kRootMotion, bindings.motion);
+  list->SetComputeRootDescriptorTable(kRootGuideConfidence,
+      bindings.estimated_confidence.ptr != 0 ? bindings.estimated_confidence : bindings.codec_set);
   if (capture != nullptr) {
     list->SetComputeRootDescriptorTable(kRootAnchorDepth, capture->depth);
     list->SetComputeRootUnorderedAccessView(kRootAnchor, capture->anchor);

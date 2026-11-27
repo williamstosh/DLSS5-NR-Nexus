@@ -1,2 +1,5 @@
 # Unified diffs encode empty context lines with a required leading space.
 host/*.patch text eol=lf whitespace=-blank-at-eol
+
+# Keep pinned third-party license bytes and upstream whitespace intact.
+third_party/temporal/** -text whitespace=cr-at-eol,-blank-at-eol,-blank-at-eof

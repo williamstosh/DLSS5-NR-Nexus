@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots')]
+    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','temporal-opti-ffx')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -13,12 +13,13 @@ param(
     [string]$PythonExecutable,
     [ValidateSet('Auto','Quick','Full','None')][string]$UiPreview = 'Auto',
     [ValidateSet('Auto','Off','On')][string]$DevControlMode = 'Auto',
-    [ValidateSet('inline-restore-roi','control-mask','control-mask-safety','control-mask-safety-hardware','control-mask-capture','control-mask-native-ngx','control-mask-native-ngx-toggle','control-mask-native-ngx-toggle-rgb','control-mask-native-ngx-cost','control-mask-native-ngx-motion','control-mask-native-ngx-resize','nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter','control-mask-native-ngx-fg','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff','gpu-pass-diagnostics','native-required-menu','native-owner-idle','native-options-resume','native-options-delayed','native-guide-contract','present-guide-models','late-bridge-ownership','core-parameter-family','xefg-present-handoff','xefg-ordinary-receipt-first-signal','adaptive-fg-service','adaptive-inline','adaptive-resource-strategy','adaptive-resource-strategy-native','adaptive-status','output-framerate-registration','output-framerate-sdk','vulkan-recorded-use-contract','native-present-decision','native-mfg-ordering','trace-metadata','stage-chain','stage-resolution','stage-resolution-hardware','same-stage-resolution','same-stage-resolution-hardware','render-stage-resolution','render-stage-resolution-hardware','present-stage-resolution','present-stage-resolution-hardware','native-prefg-resolution','native-prefg-resolution-hardware','native-frame-identity','same-stage-model-pair','same-stage-mixed-pair','source-lifecycle','feature-switch','feature-switch-hardware','f5-mixed','present-chain','present-chain-hardware','present-chain-scrgb','present-chain-hdr10','native-full','native-full-hardware','nr-edit-reuse-contracts','nr-edit-reuse-contracts-public','nr-edit-reuse-render-contracts','nr-edit-reuse-present-contracts','nr-edit-reuse-present-diagnostic','nr-edit-reuse-present-native','nr-edit-reuse-xefg-contracts','nr-edit-reuse-native-contracts','native-frame-source','nr-fg-output-marker','fg-consumer-capture','xefg-present-probe')]
+    [ValidateSet('inline-restore-roi','control-mask','control-mask-safety','control-mask-safety-hardware','control-mask-capture','control-mask-native-ngx','control-mask-native-ngx-toggle','control-mask-native-ngx-toggle-rgb','control-mask-native-ngx-cost','control-mask-native-ngx-motion','control-mask-native-ngx-resize','nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter','control-mask-native-ngx-fg','temporal-guides-native','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff','gpu-pass-diagnostics','native-required-menu','native-owner-idle','native-options-resume','native-options-delayed','native-guide-contract','present-guide-models','late-bridge-ownership','core-parameter-family','xefg-present-handoff','xefg-ordinary-receipt-first-signal','adaptive-fg-service','adaptive-inline','adaptive-resource-strategy','adaptive-resource-strategy-native','adaptive-status','output-framerate-registration','output-framerate-sdk','vulkan-recorded-use-contract','native-present-decision','native-mfg-ordering','trace-metadata','stage-chain','stage-resolution','stage-resolution-hardware','same-stage-resolution','same-stage-resolution-hardware','render-stage-resolution','render-stage-resolution-hardware','present-stage-resolution','present-stage-resolution-hardware','native-prefg-resolution','native-prefg-resolution-hardware','native-frame-identity','same-stage-model-pair','same-stage-mixed-pair','source-lifecycle','feature-switch','feature-switch-hardware','f5-mixed','present-chain','present-chain-hardware','present-chain-scrgb','present-chain-hdr10','native-full','native-full-hardware','nr-edit-reuse-contracts','nr-edit-reuse-contracts-public','nr-edit-reuse-render-contracts','nr-edit-reuse-present-contracts','nr-edit-reuse-present-diagnostic','nr-edit-reuse-present-native','nr-edit-reuse-xefg-contracts','nr-edit-reuse-native-contracts','native-frame-source','nr-fg-output-marker','fg-consumer-capture','xefg-present-probe')]
     [string[]]$NativeCase = @(),
     [switch]$VulkanNativeNgx,
     [string]$NativeNgxProjectIdPath,
     [string]$NativeNgxSdkLibraryDirectory,
     [string]$NativeXeFgSdkRoot,
+    [string]$FidelityFxIncludeDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/temporal/fidelityfx-v1.1.4/ffx-api/include'),
     [string]$NativeNgxRuntimePath = $(if ($env:NR_NEXUS_NGX_RUNTIME_DIR) { Join-Path $env:NR_NEXUS_NGX_RUNTIME_DIR 'nvngx_dlssnr.dll' }),
     [string]$NativeNgxSrRuntimePath,
     [ValidateSet('dlaa','sr','stage-resolution','same-stage-resolution','render-stage-resolution','present-stage-resolution','ordinary-watchdog','ordinary-present-watchdog','ordinary-present-prequeue','edit-reuse-production','adaptive','adaptive-hardware','adaptive-native-ngx','adaptive-native-snippet')][string[]]$BridgeCase = @(),
@@ -65,14 +66,16 @@ $sources = [ordered]@{
     'capability-policy'='capability_policy_tests'
     'adaptive-resolution'='adaptive_resolution_tests'
     'copy-slots'='copy_slots_tests'
+    'temporal-guides'='temporal_guides_tests'
+    'temporal-opti-ffx'='temporal_opti_ffx_contract_tests'
 }
 $executionPolicySuites = @('edit-reuse-policy','present-frame-policy','capability-policy')
 $dependencyCheckedSuites = $executionPolicySuites + @('adaptive-resolution')
-$macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle')
+$macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','temporal-guides','temporal-opti-ffx')
 if ($Suite -contains 'all') { $Suite = @($sources.Keys) }
 if ($DevControlMode -ne 'Auto') {
     if (-not @($Suite | Where-Object { $_ -in $macroSuites }).Count) {
-        throw '-DevControlMode Off/On requires fg-native, look-motion-ring, bridge-motion, adaptive-resolution, vulkan-control-mask, update or update-lifecycle.'
+        throw '-DevControlMode Off/On requires fg-native, look-motion-ring, bridge-motion, adaptive-resolution, vulkan-control-mask, update, update-lifecycle, temporal-guides or temporal-opti-ffx.'
     }
     if ($env:CL -match 'NR_NEXUS_DEV_CONTROL\b' -or $env:_CL_ -match 'NR_NEXUS_DEV_CONTROL\b') {
         throw 'Explicit DEV control mode cannot be combined with NR_NEXUS_DEV_CONTROL in CL or _CL_.'
@@ -101,7 +104,7 @@ if ($SoftwareOnly -and @($BridgeCase | Where-Object { $_ -in @('adaptive-hardwar
     throw 'Explicit Bridge hardware cases conflict with -SoftwareOnly; no hardware or WARP fallback is permitted.'
 }
 $nativeNgxCases = @('control-mask-native-ngx','control-mask-native-ngx-toggle','control-mask-native-ngx-toggle-rgb',
-    'control-mask-native-ngx-cost','control-mask-native-ngx-motion','control-mask-native-ngx-resize','control-mask-native-ngx-fg','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff',
+    'control-mask-native-ngx-cost','control-mask-native-ngx-motion','control-mask-native-ngx-resize','control-mask-native-ngx-fg','temporal-guides-native','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff',
     'nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter','nr-edit-reuse-present-native',
     'adaptive-resource-strategy-native')
 $usesNativeNgx = $bridgeNativeNgx -or $VulkanNativeNgx -or (@($NativeCase | Where-Object { $_ -in $nativeNgxCases }).Count -gt 0)
@@ -138,7 +141,7 @@ if ($usesNativeNgx) {
     }
 }
 if ($BridgeCase -and $Suite -notcontains 'bridge-motion') { throw '-BridgeCase requires -Suite bridge-motion (or all).' }
-if ($Suite -contains 'vulkan-control-mask') {
+if (@($Suite | Where-Object { $_ -in @('vulkan-control-mask','fg-native','bridge-motion','look-motion-ring') }).Count -gt 0) {
     if (-not $PSBoundParameters.ContainsKey('VulkanIncludeDirectory') -and -not $env:VULKAN_SDK) {
         $VulkanIncludeDirectory = & (Join-Path $PSScriptRoot 'setup-vulkan-headers.ps1')
     }
@@ -157,6 +160,7 @@ $compiler = (Get-Command cl.exe -CommandType Application).Path
 $common = @('/nologo','/std:c++20','/EHsc','/W4','/O2','/MT','/utf-8','/DNOMINMAX','/DWIN32_LEAN_AND_MEAN')
 $includes = @($SourceRoot, "$HostRoot/src", "$HostRoot/src/addons/dlss5",
     "$HostRoot/external/Detours/src", "$HostRoot/external/reshade", "$HostRoot/external/Streamline/include")
+if ($VulkanIncludeDirectory) { $includes += $VulkanIncludeDirectory }
 $libraries = @($DetoursLibrary,'uuid.lib','advapi32.lib','d3d11.lib','d3d12.lib','dxgi.lib','dxguid.lib')
 foreach ($item in $Suite) {
     $directory = Join-Path $OutputDirectory $item
@@ -221,7 +225,14 @@ foreach ($item in $Suite) {
         $arguments += "/I$HostRoot/external/reshade/include"
     }
     $link = $libraries
-    if ($item -in $dependencyCheckedSuites -or $item -in @('branding','sdr-policy','hdr-policy','scope','stage-plan','control-mask')) { $link = @() }
+    if ($item -eq 'temporal-opti-ffx') {
+        if (-not (Test-Path -LiteralPath (Join-Path $FidelityFxIncludeDirectory 'ffx_api/ffx_framegeneration.h'))) {
+            throw 'temporal-opti-ffx requires the pinned FidelityFX 1.1.4 public headers; prepare temporal dependencies first.'
+        }
+        $arguments += "/I$([IO.Path]::GetFullPath($FidelityFxIncludeDirectory))"
+        $link += @('user32.lib','d3dcompiler.lib','psapi.lib')
+    }
+    if ($item -in $dependencyCheckedSuites -or $item -in @('branding','sdr-policy','hdr-policy','scope','stage-plan','control-mask','temporal-guides')) { $link = @() }
     if ($item -in @('fg-native','look-motion-ring','bridge-motion','vulkan-control-mask')) {
         if (-not (Test-Path -LiteralPath "$ShaderIncludeDirectory/embed/shaders.h")) { throw 'Build new shaders first.' }
         $arguments += @('/bigobj','/Gy','/Gw','/DNDEBUG','/DRESHADE_ADDON=1',
@@ -253,6 +264,7 @@ foreach ($item in $Suite) {
             }
             $arguments += @('/DNR_NEXUS_TEST_INTEL_SDK', "/I$sdkRoot/inc/xell", "/I$sdkRoot/inc/xess_fg")
         }
+        $link += 'mfuuid.lib'
         if ($item -eq 'bridge-motion') { $link += 'd3dcompiler.lib' }
     }
     if ($explicitMode -and $DevControlMode -eq 'On') { $arguments += '/DNR_NEXUS_DEV_CONTROL' }
@@ -268,6 +280,21 @@ foreach ($item in $Suite) {
     $dependencyFile = Join-Path $directory 'dependencies.json'
     $inputPaths = @((Join-Path $testRoot "$name.cpp"), $PSCommandPath)
     $providerFixture = $null
+    if ($item -eq 'temporal-opti-ffx') {
+        $fixtureSource = Join-Path $testRoot 'temporal_opti_caller_fixture.cpp'
+        $providerFixture = Join-Path $directory 'nexus-test-opti-caller.dll'
+        $fixtureObject = Join-Path $directory 'nexus-test-opti-caller.obj'
+        $fixtureDependencies = Join-Path $directory 'nexus-test-opti-caller.dependencies.json'
+        Register-TestCompilerOutput $directory -ObjectPath $fixtureObject -ExecutablePath $providerFixture
+        Register-TestDisposable -Directory $directory -Path $providerFixture -Kind 'synthetic-caller-image'
+        $fixtureArguments = $common + @('/LD', $fixtureSource, "/Fo$fixtureObject", "/Fe$providerFixture",
+            '/sourceDependencies', $fixtureDependencies, '/link', '/INCREMENTAL:NO')
+        & $compiler @fixtureArguments *> (Join-Path $directory 'nexus-test-opti-caller.compile.log')
+        if ($LASTEXITCODE -ne 0) { throw "Compile/link failed: $providerFixture" }
+        $providerFixtureHash = (Get-FileHash -LiteralPath $providerFixture).Hash
+        $inputPaths += $fixtureSource
+        $inputPaths += @((Get-Content -LiteralPath $fixtureDependencies -Raw | ConvertFrom-Json).Data.Includes)
+    }
     if ($item -eq 'bridge-motion' -and $BridgeCase -contains 'ordinary-present-prequeue') {
         # Separate real loader identity for the two mocked model Providers.
         # Its name is intentionally not a vendor runtime discovery name.
@@ -289,7 +316,7 @@ foreach ($item in $Suite) {
     if ($explicitMode) {
         $inputPaths += @((Join-Path $repositoryRoot 'host/lock.json'), (Join-Path $repositoryRoot 'host/tools.lock.json'),
             (Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1'), (Join-Path $testRoot 'test-support.ps1'))
-        if ($item -ne 'adaptive-resolution') { $inputPaths += $DetoursLibrary }
+        if ($item -notin @('adaptive-resolution','temporal-guides')) { $inputPaths += $DetoursLibrary }
     }
     if ($item -in $dependencyCheckedSuites) {
         $policyChecker = Join-Path $PSScriptRoot 'check-execution-policy-dependencies.ps1'
@@ -362,6 +389,26 @@ foreach ($item in $Suite) {
         } elseif ($item -eq 'fg-native' -and $NativeCase.Count) {
             foreach ($case in $NativeCase) {
                 if ($case -in $nativeNgxCases) {
+                    $temporalLinks = @()
+                    if ($case -eq 'temporal-guides-native') {
+                        $candidate = Join-Path (Split-Path $BuildProject -Parent) 'Release'
+                        $inputFiles = @('nexus-temporal.dll','WinPixEventRuntime.dll')
+                        $inputFiles += @(Get-ChildItem -LiteralPath (Join-Path $candidate 'nexus-temporal') -File |
+                            ForEach-Object { 'nexus-temporal/' + $_.Name })
+                        foreach ($relative in $inputFiles) {
+                            $input = Resolve-NexusProjectPath -Root $SourceRoot -Path (Join-Path $candidate $relative)
+                            $destination = Resolve-NexusProjectPath -Root $SourceRoot -Path (Join-Path $directory $relative)
+                            if (-not (Test-Path -LiteralPath $input -PathType Leaf) -or (Test-Path -LiteralPath $destination)) {
+                                throw "Temporal fixture input missing or destination occupied: $relative"
+                            }
+                            [void][IO.Directory]::CreateDirectory((Split-Path $destination -Parent))
+                            New-Item -ItemType HardLink -Path $destination -Target $input | Out-Null
+                            $temporalLinks += $destination
+                        }
+                        $inputFiles | ForEach-Object {
+                            @{path=$_; sha256=(Get-FileHash -LiteralPath (Join-Path $candidate $_)).Hash}
+                        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $directory 'temporal-runtime-inputs.json') -Encoding utf8
+                    }
                     $runtimeLink = Join-Path $directory 'nvngx_dlssnr.dll'
                     $srRuntimeLink = if ($NativeNgxSrRuntimePath) { Join-Path $directory 'nvngx_dlss.dll' } else { $null }
                     if (Test-Path -LiteralPath $runtimeLink) { throw "Runtime link target already exists: $runtimeLink" }
@@ -495,6 +542,9 @@ foreach ($item in $Suite) {
                         if ($case -in @('nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter')) { Complete-TestOutput $directory -Outcome Failed }
                         throw
                     } finally {
+                        foreach ($temporalLink in $temporalLinks) {
+                            if (Test-Path -LiteralPath $temporalLink) { Remove-Item -LiteralPath $temporalLink -Force }
+                        }
                         if (Test-Path -LiteralPath $runtimeLink) { Remove-Item -LiteralPath $runtimeLink -Force }
                         if ($srRuntimeLink -and (Test-Path -LiteralPath $srRuntimeLink)) { Remove-Item -LiteralPath $srRuntimeLink -Force }
                     }
@@ -518,6 +568,8 @@ foreach ($item in $Suite) {
                     Invoke-TestProcess $exe $directory $case @("--$case") -TimeoutMilliseconds $timeout
                 }
             }
+        } elseif ($item -eq 'temporal-opti-ffx') {
+            Invoke-TestProcess $exe $directory 'test' @($providerFixture)
         } else {
             Invoke-TestProcess $exe $directory 'test'
             if ($item -in $executionPolicySuites) {

@@ -28,7 +28,7 @@ if ($GuideBytes) {
 } else { $GuideBytes = $taskGenerated.Bytes }
 $taskHtml = $taskUtf8.GetString($GuideBytes)
 Assert-Guide ($taskHtml.StartsWith('<!doctype html>') -and $taskHtml.EndsWith('</body></html>')) 'Incomplete HTML document.'
-Assert-Guide ($taskHtml.Contains('<meta charset="utf-8">') -and $taskHtml.Contains('<html lang="zh-CN">')) 'Chinese UTF-8 identity missing.'
+Assert-Guide ($taskHtml.Contains('<meta charset="utf-8">') -and $taskHtml.Contains('<html lang="en">')) 'English-first UTF-8 identity missing.'
 Assert-Guide ($taskHtml.Contains('<meta name="source-commit" content="' + $SourceCommit + '">')) 'HTML source identity mismatch.'
 Assert-Guide ($taskHtml -notmatch [char]0xfffd) 'Replacement characters in UTF-8 HTML.'
 Assert-Guide ($taskHtml -notmatch '(?i)<(?:script|iframe|object|embed|link|base|form|video|audio)\b|\son\w+\s*=|\ssrcset\s*=|@import|url\s*\(') 'HTML has active content or an external resource dependency.'
@@ -48,9 +48,9 @@ foreach ($match in [regex]::Matches($taskHtml, '\shref="([^"]+)"')) {
 }
 $taskArticles = @([regex]::Matches($taskHtml, '<article\b[^>]*>.*?</article>', 'Singleline'))
 Assert-Guide ($taskArticles.Count -eq 4) 'Expected four complete language/document sections.'
-$taskExpectedSections = @('readme', 'guide', 'readme-en', 'guide-en')
+$taskExpectedSections = @('readme-en', 'guide-en', 'readme', 'guide')
 for ($index = 0; $index -lt 4; $index++) {
-    Assert-Guide ((Get-Attribute $taskArticles[$index].Value 'id') -ceq $taskExpectedSections[$index]) 'Chinese must precede all English content.'
+    Assert-Guide ((Get-Attribute $taskArticles[$index].Value 'id') -ceq $taskExpectedSections[$index]) 'English must precede all Chinese content.'
 }
 $taskDocuments = [ordered]@{ 'README.md' = 'readme'; 'docs/USER_GUIDE.md' = 'guide' }
 foreach ($document in $taskDocuments.Keys) {
@@ -64,12 +64,13 @@ foreach ($document in $taskDocuments.Keys) {
     }
     $sourceHtml = (ConvertFrom-Markdown -InputObject $source).Html
     $sourceEn = [regex]::Match($sourceHtml, '<h2\b[^>]*>English</h2>').Index
-    Assert-Guide ($sourceEn -gt 0) "Missing source language boundary: $document"
-    foreach ($language in @('zh', 'en')) {
+    $sourceZh = [regex]::Match($sourceHtml, '<h2\b[^>]*>简体中文</h2>').Index
+    Assert-Guide ($sourceEn -gt 0 -and $sourceZh -gt $sourceEn) "Missing English-first source language boundaries: $document"
+    foreach ($language in @('en', 'zh')) {
         $name = $taskDocuments[$document]
         $id = if ($language -ceq 'zh') { $name } else { $name + '-en' }
         $actual = @($taskArticles | Where-Object { (Get-Attribute $_.Value 'id') -ceq $id })[0].Value
-        $expected = if ($language -ceq 'zh') { $sourceHtml.Substring(0, $sourceEn) } else { $sourceHtml.Substring($sourceEn) }
+        $expected = if ($language -ceq 'zh') { $sourceHtml.Substring($sourceZh) } else { $sourceHtml.Substring(0, $sourceZh) }
         $withoutChrome = [regex]::Replace($actual, '(?s)<p class="document-label">.*?</p>|<aside class="offline-note">.*?</aside>', '')
         Assert-Guide ((Get-Text $withoutChrome) -ceq (Get-Text $expected)) "Source text lost or changed: $document / $language"
         foreach ($tag in @('table', 'tr', 'pre', 'code', 'img', 'h1', 'h2', 'h3', 'h4', 'h5')) {
@@ -113,7 +114,19 @@ $taskFixture = Join-Path $taskOutput 'source'
 $taskFixtureText = @'
 # Fixture
 
-[中文](#简体中文) · [English](#english)
+[English](#english) · [简体中文](#简体中文)
+
+## English
+
+<a name='contents'></a>
+
+### Contents
+
+### Repeat
+
+### Repeat
+
+[Duplicate](#repeat-1) · [Named anchor](#contents)
 
 ## 简体中文
 
@@ -133,17 +146,6 @@ $taskFixtureText = @'
 Write-Output '<a id="literal">中文</a>'
 ~~~
 
-## English
-
-<a name='contents'></a>
-
-### Contents
-
-### Repeat
-
-### Repeat
-
-[Duplicate](#repeat-1) · [Named anchor](#contents)
 '@
 $taskFixtureReadme = $taskFixtureText + [Environment]::NewLine + '[Guide](docs/USER_GUIDE.md#contents)'
 [IO.File]::WriteAllText((Join-Path $taskFixture 'README.md'), $taskFixtureReadme, $taskUtf8)

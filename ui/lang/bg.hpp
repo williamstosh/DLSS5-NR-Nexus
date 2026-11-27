@@ -12,6 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kBg[] = {
+    {"Independent frame generation", "Independent frame generation"},
+    {"Media: base frames only", "Базови кадри само за медия"},
+    {"Generate an intermediate frame between application frames using estimated motion and depth. Works independently of Neural Rendering. Restart the game after enabling it for the first time.", "Generate an intermediate frame between application frames using estimated motion and depth. Works independently of Neural Rendering. Restart the game after enabling it for the first time."},
     {"x2 edit reuse (experimental)", "Повторно използване на редакцията x2 (експериментално)"},
     {"Refresh NR once per two base frames and reproject its edit onto the next frame to reduce GPU work. Upscaling still runs every frame; x2 is separate from the FG multiplier. Turn off if motion, lighting or frame pacing looks worse.", "Обновява NR веднъж на два базови кадъра и препроектира редакцията върху следващия кадър, за да намали натоварването на GPU. Мащабирането продължава за всеки кадър; x2 е отделно от множителя на FG. Изключете, ако движението, осветлението или равномерността на кадрите се влошат."},
     {"D3D12 Render and Upscaled support x2 for one or more passes at the same hook point. Present x2 uses one pass with a single XeFG backbuffer or verified scRGB Game frames.", "При D3D12 Render и Upscaled поддържат x2 за един или повече проходи на един и същ етап на вмъкване. При Present x2 използва един проход с един XeFG Backbuffer или потвърдени scRGB кадри в режим „Кадрите на играта“."},
@@ -310,8 +313,8 @@ inline constexpr Translation kBg[] = {
      "%llu \xd0\xb8\xd0\xb7\xd0\xb2\xd0\xb5\xd0\xb6\xd0\xb4\xd0\xb0\xd0\xbd\xd0\xb8\xd1\x8f \xd0\xb1\xd0\xb5\xd0\xb7 NR \xd0\xbc\xd0\xb5\xd0\xb6\xd0\xb4\xd1\x83 \xd0\xba\xd0\xb0\xd0\xb4\xd1\x80\xd0\xb8 \xd1\x81 NR | %llu \xd1\x87\xd0\xb0\xd0\xba\xd0\xb0\xd0\xbd\xd0\xb8\xd1\x8f \xd0\xb7\xd0\xb0 \xd1\x81\xd0\xbb\xd0\xbe\xd1\x82, %llu \xd0\xb8\xd0\xb7\xd1\x82\xd0\xb5\xd0\xba\xd0\xbb\xd0\xb8 | %llu \xd1\x80\xd0\xb5\xd1\x81\xd1\x82\xd0\xb0\xd1\x80\xd1\x82\xd0\xb0 \xd0\xbd\xd0\xb0 \xd0\xb8\xd1\x81\xd1\x82\xd0\xbe\xd1\x80\xd0\xb8\xd1\x8f\xd1\x82\xd0\xb0 | %llu \xd0\xbf\xd1\x80\xd0\xb5\xd0\xb2\xd0\xba\xd0\xbb\xd1\x8e\xd1\x87\xd0\xb2\xd0\xb0\xd0\xbd\xd0\xb8\xd1\x8f \xd0\xbd\xd0\xb0 \xd0\xb3\xd0\xb5\xd0\xbd\xd0\xb5\xd1\x80\xd0\xb8\xd1\x80\xd0\xb0\xd0\xbd\xd0\xb5\xd1\x82\xd0\xbe \xd0\xbd\xd0\xb0 \xd0\xba\xd0\xb0\xd0\xb4\xd1\x80\xd0\xb8"},
     {"No frame generation (%.1f presents per game frame)",
      "\xd0\x9d\xd1\x8f\xd0\xbc\xd0\xb0 \xd0\xb3\xd0\xb5\xd0\xbd\xd0\xb5\xd1\x80\xd0\xb8\xd1\x80\xd0\xb0\xd0\xbd\xd0\xb5 \xd0\xbd\xd0\xb0 \xd0\xba\xd0\xb0\xd0\xb4\xd1\x80\xd0\xb8 (%.1f \xd0\xb8\xd0\xb7\xd0\xb2\xd0\xb5\xd0\xb6\xd0\xb4\xd0\xb0\xd0\xbd\xd0\xb8\xd1\x8f \xd0\xbd\xd0\xb0 \xd0\xba\xd0\xb0\xd0\xb4\xd1\x8a\xd1\x80 \xd0\xbd\xd0\xb0 \xd0\xb8\xd0\xb3\xd1\x80\xd0\xb0\xd1\x82\xd0\xb0)"},
-    {"NR on %llu presents: %llu with the game's depth and motion, %llu neutral",
-     "NR \xd0\xbd\xd0\xb0 %llu \xd0\xb8\xd0\xb7\xd0\xb2\xd0\xb5\xd0\xb6\xd0\xb4\xd0\xb0\xd0\xbd\xd0\xb8\xd1\x8f: %llu \xd1\x81 \xd0\xb4\xd1\x8a\xd0\xbb\xd0\xb1\xd0\xbe\xd1\x87\xd0\xb8\xd0\xbd\xd0\xb0\xd1\x82\xd0\xb0 \xd0\xb8 \xd0\xb4\xd0\xb2\xd0\xb8\xd0\xb6\xd0\xb5\xd0\xbd\xd0\xb8\xd0\xb5\xd1\x82\xd0\xbe \xd0\xbd\xd0\xb0 \xd0\xb8\xd0\xb3\xd1\x80\xd0\xb0\xd1\x82\xd0\xb0, %llu \xd0\xbd\xd0\xb5\xd1\x83\xd1\x82\xd1\x80\xd0\xb0\xd0\xbb\xd0\xbd\xd0\xb8"},
+    {"NR on %llu presents: %llu with the game's depth and motion, %llu neutral, %llu estimated",
+     "NR \xd0\xbd\xd0\xb0 %llu \xd0\xb8\xd0\xb7\xd0\xb2\xd0\xb5\xd0\xb6\xd0\xb4\xd0\xb0\xd0\xbd\xd0\xb8\xd1\x8f: %llu \xd1\x81 \xd0\xb4\xd1\x8a\xd0\xbb\xd0\xb1\xd0\xbe\xd1\x87\xd0\xb8\xd0\xbd\xd0\xb0\xd1\x82\xd0\xb0 \xd0\xb8 \xd0\xb4\xd0\xb2\xd0\xb8\xd0\xb6\xd0\xb5\xd0\xbd\xd0\xb8\xd0\xb5\xd1\x82\xd0\xbe \xd0\xbd\xd0\xb0 \xd0\xb8\xd0\xb3\xd1\x80\xd0\xb0\xd1\x82\xd0\xb0, %llu \xd0\xbd\xd0\xb5\xd1\x83\xd1\x82\xd1\x80\xd0\xb0\xd0\xbb\xd0\xbd\xd0\xb8, %llu с оценени насоки"},
     {"Without NR: %llu busy, %llu repeated game frames, %llu without depth and motion",
      "\xd0\x91\xd0\xb5\xd0\xb7 NR: %llu \xd0\xb7\xd0\xb0\xd0\xb5\xd1\x82\xd0\xb8, %llu \xd0\xbf\xd0\xbe\xd0\xb2\xd1\x82\xd0\xbe\xd1\x80\xd0\xb5\xd0\xbd\xd0\xb8 \xd0\xba\xd0\xb0\xd0\xb4\xd1\x80\xd0\xb8 \xd0\xbd\xd0\xb0 \xd0\xb8\xd0\xb3\xd1\x80\xd0\xb0\xd1\x82\xd0\xb0, %llu \xd0\xb1\xd0\xb5\xd0\xb7 \xd0\xb4\xd1\x8a\xd0\xbb\xd0\xb1\xd0\xbe\xd1\x87\xd0\xb8\xd0\xbd\xd0\xb0 \xd0\xb8 \xd0\xb4\xd0\xb2\xd0\xb8\xd0\xb6\xd0\xb5\xd0\xbd\xd0\xb8\xd0\xb5"},
     {"%llu presents took an older capture: the newest was still being written on another queue",
@@ -1632,8 +1635,7 @@ inline constexpr Translation kBg[] = {
      "Маската за персонажи и независимата кожа ограничават изпратената структура до 1,00. Записаната стойност се запазва."},
     {"Selects a resource policy for Present NR, not proof that depth and motion were captured. Other frame, resource and compatibility checks still apply.",
      "Избира политика за ресурси на Present NR, без да потвърждава прихващането им. Другите проверки остават."},
-    {"Prefer matching game depth and motion; use neutral data when unavailable. Recommended for most games, including scenes without usable DLSS resources. Other checks may still skip NR.",
-     "Предпочита съответстващи дълбочина и движение, иначе неутрални данни. Препоръчва се за повечето игри, включително без използваеми DLSS ресурси. Други проверки могат да пропуснат NR."},
+    {"Use matching game depth and motion when available. Estimate missing inputs from consecutive frames; use neutral inputs while estimates are unavailable.", "Използва съответстващите дълбочина и движение от играта. Оценява липсващите данни от поредни кадри и използва неутрални данни, докато няма оценка."},
     {"Run Present NR only with matching depth and motion; otherwise skip this frame. Avoids neutral guides. This does not directly detect whether DLSS is enabled.",
      "Изпълнява Present NR само със съответстващи дълбочина и движение; иначе пропуска кадъра. Избягва неутрални данни; не открива директно включен DLSS."},
     {"Always use neutral depth and motion, ignoring captured game guides. Useful for unreliable or incompatible resources, including games with DLSS. Motion stability may be affected.",
@@ -1724,8 +1726,8 @@ inline constexpr Translation kBg[] = {
     {"Return to your saved NR settings for editing.",
      "Връща записаните NR настройки за редактиране."},
 
-    {"These are legacy Present guide counters. Native FG/XeFG Pre-FG guide use is not included; do not treat them as whole-chain resource availability.",
-     "Броячи за стария Present път без Pre-FG водачите на нативния FG/XeFG. Не показват ресурсите на цялата верига."},
+    {"Guide use on the ordinary Present path. Native FG and XeFG have their own inputs.",
+     "Използване на насоки при обичайното представяне. Нативният FG и XeFG имат свои входове."},
     {"Interface theme",
      "Тема на интерфейса"},
     {"Restore default theme",

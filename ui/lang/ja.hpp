@@ -12,6 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kJa[] = {
+    {"Independent frame generation", "Independent frame generation"},
+    {"Media: base frames only", "動画：ベースフレームのみ"},
+    {"Generate an intermediate frame between application frames using estimated motion and depth. Works independently of Neural Rendering. Restart the game after enabling it for the first time.", "Generate an intermediate frame between application frames using estimated motion and depth. Works independently of Neural Rendering. Restart the game after enabling it for the first time."},
     {"x2 edit reuse (experimental)", "編集の隔フレーム再利用 x2（実験的）"},
     {"Refresh NR once per two base frames and reproject its edit onto the next frame to reduce GPU work. Upscaling still runs every frame; x2 is separate from the FG multiplier. Turn off if motion, lighting or frame pacing looks worse.", "ベースフレーム2枚につき1回NRを更新し、編集を次のフレームに再投影してGPU負荷を抑えます。アップスケーリングは毎フレーム実行されます。x2はFGの倍率とは別です。動き、照明、フレーム間隔が悪化する場合はオフにしてください。"},
     {"D3D12 Render and Upscaled support x2 for one or more passes at the same hook point. Present x2 uses one pass with a single XeFG backbuffer or verified scRGB Game frames.", "D3D12 の Render と Upscaled は、同じ挿入位置で 1 つ以上のパスを使う x2 に対応します。Present の x2 は、単一の XeFG Backbuffer または「ゲームのフレーム」モードで確認済みの scRGB フレームを入力とし、1 パスで処理します。"},
@@ -310,8 +313,8 @@ inline constexpr Translation kJa[] = {
      "NR \xe3\x81\xae\xe3\x83\x95\xe3\x83\xac\xe3\x83\xbc\xe3\x83\xa0\xe9\x96\x93\xe3\x81\xa7 NR \xe3\x81\xaa\xe3\x81\x97\xe3\x81\xae\xe8\xa1\xa8\xe7\xa4\xba %llu \xe5\x9b\x9e | \xe3\x82\xb9\xe3\x83\xad\xe3\x83\x83\xe3\x83\x88\xe5\xbe\x85\xe3\x81\xa1 %llu \xe5\x9b\x9e\xe3\x80\x81\xe3\x82\xbf\xe3\x82\xa4\xe3\x83\xa0\xe3\x82\xa2\xe3\x82\xa6\xe3\x83\x88 %llu | \xe5\xb1\xa5\xe6\xad\xb4\xe3\x83\xaa\xe3\x82\xbb\xe3\x83\x83\xe3\x83\x88 %llu \xe5\x9b\x9e | \xe3\x83\x95\xe3\x83\xac\xe3\x83\xbc\xe3\x83\xa0\xe7\x94\x9f\xe6\x88\x90\xe3\x81\xae\xe3\x82\xaa\xe3\x83\xb3/\xe3\x82\xaa\xe3\x83\x95\xe5\x88\x87\xe3\x82\x8a\xe6\x9b\xbf\xe3\x81\x88 %llu \xe5\x9b\x9e"},
     {"No frame generation (%.1f presents per game frame)",
      "\xe3\x83\x95\xe3\x83\xac\xe3\x83\xbc\xe3\x83\xa0\xe7\x94\x9f\xe6\x88\x90\xe3\x81\xaa\xe3\x81\x97 (\xe3\x82\xb2\xe3\x83\xbc\xe3\x83\xa0" "1\xe3\x83\x95\xe3\x83\xac\xe3\x83\xbc\xe3\x83\xa0\xe3\x81\x82\xe3\x81\x9f\xe3\x82\x8a %.1f \xe5\x9b\x9e\xe3\x81\xae\xe8\xa1\xa8\xe7\xa4\xba)"},
-    {"NR on %llu presents: %llu with the game's depth and motion, %llu neutral",
-     "NR \xe3\x82\x92 %llu \xe5\x9b\x9e\xe3\x81\xae\xe8\xa1\xa8\xe7\xa4\xba\xe3\x81\xab\xe9\x81\xa9\xe7\x94\xa8: %llu \xe5\x9b\x9e\xe3\x81\xaf\xe3\x82\xb2\xe3\x83\xbc\xe3\x83\xa0\xe3\x81\xae\xe6\xb7\xb1\xe5\xba\xa6\xe3\x81\xa8\xe3\x83\xa2\xe3\x83\xbc\xe3\x82\xb7\xe3\x83\xa7\xe3\x83\xb3\xe3\x80\x81%llu \xe5\x9b\x9e\xe3\x81\xaf\xe3\x83\x8b\xe3\x83\xa5\xe3\x83\xbc\xe3\x83\x88\xe3\x83\xa9\xe3\x83\xab"},
+    {"NR on %llu presents: %llu with the game's depth and motion, %llu neutral, %llu estimated",
+     "NR \xe3\x82\x92 %llu \xe5\x9b\x9e\xe3\x81\xae\xe8\xa1\xa8\xe7\xa4\xba\xe3\x81\xab\xe9\x81\xa9\xe7\x94\xa8: %llu \xe5\x9b\x9e\xe3\x81\xaf\xe3\x82\xb2\xe3\x83\xbc\xe3\x83\xa0\xe3\x81\xae\xe6\xb7\xb1\xe5\xba\xa6\xe3\x81\xa8\xe3\x83\xa2\xe3\x83\xbc\xe3\x82\xb7\xe3\x83\xa7\xe3\x83\xb3\xe3\x80\x81%llu \xe5\x9b\x9e\xe3\x81\xaf\xe3\x83\x8b\xe3\x83\xa5\xe3\x83\xbc\xe3\x83\x88\xe3\x83\xa9\xe3\x83\xab、推定 %llu 回"},
     {"Without NR: %llu busy, %llu repeated game frames, %llu without depth and motion",
      "NR \xe3\x81\xaa\xe3\x81\x97: \xe3\x83\x93\xe3\x82\xb8\xe3\x83\xbc %llu\xe3\x80\x81\xe3\x82\xb2\xe3\x83\xbc\xe3\x83\xa0\xe3\x83\x95\xe3\x83\xac\xe3\x83\xbc\xe3\x83\xa0\xe3\x81\xae\xe7\xb9\xb0\xe3\x82\x8a\xe8\xbf\x94\xe3\x81\x97 %llu\xe3\x80\x81\xe6\xb7\xb1\xe5\xba\xa6\xe3\x81\xa8\xe3\x83\xa2\xe3\x83\xbc\xe3\x82\xb7\xe3\x83\xa7\xe3\x83\xb3\xe3\x81\xaa\xe3\x81\x97 %llu"},
     {"%llu presents took an older capture: the newest was still being written on another queue",
@@ -1632,8 +1635,7 @@ inline constexpr Translation kJa[] = {
      "キャラクターマスクと独立した肌により構造の送信値は 1.00 が上限です。保存値は維持します。"},
     {"Selects a resource policy for Present NR, not proof that depth and motion were captured. Other frame, resource and compatibility checks still apply.",
      "Present NR のリソース方針です。深度と動きの取得成功は意味しません。他の検証も適用されます。"},
-    {"Prefer matching game depth and motion; use neutral data when unavailable. Recommended for most games, including scenes without usable DLSS resources. Other checks may still skip NR.",
-     "一致するゲームの深度と動きを優先し、なければ中立データを使います。DLSS リソースがない場面も含め多くのゲームに推奨します。他の条件で NR が省略される場合があります。"},
+    {"Use matching game depth and motion when available. Estimate missing inputs from consecutive frames; use neutral inputs while estimates are unavailable.", "一致するゲームの深度と動きを優先します。不足分は連続するフレームから推定し、推定が利用できない間は中立データを使います。"},
     {"Run Present NR only with matching depth and motion; otherwise skip this frame. Avoids neutral guides. This does not directly detect whether DLSS is enabled.",
      "一致する深度と動きがある場合のみ Present NR を実行し、なければそのフレームを省略します。中立データを避けます。DLSS の有効状態を直接検出するものではありません。"},
     {"Always use neutral depth and motion, ignoring captured game guides. Useful for unreliable or incompatible resources, including games with DLSS. Motion stability may be affected.",
@@ -1724,8 +1726,8 @@ inline constexpr Translation kJa[] = {
     {"Return to your saved NR settings for editing.",
      "保存した NR 設定に戻って編集します。"},
 
-    {"These are legacy Present guide counters. Native FG/XeFG Pre-FG guide use is not included; do not treat them as whole-chain resource availability.",
-     "旧 Present 経路のガイド計数です。ネイティブ FG/XeFG の Pre-FG 使用は含まれず、チェーン全体のリソース状態ではありません。"},
+    {"Guide use on the ordinary Present path. Native FG and XeFG have their own inputs.",
+     "通常の Present パスで使うガイドです。ネイティブ FG と XeFG はそれぞれ独自の入力を使用します。"},
     {"Interface theme",
      "インターフェースのテーマ"},
     {"Restore default theme",

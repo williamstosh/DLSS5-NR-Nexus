@@ -136,7 +136,7 @@ inline constexpr const char* kResultStrengthTip = "Scales the NR edit after the 
 inline constexpr const char* kStructureTip = "Controls structure synthesized by the NR model; Detail reshapes the output afterward. With Character mask and Independent skin enabled, the value sent to the model is capped at 1. Changes reset NR history.";
 inline constexpr const char* kStructureCapped = "Character mask and Independent skin cap the sent structure at 1.00; the stored value is preserved.";
 inline constexpr const char* kGuideTip = "Selects a resource policy for Present NR, not proof that depth and motion were captured. Other frame, resource and compatibility checks still apply.";
-inline constexpr const char* kGuideOptional = "Prefer matching game depth and motion; use neutral data when unavailable. Recommended for most games, including scenes without usable DLSS resources. Other checks may still skip NR.";
+inline constexpr const char* kGuideOptional = "Use matching game depth and motion when available. Estimate missing inputs from consecutive frames; use neutral inputs while estimates are unavailable.";
 inline constexpr const char* kGuideRequired = "Run Present NR only with matching depth and motion; otherwise skip this frame. Avoids neutral guides. This does not directly detect whether DLSS is enabled.";
 inline constexpr const char* kGuideNever = "Always use neutral depth and motion, ignoring captured game guides. Useful for unreliable or incompatible resources, including games with DLSS. Motion stability may be affected.";
 inline constexpr const char* kHookUpscaledTip = "Process the game output after upscaling. NR uses the existing Upscaled path and its resource contract.";
@@ -205,7 +205,7 @@ inline constexpr const char* kStabilizeTips[] = {kOptionOff, kStabilizeStill, kS
 inline constexpr const char* kUpsampleTips[] = {kUpsampleAuto, kUpsampleEdge, kUpsampleClassic, kUpsampleArea};
 inline constexpr const char* kCadenceObservation = "Present cadence: %.2f (observation only; not an FG verdict)";
 inline constexpr const char* kPassCountTip = "Runs %u NR passes in total, including Pass 1.";
-inline constexpr const char* kPresentGuideCountersTip = "These are legacy Present guide counters. Native FG/XeFG Pre-FG guide use is not included; do not treat them as whole-chain resource availability.";
+inline constexpr const char* kPresentGuideCountersTip = "Guide use on the ordinary Present path. Native FG and XeFG have their own inputs.";
 inline constexpr const char* kStatusDetails = "Status & warnings (%u)";
 inline constexpr const char* kMenuPages[] = {"Quality", "Multi-Pass", "Diagnostics", "Advanced"};
 inline constexpr const char* kPassOverview = "Pass Overview";
@@ -555,7 +555,8 @@ inline constexpr const char* kPresentStability =
     " out | %llu history restarts | %llu frame generation on/off switches";
 inline constexpr const char* kNoFrameGen = "No frame generation (%.1f presents per game frame)";
 inline constexpr const char* kPresentRuns =
-    "NR on %llu presents: %llu with the game's depth and motion, %llu neutral";
+    "NR on %llu presents: %llu with the game's depth and motion, %llu neutral, %llu estimated";
+inline constexpr const char* kIndependentFgMediaBaseOnly = "Media: base frames only";
 inline constexpr const char* kPresentSkips =
     "Without NR: %llu busy, %llu repeated game frames, %llu without depth and motion";
 inline constexpr const char* kPresentInFlight =

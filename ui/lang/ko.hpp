@@ -12,6 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kKo[] = {
+    {"Independent frame generation", "Independent frame generation"},
+    {"Media: base frames only", "동영상: 기본 프레임만"},
+    {"Generate an intermediate frame between application frames using estimated motion and depth. Works independently of Neural Rendering. Restart the game after enabling it for the first time.", "Generate an intermediate frame between application frames using estimated motion and depth. Works independently of Neural Rendering. Restart the game after enabling it for the first time."},
     {"x2 edit reuse (experimental)", "x2 편집 재사용(실험적)"},
     {"Refresh NR once per two base frames and reproject its edit onto the next frame to reduce GPU work. Upscaling still runs every frame; x2 is separate from the FG multiplier. Turn off if motion, lighting or frame pacing looks worse.", "기본 프레임 두 개마다 NR을 한 번 갱신하고 편집 결과를 다음 프레임에 재투영하여 GPU 작업을 줄입니다. 업스케일링은 매 프레임 실행되며 x2는 FG 배율과 별개입니다. 움직임, 조명 또는 프레임 간격이 나빠지면 끄세요."},
     {"D3D12 Render and Upscaled support x2 for one or more passes at the same hook point. Present x2 uses one pass with a single XeFG backbuffer or verified scRGB Game frames.", "D3D12의 Render와 Upscaled는 같은 삽입 지점에서 하나 이상의 패스로 x2를 지원합니다. Present의 x2는 단일 XeFG Backbuffer 또는 ‘게임 프레임’ 모드에서 확인된 scRGB 프레임을 사용하며, 패스는 1개만 사용합니다."},
@@ -310,8 +313,8 @@ inline constexpr Translation kKo[] = {
      "NR \xed\x94\x84\xeb\xa0\x88\xec\x9e\x84 \xec\x82\xac\xec\x9d\xb4 NR \xec\x97\x86\xeb\x8a\x94 \xed\x91\x9c\xec\x8b\x9c %llu\xed\x9a\x8c | \xec\x8a\xac\xeb\xa1\xaf \xeb\x8c\x80\xea\xb8\xb0 %llu\xed\x9a\x8c, \xec\x8b\x9c\xea\xb0\x84 \xec\xb4\x88\xea\xb3\xbc %llu | \xea\xb8\xb0\xeb\xa1\x9d \xec\x9e\xac\xec\x8b\x9c\xec\x9e\x91 %llu\xed\x9a\x8c | \xed\x94\x84\xeb\xa0\x88\xec\x9e\x84 \xec\x83\x9d\xec\x84\xb1 \xec\xbc\x9c\xec\xa7\x90/\xea\xba\xbc\xec\xa7\x90 \xec\xa0\x84\xed\x99\x98 %llu\xed\x9a\x8c"},
     {"No frame generation (%.1f presents per game frame)",
      "\xed\x94\x84\xeb\xa0\x88\xec\x9e\x84 \xec\x83\x9d\xec\x84\xb1 \xec\x97\x86\xec\x9d\x8c (\xea\xb2\x8c\xec\x9e\x84 \xed\x94\x84\xeb\xa0\x88\xec\x9e\x84\xeb\x8b\xb9 %.1f\xed\x9a\x8c \xed\x91\x9c\xec\x8b\x9c)"},
-    {"NR on %llu presents: %llu with the game's depth and motion, %llu neutral",
-     "NR \xec\xa0\x81\xec\x9a\xa9 %llu\xed\x9a\x8c: %llu\xed\x9a\x8c \xea\xb2\x8c\xec\x9e\x84\xec\x9d\x98 \xea\xb9\x8a\xec\x9d\xb4 \xeb\xb0\x8f \xeb\xaa\xa8\xec\x85\x98, %llu\xed\x9a\x8c \xec\xa4\x91\xeb\xa6\xbd"},
+    {"NR on %llu presents: %llu with the game's depth and motion, %llu neutral, %llu estimated",
+     "NR \xec\xa0\x81\xec\x9a\xa9 %llu\xed\x9a\x8c: %llu\xed\x9a\x8c \xea\xb2\x8c\xec\x9e\x84\xec\x9d\x98 \xea\xb9\x8a\xec\x9d\xb4 \xeb\xb0\x8f \xeb\xaa\xa8\xec\x85\x98, %llu\xed\x9a\x8c \xec\xa4\x91\xeb\xa6\xbd, 추정 %llu회"},
     {"Without NR: %llu busy, %llu repeated game frames, %llu without depth and motion",
      "NR \xec\x97\x86\xec\x9d\x8c: \xec\x82\xac\xec\x9a\xa9 \xec\xa4\x91 %llu, \xeb\xb0\x98\xeb\xb3\xb5\xeb\x90\x9c \xea\xb2\x8c\xec\x9e\x84 \xed\x94\x84\xeb\xa0\x88\xec\x9e\x84 %llu, \xea\xb9\x8a\xec\x9d\xb4 \xeb\xb0\x8f \xeb\xaa\xa8\xec\x85\x98 \xec\x97\x86\xec\x9d\x8c %llu"},
     {"%llu presents took an older capture: the newest was still being written on another queue",
@@ -1632,8 +1635,7 @@ inline constexpr Translation kKo[] = {
      "캐릭터 마스크와 독립 피부로 구조 전송값이 1.00으로 제한됩니다. 저장값은 유지됩니다."},
     {"Selects a resource policy for Present NR, not proof that depth and motion were captured. Other frame, resource and compatibility checks still apply.",
      "Present NR 리소스 정책이며 깊이와 모션의 수집 성공을 뜻하지 않습니다. 다른 검사도 적용됩니다."},
-    {"Prefer matching game depth and motion; use neutral data when unavailable. Recommended for most games, including scenes without usable DLSS resources. Other checks may still skip NR.",
-     "일치하는 게임 깊이와 모션을 우선하며 없으면 중립 데이터를 사용합니다. 사용 가능한 DLSS 리소스가 없는 장면을 포함한 대부분의 게임에 권장합니다. 다른 조건으로 NR을 건너뛸 수 있습니다."},
+    {"Use matching game depth and motion when available. Estimate missing inputs from consecutive frames; use neutral inputs while estimates are unavailable.", "게임에서 일치하는 깊이와 움직임을 우선 사용합니다. 빠진 데이터는 연속 프레임에서 추정하며, 추정할 수 없을 때는 중립 데이터를 사용합니다."},
     {"Run Present NR only with matching depth and motion; otherwise skip this frame. Avoids neutral guides. This does not directly detect whether DLSS is enabled.",
      "일치하는 깊이와 모션이 있을 때만 Present NR을 실행하고 없으면 해당 프레임을 건너뜁니다. 중립 가이드를 피하며 DLSS 켜짐을 직접 감지하지 않습니다."},
     {"Always use neutral depth and motion, ignoring captured game guides. Useful for unreliable or incompatible resources, including games with DLSS. Motion stability may be affected.",
@@ -1724,8 +1726,8 @@ inline constexpr Translation kKo[] = {
     {"Return to your saved NR settings for editing.",
      "저장한 NR 설정으로 돌아가 편집합니다."},
 
-    {"These are legacy Present guide counters. Native FG/XeFG Pre-FG guide use is not included; do not treat them as whole-chain resource availability.",
-     "기존 Present 경로의 가이드 카운터입니다. 네이티브 FG/XeFG의 Pre-FG 사용은 제외되며 전체 체인의 리소스 상태가 아닙니다."},
+    {"Guide use on the ordinary Present path. Native FG and XeFG have their own inputs.",
+     "일반 Present 경로에서 사용하는 가이드입니다. 네이티브 FG와 XeFG에는 자체 입력이 있습니다."},
     {"Interface theme",
      "인터페이스 테마"},
     {"Restore default theme",

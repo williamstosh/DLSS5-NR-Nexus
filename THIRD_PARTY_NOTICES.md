@@ -194,9 +194,11 @@ RenoDX, ReShade, Dear ImGui, nlohmann/json, Streamline and DLSS SDK headers.
 `tools/package.ps1` obtains the applicable license texts from the commits in
 `host/lock.json`, preserves additional header copyright notices and includes
 them under `licenses/` alongside this notice and the original project license.
-The package does not redistribute the ReShade loader, NVIDIA runtime DLLs,
-models, SDK distributions or shader compiler binaries. Those dependencies
-remain subject to their own terms and are obtained separately.
+The package does not redistribute the ReShade loader, proprietary NVIDIA
+runtime/model files, complete SDK distributions or shader compiler binaries.
+Those dependencies remain subject to their own terms and are obtained separately.
+The temporal components bundle the redistributable runtime files and the
+Apache-licensed Small depth graph listed below.
 
 ## Menu interaction and visualization references
 
@@ -212,3 +214,26 @@ for measured-data visualization and compact status hierarchy. These are design
 references only: no source, renderer, screenshots, fonts or other assets from
 either project were copied into this menu change. NR Nexus retains its ReShade
 ImGui backend and existing processing architecture.
+
+## Temporal guides and independent frame-generation components
+
+Dependency versions, original-file identities and the converted model identity
+are pinned in `host/temporal-lock.json`. Setup downloads or reuses these exact
+inputs; large SDK distributions, weight files and generated binaries remain
+outside the source repository. Runtime/model files are included once in the
+player package rather than downloaded by a game's rendering thread.
+
+| Component | Exact source and terms | Distributed form and adaptation |
+| --- | --- | --- |
+| AMD FidelityFX SDK 1.1.4 | [Commit c6efa6bf7f2027b3ec94f28578bb5965eabb9e55](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55), MIT, Copyright (C) 2024 Advanced Micro Devices, Inc. | Optical Flow 1.1.2 and Frame Interpolation/Swapchain 1.1.3 APIs; SDK code linked into `nexus-temporal.dll` and the unmodified official `amd_fidelityfx_dx12.dll`. Nexus supplies resource, source-frame, guide and window adapters; the upstream algorithms are not rewritten. The Vulkan window target compiles the four pinned upstream swapchain sources unmodified. A local Vulkan dispatch shim and the required SDK format mappings in temporal/vk_sdk_formats.hpp preserve upstream MIT notices. The DX12 backend also preserves Microsoft's included MIT notice. |
+| ONNX Runtime DirectML 1.24.4 | [Microsoft.ML.OnnxRuntime.DirectML NuGet](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime.DirectML/1.24.4), source commit `2d924974ef147392ced8409d36bd6d2e7fcc8a74`, MIT and included third-party notices. | Unmodified Windows x64 `onnxruntime.dll`. DirectML is the built-in execution provider in this package; no CUDA/TensorRT provider is distributed. |
+| Microsoft DirectML 1.15.4 | [Microsoft.AI.DirectML NuGet](https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4). The binary uses the Microsoft DirectML Software License Terms; headers/build files use the separately supplied MIT license. | Unmodified `DirectML.dll`, distributed with this Windows game add-on under the terms permitting distribution in Windows/Xbox applications and games. The binary is not relicensed as MIT. |
+| WinPixEventRuntime 1.0.240308001 | [Official NuGet](https://www.nuget.org/packages/WinPixEventRuntime/1.0.240308001), MIT and included third-party notices. | Unmodified x64 `WinPixEventRuntime.dll` used by the FidelityFX backend. It is the same binary supplied in the pinned SDK. No PIX capture/debugger application is included. |
+| Depth Anything V2 Small | [Source commit a561b849ebae10a6f5ef49e26c83cbbcd36c71bf](https://github.com/DepthAnything/Depth-Anything-V2/tree/a561b849ebae10a6f5ef49e26c83cbbcd36c71bf), [official Small weights](https://huggingface.co/depth-anything/Depth-Anything-V2-Small), Apache-2.0. | The official Small weights (SHA-256 `715fade13be8f229f8a70cc02066f656f2423a59effd0579197bbf57860e1378`) are converted by `tools/export-temporal-depth.py` to a fixed `1x3x294x518`, opset-17 ONNX graph. Conversion and fixed input shape are adaptations. The original DINOv2 copyright notice is preserved. No Base/Large/Giant weights are included; their different licenses are not covered by Small's Apache terms. |
+| Microsoft Visual C++ x64 Release runtime 14.44.35211.0 | [Visual Studio 2022 distributable-code list](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution#visual-c-runtime-files) and the [Visual C++ Runtime 2015-2022 terms](https://visualstudio.microsoft.com/license-terms/vs2022-cruntime/). Redistribution is under the applicable Visual Studio license. | Four unmodified app-local files from `Microsoft.VC143.CRT`: `msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`. No compiler, SDK, debug CRT, installer or system-wide installation is included. |
+
+Original texts and notices are retained under `third_party/temporal/` in the
+source tree and `licenses/temporal/` in the binary package. Legal text is not
+translated. PyTorch, torchvision, ONNX, OpenCV and their exporter environment
+are build tools only; their binaries are not included in the player package.
+No Maxine VFG runtime or model is included.
