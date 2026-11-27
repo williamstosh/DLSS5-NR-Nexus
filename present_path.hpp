@@ -4587,9 +4587,19 @@ inline void UnhookNativePremiseBarriers() {
 #endif
 
 using NativeMediaClearFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, D3D12_CPU_DESCRIPTOR_HANDLE,
-                                                    const FLOAT[4], UINT, const D3D12_RECT*);
+                                                     const FLOAT[4], UINT, const D3D12_RECT*);
+using NativeMediaBeginPassFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList4*, UINT,
+                                                       const D3D12_RENDER_PASS_RENDER_TARGET_DESC*,
+                                                       const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC*, D3D12_RENDER_PASS_FLAGS);
 inline void* real_native_media_color_clear = nullptr;
+inline void* real_native_media_begin_pass = nullptr;
 inline detour_guard::Record native_media_color_clear_hook;
+inline detour_guard::Record native_media_begin_pass_hook;
+
+inline bool HasNativeMediaRecordingReset(ID3D12GraphicsCommandList* list) {
+  const auto* target = native_cmd_reset_target.load(std::memory_order_acquire);
+  return target != nullptr && target == (*reinterpret_cast<void***>(list))[kCmdSlotReset];
+}
 
 struct MediaColorViews {
   ID3D12Device* native = nullptr;
@@ -4651,52 +4661,74 @@ inline void ForgetMediaColorResource(reshade::api::device* device, reshade::api:
   }
 }
 
+inline void RecordNativeMediaColorClear(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE descriptor,
+                                        std::span<const D3D12_RECT> rects) {
+  if (descriptor.ptr == 0) return;
+  std::shared_lock lock(media_color_device_mutex);
+  const auto list_owner = media_color_lists.find(list);
+  if (list_owner == media_color_lists.end()) return;
+  auto* device = list_owner->second;
+  const auto owner = media_color_devices.find(device);
+  if (owner == media_color_devices.end() || !owner->second.registered_targets.contains(descriptor.ptr)) return;
+  const reshade::api::resource_view view{descriptor.ptr};
+
+  // Registration only proves the host knows this slot. Resolve the actual
+  // current view through the host after native Clear; RTV copies can rebind it.
+  const auto resource = device->get_resource_from_view(view);
+  if (resource.handle == 0) return;
+  const auto view_desc = device->get_resource_view_desc(view);
+  using View = reshade::api::resource_view_type;
+  if (view_desc.type != View::texture_2d && view_desc.type != View::texture_2d_array
+      && view_desc.type != View::texture_2d_multisample && view_desc.type != View::texture_2d_multisample_array) return;
+  auto* target = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(resource.handle));
+  const auto desc = target->GetDesc();
+  const auto mip = view_desc.texture.first_level;
+  const auto first = view_desc.texture.first_layer;
+  if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || mip >= desc.MipLevels
+      || first >= desc.DepthOrArraySize) return;
+  // ReShade's portable view description does not retain a plane index.
+  D3D12_FEATURE_DATA_FORMAT_INFO format{.Format = desc.Format};
+  if (FAILED(owner->second.native->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &format, sizeof(format)))
+      || format.PlaneCount != 1) return;
+  lock.unlock();
+  const auto inferred_default = view_desc.texture.layer_count == UINT32_MAX;
+  const auto array_view = view_desc.type == View::texture_2d_array || view_desc.type == View::texture_2d_multisample_array;
+  const auto layers = ((inferred_default || array_view)
+                           ? (std::min)(view_desc.texture.layer_count, static_cast<uint32_t>(desc.DepthOrArraySize) - first)
+                           : 1u);
+  for (uint32_t layer = 0; layer < layers; ++layer) {
+    temporal_media::native_color_writes.Clear(list,
+                                             {.handle = static_cast<uintptr_t>(resource.handle), .subresource = mip + ((first + layer) * desc.MipLevels)},
+                                             rects);
+  }
+}
+
 inline void STDMETHODCALLTYPE HookedNativeMediaColorClear(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE descriptor,
                                                           const FLOAT color[4], UINT rect_count, const D3D12_RECT* rects) {
   const PresentCommandScope clear_scope;
   reinterpret_cast<NativeMediaClearFn>(real_native_media_color_clear)(list, descriptor, color, rect_count, rects);
   if (!clear_scope.outermost || !temporal_media::registry.HasBindings()
-      || descriptor.ptr == 0 || color == nullptr || (rect_count != 0 && rects == nullptr)) return;
+      || color == nullptr || (rect_count != 0 && rects == nullptr) || !HasNativeMediaRecordingReset(list)) return;
   CallbackScope callback;
-  if (!callback) return;
-  GuardHook([&] {
-    if (SuppressCommandStateObservation()) return;
-    std::shared_lock lock(media_color_device_mutex);
-    const auto list_owner = media_color_lists.find(list);
-    if (list_owner == media_color_lists.end()) return;
-    auto* device = list_owner->second;
-    const auto owner = media_color_devices.find(device);
-    if (owner == media_color_devices.end() || !owner->second.registered_targets.contains(descriptor.ptr)) return;
-    const reshade::api::resource_view view{descriptor.ptr};
+  if (callback && !SuppressCommandStateObservation()) {
+    GuardHook([&] { RecordNativeMediaColorClear(list, descriptor, {rects, rect_count}); });
+  }
+}
 
-    // Registration only proves the host knows this slot. Resolve the actual
-    // current view through the host after native Clear; RTV copies can rebind it.
-    const auto resource = device->get_resource_from_view(view);
-    if (resource.handle == 0) return;
-    const auto view_desc = device->get_resource_view_desc(view);
-    using View = reshade::api::resource_view_type;
-    if (view_desc.type != View::texture_2d && view_desc.type != View::texture_2d_array
-        && view_desc.type != View::texture_2d_multisample && view_desc.type != View::texture_2d_multisample_array) return;
-    auto* target = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(resource.handle));
-    const auto desc = target->GetDesc();
-    const auto mip = view_desc.texture.first_level;
-    const auto first = view_desc.texture.first_layer;
-    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || mip >= desc.MipLevels
-        || first >= desc.DepthOrArraySize) return;
-    // ReShade's portable view description does not retain a plane index.
-    D3D12_FEATURE_DATA_FORMAT_INFO format{.Format = desc.Format};
-    if (FAILED(owner->second.native->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &format, sizeof(format)))
-        || format.PlaneCount != 1) return;
-    lock.unlock();
-    const auto inferred_default = view_desc.texture.layer_count == UINT32_MAX;
-    const auto array_view = view_desc.type == View::texture_2d_array || view_desc.type == View::texture_2d_multisample_array;
-    const auto layers = ((inferred_default || array_view)
-                             ? (std::min)(view_desc.texture.layer_count, static_cast<uint32_t>(desc.DepthOrArraySize) - first)
-                             : 1u);
-    for (uint32_t layer = 0; layer < layers; ++layer) {
-      temporal_media::native_color_writes.Clear(list,
-                                                {.handle = static_cast<uintptr_t>(resource.handle), .subresource = mip + ((first + layer) * desc.MipLevels)},
-                                                std::span<const D3D12_RECT>(rects, rect_count));
+inline void STDMETHODCALLTYPE HookedNativeMediaBeginPass(ID3D12GraphicsCommandList4* list, UINT count,
+    const D3D12_RENDER_PASS_RENDER_TARGET_DESC* colors, const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* depth,
+    D3D12_RENDER_PASS_FLAGS flags) {
+  const PresentCommandScope clear_scope;
+  reinterpret_cast<NativeMediaBeginPassFn>(real_native_media_begin_pass)(list, count, colors, depth, flags);
+  if (!clear_scope.outermost || colors == nullptr || !temporal_media::registry.HasBindings()
+      || !HasNativeMediaRecordingReset(list)) return;
+  CallbackScope callback;
+  if (!callback || SuppressCommandStateObservation()) return;
+  GuardHook([&] {
+    for (UINT index = 0; index < count; ++index) {
+      if (colors[index].BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR) {
+        RecordNativeMediaColorClear(list, colors[index].cpuDescriptor, {});
+      }
     }
   });
 }
@@ -4708,7 +4740,7 @@ inline void STDMETHODCALLTYPE HookedMixedCopyResource(ID3D12GraphicsCommandList*
   if (!copy_scope.outermost) return;
   CallbackScope callback;
   if (callback) GuardHook([&] {
-    if (!SuppressCommandStateObservation()) {
+    if (!SuppressCommandStateObservation() && HasNativeMediaRecordingReset(list)) {
       temporal_media::native_color_writes.Copy(list, source, destination, UINT32_MAX, UINT32_MAX, nullptr);
     }
     ObservePresentSourceCopy(list, source, destination, true);
@@ -4739,7 +4771,8 @@ inline void STDMETHODCALLTYPE HookedMixedCopyRegion(ID3D12GraphicsCommandList* l
   CallbackScope callback;
   if (callback) GuardHook([&] {
     if (x == 0 && y == 0 && z == 0 && source->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
-        && destination->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && !SuppressCommandStateObservation()) {
+        && destination->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && !SuppressCommandStateObservation()
+        && HasNativeMediaRecordingReset(list)) {
       temporal_media::native_color_writes.Copy(list, source->pResource, destination->pResource,
           source->SubresourceIndex, destination->SubresourceIndex, box);
     }
@@ -4762,6 +4795,18 @@ inline bool InstallMixedPresentCopyHooks(ID3D12GraphicsCommandList* list, [[mayb
   std::lock_guard lock(mixed_copy_hook_mutex);
   renodx::utils::directx::NativeFromReShadeProxy(&list);
   if (list == nullptr) return false;
+  InstallNativeCmdReset(list);
+  if (native_media_begin_pass_hook.target == nullptr) {
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList4> render_pass_list;
+    if (SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&render_pass_list)))) {
+      constexpr size_t BEGIN_RENDER_PASS_SLOT = 68;
+      real_native_media_begin_pass = (*reinterpret_cast<void***>(render_pass_list.Get()))[BEGIN_RENDER_PASS_SLOT];
+      const detour_guard::Hook hook{.name = "D3D12 native media render-pass load clear", .real = &real_native_media_begin_pass,
+                                    .detour = reinterpret_cast<void*>(&HookedNativeMediaBeginPass), .record = &native_media_begin_pass_hook};
+      size_t failed = 0;
+      detour_guard::AttachAll(std::span(&hook, 1), &failed);
+    }
+  }
   if (native_media_color_clear_hook.target == nullptr) {
     constexpr size_t CLEAR_TARGET_SLOT = 48;
     real_native_media_color_clear = (*reinterpret_cast<void***>(list))[CLEAR_TARGET_SLOT];
@@ -4801,6 +4846,8 @@ inline void UnhookMixedPresentCopyHooks() {
   UnhookNativePremiseBarriers();
 #endif
   std::lock_guard lock(mixed_copy_hook_mutex);
+  detour_guard::Detach({.name = "D3D12 native media render-pass load clear", .real = &real_native_media_begin_pass,
+                       .detour = reinterpret_cast<void*>(&HookedNativeMediaBeginPass), .record = &native_media_begin_pass_hook});
   detour_guard::Detach({.name = "D3D12 native media color clear", .real = &real_native_media_color_clear, .detour = reinterpret_cast<void*>(&HookedNativeMediaColorClear), .record = &native_media_color_clear_hook});
   if (!mixed_copy_hooks_installed) return;
   std::lock_guard transaction(renodx::utils::vtable::TransactionMutex());

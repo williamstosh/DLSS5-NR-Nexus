@@ -21565,6 +21565,11 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeatureSlot(
 
 
 inline void* real_cmd_reset = nullptr;
+inline void* real_native_cmd_reset = nullptr;
+inline detour_guard::Record native_cmd_reset_hook;
+inline std::mutex native_cmd_reset_mutex;
+inline std::atomic<void*> native_cmd_reset_target{nullptr};
+inline std::atomic_bool native_cmd_reset_updates_shadow{false};
 inline void* real_native_cmd_close = nullptr;
 inline constexpr uint32_t kNativeCmdCloseSlot = 9;
 inline void* real_cmd_clear_state = nullptr;
@@ -21823,46 +21828,80 @@ inline HRESULT STDMETHODCALLTYPE HookedNativeCmdClose(ID3D12GraphicsCommandList*
   return result;
 }
 
-inline HRESULT STDMETHODCALLTYPE HookedCmdReset(
-    ID3D12GraphicsCommandList* command_list,
-    ID3D12CommandAllocator* allocator,
-    ID3D12PipelineState* initial_state) {
+inline void ObserveCmdResetState(ID3D12GraphicsCommandList* command_list,
+                                 ID3D12PipelineState* initial_state, HRESULT result) {
+  if (SUCCEEDED(result)) {
+    // Only a successful Reset closes the recording and supplies a new
+    // deterministic compute baseline.
+    const auto* native_list = submission::OnCommandListReset(command_list);
+    for (auto& watched : present_source_lists) {
+      auto* list = watched.load(std::memory_order_relaxed);
+      if (list == native_list) {
+        watched.compare_exchange_strong(list, nullptr, std::memory_order_release, std::memory_order_relaxed);
+      }
+    }
+    WriteShadowBaseline(command_list, initial_state, "ResetBaseline");
+  } else {
+    EraseListShadow(command_list);
+  }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (NativePremiseEnabled()) {
+    if (auto observe = native_premise_reset.load()) {
+      observe(command_list, SUCCEEDED(result));
+    }
+  }
+#endif
+}
+
+inline HRESULT STDMETHODCALLTYPE HookedCmdReset(ID3D12GraphicsCommandList* command_list,
+                                                ID3D12CommandAllocator* allocator,
+                                                ID3D12PipelineState* initial_state) {
   NoteCmdHookEntered(kCmdSlotReset);
-  const HRESULT result = reinterpret_cast<CmdResetFn>(real_cmd_reset)(
-      command_list, allocator, initial_state);
+  const auto result = reinterpret_cast<CmdResetFn>(real_cmd_reset)(command_list, allocator, initial_state);
+  GuardHook([&] { ObserveCmdResetState(command_list, initial_state, result); });
+  return result;
+}
+
+inline HRESULT STDMETHODCALLTYPE HookedNativeCmdReset(ID3D12GraphicsCommandList* command_list,
+                                                      ID3D12CommandAllocator* allocator,
+                                                      ID3D12PipelineState* initial_state) {
+  const bool updates_shadow = native_cmd_reset_updates_shadow.load(std::memory_order_acquire);
+  if (updates_shadow) {
+    NoteCmdHookEntered(kCmdSlotReset);
+  }
+  const auto result = reinterpret_cast<CmdResetFn>(real_native_cmd_reset)(command_list, allocator, initial_state);
   GuardHook([&] {
     if (SUCCEEDED(result)) {
-      // A successful Reset discards the recording and returns the list to its
-      // initial state: the submission-use generation closes (replay
-      // impossible; earlier submitted generations keep waiting for their
-      // completion proofs - see submission_tracker.hpp), and the shadow
-      // records the deterministic post-Reset baseline (PSO = the argument,
-      // everything else unbound) instead of dropping to unknown.
-      const auto* native_list = submission::OnCommandListReset(command_list);
-      temporal_media::native_color_writes.Forget(native_list);
-      // End observations of this recording, including Resets through a
-      // proxy. A sealed source keeps its original submission receipt.
-      for (auto& watched : present_source_lists) {
-        auto* list = watched.load(std::memory_order_relaxed);
-        if (list == native_list) {
-          watched.compare_exchange_strong(list, nullptr, std::memory_order_release, std::memory_order_relaxed);
-        }
-      }
-      WriteShadowBaseline(command_list, initial_state, "ResetBaseline");
-    } else {
-      // A failed Reset leaves the list state undefined from the observer's
-      // perspective; unknown is the only safe shadow.
-      EraseListShadow(command_list);
+      temporal_media::native_color_writes.Forget(command_list);
     }
-#if defined(NR_NEXUS_DEV_CONTROL)
-    if (NativePremiseEnabled()) {
-      if (auto observe = native_premise_reset.load()) {
-        observe(command_list, SUCCEEDED(result));
-      }
+    if (updates_shadow) {
+      ObserveCmdResetState(command_list, initial_state, result);
     }
-#endif
   });
   return result;
+}
+
+inline bool InstallNativeCmdReset(ID3D12GraphicsCommandList* native) {
+  if (native == nullptr) return false;
+  auto* target = (*reinterpret_cast<void***>(native))[kCmdSlotReset];
+  std::lock_guard lock(native_cmd_reset_mutex);
+  if (auto* active = native_cmd_reset_target.load(std::memory_order_relaxed); active != nullptr) {
+    return active == target;
+  }
+  real_native_cmd_reset = target;
+  const detour_guard::Hook hook{.name = "D3D12 native command recording reset", .real = &real_native_cmd_reset,
+                               .detour = reinterpret_cast<void*>(&HookedNativeCmdReset), .record = &native_cmd_reset_hook};
+  size_t failed = 0;
+  if (detour_guard::AttachAll(std::span(&hook, 1), &failed) != 1) return false;
+  native_cmd_reset_target.store(target, std::memory_order_release);
+  return true;
+}
+
+inline void UnhookNativeCmdReset() {
+  std::lock_guard lock(native_cmd_reset_mutex);
+  if (native_cmd_reset_target.exchange(nullptr, std::memory_order_acq_rel) == nullptr) return;
+  detour_guard::Detach({.name = "D3D12 native command recording reset", .real = &real_native_cmd_reset,
+                       .detour = reinterpret_cast<void*>(&HookedNativeCmdReset), .record = &native_cmd_reset_hook});
 }
 
 inline void STDMETHODCALLTYPE HookedCmdClearState(
@@ -22403,10 +22442,18 @@ inline bool InstallCommandListStateHooks(ID3D12GraphicsCommandList* command_list
       return false;
     }
   }
-  real_cmd_reset = targets[kCmdSlotReset];
   auto* native_list = command_list;
   renodx::utils::directx::NativeFromReShadeProxy(&native_list);
-  real_native_cmd_close = (*reinterpret_cast<void***>(native_list))[kNativeCmdCloseSlot];
+  auto** native_table = *reinterpret_cast<void***>(native_list);
+  const bool native_reset = targets[kCmdSlotReset] == native_table[kCmdSlotReset];
+  if (native_reset && !InstallNativeCmdReset(native_list)) {
+    DeferCmdHookRetry();
+    return false;
+  }
+  // Keep the legacy proxy Reset's exact shadow key (the striped mode uses
+  // this face directly). Raw state and media share the same native Reset.
+  real_cmd_reset = (native_reset ? nullptr : targets[kCmdSlotReset]);
+  real_native_cmd_close = native_table[kNativeCmdCloseSlot];
   real_cmd_clear_state = targets[kCmdSlotClearState];
   real_cmd_set_pipeline_state = targets[kCmdSlotSetPipelineState];
   real_cmd_execute_bundle = targets[kCmdSlotExecuteBundle];
@@ -22432,7 +22479,7 @@ inline bool InstallCommandListStateHooks(ID3D12GraphicsCommandList* command_list
   if (detours_installed) {
     DetourUpdateThread(GetCurrentThread());
     detours_installed =
-        DetourAttach(&real_cmd_reset, &HookedCmdReset) == NO_ERROR
+        (native_reset || DetourAttach(&real_cmd_reset, &HookedCmdReset) == NO_ERROR)
         && DetourAttach(&real_native_cmd_close, &HookedNativeCmdClose) == NO_ERROR
         && DetourAttach(&real_cmd_clear_state, &HookedCmdClearState) == NO_ERROR
         && DetourAttach(&real_cmd_set_pipeline_state, &HookedCmdSetPipelineState)
@@ -22495,6 +22542,7 @@ inline bool InstallCommandListStateHooks(ID3D12GraphicsCommandList* command_list
       renodx::utils::directx::NativeFromReShadeProxy(&native_list),
       std::memory_order_relaxed);
   cmd_hooks_installed = true;
+  native_cmd_reset_updates_shadow.store(native_reset, std::memory_order_release);
 
   // Install-time positive control, per hook (R2).  A commit that returns
   // NO_ERROR says the transaction succeeded, not that every function was
@@ -22506,7 +22554,7 @@ inline bool InstallCommandListStateHooks(ID3D12GraphicsCommandList* command_list
   // from an assumption into a measurement that the load line reports.
   unsigned detoured = 0;
   const void* const post_commit[] = {
-      real_cmd_reset,
+      (native_reset ? real_native_cmd_reset : real_cmd_reset),
       real_cmd_clear_state,
       real_cmd_set_pipeline_state,
       real_cmd_execute_bundle,
@@ -22568,7 +22616,7 @@ inline void UnhookCommandListStateHooks() {
   if (detours_detached) {
     DetourUpdateThread(GetCurrentThread());
     detours_detached =
-        DetourDetach(&real_cmd_reset, &HookedCmdReset) == NO_ERROR
+        (real_cmd_reset == nullptr || DetourDetach(&real_cmd_reset, &HookedCmdReset) == NO_ERROR)
         && DetourDetach(&real_native_cmd_close, &HookedNativeCmdClose) == NO_ERROR
         && DetourDetach(&real_cmd_clear_state, &HookedCmdClearState) == NO_ERROR
         && DetourDetach(&real_cmd_set_pipeline_state, &HookedCmdSetPipelineState)
@@ -22609,6 +22657,7 @@ inline void UnhookCommandListStateHooks() {
     // keeps them (and the shadow) installed.  Detaching them there nulled
     // every real_cmd_* under a game thread still inside a hook body, which
     // then called through null.
+    native_cmd_reset_updates_shadow.store(false, std::memory_order_release);
     cmd_hooks_installed = false;
     cmd_hooks_attempted = false;
     real_cmd_reset = nullptr;
@@ -29677,9 +29726,9 @@ inline void OnPresent(
   if (shutting_down.load(std::memory_order_acquire)) return;
   CancelLateBridgePresent(swapchain);
   GuardHook([&] {
-    ObserveTemporalApplication(queue, swapchain);
     BeginOrdinaryPresentAttempt(queue, swapchain, source, destination, dirty_rect_count, dirty_rects);
   });
+  GuardHook([&] { ObserveTemporalApplication(queue, swapchain); });
   StartAsyncAutoscalePreparation();
   // Bind to the selected runtime's device and first backbuffer, rather than
   // interleaving different swapchains or treating lifecycle ticks as presents.
@@ -37597,6 +37646,7 @@ inline void DetachLite() {
   CancelAsyncAutoscalePreparation();
   UnhookMixedPresentCopyHooks();
   UnhookCommandListStateHooks();
+  UnhookNativeCmdReset();
   UnhookDeviceStateHooks();
   UnhookQueueCompletionHooks();
   UnhookInstalledDetours();
@@ -37935,7 +37985,17 @@ inline void RegisterReShadeCallbacks() {
 
   reshade::register_event<reshade::addon_event::create_device>(internal::OnCreateTemporalDevice);
   reshade::register_event<reshade::addon_event::init_device>(internal::OnInitDevice);
-  reshade::register_event<reshade::addon_event::init_command_list>(internal::RememberMediaColorList);
+  reshade::register_event<reshade::addon_event::init_command_list>(
+      +[](reshade::api::command_list* commands) {
+        internal::RememberMediaColorList(commands);
+        if (commands == nullptr || !internal::hooks_enabled.load(std::memory_order_relaxed)) return;
+        auto* device = commands->get_device();
+        if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12) return;
+        auto* native = reinterpret_cast<ID3D12GraphicsCommandList*>(commands->get_native());
+        if (native == nullptr || native->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+        // Media color lineage is also needed by applications with no native SR.
+        internal::GuardHook([&] { internal::InstallMixedPresentCopyHooks(native); });
+      });
   reshade::register_event<reshade::addon_event::init_resource_view>(internal::RememberMediaColorView);
   reshade::register_event<reshade::addon_event::destroy_resource>(
       +[](reshade::api::device* device, reshade::api::resource resource) {

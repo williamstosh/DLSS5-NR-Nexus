@@ -46,10 +46,20 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       || queue->get_device() == nullptr || swapchain->get_back_buffer_count() == 0) return;
   const auto api = queue->get_device()->get_api();
   if (api != reshade::api::device_api::d3d12 && api != reshade::api::device_api::d3d11) return;
+  std::shared_ptr<temporal_backend::client::Module> module;
+  {
+    std::shared_lock lock(temporal_backend::client::modules.mutex);
+    module = temporal_backend::client::modules.current;
+  }
+  // Without the companion there is no consumer for the new source. Keep
+  // the ordinary Present evidence and its existing adaptive path unchanged.
+  if (module == nullptr) return;
+
   const auto color = swapchain->get_current_back_buffer();
+  if (color.handle == 0) return;
   const auto output = output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), color.handle);
   if (!output) return;
-  if (api == reshade::api::device_api::d3d12 && color.handle != 0
+  if (api == reshade::api::device_api::d3d12
       && !temporal_resource_device_installed.load(std::memory_order_acquire)
       && (independent_fg_enabled.load(std::memory_order_relaxed) != 0
           || (enabled.load(std::memory_order_relaxed)
@@ -68,8 +78,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         // The code-only repair must remain reachable until process exit.
         real_temporal_resource_device = get_device;
         const std::array hooks{detour_guard::Hook{.name = "DirectML resource identity",
-            .real = &real_temporal_resource_device, .detour = reinterpret_cast<void*>(&GetTemporalResourceDevice),
-            .record = &temporal_resource_device_record}};
+                                                  .real = &real_temporal_resource_device,
+                                                  .detour = reinterpret_cast<void*>(&GetTemporalResourceDevice),
+                                                  .record = &temporal_resource_device_record}};
         size_t failed = 0;
         temporal_resource_device_installed.store(detour_guard::AttachAll(hooks, &failed) == hooks.size(),
                                                  std::memory_order_release);
@@ -79,17 +90,25 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
   auto* frontend = reinterpret_cast<IDXGISwapChain4*>(swapchain->get_native());
   bool own_window = false;
   if (independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
-    std::shared_lock lock(temporal_backend::client::modules.mutex);
-    if (const auto& module = temporal_backend::client::modules.current; module != nullptr) {
-      const auto owns = (api == reshade::api::device_api::d3d12 ? module->owns_frontend12 : module->owns_frontend11);
-      own_window = owns != nullptr && owns(frontend);
-    }
+    const auto owns = (api == reshade::api::device_api::d3d12 ? module->owns_frontend12 : module->owns_frontend11);
+    own_window = owns != nullptr && owns(frontend);
   }
   const bool provider_consumer = api == reshade::api::device_api::d3d12
                                  && independent_fg_enabled.load(std::memory_order_relaxed) != 0
                                  && fg::xefg::HasSourceTemporalFeed(output);
-  const auto desc = queue->get_device()->get_resource_desc(color);
-  if (desc.texture.width == 0 || desc.texture.height == 0) return;
+  uint32_t width = 0, height = 0;
+  if (api == reshade::api::device_api::d3d12) {
+    const auto desc = reinterpret_cast<ID3D12Resource*>(color.handle)->GetDesc();
+    if (desc.Width > UINT32_MAX || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return;
+    width = static_cast<uint32_t>(desc.Width);
+    height = desc.Height;
+  } else {
+    D3D11_TEXTURE2D_DESC desc{};
+    reinterpret_cast<ID3D11Texture2D*>(color.handle)->GetDesc(&desc);
+    width = desc.Width;
+    height = desc.Height;
+  }
+  if (width == 0 || height == 0) return;
   const auto space = swapchain->get_color_space();
   const auto now = SteadyNowNs();
   if (api == reshade::api::device_api::d3d11) {
@@ -167,7 +186,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                                                         .sequence = stream.application_sequence,
                                                         .output_epoch = output.generation},
                                              .time = {.ticks = now},
-                                             .region = {.width = desc.texture.width, .height = desc.texture.height},
+                                             .region = {.width = width, .height = height},
                                              .encoding = (space == reshade::api::color_space::hdr10_pq ? temporal_guides::Encoding::PQ
                                                           : space == reshade::api::color_space::scrgb  ? temporal_guides::Encoding::SCRGB
                                                                                                        : temporal_guides::Encoding::SDR)};

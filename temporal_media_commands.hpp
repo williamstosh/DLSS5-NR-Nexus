@@ -7,6 +7,7 @@
 #include <d3d12.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <mutex>
@@ -34,6 +35,7 @@ class RecordedColorWrites {
 
   std::shared_mutex mutex_;
   std::unordered_map<const ID3D12CommandList*, std::vector<Write>> writes_;
+  std::atomic_bool has_writes_{false};
 
  public:
   // The native copy boundary has already recorded the operation. A later
@@ -63,6 +65,7 @@ class RecordedColorWrites {
       target.emplace_back(CopyWrite{.source = {reinterpret_cast<uintptr_t>(source), src_sub},
                                     .destination = {reinterpret_cast<uintptr_t>(destination), dst_sub},
                                     .extent = {.width = width, .height = height}});
+      has_writes_.store(true, std::memory_order_release);
     }
   }
 
@@ -73,11 +76,16 @@ class RecordedColorWrites {
     std::unique_lock lock(mutex_);
     writes_[list].emplace_back(ClearWrite{
         .destination = target, .rectangles = {rectangles.begin(), rectangles.end()}});
+    has_writes_.store(true, std::memory_order_release);
   }
 
   void Forget(const ID3D12CommandList* list) {
+    if (!has_writes_.load(std::memory_order_acquire)) return;
     std::unique_lock lock(mutex_);
     writes_.erase(list);
+    if (writes_.empty()) {
+      has_writes_.store(false, std::memory_order_release);
+    }
   }
 
   void Submit(uint32_t count, ID3D12CommandList* const* lists) {
