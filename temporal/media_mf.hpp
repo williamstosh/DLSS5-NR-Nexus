@@ -923,6 +923,10 @@ inline void ObserveSample(const ReaderToken& token, DWORD stream, DWORD flags, L
     resources.push_back(resource);
   }
   if (resources.empty()) return;
+  UINT64 decode_timestamp = 0;
+  if (metadata.public_pts && SUCCEEDED(sample->GetUINT64(MFSampleExtension_DecodeTimestamp, &decode_timestamp))) {
+    metadata.decode_timestamp_100ns = decode_timestamp;
+  }
   std::shared_lock lock(state.mutex);
   if (!state.installed || !std::ranges::any_of(state.readers, [&](const Reader& reader) { return reader.token == token; })) return;
   // A completed sample can only publish into the exact reader lifetime/revision

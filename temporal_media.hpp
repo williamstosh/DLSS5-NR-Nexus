@@ -37,6 +37,7 @@ struct Metadata {
   uint64_t sample = 0;
   guides::Time time;
   std::optional<int64_t> duration_100ns;
+  std::optional<uint64_t> decode_timestamp_100ns;
   guides::Rect aperture;
   uint32_t rotation = 0;
   float aperture_fraction_x = 0.f;
@@ -135,6 +136,10 @@ class Registry {
     uint64_t minimum_epoch = 1;
     std::optional<ClockSample> clock;
   };
+  struct PresentedTimestamp {
+    guides::Time time;
+    std::optional<uint64_t> decode_timestamp_100ns;
+  };
   struct Display {
     uint64_t source = 0;
     output_framerate::OutputIdentity output;
@@ -142,7 +147,7 @@ class Registry {
     uint64_t sequence = 0;
     uint64_t last_sample = 0;
     uint64_t last_epoch = 0;
-    std::optional<int64_t> last_pts;
+    std::optional<PresentedTimestamp> last_presented_timestamp;
     std::optional<BodyEvidence> body;
   };
   struct Binding {
@@ -352,7 +357,7 @@ class Registry {
     if (new_epoch) {
       display->generation = ++next_generation_;
       display->sequence = 0;
-      display->last_pts.reset();
+      display->last_presented_timestamp.reset();
       display->body.reset();
     }
     bool repeated = !new_epoch && display->last_sample == metadata.sample;
@@ -373,10 +378,24 @@ class Registry {
       if (!repeated) {
         display->body = body;
       }
-    } else if (display->last_epoch == metadata.epoch && display->last_pts) {
-      // Sample arrival order is not presentation order. This comparison occurs
-      // only when that resource is actually associated with the displayed body.
-      if (metadata.time.ticks < *display->last_pts) {
+    } else if (const auto& last = display->last_presented_timestamp) {
+      // Compare only after a real decoded body reaches this output. Another
+      // decoder, stream, or seek does not own this presentation timeline.
+      const bool same_time_base = metadata.time.numerator == last->time.numerator
+                                  && metadata.time.denominator == last->time.denominator;
+      bool earlier = same_time_base && metadata.time.ticks < last->time.ticks;
+      if (!same_time_base) {
+        const auto current_time = metadata.time.Seconds();
+        const auto previous_time = last->time.Seconds();
+        earlier = current_time && previous_time && *current_time < *previous_time;
+      }
+      if (same_time_base && metadata.time.ticks == last->time.ticks) {
+        const bool different_decode = metadata.decode_timestamp_100ns && last->decode_timestamp_100ns
+                                      && metadata.decode_timestamp_100ns != last->decode_timestamp_100ns;
+        // A new sample wrapper/surface does not advance the same slot. DTS,
+        // when both deliveries provide it, only distinguishes coded pictures.
+        repeated |= !different_decode;
+      } else if (earlier) {
         display->generation = ++next_generation_;
         display->sequence = 0;
         binding->metadata.discontinuity = true;
@@ -401,7 +420,14 @@ class Registry {
     result.repeated = repeated;
     display->last_sample = metadata.sample;
     display->last_epoch = metadata.epoch;
-    if (metadata.public_pts) display->last_pts = metadata.time.ticks;
+    if (!metadata.public_pts) {
+      display->last_presented_timestamp.reset();
+    } else if (!repeated || !display->last_presented_timestamp) {
+      display->last_presented_timestamp = PresentedTimestamp{
+          .time = metadata.time, .decode_timestamp_100ns = metadata.decode_timestamp_100ns};
+    } else if (metadata.decode_timestamp_100ns) {
+      display->last_presented_timestamp->decode_timestamp_100ns = metadata.decode_timestamp_100ns;
+    }
     binding->use = ++use_;
     return result;
   }

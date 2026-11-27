@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <thread>
@@ -115,8 +116,11 @@ int wmain(int argc, wchar_t** argv) {
   const auto source = registry.Open(41, 0);
   const auto unrelated = registry.Open(42, 0);
   guides::Sequence sequence;
-  const auto observe = [&](uint64_t id, media::Resource resource, int64_t pts, bool cut) {
-    registry.Decoded(id, resource, {.time = {.ticks = pts, .numerator = 1, .denominator = 1000}, .aperture = application.region, .discontinuity = cut, .public_pts = true});
+  const auto observe = [&](uint64_t id, media::Resource resource, int64_t pts, bool cut,
+                           std::optional<uint64_t> decode_timestamp = std::nullopt) {
+    registry.Decoded(id, resource, {.time = {.ticks = pts, .numerator = 1, .denominator = 1000},
+                                    .decode_timestamp_100ns = decode_timestamp,
+                                    .aperture = application.region, .discontinuity = cut, .public_pts = true});
     registry.Transfer(resource, {.handle = 99}, application.region, true);
     return registry.Resolve({.handle = 99}, application);
   };
@@ -128,7 +132,21 @@ int wmain(int argc, wchar_t** argv) {
   auto repeated = registry.Resolve({.handle = 99}, application);
   check(repeated.repeated && sequence.Observe(repeated.frame) == guides::Observation::REPEATED,
         "repeated output does not advance content or estimator history");
+  media::PresentationTiming relative_clock;
+  const auto first_moment = relative_clock.Map(first, 500'000, 10'000'000);
+  const auto reissued = observe(source, {.handle = 11}, 0, false);
+  check(reissued.associated && reissued.metadata.sample != first.metadata.sample && reissued.repeated
+            && reissued.frame.source.sequence == first.frame.source.sequence
+            && reissued.frame.source.generation == first.frame.source.generation
+            && sequence.Observe(reissued.frame) == guides::Observation::REPEATED
+            && sequence.accepted == 1,
+        "same decoder timeline slot reissued on a new surface does not advance content or reset history");
+  check(relative_clock.Map(reissued, 950'000, 10'000'000).base_due_qpc == first_moment.base_due_qpc
+            && first_moment.base_due_qpc == 500'000,
+        "a delayed repeat keeps the original relative presentation deadline");
   const auto second = observe(source, {.handle = 10}, 40, false);
+  check(relative_clock.Map(second, 1'050'000, 10'000'000).base_due_qpc == 900'000,
+        "next true PTS uses the original clock anchor after the duplicate");
   check(sequence.Observe(second.frame) == guides::Observation::NEW_FRAME && sequence.pair.continuous,
         "A0 to B40 advances exactly once");
   registry.Reset(41);
@@ -149,6 +167,25 @@ int wmain(int argc, wchar_t** argv) {
         "another output never advances the first output content counter");
   const auto other = observe(unrelated, {.handle = 20}, 40, false);
   check(other.frame.source.source != fourth.frame.source.source, "equal PTS from another decoder never aliases source identity");
+  const auto parallel_stream = observe(registry.Open(41, 1), {.handle = 21}, 40, false);
+  check(!parallel_stream.repeated && parallel_stream.frame.source.source != fourth.frame.source.source,
+        "equal PTS from another stream of the same decoder keeps independent identity");
+  const auto coded = observe(unrelated, {.handle = 22}, 80, false, 1'000'000);
+  const auto without_decode_stamp = observe(unrelated, {.handle = 23}, 80, false);
+  const auto coded_reissue = observe(unrelated, {.handle = 24}, 80, false, 1'000'000);
+  const auto distinct_coded = observe(unrelated, {.handle = 25}, 80, false, 1'400'000);
+  guides::Sequence equal_time;
+  const auto before_same_time = equal_time.Observe(coded.frame);
+  const auto at_same_time = equal_time.Observe(distinct_coded.frame);
+  check(without_decode_stamp.repeated && coded_reissue.repeated && !distinct_coded.repeated
+            && before_same_time == guides::Observation::NEW_FRAME && at_same_time == guides::Observation::NEW_FRAME
+            && distinct_coded.frame.source.sequence == coded.frame.source.sequence + 1
+            && !distinct_coded.frame.discontinuity && !equal_time.pair.continuous,
+        "known distinct coded pictures at one PTS keep both bases without a zero-duration interpolation or a marked cut");
+  const auto marked_cut = observe(unrelated, {.handle = 26}, 80, true, 1'400'000);
+  check(!marked_cut.repeated && marked_cut.frame.discontinuity
+            && marked_cut.frame.source.generation != distinct_coded.frame.source.generation,
+        "explicit source discontinuity restarts even when PTS and DTS both match");
   check(!registry.Transfer({.handle = 20}, {.handle = 99}, application.region, false)
             && !registry.Resolve({.handle = 99}, application).associated,
         "video sampled as an icon or unproven compositor is not the scene body");
@@ -213,6 +250,10 @@ int wmain(int argc, wchar_t** argv) {
   check(!image_registry.HasBindings() && !image_registry.Inspect(image_slices[1]),
         "whole image retirement drops all subresource lineage and returns to no copy work");
 
+  if (argc == 2 && std::wstring_view(argv[1]) == L"--cpu") {
+    std::cout << "CPU temporal_media checks=" << checks << " failures=" << failures << '\n';
+    return failures == 0 ? 0 : 1;
+  }
   if (argc < 2 || std::filesystem::path(argv[1]).root_name() != L"D:") {
     std::cerr << "Native MF test requires a D: output MP4 path\n";
     return 2;

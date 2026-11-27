@@ -110,6 +110,25 @@ int main() {
   playback.metadata.public_pts = false;
   check(timing.Map(playback, 100'000, 1'000).base_due_qpc == 0,
         "no PTS does not invent a display deadline");
+  media_contract::Registry reader;
+  const auto reader_source = reader.Open(19, 0);
+  const auto delivered = [&](uintptr_t handle, int64_t pts) {
+    const media_contract::Resource color{.handle = handle};
+    reader.Decoded(reader_source, color, {.time = {.ticks = pts, .numerator = 1, .denominator = 1000},
+                                          .aperture = first.region, .public_pts = true});
+    return reader.Resolve(color, first);
+  };
+  temporal::Sequence media_sequence;
+  const auto media_first = delivered(21, 0);
+  const auto media_repeat = delivered(22, 0);
+  const auto media_next = delivered(23, 40);
+  check(media_sequence.Observe(media_first.frame) == temporal::Observation::NEW_FRAME
+            && media_repeat.metadata.sample != media_first.metadata.sample && media_repeat.repeated
+            && temporal::SameContent(media_first.frame, media_repeat.frame)
+            && media_sequence.Observe(media_repeat.frame) == temporal::Observation::REPEATED
+            && media_sequence.Observe(media_next.frame) == temporal::Observation::NEW_FRAME
+            && media_sequence.accepted == 2 && media_sequence.pair.continuous,
+        "reissued public media PTS on a different resource preserves sequence and the next pair");
   namespace nexus = renodx::addons::dlss5;
   nexus::FunnelInputs window;
   window.hooks_enabled = window.nr_enabled = window.runtime_available = true;
