@@ -480,7 +480,7 @@
         ["fg_native.hpp", "submission::OnCommandListReset(slot.list);"],
         ["fg_native.hpp", "if (stream.awaiting_xefg_delivery || keep_resources)"],
         ["present_path.hpp", "const auto write_access = fg::xefg::QueryOrdinaryPresent("],
-        ["fg_xefg.hpp", "access.requires_off_turn = service_requested;"],
+        ["fg_xefg.hpp", "access.requires_off_turn = service_requested && !temporal_owned;"],
         ["present_path.hpp", "Domain::FINAL_PRESENT && write_access.requires_off_turn)"],
         ["present_path.hpp", "fg::xefg::CurrentOrdinaryOffPresent()"],
         ["present_path.hpp", "fg::xefg::MatchesOrdinaryOffAccess(*turn, write_access)"],
