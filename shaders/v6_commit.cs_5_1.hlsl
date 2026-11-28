@@ -96,6 +96,19 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
       // PQ's existing encoder bounds both ends of the target gamut. Work on
       // that same baseline inside it; scRGB and extended sRGB stay unbounded.
       result = KeepCurrentChroma(pq ? saturate(result) : result, source, luma_weights, pq);
+      if (Encoding == 1u) {
+        const float source_luma = dot(source, luma_weights);
+        const float edited_luma = dot(result, luma_weights);
+        const uint2 luma_exponents = asuint(float2(source_luma, edited_luma)) & 0x7F800000u;
+        if (all(luma_exponents != 0x7F800000u) && source_luma > 1e-6 && edited_luma > 1e-6) {
+          // Fade the suspect luminance toward the current image without changing chromaticity.
+          const float3 restored = result * (0.5 + 0.5 * (source_luma / edited_luma));
+          // Keep negative scRGB channels and highlights; retain the existing edit if scaling would overflow FP16.
+          if (all(abs(restored) <= 65504.0)) {
+            result = restored;
+          }
+        }
+      }
     }
   }
 #ifdef DLSS5_HDR_CAPTURE
