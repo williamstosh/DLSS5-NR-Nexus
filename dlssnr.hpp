@@ -26489,7 +26489,13 @@ inline void OnInitDevice(reshade::api::device* device) {
         temporal_backend::opti_ffx::Configure(module->image, library.c_str());
       }
     }
-    temporal_media::mf::Install();
+    temporal_media::mf::Install([]() noexcept {
+      return temporal_callbacks_active.load(std::memory_order_acquire)
+             && hooks_enabled.load(std::memory_order_relaxed)
+             && (independent_fg_enabled.load(std::memory_order_relaxed) != 0
+                 || (enabled.load(std::memory_order_relaxed)
+                     && hook_point.load(std::memory_order_relaxed) == kHookPresent));
+    });
     if (device->get_api() == reshade::api::device_api::d3d12) {
       RememberMediaColorDevice(device);
     }

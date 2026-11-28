@@ -43,6 +43,7 @@
 namespace renodx::addons::dlss5::temporal_media::mf {
 
 using Microsoft::WRL::ComPtr;
+using BodySamplingDemand = bool (*)() noexcept;
 
 struct Status {
   uint64_t samples = 0;
@@ -180,6 +181,7 @@ struct State {
   std::vector<Engine> engines;
   std::vector<Decode> decoding;
   std::array<BodySlot, 4> body_slots;
+  std::atomic<BodySamplingDemand> body_sampling_needed{nullptr};
   std::atomic_uint32_t bodies_pending{0};
   std::atomic_uint64_t bodies_queued{0}, bodies_read{0};
   // Slots refer to distinct function bodies, not the number of live readers.
@@ -286,6 +288,8 @@ inline bool AttachMethod(size_t kind, void* target, std::span<void* const> callb
 
 inline void QueueBody(ID3D11DeviceContext* context, ID3D11Texture2D* texture, Resource resource) {
   if (!state.installed) return;
+  const auto body_sampling_needed = state.body_sampling_needed.load(std::memory_order_acquire);
+  if (body_sampling_needed == nullptr || !body_sampling_needed()) return;
   const auto image = registry.Inspect(resource);
   if (!image || image->metadata.public_pts || image->metadata.confirmed_body_token != 0 || image->body_evidence) return;
   const auto& region = image->visible;
@@ -1713,7 +1717,8 @@ static HRESULT WINAPI FromSource(IMFMediaSource* source, IMFAttributes* attribut
 
 // Call outside DllMain. Public SourceReader exports are loaded from System32;
 // no codecs, system layers, process names or host-private fields are changed.
-inline bool Install() {
+// Only new GPU body samples depend on demand; decoded-frame lineage remains live.
+inline bool Install(BodySamplingDemand body_sampling_needed = []() noexcept { return true; }) {
   auto& state = internal::state;
   std::unique_lock lock(state.hooks_mutex);
   if (state.installed) return true;
@@ -1732,6 +1737,7 @@ inline bool Install() {
   size_t failures = 0;
   const auto attached = detour_guard::AttachAll(hooks, &failures);
   state.hook_failures += failures;
+  state.body_sampling_needed.store(body_sampling_needed, std::memory_order_release);
   state.installed = attached == hooks.size();
   if (!state.installed) {
     for (auto& method : state.factories) {
@@ -1776,6 +1782,7 @@ inline void Uninstall() {
   auto& state = internal::state;
   state.installed = false;
   std::unique_lock lock(state.hooks_mutex);
+  state.body_sampling_needed.store(nullptr, std::memory_order_release);
   state.graphics_dispatches = {};
   state.next_graphics_dispatch = 0;
   for (auto& targets : state.binding_draw_targets) {

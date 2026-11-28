@@ -346,7 +346,9 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (!hr_check(writer->Finalize(), "finalize MP4")) return;
     writer.Reset();
-    check(media::mf::Install(), "install production MF source hooks");
+    static std::atomic_bool body_sampling_needed{false};
+    check(media::mf::Install([]() noexcept { return body_sampling_needed.load(std::memory_order_relaxed); }),
+          "install production MF source hooks");
     if (!media::mf::GetStatus().installed) return;
     check(media::mf::ObserveDevice(device.Get()), "observe actual public video-context conversion");
     ComPtr<IMFAttributes> attributes;
@@ -663,13 +665,26 @@ int wmain(int argc, wchar_t** argv) {
     const D3D11_VIDEO_PROCESSOR_STREAM raw_stream{.Enable = TRUE, .pInputSurface = raw_view.Get()};
     const auto before_raw_body = media::mf::GetStatus();
     if (!hr_check(video_context->VideoProcessorBlt(processor.Get(), video_output.Get(), 7, 1, &raw_stream),
-                  "actual no-PTS color conversion queues the production GPU body sample")) return;
+                  "actual no-PTS color conversion succeeds with body sampling disabled")) return;
     context->CopyResource(rgba_copy.Get(), rgba.Get());
     const auto raw_lineage = media::registry.Inspect(copied_rgb);
     check(raw_lineage && !raw_lineage->metadata.public_pts && !media::registry.Resolve(copied_rgb, application).associated,
-          "native decode and copy identify an actual video body but do not invent a public PTS");
+          "native decode and copy preserve no-PTS lineage without inventing timing");
+    const auto inactive_body = media::mf::GetStatus();
+    std::cout << "BODY_DEMAND off_queued=" << inactive_body.bodies_queued - before_raw_body.bodies_queued << '\n';
+    check(inactive_body.bodies_queued == before_raw_body.bodies_queued,
+          "no consumer leaves real VideoProcessorBlt and CopyResource unsampled");
+
+    body_sampling_needed.store(true, std::memory_order_relaxed);
+    if (!hr_check(video_context->VideoProcessorBlt(processor.Get(), video_output.Get(), 8, 1, &raw_stream),
+                  "body sampling resumes on the same native video context")) return;
+    context->CopyResource(rgba_copy.Get(), rgba.Get());
+    const auto resumed_lineage = media::registry.Inspect(copied_rgb);
+    check(raw_lineage && resumed_lineage && resumed_lineage->metadata.sample == raw_lineage->metadata.sample,
+          "resuming sampling preserves the decoded sample identity");
     check(media::mf::GetStatus().bodies_queued == before_raw_body.bodies_queued + 1,
           "same unedited body is queued once across real Blt and CopyResource");
+    body_sampling_needed.store(false, std::memory_order_relaxed);
     // This standalone fixture normally has no Present to submit pending copies.
     // Submit the test GPU work once, then use the production nonblocking poll.
     context->Flush();
