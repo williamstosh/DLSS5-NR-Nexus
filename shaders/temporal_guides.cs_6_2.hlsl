@@ -61,11 +61,22 @@ float3 ReadDetailPatch(Texture2D<float4> source, float2 uv, float2 spacing, floa
   return center;
 }
 
+// A single exposure gain changes brightness without changing normalized
+// channel proportions. Luma alone can match two different surfaces.
+float SurfaceColorPenalty(float3 current, float3 previous) {
+  current = max(current, 0.0);
+  previous = max(previous, 0.0);
+  const float3 current_chroma = current / max(dot(current, 1.0), 1e-3);
+  const float3 previous_chroma = previous / max(dot(previous, 1.0), 1e-3);
+  return 0.55 * max(0.0, dot(abs(current_chroma - previous_chroma), 1.0) - 0.08);
+}
+
 float DetailContrast(float3 patch[4]) {
   return dot(abs(patch[0]) + abs(patch[1]) + abs(patch[2]) + abs(patch[3]), 1.0 / 12.0);
 }
 
-float DetailMatch(float2 uv, float2 spacing, float4 centers, float3 current_patch[4], float current_contrast, out float3 previous_center) {
+float DetailMatch(float2 uv, float2 spacing, float4 centers, float3 current_center, float3 current_patch[4],
+                  float current_contrast, out float3 previous_center) {
   float3 previous_patch[4];
   previous_center = ReadDetailPatch(PreviousSource, uv, spacing, centers, previous_patch);
   // Center-relative taps remove an exposure offset. A single bounded contrast
@@ -75,7 +86,7 @@ float DetailMatch(float2 uv, float2 spacing, float4 centers, float3 current_patc
       + abs(current_patch[1] - previous_patch[1] * gain)
       + abs(current_patch[2] - previous_patch[2] * gain)
       + abs(current_patch[3] - previous_patch[3] * gain);
-  return dot(error, 1.0 / 12.0);
+  return dot(error, 1.0 / 12.0) + SurfaceColorPenalty(current_center, previous_center);
 }
 
 float SampleAnchor(float2 uv) {
@@ -252,7 +263,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
   uint flow_width, flow_height;
   Flow.GetDimensions(flow_width, flow_height);
   const int2 cell = min(int2(local_uv * float2(analysis_width, analysis_height) / 8.0), int2(flow_width, flow_height) - 1);
-  const float current_luma = Current.SampleLevel(LinearClamp, local_uv, 0).a;
+  const float4 current_sample = Current.SampleLevel(LinearClamp, local_uv, 0);
+  const float current_luma = current_sample.a;
   const float2 texel = 1.0 / float2(analysis_width, analysis_height);
   const float2 current_gradient = float2(Current.SampleLevel(LinearClamp, local_uv + float2(texel.x, 0), 0).a,
       Current.SampleLevel(LinearClamp, local_uv + float2(0, texel.y), 0).a) - current_luma;
@@ -265,7 +277,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
           / float2(analysis_width, analysis_height);
       const float2 old_uv = local_uv + candidate;
       if (any(old_uv < 0.0) || any(old_uv > 1.0)) continue;
-      const float old_luma = Previous.SampleLevel(LinearClamp, old_uv, 0).a;
+      const float4 old_sample = Previous.SampleLevel(LinearClamp, old_uv, 0);
+      const float old_luma = old_sample.a;
       const float2 old_gradient = float2(Previous.SampleLevel(LinearClamp, old_uv + float2(texel.x, 0), 0).a,
           Previous.SampleLevel(LinearClamp, old_uv + float2(0, texel.y), 0).a) - old_luma;
       // Local normalized residual and gradients are less sensitive to a global
@@ -281,7 +294,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       const float structure_error = (difference.x + difference.y) / relative_contrast;
       const float luminance_error = abs(current_luma - old_luma) / max(current_luma + old_luma, 0.1);
       const float error = 0.65 * luminance_error + 0.25 * structure_error
-          + depth_difference * 0.2 + 0.004 * (abs(x) + abs(y));
+          + depth_difference * 0.2 + 0.004 * (abs(x) + abs(y))
+          + SurfaceColorPenalty(current_sample.rgb, old_sample.rgb);
       if (error < best_error) { best_error = error; vector = candidate; }
     }
   }
@@ -302,7 +316,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     float3 current_patch[4], previous_center;
     const float3 current_center = ReadDetailPatch(CurrentSource, uv, spacing, centers, current_patch);
     const float current_contrast = DetailContrast(current_patch);
-    const float original_error = DetailMatch(uv, spacing, centers, current_patch, current_contrast, previous_center);
+    const float original_error = DetailMatch(uv, spacing, centers, current_center, current_patch, current_contrast, previous_center);
     if (all(vector == 0.0)) {
       if (original_error > 0.0015) {
         float refined_error = original_error;
@@ -316,7 +330,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
             const float2 match_uv = uv + candidate;
             if (any(match_uv < centers.xy) || any(match_uv > centers.zw)) continue;
             float3 match_center;
-            const float error = DetailMatch(match_uv, spacing, centers, current_patch, current_contrast, match_center)
+            const float error = DetailMatch(match_uv, spacing, centers, current_center, current_patch, current_contrast, match_center)
                 + 0.0006 * length(candidate / source_texel);
             if (error < refined_error) {
               refined_error = error;
@@ -326,7 +340,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
         }
         if (refined_error < original_error * 0.77 && original_error - refined_error > 0.001) {
           vector = delta / source_visible.xy;
-          best_error = min(best_error, refined_error);
+          // Confidence describes the chosen correspondence, not the replaced tile.
+          best_error = refined_error;
         }
       }
     } else {
@@ -335,11 +350,11 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       if (original_error <= 0.0015 && current_contrast > 0.0015 && consistent_brightness
           && dot(abs(brightness_change), 1.0 / 3.0) > 0.0015) {
         float3 match_center;
-        const float coarse_error = DetailMatch(uv + coarse_offset, spacing, centers, current_patch, current_contrast, match_center);
+        const float coarse_error = DetailMatch(uv + coarse_offset, spacing, centers, current_center, current_patch, current_contrast, match_center);
         // Retain motion if displacement aligns structure beyond source quantization.
         if (original_error <= coarse_error + 0.0005) {
           vector = 0.0;
-          best_error = min(best_error, original_error);
+          best_error = original_error;
         }
       }
     }
