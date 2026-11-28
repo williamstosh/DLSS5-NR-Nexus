@@ -406,7 +406,8 @@ inline HRESULT CreateIndependentDxgi(
       return _wcsicmp(name.c_str(), L"libxess_fg.dll") == 0
              || _wcsicmp(name.c_str(), L"nvngx_dlssg.dll") == 0
              || _wcsicmp(name.c_str(), L"sl.dlss_g.dll") == 0
-             || _wcsicmp(name.c_str(), L"amd_fidelityfx_dx12.dll") == 0;
+             || _wcsicmp(name.c_str(), L"amd_fidelityfx_dx12.dll") == 0
+             || _wcsicmp(name.c_str(), INDEPENDENT_FFX_DX12_DLL) == 0;
     };
     if (provider_is_creating(request->call_origin)) return S_FALSE;
     std::array<void*, 12> stack{};
@@ -418,7 +419,8 @@ inline HRESULT CreateIndependentDxgi(
       module = client::modules.current;
     }
     if (module == nullptr) return S_FALSE;
-    const auto library = module->assets / L"amd_fidelityfx_dx12.dll";
+    // The Opti public FFX input still uses its canonical basename; this owner uses the pinned signed image.
+    const auto library = module->assets / INDEPENDENT_FFX_DX12_DLL;
     CreateWindowDx12 window{.factory = request->factory, .window = request->window, .description = request->description, .fullscreen = request->fullscreen, .library_path = library.c_str()};
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
     void* owner = nullptr;

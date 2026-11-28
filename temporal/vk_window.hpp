@@ -803,7 +803,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
             .create = reinterpret_cast<temporal_backend::CreateGeneratorDx12Fn>(GetProcAddress(module.image, "NexusTemporalCreateGeneratorDx12")),
             .record = reinterpret_cast<temporal_backend::RecordGeneratorDx12Fn>(GetProcAddress(module.image, "NexusTemporalRecordGeneratorDx12")),
             .destroy = reinterpret_cast<temporal_backend::DestroyGeneratorDx12Fn>(GetProcAddress(module.image, "NexusTemporalDestroyGeneratorDx12"))};
-        const auto library = module.assets / L"amd_fidelityfx_dx12.dll";
+        const auto library = module.assets / temporal_backend::INDEPENDENT_FFX_DX12_DLL;
         window->generator = std::make_unique<vulkan_backend::Generator>(window->estimator.get(), functions,
             window->color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
                 : window->color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709

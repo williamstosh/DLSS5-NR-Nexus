@@ -54,8 +54,10 @@ function(nr_nexus_apply_version)
       "${nexus_root}/.local/temporal/onnxruntime-directml-1.24.4/runtimes/win-x64/native/onnxruntime.dll"
       "${nexus_root}/.local/temporal/directml-1.15.4/bin/x64-win/DirectML.dll"
       "${nexus_root}/.local/temporal/depth-anything-v2-small.onnx"
+      "$<TARGET_FILE_DIR:dlss5>/nexus-temporal/"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
       "${nexus_root}/.local/temporal/fidelityfx-v1.1.4/PrebuiltSignedDLL/amd_fidelityfx_dx12.dll"
-      "$<TARGET_FILE_DIR:dlss5>/nexus-temporal/")
+      "$<TARGET_FILE_DIR:dlss5>/nexus-temporal/nexus-ffx-dx12.dll")
   message(STATUS "NR Nexus: v${nexus_version}; loader: renodx-dlss5.addon64")
 endfunction()
 

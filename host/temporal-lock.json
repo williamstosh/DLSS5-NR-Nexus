@@ -4567,7 +4567,7 @@
   "redistributables": [
     {
       "source": "fidelityfx-v1.1.4/PrebuiltSignedDLL/amd_fidelityfx_dx12.dll",
-      "package": "nexus-temporal/amd_fidelityfx_dx12.dll",
+      "package": "nexus-temporal/nexus-ffx-dx12.dll",
       "sha256": "12A5081257EC95B0B53AD51B4A87FB3C03F97FE0BBB59F9496968F8D50EF93A6"
     },
     {

@@ -9,6 +9,7 @@
 namespace renodx::addons::dlss5::temporal_backend {
 
 inline constexpr uint32_t WINDOW_ABI_VERSION = 3;
+inline constexpr wchar_t INDEPENDENT_FFX_DX12_DLL[] = L"nexus-ffx-dx12.dll";
 enum class WindowResult : uint32_t { READY,
                                      WARMING,
                                      DISABLED,

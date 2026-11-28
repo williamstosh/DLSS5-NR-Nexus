@@ -856,7 +856,7 @@ int wmain(int argc, wchar_t** argv) {
       vk::Guides targets{.motion = motion.handle, .depth = depth.handle, .extent = extent};
       vk::Estimator estimator(native, estimator_api, native.game_queue, extent, window.color.format,
           {.data = shader.data(), .size = shader.size()}, argc > 4 ? argv[4] : nullptr);
-      const std::filesystem::path fg_dll = std::filesystem::path(argv[4]) / L"amd_fidelityfx_dx12.dll";
+      const std::filesystem::path fg_dll = std::filesystem::path(argv[4]) / backend::INDEPENDENT_FFX_DX12_DLL;
       const auto dx_space = (mode == L"pq" ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
           : mode == L"scrgb" ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
       vk::Generator generator(&estimator, generator_api, dx_space, fg_dll.c_str());
