@@ -2275,6 +2275,12 @@ inline bool RunBridge(ID3D11DeviceContext* context,
     }
     const auto copy_to_output = [&] {
       if (present != nullptr && !pre) {
+        if (auto* fallback = present->dx11_pre_effects;
+            fallback != nullptr && fallback->Needed(present->temporal_delivery)) {
+          // A real NR write would replace the only unedited scene color.
+          const InjectedCommandScope injected;
+          fallback->Capture();
+        }
         // Present NR edits this base frame; it does not replace its media source.
         temporal_media::mf::CopyEditedColor(ctx, output, set->output11);
       } else {

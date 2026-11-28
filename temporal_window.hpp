@@ -59,7 +59,8 @@ inline bool OtherFgOwnsTemporalOutput(const output_framerate::OutputIdentity& ou
 }
 
 inline void ObserveTemporalApplication(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
-                                       int64_t application_started_ns = 0) {
+                                       int64_t application_started_ns = 0,
+                                       Dx11PreEffectsFallback* dx11_pre_effects = nullptr) {
   if (queue == nullptr || swapchain == nullptr || queue->get_device() != swapchain->get_device()
       || queue->get_device() == nullptr || swapchain->get_back_buffer_count() == 0) return;
   const auto api = queue->get_device()->get_api();
@@ -243,9 +244,15 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     if (stream.temporal_source_new && !stream.temporal_source.pair.continuous) {
       ++stream.temporal_epoch;
     }
+    const auto sequence = stream.temporal_source.pair.current.source.sequence;
     capture_pre_effects = stream.temporal_fg_owner && stream.temporal_source_new
                           && api == reshade::api::device_api::d3d11
-                          && !stream.temporal_delivery.HasGuides(stream.temporal_epoch, stream.temporal_source.pair.current.source.sequence);
+                          && !stream.temporal_delivery.HasGuides(stream.temporal_epoch, sequence);
+    if (capture_pre_effects && dx11_pre_effects != nullptr && nr_present) {
+      *dx11_pre_effects = {.module = module, .frontend = frontend,
+                           .generation = stream.temporal_epoch, .sequence = sequence};
+      capture_pre_effects = false;
+    }
   }
   if (capture_pre_effects) {
     std::shared_lock module_lock(temporal_backend::client::modules.mutex);
@@ -270,8 +277,28 @@ inline void OnDx11PresentColor(
   if (!temporal_callbacks_active.load(std::memory_order_acquire)
       || shutting_down.load(std::memory_order_acquire)) return;
 
-  GuardHook([&] { ObserveTemporalApplication(queue, swapchain, turn.application_started_ns); });
-  GuardHook([&] { RunPresentPath(queue, swapchain, turn.auto_fallback, OrdinaryPresentColorTurn::AFTER_PRODUCERS); });
+  Dx11PreEffectsFallback fallback;
+  GuardHook([&] { ObserveTemporalApplication(queue, swapchain, turn.application_started_ns, &fallback); });
+  GuardHook([&] {
+    RunPresentPath(queue, swapchain, turn.auto_fallback, OrdinaryPresentColorTurn::AFTER_PRODUCERS, nullptr, &fallback);
+    if (!fallback.Needed(nullptr)) return;
+    {
+      RuntimeLock lock(runtime_mutex);
+      const auto stream = present_streams.find(swapchain);
+      if (stream == present_streams.end()) return;
+      const auto& frame = stream->second;
+      if (frame.temporal_frontend != reinterpret_cast<uintptr_t>(fallback.frontend)
+          || frame.temporal_epoch != fallback.generation
+          || frame.temporal_source.pair.current.source.sequence != fallback.sequence
+          || frame.temporal_delivery.edited
+          || !fallback.Needed(&frame.temporal_delivery)
+          || frame.standalone_guides.HasGuides(fallback.generation, fallback.sequence)) return;
+    }
+    // When NR leaves the app color alone, the original is still available
+    // until this callback returns to ReShade's effects and overlay.
+    const InjectedCommandScope injected;
+    fallback.Capture();
+  });
   if (PresentHookServes()) {
     last_present_steady_ns.store(SteadyNowNs(), std::memory_order_relaxed);
   }

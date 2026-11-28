@@ -1164,6 +1164,25 @@ struct EvaluationContract {
   std::optional<bool> synthetic_depth_inverted;
 };
 
+// One application turn can source its guides from NR's existing input. Keep
+// the original color only if that shared delivery is unavailable.
+struct Dx11PreEffectsFallback {
+  std::shared_ptr<temporal_backend::client::Module> module;
+  IDXGISwapChain4* frontend = nullptr;
+  uint64_t generation = 0, sequence = 0;
+  bool attempted = false;
+
+  bool Needed(const temporal_backend::client::Delivery* delivery) const noexcept {
+    return !attempted && frontend != nullptr && module != nullptr && module->capture_pre_effects11 != nullptr
+           && (delivery == nullptr || !delivery->HasGuides(generation, sequence));
+  }
+
+  void Capture() noexcept {
+    attempted = true;
+    module->capture_pre_effects11(frontend);
+  }
+};
+
 // What the Present hook point changes in the after path (ProcessInline's
 // `present`; present_path.hpp fills it).  The back buffer is ProcessInline's
 // Output and rests in PRESENT, not in the UAV state a DLSS output rests in;
@@ -1221,6 +1240,7 @@ struct PresentTarget {
   bool temporal_native_motion = false, temporal_native_depth = false;
   bool temporal_reset = false, temporal_fg_consumer = false;
   temporal_backend::client::Delivery* temporal_delivery = nullptr;
+  Dx11PreEffectsFallback* dx11_pre_effects = nullptr;
   ID3D12Resource* temporal_confidence = nullptr;
   uintptr_t swapchain_identity = 0;
   fg::xefg::OrdinaryPresentAttempt ordinary_attempt;

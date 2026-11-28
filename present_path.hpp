@@ -5315,7 +5315,7 @@ enum class OrdinaryPresentColorTurn : uint8_t {
 inline void RunPresentPath(
     reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
     bool auto_fallback = false, OrdinaryPresentColorTurn color_turn = OrdinaryPresentColorTurn::PRESENT,
-    bool* late_gap_named = nullptr) {
+    bool* late_gap_named = nullptr, Dx11PreEffectsFallback* dx11_pre_effects = nullptr) {
   const bool late_bridge = (color_turn == OrdinaryPresentColorTurn::PRE_OVERLAY);
   const bool deferred = late_bridge || color_turn == OrdinaryPresentColorTurn::SDK_FORWARD;
   const auto owner_attempt = CurrentOrdinaryPresentAttempt(swapchain);
@@ -5696,6 +5696,7 @@ inline void RunPresentPath(
   target.swapchain_format = back_format;
   target.hdr_color_space = color_space;
   target.d3d11_bridge = d3d11;
+  target.dx11_pre_effects = (d3d11 ? dx11_pre_effects : nullptr);
   target.late_composed_bridge = late_bridge;
   if (encoding == 2) {
     target.hdr_mode = 2;
