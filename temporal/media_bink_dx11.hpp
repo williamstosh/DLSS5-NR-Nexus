@@ -65,16 +65,21 @@ struct PublishedView {
   Samples rendered;
 };
 
+struct ColorReadback {
+  ComPtr<ID3D11Texture2D> texture;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+};
+
 struct Pending {
   uintptr_t device = 0;
   PlaneKeys planes;
   ComPtr<ID3D11PixelShader> shader;
-  ComPtr<ID3D11Texture2D> color_samples;
-  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  ColorReadback color;
   std::vector<bink::BodyMark> marks;
   std::array<ComPtr<ID3D11Texture2D>, bink::PLANE_COUNT> staging;
   ComPtr<ID3D11Query> completion;
   std::array<Target, 4> targets;
+  std::array<ColorReadback, 4> latest_color;
   int64_t submitted_ns = 0;
   bool valid_inputs = false;
   std::optional<PublishedView> replacement;
@@ -165,6 +170,32 @@ inline bool SimilarStructure(const Samples& source, const Samples& rendered) {
          && relation > 0.75f * std::sqrt(source_energy * color_energy);
 }
 
+inline HRESULT ReadColor(ID3D11DeviceContext* context, const ColorReadback& readback, Samples* output) {
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  const auto status = context->Map(readback.texture.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+  if (FAILED(status)) return status;
+  const auto* pixels = static_cast<const uint8_t*>(mapped.pData);
+  for (UINT i = 0; i < COLOR_SAMPLES; ++i) {
+    (*output)[i] = ColorLuma(pixels + i * ColorBytes(readback.format), readback.format);
+  }
+  context->Unmap(readback.texture.Get(), 0);
+  return S_OK;
+}
+
+inline bool ReplacedBody(const Samples& decoded, const Samples& prior, const Samples& current) {
+  unsigned changed_tiles = 0;
+  for (UINT tile = 0; tile < bink::TILE_COUNT; ++tile) {
+    unsigned changed = 0;
+    for (UINT point = 0; point < 3; ++point) {
+      const UINT i = tile * 3 + point;
+      changed += std::abs(current[i] - prior[i]) > (2.f / 255.f);
+    }
+    changed_tiles += changed >= 2;
+  }
+  // A small overlay may cover one tile. It does not replace the video body.
+  return changed_tiles >= 2 && !SimilarStructure(decoded, current);
+}
+
 inline void Publish(const Material& material, const Target& target) {
   if (!target.resource || !bink::IsCurrent(material.body)) return;
   const auto owner_key = reinterpret_cast<uintptr_t>(&state);
@@ -253,41 +284,24 @@ inline void Consume(ID3D11DeviceContext* context, uintptr_t device) {
       }
       context->Unmap(pending.staging[plane].Get(), 0);
     }
-    D3D11_MAPPED_SUBRESOURCE color{};
+    Samples rendered{};
     if (SUCCEEDED(map_result)) {
-      map_result = context->Map(pending.color_samples.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &color);
+      map_result = ReadColor(context, pending.color, &rendered);
     }
     if (map_result == DXGI_ERROR_WAS_STILL_DRAWING) continue;
     if (FAILED(map_result)) {
       pending = {};
       continue;
     }
-    Samples rendered{};
-    const auto* pixels = static_cast<const uint8_t*>(color.pData);
-    for (UINT i = 0; i < COLOR_SAMPLES; ++i) {
-      rendered[i] = ColorLuma(pixels + i * ColorBytes(pending.format), pending.format);
-    }
-    context->Unmap(pending.color_samples.Get(), 0);
     if (pending.replacement) {
       const auto& view = *pending.replacement;
-      unsigned changed_tiles = 0;
-      for (UINT tile = 0; tile < bink::TILE_COUNT; ++tile) {
-        unsigned changed = 0;
-        for (UINT point = 0; point < 3; ++point) {
-          const UINT i = tile * 3 + point;
-          changed += std::abs(rendered[i] - view.rendered[i]) > (2.f / 255.f);
-        }
-        changed_tiles += changed >= 2;
-      }
-      // A later draw can replace the body without a clear/copy. A small
-      // overlay may cover one tile; it must not retire the decoded picture.
       const auto binding = registry.Inspect(view.target.resource);
-      if (changed_tiles >= 2 && !SimilarStructure(view.decoded, rendered)
+      if (ReplacedBody(view.decoded, view.rendered, rendered)
           && binding && binding->metadata.source == view.source
           && binding->metadata.confirmed_body_token == view.token) {
         registry.Retire(view.target.resource);
       }
-      pending = {.device = device, .color_samples = std::move(pending.color_samples), .format = pending.format, .staging = std::move(pending.staging)};
+      pending = {.device = device, .color = std::move(pending.color), .staging = std::move(pending.staging)};
       continue;
     }
     // The planes being bound does not prove that the shader drew this body.
@@ -317,9 +331,16 @@ inline void Consume(ID3D11DeviceContext* context, uintptr_t device) {
         if (state.materials.size() >= state.pending.size()) state.materials.erase(state.materials.begin());
         state.materials.push_back(material);
       }
-      for (const auto& target : pending.targets) Publish(material, target);
+      for (size_t i = 0; i < pending.targets.size(); ++i) {
+        if (!pending.targets[i].resource) continue;
+        if (const auto& newer = pending.latest_color[i]; newer.texture != nullptr) {
+          Samples latest{};
+          if (FAILED(ReadColor(context, newer, &latest)) || ReplacedBody(decoded, rendered, latest)) continue;
+        }
+        Publish(material, pending.targets[i]);
+      }
     }
-    pending = {.device = device, .color_samples = std::move(pending.color_samples), .format = pending.format, .staging = std::move(pending.staging)};
+    pending = {.device = device, .color = std::move(pending.color), .staging = std::move(pending.staging)};
   }
   state.observed.store(!state.materials.empty() || !state.sources.empty()
                            || std::ranges::any_of(state.pending, [](const Pending& pending) { return pending.completion != nullptr; }),
@@ -328,15 +349,15 @@ inline void Consume(ID3D11DeviceContext* context, uintptr_t device) {
 
 inline bool QueueColor(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Resource* resource,
                        UINT subresource, DXGI_FORMAT format, const Target& view,
-                       UINT luma_width, UINT luma_height, Pending* read) {
+                       UINT luma_width, UINT luma_height, ColorReadback* read) {
   if (read->format != format) {
-    read->color_samples.Reset();
+    read->texture.Reset();
     read->format = format;
   }
-  if (read->color_samples == nullptr) {
+  if (read->texture == nullptr) {
     const D3D11_TEXTURE2D_DESC samples_desc{
         .Width = COLOR_SAMPLES, .Height = 1, .MipLevels = 1, .ArraySize = 1, .Format = format, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_STAGING, .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
-    if (FAILED(device->CreateTexture2D(&samples_desc, nullptr, &read->color_samples))) return false;
+    if (FAILED(device->CreateTexture2D(&samples_desc, nullptr, &read->texture))) return false;
   }
   staging_copies = true;
   for (UINT sample = 0; sample < COLOR_SAMPLES; ++sample) {
@@ -345,7 +366,7 @@ inline bool QueueColor(ID3D11Device* device, ID3D11DeviceContext* context, ID3D1
     const UINT x = view.visible.x + static_cast<UINT>((uint64_t{pixel[0]} * view.visible.width) / luma_width);
     const UINT y = view.visible.y + static_cast<UINT>((uint64_t{pixel[1]} * view.visible.height) / luma_height);
     const D3D11_BOX box{x, y, 0, x + 1, y + 1, 1};
-    context->CopySubresourceRegion(read->color_samples.Get(), 0, sample, 0, 0, resource, subresource, &box);
+    context->CopySubresourceRegion(read->texture.Get(), 0, sample, 0, 0, resource, subresource, &box);
   }
   staging_copies = false;
   return true;
@@ -353,7 +374,7 @@ inline bool QueueColor(ID3D11Device* device, ID3D11DeviceContext* context, ID3D1
 
 }  // namespace internal
 
-inline void ForgetWrite(Resource resource, bool whole_image = false) {
+inline void ForgetWrite(Resource resource, bool whole_image = false, bool whole_picture = false) {
   auto& state = internal::state;
   if (internal::staging_copies || !state.observed.load(std::memory_order_acquire) || !resource) return;
   std::unique_lock lock(state.mutex);
@@ -363,11 +384,22 @@ inline void ForgetWrite(Resource resource, bool whole_image = false) {
   std::erase_if(state.materials, [&](const internal::Material& entry) {
     return std::ranges::any_of(entry.planes, matches);
   });
-  std::erase_if(state.outputs, [&](const internal::PublishedView& view) { return matches(view.target.resource); });
+  if (whole_picture || whole_image) {
+    std::erase_if(state.outputs, [&](const internal::PublishedView& view) { return matches(view.target.resource); });
+  }
+  if (whole_picture && !whole_image) {
+    const auto binding = registry.Inspect(resource);
+    if (binding && binding->metadata.confirmed_body_token != 0) {
+      registry.Retire(resource);
+    }
+  }
   for (auto& read : state.pending) {
     if (read.completion == nullptr) continue;
-    for (auto& target : read.targets) {
-      if (matches(target.resource)) target = {};
+    for (size_t i = 0; i < read.targets.size(); ++i) {
+      if (matches(read.targets[i].resource)) {
+        read.targets[i] = {};
+        read.latest_color[i] = {};
+      }
     }
     if (std::ranges::any_of(read.planes, matches)) {
       read.valid_inputs = false;
@@ -401,6 +433,7 @@ inline bool PendingCopy(Resource source, Resource destination, bool whole_image 
     });
     if (empty != read.targets.end()) {
       *empty = {.resource = destination, .visible = origin->visible};
+      read.latest_color[static_cast<size_t>(empty - read.targets.begin())] = read.latest_color[static_cast<size_t>(origin - read.targets.begin())];
       tracked = true;
     }
   }
@@ -525,19 +558,45 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
   const internal::PlaneKeys keys{selected[0].source, selected[1].source, selected[2].source};
   auto& state = internal::state;
   std::unique_lock lock(state.mutex);
-  internal::Consume(context, device_key);
   constexpr D3D11_QUERY_DESC query{.Query = D3D11_QUERY_EVENT};
   if (!complete || marks.empty()) {
+    bool refreshed = false;
+    for (auto& read : state.pending) {
+      if (read.completion == nullptr || read.device != device_key || read.marks.empty()) continue;
+      for (size_t i = 0; i < read.targets.size(); ++i) {
+        const auto& drawn = read.targets[i];
+        if (drawn.resource != target.resource || drawn.visible != target.visible) continue;
+        const auto& y = read.marks.front().planes[0];
+        ComPtr<ID3D11Query> completion;
+        // A later draw may replace the target before the first probe can
+        // publish. Keep its plane proof, validate this output after that draw.
+        internal::ColorReadback color;
+        if (FAILED(device->CreateQuery(&query, &completion))
+            || !internal::QueueColor(device.Get(), context, target_resource.Get(), mip, target_desc.Format,
+                                     drawn, y.width, y.height, &color)) {
+          read.targets[i] = {};
+          continue;
+        }
+        context->End(completion.Get());
+        read.latest_color[i] = std::move(color);
+        read.completion = std::move(completion);
+        refreshed = true;
+      }
+    }
+    if (refreshed) return;
+    internal::Consume(context, device_key);
     const auto known = std::ranges::find_if(state.outputs, [&](const internal::PublishedView& view) {
       return view.target.resource == target.resource && view.target.visible == target.visible;
     });
     if (known == state.outputs.end()) return;
-    if (std::ranges::any_of(state.pending, [&](const internal::Pending& read) {
-          return read.replacement && read.replacement->target.resource == target.resource;
-        })) return;
-    const auto free = std::ranges::find_if(state.pending, [](const internal::Pending& read) {
-      return read.completion == nullptr;
+    auto free = std::ranges::find_if(state.pending, [&](const internal::Pending& read) {
+      return read.replacement && read.replacement->target.resource == target.resource;
     });
+    if (free == state.pending.end()) {
+      free = std::ranges::find_if(state.pending, [](const internal::Pending& read) {
+        return read.completion == nullptr;
+      });
+    }
     if (free == state.pending.end()) return;
     if (free->device != device_key) {
       *free = {.device = device_key};
@@ -545,13 +604,14 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
     ComPtr<ID3D11Query> completion;
     if (FAILED(device->CreateQuery(&query, &completion))
         || !internal::QueueColor(device.Get(), context, target_resource.Get(), mip, target_desc.Format,
-                                 known->target, known->luma_width, known->luma_height, &*free)) return;
+                                 known->target, known->luma_width, known->luma_height, &free->color)) return;
     context->End(completion.Get());
     free->completion = std::move(completion);
     free->replacement = *known;
     state.observed.store(true, std::memory_order_release);
     return;
   }
+  internal::Consume(context, device_key);
   for (auto& read : state.pending) {
     if (read.replacement && read.replacement->target.resource == target.resource) {
       read.replacement.reset();
@@ -593,7 +653,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
   ComPtr<ID3D11Query> completion;
   if (FAILED(device->CreateQuery(&query, &completion))
       || !internal::QueueColor(device.Get(), context, target_resource.Get(), mip, target_desc.Format, target,
-                               selected[0].width, selected[0].height, &*available)) return;
+                               selected[0].width, selected[0].height, &available->color)) return;
   internal::staging_copies = true;
   for (size_t i = 0; i < selected.size(); ++i) {
     for (size_t tile = 0; tile < bink::TILE_COUNT; ++tile) {

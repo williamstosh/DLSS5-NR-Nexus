@@ -486,7 +486,7 @@ static HRESULT STDMETHODCALLTYPE MediaMap(ID3D11DeviceContext* context, ID3D11Re
   const auto result = reinterpret_cast<Function>(state.methods[MEDIA_MAP][Index].real)(context, resource, subresource,
                                                                                      mode, flags, mapped);
   if (SUCCEEDED(result) && mode != D3D11_MAP_READ) {
-    bink_d3d11::ForgetWrite({reinterpret_cast<uintptr_t>(resource), subresource});
+    bink_d3d11::ForgetWrite({reinterpret_cast<uintptr_t>(resource), subresource}, false, mode == D3D11_MAP_WRITE_DISCARD);
   }
   return result;
 }
@@ -498,7 +498,20 @@ static void STDMETHODCALLTYPE MediaUpdate(ID3D11DeviceContext* context, ID3D11Re
                                             const void*, UINT, UINT);
   reinterpret_cast<Function>(state.methods[MEDIA_UPDATE][Index].real)(context, resource, subresource,
                                                                     box, bytes, pitch, slice_pitch);
-  bink_d3d11::ForgetWrite({reinterpret_cast<uintptr_t>(resource), subresource});
+  bool full = box == nullptr;
+  if (box != nullptr && resource != nullptr && box->left == 0 && box->top == 0 && box->front == 0 && box->back == 1) {
+    D3D11_RESOURCE_DIMENSION type{};
+    resource->GetType(&type);
+    if (type == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+      D3D11_TEXTURE2D_DESC shape{};
+      static_cast<ID3D11Texture2D*>(resource)->GetDesc(&shape);
+      if (shape.MipLevels != 0 && subresource < shape.MipLevels * shape.ArraySize) {
+        const auto mip = subresource % shape.MipLevels;
+        full = box->right == (std::max)(1u, shape.Width >> mip) && box->bottom == (std::max)(1u, shape.Height >> mip);
+      }
+    }
+  }
+  bink_d3d11::ForgetWrite({reinterpret_cast<uintptr_t>(resource), subresource}, false, full);
 }
 
 inline void ObserveColorClear(ID3D11DeviceContext* context, ID3D11RenderTargetView* view,
