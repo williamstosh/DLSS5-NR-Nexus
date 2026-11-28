@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <memory>
@@ -61,22 +62,11 @@ struct Output {
   ComPtr<ID3D12Fence> feedback_fence;
   uint64_t feedback_value = 0, feedback_generation = 0, feedback_sequence = 0;
   std::shared_ptr<Anchor> anchor;
+  bool media_anchor = false;
 };
 
 struct Context {
-  struct Constants {
-    uint32_t width, height, analysis_width, analysis_height;
-    uint32_t mode, warmed, transfer_function, history_ready;
-    uint32_t anchor_width, anchor_height, chain_count, anchor_ready;
-    float scale_x, scale_y, offset_x, offset_y;
-    float motion_view[4];
-    float motion_to_uv[2];
-    uint32_t has_native_motion, has_native_depth;
-    float depth_view[4];
-    uint32_t padding[4];
-    float source_visible[4];
-  };
-  static_assert(sizeof(Constants) == 144);
+  using Constants = GuideConstants;
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12RootSignature> root;
   ComPtr<ID3D12PipelineState> pipeline;
@@ -87,12 +77,16 @@ struct Context {
   std::array<Output, RING_SIZE> outputs;
   std::array<std::shared_ptr<Anchor>, RING_SIZE> pending_anchors;
   std::shared_ptr<AnchorWorker> anchor_worker;
+  std::atomic<AnchorWorker*> stage_worker{nullptr};
+  std::atomic<bool> stage_refresh{false};
+  std::shared_ptr<Anchor> verified_media_anchor;
   std::filesystem::path assets;
   std::vector<uint8_t> scratch;
   FfxInterface backend{};
   FfxOpticalflowContext optical_flow{};
   bool created = false;
   bool depth_history_valid = false;
+  bool depth_support_low = false;
   bool estimate_depth = true;
   bool normalize_native_depth = false;
   bool body_only = false;
@@ -196,7 +190,117 @@ struct Context {
     return true;
   }
 
-  Result Record(const FrameDx12& input, OutputDx12* result) {
+  Result StageMedia(const StageMediaDx12& input, StagedMediaDx12* staged) {
+    *staged = {};
+    if (body_only || !estimate_depth || assets.empty()) return Result::UNSUPPORTED;
+    const bool probe = input.color == nullptr && input.available == nullptr && input.available_value == 0;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    const auto valid_image = [](const MediaImageDx12& image) {
+      return image.left < image.width && image.top < image.height && image.visible_width != 0 && image.visible_height != 0
+             && image.visible_width <= image.width - image.left && image.visible_height <= image.height - image.top;
+    };
+    const auto compatible = [](const MediaImageDx12& image) {
+      switch (image.space) {
+        case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709:
+          return image.format == DXGI_FORMAT_R8G8B8A8_UNORM || image.format == DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020:
+          return image.format == DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709:
+          return image.format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        default:
+          return false;
+      }
+    };
+    if ((!probe && (input.color == nullptr || input.available == nullptr || input.available_value == 0 || input.available_value == UINT64_MAX))
+        || input.ticket.producer == 0 || input.ticket.epoch == 0 || input.ticket.sample == 0 || input.ticket.owner == 0
+        || input.deadline_qpc <= now.QuadPart
+        || input.retain_until_qpc < input.deadline_qpc
+        || !valid_image(input.analysis) || !valid_image(input.target) || !compatible(input.analysis) || !compatible(input.target)
+        || input.target.width != width || input.target.height != height || input.target.format != format
+        || input.analysis.space != input.target.space || input.analysis.visible_width != input.target.visible_width
+        || input.analysis.visible_height != input.target.visible_height) return Result::INVALID_INPUT;
+    if (!stage_refresh.load(std::memory_order_relaxed)) return Result::WARMING;
+    if (!probe) {
+      const auto description = input.color->GetDesc();
+      ComPtr<ID3D12Device> color_device;
+      ComPtr<ID3D12Device> fence_device;
+      if (description.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || description.DepthOrArraySize != 1
+          || description.MipLevels != 1 || description.SampleDesc.Count != 1
+          || (description.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0
+          || description.Width != input.analysis.width || description.Height != input.analysis.height
+          || description.Format != input.analysis.format || FAILED(input.color->GetDevice(IID_PPV_ARGS(&color_device)))
+          || FAILED(input.available->GetDevice(IID_PPV_ARGS(&fence_device)))
+          || color_device.Get() != device.Get() || fence_device.Get() != device.Get()) return Result::INVALID_INPUT;
+    }
+    auto* worker = stage_worker.load(std::memory_order_acquire);
+    if (worker == nullptr) return Result::WARMING;
+    std::unique_lock lock(worker->mutex, std::try_to_lock);
+    if (!lock.owns_lock() || !worker->initialized || worker->busy || worker->recording_mask != 0
+        || worker->media_running || worker->media_pending.has_value()) return Result::WARMING;
+    if (worker->stopping || worker->media_retired == nullptr) return Result::UNSUPPORTED;
+    if (worker->last_media == input.ticket) return Result::INVALID_INPUT;
+    worker->ExpireMedia(now.QuadPart);
+    if (worker->media_ready != nullptr) return Result::WARMING;
+    if (probe) return Result::READY;
+    worker->last_media = input.ticket;
+    const auto retire = ++worker->media_retire_value;
+    worker->media_pending.emplace(MediaPreparation{.color = input.color, .available = input.available,
+        .available_value = input.available_value, .ticket = input.ticket, .analysis = input.analysis,
+        .target = input.target, .deadline_qpc = input.deadline_qpc, .retain_until_qpc = input.retain_until_qpc,
+        .retired_value = retire});
+    worker->media_needs_slot.store(true, std::memory_order_relaxed);
+    *staged = {.retired = worker->media_retired.Get(), .retired_value = retire};
+    lock.unlock();
+    worker->condition.notify_one();
+    return Result::READY;
+  }
+
+  void RetireMedia(uint64_t owner) {
+    auto* worker = stage_worker.load(std::memory_order_acquire);
+    if (worker == nullptr) return;
+    {
+      std::unique_lock lock(worker->mutex);
+      if (worker->last_media.owner != owner) return;
+      // The worker still owns any queued/in-flight read until its completion
+      // fence. Only its eligibility to publish (or keep) an anchor is revoked.
+      worker->last_media = {};
+      worker->media_ready.reset();
+    }
+    worker->condition.notify_one();
+  }
+
+  void Commit(const SubmittedDx12& submitted) {
+    auto& output = outputs[submitted.slot];
+    if (output.feedback_generation == submitted.source_generation && output.feedback_sequence == submitted.source_sequence) {
+      output.feedback_fence = submitted.fence;
+      output.feedback_value = submitted.value;
+    }
+    if (output.media_anchor && output.anchor != nullptr && generation == submitted.source_generation
+        && sequence == submitted.source_sequence && output.anchor->generation == generation
+        && output.anchor->sequence == sequence) {
+      verified_media_anchor = output.anchor;
+      requested_anchor = sequence;
+      stage_refresh.store(false, std::memory_order_relaxed);
+      output.media_anchor = false;
+    }
+    auto anchor = std::move(pending_anchors[submitted.slot]);
+    if (anchor == nullptr || anchor_worker == nullptr) return;
+    {
+      std::unique_lock lock(anchor_worker->mutex);
+      anchor_worker->recording_mask &= ~(1u << submitted.slot);
+      if (anchor_worker->stopping || anchor->generation != submitted.source_generation
+          || anchor->sequence != submitted.source_sequence) return;
+      anchor->producer_fence = submitted.fence;
+      anchor->producer_value = submitted.value;
+      anchor_worker->pending = std::move(anchor);
+      anchor_worker->busy = true;
+    }
+    anchor_worker->condition.notify_one();
+  }
+
+
+  Result Record(const FrameDx12& input, OutputDx12* result, const MediaTicketDx12* confirmed_media = nullptr) {
     if (input.commands == nullptr || input.color == nullptr || input.slot >= RING_SIZE) return Result::INVALID_INPUT;
     const auto color_description = input.color->GetDesc();
     if (color_description.Width != width || color_description.Height != height || color_description.Format != format) return Result::INVALID_INPUT;
@@ -208,9 +312,7 @@ struct Context {
     const std::array<float, 4> visible{visible_width / width, visible_height / height,
                                        (cropped ? static_cast<float>(input.visible_x) / width : 0.f),
                                        (cropped ? static_cast<float>(input.visible_y) / height : 0.f)};
-    const uint32_t transfer_function = (input.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? 1u
-                                        : input.color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709  ? 2u
-                                                                                                        : 0u);
+    const auto transfer_function = GuideTransfer(input.color_space);
     if (body_only) {
       if (input.media_body.sample == 0 || input.media_body.resource == 0
           || (color_description.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) return Result::INVALID_INPUT;
@@ -289,11 +391,14 @@ struct Context {
       anchor_worker = std::make_shared<AnchorWorker>();
       anchor_worker->device = device;
       anchor_worker->assets = assets;
+      anchor_worker->guide_root = root;
+      anchor_worker->guide_pipeline = pipeline;
       if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                              reinterpret_cast<LPCWSTR>(&AnchorWorkerEntry), &anchor_worker->worker_module)) {
         auto argument = std::make_unique<std::shared_ptr<AnchorWorker>>(anchor_worker);
         if (const auto thread = CreateThread(nullptr, 0, AnchorWorkerEntry, argument.get(), 0, nullptr); thread != nullptr) {
           argument.release();
+          stage_worker.store(anchor_worker.get(), std::memory_order_release);
           CloseHandle(thread);
         } else {
           FreeLibrary(anchor_worker->worker_module);
@@ -306,7 +411,9 @@ struct Context {
       // Native depth wins without entering the learned model. Keep the
       // motion sequence; its producer did not change here.
       depth_history_valid = false;
+      depth_support_low = false;
       requested_anchor = 0;
+      verified_media_anchor.reset();
     }
     const bool reset = input.reset || generation != input.source_generation || sequence == 0
                        || input.source_sequence != sequence + 1;
@@ -317,8 +424,21 @@ struct Context {
     if (reset) {
       dispatched_sources = flow_sequence = flow_sources = 0;
       depth_history_valid = false;
+      depth_support_low = false;
       requested_anchor = 0;
+      verified_media_anchor.reset();
       feedback_sequence = anchor_floor = 0;
+    }
+    if (anchor_worker != nullptr && anchor_worker->media_needs_slot.load(std::memory_order_relaxed)) {
+      // Dense passes are the last GPU readers of these raw model buffers;
+      // downstream consumers use the separately allocated dense output.
+      for (auto& prior : outputs) {
+        if (prior.anchor == nullptr || prior.feedback_fence == nullptr || prior.feedback_value == 0) continue;
+        const auto completed = prior.feedback_fence->GetCompletedValue();
+        if (completed != UINT64_MAX && completed >= prior.feedback_value) {
+          prior.anchor.reset();
+        }
+      }
     }
     bool refresh_depth = false;
     for (const auto& prior : outputs) {
@@ -341,8 +461,8 @@ struct Context {
           refresh_depth = true;
         }
       }
-      if ((cut_history & 0x0fu) == 0 && samples[3] < 0.65f && requested_anchor != 0
-          && input.source_sequence - requested_anchor >= 5) {
+      depth_support_low = (cut_history & 0x0fu) == 0 && samples[3] < 0.65f;
+      if (depth_support_low && requested_anchor != 0 && input.source_sequence - requested_anchor >= 5) {
         refresh_depth = true;
       }
       prior.feedback->Unmap(0, &unchanged);
@@ -354,11 +474,16 @@ struct Context {
     auto& analyzed_previous = analysis_color[previous_source];
     auto& output = outputs[input.slot];
     output.anchor.reset();
+    output.media_anchor = false;
     output.feedback_fence.Reset();
     output.feedback_value = 0;
     output.feedback_generation = infer_depth ? input.source_generation : 0;
     output.feedback_sequence = input.source_sequence;
-    pending_anchors[input.slot].reset();
+    if (pending_anchors[input.slot] != nullptr && anchor_worker != nullptr) {
+      std::unique_lock lock(anchor_worker->mutex);
+      pending_anchors[input.slot].reset();
+      anchor_worker->recording_mask &= ~(1u << input.slot);
+    }
     current.Transition(input.commands, D3D12_RESOURCE_STATE_COPY_DEST);
     const auto transition_input = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
       if (before == after) return;
@@ -373,24 +498,44 @@ struct Context {
     previous.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     std::shared_ptr<Anchor> anchor;
     uint32_t model_width = 0, model_height = 0;
-    std::shared_ptr<Anchor> request_anchor;
+    bool media_anchor = false;
     if (infer_depth && anchor_worker != nullptr) {
-      std::shared_lock lock(anchor_worker->mutex);
-      anchor = anchor_worker->completed;
-      model_width = anchor_worker->width;
-      model_height = anchor_worker->height;
-      if (anchor_worker->initialized && !anchor_worker->busy
-          && (refresh_depth || requested_anchor == 0 || input.source_sequence - requested_anchor >= 15)) {
-        // Slots stay referenced through the producer fence, model inference
-        // and the last graphics consumer. No committed resource allocation
-        // can serialize a foreground Present while the worker is warming.
-        const auto available = std::ranges::find_if(anchor_worker->pool,
-                                                    [](const auto& slot) { return slot != nullptr && slot.use_count() == 1; });
-        if (available != anchor_worker->pool.end()) {
-          request_anchor = *available;
+      {
+        std::shared_lock lock(anchor_worker->mutex);
+        anchor = anchor_worker->completed;
+        model_width = anchor_worker->width;
+        model_height = anchor_worker->height;
+      }
+      if (confirmed_media != nullptr) {
+        std::unique_lock lock(anchor_worker->mutex, std::try_to_lock);
+        if (lock.owns_lock() && anchor_worker->media_ready != nullptr && anchor_worker->last_media == *confirmed_media) {
+          LARGE_INTEGER now;
+          QueryPerformanceCounter(&now);
+          const MediaImageDx12 target{.width = width, .height = height,
+              .left = (cropped ? input.visible_x : 0u), .top = (cropped ? input.visible_y : 0u),
+              .visible_width = (cropped ? input.visible_width : width),
+              .visible_height = (cropped ? input.visible_height : height), .format = format, .space = input.color_space};
+          if (now.QuadPart < anchor_worker->media_retain_until_qpc && target == anchor_worker->media_target) {
+            anchor = std::move(anchor_worker->media_ready);
+            anchor->generation = input.source_generation;
+            anchor->sequence = input.source_sequence;
+            media_anchor = true;
+          }
+        }
+      }
+      if (verified_media_anchor != nullptr) {
+        if (verified_media_anchor->generation != input.source_generation || verified_media_anchor->sequence < anchor_floor
+            || verified_media_anchor->sequence > input.source_sequence
+            || input.source_sequence - verified_media_anchor->sequence >= RING_SIZE
+            || (!media_anchor && anchor != nullptr && anchor->generation == input.source_generation
+                && anchor->sequence >= verified_media_anchor->sequence)) {
+          verified_media_anchor.reset();
+        } else if (!media_anchor) {
+          anchor = verified_media_anchor;
         }
       }
     }
+
     std::array<ID3D12Resource*, RING_SIZE> chain{};
     uint32_t chain_count = 0;
     if (anchor != nullptr && anchor->generation == input.source_generation && anchor->sequence >= anchor_floor
@@ -412,7 +557,7 @@ struct Context {
     } else {
       anchor.reset();
     }
-    const bool use_anchor = anchor != nullptr && !reset;
+    const bool use_anchor = anchor != nullptr && (!reset || media_anchor);
     output.anchor = anchor;
     const float fit_scale = (model_width != 0 && model_height != 0
                                  ? std::min(static_cast<float>(model_width) / visible_width, static_cast<float>(model_height) / visible_height)
@@ -537,17 +682,33 @@ struct Context {
     input.commands->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
     output.motion.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     output.confidence.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    if (request_anchor != nullptr) {
-      request_anchor->generation = input.source_generation;
-      request_anchor->sequence = input.source_sequence;
-      request_anchor->producer_fence.Reset();
-      request_anchor->producer_value = 0;
-      pending_anchors[input.slot] = std::move(request_anchor);
-      bind(2, 2);
-      input.commands->Dispatch((model_width + 7) / 8, (model_height + 7) / 8, 1);
-      uav_barrier(pending_anchors[input.slot]->input.resource.Get());
-      requested_anchor = input.source_sequence;
+    if (infer_depth && !media_anchor && model_width != 0 && model_height != 0
+        && (refresh_depth || requested_anchor == 0 || input.source_sequence - requested_anchor >= 15)) {
+      {
+        std::unique_lock lock(anchor_worker->mutex);
+        if (anchor_worker->initialized && !anchor_worker->busy) {
+          // The pool slot is retained through the producer and model fences and all GPU readers.
+          const auto available = std::ranges::find_if(anchor_worker->pool,
+                                                      [](const auto& slot) { return slot != nullptr && slot.use_count() == 1; });
+          if (available != anchor_worker->pool.end()) {
+            auto request = *available;
+            request->generation = input.source_generation;
+            request->sequence = input.source_sequence;
+            request->producer_fence.Reset();
+            request->producer_value = 0;
+            pending_anchors[input.slot] = std::move(request);
+            anchor_worker->recording_mask |= (1u << input.slot);
+          }
+        }
+      }
+      if (pending_anchors[input.slot] != nullptr) {
+        bind(2, 2);
+        input.commands->Dispatch((model_width + 7) / 8, (model_height + 7) / 8, 1);
+        uav_barrier(pending_anchors[input.slot]->input.resource.Get());
+        requested_anchor = input.source_sequence;
+      }
     }
+
     if (infer_depth) {
       // Alignment is fit on the GPU from overlapping, visible surfaces and then
       // robustly reweighted. No per-frame image or statistic is read by the CPU.
@@ -587,6 +748,11 @@ struct Context {
     previous_source = current_source;
     previous_slot = input.slot;
     *result = {.result = (ready ? Result::READY : Result::WARMING), .motion = output.motion.texture.Get(), .depth = output.depth.texture.Get(), .confidence = output.confidence.texture.Get(), .source_color = current.texture.Get(), .source_generation = generation, .source_sequence = sequence, .dispatched_sources = dispatched_sources, .width = depth_width, .height = depth_height, .motion_ready = ready, .depth_ready = depth_history_valid || (normalize_native_depth && input.native_depth != nullptr)};
+    output.media_anchor = media_anchor && use_anchor;
+    // This advisory uses the confirmed Present cadence, never the decoder's order.
+    stage_refresh.store(infer_depth && !output.media_anchor
+                            && (requested_anchor == 0 || sequence - requested_anchor >= (depth_support_low ? 4u : 14u)),
+                        std::memory_order_relaxed);
     receipts[input.slot] = *result;
     return result->result;
   }

@@ -2042,7 +2042,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
             source_frame.depth_view_offset_x = static_cast<float>(contract.depth_x) / extent.Width;
             source_frame.depth_view_offset_y = static_cast<float>(contract.depth_y) / extent.Height;
           }
-          const auto estimated = slot.temporal->module->record(slot.temporal->native, &source_frame, &slot.temporal_output);
+          const auto estimated = slot.temporal->Record(source_frame, &slot.temporal_output, &present->temporal_media_ticket);
           if (estimated == temporal_backend::Result::READY || estimated == temporal_backend::Result::WARMING) {
             if (estimate_nr && !present->temporal_native_motion && slot.temporal_output.motion_ready) {
               twins[at(ResourceKey::kMotionVectors)] = slot.temporal_output.motion;

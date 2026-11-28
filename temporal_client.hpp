@@ -22,6 +22,9 @@ struct Module {
   HMODULE image = nullptr;
   CreateDx12Fn create = nullptr;
   RecordDx12Fn record = nullptr;
+  StageMediaDx12Fn stage_media = nullptr;
+  RecordMediaDx12Fn record_media = nullptr;
+  RetireMediaDx12Fn retire_media = nullptr;
   CommitDx12Fn commit = nullptr;
   DestroyDx12Fn destroy = nullptr;
   temporal_dxgi::WindowFunctions window;
@@ -71,6 +74,9 @@ inline void Load() {
   candidate->commit = reinterpret_cast<CommitDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalCommitDx12"));
   candidate->destroy = reinterpret_cast<DestroyDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalDestroyDx12"));
   const auto symbol = [&](const char* name) { return GetProcAddress(candidate->image, name); };
+  candidate->stage_media = reinterpret_cast<StageMediaDx12Fn>(symbol("NexusTemporalStageMediaDx12"));
+  candidate->record_media = reinterpret_cast<RecordMediaDx12Fn>(symbol("NexusTemporalRecordMediaDx12"));
+  candidate->retire_media = reinterpret_cast<RetireMediaDx12Fn>(symbol("NexusTemporalRetireMediaDx12"));
   candidate->window = {
       .create = reinterpret_cast<CreateWindowDx12Fn>(symbol("NexusTemporalCreateWindowDx12")),
       .prepare = reinterpret_cast<PrepareWindowDx12Fn>(symbol("NexusTemporalPrepareWindowDx12")),
@@ -118,6 +124,14 @@ struct Dx12Context {
     const float scale = std::min(1.f, 960.f / static_cast<float>(width));
     const CreateDx12 info{.device = face, .width = width, .height = height, .analysis_width = std::max(64u, (static_cast<uint32_t>(width * scale) + 7u) & ~7u), .analysis_height = std::max(64u, (static_cast<uint32_t>(height * scale) + 7u) & ~7u), .format = format, .depth_width = depth_width, .depth_height = depth_height, .guides_shader = shader, .asset_directory = module->assets.c_str(), .estimate_depth = estimates_depth, .normalize_native_depth = normalizes_depth, .body_only = body_only};
     module->create(&info, &native);
+  }
+
+  Result Record(const FrameDx12& frame, OutputDx12* output, const MediaTicketDx12* media = nullptr) {
+    if (native == nullptr) return Result::UNSUPPORTED;
+    if (media != nullptr && media->sample != 0 && module->record_media != nullptr) {
+      return module->record_media(native, &frame, media, output);
+    }
+    return module->record(native, &frame, output);
   }
 
   ~Dx12Context() {
@@ -176,7 +190,8 @@ struct GuideSubmission {
   }
 
   bool Submit(ID3D12CommandQueue* owner, FrameDx12 frame, Shader shader, Delivery* delivery,
-              ID3D12Fence* input_fence = nullptr, uint64_t input_value = 0) {
+              ID3D12Fence* input_fence = nullptr, uint64_t input_value = 0,
+              const MediaTicketDx12* media = nullptr) {
     if (owner == nullptr || frame.color == nullptr || delivery == nullptr) return false;
     if (queue != nullptr && queue.Get() != owner) {
       if (fence == nullptr || fence->GetCompletedValue() < submitted) return false;
@@ -219,9 +234,7 @@ struct GuideSubmission {
     frame.commands = slot.commands.Get();
     frame.slot = static_cast<uint32_t>(submitted % slots.size());
     OutputDx12 output;
-    const auto result = (producer->native != nullptr
-                             ? producer->module->record(producer->native, &frame, &output)
-                             : Result::UNSUPPORTED);
+    const auto result = producer->Record(frame, &output, media);
     if (FAILED(slot.commands->Close()) || (result != Result::READY && result != Result::WARMING)) {
       delivery->context.reset();
       return false;

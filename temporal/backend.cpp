@@ -34,6 +34,32 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordDx12(
   catch (...) { return backend::Result::FAILED; }
 }
 
+extern "C" __declspec(dllexport) backend::Result NexusTemporalStageMediaDx12(
+    void* context, const backend::StageMediaDx12* frame, backend::StagedMediaDx12* staged) noexcept {
+  if (context == nullptr || frame == nullptr || staged == nullptr) return backend::Result::INVALID_INPUT;
+  *staged = {};
+  try { return static_cast<backend::dx12::Context*>(context)->StageMedia(*frame, staged); }
+  catch (...) { return backend::Result::FAILED; }
+}
+
+extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordMediaDx12(
+    void* context, const backend::FrameDx12* input, const backend::MediaTicketDx12* ticket,
+    backend::OutputDx12* output) noexcept {
+  if (context == nullptr || input == nullptr || ticket == nullptr || output == nullptr) {
+    return backend::Result::INVALID_INPUT;
+  }
+  *output = {};
+  try { return static_cast<backend::dx12::Context*>(context)->Record(*input, output, ticket); }
+  catch (...) { return backend::Result::FAILED; }
+}
+
+
+extern "C" __declspec(dllexport) void NexusTemporalRetireMediaDx12(void* context, uint64_t owner) noexcept {
+  if (context == nullptr || owner == 0) return;
+  try { static_cast<backend::dx12::Context*>(context)->RetireMedia(owner); }
+  catch (...) {}
+}
+
 extern "C" __declspec(dllexport) void NexusTemporalDestroyDx12(void* context) noexcept {
   delete static_cast<backend::dx12::Context*>(context);
 }
@@ -42,24 +68,7 @@ extern "C" __declspec(dllexport) void NexusTemporalCommitDx12(
   using namespace renodx::addons::dlss5::temporal_backend;
   if (context == nullptr || submitted == nullptr || submitted->fence == nullptr || submitted->value == 0
       || submitted->slot >= RING_SIZE) return;
-  auto* owner = static_cast<dx12::Context*>(context);
-  auto& output = owner->outputs[submitted->slot];
-  if (output.feedback_generation == submitted->source_generation && output.feedback_sequence == submitted->source_sequence) {
-    output.feedback_fence = submitted->fence;
-    output.feedback_value = submitted->value;
-  }
-  auto anchor = std::move(owner->pending_anchors[submitted->slot]);
-  if (anchor == nullptr || owner->anchor_worker == nullptr
-      || anchor->generation != submitted->source_generation || anchor->sequence != submitted->source_sequence) return;
-  anchor->producer_fence = submitted->fence;
-  anchor->producer_value = submitted->value;
-  {
-    std::unique_lock lock(owner->anchor_worker->mutex);
-    if (owner->anchor_worker->stopping) return;
-    owner->anchor_worker->pending = std::move(anchor);
-    owner->anchor_worker->busy = true;
-  }
-  owner->anchor_worker->condition.notify_one();
+  static_cast<dx12::Context*>(context)->Commit(*submitted);
 }
 
 extern "C" __declspec(dllexport) void NexusTemporalRetainFrontendModule() noexcept {

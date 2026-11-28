@@ -129,6 +129,7 @@
 #include "temporal_guides.hpp"
 #include "temporal/opti_ffx.hpp"
 #include "temporal/media_mf.hpp"
+#include "temporal/media_early_owner.hpp"
 #include "temporal_media_commands.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "nr_fg_output_marker.hpp"
@@ -1240,6 +1241,7 @@ struct PresentTarget {
   bool temporal_native_motion = false, temporal_native_depth = false;
   bool temporal_reset = false, temporal_fg_consumer = false;
   temporal_backend::client::Delivery* temporal_delivery = nullptr;
+  temporal_backend::MediaTicketDx12 temporal_media_ticket;
   Dx11PreEffectsFallback* dx11_pre_effects = nullptr;
   ID3D12Resource* temporal_confidence = nullptr;
   uintptr_t swapchain_identity = 0;
@@ -26523,6 +26525,21 @@ inline void OnInitDevice(reshade::api::device* device) {
       auto* native = reinterpret_cast<ID3D11Device*>(device->get_native());
       renodx::utils::directx::NativeFromReShadeProxy(&native);
       temporal_media::mf::ObserveDevice(native);
+      std::shared_ptr<temporal_backend::client::Module> module;
+      {
+        std::shared_lock lock(temporal_backend::client::modules.mutex);
+        module = temporal_backend::client::modules.current;
+      }
+      if (module != nullptr && module->stage_media != nullptr && module->record_media != nullptr) {
+        temporal_media::mf::InstallEarlyMedia([]() noexcept {
+          return temporal_callbacks_active.load(std::memory_order_acquire)
+                 && hooks_enabled.load(std::memory_order_relaxed)
+                 && (independent_fg_enabled.load(std::memory_order_relaxed) != 0
+                     || (enabled.load(std::memory_order_relaxed)
+                         && hook_point.load(std::memory_order_relaxed) == kHookPresent
+                         && present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional));
+        }, temporal_media::early_dx11::Stage, temporal_media::early_dx11::Confirm);
+      }
     }
   }
   fg::native_options::Configure(OnNativeFgOptions, OnNativePresentObserved);

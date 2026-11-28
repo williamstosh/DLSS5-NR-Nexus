@@ -39,6 +39,8 @@
 
 #include "../detour_guard.hpp"
 #include "../temporal_media.hpp"
+#include "media_mf_source_com.hpp"
+#include "media_early_dx11.hpp"
 
 namespace renodx::addons::dlss5::temporal_media::mf {
 
@@ -91,6 +93,12 @@ enum MethodKind : size_t {
   MEDIA_DISCARD,
   GRAPHICS_VIEWPORTS,
   GRAPHICS_VERTEX_SHADER,
+  SOURCE_CLOCK,
+  SOURCE_SESSION_EVENT,
+  SOURCE_TRANSFORM_INPUT,
+  SOURCE_TRANSFORM_OUTPUT,
+  SOURCE_TRANSFORM_MESSAGE,
+  SOURCE_SINK_FLUSH,
   METHOD_COUNT,
 };
 inline constexpr size_t METHOD_SLOTS = 16;
@@ -133,7 +141,20 @@ struct Engine {
   std::optional<LONGLONG> last_pts;
   std::optional<LONGLONG> ready_pts;
   Resource last_target;
+  source_authority::Authority early;
+  unsigned source_change_depth = 0;
+  unsigned early_transfers_in_flight = 0;
+  uint64_t early_failed_session = 0;
+  uint64_t early_failed_graph_revision = 0;
 };
+struct SourceSession {
+  uintptr_t address = 0;
+  uint64_t serial = 0;
+  uint64_t graph_revision = 0;
+};
+using ConfirmedEarlySource = void (*)(const source_authority::SourceToken&, Resource, uint64_t registry_sample,
+                                     const source_authority::SourceInterpretation&,
+                                     const source_authority::ConfirmedGeometry&) noexcept;
 struct Decode {
   ID3D11VideoContext* context = nullptr;
   ID3D11VideoDecoder* decoder = nullptr;
@@ -193,6 +214,15 @@ struct State {
   HMODULE module = nullptr;
   HMODULE engine_module = nullptr;
   Method engine_factory;
+  HMODULE source_session_module = nullptr;
+  Method source_session_factory;
+  Method source_co_create;
+  std::atomic<BodySamplingDemand> early_demand{nullptr};
+  std::atomic<source_authority::EarlySource> early_source{nullptr};
+  std::atomic<ConfirmedEarlySource> confirmed_early_source{nullptr};
+  std::vector<SourceSession> source_sessions;
+  std::vector<HMODULE> source_method_images;
+  uint64_t next_source_session = 0;
   uint64_t next_reader = 0;
   uint64_t next_request = 0;
   std::atomic_uint64_t samples{0}, surfaces{0}, video_blits{0}, full_copies{0}, decoded_surfaces{0}, stream_ticks{0}, ambiguous_callbacks{0}, hook_failures{0};
@@ -238,10 +268,12 @@ static ULONG STDMETHODCALLTYPE Release(IUnknown* object) {
   const auto real = reinterpret_cast<Function>(state.methods[RELEASE][Index].real);
   const auto address = reinterpret_cast<uintptr_t>(object);
   const auto token = (state.installed ? GetReaderToken(object) : ReaderToken{});
-  uint64_t engine_lifetime = 0;
+  uint64_t engine_lifetime = 0, source_session_serial = 0;
   if (state.installed) {
     std::shared_lock lock(state.mutex);
     if (const auto* engine = FindEngine(address)) engine_lifetime = engine->lifetime;
+    const auto found = std::ranges::find(state.source_sessions, address, &SourceSession::address);
+    if (found != state.source_sessions.end()) source_session_serial = found->serial;
   }
   const auto count = real(object);
   if (state.installed && count == 0) {
@@ -254,6 +286,15 @@ static ULONG STDMETHODCALLTYPE Release(IUnknown* object) {
       });
     }
     registry.Close(address, token.lifetime);
+    if (source_session_serial != 0) {
+      std::erase_if(state.source_sessions, [&](const SourceSession& entry) {
+        return entry.address == address && entry.serial == source_session_serial;
+      });
+      for (auto& engine : state.engines) {
+        const auto& binding = engine.early.Binding();
+        if (binding.session == address && binding.session_serial == source_session_serial) engine.early.Invalidate(true);
+      }
+    }
     if (engine_lifetime != 0) {
       std::erase_if(state.engines, [&](const Engine& engine) {
         return engine.address == address && engine.lifetime == engine_lifetime;
@@ -285,6 +326,8 @@ inline bool AttachMethod(size_t kind, void* target, std::span<void* const> callb
   ++state.hook_failures;
   return false;
 }
+
+#include "media_mf_source_hooks.hpp"
 
 inline void QueueBody(ID3D11DeviceContext* context, ID3D11Texture2D* texture, Resource resource) {
   if (!state.installed) return;
@@ -866,7 +909,15 @@ static HRESULT STDMETHODCALLTYPE VideoProcessorBlt(ID3D11VideoContext* context, 
                                                ID3D11VideoProcessorOutputView*, UINT, UINT, const D3D11_VIDEO_PROCESSOR_STREAM*);
   const auto hr = reinterpret_cast<Function>(state.methods[VIDEO_BLT][Index].real)(context, processor, output_view,
                                                                                    frame, stream_count, streams);
-  if (!state.installed || FAILED(hr) || output_view == nullptr) return hr;
+  if (!state.installed || FAILED(hr) || output_view == nullptr || output_view == early_dx11::private_output) {
+    return hr;
+  }
+  auto* transfer = (hr == S_OK ? source_authority::TransferScope::Current() : nullptr);
+  if (transfer != nullptr && std::exchange(transfer->saw_video_blt, true)) {
+    // More than one successful video write cannot attest this conversion.
+    transfer->video_conversion.reset();
+    transfer = nullptr;
+  }
   ComPtr<ID3D11Resource> output_resource;
   ComPtr<ID3D11Texture2D> output_texture;
   output_view->GetResource(&output_resource);
@@ -943,10 +994,51 @@ static HRESULT STDMETHODCALLTYPE VideoProcessorBlt(ID3D11VideoContext* context, 
     registry.Retire(output);
     return hr;
   }
-  if (registry.Transfer({.handle = reinterpret_cast<uintptr_t>(input_texture.Get()),
-                         .subresource = D3D11CalcSubresource(input_view.Texture2D.MipSlice,
-                                                             input_view.Texture2D.ArraySlice, input_desc.MipLevels)},
-                        output, {.x = static_cast<uint32_t>(rectangle.left), .y = static_cast<uint32_t>(rectangle.top), .width = static_cast<uint32_t>(rectangle.right - rectangle.left), .height = static_cast<uint32_t>(rectangle.bottom - rectangle.top)}, true)) {
+  const Resource input{.handle = reinterpret_cast<uintptr_t>(input_texture.Get()),
+                       .subresource = D3D11CalcSubresource(input_view.Texture2D.MipSlice,
+                                                           input_view.Texture2D.ArraySlice, input_desc.MipLevels)};
+  if (transfer != nullptr && processor != nullptr && body->PastFrames == 0 && body->FutureFrames == 0
+      && body->pInputSurfaceRight == nullptr) {
+    ComPtr<ID3D11VideoContext1> video;
+    if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&video)))) {
+      D3D11_VIDEO_FRAME_FORMAT scan{};
+      D3D11_VIDEO_PROCESSOR_ROTATION rotation{};
+      BOOL rotated = FALSE, mirrored = FALSE, mirror_h = FALSE, mirror_v = FALSE;
+      BOOL source_enabled = FALSE, aspect_enabled = FALSE;
+      RECT source_rect{};
+      DXGI_RATIONAL source_aspect{}, output_aspect{};
+      context->VideoProcessorGetStreamFrameFormat(processor, body_index, &scan);
+      context->VideoProcessorGetStreamSourceRect(processor, body_index, &source_enabled, &source_rect);
+      context->VideoProcessorGetStreamPixelAspectRatio(processor, body_index, &aspect_enabled, &source_aspect, &output_aspect);
+      context->VideoProcessorGetStreamRotation(processor, body_index, &rotated, &rotation);
+      video->VideoProcessorGetStreamMirror(processor, body_index, &mirrored, &mirror_h, &mirror_v);
+      const auto width = static_cast<LONG>((std::max)(input_desc.Width >> input_view.Texture2D.MipSlice, 1u));
+      const auto height = static_cast<LONG>((std::max)(input_desc.Height >> input_view.Texture2D.MipSlice, 1u));
+      if (scan == D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE && (!rotated || rotation == D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY)
+          && (!mirrored || (!mirror_h && !mirror_v))
+          && (!aspect_enabled || (source_aspect.Numerator != 0 && source_aspect.Numerator == source_aspect.Denominator
+                                  && output_aspect.Numerator != 0 && output_aspect.Numerator == output_aspect.Denominator))
+          && (!source_enabled || (source_rect.left == 0 && source_rect.top == 0
+                                  && source_rect.right == width && source_rect.bottom == height))
+          && rectangle.left == 0 && rectangle.top == 0 && rectangle.right == width && rectangle.bottom == height) {
+        DXGI_COLOR_SPACE_TYPE in_space = DXGI_COLOR_SPACE_CUSTOM, out_space = DXGI_COLOR_SPACE_CUSTOM;
+        video->VideoProcessorGetStreamColorSpace1(processor, body_index, &in_space);
+        video->VideoProcessorGetOutputColorSpace1(processor, &out_space);
+        ComPtr<ID3D11Device> from_device, to_device;
+        input_texture->GetDevice(&from_device);
+        output_texture->GetDevice(&to_device);
+        transfer->video_conversion = source_authority::VideoConversionObservation{
+            .input = {.texture = input.handle, .device = reinterpret_cast<uintptr_t>(from_device.Get()),
+                      .subresource = input.subresource},
+            .output = {.texture = output.handle, .device = reinterpret_cast<uintptr_t>(to_device.Get()),
+                       .subresource = output.subresource},
+            .format = {.processor = reinterpret_cast<uintptr_t>(processor),
+                       .input_space = static_cast<uint32_t>(in_space),
+                       .output_space = static_cast<uint32_t>(out_space)}};
+      }
+    }
+  }
+  if (registry.Transfer(input, output, {.x = static_cast<uint32_t>(rectangle.left), .y = static_cast<uint32_t>(rectangle.top), .width = static_cast<uint32_t>(rectangle.right - rectangle.left), .height = static_cast<uint32_t>(rectangle.bottom - rectangle.top)}, true)) {
     ++state.video_blits;
     ComPtr<ID3D11DeviceContext> immediate;
     if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&immediate))) && immediate->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
@@ -1470,6 +1562,7 @@ static HRESULT STDMETHODCALLTYPE EngineTick(IMFMediaEngine* object, LONGLONG* ti
         if (engine->last_pts && *timestamp < *engine->last_pts) {
           registry.Reset(address, lifetime);
           engine->last_target = {};
+          engine->early.Invalidate();
         }
         engine->last_pts = engine->ready_pts = *timestamp;
       } else {
@@ -1492,6 +1585,8 @@ static HRESULT STDMETHODCALLTYPE EngineChange(IMFMediaEngine* object, Args... ar
       ++engine->revision;
       ++engine->calls_in_flight;
       engine->ready_pts.reset();
+      engine->early.Invalidate(Kind != ENGINE_SEEK && Kind != ENGINE_SEEK_EX);
+      engine->early_failed_session = 0;
     }
   }
   const auto hr = reinterpret_cast<Function>(state.methods[Kind][Index].real)(object, args...);
@@ -1516,16 +1611,47 @@ static HRESULT STDMETHODCALLTYPE EngineTransfer(IMFMediaEngine* object, IUnknown
   using Function = HRESULT(STDMETHODCALLTYPE*)(IMFMediaEngine*, IUnknown*, const MFVideoNormalizedRect*, const RECT*, const MFARGB*);
   const auto address = reinterpret_cast<uintptr_t>(object);
   uint64_t lifetime = 0, revision = 0;
-  bool paired = false;
-  if (state.installed) {
+  bool paired = false, discover = false, owns_transfer = false;
+  source_authority::TransferObservation early_transfer;
+  const bool demanded = state.installed && EarlyDemanded();
+  if (state.installed && !demanded) {
     std::shared_lock lock(state.mutex);
     if (const auto* engine = FindEngine(address)) {
       lifetime = engine->lifetime;
       revision = engine->revision;
       paired = engine->calls_in_flight == 0;
     }
+  } else if (demanded) {
+    std::unique_lock lock(state.mutex);
+    if (auto* engine = FindEngine(address)) {
+      lifetime = engine->lifetime;
+      revision = engine->revision;
+      paired = engine->calls_in_flight == 0;
+      if (demanded && paired && engine->source_change_depth == 0 && engine->ready_pts) {
+        discover = !engine->early.Binding();
+        if (!discover && engine->early_transfers_in_flight++ == 0) {
+          owns_transfer = true;
+          early_transfer.engine_lifetime = lifetime;
+          early_transfer.source_epoch = engine->early.Epoch();
+          early_transfer.tick_revision = revision;
+        } else if (!discover) {
+          engine->early.Invalidate();
+          --engine->early_transfers_in_flight;
+        }
+      }
+    }
   }
-  const auto hr = reinterpret_cast<Function>(state.methods[ENGINE_TRANSFER][Index].real)(object, target, crop, bounds, border);
+  HRESULT hr = E_FAIL;
+  {
+    const source_authority::TransferScope scoped(owns_transfer ? &early_transfer : nullptr);
+    hr = reinterpret_cast<Function>(state.methods[ENGINE_TRANSFER][Index].real)(object, target, crop, bounds, border);
+  }
+  if (owns_transfer) {
+    std::unique_lock lock(state.mutex);
+    if (auto* engine = FindEngine(address); engine && engine->lifetime == lifetime && engine->early_transfers_in_flight) {
+      --engine->early_transfers_in_flight;
+    }
+  }
   if (hr != S_OK || lifetime == 0 || target == nullptr) return hr;
 
   Resource resource;
@@ -1569,11 +1695,15 @@ static HRESULT STDMETHODCALLTYPE EngineTransfer(IMFMediaEngine* object, IUnknown
   const auto rate = object->GetPlaybackRate();
   LARGE_INTEGER before{}, after{}, frequency{};
   double position = 0.0;
+  source_authority::SessionObservation exact_session;
   if (std::isfinite(rate) && rate > 0.0 && rate <= std::numeric_limits<float>::max()
       && !object->IsPaused() && !object->IsSeeking() && !object->IsEnded()
       && object->GetReadyState() >= MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA
       && QueryPerformanceFrequency(&frequency) && QueryPerformanceCounter(&before)) {
-    position = object->GetCurrentTime();
+    {
+      const source_authority::SessionScope scoped(discover ? &exact_session : nullptr);
+      position = object->GetCurrentTime();
+    }
     QueryPerformanceCounter(&after);
   }
   const auto position_100ns = static_cast<long double>(position) * 10'000'000.L;
@@ -1583,6 +1713,34 @@ static HRESULT STDMETHODCALLTYPE EngineTransfer(IMFMediaEngine* object, IUnknown
                            && !object->IsPaused() && !object->IsSeeking() && !object->IsEnded()
                            && object->GetPlaybackRate() == rate;
 
+  std::optional<source_authority::DecoderGraph> detected;
+  bool probe_attempted = false;
+  if (exact_session.session && !exact_session.ambiguous) {
+    {
+      std::shared_lock lock(state.mutex);
+      const auto* engine = FindEngine(address);
+      probe_attempted = engine && engine->lifetime == lifetime && engine->revision == revision
+                        && (engine->early_failed_session != exact_session.serial
+                            || engine->early_failed_graph_revision != exact_session.graph_revision);
+    }
+    if (probe_attempted) {
+      detected = source_authority::GetCurrentDecoder(exact_session.session.Get(), exact_session.serial);
+      if (detected && !AttachEarlyGraph(*detected)) detected.reset();
+    }
+  }
+  std::optional<source_authority::ConfirmedSource> confirmed_source;
+  uint64_t registry_sample = 0;
+  source_authority::SourceCrop source_crop;
+  bool source_crop_valid = true;
+  if (crop != nullptr) {
+    source_crop = {.left = crop->left, .top = crop->top, .right = crop->right, .bottom = crop->bottom};
+    source_crop_valid = std::isfinite(crop->left) && std::isfinite(crop->top)
+                        && std::isfinite(crop->right) && std::isfinite(crop->bottom)
+                        && crop->left >= 0.f && crop->top >= 0.f && crop->right <= 1.f && crop->bottom <= 1.f
+                        && crop->left < crop->right && crop->top < crop->bottom;
+  }
+  ComPtr<ID3D11Device> transfer_device;
+  if (owns_transfer) texture->GetDevice(&transfer_device);
   bool body_needed = false;
   {
     std::unique_lock lock(state.mutex);
@@ -1597,6 +1755,28 @@ static HRESULT STDMETHODCALLTYPE EngineTransfer(IMFMediaEngine* object, IUnknown
     // not give it a PTS. Refreshing an already transferred source timestamp
     // would silently lend that timestamp to a potentially different image.
     const auto pts = std::exchange(engine->ready_pts, std::nullopt);
+    if (probe_attempted && engine->source_change_depth == 0) {
+      const auto membership = std::ranges::find(state.source_sessions, reinterpret_cast<uintptr_t>(exact_session.session.Get()),
+                                                &SourceSession::address);
+      if (membership != state.source_sessions.end() && membership->serial == exact_session.serial
+          && membership->graph_revision == exact_session.graph_revision) {
+        if (detected) {
+          engine->early.Bind(detected->binding);
+          engine->early_failed_session = 0;
+        } else {
+          // Ineligible current graphs keep the normal path without another
+          // topology walk per transfer. A genuine graph change retries.
+          engine->early_failed_session = exact_session.serial;
+          engine->early_failed_graph_revision = exact_session.graph_revision;
+        }
+      }
+    }
+    if (owns_transfer && transfer_device && source_crop_valid && engine->source_change_depth == 0 && !engine->early_transfers_in_flight
+        && state.early_source.load(std::memory_order_acquire) != nullptr) {
+      confirmed_source = engine->early.Confirm(lifetime, revision, pts,
+          {.texture = resource.handle, .device = reinterpret_cast<uintptr_t>(transfer_device.Get()),
+           .subresource = resource.subresource}, early_transfer);
+    }
     const auto source = registry.Open(address, 0, lifetime);
     bool reused = false;
     if (pts && engine->last_target) {
@@ -1609,6 +1789,10 @@ static HRESULT STDMETHODCALLTYPE EngineTransfer(IMFMediaEngine* object, IUnknown
     if (!reused && registry.Decoded(source, resource, {.time = {.ticks = pts.value_or(0), .denominator = 10'000'000}, .aperture = visible, .public_pts = pts.has_value()})) {
       ++state.samples;
       ++state.surfaces;
+    }
+    if (confirmed_source && !reused) {
+      const auto binding = registry.Inspect(resource);
+      if (binding && binding->metadata.source == source) registry_sample = binding->metadata.sample;
     }
     if (pts) {
       engine->last_target = resource;
@@ -1630,6 +1814,18 @@ static HRESULT STDMETHODCALLTYPE EngineTransfer(IMFMediaEngine* object, IUnknown
   ComPtr<ID3D11Device> device;
   texture->GetDevice(&device);
   ObserveDevice(device.Get());
+  if (confirmed_source && registry_sample) {
+    if (const auto bind = state.confirmed_early_source.load(std::memory_order_acquire); bind != nullptr) {
+      // The sample supplies resource identity; only the matched native Blt
+      // supplies the conversion profile when the media type omits it.
+      bind(confirmed_source->token, resource, registry_sample, confirmed_source->interpretation,
+           {.source_crop = source_crop,
+            .visible = {.x = visible.x, .y = visible.y, .width = visible.width, .height = visible.height},
+            .rgb = {.dxgi_format = static_cast<uint32_t>(desc.Format), .width = width, .height = height,
+                    .mip_levels = desc.MipLevels, .array_size = desc.ArraySize, .subresource = resource.subresource},
+            .conversion = confirmed_source->conversion});
+    }
+  }
   if (body_needed) {
     ComPtr<ID3D11DeviceContext> context;
     device->GetImmediateContext(&context);
@@ -1778,11 +1974,53 @@ inline bool Install(BodySamplingDemand body_sampling_needed = []() noexcept { re
   return state.installed;
 }
 
+// The existing media installer and common guide owner call this when both are
+// available. No playback object or new externally visible interface is needed.
+inline bool InstallEarlyMedia(BodySamplingDemand demand, source_authority::EarlySource source,
+                              internal::ConfirmedEarlySource confirmed) {
+  auto& state = internal::state;
+  std::unique_lock lock(state.hooks_mutex);
+  if (!state.installed || !demand || !source || !confirmed) return false;
+  if (state.early_source.load(std::memory_order_acquire) != nullptr) return true;
+  if (state.source_session_module == nullptr) {
+    state.source_session_module = LoadLibraryExW(L"mf.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  }
+  const auto com = GetModuleHandleW(L"ole32.dll");
+  if (!state.source_session_module || !com) return false;
+  auto& factory = state.source_session_factory;
+  auto& create = state.source_co_create;
+  factory.target = factory.real = reinterpret_cast<void*>(GetProcAddress(state.source_session_module, "MFCreateMediaSession"));
+  create.target = create.real = reinterpret_cast<void*>(GetProcAddress(com, "CoCreateInstance"));
+  factory.detour = reinterpret_cast<void*>(&internal::SourceSessionFactory);
+  create.detour = reinterpret_cast<void*>(&internal::SourceCoCreate);
+  const std::array hooks{
+      detour_guard::Hook{.name = "MF original ordinary session", .real = &factory.real, .detour = factory.detour, .record = &factory.record},
+      detour_guard::Hook{.name = "MF original stock converter", .real = &create.real, .detour = create.detour, .record = &create.record}};
+  size_t failures = 0;
+  if (detour_guard::AttachAll(hooks, &failures) != hooks.size()) {
+    for (const auto& hook : hooks) detour_guard::Detach(hook);
+    factory = {};
+    create = {};
+    return false;
+  }
+  state.confirmed_early_source.store(confirmed, std::memory_order_release);
+  state.early_source.store(source, std::memory_order_release);
+  state.early_demand.store(demand, std::memory_order_release);
+  return true;
+}
+
 inline void Uninstall() {
   auto& state = internal::state;
   state.installed = false;
   std::unique_lock lock(state.hooks_mutex);
   state.body_sampling_needed.store(nullptr, std::memory_order_release);
+  state.early_demand.store(nullptr, std::memory_order_release);
+  state.early_source.store(nullptr, std::memory_order_release);
+  state.confirmed_early_source.store(nullptr, std::memory_order_release);
+  for (auto* method : {&state.source_session_factory, &state.source_co_create}) {
+    detour_guard::Detach({.name = "MF early source observer", .real = &method->real, .detour = method->detour, .record = &method->record});
+    *method = {};
+  }
   state.graphics_dispatches = {};
   state.next_graphics_dispatch = 0;
   for (auto& targets : state.binding_draw_targets) {
@@ -1808,6 +2046,7 @@ inline void Uninstall() {
     std::unique_lock readers_lock(state.mutex);
     state.readers.clear();
     state.engines.clear();
+    state.source_sessions.clear();
     state.decoding.clear();
     retired_bodies.swap(state.body_slots);
     state.bodies_pending = 0;
@@ -1815,7 +2054,12 @@ inline void Uninstall() {
   }
   const auto module = std::exchange(state.module, nullptr);
   const auto engine_module = std::exchange(state.engine_module, nullptr);
+  const auto source_session_module = std::exchange(state.source_session_module, nullptr);
+  decltype(state.source_method_images) images;
+  images.swap(state.source_method_images);
   lock.unlock();
+  for (const auto image : images) FreeLibrary(image);
+  if (source_session_module != nullptr) FreeLibrary(source_session_module);
   if (engine_module != nullptr) FreeLibrary(engine_module);
   if (module != nullptr) FreeLibrary(module);
 }

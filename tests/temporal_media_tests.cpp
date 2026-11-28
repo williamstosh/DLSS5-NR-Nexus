@@ -25,6 +25,7 @@
 #include <vector>
 
 #include <temporal/media_mf.hpp>
+#include <temporal/media_mf_source.hpp>
 
 namespace media = renodx::addons::dlss5::temporal_media;
 namespace guides = renodx::addons::dlss5::temporal_guides;
@@ -107,6 +108,117 @@ int wmain(int argc, wchar_t** argv) {
     if (FAILED(hr)) std::cerr << "HRESULT=0x" << std::hex << static_cast<unsigned>(hr) << std::dec << '\n';
     return SUCCEEDED(hr);
   };
+  namespace authority = media::mf::source_authority;
+  const authority::DecoderBinding active_decoder{
+      .session = 1, .session_serial = 2, .topology_id = 3, .decoder_node = 4,
+      .transform = 5, .sink_node = 6, .sink = 7};
+  const authority::SourceInterpretation decoded_type{
+      .dxgi_format = DXGI_FORMAT_NV12, .storage_width = 128, .storage_height = 96,
+      .coded_width = 128, .coded_height = 96, .primaries = MFVideoPrimaries_BT709,
+      .matrix = MFVideoTransferMatrix_BT709, .transfer = MFVideoTransFunc_709, .range = MFNominalRange_16_235};
+  const authority::Sample decoded_frame{.identity = 20,
+      .surface = {.texture = 21, .device = 22, .subresource = 2}, .pts_100ns = 2'400'000};
+  const authority::Sample transferred_frame{.identity = 30,
+      .surface = {.texture = 31, .device = 22, .subresource = 0}, .pts_100ns = 2'400'000};
+  authority::Authority early;
+  early.Bind(active_decoder);
+  const authority::DecoderCall before_seek{
+      .engine_lifetime = 17, .source_epoch = early.Epoch(), .binding = active_decoder};
+  const auto pending_decoder_frame = early.Retain(before_seek, decoded_frame, decoded_type);
+  check(pending_decoder_frame.has_value(), "decode produces a candidate, not a window-bound sample");
+  authority::TransferObservation transfer{
+      .engine_lifetime = 17, .source_epoch = early.Epoch(), .tick_revision = 4};
+  transfer.ObserveInput(45, decoded_frame, decoded_type);
+  transfer.ObserveOutput(45, transferred_frame);
+  transfer.video_conversion = authority::VideoConversionObservation{
+      .input = decoded_frame.surface, .output = transferred_frame.surface,
+      .format = {.processor = 46, .input_space = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                 .output_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709}};
+  auto other_picture = transferred_frame.surface;
+  ++other_picture.subresource;
+  check(!early.Confirm(17, 4, decoded_frame.pts_100ns, other_picture, transfer)
+            && !early.Confirm(18, 4, decoded_frame.pts_100ns, transferred_frame.surface, transfer)
+            && !early.Confirm(17, 5, decoded_frame.pts_100ns, transferred_frame.surface, transfer),
+        "same timestamp cannot claim a different subresource, owner or active transfer");
+  const auto owned_frame = early.Confirm(17, 4, decoded_frame.pts_100ns, transferred_frame.surface, transfer);
+  check(owned_frame && pending_decoder_frame && owned_frame->token == *pending_decoder_frame
+            && owned_frame->interpretation == decoded_type && owned_frame->conversion == transfer.video_conversion->format
+            && !early.Confirm(17, 4, decoded_frame.pts_100ns, transferred_frame.surface, transfer),
+        "one verified decoder/transfer pair supplies its exact on-time analysis identity once");
+  auto recolored_frame = decoded_frame;
+  ++recolored_frame.identity;
+  auto changed_input_type = decoded_type;
+  changed_input_type.transfer = MFVideoTransFunc_2084;
+  auto changed_transfer = transfer;
+  changed_transfer.input = recolored_frame;
+  changed_transfer.input_interpretation = changed_input_type;
+  check(early.Retain(before_seek, recolored_frame, decoded_type)
+            && !early.Confirm(17, 4, recolored_frame.pts_100ns, transferred_frame.surface, changed_transfer),
+        "same sample cannot prepare a different actual color interpretation");
+  auto unrelated_blt = transfer;
+  unrelated_blt.video_conversion->input.subresource++;
+  auto next_decoded = decoded_frame;
+  next_decoded.identity += 2;
+  unrelated_blt.input = next_decoded;
+  const auto other_version = early.Retain(before_seek, next_decoded, decoded_type);
+  const auto normal_path = early.Confirm(17, 4, next_decoded.pts_100ns, transferred_frame.surface, unrelated_blt);
+  check(other_version && normal_path && !normal_path->conversion,
+        "same-PTS Blt of a different native subresource cannot attest the early conversion");
+  early.Invalidate();
+  check(!early.Retain(before_seek, decoded_frame, decoded_type)
+            && !early.Confirm(17, 4, decoded_frame.pts_100ns, transferred_frame.surface, transfer),
+        "seek invalidates both the pending decoder generation and old transfer");
+  auto after_seek = before_seek;
+  after_seek.source_epoch = early.Epoch();
+  const auto reused_pts = early.Retain(after_seek, decoded_frame, decoded_type);
+  transfer.source_epoch = early.Epoch();
+  const auto new_slot = early.Confirm(17, 4, decoded_frame.pts_100ns, transferred_frame.surface, transfer);
+  check(reused_pts && new_slot && owned_frame && new_slot->token != owned_frame->token,
+        "equal PTS after seek retains a new source identity");
+
+  if (hr_check(MFStartup(MF_VERSION, MFSTARTUP_LITE), "MF media interpretation startup")) {
+    {
+      ComPtr<IMFMediaType> type;
+      ComPtr<IMFSample> sample;
+      if (hr_check(MFCreateMediaType(&type), "create actual MF media type")
+          && hr_check(MFCreateSample(&sample), "create actual MF sample")
+          && hr_check(type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12), "set native media format")
+          && hr_check(type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_MixedInterlaceOrProgressive), "set mixed scan mode")
+          && hr_check(MFSetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, 128, 96), "set media extent")
+          && hr_check(MFSetAttributeRatio(type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1), "set square pixel aspect")) {
+        const D3D11_TEXTURE2D_DESC storage{
+            .Width = 128, .Height = 96, .MipLevels = 1, .ArraySize = 1,
+            .Format = DXGI_FORMAT_NV12, .SampleDesc = {1, 0}};
+        const auto read = [&] { return authority::ReadInterpretation(type.Get(), sample.Get(), storage, 0); };
+        auto interpretation = read();
+        check(interpretation && !interpretation->progressive && !interpretation->chroma_siting,
+              "mixed type without a per-sample scan flag and absent chroma remain unknown");
+        sample->SetUINT32(MFSampleExtension_Interlaced, FALSE);
+        interpretation = read();
+        check(interpretation && interpretation->progressive
+                  && interpretation->pixel_aspect == authority::PixelAspect{1, 1},
+              "mixed MF type can carry a definite progressive full sample");
+        sample->SetUINT32(MFSampleExtension_Interlaced, TRUE);
+        interpretation = read();
+        check(interpretation && !interpretation->progressive,
+              "an actual interlaced sample cannot be interpreted as progressive");
+        sample->SetUINT32(MFSampleExtension_Interlaced, FALSE);
+        sample->SetUINT32(MFSampleExtension_SingleField, TRUE);
+        interpretation = read();
+        check(interpretation && !interpretation->progressive, "a single field is not a progressive frame");
+        sample->DeleteItem(MFSampleExtension_SingleField);
+        type->SetUINT32(MF_MT_VIDEO_CHROMA_SITING, MFVideoChromaSubsampling_MPEG1);
+        MFSetAttributeRatio(type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 4, 3);
+        interpretation = read();
+        check(interpretation && interpretation->progressive
+                  && interpretation->chroma_siting == MFVideoChromaSubsampling_MPEG1
+                  && interpretation->pixel_aspect == authority::PixelAspect{4, 3},
+              "known centered chroma and non-square pixels retain their interpretation");
+      }
+    }
+    MFShutdown();
+  }
+
   guides::Frame application{
       .output = {.swapchain = 7, .device = 5, .generation = 1},
       .source = {.kind = guides::frame_policy::SourceKind::APPLICATION, .source = 7, .generation = 1, .sequence = 1},

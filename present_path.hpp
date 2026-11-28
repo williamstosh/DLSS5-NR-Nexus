@@ -558,6 +558,8 @@ struct PresentStream {
   float application_interval_ms = 0.f;
   temporal_guides::Sequence temporal_source;
   temporal_media::Resolution temporal_media_source;
+  std::shared_ptr<temporal_media::early_dx11::Route> temporal_media_route;
+  temporal_backend::MediaTicketDx12 temporal_media_ticket;
   temporal_media::PresentationTiming temporal_media_timing;
   temporal_media::PresentationMoment temporal_media_due;
   uint64_t temporal_epoch = 0;
@@ -6494,6 +6496,7 @@ inline void RunPresentPath(
     target.temporal_fg_consumer = (stream.temporal_fg_owner || stream.temporal_provider_consumer)
         && independent_fg_enabled.load(std::memory_order_relaxed) != 0;
     target.temporal_delivery = &stream.temporal_delivery;
+    target.temporal_media_ticket = stream.temporal_media_ticket;
     if (!present_frame_policy::Known(target.base_frame)) {
       const auto group = RequestedStagePlan().At(stage_plan::Stage::PRESENT);
       target.base_frame = temporal_pair.current.source;

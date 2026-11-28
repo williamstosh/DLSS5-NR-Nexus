@@ -158,6 +158,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.temporal_fg_owner = own_window && !OtherFgOwnsTemporalOutput(output);
     stream.temporal_provider_consumer = provider_consumer;
     stream.temporal_frontend = (stream.temporal_fg_owner ? reinterpret_cast<uintptr_t>(frontend) : 0);
+    stream.temporal_media_ticket = {};
     stream.temporal_delivery.edited = false;
     stream.temporal_delivery.nr_used_estimated_guides = false;
     stream.temporal_source_pending = false;
@@ -192,6 +193,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.temporal_source_new = false;
       stream.temporal.reset();
       stream.temporal_delivery = {};
+      stream.temporal_media_route.reset();
       stream.temporal_body_submission.RetireCompleted(&stream.temporal_body_delivery);
       return;
     }
@@ -209,6 +211,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     const temporal_media::Resource media_resource{color.handle, 0};
     stream.temporal_media_source = temporal_media::registry.Resolve(media_resource, application);
     if (!stream.temporal_media_source.associated) {
+      stream.temporal_media_route.reset();
       if (const auto media = temporal_media::registry.Inspect(media_resource);
           media && !media->metadata.public_pts && !media->body_evidence) {
         stream.temporal_source_new = false;
@@ -243,6 +246,15 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.temporal_source_new = observed == temporal_guides::Observation::NEW_FRAME;
     if (stream.temporal_source_new && !stream.temporal_source.pair.continuous) {
       ++stream.temporal_epoch;
+    }
+    if (api == reshade::api::device_api::d3d11) {
+      const bool nr_guides = nr_present && present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional;
+      const auto& guide_context = (nr_present && stream.temporal_delivery.context != nullptr
+                                       ? stream.temporal_delivery.context : stream.standalone_guides.context);
+      stream.temporal_media_ticket = temporal_media::early_dx11::Observe(
+          stream.temporal_media_source, stream.temporal_source.pair, stream.temporal_source_new,
+          space == reshade::api::color_space::srgb && (nr_guides || stream.temporal_fg_owner),
+          guide_context, &stream.temporal_media_route);
     }
     const auto sequence = stream.temporal_source.pair.current.source.sequence;
     capture_pre_effects = stream.temporal_fg_owner && stream.temporal_source_new
@@ -369,7 +381,8 @@ inline bool PrepareIndependentWindow(
     const InjectedCommandScope injected;
     stream.standalone_submission.Submit(bridge.queue, {.color = bridge_frame->pre_effects_color, .color_state = bridge_frame->pre_effects_state, .color_space = bridge_frame->pre_effects_color_space, .source_generation = stream.temporal_epoch, .source_sequence = sequence, .reset = !pair.continuous, .visible_x = pair.current.region.x, .visible_y = pair.current.region.y, .visible_width = pair.current.region.width, .visible_height = pair.current.region.height},
                                         {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, delivery,
-                                        bridge_frame->pre_effects_fence, bridge_frame->pre_effects_value);
+                                        bridge_frame->pre_effects_fence, bridge_frame->pre_effects_value,
+                                        &stream.temporal_media_ticket);
   }
   return FillTemporalWindowFrame(&stream, *delivery, frame);
 }

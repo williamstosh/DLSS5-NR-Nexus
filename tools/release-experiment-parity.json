@@ -5,7 +5,7 @@
       "state": "ready",
       "intent": ["NRIndependentFG"],
       "commands": [],
-      "producer": "The ordinary presentation adapters identify an application frame or a displayed media sample before the shared estimator advances.",
+      "producer": "The ordinary presentation adapters identify an application frame or a displayed media sample before the shared estimator advances. A selected public media frame can corroborate a matching, earlier prepared depth input.",
       "consumer": "Present NR retains native fields and can substitute only missing fields; the independent presenter consumes the same source pair and a later final-color version.",
       "success": "A matching native field takes precedence. Valid neighboring source frames share an estimator; physical interpolation does not advance it.",
       "refusal": "Stale or cross-output fields, duplicate sample identities, and invalid source pairs do not provide new guides.",
@@ -14,6 +14,8 @@
         ["temporal_guides.hpp", "Observation Observe("],
         ["temporal_guides.hpp", "inline Selection Select("],
         ["temporal/media_mf.hpp", "static void STDMETHODCALLTYPE MediaCopyRegion1("],
+        ["temporal/media_early_owner.hpp", "inline backend::MediaTicketDx12 Observe("],
+        ["d3d11_bridge.hpp", "slot.temporal->Record(source_frame, &slot.temporal_output, &present->temporal_media_ticket)"],
         ["temporal_window.hpp", "inline void ObserveTemporalApplication("],
         ["present_path.hpp", "target.temporal_source_generation = stream.temporal_epoch;"]
       ],

@@ -96,6 +96,52 @@ struct SubmittedDx12 {
   uint32_t slot = 0;
 };
 
+// Bundled optional producer/consumer pair; these types do not change the frame ABI.
+struct MediaTicketDx12 {
+  uint64_t producer = 0, epoch = 0, sample = 0;
+  uint64_t owner = 0;  // one output route; never reused after that route retires
+
+  bool operator==(const MediaTicketDx12&) const = default;
+};
+
+struct MediaImageDx12 {
+  uint32_t width = 0, height = 0;
+  uint32_t left = 0, top = 0, visible_width = 0, visible_height = 0;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  DXGI_COLOR_SPACE_TYPE space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+
+  bool operator==(const MediaImageDx12&) const = default;
+};
+
+struct StageMediaDx12 {
+  ID3D12Resource* color = nullptr;
+  ID3D12Fence* available = nullptr;
+  uint64_t available_value = 0;
+  MediaTicketDx12 ticket;
+  MediaImageDx12 analysis;
+  MediaImageDx12 target;
+  int64_t deadline_qpc = 0;
+  int64_t retain_until_qpc = 0;
+};
+
+struct StagedMediaDx12 {
+  // Take a reference before releasing the context. The producer must not
+  // overwrite color until both its own write and this backend read retire.
+  ID3D12Fence* retired = nullptr;
+  uint64_t retired_value = 0;
+};
+
+// A Stage READY result accepts an asynchronous job, not a current frame.
+// color is a dedicated, shader-readable COMMON Texture2D leased to the worker.
+// With both native pointers and available_value unset, READY is advisory only
+// and acquires no lease. Use the same image/ticket/deadline for real submission.
+// deadline_qpc bounds unselected work; retain_until_qpc bounds an already-ready ticket.
+// Only the actual visible-frame owner can supply a confirmed ticket to RecordMedia.
+using StageMediaDx12Fn = Result (*)(void*, const StageMediaDx12*, StagedMediaDx12*) noexcept;
+using RecordMediaDx12Fn = Result (*)(void*, const FrameDx12*, const MediaTicketDx12*, OutputDx12*) noexcept;
+using RetireMediaDx12Fn = void (*)(void*, uint64_t) noexcept;
+
+
 using CommitDx12Fn = void (*)(void*, const SubmittedDx12*) noexcept;
 using CreateDx12Fn = Result (*)(const CreateDx12*, void**) noexcept;
 using RecordDx12Fn = Result (*)(void*, const FrameDx12*, OutputDx12*) noexcept;
