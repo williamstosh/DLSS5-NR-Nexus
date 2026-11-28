@@ -415,51 +415,50 @@ inline bool Overlaps(const guides::Rect& lhs, const guides::Rect& rhs) {
          && lhs.y < rhs.y + rhs.height && rhs.y < lhs.y + lhs.height;
 }
 
-inline HRESULT PublishTarget(ID3D11DeviceContext* context, const Pending& pending, size_t index,
-                             const Material& material, StateWrite* write) {
-  write->ApplyInvalidations();
-  const auto& target = pending.targets[index];
-  if (!target.resource) return S_FALSE;
-  const auto& output_color = pending.latest_color[index];
-  const auto& source_color = pending.forward_from[index];
-  if (!output_color.texture) {
-    Publish(material, target);
-    return S_OK;
-  }
-  Material visible = material;
-  auto result = ReadColor(context, output_color, &visible.rendered);
-  if (FAILED(result)) return result;
-  if (source_color.texture) {
-    Samples source_pixels{};
-    Samples composed_pixels = visible.rendered;
-    const auto& composed_color = pending.forward_result[index];
-    result = ReadColor(context, source_color, &source_pixels);
-    if (FAILED(result)) return result;
-    if (composed_color.texture) {
-      result = ReadColor(context, composed_color, &composed_pixels);
-      if (FAILED(result)) return result;
-    }
-    if (!SimilarStructure(material.rendered, source_pixels)
-        || !SimilarStructure(source_pixels, composed_pixels)
-        || (composed_color.texture && ReplacedBody(material.decoded, composed_pixels, visible.rendered))) return S_FALSE;
-  } else if (ReplacedBody(material.decoded, material.rendered, visible.rendered)) {
-    return S_FALSE;
-  }
-  write->ApplyInvalidations();
-  Publish(visible, target);
-  return S_OK;
-}
-
 inline bool PublishTargets(ID3D11DeviceContext* context, Pending* pending, const Material& material,
                            RetiredResources* retired, StateWrite* write, std::optional<size_t> priority) {
   bool complete = true;
   for (size_t index = 0; index < pending->targets.size(); ++index) {
     if (priority && *priority != index) continue;
-    if (PublishTarget(context, *pending, index, material, write) == DXGI_ERROR_WAS_STILL_DRAWING) {
-      complete = false;
-    } else {
+    write->ApplyInvalidations();
+    const auto& target = pending->targets[index];
+    if (!target.resource) continue;
+    const auto& output_color = pending->latest_color[index];
+    if (!output_color.texture) {
+      Publish(material, target);
       DropTarget(pending, index, retired);
+      continue;
     }
+
+    Material visible = material;
+    auto result = ReadColor(context, output_color, &visible.rendered);
+    bool valid = false;
+    const auto& source_color = pending->forward_from[index];
+    if (SUCCEEDED(result)) {
+      if (source_color.texture) {
+        Samples source_pixels{};
+        Samples composed_pixels = visible.rendered;
+        const auto& composed_color = pending->forward_result[index];
+        result = ReadColor(context, source_color, &source_pixels);
+        if (SUCCEEDED(result) && composed_color.texture) {
+          result = ReadColor(context, composed_color, &composed_pixels);
+        }
+        valid = SUCCEEDED(result) && SimilarStructure(material.rendered, source_pixels)
+                && SimilarStructure(source_pixels, composed_pixels)
+                && (!composed_color.texture || !ReplacedBody(material.decoded, composed_pixels, visible.rendered));
+      } else {
+        valid = !ReplacedBody(material.decoded, material.rendered, visible.rendered);
+      }
+    }
+    if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
+      complete = false;
+      continue;
+    }
+    if (valid) {
+      write->ApplyInvalidations();
+      Publish(visible, target);
+    }
+    DropTarget(pending, index, retired);
   }
   return complete;
 }
