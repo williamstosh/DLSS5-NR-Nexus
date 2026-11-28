@@ -69,7 +69,7 @@ This page covers **v0.6.3**. Download the ZIP and matching `.zip.sha256` from th
 
 **Requirements:** Windows x64; [ReShade with full add-on support](https://reshade.me/), compatible with
 **ReShade API 18**; a legally obtained compatible NVIDIA **`nvngx_dlssnr.dll`**;
-and a GPU and driver supported by that runtime. The package excludes ReShade, NVIDIA runtimes, models and
+and a GPU and driver supported by that runtime. The v0.6.3 package excludes ReShade, NVIDIA runtimes, models and
 vendor SDK distributions. The interface, translations and shaders are embedded in the add-on.
 
 For a first installation, use the third-party **RHI** tool to prepare ReShade and the runtime, then install Nexus separately. RHI is maintained by its upstream project. See [detailed/manual installation](docs/USER_GUIDE.md#en-install) or the [official RHI guide](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md). Full add-on ReShade and injection tools can trigger anti-cheat; use them only in single-player environments that allow these modifications.
@@ -78,12 +78,12 @@ For a first installation, use the third-party **RHI** tool to prepare ReShade an
 2. Select the game, use **Game Overrides → ReShade Channel → Stable** (full add-on support), then install **ReShade**. Do not choose **No Addons**.
 3. Under **DLSS / Streamline → Neural Rendering**, choose a suitable version, such as the current community **`310.9.16 (20/30/40/50)`**, and click **Deploy DLL** to deploy the NR runtime. RHI 2.8.8 also attempts to deploy the latest SR DLL (`nvngx_dlss.dll`), backing up an existing file. To keep the original SR version, or if the column is missing, follow manual installation in the guide.
 4. Use **Browse** in the game header or right-click menu to open the game folder. Confirm the actual EXE location, which may be a subfolder such as `Binaries/Win64`. Close the game and back up existing add-ons/settings.
-5. Download the **v0.6.3 ZIP** above. Extract **`renodx-dlss5.addon64`** into ReShade's actual add-on directory, normally beside the EXE; follow `AddonPath` if configured in `ReShade.ini`. Keep the licenses. The runtime can sit beside the add-on or the EXE; the add-on-side DLL takes priority.
+5. Extract **`renodx-dlss5.addon64`** from the installation ZIP into ReShade's actual add-on directory, normally beside the EXE; follow `AddonPath` if configured in `ReShade.ini`. If the ZIP includes a `nexus-temporal/` folder, copy the entire folder alongside the add-on. Keep the licenses. The runtime can sit beside the add-on or the EXE; the add-on-side DLL takes priority.
 6. Start the game, use ReShade's configured menu key (usually **Home**) and confirm the loaded version under **Add-ons → NR Nexus**, then follow Quick Start below. If the add-on is missing, see [installation troubleshooting](docs/USER_GUIDE.md#en-status).
 
 **Avoid duplicate NR add-ons:** RHI's **Install Neural Rendering** installs separate tools such as ShortFuse or DLSS5 Tool; it is different from **Deploy DLL** above. Do not install those alongside Nexus. Uninstall existing methods through their own procedures and move older Lecram/Nexus copies out of active add-on directories. RHI can back up, update or restore files it manages; check `AddonPath` and automatic-update settings so old copies do not become active again.
 
-**Upgrade:** close the game, back up and replace the add-on according to the new release's notes.
+**Upgrade:** close the game, back up the current installation and follow the new release's notes. If the update ZIP includes `nexus-temporal/`, replace the add-on and the entire folder together in the same add-on directory.
 For built-in update checks and downloads in **v0.6.4 and later**, see the [User Guide](docs/USER_GUIDE.md#en-install).
 **Uninstall:** close the game and remove the add-on or restore the previous version.
 Keep unrelated DLSS/FG files, ReShade presets, configuration and saves.
@@ -185,7 +185,7 @@ pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 
 On the development branch, use a D-drive checkout for the fixed temporal dependency preparation.
 [host/temporal-lock.json](host/temporal-lock.json) pins the frame-generation, estimation and depth assets.
-The output is **`build/Release/renodx-dlss5.addon64`** with its companion DLL and assets in the same build folder.
+The output is **`build/Release/renodx-dlss5.addon64`**, with the companion DLL and assets in **`build/Release/nexus-temporal/`**.
 For an unpublished build, package the candidate with `./tools/package.ps1` and keep its companion files in the
 same layout when testing it. The package includes its depth model and FG provider.
 
@@ -324,7 +324,7 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 
 **需要：** Windows x64、兼容 **ReShade API 18** 的[完整 Add-on 支持版 ReShade](https://reshade.me/)、
 合法取得的兼容 NVIDIA **`nvngx_dlssnr.dll`**，以及该 Runtime 支持的显卡和驱动。
-安装包不附带 ReShade、NVIDIA Runtime、模型或厂商 SDK；界面、翻译和着色器已编入插件。
+v0.6.3 安装包不附带 ReShade、NVIDIA Runtime、模型或厂商 SDK；界面、翻译和着色器已编入插件。
 
 推荐新手用第三方工具 **RHI** 准备 ReShade 和 Runtime，再单独安装 Nexus；RHI 由其上游维护。[详细安装／手动安装](docs/USER_GUIDE.md#zh-install)与 [RHI 官方教程](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)可供查阅。完整 Add-on ReShade 与注入工具可能触发反作弊，请仅在允许相关修改的单机环境使用。
 
@@ -332,12 +332,12 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 2. 选择游戏，在 **Game Overrides → ReShade Channel** 使用 **Stable**（完整 Add-on 支持），然后安装 **ReShade**。不要选 **No Addons**。
 3. 在 **DLSS / Streamline → Neural Rendering** 列选择合适的版本，例如当前社区 **`310.9.16 (20/30/40/50)`**，点 **Deploy DLL** 部署 NR Runtime。RHI 2.8.8 还会尝试部署最新 SR DLL（`nvngx_dlss.dll`），并备份已有文件；希望保留原 SR 版本、或找不到此栏时，按指南使用手动安装。
 4. 点游戏标题区或右键菜单中的 **Browse** 打开游戏目录，核对实际 EXE（可能在 `Binaries/Win64` 等子目录）。关闭游戏，备份现有插件及设置。
-5. 下载上方 **v0.6.3 ZIP**，将 **`renodx-dlss5.addon64`** 解压到 ReShade 实际加载的 Add-on 目录，通常是 EXE 旁；若 `ReShade.ini` 配置了 `AddonPath`，按该路径部署。保留许可文件。Runtime 可放插件旁或 EXE 旁，插件旁的 DLL 优先。
+5. 将安装包里的 **`renodx-dlss5.addon64`** 解压到 ReShade 实际加载的 Add-on 目录，通常是 EXE 旁；若 `ReShade.ini` 配置了 `AddonPath`，按该路径部署。如果安装包内有 `nexus-temporal/`，把整个文件夹放在插件旁。保留许可文件。Runtime 可放插件旁或 EXE 旁，插件旁的 DLL 优先。
 6. 启动游戏，按 ReShade 已设置的菜单键（通常为 **Home**），在 **Add-ons → NR Nexus** 确认已加载版本，接着按下方快速上手体验。未出现插件时见[安装排查](docs/USER_GUIDE.md#zh-status)。
 
 **避免重复 NR 插件：** RHI 的 **Install Neural Rendering** 会安装 ShortFuse、DLSS5 Tool 等独立 NR 工具，与上面的 **Deploy DLL** 不同。使用 Nexus 时不要额外安装这些工具；已有安装应先按各自流程卸载，并将旧 Lecram／Nexus 副本移出生效的 Add-on 目录。RHI 可备份、更新或恢复它管理的文件；检查 `AddonPath` 与自动更新设置，避免旧副本重新生效。
 
-**升级：** 关闭游戏、备份，按新版说明替换插件。**v0.6.4 及以后版本**提供内置更新检查和下载，操作见[玩家指南](docs/USER_GUIDE.md#zh-install)。
+**升级：** 关闭游戏并备份当前安装，按新版说明操作。如果更新包内有 `nexus-temporal/`，在同一个 Add-on 目录中一起更换插件和整个文件夹。**v0.6.4 及以后版本**提供内置更新检查和下载，操作见[玩家指南](docs/USER_GUIDE.md#zh-install)。
 **卸载：** 关闭游戏，移除插件或恢复旧版。
 保留无关的 DLSS／FG 文件、ReShade 预设、配置和存档。
 
@@ -434,7 +434,7 @@ pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 ```
 
 开发分支在 D 盘目录准备时域依赖。[host/temporal-lock.json](host/temporal-lock.json) 固定帧生成、估算和深度模型版本。
-产物为 **`build/Release/renodx-dlss5.addon64`**，同目录包含所需的伴随 DLL 和资源。
+产物为 **`build/Release/renodx-dlss5.addon64`**，伴随 DLL 和资源位于同级的 **`build/Release/nexus-temporal/`** 文件夹。
 测试未发布构建时，用 `./tools/package.ps1` 打包候选并保持包内的伴随文件布局。包内已包含深度模型与 FG 组件。
 
 软件回归入口为 `pwsh ./tools/run-tests.ps1 -Suite all -SoftwareOnly`。
