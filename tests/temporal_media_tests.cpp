@@ -237,6 +237,32 @@ int wmain(int argc, wchar_t** argv) {
         "real multi-block body motion resumes exactly once");
   check(registry.Resolve({.handle = 40}, application).repeated, "one texture observation cannot advance twice");
 
+  const auto confirmed = registry.Open(44, 0);
+  const media::Resource render_body{.handle = 50}, display_body{.handle = 51};
+  const auto render = [&](uint64_t token, int64_t observed_ns) {
+    registry.Decoded(confirmed, render_body,
+                     {.time = {.ticks = observed_ns}, .aperture = application.region, .confirmed_body_token = token});
+    registry.Transfer(render_body, display_body, application.region, true);
+    return registry.Resolve(display_body, application);
+  };
+  const auto qualified_first = render(11, 1'000'000'000);
+  const auto qualified_repeat = render(11, 1'016'000'000);
+  const auto qualified_next = render(12, 1'033'000'000);
+  check(qualified_first.associated && !qualified_first.metadata.public_pts && !qualified_first.clock
+            && qualified_first.frame.time.kind == guides::ClockKind::OBSERVED,
+        "a proven decoder-to-render body uses the observed time without claiming a clock");
+  check(qualified_repeat.repeated && qualified_repeat.frame.time.ticks == qualified_first.frame.time.ticks
+            && qualified_next.frame.source.sequence == qualified_first.frame.source.sequence + 1,
+        "the same submitted decoder body keeps one identity and the next confirmed body advances");
+  check(render(11, 1'050'000'000).repeated, "a delayed older decoded body never advances relative history");
+  registry.Reset(44);
+  const auto qualified_seek = render(13, 1'066'000'000);
+  check(qualified_seek.associated && !qualified_seek.repeated && qualified_seek.frame.discontinuity
+            && qualified_seek.frame.source.generation != qualified_next.frame.source.generation,
+        "a source seek opens an independent observed-body generation");
+  registry.Close(44);
+  check(!registry.Resolve(display_body, application).associated, "closing a decoder drops its confirmed render targets");
+
   media::Registry image_registry;
   check(!image_registry.HasBindings(), "empty/waiting source has no copy observer work");
   const auto image_source = image_registry.Open(51, 0);

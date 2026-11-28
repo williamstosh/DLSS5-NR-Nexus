@@ -44,6 +44,7 @@ struct Metadata {
   float aperture_fraction_y = 0.f;
   bool discontinuity = false;
   bool public_pts = false;
+  uint64_t confirmed_body_token = 0;
 };
 
 // Values come from the identified video body, not the composed window. Independent
@@ -148,6 +149,8 @@ class Registry {
     uint64_t sequence = 0;
     uint64_t last_sample = 0;
     uint64_t last_epoch = 0;
+    uint64_t last_confirmed_body = 0;
+    guides::Time last_confirmed_time;
     std::optional<PresentedTimestamp> last_presented_timestamp;
     std::optional<BodyEvidence> body;
   };
@@ -359,10 +362,22 @@ class Registry {
       display->generation = ++next_generation_;
       display->sequence = 0;
       display->last_presented_timestamp.reset();
+      display->last_confirmed_body = 0;
+      display->last_confirmed_time = {};
       display->body.reset();
     }
     bool repeated = !new_epoch && display->last_sample == metadata.sample;
-    if (!metadata.public_pts) {
+    if (!metadata.public_pts && metadata.confirmed_body_token != 0) {
+      // This decoder body is already matched to the actual rendering inputs.
+      // Its delivery timestamp remains observed, never a media PTS.
+      if (!metadata.time.Seconds()) return result;
+      repeated |= !new_epoch && (metadata.confirmed_body_token <= display->last_confirmed_body
+                                 || metadata.time.ticks <= display->last_confirmed_time.ticks);
+      if (!repeated) {
+        display->last_confirmed_body = metadata.confirmed_body_token;
+        display->last_confirmed_time = metadata.time;
+      }
+    } else if (!metadata.public_pts) {
       if (!binding->body) return result;
       const auto& body = *binding->body;
       if (display->body && display->last_epoch == metadata.epoch) {
@@ -411,7 +426,13 @@ class Registry {
                            .sequence = display->sequence,
                            .output_epoch = application.source.output_epoch};
     result.frame.time = metadata.time;
-    if (!metadata.public_pts) result.frame.time = {.ticks = display->body->observed_ns, .clock = static_cast<uintptr_t>(source->id)};
+    if (!metadata.public_pts) {
+      if (metadata.confirmed_body_token != 0) {
+        result.frame.time = display->last_confirmed_time;
+      } else {
+        result.frame.time = {.ticks = display->body->observed_ns, .clock = static_cast<uintptr_t>(source->id)};
+      }
+    }
     result.frame.region = binding->visible;
     result.frame.content = guides::Content::MEDIA;
     result.frame.discontinuity = !repeated && (metadata.discontinuity || new_epoch);

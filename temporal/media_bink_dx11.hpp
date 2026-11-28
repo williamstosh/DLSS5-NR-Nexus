@@ -1,0 +1,650 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+
+#include <d3d11.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <optional>
+#include <ranges>
+#include <shared_mutex>
+#include <utility>
+#include <vector>
+
+#include "../temporal_media.hpp"
+#include "media_bink.hpp"
+
+namespace renodx::addons::dlss5::temporal_media::bink_d3d11 {
+
+using Microsoft::WRL::ComPtr;
+
+namespace internal {
+
+struct PlaneView {
+  Resource source;
+  uint32_t width = 0;
+  uint32_t height = 0;
+};
+using PlaneKeys = std::array<Resource, bink::PLANE_COUNT>;
+
+inline constexpr UINT COLOR_SAMPLES = bink::TILE_COUNT * 3;
+using Samples = std::array<float, COLOR_SAMPLES>;
+
+struct Material {
+  uintptr_t device = 0;
+  PlaneKeys planes;
+  ComPtr<ID3D11PixelShader> shader;
+  bink::BodyMark body;
+  int64_t presented_ns = 0;
+  Samples decoded;
+  Samples rendered;
+};
+
+struct Target {
+  Resource resource;
+  guides::Rect visible;
+};
+
+struct PublishedView {
+  Target target;
+  uint64_t source = 0;
+  uint64_t token = 0;
+  uint32_t luma_width = 0;
+  uint32_t luma_height = 0;
+  Samples decoded;
+  Samples rendered;
+};
+
+struct Pending {
+  uintptr_t device = 0;
+  PlaneKeys planes;
+  ComPtr<ID3D11PixelShader> shader;
+  ComPtr<ID3D11Texture2D> color_samples;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  std::vector<bink::BodyMark> marks;
+  std::array<ComPtr<ID3D11Texture2D>, bink::PLANE_COUNT> staging;
+  ComPtr<ID3D11Query> completion;
+  std::array<Target, 4> targets;
+  int64_t submitted_ns = 0;
+  bool valid_inputs = false;
+  std::optional<PublishedView> replacement;
+};
+
+struct Owner {
+  bink::BodyMark body;
+  uint64_t id = 0;
+};
+
+struct State {
+  std::shared_mutex mutex;
+  std::array<Pending, 4> pending;
+  std::vector<Material> materials;
+  std::vector<PublishedView> outputs;
+  std::vector<Owner> sources;
+  std::atomic_bool observed{false};
+};
+
+static State state;
+static thread_local bool staging_copies = false;
+
+inline uint32_t ColorBytes(DXGI_FORMAT format) noexcept {
+  switch (format) {
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+      return 8;
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+      return 4;
+    default:
+      return 0;
+  }
+}
+
+inline float ColorLuma(const uint8_t* pixel, DXGI_FORMAT format) {
+  std::array<float, 3> rgb{};
+  if (format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+    uint16_t encoded[4]{};
+    std::memcpy(encoded, pixel, sizeof(encoded));
+    for (size_t i = 0; i < rgb.size(); ++i) {
+      const auto word = encoded[i];
+      const int exponent = (word >> 10u) & 31u;
+      const auto fraction = static_cast<float>(word & 1023u);
+      if (exponent == 31) return 0.f;
+      rgb[i] = std::ldexp((exponent == 0 ? fraction : fraction + 1024.f), (exponent == 0 ? -24 : exponent - 25));
+      if ((word & 32768u) != 0) rgb[i] = -rgb[i];
+    }
+  } else if (format == DXGI_FORMAT_R10G10B10A2_UNORM) {
+    uint32_t encoded = 0;
+    std::memcpy(&encoded, pixel, sizeof(encoded));
+    for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = static_cast<float>((encoded >> (i * 10)) & 1023u) / 1023.f;
+  } else {
+    const bool rgba = format == DXGI_FORMAT_R8G8B8A8_TYPELESS || format == DXGI_FORMAT_R8G8B8A8_UNORM
+                      || format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    rgb = {pixel[rgba ? 0 : 2] / 255.f, pixel[1] / 255.f, pixel[rgba ? 2 : 0] / 255.f};
+  }
+  const float luma = (std::max)(0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2], 0.f);
+  return (format == DXGI_FORMAT_R16G16B16A16_FLOAT ? luma / (1.f + luma) : luma);
+}
+
+inline std::array<UINT, 2> ColorPoint(const bink::Tile& tile, UINT point) {
+  return {tile.left + point * (tile.right - tile.left - 1) / 2,
+          tile.top + point * (tile.bottom - tile.top - 1) / 2};
+}
+
+inline bool SimilarStructure(const Samples& source, const Samples& rendered) {
+  float source_sum = 0.f, rendered_sum = 0.f;
+  for (UINT i = 0; i < COLOR_SAMPLES; ++i) {
+    source_sum += source[i];
+    rendered_sum += rendered[i];
+  }
+  float relation = 0.f, source_energy = 0.f, color_energy = 0.f;
+  for (UINT i = 0; i < COLOR_SAMPLES; ++i) {
+    const float x = source[i] - source_sum / COLOR_SAMPLES;
+    const float y = rendered[i] - rendered_sum / COLOR_SAMPLES;
+    relation += x * y;
+    source_energy += x * x;
+    color_energy += y * y;
+  }
+  return source_energy > 0.f && color_energy > 0.f
+         && relation > 0.75f * std::sqrt(source_energy * color_energy);
+}
+
+inline void Publish(const Material& material, const Target& target) {
+  if (!target.resource || !bink::IsCurrent(material.body)) return;
+  const auto owner_key = reinterpret_cast<uintptr_t>(&state);
+  const auto& body = material.body;
+  const auto found = std::ranges::find_if(state.sources, [&](const Owner& owner) {
+    return owner.body.source_id == body.source_id;
+  });
+  uint64_t id = 0;
+  if (found != state.sources.end()) {
+    id = found->id;
+    if (found->body.generation != body.generation) {
+      registry.Reset(owner_key, body.source_id);
+      found->body = body;
+    }
+  } else {
+    id = registry.Open(owner_key, 0, body.source_id);
+    if (id == 0) return;
+    state.sources.push_back({.body = body, .id = id});
+  }
+  const auto current = registry.Inspect(target.resource);
+  if (current && (current->metadata.public_pts || (current->metadata.source == id && current->metadata.confirmed_body_token == body.completed_token))) return;
+  if (registry.Decoded(id, target.resource,
+                       {.time = {.ticks = material.presented_ns}, .aperture = target.visible, .confirmed_body_token = body.completed_token},
+                       true)) {
+    const PublishedView view{.target = target, .source = id, .token = body.completed_token, .luma_width = body.planes[0].width, .luma_height = body.planes[0].height, .decoded = material.decoded, .rendered = material.rendered};
+    const auto existing = std::ranges::find_if(state.outputs, [&](const PublishedView& old) {
+      return old.target.resource == target.resource;
+    });
+    if (existing != state.outputs.end()) {
+      *existing = view;
+    } else {
+      if (state.outputs.size() >= state.pending.size() * 4) {
+        state.outputs.erase(state.outputs.begin());
+      }
+      state.outputs.push_back(view);
+    }
+  }
+}
+
+inline void Consume(ID3D11DeviceContext* context, uintptr_t device) {
+  const auto owner_key = reinterpret_cast<uintptr_t>(&state);
+  std::erase_if(state.sources, [&](const Owner& owner) {
+    if (bink::IsCurrent(owner.body)) return false;
+    registry.Close(owner_key, owner.body.source_id);
+    return true;
+  });
+  std::erase_if(state.materials, [](const Material& sample) { return !bink::IsCurrent(sample.body); });
+  std::erase_if(state.outputs, [](const PublishedView& view) {
+    const auto binding = registry.Inspect(view.target.resource);
+    return !binding || binding->metadata.source != view.source || binding->metadata.confirmed_body_token != view.token;
+  });
+
+  for (auto& pending : state.pending) {
+    if (pending.completion == nullptr || pending.device != device) continue;
+    BOOL finished = FALSE;
+    const auto status = context->GetData(pending.completion.Get(), &finished, sizeof(finished), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    if (status == S_FALSE || (status == S_OK && !finished)) continue;
+    const bool binds_body = pending.valid_inputs || std::ranges::any_of(pending.targets, [](const Target& target) {
+                              return bool{target.resource};
+                            });
+    if (FAILED(status) || (!binds_body && !pending.replacement)) {
+      pending = {};
+      continue;
+    }
+    std::array<bink::PlaneMark, bink::PLANE_COUNT> result{};
+    Samples decoded{};
+    HRESULT map_result = S_OK;
+    for (size_t plane = 0; binds_body && plane < bink::PLANE_COUNT; ++plane) {
+      D3D11_MAPPED_SUBRESOURCE map{};
+      map_result = context->Map(pending.staging[plane].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
+      if (FAILED(map_result)) break;
+      const auto& expected = pending.marks.front().planes[plane];
+      result[plane].width = expected.width;
+      result[plane].height = expected.height;
+      for (size_t tile = 0; tile < bink::TILE_COUNT; ++tile) {
+        const auto region = bink::Region(expected.width, expected.height, tile);
+        const auto* bytes = static_cast<const uint8_t*>(map.pData) + tile * bink::TILE_ROWS * map.RowPitch;
+        result[plane].hashes[tile] = bink::Fingerprint(bytes, map.RowPitch, region.right - region.left,
+                                                       region.bottom - region.top);
+        if (plane == 0) {
+          for (UINT point = 0; point < 3; ++point) {
+            const auto xy = ColorPoint(region, point);
+            decoded[tile * 3 + point] = static_cast<float>(bytes[(xy[1] - region.top) * map.RowPitch + (xy[0] - region.left)]);
+          }
+        }
+      }
+      context->Unmap(pending.staging[plane].Get(), 0);
+    }
+    D3D11_MAPPED_SUBRESOURCE color{};
+    if (SUCCEEDED(map_result)) {
+      map_result = context->Map(pending.color_samples.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &color);
+    }
+    if (map_result == DXGI_ERROR_WAS_STILL_DRAWING) continue;
+    if (FAILED(map_result)) {
+      pending = {};
+      continue;
+    }
+    Samples rendered{};
+    const auto* pixels = static_cast<const uint8_t*>(color.pData);
+    for (UINT i = 0; i < COLOR_SAMPLES; ++i) {
+      rendered[i] = ColorLuma(pixels + i * ColorBytes(pending.format), pending.format);
+    }
+    context->Unmap(pending.color_samples.Get(), 0);
+    if (pending.replacement) {
+      const auto& view = *pending.replacement;
+      unsigned changed_tiles = 0;
+      for (UINT tile = 0; tile < bink::TILE_COUNT; ++tile) {
+        unsigned changed = 0;
+        for (UINT point = 0; point < 3; ++point) {
+          const UINT i = tile * 3 + point;
+          changed += std::abs(rendered[i] - view.rendered[i]) > (2.f / 255.f);
+        }
+        changed_tiles += changed >= 2;
+      }
+      // A later draw can replace the body without a clear/copy. A small
+      // overlay may cover one tile; it must not retire the decoded picture.
+      const auto binding = registry.Inspect(view.target.resource);
+      if (changed_tiles >= 2 && !SimilarStructure(view.decoded, rendered)
+          && binding && binding->metadata.source == view.source
+          && binding->metadata.confirmed_body_token == view.token) {
+        registry.Retire(view.target.resource);
+      }
+      pending = {.device = device, .color_samples = std::move(pending.color_samples), .format = pending.format, .staging = std::move(pending.staging)};
+      continue;
+    }
+    // The planes being bound does not prove that the shader drew this body.
+    const bool drew_body = SimilarStructure(decoded, rendered);
+    std::optional<bink::BodyMark> matched;
+    for (const auto& body : pending.marks) {
+      if (!drew_body) break;
+      if (result != body.planes
+          && !(result[0] == body.planes[0] && result[1] == body.planes[2] && result[2] == body.planes[1])) continue;
+      if (!bink::IsCurrent(body)) continue;
+      if (matched && (matched->source_id != body.source_id || matched->generation != body.generation)) {
+        matched.reset();
+        break;
+      }
+      // Indistinguishable retained decoder bodies keep the earliest token.
+      if (!matched) matched = body;
+    }
+    if (matched) {
+      Material material{.device = device, .planes = pending.planes, .shader = pending.shader, .body = *matched, .presented_ns = pending.submitted_ns, .decoded = decoded, .rendered = rendered};
+      if (const auto previous = std::ranges::find(state.materials, material.planes, &Material::planes);
+          previous != state.materials.end() && previous->body.completed_token == matched->completed_token
+          && previous->body.source_id == matched->source_id) {
+        material.presented_ns = previous->presented_ns;
+      }
+      if (pending.valid_inputs) {
+        std::erase_if(state.materials, [&](const Material& entry) { return entry.planes == material.planes; });
+        if (state.materials.size() >= state.pending.size()) state.materials.erase(state.materials.begin());
+        state.materials.push_back(material);
+      }
+      for (const auto& target : pending.targets) Publish(material, target);
+    }
+    pending = {.device = device, .color_samples = std::move(pending.color_samples), .format = pending.format, .staging = std::move(pending.staging)};
+  }
+  state.observed.store(!state.materials.empty() || !state.sources.empty()
+                           || std::ranges::any_of(state.pending, [](const Pending& pending) { return pending.completion != nullptr; }),
+                       std::memory_order_release);
+}
+
+inline bool QueueColor(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Resource* resource,
+                       UINT subresource, DXGI_FORMAT format, const Target& view,
+                       UINT luma_width, UINT luma_height, Pending* read) {
+  if (read->format != format) {
+    read->color_samples.Reset();
+    read->format = format;
+  }
+  if (read->color_samples == nullptr) {
+    const D3D11_TEXTURE2D_DESC samples_desc{
+        .Width = COLOR_SAMPLES, .Height = 1, .MipLevels = 1, .ArraySize = 1, .Format = format, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_STAGING, .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
+    if (FAILED(device->CreateTexture2D(&samples_desc, nullptr, &read->color_samples))) return false;
+  }
+  staging_copies = true;
+  for (UINT sample = 0; sample < COLOR_SAMPLES; ++sample) {
+    const auto roi = bink::Region(luma_width, luma_height, sample / 3);
+    const auto pixel = ColorPoint(roi, sample % 3);
+    const UINT x = view.visible.x + static_cast<UINT>((uint64_t{pixel[0]} * view.visible.width) / luma_width);
+    const UINT y = view.visible.y + static_cast<UINT>((uint64_t{pixel[1]} * view.visible.height) / luma_height);
+    const D3D11_BOX box{x, y, 0, x + 1, y + 1, 1};
+    context->CopySubresourceRegion(read->color_samples.Get(), 0, sample, 0, 0, resource, subresource, &box);
+  }
+  staging_copies = false;
+  return true;
+}
+
+}  // namespace internal
+
+inline void ForgetWrite(Resource resource, bool whole_image = false) {
+  auto& state = internal::state;
+  if (internal::staging_copies || !state.observed.load(std::memory_order_acquire) || !resource) return;
+  std::unique_lock lock(state.mutex);
+  const auto matches = [&](Resource old) {
+    return old == resource || (whole_image && old.handle == resource.handle);
+  };
+  std::erase_if(state.materials, [&](const internal::Material& entry) {
+    return std::ranges::any_of(entry.planes, matches);
+  });
+  std::erase_if(state.outputs, [&](const internal::PublishedView& view) { return matches(view.target.resource); });
+  for (auto& read : state.pending) {
+    if (read.completion == nullptr) continue;
+    for (auto& target : read.targets) {
+      if (matches(target.resource)) target = {};
+    }
+    if (std::ranges::any_of(read.planes, matches)) {
+      read.valid_inputs = false;
+    }
+    if (read.replacement && matches(read.replacement->target.resource)) {
+      read.replacement.reset();
+    }
+  }
+}
+
+inline bool PendingCopy(Resource source, Resource destination, bool whole_image = false) {
+  auto& state = internal::state;
+  if (internal::staging_copies || !state.observed.load(std::memory_order_acquire) || !source) return false;
+  const auto matches = [=](const internal::Target& target) {
+    return (whole_image ? target.resource.handle == source.handle : target.resource == source);
+  };
+  if (!destination) {
+    std::shared_lock lock(state.mutex);
+    return std::ranges::any_of(state.pending, [&](const internal::Pending& read) {
+      return read.completion != nullptr && std::ranges::any_of(read.targets, matches);
+    });
+  }
+  std::unique_lock lock(state.mutex);
+  bool tracked = false;
+  for (auto& read : state.pending) {
+    if (read.completion == nullptr) continue;
+    const auto origin = std::ranges::find_if(read.targets, matches);
+    if (origin == read.targets.end()) continue;
+    const auto empty = std::ranges::find_if(read.targets, [](const internal::Target& current) {
+      return !current.resource;
+    });
+    if (empty != read.targets.end()) {
+      *empty = {.resource = destination, .visible = origin->visible};
+      tracked = true;
+    }
+  }
+  return tracked;
+}
+
+inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
+  if (vertices < 3 || vertices > 6 || !bink::HasSources() || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+  D3D11_PRIMITIVE_TOPOLOGY topology{};
+  context->IAGetPrimitiveTopology(&topology);
+  if (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) return;
+  D3D11_VIEWPORT viewport{};
+  UINT viewports = 1;
+  context->RSGetViewports(&viewports, &viewport);
+  if (viewports != 1 || !std::isfinite(viewport.Width) || !std::isfinite(viewport.Height)
+      || viewport.Width < 32.f || viewport.Height < 32.f) return;
+  ComPtr<ID3D11RenderTargetView> target_view;
+  context->OMGetRenderTargets(1, &target_view, nullptr);
+  if (target_view == nullptr) return;
+  ComPtr<ID3D11RasterizerState> raster;
+  context->RSGetState(&raster);
+  if (raster != nullptr) {
+    D3D11_RASTERIZER_DESC desc{};
+    raster->GetDesc(&desc);
+    if (desc.ScissorEnable) {
+      D3D11_RECT rectangle;
+      UINT rectangles = 1;
+      context->RSGetScissorRects(&rectangles, &rectangle);
+      if (rectangles != 1 || rectangle.left > viewport.TopLeftX || rectangle.top > viewport.TopLeftY
+          || rectangle.right < viewport.TopLeftX + viewport.Width
+          || rectangle.bottom < viewport.TopLeftY + viewport.Height) return;
+    }
+  }
+  D3D11_RENDER_TARGET_VIEW_DESC target_shape{};
+  target_view->GetDesc(&target_shape);
+  if (target_shape.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D) return;
+  ComPtr<ID3D11Resource> target_resource;
+  ComPtr<ID3D11Texture2D> target_texture;
+  target_view->GetResource(&target_resource);
+  if (target_resource == nullptr || FAILED(target_resource.As(&target_texture))) return;
+  D3D11_TEXTURE2D_DESC target_desc{};
+  target_texture->GetDesc(&target_desc);
+  const UINT mip = target_shape.Texture2D.MipSlice;
+  if (mip >= target_desc.MipLevels || target_desc.SampleDesc.Count != 1
+      || internal::ColorBytes(target_desc.Format) == 0) return;
+  ComPtr<ID3D11PixelShader> shader;
+  context->PSGetShader(&shader, nullptr, nullptr);
+  if (shader == nullptr) return;
+  const UINT width = (std::max)(target_desc.Width >> mip, 1u);
+  const UINT height = (std::max)(target_desc.Height >> mip, 1u);
+  if (!std::isfinite(viewport.TopLeftX) || !std::isfinite(viewport.TopLeftY) || viewport.TopLeftX < 0.f || viewport.TopLeftY < 0.f
+      || viewport.TopLeftX + viewport.Width > static_cast<float>(width)
+      || viewport.TopLeftY + viewport.Height > static_cast<float>(height)
+      || viewport.Width * viewport.Height < 0.5 * width * height) return;
+  const internal::Target target{
+      .resource = {.handle = reinterpret_cast<uintptr_t>(target_resource.Get()), .subresource = mip},
+      .visible = {.x = static_cast<uint32_t>(std::lround(viewport.TopLeftX)),
+                  .y = static_cast<uint32_t>(std::lround(viewport.TopLeftY)),
+                  .width = static_cast<uint32_t>(std::lround(viewport.Width)),
+                  .height = static_cast<uint32_t>(std::lround(viewport.Height))}};
+  auto marks = bink::Snapshot();
+  std::erase_if(marks, [&](const bink::BodyMark& body) {
+    return std::abs(static_cast<double>(body.visible_width) / body.visible_height - viewport.Width / viewport.Height) > 0.02;
+  });
+  if (marks.empty()) return;
+
+  std::array<ID3D11ShaderResourceView*, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> views{};
+  context->PSGetShaderResources(0, static_cast<UINT>(views.size()), views.data());
+  std::array<internal::PlaneView, bink::PLANE_COUNT> selected{};
+  bool ambiguous = false;
+  for (auto* borrowed : views) {
+    ComPtr<ID3D11ShaderResourceView> view;
+    view.Attach(borrowed);
+    if (view == nullptr || ambiguous) continue;
+    D3D11_SHADER_RESOURCE_VIEW_DESC projection{};
+    view->GetDesc(&projection);
+    if (projection.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D
+        || projection.Format != DXGI_FORMAT_R8_UNORM) continue;
+    ComPtr<ID3D11Resource> resource;
+    ComPtr<ID3D11Texture2D> texture;
+    view->GetResource(&resource);
+    if (resource == nullptr || FAILED(resource.As(&texture))) continue;
+    D3D11_TEXTURE2D_DESC storage{};
+    texture->GetDesc(&storage);
+    const UINT level = projection.Texture2D.MostDetailedMip;
+    if (level >= storage.MipLevels || storage.SampleDesc.Count != 1
+        || (storage.Format != DXGI_FORMAT_R8_TYPELESS && storage.Format != DXGI_FORMAT_R8_UNORM)) continue;
+    const UINT columns = (std::max)(storage.Width >> level, 1u);
+    const UINT rows = (std::max)(storage.Height >> level, 1u);
+    const Resource key{.handle = reinterpret_cast<uintptr_t>(resource.Get()), .subresource = level};
+    if (std::ranges::find(selected, key, &internal::PlaneView::source) != selected.end()) continue;
+    auto slot = bink::PLANE_COUNT;
+    if (std::ranges::any_of(marks, [&](const bink::BodyMark& body) {
+          return body.planes[0].width == columns && body.planes[0].height == rows;
+        })) {
+      slot = 0;
+    } else if (std::ranges::any_of(marks, [&](const bink::BodyMark& body) {
+                 return body.planes[1].width == columns && body.planes[1].height == rows;
+               })) {
+      slot = (selected[1].source ? 2 : 1);
+    }
+    if (slot == bink::PLANE_COUNT) continue;
+    if (selected[slot].source) {
+      ambiguous = true;
+    } else {
+      selected[slot] = {.source = key, .width = columns, .height = rows};
+    }
+  }
+  const bool complete = !ambiguous && std::ranges::all_of(selected, [](const internal::PlaneView& plane) {
+    return bool{plane.source};
+  });
+  std::erase_if(marks, [&](const bink::BodyMark& body) {
+    for (size_t i = 0; i < selected.size(); ++i) {
+      if (body.planes[i].width != selected[i].width || body.planes[i].height != selected[i].height) return true;
+    }
+    return false;
+  });
+  ComPtr<ID3D11Device> device;
+  context->GetDevice(&device);
+  if (device == nullptr) return;
+  const auto device_key = reinterpret_cast<uintptr_t>(device.Get());
+  const internal::PlaneKeys keys{selected[0].source, selected[1].source, selected[2].source};
+  auto& state = internal::state;
+  std::unique_lock lock(state.mutex);
+  internal::Consume(context, device_key);
+  constexpr D3D11_QUERY_DESC query{.Query = D3D11_QUERY_EVENT};
+  if (!complete || marks.empty()) {
+    const auto known = std::ranges::find_if(state.outputs, [&](const internal::PublishedView& view) {
+      return view.target.resource == target.resource && view.target.visible == target.visible;
+    });
+    if (known == state.outputs.end()) return;
+    if (std::ranges::any_of(state.pending, [&](const internal::Pending& read) {
+          return read.replacement && read.replacement->target.resource == target.resource;
+        })) return;
+    const auto free = std::ranges::find_if(state.pending, [](const internal::Pending& read) {
+      return read.completion == nullptr;
+    });
+    if (free == state.pending.end()) return;
+    if (free->device != device_key) {
+      *free = {.device = device_key};
+    }
+    ComPtr<ID3D11Query> completion;
+    if (FAILED(device->CreateQuery(&query, &completion))
+        || !internal::QueueColor(device.Get(), context, target_resource.Get(), mip, target_desc.Format,
+                                 known->target, known->luma_width, known->luma_height, &*free)) return;
+    context->End(completion.Get());
+    free->completion = std::move(completion);
+    free->replacement = *known;
+    state.observed.store(true, std::memory_order_release);
+    return;
+  }
+  for (auto& read : state.pending) {
+    if (read.replacement && read.replacement->target.resource == target.resource) {
+      read.replacement.reset();
+    }
+    if (!read.valid_inputs || read.planes != keys || read.shader.Get() != shader.Get()) {
+      for (auto& known : read.targets) {
+        if (known.resource == target.resource) known = {};
+      }
+    }
+  }
+  if (const auto cached = std::ranges::find_if(state.materials, [&](const internal::Material& entry) {
+        return entry.device == device_key && entry.planes == keys && entry.shader.Get() == shader.Get();
+      });
+      cached != state.materials.end()) {
+    internal::Publish(*cached, target);
+    return;
+  }
+  const auto existing = registry.Inspect(target.resource);
+  if (existing && existing->metadata.confirmed_body_token != 0) {
+    registry.Retire(target.resource);
+  }
+  if (const auto pending = std::ranges::find_if(state.pending, [&](const internal::Pending& read) {
+        return read.completion != nullptr && read.targets[0].resource == target.resource && read.device == device_key
+               && read.valid_inputs && read.planes == keys && read.shader.Get() == shader.Get();
+      });
+      pending != state.pending.end()) return;
+  const auto available = std::ranges::find_if(state.pending, [](const internal::Pending& read) {
+    return read.completion == nullptr;
+  });
+  if (available == state.pending.end()) return;
+  if (available->device != device_key) {
+    *available = {.device = device_key};
+  }
+  const D3D11_TEXTURE2D_DESC readback{
+      .Width = bink::TILE_COLUMNS, .Height = bink::TILE_ROWS * bink::TILE_COUNT, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_R8_UNORM, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_STAGING, .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
+  for (auto& texture : available->staging) {
+    if (texture == nullptr && FAILED(device->CreateTexture2D(&readback, nullptr, &texture))) return;
+  }
+  ComPtr<ID3D11Query> completion;
+  if (FAILED(device->CreateQuery(&query, &completion))
+      || !internal::QueueColor(device.Get(), context, target_resource.Get(), mip, target_desc.Format, target,
+                               selected[0].width, selected[0].height, &*available)) return;
+  internal::staging_copies = true;
+  for (size_t i = 0; i < selected.size(); ++i) {
+    for (size_t tile = 0; tile < bink::TILE_COUNT; ++tile) {
+      const auto crop = bink::Region(selected[i].width, selected[i].height, tile);
+      const D3D11_BOX box{crop.left, crop.top, 0, crop.right, crop.bottom, 1};
+      context->CopySubresourceRegion(available->staging[i].Get(), 0, 0, static_cast<UINT>(tile) * bink::TILE_ROWS, 0,
+                                     reinterpret_cast<ID3D11Resource*>(keys[i].handle), keys[i].subresource, &box);
+    }
+  }
+  internal::staging_copies = false;
+  context->End(completion.Get());
+  available->completion = std::move(completion);
+  available->planes = keys;
+  available->shader = std::move(shader);
+  available->marks = std::move(marks);
+  available->targets[0] = target;
+  available->submitted_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count();
+  available->valid_inputs = true;
+  state.observed.store(true, std::memory_order_release);
+}
+
+inline void Poll(ID3D11Device* device) {
+  auto& state = internal::state;
+  if (device == nullptr || !state.observed.load(std::memory_order_acquire)) return;
+  ComPtr<ID3D11DeviceContext> context;
+  device->GetImmediateContext(&context);
+  if (context == nullptr) return;
+  std::unique_lock lock(state.mutex);
+  internal::Consume(context.Get(), reinterpret_cast<uintptr_t>(device));
+}
+
+inline void Retire(ID3D11Device* device) {
+  auto& state = internal::state;
+  if (device != nullptr && !state.observed.load(std::memory_order_acquire)) return;
+  std::unique_lock lock(state.mutex);
+  const auto device_key = reinterpret_cast<uintptr_t>(device);
+  std::erase_if(state.materials, [&](const internal::Material& entry) {
+    return device == nullptr || entry.device == device_key;
+  });
+  for (auto& read : state.pending) {
+    if (device == nullptr || read.device == reinterpret_cast<uintptr_t>(device)) read = {};
+  }
+  if (device == nullptr) {
+    const auto owner_key = reinterpret_cast<uintptr_t>(&state);
+    for (const auto& source : state.sources) registry.Close(owner_key, source.body.source_id);
+    state.sources.clear();
+    state.outputs.clear();
+    state.observed.store(false, std::memory_order_release);
+  }
+}
+
+}  // namespace renodx::addons::dlss5::temporal_media::bink_d3d11
