@@ -89,6 +89,23 @@ float DetailMatch(float2 uv, float2 spacing, float4 centers, float3 current_cent
   return dot(error, 1.0 / 12.0) + SurfaceColorPenalty(current_center, previous_center);
 }
 
+float SurfaceDetailMatch(float2 uv, float2 spacing, float4 centers, float3 current_center,
+                         float3 current_patch[4], bool4 supported_taps, uint support_count) {
+  float3 previous_patch[4];
+  const float3 previous_center = ReadDetailPatch(PreviousSource, uv, spacing, centers, previous_patch);
+  const float gain = clamp(dot(current_center, 1.0) / max(dot(previous_center, 1.0), 0.001), 0.5, 2.0);
+  const float3 center_difference = current_center - previous_center * gain;
+  float3 residual = abs(center_difference);
+  [unroll] for (uint tap = 0; tap < 4; ++tap) {
+    if (supported_taps[tap]) {
+      residual += abs(center_difference + current_patch[tap] - previous_patch[tap] * gain);
+    }
+  }
+  const float brightness = max(0.05, dot(current_center, 1.0 / 3.0));
+  return SurfaceColorPenalty(current_center, previous_center)
+      + 0.25 * dot(residual, 1.0 / 3.0) / (brightness * support_count);
+}
+
 float SampleAnchor(float2 uv) {
   [loop] for (uint index = 0; index < anchor_chain_count; ++index) {
     uv += MotionChain[index].SampleLevel(LinearClamp, uv, 0);
@@ -271,12 +288,15 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
   const float relative_contrast = max(abs(current_gradient.x) + abs(current_gradient.y), 0.02);
   float best_error = 1e10;
   float2 vector = 0.0;
+  const int2 cell_flow = Flow.Load(int3(cell, 0));
+  bool competing_flow = false;
   [unroll] for (int y = -1; y <= 1; ++y) {
     [unroll] for (int x = -1; x <= 1; ++x) {
-      const float2 candidate = float2(Flow.Load(int3(clamp(cell + int2(x, y), int2(0, 0), int2(flow_width, flow_height) - 1), 0)))
-          / float2(analysis_width, analysis_height);
+      const int2 displacement = Flow.Load(int3(clamp(cell + int2(x, y), int2(0, 0), int2(flow_width, flow_height) - 1), 0));
+      const float2 candidate = float2(displacement) * texel;
       const float2 old_uv = local_uv + candidate;
       if (any(old_uv < 0.0) || any(old_uv > 1.0)) continue;
+      competing_flow = competing_flow || any(displacement != cell_flow);
       const float4 old_sample = Previous.SampleLevel(LinearClamp, old_uv, 0);
       const float old_luma = old_sample.a;
       const float2 old_gradient = float2(Previous.SampleLevel(LinearClamp, old_uv + float2(texel.x, 0), 0).a,
@@ -307,7 +327,10 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
   const float2 source_texel = 1.0 / float2(source_width, source_height);
   const int2 radius = int2(clamp(ceil(2.0 * texel * source_visible.xy / source_texel), 1.0, 8.0));
   const float2 coarse_offset = vector * source_visible.xy;
-  if (all(abs(coarse_offset) <= radius * source_texel)) {
+  const bool small_motion = all(abs(coarse_offset) <= radius * source_texel);
+  const bool check_competitors = competing_flow && any(vector != 0.0)
+      && (best_error > 0.008 || dot(abs(current_gradient), 1.0) > 0.04);
+  if (small_motion || check_competitors) {
     const float2 spacing = max(1.0, 0.75 * radius) * source_texel;
     // Linear taps must stay between the first and last valid texel centers,
     // not at the viewport edges where filtering would mix cropped-out pixels.
@@ -316,7 +339,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     float3 current_patch[4], previous_center;
     const float3 current_center = ReadDetailPatch(CurrentSource, uv, spacing, centers, current_patch);
     const float current_contrast = DetailContrast(current_patch);
-    const float original_error = DetailMatch(uv, spacing, centers, current_center, current_patch, current_contrast, previous_center);
+    const float original_error = (small_motion
+        ? DetailMatch(uv, spacing, centers, current_center, current_patch, current_contrast, previous_center) : 1e10);
     if (all(vector == 0.0)) {
       if (original_error > 0.0015) {
         float refined_error = original_error;
@@ -345,16 +369,62 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
         }
       }
     } else {
-      const float3 brightness_change = current_center - previous_center;
+      const float3 brightness_change = (small_motion ? current_center - previous_center : 0.0);
       const bool consistent_brightness = all(brightness_change >= 0.0) || all(brightness_change <= 0.0);
-      if (original_error <= 0.0015 && current_contrast > 0.0015 && consistent_brightness
-          && dot(abs(brightness_change), 1.0 / 3.0) > 0.0015) {
+      const bool check_exposure = small_motion && original_error <= 0.0015 && current_contrast > 0.0015
+          && consistent_brightness && dot(abs(brightness_change), 1.0 / 3.0) > 0.0015;
+      if (check_exposure || check_competitors) {
+        const float2 coarse_uv = uv + coarse_offset;
         float3 match_center;
-        const float coarse_error = DetailMatch(uv + coarse_offset, spacing, centers, current_center, current_patch, current_contrast, match_center);
-        // Retain motion if displacement aligns structure beyond source quantization.
-        if (original_error <= coarse_error + 0.0005) {
+        const float coarse_error = DetailMatch(coarse_uv, spacing, centers, current_center, current_patch, current_contrast, match_center);
+        if (check_exposure && original_error <= coarse_error + 0.0005) {
+          // Retain motion if displacement aligns structure beyond source quantization.
           vector = 0.0;
           best_error = original_error;
+        } else if (check_competitors && coarse_error > max(0.0015, 0.08 * current_contrast)) {
+          // At a motion edge, only taps on the current center's surface
+          // should be reprojected by the same vector.
+          bool4 supported_taps;
+          uint support_count = 1;
+          [unroll] for (uint tap = 0; tap < 4; ++tap) {
+            supported_taps[tap] = SurfaceColorPenalty(current_center, current_center + current_patch[tap]) < 0.044;
+            support_count += (supported_taps[tap] ? 1u : 0u);
+          }
+          const float coarse_surface_error = SurfaceDetailMatch(
+              coarse_uv, spacing, centers, current_center, current_patch, supported_taps, support_count);
+          float refined_error = coarse_surface_error;
+          float2 refined_vector = vector;
+          // Re-rank nearby flow cells at source resolution. The cell neighborhood
+          // bounds work, so the strongest displacement need not be small.
+          [loop] for (int index = 0; index < 9 && support_count > 1
+               && coarse_surface_error > max(0.0015, 0.08 * current_contrast); ++index) {
+            const int2 neighbor = clamp(cell + int2(index % 3 - 1, index / 3 - 1), 0, int2(flow_width, flow_height) - 1);
+            const float2 candidate = float2(Flow.Load(int3(neighbor, 0))) * texel;
+            if (all(candidate == vector) || all(candidate == refined_vector)) continue;
+            const float2 old_uv = uv + candidate * source_visible.xy;
+            if (any(old_uv < centers.xy) || any(old_uv > centers.zw)) continue;
+            float distance_penalty = 0.0005 * min(4.0, length((candidate - vector) / texel));
+            if (has_native_depth != 0) {
+              const float2 center_uv = (float2(neighbor) + 0.5) * 8.0 * texel * source_visible.xy + source_visible.zw;
+              const float neighbor_depth = NativeDepth.SampleLevel(LinearClamp, center_uv * depth_view.xy + depth_view.zw, 0);
+              distance_penalty += 0.2 * abs(native_depth - neighbor_depth)
+                  / max(max(abs(native_depth), abs(neighbor_depth)), 0.01);
+            }
+            const float error = SurfaceDetailMatch(
+                old_uv, spacing, centers, current_center, current_patch, supported_taps, support_count) + distance_penalty;
+            if (error < refined_error) {
+              refined_vector = candidate;
+              refined_error = error;
+            }
+          }
+          if (refined_error < coarse_surface_error * 0.75 && coarse_surface_error - refined_error > 0.0015
+              && refined_error <= max(0.012, 0.55 * current_contrast)) {
+            vector = refined_vector;
+            best_error = refined_error;
+          } else if (support_count > 1 && coarse_surface_error > max(0.04, 0.75 * current_contrast)) {
+            // No supported correspondence: preserve the vector but distrust its history.
+            best_error = max(best_error, max(1.0 / 6.0, coarse_surface_error));
+          }
         }
       }
     }
