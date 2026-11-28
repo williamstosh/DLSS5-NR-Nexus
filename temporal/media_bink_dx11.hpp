@@ -58,9 +58,9 @@ struct Target {
 struct PublishedView {
   Target target;
   uint64_t source = 0;
-  uint64_t token = 0;
-  uint32_t luma_width = 0;
-  uint32_t luma_height = 0;
+  uintptr_t device = 0;
+  bink::BodyMark body;
+  int64_t presented_ns = 0;
   Samples decoded;
   Samples rendered;
 };
@@ -80,6 +80,8 @@ struct Pending {
   ComPtr<ID3D11Query> completion;
   std::array<Target, 4> targets;
   std::array<ColorReadback, 4> latest_color;
+  std::array<ColorReadback, 4> forward_from;
+  std::optional<PublishedView> forwarded;
   int64_t submitted_ns = 0;
   bool valid_inputs = false;
   std::optional<PublishedView> replacement;
@@ -220,7 +222,9 @@ inline void Publish(const Material& material, const Target& target) {
   if (registry.Decoded(id, target.resource,
                        {.time = {.ticks = material.presented_ns}, .aperture = target.visible, .confirmed_body_token = body.completed_token},
                        true)) {
-    const PublishedView view{.target = target, .source = id, .token = body.completed_token, .luma_width = body.planes[0].width, .luma_height = body.planes[0].height, .decoded = material.decoded, .rendered = material.rendered};
+    const PublishedView view{.target = target, .source = id, .device = material.device, .body = body,
+                             .presented_ns = material.presented_ns, .decoded = material.decoded,
+                             .rendered = material.rendered};
     const auto existing = std::ranges::find_if(state.outputs, [&](const PublishedView& old) {
       return old.target.resource == target.resource;
     });
@@ -235,6 +239,36 @@ inline void Publish(const Material& material, const Target& target) {
   }
 }
 
+inline void DropTarget(Pending* pending, size_t index) {
+  pending->targets[index] = {};
+  pending->latest_color[index] = {};
+  pending->forward_from[index] = {};
+}
+
+inline void PublishTargets(ID3D11DeviceContext* context, const Pending& pending, const Material& material) {
+  for (size_t index = 0; index < pending.targets.size(); ++index) {
+    const auto& target = pending.targets[index];
+    if (!target.resource) continue;
+    const auto& output_color = pending.latest_color[index];
+    const auto& source_color = pending.forward_from[index];
+    if (!output_color.texture) {
+      Publish(material, target);
+      continue;
+    }
+    Material visible = material;
+    if (FAILED(ReadColor(context, output_color, &visible.rendered))) continue;
+    if (source_color.texture) {
+      Samples source_pixels{};
+      if (FAILED(ReadColor(context, source_color, &source_pixels))
+          || !SimilarStructure(material.rendered, source_pixels)
+          || !SimilarStructure(source_pixels, visible.rendered)) continue;
+    } else if (ReplacedBody(material.decoded, material.rendered, visible.rendered)) {
+      continue;
+    }
+    Publish(visible, target);
+  }
+}
+
 inline void Consume(ID3D11DeviceContext* context, uintptr_t device) {
   const auto owner_key = reinterpret_cast<uintptr_t>(&state);
   std::erase_if(state.sources, [&](const Owner& owner) {
@@ -245,7 +279,7 @@ inline void Consume(ID3D11DeviceContext* context, uintptr_t device) {
   std::erase_if(state.materials, [](const Material& sample) { return !bink::IsCurrent(sample.body); });
   std::erase_if(state.outputs, [](const PublishedView& view) {
     const auto binding = registry.Inspect(view.target.resource);
-    return !binding || binding->metadata.source != view.source || binding->metadata.confirmed_body_token != view.token;
+    return !binding || binding->metadata.source != view.source || binding->metadata.confirmed_body_token != view.body.completed_token;
   });
 
   for (auto& pending : state.pending) {
@@ -253,6 +287,16 @@ inline void Consume(ID3D11DeviceContext* context, uintptr_t device) {
     BOOL finished = FALSE;
     const auto status = context->GetData(pending.completion.Get(), &finished, sizeof(finished), D3D11_ASYNC_GETDATA_DONOTFLUSH);
     if (status == S_FALSE || (status == S_OK && !finished)) continue;
+    if (pending.forwarded) {
+      const auto& existing = *pending.forwarded;
+      if (SUCCEEDED(status) && bink::IsCurrent(existing.body)) {
+        PublishTargets(context, pending, {.device = device, .body = existing.body,
+                                          .presented_ns = existing.presented_ns,
+                                          .decoded = existing.decoded, .rendered = existing.rendered});
+      }
+      pending = {.device = device, .color = std::move(pending.color), .staging = std::move(pending.staging)};
+      continue;
+    }
     const bool binds_body = pending.valid_inputs || std::ranges::any_of(pending.targets, [](const Target& target) {
                               return bool{target.resource};
                             });
@@ -298,7 +342,7 @@ inline void Consume(ID3D11DeviceContext* context, uintptr_t device) {
       const auto binding = registry.Inspect(view.target.resource);
       if (ReplacedBody(view.decoded, view.rendered, rendered)
           && binding && binding->metadata.source == view.source
-          && binding->metadata.confirmed_body_token == view.token) {
+          && binding->metadata.confirmed_body_token == view.body.completed_token) {
         registry.Retire(view.target.resource);
       }
       pending = {.device = device, .color = std::move(pending.color), .staging = std::move(pending.staging)};
@@ -331,14 +375,7 @@ inline void Consume(ID3D11DeviceContext* context, uintptr_t device) {
         if (state.materials.size() >= state.pending.size()) state.materials.erase(state.materials.begin());
         state.materials.push_back(material);
       }
-      for (size_t i = 0; i < pending.targets.size(); ++i) {
-        if (!pending.targets[i].resource) continue;
-        if (const auto& newer = pending.latest_color[i]; newer.texture != nullptr) {
-          Samples latest{};
-          if (FAILED(ReadColor(context, newer, &latest)) || ReplacedBody(decoded, rendered, latest)) continue;
-        }
-        Publish(material, pending.targets[i]);
-      }
+      PublishTargets(context, pending, material);
     }
     pending = {.device = device, .color = std::move(pending.color), .staging = std::move(pending.staging)};
   }
@@ -397,8 +434,7 @@ inline void ForgetWrite(Resource resource, bool whole_image = false, bool whole_
     if (read.completion == nullptr) continue;
     for (size_t i = 0; i < read.targets.size(); ++i) {
       if (matches(read.targets[i].resource)) {
-        read.targets[i] = {};
-        read.latest_color[i] = {};
+        internal::DropTarget(&read, i);
       }
     }
     if (std::ranges::any_of(read.planes, matches)) {
@@ -433,7 +469,10 @@ inline bool PendingCopy(Resource source, Resource destination, bool whole_image 
     });
     if (empty != read.targets.end()) {
       *empty = {.resource = destination, .visible = origin->visible};
-      read.latest_color[static_cast<size_t>(empty - read.targets.begin())] = read.latest_color[static_cast<size_t>(origin - read.targets.begin())];
+      const auto dest_index = static_cast<size_t>(empty - read.targets.begin());
+      const auto source_index = static_cast<size_t>(origin - read.targets.begin());
+      read.latest_color[dest_index] = read.latest_color[source_index];
+      read.forward_from[dest_index] = read.forward_from[source_index];
       tracked = true;
     }
   }
@@ -498,20 +537,29 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
   std::erase_if(marks, [&](const bink::BodyMark& body) {
     return std::abs(static_cast<double>(body.visible_width) / body.visible_height - viewport.Width / viewport.Height) > 0.02;
   });
-  if (marks.empty()) return;
+  const bool may_forward = internal::state.observed.load(std::memory_order_acquire);
+  if (marks.empty() && !may_forward) return;
 
   std::array<ID3D11ShaderResourceView*, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> views{};
   context->PSGetShaderResources(0, static_cast<UINT>(views.size()), views.data());
   std::array<internal::PlaneView, bink::PLANE_COUNT> selected{};
+  struct RgbView {
+    internal::PlaneView plane;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  };
+  std::array<RgbView, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> rgb{};
+  size_t rgb_count = 0;
   bool ambiguous = false;
   for (auto* borrowed : views) {
     ComPtr<ID3D11ShaderResourceView> view;
     view.Attach(borrowed);
-    if (view == nullptr || ambiguous) continue;
+    if (view == nullptr) continue;
     D3D11_SHADER_RESOURCE_VIEW_DESC projection{};
     view->GetDesc(&projection);
-    if (projection.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D
-        || projection.Format != DXGI_FORMAT_R8_UNORM) continue;
+    if (projection.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D) continue;
+    const bool video_plane = projection.Format == DXGI_FORMAT_R8_UNORM;
+    if ((!video_plane && (!may_forward || internal::ColorBytes(projection.Format) == 0))
+        || (video_plane && ambiguous)) continue;
     ComPtr<ID3D11Resource> resource;
     ComPtr<ID3D11Texture2D> texture;
     view->GetResource(&resource);
@@ -519,11 +567,17 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
     D3D11_TEXTURE2D_DESC storage{};
     texture->GetDesc(&storage);
     const UINT level = projection.Texture2D.MostDetailedMip;
-    if (level >= storage.MipLevels || storage.SampleDesc.Count != 1
-        || (storage.Format != DXGI_FORMAT_R8_TYPELESS && storage.Format != DXGI_FORMAT_R8_UNORM)) continue;
+    if (level >= storage.MipLevels || storage.SampleDesc.Count != 1) continue;
     const UINT columns = (std::max)(storage.Width >> level, 1u);
     const UINT rows = (std::max)(storage.Height >> level, 1u);
     const Resource key{.handle = reinterpret_cast<uintptr_t>(resource.Get()), .subresource = level};
+    if (!video_plane) {
+      if (key != target.resource && internal::ColorBytes(storage.Format) != 0) {
+        rgb[rgb_count++] = {.plane = {.source = key, .width = columns, .height = rows}, .format = storage.Format};
+      }
+      continue;
+    }
+    if (storage.Format != DXGI_FORMAT_R8_TYPELESS && storage.Format != DXGI_FORMAT_R8_UNORM) continue;
     if (std::ranges::find(selected, key, &internal::PlaneView::source) != selected.end()) continue;
     auto slot = bink::PLANE_COUNT;
     if (std::ranges::any_of(marks, [&](const bink::BodyMark& body) {
@@ -560,13 +614,126 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
   std::unique_lock lock(state.mutex);
   constexpr D3D11_QUERY_DESC query{.Query = D3D11_QUERY_EVENT};
   if (!complete || marks.empty()) {
+    // A video pass can render its YUV body to an RGB intermediate. The next
+    // draw qualifies only when it binds that exact subresource and the GPU
+    // samples on both sides match the already-established video structure.
+    const RgbView* input = nullptr;
+    internal::Target origin;
+    internal::Pending* producing = nullptr;
+    const internal::PublishedView* published = nullptr;
+    bool different_sources = false;
+    for (size_t i = 0; i < rgb_count; ++i) {
+      const auto& candidate = rgb[i];
+      internal::Pending* pending_source = nullptr;
+      internal::Target source;
+      for (auto& read : state.pending) {
+        if (read.completion == nullptr || read.device != device_key || (read.marks.empty() && !read.forwarded)) continue;
+        const auto found = std::ranges::find(read.targets, candidate.plane.source, &internal::Target::resource);
+        if (found != read.targets.end()) {
+          source = *found;
+          pending_source = &read;
+          break;
+        }
+      }
+      const internal::PublishedView* known_source = nullptr;
+      if (!pending_source) {
+        const auto found = std::ranges::find_if(state.outputs, [&](const internal::PublishedView& view) {
+          return view.device == device_key && view.target.resource == candidate.plane.source;
+        });
+        if (found == state.outputs.end() || !bink::IsCurrent(found->body)) continue;
+        const auto current = registry.Inspect(found->target.resource);
+        if (!current || current->metadata.source != found->source
+            || current->metadata.confirmed_body_token != found->body.completed_token) continue;
+        source = found->target;
+        known_source = &*found;
+      }
+      if (input != nullptr && input->plane.source != candidate.plane.source) {
+        different_sources = true;
+        break;
+      }
+      input = &candidate;
+      origin = source;
+      producing = pending_source;
+      published = known_source;
+    }
+    if (input != nullptr && !different_sources) {
+      const auto& extent = input->plane;
+      const auto& aperture = origin.visible;
+      if (aperture.x <= extent.width && aperture.y <= extent.height
+          && aperture.width <= extent.width - aperture.x && aperture.height <= extent.height - aperture.y) {
+        const auto scaled = [](uint32_t coordinate, uint32_t output, uint32_t input_size) {
+          return static_cast<uint32_t>(uint64_t{coordinate} * output / input_size);
+        };
+        const auto& rect = target.visible;
+        const auto left = scaled(aperture.x, rect.width, extent.width);
+        const auto top = scaled(aperture.y, rect.height, extent.height);
+        const auto right = scaled(aperture.x + aperture.width, rect.width, extent.width);
+        const auto bottom = scaled(aperture.y + aperture.height, rect.height, extent.height);
+        const internal::Target destination{.resource = target.resource,
+                                           .visible = {.x = rect.x + left, .y = rect.y + top,
+                                                       .width = right - left, .height = bottom - top}};
+        if (destination.visible.width != 0 && destination.visible.height != 0) {
+          auto* write = producing;
+          if (write == nullptr) {
+            const auto free = std::ranges::find_if(state.pending, [](const internal::Pending& read) {
+              return read.completion == nullptr;
+            });
+            if (free != state.pending.end()) {
+              write = &*free;
+            }
+          }
+          if (write != nullptr) {
+            const auto target_slot = std::ranges::find_if(write->targets, [&](const internal::Target& old) {
+              return !old.resource || old.resource == target.resource;
+            });
+            if (target_slot != write->targets.end()) {
+              const auto index = static_cast<size_t>(target_slot - write->targets.begin());
+              const auto& luma = (producing != nullptr && !producing->marks.empty()
+                                      ? producing->marks.front().planes[0]
+                                      : (producing != nullptr ? producing->forwarded->body.planes[0]
+                                                            : published->body.planes[0]));
+              internal::ColorReadback up, down;
+              ComPtr<ID3D11Query> completion;
+              if (SUCCEEDED(device->CreateQuery(&query, &completion))
+                  && internal::QueueColor(device.Get(), context, reinterpret_cast<ID3D11Resource*>(extent.source.handle),
+                                          extent.source.subresource, input->format, origin, luma.width, luma.height, &up)
+                  && internal::QueueColor(device.Get(), context, target_resource.Get(), mip, target_desc.Format,
+                                          destination, luma.width, luma.height, &down)) {
+                context->End(completion.Get());
+                for (auto& read : state.pending) {
+                  if (read.replacement && read.replacement->target.resource == target.resource) read.replacement.reset();
+                  for (size_t i = 0; i < read.targets.size(); ++i) {
+                    if (read.targets[i].resource == target.resource) {
+                      internal::DropTarget(&read, i);
+                    }
+                  }
+                }
+                const auto prior = registry.Inspect(target.resource);
+                if (prior && prior->metadata.confirmed_body_token != 0) {
+                  registry.Retire(target.resource);
+                }
+                if (published != nullptr) {
+                  if (write->device != device_key) *write = {.device = device_key};
+                  write->forwarded = *published;
+                }
+                write->targets[index] = destination;
+                write->forward_from[index] = std::move(up);
+                write->latest_color[index] = std::move(down);
+                write->completion = std::move(completion);
+                return;
+              }
+            }
+          }
+        }
+      }
+    }
     bool refreshed = false;
     for (auto& read : state.pending) {
-      if (read.completion == nullptr || read.device != device_key || read.marks.empty()) continue;
+      if (read.completion == nullptr || read.device != device_key || (read.marks.empty() && !read.forwarded)) continue;
       for (size_t i = 0; i < read.targets.size(); ++i) {
         const auto& drawn = read.targets[i];
         if (drawn.resource != target.resource || drawn.visible != target.visible) continue;
-        const auto& y = read.marks.front().planes[0];
+        const auto& y = (read.forwarded ? read.forwarded->body.planes[0] : read.marks.front().planes[0]);
         ComPtr<ID3D11Query> completion;
         // A later draw may replace the target before the first probe can
         // publish. Keep its plane proof, validate this output after that draw.
@@ -574,7 +741,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
         if (FAILED(device->CreateQuery(&query, &completion))
             || !internal::QueueColor(device.Get(), context, target_resource.Get(), mip, target_desc.Format,
                                      drawn, y.width, y.height, &color)) {
-          read.targets[i] = {};
+          internal::DropTarget(&read, i);
           continue;
         }
         context->End(completion.Get());
@@ -604,7 +771,8 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
     ComPtr<ID3D11Query> completion;
     if (FAILED(device->CreateQuery(&query, &completion))
         || !internal::QueueColor(device.Get(), context, target_resource.Get(), mip, target_desc.Format,
-                                 known->target, known->luma_width, known->luma_height, &free->color)) return;
+                                 known->target, known->body.planes[0].width,
+                                 known->body.planes[0].height, &free->color)) return;
     context->End(completion.Get());
     free->completion = std::move(completion);
     free->replacement = *known;
@@ -617,8 +785,10 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
       read.replacement.reset();
     }
     if (!read.valid_inputs || read.planes != keys || read.shader.Get() != shader.Get()) {
-      for (auto& known : read.targets) {
-        if (known.resource == target.resource) known = {};
+      for (size_t i = 0; i < read.targets.size(); ++i) {
+        if (read.targets[i].resource == target.resource) {
+          internal::DropTarget(&read, i);
+        }
       }
     }
   }
@@ -698,11 +868,13 @@ inline void Retire(ID3D11Device* device) {
   for (auto& read : state.pending) {
     if (device == nullptr || read.device == reinterpret_cast<uintptr_t>(device)) read = {};
   }
+  std::erase_if(state.outputs, [&](const internal::PublishedView& view) {
+    return device == nullptr || view.device == device_key;
+  });
   if (device == nullptr) {
     const auto owner_key = reinterpret_cast<uintptr_t>(&state);
     for (const auto& source : state.sources) registry.Close(owner_key, source.body.source_id);
     state.sources.clear();
-    state.outputs.clear();
     state.observed.store(false, std::memory_order_release);
   }
 }
