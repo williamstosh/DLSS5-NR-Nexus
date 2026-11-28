@@ -43,6 +43,11 @@ struct Slot {
 struct MediaSource {
   WindowMediaTimingDx12 timing;
   uint64_t epoch = 0, sequence = 0;
+
+  bool SameTimeline(const MediaSource& other) const {
+    return timing.identified && other.timing.identified && epoch == other.epoch
+           && timing.observed_timing == other.timing.observed_timing && timing.clock == other.timing.clock;
+  }
 };
 
 struct MediaPresent {
@@ -405,23 +410,29 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
     const auto settle = [&](int*) { if (!completed) window->Disable(); };
     int settle_key = 0;
     const std::unique_ptr<int, decltype(settle)> settling(&settle_key, settle);
-    if (!frame->enabled) {
+    const bool observed_media = frame->media.identified && frame->media.observed_timing;
+    if (!frame->enabled && !observed_media) {
       window->Disable();
       completed = true;
       receipt->result = WindowResult::DISABLED;
       return receipt->result;
     }
-    if (window->generation_context == nullptr) return WindowResult::FAILED;
-    if (frame->final_color == nullptr || frame->motion == nullptr || frame->depth == nullptr
-        || frame->source_epoch == 0 || frame->source_sequence == 0 || frame->color_version == 0
-        || !std::isfinite(frame->frame_time_ms) || frame->frame_time_ms <= 0.f
-        || frame->motion_scale_x == 0.f || frame->motion_scale_y == 0.f
-        || !(frame->near_plane > 0.f && frame->far_plane > frame->near_plane)) return WindowResult::INVALID_INPUT;
+    if ((observed_media && window->swapchain == nullptr)
+        || (!observed_media && window->generation_context == nullptr)) return WindowResult::FAILED;
+    if (frame->final_color == nullptr || frame->source_epoch == 0 || frame->source_sequence == 0
+        || frame->color_version == 0) return WindowResult::INVALID_INPUT;
+    const bool can_prepare = frame->enabled && window->generation_context != nullptr
+                             && frame->motion != nullptr && frame->depth != nullptr
+                             && std::isfinite(frame->frame_time_ms) && frame->frame_time_ms > 0.f
+                             && frame->motion_scale_x != 0.f && frame->motion_scale_y != 0.f
+                             && frame->near_plane > 0.f && frame->far_plane > frame->near_plane;
+    if (!observed_media && !can_prepare) return WindowResult::INVALID_INPUT;
     const bool media = frame->media.identified;
     if (media) {
       const auto& previous = window->accepted_media;
       auto& pending = window->media_present;
-      pending.source = {.timing = {.identified = true, .base_due_qpc = frame->media.base_due_qpc, .clock = frame->media.clock},
+      pending.source = {.timing = {.identified = true, .observed_timing = frame->media.observed_timing,
+                                    .base_due_qpc = frame->media.base_due_qpc, .clock = frame->media.clock},
                         .epoch = frame->source_epoch,
                         .sequence = frame->source_sequence};
       pending.base_ui = frame->ui;
@@ -433,8 +444,7 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
         pending.ui_producer_value = frame->producer_value;
       }
       pending.premultiplied_ui = frame->premultiplied_ui;
-      const bool same_media = previous.timing.identified && previous.epoch == frame->source_epoch
-                              && previous.timing.clock == frame->media.clock && !frame->discontinuity;
+      const bool same_media = previous.SameTimeline(pending.source) && !frame->discontinuity;
       if (same_media && previous.sequence == frame->source_sequence) {
         // An overlay-only update is its own physical base present. It keeps
         // the body clock and must never request another interpolation.
@@ -446,12 +456,29 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
         completed = true;
         return receipt->result;
       }
+      const bool adjacent_content = same_media && previous.sequence + 1 == frame->source_sequence;
+      if (observed_media) {
+        // An inferred clock does not reserve a display slot. This frontend
+        // only receives the final B inside the original application Present.
+        // Submit that B normally; an I or scratch ahead of it can displace it.
+        if (window->provider_configured) {
+          window->Disable();
+        }
+        pending.missed_interpolation = can_prepare && adjacent_content;
+        *receipt = {.result = WindowResult::MEDIA_BASE_ONLY, .source_epoch = frame->source_epoch,
+                    .source_sequence = frame->source_sequence, .color_version = frame->color_version};
+        // The backend sequence still describes its last real dispatch. A gap
+        // therefore triggers an actual reset when a later frame can run FI.
+        std::unique_lock status_lock(window->observation_mutex);
+        window->status.enabled = false;
+        completed = true;
+        return receipt->result;
+      }
       const auto now = fg_dx12::PresentCounter();
       const auto due = frame->media.base_due_qpc;
       const auto interval = static_cast<double>(frame->frame_time_ms) * window->media_qpc_frequency / 1000.;
       const bool can_time_base = window->media_qpc_frequency > 0 && due > now && due - now <= interval;
-      const bool adjacent = same_media && previous.sequence + 1 == frame->source_sequence
-                            && previous.timing.base_due_qpc > 0 && due > previous.timing.base_due_qpc;
+      const bool adjacent = adjacent_content && previous.timing.base_due_qpc > 0 && due > previous.timing.base_due_qpc;
       const auto midpoint = (adjacent ? std::midpoint(previous.timing.base_due_qpc, due) : 0);
       pending.base_due = (can_time_base ? due : 0);
       pending.interpolation_due = midpoint;
@@ -767,8 +794,7 @@ extern "C" __declspec(dllexport) void NexusTemporalObserveWindowPresentDx12(void
     ++window->status.accepted_app_presents;
     const auto& pending = window->media_present;
     const auto& source = pending.source;
-    if (!source.timing.identified || source.epoch != window->accepted_media.epoch
-        || source.sequence != window->accepted_media.sequence || source.timing.clock != window->accepted_media.timing.clock) {
+    if (!source.SameTimeline(window->accepted_media) || source.sequence != window->accepted_media.sequence) {
       window->accepted_media = source;
     }
     if (pending.missed_interpolation) {

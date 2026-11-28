@@ -16,10 +16,12 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -69,7 +71,7 @@ struct DisplayEvents {
   }
 };
 
-class DriverSwapchain final : public IDXGISwapChain4 {
+class DriverSwapchain : public IDXGISwapChain4 {
   std::atomic_ulong references{1};
   ComPtr<IDXGISwapChain4> original;
   Observations* observations;
@@ -251,6 +253,141 @@ int wmain(int count, wchar_t** arguments) {
   ComPtr<IDXGISwapChain4> swapchain;
   Observations observations, dx11_observations;
   try {
+    if (std::wstring_view(arguments[1]) == L"--media-scheduling-contract") {
+      struct TestSwapchain final : DriverSwapchain {
+        TestSwapchain() : DriverSwapchain(nullptr, nullptr) {}
+
+        UINT count = 0, sync = 0, flags = 0;
+        HRESULT result = S_OK;
+
+        HRESULT STDMETHODCALLTYPE Present(UINT sync_interval, UINT present_flags) override {
+          ++count;
+          sync = sync_interval;
+          flags = present_flags;
+          return result;
+        }
+
+        UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return 0; }
+      } chain;
+
+      unsigned configurations = 0;
+      backend::fg_dx12::Window owner;
+      owner.swapchain = &chain;
+      owner.primary_owned = false;
+      owner.generation_context = &configurations;
+      owner.configure = +[](ffxContext* context, const ffxConfigureDescHeader* descriptor) -> ffxReturnCode_t {
+        const auto* configuration = reinterpret_cast<const ffxConfigureDescFrameGeneration*>(descriptor);
+        if (descriptor->type != FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION || configuration->frameGenerationEnabled) {
+          return FFX_API_RETURN_ERROR_PARAMETER;
+        }
+        ++*static_cast<unsigned*>(*context);
+        return FFX_API_RETURN_OK;
+      };
+      owner.destroy = +[](ffxContext*, const ffxAllocationCallbacks*) -> ffxReturnCode_t { return FFX_API_RETURN_OK; };
+      owner.provider_configured = true;
+      owner.history_valid = true;
+      owner.status.backend_sequence = 7;
+      LARGE_INTEGER frequency{};
+      require(QueryPerformanceFrequency(&frequency) != FALSE, "QPC frequency");
+      owner.media_qpc_frequency = frequency.QuadPart;
+      const auto now = backend::fg_dx12::PresentCounter();
+
+      // Unused resource address. None of the cases has a valid I display slot,
+      // so none can enter the SDK recording path or touch this COM address.
+      auto* untouched = reinterpret_cast<ID3D12Resource*>(&configurations);
+      backend::WindowFrameDx12 input{
+          .final_color = untouched, .motion = untouched, .depth = untouched, .source_epoch = 2, .source_sequence = 1,
+          .color_version = 101, .frame_time_ms = 1'000.f, .motion_scale_x = 32.f, .motion_scale_y = 32.f,
+          .media = {.identified = true, .observed_timing = true, .base_due_qpc = now + frequency.QuadPart / 4}};
+      backend::WindowReceiptDx12 receipt;
+      const auto prepare_base = [&](backend::WindowResult result) {
+        require(NexusTemporalPrepareWindowDx12(&owner, &input, &receipt) == result, "base fallback result");
+        require(receipt.source_epoch == input.source_epoch && receipt.source_sequence == input.source_sequence
+                    && receipt.color_version == input.color_version,
+                "accepted base color identity");
+        require(!receipt.first_color_read_submitted && !receipt.generation_scheduled && !receipt.reset_to_scratch,
+                "no SDK/history receipt without an actual dispatch");
+      };
+      const auto present_base = [&](UINT sync_interval, UINT present_flags) {
+        const auto count_before = chain.count;
+        const auto hr = NexusTemporalPresentWindowDx12(&owner, sync_interval, present_flags, &receipt);
+        require(hr == chain.result && chain.count == count_before + 1 && chain.sync == sync_interval && chain.flags == present_flags,
+                "one original base Present with unchanged flags and result");
+        NexusTemporalObserveWindowPresentDx12(&owner, hr);
+      };
+      prepare_base(backend::WindowResult::MEDIA_BASE_ONLY);
+      require(owner.media_present.base_due == 0 && owner.media_present.interpolation_due == 0, "no inferred output deadline");
+      present_base(1, 0);
+      require(owner.media_timer == nullptr && configurations == 1, "one mode switch and no inferred deadline wait");
+
+      ++input.color_version;
+      prepare_base(backend::WindowResult::REPEATED);
+      present_base(1, 0);
+      require(owner.status.media_generation_misses == 0, "a new subtitle alone is not a media pair");
+
+      ++input.source_sequence;
+      ++input.color_version;
+      input.media.base_due_qpc = now - frequency.QuadPart / 4;
+      prepare_base(backend::WindowResult::MEDIA_BASE_ONLY);
+      chain.result = DXGI_ERROR_WAS_STILL_DRAWING;
+      present_base(0, DXGI_PRESENT_DO_NOT_WAIT);
+      require(owner.accepted_media.sequence == 1 && owner.status.media_generation_misses == 0,
+              "nonblocking retry does not accept or count a missed pair");
+      chain.result = S_OK;
+      present_base(0, DXGI_PRESENT_DO_NOT_WAIT);
+      require(owner.accepted_media.sequence == 2 && owner.status.media_generation_misses == 1
+                  && owner.status.prepared_sources == 0 && owner.status.backend_sequence == 7 && configurations == 1,
+              "missed observed pair advances actual B only, without reconfiguring or inventing FI history");
+
+      ++input.source_sequence;
+      ++input.color_version;
+      input.enabled = false;
+      input.motion = nullptr;
+      input.depth = nullptr;
+      require(NexusTemporalPrepareWindowDx12(&owner, &input, &receipt) == backend::WindowResult::MEDIA_BASE_ONLY
+                  && receipt.source_sequence == input.source_sequence && receipt.color_version == input.color_version,
+              "closed observed base is admitted without generation guides");
+      present_base(1, 0);
+      require(owner.accepted_media.sequence == 3 && owner.status.media_generation_misses == 1
+                  && owner.status.prepared_sources == 0 && !owner.status.enabled && !receipt.generation_scheduled
+                  && !receipt.first_color_read_submitted,
+              "no guide-free base is counted as a requested or prepared interpolation");
+      input.enabled = true;
+      input.motion = untouched;
+      input.depth = untouched;
+
+      ++input.source_epoch;
+      input.source_sequence = 1;
+      ++input.color_version;
+      input.discontinuity = true;
+      prepare_base(backend::WindowResult::MEDIA_BASE_ONLY);
+      present_base(2, DXGI_PRESENT_RESTART);
+      require(owner.status.media_generation_misses == 1, "a seek is not a missed interpolation");
+
+      // Genuine relative PTS carries clock=0 too. Its existing midpoint is
+      // retained; the stale pair here deliberately stays base-only.
+      input.discontinuity = false;
+      input.media.observed_timing = false;
+      input.media.base_due_qpc = now - frequency.QuadPart;
+      ++input.color_version;
+      prepare_base(backend::WindowResult::MEDIA_BASE_ONLY);
+      present_base(1, 0);
+      ++input.source_sequence;
+      ++input.color_version;
+      input.media.base_due_qpc += frequency.QuadPart / 4;
+      prepare_base(backend::WindowResult::MEDIA_BASE_ONLY);
+      require(owner.media_present.interpolation_due == std::midpoint(now - frequency.QuadPart, input.media.base_due_qpc),
+              "unclocked public PTS retains its timeline instead of being classified as observed");
+      present_base(1, 0);
+      input.enabled = false;
+      input.media = {};
+      require(NexusTemporalPrepareWindowDx12(&owner, &input, &receipt) == backend::WindowResult::DISABLED,
+              "unidentified ordinary input keeps its disabled result");
+      std::cout << "MEDIA_SCHEDULING_CONTRACT accepted=" << owner.status.accepted_app_presents
+                << " native_calls=" << chain.count << " mode_configurations=" << configurations
+                << " actual_dispatches=" << owner.status.prepared_sources << " missed_pairs=" << owner.status.media_generation_misses << '\n';
+      return 0;
+    }
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
     ComPtr<IDXGIFactory6> factory;

@@ -281,12 +281,15 @@ inline bool FillTemporalWindowFrame(
     PresentStream* stream, const temporal_backend::client::Delivery& delivery, temporal_backend::WindowFrameDx12* frame) {
   const auto& pair = stream->temporal_source.pair;
   const auto sequence = pair.current.source.sequence;
-  if (!delivery.HasGuides(stream->temporal_epoch, sequence)) return false;
+  const bool guides_current = delivery.HasGuides(stream->temporal_epoch, sequence);
+  const bool observed_media = stream->temporal_media_source.associated && !stream->temporal_media_source.metadata.public_pts;
+  if (!guides_current && !observed_media) return false;
   frame->source_epoch = stream->temporal_epoch;
   frame->source_sequence = sequence;
   frame->color_version = ++stream->temporal_color_version;
   frame->nr_edited = stream->temporal_delivery.edited;
   frame->media = {.identified = stream->temporal_media_source.associated,
+                  .observed_timing = observed_media,
                   .base_due_qpc = stream->temporal_media_due.base_due_qpc,
                   .clock = stream->temporal_media_due.clock};
   frame->discontinuity = !pair.continuous;
@@ -304,14 +307,14 @@ inline bool FillTemporalWindowFrame(
     frame->frame_time_ms = static_cast<float>((*current - *previous) * 1000.L);
   }
   const auto& guides = delivery.guides;
-  if (guides.motion_ready && guides.depth_ready) {
+  if (guides_current && guides.motion_ready && guides.depth_ready) {
     frame->motion = guides.motion;
     frame->depth = guides.depth;
     frame->motion_scale_x = static_cast<float>(guides.width);
     frame->motion_scale_y = static_cast<float>(guides.height);
     frame->enabled = frame->frame_time_ms > 0.f;
   }
-  return frame->enabled;
+  return frame->enabled || observed_media;
 }
 
 inline bool PrepareIndependentWindow(
@@ -382,7 +385,7 @@ inline bool SubmitOptiTemporalFrame(const fg::xefg::SourceTemporalAccess& access
         retained = (current.temporal_delivery.HasGuides(current.temporal_epoch, source.source.sequence)
                         ? current.temporal_delivery
                         : current.standalone_guides);
-        if (FillTemporalWindowFrame(&current, retained, &frame)) {
+        if (FillTemporalWindowFrame(&current, retained, &frame) && frame.enabled) {
           frame.color_space = (source.encoding == temporal_guides::Encoding::PQ      ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
                                : source.encoding == temporal_guides::Encoding::SCRGB ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
                                                                                      : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);

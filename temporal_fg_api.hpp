@@ -8,7 +8,7 @@
 
 namespace renodx::addons::dlss5::temporal_backend {
 
-inline constexpr uint32_t WINDOW_ABI_VERSION = 3;
+inline constexpr uint32_t WINDOW_ABI_VERSION = 4;
 inline constexpr wchar_t INDEPENDENT_FFX_DX12_DLL[] = L"nexus-ffx-dx12.dll";
 enum class WindowResult : uint32_t { READY,
                                      WARMING,
@@ -43,9 +43,10 @@ struct CreateWindowDx12 {
 
 struct WindowMediaTimingDx12 {
   bool identified = false;
+  bool observed_timing = false;
   // Absolute QueryPerformanceCounter ticks in this process's clock domain.
-  // A zero target is unknown; a zero clock is an observed relative anchor,
-  // not an audio clock. Actual source PTS remains in source_time_ns.
+  // A zero target is unknown; a zero clock does not rule out public PTS
+  // mapped to a relative anchor. Actual source PTS remains in source_time_ns.
   int64_t base_due_qpc = 0;
   uintptr_t clock = 0;
   // Only when trusted for this midpoint. Known null is deliberately empty;
