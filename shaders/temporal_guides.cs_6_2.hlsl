@@ -50,15 +50,32 @@ float3 PhotoColor(float3 value) {
   return saturate(value);
 }
 
-float DetailMatch(float2 uv, float2 spacing, float3 current_patch[5]) {
+float3 ReadDetailPatch(Texture2D<float4> source, float2 uv, float2 spacing, float4 centers, out float3 patch[4]) {
   const float2 x = float2(spacing.x, 0.0);
   const float2 y = float2(0.0, spacing.y);
-  const float3 error = 2.0 * abs(current_patch[0] - PreviousSource.SampleLevel(LinearClamp, uv, 0).rgb)
-      + abs(current_patch[1] - PreviousSource.SampleLevel(LinearClamp, uv - x, 0).rgb)
-      + abs(current_patch[2] - PreviousSource.SampleLevel(LinearClamp, uv + x, 0).rgb)
-      + abs(current_patch[3] - PreviousSource.SampleLevel(LinearClamp, uv - y, 0).rgb)
-      + abs(current_patch[4] - PreviousSource.SampleLevel(LinearClamp, uv + y, 0).rgb);
-  return dot(error, 1.0 / 18.0);
+  const float3 center = source.SampleLevel(LinearClamp, clamp(uv, centers.xy, centers.zw), 0).rgb;
+  patch[0] = source.SampleLevel(LinearClamp, clamp(uv - x, centers.xy, centers.zw), 0).rgb - center;
+  patch[1] = source.SampleLevel(LinearClamp, clamp(uv + x, centers.xy, centers.zw), 0).rgb - center;
+  patch[2] = source.SampleLevel(LinearClamp, clamp(uv - y, centers.xy, centers.zw), 0).rgb - center;
+  patch[3] = source.SampleLevel(LinearClamp, clamp(uv + y, centers.xy, centers.zw), 0).rgb - center;
+  return center;
+}
+
+float DetailContrast(float3 patch[4]) {
+  return dot(abs(patch[0]) + abs(patch[1]) + abs(patch[2]) + abs(patch[3]), 1.0 / 12.0);
+}
+
+float DetailMatch(float2 uv, float2 spacing, float4 centers, float3 current_patch[4], float current_contrast, out float3 previous_center) {
+  float3 previous_patch[4];
+  previous_center = ReadDetailPatch(PreviousSource, uv, spacing, centers, previous_patch);
+  // Center-relative taps remove an exposure offset. A single bounded contrast
+  // scale covers local gain changes without treating different RGB edges alike.
+  const float gain = clamp(current_contrast / max(DetailContrast(previous_patch), 1e-4), 0.5, 2.0);
+  const float3 error = abs(current_patch[0] - previous_patch[0] * gain)
+      + abs(current_patch[1] - previous_patch[1] * gain)
+      + abs(current_patch[2] - previous_patch[2] * gain)
+      + abs(current_patch[3] - previous_patch[3] * gain);
+  return dot(error, 1.0 / 12.0);
 }
 
 float SampleAnchor(float2 uv) {
@@ -264,45 +281,64 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       if (error < best_error) { best_error = error; vector = candidate; }
     }
   }
-  // Integer OF tiles can miss thin or slow motion. A wider source-pixel
-  // patch follows the edge on both sides without moving an unobserved
-  // region just because a neighboring coarse tile was nonzero.
-  if (flow_ready && all(vector == 0.0)) {
+  // Integer OF tiles can miss thin or slow motion or report the apparent
+  // displacement of a ramp after exposure changes. Examine small candidates
+  // at source resolution without overriding larger coarse motion.
+  if (flow_ready) {
     uint source_width, source_height;
     CurrentSource.GetDimensions(source_width, source_height);
     const float2 source_texel = 1.0 / float2(source_width, source_height);
     const int2 radius = int2(clamp(ceil(2.0 * texel * source_visible.xy / source_texel), 1.0, 8.0));
-    const float2 spacing = max(1.0, 0.75 * radius) * source_texel;
-    const float2 x = float2(spacing.x, 0.0);
-    const float2 y = float2(0.0, spacing.y);
-    const float3 current_patch[5] = {CurrentSource.SampleLevel(LinearClamp, uv, 0).rgb,
-        CurrentSource.SampleLevel(LinearClamp, uv - x, 0).rgb,
-        CurrentSource.SampleLevel(LinearClamp, uv + x, 0).rgb,
-        CurrentSource.SampleLevel(LinearClamp, uv - y, 0).rgb,
-        CurrentSource.SampleLevel(LinearClamp, uv + y, 0).rgb};
-    const float original_error = DetailMatch(uv, spacing, current_patch);
-    if (original_error > 0.0015) {
-      float refined_error = original_error;
-      float2 delta = 0.0;
-      [unroll] for (uint axis = 0; axis < 2; ++axis) {
-        const float2 direction = (axis == 0 ? float2(source_texel.x, 0) : float2(0, source_texel.y));
-        const float2 center = delta;
-        [loop] for (int step = -radius[axis]; step <= radius[axis]; ++step) {
-          if (step == 0) continue;
-          const float2 candidate = center + direction * step;
-          const float2 local = local_uv + candidate / source_visible.xy;
-          if (any(local < 0.0) || any(local > 1.0)) continue;
-          const float error = DetailMatch(uv + candidate, spacing, current_patch)
-              + 0.0006 * length(candidate / source_texel);
-          if (error < refined_error) {
-            refined_error = error;
-            delta = candidate;
+    const float2 coarse_offset = vector * source_visible.xy;
+    if (all(abs(coarse_offset) <= radius * source_texel)) {
+      const float2 spacing = max(1.0, 0.75 * radius) * source_texel;
+      // Linear taps must stay between the first and last valid texel centers,
+      // not at the viewport edges where filtering would mix cropped-out pixels.
+      const float4 centers = float4(source_visible.zw + 0.5 * source_texel,
+          source_visible.zw + source_visible.xy - 0.5 * source_texel);
+      float3 current_patch[4], previous_center;
+      const float3 current_center = ReadDetailPatch(CurrentSource, uv, spacing, centers, current_patch);
+      const float current_contrast = DetailContrast(current_patch);
+      const float original_error = DetailMatch(uv, spacing, centers, current_patch, current_contrast, previous_center);
+      if (all(vector == 0.0)) {
+        if (original_error > 0.0015) {
+          float refined_error = original_error;
+          float2 delta = 0.0;
+          [unroll] for (uint axis = 0; axis < 2; ++axis) {
+            const float2 direction = (axis == 0 ? float2(source_texel.x, 0) : float2(0, source_texel.y));
+            const float2 center = delta;
+            [loop] for (int step = -radius[axis]; step <= radius[axis]; ++step) {
+              if (step == 0) continue;
+              const float2 candidate = center + direction * step;
+              const float2 match_uv = uv + candidate;
+              if (any(match_uv < centers.xy) || any(match_uv > centers.zw)) continue;
+              float3 match_center;
+              const float error = DetailMatch(match_uv, spacing, centers, current_patch, current_contrast, match_center)
+                  + 0.0006 * length(candidate / source_texel);
+              if (error < refined_error) {
+                refined_error = error;
+                delta = candidate;
+              }
+            }
+          }
+          if (refined_error < original_error * 0.77 && original_error - refined_error > 0.001) {
+            vector = delta / source_visible.xy;
+            best_error = min(best_error, refined_error);
           }
         }
-      }
-      if (refined_error < original_error * 0.77 && original_error - refined_error > 0.001) {
-        vector = delta / source_visible.xy;
-        best_error = min(best_error, refined_error);
+      } else {
+        const float3 brightness_change = current_center - previous_center;
+        const bool consistent_brightness = all(brightness_change >= 0.0) || all(brightness_change <= 0.0);
+        if (original_error <= 0.0015 && current_contrast > 0.0015 && consistent_brightness
+            && dot(abs(brightness_change), 1.0 / 3.0) > 0.0015) {
+          float3 match_center;
+          const float coarse_error = DetailMatch(uv + coarse_offset, spacing, centers, current_patch, current_contrast, match_center);
+          // Retain motion if displacement aligns structure beyond source quantization.
+          if (original_error <= coarse_error + 0.0005) {
+            vector = 0.0;
+            best_error = min(best_error, original_error);
+          }
+        }
       }
     }
   }
