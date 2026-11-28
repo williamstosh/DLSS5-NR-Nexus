@@ -110,10 +110,8 @@ inline uint32_t ColorBytes(DXGI_FORMAT format) noexcept {
     case DXGI_FORMAT_R16G16B16A16_FLOAT:
       return 8;
     case DXGI_FORMAT_R10G10B10A2_UNORM:
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
     case DXGI_FORMAT_R8G8B8A8_UNORM:
     case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
     case DXGI_FORMAT_B8G8R8A8_UNORM:
     case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
     case DXGI_FORMAT_B8G8R8X8_UNORM:
@@ -142,8 +140,7 @@ inline float ColorLuma(const uint8_t* pixel, DXGI_FORMAT format) {
     std::memcpy(&encoded, pixel, sizeof(encoded));
     for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = static_cast<float>((encoded >> (i * 10)) & 1023u) / 1023.f;
   } else {
-    const bool rgba = format == DXGI_FORMAT_R8G8B8A8_TYPELESS || format == DXGI_FORMAT_R8G8B8A8_UNORM
-                      || format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    const bool rgba = format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     rgb = {pixel[rgba ? 0 : 2] / 255.f, pixel[1] / 255.f, pixel[rgba ? 2 : 0] / 255.f};
   }
   const float luma = (std::max)(0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2], 0.f);
@@ -398,6 +395,8 @@ inline void Consume(ID3D11DeviceContext* context, uintptr_t device) {
 inline bool QueueColor(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Resource* resource,
                        UINT subresource, DXGI_FORMAT format, const Target& view,
                        UINT luma_width, UINT luma_height, ColorReadback* read) {
+  // A typed view defines the pixel encoding. The staging copy stays in its
+  // DXGI format group even when the source storage itself was typeless.
   if (read->format != format) {
     read->texture.Reset();
     read->format = format;
@@ -596,7 +595,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
   target_texture->GetDesc(&target_desc);
   const UINT mip = target_shape.Texture2D.MipSlice;
   if (mip >= target_desc.MipLevels || target_desc.SampleDesc.Count != 1
-      || internal::ColorBytes(target_desc.Format) == 0) return;
+      || internal::ColorBytes(target_shape.Format) == 0) return;
   ComPtr<ID3D11PixelShader> shader;
   context->PSGetShader(&shader, nullptr, nullptr);
   if (shader == nullptr) return;
@@ -629,7 +628,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
     // A partial draw can replace an already known video body while remaining
     // ineligible to establish one itself.
     std::unique_lock lock(internal::state.mutex);
-    internal::ObserveReplacement(context, device.Get(), target_resource.Get(), target_desc.Format, affected, true);
+    internal::ObserveReplacement(context, device.Get(), target_resource.Get(), target_shape.Format, affected, true);
     return;
   }
   auto marks = bink::Snapshot();
@@ -671,8 +670,8 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
     const UINT rows = (std::max)(storage.Height >> level, 1u);
     const Resource key{.handle = reinterpret_cast<uintptr_t>(resource.Get()), .subresource = level};
     if (!video_plane) {
-      if (key != target.resource && internal::ColorBytes(storage.Format) != 0) {
-        rgb[rgb_count++] = {.plane = {.source = key, .width = columns, .height = rows}, .format = storage.Format};
+      if (key != target.resource) {
+        rgb[rgb_count++] = {.plane = {.source = key, .width = columns, .height = rows}, .format = projection.Format};
       }
       continue;
     }
@@ -796,7 +795,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
               if (SUCCEEDED(device->CreateQuery(&query, &completion))
                   && internal::QueueColor(device.Get(), context, reinterpret_cast<ID3D11Resource*>(extent.source.handle),
                                           extent.source.subresource, input->format, origin, luma.width, luma.height, &up)
-                  && internal::QueueColor(device.Get(), context, target_resource.Get(), mip, target_desc.Format,
+                  && internal::QueueColor(device.Get(), context, target_resource.Get(), mip, target_shape.Format,
                                           destination, luma.width, luma.height, &down)) {
                 context->End(completion.Get());
                 for (auto& read : state.pending) {
@@ -826,7 +825,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
         }
       }
     }
-    internal::ObserveReplacement(context, device.Get(), target_resource.Get(), target_desc.Format, target);
+    internal::ObserveReplacement(context, device.Get(), target_resource.Get(), target_shape.Format, target);
     return;
   }
   internal::Consume(context, device_key);
@@ -872,7 +871,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
   }
   ComPtr<ID3D11Query> completion;
   if (FAILED(device->CreateQuery(&query, &completion))
-      || !internal::QueueColor(device.Get(), context, target_resource.Get(), mip, target_desc.Format, target,
+      || !internal::QueueColor(device.Get(), context, target_resource.Get(), mip, target_shape.Format, target,
                                selected[0].width, selected[0].height, &available->color)) return;
   internal::staging_copies = true;
   for (size_t i = 0; i < selected.size(); ++i) {
