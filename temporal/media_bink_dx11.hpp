@@ -420,6 +420,68 @@ inline bool QueueColor(ID3D11Device* device, ID3D11DeviceContext* context, ID3D1
   return true;
 }
 
+inline void ObserveReplacement(ID3D11DeviceContext* context, ID3D11Device* device, ID3D11Resource* resource,
+                               DXGI_FORMAT format, const Target& target, bool clipped = false) {
+  constexpr D3D11_QUERY_DESC query{.Query = D3D11_QUERY_EVENT};
+  const auto device_key = reinterpret_cast<uintptr_t>(device);
+  bool refreshed = false;
+  for (auto& read : state.pending) {
+    if (read.completion == nullptr || read.device != device_key || (read.marks.empty() && !read.forwarded)) continue;
+    for (size_t i = 0; i < read.targets.size(); ++i) {
+      const auto& drawn = read.targets[i];
+      if (drawn.resource != target.resource || !Overlaps(drawn.visible, target.visible)) continue;
+      const auto& y = (read.forwarded ? read.forwarded->body.planes[0] : read.marks.front().planes[0]);
+      ComPtr<ID3D11Query> completion;
+      // A later draw may replace the target before the first probe can
+      // publish. Keep its plane proof, validate this output after that draw.
+      ColorReadback color;
+      if (FAILED(device->CreateQuery(&query, &completion))
+          || !QueueColor(device, context, resource, target.resource.subresource, format,
+                                   drawn, y.width, y.height, &color)) {
+        DropTarget(&read, i);
+        continue;
+      }
+      context->End(completion.Get());
+      if (read.forward_from[i].texture && !read.forward_result[i].texture) {
+        read.forward_result[i] = std::move(read.latest_color[i]);
+      }
+      read.latest_color[i] = std::move(color);
+      read.completion = std::move(completion);
+      refreshed = true;
+    }
+  }
+  if (refreshed) return;
+  const auto matches = [&](const PublishedView& view) {
+    return view.device == device_key && view.target.resource == target.resource
+           && Overlaps(view.target.visible, target.visible);
+  };
+  if (clipped && !std::ranges::any_of(state.outputs, matches)) return;
+  Consume(context, device_key);
+  const auto known = std::ranges::find_if(state.outputs, matches);
+  if (known == state.outputs.end()) return;
+  auto free = std::ranges::find_if(state.pending, [&](const Pending& read) {
+    return read.replacement && read.replacement->target.resource == target.resource;
+  });
+  if (free == state.pending.end()) {
+    free = std::ranges::find_if(state.pending, [](const Pending& read) {
+      return read.completion == nullptr;
+    });
+  }
+  if (free == state.pending.end()) return;
+  if (free->device != device_key) {
+    *free = {.device = device_key};
+  }
+  ComPtr<ID3D11Query> completion;
+  if (FAILED(device->CreateQuery(&query, &completion))
+      || !QueueColor(device, context, resource, target.resource.subresource, format,
+                               known->target, known->body.planes[0].width,
+                               known->body.planes[0].height, &free->color)) return;
+  context->End(completion.Get());
+  free->completion = std::move(completion);
+  free->replacement = *known;
+  state.observed.store(true, std::memory_order_release);
+}
+
 }  // namespace internal
 
 inline void ForgetWrite(Resource resource, bool whole_image = false, bool whole_picture = false) {
@@ -504,6 +566,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
   ComPtr<ID3D11RenderTargetView> target_view;
   context->OMGetRenderTargets(1, &target_view, nullptr);
   if (target_view == nullptr) return;
+  std::optional<D3D11_RECT> clipped;
   ComPtr<ID3D11RasterizerState> raster;
   context->RSGetState(&raster);
   if (raster != nullptr) {
@@ -513,9 +576,13 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
       D3D11_RECT rectangle;
       UINT rectangles = 1;
       context->RSGetScissorRects(&rectangles, &rectangle);
-      if (rectangles != 1 || rectangle.left > viewport.TopLeftX || rectangle.top > viewport.TopLeftY
+      if (rectangles != 1) return;
+      if (rectangle.left > viewport.TopLeftX || rectangle.top > viewport.TopLeftY
           || rectangle.right < viewport.TopLeftX + viewport.Width
-          || rectangle.bottom < viewport.TopLeftY + viewport.Height) return;
+          || rectangle.bottom < viewport.TopLeftY + viewport.Height) {
+        if (!internal::state.observed.load(std::memory_order_acquire)) return;
+        clipped = rectangle;
+      }
     }
   }
   D3D11_RENDER_TARGET_VIEW_DESC target_shape{};
@@ -545,6 +612,26 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
                   .y = static_cast<uint32_t>(std::lround(viewport.TopLeftY)),
                   .width = static_cast<uint32_t>(std::lround(viewport.Width)),
                   .height = static_cast<uint32_t>(std::lround(viewport.Height))}};
+  if (clipped) {
+    const auto& rect = target.visible;
+    const auto left = (std::max)(clipped->left, static_cast<LONG>(rect.x));
+    const auto top = (std::max)(clipped->top, static_cast<LONG>(rect.y));
+    const auto right = (std::min)(clipped->right, static_cast<LONG>(rect.x + rect.width));
+    const auto bottom = (std::min)(clipped->bottom, static_cast<LONG>(rect.y + rect.height));
+    if (right <= left || bottom <= top) return;
+    const internal::Target affected{
+        .resource = target.resource,
+        .visible = {.x = static_cast<uint32_t>(left), .y = static_cast<uint32_t>(top),
+                    .width = static_cast<uint32_t>(right - left), .height = static_cast<uint32_t>(bottom - top)}};
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    if (device == nullptr) return;
+    // A partial draw can replace an already known video body while remaining
+    // ineligible to establish one itself.
+    std::unique_lock lock(internal::state.mutex);
+    internal::ObserveReplacement(context, device.Get(), target_resource.Get(), target_desc.Format, affected, true);
+    return;
+  }
   auto marks = bink::Snapshot();
   std::erase_if(marks, [&](const bink::BodyMark& body) {
     return std::abs(static_cast<double>(body.visible_width) / body.visible_height - viewport.Width / viewport.Height) > 0.02;
@@ -739,59 +826,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
         }
       }
     }
-    bool refreshed = false;
-    for (auto& read : state.pending) {
-      if (read.completion == nullptr || read.device != device_key || (read.marks.empty() && !read.forwarded)) continue;
-      for (size_t i = 0; i < read.targets.size(); ++i) {
-        const auto& drawn = read.targets[i];
-        if (drawn.resource != target.resource || !internal::Overlaps(drawn.visible, target.visible)) continue;
-        const auto& y = (read.forwarded ? read.forwarded->body.planes[0] : read.marks.front().planes[0]);
-        ComPtr<ID3D11Query> completion;
-        // A later draw may replace the target before the first probe can
-        // publish. Keep its plane proof, validate this output after that draw.
-        internal::ColorReadback color;
-        if (FAILED(device->CreateQuery(&query, &completion))
-            || !internal::QueueColor(device.Get(), context, target_resource.Get(), mip, target_desc.Format,
-                                     drawn, y.width, y.height, &color)) {
-          internal::DropTarget(&read, i);
-          continue;
-        }
-        context->End(completion.Get());
-        if (read.forward_from[i].texture && !read.forward_result[i].texture) {
-          read.forward_result[i] = std::move(read.latest_color[i]);
-        }
-        read.latest_color[i] = std::move(color);
-        read.completion = std::move(completion);
-        refreshed = true;
-      }
-    }
-    if (refreshed) return;
-    internal::Consume(context, device_key);
-    const auto known = std::ranges::find_if(state.outputs, [&](const internal::PublishedView& view) {
-      return view.target.resource == target.resource && internal::Overlaps(view.target.visible, target.visible);
-    });
-    if (known == state.outputs.end()) return;
-    auto free = std::ranges::find_if(state.pending, [&](const internal::Pending& read) {
-      return read.replacement && read.replacement->target.resource == target.resource;
-    });
-    if (free == state.pending.end()) {
-      free = std::ranges::find_if(state.pending, [](const internal::Pending& read) {
-        return read.completion == nullptr;
-      });
-    }
-    if (free == state.pending.end()) return;
-    if (free->device != device_key) {
-      *free = {.device = device_key};
-    }
-    ComPtr<ID3D11Query> completion;
-    if (FAILED(device->CreateQuery(&query, &completion))
-        || !internal::QueueColor(device.Get(), context, target_resource.Get(), mip, target_desc.Format,
-                                 known->target, known->body.planes[0].width,
-                                 known->body.planes[0].height, &free->color)) return;
-    context->End(completion.Get());
-    free->completion = std::move(completion);
-    free->replacement = *known;
-    state.observed.store(true, std::memory_order_release);
+    internal::ObserveReplacement(context, device.Get(), target_resource.Get(), target_desc.Format, target);
     return;
   }
   internal::Consume(context, device_key);
