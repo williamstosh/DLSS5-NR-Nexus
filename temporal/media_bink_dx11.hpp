@@ -5,11 +5,13 @@
 #pragma once
 
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -18,6 +20,7 @@
 #include <optional>
 #include <ranges>
 #include <shared_mutex>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -104,6 +107,87 @@ struct State {
 
 static State state;
 static thread_local bool staging_copies = false;
+
+// ReShade's D3D11 Present callbacks already hold this recursive section.
+// Enter it before the Bink state lock whenever staging calls need both.
+class ImmediateContextLock {
+ public:
+  explicit ImmediateContextLock(ID3D11DeviceContext* context) noexcept {
+    context->QueryInterface(IID_PPV_ARGS(&section_));
+    if (section_ != nullptr) {
+      section_->Enter();
+    }
+  }
+
+  ~ImmediateContextLock() noexcept {
+    if (section_ != nullptr) {
+      section_->Leave();
+    }
+  }
+
+  ImmediateContextLock(const ImmediateContextLock&) = delete;
+  ImmediateContextLock& operator=(const ImmediateContextLock&) = delete;
+
+ private:
+  ComPtr<ID3D11Multithread> section_;
+};
+
+// A last Release can enter the protected device. Forget/retire callbacks and
+// foreign-device eviction must drop these references after our locks unwind.
+class RetiredResources {
+ public:
+  RetiredResources() = default;
+  ~RetiredResources() {
+    for (size_t i = 0; i < count_; ++i) {
+      objects_[i]->Release();
+    }
+  }
+  RetiredResources(const RetiredResources&) = delete;
+  RetiredResources& operator=(const RetiredResources&) = delete;
+
+  void Adopt(IUnknown* object) noexcept {
+    if (object == nullptr) return;
+    assert(count_ < objects_.size());
+    objects_[count_++] = object;
+  }
+
+  void ResetSlot(Pending* slot, uintptr_t device = 0) noexcept {
+    Adopt(slot->shader.Detach());
+    Adopt(slot->color.texture.Detach());
+    for (auto& texture : slot->staging) {
+      Adopt(texture.Detach());
+    }
+    Adopt(slot->completion.Detach());
+    for (size_t i = 0; i < slot->targets.size(); ++i) {
+      Adopt(slot->latest_color[i].texture.Detach());
+      Adopt(slot->forward_from[i].texture.Detach());
+      Adopt(slot->forward_result[i].texture.Detach());
+    }
+    *slot = {.device = device};
+  }
+
+ private:
+  // All four slots with their cached material shaders are the largest batch.
+  static constexpr size_t SLOT_COUNT = std::tuple_size_v<decltype(State::pending)>;
+  static constexpr size_t TARGET_COUNT = std::tuple_size_v<decltype(Pending::targets)>;
+  std::array<IUnknown*, SLOT_COUNT * (4 + bink::PLANE_COUNT + 3 * TARGET_COUNT)> objects_;
+  size_t count_ = 0;
+};
+
+template <typename Predicate>
+inline void RemoveMaterials(RetiredResources* retired, Predicate matches, uintptr_t locked_device = 0) {
+  auto material = state.materials.begin();
+  while (material != state.materials.end()) {
+    if (!matches(*material)) {
+      ++material;
+      continue;
+    }
+    if (material->device != locked_device) {
+      retired->Adopt(material->shader.Detach());
+    }
+    material = state.materials.erase(material);
+  }
+}
 
 inline uint32_t ColorBytes(DXGI_FORMAT format) noexcept {
   switch (format) {
@@ -237,7 +321,12 @@ inline void Publish(const Material& material, const Target& target) {
   }
 }
 
-inline void DropTarget(Pending* pending, size_t index) {
+inline void DropTarget(Pending* pending, size_t index, RetiredResources* retired = nullptr) {
+  if (retired != nullptr) {
+    retired->Adopt(pending->latest_color[index].texture.Detach());
+    retired->Adopt(pending->forward_from[index].texture.Detach());
+    retired->Adopt(pending->forward_result[index].texture.Detach());
+  }
   pending->targets[index] = {};
   pending->latest_color[index] = {};
   pending->forward_from[index] = {};
@@ -277,14 +366,14 @@ inline void PublishTargets(ID3D11DeviceContext* context, const Pending& pending,
   }
 }
 
-inline void Consume(ID3D11DeviceContext* context, uintptr_t device) {
+inline void Consume(ID3D11DeviceContext* context, uintptr_t device, RetiredResources* retired) {
   const auto owner_key = reinterpret_cast<uintptr_t>(&state);
   std::erase_if(state.sources, [&](const Owner& owner) {
     if (bink::IsCurrent(owner.body)) return false;
     registry.Close(owner_key, owner.body.source_id);
     return true;
   });
-  std::erase_if(state.materials, [](const Material& sample) { return !bink::IsCurrent(sample.body); });
+  RemoveMaterials(retired, [](const Material& sample) { return !bink::IsCurrent(sample.body); }, device);
   std::erase_if(state.outputs, [](const PublishedView& view) {
     const auto binding = registry.Inspect(view.target.resource);
     return !binding || binding->metadata.source != view.source || binding->metadata.confirmed_body_token != view.body.completed_token;
@@ -379,8 +468,13 @@ inline void Consume(ID3D11DeviceContext* context, uintptr_t device) {
         material.presented_ns = previous->presented_ns;
       }
       if (pending.valid_inputs) {
-        std::erase_if(state.materials, [&](const Material& entry) { return entry.planes == material.planes; });
-        if (state.materials.size() >= state.pending.size()) state.materials.erase(state.materials.begin());
+        RemoveMaterials(retired, [&](const Material& entry) { return entry.planes == material.planes; }, device);
+        if (state.materials.size() >= state.pending.size()) {
+          if (state.materials.front().device != device) {
+            retired->Adopt(state.materials.front().shader.Detach());
+          }
+          state.materials.erase(state.materials.begin());
+        }
         state.materials.push_back(material);
       }
       PublishTargets(context, pending, material);
@@ -420,7 +514,7 @@ inline bool QueueColor(ID3D11Device* device, ID3D11DeviceContext* context, ID3D1
 }
 
 inline void ObserveReplacement(ID3D11DeviceContext* context, ID3D11Device* device, ID3D11Resource* resource,
-                               DXGI_FORMAT format, const Target& target, bool clipped = false) {
+                               DXGI_FORMAT format, const Target& target, RetiredResources* retired, bool clipped = false) {
   constexpr D3D11_QUERY_DESC query{.Query = D3D11_QUERY_EVENT};
   const auto device_key = reinterpret_cast<uintptr_t>(device);
   bool refreshed = false;
@@ -455,7 +549,7 @@ inline void ObserveReplacement(ID3D11DeviceContext* context, ID3D11Device* devic
            && Overlaps(view.target.visible, target.visible);
   };
   if (clipped && !std::ranges::any_of(state.outputs, matches)) return;
-  Consume(context, device_key);
+  Consume(context, device_key, retired);
   const auto known = std::ranges::find_if(state.outputs, matches);
   if (known == state.outputs.end()) return;
   auto free = std::ranges::find_if(state.pending, [&](const Pending& read) {
@@ -468,7 +562,7 @@ inline void ObserveReplacement(ID3D11DeviceContext* context, ID3D11Device* devic
   }
   if (free == state.pending.end()) return;
   if (free->device != device_key) {
-    *free = {.device = device_key};
+    retired->ResetSlot(&*free, device_key);
   }
   ComPtr<ID3D11Query> completion;
   if (FAILED(device->CreateQuery(&query, &completion))
@@ -486,11 +580,12 @@ inline void ObserveReplacement(ID3D11DeviceContext* context, ID3D11Device* devic
 inline void ForgetWrite(Resource resource, bool whole_image = false, bool whole_picture = false) {
   auto& state = internal::state;
   if (internal::staging_copies || !state.observed.load(std::memory_order_acquire) || !resource) return;
+  internal::RetiredResources retired;
   std::unique_lock lock(state.mutex);
   const auto matches = [&](Resource old) {
     return old == resource || (whole_image && old.handle == resource.handle);
   };
-  std::erase_if(state.materials, [&](const internal::Material& entry) {
+  internal::RemoveMaterials(&retired, [&](const internal::Material& entry) {
     return std::ranges::any_of(entry.planes, matches);
   });
   if (whole_picture || whole_image) {
@@ -506,7 +601,7 @@ inline void ForgetWrite(Resource resource, bool whole_image = false, bool whole_
     if (read.completion == nullptr) continue;
     for (size_t i = 0; i < read.targets.size(); ++i) {
       if (matches(read.targets[i].resource)) {
-        internal::DropTarget(&read, i);
+        internal::DropTarget(&read, i, &retired);
       }
     }
     if (std::ranges::any_of(read.planes, matches)) {
@@ -627,8 +722,10 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
     if (device == nullptr) return;
     // A partial draw can replace an already known video body while remaining
     // ineligible to establish one itself.
+    internal::RetiredResources retired;
+    const internal::ImmediateContextLock context_lock(context);
     std::unique_lock lock(internal::state.mutex);
-    internal::ObserveReplacement(context, device.Get(), target_resource.Get(), target_shape.Format, affected, true);
+    internal::ObserveReplacement(context, device.Get(), target_resource.Get(), target_shape.Format, affected, &retired, true);
     return;
   }
   auto marks = bink::Snapshot();
@@ -709,6 +806,8 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
   const auto device_key = reinterpret_cast<uintptr_t>(device.Get());
   const internal::PlaneKeys keys{selected[0].source, selected[1].source, selected[2].source};
   auto& state = internal::state;
+  internal::RetiredResources retired;
+  const internal::ImmediateContextLock context_lock(context);
   std::unique_lock lock(state.mutex);
   constexpr D3D11_QUERY_DESC query{.Query = D3D11_QUERY_EVENT};
   if (!complete || marks.empty()) {
@@ -802,7 +901,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
                   if (read.replacement && read.replacement->target.resource == target.resource) read.replacement.reset();
                   for (size_t i = 0; i < read.targets.size(); ++i) {
                     if (read.targets[i].resource == target.resource) {
-                      internal::DropTarget(&read, i);
+                      internal::DropTarget(&read, i, read.device == device_key ? nullptr : &retired);
                     }
                   }
                 }
@@ -811,7 +910,9 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
                   registry.Retire(target.resource);
                 }
                 if (published != nullptr) {
-                  if (write->device != device_key) *write = {.device = device_key};
+                  if (write->device != device_key) {
+                    retired.ResetSlot(write, device_key);
+                  }
                   write->forwarded = *published;
                 }
                 write->targets[index] = destination;
@@ -825,10 +926,10 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
         }
       }
     }
-    internal::ObserveReplacement(context, device.Get(), target_resource.Get(), target_shape.Format, target);
+    internal::ObserveReplacement(context, device.Get(), target_resource.Get(), target_shape.Format, target, &retired);
     return;
   }
-  internal::Consume(context, device_key);
+  internal::Consume(context, device_key, &retired);
   for (auto& read : state.pending) {
     if (read.replacement && read.replacement->target.resource == target.resource) {
       read.replacement.reset();
@@ -836,7 +937,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
     if (!read.valid_inputs || read.planes != keys || read.shader.Get() != shader.Get()) {
       for (size_t i = 0; i < read.targets.size(); ++i) {
         if (read.targets[i].resource == target.resource) {
-          internal::DropTarget(&read, i);
+          internal::DropTarget(&read, i, read.device == device_key ? nullptr : &retired);
         }
       }
     }
@@ -862,7 +963,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
   });
   if (available == state.pending.end()) return;
   if (available->device != device_key) {
-    *available = {.device = device_key};
+    retired.ResetSlot(&*available, device_key);
   }
   const D3D11_TEXTURE2D_DESC readback{
       .Width = bink::TILE_COLUMNS, .Height = bink::TILE_ROWS * bink::TILE_COUNT, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_R8_UNORM, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_STAGING, .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
@@ -902,20 +1003,25 @@ inline void Poll(ID3D11Device* device) {
   ComPtr<ID3D11DeviceContext> context;
   device->GetImmediateContext(&context);
   if (context == nullptr) return;
+  internal::RetiredResources retired;
+  const internal::ImmediateContextLock context_lock(context.Get());
   std::unique_lock lock(state.mutex);
-  internal::Consume(context.Get(), reinterpret_cast<uintptr_t>(device));
+  internal::Consume(context.Get(), reinterpret_cast<uintptr_t>(device), &retired);
 }
 
 inline void Retire(ID3D11Device* device) {
   auto& state = internal::state;
   if (device != nullptr && !state.observed.load(std::memory_order_acquire)) return;
+  internal::RetiredResources retired;
   std::unique_lock lock(state.mutex);
   const auto device_key = reinterpret_cast<uintptr_t>(device);
-  std::erase_if(state.materials, [&](const internal::Material& entry) {
+  internal::RemoveMaterials(&retired, [&](const internal::Material& entry) {
     return device == nullptr || entry.device == device_key;
   });
   for (auto& read : state.pending) {
-    if (device == nullptr || read.device == reinterpret_cast<uintptr_t>(device)) read = {};
+    if (device == nullptr || read.device == device_key) {
+      retired.ResetSlot(&read);
+    }
   }
   std::erase_if(state.outputs, [&](const internal::PublishedView& view) {
     return device == nullptr || view.device == device_key;
