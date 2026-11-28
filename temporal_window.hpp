@@ -391,22 +391,27 @@ inline HRESULT CreateIndependentDxgi(
       || request->device_or_queue == nullptr || !temporal_callbacks_active.load(std::memory_order_acquire)
       || !hooks_enabled.load(std::memory_order_relaxed) || independent_fg_enabled.load(std::memory_order_relaxed) == 0) return S_FALSE;
   try {
-    // Test the caller of this actual creation, rather than the presence of
-    // idle providers in the process. The SDK calls nested inside our own
-    // creation are already passed through by the factory's reentry scope.
-    HMODULE caller = nullptr;
-    if (request->call_origin != nullptr
-        && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                              static_cast<LPCWSTR>(request->call_origin), &caller)) {
+    // An upstream FG provider can reach the native factory through ReShade's
+    // trampoline. Its own creation must not acquire a second presenting owner.
+    // A provider DLL merely loaded in the process does not claim this call.
+    const auto provider_is_creating = [](const void* address) {
+      HMODULE caller = nullptr;
+      if (address == nullptr
+          || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                 static_cast<LPCWSTR>(address), &caller)) return false;
       std::array<wchar_t, MAX_PATH> file{};
-      if (GetModuleFileNameW(caller, file.data(), static_cast<DWORD>(file.size())) != 0) {
-        const auto name = std::filesystem::path(file.data()).filename();
-        if (_wcsicmp(name.c_str(), L"libxess_fg.dll") == 0
-            || _wcsicmp(name.c_str(), L"nvngx_dlssg.dll") == 0
-            || _wcsicmp(name.c_str(), L"sl.dlss_g.dll") == 0
-            || _wcsicmp(name.c_str(), L"amd_fidelityfx_dx12.dll") == 0) return S_FALSE;
-      }
-    }
+      const auto length = GetModuleFileNameW(caller, file.data(), static_cast<DWORD>(file.size()));
+      if (length == 0 || length == file.size()) return false;
+      const auto name = std::filesystem::path(file.data()).filename();
+      return _wcsicmp(name.c_str(), L"libxess_fg.dll") == 0
+             || _wcsicmp(name.c_str(), L"nvngx_dlssg.dll") == 0
+             || _wcsicmp(name.c_str(), L"sl.dlss_g.dll") == 0
+             || _wcsicmp(name.c_str(), L"amd_fidelityfx_dx12.dll") == 0;
+    };
+    if (provider_is_creating(request->call_origin)) return S_FALSE;
+    std::array<void*, 12> stack{};
+    const auto depth = CaptureStackBackTrace(1, static_cast<DWORD>(stack.size()), stack.data(), nullptr);
+    if (std::any_of(stack.begin(), stack.begin() + depth, provider_is_creating)) return S_FALSE;
     std::shared_ptr<client::Module> module;
     {
       std::shared_lock lock(client::modules.mutex);
