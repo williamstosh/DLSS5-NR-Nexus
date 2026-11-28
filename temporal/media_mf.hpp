@@ -33,6 +33,7 @@
 #include <ranges>
 #include <shared_mutex>
 #include <span>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -86,6 +87,8 @@ enum MethodKind : size_t {
   ENGINE_SEEK_EX,
   MEDIA_DRAW,
   MEDIA_DRAW_INDEXED,
+  MEDIA_DRAW_INSTANCED,
+  MEDIA_DRAW_INDEXED_INSTANCED,
   MEDIA_MAP,
   MEDIA_UPDATE,
   METHOD_COUNT,
@@ -471,6 +474,9 @@ template <size_t Kind, size_t Index, typename... Args>
 static void STDMETHODCALLTYPE MediaDraw(ID3D11DeviceContext* context, UINT count, Args... args) {
   using Function = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, Args...);
   reinterpret_cast<Function>(state.methods[Kind][Index].real)(context, count, args...);
+  if constexpr (Kind == MEDIA_DRAW_INSTANCED || Kind == MEDIA_DRAW_INDEXED_INSTANCED) {
+    if (std::get<0>(std::tie(args...)) != 1u) return;
+  }
   try {
     bink_d3d11::ObserveDraw(context, count);
   } catch (...) {
@@ -761,18 +767,24 @@ inline bool ObserveDevice(ID3D11Device* device) {
   bool success = internal::ObserveCopyContext(context.Get());
   if (bink::Install()) {
     static const auto media_callbacks = []<size_t... Index>(std::index_sequence<Index...>) {
-      return std::array<std::array<void*, sizeof...(Index)>, 4>{
+      return std::array<std::array<void*, sizeof...(Index)>, 6>{
           std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&internal::MediaDraw<internal::MEDIA_DRAW, Index, UINT>)...},
           std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&internal::MediaDraw<internal::MEDIA_DRAW_INDEXED, Index, UINT, INT>)...},
           std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&internal::MediaMap<Index>)...},
-          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&internal::MediaUpdate<Index>)...}};
+          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&internal::MediaUpdate<Index>)...},
+          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&internal::MediaDraw<internal::MEDIA_DRAW_INSTANCED, Index, UINT, UINT, UINT>)...},
+          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&internal::MediaDraw<internal::MEDIA_DRAW_INDEXED_INSTANCED, Index, UINT, UINT, INT, UINT>)...}};
     }(std::make_index_sequence<internal::METHOD_SLOTS>{});
     const auto context_methods = *reinterpret_cast<void***>(context.Get());
     constexpr size_t DRAW_SLOT = 13, DRAW_INDEXED_SLOT = 12, MAP_SLOT = 14, UPDATE_SLOT = 48;
+    constexpr size_t DRAW_INSTANCED_SLOT = 21, DRAW_INDEXED_INSTANCED_SLOT = 20;
     success &= internal::AttachMethod(internal::MEDIA_MAP, context_methods[MAP_SLOT], media_callbacks[2]);
     success &= internal::AttachMethod(internal::MEDIA_UPDATE, context_methods[UPDATE_SLOT], media_callbacks[3]);
     success &= internal::AttachMethod(internal::MEDIA_DRAW, context_methods[DRAW_SLOT], media_callbacks[0]);
     success &= internal::AttachMethod(internal::MEDIA_DRAW_INDEXED, context_methods[DRAW_INDEXED_SLOT], media_callbacks[1]);
+    // ReShade's draw and draw_indexed commands forward through the instanced entries.
+    success &= internal::AttachMethod(internal::MEDIA_DRAW_INSTANCED, context_methods[DRAW_INSTANCED_SLOT], media_callbacks[4]);
+    success &= internal::AttachMethod(internal::MEDIA_DRAW_INDEXED_INSTANCED, context_methods[DRAW_INDEXED_INSTANCED_SLOT], media_callbacks[5]);
   }
   static const auto clear_callbacks = []<size_t... Index>(std::index_sequence<Index...>) {
     return std::array<std::array<void*, sizeof...(Index)>, 2>{
