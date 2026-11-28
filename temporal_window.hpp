@@ -114,7 +114,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
   if (api == reshade::api::device_api::d3d11) {
     auto* native = reinterpret_cast<ID3D11Device*>(queue->get_device()->get_native());
     renodx::utils::directx::NativeFromReShadeProxy(&native);
-    temporal_media::mf::PollBody(native);
+    temporal_media::mf::PollBody(native, {.handle = color.handle});
   }
   bool capture_pre_effects = false;
   {

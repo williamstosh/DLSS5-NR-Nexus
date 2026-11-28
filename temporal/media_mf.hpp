@@ -959,8 +959,8 @@ inline bool ObserveDevice(ID3D11Device* device) {
 
 // The caller supplies the real native device. Queued body copies never block
 // the game: an unfinished staging resource stays queued until a later poll.
-inline uint32_t PollBody(ID3D11Device* device) {
-  bink_d3d11::Poll(device);
+inline uint32_t PollBody(ID3D11Device* device, Resource priority_target = {}) {
+  bink_d3d11::Poll(device, priority_target);
   auto& state = internal::state;
   if (device == nullptr || !state.installed) return 0;
   const bool pending = state.bodies_pending.load(std::memory_order_acquire) != 0;

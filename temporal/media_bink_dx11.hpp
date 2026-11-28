@@ -82,6 +82,7 @@ struct Pending {
   std::array<ComPtr<ID3D11Texture2D>, bink::PLANE_COUNT> staging;
   ComPtr<ID3D11Query> completion;
   std::array<Target, 4> targets;
+  std::array<ComPtr<ID3D11Query>, 4> target_completion;
   std::array<ColorReadback, 4> latest_color;
   std::array<ColorReadback, 4> forward_from;
   std::array<ColorReadback, 4> forward_result;
@@ -159,6 +160,7 @@ class RetiredResources {
     }
     Adopt(slot->completion.Detach());
     for (size_t i = 0; i < slot->targets.size(); ++i) {
+      Adopt(slot->target_completion[i].Detach());
       Adopt(slot->latest_color[i].texture.Detach());
       Adopt(slot->forward_from[i].texture.Detach());
       Adopt(slot->forward_result[i].texture.Detach());
@@ -170,7 +172,7 @@ class RetiredResources {
   // A media transaction can invalidate both the previous and newly queued probes.
   static constexpr size_t SLOT_COUNT = std::tuple_size_v<decltype(State::pending)>;
   static constexpr size_t TARGET_COUNT = std::tuple_size_v<decltype(Pending::targets)>;
-  std::array<IUnknown*, 2 * SLOT_COUNT * (4 + bink::PLANE_COUNT + 3 * TARGET_COUNT)> objects_;
+  std::array<IUnknown*, 2 * SLOT_COUNT * (4 + bink::PLANE_COUNT + 4 * TARGET_COUNT)> objects_;
   size_t count_ = 0;
 };
 
@@ -323,11 +325,13 @@ inline void Publish(const Material& material, const Target& target) {
 
 inline void DropTarget(Pending* pending, size_t index, RetiredResources* retired = nullptr) {
   if (retired != nullptr) {
+    retired->Adopt(pending->target_completion[index].Detach());
     retired->Adopt(pending->latest_color[index].texture.Detach());
     retired->Adopt(pending->forward_from[index].texture.Detach());
     retired->Adopt(pending->forward_result[index].texture.Detach());
   }
   pending->targets[index] = {};
+  pending->target_completion[index].Reset();
   pending->latest_color[index] = {};
   pending->forward_from[index] = {};
   pending->forward_result[index] = {};
@@ -411,37 +415,57 @@ inline bool Overlaps(const guides::Rect& lhs, const guides::Rect& rhs) {
          && lhs.y < rhs.y + rhs.height && rhs.y < lhs.y + lhs.height;
 }
 
-inline void PublishTargets(ID3D11DeviceContext* context, const Pending& pending, const Material& material, StateWrite* write) {
-  for (size_t index = 0; index < pending.targets.size(); ++index) {
-    write->ApplyInvalidations();
-    const auto& target = pending.targets[index];
-    if (!target.resource) continue;
-    const auto& output_color = pending.latest_color[index];
-    const auto& source_color = pending.forward_from[index];
-    if (!output_color.texture) {
-      Publish(material, target);
-      continue;
-    }
-    Material visible = material;
-    if (FAILED(ReadColor(context, output_color, &visible.rendered))) continue;
-    if (source_color.texture) {
-      Samples source_pixels{};
-      Samples composed_pixels = visible.rendered;
-      const auto& composed_color = pending.forward_result[index];
-      if (FAILED(ReadColor(context, source_color, &source_pixels))
-          || (composed_color.texture && FAILED(ReadColor(context, composed_color, &composed_pixels)))
-          || !SimilarStructure(material.rendered, source_pixels)
-          || !SimilarStructure(source_pixels, composed_pixels)
-          || (composed_color.texture && ReplacedBody(material.decoded, composed_pixels, visible.rendered))) continue;
-    } else if (ReplacedBody(material.decoded, material.rendered, visible.rendered)) {
-      continue;
-    }
-    write->ApplyInvalidations();
-    Publish(visible, target);
+inline HRESULT PublishTarget(ID3D11DeviceContext* context, const Pending& pending, size_t index,
+                             const Material& material, StateWrite* write) {
+  write->ApplyInvalidations();
+  const auto& target = pending.targets[index];
+  if (!target.resource) return S_FALSE;
+  const auto& output_color = pending.latest_color[index];
+  const auto& source_color = pending.forward_from[index];
+  if (!output_color.texture) {
+    Publish(material, target);
+    return S_OK;
   }
+  Material visible = material;
+  auto result = ReadColor(context, output_color, &visible.rendered);
+  if (FAILED(result)) return result;
+  if (source_color.texture) {
+    Samples source_pixels{};
+    Samples composed_pixels = visible.rendered;
+    const auto& composed_color = pending.forward_result[index];
+    result = ReadColor(context, source_color, &source_pixels);
+    if (FAILED(result)) return result;
+    if (composed_color.texture) {
+      result = ReadColor(context, composed_color, &composed_pixels);
+      if (FAILED(result)) return result;
+    }
+    if (!SimilarStructure(material.rendered, source_pixels)
+        || !SimilarStructure(source_pixels, composed_pixels)
+        || (composed_color.texture && ReplacedBody(material.decoded, composed_pixels, visible.rendered))) return S_FALSE;
+  } else if (ReplacedBody(material.decoded, material.rendered, visible.rendered)) {
+    return S_FALSE;
+  }
+  write->ApplyInvalidations();
+  Publish(visible, target);
+  return S_OK;
 }
 
-inline void Consume(ID3D11DeviceContext* context, uintptr_t device, RetiredResources* retired, StateWrite* write) {
+inline bool PublishTargets(ID3D11DeviceContext* context, Pending* pending, const Material& material,
+                           RetiredResources* retired, StateWrite* write, std::optional<size_t> priority) {
+  bool complete = true;
+  for (size_t index = 0; index < pending->targets.size(); ++index) {
+    if (priority && *priority != index) continue;
+    if (PublishTarget(context, *pending, index, material, write) == DXGI_ERROR_WAS_STILL_DRAWING) {
+      complete = false;
+    } else {
+      DropTarget(pending, index, retired);
+    }
+  }
+  return complete;
+}
+
+inline void Consume(ID3D11DeviceContext* context, uintptr_t device, RetiredResources* retired, StateWrite* write,
+                    Resource priority_target = {}) {
   const auto owner_key = reinterpret_cast<uintptr_t>(&state);
   std::erase_if(state.sources, [&](const Owner& owner) {
     if (bink::IsCurrent(owner.body)) return false;
@@ -460,14 +484,30 @@ inline void Consume(ID3D11DeviceContext* context, uintptr_t device, RetiredResou
     BOOL finished = FALSE;
     const auto status = context->GetData(pending.completion.Get(), &finished, sizeof(finished), D3D11_ASYNC_GETDATA_DONOTFLUSH);
     write->ApplyInvalidations();
-    if (status == S_FALSE || (status == S_OK && !finished)) continue;
+    std::optional<size_t> priority;
+    if (status == S_FALSE || (status == S_OK && !finished)) {
+      if (!priority_target) continue;
+      const auto target = std::ranges::find(pending.targets, priority_target, &Target::resource);
+      if (target == pending.targets.end()) continue;
+      const auto index = static_cast<size_t>(target - pending.targets.begin());
+      auto* completion = pending.target_completion[index].Get();
+      if (completion == nullptr || completion == pending.completion.Get()) continue;
+      // The exact consumer's readback can finish before a later draw on a
+      // different destination. Its event also covers the earlier body copies.
+      const auto target_status = context->GetData(completion, &finished, sizeof(finished), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+      write->ApplyInvalidations();
+      if (target_status != S_OK || !finished || target->resource != priority_target) continue;
+      priority = index;
+    }
     if (pending.forwarded) {
       const auto& existing = *pending.forwarded;
       if (SUCCEEDED(status) && bink::IsCurrent(existing.body)) {
-        PublishTargets(context, pending, {.device = device, .body = existing.body,
-                                          .presented_ns = existing.presented_ns,
-                                          .decoded = existing.decoded, .rendered = existing.rendered}, write);
+        if (!PublishTargets(context, &pending, {.device = device, .body = existing.body,
+                                              .presented_ns = existing.presented_ns,
+                                              .decoded = existing.decoded, .rendered = existing.rendered},
+                            retired, write, priority)) continue;
       }
+      if (priority) continue;
       pending = {.device = device, .color = std::move(pending.color), .staging = std::move(pending.staging)};
       continue;
     }
@@ -555,8 +595,11 @@ inline void Consume(ID3D11DeviceContext* context, uintptr_t device, RetiredResou
         }
         state.materials.push_back(material);
       }
-      PublishTargets(context, pending, material, write);
+      if (!PublishTargets(context, &pending, material, retired, write, priority)) continue;
+    } else if (priority) {
+      DropTarget(&pending, *priority, retired);
     }
+    if (priority) continue;
     pending = {.device = device, .color = std::move(pending.color), .staging = std::move(pending.staging)};
   }
   state.observed.store(!state.materials.empty() || !state.sources.empty()
@@ -617,6 +660,7 @@ inline void ObserveReplacement(ID3D11DeviceContext* context, ID3D11Device* devic
         read.forward_result[i] = std::move(read.latest_color[i]);
       }
       read.latest_color[i] = std::move(color);
+      read.target_completion[i] = completion;
       read.completion = std::move(completion);
       refreshed = true;
     }
@@ -692,6 +736,7 @@ inline bool PendingCopy(Resource source, Resource destination, bool whole_image 
       *empty = {.resource = destination, .visible = origin->visible};
       const auto dest_index = static_cast<size_t>(empty - read.targets.begin());
       const auto source_index = static_cast<size_t>(origin - read.targets.begin());
+      read.target_completion[dest_index] = read.target_completion[source_index];
       read.latest_color[dest_index] = read.latest_color[source_index];
       read.forward_from[dest_index] = read.forward_from[source_index];
       read.forward_result[dest_index] = read.forward_result[source_index];
@@ -972,6 +1017,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
                 write->targets[index] = destination;
                 write->forward_from[index] = std::move(up);
                 write->latest_color[index] = std::move(down);
+                write->target_completion[index] = completion;
                 write->completion = std::move(completion);
                 return;
               }
@@ -1041,6 +1087,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
   }
   internal::staging_copies = false;
   context->End(completion.Get());
+  available->target_completion[0] = completion;
   available->completion = std::move(completion);
   available->planes = keys;
   available->shader = std::move(shader);
@@ -1053,7 +1100,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
   state.observed.store(true, std::memory_order_release);
 }
 
-inline void Poll(ID3D11Device* device) {
+inline void Poll(ID3D11Device* device, Resource priority_target = {}) {
   auto& state = internal::state;
   if (device == nullptr || !state.observed.load(std::memory_order_acquire)) return;
   ComPtr<ID3D11DeviceContext> context;
@@ -1062,7 +1109,7 @@ inline void Poll(ID3D11Device* device) {
   internal::RetiredResources retired;
   const internal::ImmediateContextLock context_lock(context.Get());
   internal::StateWrite write(&retired);
-  internal::Consume(context.Get(), reinterpret_cast<uintptr_t>(device), &retired, &write);
+  internal::Consume(context.Get(), reinterpret_cast<uintptr_t>(device), &retired, &write, priority_target);
 }
 
 inline void Retire(ID3D11Device* device) {
