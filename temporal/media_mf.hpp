@@ -91,6 +91,8 @@ enum MethodKind : size_t {
   MEDIA_DRAW_INDEXED_INSTANCED,
   MEDIA_MAP,
   MEDIA_UPDATE,
+  GRAPHICS_VIEWPORTS,
+  GRAPHICS_VERTEX_SHADER,
   METHOD_COUNT,
 };
 inline constexpr size_t METHOD_SLOTS = 16;
@@ -154,6 +156,27 @@ struct BodySlot {
   bool pending = false;
 };
 
+struct GraphicsDispatch {
+  void* copy_resource = nullptr;
+  void* copy_region = nullptr;
+  void* clear_target = nullptr;
+  void* clear_view = nullptr;
+  void* draw = nullptr;
+  void* draw_indexed = nullptr;
+  void* draw_instanced = nullptr;
+  void* draw_indexed_instanced = nullptr;
+  void* map = nullptr;
+  void* update = nullptr;
+  void* set_viewports = nullptr;
+  void* set_vertex_shader = nullptr;
+  bool operator==(const GraphicsDispatch&) const = default;
+};
+
+struct GraphicsRegistration {
+  GraphicsDispatch dispatch;
+  bool installed = false;
+};
+
 struct State {
   std::shared_mutex mutex;
   std::shared_mutex hooks_mutex;
@@ -166,6 +189,10 @@ struct State {
   // Slots refer to distinct function bodies, not the number of live readers.
   std::array<std::array<Method, METHOD_SLOTS>, METHOD_COUNT> methods = {};
   std::array<Method, 3> factories = {};
+  std::array<GraphicsRegistration, METHOD_SLOTS> graphics_dispatches = {};
+  std::array<std::array<std::atomic<void*>, METHOD_SLOTS>, 2> binding_draw_targets = {};
+  size_t next_graphics_dispatch = 0;
+  bool graphics_bink_ready = false;
   HMODULE module = nullptr;
   HMODULE engine_module = nullptr;
   Method engine_factory;
@@ -599,6 +626,126 @@ static void STDMETHODCALLTYPE ClearView(ID3D11DeviceContext1* context, ID3D11Vie
   }
 }
 
+// Registration needs the native binding callbacks; they re-enter it only
+// when the native call exposes a different dispatch.
+inline bool ObserveGraphicsContext(ID3D11DeviceContext* context, bool initialize_device = false);
+
+constexpr size_t VERTEX_SHADER_SLOT = 11, DRAW_INSTANCED_SLOT = 21, VIEWPORTS_SLOT = 44;
+
+inline void RefreshGraphicsAfterBinding(ID3D11DeviceContext* context, std::atomic<void*>* known_draw) noexcept {
+  if (!state.installed) return;
+  const auto native_draw = (*reinterpret_cast<void***>(context))[DRAW_INSTANCED_SLOT];
+  if (known_draw->load(std::memory_order_acquire) == native_draw || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+  // The first state bind can replace the entries after the protected Present
+  // boundary. ReShade binds the vertex pipeline before its viewports.
+  try {
+    ObserveGraphicsContext(context);
+    known_draw->store(native_draw, std::memory_order_release);
+  } catch (...) {
+    ++state.hook_failures;
+  }
+}
+
+template <size_t Index>
+static void STDMETHODCALLTYPE SetMediaViewports(ID3D11DeviceContext* context, UINT count, const D3D11_VIEWPORT* viewports) {
+  using Function = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, const D3D11_VIEWPORT*);
+  reinterpret_cast<Function>(state.methods[GRAPHICS_VIEWPORTS][Index].real)(context, count, viewports);
+  RefreshGraphicsAfterBinding(context, &state.binding_draw_targets[0][Index]);
+}
+
+template <size_t Index>
+static void STDMETHODCALLTYPE SetMediaVertexShader(ID3D11DeviceContext* context, ID3D11VertexShader* shader,
+                                                  ID3D11ClassInstance* const* instances, UINT count) {
+  using Function = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11VertexShader*, ID3D11ClassInstance* const*, UINT);
+  reinterpret_cast<Function>(state.methods[GRAPHICS_VERTEX_SHADER][Index].real)(context, shader, instances, count);
+  RefreshGraphicsAfterBinding(context, &state.binding_draw_targets[1][Index]);
+}
+
+
+inline bool ObserveGraphicsContext(ID3D11DeviceContext* context, bool initialize_device) {
+  constexpr size_t CLEAR_VIEW_SLOT = 132;
+  ComPtr<ID3D11DeviceContext1> context1;
+  context->QueryInterface(IID_PPV_ARGS(&context1));
+  const auto table = *reinterpret_cast<void***>(context);
+  const GraphicsDispatch dispatch{
+      .copy_resource = table[47], .copy_region = table[46], .clear_target = table[50],
+      .clear_view = (context1 ? (*reinterpret_cast<void***>(context1.Get()))[CLEAR_VIEW_SLOT] : nullptr),
+      .draw = table[13], .draw_indexed = table[12], .draw_instanced = table[DRAW_INSTANCED_SLOT],
+      .draw_indexed_instanced = table[20], .map = table[14], .update = table[48],
+      .set_viewports = table[VIEWPORTS_SLOT], .set_vertex_shader = table[VERTEX_SHADER_SLOT]};
+  if (!initialize_device) {
+    // Native D3D11 changes these entries in place, including when ReShade
+    // enters multithread protection for Present. The table address can stay put.
+    std::shared_lock lock(state.hooks_mutex);
+    const auto known = std::ranges::find(state.graphics_dispatches, dispatch, &GraphicsRegistration::dispatch);
+    if (known != state.graphics_dispatches.end()) return known->installed;
+  }
+  const bool bink_ready = bink::Install();
+  bool success = ObserveCopyContext(context);
+  if (bink_ready) {
+    static const auto media_callbacks = []<size_t... Index>(std::index_sequence<Index...>) {
+      return std::array<std::array<void*, sizeof...(Index)>, 6>{
+          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&MediaDraw<MEDIA_DRAW, Index, UINT>)...},
+          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&MediaDraw<MEDIA_DRAW_INDEXED, Index, UINT, INT>)...},
+          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&MediaMap<Index>)...},
+          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&MediaUpdate<Index>)...},
+          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&MediaDraw<MEDIA_DRAW_INSTANCED, Index, UINT, UINT, UINT>)...},
+          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&MediaDraw<MEDIA_DRAW_INDEXED_INSTANCED, Index, UINT, UINT, INT, UINT>)...}};
+    }(std::make_index_sequence<METHOD_SLOTS>{});
+
+    success &= AttachMethod(MEDIA_MAP, dispatch.map, media_callbacks[2]);
+    success &= AttachMethod(MEDIA_UPDATE, dispatch.update, media_callbacks[3]);
+    success &= AttachMethod(MEDIA_DRAW, dispatch.draw, media_callbacks[0]);
+    success &= AttachMethod(MEDIA_DRAW_INDEXED, dispatch.draw_indexed, media_callbacks[1]);
+    // ReShade's draw and draw_indexed commands forward through the instanced entries.
+    success &= AttachMethod(MEDIA_DRAW_INSTANCED, dispatch.draw_instanced, media_callbacks[4]);
+    success &= AttachMethod(MEDIA_DRAW_INDEXED_INSTANCED, dispatch.draw_indexed_instanced, media_callbacks[5]);
+  }
+  static const auto clear_callbacks = []<size_t... Index>(std::index_sequence<Index...>) {
+    return std::array<std::array<void*, sizeof...(Index)>, 2>{
+        std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&ClearTarget<Index>)...},
+        std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&ClearView<Index>)...}};
+  }(std::make_index_sequence<METHOD_SLOTS>{});
+  if (bink_ready || registry.HasBindings()) {
+    static const auto binding_callbacks = []<size_t... Index>(std::index_sequence<Index...>) {
+      return std::array<std::array<void*, sizeof...(Index)>, 2>{
+          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&SetMediaViewports<Index>)...},
+          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&SetMediaVertexShader<Index>)...}};
+    }(std::make_index_sequence<METHOD_SLOTS>{});
+    success &= AttachMethod(GRAPHICS_VIEWPORTS, dispatch.set_viewports, binding_callbacks[0]);
+    success &= AttachMethod(GRAPHICS_VERTEX_SHADER, dispatch.set_vertex_shader, binding_callbacks[1]);
+  }
+  success &= AttachMethod(CLEAR_TARGET, dispatch.clear_target, clear_callbacks[0]);
+  if (dispatch.clear_view != nullptr) {
+    success &= AttachMethod(CLEAR_VIEW, dispatch.clear_view, clear_callbacks[1]);
+  }
+  {
+    std::unique_lock lock(state.hooks_mutex);
+    if (!state.installed) return false;
+    if (bink_ready && !state.graphics_bink_ready) {
+      state.graphics_dispatches = {};
+      state.next_graphics_dispatch = 0;
+      state.graphics_bink_ready = true;
+      for (auto& targets : state.binding_draw_targets) {
+        for (auto& target : targets) {
+          target.store(nullptr, std::memory_order_release);
+        }
+      }
+    }
+    if (bink_ready == state.graphics_bink_ready) {
+      const auto known = std::ranges::find(state.graphics_dispatches, dispatch, &GraphicsRegistration::dispatch);
+      if (known != state.graphics_dispatches.end()) {
+        known->installed = success;
+      } else {
+        // Keep the result even for a refused target; do not retry Detours in
+        // every Present. The next explicit device registration may retry.
+        state.graphics_dispatches[state.next_graphics_dispatch++ % state.graphics_dispatches.size()] = {dispatch, success};
+      }
+    }
+  }
+  return success;
+}
+
 template <size_t Index>
 static HRESULT STDMETHODCALLTYPE VideoProcessorBlt(ID3D11VideoContext* context, ID3D11VideoProcessor* processor,
                                                    ID3D11VideoProcessorOutputView* output_view, UINT frame, UINT stream_count,
@@ -764,38 +911,7 @@ inline bool ObserveDevice(ID3D11Device* device) {
   ComPtr<ID3D11VideoContext> video_context;
   device->GetImmediateContext(&context);
   if (context == nullptr) return false;
-  bool success = internal::ObserveCopyContext(context.Get());
-  if (bink::Install()) {
-    static const auto media_callbacks = []<size_t... Index>(std::index_sequence<Index...>) {
-      return std::array<std::array<void*, sizeof...(Index)>, 6>{
-          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&internal::MediaDraw<internal::MEDIA_DRAW, Index, UINT>)...},
-          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&internal::MediaDraw<internal::MEDIA_DRAW_INDEXED, Index, UINT, INT>)...},
-          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&internal::MediaMap<Index>)...},
-          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&internal::MediaUpdate<Index>)...},
-          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&internal::MediaDraw<internal::MEDIA_DRAW_INSTANCED, Index, UINT, UINT, UINT>)...},
-          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&internal::MediaDraw<internal::MEDIA_DRAW_INDEXED_INSTANCED, Index, UINT, UINT, INT, UINT>)...}};
-    }(std::make_index_sequence<internal::METHOD_SLOTS>{});
-    const auto context_methods = *reinterpret_cast<void***>(context.Get());
-    constexpr size_t DRAW_SLOT = 13, DRAW_INDEXED_SLOT = 12, MAP_SLOT = 14, UPDATE_SLOT = 48;
-    constexpr size_t DRAW_INSTANCED_SLOT = 21, DRAW_INDEXED_INSTANCED_SLOT = 20;
-    success &= internal::AttachMethod(internal::MEDIA_MAP, context_methods[MAP_SLOT], media_callbacks[2]);
-    success &= internal::AttachMethod(internal::MEDIA_UPDATE, context_methods[UPDATE_SLOT], media_callbacks[3]);
-    success &= internal::AttachMethod(internal::MEDIA_DRAW, context_methods[DRAW_SLOT], media_callbacks[0]);
-    success &= internal::AttachMethod(internal::MEDIA_DRAW_INDEXED, context_methods[DRAW_INDEXED_SLOT], media_callbacks[1]);
-    // ReShade's draw and draw_indexed commands forward through the instanced entries.
-    success &= internal::AttachMethod(internal::MEDIA_DRAW_INSTANCED, context_methods[DRAW_INSTANCED_SLOT], media_callbacks[4]);
-    success &= internal::AttachMethod(internal::MEDIA_DRAW_INDEXED_INSTANCED, context_methods[DRAW_INDEXED_INSTANCED_SLOT], media_callbacks[5]);
-  }
-  static const auto clear_callbacks = []<size_t... Index>(std::index_sequence<Index...>) {
-    return std::array<std::array<void*, sizeof...(Index)>, 2>{
-        std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&internal::ClearTarget<Index>)...},
-        std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&internal::ClearView<Index>)...}};
-  }(std::make_index_sequence<internal::METHOD_SLOTS>{});
-  constexpr size_t CLEAR_TARGET_SLOT = 50, CLEAR_VIEW_SLOT = 132;
-  success &= internal::AttachMethod(internal::CLEAR_TARGET, (*reinterpret_cast<void***>(context.Get()))[CLEAR_TARGET_SLOT], clear_callbacks[0]);
-  if (ComPtr<ID3D11DeviceContext1> context1; SUCCEEDED(context.As(&context1))) {
-    success &= internal::AttachMethod(internal::CLEAR_VIEW, (*reinterpret_cast<void***>(context1.Get()))[CLEAR_VIEW_SLOT], clear_callbacks[1]);
-  }
+  bool success = internal::ObserveGraphicsContext(context.Get(), true);
   if (FAILED(context.As(&video_context))) return success;
   static const auto callbacks = []<size_t... Index>(std::index_sequence<Index...>) {
     return std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&internal::VideoProcessorBlt<Index>)...};
@@ -820,10 +936,16 @@ inline bool ObserveDevice(ID3D11Device* device) {
 inline uint32_t PollBody(ID3D11Device* device) {
   bink_d3d11::Poll(device);
   auto& state = internal::state;
-  if (device == nullptr || !state.installed || state.bodies_pending.load(std::memory_order_acquire) == 0) return 0;
+  if (device == nullptr || !state.installed) return 0;
+  const bool pending = state.bodies_pending.load(std::memory_order_acquire) != 0;
+  if (!pending && !registry.HasBindings() && !bink::HasSources()) return 0;
   ComPtr<ID3D11DeviceContext> context;
   device->GetImmediateContext(&context);
   if (!context) return 0;
+  // ReShade is already in the native protected dispatch here, before running
+  // effects. Register only new entry sets; never change the app's protection.
+  internal::ObserveGraphicsContext(context.Get());
+  if (!pending) return 0;
   uint32_t published = 0;
   for (size_t i = 0; i < state.body_slots.size(); ++i) {
     internal::BodySlot work;
@@ -1537,6 +1659,14 @@ inline void Uninstall() {
   auto& state = internal::state;
   state.installed = false;
   std::unique_lock lock(state.hooks_mutex);
+  state.graphics_dispatches = {};
+  state.next_graphics_dispatch = 0;
+  state.graphics_bink_ready = false;
+  for (auto& targets : state.binding_draw_targets) {
+    for (auto& target : targets) {
+      target.store(nullptr, std::memory_order_release);
+    }
+  }
   auto& factory = state.engine_factory;
   detour_guard::Detach({.name = "MF Media Engine creation", .real = &factory.real, .detour = factory.detour, .record = &factory.record});
   factory = {};
