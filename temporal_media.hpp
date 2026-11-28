@@ -92,13 +92,14 @@ struct PresentationTiming {
 
   PresentationMoment Map(const Resolution& media, int64_t observed_qpc, int64_t qpc_frequency) {
     const auto timestamp = media.frame.time.Seconds();
-    if (!media.associated || !media.metadata.public_pts || !timestamp || observed_qpc <= 0 || qpc_frequency <= 0) {
+    const auto time_kind = (media.metadata.public_pts ? guides::ClockKind::MEDIA_PTS : guides::ClockKind::OBSERVED);
+    if (!media.associated || media.frame.time.kind != time_kind || !timestamp || observed_qpc <= 0 || qpc_frequency <= 0) {
       *this = {};
       return {};
     }
-    // Without an associated playback clock, the first observed delivery
-    // defines only a relative origin. It never changes media PTS or claims
-    // to be an audio-derived timestamp.
+    // The first delivery anchors a relative target to the actual owner call.
+    // Observed body time stays relative even if its decoder has a clock:
+    // without the body's PTS it cannot be correlated to that clock.
     if (!guides::Known(relative_origin) || !guides::SameSequence(relative_origin, media.frame)
         || frequency != qpc_frequency || media.frame.discontinuity) {
       relative_origin = media.frame;
@@ -109,7 +110,7 @@ struct PresentationTiming {
     long double scale = static_cast<long double>(qpc_frequency);
     int64_t origin_at = origin_qpc;
     uintptr_t clock = 0;
-    if (media.clock && media.clock->running && media.clock->rate_known
+    if (media.metadata.public_pts && media.clock && media.clock->running && media.clock->rate_known
         && std::isfinite(media.clock->rate) && media.clock->rate > 0.f
         && media.clock->qpc_ticks > 0 && media.clock->qpc_frequency == qpc_frequency) {
       origin_time = static_cast<long double>(media.clock->media_100ns) / 10'000'000.L;

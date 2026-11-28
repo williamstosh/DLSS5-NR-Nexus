@@ -109,8 +109,58 @@ int main() {
         "an actual associated clock and rate determine PTS display time");
   playback.metadata.public_pts = false;
   check(timing.Map(playback, 100'000, 1'000).base_due_qpc == 0,
-        "no PTS does not invent a display deadline");
+        "a PTS-labelled frame without declared PTS does not supply a deadline");
+
   media_contract::Registry reader;
+  const auto observed_source = reader.Open(20, 0);
+  const media_contract::Resource observed_color{.handle = 24};
+  reader.SetClock(observed_source, *playback.clock);
+  const auto observe_body = [&](int64_t observed_ns, float luminance) {
+    media_contract::BodyEvidence body{.valid_mask = UINT64_MAX, .observed_ns = observed_ns};
+    body.luminance.fill(luminance);
+    check(reader.Decoded(observed_source, observed_color, {.aperture = first.region})
+              && reader.ObserveBody(observed_color, body),
+          "known no-PTS texture supplies body evidence to the media registry");
+    return reader.Resolve(observed_color, first);
+  };
+  media_contract::PresentationTiming observed_timing;
+  temporal::Sequence observed_sequence;
+  const auto observed_first = observe_body(1'000'000'000, .25f);
+  const auto observed_anchor = observed_timing.Map(observed_first, 100'000, 1'000);
+  check(observed_first.associated && observed_first.frame.time.kind == temporal::ClockKind::OBSERVED
+            && !observed_first.metadata.public_pts && observed_first.clock
+            && observed_sequence.Observe(observed_first.frame) == temporal::Observation::NEW_FRAME
+            && !observed_sequence.pair.continuous && observed_anchor.base_due_qpc == 100'000 && observed_anchor.clock == 0,
+        "first recognized body anchors the real base attempt without delay, an interpolation pair, or a media clock");
+  const auto observed_repeat = observe_body(1'016'000'000, .25f);
+  check(observed_repeat.repeated && observed_repeat.metadata.sample != observed_first.metadata.sample
+            && observed_sequence.Observe(observed_repeat.frame) == temporal::Observation::REPEATED
+            && observed_timing.Map(observed_repeat, 100'016, 1'000).base_due_qpc == observed_anchor.base_due_qpc,
+        "a repeated body on a new delivery retains the original timing and history");
+  const auto observed_next = observe_body(1'040'000'000, .75f);
+  const int64_t early_qpc = 100'015, late_qpc = 100'025;
+  const auto early = observed_timing.Map(observed_next, early_qpc, 1'000);
+  const auto late = observed_timing.Map(observed_next, late_qpc, 1'000);
+  const auto midpoint = (observed_anchor.base_due_qpc + early.base_due_qpc) / 2;
+  check(observed_sequence.Observe(observed_next.frame) == temporal::Observation::NEW_FRAME
+            && observed_sequence.pair.continuous && early_qpc < midpoint && late_qpc > midpoint
+            && early.base_due_qpc == 100'040 && late.base_due_qpc == early.base_due_qpc
+            && early.clock == 0 && late.clock == 0,
+        "early and late arrivals of the same observed body use one fixed relative target, never a fabricated PTS");
+  check(observed_timing.Map(observed_next, 100'055, 1'000).base_due_qpc == 100'040,
+        "a body that misses its base target cannot shift that target into the future");
+  reader.Reset(20);
+  const auto observed_seek = observe_body(2'000'000'000, .50f);
+  const auto seek_anchor = observed_timing.Map(observed_seek, 120'000, 1'000);
+  check(observed_seek.frame.discontinuity && observed_sequence.Observe(observed_seek.frame) == temporal::Observation::NEW_FRAME
+            && !observed_sequence.pair.continuous && seek_anchor.base_due_qpc == 120'000 && seek_anchor.clock == 0,
+        "seek establishes an independent observed start at the actual owner time");
+  const auto after_seek = observe_body(2'040'000'000, .85f);
+  const auto observed_reclocked = observed_timing.Map(after_seek, 240'000, 2'000);
+  check(!after_seek.frame.discontinuity && observed_reclocked.base_due_qpc == 240'000 && observed_reclocked.clock == 0,
+        "an incompatible performance counter basis cannot reuse the previous observed anchor");
+  check(observed_timing.Map(reader.Resolve({.handle = 666}, first), 130'000, 1'000).base_due_qpc == 0,
+        "an unassociated application frame cannot invent an observed media timeline");
   const auto reader_source = reader.Open(19, 0);
   const auto delivered = [&](uintptr_t handle, int64_t pts) {
     const media_contract::Resource color{.handle = handle};

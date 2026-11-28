@@ -213,14 +213,14 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         return;
       }
     }
-    if (stream.temporal_media_source.associated && stream.temporal_media_source.metadata.public_pts) {
+    stream.temporal_media_due = {};
+    if (stream.temporal_media_source.associated) {
       LARGE_INTEGER counter{}, frequency{};
       if (QueryPerformanceCounter(&counter) && QueryPerformanceFrequency(&frequency)) {
         stream.temporal_media_due = stream.temporal_media_timing.Map(
             stream.temporal_media_source, counter.QuadPart, frequency.QuadPart);
       }
     } else {
-      stream.temporal_media_due = {};
       stream.temporal_media_timing = {};
     }
     const auto observed = stream.temporal_source.Observe(stream.temporal_media_source.frame);

@@ -571,6 +571,8 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
             middle_due = window->media_last.base_due_qpc + (media.base_due_qpc - window->media_last.base_due_qpc) / 2;
           }
         }
+      } else {
+        window->media_timing = {};
       }
       window->media_last = media;
       vulkan_backend::NativeGuides native;
