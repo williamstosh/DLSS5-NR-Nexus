@@ -229,16 +229,22 @@ class Frontend final : public IDXGISwapChain4 {
     }
   }
 
-  void ReleaseBuffers() {
+  void ReleaseBuffers(bool retain_shared_scenes = false) {
     application_buffers.clear();
     raw_color.Reset();
     raw_view.Reset();
-    for (auto& scene : scenes) {
-      scene = {};
+    if (!retain_shared_scenes) {
+      for (auto& scene : scenes) {
+        scene = {};
+      }
+      pre_effects = {};
     }
-    pre_effects = {};
     pre_effects_attempt = 0;
     pre_effects_value = 0;
+    pending_source = {};
+    pending_receipt = {};
+    pending_callback_revision = 0;
+    pending = false;
   }
 
   HRESULT InitializeSharedScene(SharedScene* scene) {
@@ -359,10 +365,12 @@ class Frontend final : public IDXGISwapChain4 {
       }
     }
     for (auto& scene : scenes) {
-      initialization = InitializeSharedScene(&scene);
-      if (FAILED(initialization)) return false;
-      const float black[]{0.f, 0.f, 0.f, 1.f};
-      context11->ClearRenderTargetView(scene.target.Get(), black);
+      if (scene.image12 == nullptr) {
+        initialization = InitializeSharedScene(&scene);
+        if (FAILED(initialization)) return false;
+        const float black[]{0.f, 0.f, 0.f, 1.f};
+        context11->ClearRenderTargetView(scene.target.Get(), black);
+      }
     }
     previous_scene = 0;
     pending = false;
@@ -713,11 +721,27 @@ class Frontend final : public IDXGISwapChain4 {
     NexusTemporalBeginWindowResizeDx12(window_owner);
     const auto result = physical->ResizeBuffers(std::max(2u, requested.BufferCount), width, height, physical_format,
                                                 flags & ~DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE);
+    if (SUCCEEDED(result) && (requested.Width == 0 || requested.Height == 0)) {
+      DXGI_SWAP_CHAIN_DESC1 applied{};
+      if (SUCCEEDED(physical->GetDesc1(&applied))) {
+        if (requested.Width == 0) {
+          requested.Width = applied.Width;
+        }
+        if (requested.Height == 0) {
+          requested.Height = applied.Height;
+        }
+      }
+    }
     lock.lock();
     if (SUCCEEDED(result)) {
+      // The app buffers are invalidated on every resize. A mode update can
+      // keep the already drained cross-API slots when their shape is unchanged.
+      const bool retain_shared_scenes = (requested.Width == physical_description.Width
+                                         && requested.Height == physical_description.Height
+                                         && physical_format == physical_description.Format);
       description = requested;
       physical_description.Format = physical_format;
-      ReleaseBuffers();
+      ReleaseBuffers(retain_shared_scenes);
       initialization = S_OK;
       if (!CreateBuffers()) ReleaseBuffers();
       ++generation;
