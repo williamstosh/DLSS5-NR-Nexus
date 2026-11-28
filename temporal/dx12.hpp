@@ -130,7 +130,7 @@ struct Context {
     depth_width = (info.depth_width != 0 ? info.depth_width : width);
     depth_height = (info.depth_height != 0 ? info.depth_height : height);
     D3D12_DESCRIPTOR_RANGE ranges[2]{
-        {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 18, .BaseShaderRegister = 0},
+        {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 20, .BaseShaderRegister = 0},
         {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV, .NumDescriptors = 6, .BaseShaderRegister = 0}};
     D3D12_ROOT_PARAMETER parameters[3]{};
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -419,13 +419,15 @@ struct Context {
       const auto base = (input.slot * PASSES_PER_SOURCE + page) * DESCRIPTORS_PER_PASS;
       const auto cpu = [&](uint32_t index) { return D3D12_CPU_DESCRIPTOR_HANDLE{cpu_start.ptr + (base + index) * descriptor_size}; };
       const auto gpu = [&](uint32_t index) { return D3D12_GPU_DESCRIPTOR_HANDLE{gpu_start.ptr + (base + index) * descriptor_size}; };
-      std::array<ID3D12Resource*, 18> sources{};
+      std::array<ID3D12Resource*, 20> sources{};
       sources[0] = current.texture.Get();
       if (mode == 1 || mode == 6 || mode == 9) {
         sources[1] = previous.texture.Get();
         if (mode == 1) {
           sources[0] = analyzed.texture.Get();
           sources[1] = analyzed_previous.texture.Get();
+          sources[18] = current.texture.Get();
+          sources[19] = previous.texture.Get();
         }
         sources[2] = (native_motion == nullptr ? output.vectors.texture.Get() : nullptr);
         sources[3] = (native_motion == nullptr ? output.scene_change.texture.Get() : nullptr);
@@ -447,8 +449,9 @@ struct Context {
         }
         if (index == 2) source_format = DXGI_FORMAT_R16G16_SINT;
         if (index == 3) source_format = DXGI_FORMAT_R32_UINT;
-        if (index >= 16) source_format = (sources[index] != nullptr ? sources[index]->GetDesc().Format
+        if (index == 16 || index == 17) source_format = (sources[index] != nullptr ? sources[index]->GetDesc().Format
                                                                     : (index == 16 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R32_FLOAT));
+        if (index >= 18) source_format = format;
         if ((index >= 6 && index < 14) || index == 15) source_format = DXGI_FORMAT_R16G16_FLOAT;
         D3D12_SHADER_RESOURCE_VIEW_DESC view{.Format = source_format,
                                              .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,

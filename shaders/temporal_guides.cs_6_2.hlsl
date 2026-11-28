@@ -21,6 +21,8 @@ Texture2D<float> CurrentConfidence : register(t14);
 Texture2D<float2> CurrentMotion : register(t15);
 Texture2D<float2> NativeMotion : register(t16);
 Texture2D<float> NativeDepth : register(t17);
+Texture2D<float4> CurrentSource : register(t18);
+Texture2D<float4> PreviousSource : register(t19);
 RWTexture2D<float4> Analysis : register(u0);
 RWTexture2D<float2> Motion : register(u1);
 RWTexture2D<float> Confidence : register(u2);
@@ -46,6 +48,17 @@ float3 PhotoColor(float3 value) {
     value = pow(value, 1.0 / 2.2);
   }
   return saturate(value);
+}
+
+float DetailMatch(float2 uv, float2 spacing, float3 current_patch[5]) {
+  const float2 x = float2(spacing.x, 0.0);
+  const float2 y = float2(0.0, spacing.y);
+  const float3 error = 2.0 * abs(current_patch[0] - PreviousSource.SampleLevel(LinearClamp, uv, 0).rgb)
+      + abs(current_patch[1] - PreviousSource.SampleLevel(LinearClamp, uv - x, 0).rgb)
+      + abs(current_patch[2] - PreviousSource.SampleLevel(LinearClamp, uv + x, 0).rgb)
+      + abs(current_patch[3] - PreviousSource.SampleLevel(LinearClamp, uv - y, 0).rgb)
+      + abs(current_patch[4] - PreviousSource.SampleLevel(LinearClamp, uv + y, 0).rgb);
+  return dot(error, 1.0 / 18.0);
 }
 
 float SampleAnchor(float2 uv) {
@@ -221,7 +234,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
   const float current_luma = Current.SampleLevel(LinearClamp, local_uv, 0).a;
   const float2 texel = 1.0 / float2(analysis_width, analysis_height);
   const float2 current_gradient = float2(Current.SampleLevel(LinearClamp, local_uv + float2(texel.x, 0), 0).a,
-      Current.SampleLevel(LinearClamp, uv + float2(0, texel.y), 0).a) - current_luma;
+      Current.SampleLevel(LinearClamp, local_uv + float2(0, texel.y), 0).a) - current_luma;
   const float relative_contrast = max(abs(current_gradient.x) + abs(current_gradient.y), 0.02);
   float best_error = 1e10;
   float2 vector = 0.0;
@@ -249,6 +262,48 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       const float error = 0.65 * luminance_error + 0.25 * structure_error
           + depth_difference * 0.2 + 0.004 * (abs(x) + abs(y));
       if (error < best_error) { best_error = error; vector = candidate; }
+    }
+  }
+  // Integer OF tiles can miss thin or slow motion. A wider source-pixel
+  // patch follows the edge on both sides without moving an unobserved
+  // region just because a neighboring coarse tile was nonzero.
+  if (flow_ready && all(vector == 0.0)) {
+    uint source_width, source_height;
+    CurrentSource.GetDimensions(source_width, source_height);
+    const float2 source_texel = 1.0 / float2(source_width, source_height);
+    const int2 radius = int2(clamp(ceil(2.0 * texel * source_visible.xy / source_texel), 1.0, 8.0));
+    const float2 spacing = max(1.0, 0.75 * radius) * source_texel;
+    const float2 x = float2(spacing.x, 0.0);
+    const float2 y = float2(0.0, spacing.y);
+    const float3 current_patch[5] = {CurrentSource.SampleLevel(LinearClamp, uv, 0).rgb,
+        CurrentSource.SampleLevel(LinearClamp, uv - x, 0).rgb,
+        CurrentSource.SampleLevel(LinearClamp, uv + x, 0).rgb,
+        CurrentSource.SampleLevel(LinearClamp, uv - y, 0).rgb,
+        CurrentSource.SampleLevel(LinearClamp, uv + y, 0).rgb};
+    const float original_error = DetailMatch(uv, spacing, current_patch);
+    if (original_error > 0.0015) {
+      float refined_error = original_error;
+      float2 delta = 0.0;
+      [unroll] for (uint axis = 0; axis < 2; ++axis) {
+        const float2 direction = (axis == 0 ? float2(source_texel.x, 0) : float2(0, source_texel.y));
+        const float2 center = delta;
+        [loop] for (int step = -radius[axis]; step <= radius[axis]; ++step) {
+          if (step == 0) continue;
+          const float2 candidate = center + direction * step;
+          const float2 local = local_uv + candidate / source_visible.xy;
+          if (any(local < 0.0) || any(local > 1.0)) continue;
+          const float error = DetailMatch(uv + candidate, spacing, current_patch)
+              + 0.0006 * length(candidate / source_texel);
+          if (error < refined_error) {
+            refined_error = error;
+            delta = candidate;
+          }
+        }
+      }
+      if (refined_error < original_error * 0.77 && original_error - refined_error > 0.001) {
+        vector = delta / source_visible.xy;
+        best_error = min(best_error, refined_error);
+      }
     }
   }
   Motion[pixel] = flow_ready ? vector * source_visible.xy : float2(0.0, 0.0);
