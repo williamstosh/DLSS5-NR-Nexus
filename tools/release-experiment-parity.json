@@ -25,6 +25,14 @@
           "expect": {
             "source-identity-and-consumer-policy": "^Temporal guides contracts: [1-9][0-9]* checks, 0 failures$"
           }
+        },
+        {
+          "suite": "temporal-media", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^CPU temporal_media checks=[1-9][0-9]* failures=0$",
+          "scenarios": ["media-identity-and-timing"],
+          "expect": {
+            "media-identity-and-timing": "^CPU temporal_media checks=[1-9][0-9]* failures=0$"
+          }
         }
       ]
     },

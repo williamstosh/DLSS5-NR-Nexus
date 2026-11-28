@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','temporal-opti-ffx')]
+    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','temporal-media','temporal-opti-ffx')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -67,15 +67,16 @@ $sources = [ordered]@{
     'adaptive-resolution'='adaptive_resolution_tests'
     'copy-slots'='copy_slots_tests'
     'temporal-guides'='temporal_guides_tests'
+    'temporal-media'='temporal_media_tests'
     'temporal-opti-ffx'='temporal_opti_ffx_contract_tests'
 }
 $executionPolicySuites = @('edit-reuse-policy','present-frame-policy','capability-policy')
 $dependencyCheckedSuites = $executionPolicySuites + @('adaptive-resolution')
-$macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','temporal-guides','temporal-opti-ffx')
+$macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','temporal-guides','temporal-media','temporal-opti-ffx')
 if ($Suite -contains 'all') { $Suite = @($sources.Keys) }
 if ($DevControlMode -ne 'Auto') {
     if (-not @($Suite | Where-Object { $_ -in $macroSuites }).Count) {
-        throw '-DevControlMode Off/On requires fg-native, look-motion-ring, bridge-motion, adaptive-resolution, vulkan-control-mask, update, update-lifecycle, temporal-guides or temporal-opti-ffx.'
+        throw '-DevControlMode Off/On requires fg-native, look-motion-ring, bridge-motion, adaptive-resolution, vulkan-control-mask, update, update-lifecycle, temporal-guides, temporal-media or temporal-opti-ffx.'
     }
     if ($env:CL -match 'NR_NEXUS_DEV_CONTROL\b' -or $env:_CL_ -match 'NR_NEXUS_DEV_CONTROL\b') {
         throw 'Explicit DEV control mode cannot be combined with NR_NEXUS_DEV_CONTROL in CL or _CL_.'
@@ -225,6 +226,9 @@ foreach ($item in $Suite) {
         $arguments += "/I$HostRoot/external/reshade/include"
     }
     $link = $libraries
+    if ($item -eq 'temporal-media') {
+        $link += @('mf.lib','mfplat.lib','mfreadwrite.lib','mfuuid.lib','ole32.lib','user32.lib')
+    }
     if ($item -eq 'temporal-opti-ffx') {
         if (-not (Test-Path -LiteralPath (Join-Path $FidelityFxIncludeDirectory 'ffx_api/ffx_framegeneration.h'))) {
             throw 'temporal-opti-ffx requires the pinned FidelityFX 1.1.4 public headers; prepare temporal dependencies first.'
@@ -567,6 +571,8 @@ foreach ($item in $Suite) {
                     Invoke-TestProcess $exe $directory $case @("--$case") -TimeoutMilliseconds $timeout
                 }
             }
+        } elseif ($item -eq 'temporal-media') {
+            Invoke-TestProcess $exe $directory 'test' @('--cpu')
         } elseif ($item -eq 'temporal-opti-ffx') {
             Invoke-TestProcess $exe $directory 'test' @($providerFixture)
         } else {
