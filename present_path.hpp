@@ -5305,10 +5305,19 @@ inline void CancelLateBridgePresent(reshade::api::swapchain* swapchain,
   });
 }
 
+enum class OrdinaryPresentColorTurn : uint8_t {
+  PRESENT,
+  AFTER_PRODUCERS,
+  PRE_OVERLAY,
+  SDK_FORWARD,
+};
+
 inline void RunPresentPath(
     reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
-    bool auto_fallback = false, bool deferred = false,
-    bool late_bridge = false, bool* late_gap_named = nullptr) {
+    bool auto_fallback = false, OrdinaryPresentColorTurn color_turn = OrdinaryPresentColorTurn::PRESENT,
+    bool* late_gap_named = nullptr) {
+  const bool late_bridge = (color_turn == OrdinaryPresentColorTurn::PRE_OVERLAY);
+  const bool deferred = late_bridge || color_turn == OrdinaryPresentColorTurn::SDK_FORWARD;
   const auto owner_attempt = CurrentOrdinaryPresentAttempt(swapchain);
   const auto backbuffer = (swapchain != nullptr ? swapchain->get_current_back_buffer() : reshade::api::resource{});
   const auto output = (swapchain != nullptr
@@ -6329,7 +6338,7 @@ inline void RunPresentPath(
     CountNrDecline(NrDeclineReason::kPresentBusy);
     return;
   }
-  if (!stream.temporal_fg_owner && !late_bridge && !deferred && d3d11 && guides == nullptr
+  if (!stream.temporal_fg_owner && color_turn == OrdinaryPresentColorTurn::PRESENT && d3d11 && guides == nullptr
       && guides_mode == kPresentGuidesOptional && !auto_fallback
       && hook_point.load(std::memory_order_relaxed) == kHookPresent
       && fg::xefg::OrdinarySdkInactive(ordinary_access) && output && !screenshot::HasPending()) {
@@ -6583,7 +6592,7 @@ inline void OnLateBridgeOverlay(reshade::api::effect_runtime* runtime) {
   if (valid) {
     // This callback precedes ImGui's GPU draw, including when Techniques is
     // empty. Re-enter only the NR transaction, not the Present lifecycle.
-    GuardHook([&] { RunPresentPath(pending.queue, pending.swapchain, false, true, true, &gap_named); });
+    GuardHook([&] { RunPresentPath(pending.queue, pending.swapchain, false, OrdinaryPresentColorTurn::PRE_OVERLAY, &gap_named); });
   }
   if (!gap_named && pending.had_nr) present_gaps.fetch_add(1, std::memory_order_relaxed);
 }
@@ -6646,7 +6655,7 @@ inline void OnNativePresentObserved(IDXGISwapChain* swapchain, UINT flags,
     if (!PresentHookServes(false) && !pending.auto_fallback) {
       CountNrDecline(NrDeclineReason::kPresentHook);
     } else {
-      RunPresentPath(pending.queue, pending.swapchain, pending.auto_fallback, true);
+      RunPresentPath(pending.queue, pending.swapchain, pending.auto_fallback, OrdinaryPresentColorTurn::SDK_FORWARD);
     }
     native_passthrough_identity = nullptr;
     native_passthrough_input = {};

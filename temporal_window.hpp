@@ -8,6 +8,18 @@
 // feature remains usable without an NR runtime or a game SR feature.
 inline std::atomic_bool temporal_callbacks_active{true};
 
+struct Dx11PresentColorTurn {
+  reshade::api::command_queue* queue = nullptr;
+  reshade::api::swapchain* swapchain = nullptr;
+  int64_t application_started_ns = 0;
+  bool auto_fallback = false;
+};
+
+static std::shared_mutex dx11_present_color_registration_mutex;
+static std::atomic_bool dx11_present_color_registered{false};
+// Both callbacks run inside the same application Present event.
+static thread_local std::vector<Dx11PresentColorTurn> dx11_present_color_turns;
+
 static std::shared_mutex temporal_resource_device_install;
 static detour_guard::Record temporal_resource_device_record;
 static void* real_temporal_resource_device = nullptr;
@@ -39,6 +51,11 @@ static HRESULT STDMETHODCALLTYPE GetTemporalResourceDevice(
   auto* native = typed.Get();
   renodx::utils::directx::NativeFromReShadeProxy(&native);
   return native->QueryInterface(iid, output);
+}
+
+inline bool OtherFgOwnsTemporalOutput(const output_framerate::OutputIdentity& output) {
+  const auto native_mode = output_framerate::NativeMode(output);
+  return (native_mode && *native_mode != 0) || fg::xefg::Enabled(output) || NativeOwnsPresentOutput(output, nullptr);
 }
 
 inline void ObserveTemporalApplication(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
@@ -137,10 +154,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     if (previous_application != 0 && now > previous_application) {
       stream.application_interval_ms = static_cast<float>(now - previous_application) / 1'000'000.f;
     }
-    const auto native_fg_mode = output_framerate::NativeMode(output);
-    const bool other_fg = (native_fg_mode && *native_fg_mode != 0)
-                          || fg::xefg::Enabled(output) || NativeOwnsPresentOutput(output, nullptr);
-    stream.temporal_fg_owner = own_window && !other_fg;
+    stream.temporal_fg_owner = own_window && !OtherFgOwnsTemporalOutput(output);
     stream.temporal_provider_consumer = provider_consumer;
     stream.temporal_frontend = (stream.temporal_fg_owner ? reinterpret_cast<uintptr_t>(frontend) : 0);
     stream.temporal_delivery.edited = false;
@@ -241,6 +255,25 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       const InjectedCommandScope injected;
       module->capture_pre_effects11(frontend);
     }
+  }
+}
+
+inline void OnDx11PresentColor(
+    reshade::api::command_queue* queue,
+    reshade::api::swapchain* swapchain,
+    const reshade::api::rect*, const reshade::api::rect*, uint32_t, const reshade::api::rect*) {
+  const auto found = std::ranges::find_if(dx11_present_color_turns.rbegin(), dx11_present_color_turns.rend(),
+      [queue, swapchain](const Dx11PresentColorTurn& turn) { return turn.queue == queue && turn.swapchain == swapchain; });
+  if (found == dx11_present_color_turns.rend()) return;
+  const auto turn = *found;
+  dx11_present_color_turns.erase(std::next(found).base());
+  if (!temporal_callbacks_active.load(std::memory_order_acquire)
+      || shutting_down.load(std::memory_order_acquire)) return;
+
+  GuardHook([&] { ObserveTemporalApplication(queue, swapchain, turn.application_started_ns); });
+  GuardHook([&] { RunPresentPath(queue, swapchain, turn.auto_fallback, OrdinaryPresentColorTurn::AFTER_PRODUCERS); });
+  if (PresentHookServes()) {
+    last_present_steady_ns.store(SteadyNowNs(), std::memory_order_relaxed);
   }
 }
 
@@ -498,7 +531,11 @@ inline bool OnCreateTemporalDevice(reshade::api::device_api api, uint32_t&) {
 }
 
 inline void OnTemporalHostUnload() {
-  temporal_callbacks_active.store(false, std::memory_order_release);
+  {
+    std::scoped_lock lock(dx11_present_color_registration_mutex);
+    temporal_callbacks_active.store(false, std::memory_order_release);
+    dx11_present_color_registered.store(false, std::memory_order_release);
+  }
   temporal_dxgi::UninstallFactoryCallbacks();
   fg::xefg::ConfigureSourceTemporalFeed(nullptr, nullptr);
   temporal_backend::opti_ffx::Stop();

@@ -26464,6 +26464,17 @@ inline void PreloadNrRuntime(ID3D12Device* device) {
 inline std::atomic_bool dx11_source_off_device_deferred{false};
 
 inline void OnInitDevice(reshade::api::device* device) {
+  if (device != nullptr && !bridge_creating_device
+      && !dx11_present_color_registered.load(std::memory_order_acquire)) {
+    std::scoped_lock lock(dx11_present_color_registration_mutex);
+    if (temporal_callbacks_active.load(std::memory_order_acquire)
+        && !dx11_present_color_registered.load(std::memory_order_relaxed)) {
+      // Initial add-ons register their color producers before the first device.
+      // Append to the Present list here, before any app Present or ReShade FX.
+      reshade::register_event<reshade::addon_event::present>(OnDx11PresentColor);
+      dx11_present_color_registered.store(true, std::memory_order_release);
+    }
+  }
   if (device != nullptr && !bridge_creating_device && hooks_enabled.load(std::memory_order_relaxed)) {
     temporal_backend::client::Load();
     if (device->get_api() == reshade::api::device_api::d3d12
@@ -30012,23 +30023,45 @@ inline void OnPresent(
   // before RunPresentPath's turn reads unlocked_in_flight, so a game call
   // either saw it armed and locked, or is counted and drained.
   ngx_serial::armed.store(PresentHookServes() || experimental_present_chain.load());
-  if (observe_dx11_temporal) {
-    // Commit the backbuffer identity just before its first consumer, without
-    // flushing or waiting for the native video readback.
-    GuardHook([&] { ObserveTemporalApplication(queue, swapchain, dx11_application_started_ns); });
-  }
-  GuardHook([&] {
-    std::optional<fg::xefg::ScopedSourceTemporalColor> temporal_color;
-    if (queue != nullptr && swapchain != nullptr && queue->get_device() != nullptr
-        && queue->get_device()->get_api() == reshade::api::device_api::d3d12
-        && independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+  bool after_producers = false;
+  if (observe_dx11_temporal && swapchain != nullptr && temporal_device == swapchain->get_device()
+      && dx11_present_color_registered.load(std::memory_order_acquire)
+      && swapchain->get_back_buffer_count() != 0) {
+    GuardHook([&] {
+      std::shared_ptr<temporal_backend::client::Module> module;
+      {
+        std::shared_lock lock(temporal_backend::client::modules.mutex);
+        module = temporal_backend::client::modules.current;
+      }
+      const auto* frontend = reinterpret_cast<IDXGISwapChain4*>(swapchain->get_native());
+      if (module == nullptr || module->owns_frontend11 == nullptr || !module->owns_frontend11(frontend)) return;
       const auto color = swapchain->get_current_back_buffer();
       const auto output = output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), color.handle);
-      temporal_color.emplace(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()), output);
+      if (!output || OtherFgOwnsTemporalOutput(output)) return;
+      // Keep the color turn on this installed frontend when generation is
+      // toggled off. ReShade's scene producers must not overwrite NR in either mode.
+      dx11_present_color_turns.push_back({.queue = queue, .swapchain = swapchain,
+                                          .application_started_ns = dx11_application_started_ns, .auto_fallback = fg_fallback});
+      after_producers = true;
+    });
+  }
+  if (!after_producers) {
+    if (observe_dx11_temporal) {
+      GuardHook([&] { ObserveTemporalApplication(queue, swapchain, dx11_application_started_ns); });
     }
-    RunPresentPath(queue, swapchain, fg_fallback);
-    RecordStandaloneD3D12Source(queue, swapchain);
-  });
+    GuardHook([&] {
+      std::optional<fg::xefg::ScopedSourceTemporalColor> temporal_color;
+      if (queue != nullptr && swapchain != nullptr && queue->get_device() != nullptr
+          && queue->get_device()->get_api() == reshade::api::device_api::d3d12
+          && independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+        const auto color = swapchain->get_current_back_buffer();
+        const auto output = output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), color.handle);
+        temporal_color.emplace(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()), output);
+      }
+      RunPresentPath(queue, swapchain, fg_fallback);
+      RecordStandaloneD3D12Source(queue, swapchain);
+    });
+  }
   {
     std::scoped_lock lock(overlay_listener_mutex);
     // The event vector can only be changed before its sole runtime starts
