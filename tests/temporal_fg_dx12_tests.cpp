@@ -761,6 +761,10 @@ int wmain(int count, wchar_t** arguments) {
     ComPtr<ID3D11RenderTargetView> retained_target;
     require(SUCCEEDED(device11->CreateRenderTargetView(retained_texture.Get(), nullptr, &retained_target)),
             "Application-side D3D11 RTV cannot be retained");
+    D3D11_RENDER_TARGET_VIEW_DESC srgb_view{.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, .ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D};
+    ComPtr<ID3D11RenderTargetView> retained_srgb;
+    require(SUCCEEDED(device11->CreateRenderTargetView(retained_texture.Get(), &srgb_view, &retained_srgb)),
+            "Application-side native sRGB RTV is missing");
     require(swapchain->GetFrameLatencyWaitableObject() == nullptr, "Frontend exposed an unrequested physical waitable handle");
     DXGI_SWAP_CHAIN_DESC1 application_description{};
     require(SUCCEEDED(swapchain->GetDesc1(&application_description)) && application_description.Format == description11.Format,
@@ -908,9 +912,16 @@ int wmain(int count, wchar_t** arguments) {
     require(dx11_paired > 20 && dx11_midpoints > 15 && dx11_color_errors == 0 && dirty_checked == width,
             "D3D11 physical display, same-base color or dirty/scroll result missing");
 
-    require(swapchain->ResizeBuffers(3, 640, 360, description11.Format, description11.Flags) == DXGI_ERROR_INVALID_CALL,
-            "D3D11 resize allowed outstanding application buffer references");
     retained_target.Reset();
+    retained_texture.Reset();
+    require(swapchain->ResizeBuffers(3, 640, 360, description11.Format, description11.Flags) == DXGI_ERROR_INVALID_CALL,
+            "D3D11 resize allowed an outstanding sRGB RTV");
+    ComPtr<ID3D11Resource> original;
+    retained_srgb->GetResource(&original);
+    require(SUCCEEDED(swapchain->GetBuffer(0, IID_PPV_ARGS(&retained_texture))) && original.Get() == retained_texture.Get(),
+            "D3D11 failed resize replaced the held logical backbuffer");
+    original.Reset();
+    retained_srgb.Reset();
     retained_texture.Reset();
     require(swapchain->ResizeBuffers(3, 640, 360, description11.Format, description11.Flags) == S_OK,
             "D3D11 frontend/SDK resize failed after releasing app references");
@@ -919,6 +930,9 @@ int wmain(int count, wchar_t** arguments) {
     retained_texture->GetDesc(&resized11);
     require(resized11.Width == 640 && resized11.Height == 360 && resized11.Format == description11.Format,
             "D3D11 new buffer does not match application size/format");
+    require(SUCCEEDED(device11->CreateRenderTargetView(retained_texture.Get(), &srgb_view, &retained_srgb)),
+            "D3D11 resize lost the sRGB RTV contract");
+    retained_srgb.Reset();
     state11.application_color = retained_texture.Get();
     state11.guides[0] = resized_guides[0].Get();
     state11.guides[1] = resized_guides[1].Get();

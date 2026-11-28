@@ -33,14 +33,12 @@
 #include <ranges>
 #include <shared_mutex>
 #include <span>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "../detour_guard.hpp"
 #include "../temporal_media.hpp"
-#include "media_bink_dx11.hpp"
 
 namespace renodx::addons::dlss5::temporal_media::mf {
 
@@ -85,12 +83,11 @@ enum MethodKind : size_t {
   ENGINE_SHUTDOWN,
   ENGINE_BYTE_SOURCE,
   ENGINE_SEEK_EX,
-  MEDIA_DRAW,
-  MEDIA_DRAW_INDEXED,
-  MEDIA_DRAW_INSTANCED,
-  MEDIA_DRAW_INDEXED_INSTANCED,
   MEDIA_MAP,
   MEDIA_UPDATE,
+  MEDIA_COPY_REGION1,
+  MEDIA_UPDATE1,
+  MEDIA_DISCARD,
   GRAPHICS_VIEWPORTS,
   GRAPHICS_VERTEX_SHADER,
   METHOD_COUNT,
@@ -161,12 +158,11 @@ struct GraphicsDispatch {
   void* copy_region = nullptr;
   void* clear_target = nullptr;
   void* clear_view = nullptr;
-  void* draw = nullptr;
-  void* draw_indexed = nullptr;
-  void* draw_instanced = nullptr;
-  void* draw_indexed_instanced = nullptr;
   void* map = nullptr;
   void* update = nullptr;
+  void* copy_region1 = nullptr;
+  void* update1 = nullptr;
+  void* discard = nullptr;
   void* set_viewports = nullptr;
   void* set_vertex_shader = nullptr;
   bool operator==(const GraphicsDispatch&) const = default;
@@ -192,7 +188,6 @@ struct State {
   std::array<GraphicsRegistration, METHOD_SLOTS> graphics_dispatches = {};
   std::array<std::array<std::atomic<void*>, METHOD_SLOTS>, 2> binding_draw_targets = {};
   size_t next_graphics_dispatch = 0;
-  bool graphics_bink_ready = false;
   HMODULE module = nullptr;
   HMODULE engine_module = nullptr;
   Method engine_factory;
@@ -386,13 +381,13 @@ inline void QueueBody(ID3D11DeviceContext* context, ID3D11Texture2D* texture, Re
 inline bool ObserveCopy(ID3D11DeviceContext* context, ID3D11Resource* destination,
                         ID3D11Resource* source, UINT destination_subresource, UINT source_subresource,
                         const D3D11_BOX* source_box, bool whole_resource) {
-  if (!state.installed || destination == nullptr || source == nullptr || destination == source) return false;
+  if (!state.installed || destination == nullptr || source == nullptr
+      || (destination == source && (whole_resource || source_subresource == destination_subresource))) return false;
   const auto destination_handle = reinterpret_cast<uintptr_t>(destination);
   const auto source_handle = reinterpret_cast<uintptr_t>(source);
-  const bool pending = bink_d3d11::CopyLineage({source_handle, source_subresource}, {}, whole_resource);
-  if (!pending && !registry.HasBindings()) return false;
+  if (!registry.HasBindings()) return false;
   const auto source_binding = registry.Inspect({.handle = source_handle, .subresource = source_subresource}, whole_resource);
-  if (!pending && !source_binding
+  if (!source_binding
       && !registry.Inspect({.handle = destination_handle, .subresource = destination_subresource}, whole_resource)) return false;
   if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return false;
   D3D11_RESOURCE_DIMENSION source_kind = D3D11_RESOURCE_DIMENSION_UNKNOWN;
@@ -406,20 +401,22 @@ inline bool ObserveCopy(ID3D11DeviceContext* context, ID3D11Resource* destinatio
   if (src.Format != dst.Format || src.SampleDesc.Count != dst.SampleDesc.Count
       || src.SampleDesc.Quality != dst.SampleDesc.Quality || dst.Usage == D3D11_USAGE_IMMUTABLE
       || dst.Usage == D3D11_USAGE_STAGING || src.MipLevels == 0 || dst.MipLevels == 0) return false;
+  ComPtr<ID3D11Predicate> predicate;
+  if (source_binding) {
+    context->GetPredication(&predicate, nullptr);
+  }
+  // Submission of a predicated copy alone cannot establish that a known source was copied.
   bool associated = false;
   const auto transfer = [&](UINT destination_index, UINT source_index, UINT width, UINT height) {
     const Resource from{.handle = source_handle, .subresource = source_index};
     const Resource to{.handle = destination_handle, .subresource = destination_index};
     bool transferred = false;
-    if (const auto known = registry.Inspect(from)) {
+    if (const auto known = predicate ? std::nullopt : registry.Inspect(from)) {
       const auto& region = known->visible;
       if (region.x <= width && region.y <= height
           && region.width <= width - region.x && region.height <= height - region.y) {
         transferred = registry.Transfer(from, to, region, true);
       }
-    }
-    if (pending || transferred) {
-      bink_d3d11::CopyLineage(from, to);
     }
     if (transferred) {
       ++state.full_copies;
@@ -432,7 +429,7 @@ inline bool ObserveCopy(ID3D11DeviceContext* context, ID3D11Resource* destinatio
   if (whole_resource) {
     if (src.Width != dst.Width || src.Height != dst.Height || src.ArraySize != dst.ArraySize
         || src.MipLevels != dst.MipLevels) return false;
-    if (!source_binding && !pending) {
+    if (!source_binding || predicate) {
       registry.RetireImage(destination_handle);
       return false;
     }
@@ -482,7 +479,6 @@ static void STDMETHODCALLTYPE CopyRegion(ID3D11DeviceContext* context, ID3D11Res
   reinterpret_cast<Function>(state.methods[COPY_REGION][Index].real)(context, destination, destination_subresource, x, y, z,
                                                                      source, source_subresource, source_box);
   if (owned_edit) return;
-  bink_d3d11::ForgetWrite({reinterpret_cast<uintptr_t>(destination), destination_subresource});
   if (x == 0 && y == 0 && z == 0) {
     if (ObserveCopy(context, destination, source, destination_subresource, source_subresource, source_box, false)) {
       ObserveCopyContext(context);
@@ -495,9 +491,6 @@ static void STDMETHODCALLTYPE CopyResource(ID3D11DeviceContext* context, ID3D11R
                                            ID3D11Resource* source) {
   using Function = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, ID3D11Resource*);
   reinterpret_cast<Function>(state.methods[COPY_RESOURCE][Index].real)(context, destination, source);
-  if (destination != source) {
-    bink_d3d11::ForgetWrite({reinterpret_cast<uintptr_t>(destination)}, true);
-  }
   if (ObserveCopy(context, destination, source, 0, 0, nullptr, true)) {
     ObserveCopyContext(context);
   }
@@ -516,17 +509,72 @@ inline bool ObserveCopyContext(ID3D11DeviceContext* context) {
   return resource && region;
 }
 
-template <size_t Kind, size_t Index, typename... Args>
-static void STDMETHODCALLTYPE MediaDraw(ID3D11DeviceContext* context, UINT count, Args... args) {
-  using Function = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, Args...);
-  reinterpret_cast<Function>(state.methods[Kind][Index].real)(context, count, args...);
-  if constexpr (Kind == MEDIA_DRAW_INSTANCED || Kind == MEDIA_DRAW_INDEXED_INSTANCED) {
-    if (std::get<0>(std::tie(args...)) != 1u) return;
+inline std::optional<D3D11_TEXTURE2D_DESC> DescribeTexture2D(ID3D11Resource* resource) {
+  if (resource == nullptr) return {};
+  D3D11_RESOURCE_DIMENSION type{};
+  resource->GetType(&type);
+  if (type != D3D11_RESOURCE_DIMENSION_TEXTURE2D) return {};
+  D3D11_TEXTURE2D_DESC desc{};
+  static_cast<ID3D11Texture2D*>(resource)->GetDesc(&desc);
+  return desc;
+}
+
+inline std::optional<guides::Rect> TextureRegion(const D3D11_TEXTURE2D_DESC& desc, UINT subresource,
+                                                 const D3D11_BOX* box = nullptr) {
+  if (desc.MipLevels == 0 || subresource / desc.MipLevels >= desc.ArraySize) return {};
+  const auto mip = subresource % desc.MipLevels;
+  const auto width = (std::max)(1u, desc.Width >> mip);
+  const auto height = (std::max)(1u, desc.Height >> mip);
+  if (box == nullptr) return guides::Rect{.width = width, .height = height};
+  if (box->front != 0 || box->back != 1 || box->left >= box->right || box->top >= box->bottom
+      || box->right > width || box->bottom > height) return {};
+  return guides::Rect{.x = box->left, .y = box->top, .width = box->right - box->left,
+                      .height = box->bottom - box->top};
+}
+
+inline bool ObserveImmediateWrite(ID3D11DeviceContext* context) {
+  return state.installed && registry.HasBindings() && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
+}
+
+inline void RetireCovered(Resource destination, const guides::Rect& written) {
+  // A small UI write does not replace the underlying decoded image.
+  if (const auto known = registry.Inspect(destination)) {
+    const auto& visible = known->visible;
+    if (written.x <= visible.x && written.y <= visible.y
+        && written.x + written.width >= visible.x + visible.width
+        && written.y + written.height >= visible.y + visible.height) {
+      registry.Retire(destination);
+    }
   }
-  try {
-    bink_d3d11::ObserveDraw(context, count);
-  } catch (...) {
-    // Track a present body opportunistically; preserve the application's draw.
+}
+
+inline bool KnownCopyFlags(UINT flags) {
+  return flags == 0 || flags == D3D11_COPY_NO_OVERWRITE || flags == D3D11_COPY_DISCARD;
+}
+
+inline D3D11_FEATURE_DATA_D3D11_OPTIONS NativeWriteSupport(ID3D11DeviceContext* context) {
+  ComPtr<ID3D11Device> device;
+  context->GetDevice(&device);
+  D3D11_FEATURE_DATA_D3D11_OPTIONS support{};
+  if (device == nullptr
+      || FAILED(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &support, sizeof(support)))) return {};
+  return support;
+}
+
+inline void ObserveTextureUpdate(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT subresource,
+                                 const D3D11_BOX* box, const void* bytes, UINT flags) {
+  if (bytes == nullptr || !KnownCopyFlags(flags) || !ObserveImmediateWrite(context)) return;
+  const Resource written{.handle = reinterpret_cast<uintptr_t>(resource), .subresource = subresource};
+  if (!registry.Inspect(written, flags == D3D11_COPY_DISCARD)) return;
+  const auto desc = DescribeTexture2D(resource);
+  if (!desc || desc->Usage != D3D11_USAGE_DEFAULT || desc->SampleDesc.Count != 1
+      || (desc->BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0) return;
+  if (const auto region = TextureRegion(*desc, subresource, box)) {
+    if (flags == D3D11_COPY_DISCARD && NativeWriteSupport(context).FlagsForUpdateAndCopySeenByDriver) {
+      registry.RetireImage(written.handle);
+    } else {
+      RetireCovered(written, *region);
+    }
   }
 }
 
@@ -535,10 +583,13 @@ static HRESULT STDMETHODCALLTYPE MediaMap(ID3D11DeviceContext* context, ID3D11Re
                                           D3D11_MAP mode, UINT flags, D3D11_MAPPED_SUBRESOURCE* mapped) {
   using Function = HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT,
                                                 D3D11_MAPPED_SUBRESOURCE*);
-  const auto result = reinterpret_cast<Function>(state.methods[MEDIA_MAP][Index].real)(context, resource, subresource,
-                                                                                     mode, flags, mapped);
-  if (SUCCEEDED(result) && mode != D3D11_MAP_READ) {
-    bink_d3d11::ForgetWrite({reinterpret_cast<uintptr_t>(resource), subresource}, false, mode == D3D11_MAP_WRITE_DISCARD);
+  const auto result = reinterpret_cast<Function>(state.methods[MEDIA_MAP][Index].real)(
+      context, resource, subresource, mode, flags, mapped);
+  if (SUCCEEDED(result) && mode == D3D11_MAP_WRITE_DISCARD && ObserveImmediateWrite(context)) {
+    const Resource written{.handle = reinterpret_cast<uintptr_t>(resource), .subresource = subresource};
+    if (registry.Inspect(written)) {
+      registry.Retire(written);
+    }
   }
   return result;
 }
@@ -548,34 +599,88 @@ static void STDMETHODCALLTYPE MediaUpdate(ID3D11DeviceContext* context, ID3D11Re
                                           const D3D11_BOX* box, const void* bytes, UINT pitch, UINT slice_pitch) {
   using Function = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, const D3D11_BOX*,
                                             const void*, UINT, UINT);
-  reinterpret_cast<Function>(state.methods[MEDIA_UPDATE][Index].real)(context, resource, subresource,
-                                                                    box, bytes, pitch, slice_pitch);
-  bool full = box == nullptr;
-  if (box != nullptr && resource != nullptr && box->left == 0 && box->top == 0 && box->front == 0 && box->back == 1) {
-    D3D11_RESOURCE_DIMENSION type{};
-    resource->GetType(&type);
-    if (type == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
-      D3D11_TEXTURE2D_DESC shape{};
-      static_cast<ID3D11Texture2D*>(resource)->GetDesc(&shape);
-      if (shape.MipLevels != 0 && subresource < shape.MipLevels * shape.ArraySize) {
-        const auto mip = subresource % shape.MipLevels;
-        full = box->right == (std::max)(1u, shape.Width >> mip) && box->bottom == (std::max)(1u, shape.Height >> mip);
-      }
-    }
+  reinterpret_cast<Function>(state.methods[MEDIA_UPDATE][Index].real)(
+      context, resource, subresource, box, bytes, pitch, slice_pitch);
+  ObserveTextureUpdate(context, resource, subresource, box, bytes, 0);
+}
+
+template <size_t Index>
+static void STDMETHODCALLTYPE MediaUpdate1(ID3D11DeviceContext1* context, ID3D11Resource* resource, UINT subresource,
+                                           const D3D11_BOX* box, const void* bytes, UINT pitch, UINT slice_pitch, UINT flags) {
+  using Function = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext1*, ID3D11Resource*, UINT, const D3D11_BOX*,
+                                            const void*, UINT, UINT, UINT);
+  reinterpret_cast<Function>(state.methods[MEDIA_UPDATE1][Index].real)(
+      context, resource, subresource, box, bytes, pitch, slice_pitch, flags);
+  ObserveTextureUpdate(context, resource, subresource, box, bytes, flags);
+}
+
+template <size_t Index>
+static void STDMETHODCALLTYPE MediaCopyRegion1(ID3D11DeviceContext1* context, ID3D11Resource* destination,
+                                               UINT subresource, UINT x, UINT y, UINT z, ID3D11Resource* source,
+                                               UINT source_subresource, const D3D11_BOX* box, UINT flags) {
+  using Function = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext1*, ID3D11Resource*, UINT, UINT, UINT, UINT,
+                                            ID3D11Resource*, UINT, const D3D11_BOX*, UINT);
+  reinterpret_cast<Function>(state.methods[MEDIA_COPY_REGION1][Index].real)(
+      context, destination, subresource, x, y, z, source, source_subresource, box, flags);
+  if (!KnownCopyFlags(flags) || z != 0 || !ObserveImmediateWrite(context)) return;
+
+  const Resource written{.handle = reinterpret_cast<uintptr_t>(destination), .subresource = subresource};
+  const Resource read{.handle = reinterpret_cast<uintptr_t>(source), .subresource = source_subresource};
+  if (!registry.Inspect(written, flags == D3D11_COPY_DISCARD) && !registry.Inspect(read)) return;
+  const auto src = DescribeTexture2D(source);
+  const auto dst = DescribeTexture2D(destination);
+  if (!src || !dst || src->Format != dst->Format || src->SampleDesc.Count != dst->SampleDesc.Count
+      || src->SampleDesc.Quality != dst->SampleDesc.Quality || dst->Usage == D3D11_USAGE_IMMUTABLE
+      || dst->Usage == D3D11_USAGE_STAGING) return;
+  const auto from = TextureRegion(*src, source_subresource, box);
+  const auto to = TextureRegion(*dst, subresource);
+  if (!from || !to || x > to->width || y > to->height || from->width > to->width - x || from->height > to->height - y) return;
+
+  const bool same_subresource = (read == written);
+  D3D11_FEATURE_DATA_D3D11_OPTIONS support{};
+  if (same_subresource || flags == D3D11_COPY_DISCARD) {
+    support = NativeWriteSupport(context);
   }
-  bink_d3d11::ForgetWrite({reinterpret_cast<uintptr_t>(resource), subresource}, false, full);
+  const bool discard = flags == D3D11_COPY_DISCARD && support.FlagsForUpdateAndCopySeenByDriver;
+  // With no CopyWithOverlap support the runtime drops same-subresource copies even with disjoint boxes.
+  if (same_subresource && (!support.CopyWithOverlap || (!discard && x == from->x && y == from->y))) return;
+  const auto full_source = TextureRegion(*src, source_subresource);
+  if (!full_source || (src->SampleDesc.Count > 1 && (box != nullptr || x != 0 || y != 0 || *full_source != *to))) return;
+
+  if (discard) {
+    registry.RetireImage(written.handle);
+  }
+  if (x == 0 && y == 0 && *from == *full_source && *full_source == *to) {
+    if (ObserveCopy(context, destination, source, subresource, source_subresource, box, false)) {
+      ObserveCopyContext(context);
+    }
+  } else if (!discard) {
+    RetireCovered(written, {.x = x, .y = y, .width = from->width, .height = from->height});
+  }
+}
+
+template <size_t Index>
+static void STDMETHODCALLTYPE MediaDiscard(ID3D11DeviceContext1* context, ID3D11Resource* resource) {
+  using Function = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext1*, ID3D11Resource*);
+  reinterpret_cast<Function>(state.methods[MEDIA_DISCARD][Index].real)(context, resource);
+  if (!ObserveImmediateWrite(context)) return;
+  const auto handle = reinterpret_cast<uintptr_t>(resource);
+  if (!registry.Inspect({.handle = handle}, true)) return;
+  if (const auto desc = DescribeTexture2D(resource); desc && (desc->Usage == D3D11_USAGE_DEFAULT || desc->Usage == D3D11_USAGE_DYNAMIC)
+      && NativeWriteSupport(context).DiscardAPIsSeenByDriver) {
+    registry.RetireImage(handle);
+  }
 }
 
 inline void ObserveColorClear(ID3D11DeviceContext* context, ID3D11RenderTargetView* view,
                               const D3D11_RECT* rects, UINT rect_count) {
   if (!state.installed || view == nullptr || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE
-      || (!registry.HasBindings() && !bink::HasSources())) return;
+      || !registry.HasBindings()) return;
   ComPtr<ID3D11Resource> resource;
   ComPtr<ID3D11Texture2D> texture;
   view->GetResource(&resource);
   if (!resource || FAILED(resource.As(&texture))) return;
   const auto handle = reinterpret_cast<uintptr_t>(texture.Get());
-  if (rects == nullptr) { bink_d3d11::ForgetWrite({.handle = handle}, true); }
   D3D11_RENDER_TARGET_VIEW_DESC target{};
   view->GetDesc(&target);
   UINT mip = 0, first_layer = 0, layers = 1;
@@ -638,7 +743,7 @@ static void STDMETHODCALLTYPE ClearView(ID3D11DeviceContext1* context, ID3D11Vie
   using Function = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext1*, ID3D11View*, const FLOAT[4], const D3D11_RECT*, UINT);
   reinterpret_cast<Function>(state.methods[CLEAR_VIEW][Index].real)(context, view, color, rects, rect_count);
   if (!state.installed || view == nullptr || color == nullptr
-      || (!registry.HasBindings() && !bink::HasSources()) || (rects == nullptr && rect_count != 0)) return;
+      || !registry.HasBindings() || (rects == nullptr && rect_count != 0)) return;
   ComPtr<ID3D11RenderTargetView> target;
   if (SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&target)))) {
     ObserveColorClear(context, target.Get(), rects, rect_count);
@@ -652,7 +757,7 @@ inline bool ObserveGraphicsContext(ID3D11DeviceContext* context, bool initialize
 constexpr size_t VERTEX_SHADER_SLOT = 11, DRAW_INSTANCED_SLOT = 21, VIEWPORTS_SLOT = 44;
 
 inline void RefreshGraphicsAfterBinding(ID3D11DeviceContext* context, std::atomic<void*>* known_draw) noexcept {
-  if (!state.installed) return;
+  if (!state.installed || !registry.HasBindings()) return;
   const auto native_draw = (*reinterpret_cast<void***>(context))[DRAW_INSTANCED_SLOT];
   if (known_draw->load(std::memory_order_acquire) == native_draw || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
   // The first state bind can replace the entries after the protected Present
@@ -682,15 +787,16 @@ static void STDMETHODCALLTYPE SetMediaVertexShader(ID3D11DeviceContext* context,
 
 
 inline bool ObserveGraphicsContext(ID3D11DeviceContext* context, bool initialize_device) {
-  constexpr size_t CLEAR_VIEW_SLOT = 132;
+  constexpr size_t COPY_REGION1_SLOT = 115, UPDATE1_SLOT = 116, DISCARD_SLOT = 117, CLEAR_VIEW_SLOT = 132;
   ComPtr<ID3D11DeviceContext1> context1;
   context->QueryInterface(IID_PPV_ARGS(&context1));
   const auto table = *reinterpret_cast<void***>(context);
+  const auto table1 = context1 ? *reinterpret_cast<void***>(context1.Get()) : nullptr;
   const GraphicsDispatch dispatch{
       .copy_resource = table[47], .copy_region = table[46], .clear_target = table[50],
-      .clear_view = (context1 ? (*reinterpret_cast<void***>(context1.Get()))[CLEAR_VIEW_SLOT] : nullptr),
-      .draw = table[13], .draw_indexed = table[12], .draw_instanced = table[DRAW_INSTANCED_SLOT],
-      .draw_indexed_instanced = table[20], .map = table[14], .update = table[48],
+      .clear_view = (table1 ? table1[CLEAR_VIEW_SLOT] : nullptr), .map = table[14], .update = table[48],
+      .copy_region1 = (table1 ? table1[COPY_REGION1_SLOT] : nullptr),
+      .update1 = (table1 ? table1[UPDATE1_SLOT] : nullptr), .discard = (table1 ? table1[DISCARD_SLOT] : nullptr),
       .set_viewports = table[VIEWPORTS_SLOT], .set_vertex_shader = table[VERTEX_SHADER_SLOT]};
   if (!initialize_device) {
     // Native D3D11 changes these entries in place, including when ReShade
@@ -699,33 +805,28 @@ inline bool ObserveGraphicsContext(ID3D11DeviceContext* context, bool initialize
     const auto known = std::ranges::find(state.graphics_dispatches, dispatch, &GraphicsRegistration::dispatch);
     if (known != state.graphics_dispatches.end()) return known->installed;
   }
-  const bool bink_ready = bink::Install();
   bool success = ObserveCopyContext(context);
-  if (bink_ready) {
-    static const auto media_callbacks = []<size_t... Index>(std::index_sequence<Index...>) {
-      return std::array<std::array<void*, sizeof...(Index)>, 6>{
-          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&MediaDraw<MEDIA_DRAW, Index, UINT>)...},
-          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&MediaDraw<MEDIA_DRAW_INDEXED, Index, UINT, INT>)...},
-          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&MediaMap<Index>)...},
-          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&MediaUpdate<Index>)...},
-          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&MediaDraw<MEDIA_DRAW_INSTANCED, Index, UINT, UINT, UINT>)...},
-          std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&MediaDraw<MEDIA_DRAW_INDEXED_INSTANCED, Index, UINT, UINT, INT, UINT>)...}};
-    }(std::make_index_sequence<METHOD_SLOTS>{});
-
-    success &= AttachMethod(MEDIA_MAP, dispatch.map, media_callbacks[2]);
-    success &= AttachMethod(MEDIA_UPDATE, dispatch.update, media_callbacks[3]);
-    success &= AttachMethod(MEDIA_DRAW, dispatch.draw, media_callbacks[0]);
-    success &= AttachMethod(MEDIA_DRAW_INDEXED, dispatch.draw_indexed, media_callbacks[1]);
-    // ReShade's draw and draw_indexed commands forward through the instanced entries.
-    success &= AttachMethod(MEDIA_DRAW_INSTANCED, dispatch.draw_instanced, media_callbacks[4]);
-    success &= AttachMethod(MEDIA_DRAW_INDEXED_INSTANCED, dispatch.draw_indexed_instanced, media_callbacks[5]);
+  static const auto write_callbacks = []<size_t... Index>(std::index_sequence<Index...>) {
+    return std::array<std::array<void*, sizeof...(Index)>, 5>{
+        std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&MediaMap<Index>)...},
+        std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&MediaUpdate<Index>)...},
+        std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&MediaCopyRegion1<Index>)...},
+        std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&MediaUpdate1<Index>)...},
+        std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&MediaDiscard<Index>)...}};
+  }(std::make_index_sequence<METHOD_SLOTS>{});
+  success &= AttachMethod(MEDIA_MAP, dispatch.map, write_callbacks[0]);
+  success &= AttachMethod(MEDIA_UPDATE, dispatch.update, write_callbacks[1]);
+  if (context1 != nullptr) {
+    success &= AttachMethod(MEDIA_COPY_REGION1, dispatch.copy_region1, write_callbacks[2]);
+    success &= AttachMethod(MEDIA_UPDATE1, dispatch.update1, write_callbacks[3]);
+    success &= AttachMethod(MEDIA_DISCARD, dispatch.discard, write_callbacks[4]);
   }
   static const auto clear_callbacks = []<size_t... Index>(std::index_sequence<Index...>) {
     return std::array<std::array<void*, sizeof...(Index)>, 2>{
         std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&ClearTarget<Index>)...},
         std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&ClearView<Index>)...}};
   }(std::make_index_sequence<METHOD_SLOTS>{});
-  if (bink_ready || registry.HasBindings()) {
+  {
     static const auto binding_callbacks = []<size_t... Index>(std::index_sequence<Index...>) {
       return std::array<std::array<void*, sizeof...(Index)>, 2>{
           std::array<void*, sizeof...(Index)>{reinterpret_cast<void*>(&SetMediaViewports<Index>)...},
@@ -741,25 +842,13 @@ inline bool ObserveGraphicsContext(ID3D11DeviceContext* context, bool initialize
   {
     std::unique_lock lock(state.hooks_mutex);
     if (!state.installed) return false;
-    if (bink_ready && !state.graphics_bink_ready) {
-      state.graphics_dispatches = {};
-      state.next_graphics_dispatch = 0;
-      state.graphics_bink_ready = true;
-      for (auto& targets : state.binding_draw_targets) {
-        for (auto& target : targets) {
-          target.store(nullptr, std::memory_order_release);
-        }
-      }
-    }
-    if (bink_ready == state.graphics_bink_ready) {
-      const auto known = std::ranges::find(state.graphics_dispatches, dispatch, &GraphicsRegistration::dispatch);
-      if (known != state.graphics_dispatches.end()) {
-        known->installed = success;
-      } else {
-        // Keep the result even for a refused target; do not retry Detours in
-        // every Present. The next explicit device registration may retry.
-        state.graphics_dispatches[state.next_graphics_dispatch++ % state.graphics_dispatches.size()] = {dispatch, success};
-      }
+    const auto known = std::ranges::find(state.graphics_dispatches, dispatch, &GraphicsRegistration::dispatch);
+    if (known != state.graphics_dispatches.end()) {
+      known->installed = success;
+    } else {
+      // Keep the result even for a refused target; do not retry Detours in
+      // every Present. The next explicit device registration may retry.
+      state.graphics_dispatches[state.next_graphics_dispatch++ % state.graphics_dispatches.size()] = {dispatch, success};
     }
   }
   return success;
@@ -963,12 +1052,11 @@ inline bool ObserveDevice(ID3D11Device* device) {
 
 // The caller supplies the real native device. Queued body copies never block
 // the game: an unfinished staging resource stays queued until a later poll.
-inline uint32_t PollBody(ID3D11Device* device, Resource priority_target = {}) {
-  bink_d3d11::Poll(device, priority_target);
+inline uint32_t PollBody(ID3D11Device* device) {
   auto& state = internal::state;
   if (device == nullptr || !state.installed) return 0;
   const bool pending = state.bodies_pending.load(std::memory_order_acquire) != 0;
-  if (!pending && !registry.HasBindings() && !bink::HasSources()) return 0;
+  if (!pending && !registry.HasBindings()) return 0;
   ComPtr<ID3D11DeviceContext> context;
   device->GetImmediateContext(&context);
   if (!context) return 0;
@@ -1055,7 +1143,6 @@ inline uint32_t PollBody(ID3D11Device* device, Resource priority_target = {}) {
 }
 
 inline void RetireBodyDevice(ID3D11Device* device) {
-  bink_d3d11::Retire(device);
   const auto handle = reinterpret_cast<uintptr_t>(device);
   auto& state = internal::state;
   decltype(state.body_slots) retired;
@@ -1691,7 +1778,6 @@ inline void Uninstall() {
   std::unique_lock lock(state.hooks_mutex);
   state.graphics_dispatches = {};
   state.next_graphics_dispatch = 0;
-  state.graphics_bink_ready = false;
   for (auto& targets : state.binding_draw_targets) {
     for (auto& target : targets) {
       target.store(nullptr, std::memory_order_release);
@@ -1723,8 +1809,6 @@ inline void Uninstall() {
   const auto module = std::exchange(state.module, nullptr);
   const auto engine_module = std::exchange(state.engine_module, nullptr);
   lock.unlock();
-  bink::Shutdown();
-  bink_d3d11::Retire(nullptr);
   if (engine_module != nullptr) FreeLibrary(engine_module);
   if (module != nullptr) FreeLibrary(module);
 }

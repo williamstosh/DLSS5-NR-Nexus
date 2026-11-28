@@ -38043,9 +38043,6 @@ inline void RegisterReShadeCallbacks() {
   reshade::register_event<reshade::addon_event::init_resource_view>(internal::RememberMediaColorView);
   reshade::register_event<reshade::addon_event::destroy_resource>(
       +[](reshade::api::device* device, reshade::api::resource resource) {
-        if (device != nullptr && device->get_api() == reshade::api::device_api::d3d11) {
-          temporal_media::bink_d3d11::ForgetWrite({static_cast<uintptr_t>(resource.handle)}, true);
-        }
         temporal_media::registry.RetireImage(static_cast<uintptr_t>(resource.handle));
         internal::ForgetMediaColorResource(device, resource);
       });

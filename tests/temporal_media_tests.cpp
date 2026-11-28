@@ -509,6 +509,64 @@ int wmain(int argc, wchar_t** argv) {
     renodx::addons::dlss5::detour_guard::Detach(chain_hook);
     context->CopyResource(rgba_copy.Get(), rgba.Get());
     check(media::registry.Inspect(copied_rgb).has_value(), "media observer still works after other observer detaches");
+    ComPtr<ID3D11DeviceContext1> context1;
+    if (!hr_check(context.As(&context1), "native Context1 for published media writes")) return;
+    D3D11_FEATURE_DATA_D3D11_OPTIONS write_support{};
+    if (!hr_check(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &write_support, sizeof(write_support)),
+                  "native Context1 write capability")) return;
+    const auto read_rgb = [&]() -> std::vector<BYTE> {
+      context->CopyResource(rgba_staging.Get(), rgba_copy.Get());
+      D3D11_MAPPED_SUBRESOURCE mapped{};
+      if (!hr_check(context->Map(rgba_staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Context1 RGB output readback")) return {};
+      std::vector<BYTE> pixels(128 * 96 * 4);
+      for (size_t y = 0; y < 96; ++y) {
+        const auto* row = static_cast<const BYTE*>(mapped.pData) + y * mapped.RowPitch;
+        std::copy_n(row, 128 * 4, pixels.data() + y * 128 * 4);
+      }
+      context->Unmap(rgba_staging.Get(), 0);
+      return pixels;
+    };
+    const media::Resource original_rgb{.handle = reinterpret_cast<uintptr_t>(rgba.Get())};
+    const auto public_color = media::registry.Inspect(original_rgb);
+    if (!public_color) {
+      check(false, "public converted source still bound before Context1 copy");
+      return;
+    }
+    const auto same_public_frame = [&] {
+      const auto copied = media::registry.Inspect(copied_rgb);
+      return copied && copied->metadata.public_pts && copied->metadata.source == public_color->metadata.source
+             && copied->metadata.sample == public_color->metadata.sample
+             && copied->metadata.time.ticks == public_color->metadata.time.ticks;
+    };
+    const auto original_pixels = read_rgb();
+    context->CopyResource(rgba_copy.Get(), unrelated_color.Get());
+    context1->CopySubresourceRegion1(rgba_copy.Get(), 0, 0, 0, 0, rgba.Get(), 0, nullptr, 0);
+    check(same_public_frame() && !original_pixels.empty() && read_rgb() == original_pixels,
+          "native CopySubresourceRegion1 propagates the public PTS and actual copied RGB");
+
+    const D3D11_BOX empty_box{.left = 2, .top = 0, .front = 0, .right = 2, .bottom = 2, .back = 1};
+    const D3D11_BOX overlay_box{.left = 0, .top = 0, .front = 0, .right = 4, .bottom = 4, .back = 1};
+    const std::vector<BYTE> replacement(128 * 96 * 4, 0xF3);
+    context1->UpdateSubresource1(rgba_copy.Get(), 0, &empty_box, replacement.data(), 128 * 4, 0, 0);
+    check(same_public_frame() && read_rgb() == original_pixels, "native empty Context1 update does not change identity or pixels");
+    context1->UpdateSubresource1(rgba_copy.Get(), 0, &overlay_box, replacement.data(), 128 * 4, 0, 0);
+    const auto overlay_pixels = read_rgb();
+    check(same_public_frame() && !overlay_pixels.empty() && overlay_pixels != original_pixels && overlay_pixels.front() == 0xF3,
+          "native small Context1 overlay changes pixels without replacing public video");
+    context1->UpdateSubresource1(rgba_copy.Get(), 0, nullptr, replacement.data(), 128 * 4, 0, 0);
+    check(!media::registry.Inspect(copied_rgb) && read_rgb() == replacement,
+          "native full CPU upload removes stale public PTS without assigning one");
+
+    context->CopyResource(rgba_copy.Get(), rgba.Get());
+    context->UpdateSubresource(unrelated_color.Get(), 0, nullptr, replacement.data(), 128 * 4, 0);
+    context1->CopySubresourceRegion1(rgba_copy.Get(), 0, 0, 0, 0, unrelated_color.Get(), 0, nullptr, 0);
+    check(!media::registry.Inspect(copied_rgb) && read_rgb() == replacement,
+          "unrelated native Context1 copy invalidates an old public source");
+    context->CopyResource(rgba_copy.Get(), rgba.Get());
+    context1->DiscardResource(rgba_copy.Get());
+    check(media::registry.Inspect(copied_rgb).has_value() == (write_support.DiscardAPIsSeenByDriver == FALSE)
+              && media::registry.Inspect(original_rgb).has_value(),
+          "native resource discard affects only destination identity and respects driver capability");
     const auto old = native_sequence.pair.current;
     PROPVARIANT zero = {};
     zero.vt = VT_I8;

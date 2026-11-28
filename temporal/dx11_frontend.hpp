@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "../temporal_dxgi_native.hpp"
 #include "fg_dx12.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::dx11_frontend {
@@ -56,6 +57,14 @@ struct SharedScene {
   ComPtr<ID3D11RenderTargetView> target;
   uint64_t read_completed = 0;
 };
+struct BufferAllocation {
+  ComPtr<IDXGISwapChain1> sdr_storage;
+  std::vector<ApplicationBuffer> application_buffers;
+  ComPtr<ID3D11Texture2D> raw_color;
+  ComPtr<ID3D11ShaderResourceView> raw_view;
+  std::array<SharedScene, 2> scenes;
+  bool expand_bgra = false;
+};
 struct CopySlot {
   ComPtr<ID3D12CommandAllocator> allocator;
   ComPtr<ID3D12GraphicsCommandList> commands;
@@ -82,6 +91,7 @@ class Frontend final : public IDXGISwapChain4 {
   ComPtr<ID3D11RasterizerState> rasterizer;
   ComPtr<ID3D11Texture2D> raw_color;
   ComPtr<ID3D11ShaderResourceView> raw_view;
+  ComPtr<IDXGISwapChain1> sdr_storage;
   std::vector<ApplicationBuffer> application_buffers;
   std::array<SharedScene, 2> scenes;
   SharedScene pre_effects;
@@ -90,7 +100,7 @@ class Frontend final : public IDXGISwapChain4 {
   std::array<CopySlot, 8> copy_slots;
   uint32_t previous_scene = 0;
   uint64_t generation = 1, application_sequence = 0, ready_value = 0, completed_value = 0;
-  bool pending = false, sequence_preserved = false, expand_bgra = false;
+  bool pending = false, expand_bgra = false;
   Dx11SourceFrame pending_source;
   WindowReceiptDx12 pending_receipt;
   uint64_t pending_callback_revision = 0;
@@ -184,6 +194,10 @@ class Frontend final : public IDXGISwapChain4 {
     const D3D11_RASTERIZER_DESC rasterization{.FillMode = D3D11_FILL_SOLID, .CullMode = D3D11_CULL_NONE, .DepthClipEnable = TRUE, .ScissorEnable = TRUE};
     if (FAILED(initialization = device11->CreateSamplerState(&sampling, &sampler))
         || FAILED(initialization = device11->CreateRasterizerState(&rasterization, &rasterizer))) return;
+    if (!ResolveExtent(&description)) {
+      initialization = DXGI_ERROR_INVALID_CALL;
+      return;
+    }
     physical_description = description;
     // The application writes its own D3D11 textures; the DX12 chain only presents the finished color.
     physical_description.BufferUsage &= ~DXGI_USAGE_UNORDERED_ACCESS;
@@ -197,7 +211,10 @@ class Frontend final : public IDXGISwapChain4 {
       case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: physical_description.Format = DXGI_FORMAT_R8G8B8A8_UNORM; break;
       default:                              break;
     }
-    if (!CreateBuffers()) return;
+    BufferAllocation initial_buffers;
+    initialization = AllocateBuffers(description, physical_description, false, &initial_buffers);
+    if (FAILED(initialization)) return;
+    AdoptBuffers(std::move(initial_buffers), false);
     auto creation = information.window;
     creation.description = &physical_description;
     if (NexusTemporalCreateWindowDx12(&creation, &window_owner, &physical) != WindowResult::READY) {
@@ -229,16 +246,21 @@ class Frontend final : public IDXGISwapChain4 {
     }
   }
 
-  void ReleaseBuffers(bool retain_shared_scenes = false) {
-    application_buffers.clear();
-    raw_color.Reset();
-    raw_view.Reset();
+  void AdoptBuffers(BufferAllocation&& next, bool retain_shared_scenes) {
+    application_buffers = std::move(next.application_buffers);
+    sdr_storage = std::move(next.sdr_storage);
+    raw_color = std::move(next.raw_color);
+    raw_view = std::move(next.raw_view);
+    expand_bgra = next.expand_bgra;
     if (!retain_shared_scenes) {
-      for (auto& scene : scenes) {
-        scene = {};
-      }
+      scenes = std::move(next.scenes);
       pre_effects = {};
     }
+    previous_scene = 0;
+    ClearApplicationAttempt();
+  }
+
+  void ClearApplicationAttempt() {
     pre_effects_attempt = 0;
     pre_effects_value = 0;
     pending_source = {};
@@ -247,9 +269,9 @@ class Frontend final : public IDXGISwapChain4 {
     pending = false;
   }
 
-  HRESULT InitializeSharedScene(SharedScene* scene) {
+  HRESULT InitializeSharedScene(const DXGI_SWAP_CHAIN_DESC1& output, SharedScene* scene) {
     const D3D11_TEXTURE2D_DESC scene_description{
-        .Width = physical_description.Width, .Height = physical_description.Height, .MipLevels = 1, .ArraySize = 1, .Format = physical_description.Format, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, .MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED};
+        .Width = output.Width, .Height = output.Height, .MipLevels = 1, .ArraySize = 1, .Format = output.Format, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, .MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED};
     SharedScene initialized;
     auto result = device11->CreateTexture2D(&scene_description, nullptr, &initialized.image11);
     if (FAILED(result)) return result;
@@ -275,6 +297,17 @@ class Frontend final : public IDXGISwapChain4 {
     } else {
       context11->CopyResource(output, application_color);
     }
+  }
+
+  void CopyResizeColor(ID3D11Texture2D* destination, ID3D11Texture2D* source) {
+    // The private resize snapshot and rollback must not be predicated on
+    // the application's query. Leave its original setting on the context.
+    ComPtr<ID3D11Predicate> predicate;
+    BOOL predicate_value = FALSE;
+    context11->GetPredication(&predicate, &predicate_value);
+    if (predicate != nullptr) context11->SetPredication(nullptr, FALSE);
+    context11->CopyResource(destination, source);
+    if (predicate != nullptr) context11->SetPredication(predicate.Get(), predicate_value);
   }
 
   void DrawEncodedColor(const SharedScene& scene, uint32_t count, const RECT* dirty_rects) {
@@ -311,70 +344,113 @@ class Frontend final : public IDXGISwapChain4 {
     context11->SwapDeviceContextState(application_state.Get(), nullptr);
   }
 
-  bool CreateBuffers() {
-    RECT client{};
-    if (description.Width == 0 || description.Height == 0) {
-      GetClientRect(window_handle, &client);
-      if (description.Width == 0) description.Width = client.right;
-      if (description.Height == 0) description.Height = client.bottom;
+  HRESULT CreateSdrBuffer(const D3D11_TEXTURE2D_DESC& buffer_description, BufferAllocation* next, ApplicationBuffer* buffer) {
+    ComPtr<IDXGIDevice> dxgi;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<IDXGIFactory2> composition_factory;
+    HRESULT result = S_OK;
+    if (FAILED(result = device11.As(&dxgi)) || FAILED(result = dxgi->GetAdapter(&adapter))
+        || FAILED(result = adapter->GetParent(IID_PPV_ARGS(&composition_factory)))) return result;
+    // ReShade wraps the live Composition slot as well. Use the system
+    // implementation so this private allocation has no host runtime.
+    using CreateComposition = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, const DXGI_SWAP_CHAIN_DESC1*, IDXGIOutput*, IDXGISwapChain1**);
+    const auto create = reinterpret_cast<CreateComposition>(temporal_dxgi::NativeFactoryMethod(composition_factory.Get(), 24, true));
+    if (create == nullptr) return E_NOINTERFACE;
+    const DXGI_SWAP_CHAIN_DESC1 storage_description{
+        .Width = buffer_description.Width,
+        .Height = buffer_description.Height,
+        .Format = buffer_description.Format,
+        .SampleDesc = {1, 0},
+        .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT
+                       | ((buffer_description.BindFlags & D3D11_BIND_UNORDERED_ACCESS) != 0 ? DXGI_USAGE_UNORDERED_ACCESS : 0u),
+        .BufferCount = 2,
+        .Scaling = DXGI_SCALING_STRETCH,
+        .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        .AlphaMode = DXGI_ALPHA_MODE_IGNORE};
+    // A true DXGI backbuffer supports both the app's default UNORM RTV and
+    // ReShade's explicit sRGB view. Never attach or present this chain.
+    result = create(composition_factory.Get(), device11.Get(), &storage_description, nullptr, &next->sdr_storage);
+    if (FAILED(result)) return result;
+    result = next->sdr_storage->GetBuffer(0, IID_PPV_ARGS(&buffer->texture));
+    if (FAILED(result)) return result;
+    D3D11_TEXTURE2D_DESC actual{};
+    buffer->texture->GetDesc(&actual);
+    return ((actual.BindFlags & buffer_description.BindFlags) == buffer_description.BindFlags ? S_OK : E_FAIL);
+  }
+
+  bool ResolveExtent(DXGI_SWAP_CHAIN_DESC1* requested) const {
+    if (requested->Width == 0 || requested->Height == 0) {
+      RECT area{};
+      if (!GetClientRect(window_handle, &area)) return false;
+      if (requested->Width == 0) requested->Width = area.right;
+      if (requested->Height == 0) requested->Height = area.bottom;
     }
-    physical_description.Width = description.Width;
-    physical_description.Height = description.Height;
-    sequence_preserved = description.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
-                         || description.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL;
-    expand_bgra = description.Format == DXGI_FORMAT_B8G8R8A8_UNORM
-                  || description.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    return requested->Width != 0 && requested->Height != 0;
+  }
+
+  HRESULT AllocateBuffers(const DXGI_SWAP_CHAIN_DESC1& requested, const DXGI_SWAP_CHAIN_DESC1& output,
+                          bool retain_shared_scenes, BufferAllocation* next) {
+    const bool preserve_sequence = requested.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
+                                  || requested.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL;
+    next->expand_bgra = requested.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+                       || requested.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     const D3D11_TEXTURE2D_DESC application_description{
-        .Width = description.Width,
-        .Height = description.Height,
+        .Width = requested.Width,
+        .Height = requested.Height,
         .MipLevels = 1,
         .ArraySize = 1,
-        .Format = description.Format,
-        .SampleDesc = description.SampleDesc,
+        .Format = requested.Format,
+        .SampleDesc = requested.SampleDesc,
         .Usage = D3D11_USAGE_DEFAULT,
         .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE
-                     | ((description.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS) != 0 ? D3D11_BIND_UNORDERED_ACCESS : 0u),
-        .MiscFlags = ((description.Flags & DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE) != 0 ? D3D11_RESOURCE_MISC_GDI_COMPATIBLE : 0u)};
+                     | ((requested.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS) != 0 ? D3D11_BIND_UNORDERED_ACCESS : 0u),
+        .MiscFlags = ((requested.Flags & DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE) != 0 ? D3D11_RESOURCE_MISC_GDI_COMPATIBLE : 0u)};
     try {
-      application_buffers.resize(sequence_preserved ? std::max(1u, description.BufferCount) : 1u);
+      next->application_buffers.resize(preserve_sequence ? std::max(1u, requested.BufferCount) : 1u);
     } catch (const std::bad_alloc&) {
-      initialization = E_OUTOFMEMORY;
-      return false;
+      return E_OUTOFMEMORY;
     }
-    for (size_t index = 0; index < application_buffers.size(); ++index) {
+    for (size_t index = 0; index < next->application_buffers.size(); ++index) {
       auto buffer_description = application_description;
+      auto& buffer = next->application_buffers[index];
       if (index != 0) {
         buffer_description.BindFlags &= ~(D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS);
         buffer_description.MiscFlags = 0;
       }
-      if (FAILED(initialization = device11->CreateTexture2D(&buffer_description, nullptr, &application_buffers[index].texture))) return false;
+      const bool native_sdr_buffer = index == 0 && !requested.Stereo && buffer_description.MiscFlags == 0
+                                     && buffer_description.SampleDesc.Count == 1 && buffer_description.SampleDesc.Quality == 0
+                                     && (buffer_description.Format == DXGI_FORMAT_R8G8B8A8_UNORM
+                                         || buffer_description.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
+      const auto result = (native_sdr_buffer ? CreateSdrBuffer(buffer_description, next, &buffer)
+                                            : device11->CreateTexture2D(&buffer_description, nullptr, &buffer.texture));
+      if (FAILED(result)) return result;
     }
-    if (expand_bgra || application_buffers.size() > 1) {
+    if (next->expand_bgra || next->application_buffers.size() > 1) {
       auto raw_description = application_description;
       raw_description.SampleDesc = {1, 0};
       raw_description.MiscFlags = 0;
       raw_description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-      if (expand_bgra) {
+      if (next->expand_bgra) {
         raw_description.Format = DXGI_FORMAT_B8G8R8A8_TYPELESS;
       }
-      if (FAILED(initialization = device11->CreateTexture2D(&raw_description, nullptr, &raw_color))) return false;
-      if (expand_bgra) {
+      auto result = device11->CreateTexture2D(&raw_description, nullptr, &next->raw_color);
+      if (FAILED(result)) return result;
+      if (next->expand_bgra) {
         const D3D11_SHADER_RESOURCE_VIEW_DESC view{
             .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = {.MostDetailedMip = 0, .MipLevels = 1}};
-        if (FAILED(initialization = device11->CreateShaderResourceView(raw_color.Get(), &view, &raw_view))) return false;
+        result = device11->CreateShaderResourceView(next->raw_color.Get(), &view, &next->raw_view);
+        if (FAILED(result)) return result;
       }
     }
-    for (auto& scene : scenes) {
-      if (scene.image12 == nullptr) {
-        initialization = InitializeSharedScene(&scene);
-        if (FAILED(initialization)) return false;
+    if (!retain_shared_scenes) {
+      for (auto& scene : next->scenes) {
+        const auto result = InitializeSharedScene(output, &scene);
+        if (FAILED(result)) return result;
         const float black[]{0.f, 0.f, 0.f, 1.f};
         context11->ClearRenderTargetView(scene.target.Get(), black);
       }
     }
-    previous_scene = 0;
-    pending = false;
-    return true;
+    return S_OK;
   }
 
   ~Frontend() {
@@ -388,7 +464,8 @@ class Frontend final : public IDXGISwapChain4 {
     // this primary reference is dropped, until the matching owner is drained.
     physical.Reset();
     if (window_owner != nullptr) NexusTemporalDestroyWindowDx12(window_owner);
-    ReleaseBuffers();
+    application_buffers.clear();
+    sdr_storage.Reset();
   }
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** value) override {
@@ -449,7 +526,7 @@ class Frontend final : public IDXGISwapChain4 {
         || application_buffers[0].texture == nullptr) return false;
     const auto attempt = application_sequence + 1;
     if (pre_effects_attempt == attempt) return true;
-    if (pre_effects.image12 == nullptr && FAILED(InitializeSharedScene(&pre_effects))) return false;
+    if (pre_effects.image12 == nullptr && FAILED(InitializeSharedScene(physical_description, &pre_effects))) return false;
     if (pre_effects.read_completed != 0 && FAILED(context11->Wait(completed11.Get(), pre_effects.read_completed))) return false;
     auto* application_color = application_buffers[0].texture.Get();
     if (expand_bgra) {
@@ -696,13 +773,14 @@ class Frontend final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) override {
     std::unique_lock lock(frame_mutex);
     frame_condition.wait(lock, [&] { return !frame_active && !resizing; });
-    for (const auto& buffer : application_buffers) {
-      if (buffer.texture == nullptr) continue;
-      buffer.texture->AddRef();
-      if (buffer.texture->Release() != 1) return DXGI_ERROR_INVALID_CALL;
-    }
     if (((description.Flags ^ flags) & (DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)) != 0) {
       return DXGI_ERROR_INVALID_CALL;
+    }
+    for (size_t index = (sdr_storage != nullptr ? 1 : 0); index < application_buffers.size(); ++index) {
+      const auto& texture = application_buffers[index].texture;
+      if (texture == nullptr) continue;
+      texture->AddRef();
+      if (texture->Release() != 1) return DXGI_ERROR_INVALID_CALL;
     }
     auto requested = description;
     if (count != 0) requested.BufferCount = count;
@@ -710,53 +788,80 @@ class Frontend final : public IDXGISwapChain4 {
     requested.Height = height;
     if (format != DXGI_FORMAT_UNKNOWN) requested.Format = format;
     requested.Flags = flags;
-    auto physical_format = requested.Format;
-    if (physical_format == DXGI_FORMAT_B8G8R8A8_UNORM || physical_format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-        || physical_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
-      physical_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (!ResolveExtent(&requested)) return DXGI_ERROR_INVALID_CALL;
+    auto output = physical_description;
+    output.Width = requested.Width;
+    output.Height = requested.Height;
+    output.BufferCount = std::max(2u, requested.BufferCount);
+    output.Flags = requested.Flags & ~DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE;
+    output.Format = requested.Format;
+    if (output.Format == DXGI_FORMAT_B8G8R8A8_UNORM || output.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        || output.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
+      output.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     }
+    const bool retain_shared_scenes = output.Width == physical_description.Width
+                                      && output.Height == physical_description.Height && output.Format == physical_description.Format;
     resizing = true;
     lock.unlock();
+    const auto finish = [&](int*) {
+      {
+        std::unique_lock finish_lock(frame_mutex);
+        resizing = false;
+      }
+      frame_condition.notify_all();
+    };
+    int resize_token = 0;
+    const auto resize_scope = std::unique_ptr<int, decltype(finish)>(&resize_token, finish);
+
+    // The physical owner cannot be rolled back reliably after it accepts a
+    // resize. First make all app-side allocations for the same final extent.
+    BufferAllocation next;
+    auto result = AllocateBuffers(requested, output, retain_shared_scenes, &next);
+    if (FAILED(result)) return result;
+
+    ComPtr<ID3D11Texture2D> old_color;
+    if (sdr_storage != nullptr) {
+      // Native DXGI is the authority for indirect view references. If it
+      // accepts this probe, the old pixels can outlive the old COM allocation.
+      // One temporary snapshot, only during Resize, keeps a real driver's
+      // later refusal from replacing the current drawable image with zeros.
+      auto& texture = application_buffers[0].texture;
+      D3D11_TEXTURE2D_DESC snapshot{};
+      texture->GetDesc(&snapshot);
+      snapshot.BindFlags = 0;
+      snapshot.MiscFlags = 0;
+      result = device11->CreateTexture2D(&snapshot, nullptr, &old_color);
+      if (FAILED(result)) return result;
+      CopyResizeColor(old_color.Get(), texture.Get());
+      texture.Reset();
+      result = sdr_storage->ResizeBuffers(0, description.Width, description.Height, DXGI_FORMAT_UNKNOWN, 0);
+      const auto reacquire = sdr_storage->GetBuffer(0, IID_PPV_ARGS(&texture));
+      if (FAILED(result)) return result;
+      if (FAILED(reacquire)) return reacquire;
+    }
+
     WaitForCopies();
     NexusTemporalBeginWindowResizeDx12(window_owner);
-    const auto result = physical->ResizeBuffers(std::max(2u, requested.BufferCount), width, height, physical_format,
-                                                flags & ~DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE);
-    if (SUCCEEDED(result) && (requested.Width == 0 || requested.Height == 0)) {
-      DXGI_SWAP_CHAIN_DESC1 applied{};
-      if (SUCCEEDED(physical->GetDesc1(&applied))) {
-        if (requested.Width == 0) {
-          requested.Width = applied.Width;
-        }
-        if (requested.Height == 0) {
-          requested.Height = applied.Height;
-        }
-      }
-    }
+    result = physical->ResizeBuffers(output.BufferCount, output.Width, output.Height, output.Format, output.Flags);
     lock.lock();
     if (SUCCEEDED(result)) {
-      // The app buffers are invalidated on every resize. A mode update can
-      // keep the already drained cross-API slots when their shape is unchanged.
-      const bool retain_shared_scenes = (requested.Width == physical_description.Width
-                                         && requested.Height == physical_description.Height
-                                         && physical_format == physical_description.Format);
       description = requested;
-      physical_description.Format = physical_format;
-      ReleaseBuffers(retain_shared_scenes);
-      initialization = S_OK;
-      if (!CreateBuffers()) ReleaseBuffers();
+      physical_description = output;
+      AdoptBuffers(std::move(next), retain_shared_scenes);
       ++generation;
       application_sequence = 0;
+    } else if (old_color != nullptr) {
+      // No application references survived the native probe, but its extent
+      // and content still belong to the original physical window on failure.
+      // Keep the accepted base for dirty/scroll; invalidate only the old read.
+      CopyResizeColor(application_buffers[0].texture.Get(), old_color.Get());
+      ClearApplicationAttempt();
+      ++generation;
     }
-    const auto actual_result = (FAILED(result) ? result : initialization);
     const auto resize_color_space = color_space;
     lock.unlock();
-    // The application resize succeeded independently of rebuilding the FI feature.
     NexusTemporalEndWindowResizeDx12(window_owner, resize_color_space);
-    lock.lock();
-    resizing = false;
-    lock.unlock();
-    frame_condition.notify_all();
-    return actual_result;
+    return result;
   }
   HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags,
                                            const UINT*, IUnknown* const* queues) override {

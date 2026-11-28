@@ -13,6 +13,7 @@
       "sources": [
         ["temporal_guides.hpp", "Observation Observe("],
         ["temporal_guides.hpp", "inline Selection Select("],
+        ["temporal/media_mf.hpp", "static void STDMETHODCALLTYPE MediaCopyRegion1("],
         ["temporal_window.hpp", "inline void ObserveTemporalApplication("],
         ["present_path.hpp", "target.temporal_source_generation = stream.temporal_epoch;"]
       ],
