@@ -81,6 +81,7 @@ struct Pending {
   std::array<Target, 4> targets;
   std::array<ColorReadback, 4> latest_color;
   std::array<ColorReadback, 4> forward_from;
+  std::array<ColorReadback, 4> forward_result;
   std::optional<PublishedView> forwarded;
   int64_t submitted_ns = 0;
   bool valid_inputs = false;
@@ -243,6 +244,12 @@ inline void DropTarget(Pending* pending, size_t index) {
   pending->targets[index] = {};
   pending->latest_color[index] = {};
   pending->forward_from[index] = {};
+  pending->forward_result[index] = {};
+}
+
+inline bool Overlaps(const guides::Rect& lhs, const guides::Rect& rhs) {
+  return lhs.x < rhs.x + rhs.width && rhs.x < lhs.x + lhs.width
+         && lhs.y < rhs.y + rhs.height && rhs.y < lhs.y + lhs.height;
 }
 
 inline void PublishTargets(ID3D11DeviceContext* context, const Pending& pending, const Material& material) {
@@ -259,9 +266,13 @@ inline void PublishTargets(ID3D11DeviceContext* context, const Pending& pending,
     if (FAILED(ReadColor(context, output_color, &visible.rendered))) continue;
     if (source_color.texture) {
       Samples source_pixels{};
+      Samples composed_pixels = visible.rendered;
+      const auto& composed_color = pending.forward_result[index];
       if (FAILED(ReadColor(context, source_color, &source_pixels))
+          || (composed_color.texture && FAILED(ReadColor(context, composed_color, &composed_pixels)))
           || !SimilarStructure(material.rendered, source_pixels)
-          || !SimilarStructure(source_pixels, visible.rendered)) continue;
+          || !SimilarStructure(source_pixels, composed_pixels)
+          || (composed_color.texture && ReplacedBody(material.decoded, composed_pixels, visible.rendered))) continue;
     } else if (ReplacedBody(material.decoded, material.rendered, visible.rendered)) {
       continue;
     }
@@ -473,6 +484,7 @@ inline bool PendingCopy(Resource source, Resource destination, bool whole_image 
       const auto source_index = static_cast<size_t>(origin - read.targets.begin());
       read.latest_color[dest_index] = read.latest_color[source_index];
       read.forward_from[dest_index] = read.forward_from[source_index];
+      read.forward_result[dest_index] = read.forward_result[source_index];
       tracked = true;
     }
   }
@@ -732,7 +744,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
       if (read.completion == nullptr || read.device != device_key || (read.marks.empty() && !read.forwarded)) continue;
       for (size_t i = 0; i < read.targets.size(); ++i) {
         const auto& drawn = read.targets[i];
-        if (drawn.resource != target.resource || drawn.visible != target.visible) continue;
+        if (drawn.resource != target.resource || !internal::Overlaps(drawn.visible, target.visible)) continue;
         const auto& y = (read.forwarded ? read.forwarded->body.planes[0] : read.marks.front().planes[0]);
         ComPtr<ID3D11Query> completion;
         // A later draw may replace the target before the first probe can
@@ -745,6 +757,9 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
           continue;
         }
         context->End(completion.Get());
+        if (read.forward_from[i].texture && !read.forward_result[i].texture) {
+          read.forward_result[i] = std::move(read.latest_color[i]);
+        }
         read.latest_color[i] = std::move(color);
         read.completion = std::move(completion);
         refreshed = true;
@@ -753,7 +768,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
     if (refreshed) return;
     internal::Consume(context, device_key);
     const auto known = std::ranges::find_if(state.outputs, [&](const internal::PublishedView& view) {
-      return view.target.resource == target.resource && view.target.visible == target.visible;
+      return view.target.resource == target.resource && internal::Overlaps(view.target.visible, target.visible);
     });
     if (known == state.outputs.end()) return;
     auto free = std::ranges::find_if(state.pending, [&](const internal::Pending& read) {
