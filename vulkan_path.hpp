@@ -1952,9 +1952,8 @@ inline NrDeclineReason EnsureRuntime(VkDevice device, bool present_owned) {
   return NrDeclineReason::kCount;
 }
 
-// Caller holds runtime_mutex.  Set 0 bindings 0..3 sampled (Original, Proxy,
-// Neural, OutputOriginal) and 4 storage (Output), the legacy cbuffer's 20
-// dwords as push constants (legacy_common.hlsli under RENODX_VULKAN).
+// Caller holds runtime_mutex. Set 0 uses sampled bindings 0..3 and storage
+// 4..5. Bindings 6..7 serve the final visibility-aware codec shaders.
 inline bool EnsureCodec(reshade::api::device* device) {
   if (codec_programs[kProgramCount - 1].handle != 0) return true;
   if (codec_failed) return false;
@@ -1962,10 +1961,11 @@ inline bool EnsureCodec(reshade::api::device* device) {
   const descriptor_range ranges[] = {
       {0, 0, 0, 4, shader_stage::all_compute, 1, descriptor_type::texture_shader_resource_view},
       {4, 0, 0, 2, shader_stage::all_compute, 1, descriptor_type::texture_unordered_access_view},
+      {6, 0, 0, 2, shader_stage::all_compute, 1, descriptor_type::texture_shader_resource_view},
   };
   pipeline_layout_param params[2];
   params[0].type = pipeline_layout_param_type::push_descriptors_with_ranges;
-  params[0].descriptor_table = {2, ranges};
+  params[0].descriptor_table = {3, ranges};
   params[1] = constant_range{0, 0, 0, 28, shader_stage::all_compute};
   const std::span<const std::uint8_t> code[kProgramCount] = {
       __vk_legacy_encode, __vk_legacy_decode, __vk_v6_linearize, __vk_v6_autoscale,
@@ -2213,11 +2213,17 @@ inline capability::Input UpscaledExecutionInput(bool ray_reconstruction) {
   return input;
 }
 
+struct EstimatedVisibility {
+  reshade::api::resource_view view{};
+  uint32_t width = 0, height = 0;
+};
+
 inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                                  const NVSDK_NGX_Handle* handle,
                                  const NVSDK_NGX_Parameter* parameters,
                                  capability::Input input,
-                                 reshade::api::command_list* immediate = nullptr) {
+                                 reshade::api::command_list* immediate = nullptr,
+                                 EstimatedVisibility estimated = {}) {
   using namespace reshade::api;
   command_list* cmd = immediate;
   if (cmd == nullptr) {
@@ -2359,6 +2365,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   if (!evaluated.decision.CanSubmit()) return NrDeclineReason::kStageResolutionBackend;
   width = evaluated.working_sizes[group.begin].width;
   height = evaluated.working_sizes[group.begin].height;
+  const auto visibility = (input.vulkan_present_route && output_x == 0 && output_y == 0
+      && width == estimated.width && height == estimated.height ? estimated.view : resource_view{});
 
   // Share D3D12's content inference: 10-bit UNORM is PQ only when the
   // game's create contract says HDR; SDR 10-bit surfaces stay SDR.
@@ -2760,13 +2768,22 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   // the cbuffer as push constants (the SPIR-V route's layout, EnsureCodec).
   const auto dispatch = [&](Program program, const resource_view(&sampled)[4],
                             std::initializer_list<resource_view> storage, const void* constants,
-                            uint32_t dwords, uint32_t x, uint32_t y) {
+                            uint32_t dwords, uint32_t x, uint32_t y, resource_view visibility_field = {}) {
     cmd->bind_pipeline(pipeline_stage::all_compute, codec_programs[program]);
     cmd->push_descriptors(shader_stage::all_compute, codec_layout, 0,
                           {{}, 0, 0, 4, descriptor_type::texture_shader_resource_view, sampled});
     cmd->push_descriptors(shader_stage::all_compute, codec_layout, 0,
                           {{}, 4, 0, static_cast<uint32_t>(storage.size()),
                            descriptor_type::texture_unordered_access_view, storage.begin()});
+    if (program == kLegacyDecode || program == kCommit || program == kCommitExposure) {
+      // A dynamically disabled branch still statically refers to binding 6.
+      // Reuse a legal sampled view when there is no current visibility field.
+      const resource_view visibility_views[] = {
+          (visibility_field.handle != 0 ? visibility_field : sampled[0]), views[kOriginal]};
+      const uint32_t view_count = (program == kLegacyDecode ? 2u : 1u);
+      cmd->push_descriptors(shader_stage::all_compute, codec_layout, 0,
+                            {{}, 6, 0, view_count, descriptor_type::texture_shader_resource_view, visibility_views});
+    }
     cmd->push_constants(shader_stage::all_compute, codec_layout, 1, 0, dwords, constants);
     cmd->dispatch(x, y, 1);
   };
@@ -3313,8 +3330,10 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     if (hdr_mode == 0) {
       constants.source_base[0] = to_output ? output_x : 0;
       constants.source_base[1] = to_output ? output_y : 0;
+      const auto final_visibility = (to_output ? visibility : resource_view{});
+      constants.padding[2] = (final_visibility.handle != 0 ? 1.f : 0.f);
       dispatch(kLegacyDecode, resolve_views, {to_output ? output_view : views[write]},
-               &constants, 20, groups_x, groups_y);
+               &constants, 20, groups_x, groups_y, final_visibility);
     } else {
       const V6CodecConstants resolve = MakeV6Constants(
           *workset, width, height, width, height, 0, 0, width, height, width, height,
@@ -3336,10 +3355,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     // is a storage image already.  The strengths are the last pass's.
     const Surface final_surface = ((passes - 1) & 1) != 0 ? kWorkB : kWorkA;
     transition(final_surface, resource_usage::shader_resource);
-    const V6CodecConstants commit = MakeV6Constants(
+    V6CodecConstants commit = MakeV6Constants(
         *workset, width, height, width, height, output_x, output_y, width, height, width, height,
         frame_divisor, v6_pedestal_cap, final_transfer, final_color, v6_encoding, v6_dark_gate,
         0.f);
+    commit.estimated_visibility = (visibility.handle != 0 ? 1u : 0u);
     const resource_view commit_views[4] = {views[final_surface], views[kWork0], scale_view,
                                            views[kWork0]};
     transition(kBlockMean, resource_usage::unordered_access);
@@ -3357,7 +3377,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       transition(kBlockMean, resource_usage::unordered_access);
     }
     dispatch(feed != FeedSource::kV1 ? kCommitExposure : kCommit, commit_views,
-             {output_view, views[kBlockMean]}, &commit, 28, groups_x, groups_y);
+             {output_view, views[kBlockMean]}, &commit, 28, groups_x, groups_y, visibility);
   }
   // Make the output's writes visible to what the game records next.
   barrier(output_image, resource_usage::unordered_access, resource_usage::unordered_access);

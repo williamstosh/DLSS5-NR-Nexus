@@ -56,7 +56,8 @@ struct Estimator {
   };
   std::vector<SourceTransfer> source_transfers;
   uint64_t source_bytes = 0;
-  std::unique_ptr<SharedBuffer> motion_buffer, depth_buffer;
+  std::unique_ptr<SharedBuffer> motion_buffer, depth_buffer, confidence_buffer;
+  VkImage submitted_confidence = VK_NULL_HANDLE;
   std::unique_ptr<SharedFence> source_ready, guides_ready;
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT source_footprint{}, motion_footprint{}, depth_footprint{};
   PFN_vkCreateCommandPool create_pool = nullptr;
@@ -188,8 +189,13 @@ struct Estimator {
     context = nullptr; pool = VK_NULL_HANDLE; event = nullptr;
   }
 
+  // The optional target belongs to the presentation window. Request it only
+  // after this exact submission proves that NR is importing estimated motion.
+  using EnsureConfidenceTarget = void (*)(void*, Guides*) noexcept;
+
   EstimateReceipt Record(const Source& source, const Guides& targets, const VkPresentInfoKHR& pending,
-      bool import_guides = true, const NativeGuides* native = nullptr) {
+      bool import_guides = true, const NativeGuides* native = nullptr,
+      EnsureConfidenceTarget ensure_confidence = nullptr, void* confidence_owner = nullptr) {
     EstimateReceipt receipt;
     const auto cancel = [&](int*) { if (receipt.source_submitted && receipt.completion_value == 0) { failed = true; } };
     int cancellation_key = 0;
@@ -344,6 +350,25 @@ struct Estimator {
       copy_guide(receipt.dx12.motion, motion_buffer.get(), motion_footprint);
       copy_guide(receipt.dx12.depth, depth_buffer.get(), depth_footprint);
     }
+    Guides confidence_target;
+    const bool estimated_motion = !native_motion && receipt.dx12.motion_ready
+        && receipt.dx12.source_generation == source.source_epoch && receipt.dx12.source_sequence == source.source_sequence;
+    if (import_guides && ensure_confidence != nullptr && estimated_motion && receipt.dx12.confidence != nullptr
+        && receipt.dx12.width == extent.width && receipt.dx12.height == extent.height) {
+      ensure_confidence(confidence_owner, &confidence_target);
+      if (confidence_target.confidence != VK_NULL_HANDLE && confidence_target.confidence_view != VK_NULL_HANDLE) {
+        try {
+          if (confidence_buffer == nullptr) {
+            confidence_buffer = std::make_unique<SharedBuffer>(&device, depth_buffer->bytes);
+          }
+          copy_guide(receipt.dx12.confidence, confidence_buffer.get(), depth_footprint);
+        } catch (const std::exception&) {
+          confidence_target = {};
+        }
+      } else {
+        confidence_target = {};
+      }
+    }
     if (FAILED(slot.commands->Close())) return receipt;
     ID3D12CommandList* commands[]{slot.commands.Get()};
     queue->ExecuteCommandLists(1, commands);
@@ -386,6 +411,11 @@ struct Estimator {
     };
     import_guide(targets.motion, targets.motion_layout, motion_buffer.get(), motion_footprint, 4);
     import_guide(targets.depth, targets.depth_layout, depth_buffer.get(), depth_footprint, 2);
+    if (confidence_target.confidence != VK_NULL_HANDLE) {
+      const auto layout = (submitted_confidence == confidence_target.confidence
+                               ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED);
+      import_guide(confidence_target.confidence, layout, confidence_buffer.get(), depth_footprint, 2);
+    }
     if (end(slot.guide_commands) != VK_SUCCESS) return receipt;
     const VkD3D12FenceSubmitInfoKHR guide_values{.sType = VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR,
         .waitSemaphoreValuesCount = 1, .pWaitSemaphoreValues = &value};
@@ -398,6 +428,12 @@ struct Estimator {
     slot.guides_submitted = true;
     receipt.guides_submitted = true;
     receipt.guides = targets;
+    // This receipt owns the provenance: a previous window target is never an input here.
+    receipt.guides.confidence = confidence_target.confidence;
+    receipt.guides.confidence_view = confidence_target.confidence_view;
+    if (confidence_target.confidence != VK_NULL_HANDLE) {
+      submitted_confidence = confidence_target.confidence;
+    }
     receipt.guides.motion_layout = receipt.guides.depth_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     receipt.guides.source_epoch = source.source_epoch;
     receipt.guides.source_sequence = source.source_sequence;

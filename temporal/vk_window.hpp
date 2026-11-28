@@ -78,7 +78,7 @@ struct PresentWindow {
   std::unique_ptr<vulkan_backend::InteropDevice> prepared_interop;
   std::unique_ptr<vulkan_backend::Estimator> estimator;
   std::unique_ptr<vulkan_backend::Generator> generator;
-  std::unique_ptr<PresentTexture> color, motion, depth, neutral_motion, neutral_depth;
+  std::unique_ptr<PresentTexture> color, motion, depth, neutral_motion, neutral_depth, confidence;
   vulkan_backend::Guides targets;
   // This key never crosses to NGX. The recorder only looks it up in the
   // existing per-feature bookkeeping; real Feature18 handles stay vendor-owned.
@@ -337,7 +337,11 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
   for (uint32_t pass = 1; pass < plan.pass_count; ++pass) {
     capability.resolutions[pass - 1].mode = pass_resolution_mode[pass - 1].load();
   }
-  const auto result = ProcessNr(buffer, window->nr_key, &parameters, capability, command);
+  const bool estimated_visibility = (guide_mask & 1u) != 0 && guides.confidence != VK_NULL_HANDLE
+                                    && guides.confidence_view != VK_NULL_HANDLE;
+  const auto result = ProcessNr(buffer, window->nr_key, &parameters, capability, command,
+      estimated_visibility ? EstimatedVisibility{.view = {reinterpret_cast<uint64_t>(guides.confidence_view)},
+          .width = guides.extent.width, .height = guides.extent.height} : EstimatedVisibility{});
   if (result == NrDeclineReason::kCount) {
     const resource_usage write_back[]{resource_usage::copy_dest, resource_usage::copy_source};
     command->barrier(2, images, input, write_back);
@@ -627,7 +631,21 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
           .media_clock = media.clock, .media_identified = resolved.associated};
       vulkan_backend::EstimateReceipt receipt;
       if (estimate && window->estimator != nullptr) {
-        receipt = window->estimator->Record(source, window->targets, request, import_guides, &native);
+        const auto confidence_target = [](void* owner, vulkan_backend::Guides* target) noexcept {
+          auto* output = static_cast<PresentWindow*>(owner);
+          try {
+            if (output->confidence == nullptr) {
+              output->confidence = std::make_unique<PresentTexture>(
+                  output->motion->device, output->extent, format::r16_float, false);
+            }
+            target->confidence = reinterpret_cast<VkImage>(output->confidence->image.handle);
+            target->confidence_view = reinterpret_cast<VkImageView>(output->confidence->view.handle);
+          } catch (const std::exception&) {
+            // Optional visibility does not change the existing motion/depth path.
+          }
+        };
+        receipt = window->estimator->Record(source, window->targets, request, import_guides, &native,
+                                            nr && estimate_nr ? +confidence_target : nullptr, window);
       }
       if (receipt.completion_value != 0) {
         ++window->analyzed_sources;

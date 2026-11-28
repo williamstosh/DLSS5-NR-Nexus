@@ -6,6 +6,8 @@ VK_BINDING(1) Texture2D<float4> Proxy : register(t1);
 VK_BINDING(2) Texture2D<float4> Neural : register(t2);
 VK_BINDING(3) Texture2D<float4> OutputOriginal : register(t3);
 VK_BINDING(4) RWTexture2D<float4> Output : register(u0);
+VK_BINDING(6) Texture2D<float> EstimatedConfidence : register(t4);
+VK_BINDING(7) Texture2D<float4> VisibilitySource : register(t5);
 
 // Legacy cbuffer view: dwords 0..14 named, dword 15 unread, dwords 16..19 the
 // float4 padding (a float4 starts on a 16-byte register: fxc /Fc places it at
@@ -31,10 +33,17 @@ PUSH_CONSTANTS(CodecConstants) {
   // shared bind (BindCodec leaves it 0): legacy_apply's dark gate, and
   // legacy_encode's area-footprint switch.
   // Padding.y (dword 17): legacy_apply's smooth dark-gate switch (mode 2).
+  // Padding.z (dword 18): the finishing SDR write has current guide and source views.
   float4 Padding;
 };
 
 #include "codec_math.hlsli"
+
+float3 KeepCurrentSdrChroma(float3 edited, uint2 pixel) {
+  return SrgbEncode(KeepCurrentChroma(SrgbDecode(edited),
+      SrgbDecode(VisibilitySource.Load(int3(pixel, 0)).rgb),
+      float3(0.212639, 0.715169, 0.072192), true));
+}
 
 // ST.2084 (PQ) transfer, reference white normalized to 1.0 = 10000 nits.
 float3 LinearToPQ(float3 lin) {

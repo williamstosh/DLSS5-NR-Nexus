@@ -1,6 +1,7 @@
 #include "v6_common.hlsli"
 
 VK_BINDING(5) RWTexture2D<float4> BlockMean : register(u1);
+VK_BINDING(6) Texture2D<float> EstimatedConfidence : register(t4);
 
 #ifdef DLSS5_HDR_CAPTURE
 #include "hdr_commit_capture.hlsli"
@@ -82,6 +83,21 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
   }
 #endif
   if (Encoding == 4u) result = Bt709ToBt2020(result);
+  [branch]
+  if (EstimatedVisibility != 0u) {
+    if (EstimatedNewSurface(EstimatedConfidence, pixel, Size)) {
+      float3 source = Proxy.Load(int3(pixel, 0)).rgb;
+      if (Encoding == 4u) {
+        source = Bt709ToBt2020(source);
+      }
+      const bool pq = Encoding == 2u || Encoding == 4u;
+      const float3 luma_weights = (Encoding == 4u ? float3(0.2627, 0.6780, 0.0593)
+                                                  : float3(0.212639, 0.715169, 0.072192));
+      // PQ's existing encoder bounds both ends of the target gamut. Work on
+      // that same baseline inside it; scRGB and extended sRGB stay unbounded.
+      result = KeepCurrentChroma(pq ? saturate(result) : result, source, luma_weights, pq);
+    }
+  }
 #ifdef DLSS5_HDR_CAPTURE
   if (capture_inside_roi) {
     if (Encoding == 4u) CapturePostGamut[capture_roi_pixel] = float4(result, value.a);

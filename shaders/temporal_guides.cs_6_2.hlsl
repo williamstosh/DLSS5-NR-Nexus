@@ -106,6 +106,26 @@ float SurfaceDetailMatch(float2 uv, float2 spacing, float4 centers, float3 curre
       + 0.25 * dot(residual, 1.0 / 3.0) / (brightness * support_count);
 }
 
+// A negative encoded confidence means a previous-colour mismatch without a
+// compatible local source. The sentinel retains numeric zero after decoding.
+static const float kZeroConfidenceConflict = -1.0;
+float DecodeConfidence(float encoded) {
+  return encoded == kZeroConfidenceConflict ? 0.0 : abs(encoded);
+}
+
+float SampleConfidence(float2 uv) {
+  const float2 pos = clamp(uv * float2(width, height) - 0.5, 0.0, float2(width - 1, height - 1));
+  const int2 a = int2(floor(pos));
+  const int2 b = min(a + 1, int2(width, height) - 1);
+  const float4 encoded = float4(CurrentConfidence.Load(int3(a, 0)),
+      CurrentConfidence.Load(int3(b.x, a.y, 0)), CurrentConfidence.Load(int3(a.x, b.y, 0)),
+      CurrentConfidence.Load(int3(b, 0)));
+  if (all(encoded >= 0.0)) return CurrentConfidence.SampleLevel(LinearClamp, uv, 0);
+  const float2 f = frac(pos);
+  return lerp(lerp(DecodeConfidence(encoded.x), DecodeConfidence(encoded.y), f.x),
+      lerp(DecodeConfidence(encoded.z), DecodeConfidence(encoded.w), f.x), f.y);
+}
+
 float SampleAnchor(float2 uv) {
   [loop] for (uint index = 0; index < anchor_chain_count; ++index) {
     uv += MotionChain[index].SampleLevel(LinearClamp, uv, 0);
@@ -177,7 +197,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       const float2 old_uv = uv + CurrentMotion.SampleLevel(LinearClamp, uv, 0);
       const float x = (anchor_in_current_shot ? SampleAnchor(uv) : 0.0);
       const float y = PreviousDepth.SampleLevel(LinearClamp, old_uv, 0);
-      float weight = CurrentConfidence.SampleLevel(LinearClamp, uv, 0);
+      float weight = SampleConfidence(uv);
       const bool covered = y > 0.0 && weight >= 0.5 && all(old_uv >= 0.0) && all(old_uv <= 1.0);
       visible_history += covered ? 1.0 : 0.0;
       if (!covered || x <= 0.0) weight = 0.0;
@@ -222,7 +242,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
   }
   if (mode == 3) {
     const float2 previous_uv = uv + CurrentMotion.SampleLevel(LinearClamp, uv, 0);
-    const float confidence = CurrentConfidence.SampleLevel(LinearClamp, uv, 0);
+    const float confidence = DecodeConfidence(CurrentConfidence.Load(int3(pixel, 0)));
     float old_depth = history_ready != 0 && flow_ready && all(previous_uv >= 0.0) && all(previous_uv <= 1.0)
         ? PreviousDepth.SampleLevel(LinearClamp, previous_uv, 0) : 0.0;
     const float anchor = (anchor_in_current_shot ? SampleAnchor(uv) : 0.0);
@@ -244,7 +264,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
         const float2 offset = side == 0 ? float2(texel.x, 0.0) : side == 1 ? float2(-texel.x, 0.0)
             : side == 2 ? float2(0.0, texel.y) : float2(0.0, -texel.y);
         const float2 sample_uv = uv + offset;
-        const float neighbor_confidence = CurrentConfidence.SampleLevel(LinearClamp, sample_uv, 0);
+        const int2 sample_pixel = clamp(int2(pixel) + int2(round(offset * float2(width, height))),
+            0, int2(width, height) - 1);
+        const float neighbor_confidence = DecodeConfidence(CurrentConfidence.Load(int3(sample_pixel, 0)));
         const float difference = abs(luma - Luminance(PhotoColor(Current.SampleLevel(LinearClamp, sample_uv, 0).rgb)));
         if (neighbor_confidence < 0.6 || difference >= best) continue;
         const float2 old_sample = sample_uv + CurrentMotion.SampleLevel(LinearClamp, sample_uv, 0);
@@ -429,6 +451,57 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       }
     }
   }
-  Motion[pixel] = vector * source_visible.xy;
-  Confidence[pixel] = saturate(1.0 - best_error * 3.0);
+  const float2 stored_motion = vector * source_visible.xy;
+  Motion[pixel] = stored_motion;
+  const float confidence = saturate(1.0 - best_error * 3.0);
+  bool current_only = false;
+  // Read the same half-float displacement the consumer receives.
+  const float2 old_uv = uv + f16tof32(f32tof16(stored_motion));
+  const float4 centers = float4(source_visible.zw + 0.5 * source_texel,
+      source_visible.zw + source_visible.xy - 0.5 * source_texel);
+  [branch] if (confidence < 0.15 && all(old_uv >= centers.xy) && all(old_uv <= centers.zw)) {
+    const float3 current_color = CurrentSource.SampleLevel(LinearClamp, uv, 0).rgb;
+    const float3 old_color = PreviousSource.SampleLevel(LinearClamp, old_uv, 0).rgb;
+    [branch] if (SurfaceColorPenalty(current_color, old_color) > 0.15) {
+      const float2 spacing = 3.0 * source_texel;
+      float3 patch[4];
+      const float3 center = ReadDetailPatch(CurrentSource, uv, spacing, centers, patch);
+      bool4 same_surface;
+      uint support = 1;
+      [unroll] for (uint tap = 0; tap < 4; ++tap) {
+        same_surface[tap] = SurfaceColorPenalty(center, center + patch[tap]) < 0.044;
+        support += (same_surface[tap] ? 1u : 0u);
+      }
+      if (support > 1u) {
+        bool matched = false;
+        // Estimated tile candidates may still have a clean match on this surface.
+        [loop] for (uint i = 0; i != 9 && !matched; ++i) {
+          const int2 cell_offset = int2(i % 3, i / 3) - 1;
+          const int2 neighbor = clamp(cell + cell_offset, 0, int2(flow_width, flow_height) - 1);
+          const float2 trial = uv + float2(Flow.Load(int3(neighbor, 0))) * texel * source_visible.xy;
+          if (any(trial < centers.xy) || any(trial > centers.zw)) continue;
+          const float3 candidate = PreviousSource.SampleLevel(LinearClamp, trial, 0).rgb;
+          if (SurfaceColorPenalty(center, candidate) >= 0.044) continue;
+          matched = SurfaceDetailMatch(trial, spacing, centers, center, patch, same_surface, support) < 0.002;
+        }
+        // The native field may miss thin displacement. Check the same
+        // bounded-resolution neighborhoods as the estimator before keeping
+        // this frame's chroma, without changing any vector sent to NGX/FG.
+        [loop] for (int i = -8; i <= 8 && !matched; ++i) {
+          [unroll] for (uint axis = 0; axis != 2; ++axis) {
+            const float2 delta = (axis == 0 ? float2(i, 0) : float2(0, i));
+            const float2 trial = uv + delta * source_texel;
+            if (any(trial < centers.xy) || any(trial > centers.zw)) continue;
+            const float3 candidate = PreviousSource.SampleLevel(LinearClamp, trial, 0).rgb;
+            if (SurfaceColorPenalty(center, candidate) >= 0.044) continue;
+            matched = matched || SurfaceDetailMatch(
+                trial, spacing, centers, center, patch, same_surface, support) < 0.002;
+          }
+        }
+        current_only = !matched;
+      }
+    }
+  }
+  Confidence[pixel] = current_only
+      ? (f32tof16(confidence) == 0 ? kZeroConfidenceConflict : -confidence) : confidence;
 }

@@ -34,9 +34,17 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
       m00.z * (1.0 - f.x) * (1.0 - f.y) + m10.z * f.x * (1.0 - f.y)
       + m01.z * (1.0 - f.x) * f.y + m11.z * f.x * f.y;
   const float weight = BlackRestoreWeight(original_max, Padding.x, Padding.y == 2.0);
-  if (weight <= 0.0) return;
   const float pedestal = clamp(decoded_mean - original_mean, 0.0, 0.025) * weight;
-  if (pedestal <= 0.0) return;
+  bool current_only = false;
+  [branch]
+  if (Padding.z != 0.0) {
+    current_only = EstimatedNewSurface(EstimatedConfidence, pixel, Size);
+  }
+  if (pedestal <= 0.0 && !current_only) return;
   const float4 value = Output.Load((int2)pixel);
-  Output[pixel] = float4(max(value.rgb - pedestal, 0.0), value.a);
+  float3 result = (pedestal > 0.0 ? max(value.rgb - pedestal, 0.0) : value.rgb);
+  if (current_only) {
+    result = KeepCurrentSdrChroma(result, pixel);
+  }
+  Output[pixel] = float4(result, value.a);
 }

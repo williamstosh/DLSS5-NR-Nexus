@@ -906,7 +906,9 @@ constexpr uint32_t kControlMaskDepthProofRingSize = 8;
 constexpr uint32_t kDescriptorControlMaskDepthProofNullCbv = kDescriptorControlMaskMotionSrv + kMotionRingSize;
 constexpr uint32_t kDescriptorControlMaskDepthProofCbv = kDescriptorControlMaskDepthProofNullCbv + 1;
 constexpr uint32_t kDescriptorTemporalConfidence = kDescriptorControlMaskDepthProofCbv + kControlMaskDepthProofRingSize;
-constexpr uint32_t kDescriptorHeapSize = kDescriptorTemporalConfidence + kMotionRingSize;
+// One view per potential in-flight estimate from the shared backend.
+constexpr uint32_t kEstimatedConfidenceRingSize = temporal_backend::RING_SIZE;
+constexpr uint32_t kDescriptorHeapSize = kDescriptorTemporalConfidence + kEstimatedConfidenceRingSize;
 
 // FinalResources::look_surfaces bits: what a workset allocated for the look.
 constexpr uint32_t kLookSurfaceOutput = 1u;     // look_output, the look set
@@ -1054,7 +1056,7 @@ struct FinalResources {
   // The motion ring's resources, each holding a reference so the write-once
   // view can never outlive (or be aliased by a successor of) what it views.
   ID3D12Resource* motion_views[kMotionRingSize] = {};
-  ID3D12Resource* temporal_confidence_views[kMotionRingSize] = {};
+  ID3D12Resource* temporal_confidence_views[kEstimatedConfidenceRingSize] = {};
   // Each descriptor has its own tracker key, stable across workset moves.
   std::unique_ptr<std::array<uint8_t, kMotionRingSize>> look_motion_slots;
   // The exposure ring's resources, held for the same reason.
@@ -10364,19 +10366,25 @@ inline void BindCodec(
     // Per-stack-pass decode blend strengths (PassTransferStrength /
     // PassColorStrength); the encode dispatches ignore them.
     float pass_transfer,
-    float pass_color) {
+    float pass_color,
+    uint32_t estimated_confidence_slot = kEstimatedConfidenceRingSize) {
   ID3D12DescriptorHeap* heaps[] = {resources.descriptors};
   command_list->SetDescriptorHeaps(1, heaps);
   command_list->SetComputeRootSignature(codec_pipeline.root_signature);
   command_list->SetPipelineState(pipeline);
   const D3D12_GPU_DESCRIPTOR_HANDLE heap_start =
       resources.descriptors->GetGPUDescriptorHandleForHeapStart();
-  // The shared root signature can retain ControlMask's guide and proof tables
-  // from another workset. Rebind them whenever this codec selects its own heap.
+  // The shared root signature can retain ControlMask's guide and proof
+  // tables from another workset. A finishing SDR write instead reads the
+  // current estimate and the untouched source, which is always at slot 0.
+  const bool estimated_visibility = estimated_confidence_slot < kEstimatedConfidenceRingSize;
   command_list->SetComputeRootDescriptorTable(
-      3, DescriptorHeapSlot(heap_start, kDescriptorControlMaskDepthNullSrv, resources.descriptor_size));
+      3, DescriptorHeapSlot(heap_start,
+          (estimated_visibility ? kDescriptorTemporalConfidence + estimated_confidence_slot
+                                : kDescriptorControlMaskDepthNullSrv), resources.descriptor_size));
   command_list->SetComputeRootDescriptorTable(
-      4, DescriptorHeapSlot(heap_start, kDescriptorControlMaskMotionNullSrv, resources.descriptor_size));
+      4, DescriptorHeapSlot(heap_start, (estimated_visibility ? 0u : kDescriptorControlMaskMotionNullSrv),
+                            resources.descriptor_size));
   command_list->SetComputeRootDescriptorTable(
       5, DescriptorHeapSlot(heap_start, kDescriptorControlMaskDepthProofNullCbv, resources.descriptor_size));
   command_list->SetComputeRootDescriptorTable(
@@ -10424,8 +10432,8 @@ inline void BindCodec(
       pass_color,
       static_cast<uint32_t>(resources.hdr_mode),
       diffuse_white,
-      {codec_mode.load() != 0 ? 1.f : 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f,
-       0.f}};
+      {codec_mode.load() != 0 ? 1.f : 0.f, 0.f, 0.f, (estimated_visibility ? 1.f : 0.f),
+       0.f, 0.f, 0.f, 0.f, 0.f}};
   command_list->SetComputeRoot32BitConstants(2, 24, &constants, 0);
 }
 
@@ -10463,13 +10471,15 @@ struct V6CodecConstants {
   float highlight_guard_stops;
   // dword 25: the restore gate (2 smooth, 0/1 retain the hard threshold).
   uint32_t dark_gate_mode;
-  // dwords 26..27: alignment pad to the root signature's 28 dwords, zero.
-  uint32_t padding[2];
+  // Dword 26 is set only for the commit that has the current estimate.
+  uint32_t estimated_visibility;
+  uint32_t padding;
 };
 static_assert(
     sizeof(V6CodecConstants) == 28 * sizeof(uint32_t),
-    "the codec root signature declares 28 32-bit constants (26 used + pad)");
+    "the codec root signature declares 28 32-bit constants (27 used + pad)");
 static_assert(offsetof(V6CodecConstants, dark_gate_mode) == 25 * sizeof(uint32_t));
+static_assert(offsetof(V6CodecConstants, estimated_visibility) == 26 * sizeof(uint32_t));
 
 // The v6 cbuffer for one dispatch; the governor dwords stay 0 (only the
 // autoscale dispatch writes them, PlanFrameScale).  API-agnostic: the D3D12
@@ -10510,7 +10520,8 @@ inline V6CodecConstants MakeV6Constants(
       0u,
       transfer_mode.load(std::memory_order_relaxed),
       style_highlight_guard.load(std::memory_order_relaxed),
-      display_pedestal.load(std::memory_order_relaxed)};
+      display_pedestal.load(std::memory_order_relaxed),
+      0u, 0u};
 }
 
 // v6-family bind: same root signature and table layout as BindCodec, but the
@@ -10541,18 +10552,22 @@ inline void BindCodecV6(
     uint32_t encoding,
     float dark_gate,
     float chroma_clamp_stops, const PresentTarget* present = nullptr,
-    const HdrCommitCapture* capture = nullptr) {
+    const HdrCommitCapture* capture = nullptr,
+    uint32_t estimated_confidence_slot = kEstimatedConfidenceRingSize) {
   ID3D12DescriptorHeap* heaps[] = {(capture != nullptr ? capture->descriptors : resources.descriptors)};
   command_list->SetDescriptorHeaps(1, heaps);
   command_list->SetComputeRootSignature(capture != nullptr ? capture->root : codec_pipeline.root_signature);
   command_list->SetPipelineState(pipeline);
   const D3D12_GPU_DESCRIPTOR_HANDLE heap_start =
       heaps[0]->GetGPUDescriptorHandleForHeapStart();
+  const bool estimated_visibility = estimated_confidence_slot < kEstimatedConfidenceRingSize;
   if (capture == nullptr) {
-    // Switching HDR worksets also replaces the heap for ControlMask's
-    // shared guide tables, even when this codec does not sample them.
+    // Unless this is the finishing write with a current estimate, use the
+    // workset's null ControlMask views.
     command_list->SetComputeRootDescriptorTable(
-        3, DescriptorHeapSlot(heap_start, kDescriptorControlMaskDepthNullSrv, resources.descriptor_size));
+        3, DescriptorHeapSlot(heap_start,
+            (estimated_visibility ? kDescriptorTemporalConfidence + estimated_confidence_slot
+                                  : kDescriptorControlMaskDepthNullSrv), resources.descriptor_size));
     command_list->SetComputeRootDescriptorTable(
         4, DescriptorHeapSlot(heap_start, kDescriptorControlMaskMotionNullSrv, resources.descriptor_size));
     command_list->SetComputeRootDescriptorTable(
@@ -10574,9 +10589,12 @@ inline void BindCodecV6(
     constants.dark_gate_mode = present->hdr_pedestal.effective_mode;
     constants.curve = present->hdr_curve;
   }
+  constants.estimated_visibility = estimated_visibility ? 1u : 0u;
   command_list->SetComputeRoot32BitConstants(2, 28, &constants, 0);
   if (capture != nullptr) {
     command_list->SetComputeRoot32BitConstants(3, 8, &capture->constants, 0);
+    command_list->SetComputeRootDescriptorTable(4,
+        DescriptorHeapSlot(heap_start, 10u, resources.descriptor_size));
   }
 }
 
@@ -11165,7 +11183,8 @@ inline void RunBlackLevelRestore(
     // The look shaped this pass (LookRoute::shaped): measure NR's own lift
     // from the unshaped model output instead of the shaped write surface.
     bool measure_unshaped,
-    std::optional<uint32_t> restore_mode = std::nullopt
+    std::optional<uint32_t> restore_mode = std::nullopt,
+    uint32_t estimated_confidence_slot = kEstimatedConfidenceRingSize
 #if defined(NR_NEXUS_DEV_CONTROL)
     , uint64_t inline_restore_serial = 0
 #endif
@@ -11247,7 +11266,8 @@ inline void RunBlackLevelRestore(
       paper_white,
       diffuse_white,
       pass_transfer,
-      pass_color);
+      pass_color,
+      estimated_confidence_slot);
   // legacy_apply's dark gate, Padding.x (dword 16), in the surface's encoded
   // luminance.  Auto: 0.061, the sRGB encoding of linear 0.005 - the v6
   // commit's relative dark gate.  Every block (rc10): 2, above any UNORM
@@ -11461,7 +11481,7 @@ inline LookRoute RunLookStage(
     , uint64_t bridge_model_capture_serial = 0
 #endif
     , const edit_reuse::Inputs* anchor_inputs = nullptr,
-    ID3D12Resource* estimated_confidence = nullptr
+    uint32_t estimated_confidence_slot = kEstimatedConfidenceRingSize
 ) {
   const uint32_t codec_set = pass * kCodecSrvSetStride;
   const LookRoute unchanged{
@@ -11620,19 +11640,10 @@ inline LookRoute RunLookStage(
   // past the end of that small buffer.
   look::Settings shaping = settings;
   if (!temporal) shaping.stabilize = 0;
-  if (estimated_confidence != nullptr) {
-    const uint32_t ring = RingSlot(res.temporal_confidence_views, estimated_confidence);
-    if (ring < kMotionRingSize) {
-      if (res.temporal_confidence_views[ring] == nullptr) {
-        estimated_confidence->AddRef();
-        res.temporal_confidence_views[ring] = estimated_confidence;
-        SetSourceView(device, res, estimated_confidence, kDescriptorTemporalConfidence + ring);
-      }
-      submission::TrackUse(command_list, estimated_confidence);
-      bindings.estimated_confidence = DescriptorHeapSlot(
-          heap_gpu, kDescriptorTemporalConfidence + ring, res.descriptor_size);
-      look_frame.estimated_confidence = true;
-    }
+  if (estimated_confidence_slot < kEstimatedConfidenceRingSize) {
+    bindings.estimated_confidence = DescriptorHeapSlot(
+        heap_gpu, kDescriptorTemporalConfidence + estimated_confidence_slot, res.descriptor_size);
+    look_frame.estimated_confidence = true;
   }
   const look::Constants constants = look::MakeConstants(shaping, look_frame);
   look::AnchorCapture capture;
@@ -17048,6 +17059,23 @@ inline bool RecordInline(
 #endif
     }
   }
+  // This descriptor belongs to the actual per-source estimate and is
+  // available to the finishing codec even when Look is entirely neutral.
+  auto* estimated_confidence = (present != nullptr ? present->temporal_confidence : nullptr);
+  const auto prepare_estimated_confidence = [&](FinalResources* resources) -> uint32_t {
+    if (estimated_confidence == nullptr) return kEstimatedConfidenceRingSize;
+    auto& views = resources->temporal_confidence_views;
+    const uint32_t ring = RingSlot(views, estimated_confidence);
+    if (ring == kEstimatedConfidenceRingSize) return ring;
+    if (views[ring] == nullptr) {
+      estimated_confidence->AddRef();
+      views[ring] = estimated_confidence;
+      SetSourceView(device, *resources, estimated_confidence, kDescriptorTemporalConfidence + ring);
+    }
+    submission::TrackUse(command_list, estimated_confidence);
+    return ring;
+  };
+  const uint32_t estimated_confidence_slot = prepare_estimated_confidence(workset);
   for (uint32_t pass = 0; !terminal_reuse && pass < requested_stack; ++pass) {
     edit = {};
     // Encode source and decode reference for this pass: the copied DLSS
@@ -17611,6 +17639,8 @@ inline bool RecordInline(
     const auto benchmark_detail_before = benchmark_frame == nullptr ? 0 : look_stability_passes.load();
 #endif
     LookRoute route{srv_table_start, nr_input_width, nr_input_height, nr_input_width, nr_input_height};
+    const uint32_t pass_confidence_slot = (&res == workset
+        ? estimated_confidence_slot : prepare_estimated_confidence(&res));
     if (!edit.reused || !edit_reuse_adaptive_route) {
       route = RunLookStage(
           command_list, device, res, feature.slots[pass], pass, look_chain, frame, edit_reuse_sequence, group.begin, edit.reused
@@ -17618,7 +17648,7 @@ inline bool RecordInline(
           , bridge_model_serial
 #endif
           , capture_edit_in_look ? &edit.inputs : nullptr,
-          present != nullptr ? present->temporal_confidence : nullptr
+          pass_confidence_slot
       );
     }
     if (capture_edit_in_look) {
@@ -17654,6 +17684,14 @@ inline bool RecordInline(
         *write_state,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     *write_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    const bool restore_sdr = res.hdr_mode == 0 && codec_mode.load() != 0
+        && codec_pipeline.block_mean_reduce != nullptr && codec_pipeline.black_restore_apply != nullptr
+        && res.block_mean != nullptr
+        && (present == nullptr
+            || present_sdr_restore::ShouldRestore(present->sdr_restore_policy, res.hdr_mode,
+                                                 present->diagnostic.bypass_sdr_restore));
+    const uint32_t sdr_confidence_slot = (pass + 1 == requested_stack
+        ? pass_confidence_slot : kEstimatedConfidenceRingSize);
     if (res.hdr_mode != 0) {
       BindCodecV6(
           command_list,
@@ -17698,7 +17736,8 @@ inline bool RecordInline(
           frame_paper_white,
           frame_diffuse_white,
           pass_transfer,
-          pass_color);
+          pass_color,
+          (restore_sdr ? kEstimatedConfidenceRingSize : sdr_confidence_slot));
     }
     command_list->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
     UavBarrier(command_list, write_surface);
@@ -17722,9 +17761,7 @@ inline bool RecordInline(
     screenshot::CaptureBridgeModelStagePlane(device, command_list, bridge_model_serial, "post_resolve",
         write_surface, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 #endif
-    if (present == nullptr
-        || present_sdr_restore::ShouldRestore(present->sdr_restore_policy, res.hdr_mode,
-                                             present->diagnostic.bypass_sdr_restore)) {
+    if (restore_sdr) {
       RunBlackLevelRestore(
           command_list,
           res,
@@ -17737,7 +17774,8 @@ inline bool RecordInline(
           pass_transfer,
           pass_color,
           route.shaped,
-          (present != nullptr ? std::optional<uint32_t>{present->sdr_restore_effective_mode} : std::nullopt)
+          (present != nullptr ? std::optional<uint32_t>{present->sdr_restore_effective_mode} : std::nullopt),
+          sdr_confidence_slot
 #if defined(NR_NEXUS_DEV_CONTROL)
           , inline_restore_serial
 #endif
@@ -17918,10 +17956,11 @@ inline bool RecordInline(
           failure = "capture_scratch_queue_full";
         }
         if (failure == nullptr && codec_pipeline.hdr_capture_root == nullptr) {
-          D3D12_DESCRIPTOR_RANGE ranges[2]{};
+          D3D12_DESCRIPTOR_RANGE ranges[3]{};
           ranges[0] = {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 4};
           ranges[1] = {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV, .NumDescriptors = 6};
-          D3D12_ROOT_PARAMETER parameters[4]{};
+          ranges[2] = {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 1, .BaseShaderRegister = 4};
+          D3D12_ROOT_PARAMETER parameters[5]{};
           for (uint32_t table = 0; table < 2; ++table) {
             parameters[table].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             parameters[table].DescriptorTable = {1, &ranges[table]};
@@ -17930,7 +17969,9 @@ inline bool RecordInline(
           parameters[2].Constants = {0, 0, 28};
           parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
           parameters[3].Constants = {1, 0, 8};
-          const D3D12_ROOT_SIGNATURE_DESC desc{.NumParameters = 4, .pParameters = parameters};
+          parameters[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+          parameters[4].DescriptorTable = {1, &ranges[2]};
+          const D3D12_ROOT_SIGNATURE_DESC desc{.NumParameters = 5, .pParameters = parameters};
           ID3DBlob* serialized = nullptr;
           ID3DBlob* errors = nullptr;
           const HRESULT result = renodx::utils::directx::pD3D12SerializeRootSignature(
@@ -18014,7 +18055,7 @@ inline bool RecordInline(
             }
           }
           const D3D12_DESCRIPTOR_HEAP_DESC heap_desc{
-              .Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = 10,
+              .Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = 11,
               .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
           if (failure == nullptr && FAILED(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&hdr_capture->descriptors)))) {
             failure = "capture_descriptor_allocation_failed";
@@ -18032,6 +18073,11 @@ inline bool RecordInline(
               device->CreateUnorderedAccessView(hdr_capture->planes[plane], nullptr, &view,
                   DescriptorHeapSlot(destination, plane + 6, res.descriptor_size));
             }
+            const uint32_t confidence_descriptor = (estimated_confidence_slot < kEstimatedConfidenceRingSize
+                ? kDescriptorTemporalConfidence + estimated_confidence_slot : kDescriptorControlMaskDepthNullSrv);
+            device->CopyDescriptorsSimple(1, DescriptorHeapSlot(destination, 10u, res.descriptor_size),
+                DescriptorHeapSlot(source, confidence_descriptor, res.descriptor_size),
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             retired_hdr_captures.push_back(hdr_capture);
             for (auto* plane : hdr_capture->planes) {
               if (plane != nullptr) screenshot::TrackHdrTemporaryResource(command_list, plane);
@@ -18083,7 +18129,7 @@ inline bool RecordInline(
           final_pass_color,
           v6_encoding,
           v6_dark_gate,
-          0.f, present, hdr_capture.get());
+          0.f, present, hdr_capture.get(), estimated_confidence_slot);
       command_list->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
       UavBarrier(command_list, res.decoded);
       if (edit_group.valid && edit_group.terminal && executed + 1 == static_cast<int32_t>(requested_stack)) {

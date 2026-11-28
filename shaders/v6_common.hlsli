@@ -62,6 +62,8 @@ PUSH_CONSTANTS(CodecConstants) {
   // Dword 25: 2 tapers the commit's dark restore before its cutoff; 0/1
   // retain the hard gate. The root/push-constant allocation stays 112 B.
   uint DarkGateMode;
+  // Dword 26: the final commit has this source's estimated confidence.
+  uint EstimatedVisibility;
 };
 
 // Display proxy curve (the Curve == 1 branch of v6_encode) as a function of
