@@ -455,14 +455,29 @@ inline bool ObserveCopy(ID3D11DeviceContext* context, ID3D11Resource* destinatio
 // the live peer entry because D3D11 can change the immediate dispatch table.
 inline bool ObserveCopyContext(ID3D11DeviceContext* context);
 
+struct EditedColorCopy {
+  ID3D11DeviceContext* context;
+  ID3D11Resource* destination;
+  ID3D11Resource* source;
+};
+static thread_local const EditedColorCopy* edited_color_copy = nullptr;
+
 template <size_t Index>
 static void STDMETHODCALLTYPE CopyRegion(ID3D11DeviceContext* context, ID3D11Resource* destination,
                                          UINT destination_subresource, UINT x, UINT y, UINT z, ID3D11Resource* source, UINT source_subresource,
                                          const D3D11_BOX* source_box) {
+  const auto* edited = edited_color_copy;
+  const bool owned_edit = edited != nullptr && edited->context == context && edited->destination == destination
+                          && edited->source == source && destination_subresource == 0 && source_subresource == 0
+                          && x == 0 && y == 0 && z == 0 && source_box == nullptr;
+  if (owned_edit) {
+    edited_color_copy = nullptr;
+  }
   using Function = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, UINT, UINT, UINT,
                                             ID3D11Resource*, UINT, const D3D11_BOX*);
   reinterpret_cast<Function>(state.methods[COPY_REGION][Index].real)(context, destination, destination_subresource, x, y, z,
                                                                      source, source_subresource, source_box);
+  if (owned_edit) return;
   bink_d3d11::ForgetWrite({reinterpret_cast<uintptr_t>(destination), destination_subresource});
   if (x == 0 && y == 0 && z == 0) {
     if (ObserveCopy(context, destination, source, destination_subresource, source_subresource, source_box, false)) {
@@ -902,6 +917,17 @@ static HRESULT STDMETHODCALLTYPE DecoderEndFrame(ID3D11VideoContext* context, ID
 }
 
 }  // namespace internal
+
+// The Present owner is delivering an edited version of this application's
+// current color. Preserve its pending or published identity for this one copy;
+// consuming the match before forwarding leaves reentrant writes independent.
+inline void CopyEditedColor(ID3D11DeviceContext* context, ID3D11Resource* destination,
+                            ID3D11Resource* source) noexcept {
+  const internal::EditedColorCopy edit{.context = context, .destination = destination, .source = source};
+  const auto* previous = std::exchange(internal::edited_color_copy, &edit);
+  context->CopySubresourceRegion(destination, 0, 0, 0, 0, source, 0, nullptr);
+  internal::edited_color_copy = previous;
+}
 
 // Observe the actual device's public video-context path. NV12 decode commonly
 // reaches RGB through VideoProcessorBlt rather than a graphics Draw/Copy event.

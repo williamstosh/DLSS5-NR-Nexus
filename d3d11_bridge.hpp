@@ -2273,7 +2273,14 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       // copy back. Its real done fence still owns all recorded resources.
       return;
     }
-    const auto copy_to_output = [&] { ctx->CopySubresourceRegion(output, 0, 0, 0, 0, set->output11, 0, nullptr); };
+    const auto copy_to_output = [&] {
+      if (present != nullptr && !pre) {
+        // Present NR edits this base frame; it does not replace its media source.
+        temporal_media::mf::CopyEditedColor(ctx, output, set->output11);
+      } else {
+        ctx->CopySubresourceRegion(output, 0, 0, 0, 0, set->output11, 0, nullptr);
+      }
+    };
     if (present != nullptr && ordinary_access != nullptr && !pre && !strict_delivery) {
       if (measure_cpu) {
         cpu_start = SteadyNowNs();
