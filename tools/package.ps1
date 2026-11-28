@@ -72,13 +72,14 @@ foreach ($taskFile in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
 }
 # Temporal files come from this exact candidate tree, not a mutable game
 # installation or a different build. The lock checks vendor/model identities;
-# the compiled companion is built beside the add-on by the same target graph.
+# the companion loads from the same private directory as its CRT and vendor DLLs.
 $taskTemporalLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/temporal-lock.json') -Raw | ConvertFrom-Json
 $taskBinaryDirectory = Split-Path -Parent $taskBinary
-$taskCompanion = Join-Path $taskBinaryDirectory 'nexus-temporal.dll'
-if (-not (Test-Path -LiteralPath $taskCompanion -PathType Leaf)) { throw 'Missing temporal companion in the candidate tree: nexus-temporal.dll' }
-$taskFiles['nexus-temporal.dll'] = [IO.File]::ReadAllBytes($taskCompanion)
-if ($taskFiles['nexus-temporal.dll'].Length -lt 64 -or [BitConverter]::ToUInt16($taskFiles['nexus-temporal.dll'], 0) -ne 0x5a4d) {
+$taskCompanionName = 'nexus-temporal/nexus-temporal.dll'
+$taskCompanion = Join-Path $taskBinaryDirectory $taskCompanionName
+if (-not (Test-Path -LiteralPath $taskCompanion -PathType Leaf)) { throw "Missing temporal companion in the candidate tree: $taskCompanionName" }
+$taskFiles[$taskCompanionName] = [IO.File]::ReadAllBytes($taskCompanion)
+if ($taskFiles[$taskCompanionName].Length -lt 64 -or [BitConverter]::ToUInt16($taskFiles[$taskCompanionName], 0) -ne 0x5a4d) {
     throw 'Temporal companion is not a PE DLL.'
 }
 foreach ($taskTemporalInput in $taskTemporalLock.redistributables) {

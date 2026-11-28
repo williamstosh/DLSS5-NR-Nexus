@@ -43,18 +43,14 @@ function(nr_nexus_apply_version)
   target_link_libraries(dlss5 PRIVATE d3d12 dxgi mfuuid)
   add_dependencies(dlss5 nexus_temporal)
   add_custom_command(TARGET dlss5 POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:nexus_temporal>" "$<TARGET_FILE_DIR:dlss5>/nexus-temporal.dll"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:dlss5>/nexus-temporal"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "$<TARGET_FILE:nexus_temporal>"
       "${nexus_root}/.local/temporal/fidelityfx-v1.1.4/sdk/libs/pix/bin/x64/WinPixEventRuntime.dll"
-      "$<TARGET_FILE_DIR:dlss5>/WinPixEventRuntime.dll"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
       "${nexus_root}/.local/temporal/msvc-crt-x64/msvcp140.dll"
       "${nexus_root}/.local/temporal/msvc-crt-x64/msvcp140_1.dll"
       "${nexus_root}/.local/temporal/msvc-crt-x64/vcruntime140.dll"
       "${nexus_root}/.local/temporal/msvc-crt-x64/vcruntime140_1.dll"
-      "$<TARGET_FILE_DIR:dlss5>/"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:dlss5>/nexus-temporal"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
       "${nexus_root}/.local/temporal/onnxruntime-directml-1.24.4/runtimes/win-x64/native/onnxruntime.dll"
       "${nexus_root}/.local/temporal/directml-1.15.4/bin/x64-win/DirectML.dll"
       "${nexus_root}/.local/temporal/depth-anything-v2-small.onnx"

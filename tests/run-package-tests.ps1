@@ -12,6 +12,8 @@ $taskBinary = (Resolve-Path -LiteralPath $BinaryPath).Path
 $taskHost = (Resolve-Path -LiteralPath $HostRoot).Path
 $taskVersion = & (Join-Path $taskRoot 'tools/check-version.ps1') -BinaryPath $taskBinary
 $taskTemporalLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/temporal-lock.json') -Raw | ConvertFrom-Json
+$taskCompanionName = 'nexus-temporal/nexus-temporal.dll'
+$taskCompanionPath = Join-Path (Split-Path $taskBinary -Parent) $taskCompanionName
 # 仅在新项目的隔离输出下生成测试夹具；不替换真实输入或安装环境。
 . (Join-Path $PSScriptRoot 'test-support.ps1')
 $taskOutput = Initialize-TestOutput $OutputDirectory
@@ -111,7 +113,7 @@ try {
         'licenses/ReShade/LICENSE.md', 'licenses/DearImGui/LICENSE.txt', 'licenses/nlohmann-json/LICENSE.MIT',
         'licenses/nlohmann-json/NOTICE.txt', 'licenses/Streamline/license.txt', 'licenses/Streamline/NOTICE.txt',
         'licenses/NVIDIA-DLSS/LICENSE.txt')
-    $taskExpected += @('nexus-temporal.dll', 'nexus-temporal/DEPENDENCIES.json')
+    $taskExpected += @($taskCompanionName, 'nexus-temporal/DEPENDENCIES.json')
     $taskExpected += @($taskTemporalLock.redistributables | ForEach-Object package)
     $taskExpected += @($taskTemporalLock.licenses | ForEach-Object package)
     $taskImageNames = @('quality', 'multipass', 'results', 'diagnostics', 'advanced', 'themes', 'presets',
@@ -121,9 +123,12 @@ try {
     Assert-Test ($taskNames.Count -eq $taskExpected.Count -and
         -not (Compare-Object $taskExpected $taskNames -CaseSensitive)) 'Complete ZIP whitelist mismatch.'
     $taskBinaries = @($taskNames | Where-Object { $_ -match '(?i)\.(addon64|dll|exe|pdb|lib|exp|ini|bin|onnx|safetensors)$' })
-    $taskExpectedBinaries = @('renodx-dlss5.addon64', 'nexus-temporal.dll') + @($taskTemporalLock.redistributables | ForEach-Object package)
+    $taskExpectedBinaries = @('renodx-dlss5.addon64', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)
     Assert-Test ($taskBinaries.Count -eq $taskExpectedBinaries.Count -and
         -not (Compare-Object $taskBinaries $taskExpectedBinaries -CaseSensitive)) 'Unexpected binary/config/model in ZIP.'
+    foreach ($taskPrivateDll in @('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'WinPixEventRuntime.dll')) {
+        Assert-Test ($taskNames -ccontains "nexus-temporal/$taskPrivateDll" -and $taskNames -notcontains $taskPrivateDll) "Temporal dependency must stay out of the game root: $taskPrivateDll"
+    }
     foreach ($taskTemporalInput in @($taskTemporalLock.redistributables) + @($taskTemporalLock.licenses)) {
         $taskInputStream = $taskZip.GetEntry($taskTemporalInput.package).Open()
         $taskHasher = [Security.Cryptography.SHA256]::Create()
@@ -135,11 +140,11 @@ try {
     Assert-Test ($taskTemporalSummary.FidelityFX.Commit -ceq $taskTemporalLock.fidelityfx.commit -and
         $taskTemporalSummary.Depth.GraphSHA256 -ieq $taskTemporalLock.depth.graph.sha256 -and
         $taskTemporalSummary.VisualCRuntime -ceq $taskTemporalLock.msvc.version) 'Temporal source metadata mismatch.'
-    $taskCompanionStream = $taskZip.GetEntry('nexus-temporal.dll').Open()
+    $taskCompanionStream = $taskZip.GetEntry($taskCompanionName).Open()
     $taskHasher = [Security.Cryptography.SHA256]::Create()
     try { $taskCompanionHash = [Convert]::ToHexString($taskHasher.ComputeHash($taskCompanionStream)) }
     finally { $taskHasher.Dispose(); $taskCompanionStream.Dispose() }
-    Assert-Test ($taskCompanionHash -ceq (Get-FileHash -LiteralPath (Join-Path (Split-Path $taskBinary -Parent) 'nexus-temporal.dll')).Hash) 'Archived companion differs from this candidate.'
+    Assert-Test ($taskCompanionHash -ceq (Get-FileHash -LiteralPath $taskCompanionPath).Hash) 'Archived companion differs from this candidate.'
     foreach ($taskEntry in $taskZip.Entries) {
         Assert-Test ($taskEntry.FullName -notmatch '\\|(^|/)\.\.(/|$)|^/') 'Invalid archive path.'
         Assert-Test ($taskEntry.Length -gt 0) "Empty ZIP entry: $($taskEntry.FullName)"
@@ -300,7 +305,9 @@ $taskTemporalBinary = Join-Path $taskTemporalFixture 'renodx-dlss5.addon64'
 Copy-Item -LiteralPath $taskBinary -Destination $taskTemporalBinary
 $taskNegative.BinaryPath = $taskTemporalBinary
 Assert-PackageRejected $taskNegative 'Missing temporal companion'
-Copy-Item -LiteralPath (Join-Path (Split-Path $taskBinary -Parent) 'nexus-temporal.dll') -Destination $taskTemporalFixture
+$taskFixtureCompanion = Join-Path $taskTemporalFixture $taskCompanionName
+[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($taskFixtureCompanion))
+Copy-Item -LiteralPath $taskCompanionPath -Destination $taskFixtureCompanion
 $taskFirstTemporalInput = $taskTemporalLock.redistributables[0]
 $taskWrongRuntime = Join-Path $taskTemporalFixture $taskFirstTemporalInput.package
 [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($taskWrongRuntime))

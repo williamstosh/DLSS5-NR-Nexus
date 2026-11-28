@@ -392,8 +392,7 @@ foreach ($item in $Suite) {
                     $temporalLinks = @()
                     if ($case -eq 'temporal-guides-native') {
                         $candidate = Join-Path (Split-Path $BuildProject -Parent) 'Release'
-                        $inputFiles = @('nexus-temporal.dll','WinPixEventRuntime.dll')
-                        $inputFiles += @(Get-ChildItem -LiteralPath (Join-Path $candidate 'nexus-temporal') -File |
+                        $inputFiles = @(Get-ChildItem -LiteralPath (Join-Path $candidate 'nexus-temporal') -File |
                             ForEach-Object { 'nexus-temporal/' + $_.Name })
                         foreach ($relative in $inputFiles) {
                             $input = Resolve-NexusProjectPath -Root $SourceRoot -Path (Join-Path $candidate $relative)

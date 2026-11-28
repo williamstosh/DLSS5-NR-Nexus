@@ -63,7 +63,7 @@ inline void Load() {
   file.resize(length);
   const auto directory = std::filesystem::path(file).parent_path();
   candidate->assets = directory / L"nexus-temporal";
-  candidate->image = LoadLibraryExW((directory / L"nexus-temporal.dll").c_str(), nullptr,
+  candidate->image = LoadLibraryExW((candidate->assets / L"nexus-temporal.dll").c_str(), nullptr,
                                     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
   if (candidate->image == nullptr) return;
   candidate->create = reinterpret_cast<CreateDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalCreateDx12"));

@@ -4572,7 +4572,7 @@
     },
     {
       "source": "fidelityfx-v1.1.4/sdk/libs/pix/bin/x64/WinPixEventRuntime.dll",
-      "package": "WinPixEventRuntime.dll",
+      "package": "nexus-temporal/WinPixEventRuntime.dll",
       "sha256": "81ADCFD8253C3489BE720DA7E30F16004DC9A1F02A8B418C6C3AEF4993032E6D"
     },
     {
@@ -4592,22 +4592,22 @@
     },
     {
       "source": "msvc-crt-x64/msvcp140.dll",
-      "package": "msvcp140.dll",
+      "package": "nexus-temporal/msvcp140.dll",
       "sha256": "0F885B509A685D2BBFA652FED26B5FB31D88FBDAB0A978C641D1C7B8AA460AA9"
     },
     {
       "source": "msvc-crt-x64/msvcp140_1.dll",
-      "package": "msvcp140_1.dll",
+      "package": "nexus-temporal/msvcp140_1.dll",
       "sha256": "BFAD5AEF4C63A669E3C140655CDFDF395B6C979B400A447BD5DCB65ED8826C3D"
     },
     {
       "source": "msvc-crt-x64/vcruntime140.dll",
-      "package": "vcruntime140.dll",
+      "package": "nexus-temporal/vcruntime140.dll",
       "sha256": "D5E4D9A3E835FA679450145D6A7D94E36573A509317111904D9B3712C30D9066"
     },
     {
       "source": "msvc-crt-x64/vcruntime140_1.dll",
-      "package": "vcruntime140_1.dll",
+      "package": "nexus-temporal/vcruntime140_1.dll",
       "sha256": "1F2D41C4AA5DB0BC33EBF7B66D72943A817D7CE6CBE880502A9403823633093F"
     }
   ],
