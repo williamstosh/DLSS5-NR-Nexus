@@ -41,7 +41,8 @@ static HRESULT STDMETHODCALLTYPE GetTemporalResourceDevice(
   return native->QueryInterface(iid, output);
 }
 
-inline void ObserveTemporalApplication(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
+inline void ObserveTemporalApplication(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
+                                       int64_t application_started_ns = 0) {
   if (queue == nullptr || swapchain == nullptr || queue->get_device() != swapchain->get_device()
       || queue->get_device() == nullptr || swapchain->get_back_buffer_count() == 0) return;
   const auto api = queue->get_device()->get_api();
@@ -110,7 +111,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
   }
   if (width == 0 || height == 0) return;
   const auto space = swapchain->get_color_space();
-  const auto now = SteadyNowNs();
+  const auto now = (application_started_ns != 0 ? application_started_ns : SteadyNowNs());
   if (api == reshade::api::device_api::d3d11) {
     auto* native = reinterpret_cast<ID3D11Device*>(queue->get_device()->get_native());
     renodx::utils::directx::NativeFromReShadeProxy(&native);

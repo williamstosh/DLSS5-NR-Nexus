@@ -29728,7 +29728,13 @@ inline void OnPresent(
   GuardHook([&] {
     BeginOrdinaryPresentAttempt(queue, swapchain, source, destination, dirty_rect_count, dirty_rects);
   });
-  GuardHook([&] { ObserveTemporalApplication(queue, swapchain); });
+  const auto* const temporal_device = (queue != nullptr ? queue->get_device() : nullptr);
+  const bool observe_dx11_temporal = temporal_device != nullptr
+                                     && temporal_device->get_api() == reshade::api::device_api::d3d11;
+  const auto dx11_application_started_ns = (observe_dx11_temporal ? SteadyNowNs() : 0);
+  if (!observe_dx11_temporal) {
+    GuardHook([&] { ObserveTemporalApplication(queue, swapchain); });
+  }
   StartAsyncAutoscalePreparation();
   // Bind to the selected runtime's device and first backbuffer, rather than
   // interleaving different swapchains or treating lifecycle ticks as presents.
@@ -30006,6 +30012,11 @@ inline void OnPresent(
   // before RunPresentPath's turn reads unlocked_in_flight, so a game call
   // either saw it armed and locked, or is counted and drained.
   ngx_serial::armed.store(PresentHookServes() || experimental_present_chain.load());
+  if (observe_dx11_temporal) {
+    // Commit the backbuffer identity just before its first consumer, without
+    // flushing or waiting for the native video readback.
+    GuardHook([&] { ObserveTemporalApplication(queue, swapchain, dx11_application_started_ns); });
+  }
   GuardHook([&] {
     std::optional<fg::xefg::ScopedSourceTemporalColor> temporal_color;
     if (queue != nullptr && swapchain != nullptr && queue->get_device() != nullptr
