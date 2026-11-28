@@ -294,8 +294,8 @@ The add-on reports locations available through the actual input path. Standalone
 
 | Control | Default / options or range | Use |
 | --- | --- | --- |
-| Independent frame generation | **Off** / On | Unreleased in-development feature. In a compatible window, it inserts an intermediate frame without the game supplying its own FG. It can run with NR off. Select it and restart the game to let NR Nexus take ownership of the window. Nexus preserves the existing FG owner and the game or OptiScaler settings. Interpolation can add input lag. For video, a late intermediate frame is skipped without delaying the base frame. |
-| Depth and motion | **Optional** / Required / Never | Optional uses matching game depth or motion first and estimates missing inputs from consecutive frames. During warm-up or where estimation is unavailable, it uses neutral inputs. Required skips frames without matching game guides. Never always uses neutral inputs. |
+| Independent frame generation | **Off** / On | Unreleased. In compatible DX11, DX12 and Vulkan windows, Nexus can insert an intermediate frame without game FG, even with NR off. Turn it on and restart the game. An existing FG provider stays in control. Interpolation can add input lag. If an intermediate video frame misses its display slot, the base frame follows its normal timing. |
+| Depth and motion | **Optional** / Required / Never | Optional uses matching game depth and motion first and fills missing data with neutral inputs. In the unreleased build, compatible paths try to estimate each missing input from consecutive frames before using neutral data. Required skips frames without matching game inputs. Never always uses neutral inputs. |
 | Keep the HUD | **On** | Uses model UI correction for the presented frame. If HUD elements still change, compare Upscaled instead. |
 | Frame encoding | **Auto** / SDR / HDR10 / scRGB | Auto uses swapchain colour-space evidence. Override only for incorrect declarations. |
 | HDR paper white | **0**, **0–1000 nits** | Zero follows a loaded, tone-mapping RenoDX HDR mod's game brightness, otherwise Windows SDR content brightness. A positive value overrides it. |
@@ -511,7 +511,7 @@ In The Witcher 3, two 4K Upscaled passes with FG off have been tested in game. T
 | Upscaled → Present | **Experimental**, off by default: native DX12 with DLSS SR/DLAA, exactly two Upscaled → Present passes, RR and FG off. Requires current-frame source, submission and queue proof; excludes Pre-FG, XeFG and automatic FG fallback. Prefer supported combinations for normal use. |
 | Upscaled → Pre-FG, Render → Present, three-stage chain | **Not supported yet.** DX11 mixed Present chains are unavailable too. |
 | Ray Reconstruction | Render automatically uses compatible Upscaled routing. |
-| Vulkan | Legacy Upscaled at full output size only. Present, mixed stages and independent sizes are unavailable. |
+| Vulkan | Released builds use Upscaled at full output size. The unreleased build adds full-size Present in compatible windows. Mixed stages and independent sizes remain unavailable. |
 
 <a id="en-native-prefg-resolution"></a>
 Native Pre-FG different-sized pairs remain **BLOCKED / NO-GO**, unavailable for player setups; keep the experiment off. This is separate from supported Render → Upscaled with FG.
@@ -520,9 +520,7 @@ Dual models, different-sized pairs and mixed stages have targeted GPU/automated 
 
 #### Present depth, motion and FG
 
-Ordinary Present **Optional** prefers real depth/motion and falls back to neutral data. **Required** skips without matching resources. **Never** uses neutral data when captured resources are unreliable. Neutral guides carry less motion information; compare movement before choosing. Legacy DLSS-G Pre-FG always uses FG resources.
-
-Compatible ordinary Present Optional/Never can also work without game DLSS, subject to runtime, API and format compatibility. Diagnostics shows actual route/fallback. Configure FG in the game or FG tool.
+[Depth and motion controls](#en-present) also apply to compatible ordinary Present in games without DLSS. Neutral inputs carry less motion information, so compare them while moving the camera. Diagnostics shows the active route. Legacy DLSS-G Pre-FG uses its FG inputs; use the game or FG tool to configure an existing FG provider.
 
 <a id="en-xefg-colors"></a>
 #### XeFG: single backbuffer and dual-chain selection
@@ -902,8 +900,8 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 | 控件 | 默认／选项或范围 | 用途 |
 | --- | --- | --- |
-| 独立帧生成 | **关** / 开 | 开发版功能，尚未随正式版本发布。在兼容窗口插入一张中间帧，无需游戏提供 FG；也可在关闭 NR 时使用。首次开启后重启游戏。已经使用原生或 OptiScaler 帧生成时，Nexus 保留现有呈现链和设置。插帧可能增加操作延迟。播放视频时，来不及生成的中间帧会跳过，基础帧照常显示。 |
-| 深度与运动 | **Optional／可选**；Required／必需；Never／从不 | 可选优先使用匹配的游戏深度或运动数据，再从连续画面估算缺失项；预热期间或暂时无法估算时使用中性输入。必需在没有匹配的游戏数据时跳过。选「从不」时始终使用中性输入。 |
+| 独立帧生成 | **关** / 开 | 尚未发布。在兼容的 DX11、DX12 和 Vulkan 窗口，Nexus 可以自行插入一张中间帧，关闭 NR 也能使用。开启后重启游戏。已有帧生成插件或游戏自身的 FG 时，仍由它们负责出画。插帧可能增加操作延迟；视频中间帧赶不上显示时，基础帧仍按原节奏播放。 |
+| 深度与运动 | **Optional／可选**；Required／必需；Never／从不 | 可选优先使用匹配的游戏深度和运动，缺失项用中性输入补齐。在尚未发布的版本中，兼容路径会先尝试从连续画面估算各缺失项，再回退到中性输入。必需在缺少匹配的游戏数据时跳过。选「从不」时始终使用中性输入。 |
 | 保留 HUD | **开** | 请求模型修正已经包含 HUD 的呈现帧，HUD 仍有变化时可改用 Upscaled。 |
 | 帧编码 | **Auto**／SDR／HDR10／scRGB | Auto 根据交换链色彩空间证据判断，只有错误声明时才覆盖。 |
 | HDR 纸白 | **0**，**0–1000 nits** | 0 跟随已加载且进行色调映射的 RenoDX HDR Mod 的游戏亮度，否则用 Windows SDR 内容亮度；正数覆盖。 |
@@ -1119,7 +1117,7 @@ Render／Upscaled 使用 FP16 scRGB。符合上述条件的固定尺寸 Upscaled
 | Upscaled → Present | **实验性**，默认关闭；仅原生 DX12、DLSS SR／DLAA、两层 Upscaled → Present，关闭 RR 与 FG。还需当前帧来源、提交和队列证明；排除 Pre-FG、XeFG 和自动 FG 回退。常规使用优先上方组合。 |
 | Upscaled → Pre-FG、Render → Present、三阶段链 | **暂不支持**，DX11 跨 Present 混合链也不支持。 |
 | Ray Reconstruction | Render 自动使用兼容的 Upscaled 路径。 |
-| Vulkan | 仅旧 Upscaled 完整输出尺寸路径，Present、混合阶段与独立尺寸暂不支持。 |
+| Vulkan | 已发布版本在完整输出尺寸使用 Upscaled。尚未发布的版本在兼容窗口增加完整输出尺寸的 Present。混合阶段与独立尺寸暂不支持。 |
 
 <a id="zh-native-prefg-resolution"></a>
 原生 Pre-FG 两层不同尺寸保持 **BLOCKED／NO-GO**，不可用于玩家配置，保留默认关闭；它与已支持的 Render → Upscaled 配合 FG 是不同组合。
@@ -1128,9 +1126,7 @@ Render／Upscaled 使用 FP16 scRGB。符合上述条件的固定尺寸 Upscaled
 
 #### Present 深度、运动与 FG
 
-普通 Present **Optional**优先真实深度／运动，缺少时用中性数据；**Required**缺少匹配资源跳过；**Never**在捕获资源不可靠时用中性数据。中性数据减少运动信息，比较移动画面后选择。旧 DLSS-G Pre-FG 始终使用 FG 提供的资源。
-
-兼容普通 Present 的 Optional／Never 也可用于未开启 DLSS 的场景，仍需运行时、API 和格式兼容。诊断可看实际路径与回退原因。帧生成需在游戏或 FG 工具配置。
+没有启用 DLSS 的游戏也可在兼容的普通 Present 路径使用[深度与运动设置](#zh-present)。中性输入的运动信息较少，建议转动镜头比较。诊断可查看当前路径。旧 DLSS-G Pre-FG 沿用自身提供的数据；已有的 FG 仍通过游戏或相应工具设置。
 
 <a id="zh-xefg-colors"></a>
 #### XeFG：单层 Backbuffer 与双链选择
