@@ -389,7 +389,7 @@ inline bool ObserveCopy(ID3D11DeviceContext* context, ID3D11Resource* destinatio
   if (!state.installed || destination == nullptr || source == nullptr || destination == source) return false;
   const auto destination_handle = reinterpret_cast<uintptr_t>(destination);
   const auto source_handle = reinterpret_cast<uintptr_t>(source);
-  const bool pending = bink_d3d11::PendingCopy({source_handle, source_subresource}, {}, whole_resource);
+  const bool pending = bink_d3d11::CopyLineage({source_handle, source_subresource}, {}, whole_resource);
   if (!pending && !registry.HasBindings()) return false;
   const auto source_binding = registry.Inspect({.handle = source_handle, .subresource = source_subresource}, whole_resource);
   if (!pending && !source_binding
@@ -410,20 +410,24 @@ inline bool ObserveCopy(ID3D11DeviceContext* context, ID3D11Resource* destinatio
   const auto transfer = [&](UINT destination_index, UINT source_index, UINT width, UINT height) {
     const Resource from{.handle = source_handle, .subresource = source_index};
     const Resource to{.handle = destination_handle, .subresource = destination_index};
-    if (pending) bink_d3d11::PendingCopy(from, to);
+    bool transferred = false;
     if (const auto known = registry.Inspect(from)) {
       const auto& region = known->visible;
       if (region.x <= width && region.y <= height
           && region.width <= width - region.x && region.height <= height - region.y) {
-        if (registry.Transfer(from, to, region, true)) {
-          ++state.full_copies;
-          associated = true;
-          QueueBody(context, static_cast<ID3D11Texture2D*>(destination), to);
-        }
-        return;
+        transferred = registry.Transfer(from, to, region, true);
       }
     }
-    registry.Retire(to);
+    if (pending || transferred) {
+      bink_d3d11::CopyLineage(from, to);
+    }
+    if (transferred) {
+      ++state.full_copies;
+      associated = true;
+      QueueBody(context, static_cast<ID3D11Texture2D*>(destination), to);
+    } else {
+      registry.Retire(to);
+    }
   };
   if (whole_resource) {
     if (src.Width != dst.Width || src.Height != dst.Height || src.ArraySize != dst.ArraySize

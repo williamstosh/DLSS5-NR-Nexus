@@ -282,6 +282,20 @@ inline bool ReplacedBody(const Samples& decoded, const Samples& prior, const Sam
   return changed_tiles >= 2 && !SimilarStructure(decoded, current);
 }
 
+inline void RememberOutput(const PublishedView& view) {
+  const auto existing = std::ranges::find_if(state.outputs, [&](const PublishedView& old) {
+    return old.target.resource == view.target.resource;
+  });
+  if (existing != state.outputs.end()) {
+    *existing = view;
+  } else {
+    if (state.outputs.size() >= state.pending.size() * 4) {
+      state.outputs.erase(state.outputs.begin());
+    }
+    state.outputs.push_back(view);
+  }
+}
+
 inline void Publish(const Material& material, const Target& target) {
   if (!target.resource || !bink::IsCurrent(material.body)) return;
   const auto owner_key = reinterpret_cast<uintptr_t>(&state);
@@ -306,20 +320,9 @@ inline void Publish(const Material& material, const Target& target) {
   if (registry.Decoded(id, target.resource,
                        {.time = {.ticks = material.presented_ns}, .aperture = target.visible, .confirmed_body_token = body.completed_token},
                        true)) {
-    const PublishedView view{.target = target, .source = id, .device = material.device, .body = body,
-                             .presented_ns = material.presented_ns, .decoded = material.decoded,
-                             .rendered = material.rendered};
-    const auto existing = std::ranges::find_if(state.outputs, [&](const PublishedView& old) {
-      return old.target.resource == target.resource;
-    });
-    if (existing != state.outputs.end()) {
-      *existing = view;
-    } else {
-      if (state.outputs.size() >= state.pending.size() * 4) {
-        state.outputs.erase(state.outputs.begin());
-      }
-      state.outputs.push_back(view);
-    }
+    RememberOutput({.target = target, .source = id, .device = material.device, .body = body,
+                    .presented_ns = material.presented_ns, .decoded = material.decoded,
+                    .rendered = material.rendered});
   }
 }
 
@@ -710,7 +713,7 @@ inline void ForgetWrite(Resource resource, bool whole_image = false, bool whole_
   internal::Invalidate(event, &retired);
 }
 
-inline bool PendingCopy(Resource source, Resource destination, bool whole_image = false) {
+inline bool CopyLineage(Resource source, Resource destination, bool whole_image = false) {
   auto& state = internal::state;
   if (internal::staging_copies || !state.observed.load(std::memory_order_acquire) || !source) return false;
   const auto matches = [=](const internal::Target& target) {
@@ -724,10 +727,15 @@ inline bool PendingCopy(Resource source, Resource destination, bool whole_image 
   }
   std::unique_lock lock(state.mutex);
   bool tracked = false;
+  bool source_pending = false;
   for (auto& read : state.pending) {
     if (read.completion == nullptr) continue;
+    if (read.replacement && matches(read.replacement->target)) {
+      source_pending = true;
+    }
     const auto origin = std::ranges::find_if(read.targets, matches);
     if (origin == read.targets.end()) continue;
+    source_pending = true;
     const auto empty = std::ranges::find_if(read.targets, [](const internal::Target& current) {
       return !current.resource;
     });
@@ -742,7 +750,21 @@ inline bool PendingCopy(Resource source, Resource destination, bool whole_image 
       tracked = true;
     }
   }
-  return tracked;
+  if (source_pending) return tracked;
+
+  // A full copy of an already proven body preserves its rendered evidence.
+  // The registry records the same sample only after the application copy.
+  const auto copied = registry.Inspect(destination);
+  if (!copied || copied->metadata.confirmed_body_token == 0) return tracked;
+  const auto original = std::ranges::find_if(state.outputs, [&](const internal::PublishedView& view) {
+    return view.target.resource == source && view.source == copied->metadata.source
+           && view.body.completed_token == copied->metadata.confirmed_body_token;
+  });
+  if (original == state.outputs.end() || !bink::IsCurrent(original->body)) return tracked;
+  auto alias = *original;
+  alias.target = {.resource = destination, .visible = copied->visible};
+  internal::RememberOutput(alias);
+  return true;
 }
 
 inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
