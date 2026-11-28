@@ -167,10 +167,10 @@ class RetiredResources {
   }
 
  private:
-  // All four slots with their cached material shaders are the largest batch.
+  // A media transaction can invalidate both the previous and newly queued probes.
   static constexpr size_t SLOT_COUNT = std::tuple_size_v<decltype(State::pending)>;
   static constexpr size_t TARGET_COUNT = std::tuple_size_v<decltype(Pending::targets)>;
-  std::array<IUnknown*, SLOT_COUNT * (4 + bink::PLANE_COUNT + 3 * TARGET_COUNT)> objects_;
+  std::array<IUnknown*, 2 * SLOT_COUNT * (4 + bink::PLANE_COUNT + 3 * TARGET_COUNT)> objects_;
   size_t count_ = 0;
 };
 
@@ -333,13 +333,87 @@ inline void DropTarget(Pending* pending, size_t index, RetiredResources* retired
   pending->forward_result[index] = {};
 }
 
+struct Invalidation {
+  Resource resource;
+  bool whole_image;
+  bool whole_picture;
+};
+
+inline void Invalidate(const Invalidation& event, RetiredResources* retired) {
+  const auto& [resource, whole_image, whole_picture] = event;
+  const auto matches = [&](Resource old) {
+    return old == resource || (whole_image && old.handle == resource.handle);
+  };
+  internal::RemoveMaterials(retired, [&](const internal::Material& entry) {
+    return std::ranges::any_of(entry.planes, matches);
+  });
+  if (whole_picture || whole_image) {
+    std::erase_if(state.outputs, [&](const internal::PublishedView& view) { return matches(view.target.resource); });
+  }
+  if (whole_picture && !whole_image) {
+    const auto binding = registry.Inspect(resource);
+    if (binding && binding->metadata.confirmed_body_token != 0) {
+      registry.Retire(resource);
+    }
+  }
+  for (auto& read : state.pending) {
+    if (read.completion == nullptr) continue;
+    for (size_t i = 0; i < read.targets.size(); ++i) {
+      if (matches(read.targets[i].resource)) {
+        internal::DropTarget(&read, i, retired);
+      }
+    }
+    if (std::ranges::any_of(read.planes, matches)) {
+      read.valid_inputs = false;
+    }
+    if (read.replacement && matches(read.replacement->target.resource)) {
+      read.replacement.reset();
+    }
+  }
+}
+
+// D3D11 can synchronously deliver resource destruction from GetData or
+// other native calls. Defer only our same-thread write callback until the
+// current observation can retire its affected evidence without recursion.
+class StateWrite {
+ public:
+  explicit StateWrite(RetiredResources* retired) : retired_(retired), lock_(state.mutex) { active_ = this; }
+  ~StateWrite() {
+    ApplyInvalidations();
+    active_ = nullptr;
+  }
+
+  StateWrite(const StateWrite&) = delete;
+  StateWrite& operator=(const StateWrite&) = delete;
+
+  static bool Defer(const Invalidation& event) {
+    if (active_ == nullptr) return false;
+    active_->invalidations_.push_back(event);
+    return true;
+  }
+
+  void ApplyInvalidations() {
+    for (const auto& event : invalidations_) {
+      Invalidate(event, retired_);
+    }
+    invalidations_.clear();
+  }
+
+ private:
+  static inline thread_local StateWrite* active_ = nullptr;
+  RetiredResources* retired_;
+  std::unique_lock<std::shared_mutex> lock_;
+  std::vector<Invalidation> invalidations_;
+};
+
 inline bool Overlaps(const guides::Rect& lhs, const guides::Rect& rhs) {
   return lhs.x < rhs.x + rhs.width && rhs.x < lhs.x + lhs.width
          && lhs.y < rhs.y + rhs.height && rhs.y < lhs.y + lhs.height;
 }
 
-inline void PublishTargets(ID3D11DeviceContext* context, const Pending& pending, const Material& material) {
+inline void PublishTargets(ID3D11DeviceContext* context, const Pending& pending, const Material& material, StateWrite* write) {
   for (size_t index = 0; index < pending.targets.size(); ++index) {
+    write->ApplyInvalidations();
     const auto& target = pending.targets[index];
     if (!target.resource) continue;
     const auto& output_color = pending.latest_color[index];
@@ -362,11 +436,12 @@ inline void PublishTargets(ID3D11DeviceContext* context, const Pending& pending,
     } else if (ReplacedBody(material.decoded, material.rendered, visible.rendered)) {
       continue;
     }
+    write->ApplyInvalidations();
     Publish(visible, target);
   }
 }
 
-inline void Consume(ID3D11DeviceContext* context, uintptr_t device, RetiredResources* retired) {
+inline void Consume(ID3D11DeviceContext* context, uintptr_t device, RetiredResources* retired, StateWrite* write) {
   const auto owner_key = reinterpret_cast<uintptr_t>(&state);
   std::erase_if(state.sources, [&](const Owner& owner) {
     if (bink::IsCurrent(owner.body)) return false;
@@ -380,16 +455,18 @@ inline void Consume(ID3D11DeviceContext* context, uintptr_t device, RetiredResou
   });
 
   for (auto& pending : state.pending) {
+    write->ApplyInvalidations();
     if (pending.completion == nullptr || pending.device != device) continue;
     BOOL finished = FALSE;
     const auto status = context->GetData(pending.completion.Get(), &finished, sizeof(finished), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    write->ApplyInvalidations();
     if (status == S_FALSE || (status == S_OK && !finished)) continue;
     if (pending.forwarded) {
       const auto& existing = *pending.forwarded;
       if (SUCCEEDED(status) && bink::IsCurrent(existing.body)) {
         PublishTargets(context, pending, {.device = device, .body = existing.body,
                                           .presented_ns = existing.presented_ns,
-                                          .decoded = existing.decoded, .rendered = existing.rendered});
+                                          .decoded = existing.decoded, .rendered = existing.rendered}, write);
       }
       pending = {.device = device, .color = std::move(pending.color), .staging = std::move(pending.staging)};
       continue;
@@ -429,6 +506,7 @@ inline void Consume(ID3D11DeviceContext* context, uintptr_t device, RetiredResou
     if (SUCCEEDED(map_result)) {
       map_result = ReadColor(context, pending.color, &rendered);
     }
+    write->ApplyInvalidations();
     if (map_result == DXGI_ERROR_WAS_STILL_DRAWING) continue;
     if (FAILED(map_result)) {
       pending = {};
@@ -477,7 +555,7 @@ inline void Consume(ID3D11DeviceContext* context, uintptr_t device, RetiredResou
         }
         state.materials.push_back(material);
       }
-      PublishTargets(context, pending, material);
+      PublishTargets(context, pending, material, write);
     }
     pending = {.device = device, .color = std::move(pending.color), .staging = std::move(pending.staging)};
   }
@@ -514,7 +592,7 @@ inline bool QueueColor(ID3D11Device* device, ID3D11DeviceContext* context, ID3D1
 }
 
 inline void ObserveReplacement(ID3D11DeviceContext* context, ID3D11Device* device, ID3D11Resource* resource,
-                               DXGI_FORMAT format, const Target& target, RetiredResources* retired, bool clipped = false) {
+                               DXGI_FORMAT format, const Target& target, RetiredResources* retired, StateWrite* write, bool clipped = false) {
   constexpr D3D11_QUERY_DESC query{.Query = D3D11_QUERY_EVENT};
   const auto device_key = reinterpret_cast<uintptr_t>(device);
   bool refreshed = false;
@@ -549,7 +627,8 @@ inline void ObserveReplacement(ID3D11DeviceContext* context, ID3D11Device* devic
            && Overlaps(view.target.visible, target.visible);
   };
   if (clipped && !std::ranges::any_of(state.outputs, matches)) return;
-  Consume(context, device_key, retired);
+  Consume(context, device_key, retired, write);
+  write->ApplyInvalidations();
   const auto known = std::ranges::find_if(state.outputs, matches);
   if (known == state.outputs.end()) return;
   auto free = std::ranges::find_if(state.pending, [&](const Pending& read) {
@@ -578,39 +657,14 @@ inline void ObserveReplacement(ID3D11DeviceContext* context, ID3D11Device* devic
 }  // namespace internal
 
 inline void ForgetWrite(Resource resource, bool whole_image = false, bool whole_picture = false) {
-  auto& state = internal::state;
-  if (internal::staging_copies || !state.observed.load(std::memory_order_acquire) || !resource) return;
+  // Our staging writes are not application writes. A real resource destruction
+  // can still arrive during them and must be recorded.
+  if (!resource || (internal::staging_copies && !whole_image)) return;
+  const internal::Invalidation event{.resource = resource, .whole_image = whole_image, .whole_picture = whole_picture};
+  if (internal::StateWrite::Defer(event) || !internal::state.observed.load(std::memory_order_acquire)) return;
   internal::RetiredResources retired;
-  std::unique_lock lock(state.mutex);
-  const auto matches = [&](Resource old) {
-    return old == resource || (whole_image && old.handle == resource.handle);
-  };
-  internal::RemoveMaterials(&retired, [&](const internal::Material& entry) {
-    return std::ranges::any_of(entry.planes, matches);
-  });
-  if (whole_picture || whole_image) {
-    std::erase_if(state.outputs, [&](const internal::PublishedView& view) { return matches(view.target.resource); });
-  }
-  if (whole_picture && !whole_image) {
-    const auto binding = registry.Inspect(resource);
-    if (binding && binding->metadata.confirmed_body_token != 0) {
-      registry.Retire(resource);
-    }
-  }
-  for (auto& read : state.pending) {
-    if (read.completion == nullptr) continue;
-    for (size_t i = 0; i < read.targets.size(); ++i) {
-      if (matches(read.targets[i].resource)) {
-        internal::DropTarget(&read, i, &retired);
-      }
-    }
-    if (std::ranges::any_of(read.planes, matches)) {
-      read.valid_inputs = false;
-    }
-    if (read.replacement && matches(read.replacement->target.resource)) {
-      read.replacement.reset();
-    }
-  }
+  std::unique_lock lock(internal::state.mutex);
+  internal::Invalidate(event, &retired);
 }
 
 inline bool PendingCopy(Resource source, Resource destination, bool whole_image = false) {
@@ -724,8 +778,8 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
     // ineligible to establish one itself.
     internal::RetiredResources retired;
     const internal::ImmediateContextLock context_lock(context);
-    std::unique_lock lock(internal::state.mutex);
-    internal::ObserveReplacement(context, device.Get(), target_resource.Get(), target_shape.Format, affected, &retired, true);
+    internal::StateWrite write(&retired);
+    internal::ObserveReplacement(context, device.Get(), target_resource.Get(), target_shape.Format, affected, &retired, &write, true);
     return;
   }
   auto marks = bink::Snapshot();
@@ -808,7 +862,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
   auto& state = internal::state;
   internal::RetiredResources retired;
   const internal::ImmediateContextLock context_lock(context);
-  std::unique_lock lock(state.mutex);
+  internal::StateWrite state_write(&retired);
   constexpr D3D11_QUERY_DESC query{.Query = D3D11_QUERY_EVENT};
   if (!complete || marks.empty()) {
     // A video pass can render its YUV body to an RGB intermediate. The next
@@ -926,10 +980,11 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
         }
       }
     }
-    internal::ObserveReplacement(context, device.Get(), target_resource.Get(), target_shape.Format, target, &retired);
+    internal::ObserveReplacement(context, device.Get(), target_resource.Get(), target_shape.Format, target, &retired, &state_write);
     return;
   }
-  internal::Consume(context, device_key, &retired);
+  internal::Consume(context, device_key, &retired, &state_write);
+  state_write.ApplyInvalidations();
   for (auto& read : state.pending) {
     if (read.replacement && read.replacement->target.resource == target.resource) {
       read.replacement.reset();
@@ -942,6 +997,7 @@ inline void ObserveDraw(ID3D11DeviceContext* context, uint32_t vertices) {
       }
     }
   }
+  state_write.ApplyInvalidations();
   if (const auto cached = std::ranges::find_if(state.materials, [&](const internal::Material& entry) {
         return entry.device == device_key && entry.planes == keys && entry.shader.Get() == shader.Get();
       });
@@ -1005,8 +1061,8 @@ inline void Poll(ID3D11Device* device) {
   if (context == nullptr) return;
   internal::RetiredResources retired;
   const internal::ImmediateContextLock context_lock(context.Get());
-  std::unique_lock lock(state.mutex);
-  internal::Consume(context.Get(), reinterpret_cast<uintptr_t>(device), &retired);
+  internal::StateWrite write(&retired);
+  internal::Consume(context.Get(), reinterpret_cast<uintptr_t>(device), &retired, &write);
 }
 
 inline void Retire(ID3D11Device* device) {
