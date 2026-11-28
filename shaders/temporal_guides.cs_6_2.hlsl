@@ -240,16 +240,17 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     Confidence[pixel] = warmed != 0 && covered ? 1.0 : 0.0;
     return;
   }
-  const float native_depth = has_native_depth != 0
-      ? NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0) : 0.0;
-  uint flow_width, flow_height;
-  Flow.GetDimensions(flow_width, flow_height);
   const float2 local_uv = (uv - source_visible.zw) / source_visible.xy;
-  if (any(local_uv < 0.0) || any(local_uv > 1.0)) {
+  // An invalid flow still writes deterministic neutral guides, without the dense search.
+  if (!flow_ready || any(local_uv < 0.0) || any(local_uv > 1.0)) {
     Motion[pixel] = 0.0;
     Confidence[pixel] = 0.0;
     return;
   }
+  const float native_depth = has_native_depth != 0
+      ? NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0) : 0.0;
+  uint flow_width, flow_height;
+  Flow.GetDimensions(flow_width, flow_height);
   const int2 cell = min(int2(local_uv * float2(analysis_width, analysis_height) / 8.0), int2(flow_width, flow_height) - 1);
   const float current_luma = Current.SampleLevel(LinearClamp, local_uv, 0).a;
   const float2 texel = 1.0 / float2(analysis_width, analysis_height);
@@ -287,64 +288,62 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
   // Integer OF tiles can miss thin or slow motion or report the apparent
   // displacement of a ramp after exposure changes. Examine small candidates
   // at source resolution without overriding larger coarse motion.
-  if (flow_ready) {
-    uint source_width, source_height;
-    CurrentSource.GetDimensions(source_width, source_height);
-    const float2 source_texel = 1.0 / float2(source_width, source_height);
-    const int2 radius = int2(clamp(ceil(2.0 * texel * source_visible.xy / source_texel), 1.0, 8.0));
-    const float2 coarse_offset = vector * source_visible.xy;
-    if (all(abs(coarse_offset) <= radius * source_texel)) {
-      const float2 spacing = max(1.0, 0.75 * radius) * source_texel;
-      // Linear taps must stay between the first and last valid texel centers,
-      // not at the viewport edges where filtering would mix cropped-out pixels.
-      const float4 centers = float4(source_visible.zw + 0.5 * source_texel,
-          source_visible.zw + source_visible.xy - 0.5 * source_texel);
-      float3 current_patch[4], previous_center;
-      const float3 current_center = ReadDetailPatch(CurrentSource, uv, spacing, centers, current_patch);
-      const float current_contrast = DetailContrast(current_patch);
-      const float original_error = DetailMatch(uv, spacing, centers, current_patch, current_contrast, previous_center);
-      if (all(vector == 0.0)) {
-        if (original_error > 0.0015) {
-          float refined_error = original_error;
-          float2 delta = 0.0;
-          [unroll] for (uint axis = 0; axis < 2; ++axis) {
-            const float2 direction = (axis == 0 ? float2(source_texel.x, 0) : float2(0, source_texel.y));
-            const float2 center = delta;
-            [loop] for (int step = -radius[axis]; step <= radius[axis]; ++step) {
-              if (step == 0) continue;
-              const float2 candidate = center + direction * step;
-              const float2 match_uv = uv + candidate;
-              if (any(match_uv < centers.xy) || any(match_uv > centers.zw)) continue;
-              float3 match_center;
-              const float error = DetailMatch(match_uv, spacing, centers, current_patch, current_contrast, match_center)
-                  + 0.0006 * length(candidate / source_texel);
-              if (error < refined_error) {
-                refined_error = error;
-                delta = candidate;
-              }
+  uint source_width, source_height;
+  CurrentSource.GetDimensions(source_width, source_height);
+  const float2 source_texel = 1.0 / float2(source_width, source_height);
+  const int2 radius = int2(clamp(ceil(2.0 * texel * source_visible.xy / source_texel), 1.0, 8.0));
+  const float2 coarse_offset = vector * source_visible.xy;
+  if (all(abs(coarse_offset) <= radius * source_texel)) {
+    const float2 spacing = max(1.0, 0.75 * radius) * source_texel;
+    // Linear taps must stay between the first and last valid texel centers,
+    // not at the viewport edges where filtering would mix cropped-out pixels.
+    const float4 centers = float4(source_visible.zw + 0.5 * source_texel,
+        source_visible.zw + source_visible.xy - 0.5 * source_texel);
+    float3 current_patch[4], previous_center;
+    const float3 current_center = ReadDetailPatch(CurrentSource, uv, spacing, centers, current_patch);
+    const float current_contrast = DetailContrast(current_patch);
+    const float original_error = DetailMatch(uv, spacing, centers, current_patch, current_contrast, previous_center);
+    if (all(vector == 0.0)) {
+      if (original_error > 0.0015) {
+        float refined_error = original_error;
+        float2 delta = 0.0;
+        [unroll] for (uint axis = 0; axis < 2; ++axis) {
+          const float2 direction = (axis == 0 ? float2(source_texel.x, 0) : float2(0, source_texel.y));
+          const float2 center = delta;
+          [loop] for (int step = -radius[axis]; step <= radius[axis]; ++step) {
+            if (step == 0) continue;
+            const float2 candidate = center + direction * step;
+            const float2 match_uv = uv + candidate;
+            if (any(match_uv < centers.xy) || any(match_uv > centers.zw)) continue;
+            float3 match_center;
+            const float error = DetailMatch(match_uv, spacing, centers, current_patch, current_contrast, match_center)
+                + 0.0006 * length(candidate / source_texel);
+            if (error < refined_error) {
+              refined_error = error;
+              delta = candidate;
             }
           }
-          if (refined_error < original_error * 0.77 && original_error - refined_error > 0.001) {
-            vector = delta / source_visible.xy;
-            best_error = min(best_error, refined_error);
-          }
         }
-      } else {
-        const float3 brightness_change = current_center - previous_center;
-        const bool consistent_brightness = all(brightness_change >= 0.0) || all(brightness_change <= 0.0);
-        if (original_error <= 0.0015 && current_contrast > 0.0015 && consistent_brightness
-            && dot(abs(brightness_change), 1.0 / 3.0) > 0.0015) {
-          float3 match_center;
-          const float coarse_error = DetailMatch(uv + coarse_offset, spacing, centers, current_patch, current_contrast, match_center);
-          // Retain motion if displacement aligns structure beyond source quantization.
-          if (original_error <= coarse_error + 0.0005) {
-            vector = 0.0;
-            best_error = min(best_error, original_error);
-          }
+        if (refined_error < original_error * 0.77 && original_error - refined_error > 0.001) {
+          vector = delta / source_visible.xy;
+          best_error = min(best_error, refined_error);
+        }
+      }
+    } else {
+      const float3 brightness_change = current_center - previous_center;
+      const bool consistent_brightness = all(brightness_change >= 0.0) || all(brightness_change <= 0.0);
+      if (original_error <= 0.0015 && current_contrast > 0.0015 && consistent_brightness
+          && dot(abs(brightness_change), 1.0 / 3.0) > 0.0015) {
+        float3 match_center;
+        const float coarse_error = DetailMatch(uv + coarse_offset, spacing, centers, current_patch, current_contrast, match_center);
+        // Retain motion if displacement aligns structure beyond source quantization.
+        if (original_error <= coarse_error + 0.0005) {
+          vector = 0.0;
+          best_error = min(best_error, original_error);
         }
       }
     }
   }
-  Motion[pixel] = flow_ready ? vector * source_visible.xy : float2(0.0, 0.0);
-  Confidence[pixel] = flow_ready ? saturate(1.0 - best_error * 3.0) : 0.0;
+  Motion[pixel] = vector * source_visible.xy;
+  Confidence[pixel] = saturate(1.0 - best_error * 3.0);
 }
