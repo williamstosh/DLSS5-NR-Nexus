@@ -185,6 +185,8 @@ class Frontend final : public IDXGISwapChain4 {
     if (FAILED(initialization = device11->CreateSamplerState(&sampling, &sampler))
         || FAILED(initialization = device11->CreateRasterizerState(&rasterization, &rasterizer))) return;
     physical_description = description;
+    // The application writes its own D3D11 textures; the DX12 chain only presents the finished color.
+    physical_description.BufferUsage &= ~DXGI_USAGE_UNORDERED_ACCESS;
     physical_description.SampleDesc = {1, 0};
     physical_description.BufferCount = std::max(2u, description.BufferCount);
     physical_description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
@@ -317,7 +319,16 @@ class Frontend final : public IDXGISwapChain4 {
     expand_bgra = description.Format == DXGI_FORMAT_B8G8R8A8_UNORM
                   || description.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     const D3D11_TEXTURE2D_DESC application_description{
-        .Width = description.Width, .Height = description.Height, .MipLevels = 1, .ArraySize = 1, .Format = description.Format, .SampleDesc = description.SampleDesc, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, .MiscFlags = ((description.Flags & DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE) != 0 ? D3D11_RESOURCE_MISC_GDI_COMPATIBLE : 0u)};
+        .Width = description.Width,
+        .Height = description.Height,
+        .MipLevels = 1,
+        .ArraySize = 1,
+        .Format = description.Format,
+        .SampleDesc = description.SampleDesc,
+        .Usage = D3D11_USAGE_DEFAULT,
+        .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE
+                     | ((description.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS) != 0 ? D3D11_BIND_UNORDERED_ACCESS : 0u),
+        .MiscFlags = ((description.Flags & DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE) != 0 ? D3D11_RESOURCE_MISC_GDI_COMPATIBLE : 0u)};
     try {
       application_buffers.resize(sequence_preserved ? std::max(1u, description.BufferCount) : 1u);
     } catch (const std::bad_alloc&) {
@@ -327,7 +338,7 @@ class Frontend final : public IDXGISwapChain4 {
     for (size_t index = 0; index < application_buffers.size(); ++index) {
       auto buffer_description = application_description;
       if (index != 0) {
-        buffer_description.BindFlags &= ~D3D11_BIND_RENDER_TARGET;
+        buffer_description.BindFlags &= ~(D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS);
         buffer_description.MiscFlags = 0;
       }
       if (FAILED(initialization = device11->CreateTexture2D(&buffer_description, nullptr, &application_buffers[index].texture))) return false;
