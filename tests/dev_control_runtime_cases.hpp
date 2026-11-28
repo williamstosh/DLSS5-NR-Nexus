@@ -491,6 +491,21 @@
             && runtime::present_restore_configuration.epoch == restore_epoch,
         "the same operation restores the initial x2 request and preserves both epochs");
   }
+  {
+    const auto previous = runtime::independent_fg_enabled.load();
+    const auto history = runtime::history_reset_epoch.load();
+    const auto next = (1u - previous);
+    const auto toggle = set("NRIndependentFG", next);
+    check(toggle["ok"] && toggle["changes"].size() == 1
+            && toggle["state"]["settings"]["NRIndependentFG"] == next
+            && runtime::independent_fg_enabled.load() == next,
+        "the independent FG command commits the existing hook setting");
+    check(set("NRIndependentFG", 2)["reason"] == "invalid_value" && runtime::independent_fg_enabled.load() == next,
+        "the independent FG command rejects an unsupported selection");
+    check(set("NRIndependentFG", previous)["ok"] && runtime::independent_fg_enabled.load() == previous
+            && runtime::history_reset_epoch.load() == history,
+        "round-tripping the FG request preserves the NR history");
+  }
   check(set("NRHookPoint", 3)["reason"] == "invalid_value", "invalid hook is rejected before mutation");
   check(set("NeuralUplift", 1)["reason"] == "invalid_value", "booleans require JSON booleans");
   check(set("NRPasses", 0)["reason"] == "invalid_value", "zero pass count is rejected");

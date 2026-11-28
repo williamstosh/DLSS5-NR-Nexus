@@ -12,7 +12,7 @@ inline Json last_receipt;
 
 inline bool Allowed(std::string_view key) {
   constexpr std::string_view base[] = {
-      "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse",
+      "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
       "NRAdaptiveEnabled", "NRAdaptiveTargetFPS", "NRAdaptiveMinScale", "NRAdaptiveLevelCount", "NRAdaptiveLimitedResidency",
       presets::ADAPTIVE_RESOURCE_STRATEGY_KEY,
       "NRControlMaskEnabled",
@@ -1294,7 +1294,7 @@ inline Json Execute(const Json& request) {
     resolution_edit::Cancel();
   } else {
     applied = preset_ui::Apply({.metadata = Json::object(), .scope = presets::Scope::FULL, .settings = changes},
-        key == "NRDisableRelease", false, &error);
+        key == "NRDisableRelease" || setting == &kSetIndependentFg, false, &error);
   }
   response["ok"] = applied;
   response["status"] = applied ? (unchanged ? "unchanged" : "applied") : "rejected";
