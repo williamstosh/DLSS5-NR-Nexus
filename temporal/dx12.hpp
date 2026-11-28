@@ -55,7 +55,6 @@ struct Output {
   Surface depth;
   Surface confidence;
   Surface vectors;
-  Surface scene_change;
   Buffer alignment;
   ComPtr<ID3D12Resource> feedback;
   ComPtr<ID3D12Resource> body_readback;
@@ -84,6 +83,7 @@ struct Context {
   ComPtr<ID3D12DescriptorHeap> descriptors;
   std::array<Surface, 2> source_color;
   std::array<Surface, 2> analysis_color;
+  Surface scene_change;
   std::array<Output, RING_SIZE> outputs;
   std::array<std::shared_ptr<Anchor>, RING_SIZE> pending_anchors;
   std::shared_ptr<AnchorWorker> anchor_worker;
@@ -170,6 +170,10 @@ struct Context {
     created = true;
     FfxOpticalflowSharedResourceDescriptions shared{};
     if (ffxOpticalflowGetSharedResourceDescriptions(&optical_flow, &shared) != FFX_OK) return false;
+    // FidelityFX updates the scene-cut bit history in place on the ordered estimator queue.
+    if (!scene_change.Create(device.Get(), shared.opticalFlowSCD.resourceDescription.width,
+                             shared.opticalFlowSCD.resourceDescription.height,
+                             ffxGetDX12FormatFromSurfaceFormat(shared.opticalFlowSCD.resourceDescription.format), true)) return false;
     const D3D12_HEAP_PROPERTIES feedback_heap{.Type = D3D12_HEAP_TYPE_READBACK};
     const D3D12_RESOURCE_DESC feedback_desc{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
                                             .Width = 32,
@@ -185,9 +189,6 @@ struct Context {
           || !output.vectors.Create(device.Get(), shared.opticalFlowVector.resourceDescription.width,
                                     shared.opticalFlowVector.resourceDescription.height,
                                     ffxGetDX12FormatFromSurfaceFormat(shared.opticalFlowVector.resourceDescription.format), true)
-          || !output.scene_change.Create(device.Get(), shared.opticalFlowSCD.resourceDescription.width,
-                                         shared.opticalFlowSCD.resourceDescription.height,
-                                         ffxGetDX12FormatFromSurfaceFormat(shared.opticalFlowSCD.resourceDescription.format), true)
           || !output.alignment.Create(device.Get(), 256)
           || (estimate_depth && FAILED(device->CreateCommittedResource(&feedback_heap, D3D12_HEAP_FLAG_NONE, &feedback_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&output.feedback))))) return false;
     }
@@ -330,12 +331,18 @@ struct Context {
       float* samples = nullptr;
       if (FAILED(prior.feedback->Map(0, &read, reinterpret_cast<void**>(&samples)))) continue;
       feedback_sequence = prior.feedback_sequence;
-      if (samples[4] != 0.f) {
-        anchor_floor = prior.feedback_sequence;
-        depth_history_valid = false;
-        refresh_depth = true;
-      } else if (samples[3] < 0.65f && requested_anchor != 0
-                 && input.source_sequence - requested_anchor >= 5) {
+      const auto cut_history = static_cast<uint32_t>(samples[4]);
+      if (cut_history != 0) {
+        // A later readback can still identify the cut on its original source frame.
+        const auto distance = static_cast<uint64_t>(std::countr_zero(cut_history));
+        if (distance < prior.feedback_sequence && prior.feedback_sequence - distance > anchor_floor) {
+          anchor_floor = prior.feedback_sequence - distance;
+          depth_history_valid = false;
+          refresh_depth = true;
+        }
+      }
+      if ((cut_history & 0x0fu) == 0 && samples[3] < 0.65f && requested_anchor != 0
+          && input.source_sequence - requested_anchor >= 5) {
         refresh_depth = true;
       }
       prior.feedback->Unmap(0, &unchanged);
@@ -430,12 +437,12 @@ struct Context {
           sources[19] = previous.texture.Get();
         }
         sources[2] = (native_motion == nullptr ? output.vectors.texture.Get() : nullptr);
-        sources[3] = (native_motion == nullptr ? output.scene_change.texture.Get() : nullptr);
+        sources[3] = (native_motion == nullptr ? scene_change.texture.Get() : nullptr);
         sources[16] = native_motion;
         sources[17] = input.native_depth;
       }
       if (mode >= 3 && mode <= 5) {
-        sources[3] = (native_motion == nullptr ? output.scene_change.texture.Get() : nullptr);
+        sources[3] = (native_motion == nullptr ? scene_change.texture.Get() : nullptr);
         sources[4] = (use_anchor ? anchor->output.resource.Get() : nullptr);
         sources[5] = (depth_history_valid ? outputs[previous_slot].depth.texture.Get() : nullptr);
         for (uint32_t index = 0; index < chain_count && use_anchor; ++index) sources[6 + index] = chain[index];
@@ -506,11 +513,11 @@ struct Context {
       analyzed.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       analyzed_previous.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       output.vectors.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      output.scene_change.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      scene_change.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       const FfxOpticalflowDispatchDescription dispatch{.commandList = ffxGetCommandListDX12(input.commands),
                                                        .color = ffxGetResourceDX12(analyzed.texture.Get(), ffxGetResourceDescriptionDX12(analyzed.texture.Get()), L"Nexus source analysis", FFX_RESOURCE_STATE_COMPUTE_READ),
                                                        .opticalFlowVector = ffxGetResourceDX12(output.vectors.texture.Get(), ffxGetResourceDescriptionDX12(output.vectors.texture.Get()), L"Nexus AMD flow", FFX_RESOURCE_STATE_UNORDERED_ACCESS),
-                                                       .opticalFlowSCD = ffxGetResourceDX12(output.scene_change.texture.Get(), ffxGetResourceDescriptionDX12(output.scene_change.texture.Get()), L"Nexus AMD cut", FFX_RESOURCE_STATE_UNORDERED_ACCESS),
+                                                       .opticalFlowSCD = ffxGetResourceDX12(scene_change.texture.Get(), ffxGetResourceDescriptionDX12(scene_change.texture.Get()), L"Nexus AMD cut", FFX_RESOURCE_STATE_UNORDERED_ACCESS),
                                                        .reset = reset || flow_sequence + 1 != input.source_sequence,
                                                        .backbufferTransferFunction = static_cast<int>(transfer_function),
                                                        .minMaxLuminance = {input.minimum_luminance, input.maximum_luminance}};
@@ -519,7 +526,7 @@ struct Context {
       ++flow_sources;
       flow_sequence = input.source_sequence;
       output.vectors.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      output.scene_change.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      scene_change.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     ++dispatched_sources;
     output.motion.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

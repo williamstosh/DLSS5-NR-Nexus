@@ -137,13 +137,17 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     Alignment[group_index] = total * 0.25;
     return;
   }
+  // The eight history bits cover the complete motion chain back to a retained anchor.
+  const uint cut_history = (has_native_motion == 0 ? SceneChange.Load(int3(1, 0, 0)) & 0xffu : 0u);
+  const bool anchor_in_current_shot = anchor_ready != 0
+      && (cut_history == 0 || anchor_chain_count <= uint(firstbitlow(cut_history)));
   if (mode == 4 || mode == 5) {
     float total_weight = 0.0, x_sum = 0.0, y_sum = 0.0, xx_sum = 0.0, xy_sum = 0.0;
     float visible_history = 0.0;
     for (uint sample_index = group_index; sample_index < 2304; sample_index += 64) {
       const float2 uv = (float2(sample_index % 64, sample_index / 64) + 0.5) / float2(64, 36);
       const float2 old_uv = uv + CurrentMotion.SampleLevel(LinearClamp, uv, 0);
-      const float x = (anchor_ready != 0 ? SampleAnchor(uv) : 0.0);
+      const float x = (anchor_in_current_shot ? SampleAnchor(uv) : 0.0);
       const float y = PreviousDepth.SampleLevel(LinearClamp, old_uv, 0);
       float weight = CurrentConfidence.SampleLevel(LinearClamp, uv, 0);
       const bool covered = y > 0.0 && weight >= 0.5 && all(old_uv >= 0.0) && all(old_uv <= 1.0);
@@ -176,14 +180,13 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       Alignment[1] = aligned ? (sums[2][0] - scale * sums[1][0]) / sums[0][0] : 0.0;
       Alignment[2] = aligned ? 1.0 : 0.0;
       Alignment[3] = sums[5][0] / 2304.0;
-      Alignment[4] = has_native_motion == 0 && (SceneChange.Load(int3(1, 0, 0)) & 0xfu) != 0
-          ? 1.0 : 0.0;
+      Alignment[4] = float(cut_history);
     }
     return;
   }
   if (any(pixel >= uint2(width, height))) return;
   const float2 uv = (pixel + 0.5) / float2(width, height);
-  const bool flow_ready = warmed != 0 && (SceneChange.Load(int3(1, 0, 0)) & 0xfu) == 0;
+  const bool flow_ready = warmed != 0 && (cut_history & 0x0fu) == 0;
   if (mode == 9) {
     const float value = NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0);
     Depth[pixel] = saturate(padding.x != 0 ? value : 1.0 - value);
@@ -194,7 +197,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     const float confidence = CurrentConfidence.SampleLevel(LinearClamp, uv, 0);
     float old_depth = history_ready != 0 && flow_ready && all(previous_uv >= 0.0) && all(previous_uv <= 1.0)
         ? PreviousDepth.SampleLevel(LinearClamp, previous_uv, 0) : 0.0;
-    const float anchor = anchor_ready != 0 ? SampleAnchor(uv) : 0.0;
+    const float anchor = (anchor_in_current_shot ? SampleAnchor(uv) : 0.0);
     float value = old_depth;
     if (anchor > 0.0) {
       const float aligned = saturate(Alignment[0] * anchor + Alignment[1]);
