@@ -54,6 +54,7 @@
 
 #include "debug.hpp"
 #include "fg_frame.hpp"
+#include "frame_contract_log.hpp"
 
 #include <d3d12.h>
 #include <detours.h>
@@ -10340,7 +10341,11 @@ inline void LogFrameContract(
   } else {
     message << " actual_domain=upscaled_fallback scope_reason=inactive_domain";
   }
-  Log(reshade::log::level::info, message.str());
+  message << " observed_ns=" << std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count()
+          << " observed_thread=" << GetCurrentThreadId();
+  static frame_contract_log::DeferredWrite writer;
+  writer.Post(reshade::internal::get_reshade_module_handle(),
+      "[" NR_NEXUS_ADDON_NAME "] " NR_NEXUS_NAME ": " + std::move(message).str());
 }
 
 inline void BindCodec(
