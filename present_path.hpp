@@ -571,6 +571,8 @@ struct PresentStream {
   bool temporal_provider_consumer = false;
   uintptr_t temporal_frontend = 0;
   std::optional<temporal_backend::WindowResult> temporal_fg_status;
+  int64_t temporal_fg_status_ns = 0;
+  MonitorDelivery ordinary_monitor_delivery;
   uint64_t temporal_color_version = 0;
   temporal_backend::client::Delivery temporal_delivery;
   temporal_backend::client::Delivery standalone_guides;
@@ -712,6 +714,8 @@ inline uint64_t present_base_epoch_serial = 0;
 struct OrdinaryPresentOwnerState {
   fg::xefg::OrdinaryPresentAttempt attempt;
   fg::xefg::OrdinaryPresentReceipt receipt;
+  MonitorDelivery monitor_color;
+  uint64_t monitor_configuration = 0;
   output_framerate::OutputIdentity output;
   uintptr_t swapchain = 0;
   uintptr_t backbuffer = 0;
@@ -760,23 +764,33 @@ inline fg::xefg::OrdinaryPresentAttempt BeginOrdinaryPresentAttempt(
     uint32_t dirty_rect_count = 0, const reshade::api::rect* dirty_rects = nullptr) {
   ConfigureOrdinaryPresentOwner();
   if (queue == nullptr || swapchain == nullptr || queue->get_device() != swapchain->get_device()
-      || swapchain->get_device() == nullptr || swapchain->get_device()->get_api() != reshade::api::device_api::d3d12
-      || swapchain->get_back_buffer_count() == 0) return {};
+      || swapchain->get_device() == nullptr || swapchain->get_back_buffer_count() == 0) return {};
+  const auto api = swapchain->get_device()->get_api();
+  const bool d3d12 = api == reshade::api::device_api::d3d12;
+  if (!d3d12 && (api != reshade::api::device_api::d3d11
+      || !enabled.load(std::memory_order_relaxed) || !PresentHookServes())) return {};
   const auto backbuffer = swapchain->get_current_back_buffer();
   const auto native_backbuffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
       reinterpret_cast<IUnknown*>(backbuffer.handle)));
   const auto native_swapchain = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
       reinterpret_cast<IUnknown*>(swapchain->get_native())));
   const auto output = output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), backbuffer.handle);
-  if (native_backbuffer == 0) return {};
-  const auto desc = reinterpret_cast<ID3D12Resource*>(backbuffer.handle)->GetDesc();
-  const auto full_rect = [&](const reshade::api::rect* rect) {
-    return rect != nullptr && rect->left == 0 && rect->top == 0 && rect->right > 0 && rect->bottom > 0
-        && static_cast<uint64_t>(rect->right) == desc.Width && static_cast<uint32_t>(rect->bottom) == desc.Height;
-  };
-  const auto native_queue = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
-      reinterpret_cast<IUnknown*>(queue->get_native())));
-  const auto access = fg::xefg::QueryOrdinaryPresent(native_swapchain, native_backbuffer, output);
+  if (native_backbuffer == 0 || (!d3d12 && !output)) return {};
+  bool full_region = source == nullptr && destination == nullptr && dirty_rect_count == 0;
+  uintptr_t native_queue = 0;
+  fg::xefg::OrdinaryPresentAccess access;
+  if (d3d12) {
+    const auto desc = reinterpret_cast<ID3D12Resource*>(backbuffer.handle)->GetDesc();
+    const auto full_rect = [&](const reshade::api::rect* rect) {
+      return rect != nullptr && rect->left == 0 && rect->top == 0 && rect->right > 0 && rect->bottom > 0
+          && static_cast<uint64_t>(rect->right) == desc.Width && static_cast<uint32_t>(rect->bottom) == desc.Height;
+    };
+    full_region = (source == nullptr || full_rect(source)) && (destination == nullptr || full_rect(destination))
+        && (dirty_rect_count == 0 || (dirty_rect_count == 1 && full_rect(dirty_rects)));
+    native_queue = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
+        reinterpret_cast<IUnknown*>(queue->get_native())));
+    access = fg::xefg::QueryOrdinaryPresent(native_swapchain, native_backbuffer, output);
+  }
   RuntimeLock lock(runtime_mutex);
   if (const auto previous = ordinary_present_attempts.find(swapchain);
       previous != ordinary_present_attempts.end() && OrdinaryOffSettlementPending(previous->second)) {
@@ -799,19 +813,18 @@ inline fg::xefg::OrdinaryPresentAttempt BeginOrdinaryPresentAttempt(
     }
   }
   const fg::xefg::OrdinaryPresentAttempt attempt{reinterpret_cast<uintptr_t>(swapchain), ++ordinary_present_attempt_serial};
-  const bool full_region = (source == nullptr || full_rect(source)) && (destination == nullptr || full_rect(destination))
-      && (dirty_rect_count == 0 || (dirty_rect_count == 1 && full_rect(dirty_rects)));
   const bool full_pre_effects = full_region && std::ranges::none_of(ordinary_present_effects_started,
       [&](const auto& effect) { return effect.second == native_backbuffer; });
-  const auto* turn = fg::xefg::CurrentOrdinaryOffPresent();
+  const auto* turn = (d3d12 ? fg::xefg::CurrentOrdinaryOffPresent() : nullptr);
   const bool scoped_off = turn != nullptr && (native_backbuffer == turn->access.backbuffer
       || (turn->access.context == access.context && turn->access.owner == access.owner));
   if (scoped_off && (!fg::xefg::MatchesOrdinaryOffAccess(*turn, access)
       || native_queue != reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(turn->queue))
       || !fg::xefg::BindOrdinaryOffPresentAttempt(*turn, attempt,
           full_pre_effects ? "off_ordinary_attempt_without_color" : "off_pre_fx_full_color_unavailable"))) return {};
-  ordinary_present_attempts[swapchain] = {.attempt = attempt, .output = output,
-      .swapchain = native_swapchain, .backbuffer = native_backbuffer, .queue = native_queue, .event_access = access,
+  ordinary_present_attempts[swapchain] = {.attempt = attempt, .monitor_configuration = configuration_generation.load(),
+      .output = output, .swapchain = native_swapchain, .backbuffer = native_backbuffer, .queue = native_queue,
+      .event_access = access,
       .sdk_owner = (scoped_off ? turn->access.owner : 0), .sdk_call = (scoped_off ? turn->access.call : 0),
       .pre_effects_full_color = full_pre_effects, .off_recording = scoped_off && full_pre_effects};
   std::erase_if(ordinary_present_event_attempts, [&](const auto& previous) {
@@ -820,6 +833,26 @@ inline fg::xefg::OrdinaryPresentAttempt BeginOrdinaryPresentAttempt(
   });
   ordinary_present_event_attempts.push_back(attempt);
   return attempt;
+}
+
+// Called after the final NR write was submitted to this application's buffer.
+inline void RememberOrdinaryMonitorColor(fg::xefg::OrdinaryPresentAttempt attempt,
+                                        const output_framerate::OutputIdentity& output,
+                                        const PresentNrColorWrite& written) {
+  if (!attempt || !output || output.view != 0 || written.pass_count == 0) return;
+  const auto owner = ordinary_present_attempts.find(reinterpret_cast<const void*>(attempt.owner));
+  if (owner == ordinary_present_attempts.end() || owner->second.attempt != attempt
+      || owner->second.output != output || !owner->second.pre_effects_full_color) return;
+  const auto configuration = configuration_generation.load();
+  if (owner->second.monitor_configuration != configuration) return;
+  const auto group = RequestedStagePlan().At(stage_plan::Stage::PRESENT);
+  if (written.pass_begin != group.begin || written.pass_count != group.count) return;
+  owner->second.monitor_color = {.output = output, .configuration = configuration,
+      .reset_epoch = history_reset_epoch.load(),
+      .frame = {.kind = present_frame_policy::SourceKind::APPLICATION, .source = output.swapchain,
+          .generation = output.generation, .sequence = attempt.serial, .output_epoch = output.generation,
+          .pass_begin = written.pass_begin, .pass_count = written.pass_count},
+      .consumer = MonitorConsumer::DXGI};
 }
 
 inline void ObserveOrdinaryPresentEffects(reshade::api::effect_runtime* runtime, bool started) {
@@ -863,6 +896,23 @@ inline fg::xefg::OrdinaryPresentAttempt CurrentOrdinaryPresentAttempt(const void
   const auto found = std::find_if(ordinary_present_event_attempts.rbegin(), ordinary_present_event_attempts.rend(),
       [&](const auto& attempt) { return attempt.owner == reinterpret_cast<uintptr_t>(swapchain); });
   return found != ordinary_present_event_attempts.rend() ? *found : fg::xefg::OrdinaryPresentAttempt{};
+}
+
+// ReShade finish_present does not expose HRESULT. This callback is the known
+// application chain's real Present return, not the internal generated Present.
+inline void ResolveOrdinaryMonitorColor(fg::xefg::OrdinaryPresentAttempt attempt, HRESULT result) noexcept {
+  if (result != S_OK || CurrentOrdinaryPresentAttempt(reinterpret_cast<const void*>(attempt.owner)) != attempt) return;
+  RuntimeLock lock(runtime_mutex);
+  const auto* key = reinterpret_cast<const void*>(attempt.owner);
+  const auto owner = ordinary_present_attempts.find(key);
+  if (owner == ordinary_present_attempts.end() || owner->second.attempt != attempt) return;
+  auto receipt = std::exchange(owner->second.monitor_color, {});
+  if (receipt.consumer == MonitorConsumer::NONE || !output_framerate::IsCurrentOutput(receipt.output)
+      || receipt.configuration != configuration_generation.load() || receipt.reset_epoch != history_reset_epoch.load()
+      || output_framerate::NativeMode(receipt.output).value_or(0) != 0) return;
+  if (const auto stream = present_streams.find(key); stream != present_streams.end()) {
+    AcceptMonitorDelivery(&stream->second.ordinary_monitor_delivery, receipt, SteadyNowNs());
+  }
 }
 
 inline fg::xefg::OrdinaryPresentAttempt FindOrdinaryPresentAttempt(uintptr_t swapchain, uintptr_t backbuffer) noexcept {
@@ -3559,7 +3609,8 @@ inline void InvalidateOrdinaryPresentAttempts(uintptr_t swapchain) noexcept {
 
 inline void ConfigureOrdinaryPresentOwner() {
   fg::xefg::ConfigureOrdinaryPresentOwner(ClaimOrdinaryPresentColour, FinishOrdinaryPresentColour,
-      InvalidateOrdinaryPresentAttempts, FindOrdinaryPresentAttempt, EndOrdinaryPresentAttempt, ClaimOrdinaryOffPresentColour);
+      InvalidateOrdinaryPresentAttempts, FindOrdinaryPresentAttempt, EndOrdinaryPresentAttempt,
+      ClaimOrdinaryOffPresentColour, ResolveOrdinaryMonitorColor);
 }
 
 // Caller holds runtime_mutex. The independent preparation Execute never
@@ -3997,6 +4048,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   // Our own list has no host state for the restore-target gate to wait on.
   gate_ever_opened.store(true, std::memory_order_relaxed);
   bool touched = false;
+  PresentNrColorWrite written_color;
   const auto game_resets_before = history_reset_counts[static_cast<size_t>(HistoryResetSource::kGameReset)].load();
 #if defined(NR_NEXUS_DEV_CONTROL)
   present_handoff_capture::Capture handoff_capture;
@@ -4019,7 +4071,12 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     if (target.warm_neutral_guides) {
       RecordWarmPresentNeutralGuides(&stream.warm_neutral_guides, slot->list);
     }
-    const bool accepted = ProcessInline(slot->list, handle, &block, &touched, &target, &recording);
+    auto recording_target = target;
+    if (target.temporal_delivery != nullptr || (target.ordinary_attempt && !mixed
+        && target.domain == present_restore_scope::Domain::FINAL_PRESENT)) {
+      recording_target.nr_color_write = &written_color;
+    }
+    const bool accepted = ProcessInline(slot->list, handle, &block, &touched, &recording_target, &recording);
     if (!mixed && !base_frame && !identified_frame && recording.output_ready) {
       PublishPresentRestoreOwner(target.domain, target.restore_decision.reason, target.restore_contract_compatible,
           target.service_serial, target.restore_config_epoch, "nr_recorded");
@@ -4167,7 +4224,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   }
   if (signaled && target.temporal_delivery != nullptr) {
     auto& published = *target.temporal_delivery;
-    published.edited = frame_ordered && recording.output_ready && recording.group_complete;
+    published.edited = frame_ordered && written_color.pass_count != 0;
     if (slot->temporal != nullptr && slot->temporal_output.source_sequence != 0) {
       published.context = slot->temporal;
       published.guides = slot->temporal_output;
@@ -4259,6 +4316,10 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     if (recording.reused_edit != nullptr) {
       ObserveEditReuse(recording.reused_edit, target.swapchain_format, target.hdr_mode, recording.edit_reuse_encoding);
     }
+  }
+  if (signaled && recording.output_ready && recording.group_complete && !mixed
+      && target.domain == present_restore_scope::Domain::FINAL_PRESENT) {
+    RememberOrdinaryMonitorColor(target.ordinary_attempt, target.adaptive_output, written_color);
   }
   ++stream.nr_presents;
   if (identified_frame && !base_frame) {
@@ -5320,7 +5381,7 @@ inline void RunPresentPath(
     bool* late_gap_named = nullptr, Dx11PreEffectsFallback* dx11_pre_effects = nullptr) {
   const bool late_bridge = (color_turn == OrdinaryPresentColorTurn::PRE_OVERLAY);
   const bool deferred = late_bridge || color_turn == OrdinaryPresentColorTurn::SDK_FORWARD;
-  const auto owner_attempt = CurrentOrdinaryPresentAttempt(swapchain);
+  const auto monitor_attempt = CurrentOrdinaryPresentAttempt(swapchain);
   const auto backbuffer = (swapchain != nullptr ? swapchain->get_current_back_buffer() : reshade::api::resource{});
   const auto output = (swapchain != nullptr
       ? output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), backbuffer.handle)
@@ -5328,6 +5389,7 @@ inline void RunPresentPath(
   const auto* off_turn = fg::xefg::CurrentOrdinaryOffPresent();
   auto* const api_device = (swapchain != nullptr ? swapchain->get_device() : nullptr);
   const bool d3d12_output = api_device != nullptr && api_device->get_api() == reshade::api::device_api::d3d12;
+  const auto owner_attempt = (d3d12_output ? monitor_attempt : fg::xefg::OrdinaryPresentAttempt{});
   auto swapchain_identity = (swapchain != nullptr ? static_cast<uintptr_t>(swapchain->get_native()) : 0);
   auto backbuffer_identity = static_cast<uintptr_t>(backbuffer.handle);
   if (d3d12_output || (off_turn != nullptr && owner_attempt)) {
@@ -6537,6 +6599,10 @@ inline void RunPresentPath(
     lock.reset();
     ID3D11DeviceContext* context = nullptr;
     reinterpret_cast<ID3D11Device*>(api_device->get_native())->GetImmediateContext(&context);
+    PresentNrColorWrite written_color;
+    if (target.temporal_delivery != nullptr || (monitor_attempt && target.domain == present_restore_scope::Domain::FINAL_PRESENT)) {
+      target.nr_color_write = &written_color;
+    }
     bool delivered = false;
     {
       const EvaluateChainScope chain_scope;
@@ -6545,7 +6611,10 @@ inline void RunPresentPath(
     context->Release();
     if (!delivered) return;
     lock.emplace(runtime_mutex);
-    if (target.temporal_delivery != nullptr) target.temporal_delivery->edited = true;
+    if (target.temporal_delivery != nullptr) {
+      target.temporal_delivery->edited = written_color.pass_count != 0;
+    }
+    RememberOrdinaryMonitorColor(monitor_attempt, target.adaptive_output, written_color);
     gap.ran = true;
     ++stream.nr_presents;
     if (serial != 0) stream.consumed_serial = serial;

@@ -434,7 +434,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
         ImGui::TableNextColumn();
         DrawSummaryMetric(label, value, tip, ImGui::GetContentRegionAvail().x);
       };
-      metric("FPS", inputs.summary.fps, inputs.summary.fps_tip);
+      metric(inputs.summary.fps_label, inputs.summary.fps, inputs.summary.fps_tip);
       metric("NR GPU", inputs.summary.gpu, inputs.summary.gpu_tip);
       metric("FG", inputs.summary.fg, inputs.summary.fg_tip.c_str());
       ImGui::EndTable();

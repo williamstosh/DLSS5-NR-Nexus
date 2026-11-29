@@ -2240,6 +2240,7 @@ inline constexpr Translation kDe[] = {
     {"Configured working ratio and current completed working dimensions when available.", "Konfiguriertes Arbeitsverhältnis und, sofern verfügbar, aktuelle abgeschlossene Arbeitsabmessungen."},
 
     {"FPS", "FPS"},
+    {"Game FPS", "Spiel-FPS"},
     {"Smoothed ImGui/ReShade update cadence. Does not measure frame-generated output FPS.", "Geglätteter Aktualisierungstakt von ImGui/ReShade. Misst keine Ausgabe-FPS nach der Frame-Generierung."},
     {"Recent valid NR GPU time. Shows — when no measurement is available.", "Aktuelle gültige NR-GPU-Zeit. Zeigt —, wenn kein Messwert verfügbar ist."},
     {"Fit to content", "An Inhalt anpassen"},

@@ -2240,6 +2240,7 @@ inline constexpr Translation kBg[] = {
     {"Configured working ratio and current completed working dimensions when available.", "Зададен работен мащаб и работни размери от текущата завършена проба, когато са налични."},
 
     {"FPS", "FPS"},
+    {"Game FPS", "FPS на играта"},
     {"Smoothed ImGui/ReShade update cadence. Does not measure frame-generated output FPS.", "Изгладена честота на обновяване на ImGui/ReShade. Не измерва изходните FPS след генериране на кадри."},
     {"Recent valid NR GPU time. Shows — when no measurement is available.", "Скорошно валидно GPU време за NR. Показва —, когато няма измерване."},
     {"Fit to content", "Според съдържанието"},

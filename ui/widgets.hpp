@@ -231,6 +231,7 @@ struct StatusSummaryFields {
   std::string fps;
   std::string fg;
   std::string resolution_ratio;
+  const char* fps_label = "FPS";
   const char* fps_tip = frame_metrics::SourceTip(frame_metrics::Source::NONE);
   std::string fg_tip = "Observed frame generation route. FG GPU duration is unavailable.";
   std::string resolution_tip = "No current completed sample";
@@ -255,7 +256,7 @@ inline void DrawSummaryMetric(const char* label, const std::string& value, const
 }
 
 inline int SummaryMetricColumns(const StatusSummaryFields& fields, float available, bool include_resolution = false) {
-  const char* labels[] = {"FPS", "NR GPU", "FG", "NR resolution"};
+  const char* labels[] = {fields.fps_label, "NR GPU", "FG", "NR resolution"};
   const std::string* values[] = {&fields.fps, &fields.gpu, &fields.fg, &fields.resolution_ratio};
   float widest = 0.f;
   float total = 0.f;
@@ -294,7 +295,7 @@ inline bool DrawStatusSummary(const StatusCard& card, unsigned warning_count, co
   const float title_width = (std::max)(1.f, available - action_width - gap);
   const int columns = SummaryMetricColumns(fields, available, true);
   const float field_width = (available - gap * (columns - 1)) / columns;
-  const char* names[] = {"FPS", "NR GPU", "FG", "NR resolution"};
+  const char* names[] = {fields.fps_label, "NR GPU", "FG", "NR resolution"};
   const std::string* values[] = {&fields.fps, &fields.gpu, &fields.fg, &fields.resolution_ratio};
   const char* tips[] = {fields.fps_tip, fields.gpu_tip, fields.fg_tip.c_str(), fields.resolution_tip.c_str()};
   std::array<float, 4> widths{};

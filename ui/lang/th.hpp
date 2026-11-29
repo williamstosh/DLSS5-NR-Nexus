@@ -2240,6 +2240,7 @@ inline constexpr Translation kTh[] = {
     {"Configured working ratio and current completed working dimensions when available.", "อัตราส่วนการทำงานที่ตั้งค่าไว้และขนาดการทำงานจากตัวอย่างปัจจุบันที่เสร็จสมบูรณ์ หากมี"},
 
     {"FPS", "FPS"},
+    {"Game FPS", "FPS เกม"},
     {"Smoothed ImGui/ReShade update cadence. Does not measure frame-generated output FPS.", "อัตราการอัปเดต ImGui/ReShade ที่ปรับให้เรียบ ไม่ได้วัด FPS ของภาพขาออกหลังสร้างเฟรม"},
     {"Recent valid NR GPU time. Shows — when no measurement is available.", "เวลา GPU ของ NR ที่ถูกต้องล่าสุด แสดง — เมื่อไม่มีค่าที่วัดได้"},
     {"Fit to content", "พอดีกับเนื้อหา"},

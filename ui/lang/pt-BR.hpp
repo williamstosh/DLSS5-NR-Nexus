@@ -2240,6 +2240,7 @@ inline constexpr Translation kPtBr[] = {
     {"Configured working ratio and current completed working dimensions when available.", "Escala de trabalho configurada e dimensões de trabalho da amostra atual concluída, quando disponíveis."},
 
     {"FPS", "FPS"},
+    {"Game FPS", "FPS do jogo"},
     {"Smoothed ImGui/ReShade update cadence. Does not measure frame-generated output FPS.", "Cadência de atualização suavizada do ImGui/ReShade. Não mede os FPS de saída após a geração de quadros."},
     {"Recent valid NR GPU time. Shows — when no measurement is available.", "Tempo de GPU NR recente e válido. Mostra — quando não há medição disponível."},
     {"Fit to content", "Ajustar ao conteúdo"},

@@ -2240,6 +2240,7 @@ inline constexpr Translation kEs[] = {
     {"Configured working ratio and current completed working dimensions when available.", "Escala de trabajo configurada y dimensiones de trabajo de la muestra actual completada, cuando estén disponibles."},
 
     {"FPS", "FPS"},
+    {"Game FPS", "FPS del juego"},
     {"Smoothed ImGui/ReShade update cadence. Does not measure frame-generated output FPS.", "Cadencia de actualización suavizada de ImGui/ReShade. No mide los FPS de salida tras la generación de fotogramas."},
     {"Recent valid NR GPU time. Shows — when no measurement is available.", "Tiempo GPU de NR válido y reciente. Muestra — si no hay mediciones disponibles."},
     {"Fit to content", "Ajustar al contenido"},

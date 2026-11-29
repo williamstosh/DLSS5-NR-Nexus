@@ -2240,6 +2240,7 @@ inline constexpr Translation kJa[] = {
     {"Configured working ratio and current completed working dimensions when available.", "設定された動作倍率と、取得可能な場合は現在の完了済みサンプルの動作寸法。"},
 
     {"FPS", "FPS"},
+    {"Game FPS", "ゲーム FPS"},
     {"Smoothed ImGui/ReShade update cadence. Does not measure frame-generated output FPS.", "ImGui／ReShade の平滑化された更新頻度です。フレーム生成後の出力 FPS は測定しません。"},
     {"Recent valid NR GPU time. Shows — when no measurement is available.", "直近の有効な NR GPU 時間です。測定値がない場合は — を表示します。"},
     {"Fit to content", "内容に合わせる"},

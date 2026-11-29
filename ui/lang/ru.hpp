@@ -2240,6 +2240,7 @@ inline constexpr Translation kRu[] = {
     {"Configured working ratio and current completed working dimensions when available.", "Настроенный рабочий масштаб и рабочие размеры текущего завершённого замера, если доступны."},
 
     {"FPS", "FPS"},
+    {"Game FPS", "FPS игры"},
     {"Smoothed ImGui/ReShade update cadence. Does not measure frame-generated output FPS.", "Сглаженная частота обновления ImGui/ReShade. Не измеряет выходной FPS после генерации кадров."},
     {"Recent valid NR GPU time. Shows — when no measurement is available.", "Недавнее достоверное время GPU для NR. Если измерений нет, отображается —."},
     {"Fit to content", "По содержимому"},

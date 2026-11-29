@@ -1186,6 +1186,11 @@ struct Dx11PreEffectsFallback {
   }
 };
 
+struct PresentNrColorWrite {
+  uint32_t pass_begin = 0;
+  uint32_t pass_count = 0;
+};
+
 // What the Present hook point changes in the after path (ProcessInline's
 // `present`; present_path.hpp fills it).  The back buffer is ProcessInline's
 // Output and rests in PRESENT, not in the UAV state a DLSS output rests in;
@@ -1248,6 +1253,7 @@ struct PresentTarget {
   ID3D12Resource* temporal_confidence = nullptr;
   uintptr_t swapchain_identity = 0;
   fg::xefg::OrdinaryPresentAttempt ordinary_attempt;
+  PresentNrColorWrite* nr_color_write = nullptr;
   DXGI_FORMAT swapchain_format = DXGI_FORMAT_UNKNOWN;
   bool d3d11_bridge = false;
   bool late_composed_bridge = false;
@@ -18489,6 +18495,12 @@ inline bool RecordInline(
     }
   }
 #endif
+  // Record how much NR color this write actually produced. A partial
+  // write edits the FG input but cannot confirm the full monitor group.
+  if (present != nullptr && present->nr_color_write != nullptr && !adaptive.preparing
+      && (model_evaluated || edit_reused)) {
+    *present->nr_color_write = {.pass_begin = group.begin, .pass_count = static_cast<uint32_t>(executed + 1)};
+  }
   ++captured_guides;
   if (adaptive_recording != nullptr) {
     adaptive_recording->complete = stage_scope.complete && model_evaluated && !edit_reused;
@@ -29165,6 +29177,8 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
          << " restarts=" << look_history_restarts.load(std::memory_order_relaxed)
          << " recycled=" << look_motion_ring_recycled.load(std::memory_order_relaxed)
          << " ring_full=" << look_motion_ring_full.load(std::memory_order_relaxed)
+         << " motion_wanted=" << look_motion_wanted_passes.load(std::memory_order_relaxed)
+         << " motion_missing=" << look_motion_missing_passes.load(std::memory_order_relaxed)
          << " traced=" << look_traced << " published=" << edit_trace::Published()
          << " dropped=" << edit_trace::Dropped()
          << " unexecuted=" << edit_trace::Unexecuted()
@@ -34875,26 +34889,11 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
     } else if (const auto output = MatchRuntimeOutput(runtime); output) {
       RuntimeTryLock lock(runtime_mutex);
       if (lock.owns_lock()) {
-        const auto entry = std::ranges::find_if(present_streams, [&](const auto& item) {
-          return item.second.application_output == output && item.second.temporal_fg_owner;
-        });
-        if (entry != present_streams.end()) status = entry->second.temporal_fg_status;
+        status = ReadIndependentDxgiStatus(output, SteadyNowNs());
       }
     }
-    if (status) {
-      const char* label = "Waiting for first valid frame";
-      switch (*status) {
-        case temporal_backend::WindowResult::READY: label = "Ready"; break;
-        case temporal_backend::WindowResult::DISABLED: label = "Off"; break;
-        case temporal_backend::WindowResult::INVALID_INPUT: label = "Unsupported"; break;
-        case temporal_backend::WindowResult::FAILED: label = "not running"; break;
-        case temporal_backend::WindowResult::MEDIA_BASE_ONLY: label = ui::text::kIndependentFgMediaBaseOnly; break;
-        case temporal_backend::WindowResult::WARMING:
-        case temporal_backend::WindowResult::REPEATED: break;
-      }
-      ui::RowLabel("Independent frame generation");
-      ImGui::TextWrapped("%s", ui::Tr(label));
-    }
+    ui::RowLabel("Independent frame generation");
+    ImGui::TextWrapped("%s", ui::Tr(status ? IndependentFgStatusText(*status) : "FG activity unconfirmed"));
   }
   bool reset_history = false;
   if (ui::SectionHeader("Working resolution history", nullptr, nullptr, false, &reset_history)) {

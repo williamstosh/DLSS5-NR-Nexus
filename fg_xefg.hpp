@@ -40,6 +40,7 @@
 #include "fg_frame.hpp"
 #include "output_framerate.hpp"
 #include "submission_tracker.hpp"
+#include "temporal_dxgi_native.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "nr_edit_fg_observation.hpp"
 #endif
@@ -361,6 +362,7 @@ inline std::atomic<FinishOrdinaryPresent> finish_ordinary_present{nullptr};
 inline std::atomic<InvalidateOrdinaryPresent> invalidate_ordinary_present{nullptr};
 inline std::atomic<FindOrdinaryPresentAttempt> find_ordinary_present_attempt{nullptr};
 inline std::atomic<EndOrdinaryPresent> end_ordinary_present{nullptr};
+inline std::atomic<EndOrdinaryPresent> observe_ordinary_result{nullptr};
 inline std::atomic<PrepareCapture> prepare_capture{nullptr};
 inline std::atomic<bool (*)() noexcept> requested{nullptr};
 inline std::atomic_bool block_optional_hudless{false};
@@ -1875,6 +1877,11 @@ struct SourcePresentHooks {
     present.FeedTemporal(flags);
     const auto status = reinterpret_cast<PresentFn>(source_present_slots[Index].real[0])(swapchain, interval, flags);
     present.Finish(status);
+    if (attempt) {
+      if (const auto observe = observe_ordinary_result.load(std::memory_order_acquire); observe != nullptr) {
+        observe(attempt, status);
+      }
+    }
     if (status != S_OK && attempt) {
       if (const auto finish = end_ordinary_present.load(std::memory_order_acquire); finish != nullptr) finish(attempt, status);
     }
@@ -1901,6 +1908,11 @@ struct SourcePresentHooks {
     present.FeedTemporal(flags, parameters);
     const auto status = reinterpret_cast<Present1Fn>(source_present_slots[Index].real[1])(swapchain, interval, flags, parameters);
     present.Finish(status);
+    if (attempt) {
+      if (const auto observe = observe_ordinary_result.load(std::memory_order_acquire); observe != nullptr) {
+        observe(attempt, status);
+      }
+    }
     if (status != S_OK && attempt) {
       if (const auto finish = end_ordinary_present.load(std::memory_order_acquire); finish != nullptr) finish(attempt, status);
     }
@@ -1913,17 +1925,29 @@ inline std::array<void*, 2> SourcePresentDetours() {
   return {reinterpret_cast<void*>(&SourcePresentHooks<Index>::Present), reinterpret_cast<void*>(&SourcePresentHooks<Index>::Present1)};
 }
 
-inline bool InstallSourcePresent(IDXGISwapChain* swapchain, bool allow_sdk_proxy = false) {
-  auto** table = *reinterpret_cast<void***>(swapchain);
-  std::array<void*, 2> targets{table[8], nullptr};
+enum class SourcePresentTarget { BRIDGE, TEMPORAL_FORWARDER, SYSTEM_DXGI };
+
+inline bool InstallSourcePresent(IDXGISwapChain* swapchain, SourcePresentTarget target_kind) {
+  const bool system_only = (target_kind == SourcePresentTarget::SYSTEM_DXGI);
+  std::array<void*, 2> targets{};
   ComPtr<IDXGISwapChain1> swapchain1;
-  if (SUCCEEDED(swapchain->QueryInterface(IID_PPV_ARGS(&swapchain1)))) {
-    targets[1] = (*reinterpret_cast<void***>(swapchain1.Get()))[22];
+  swapchain->QueryInterface(IID_PPV_ARGS(&swapchain1));
+  if (system_only) {
+    targets[0] = temporal_dxgi::NativeFactoryMethod(swapchain, 8, true);
+    if (swapchain1 != nullptr) {
+      targets[1] = temporal_dxgi::NativeFactoryMethod(swapchain1.Get(), 22, true);
+    }
+    if (targets[0] == nullptr || (swapchain1 != nullptr && targets[1] == nullptr)) return false;
+  } else {
+    targets[0] = (*reinterpret_cast<void***>(swapchain))[8];
+    if (swapchain1 != nullptr) {
+      targets[1] = (*reinterpret_cast<void***>(swapchain1.Get()))[22];
+    }
   }
   std::unique_lock install(install_mutex);
   for (const auto& slot : proxies) {
     if (slot.installed && slot.records[0].target == targets[0]
-        && !allow_sdk_proxy) return false;
+        && target_kind != SourcePresentTarget::TEMPORAL_FORWARDER) return false;
   }
   for (size_t index = 0; index < source_present_slots.size(); ++index) {
     auto& slot = source_present_slots[index];
@@ -1976,7 +2000,7 @@ struct SourceTemporalColor {
         if (registered == state.bridge_swapchains.end() || registered->second->identity != identity
             || registered->second->generation != snapshot.access.source_generation) return;
       }
-      if (!InstallSourcePresent(swapchain, true)) return;
+      if (!InstallSourcePresent(swapchain, SourcePresentTarget::TEMPORAL_FORWARDER)) return;
       {
         std::unique_lock lock(state.mutex);
         const auto registered = state.bridge_swapchains.find(snapshot.access.source_owner);
@@ -3923,7 +3947,8 @@ inline void ConfigureBridgeSource(BridgeSourceObserver observer) noexcept {
 
 inline void ConfigureOrdinaryPresentOwner(ClaimOrdinaryPresent claim, FinishOrdinaryPresent finish,
     InvalidateOrdinaryPresent invalidate, FindOrdinaryPresentAttempt find, EndOrdinaryPresent end,
-    ClaimOrdinaryOffPresent claim_off = nullptr) noexcept {
+    ClaimOrdinaryOffPresent claim_off = nullptr, EndOrdinaryPresent observe_result = nullptr) noexcept {
+  internal::observe_ordinary_result.store(observe_result, std::memory_order_release);
   internal::claim_ordinary_off_present.store(claim_off, std::memory_order_release);
   internal::claim_ordinary_present.store(claim, std::memory_order_release);
   internal::finish_ordinary_present.store(finish, std::memory_order_release);
@@ -4020,9 +4045,15 @@ inline void ForgetBridgeSourceSwapchain(uintptr_t owner) noexcept {
 namespace internal {
 inline bool RegisterSourceSwapchain(uintptr_t owner, IDXGISwapChain* swapchain, bool native12) noexcept {
   ForgetBridgeSourceSwapchain(owner);
-  if (owner == 0 || swapchain == nullptr || stopped.load() || !sdk_detours_enabled.load()) return false;
+  if (owner == 0 || swapchain == nullptr || stopped.load()) return false;
   try {
     renodx::utils::directx::NativeFromReShadeProxy(&swapchain);
+    if (!sdk_detours_enabled.load()) {
+      // Ordinary NR still needs the native Present result when SDK observation is off.
+      // Do not register an XeFG source or intercept a vendor proxy in this mode.
+      if (observe_ordinary_result.load(std::memory_order_acquire) == nullptr) return false;
+      return InstallSourcePresent(swapchain, SourcePresentTarget::SYSTEM_DXGI);
+    }
     auto source = std::make_shared<BridgeSourceSwapchain>();
     source->owner = owner;
     source->identity = Identity(swapchain);
@@ -4053,7 +4084,8 @@ inline bool RegisterSourceSwapchain(uintptr_t owner, IDXGISwapChain* swapchain, 
       }
       temporal_owner = access.context != 0 && callbacks.ready(access);
     }
-    source->hook_ready = InstallSourcePresent(swapchain, temporal_owner);
+    source->hook_ready = InstallSourcePresent(swapchain,
+        temporal_owner ? SourcePresentTarget::TEMPORAL_FORWARDER : SourcePresentTarget::BRIDGE);
     source->reason = (source->hook_ready ? "source_present_unobserved" : "source_hook_unavailable");
     const bool ready = source->hook_ready;
     std::shared_ptr<BridgeSourceSwapchain> replaced;

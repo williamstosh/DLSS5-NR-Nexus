@@ -70,20 +70,28 @@ struct MonitorCadence {
   output_framerate::Source fps_output_source = output_framerate::Source::NONE;
   uint64_t fps_output_generation = 0;
   uint64_t fps_output_serial = 0;
+  const char* fps_label = "FPS";
   const char* fps_tip = ui::frame_metrics::SourceTip(ui::frame_metrics::Source::NONE);
 
   void FormatRate(const output_framerate::Snapshot& output, const ui::frame_metrics::Sample& frame_sample) {
     text.clear();
+    fps_label = "FPS";
     fps_tip = ui::frame_metrics::SourceTip(frame_sample.valid ? frame_sample.source : ui::frame_metrics::Source::NONE);
     if (output.available && std::isfinite(output.fps) && output.fps > 0.) {
       char value[32];
       std::snprintf(value, sizeof(value), "%.0f", output.fps);
       text = value;
       fps_tip = output_framerate::SourceText(output.source);
+      if (output.source == output_framerate::Source::PRESENT) {
+        fps_label = "Game FPS";
+      }
     } else if (frame_sample.valid) {
       char value[32];
       std::snprintf(value, sizeof(value), "%.0f", frame_sample.Fps());
       text = value;
+      if (frame_sample.source == ui::frame_metrics::Source::PRESENT) {
+        fps_label = "Game FPS";
+      }
     }
   }
 };
@@ -286,8 +294,8 @@ inline MonitorEditReuseResult ReadMonitorPresentEditReuse(const void* device, co
       stage_plan::Stage::PRESENT, now, generation, attempt_current ? attempt.rejected_ns : 0);
 }
 
-// Called only with runtime_mutex held; no submission or session rate is a
-// substitute for the corresponding SDK consumer's success.
+// Called with runtime_mutex held. Only the consumer of this output can
+// confirm delivery; a model result or session rate cannot.
 inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::OutputIdentity& output,
     const stage_plan::Group& group, int64_t now) {
   if (group.count == 0 || !output_framerate::IsCurrentOutput(output)) return {};
@@ -299,6 +307,16 @@ inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::Outpu
     return completed != UINT64_MAX && completed >= value;
   };
   MonitorDelivery result;
+  if (output.view == 0 && output_framerate::NativeMode(output).value_or(0) == 0) {
+    const auto owner = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
+    if (owner != present_streams.end()) {
+      const auto& receipt = owner->second.ordinary_monitor_delivery;
+      if (receipt.frame.pass_begin == group.begin && receipt.frame.pass_count == group.count
+          && CurrentMonitorDelivery(receipt, output, configuration, reset_epoch, receipt.frame, now)) {
+        result = receipt;
+      }
+    }
+  }
   for (const auto& [key, stream] : fg_service::streams) {
     const auto& receipt = stream.monitor_delivery;
     const auto& frame = stream.base_frame_clock.frame;
@@ -419,6 +437,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   }
   cached.summary.fps = monitor_cadence.text;
   cached.monitor.summary.fps = monitor_cadence.text;
+  cached.summary.fps_label = cached.monitor.summary.fps_label = monitor_cadence.fps_label;
   cached.summary.fps_tip = cached.monitor.summary.fps_tip = monitor_cadence.fps_tip;
   cached.card.frame_ms = cached.monitor.card.frame_ms = (frame_current ? frame.interval_ms : 0.f);
   const auto key = MonitorSnapshotKey(output);
@@ -448,6 +467,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       monitor_history.values.ClearGpu();
     }
     cached.summary.fps = cached.monitor.summary.fps = monitor_cadence.text;
+    cached.summary.fps_label = cached.monitor.summary.fps_label = monitor_cadence.fps_label;
     cached.summary.fps_tip = cached.monitor.summary.fps_tip = monitor_cadence.fps_tip;
     cached.card.frame_ms = cached.monitor.card.frame_ms = (frame_current ? frame.interval_ms : 0.f);
   }
@@ -635,6 +655,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   const auto inputs = ProjectSelectedCardInputs(session_inputs, present_group.count != 0,
       (all_groups_executed || present_group.count != 0 ? first_execution : nullptr), delivery, output_rate, xefg);
   const auto& verdict = inputs.verdict;
+  const bool independent_requested = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  const auto independent_fg = (independent_requested ? ReadIndependentDxgiStatus(output, now) : std::nullopt);
   auto card = ui::ComputeStatusCard(inputs);
   if (!xefg && present_group.count != 0 && current_execution(static_cast<size_t>(stage_plan::Stage::PRESENT)) != nullptr
       && delivery.consumer == MonitorConsumer::NONE && inputs.verdict.state == NrState::kNotEngaged) {
@@ -668,6 +690,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   if (gpu_total.valid && !gpu_total.reference) card.nr_gpu_ms = gpu_total.milliseconds;
   ui::StatusSummaryFields summary;
   summary.fps = monitor_cadence.text;
+  summary.fps_label = monitor_cadence.fps_label;
   summary.fps_tip = monitor_cadence.fps_tip;
   summary.stage = execution;
   summary.fg = "—";
@@ -698,6 +721,12 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   summary.fg_tip = ui::Tr(output_framerate::SourceText(output_rate.source));
   if (multiplier_detail[0] != 0) {
     summary.fg_tip += std::string("\n") + multiplier_detail;
+  }
+  if (independent_fg || (independent_requested && !output_rate.fg_off && !output_rate.dynamic && multiplier[0] == 0)) {
+    summary.fg = ui::Tr(independent_fg && *independent_fg != temporal_backend::WindowResult::WARMING
+        ? IndependentFgStatusText(*independent_fg) : "Pending confirmation");
+    summary.fg_tip = std::string(ui::Tr("Independent frame generation")) + "\n"
+        + ui::Tr("FG output rate is unknown");
   }
   summary.gpu_reference = gpu_total.reference;
   if (gpu_total.reference) {

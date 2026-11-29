@@ -2240,6 +2240,7 @@ inline constexpr Translation kSl[] = {
     {"Configured working ratio and current completed working dimensions when available.", "Nastavljeno delovno merilo in delovne mere trenutnega zaključenega vzorca, ko so na voljo."},
 
     {"FPS", "FPS"},
+    {"Game FPS", "FPS igre"},
     {"Smoothed ImGui/ReShade update cadence. Does not measure frame-generated output FPS.", "Zglajena hitrost posodabljanja ImGui/ReShade. Ne meri izhodnih FPS po ustvarjanju sličic."},
     {"Recent valid NR GPU time. Shows — when no measurement is available.", "Nedavni veljavni čas NR na GPU. Če meritev ni na voljo, prikaže —."},
     {"Fit to content", "Prilagodi vsebini"},

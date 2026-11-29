@@ -24,6 +24,115 @@
 #include <utility>
 #include <vector>
 
+template <typename Check>
+__declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
+    const renodx::addons::dlss5::output_framerate::OutputIdentity& output_a,
+    const renodx::addons::dlss5::output_framerate::OutputIdentity& output_b) {
+  namespace addon = renodx::addons::dlss5;
+  namespace r = addon::internal;
+  namespace timers = addon::gpu_timers;
+  namespace backend = addon::temporal_backend;
+  const auto hook = r::hook_point.exchange(r::kHookPresent);
+  const auto passes = r::stack_passes.exchange(2);
+  const auto stage = r::pass_stage[0].exchange(0);
+  const auto second_stage = r::pass_stage[1].exchange(0);
+  const auto group = r::RequestedStagePlan().At(addon::stage_plan::Stage::PRESENT);
+  const r::PresentNrColorWrite completed{.pass_begin = group.begin, .pass_count = group.count};
+  const auto configuration = r::configuration_generation.load();
+  const auto* key = reinterpret_cast<const void*>(output_a.swapchain);
+  const addon::fg::xefg::OrdinaryPresentAttempt attempt{output_a.swapchain, 71};
+  r::present_streams.try_emplace(key);
+  r::ordinary_present_attempts[key] = {.attempt = attempt,
+      .monitor_configuration = configuration, .output = output_a, .pre_effects_full_color = true};
+  r::ordinary_present_event_attempts.push_back(attempt);
+  const auto read = [&](const auto& output, int64_t at = 0) {
+    const addon::RuntimeLock lock(r::runtime_mutex);
+    return r::ReadSelectedMonitorDelivery(output, group, at == 0 ? r::SteadyNowNs() : at);
+  };
+  {
+    const addon::RuntimeLock lock(r::runtime_mutex);
+    r::RememberOrdinaryMonitorColor(attempt, output_a, {});
+  }
+  r::ResolveOrdinaryMonitorColor(attempt, S_OK);
+  check(read(output_a).consumer == r::MonitorConsumer::NONE,
+        "ordinary Present without written NR does not activate the monitor");
+  {
+    const addon::RuntimeLock lock(r::runtime_mutex);
+    r::RememberOrdinaryMonitorColor(attempt, output_a, {.pass_begin = group.begin, .pass_count = 1});
+  }
+  r::ResolveOrdinaryMonitorColor(attempt, S_OK);
+  check(group.count == 2 && read(output_a).consumer == r::MonitorConsumer::NONE,
+        "ordinary Present cannot promote one completed pass to a configured two-pass group");
+  {
+    const addon::RuntimeLock lock(r::runtime_mutex);
+    r::RememberOrdinaryMonitorColor(attempt, output_b, completed);
+  }
+  r::ResolveOrdinaryMonitorColor(attempt, S_OK);
+  check(read(output_a).consumer == r::MonitorConsumer::NONE && read(output_b).consumer == r::MonitorConsumer::NONE,
+        "writing a different output cannot activate either monitor");
+  {
+    const addon::RuntimeLock lock(r::runtime_mutex);
+    r::RememberOrdinaryMonitorColor(attempt, output_a, completed);
+  }
+  r::ResolveOrdinaryMonitorColor(attempt, DXGI_STATUS_OCCLUDED);
+  r::ResolveOrdinaryMonitorColor(attempt, DXGI_ERROR_WAS_STILL_DRAWING);
+  r::ResolveOrdinaryMonitorColor({output_a.swapchain, attempt.serial + 1}, S_OK);
+  check(read(output_a).consumer == r::MonitorConsumer::NONE,
+        "an attempted write, non-accept, and another attempt cannot activate the monitor");
+  r::ResolveOrdinaryMonitorColor(attempt, S_OK);
+  const auto delivered = read(output_a);
+  r::ResolveOrdinaryMonitorColor(attempt, S_OK);
+  check(delivered.consumer == r::MonitorConsumer::DXGI && read(output_a).accepted_outputs == 1
+        && delivered.frame.pass_begin == completed.pass_begin && delivered.frame.pass_count == completed.pass_count
+        && delivered.frame.roles == 1 && read(output_b).consumer == r::MonitorConsumer::NONE,
+        "the exact accepted ordinary DXGI colour activates only its output, once");
+  check(read(output_a, delivered.accepted_ns + timers::internal::kSampleAgeNs + 1).consumer == r::MonitorConsumer::NONE,
+        "the last actually accepted ordinary output expires when it stops arriving");
+  r::configuration_generation.store(configuration + 1);
+  check(read(output_a).consumer == r::MonitorConsumer::NONE, "ordinary evidence cannot cross NR configuration");
+  r::configuration_generation.store(configuration);
+
+  // Independent FG status is not NR acceptance, not a display count, and
+  // must not be borrowed by a second output on the same graphics device.
+  auto& independent = r::present_streams[key];
+  independent.application_output = output_a;
+  independent.temporal_fg_owner = true;
+  independent.temporal_frontend = output_a.swapchain;
+  const backend::Dx11SourceFrame source{.application = reinterpret_cast<IDXGISwapChain4*>(output_a.swapchain)};
+  backend::WindowReceiptDx12 fg_receipt{.result = backend::WindowResult::READY};
+  r::AfterIndependentWindowFrame(&source, &fg_receipt, S_OK, nullptr);
+  {
+    const addon::RuntimeLock lock(r::runtime_mutex);
+    check(r::ReadIndependentDxgiStatus(output_a, r::SteadyNowNs()) == backend::WindowResult::WARMING,
+          "accepted base alone cannot report independent FG readiness");
+  }
+  fg_receipt.first_color_read_submitted = true;
+  fg_receipt.generation_scheduled = true;
+  r::AfterIndependentWindowFrame(&source, &fg_receipt, S_OK, nullptr);
+  {
+    const addon::RuntimeLock lock(r::runtime_mutex);
+    check(r::ReadIndependentDxgiStatus(output_a, r::SteadyNowNs()) == backend::WindowResult::READY
+          && !r::ReadIndependentDxgiStatus(output_b, r::SteadyNowNs()),
+          "an independent FG result is reported only on its current owner");
+    check(!r::ReadIndependentDxgiStatus(output_a, independent.temporal_fg_status_ns + timers::internal::kSampleAgeNs + 1),
+          "an old independent FG result does not imply that it is still running");
+    r::present_streams.erase(key);
+    r::InvalidateOrdinaryPresentAttemptsLocked(output_a.swapchain);
+  }
+  r::hook_point.store(hook);
+  r::stack_passes.store(passes);
+  r::pass_stage[0].store(stage);
+  r::pass_stage[1].store(second_stage);
+
+  r::MonitorCadence cadence;
+  cadence.FormatRate({.available = true, .source = addon::output_framerate::Source::PRESENT, .fps = 45.}, {});
+  check(cadence.text == "45" && std::string_view(cadence.fps_label) == "Game FPS",
+        "application-only cadence is titled Game FPS and is not multiplied");
+  cadence.FormatRate({.available = true, .source = addon::output_framerate::Source::XEFG_STATUS, .fps = 89.}, {});
+  check(cadence.text == "89" && std::string_view(cadence.fps_label) == "FPS",
+        "an existing provider estimate keeps its own rate label and source");
+}
+
 // Include after dlssnr.hpp and the real ImGui internal header in ui_menu_tests.
 // Call between frames, with no concurrent production workers or pending input.
 // Frame accepts const ui::MonitorInputs& and renders it through the existing
@@ -584,9 +693,8 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
   check(r::live_effect_runtimes.size() == runtime_count && r::monitor_visible_preference.load() == visible_intent,
         "repeated runtime initialization keeps a single owner and cannot overwrite player intent");
 
-  // No graphics API: two normally registered output identities on the same
-  // fake device. A DXGI colour receipt is supplied only at the UI boundary,
-  // since this baseline does not publish ordinary matching consumer evidence.
+  // No graphics API: two registered outputs on the same fake device. The
+  // native-return adapter before the monitor projection is tested below.
   constexpr std::array<uintptr_t, 1> buffer_a{0xFC901};
   constexpr std::array<uintptr_t, 1> buffer_b{0xFC902};
   addon::output_framerate::RegisterPresentOutput(0xFC801, 0xFC100, 0xFC801, buffer_a);
@@ -657,6 +765,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
                   now + timers::internal::kSampleAgeNs + 1),
           "consumer cannot cross source or age");
   }
+  RunOrdinaryMonitorDeliveryCases(check, output_a, output_b);
   r::monitor_cadence.owner = r::monitor_runtime.load();
   r::monitor_cadence.output = output_b;
   r::monitor_cadence.epoch = r::monitor_history_epoch.load();

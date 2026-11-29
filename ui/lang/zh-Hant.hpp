@@ -2239,6 +2239,7 @@ inline constexpr Translation kZhHant[] = {
     {"Configured working ratio and current completed working dimensions when available.", "設定的工作比例，以及可取得時目前已完成樣本的工作分辨率。"},
 
     {"FPS", "幀率"},
+    {"Game FPS", "遊戲幀率"},
     {"Smoothed ImGui/ReShade update cadence. Does not measure frame-generated output FPS.", "ImGui／ReShade 的平滑更新幀率，不測量影格生成後的輸出幀率。"},
     {"Recent valid NR GPU time. Shows — when no measurement is available.", "近期有效的 NR GPU 耗時。沒有可用測量時顯示 —。"},
     {"Fit to content", "符合內容"},

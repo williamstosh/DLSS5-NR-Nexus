@@ -2240,6 +2240,7 @@ inline constexpr Translation kTr[] = {
     {"Configured working ratio and current completed working dimensions when available.", "Yapılandırılan çalışma ölçeği ve varsa güncel, tamamlanmış örneğin çalışma boyutları."},
 
     {"FPS", "FPS"},
+    {"Game FPS", "Oyun FPS"},
     {"Smoothed ImGui/ReShade update cadence. Does not measure frame-generated output FPS.", "Yumuşatılmış ImGui/ReShade güncelleme hızı. Kare üretiminden sonraki çıkış FPS değerini ölçmez."},
     {"Recent valid NR GPU time. Shows — when no measurement is available.", "Yakın tarihli geçerli NR GPU süresi. Ölçüm yoksa — gösterilir."},
     {"Fit to content", "İçeriğe sığdır"},

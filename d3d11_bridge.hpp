@@ -2219,6 +2219,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
     }
     if (submitted) {
       bridge_waits.fetch_add(1, std::memory_order_relaxed);
+      const auto submitted_recording = submission::ObserveRecording(slot.list);
       ID3D12CommandList* const lists[] = {slot.list};
       bridge.queue->ExecuteCommandLists(1, lists);
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -2226,6 +2227,10 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         screenshot::PreserveStageSubmissionProofs();
       }
 #endif
+      // The private list cannot replay; an observed Execute still owns its GPU uses.
+      if (submitted_recording->submitted.load(std::memory_order_acquire)) {
+        submission::DiscardOwnedRecording(slot.list, submission::RecordingOwner::kBridge);
+      }
       issued = true;
       bridge_submits.fetch_add(1, std::memory_order_relaxed);
       submitted = SUCCEEDED(bridge.queue->Signal(bridge.fence_done12, value));

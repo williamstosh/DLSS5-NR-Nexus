@@ -2240,6 +2240,7 @@ inline constexpr Translation kKo[] = {
     {"Configured working ratio and current completed working dimensions when available.", "설정된 작업 배율과, 확인 가능한 경우 현재 완료된 샘플의 작업 크기입니다."},
 
     {"FPS", "FPS"},
+    {"Game FPS", "게임 FPS"},
     {"Smoothed ImGui/ReShade update cadence. Does not measure frame-generated output FPS.", "ImGui/ReShade의 평활화된 업데이트 주기입니다. 프레임 생성 후 출력 FPS는 측정하지 않습니다."},
     {"Recent valid NR GPU time. Shows — when no measurement is available.", "최근 유효한 NR GPU 시간입니다. 측정값이 없으면 — 를 표시합니다."},
     {"Fit to content", "내용에 맞춤"},

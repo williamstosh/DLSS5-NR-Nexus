@@ -146,6 +146,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.application_interval_ms = 0.f;
       stream.temporal_source.Reset();
       stream.temporal_fg_status.reset();
+      stream.temporal_fg_status_ns = 0;
     }
     // The host excludes DXGI TEST and retries for an already prepared
     // DO_NOT_WAIT attempt. The downstream physical FG swaps never reenter it.
@@ -444,6 +445,32 @@ inline bool SubmitOptiTemporalFrame(const fg::xefg::SourceTemporalAccess& access
   return retire();
 }
 
+// Read only under runtime_mutex, from the selected application's actual owner.
+inline std::optional<temporal_backend::WindowResult> ReadIndependentDxgiStatus(
+    const output_framerate::OutputIdentity& output, int64_t now) {
+  if (!output || output.view != 0) return {};
+  const auto entry = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
+  if (entry == present_streams.end()) return {};
+  const auto& stream = entry->second;
+  if (stream.application_output != output || !stream.temporal_fg_owner || stream.temporal_fg_status_ns <= 0
+      || now < stream.temporal_fg_status_ns
+      || now - stream.temporal_fg_status_ns > gpu_timers::internal::kSampleAgeNs) return {};
+  return stream.temporal_fg_status;
+}
+
+inline const char* IndependentFgStatusText(temporal_backend::WindowResult status) {
+  switch (status) {
+    case temporal_backend::WindowResult::READY: return "Ready";
+    case temporal_backend::WindowResult::DISABLED: return "Off";
+    case temporal_backend::WindowResult::INVALID_INPUT: return "Unsupported";
+    case temporal_backend::WindowResult::FAILED: return "not running";
+    case temporal_backend::WindowResult::MEDIA_BASE_ONLY: return ui::text::kIndependentFgMediaBaseOnly;
+    case temporal_backend::WindowResult::WARMING:
+    case temporal_backend::WindowResult::REPEATED: return "Waiting for first valid frame";
+  }
+  return "FG activity unconfirmed";
+}
+
 template <typename Source>
 inline void AfterIndependentWindowFrame(
     const Source* source, const temporal_backend::WindowReceiptDx12* receipt, HRESULT result, void*) noexcept {
@@ -454,10 +481,17 @@ inline void AfterIndependentWindowFrame(
     const auto entry = std::ranges::find_if(present_streams, [source](const auto& item) {
       return item.second.temporal_frontend == reinterpret_cast<uintptr_t>(source->application);
     });
-    if (entry != present_streams.end()) {
-      entry->second.temporal_fg_status =
-          (SUCCEEDED(result) ? receipt->result : temporal_backend::WindowResult::FAILED);
+    if (entry == present_streams.end() || !entry->second.temporal_fg_owner) return;
+    using temporal_backend::WindowResult;
+    auto status = receipt->result;
+    if (result != S_OK) {
+      status = WindowResult::FAILED;
+    } else if (status == WindowResult::READY && (!receipt->first_color_read_submitted || !receipt->generation_scheduled)) {
+      // An accepted base alone only describes the application Present.
+      status = WindowResult::WARMING;
     }
+    entry->second.temporal_fg_status = status;
+    entry->second.temporal_fg_status_ns = SteadyNowNs();
   });
 }
 

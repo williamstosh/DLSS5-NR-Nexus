@@ -2240,6 +2240,7 @@ inline constexpr Translation kIt[] = {
     {"Configured working ratio and current completed working dimensions when available.", "Scala di lavoro configurata e dimensioni di lavoro del campione attuale completato, se disponibili."},
 
     {"FPS", "FPS"},
+    {"Game FPS", "FPS del gioco"},
     {"Smoothed ImGui/ReShade update cadence. Does not measure frame-generated output FPS.", "Cadenza di aggiornamento smussata di ImGui/ReShade. Non misura gli FPS in uscita dopo la generazione di fotogrammi."},
     {"Recent valid NR GPU time. Shows — when no measurement is available.", "Tempo GPU NR recente e valido. Mostra — quando non è disponibile una misurazione."},
     {"Fit to content", "Adatta al contenuto"},

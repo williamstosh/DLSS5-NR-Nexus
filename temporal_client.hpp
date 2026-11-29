@@ -144,6 +144,7 @@ struct Delivery {
   OutputDx12 guides;
   Microsoft::WRL::ComPtr<ID3D12Fence> fence;
   uint64_t value = 0;
+  // True after actual NR color was submitted, including a partial group.
   bool edited = false;
   bool nr_used_estimated_guides = false;
 
