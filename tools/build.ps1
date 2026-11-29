@@ -5,13 +5,28 @@ param(
     [string]$BuildDirectory,
     [ValidateSet('Debug', 'Release', 'RelWithDebInfo')][string]$Configuration = 'Release',
     [switch]$ImeDiagnostics,
-    [switch]$DevControl
+    [switch]$DevControl,
+    [switch]$ForTest
 )
 
 $ErrorActionPreference = 'Stop'
 $taskRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'project-paths.ps1')
 $taskBuild = Resolve-NexusBuildDirectory -Root $taskRoot -Path $BuildDirectory -DevControl:$DevControl
+$taskTestMarker = Join-Path $taskBuild '.nr-nexus-test-build'
+if ($ForTest) {
+    $taskTmpPrefix = (Join-Path $taskRoot 'tmp') + [IO.Path]::DirectorySeparatorChar
+    if (-not $BuildDirectory -or -not $taskBuild.StartsWith($taskTmpPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw '-ForTest requires a dedicated -BuildDirectory below this checkout tmp/.'
+    }
+    if ((Test-Path -LiteralPath $taskBuild) -and
+        (Get-ChildItem -LiteralPath $taskBuild -Force | Select-Object -First 1) -and
+        -not (Test-Path -LiteralPath $taskTestMarker -PathType Leaf)) {
+        throw '-ForTest cannot reuse a nonempty ordinary or release build directory.'
+    }
+} elseif (Test-Path -LiteralPath $taskTestMarker) {
+    throw 'A test-only build tree cannot be reused for distribution.'
+}
 & (Join-Path $PSScriptRoot 'check-version.ps1') | Format-List
 & (Join-Path $PSScriptRoot 'check-branding.ps1')
 $taskSource = (Resolve-Path -LiteralPath $RenodxRoot).Path
@@ -58,6 +73,10 @@ $taskTmp = Resolve-NexusBuildTemp -Root $taskRoot -Preferred $env:TMPDIR
 $taskOldTemp = @($env:TEMP, $env:TMP, $env:TMPDIR)
 try {
     $env:TEMP = $env:TMP = $env:TMPDIR = $taskTmp
+    if ($ForTest) {
+        [void][IO.Directory]::CreateDirectory($taskBuild)
+        [IO.File]::WriteAllText($taskTestMarker, 'test-only: runtime assets are staged per fixture')
+    }
     # The host CMake target only tracks detours.cpp; rebuild the small static library
     # from all pinned inputs so an old generated include/library cannot be reused.
     Push-Location -LiteralPath $taskDetours
@@ -83,7 +102,12 @@ try {
     )
     & $taskCmake @taskArguments
     if ($LASTEXITCODE -ne 0) { throw "CMake configure failed: $LASTEXITCODE" }
-    & $taskCmake --build $taskBuild --config $Configuration --target dlss5 --parallel 2
+    $taskBuildArguments = @('--build', $taskBuild, '--config', $Configuration, '--target', 'dlss5', '--parallel', '2')
+    if ($ForTest) {
+        # The VS dlss5 post-build event only deploys the distribution runtime.
+        $taskBuildArguments += @('--', '/p:PostBuildEventUseInBuild=false')
+    }
+    & $taskCmake @taskBuildArguments
     if ($LASTEXITCODE -ne 0) { throw "dlss5 build failed: $LASTEXITCODE" }
 } finally {
     $env:TEMP = $taskOldTemp[0]

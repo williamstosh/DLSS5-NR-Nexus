@@ -9,6 +9,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $taskRoot = Split-Path -Parent $PSScriptRoot
 $taskBinary = (Resolve-Path -LiteralPath $BinaryPath).Path
+$taskBinaryDirectory = Split-Path -Parent $taskBinary
+$taskBuildDirectory = Split-Path -Parent $taskBinaryDirectory
+if ($taskBuildDirectory -and (Test-Path -LiteralPath (Join-Path $taskBuildDirectory '.nr-nexus-test-build'))) {
+    throw 'A test-only build is not a distribution candidate. Build without -ForTest in a separate directory.'
+}
 $taskHost = (Resolve-Path -LiteralPath $HostRoot).Path
 $taskOutput = [IO.Path]::GetFullPath($OutputDirectory)
 
@@ -74,7 +79,6 @@ foreach ($taskFile in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
 # installation or a different build. The lock checks vendor/model identities;
 # the companion loads from the same private directory as its CRT and vendor DLLs.
 $taskTemporalLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/temporal-lock.json') -Raw | ConvertFrom-Json
-$taskBinaryDirectory = Split-Path -Parent $taskBinary
 $taskCompanionName = 'nexus-temporal/nexus-temporal.dll'
 $taskCompanion = Join-Path $taskBinaryDirectory $taskCompanionName
 if (-not (Test-Path -LiteralPath $taskCompanion -PathType Leaf)) { throw "Missing temporal companion in the candidate tree: $taskCompanionName" }

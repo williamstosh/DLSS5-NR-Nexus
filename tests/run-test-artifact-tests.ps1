@@ -22,6 +22,43 @@ try {
     Assert-ArtifactTest (-not (Test-Path -LiteralPath $scopedObject)) 'Scoped completion did not clean its registered output'
     Assert-ArtifactTest ((Get-Content (Join-Path $scoped 'artifact-lifecycle.json') -Raw | ConvertFrom-Json).status -eq 'Passed') 'Scoped completion lost its terminal record'
 } finally { Set-Item Function:Invoke-TestOutputMaintenance -Value $maintenanceImplementation }
+$linkOwner = Initialize-TestOutput (Join-Path $OutputDirectory 'readonly-input-owner')
+$linkSource = Join-Path $OutputDirectory 'synthetic-runtime.dll'
+$linkTarget = Join-Path $linkOwner 'assets/staged-runtime.dll'
+[IO.File]::WriteAllText($linkSource, 'synthetic immutable input')
+Add-TestReadOnlyInputLink -Directory $linkOwner -Source $linkSource -Destination $linkTarget
+Assert-ArtifactTest ((Get-Item -LiteralPath $linkTarget).LinkType -eq 'HardLink') 'Read-only input was copied instead of linked'
+$marker = Get-Content -Raw -LiteralPath (Join-Path $linkOwner 'artifact-lifecycle.json') | ConvertFrom-Json
+Assert-ArtifactTest ($marker.disposables[0].kind -eq 'read-only-input-link') 'Link was not durably registered'
+$refused = $false
+try { Add-TestReadOnlyInputLink -Directory $linkOwner -Source $linkSource -Destination $linkTarget } catch { $refused = $true }
+Assert-ArtifactTest $refused 'Link creation accepted an occupied destination'
+Complete-TestOutput $linkOwner -Outcome Failed
+$marker = Get-Content -Raw -LiteralPath (Join-Path $linkOwner 'artifact-lifecycle.json') | ConvertFrom-Json
+Assert-ArtifactTest (-not (Test-Path -LiteralPath $linkTarget) -and [IO.File]::ReadAllText($linkSource) -ceq 'synthetic immutable input') 'Failure cleanup did not remove only its link'
+Assert-ArtifactTest ($marker.cleanup[0].bytes -eq 0) 'Released link was reported as newly freed input bytes'
+
+$nonLinkOwner = Initialize-TestOutput (Join-Path $OutputDirectory 'failed-link-reservation')
+$nonLink = Join-Path $nonLinkOwner 'other.dll'
+Register-TestDisposable -Directory $nonLinkOwner -Path $nonLink -Kind 'read-only-input-link'
+[IO.File]::WriteAllText($nonLink, 'not the registered hard link')
+Complete-TestOutput $nonLinkOwner -Outcome Failed
+$nonLinkState = Get-Content -Raw -LiteralPath (Join-Path $nonLinkOwner 'artifact-lifecycle.json') | ConvertFrom-Json -AsHashtable
+Compress-TestOutput $nonLinkOwner $nonLinkState
+Assert-ArtifactTest ((Test-Path -LiteralPath $nonLink) -and [IO.File]::ReadAllText($nonLink) -ceq 'not the registered hard link') 'Normal or budget cleanup deleted a non-link occupant'
+
+$parentOwner = Initialize-TestOutput (Join-Path $OutputDirectory 'parent-budget')
+$nestedOwner = Initialize-TestOutput (Join-Path $parentOwner 'nested-owner')
+$nestedNonLink = Join-Path $nestedOwner 'other.dll'
+Register-TestDisposable -Directory $nestedOwner -Path $nestedNonLink -Kind 'read-only-input-link'
+[IO.File]::WriteAllText($nestedNonLink, 'not the registered link')
+$nestedMarker = Join-Path $nestedOwner 'artifact-lifecycle.json'
+$nestedState = Get-Content -Raw -LiteralPath $nestedMarker | ConvertFrom-Json -AsHashtable
+$nestedState.ownerPid = 0; $nestedState.status = 'Failed'
+$nestedState | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $nestedMarker -Encoding utf8
+Compress-TestOutput $parentOwner $global:NexusTestOutputs[$parentOwner]
+Assert-ArtifactTest (Test-Path -LiteralPath $nestedNonLink) 'Parent budget cleanup deleted a nested non-link occupant'
+
 $sizeTree = Join-Path $OutputDirectory 'size-tree'
 $sizeNested = Join-Path $sizeTree 'nested'
 [void][IO.Directory]::CreateDirectory($sizeNested)

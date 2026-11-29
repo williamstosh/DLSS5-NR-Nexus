@@ -352,17 +352,17 @@ foreach ($item in $Suite) {
                     $nrLinked = $false
                     $srLinked = $false
                     try {
-                        New-Item -ItemType HardLink -Path $runtimeLink -Target $NativeNgxRuntimePath | Out-Null
+                        Add-TestReadOnlyInputLink -Directory $directory -Source $NativeNgxRuntimePath -Destination $runtimeLink -SharedFixtureRoot (Get-TestSharedNgxDepot)
                         $nrLinked = $true
-                        New-Item -ItemType HardLink -Path $srRuntimeLink -Target $NativeNgxSrRuntimePath | Out-Null
+                        Add-TestReadOnlyInputLink -Directory $directory -Source $NativeNgxSrRuntimePath -Destination $srRuntimeLink -SharedFixtureRoot (Get-TestSharedNgxDepot -SuperResolution)
                         $srLinked = $true
                         @($NativeNgxRuntimePath, $NativeNgxSrRuntimePath) | ForEach-Object {
                             @{ path=$_; sha256=(Get-FileHash -LiteralPath $_).Hash }
                         } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $directory 'native-ngx-runtime-inputs.json') -Encoding utf8
                         Invoke-TestProcess $exe $directory $case (@($bridgeArguments) + $NativeNgxProjectIdPath) -TimeoutMilliseconds 90000
                     } finally {
-                        if ($srLinked -and (Test-Path -LiteralPath $srRuntimeLink)) { Remove-Item -LiteralPath $srRuntimeLink -Force }
-                        if ($nrLinked -and (Test-Path -LiteralPath $runtimeLink)) { Remove-Item -LiteralPath $runtimeLink -Force }
+                        if ($srLinked -and (Test-Path -LiteralPath $srRuntimeLink)) { Remove-TestReadOnlyInputLink -Directory $directory -Path $srRuntimeLink }
+                        if ($nrLinked -and (Test-Path -LiteralPath $runtimeLink)) { Remove-TestReadOnlyInputLink -Directory $directory -Path $runtimeLink }
                     }
                     continue
                 }
@@ -395,31 +395,28 @@ foreach ($item in $Suite) {
                 if ($case -in $nativeNgxCases) {
                     $temporalLinks = @()
                     if ($case -eq 'temporal-guides-native') {
-                        $candidate = Join-Path (Split-Path $BuildProject -Parent) 'Release'
-                        $inputFiles = @(Get-ChildItem -LiteralPath (Join-Path $candidate 'nexus-temporal') -File |
-                            ForEach-Object { 'nexus-temporal/' + $_.Name })
-                        foreach ($relative in $inputFiles) {
-                            $input = Resolve-NexusProjectPath -Root $SourceRoot -Path (Join-Path $candidate $relative)
-                            $destination = Resolve-NexusProjectPath -Root $SourceRoot -Path (Join-Path $directory $relative)
-                            if (-not (Test-Path -LiteralPath $input -PathType Leaf) -or (Test-Path -LiteralPath $destination)) {
-                                throw "Temporal fixture input missing or destination occupied: $relative"
+                        $runtimeInputs = foreach ($entry in (Get-TestTemporalRuntimeInputs -Root $SourceRoot -BuildProject $BuildProject)) {
+                            $destination = Resolve-NexusProjectPath -Root $SourceRoot -Path (Join-Path $directory $entry.relative)
+                            $hash = (Get-FileHash -LiteralPath $entry.source).Hash
+                            if ($entry.sha256 -and $hash -ine $entry.sha256) {
+                                throw "Temporal test input differs from the lock: $($entry.relative)"
                             }
-                            [void][IO.Directory]::CreateDirectory((Split-Path $destination -Parent))
-                            New-Item -ItemType HardLink -Path $destination -Target $input | Out-Null
+                            Add-TestReadOnlyInputLink -Directory $directory -Source $entry.source -Destination $destination
                             $temporalLinks += $destination
+                            @{path=$entry.relative; sha256=$hash}
                         }
-                        $inputFiles | ForEach-Object {
-                            @{path=$_; sha256=(Get-FileHash -LiteralPath (Join-Path $candidate $_)).Hash}
-                        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $directory 'temporal-runtime-inputs.json') -Encoding utf8
+                        $runtimeInputs | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $directory 'temporal-runtime-inputs.json') -Encoding utf8
                     }
                     $runtimeLink = Join-Path $directory 'nvngx_dlssnr.dll'
                     $srRuntimeLink = if ($NativeNgxSrRuntimePath) { Join-Path $directory 'nvngx_dlss.dll' } else { $null }
+                    $srLinked = $false
                     if (Test-Path -LiteralPath $runtimeLink) { throw "Runtime link target already exists: $runtimeLink" }
                     if ($srRuntimeLink -and (Test-Path -LiteralPath $srRuntimeLink)) { throw "Runtime link target already exists: $srRuntimeLink" }
-                    New-Item -ItemType HardLink -Path $runtimeLink -Target $NativeNgxRuntimePath | Out-Null
+                    Add-TestReadOnlyInputLink -Directory $directory -Source $NativeNgxRuntimePath -Destination $runtimeLink -SharedFixtureRoot (Get-TestSharedNgxDepot)
                     try {
                         if ($srRuntimeLink) {
-                            New-Item -ItemType HardLink -Path $srRuntimeLink -Target $NativeNgxSrRuntimePath | Out-Null
+                            Add-TestReadOnlyInputLink -Directory $directory -Source $NativeNgxSrRuntimePath -Destination $srRuntimeLink -SharedFixtureRoot (Get-TestSharedNgxDepot -SuperResolution)
+                            $srLinked = $true
                         }
                         @($NativeNgxRuntimePath, $NativeNgxSrRuntimePath) | Where-Object { $_ } | ForEach-Object {
                             @{ path=$_; sha256=(Get-FileHash -LiteralPath $_).Hash }
@@ -438,7 +435,7 @@ foreach ($item in $Suite) {
                                     [void][IO.Directory]::CreateDirectory($variantDirectory)
                                     foreach ($inputPath in $linkedInputs) {
                                         $childLink = Join-Path $variantDirectory ([IO.Path]::GetFileName($inputPath))
-                                        New-Item -ItemType HardLink -Path $childLink -Target $inputPath -ErrorAction Stop | Out-Null
+                                        Add-TestReadOnlyInputLink -Directory $directory -Source $inputPath -Destination $childLink
                                         $createdLinks.Add($childLink)
                                     }
                                     $plannedOutputs = @("$name.stdout.log", "$name.stderr.log", "$name.json") | ForEach-Object {
@@ -454,9 +451,13 @@ foreach ($item in $Suite) {
                                 } catch {
                                     $variantFailures.Add($_.Exception.Message)
                                 } finally {
+                                    $variantState = $global:NexusTestOutputs[$directory]
+                                    if (Test-TestOutputOwnerActive 0 $variantState $directory) {
+                                        throw "Variant process still owns its files; leaving evidence in $variantDirectory. $($variantFailures -join '; ')"
+                                    }
                                     foreach ($childLink in $createdLinks) {
                                         try {
-                                            if (Test-Path -LiteralPath $childLink) { Remove-Item -LiteralPath $childLink -ErrorAction Stop }
+                                            if (Test-Path -LiteralPath $childLink) { Remove-TestReadOnlyInputLink -Directory $directory -Path $childLink }
                                         } catch {
                                             $variantFailures.Add("Failed to remove variant link ${childLink}: $($_.Exception.Message)")
                                         }
@@ -546,10 +547,10 @@ foreach ($item in $Suite) {
                         throw
                     } finally {
                         foreach ($temporalLink in $temporalLinks) {
-                            if (Test-Path -LiteralPath $temporalLink) { Remove-Item -LiteralPath $temporalLink -Force }
+                            if (Test-Path -LiteralPath $temporalLink) { Remove-TestReadOnlyInputLink -Directory $directory -Path $temporalLink }
                         }
-                        if (Test-Path -LiteralPath $runtimeLink) { Remove-Item -LiteralPath $runtimeLink -Force }
-                        if ($srRuntimeLink -and (Test-Path -LiteralPath $srRuntimeLink)) { Remove-Item -LiteralPath $srRuntimeLink -Force }
+                        if (Test-Path -LiteralPath $runtimeLink) { Remove-TestReadOnlyInputLink -Directory $directory -Path $runtimeLink }
+                        if ($srLinked -and (Test-Path -LiteralPath $srRuntimeLink)) { Remove-TestReadOnlyInputLink -Directory $directory -Path $srRuntimeLink }
                     }
                 } elseif ($case -eq 'fg-consumer-capture') {
                     $consumerPassed = $false
@@ -599,11 +600,11 @@ foreach ($item in $Suite) {
         if ($item -eq 'vulkan-control-mask' -and $VulkanNativeNgx) {
             $runtimeLink = Join-Path $directory 'nvngx_dlssnr.dll'
             if (Test-Path -LiteralPath $runtimeLink) { throw "Runtime link target already exists: $runtimeLink" }
-            New-Item -ItemType HardLink -Path $runtimeLink -Target $NativeNgxRuntimePath | Out-Null
+            Add-TestReadOnlyInputLink -Directory $directory -Source $NativeNgxRuntimePath -Destination $runtimeLink -SharedFixtureRoot (Get-TestSharedNgxDepot)
             try {
                 Invoke-TestProcess $exe $directory 'native-ngx' @('--native-ngx', $NativeNgxProjectIdPath) -TimeoutMilliseconds 90000
             } finally {
-                if (Test-Path -LiteralPath $runtimeLink) { Remove-Item -LiteralPath $runtimeLink -Force }
+                if (Test-Path -LiteralPath $runtimeLink) { Remove-TestReadOnlyInputLink -Directory $directory -Path $runtimeLink }
             }
         }
         foreach ($inputHash in $hashes) {

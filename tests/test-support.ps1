@@ -41,13 +41,42 @@ function Get-TestOutputBudget {
 }
 
 function Test-TestOutputOwnerActive {
-    param([int]$OwnerPid)
-    if ($OwnerPid -le 0) { return $false }
+    param([int]$OwnerPid, $State, [string]$Directory)
     if ($OwnerPid -eq $PID) { return $true }
-    $owner = $null
-    try { $owner = [Diagnostics.Process]::GetProcessById($OwnerPid) }
-    catch [ArgumentException] { return $false }
-    try { return -not $owner.HasExited } finally { $owner.Dispose() }
+    if ($OwnerPid -gt 0) {
+        $owner = $null
+        try { $owner = [Diagnostics.Process]::GetProcessById($OwnerPid) }
+        catch [ArgumentException] {}
+        if ($owner) {
+            try { if (-not $owner.HasExited) { return $true } } finally { $owner.Dispose() }
+        }
+    }
+    if ($State -and $State['fixtureExecutable'] -and $Directory) {
+        $exe = [IO.Path]::GetFullPath((Join-Path $Directory ([string]$State['fixtureExecutable'])))
+        if ($exe.StartsWith($Directory + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+            $name = [IO.Path]::GetFileNameWithoutExtension($exe)
+            foreach ($child in (Get-Process -Name $name -ErrorAction SilentlyContinue)) {
+                if ($child.Path -ieq $exe) { return $true }
+            }
+        }
+    }
+    return $false
+}
+
+function Register-TestFixtureExecutable {
+    param([string]$Directory, [string]$Executable)
+    $owned = [IO.Path]::GetFullPath($Directory)
+    $exe = [IO.Path]::GetFullPath($Executable)
+    $state = $global:NexusTestOutputs[$owned]
+    Assert-TestArtifactPath $exe
+    if (-not $state -or $state.status -ne 'Running' -or
+        -not $exe.StartsWith($owned + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or
+        [IO.Path]::GetExtension($exe) -ine '.exe') { throw 'Fixture executable must belong to the active test output.' }
+    if (Test-TestOutputOwnerActive 0 $state $owned) {
+        throw 'Cannot replace the registered executable while a fixture still owns the test directory.'
+    }
+    $state['fixtureExecutable'] = [IO.Path]::GetRelativePath($owned, $exe)
+    $state | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $owned 'artifact-lifecycle.json') -Encoding utf8
 }
 
 function Remove-TestRegisteredDisposables {
@@ -73,10 +102,11 @@ function Remove-TestRegisteredDisposables {
             $item = Get-Item -LiteralPath $path -Force
             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse disposable refused.' }
             if ($item.Attributes -band [IO.FileAttributes]::ReadOnly) { throw 'Read-only disposable retained.' }
+            if ($record.kind -eq 'read-only-input-link' -and $item.LinkType -ne 'HardLink') { throw 'Non-link occupant at registered fixture input retained.' }
             $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
             $stream.Dispose()
             Remove-Item -LiteralPath $path -ErrorAction Stop
-            $State.cleanup += @{ path=[IO.Path]::GetRelativePath($directoryPath,$path); bytes=$item.Length; kind=$record.kind }
+            $State.cleanup += @{ path=[IO.Path]::GetRelativePath($directoryPath,$path); bytes=$(if ($record.kind -eq 'read-only-input-link') { 0 } else { $item.Length }); kind=$record.kind }
         } catch {
             $State.cleanupErrors += @{ path=$path; error=$_.Exception.Message }
             Write-Warning "Intermediate cleanup stopped: $path : $($_.Exception.Message)"
@@ -104,7 +134,12 @@ function Compress-TestOutput {
     foreach ($marker in @($items | Where-Object { $_.Name -eq 'artifact-lifecycle.json' })) {
         $nested = Get-Content -LiteralPath $marker.FullName -Raw | ConvertFrom-Json -AsHashtable
         if ($nested.schema -ne 'nr-nexus-test-output/1' -or $nested['keepRawArtifacts'] -or
-            (Test-TestOutputOwnerActive ([int]$nested.ownerPid))) { return }
+            (Test-TestOutputOwnerActive ([int]$nested.ownerPid) $nested $marker.DirectoryName)) { return }
+        foreach ($record in @($nested['disposables'])) {
+            if ($record.path -and $record.kind -eq 'read-only-input-link') {
+                $keep += [IO.Path]::GetRelativePath($Directory, (Join-Path $marker.DirectoryName $record.path))
+            }
+        }
         foreach ($path in @($nested['retainedPaths'])) {
             if ($path) { $keep += [IO.Path]::GetRelativePath($Directory, (Join-Path $marker.DirectoryName $path)) }
         }
@@ -127,7 +162,7 @@ function Compress-TestOutput {
         if ($explicit -or $relative -match '(^|/)(inputs|runner|source|failure-sample|backup|protected)/') { continue }
         $mesh = $item.Extension -in @('.json','.rgba') -and $item.DirectoryName -in $captureRoots
         if (-not $mesh -and $item.Extension -in @('.json','.jsonl','.log','.txt','.md','.csv','.ini','.xml','.settings','.py','.ps1','.cpp','.h','.hpp')) { continue }
-        if ($item.Name -eq 'artifact-lifecycle.json') { continue }
+        if ($item.Name -eq 'artifact-lifecycle.json' -or @($State['disposables'] | Where-Object { $_.path -and ([string]$_.path).Replace('\','/') -ieq $relative }).Count) { continue }
         $State['disposables'] = @($State['disposables']) + @{ path=$relative; kind='budget-intermediate' }
     }
     Remove-TestRegisteredDisposables $Directory $State
@@ -153,7 +188,7 @@ function Invoke-TestOutputMaintenance {
             Assert-TestArtifactPath $_.FullName
             $metadata = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json -AsHashtable
             if ($metadata.schema -ne 'nr-nexus-test-output/1' -or $metadata['keepRawArtifacts'] -or
-                (Test-TestOutputOwnerActive ([int]$metadata.ownerPid))) { $_.DirectoryName }
+                (Test-TestOutputOwnerActive ([int]$metadata.ownerPid) $metadata $_.DirectoryName)) { $_.DirectoryName }
         } catch { $candidate.DirectoryName }
     })
     $states = @()
@@ -166,7 +201,7 @@ function Invoke-TestOutputMaintenance {
             if (@($protected | Where-Object { $_ -and ($directory -eq $_ -or
                 $directory.StartsWith($_ + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or
                 $_.StartsWith($directory + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) }).Count) { continue }
-            $ownerActive = Test-TestOutputOwnerActive ([int]$state.ownerPid)
+            $ownerActive = Test-TestOutputOwnerActive ([int]$state.ownerPid) $state $directory
             if ($state.status -eq 'Running') {
                 if ($ownerActive) { continue }
                 $state.status = 'Failed'
@@ -197,7 +232,7 @@ function Invoke-TestOutputMaintenance {
             $directory = $entry.Marker.DirectoryName
             if (@($protected | Where-Object { $_ -and $directory.StartsWith($_ + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) }).Count) { continue }
             $state = Get-Content -LiteralPath $entry.Marker.FullName -Raw | ConvertFrom-Json -AsHashtable
-            if ($state['keepRawArtifacts'] -or (Test-TestOutputOwnerActive ([int]$state.ownerPid))) { continue }
+            if ($state['keepRawArtifacts'] -or (Test-TestOutputOwnerActive ([int]$state.ownerPid) $state $directory)) { continue }
             $before = (Get-TestOutputSize $entry.Marker.DirectoryName).bytes
             Compress-TestOutput $entry.Marker.DirectoryName $state
             $state.budgetCleanupUtc = [DateTime]::UtcNow.ToString('o')
@@ -270,7 +305,7 @@ function Invoke-TestWorkspaceMaintenanceIfDue {
 }
 
 function Initialize-TestOutput {
-    param([string]$Path, [ValidateSet('Standard','Full','Acceptance')][string]$RetentionMode = $(if ($env:NR_NEXUS_TEST_RETENTION) { $env:NR_NEXUS_TEST_RETENTION } else { 'Standard' }))
+    param([string]$Path, [switch]$PreparedOutput, [ValidateSet('Standard','Full','Acceptance')][string]$RetentionMode = $(if ($env:NR_NEXUS_TEST_RETENTION) { $env:NR_NEXUS_TEST_RETENTION } else { 'Standard' }))
     $RetentionMode = @('Standard','Full','Acceptance') | Where-Object { $_ -ieq $RetentionMode } | Select-Object -First 1
     $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
     . (Join-Path $root 'tools/project-paths.ps1')
@@ -280,7 +315,8 @@ function Initialize-TestOutput {
     }
     if (-not $allowed) { throw 'Test output must be below this repository tmp/ or artifacts/.' }
     Assert-TestArtifactPath $resolved
-    if ((Test-Path -LiteralPath $resolved) -and (Get-ChildItem -LiteralPath $resolved -Force | Select-Object -First 1)) {
+    if ((Test-Path -LiteralPath (Join-Path $resolved 'artifact-lifecycle.json')) -or
+        (-not $PreparedOutput -and (Test-Path -LiteralPath $resolved) -and (Get-ChildItem -LiteralPath $resolved -Force | Select-Object -First 1))) {
         throw "Refusing nonempty output: $resolved"
     }
     [void][IO.Directory]::CreateDirectory($resolved)
@@ -330,6 +366,89 @@ function Register-TestCompilerOutput {
             throw "Compiler intermediate is not a new owned path: $absolute"
         }
         Register-TestDisposable -Directory $directoryPath -Path $absolute -Kind 'compiler-intermediate'
+    }
+}
+
+function Get-TestTemporalRuntimeInputs {
+    param([string]$Root, [string]$BuildProject)
+    . (Join-Path $Root 'tools/project-paths.ps1')
+    $buildRoot = Split-Path -Parent ([IO.Path]::GetFullPath($BuildProject))
+    if (-not (Test-Path -LiteralPath (Join-Path $buildRoot '.nr-nexus-test-build') -PathType Leaf)) {
+        Get-ChildItem -LiteralPath (Join-Path $buildRoot 'Release/nexus-temporal') -File -ErrorAction Stop | ForEach-Object {
+            [pscustomobject]@{ source=$_.FullName; relative=('nexus-temporal/' + $_.Name); sha256=$null }
+        }
+        return
+    }
+    $companion = Resolve-NexusProjectPath -Root $Root -Path (Join-Path $buildRoot 'nexus-temporal/Release/nexus-temporal.dll')
+    if (-not (Test-Path -LiteralPath $companion -PathType Leaf)) { throw 'Test build temporal companion is missing.' }
+    [pscustomobject]@{ source=$companion; relative='nexus-temporal/nexus-temporal.dll'; sha256=$null }
+    $lock = Get-Content -LiteralPath (Join-Path $Root 'host/temporal-lock.json') -Raw | ConvertFrom-Json
+    $depot = Join-Path $Root '.local/temporal'
+    foreach ($entry in $lock.redistributables) {
+        if ($entry.package -notmatch '^nexus-temporal/[a-zA-Z0-9_.-]+$' -or $entry.sha256 -notmatch '^[A-Fa-f0-9]{64}$') {
+            throw 'Invalid locked temporal fixture entry.'
+        }
+        $source = Resolve-NexusProjectPath -Root $depot -Path $entry.source
+        [pscustomobject]@{ source=$source; relative=$entry.package; sha256=$entry.sha256 }
+    }
+}
+
+# These environment variables designate the shared test runtime depots, not a game directory.
+function Get-TestSharedNgxDepot {
+    param([switch]$SuperResolution)
+    if (-not $SuperResolution) { return $env:NR_NEXUS_NGX_RUNTIME_DIR }
+    if ($env:NR_NEXUS_NGX_SR_RUNTIME_DIR) { return $env:NR_NEXUS_NGX_SR_RUNTIME_DIR }
+    if ($env:NR_NEXUS_NGX_RUNTIME_DIR) {
+        $nr = [IO.Path]::GetFullPath($env:NR_NEXUS_NGX_RUNTIME_DIR).TrimEnd('\','/')
+        if ([IO.Path]::GetFileName($nr) -ieq 'DLSS-NR') {
+            return Join-Path ([IO.Path]::GetDirectoryName($nr)) 'DLSS'
+        }
+    }
+}
+
+# Stage fixture assets that a loader must discover beside the test executable.
+# Only project-owned inputs are supported, never a player's installed file.
+function Add-TestReadOnlyInputLink {
+    param([Parameter(Mandatory)][string]$Directory,
+          [Parameter(Mandatory)][string]$Source,
+          [Parameter(Mandatory)][string]$Destination,
+          [string]$SharedFixtureRoot)
+    $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+    . (Join-Path $root 'tools/project-paths.ps1')
+    $owned = [IO.Path]::GetFullPath($Directory)
+    $sourcePath = [IO.Path]::GetFullPath($Source, $root)
+    $link = Resolve-NexusProjectPath -Root $root -Path $Destination
+    if ([IO.Path]::GetRelativePath($root, $sourcePath) -match '^(\.local|build|tmp|artifacts)[\\/]') {
+        $sourcePath = Resolve-NexusProjectPath -Root $root -Path $sourcePath
+    } elseif ($SharedFixtureRoot -and [IO.Path]::IsPathFullyQualified($SharedFixtureRoot) -and
+              [IO.Path]::GetPathRoot($SharedFixtureRoot) -ieq [IO.Path]::GetPathRoot($link)) {
+        $sourcePath = Resolve-NexusProjectPath -Root $SharedFixtureRoot -Path $sourcePath
+    } else {
+        throw "Provide a project-owned fixture input or a configured read-only Runtime depot, not an installed asset: $sourcePath"
+    }
+    if (-not $link.StartsWith($owned + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or
+        -not (Test-Path -LiteralPath $sourcePath -PathType Leaf) -or (Test-Path -LiteralPath $link)) {
+        throw "Fixture input missing, destination occupied or destination out of scope: $sourcePath -> $link"
+    }
+    # Register first so partial staging and interrupted runs can be recovered.
+    Register-TestDisposable -Directory $owned -Path $link -Kind 'read-only-input-link'
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($link))
+    New-Item -ItemType HardLink -Path $link -Target $sourcePath -ErrorAction Stop | Out-Null
+}
+
+function Remove-TestReadOnlyInputLink {
+    param([string]$Directory, [string]$Path)
+    $owned = [IO.Path]::GetFullPath($Directory)
+    $state = $global:NexusTestOutputs[$owned]
+    if ($state -and (Test-TestOutputOwnerActive 0 $state $owned)) { return }
+    Assert-TestArtifactPath $Path
+    $relative = [IO.Path]::GetRelativePath($owned, $Path)
+    if (@($state.disposables | Where-Object { $_.kind -eq 'read-only-input-link' -and $_.path -ieq $relative }).Count -and
+        (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        if ((Get-Item -LiteralPath $Path).LinkType -ne 'HardLink') {
+            throw "Staged fixture input is not a hard link; leaving it untouched: $Path"
+        }
+        Remove-Item -LiteralPath $Path -ErrorAction Stop
     }
 }
 
@@ -384,6 +503,7 @@ function Complete-TestOutput {
         -not $global:NexusTestOutputs.ContainsKey($directoryPath)) { return }
     $state = $global:NexusTestOutputs[$directoryPath]
     if ($state.status -ne 'Running') { return }
+    if (Test-TestOutputOwnerActive 0 $state $directoryPath) { return }
     Assert-TestArtifactPath $directoryPath
     $marker = Get-Content -LiteralPath (Join-Path $directoryPath 'artifact-lifecycle.json') -Raw | ConvertFrom-Json
     if ($marker.runId -ne $state.runId -or $marker.ownerPid -ne $PID -or $marker.mode -ne $state.mode) {
@@ -433,6 +553,10 @@ function Invoke-TestProcess {
             $Directory -eq $_ -or $Directory.StartsWith($_ + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)
         } | Sort-Object Length -Descending | Select-Object -First 1
         if ($owner) { $start.Environment = @{ NR_NEXUS_TEST_RETENTION=$global:NexusTestOutputs[$owner].mode } }
+    }
+    if ($owner -and [IO.Path]::GetFullPath($Executable).StartsWith(
+            $owner + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+        Register-TestFixtureExecutable -Directory $owner -Executable $Executable
     }
     $process = Start-Process @start
     $null = $process.Handle
