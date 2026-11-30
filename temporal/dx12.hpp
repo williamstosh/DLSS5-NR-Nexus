@@ -74,6 +74,7 @@ struct Context {
   ComPtr<ID3D12RootSignature> root;
   ComPtr<ID3D12PipelineState> pipeline;
   ComPtr<ID3D12DescriptorHeap> descriptors;
+  std::array<uint32_t, RING_SIZE * PASSES_PER_SOURCE> written_null_descriptors{};
   std::array<Surface, 2> source_color;
   std::array<Surface, 2> analysis_color;
   Surface scene_change;
@@ -871,7 +872,19 @@ struct Context {
     const auto bind = [&](uint32_t mode, uint32_t page) {
       const auto cpu_start = descriptors->GetCPUDescriptorHandleForHeapStart();
       const auto gpu_start = descriptors->GetGPUDescriptorHandleForHeapStart();
-      const auto base = (input.slot * PASSES_PER_SOURCE + page) * DESCRIPTORS_PER_PASS;
+      const auto descriptor_page = input.slot * PASSES_PER_SOURCE + page;
+      const auto base = descriptor_page * DESCRIPTORS_PER_PASS;
+      auto& null_descriptors = written_null_descriptors[descriptor_page];
+      const auto reuse_null = [&](uint32_t index, bool is_null) {
+        const uint32_t bit = 1u << index;
+        if (!is_null) {
+          null_descriptors &= ~bit;
+          return false;
+        }
+        if ((null_descriptors & bit) != 0) return true;
+        null_descriptors |= bit;
+        return false;
+      };
       const auto cpu = [&](uint32_t index) { return D3D12_CPU_DESCRIPTOR_HANDLE{cpu_start.ptr + (base + index) * descriptor_size}; };
       const auto gpu = [&](uint32_t index) { return D3D12_GPU_DESCRIPTOR_HANDLE{gpu_start.ptr + (base + index) * descriptor_size}; };
       std::array<ID3D12Resource*, 20> sources{};
@@ -898,6 +911,9 @@ struct Context {
         sources[15] = output.motion.texture.Get();
       }
       for (uint32_t index = 0; index < sources.size(); ++index) {
+        // Only fixed-shape null views can survive a page reuse. The color
+        // formats and anchor buffer shape may differ on the same page.
+        if (index >= 2 && index != 4 && reuse_null(index, sources[index] == nullptr)) continue;
         DXGI_FORMAT source_format = DXGI_FORMAT_R16_FLOAT;
         if (index < 2) {
           source_format = (mode == 1 ? DXGI_FORMAT_R16G16B16A16_FLOAT : format);
@@ -931,6 +947,7 @@ struct Context {
       const std::array<DXGI_FORMAT, 6> formats{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT,
                                                DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_UNKNOWN};
       for (uint32_t index = 0; index < destinations.size(); ++index) {
+        if (index != 3 && reuse_null(24 + index, destinations[index] == nullptr)) continue;
         D3D12_UNORDERED_ACCESS_VIEW_DESC view{.Format = formats[index], .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
         if (index == 3 || index == 5) {
           view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
