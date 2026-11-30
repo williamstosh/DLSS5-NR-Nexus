@@ -3,7 +3,7 @@
 <p align="center">
   <a href="https://github.com/williamstosh/DLSS5-NR-Nexus"><img src="https://img.shields.io/github/stars/williamstosh/DLSS5-NR-Nexus?style=for-the-badge&amp;logo=github&amp;label=Stars&amp;color=007ec6" alt="Star NR Nexus on GitHub"></a>
   <a href="https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest"><img src="https://img.shields.io/github/v/release/williamstosh/DLSS5-NR-Nexus?style=for-the-badge&amp;logo=github&amp;label=Release&amp;color=007ec6" alt="Download the latest NR Nexus release"></a>
-  <a href="https://discord.gg/renodx"><img src="https://img.shields.io/badge/Join%20us-on%20Discord-5865F2?style=for-the-badge&amp;logo=discord&amp;logoColor=white" alt="Join the RenoDX community on Discord"></a>
+  <a href="https://discord.com/channels/1408098019194310818/1543796222475767918/threads/1571133175827271833"><img src="https://img.shields.io/badge/Join%20us-on%20Discord-5865F2?style=for-the-badge&amp;logo=discord&amp;logoColor=white" alt="Open the NR Nexus discussion on Discord"></a>
 </p>
 
 [English](#english) · [简体中文](#简体中文)
