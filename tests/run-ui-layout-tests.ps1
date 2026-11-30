@@ -47,6 +47,8 @@ if ($MonitorSessionMode -eq 'Off') { $arguments += '/UNR_NEXUS_DEV_CONTROL' }
 $arguments += @($projectInputs.Includes | ForEach-Object { "/I$_" })
 $arguments += $sources
 $arguments += @("/Fo$menuDirectory/", "/Fe$menuExecutable", '/link', '/OPT:REF', '/OPT:ICF') + $projectInputs.Libraries
+# The full monitor fixture needs more than the Windows linker's default stack.
+if ($MonitorSessionMode) { $arguments += '/STACK:2097152' }
 Register-TestCompilerOutput $OutputDirectory -ObjectPath @($sources | ForEach-Object { Join-Path $menuDirectory ([IO.Path]::GetFileNameWithoutExtension($_) + '.obj') }) -ExecutablePath $menuExecutable
 $arguments | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'menu-arguments.json') -Encoding utf8
 @{ sourceCommit=(& git --no-optional-locks -C $SourceRoot rev-parse HEAD)

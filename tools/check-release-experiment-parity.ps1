@@ -267,6 +267,21 @@ function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [str
             elseif ($configSymbols.ContainsKey($reader.Groups[2].Value)) { $configSymbols[$reader.Groups[2].Value] }
         }
     })
+    # The configuration loader also references a Setting by symbol. Count
+    # only real readers, not the intent declaration or the central key list.
+    $iniKeys += @(foreach ($reader in [regex]::Matches($Config,
+            '\bconfiguration::Get\s*\(\s*nullptr\s*,\s*kConfigSection\s*,\s*(\w+)\.key\s*,')) {
+        $symbol = $reader.Groups[1].Value
+        if ($configSymbols.ContainsKey($symbol)) { $configSymbols[$symbol] }
+    })
+    $temporalLoader = [regex]::Match($Config,
+        '(?s)\bconst auto read_temporal_setting\s*=\s*\[\]<typename Value>\(const Setting& setting, Value\* output\)\s*\{(?<body>.*?)\r?\n  \};')
+    if ($temporalLoader.Success -and $temporalLoader.Groups['body'].Value -cmatch '\bReadPresentRestoreRaw\(setting\.key\)') {
+        $iniKeys += @(foreach ($reader in [regex]::Matches($Config, '\bread_temporal_setting\(\s*(\w+)\s*,\s*&')) {
+            $symbol = $reader.Groups[1].Value
+            if ($configSymbols.ContainsKey($symbol)) { $configSymbols[$symbol] }
+        })
+    }
     $iniKeys += @([regex]::Matches($Config, '\{\s*"([A-Za-z_]\w*)"\s*,\s*IniKind::\w+\s*\}') | ForEach-Object { $_.Groups[1].Value })
     return [ordered]@{ settings=@($settings | Sort-Object -CaseSensitive -Unique)
         presets=@($presetKeys | Sort-Object -CaseSensitive -Unique)

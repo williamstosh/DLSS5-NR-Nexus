@@ -446,6 +446,50 @@ int main() {
     runtime::edit_reuse_enabled = true;
     load_theme_case((section + "UiTheme=cyber_neon\n").c_str(), ui::ThemeId::CYBER_NEON);
     check(!runtime::edit_reuse_enabled.load(), "an older INI without x2 starts with reuse disabled");
+    // Off and On build the same production loader and request mapping. These
+    // assertions cover what is forwarded, not whether a vendor adopted it.
+    {
+      namespace temporal = renodx::addons::dlss5::temporal_backend;
+      const std::string controls =
+          "UiTheme=cyber_neon\nNRNativeDlaa=1\nNRMotionEstimator=0\n"
+          "NRAmdAnalysisDetail=1\nNRAmdAnalysisSize=3\nNRAmdAnalysisWidth=1280\nNRAmdAnalysisPercent=70\n"
+          "NRNvofPreset=2\nNRNvofOutputGrid=2\nNRNvofAnalysisWidth=1280\nNRNvofTemporalHints=0\n"
+          "NRNvofAnalysisSize=4\nNRNvofSourcePercent=60\n"
+          "NRIndependentFfxSafetyMarginMs=0.25\nNRIndependentFfxVariance=0.5\nNRIndependentFfxHybridSleep=1\n"
+          "NRIndependentFfxHybridSpin=7\nNRIndependentFfxFenceEvent=1\n"
+          "NRIndependentFGBackend=1\nNRIndependentXeFGFrames=3\nNRIndependentXeLLOutputFps=125\n";
+      load_theme_case((section + controls).c_str(), ui::ThemeId::CYBER_NEON);
+      check(runtime::kSetNativeDlaa.Get() == 1, "production loader enables estimated-motion DLAA");
+      check(runtime::RequestedFfxPacing() == temporal::ffx_pacing::Settings{
+          .safety_margin_ms = 0.25f, .variance_factor = 0.5f, .hybrid_sleep = true,
+          .hybrid_spin_units = 7, .fence_event_wait = true},
+          "all five production FSR pacing fields reach its exact requested settings");
+      const auto amd = runtime::RequestedAmdAnalysisSettings();
+      check(amd.quality == temporal::AmdAnalysisQuality::FINE && amd.size == temporal::AmdAnalysisSize::FIXED_WIDTH
+                && amd.width_limit == 1280 && amd.scale_percent == 70 && runtime::RequestedTemporalNvof().shader.data == nullptr,
+            "AMD selected parameters are applied and dormant NVOF is not requested");
+      const auto intel = runtime::RequestedStandaloneXeFGSettings();
+      check(runtime::kSetIndependentDxgiBackend.Get() == 1 && intel.interpolations == 3 && intel.xell_minimum_interval_us == 8000,
+            "Intel request selects the DXGI engine and maps saved frame count and XeLL FPS");
+      auto alternate = controls;
+      alternate.replace(alternate.find("NRMotionEstimator=0"), sizeof("NRMotionEstimator=0") - 1, "NRMotionEstimator=1");
+      alternate.replace(alternate.find("NRNativeDlaa=1"), sizeof("NRNativeDlaa=1") - 1, "NRNativeDlaa=0");
+      load_theme_case((section + alternate).c_str(), ui::ThemeId::CYBER_NEON);
+      const auto nv = runtime::RequestedTemporalNvof();
+      const auto fallback = runtime::RequestedAmdAnalysisSettings();
+      check(runtime::kSetNativeDlaa.Get() == 0, "turning off DLAA clears its requested state");
+      check(nv.shader.data != nullptr && static_cast<unsigned>(nv.quality) == 2
+                && nv.size == temporal::NvofAnalysisSize::FIXED_WIDTH && nv.source_percent == 60
+                && nv.tuning.analysis_width_limit == 1280 && nv.tuning.output_grid == 2 && !nv.tuning.temporal_hints,
+            "all selected NVOF parameters reach the provider request");
+      check(fallback.quality == temporal::AmdAnalysisQuality::STANDARD
+                && fallback.size == temporal::AmdAnalysisSize::PRESET && fallback.width_limit == 0,
+            "NVOF does not inherit dormant AMD quality or size settings");
+      std::puts("PASS production DLAA and FSR pacing request mapping");
+      std::puts("PASS production AMD and NVOF request mapping");
+      std::puts("PASS production Intel FG and XeLL request mapping");
+    }
+
     const auto load_monitor_session = [&](const std::string& values) {
       runtime::monitor_visibility_initialized = false;
       load_theme_case((section + "UiTheme=cyber_neon\n" + values).c_str(), ui::ThemeId::CYBER_NEON);

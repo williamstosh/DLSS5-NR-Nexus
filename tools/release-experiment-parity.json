@@ -1,6 +1,149 @@
 {
   "rows": [
     {
+      "id": "temporal-motion-settings",
+      "state": "ready",
+      "intent": [
+        "NRMotionEstimator",
+        "NRAmdAnalysisDetail",
+        "NRAmdAnalysisSize",
+        "NRAmdAnalysisWidth",
+        "NRAmdAnalysisPercent",
+        "NRNvofPreset",
+        "NRNvofOutputGrid",
+        "NRNvofAnalysisWidth",
+        "NRNvofTemporalHints",
+        "NRNvofAnalysisSize",
+        "NRNvofSourcePercent"
+      ],
+      "commands": [],
+      "producer": "The ordinary configuration and preset loader validates saved estimator and analysis requests.",
+      "consumer": "The production AMD and NVOF adapters take the selected estimator and its actual size and quality request.",
+      "success": "A valid selected setting reaches its corresponding provider request in both builds.",
+      "refusal": "Dormant provider-specific options do not affect the other provider.",
+      "fallback": "When NVOF is selected, its AMD fallback retains standard defaults.",
+      "sources": [
+        [
+          "dlssnr.hpp",
+          "inline temporal_backend::AmdAnalysisSettings RequestedAmdAnalysisSettings()"
+        ],
+        [
+          "dlssnr.hpp",
+          "inline temporal_backend::NvofOptionDx12 RequestedTemporalNvof()"
+        ],
+        [
+          "temporal_window.hpp",
+          ".nvof = RequestedTemporalNvof(), .amd_settings = RequestedAmdAnalysisSettings()"
+        ]
+      ],
+      "cases": [
+        {
+          "suite": "ui",
+          "name": "monitor-session",
+          "log": "monitor-session",
+          "existingTrace": true,
+          "receipt": "^PASS production AMD and NVOF request mapping$",
+          "scenarios": [
+            "motion-provider-requests"
+          ],
+          "expect": {
+            "motion-provider-requests": "^(?<trace>PASS production AMD and NVOF request mapping)$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "temporal-dlaa-ffx-settings",
+      "state": "ready",
+      "intent": [
+        "NRNativeDlaa",
+        "NRIndependentFfxFenceEvent",
+        "NRIndependentFfxHybridSleep",
+        "NRIndependentFfxHybridSpin",
+        "NRIndependentFfxSafetyMarginMs",
+        "NRIndependentFfxVariance"
+      ],
+      "commands": [],
+      "producer": "The production INI and preset keys select estimated-motion DLAA and save the FSR pacing request.",
+      "consumer": "The transient output color owner reads DLAA intent. The selected FSR frontend receives the requested pacing fields independently of the settings UI.",
+      "success": "The paired software test observes the DLAA setting and all five FSR request values.",
+      "refusal": "Turning DLAA off removes its request. An unavailable setter or non-FSR owner is not proof of pacing acceptance.",
+      "fallback": "The existing owner and stock behavior remain, with no claim of vendor application based on a request.",
+      "sources": [
+        [
+          "dlssnr.hpp",
+          "inline temporal_backend::ffx_pacing::Settings RequestedFfxPacing()"
+        ],
+        [
+          "temporal_window.hpp",
+          "const bool dlaa_requested = native_dlaa_enabled.load"
+        ],
+        [
+          "temporal_window.hpp",
+          "module->apply_ffx_pacing_dxgi(chain, generation, &settings, &receipt);"
+        ]
+      ],
+      "cases": [
+        {
+          "suite": "ui",
+          "name": "monitor-session",
+          "log": "monitor-session",
+          "existingTrace": true,
+          "receipt": "^PASS production DLAA and FSR pacing request mapping$",
+          "scenarios": [
+            "dlaa-and-pacing-requests"
+          ],
+          "expect": {
+            "dlaa-and-pacing-requests": "^(?<trace>PASS production DLAA and FSR pacing request mapping)$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "temporal-intel-window-settings",
+      "state": "ready",
+      "intent": [
+        "NRIndependentFGBackend",
+        "NRIndependentXeFGFrames",
+        "NRIndependentXeLLOutputFps"
+      ],
+      "commands": [],
+      "producer": "The ordinary loader reads the saved DXGI engine, Intel interpolation count and output FPS preference.",
+      "consumer": "The existing Intel frontend uses the requested count and converts output FPS to its minimum interval in microseconds.",
+      "success": "The paired software test observes the chosen engine, count and exact converted interval.",
+      "refusal": "A saved request does not certify a running Intel owner, SDK acceptance or an actual rate.",
+      "fallback": "The existing window uses the appropriate runtime result and does not substitute a requested setting for observed output.",
+      "sources": [
+        [
+          "temporal_window.hpp",
+          "inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettings()"
+        ],
+        [
+          "temporal_window.hpp",
+          "const auto& functions = (use_xefg ? kStandaloneXeFGWindowFunctions : module->window)"
+        ],
+        [
+          "temporal/standalone_xefg_dx12.hpp",
+          "runtime.xefgSwapChainSetNumInterpolatedFrames"
+        ]
+      ],
+      "cases": [
+        {
+          "suite": "ui",
+          "name": "monitor-session",
+          "log": "monitor-session",
+          "existingTrace": true,
+          "receipt": "^PASS production Intel FG and XeLL request mapping$",
+          "scenarios": [
+            "intel-engine-and-xell-requests"
+          ],
+          "expect": {
+            "intel-engine-and-xell-requests": "^(?<trace>PASS production Intel FG and XeLL request mapping)$"
+          }
+        }
+      ]
+    },
+    {
       "id": "temporal-guides",
       "state": "ready",
       "intent": ["NRIndependentFG"],
