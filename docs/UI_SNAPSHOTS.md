@@ -27,7 +27,9 @@
 
 登记入口是 `tests/ui_snapshot_cases.hpp` 的 `Scenario` 列表及同文件动作分支。新增交互时复用 frame／find／click、真实鼠标和键盘事件，补充动作断言及语义区域；不要复制玩家 UI。`captures.json` 的 expected 集合必须与实际结果一致。
 
-Quick 使用 Cyber Neon／简体中文，包含四页真实“展开全部／折叠全部”、模型选择、方案库任务、确认窗、辅助输入入口及代表性 Pass／诊断状态。Full 另作已注册主题、中英与长文本、多宽度／字号的正交覆盖；文档模式覆盖现有七个主题，原有完整菜单回归矩阵仍独立运行。
+Quick 使用 Cyber Neon／简体中文，包含实际页面的“展开全部／折叠全部”、模型选择、方案库任务、确认窗、辅助输入入口及代表性 Pass／诊断状态。Full 另作已注册主题、中英与长文本、多宽度／字号的正交覆盖；文档模式覆盖现有七个主题，原有完整菜单回归矩阵仍独立运行。
+
+补帧页的 Quick 场景为 `frame-generation-en` 和 `frame-generation-zh`；被动 F11 场景为 `frame-generation-f11-en` 和 `frame-generation-f11-zh`。夹具通过生产控件修改保存选择、往返页面及改回，并用独立 HUD 回调验证无实显回执时不估填输出。运行状态是隔离的合成输入，不是游戏实显。
 
 在线更新的 Quick 场景为 `updates-checking`、`updates-available`、`updates-error`、`updates-downloading` 和 `updates-complete`。英文另有 `updates-available-en`（窄宽度）与 `updates-complete-en`。场景将合成快照交给生产更新面板。文档模式复用完成状态，按面板实际边界裁剪 `updates.webp` 与 `updates-zh.webp`。
 

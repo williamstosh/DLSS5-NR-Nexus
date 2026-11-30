@@ -1,0 +1,218 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string_view>
+
+#include "../brand.h"
+
+namespace renodx::addons::dlss5::ui::independent_fg_panel {
+
+// Existing page IDs are also used by snapshots and the profile reset commands.
+enum class Page : uint8_t { QUALITY = 0, MULTIPASS = 1, DIAGNOSTICS = 2, ADVANCED = 3, FRAME_GENERATION = 4 };
+inline constexpr std::array kPageOrder{Page::QUALITY, Page::FRAME_GENERATION, Page::MULTIPASS, Page::DIAGNOSTICS, Page::ADVANCED};
+inline constexpr const char* kPageNames[]{"Quality", "Frame generation", "Multi-Pass", "Diagnostics", "Advanced"};
+
+constexpr int PagePosition(Page page) {
+  for (size_t index = 0; index < kPageOrder.size(); ++index) {
+    if (kPageOrder[index] == page) return static_cast<int>(index);
+  }
+  return 0;
+}
+
+constexpr Page PageAt(int index) {
+  return (index >= 0 && index < static_cast<int>(kPageOrder.size()) ? kPageOrder[index] : Page::QUALITY);
+}
+
+constexpr std::optional<int> ResetTarget(Page page) {
+  switch (page) {
+    case Page::QUALITY: return 0;
+    case Page::MULTIPASS: return 1;
+    case Page::ADVANCED: return 2;
+    case Page::FRAME_GENERATION: return 4;
+    case Page::DIAGNOSTICS: return {};
+  }
+  return {};
+}
+
+constexpr bool OwnsSetting(std::string_view key) {
+  return key == "NRIndependentFG" || key == "NRIndependentFGBackend" || key == "NRPresentFrames"
+      || key == "NRPresentFgSource" || key == "NRPresentBlockHudless"
+      || key == "NRIndependentXeFGFrames" || key == "NRIndependentXeLLOutputFps"
+      || key == "NRIndependentFfxSafetyMarginMs" || key == "NRIndependentFfxVariance" || key == "NRIndependentFfxHybridSleep"
+      || key == "NRIndependentFfxHybridSpin" || key == "NRIndependentFfxFenceEvent";
+}
+
+enum class Engine : uint8_t { AMD_FSR, INTEL_XEFG };
+// The pinned XeSS 3 runtime has up to three generated frames. A saved
+// preference can exceed a particular device; the live SDK cap stays separate.
+inline constexpr uint32_t kMaxSavedXeFGInterpolations = 3;
+enum class Owner : uint8_t { UNKNOWN, NONE, NEXUS_UNKNOWN, NEXUS_FSR, NEXUS_XEFG, OPTI_XEFG, GAME };
+enum class Availability : uint8_t { UNKNOWN, NOT_ATTACHED, ATTACHED, MISSING_COMPONENTS, UNSUPPORTED, FAILED };
+enum class Progress : uint8_t { UNKNOWN, OFF, STOPPING, RESTART, PREPARING, FIRST_READ, SCHEDULED, SUBMITTED, DISPLAYED, UNAVAILABLE, EXTERNAL_INPUT };
+enum class RateBasis : uint8_t { NONE, APPLICATION, SUBMITTED, SDK_ESTIMATE, DISPLAYED };
+
+struct SettingState {
+  uint32_t requested = 0;
+  std::optional<uint32_t> confirmed;
+  std::optional<uint32_t> adopted;
+  bool creation_locked = false;
+  bool save_failed = false;
+  bool awaiting_disk = false;
+
+  void Confirm(bool read_succeeded, uint32_t actual) {
+    const bool matches = read_succeeded && actual == requested;
+    if (matches) {
+      confirmed = actual;
+      awaiting_disk = false;
+    }
+    save_failed = !matches;
+  }
+
+  bool NeedsRestart() const {
+    return creation_locked && adopted && requested != *adopted;
+  }
+
+  bool SaveConfirmed() const {
+    return confirmed && requested == *confirmed && !save_failed;
+  }
+};
+
+struct Settings {
+  SettingState enabled;
+  SettingState engine;
+  SettingState xefg_single_color;
+  SettingState hook_policy;
+};
+
+struct Runtime {
+  bool current_output = false;
+  Owner owner = Owner::UNKNOWN;
+  Availability availability = Availability::UNKNOWN;
+  std::optional<Engine> installed_engine;
+  std::optional<bool> enabled;
+  bool external_input_registered = false;
+  bool external_input_submitted = false;
+  bool attach_requires_restart = false;
+  bool draining = false;
+  bool first_color_read_submitted = false;
+  bool generation_scheduled = false;
+  bool generated_submitted = false;
+  bool generated_displayed = false;
+};
+
+struct Rate {
+  RateBasis basis = RateBasis::NONE;
+  double fps = 0.;
+
+  bool Available() const { return basis != RateBasis::NONE && std::isfinite(fps) && fps > 0.; }
+};
+
+struct Projection {
+  Progress progress = Progress::UNKNOWN;
+  bool enable_restart = false;
+  bool engine_restart = false;
+  bool single_color_restart = false;
+  bool hook_restart = false;
+
+  bool NeedsRestart() const { return enable_restart || engine_restart || single_color_restart || hook_restart; }
+};
+
+inline Projection Project(const Settings& settings, const Runtime& runtime) {
+  Projection result;
+  if (!runtime.current_output) return result;
+
+  const bool nexus = runtime.owner == Owner::NEXUS_UNKNOWN || runtime.owner == Owner::NEXUS_FSR || runtime.owner == Owner::NEXUS_XEFG;
+  const bool external = runtime.owner == Owner::OPTI_XEFG || runtime.owner == Owner::GAME;
+  const bool unavailable = runtime.availability == Availability::MISSING_COMPONENTS
+      || runtime.availability == Availability::UNSUPPORTED || runtime.availability == Availability::FAILED;
+  result.enable_restart = !unavailable && !external && !(nexus && runtime.availability == Availability::ATTACHED)
+      && settings.enabled.NeedsRestart();
+  result.engine_restart = nexus && settings.engine.creation_locked && runtime.installed_engine
+      && settings.engine.requested != static_cast<uint32_t>(*runtime.installed_engine);
+  result.single_color_restart = settings.xefg_single_color.NeedsRestart();
+  result.hook_restart = settings.hook_policy.NeedsRestart();
+
+  if (settings.enabled.requested == 0) {
+    result.progress = (runtime.draining || runtime.enabled.value_or(false) ? Progress::STOPPING : Progress::OFF);
+  } else if (unavailable) {
+    result.progress = Progress::UNAVAILABLE;
+  } else if (external && runtime.external_input_submitted) {
+    result.progress = Progress::EXTERNAL_INPUT;
+  } else if (runtime.generated_displayed) {
+    result.progress = Progress::DISPLAYED;
+  } else if (runtime.generated_submitted) {
+    result.progress = Progress::SUBMITTED;
+  } else if (runtime.generation_scheduled) {
+    result.progress = Progress::SCHEDULED;
+  } else if (runtime.first_color_read_submitted) {
+    result.progress = Progress::FIRST_READ;
+  } else if (result.enable_restart) {
+    result.progress = Progress::RESTART;
+  } else if ((nexus && runtime.availability == Availability::ATTACHED)
+      || (external && runtime.external_input_registered)) {
+    result.progress = Progress::PREPARING;
+  }
+  return result;
+}
+
+constexpr const char* EngineLabel(Engine engine) {
+  return (engine == Engine::INTEL_XEFG ? "Intel XeSS-FG" : "AMD FSR");
+}
+
+constexpr const char* OwnerLabel(Owner owner) {
+  switch (owner) {
+    case Owner::NEXUS_UNKNOWN: return NR_NEXUS_NAME " independent FG";
+    case Owner::NEXUS_FSR: return NR_NEXUS_NAME " · AMD FSR";
+    case Owner::NEXUS_XEFG: return NR_NEXUS_NAME " · Intel XeSS-FG";
+    case Owner::OPTI_XEFG: return "OptiScaler · XeFG";
+    case Owner::GAME: return "Game frame generation";
+    case Owner::NONE: return "No frame generation owner";
+    default: return "Current owner unconfirmed";
+  }
+}
+
+constexpr const char* ProgressLabel(Progress progress) {
+  switch (progress) {
+    case Progress::OFF: return "Off";
+    case Progress::STOPPING: return "Stopping frame generation";
+    case Progress::RESTART: return "Restart the game to attach frame generation";
+    case Progress::PREPARING: return "This window is attached; preparing frame generation";
+    case Progress::FIRST_READ: return "Frame input read submitted; output unconfirmed";
+    case Progress::EXTERNAL_INPUT: return "External frame input submitted; consumption and display unconfirmed";
+    case Progress::SCHEDULED: return "Generated frame scheduled";
+    case Progress::SUBMITTED: return "Generated frame submitted; display unmeasured";
+    case Progress::DISPLAYED: return "Generated frames displayed";
+    case Progress::UNAVAILABLE: return "Frame generation unavailable";
+    default: return "FG activity unconfirmed";
+  }
+}
+
+constexpr const char* RateLabel(RateBasis basis) {
+  switch (basis) {
+    case RateBasis::APPLICATION: return "Game FPS (base frames)";
+    case RateBasis::SUBMITTED: return "Submitted FPS";
+    case RateBasis::SDK_ESTIMATE: return "Estimated output FPS";
+    case RateBasis::DISPLAYED: return "Displayed output FPS";
+    default: return "Output FPS unmeasured";
+  }
+}
+
+constexpr const char* RecoveryLabel(Availability availability) {
+  switch (availability) {
+    case Availability::MISSING_COMPONENTS: return "Install the complete " NR_NEXUS_NAME " package and restart the game.";
+    case Availability::UNSUPPORTED: return "This device or format does not support the selected FG engine.";
+    case Availability::FAILED: return "Frame generation could not attach to this window. See diagnostics.";
+    case Availability::NOT_ATTACHED: return "This window requires frame generation to be attached when it is created.";
+    default: return "";
+  }
+}
+
+}  // namespace renodx::addons::dlss5::ui::independent_fg_panel

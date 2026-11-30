@@ -32,6 +32,8 @@ struct PresentTexture {
   }
 };
 
+#include "native_dlaa_window_vulkan.hpp"
+
 struct PresentNativeRecording {
   reshade::api::device* api = nullptr;
   std::shared_ptr<GuideSubmitProof> proof;
@@ -69,6 +71,7 @@ struct PresentNvofReceipt {
 struct PresentWindow {
   vulkan_backend::Device device;
   vulkan_backend::Window identity;
+  temporal_dxgi::StartupOutcome fg_startup = temporal_dxgi::StartupOutcome::UNKNOWN;
   VkExtent2D extent{};
   VkFormat format = VK_FORMAT_UNDEFINED;
   VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
@@ -83,6 +86,11 @@ struct PresentWindow {
   temporal_backend::client::MotionUseReceipt nr_motion, fg_motion;
   temporal_backend::AmdAnalysisUse amd_analysis;
   temporal_backend::MotionSourceDx12 motion_source = temporal_backend::MotionSourceDx12::UNAVAILABLE;
+  std::optional<temporal_backend::ffx_pacing::Receipt> ffx_pacing;
+  output_framerate::PresenterCadence::Counter fg_submitted;
+  output_framerate::PresenterCadence::AcceptedMultiplicity fg_accepted;
+  uint64_t last_driver_interpolations = 0;
+  int64_t last_driver_interpolation_ns = 0;
   int64_t motion_observed_ns = 0;
   std::shared_ptr<temporal_backend::client::Module> module;
   vulkan_backend::SdkApi sdk;
@@ -90,6 +98,14 @@ struct PresentWindow {
   std::unique_ptr<vulkan_backend::InteropDevice> prepared_interop;
   std::unique_ptr<vulkan_backend::Estimator> estimator;
   std::unique_ptr<vulkan_backend::Generator> generator;
+  std::unique_ptr<NativeDlaaWindow> dlaa;
+  PresentDlaaReceipt dlaa_receipt;
+  int64_t dlaa_log_ns = 0;
+  bool dlaa_reported_write = false;
+  bool dlaa_revoked = false;  // Protected by calls.
+  temporal::vulkan::DlaaDeviceAvailability dlaa_device = temporal::vulkan::DlaaDeviceAvailability::NOT_REQUESTED;
+  VkQueueFlags dlaa_queue_flags = 0;
+  bool dlaa_color = false;
   std::unique_ptr<PresentTexture> color, motion, depth, neutral_motion, neutral_depth, confidence;
   vulkan_backend::Guides targets;
   // This key never crosses to NGX. The recorder only looks it up in the
@@ -163,6 +179,15 @@ inline std::shared_ptr<PresentWindow> PresentWindowFor(VkDevice device, VkSwapch
 }
 
 struct PresentOutputReceipt {
+  bool registered = false;
+  bool independent_attached = false;
+  bool companion_available = false;
+  temporal_dxgi::StartupOutcome fg_startup = temporal_dxgi::StartupOutcome::UNKNOWN;
+  bool generated_submitted = false;
+  PresentDlaaReceipt dlaa;
+  double submitted_fps = 0.;
+  double accepted_multiplier = 0.;
+  std::optional<temporal_backend::ffx_pacing::Receipt> ffx_pacing;
   std::optional<int64_t> last_nr_submission_ns;
   std::optional<vulkan_backend::SdkPresentCounts> driver;
   std::optional<PresentNvofReceipt> nvof;
@@ -178,7 +203,8 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
   for (const auto& [swapchain, window] : present_windows.windows) {
     if (window->device.device != device || !std::ranges::any_of(window->images,
             [image](const PresentSlot& slot) { return slot.image == image; })) continue;
-    PresentOutputReceipt receipt;
+    PresentOutputReceipt receipt{.registered = true, .independent_attached = window->proxy != nullptr,
+        .companion_available = window->module != nullptr, .fg_startup = window->fg_startup};
     if (const auto ns = window->nr_last_submitted_ns.load(std::memory_order_relaxed); ns != 0) {
       receipt.last_nr_submission_ns = ns;
     }
@@ -189,6 +215,18 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
       const auto configuration = configuration_generation.load();
       receipt.nr_motion_source = window->nr_motion.Read(now, configuration);
       receipt.fg_motion_source = window->fg_motion.Read(now, configuration);
+      receipt.dlaa = window->dlaa_receipt;
+      if (receipt.dlaa.status.reason == nullptr && receipt.dlaa.accepted_ns == 0
+          && window->dlaa_device == temporal::vulkan::DlaaDeviceAvailability::NOT_REQUESTED) {
+        receipt.dlaa.status = {.result = native_dlaa::ResultVk::UNSUPPORTED,
+                               .reason = "vulkan_dlaa_device_restart_required"};
+      }
+      receipt.ffx_pacing = window->ffx_pacing;
+      receipt.submitted_fps = window->fg_submitted.Read(now);
+      receipt.accepted_multiplier = window->fg_accepted.Read(now);
+      receipt.generated_submitted = window->last_driver_interpolation_ns > 0
+          && now >= window->last_driver_interpolation_ns
+          && now - window->last_driver_interpolation_ns <= output_framerate::PresenterCadence::STALE_NS;
       if (window->motion_observed_ns != 0 && now >= window->motion_observed_ns
           && now - window->motion_observed_ns < 1'000'000'000) {
         receipt.motion_source = window->motion_source;
@@ -222,6 +260,40 @@ inline void OnDestroyPresentQueue(reshade::api::command_queue* queue) {
   present_windows.queues.erase(reinterpret_cast<VkQueue>(queue->get_native()));
 }
 
+inline void RetireNativeDlaaWindows(VkDevice device) {
+  std::vector<std::shared_ptr<PresentWindow>> windows;
+  {
+    std::shared_lock lock(present_windows.mutex);
+    for (const auto& [_, window] : present_windows.windows) {
+      if (device == VK_NULL_HANDLE || window->device.device == device) {
+        windows.push_back(window);
+      }
+    }
+  }
+  for (const auto& window : windows) {
+    std::unique_lock calls(window->calls);
+    if (!window->accepting) continue;
+    if (window->dlaa != nullptr) {
+      if (window->dlaa->Retire(true)) {
+        window->dlaa.reset();
+      } else {
+        // This game session is about to be invalidated. Isolate an unretired
+        // recording instead of making its GPU or SDK ownership reusable.
+        window->dlaa.release();
+        window->dlaa_revoked = true;
+      }
+    }
+    {
+      std::unique_lock status(window->native_guides_mutex);
+      window->dlaa_receipt = {};
+      if (window->dlaa_revoked) {
+        window->dlaa_receipt.status = {.result = native_dlaa::ResultVk::FAILED,
+                                       .reason = "vulkan_dlaa_previous_session_unretired"};
+      }
+    }
+  }
+}
+
 inline void RetirePresentWindows(VkDevice device, VkSwapchainKHR swapchain = VK_NULL_HANDLE) {
   std::vector<std::shared_ptr<PresentWindow>> retired;
   {
@@ -246,6 +318,15 @@ inline void RetirePresentWindows(VkDevice device, VkSwapchainKHR swapchain = VK_
     std::unique_lock calls(window->calls);
     window->accepting = false;
     window->work.Wait();
+    if (window->dlaa != nullptr) {
+      if (window->dlaa->Retire(true)) {
+        window->dlaa.reset();
+      } else {
+        // A lost device or SDK release failure has no executable fallback.
+        // Do not call its dispatch or recycle unresolved command storage after driver destruction.
+        window->dlaa.release();
+      }
+    }
     {
       std::unique_lock image_lock(replacement_images.mutex);
       for (const auto& slot : window->images) {
@@ -476,24 +557,50 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
       adjusted.imageUsage |= surface.supportedUsageFlags & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     }
     window->usage = adjusted.imageUsage;
+    temporal_backend::client::CompanionStatus companion;
     {
       std::shared_lock lock(temporal_backend::client::modules.mutex);
       window->module = temporal_backend::client::modules.current;
+      companion = temporal_backend::client::modules.status;
     }
     if (const auto owner = NativeWsiDeviceFor(device->device); owner != nullptr) {
       constexpr VkImageUsageFlags transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
       window->nr_capable = window->module != nullptr && NgxLoaderView().nr_ready && device->game_queue != VK_NULL_HANDLE
           && owner->dispatch.missing_nr_extensions.empty() && (window->usage & transfer) == transfer
           && PresentViewFormat(window->format) != reshade::api::format::unknown;
+      window->dlaa_device = owner->dispatch.dlaa;
+      window->dlaa_queue_flags = owner->dispatch.game_queue_flags;
+      window->dlaa_color = info->imageArrayLayers == 1
+          && (info->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) == 0
+          && (window->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0
+          && (window->usage & transfer) == transfer
+          && PresentViewFormat(window->format) != reshade::api::format::unknown;
     }
-    if (window->module != nullptr && independent_fg_enabled.load(std::memory_order_relaxed) != 0
-        && device->present_queue != VK_NULL_HANDLE && device->acquire_queue != VK_NULL_HANDLE
-        && !NrYieldsToForeign()) {
+    using Startup = temporal_dxgi::StartupOutcome;
+    using Companion = temporal_backend::client::CompanionStatus;
+    if (window->module == nullptr && companion == Companion::MISSING_OR_INCOMPATIBLE) {
+      window->fg_startup = Startup::MISSING_COMPONENTS;
+    } else if (window->module == nullptr && companion == Companion::LOAD_FAILED) {
+      window->fg_startup = Startup::FAILED;
+    } else if (independent_fg_enabled.load(std::memory_order_relaxed) == 0) {
+      window->fg_startup = Startup::NOT_REQUESTED;
+    } else if (NrYieldsToForeign()) {
+      window->fg_startup = Startup::EXTERNAL_PENDING;
+    } else if (window->module != nullptr &&
+        (device->present_queue == VK_NULL_HANDLE || device->acquire_queue == VK_NULL_HANDLE)) {
+      window->fg_startup = Startup::UNSUPPORTED;
+    } else if (window->module != nullptr) {
       const auto query = reinterpret_cast<vulkan_backend::QuerySdkApi>(
           GetProcAddress(window->module->image, "NexusTemporalQueryVulkanSdk"));
-      if (query != nullptr && query(&window->sdk)) {
+      if (query == nullptr || !query(&window->sdk)) {
+        window->fg_startup = Startup::MISSING_COMPONENTS;
+      } else {
         *result = window->sdk.create(device, &adjusted, allocations, &window->proxy, swapchain);
-        if (*result != VK_SUCCESS && *result != VK_ERROR_FEATURE_NOT_PRESENT && *result != VK_ERROR_FORMAT_NOT_SUPPORTED) {
+        if (*result == VK_ERROR_FEATURE_NOT_PRESENT || *result == VK_ERROR_FORMAT_NOT_SUPPORTED) {
+          window->fg_startup = Startup::UNSUPPORTED;
+        } else if (*result != VK_SUCCESS) {
+          // The SDK may already have touched an old swapchain. Preserve the
+          // actual Vulkan failure; do not create a second inconsistent chain.
           return true;
         }
       }
@@ -529,7 +636,9 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
         && hook_point.load(std::memory_order_relaxed) == kHookPresent
         && present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional
         && !NrYieldsToForeign();
-    if (window->proxy != nullptr || estimate_nr) {
+    if (window->proxy != nullptr || estimate_nr || (window->dlaa_color && window->module != nullptr
+        && window->dlaa_device == temporal::vulkan::DlaaDeviceAvailability::READY
+        && native_dlaa_enabled.load(std::memory_order_relaxed) != 0)) {
       try {
         // The real lower WSI create already runs outside ReShade's D3D12
         // wrapping path. Extension resources and model work remain lazy.
@@ -576,12 +685,13 @@ struct PreparedPresent {
   vulkan_backend::EstimateReceipt guides;
   VkResult status = VK_SUCCESS;
   float frame_ms = 0.f;
-  bool nr_edited = false, waits_consumed = false;
+  bool nr_edited = false, waits_consumed = false, nvof_requested = false;
+  std::optional<PresentDlaaWrite> dlaa;
 };
 
 inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue native_queue,
     reshade::api::command_queue* host_queue, const VkPresentInfoKHR& request,
-    bool before_effects = false) {
+    bool before_effects = false, bool dlaa_color_access = false) {
   using namespace reshade::api;
   PreparedPresent prepared;
   auto& slot = window->images[request.pImageIndices[0]];
@@ -604,10 +714,36 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       && plan.group_count == 1 && plan.groups[0].stage == stage_plan::Stage::PRESENT;
   const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(window->device.device_proc(window->device.device, "vkQueueSubmit"));
   const auto api = host_queue != nullptr ? host_queue->get_device() : nullptr;
+  const bool dlaa_requested = active && native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
+  const bool dlaa = dlaa_requested && before_effects && dlaa_color_access && !window->dlaa_revoked;
+  if (dlaa_requested) {
+    using Dlaa = temporal::vulkan::DlaaDeviceAvailability;
+    using Result = native_dlaa::ResultVk;
+    auto reason = "vulkan_dlaa_no_color_input";
+    if (window->dlaa_revoked) {
+      reason = "vulkan_dlaa_previous_session_unretired";
+    } else if (window->dlaa_device == Dlaa::NOT_REQUESTED) {
+      reason = "vulkan_dlaa_device_restart_required";
+    } else if (window->dlaa_device == Dlaa::DISCOVERY_UNAVAILABLE) {
+      reason = "vulkan_dlaa_feature1_discovery_unavailable";
+    } else if (window->dlaa_device == Dlaa::UNAVAILABLE) {
+      reason = "vulkan_dlaa_device_unavailable";
+    } else if (window->module == nullptr) {
+      reason = "vulkan_dlaa_estimator_unavailable";
+    } else if (NrYieldsToForeign()) {
+      reason = "vulkan_dlaa_foreign_color_owner";
+    }
+    prepared.dlaa = PresentDlaaWrite{.status = {.result = Result::UNSUPPORTED, .reason = reason}};
+  } else if (native_queue == window->device.game_queue && window->dlaa != nullptr) {
+    window->dlaa->Reset();
+    if (window->dlaa->Retire(false)) {
+      window->dlaa.reset();
+    }
+  }
   const bool new_acquire = slot.acquire_id != 0 && slot.acquire_id != slot.presented_acquire;
   const bool transfer = (window->usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))
       == (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-  if ((nr || fg) && new_acquire && transfer && window->module != nullptr && api != nullptr
+  if ((nr || fg || dlaa) && new_acquire && transfer && window->module != nullptr && api != nullptr
       && native_queue == window->device.game_queue && slot.delivered != VK_NULL_HANDLE && submit != nullptr) {
     const auto output = output_framerate::OutputIdentity{.swapchain = reinterpret_cast<uintptr_t>(window->identity.native),
         .device = reinterpret_cast<uintptr_t>(window->device.device), .generation = window->identity.generation};
@@ -655,8 +791,18 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       }
       const bool native_pair = native.motion.buffer != VK_NULL_HANDLE && native.depth.buffer != VK_NULL_HANDLE
           && (!native.motion_jittered || native.jitter_known);
-      const bool import_guides = nr && (estimate_nr || (require_native && native_pair));
-      const bool estimate = import_guides || fg;
+      const bool nr_guides = nr && (estimate_nr || (require_native && native_pair));
+      const bool dlaa_estimate_allowed = dlaa && !resolved.associated;
+      std::shared_ptr<native_dlaa::RuntimeVk> dlaa_runtime;
+      native_dlaa::StatusVk dlaa_status{.result = native_dlaa::ResultVk::BUSY, .reason = "official_sr_preparing"};
+      if (dlaa_estimate_allowed) {
+        dlaa_runtime = AcquireNativeDlaa(window->device.device, native_queue, &dlaa_status);
+      } else if (dlaa) {
+        prepared.dlaa = PresentDlaaWrite{.status = {.result = native_dlaa::ResultVk::UNSUPPORTED,
+            .reason = "vulkan_dlaa_media_color_unavailable"}};
+      }
+      const bool estimate = nr_guides || fg || (dlaa_estimate_allowed
+          && (dlaa_runtime != nullptr || dlaa_status.result == native_dlaa::ResultVk::BUSY));
       const auto amd_settings = RequestedAmdAnalysisSettings();
       const auto analysis_source = temporal_backend::AnalysisSourceExtent(window->extent.width, window->extent.height,
           pair.current.region.x, pair.current.region.y, pair.current.region.width, pair.current.region.height);
@@ -701,9 +847,40 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
               .extent = {pair.current.region.width, pair.current.region.height}},
           .media_base_due_qpc = media.base_due_qpc, .media_middle_due_qpc = middle_due,
           .media_clock = media.clock, .media_identified = resolved.associated};
+      bool dlaa_ready = false, dlaa_warming = false;
+      if (dlaa_estimate_allowed) {
+        using native_dlaa::ResultVk;
+        if (dlaa_runtime != nullptr) {
+          const bool needs_replacement = window->dlaa != nullptr && window->dlaa->NeedsReplacement(dlaa_runtime, source.visible);
+          if (needs_replacement && window->dlaa->Retire(false)) {
+            window->dlaa.reset();
+          }
+          if (window->dlaa == nullptr) {
+            window->dlaa = std::make_unique<NativeDlaaWindow>(window->device, window->usage, window->dlaa_queue_flags);
+            dlaa_status = window->dlaa->Prepare(dlaa_runtime, api, source);
+          } else if (!needs_replacement) {
+            dlaa_status = window->dlaa->Prepare(dlaa_runtime, api, source);
+          } else {
+            dlaa_status = {.result = ResultVk::BUSY, .reason = "vulkan_dlaa_old_output_retiring"};
+          }
+        }
+        prepared.dlaa = PresentDlaaWrite{.status = dlaa_status};
+        if (dlaa_status.native == VK_ERROR_DEVICE_LOST) {
+          prepared.status = VK_ERROR_DEVICE_LOST;
+          return prepared;
+        }
+        dlaa_ready = dlaa_runtime != nullptr && dlaa_status.result == ResultVk::READY;
+        dlaa_warming = dlaa_status.result == ResultVk::BUSY;
+        if (dlaa_ready || dlaa_warming) {
+          // Earlier add-ons may have queued valid draws in this same stock
+          // immediate list. Their current color must precede our snapshot S.
+          host_queue->flush_immediate_command_list();
+        }
+      }
+      const bool import_guides = nr_guides || dlaa_ready;
       vulkan_backend::EstimateReceipt receipt;
       const auto nvof = RequestedTemporalNvof();
-      if (estimate && window->estimator != nullptr) {
+      if ((nr_guides || fg || dlaa_ready || dlaa_warming) && window->estimator != nullptr) {
         const auto confidence_target = [](void* owner, vulkan_backend::Guides* target) noexcept {
           auto* output = static_cast<PresentWindow*>(owner);
           try {
@@ -718,7 +895,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
           }
         };
         receipt = window->estimator->Record(source, window->targets, request, import_guides, &native,
-                                             nr && estimate_nr ? +confidence_target : nullptr, window, nvof);
+                                             ((nr && estimate_nr) || dlaa_ready) ? +confidence_target : nullptr, window, nvof);
       } else if (estimate && nvof && window->estimator_unavailable) {
         receipt.nvof = {.result = temporal_backend::Result::UNSUPPORTED, .reason = "nvof_estimator_unavailable"};
       }
@@ -737,11 +914,24 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
         if (waited != VK_SUCCESS) return {.status = waited};
         waits_consumed = true;
       }
+      if (dlaa_ready) {
+        if (window->estimator_unavailable.load(std::memory_order_relaxed)) {
+          prepared.dlaa = PresentDlaaWrite{.status = {.result = native_dlaa::ResultVk::UNSUPPORTED,
+              .reason = "vulkan_dlaa_estimator_unavailable"}};
+        } else {
+          prepared.dlaa = window->dlaa->Record(api, source, receipt, frame_ms);
+          if (prepared.dlaa->status.native == VK_ERROR_DEVICE_LOST) {
+            prepared.status = VK_ERROR_DEVICE_LOST;
+            return prepared;
+          }
+        }
+      }
       if (nr && (!require_native || (receipt.native_motion && receipt.native_depth))) {
         present_frames_seen.fetch_add(1, std::memory_order_relaxed);
         GuardHook([&] {
-          edited = RecordPresentNr(window, host_queue, source, receipt.guides, plan, import_guides && receipt.native_motion,
-                                  import_guides && receipt.native_depth, before_effects, receipt.motion_source);
+          edited = RecordPresentNr(window, host_queue, source, nr_guides ? receipt.guides : vulkan_backend::Guides{},
+                                    plan, nr_guides && receipt.native_motion, nr_guides && receipt.native_depth,
+                                    before_effects, receipt.motion_source);
         });
       }
       prepared.source = source;
@@ -749,25 +939,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       prepared.frame_ms = frame_ms;
       prepared.nr_edited = edited;
       prepared.waits_consumed = waits_consumed;
-      {
-        using temporal_backend::MotionSourceDx12;
-        std::unique_lock lock(window->native_guides_mutex);
-        const auto receipt_time = SteadyNowNs();
-        const bool has_motion = receipt.completion_value != 0 && receipt.dx12.motion_ready
-            && receipt.dx12.source_generation == source.source_epoch
-            && receipt.dx12.source_sequence == source.source_sequence;
-        window->motion_source = (has_motion ? receipt.motion_source : MotionSourceDx12::UNAVAILABLE);
-        window->amd_analysis = (window->motion_source == MotionSourceDx12::AMD_ESTIMATED
-            ? receipt.amd_analysis : temporal_backend::AmdAnalysisUse{});
-        window->motion_observed_ns = receipt_time;
-        if (nvof && (receipt.nvof.reason != nullptr || receipt.nvof.result != temporal_backend::Result::UNSUPPORTED)) {
-          window->nvof_receipt = PresentNvofReceipt{.outcome = receipt.nvof, .settings = receipt.nvof_settings,
-              .source_epoch = source.source_epoch, .source_sequence = source.source_sequence,
-              .observed_ns = receipt_time};
-        } else {
-          window->nvof_receipt.reset();
-        }
-      }
+      prepared.nvof_requested = static_cast<bool>(nvof);
     }
   }
   return prepared;
@@ -775,9 +947,10 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
 
 struct PreEffectsPresent {
   std::shared_ptr<PresentWindow> owner;
-  uint32_t index = 0;
+  uint32_t index = 0, present_index = 0;
   uint64_t acquire = 0;
   bool prepared = false;
+  bool dlaa = false;
   std::shared_lock<std::shared_mutex> calls;
   PreparedPresent frame;
 };
@@ -800,17 +973,22 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
   }
   const bool nr = enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent;
   const bool fg = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
-  if (!nr && !fg) return real(queue, original);
+  const bool request_dlaa = native_dlaa_enabled.load(std::memory_order_relaxed) != 0 && !NrYieldsToForeign();
+  if (!nr && !fg && !request_dlaa) return real(queue, original);
   HostPresentScope scoped{.queue = queue};
   VkSemaphore gate = VK_NULL_HANDLE;
   PresentWindow* gate_owner = nullptr;
   for (uint32_t i = 0; i < original->swapchainCount; ++i) {
     auto window = PresentWindowFor(device->dispatch.device, original->pSwapchains[i]);
     const auto index = original->pImageIndices[i];
-    if (window == nullptr || index >= window->images.size() || window->module == nullptr
-        || !((nr && window->nr_capable) || (fg && window->proxy != nullptr))) continue;
+    if (window == nullptr || index >= window->images.size() || window->module == nullptr) continue;
     std::shared_lock calls(window->calls);
     if (!window->accepting) continue;
+    const bool dlaa = request_dlaa && window->dlaa_color && !window->dlaa_revoked
+        && window->dlaa_device == temporal::vulkan::DlaaDeviceAvailability::READY
+        && (window->dlaa_queue_flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))
+            == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT);
+    if (!((nr && window->nr_capable) || (fg && window->proxy != nullptr) || dlaa)) continue;
     auto& image = window->images[index];
     if (image.acquire_id == 0 || image.acquire_id == image.presented_acquire || image.delivered == VK_NULL_HANDLE) continue;
     if (gate == VK_NULL_HANDLE) {
@@ -823,8 +1001,8 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
       gate = image.host_gate;
       gate_owner = window.get();
     }
-    scoped.targets.push_back({.owner = std::move(window), .index = index, .acquire = image.acquire_id,
-                              .calls = std::move(calls)});
+    scoped.targets.push_back({.owner = std::move(window), .index = index, .present_index = i, .acquire = image.acquire_id,
+                              .dlaa = dlaa, .calls = std::move(calls)});
   }
   if (scoped.targets.empty()) return real(queue, original);
   // ReShade copies present info before its add-on callbacks. Give it a
@@ -846,11 +1024,64 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
   const auto restore_scope = [&](int*) { host_present_scope = previous; };
   int active = 0;
   const std::unique_ptr<int, decltype(restore_scope)> reset(&active, restore_scope);
-  return real(queue, &effective);
+  const auto result = real(queue, &effective);
+  for (const auto& item : scoped.targets) {
+    if (!item.frame.dlaa.has_value()) continue;
+    auto& owner = *item.owner;
+    const auto& write = *item.frame.dlaa;
+    PresentDlaaReceipt receipt{.status = write.status,
+        .source_epoch = item.frame.source.source_epoch, .source_sequence = item.frame.source.source_sequence,
+        .experimental_jitter = write.experimental_jitter};
+    if (write.submitted_rgb) {
+      const bool accepted_batch = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
+      const auto output_status = (accepted_batch && original->pResults != nullptr ? original->pResults[item.present_index] : result);
+      if (output_status == VK_SUCCESS || output_status == VK_SUBOPTIMAL_KHR) {
+        receipt.accepted_ns = SteadyNowNs();
+      } else {
+        receipt.status = {.native = output_status, .reason = "vulkan_dlaa_base_present_failed"};
+        if (owner.dlaa != nullptr) {
+          owner.dlaa->Reset();
+        }
+      }
+    }
+    bool announce = false;
+    {
+      std::unique_lock lock(owner.native_guides_mutex);
+      if (item.frame.status == VK_SUCCESS && item.frame.source.color != VK_NULL_HANDLE) {
+        auto& slot = owner.images[item.index];
+        if (slot.acquire_id == item.acquire) {
+          // An ordinary multi-window call may pass through below us without
+          // invoking the per-window native service.
+          slot.presented_acquire = item.acquire;
+        }
+      }
+      const auto& previous = owner.dlaa_receipt;
+      const auto now = SteadyNowNs();
+      const bool first_write = receipt.accepted_ns > 0 && !owner.dlaa_reported_write;
+      const bool status_changed = previous.status.result != receipt.status.result
+          || previous.status.reason != receipt.status.reason;
+      announce = first_write || (status_changed
+          && (owner.dlaa_log_ns == 0 || now - owner.dlaa_log_ns >= 500'000'000));
+      if (announce) {
+        owner.dlaa_log_ns = now;
+        owner.dlaa_reported_write |= first_write;
+      }
+      owner.dlaa_receipt = receipt;
+    }
+    if (announce) {
+      GuardHook([&] {
+        Log(reshade::log::level::info, std::string("Vulkan DLAA source=") + std::to_string(receipt.source_sequence)
+            + " queue_rgb=" + (write.submitted_rgb ? "1" : "0") + " accepted_base=" + (receipt.accepted_ns > 0 ? "1" : "0")
+            + " reason=" + (receipt.status.reason != nullptr ? receipt.status.reason : "ready"));
+      });
+    }
+  }
+  return result;
 }
 
 inline void OnPresentBeforeEffects(reshade::api::command_queue* queue, reshade::api::swapchain* output,
-    const reshade::api::rect*, const reshade::api::rect*, uint32_t, const reshade::api::rect*) noexcept {
+    const reshade::api::rect* source_rect, const reshade::api::rect* dest_rect, uint32_t dirty_count,
+    const reshade::api::rect*) noexcept {
   auto* scoped = host_present_scope;
   if (scoped == nullptr || queue == nullptr || output == nullptr || reinterpret_cast<VkQueue>(queue->get_native()) != scoped->queue) return;
   const auto native = reinterpret_cast<VkSwapchainKHR>(output->get_native());
@@ -862,7 +1093,18 @@ inline void OnPresentBeforeEffects(reshade::api::command_queue* queue, reshade::
       // before that window's effects record and the host's subsequent flush.
       const VkPresentInfoKHR acquired{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1,
           .pSwapchains = &native, .pImageIndices = &target.index};
-      target.frame = PrepareTemporalFrame(target.owner.get(), scoped->queue, queue, acquired, true);
+      auto* const immediate = (target.dlaa ? queue->get_immediate_command_list() : nullptr);
+      const bool dlaa_access = immediate != nullptr && source_rect == nullptr && dest_rect == nullptr && dirty_count == 0
+          && target.index < output->get_back_buffer_count()
+          && output->get_back_buffer(target.index).handle == reinterpret_cast<uint64_t>(target.owner->images[target.index].image)
+          && reinterpret_cast<VkDevice>(queue->get_device()->get_native()) == target.owner->device.device;
+      target.frame = PrepareTemporalFrame(target.owner.get(), scoped->queue, queue, acquired, true, dlaa_access);
+      if (immediate != nullptr && target.frame.status == VK_SUCCESS) {
+        // The stock host owns the successor binary. Its real final flush
+        // acquires this same-queue color handoff, even with no enabled FX.
+        using reshade::api::resource_usage;
+        queue->get_immediate_command_list()->barrier({}, resource_usage::general, resource_usage::general);
+      }
       if (target.frame.status == VK_SUCCESS && target.frame.source.color != VK_NULL_HANDLE) {
         ++target.owner->pre_effects_sources;
       }
@@ -895,14 +1137,17 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   }
   const auto prepared = (upstream != nullptr ? *upstream : PrepareTemporalFrame(window, native_queue, host_queue, request));
   if (prepared.status != VK_SUCCESS) return prepared.status;
+  if (upstream == nullptr) {
+    std::unique_lock lock(window->native_guides_mutex);
+    window->dlaa_receipt = (prepared.dlaa.has_value() ? PresentDlaaReceipt{.status = prepared.dlaa->status}
+                                                    : PresentDlaaReceipt{});
+  }
   bool waits_consumed = upstream == nullptr && prepared.waits_consumed;
   auto generated = vulkan_backend::Generated{};
   const auto& source = prepared.source;
   const auto& receipt = prepared.guides;
   const bool finalized_after_estimate = upstream != nullptr;
-  const bool matching_guides = receipt.completion_value != 0 && receipt.dx12.source_generation == source.source_epoch
-      && receipt.dx12.source_sequence == source.source_sequence;
-  if (fg && matching_guides && receipt.dx12.motion_ready && receipt.dx12.depth_ready) {
+  if (fg && receipt.completion_value != 0 && receipt.dx12.motion_ready && receipt.dx12.depth_ready) {
     // The source copy ran before ReShade. FG's first color read must instead
     // follow the exact after-effects dependency furnished by the lower WSI.
     if (!waits_consumed && request.waitSemaphoreCount != 0) {
@@ -958,6 +1203,24 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   {
     std::unique_lock lock(window->native_guides_mutex);
     slot.presented_acquire = slot.acquire_id;
+    if (source.color != VK_NULL_HANDLE) {
+      using temporal_backend::MotionSourceDx12;
+      const auto now = SteadyNowNs();
+      const bool has_motion = receipt.completion_value != 0 && receipt.dx12.motion_ready
+          && receipt.dx12.source_generation == source.source_epoch
+          && receipt.dx12.source_sequence == source.source_sequence;
+      window->motion_source = (has_motion ? receipt.motion_source : MotionSourceDx12::UNAVAILABLE);
+      window->amd_analysis = (window->motion_source == MotionSourceDx12::AMD_ESTIMATED
+          ? receipt.amd_analysis : temporal_backend::AmdAnalysisUse{});
+      window->motion_observed_ns = now;
+      if (prepared.nvof_requested
+          && (receipt.nvof.reason != nullptr || receipt.nvof.result != temporal_backend::Result::UNSUPPORTED)) {
+        window->nvof_receipt = PresentNvofReceipt{.outcome = receipt.nvof, .settings = receipt.nvof_settings, .source_epoch = source.source_epoch,
+            .source_sequence = source.source_sequence, .observed_ns = now};
+      } else {
+        window->nvof_receipt.reset();
+      }
+    }
   }
   if (window->proxy != nullptr) {
     bool ready = (generated.status == temporal_backend::WindowResult::READY);
@@ -969,23 +1232,45 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
     const vulkan_backend::SdkConfiguration config{
         .backend_sequence = generated.backend_sequence, .extent = window->extent, .enabled = ready,
         .generate = vulkan_backend::Generator::RecordImport, .context = window->generator.get()};
+    temporal_backend::ffx_pacing::Receipt pacing;
+    if (window->module->apply_ffx_pacing_vk != nullptr) {
+      const auto settings = RequestedFfxPacing();
+      window->module->apply_ffx_pacing_vk(window->proxy, window->identity.generation, &settings, &pacing);
+    }
     const auto result = window->sdk.present(window->proxy, native_queue, &request, &config);
+    vulkan_backend::SdkPresentCounts counts;
+    window->sdk.counts(window->proxy, &counts);
     {
-      using MotionSource = temporal_backend::MotionSourceDx12;
       std::unique_lock lock(window->native_guides_mutex);
       const auto now = SteadyNowNs();
-      // Only this source's real FFX recording and queue signal show guide use.
-      // Native present counts are asynchronous and have no source identity.
-      if ((result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)
-          && ready && generated.ready_value != 0 && matching_guides
-          && receipt.motion_source != MotionSource::UNAVAILABLE) {
-        window->fg_motion = {.source = receipt.motion_source, .observed_ns = now,
-                             .configuration = configuration_generation.load()};
-      } else if (!fg) {
-        window->fg_motion = {.source = MotionSource::UNAVAILABLE, .observed_ns = now,
-                             .configuration = configuration_generation.load()};
+      if (pacing.supported_fields != 0) window->ffx_pacing = pacing;
+      const auto submitted = counts.base + counts.generated;
+      using MotionSource = temporal_backend::MotionSourceDx12;
+      if ((result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) && submitted > 0) {
+        if (ready && generated.ready_value != 0 && receipt.completion_value != 0
+            && receipt.dx12.source_generation == source.source_epoch
+            && receipt.dx12.source_sequence == source.source_sequence
+            && receipt.motion_source != MotionSource::UNAVAILABLE) {
+          window->fg_motion = {.source = receipt.motion_source, .observed_ns = now,
+                               .configuration = configuration_generation.load()};
+        } else if (!fg) {
+          window->fg_motion = {.source = MotionSource::UNAVAILABLE, .observed_ns = now,
+                               .configuration = configuration_generation.load()};
+        } else {
+          window->fg_motion = {};
+        }
+        window->fg_submitted.Observe(submitted, now, false);
+        const bool new_interpolation = counts.generated > window->last_driver_interpolations;
+        window->fg_accepted.Observe(counts.base, submitted, now, new_interpolation);
+        if (new_interpolation) {
+          window->last_driver_interpolation_ns = now;
+        }
+        window->last_driver_interpolations = counts.generated;
       } else {
+        window->fg_submitted.Observe({}, now, false);
+        window->fg_accepted = {};
         window->fg_motion = {};
+        window->last_driver_interpolation_ns = 0;
       }
     }
     return result;
@@ -1054,7 +1339,9 @@ inline VkResult AcquireTemporalImage(PresentWindow* window, uint64_t timeout, Vk
 
 inline const vulkan_backend::Services PRESENT_SERVICES{
     .device_destroyed = [](void*, VkDevice device) noexcept {
+      MarkNativeDlaaRetiring(device);
       RetirePresentWindows(device);
+      RetireNativeDlaaSession(device);
       {
         const ngx_serial::Call turn;
         RuntimeLock lock(runtime_mutex);

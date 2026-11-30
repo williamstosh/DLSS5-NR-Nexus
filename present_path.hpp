@@ -567,20 +567,36 @@ struct PresentStream {
   bool temporal_source_pending = false;
   temporal_backend::client::Delivery temporal_body_delivery;
   temporal_backend::client::GuideSubmission temporal_body_submission;
-  bool temporal_fg_owner = false;
-  bool temporal_provider_consumer = false;
-  uintptr_t temporal_frontend = 0;
-  std::optional<temporal_backend::WindowResult> temporal_fg_status;
-  int64_t temporal_fg_status_ns = 0;
+  ui::independent_fg_panel::Runtime temporal_fg_ui;
+  output_framerate::PresenterCadence temporal_fg_cadence;
   temporal_backend::client::MotionUseReceipt temporal_fg_motion;
   struct PreparedFgMotion {
     uint64_t epoch = 0, sequence = 0;
     std::optional<temporal_backend::MotionSourceDx12> source;
   } prepared_fg_motion;
+  int64_t temporal_external_input_ns = 0;
+  fg::xefg::SourceTemporalIdentity temporal_external_input_owner;
+  std::optional<temporal_backend::standalone_xefg_present::Diagnostics> temporal_xefg_ui;
+  std::optional<temporal_backend::ffx_pacing::Receipt> temporal_ffx_pacing;
+  uintptr_t temporal_registered_frontend = 0;
+  bool temporal_fg_owner = false;
+  bool temporal_provider_consumer = false;
+  uintptr_t temporal_frontend = 0;
+  std::optional<temporal_backend::WindowResult> temporal_fg_status;
+  int64_t temporal_fg_status_ns = 0;
   MonitorDelivery ordinary_monitor_delivery;
   uint64_t temporal_color_version = 0;
   temporal_backend::client::Delivery temporal_delivery;
+  native_dlaa::StreamDx12 dlaa;
   temporal_backend::client::Delivery standalone_guides;
+  struct EarlyDx11Guides {
+    uint64_t source_epoch = 0, source_sequence = 0;
+    uint64_t buffer_generation = 0, application_attempt = 0;
+    uintptr_t application_color = 0;
+    const ID3D12Resource* color = nullptr;
+    const ID3D12Fence* producer_fence = nullptr;
+    uint64_t producer_value = 0;
+  } standalone_dx11_early;
   temporal_backend::client::GuideSubmission standalone_submission;
   std::shared_ptr<temporal_backend::client::Dx12Context> temporal;
 
@@ -731,6 +747,12 @@ struct OrdinaryPresentOwnerState {
   bool pre_effects_full_color = false;
   bool off_recording = false;
   bool producer_conflict = false;
+
+  bool AdmitsNativeDlaa() const noexcept {
+    return pre_effects_full_color && output && queue != 0 && backbuffer != 0
+           && event_access.allowed && event_access.context == 0 && !event_access.requires_off_turn
+           && sdk_owner == 0 && sdk_call == 0 && !off_recording && !producer_conflict;
+  }
 };
 
 inline std::unordered_map<const void*, OrdinaryPresentOwnerState> ordinary_present_attempts;
@@ -742,13 +764,23 @@ inline void ConfigureOrdinaryPresentOwner();
 inline void ResetPresentStreamHistory(PresentStream* stream, uint32_t reason);
 
 // Caller holds runtime_mutex. Ending a color receipt has no GPU lifetime effect.
-inline void InvalidateOrdinaryPresentAttemptsLocked(uintptr_t swapchain = 0) {
-  if (swapchain == 0) ordinary_present_effects_started.clear();
-  std::erase_if(ordinary_present_attempts, [&](const auto& entry) {
-    const auto& [owner, state] = entry;
-    return swapchain == 0 || reinterpret_cast<uintptr_t>(owner) == swapchain
-        || state.swapchain == swapchain || state.output.swapchain == swapchain;
-  });
+inline void InvalidateOrdinaryPresentAttemptsLocked(uintptr_t swapchain = 0, bool keep_native_dlaa = false) {
+  if (swapchain == 0 && !keep_native_dlaa) ordinary_present_effects_started.clear();
+  for (auto it = ordinary_present_attempts.begin(); it != ordinary_present_attempts.end();) {
+    auto& [owner, state] = *it;
+    if (swapchain != 0 && reinterpret_cast<uintptr_t>(owner) != swapchain
+        && state.swapchain != swapchain && state.output.swapchain != swapchain) {
+      ++it;
+    } else if (keep_native_dlaa && state.AdmitsNativeDlaa()) {
+      // NR has ended its own service. The current application color turn
+      // still belongs to this window until the ordinary Present settles.
+      state.receipt = {};
+      state.monitor_color = {};
+      ++it;
+    } else {
+      it = ordinary_present_attempts.erase(it);
+    }
+  }
   std::erase_if(ordinary_present_event_attempts, [&](const auto& attempt) {
     const auto found = ordinary_present_attempts.find(reinterpret_cast<const void*>(attempt.owner));
     return found == ordinary_present_attempts.end() || found->second.attempt != attempt;
@@ -772,7 +804,9 @@ inline fg::xefg::OrdinaryPresentAttempt BeginOrdinaryPresentAttempt(
       || swapchain->get_device() == nullptr || swapchain->get_back_buffer_count() == 0) return {};
   const auto api = swapchain->get_device()->get_api();
   const bool d3d12 = api == reshade::api::device_api::d3d12;
-  if (!d3d12 && (api != reshade::api::device_api::d3d11
+  const bool dlaa_dx11 = api == reshade::api::device_api::d3d11
+      && native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
+  if (!d3d12 && !dlaa_dx11 && (api != reshade::api::device_api::d3d11
       || !enabled.load(std::memory_order_relaxed) || !PresentHookServes())) return {};
   const auto backbuffer = swapchain->get_current_back_buffer();
   const auto native_backbuffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
@@ -792,6 +826,8 @@ inline fg::xefg::OrdinaryPresentAttempt BeginOrdinaryPresentAttempt(
     };
     full_region = (source == nullptr || full_rect(source)) && (destination == nullptr || full_rect(destination))
         && (dirty_rect_count == 0 || (dirty_rect_count == 1 && full_rect(dirty_rects)));
+  }
+  if (d3d12 || dlaa_dx11) {
     native_queue = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
         reinterpret_cast<IUnknown*>(queue->get_native())));
     access = fg::xefg::QueryOrdinaryPresent(native_swapchain, native_backbuffer, output);
@@ -883,6 +919,14 @@ inline void EndOrdinaryPresentAttempt(fg::xefg::OrdinaryPresentAttempt attempt, 
     if ((turn != nullptr && found->second.sdk_call != 0
          && found->second.sdk_owner == turn->access.owner && found->second.sdk_call == turn->access.call)
         || OrdinaryOffSettlementPending(found->second)) return;
+    if (status != S_OK) {
+      if (const auto stream = present_streams.find(reinterpret_cast<const void*>(attempt.owner));
+          stream != present_streams.end() && stream->second.dlaa.owner_attempt == attempt.serial) {
+        auto& dlaa = stream->second.dlaa;
+        dlaa.accepted = dlaa.written = false;
+        if (dlaa.output != nullptr) dlaa.output->edit.Reset();
+      }
+    }
     if (status != S_OK && found->second.receipt.executed) {
       if (const auto stream = present_streams.find(reinterpret_cast<const void*>(attempt.owner)); stream != present_streams.end()
           && (!stream->second.ordinary_color.attempt || stream->second.ordinary_color.attempt == attempt)) {
@@ -911,11 +955,17 @@ inline void ResolveOrdinaryMonitorColor(fg::xefg::OrdinaryPresentAttempt attempt
   const auto* key = reinterpret_cast<const void*>(attempt.owner);
   const auto owner = ordinary_present_attempts.find(key);
   if (owner == ordinary_present_attempts.end() || owner->second.attempt != attempt) return;
+  const auto stream = present_streams.find(key);
+  if (stream != present_streams.end() && stream->second.dlaa.owner_attempt == attempt.serial
+      && output_framerate::IsCurrentOutput(owner->second.output)) {
+    stream->second.dlaa.accepted = stream->second.dlaa.written;
+    if (stream->second.dlaa.accepted) stream->second.dlaa.accepted_ns = SteadyNowNs();
+  }
   auto receipt = std::exchange(owner->second.monitor_color, {});
   if (receipt.consumer == MonitorConsumer::NONE || !output_framerate::IsCurrentOutput(receipt.output)
       || receipt.configuration != configuration_generation.load() || receipt.reset_epoch != history_reset_epoch.load()
       || output_framerate::NativeMode(receipt.output).value_or(0) != 0) return;
-  if (const auto stream = present_streams.find(key); stream != present_streams.end()) {
+  if (stream != present_streams.end()) {
     AcceptMonitorDelivery(&stream->second.ordinary_monitor_delivery, receipt, SteadyNowNs());
   }
 }
@@ -3966,9 +4016,36 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   const uint64_t source_sequence = (target.temporal_source_sequence != 0
       ? target.temporal_source_sequence : stream.application_sequence);
   const auto amd_settings = RequestedAmdAnalysisSettings();
+  const auto& shared_source = stream.standalone_guides;
+  const auto guide_configuration = DeriveFeatureState(&block);
+  const bool shared_estimate = native_dlaa_enabled.load(std::memory_order_relaxed) != 0
+      && (estimate_nr || target.temporal_fg_consumer) && !mixed
+      && target.domain == present_restore_scope::Domain::FINAL_PRESENT
+      && stream.standalone_submission.queue.Get() == native_queue
+      && shared_source.context != nullptr && shared_source.HasGuides(source_generation, source_sequence)
+      && shared_source.guides.width == guide_configuration.input_width
+      && shared_source.guides.height == guide_configuration.input_height
+      && (guides == nullptr || (guides->motion == nullptr && guides->depth == nullptr));
   auto used_motion_source = temporal_backend::MotionSourceDx12::UNAVAILABLE;
   temporal_backend::AmdAnalysisUse amd_analysis;
-  if (((estimate_nr && missing_guides) || target.temporal_fg_consumer)
+  if (shared_estimate) {
+    slot->temporal = shared_source.context;
+    slot->temporal_output = shared_source.guides;
+    nvof_outcome = shared_source.nvof;
+    nvof_settings = shared_source.nvof_settings;
+    used_motion_source = shared_source.motion_source;
+    amd_analysis = shared_source.amd_analysis;
+    if (estimate_nr && shared_source.guides.motion_ready) {
+      target.temporal_confidence = shared_source.guides.confidence;
+      motion = shared_source.guides.motion;
+      block.Set(NVSDK_NGX_Parameter_MotionVectors, motion);
+    }
+    if (estimate_nr && shared_source.guides.depth_ready) {
+      depth = shared_source.guides.depth;
+      block.Set(NVSDK_NGX_Parameter_Depth, depth);
+    }
+  }
+  if (!shared_estimate && ((estimate_nr && missing_guides) || target.temporal_fg_consumer)
       && !mixed && target.domain == present_restore_scope::Domain::FINAL_PRESENT
       && stream.fg_multiplier == 1 && stream.application_output == target.adaptive_output
       && source_sequence != 0 && backbuffer != nullptr
@@ -4063,6 +4140,9 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         } else {
           nvof_outcome = {.result = Result::UNSUPPORTED, .reason = "nvof_unverified_source"};
         }
+      }
+      if (target.temporal_xefg_camera) {
+        slot->temporal->EnableCamera(kStandaloneCameraShader, &kStandaloneSdkDepthShader);
       }
       const auto estimated = slot->temporal->Record(source_frame, &slot->temporal_output, nullptr, &used_motion_source);
       amd_analysis = temporal_backend::ObserveAmdAnalysis(
@@ -4274,7 +4354,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   submitted = true;
   slot->value = ++present_ring.submitted;
   const bool signaled = SUCCEEDED(native_queue->Signal(present_ring.fence, slot->value));
-  if (signaled && slot->temporal != nullptr && slot->temporal->native != nullptr) {
+  if (signaled && !shared_estimate && slot->temporal != nullptr && slot->temporal->native != nullptr) {
     const temporal_backend::SubmittedDx12 temporal_submission{.fence = present_ring.fence, .value = slot->value,
         .source_generation = slot->temporal_output.source_generation,
         .source_sequence = slot->temporal_output.source_sequence,
@@ -5366,15 +5446,22 @@ inline ClaimedPresentFrame IdentifyPresentBaseFrame(ID3D12CommandQueue* native_q
   return {.guides = guides, .order = order, .frame = current, .claim = claim};
 }
 
-inline bool RunPresentBaseFrame(ID3D12CommandQueue* native_queue, reshade::api::command_queue* queue,
-                                PresentSlot* slot, PresentStream& stream, ID3D12Resource* back,
-                                PresentTarget target) {
-  const auto identified = IdentifyPresentBaseFrame(native_queue, &stream, back, target);
+inline std::optional<bool> RunPresentBaseFrame(ID3D12CommandQueue* native_queue, reshade::api::command_queue* queue,
+    PresentSlot* slot, PresentStream& stream, ID3D12Resource* back, PresentTarget target,
+    const ClaimedPresentFrame& identified, bool optional_application_frame) {
   auto* guides = identified.guides;
   if (guides == nullptr || !identified.frame.reuse_edits) {
-    ResetPresentStreamHistory(&stream);
-    stream.base_frame_clock.complete = false;
     ++edit_reuse_fallbacks;
+    if (optional_application_frame) {
+      // The clock's completion bit also represents a successful ordinary
+      // delivery. Leaving x2 history is a route transition, not every B frame.
+      if (std::exchange(stream.base_frame_clock.frame.reuse_edits, false)) {
+        ResetPresentStreamHistory(&stream);
+      }
+      return std::nullopt;
+    }
+    stream.base_frame_clock.complete = false;
+    ResetPresentStreamHistory(&stream);
     CountNrDecline(NrDeclineReason::kPresentBaseUnproven);
     PublishPresentBaseRejection(&stream, renodx::utils::directx::NativeIdentity(back), target.hdr_color_space);
     return false;
@@ -5385,7 +5472,9 @@ inline bool RunPresentBaseFrame(ID3D12CommandQueue* native_queue, reshade::api::
   }
   const auto previous = stream.base_frame_clock.frame;
   present_frame_policy::Observe(&stream.base_frame_clock, identified.frame);
-  if (present_frame_policy::NeedsReset(previous, identified.frame, previous.sequence, false, stream.base_history_unbound)) {
+  if (present_frame_policy::NeedsReset(previous, identified.frame, previous.sequence, false,
+                                      stream.base_history_unbound
+                                          || (present_frame_policy::Known(previous) && !previous.reuse_edits))) {
     ResetPresentStreamHistory(&stream);
   }
   stream.base_history_unbound = false;
@@ -6309,22 +6398,27 @@ inline void RunPresentPath(
   // captures above).  A queue the tracker has not seen submit yet has no
   // fence, so every token is another queue's.
   auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
-  if (!d3d11 && ordinary_base_frames && WantsPresentBaseFrames()
-      && !screenshot::WantsFinalPresent()) {
-    renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
-    // ReShade work queued by an earlier add-on can have changed the image.
-    // Flush it before checking how many submissions followed this SR.
-    queue->flush_immediate_command_list();
-    gap.ran = RunPresentBaseFrame(native_queue, queue, slot, stream, back, target);
-    return;
-  }
   ClaimedPresentFrame identified;
-  // SDK forwarding selects this consumer. The SR-to-BB proof and actual
-  // queue order still determine whether it owns a new base frame.
+  // The proof is consumed once, including when Optional cannot use the x2
+  // history but can still process this new source on its normal path.
   if (!d3d11 && ordinary_base_frames) {
     renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
     queue->flush_immediate_command_list();
     identified = IdentifyPresentBaseFrame(native_queue, &stream, back, target);
+    if (WantsPresentBaseFrames() && !screenshot::WantsFinalPresent()) {
+      const auto& source = stream.temporal_source.pair.current;
+      const bool optional_application = identified.claim != present_frame_policy::Claim::REPEATED
+          && !native_passthrough && !deferred && stream.fg_multiplier == 1
+          && stream.temporal_source_new && !stream.temporal_source_pending
+          && source.content == temporal_guides::Content::APPLICATION
+          && temporal_guides::Known(source) && source.output == output
+          && diagnostics::GuideMode(target.diagnostic.guides, present_guides.load()) == kPresentGuidesOptional;
+      if (const auto processed = RunPresentBaseFrame(native_queue, queue, slot, stream, back, target,
+                                                       identified, optional_application)) {
+        gap.ran = *processed;
+        return;
+      }
+    }
   } else {
     InvalidatePresentBaseFrames(&stream);
   }
@@ -6620,6 +6714,9 @@ inline void RunPresentPath(
     target.temporal_reset = !temporal_pair.continuous;
     target.temporal_fg_consumer = (stream.temporal_fg_owner || stream.temporal_provider_consumer)
         && independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+    target.temporal_xefg_camera = target.temporal_fg_consumer && stream.temporal_frontend != 0
+        && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire)
+        && !stream.temporal_media_source.associated;
     target.temporal_delivery = &stream.temporal_delivery;
     target.temporal_media_ticket = stream.temporal_media_ticket;
     if (!present_frame_policy::Known(target.base_frame)) {

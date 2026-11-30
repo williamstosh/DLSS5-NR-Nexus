@@ -12,6 +12,7 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace renodx::addons::dlss5::temporal::vulkan {
@@ -24,6 +25,13 @@ inline VkLayerDeviceLink* NextDeviceLink(const VkDeviceCreateInfo& info) {
   }
   return nullptr;
 }
+
+enum class DlaaDeviceAvailability : uint8_t {
+  NOT_REQUESTED,
+  DISCOVERY_UNAVAILABLE,
+  UNAVAILABLE,
+  READY,
+};
 
 struct DeviceCreation {
   VkDeviceCreateInfo info{};
@@ -53,15 +61,28 @@ struct DeviceCreation {
     }
   }
 
+  bool ExposesExtension(std::string_view name, std::span<const VkExtensionProperties> available) const {
+    return std::ranges::any_of(available, [&](const auto& value) {
+      return std::string_view(value.extensionName) == name;
+    }) || std::ranges::any_of(extensions, [&](const auto& enabled) { return enabled == name; });
+  }
+
+  bool StorageWritesWithoutFormat() const {
+    if (info.pEnabledFeatures != nullptr) return info.pEnabledFeatures->shaderStorageImageWriteWithoutFormat == VK_TRUE;
+    for (auto* node = static_cast<const VkBaseInStructure*>(info.pNext); node != nullptr; node = node->pNext) {
+      if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+        return reinterpret_cast<const VkPhysicalDeviceFeatures2*>(node)->features.shaderStorageImageWriteWithoutFormat == VK_TRUE;
+      }
+    }
+    return false;
+  }
+
   // Existing names stay intact. Unsupported plugin requirements are reported
   // separately and do not make a previously valid game device fail creation.
   void AddExtensions(std::span<const std::string> required, std::span<const VkExtensionProperties> available) {
     for (const auto& name : required) {
       if (std::ranges::find(extensions, name) != extensions.end()) continue;
-      const bool supported = std::ranges::any_of(available, [&](const auto& value) {
-        return std::strncmp(value.extensionName, name.c_str(), VK_MAX_EXTENSION_NAME_SIZE) == 0;
-      });
-      if (supported) extensions.push_back(name);
+      if (ExposesExtension(name, available)) extensions.push_back(name);
       else unavailable.push_back(name);
     }
     extension_names.clear();
@@ -140,6 +161,8 @@ struct DeviceDispatch {
   uint32_t acquire_index = UINT32_MAX;
   std::vector<std::string> enabled_extensions;
   std::vector<std::string> missing_nr_extensions;
+  DlaaDeviceAvailability dlaa = DlaaDeviceAvailability::NOT_REQUESTED;
+  VkQueueFlags game_queue_flags = 0;
 };
 
 }  // namespace renodx::addons::dlss5::temporal::vulkan

@@ -97,10 +97,12 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
   auto& independent = r::present_streams[key];
   independent.application_output = output_a;
   independent.temporal_fg_owner = true;
-  independent.temporal_frontend = output_a.swapchain;
-  const backend::Dx11SourceFrame source{.application = reinterpret_cast<IDXGISwapChain4*>(output_a.swapchain)};
-  backend::WindowReceiptDx12 fg_receipt{.result = backend::WindowResult::READY};
-  r::AfterIndependentWindowFrame(&source, &fg_receipt, S_OK, nullptr);
+  const auto frontend = reinterpret_cast<uintptr_t>(&independent);
+  independent.temporal_registered_frontend = frontend;
+  independent.temporal_epoch = 11;
+  independent.temporal_source.pair.current.source.sequence = 19;
+  backend::WindowReceiptDx12 fg_receipt{.result = backend::WindowResult::READY, .source_epoch = 11, .source_sequence = 19};
+  r::PublishIndependentWindowFrame(frontend, 1, fg_receipt, S_OK, {}, 0.);
   {
     const addon::RuntimeLock lock(r::runtime_mutex);
     check(r::ReadIndependentDxgiStatus(output_a, r::SteadyNowNs()) == backend::WindowResult::WARMING,
@@ -108,7 +110,16 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
   }
   fg_receipt.first_color_read_submitted = true;
   fg_receipt.generation_scheduled = true;
-  r::AfterIndependentWindowFrame(&source, &fg_receipt, S_OK, nullptr);
+  independent.prepared_fg_motion = {.epoch = 11, .sequence = 18, .source = backend::MotionSourceDx12::NV_ESTIMATED};
+  r::PublishIndependentWindowFrame(frontend, 1, fg_receipt, S_OK, {}, 0.);
+  check(!independent.temporal_fg_motion.Read(r::SteadyNowNs(), r::configuration_generation.load()),
+        "a stale prepared motion source never proves the current FG consumer used it");
+  independent.prepared_fg_motion = {.epoch = 11, .sequence = 19, .source = backend::MotionSourceDx12::AMD_ESTIMATED};
+  r::PublishIndependentWindowFrame(frontend, 1, fg_receipt, S_OK, {}, 0.);
+  check(independent.temporal_fg_motion.Read(r::SteadyNowNs(), r::configuration_generation.load())
+            == backend::MotionSourceDx12::AMD_ESTIMATED
+        && !independent.temporal_fg_motion.Read(r::SteadyNowNs(), r::configuration_generation.load() + 1),
+        "same-source, successful FG work carries the actual motion source and is scoped to current configuration");
   {
     const addon::RuntimeLock lock(r::runtime_mutex);
     check(r::ReadIndependentDxgiStatus(output_a, r::SteadyNowNs()) == backend::WindowResult::READY
@@ -124,13 +135,46 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
   r::pass_stage[0].store(stage);
   r::pass_stage[1].store(second_stage);
 
+  namespace rate = addon::output_framerate;
+  namespace frame = addon::ui::frame_metrics;
   r::MonitorCadence cadence;
-  cadence.FormatRate({.available = true, .source = addon::output_framerate::Source::PRESENT, .fps = 45.}, {});
+  const rate::Snapshot estimate{.available = true, .source = rate::Source::XEFG_STATUS, .fps = 89.};
+  cadence.FormatRate({.available = true, .source = rate::Source::PRESENT, .fps = 45.}, {});
   check(cadence.text == "45" && std::string_view(cadence.fps_label) == "Game FPS",
         "application-only cadence is titled Game FPS and is not multiplied");
-  cadence.FormatRate({.available = true, .source = addon::output_framerate::Source::XEFG_STATUS, .fps = 89.}, {});
-  check(cadence.text == "89" && std::string_view(cadence.fps_label) == "FPS",
-        "an existing provider estimate keeps its own rate label and source");
+  cadence.FormatRate(estimate, {.source = frame::Source::PRESENT, .interval_ms = 1000.f / 45.f, .valid = true});
+  check(cadence.text == "45" && r::MonitorSdkOutputEstimate(estimate) == 89.,
+        "a provider estimate is separate from actual game cadence");
+  cadence.FormatRate({.available = true, .source = rate::Source::PRESENT, .fps = 45.}, {}, 92.);
+  check(cadence.text == "92" && std::string_view(cadence.fps_label) == "Game FPS"
+        && std::string_view(cadence.fps_tip) == "Displayed output FPS",
+        "a current physical display measurement uses the one shared Game FPS field");
+  cadence.FormatRate(estimate, {.source = frame::Source::IMGUI, .interval_ms = 8.f, .valid = true});
+  check(cadence.text.empty() && std::string_view(cadence.fps_label) == "Game FPS",
+        "SDK and UI cadence cannot stand in for unavailable base FPS");
+  check(r::MonitorSdkOutputEstimate({.source = rate::Source::XEFG_STATUS, .fps = 89.}) == 0.
+            && r::MonitorSdkOutputEstimate({.available = true, .source = rate::Source::NATIVE_FIXED, .fps = 90.}) == 0.,
+        "stale SDK rates and configured multipliers cannot be reported as estimates");
+
+  constexpr int64_t start = 1'000'000'000, tick = 100'000'000;
+  rate::PresenterCadence physical;
+  for (int64_t i = 0; i <= 3; ++i) {
+    physical.submitted.Observe(100 + 2 * i, start + i * tick, false);
+  }
+  auto rates = r::ReadIndependentMonitorRates(physical, start + 3 * tick);
+  check(rates.submitted == 20. && rates.displayed == 0. && rates.sdk_estimate == 0.,
+        "a physical submission count is not a display-time measurement");
+  for (int64_t i = 0; i <= 3; ++i) {
+    // Independently timed display events, not the CPU submission sampling clock.
+    physical.displayed.Observe(100 + i, start + 7'000'000 + i * tick, true);
+  }
+  rates = r::ReadIndependentMonitorRates(physical, start + 3 * tick + 7'000'000);
+  check(rates.displayed == 10. && rates.submitted == 20.,
+        "independent event time can provide a display rate without replacing submission telemetry");
+  physical.displayed.Observe(105, start + 4 * tick, true);
+  check(r::ReadIndependentMonitorRates(physical, start + 4 * tick).displayed == 0.
+            && r::ReadIndependentMonitorRates(physical, start + 3 * tick + rate::PresenterCadence::STALE_NS + 1).submitted == 0.,
+        "a missing display identity or stale samples withdraw only their own current rate");
 }
 
 // Include after dlssnr.hpp and the real ImGui internal header in ui_menu_tests.

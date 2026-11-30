@@ -49,6 +49,14 @@ struct MonitorRecentHealth {
   std::int64_t last_sample_ns = 0;
 };
 
+struct MonitorOutputRates {
+  double displayed = 0.;
+  double submitted = 0.;
+  double sdk_estimate = 0.;
+  double accepted_multiplier = 0.;
+  bool independent_attached = false;
+};
+
 struct MonitorInputs {
   StatusCard card;
   MonitorRecentHealth recent;
@@ -62,8 +70,10 @@ struct MonitorInputs {
   // Same monotonic nanosecond clock as recent.last_sample_ns; zero means unknown.
   std::int64_t now_ns = 0;
   StatusSummaryFields summary;
+  MonitorOutputRates output_rates;
   const MonitorHistory* history = nullptr;
   std::string gpu_notice;
+  std::string dlaa;
   std::string hotkey;
   std::string mode_hotkey;
 };
@@ -442,6 +452,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
     const auto field = [](const char* label, const std::string& value) {
       ImGui::TextWrapped("%s: %s", Tr(label), value.empty() ? Tr("Pending confirmation") : value.c_str());
     };
+    if (!inputs.dlaa.empty()) field("DLAA", inputs.dlaa);
     if (!inputs.edit_reuse_effective.empty()) {
       ImGui::TextWrapped("%s | %s", Tr(text::kEditReuseMonitorRequested), inputs.edit_reuse_effective.c_str());
       if (!inputs.edit_reuse_reason.empty()) ImGui::TextWrapped("%s", inputs.edit_reuse_reason.c_str());
@@ -563,7 +574,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
           }
         }
       }
-      const char* names[] = {"FPS", "Frame interval (ms)", "NR GPU", "Pass 1 GPU", "Pass 2 GPU", "Pass 3 GPU", "Pass 4 GPU"};
+      const char* names[] = {"Game FPS", "Frame interval (ms)", "NR GPU", "Pass 1 GPU", "Pass 2 GPU", "Pass 3 GPU", "Pass 4 GPU"};
       const unsigned metric_count = 3u + (std::min)(inputs.pass_count, 4u);
       const ImVec4 colors[] = {CurrentTheme().accent, CurrentTheme().good, CurrentTheme().accent,
           CurrentTheme().good, CurrentTheme().warn, CurrentTheme().text_primary, CurrentTheme().text_secondary};

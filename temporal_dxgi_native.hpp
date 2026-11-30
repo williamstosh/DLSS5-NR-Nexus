@@ -2,13 +2,37 @@
 #pragma once
 
 #include <windows.h>
+#include <dxgi1_3.h>
+#include <wrl/client.h>
 
 #include <array>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <optional>
 
 namespace renodx::addons::dlss5::temporal_dxgi {
+
+struct SourceSize {
+  UINT width = 0, height = 0;
+};
+
+// SourceSize is an upper-left crop of the allocated buffer, not a resize or
+// display-space transform. Query on each source observation: SetSourceSize
+// can change it without replacing a buffer or the physical presenter.
+inline std::optional<SourceSize> ReadSourceSize(IUnknown* swapchain, UINT buffer_width, UINT buffer_height) {
+  if (swapchain == nullptr || buffer_width == 0 || buffer_height == 0) return std::nullopt;
+  Microsoft::WRL::ComPtr<IDXGISwapChain2> source;
+  const auto result = swapchain->QueryInterface(IID_PPV_ARGS(&source));
+  if (result == E_NOINTERFACE) return SourceSize{buffer_width, buffer_height};
+  if (FAILED(result) || source == nullptr) return std::nullopt;
+  SourceSize size;
+  if (FAILED(source->GetSourceSize(&size.width, &size.height))
+      || size.width == 0 || size.height == 0 || size.width > buffer_width || size.height > buffer_height) {
+    return std::nullopt;
+  }
+  return size;
+}
 
 // Read the native vtable slot from its original PE image when another add-on
 // has replaced the live slot. The function body, including a cached method

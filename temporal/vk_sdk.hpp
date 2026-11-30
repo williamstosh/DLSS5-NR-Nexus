@@ -5,10 +5,13 @@
 #include <memory>
 #include <shared_mutex>
 #include <unordered_map>
+#include <unordered_set>
 
-#include "vk_sdk_native.hpp"
-#include "vk_sdk_formats.hpp"
+#include "vk_sdk_native.hpp"  // Defines VK_NO_PROTOTYPES before other Vulkan headers.
+
+#include "ffx_pacing_settings.hpp"
 #include "vk_present_extensions.hpp"
+#include "vk_sdk_formats.hpp"
 
 #include <FrameInterpolationSwapchainVK.h>
 #include <FrameInterpolationSwapchainVK_UiComposition.h>
@@ -35,6 +38,7 @@ struct Swapchain {
   bool initialized = false;
   uint64_t sequence = 0;
   std::unordered_map<uint64_t, std::shared_ptr<SubmittedPresent>> pending;
+  ffx_pacing::Application pacing;
   std::atomic_uint64_t base_count{0}, generated_count{0};
   std::atomic<VkResult> native_result{VK_SUCCESS};
   std::atomic<VkResult> unreported_result{VK_SUCCESS};
@@ -156,6 +160,17 @@ struct Swapchain {
     return FFX_OK;
   }
 
+  ffx_pacing::Result ApplyPacing(uint64_t generation, const ffx_pacing::Settings& settings,
+                                 ffx_pacing::Receipt* receipt) {
+    std::unique_lock lock(mutex);
+    if (pacing.receipt.application_generation != 0 && pacing.receipt.application_generation != generation) {
+      return ffx_pacing::Result::UNAVAILABLE;
+    }
+    const auto result = ffx_pacing::ApplyVulkan(&pacing, &sdk, generation, settings);
+    *receipt = pacing.receipt;
+    return result;
+  }
+
   VkResult Present(VkQueue queue, const VkPresentInfoKHR& original, const SdkConfiguration& config) {
     const WindowWorkScope scoped(work.get());
     auto submission = std::make_shared<SubmittedPresent>(original, config);
@@ -171,9 +186,15 @@ struct Swapchain {
       pending.clear();
     }
     const uint64_t id = ++sequence;
+    bool stopping_pacer = false;
     {
       std::unique_lock lock(mutex);
       pending.emplace(id, std::move(submission));
+      if (config.enabled) {
+        pacing.workers_active = true;
+      } else {
+        stopping_pacer = pacing.workers_active;
+      }
     }
     const FfxFrameGenerationConfig configuration{
         .swapChain = reinterpret_cast<FfxSwapchain>(&sdk),
@@ -183,6 +204,15 @@ struct Swapchain {
         .interpolationRect = {0, 0, static_cast<int32_t>(config.extent.width), static_cast<int32_t>(config.extent.height)},
         .frameID = id};
     sdk.setFrameGenerationConfig(&configuration);
+    if (stopping_pacer) {
+      // The real disabled transition has joined the SDK pacing readers. Do
+      // not hold the pending/observer lock during that existing SDK wait.
+      std::unique_lock lock(mutex);
+      pacing.workers_active = false;
+      if (pacing.receipt.result == ffx_pacing::Result::WAITING_FOR_INACTIVE) {
+        ffx_pacing::ApplyVulkan(&pacing, &sdk, pacing.receipt.application_generation, pacing.receipt.requested);
+      }
+    }
     const VkSwapchainKHR proxy = reinterpret_cast<VkSwapchainKHR>(&sdk);
     auto request = original;
     request.pNext = nullptr;
@@ -194,6 +224,12 @@ struct Swapchain {
     return result;
   }
 };
+
+struct ActiveSwapchains {
+  std::shared_mutex mutex;
+  std::unordered_set<Swapchain*> owners;
+};
+inline ActiveSwapchains active_swapchains;
 
 inline const SdkApi API{
     .create = [](const Device* input, const VkSwapchainCreateInfoKHR* info, const VkAllocationCallbacks* allocator,
@@ -247,6 +283,10 @@ inline const SdkApi API{
         if (result != VK_SUCCESS) return result;
         if (owner->native == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
         RegisterWindow(owner->native, owner->work);
+        {
+          std::unique_lock lock(active_swapchains.mutex);
+          active_swapchains.owners.insert(owner.get());
+        }
         *native = owner->native;
         *output = owner.release();
         return VK_SUCCESS;
@@ -254,40 +294,40 @@ inline const SdkApi API{
         return VK_ERROR_INITIALIZATION_FAILED;
       }
     },
-    .destroy = [](void* context) noexcept { delete static_cast<Swapchain*>(context); },
+    .destroy = [](void* context) noexcept {
+      auto* owner = static_cast<Swapchain*>(context);
+      {
+        std::unique_lock lock(active_swapchains.mutex);
+        if (active_swapchains.owners.erase(owner) == 0) return;
+      }
+      delete owner; },
     .images = [](void* context, uint32_t* count, VkImage* images) noexcept {
       auto* owner = static_cast<Swapchain*>(context);
-      return owner->sdk.getSwapchainImages(owner->device.device, count, images);
-    },
+      return owner->sdk.getSwapchainImages(owner->device.device, count, images); },
     .acquire = [](void* context, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t* index) noexcept {
       auto* owner = static_cast<Swapchain*>(context);
       const WindowWorkScope scoped(owner->work.get());
       return owner->sdk.acquireNextImage(owner->device.device, reinterpret_cast<VkSwapchainKHR>(&owner->sdk),
-          timeout, semaphore, fence, index);
-    },
+          timeout, semaphore, fence, index); },
     .present = [](void* context, VkQueue queue, const VkPresentInfoKHR* info, const SdkConfiguration* config) noexcept {
       if (!context || !info || info->swapchainCount != 1 || !config) return VK_ERROR_INITIALIZATION_FAILED;
       try {
         return static_cast<Swapchain*>(context)->Present(queue, *info, *config);
       } catch (...) {
         return VK_ERROR_UNKNOWN;
-      }
-    },
+      } },
     .hdr = [](void* context, const VkHdrMetadataEXT* metadata) noexcept {
       auto* owner = static_cast<Swapchain*>(context);
-      owner->sdk.setHdrMetadata(owner->device.device, metadata);
-    },
+      owner->sdk.setHdrMetadata(owner->device.device, metadata); },
     .wait = [](void* context) noexcept {
       auto* owner = static_cast<Swapchain*>(context);
       const WindowWorkScope scoped(owner->work.get());
-      return owner->sdk.waitForPresents();
-    },
+      return owner->sdk.waitForPresents(); },
     .counts = [](void* context, SdkPresentCounts* output) noexcept {
       const auto* owner = static_cast<Swapchain*>(context);
       *output = {.base = owner->base_count.load(std::memory_order_relaxed),
           .generated = owner->generated_count.load(std::memory_order_relaxed),
-          .native_result = owner->native_result.load(std::memory_order_relaxed)};
-    },
+          .native_result = owner->native_result.load(std::memory_order_relaxed)}; },
     .release_device = [](VkDevice device) noexcept { Unregister(device); }};
 
 }  // namespace renodx::addons::dlss5::temporal_backend::vulkan::sdk

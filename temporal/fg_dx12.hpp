@@ -19,6 +19,8 @@
 #include <vector>
 
 #include "../temporal_fg_api.hpp"
+#include "ffx_pacing_settings.hpp"
+#include "fg_ui_composition_dx12.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::fg_dx12 {
 using Microsoft::WRL::ComPtr;
@@ -30,11 +32,17 @@ inline FfxApiResource Resource(ID3D12Resource* image, uint32_t state) {
           .state = state};
 }
 
+struct HostGuiTexture {
+  ComPtr<ID3D12Resource> image;
+};
+
 struct Slot {
   ComPtr<ID3D12CommandAllocator> allocator;
   ComPtr<ID3D12GraphicsCommandList> commands;
   ComPtr<ID3D12Resource> color;
   ComPtr<ID3D12Resource> motion, depth, ui;
+  std::shared_ptr<HostGuiTexture> interpolation_gui;
+  fg_ui_composition::Binding gui_binding;
   uint64_t value = 0;
   uint64_t backend_sequence = 0, source_epoch = 0, source_sequence = 0, color_version = 0;
   D3D12_RESOURCE_STATES color_state = D3D12_RESOURCE_STATE_COMMON;
@@ -92,11 +100,17 @@ struct Window {
   ffxCreateBackendDX12Desc backend_description{};
   ffxCreateContextDescFrameGeneration generation_description{};
   std::vector<Slot> slots;
+  fg_ui_composition::Compositor gui_compositor;
+  std::vector<std::shared_ptr<HostGuiTexture>> gui_textures;
+  std::shared_ptr<HostGuiTexture> pending_gui, accepted_gui;
+  bool prior_separate_gui = false, gui_compositor_ready = false;
+  bool gui_composition_fault = false;  // Protected by observation_mutex.
   uint64_t submitted = 0, warm_sources = 0;
   uint32_t maximum_render_width = 0, maximum_render_height = 0;
   uint64_t source_epoch = 0, source_sequence = 0;
   bool history_valid = false, inverted_depth = true, primary_owned = true, prior_nr_edited = false;
   bool provider_configured = false, media_ui_registered = false;
+  ffx_pacing::Application pacing;
   DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   WindowObserverDx12 observer = nullptr;
   void* observer_context = nullptr;
@@ -121,15 +135,36 @@ struct Window {
     return true;
   }
 
+  uint32_t ConfigureGeneration(const ffxConfigureDescFrameGeneration& configuration) {
+    const bool owns_pacer = swapchain_context != nullptr && swapchain != nullptr && configuration.swapChain == swapchain
+                            && (configuration.flags & FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY) == 0;
+    if (owns_pacer && configuration.frameGenerationEnabled) {
+      // A failed call may have reached the swapchain before reporting an error.
+      pacing.workers_active = true;
+    }
+    const auto result = configure(&generation_context, &configuration.header);
+    if (owns_pacer && !configuration.frameGenerationEnabled && result == FFX_API_RETURN_OK
+        && std::exchange(pacing.workers_active, false)
+        && pacing.receipt.result == ffx_pacing::Result::WAITING_FOR_INACTIVE) {
+      // The pinned SDK joins its pacing workers in the successful disable.
+      // This is the existing transition, not a new wait or feature reset.
+      ffx_pacing::ApplyDx12(&pacing, configure, &swapchain_context,
+                            pacing.receipt.application_generation, pacing.receipt.requested);
+    }
+    return result;
+  }
+
   void Disable() {
     history_valid = false;
     warm_sources = 0;
+    pending_gui.reset();
+    accepted_gui.reset();
     if (!provider_configured && !media_ui_registered) return;
     bool disabled = true;
     if (provider_configured && generation_context != nullptr) {
       const ffxConfigureDescFrameGeneration configuration{
           .header = {.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION}, .swapChain = swapchain, .frameGenerationEnabled = false, .flags = (swapchain == nullptr ? uint32_t(FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY) : 0u), .frameID = status.backend_sequence};
-      disabled = configure(&generation_context, &configuration.header) == FFX_API_RETURN_OK;
+      disabled = ConfigureGeneration(configuration) == FFX_API_RETURN_OK;
     }
     if (swapchain_context != nullptr) {
       const ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12 empty_ui{
@@ -222,6 +257,9 @@ struct Window {
       window_bytes = device->GetResourceAllocationInfo(0, 1, &color_description).SizeInBytes * candidate_slots.size()
                      + device->GetResourceAllocationInfo(0, 1, &output_description).SizeInBytes;
       slots = std::move(candidate_slots);
+      gui_textures.clear();
+      gui_compositor = {};
+      gui_compositor_ready = false;
       reset_output = std::move(candidate_output);
       reset_state = D3D12_RESOURCE_STATE_COMMON;
     }
@@ -244,6 +282,7 @@ struct Window {
   }
 
   ~Window() {
+    pacing.receipt = {};
     Disable();
     Wait();
     if (generation_context != nullptr) destroy(&generation_context, nullptr);
@@ -330,11 +369,29 @@ static ffxReturnCode_t Present(ffxCallbackDescFrameGenerationPresent* parameters
   transition(destination, D3D12_RESOURCE_STATE_COPY_DEST, destination_state);
   WindowObservationDx12 observation{.commands = commands, .color = destination, .color_state = destination_state, .backend_sequence = parameters->frameID, .generated = parameters->isGeneratedFrame};
   {
-    std::shared_lock lock(window->observation_mutex);
+    std::unique_lock lock(window->observation_mutex);
     const auto slot = std::find_if(window->slots.begin(), window->slots.end(), [&](const auto& value) {
       return value.backend_sequence == parameters->frameID;
     });
     if (slot != window->slots.end()) {
+      if (parameters->isGeneratedFrame && slot->interpolation_gui != nullptr) {
+        const auto& bounds = window->description;
+        const auto composited = window->gui_compositor.RecordGenerated(
+            {.commands = commands, .destination = destination, .destination_state = destination_state,
+             .layer = slot->interpolation_gui->image.Get(),
+             .destination_rect = {.width = bounds.Width, .height = bounds.Height}},
+            &slot->gui_binding);
+        if (composited.result == fg_ui_composition::Result::RECORDED) {
+          // The SDK submits this private direct list immediately after the
+          // callback. Its replacement-buffer fence owns slot reuse.
+          slot->gui_binding.CommitSubmitted();
+        } else {
+          // The pinned SDK does not cancel a physical Present when a late
+          // presentation callback reports an error. Recover before enqueuing
+          // further I work; do not describe this one as successfully layered.
+          window->gui_composition_fault = true;
+        }
+      }
       observation.source_epoch = slot->source_epoch;
       observation.source_sequence = slot->source_sequence;
       observation.color_version = slot->color_version;
@@ -396,9 +453,10 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
   }
 }
 
-extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalPrepareWindowDx12(
+static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHostGuiDx12(
     void* context, const renodx::addons::dlss5::temporal_backend::WindowFrameDx12* frame,
-    renodx::addons::dlss5::temporal_backend::WindowReceiptDx12* receipt) noexcept {
+    renodx::addons::dlss5::temporal_backend::WindowReceiptDx12* receipt,
+    ID3D12Resource* scene_without_gui, ID3D12Resource* host_gui_layer) noexcept {
   using namespace renodx::addons::dlss5::temporal_backend;
   if (context == nullptr || frame == nullptr || receipt == nullptr) return WindowResult::INVALID_INPUT;
   *receipt = {};
@@ -406,6 +464,7 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
     auto* window = static_cast<fg_dx12::Window*>(context);
     std::unique_lock control_lock(window->control_mutex);
     window->media_present = {};
+    window->pending_gui.reset();
     bool completed = false;
     const auto settle = [&](int*) { if (!completed) window->Disable(); };
     int settle_key = 0;
@@ -499,7 +558,7 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
                                                      .swapChain = window->swapchain,
                                                      .frameGenerationEnabled = false,
                                                      .frameID = window->status.backend_sequence};
-      window->configure(&window->generation_context, &repeated.header);
+      window->ConfigureGeneration(repeated);
       *receipt = window->receipt;
       receipt->result = WindowResult::REPEATED;
       receipt->generation_scheduled = false;
@@ -539,12 +598,70 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
     // The SDK blocks before handing this application buffer out again, after
     // its previous physical use. This slot follows that same buffer lifetime.
     if (window->fence->GetCompletedValue() < slot.value) return WindowResult::FAILED;
-    const bool reset = !window->history_valid || frame->discontinuity || frame->source_epoch != window->source_epoch
+    {
+      std::unique_lock lock(window->observation_mutex);
+      if (slot.gui_binding.recorded && !slot.gui_binding.RetireCompleted()) return WindowResult::FAILED;
+      slot.interpolation_gui.reset();
+      if (std::exchange(window->gui_composition_fault, false)) {
+        receipt->result = WindowResult::HOST_GUI_FAILED;
+        return receipt->result;
+      }
+    }
+    std::shared_ptr<fg_dx12::HostGuiTexture> current_gui;
+    const bool gui_capture = !media && frame->ui == nullptr
+                             && scene_without_gui != nullptr && host_gui_layer != nullptr;
+    if (gui_capture) {
+      const auto scene = scene_without_gui->GetDesc();
+      const auto layer = host_gui_layer->GetDesc();
+      if (scene.Width == color.Width && scene.Height == color.Height && scene.Format == color.Format
+          && layer.Width == color.Width && layer.Height == color.Height && layer.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        if (!window->gui_compositor_ready) {
+          std::unique_lock lock(window->observation_mutex);
+          window->gui_compositor_ready = window->gui_compositor.Initialize(window->device.Get(), color.Format)
+                                             .result == fg_ui_composition::Result::READY;
+        }
+        if (window->gui_compositor_ready) {
+          const auto available = std::find_if(window->gui_textures.begin(), window->gui_textures.end(),
+                                              [](const auto& texture) { return texture.use_count() == 1; });
+          if (available != window->gui_textures.end()) {
+            current_gui = *available;
+          } else if (window->gui_textures.size() < window->slots.size() + 1) {
+            auto snapshot = std::make_shared<fg_dx12::HostGuiTexture>();
+            const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+            auto snapshot_description = layer;
+            snapshot_description.Flags = D3D12_RESOURCE_FLAG_NONE;
+            if (SUCCEEDED(window->device->CreateCommittedResource(
+                    &heap, D3D12_HEAP_FLAG_NONE, &snapshot_description, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    nullptr, IID_PPV_ARGS(&snapshot->image)))) {
+              const auto bytes = window->device->GetResourceAllocationInfo(0, 1, &snapshot_description).SizeInBytes;
+              window->gui_textures.push_back(snapshot);
+              current_gui = std::move(snapshot);
+              std::unique_lock lock(window->observation_mutex);
+              window->status.gpu_memory_bytes += bytes;
+            }
+          }
+        }
+      }
+    }
+    if (gui_capture && current_gui == nullptr) {
+      // The already closed application B remains on this same window. Do not
+      // feed its baked GUI into FI just because separate allocation failed.
+      receipt->result = WindowResult::HOST_GUI_FAILED;
+      return receipt->result;
+    }
+    const bool separate_gui = current_gui != nullptr;
+    const bool reset = separate_gui != window->prior_separate_gui
+                       || !window->history_valid || frame->discontinuity || frame->source_epoch != window->source_epoch
                        || frame->source_sequence != window->source_sequence + 1 || frame->nr_edited != window->prior_nr_edited
                        || media != window->prior_media || (media && frame->media.clock != window->prior_media_clock);
     if (reset) {
       window->Disable();
       window->Wait();
+    }
+    if (separate_gui && !reset && window->warm_sources >= 6 && window->accepted_gui != nullptr
+        && window->gui_compositor.ReserveDescriptors(&slot.gui_binding).result != fg_ui_composition::Result::READY) {
+      receipt->result = WindowResult::HOST_GUI_FAILED;
+      return receipt->result;
     }
     Microsoft::WRL::ComPtr<ID3D12Resource> application_buffer;
     if (FAILED(window->swapchain->GetBuffer(index, IID_PPV_ARGS(&application_buffer)))
@@ -558,16 +675,30 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
     slot.motion = frame->motion;
     slot.depth = frame->depth;
     slot.ui = frame->ui;
-    transition(frame->final_color, frame->color_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    auto* estimation_color = frame->final_color;
+    auto estimation_color_state = frame->color_state;
+    if (separate_gui) {
+      estimation_color = scene_without_gui;
+      estimation_color_state = D3D12_RESOURCE_STATE_COMMON;
+      transition(host_gui_layer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      transition(current_gui->image.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+      slot.commands->CopyResource(current_gui->image.Get(), host_gui_layer);
+      transition(current_gui->image.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+      transition(host_gui_layer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    }
+    transition(estimation_color, estimation_color_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
     transition(slot.color.Get(), slot.color_state, D3D12_RESOURCE_STATE_COPY_DEST);
-    slot.commands->CopyResource(slot.color.Get(), frame->final_color);
-    transition(frame->final_color, D3D12_RESOURCE_STATE_COPY_SOURCE, frame->color_state);
+    slot.commands->CopyResource(slot.color.Get(), estimation_color);
+    transition(estimation_color, D3D12_RESOURCE_STATE_COPY_SOURCE, estimation_color_state);
     transition(slot.color.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (application_buffer.Get() != frame->final_color) {
       transition(application_buffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
-      transition(slot.color.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-      slot.commands->CopyResource(application_buffer.Get(), slot.color.Get());
-      transition(slot.color.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      // The physical B remains the complete, once-composited host color.
+      auto* base = (separate_gui ? frame->final_color : slot.color.Get());
+      const auto base_state = (separate_gui ? frame->color_state : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      transition(base, base_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      slot.commands->CopyResource(application_buffer.Get(), base);
+      transition(base, D3D12_RESOURCE_STATE_COPY_SOURCE, base_state);
       transition(application_buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
     }
     uint64_t backend_sequence = 0;
@@ -578,6 +709,7 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
       slot.source_epoch = frame->source_epoch;
       slot.source_sequence = frame->source_sequence;
       slot.color_version = frame->color_version;
+      if (separate_gui) slot.interpolation_gui = window->accepted_gui;
     }
     const ffxDispatchDescFrameGenerationPrepare prepare{
         .header = {.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE}, .frameID = backend_sequence, .commandList = slot.commands.Get(), .renderSize = {static_cast<uint32_t>(motion.Width), motion.Height}, .jitterOffset = {frame->jitter_x, frame->jitter_y}, .motionVectorScale = {frame->motion_scale_x, frame->motion_scale_y}, .frameTimeDelta = frame->frame_time_ms, .cameraNear = frame->near_plane, .cameraFar = frame->far_plane, .cameraFovAngleVertical = frame->vertical_fov, .viewSpaceToMetersFactor = frame->world_units_to_meters, .depth = fg_dx12::Resource(frame->depth, FFX_API_RESOURCE_STATE_COMPUTE_READ), .motionVectors = fg_dx12::Resource(frame->motion, FFX_API_RESOURCE_STATE_COMPUTE_READ)};
@@ -591,7 +723,7 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
     const ffxConfigureDescFrameGeneration configuration{
         .header = {.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION}, .swapChain = window->swapchain, .presentCallback = (!media && frame->ui == nullptr ? fg_dx12::Present : nullptr), .presentCallbackUserContext = window, .frameGenerationCallback = fg_dx12::Generate, .frameGenerationCallbackUserContext = window, .frameGenerationEnabled = generate, .allowAsyncWorkloads = false, .generationRect = {0, 0, static_cast<int32_t>(color.Width), static_cast<int32_t>(color.Height)}, .frameID = backend_sequence};
     window->provider_configured = true;
-    uint32_t code = window->configure(&window->generation_context, &configuration.header);
+    uint32_t code = window->ConfigureGeneration(configuration);
     if (code == FFX_API_RETURN_OK) code = window->dispatch(&window->generation_context, &prepare.header);
     const ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12 ui{
         .header = {.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_REGISTERUIRESOURCE_DX12},
@@ -623,6 +755,8 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
     window->source_epoch = frame->source_epoch;
     window->source_sequence = frame->source_sequence;
     window->prior_nr_edited = frame->nr_edited;
+    window->prior_separate_gui = separate_gui;
+    window->pending_gui = std::move(current_gui);
     window->prior_media = media;
     window->prior_media_clock = frame->media.clock;
     window->history_valid = true;
@@ -657,6 +791,12 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
   } catch (...) {
     return WindowResult::FAILED;
   }
+}
+
+extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalPrepareWindowDx12(
+    void* context, const renodx::addons::dlss5::temporal_backend::WindowFrameDx12* frame,
+    renodx::addons::dlss5::temporal_backend::WindowReceiptDx12* receipt) noexcept {
+  return PrepareWindowWithHostGuiDx12(context, frame, receipt, nullptr, nullptr);
 }
 
 extern "C" __declspec(dllexport) HRESULT NexusTemporalPresentWindowDx12(
@@ -792,6 +932,7 @@ extern "C" __declspec(dllexport) void NexusTemporalObserveWindowPresentDx12(void
   window->status.last_present_result = result;
   if (result == S_OK) {
     ++window->status.accepted_app_presents;
+    window->accepted_gui = std::move(window->pending_gui);
     const auto& pending = window->media_present;
     const auto& source = pending.source;
     if (!source.SameTimeline(window->accepted_media) || source.sequence != window->accepted_media.sequence) {
@@ -802,6 +943,8 @@ extern "C" __declspec(dllexport) void NexusTemporalObserveWindowPresentDx12(void
     }
     window->media_present = {};
   } else if (result != DXGI_ERROR_WAS_STILL_DRAWING) {
+    window->pending_gui.reset();
+    window->accepted_gui.reset();
     window->media_present = {};
     window->accepted_media = {};
   }
@@ -938,3 +1081,23 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
 extern "C" __declspec(dllexport) void NexusTemporalDestroyGeneratorDx12(void* context) noexcept {
   delete static_cast<renodx::addons::dlss5::temporal_backend::fg_dx12::Window*>(context);
 }
+
+namespace renodx::addons::dlss5::temporal_backend::fg_dx12 {
+
+inline ffx_pacing::Result ApplyOwnedPacing(const WindowFunctionsDx12& functions, void* context,
+                                           uint64_t generation, const ffx_pacing::Settings& settings,
+                                           ffx_pacing::Receipt* receipt) {
+  if (context == nullptr || functions.create != &NexusTemporalCreateWindowDx12
+      || functions.prepare != &NexusTemporalPrepareWindowDx12 || functions.present != &NexusTemporalPresentWindowDx12
+      || functions.disable != &NexusTemporalDisableWindowDx12 || functions.destroy != &NexusTemporalDestroyWindowDx12
+      || functions.begin_resize != &NexusTemporalBeginWindowResizeDx12
+      || functions.end_resize != &NexusTemporalEndWindowResizeDx12) return ffx_pacing::Result::UNAVAILABLE;
+  auto* window = static_cast<Window*>(context);
+  std::unique_lock lock(window->control_mutex);
+  const auto result = ffx_pacing::ApplyDx12(&window->pacing, window->configure, &window->swapchain_context,
+                                            generation, settings);
+  *receipt = window->pacing.receipt;
+  return result;
+}
+
+}  // namespace renodx::addons::dlss5::temporal_backend::fg_dx12

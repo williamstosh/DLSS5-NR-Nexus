@@ -70,34 +70,39 @@ struct MonitorCadence {
   output_framerate::Source fps_output_source = output_framerate::Source::NONE;
   uint64_t fps_output_generation = 0;
   uint64_t fps_output_serial = 0;
-  const char* fps_label = "FPS";
+  const char* fps_label = "Game FPS";
   const char* fps_tip = ui::frame_metrics::SourceTip(ui::frame_metrics::Source::NONE);
 
-  void FormatRate(const output_framerate::Snapshot& output, const ui::frame_metrics::Sample& frame_sample) {
+  static bool HasGameBaseRate(const output_framerate::Snapshot& output) {
+    return output.available && output.source == output_framerate::Source::PRESENT
+        && std::isfinite(output.fps) && output.fps > 0.;
+  }
+
+  void FormatRate(const output_framerate::Snapshot& output, const ui::frame_metrics::Sample& frame_sample,
+                  double displayed = 0.) {
     text.clear();
-    fps_label = "FPS";
-    fps_tip = ui::frame_metrics::SourceTip(frame_sample.valid ? frame_sample.source : ui::frame_metrics::Source::NONE);
-    if (output.available && std::isfinite(output.fps) && output.fps > 0.) {
-      char value[32];
-      std::snprintf(value, sizeof(value), "%.0f", output.fps);
-      text = value;
+    fps_tip = ui::frame_metrics::SourceTip(ui::frame_metrics::Source::NONE);
+    double fps = 0.;
+    if (std::isfinite(displayed) && displayed > 0.) {
+      fps = displayed;
+      fps_tip = "Displayed output FPS";
+    } else if (HasGameBaseRate(output)) {
+      fps = output.fps;
       fps_tip = output_framerate::SourceText(output.source);
-      if (output.source == output_framerate::Source::PRESENT) {
-        fps_label = "Game FPS";
-      }
-    } else if (frame_sample.valid) {
+    } else if (frame_sample.valid && frame_sample.source == ui::frame_metrics::Source::PRESENT) {
+      fps = frame_sample.Fps();
+      fps_tip = ui::frame_metrics::SourceTip(frame_sample.source);
+    }
+    if (std::isfinite(fps) && fps > 0.) {
       char value[32];
-      std::snprintf(value, sizeof(value), "%.0f", frame_sample.Fps());
+      std::snprintf(value, sizeof(value), "%.0f", fps);
       text = value;
-      if (frame_sample.source == ui::frame_metrics::Source::PRESENT) {
-        fps_label = "Game FPS";
-      }
     }
   }
 };
 inline thread_local MonitorCadence monitor_cadence;
 
-// FPS prefers the output estimate; raw interval samples retain Present cadence.
+// FPS tracks application frames only; the separate interval graph can fall back to ImGui cadence.
 // Both use only the selected runtime's device/backbuffer identity.
 inline void UpdateMonitorCadence(reshade::api::effect_runtime* runtime) {
   const auto owner = monitor_runtime.load();
@@ -129,7 +134,7 @@ inline void UpdateMonitorCadence(reshade::api::effect_runtime* runtime) {
   pacing_lock.unlock();
   const auto selected = ui::frame_metrics::Select(cadence.present.Read(now), cadence.fallback.Read(now), target, now);
   const auto output = output_framerate::Read(cadence.output, now);
-  const bool output_available = output.available && std::isfinite(output.fps) && output.fps > 0.;
+  const bool output_available = MonitorCadence::HasGameBaseRate(output);
   const bool fps_changed = output_available != cadence.fps_uses_output
       || (output_available && (output.output != cadence.fps_output
           || output.source != cadence.fps_output_source
@@ -157,14 +162,15 @@ inline void UpdateMonitorCadence(reshade::api::effect_runtime* runtime) {
       if (sample.generation != selected.generation || sample.identity != selected.identity) continue;
       monitor_history.values.Add(ui::MonitorMetric::INTERVAL, sample.time_ns, sample.raw_interval_ms, sample.valid);
       if (!output_available) {
-        monitor_history.values.Add(ui::MonitorMetric::FPS, sample.time_ns, sample.Fps(), sample.valid);
+        monitor_history.values.Add(ui::MonitorMetric::FPS, sample.time_ns, sample.Fps(),
+                                   sample.valid && sample.source == ui::frame_metrics::Source::PRESENT);
       }
     }
     if (!selected.valid) {
       monitor_history.values.Add(ui::MonitorMetric::INTERVAL, now, 0.f, false);
-      if (!output_available) {
-        monitor_history.values.Add(ui::MonitorMetric::FPS, now, 0.f, false);
-      }
+    }
+    if (!output_available && (!selected.valid || selected.source != ui::frame_metrics::Source::PRESENT)) {
+      monitor_history.values.Add(ui::MonitorMetric::FPS, now, 0.f, false);
     }
     if (output_available && (fps_changed || record_changed || output.window_serial != cadence.fps_output_serial)) {
       monitor_history.values.Add(ui::MonitorMetric::FPS, now, static_cast<float>(output.fps), true, false, true);
@@ -401,6 +407,18 @@ inline void NotifyCompletedModelAdjustments(int64_t now) {
 inline void (*monitor_snapshot_before_lock)() = nullptr;
 #endif
 
+inline double MonitorSdkOutputEstimate(const output_framerate::Snapshot& rate) {
+  using output_framerate::Source;
+  if (!rate.available || (rate.source != Source::XEFG_STATUS && rate.source != Source::NATIVE_STATE)
+      || !std::isfinite(rate.fps) || rate.fps <= 0.) return 0.;
+  return rate.fps;
+}
+
+inline ui::MonitorOutputRates ReadIndependentMonitorRates(const output_framerate::PresenterCadence& cadence, int64_t now) {
+  return {.displayed = cadence.displayed.Read(now), .submitted = cadence.submitted.Read(now),
+          .accepted_multiplier = cadence.accepted.Read(now), .independent_attached = true};
+}
+
 inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     const std::optional<fg::xefg::StatusSnapshot>* observed_xefg = nullptr) {
   auto& cached = monitor_snapshot;
@@ -428,18 +446,49 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
           .display_source_generation;
     }
   }
-  monitor_cadence.FormatRate(output_rate, cached.frame);
+  ui::MonitorOutputRates output_rates{.sdk_estimate = MonitorSdkOutputEstimate(output_rate)};
+  std::optional<vk::PresentDlaaReceipt> vulkan_dlaa;
+  const bool fg_requested = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  const bool dlaa_requested = need_monitor && native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
+  if (owner != nullptr && (fg_requested || dlaa_requested)) {
+    const auto* device = owner->get_device();
+    if (device != nullptr && device->get_api() == reshade::api::device_api::vulkan && owner->get_back_buffer_count() != 0) {
+      const auto observation = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(device->get_native()),
+          reinterpret_cast<VkImage>(owner->get_current_back_buffer().handle));
+      if (fg_requested && observation.independent_attached) {
+        output_rates = {.submitted = observation.submitted_fps, .accepted_multiplier = observation.accepted_multiplier,
+                        .independent_attached = true};
+      }
+      if (dlaa_requested) vulkan_dlaa = observation.dlaa;
+    } else if (fg_requested && output) {
+      RuntimeTryLock lock(runtime_mutex);
+      if (lock.owns_lock()) {
+        const auto stream = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
+        if (stream != present_streams.end() && stream->second.application_output == output && stream->second.temporal_fg_owner) {
+          output_rates = ReadIndependentMonitorRates(stream->second.temporal_fg_cadence, now);
+        }
+      }
+    }
+  }
+  monitor_cadence.FormatRate(output_rate, cached.frame, output_rates.displayed);
   if (!frame_current && monitor_history.active && monitor_requested.load()) {
     monitor_history.values.Add(ui::MonitorMetric::INTERVAL, now, 0.f, false);
-    if (!output_rate.available) {
+    if (!MonitorCadence::HasGameBaseRate(output_rate)) {
       monitor_history.values.Add(ui::MonitorMetric::FPS, now, 0.f, false);
     }
   }
-  cached.summary.fps = monitor_cadence.text;
-  cached.monitor.summary.fps = monitor_cadence.text;
-  cached.summary.fps_label = cached.monitor.summary.fps_label = monitor_cadence.fps_label;
-  cached.summary.fps_tip = cached.monitor.summary.fps_tip = monitor_cadence.fps_tip;
-  cached.card.frame_ms = cached.monitor.card.frame_ms = (frame_current ? frame.interval_ms : 0.f);
+  const auto& previous_rates = cached.monitor.output_rates;
+  const bool display_measurement_changed = (previous_rates.displayed > 0.) != (output_rates.displayed > 0.)
+      || previous_rates.independent_attached != output_rates.independent_attached
+      || (previous_rates.accepted_multiplier > 0.) != (output_rates.accepted_multiplier > 0.);
+  const auto refresh_cadence = [&] {
+    cached.summary.fps = cached.monitor.summary.fps = monitor_cadence.text;
+    cached.summary.fps_label = cached.monitor.summary.fps_label = monitor_cadence.fps_label;
+    cached.summary.fps_tip = cached.monitor.summary.fps_tip = monitor_cadence.fps_tip;
+    cached.card.frame_ms = cached.monitor.card.frame_ms = (frame_current ? frame.interval_ms : 0.f);
+    cached.monitor.output_rates = output_rates;
+  };
+  refresh_cadence();
   const auto key = MonitorSnapshotKey(output);
   const auto xefg = (observed_xefg != nullptr ? *observed_xefg : ReadSelectedXefgStatus());
   // Entering a proven next frame does not invalidate the already checked
@@ -452,7 +501,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       || cached.xefg_status != card_status;
   const bool edit_reuse_changed = need_monitor && cached.edit_reuse_revision
       != present_edit_reuse_monitor_revision.load(std::memory_order_acquire);
-  if (!changed && !edit_reuse_changed && (!need_monitor || cached.complete)
+  if (!changed && !display_measurement_changed && !edit_reuse_changed && (!need_monitor || cached.complete)
       && now <= cached.valid_until_ns && now >= cached.attempted_ns
       && now - cached.attempted_ns < kMonitorRefreshNs) return cached;
   if (changed || now > cached.valid_until_ns
@@ -466,10 +515,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       monitor_history.values.ClearCadence();
       monitor_history.values.ClearGpu();
     }
-    cached.summary.fps = cached.monitor.summary.fps = monitor_cadence.text;
-    cached.summary.fps_label = cached.monitor.summary.fps_label = monitor_cadence.fps_label;
-    cached.summary.fps_tip = cached.monitor.summary.fps_tip = monitor_cadence.fps_tip;
-    cached.card.frame_ms = cached.monitor.card.frame_ms = (frame_current ? frame.interval_ms : 0.f);
+    refresh_cadence();
   }
   cached.key = key;
   cached.output = output;
@@ -696,17 +742,20 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   summary.fg = "—";
   char multiplier[96]{};
   char multiplier_detail[96]{};
-  if (output_rate.fg_off) {
+  const bool independent = output_rates.independent_attached;
+  const double observed_multiplier = (independent ? output_rates.accepted_multiplier : output_rate.observed_multiplier);
+  if ((!independent && output_rate.fg_off)
+      || (independent && independent_fg == temporal_backend::WindowResult::DISABLED)) {
     summary.fg = ui::Tr("Not enabled");
-  } else if (output_rate.observed_multiplier > 0.) {
-    std::snprintf(multiplier_detail, sizeof(multiplier_detail), ui::Tr("Observed ~%.1fx"), output_rate.observed_multiplier);
-    const double rounded = std::round(output_rate.observed_multiplier);
-    if (std::abs(output_rate.observed_multiplier - rounded) < .05) {
+  } else if (observed_multiplier > 0.) {
+    std::snprintf(multiplier_detail, sizeof(multiplier_detail), ui::Tr("Observed ~%.1fx"), observed_multiplier);
+    const double rounded = std::round(observed_multiplier);
+    if (std::abs(observed_multiplier - rounded) < .05) {
       std::snprintf(multiplier, sizeof(multiplier), "%.0fx", rounded);
     } else {
-      std::snprintf(multiplier, sizeof(multiplier), "%.1fx", output_rate.observed_multiplier);
+      std::snprintf(multiplier, sizeof(multiplier), "%.1fx", observed_multiplier);
     }
-  } else if (output_rate.dynamic) {
+  } else if (independent || output_rate.dynamic) {
     summary.fg = "—";
   } else if (output_rate.requested_multiplier > 1) {
     std::snprintf(multiplier, sizeof(multiplier), "%ux", output_rate.requested_multiplier);
@@ -718,15 +767,20 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   if (multiplier[0] != 0) {
     summary.fg = multiplier;
   }
-  summary.fg_tip = ui::Tr(output_framerate::SourceText(output_rate.source));
+  summary.fg_tip = ui::Tr(independent ? "Submitted FPS" : output_framerate::SourceText(output_rate.source));
   if (multiplier_detail[0] != 0) {
     summary.fg_tip += std::string("\n") + multiplier_detail;
   }
-  if (independent_fg || (independent_requested && !output_rate.fg_off && !output_rate.dynamic && multiplier[0] == 0)) {
-    summary.fg = ui::Tr(independent_fg && *independent_fg != temporal_backend::WindowResult::WARMING
-        ? IndependentFgStatusText(*independent_fg) : "Pending confirmation");
-    summary.fg_tip = std::string(ui::Tr("Independent frame generation")) + "\n"
-        + ui::Tr("FG output rate is unknown");
+  if (independent && multiplier[0] == 0) {
+    if (independent_fg != temporal_backend::WindowResult::DISABLED) {
+      summary.fg = ui::Tr("Pending confirmation");
+    }
+    summary.fg_tip = ui::Tr(independent_fg && *independent_fg != temporal_backend::WindowResult::READY
+        ? IndependentFgStatusText(*independent_fg) : "FG output rate is unknown");
+  } else if (!independent && independent_requested && !output_rate.fg_off
+      && !output_rate.dynamic && multiplier[0] == 0) {
+    summary.fg = ui::Tr("Pending confirmation");
+    summary.fg_tip = std::string(ui::Tr("Independent frame generation")) + "\n" + ui::Tr("FG output rate is unknown");
   }
   summary.gpu_reference = gpu_total.reference;
   if (gpu_total.reference) {
@@ -743,8 +797,41 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   }
   summary.resolution = ui::Tr("Pending confirmation");
   summary.resolution_tip = ui::Tr("No current completed sample");
-  ui::MonitorInputs monitor{.card = card, .now_ns = now};
+  ui::MonitorInputs monitor{.card = card, .now_ns = now, .output_rates = output_rates};
   monitor.summary = summary;
+  if (dlaa_requested) {
+    const auto selected = std::ranges::find_if(present_streams, [&](const auto& entry) {
+      return output && entry.second.application_output == output;
+    });
+    const char* status = "No DLAA color input on this output";
+    if (vulkan_dlaa.has_value()) {
+      const auto& dlaa = *vulkan_dlaa;
+      const std::string_view reason = (dlaa.status.reason != nullptr ? dlaa.status.reason : "");
+      if (dlaa.accepted_ns > 0 && now >= dlaa.accepted_ns && now - dlaa.accepted_ns <= ui::RecentHealthWindow::kStaleNs) {
+        status = (dlaa.experimental_jitter ? "Active (experimental)" : "Active");
+      } else if (reason == "vulkan_dlaa_device_restart_required" || reason == "vulkan_dlaa_requires_device_restart") {
+        status = "Restart the game.";
+      } else if (reason == "official_vulkan_sr_unavailable") {
+        status = "Official DLSS Super Resolution runtime unavailable";
+      } else if (reason == "current_guides_not_ready") {
+        status = "Waiting for motion and depth";
+      } else if (dlaa.status.result == native_dlaa::ResultVk::BUSY || dlaa.status.result == native_dlaa::ResultVk::READY) {
+        status = "Pending confirmation";
+      }
+    } else if (selected != present_streams.end()) {
+      const auto& dlaa = selected->second.dlaa;
+      if (dlaa.accepted && now >= dlaa.accepted_ns && now - dlaa.accepted_ns <= ui::RecentHealthWindow::kStaleNs) {
+        status = (dlaa.experimental_jitter ? "Active (experimental)" : "Active");
+      } else if (dlaa.status.reason != nullptr && std::string_view(dlaa.status.reason) == "official_sr_unavailable") {
+        status = "Official DLSS Super Resolution runtime unavailable";
+      } else if (dlaa.status.reason != nullptr && std::string_view(dlaa.status.reason) == "current_guides_not_ready") {
+        status = "Waiting for motion and depth";
+      } else if (dlaa.status.result == native_dlaa::Result::BUSY || dlaa.status.result == native_dlaa::Result::READY) {
+        status = "Pending confirmation";
+      }
+    }
+    monitor.dlaa = ui::Tr(status);
+  }
   if (need_monitor) {
     if (edit_reuse_enabled.load()) {
       MonitorEditReuseResult observed;

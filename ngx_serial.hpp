@@ -81,6 +81,7 @@ inline std::atomic_uint64_t present_busy{0};
 inline std::atomic_uint64_t present_retried{0};
 
 inline thread_local uint32_t depth = 0;
+inline thread_local uint32_t owned_present_turns = 0;
 
 // Around one NGX call that passes through a detour.  Nested calls on the
 // same thread (a chain, the addon's own call inside a Present turn) only
@@ -137,13 +138,19 @@ auto Serialized(Fn* real) noexcept {
 // if it cannot acquire the lock or is waiting for unprotected calls to drain.
 class PresentTurn {
  public:
-  explicit PresentTurn(bool force = false) noexcept : forced_(force) {
+  explicit PresentTurn(bool force = false, std::chrono::milliseconds budget = kPresentWait) noexcept : forced_(force) {
     if (forced_) forced_turns.fetch_add(1);
-    const auto deadline = std::chrono::steady_clock::now() + kPresentWait;
+    if (owned_present_turns != 0 && mutex.try_lock()) {
+      ++owned_present_turns;
+      owns_ = true;
+      return;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + budget;
     bool retried = false;
     do {
       if (!mutex.try_lock_until(deadline)) break;
       if (unlocked_in_flight.load() == 0) {
+        ++owned_present_turns;
         owns_ = true;
         if (retried) present_retried.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -162,7 +169,10 @@ class PresentTurn {
     present_busy.fetch_add(1, std::memory_order_relaxed);
   }
   ~PresentTurn() {
-    if (owns_) mutex.unlock();
+    if (owns_) {
+      --owned_present_turns;
+      mutex.unlock();
+    }
     if (forced_) forced_turns.fetch_sub(1);
   }
   PresentTurn(const PresentTurn&) = delete;

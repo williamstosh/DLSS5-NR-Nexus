@@ -2,9 +2,20 @@
 #pragma once
 
 // Included in the Vulkan owner namespace after the core's loader contracts.
+struct DlaaLoaderContext {
+  VkInstance instance = VK_NULL_HANDLE;
+  VkPhysicalDevice physical = VK_NULL_HANDLE;
+  PFN_vkGetInstanceProcAddr get_instance_proc = nullptr;
+};
+
 struct NativeWsiDevice {
   temporal::vulkan::DeviceDispatch dispatch;
   std::unordered_map<std::string_view, PFN_vkVoidFunction> other;
+  DlaaLoaderContext sr_loader;
+  std::atomic_bool sr_loader_ready{false};
+  HMODULE sr_observed_since_creation = nullptr;
+  bool sr_worker_available = false;
+  std::atomic_bool sr_retiring{false};
 };
 
 struct NativeWsiHook {
@@ -35,6 +46,8 @@ struct PendingDeviceCreation {
   std::span<const std::string> required;
   std::span<const VkExtensionProperties> available;
   std::span<const VkQueueFamilyProperties> families;
+  std::span<const std::string> dlaa_extensions;
+  temporal::vulkan::DlaaDeviceAvailability dlaa = temporal::vulkan::DlaaDeviceAvailability::NOT_REQUESTED;
   bool reserve = false;
   bool timeline_available = false;
   std::unique_ptr<temporal::vulkan::DeviceCreation> native;
@@ -60,6 +73,19 @@ inline VkResult VKAPI_CALL HookedNextCreateDevice(VkPhysicalDevice physical, con
     }
     creation.AddExtensions(required, pending->available);
     creation.ReservePresentationQueues(pending->families, reserve);
+    using Dlaa = temporal::vulkan::DlaaDeviceAvailability;
+    if (pending->dlaa == Dlaa::READY) {
+      // These are independent Feature1 requirements, not part of Feature18's
+      // extension list. An incomplete SR contract must not change app creation.
+      if (creation.game_family != UINT32_MAX && creation.StorageWritesWithoutFormat()
+          && std::ranges::all_of(pending->dlaa_extensions, [&](const auto& name) {
+               return creation.ExposesExtension(name, pending->available);
+             })) {
+        creation.AddExtensions(pending->dlaa_extensions, pending->available);
+      } else {
+        pending->dlaa = Dlaa::UNAVAILABLE;
+      }
+    }
   } catch (...) {
     pending->native.reset();
     return create(physical, info, allocator, output);

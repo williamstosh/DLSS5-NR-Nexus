@@ -350,6 +350,42 @@ using RecordMediaDx12Fn = Result (*)(void*, const FrameDx12*, const MediaTicketD
 using RetireMediaDx12Fn = void (*)(void*, uint64_t) noexcept;
 
 
+// Optional companion extensions. They do not change the base v4 frame ABI.
+struct CameraEstimateDx12 {
+  float view[16]{}, projection[16]{};
+  uint64_t epoch = 0, sequence = 0;
+  uint32_t visible_x = 0, visible_y = 0, visible_width = 0, visible_height = 0;
+  bool reset_history = false;
+};
+using EnableCameraDx12Fn = bool (*)(void*, const Shader*) noexcept;
+using CameraDeviceIdentityDx12 = DeviceIdentityDx12;
+using EnableCameraWithDeviceIdentityDx12Fn = bool (*)(void*, const Shader*, CameraDeviceIdentityDx12) noexcept;
+using EnableCameraWithDepthDomainDx12Fn = bool (*)(void*, const Shader*, const Shader*, CameraDeviceIdentityDx12) noexcept;
+using ReadCameraDx12Fn = bool (*)(void*, uint64_t, uint64_t, CameraEstimateDx12*) noexcept;
+enum class CameraReadStageDx12 : uint32_t {
+  INVALID_INPUT, DISABLED, NO_MATCHING_SAMPLE, PENDING, WRONG_FRAME, READBACK_FAILED, FIT_REJECTED, READY,
+  GATHER_RESOURCE_MISMATCH, DEPTH_DOMAIN_UNCONFIRMED, DEPTH_MAP_CONSUMER_REQUIRED, DEPTH_DOMAIN_REJECTED
+};
+enum class CameraFitCodeDx12 : uint32_t {
+  NOT_ATTEMPTED, READY, NO_PAIR, TOO_FEW_MATCHES, DEGENERATE_GEOMETRY, UNOBSERVABLE_CALIBRATION,
+  NON_RIGID_GEOMETRY, INCONSISTENT_PROJECTION, HELD_OUT_MISMATCH,
+  INVALID_MEASURED_PROJECTION, ESTIMATED_DEPTH_GAUGE, INVALID_CLIP_PROJECTION
+};
+// Optional status from the same consuming camera read. No extra GPU work or polling.
+struct CameraReadStatusDx12 {
+  CameraReadStageDx12 stage = CameraReadStageDx12::INVALID_INPUT;
+  CameraFitCodeDx12 fit_code = CameraFitCodeDx12::NOT_ATTEMPTED;
+  uint32_t fit_matches = 0, fit_inliers = 0;
+  uint32_t held_out_matches = 0, held_out_inliers = 0;
+  float held_out_p80_px = 0.f, held_out_p80_depth = 0.f;
+};
+using ReadCameraWithStatusDx12Fn = bool (*)(void*, uint64_t, uint64_t, CameraEstimateDx12*, CameraReadStatusDx12*) noexcept;
+struct CameraDepthMapDx12 {
+  float scale = 1.f, bias = 0.f;
+  bool Needed() const noexcept { return scale != 1.f || bias != 0.f; }
+};
+using ReadCameraWithDeviceDepthDx12Fn = bool (*)(void*, uint64_t, uint64_t, CameraEstimateDx12*, CameraReadStatusDx12*, CameraDepthMapDx12*) noexcept;
+using DiscardCameraDx12Fn = void (*)(void*, const FrameDx12*) noexcept;
 using CommitDx12Fn = void (*)(void*, const SubmittedDx12*) noexcept;
 using CreateDx12Fn = Result (*)(const CreateDx12*, void**) noexcept;
 using RecordDx12Fn = Result (*)(void*, const FrameDx12*, OutputDx12*) noexcept;

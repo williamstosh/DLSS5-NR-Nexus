@@ -27,6 +27,7 @@ function(nr_nexus_apply_version)
   set_property(TARGET dlss5 PROPERTY SOURCES "${nexus_sources}")
   target_sources(dlss5 PRIVATE "${nexus_root}/cmake/nexus-version.rc")
   target_include_directories(dlss5 SYSTEM PRIVATE
+    "${nexus_root}/.local/temporal/intel-xess-v3.0.2/inc"
     "${nexus_root}/.local/vulkan-headers/Vulkan-Headers-2cd90f9d20df57eac214c148f3aed885372ddcfe/include")
   option(NR_NEXUS_IME_DIAGNOSTICS "Enable the synthetic, opt-in IME research overlay" OFF)
   if(NR_NEXUS_IME_DIAGNOSTICS)
@@ -40,7 +41,36 @@ function(nr_nexus_apply_version)
     "VER_FILEVERSION=${nexus_major},${nexus_minor},${nexus_patch},0"
     "VER_FILEVERSION_STR=\"${nexus_version}\\0\""
     "$<$<CONFIG:Debug>:RENODX_DLSS5_DEBUG>")
-  target_link_libraries(dlss5 PRIVATE d3d12 dxgi mfuuid)
+  # The SDK and the add-on must share the process-gate implementation for NGX.
+  # Static libraries are build inputs only. No NVIDIA SR runtime is copied here.
+  set(nexus_ngx_lib "${nexus_root}/.local/temporal/nvidia-ngx-a291cc7/lib/Windows_x86_64/x64")
+  target_link_libraries(dlss5 PRIVATE d3d12 dxgi mfuuid
+    debug "${nexus_ngx_lib}/nvsdk_ngx_s_dbg.lib"
+    optimized "${nexus_ngx_lib}/nvsdk_ngx_s.lib")
+  # The ordinary HLSL embed builds DXIL. Use the same locked SPIR-V bytecode
+  # that exercises the native Vulkan image and feature contract.
+  set(nexus_dlaa_vk_dir "${CMAKE_CURRENT_BINARY_DIR}/nexus-dlaa-vulkan")
+  target_include_directories(dlss5 PRIVATE "${nexus_dlaa_vk_dir}")
+  foreach(entry IN ITEMS "prepare:cs_6_2" "pixel:ps_6_2" "vertex:vs_6_2")
+    string(REPLACE ":" ";" fields "${entry}")
+    list(GET fields 0 stage)
+    list(GET fields 1 profile)
+    set(shader "${nexus_root}/shaders/temporal_native_dlaa_vulkan_${stage}.${profile}.hlsl")
+    set(bytecode "${nexus_dlaa_vk_dir}/nexus_dlaa_vk_${stage}.spv")
+    set(header "${nexus_dlaa_vk_dir}/nexus_dlaa_vk_${stage}.h")
+    add_custom_command(OUTPUT "${header}" "${bytecode}"
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${nexus_dlaa_vk_dir}"
+      COMMAND "${DXC_BIN}" -spirv -fspv-target-env=vulkan1.1 -T "${profile}" -E main -WX -O3
+        -I "${nexus_root}/shaders" -fvk-t-shift 0 0 -fvk-u-shift 3 0 -fvk-b-shift 6 0
+        -Fo "${bytecode}" "${shader}"
+      COMMAND $<TARGET_FILE:embed_file> "${bytecode}" "${header}"
+      DEPENDS "${shader}" "${DXC_BIN}" embed_file
+        "${nexus_root}/shaders/temporal_native_dlaa_pixel.ps_5_0.hlsl"
+        "${nexus_root}/shaders/temporal_native_dlaa_vertex.vs_5_0.hlsl"
+        "${nexus_root}/shaders/temporal_native_dlaa_transfer.hlsli"
+      VERBATIM)
+    target_sources(dlss5 PRIVATE "${header}")
+  endforeach()
   add_dependencies(dlss5 nexus_temporal)
   add_custom_command(TARGET dlss5 POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:dlss5>/nexus-temporal"
@@ -54,6 +84,8 @@ function(nr_nexus_apply_version)
       "${nexus_root}/.local/temporal/onnxruntime-directml-1.24.4/runtimes/win-x64/native/onnxruntime.dll"
       "${nexus_root}/.local/temporal/directml-1.15.4/bin/x64-win/DirectML.dll"
       "${nexus_root}/.local/temporal/depth-anything-v2-small.onnx"
+      "${nexus_root}/.local/temporal/intel-xess-v3.0.2/bin/libxess_fg.dll"
+      "${nexus_root}/.local/temporal/intel-xess-v3.0.2/bin/libxell.dll"
       "$<TARGET_FILE_DIR:dlss5>/nexus-temporal/"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
       "${nexus_root}/.local/temporal/fidelityfx-v1.1.4/PrebuiltSignedDLL/amd_fidelityfx_dx12.dll"

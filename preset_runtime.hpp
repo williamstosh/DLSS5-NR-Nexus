@@ -240,8 +240,11 @@ inline presets::Document DefaultsDocument(int target) {
       const bool runtime_policy = key == "NRMaxWorksets" || key == "NRWorksetFreePolicy"
           || key == "NRDisableRelease" || key == "NRShutdownQuiesce" || key == "NRVkStateRestore"
           || key == "DedupeMode" || key == "ListStateMode";
-      owned = !runtime_policy && key != "NeuralUplift" && (rule.category == presets::FieldRule::COMPATIBILITY
+      owned = !runtime_policy && !ui::independent_fg_panel::OwnsSetting(key) && key != "NeuralUplift"
+          && (rule.category == presets::FieldRule::COMPATIBILITY
           || (rule.category == presets::FieldRule::GENERAL && std::string_view(rule.group) != "Diagnostics"));
+    } else if (target == 4) {
+      owned = setting != nullptr && ui::independent_fg_panel::OwnsSetting(key);
     } else if (target == 3) {
       owned = setting != nullptr || key == "UiTheme" || key == "UiLanguage" || key == "UiMode"
           || key == "UiHudAnchor" || key == "UiHudOffsetX" || key == "UiHudOffsetY"
@@ -574,9 +577,12 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
     for (const auto& [key, value] : backup) {
       const bool cache_restored = ReadPresentRestoreRaw(key.c_str()) == value;
       restored &= cache_restored;
-      if (const auto index = MotionConfigurationIndex(key)) {
-        const auto expected = (value ? ParseMotionConfigurationValue(*index, *value) : std::nullopt);
-        TrackMotionConfigurationWrite(*index, expected, cache_restored && (!value || expected.has_value()));
+      if (const auto index = IndependentFgConfigurationIndex(key)) {
+        const auto expected = (value ? ParseIndependentFgConfigurationValue(*index, *value) : std::nullopt);
+        TrackIndependentFgConfigurationWrite(*index, expected, cache_restored && (!value || expected.has_value()), true);
+      } else if (const auto parameter = IndependentTemporalParameterIndex(key)) {
+        const auto expected = (value ? ParseIndependentTemporalParameterValue(*parameter, *value) : std::nullopt);
+        TrackIndependentTemporalParameterWrite(*parameter, expected, cache_restored && (!value || expected.has_value()));
       }
     }
     *error = (restored ? "Configuration write failed; previous settings restored."
@@ -584,12 +590,19 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
     return false;
   }
   for (const auto& row : changes) {
-    if (const auto index = MotionConfigurationIndex(row.key)) {
+    if (const auto index = IndependentFgConfigurationIndex(row.key)) {
       std::optional<uint32_t> value;
       if (!row.after.is_null()) {
         value = (row.after.is_boolean() ? static_cast<uint32_t>(row.after.get<bool>()) : row.after.get<uint32_t>());
       }
-      TrackMotionConfigurationWrite(*index, value, true);
+      TrackIndependentFgConfigurationWrite(*index, value, true);
+    } else if (const auto parameter = IndependentTemporalParameterIndex(row.key)) {
+      std::optional<double> value;
+      if (!row.after.is_null()) {
+        value = (row.after.is_boolean() ? (row.after.get<bool>() ? 1. : 0.)
+                                         : static_cast<double>(row.after.get<float>()));
+      }
+      TrackIndependentTemporalParameterWrite(*parameter, value, true);
     }
     if (row.key == "NRFollowInputRes" || row.key == "NRResolutionScale") {
       ++nr_resolution_commit_epochs[0];

@@ -11,8 +11,10 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 #include "../detour_guard.hpp"
@@ -23,6 +25,49 @@
 namespace renodx::addons::dlss5::temporal_backend::opti_ffx {
 using fg::xefg::SourceTemporalAccess;
 using Microsoft::WRL::ComPtr;
+
+struct Dx11ClosedColorIdentity {
+  uintptr_t application = 0;
+  uint64_t buffer_generation = 0;
+  uint64_t application_attempt = 0;
+  uint64_t sdk_frame_id = 0;
+  uint64_t color_version = 0;
+};
+struct Dx11ClosedColorPrepareReceipt {
+  uint64_t sdk_frame_id = 0;
+  uint64_t color_version = 0;
+  uint32_t sdk_result = 0;
+  bool color_queued = false;
+};
+// This queues (or acknowledges an already queued copy of) the closed color
+// on the matched physical owner's queue before its first reader. The source
+// owner must keep the shared slot until that copy's GPU completion.
+using QueueDx11ClosedColor = bool (*)(const SourceTemporalAccess&, const Dx11SourceFrame&,
+                                      ID3D12Resource*, void*) noexcept;
+
+struct ScopedDx11ClosedColorPrepare {
+  // identity comes from the live output owner's D11 source association, not
+  // from the candidate source texture. Arm this only around that owner's
+  // original first-read turn; the SDK frame ID is not a Nexus counter.
+  ScopedDx11ClosedColorPrepare(const SourceTemporalAccess& access, const Dx11SourceFrame& source,
+                               const Dx11ClosedColorIdentity& identity,
+                               QueueDx11ClosedColor queue_color, void* user) noexcept
+      : access(access), source(source), identity(identity), queue_color(queue_color),
+        user(user), previous(std::exchange(current, this)) {}
+  ~ScopedDx11ClosedColorPrepare() { current = previous; }
+  ScopedDx11ClosedColorPrepare(const ScopedDx11ClosedColorPrepare&) = delete;
+  ScopedDx11ClosedColorPrepare& operator=(const ScopedDx11ClosedColorPrepare&) = delete;
+
+  inline static thread_local ScopedDx11ClosedColorPrepare* current = nullptr;
+  const SourceTemporalAccess& access;
+  const Dx11SourceFrame& source;
+  Dx11ClosedColorIdentity identity;
+  QueueDx11ClosedColor queue_color;
+  void* user;
+  ScopedDx11ClosedColorPrepare* previous;
+  bool claimed = false;
+  std::optional<Dx11ClosedColorPrepareReceipt> receipt;
+};
 
 namespace internal {
 // Public FidelityFX 1.1.4 ABI. The native contract test checks these layouts
@@ -43,6 +88,56 @@ using Destroy = uint32_t (*)(void**, const void*);
 using Configure = uint32_t (*)(void**, const Header*);
 using Dispatch = uint32_t (*)(void**, const Header*);
 using Query = uint32_t (*)(void**, Header*);
+
+inline constexpr uint64_t CREATE_DX12_BACKEND = 0x2;
+inline constexpr uint64_t CREATE_EFFECT = 0x20001;
+inline constexpr uint64_t CONFIGURE_EFFECT = 0x20002;
+inline constexpr uint64_t DISPATCH_GENERATE = 0x20003;
+inline constexpr uint64_t DISPATCH_PREPARE = 0x20004;
+inline constexpr uint64_t DISPATCH_PREPARE_V2 = 0x2000c;
+inline constexpr uint32_t NO_SWAPCHAIN_CONTEXT_NOTIFY = 1u << 3;
+
+struct BackendDx12 {
+  Header header;
+  ID3D12Device* device = nullptr;
+};
+struct ConfigureEffect {
+  Header header;
+  void* swapchain = nullptr;
+  std::array<void*, 4> callbacks{};
+  bool enabled = false;
+  bool async_workloads = false;
+  struct Resource {
+    void* resource = nullptr;
+    std::array<uint32_t, 8> description{};
+    uint32_t state = 0;
+  } hudless;
+  uint32_t flags = 0;
+  bool only_generated = false;
+  std::array<int32_t, 4> rectangle{};
+  uint64_t frame_id = 0;
+};
+// The pinned provider's Prepare V2 retains this public v1.1.4 prefix.
+struct PreparePrefix {
+  Header header;
+  uint64_t frame_id = 0;
+  uint32_t flags = 0;
+  void* command_list = nullptr;
+};
+struct EffectBinding {
+  uint64_t lifetime = 0;
+  uintptr_t device = 0;
+  uintptr_t swapchain = 0;
+  std::optional<uint64_t> configured_frame;
+  std::optional<uint64_t> last_prepare;
+
+  uintptr_t BeginPrepare(uint64_t frame_id) noexcept {
+    const auto configured = std::exchange(configured_frame, std::nullopt);
+    const bool repeated = (last_prepare == frame_id);
+    last_prepare = frame_id;
+    return (!repeated && configured == frame_id ? swapchain : 0);
+  }
+};
 
 inline thread_local uint32_t own_calls = 0;
 struct OwnCall {
@@ -111,6 +206,10 @@ inline State state;
 // Public FFX calls can synchronously call another public entry point. Keep
 // native takeover and our create/record/destroy in that same reentrant order.
 inline std::recursive_mutex calls;
+// Caller-owned effect handles are observed only, serialized by calls. The
+// DXGI/XeFG context in SourceTemporalAccess is a different SDK object.
+inline std::unordered_map<void*, EffectBinding> observed_effects;
+inline uint64_t effect_lifetime = 0;
 
 inline void RetireOwner(uintptr_t source_owner) noexcept {
   try {
@@ -141,17 +240,37 @@ inline void RetireOwner(uintptr_t source_owner) noexcept {
 inline uint32_t ObserveCreate(void** context, Header* description,
                               const void* allocation) {
   const std::lock_guard operation(calls);
-  const bool native =
-      own_calls == 0 && description != nullptr && description->type == 0x20001;
+  const bool native = own_calls == 0 && description != nullptr && description->type == CREATE_EFFECT;
+  uintptr_t device = 0;
   if (native) {
     RetireOwner(0);
+    for (const auto* option = description->next; option != nullptr; option = option->next) {
+      if (option->type == CREATE_DX12_BACKEND) {
+        BackendDx12 backend;
+        std::memcpy(&backend, option, sizeof(backend));
+        device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(backend.device));
+        break;
+      }
+    }
   }
   const auto result =
       reinterpret_cast<Create>(state.real[0])(context, description, allocation);
   if (native && result == 0 && context != nullptr) {
-    std::unique_lock lock(state.mutex);
-    state.native_context = *context;
-  } else if (own_calls != 0 && description != nullptr && description->type == 0x20001 && result == 0 && context != nullptr) {
+    {
+      std::unique_lock lock(state.mutex);
+      state.native_context = *context;
+    }
+    if (*context != nullptr) {
+      observed_effects.erase(*context);
+      if (device != 0) {
+        try {
+          observed_effects.try_emplace(*context, EffectBinding{.lifetime = ++effect_lifetime, .device = device});
+        } catch (...) {
+          // Observing the optional handoff must not change the application's result.
+        }
+      }
+    }
+  } else if (own_calls != 0 && description != nullptr && description->type == CREATE_EFFECT && result == 0 && context != nullptr) {
     std::unique_lock lock(state.mutex);
     state.estimated_context = *context;
   }
@@ -160,6 +279,11 @@ inline uint32_t ObserveCreate(void** context, Header* description,
 inline uint32_t ObserveDestroy(void** context, const void* allocation) {
   const std::lock_guard operation(calls);
   const auto handle = (context != nullptr ? *context : nullptr);
+  uint64_t retiring = 0;
+  if (auto effect = observed_effects.find(handle); effect != observed_effects.end()) {
+    effect->second.configured_frame.reset();
+    retiring = effect->second.lifetime;
+  }
   bool native = false;
   {
     std::shared_lock lock(state.mutex);
@@ -172,6 +296,10 @@ inline uint32_t ObserveDestroy(void** context, const void* allocation) {
   const auto result =
       reinterpret_cast<Destroy>(state.real[1])(context, allocation);
   if (result == 0) {
+    if (auto effect = observed_effects.find(handle);
+        effect != observed_effects.end() && effect->second.lifetime == retiring) {
+      observed_effects.erase(effect);
+    }
     std::unique_lock lock(state.mutex);
     if (native && state.native_context == handle) {
       state.native_context = nullptr;
@@ -184,21 +312,129 @@ inline uint32_t ObserveDestroy(void** context, const void* allocation) {
 }
 inline uint32_t ObserveConfigure(void** context, const Header* description) {
   const std::lock_guard operation(calls);
-  if (own_calls == 0 && description != nullptr && description->type == 0x20002) {
+  const auto handle = (context != nullptr ? *context : nullptr);
+  const bool native = own_calls == 0 && description != nullptr && description->type == CONFIGURE_EFFECT;
+  uint64_t frame_id = 0, configuring = 0;
+  uintptr_t swapchain = 0;
+  if (native) {
     RetireOwner(0);
-    std::unique_lock lock(state.mutex);
-    state.native_context = (context != nullptr ? *context : nullptr);
+    {
+      std::unique_lock lock(state.mutex);
+      state.native_context = handle;
+    }
+    if (auto observed = observed_effects.find(handle); observed != observed_effects.end()) {
+      observed->second.configured_frame.reset();
+      configuring = observed->second.lifetime;
+      ConfigureEffect configure;
+      std::memcpy(&configure, description, sizeof(configure));
+      // A provided scene texture can be read as early as Configure. Do not
+      // rebase independent HUD-less input onto the closed base in Prepare.
+      if (configure.enabled && configure.hudless.resource == nullptr
+          && (configure.flags & NO_SWAPCHAIN_CONTEXT_NOTIFY) == 0) {
+        swapchain = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(static_cast<IUnknown*>(configure.swapchain)));
+        frame_id = configure.frame_id;
+      }
+    }
   }
-  return reinterpret_cast<Configure>(state.real[2])(context, description);
+  const auto result = reinterpret_cast<Configure>(state.real[2])(context, description);
+  if (result == 0 && swapchain != 0 && context != nullptr && *context == handle) {
+    if (auto observed = observed_effects.find(handle);
+        observed != observed_effects.end() && observed->second.lifetime == configuring) {
+      observed->second.swapchain = swapchain;
+      observed->second.configured_frame = frame_id;
+    }
+  }
+  return result;
 }
 inline uint32_t ObserveDispatch(void** context, const Header* description) {
   const std::lock_guard operation(calls);
-  if (own_calls == 0 && description != nullptr && (description->type == 0x20004 || description->type == 0x2000c)) {
+  const auto handle = (context != nullptr ? *context : nullptr);
+  const auto type = (description != nullptr ? description->type : 0);
+  ScopedDx11ClosedColorPrepare* matched = nullptr;
+  bool color_queued = false;
+  if (own_calls == 0 && (type == DISPATCH_PREPARE || type == DISPATCH_PREPARE_V2)) {
     RetireOwner(0);
-    std::unique_lock lock(state.mutex);
-    state.native_context = (context != nullptr ? *context : nullptr);
+    bool running = false;
+    {
+      std::unique_lock lock(state.mutex);
+      state.native_context = handle;
+      running = state.installed && !state.stopped;
+    }
+    if (auto effect = observed_effects.find(handle); effect != observed_effects.end()) {
+      PreparePrefix prepare;
+      std::memcpy(&prepare, description, sizeof(prepare));
+      const auto swapchain = effect->second.BeginPrepare(prepare.frame_id);
+      const auto device = effect->second.device;
+      auto* turn = ScopedDx11ClosedColorPrepare::current;
+      if (running && swapchain != 0 && turn != nullptr && !turn->claimed
+          && turn->identity.sdk_frame_id == prepare.frame_id && turn->identity.color_version != 0
+          && turn->queue_color != nullptr && prepare.command_list != nullptr
+          && (prepare.flags & NO_SWAPCHAIN_CONTEXT_NOTIFY) == 0) {
+        const auto& access = turn->access;
+        const auto& source = turn->source;
+        // The registration, exact Configure chain, and D12 Prepare device
+        // independently agree before any caller-owned color is touched.
+        if (access.swapchain != nullptr && access.queue != nullptr && access.output.view != 0
+            && access.output.swapchain == swapchain && access.output.device == device
+            && access.backbuffer != 0 && access.source_owner != 0 && access.source_generation != 0
+            && source.application != nullptr && source.application_color != nullptr && source.shared_color != nullptr
+            && source.producer_fence != nullptr && source.producer_value != 0
+            && source.buffer_generation != 0 && source.buffer_generation == turn->identity.buffer_generation
+            && source.application_attempt != 0 && source.application_attempt == turn->identity.application_attempt
+            && turn->identity.application != 0
+            && reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(source.application)) == turn->identity.application) {
+          try {
+            const auto live = fg::xefg::internal::FindSourceTemporal(access.source_owner, access.output);
+            auto* native_chain = access.swapchain;
+            renodx::utils::directx::NativeFromReShadeProxy(&native_chain);
+            ComPtr<IUnknown> prepare_device, color_device, fence_device, target_device;
+            ComPtr<IDXGISwapChain3> chain;
+            ComPtr<ID3D12Resource> target;
+            if (live.context != nullptr && live.access.context == access.context && live.access.epoch == access.epoch
+                && live.access.source_generation == access.source_generation && live.access.queue == access.queue
+                && output_framerate::IsCurrentOutput(access.output)
+                && fg::xefg::internal::Identity(native_chain) == swapchain
+                && SUCCEEDED(static_cast<ID3D12GraphicsCommandList*>(prepare.command_list)->GetDevice(IID_PPV_ARGS(&prepare_device)))
+                && reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(prepare_device.Get())) == device
+                && SUCCEEDED(source.shared_color->GetDevice(IID_PPV_ARGS(&color_device)))
+                && reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color_device.Get())) == device
+                && SUCCEEDED(source.producer_fence->GetDevice(IID_PPV_ARGS(&fence_device)))
+                && reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(fence_device.Get())) == device
+                && SUCCEEDED(native_chain->QueryInterface(IID_PPV_ARGS(&chain))) && chain != nullptr
+                && SUCCEEDED(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&target))) && target != nullptr
+                && access.backbuffer == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(target.Get()))
+                && SUCCEEDED(target->GetDevice(IID_PPV_ARGS(&target_device)))
+                && reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(target_device.Get())) == device) {
+              const auto closed = source.shared_color->GetDesc();
+              const auto backbuffer = target->GetDesc();
+              if (closed.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && closed.Dimension == backbuffer.Dimension
+                  && closed.Width == backbuffer.Width && closed.Height == backbuffer.Height
+                  && closed.Format == backbuffer.Format && closed.MipLevels == backbuffer.MipLevels
+                  && closed.DepthOrArraySize == backbuffer.DepthOrArraySize
+                  && closed.SampleDesc.Count == backbuffer.SampleDesc.Count && closed.SampleDesc.Quality == backbuffer.SampleDesc.Quality) {
+                matched = turn;
+                // Reserve the one Prepare while forwarding. The callback
+                // must not reenter FFX or Present from the copy point.
+                turn->claimed = true;
+                color_queued = turn->queue_color(access, source, target.Get(), turn->user);
+              }
+            }
+          } catch (...) {
+          }
+        }
+      }
+    }
+  } else if (own_calls == 0 && type == DISPATCH_GENERATE) {
+    if (auto effect = observed_effects.find(handle); effect != observed_effects.end()) {
+      effect->second.configured_frame.reset();
+    }
   }
-  return reinterpret_cast<Dispatch>(state.real[3])(context, description);
+  const auto result = reinterpret_cast<Dispatch>(state.real[3])(context, description);
+  if (matched != nullptr) {
+    matched->receipt = Dx11ClosedColorPrepareReceipt{.sdk_frame_id = matched->identity.sdk_frame_id,
+        .color_version = matched->identity.color_version, .sdk_result = result, .color_queued = color_queued};
+  }
+  return result;
 }
 
 inline HMODULE OptiTarget(void* address) noexcept {
@@ -542,6 +778,9 @@ inline void Stop() noexcept {
   RetireOwner(0);
   std::unique_lock lock(state.mutex);
   state.stopped = true;
+  for (auto& [handle, effect] : observed_effects) {
+    effect.configured_frame.reset();
+  }
   // The pinned public observers keep forwarding and tracking native ownership.
   // ReShade may register again after rebuilding; no duplicate detours are
   // added.

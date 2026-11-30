@@ -18,12 +18,14 @@
 #include "../temporal_backend_api.hpp"
 #include "depth_worker.hpp"
 #include "nvof_stage.hpp"
+#include "standalone_xefg_camera.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::dx12 {
 
 using Microsoft::WRL::ComPtr;
 inline constexpr uint32_t DESCRIPTORS_PER_PASS = 32;
 inline constexpr uint32_t PASSES_PER_SOURCE = 6;
+namespace camera = standalone_xefg_camera;
 
 struct Surface {
   ComPtr<ID3D12Resource> texture;
@@ -98,6 +100,17 @@ struct Context {
   uint64_t flow_sequence = 0, flow_sources = 0;
   uint64_t feedback_sequence = 0, anchor_floor = 0;
   uint32_t previous_source = 0, previous_slot = 0;
+  struct CameraSample {
+    camera::FrameId frame;
+    uint32_t x = 0, y = 0, width = 0, height = 0;
+  };
+  std::unique_ptr<camera::D3D12Gather> camera_gather;
+  std::array<CameraSample, camera::D3D12Gather::SLOT_COUNT> camera_samples;
+  std::unique_ptr<camera::Tracker> camera_tracker;
+  CameraEstimateDx12 confirmed_camera;
+  CameraDepthMapDx12 confirmed_camera_depth;
+  camera::GatherConstants camera_previous;
+  camera::FrameId camera_resource_mismatch;
   std::optional<std::array<float, 2>> previous_jitter;
   std::array<OutputDx12, RING_SIZE> receipts{};
   std::unique_ptr<NvofMotionStage> nvof_motion;
@@ -401,7 +414,129 @@ struct Context {
     return finish(result, result == Result::FAILED ? "nvof_submission_unavailable" : nullptr);
   }
 
+  bool EnableCamera(const Shader& shader, CameraDeviceIdentityDx12 identity = nullptr, const Shader* depth_shader = nullptr) {
+    if (camera_gather != nullptr) return true;
+    if (shader.data == nullptr || shader.size == 0) return false;
+    auto gather = std::make_unique<camera::D3D12Gather>();
+    std::span<const std::byte> depth;
+    if (depth_shader != nullptr && depth_shader->data != nullptr && depth_shader->size != 0) {
+      depth = {static_cast<const std::byte*>(depth_shader->data), depth_shader->size};
+    }
+    if (!gather->Initialize(device.Get(), {static_cast<const std::byte*>(shader.data), shader.size}, identity, depth)) return false;
+    camera_tracker = std::make_unique<camera::Tracker>();
+    camera_gather = std::move(gather);
+    return true;
+  }
+
+  bool ReadCamera(uint64_t epoch, uint64_t source_sequence, CameraEstimateDx12* output,
+                  CameraReadStatusDx12* status = nullptr, CameraDepthMapDx12* depth_map = nullptr) {
+    using Stage = CameraReadStageDx12;
+    if (status != nullptr) *status = {};
+    if (depth_map != nullptr) *depth_map = {};
+    const auto finish = [&](Stage stage) {
+      if (status != nullptr) status->stage = stage;
+      return stage == Stage::READY;
+    };
+    if (output == nullptr || epoch == 0 || source_sequence == 0) return finish(Stage::INVALID_INPUT);
+    if (camera_gather == nullptr || camera_tracker == nullptr) return finish(Stage::DISABLED);
+    if (confirmed_camera.epoch == epoch && confirmed_camera.sequence == source_sequence) {
+      if (depth_map == nullptr && confirmed_camera_depth.Needed()) return finish(Stage::DEPTH_MAP_CONSUMER_REQUIRED);
+      if (depth_map != nullptr) *depth_map = confirmed_camera_depth;
+      *output = confirmed_camera;
+      return finish(Stage::READY);
+    }
+    const camera::FrameId expected{.epoch = epoch, .sequence = source_sequence};
+    for (uint32_t i = 0; i < camera_samples.size(); ++i) {
+      auto& sample = camera_samples[i];
+      if (sample.frame != expected) continue;
+      camera::SampleBatch batch;
+      const auto state = camera_gather->Read(i, expected, &batch);
+      if (state == camera::Readback::PENDING) return finish(Stage::PENDING);
+      const auto actual = sample;
+      sample = {};
+      switch (state) {
+        case camera::Readback::NOT_RECORDED: return finish(Stage::NO_MATCHING_SAMPLE);
+        case camera::Readback::WRONG_FRAME: return finish(Stage::WRONG_FRAME);
+        case camera::Readback::FAILED: return finish(Stage::READBACK_FAILED);
+        case camera::Readback::READY: break;
+        case camera::Readback::PENDING: return finish(Stage::PENDING);
+      }
+      if (batch.current != expected) return finish(Stage::WRONG_FRAME);
+      const auto solved = camera_tracker->Solve({.previous = batch.previous, .current = batch.current,
+          .width = actual.width, .height = actual.height, .samples = batch.tracks});
+      if (status != nullptr) {
+        using Fit = CameraFitCodeDx12;
+        using Code = camera::ResultCode;
+        switch (solved.code) {
+          case Code::READY: status->fit_code = Fit::READY; break;
+          case Code::NO_PAIR: status->fit_code = Fit::NO_PAIR; break;
+          case Code::TOO_FEW_MATCHES: status->fit_code = Fit::TOO_FEW_MATCHES; break;
+          case Code::DEGENERATE_GEOMETRY: status->fit_code = Fit::DEGENERATE_GEOMETRY; break;
+          case Code::UNOBSERVABLE_CALIBRATION: status->fit_code = Fit::UNOBSERVABLE_CALIBRATION; break;
+          case Code::NON_RIGID_GEOMETRY: status->fit_code = Fit::NON_RIGID_GEOMETRY; break;
+          case Code::INCONSISTENT_PROJECTION:
+            switch (solved.projection_failure) {
+              case camera::ProjectionFailure::MEASURED_PARAMETERS: status->fit_code = Fit::INVALID_MEASURED_PROJECTION; break;
+              case camera::ProjectionFailure::ESTIMATED_INVERSE_GAUGE: status->fit_code = Fit::ESTIMATED_DEPTH_GAUGE; break;
+              case camera::ProjectionFailure::CLIP_PARAMETERS: status->fit_code = Fit::INVALID_CLIP_PROJECTION; break;
+              default: status->fit_code = Fit::INCONSISTENT_PROJECTION; break;
+            }
+            break;
+          case Code::HELD_OUT_MISMATCH: status->fit_code = Fit::HELD_OUT_MISMATCH; break;
+        }
+        status->fit_matches = solved.fit_matches;
+        status->fit_inliers = solved.fit_inliers;
+        status->held_out_matches = solved.held_out_matches;
+        status->held_out_inliers = solved.held_out_inliers;
+        status->held_out_p80_px = solved.held_out_p80_px;
+        status->held_out_p80_depth = solved.held_out_p80_depth;
+      }
+      if (!solved) return finish(Stage::FIT_REJECTED);
+      if (solved.frame != expected) return finish(Stage::WRONG_FRAME);
+      if (solved.device_depth.Needed()) {
+        if (depth_map == nullptr) {
+          camera_tracker->Reset();
+          return finish(Stage::DEPTH_MAP_CONSUMER_REQUIRED);
+        }
+        if (!batch.depth_domain.Admits(expected, solved.device_depth)) {
+          camera_tracker->Reset();
+          return finish(batch.depth_domain.frame == expected ? Stage::DEPTH_DOMAIN_REJECTED : Stage::DEPTH_DOMAIN_UNCONFIRMED);
+        }
+      }
+      confirmed_camera_depth = {.scale = solved.device_depth.scale, .bias = solved.device_depth.bias};
+      std::copy(solved.view.begin(), solved.view.end(), confirmed_camera.view);
+      std::copy(solved.projection.begin(), solved.projection.end(), confirmed_camera.projection);
+      confirmed_camera.epoch = epoch;
+      confirmed_camera.sequence = source_sequence;
+      confirmed_camera.visible_x = actual.x;
+      confirmed_camera.visible_y = actual.y;
+      confirmed_camera.visible_width = actual.width;
+      confirmed_camera.visible_height = actual.height;
+      confirmed_camera.reset_history = solved.reset_history;
+      if (depth_map != nullptr) *depth_map = confirmed_camera_depth;
+      *output = confirmed_camera;
+      return finish(Stage::READY);
+    }
+    return finish(camera_resource_mismatch == expected ? Stage::GATHER_RESOURCE_MISMATCH : Stage::NO_MATCHING_SAMPLE);
+  }
+
+  void DiscardCamera(const FrameDx12& frame) {
+    if (camera_gather == nullptr) return;
+    const auto i = frame.slot % camera::D3D12Gather::SLOT_COUNT;
+    const camera::FrameId exact{frame.source_generation, frame.source_sequence};
+    if (camera_samples[i].frame == exact) {
+      camera_gather->Discard(i, exact);
+      camera_samples[i] = {};
+    }
+  }
   void Commit(const SubmittedDx12& submitted) {
+    if (camera_gather != nullptr) {
+      const auto i = submitted.slot % camera::D3D12Gather::SLOT_COUNT;
+      const camera::FrameId actual{submitted.source_generation, submitted.source_sequence};
+      if (camera_samples[i].frame == actual) {
+        camera_gather->Submitted(i, actual, submitted.fence, submitted.value);
+      }
+    }
     if (nvof_motion != nullptr) {
       nvof_motion->Commit(submitted);
     }
@@ -890,6 +1025,43 @@ struct Context {
       input.commands->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
       output.depth.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
+    const bool depth_ready = depth_history_valid || (normalize_native_depth && input.native_depth != nullptr);
+    if (camera_gather != nullptr) {
+      const auto index = input.slot % camera::D3D12Gather::SLOT_COUNT;
+      auto& sample = camera_samples[index];
+      if (sample.frame.sequence != 0 && camera_gather->Read(index, sample.frame, nullptr) != camera::Readback::PENDING) {
+        sample = {};
+      }
+      const camera::GatherConstants gather_constants{
+          .current_visible = SourceVisible(input), .previous_visible = camera_previous.current_visible,
+          .transfer_function = transfer_function, .previous_transfer_function = camera_previous.transfer_function};
+      if (reset) camera_tracker->Reset();
+      if (!reset && ready && depth_ready && previous_slot != input.slot && receipts[previous_slot].depth_ready
+          && sample.frame.sequence == 0) {
+        const camera::FrameId current_frame{input.source_generation, input.source_sequence};
+        const camera::FrameId previous_frame{generation, sequence};
+        const auto device_depth_rect = (infer_depth
+            ? camera::MapDepthRect({.x = (cropped ? input.visible_x : 0u), .y = (cropped ? input.visible_y : 0u),
+                                   .width = (cropped ? input.visible_width : width),
+                                   .height = (cropped ? input.visible_height : height)},
+                                  width, height, depth_width, depth_height)
+            : camera::DepthRect{});
+        bool resource_mismatch = false;
+        if (camera_gather->Record(index, input.commands,
+                {.previous = previous_frame, .current = current_frame, .constants = gather_constants,
+                 .motion = {output.motion.texture.Get()}, .current_depth = {output.depth.texture.Get()},
+                 .previous_depth = {outputs[previous_slot].depth.texture.Get()}, .confidence = {output.confidence.texture.Get()},
+                 .current_color = {current.texture.Get()}, .previous_color = {source_color[previous_source].texture.Get()},
+                 .device_depth_rect = device_depth_rect},
+                &resource_mismatch)) {
+          sample = {.frame = current_frame, .x = (cropped ? input.visible_x : 0u), .y = (cropped ? input.visible_y : 0u),
+                    .width = (cropped ? input.visible_width : width), .height = (cropped ? input.visible_height : height)};
+        } else if (resource_mismatch) {
+          camera_resource_mismatch = current_frame;
+        }
+      }
+      camera_previous = gather_constants;
+    }
     previous_jitter = (jitter_known ? std::optional(std::array{input.native_jitter_u, input.native_jitter_v}) : std::nullopt);
     generation = input.source_generation;
     sequence = input.source_sequence;
@@ -901,7 +1073,7 @@ struct Context {
                         : use_nvof              ? MotionSourceDx12::NV_ESTIMATED
                                                 : MotionSourceDx12::AMD_ESTIMATED);
     }
-    *result = {.result = (ready ? Result::READY : Result::WARMING), .motion = output.motion.texture.Get(), .depth = output.depth.texture.Get(), .confidence = output.confidence.texture.Get(), .source_color = current.texture.Get(), .source_generation = generation, .source_sequence = sequence, .dispatched_sources = dispatched_sources, .width = depth_width, .height = depth_height, .motion_ready = ready, .depth_ready = depth_history_valid || (normalize_native_depth && input.native_depth != nullptr)};
+    *result = {.result = (ready ? Result::READY : Result::WARMING), .motion = output.motion.texture.Get(), .depth = output.depth.texture.Get(), .confidence = output.confidence.texture.Get(), .source_color = current.texture.Get(), .source_generation = generation, .source_sequence = sequence, .dispatched_sources = dispatched_sources, .width = depth_width, .height = depth_height, .motion_ready = ready, .depth_ready = depth_ready};
     output.media_anchor = media_anchor && use_anchor;
     // This advisory uses the confirmed Present cadence, never the decoder's order.
     stage_refresh.store(infer_depth && !output.media_anchor

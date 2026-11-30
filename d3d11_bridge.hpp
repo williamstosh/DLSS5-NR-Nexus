@@ -2165,6 +2165,9 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                                                      bridge.fence_in12, value, &nvof_settings);
             }
           }
+          if (present->temporal_xefg_camera && slot.temporal->module->enable_camera != nullptr) {
+            slot.temporal->module->enable_camera(slot.temporal->native, &kStandaloneCameraShader);
+          }
           const auto estimated = slot.temporal->Record(
               source_frame, &slot.temporal_output, &present->temporal_media_ticket, &used_motion_source);
           amd_analysis = temporal_backend::ObserveAmdAnalysis(

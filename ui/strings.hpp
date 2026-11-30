@@ -25,6 +25,7 @@
 
 #include "../brand.h"
 #include "i18n.hpp"
+#include "independent_fg_panel.hpp"
 
 namespace renodx::addons::dlss5::ui {
 
@@ -207,7 +208,7 @@ inline constexpr const char* kCadenceObservation = "Present cadence: %.2f (obser
 inline constexpr const char* kPassCountTip = "Runs %u NR passes in total, including Pass 1.";
 inline constexpr const char* kPresentGuideCountersTip = "Guide use on the ordinary Present path. Native FG and XeFG have their own inputs.";
 inline constexpr const char* kStatusDetails = "Status & warnings (%u)";
-inline constexpr const char* kMenuPages[] = {"Quality", "Multi-Pass", "Diagnostics", "Advanced"};
+inline constexpr auto& kMenuPages = independent_fg_panel::kPageNames;
 inline constexpr const char* kPassOverview = "Pass Overview";
 inline constexpr const char* kOpenPresentSettings = "Open Present settings";
 inline constexpr const char* kAbout = "Version & about";

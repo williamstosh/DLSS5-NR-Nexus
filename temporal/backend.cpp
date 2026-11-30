@@ -130,12 +130,112 @@ extern "C" __declspec(dllexport) void NexusTemporalRetireMediaDx12(void* context
 extern "C" __declspec(dllexport) void NexusTemporalDestroyDx12(void* context) noexcept {
   delete static_cast<backend::dx12::Context*>(context);
 }
+extern "C" __declspec(dllexport) bool NexusTemporalEnableCameraDx12(void* context, const backend::Shader* shader) noexcept {
+  if (context == nullptr || shader == nullptr) return false;
+  try { return static_cast<backend::dx12::Context*>(context)->EnableCamera(*shader); }
+  catch (...) { return false; }
+}
+
+extern "C" __declspec(dllexport) bool NexusTemporalEnableCameraWithDeviceIdentityDx12(
+    void* context, const backend::Shader* shader, backend::CameraDeviceIdentityDx12 identity) noexcept {
+  if (context == nullptr || shader == nullptr || identity == nullptr) return false;
+  try { return static_cast<backend::dx12::Context*>(context)->EnableCamera(*shader, identity); }
+  catch (...) { return false; }
+}
+
+extern "C" __declspec(dllexport) bool NexusTemporalEnableCameraWithDepthDomainDx12(
+    void* context, const backend::Shader* tracking, const backend::Shader* depth_domain,
+    backend::CameraDeviceIdentityDx12 identity) noexcept {
+  if (context == nullptr || tracking == nullptr || depth_domain == nullptr || identity == nullptr) return false;
+  try { return static_cast<backend::dx12::Context*>(context)->EnableCamera(*tracking, identity, depth_domain); }
+  catch (...) { return false; }
+}
+
+extern "C" __declspec(dllexport) bool NexusTemporalReadCameraDx12(
+    void* context, uint64_t epoch, uint64_t sequence, backend::CameraEstimateDx12* output) noexcept {
+  if (context == nullptr || output == nullptr) return false;
+  try { return static_cast<backend::dx12::Context*>(context)->ReadCamera(epoch, sequence, output); }
+  catch (...) { return false; }
+}
+
+extern "C" __declspec(dllexport) bool NexusTemporalReadCameraWithStatusDx12(
+    void* context, uint64_t epoch, uint64_t sequence, backend::CameraEstimateDx12* output,
+    backend::CameraReadStatusDx12* status) noexcept {
+  if (status != nullptr) *status = {};
+  if (context == nullptr || output == nullptr) return false;
+  try { return static_cast<backend::dx12::Context*>(context)->ReadCamera(epoch, sequence, output, status); }
+  catch (...) { return false; }
+}
+
+extern "C" __declspec(dllexport) bool NexusTemporalReadCameraWithDeviceDepthDx12(
+    void* context, uint64_t epoch, uint64_t sequence, backend::CameraEstimateDx12* output,
+    backend::CameraReadStatusDx12* status, backend::CameraDepthMapDx12* depth_map) noexcept {
+  if (status != nullptr) *status = {};
+  if (depth_map != nullptr) *depth_map = {};
+  if (context == nullptr || output == nullptr || depth_map == nullptr) return false;
+  try { return static_cast<backend::dx12::Context*>(context)->ReadCamera(epoch, sequence, output, status, depth_map); }
+  catch (...) { return false; }
+}
+
+extern "C" __declspec(dllexport) void NexusTemporalDiscardCameraDx12(void* context, const backend::FrameDx12* frame) noexcept {
+  if (context == nullptr || frame == nullptr) return;
+  static_cast<backend::dx12::Context*>(context)->DiscardCamera(*frame);
+}
 extern "C" __declspec(dllexport) void NexusTemporalCommitDx12(
     void* context, const renodx::addons::dlss5::temporal_backend::SubmittedDx12* submitted) noexcept {
   using namespace renodx::addons::dlss5::temporal_backend;
   if (context == nullptr || submitted == nullptr || submitted->fence == nullptr || submitted->value == 0
       || submitted->slot >= RING_SIZE) return;
   static_cast<dx12::Context*>(context)->Commit(*submitted);
+}
+
+extern "C" __declspec(dllexport) backend::ffx_pacing::Result NexusTemporalApplyFfxPacingDxgi(
+    IDXGISwapChain4* frontend, uint64_t application_generation, const backend::ffx_pacing::Settings* settings,
+    backend::ffx_pacing::Receipt* receipt) noexcept {
+  namespace pacing = backend::ffx_pacing;
+  namespace dxgi = renodx::addons::dlss5::temporal_dxgi;
+  if (receipt == nullptr) return pacing::Result::INVALID_SETTINGS;
+  const auto request = pacing::UnavailableReceipt(application_generation, settings);
+  *receipt = request;
+  if (settings == nullptr || frontend == nullptr || application_generation == 0) return receipt->result;
+  try {
+    {
+      namespace dx11 = backend::dx11_frontend;
+      std::shared_lock lock(dx11::frontends_mutex);
+      if (dx11::frontends.contains(frontend)) {
+        return static_cast<dx11::Frontend*>(frontend)->ApplyFfxPacing(application_generation, request.requested, receipt);
+      }
+    }
+    auto& registry = dxgi::frontend_registry;
+    std::shared_lock lock(registry.mutex);
+    if (std::find(registry.objects.begin(), registry.objects.end(), frontend) != registry.objects.end()) {
+      return static_cast<dxgi::FrontendDx12*>(frontend)->ApplyFfxPacing(application_generation, request.requested, receipt);
+    }
+  } catch (...) {
+  }
+  return receipt->result;
+}
+
+extern "C" __declspec(dllexport) double NexusTemporalReadDisplayedRateDxgi(
+    IDXGISwapChain4* frontend, HWND window, uint64_t generation) noexcept {
+  namespace dxgi = renodx::addons::dlss5::temporal_dxgi;
+  namespace dx11 = backend::dx11_frontend;
+  if (frontend == nullptr || window == nullptr || generation == 0) return 0.;
+  try {
+    {
+      std::shared_lock lock(dx11::frontends_mutex);
+      if (dx11::frontends.contains(frontend)) {
+        return static_cast<dx11::Frontend*>(frontend)->ReadDisplayedRate(window, generation);
+      }
+    }
+    auto& registry = dxgi::frontend_registry;
+    std::shared_lock lock(registry.mutex);
+    if (std::find(registry.objects.begin(), registry.objects.end(), frontend) != registry.objects.end()) {
+      return static_cast<dxgi::FrontendDx12*>(frontend)->ReadDisplayedRate(window, generation);
+    }
+  } catch (...) {
+  }
+  return 0.;
 }
 
 extern "C" __declspec(dllexport) void NexusTemporalRetainFrontendModule() noexcept {

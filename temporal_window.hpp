@@ -53,34 +53,87 @@ static HRESULT STDMETHODCALLTYPE GetTemporalResourceDevice(
   return native->QueryInterface(iid, output);
 }
 
+inline constexpr GUID kIndependentFrontendEngine{0x475616d1, 0xdddc, 0x491a, {0x85, 0xad, 0x19, 0x21, 0x55, 0x36, 0x8d, 0x13}};
+
 inline bool OtherFgOwnsTemporalOutput(const output_framerate::OutputIdentity& output) {
   const auto native_mode = output_framerate::NativeMode(output);
   return (native_mode && *native_mode != 0) || fg::xefg::Enabled(output) || NativeOwnsPresentOutput(output, nullptr);
 }
 
+inline bool IsFullDx11PreEffectsEvent(const reshade::api::rect* source,
+    const reshade::api::rect* destination, uint32_t dirty_rect_count) noexcept {
+  return source == nullptr && destination == nullptr && dirty_rect_count == 0;
+}
+struct PreEffectsXeFGDx11Attempt {
+  reshade::api::swapchain* logical = nullptr;
+  output_framerate::OutputIdentity output;
+  uintptr_t application_color = 0;
+  uint64_t epoch = 0, sequence = 0;
+};
+
+inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSource& captured, void* raw) noexcept {
+  const auto& request = *static_cast<const PreEffectsXeFGDx11Attempt*>(raw);
+  GuardHook([&] {
+    if (captured.queue == nullptr || captured.color == nullptr || captured.application_color == nullptr
+        || captured.producer_fence == nullptr || captured.producer_value == 0
+        || captured.buffer_generation == 0 || captured.application_attempt == 0
+        || standalone_xefg_frontend.load(std::memory_order_acquire) != reinterpret_cast<uintptr_t>(captured.frontend)) return;
+    RuntimeLock lock(runtime_mutex);
+    const auto entry = present_streams.find(request.logical);
+    if (entry == present_streams.end() || request.output != entry->second.application_output
+        || captured.queue != bridge.queue) return;
+    const auto application_color = reinterpret_cast<uintptr_t>(
+        renodx::utils::directx::NativeIdentity(captured.application_color));
+    if (application_color == 0 || request.application_color != application_color) return;
+    auto& stream = entry->second;
+    const auto& pair = stream.temporal_source.pair;
+    if (!stream.temporal_fg_owner || stream.temporal_frontend != reinterpret_cast<uintptr_t>(captured.frontend)
+        || stream.temporal_epoch != request.epoch || pair.current.source.sequence != request.sequence
+        || !stream.temporal_source_new || stream.temporal_source_pending || stream.temporal_media_source.associated
+        || stream.temporal_delivery.edited || stream.temporal_delivery.HasGuides(request.epoch, request.sequence)
+        || stream.standalone_guides.HasGuides(request.epoch, request.sequence)) return;
+    const InjectedCommandScope injected;
+    const bool submitted = stream.standalone_submission.Submit(captured.queue, {.color = captured.color, .color_state = D3D12_RESOURCE_STATE_COMMON,
+        .color_space = captured.color_space, .source_generation = request.epoch, .source_sequence = request.sequence,
+        .reset = !pair.continuous, .visible_x = pair.current.region.x, .visible_y = pair.current.region.y,
+        .visible_width = pair.current.region.width, .visible_height = pair.current.region.height},
+        {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
+        captured.producer_fence, captured.producer_value, nullptr, RequestedTemporalNvof(), &kStandaloneCameraShader,
+        nullptr, RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader);
+    if (submitted) {
+      stream.standalone_dx11_early = {.source_epoch = request.epoch, .source_sequence = request.sequence,
+          .buffer_generation = captured.buffer_generation, .application_attempt = captured.application_attempt,
+          .application_color = application_color, .color = captured.color,
+          .producer_fence = captured.producer_fence, .producer_value = captured.producer_value};
+    }
+  });
+}
+
 inline void ObserveTemporalApplication(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
                                        int64_t application_started_ns = 0,
-                                       Dx11PreEffectsFallback* dx11_pre_effects = nullptr) {
+                                       Dx11PreEffectsFallback* dx11_pre_effects = nullptr,
+                                       bool full_dx11_pre_effects_event = false) {
   if (queue == nullptr || swapchain == nullptr || queue->get_device() != swapchain->get_device()
       || queue->get_device() == nullptr || swapchain->get_back_buffer_count() == 0) return;
   const auto api = queue->get_device()->get_api();
   if (api != reshade::api::device_api::d3d12 && api != reshade::api::device_api::d3d11) return;
+  using temporal_backend::client::CompanionStatus;
   std::shared_ptr<temporal_backend::client::Module> module;
+  CompanionStatus companion;
   {
     std::shared_lock lock(temporal_backend::client::modules.mutex);
     module = temporal_backend::client::modules.current;
+    companion = temporal_backend::client::modules.status;
   }
-  // Without the companion there is no consumer for the new source. Keep
-  // the ordinary Present evidence and its existing adaptive path unchanged.
-  if (module == nullptr) return;
 
   const auto color = swapchain->get_current_back_buffer();
   if (color.handle == 0) return;
   const auto output = output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), color.handle);
   if (!output) return;
-  if (api == reshade::api::device_api::d3d12
+  if (module != nullptr && api == reshade::api::device_api::d3d12
       && !temporal_resource_device_installed.load(std::memory_order_acquire)
       && (independent_fg_enabled.load(std::memory_order_relaxed) != 0
+          || native_dlaa_enabled.load(std::memory_order_relaxed) != 0
           || (enabled.load(std::memory_order_relaxed)
               && present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional))) {
     auto* resource = reinterpret_cast<ID3D12Resource*>(color.handle);
@@ -107,14 +160,25 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     }
   }
   auto* frontend = reinterpret_cast<IDXGISwapChain4*>(swapchain->get_native());
-  bool own_window = false;
-  if (independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
-    const auto owns = (api == reshade::api::device_api::d3d12 ? module->owns_frontend12 : module->owns_frontend11);
-    own_window = owns != nullptr && owns(frontend);
+  const bool requested = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  const auto owns = (module == nullptr ? nullptr
+      : api == reshade::api::device_api::d3d12 ? module->owns_frontend12 : module->owns_frontend11);
+  const bool own_window = owns != nullptr && owns(frontend);
+  temporal_dxgi::StartupReceipt startup;
+  UINT startup_size = sizeof(startup);
+  if (!own_window && (frontend == nullptr
+      || FAILED(frontend->GetPrivateData(temporal_dxgi::INDEPENDENT_STARTUP_INFO, &startup_size, &startup))
+      || startup_size != sizeof(startup))) {
+    startup = {};
   }
+  uint32_t installed_engine = UINT32_MAX;
+  UINT installed_size = sizeof(installed_engine);
+  if (own_window && (FAILED(frontend->GetPrivateData(kIndependentFrontendEngine, &installed_size, &installed_engine))
+      || installed_size != sizeof(installed_engine) || installed_engine > 1)) installed_engine = UINT32_MAX;
+  const auto provider_feed = fg::xefg::ReadSourceTemporalFeed(output);
   const bool provider_consumer = api == reshade::api::device_api::d3d12
                                  && independent_fg_enabled.load(std::memory_order_relaxed) != 0
-                                 && fg::xefg::HasSourceTemporalFeed(output);
+                                 && provider_feed;
   uint32_t width = 0, height = 0;
   if (api == reshade::api::device_api::d3d12) {
     const auto desc = reinterpret_cast<ID3D12Resource*>(color.handle)->GetDesc();
@@ -128,6 +192,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     height = desc.Height;
   }
   if (width == 0 || height == 0) return;
+  const auto source_size = temporal_dxgi::ReadSourceSize(frontend, width, height);
   const auto space = swapchain->get_color_space();
   const auto now = (application_started_ns != 0 ? application_started_ns : SteadyNowNs());
   if (api == reshade::api::device_api::d3d11) {
@@ -136,6 +201,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     temporal_media::mf::PollBody(native);
   }
   bool capture_pre_effects = false;
+  PreEffectsXeFGDx11Attempt early_xefg;
   {
     RuntimeLock lock(runtime_mutex);
     auto& stream = present_streams[swapchain];
@@ -147,8 +213,13 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.temporal_source.Reset();
       stream.temporal_fg_status.reset();
       stream.temporal_fg_status_ns = 0;
-      stream.prepared_fg_motion = {};
-      stream.temporal_fg_motion = {};
+      stream.temporal_fg_ui = {};
+      stream.temporal_fg_cadence = {};
+      stream.temporal_external_input_ns = 0;
+      stream.temporal_external_input_owner = {};
+      stream.temporal_xefg_ui.reset();
+      stream.temporal_ffx_pacing.reset();
+      stream.temporal_registered_frontend = 0;
     }
     // The host excludes DXGI TEST and retries for an already prepared
     // DO_NOT_WAIT attempt. The downstream physical FG swaps never reenter it.
@@ -158,13 +229,67 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     if (previous_application != 0 && now > previous_application) {
       stream.application_interval_ms = static_cast<float>(now - previous_application) / 1'000'000.f;
     }
-    stream.temporal_fg_owner = own_window && !OtherFgOwnsTemporalOutput(output);
+    namespace panel = ui::independent_fg_panel;
+    const bool external_xefg = fg::xefg::Enabled(output);
+    const bool external_native = output_framerate::NativeMode(output).value_or(0) != 0;
+    const bool foreign = OtherFgOwnsTemporalOutput(output);
+    auto& actual = stream.temporal_fg_ui;
+    actual.current_output = true;
+    actual.owner = (foreign ? (external_xefg ? panel::Owner::OPTI_XEFG
+        : external_native ? panel::Owner::GAME : panel::Owner::UNKNOWN)
+        : own_window ? (installed_engine == 1 ? panel::Owner::NEXUS_XEFG
+            : installed_engine == 0 ? panel::Owner::NEXUS_FSR : panel::Owner::NEXUS_UNKNOWN)
+        : panel::Owner::NONE);
+    bool known_disabled_at_start = false;
+    {
+      std::shared_lock config(independent_fg_saved.mutex);
+      known_disabled_at_start = independent_fg_saved.values.enabled.adopted == 0u;
+    }
+    using Startup = temporal_dxgi::StartupOutcome;
+    actual.availability = panel::Availability::UNKNOWN;
+    actual.attach_requires_restart = false;
+    if (own_window || foreign) {
+      actual.availability = panel::Availability::ATTACHED;
+    } else if (startup.outcome == Startup::MISSING_COMPONENTS || companion == CompanionStatus::MISSING_OR_INCOMPATIBLE) {
+      actual.availability = panel::Availability::MISSING_COMPONENTS;
+    } else if (startup.outcome == Startup::FAILED || companion == CompanionStatus::LOAD_FAILED) {
+      actual.availability = panel::Availability::FAILED;
+    } else if (startup.outcome == Startup::UNSUPPORTED) {
+      actual.availability = panel::Availability::UNSUPPORTED;
+    } else if (startup.outcome == Startup::NOT_REQUESTED
+               || (startup.outcome == Startup::UNKNOWN && known_disabled_at_start && companion == CompanionStatus::READY)) {
+      actual.availability = panel::Availability::NOT_ATTACHED;
+      actual.attach_requires_restart = true;
+    }
+    actual.installed_engine = (installed_engine <= 1
+        ? std::optional(static_cast<panel::Engine>(installed_engine)) : std::nullopt);
+    actual.external_input_registered = static_cast<bool>(provider_feed);
+    if (!foreign || !requested || !provider_feed || stream.temporal_external_input_owner != provider_feed) {
+      stream.temporal_external_input_ns = 0;
+      stream.temporal_external_input_owner = {};
+    }
+    actual.external_input_submitted = stream.temporal_external_input_ns != 0
+        && now >= stream.temporal_external_input_ns && now - stream.temporal_external_input_ns < 750'000'000;
+    if (!own_window) {
+      actual.enabled.reset();
+      if (!foreign && !requested && actual.attach_requires_restart) actual.enabled = false;
+    }
+    stream.temporal_registered_frontend = (own_window ? reinterpret_cast<uintptr_t>(frontend) : 0);
+    stream.temporal_fg_owner = requested && own_window && !foreign;
     stream.temporal_provider_consumer = provider_consumer;
     stream.temporal_frontend = (stream.temporal_fg_owner ? reinterpret_cast<uintptr_t>(frontend) : 0);
     stream.temporal_media_ticket = {};
     stream.temporal_delivery.edited = false;
     stream.temporal_delivery.nr_used_estimated_guides = false;
     stream.temporal_source_pending = false;
+    // No estimator/consumer is available, but this same normal DXGI window
+    // still carries its startup and external-owner status into the UI.
+    if (module == nullptr) return;
+    if (!source_size) {
+      stream.temporal_source.Reset();
+      stream.temporal_source_new = false;
+      return;
+    }
     auto& body_delivery = stream.temporal_body_delivery;
     if (body_delivery.guides.body_readback != nullptr && body_delivery.fence != nullptr) {
       const auto completed = body_delivery.fence->GetCompletedValue();
@@ -188,10 +313,12 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     }
     const bool nr_present = enabled.load(std::memory_order_relaxed)
                             && hook_point.load(std::memory_order_relaxed) == kHookPresent;
-    if (!stream.temporal_fg_owner && !stream.temporal_provider_consumer) {
+    const bool dlaa_consumer = native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
+    if (!dlaa_consumer && stream.dlaa.output != nullptr) stream.dlaa.Retire();
+    if (!stream.temporal_fg_owner && !stream.temporal_provider_consumer && !dlaa_consumer) {
       stream.standalone_submission.RetireCompleted(&stream.standalone_guides);
     }
-    if (!stream.temporal_fg_owner && !stream.temporal_provider_consumer && !nr_present) {
+    if (!stream.temporal_fg_owner && !stream.temporal_provider_consumer && !nr_present && !dlaa_consumer) {
       stream.temporal_source.Reset();
       stream.temporal_source_new = false;
       stream.temporal.reset();
@@ -207,7 +334,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                                                         .sequence = stream.application_sequence,
                                                         .output_epoch = output.generation},
                                              .time = {.ticks = now},
-                                             .region = {.width = width, .height = height},
+                                             .region = {.width = source_size->width, .height = source_size->height},
                                              .encoding = (space == reshade::api::color_space::hdr10_pq ? temporal_guides::Encoding::PQ
                                                           : space == reshade::api::color_space::scrgb  ? temporal_guides::Encoding::SCRGB
                                                                                                        : temporal_guides::Encoding::SDR)};
@@ -263,6 +390,17 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     capture_pre_effects = stream.temporal_fg_owner && stream.temporal_source_new
                           && api == reshade::api::device_api::d3d11
                           && !stream.temporal_delivery.HasGuides(stream.temporal_epoch, sequence);
+    if (capture_pre_effects && full_dx11_pre_effects_event && !nr_present && !stream.temporal_source_pending
+        && !stream.temporal_media_source.associated && native_dlaa_enabled.load(std::memory_order_relaxed) == 0
+        && reinterpret_cast<uintptr_t>(frontend) == standalone_xefg_frontend.load(std::memory_order_acquire)
+        && !stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence)) {
+      const auto application_color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
+          reinterpret_cast<IUnknown*>(color.handle)));
+      if (application_color != 0) {
+        early_xefg = {.logical = swapchain, .output = output, .application_color = application_color,
+                      .epoch = stream.temporal_epoch, .sequence = sequence};
+      }
+    }
     if (capture_pre_effects && dx11_pre_effects != nullptr && nr_present) {
       *dx11_pre_effects = {.module = module, .frontend = frontend,
                            .generation = stream.temporal_epoch, .sequence = sequence};
@@ -275,15 +413,365 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     module_lock.unlock();
     if (module != nullptr && module->capture_pre_effects11 != nullptr) {
       const InjectedCommandScope injected;
-      module->capture_pre_effects11(frontend);
+      if (early_xefg.logical != nullptr && module->capture_pre_effects_with_reader11 != nullptr) {
+        module->capture_pre_effects_with_reader11(frontend, &SubmitPreEffectsXeFGDx11, &early_xefg);
+      } else {
+        module->capture_pre_effects11(frontend);
+      }
     }
+  }
+}
+
+inline void OnHostGuiOverlay(reshade::api::effect_runtime* runtime) {
+  if (runtime == nullptr || !temporal_callbacks_active.load(std::memory_order_acquire)
+      || shutting_down.load(std::memory_order_acquire) || independent_fg_enabled.load(std::memory_order_relaxed) == 0
+      || runtime->get_device()->get_api() != reshade::api::device_api::d3d11) return;
+  auto* frontend = reinterpret_cast<IDXGISwapChain4*>(runtime->get_native());
+  std::shared_ptr<temporal_backend::client::Module> module;
+  {
+    std::shared_lock lock(temporal_backend::client::modules.mutex);
+    module = temporal_backend::client::modules.current;
+  }
+  if (module == nullptr || module->owns_frontend11 == nullptr || !module->owns_frontend11(frontend)) return;
+  // A saved switch requires recreation; only the actually installed FFX
+  // window can consume this GUI layer, including while a restart is pending.
+  uint32_t installed_engine = UINT32_MAX;
+  UINT size = sizeof(installed_engine);
+  if (FAILED(frontend->GetPrivateData(kIndependentFrontendEngine, &size, &installed_engine))
+      || size != sizeof(installed_engine) || installed_engine != 0) return;
+  auto color_space = reshade::api::color_space::unknown;
+  {
+    RuntimeTryLock lock(runtime_mutex);
+    if (lock.owns_lock()) {
+      const auto entry = std::ranges::find_if(present_streams, [&](const auto& candidate) {
+        const auto& stream = candidate.second;
+        return stream.temporal_fg_owner && stream.temporal_frontend == reinterpret_cast<uintptr_t>(frontend)
+               && !stream.temporal_media_source.associated;
+      });
+      if (entry == present_streams.end()) return;
+      const auto encoding = entry->second.temporal_source.pair.current.encoding;
+      color_space = (encoding == temporal_guides::Encoding::PQ ? reshade::api::color_space::hdr10_pq
+                     : encoding == temporal_guides::Encoding::SCRGB ? reshade::api::color_space::scrgb
+                                                                     : reshade::api::color_space::srgb);
+    } else if (module->observe_host_gui11 == nullptr) {
+      return;
+    }
+  }
+  auto* device = reinterpret_cast<ID3D11Device*>(runtime->get_device()->get_native());
+  renodx::utils::directx::NativeFromReShadeProxy(&device);
+  if (!fg::PinRuntimeCallback()) return;
+  GuardHook([&] {
+    host_gui_dx11::Overlay(runtime, frontend, module, device, reshade::internal::get_reshade_module_handle(), color_space,
+                          {.data = __fg_host_gui_vertex.data(), .size = __fg_host_gui_vertex.size()},
+                          {.data = __fg_host_gui_pixel.data(), .size = __fg_host_gui_pixel.size()});
+  });
+}
+
+enum class StandaloneSourceTurn : uint8_t { NORMAL, BEFORE_NR, EARLY_XEFG };
+
+inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
+                                      StandaloneSourceTurn turn = StandaloneSourceTurn::NORMAL) {
+  using renodx::utils::directx::NativeFromReShadeProxy;
+  using renodx::utils::directx::NativeIdentity;
+  if (queue == nullptr || swapchain == nullptr || queue->get_device() == nullptr
+      || queue->get_device() != swapchain->get_device() || swapchain->get_back_buffer_count() == 0) return;
+  const auto api = queue->get_device()->get_api();
+  const bool bridged = api == reshade::api::device_api::d3d11;
+  const bool before_nr = turn == StandaloneSourceTurn::BEFORE_NR;
+  const bool early_xefg = turn == StandaloneSourceTurn::EARLY_XEFG;
+  if (api != reshade::api::device_api::d3d12 && (!bridged || !before_nr)) return;
+  const bool dlaa_requested = native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
+  const bool fg_requested = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  if (early_xefg && (dlaa_requested
+                    || (enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent))) return;
+  if ((before_nr && (!dlaa_requested || !hooks_enabled.load(std::memory_order_relaxed)))
+      || (!before_nr && !fg_requested)) return;
+  ID3D11DeviceContext* dx11 = nullptr;
+  std::optional<BridgeDeviceLock> dx11_section;
+  if (bridged) {
+    if (!CurrentOrdinaryPresentAttempt(swapchain)) return;
+    dx11 = reinterpret_cast<ID3D11DeviceContext*>(queue->get_native());
+    NativeFromReShadeProxy(&dx11);
+    if (dx11 == nullptr || EnsureBridgeUp(dx11, false) != kBridgeReady) return;
+    dx11_section.emplace(dx11);
+    if (!dx11_section->OwnsSection()) return;
+  }
+  std::optional<ngx_serial::PresentTurn> dlaa_turn;
+  if (before_nr) {
+    // ReShade owns the presenting queue here. An in-flight SR startup must
+    // not spend the normal NR turn's wait budget on every unchanged frame.
+    dlaa_turn.emplace(true, std::chrono::milliseconds::zero());
+  }
+  RuntimeLock lock(runtime_mutex);
+  const auto entry = present_streams.find(swapchain);
+  if (entry == present_streams.end()) return;
+  auto& stream = entry->second;
+  const auto application_attempt = CurrentOrdinaryPresentAttempt(swapchain);
+  const auto owner = ordinary_present_attempts.find(swapchain);
+  if (early_xefg) {
+    if (!application_attempt || owner == ordinary_present_attempts.end() || owner->second.attempt != application_attempt
+        || owner->second.output != stream.application_output || !owner->second.pre_effects_full_color || !stream.temporal_fg_owner
+        || stream.temporal_frontend == 0 || stream.temporal_frontend != standalone_xefg_frontend.load(std::memory_order_acquire)
+        || stream.temporal_media_source.associated) return;
+  }
+  if (before_nr) {
+    stream.dlaa.owner_attempt = application_attempt.serial;
+    stream.dlaa.written = false;
+    stream.dlaa.status = {.result = native_dlaa::Result::UNSUPPORTED, .reason = "output_has_no_color_access"};
+  }
+  if (!stream.temporal_source_new || stream.temporal_source_pending || stream.temporal_delivery.edited) {
+    if (before_nr) {
+      stream.dlaa.status = {.result = native_dlaa::Result::BUSY, .reason = "current_source_unconfirmed"};
+    }
+    return;
+  }
+  if (!before_nr && !stream.temporal_fg_owner && !stream.temporal_provider_consumer) return;
+  const auto& pair = stream.temporal_source.pair;
+  const auto sequence = pair.current.source.sequence;
+  if (stream.temporal_delivery.HasGuides(stream.temporal_epoch, sequence)
+      || stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence)) return;
+  const auto space = (pair.current.encoding == temporal_guides::Encoding::PQ      ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                      : pair.current.encoding == temporal_guides::Encoding::SCRGB ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                                                                                  : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+  ID3D12CommandQueue* native_queue = nullptr;
+  ID3D12Resource* color = nullptr;
+  ID3D11Texture2D* color11 = nullptr;
+  if (bridged) {
+    if (bridge_state.load(std::memory_order_acquire) != BridgeState::kUp || bridge.context_native != dx11
+        || bridge.context11 == nullptr || bridge.fence_done12 == nullptr
+        || bridge_device_removed.load(std::memory_order_acquire)
+        || bridge_tripped.load(std::memory_order_acquire)) return;
+    native_queue = bridge.queue;
+    color11 = reinterpret_cast<ID3D11Texture2D*>(swapchain->get_current_back_buffer().handle);
+    NativeFromReShadeProxy(&color11);
+    if (color11 == nullptr) return;
+  } else {
+    native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+    NativeFromReShadeProxy(&native_queue);
+    color = reinterpret_cast<ID3D12Resource*>(swapchain->get_current_back_buffer().handle);
+    NativeFromReShadeProxy(&color);
+    if (color == nullptr) return;
+  }
+  if (native_queue == nullptr) return;
+  if (early_xefg && (owner->second.queue != reinterpret_cast<uintptr_t>(NativeIdentity(native_queue))
+                     || owner->second.backbuffer != reinterpret_cast<uintptr_t>(NativeIdentity(color)))) return;
+  const temporal_backend::FrameDx12 frame{
+      .color = color, .color_state = D3D12_RESOURCE_STATE_PRESENT, .color_space = space,
+      .source_generation = stream.temporal_epoch, .source_sequence = sequence, .reset = !pair.continuous,
+      .visible_x = pair.current.region.x, .visible_y = pair.current.region.y,
+      .visible_width = pair.current.region.width, .visible_height = pair.current.region.height};
+  struct EditTurn {
+    native_dlaa::StreamDx12* stream = nullptr;
+    native_dlaa::RuntimeDx12* runtime = nullptr;
+    uint64_t id = 0;
+    float interval_ms = 0.f;
+    bool recorded = false;
+  };
+  EditTurn edit_turn;
+  temporal_backend::client::SceneEditDx12 edit;
+  if (before_nr) {
+    auto& dlaa = stream.dlaa;
+    auto* application_queue = (bridged ? NativeIdentity(dx11) : NativeIdentity(native_queue));
+    auto* application_color = (bridged ? NativeIdentity(color11) : NativeIdentity(color));
+    if (!application_attempt || owner == ordinary_present_attempts.end() || owner->second.attempt != application_attempt
+        || owner->second.output != stream.application_output) {
+      dlaa.status.reason = "current_color_turn_unconfirmed";
+      return;
+    }
+    if (!owner->second.pre_effects_full_color) {
+      dlaa.status.reason = "pre_effects_full_color_unavailable";
+      return;
+    }
+    if (!owner->second.AdmitsNativeDlaa()
+        || stream.temporal_media_source.associated || OtherFgOwnsTemporalOutput(stream.application_output)) {
+      dlaa.status.reason = "current_color_owned_elsewhere";
+      return;
+    }
+    if (owner->second.queue != reinterpret_cast<uintptr_t>(application_queue)
+        || owner->second.backbuffer != reinterpret_cast<uintptr_t>(application_color)) {
+      dlaa.status.reason = "current_color_identity_mismatch";
+      return;
+    }
+    Microsoft::WRL::ComPtr<ID3D12Device> actual_device;
+    if (FAILED(native_queue->GetDevice(IID_PPV_ARGS(&actual_device)))) return;
+    auto* native_device = actual_device.Get();
+    if (NativeFromReShadeProxy(&native_device)) actual_device = native_device;
+    if (dlaa.output != nullptr && dlaa.output->device != actual_device.Get()) dlaa.Retire();
+    if (dlaa.output == nullptr) {
+      static std::unordered_map<ID3D12Device*, std::weak_ptr<native_dlaa::SessionDx12>> sessions;
+      std::erase_if(sessions, [](const auto& entry) { return entry.second.expired(); });
+      auto& weak = sessions[actual_device.Get()];
+      auto session = weak.lock();
+      if (session == nullptr) {
+        session = std::make_shared<native_dlaa::SessionDx12>();
+        weak = session;
+      }
+      using Output = native_dlaa::StreamDx12::Output;
+      dlaa.output = std::shared_ptr<Output>(new Output{.session = std::move(session), .device = actual_device.Get()},
+                                           Output::Retire);
+    }
+    auto& session = *dlaa.output->session;
+    native_dlaa::Status state{.result = native_dlaa::Result::BUSY, .reason = "official_sr_preparing"};
+    auto* runtime = session.Read(&state);
+    if (runtime == nullptr && state.result == native_dlaa::Result::BUSY && dlaa_turn->owns() && fg::PinRuntimeCallback()) {
+      const auto identity = renodx::utils::directx::NativeIdentity(actual_device.Get());
+      const auto& symbols = NgxLoaderView();
+      const bool verified_game_core = symbols.core != nullptr && std::ranges::any_of(create_contracts, [&](const auto& entry) {
+        const auto& contract = entry.second;
+        return contract.source_type_confirmed && contract.source_generation != 0
+            && contract.source_device12_identity.Get() == identity;
+      });
+      // The bridge D12 device is ours even if an unrelated game D11 NGX
+      // session exists. Only an observed initialization of this device is borrowed.
+      const bool cold_device = bridged || symbols.core == nullptr;
+      if (verified_game_core || cold_device) {
+        session.Start({.device = actual_device.Get(), .game_core = (verified_game_core ? symbols.core : nullptr),
+                       .owns_device_startup = cold_device && !verified_game_core, .application_data = AddonDirectory(),
+                       .identify_device = +[](IUnknown* device) noexcept -> const void* { return NativeIdentity(device); },
+                       .may_initialize = (bridged ? nullptr : +[] { return FindNgxCoreModule() == nullptr; })});
+      } else if (!session.Started()) {
+        state = {.result = native_dlaa::Result::UNSUPPORTED, .reason = "game_sr_session_unconfirmed"};
+      }
+    }
+    dlaa.status = state;
+    if (runtime == nullptr) return;
+    if (!dlaa_turn->owns()) {
+      dlaa.status = {.result = native_dlaa::Result::BUSY, .reason = "ngx_busy"};
+      return;
+    }
+    // The current output's real extent and transfer are known before its
+    // optical flow/depth are ready. Feature Create itself consumes no frame.
+    const auto configuration = native_dlaa::PresentDx12::FeatureConfiguration(
+        frame.visible_width, frame.visible_height,
+        space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 || space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+            || space == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020,
+        false);
+    if (!dlaa.output->preparation.Matches(runtime, configuration, native_queue)) {
+      dlaa.Retire();
+      return;
+    }
+    if (dlaa.output->prepare_needed) {
+      dlaa.status = dlaa.output->preparation.Start(runtime, configuration, native_queue, dlaa.output->session);
+    }
+    edit_turn = {.stream = &dlaa, .runtime = runtime, .id = application_attempt.serial,
+                 .interval_ms = stream.application_interval_ms};
+    edit = {.context = &edit_turn,
+        .record = +[](void* context, ID3D12CommandQueue* owner, const temporal_backend::FrameDx12& source,
+                      const temporal_backend::OutputDx12& guides, temporal_backend::MotionSourceDx12 provenance) noexcept {
+          auto& turn = *static_cast<EditTurn*>(context);
+          auto& stream = *turn.stream;
+          const auto motion = (provenance == temporal_backend::MotionSourceDx12::AMD_ESTIMATED ? native_dlaa::EstimatedMotionDx12::AMD
+                               : provenance == temporal_backend::MotionSourceDx12::NV_ESTIMATED ? native_dlaa::EstimatedMotionDx12::NVOF
+                                                                                                : native_dlaa::EstimatedMotionDx12::NONE);
+          native_dlaa::ContextDx12* pending_feature = nullptr;
+          auto** ready_feature = stream.output->preparation.CompletedFeature();
+          const auto record = stream.output->edit.Record(turn.runtime,
+              {.commands = source.commands, .queue = owner, .source = &source, .guides = &guides,
+               .shaders = {.prepare = {.data = __temporal_native_dlaa_prepare.data(), .size = __temporal_native_dlaa_prepare.size()},
+                           .vertex = {.data = __temporal_native_dlaa_vertex.data(), .size = __temporal_native_dlaa_vertex.size()},
+                           .pixel = {.data = __temporal_native_dlaa_pixel.data(), .size = __temporal_native_dlaa_pixel.size()}},
+               .rtv_format = native_dlaa::internal::RawColorFormat(source.color->GetDesc().Format),
+               .estimated_motion = motion, .jitter = native_dlaa::FrameJitterDx12::EXPERIMENTAL_ZERO,
+               .recording = turn.id, .delta_ms = turn.interval_ms,
+               .prepared_feature = (ready_feature != nullptr ? ready_feature : &pending_feature),
+               .prepared_source_generation = source.source_generation});
+          if (stream.output->preparation.AcknowledgeTransfer()) {
+            stream.output->prepare_needed = false;
+          }
+          stream.status = record.status;
+          if (record.status.reason != nullptr && std::string_view(record.status.reason) == "feature_preparation_pending") {
+            stream.output->prepare_needed = true;
+            const auto preparation = stream.output->preparation.Read();
+            if (preparation.result != native_dlaa::Result::READY) stream.status = preparation;
+          }
+          stream.experimental_jitter = record.experimental_zero_jitter;
+          turn.recorded = record.recorded_rgb;
+          return record.needs_resolution;
+        },
+        .settle = +[](void* context, bool executed, ID3D12Fence* fence, uint64_t value) noexcept {
+          auto& turn = *static_cast<EditTurn*>(context);
+          auto& stream = *turn.stream;
+          if (executed) {
+            const bool proof = stream.output->edit.Commit(turn.id, fence, value);
+            stream.output->unproven_submission = !proof;
+            stream.written = proof && turn.recorded;
+          } else {
+            stream.output->edit.Discard(turn.id);
+          }
+          if (turn.recorded && !stream.written) {
+            stream.status = {.result = native_dlaa::Result::FAILED, .reason = "color_submission_unconfirmed"};
+          }
+        }};
+  }
+  const auto submit = [&]() {
+    const InjectedCommandScope injected;
+    if (before_nr) {
+      // This is the admitted owner's graphics queue, ahead of any first
+      // Evaluate. CPU recording completed on the worker, never here.
+      stream.dlaa.output->preparation.Submit(native_queue);
+    }
+    return stream.standalone_submission.Submit(native_queue, frame,
+        {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
+        nullptr, 0, nullptr, RequestedTemporalNvof(),
+        (stream.temporal_frontend != 0 && stream.temporal_frontend ==
+             standalone_xefg_frontend.load(std::memory_order_acquire)
+         && !stream.temporal_media_source.associated ? &kStandaloneCameraShader : nullptr),
+        (before_nr ? &edit : nullptr), RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader);
+  };
+  if (!before_nr) {
+    submit();
+    return;
+  }
+  if (owner == ordinary_present_attempts.end()) return;
+  // Drain code already recorded through the host before this source read.
+  queue->flush_immediate_command_list();
+  if (!bridged) {
+    if (!fg::xefg::WithOrdinaryPresentCommit(owner->second.event_access, submit)
+        && stream.dlaa.status.result == native_dlaa::Result::READY) {
+      stream.dlaa.status = {.result = native_dlaa::Result::BUSY, .reason = "current_color_submission_unconfirmed"};
+    }
+    return;
+  }
+  const auto& access = owner->second.event_access;
+  if (fg::xefg::QueryOrdinaryPresent(access.swapchain, access.backbuffer, access.output) != access) return;
+  const auto completed = bridge.fence_done12->GetCompletedValue();
+  if (completed == UINT64_MAX || completed < bridge_pending_delivery_value) return;
+  const InjectedCommandScope injected;
+  auto& dlaa = stream.dlaa;
+  dlaa.output->preparation.Submit(bridge.queue);
+  const auto result = dlaa.output->bridge_dx11.Submit(
+      {.bridge = {.context = bridge.context11, .queue = bridge.queue, .input11 = bridge.fence_in11,
+                  .input12 = bridge.fence_in12, .done11 = bridge.fence_done11, .done12 = bridge.fence_done12,
+                  .value = bridge_submitted_value.load(std::memory_order_relaxed) + 1},
+       .application_color = color11, .frame = frame,
+       .guides_shader = {.data = __temporal_guides.data(), .size = __temporal_guides.size()},
+       .nvof = RequestedTemporalNvof(), .amd_settings = RequestedAmdAnalysisSettings(),
+       .submission = &stream.standalone_submission, .delivery = &stream.standalone_guides,
+       .edit = &edit, .edit_committed = &dlaa.written},
+      CreateSharedTwin,
+      [&](auto&& deliver) { return fg::xefg::WithOrdinaryPresentCommit(access, deliver); });
+  const bool performed_sdk_edit = dlaa.written;
+  dlaa.written = result.written;
+  if (result.written || !result.guides_submitted || performed_sdk_edit) {
+    dlaa.status = result.status;
+  }
+  if (result.consumed_value != 0) {
+    bridge_submitted_value.store(result.consumed_value, std::memory_order_release);
+    if (!result.done_queued) {
+      bridge_pending_delivery_value = result.consumed_value;
+      MarkBridgeLost("the Direct3D 12 DLAA transfer has no completion signal");
+    }
+  }
+  if (performed_sdk_edit && !result.written) {
+    dlaa.output->edit.Reset();
   }
 }
 
 inline void OnDx11PresentColor(
     reshade::api::command_queue* queue,
     reshade::api::swapchain* swapchain,
-    const reshade::api::rect*, const reshade::api::rect*, uint32_t, const reshade::api::rect*) {
+    const reshade::api::rect* source, const reshade::api::rect* destination,
+    uint32_t dirty_rect_count, const reshade::api::rect*) {
   const auto found = std::ranges::find_if(dx11_present_color_turns.rbegin(), dx11_present_color_turns.rend(),
       [queue, swapchain](const Dx11PresentColorTurn& turn) { return turn.queue == queue && turn.swapchain == swapchain; });
   if (found == dx11_present_color_turns.rend()) return;
@@ -293,8 +781,12 @@ inline void OnDx11PresentColor(
       || shutting_down.load(std::memory_order_acquire)) return;
 
   Dx11PreEffectsFallback fallback;
-  GuardHook([&] { ObserveTemporalApplication(queue, swapchain, turn.application_started_ns, &fallback); });
   GuardHook([&] {
+    ObserveTemporalApplication(queue, swapchain, turn.application_started_ns, &fallback,
+                               IsFullDx11PreEffectsEvent(source, destination, dirty_rect_count));
+  });
+  GuardHook([&] {
+    RecordStandaloneD3DSource(queue, swapchain, StandaloneSourceTurn::BEFORE_NR);
     RunPresentPath(queue, swapchain, turn.auto_fallback, OrdinaryPresentColorTurn::AFTER_PRODUCERS, nullptr, &fallback);
     if (!fallback.Needed(nullptr)) return;
     {
@@ -374,6 +866,24 @@ inline bool PrepareIndependentWindow(
   const auto& pair = stream.temporal_source.pair;
   if (stream.temporal_source_pending || !temporal_guides::Known(pair.current)) return false;
   const auto sequence = pair.current.source.sequence;
+  const auto& early = stream.standalone_dx11_early;
+  if (bridge_frame != nullptr && early.source_epoch == stream.temporal_epoch && early.source_sequence == sequence) {
+    const auto application_color = reinterpret_cast<uintptr_t>(
+        renodx::utils::directx::NativeIdentity(bridge_frame->application_color));
+    if (application_color == 0 || early.application_color != application_color
+        || early.buffer_generation != bridge_frame->buffer_generation
+        || early.application_attempt != bridge_frame->application_attempt
+        || early.color != bridge_frame->pre_effects_color
+        || early.producer_fence != bridge_frame->pre_effects_fence
+        || early.producer_value != bridge_frame->pre_effects_value
+        || !stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence)) {
+      // The early guide belongs to a different front-end recording. Do not
+      // accept it or start the same input again on that estimation history.
+      // The submission slot still owns the recorded resources until retirement.
+      stream.standalone_guides = {};
+      return false;
+    }
+  }
   auto* delivery = &stream.temporal_delivery;
   if (!delivery->HasGuides(stream.temporal_epoch, sequence)) {
     delivery = &stream.standalone_guides;
@@ -386,7 +896,11 @@ inline bool PrepareIndependentWindow(
     stream.standalone_submission.Submit(bridge.queue, {.color = bridge_frame->pre_effects_color, .color_state = bridge_frame->pre_effects_state, .color_space = bridge_frame->pre_effects_color_space, .source_generation = stream.temporal_epoch, .source_sequence = sequence, .reset = !pair.continuous, .visible_x = pair.current.region.x, .visible_y = pair.current.region.y, .visible_width = pair.current.region.width, .visible_height = pair.current.region.height},
                                         {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, delivery,
                                         bridge_frame->pre_effects_fence, bridge_frame->pre_effects_value,
-                                        &stream.temporal_media_ticket, RequestedTemporalNvof(), RequestedAmdAnalysisSettings());
+                                        &stream.temporal_media_ticket, RequestedTemporalNvof(),
+                                        (stream.temporal_frontend != 0 && stream.temporal_frontend ==
+                                             standalone_xefg_frontend.load(std::memory_order_acquire)
+                                         && !stream.temporal_media_source.associated ? &kStandaloneCameraShader : nullptr),
+                                        nullptr, RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader);
   }
   const bool prepared = FillTemporalWindowFrame(&stream, *delivery, frame);
   if (prepared && frame->enabled && frame->motion != nullptr && frame->motion == delivery->guides.motion
@@ -405,6 +919,16 @@ inline bool SubmitOptiTemporalFrame(const fg::xefg::SourceTemporalAccess& access
   }
   const auto retire = [&access]() noexcept {
     temporal_backend::opti_ffx::Retire(access.source_owner);
+    GuardHook([&] {
+      RuntimeLock lock(runtime_mutex);
+      const auto stream = present_streams.find(reinterpret_cast<const void*>(access.source_owner));
+      if (stream != present_streams.end() && stream->second.application_output == access.output
+          && stream->second.temporal_external_input_owner == access.Identity()) {
+        stream->second.temporal_external_input_ns = 0;
+        stream->second.temporal_external_input_owner = {};
+        stream->second.temporal_fg_ui.external_input_submitted = false;
+      }
+    });
     return false;
   };
   if (independent_fg_enabled.load(std::memory_order_relaxed) == 0 || access.native_guides) return retire();
@@ -448,7 +972,18 @@ inline bool SubmitOptiTemporalFrame(const fg::xefg::SourceTemporalAccess& access
     // the ordinary runtime while releasing its previous color and guides.
     if (!frame.enabled) return retire();
     const auto result = temporal_backend::opti_ffx::Submit(access, frame);
-    if (result == temporal_backend::WindowResult::READY || result == temporal_backend::WindowResult::WARMING) return true;
+    if (result == temporal_backend::WindowResult::READY || result == temporal_backend::WindowResult::WARMING) {
+      RuntimeLock lock(runtime_mutex);
+      const auto stream = present_streams.find(reinterpret_cast<const void*>(access.source_owner));
+      if (stream != present_streams.end() && stream->second.application_output == access.output
+          && stream->second.temporal_epoch == frame.source_epoch
+          && stream->second.temporal_source.pair.current.source.sequence == frame.source_sequence) {
+        stream->second.temporal_external_input_ns = SteadyNowNs();
+        stream->second.temporal_external_input_owner = access.Identity();
+        stream->second.temporal_fg_ui.external_input_submitted = true;
+      }
+      return true;
+    }
   } catch (...) {
   }
   return retire();
@@ -473,6 +1008,7 @@ inline const char* IndependentFgStatusText(temporal_backend::WindowResult status
     case temporal_backend::WindowResult::DISABLED: return "Off";
     case temporal_backend::WindowResult::INVALID_INPUT: return "Unsupported";
     case temporal_backend::WindowResult::FAILED: return "not running";
+    case temporal_backend::WindowResult::HOST_GUI_FAILED: return "Host GUI composition unavailable";
     case temporal_backend::WindowResult::MEDIA_BASE_ONLY: return ui::text::kIndependentFgMediaBaseOnly;
     case temporal_backend::WindowResult::WARMING:
     case temporal_backend::WindowResult::REPEATED: return "Waiting for first valid frame";
@@ -480,48 +1016,288 @@ inline const char* IndependentFgStatusText(temporal_backend::WindowResult status
   return "FG activity unconfirmed";
 }
 
+inline void UpdateDxgiFfxPacing(IDXGISwapChain4* chain, uint64_t generation) {
+  namespace pacing = temporal_backend::ffx_pacing;
+  uint32_t engine = UINT32_MAX;
+  UINT bytes = sizeof(engine);
+  if (chain == nullptr || generation == 0
+      || FAILED(chain->GetPrivateData(kIndependentFrontendEngine, &bytes, &engine))
+      || bytes != sizeof(engine) || engine != 0) return;
+  std::shared_ptr<temporal_backend::client::Module> module;
+  {
+    std::shared_lock lock(temporal_backend::client::modules.mutex);
+    module = temporal_backend::client::modules.current;
+  }
+  if (module == nullptr || module->apply_ffx_pacing_dxgi == nullptr) return;
+  const auto settings = RequestedFfxPacing();
+  pacing::Receipt receipt;
+  module->apply_ffx_pacing_dxgi(chain, generation, &settings, &receipt);
+  if (receipt.supported_fields == 0) return;
+  RuntimeLock lock(runtime_mutex);
+  const auto stream = std::ranges::find_if(present_streams, [chain](const auto& entry) {
+    return entry.second.temporal_registered_frontend == reinterpret_cast<uintptr_t>(chain);
+  });
+  if (stream != present_streams.end()) stream->second.temporal_ffx_pacing = receipt;
+}
+
+inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_generation,
+    const temporal_backend::WindowReceiptDx12& receipt, HRESULT result,
+    std::optional<uint64_t> submitted_id, double displayed_fps) noexcept {
+  if (frontend == 0) return;
+  GuardHook([&] {
+    RuntimeLock lock(runtime_mutex);
+    const auto entry = std::ranges::find_if(present_streams, [frontend](const auto& item) {
+      return item.second.temporal_registered_frontend == frontend;
+    });
+    if (entry == present_streams.end() || entry->second.temporal_registered_frontend == 0) return;
+    using temporal_backend::WindowResult;
+    auto status = receipt.result;
+    if (result != S_OK) {
+      status = WindowResult::FAILED;
+    } else if (status == WindowResult::READY && (!receipt.first_color_read_submitted || !receipt.generation_scheduled)) {
+      // An accepted base alone only describes the application Present.
+      status = WindowResult::WARMING;
+    }
+    auto& cadence = entry->second.temporal_fg_cadence;
+    if (cadence.application_generation != buffer_generation) {
+      cadence = {.application_generation = buffer_generation};
+    }
+    const auto now = SteadyNowNs();
+    if (result == S_OK) ++cadence.application_presents;
+    cadence.submitted.Observe(submitted_id, now, false);
+    cadence.displayed = {.measured_ns = (displayed_fps > 0. ? now : 0), .fps = displayed_fps};
+    if (status == WindowResult::REPEATED) {
+      // A re-presented source counts as a native accepted base, not as
+      // generation evidence. It does not change the last source status.
+      cadence.accepted.Observe(cadence.application_presents, submitted_id.value_or(0), now, false);
+      return;
+    }
+    auto& actual = entry->second.temporal_fg_ui;
+    const bool same_source = receipt.source_epoch == entry->second.temporal_epoch
+        && receipt.source_sequence == entry->second.temporal_source.pair.current.source.sequence;
+    actual.first_color_read_submitted = result == S_OK && same_source && receipt.first_color_read_submitted;
+    actual.generation_scheduled = result == S_OK && same_source && receipt.generation_scheduled;
+    const auto prepared = std::exchange(entry->second.prepared_fg_motion, {});
+    using MotionSource = temporal_backend::MotionSourceDx12;
+    std::optional<MotionSource> motion;
+    if (actual.first_color_read_submitted && actual.generation_scheduled
+        && prepared.epoch == receipt.source_epoch && prepared.sequence == receipt.source_sequence) {
+      motion = prepared.source;
+    } else if (result == S_OK && status == WindowResult::DISABLED) {
+      motion = MotionSource::UNAVAILABLE;
+    }
+    entry->second.temporal_fg_motion = {.source = motion, .observed_ns = now,
+                                        .configuration = configuration_generation.load()};
+    if (result == S_OK && status == WindowResult::DISABLED) actual.enabled = false;
+    else if (actual.first_color_read_submitted || actual.generation_scheduled) actual.enabled = true;
+    entry->second.temporal_fg_status = status;
+    entry->second.temporal_fg_status_ns = now;
+    if (result != S_OK || status == WindowResult::DISABLED || status == WindowResult::HOST_GUI_FAILED) {
+      cadence.accepted = {};
+    } else {
+      cadence.accepted.Observe(cadence.application_presents, submitted_id.value_or(0), now, actual.generation_scheduled);
+    }
+  });
+}
+
 template <typename Source>
 inline void AfterIndependentWindowFrame(
     const Source* source, const temporal_backend::WindowReceiptDx12* receipt, HRESULT result, void*) noexcept {
   if (source == nullptr || receipt == nullptr || result == DXGI_STATUS_OCCLUDED
-      || result == DXGI_ERROR_WAS_STILL_DRAWING || receipt->result == temporal_backend::WindowResult::REPEATED) return;
-  GuardHook([&] {
+      || result == DXGI_ERROR_WAS_STILL_DRAWING) return;
+  std::optional<uint64_t> submitted_id;
+  double displayed_fps = 0.;
+  uint32_t engine = UINT32_MAX;
+  UINT size = sizeof(engine);
+  HWND window = nullptr;
+  if (result == S_OK && SUCCEEDED(source->application->GetPrivateData(kIndependentFrontendEngine, &size, &engine))
+      && size == sizeof(engine) && engine <= 1u
+      && SUCCEEDED(source->application->GetHwnd(&window)) && window != nullptr && GetForegroundWindow() == window) {
+    // Both pinned SDK proxies include generated presents in this count.
+    // Frame-statistics ordinals without matching event times are not an
+    // independent display-rate sample.
+    UINT id = 0;
+    if (SUCCEEDED(source->application->GetLastPresentCount(&id)) && id != 0) submitted_id = id;
+    if (monitor_requested.load(std::memory_order_relaxed)) {
+      std::shared_ptr<temporal_backend::client::Module> module;
+      {
+        std::shared_lock lock(temporal_backend::client::modules.mutex);
+        module = temporal_backend::client::modules.current;
+      }
+      if (module != nullptr && module->read_displayed_rate_dxgi != nullptr) {
+        displayed_fps = module->read_displayed_rate_dxgi(source->application, window, source->buffer_generation);
+      }
+    }
+  }
+  PublishIndependentWindowFrame(reinterpret_cast<uintptr_t>(source->application), source->buffer_generation,
+                                *receipt, result, submitted_id, displayed_fps);
+}
+
+inline constexpr wchar_t INDEPENDENT_XEFG_DX12_DLL[] = L"libxess_fg.dll";
+inline constexpr wchar_t INDEPENDENT_XELL_DX12_DLL[] = L"libxell.dll";
+
+inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12* frame, IDXGISwapChain4*,
+    temporal_backend::standalone_xefg_present::FrameInputs* inputs, void*) noexcept {
+  using namespace temporal_backend;
+  try {
+    if (frame == nullptr || inputs == nullptr || frame->media.identified || frame->motion == nullptr
+        || frame->depth == nullptr || !inputs->complete_base_known) return;
+    const auto actual_owner = standalone_xefg_frontend.load(std::memory_order_acquire);
+    if (actual_owner == 0) return;
     RuntimeLock lock(runtime_mutex);
-    const auto entry = std::ranges::find_if(present_streams, [source](const auto& item) {
-      return item.second.temporal_frontend == reinterpret_cast<uintptr_t>(source->application);
+    const auto stream = std::ranges::find_if(present_streams, [&](const auto& item) {
+      return item.second.temporal_frontend == actual_owner && item.second.temporal_epoch == frame->source_epoch
+          && item.second.temporal_source.pair.current.source.sequence == frame->source_sequence;
     });
-    if (entry == present_streams.end() || !entry->second.temporal_fg_owner) return;
-    using temporal_backend::WindowResult;
-    auto status = receipt->result;
-    if (result != S_OK) {
-      status = WindowResult::FAILED;
-    } else if (status == WindowResult::READY && (!receipt->first_color_read_submitted || !receipt->generation_scheduled)) {
-      // An accepted base alone only describes the application Present.
-      status = WindowResult::WARMING;
+    if (stream == present_streams.end()) return;
+    const auto& state = stream->second;
+    const auto matches = [&](const client::Delivery& delivery) {
+      return delivery.HasGuides(frame->source_epoch, frame->source_sequence) && delivery.context != nullptr
+             && delivery.guides.motion == frame->motion && delivery.guides.depth == frame->depth;
+    };
+    const auto& delivery = (matches(state.temporal_delivery) ? state.temporal_delivery : state.standalone_guides);
+    if (!matches(delivery)) return;
+    const auto& module = *delivery.context->module;
+    auto* const producer = delivery.context->native;
+    CameraEstimateDx12 camera;
+    bool camera_ready = false;
+    if (module.read_camera_with_device_depth != nullptr) {
+      camera_ready = module.read_camera_with_device_depth(producer, frame->source_epoch, frame->source_sequence,
+          &camera, &inputs->camera_read, &inputs->depth_map);
+    } else if (module.read_camera_with_status != nullptr) {
+      camera_ready = module.read_camera_with_status(producer, frame->source_epoch, frame->source_sequence,
+                                                    &camera, &inputs->camera_read);
+    } else if (module.read_camera != nullptr) {
+      camera_ready = module.read_camera(producer, frame->source_epoch, frame->source_sequence, &camera);
     }
-    const auto prepared = std::exchange(entry->second.prepared_fg_motion, {});
-    std::optional<temporal_backend::MotionSourceDx12> motion;
-    const bool same_source = receipt->source_epoch == entry->second.temporal_epoch
-        && receipt->source_sequence == entry->second.temporal_source.pair.current.source.sequence;
-    if (result == S_OK && same_source && receipt->first_color_read_submitted && receipt->generation_scheduled
-        && prepared.epoch == receipt->source_epoch && prepared.sequence == receipt->source_sequence) {
-      motion = prepared.source;
-    } else if (result == S_OK && status == WindowResult::DISABLED) {
-      motion = temporal_backend::MotionSourceDx12::UNAVAILABLE;
-    }
-    entry->second.temporal_fg_motion = {.source = motion, .observed_ns = SteadyNowNs(),
-                                        .configuration = configuration_generation.load()};
-    entry->second.temporal_fg_status = status;
-    entry->second.temporal_fg_status_ns = SteadyNowNs();
+    if (!camera_ready || camera.epoch != frame->source_epoch || camera.sequence != frame->source_sequence) return;
+    const auto color = inputs->complete_base.texture->GetDesc();
+    const auto motion = frame->motion->GetDesc();
+    const auto depth = frame->depth->GetDesc();
+    const auto& visible = state.temporal_source.pair.current.region;
+    if (color.Width == 0 || color.Width > UINT32_MAX || color.Height == 0
+        || visible.width == 0 || visible.height == 0
+        || camera.visible_x != visible.x || camera.visible_y != visible.y || camera.visible_width != visible.width
+        || camera.visible_height != visible.height || uint64_t(visible.x) + visible.width > color.Width
+        || uint64_t(visible.y) + visible.height > color.Height
+        || motion.Width != depth.Width || motion.Height != depth.Height) return;
+    const auto map_rectangle = [&](auto* resource) {
+      if (resource->texture == nullptr) return true;
+      const auto size = resource->texture->GetDesc();
+      const uint64_t left = uint64_t(visible.x) * size.Width, right = (uint64_t(visible.x) + visible.width) * size.Width;
+      const uint64_t top = uint64_t(visible.y) * size.Height, bottom = (uint64_t(visible.y) + visible.height) * size.Height;
+      if (size.Width > UINT32_MAX || left % color.Width != 0 || right % color.Width != 0
+          || top % color.Height != 0 || bottom % color.Height != 0 || left == right || top == bottom) return false;
+      resource->offset = {static_cast<uint32_t>(left / color.Width), static_cast<uint32_t>(top / color.Height)};
+      resource->extent = {static_cast<uint32_t>((right - left) / color.Width),
+                          static_cast<uint32_t>((bottom - top) / color.Height)};
+      return true;
+    };
+    // The SDK reads the complete B, but interpolates only its proven active
+    // rectangle. Guide planes must describe that same region without rounding
+    // into letterbox or borrowing an earlier projection.
+    if (!map_rectangle(&inputs->motion) || !map_rectangle(&inputs->depth)
+        || !map_rectangle(&inputs->hudless) || !map_rectangle(&inputs->ui)
+        || !map_rectangle(&inputs->complete_base)) return;
+    std::copy(std::begin(camera.view), std::end(camera.view), std::begin(inputs->camera.view));
+    std::copy(std::begin(camera.projection), std::end(camera.projection), std::begin(inputs->camera.projection));
+    inputs->camera.available = true;
+    inputs->camera.reset_history = camera.reset_history;
+    inputs->motion.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    inputs->depth.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    inputs->motion_scale_x = static_cast<float>(color.Width);
+    inputs->motion_scale_y = static_cast<float>(color.Height);
+  } catch (...) {
+    return;
+  }
+}
+inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettings() noexcept {
+  const auto output_fps = xell_output_fps.load(std::memory_order_relaxed);
+  return {.interpolations = xefg_interpolations.load(std::memory_order_relaxed),
+          .xell_minimum_interval_us = (output_fps == 0 ? 0u : std::max(1u, 1'000'000u / output_fps))};
+}
+
+inline void RememberStandaloneXeFGSettings(void* context) noexcept {
+  GuardHook([&] {
+    const auto frontend = standalone_xefg_frontend.load(std::memory_order_acquire);
+    if (frontend == 0) return;
+    const auto facts = temporal_backend::standalone_xefg_present::QueryDiagnostics(context);
+    RuntimeLock lock(runtime_mutex);
+    const auto current = std::ranges::find_if(present_streams, [frontend](const auto& item) {
+      return item.second.temporal_frontend == frontend && item.second.temporal_fg_owner;
+    });
+    if (current != present_streams.end()) current->second.temporal_xefg_ui = facts;
   });
 }
 
+inline temporal_backend::WindowResult CreateStandaloneXeFG(
+    const temporal_backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output) noexcept {
+  using namespace temporal_backend;
+  if (window == nullptr || window->library_path == nullptr || fg::xefg::OwnsStream()) return WindowResult::INVALID_INPUT;
+  try {
+    const auto frame_generation_path = std::filesystem::path(window->library_path).lexically_normal().make_preferred();
+    const auto latency_path = frame_generation_path.parent_path() / INDEPENDENT_XELL_DX12_DLL;
+    const standalone_xefg_present::Options options{
+        .paths = {.frame_generation = frame_generation_path, .low_latency = latency_path,
+                  .admit = &fg::xefg::AdmitStandaloneImages},
+         .resolve = &ResolveStandaloneXeFGInputs, .settings = RequestedStandaloneXeFGSettings(),
+         .device_identity = +[](IUnknown* device) noexcept -> const void* {
+           return renodx::utils::directx::NativeIdentity(device);
+         },
+         .device_depth_shader = {static_cast<const std::byte*>(kStandaloneSdkDepthShader.data),
+                                 kStandaloneSdkDepthShader.size}};
+    // Window vtables live in the companion; these concrete calls are owned
+    // by this add-on and must remain valid while the application has a window.
+    if (!fg::PinRuntimeCallback() || !fg::xefg::ReserveStandaloneImages(frame_generation_path.c_str(), latency_path.c_str())) {
+      return WindowResult::FAILED;
+    }
+    const auto created = standalone_xefg_present::Create(window, options, owner, output);
+    if (created != WindowResult::READY) fg::xefg::ReleaseStandaloneImages();
+    return created;
+  } catch (...) {
+    return WindowResult::FAILED;
+  }
+}
+
+inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneXeFGWindowFunctions{
+    .create = &CreateStandaloneXeFG,
+    .prepare = +[](void* context, const temporal_backend::WindowFrameDx12* frame, temporal_backend::WindowReceiptDx12* receipt) noexcept {
+      temporal_backend::standalone_xefg_present::ApplySettings(context, RequestedStandaloneXeFGSettings());
+      const auto result = temporal_backend::standalone_xefg_present::Prepare(context, frame, receipt);
+      RememberStandaloneXeFGSettings(context);
+      return result;
+    },
+    .disable = &temporal_backend::standalone_xefg_present::Disable,
+    .observe_present = &temporal_backend::standalone_xefg_present::ObservePresent,
+    .begin_resize = &temporal_backend::standalone_xefg_present::BeginResize,
+    .end_resize = &temporal_backend::standalone_xefg_present::EndResize,
+    .query = &temporal_backend::standalone_xefg_present::Query,
+    .destroy = +[](void* context) noexcept {
+      standalone_xefg_frontend.store(0, std::memory_order_release);
+      // Failed retirement leaves the known SDK owner and its exact images
+      // alive, without attempting to re-use that image for an external context.
+      if (temporal_backend::standalone_xefg_present::TryDestroy(context)) {
+        fg::xefg::ReleaseStandaloneImages();
+      }
+    },
+    .present = +[](void* context, UINT sync, UINT flags, temporal_backend::WindowReceiptDx12* receipt) noexcept {
+      const auto result = temporal_backend::standalone_xefg_present::Present(context, sync, flags, receipt);
+      RememberStandaloneXeFGSettings(context);
+      return result;
+    }};
 inline HRESULT CreateIndependentDxgi(
     const temporal_dxgi::FactoryRequest* request, IDXGISwapChain4** output, void*) noexcept {
   using namespace temporal_backend;
+  using Startup = temporal_dxgi::StartupOutcome;
   if (request == nullptr || output == nullptr || request->description == nullptr || request->window == nullptr
       || request->device_or_queue == nullptr || !temporal_callbacks_active.load(std::memory_order_acquire)
-      || !hooks_enabled.load(std::memory_order_relaxed) || independent_fg_enabled.load(std::memory_order_relaxed) == 0) return S_FALSE;
+      || !hooks_enabled.load(std::memory_order_relaxed)) return S_FALSE;
+  const bool use_xefg = independent_dxgi_backend.load(std::memory_order_relaxed) == 1;
+  const auto decline = [&](Startup reason) {
+    if (request->startup != nullptr) *request->startup = {.outcome = reason, .engine = (use_xefg ? 1u : 0u)};
+    return S_FALSE;
+  };
+  if (independent_fg_enabled.load(std::memory_order_relaxed) == 0) return decline(Startup::NOT_REQUESTED);
   try {
     // An upstream FG provider can reach the native factory through ReShade's
     // trampoline. Its own creation must not acquire a second presenting owner.
@@ -541,32 +1317,43 @@ inline HRESULT CreateIndependentDxgi(
              || _wcsicmp(name.c_str(), L"amd_fidelityfx_dx12.dll") == 0
              || _wcsicmp(name.c_str(), INDEPENDENT_FFX_DX12_DLL) == 0;
     };
-    if (provider_is_creating(request->call_origin)) return S_FALSE;
+    if (provider_is_creating(request->call_origin)) return decline(Startup::EXTERNAL_PENDING);
     std::array<void*, 12> stack{};
     const auto depth = CaptureStackBackTrace(1, static_cast<DWORD>(stack.size()), stack.data(), nullptr);
-    if (std::any_of(stack.begin(), stack.begin() + depth, provider_is_creating)) return S_FALSE;
+    if (std::any_of(stack.begin(), stack.begin() + depth, provider_is_creating)) return decline(Startup::EXTERNAL_PENDING);
     std::shared_ptr<client::Module> module;
     {
       std::shared_lock lock(client::modules.mutex);
       module = client::modules.current;
+      if (module == nullptr) return decline(client::modules.status == client::CompanionStatus::MISSING_OR_INCOMPATIBLE
+                                              ? Startup::MISSING_COMPONENTS : Startup::FAILED);
     }
-    if (module == nullptr) return S_FALSE;
     // The Opti public FFX input still uses its canonical basename; this owner uses the pinned signed image.
-    const auto library = module->assets / INDEPENDENT_FFX_DX12_DLL;
+    const auto* library_name = (use_xefg ? INDEPENDENT_XEFG_DX12_DLL : INDEPENDENT_FFX_DX12_DLL);
+    const auto library = module->assets / library_name;
+    if (!std::filesystem::exists(library)
+        || (use_xefg && !std::filesystem::exists(module->assets / INDEPENDENT_XELL_DX12_DLL))) {
+      return decline(Startup::MISSING_COMPONENTS);
+    }
+    const auto& functions = (use_xefg ? kStandaloneXeFGWindowFunctions : module->window);
+    if (functions.create == nullptr || functions.prepare == nullptr || functions.present == nullptr) {
+      return decline(Startup::MISSING_COMPONENTS);
+    }
     CreateWindowDx12 window{.factory = request->factory, .window = request->window, .description = request->description, .fullscreen = request->fullscreen, .library_path = library.c_str()};
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
     void* owner = nullptr;
     WindowResult result = WindowResult::INVALID_INPUT;
-    if (SUCCEEDED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&queue)))
-        && module->create_frontend12 != nullptr) {
+    if (SUCCEEDED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&queue)))) {
+      if (module->create_frontend12 == nullptr) return decline(Startup::MISSING_COMPONENTS);
       // The loaded Opti public input can answer before its SDK context exists.
       // Let that selected route retain the factory; Nexus will supply the
       // finished application color at the verified source Present instead.
-      if (temporal_backend::opti_ffx::UsesPublicFfxInput()) return S_FALSE;
+      if (temporal_backend::opti_ffx::UsesPublicFfxInput()) return decline(Startup::EXTERNAL_PENDING);
       window.queue = queue.Get();
-      const temporal_dxgi::CreateFrontendDx12 create{.window = window, .functions = module->window, .callbacks = {.prepare = +[](const temporal_dxgi::Dx12SourceFrame* source, WindowFrameDx12* frame, void*) noexcept {
+      const temporal_dxgi::CreateFrontendDx12 create{.window = window, .functions = functions, .callbacks = {.prepare = +[](const temporal_dxgi::Dx12SourceFrame* source, WindowFrameDx12* frame, void*) noexcept {
                                                                                                                     try {
-                                                                                                                      return PrepareIndependentWindow(source->application, nullptr, frame);
+                                                                                                                      UpdateDxgiFfxPacing(source->application, source->buffer_generation);
+                                                                                                                       return PrepareIndependentWindow(source->application, nullptr, frame);
                                                                                                                     } catch (...) {
                                                                                                                       return false;
                                                                                                                     }
@@ -574,13 +1361,16 @@ inline HRESULT CreateIndependentDxgi(
                                                                                                                   .submitted = AfterIndependentWindowFrame<temporal_dxgi::Dx12SourceFrame>,
                                                                                                                   .context = &temporal_callbacks_active}};
       result = module->create_frontend12(&create, &owner, output);
-    } else if (module->create_frontend11 != nullptr) {
+    } else {
+      if (module->create_frontend11 == nullptr || (use_xefg && module->create_configured_frontend11 == nullptr)) {
+        return decline(Startup::MISSING_COMPONENTS);
+      }
       Microsoft::WRL::ComPtr<ID3D11Device> device;
       Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
-      if (FAILED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&device)))) return S_FALSE;
+      if (FAILED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&device)))) return decline(Startup::UNSUPPORTED);
       device->GetImmediateContext(context.GetAddressOf());
       if (context == nullptr || EnsureBridgeUp(context.Get(), false) != kBridgeReady
-          || !renodx::utils::directx::SameNativeObject(bridge.device11_base, device.Get())) return S_FALSE;
+          || !renodx::utils::directx::SameNativeObject(bridge.device11_base, device.Get())) return decline(Startup::FAILED);
       window.queue = bridge.queue;
       const CreateFrontendDx11 create{.application_device = bridge.device11_base,
                                       .application_context = bridge.context_native,
@@ -588,23 +1378,35 @@ inline HRESULT CreateIndependentDxgi(
                                       .window = window,
                                       .callbacks = {.prepare = +[](const Dx11SourceFrame* source, WindowFrameDx12* frame, void*) noexcept {
                                                       try {
-                                                        return PrepareIndependentWindow(source->application, source, frame);
+                                                        UpdateDxgiFfxPacing(source->application, source->buffer_generation);
+                                                         return PrepareIndependentWindow(source->application, source, frame);
                                                       } catch (...) {
                                                         return false;
                                                       }
                                                     },
                                                     .submitted = AfterIndependentWindowFrame<Dx11SourceFrame>,
                                                     .context = &temporal_callbacks_active}};
-      result = module->create_frontend11(&create, &owner, output);
+      if (use_xefg) {
+        result = module->create_configured_frontend11(&create, &functions, &owner, output);
+      } else {
+        result = module->create_frontend11(&create, &owner, output);
+      }
     }
-    if (result != WindowResult::READY || *output == nullptr) return S_FALSE;
+    if (result != WindowResult::READY || *output == nullptr) {
+      return decline(result == WindowResult::INVALID_INPUT ? Startup::UNSUPPORTED : Startup::FAILED);
+    }
+    const uint32_t installed_engine = (use_xefg ? 1u : 0u);
+    (*output)->SetPrivateData(kIndependentFrontendEngine, sizeof(installed_engine), &installed_engine);
+    if (use_xefg) {
+      standalone_xefg_frontend.store(reinterpret_cast<uintptr_t>(*output), std::memory_order_release);
+    }
     // A host may unregister the add-on while an application still owns the
     // frontend. The companion supplies a process-local lease for that vtable,
     // independent of the add-on's replaceable callback registration.
     if (module->retain_frontend_module != nullptr) module->retain_frontend_module();
     return S_OK;
   } catch (...) {
-    return S_FALSE;
+    return decline(Startup::FAILED);
   }
 }
 
@@ -647,27 +1449,4 @@ inline void OnTemporalHostUnload() {
     if (module->clear_frontends11 != nullptr) module->clear_frontends11(&temporal_callbacks_active);
     if (module->clear_frontends12 != nullptr) module->clear_frontends12(&temporal_callbacks_active);
   }
-}
-
-inline void RecordStandaloneD3D12Source(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
-  if (independent_fg_enabled.load(std::memory_order_relaxed) == 0 || queue == nullptr || swapchain == nullptr
-      || queue->get_device() == nullptr || queue->get_device()->get_api() != reshade::api::device_api::d3d12) return;
-  RuntimeLock lock(runtime_mutex);
-  const auto entry = present_streams.find(swapchain);
-  if (entry == present_streams.end()) return;
-  auto& stream = entry->second;
-  if ((!stream.temporal_fg_owner && !stream.temporal_provider_consumer) || !stream.temporal_source_new
-      || stream.temporal_source_pending || stream.temporal_delivery.edited) return;
-  const auto& pair = stream.temporal_source.pair;
-  const auto sequence = pair.current.source.sequence;
-  if (stream.temporal_delivery.HasGuides(stream.temporal_epoch, sequence)) return;
-  auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
-  renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
-  const auto space = (pair.current.encoding == temporal_guides::Encoding::PQ      ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
-                      : pair.current.encoding == temporal_guides::Encoding::SCRGB ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
-                                                                                  : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-  const InjectedCommandScope injected;
-  stream.standalone_submission.Submit(native_queue, {.color = reinterpret_cast<ID3D12Resource*>(swapchain->get_current_back_buffer().handle), .color_state = D3D12_RESOURCE_STATE_PRESENT, .color_space = space, .source_generation = stream.temporal_epoch, .source_sequence = sequence, .reset = !pair.continuous, .visible_x = pair.current.region.x, .visible_y = pair.current.region.y, .visible_width = pair.current.region.width, .visible_height = pair.current.region.height},
-                                      {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
-                                      nullptr, 0, nullptr, RequestedTemporalNvof(), RequestedAmdAnalysisSettings());
 }

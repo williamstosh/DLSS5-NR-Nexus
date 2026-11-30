@@ -9,11 +9,11 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <shared_mutex>
 
 #include "../../utils/directx.hpp"
 
+#include "temporal/ffx_pacing_types.hpp"
 #include "temporal_backend_api.hpp"
 #include "temporal_dxgi.hpp"
 
@@ -37,11 +37,26 @@ struct Module {
   RecordMediaDx12Fn record_media = nullptr;
   RetireMediaDx12Fn retire_media = nullptr;
   CommitDx12Fn commit = nullptr;
+  EnableCameraDx12Fn enable_camera = nullptr;
+  EnableCameraWithDeviceIdentityDx12Fn enable_camera_with_device_identity = nullptr;
+  EnableCameraWithDepthDomainDx12Fn enable_camera_with_depth_domain = nullptr;
+  ReadCameraDx12Fn read_camera = nullptr;
+  ReadCameraWithStatusDx12Fn read_camera_with_status = nullptr;
+  ReadCameraWithDeviceDepthDx12Fn read_camera_with_device_depth = nullptr;
+  DiscardCameraDx12Fn discard_camera = nullptr;
   DestroyDx12Fn destroy = nullptr;
   temporal_dxgi::WindowFunctions window;
+  double (*read_displayed_rate_dxgi)(IDXGISwapChain4*, HWND, uint64_t) noexcept = nullptr;
+  ffx_pacing::Result (*apply_ffx_pacing_dxgi)(IDXGISwapChain4*, uint64_t, const ffx_pacing::Settings*, ffx_pacing::Receipt*) noexcept = nullptr;
+  ffx_pacing::Result (*apply_ffx_pacing_vk)(void*, uint64_t, const ffx_pacing::Settings*, ffx_pacing::Receipt*) noexcept = nullptr;
   temporal_dxgi::CreateFrontendDx12Fn create_frontend12 = nullptr;
   CreateFrontendDx11Fn create_frontend11 = nullptr;
+  CreateConfiguredFrontendDx11Fn create_configured_frontend11 = nullptr;
   CapturePreEffectsFrontendDx11Fn capture_pre_effects11 = nullptr;
+  CapturePreEffectsWithReaderDx11Fn capture_pre_effects_with_reader11 = nullptr;
+  CaptureHostGuiFrontendDx11Fn capture_host_gui11 = nullptr;
+  CaptureHostGuiWithDeviceIdentityFrontendDx11Fn capture_host_gui_with_device_identity11 = nullptr;
+  ObserveHostGuiFrontendDx11Fn observe_host_gui11 = nullptr;
   using OwnsFrontend = bool (*)(const IDXGISwapChain4*) noexcept;
   OwnsFrontend owns_frontend11 = nullptr;
   OwnsFrontend owns_frontend12 = nullptr;
@@ -56,9 +71,11 @@ struct Module {
   }
 };
 
+enum class CompanionStatus : uint8_t { NOT_CHECKED, MISSING_OR_INCOMPATIBLE, LOAD_FAILED, READY };
 struct Modules {
   std::shared_mutex mutex;
   std::shared_ptr<Module> current;
+  CompanionStatus status = CompanionStatus::NOT_CHECKED;
 };
 inline Modules modules;
 
@@ -67,6 +84,7 @@ inline Modules modules;
 inline void Load() {
   std::unique_lock lock(modules.mutex);
   if (modules.current != nullptr) return;
+  modules.status = CompanionStatus::LOAD_FAILED;
   auto candidate = std::make_shared<Module>();
   HMODULE self = nullptr;
   std::wstring file(32768, L'\0');
@@ -79,14 +97,31 @@ inline void Load() {
   candidate->assets = directory / L"nexus-temporal";
   candidate->image = LoadLibraryExW((candidate->assets / L"nexus-temporal.dll").c_str(), nullptr,
                                     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-  if (candidate->image == nullptr) return;
+  if (candidate->image == nullptr) {
+    const auto error = GetLastError();
+    if (error == ERROR_MOD_NOT_FOUND || error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND
+        || error == ERROR_BAD_EXE_FORMAT || error == ERROR_DLL_NOT_FOUND || error == ERROR_PROC_NOT_FOUND) {
+      modules.status = CompanionStatus::MISSING_OR_INCOMPATIBLE;
+    }
+    return;
+  }
   candidate->create = reinterpret_cast<CreateDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalCreateDx12"));
   candidate->record = reinterpret_cast<RecordDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalRecordDx12"));
   candidate->record_motion_source = reinterpret_cast<RecordWithMotionSourceDx12Fn>(
       GetProcAddress(candidate->image, "NexusTemporalRecordWithMotionSourceDx12"));
   candidate->commit = reinterpret_cast<CommitDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalCommitDx12"));
+  candidate->enable_camera = reinterpret_cast<EnableCameraDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalEnableCameraDx12"));
+  candidate->read_camera = reinterpret_cast<ReadCameraDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalReadCameraDx12"));
+  candidate->discard_camera = reinterpret_cast<DiscardCameraDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalDiscardCameraDx12"));
   candidate->destroy = reinterpret_cast<DestroyDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalDestroyDx12"));
   const auto symbol = [&](const char* name) { return GetProcAddress(candidate->image, name); };
+  candidate->enable_camera_with_device_identity = reinterpret_cast<EnableCameraWithDeviceIdentityDx12Fn>(
+      symbol("NexusTemporalEnableCameraWithDeviceIdentityDx12"));
+  candidate->enable_camera_with_depth_domain = reinterpret_cast<EnableCameraWithDepthDomainDx12Fn>(
+      symbol("NexusTemporalEnableCameraWithDepthDomainDx12"));
+  candidate->read_camera_with_status = reinterpret_cast<ReadCameraWithStatusDx12Fn>(symbol("NexusTemporalReadCameraWithStatusDx12"));
+  candidate->read_camera_with_device_depth = reinterpret_cast<ReadCameraWithDeviceDepthDx12Fn>(
+      symbol("NexusTemporalReadCameraWithDeviceDepthDx12"));
   candidate->stage_nvof = reinterpret_cast<StageNvofDx12Fn>(symbol("NexusTemporalStageNvofDx12"));
   candidate->stage_nvof_tuned = reinterpret_cast<StageNvofTunedDx12Fn>(symbol("NexusTemporalStageNvofTunedDx12"));
   candidate->stage_nvof_analysis = reinterpret_cast<StageNvofWithAnalysisDx12Fn>(symbol("NexusTemporalStageNvofWithAnalysisDx12"));
@@ -106,9 +141,22 @@ inline void Load() {
       .query = reinterpret_cast<QueryWindowDx12Fn>(symbol("NexusTemporalQueryWindowDx12")),
       .destroy = reinterpret_cast<DestroyWindowDx12Fn>(symbol("NexusTemporalDestroyWindowDx12")),
       .present = reinterpret_cast<PresentWindowDx12Fn>(symbol("NexusTemporalPresentWindowDx12"))};
+  candidate->read_displayed_rate_dxgi = reinterpret_cast<decltype(Module::read_displayed_rate_dxgi)>(
+      symbol("NexusTemporalReadDisplayedRateDxgi"));
+  candidate->apply_ffx_pacing_dxgi = reinterpret_cast<decltype(Module::apply_ffx_pacing_dxgi)>(symbol("NexusTemporalApplyFfxPacingDxgi"));
+  candidate->apply_ffx_pacing_vk = reinterpret_cast<decltype(Module::apply_ffx_pacing_vk)>(symbol("NexusTemporalApplyFfxPacingVulkan"));
   candidate->create_frontend11 = reinterpret_cast<CreateFrontendDx11Fn>(symbol("NexusTemporalCreateFrontendDx11"));
+  candidate->create_configured_frontend11 = reinterpret_cast<CreateConfiguredFrontendDx11Fn>(symbol("NexusTemporalCreateConfiguredFrontendDx11"));
   candidate->capture_pre_effects11 = reinterpret_cast<CapturePreEffectsFrontendDx11Fn>(
       symbol("NexusTemporalCapturePreEffectsFrontendDx11"));
+  candidate->capture_pre_effects_with_reader11 = reinterpret_cast<CapturePreEffectsWithReaderDx11Fn>(
+      symbol("NexusTemporalCapturePreEffectsWithReaderDx11"));
+  candidate->capture_host_gui11 = reinterpret_cast<CaptureHostGuiFrontendDx11Fn>(
+      symbol("NexusTemporalCaptureHostGuiFrontendDx11"));
+  candidate->capture_host_gui_with_device_identity11 = reinterpret_cast<CaptureHostGuiWithDeviceIdentityFrontendDx11Fn>(
+      symbol("NexusTemporalCaptureHostGuiWithDeviceIdentityFrontendDx11"));
+  candidate->observe_host_gui11 = reinterpret_cast<ObserveHostGuiFrontendDx11Fn>(
+      symbol("NexusTemporalObserveHostGuiFrontendDx11"));
   candidate->create_frontend12 = reinterpret_cast<temporal_dxgi::CreateFrontendDx12Fn>(symbol("NexusTemporalCreateFrontendDx12"));
   candidate->owns_frontend11 = reinterpret_cast<Module::OwnsFrontend>(symbol("NexusTemporalOwnsFrontendDx11"));
   candidate->owns_frontend12 = reinterpret_cast<Module::OwnsFrontend>(symbol("NexusTemporalOwnsFrontendDx12"));
@@ -118,6 +166,9 @@ inline void Load() {
       symbol("NexusTemporalRetainFrontendModule"));
   if (candidate->create && candidate->record && candidate->commit && candidate->destroy) {
     modules.current = std::move(candidate);
+    modules.status = CompanionStatus::READY;
+  } else {
+    modules.status = CompanionStatus::MISSING_OR_INCOMPATIBLE;
   }
 }
 
@@ -129,7 +180,6 @@ struct Dx12Context {
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   bool estimates_depth = true;
   bool normalizes_depth = false;
-
   AnalysisExtent analysis, requested_analysis;
 
   Dx12Context(ID3D12Device* face, uint32_t source_width, uint32_t source_height, DXGI_FORMAT source_format, Shader shader, uint32_t guide_width = 0, uint32_t guide_height = 0,
@@ -175,6 +225,17 @@ struct Dx12Context {
   void DiscardNvof(const FrameDx12& frame) {
     if (native != nullptr && module->discard_nvof != nullptr) {
       module->discard_nvof(native, &frame);
+    }
+  }
+
+  void EnableCamera(const Shader& tracking, const Shader* depth_domain = nullptr) const {
+    if (native == nullptr) return;
+    if (depth_domain != nullptr && module->enable_camera_with_depth_domain != nullptr) {
+      module->enable_camera_with_depth_domain(native, &tracking, depth_domain, NATIVE_DEVICE_IDENTITY);
+    } else if (module->enable_camera_with_device_identity != nullptr) {
+      module->enable_camera_with_device_identity(native, &tracking, NATIVE_DEVICE_IDENTITY);
+    } else if (module->enable_camera != nullptr) {
+      module->enable_camera(native, &tracking);
     }
   }
 
@@ -229,6 +290,15 @@ struct Delivery {
   }
 };
 
+// An optional, actual consumer on the producer's one-shot direct list.
+// The resulting color is not published until the owner's real queue Signal.
+struct SceneEditDx12 {
+  void* context = nullptr;
+  bool (*record)(void*, ID3D12CommandQueue*, const FrameDx12&,
+                 const OutputDx12&, MotionSourceDx12) noexcept = nullptr;
+  void (*settle)(void*, bool submitted, ID3D12Fence*, uint64_t) noexcept = nullptr;
+};
+
 struct GuideSubmission {
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
@@ -242,7 +312,9 @@ struct GuideSubmission {
   std::array<Slot, RING_SIZE> slots;
   uint64_t submitted = 0;
 
-  ~GuideSubmission() {
+  ~GuideSubmission() { WaitForRetirement(); }
+
+  void WaitForRetirement() {
     if (fence != nullptr && submitted != 0) {
       // Retirement, not a per-frame wait. The last queue point owns every
       // earlier submission, including resources shared with a worker.
@@ -268,7 +340,8 @@ struct GuideSubmission {
   bool Submit(ID3D12CommandQueue* owner, FrameDx12 frame, Shader shader, Delivery* delivery,
               ID3D12Fence* input_fence = nullptr, uint64_t input_value = 0,
               const MediaTicketDx12* media = nullptr, const NvofOptionDx12& nvof = {},
-              AmdAnalysisSettings amd_settings = {}) {
+              const Shader* camera = nullptr, const SceneEditDx12* edit = nullptr,
+              AmdAnalysisSettings amd_settings = {}, const Shader* camera_depth_domain = nullptr) {
     if (owner == nullptr || frame.color == nullptr || delivery == nullptr) return false;
     if (queue != nullptr && queue.Get() != owner) {
       if (fence == nullptr || fence->GetCompletedValue() < submitted) return false;
@@ -312,14 +385,19 @@ struct GuideSubmission {
                                                         desc.Height, desc.Format, shader, 0, 0, !body_only, !body_only, body_only, settings, active);
     }
     auto producer = delivery->context;
+    if (camera != nullptr && !body_only) producer->EnableCamera(*camera, camera_depth_domain);
     frame.commands = slot.commands.Get();
     frame.slot = static_cast<uint32_t>(submitted % slots.size());
     NvofSettingsReceiptDx12 nvof_settings;
     const auto nvof_outcome = (nvof && !body_only ? producer->StageNvof(frame, queue.Get(), nvof, input_fence, input_value, &nvof_settings)
                                                  : NvofOutcomeDx12{});
     const auto discard_pending = [&] {
+      if (camera != nullptr && !body_only && producer->module->discard_camera != nullptr) {
+        producer->module->discard_camera(producer->native, &frame);
+      }
       if (nvof && !body_only) {
-        // An early stage may own a submitted snapshot even if the consumer failed.
+        // Staging can have submitted its own snapshot even when the main
+        // list was rejected. Leave its owner to drain the actual GPU use.
         producer->DiscardNvof(frame);
       }
       delivery->context.reset();
@@ -327,12 +405,17 @@ struct GuideSubmission {
     OutputDx12 output;
     MotionSourceDx12 motion_source = MotionSourceDx12::UNAVAILABLE;
     const auto result = producer->Record(frame, &output, media, &motion_source);
-    if (FAILED(slot.commands->Close()) || (result != Result::READY && result != Result::WARMING)) {
+    const bool valid_record = (result == Result::READY || result == Result::WARMING);
+    const bool claimed_edit = valid_record && edit != nullptr && edit->record != nullptr && edit->settle != nullptr
+                              && edit->record(edit->context, owner, frame, output, motion_source);
+    if (FAILED(slot.commands->Close()) || !valid_record) {
+      if (claimed_edit) edit->settle(edit->context, false, nullptr, 0);
       discard_pending();
       return false;
     }
     const bool ordered_by_nvof = (nvof_outcome.result == Result::READY || nvof_outcome.result == Result::WARMING);
     if (input_fence != nullptr && !ordered_by_nvof && FAILED(queue->Wait(input_fence, input_value))) {
+      if (claimed_edit) edit->settle(edit->context, false, nullptr, 0);
       discard_pending();
       return false;
     }
@@ -342,10 +425,18 @@ struct GuideSubmission {
     slot.fence_value = ++submitted;
     if (FAILED(queue->Signal(fence.Get(), submitted))) {
       const auto removed = device->GetDeviceRemovedReason();
-      if (SUCCEEDED(removed)) queue->Signal(fence.Get(), submitted);
-      delivery->context.reset();
-      return false;
+      const bool recovered = claimed_edit && SUCCEEDED(removed) && SUCCEEDED(queue->Signal(fence.Get(), submitted));
+      if (claimed_edit && !recovered) {
+        // Execute happened. Never describe the recorded write as discarded
+        // or recycle the consumer's references without its completion proof.
+        edit->settle(edit->context, true, nullptr, 0);
+      }
+      if (!recovered) {
+        delivery->context.reset();
+        return false;
+      }
     }
+    if (claimed_edit) edit->settle(edit->context, true, fence.Get(), submitted);
     const SubmittedDx12 commit{.fence = fence.Get(), .value = submitted, .source_generation = frame.source_generation, .source_sequence = frame.source_sequence, .slot = frame.slot};
     if (!body_only) {
       slot.source->module->commit(slot.source->native, &commit);

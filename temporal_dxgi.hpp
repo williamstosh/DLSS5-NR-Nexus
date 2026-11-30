@@ -22,6 +22,13 @@
 
 #include "temporal_fg_api.hpp"
 
+#if defined(NR_NEXUS_TEMPORAL_DXGI_EXPORTS) || defined(NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT)
+#include "temporal/display_cadence_dxgi.hpp"
+#endif
+#ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
+#include "temporal/fg_dx12.hpp"
+#endif
+
 namespace renodx::addons::dlss5::temporal_dxgi {
 using Microsoft::WRL::ComPtr;
 namespace backend = temporal_backend;
@@ -44,17 +51,7 @@ struct Dx12Callbacks {
   SubmittedDx12Frame submitted = nullptr;
   void* context = nullptr;
 };
-struct WindowFunctions {
-  backend::CreateWindowDx12Fn create = nullptr;
-  backend::PrepareWindowDx12Fn prepare = nullptr;
-  backend::DisableWindowDx12Fn disable = nullptr;
-  backend::ObserveWindowPresentDx12Fn observe_present = nullptr;
-  backend::BeginWindowResizeDx12Fn begin_resize = nullptr;
-  backend::EndWindowResizeDx12Fn end_resize = nullptr;
-  backend::QueryWindowDx12Fn query = nullptr;
-  backend::DestroyWindowDx12Fn destroy = nullptr;
-  backend::PresentWindowDx12Fn present = nullptr;
-};
+using WindowFunctions = backend::WindowFunctionsDx12;
 struct CreateFrontendDx12 {
   uint32_t abi_version = backend::WINDOW_ABI_VERSION;
   backend::CreateWindowDx12 window;
@@ -70,6 +67,13 @@ using ClearAllFrontendsDx12Fn = void (*)(const void*) noexcept;
 
 // The callback is the native factory call's next owner. S_FALSE leaves the
 // untouched call with DXGI; S_OK returns a fully usable frontend in output.
+inline constexpr GUID INDEPENDENT_STARTUP_INFO{0x34daa81d, 0xf5bb, 0x4a53, {0x90, 0x7b, 0x42, 0x25, 0x6e, 0x60, 0x13, 0x73}};
+enum class StartupOutcome : uint8_t { UNKNOWN, NOT_REQUESTED, MISSING_COMPONENTS, UNSUPPORTED, FAILED, EXTERNAL_PENDING };
+struct StartupReceipt {
+  StartupOutcome outcome = StartupOutcome::UNKNOWN;
+  uint32_t engine = 0;
+};
+
 struct FactoryRequest {
   IDXGIFactory* factory = nullptr;
   IUnknown* device_or_queue = nullptr;
@@ -78,6 +82,7 @@ struct FactoryRequest {
   const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen = nullptr;
   IDXGIOutput* restrict_output = nullptr;
   const void* call_origin = nullptr;
+  StartupReceipt* startup = nullptr;
 };
 using CreateFactoryFrontend = HRESULT (*)(const FactoryRequest*, IDXGISwapChain4**, void*) noexcept;
 struct FactoryCallbacks {
@@ -118,6 +123,12 @@ struct InternalCreationScope {
   }
 };
 
+inline void RecordUnwrappedStartup(IDXGISwapChain* chain, const StartupReceipt& startup) {
+  if (chain != nullptr && startup.outcome != StartupOutcome::UNKNOWN) {
+    chain->SetPrivateData(INDEPENDENT_STARTUP_INFO, sizeof(startup), &startup);
+  }
+}
+
 inline HRESULT STDMETHODCALLTYPE FactoryCreateHwndHook(IDXGIFactory2* factory, IUnknown* device, HWND window,
                                                        const DXGI_SWAP_CHAIN_DESC1* description, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen,
                                                        IDXGIOutput* restrict_output, IDXGISwapChain1** output) {
@@ -132,9 +143,16 @@ inline HRESULT STDMETHODCALLTYPE FactoryCreateHwndHook(IDXGIFactory2* factory, I
     return factory_state.create_hwnd(factory, device, window, description, fullscreen, restrict_output, output);
   }
   IDXGISwapChain4* frontend = nullptr;
-  const FactoryRequest request{.factory = factory, .device_or_queue = device, .window = window, .description = description, .fullscreen = fullscreen, .restrict_output = restrict_output, .call_origin = origin};
+  StartupReceipt startup;
+  const FactoryRequest request{.factory = factory, .device_or_queue = device, .window = window,
+      .description = description, .fullscreen = fullscreen, .restrict_output = restrict_output,
+      .call_origin = origin, .startup = &startup};
   const auto result = factory_state.callbacks.create(&request, &frontend, factory_state.callbacks.context);
-  if (result == S_FALSE) return factory_state.create_hwnd(factory, device, window, description, fullscreen, restrict_output, output);
+  if (result == S_FALSE) {
+    const auto original = factory_state.create_hwnd(factory, device, window, description, fullscreen, restrict_output, output);
+    if (SUCCEEDED(original)) RecordUnwrappedStartup(*output, startup);
+    return original;
+  }
   if (FAILED(result)) return result;
   if (frontend == nullptr) return E_UNEXPECTED;
   *output = frontend;
@@ -155,10 +173,16 @@ inline HRESULT STDMETHODCALLTYPE FactoryCreateHook(IDXGIFactory* factory, IUnkno
                                                    .ScanlineOrdering = description->BufferDesc.ScanlineOrdering,
                                                    .Scaling = description->BufferDesc.Scaling,
                                                    .Windowed = description->Windowed};
-  const FactoryRequest request{.factory = factory, .device_or_queue = device, .window = description->OutputWindow, .description = &next, .fullscreen = &fullscreen, .call_origin = origin};
+  StartupReceipt startup;
+  const FactoryRequest request{.factory = factory, .device_or_queue = device, .window = description->OutputWindow,
+      .description = &next, .fullscreen = &fullscreen, .call_origin = origin, .startup = &startup};
   IDXGISwapChain4* frontend = nullptr;
   const auto result = factory_state.callbacks.create(&request, &frontend, factory_state.callbacks.context);
-  if (result == S_FALSE) return factory_state.create(factory, device, description, output);
+  if (result == S_FALSE) {
+    const auto original = factory_state.create(factory, device, description, output);
+    if (SUCCEEDED(original)) RecordUnwrappedStartup(*output, startup);
+    return original;
+  }
   if (FAILED(result)) return result;
   if (frontend == nullptr) return E_UNEXPECTED;
   *output = frontend;
@@ -256,6 +280,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   ComPtr<ID3D12CommandQueue> queue;
   ComPtr<ID3D12Device> device;
   ComPtr<IDXGISwapChain4> swapchain;
+  backend::VisibleDisplayCadence display_cadence;
   void* window_owner = nullptr;
   ComPtr<ID3D12Fence> fence;
   ComPtr<ID3D12Resource> accepted_color;
@@ -266,7 +291,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   std::vector<FrontendSlot> slots;
   DXGI_SWAP_CHAIN_DESC1 description{};
   DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-  uint64_t submitted_value = 0, generation = 1, application_attempt = 1;
+  uint64_t submitted_value = 0, application_attempt = 1;
+  std::atomic_uint64_t generation{1};
   uint32_t next_slot = 0;
   bool counted = false, pending = false;
   Dx12SourceFrame pending_source;
@@ -309,6 +335,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       std::unique_lock lock(frontend_registry.mutex);
       std::erase(frontend_registry.objects, this);
     }
+    display_cadence.Stop();
     ClearCallbacks();
     Drain();
     pending_application_color.Reset();
@@ -320,6 +347,20 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     swapchain.Reset();
     if (window_owner != nullptr) functions.destroy(window_owner);
   }
+
+#ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
+  double ReadDisplayedRate(HWND window, uint64_t application_generation) {
+    if (swapchain == nullptr || application_generation != generation.load(std::memory_order_relaxed)) return 0.;
+    return display_cadence.Renew(swapchain.Get(), window, application_generation);
+  }
+
+  backend::ffx_pacing::Result ApplyFfxPacing(uint64_t application_generation,
+                                             const backend::ffx_pacing::Settings& settings,
+                                             backend::ffx_pacing::Receipt* receipt) {
+    if (application_generation != generation.load(std::memory_order_relaxed)) return backend::ffx_pacing::Result::UNAVAILABLE;
+    return backend::fg_dx12::ApplyOwnedPacing(functions, window_owner, application_generation, settings, receipt);
+  }
+#endif
 
   void Configure(const Dx12Callbacks* value) noexcept {
     std::unique_lock lock(callback_mutex);
@@ -560,7 +601,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         }
       }
       pending_application_color = application;
-      pending_source = {.application = this, .application_color = application.Get(), .closed_color = slot.closed_color.Get(), .producer_fence = fence.Get(), .producer_value = slot.value, .buffer_generation = generation, .application_attempt = application_attempt, .color_space = color_space, .presentation_parameters = (parameters_supplied ? &pending_parameters : nullptr)};
+      pending_source = {.application = this, .application_color = application.Get(), .closed_color = slot.closed_color.Get(), .producer_fence = fence.Get(), .producer_value = slot.value, .buffer_generation = generation.load(std::memory_order_relaxed), .application_attempt = application_attempt, .color_space = color_space, .presentation_parameters = (parameters_supplied ? &pending_parameters : nullptr)};
       backend::WindowFrameDx12 frame{.final_color = presentation_color, .color_state = D3D12_RESOURCE_STATE_COMMON, .producer_fence = fence.Get(), .producer_value = slot.value, .color_space = color_space, .enabled = false};
       bool ready = false;
       {

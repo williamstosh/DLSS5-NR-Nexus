@@ -31,6 +31,16 @@ $lock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json
 if ($lock.schema -ne 1) { throw 'Unknown temporal dependency-lock schema.' }
 $lockHash = (Get-FileHash -LiteralPath $lockPath -Algorithm SHA256).Hash
 
+# The SDK headers are already prepared from host/lock.json; the link libraries
+# must use that same SDK. They are build inputs only, not package runtimes.
+$hostLock = Get-Content -LiteralPath (Join-Path $root 'host/lock.json') -Raw | ConvertFrom-Json
+$ngxHeaders = @($hostLock.dependencies | Where-Object { $_.path -ceq 'external/DLSS' })
+if ($ngxHeaders.Count -ne 1 -or $ngxHeaders[0].commit -cne $lock.nvidia_ngx.commit -or
+    $ngxHeaders[0].repository -cne $lock.nvidia_ngx.repository) {
+    throw 'The NVIDIA NGX link libraries and host SDK headers must use the same pinned source.'
+}
+$sdks = @($lock.fidelityfx, $lock.intel_xess, $lock.nvidia_ngx)
+
 function Test-InputHash {
     param([string]$Path, [string]$SHA256)
     return (Test-Path -LiteralPath $Path -PathType Leaf) -and
@@ -53,9 +63,13 @@ function Get-VerifiedArtifact {
 }
 
 function Assert-PreparedInputs {
-    foreach ($dependencyInput in $lock.fidelityfx.files) {
-        $file = Join-Path $dependencies ($lock.fidelityfx.directory + '/' + $dependencyInput.path)
-        if (-not (Test-InputHash -Path $file -SHA256 $dependencyInput.sha256)) { throw "Unprepared FidelityFX input: $($dependencyInput.path)" }
+    foreach ($sdk in $sdks) {
+        foreach ($dependencyInput in $sdk.files) {
+            $file = Join-Path $dependencies ($sdk.directory + '/' + $dependencyInput.path)
+            if (-not (Test-InputHash -Path $file -SHA256 $dependencyInput.sha256)) {
+                throw "Unprepared fixed SDK input: $($sdk.directory)/$($dependencyInput.path)"
+            }
+        }
     }
     foreach ($dependencyInput in $lock.redistributables) {
         if (-not (Test-InputHash -Path (Join-Path $dependencies $dependencyInput.source) -SHA256 $dependencyInput.sha256)) {
@@ -108,16 +122,18 @@ try {
         [void](Resolve-NexusProjectPath -Root $root -Path $path)
         [void][IO.Directory]::CreateDirectory($path)
     }
-    Write-Host 'Preparing the fixed FidelityFX sources (valid existing files are reused).'
-    foreach ($dependencyInput in $lock.fidelityfx.files) {
-        $relative = $lock.fidelityfx.directory + '/' + $dependencyInput.path
-        $target = Resolve-NexusProjectPath -Root $root -Path (Join-Path $dependencies $relative)
-        if (Test-InputHash -Path $target -SHA256 $dependencyInput.sha256) { continue }
-        $existing = @()
-        if ($SourceCache) { $existing += Join-Path $SourceCache $relative }
-        $source = Get-VerifiedArtifact -URL ($lock.fidelityfx.raw_url + '/' + $lock.fidelityfx.commit + '/' + $dependencyInput.path) -SHA256 $dependencyInput.sha256 -Existing $existing
-        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
-        Copy-Item -LiteralPath $source -Destination $target
+    foreach ($sdk in $sdks) {
+        Write-Host "Preparing $($sdk.directory) (valid existing files are reused)."
+        foreach ($dependencyInput in $sdk.files) {
+            $relative = $sdk.directory + '/' + $dependencyInput.path
+            $target = Resolve-NexusProjectPath -Root $root -Path (Join-Path $dependencies $relative)
+            if (Test-InputHash -Path $target -SHA256 $dependencyInput.sha256) { continue }
+            $existing = @()
+            if ($SourceCache) { $existing += Join-Path $SourceCache $relative }
+            $source = Get-VerifiedArtifact -URL ($sdk.raw_url + '/' + $sdk.commit + '/' + $dependencyInput.path) -SHA256 $dependencyInput.sha256 -Existing $existing
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+            Copy-Item -LiteralPath $source -Destination $target
+        }
     }
     foreach ($package in $lock.packages) {
         $destination = Resolve-NexusProjectPath -Root $root -Path (Join-Path $dependencies $package.directory)

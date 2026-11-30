@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "../temporal_dxgi_native.hpp"
+#include "display_cadence_dxgi.hpp"
 #include "fg_dx12.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::dx11_frontend {
@@ -95,7 +96,12 @@ class Frontend final : public IDXGISwapChain4 {
   std::vector<ApplicationBuffer> application_buffers;
   std::array<SharedScene, 2> scenes;
   SharedScene pre_effects;
+  SharedScene host_gui_scene, host_gui_layer;
+  uint64_t host_gui_draw_attempt = 0;
+  uint64_t host_gui_attempt = 0;
   uint64_t pre_effects_attempt = 0, pre_effects_value = 0;
+  bool pre_effects_reader_unfenced = false;
+  uint64_t pre_effects_early_completion = 0;
   DXGI_COLOR_SPACE_TYPE pre_effects_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   std::array<CopySlot, 8> copy_slots;
   uint32_t previous_scene = 0;
@@ -109,12 +115,15 @@ class Frontend final : public IDXGISwapChain4 {
   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen{};
   DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   HWND window_handle = nullptr;
+  WindowFunctionsDx12 window_functions;
   void* window_owner = nullptr;
   ComPtr<IDXGISwapChain4> physical;
+  VisibleDisplayCadence display_cadence;
 
  public:
   HRESULT initialization = E_FAIL;
-  explicit Frontend(const CreateFrontendDx11& information) {
+  Frontend(const CreateFrontendDx11& information, const WindowFunctionsDx12& functions)
+      : window_functions(functions) {
     registration.Replace(information.callbacks);
     description = *information.window.description;
     fullscreen = (information.window.fullscreen != nullptr ? *information.window.fullscreen : DXGI_SWAP_CHAIN_FULLSCREEN_DESC{.Windowed = TRUE});
@@ -217,7 +226,7 @@ class Frontend final : public IDXGISwapChain4 {
     AdoptBuffers(std::move(initial_buffers), false);
     auto creation = information.window;
     creation.description = &physical_description;
-    if (NexusTemporalCreateWindowDx12(&creation, &window_owner, &physical) != WindowResult::READY) {
+    if (window_functions.create(&creation, &window_owner, &physical) != WindowResult::READY) {
       initialization = E_FAIL;
       return;
     }
@@ -231,8 +240,43 @@ class Frontend final : public IDXGISwapChain4 {
     }
   }
 
+  double ReadDisplayedRate(HWND window, uint64_t application_generation) {
+    std::shared_lock lock(frame_mutex);
+    if (window != window_handle || physical == nullptr || resizing || application_generation != generation) return 0.;
+    return display_cadence.Renew(physical.Get(), window, application_generation);
+  }
+
   void ConfigureCallbacks(const Dx11Callbacks& information) {
     registration.Replace(information);
+  }
+
+  ffx_pacing::Result ApplyFfxPacing(uint64_t application_generation, const ffx_pacing::Settings& settings,
+                                    ffx_pacing::Receipt* receipt) {
+    std::shared_lock lock(frame_mutex);
+    if (resizing || application_generation != generation) return ffx_pacing::Result::UNAVAILABLE;
+    return fg_dx12::ApplyOwnedPacing(window_functions, window_owner, application_generation, settings, receipt);
+  }
+
+  bool SealPreEffectsReader() {
+    if (!pre_effects_reader_unfenced) return true;
+    if (completed12->GetCompletedValue() == UINT64_MAX) {
+      pre_effects_reader_unfenced = false;
+      return true;
+    }
+    const auto next = completed_value + 1;
+    if (FAILED(queue12->Signal(completed12.Get(), next))) return false;
+    completed_value = next;
+    pre_effects.read_completed = next;
+    pre_effects_early_completion = next;
+    pre_effects_reader_unfenced = false;
+    return true;
+  }
+
+  bool RetireEarlyPreEffectsReader() {
+    if (!SealPreEffectsReader()) return false;
+    return pre_effects_early_completion == 0
+           || completed12->GetCompletedValue() >= pre_effects_early_completion
+           || SUCCEEDED(completed12->SetEventOnCompletion(pre_effects_early_completion, nullptr));
   }
 
   void WaitForCopies() {
@@ -255,12 +299,17 @@ class Frontend final : public IDXGISwapChain4 {
     if (!retain_shared_scenes) {
       scenes = std::move(next.scenes);
       pre_effects = {};
+      pre_effects_early_completion = 0;
+      host_gui_scene = {};
+      host_gui_layer = {};
     }
     previous_scene = 0;
     ClearApplicationAttempt();
   }
 
   void ClearApplicationAttempt() {
+    host_gui_draw_attempt = 0;
+    host_gui_attempt = 0;
     pre_effects_attempt = 0;
     pre_effects_value = 0;
     pending_source = {};
@@ -299,9 +348,9 @@ class Frontend final : public IDXGISwapChain4 {
     }
   }
 
-  void CopyResizeColor(ID3D11Texture2D* destination, ID3D11Texture2D* source) {
-    // The private resize snapshot and rollback must not be predicated on
-    // the application's query. Leave its original setting on the context.
+  void CopyUnpredicated(ID3D11Texture2D* destination, ID3D11Texture2D* source) {
+    // A private snapshot or rollback cannot inherit the application's
+    // predicate. Restore the application's original setting.
     ComPtr<ID3D11Predicate> predicate;
     BOOL predicate_value = FALSE;
     context11->GetPredication(&predicate, &predicate_value);
@@ -458,12 +507,20 @@ class Frontend final : public IDXGISwapChain4 {
       std::unique_lock lock(frontends_mutex);
       frontends.erase(this);
     }
+    display_cadence.Stop();
     ConfigureCallbacks({});
+    if (!RetireEarlyPreEffectsReader()) {
+      // A failed Signal on a live device has no safe retirement point.
+      // Keep this single source allocated until process exit rather than
+      // reclaiming a texture that a submitted command list can still read.
+      pre_effects.image11.Detach();
+      pre_effects.image12.Detach();
+    }
     WaitForCopies();
     // The SDK's extra context reference keeps its object/code alive after
     // this primary reference is dropped, until the matching owner is drained.
     physical.Reset();
-    if (window_owner != nullptr) NexusTemporalDestroyWindowDx12(window_owner);
+    if (window_owner != nullptr) window_functions.destroy(window_owner);
     application_buffers.clear();
     sdr_storage.Reset();
   }
@@ -518,7 +575,7 @@ class Frontend final : public IDXGISwapChain4 {
     return S_OK;
   }
 
-  bool CapturePreEffects() {
+  bool CapturePreEffects(Dx11PreEffectsReader reader = nullptr, void* reader_context = nullptr) {
     // ReShade holds the native immediate-context lock around this event.
     // Do not wait for Present/Resize while holding that host lock.
     std::unique_lock lock(frame_mutex, std::try_to_lock);
@@ -526,6 +583,7 @@ class Frontend final : public IDXGISwapChain4 {
         || application_buffers[0].texture == nullptr) return false;
     const auto attempt = application_sequence + 1;
     if (pre_effects_attempt == attempt) return true;
+    if (!SealPreEffectsReader()) return false;
     if (pre_effects.image12 == nullptr && FAILED(InitializeSharedScene(physical_description, &pre_effects))) return false;
     if (pre_effects.read_completed != 0 && FAILED(context11->Wait(completed11.Get(), pre_effects.read_completed))) return false;
     auto* application_color = application_buffers[0].texture.Get();
@@ -539,10 +597,77 @@ class Frontend final : public IDXGISwapChain4 {
     pre_effects_attempt = attempt;
     pre_effects_value = ready_value;
     pre_effects_color_space = color_space;
-    // The normal post-effect submission flushes both writes in queue order.
+    if (reader == nullptr) return true;  // The regular final submission will flush this snapshot.
+    context11->Flush();
+    const Dx11PreEffectsSource source{.frontend = this, .application_color = application_color,
+        .queue = queue12.Get(), .color = pre_effects.image12.Get(),
+        .producer_fence = ready12.Get(), .producer_value = ready_value,
+        .buffer_generation = generation, .application_attempt = attempt, .color_space = pre_effects_color_space};
+    // Reserve the source across the callback without carrying frame_mutex
+    // into Nexus's runtime lock. Present/Resize may not replace it meanwhile.
+    frame_active = true;
+    lock.unlock();
+    reader(source, reader_context);
+    lock.lock();
+    // StageNvof can have read the capture even if the main guide pass failed.
+    pre_effects_reader_unfenced = true;
+    const bool sealed = SealPreEffectsReader();
+    frame_active = false;
+    lock.unlock();
+    frame_condition.notify_all();
+    return sealed;
+  }
+
+  bool ObserveHostGui(DXGI_COLOR_SPACE_TYPE* domain) {
+    std::unique_lock lock(frame_mutex);
+    if (frame_active || resizing || pending || window_functions.prepare != &NexusTemporalPrepareWindowDx12) return false;
+    host_gui_draw_attempt = application_sequence + 1;
+    if (domain != nullptr) *domain = color_space;
     return true;
   }
 
+  bool CaptureHostGui(ID3D11Texture2D* scene, ID3D11Texture2D* layer, HostGuiDeviceIdentityDx11 identify_device) {
+    std::unique_lock lock(frame_mutex, std::try_to_lock);
+    if (!lock.owns_lock() || frame_active || resizing || pending
+        || window_functions.prepare != &NexusTemporalPrepareWindowDx12
+        || scene == nullptr || layer == nullptr || layer == scene
+        || application_buffers.empty() || application_buffers[0].texture.Get() != scene
+        || description.SampleDesc.Count != 1 || expand_bgra
+        || !((physical_description.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+              && color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+             || (physical_description.Format == DXGI_FORMAT_R10G10B10A2_UNORM
+                 && color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+             || (physical_description.Format == DXGI_FORMAT_R8G8B8A8_UNORM
+                 && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))) return false;
+    host_gui_attempt = 0;
+    D3D11_TEXTURE2D_DESC info{};
+    layer->GetDesc(&info);
+    if (info.Width != description.Width || info.Height != description.Height
+        || info.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || info.SampleDesc.Count != 1
+        || info.ArraySize != 1 || info.MipLevels != 1) return false;
+    ComPtr<ID3D11Device> layer_device;
+    layer->GetDevice(&layer_device);
+    ComPtr<IUnknown> layer_identity, frontend_identity;
+    if (layer_device == nullptr || FAILED(layer_device.As(&layer_identity))
+        || FAILED(device11.As(&frontend_identity))) return false;
+    if (layer_identity != frontend_identity) {
+      if (identify_device == nullptr) return false;
+      const auto* identity = identify_device(layer_device.Get());
+      if (identity == nullptr || identity != identify_device(device11.Get())) return false;
+    }
+    auto layer_description = physical_description;
+    layer_description.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if ((host_gui_scene.image12 == nullptr && FAILED(InitializeSharedScene(physical_description, &host_gui_scene)))
+        || (host_gui_layer.image12 == nullptr && FAILED(InitializeSharedScene(layer_description, &host_gui_layer)))) return false;
+    const auto prior_reader = std::max(host_gui_scene.read_completed, host_gui_layer.read_completed);
+    if (prior_reader != 0 && FAILED(context11->Wait(completed11.Get(), prior_reader))) return false;
+    // Same immediate context as the producer. These writes are part of the
+    // existing D11 signal that closes this actual application attempt.
+    CopyUnpredicated(host_gui_scene.image11.Get(), scene);
+    CopyUnpredicated(host_gui_layer.image11.Get(), layer);
+    host_gui_attempt = application_sequence + 1;
+    return true;
+  }
   HRESULT PresentFrame(UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) {
     std::unique_lock frame_lock(frame_mutex);
     frame_condition.wait(frame_lock, [&] { return !frame_active && !resizing; });
@@ -556,6 +681,8 @@ class Frontend final : public IDXGISwapChain4 {
       if (!retain_source) {
         pre_effects_attempt = 0;
         pre_effects_value = 0;
+        host_gui_draw_attempt = 0;
+        host_gui_attempt = 0;
       }
       frame_active = false;
       lock.unlock();
@@ -687,25 +814,53 @@ class Frontend final : public IDXGISwapChain4 {
       // Reading that same buffer avoids writing an unchanged base twice.
       WindowFrameDx12 input{.final_color = destination.Get(), .color_state = D3D12_RESOURCE_STATE_PRESENT, .producer_fence = ready12.Get(), .producer_value = ready_value, .source_epoch = generation, .source_sequence = application_sequence + 1, .color_version = application_sequence + 1, .color_space = current_color_space, .enabled = false};
       pending_receipt = {.result = WindowResult::DISABLED};
+      bool queued_gui_read = false;
       if (callbacks_for_frame.prepare != nullptr && callbacks_for_frame.prepare(&pending_source, &input, callbacks_for_frame.context)) {
         if ((flags & DXGI_PRESENT_RESTART) != 0) input.discontinuity = true;
-        NexusTemporalPrepareWindowDx12(window_owner, &input, &pending_receipt);
+        const bool full_source = parameters == nullptr
+            || (parameters->pScrollRect == nullptr && (parameters->DirtyRectsCount == 0
+                || (parameters->DirtyRectsCount == 1 && parameters->pDirtyRects[0].left == 0
+                    && parameters->pDirtyRects[0].top == 0
+                    && parameters->pDirtyRects[0].right == static_cast<LONG>(description.Width)
+                    && parameters->pDirtyRects[0].bottom == static_cast<LONG>(description.Height))));
+        if (host_gui_attempt == pending_source.application_attempt
+            && window_functions.prepare == &NexusTemporalPrepareWindowDx12 && full_source) {
+          PrepareWindowWithHostGuiDx12(window_owner, &input, &pending_receipt,
+                                        host_gui_scene.image12.Get(), host_gui_layer.image12.Get());
+          // A failing final signal can still follow an actual Execute.
+          queued_gui_read = true;
+        } else if (input.enabled && host_gui_draw_attempt == pending_source.application_attempt
+                   && window_functions.prepare == &NexusTemporalPrepareWindowDx12) {
+          // Stock GUI drew, but there is no matching clean scene and layer.
+          // Its closed B is still valid; it must not become an FI color input.
+          window_functions.disable(window_owner);
+          pending_receipt.result = WindowResult::HOST_GUI_FAILED;
+        } else {
+          window_functions.prepare(window_owner, &input, &pending_receipt);
+        }
       } else {
-        NexusTemporalDisableWindowDx12(window_owner);
+        window_functions.disable(window_owner);
       }
       pending_source.presentation_parameters = nullptr;
       pending_callback_revision = callback_revision;
       copy.completed = ++completed_value;
       scene.read_completed = completed_value;
-      if (pending_source.pre_effects_color != nullptr) {
-        pre_effects.read_completed = completed_value;
+      if (queued_gui_read) {
+        host_gui_scene.read_completed = completed_value;
+        host_gui_layer.read_completed = completed_value;
       }
       if (FAILED(queue12->Signal(completed12.Get(), completed_value))) return DXGI_ERROR_DEVICE_REMOVED;
+      if (pre_effects_reader_unfenced) {
+        pre_effects_early_completion = completed_value;
+        pre_effects_reader_unfenced = false;
+      }
+      if (pending_source.pre_effects_color != nullptr) pre_effects.read_completed = completed_value;
+      pre_effects.read_completed = std::max(pre_effects.read_completed, pre_effects_early_completion);
       pending = true;
     }
     pending_source.presentation_parameters = parameters;
-    const auto result = NexusTemporalPresentWindowDx12(window_owner, sync, flags, &pending_receipt);
-    NexusTemporalObserveWindowPresentDx12(window_owner, result);
+    const auto result = window_functions.present(window_owner, sync, flags, &pending_receipt);
+    window_functions.observe_present(window_owner, result);
     if (callbacks_for_frame.submitted != nullptr && callback_revision == pending_callback_revision) {
       callbacks_for_frame.submitted(&pending_source, &pending_receipt, result, callbacks_for_frame.context);
     }
@@ -754,7 +909,7 @@ class Frontend final : public IDXGISwapChain4 {
           }
         }
       } else {
-        NexusTemporalDisableWindowDx12(window_owner);
+        window_functions.disable(window_owner);
       }
       pending = false;
       pending_source = {};
@@ -819,6 +974,7 @@ class Frontend final : public IDXGISwapChain4 {
     auto result = AllocateBuffers(requested, output, retain_shared_scenes, &next);
     if (FAILED(result)) return result;
 
+    if (!RetireEarlyPreEffectsReader()) return E_FAIL;
     ComPtr<ID3D11Texture2D> old_color;
     if (sdr_storage != nullptr) {
       // Native DXGI is the authority for indirect view references. If it
@@ -832,7 +988,7 @@ class Frontend final : public IDXGISwapChain4 {
       snapshot.MiscFlags = 0;
       result = device11->CreateTexture2D(&snapshot, nullptr, &old_color);
       if (FAILED(result)) return result;
-      CopyResizeColor(old_color.Get(), texture.Get());
+      CopyUnpredicated(old_color.Get(), texture.Get());
       texture.Reset();
       result = sdr_storage->ResizeBuffers(0, description.Width, description.Height, DXGI_FORMAT_UNKNOWN, 0);
       const auto reacquire = sdr_storage->GetBuffer(0, IID_PPV_ARGS(&texture));
@@ -841,7 +997,7 @@ class Frontend final : public IDXGISwapChain4 {
     }
 
     WaitForCopies();
-    NexusTemporalBeginWindowResizeDx12(window_owner);
+    window_functions.begin_resize(window_owner);
     result = physical->ResizeBuffers(output.BufferCount, output.Width, output.Height, output.Format, output.Flags);
     lock.lock();
     if (SUCCEEDED(result)) {
@@ -854,13 +1010,13 @@ class Frontend final : public IDXGISwapChain4 {
       // No application references survived the native probe, but its extent
       // and content still belong to the original physical window on failure.
       // Keep the accepted base for dirty/scroll; invalidate only the old read.
-      CopyResizeColor(application_buffers[0].texture.Get(), old_color.Get());
+      CopyUnpredicated(application_buffers[0].texture.Get(), old_color.Get());
       ClearApplicationAttempt();
       ++generation;
     }
     const auto resize_color_space = color_space;
     lock.unlock();
-    NexusTemporalEndWindowResizeDx12(window_owner, resize_color_space);
+    window_functions.end_resize(window_owner, resize_color_space);
     return result;
   }
   HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags,
@@ -941,10 +1097,15 @@ class Frontend final : public IDXGISwapChain4 {
 
 }  // namespace renodx::addons::dlss5::temporal_backend::dx11_frontend
 
-extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalCreateFrontendDx11(
+extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalCreateConfiguredFrontendDx11(
     const renodx::addons::dlss5::temporal_backend::CreateFrontendDx11* information,
+    const renodx::addons::dlss5::temporal_backend::WindowFunctionsDx12* functions,
     void** owner, IDXGISwapChain4** output) noexcept {
   using namespace renodx::addons::dlss5::temporal_backend;
+  if (functions == nullptr || functions->create == nullptr || functions->prepare == nullptr
+      || functions->disable == nullptr || functions->observe_present == nullptr
+      || functions->begin_resize == nullptr || functions->end_resize == nullptr
+      || functions->destroy == nullptr || functions->present == nullptr) return WindowResult::INVALID_INPUT;
   if (information == nullptr || owner == nullptr || output == nullptr || information->abi_version != WINDOW_ABI_VERSION
       || information->application_device == nullptr || information->bridge_device == nullptr
       || information->window.queue == nullptr || information->window.description == nullptr
@@ -953,7 +1114,7 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
   *owner = nullptr;
   *output = nullptr;
   try {
-    auto frontend = std::make_unique<dx11_frontend::Frontend>(*information);
+    auto frontend = std::make_unique<dx11_frontend::Frontend>(*information, *functions);
     if (FAILED(frontend->initialization)) return WindowResult::FAILED;
     *output = frontend.release();
     *owner = *output;
@@ -963,6 +1124,21 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
   }
 }
 
+extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalCreateFrontendDx11(
+    const renodx::addons::dlss5::temporal_backend::CreateFrontendDx11* information,
+    void** owner, IDXGISwapChain4** output) noexcept {
+  using namespace renodx::addons::dlss5::temporal_backend;
+  const WindowFunctionsDx12 functions{.create = &NexusTemporalCreateWindowDx12,
+                                     .prepare = &NexusTemporalPrepareWindowDx12,
+                                     .disable = &NexusTemporalDisableWindowDx12,
+                                     .observe_present = &NexusTemporalObserveWindowPresentDx12,
+                                     .begin_resize = &NexusTemporalBeginWindowResizeDx12,
+                                     .end_resize = &NexusTemporalEndWindowResizeDx12,
+                                     .query = &NexusTemporalQueryWindowDx12,
+                                     .destroy = &NexusTemporalDestroyWindowDx12,
+                                     .present = &NexusTemporalPresentWindowDx12};
+  return NexusTemporalCreateConfiguredFrontendDx11(information, &functions, owner, output);
+}
 extern "C" __declspec(dllexport) void NexusTemporalConfigureFrontendDx11(void* owner,
                                                                          const renodx::addons::dlss5::temporal_backend::Dx11Callbacks* callbacks) noexcept {
   if (owner == nullptr || callbacks == nullptr) return;
@@ -1002,4 +1178,61 @@ extern "C" __declspec(dllexport) bool NexusTemporalCapturePreEffectsFrontendDx11
   } catch (...) {
     return false;
   }
+}
+
+extern "C" __declspec(dllexport) bool NexusTemporalCapturePreEffectsWithReaderDx11(
+    IDXGISwapChain4* frontend, renodx::addons::dlss5::temporal_backend::Dx11PreEffectsReader reader,
+    void* context) noexcept {
+  using namespace renodx::addons::dlss5::temporal_backend::dx11_frontend;
+  if (frontend == nullptr || reader == nullptr) return false;
+  try {
+    Microsoft::WRL::ComPtr<Frontend> owner;
+    {
+      std::shared_lock lock(frontends_mutex);
+      if (!frontends.contains(frontend)) return false;
+      owner = static_cast<Frontend*>(frontend);
+    }
+    return owner->CapturePreEffects(reader, context);
+  } catch (...) {
+    return false;
+  }
+}
+
+extern "C" __declspec(dllexport) bool NexusTemporalObserveHostGuiFrontendDx11(
+    IDXGISwapChain4* frontend, DXGI_COLOR_SPACE_TYPE* domain) noexcept {
+  using namespace renodx::addons::dlss5::temporal_backend::dx11_frontend;
+  if (frontend == nullptr) return false;
+  try {
+    Microsoft::WRL::ComPtr<Frontend> owner;
+    {
+      std::shared_lock lock(frontends_mutex);
+      if (!frontends.contains(frontend)) return false;
+      owner = static_cast<Frontend*>(frontend);
+    }
+    return owner->ObserveHostGui(domain);
+  } catch (...) {
+    return false;
+  }
+}
+
+extern "C" __declspec(dllexport) bool NexusTemporalCaptureHostGuiWithDeviceIdentityFrontendDx11(
+    IDXGISwapChain4* frontend, ID3D11Texture2D* scene, ID3D11Texture2D* layer,
+    renodx::addons::dlss5::temporal_backend::HostGuiDeviceIdentityDx11 identify_device) noexcept {
+  using namespace renodx::addons::dlss5::temporal_backend::dx11_frontend;
+  if (frontend == nullptr) return false;
+  try {
+    Microsoft::WRL::ComPtr<Frontend> owner;
+    {
+      std::shared_lock lock(frontends_mutex);
+      if (!frontends.contains(frontend)) return false;
+      owner = static_cast<Frontend*>(frontend);
+    }
+    return owner->CaptureHostGui(scene, layer, identify_device);
+  } catch (...) {
+    return false;
+  }
+}
+extern "C" __declspec(dllexport) bool NexusTemporalCaptureHostGuiFrontendDx11(
+    IDXGISwapChain4* frontend, ID3D11Texture2D* scene, ID3D11Texture2D* layer) noexcept {
+  return NexusTemporalCaptureHostGuiWithDeviceIdentityFrontendDx11(frontend, scene, layer, nullptr);
 }

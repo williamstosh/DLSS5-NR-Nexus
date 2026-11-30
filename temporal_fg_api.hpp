@@ -16,7 +16,8 @@ enum class WindowResult : uint32_t { READY,
                                      REPEATED,
                                      INVALID_INPUT,
                                      FAILED,
-                                     MEDIA_BASE_ONLY };
+                                     MEDIA_BASE_ONLY,
+                                     HOST_GUI_FAILED };
 
 struct WindowObservationDx12 {
   ID3D12GraphicsCommandList* commands = nullptr;
@@ -186,6 +187,30 @@ using OwnsFrontendDx11Fn = bool (*)(const IDXGISwapChain4*) noexcept;
 // Called before host effects on an owned, live frontend for this application
 // attempt. TEST and nonblocking retries do not fire the host present event.
 using CapturePreEffectsFrontendDx11Fn = bool (*)(IDXGISwapChain4*) noexcept;
+// The callback may enqueue reads only on the supplied queue and after the
+// supplied D11 producer point. The frontend retires this borrow on that queue.
+struct Dx11PreEffectsSource {
+  IDXGISwapChain4* frontend = nullptr;
+  ID3D11Texture2D* application_color = nullptr;
+  ID3D12CommandQueue* queue = nullptr;
+  ID3D12Resource* color = nullptr;
+  ID3D12Fence* producer_fence = nullptr;
+  uint64_t producer_value = 0;
+  uint64_t buffer_generation = 0, application_attempt = 0;
+  DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+};
+using Dx11PreEffectsReader = void (*)(const Dx11PreEffectsSource&, void*) noexcept;
+using CapturePreEffectsWithReaderDx11Fn = bool (*)(IDXGISwapChain4*, Dx11PreEffectsReader, void*) noexcept;
+// Both inputs belong to the actual stock GUI draw on this exact frontend.
+// The application buffer must still have its complete FX color without GUI.
+using CaptureHostGuiFrontendDx11Fn = bool (*)(IDXGISwapChain4*, ID3D11Texture2D*, ID3D11Texture2D*) noexcept;
+// Resolve the original native COM device when the host returns its public proxy.
+using HostGuiDeviceIdentityDx11 = const void* (*)(IUnknown*) noexcept;
+using CaptureHostGuiWithDeviceIdentityFrontendDx11Fn = bool (*)(
+    IDXGISwapChain4*, ID3D11Texture2D*, ID3D11Texture2D*, HostGuiDeviceIdentityDx11) noexcept;
+// Called by the first callback of the actual GUI draw, before capture is
+// attempted. Rendered GUI and delivery of its separate layer are distinct.
+using ObserveHostGuiFrontendDx11Fn = bool (*)(IDXGISwapChain4*, DXGI_COLOR_SPACE_TYPE*) noexcept;
 
 using CreateWindowDx12Fn = WindowResult (*)(const CreateWindowDx12*, void**, IDXGISwapChain4**) noexcept;
 using PrepareWindowDx12Fn = WindowResult (*)(void*, const WindowFrameDx12*, WindowReceiptDx12*) noexcept;
@@ -204,4 +229,18 @@ using QueryWindowDx12Fn = void (*)(void*, WindowStatusDx12*) noexcept;
 // both and performs this order in its destructor, not an early host event.
 using DestroyWindowDx12Fn = void (*)(void*) noexcept;
 
+struct WindowFunctionsDx12 {
+  CreateWindowDx12Fn create = nullptr;
+  PrepareWindowDx12Fn prepare = nullptr;
+  DisableWindowDx12Fn disable = nullptr;
+  ObserveWindowPresentDx12Fn observe_present = nullptr;
+  BeginWindowResizeDx12Fn begin_resize = nullptr;
+  EndWindowResizeDx12Fn end_resize = nullptr;
+  QueryWindowDx12Fn query = nullptr;
+  DestroyWindowDx12Fn destroy = nullptr;
+  PresentWindowDx12Fn present = nullptr;
+};
+
+using CreateConfiguredFrontendDx11Fn = WindowResult (*)(const CreateFrontendDx11*, const WindowFunctionsDx12*,
+                                                         void**, IDXGISwapChain4**) noexcept;
 }  // namespace renodx::addons::dlss5::temporal_backend

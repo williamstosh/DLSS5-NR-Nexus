@@ -46,6 +46,127 @@ inline const char* ReasonText(Reason reason) {
   }
 }
 
+// Keep accepted output counts separate from clocked display events.
+struct PresenterCadence {
+  static constexpr int64_t SAMPLE_NS = 250'000'000;
+  static constexpr int64_t STALE_NS = 750'000'000;
+  struct Counter {
+    uint64_t anchor = 0, latest = 0;
+    int64_t anchor_ns = 0, latest_ns = 0, measured_ns = 0;
+    double fps = 0.;
+
+    void Observe(std::optional<uint64_t> count, int64_t now, bool contiguous) {
+      if (!count || now <= 0) {
+        *this = {};
+        return;
+      }
+      if (latest_ns == 0 || now <= latest_ns || now - latest_ns > STALE_NS
+          || *count < latest || (contiguous && *count - latest > 1)) {
+        *this = {.anchor = *count, .latest = *count, .anchor_ns = now, .latest_ns = now};
+        return;
+      }
+      if (*count == latest) return;
+      latest = *count;
+      latest_ns = now;
+      if (now - anchor_ns < SAMPLE_NS || latest - anchor < 3) return;
+      fps = static_cast<double>(latest - anchor) * 1'000'000'000. / static_cast<double>(now - anchor_ns);
+      measured_ns = now;
+      anchor = latest;
+      anchor_ns = now;
+    }
+
+    double Read(int64_t now) const {
+      return (measured_ns != 0 && now >= measured_ns && now - measured_ns <= STALE_NS ? fps : 0.);
+    }
+  };
+  // The live presenter reports actual accepted output ordinals or a pair of
+  // role counts. Compare with accepted bases over the same observation window,
+  // never use the configured multiplier or report these counts as displayed.
+  struct AcceptedMultiplicity {
+    uint64_t anchor_base = 0, anchor_total = 0, latest_base = 0, latest_total = 0;
+    int64_t anchor_ns = 0, latest_ns = 0, measured_ns = 0;
+    double multiplier = 0.;
+    bool generated = false;
+
+    void Observe(uint64_t base, uint64_t total, int64_t now, bool generation_evidence) {
+      if (now <= 0 || base == 0 || total == 0) {
+        *this = {};
+        return;
+      }
+      if (latest_ns == 0 || now <= latest_ns || now - latest_ns > STALE_NS
+          || base < latest_base || total < latest_total) {
+        *this = {.anchor_base = base, .anchor_total = total, .latest_base = base, .latest_total = total,
+                 .anchor_ns = now, .latest_ns = now};
+        return;
+      }
+      latest_base = base;
+      latest_total = total;
+      latest_ns = now;
+      generated |= generation_evidence;
+      const auto bases = base - anchor_base;
+      if (now - anchor_ns < SAMPLE_NS * 2 || bases < 4) return;
+      const auto outputs = total - anchor_total;
+      multiplier = (generated && outputs > bases ? static_cast<double>(outputs) / static_cast<double>(bases) : 0.);
+      measured_ns = now;
+      anchor_base = base;
+      anchor_total = total;
+      anchor_ns = now;
+      generated = false;
+    }
+
+    double Read(int64_t now) const {
+      return (measured_ns != 0 && now >= measured_ns && now - measured_ns <= STALE_NS ? multiplier : 0.);
+    }
+  };
+  Counter submitted;
+  Counter displayed;
+  AcceptedMultiplicity accepted;
+  uint64_t application_presents = 0;
+  uint64_t application_generation = 0;
+};
+
+struct NativeDisplayStamp {
+  uint32_t present = 0;
+  uint32_t display_refresh = 0;
+  uint32_t clock_refresh = 0;
+  int64_t clock_qpc = 0;
+};
+
+// DXGI reports the last displayed present ID and the scheduler's last clock
+// sample separately. The QPC belongs to this displayed ID only when the
+// refresh IDs match. Missing presents cannot be filled with submitted IDs.
+struct NativeDisplayCadence {
+  PresenterCadence::Counter samples;
+  uint32_t last_refresh = 0;
+
+  static int64_t ClockNs(int64_t counter, int64_t frequency) {
+    if (counter <= 0 || frequency <= 0) return 0;
+    const auto seconds = counter / frequency;
+    if (seconds >= std::numeric_limits<int64_t>::max() / 1'000'000'000) return 0;
+    const auto remainder = counter % frequency;
+    return seconds * 1'000'000'000
+           + static_cast<int64_t>(static_cast<double>(remainder) * 1'000'000'000. / static_cast<double>(frequency));
+  }
+
+  void Observe(const NativeDisplayStamp& frame, int64_t now_qpc, int64_t frequency) {
+    // The scheduler may move on while the same image remains on screen.
+    if (frame.present != 0 && samples.latest == frame.present) return;
+    if (frame.present == 0 || frame.display_refresh == 0 || frame.display_refresh != frame.clock_refresh
+        || frame.clock_qpc <= 0 || frame.clock_qpc > now_qpc || frequency <= 0) {
+      *this = {};
+      return;
+    }
+
+    if (last_refresh != 0 && frame.display_refresh <= last_refresh) samples = {};
+    last_refresh = frame.display_refresh;
+    samples.Observe(frame.present, ClockNs(frame.clock_qpc, frequency), true);
+  }
+
+  double Read(int64_t now_qpc, int64_t frequency) const {
+    return samples.Read(ClockNs(now_qpc, frequency));
+  }
+};
+
 struct OutputIdentity {
   uintptr_t swapchain = 0;
   uintptr_t device = 0;

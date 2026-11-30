@@ -133,6 +133,14 @@ using InvalidateOrdinaryPresent = void (*)(uintptr_t) noexcept;
 using FindOrdinaryPresentAttempt = OrdinaryPresentAttempt (*)(uintptr_t, uintptr_t) noexcept;
 using EndOrdinaryPresent = void (*)(OrdinaryPresentAttempt, HRESULT) noexcept;
 
+struct SourceTemporalIdentity {
+  uintptr_t owner = 0, context = 0;
+  uint64_t source_generation = 0, context_epoch = 0;
+
+  explicit operator bool() const { return owner != 0 && context != 0 && source_generation != 0; }
+  bool operator==(const SourceTemporalIdentity&) const = default;
+};
+
 // Borrowed only for the outer application's Present. The SDK still owns the
 // physical output; a feed cannot create a second presenter for this identity.
 struct SourceTemporalAccess {
@@ -145,6 +153,10 @@ struct SourceTemporalAccess {
   uint64_t epoch = 0;
   uintptr_t backbuffer = 0;
   bool native_guides = false;
+
+  SourceTemporalIdentity Identity() const {
+    return {.owner = source_owner, .context = context, .source_generation = source_generation, .context_epoch = epoch};
+  }
 };
 using SourceTemporalFeed = bool (*)(const SourceTemporalAccess&, UINT,
                                     const DXGI_PRESENT_PARAMETERS*) noexcept;
@@ -645,6 +657,11 @@ inline SourceTemporalCallbacks SourceCallbacks() {
   return state.temporal;
 }
 inline std::shared_mutex install_mutex;
+struct StandaloneImages {
+  std::wstring frame_generation, latency;
+  HMODULE frame_generation_image = nullptr, latency_image = nullptr;
+};
+inline StandaloneImages standalone_images;
 inline std::atomic<DWORD> module_bytes{0};
 
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -3967,16 +3984,22 @@ inline void ConfigureSourceTemporalFeed(SourceTemporalFeed feed, RetireSourceTem
   internal::state.temporal = {.feed = feed, .ready = ready, .retire = retire, .finish = finish};
 }
 
-inline bool HasSourceTemporalFeed(const output_framerate::OutputIdentity& output) noexcept {
+inline SourceTemporalIdentity ReadSourceTemporalFeed(const output_framerate::OutputIdentity& output) noexcept {
   const auto callbacks = internal::SourceCallbacks();
   if (!output || callbacks.ready == nullptr || callbacks.feed == nullptr
-      || internal::stopped.load(std::memory_order_acquire)) return false;
+      || internal::stopped.load(std::memory_order_acquire)) return {};
   try {
-    auto snapshot = internal::FindSourceTemporal(0, output);
-    return snapshot.context != nullptr && callbacks.ready(snapshot.access);
+    const auto snapshot = internal::FindSourceTemporal(0, output);
+    if (snapshot.context != nullptr && callbacks.ready(snapshot.access)) {
+      return snapshot.access.Identity();
+    }
   } catch (...) {
-    return false;
   }
+  return {};
+}
+
+inline bool HasSourceTemporalFeed(const output_framerate::OutputIdentity& output) noexcept {
+  return static_cast<bool>(ReadSourceTemporalFeed(output));
 }
 
 inline bool ObserveSourceTemporalStatus(const SourceTemporalAccess& access) noexcept {
@@ -4522,6 +4545,7 @@ struct StatusSnapshot {
   bool owned = false;
   bool recording = false;
   bool continuing_submission = false;
+  std::optional<bool> single_color_preference;
   bool operator==(const StatusSnapshot&) const = default;
 
   Result DisplayOutcome() const {
@@ -4552,6 +4576,8 @@ inline std::optional<StatusSnapshot> ReadStatus(const output_framerate::OutputId
         .recording = recording,
         .continuing_submission = (recording ? status.continuing_submission
                                            : status.outcome.has_value() && Submitted(*status.outcome)),
+        .single_color_preference = (context->init.ui_mode == internal::kUiModeAuto
+            ? std::optional(context->omit_optional_hudless) : std::nullopt),
     };
   }
   return std::nullopt;
@@ -4619,6 +4645,50 @@ inline void Stop() noexcept {
   }
 }
 
+// While the Nexus SDK loads, the external scanner skips this one exact
+// package path. After loading, the image must match and be unobserved.
+inline bool ReserveStandaloneImages(const wchar_t* frame_generation, const wchar_t* latency) noexcept {
+  try {
+    internal::StandaloneImages images{.frame_generation = frame_generation, .latency = latency};
+    std::unique_lock lock(internal::install_mutex);
+    if (!internal::standalone_images.frame_generation.empty()) return false;
+    internal::standalone_images = std::move(images);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+inline bool AdmitStandaloneImages(const wchar_t* frame_generation, const wchar_t* latency,
+                                   HMODULE frame_generation_image, HMODULE latency_image, void*) noexcept {
+  try {
+    const auto matches_image = [](HMODULE module, const wchar_t* expected) {
+      std::vector<wchar_t> path(32768);
+      const auto n = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
+      return n && n < path.size() && _wcsicmp(path.data(), expected) == 0;
+    };
+    std::unique_lock lock(internal::install_mutex);
+    auto& owned = internal::standalone_images;
+    if (owned.frame_generation.empty() || _wcsicmp(owned.frame_generation.c_str(), frame_generation) != 0
+        || _wcsicmp(owned.latency.c_str(), latency) != 0) return false;
+    if (frame_generation_image == nullptr && latency_image == nullptr) return true;
+    if (frame_generation_image == nullptr || latency_image == nullptr
+        || !matches_image(frame_generation_image, frame_generation) || !matches_image(latency_image, latency)
+        || std::ranges::any_of(internal::modules, [frame_generation_image](const auto& known) {
+             return known.installed && known.module == frame_generation_image;
+           })) return false;
+    owned.frame_generation_image = frame_generation_image;
+    owned.latency_image = latency_image;
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+inline void ReleaseStandaloneImages() noexcept {
+  std::unique_lock lock(internal::install_mutex);
+  internal::standalone_images = {};
+}
 inline void Poll(bool force_discovery = true) {
   if (internal::stopped.load(std::memory_order_acquire)) return;
   if (!internal::sdk_detours_enabled.load(std::memory_order_acquire)) return;
@@ -4657,6 +4727,9 @@ inline void Poll(bool force_discovery = true) {
     const std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> module_reference(module, FreeLibrary);
     std::unique_lock install(internal::install_mutex, std::try_to_lock);
     if (!install.owns_lock()) return;
+    const auto& standalone = internal::standalone_images;
+    if (standalone.frame_generation_image == module
+        || (!standalone.frame_generation.empty() && _wcsicmp(standalone.frame_generation.c_str(), path) == 0)) continue;
     for (size_t index = 0; index < internal::modules.size(); ++index) {
       auto& slot = internal::modules[index];
       if (slot.installed) {

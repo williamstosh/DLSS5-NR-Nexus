@@ -383,10 +383,12 @@ inline void Retire() noexcept {
     if (!HoldingRuntimeLock()) {
       lock.emplace(runtime_mutex);
     }
-    if (!enabled.load(std::memory_order_relaxed) || shutting_down.load(std::memory_order_acquire)
-        || !hooks_enabled.load(std::memory_order_acquire) || NrYieldsToForeign()
-        || (!PresentHookServes() && !experimental_present_chain.load(std::memory_order_relaxed))) {
+    if (shutting_down.load(std::memory_order_acquire) || !hooks_enabled.load(std::memory_order_acquire)
+        || NrYieldsToForeign()) {
       InvalidateOrdinaryPresentAttemptsLocked();
+    } else if (!enabled.load(std::memory_order_relaxed)
+               || (!PresentHookServes() && !experimental_present_chain.load(std::memory_order_relaxed))) {
+      InvalidateOrdinaryPresentAttemptsLocked(0, native_dlaa_enabled.load(std::memory_order_relaxed) != 0);
     }
     if (!HasResources() && present_retired.empty()) return;
     RetireServiceStreamsLocked();

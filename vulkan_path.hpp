@@ -47,6 +47,7 @@
 #include "temporal/vk_generator.hpp"
 #include "temporal/vk_present_extensions.hpp"
 
+#include <latch>
 #include <nvsdk_ngx_vk.h>
 
 #elif !defined(RENODX_DLSS5_VULKAN_BODY)
@@ -70,6 +71,14 @@ inline std::atomic<VkDevice> game_init_device{nullptr};
 inline std::mutex context_mutex;
 inline std::unordered_map<void*, VkInstance> instances_by_dispatch;
 inline std::unordered_map<VkDevice, std::pair<VkInstance, VkPhysicalDevice>> device_contexts;
+struct GameSrSession {
+  VkInstance instance = VK_NULL_HANDLE;
+  VkPhysicalDevice physical = VK_NULL_HANDLE;
+  HMODULE core = nullptr;
+  uint64_t generation = 0;
+};
+inline std::unordered_map<VkDevice, GameSrSession> game_sr_sessions;
+inline uint64_t game_sr_generation = 0;
 inline std::unordered_map<VkDevice, reshade::api::device*> api_devices;
 struct CommandList {
   reshade::api::command_list* list;
@@ -379,9 +388,10 @@ inline RequirementsFn real_requirements = nullptr;
 using ShutdownVoidFn = NVSDK_NGX_Result(NVSDK_CONV*)();
 using ShutdownDeviceFn = decltype(&NVSDK_NGX_VULKAN_Shutdown1);
 inline ShutdownVoidFn real_shutdown = nullptr;
-inline ShutdownDeviceFn real_shutdown1 = nullptr;
-inline detour_guard::Record init_records[8];
-inline HMODULE init_hooked_core = nullptr;
+inline detour_guard::Record init_records[7];
+inline std::atomic<HMODULE> init_hooked_core{nullptr};
+inline std::atomic<HMODULE> fully_observed_sr_init_core{nullptr};
+inline std::atomic<HMODULE> fully_observed_sr_core{nullptr};
 inline uint64_t init_hooked_image = 0;
 
 inline void NoteInstance(VkInstance instance, VkPhysicalDevice physical, VkDevice device) {
@@ -422,6 +432,139 @@ inline PFN_vkVoidFunction VKAPI_CALL HookedLayerGipa(VkInstance instance, const 
 }
 #include "temporal/vk_wsi.hpp"
 
+struct DlaaApplicationCreation {
+  DlaaLoaderContext loader;
+  VkPhysicalDeviceIDProperties adapter{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+  std::vector<std::string> extensions;
+  temporal::vulkan::DlaaDeviceAvailability availability = temporal::vulkan::DlaaDeviceAvailability::DISCOVERY_UNAVAILABLE;
+  std::shared_ptr<NativeWsiDevice> matched_owner;
+};
+
+inline std::unordered_map<VkPhysicalDevice, VkInstance> dlaa_loader_instances;  // context_mutex
+inline thread_local DlaaApplicationCreation* dlaa_application_creation = nullptr;
+inline PFN_vkGetInstanceProcAddr dlaa_loader_gipa = nullptr;
+inline PFN_vkEnumeratePhysicalDevices real_loader_enumerate_physical = nullptr;
+inline PFN_vkEnumeratePhysicalDeviceGroups real_loader_enumerate_groups = nullptr;
+inline PFN_vkCreateDevice real_loader_create_device = nullptr;
+inline PFN_vkDestroyDevice real_loader_destroy_device = nullptr;
+inline PFN_vkDestroyInstance real_loader_destroy_instance = nullptr;
+inline detour_guard::Record dlaa_loader_records[5];
+inline std::atomic_bool dlaa_loader_hooks_installed{false};
+
+// The destroy hook is registered with device discovery; its implementation
+// follows the window and SDK session owners that must retire before the loader.
+inline void VKAPI_CALL HookedDlaaLoaderDestroyDevice(VkDevice device, const VkAllocationCallbacks* allocator);
+
+inline bool DlaaPhysicalProperties(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, VkPhysicalDevice physical,
+                                   VkPhysicalDeviceIDProperties* identity, VkPhysicalDeviceProperties* properties) {
+  auto find = gipa(instance, "vkGetPhysicalDeviceProperties2");
+  if (find == nullptr && gipa(instance, "vkGetPhysicalDeviceExternalBufferPropertiesKHR") != nullptr) {
+    find = gipa(instance, "vkGetPhysicalDeviceProperties2KHR");
+  }
+  if (find == nullptr) return false;
+  VkPhysicalDeviceProperties2 result{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = identity};
+  reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(find)(physical, &result);
+  *properties = result.properties;
+  const auto nonzero = [](uint8_t value) { return value != 0; };
+  return std::ranges::any_of(identity->deviceUUID, nonzero) && std::ranges::any_of(identity->driverUUID, nonzero);
+}
+
+inline void NoteDlaaLoaderPhysicalDevices(VkInstance instance, std::span<const VkPhysicalDevice> devices) {
+  std::lock_guard lock(context_mutex);
+  for (const auto physical : devices) {
+    if (physical == VK_NULL_HANDLE) continue;
+    dlaa_loader_instances.insert_or_assign(physical, instance);
+  }
+}
+
+inline VkResult VKAPI_CALL HookedDlaaLoaderEnumeratePhysical(
+    VkInstance instance, uint32_t* count, VkPhysicalDevice* devices) {
+  const auto result = real_loader_enumerate_physical(instance, count, devices);
+  if (count != nullptr && devices != nullptr && (result == VK_SUCCESS || result == VK_INCOMPLETE)) {
+    GuardHook([&] { NoteDlaaLoaderPhysicalDevices(instance, {devices, *count}); });
+  }
+  return result;
+}
+
+inline VkResult VKAPI_CALL HookedDlaaLoaderEnumerateGroups(
+    VkInstance instance, uint32_t* count, VkPhysicalDeviceGroupProperties* groups) {
+  const auto result = real_loader_enumerate_groups(instance, count, groups);
+  if (count != nullptr && groups != nullptr && (result == VK_SUCCESS || result == VK_INCOMPLETE)) {
+    GuardHook([&] {
+      for (uint32_t index = 0; index < *count; ++index) {
+        const auto& group = groups[index];
+        if (group.physicalDeviceCount <= std::size(group.physicalDevices)) {
+          NoteDlaaLoaderPhysicalDevices(instance, {group.physicalDevices, group.physicalDeviceCount});
+        }
+      }
+    });
+  }
+  return result;
+}
+
+inline void VKAPI_CALL HookedDlaaLoaderDestroyInstance(VkInstance instance, const VkAllocationCallbacks* allocator) {
+  if (instance != VK_NULL_HANDLE) {
+    std::lock_guard lock(context_mutex);
+    std::erase_if(dlaa_loader_instances, [instance](const auto& entry) { return entry.second == instance; });
+  }
+  real_loader_destroy_instance(instance, allocator);
+}
+
+inline VkResult VKAPI_CALL HookedDlaaLoaderCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
+                                                      const VkAllocationCallbacks* allocator, VkDevice* output) {
+  if (!dlaa_loader_hooks_installed.load(std::memory_order_acquire) || native_dlaa_enabled.load(std::memory_order_relaxed) == 0
+      || !hooks_enabled.load(std::memory_order_relaxed) || info == nullptr || physical == VK_NULL_HANDLE) {
+    return real_loader_create_device(physical, info, allocator, output);
+  }
+  DlaaApplicationCreation creation;
+  {
+    std::lock_guard lock(context_mutex);
+    if (const auto found = dlaa_loader_instances.find(physical); found != dlaa_loader_instances.end()) {
+      creation.loader = {.instance = found->second, .physical = physical, .get_instance_proc = dlaa_loader_gipa};
+    }
+  }
+  using Availability = temporal::vulkan::DlaaDeviceAvailability;
+  if (creation.loader.instance != VK_NULL_HANDLE) {
+    GuardHook([&] {
+      VkPhysicalDeviceProperties properties{};
+      if (!DlaaPhysicalProperties(dlaa_loader_gipa, creation.loader.instance, physical, &creation.adapter, &properties)) return;
+      if (properties.vendorID != 0x10DE) {
+        creation.availability = Availability::UNAVAILABLE;
+        return;
+      }
+      // The app-facing handle is still valid here, and the public loader has
+      // not entered its CreateDevice lock or unwrapped the physical device.
+      const auto& directory = AddonDirectory();
+      const auto status = native_dlaa::QueryExtensionsVk(native_dlaa::ApiVk::Sdk(), directory.c_str(),
+          creation.loader.instance, physical, &creation.extensions);
+      if (status.result == native_dlaa::ResultVk::READY) {
+        creation.availability = Availability::READY;
+      }
+    });
+  }
+  const auto previous = std::exchange(dlaa_application_creation, &creation);
+  const auto restore = [previous](DlaaApplicationCreation*) { dlaa_application_creation = previous; };
+  const std::unique_ptr<DlaaApplicationCreation, decltype(restore)> scope(&creation, restore);
+  const auto result = real_loader_create_device(physical, info, allocator, output);
+  if (result == VK_SUCCESS && creation.matched_owner != nullptr && output != nullptr
+      && *output == creation.matched_owner->dispatch.device) {
+    creation.matched_owner->sr_loader_ready.store(true, std::memory_order_release);
+  }
+  return result;
+}
+
+inline const detour_guard::Hook kDlaaLoaderHooks[] = {
+    {"vkEnumeratePhysicalDevices", reinterpret_cast<void**>(&real_loader_enumerate_physical),
+     reinterpret_cast<void*>(&HookedDlaaLoaderEnumeratePhysical), &dlaa_loader_records[0]},
+    {"vkEnumeratePhysicalDeviceGroups", reinterpret_cast<void**>(&real_loader_enumerate_groups),
+     reinterpret_cast<void*>(&HookedDlaaLoaderEnumerateGroups), &dlaa_loader_records[1]},
+    {"vkCreateDevice", reinterpret_cast<void**>(&real_loader_create_device),
+     reinterpret_cast<void*>(&HookedDlaaLoaderCreateDevice), &dlaa_loader_records[2]},
+    {"vkDestroyDevice", reinterpret_cast<void**>(&real_loader_destroy_device),
+     reinterpret_cast<void*>(&HookedDlaaLoaderDestroyDevice), &dlaa_loader_records[3]},
+    {"vkDestroyInstance", reinterpret_cast<void**>(&real_loader_destroy_instance),
+     reinterpret_cast<void*>(&HookedDlaaLoaderDestroyInstance), &dlaa_loader_records[4]},
+};
 
 inline void* InstallNativeWsiEntry(const char* name, void* entry) {
   if (entry == nullptr) return nullptr;
@@ -472,6 +615,11 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   std::vector<std::string> required{"VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32"};
   std::vector<VkExtensionProperties> available;
   std::vector<VkQueueFamilyProperties> families;
+  std::span<const std::string> dlaa_extensions;
+  auto* const application_creation = dlaa_application_creation;
+  using Dlaa = temporal::vulkan::DlaaDeviceAvailability;
+  auto dlaa = (hooks_enabled.load(std::memory_order_relaxed) && native_dlaa_enabled.load(std::memory_order_relaxed) != 0
+      ? Dlaa::DISCOVERY_UNAVAILABLE : Dlaa::NOT_REQUESTED);
   if (instance_proc != nullptr && instance != VK_NULL_HANDLE) {
     const auto enumerate = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
         instance_proc(instance, "vkEnumerateDeviceExtensionProperties"));
@@ -479,6 +627,20 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
     if (enumerate != nullptr && enumerate(physical, nullptr, &count, nullptr) == VK_SUCCESS) {
       available.resize(count);
       if (enumerate(physical, nullptr, &count, available.data()) != VK_SUCCESS) available.clear();
+    }
+    if (dlaa == Dlaa::DISCOVERY_UNAVAILABLE && application_creation != nullptr
+        && application_creation->availability != Dlaa::DISCOVERY_UNAVAILABLE) {
+      // The synchronous public CreateDevice wrapper provides provenance.
+      // Legal next-layer properties additionally confirm that the selected
+      // adapter was not redirected inside the loader's layer chain.
+      VkPhysicalDeviceIDProperties identity{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+      VkPhysicalDeviceProperties properties{};
+      if (DlaaPhysicalProperties(instance_proc, instance, physical, &identity, &properties)
+          && std::ranges::equal(identity.deviceUUID, application_creation->adapter.deviceUUID)
+          && std::ranges::equal(identity.driverUUID, application_creation->adapter.driverUUID)) {
+        dlaa = application_creation->availability;
+        dlaa_extensions = application_creation->extensions;
+      }
     }
     // Feature 18's extension request is made while the device can still enable
     // it. No-SR applications never have to reach a DLSS Evaluate to discover it.
@@ -537,7 +699,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   }
   PendingDeviceCreation pending{
       .physical = physical, .required = required, .available = available, .families = families,
-      .reserve = reserve, .timeline_available = timeline_available};
+      .dlaa_extensions = dlaa_extensions, .dlaa = dlaa, .reserve = reserve, .timeline_available = timeline_available};
   const auto previous = std::exchange(pending_device_creation, &pending);
   const int32_t result = real_layer_create_device(physical, info, allocator, out);
   pending_device_creation = previous;
@@ -561,6 +723,17 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   owner->dispatch.acquire_index = creation.acquire_index;
   owner->dispatch.enabled_extensions = creation.extensions;
   owner->dispatch.missing_nr_extensions = creation.unavailable;
+  owner->dispatch.dlaa = (pending.native == nullptr && pending.dlaa == Dlaa::READY
+      ? Dlaa::DISCOVERY_UNAVAILABLE : pending.dlaa);
+  if (creation.game_family < families.size()) owner->dispatch.game_queue_flags = families[creation.game_family].queueFlags;
+  if (owner->dispatch.dlaa == Dlaa::READY) {
+    // ReShade's device-init callbacks have run, but the application has not
+    // received this VkDevice. Record actual Core observation coverage now.
+    owner->sr_loader = application_creation->loader;
+    application_creation->matched_owner = owner;
+    owner->sr_observed_since_creation = fully_observed_sr_init_core.load(std::memory_order_acquire);
+    owner->sr_worker_available = fg::PinRuntimeCallback();
+  }
   const auto hook = [&](const char* name) {
     return InstallNativeWsiEntry(name, reinterpret_cast<void*>(device_proc(*out, name)));
   };
@@ -668,6 +841,26 @@ inline void InstallContextHooks(HMODULE host = nullptr) {
     active_vulkan_host = layer;
   }
   context_hooks_installed = true;
+  // Resolve the application's already loaded public loader, never another
+  // copy or a second Vulkan instance. This normally runs in stock
+  // ReShade's instance creation, before the application enumerates.
+  if (const HMODULE loader = GetModuleHandleW(L"vulkan-1.dll"); loader != nullptr) {
+    dlaa_loader_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr"));
+    for (const auto& hook : kDlaaLoaderHooks) {
+      *hook.real = reinterpret_cast<void*>(GetProcAddress(loader, hook.name));
+    }
+    if (dlaa_loader_gipa != nullptr && std::ranges::all_of(kDlaaLoaderHooks, [](const auto& hook) {
+          return *hook.real != nullptr;
+        })) {
+      if (detour_guard::AttachAll(kDlaaLoaderHooks, &failed) == std::size(kDlaaLoaderHooks)) {
+        dlaa_loader_hooks_installed.store(true, std::memory_order_release);
+      } else {
+        for (const auto& hook : kDlaaLoaderHooks) {
+          if (hook.record->target != nullptr) NoteDetourRemoval(detour_guard::Detach(hook));
+        }
+      }
+    }
+  }
 }
 
 inline void UninstallContextHooks() {
@@ -684,9 +877,15 @@ inline void UninstallContextHooks() {
     }
     context_hooks_installed = false;
   }
+  dlaa_loader_hooks_installed.store(false, std::memory_order_release);
+  for (const auto& hook : kDlaaLoaderHooks) {
+    if (hook.record->target != nullptr) NoteDetourRemoval(detour_guard::Detach(hook));
+  }
   std::lock_guard lock(context_mutex);
   instances_by_dispatch.clear();
+  dlaa_loader_instances.clear();
   device_contexts.clear();
+  game_sr_sessions.clear();
 }
 
 inline std::pair<VkInstance, VkPhysicalDevice> ContextFor(VkDevice device) {
@@ -702,101 +901,6 @@ inline std::pair<VkInstance, VkPhysicalDevice> ContextFor(VkDevice device) {
   }
   return {nullptr, nullptr};
 }
-
-inline NVSDK_NGX_Result NVSDK_CONV HookedInit(
-    unsigned long long id, const wchar_t* path, VkInstance instance,
-    VkPhysicalDevice physical, VkDevice device, NVSDK_NGX_Version version) {
-  Enter(kInit);
-  if (!InsideDirectCall()) NoteInstance(instance, physical, device);
-  return real_init(id, path, instance, physical, device, version);
-}
-inline NVSDK_NGX_Result NVSDK_CONV HookedInitExt(
-    unsigned long long id, const wchar_t* path, VkInstance instance,
-    VkPhysicalDevice physical, VkDevice device, NVSDK_NGX_Version version,
-    const NVSDK_NGX_Parameter* parameters) {
-  Enter(kInit);
-  if (!InsideDirectCall()) NoteInstance(instance, physical, device);
-  return real_init_ext(id, path, instance, physical, device, version, parameters);
-}
-inline NVSDK_NGX_Result NVSDK_CONV HookedInitExt2(
-    unsigned long long id, const wchar_t* path, VkInstance instance,
-    VkPhysicalDevice physical, VkDevice device, PFN_vkGetInstanceProcAddr gipa,
-    PFN_vkGetDeviceProcAddr gdpa, NVSDK_NGX_Version version,
-    const NVSDK_NGX_Parameter* parameters) {
-  Enter(kInit);
-  if (!InsideDirectCall()) NoteInstance(instance, physical, device);
-  return real_init_ext2(id, path, instance, physical, device, gipa, gdpa, version,
-                        parameters);
-}
-inline NVSDK_NGX_Result NVSDK_CONV HookedInitProject(
-    const char* project, NVSDK_NGX_EngineType engine, const char* engine_version,
-    const wchar_t* path, VkInstance instance, VkPhysicalDevice physical, VkDevice device,
-    NVSDK_NGX_Version version, const NVSDK_NGX_FeatureCommonInfo* info) {
-  Enter(kInit);
-  if (!InsideDirectCall()) NoteInstance(instance, physical, device);
-  return real_init_project(project, engine, engine_version, path, instance, physical,
-                           device, version, info);
-}
-inline NVSDK_NGX_Result NVSDK_CONV HookedInitProjectExt(
-    const char* project, NVSDK_NGX_EngineType engine, const char* engine_version,
-    const wchar_t* path, VkInstance instance, VkPhysicalDevice physical, VkDevice device,
-    PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa, NVSDK_NGX_Version version,
-    const NVSDK_NGX_FeatureCommonInfo* info) {
-  Enter(kInit);
-  if (!InsideDirectCall()) NoteInstance(instance, physical, device);
-  return real_init_project_ext(project, engine, engine_version, path, instance, physical,
-                               device, gipa, gdpa, version, info);
-}
-inline NVSDK_NGX_Result NVSDK_CONV HookedRequirements(
-    const VkInstance instance, const VkPhysicalDevice physical,
-    const NVSDK_NGX_FeatureDiscoveryInfo* info, NVSDK_NGX_FeatureRequirement* out) {
-  Enter(kInit);
-  if (!InsideDirectCall()) NoteInstance(instance, physical, nullptr);
-  return real_requirements(instance, physical, info, out);
-}
-
-// The game's NGX Vulkan Shutdown on the core (the SDK's static library calls
-// _Shutdown1 when the core exports it, else _Shutdown; nvsdk_ngx_s.lib,
-// NVSDK_NGX_VULKAN_ShutdownCommon): NR's runtime is shut down first.
-inline void ShutdownNr(VkDevice device = nullptr);
-inline NVSDK_NGX_Result NVSDK_CONV HookedShutdown() {
-  Enter(kShutdown);
-  const ngx_serial::Call ngx_turn;
-  if (!InsideDirectCall()) {
-    RuntimeLock lock(runtime_mutex);
-    GuardHook([] { ShutdownNr(); });
-  }
-  return real_shutdown();
-}
-inline NVSDK_NGX_Result NVSDK_CONV HookedShutdown1(VkDevice device) {
-  Enter(kShutdown);
-  const ngx_serial::Call ngx_turn;
-  if (!InsideDirectCall()) {
-    RuntimeLock lock(runtime_mutex);
-    GuardHook([&] { ShutdownNr(device); });
-  }
-  return real_shutdown1(device);
-}
-
-inline const detour_guard::Hook kInitHooks[] = {
-    {"NVSDK_NGX_VULKAN_Init", reinterpret_cast<void**>(&real_init),
-     reinterpret_cast<void*>(&HookedInit), &init_records[0]},
-    {"NVSDK_NGX_VULKAN_Init_Ext", reinterpret_cast<void**>(&real_init_ext),
-     reinterpret_cast<void*>(&HookedInitExt), &init_records[1]},
-    {"NVSDK_NGX_VULKAN_Init_Ext2", reinterpret_cast<void**>(&real_init_ext2),
-     reinterpret_cast<void*>(&HookedInitExt2), &init_records[2]},
-    {"NVSDK_NGX_VULKAN_GetFeatureRequirements",
-     reinterpret_cast<void**>(&real_requirements),
-     reinterpret_cast<void*>(&HookedRequirements), &init_records[3]},
-    {"NVSDK_NGX_VULKAN_Init_ProjectID", reinterpret_cast<void**>(&real_init_project),
-     reinterpret_cast<void*>(&HookedInitProject), &init_records[4]},
-    {"NVSDK_NGX_VULKAN_Init_ProjectID_Ext", reinterpret_cast<void**>(&real_init_project_ext),
-     reinterpret_cast<void*>(&HookedInitProjectExt), &init_records[5]},
-    {"NVSDK_NGX_VULKAN_Shutdown", reinterpret_cast<void**>(&real_shutdown),
-     reinterpret_cast<void*>(&HookedShutdown), &init_records[6]},
-    {"NVSDK_NGX_VULKAN_Shutdown1", reinterpret_cast<void**>(&real_shutdown1),
-     reinterpret_cast<void*>(&HookedShutdown1), &init_records[7]},
-};
 
 // ---------------------------------------------------------------------------
 // The NR runtime's device-extension requirement for feature 18
@@ -3512,7 +3616,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
 // and runtime go first, while the device and the layer are whole.  The game
 // shuts NGX down after its last DLSS evaluate completed (its own DLSS
 // features are released by then), which proves NR's work complete too.
-inline void ShutdownNr(VkDevice device) {
+inline void ShutdownNr(VkDevice device = VK_NULL_HANDLE) {
   // NGX Shutdown1(non-null) affects only that device. An auxiliary NGX
   // instance says nothing about pending work on the device serving NR.
   const auto owner = (runtime.device != nullptr ? runtime.device : game_device.load(std::memory_order_relaxed));
@@ -3610,7 +3714,155 @@ inline void OnDestroyGameDevice() {
   game_device.store(nullptr, std::memory_order_relaxed);
 }
 
+#include "temporal/native_dlaa_vulkan_session.hpp"
 #include "temporal/vk_window.hpp"
+
+inline void VKAPI_CALL HookedDlaaLoaderDestroyDevice(VkDevice device, const VkAllocationCallbacks* allocator) {
+  if (const auto owner = NativeWsiDeviceFor(device);
+      owner != nullptr && owner->sr_loader_ready.load(std::memory_order_acquire)) {
+    // A worker may be resolving public Vulkan properties. Retire before
+    // entering the loader's device-destroy lock, not inside the layer.
+    GuardHook([&] {
+      MarkNativeDlaaRetiring(device);
+      RetireNativeDlaaWindows(device);
+      RetireNativeDlaaSession(device);
+    });
+  }
+  real_loader_destroy_device(device, allocator);
+}
+
+inline thread_local bool game_sr_initializing = false;
+inline thread_local bool game_sr_shutting_down = false;
+
+template <typename Invoke>
+inline NVSDK_NGX_Result CallGameSrInit(VkInstance instance, VkPhysicalDevice physical, VkDevice device, Invoke invoke) {
+  if (InsideDirectCall() || game_sr_initializing) return invoke();
+  game_sr_initializing = true;
+  const auto leave = [](bool* guard) { *guard = false; };
+  const std::unique_ptr<bool, decltype(leave)> scope(&game_sr_initializing, leave);
+  const auto owner = NativeWsiDeviceFor(device);
+  GuardHook([&] {
+    NoteInstance(instance, physical, device);
+    if (owner != nullptr && owner->sr_worker_available) {
+      // The game takes precedence if it initializes after our own session.
+      // Finish its device's DLAA work before acquiring the NGX call turn.
+      MarkNativeDlaaRetiring(device);
+      RetireNativeDlaaWindows(device);
+      RetireNativeDlaaSession(device);
+    }
+  });
+  const ngx_serial::Call turn;
+  const auto result = invoke();
+  GuardHook([&] {
+    const auto core = init_hooked_core.load(std::memory_order_acquire);
+    if (NVSDK_NGX_SUCCEED(result) && core != nullptr && device != VK_NULL_HANDLE
+        && instance != VK_NULL_HANDLE && physical != VK_NULL_HANDLE) {
+      std::lock_guard lock(context_mutex);
+      game_sr_sessions[device] = {.instance = instance, .physical = physical,
+                                  .core = core, .generation = ++game_sr_generation};
+      if (owner != nullptr) owner->sr_retiring.store(false, std::memory_order_release);
+    }
+  });
+  return result;
+}
+
+inline NVSDK_NGX_Result NVSDK_CONV HookedInit(
+    unsigned long long id, const wchar_t* path, VkInstance instance,
+    VkPhysicalDevice physical, VkDevice device, NVSDK_NGX_Version version) {
+  Enter(kInit);
+  return CallGameSrInit(instance, physical, device, [&] { return real_init(id, path, instance, physical, device, version); });
+}
+inline NVSDK_NGX_Result NVSDK_CONV HookedInitExt(
+    unsigned long long id, const wchar_t* path, VkInstance instance,
+    VkPhysicalDevice physical, VkDevice device, NVSDK_NGX_Version version,
+    const NVSDK_NGX_Parameter* parameters) {
+  Enter(kInit);
+  return CallGameSrInit(instance, physical, device, [&] { return real_init_ext(id, path, instance, physical, device, version, parameters); });
+}
+inline NVSDK_NGX_Result NVSDK_CONV HookedInitExt2(
+    unsigned long long id, const wchar_t* path, VkInstance instance,
+    VkPhysicalDevice physical, VkDevice device, PFN_vkGetInstanceProcAddr gipa,
+    PFN_vkGetDeviceProcAddr gdpa, NVSDK_NGX_Version version,
+    const NVSDK_NGX_Parameter* parameters) {
+  Enter(kInit);
+  return CallGameSrInit(instance, physical, device, [&] {
+    return real_init_ext2(id, path, instance, physical, device, gipa, gdpa, version, parameters);
+  });
+}
+inline NVSDK_NGX_Result NVSDK_CONV HookedInitProject(
+    const char* project, NVSDK_NGX_EngineType engine, const char* engine_version,
+    const wchar_t* path, VkInstance instance, VkPhysicalDevice physical, VkDevice device,
+    NVSDK_NGX_Version version, const NVSDK_NGX_FeatureCommonInfo* info) {
+  Enter(kInit);
+  return CallGameSrInit(instance, physical, device, [&] {
+    return real_init_project(project, engine, engine_version, path, instance, physical, device, version, info);
+  });
+}
+inline NVSDK_NGX_Result NVSDK_CONV HookedInitProjectExt(
+    const char* project, NVSDK_NGX_EngineType engine, const char* engine_version,
+    const wchar_t* path, VkInstance instance, VkPhysicalDevice physical, VkDevice device,
+    PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa, NVSDK_NGX_Version version,
+    const NVSDK_NGX_FeatureCommonInfo* info) {
+  Enter(kInit);
+  return CallGameSrInit(instance, physical, device, [&] {
+    return real_init_project_ext(project, engine, engine_version, path, instance, physical, device, gipa, gdpa, version, info);
+  });
+}
+inline NVSDK_NGX_Result NVSDK_CONV HookedRequirements(
+    const VkInstance instance, const VkPhysicalDevice physical,
+    const NVSDK_NGX_FeatureDiscoveryInfo* info, NVSDK_NGX_FeatureRequirement* out) {
+  Enter(kInit);
+  if (!InsideDirectCall()) NoteInstance(instance, physical, nullptr);
+  return real_requirements(instance, physical, info, out);
+}
+
+template <typename Invoke>
+inline NVSDK_NGX_Result CallGameSrShutdown(VkDevice device, Invoke invoke) {
+  if (InsideDirectCall() || game_sr_shutting_down) return invoke();
+  game_sr_shutting_down = true;
+  const auto leave = [](bool* guard) { *guard = false; };
+  const std::unique_ptr<bool, decltype(leave)> scope(&game_sr_shutting_down, leave);
+  // A worker may be in official Init and must be able to finish before the
+  // game invalidates the borrowed Core. Do not wait while holding an NGX turn.
+  GuardHook([&] {
+    MarkNativeDlaaRetiring(device);
+    RetireNativeDlaaWindows(device);
+    RetireNativeDlaaSession(device);
+  });
+  const ngx_serial::Call turn;
+  {
+    RuntimeLock lock(runtime_mutex);
+    GuardHook([&] { ShutdownNr(device); });
+  }
+  const auto result = invoke();
+  if (device == VK_NULL_HANDLE) native_dlaa_global_shutdown.store(false, std::memory_order_release);
+  return result;
+}
+
+inline NVSDK_NGX_Result NVSDK_CONV HookedShutdown() {
+  Enter(kShutdown);
+  return CallGameSrShutdown(VK_NULL_HANDLE, [] { return real_shutdown(); });
+}
+
+inline const detour_guard::Hook kInitHooks[] = {
+    {"NVSDK_NGX_VULKAN_Init", reinterpret_cast<void**>(&real_init),
+     reinterpret_cast<void*>(&HookedInit), &init_records[0]},
+    {"NVSDK_NGX_VULKAN_Init_Ext", reinterpret_cast<void**>(&real_init_ext),
+     reinterpret_cast<void*>(&HookedInitExt), &init_records[1]},
+    {"NVSDK_NGX_VULKAN_Init_Ext2", reinterpret_cast<void**>(&real_init_ext2),
+     reinterpret_cast<void*>(&HookedInitExt2), &init_records[2]},
+    {"NVSDK_NGX_VULKAN_GetFeatureRequirements",
+     reinterpret_cast<void**>(&real_requirements),
+     reinterpret_cast<void*>(&HookedRequirements), &init_records[3]},
+    {"NVSDK_NGX_VULKAN_Init_ProjectID", reinterpret_cast<void**>(&real_init_project),
+     reinterpret_cast<void*>(&HookedInitProject), &init_records[4]},
+    {"NVSDK_NGX_VULKAN_Init_ProjectID_Ext", reinterpret_cast<void**>(&real_init_project_ext),
+     reinterpret_cast<void*>(&HookedInitProjectExt), &init_records[5]},
+    {"NVSDK_NGX_VULKAN_Shutdown", reinterpret_cast<void**>(&real_shutdown),
+     reinterpret_cast<void*>(&HookedShutdown), &init_records[6]},
+    // The driver's Shutdown1 export is not the public SDK's one-argument
+    // function. Let the SDK's wrapper call it, with its own teardown data.
+};
 
 // Metadata exists before an evaluate selects the NR owner. Clean up every
 // Vulkan device, including auxiliary devices that never owned NR objects.
@@ -3652,6 +3904,7 @@ inline void OnDestroyDeviceContext(reshade::api::device* device) {
   {
     std::lock_guard lock(context_mutex);
     device_contexts.erase(destroyed);
+    game_sr_sessions.erase(destroyed);
     api_devices.erase(destroyed);
   }
   if (game_init_device.load(std::memory_order_relaxed) == destroyed) {
@@ -4016,14 +4269,29 @@ inline bool TryHookModule(HMODULE module, const std::wstring& module_path, bool 
           + NarrowPath(module_path.c_str()) + (is_core ? " (core)" : ""));
   // The Init capture sits on the core alone: that is where the game's NGX
   // Vulkan Init lands (plugins receive the core's forwarded calls).
-  if (is_core && init_hooked_core == nullptr) {
+  if (is_core && init_hooked_core.load(std::memory_order_acquire) == nullptr) {
     for (const detour_guard::Hook& hook : kInitHooks) {
       *hook.real = reinterpret_cast<void*>(GetProcAddress(module, hook.name));
     }
     size_t init_failed = 0;
     if (detour_guard::AttachAll(kInitHooks, &init_failed) != 0) {
-      init_hooked_core = module;
       init_hooked_image = detour_guard::ImageIdentity(module);
+      init_hooked_core.store(module, std::memory_order_release);
+      bool init_covered = false, incomplete = false;
+      for (size_t index : {0u, 1u, 2u, 4u, 5u}) {
+        const auto& hook = kInitHooks[index];
+        if (*hook.real == nullptr) continue;
+        incomplete |= hook.record->target == nullptr;
+        init_covered |= hook.record->target != nullptr;
+      }
+      if (init_covered && !incomplete) {
+        fully_observed_sr_init_core.store(module, std::memory_order_release);
+        // Borrowing needs evidence that we can retire before the game's
+        // last SDK owner shuts down, not only that its Init was observed.
+        if (init_records[6].target != nullptr && GetProcAddress(module, "NVSDK_NGX_VULKAN_Shutdown1") == nullptr) {
+          fully_observed_sr_core.store(module, std::memory_order_release);
+        }
+      }
     }
   }
   return true;
@@ -4070,8 +4338,10 @@ inline void Unhook() {
   for (int s = 0; s < kMaxNgxSlots; ++s) {
     if (slot_used[s]) ReleaseNgxSlot(kSlots, s);
   }
-  if (init_hooked_core != nullptr) {
-    const bool same_image = detour_guard::ImageIdentity(init_hooked_core) == init_hooked_image;
+  fully_observed_sr_core.store(nullptr, std::memory_order_release);
+  fully_observed_sr_init_core.store(nullptr, std::memory_order_release);
+  if (const auto core = init_hooked_core.exchange(nullptr, std::memory_order_acq_rel); core != nullptr) {
+    const bool same_image = detour_guard::ImageIdentity(core) == init_hooked_image;
     for (const detour_guard::Hook& hook : kInitHooks) {
       if (same_image) {
         NoteDetourRemoval(detour_guard::Detach(hook));
@@ -4079,7 +4349,6 @@ inline void Unhook() {
         detour_guard::Forget(hook);
       }
     }
-    init_hooked_core = nullptr;
   }
   failed_modules.clear();
   absent_modules.clear();

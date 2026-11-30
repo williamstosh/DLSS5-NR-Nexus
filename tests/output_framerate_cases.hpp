@@ -13,6 +13,83 @@ void RunOutputFramerateCases(const Check& check) {
   namespace rate = renodx::addons::dlss5::output_framerate;
   constexpr int64_t start = 1'000'000'000;
   constexpr int64_t step = 10'000'000;
+  {
+    // Two IDs between samples say how many were submitted, not which became
+    // visible. Only an observed sequence without missing IDs counts display.
+    rate::PresenterCadence counters;
+    constexpr int64_t tick = 100'000'000;
+    for (uint64_t i = 0; i <= 3; ++i) {
+      const auto now = start + static_cast<int64_t>(i) * tick;
+      counters.submitted.Observe(100 + 2 * i, now, false);
+      counters.displayed.Observe(100 + 2 * i, now, true);
+    }
+    check(std::abs(counters.submitted.Read(start + 3 * tick) - 20.) < 0.001
+          && counters.displayed.Read(start + 3 * tick) == 0.,
+        "missing display IDs do not turn physical submissions into a displayed FPS");
+    for (uint64_t i = 1; i <= 3; ++i) {
+      counters.displayed.Observe(106 + i, start + (3 + static_cast<int64_t>(i)) * tick, true);
+    }
+    check(std::abs(counters.displayed.Read(start + 6 * tick) - 10.) < 0.001,
+        "a continuous physical display sequence is independently measurable");
+    counters.displayed.Observe(109, start + 7 * tick, true);
+    check(std::abs(counters.displayed.Read(start + 7 * tick) - 10.) < 0.001
+          && counters.displayed.Read(start + 6 * tick + rate::PresenterCadence::STALE_NS + 1) == 0.,
+        "a repeated presentation statistic does not extend a stale output result");
+    counters.displayed.Observe({}, start + 8 * tick, true);
+    check(counters.displayed.Read(start + 8 * tick) == 0.,
+        "unavailable statistics revoke the display measurement");
+  }
+  {
+    rate::PresenterCadence rates;
+    constexpr int64_t tick = 20'000'000;
+    for (uint64_t i = 0; i <= 25; ++i) {
+      const auto now = start + static_cast<int64_t>(i) * tick;
+      // A scheduled generation with no extra accepted output stays unconfirmed.
+      rates.accepted.Observe(100 + i, 200 + i, now, true);
+    }
+    check(rates.accepted.Read(start + 25 * tick) == 0., "a generation request is not an accepted multiplier");
+    for (uint64_t i = 1; i <= 25; ++i) {
+      const auto now = start + static_cast<int64_t>(25 + i) * tick;
+      rates.accepted.Observe(125 + i, 225 + 2 * i, now, true);
+    }
+    check(rates.accepted.Read(start + 50 * tick) == 2. && rates.displayed.Read(start + 50 * tick) == 0.,
+        "a real extra native output gives the accepted multiplier, not displayed FPS");
+    rates.accepted.Observe(151, 0, start + 51 * tick, true);
+    check(rates.accepted.Read(start + 51 * tick) == 0., "lost exact presenter identity revokes the accepted multiplier");
+    for (uint64_t i = 0; i <= 25; ++i) {
+      const auto now = start + static_cast<int64_t>(52 + i) * tick;
+      rates.accepted.Observe(200 + i, 300 + 2 * i, now, false);
+    }
+    check(rates.accepted.Read(start + 77 * tick) == 0., "an unassociated output count cannot claim FG");
+  }
+  {
+    rate::NativeDisplayCadence display;
+    constexpr int64_t qpc_frequency = 10'000'000;
+    constexpr int64_t observed_delay = 100'000;
+    for (uint32_t i = 0; i <= 30; ++i) {
+      const rate::NativeDisplayStamp stamp{.present = 40u + i, .display_refresh = 80u + i,
+          .clock_refresh = 80u + i, .clock_qpc = i * 100'000 + qpc_frequency};
+      // Variable observer delay, duplicate polls and the backend submission
+      // counter have no bearing on intervals between displayed images.
+      display.Observe(stamp, stamp.clock_qpc + observed_delay + i * 2'000, qpc_frequency);
+      display.Observe(stamp, stamp.clock_qpc + observed_delay + i * 2'000 + 1, qpc_frequency);
+    }
+    check(std::abs(display.Read(13'100'000, qpc_frequency) - 100.) < .001,
+        "corresponding display and clock refreshes yield the real physical cadence");
+    display.Observe({.present = 70, .display_refresh = 110, .clock_refresh = 112, .clock_qpc = 13'100'000},
+                    13'200'000, qpc_frequency);
+    check(std::abs(display.Read(13'200'000, qpc_frequency) - 100.) < .001,
+        "later scheduler clock samples for an unchanged displayed image are not counted");
+    display.Observe({.present = 71, .display_refresh = 111, .clock_refresh = 112, .clock_qpc = 13'100'000},
+                    13'200'000, qpc_frequency);
+    check(display.Read(13'300'000, qpc_frequency) == 0., "a different clock refresh cannot time the displayed frame");
+    for (uint32_t i = 0; i <= 30; ++i) {
+      display.Observe({.present = 71u + 2u * i, .display_refresh = 111u + i, .clock_refresh = 111u + i,
+                       .clock_qpc = 14'000'000 + i * 100'000},
+                      14'100'000 + i * 100'000, qpc_frequency);
+    }
+    check(display.Read(17'100'000, qpc_frequency) == 0., "unsampled present IDs do not imply physical frames");
+  }
   rate::Stream stream;
   for (int64_t index = 0; index <= 200; ++index) {
     stream.Observe(rate::Source::XEFG_STATUS, 1, 2, start + index * step, 3, 4, 3);

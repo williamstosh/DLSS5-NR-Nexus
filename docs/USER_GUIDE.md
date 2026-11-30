@@ -91,11 +91,22 @@ There are four main tabs: **Quality, Multi-Pass, Diagnostics and Advanced**. **M
 
 Compare off/on with **Neural Rendering/F6**. **Auto** is the base model default before applying a profile. Compatible runtime **310.9.16.0** supports **A (Legacy)/B (Small FP8)** for comparing appearance and cost.
 
-The F6 toggle and six quick profiles stay at the top, followed by three always-visible sections. **Core quality** orders model, strength, working resolution/scale and upsampling, with current Pass 1 size evidence. **Processing & compatibility** contains **Hook point** (processing location), depth/motion and HUD options for Present, and collapsed low-frequency HDR and FG options. **Appearance & result** keeps common model styling controls visible, with the four advanced result groups available to expand as needed.
+The F6 toggle and six quick profiles stay at the top, followed by three always-visible sections. **Core quality** orders model, strength, working resolution/scale and upsampling, with current Pass 1 size evidence. **Processing & compatibility** contains **Hook point** (processing location), depth/motion and HUD options for Present, and collapsed low-frequency HDR options. The unreleased [Frame generation tab](#en-frame-generation) groups FG controls. **Appearance & result** keeps common model styling controls visible, with the four advanced result groups available to expand as needed.
 
 Choose a location for your goal: **Upscaled**, after game DLSS output, is useful for initial look comparisons. **Render** runs before DLSS upscaling to compare smaller inputs; **Present** processes the finished game frame before ReShade effects. With Ray Reconstruction, Render uses the compatible Upscaled route. Present defaults to Keep the HUD; compare UI correction or Upscaled if HUD elements still change.
 
 **Style, Local tone, Model structure and Character/skin** shape generation; **Adjust NR's look** shapes its result. Use both together. See [parameter reference](#en-parameters) for defaults.
+
+<a id="en-frame-generation"></a>
+#### Frame generation: inspect the selected engine and the current window
+
+In the unreleased build, use **Frame generation** as its own tab. It separates saved settings from the engine actually attached to this window. Changing the attached engine, or enabling frame generation for a window that was created without it, requires a game restart. The warning stays on the relevant control until the setting is reverted or the new window adopts it. If a game or OptiScaler already owns presentation, **Provide inputs to external FG** controls only Nexus’s contribution on a supported route. **External frame input submitted** confirms the handoff, while the external generator’s use of the input and actual display remain unconfirmed.
+
+AMD FSR remains the default independent engine; it inserts at most one frame between adjacent game frames. Where the Intel device and window support it, **Intel XeSS-FG generated frames** sets the number to insert, with one by default. **XeLL output FPS limit** counts game and generated frames together, and zero adds no limit. It is available only when the window exposes a verified timing point for XeLL; a disabled control is not an active limiter. These settings do not change the game's built-in FG or OptiScaler settings.
+
+**AMD FSR frame pacing** tunes the timing of Nexus’s own FSR output. Vulkan provides **Pacing safety margin** (default **0.1 ms**, range 0–1) and **Pacing variance factor** (default **0.1**, range 0–1). DX11 and DX12 also offer **Allow hybrid sleep** (off), **Hybrid spin** (2 timer units, range 0–10, used with hybrid sleep) and **Use fence event waits** (off). While FSR is running, changes wait until it stops. Turn it off and on, or restart the game if required for the window, then check **Applied to this window**.
+
+The unreleased **F11** monitor keeps one **Game FPS** readout. It uses measured output FPS when the current display chain reports reliable display timing, and otherwise shows the game's base rate. The **Frame generation** tab lists the base rate, submitted rate and measured output separately. Extra frames accepted by the driver can confirm a generation multiplier without confirming the display rate.
 
 <a id="en-multipass"></a>
 #### Multi-Pass: combine up to four passes
@@ -188,7 +199,7 @@ Read NR status, reasons, dimensions, GPU cost and reporting here. Address status
 - It accepts no gameplay mouse/keyboard input. Press **Home** to open ReShade, then move, resize or lock position/size. Dragging saves a custom position.
 - **Compact/Details** show NR state, GPU cost, FPS and FG status; Details adds pass costs and issues. Changing the view or trends fits content once. Manual resizing retains your size preference; **Fit to content** recalculates it on demand. The pass chain shows stage, configured model and actual size. Either view can show optional **Trends** for the last **10/30/60 seconds**; select FPS, frame interval (ms), NR GPU or individual pass GPU curves.
 - Changing hook point, pass count, model or working ratio starts a new trend segment while retaining earlier valid history. Gaps remain empty and old GPU samples are never presented as current for the new configuration.
-- The top summary, monitor and FPS curve prefer a matching **output-FPS** counter or estimate when it can include generated frames. Otherwise they use the current runtime's **Present callback cadence**, then **ImGui update cadence**. **Game FPS** in F11 reflects the game's own frame cadence before FG. Check FG status separately. Hover for the current source; source changes restart the corresponding curve. Frame-interval curves retain actual callback intervals. GPU curves use raw completed timing samples, grouped into **50 ms** buckets that preserve peaks and leave missing data empty.
+- The top summary and FPS curve prefer a matching **output-FPS** counter or estimate when it can include generated frames. Otherwise they use the current runtime's **Present callback cadence**, then **ImGui update cadence**. **Game FPS** in F11 reflects the game's own frame cadence before FG. Check FG status separately. Hover for the current source; source changes restart the corresponding curve. Frame-interval curves retain actual callback intervals. GPU curves use raw completed timing samples, grouped into **50 ms** buckets that preserve peaks and leave missing data empty.
 - Under **Advanced → Runtime monitor**, set **background opacity from 0–100%, default 80%**. Only backgrounds fade; text and graphs stay clear. The monitor's **Position** menu shares nine anchors, custom placement, Fit to content and reset with Advanced; Advanced also offers horizontal/vertical offsets in UI pixels. Dragging switches back to a custom position.
 
 Across stages, NR GPU shows a **reference sum** only when every stage group has recent valid samples with matching configuration, device, source, display conditions and queue. Each stage group's total span is counted once, including its shared work. This describes recent cost rather than same-frame end-to-end latency. Otherwise, read individual pass data; missing measurements and passes that did not run are shown separately.
@@ -306,6 +317,11 @@ The add-on reports locations available through the actual input path. Standalone
 | --- | --- | --- |
 | Independent frame generation | **Off** / On | In compatible DX11 Bridge, DX12 and Vulkan windows, Nexus can insert an intermediate frame without game FG, even with NR off. Turn it on and restart the game. An existing FG provider stays in control. Interpolation can add input lag. |
 | Depth and motion | **Optional** / Required / Never | Optional uses matching game depth and motion first. On compatible paths, missing data is estimated from consecutive frames when possible, with neutral inputs as a fallback. Required skips frames without matching game inputs. Never always uses neutral inputs. |
+| Independent FG engine | **AMD FSR** / Intel XeSS-FG | Unreleased. In supported DX11 and DX12 windows, choose the engine Nexus owns and restart the game. Intel XeSS-FG does not require OptiScaler. An existing game or external frame generator keeps control. |
+| Motion estimator | **AMD FidelityFX** / NVIDIA Optical Flow | Unreleased. Choose how Nexus estimates motion when it cannot use the game motion vectors. AMD works across compatible GPUs. Game motion takes priority when valid. Motion settings show controls for the selected estimator and preserve settings for the other estimator. Next to the selector, **Motion vectors** shows what NR and independent FG actually used, separately. An unconfirmed source does not mean the selected estimator was used. |
+| NVIDIA Optical Flow analysis size | **Compatible (960 pixels)** / Half source / Original source / Custom source scale / Fixed width | Unreleased. The default limits analysis to the compatible 960-pixel width. Half and Original use the active source area. Set a custom percentage with the slider and release or confirm to apply; use Fixed width to enter a pixel cap. The actual size may be adjusted in both axes to fit the device’s limits while keeping the aspect ratio. Check the current grid and analysis dimensions in Motion settings. The Quality / **Balanced** / Performance preset, output grid (**4 × 4** by default) and temporal hints (**on** by default) can be adjusted independently; only supported grid sizes apply. |
+| AMD analysis detail | **Standard** / Fine | Unreleased. Standard keeps the original motion-analysis grid (960 × 544 for full 4K). Fine uses a larger grid there (1280 × 720) and may take more GPU time. Finer analysis does not guarantee better motion in every scene. This changes only estimated AMD motion, not output or NR resolution. Diagnostics shows the actual grid and active source area after AMD motion has been submitted. |
+| AMD analysis size / width | **Use preset** / Half source / Original source / Custom source scale / Fixed width | Unreleased. The default preserves Standard/Fine. Half and Original analyze the active source area at half or original dimensions, aligned to 8 pixels. The custom percentage slider previews locally and applies once released or confirmed; each axis is at least 64 pixels. Fixed width accepts 64–16384 pixels, or 0 for the selected preset; the source is never deliberately enlarged. These are Nexus sampling policies, not AMD SDK quality modes. A failed custom allocation falls back to the compatible Standard grid. Motion settings and Diagnostics report the actual grid and source crop after real AMD motion delivery. Changing size rebuilds only the estimator when safe; output and NR resolution stay unchanged. |
 | Keep the HUD | **On** | Uses model UI correction for the presented frame. If HUD elements still change, compare Upscaled instead. |
 | Frame encoding | **Auto** / SDR / HDR10 / scRGB | Auto uses swapchain colour-space evidence. Override only for incorrect declarations. |
 | HDR paper white | **0**, **0–1000 nits** | Zero follows a loaded, tone-mapping RenoDX HDR mod's game brightness, otherwise Windows SDR content brightness. A positive value overrides it. |
@@ -707,11 +723,22 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 用 **Neural Rendering／F6** 比较关／开。**Auto** 是未应用方案时的基础模型默认值；兼容的 **310.9.16.0** 运行时支持 **A（Legacy）／B（Small FP8）**，可比较两者外观和成本。
 
-顶部保留 F6 开关与六个快速方案，画质页分为三个常开区：**核心画质**按模型、强度、工作分辨率／比例与上采样排列，并显示第 1 层当前尺寸证据；**处理与兼容性**包含**介入点（Hook point，即处理位置）**，Present 下显示深度／运动与 HUD 选项，低频 HDR 与 FG 选项折叠；**外观与结果**常显模型风格等常用控件，结果的四个高级分组继续按需展开。
+顶部保留 F6 开关与六个快速方案，画质页分为三个常开区：**核心画质**按模型、强度、工作分辨率／比例与上采样排列，并显示第 1 层当前尺寸证据；**处理与兼容性**包含**介入点（Hook point，即处理位置）**，Present 下显示深度／运动与 HUD 选项，低频 HDR 选项折叠，未发布开发版的 FG 控件归[补帧](#zh-frame-generation)页；**外观与结果**常显模型风格等常用控件，结果的四个高级分组继续按需展开。
 
 按用途选择位置：**Upscaled** 在游戏 DLSS 输出后处理，适合先比较 NR 外观。**Render** 在 DLSS 放大前处理，可比较较小输入的成本；**Present** 处理游戏完成后、ReShade 效果前的画面。Ray Reconstruction 开启时，Render 使用兼容的 Upscaled 路径。Present 默认保留 HUD，仍受影响时可比较 UI 修正或改用 Upscaled。
 
 **风格、局部色调、模型结构、人物／皮肤**决定模型生成的外观；**调整 NR 的外观**塑造它生成的结果，两组控件可配合使用。各项默认值见[参数参考](#zh-parameters)。
+
+<a id="zh-frame-generation"></a>
+#### 补帧：查看所选引擎和当前窗口
+
+未发布的开发版有独立**补帧**页签，分开显示已保存的设置与当前窗口实际接入的引擎。更换引擎，或窗口创建时未装配补帧而现在开启，需要重启游戏。对应控件会持续提示，改回当前值或新窗口采用设置后才撤下。若游戏或 OptiScaler 已经负责出画，**向外部补帧提供输入**只控制 Nexus 在可用路径上的供帧。**已向外部补帧提交输入**表示 Nexus 已经提交，外部补帧方是否使用、生成画面是否实际显示仍未确认。
+
+默认独立引擎仍是 AMD FSR，每对相邻游戏帧最多插入一张。设备和窗口支持时，可在 **Intel XeSS-FG 生成帧数**选择插入多少张，默认为一张。**XeLL 输出帧率上限**限制基础帧和生成帧的合计，设为 0 不设限。只有窗口提供经确认可用的 XeLL 时点才可启用；灰色控件不代表已经限帧。不改游戏自带 FG 或 OptiScaler 的设置。
+
+**AMD FSR 帧节奏**调节 Nexus 自有 FSR 的出画时机。Vulkan 可调**帧节奏预留时间**（默认 **0.1 毫秒**，可调 0–1）和**帧节奏波动系数**（默认 **0.1**，可调 0–1）。DX11 和 DX12 另可调**允许混合休眠**（默认关）、**混合忙等**（默认 2 个计时器单位，可调 0–10，启用混合休眠后生效）、**通过栅栏事件等待**（默认关）。FSR 运行中修改，待它停止后应用。关闭再开启，或按窗口要求重启游戏，然后查看是否**已应用于当前窗口**。
+
+未发布开发版的 **F11** 只有一个**游戏帧率**读数：当前显示链有可信计时就用实测输出帧率，否则显示游戏基础帧率。**补帧**页签分别列出基础帧率、提交帧率和实测输出。驱动实际接受了额外帧时可以确认补帧倍率，但不能据此确认实显帧率。
 
 <a id="zh-multipass"></a>
 #### 叠层：组合最多四层
@@ -803,7 +830,7 @@ DX11／DX12 支持跨 Render／Upscaled 阶段独立尺寸，以及同一 Render
 - **F8** 默认循环精简、详细、精简＋趋势、详细＋趋势四种模式；可改绑或取消。F8 与宿主快捷键冲突时会提示，不会屏蔽游戏或 Steam 输入。
 - 游戏中不接收鼠标或键盘输入；按 **Home** 打开 ReShade 主菜单后可拖动、缩放、锁定位置与尺寸。拖动后记忆自定义位置。
 - **精简／详细（Compact／Details）**显示 NR 状态、GPU 开销、帧率和 FG 状态；详细视图增加逐层开销与异常。切换视图或趋势时自动适应一次，手动缩放后保留尺寸偏好；也可主动点击**适应内容**。逐层链显示渲染、超分后、呈现等位置、模型配置和实际尺寸。两种视图均可选开**趋势（Trends）**，查看最近 **10／30／60 秒**，并选择帧率、帧间隔（ms）、NR GPU 或各 Pass GPU 曲线。
-- 顶部、监视器和帧率曲线优先使用当前窗口可计入生成帧的**输出 FPS** 计数或估算。暂不可用时使用当前运行时的 **Present 回调节奏**，再回退到 **ImGui 更新节奏**。F11 的**游戏帧率**反映补帧前的游戏帧节奏。补帧状态单独查看。悬停数值可查看当前来源，切换来源时重新开始相应曲线。帧间隔曲线保留实际回调间隔；GPU 曲线使用已完成的原始计时样本，以 **50 ms** 分桶并保留峰值，缺测时留空。
+- 顶部摘要和帧率曲线优先使用当前窗口可计入生成帧的**输出 FPS** 计数或估算。暂不可用时使用当前运行时的 **Present 回调节奏**，再回退到 **ImGui 更新节奏**。F11 的**游戏帧率**反映补帧前的游戏帧节奏。补帧状态单独查看。悬停数值可查看当前来源，切换来源时重新开始相应曲线。帧间隔曲线保留实际回调间隔；GPU 曲线使用已完成的原始计时样本，以 **50 ms** 分桶并保留峰值，缺测时留空。
 - 切换介入点、Pass 数量、模型或工作比例时，趋势会记录新的配置代次并保留前一段有效历史；无效区间显示为空缺，不把旧 GPU 样本当作当前配置。
 - **高级 → 运行时监视器**可设置 **0–100% 背景不透明度，默认 80%**；仅背景变淡，文字和曲线保持清晰。监视器内的**位置**菜单与高级页共用九宫格、自定义、适应内容和重置操作；高级页还可用水平／垂直偏移微调（UI 像素）。拖动会切回自定义位置。
 
@@ -922,6 +949,11 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | --- | --- | --- |
 | 独立帧生成 | **关** / 开 | 在兼容的 DX11 Bridge、DX12 和 Vulkan 窗口，Nexus 可以自行插入一张中间帧，关闭 NR 也能使用。开启后重启游戏。已有帧生成插件或游戏自身的 FG 时，仍由它们负责出画。插帧可能增加操作延迟。 |
 | 深度与运动 | **Optional／可选**；Required／必需；Never／从不 | 可选模式优先使用匹配的游戏深度和运动。兼容路径会先尝试从连续画面估算缺失项，再回退到中性输入。必需在缺少匹配的游戏数据时跳过。选「从不」时始终使用中性输入。 |
+| 独立帧生成引擎 | **AMD FSR** / Intel XeSS-FG | 尚未发布。在支持的 DX11 和 DX12 窗口中选择 Nexus 自有的补帧引擎，重启游戏后生效。Intel XeSS-FG 无需 OptiScaler。游戏或其他插件已有补帧时，仍由原来的补帧方负责。 |
+| 运动估算器 | **AMD FidelityFX** / NVIDIA Optical Flow | 尚未发布。游戏自身的运动矢量无法使用时，可选择 Nexus 的估算方式。AMD 适用于兼容的显卡。有效的游戏运动矢量优先。运动设置只显示所选估算器的专属控件，切回保留旧值。选择器旁的**运动矢量**分别显示 NR 和独立补帧实际使用的来源；未确认时不会把选项当成实际来源。 |
+| NVIDIA Optical Flow 分析尺寸 | **兼容（960 像素）**／源画面一半／源画面原尺寸／自定义源比例／固定宽度 | 尚未发布。默认为兼容的 960 像素分析宽度上限。一半和原尺寸按源画面有效区域计算；自定义比例在松开滑块或确认后应用，也可在固定宽度中直接输入像素上限。实际尺寸可能按宽高一起缩放以符合设备限制并保留画面比例。在运动设置查看当前网格和分析尺寸。精度／**均衡**／性能档位、输出网格（默认 **4 × 4**）及默认开启的时序提示可分别调整；只有设备支持的网格可生效。 |
+| AMD 分析精细度 | **标准**／精细 | 尚未发布。标准沿用原运动分析网格（完整 4K 为 960 × 544）；精细使用更大的网格（完整 4K 为 1280 × 720），可能增加 GPU 用时，并不保证每个场景的估算都更准确。只改变 AMD 估算的运动矢量，不改变输出或 NR 分辨率。实际提交 AMD 估算后，诊断页显示网格和源画面有效范围。 |
+| AMD 分析尺寸／宽度 | **使用预设**／源画面一半／源画面原尺寸／自定义源比例／固定宽度 | 尚未发布。默认沿用标准／精细档。按源比例时，以有效源区域的宽高一半或原尺寸分析并对齐到 8 像素；自定义百分比滑块仅在松开或确认时应用，每轴至少 64 像素；固定宽度可输入 64–16384，0 沿用所选预设，不主动放大源图。这些是 Nexus 的取样策略，不是 AMD SDK 的质量开关。所选网格分配失败时回退兼容的标准网格；实际交付 AMD 运动后，运动设置及诊断显示本局网格和源裁切。只在资源安全时重建估算器，不改变输出或 NR 分辨率。 |
 | 保留 HUD | **开** | 请求模型修正已经包含 HUD 的呈现帧，HUD 仍有变化时可改用 Upscaled。 |
 | 帧编码 | **Auto**／SDR／HDR10／scRGB | Auto 根据交换链色彩空间证据判断，只有错误声明时才覆盖。 |
 | HDR 纸白 | **0**，**0–1000 nits** | 0 跟随已加载且进行色调映射的 RenoDX HDR Mod 的游戏亮度，否则用 Windows SDR 内容亮度；正数覆盖。 |

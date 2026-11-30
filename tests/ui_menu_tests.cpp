@@ -18,6 +18,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -104,6 +105,18 @@ inline void ObservedTextDisabled(const char* fmt, ...) {
   va_end(args);
   rendered_text.push_back({.text = text, .rect = ImRect(GetItemRectMin(), GetItemRectMax()), .window = GetCurrentWindow()});
 }
+inline void ObservedTextColored(const ImVec4& color, const char* fmt, ...) {
+  va_list args;
+  va_start(args, fmt);
+  va_list copy;
+  va_copy(copy, args);
+  char text[4096];
+  std::vsnprintf(text, sizeof(text), fmt, copy);
+  va_end(copy);
+  TextColoredV(color, fmt, args);
+  va_end(args);
+  rendered_text.push_back({.text = text, .rect = ImRect(GetItemRectMin(), GetItemRectMax()), .window = GetCurrentWindow()});
+}
 inline void ObservedTextWrapped(const char* fmt, ...) {
   va_list args;
   va_start(args, fmt);
@@ -138,6 +151,7 @@ inline BOOL WINAPI Foreground(HWND window) {
 #define TextUnformatted ObservedTextUnformatted
 #define Text            ObservedText
 #define TextDisabled    ObservedTextDisabled
+#define TextColored     ObservedTextColored
 #define TextWrapped     ObservedTextWrapped
 #define TextV           ObservedTextV
 #define OpenClipboard clipboard_fixture::Open
@@ -164,6 +178,7 @@ inline BOOL WINAPI Foreground(HWND window) {
 #undef TextUnformatted
 #undef Text
 #undef TextDisabled
+#undef TextColored
 #undef TextWrapped
 #undef TextV
 #define IMGUI_VERSION_NUM 19250
@@ -233,7 +248,7 @@ void ImGuiTestEngineHook_ItemAdd(ImGuiContext* context, ImGuiID id, const ImRect
   }
   // BeginCombo does not emit ItemInfo in the pinned ImGui version.
   if (context->CurrentWindow != nullptr && !context->CurrentWindow->IDStack.empty()) {
-    for (const char* label : {"##model", "##theme", "##resolution", "##adaptive_levels"}) {
+    for (const char* label : {"##model", "##theme", "##resolution", "##adaptive_levels", "##nr_pages"}) {
       if (id == context->CurrentWindow->GetID(label)) {
         items[id].label = label;
       }
@@ -542,6 +557,7 @@ int main() {
     ui::StatusSummaryFields summary_fields;
     bool hud_fixture = false;
     bool independent_hud_fixture = false;
+    reshade::api::effect_runtime* overlay_runtime_fixture = nullptr;
     ui::MonitorState synthetic_monitor_state;
     const auto frame = [&](const ui::StatusCard* diagnostic_case = nullptr) {
       items.clear();
@@ -566,7 +582,7 @@ int main() {
       }
       const auto panel_start = std::chrono::steady_clock::now();
       if (hook_editor_fixture) {
-        runtime::DrawSectionHookPoint(ui::kModernText, false);
+        runtime::DrawSectionHookPoint(ui::kModernText, overlay_runtime_fixture, false);
         runtime::stage_edit::Draw();
       } else if (fg_route_fixture) {
         runtime::DrawFgRoute(false, fg_route_detailed);
@@ -595,7 +611,7 @@ int main() {
             ImVec2(280.f, io.DisplaySize.y - 20.f), IM_COL32(13, 34, 48, 255));
         ImGui::GetBackgroundDrawList()->AddText(ImVec2(28.f, io.DisplaySize.y - 46.f),
             IM_COL32(120, 155, 180, 255), "Synthetic host frame");
-        runtime::OnHudOverlay(nullptr);
+        runtime::OnHudOverlay(overlay_runtime_fixture);
       } else if (preset_fixture) {
         if (preset_latin_font) ImGui::PushFont(latin_only_font, font_size);
         runtime::RefreshUiLanguage();
@@ -644,7 +660,7 @@ int main() {
         ui::PushPanelTheme(theme);
         runtime::DrawRuntimeStatus(*diagnostic_case);
       } else {
-        runtime::OnOverlay(nullptr);
+        runtime::OnOverlay(overlay_runtime_fixture);
         if (hud_fixture) {
           // Font/mesh preparation can exceed a real Toast's lifetime. Capture
           // its initial visible phase without changing production timing.
@@ -1477,19 +1493,20 @@ int main() {
           "diagnostic deduplication discarded fault details");
     frame();
     frame();
-    for (int page = 0; page < 4; ++page) {
+    for (int page = 0; page < static_cast<int>(ui::independent_fg_panel::kPageOrder.size()); ++page) {
+      const int page_id = static_cast<int>(ui::independent_fg_panel::PageAt(page));
       click(find(ui::text::kMenuPages[page]));
-      check(runtime::ui_menu_page == page, "category navigation failed");
+      check(runtime::ui_menu_page == page_id, "stable category navigation failed");
       const Item expand = find("expand_all");
       const Item collapse = find("collapse_all");
       check(std::abs(expand.rect.Min.y - collapse.rect.Min.y) <= 0.5f,
             "page tools share one row");
       Item last = collapse;
-      if (page != 2) {
+      if (page_id != static_cast<int>(ui::independent_fg_panel::Page::DIAGNOSTICS)) {
         last = find("reset_page");
         check(std::abs(last.rect.Min.y - collapse.rect.Min.y) <= 0.5f, "page reset shares the fold toolbar row");
         click(last);
-        check(!find("cancel_page_reset").disabled, "three pages share an accessible reset confirmation");
+        check(!find("cancel_page_reset").disabled, "each editable page has an accessible reset confirmation");
         io.AddKeyEvent(ImGuiKey_Escape, true);
         frame();
         io.AddKeyEvent(ImGuiKey_Escape, false);

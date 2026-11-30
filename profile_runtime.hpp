@@ -818,7 +818,7 @@ inline void RequestReset(int target, bool restore_official = false, bool clear_c
     reset_notice = "Another profile action is pending. Reset was not started.";
     return;
   }
-  if (target < 0 || target > 3 || !ResetWritable()) {
+  if (target < 0 || target > 4 || !ResetWritable()) {
     reset_error.clear();
     reset_notice = "Reset unavailable: profile storage or game configuration is read-only.";
     return;

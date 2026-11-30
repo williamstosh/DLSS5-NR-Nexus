@@ -4497,6 +4497,61 @@
       }
     ]
   },
+  "intel_xess": {
+    "version": "3.0.2",
+    "commit": "8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0",
+    "repository": "https://github.com/intel/xess",
+    "raw_url": "https://raw.githubusercontent.com/intel/xess",
+    "directory": "intel-xess-v3.0.2",
+    "files": [
+      {
+        "path": "bin/libxess_fg.dll",
+        "sha256": "EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762C0FE8CB8E375AB27",
+        "pe_version": "1.3.1.78",
+        "api_version": "1.3.1"
+      },
+      {
+        "path": "bin/libxell.dll",
+        "sha256": "D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7",
+        "pe_version": "1.3.2.10",
+        "api_version": "1.3.2"
+      },
+      {
+        "path": "inc/xess_fg/xefg_swapchain.h",
+        "sha256": "39F20FC1EEF0B5D3FD41E25A2C5C04734D1A2CBDCF3F3DA1C86CEFEF181CE976"
+      },
+      {
+        "path": "inc/xess_fg/xefg_swapchain_d3d12.h",
+        "sha256": "1AA9A1C31214AAEFB2C4CA4FD3BCE29A166C8384148466D69F679EA554CF2DBC"
+      },
+      {
+        "path": "inc/xell/xell.h",
+        "sha256": "0A65A677001EDF473156E6ED1D6CF97150FA12FF9930811BBAF4613B080C11B2"
+      },
+      {
+        "path": "inc/xell/xell_d3d12.h",
+        "sha256": "E3B07F2F3ADC317416A6AAA2343AE9B56C7707A34BB0E56FBEFEA14463A76BCE"
+      }
+    ]
+  },
+  "nvidia_ngx": {
+    "commit": "a291cc7d2cc642a51566f3dfd5376f635cd1b284",
+    "repository": "https://github.com/NVIDIA/DLSS.git",
+    "raw_url": "https://raw.githubusercontent.com/NVIDIA/DLSS",
+    "directory": "nvidia-ngx-a291cc7",
+    "files": [
+      {
+        "path": "lib/Windows_x86_64/x64/nvsdk_ngx_s.lib",
+        "sha256": "36EAB29264C2A06456BA8415F20086AEA36F0CBB314D020085CB288CC06BB9AE",
+        "git_blob": "3a6fe22cddaf8e0b961d0b2e48b3596db80b0632"
+      },
+      {
+        "path": "lib/Windows_x86_64/x64/nvsdk_ngx_s_dbg.lib",
+        "sha256": "818DC64EE12ABE425CC3A427123088C79417D39F170310314994B90ADA886EB0",
+        "git_blob": "584bba462116f18793eb569f567e32df5798d58e"
+      }
+    ]
+  },
   "packages": [
     {
       "id": "Microsoft.ML.OnnxRuntime.DirectML",
@@ -4565,6 +4620,16 @@
     "torchvision": "0.24.1+cpu"
   },
   "redistributables": [
+    {
+      "source": "intel-xess-v3.0.2/bin/libxess_fg.dll",
+      "package": "nexus-temporal/libxess_fg.dll",
+      "sha256": "EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762C0FE8CB8E375AB27"
+    },
+    {
+      "source": "intel-xess-v3.0.2/bin/libxell.dll",
+      "package": "nexus-temporal/libxell.dll",
+      "sha256": "D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7"
+    },
     {
       "source": "fidelityfx-v1.1.4/PrebuiltSignedDLL/amd_fidelityfx_dx12.dll",
       "package": "nexus-temporal/nexus-ffx-dx12.dll",
@@ -4638,6 +4703,16 @@
     ]
   },
   "licenses": [
+    {
+      "source": "third_party/temporal/IntelXeSS/LICENSE.txt",
+      "package": "licenses/temporal/IntelXeSS/LICENSE.txt",
+      "sha256": "784BE42C39A4A4D03CF85D88E15E59D75828FCA773CE45B8DBFFFBD7EAF208DF"
+    },
+    {
+      "source": "third_party/temporal/IntelXeSS/third-party-programs.txt",
+      "package": "licenses/temporal/IntelXeSS/third-party-programs.txt",
+      "sha256": "E8D8899DBFC4DE0E8CA25560BE9358E03C1405D7C956D20A1838C3C709B9B51C"
+    },
     {
       "source": "third_party/temporal/DepthAnythingV2/LICENSE",
       "package": "licenses/temporal/DepthAnythingV2/LICENSE",
