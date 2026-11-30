@@ -142,7 +142,16 @@ if ($usesNativeNgx) {
     }
 }
 if ($BridgeCase -and $Suite -notcontains 'bridge-motion') { throw '-BridgeCase requires -Suite bridge-motion (or all).' }
-if (@($Suite | Where-Object { $_ -in @('vulkan-control-mask','fg-native','bridge-motion','look-motion-ring') }).Count -gt 0) {
+$productionHeaderSuites = @('vulkan-control-mask','fg-native','bridge-motion','look-motion-ring')
+if (@($Suite | Where-Object { $_ -in $productionHeaderSuites }).Count -gt 0) {
+    # The add-on headers include Intel's public types even when the fixture
+    # mocks SDK calls. Use the actual Publishing/Release compiler input.
+    $productionInputs = Get-TestProjectInputs $BuildProject $SourceRoot $HostRoot $ShaderIncludeDirectory
+    $standaloneXeFgInclude = $productionInputs.Includes | Where-Object {
+        (Test-Path -LiteralPath (Join-Path $_ 'xell/xell_d3d12.h') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $_ 'xess_fg/xefg_swapchain_d3d12.h') -PathType Leaf)
+    } | Select-Object -First 1
+    if (-not $standaloneXeFgInclude) { throw 'The Release build project does not expose the XeFG and XeLL headers. Configure the current project first.' }
     if (-not $PSBoundParameters.ContainsKey('VulkanIncludeDirectory') -and -not $env:VULKAN_SDK) {
         $VulkanIncludeDirectory = & (Join-Path $PSScriptRoot 'setup-vulkan-headers.ps1')
     }
@@ -237,10 +246,10 @@ foreach ($item in $Suite) {
         $link += @('user32.lib','d3dcompiler.lib','psapi.lib')
     }
     if ($item -in $dependencyCheckedSuites -or $item -in @('branding','sdr-policy','hdr-policy','scope','stage-plan','control-mask','temporal-guides')) { $link = @() }
-    if ($item -in @('fg-native','look-motion-ring','bridge-motion','vulkan-control-mask')) {
+    if ($item -in $productionHeaderSuites) {
         if (-not (Test-Path -LiteralPath "$ShaderIncludeDirectory/embed/shaders.h")) { throw 'Build new shaders first.' }
         $arguments += @('/bigobj','/Gy','/Gw','/DNDEBUG','/DRESHADE_ADDON=1',
-            "/I$ShaderIncludeDirectory", "/I$HostRoot/external/DLSS/include",
+            "/I$standaloneXeFgInclude", "/I$ShaderIncludeDirectory", "/I$HostRoot/external/DLSS/include",
             "/I$HostRoot/external/json/include", "/I$HostRoot/external/frozen/include", "/I$HostRoot/external/gtl/include")
         $automaticNativeDev = $item -eq 'fg-native' -and @($NativeCase | Where-Object {
             $_ -in @('inline-restore-roi','nr-edit-reuse-contracts','nr-edit-reuse-native-contracts','native-frame-source',
