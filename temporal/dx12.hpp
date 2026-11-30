@@ -103,6 +103,7 @@ struct Context {
   struct CameraSample {
     camera::FrameId frame;
     uint32_t x = 0, y = 0, width = 0, height = 0;
+    bool missed_cutoff = false;
   };
   std::unique_ptr<camera::D3D12Gather> camera_gather;
   std::array<CameraSample, camera::D3D12Gather::SLOT_COUNT> camera_samples;
@@ -428,6 +429,25 @@ struct Context {
     return true;
   }
 
+  void RecoverCameraPredecessor(camera::FrameId previous, const CameraSample& current, bool missed_only) {
+    if (previous.sequence == 0 || camera_tracker->HasAnchor(previous, current.width, current.height)) return;
+    for (uint32_t i = 0; i < camera_samples.size(); ++i) {
+      auto& sample = camera_samples[i];
+      if (sample.frame != previous || (missed_only && !sample.missed_cutoff)
+          || sample.x != current.x || sample.y != current.y
+          || sample.width != current.width || sample.height != current.height) continue;
+      camera::SampleBatch completed;
+      const auto outcome = camera_gather->Read(i, previous, &completed);
+      if (outcome != camera::Readback::PENDING) sample = {};
+      if (outcome == camera::Readback::READY) {
+        camera_tracker->RecoverCompletedPredecessor(previous, {.previous = completed.previous,
+            .current = completed.current, .width = current.width, .height = current.height,
+            .samples = completed.tracks}, completed.depth_domain);
+      }
+      return;
+    }
+  }
+
   bool ReadCamera(uint64_t epoch, uint64_t source_sequence, CameraEstimateDx12* output,
                   CameraReadStatusDx12* status = nullptr, CameraDepthMapDx12* depth_map = nullptr) {
     using Stage = CameraReadStageDx12;
@@ -451,7 +471,10 @@ struct Context {
       if (sample.frame != expected) continue;
       camera::SampleBatch batch;
       const auto state = camera_gather->Read(i, expected, &batch);
-      if (state == camera::Readback::PENDING) return finish(Stage::PENDING);
+      if (state == camera::Readback::PENDING) {
+        sample.missed_cutoff = true;
+        return finish(Stage::PENDING);
+      }
       const auto actual = sample;
       sample = {};
       switch (state) {
@@ -462,22 +485,7 @@ struct Context {
         case camera::Readback::PENDING: return finish(Stage::PENDING);
       }
       if (batch.current != expected) return finish(Stage::WRONG_FRAME);
-      if (!camera_tracker->HasAnchor(batch.previous, actual.width, actual.height)) {
-        for (uint32_t prior = 0; prior < camera_samples.size(); ++prior) {
-          auto& predecessor = camera_samples[prior];
-          if (predecessor.frame != batch.previous || predecessor.x != actual.x || predecessor.y != actual.y
-              || predecessor.width != actual.width || predecessor.height != actual.height) continue;
-          camera::SampleBatch completed;
-          const auto predecessor_state = camera_gather->Read(prior, batch.previous, &completed);
-          if (predecessor_state != camera::Readback::PENDING) predecessor = {};
-          if (predecessor_state == camera::Readback::READY) {
-            camera_tracker->RecoverCompletedPredecessor(batch.previous, {.previous = completed.previous,
-                .current = completed.current, .width = actual.width, .height = actual.height,
-                .samples = completed.tracks}, completed.depth_domain);
-          }
-          break;
-        }
-      }
+      RecoverCameraPredecessor(batch.previous, actual, false);
       const auto solved = camera_tracker->Solve({.previous = batch.previous, .current = batch.current,
           .width = actual.width, .height = actual.height, .samples = batch.tracks});
       if (status != nullptr) {
@@ -549,8 +557,12 @@ struct Context {
     if (camera_gather != nullptr) {
       const auto i = submitted.slot % camera::D3D12Gather::SLOT_COUNT;
       const camera::FrameId actual{submitted.source_generation, submitted.source_sequence};
-      if (camera_samples[i].frame == actual) {
-        camera_gather->Submitted(i, actual, submitted.fence, submitted.value);
+      if (camera_samples[i].frame == actual
+          && camera_gather->Submitted(i, actual, submitted.fence, submitted.value) && actual.sequence > 1) {
+        // GPU work for this frame is already queued. If the immediately
+        // preceding camera missed its presentation cutoff, retain its
+        // confirmed calibration without publishing the old pose to XeFG.
+        RecoverCameraPredecessor({actual.epoch, actual.sequence - 1}, camera_samples[i], true);
       }
     }
     if (nvof_motion != nullptr) {

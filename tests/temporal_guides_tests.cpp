@@ -71,6 +71,20 @@ int main() {
     check(fitted && fitted.frame == current.current && !fitted.reset_history
               && fitted.view != fitted.previous_view && fitted.held_out_inliers > 0,
           "recover only calibration and publish a newly fitted current frame");
+    const auto missed_tracks = make_tracks(0., .080, .103, .572, .582);
+    const auto resumed_tracks = make_tracks(0., .103, .089, .582, .555);
+    const camera::Pair missed{.previous = {11, 3}, .current = {11, 4}, .width = width, .height = height, .samples = missed_tracks};
+    const camera::Pair resumed{.previous = {11, 4}, .current = {11, 5}, .width = width, .height = height, .samples = resumed_tracks};
+    check(tracker.RecoverCompletedPredecessor(resumed.previous, missed, {})
+              && tracker.HasAnchor(resumed.previous, width, height),
+          "keep verified calibration moving through a late frame that was not published");
+    check(!tracker.RecoverCompletedPredecessor(predecessor.current, predecessor, {})
+              && tracker.HasAnchor(resumed.previous, width, height),
+          "an older completion cannot replace the newer confirmed calibration");
+    const auto refitted = tracker.Solve(resumed);
+    check(refitted && refitted.frame == resumed.current && refitted.view != refitted.previous_view
+              && refitted.held_out_inliers > 0,
+          "retain exact history but never publish a previous frame as the current one");
   }
   temporal::Frame first{
       .output = {.swapchain = 7, .device = 5, .generation = 1},

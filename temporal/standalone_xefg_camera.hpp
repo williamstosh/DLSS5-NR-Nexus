@@ -385,7 +385,7 @@ class Tracker {
   // current fit's cutoff. Use its completed tracks only to recover the gauge.
   bool RecoverCompletedPredecessor(FrameId expected, const Pair& completed, const DepthDomain& depth) {
     if (completed.current != expected
-        || HasAnchor(expected, completed.width, completed.height, completed.inverted_depth)) return false;
+        || (anchor_.frame.epoch == expected.epoch && anchor_.frame.sequence >= expected.sequence)) return false;
     const auto previous_anchor = anchor_;
     const auto fit = Solve(completed);
     if (!fit || (fit.device_depth.Needed() && !depth.Admits(expected, fit.device_depth))) {
