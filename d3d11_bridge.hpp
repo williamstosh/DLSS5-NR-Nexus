@@ -279,6 +279,7 @@ struct BridgeSurfaceSet {
   uint32_t attempts = 0;
   bool depth_convert = false;
   bool motion_convert = false;
+  bool neutral_guides_seeded = false;
   // The surface NR runs on is a shared twin; the other one is a desc-only
   // D3D12 stand-in (a null D3D11 side), because both pipelines read the
   // descs of Color and Output but only their own surface's contents
@@ -286,7 +287,7 @@ struct BridgeSurfaceSet {
   // the Output twin, a Color stand-in.  Before: the Color twin, which also
   // carries NR's result back to the game's DLSS, and an Output stand-in.
   // The exposure texture's contents are read (feed v2, v6_exposure_scale),
-  // so it is a shared twin copied every evaluate like the guides - or
+  // so its shared twin is copied every evaluate - or
   // absent when it cannot be shared, which feed v2 reads as "no texture".
   ID3D11Texture2D* color11 = nullptr;
   ID3D12Resource* color12 = nullptr;
@@ -2002,16 +2003,26 @@ inline bool RunBridge(ID3D11DeviceContext* context,
     bool input_submitted = false;
     const auto submit_input = [&] {
       if (input_submitted) return true;
-      ctx->CopySubresourceRegion(set->motion_convert ? set->motion_stage : set->motion11, 0, 0, 0, 0,
-                                 textures[at(ResourceKey::kMotionVectors)], 0, nullptr);
+      // The ordinary caller's neutral textures are cleared once and never
+      // written again. Keep their private twins after an ordered copy, but
+      // revoke that fact before any native guides can overwrite the twins.
+      const bool neutral_guides = present != nullptr && present->reusable_dx11_neutral_guides;
+      const bool copy_guides = !neutral_guides || !set->neutral_guides_seeded;
+      if (copy_guides) {
+        set->neutral_guides_seeded = false;
+        ctx->CopySubresourceRegion(set->motion_convert ? set->motion_stage : set->motion11, 0, 0, 0, 0,
+                                   textures[at(ResourceKey::kMotionVectors)], 0, nullptr);
+      }
       if (set->exposure11 != nullptr) {
         ctx->CopySubresourceRegion(set->exposure11, 0, 0, 0, 0,
                                    textures[at(ResourceKey::kExposureTexture)], 0,
                                    nullptr);
       }
-      ctx->CopySubresourceRegion(set->depth_convert ? set->depth_stage : set->depth11, 0, 0, 0, 0,
-                                 textures[at(ResourceKey::kDepth)], 0, nullptr);
-      if (set->depth_convert || set->motion_convert) {
+      if (copy_guides) {
+        ctx->CopySubresourceRegion(set->depth_convert ? set->depth_stage : set->depth11, 0, 0, 0, 0,
+                                   textures[at(ResourceKey::kDepth)], 0, nullptr);
+      }
+      if (copy_guides && (set->depth_convert || set->motion_convert)) {
         // The only compute state the pass touches is the shader, SRV 0 and
         // UAV 0; all three go back exactly (the shader with its class
         // instances, the UAV with its counter untouched).
@@ -2064,6 +2075,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       }
       bridge_signals.fetch_add(1, std::memory_order_relaxed);
       ctx->Flush();
+      // The following frame still waits on this same immediate context.
+      set->neutral_guides_seeded = neutral_guides;
       input_submitted = true;
       return true;
     };

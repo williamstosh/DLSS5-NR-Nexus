@@ -1281,6 +1281,7 @@ struct PresentTarget {
   bool temporal_native_motion = false, temporal_native_depth = false;
   bool temporal_reset = false, temporal_fg_consumer = false;
   bool temporal_xefg_camera = false;
+  bool reusable_dx11_neutral_guides = false;
   temporal_backend::client::Delivery* temporal_delivery = nullptr;
   temporal_backend::MediaTicketDx12 temporal_media_ticket;
   Dx11PreEffectsFallback* dx11_pre_effects = nullptr;

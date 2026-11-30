@@ -782,7 +782,9 @@ int main(int argc, char** argv) {
       static CopyRegion original_copy = nullptr;
       static ID3D11DeviceContext4* observed_context = raw_context;
       static ID3D11Resource* observed_backbuffer = backbuffer;
+      static std::array<ID3D11Resource*, 2> observed_neutral{present_motion.Get(), present_depth.Get()};
       static uint32_t copy_backs = 0;
+      static uint32_t neutral_copies = 0;
       renodx::utils::vtable::Slot<CopyRegion> copy_slot{
           .object = raw_context, .index = 46, .original = &original_copy,
           .replacement = [](ID3D11DeviceContext4* observed, ID3D11Resource* dst, UINT subresource, UINT x, UINT y,
@@ -791,14 +793,19 @@ int main(int argc, char** argv) {
             if (observed == observed_context && dst == observed_backbuffer) {
               ++copy_backs;
             }
+            if (observed == observed_context && (src == observed_neutral[0] || src == observed_neutral[1])) {
+              ++neutral_copies;
+            }
           }};
       renodx::utils::vtable::Install(&copy_slot);
       struct RestoreCopySlot {
         decltype(copy_slot)* slot;
         ~RestoreCopySlot() { renodx::utils::vtable::Uninstall(slot); }
       } restore_copy_slot{.slot = &copy_slot};
+      auto* motion_input = present_motion.Get();
+      auto* depth_input = present_depth.Get();
       const auto run_present_bridge = [&](const auto& observe_begin) {
-        auto& block = native::FillPresentBlock(&stream, backbuffer, present_motion.Get(), present_depth.Get(),
+        auto& block = native::FillPresentBlock(&stream, backbuffer, motion_input, depth_input,
             contract, adaptive_output_width, adaptive_output_height, 1.f, 0);
         const auto access = xefg::QueryOrdinaryPresent(chain, buffer, identity);
         Check(access.allowed && target.independent_resolution_pair == ordinary_present_watchdog
@@ -857,6 +864,53 @@ int main(int argc, char** argv) {
       model_stamps = {0x3400, 0x3800};
       output_pixels = first_source;
       if (ordinary_present_prequeue) {
+        const auto deliver = [&] {
+          const auto before = model_observations.size();
+          const auto copies = copy_backs;
+          Check(frame(), "the bridge delivers with its actual guide twins");
+          check_group(before, 0);
+          const auto pixels = consume();
+          Check(copy_backs == copies + 1 && pixels != original, "the current base reaches the D3D11 consumer");
+          return pixels;
+        };
+        target.reusable_dx11_neutral_guides = true;
+        const auto before_seed = neutral_copies;
+        const auto seeded = deliver();
+        Check(neutral_copies == before_seed + 2, "the first neutral pair is physically transported");
+        Check(deliver() == seeded && neutral_copies == before_seed + 2,
+            "warm neutral twins skip both native copies without changing the consumer color");
+        const std::vector<uint32_t> nonzero_motion(zeros.size(), 0x00003400u);
+        const std::vector<uint32_t> nonzero_depth(zeros.size(), 0x3e800000u);
+        const auto native_motion = make_texture(adaptive_output_width, adaptive_output_height, DXGI_FORMAT_R16G16_FLOAT,
+            D3D11_BIND_SHADER_RESOURCE, nonzero_motion.data(), adaptive_output_width * sizeof(uint32_t));
+        const auto native_depth = make_texture(adaptive_output_width, adaptive_output_height, DXGI_FORMAT_R32_FLOAT,
+            D3D11_BIND_SHADER_RESOURCE, nonzero_depth.data(), adaptive_output_width * sizeof(uint32_t));
+        auto& twins = native::bridge_sets.at(stream.Handle())[0];
+        const auto twin_layout = twins.layout_generation;
+        const auto exact_guides = [&](const auto& motion_bytes, const auto& depth_bytes) {
+          const auto actual_motion = Read12(twins.motion12, sizeof(uint32_t));
+          const auto actual_depth = Read12(twins.depth12, sizeof(uint32_t));
+          return twins.layout_generation == twin_layout && actual_motion.size() == motion_bytes.size() * sizeof(uint32_t)
+              && actual_depth.size() == depth_bytes.size() * sizeof(uint32_t)
+              && std::memcmp(actual_motion.data(), motion_bytes.data(), actual_motion.size()) == 0
+              && std::memcmp(actual_depth.data(), depth_bytes.data(), actual_depth.size()) == 0;
+        };
+        motion_input = native_motion.Get();
+        depth_input = native_depth.Get();
+        target.reusable_dx11_neutral_guides = false;
+        deliver();
+        Check(exact_guides(nonzero_motion, nonzero_depth), "native depth and motion replace both twins byte for byte");
+        motion_input = present_motion.Get();
+        depth_input = present_depth.Get();
+        target.reusable_dx11_neutral_guides = true;
+        const auto reseeded = deliver();
+        Check(neutral_copies == before_seed + 4 && exact_guides(zeros, zeros),
+            "same-layout neutral return clears both overwritten twins through real copies");
+        Check(deliver() == reseeded && neutral_copies == before_seed + 4,
+            "reseeded neutral pair can be reused without any extra guide copies");
+        target.reusable_dx11_neutral_guides = false;
+        std::cout << "PASS ordered DX11 neutral guide reuse, native overwrite and same-layout reseed\n";
+
         using WaitCall = HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext4*, ID3D11Fence*, UINT64);
         static WaitCall original_wait = nullptr;
         static ID3D11DeviceContext4* wait_context = raw_context;

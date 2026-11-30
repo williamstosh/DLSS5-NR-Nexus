@@ -6729,6 +6729,9 @@ inline void RunPresentPath(
   }
   target.temporal_native_motion = guides != nullptr && (d3d11 ? guides->motion11 != nullptr : guides->motion != nullptr);
   target.temporal_native_depth = guides != nullptr && (d3d11 ? guides->depth11 != nullptr : guides->depth != nullptr);
+  target.reusable_dx11_neutral_guides = d3d11 && target.temporal_xefg_camera
+      && motion11 != nullptr && motion11 == stream.neutral_motion11
+      && depth11 != nullptr && depth11 == stream.neutral_depth11;
   target.guide_serial = (guides != nullptr ? guides->serial : 0u);
   // This route observes SR-to-BB correspondence independently of x2 eligibility.
   if (!d3d11 && ordinary_base_frames && target.hdr_mode == 1
