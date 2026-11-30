@@ -30,6 +30,7 @@ struct SessionStartupDx12 {
   std::filesystem::path application_data;
   DeviceIdentityDx12 identify_device = nullptr;
   bool (*may_initialize)() = nullptr;
+  bool keep_initialized_device = false;
 };
 
 class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
@@ -71,7 +72,7 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
       std::thread worker([session = shared_from_this(),
                           device = Microsoft::WRL::ComPtr<ID3D12Device>(input.device),
                           core = input.game_core, data = input.application_data, identify = input.identify_device,
-                          may_initialize = input.may_initialize] {
+                          may_initialize = input.may_initialize, keep_initialized_device = input.keep_initialized_device] {
         RuntimeDx12* opened = nullptr;
         HMODULE retained_core = nullptr;
         Status status{.result = Result::FAILED, .reason = "official_sr_initialization_failed"};
@@ -95,7 +96,8 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
                 {.device = device.Get(), .application_data = data.c_str(), .feature_info = &info,
                  .ownership = (core == nullptr ? SessionOwnership::INITIALIZE_OWNED_DEVICE
                                                : SessionOwnership::BORROW_INITIALIZED_DEVICE),
-                 .identify_device = identify, .may_initialize = may_initialize, .startup_progress = &session->startup_progress_},
+                 .identify_device = identify, .may_initialize = may_initialize,
+                 .startup_progress = &session->startup_progress_, .keep_initialized_device = keep_initialized_device},
                 &opened);
           } else if (core != nullptr) {
             status = {.result = Result::UNSUPPORTED, .reason = "game_sr_session_unavailable"};
@@ -138,7 +140,7 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
         status->reason = startup_progress_.load(std::memory_order_acquire);
       }
     }
-    return (retired_ ? nullptr : runtime_);
+    return (!retired_ && status_.result == Result::READY ? runtime_ : nullptr);
   }
 
   // Call only after all retained output references have been released.

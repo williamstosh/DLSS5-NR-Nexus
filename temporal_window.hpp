@@ -598,13 +598,21 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     if (NativeFromReShadeProxy(&native_device)) actual_device = native_device;
     if (dlaa.output != nullptr && dlaa.output->device != actual_device.Get()) dlaa.Retire();
     if (dlaa.output == nullptr) {
-      static std::unordered_map<ID3D12Device*, std::weak_ptr<native_dlaa::SessionDx12>> sessions;
-      std::erase_if(sessions, [](const auto& entry) { return entry.second.expired(); });
-      auto& weak = sessions[actual_device.Get()];
-      auto session = weak.lock();
-      if (session == nullptr) {
-        session = std::make_shared<native_dlaa::SessionDx12>();
-        weak = session;
+      std::shared_ptr<native_dlaa::SessionDx12> session;
+      if (bridged) {
+        if (bridge.dlaa_session == nullptr) {
+          bridge.dlaa_session = std::make_shared<native_dlaa::SessionDx12>();
+        }
+        session = bridge.dlaa_session;
+      } else {
+        static std::unordered_map<ID3D12Device*, std::weak_ptr<native_dlaa::SessionDx12>> sessions;
+        std::erase_if(sessions, [](const auto& entry) { return entry.second.expired(); });
+        auto& weak = sessions[actual_device.Get()];
+        session = weak.lock();
+        if (session == nullptr) {
+          session = std::make_shared<native_dlaa::SessionDx12>();
+          weak = session;
+        }
       }
       using Output = native_dlaa::StreamDx12::Output;
       dlaa.output = std::shared_ptr<Output>(new Output{.session = std::move(session), .device = actual_device.Get()},
@@ -628,7 +636,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         session.Start({.device = actual_device.Get(), .game_core = (verified_game_core ? symbols.core : nullptr),
                        .owns_device_startup = cold_device && !verified_game_core, .application_data = AddonDirectory(),
                        .identify_device = +[](IUnknown* device) noexcept -> const void* { return NativeIdentity(device); },
-                       .may_initialize = (bridged ? nullptr : +[] { return FindNgxCoreModule() == nullptr; })});
+                       .may_initialize = (bridged ? nullptr : +[] { return FindNgxCoreModule() == nullptr; }),
+                       .keep_initialized_device = bridged});
       } else if (!session.Started()) {
         state = {.result = native_dlaa::Result::UNSUPPORTED, .reason = "game_sr_session_unconfirmed"};
       }

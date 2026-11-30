@@ -90,6 +90,7 @@ struct InitializeDx12 {
   DeviceIdentityDx12 identify_device = nullptr;
   bool (*may_initialize)() = nullptr;
   std::atomic<const char*>* startup_progress = nullptr;
+  bool keep_initialized_device = false;
 };
 
 // This object's lifetime is owned by the NGX session coordinator, not an
@@ -165,11 +166,17 @@ struct RuntimeDx12 {
       api.destroy_parameters(capability);
     }
     if (NVSDK_NGX_FAILED(result) || available == 0) {
-      if (runtime->initialized_here) {
-        progress("official_sr_releasing_failed_startup");
-        api.shutdown_device(input.device);
+      if (runtime->initialized_here && input.keep_initialized_device) {
+        // Capability discovery can fail after Init succeeded. The bridge
+        // can still be using this device for NR; retire at device teardown.
+        *output = runtime;
+      } else {
+        if (runtime->initialized_here) {
+          progress("official_sr_releasing_failed_startup");
+          api.shutdown_device(input.device);
+        }
+        delete runtime;
       }
-      delete runtime;
       return {.result = Result::UNSUPPORTED, .sdk = result, .reason = "official_sr_unavailable"};
     }
     *output = runtime;

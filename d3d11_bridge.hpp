@@ -170,6 +170,9 @@ struct Bridge {
   ID3D11Multithread* multithread = nullptr;
   ID3D11Device* device11_base = nullptr;
   ID3D11Device5* device11 = nullptr;
+  // Feature 1 and Feature 18 use this same live D12 device. A DLAA toggle
+  // retires its output, not the SDK initialization of the bridge device.
+  std::shared_ptr<native_dlaa::SessionDx12> dlaa_session;
   ID3D12Device* proxy12 = nullptr;
   ID3D12Device* device12 = nullptr;
   ID3D12CommandQueue* queue = nullptr;
@@ -1071,6 +1074,7 @@ inline void ReleaseBridgeObjects() {
   {
     RuntimeLock lock(runtime_mutex);
     multithread = std::exchange(bridge.multithread, nullptr);
+    bridge.dlaa_session.reset();
   }
   ReleaseCom(multithread);
   ReleaseCom(bridge.context11);
