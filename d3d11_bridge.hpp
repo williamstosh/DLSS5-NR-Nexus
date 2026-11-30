@@ -156,7 +156,9 @@ struct BridgeSlot {
 
   ID3D12CommandAllocator* allocator = nullptr;
   ID3D12GraphicsCommandList* list = nullptr;
-  // The fence value of the last submission recorded on this pair.
+  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> guide_allocator;
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> guide_list;
+  // The final bridge completion owns both recordings.
   uint64_t value = 0;
 };
 
@@ -183,6 +185,8 @@ struct Bridge {
   ID3D12Fence* fence_in12 = nullptr;
   ID3D12Fence* fence_out12 = nullptr;
   ID3D12Fence* fence_done12 = nullptr;
+  // Only the same direct queue can publish the earlier guide readback.
+  Microsoft::WRL::ComPtr<ID3D12Fence> fence_guide;
   ID3D11Fence* fence_in11 = nullptr;
   ID3D11Fence* fence_done11 = nullptr;
   ID3D11ComputeShader* depth_cs = nullptr;
@@ -1060,8 +1064,11 @@ inline void ReleaseBridgeObjects() {
     slot.temporal_output = {};
     ReleaseCom(slot.list);
     ReleaseCom(slot.allocator);
+    slot.guide_list.Reset();
+    slot.guide_allocator.Reset();
     slot.value = 0;
   }
+  bridge.fence_guide.Reset();
   ReleaseCom(bridge.queue);
   ReleaseCom(bridge.fence_in11);
   ReleaseCom(bridge.fence_done11);
@@ -1603,6 +1610,28 @@ inline void ReleaseBridge() {
 // for the game's (Color = Output = the back buffer) and the path's own
 // stream handle.  True when NR's result was queued back into the game's
 // surface (the Output copy, or the Color redirect before upscaling).
+inline ID3D12GraphicsCommandList* BeginBridgeGuidePrefix(BridgeSlot* slot) {
+  if (bridge.fence_guide == nullptr
+      && FAILED(bridge.device12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&bridge.fence_guide)))) {
+    return nullptr;
+  }
+  if (slot->guide_list == nullptr) {
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+    if (FAILED(bridge.device12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))
+        || FAILED(bridge.device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+                                                    IID_PPV_ARGS(&list)))) {
+      return nullptr;
+    }
+    slot->guide_allocator = std::move(allocator);
+    slot->guide_list = std::move(list);
+  } else if (FAILED(slot->guide_allocator->Reset())
+             || FAILED(slot->guide_list->Reset(slot->guide_allocator.Get(), nullptr))) {
+    return nullptr;
+  }
+  return slot->guide_list.Get();
+}
+
 struct BridgeSrAttempt {
   uint64_t generation = 0;
   uint64_t sequence = 0;
@@ -2044,22 +2073,33 @@ inline bool RunBridge(ID3D11DeviceContext* context,
     auto used_motion_source = temporal_backend::MotionSourceDx12::UNAVAILABLE;
     temporal_backend::AmdAnalysisUse amd_analysis;
     bool stage_owned = false;
+    bool guide_issued = false;
+    ID3D12Fence* guide_completion = nullptr;
+    const auto commit_guides = [&](ID3D12Fence* completion) {
+      const temporal_backend::SubmittedDx12 receipt{.fence = completion, .value = value,
+          .source_generation = slot.temporal_output.source_generation,
+          .source_sequence = slot.temporal_output.source_sequence,
+          .slot = static_cast<uint32_t>(value % kBridgeRing)};
+      slot.temporal->module->commit(slot.temporal->native, &receipt);
+      guide_completion = completion;
+    };
     const auto retire_staging = [&](int*) {
       if (!stage_owned) return;
-      if (staged_nvof_source && slot.temporal != nullptr) {
+      if (!guide_issued && staged_nvof_source && slot.temporal != nullptr) {
         slot.temporal->DiscardNvof(*staged_nvof_source);
       }
-      // The split copy really entered the D3D11 queue. Advance only from
-      // submitted GPU work even if later NR recording or Close fails.
-      const bool queued = SUCCEEDED(bridge.queue->Wait(bridge.fence_in12, value))
-          && SUCCEEDED(bridge.queue->Signal(bridge.fence_done12, value))
-          && SUCCEEDED(bridge.queue->Signal(bridge.fence_out12, value));
+      // The input copy, and possibly the guide list, are already in flight.
+      // Do not reuse their slot when later NR recording fails.
+      const bool done_queued = (guide_issued || SUCCEEDED(bridge.queue->Wait(bridge.fence_in12, value)))
+          && SUCCEEDED(bridge.queue->Signal(bridge.fence_done12, value));
+      if (done_queued && guide_issued && guide_completion == nullptr) commit_guides(bridge.fence_done12);
+      const bool queued = done_queued && SUCCEEDED(bridge.queue->Signal(bridge.fence_out12, value));
       slot.value = value;
       set->last_value = value;
       bridge_submitted_value.store(value, std::memory_order_release);
       bridge_pending_delivery_value = value;
       if (!queued) {
-        MarkBridgeLost("the NVIDIA optical flow source could not retire");
+        MarkBridgeLost("the submitted bridge input could not retire");
       }
     };
     int staging_owner = 0;
@@ -2172,12 +2212,50 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           if (present->temporal_xefg_camera) {
             slot.temporal->EnableCamera(kStandaloneCameraShader, &kStandaloneSdkDepthShader);
           }
+          auto* const guide_list = (present->temporal_xefg_camera && !pre ? BeginBridgeGuidePrefix(&slot) : nullptr);
+          const auto transition_guides = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+            if (source_frame.native_motion != nullptr) Transition(guide_list, source_frame.native_motion, before, after);
+            if (source_frame.native_depth != nullptr) Transition(guide_list, source_frame.native_depth, before, after);
+          };
+          if (guide_list != nullptr) {
+            source_frame.commands = guide_list;
+            source_frame.color_state = D3D12_RESOURCE_STATE_COMMON;
+            transition_guides(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+          }
           const auto estimated = slot.temporal->Record(
               source_frame, &slot.temporal_output, &present->temporal_media_ticket, &used_motion_source);
+          const bool estimated_guides = estimated == temporal_backend::Result::READY
+              || estimated == temporal_backend::Result::WARMING;
+          if (guide_list != nullptr) {
+            transition_guides(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            if (FAILED(guide_list->Close())) {
+              set->temporal.reset();
+              decline(NrDeclineReason::kBridgeDown, "the XeFG guide recording could not be closed");
+              return;
+            }
+            if (estimated_guides) {
+              // Submit the one existing input copy and guide prefix before CPU
+              // NR recording. The same queue orders NR behind the guides; this
+              // fence never authorizes a color copy or resource retirement.
+              if (!submit_input()) return;
+              stage_owned = true;
+              if (FAILED(bridge.queue->Wait(bridge.fence_in12, value))) {
+                set->temporal.reset();
+                decline(NrDeclineReason::kBridgeDown, "the XeFG guide input wait could not be queued");
+                return;
+              }
+              ID3D12CommandList* const guide_lists[] = {guide_list};
+              bridge.queue->ExecuteCommandLists(1, guide_lists);
+              guide_issued = true;
+              if (SUCCEEDED(bridge.queue->Signal(bridge.fence_guide.Get(), value))) {
+                commit_guides(bridge.fence_guide.Get());
+              }
+            }
+          }
           amd_analysis = temporal_backend::ObserveAmdAnalysis(
               slot.temporal->analysis, {.width = slot.temporal->width, .height = slot.temporal->height},
               source_frame, used_motion_source, slot.temporal_output);
-          if (estimated == temporal_backend::Result::READY || estimated == temporal_backend::Result::WARMING) {
+          if (estimated_guides) {
             if (estimate_nr && !present->temporal_native_motion && slot.temporal_output.motion_ready) {
               twins[at(ResourceKey::kMotionVectors)] = slot.temporal_output.motion;
             }
@@ -2295,7 +2373,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
     // The value is consumed from here: whatever happens, the return fence
     // must reach it, or the next D3D11 wait never returns.
     const uint32_t timeouts_before = bridge_timeouts.load(std::memory_order_acquire);
-    bool submitted = SUCCEEDED(bridge.queue->Wait(bridge.fence_in12, value));
+    bool submitted = guide_issued || SUCCEEDED(bridge.queue->Wait(bridge.fence_in12, value));
     if (submitted && value == TestBridgeStallValue()) {
       Log(reshade::log::level::warning,
           "RENODX_NR_TEST_BRIDGE_STALL: submission " + std::to_string(value)
@@ -2321,11 +2399,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       bridge_submits.fetch_add(1, std::memory_order_relaxed);
       submitted = SUCCEEDED(bridge.queue->Signal(bridge.fence_done12, value));
       if (submitted && slot.temporal != nullptr && slot.temporal->native != nullptr) {
-        const temporal_backend::SubmittedDx12 temporal_submission{.fence = bridge.fence_done12, .value = value,
-            .source_generation = slot.temporal_output.source_generation,
-            .source_sequence = slot.temporal_output.source_sequence,
-            .slot = static_cast<uint32_t>(value % kBridgeRing)};
-        slot.temporal->module->commit(slot.temporal->native, &temporal_submission);
+        if (guide_completion == nullptr) commit_guides(bridge.fence_done12);
         if (present != nullptr && present->temporal_delivery != nullptr && slot.temporal_output.source_sequence != 0) {
           auto& published = *present->temporal_delivery;
           published.context = slot.temporal;
@@ -2334,7 +2408,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           published.nvof_settings = nvof_settings;
           published.motion_source = used_motion_source;
           published.amd_analysis = amd_analysis;
-          published.fence = bridge.fence_done12;
+          published.fence = guide_completion;
           published.value = value;
           published.nr_used_estimated_guides = (set->temporal_guide_sources & 12u) != 0;
         }
