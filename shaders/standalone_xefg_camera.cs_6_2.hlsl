@@ -46,14 +46,23 @@ float2 Detail(Texture2D<float4> source, float2 uv, float2 texel, uint transfer) 
   return float2(dot(dx, luma_weights), dot(dy, luma_weights)) / scale;
 }
 
-Sample ReadTrack(float2 position, float2 current_texel, float2 previous_texel) {
+[numthreads(8, 4, 1)]
+void main(uint3 dispatch_id : SV_DispatchThreadID) {
+  const uint2 grid = dispatch_id.xy;
+  if (any(grid >= uint2(16, 12))) return;
+  const uint index = grid.y * 16 + grid.x;
   Sample track = (Sample)0;
-  track.current_uv = position;
+  track.current_uv = (float2(grid) + 0.5) / float2(16, 12);
   const float2 current_uv = track.current_uv * current_visible.xy + current_visible.zw;
   const float2 motion_uv = Motion.SampleLevel(LinearClamp, current_uv, 0) + dejitter_motion_uv;
   const float2 previous_uv = current_uv + motion_uv;
   track.previous_uv = (previous_uv - previous_visible.zw) / previous_visible.xy;
   track.confidence = Confidence.SampleLevel(LinearClamp, current_uv, 0);
+  uint cw, ch, pw, ph;
+  CurrentColor.GetDimensions(cw, ch);
+  PreviousColor.GetDimensions(pw, ph);
+  const float2 current_texel = 1.0 / float2(cw, ch);
+  const float2 previous_texel = 1.0 / float2(pw, ph);
   const float2 current_margin = 1.5 * current_texel / current_visible.xy;
   const float2 previous_margin = 1.5 * previous_texel / previous_visible.xy;
   if (track.confidence >= 0.35 && all(track.current_uv >= current_margin)
@@ -72,34 +81,5 @@ Sample ReadTrack(float2 position, float2 current_texel, float2 previous_texel) {
       track.visible = (edge >= 0.006 && disagreement <= 0.35 + edge * 0.65) ? 1.0 : 0.0;
     }
   }
-  return track;
-}
-
-[numthreads(8, 4, 1)]
-void main(uint3 dispatch_id : SV_DispatchThreadID) {
-  const uint2 grid = dispatch_id.xy;
-  if (any(grid >= uint2(16, 12))) return;
-  uint cw, ch, pw, ph;
-  CurrentColor.GetDimensions(cw, ch);
-  PreviousColor.GetDimensions(pw, ph);
-  const float2 current_texel = 1.0 / float2(cw, ch);
-  const float2 previous_texel = 1.0 / float2(pw, ph);
-  const float2 cells = float2(16, 12);
-  const float2 center = float2(grid) + 0.5;
-  Sample track = ReadTrack(center / cells, current_texel, previous_texel);
-  if (track.visible == 0.0) {
-    // Preserve a valid centre. Otherwise look inside this same cell for
-    // an actual textured correspondence with the same depth and MV tests.
-    const float2 alternatives[] = {
-      float2(-0.25, -0.25), float2(0.25, 0.25), float2(-0.25, 0.25), float2(0.25, -0.25)
-    };
-    [loop] for (uint i = 0; i < 4; ++i) {
-      const Sample alternate = ReadTrack((center + alternatives[i]) / cells, current_texel, previous_texel);
-      if (alternate.visible != 0.0) {
-        track = alternate;
-        break;
-      }
-    }
-  }
-  Tracks[grid.y * 16 + grid.x] = track;
+  Tracks[index] = track;
 }
