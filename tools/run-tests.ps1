@@ -146,7 +146,11 @@ $productionHeaderSuites = @('vulkan-control-mask','fg-native','bridge-motion','l
 if (@($Suite | Where-Object { $_ -in $productionHeaderSuites }).Count -gt 0) {
     # These fixtures compile the actual add-on header, including Intel SDK
     # types and generated Vulkan bytecode even when SDK operations are mocked.
-    $productionIncludes = (Get-TestProjectInputs $BuildProject $SourceRoot $HostRoot $ShaderIncludeDirectory).Includes
+    $productionInputs = Get-TestProjectInputs $BuildProject $SourceRoot $HostRoot $ShaderIncludeDirectory
+    $productionNgx = $productionInputs.Libraries | Where-Object {
+        [IO.Path]::GetFileName($_) -ieq 'nvsdk_ngx_s.lib'
+    } | Select-Object -First 1
+    if (-not $productionNgx) { throw 'Use the current Release build project containing the production NGX link input.' }
     if (-not $PSBoundParameters.ContainsKey('VulkanIncludeDirectory') -and -not $env:VULKAN_SDK) {
         $VulkanIncludeDirectory = & (Join-Path $PSScriptRoot 'setup-vulkan-headers.ps1')
     }
@@ -243,7 +247,7 @@ foreach ($item in $Suite) {
     if ($item -in $dependencyCheckedSuites -or $item -in @('branding','sdr-policy','hdr-policy','scope','stage-plan','control-mask','temporal-guides')) { $link = @() }
     if ($item -in $productionHeaderSuites) {
         $arguments += @('/bigobj','/Gy','/Gw','/DNDEBUG','/DRESHADE_ADDON=1')
-        $arguments += @($productionIncludes | ForEach-Object { "/I$_" } | Where-Object { $_ -notin $arguments })
+        $arguments += @($productionInputs.Includes | ForEach-Object { "/I$_" } | Where-Object { $_ -notin $arguments })
         $automaticNativeDev = $item -eq 'fg-native' -and @($NativeCase | Where-Object {
             $_ -in @('inline-restore-roi','nr-edit-reuse-contracts','nr-edit-reuse-native-contracts','native-frame-source',
                 'nr-fg-output-marker','fg-consumer-capture','xefg-present-probe')
@@ -257,10 +261,14 @@ foreach ($item in $Suite) {
         }
         if ($item -eq 'vulkan-control-mask') { $arguments += "/I$VulkanIncludeDirectory" }
         $link += @('user32.lib','gdi32.lib','ole32.lib','psapi.lib')
+        $ngxLink = $productionNgx
         if (($item -in @('fg-native','vulkan-control-mask') -or ($item -eq 'bridge-motion' -and $bridgeNativeNgx)) -and $NativeNgxSdkLibraryDirectory) {
             $arguments += '/DNR_NEXUS_TEST_NATIVE_NGX'
-            $link += (Join-Path $NativeNgxSdkLibraryDirectory 'nvsdk_ngx_s.lib')
+            $ngxLink = Join-Path $NativeNgxSdkLibraryDirectory 'nvsdk_ngx_s.lib'
         }
+        # Native DLAA references these static SDK exports even when the
+        # selected regression uses only mocked model evaluation.
+        $link += $ngxLink
         if ($item -eq 'fg-native' -and $NativeXeFgSdkRoot) {
             $sdkRoot = (Resolve-Path -LiteralPath $NativeXeFgSdkRoot).Path
             foreach ($header in @('inc/xell/xell_d3d12.h','inc/xess_fg/xefg_swapchain_d3d12.h')) {
@@ -285,7 +293,9 @@ foreach ($item in $Suite) {
     if ($explicitMode) { $executableHash = (Get-FileHash -LiteralPath $exe).Hash }
     $dependencyFile = Join-Path $directory 'dependencies.json'
     $inputPaths = @((Join-Path $testRoot "$name.cpp"), $PSCommandPath)
-    if ($item -in $productionHeaderSuites) { $inputPaths += (Resolve-Path -LiteralPath $BuildProject).Path }
+    if ($item -in $productionHeaderSuites) {
+        $inputPaths += @((Resolve-Path -LiteralPath $BuildProject).Path, (Resolve-Path -LiteralPath $ngxLink).Path)
+    }
     $providerFixture = $null
     if ($item -eq 'temporal-opti-ffx') {
         $fixtureSource = Join-Path $testRoot 'temporal_opti_caller_fixture.cpp'
