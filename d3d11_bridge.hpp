@@ -2165,8 +2165,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                                                      bridge.fence_in12, value, &nvof_settings);
             }
           }
-          if (present->temporal_xefg_camera && slot.temporal->module->enable_camera != nullptr) {
-            slot.temporal->module->enable_camera(slot.temporal->native, &kStandaloneCameraShader);
+          if (present->temporal_xefg_camera) {
+            slot.temporal->EnableCamera(kStandaloneCameraShader, &kStandaloneSdkDepthShader);
           }
           const auto estimated = slot.temporal->Record(
               source_frame, &slot.temporal_output, &present->temporal_media_ticket, &used_motion_source);
