@@ -294,6 +294,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
   float best_error = 1e10;
   float2 vector = 0.0;
   const int2 cell_flow = Flow.Load(int3(cell, 0));
+  int lowest_cell_offset = 3;
   bool competing_flow = false;
   [unroll] for (int y = -1; y <= 1; ++y) {
     [unroll] for (int x = -1; x <= 1; ++x) {
@@ -301,7 +302,15 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       const float2 candidate = float2(displacement) * texel;
       const float2 old_uv = local_uv + candidate;
       if (any(old_uv < 0.0) || any(old_uv > 1.0)) continue;
-      competing_flow = competing_flow || any(displacement != cell_flow);
+      const bool matches_cell = all(displacement == cell_flow);
+      competing_flow = competing_flow || !matches_cell;
+      const int offset = abs(x) + abs(y);
+      // With no native depth, equal displacements have identical sample costs.
+      // A later equal-or-higher offset cannot win the original strict comparison.
+      if (has_native_depth == 0 && matches_cell) {
+        if (offset >= lowest_cell_offset) continue;
+        lowest_cell_offset = offset;
+      }
       const float4 old_sample = Previous.SampleLevel(LinearClamp, old_uv, 0);
       const float old_luma = old_sample.a;
       const float2 old_gradient = float2(Previous.SampleLevel(LinearClamp, old_uv + float2(texel.x, 0), 0).a,
@@ -319,7 +328,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       const float structure_error = (difference.x + difference.y) / relative_contrast;
       const float luminance_error = abs(current_luma - old_luma) / max(current_luma + old_luma, 0.1);
       const float error = 0.65 * luminance_error + 0.25 * structure_error
-          + depth_difference * 0.2 + 0.004 * (abs(x) + abs(y))
+          + depth_difference * 0.2 + 0.004 * offset
           + SurfaceColorPenalty(current_sample.rgb, old_sample.rgb);
       if (error < best_error) { best_error = error; vector = candidate; }
     }
