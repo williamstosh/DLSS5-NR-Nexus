@@ -112,8 +112,8 @@ int main() {
   check(temporal::Select(second, native, estimated, temporal::Policy::ALLOW_ESTIMATED).motion == temporal::Origin::NEUTRAL, "an old-frame field cannot be relabelled current");
   const auto scaled = temporal::ScaleMotion({.x = -4.f, .y = 3.f}, 960, 540, 1920, 2160);
   check(scaled.x == -8.f && scaled.y == 12.f, "motion grid displacement scales once independently on each axis");
-  const auto near = temporal::DeviceDepth(1.f, {}), far = temporal::DeviceDepth(0.f, {});
-  check(near && far && *near == 1.f && *far == 0.f, "synthetic inverted Z preserves near/far order");
+  const auto nearest = temporal::DeviceDepth(1.f, {}), farthest = temporal::DeviceDepth(0.f, {});
+  check(nearest && farthest && *nearest == 1.f && *farthest == 0.f, "synthetic inverted Z preserves near/far order");
   check(!temporal::DeviceDepth(.5f, {.near_plane = 0.f}), "invalid projection has no made-up depth");
   check(!temporal::DeviceDepth(std::numeric_limits<float>::quiet_NaN(), {}), "invalid estimated depth is unavailable");
   auto cut = second;
