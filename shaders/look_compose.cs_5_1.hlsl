@@ -85,6 +85,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     guide_confidence = smoothstep(0.20, 0.65, EstimatedConfidence.Load(int3(guide_texel, 0)));
   }
 
+  const float current_trim = 0.30 * (1.0 - guide_confidence);
+  float trim = current_trim;
   if ((Flags & kFlagTemporal) != 0u) {
     float4 filtered = current;
     float filtered_m = aM;
@@ -174,6 +176,10 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         const float rebased_a = clamp(history.x + history_m - source_detail, lo.x, hi.x);
         const float repaired = rebased_a + beta * (current.x - rebased_a);
         filtered.x = clamp(repaired, min(filtered.x, current.x), max(filtered.x, current.x));
+        // Uncertainty must still attenuate immediately. When the same source
+        // is supported, release that attenuation at the existing history rate.
+        const float hold = history.y * (1.0 - Alpha);
+        trim += confidence * max(0.0, hold - current_trim);
       }
       if (!source_detail_history) {
         const float clipped_m = clamp(history_m, lo_m, hi_m);
@@ -196,10 +202,10 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
       }
       source_detail = x.I - sum_i * (1.0 / 9.0);
     }
-    // The high half holds a band value or the source detail, never both.
-    // The host restarts history when that layout changes.
+    // Whole-edit history has no bands: its high halves hold attenuation
+    // and source detail. The host restarts history when the layout changes.
     const uint3 words = uint3(
-        f32tof16(filtered.x) | (f32tof16(filtered.y) << 16),
+        f32tof16(filtered.x) | (f32tof16(source_detail_history ? trim : filtered.y) << 16),
         f32tof16(filtered.z) | (f32tof16(filtered.w) << 16),
         f32tof16(x.I) | (f32tof16(source_detail_history ? source_detail : filtered_m) << 16));
 #ifdef RENODX_VULKAN
@@ -237,6 +243,5 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
   }
   // An uncertain disocclusion still gets this frame's NR edit. Limit its
   // influence locally rather than replaying an unrelated old surface.
-  const float trim = 0.30 * (1.0 - guide_confidence);
   LookOutput[pixel] = float4(SrgbEncode(x.n * exp2(x.t * (shaped * (1.0 - trim) - x.e))), guide);
 }
