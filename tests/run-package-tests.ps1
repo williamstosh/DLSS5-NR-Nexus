@@ -182,6 +182,7 @@ try {
     }
     foreach ($taskDocument in @('README.md', 'USER_GUIDE.md')) {
         $taskPackedText = Read-ZipText $taskDocument
+        Assert-Test ($taskPackedText -notmatch 'img\.shields\.io/|github-badges:') "Online badges leaked to packaged document: $taskDocument"
         foreach ($taskImageLink in [regex]::Matches($taskPackedText, '!\[[^\]]*\]\(([^)]+)\)')) {
             $taskTarget = $taskImageLink.Groups[1].Value
             if ($taskTarget -match '^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//)' -or $taskTarget.StartsWith('#')) { continue }
@@ -320,7 +321,7 @@ $taskFixture = Join-Path $taskOutput 'missing-guide-source'
 foreach ($taskDirectory in @('tools', 'host', 'docs')) {
     [IO.Directory]::CreateDirectory((Join-Path $taskFixture $taskDirectory)) | Out-Null
 }
-foreach ($taskFile in @('tools/package.ps1', 'tools/check-version.ps1', 'host/lock.json', 'host/temporal-lock.json',
+foreach ($taskFile in @('tools/package.ps1', 'tools/offline-readme.ps1', 'tools/check-version.ps1', 'host/lock.json', 'host/temporal-lock.json',
     'version.h', 'brand.h', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md')) {
     Copy-Item -LiteralPath (Join-Path $taskRoot $taskFile) -Destination (Join-Path $taskFixture $taskFile)
 }
