@@ -632,12 +632,16 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       auto lease = lease_callbacks();
       if (lease.callbacks.submitted != nullptr) lease.callbacks.submitted(&pending_source, &pending_receipt, result, lease.callbacks.context);
     }
-    if (SUCCEEDED(result)) {
-      accepted_color = slots[next_slot].closed_color;
+    if (result != DXGI_ERROR_WAS_STILL_DRAWING) {
+      // An occluded or rejected Present did not accept this B. Keep the
+      // earlier base for reconstruction of the next dirty/scrolled frame.
+      if (result == S_OK) {
+        accepted_color = slots[next_slot].closed_color;
+        next_slot = (next_slot + 1u) % static_cast<uint32_t>(slots.size());
+        ++application_attempt;
+      }
       pending_application_color.Reset();
       pending = false;
-      next_slot = (next_slot + 1u) % static_cast<uint32_t>(slots.size());
-      ++application_attempt;
     }
     return result;
   }

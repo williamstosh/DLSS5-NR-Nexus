@@ -16,12 +16,12 @@ using Microsoft::WRL::ComPtr;
 using SdkPresent = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain4*, UINT, UINT);
 inline SdkPresent sdk_present = nullptr;
 inline renodx::addons::dlss5::detour_guard::Record sdk_present_record;
-inline std::atomic_bool inject_retry{false};
+inline std::atomic<HRESULT> inject_result{S_OK};
 inline UINT injected_flags = 0;
-HRESULT STDMETHODCALLTYPE RetryPresent(IDXGISwapChain4* chain, UINT sync, UINT flags) {
-  if (inject_retry.exchange(false)) {
+HRESULT STDMETHODCALLTYPE OverridePresent(IDXGISwapChain4* chain, UINT sync, UINT flags) {
+  if (const auto result = inject_result.exchange(S_OK); result != S_OK) {
     injected_flags = flags;
-    return DXGI_ERROR_WAS_STILL_DRAWING;
+    return result;
   }
   return sdk_present(chain, sync, flags);
 }
@@ -29,14 +29,14 @@ backend::WindowResult CreateSdkWindow(const backend::CreateWindowDx12* info, voi
   const auto result = NexusTemporalCreateWindowDx12(info, owner, output);
   if (result == backend::WindowResult::READY) {
     sdk_present = reinterpret_cast<SdkPresent>((*reinterpret_cast<void***>(*output))[8]);
-    const std::array hooks{renodx::addons::dlss5::detour_guard::Hook{"test SDK Present retry", reinterpret_cast<void**>(&sdk_present), reinterpret_cast<void*>(&RetryPresent), &sdk_present_record}};
+    const std::array hooks{renodx::addons::dlss5::detour_guard::Hook{"test SDK Present retry", reinterpret_cast<void**>(&sdk_present), reinterpret_cast<void*>(&OverridePresent), &sdk_present_record}};
     size_t failed = 0;
     if (renodx::addons::dlss5::detour_guard::AttachAll(hooks, &failed) != 1) return backend::WindowResult::FAILED;
   }
   return result;
 }
 void DestroyWindowOwner(void* owner) noexcept {
-  renodx::addons::dlss5::detour_guard::Detach({"test SDK Present retry", reinterpret_cast<void**>(&sdk_present), reinterpret_cast<void*>(&RetryPresent), &sdk_present_record});
+  renodx::addons::dlss5::detour_guard::Detach({"test SDK Present retry", reinterpret_cast<void**>(&sdk_present), reinterpret_cast<void*>(&OverridePresent), &sdk_present_record});
   NexusTemporalDestroyWindowDx12(owner);
 }
 inline dxgi::FactoryCreateHwnd host_native_create = nullptr;
@@ -211,6 +211,10 @@ int wmain(int argc, wchar_t** argv) {
     d3d12_test::Check(SUCCEEDED(frontend->Present(1, 0)), "full app present");
     d3d12_test::Check(state.last_closed == base && state.preparations == 1, "complete B copied after effects boundary");
     d3d12_test::Check(SUCCEEDED(frontend->Present(0, DXGI_PRESENT_TEST)) && state.preparations == 1, "TEST leaves source history unchanged");
+    upload(std::vector<uint8_t>(base.size(), 0x21));
+    inject_result.store(DXGI_STATUS_OCCLUDED);
+    d3d12_test::Check(frontend->Present(1, 0) == DXGI_STATUS_OCCLUDED && state.last_attempt == 2,
+                      "occluded SDK Present does not accept its base");
     std::vector<uint8_t> partial(base.size(), 0xCD);
     for (uint32_t y = 0; y < 128; ++y)
       for (uint32_t x = 0; x < 4; ++x) {
@@ -232,10 +236,10 @@ int wmain(int argc, wchar_t** argv) {
           const auto expected = (x < 4 ? partial[index] : base[(y * 256 + x - 4) * 4 + channel]);
           d3d12_test::Check(state.last_closed[index] == expected, "scroll reads prior application B; dirty wins");
         }
-    d3d12_test::Check(state.last_attempt == 2 && state.submissions == 2, "accepted source increments once");
+    d3d12_test::Check(state.last_attempt == 2 && state.submissions == 3, "occlusion did not replace the previous accepted base or advance the source");
     state.fg = true;
     upload(base);
-    inject_retry.store(true);
+    inject_result.store(DXGI_ERROR_WAS_STILL_DRAWING);
     const auto before_retry = state.preparations;
     d3d12_test::Check(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING, "fault-injected SDK nonblocking retry");
     d3d12_test::Check(injected_flags == DXGI_PRESENT_DO_NOT_WAIT && state.preparations == before_retry + 1, "original flags and one preparation retained");
