@@ -376,6 +376,25 @@ class Tracker {
  public:
   void Reset() { anchor_ = {}; }
 
+  bool HasAnchor(FrameId frame, uint32_t width, uint32_t height, bool inverted_depth = true) const {
+    return anchor_.frame == frame && anchor_.width == width && anchor_.height == height
+           && anchor_.inverted_depth == inverted_depth;
+  }
+
+  // The predecessor missed its presentation cutoff, not necessarily the
+  // current fit's cutoff. Use its completed tracks only to recover the gauge.
+  bool RecoverCompletedPredecessor(FrameId expected, const Pair& completed, const DepthDomain& depth) {
+    if (completed.current != expected
+        || HasAnchor(expected, completed.width, completed.height, completed.inverted_depth)) return false;
+    const auto previous_anchor = anchor_;
+    const auto fit = Solve(completed);
+    if (!fit || (fit.device_depth.Needed() && !depth.Admits(expected, fit.device_depth))) {
+      anchor_ = previous_anchor;
+      return false;
+    }
+    return true;
+  }
+
   Result Solve(const Pair& pair) {
     using namespace internal;
     Result result{.frame = pair.current, .previous = pair.previous};
@@ -489,8 +508,7 @@ class Tracker {
       return result;
     }
 
-    const bool anchored = anchor_.frame == pair.previous && anchor_.width == pair.width && anchor_.height == pair.height
-                          && anchor_.inverted_depth == pair.inverted_depth
+    const bool anchored = HasAnchor(pair.previous, pair.width, pair.height, pair.inverted_depth)
                           && (pair.previous_projection == nullptr || anchor_.calibration == *pair.previous_projection);
     const auto* previous_calibration = (pair.previous_projection != nullptr ? pair.previous_projection
                                                                             : (anchored ? &anchor_.calibration : nullptr));

@@ -2,12 +2,14 @@
  * Copyright (C) 2026
  * SPDX-License-Identifier: MIT
  */
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <limits>
 #include <string_view>
 
 #include <funnel.hpp>
+#include <temporal/standalone_xefg_camera.hpp>
 #include <temporal_guides.hpp>
 #include <temporal_media.hpp>
 
@@ -27,6 +29,49 @@ int main() {
       std::cerr << "FAIL temporal guides: " << message << '\n';
     }
   };
+  {
+    namespace camera = renodx::addons::dlss5::temporal_backend::standalone_xefg_camera;
+    constexpr uint32_t width = 1664, height = 986;
+    const auto make_tracks = [=](double yaw, double old_offset, double now_offset, double old_num, double now_num) {
+      std::array<camera::Sample, 180> tracks{};
+      constexpr double focal_y = 1.72;
+      constexpr double focal_x = focal_y * height / width;
+      const double c = std::cos(yaw), s = std::sin(yaw);
+      uint32_t random = 50467;
+      for (size_t i = 0; i < tracks.size(); ++i) {
+        const double u = (static_cast<double>(i % 18) + .5) / 18.;
+        const double v = (static_cast<double>(i / 18) + .5) / 10.;
+        random = random * 1664525u + 1013904223u;
+        const double z = 1. + 3.5 * static_cast<double>(random >> 8) / 16777216.;
+        const double x = (2. * u - 1.) * z / focal_x;
+        const double y = (1. - 2. * v) * z / focal_y;
+        const double old_z = c * z - s * x + .051;
+        tracks[i] = {.current_u = static_cast<float>(u), .current_v = static_cast<float>(v),
+                     .previous_u = static_cast<float>((1. + focal_x * (c * x + s * z + .07) / old_z) * .5),
+                     .previous_v = static_cast<float>((1. - focal_y * (y - .035) / old_z) * .5),
+                     .current_depth = static_cast<float>(now_num / z - now_offset),
+                     .previous_depth = static_cast<float>(old_num / old_z - old_offset),
+                     .confidence = .92f, .visible = 1.f};
+      }
+      return tracks;
+    };
+    const auto initial_tracks = make_tracks(.13, .065, .091, .627, .561);
+    const auto current_tracks = make_tracks(0., .091, .080, .561, .572);
+    const camera::Pair predecessor{.previous = {11, 1}, .current = {11, 2}, .width = width, .height = height, .samples = initial_tracks};
+    const camera::Pair current{.previous = {11, 2}, .current = {11, 3}, .width = width, .height = height, .samples = current_tracks};
+    camera::Tracker tracker;
+    check(tracker.Solve(current).code == camera::ResultCode::UNOBSERVABLE_CALIBRATION,
+          "no-turn current fit cannot recover the projection without preceding calibration");
+    check(!tracker.RecoverCompletedPredecessor({12, 2}, predecessor, {}),
+          "a completed sample from another generation cannot seed the current fit");
+    check(tracker.RecoverCompletedPredecessor(current.previous, predecessor, {})
+              && tracker.HasAnchor(current.previous, width, height),
+          "a completed immediate predecessor can seed projection after its own presentation cutoff");
+    const auto fitted = tracker.Solve(current);
+    check(fitted && fitted.frame == current.current && !fitted.reset_history
+              && fitted.view != fitted.previous_view && fitted.held_out_inliers > 0,
+          "recover only calibration and publish a newly fitted current frame");
+  }
   temporal::Frame first{
       .output = {.swapchain = 7, .device = 5, .generation = 1},
       .source = {.kind = frame_policy::SourceKind::APPLICATION, .source = 7, .generation = 1, .sequence = 1},

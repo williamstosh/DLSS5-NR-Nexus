@@ -462,6 +462,22 @@ struct Context {
         case camera::Readback::PENDING: return finish(Stage::PENDING);
       }
       if (batch.current != expected) return finish(Stage::WRONG_FRAME);
+      if (!camera_tracker->HasAnchor(batch.previous, actual.width, actual.height)) {
+        for (uint32_t prior = 0; prior < camera_samples.size(); ++prior) {
+          auto& predecessor = camera_samples[prior];
+          if (predecessor.frame != batch.previous || predecessor.x != actual.x || predecessor.y != actual.y
+              || predecessor.width != actual.width || predecessor.height != actual.height) continue;
+          camera::SampleBatch completed;
+          const auto predecessor_state = camera_gather->Read(prior, batch.previous, &completed);
+          if (predecessor_state != camera::Readback::PENDING) predecessor = {};
+          if (predecessor_state == camera::Readback::READY) {
+            camera_tracker->RecoverCompletedPredecessor(batch.previous, {.previous = completed.previous,
+                .current = completed.current, .width = actual.width, .height = actual.height,
+                .samples = completed.tracks}, completed.depth_domain);
+          }
+          break;
+        }
+      }
       const auto solved = camera_tracker->Solve({.previous = batch.previous, .current = batch.current,
           .width = actual.width, .height = actual.height, .samples = batch.tracks});
       if (status != nullptr) {
