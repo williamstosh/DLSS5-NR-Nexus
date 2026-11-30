@@ -16,11 +16,20 @@ struct EstimatorApi {
   RecordDx12Fn record = nullptr;
   CommitDx12Fn commit = nullptr;
   DestroyDx12Fn destroy = nullptr;
+  StageNvofDx12Fn stage_nvof = nullptr;
+  DiscardNvofDx12Fn discard_nvof = nullptr;
+  RecordWithMotionSourceDx12Fn record_motion_source = nullptr;
+  StageNvofTunedDx12Fn stage_nvof_tuned = nullptr;
+  StageNvofWithAnalysisDx12Fn stage_nvof_analysis = nullptr;
 };
 
 struct EstimateReceipt {
   Guides guides;
   OutputDx12 dx12;
+  NvofOutcomeDx12 nvof;
+  NvofSettingsReceiptDx12 nvof_settings;
+  AmdAnalysisUse amd_analysis;
+  MotionSourceDx12 motion_source = MotionSourceDx12::UNAVAILABLE;
   uint64_t completion_value = 0;
   bool source_submitted = false;
   bool guides_submitted = false;
@@ -29,7 +38,7 @@ struct EstimateReceipt {
 
 struct EstimatorSlot {
   Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands;
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands, capture_commands;
   VkCommandBuffer source_commands = VK_NULL_HANDLE, guide_commands = VK_NULL_HANDLE;
   VkFence source_complete = VK_NULL_HANDLE, guides_complete = VK_NULL_HANDLE;
   NativeGuideTransfer native_motion, native_depth;
@@ -41,6 +50,13 @@ struct Estimator {
   InteropDevice device;
   EstimatorApi api;
   void* context = nullptr;
+  CreateDx12 create_info;
+  AnalysisExtent requested_analysis;
+  struct RetiredContext {
+    void* native = nullptr;
+    uint64_t value = 0;
+  };
+  RetiredContext retired;
   VkExtent2D extent{};
   VkFormat source_format = VK_FORMAT_UNDEFINED;
   DXGI_FORMAT dx12_format = DXGI_FORMAT_UNKNOWN;
@@ -77,13 +93,14 @@ struct Estimator {
   PFN_vkCmdCopyBuffer copy_buffer = nullptr;
   PFN_vkCmdCopyBufferToImage buffer_to_image = nullptr;
   PFN_vkCmdClearColorImage clear_image = nullptr;
-  uint64_t next_value = 0;
+  uint64_t next_value = 0, unsignaled_value = 0;
   bool failed = false;
   HANDLE event = nullptr;
 
   Estimator(const Device& native, const EstimatorApi& functions, VkQueue game_queue,
       VkExtent2D size, VkFormat format, Shader shader, const wchar_t* assets,
-      std::unique_ptr<InteropDevice> prepared_device = nullptr, InteropDevice::UnwrapDevice unwrap = nullptr)
+      std::unique_ptr<InteropDevice> prepared_device = nullptr, InteropDevice::UnwrapDevice unwrap = nullptr,
+      AmdAnalysisSettings settings = {}, AnalysisExtent active = {})
       : device(prepared_device != nullptr ? std::move(*prepared_device) : InteropDevice(native, unwrap)),
         api(functions), extent(size), source_format(format), graphics_queue(game_queue), queue_family(native.queue_family) {
     if (extent.width == 0 || extent.height == 0 || api.create == nullptr || api.record == nullptr
@@ -158,12 +175,19 @@ struct Estimator {
     }
     event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (event == nullptr) throw std::runtime_error("Vulkan estimator completion event failed");
-    const float analysis_scale = std::min(1.f, 960.f / static_cast<float>(extent.width));
-    const CreateDx12 create{.device = device.dx12.Get(), .width = extent.width, .height = extent.height,
-        .analysis_width = std::max(64u, (static_cast<uint32_t>(extent.width * analysis_scale) + 7u) & ~7u),
-        .analysis_height = std::max(64u, (static_cast<uint32_t>(extent.height * analysis_scale) + 7u) & ~7u),
+    requested_analysis = AmdAnalysisExtent(extent.width, extent.height, settings, active);
+    create_info = {.device = device.dx12.Get(), .width = extent.width, .height = extent.height,
+        .analysis_width = requested_analysis.width, .analysis_height = requested_analysis.height,
         .format = dx12_format, .guides_shader = shader, .asset_directory = assets, .normalize_native_depth = true};
-    if (api.create(&create, &context) != Result::READY || context == nullptr) throw std::runtime_error("Vulkan shared AMD estimator unavailable");
+    if (api.create(&create_info, &context) != Result::READY) {
+      const auto standard = AmdAnalysisExtent(extent.width, extent.height);
+      if (standard != requested_analysis) {
+        create_info.analysis_width = standard.width;
+        create_info.analysis_height = standard.height;
+        api.create(&create_info, &context);
+      }
+    }
+    if (context == nullptr) throw std::runtime_error("Vulkan shared AMD estimator unavailable");
     } catch (...) { Retire(); throw; }
   }
   Estimator(const Estimator&) = delete;
@@ -180,13 +204,62 @@ struct Estimator {
       slot.source_complete = slot.guides_complete = VK_NULL_HANDLE;
       slot.source_submitted = slot.guides_submitted = false;
     }
+    // ExecuteCommandLists has no return status. If its following signal failed,
+    // try to place a real retirement point on this private D3D12 queue.
+    if (unsignaled_value != 0 && SUCCEEDED(device.dx12->GetDeviceRemovedReason())
+        && SUCCEEDED(queue->Signal(guides_ready->dx12.Get(), unsignaled_value))) {
+      next_value = unsignaled_value;
+    }
     if (guides_ready != nullptr && next_value != 0 && guides_ready->dx12->GetCompletedValue() < next_value && event != nullptr) {
       if (SUCCEEDED(guides_ready->dx12->SetEventOnCompletion(next_value, event))) WaitForSingleObject(event, INFINITE);
+    }
+    if (retired.native != nullptr) {
+      api.destroy(retired.native);
+      retired = {};
     }
     if (context != nullptr) api.destroy(context);
     if (pool != VK_NULL_HANDLE) destroy_pool(device.native.device, pool, nullptr);
     if (event != nullptr) CloseHandle(event);
     context = nullptr; pool = VK_NULL_HANDLE; event = nullptr;
+  }
+
+  bool SetAnalysisSettings(const AmdAnalysisSettings& settings, AnalysisExtent active = {}) {
+    if (failed) return false;
+    const auto completed = guides_ready->dx12->GetCompletedValue();
+    if (completed == UINT64_MAX) return false;
+    if (retired.native != nullptr && completed >= retired.value) {
+      api.destroy(retired.native);
+      retired = {};
+    }
+    const auto next = AmdAnalysisExtent(extent.width, extent.height, settings, active);
+    if (next == requested_analysis || retired.native != nullptr) return false;
+    requested_analysis = next;
+    const AnalysisExtent in_use{.width = create_info.analysis_width, .height = create_info.analysis_height};
+    if (next == in_use) return false;
+
+    auto requested = create_info;
+    requested.analysis_width = next.width;
+    requested.analysis_height = next.height;
+    void* replacement = nullptr;
+    if (api.create(&requested, &replacement) != Result::READY || replacement == nullptr) {
+      const auto standard = AmdAnalysisExtent(extent.width, extent.height);
+      if (in_use == standard) return false;
+      requested.analysis_width = standard.width;
+      requested.analysis_height = standard.height;
+      if (api.create(&requested, &replacement) != Result::READY || replacement == nullptr) return false;
+    }
+    const auto retirement = next_value + 1;
+    // The private queue also runs FI's guide read. Retire only after all
+    // earlier consumers, without replacing the Vulkan images or WSI owner.
+    if (FAILED(queue->Signal(guides_ready->dx12.Get(), retirement))) {
+      api.destroy(replacement);
+      return false;
+    }
+    next_value = retirement;
+    retired = {.native = context, .value = retirement};
+    context = replacement;
+    create_info = requested;
+    return true;
   }
 
   // The optional target belongs to the presentation window. Request it only
@@ -195,7 +268,8 @@ struct Estimator {
 
   EstimateReceipt Record(const Source& source, const Guides& targets, const VkPresentInfoKHR& pending,
       bool import_guides = true, const NativeGuides* native = nullptr,
-      EnsureConfidenceTarget ensure_confidence = nullptr, void* confidence_owner = nullptr) {
+      EnsureConfidenceTarget ensure_confidence = nullptr, void* confidence_owner = nullptr,
+      const NvofOptionDx12& nvof = {}) {
     EstimateReceipt receipt;
     const auto cancel = [&](int*) { if (receipt.source_submitted && receipt.completion_value == 0) { failed = true; } };
     int cancellation_key = 0;
@@ -229,6 +303,27 @@ struct Estimator {
     const bool native_motion = native != nullptr && copy_buffer != nullptr
         && (!native->motion_jittered || native->jitter_known) && slot.native_motion.Ensure(&device, native->motion);
     const bool native_depth = native != nullptr && copy_buffer != nullptr && slot.native_depth.Ensure(&device, native->depth);
+    bool stage_nvof = nvof && !native_motion;
+    if (nvof && native_motion) {
+      receipt.nvof = {.result = Result::UNSUPPORTED, .reason = "native_motion_preferred"};
+    }
+    if (stage_nvof && ((api.stage_nvof == nullptr && api.stage_nvof_tuned == nullptr) || api.discard_nvof == nullptr)) {
+      stage_nvof = false;
+      receipt.nvof = {.result = Result::UNSUPPORTED, .reason = "nvof_companion_unavailable"};
+    }
+    if (stage_nvof && slot.capture_commands == nullptr) {
+      // The previous execution of the capture list can still be in flight
+      // when guide work is submitted. Keep distinct lists, but one allocator.
+      Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> capture;
+      if (SUCCEEDED(device.dx12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
+                                                  IID_PPV_ARGS(&capture)))
+          && SUCCEEDED(capture->Close())) {
+        slot.capture_commands = std::move(capture);
+      } else {
+        stage_nvof = false;
+        receipt.nvof = {.result = Result::FAILED, .reason = "nvof_source_commands_unavailable"};
+      }
+    }
     const VkCommandBufferBeginInfo begin_info{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     if (reset(slot.source_commands, 0) != VK_SUCCESS || begin(slot.source_commands, &begin_info) != VK_SUCCESS) return receipt;
@@ -284,7 +379,7 @@ struct Estimator {
       export_native(native->depth, slot.native_depth);
     }
     if (end(slot.source_commands) != VK_SUCCESS) return receipt;
-    const uint64_t value = next_value + 1;
+    uint64_t value = next_value + 1;
     const VkD3D12FenceSubmitInfoKHR source_values{.sType = VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR,
         .signalSemaphoreValuesCount = 1, .pSignalSemaphoreValues = &value};
     const std::vector<VkPipelineStageFlags> stages(pending.waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
@@ -292,26 +387,28 @@ struct Estimator {
         .waitSemaphoreCount = pending.waitSemaphoreCount, .pWaitSemaphores = pending.pWaitSemaphores,
         .pWaitDstStageMask = stages.data(), .commandBufferCount = 1, .pCommandBuffers = &slot.source_commands,
         .signalSemaphoreCount = 1, .pSignalSemaphores = &source_ready->semaphore};
-    if (reset_fences(device.native.device, 1, &slot.source_complete) != VK_SUCCESS
-        || submit(graphics_queue, 1, &source_submission, slot.source_complete) != VK_SUCCESS) return receipt;
+    if (reset_fences(device.native.device, 1, &slot.source_complete) != VK_SUCCESS) return receipt;
+    slot.source_submitted = false;
+    if (submit(graphics_queue, 1, &source_submission, slot.source_complete) != VK_SUCCESS) return receipt;
     slot.source_submitted = true;
     receipt.source_submitted = true;
-    if (FAILED(slot.allocator->Reset()) || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))
+    auto* capture = (stage_nvof ? slot.capture_commands.Get() : slot.commands.Get());
+    if (FAILED(slot.allocator->Reset()) || FAILED(capture->Reset(slot.allocator.Get(), nullptr))
         || FAILED(queue->Wait(source_ready->dx12.Get(), value))) return receipt;
-    source_buffer->Transition(slot.commands.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+    source_buffer->Transition(capture, D3D12_RESOURCE_STATE_COPY_SOURCE);
     const D3D12_TEXTURE_COPY_LOCATION source_location{.pResource = source_buffer->dx12.Get(),
         .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = source_footprint};
     const D3D12_TEXTURE_COPY_LOCATION color_location{.pResource = color.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-    slot.commands->CopyTextureRegion(&color_location, 0, 0, 0, &source_location, nullptr);
-    source_buffer->Transition(slot.commands.Get(), D3D12_RESOURCE_STATE_COMMON);
+    capture->CopyTextureRegion(&color_location, 0, 0, 0, &source_location, nullptr);
+    source_buffer->Transition(capture, D3D12_RESOURCE_STATE_COMMON);
     const auto color_space = (source.color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT
         ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : source.color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
         ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
     if (native_motion) {
-      slot.native_motion.Import(slot.commands.Get());
+      slot.native_motion.Import(capture);
     }
     if (native_depth) {
-      slot.native_depth.Import(slot.commands.Get());
+      slot.native_depth.Import(capture);
     }
     const FrameDx12 input{.commands = slot.commands.Get(), .color = color.Get(),
         .color_state = D3D12_RESOURCE_STATE_COPY_DEST, .color_space = color_space,
@@ -330,7 +427,42 @@ struct Estimator {
         .native_jitter_known = (native != nullptr && native->jitter_known),
         .native_jitter_u = (native != nullptr ? native->jitter_u : 0.f),
         .native_jitter_v = (native != nullptr ? native->jitter_v : 0.f)};
-    const auto result = api.record(context, &input, &receipt.dx12);
+    bool final_commands_submitted = false;
+    const auto discard = [&](const FrameDx12* frame) {
+      if (!final_commands_submitted) {
+        api.discard_nvof(context, frame);
+      }
+    };
+    std::unique_ptr<const FrameDx12, decltype(discard)> staged(nullptr, discard);
+    const auto submit_dx12 = [&](ID3D12GraphicsCommandList* commands, bool final) {
+      if (FAILED(commands->Close())) return false;
+      ID3D12CommandList* lists[]{commands};
+      queue->ExecuteCommandLists(1, lists);
+      final_commands_submitted = final;
+      unsignaled_value = value;
+      if (FAILED(queue->Signal(guides_ready->dx12.Get(), value))) return false;
+      unsignaled_value = 0;
+      next_value = slot.dx12_value = transfer->read_complete = value;
+      return true;
+    };
+    if (stage_nvof) {
+      if (!submit_dx12(capture, false) || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) {
+        receipt.nvof = {.result = Result::FAILED, .reason = "nvof_source_copy_unavailable"};
+        return receipt;
+      }
+      // The original Vulkan submission already consumed the app's waits.
+      // Downstream can use only the D3D12 fence for the actual captured S.
+      const StageNvofDx12 request{.source = &input, .queue = queue.Get(),
+          .source_fence = guides_ready->dx12.Get(), .source_value = value,
+          .shader = nvof.shader, .quality = nvof.quality};
+      staged.reset(&input);
+      receipt.nvof = DispatchNvofStage(context, api.stage_nvof, api.stage_nvof_tuned, api.stage_nvof_analysis,
+          request, nvof, {.width = extent.width, .height = extent.height}, &receipt.nvof_settings);
+      value = next_value + 1;
+    }
+    const auto result = (api.record_motion_source != nullptr
+        ? api.record_motion_source(context, &input, &receipt.dx12, &receipt.motion_source)
+        : api.record(context, &input, &receipt.dx12));
     if (result != Result::READY && result != Result::WARMING) { slot.commands->Close(); return receipt; }
     const auto copy_guide = [&](ID3D12Resource* texture, SharedBuffer* buffer, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint) {
       D3D12_RESOURCE_BARRIER transition{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -369,15 +501,14 @@ struct Estimator {
         confidence_target = {};
       }
     }
-    if (FAILED(slot.commands->Close())) return receipt;
-    ID3D12CommandList* commands[]{slot.commands.Get()};
-    queue->ExecuteCommandLists(1, commands);
-    if (FAILED(queue->Signal(guides_ready->dx12.Get(), value))) return receipt;
-    next_value = slot.dx12_value = transfer->read_complete = value;
+    if (!submit_dx12(slot.commands.Get(), true)) return receipt;
     const SubmittedDx12 submitted{.fence = guides_ready->dx12.Get(), .value = value,
         .source_generation = source.source_epoch, .source_sequence = source.source_sequence, .slot = slot_index};
     api.commit(context, &submitted);
     receipt.completion_value = value;
+    receipt.amd_analysis = ObserveAmdAnalysis({.width = create_info.analysis_width, .height = create_info.analysis_height},
+                                               {.width = extent.width, .height = extent.height},
+                                               input, receipt.motion_source, receipt.dx12);
     receipt.native_motion = native_motion && receipt.dx12.motion_ready;
     receipt.native_depth = native_depth && receipt.dx12.depth_ready;
     // Independent FG consumes these textures on the same D3D12 queue. It must
@@ -423,8 +554,9 @@ struct Estimator {
     const VkSubmitInfo guide_submission{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &guide_values,
         .waitSemaphoreCount = 1, .pWaitSemaphores = &guides_ready->semaphore, .pWaitDstStageMask = &wait_stage,
         .commandBufferCount = 1, .pCommandBuffers = &slot.guide_commands};
-    if (reset_fences(device.native.device, 1, &slot.guides_complete) != VK_SUCCESS
-        || submit(graphics_queue, 1, &guide_submission, slot.guides_complete) != VK_SUCCESS) return receipt;
+    if (reset_fences(device.native.device, 1, &slot.guides_complete) != VK_SUCCESS) return receipt;
+    slot.guides_submitted = false;
+    if (submit(graphics_queue, 1, &guide_submission, slot.guides_complete) != VK_SUCCESS) return receipt;
     slot.guides_submitted = true;
     receipt.guides_submitted = true;
     receipt.guides = targets;

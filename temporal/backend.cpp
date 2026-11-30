@@ -34,6 +34,73 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordDx12(
   catch (...) { return backend::Result::FAILED; }
 }
 
+extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordWithMotionSourceDx12(
+    void* context, const backend::FrameDx12* input, backend::OutputDx12* output,
+    backend::MotionSourceDx12* origin) noexcept {
+  if (output != nullptr) *output = {};
+  if (origin != nullptr) *origin = backend::MotionSourceDx12::UNAVAILABLE;
+  if (context == nullptr || input == nullptr || output == nullptr || origin == nullptr) {
+    return backend::Result::INVALID_INPUT;
+  }
+  try {
+    return static_cast<backend::dx12::Context*>(context)->Record(*input, output, nullptr, origin);
+  } catch (...) {
+    return backend::Result::FAILED;
+  }
+}
+
+extern "C" __declspec(dllexport) backend::Result NexusTemporalStageNvofDx12(
+    void* context, const backend::StageNvofDx12* stage, backend::NvofOutcomeDx12* outcome) noexcept {
+  if (context == nullptr || stage == nullptr || stage->source == nullptr || outcome == nullptr) {
+    return backend::Result::INVALID_INPUT;
+  }
+  *outcome = {};
+  try { return static_cast<backend::dx12::Context*>(context)->StageNvof(*stage, outcome); }
+  catch (...) {
+    *outcome = {.result = backend::Result::FAILED, .reason = "nvof_setup_failed"};
+    return outcome->result;
+  }
+}
+
+extern "C" __declspec(dllexport) backend::Result NexusTemporalStageNvofWithDeviceIdentityDx12(
+    void* context, const backend::StageNvofDx12* stage, const backend::NvofTuningDx12* tuning,
+    const backend::AnalysisExtent* analysis, backend::NvofOutcomeDx12* outcome,
+    backend::NvofSettingsReceiptDx12* settings, backend::DeviceIdentityDx12 identify_device) noexcept {
+  if (outcome == nullptr || settings == nullptr) return backend::Result::INVALID_INPUT;
+  *outcome = {};
+  *settings = {};
+  if (context == nullptr || stage == nullptr || stage->source == nullptr || tuning == nullptr) {
+    return outcome->result = backend::Result::INVALID_INPUT;
+  }
+  try { return static_cast<backend::dx12::Context*>(context)->StageNvof(*stage, outcome, *tuning, settings, analysis, identify_device); }
+  catch (...) {
+    *outcome = {.result = backend::Result::FAILED, .reason = "nvof_setup_failed"};
+    return outcome->result;
+  }
+}
+
+extern "C" __declspec(dllexport) backend::Result NexusTemporalStageNvofWithAnalysisDx12(
+    void* context, const backend::StageNvofDx12* stage, const backend::NvofTuningDx12* tuning,
+    const backend::AnalysisExtent* analysis, backend::NvofOutcomeDx12* outcome,
+    backend::NvofSettingsReceiptDx12* settings) noexcept {
+  return NexusTemporalStageNvofWithDeviceIdentityDx12(context, stage, tuning, analysis, outcome, settings, nullptr);
+}
+
+extern "C" __declspec(dllexport) backend::Result NexusTemporalStageNvofTunedDx12(
+    void* context, const backend::StageNvofDx12* stage, const backend::NvofTuningDx12* tuning,
+    backend::NvofOutcomeDx12* outcome, backend::NvofSettingsReceiptDx12* settings) noexcept {
+  return NexusTemporalStageNvofWithAnalysisDx12(context, stage, tuning, nullptr, outcome, settings);
+}
+
+extern "C" __declspec(dllexport) void NexusTemporalDiscardNvofDx12(
+    void* context, const backend::FrameDx12* frame) noexcept {
+  if (context == nullptr || frame == nullptr || frame->slot >= backend::RING_SIZE) return;
+  auto* owner = static_cast<backend::dx12::Context*>(context);
+  if (owner->nvof_motion != nullptr) {
+    owner->nvof_motion->Discard(*frame);
+  }
+}
+
 extern "C" __declspec(dllexport) backend::Result NexusTemporalStageMediaDx12(
     void* context, const backend::StageMediaDx12* frame, backend::StagedMediaDx12* staged) noexcept {
   if (context == nullptr || frame == nullptr || staged == nullptr) return backend::Result::INVALID_INPUT;

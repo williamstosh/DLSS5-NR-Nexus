@@ -171,6 +171,12 @@ inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
   if (!std::isfinite(number) || number < rule.minimum || number > rule.maximum) {
     return false;
   }
+  if (key == "NRNvofOutputGrid" || key == "NRAmdAnalysisWidth" || key == "NRNvofAnalysisWidth") {
+    if (std::floor(number) != number) return false;
+    const auto value = static_cast<uint32_t>(number);
+    if (key == "NRNvofOutputGrid") return temporal_backend::ValidNvofOutputGrid(value);
+    return temporal_backend::ValidFixedAnalysisWidth(value, key == "NRAmdAnalysisWidth");
+  }
   const auto* setting = FindSetting(key);
   return (setting != nullptr && setting->f != nullptr)
       || key == "UiHudOffsetX" || key == "UiHudOffsetY" || std::floor(number) == number;
@@ -566,13 +572,25 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
       configuration::Set(nullptr, kConfigSection, key.c_str(), value ? value->c_str() : nullptr);
     }
     for (const auto& [key, value] : backup) {
-      restored &= ReadPresentRestoreRaw(key.c_str()) == value;
+      const bool cache_restored = ReadPresentRestoreRaw(key.c_str()) == value;
+      restored &= cache_restored;
+      if (const auto index = MotionConfigurationIndex(key)) {
+        const auto expected = (value ? ParseMotionConfigurationValue(*index, *value) : std::nullopt);
+        TrackMotionConfigurationWrite(*index, expected, cache_restored && (!value || expected.has_value()));
+      }
     }
     *error = (restored ? "Configuration write failed; previous settings restored."
                        : "Configuration write failed; runtime unchanged. Some saved values could not be restored.");
     return false;
   }
   for (const auto& row : changes) {
+    if (const auto index = MotionConfigurationIndex(row.key)) {
+      std::optional<uint32_t> value;
+      if (!row.after.is_null()) {
+        value = (row.after.is_boolean() ? static_cast<uint32_t>(row.after.get<bool>()) : row.after.get<uint32_t>());
+      }
+      TrackMotionConfigurationWrite(*index, value, true);
+    }
     if (row.key == "NRFollowInputRes" || row.key == "NRResolutionScale") {
       ++nr_resolution_commit_epochs[0];
     }

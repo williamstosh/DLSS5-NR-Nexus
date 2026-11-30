@@ -31,24 +31,7 @@ RWTexture2D<float> Depth : register(u4);
 RWStructuredBuffer<float> Alignment : register(u5);
 SamplerState LinearClamp : register(s0);
 
-float Luminance(float3 value) {
-  return dot(max(value, 0.0), float3(0.2126, 0.7152, 0.0722));
-}
-
-float3 PhotoColor(float3 value) {
-  value = max(value, 0.0);
-  if (transfer_function == 1) {
-    const float3 power_value = pow(value, 1.0 / 78.84375);
-    value = 10000.0 * pow(max(power_value - 0.8359375, 0.0) / max(18.8515625 - 18.6875 * power_value, 1e-6), 1.0 / 0.1593017578125);
-    value = mul(float3x3(1.660491, -0.587641, -0.072850, -0.124550, 1.132900, -0.008349, -0.018151, -0.100579, 1.118730), value) / 80.0;
-  }
-  if (transfer_function != 0) {
-    value = max(value, 0.0);
-    value = value / (1.0 + value);
-    value = pow(value, 1.0 / 2.2);
-  }
-  return saturate(value);
-}
+#include "temporal_analysis_color.hlsli"
 
 float3 ReadDetailPatch(Texture2D<float4> source, float2 uv, float2 spacing, float4 centers, out float3 patch[4]) {
   const float2 x = float2(spacing.x, 0.0);
@@ -156,7 +139,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     const float3 color = Current.SampleLevel(LinearClamp, uv, 0).rgb;
     // RGB is left in the transfer domain required by the AMD estimator.
     // Alpha is unused by optical flow; it stores the cheap matching proxy.
-    Analysis[pixel] = float4(color, Luminance(PhotoColor(color)));
+    Analysis[pixel] = float4(color, Luminance(PhotoColor(color, transfer_function)));
     return;
   }
   if (mode == 2) {
@@ -164,7 +147,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     const float2 uv = ((pixel + 0.5) / float2(anchor_width, anchor_height) - float2(viewport_offset_x, viewport_offset_y))
         / float2(viewport_scale_x, viewport_scale_y);
     float3 color = float3(0.485, 0.456, 0.406);
-    if (all(uv >= 0.0) && all(uv <= 1.0)) color = PhotoColor(Current.SampleLevel(LinearClamp, uv * source_visible.xy + source_visible.zw, 0).rgb);
+    if (all(uv >= 0.0) && all(uv <= 1.0)) color = PhotoColor(Current.SampleLevel(LinearClamp, uv * source_visible.xy + source_visible.zw, 0).rgb, transfer_function);
     color = (color - float3(0.485, 0.456, 0.406)) / float3(0.229, 0.224, 0.225);
     const uint offset = pixel.y * anchor_width + pixel.x;
     const uint plane = anchor_width * anchor_height;
@@ -179,7 +162,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     [unroll] for (int y = -1; y <= 1; y += 2) {
       [unroll] for (int x = -1; x <= 1; x += 2) {
         const float2 uv = (center + float2(x, y) / 32.0) * source_visible.xy + source_visible.zw;
-        total += Luminance(PhotoColor(Current.SampleLevel(LinearClamp, uv, 0).rgb));
+        total += Luminance(PhotoColor(Current.SampleLevel(LinearClamp, uv, 0).rgb, transfer_function));
       }
     }
     Alignment[group_index] = total * 0.25;
@@ -257,7 +240,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     if (value <= 0.0 && history_ready != 0 && flow_ready) {
       // An uncovered pixel can borrow only from a nearby matched surface
       // of similar current color, never from the occluding old pixel.
-      const float luma = Luminance(PhotoColor(Current.SampleLevel(LinearClamp, uv, 0).rgb));
+      const float luma = Luminance(PhotoColor(Current.SampleLevel(LinearClamp, uv, 0).rgb, transfer_function));
       const float2 texel = 2.0 / float2(width, height);
       float best = 0.055;
       [unroll] for (uint side = 0; side < 4; ++side) {
@@ -267,7 +250,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
         const int2 sample_pixel = clamp(int2(pixel) + int2(round(offset * float2(width, height))),
             0, int2(width, height) - 1);
         const float neighbor_confidence = DecodeConfidence(CurrentConfidence.Load(int3(sample_pixel, 0)));
-        const float difference = abs(luma - Luminance(PhotoColor(Current.SampleLevel(LinearClamp, sample_uv, 0).rgb)));
+        const float difference = abs(luma - Luminance(PhotoColor(Current.SampleLevel(LinearClamp, sample_uv, 0).rgb, transfer_function)));
         if (neighbor_confidence < 0.6 || difference >= best) continue;
         const float2 old_sample = sample_uv + CurrentMotion.SampleLevel(LinearClamp, sample_uv, 0);
         if (any(old_sample < 0.0) || any(old_sample > 1.0)) continue;

@@ -267,6 +267,14 @@ function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [str
             elseif ($configSymbols.ContainsKey($reader.Groups[2].Value)) { $configSymbols[$reader.Groups[2].Value] }
         }
     })
+    # The motion settings use the shared typed INI reader; resolve each real call
+    # through its Setting owner rather than listing an unrelated literal key.
+    $iniKeys += @(foreach ($reader in [regex]::Matches($Config,
+            '\bread_temporal_setting\(\s*(\w+)\s*,\s*&\w+\s*\)')) {
+        $owner = $reader.Groups[1].Value
+        if (-not $configSymbols.ContainsKey($owner)) { throw "Unresolved motion INI key: $owner" }
+        $configSymbols[$owner]
+    })
     $iniKeys += @([regex]::Matches($Config, '\{\s*"([A-Za-z_]\w*)"\s*,\s*IniKind::\w+\s*\}') | ForEach-Object { $_.Groups[1].Value })
     return [ordered]@{ settings=@($settings | Sort-Object -CaseSensitive -Unique)
         presets=@($presetKeys | Sort-Object -CaseSensitive -Unique)

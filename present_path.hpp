@@ -572,6 +572,11 @@ struct PresentStream {
   uintptr_t temporal_frontend = 0;
   std::optional<temporal_backend::WindowResult> temporal_fg_status;
   int64_t temporal_fg_status_ns = 0;
+  temporal_backend::client::MotionUseReceipt temporal_fg_motion;
+  struct PreparedFgMotion {
+    uint64_t epoch = 0, sequence = 0;
+    std::optional<temporal_backend::MotionSourceDx12> source;
+  } prepared_fg_motion;
   MonitorDelivery ordinary_monitor_delivery;
   uint64_t temporal_color_version = 0;
   temporal_backend::client::Delivery temporal_delivery;
@@ -852,7 +857,7 @@ inline void RememberOrdinaryMonitorColor(fg::xefg::OrdinaryPresentAttempt attemp
       .frame = {.kind = present_frame_policy::SourceKind::APPLICATION, .source = output.swapchain,
           .generation = output.generation, .sequence = attempt.serial, .output_epoch = output.generation,
           .pass_begin = written.pass_begin, .pass_count = written.pass_count},
-      .consumer = MonitorConsumer::DXGI};
+      .consumer = MonitorConsumer::DXGI, .motion_source = written.motion_source};
 }
 
 inline void ObserveOrdinaryPresentEffects(reshade::api::effect_runtime* runtime, bool started) {
@@ -3804,6 +3809,10 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   bool recording_closed = false;
   bool submitted = false;
   bool adaptive_delivered = false;
+  bool source_flushed = false;
+  std::optional<temporal_backend::FrameDx12> staged_motion_source;
+  temporal_backend::NvofOutcomeDx12 nvof_outcome;
+  temporal_backend::NvofSettingsReceiptDx12 nvof_settings;
   NrRecording recording;
   NrModelPreparationResult preparation;
   const auto execute_owned = [&](ID3D12CommandList* list) {
@@ -3828,6 +3837,9 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       stream.base_history_unbound = true;
     }
     if (!recording_started || submitted) return;
+    if (staged_motion_source && slot->temporal != nullptr) {
+      slot->temporal->DiscardNvof(*staged_motion_source);
+    }
     // CPU-side NGX/state ledgers may have advanced even if Close failed.
     // Discard the recording and retire its private state before another try.
     if (!recording_closed) slot->list->Close();
@@ -3953,6 +3965,9 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       ? target.temporal_source_generation : stream.application_output.generation);
   const uint64_t source_sequence = (target.temporal_source_sequence != 0
       ? target.temporal_source_sequence : stream.application_sequence);
+  const auto amd_settings = RequestedAmdAnalysisSettings();
+  auto used_motion_source = temporal_backend::MotionSourceDx12::UNAVAILABLE;
+  temporal_backend::AmdAnalysisUse amd_analysis;
   if (((estimate_nr && missing_guides) || target.temporal_fg_consumer)
       && !mixed && target.domain == present_restore_scope::Domain::FINAL_PRESENT
       && stream.fg_multiplier == 1 && stream.application_output == target.adaptive_output
@@ -3962,18 +3977,23 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     const auto source = backbuffer->GetDesc();
     // The SDK and its asynchronous worker use the native device. ReShade's
     // application face remains the authority for the existing NR runtime.
+    const auto analysis_source = temporal_backend::AnalysisSourceExtent(
+        static_cast<uint32_t>(source.Width), source.Height, target.temporal_visible.x, target.temporal_visible.y,
+        target.temporal_visible.width, target.temporal_visible.height);
     auto* estimator_device = present_ring.device;
     renodx::utils::directx::NativeFromReShadeProxy(&estimator_device);
     if (stream.temporal == nullptr || stream.temporal->device != estimator_device
         || stream.temporal->width != source.Width || stream.temporal->height != source.Height
         || stream.temporal->format != source.Format
+        || stream.temporal->requested_analysis != temporal_backend::AmdAnalysisExtent(
+            static_cast<uint32_t>(source.Width), source.Height, amd_settings, analysis_source)
         || stream.temporal->depth_width != DeriveFeatureState(&block).input_width
         || stream.temporal->depth_height != DeriveFeatureState(&block).input_height
         || !stream.temporal->estimates_depth) {
       stream.temporal = std::make_shared<temporal_backend::client::Dx12Context>(estimator_device,
           static_cast<uint32_t>(source.Width), source.Height, source.Format,
           temporal_backend::Shader{.data = __temporal_guides.data(), .size = __temporal_guides.size()},
-          DeriveFeatureState(&block).input_width, DeriveFeatureState(&block).input_height, true, true);
+          DeriveFeatureState(&block).input_width, DeriveFeatureState(&block).input_height, true, true, false, amd_settings, analysis_source);
     }
     slot->temporal = stream.temporal;
     if (slot->temporal->native != nullptr) {
@@ -4023,7 +4043,31 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
           source_frame.depth_view_offset_y = static_cast<float>(native_contract.depth_y) / extent.Height;
         }
       }
-      const auto estimated = slot->temporal->module->record(slot->temporal->native, &source_frame, &slot->temporal_output);
+      if (const auto nvof = RequestedTemporalNvof(); nvof) {
+        using temporal_backend::Result;
+        if (source_frame.native_motion != nullptr
+            && (!source_frame.motion_includes_jitter || source_frame.native_jitter_known)) {
+          nvof_outcome = {.result = Result::UNSUPPORTED, .reason = "native_motion_preferred"};
+        } else if (const auto owner = ordinary_present_attempts.find(reinterpret_cast<const void*>(target.ordinary_attempt.owner));
+                   !base_frame && queue != nullptr && target.ordinary_attempt
+                       && owner != ordinary_present_attempts.end() && owner->second.attempt == target.ordinary_attempt
+                       && owner->second.pre_effects_full_color && owner->second.queue ==
+                           reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(native_queue))) {
+          // The ordinary application source has already been observed at the
+          // pre-effects cut. Submit the host's preceding source commands once
+          // before the independent OF engine can read this same color.
+          queue->flush_immediate_command_list();
+          source_flushed = true;
+          staged_motion_source = source_frame;
+          nvof_outcome = slot->temporal->StageNvof(source_frame, native_queue, nvof, nullptr, 0, &nvof_settings);
+        } else {
+          nvof_outcome = {.result = Result::UNSUPPORTED, .reason = "nvof_unverified_source"};
+        }
+      }
+      const auto estimated = slot->temporal->Record(source_frame, &slot->temporal_output, nullptr, &used_motion_source);
+      amd_analysis = temporal_backend::ObserveAmdAnalysis(
+          slot->temporal->analysis, {.width = slot->temporal->width, .height = slot->temporal->height},
+          source_frame, used_motion_source, slot->temporal_output);
       if (estimated == temporal_backend::Result::READY || estimated == temporal_backend::Result::WARMING) {
         if (estimate_nr && slot->temporal_output.motion_ready && (guides == nullptr || guides->motion == nullptr)) {
           target.temporal_confidence = slot->temporal_output.confidence;
@@ -4072,6 +4116,14 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       RecordWarmPresentNeutralGuides(&stream.warm_neutral_guides, slot->list);
     }
     auto recording_target = target;
+    using MotionSource = temporal_backend::MotionSourceDx12;
+    recording_target.nr_motion_source = MotionSource::UNAVAILABLE;  // The default is the neutral guide.
+    if (motion != nullptr && guides != nullptr && motion == guides->motion) {
+      recording_target.nr_motion_source = MotionSource::NATIVE;
+    } else if (motion != nullptr && slot->temporal_output.motion_ready && motion == slot->temporal_output.motion) {
+      recording_target.nr_motion_source = (used_motion_source != MotionSource::UNAVAILABLE
+          ? std::optional{used_motion_source} : std::nullopt);
+    }
     if (target.temporal_delivery != nullptr || (target.ordinary_attempt && !mixed
         && target.domain == present_restore_scope::Domain::FINAL_PRESENT)) {
       recording_target.nr_color_write = &written_color;
@@ -4169,7 +4221,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   }
   // Add-on work recorded earlier through ReShade's immediate list keeps its
   // place ahead of NR.
-  if (queue != nullptr && !base_frame && (!identified_frame || observed_application_source)) {
+  if (!source_flushed && queue != nullptr && !base_frame && (!identified_frame || observed_application_source)) {
     queue->flush_immediate_command_list();
   }
   ID3D12CommandList* list = slot->list;
@@ -4228,6 +4280,10 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     if (slot->temporal != nullptr && slot->temporal_output.source_sequence != 0) {
       published.context = slot->temporal;
       published.guides = slot->temporal_output;
+      published.nvof = nvof_outcome;
+      published.nvof_settings = nvof_settings;
+      published.motion_source = used_motion_source;
+      published.amd_analysis = amd_analysis;
       published.fence = present_ring.fence;
       published.value = slot->value;
     }

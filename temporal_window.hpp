@@ -147,6 +147,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.temporal_source.Reset();
       stream.temporal_fg_status.reset();
       stream.temporal_fg_status_ns = 0;
+      stream.prepared_fg_motion = {};
+      stream.temporal_fg_motion = {};
     }
     // The host excludes DXGI TEST and retries for an already prepared
     // DO_NOT_WAIT attempt. The downstream physical FG swaps never reenter it.
@@ -368,6 +370,7 @@ inline bool PrepareIndependentWindow(
   });
   if (entry == present_streams.end()) return false;
   auto& stream = entry->second;
+  stream.prepared_fg_motion = {};
   const auto& pair = stream.temporal_source.pair;
   if (stream.temporal_source_pending || !temporal_guides::Known(pair.current)) return false;
   const auto sequence = pair.current.source.sequence;
@@ -383,9 +386,15 @@ inline bool PrepareIndependentWindow(
     stream.standalone_submission.Submit(bridge.queue, {.color = bridge_frame->pre_effects_color, .color_state = bridge_frame->pre_effects_state, .color_space = bridge_frame->pre_effects_color_space, .source_generation = stream.temporal_epoch, .source_sequence = sequence, .reset = !pair.continuous, .visible_x = pair.current.region.x, .visible_y = pair.current.region.y, .visible_width = pair.current.region.width, .visible_height = pair.current.region.height},
                                         {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, delivery,
                                         bridge_frame->pre_effects_fence, bridge_frame->pre_effects_value,
-                                        &stream.temporal_media_ticket);
+                                        &stream.temporal_media_ticket, RequestedTemporalNvof(), RequestedAmdAnalysisSettings());
   }
-  return FillTemporalWindowFrame(&stream, *delivery, frame);
+  const bool prepared = FillTemporalWindowFrame(&stream, *delivery, frame);
+  if (prepared && frame->enabled && frame->motion != nullptr && frame->motion == delivery->guides.motion
+      && delivery->motion_source != temporal_backend::MotionSourceDx12::UNAVAILABLE) {
+    stream.prepared_fg_motion = {.epoch = frame->source_epoch, .sequence = frame->source_sequence,
+                                 .source = delivery->motion_source};
+  }
+  return prepared;
 }
 
 inline bool SubmitOptiTemporalFrame(const fg::xefg::SourceTemporalAccess& access, UINT flags,
@@ -490,6 +499,18 @@ inline void AfterIndependentWindowFrame(
       // An accepted base alone only describes the application Present.
       status = WindowResult::WARMING;
     }
+    const auto prepared = std::exchange(entry->second.prepared_fg_motion, {});
+    std::optional<temporal_backend::MotionSourceDx12> motion;
+    const bool same_source = receipt->source_epoch == entry->second.temporal_epoch
+        && receipt->source_sequence == entry->second.temporal_source.pair.current.source.sequence;
+    if (result == S_OK && same_source && receipt->first_color_read_submitted && receipt->generation_scheduled
+        && prepared.epoch == receipt->source_epoch && prepared.sequence == receipt->source_sequence) {
+      motion = prepared.source;
+    } else if (result == S_OK && status == WindowResult::DISABLED) {
+      motion = temporal_backend::MotionSourceDx12::UNAVAILABLE;
+    }
+    entry->second.temporal_fg_motion = {.source = motion, .observed_ns = SteadyNowNs(),
+                                        .configuration = configuration_generation.load()};
     entry->second.temporal_fg_status = status;
     entry->second.temporal_fg_status_ns = SteadyNowNs();
   });
@@ -647,5 +668,6 @@ inline void RecordStandaloneD3D12Source(reshade::api::command_queue* queue, resh
                                                                                   : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
   const InjectedCommandScope injected;
   stream.standalone_submission.Submit(native_queue, {.color = reinterpret_cast<ID3D12Resource*>(swapchain->get_current_back_buffer().handle), .color_state = D3D12_RESOURCE_STATE_PRESENT, .color_space = space, .source_generation = stream.temporal_epoch, .source_sequence = sequence, .reset = !pair.continuous, .visible_x = pair.current.region.x, .visible_y = pair.current.region.y, .visible_width = pair.current.region.width, .visible_height = pair.current.region.height},
-                                      {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides);
+                                      {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
+                                      nullptr, 0, nullptr, RequestedTemporalNvof(), RequestedAmdAnalysisSettings());
 }

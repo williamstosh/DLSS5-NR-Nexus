@@ -1191,6 +1191,7 @@ struct Dx11PreEffectsFallback {
 struct PresentNrColorWrite {
   uint32_t pass_begin = 0;
   uint32_t pass_count = 0;
+  std::optional<temporal_backend::MotionSourceDx12> motion_source;
 };
 
 // What the Present hook point changes in the after path (ProcessInline's
@@ -1256,6 +1257,7 @@ struct PresentTarget {
   uintptr_t swapchain_identity = 0;
   fg::xefg::OrdinaryPresentAttempt ordinary_attempt;
   PresentNrColorWrite* nr_color_write = nullptr;
+  std::optional<temporal_backend::MotionSourceDx12> nr_motion_source;
   DXGI_FORMAT swapchain_format = DXGI_FORMAT_UNKNOWN;
   bool d3d11_bridge = false;
   bool late_composed_bridge = false;
@@ -2354,6 +2356,63 @@ inline constexpr PreSrSelection nr_before_upscale{};
 // The Present hook point's settings (defaults:: explains each).
 inline std::atomic_uint32_t present_guides = defaults::kPresentGuides;
 inline std::atomic_uint32_t independent_fg_enabled{0};
+
+inline constexpr std::array<std::string_view, 11> kMotionConfigurationKeys{
+    "NRMotionEstimator", "NRAmdAnalysisDetail", "NRAmdAnalysisSize", "NRAmdAnalysisWidth", "NRAmdAnalysisPercent",
+    "NRNvofPreset", "NRNvofOutputGrid", "NRNvofAnalysisWidth", "NRNvofTemporalHints",
+    "NRNvofAnalysisSize", "NRNvofSourcePercent"};
+struct MotionSettingSaveState {
+  std::optional<uint32_t> expected;
+  std::optional<uint32_t> confirmed;
+  bool requested = false;
+  bool awaiting_disk = false;
+  bool save_failed = false;
+};
+struct MotionConfigurationSavedState {
+  std::shared_mutex mutex;
+  std::array<MotionSettingSaveState, kMotionConfigurationKeys.size()> fields;
+  uint64_t revision = 0;
+  bool initial_disk_observed = false;
+  bool disk_check_running = false;
+  std::atomic<int64_t> next_disk_check_ns{0};
+};
+inline MotionConfigurationSavedState motion_configuration_saved;
+inline std::atomic_uint32_t motion_estimator{0};  // AMD FidelityFX; the portable default
+inline std::atomic_uint32_t amd_analysis_detail{0};
+inline std::atomic_uint32_t amd_analysis_size{0};
+inline std::atomic_uint32_t amd_analysis_width{0};
+inline std::atomic_uint32_t amd_analysis_percent{50};
+inline std::atomic_uint32_t nvof_preset{static_cast<uint32_t>(temporal_backend::NvofQuality::BALANCED)};
+inline std::atomic_uint32_t nvof_output_grid{4};
+inline std::atomic_uint32_t nvof_input_width{960};
+inline std::atomic_uint32_t nvof_analysis_size{static_cast<uint32_t>(temporal_backend::NvofAnalysisSize::COMPATIBLE)};
+inline std::atomic_uint32_t nvof_source_percent{50};
+inline std::atomic_bool nvof_temporal_hints{true};
+
+inline temporal_backend::AmdAnalysisSettings RequestedAmdAnalysisSettings() {
+  // NVOF owns its source lattice. Preserve the compatible standard AMD
+  // fallback independently of saved AMD analysis controls.
+  if (motion_estimator.load(std::memory_order_relaxed) != 0) return {};
+  return {.quality = (amd_analysis_detail.load(std::memory_order_relaxed) == 1
+                        ? temporal_backend::AmdAnalysisQuality::FINE
+                        : temporal_backend::AmdAnalysisQuality::STANDARD),
+          .size = static_cast<temporal_backend::AmdAnalysisSize>(amd_analysis_size.load(std::memory_order_relaxed)),
+          .width_limit = amd_analysis_width.load(std::memory_order_relaxed),
+          .scale_percent = amd_analysis_percent.load(std::memory_order_relaxed)};
+}
+
+inline temporal_backend::NvofOptionDx12 RequestedTemporalNvof() {
+  if (motion_estimator.load(std::memory_order_relaxed) != 1) return {};
+  const auto size = static_cast<temporal_backend::NvofAnalysisSize>(nvof_analysis_size.load(std::memory_order_relaxed));
+  return {.shader = {.data = __temporal_nvof.data(), .size = __temporal_nvof.size()},
+          .quality = static_cast<temporal_backend::NvofQuality>(nvof_preset.load(std::memory_order_relaxed)),
+          .tuning = {.analysis_width_limit = (size == temporal_backend::NvofAnalysisSize::FIXED_WIDTH
+                         ? nvof_input_width.load(std::memory_order_relaxed) : 960u),
+                      .output_grid = nvof_output_grid.load(std::memory_order_relaxed),
+                      .temporal_hints = nvof_temporal_hints.load(std::memory_order_relaxed)},
+          .size = size,
+          .source_percent = nvof_source_percent.load(std::memory_order_relaxed)};
+}
 inline std::atomic_bool temporal_vulkan_present_ready{false};
 inline std::atomic_uint32_t present_encoding = defaults::kPresentEncoding;
 inline std::atomic<float> present_white_nits = defaults::kPresentWhiteNits;
@@ -18508,7 +18567,8 @@ inline bool RecordInline(
   // write edits the FG input but cannot confirm the full monitor group.
   if (present != nullptr && present->nr_color_write != nullptr && !adaptive.preparing
       && (model_evaluated || edit_reused)) {
-    *present->nr_color_write = {.pass_begin = group.begin, .pass_count = static_cast<uint32_t>(executed + 1)};
+    *present->nr_color_write = {.pass_begin = group.begin, .pass_count = static_cast<uint32_t>(executed + 1),
+        .motion_source = (model_evaluated ? present->nr_motion_source : std::nullopt)};
   }
   ++captured_guides;
   if (adaptive_recording != nullptr) {
@@ -30396,6 +30456,169 @@ inline void ApplySettingEffect(SettingEffect effect) {
   }
 }
 
+inline std::optional<size_t> MotionConfigurationIndex(std::string_view key) {
+  const auto match = std::ranges::find(kMotionConfigurationKeys, key);
+  if (match == kMotionConfigurationKeys.end()) return {};
+  return static_cast<size_t>(match - kMotionConfigurationKeys.begin());
+}
+
+inline std::optional<uint32_t> ParseMotionConfigurationValue(size_t index, std::string_view value) {
+  if (value.empty()) return {};
+  uint32_t number = 0;
+  const auto* end = value.data() + value.size();
+  const auto parse = std::from_chars(value.data(), end, number);
+  if (parse.ec != std::errc{} || parse.ptr != end) return {};
+  const auto key = kMotionConfigurationKeys[index];
+  const auto* rule = presets::FindRule(key);
+  const double numeric = number;
+  if (rule == nullptr || numeric < rule->minimum || numeric > rule->maximum) return {};
+  if ((key == "NRAmdAnalysisWidth" || key == "NRNvofAnalysisWidth")
+      && !temporal_backend::ValidFixedAnalysisWidth(number, key == "NRAmdAnalysisWidth")) return {};
+  if (key == "NRNvofOutputGrid" && !temporal_backend::ValidNvofOutputGrid(number)) return {};
+  return number;
+}
+
+inline void TrackMotionConfigurationWrite(size_t index, std::optional<uint32_t> expected, bool cache_accepted) {
+  std::unique_lock lock(motion_configuration_saved.mutex);
+  auto& state = motion_configuration_saved.fields[index];
+  state.expected = expected;
+  state.requested = true;
+  state.awaiting_disk = cache_accepted;
+  state.save_failed = !cache_accepted;
+  ++motion_configuration_saved.revision;
+  if (cache_accepted && !motion_configuration_saved.disk_check_running) {
+    motion_configuration_saved.next_disk_check_ns.store(0, std::memory_order_release);
+  }
+}
+
+template <typename Value>
+inline void ConfirmMotionConfigurationSetting(const char* key, Value requested) {
+  const auto index = MotionConfigurationIndex(key);
+  if (!index) return;
+  Value cached{};
+  const bool cache_accepted = configuration::Get(nullptr, kConfigSection, key, cached) && cached == requested;
+  TrackMotionConfigurationWrite(*index, static_cast<uint32_t>(requested), cache_accepted);
+}
+
+inline DWORD WINAPI ObserveMotionConfigurationWorker(void* module) {
+  {
+    uint64_t revision = 0;
+    {
+      std::shared_lock lock(motion_configuration_saved.mutex);
+      revision = motion_configuration_saved.revision;
+    }
+    using DiskSettings = std::array<std::optional<std::string>, kMotionConfigurationKeys.size()>;
+    const auto disk = []() -> std::optional<DiskSettings> {
+      try {
+        const auto& directory = ReShadeBaseDirectory();
+        if (!directory.is_absolute()) return {};
+        const auto path = directory / L"ReShade.ini";
+        std::error_code error;
+        const auto size = std::filesystem::file_size(path, error);
+        if (error || size == 0) return {};
+        const auto before = std::filesystem::last_write_time(path, error);
+        if (error) return {};
+        std::ifstream file(path, std::ios::binary);
+        if (!file) return {};
+
+        DiskSettings values;
+        std::string line;
+        uintmax_t bytes_read = 0;
+        bool in_section = false;
+        const auto trim = [](std::string_view text) {
+          constexpr std::string_view whitespace = " \t\r\n";
+          const auto start = text.find_first_not_of(whitespace);
+          if (start == std::string_view::npos) return std::string_view{};
+          return text.substr(start, text.find_last_not_of(whitespace) - start + 1);
+        };
+        while (std::getline(file, line)) {
+          std::string_view text(line);
+          if (bytes_read == 0 && text.starts_with("\xef\xbb\xbf")) {
+            text.remove_prefix(3);
+          }
+          bytes_read += line.size() + (file.eof() ? 0 : 1);
+          text = trim(text);
+          if (text.empty() || text.front() == ';' || text.front() == '/' || text.front() == '#') continue;
+          if (text.front() == '[') {
+            const auto close = text.find(']');
+            const auto section = text.substr(1, (close == std::string_view::npos ? close : close - 1));
+            in_section = trim(section) == kConfigSection;
+            continue;
+          }
+          if (!in_section) continue;
+          const auto separator = text.find('=');
+          const auto key = trim(text.substr(0, separator));
+          const auto index = MotionConfigurationIndex(key);
+          if (!index) continue;
+          auto& value = values[*index];
+          // The host accepts arbitrary INI lists. Only an unambiguous scalar can
+          // confirm one of these requests, and an empty key is not a deletion.
+          if (value || separator == std::string_view::npos) {
+            value = "";
+          } else {
+            value = trim(text.substr(separator + 1));
+          }
+        }
+        if (!file.eof() || file.bad() || bytes_read != size) return {};
+        if (std::filesystem::last_write_time(path, error) != before || error) return {};
+        if (std::filesystem::file_size(path, error) != size || error) return {};
+        return values;
+      } catch (...) {
+        // No observation is distinct from observing a removed key.
+        return {};
+      }
+    }();
+    std::unique_lock lock(motion_configuration_saved.mutex);
+    int64_t next = 0;
+    if (revision == motion_configuration_saved.revision) {
+      if (disk) {
+        for (size_t i = 0; i < motion_configuration_saved.fields.size(); ++i) {
+          auto& setting = motion_configuration_saved.fields[i];
+          const auto& raw = (*disk)[i];
+          const auto parsed = (raw ? ParseMotionConfigurationValue(i, *raw) : std::nullopt);
+          if (!motion_configuration_saved.initial_disk_observed) setting.confirmed = parsed;
+          if (setting.awaiting_disk && (setting.expected ? parsed == setting.expected : !raw)) {
+            setting.confirmed = parsed;
+            setting.awaiting_disk = false;
+          }
+        }
+        motion_configuration_saved.initial_disk_observed = true;
+      }
+      // Stock ReShade flushes deferred changes on Present, at one-second
+      // intervals. Don't repeatedly start a read for an unchanged frame.
+      const bool pending = std::ranges::any_of(motion_configuration_saved.fields, &MotionSettingSaveState::awaiting_disk);
+      next = (pending ? SteadyNowNs() + 1'000'000'000 : INT64_MAX);
+    }
+    motion_configuration_saved.disk_check_running = false;
+    motion_configuration_saved.next_disk_check_ns.store(next, std::memory_order_release);
+  }
+  FreeLibraryAndExitThread(static_cast<HMODULE>(module), 0);
+}
+
+inline void ObserveMotionConfigurationFile(int64_t now) {
+  if (now < motion_configuration_saved.next_disk_check_ns.load(std::memory_order_acquire)) return;
+  {
+    std::unique_lock lock(motion_configuration_saved.mutex, std::try_to_lock);
+    if (!lock || motion_configuration_saved.disk_check_running
+        || now < motion_configuration_saved.next_disk_check_ns.load(std::memory_order_relaxed)) return;
+    // Only the worker re-arms an in-flight check if a newer write invalidates it.
+    motion_configuration_saved.disk_check_running = true;
+    motion_configuration_saved.next_disk_check_ns.store(INT64_MAX, std::memory_order_release);
+  }
+  HMODULE self = nullptr;
+  if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                         reinterpret_cast<LPCWSTR>(ObserveMotionConfigurationWorker), &self)) {
+    if (HANDLE thread = CreateThread(nullptr, 0, ObserveMotionConfigurationWorker, self, 0, nullptr)) {
+      CloseHandle(thread);
+      return;
+    }
+    FreeLibrary(self);
+  }
+  std::unique_lock lock(motion_configuration_saved.mutex);
+  motion_configuration_saved.disk_check_running = false;
+  motion_configuration_saved.next_disk_check_ns.store(now + 1'000'000'000, std::memory_order_release);
+}
+
 struct Setting {
   constexpr Setting(const char* name, std::atomic<float>* value, float stock,
                     SettingEffect change)
@@ -30481,12 +30704,16 @@ struct Setting {
       configuration::Set(nullptr, kConfigSection, "NRPresentSdrRestoreConfigVersion",
                                 present_sdr_restore::CONFIG_VERSION);
     }
+    const auto persist = [&]<typename Value>(Value requested) {
+      configuration::Set(nullptr, kConfigSection, key, requested);
+      ConfirmMotionConfigurationSetting(key, requested);
+    };
     if (f != nullptr) {
-      configuration::Set(nullptr, kConfigSection, key, f->load());
+      persist(f->load());
     } else if (u != nullptr) {
-      configuration::Set(nullptr, kConfigSection, key, u->load());
+      persist(u->load());
     } else {
-      configuration::Set(nullptr, kConfigSection, key, b->load());
+      persist(b->load());
     }
     if (const auto* rule = presets::FindRule(key); rule != nullptr
         && (rule->category == presets::FieldRule::QUALITY || rule->category == presets::FieldRule::MULTIPASS)) {
@@ -30591,6 +30818,23 @@ inline constexpr Setting kSetPresentGuides{
     SettingEffect::kHistory};
 inline constexpr Setting kSetIndependentFg{
     "NRIndependentFG", &independent_fg_enabled, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetMotionEstimator{"NRMotionEstimator", &motion_estimator, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetAmdAnalysisDetail{
+    "NRAmdAnalysisDetail", &amd_analysis_detail, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetAmdAnalysisSize{
+    "NRAmdAnalysisSize", &amd_analysis_size, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetAmdAnalysisWidth{
+    "NRAmdAnalysisWidth", &amd_analysis_width, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetAmdAnalysisPercent{
+    "NRAmdAnalysisPercent", &amd_analysis_percent, 50u, SettingEffect::kNone};
+inline constexpr Setting kSetNvofPreset{
+    "NRNvofPreset", &nvof_preset, static_cast<uint32_t>(temporal_backend::NvofQuality::BALANCED), SettingEffect::kNone};
+inline constexpr Setting kSetNvofOutputGrid{"NRNvofOutputGrid", &nvof_output_grid, 4u, SettingEffect::kNone};
+inline constexpr Setting kSetNvofInputWidth{"NRNvofAnalysisWidth", &nvof_input_width, 960u, SettingEffect::kNone};
+inline constexpr Setting kSetNvofTemporalHints{"NRNvofTemporalHints", &nvof_temporal_hints, true, SettingEffect::kNone};
+inline constexpr Setting kSetNvofAnalysisSize{"NRNvofAnalysisSize", &nvof_analysis_size, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetNvofSourcePercent{"NRNvofSourcePercent", &nvof_source_percent, 50u, SettingEffect::kNone};
+
 inline constexpr Setting kSetPresentEncoding{
     "NRPresentEncoding", &present_encoding, defaults::kPresentEncoding,
     SettingEffect::kHistory};
@@ -31189,6 +31433,9 @@ inline constexpr const Setting* kLookResultSettings[] = {
 // point lit "Reset performance" on a section whose rows were all stock, and
 // the link reset a control drawn outside it.
 inline constexpr const Setting* kHookPointSettings[] = {
+    &kSetMotionEstimator, &kSetAmdAnalysisDetail, &kSetAmdAnalysisSize, &kSetAmdAnalysisWidth, &kSetAmdAnalysisPercent,
+    &kSetNvofPreset, &kSetNvofOutputGrid, &kSetNvofInputWidth, &kSetNvofTemporalHints, &kSetNvofAnalysisSize,
+    &kSetNvofSourcePercent,
     &kSetHookPoint,    &kSetPresentGuides,       &kSetPresentEncoding, &kSetIndependentFg,
     &kSetPresentWhite, &kSetPresentUiCorrection, &kSetPresentFrames, &kSetPresentFgSource,
     &kSetPresentSdrRestorePolicy, &kSetPresentBlockHudless};
@@ -32473,7 +32720,279 @@ inline void DrawFgRoute(bool stacking = false, bool detailed = false) {
   ImGui::PopID();
 }
 
-inline void DrawPresentControls(const ui::PanelText& text) {
+struct TemporalSliderEdit {
+  const Setting* setting = nullptr;
+  float preview = 0.f;
+  float initial = 0.f;
+};
+inline TemporalSliderEdit temporal_slider_edit;
+
+inline void SettleTemporalSlider(bool force) {
+  if (temporal_slider_edit.setting == nullptr || (!force && ImGui::IsMouseDown(0))) return;
+  const auto edit = temporal_slider_edit;
+  temporal_slider_edit = {};
+  if (edit.setting->Get() == edit.initial && CanChooseSetting(*edit.setting, edit.preview)) {
+    edit.setting->Commit(edit.preview);
+  }
+}
+
+inline void DeferredTemporalSliderSetting(const ui::PanelText& text, const Setting& setting,
+                                          const char* label, float minimum, float maximum,
+                                          const char* format, const char* tooltip) {
+  ImGui::PushID(setting.key);
+  float value = (temporal_slider_edit.setting == &setting ? temporal_slider_edit.preview : setting.Get());
+  bool changed = false;
+  if (text.modern) {
+    ui::RowLabel(label, tooltip);
+    changed = ui::Slider("##value", &value, minimum, maximum, format, tooltip);
+  } else {
+    changed = ImGui::SliderFloat(ui::ControlLabel(label).c_str(), &value, minimum, maximum, format);
+    if (tooltip != nullptr) ui::ItemTooltip("%s", tooltip);
+  }
+  if (changed) {
+    if (temporal_slider_edit.setting != &setting) {
+      SettleTemporalSlider(true);
+      temporal_slider_edit = {.setting = &setting, .preview = value, .initial = setting.Get()};
+    } else {
+      temporal_slider_edit.preview = value;
+    }
+  }
+  SettleTemporalSlider(false);
+  if (text.modern && setting.Modified()) {
+    char stock[32];
+    std::snprintf(stock, sizeof(stock), ui::Tr(format), setting.fallback);
+    if (ui::ResetButton("reset", stock)) {
+      if (temporal_slider_edit.setting == &setting) temporal_slider_edit = {};
+      setting.Commit(setting.fallback);
+    }
+  }
+  ImGui::PopID();
+}
+
+inline void EditTemporalIntegerSetting(const char* id, const Setting& setting, int minimum, int maximum,
+                                       bool allow_zero = false) {
+  char input[16];
+  std::snprintf(input, sizeof(input), "%.0f", setting.Get());
+  if (!ImGui::InputText(id, input, sizeof(input), ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_EnterReturnsTrue)) return;
+  int value = 0;
+  const auto* end = input + std::strlen(input);
+  const auto parsed = std::from_chars(input, end, value);
+  if (parsed.ec == std::errc{} && parsed.ptr == end) {
+    setting.Commit(static_cast<float>(allow_zero && value == 0 ? 0 : std::clamp(value, minimum, maximum)));
+  }
+}
+
+inline void DrawMotionConfigurationSavedStatus() {
+  bool changed = false;
+  bool pending = false;
+  bool failed = false;
+  {
+    std::shared_lock lock(motion_configuration_saved.mutex);
+    const auto& fields = motion_configuration_saved.fields;
+    changed = std::ranges::any_of(fields, &MotionSettingSaveState::requested);
+    pending = std::ranges::any_of(fields, &MotionSettingSaveState::awaiting_disk);
+    failed = std::ranges::any_of(fields, &MotionSettingSaveState::save_failed);
+  }
+  if (pending) {
+    ImGui::TextWrapped("%s: %s", ui::Tr("Saved"), ui::Tr("Pending confirmation"));
+  } else if (changed && !failed) {
+    ImGui::TextUnformatted(ui::Tr("Saved"));
+  }
+  if (failed) {
+    ImGui::TextColored(ui::CurrentTheme().warn, "%s",
+        ui::Tr("The last configuration write was not confirmed; the last confirmed saved value is retained."));
+  }
+}
+
+struct MotionEstimatorObservation {
+  temporal_backend::MotionSourceDx12 produced_source = temporal_backend::MotionSourceDx12::UNAVAILABLE;
+  std::optional<temporal_backend::MotionSourceDx12> nr_source;
+  std::optional<temporal_backend::MotionSourceDx12> fg_source;
+  temporal_backend::AmdAnalysisUse amd;
+  temporal_backend::NvofSettingsReceiptDx12 nvof;
+  temporal_backend::Result nvof_status = temporal_backend::Result::WARMING;
+  std::string nvof_reason;
+};
+
+inline MotionEstimatorObservation ObserveMotionEstimator(reshade::api::effect_runtime* runtime) {
+  using temporal_backend::MotionSourceDx12;
+  MotionEstimatorObservation observation;
+  const auto read_nvof = [&](const temporal_backend::NvofOutcomeDx12& outcome,
+                             const temporal_backend::NvofSettingsReceiptDx12& settings) {
+    observation.nvof = settings;
+    observation.nvof_status = outcome.result;
+    observation.nvof_reason = (outcome.reason != nullptr ? outcome.reason : "");
+  };
+  const auto* device = (runtime != nullptr ? runtime->get_device() : nullptr);
+  if (device != nullptr && device->get_api() == reshade::api::device_api::vulkan
+      && runtime->get_back_buffer_count() != 0) {
+    const auto present = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(device->get_native()),
+        reinterpret_cast<VkImage>(runtime->get_current_back_buffer().handle));
+    observation.produced_source = present.motion_source;
+    observation.nr_source = present.nr_motion_source;
+    observation.fg_source = present.fg_motion_source;
+    observation.amd = present.amd_analysis;
+    const auto now = SteadyNowNs();
+    if (present.nvof && now >= present.nvof->observed_ns && now - present.nvof->observed_ns < 1'000'000'000) {
+      read_nvof(present.nvof->outcome, present.nvof->settings);
+    }
+  } else if (const auto output = MatchRuntimeOutput(runtime); output) {
+    RuntimeTryLock lock(runtime_mutex);
+    if (lock.owns_lock()) {
+      const auto stream = std::ranges::find_if(present_streams, [&](const auto& entry) {
+        return entry.second.application_output == output;
+      });
+      if (stream != present_streams.end()) {
+        const auto& scene = stream->second;
+        const auto now = SteadyNowNs();
+        const auto configuration = configuration_generation.load();
+        const auto& nr = scene.ordinary_monitor_delivery;
+        if (nr.output == output && nr.configuration == configuration && nr.reset_epoch == history_reset_epoch.load()
+            && nr.accepted_ns > 0 && now >= nr.accepted_ns && now - nr.accepted_ns <= 750'000'000) {
+          observation.nr_source = nr.motion_source;
+        }
+        if (scene.temporal_fg_owner) {
+          observation.fg_source = scene.temporal_fg_motion.Read(now, configuration);
+        }
+        for (const auto* delivery : {&scene.temporal_delivery, &scene.standalone_guides}) {
+          if (!delivery->HasGuides(scene.temporal_epoch, scene.temporal_source.pair.current.source.sequence)) continue;
+          if (delivery->nvof_settings.supported_grids != 0 || delivery->nvof.reason != nullptr
+              || delivery->nvof.result != temporal_backend::Result::UNSUPPORTED) {
+            read_nvof(delivery->nvof, delivery->nvof_settings);
+          }
+          if (!delivery->guides.motion_ready || delivery->motion_source == MotionSourceDx12::UNAVAILABLE) continue;
+          observation.produced_source = delivery->motion_source;
+          observation.amd = delivery->amd_analysis;
+          break;
+        }
+      }
+    }
+  }
+  return observation;
+}
+
+inline void DrawMotionEstimatorObservation(const MotionEstimatorObservation& observation, bool nvof_selected) {
+  using temporal_backend::MotionSourceDx12;
+  const auto source_label = [](std::optional<MotionSourceDx12> motion) {
+    if (!motion) return "Unconfirmed";
+    switch (*motion) {
+      case MotionSourceDx12::NATIVE: return "Using motion from the game";
+      case MotionSourceDx12::AMD_ESTIMATED: return "Using AMD FidelityFX motion";
+      case MotionSourceDx12::NV_ESTIMATED: return "NVIDIA Optical Flow";
+      default: return "Not used";
+    }
+  };
+  const bool nr = enabled.load(std::memory_order_relaxed);
+  const bool independent = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  ui::RowLabel("Motion vectors");
+  ImGui::BeginGroup();
+  if (nr) {
+    ImGui::TextWrapped("%s: %s", ui::Tr("Neural Rendering"), ui::Tr(source_label(observation.nr_source)));
+  }
+  if (independent) {
+    ImGui::TextWrapped("%s: %s", ui::Tr("Independent frame generation"), ui::Tr(source_label(observation.fg_source)));
+  }
+  if (!nr && !independent) {
+    ImGui::TextUnformatted(ui::Tr("Not used"));
+  }
+  ImGui::EndGroup();
+  if (nvof_selected && !observation.nvof_reason.empty() && observation.nvof_reason != "native_motion_preferred"
+      && ((nr && observation.nr_source != MotionSourceDx12::NV_ESTIMATED)
+          || (independent && observation.fg_source != MotionSourceDx12::NV_ESTIMATED))) {
+    const char* fallback = (observation.nvof_status == temporal_backend::Result::WARMING
+        ? "Waiting for NVIDIA Optical Flow" : "NVIDIA Optical Flow unavailable");
+    ui::ItemTooltip("%s\n%s", ui::Tr(fallback), observation.nvof_reason.c_str());
+  }
+}
+
+inline void DrawAmdMotionAnalysis(const temporal_backend::AmdAnalysisUse& amd) {
+  if (amd.grid.width != 0) {
+    ui::RowLabel("AMD analysis grid");
+    ImGui::Text("%u × %u", amd.grid.width, amd.grid.height);
+    ui::RowLabel("Active source area");
+    ImGui::Text("%u × %u (+%u, +%u)", amd.width, amd.height, amd.x, amd.y);
+  }
+}
+
+inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_runtime* runtime) {
+  constexpr const char* kMotionEstimators[] = {"AMD FidelityFX", "NVIDIA Optical Flow"};
+  constexpr const char* kNvofPresets[] = {"Quality", "Balanced", "Performance"};
+  ChoiceSetting(text, kSetMotionEstimator, "Motion estimator", kMotionEstimators,
+      "Choose the motion estimator for frames without usable game motion.");
+  const bool nvof_selected = motion_estimator.load(std::memory_order_relaxed) == 1u;
+  const auto observation = ObserveMotionEstimator(runtime);
+  DrawMotionEstimatorObservation(observation, nvof_selected);
+  // Editable settings follow the player's choice, not a temporary runtime fallback.
+  if (nvof_selected) {
+    const auto& observed = observation.nvof;
+    ChoiceSetting(text, kSetNvofPreset, "NVIDIA Optical Flow preset", kNvofPresets,
+        "Choose NVIDIA Optical Flow quality and speed.");
+    const auto width_min = std::max(64u, observed.minimum.width);
+    const auto width_max = (observed.maximum.width >= width_min ? observed.maximum.width
+                                   : uint32_t{D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION});
+    using Size = temporal_backend::NvofAnalysisSize;
+    constexpr const char* kSizes[] = {"Compatible (960 pixels)", "Half source", "Original source", "Custom source scale", "Fixed width"};
+    ChoiceSetting(text, kSetNvofAnalysisSize, "NVIDIA Optical Flow analysis size", kSizes,
+        "Choose the motion-analysis sampling size, not the output size. Half and original use the active source area; sizes align to 8 pixels.");
+    const auto sizing = static_cast<Size>(nvof_analysis_size.load(std::memory_order_relaxed));
+    if (sizing == Size::FIXED_WIDTH) {
+      ui::RowLabel("NVIDIA Optical Flow input width",
+                   "Maximum horizontal pixels analyzed. The source aspect ratio is preserved. Press Enter to apply.");
+      EditTemporalIntegerSetting("##nvof_input_width", kSetNvofInputWidth,
+                                 static_cast<int>(width_min), static_cast<int>(width_max));
+    } else if (sizing == Size::SOURCE_SCALE) {
+      DeferredTemporalSliderSetting(text, kSetNvofSourcePercent, "NVIDIA Optical Flow source scale", 1.f, 100.f, "%.0f%%",
+          "Share of the active source width and height used for motion analysis. Each axis is at least 64 pixels and aligned to 8. Drag to preview; release or confirm to apply.");
+    }
+    ui::RowLabel("NVIDIA Optical Flow output grid",
+                 "Size of a motion-vector cell in analysis pixels. Smaller cells describe finer motion; they may cost more.");
+    constexpr uint32_t grid_choices[]{4, 2, 1};
+    constexpr const char* grid_labels[]{"4 × 4", "2 × 2", "1 × 1"};
+    const auto selected_grid = nvof_output_grid.load(std::memory_order_relaxed);
+    const auto shown_grid = (selected_grid == 1 ? grid_labels[2] : selected_grid == 2 ? grid_labels[1] : grid_labels[0]);
+    if (ImGui::BeginCombo("##nvof_output_grid", shown_grid)) {
+      for (uint32_t i = 0; i < std::size(grid_choices); ++i) {
+        const auto grid = grid_choices[i];
+        if (observed.supported_grids != 0 && (observed.supported_grids & grid) == 0) continue;
+        if (ImGui::Selectable(grid_labels[i], grid == selected_grid)) kSetNvofOutputGrid.Commit(static_cast<float>(grid));
+      }
+      ImGui::EndCombo();
+    }
+    if (observed.supported_grids != 0 && (observed.supported_grids & selected_grid) == 0) {
+      ImGui::TextWrapped("%s", ui::Tr("The selected output grid is not supported on this device."));
+    }
+    if (observation.produced_source == temporal_backend::MotionSourceDx12::NV_ESTIMATED && observed.initialized_grid != 0) {
+      ui::RowLabel("NVIDIA Optical Flow active grid");
+      ImGui::Text("%u × %u; %u × %u", observed.initialized_grid, observed.initialized_grid,
+                  observed.input.width, observed.input.height);
+    }
+    ToggleSetting(text, kSetNvofTemporalHints, "NVIDIA Optical Flow temporal hints",
+        "Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.");
+  } else {
+    constexpr const char* kAmdDetails[] = {"Standard analysis", "Fine analysis"};
+    ChoiceSetting(text, kSetAmdAnalysisDetail, "AMD analysis detail", kAmdDetails,
+        "Fine analyzes a larger motion grid. Standard keeps the original detail and cost.");
+    constexpr const char* kAmdSizes[] = {"Use preset", "Half source", "Original source", "Fixed width", "Custom source scale"};
+    ChoiceSetting(text, kSetAmdAnalysisSize, "AMD analysis size", kAmdSizes,
+        "Choose the motion-analysis sampling size, not the output size. Half and original use the active source area; sizes align to 8 pixels.");
+    if (amd_analysis_size.load(std::memory_order_relaxed)
+        == static_cast<uint32_t>(temporal_backend::AmdAnalysisSize::FIXED_WIDTH)) {
+      ui::RowLabel("AMD analysis width",
+          "Maximum horizontal pixels analyzed in the active source area. 0 uses the selected preset; otherwise 64 to 16384. Press Enter to apply.");
+      EditTemporalIntegerSetting("##amd_input_width", kSetAmdAnalysisWidth,
+          temporal_backend::MIN_MOTION_ANALYSIS_EXTENT, temporal_backend::MAX_MOTION_ANALYSIS_EXTENT, true);
+    }
+    if (amd_analysis_size.load(std::memory_order_relaxed)
+        == static_cast<uint32_t>(temporal_backend::AmdAnalysisSize::SOURCE_SCALE)) {
+      const auto source_minimum = std::min(observation.amd.width, observation.amd.height);
+      const auto minimum = (source_minimum != 0
+          ? std::min(100.f, std::ceil(6400.f / static_cast<float>(source_minimum))) : 1.f);
+      DeferredTemporalSliderSetting(text, kSetAmdAnalysisPercent, "AMD source scale", minimum, 100.f, "%.0f%%",
+          "Share of the active source width and height used for motion analysis. Each axis is at least 64 pixels and aligned to 8. Drag to preview; release or confirm to apply.");
+    }
+  }
+  DrawAmdMotionAnalysis(observation.amd);
+  DrawMotionConfigurationSavedStatus();
   constexpr const char* kFgToggleValues[] = {"Off", "On"};
   ChoiceSetting(text, kSetIndependentFg, "Independent frame generation", kFgToggleValues,
       "Generate an intermediate frame between application frames using estimated motion and depth. "
@@ -32536,7 +33055,7 @@ inline void DrawPresentControls(const ui::PanelText& text) {
   }
 }
 
-inline void DrawSectionHookPoint(const ui::PanelText& text, bool present_details = true) {
+inline void DrawSectionHookPoint(const ui::PanelText& text, reshade::api::effect_runtime* runtime, bool present_details = true) {
   // NR insertion point.  Upscaled (default): NR runs on the game's finished
   // DLSS output at display resolution - correct whenever the game feeds DLSS
   // a display-res color.  Render (pre-SR): NR runs on the game's DLSS INPUT
@@ -32569,7 +33088,7 @@ inline void DrawSectionHookPoint(const ui::PanelText& text, bool present_details
     ImGui::TextWrapped("%s", text.Tr(stage_plan::ReasonText(plan.reason)));
   }
   if (present_details) {
-    DrawPresentControls(text);
+    DrawPresentControls(text, runtime);
   }
 }
 
@@ -35138,6 +35657,7 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
       monitor_status_output = MatchRuntimePresentOwner(runtime);
     }
   }
+  ObserveMotionConfigurationFile(SteadyNowNs());
   SaveMonitorVisibility();
   if (monitor_mode_cycle_request.exchange(0) != 0) CycleMonitorMode();
   profile_ui::capability_validator = ValidateConfigurationCapability;
@@ -35298,7 +35818,7 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
   preset_ui::DrawEntry();
   // The hook point above every section: which insertion point the sections
   // steer is the first thing this view answers.
-  DrawSectionHookPoint(text);
+  DrawSectionHookPoint(text, runtime);
   // Sections default to open.
   static constexpr ImGuiTreeNodeFlags kSectionFlags = ImGuiTreeNodeFlags_CollapsingHeader | ImGuiTreeNodeFlags_DefaultOpen;
   if (ui::TreeNode("Neural Rendering", "Neural Rendering", kSectionFlags)) {
@@ -35427,7 +35947,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
         ImGui::EndTable();
       }
       ui::SectionCaption("Processing & compatibility", nullptr, false, true);
-      DrawSectionHookPoint(text);
+      DrawSectionHookPoint(text, runtime);
       if (ui::SectionCaption("Appearance & result", ui::text::kResetLook,
                              AnyModified({kLookSettings, kLookResultSettings}), true)) {
         ResetSettings({kLookSettings, kLookResultSettings});
@@ -35655,6 +36175,7 @@ inline void OnOverlay(reshade::api::effect_runtime* runtime) {
       // were cut off mid-word there.
       ImGui::PushTextWrapPos(0.f);
       DrawPanelBody(runtime);
+  SettleTemporalSlider(false);
       stage_edit::Draw();
       resolution_edit::Draw();
       ImGui::PopTextWrapPos();
@@ -36220,6 +36741,13 @@ inline void LoadConfiguration() {
   bool saved_pre_upscale = defaults::kPreSr;
   uint32_t saved_present_guides = defaults::kPresentGuides;
   uint32_t saved_independent_fg = 0;
+  uint32_t saved_motion_estimator = 0;
+  uint32_t saved_amd_analysis_detail = 0;
+  uint32_t saved_amd_analysis_size = 0, saved_amd_analysis_width = 0, saved_amd_analysis_percent = 50;
+  uint32_t saved_nvof_preset = static_cast<uint32_t>(temporal_backend::NvofQuality::BALANCED);
+  uint32_t saved_nvof_output_grid = 4, saved_nvof_input_width = 960;
+  uint32_t saved_nvof_analysis_size = 0, saved_nvof_source_percent = 50;
+  bool saved_nvof_temporal_hints = true;
   bool saved_debug_restore = false;
   bool saved_debug_hdr_pedestal = false;
   bool saved_debug_look = false;
@@ -36343,6 +36871,29 @@ inline void LoadConfiguration() {
   configuration::Get(
       nullptr, kConfigSection, "NRPresentGuides", saved_present_guides);
   configuration::Get(nullptr, kConfigSection, "NRIndependentFG", saved_independent_fg);
+  // The host's typed getter accepts a numeric prefix, such as "2" in
+  // "2.5". The startup request must accept the same complete scalar as
+  // preset import and independent persistence confirmation.
+  const auto read_temporal_setting = []<typename Value>(const Setting& setting, Value* output) {
+    const auto index = MotionConfigurationIndex(setting.key);
+    const auto raw = ReadPresentRestoreRaw(setting.key);
+    if (!index || !raw) return false;
+    const auto parsed = ParseMotionConfigurationValue(*index, *raw);
+    if (!parsed) return false;
+    *output = static_cast<Value>(*parsed);
+    return true;
+  };
+  read_temporal_setting(kSetMotionEstimator, &saved_motion_estimator);
+  read_temporal_setting(kSetAmdAnalysisDetail, &saved_amd_analysis_detail);
+  read_temporal_setting(kSetAmdAnalysisSize, &saved_amd_analysis_size);
+  read_temporal_setting(kSetAmdAnalysisWidth, &saved_amd_analysis_width);
+  read_temporal_setting(kSetAmdAnalysisPercent, &saved_amd_analysis_percent);
+  read_temporal_setting(kSetNvofPreset, &saved_nvof_preset);
+  read_temporal_setting(kSetNvofOutputGrid, &saved_nvof_output_grid);
+  read_temporal_setting(kSetNvofInputWidth, &saved_nvof_input_width);
+  const bool saved_nvof_size_mode = read_temporal_setting(kSetNvofAnalysisSize, &saved_nvof_analysis_size);
+  read_temporal_setting(kSetNvofSourcePercent, &saved_nvof_source_percent);
+  read_temporal_setting(kSetNvofTemporalHints, &saved_nvof_temporal_hints);
   configuration::Get(nullptr, kConfigSection, "NRDebugBypassSdrRestore", saved_debug_restore);
   configuration::Get(nullptr, kConfigSection, "NRDebugBypassHdrPedestal", saved_debug_hdr_pedestal);
   configuration::Get(nullptr, kConfigSection, "NRDebugBypassHostLook", saved_debug_look);
@@ -37209,6 +37760,24 @@ inline void LoadConfiguration() {
   present_guides = SanitizeEnumKey(
       saved_present_guides, defaults::kPresentGuides, 0u, 2u, "NRPresentGuides");
   independent_fg_enabled = SanitizeEnumKey(saved_independent_fg, 0u, 0u, 1u, "NRIndependentFG");
+  motion_estimator = SanitizeEnumKey(saved_motion_estimator, 0u, 0u, 1u, kSetMotionEstimator.key);
+  amd_analysis_detail = SanitizeEnumKey(saved_amd_analysis_detail, 0u, 0u, 1u, kSetAmdAnalysisDetail.key);
+  amd_analysis_size = SanitizeEnumKey(saved_amd_analysis_size, 0u, 0u, 4u, kSetAmdAnalysisSize.key);
+  amd_analysis_width = (temporal_backend::ValidFixedAnalysisWidth(saved_amd_analysis_width, true)
+                            ? saved_amd_analysis_width : 0u);
+  amd_analysis_percent = std::clamp(saved_amd_analysis_percent, 1u, 100u);
+  nvof_preset = SanitizeEnumKey(saved_nvof_preset, static_cast<uint32_t>(temporal_backend::NvofQuality::BALANCED),
+                                 0u, 2u, kSetNvofPreset.key);
+  nvof_output_grid = (temporal_backend::ValidNvofOutputGrid(saved_nvof_output_grid) ? saved_nvof_output_grid : 4u);
+  nvof_input_width = SanitizeEnumKey(saved_nvof_input_width, 960u, temporal_backend::MIN_MOTION_ANALYSIS_EXTENT,
+                                     temporal_backend::MAX_MOTION_ANALYSIS_EXTENT, kSetNvofInputWidth.key);
+  nvof_temporal_hints = saved_nvof_temporal_hints;
+  if (!saved_nvof_size_mode && nvof_input_width.load(std::memory_order_relaxed) != 960u) {
+    saved_nvof_analysis_size = static_cast<uint32_t>(temporal_backend::NvofAnalysisSize::FIXED_WIDTH);
+  }
+  nvof_analysis_size = SanitizeEnumKey(saved_nvof_analysis_size, 0u, 0u,
+      static_cast<uint32_t>(temporal_backend::NvofAnalysisSize::FIXED_WIDTH), kSetNvofAnalysisSize.key);
+  nvof_source_percent = std::clamp(saved_nvof_source_percent, 1u, 100u);
   debug_bypass_sdr_restore = saved_debug_restore;
   debug_bypass_hdr_pedestal = saved_debug_hdr_pedestal;
   debug_bypass_host_look = saved_debug_look;

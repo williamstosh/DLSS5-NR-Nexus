@@ -237,3 +237,15 @@ source tree and `licenses/temporal/` in the binary package. Legal text is not
 translated. PyTorch, torchvision, ONNX, OpenCV and their exporter environment
 are build tools only; their binaries are not included in the player package.
 No Maxine VFG runtime or model is included.
+
+### Optional NVIDIA Optical Flow
+
+Microsoft Direct3D 12 declarations from the NVIDIA Optical Flow SDK 5.0
+[public interface headers](https://github.com/kibblerz/DLSS5-Reshade-AIO/tree/09301f5528e619e8b9ec17c257d167e2985f53b0/addon/include)
+are adapted into an internal namespace in temporal/nvof.hpp. Exact upstream
+header blobs are e6edbbd740d44610630c8c88e949df7504f1ea68 (Common) and
+d250d5defd91670c8f62ad7a8b242c64216e38de (Direct3D 12). NVIDIA Corporation's
+MIT copyright and permission notice are preserved in that source file.
+Nexus loads the installed driver's nvofapi64.dll from Windows System32
+only when selected. No NVIDIA Optical Flow SDK binary, model, or driver
+is included in the source distribution or add-on package.

@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 
 #include "../../utils/directx.hpp"
@@ -18,10 +19,20 @@
 
 namespace renodx::addons::dlss5::temporal_backend::client {
 
+inline constexpr DeviceIdentityDx12 NATIVE_DEVICE_IDENTITY = +[](IUnknown* object) noexcept -> const void* {
+  return renodx::utils::directx::NativeIdentity(object);
+};
+
 struct Module {
   HMODULE image = nullptr;
   CreateDx12Fn create = nullptr;
   RecordDx12Fn record = nullptr;
+  RecordWithMotionSourceDx12Fn record_motion_source = nullptr;
+  StageNvofDx12Fn stage_nvof = nullptr;
+  StageNvofTunedDx12Fn stage_nvof_tuned = nullptr;
+  StageNvofWithAnalysisDx12Fn stage_nvof_analysis = nullptr;
+  StageNvofWithDeviceIdentityDx12Fn stage_nvof_with_identity = nullptr;
+  DiscardNvofDx12Fn discard_nvof = nullptr;
   StageMediaDx12Fn stage_media = nullptr;
   RecordMediaDx12Fn record_media = nullptr;
   RetireMediaDx12Fn retire_media = nullptr;
@@ -71,9 +82,17 @@ inline void Load() {
   if (candidate->image == nullptr) return;
   candidate->create = reinterpret_cast<CreateDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalCreateDx12"));
   candidate->record = reinterpret_cast<RecordDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalRecordDx12"));
+  candidate->record_motion_source = reinterpret_cast<RecordWithMotionSourceDx12Fn>(
+      GetProcAddress(candidate->image, "NexusTemporalRecordWithMotionSourceDx12"));
   candidate->commit = reinterpret_cast<CommitDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalCommitDx12"));
   candidate->destroy = reinterpret_cast<DestroyDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalDestroyDx12"));
   const auto symbol = [&](const char* name) { return GetProcAddress(candidate->image, name); };
+  candidate->stage_nvof = reinterpret_cast<StageNvofDx12Fn>(symbol("NexusTemporalStageNvofDx12"));
+  candidate->stage_nvof_tuned = reinterpret_cast<StageNvofTunedDx12Fn>(symbol("NexusTemporalStageNvofTunedDx12"));
+  candidate->stage_nvof_analysis = reinterpret_cast<StageNvofWithAnalysisDx12Fn>(symbol("NexusTemporalStageNvofWithAnalysisDx12"));
+  candidate->stage_nvof_with_identity = reinterpret_cast<StageNvofWithDeviceIdentityDx12Fn>(
+      symbol("NexusTemporalStageNvofWithDeviceIdentityDx12"));
+  candidate->discard_nvof = reinterpret_cast<DiscardNvofDx12Fn>(symbol("NexusTemporalDiscardNvofDx12"));
   candidate->stage_media = reinterpret_cast<StageMediaDx12Fn>(symbol("NexusTemporalStageMediaDx12"));
   candidate->record_media = reinterpret_cast<RecordMediaDx12Fn>(symbol("NexusTemporalRecordMediaDx12"));
   candidate->retire_media = reinterpret_cast<RetireMediaDx12Fn>(symbol("NexusTemporalRetireMediaDx12"));
@@ -111,9 +130,12 @@ struct Dx12Context {
   bool estimates_depth = true;
   bool normalizes_depth = false;
 
+  AnalysisExtent analysis, requested_analysis;
+
   Dx12Context(ID3D12Device* face, uint32_t source_width, uint32_t source_height, DXGI_FORMAT source_format, Shader shader, uint32_t guide_width = 0, uint32_t guide_height = 0,
-              bool can_estimate_depth = true, bool exports_native_depth = false, bool body_only = false)
-      : device(face), width(source_width), height(source_height), depth_width(guide_width != 0 ? guide_width : source_width), depth_height(guide_height != 0 ? guide_height : source_height), format(source_format), estimates_depth(can_estimate_depth), normalizes_depth(exports_native_depth) {
+              bool can_estimate_depth = true, bool exports_native_depth = false, bool body_only = false,
+              AmdAnalysisSettings settings = {}, AnalysisExtent active = {})
+      : device(face), width(source_width), height(source_height), depth_width(guide_width != 0 ? guide_width : source_width), depth_height(guide_height != 0 ? guide_height : source_height), format(source_format), estimates_depth(can_estimate_depth), normalizes_depth(exports_native_depth), analysis(AmdAnalysisExtent(width, height, settings, active)), requested_analysis(analysis) {
     {
       std::shared_lock lock(modules.mutex);
       module = modules.current;
@@ -121,21 +143,70 @@ struct Dx12Context {
     if (module == nullptr) return;
     // Analysis has the same aspect ratio. The full source grid is preserved
     // independently for guides and for the player's untouched HDR color.
-    const float scale = std::min(1.f, 960.f / static_cast<float>(width));
-    const CreateDx12 info{.device = face, .width = width, .height = height, .analysis_width = std::max(64u, (static_cast<uint32_t>(width * scale) + 7u) & ~7u), .analysis_height = std::max(64u, (static_cast<uint32_t>(height * scale) + 7u) & ~7u), .format = format, .depth_width = depth_width, .depth_height = depth_height, .guides_shader = shader, .asset_directory = module->assets.c_str(), .estimate_depth = estimates_depth, .normalize_native_depth = normalizes_depth, .body_only = body_only};
-    module->create(&info, &native);
+    CreateDx12 info{.device = face, .width = width, .height = height,
+        .analysis_width = analysis.width, .analysis_height = analysis.height, .format = format, .depth_width = depth_width, .depth_height = depth_height, .guides_shader = shader, .asset_directory = module->assets.c_str(), .estimate_depth = estimates_depth, .normalize_native_depth = normalizes_depth, .body_only = body_only};
+    if (module->create(&info, &native) != Result::READY) {
+      const auto standard = AmdAnalysisExtent(width, height);
+      if (analysis != standard) {
+        analysis = standard;
+        info.analysis_width = standard.width;
+        info.analysis_height = standard.height;
+        module->create(&info, &native);
+      }
+    }
   }
 
-  Result Record(const FrameDx12& frame, OutputDx12* output, const MediaTicketDx12* media = nullptr) {
+  NvofOutcomeDx12 StageNvof(const FrameDx12& frame, ID3D12CommandQueue* queue,
+                            const NvofOptionDx12& option, ID3D12Fence* available = nullptr, uint64_t value = 0,
+                            NvofSettingsReceiptDx12* settings = nullptr) {
+    NvofOutcomeDx12 outcome;
+    if (!option) return outcome;
+    if (native == nullptr || module->discard_nvof == nullptr
+        || (module->stage_nvof == nullptr && module->stage_nvof_tuned == nullptr)) {
+      return {.result = Result::UNSUPPORTED, .reason = "nvof_companion_unavailable"};
+    }
+    const StageNvofDx12 stage{.source = &frame, .queue = queue, .source_fence = available, .source_value = value,
+                            .shader = option.shader, .quality = option.quality};
+    return DispatchNvofStage(native, module->stage_nvof, module->stage_nvof_tuned, module->stage_nvof_analysis,
+        stage, option, {.width = width, .height = height}, settings,
+        module->stage_nvof_with_identity, NATIVE_DEVICE_IDENTITY);
+  }
+
+  void DiscardNvof(const FrameDx12& frame) {
+    if (native != nullptr && module->discard_nvof != nullptr) {
+      module->discard_nvof(native, &frame);
+    }
+  }
+
+  Result Record(const FrameDx12& frame, OutputDx12* output, const MediaTicketDx12* media = nullptr,
+                MotionSourceDx12* motion_source = nullptr) {
+    if (motion_source != nullptr) *motion_source = MotionSourceDx12::UNAVAILABLE;
     if (native == nullptr) return Result::UNSUPPORTED;
     if (media != nullptr && media->sample != 0 && module->record_media != nullptr) {
       return module->record_media(native, &frame, media, output);
+    }
+    if (motion_source != nullptr && module->record_motion_source != nullptr) {
+      return module->record_motion_source(native, &frame, output, motion_source);
     }
     return module->record(native, &frame, output);
   }
 
   ~Dx12Context() {
     if (native != nullptr) module->destroy(native);
+  }
+};
+
+// The producer's guide delivery is not an observation that a later stage
+// took its vectors. Keep this separately on the consumer's output owner.
+struct MotionUseReceipt {
+  std::optional<MotionSourceDx12> source;
+  int64_t observed_ns = 0;
+  uint64_t configuration = 0;
+
+  std::optional<MotionSourceDx12> Read(int64_t now, uint64_t current_configuration) const {
+    if (configuration != current_configuration || observed_ns <= 0 || now < observed_ns
+        || now - observed_ns > 750'000'000) return std::nullopt;
+    return source;
   }
 };
 
@@ -147,6 +218,10 @@ struct Delivery {
   // True after actual NR color was submitted, including a partial group.
   bool edited = false;
   bool nr_used_estimated_guides = false;
+  NvofOutcomeDx12 nvof;
+  NvofSettingsReceiptDx12 nvof_settings;
+  MotionSourceDx12 motion_source = MotionSourceDx12::UNAVAILABLE;
+  AmdAnalysisUse amd_analysis;
 
   bool HasGuides(uint64_t generation, uint64_t sequence) const {
     return fence != nullptr && value != 0 && guides.source_generation == generation
@@ -192,7 +267,8 @@ struct GuideSubmission {
 
   bool Submit(ID3D12CommandQueue* owner, FrameDx12 frame, Shader shader, Delivery* delivery,
               ID3D12Fence* input_fence = nullptr, uint64_t input_value = 0,
-              const MediaTicketDx12* media = nullptr) {
+              const MediaTicketDx12* media = nullptr, const NvofOptionDx12& nvof = {},
+              AmdAnalysisSettings amd_settings = {}) {
     if (owner == nullptr || frame.color == nullptr || delivery == nullptr) return false;
     if (queue != nullptr && queue.Get() != owner) {
       if (fence == nullptr || fence->GetCompletedValue() < submitted) return false;
@@ -226,22 +302,38 @@ struct GuideSubmission {
     const auto desc = frame.color->GetDesc();
     const auto& current = delivery->context;
     const bool body_only = frame.media_body.sample != 0;
+    const auto settings = (body_only ? AmdAnalysisSettings{} : amd_settings);
+    const auto active = AnalysisSourceExtent(static_cast<uint32_t>(desc.Width), desc.Height,
+        frame.visible_x, frame.visible_y, frame.visible_width, frame.visible_height);
+    const auto analysis = AmdAnalysisExtent(static_cast<uint32_t>(desc.Width), desc.Height, settings, active);
     if (current == nullptr || current->width != desc.Width || current->height != desc.Height
-        || current->format != desc.Format || current->device != device.Get()) {
+        || current->format != desc.Format || current->device != device.Get() || current->requested_analysis != analysis) {
       delivery->context = std::make_shared<Dx12Context>(device.Get(), static_cast<uint32_t>(desc.Width),
-                                                        desc.Height, desc.Format, shader, 0, 0, !body_only, !body_only, body_only);
+                                                        desc.Height, desc.Format, shader, 0, 0, !body_only, !body_only, body_only, settings, active);
     }
     auto producer = delivery->context;
     frame.commands = slot.commands.Get();
     frame.slot = static_cast<uint32_t>(submitted % slots.size());
-    OutputDx12 output;
-    const auto result = producer->Record(frame, &output, media);
-    if (FAILED(slot.commands->Close()) || (result != Result::READY && result != Result::WARMING)) {
+    NvofSettingsReceiptDx12 nvof_settings;
+    const auto nvof_outcome = (nvof && !body_only ? producer->StageNvof(frame, queue.Get(), nvof, input_fence, input_value, &nvof_settings)
+                                                 : NvofOutcomeDx12{});
+    const auto discard_pending = [&] {
+      if (nvof && !body_only) {
+        // An early stage may own a submitted snapshot even if the consumer failed.
+        producer->DiscardNvof(frame);
+      }
       delivery->context.reset();
+    };
+    OutputDx12 output;
+    MotionSourceDx12 motion_source = MotionSourceDx12::UNAVAILABLE;
+    const auto result = producer->Record(frame, &output, media, &motion_source);
+    if (FAILED(slot.commands->Close()) || (result != Result::READY && result != Result::WARMING)) {
+      discard_pending();
       return false;
     }
-    if (input_fence != nullptr && FAILED(queue->Wait(input_fence, input_value))) {
-      delivery->context.reset();
+    const bool ordered_by_nvof = (nvof_outcome.result == Result::READY || nvof_outcome.result == Result::WARMING);
+    if (input_fence != nullptr && !ordered_by_nvof && FAILED(queue->Wait(input_fence, input_value))) {
+      discard_pending();
       return false;
     }
     slot.source = std::move(producer);
@@ -259,6 +351,11 @@ struct GuideSubmission {
       slot.source->module->commit(slot.source->native, &commit);
     }
     delivery->guides = output;
+    delivery->nvof = nvof_outcome;
+    delivery->nvof_settings = nvof_settings;
+    delivery->motion_source = motion_source;
+    delivery->amd_analysis = ObserveAmdAnalysis(slot.source->analysis, {.width = slot.source->width, .height = slot.source->height},
+                                                frame, motion_source, output);
     delivery->fence = fence;
     delivery->value = submitted;
     return true;

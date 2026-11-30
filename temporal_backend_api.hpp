@@ -7,6 +7,7 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -14,6 +15,80 @@ namespace renodx::addons::dlss5::temporal_backend {
 
 inline constexpr uint32_t ABI_VERSION = 4;
 inline constexpr uint32_t RING_SIZE = 8;
+inline constexpr uint32_t MIN_MOTION_ANALYSIS_EXTENT = 64;
+inline constexpr uint32_t MAX_MOTION_ANALYSIS_EXTENT = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+
+constexpr bool ValidFixedAnalysisWidth(uint32_t width, bool allow_preset = false) {
+  return (allow_preset && width == 0) || (width >= MIN_MOTION_ANALYSIS_EXTENT && width <= MAX_MOTION_ANALYSIS_EXTENT);
+}
+
+enum class AmdAnalysisQuality : uint8_t { STANDARD, FINE };
+
+// Application-side sampling policies, not FidelityFX SDK quality presets.
+enum class AmdAnalysisSize : uint8_t { PRESET, HALF_SOURCE, ORIGINAL_SOURCE, FIXED_WIDTH, SOURCE_SCALE };
+
+struct AmdAnalysisSettings {
+  AmdAnalysisQuality quality = AmdAnalysisQuality::STANDARD;
+  AmdAnalysisSize size = AmdAnalysisSize::PRESET;
+  uint32_t width_limit = 0;
+  uint32_t scale_percent = 50;
+  bool operator==(const AmdAnalysisSettings&) const = default;
+};
+
+struct AnalysisExtent {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  bool operator==(const AnalysisExtent&) const = default;
+};
+
+constexpr AnalysisExtent MotionAnalysisExtent(uint32_t width, uint32_t height, uint32_t width_limit) {
+  if (width == 0 || height == 0 || width_limit == 0) return {};
+  const float scale = std::min(1.f, static_cast<float>(width_limit) / static_cast<float>(width));
+  return {.width = std::max(MIN_MOTION_ANALYSIS_EXTENT, (static_cast<uint32_t>(width * scale) + 7u) & ~7u),
+          .height = std::max(MIN_MOTION_ANALYSIS_EXTENT, (static_cast<uint32_t>(height * scale) + 7u) & ~7u)};
+}
+
+constexpr AnalysisExtent AmdAnalysisExtent(uint32_t width, uint32_t height,
+                                            AmdAnalysisQuality quality = AmdAnalysisQuality::STANDARD) {
+  return MotionAnalysisExtent(width, height, (quality == AmdAnalysisQuality::FINE ? 1280u : 960u));
+}
+
+constexpr AnalysisExtent MotionAnalysisExtentAtScale(uint32_t width, uint32_t height, uint32_t percent) {
+  if (width == 0 || height == 0) return {};
+  const auto limit = std::max(1u, static_cast<uint32_t>(static_cast<uint64_t>(width) * std::clamp(percent, 1u, 100u) / 100u));
+  return MotionAnalysisExtent(width, height, limit);
+}
+
+constexpr AnalysisExtent AnalysisSourceExtent(uint32_t width, uint32_t height,
+                                              uint32_t x, uint32_t y, uint32_t active_width, uint32_t active_height) {
+  if (active_width == 0 || active_height == 0 || x >= width || y >= height
+      || active_width > width - x || active_height > height - y) {
+    return {.width = width, .height = height};
+  }
+  return {.width = active_width, .height = active_height};
+}
+
+constexpr AnalysisExtent AmdAnalysisExtent(uint32_t width, uint32_t height,
+                                           const AmdAnalysisSettings& settings, AnalysisExtent active = {}) {
+  if (settings.size == AmdAnalysisSize::PRESET
+      || (settings.size == AmdAnalysisSize::FIXED_WIDTH && settings.width_limit == 0)) {
+    return AmdAnalysisExtent(width, height, settings.quality);
+  }
+  if (active.width == 0 || active.height == 0 || active.width > width || active.height > height) {
+    active = {.width = width, .height = height};
+  }
+  uint32_t limit = 0;
+  switch (settings.size) {
+    case AmdAnalysisSize::HALF_SOURCE: return MotionAnalysisExtentAtScale(active.width, active.height, 50u);
+    case AmdAnalysisSize::ORIGINAL_SOURCE: return MotionAnalysisExtentAtScale(active.width, active.height, 100u);
+    case AmdAnalysisSize::SOURCE_SCALE: return MotionAnalysisExtentAtScale(active.width, active.height, settings.scale_percent);
+    case AmdAnalysisSize::FIXED_WIDTH:
+      limit = std::clamp(settings.width_limit, 64u, uint32_t{D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION});
+      break;
+    default: return AmdAnalysisExtent(width, height, settings.quality);
+  }
+  return MotionAnalysisExtent(active.width, active.height, limit);
+}
 
 enum class Result : uint32_t { READY,
                                WARMING,
@@ -73,6 +148,118 @@ struct FrameDx12 {
   float native_jitter_u = 0.f, native_jitter_v = 0.f;
 };
 
+
+// The source owner stages this after its real color writer has submitted.
+enum class NvofQuality : uint8_t { QUALITY, BALANCED, SPEED };
+
+constexpr bool ValidNvofOutputGrid(uint32_t grid) { return grid == 1 || grid == 2 || grid == 4; }
+
+struct NvofTuningDx12 {
+  uint32_t analysis_width_limit = 960;
+  uint32_t output_grid = 4;
+  bool temporal_hints = true;
+  bool operator==(const NvofTuningDx12&) const = default;
+};
+
+struct NvofSettingsReceiptDx12 {
+  uint32_t supported_grids = 0;
+  uint32_t initialized_grid = 0;
+  AnalysisExtent input;
+  AnalysisExtent minimum, maximum;
+  bool temporal_hints = true;
+};
+
+enum class NvofAnalysisSize : uint8_t { COMPATIBLE, HALF_SOURCE, FULL_SOURCE, SOURCE_SCALE, FIXED_WIDTH };
+
+struct NvofOptionDx12 {
+  Shader shader;
+  NvofQuality quality = NvofQuality::BALANCED;
+  NvofTuningDx12 tuning;
+  NvofAnalysisSize size = NvofAnalysisSize::COMPATIBLE;
+  uint32_t source_percent = 50;
+
+  explicit operator bool() const { return shader.data != nullptr && shader.size != 0; }
+};
+struct StageNvofDx12 {
+  const FrameDx12* source = nullptr;
+  ID3D12CommandQueue* queue = nullptr;
+  ID3D12Fence* source_fence = nullptr;
+  uint64_t source_value = 0;
+  Shader shader;
+  NvofQuality quality = NvofQuality::BALANCED;
+};
+
+struct NvofOutcomeDx12 {
+  Result result = Result::UNSUPPORTED;
+  const char* reason = nullptr;
+};
+
+using DeviceIdentityDx12 = const void* (*)(IUnknown*) noexcept;
+using StageNvofDx12Fn = Result (*)(void*, const StageNvofDx12*, NvofOutcomeDx12*) noexcept;
+using StageNvofTunedDx12Fn = Result (*)(void*, const StageNvofDx12*, const NvofTuningDx12*,
+                                     NvofOutcomeDx12*, NvofSettingsReceiptDx12*) noexcept;
+using StageNvofWithAnalysisDx12Fn = Result (*)(void*, const StageNvofDx12*, const NvofTuningDx12*, const AnalysisExtent*,
+                                            NvofOutcomeDx12*, NvofSettingsReceiptDx12*) noexcept;
+using StageNvofWithDeviceIdentityDx12Fn = Result (*)(void*, const StageNvofDx12*, const NvofTuningDx12*,
+                                                   const AnalysisExtent*, NvofOutcomeDx12*, NvofSettingsReceiptDx12*,
+                                                   DeviceIdentityDx12) noexcept;
+using DiscardNvofDx12Fn = void (*)(void*, const FrameDx12*) noexcept;
+
+inline NvofOutcomeDx12 DispatchNvofStage(void* owner, StageNvofDx12Fn baseline, StageNvofTunedDx12Fn tuned,
+                                         StageNvofWithAnalysisDx12Fn analysis, const StageNvofDx12& source,
+                                         const NvofOptionDx12& options, AnalysisExtent source_texture,
+                                         NvofSettingsReceiptDx12* settings = nullptr,
+                                         StageNvofWithDeviceIdentityDx12Fn with_identity = nullptr,
+                                         DeviceIdentityDx12 identify_device = nullptr) noexcept {
+  NvofOutcomeDx12 result;
+  NvofSettingsReceiptDx12 ignored;
+  auto* observed = (settings != nullptr ? settings : &ignored);
+  *observed = {};
+  const bool has_identity = (with_identity != nullptr && identify_device != nullptr);
+  const auto stage = [&](const AnalysisExtent* extent) {
+    if (has_identity) {
+      with_identity(owner, &source, &options.tuning, extent, &result, observed, identify_device);
+    } else if (extent != nullptr) {
+      analysis(owner, &source, &options.tuning, extent, &result, observed);
+    } else {
+      tuned(owner, &source, &options.tuning, &result, observed);
+    }
+  };
+  if (options.size == NvofAnalysisSize::COMPATIBLE) {
+    if (has_identity || tuned != nullptr) {
+      stage(nullptr);
+    } else if (baseline != nullptr && options.tuning == NvofTuningDx12{}) {
+      baseline(owner, &source, &result);
+    } else {
+      result = {.result = Result::UNSUPPORTED, .reason = "nvof_tunable_companion_unavailable"};
+    }
+    return result;
+  }
+  if (!has_identity && analysis == nullptr) return {.result = Result::UNSUPPORTED, .reason = "nvof_analysis_companion_unavailable"};
+  if (source.source == nullptr) return {.result = Result::INVALID_INPUT, .reason = "nvof_invalid_source"};
+  const auto& frame = *source.source;
+  const auto active = AnalysisSourceExtent(source_texture.width, source_texture.height,
+      frame.visible_x, frame.visible_y, frame.visible_width, frame.visible_height);
+  AnalysisExtent extent;
+  switch (options.size) {
+    case NvofAnalysisSize::HALF_SOURCE:
+      extent = MotionAnalysisExtentAtScale(active.width, active.height, 50);
+      break;
+    case NvofAnalysisSize::FULL_SOURCE:
+      extent = MotionAnalysisExtentAtScale(active.width, active.height, 100);
+      break;
+    case NvofAnalysisSize::SOURCE_SCALE:
+      extent = MotionAnalysisExtentAtScale(active.width, active.height, options.source_percent);
+      break;
+    case NvofAnalysisSize::FIXED_WIDTH:
+      extent = MotionAnalysisExtent(active.width, active.height, options.tuning.analysis_width_limit);
+      break;
+    case NvofAnalysisSize::COMPATIBLE: break;
+  }
+  stage(&extent);
+  return result;
+}
+
 struct OutputDx12 {
   Result result = Result::FAILED;
   ID3D12Resource* motion = nullptr;
@@ -88,6 +275,27 @@ struct OutputDx12 {
   ID3D12Resource* body_readback = nullptr;
   BodyRequestDx12 media_body;
 };
+
+enum class MotionSourceDx12 : uint32_t { UNAVAILABLE, NATIVE, AMD_ESTIMATED, NV_ESTIMATED };
+struct AmdAnalysisUse {
+  AnalysisExtent grid;
+  uint32_t x = 0, y = 0, width = 0, height = 0;
+};
+
+inline AmdAnalysisUse ObserveAmdAnalysis(AnalysisExtent grid, AnalysisExtent full, const FrameDx12& source,
+                                          MotionSourceDx12 motion_source, const OutputDx12& delivered) {
+  if (motion_source != MotionSourceDx12::AMD_ESTIMATED || !delivered.motion_ready
+      || delivered.source_generation != source.source_generation || delivered.source_sequence != source.source_sequence) return {};
+  const bool cropped = source.visible_width != 0 && source.visible_height != 0
+      && source.visible_x < full.width && source.visible_y < full.height
+      && source.visible_width <= full.width - source.visible_x && source.visible_height <= full.height - source.visible_y;
+  return {.grid = grid, .x = (cropped ? source.visible_x : 0u), .y = (cropped ? source.visible_y : 0u),
+          .width = (cropped ? source.visible_width : full.width),
+          .height = (cropped ? source.visible_height : full.height)};
+}
+
+using RecordWithMotionSourceDx12Fn = Result (*)(
+    void*, const FrameDx12*, OutputDx12*, MotionSourceDx12*) noexcept;
 
 struct SubmittedDx12 {
   ID3D12Fence* fence = nullptr;

@@ -15,6 +15,7 @@ struct MonitorDelivery {
   int64_t accepted_ns = 0;
   MonitorConsumer consumer = MonitorConsumer::NONE;
   uint64_t accepted_outputs = 0;
+  std::optional<temporal_backend::MotionSourceDx12> motion_source;
 };
 
 // Both FG consumers publish only after their existing successful-return checks.

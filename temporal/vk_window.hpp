@@ -59,6 +59,13 @@ struct PresentSlot {
   uint64_t presented_acquire = 0;
 };
 
+struct PresentNvofReceipt {
+  temporal_backend::NvofOutcomeDx12 outcome;
+  temporal_backend::NvofSettingsReceiptDx12 settings;
+  uint64_t source_epoch = 0, source_sequence = 0;
+  int64_t observed_ns = 0;
+};
+
 struct PresentWindow {
   vulkan_backend::Device device;
   vulkan_backend::Window identity;
@@ -72,6 +79,11 @@ struct PresentWindow {
   vulkan_backend::PhysicalBinaryWait present_wait;
   std::vector<PresentSlot> images;
   std::shared_mutex native_guides_mutex;
+  std::optional<PresentNvofReceipt> nvof_receipt;
+  temporal_backend::client::MotionUseReceipt nr_motion, fg_motion;
+  temporal_backend::AmdAnalysisUse amd_analysis;
+  temporal_backend::MotionSourceDx12 motion_source = temporal_backend::MotionSourceDx12::UNAVAILABLE;
+  int64_t motion_observed_ns = 0;
   std::shared_ptr<temporal_backend::client::Module> module;
   vulkan_backend::SdkApi sdk;
   void* proxy = nullptr;
@@ -152,6 +164,12 @@ inline std::shared_ptr<PresentWindow> PresentWindowFor(VkDevice device, VkSwapch
 struct PresentOutputReceipt {
   std::optional<int64_t> last_nr_submission_ns;
   std::optional<vulkan_backend::SdkPresentCounts> driver;
+  std::optional<PresentNvofReceipt> nvof;
+  std::optional<temporal_backend::MotionSourceDx12> nr_motion_source, fg_motion_source;
+  temporal_backend::AmdAnalysisUse amd_analysis;
+  temporal_backend::MotionSourceDx12 motion_source = temporal_backend::MotionSourceDx12::UNAVAILABLE;
+  // The optional diagnostic reason is owned by the active companion.
+  std::shared_ptr<temporal_backend::client::Module> nvof_module;
 };
 
 inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage image) {
@@ -162,6 +180,22 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
     PresentOutputReceipt receipt;
     if (const auto ns = window->nr_last_submitted_ns.load(std::memory_order_relaxed); ns != 0) {
       receipt.last_nr_submission_ns = ns;
+    }
+    {
+      std::shared_lock source_lock(window->native_guides_mutex);
+      const auto now = SteadyNowNs();
+      receipt.nvof = window->nvof_receipt;
+      const auto configuration = configuration_generation.load();
+      receipt.nr_motion_source = window->nr_motion.Read(now, configuration);
+      receipt.fg_motion_source = window->fg_motion.Read(now, configuration);
+      if (window->motion_observed_ns != 0 && now >= window->motion_observed_ns
+          && now - window->motion_observed_ns < 1'000'000'000) {
+        receipt.motion_source = window->motion_source;
+        receipt.amd_analysis = window->amd_analysis;
+      }
+      if (receipt.nvof.has_value()) {
+        receipt.nvof_module = window->module;
+      }
     }
     if (window->proxy != nullptr) {
       vulkan_backend::SdkPresentCounts submitted;
@@ -244,7 +278,7 @@ inline void RetirePresentWindows(VkDevice device, VkSwapchainKHR swapchain = VK_
 
 inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* queue,
     const vulkan_backend::Source& source, vulkan_backend::Guides guides, const stage_plan::Plan& plan,
-    bool native_motion, bool native_depth, bool before_effects) {
+    bool native_motion, bool native_depth, bool before_effects, temporal_backend::MotionSourceDx12 estimated_source) {
   using namespace reshade::api;
   auto* command = queue->get_immediate_command_list();
   if (command == nullptr) return false;
@@ -373,7 +407,19 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
     ++window->nr_submitted;
     window->native_motion_read += native_motion;
     window->native_depth_read += native_depth;
-    window->nr_last_submitted_ns.store(SteadyNowNs(), std::memory_order_relaxed);
+    const auto now = SteadyNowNs();
+    window->nr_last_submitted_ns.store(now, std::memory_order_relaxed);
+    {
+      using MotionSource = temporal_backend::MotionSourceDx12;
+      std::unique_lock lock(window->native_guides_mutex);
+      std::optional<MotionSource> consumed = MotionSource::UNAVAILABLE;
+      if ((guide_mask & 4u) != 0) {
+        consumed = MotionSource::NATIVE;
+      } else if ((guide_mask & 1u) != 0) {
+        consumed = (estimated_source != MotionSource::UNAVAILABLE ? std::optional{estimated_source} : std::nullopt);
+      }
+      window->nr_motion = {.source = consumed, .observed_ns = now, .configuration = configuration_generation.load()};
+    }
     submitted_injections.fetch_add(1, std::memory_order_relaxed);
     window->nr_guide_mask = guide_mask;
     if (!window->nr_ready) {
@@ -596,6 +642,14 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
           && (!native.motion_jittered || native.jitter_known);
       const bool import_guides = nr && (estimate_nr || (require_native && native_pair));
       const bool estimate = import_guides || fg;
+      const auto amd_settings = RequestedAmdAnalysisSettings();
+      const auto analysis_source = temporal_backend::AnalysisSourceExtent(window->extent.width, window->extent.height,
+          pair.current.region.x, pair.current.region.y, pair.current.region.width, pair.current.region.height);
+      const bool analysis_changed = estimate && window->estimator != nullptr
+          && window->estimator->SetAnalysisSettings(amd_settings, analysis_source);
+      if (analysis_changed) {
+        ++window->source_epoch;
+      }
       if (estimate && window->estimator == nullptr && !window->estimator_unavailable) {
         try {
           window->motion = std::make_unique<PresentTexture>(api, window->extent, format::r16g16_float, false);
@@ -608,9 +662,12 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
           const auto& module = *window->module;
           window->estimator = std::make_unique<vulkan_backend::Estimator>(window->device,
               vulkan_backend::EstimatorApi{.create = module.create, .record = module.record, .commit = module.commit,
-                  .destroy = module.destroy}, native_queue, window->extent, window->format,
-              temporal_backend::Shader{.data = __temporal_guides.data(), .size = __temporal_guides.size()}, module.assets.c_str(),
-              std::move(window->prepared_interop), UnwrapPresentInteropDevice);
+                   .destroy = module.destroy, .stage_nvof = module.stage_nvof, .discard_nvof = module.discard_nvof,
+                   .record_motion_source = module.record_motion_source, .stage_nvof_tuned = module.stage_nvof_tuned,
+                   .stage_nvof_analysis = module.stage_nvof_analysis},
+               native_queue, window->extent, window->format,
+               temporal_backend::Shader{.data = __temporal_guides.data(), .size = __temporal_guides.size()}, module.assets.c_str(),
+               std::move(window->prepared_interop), UnwrapPresentInteropDevice, amd_settings, analysis_source);
         } catch (const std::exception& error) {
           window->estimator_unavailable = true;
           Log(reshade::log::level::warning, error.what());
@@ -623,13 +680,14 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
           .color = slot.image, .layout = (window->proxy != nullptr ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
           .extent = window->extent, .format = window->format, .color_space = window->color_space,
           .source_epoch = window->source_epoch, .source_sequence = pair.current.source.sequence,
-          .observed_ns = (time ? static_cast<int64_t>(*time * 1'000'000'000.L) : now), .reset = !pair.continuous,
+          .observed_ns = (time ? static_cast<int64_t>(*time * 1'000'000'000.L) : now), .reset = !pair.continuous || analysis_changed,
           .minimum_luminance = window->min_luminance, .maximum_luminance = window->max_luminance,
           .visible = {.offset = {static_cast<int32_t>(pair.current.region.x), static_cast<int32_t>(pair.current.region.y)},
               .extent = {pair.current.region.width, pair.current.region.height}},
           .media_base_due_qpc = media.base_due_qpc, .media_middle_due_qpc = middle_due,
           .media_clock = media.clock, .media_identified = resolved.associated};
       vulkan_backend::EstimateReceipt receipt;
+      const auto nvof = RequestedTemporalNvof();
       if (estimate && window->estimator != nullptr) {
         const auto confidence_target = [](void* owner, vulkan_backend::Guides* target) noexcept {
           auto* output = static_cast<PresentWindow*>(owner);
@@ -645,7 +703,9 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
           }
         };
         receipt = window->estimator->Record(source, window->targets, request, import_guides, &native,
-                                            nr && estimate_nr ? +confidence_target : nullptr, window);
+                                             nr && estimate_nr ? +confidence_target : nullptr, window, nvof);
+      } else if (estimate && nvof && window->estimator_unavailable) {
+        receipt.nvof = {.result = temporal_backend::Result::UNSUPPORTED, .reason = "nvof_estimator_unavailable"};
       }
       if (receipt.completion_value != 0) {
         ++window->analyzed_sources;
@@ -666,11 +726,33 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
         present_frames_seen.fetch_add(1, std::memory_order_relaxed);
         GuardHook([&] {
           edited = RecordPresentNr(window, host_queue, source, receipt.guides, plan, import_guides && receipt.native_motion,
-                                   import_guides && receipt.native_depth, before_effects);
+                                  import_guides && receipt.native_depth, before_effects, receipt.motion_source);
         });
       }
-      prepared = {.source = source, .guides = receipt, .frame_ms = frame_ms, .nr_edited = edited,
-          .waits_consumed = waits_consumed};
+      prepared.source = source;
+      prepared.guides = receipt;
+      prepared.frame_ms = frame_ms;
+      prepared.nr_edited = edited;
+      prepared.waits_consumed = waits_consumed;
+      {
+        using temporal_backend::MotionSourceDx12;
+        std::unique_lock lock(window->native_guides_mutex);
+        const auto receipt_time = SteadyNowNs();
+        const bool has_motion = receipt.completion_value != 0 && receipt.dx12.motion_ready
+            && receipt.dx12.source_generation == source.source_epoch
+            && receipt.dx12.source_sequence == source.source_sequence;
+        window->motion_source = (has_motion ? receipt.motion_source : MotionSourceDx12::UNAVAILABLE);
+        window->amd_analysis = (window->motion_source == MotionSourceDx12::AMD_ESTIMATED
+            ? receipt.amd_analysis : temporal_backend::AmdAnalysisUse{});
+        window->motion_observed_ns = receipt_time;
+        if (nvof && (receipt.nvof.reason != nullptr || receipt.nvof.result != temporal_backend::Result::UNSUPPORTED)) {
+          window->nvof_receipt = PresentNvofReceipt{.outcome = receipt.nvof, .settings = receipt.nvof_settings,
+              .source_epoch = source.source_epoch, .source_sequence = source.source_sequence,
+              .observed_ns = receipt_time};
+        } else {
+          window->nvof_receipt.reset();
+        }
+      }
     }
   }
   return prepared;
@@ -803,7 +885,9 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   const auto& source = prepared.source;
   const auto& receipt = prepared.guides;
   const bool finalized_after_estimate = upstream != nullptr;
-  if (fg && receipt.completion_value != 0 && receipt.dx12.motion_ready && receipt.dx12.depth_ready) {
+  const bool matching_guides = receipt.completion_value != 0 && receipt.dx12.source_generation == source.source_epoch
+      && receipt.dx12.source_sequence == source.source_sequence;
+  if (fg && matching_guides && receipt.dx12.motion_ready && receipt.dx12.depth_ready) {
     // The source copy ran before ReShade. FG's first color read must instead
     // follow the exact after-effects dependency furnished by the lower WSI.
     if (!waits_consumed && request.waitSemaphoreCount != 0) {
@@ -870,7 +954,26 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
     const vulkan_backend::SdkConfiguration config{
         .backend_sequence = generated.backend_sequence, .extent = window->extent, .enabled = ready,
         .generate = vulkan_backend::Generator::RecordImport, .context = window->generator.get()};
-    return window->sdk.present(window->proxy, native_queue, &request, &config);
+    const auto result = window->sdk.present(window->proxy, native_queue, &request, &config);
+    {
+      using MotionSource = temporal_backend::MotionSourceDx12;
+      std::unique_lock lock(window->native_guides_mutex);
+      const auto now = SteadyNowNs();
+      // Only this source's real FFX recording and queue signal show guide use.
+      // Native present counts are asynchronous and have no source identity.
+      if ((result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)
+          && ready && generated.ready_value != 0 && matching_guides
+          && receipt.motion_source != MotionSource::UNAVAILABLE) {
+        window->fg_motion = {.source = receipt.motion_source, .observed_ns = now,
+                             .configuration = configuration_generation.load()};
+      } else if (!fg) {
+        window->fg_motion = {.source = MotionSource::UNAVAILABLE, .observed_ns = now,
+                             .configuration = configuration_generation.load()};
+      } else {
+        window->fg_motion = {};
+      }
+    }
+    return result;
   }
   const auto present = reinterpret_cast<PFN_vkQueuePresentKHR>(window->device.device_proc(window->device.device, "vkQueuePresentKHR"));
   const auto producer_waits = std::span(request.pWaitSemaphores, request.waitSemaphoreCount);

@@ -17,6 +17,7 @@
 
 #include "../temporal_backend_api.hpp"
 #include "depth_worker.hpp"
+#include "nvof_stage.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::dx12 {
 
@@ -99,6 +100,19 @@ struct Context {
   uint32_t previous_source = 0, previous_slot = 0;
   std::optional<std::array<float, 2>> previous_jitter;
   std::array<OutputDx12, RING_SIZE> receipts{};
+  std::unique_ptr<NvofMotionStage> nvof_motion;
+  struct NvofWorkset {
+    NvofQuality quality = NvofQuality::BALANCED;
+    AnalysisExtent extent;
+    uint32_t grid = 4;
+    bool temporal_hints = true;
+    bool fit_device_extent = false;
+    bool operator==(const NvofWorkset&) const = default;
+  };
+  std::optional<NvofWorkset> nvof_configuration, nvof_unavailable;
+  NvofSettingsReceiptDx12 nvof_failed_settings;
+  const char* nvof_unavailable_reason = nullptr;
+  bool nvof_was_used = false;
 
   ~Context() {
     if (anchor_worker != nullptr) {
@@ -270,7 +284,127 @@ struct Context {
     worker->condition.notify_one();
   }
 
+  std::array<float, 4> SourceVisible(const FrameDx12& input) const {
+    const bool cropped = input.visible_width != 0 && input.visible_height != 0
+                         && input.visible_x < width && input.visible_y < height
+                         && input.visible_width <= width - input.visible_x && input.visible_height <= height - input.visible_y;
+    return {static_cast<float>(cropped ? input.visible_width : width) / width,
+            static_cast<float>(cropped ? input.visible_height : height) / height,
+            (cropped ? static_cast<float>(input.visible_x) / width : 0.f),
+            (cropped ? static_cast<float>(input.visible_y) / height : 0.f)};
+  }
+
+  NvofMotionStage::Constants NvofConstants(const FrameDx12& input, const std::array<float, 4>& visible) const {
+    const auto& shape = nvof_motion->optical_flow.configuration;
+    return {.guide_width = depth_width, .guide_height = depth_height,
+            .analysis_width = shape.width, .analysis_height = shape.height,
+            .transfer_function = GuideTransfer(input.color_space),
+            .visible_x = visible[0], .visible_y = visible[1], .offset_x = visible[2], .offset_y = visible[3]};
+  }
+
+  Result StageNvof(const StageNvofDx12& request, NvofOutcomeDx12* outcome,
+                   const NvofTuningDx12& tuning = {}, NvofSettingsReceiptDx12* settings = nullptr,
+                   const AnalysisExtent* explicit_extent = nullptr, DeviceIdentityDx12 identify_device = nullptr) {
+    const auto& input = *request.source;
+    const auto finish = [&](Result result, const char* reason = nullptr) {
+      *outcome = {.result = result, .reason = reason};
+      return result;
+    };
+    if (input.color == nullptr || input.source_generation == 0 || input.source_sequence == 0 || input.slot >= RING_SIZE
+        || request.queue == nullptr || request.queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT
+        || ((request.source_fence != nullptr) != (request.source_value != 0)) || request.source_value == UINT64_MAX
+        || request.shader.data == nullptr || request.shader.size == 0 || body_only) {
+      return finish(Result::INVALID_INPUT, "nvof_invalid_source");
+    }
+    if (input.native_motion != nullptr
+        && (!input.motion_includes_jitter || (input.native_jitter_known && std::isfinite(input.native_jitter_u)
+                                               && std::isfinite(input.native_jitter_v)))) {
+      return finish(Result::UNSUPPORTED, "native_motion_preferred");
+    }
+    const auto desc = input.color->GetDesc();
+    ComPtr<ID3D12Device> queue_device;
+    ComPtr<ID3D12Device> color_device;
+    // ReShade can return its device face for a resource owned by our native device.
+    const auto same_device = [&](IUnknown* candidate) {
+      if (candidate == device.Get()) return candidate != nullptr;
+      if (candidate == nullptr || identify_device == nullptr) return false;
+      const auto* expected = identify_device(device.Get());
+      return expected != nullptr && identify_device(candidate) == expected;
+    };
+    if (desc.Width != width || desc.Height != height || desc.Format != format || desc.SampleDesc.Count != 1
+        || FAILED(request.queue->GetDevice(IID_PPV_ARGS(&queue_device)))
+        || FAILED(input.color->GetDevice(IID_PPV_ARGS(&color_device)))
+        || !same_device(queue_device.Get()) || !same_device(color_device.Get())) {
+      return finish(Result::INVALID_INPUT, "nvof_source_device_or_shape");
+    }
+    nvof::Preset preset;
+    switch (request.quality) {
+      case NvofQuality::QUALITY: preset = nvof::Preset::SLOW; break;
+      case NvofQuality::BALANCED: preset = nvof::Preset::MEDIUM; break;
+      case NvofQuality::SPEED: preset = nvof::Preset::FAST; break;
+      default: return finish(Result::INVALID_INPUT, "nvof_invalid_preset");
+    }
+    const NvofWorkset selection{
+        .quality = request.quality,
+        .extent = (explicit_extent != nullptr ? *explicit_extent : settings != nullptr
+            ? MotionAnalysisExtent(width, height, tuning.analysis_width_limit)
+            : AnalysisExtent{.width = analysis_width, .height = analysis_height}),
+        .grid = tuning.output_grid, .temporal_hints = tuning.temporal_hints,
+        .fit_device_extent = explicit_extent != nullptr};
+    if (selection.extent.width == 0 || selection.extent.height == 0
+        || selection.extent.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
+        || selection.extent.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
+        || (selection.grid != 1 && selection.grid != 2 && selection.grid != 4)) {
+      return finish(Result::INVALID_INPUT, "nvof_invalid_tuning");
+    }
+    const auto read_settings = [](const NvofMotionStage& owner) {
+      const auto& caps = owner.optical_flow.capabilities;
+      const auto& config = owner.optical_flow.configuration;
+      const auto applied = owner.ActiveGrid();
+      return NvofSettingsReceiptDx12{
+          .supported_grids = owner.SupportedGridMask(), .initialized_grid = applied,
+          .input = (applied != 0 ? AnalysisExtent{.width = config.width, .height = config.height} : AnalysisExtent{}),
+          .minimum = {.width = caps.minimum_width, .height = caps.minimum_height},
+          .maximum = {.width = caps.maximum_width, .height = caps.maximum_height}, .temporal_hints = config.temporal_hints};
+    };
+    if (nvof_motion != nullptr && nvof_configuration != selection) {
+      if (!nvof_motion->Idle()) {
+        if (settings != nullptr) *settings = read_settings(*nvof_motion);
+        return finish(Result::UNSUPPORTED, "nvof_previous_settings_retiring");
+      }
+      nvof_motion.reset();
+      nvof_configuration.reset();
+    }
+    if (nvof_unavailable == selection) {
+      if (settings != nullptr) *settings = nvof_failed_settings;
+      return finish(Result::UNSUPPORTED, nvof_unavailable_reason);
+    }
+    if (nvof_motion == nullptr) {
+      auto candidate = std::make_unique<NvofMotionStage>();
+      if (!candidate->Initialize(device.Get(), selection.extent.width, selection.extent.height,
+                                 request.shader, preset, selection.grid, selection.temporal_hints, selection.fit_device_extent)) {
+        nvof_unavailable = selection;
+        nvof_failed_settings = read_settings(*candidate);
+        if (settings != nullptr) *settings = nvof_failed_settings;
+        nvof_unavailable_reason = candidate->optical_flow.failure_reason;
+        if (nvof_unavailable_reason == nullptr) nvof_unavailable_reason = "nvof_conversion_unavailable";
+        return finish(Result::UNSUPPORTED, nvof_unavailable_reason);
+      }
+      nvof_unavailable.reset();
+      nvof_configuration = selection;
+      nvof_motion = std::move(candidate);
+    }
+    if (settings != nullptr) *settings = read_settings(*nvof_motion);
+    auto& captured = source_color[1u - previous_source];
+    const auto result = nvof_motion->Stage(request, NvofConstants(input, SourceVisible(input)),
+                                           format, captured.texture.Get(), &captured.state);
+    return finish(result, result == Result::FAILED ? "nvof_submission_unavailable" : nullptr);
+  }
+
   void Commit(const SubmittedDx12& submitted) {
+    if (nvof_motion != nullptr) {
+      nvof_motion->Commit(submitted);
+    }
     auto& output = outputs[submitted.slot];
     if (output.feedback_generation == submitted.source_generation && output.feedback_sequence == submitted.source_sequence) {
       output.feedback_fence = submitted.fence;
@@ -300,18 +434,18 @@ struct Context {
   }
 
 
-  Result Record(const FrameDx12& input, OutputDx12* result, const MediaTicketDx12* confirmed_media = nullptr) {
+  Result Record(const FrameDx12& input, OutputDx12* result, const MediaTicketDx12* confirmed_media = nullptr,
+                MotionSourceDx12* motion_source = nullptr) {
+    if (motion_source != nullptr) *motion_source = MotionSourceDx12::UNAVAILABLE;
     if (input.commands == nullptr || input.color == nullptr || input.slot >= RING_SIZE) return Result::INVALID_INPUT;
     const auto color_description = input.color->GetDesc();
     if (color_description.Width != width || color_description.Height != height || color_description.Format != format) return Result::INVALID_INPUT;
+    const auto visible = SourceVisible(input);
     const bool cropped = input.visible_width != 0 && input.visible_height != 0
                          && input.visible_x < width && input.visible_y < height
                          && input.visible_width <= width - input.visible_x && input.visible_height <= height - input.visible_y;
     const float visible_width = static_cast<float>(cropped ? input.visible_width : width);
     const float visible_height = static_cast<float>(cropped ? input.visible_height : height);
-    const std::array<float, 4> visible{visible_width / width, visible_height / height,
-                                       (cropped ? static_cast<float>(input.visible_x) / width : 0.f),
-                                       (cropped ? static_cast<float>(input.visible_y) / height : 0.f)};
     const auto transfer_function = GuideTransfer(input.color_space);
     if (body_only) {
       if (input.media_body.sample == 0 || input.media_body.resource == 0
@@ -415,8 +549,12 @@ struct Context {
       requested_anchor = 0;
       verified_media_anchor.reset();
     }
+    const auto* staged_nvof = (nvof_motion != nullptr && nvof_motion->products[input.slot].Matches(input)
+        ? &nvof_motion->products[input.slot] : nullptr);
+    const bool use_nvof = (native_motion == nullptr && staged_nvof != nullptr
+        && (staged_nvof->result == Result::READY || staged_nvof->result == Result::WARMING));
     const bool reset = input.reset || generation != input.source_generation || sequence == 0
-                       || input.source_sequence != sequence + 1;
+                       || input.source_sequence != sequence + 1 || nvof_was_used != use_nvof;
     const bool native_ready = !reset && (!input.motion_includes_jitter || previous_jitter.has_value());
     const std::array<float, 2> jitter_delta{
         (native_ready && input.motion_includes_jitter ? input.native_jitter_u - (*previous_jitter)[0] : 0.f),
@@ -484,16 +622,18 @@ struct Context {
       pending_anchors[input.slot].reset();
       anchor_worker->recording_mask &= ~(1u << input.slot);
     }
-    current.Transition(input.commands, D3D12_RESOURCE_STATE_COPY_DEST);
-    const auto transition_input = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
-      if (before == after) return;
-      const D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                                           .Transition = {.pResource = input.color, .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = before, .StateAfter = after}};
-      input.commands->ResourceBarrier(1, &barrier);
-    };
-    transition_input(input.color_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    input.commands->CopyResource(current.texture.Get(), input.color);
-    transition_input(D3D12_RESOURCE_STATE_COPY_SOURCE, input.color_state);
+    if (staged_nvof == nullptr || !staged_nvof->copied) {
+      current.Transition(input.commands, D3D12_RESOURCE_STATE_COPY_DEST);
+      const auto transition_input = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+        if (before == after) return;
+        const D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                             .Transition = {.pResource = input.color, .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = before, .StateAfter = after}};
+        input.commands->ResourceBarrier(1, &barrier);
+      };
+      transition_input(input.color_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      input.commands->CopyResource(current.texture.Get(), input.color);
+      transition_input(D3D12_RESOURCE_STATE_COPY_SOURCE, input.color_state);
+    }
     current.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     previous.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     std::shared_ptr<Anchor> anchor;
@@ -582,12 +722,12 @@ struct Context {
           sources[19] = previous.texture.Get();
         }
         sources[2] = (native_motion == nullptr ? output.vectors.texture.Get() : nullptr);
-        sources[3] = (native_motion == nullptr ? scene_change.texture.Get() : nullptr);
+        sources[3] = (native_motion == nullptr && !use_nvof ? scene_change.texture.Get() : nullptr);
         sources[16] = native_motion;
         sources[17] = input.native_depth;
       }
       if (mode >= 3 && mode <= 5) {
-        sources[3] = (native_motion == nullptr ? scene_change.texture.Get() : nullptr);
+        sources[3] = (native_motion == nullptr && !use_nvof ? scene_change.texture.Get() : nullptr);
         sources[4] = (use_anchor ? anchor->output.resource.Get() : nullptr);
         sources[5] = (depth_history_valid ? outputs[previous_slot].depth.texture.Get() : nullptr);
         for (uint32_t index = 0; index < chain_count && use_anchor; ++index) sources[6 + index] = chain[index];
@@ -651,7 +791,7 @@ struct Context {
       const D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {.pResource = resource}};
       input.commands->ResourceBarrier(1, &barrier);
     };
-    if (native_motion == nullptr) {
+    if (native_motion == nullptr && !use_nvof) {
       analyzed.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       bind(0, 0);
       input.commands->Dispatch((analysis_width + 7) / 8, (analysis_height + 7) / 8, 1);
@@ -676,10 +816,18 @@ struct Context {
     ++dispatched_sources;
     output.motion.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     output.confidence.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    const bool ready = (native_motion != nullptr ? native_ready : flow_sources > 6);
+    bool ready = false;
+    if (use_nvof) {
+      if (!nvof_motion->Record(input, NvofConstants(input, visible), format,
+                               output.motion.texture.Get(), output.confidence.texture.Get(), &ready)) return Result::FAILED;
+    } else {
+      ready = (native_motion != nullptr ? native_ready : flow_sources > 6);
+      constants.warmed = ready ? 1u : 0u;
+      bind(native_motion != nullptr ? 6u : 1u, 1);
+      input.commands->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
+    }
+    // Learned depth uses the selected motion provider to reproject its history.
     constants.warmed = ready ? 1u : 0u;
-    bind(native_motion != nullptr ? 6u : 1u, 1);
-    input.commands->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
     output.motion.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     output.confidence.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (infer_depth && !media_anchor && model_width != 0 && model_height != 0
@@ -745,8 +893,14 @@ struct Context {
     previous_jitter = (jitter_known ? std::optional(std::array{input.native_jitter_u, input.native_jitter_v}) : std::nullopt);
     generation = input.source_generation;
     sequence = input.source_sequence;
+    nvof_was_used = use_nvof;
     previous_source = current_source;
     previous_slot = input.slot;
+    if (motion_source != nullptr && ready) {
+      *motion_source = (native_motion != nullptr ? MotionSourceDx12::NATIVE
+                        : use_nvof              ? MotionSourceDx12::NV_ESTIMATED
+                                                : MotionSourceDx12::AMD_ESTIMATED);
+    }
     *result = {.result = (ready ? Result::READY : Result::WARMING), .motion = output.motion.texture.Get(), .depth = output.depth.texture.Get(), .confidence = output.confidence.texture.Get(), .source_color = current.texture.Get(), .source_generation = generation, .source_sequence = sequence, .dispatched_sources = dispatched_sources, .width = depth_width, .height = depth_height, .motion_ready = ready, .depth_ready = depth_history_valid || (normalize_native_depth && input.native_depth != nullptr)};
     output.media_anchor = media_anchor && use_anchor;
     // This advisory uses the confirmed Present cadence, never the decoder's order.

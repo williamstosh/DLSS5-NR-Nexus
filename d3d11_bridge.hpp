@@ -1959,6 +1959,107 @@ inline bool RunBridge(ID3D11DeviceContext* context,
     bool swapped = false;
     // The twin NR runs on, and the state the pipeline reads it in: NR writes
     // the Output twin after upscaling and reads the Color twin before it.
+    ID3D11DeviceContext4* const ctx = bridge.context11;
+    auto& cpu = bridge_cpu_timing[pre ? 1 : 0];
+    const bool measure_cpu = telemetry_seconds.load(std::memory_order_relaxed) != 0;
+    int64_t cpu_start = (measure_cpu ? SteadyNowNs() : 0);
+    if (measure_cpu) {
+      ++cpu.samples;
+    }
+    bool input_submitted = false;
+    const auto submit_input = [&] {
+      if (input_submitted) return true;
+      ctx->CopySubresourceRegion(set->motion_convert ? set->motion_stage : set->motion11, 0, 0, 0, 0,
+                                 textures[at(ResourceKey::kMotionVectors)], 0, nullptr);
+      if (set->exposure11 != nullptr) {
+        ctx->CopySubresourceRegion(set->exposure11, 0, 0, 0, 0,
+                                   textures[at(ResourceKey::kExposureTexture)], 0,
+                                   nullptr);
+      }
+      ctx->CopySubresourceRegion(set->depth_convert ? set->depth_stage : set->depth11, 0, 0, 0, 0,
+                                 textures[at(ResourceKey::kDepth)], 0, nullptr);
+      if (set->depth_convert || set->motion_convert) {
+        // The only compute state the pass touches is the shader, SRV 0 and
+        // UAV 0; all three go back exactly (the shader with its class
+        // instances, the UAV with its counter untouched).
+        ID3D11ComputeShader* saved_shader = nullptr;
+        ID3D11ClassInstance* saved_instances[256] = {};
+        UINT saved_instance_count = 256;
+        ID3D11ShaderResourceView* saved_srv = nullptr;
+        ID3D11UnorderedAccessView* saved_uav = nullptr;
+        ctx->CSGetShader(&saved_shader, saved_instances, &saved_instance_count);
+        ctx->CSGetShaderResources(0, 1, &saved_srv);
+        ctx->CSGetUnorderedAccessViews(0, 1, &saved_uav);
+        const auto convert = [&](ID3D11ComputeShader* shader, ID3D11ShaderResourceView* srv,
+                                 ID3D11UnorderedAccessView* uav, const D3D11_TEXTURE2D_DESC& desc) {
+          ctx->CSSetShader(shader, nullptr, 0);
+          ctx->CSSetShaderResources(0, 1, &srv);
+          ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+          ctx->Dispatch((desc.Width + 7) / 8, (desc.Height + 7) / 8, 1);
+        };
+        if (set->motion_convert) {
+          convert(bridge.motion_cs, set->motion_srv, set->motion_uav, set->descs[at(ResourceKey::kMotionVectors)]);
+        }
+        if (set->depth_convert) {
+          convert(bridge.depth_cs, set->depth_srv, set->depth_uav, set->descs[at(ResourceKey::kDepth)]);
+        }
+        const UINT keep_counter = static_cast<UINT>(-1);
+        ctx->CSSetUnorderedAccessViews(0, 1, &saved_uav, &keep_counter);
+        ctx->CSSetShaderResources(0, 1, &saved_srv);
+        ctx->CSSetShader(saved_shader, saved_instances, saved_instance_count);
+        ReleaseCom(saved_uav);
+        ReleaseCom(saved_srv);
+        ReleaseCom(saved_shader);
+        for (UINT i = 0; i < saved_instance_count && i < 256; ++i) {
+          ReleaseCom(saved_instances[i]);
+        }
+      }
+      if (pre) {
+        ctx->CopySubresourceRegion(set->color11, 0, 0, 0, 0,
+                                   textures[at(ResourceKey::kColor)], 0, nullptr);
+      } else {
+        ctx->CopySubresourceRegion(set->output11, 0, 0, 0, 0, output, 0, nullptr);
+      }
+      if (measure_cpu) {
+        cpu.input_ns += SteadyNowNs() - cpu_start;
+        cpu_start = SteadyNowNs();
+      }
+      if (FAILED(ctx->Signal(bridge.fence_in11, value))) {
+        bridge_skew.fetch_add(1, std::memory_order_relaxed);
+        if (plan.mixed) decline(NrDeclineReason::kBridgeDown, "the D3D11 input fence signal failed");
+        return false;
+      }
+      bridge_signals.fetch_add(1, std::memory_order_relaxed);
+      ctx->Flush();
+      input_submitted = true;
+      return true;
+    };
+    std::optional<temporal_backend::FrameDx12> staged_nvof_source;
+    temporal_backend::NvofOutcomeDx12 nvof_outcome;
+    temporal_backend::NvofSettingsReceiptDx12 nvof_settings;
+    auto used_motion_source = temporal_backend::MotionSourceDx12::UNAVAILABLE;
+    temporal_backend::AmdAnalysisUse amd_analysis;
+    bool stage_owned = false;
+    const auto retire_staging = [&](int*) {
+      if (!stage_owned) return;
+      if (staged_nvof_source && slot.temporal != nullptr) {
+        slot.temporal->DiscardNvof(*staged_nvof_source);
+      }
+      // The split copy really entered the D3D11 queue. Advance only from
+      // submitted GPU work even if later NR recording or Close fails.
+      const bool queued = SUCCEEDED(bridge.queue->Wait(bridge.fence_in12, value))
+          && SUCCEEDED(bridge.queue->Signal(bridge.fence_done12, value))
+          && SUCCEEDED(bridge.queue->Signal(bridge.fence_out12, value));
+      slot.value = value;
+      set->last_value = value;
+      bridge_submitted_value.store(value, std::memory_order_release);
+      bridge_pending_delivery_value = value;
+      if (!queued) {
+        MarkBridgeLost("the NVIDIA optical flow source could not retire");
+      }
+    };
+    int staging_owner = 0;
+    const std::unique_ptr<int, decltype(retire_staging)> staged_source_owner(&staging_owner, retire_staging);
     ID3D12Resource* const nr_twin = pre ? set->color12 : set->output12;
     const RecordingScope recording_scope{
         .list = slot.list,
@@ -1988,16 +2089,22 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           && (present->temporal_fg_consumer
               || (estimate_nr && (!present->temporal_native_motion || !present->temporal_native_depth)))) {
         const auto color = nr_twin->GetDesc();
+        const auto amd_settings = RequestedAmdAnalysisSettings();
+        const auto analysis_source = temporal_backend::AnalysisSourceExtent(
+            static_cast<uint32_t>(color.Width), color.Height, present->temporal_visible.x, present->temporal_visible.y,
+            present->temporal_visible.width, present->temporal_visible.height);
         if (set->temporal == nullptr || set->temporal->device != bridge.device12
             || set->temporal->width != color.Width || set->temporal->height != color.Height
             || set->temporal->format != color.Format
+            || set->temporal->requested_analysis != temporal_backend::AmdAnalysisExtent(
+                static_cast<uint32_t>(color.Width), color.Height, amd_settings, analysis_source)
             || !set->temporal->estimates_depth) {
           const bridge::ParameterView contract_view(parameters, twins);
           const auto contract = DeriveFeatureState(&contract_view);
           set->temporal = std::make_shared<temporal_backend::client::Dx12Context>(bridge.device12,
               static_cast<uint32_t>(color.Width), color.Height, color.Format,
               temporal_backend::Shader{.data = __temporal_guides.data(), .size = __temporal_guides.size()},
-              contract.input_width, contract.input_height, true, true);
+              contract.input_width, contract.input_height, true, true, false, amd_settings, analysis_source);
         }
         slot.temporal = set->temporal;
         if (slot.temporal->native != nullptr) {
@@ -2042,7 +2149,27 @@ inline bool RunBridge(ID3D11DeviceContext* context,
             source_frame.depth_view_offset_x = static_cast<float>(contract.depth_x) / extent.Width;
             source_frame.depth_view_offset_y = static_cast<float>(contract.depth_y) / extent.Height;
           }
-          const auto estimated = slot.temporal->Record(source_frame, &slot.temporal_output, &present->temporal_media_ticket);
+          if (const auto nvof = RequestedTemporalNvof(); nvof) {
+            if (source_frame.native_motion != nullptr
+                && (!source_frame.motion_includes_jitter || source_frame.native_jitter_known)) {
+              nvof_outcome = {.result = temporal_backend::Result::UNSUPPORTED, .reason = "native_motion_preferred"};
+            } else {
+              // The bridge input copy was already required. Move that same
+              // copy before the asynchronous optical-flow reader; the still
+              // unsubmitted NR recording has not changed the actual twin state.
+              if (!submit_input()) return;
+              stage_owned = true;
+              staged_nvof_source = source_frame;
+              staged_nvof_source->color_state = D3D12_RESOURCE_STATE_COMMON;
+              nvof_outcome = slot.temporal->StageNvof(*staged_nvof_source, bridge.queue, nvof,
+                                                     bridge.fence_in12, value, &nvof_settings);
+            }
+          }
+          const auto estimated = slot.temporal->Record(
+              source_frame, &slot.temporal_output, &present->temporal_media_ticket, &used_motion_source);
+          amd_analysis = temporal_backend::ObserveAmdAnalysis(
+              slot.temporal->analysis, {.width = slot.temporal->width, .height = slot.temporal->height},
+              source_frame, used_motion_source, slot.temporal_output);
           if (estimated == temporal_backend::Result::READY || estimated == temporal_backend::Result::WARMING) {
             if (estimate_nr && !present->temporal_native_motion && slot.temporal_output.motion_ready) {
               twins[at(ResourceKey::kMotionVectors)] = slot.temporal_output.motion;
@@ -2096,6 +2223,17 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         if (estimate_nr && present != nullptr && !present->temporal_native_motion && slot.temporal_output.motion_ready) {
           at_present.temporal_confidence = slot.temporal_output.confidence;
         }
+        if (present != nullptr) {
+          using MotionSource = temporal_backend::MotionSourceDx12;
+          const auto* bound_motion = twins[at(ResourceKey::kMotionVectors)];
+          at_present.nr_motion_source = MotionSource::UNAVAILABLE;
+          if (present->temporal_native_motion && bound_motion != nullptr) {
+            at_present.nr_motion_source = MotionSource::NATIVE;
+          } else if (estimate_nr && bound_motion != nullptr && bound_motion == slot.temporal_output.motion) {
+            at_present.nr_motion_source = (used_motion_source != MotionSource::UNAVAILABLE
+                ? std::optional{used_motion_source} : std::nullopt);
+          }
+        }
         // The Bridge uses the ordinary signed runtime on its own legal native
         // lists. The XeFG service does not replace this provider.
         at_present.independent_resolution_pair = independent_present_pair;
@@ -2137,75 +2275,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       return;
     }
 
-    ID3D11DeviceContext4* const ctx = bridge.context11;
-    auto& cpu = bridge_cpu_timing[pre ? 1 : 0];
-    const bool measure_cpu = telemetry_seconds.load(std::memory_order_relaxed) != 0;
-    int64_t cpu_start = (measure_cpu ? SteadyNowNs() : 0);
-    if (measure_cpu) {
-      ++cpu.samples;
-    }
-    ctx->CopySubresourceRegion(set->motion_convert ? set->motion_stage : set->motion11, 0, 0, 0, 0,
-                               textures[at(ResourceKey::kMotionVectors)], 0, nullptr);
-    if (set->exposure11 != nullptr) {
-      ctx->CopySubresourceRegion(set->exposure11, 0, 0, 0, 0,
-                                 textures[at(ResourceKey::kExposureTexture)], 0,
-                                 nullptr);
-    }
-    ctx->CopySubresourceRegion(set->depth_convert ? set->depth_stage : set->depth11, 0, 0, 0, 0,
-                               textures[at(ResourceKey::kDepth)], 0, nullptr);
-    if (set->depth_convert || set->motion_convert) {
-      // The only compute state the pass touches is the shader, SRV 0 and
-      // UAV 0; all three go back exactly (the shader with its class
-      // instances, the UAV with its counter untouched).
-      ID3D11ComputeShader* saved_shader = nullptr;
-      ID3D11ClassInstance* saved_instances[256] = {};
-      UINT saved_instance_count = 256;
-      ID3D11ShaderResourceView* saved_srv = nullptr;
-      ID3D11UnorderedAccessView* saved_uav = nullptr;
-      ctx->CSGetShader(&saved_shader, saved_instances, &saved_instance_count);
-      ctx->CSGetShaderResources(0, 1, &saved_srv);
-      ctx->CSGetUnorderedAccessViews(0, 1, &saved_uav);
-      const auto convert = [&](ID3D11ComputeShader* shader, ID3D11ShaderResourceView* srv,
-                               ID3D11UnorderedAccessView* uav, const D3D11_TEXTURE2D_DESC& desc) {
-        ctx->CSSetShader(shader, nullptr, 0);
-        ctx->CSSetShaderResources(0, 1, &srv);
-        ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
-        ctx->Dispatch((desc.Width + 7) / 8, (desc.Height + 7) / 8, 1);
-      };
-      if (set->motion_convert) {
-        convert(bridge.motion_cs, set->motion_srv, set->motion_uav, set->descs[at(ResourceKey::kMotionVectors)]);
-      }
-      if (set->depth_convert) {
-        convert(bridge.depth_cs, set->depth_srv, set->depth_uav, set->descs[at(ResourceKey::kDepth)]);
-      }
-      const UINT keep_counter = static_cast<UINT>(-1);
-      ctx->CSSetUnorderedAccessViews(0, 1, &saved_uav, &keep_counter);
-      ctx->CSSetShaderResources(0, 1, &saved_srv);
-      ctx->CSSetShader(saved_shader, saved_instances, saved_instance_count);
-      ReleaseCom(saved_uav);
-      ReleaseCom(saved_srv);
-      ReleaseCom(saved_shader);
-      for (UINT i = 0; i < saved_instance_count && i < 256; ++i) {
-        ReleaseCom(saved_instances[i]);
-      }
-    }
-    if (pre) {
-      ctx->CopySubresourceRegion(set->color11, 0, 0, 0, 0,
-                                 textures[at(ResourceKey::kColor)], 0, nullptr);
-    } else {
-      ctx->CopySubresourceRegion(set->output11, 0, 0, 0, 0, output, 0, nullptr);
-    }
-    if (measure_cpu) {
-      cpu.input_ns += SteadyNowNs() - cpu_start;
-      cpu_start = SteadyNowNs();
-    }
-    if (FAILED(ctx->Signal(bridge.fence_in11, value))) {
-      bridge_skew.fetch_add(1, std::memory_order_relaxed);
-      if (plan.mixed) decline(NrDeclineReason::kBridgeDown, "the D3D11 input fence signal failed");
-      return;
-    }
-    bridge_signals.fetch_add(1, std::memory_order_relaxed);
-    ctx->Flush();
+    if (!submit_input()) return;
+    stage_owned = false;
     // The value is consumed from here: whatever happens, the return fence
     // must reach it, or the next D3D11 wait never returns.
     const uint32_t timeouts_before = bridge_timeouts.load(std::memory_order_acquire);
@@ -2244,6 +2315,10 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           auto& published = *present->temporal_delivery;
           published.context = slot.temporal;
           published.guides = slot.temporal_output;
+          published.nvof = nvof_outcome;
+          published.nvof_settings = nvof_settings;
+          published.motion_source = used_motion_source;
+          published.amd_analysis = amd_analysis;
           published.fence = bridge.fence_done12;
           published.value = value;
           published.nr_used_estimated_guides = (set->temporal_guide_sources & 12u) != 0;
