@@ -18,6 +18,7 @@ inline SdkPresent sdk_present = nullptr;
 inline renodx::addons::dlss5::detour_guard::Record sdk_present_record;
 inline std::atomic<HRESULT> inject_result{S_OK};
 inline UINT injected_flags = 0;
+inline bool sdk_discontinuity = false;
 HRESULT STDMETHODCALLTYPE OverridePresent(IDXGISwapChain4* chain, UINT sync, UINT flags) {
   if (const auto result = inject_result.exchange(S_OK); result != S_OK) {
     injected_flags = flags;
@@ -130,7 +131,12 @@ HRESULT Create(const dxgi::FactoryRequest* request, IDXGISwapChain4** output, vo
   if (FAILED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&queue)))) return S_FALSE;
   const dxgi::CreateFrontendDx12 create{
       .window = {.queue = queue.Get(), .factory = request->factory, .window = request->window, .description = request->description, .fullscreen = request->fullscreen, .library_path = state->library.c_str()},
-      .functions = {.create = &CreateSdkWindow, .prepare = &NexusTemporalPrepareWindowDx12, .disable = &NexusTemporalDisableWindowDx12, .observe_present = &NexusTemporalObserveWindowPresentDx12, .begin_resize = &NexusTemporalBeginWindowResizeDx12, .end_resize = &NexusTemporalEndWindowResizeDx12, .query = &NexusTemporalQueryWindowDx12, .destroy = &DestroyWindowOwner, .present = &NexusTemporalPresentWindowDx12},
+      .functions = {.create = &CreateSdkWindow,
+                    .prepare = +[](void* owner, const backend::WindowFrameDx12* frame,
+                                   backend::WindowReceiptDx12* receipt) noexcept {
+                      sdk_discontinuity = frame->discontinuity;
+                      return NexusTemporalPrepareWindowDx12(owner, frame, receipt);
+                    }, .disable = &NexusTemporalDisableWindowDx12, .observe_present = &NexusTemporalObserveWindowPresentDx12, .begin_resize = &NexusTemporalBeginWindowResizeDx12, .end_resize = &NexusTemporalEndWindowResizeDx12, .query = &NexusTemporalQueryWindowDx12, .destroy = &DestroyWindowOwner, .present = &NexusTemporalPresentWindowDx12},
       .callbacks = {.prepare = &Prepare, .submitted = &Submitted, .context = state}};
   const auto result = NexusTemporalCreateFrontendDx12(&create, &state->frontend_owner, output);
   return (result == backend::WindowResult::READY ? S_OK : E_FAIL);
@@ -241,12 +247,15 @@ int wmain(int argc, wchar_t** argv) {
     upload(base);
     inject_result.store(DXGI_ERROR_WAS_STILL_DRAWING);
     const auto before_retry = state.preparations;
-    d3d12_test::Check(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING, "fault-injected SDK nonblocking retry");
-    d3d12_test::Check(injected_flags == DXGI_PRESENT_DO_NOT_WAIT && state.preparations == before_retry + 1, "original flags and one preparation retained");
+    constexpr UINT restart = DXGI_PRESENT_DO_NOT_WAIT | DXGI_PRESENT_RESTART;
+    d3d12_test::Check(frontend->Present(0, restart) == DXGI_ERROR_WAS_STILL_DRAWING, "fault-injected SDK nonblocking retry");
+    d3d12_test::Check(injected_flags == restart && state.preparations == before_retry + 1, "original flags and one preparation retained");
+    d3d12_test::Check(sdk_discontinuity, "restart reaches the presentation backend before its next Present");
     d3d12_test::Check(SUCCEEDED(frontend->Present(1, 0)) && state.preparations == before_retry + 1, "retry reuses same B and receipt without source advance");
     for (uint32_t sequence = 0; sequence < 14; ++sequence) {
       upload(base);
       d3d12_test::Check(SUCCEEDED(frontend->Present(1, 0)), "FG-enabled app frame accepted");
+      d3d12_test::Check(!sdk_discontinuity, "normal subsequent frames do not inherit restart");
     }
     d3d12_test::Check(state.generated >= 7, "frontend really prepares independent FG after warmup");
     const auto prepared = state.preparations;

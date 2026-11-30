@@ -610,6 +610,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       }
       pending_receipt = {};
       if (ready && frame.enabled) {
+        // Restart discards queued presentations; never interpolate across it.
+        if ((flags & DXGI_PRESENT_RESTART) != 0) frame.discontinuity = true;
         functions.prepare(window_owner, &frame, &pending_receipt);
       } else {
         functions.disable(window_owner);
