@@ -91,18 +91,22 @@ extern "C" __declspec(dllexport) constexpr const char* NAME = NR_NEXUS_ADDON_NAM
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = NR_NEXUS_DESCRIPTION;
 
 extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_module) {
-  if (addon_registered) return true;  // DllMain already registered the first load.
-  if (!RegisterAddon(module, reshade_module)) return false;
-  nr::RegisterReShadeCallbacks();
-  // Device teardown can remove these hooks before the next Vulkan device is created.
-  nr::internal::vk::InstallContextHooks(reshade_module);
+  if (!addon_registered) {  // DllMain may already have registered this load.
+    if (!RegisterAddon(module, reshade_module)) return false;
+    nr::RegisterReShadeCallbacks();
+    // Device teardown can remove these hooks before the next Vulkan device is created.
+    nr::internal::vk::InstallContextHooks(reshade_module);
 #if defined(NR_NEXUS_IME_DIAGNOSTICS)
-  reshade::register_overlay(NR_NEXUS_NAME " IME diagnostics", nr_ime_trace::Draw);
+    reshade::register_overlay(NR_NEXUS_NAME " IME diagnostics", nr_ime_trace::Draw);
 #endif
+  }
+  // This optional lane cannot make the add-on fail to initialize.
+  nr::internal::frame_contract_writer.Start(reshade_module);
   return true;
 }
 
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshade_module) {
+  nr::internal::frame_contract_writer.Stop();
   if (!addon_registered) return;
   nr::internal::OnTemporalHostUnload();
   nr::update::OnHostUnload();

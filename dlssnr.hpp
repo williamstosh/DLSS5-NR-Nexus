@@ -10174,6 +10174,8 @@ inline float FrameCodecDivisor(const Resources& resources) {
 // Compact field contract.  The useful distinction is whether normalization is
 // fixed from calibrated units or computed from THIS frame on the GPU; all of
 // the former CPU normalization/health state has intentionally been removed.
+inline frame_contract_log::DeferredWrite frame_contract_writer;
+
 inline void LogFrameContract(
     const NVSDK_NGX_Parameter* game_parameters,
     const FeatureState& current,
@@ -10343,9 +10345,7 @@ inline void LogFrameContract(
   }
   message << " observed_ns=" << std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count()
           << " observed_thread=" << GetCurrentThreadId();
-  static frame_contract_log::DeferredWrite writer;
-  writer.Post(reshade::internal::get_reshade_module_handle(),
-      "[" NR_NEXUS_ADDON_NAME "] " NR_NEXUS_NAME ": " + std::move(message).str());
+  frame_contract_writer.Post("[" NR_NEXUS_ADDON_NAME "] " NR_NEXUS_NAME ": " + std::move(message).str());
 }
 
 inline void BindCodec(
