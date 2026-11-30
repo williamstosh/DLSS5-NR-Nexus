@@ -71,7 +71,35 @@ int main() {
       native::look_mode = false;
       native::detail_stability = 0u;
       native::pass_look_result[0].follow = true;
-      native::LookChain chain{.settings = native::LookSettingsSnapshots(true)};
+      using Motion = addon::temporal_backend::MotionSourceDx12;
+      const auto snapshot = [](Motion source) {
+        return native::LookSettingsSnapshots(native::LookAutoDetailStability(source));
+      };
+      for (const auto source : {Motion::AMD_ESTIMATED, Motion::NV_ESTIMATED}) {
+        const auto estimated = snapshot(source);
+        Check(estimated[0].stabilize == 0 && estimated[1].stabilize == 0,
+              "estimated flow does not enable Auto detail stability for inherited passes");
+        native::detail_stability = 2;
+        Check(snapshot(source)[0].stabilize_detail, "Always still filters with estimated motion");
+        native::detail_stability = 1;
+        Check(snapshot(source)[0].stabilize == 0, "Off still disables automatic detail stability");
+        native::look_mode = true;
+        native::look_stabilize = 1;
+        native::look_stabilize_detail = true;
+        const auto manual = snapshot(source);
+        Check(manual[0].stabilize == 1 && manual[0].stabilize_detail && manual[0].stabilize_alpha == 0.f,
+              "manual Stabilize remains independent of the optical-flow default");
+        native::look_mode = false;
+        native::look_stabilize = 0;
+        native::look_stabilize_detail = false;
+        native::detail_stability = 0;
+      }
+      native::pass_look_result[0].follow = false;
+      native::pass_look_result[0].detail_stability = 2;
+      Check(snapshot(Motion::AMD_ESTIMATED)[1].stabilize_detail, "a pass can explicitly override Auto");
+      native::pass_look_result[0].follow = true;
+      native::pass_look_result[0].detail_stability = 0;
+      native::LookChain chain{.settings = snapshot(Motion::NATIVE)};
       chain.wanted = native::LookSurfacesWanted(gpu.device.Get(), chain.settings[0], 8, 8, 8, 8);
       Check(chain.wanted != 0 && chain.settings[0].stabilize == 2 && chain.settings[1].stabilize == 2,
             "auto detail stability requests inherited Motion");

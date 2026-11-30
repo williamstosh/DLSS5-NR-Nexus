@@ -3678,6 +3678,12 @@ inline SkinSteering SentSkinSteering(float structure, float skin, bool auto_mask
 // edit at a per-frame weight.  `auto_engages`: this stream is one Auto
 // filters (the after path with the game's motion vectors).  The player's
 // Stabilize, when on, is left exactly as set.
+constexpr bool LookAutoDetailStability(std::optional<temporal_backend::MotionSourceDx12> motion) {
+  using Source = temporal_backend::MotionSourceDx12;
+  // Auto keeps the current edit unfiltered when optical flow supplied the motion.
+  return motion != Source::AMD_ESTIMATED && motion != Source::NV_ESTIMATED;
+}
+
 inline look::Settings LookSettingsSnapshot(bool auto_engages, bool bypass = false, uint32_t pass = 0,
                                            bool observe_input_mode = true) {
   look::Settings settings{.upsample = look_upsample.load()};
@@ -16583,12 +16589,13 @@ inline bool RecordInline(
   const bool control_mask_pipeline_ok = !control_mask_eligible
       || EnsureControlMaskPipeline(device);
   // The NR look stage (look_stage.hpp): this chain's look values and the
-  // surfaces they need, fixed before the workset is sized.  Detail
-  // stability's Auto engages on every after-path frame: this path already
-  // requires the game's motion vectors (above), which reproject the edit.
+  // surfaces they need, fixed before the workset is sized. Present reports
+  // which motion the model actually consumes, not the configured estimator.
+  const bool auto_detail_stability = LookAutoDetailStability(
+      present != nullptr ? present->nr_motion_source : std::nullopt);
   LookChain look_chain{
       .settings = (fixed_edit_look.has_value() ? *fixed_edit_look : LookSettingsSnapshots(
-          true, present != nullptr && present->diagnostic.bypass_host_look, group.begin)),
+          auto_detail_stability, present != nullptr && present->diagnostic.bypass_host_look, group.begin)),
       .motion_scale = {current.motion_scale_x, current.motion_scale_y},
   };
   if (edit_reuse_low_grid) look_chain.settings[0] = *inline_look;

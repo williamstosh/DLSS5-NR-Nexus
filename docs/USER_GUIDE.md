@@ -414,7 +414,7 @@ To reduce NR's effect in dark areas, enable **Adjust NR's look**, start with **S
 
 | Temporal control | Default / range or options | Dependency and use |
 | --- | --- | --- |
-| Detail stability | **Auto (recommended)** / Off / Always | Independent of Adjust NR's look. Auto filters on the compatible post-upscale path with usable game motion; Always also requests it before upscaling. Resources and compatibility checks still apply. Helps crawling or boiling fine detail. |
+| Detail stability | **Auto (recommended)** / Off / Always | Independent of Adjust NR's look. Auto filters on the compatible post-upscale path with usable game motion. In the next version, Auto skips detail stability when NR uses estimated optical flow instead of game motion. Always still requests it, including before upscaling. Resources and compatibility checks still apply. Helps crawling or boiling fine detail. |
 | Stabilize | **Off** / Static / Motion | Requires Adjust NR's look. Averages broad changes over time; Static suits still views, Motion needs usable game motion vectors to follow motion. Can delay lighting changes. When active it replaces the automatic detail-stability filter. |
 | Stabilize time | **60 ms**, **10–250 ms** | Enabled only with Stabilize active. Longer is steadier and slower to respond. |
 | Stabilize detail | **Off** | Enabled only with Stabilize active; also smooths the small-scale change. |
@@ -1046,7 +1046,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 | 时序控件 | 默认／范围或选项 | 依赖与用途 |
 | --- | --- | --- |
-| 细节稳定（Detail stability） | **Auto／自动（推荐）**；Off／关；Always／始终 | 独立于结果调整。Auto 在兼容的放大后路径、有可用游戏运动矢量时过滤；Always 还请求在放大前过滤。仍受资源与兼容检查限制，用于细节爬动、沸腾。 |
+| 细节稳定（Detail stability） | **Auto／自动（推荐）**；Off／关；Always／始终 | 独立于结果调整。Auto 在兼容的放大后路径有可用游戏运动矢量时过滤。下一版本中，如果 NR 实际使用光流估算替代游戏运动矢量，Auto 不启用细节稳定；Always 仍可显式启用，包括在放大前。仍受资源与兼容检查限制，用于细节爬动、沸腾。 |
 | 稳定（Stabilize） | **Off**；Static／静态；Motion／运动 | 要求结果调整开启。时序平均宽广变化，静态适合静止视角，运动需要可用游戏运动矢量来跟随运动；可能延迟照明变化。开启后替代自动细节稳定过滤。 |
 | 稳定时间 | **60 ms**，**10–250 ms** | 仅稳定模式启用时可调；越长越稳，响应越慢。 |
 | 稳定细节 | **关** | 仅稳定模式启用时可调，也平滑小尺度变化。 |

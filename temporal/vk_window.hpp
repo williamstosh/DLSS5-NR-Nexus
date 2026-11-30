@@ -470,7 +470,8 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
   const auto result = ProcessNr(buffer, window->nr_key, &parameters, capability, command, {
       .visibility = (estimated_visibility ? resource_view{reinterpret_cast<uint64_t>(guides.confidence_view)} : resource_view{}),
       .width = guides.extent.width, .height = guides.extent.height, .depth = mask_depth,
-      .depth_frame = mask_depth_frame, .accepted_depth_frame = window->control_mask_depth_frame});
+      .depth_frame = mask_depth_frame, .accepted_depth_frame = window->control_mask_depth_frame},
+      (guide_mask & 1u) != 0 ? std::optional{estimated_source} : std::nullopt);
   if (result == NrDeclineReason::kCount) {
     const resource_usage write_back[]{resource_usage::copy_dest, resource_usage::copy_source};
     command->barrier(2, images, input, write_back);

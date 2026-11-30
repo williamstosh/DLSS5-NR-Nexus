@@ -2380,7 +2380,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                                  const NVSDK_NGX_Parameter* parameters,
                                  capability::Input input,
                                  reshade::api::command_list* immediate = nullptr,
-                                 PresentGuideEvidence present_guides = {}) {
+                                 PresentGuideEvidence present_guides = {},
+                                 std::optional<temporal_backend::MotionSourceDx12> nr_motion_source = std::nullopt) {
   using namespace reshade::api;
   command_list* cmd = immediate;
   if (cmd == nullptr) {
@@ -2859,7 +2860,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   // when a gain is off identity or a temporal filter runs.  NR runs 1:1 on
   // Vulkan, so the transport never does.  Surfaces the look cannot have
   // leave it off for the frame; NR runs on.
-  const auto result_settings = LookSettingsSnapshots(true);
+  const auto result_settings = LookSettingsSnapshots(LookAutoDetailStability(nr_motion_source));
   if (edit_trace_enabled.load()) {
     static std::atomic_bool logged{false};
     if (!logged.exchange(true)) {
