@@ -590,6 +590,9 @@ struct PresentStream {
   native_dlaa::StreamDx12 dlaa;
   temporal_backend::client::Delivery standalone_guides;
   struct EarlyDx11Guides {
+    output_framerate::OutputIdentity output;
+    bool shared_with_nr = false;
+    DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     uint64_t source_epoch = 0, source_sequence = 0;
     uint64_t buffer_generation = 0, application_attempt = 0;
     uintptr_t application_color = 0;
@@ -6750,6 +6753,24 @@ inline void RunPresentPath(
       && stack_passes.load(std::memory_order_relaxed) == 2;
   if (d3d11) {
     if (!ResumeOrdinaryPresentLocked()) return;
+    // The early producer and the bridge share one actual ordered queue. Pin
+    // this receipt across the bridge's lock handoff; it may not be re-read
+    // from the stream under a different output/queue generation.
+    temporal_backend::client::Delivery early_guides;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> early_queue;
+    const auto& early = stream.standalone_dx11_early;
+    if (target.reusable_dx11_neutral_guides && early.shared_with_nr && early.output == output
+        && native_dlaa_enabled.load(std::memory_order_relaxed) == 0
+        && (!stream.dlaa.written || stream.dlaa.owner_attempt != monitor_attempt.serial)
+        && early.source_epoch == target.temporal_source_generation && early.source_sequence == target.temporal_source_sequence
+        && early.application_color == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(back11))
+        && stream.standalone_guides.HasGuides(early.source_epoch, early.source_sequence)) {
+      early_guides = stream.standalone_guides;
+      early_queue = stream.standalone_submission.queue;
+      target.early_dx11_guides = &early_guides;
+      target.early_dx11_guide_queue = early_queue.Get();
+      target.early_dx11_guide_color_space = early.color_space;
+    }
     // The bridge's own run path, with this block for the game's: it takes
     // runtime_mutex itself and may bring the bridge up (DLLs, the Detours
     // transaction), so the lock goes first.  The stream and its block stay

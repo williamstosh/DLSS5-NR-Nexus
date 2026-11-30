@@ -1282,6 +1282,9 @@ struct PresentTarget {
   bool temporal_reset = false, temporal_fg_consumer = false;
   bool temporal_xefg_camera = false;
   bool reusable_dx11_neutral_guides = false;
+  const temporal_backend::client::Delivery* early_dx11_guides = nullptr;
+  ID3D12CommandQueue* early_dx11_guide_queue = nullptr;
+  DXGI_COLOR_SPACE_TYPE early_dx11_guide_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   temporal_backend::client::Delivery* temporal_delivery = nullptr;
   temporal_backend::MediaTicketDx12 temporal_media_ticket;
   Dx11PreEffectsFallback* dx11_pre_effects = nullptr;

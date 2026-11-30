@@ -2088,6 +2088,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
     bool stage_owned = false;
     bool guide_issued = false;
     ID3D12Fence* guide_completion = nullptr;
+    const temporal_backend::client::Delivery* early_guides = nullptr;
     const auto commit_guides = [&](ID3D12Fence* completion) {
       const temporal_backend::SubmittedDx12 receipt{.fence = completion, .value = value,
           .source_generation = slot.temporal_output.source_generation,
@@ -2141,7 +2142,38 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       ID3D12Resource* twins[bridge::kResourceKeyCount] = {
           set->color12, set->output12, set->motion12, set->depth12, set->exposure12};
       const bool estimate_nr = present != nullptr && present->guide_mode == 0;
-      if (present != nullptr && present->temporal_source_generation != 0
+      const auto color_space = (present != nullptr && present->hdr_color_space == reshade::api::color_space::hdr10_pq
+          ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+          : present != nullptr && present->hdr_color_space == reshade::api::color_space::scrgb
+              ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+      bool guides_recorded = false;
+      if (const auto* candidate = (present != nullptr ? present->early_dx11_guides : nullptr);
+          candidate != nullptr && present->reusable_dx11_neutral_guides
+          && present->early_dx11_guide_queue == bridge.queue && present->early_dx11_guide_color_space == color_space
+          && candidate->context != nullptr
+          && candidate->context->device == bridge.device12 && candidate->context->native != nullptr
+          && candidate->HasGuides(present->temporal_source_generation, present->temporal_source_sequence)) {
+        const auto color_desc = nr_twin->GetDesc();
+        const bridge::ParameterView contract_view(parameters, twins);
+        const auto contract = DeriveFeatureState(&contract_view);
+        if (candidate->context->format == color_desc.Format && candidate->context->width == color_desc.Width
+            && candidate->context->height == color_desc.Height
+            && candidate->guides.width == (contract.input_width != 0 ? contract.input_width : color_desc.Width)
+            && candidate->guides.height == (contract.input_height != 0 ? contract.input_height : color_desc.Height)) {
+          // The earlier producer has already submitted these reads/writes
+          // and owns its slot number. Use this queue's order and retain its
+          // context on the real NR recording, without another Record/Commit.
+          early_guides = candidate;
+          guides_recorded = true;
+          slot.temporal = candidate->context;
+          slot.temporal_output = candidate->guides;
+          nvof_outcome = candidate->nvof;
+          nvof_settings = candidate->nvof_settings;
+          used_motion_source = candidate->motion_source;
+          amd_analysis = candidate->amd_analysis;
+        }
+      }
+      if (early_guides == nullptr && present != nullptr && present->temporal_source_generation != 0
           && present->temporal_source_sequence != 0
           && (present->temporal_fg_consumer
               || (estimate_nr && (!present->temporal_native_motion || !present->temporal_native_depth)))) {
@@ -2165,9 +2197,6 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         }
         slot.temporal = set->temporal;
         if (slot.temporal->native != nullptr) {
-          const auto color_space = (present->hdr_color_space == reshade::api::color_space::hdr10_pq
-              ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : present->hdr_color_space == reshade::api::color_space::scrgb
-              ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
           temporal_backend::FrameDx12 source_frame{.commands = slot.list, .color = nr_twin,
               .color_state = nr_twin_state, .color_space = color_space,
               .source_generation = present->temporal_source_generation, .source_sequence = present->temporal_source_sequence,
@@ -2272,19 +2301,17 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           amd_analysis = temporal_backend::ObserveAmdAnalysis(
               slot.temporal->analysis, {.width = slot.temporal->width, .height = slot.temporal->height},
               source_frame, used_motion_source, slot.temporal_output);
-          if (estimated_guides) {
-            if (estimate_nr && !present->temporal_native_motion && slot.temporal_output.motion_ready) {
-              twins[at(ResourceKey::kMotionVectors)] = slot.temporal_output.motion;
-            }
-            if (estimate_nr && !present->temporal_native_depth && slot.temporal_output.depth_ready) {
-              twins[at(ResourceKey::kDepth)] = slot.temporal_output.depth;
-            }
-          } else {
-            set->temporal.reset();
-          }
+          guides_recorded = estimated_guides;
+          if (!estimated_guides) set->temporal.reset();
         }
       }
       if (present != nullptr) {
+        if (guides_recorded && estimate_nr && !present->temporal_native_motion && slot.temporal_output.motion_ready) {
+          twins[at(ResourceKey::kMotionVectors)] = slot.temporal_output.motion;
+        }
+        if (guides_recorded && estimate_nr && !present->temporal_native_depth && slot.temporal_output.depth_ready) {
+          twins[at(ResourceKey::kDepth)] = slot.temporal_output.depth;
+        }
         const std::array temporal_models{handle};
         ObserveTemporalGuideSources(temporal_models, &set->temporal_guide_sources,
             static_cast<uint8_t>((present->temporal_native_motion ? 1u : 0u)
@@ -2416,7 +2443,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       bridge_submits.fetch_add(1, std::memory_order_relaxed);
       submitted = SUCCEEDED(bridge.queue->Signal(bridge.fence_done12, value));
       if (submitted && slot.temporal != nullptr && slot.temporal->native != nullptr) {
-        if (guide_completion == nullptr) commit_guides(bridge.fence_done12);
+        if (early_guides == nullptr && guide_completion == nullptr) commit_guides(bridge.fence_done12);
         if (present != nullptr && present->temporal_delivery != nullptr && slot.temporal_output.source_sequence != 0) {
           auto& published = *present->temporal_delivery;
           published.context = slot.temporal;
@@ -2425,8 +2452,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           published.nvof_settings = nvof_settings;
           published.motion_source = used_motion_source;
           published.amd_analysis = amd_analysis;
-          published.fence = guide_completion;
-          published.value = value;
+          published.fence = (early_guides != nullptr ? early_guides->fence.Get() : guide_completion);
+          published.value = (early_guides != nullptr ? early_guides->value : value);
           published.nr_used_estimated_guides = (set->temporal_guide_sources & 12u) != 0;
         }
       }

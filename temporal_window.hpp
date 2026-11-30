@@ -69,6 +69,7 @@ struct PreEffectsXeFGDx11Attempt {
   output_framerate::OutputIdentity output;
   uintptr_t application_color = 0;
   uint64_t epoch = 0, sequence = 0;
+  bool share_with_nr = false;
 };
 
 inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSource& captured, void* raw) noexcept {
@@ -85,6 +86,16 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
     const auto application_color = reinterpret_cast<uintptr_t>(
         renodx::utils::directx::NativeIdentity(captured.application_color));
     if (application_color == 0 || request.application_color != application_color) return;
+    if (request.share_with_nr) {
+      D3D11_TEXTURE2D_DESC application_desc{};
+      captured.application_color->GetDesc(&application_desc);
+      const auto staged_desc = captured.color->GetDesc();
+      // The Bridge's own NR inputs describe the unconverted application
+      // color. A frontend snapshot that swizzled or changed it is not shared.
+      if (application_desc.Format != staged_desc.Format || application_desc.Width != staged_desc.Width
+          || application_desc.Height != staged_desc.Height || application_desc.SampleDesc.Count != 1
+          || staged_desc.SampleDesc.Count != 1) return;
+    }
     auto& stream = entry->second;
     const auto& pair = stream.temporal_source.pair;
     if (!stream.temporal_fg_owner || stream.temporal_frontend != reinterpret_cast<uintptr_t>(captured.frontend)
@@ -101,7 +112,8 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         captured.producer_fence, captured.producer_value, nullptr, RequestedTemporalNvof(), &kStandaloneCameraShader,
         nullptr, RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader);
     if (submitted) {
-      stream.standalone_dx11_early = {.source_epoch = request.epoch, .source_sequence = request.sequence,
+      stream.standalone_dx11_early = {.output = request.output, .shared_with_nr = request.share_with_nr,
+          .color_space = captured.color_space, .source_epoch = request.epoch, .source_sequence = request.sequence,
           .buffer_generation = captured.buffer_generation, .application_attempt = captured.application_attempt,
           .application_color = application_color, .color = captured.color,
           .producer_fence = captured.producer_fence, .producer_value = captured.producer_value};
@@ -390,21 +402,33 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     capture_pre_effects = stream.temporal_fg_owner && stream.temporal_source_new
                           && api == reshade::api::device_api::d3d11
                           && !stream.temporal_delivery.HasGuides(stream.temporal_epoch, sequence);
-    if (capture_pre_effects && full_dx11_pre_effects_event && !nr_present && !stream.temporal_source_pending
+    if (capture_pre_effects && full_dx11_pre_effects_event && !stream.temporal_source_pending
         && !stream.temporal_media_source.associated && native_dlaa_enabled.load(std::memory_order_relaxed) == 0
         && reinterpret_cast<uintptr_t>(frontend) == standalone_xefg_frontend.load(std::memory_order_acquire)
         && !stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence)) {
+      bool share_with_nr = false;
+      if (nr_present && dx11_pre_effects != nullptr && bridge.queue != nullptr
+          && bridge_state.load(std::memory_order_acquire) == BridgeState::kUp) {
+        const auto* device = renodx::utils::directx::NativeIdentity(
+            reinterpret_cast<IUnknown*>(queue->get_device()->get_native()));
+        // Native guides retain priority. If this device has any native
+        // capture, leave selection and estimation with the usual Bridge path.
+        share_with_nr = device != nullptr && std::ranges::none_of(present_guide_sets, [device](const auto& guides) {
+          return guides.d3d11 && guides.device_identity == device
+                 && (guides.motion11 != nullptr || guides.depth11 != nullptr);
+        });
+      }
       const auto application_color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
           reinterpret_cast<IUnknown*>(color.handle)));
-      if (application_color != 0) {
+      if (application_color != 0 && (!nr_present || share_with_nr)) {
         early_xefg = {.logical = swapchain, .output = output, .application_color = application_color,
-                      .epoch = stream.temporal_epoch, .sequence = sequence};
+                      .epoch = stream.temporal_epoch, .sequence = sequence, .share_with_nr = share_with_nr};
       }
     }
     if (capture_pre_effects && dx11_pre_effects != nullptr && nr_present) {
       *dx11_pre_effects = {.module = module, .frontend = frontend,
                            .generation = stream.temporal_epoch, .sequence = sequence};
-      capture_pre_effects = false;
+      capture_pre_effects = early_xefg.share_with_nr;
     }
   }
   if (capture_pre_effects) {
