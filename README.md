@@ -18,8 +18,6 @@ NR Nexus brings NVIDIA DLSS Neural Rendering (DLSSNR) image enhancement to compa
 Build a sequential chain of up to four NR passes, with an independent model, look and result editor for each layer.
 The add-on performs no denoising.
 
-In v0.7.0, Nexus can estimate missing motion and depth for Present NR and add frame generation to compatible games with no active game or third-party FG. [Set up either feature](docs/USER_GUIDE.md#en-estimated-guides-and-fg).
-
 <a id="en-index"></a>
 
 **Quick index:** [In-game images](#en-comparisons) · [Features](#en-features) · [Interface](#en-interface) · [Download, install and use](#en-install) · [Compatibility](#en-compatibility) · [Feedback](#en-feedback) · [User Guide](docs/USER_GUIDE.md#en-start) · [Developer build](#en-build) · [Origins and license](#en-sources)
@@ -48,8 +46,8 @@ This page describes the features in v0.7.0. See the guide for compatibility cond
 
 | Feature | What you can use it for |
 | --- | --- |
-| **Estimate missing motion and depth** | In compatible Present NR paths, **Depth and motion → Optional** keeps matching game data and estimates missing inputs from consecutive frames. This can help games that do not supply usable motion or depth. [Setup and checks](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
-| **Independent frame generation** | Use Nexus to insert an intermediate frame through AMD FidelityFX in compatible DX11 Bridge, DX12 or Vulkan windows. It can run with NR off, is off by default and requires a restart after changing it. [Setup and checks](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
+| **Estimate missing motion vectors and depth** | For compatible games without native upscaling, Nexus uses AMD FidelityFX Optical Flow to estimate motion vectors and estimates missing depth separately, providing inputs for Present NR. Matching game data takes priority. [Setup and checks](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
+| **Independent frame generation** | In compatible games without native frame generation, Nexus uses AMD FidelityFX to insert an intermediate frame for smoother motion. It also works with NR off. [Setup and checks](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
 | **Set a target FPS and adjust NR resolution automatically** | Set a target output FPS including generated frames, a minimum scale and Default or 2–15 levels. Choose Prepare all levels or experimental On-demand preparation. NR lowers its resolution one level at a time while FPS stays below target, holds at the exact target and tries a higher level only with sustained FPS headroom. [Adaptive resolution and supported paths](docs/USER_GUIDE.md#en-adaptive-resolution) |
 | **Reuse NR edits every other frame (experimental)** | Enable x2 on the Quality page to refresh the NR edit every two base frames and apply its motion-reprojected edit to the new image between refreshes, aiming to lower NR cost. Off by default, with eligible same-hook multi-pass DX12 Render/Upscaled paths. Present remains single-pass; dynamic quality and frame pacing await acceptance. [Usage and requirements](docs/USER_GUIDE.md#en-edit-reuse) |
 | **Region masks that reduce NR by depth or motion** | Tune NR intensity, tone and structure separately, fade distant areas by depth, or reduce NR in fast-moving regions. Quality and every pass share controls, with inheritance or independent settings. [Region mask controls](docs/USER_GUIDE.md#en-region-mask) |
@@ -278,8 +276,6 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 将最多四层 NR 串成顺序处理链，为每层独立选择模型、调整外观和编辑结果，组合你想要的画面。
 插件不执行降噪。
 
-v0.7.0 新增两项能力：为 Present NR 估算缺失的运动矢量和深度，以及为没有启用自身补帧的兼容游戏提供独立帧生成。[查看开启方法](docs/USER_GUIDE.md#zh-estimated-guides-and-fg)。
-
 <a id="zh-index"></a>
 
 **快速索引：** [实机画面](#zh-comparisons) · [核心特色](#zh-features) · [菜单界面](#zh-interface) · [下载、安装与使用](#zh-install) · [兼容性](#zh-compatibility) · [问题反馈](#zh-feedback) · [玩家指南](docs/USER_GUIDE.md#zh-start) · [开发者构建](#zh-build) · [来源与许可](#zh-sources)
@@ -308,8 +304,8 @@ v0.7.0 新增两项能力：为 Present NR 估算缺失的运动矢量和深度�
 
 | 能力 | 玩家用途 |
 | --- | --- |
-| **估算缺失的运动矢量和深度** | 兼容的 Present NR 路径下，将「深度与运动」设为「可选」。优先使用游戏提供且匹配当前帧的数据，缺哪项就从连续画面尝试估算哪项。[开启与确认](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
-| **独立帧生成** | Nexus 通过 AMD FidelityFX 为兼容的 DX11 Bridge、DX12 或 Vulkan 游戏插入中间帧。关闭 NR 也可用，默认关闭，改动后须重启。[开启与确认](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
+| **估算缺失的运动矢量和深度** | 面向没有原生超分技术的兼容游戏。Nexus 使用 AMD FidelityFX 光流估算运动矢量，并单独估算缺失的深度，为 Present NR 提供输入。游戏已有匹配数据时优先使用。[开启与确认](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
+| **独立帧生成** | 面向没有原生帧生成的兼容游戏。Nexus 通过 AMD FidelityFX 在原始游戏帧之间插入中间帧，让画面更流畅。关闭 NR 也能单独使用。[开启与确认](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
 | **设定目标帧率，自动调整 NR 分辨率** | 设置含生成帧的目标输出 FPS、最低比例和默认或 2–15 档，选择全档预备或按需备档（实验）。持续欠帧时逐档降低 NR 分辨率，恰好达标即保持，持续有帧率余量才试升。[自适应分辨率与支持范围](docs/USER_GUIDE.md#zh-adaptive-resolution) |
 | **隔帧复用 NR 编辑（实验）** | 在画质页开启 x2，每两个基础帧更新一次 NR 编辑，中间帧将编辑随运动应用于新画面，用于降低 NR 开销。默认关闭，支持符合条件的 DX12 Render／Upscaled 同阶段多层；Present 维持单层限制，动态画质与帧节奏仍待验收。[操作与条件](docs/USER_GUIDE.md#zh-edit-reuse) |
 | **区域遮罩，按深度或运动减弱 NR** | 分别调节 NR 应用量、色调和结构，按深度淡出远景，或在快速运动区域减少 NR。画质页与每层叠层共用控件，支持继承或独立设置。[区域遮罩操作](docs/USER_GUIDE.md#zh-region-mask) |

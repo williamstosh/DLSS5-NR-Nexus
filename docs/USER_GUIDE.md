@@ -77,8 +77,8 @@ There are four main tabs: **Quality, Multi-Pass, Diagnostics and Advanced**. **M
 <a id="en-estimated-guides-and-fg"></a>
 #### Estimate missing inputs or turn on independent frame generation
 
-- **Estimate inputs for NR.** In **NR Nexus → Quality → Processing & compatibility**, select **Present** as the NR processing location, and set **Depth and motion → Optional** (the default). Nexus uses matching game motion and depth first and estimates missing inputs from consecutive game frames on compatible paths. If an estimate is unavailable, it uses neutral inputs. In **Diagnostics → Resources & compatibility → Depth and motion**, check the counts for game data, neutral inputs and estimates. The Optional selection alone does not tell you which source was used.
-- **Turn on independent frame generation.** In **NR Nexus → Quality → Processing & compatibility**, set **Independent frame generation → On**, then restart the game. It is off by default and works when Neural Rendering is off. In compatible DX11 Bridge, DX12 and Vulkan windows, Nexus uses AMD FidelityFX to insert an intermediate frame. Verify the **Independent frame generation** status in **Diagnostics → Resources & compatibility** after restarting. If the game or another tool is already generating frames, it retains control.
+- **Estimate inputs for NR.** In **NR Nexus → Quality → Processing & compatibility**, select **Present** as the NR processing location, and set **Depth and motion → Optional** (the default). This helps games without native upscaling use Present NR. On compatible DX11 Bridge, DX12 and Vulkan paths, Nexus uses matching game data first, estimates missing motion vectors from consecutive game frames with AMD FidelityFX Optical Flow, and estimates missing depth separately. If an estimate is unavailable, it uses neutral inputs. In **Diagnostics → Resources & compatibility → Depth and motion**, check the counts for game data, neutral inputs and estimates. The Optional selection alone does not tell you which source was used.
+- **Turn on independent frame generation.** This is for games without native frame generation. In **NR Nexus → Quality → Processing & compatibility**, set **Independent frame generation → On**, then restart the game. It is off by default and works when Neural Rendering is off. In compatible DX11 Bridge, DX12 and Vulkan windows, Nexus uses AMD FidelityFX to insert an intermediate frame. Verify the **Independent frame generation** status in **Diagnostics → Resources & compatibility** after restarting. If the game or another tool is already generating frames, it retains control.
 
 ### Everyday controls
 
@@ -691,8 +691,8 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 <a id="zh-estimated-guides-and-fg"></a>
 #### 使用估算输入或开启独立帧生成
 
-- **为 NR 估算缺失输入。** 在 **NR Nexus → 画质 → 处理与兼容性**将 NR 处理位置选为 **Present**，再将 **深度与运动**设为**可选**（默认）。兼容路径优先使用与当前帧匹配的游戏数据，缺失的运动或深度从连续游戏画面估算；无法估算时使用中性输入。到 **诊断 → 资源与兼容性 → 深度与运动**查看游戏数据、中性输入和估算各用了多少帧。选了「可选」，不代表当前帧一定用了估算。
-- **开启独立帧生成。** 在 **NR Nexus → 画质 → 处理与兼容性**将**独立帧生成**设为**开**，然后重启游戏。它默认关闭，关闭 NR 也能使用。Nexus 通过 AMD FidelityFX 在兼容的 DX11 Bridge、DX12 和 Vulkan 窗口插入一张中间帧。重启后到 **诊断 → 资源与兼容性**查看「独立帧生成」的状态。游戏或其他工具已经在补帧时，仍由原有补帧接管。
+- **为 NR 估算缺失输入。** 在 **NR Nexus → 画质 → 处理与兼容性**将 NR 处理位置选为 **Present**，再将 **深度与运动**设为**可选**（默认）。这让没有原生超分技术的兼容游戏也能用上 Present NR。在兼容的 DX11 Bridge、DX12 和 Vulkan 路径上，Nexus 优先使用与当前帧匹配的游戏数据；缺失运动矢量时用 AMD FidelityFX 光流从连续游戏画面估算，缺失深度时则单独估算。估算暂不可用时使用中性输入。到 **诊断 → 资源与兼容性 → 深度与运动**查看游戏数据、中性输入和估算各用了多少帧。选了「可选」，不代表当前帧一定用了估算。
+- **开启独立帧生成。** 这项功能面向没有原生帧生成的游戏。在 **NR Nexus → 画质 → 处理与兼容性**将**独立帧生成**设为**开**，然后重启游戏。它默认关闭，关闭 NR 也能使用。Nexus 通过 AMD FidelityFX 在兼容的 DX11 Bridge、DX12 和 Vulkan 窗口插入一张中间帧。重启后到 **诊断 → 资源与兼容性**查看「独立帧生成」的状态。游戏或其他工具已经在补帧时，仍由原有补帧接管。
 
 ### 日常操作
 
