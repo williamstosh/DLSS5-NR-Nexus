@@ -1236,8 +1236,11 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
     if (frontend == 0) return;
     const auto facts = temporal_backend::standalone_xefg_present::QueryDiagnostics(context);
     RuntimeLock lock(runtime_mutex);
+    if (standalone_xefg_frontend.load(std::memory_order_acquire) != frontend) return;
+    // Pausing interpolation does not detach this window's Intel presenter.
     const auto current = std::ranges::find_if(present_streams, [frontend](const auto& item) {
-      return item.second.temporal_frontend == frontend && item.second.temporal_fg_owner;
+      return item.second.temporal_registered_frontend == frontend
+             && item.second.temporal_fg_ui.installed_engine == ui::independent_fg_panel::Engine::INTEL_XEFG;
     });
     if (current != present_streams.end()) current->second.temporal_xefg_ui = facts;
   });
