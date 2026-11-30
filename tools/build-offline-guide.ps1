@@ -6,6 +6,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'offline-readme.ps1')
 $taskRoot = [IO.Path]::GetFullPath($SourceRoot)
 $taskUtf8 = [Text.UTF8Encoding]::new($false, $true)
 $taskRepository = 'https://github.com/williamstosh/RenoDX-DLSSNR-Nexus'
@@ -79,7 +80,7 @@ foreach ($document in $taskDocuments.Keys) {
     if ([string]::IsNullOrWhiteSpace($source)) { throw "Empty guide document: $document" }
     # The reviewed GitHub logo stays a text caption in the offline edition.
     if ($document -ceq 'README.md') {
-        $source = $source.Replace('<h1 align="center"><img src="docs/images/logo.svg" alt="NR-Nexus" width="680"></h1>', "# NR Nexus`n`n**DLSS Neural Rendering Add-on for ReShade**")
+        $source = ConvertTo-NexusOfflineReadme $source
     }
     $ast = [Markdig.Markdown]::Parse($source, $taskPipeline)
     $nodes = @([Markdig.Syntax.MarkdownObjectExtensions]::Descendants($ast))

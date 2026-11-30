@@ -59,6 +59,10 @@ foreach ($document in $taskDocuments.Keys) {
     $source = [IO.File]::ReadAllText((Join-Path $taskRoot $document), $taskUtf8)
     if ($document -ceq 'README.md') {
         Assert-Guide ($source.Contains('<h1 align="center"><img src="docs/images/logo.svg" alt="NR-Nexus" width="680"></h1>')) 'GitHub README logo missing.'
+        $onlineBadges = '(?ms)^<!-- github-badges:start -->\r?\n.*?^<!-- github-badges:end -->\r?\n'
+        Assert-Guide ([regex]::Matches($source, $onlineBadges).Count -eq 1 -and $source.Contains('img.shields.io/')) 'GitHub badge section missing.'
+        $source = [regex]::Replace($source, $onlineBadges, '')
+        Assert-Guide (-not $taskHtml.Contains('img.shields.io/') -and -not $taskHtml.Contains('github-badges:')) 'Online badges leaked to the offline guide.'
         $source = $source.Replace('<h1 align="center"><img src="docs/images/logo.svg" alt="NR-Nexus" width="680"></h1>', "# NR Nexus`n`n**DLSS Neural Rendering Add-on for ReShade**")
         Assert-Guide ($taskHtml.Contains('>NR Nexus</h1>') -and $taskHtml.Contains('<strong>DLSS Neural Rendering Add-on for ReShade</strong>') -and -not $taskHtml.Contains('docs/images/logo.svg')) 'Offline logo text fallback missing.'
     }
