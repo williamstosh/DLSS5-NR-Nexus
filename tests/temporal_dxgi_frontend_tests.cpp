@@ -15,6 +15,7 @@ using Microsoft::WRL::ComPtr;
 
 using SdkPresent = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain4*, UINT, UINT);
 inline SdkPresent sdk_present = nullptr;
+inline IDXGISwapChain4* sdk_chain = nullptr;  // Owned by the active test frontend.
 inline renodx::addons::dlss5::detour_guard::Record sdk_present_record;
 inline std::atomic<HRESULT> inject_result{S_OK};
 inline UINT injected_flags = 0;
@@ -29,6 +30,7 @@ HRESULT STDMETHODCALLTYPE OverridePresent(IDXGISwapChain4* chain, UINT sync, UIN
 backend::WindowResult CreateSdkWindow(const backend::CreateWindowDx12* info, void** owner, IDXGISwapChain4** output) noexcept {
   const auto result = NexusTemporalCreateWindowDx12(info, owner, output);
   if (result == backend::WindowResult::READY) {
+    sdk_chain = *output;
     sdk_present = reinterpret_cast<SdkPresent>((*reinterpret_cast<void***>(*output))[8]);
     const std::array hooks{renodx::addons::dlss5::detour_guard::Hook{"test SDK Present retry", reinterpret_cast<void**>(&sdk_present), reinterpret_cast<void*>(&OverridePresent), &sdk_present_record}};
     size_t failed = 0;
@@ -38,6 +40,7 @@ backend::WindowResult CreateSdkWindow(const backend::CreateWindowDx12* info, voi
 }
 void DestroyWindowOwner(void* owner) noexcept {
   renodx::addons::dlss5::detour_guard::Detach({"test SDK Present retry", reinterpret_cast<void**>(&sdk_present), reinterpret_cast<void*>(&OverridePresent), &sdk_present_record});
+  sdk_chain = nullptr;
   NexusTemporalDestroyWindowDx12(owner);
 }
 inline dxgi::FactoryCreateHwnd host_native_create = nullptr;
@@ -78,7 +81,7 @@ struct TestState {
   d3d12_test::Gpu* gpu = nullptr;
   std::wstring library;
   uint32_t factory_calls = 0, preparations = 0, submissions = 0, generated = 0;
-  bool intercept = false, fg = false;
+  bool intercept = false, fg = false, last_present_identity = false;
   void* frontend_owner = nullptr;
   ComPtr<ID3D12Resource> motion, depth;
   std::vector<uint8_t> last_closed, last_presentation;
@@ -92,6 +95,12 @@ bool Prepare(const dxgi::Dx12SourceFrame* source, backend::WindowFrameDx12* fram
     ++state->preparations;
     state->last_attempt = source->application_attempt;
     state->last_color_space = source->color_space;
+    ComPtr<ID3D12Resource> placed;
+    state->last_present_identity = sdk_chain != nullptr
+        && SUCCEEDED(sdk_chain->GetBuffer(sdk_chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&placed)))
+        && placed.Get() == frame->final_color && frame->color_state == D3D12_RESOURCE_STATE_PRESENT
+        && frame->producer_fence == source->producer_fence && frame->producer_value == source->producer_value
+        && source->producer_fence != nullptr && source->producer_value != 0;
     auto transfer = state->gpu->CreateTextureTransfer(source->closed_color);
     state->gpu->Transition(source->closed_color, source->color_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
     state->gpu->RecordTextureReadback(source->closed_color, transfer);
@@ -215,7 +224,9 @@ int wmain(int argc, wchar_t** argv) {
       }
     upload(base);
     d3d12_test::Check(SUCCEEDED(frontend->Present(1, 0)), "full app present");
-    d3d12_test::Check(state.last_closed == base && state.preparations == 1, "complete B copied after effects boundary");
+    d3d12_test::Check(state.last_closed == base && state.last_presentation == base && state.preparations == 1,
+                      "complete B copied after effects boundary");
+    d3d12_test::Check(state.last_present_identity, "complete B already on the actual current SDK buffer and producer fence");
     d3d12_test::Check(SUCCEEDED(frontend->Present(0, DXGI_PRESENT_TEST)) && state.preparations == 1, "TEST leaves source history unchanged");
     upload(std::vector<uint8_t>(base.size(), 0x21));
     inject_result.store(DXGI_STATUS_OCCLUDED);
@@ -323,6 +334,7 @@ int wmain(int argc, wchar_t** argv) {
     d3d12_test::Check(state.last_closed == base && state.last_presentation == base
                           && state.last_color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
                       "PQ packed bytes and color space preserved");
+    d3d12_test::Check(state.last_present_identity, "recreated HDR10 frontend hands off its own physical reader and fence");
     frontend.Reset();
     d3d12_test::Check(NexusTemporalActiveFrontendsDx12() == 0, "all format owners released");
     dxgi::ClearFactoryCallbacks();

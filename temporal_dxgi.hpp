@@ -602,7 +602,11 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       }
       pending_application_color = application;
       pending_source = {.application = this, .application_color = application.Get(), .closed_color = slot.closed_color.Get(), .producer_fence = fence.Get(), .producer_value = slot.value, .buffer_generation = generation.load(std::memory_order_relaxed), .application_attempt = application_attempt, .color_space = color_space, .presentation_parameters = (parameters_supplied ? &pending_parameters : nullptr)};
-      backend::WindowFrameDx12 frame{.final_color = presentation_color, .color_state = D3D12_RESOURCE_STATE_COMMON, .producer_fence = fence.Get(), .producer_value = slot.value, .color_space = color_space, .enabled = false};
+      // The queued copy already put the exact complete base in the current SDK buffer.
+      // Hand out this reader and its fence, while retaining closed_color for DXGI history.
+      backend::WindowFrameDx12 frame{.final_color = physical_buffer.Get(),
+          .color_state = D3D12_RESOURCE_STATE_PRESENT, .producer_fence = fence.Get(),
+          .producer_value = slot.value, .color_space = color_space, .enabled = false};
       bool ready = false;
       {
         auto lease = lease_callbacks();
