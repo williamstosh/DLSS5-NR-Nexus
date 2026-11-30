@@ -11,7 +11,7 @@ Images are reviewed offscreen previews with example states and numbers. See each
 <a id="contents"></a>
 ### Contents
 
-- [Install, upgrade and uninstall](#en-install) · [Quick start and common goals](#en-start)
+- [Install, upgrade and uninstall](#en-install) · [Quick start and common goals](#en-start) · [Estimated guides and independent FG](#en-estimated-guides-and-fg)
 - [Quality](#en-quality) · [Multi-Pass and two-pass example](#en-multipass) · [Profiles](#en-presets) · [Diagnostics and monitor](#en-diagnostics) · [Advanced page](#en-advanced)
 - [Parameter reference](#en-parameters)
 - [Troubleshooting and reset](#en-status)
@@ -68,9 +68,17 @@ There are four main tabs: **Quality, Multi-Pass, Diagnostics and Advanced**. **M
 | Combine independent looks | Follow the [two-pass example](#en-two-pass-example) for models, looks and results. |
 | Reduce NR cost | Reduce passes, then compare [working resolution](#en-resolution); use [GPU A/B](#en-gpu-ab). |
 | Keep and switch favourites | Create a [custom profile](#en-presets), then export files or copy share text. |
-| Use frame generation | Keep game FG settings; read NR route and FG activity in [Diagnostics](#en-diagnostics). |
+| Add FG to a game without active FG | [Turn on independent frame generation](#en-estimated-guides-and-fg). |
+| Use the game's own FG or another FG tool | Keep its settings; check the NR route and FG status in [Diagnostics](#en-diagnostics). |
+| Use NR when the game provides no usable motion or depth | [Set Present depth and motion to Optional](#en-estimated-guides-and-fg). |
 | Fix darkening, colour or halos | Tune Darken, Colour, limits or halo suppression in [result edits](#en-results). |
 | Start again | [Restore defaults](#en-reset), then enable the effects you want individually. |
+
+<a id="en-estimated-guides-and-fg"></a>
+#### Estimate missing inputs or turn on independent frame generation
+
+- **Estimate inputs for NR.** In **NR Nexus → Quality → Processing & compatibility**, select **Present** as the NR processing location, and set **Depth and motion → Optional** (the default). Nexus uses matching game motion and depth first and estimates missing inputs from consecutive game frames on compatible paths. If an estimate is unavailable, it uses neutral inputs. In **Diagnostics → Resources & compatibility → Depth and motion**, check the counts for game data, neutral inputs and estimates. The Optional selection alone does not tell you which source was used.
+- **Turn on independent frame generation.** In **NR Nexus → Quality → Processing & compatibility**, set **Independent frame generation → On**, then restart the game. It is off by default and works when Neural Rendering is off. In compatible DX11 Bridge, DX12 and Vulkan windows, Nexus uses AMD FidelityFX to insert an intermediate frame. Verify the **Independent frame generation** status in **Diagnostics → Resources & compatibility** after restarting. If the game or another tool is already generating frames, it retains control.
 
 ### Everyday controls
 
@@ -299,7 +307,7 @@ The add-on reports locations available through the actual input path. Standalone
 | Keep the HUD | **On** | Uses model UI correction for the presented frame. If HUD elements still change, compare Upscaled instead. |
 | Frame encoding | **Auto** / SDR / HDR10 / scRGB | Auto uses swapchain colour-space evidence. Override only for incorrect declarations. |
 | HDR paper white | **0**, **0–1000 nits** | Zero follows a loaded, tone-mapping RenoDX HDR mod's game brightness, otherwise Windows SDR content brightness. A positive value overrides it. |
-| FG frame processing policy (Generated frames / Present Frames) | **Every frame (Every present, `NRPresentFrames=0`)** / Game frames (Game frames only, `NRPresentFrames=1`) | Every frame retains compatibility by enhancing each output that reaches ordinary Present. Game frames skips repeats when the captured input has not changed. Without identification evidence, permitted neutral depth/motion can still lead to per-present processing. Enable or disable FG in the game or FG tool. |
+| FG frame processing policy (Generated frames / Present Frames) | **Every frame (Every present, `NRPresentFrames=0`)** / Game frames (Game frames only, `NRPresentFrames=1`) | Every frame retains compatibility by enhancing each output that reaches ordinary Present. Game frames skips repeats when the captured input has not changed. Without identification evidence, permitted neutral depth/motion can still lead to per-present processing. Change game or third-party FG in its own settings, or see [Nexus independent FG](#en-estimated-guides-and-fg). |
 | Frame generation detection | **Auto** / Stable timing / Legacy timing | Auto uses the declared multiplier when available, otherwise stable cadence. Stable timing ignores declarations. Legacy timing is a compatibility fallback. |
 
 Every frame remains the default. When a usable Render/Upscaled or Pre-FG entry exists, NR can enhance the game frame before the normal downstream handoff. Scenes served only at final presentation retain every-present compatibility. Game frames and x2 are separate choices; selecting Game frames does not enable edit reuse. Old INIs without `NRPresentFrames` still load `0`, and explicit `0/1` keep their meanings. Partial shared presets without this key keep the current choice; an explicit `0` in a Full preset restores Every frame. Older versions use the same key and values on rollback.
@@ -617,7 +625,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 <a id="zh-contents"></a>
 ### 目录
 
-- [安装、升级与卸载](#zh-install) · [快速上手与常用场景](#zh-start)
+- [安装、升级与卸载](#zh-install) · [快速上手与常用场景](#zh-start) · [输入估算与独立补帧](#zh-estimated-guides-and-fg)
 - [画质](#zh-quality) · [叠层与两层实例](#zh-multipass) · [方案管理](#zh-presets) · [诊断与监视器](#zh-diagnostics) · [高级页](#zh-advanced)
 - [参数参考](#zh-parameters)
 - [常见问题与恢复默认](#zh-status)
@@ -674,9 +682,17 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 | 混搭两种独立外观 | 按[两层实例](#zh-two-pass-example)分别设置模型、外观和结果。 |
 | 降低 NR 开销 | 先减少层数，再比较[工作分辨率](#zh-resolution)；使用 [GPU A/B](#zh-gpu-ab)。 |
 | 保留并切换喜欢的设置 | 创建[自定义方案](#zh-presets)，需要分享时导出文件或复制分享文本。 |
-| 配合帧生成使用 | 保留游戏原有 FG 设置，在[诊断](#zh-diagnostics)看 NR 路径和 FG 状态。 |
+| 给没有启用补帧的游戏加补帧 | [开启独立帧生成](#zh-estimated-guides-and-fg)。 |
+| 沿用游戏或其他工具的补帧 | 保留原有设置，在[诊断](#zh-diagnostics)查看 NR 路径和补帧状态。 |
+| 游戏没有可用的运动矢量或深度，仍想使用 NR | [将 Present 的「深度与运动」设为「可选」](#zh-estimated-guides-and-fg)。 |
 | 画面过暗、过艳或有光晕 | 调[结果编辑](#zh-results)的压暗、颜色、限制或光晕抑制。 |
 | 调乱后重新开始 | 使用[恢复默认](#zh-reset)，再逐项启用需要的效果。 |
+
+<a id="zh-estimated-guides-and-fg"></a>
+#### 使用估算输入或开启独立帧生成
+
+- **为 NR 估算缺失输入。** 在 **NR Nexus → 画质 → 处理与兼容性**将 NR 处理位置选为 **Present**，再将 **深度与运动**设为**可选**（默认）。兼容路径优先使用与当前帧匹配的游戏数据，缺失的运动或深度从连续游戏画面估算；无法估算时使用中性输入。到 **诊断 → 资源与兼容性 → 深度与运动**查看游戏数据、中性输入和估算各用了多少帧。选了「可选」，不代表当前帧一定用了估算。
+- **开启独立帧生成。** 在 **NR Nexus → 画质 → 处理与兼容性**将**独立帧生成**设为**开**，然后重启游戏。它默认关闭，关闭 NR 也能使用。Nexus 通过 AMD FidelityFX 在兼容的 DX11 Bridge、DX12 和 Vulkan 窗口插入一张中间帧。重启后到 **诊断 → 资源与兼容性**查看「独立帧生成」的状态。游戏或其他工具已经在补帧时，仍由原有补帧接管。
 
 ### 日常操作
 
@@ -905,7 +921,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | 保留 HUD | **开** | 请求模型修正已经包含 HUD 的呈现帧，HUD 仍有变化时可改用 Upscaled。 |
 | 帧编码 | **Auto**／SDR／HDR10／scRGB | Auto 根据交换链色彩空间证据判断，只有错误声明时才覆盖。 |
 | HDR 纸白 | **0**，**0–1000 nits** | 0 跟随已加载且进行色调映射的 RenoDX HDR Mod 的游戏亮度，否则用 Windows SDR 内容亮度；正数覆盖。 |
-| FG 帧处理策略（Generated frames／Present Frames） | **每帧（Every present，`NRPresentFrames=0`）**／游戏帧（Game frames only，`NRPresentFrames=1`） | 每帧保留逐呈现兼容，增强入口实际收到的每次输出。游戏帧在捕获输入未更新时跳过重复处理；缺少识别线索且允许中性深度／运动时，仍可能逐呈现。FG 开关在游戏或 FG 工具中设置。 |
+| FG 帧处理策略（Generated frames／Present Frames） | **每帧（Every present，`NRPresentFrames=0`）**／游戏帧（Game frames only，`NRPresentFrames=1`） | 每帧保留逐呈现兼容，增强入口实际收到的每次输出。游戏帧在捕获输入未更新时跳过重复处理；缺少识别线索且允许中性深度／运动时，仍可能逐呈现。游戏或第三方补帧仍在原处设置；Nexus 独立补帧见[开启方法](#zh-estimated-guides-and-fg)。 |
 | 帧生成检测 | **Auto**；Stable timing／稳定时序；Legacy timing／旧版时序 | Auto 优先读取声明倍率，缺失则稳定时序估计；稳定时序忽略声明；旧版时序用于兼容。 |
 
 每帧仍是默认值。已有可用的 Render／Upscaled 或 Pre-FG 入口时，可先增强游戏帧，再由原有后续流程交付；只有最终呈现可用的场景继续保留每帧兼容。游戏帧选项与 x2 分别设置，不会自动开启隔帧复用。旧 INI 缺少 `NRPresentFrames` 时仍取 `0`，显式 `0/1` 按原义读取。部分共享预设不含此键时保留当前选择，Full 预设中的显式 `0` 可恢复每帧；退回旧版也沿用相同键和值。
