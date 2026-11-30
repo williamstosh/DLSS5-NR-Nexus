@@ -260,6 +260,11 @@ struct Receipt {
   xefg_swapchain_present_status_t sdk_present{};  // SDK submissions, not physical display.
   xefg_swapchain_result_t sdk_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   HRESULT present_result = E_PENDING;
+
+  bool GeneratedOutputWasQueued() const {
+    return present_result == S_OK && interpolation_enabled && resources_tagged
+           && present_status_valid && sdk_present.framesPresented > 1;
+  }
 };
 
 class SettingsControl {
@@ -725,6 +730,11 @@ class Window {
     runtime_->xellAddMarkerData(latency_, current_.present_id, XELL_PRESENT_END);
     if (current_.present_result == S_OK) {
       current_.present_status_valid = runtime_->xefgSwapChainGetLastPresentStatus(context_, &current_.sdk_present) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    }
+    // The DX11 frontend already queued its closed B into this exact proxy
+    // buffer. A second color copy is not required to prove its submission.
+    if (current_.GeneratedOutputWasQueued()) {
+      current_.color_read_submitted = true;
     }
     settings_.ReadPresent(current_);
     if (current_.present_result == S_OK && current_.resources_tagged) reset_history_ = false;

@@ -98,7 +98,7 @@ inline void TranslateReceipt(Owner& owner, const sdk::Receipt& native) {
   owner.receipt.first_read_fence = native.first_read_fence;
   owner.receipt.first_read_value = native.first_read_value;
   owner.receipt.first_color_read_submitted = native.color_read_submitted;
-  owner.receipt.generation_scheduled = native.present_status_valid && native.sdk_present.framesPresented > 1;
+  owner.receipt.generation_scheduled = native.GeneratedOutputWasQueued();
   owner.diagnostics.submission = native;
   owner.status.sdk_return_code = static_cast<uint32_t>(native.sdk_result);
   owner.status.enabled = native.interpolation_enabled;
