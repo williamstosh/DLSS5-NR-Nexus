@@ -144,14 +144,9 @@ if ($usesNativeNgx) {
 if ($BridgeCase -and $Suite -notcontains 'bridge-motion') { throw '-BridgeCase requires -Suite bridge-motion (or all).' }
 $productionHeaderSuites = @('vulkan-control-mask','fg-native','bridge-motion','look-motion-ring')
 if (@($Suite | Where-Object { $_ -in $productionHeaderSuites }).Count -gt 0) {
-    # The add-on headers include Intel's public types even when the fixture
-    # mocks SDK calls. Use the actual Publishing/Release compiler input.
-    $productionInputs = Get-TestProjectInputs $BuildProject $SourceRoot $HostRoot $ShaderIncludeDirectory
-    $standaloneXeFgInclude = $productionInputs.Includes | Where-Object {
-        (Test-Path -LiteralPath (Join-Path $_ 'xell/xell_d3d12.h') -PathType Leaf) -and
-        (Test-Path -LiteralPath (Join-Path $_ 'xess_fg/xefg_swapchain_d3d12.h') -PathType Leaf)
-    } | Select-Object -First 1
-    if (-not $standaloneXeFgInclude) { throw 'The Release build project does not expose the XeFG and XeLL headers. Configure the current project first.' }
+    # These fixtures compile the actual add-on header, including Intel SDK
+    # types and generated Vulkan bytecode even when SDK operations are mocked.
+    $productionIncludes = (Get-TestProjectInputs $BuildProject $SourceRoot $HostRoot $ShaderIncludeDirectory).Includes
     if (-not $PSBoundParameters.ContainsKey('VulkanIncludeDirectory') -and -not $env:VULKAN_SDK) {
         $VulkanIncludeDirectory = & (Join-Path $PSScriptRoot 'setup-vulkan-headers.ps1')
     }
@@ -247,10 +242,8 @@ foreach ($item in $Suite) {
     }
     if ($item -in $dependencyCheckedSuites -or $item -in @('branding','sdr-policy','hdr-policy','scope','stage-plan','control-mask','temporal-guides')) { $link = @() }
     if ($item -in $productionHeaderSuites) {
-        if (-not (Test-Path -LiteralPath "$ShaderIncludeDirectory/embed/shaders.h")) { throw 'Build new shaders first.' }
-        $arguments += @('/bigobj','/Gy','/Gw','/DNDEBUG','/DRESHADE_ADDON=1',
-            "/I$standaloneXeFgInclude", "/I$ShaderIncludeDirectory", "/I$HostRoot/external/DLSS/include",
-            "/I$HostRoot/external/json/include", "/I$HostRoot/external/frozen/include", "/I$HostRoot/external/gtl/include")
+        $arguments += @('/bigobj','/Gy','/Gw','/DNDEBUG','/DRESHADE_ADDON=1')
+        $arguments += @($productionIncludes | ForEach-Object { "/I$_" } | Where-Object { $_ -notin $arguments })
         $automaticNativeDev = $item -eq 'fg-native' -and @($NativeCase | Where-Object {
             $_ -in @('inline-restore-roi','nr-edit-reuse-contracts','nr-edit-reuse-native-contracts','native-frame-source',
                 'nr-fg-output-marker','fg-consumer-capture','xefg-present-probe')
@@ -292,6 +285,7 @@ foreach ($item in $Suite) {
     if ($explicitMode) { $executableHash = (Get-FileHash -LiteralPath $exe).Hash }
     $dependencyFile = Join-Path $directory 'dependencies.json'
     $inputPaths = @((Join-Path $testRoot "$name.cpp"), $PSCommandPath)
+    if ($item -in $productionHeaderSuites) { $inputPaths += (Resolve-Path -LiteralPath $BuildProject).Path }
     $providerFixture = $null
     if ($item -eq 'temporal-opti-ffx') {
         $fixtureSource = Join-Path $testRoot 'temporal_opti_caller_fixture.cpp'
