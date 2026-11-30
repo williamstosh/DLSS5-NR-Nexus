@@ -37,6 +37,7 @@ constexpr uint32_t kFlagRefLinear = 1u << 5;
 constexpr uint32_t kFlagHistoryValid = 1u << 6;
 constexpr uint32_t kFlagRangeConfidence = 1u << 7;
 constexpr uint32_t kFlagEstimatedConfidence = 1u << 8;
+constexpr uint32_t kFlagSourceDetailHistory = 1u << 9;
 
 // Root parameters.
 enum : uint32_t {
@@ -179,6 +180,11 @@ inline bool BandsWanted(const Settings& s) {
       || (s.stabilize != 0 && s.stabilize_alpha <= 0.f);
 }
 
+// The whole-edit filter does not need the mid-band half of history.
+inline bool SourceDetailHistory(const Settings& s) {
+  return s.stabilize != 0 && s.stabilize_alpha > 0.f && !BandsWanted(s);
+}
+
 // Edge-aware transport only exists where NR runs below the output: at 1:1
 // nothing is dispatched and the resolve reads N bit for bit.  Every mode but
 // Classic takes it, on every hook point and codec.  The fallback when its
@@ -239,7 +245,8 @@ inline Constants MakeConstants(const Settings& s, const Frame& f) {
       | (f.reference_linear ? kFlagRefLinear : 0u)
       | (temporal && f.history_valid ? kFlagHistoryValid : 0u)
       | (temporal && s.stabilize_alpha > 0.f ? kFlagRangeConfidence : 0u)
-      | (f.estimated_confidence ? kFlagEstimatedConfidence : 0u);
+      | (f.estimated_confidence ? kFlagEstimatedConfidence : 0u)
+      | (SourceDetailHistory(s) ? kFlagSourceDetailHistory : 0u);
   c.strength = s.strength;
   c.brighten = s.brighten;
   c.darken = s.darken;

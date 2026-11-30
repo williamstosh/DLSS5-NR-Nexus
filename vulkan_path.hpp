@@ -1990,10 +1990,11 @@ inline bool EnsureCodec(reshade::api::device* device) {
       {12, 0, 0, 1, shader_stage::all_compute, 1, descriptor_type::shader_storage_buffer},
       {13, 0, 0, 1, shader_stage::all_compute, 1, descriptor_type::texture_unordered_access_view},
       {14, 0, 0, 2, shader_stage::all_compute, 1, descriptor_type::texture_unordered_access_view},
+      {16, 0, 0, 1, shader_stage::all_compute, 1, descriptor_type::texture_shader_resource_view},
   };
   pipeline_layout_param look_params[2];
   look_params[0].type = pipeline_layout_param_type::push_descriptors_with_ranges;
-  look_params[0].descriptor_table = {5, look_ranges};
+  look_params[0].descriptor_table = {6, look_ranges};
   look_params[1] = constant_range{0, 0, 0, sizeof(look::Constants) / 4, shader_stage::all_compute};
   shader_desc band_shader = {__vk_look_band.data(), __vk_look_band.size(), "main"};
   shader_desc compose_shader = {__vk_look_compose.data(), __vk_look_compose.size(), "main"};
@@ -3200,6 +3201,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
           .full_width = width,
           .full_height = height,
           .reference_linear = hdr_mode != 0,
+          .estimated_confidence = visibility.handle != 0,
       };
       if (temporal && history.buffers[0].image.handle == 0) {
         bool allocated = true;
@@ -3239,7 +3241,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       transition(kLookScratch, resource_usage::unordered_access);
       if (temporal) {
         TrackRecordedUse(cmd, feature.look_history_use[pass]);
-        PlanLookHistory(history, slot.model_reset, whole_edit, now_ns, &look_frame);
+        PlanLookHistory(history, slot.model_reset, whole_edit,
+                        look::SourceDetailHistory(look_settings), now_ns, &look_frame);
         history_views[0] = history.buffers[history.written ^ 1u].view;  // u9 HistoryOut
         history_views[1] = history.buffers[history.written].view;       // u10 HistoryIn
         if (look_settings.stabilize == 2u) {
@@ -3276,6 +3279,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       // Without the bands the compose's never-read band bindings name N'.
       const resource_view look_sampled[5] = {views[ref], views[kProxy], views[kNeural],
                                              views[ref], motion_view};
+      const resource_view look_visibility = (visibility.handle != 0 ? visibility : views[kOriginal]);
       const resource_view look_storage[5] = {
           views[kLookOutput], views[look_bands ? kBandA : kLookOutput],
           views[look_bands ? kBandB : kLookOutput], views[look_bands ? kBandMaxA : kLookOutput],
@@ -3285,6 +3289,9 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         cmd->push_descriptors(
             shader_stage::all_compute, look_layout, 0,
             {{}, 0, 0, 5, descriptor_type::texture_shader_resource_view, look_sampled});
+        cmd->push_descriptors(
+            shader_stage::all_compute, look_layout, 0,
+            {{}, 16, 0, 1, descriptor_type::texture_shader_resource_view, &look_visibility});
         cmd->push_descriptors(
             shader_stage::all_compute, look_layout, 0,
             {{}, 5, 0, 5, descriptor_type::texture_unordered_access_view, look_storage});

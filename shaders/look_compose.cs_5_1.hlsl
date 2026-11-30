@@ -1,8 +1,6 @@
 #include "look_common.hlsli"
 
-#if !defined(RENODX_VULKAN)
-Texture2D<float> EstimatedConfidence : register(t6);
-#endif
+VK_BINDING(16) Texture2D<float> EstimatedConfidence : register(t6);
 
 #if defined(NR_EDIT_REUSE_CAPTURE)
 Texture2D<float> AnchorDepth : register(t5);
@@ -80,18 +78,18 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
 #endif
   float3 c = x.c;
   float guide_confidence = 1.0;
-#if !defined(RENODX_VULKAN)
-  if ((Flags & (1u << 8)) != 0u) {
+  if ((Flags & kFlagEstimatedConfidence) != 0u) {
     uint2 guide_size;
     EstimatedConfidence.GetDimensions(guide_size.x, guide_size.y);
     const uint2 guide_texel = min(uint2((float2(pixel) + 0.5) * float2(guide_size) / float2(NrSize)), guide_size - 1u);
     guide_confidence = smoothstep(0.20, 0.65, EstimatedConfidence.Load(int3(guide_texel, 0)));
   }
-#endif
 
   if ((Flags & kFlagTemporal) != 0u) {
     float4 filtered = current;
     float filtered_m = aM;
+    const bool source_detail_history = (Flags & kFlagSourceDetailHistory) != 0u;
+    float source_detail = 0.0;
     if ((Flags & kFlagHistoryValid) != 0u) {
       // DLSS motion vectors point to the PREVIOUS position: previous =
       // current + MV (DLSS Programming Guide, section 3.6).
@@ -128,6 +126,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
       float hi_m = aM;
       float i_lo = x.I;
       float i_hi = x.I;
+      float sum_i = x.I;
       for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
           if (dx == 0 && dy == 0) continue;
@@ -144,6 +143,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
           hi_m = max(hi_m, around_m);
           i_lo = min(i_lo, around.I);
           i_hi = max(i_hi, around.I);
+          if (source_detail_history) {
+            sum_i += around.I;
+          }
         }
       }
       // The history is rejected where the input changed under it.  The
@@ -159,23 +161,47 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
           : abs(x.I - history_i);
       const float confidence = onscreen ? 1.0 - smoothstep(0.1, 0.3, input_change) : 0.0;
       const float beta = max(Alpha, 1.0 - confidence * guide_confidence);
+      if (source_detail_history) {
+        source_detail = x.I - sum_i * (1.0 / 9.0);
+      }
       const float4 clipped = clamp(history, lo, hi);
       filtered = clipped + beta * (current - clipped);
-      const float clipped_m = clamp(history_m, lo_m, hi_m);
-      filtered_m = clipped_m + beta * (aM - clipped_m);
+      if (source_detail_history
+          && (Flags & (kFlagEstimatedConfidence | kFlagMotion)) == (kFlagEstimatedConfidence | kFlagMotion)) {
+        // Keep the current neural response to source detail when history would
+        // undo it. Never move farther from the current edit than the original
+        // filter, even at a source or illumination boundary.
+        const float rebased_a = clamp(history.x + history_m - source_detail, lo.x, hi.x);
+        const float repaired = rebased_a + beta * (current.x - rebased_a);
+        filtered.x = clamp(repaired, min(filtered.x, current.x), max(filtered.x, current.x));
+      }
+      if (!source_detail_history) {
+        const float clipped_m = clamp(history_m, lo_m, hi_m);
+        filtered_m = clipped_m + beta * (aM - clipped_m);
+      }
       if ((Flags & kFlagTemporalDetail) == 0u) {
         filtered.y = current.y;
         filtered_m = aM;
       }
+    } else if (source_detail_history) {
+      // Seed source detail on reset without evaluating unused neural neighbours.
+      float sum_i = x.I;
+      for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+          if (dx == 0 && dy == 0) continue;
+          const int2 neighbour = clamp(pixel + int2(dx, dy), 0, int2(NrSize) - 1);
+          const float3 p = SrgbDecode(Proxy.Load(int3(neighbour, 0)).rgb);
+          sum_i += log2(max(dot(kW, p), kRatioFloor));
+        }
+      }
+      source_detail = x.I - sum_i * (1.0 / 9.0);
     }
-    // The mid band rides the SPARE HIGH HALF of the input word, so the
-    // history stays 12 bytes per pixel (v8; the halves before it carried
-    // nothing).  Not modeled by look_reference.py - no fixture combines the
-    // temporal filter with HaloBright, and at 0 the half is never read.
+    // The high half holds a band value or the source detail, never both.
+    // The host restarts history when that layout changes.
     const uint3 words = uint3(
         f32tof16(filtered.x) | (f32tof16(filtered.y) << 16),
         f32tof16(filtered.z) | (f32tof16(filtered.w) << 16),
-        f32tof16(x.I) | (f32tof16(filtered_m) << 16));
+        f32tof16(x.I) | (f32tof16(source_detail_history ? source_detail : filtered_m) << 16));
 #ifdef RENODX_VULKAN
     HistoryOut[uint2(pixel)] = uint4(words, 0u);
 #else

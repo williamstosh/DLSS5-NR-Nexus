@@ -87,6 +87,8 @@ static const uint kFlagTransport = 1u << 4;
 static const uint kFlagRefLinear = 1u << 5;
 static const uint kFlagHistoryValid = 1u << 6;
 static const uint kFlagRangeConfidence = 1u << 7;
+static const uint kFlagEstimatedConfidence = 1u << 8;
+static const uint kFlagSourceDetailHistory = 1u << 9;
 
 static const float kRatioFloor = 1.0 / 1024.0;  // v6_resolve's N/P floor
 static const float3 kW = float3(0.212639, 0.715169, 0.072192);

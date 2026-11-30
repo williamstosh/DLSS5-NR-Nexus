@@ -352,6 +352,7 @@ struct BasicLookHistory {
   bool valid = false;
   // Holds Detail stability's whole edit rather than the player's bands.
   bool whole_edit = false;
+  bool source_detail_layout = false;
   uint64_t epoch = 0;
   int64_t last_ns = 0;
 };
@@ -11412,10 +11413,11 @@ struct LookRoute {
 // record clock would restart it every frame (TIME-15).
 template <typename History>
 inline void PlanLookHistory(
-    const History& history, bool model_reset, bool whole_edit, int64_t now_ns,
+    const History& history, bool model_reset, bool whole_edit, bool source_detail_layout, int64_t now_ns,
     look::Frame* look_frame) {
   const float gap = history.last_ns != 0 ? (now_ns - history.last_ns) / 1e9f : 0.f;
   const bool restart = !history.valid || model_reset || history.whole_edit != whole_edit
+      || history.source_detail_layout != source_detail_layout
       || (!whole_edit && gap > look::kHistoryMaxGapSeconds);
   if (restart && history.valid) {
     look_history_restarts.fetch_add(1, std::memory_order_relaxed);
@@ -11448,6 +11450,7 @@ inline void FinishLookPass(
     history->written ^= 1u;
     history->valid = true;
     history->whole_edit = whole_edit;
+    history->source_detail_layout = (constants.flags & look::kFlagSourceDetailHistory) != 0u;
     history->last_ns = now_ns;
     if (whole_edit && look_stability_passes.fetch_add(1, std::memory_order_relaxed) == 0) {
       Log(reshade::log::level::info,
@@ -11635,7 +11638,8 @@ inline LookRoute RunLookStage(
     const bool model_only_reset = slot.model_reset_reasons == kResetEditReuseGap && slot.look_reuse_sequence != 0
         && slot.look_reuse_sequence + 1 == source_sequence
         && (settings.stabilize != 2u || look_frame.motion);
-    PlanLookHistory(history, !reused_edit && slot.model_reset && !model_only_reset, whole_edit, now_ns, &look_frame);
+    PlanLookHistory(history, !reused_edit && slot.model_reset && !model_only_reset, whole_edit,
+                    look::SourceDetailHistory(settings), now_ns, &look_frame);
     // Orders this frame's history read after the previous frame's write.
     look::UavBarrierAll(command_list);
   }
