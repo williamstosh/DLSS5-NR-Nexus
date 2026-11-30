@@ -31,6 +31,7 @@ struct BridgeInputDx11 {
   BridgeEndpointDx11 bridge;
   ID3D11Texture2D* application_color = nullptr;
   uint32_t subresource = 0;
+  bool (*same_device)(ID3D11Device*, ID3D11Device*) noexcept = nullptr;
   // Only scene metadata is taken from this frame. The same typed shared
   // twin is the producer color and the live SDK color target.
   // Optional already-verified native depth stays owned and ordered by the
@@ -102,7 +103,11 @@ class BridgeDx11 {
     Microsoft::WRL::ComPtr<ID3D11Device> device11, color_device11;
     endpoint.context->GetDevice(&device11);
     input.application_color->GetDevice(&color_device11);
-    if (device11 == nullptr || device11 != color_device11) {
+    // ReShade can return a proxy for a resource's device and the native
+    // device for the immediate context. Compare the actual copy owners.
+    if (device11 == nullptr || color_device11 == nullptr
+        || (input.same_device != nullptr ? !input.same_device(device11.Get(), color_device11.Get())
+                                         : device11 != color_device11)) {
       return {.status = {.result = Result::INVALID_INPUT, .reason = "d3d11_source_device_mismatch"}};
     }
     const auto mip = input.subresource % desc.MipLevels;

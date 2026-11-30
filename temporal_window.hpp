@@ -743,7 +743,11 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       {.bridge = {.context = bridge.context11, .queue = bridge.queue, .input11 = bridge.fence_in11,
                   .input12 = bridge.fence_in12, .done11 = bridge.fence_done11, .done12 = bridge.fence_done12,
                   .value = bridge_submitted_value.load(std::memory_order_relaxed) + 1},
-       .application_color = color11, .frame = frame,
+       .application_color = color11,
+       .same_device = +[](ID3D11Device* context_device, ID3D11Device* color_device) noexcept {
+         return renodx::utils::directx::SameNativeObject(context_device, color_device);
+       },
+       .frame = frame,
        .guides_shader = {.data = __temporal_guides.data(), .size = __temporal_guides.size()},
        .nvof = RequestedTemporalNvof(), .amd_settings = RequestedAmdAnalysisSettings(),
        .submission = &stream.standalone_submission, .delivery = &stream.standalone_guides,
