@@ -2218,6 +2218,13 @@ inline bool RunBridge(ID3D11DeviceContext* context,
             if (source_frame.native_depth != nullptr) Transition(guide_list, source_frame.native_depth, before, after);
           };
           if (guide_list != nullptr) {
+            // Let the existing D3D11 input copy run while recording the
+            // guides. The private queue still waits for that exact copy.
+            if (!submit_input()) {
+              guide_list->Close();
+              return;
+            }
+            stage_owned = true;
             source_frame.commands = guide_list;
             source_frame.color_state = D3D12_RESOURCE_STATE_COMMON;
             transition_guides(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -2234,11 +2241,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
               return;
             }
             if (estimated_guides) {
-              // Submit the one existing input copy and guide prefix before CPU
-              // NR recording. The same queue orders NR behind the guides; this
-              // fence never authorizes a color copy or resource retirement.
-              if (!submit_input()) return;
-              stage_owned = true;
+              // The same queue orders NR behind these guides. This fence
+              // never authorizes a color copy or resource retirement.
               if (FAILED(bridge.queue->Wait(bridge.fence_in12, value))) {
                 set->temporal.reset();
                 decline(NrDeclineReason::kBridgeDown, "the XeFG guide input wait could not be queued");
