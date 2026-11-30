@@ -1,4 +1,5 @@
 #define VK_NO_PROTOTYPES
+#define VK_USE_PLATFORM_WIN32_KHR
 #define DEBUG_LEVEL_0
 #include <windows.h>
 #include <vulkan/vulkan.h>
