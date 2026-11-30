@@ -103,6 +103,7 @@ struct PresentWindow {
   uint64_t native_motion_read = 0, native_depth_read = 0, pre_effects_sources = 0;
   std::atomic_int64_t nr_last_submitted_ns{0};
   uint32_t nr_guide_mask = 0;
+  ControlMaskDepthFrame control_mask_depth_frame;
   bool color_initialized = false;
   std::atomic_bool estimator_unavailable{false};
   bool generator_unavailable = false;
@@ -373,9 +374,22 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
   }
   const bool estimated_visibility = (guide_mask & 1u) != 0 && guides.confidence != VK_NULL_HANDLE
                                     && guides.confidence_view != VK_NULL_HANDLE;
-  const auto result = ProcessNr(buffer, window->nr_key, &parameters, capability, command,
-      estimated_visibility ? EstimatedVisibility{.view = {reinterpret_cast<uint64_t>(guides.confidence_view)},
-          .width = guides.extent.width, .height = guides.extent.height} : EstimatedVisibility{});
+  const auto mask_depth = ((guide_mask & 2u) != 0 ? PresentGuideEvidence::Depth::ESTIMATED
+      : (guide_mask & 8u) != 0 ? PresentGuideEvidence::Depth::NATIVE : PresentGuideEvidence::Depth::UNAVAILABLE);
+  ControlMaskDepthFrame mask_depth_frame;
+  if (mask_depth == PresentGuideEvidence::Depth::ESTIMATED
+      && source.visible.offset.x >= 0 && source.visible.offset.y >= 0) {
+    mask_depth_frame = {
+        .generation = source.source_epoch, .sequence = source.source_sequence,
+        .view = ControlMaskDepthView({static_cast<uint32_t>(source.visible.offset.x),
+            static_cast<uint32_t>(source.visible.offset.y), source.visible.extent.width, source.visible.extent.height},
+            source.extent.width, source.extent.height, guides.extent.width, guides.extent.height),
+        .reset = source.reset || window->nr_guide_mask != guide_mask};
+  }
+  const auto result = ProcessNr(buffer, window->nr_key, &parameters, capability, command, {
+      .visibility = (estimated_visibility ? resource_view{reinterpret_cast<uint64_t>(guides.confidence_view)} : resource_view{}),
+      .width = guides.extent.width, .height = guides.extent.height, .depth = mask_depth,
+      .depth_frame = mask_depth_frame, .accepted_depth_frame = window->control_mask_depth_frame});
   if (result == NrDeclineReason::kCount) {
     const resource_usage write_back[]{resource_usage::copy_dest, resource_usage::copy_source};
     command->barrier(2, images, input, write_back);
@@ -422,6 +436,7 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
     }
     submitted_injections.fetch_add(1, std::memory_order_relaxed);
     window->nr_guide_mask = guide_mask;
+    window->control_mask_depth_frame = mask_depth_frame;
     if (!window->nr_ready) {
       window->nr_ready = true;
       Log(reshade::log::level::info, "Vulkan Present NR first write accepted by the actual graphics queue");

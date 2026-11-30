@@ -1154,6 +1154,74 @@ void RunInline(Gpu& gpu, bool hardware, bool safety) {
     Check(present_mask != nullptr && !feature.slots[0].control_mask_bound
               && addon::GetD3D12Resource(feature.slots[0].parameters, "DLSSNR.ControlMask") == nullptr,
           "final Present fallback clears its transient ControlMask binding");
+    const bool saved_motion_enabled = addon::control_mask_motion_enabled.exchange(false);
+    auto estimated_depth = texture(DXGI_FORMAT_R16_FLOAT, false);
+    std::array<uint16_t, 8 * 8> inverse_depth{};
+    for (size_t i = 0; i < inverse_depth.size(); ++i) {
+      // The source has a 4x8 active left view inside the 8x8 backing texture.
+      // A bright nonzero, closer padding value must not influence calibration.
+      const size_t x = i % 8;
+      inverse_depth[i] = (x < 2 ? 0x34CDu : (x < 4 ? 0x3266u : 0x3B00u));
+    }
+    auto depth_transfer = gpu.CreateTextureTransfer(estimated_depth.Get());
+    gpu.Transition(estimated_depth.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    gpu.UploadTexture(estimated_depth.Get(), depth_transfer,
+        reinterpret_cast<const uint8_t*>(inverse_depth.data()), sizeof(inverse_depth), 8 * sizeof(uint16_t));
+    gpu.Transition(estimated_depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, NATIVE_INPUT_STATE);
+    gpu.Submit();
+    parameters.Set(NVSDK_NGX_Parameter_Depth, estimated_depth.Get());
+    const renodx::addons::dlss5::temporal_backend::OutputDx12 estimated{
+        .result = renodx::addons::dlss5::temporal_backend::Result::READY,
+        .depth = estimated_depth.Get(), .source_color = source.Get(),
+        .source_generation = 3, .source_sequence = 7, .width = 8, .height = 8, .depth_ready = true};
+    target.temporal_visible = {0, 0, 4, 8};
+    addon::SetControlMaskEstimatedDepth(&target, estimated, 4, 7);
+    Check(target.control_mask_present_estimated_depth.has_value()
+              && *target.control_mask_present_estimated_depth == nullptr,
+          "estimated depth from another source generation is ineligible");
+    const auto verify_estimated = [&](bool expected_fade) {
+      target.guide_serial = (expected_fade ? 0 : 1);  // A native motion serial cannot prove the missing depth.
+      const auto model_before = model_calls;
+      present_mask = nullptr;
+      for (uint32_t attempt = 0; attempt < addon::kContractDebounceFrames + 32; ++attempt) {
+        addon::ProcessInline(gpu.list.Get(), present_owner, &parameters, nullptr, &target);
+        gpu.Submit();
+        addon::DrainRetiredResources(true);
+        if (model_calls != model_before) break;
+      }
+      Check(model_calls == model_before + 1 && present_mask != nullptr,
+            "ordinary production Evaluate binds ControlMask without native depth");
+      auto transfer = gpu.CreateTextureTransfer(present_mask);
+      gpu.Transition(present_mask, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(present_mask, transfer);
+      gpu.Transition(present_mask, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      gpu.Submit();
+      const auto bytes = gpu.ReadTexture(transfer);
+      for (size_t i = 0; i < inverse_depth.size(); ++i) {
+        const uint8_t red = (expected_fade && i % 8 >= 2 && i % 8 < 4 ? 0 : 255);
+        Check(bytes[4 * i] == red && bytes[4 * i + 1] == 255
+                  && bytes[4 * i + 2] == 255 && bytes[4 * i + 3] == 255,
+              "only matching same-frame estimated depth fades far R and leaves near/G/B/A unchanged");
+      }
+    };
+    addon::SetControlMaskEstimatedDepth(&target, estimated, 3, 8);
+    verify_estimated(false);
+    addon::SetControlMaskEstimatedDepth(&target, estimated, 3, 7);
+    Check(target.control_mask_depth_frame.view == renodx::addons::dlss5::temporal_guides::Rect{0, 0, 4, 8},
+          "production estimate maps the smaller actual visible rect, not the entire backing");
+    target.control_mask_present_estimated_depth = depth.Get();
+    verify_estimated(false);
+    addon::SetControlMaskEstimatedDepth(&target, estimated, 3, 7);
+    verify_estimated(true);
+    addon::control_mask_mode = addon::kControlMaskRgb;
+    verify_estimated(false);
+    addon::control_mask_mode = addon::kControlMaskDepthFar;
+    addon::control_mask_motion_enabled = saved_motion_enabled;
+    target.control_mask_present_estimated_depth.reset();
+    target.temporal_visible = {};
+    target.guide_serial = 0;
+    parameters.Set(NVSDK_NGX_Parameter_Depth, depth.Get());
+    std::cout << "CASE path=D3D12-final-Present estimated-depth current/stale/wrong/off ngx=MOCK completion=Fence" << std::endl;
     const std::array pre_fg_roles{
         std::pair{renodx::addons::dlss5::present_restore_scope::Domain::PRE_FG_BACKBUFFER, uintptr_t{0xC04AB}},
         std::pair{renodx::addons::dlss5::present_restore_scope::Domain::PRE_FG_HUDLESS, uintptr_t{0xC04AC}}};

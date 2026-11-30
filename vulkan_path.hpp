@@ -203,6 +203,7 @@ enum Surface : uint32_t {
   kBandMaxB,
   kLookScratch,
   kControlMask,
+  kControlMaskDepthRange,
   kSurfaceCount,
 };
 struct Workset {
@@ -222,6 +223,8 @@ struct Workset {
   uint32_t id = 0;
   uint64_t use_id = 0;
   uint64_t last_used = 0;
+  // Recording alone does not authorize reusing the profile on another frame.
+  ControlMaskDepthFrame control_mask_depth_frame;
 };
 inline uint32_t next_workset_id = 0;
 inline uint64_t next_workset_use = 1;
@@ -1007,12 +1010,17 @@ enum Program : uint32_t {
 inline reshade::api::pipeline_layout codec_layout = {};
 inline reshade::api::pipeline codec_programs[kProgramCount] = {};
 inline bool codec_failed = false;
-inline reshade::api::pipeline_layout control_mask_layout = {};
-inline reshade::api::pipeline control_mask_program = {};
-inline bool control_mask_pipeline_failed = false;
+struct ControlMaskPipeline {
+  reshade::api::pipeline_layout layout{};
+  reshade::api::pipeline program{};
+  bool failed = false;
+};
+inline ControlMaskPipeline native_control_mask_pipeline;
+inline ControlMaskPipeline estimated_control_mask_pipeline;
 inline std::atomic_bool control_mask_pipeline_logged{false};
 inline std::atomic_bool control_mask_version_logged{false};
 inline std::atomic_bool control_mask_resource_logged{false};
+inline std::atomic_bool control_mask_estimated_resource_logged{false};
 inline std::atomic_bool control_mask_depth_logged{false};
 inline std::atomic_bool control_mask_motion_logged{false};
 inline std::atomic_bool control_mask_active_logged{false};
@@ -2013,34 +2021,47 @@ inline bool EnsureCodec(reshade::api::device* device) {
   return true;
 }
 
-// ControlMask is optional to the Vulkan codec. Keep its pipeline separate so
-// a driver or shader failure disables only the mask and leaves NR available.
-inline bool EnsureControlMaskPipeline(reshade::api::device* device) {
-  if (control_mask_program.handle != 0) return true;
-  if (control_mask_pipeline_failed) return false;
+inline void DestroyControlMaskPipeline(reshade::api::device* device, ControlMaskPipeline* pipeline) {
+  if (pipeline->program.handle != 0) {
+    device->destroy_pipeline(pipeline->program);
+  }
+  if (pipeline->layout.handle != 0) {
+    device->destroy_pipeline_layout(pipeline->layout);
+  }
+  *pipeline = {};
+}
+
+// The native pipeline is independent of the optional estimated-depth storage image.
+inline bool EnsureControlMaskPipeline(reshade::api::device* device, bool estimated_depth = false) {
+  auto& pipeline = (estimated_depth ? estimated_control_mask_pipeline : native_control_mask_pipeline);
+  if (pipeline.program.handle != 0) return true;
+  if (pipeline.failed) return false;
   using namespace reshade::api;
   const descriptor_range ranges[] = {
       {0, 0, 0, 1, shader_stage::all_compute, 1, descriptor_type::texture_shader_resource_view},
       {4, 0, 0, 1, shader_stage::all_compute, 1, descriptor_type::texture_unordered_access_view},
       {1, 0, 0, 1, shader_stage::all_compute, 1, descriptor_type::texture_shader_resource_view},
+      {5, 0, 0, 1, shader_stage::all_compute, 1, descriptor_type::texture_unordered_access_view},
   };
   pipeline_layout_param params[2];
   params[0].type = pipeline_layout_param_type::push_descriptors_with_ranges;
-  params[0].descriptor_table = {3, ranges};
+  params[0].descriptor_table = {(estimated_depth ? 4u : 3u), ranges};
   params[1] = constant_range{0, 0, 0, 28, shader_stage::all_compute};
-  bool made = device->create_pipeline_layout(2, params, &control_mask_layout);
+  bool made = device->create_pipeline_layout(2, params, &pipeline.layout);
   if (made) {
-    shader_desc shader = {__vk_control_mask.data(), __vk_control_mask.size(), "main"};
+    shader_desc shader = (estimated_depth
+        ? shader_desc{__vk_control_mask_estimated.data(), __vk_control_mask_estimated.size(), "main"}
+        : shader_desc{__vk_control_mask.data(), __vk_control_mask.size(), "main"});
     const pipeline_subobject subobject = {pipeline_subobject_type::compute_shader, 1, &shader};
-    made = device->create_pipeline(control_mask_layout, 1, &subobject, &control_mask_program);
+    made = device->create_pipeline(pipeline.layout, 1, &subobject, &pipeline.program);
   }
   if (made) return true;
-  if (control_mask_program.handle != 0) device->destroy_pipeline(control_mask_program);
-  control_mask_program = {};
-  if (control_mask_layout.handle != 0) device->destroy_pipeline_layout(control_mask_layout);
-  control_mask_layout = {};
-  control_mask_pipeline_failed = true;
-  if (!control_mask_pipeline_logged.exchange(true, std::memory_order_relaxed)) {
+  DestroyControlMaskPipeline(device, &pipeline);
+  pipeline.failed = true;
+  if (estimated_depth) {
+    Log(reshade::log::level::warning,
+        "ControlMask estimated-depth pipeline is unavailable on Vulkan; other mask rules continue");
+  } else if (!control_mask_pipeline_logged.exchange(true, std::memory_order_relaxed)) {
     Log(reshade::log::level::warning,
         "ControlMask is unavailable on Vulkan because its pipeline could not be created; NR continues unmasked");
   }
@@ -2051,12 +2072,14 @@ struct ControlMaskConstants {
   uint32_t width, height, mode, rect_width, rect_height;
   float red, green, blue;
   uint32_t depth_base_x, depth_base_y, depth_width, depth_height;
-  uint32_t depth_inverted;
+  uint32_t depth_encoding;
   float depth_near, depth_far;
   uint32_t motion_enabled;
   uint32_t motion_base_x, motion_base_y, motion_width, motion_height;
   float motion_scale_x, motion_scale_y, motion_start, motion_end;
-  uint32_t padding[4];
+  uint32_t depth_range_pass;
+  uint32_t padding;
+  std::array<uint32_t, 2> packed_depth_view;
 };
 static_assert(sizeof(ControlMaskConstants) == 28 * sizeof(uint32_t));
 
@@ -2066,8 +2089,21 @@ inline void RecordControlMaskDispatch(reshade::api::command_list* cmd,
                                      reshade::api::resource_view depth_view,
                                      reshade::api::resource_view motion_view,
                                      reshade::api::resource_view mask_view,
-                                     const ControlMaskConstants& constants) {
+                                     ControlMaskConstants dispatch,
+                                     reshade::api::resource depth_range_image = {},
+                                     reshade::api::resource_view depth_range_view = {}) {
   using namespace reshade::api;
+  const bool estimated_depth = dispatch.depth_encoding == 2u
+      && depth_range_image.handle != 0 && depth_range_view.handle != 0
+      && estimated_control_mask_pipeline.program.handle != 0;
+  if (!estimated_depth && dispatch.depth_encoding == 2u) {
+    // Never treat relative inverse depth as native depth in the fallback.
+    depth = nullptr;
+    dispatch.depth_width = 0;
+    dispatch.depth_height = 0;
+    dispatch.depth_encoding = 0;
+  }
+  const auto& pipeline = (estimated_depth ? estimated_control_mask_pipeline : native_control_mask_pipeline);
   const descriptor_table_update depth_update{
       {}, 0, 0, 1, descriptor_type::texture_shader_resource_view, &depth_view};
   const descriptor_table_update mask_update{
@@ -2082,12 +2118,24 @@ inline void RecordControlMaskDispatch(reshade::api::command_list* cmd,
   if (motion != nullptr) {
     sampled_motion.emplace(cmd, motion);
   }
-  cmd->bind_pipeline(pipeline_stage::all_compute, control_mask_program);
-  cmd->push_descriptors(shader_stage::all_compute, control_mask_layout, 0, depth_update);
-  cmd->push_descriptors(shader_stage::all_compute, control_mask_layout, 0, mask_update);
-  cmd->push_descriptors(shader_stage::all_compute, control_mask_layout, 0, motion_update);
-  cmd->push_constants(shader_stage::all_compute, control_mask_layout, 1, 0, 28, &constants);
-  cmd->dispatch((constants.width + 15) / 16, (constants.height + 15) / 16, 1);
+  cmd->bind_pipeline(pipeline_stage::all_compute, pipeline.program);
+  cmd->push_descriptors(shader_stage::all_compute, pipeline.layout, 0, depth_update);
+  cmd->push_descriptors(shader_stage::all_compute, pipeline.layout, 0, mask_update);
+  cmd->push_descriptors(shader_stage::all_compute, pipeline.layout, 0, motion_update);
+  if (estimated_depth) {
+    cmd->push_descriptors(shader_stage::all_compute, pipeline.layout, 0,
+                          {{}, 5, 0, 1, descriptor_type::texture_unordered_access_view, &depth_range_view});
+    if (dispatch.depth_range_pass != 0) {
+      const resource_usage storage = resource_usage::unordered_access;
+      Barrier(cmd, 1, &depth_range_image, &storage, &storage);
+      cmd->push_constants(shader_stage::all_compute, pipeline.layout, 1, 0, 28, &dispatch);
+      cmd->dispatch(1, 1, 1);
+      Barrier(cmd, 1, &depth_range_image, &storage, &storage);
+      dispatch.depth_range_pass = 0;
+    }
+  }
+  cmd->push_constants(shader_stage::all_compute, pipeline.layout, 1, 0, 28, &dispatch);
+  cmd->dispatch((dispatch.width + 15) / 16, (dispatch.height + 15) / 16, 1);
 }
 
 inline void SetControlMaskParameters(NVSDK_NGX_Parameter* parameters,
@@ -2214,9 +2262,13 @@ inline capability::Input UpscaledExecutionInput(bool ray_reconstruction) {
   return input;
 }
 
-struct EstimatedVisibility {
-  reshade::api::resource_view view{};
+struct PresentGuideEvidence {
+  enum class Depth { UNAVAILABLE, NATIVE, ESTIMATED };
+  reshade::api::resource_view visibility{};
   uint32_t width = 0, height = 0;
+  Depth depth = Depth::UNAVAILABLE;
+  ControlMaskDepthFrame depth_frame;
+  ControlMaskDepthFrame accepted_depth_frame;
 };
 
 inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
@@ -2224,7 +2276,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                                  const NVSDK_NGX_Parameter* parameters,
                                  capability::Input input,
                                  reshade::api::command_list* immediate = nullptr,
-                                 EstimatedVisibility estimated = {}) {
+                                 PresentGuideEvidence present_guides = {}) {
   using namespace reshade::api;
   command_list* cmd = immediate;
   if (cmd == nullptr) {
@@ -2367,7 +2419,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   width = evaluated.working_sizes[group.begin].width;
   height = evaluated.working_sizes[group.begin].height;
   const auto visibility = (input.vulkan_present_route && output_x == 0 && output_y == 0
-      && width == estimated.width && height == estimated.height ? estimated.view : resource_view{});
+      && width == present_guides.width && height == present_guides.height ? present_guides.visibility : resource_view{});
 
   // Share D3D12's content inference: 10-bit UNORM is PQ only when the
   // game's create contract says HDR; SDR 10-bit surfaces stay SDR.
@@ -2609,6 +2661,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         break;
       case kControlMask:
         image_format = format::r8g8b8a8_unorm;
+        break;
+      case kControlMaskDepthRange:
+        image_width = 2;
+        image_height = 1;
+        image_format = format::r32_float;
         break;
       case kBandA:
       case kBandB:
@@ -2944,8 +3001,18 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   const uint32_t depth_base_y =
       GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y);
   const NVSDK_NGX_ImageViewInfo_VK& depth_info = depth->Resource.ImageViewInfo;
-  const bool control_mask_depth_usable = ControlMaskDepthFormat(depth_info.Format)
-      && depth_info.ImageView != 0 && depth_info.Image != 0
+  const bool mask_uses_estimated_depth = input.vulkan_present_route
+      && present_guides.depth == PresentGuideEvidence::Depth::ESTIMATED;
+  const auto& depth_frame = present_guides.depth_frame;
+  const bool estimated_view_valid = depth_frame.generation != 0 && depth_frame.sequence != 0
+      && depth_frame.view.width != 0 && depth_frame.view.height != 0
+      && depth_frame.view.x >= depth_base_x && depth_frame.view.y >= depth_base_y
+      && depth_frame.view.x <= depth_info.Width && depth_frame.view.width <= depth_info.Width - depth_frame.view.x
+      && depth_frame.view.y <= depth_info.Height && depth_frame.view.height <= depth_info.Height - depth_frame.view.y;
+  const bool control_mask_depth_usable = (!mask_uses_estimated_depth || estimated_view_valid)
+      && (!input.vulkan_present_route
+      || present_guides.depth != PresentGuideEvidence::Depth::UNAVAILABLE)
+      && ControlMaskDepthFormat(depth_info.Format) && depth_info.ImageView != 0 && depth_info.Image != 0
       && render_width != 0 && render_height != 0
       && depth_info.Width != 0 && depth_info.Height != 0
       && depth_base_x <= depth_info.Width && render_width <= depth_info.Width - depth_base_x
@@ -2987,16 +3054,34 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       && motion_info.SubresourceRange.layerCount == 1
       && motion_width != 0 && motion_height != 0 && !motion_window.outside
       && std::isfinite(mask_motion_scale_x) && std::isfinite(mask_motion_scale_y);
+  bool depth_range_recorded = false;
   const auto dispatch_control_mask = [&](const ControlMaskParameters& mask_parameters) {
-    const bool depth_usable = mask_parameters.mode == kControlMaskDepthFar && control_mask_depth_usable;
+    const bool depth_rule = mask_parameters.mode == kControlMaskDepthFar;
+    const bool estimated_depth_requested = depth_rule && mask_uses_estimated_depth;
+    const float fade_start = (estimated_depth_requested
+        ? ControlMaskDepthRangePosition(mask_parameters.depth_near) : mask_parameters.depth_near);
+    const float fade_end = (estimated_depth_requested
+        ? ControlMaskDepthRangePosition(mask_parameters.depth_far) : mask_parameters.depth_far);
+    bool estimated_depth_ready = false;
+    if (estimated_depth_requested && control_mask_depth_usable && fade_end > fade_start
+        && EnsureControlMaskPipeline(api_device, true)) {
+      estimated_depth_ready = ensure(kControlMaskDepthRange);
+      if (!estimated_depth_ready
+          && !control_mask_estimated_resource_logged.exchange(true, std::memory_order_relaxed)) {
+        Log(reshade::log::level::warning,
+            "ControlMask estimated-depth range image is unavailable on Vulkan; other mask rules continue");
+      }
+    }
+    const bool depth_usable = depth_rule && control_mask_depth_usable
+        && (!mask_uses_estimated_depth || estimated_depth_ready);
     const bool motion_usable = mask_parameters.motion_enabled && control_mask_motion_usable
         && std::isfinite(mask_parameters.motion_start) && std::isfinite(mask_parameters.motion_end)
         && mask_parameters.motion_start >= 0.f && mask_parameters.motion_end <= 256.f
         && mask_parameters.motion_end > mask_parameters.motion_start;
-    if (mask_parameters.mode == kControlMaskDepthFar && !depth_usable
+    if (depth_rule && !control_mask_depth_usable
         && !control_mask_depth_logged.exchange(true, std::memory_order_relaxed)) {
       Log(reshade::log::level::warning,
-          "ControlMask depth rule unavailable on Vulkan: unsupported format or invalid window; depth keep=1");
+          "ControlMask depth rule unavailable on Vulkan: no current depth, unsupported format or invalid window; depth keep=1");
     }
     if (mask_parameters.motion_enabled && !motion_usable
         && !control_mask_motion_logged.exchange(true, std::memory_order_relaxed)) {
@@ -3009,22 +3094,38 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
           "ControlMask motion uses the game's MVJittered vectors, including jitter and camera motion; no de-jitter or object separation");
     }
     transition(kControlMask, resource_usage::unordered_access);
+    uint32_t range_pass = 0;
+    if (estimated_depth_ready && !depth_range_recorded) {
+      if (workset->state[kControlMaskDepthRange] != resource_usage::unordered_access) {
+        transition(kControlMaskDepthRange, resource_usage::unordered_access);
+      }
+      const auto& prior = workset->control_mask_depth_frame;
+      const auto& accepted = present_guides.accepted_depth_frame;
+      const bool previous_submitted = prior.generation != 0 && prior.sequence != 0
+          && prior.generation == accepted.generation && prior.sequence == accepted.sequence
+          && prior.view == accepted.view;
+      range_pass = (!depth_frame.reset && previous_submitted && depth_frame.Continues(prior) ? 1u : 2u);
+      workset->control_mask_depth_frame = depth_frame;
+      depth_range_recorded = true;
+    }
     const ControlMaskConstants constants{
         width, height, mask_parameters.mode, width / 2, height / 2,
         mask_parameters.rgb[0], mask_parameters.rgb[1], mask_parameters.rgb[2],
         depth_base_x, depth_base_y, depth_usable ? render_width : 0u, depth_usable ? render_height : 0u,
-        ResolveDepthInverted(feature.create_flags) ? 1u : 0u,
-        mask_parameters.depth_near, mask_parameters.depth_far, motion_usable ? 1u : 0u,
+        estimated_depth_requested ? 2u : (ResolveDepthInverted(feature.create_flags) ? 1u : 0u),
+        fade_start, fade_end, motion_usable ? 1u : 0u,
         motion_x, motion_y, motion_width, motion_height,
         motion_usable ? mask_motion_scale_x : 0.f, motion_usable ? mask_motion_scale_y : 0.f,
-        mask_parameters.motion_start, mask_parameters.motion_end, {}};
+        mask_parameters.motion_start, mask_parameters.motion_end, range_pass, 0u, depth_frame.PackedView()};
     // Disabled inputs bind an existing sampled image and are never loaded.
     const resource_view depth_view = (depth_usable
         ? resource_view{reinterpret_cast<uint64_t>(depth_info.ImageView)} : views[kOriginal]);
     const resource_view motion_view = (motion_usable
         ? resource_view{reinterpret_cast<uint64_t>(motion_info.ImageView)} : views[kOriginal]);
     RecordControlMaskDispatch(cmd, depth_usable ? depth : nullptr, motion_usable ? motion : nullptr,
-                              depth_view, motion_view, views[kControlMask], constants);
+                              depth_view, motion_view, views[kControlMask], constants,
+                              estimated_depth_ready ? images[kControlMaskDepthRange] : resource{},
+                              estimated_depth_ready ? views[kControlMaskDepthRange] : resource_view{});
     transition(kControlMask, resource_usage::shader_resource);
   };
   float final_transfer = 0.f;
@@ -3481,11 +3582,8 @@ inline void OnDestroyGameDevice() {
   }
   if (codec_layout.handle != 0) device->destroy_pipeline_layout(codec_layout);
   codec_layout = {};
-  if (control_mask_program.handle != 0) device->destroy_pipeline(control_mask_program);
-  control_mask_program = {};
-  if (control_mask_layout.handle != 0) device->destroy_pipeline_layout(control_mask_layout);
-  control_mask_layout = {};
-  control_mask_pipeline_failed = false;
+  DestroyControlMaskPipeline(device, &native_control_mask_pipeline);
+  DestroyControlMaskPipeline(device, &estimated_control_mask_pipeline);
   for (reshade::api::pipeline* program : {&look_band, &look_compose}) {
     if (program->handle != 0) device->destroy_pipeline(*program);
     *program = {};

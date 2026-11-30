@@ -13,7 +13,7 @@ cbuffer Constants : register(b0) {
   uint depth_base_y;
   uint depth_width;
   uint depth_height;
-  uint depth_inverted;
+  uint depth_encoding;
   float depth_near;
   float depth_far;
   uint motion_enabled;
@@ -26,7 +26,8 @@ cbuffer Constants : register(b0) {
   float motion_start;
   float motion_end;
   uint check_depth_proof;
-  uint3 padding;
+  uint depth_range_pass;
+  uint2 packed_depth_view;
 };
 
 cbuffer DepthProof : register(b1) {
@@ -34,11 +35,28 @@ cbuffer DepthProof : register(b1) {
 };
 
 RWTexture2D<float4> output_mask : register(u0);
+RWTexture2D<float> estimated_depth_range : register(u1);
 Texture2D<float> input_depth : register(t4);
 Texture2D<float2> input_motion : register(t5);
 
 [numthreads(16, 16, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID) {
+  const bool depth_enabled = mode == 5u && depth_width != 0 && depth_height != 0 && depth_far > depth_near
+      && (check_depth_proof == 0 || depth_proof_available != 0);
+  const bool estimated_depth = depth_encoding == kControlMaskEstimatedDepth;
+  const uint2 depth_first = ControlMaskDepthPoint(packed_depth_view.x);
+  const uint2 depth_last = ControlMaskDepthPoint(packed_depth_view.y);
+  if (depth_range_pass != 0u) {
+    if (any(dispatch_id.xy != 0u) || !depth_enabled || !estimated_depth) return;
+    float2 previous = 0.0;
+    if (depth_range_pass == 1u) {
+      previous = float2(estimated_depth_range[uint2(0, 0)], estimated_depth_range[uint2(1, 0)]);
+    }
+    const float2 limits = ControlMaskUpdateEstimatedDepthRange(input_depth, depth_first, depth_last, previous);
+    estimated_depth_range[uint2(0, 0)] = limits.x;
+    estimated_depth_range[uint2(1, 0)] = limits.y;
+    return;
+  }
   if (dispatch_id.x >= width || dispatch_id.y >= height) return;
 
   float4 value = float4(red, green, blue, 1.0);
@@ -57,14 +75,18 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     }
   } else if (mode == 2 && dispatch_id.x < rect_width && dispatch_id.y < rect_height) {
     value = float4(0.0, 0.0, 0.0, 1.0);
-  } else if (mode == 5 && depth_width != 0 && depth_height != 0 && depth_far > depth_near
-             && (check_depth_proof == 0 || depth_proof_available != 0)) {
+  } else if (depth_enabled) {
     const uint depth_x = depth_base_x + min(
         (uint)(((float)dispatch_id.x + 0.5) * (float)depth_width / (float)width), depth_width - 1);
     const uint depth_y = depth_base_y + min(
         (uint)(((float)dispatch_id.y + 0.5) * (float)depth_height / (float)height), depth_height - 1);
-    depth_keep = ControlMaskDepthKeep(input_depth.Load(int3(depth_x, depth_y, 0)),
-                                      depth_inverted != 0, depth_near, depth_far);
+    const float depth = input_depth.Load(int3(depth_x, depth_y, 0));
+    if (!estimated_depth) {
+      depth_keep = ControlMaskDepthKeep(depth, depth_encoding != 0u, depth_near, depth_far);
+    } else if (all(uint2(depth_x, depth_y) >= depth_first) && all(uint2(depth_x, depth_y) < depth_last)) {
+      const float2 limits = float2(estimated_depth_range[uint2(0, 0)], estimated_depth_range[uint2(1, 0)]);
+      depth_keep = ControlMaskEstimatedDepthKeep(depth, limits, depth_near, depth_far);
+    }
   }
   if (motion_enabled != 0 && motion_width != 0 && motion_height != 0 && motion_end > motion_start) {
     const uint motion_x = motion_base_x + min(

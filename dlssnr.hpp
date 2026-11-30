@@ -938,6 +938,22 @@ inline DescriptorHandle DescriptorHeapSlot(
   return handle;
 }
 
+struct ControlMaskDepthFrame {
+  uint64_t generation = 0, sequence = 0;
+  temporal_guides::Rect view{};
+  bool reset = false;
+
+  bool Continues(const ControlMaskDepthFrame& previous) const {
+    return generation != 0 && generation == previous.generation && view == previous.view
+        && previous.sequence != 0 && (sequence == previous.sequence
+            || (!reset && sequence > previous.sequence && sequence - previous.sequence == 1));
+  }
+
+  std::array<uint32_t, 2> PackedView() const {
+    return {view.x | (view.y << 16), (view.x + view.width) | ((view.y + view.height) << 16)};
+  }
+};
+
 struct FinalResources {
   const NVSDK_NGX_Handle* owner = nullptr;
   uint32_t adaptive_slot = 0;
@@ -950,6 +966,9 @@ struct FinalResources {
   ID3D12Resource* proxy = nullptr;
   ID3D12Resource* nr_output = nullptr;
   ID3D12Resource* control_mask = nullptr;
+  ID3D12Resource* control_mask_depth_range = nullptr;
+  ControlMaskDepthFrame control_mask_depth_frame;
+  std::shared_ptr<submission::RecordingStatus> control_mask_depth_range_recording;
   D3D12_RESOURCE_STATES control_mask_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   std::shared_ptr<submission::RecordingStatus> control_mask_recording;
   mutable std::shared_ptr<submission::RecordingStatus> recording;
@@ -1238,6 +1257,10 @@ struct PresentTarget {
   // Borrowed from the Present slot through submission completion. Its first
   // uint is finalized under the queue's submit lock before ExecuteCommandLists.
   ID3D12Resource* control_mask_depth_proof = nullptr;
+  // Ordinary Present without native depth can supply its exact estimated texture.
+  // An engaged null value excludes a neutral placeholder; unset keeps the native contract.
+  std::optional<ID3D12Resource*> control_mask_present_estimated_depth;
+  ControlMaskDepthFrame control_mask_depth_frame;
   // Each adapter proves the current producer and color ownership before
   // supplying a frame. The ordinary route also carries its borrowed BB epoch.
   present_frame_policy::Frame base_frame;
@@ -2766,6 +2789,46 @@ inline std::atomic<float> control_mask_green = 1.f;
 inline std::atomic<float> control_mask_blue = 1.f;
 inline constexpr float kControlMaskDepthNearDefault = 0.9999f;
 inline constexpr float kControlMaskDepthFarDefault = 0.99995f;
+
+inline float ControlMaskDepthRangePosition(float device_depth) {
+  return std::clamp(-std::log10(std::max(1.f - device_depth, 0.000001f)) / 6.f, 0.f, 1.f);
+}
+
+inline temporal_guides::Rect ControlMaskDepthView(
+    const temporal_guides::Rect& visible, uint32_t source_width, uint32_t source_height,
+    uint32_t depth_width, uint32_t depth_height) {
+  if (source_width == 0 || source_height == 0 || depth_width == 0 || depth_height == 0
+      || depth_width > 0xffff || depth_height > 0xffff) return {};
+  if (visible == temporal_guides::Rect{}) return {0, 0, depth_width, depth_height};
+  if (visible.x >= source_width || visible.y >= source_height
+      || visible.width > source_width - visible.x || visible.height > source_height - visible.y) return {};
+  // Only use complete guide texels inside the source's actual visible rectangle.
+  const uint32_t left = static_cast<uint32_t>((uint64_t{visible.x} * depth_width + source_width - 1) / source_width);
+  const uint32_t top = static_cast<uint32_t>((uint64_t{visible.y} * depth_height + source_height - 1) / source_height);
+  const uint32_t right = static_cast<uint32_t>(uint64_t{visible.x + visible.width} * depth_width / source_width);
+  const uint32_t bottom = static_cast<uint32_t>(uint64_t{visible.y + visible.height} * depth_height / source_height);
+  if (right <= left || bottom <= top) return {};
+  return {left, top, right - left, bottom - top};
+}
+
+inline void SetControlMaskEstimatedDepth(
+    PresentTarget* target, const temporal_backend::OutputDx12& guides, uint64_t generation, uint64_t sequence) {
+  using temporal_backend::Result;
+  target->control_mask_present_estimated_depth = nullptr;
+  if (!control_mask_enabled.load(std::memory_order_relaxed)
+      || (guides.result != Result::READY && guides.result != Result::WARMING)
+      || !guides.depth_ready || guides.depth == nullptr || guides.source_color == nullptr
+      || generation == 0 || sequence == 0
+      || guides.source_generation != generation || guides.source_sequence != sequence) return;
+  const auto source = guides.source_color->GetDesc();
+  const auto visible = ControlMaskDepthView(target->temporal_visible,
+      static_cast<uint32_t>(source.Width), source.Height, guides.width, guides.height);
+  if (visible.width == 0 || visible.height == 0) return;
+  target->control_mask_present_estimated_depth = guides.depth;
+  target->control_mask_depth_frame = {.generation = generation, .sequence = sequence,
+      .view = visible, .reset = target->temporal_reset};
+}
+
 inline bool MigrateControlMaskDepthDefaults(float* depth_near, float* depth_far) {
   if (*depth_near != 0.7f || *depth_far != 0.9f) return false;
   *depth_near = kControlMaskDepthNearDefault;
@@ -5867,6 +5930,7 @@ inline void ReleaseFinalResources(FinalResources& resources) {
   ReleaseCom(resources.decoded);
   ReleaseCom(resources.nr_output);
   ReleaseCom(resources.control_mask);
+  ReleaseCom(resources.control_mask_depth_range);
   ReleaseCom(resources.proxy);
   ReleaseCom(resources.original);
   ReleaseCom(resources.pre_sr_color);
@@ -5932,6 +5996,7 @@ inline const std::vector<const void*>& CollectWorksetGpuObjects(const FinalResou
     if (res.proxy != nullptr) objects.push_back(res.proxy);
     if (res.nr_output != nullptr) objects.push_back(res.nr_output);
     if (res.control_mask != nullptr) objects.push_back(res.control_mask);
+    if (res.control_mask_depth_range != nullptr) objects.push_back(res.control_mask_depth_range);
     // A child heap proves its own use of shared images. Listing those images
     // here would let ongoing parent recordings pin every retired child forever.
     if (!res.shared_stage_surfaces) {
@@ -9206,11 +9271,19 @@ inline FinalResources* EnsureWorkset(
   D3D12_UNORDERED_ACCESS_VIEW_DESC control_mask_uav{};
   control_mask_uav.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
   control_mask_uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-  for (uint32_t slot = 0; slot < 2; ++slot) {
-    device->CreateUnorderedAccessView(
-        resources.control_mask, nullptr, &control_mask_uav,
-        DescriptorHeapSlot(heap_start, kDescriptorControlMaskUav + slot, resources.descriptor_size));
+  device->CreateUnorderedAccessView(
+      resources.control_mask, nullptr, &control_mask_uav,
+      DescriptorHeapSlot(heap_start, kDescriptorControlMaskUav, resources.descriptor_size));
+  if (resources.control_mask != nullptr) {
+    // Leave the native/manual mask available if this optional resource cannot be created.
+    CreateScratchTexture(device, 2, 1, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &resources.control_mask_depth_range,
+        L"" NR_NEXUS_NAME " ControlMask estimated depth range");
   }
+  control_mask_uav.Format = DXGI_FORMAT_R32_FLOAT;
+  device->CreateUnorderedAccessView(
+      resources.control_mask_depth_range, nullptr, &control_mask_uav,
+      DescriptorHeapSlot(heap_start, kDescriptorControlMaskUav + 1, resources.descriptor_size));
   if (resources.look_surfaces != 0) {
     // The look UAV table (look::kUav* order).  A surface this workset did
     // not allocate gets a null view of the declared dimension.
@@ -9249,7 +9322,7 @@ inline FinalResources* EnsureWorkset(
   for (ID3D12Resource* surface :
        {resources.original, resources.proxy, resources.nr_output,
         resources.decoded != resources.original ? resources.decoded : nullptr,
-        resources.decoded_alt, resources.pre_sr_color, resources.control_mask,
+        resources.decoded_alt, resources.pre_sr_color, resources.control_mask, resources.control_mask_depth_range,
         resources.block_mean, resources.work0, resources.work_a,
         resources.work_b, resources.norm_scale, resources.norm_commit,
         resources.look_output, resources.look_band_a, resources.look_band_b,
@@ -10739,7 +10812,8 @@ inline bool DispatchControlMask(
     uint32_t width, uint32_t height, const ControlMaskParameters& parameters,
     bool depth_has_provenance = true, bool motion_has_provenance = true,
     uint32_t motion_reference_width = 0, uint32_t motion_reference_height = 0,
-    ID3D12Resource* depth_proof = nullptr, uint64_t* measurement_identity = nullptr) {
+    ID3D12Resource* depth_proof = nullptr, uint64_t* measurement_identity = nullptr,
+    const ControlMaskDepthFrame* estimated_depth = nullptr) {
   bool depth_usable = parameters.mode == kControlMaskDepthFar
       && depth != nullptr && depth_has_provenance
       && depth_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -10749,10 +10823,16 @@ inline bool DispatchControlMask(
       && frame.input_width != 0 && frame.input_height != 0
       && frame.depth_x <= depth_desc.Width && frame.input_width <= depth_desc.Width - frame.depth_x
       && frame.depth_y <= depth_desc.Height && frame.input_height <= depth_desc.Height - frame.depth_y;
+  if (estimated_depth != nullptr) {
+    const auto& view = estimated_depth->view;
+    depth_usable &= resources.control_mask_depth_range != nullptr && view.width != 0 && view.height != 0
+        && view.x <= depth_desc.Width && view.width <= depth_desc.Width - view.x
+        && view.y <= depth_desc.Height && view.height <= depth_desc.Height - view.y;
+  }
   if (parameters.mode == kControlMaskDepthFar && !depth_usable
       && !control_mask_depth_refusal_logged.exchange(true, std::memory_order_relaxed)) {
     Log(reshade::log::level::warning,
-        "ControlMask depth rule unavailable: missing real guide, unsupported format or invalid window; depth keep=1");
+        "ControlMask depth rule unavailable: no current depth, unsupported format or invalid window; depth keep=1");
   }
   const D3D12_RESOURCE_DESC motion_desc = (frame.motion != nullptr ? frame.motion->GetDesc() : D3D12_RESOURCE_DESC{});
   DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
@@ -10870,27 +10950,47 @@ inline bool DispatchControlMask(
   }
   command_list->SetComputeRootDescriptorTable(
       5, DescriptorHeapSlot(heap_start, depth_proof_descriptor, resources.descriptor_size));
+  const bool depth_inverted = (frame.synthetic_depth_inverted.has_value()
+      ? *frame.synthetic_depth_inverted : ResolveDepthInverted(frame.create_flags));
   struct ControlMaskConstants {
     uint32_t width, height, mode, rect_width, rect_height;
     float red, green, blue;
     uint32_t depth_base_x, depth_base_y, depth_width, depth_height;
-    uint32_t depth_inverted;
+    uint32_t depth_encoding;
     float depth_near, depth_far;
     uint32_t motion_enabled;
     uint32_t motion_base_x, motion_base_y, motion_width, motion_height;
     float motion_scale_x, motion_scale_y, motion_start, motion_end;
     uint32_t check_depth_proof;
-    uint32_t padding[3];
+    uint32_t depth_range_pass;
+    std::array<uint32_t, 2> packed_depth_view;
   } constants{
       width, height, parameters.mode, width / 2, height / 2,
       parameters.rgb[0], parameters.rgb[1], parameters.rgb[2],
       frame.depth_x, frame.depth_y, depth_usable ? frame.input_width : 0u, depth_usable ? frame.input_height : 0u,
-      (frame.synthetic_depth_inverted.has_value() ? *frame.synthetic_depth_inverted : ResolveDepthInverted(frame.create_flags)) ? 1u : 0u,
-      parameters.depth_near, parameters.depth_far, motion_usable ? 1u : 0u,
+      estimated_depth ? 2u : (depth_inverted ? 1u : 0u),
+      estimated_depth ? ControlMaskDepthRangePosition(parameters.depth_near) : parameters.depth_near,
+      estimated_depth ? ControlMaskDepthRangePosition(parameters.depth_far) : parameters.depth_far,
+      motion_usable ? 1u : 0u,
       frame.motion_x, frame.motion_y, frame.motion_width, frame.motion_height,
       motion_usable ? motion_scale_x : 0.f, motion_usable ? motion_scale_y : 0.f,
-      parameters.motion_start, parameters.motion_end, (depth_usable && depth_proof != nullptr ? 1u : 0u), {}};
+      parameters.motion_start, parameters.motion_end, (depth_usable && depth_proof != nullptr ? 1u : 0u),
+      0u, estimated_depth != nullptr ? estimated_depth->PackedView() : std::array<uint32_t, 2>{}};
   static_assert(sizeof(ControlMaskConstants) == 28 * sizeof(uint32_t));
+  if (depth_usable && estimated_depth != nullptr && constants.depth_far > constants.depth_near) {
+    const auto recording = submission::ObserveRecording(command_list);
+    const auto& previous = resources.control_mask_depth_range_recording;
+    const bool may_retain = previous != nullptr && (previous == recording || previous->submitted.load())
+        && estimated_depth->Continues(resources.control_mask_depth_frame);
+    constants.depth_range_pass = (may_retain ? 1u : 2u);
+    UavBarrier(command_list, resources.control_mask_depth_range);
+    command_list->SetComputeRoot32BitConstants(2, 28, &constants, 0);
+    command_list->Dispatch(1, 1, 1);
+    UavBarrier(command_list, resources.control_mask_depth_range);
+    resources.control_mask_depth_frame = *estimated_depth;
+    resources.control_mask_depth_range_recording = recording;
+    constants.depth_range_pass = 0u;
+  }
   command_list->SetComputeRoot32BitConstants(2, 28, &constants, 0);
   command_list->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
   UavBarrier(command_list, resources.control_mask);
@@ -10918,6 +11018,9 @@ inline bool DispatchControlMask(
       }
     }
     if (reads_depth) {
+      if (estimated_depth) {
+        append(constants.depth_encoding);
+      }
       append_float(constants.depth_near);
       append_float(constants.depth_far);
     }
@@ -15927,9 +16030,12 @@ inline bool RecordInline(
     return false;
   }
   const bool control_mask_guides_have_provenance = present == nullptr || present->guide_serial != 0;
-  const bool control_mask_depth_has_provenance = control_mask_guides_have_provenance
-      && (present == nullptr || present->depth_matches_color.value_or(true))
-      && (present == nullptr || !present->depth_matches_color.has_value() || present->control_mask_depth_proof != nullptr);
+  const bool mask_uses_estimated_depth = present != nullptr && depth != nullptr
+      && present->control_mask_present_estimated_depth.value_or(nullptr) == depth;
+  const bool control_mask_depth_has_provenance = mask_uses_estimated_depth || (control_mask_guides_have_provenance
+      && (present == nullptr || (!present->control_mask_present_estimated_depth.has_value()
+          && present->depth_matches_color.value_or(true)
+          && (!present->depth_matches_color.has_value() || present->control_mask_depth_proof != nullptr))));
   const bool control_mask_capture_route_eligible = ((present == nullptr
       && execution_stage == stage_plan::Stage::UPSCALED) || control_mask_present_route)
       && !plan.mixed && group.begin == 0
@@ -17478,8 +17584,9 @@ inline bool RecordInline(
             control_mask_depth_has_provenance, control_mask_guides_have_provenance,
             adaptive.enabled ? adaptive.upper[group.begin + pass].width : 0u,
             adaptive.enabled ? adaptive.upper[group.begin + pass].height : 0u,
-            present != nullptr ? present->control_mask_depth_proof : nullptr,
-            measure_mask_settings ? &mask_measurement_identity : nullptr);
+            present != nullptr && !mask_uses_estimated_depth ? present->control_mask_depth_proof : nullptr,
+            measure_mask_settings ? &mask_measurement_identity : nullptr,
+            mask_uses_estimated_depth ? &present->control_mask_depth_frame : nullptr);
       }
       EvaluationContract model_frame = frame;
       if (edit.composed_motion) {
@@ -32171,7 +32278,7 @@ inline void DrawControlMaskValues(
       const float depth = setting.Get();
       // A fixed logarithmic scale gives distant perspective depths usable mouse
       // travel. Unlike changing slider bounds, editing one end keeps the other still.
-      float value = (precise ? depth : -std::log10(std::max(1.f - depth, 0.000001f)) * (100.f / 6.f));
+      float value = (precise ? depth : ControlMaskDepthRangePosition(depth) * 100.f);
       const char* format = (precise ? "%.6f" : "%.1f");
       bool changed;
       if (text.modern) {
@@ -32198,7 +32305,7 @@ inline void DrawControlMaskValues(
                                                 : setting.fallback > depth_near_value.load());
         char stock[32];
         std::snprintf(stock, sizeof(stock), format, precise ? setting.fallback
-            : -std::log10(std::max(1.f - setting.fallback, 0.000001f)) * (100.f / 6.f));
+            : ControlMaskDepthRangePosition(setting.fallback) * 100.f);
         ImGui::BeginDisabled(!reset_valid);
         if (ui::ResetButton("reset", stock)) {
           SettleSlider(true);

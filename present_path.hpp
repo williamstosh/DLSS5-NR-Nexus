@@ -4083,6 +4083,13 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       }
     }
   }
+  if (guides == nullptr || guides->depth == nullptr) {
+    if (estimate_nr) {
+      SetControlMaskEstimatedDepth(&target, slot->temporal_output, source_generation, source_sequence);
+    } else {
+      target.control_mask_present_estimated_depth = nullptr;
+    }
+  }
   const std::array temporal_models{stream.Handle(), stream.Handle(true)};
   ObserveTemporalGuideSources(temporal_models, &stream.temporal_guide_sources,
       static_cast<uint8_t>((guides != nullptr && guides->motion != nullptr ? 1u : 0u)

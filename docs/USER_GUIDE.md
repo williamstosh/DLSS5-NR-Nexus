@@ -273,6 +273,8 @@ Start with **Far scenery**. If nearby ground loses NR, move Fade start right. Mo
 
 Expand **Exact depth values** to see six decimal places, and **Ctrl-click a number** to enter normalized game depth. Near / Far depth edit the same two endpoints as Fade start / Fade end. All four changed rows have a reset button on the right that restores that endpoint. If the other endpoint prevents an individual reset, use Far scenery to restore the pair.
 
+In builds with estimated depth support, the same 0–100 endpoints apply to the visible scene’s relative near-to-far range when native depth is missing. The scale stays fixed while the same depth estimate continues, so a foreground object entering the frame does not shift the fade on the background. The exact values still edit the same settings; they are not the estimator’s raw values. Unavailable or nearly uniform estimated depth does not reduce NR.
+
 New defaults initialize missing values and migrate the exact old `0.7 / 0.9` defaults. Startup, profile selection and imports use the same migration rule; other valid custom ranges are preserved. If a saved custom range fades NR too early, select Far scenery explicitly. Games have different depth distributions, so adjust the starting point to the picture. Rectangle test patterns have been removed from the player menu.
 
 #### Model styling
@@ -886,6 +888,8 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 调节时先选**远景起步**：若近处地面也失去 NR，将“淡出起点”向右移；再把“淡出终点”向右移可扩大柔和过渡。修改一个端点不会推动另一个，起点始终小于终点。调乱后再次点击“远景起步”，即可只恢复深度范围，保留 RGB 和混合选择。**仅远平面**使用 `0.999990／1.000000`，只在非常接近游戏远深度极限处淡出；它按深度选择区域，不识别语义天空。
 
 展开**精确深度值**可查看六位小数，并按住 **Ctrl 单击数值**输入归一化游戏深度。“近景深度／远景深度”与“淡出起点／淡出终点”编辑的是同一对端点。四行数值修改后均可用右侧恢复按钮重置该项；若另一端限制了单项恢复，可点“远景起步”恢复整个范围。
+
+支持估算深度的版本中，如果没有原生深度，0–100 控件会按画面中的相对远近淡出。同一段连续估深沿用同一尺度，近物入画不会改变原背景的衰减。精确深度值仍编辑同一组端点，不是估算器的原始数值。估算深度不可用或几乎一致时，不会因此减弱 NR。
 
 新默认值只用于初始化及迁移精确旧默认 `0.7／0.9`；启动、应用方案或导入时均采用同一迁移规则，其他有效自定义范围保留。若已保存的自定义值让 NR 过早淡出，请主动选择“远景起步”。不同游戏的深度分布不同，起步值仍需按画面调整。矩形测试图案已从玩家菜单移除。
 

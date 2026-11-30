@@ -550,6 +550,8 @@ void RunProductionMaskDispatchMock() {
   constexpr uint32_t depth_base_y = 6;
   constexpr uint32_t depth_width = 8;
   constexpr uint32_t depth_height = 8;
+  constexpr uint32_t estimated_depth_base_y = 1;
+  constexpr uint32_t estimated_depth_height = 4;
 
   reshade::api::resource depth{};
   reshade::api::resource motion{};
@@ -592,6 +594,12 @@ void RunProductionMaskDispatchMock() {
     for (uint32_t x = 0; x < depth_width; ++x) {
       depths[(depth_base_y + y) * 16 + depth_base_x + x] =
           x < 2 ? 0.5f : (x < 5 ? 0.8f : 1.0f);
+    }
+  }
+  // Use a disjoint visible rect from the same backing texture as native depth.
+  for (uint32_t y = 0; y < estimated_depth_height; ++y) {
+    for (uint32_t x = 0; x < depth_width; ++x) {
+      depths[(estimated_depth_base_y + y) * 16 + depth_base_x + x] = (x < depth_width / 2 ? 0.20f : 0.28f);
     }
   }
   Buffer upload = CreateHostBuffer(context, sizeof(depths), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
@@ -652,7 +660,8 @@ void RunProductionMaskDispatchMock() {
       0, 0.7f, 0.9f, 0};
   const auto motion_vk = MakeImageResource(vk_test::NativeHandle<VkImage>(motion.handle),
                                            vk_test::NativeHandle<VkImageView>(motion_view.handle), 16, 16, VK_FORMAT_R32G32_SFLOAT, false);
-  addon::vk::RecordControlMaskDispatch(&command_list, &depth_vk, &motion_vk, depth_view, motion_view, mask_view, constants);
+  addon::vk::RecordControlMaskDispatch(&command_list, &depth_vk, &motion_vk, depth_view, motion_view,
+                                       mask_view, constants);
   const reshade::api::resource_usage mask_read[] = {reshade::api::resource_usage::shader_resource};
   command_list.barrier(1, mask_resource, mask_write, mask_read);
   const reshade::api::resource_usage mask_copy[] = {reshade::api::resource_usage::copy_source};
@@ -709,11 +718,40 @@ void RunProductionMaskDispatchMock() {
   addon::vk::OnResetCommandList(&command_list);
   Check(addon::vk::RecordedUseComplete(use_id),
         "production reset retirement releases completed mask use");
-  for (const bool combine_depth : {false, true}) {
+  Check(addon::vk::EnsureControlMaskPipeline(&device, true), "create production estimated-depth ControlMask pipeline");
+  const auto read_mask_dispatch = [&](const addon::vk::ControlMaskConstants& values,
+                                       reshade::api::resource depth_range = {},
+                                       reshade::api::resource_view depth_range_view = {}) {
     const reshade::api::resource_usage previous_mask[] = {reshade::api::resource_usage::copy_source};
     command_list.barrier(1, mask_resource, previous_mask, mask_write);
-    auto motion_constants = constants;
-    motion_constants.mode = (combine_depth ? addon::kControlMaskDepthFar : addon::kControlMaskRgb);
+    addon::vk::RecordControlMaskDispatch(&command_list, &depth_vk, &motion_vk,
+                                         depth_view, motion_view, mask_view, values, depth_range, depth_range_view);
+    command_list.barrier(1, mask_resource, mask_write, mask_copy);
+    context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(
+        context.command_buffer, vk_test::NativeHandle<VkImage>(mask.handle),
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &read_region);
+    SubmitAndWait(context);
+    vk_test::Require(context.DeviceProc<PFN_vkMapMemory>("vkMapMemory")(
+                         context.device, readback.memory, 0, readback.size, 0, &mapped),
+                     "map mask dispatch readback");
+    return static_cast<const uint8_t*>(mapped);
+  };
+  auto estimated_constants = constants;
+  estimated_constants.depth_base_y = estimated_depth_base_y;
+  estimated_constants.depth_height = estimated_depth_height;
+  estimated_constants.depth_encoding = 2u;
+  estimated_constants.depth_near = addon::ControlMaskDepthRangePosition(addon::kControlMaskDepthNearDefault);
+  estimated_constants.depth_far = addon::ControlMaskDepthRangePosition(addon::kControlMaskDepthFarDefault);
+  estimated_constants.depth_range_pass = 2u;
+  estimated_constants.packed_depth_view = addon::ControlMaskDepthFrame{
+      .view = {depth_base_x, estimated_depth_base_y, depth_width, estimated_depth_height}}.PackedView();
+
+  enum class DepthArm { NONE, NATIVE, ESTIMATED_WITHOUT_PROFILE };
+  std::array<uint8_t, width * height * 4> rgb_motion_output{};
+  for (const auto arm : {DepthArm::NONE, DepthArm::NATIVE, DepthArm::ESTIMATED_WITHOUT_PROFILE}) {
+    auto motion_constants = (arm == DepthArm::ESTIMATED_WITHOUT_PROFILE ? estimated_constants : constants);
+    motion_constants.mode = (arm == DepthArm::NONE ? addon::kControlMaskRgb : addon::kControlMaskDepthFar);
+    const bool combine_depth = arm == DepthArm::NATIVE;
     motion_constants.motion_enabled = 1;
     motion_constants.motion_base_x = depth_base_x;
     motion_constants.motion_base_y = depth_base_y;
@@ -723,17 +761,7 @@ void RunProductionMaskDispatchMock() {
     motion_constants.motion_scale_y = 1.f;
     motion_constants.motion_start = 2.f;
     motion_constants.motion_end = 16.f;
-    addon::vk::RecordControlMaskDispatch(&command_list, &depth_vk, &motion_vk,
-                                         depth_view, motion_view, mask_view, motion_constants);
-    command_list.barrier(1, mask_resource, mask_write, mask_copy);
-    context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(
-        context.command_buffer, vk_test::NativeHandle<VkImage>(mask.handle),
-        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &read_region);
-    SubmitAndWait(context);
-    vk_test::Require(context.DeviceProc<PFN_vkMapMemory>("vkMapMemory")(
-                         context.device, readback.memory, 0, readback.size, 0, &mapped),
-                     "map motion mask readback");
-    const auto* motion_pixels = static_cast<const uint8_t*>(mapped);
+    const auto* motion_pixels = read_mask_dispatch(motion_constants);
     Check(motion_pixels[0] == 0 && std::abs(static_cast<int>(motion_pixels[2 * 4]) - 191) <= 1
               && std::abs(static_cast<int>(motion_pixels[4 * 4]) - 96) <= 1
               && std::abs(static_cast<int>(motion_pixels[6 * 4]) - (combine_depth ? 96 : 191)) <= 1,
@@ -741,10 +769,41 @@ void RunProductionMaskDispatchMock() {
     Check(motion_pixels[1] == 64 && std::abs(static_cast<int>(motion_pixels[2]) - 128) <= 1
               && motion_pixels[3] == 255 && (!combine_depth || motion_pixels[14 * 4] == 0),
           "Vulkan combines strongest R protection while preserving G/B/A");
+    if (arm == DepthArm::NONE) {
+      std::memcpy(rgb_motion_output.data(), motion_pixels, rgb_motion_output.size());
+    } else if (arm == DepthArm::ESTIMATED_WITHOUT_PROFILE) {
+      Check(std::memcmp(rgb_motion_output.data(), motion_pixels, rgb_motion_output.size()) == 0,
+            "missing estimated-depth profile falls back to actual unmodified RGB and motion mask pixels");
+    }
     context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, readback.memory);
     Begin(context);
     addon::vk::OnResetCommandList(&command_list);
   }
+
+  reshade::api::resource depth_range{};
+  reshade::api::resource_view depth_range_view{};
+  Check(device.create_resource({2, 1, 1, 1, reshade::api::format::r32_float, 1,
+                                 reshade::api::memory_heap::gpu_only, usages},
+                                nullptr, reshade::api::resource_usage::undefined, &depth_range),
+        "create real Vulkan estimated-depth range image");
+  Check(device.create_resource_view(depth_range, reshade::api::resource_usage::undefined,
+                                     reshade::api::resource_view_desc(reshade::api::format::r32_float),
+                                     &depth_range_view),
+        "create real Vulkan estimated-depth range view");
+  command_list.barrier(1, &depth_range, mask_before, mask_write);
+  const auto* estimated_pixels = read_mask_dispatch(estimated_constants, depth_range, depth_range_view);
+  const uint32_t far_red = estimated_pixels[0];
+  const uint32_t near_red = estimated_pixels[(width - 1) * 4];
+  Check(far_red == 0 && near_red >= 190 && near_red <= 192,
+        "same-source Vulkan profile dispatch keeps higher inverse depth and attenuates lower inverse depth");
+  for (const uint32_t x : {0u, width - 1}) {
+    Check(estimated_pixels[x * 4 + 1] == 64 && estimated_pixels[x * 4 + 2] >= 127
+              && estimated_pixels[x * 4 + 2] <= 128 && estimated_pixels[x * 4 + 3] == 255,
+          "Vulkan estimated-depth rule preserves G/B/A");
+  }
+  context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, readback.memory);
+  std::cout << "VULKAN_ESTIMATED_DEPTH evidence=NATIVE_GPU+MOCK real_profile=1"
+            << " near_red=" << near_red << " far_red=" << far_red << '\n';
 
   constexpr uint64_t discarded_use = 0xC0A71002;
   Begin(context);
@@ -822,12 +881,12 @@ void RunProductionMaskDispatchMock() {
   device.destroy_resource(mask);
   device.destroy_resource(depth);
   device.destroy_resource(motion);
-  device.destroy_pipeline(addon::vk::control_mask_program);
-  device.destroy_pipeline_layout(addon::vk::control_mask_layout);
-  addon::vk::control_mask_program = {};
-  addon::vk::control_mask_layout = {};
-  std::cout << "PASS NATIVE_GPU+MOCK: production Vulkan ControlMask pipeline, depth subrect,"
-               " Evaluate binding, submission replay, and reset/discard retirement\n";
+  device.destroy_resource_view(depth_range_view);
+  device.destroy_resource(depth_range);
+  addon::vk::DestroyControlMaskPipeline(&device, &addon::vk::estimated_control_mask_pipeline);
+  addon::vk::DestroyControlMaskPipeline(&device, &addon::vk::native_control_mask_pipeline);
+  std::cout << "PASS NATIVE_GPU+MOCK: production Vulkan ControlMask pipeline, native and estimated depth subrect,"
+               " absent estimated profile fallback, Evaluate binding, submission replay, and reset/discard retirement\n";
 }
 
 struct RecoveryEvaluate {

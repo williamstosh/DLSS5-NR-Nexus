@@ -2220,6 +2220,14 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         PresentTarget at_present = present != nullptr ? *present : PresentTarget{};
         at_present.output_state = nr_twin_state;
         at_present.d3d11_bridge = true;
+        if (present != nullptr && !present->temporal_native_depth) {
+          if (estimate_nr) {
+            SetControlMaskEstimatedDepth(&at_present, slot.temporal_output,
+                present->temporal_source_generation, present->temporal_source_sequence);
+          } else {
+            at_present.control_mask_present_estimated_depth = nullptr;
+          }
+        }
         if (estimate_nr && present != nullptr && !present->temporal_native_motion && slot.temporal_output.motion_ready) {
           at_present.temporal_confidence = slot.temporal_output.confidence;
         }
