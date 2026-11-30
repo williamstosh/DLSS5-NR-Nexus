@@ -29170,6 +29170,28 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
   } else {
     line << " source_plan[Unknown not_observed]";
   }
+  if (const auto frontend = standalone_xefg_frontend.load(std::memory_order_acquire); frontend != 0) {
+    const auto current = std::ranges::find_if(present_streams, [frontend](const auto& entry) {
+      return entry.second.temporal_registered_frontend == frontend;
+    });
+    if (current != present_streams.end() && current->second.temporal_xefg_ui) {
+      const auto& facts = *current->second.temporal_xefg_ui;
+      const auto& submission = facts.submission;
+      line << " independent_xefg[epoch=" << submission.source_epoch << " sequence=" << submission.source_sequence
+           << " present_id=" << submission.present_id
+           << " input_state=" << static_cast<unsigned>(facts.input)
+           << " camera_stage=" << static_cast<unsigned>(facts.camera_read.stage)
+           << " fit_code=" << static_cast<unsigned>(facts.camera_read.fit_code)
+           << " camera_inliers=" << facts.camera_read.held_out_inliers
+           << " sdk_result=" << static_cast<int>(submission.sdk_result)
+           << " present_result=0x" << std::hex << static_cast<uint32_t>(submission.present_result) << std::dec;
+      if (submission.present_status_valid) {
+        line << " sdk_present=" << submission.sdk_present.framesPresented
+             << " sdk_fg_result=" << static_cast<int>(submission.sdk_present.frameGenResult);
+      }
+      line << " queued_outputs=" << facts.sdk_frames_queued << " not_displayed_measurement=1]";
+    }
+  }
   if (native_dlaa_enabled.load(std::memory_order_relaxed) != 0) {
     const auto current = std::ranges::max_element(present_streams, {},
         [](const auto& entry) { return entry.second.dlaa.owner_attempt; });

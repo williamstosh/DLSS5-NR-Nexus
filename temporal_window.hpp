@@ -1267,8 +1267,15 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     if (!fg::PinRuntimeCallback() || !fg::xefg::ReserveStandaloneImages(frame_generation_path.c_str(), latency_path.c_str())) {
       return WindowResult::FAILED;
     }
-    const auto created = standalone_xefg_present::Create(window, options, owner, output);
-    if (created != WindowResult::READY) fg::xefg::ReleaseStandaloneImages();
+    std::optional<xefg_swapchain_result_t> initialization;
+    const auto created = standalone_xefg_present::Create(window, options, owner, output, &initialization);
+    if (created != WindowResult::READY) {
+      fg::xefg::ReleaseStandaloneImages();
+      GuardHook([&] {
+        Log(reshade::log::level::warning, "Independent XeFG initialization: "
+            + (initialization ? "SDK result " + std::to_string(*initialization) : "SDK initialization was not reached"));
+      });
+    }
     return created;
   } catch (...) {
     return WindowResult::FAILED;
@@ -1309,8 +1316,27 @@ inline HRESULT CreateIndependentDxgi(
       || request->device_or_queue == nullptr || !temporal_callbacks_active.load(std::memory_order_acquire)
       || !hooks_enabled.load(std::memory_order_relaxed)) return S_FALSE;
   const bool use_xefg = independent_dxgi_backend.load(std::memory_order_relaxed) == 1;
+  const auto report = [&](const char* outcome) {
+    if (!use_xefg) return;
+    GuardHook([&] {
+      const auto& description = *request->description;
+      std::ostringstream message;
+      message << "Independent XeFG startup: window=" << request->window << ' '
+              << description.Width << 'x' << description.Height << " format=" << description.Format
+              << " outcome=" << outcome;
+      Log(reshade::log::level::info, message.str());
+    });
+  };
   const auto decline = [&](Startup reason) {
     if (request->startup != nullptr) *request->startup = {.outcome = reason, .engine = (use_xefg ? 1u : 0u)};
+    switch (reason) {
+      case Startup::MISSING_COMPONENTS: report("missing_components"); break;
+      case Startup::UNSUPPORTED: report("unsupported"); break;
+      case Startup::FAILED: report("failed"); break;
+      case Startup::EXTERNAL_PENDING: report("external_path_pending"); break;
+      case Startup::NOT_REQUESTED: report("not_requested"); break;
+      default: break;
+    }
     return S_FALSE;
   };
   if (independent_fg_enabled.load(std::memory_order_relaxed) == 0) return decline(Startup::NOT_REQUESTED);
@@ -1415,6 +1441,7 @@ inline HRESULT CreateIndependentDxgi(
     (*output)->SetPrivateData(kIndependentFrontendEngine, sizeof(installed_engine), &installed_engine);
     if (use_xefg) {
       standalone_xefg_frontend.store(reinterpret_cast<uintptr_t>(*output), std::memory_order_release);
+      report(queue != nullptr ? "attached_dx12" : "attached_dx11");
     }
     // A host may unregister the add-on while an application still owns the
     // frontend. The companion supplies a process-local lease for that vtable,

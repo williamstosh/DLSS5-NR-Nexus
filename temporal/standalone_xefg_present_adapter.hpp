@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <span>
 
 #include "standalone_xefg_dx12.hpp"
@@ -105,7 +106,9 @@ inline void TranslateReceipt(Owner& owner, const sdk::Receipt& native) {
 }
 
 inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
-                           void** context, IDXGISwapChain4** output) noexcept {
+                           void** context, IDXGISwapChain4** output,
+                           std::optional<xefg_swapchain_result_t>* initialization = nullptr) noexcept {
+  if (initialization != nullptr) initialization->reset();
   if (context == nullptr || output == nullptr) return WindowResult::INVALID_INPUT;
   *context = nullptr;
   *output = nullptr;
@@ -123,6 +126,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
     if (FAILED(info->factory->QueryInterface(IID_PPV_ARGS(&factory)))) return WindowResult::INVALID_INPUT;
     const auto result = owner->window.Initialize({.runtime = runtime, .queue = info->queue, .factory = factory.Get(), .window = info->window, .description = *info->description, .fullscreen = info->fullscreen, .color_space = info->color_space, .maximum_interpolations = options.maximum_interpolations, .inverted_depth = options.inverted_depth, .motion_in_ndc = options.motion_in_ndc, .motion_contains_jitter = options.motion_contains_jitter, .premultiplied_ui = options.premultiplied_ui, .ui_mode = options.ui_mode, .observe_base = &ObserveBase, .observer_context = owner.get(), .settings = options.settings, .quiesce_xell_gpu = options.quiesce_xell_gpu, .xell_context = options.context, .device_identity = options.device_identity, .device_depth_shader = options.device_depth_shader});
     owner->diagnostics.initialization_result = result;
+    if (initialization != nullptr) *initialization = result;
     if (result < 0) return WindowResult::FAILED;
     owner->diagnostics.settings = owner->window.ReadSettings();
     owner->diagnostics.low_latency_enabled = owner->diagnostics.settings.xell_low_latency_configured;
