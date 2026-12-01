@@ -22228,7 +22228,9 @@ inline void GuardHook(Work&& work) noexcept {
 inline HRESULT STDMETHODCALLTYPE HookedNativeCmdClose(ID3D12GraphicsCommandList* list) {
   const auto result = reinterpret_cast<HRESULT (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*)>(
       real_native_cmd_close)(list);
-  GuardHook([&] { submission::ObserveCommandListClose(list); });
+  if (SUCCEEDED(result)) {
+    GuardHook([&] { submission::ObserveCommandListClose(list); });
+  }
   return result;
 }
 
