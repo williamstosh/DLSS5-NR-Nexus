@@ -221,6 +221,10 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         if (submitted) {
           stream.standalone_guides.native_depth_source = StandaloneDepthIdentity(observed->surface.depth_resource);
           stream.standalone_guides.native_depth_convention_known = native_depth_known || stream.standalone_camera.has_value();
+          if (native_depth_known && native_motion != nullptr) {
+            PublishStandaloneStreamlineCamera11(stream, StandaloneStreamlineCamera11(stream, native_guides),
+                                                stream.standalone_guides, request.epoch, request.sequence);
+          }
         }
         if (FAILED(result) || !submitted) return;
       }

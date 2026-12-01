@@ -1672,6 +1672,7 @@ struct StreamlineOutputContext {
   bool source_ambiguous = false;
   std::shared_ptr<StreamlineCameraFrame> camera;
   bool camera_source_observed = false;
+  bool camera_source_dx11 = false;
 };
 inline thread_local StreamlineOutputContext streamline_output_context;
 
@@ -26347,7 +26348,8 @@ inline sl::Result HookedStreamlineEvaluate(
       }
     }
     const auto result = forward();
-    if (result == sl::Result::eOk && context.camera && context.camera_source_observed && context.source && !context.source_ambiguous
+    if (result == sl::Result::eOk && context.camera && context.camera_source_observed
+        && (context.source || context.camera_source_dx11) && !context.source_ambiguous
         && context.frame == static_cast<uint32_t>(frame)) {
       RuntimeLock lock(runtime_mutex);
       const auto viewport = streamline_viewports.find(*context.viewport);

@@ -2537,18 +2537,19 @@ inline void CaptureAdaptivePresentSource(ID3D12GraphicsCommandList* list,
 // the context orders each capture before every present that reads it.  A
 // deferred context would order nothing and captures nothing (Optional then
 // runs the present on neutral guides, Required declines it).
-inline void CapturePresentGuides11(
+inline bool CapturePresentGuides11(
     ID3D11DeviceContext* context,
     const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* parameters,
-    const BridgeSrAttempt& sr_attempt) {
+    const BridgeSrAttempt& sr_attempt, bool require_camera) {
   const bool nr_wants_guides = enabled.load(std::memory_order_relaxed) && (screenshot::WantsFinalPresent()
       || diagnostics::GuideMode(debug_guide_mode.load(std::memory_order_relaxed),
                                 present_guides.load(std::memory_order_relaxed)) != kPresentGuidesNever);
   const bool standalone_only = !nr_wants_guides;
-  const auto frontend = (standalone_only ? standalone_xefg_frontend.load(std::memory_order_acquire) : 0);
-  if (standalone_only && (frontend == 0 || sr_attempt.sequence == 0
-                          || independent_fg_enabled.load(std::memory_order_relaxed) == 0)) return;
+  const bool require_owner = standalone_only || require_camera;
+  const auto frontend = (require_owner ? standalone_xefg_frontend.load(std::memory_order_acquire) : 0);
+  if (require_owner && (frontend == 0 || sr_attempt.sequence == 0
+                        || independent_fg_enabled.load(std::memory_order_relaxed) == 0)) return false;
   if (context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED) {
     static bool said = false;  // runtime_mutex
     if (!std::exchange(said, true)) {
@@ -2556,7 +2557,7 @@ inline void CapturePresentGuides11(
                  "a Direct3D 11 DLSS evaluate on a deferred context lends the"
                  " present no guides");
     }
-    return;
+    return false;
   }
   const auto texture = [parameters](const char* key) -> ID3D11Texture2D* {
     ID3D11Resource* const resource = bridge::GetD3D11Resource(parameters, key);
@@ -2569,17 +2570,17 @@ inline void CapturePresentGuides11(
   ID3D11Texture2D* motion = texture(NVSDK_NGX_Parameter_MotionVectors);
   ID3D11Texture2D* depth = texture(NVSDK_NGX_Parameter_Depth);
   ID3D11Texture2D* const output = texture(NVSDK_NGX_Parameter_Output);
-  if ((!standalone_only && motion == nullptr && depth == nullptr) || output == nullptr) return;
+  if ((!standalone_only && motion == nullptr && depth == nullptr) || output == nullptr) return false;
   const auto output_resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output));
   const auto capture_output = output_framerate::FindPresentOutput(0, output_resource);
   const auto source = features.find(handle);
   const bool identified_sr = sr_attempt.sequence != 0 && source != features.end()
       && EditReuseSourceConfirmed(handle, source->second)
       && source->second.source_generation == sr_attempt.generation && source->second.sr_sequence == sr_attempt.sequence;
-  if (standalone_only) {
+  if (require_owner) {
     const auto owner = output_framerate::MatchNativeSwapchain(frontend);
     if (!owner || !identified_sr
-        || owner != output_framerate::FindPresentColorOwnerForRoute(capture_output)) return;
+        || owner != output_framerate::FindPresentColorOwnerForRoute(capture_output)) return false;
   }
   D3D11_TEXTURE2D_DESC motion_desc = {};
   D3D11_TEXTURE2D_DESC depth_desc = {};
@@ -2593,7 +2594,7 @@ inline void CapturePresentGuides11(
   }
   for (const auto& [resource, desc] : {std::pair{&motion, &motion_desc}, std::pair{&depth, &depth_desc}}) {
     if (*resource != nullptr && (desc->ArraySize != 1 || desc->SampleDesc.Count != 1)) {
-      if (!standalone_only) return;
+      if (!standalone_only) return false;
       *resource = nullptr;
     }
   }
@@ -2602,20 +2603,33 @@ inline void CapturePresentGuides11(
   const bridge::ParameterView view(parameters, nullptr);
   FeatureState contract = DeriveFeatureState(&view);
   if (!CompletePresentContract(handle, color_desc.Width, color_desc.Height, &contract)) {
-    return;
+    return false;
   }
+  const auto& receipt = sr_attempt.camera;
+  const bool camera_matches = require_camera && receipt && receipt->constants && !receipt->pending_write
+      && receipt->configuration == configuration_generation.load(std::memory_order_relaxed)
+      && output == sr_attempt.output && motion != nullptr && motion == sr_attempt.motion
+      && depth != nullptr && depth == sr_attempt.depth
+      && contract.has_jitter && receipt->constants->jitter_x == contract.jitter_x
+      && receipt->constants->jitter_y == contract.jitter_y
+      && GetInt(&view, NVSDK_NGX_Parameter_Reset, -1) == static_cast<int32_t>(receipt->constants->reset)
+      && receipt->constants->depth_inverted == ((contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0)
+      && receipt->constants->motion_jittered == ((contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0)
+      && !contract.output_subrects_enabled && contract.output_x == 0 && contract.output_y == 0
+      && contract.declared_output_width == output_desc.Width && contract.declared_output_height == output_desc.Height;
+  if (require_camera && !camera_matches) return false;
   PresentGuideSet* const target = NextPresentCaptureSet();
-  if (target == nullptr) return;
+  if (target == nullptr) return false;
   ID3D11DeviceContext* native = context;
   renodx::utils::directx::NativeFromReShadeProxy(&native);
   ID3D11Device* device = nullptr;
   native->GetDevice(&device);
-  if (device == nullptr) return;
+  if (device == nullptr) return false;
   const void* const device_identity = renodx::utils::directx::NativeIdentity(device);
-  if (standalone_only && (capture_output.device != reinterpret_cast<uintptr_t>(device_identity)
+  if (require_owner && (capture_output.device != reinterpret_cast<uintptr_t>(device_identity)
                           || source->second.source_device11_identity.Get() != device_identity)) {
     device->Release();
-    return;
+    return false;
   }
   target->serial = 0;
   const auto ensure_clone = [&](ID3D11Texture2D** clone, const D3D11_TEXTURE2D_DESC& source) {
@@ -2650,9 +2664,9 @@ inline void CapturePresentGuides11(
   const bool motion_cloned = motion == nullptr || ensure_clone(&target->motion11, motion_desc);
   const bool depth_cloned = (motion_cloned || standalone_only)
       && (depth == nullptr || ensure_clone(&target->depth11, depth_desc));
-  if (!standalone_only && (!motion_cloned || !depth_cloned)) {
+  if ((!standalone_only || require_camera) && (!motion_cloned || !depth_cloned)) {
     device->Release();
-    return;
+    return false;
   }
   if (!motion_cloned) motion = nullptr;
   if (!depth_cloned) depth = nullptr;
@@ -2665,6 +2679,7 @@ inline void CapturePresentGuides11(
     native->GetPredication(&predicate, &predicate_value);
   }
   const bool suspend_predication = standalone_only && predicate != nullptr;
+  if (require_camera && predicate != nullptr && !suspend_predication) return false;
   if (suspend_predication) {
     native->SetPredication(nullptr, FALSE);
   }
@@ -2691,12 +2706,43 @@ inline void CapturePresentGuides11(
     target->sr_sequence = sr_attempt.sequence;
     target->sr_configuration = configuration_generation.load(std::memory_order_relaxed);
     target->sr_context = renodx::utils::directx::NativeIdentity(native);
+    if (camera_matches && target->native_motion_source != 0 && target->native_depth_source != 0) {
+      target->streamline_camera = receipt;
+    }
   }
+  return target->streamline_camera != nullptr;
 }
 
 inline void CapturePresentGuides11(ID3D11DeviceContext* context, const NVSDK_NGX_Handle* handle,
                                   const NVSDK_NGX_Parameter* parameters) {
   CapturePresentGuides11(context, handle, parameters, BridgeSrAttempt{});
+}
+
+// The caller has selected the actual SR capture for this application S.
+inline std::shared_ptr<const StreamlineCameraFrame> StandaloneStreamlineCamera11(
+    const PresentStream& stream, const PresentGuideSet* native_guides) {
+  if (native_guides == nullptr || native_guides->motion11 == nullptr || native_guides->depth11 == nullptr
+      || !stream.standalone_source.complete_scene) return {};
+  const auto& camera = native_guides->streamline_camera;
+  const auto& current = stream.temporal_source.pair.current;
+  if (!camera || !camera->confirmed || !camera->constants || camera->pending_write
+      || camera->captured_ns <= stream.standalone_source_begin_ns || camera->captured_ns > native_guides->captured_ns
+      || camera->configuration != configuration_generation.load(std::memory_order_relaxed)
+      || native_guides->sr_source.resource_generation != stream.application_output.generation
+      || stream.standalone_source.source_epoch != stream.temporal_epoch
+      || stream.standalone_source.source_sequence != current.source.sequence
+      || current.region.x != 0 || current.region.y != 0
+      || current.region.width != native_guides->output_width || current.region.height != native_guides->output_height) return {};
+  return camera;
+}
+
+inline void PublishStandaloneStreamlineCamera11(PresentStream& stream,
+    const std::shared_ptr<const StreamlineCameraFrame>& camera, const temporal_backend::client::Delivery& delivery,
+    uint64_t epoch, uint64_t sequence) {
+  if (!camera || !delivery.HasGuides(epoch, sequence) || delivery.native_depth_source == 0
+      || !delivery.native_depth_convention_known || delivery.motion_source != temporal_backend::MotionSourceDx12::NATIVE) return;
+  stream.standalone_explicit_camera = {.camera = camera, .frame = {epoch, sequence},
+      .fence = delivery.fence.Get(), .value = delivery.value, .native_depth = delivery.native_depth_source};
 }
 
 // The Windows SDR white level of the display the swapchain presents to, in
@@ -6966,6 +7012,7 @@ inline void RunPresentPath(
   target.temporal_native_motion = guides != nullptr && (d3d11 ? guides->motion11 != nullptr : guides->motion != nullptr);
   target.temporal_native_depth = guides != nullptr && (d3d11 ? guides->depth11 != nullptr : guides->depth != nullptr);
   target.temporal_native_depth_source = (guides != nullptr ? guides->native_depth_source : 0);
+  std::shared_ptr<const StreamlineCameraFrame> dx11_camera;
   if (d3d11 && target.temporal_xefg_camera && target.temporal_native_depth) {
     const auto* actual_guides = SelectStandaloneNativeGuides(stream, back11,
         renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(queue->get_native())), true);
@@ -6983,6 +7030,7 @@ inline void RunPresentPath(
           && created->second.declared_output_height == back_height) {
         target.temporal_native_jitter_uv =
             std::array{contract.jitter_x / contract.input_width, contract.jitter_y / contract.input_height};
+        dx11_camera = StandaloneStreamlineCamera11(stream, actual_guides);
       }
     }
   }
@@ -7052,6 +7100,8 @@ inline void RunPresentPath(
     lock.emplace(runtime_mutex);
     if (target.temporal_delivery != nullptr) {
       target.temporal_delivery->edited = written_color.pass_count != 0;
+      PublishStandaloneStreamlineCamera11(stream, dx11_camera, *target.temporal_delivery,
+                                          target.temporal_source_generation, target.temporal_source_sequence);
     }
     RememberOrdinaryMonitorColor(monitor_attempt, target.adaptive_output, written_color);
     gap.ran = true;

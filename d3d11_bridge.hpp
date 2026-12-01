@@ -1640,11 +1640,13 @@ struct BridgeSrAttempt {
   ID3D11Resource* motion = nullptr;
   ID3D11Resource* depth = nullptr;
   ID3D11Resource* exposure = nullptr;
+  std::shared_ptr<const StreamlineCameraFrame> camera;
 };
 
 // The guide pool is defined after the bridge's NGX hooks.
-inline void CapturePresentGuides11(ID3D11DeviceContext* context, const NVSDK_NGX_Handle* handle,
-                                  const NVSDK_NGX_Parameter* parameters, const BridgeSrAttempt& sr_attempt);
+inline bool CapturePresentGuides11(ID3D11DeviceContext* context, const NVSDK_NGX_Handle* handle,
+                                  const NVSDK_NGX_Parameter* parameters, const BridgeSrAttempt& sr_attempt,
+                                  bool require_camera = false);
 
 inline bool RunBridge(ID3D11DeviceContext* context,
                       const NVSDK_NGX_Handle* handle,
@@ -2799,12 +2801,14 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     return real();
   }
   BridgeSrAttempt sr_attempt;
+  bool captured_camera_guides = false;
   std::optional<BridgeDeviceLock> sr_section;
   // Preserve device section -> NGX turn. In the ready Upscaled route the
   // same section also prevents a later SR from overwriting our inputs.
   const auto call_real = [&](bool keep_section = false) {
     sr_section.emplace(context);
     bool ordered_sr = false;
+    bool observe_camera = false;
     if (handle != nullptr && parameters != nullptr && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
       Microsoft::WRL::ComPtr<ID3D11Device> device;
       context->GetDevice(&device);
@@ -2817,14 +2821,27 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
         // the sequence to NR only after success. A failure leaves a gap.
         sr_attempt = {.generation = source->second.source_generation, .sequence = ++source->second.sr_sequence};
         ordered_sr = keep_section && source->second.source_feature == kFeatureDlss;
+        observe_camera = source->second.source_feature == kFeatureDlss
+            && sr_section->OwnsSection() && streamline_output_context.camera != nullptr;
       }
     }
     const NVSDK_NGX_Result result = real();
-    if (NVSDK_NGX_SUCCEED(result) && ordered_sr) {
+    if (NVSDK_NGX_SUCCEED(result) && (ordered_sr || observe_camera)) {
       sr_attempt.output = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Output);
       sr_attempt.motion = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_MotionVectors);
       sr_attempt.depth = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Depth);
       sr_attempt.exposure = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_ExposureTexture);
+    }
+    if (NVSDK_NGX_SUCCEED(result) && observe_camera) {
+      auto& source = streamline_output_context;
+      if (std::exchange(source.camera_source_observed, true)) {
+        source.camera.reset();
+      } else if (sr_attempt.output != nullptr && sr_attempt.motion != nullptr && sr_attempt.depth != nullptr) {
+        sr_attempt.camera = source.camera;
+        RuntimeLock lock(runtime_mutex);
+        GuardHook([&] { captured_camera_guides = CapturePresentGuides11(context, handle, parameters, sr_attempt, true); });
+        source.camera_source_dx11 = captured_camera_guides;
+      }
     }
     if (NVSDK_NGX_FAILED(result) && ordered_sr && sr_attempt.sequence != 0
         && edit_reuse_enabled.load() && monitor_requested.load()) {
@@ -2911,7 +2928,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     return result;
   }
   if (!enabled.load()) {
-    if (standalone_xefg_frontend.load(std::memory_order_acquire) != 0
+    if (!captured_camera_guides && standalone_xefg_frontend.load(std::memory_order_acquire) != 0
         && independent_fg_enabled.load(std::memory_order_relaxed) != 0
         && sr_attempt.sequence != 0) {
       const BridgeDeviceLock device_lock(context);
@@ -2946,13 +2963,15 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     }
     if (PresentTakesEvaluate()) {
       ngx11_dlss_evaluate_seen.store(true, std::memory_order_relaxed);
-      GuardHook([&] {
-        if (device_lock.OwnsSection() && sr_attempt.sequence != 0) {
-          CapturePresentGuides11(context, handle, parameters, sr_attempt);
-        } else {
-          CapturePresentGuides11(context, handle, parameters);
-        }
-      });
+      if (!captured_camera_guides) {
+        GuardHook([&] {
+          if (device_lock.OwnsSection() && sr_attempt.sequence != 0) {
+            CapturePresentGuides11(context, handle, parameters, sr_attempt);
+          } else {
+            CapturePresentGuides11(context, handle, parameters);
+          }
+        });
+      }
       CountNrDecline(NrDeclineReason::kPresentHook);
       return result;
     }
