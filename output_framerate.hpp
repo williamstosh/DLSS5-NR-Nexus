@@ -46,6 +46,52 @@ inline const char* ReasonText(Reason reason) {
   }
 }
 
+// Independent FG rates measure accepted presentation, not physical scanout.
+// A producer supplies a new cumulative reading even when the value is equal.
+struct AcceptedOutputRate {
+  static constexpr int64_t WINDOW_NS = 200'000'000;
+  static constexpr int64_t STALE_NS = 250'000'000;
+  struct Reading {
+    uint64_t count = 0;
+    int64_t time_ns = 0;
+  };
+  std::array<Reading, 32> readings{};
+  size_t head = 0, size = 0;
+
+  void Observe(uint64_t count, int64_t now) noexcept {
+    if (now <= 0) return;
+    if (size != 0) {
+      const auto& previous = readings[(head + size - 1) % readings.size()];
+      if (now <= previous.time_ns) return;
+      if (count < previous.count || now - previous.time_ns > STALE_NS) {
+        head = size = 0;
+      }
+    }
+    while (size > 1 && now - readings[(head + 1) % readings.size()].time_ns >= WINDOW_NS) {
+      head = (head + 1) % readings.size();
+      --size;
+    }
+    if (size == readings.size()) {
+      // Keep the anchor until it can be advanced without shortening the
+      // observation window. The normal owner poll is much less frequent.
+      --size;
+    }
+    readings[(head + size) % readings.size()] = {.count = count, .time_ns = now};
+    ++size;
+  }
+
+  std::optional<double> Read(int64_t now) const noexcept {
+    if (size < 2) return {};
+    const auto& first = readings[head];
+    const auto& last = readings[(head + size - 1) % readings.size()];
+    const auto span = last.time_ns - first.time_ns;
+    if (span < WINDOW_NS || span > WINDOW_NS + STALE_NS
+        || now < last.time_ns || now - last.time_ns > STALE_NS) return {};
+    return static_cast<double>(last.count - first.count) * 1'000'000'000. / static_cast<double>(span);
+  }
+};
+
+
 // Keep accepted output counts separate from clocked display events.
 struct PresenterCadence {
   static constexpr int64_t SAMPLE_NS = 250'000'000;

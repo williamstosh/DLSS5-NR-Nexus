@@ -14,6 +14,30 @@ void RunOutputFramerateCases(const Check& check) {
   constexpr int64_t start = 1'000'000'000;
   constexpr int64_t step = 10'000'000;
   {
+    rate::AcceptedOutputRate accepted;
+    constexpr int64_t tick = 50'000'000;
+    accepted.Observe(0, start);
+    accepted.Observe(4, start + tick);
+    accepted.Observe(8, start + tick * 2);
+    accepted.Observe(12, start + tick * 3);
+    check(!accepted.Read(start + tick * 3), "accepted output warms on its own clock");
+    accepted.Observe(16, start + tick * 4);
+    check(accepted.Read(start + tick * 4) == 80., "accepted output includes all cumulative increments");
+    accepted.Observe(18, start + tick * 5);
+    check(accepted.Read(start + tick * 5) == 70., "an asynchronous tail contributes without another app Present");
+    accepted.Observe(18, start + tick * 6);
+    accepted.Observe(18, start + tick * 7);
+    accepted.Observe(18, start + tick * 8);
+    accepted.Observe(18, start + tick * 9);
+    check(accepted.Read(start + tick * 9) == 0., "repeated successful polls prove that accepted output stopped");
+    (void)accepted.Read(start + tick * 12);
+    check(!accepted.Read(start + tick * 15), "rereading a cached zero cannot renew its validity");
+    accepted.Observe(1, start + tick * 10);
+    check(!accepted.Read(start + tick * 10), "counter rollback resets the accepted-output baseline");
+    accepted = {};
+    check(!accepted.Read(start + tick * 11), "replacement owner does not inherit any accepted output");
+  }
+  {
     // Two IDs between samples say how many were submitted, not which became
     // visible. Only an observed sequence without missing IDs counts display.
     rate::PresenterCadence counters;
