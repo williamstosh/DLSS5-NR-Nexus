@@ -1529,6 +1529,8 @@ inline const vulkan_backend::Services PRESENT_SERVICES{
               std::unique_lock calls(window->calls, std::try_to_lock);
               if (calls.owns_lock() && window->accepting) {
                 CollectDisabledVulkanDlaa(window.get(), queue);
+                std::unique_lock lock(window->native_guides_mutex);
+                window->dlaa_receipt = {};
               }
             }
           }
