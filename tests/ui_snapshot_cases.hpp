@@ -515,6 +515,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         auto& stream = entry->second;
         stream.application_output = fg_runtime->output;
         stream.temporal_fg_owner = true;
+        if (fg_monitor_snapshot) stream.temporal_registered_frontend = fg_runtime->output.swapchain;
         stream.temporal_fg_status = renodx::addons::dlss5::temporal_backend::WindowResult::WARMING;
         stream.temporal_fg_status_ns = now;
         stream.temporal_fg_ui = {.current_output = true, .owner = fg_panel::Owner::NEXUS_FSR,
@@ -522,7 +523,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                  .installed_engine = fg_panel::Engine::AMD_FSR, .enabled = true};
       }
       if (fg_monitor_snapshot) {
-        // Supply application presents only. This cannot fabricate generated scans.
+        // The application cadence is available while the owner's accepted rate is still warming up.
         for (int index = 96; index >= 0; --index) {
           fixture_rate::ObservePresent(fg_runtime->output, now - index * 22'222'222LL);
         }
@@ -1145,24 +1146,32 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                     "synthetic AMD-owned DX12 window, no generation or display evidence";
     } else if (fg_monitor_snapshot) {
       const auto* monitor = ImGui::FindWindowByName("###nr_runtime_monitor");
-      const auto& summary = runtime::monitor_snapshot.monitor.summary;
+      const auto& inputs = runtime::monitor_snapshot.monitor;
+      const auto& summary = inputs.summary;
+      const auto base = fixture_rate::Read(fg_runtime->output, runtime::SteadyNowNs());
       check(monitor != nullptr && monitor->Active && !runtime::ui_monitor_was_interactive,
             "the actual F11 monitor draws passively while Home is closed");
-      check(std::string_view(summary.fps_label) == "Game FPS" && summary.fps == "45"
+      check(base.available && base.source == fixture_rate::Source::PRESENT && std::lround(base.fps) == 45,
+            "the F11 fixture has measured application cadence while the independent owner warms up");
+      check(inputs.output_rates.accepted_output_owner && !inputs.output_rates.accepted_output_fps.has_value()
+                && inputs.output_rates.displayed == 0. && inputs.output_rates.sdk_estimate == 0.,
+            "the independent owner has no accepted, displayed or SDK rate sample");
+      check(std::string_view(summary.fps_label) == "Game FPS" && summary.fps.empty()
+                && std::string_view(summary.fps_tip) == "Submitted FPS"
                 && summary.fg == ui::Tr("Pending confirmation")
                 && summary.fg_tip.find(ui::Tr("Waiting for first valid frame")) != std::string::npos,
-            "45 application FPS is separate from unmeasured output in the actual monitor");
-      for (const char* expected : {ui::Tr("Game FPS"), "45", ui::Tr("Pending confirmation")}) {
+            "the actual F11 monitor leaves the independent accepted rate pending during warm-up");
+      for (const char* expected : {ui::Tr("Game FPS"), "—", ui::Tr("Pending confirmation")}) {
         check(std::ranges::any_of(rendered_text, [&](const auto& text) {
           return text.window == monitor && text.text == expected;
-        }), "F11 renders the base-frame label, rate and honest FG state");
+        }), "F11 renders the Game FPS label, unmeasured rate and warming status");
       }
       check(std::ranges::none_of(rendered_text, [&](const auto& text) {
-        return text.window == monitor && (text.text == "90" || text.text == ui::Tr("Displayed output FPS")
+        return text.window == monitor && (text.text == "45" || text.text == "90" || text.text == ui::Tr("Displayed output FPS")
             || text.text.starts_with(ui::Tr("Submitted FPS")) || text.text == ui::Tr("Motion vectors"));
-      }), "F11 shows neither a made-up display rate, separate submissions, nor the menu-only motion provenance");
-      interaction = "production passive OnHudOverlay with synthetic 45 FPS application cadence and no output-display "
-                    "receipts; no actual FG or game performance claim";
+      }), "F11 keeps application cadence, unmeasured output and menu-only details out of the accepted rate readout");
+      interaction = "production passive OnHudOverlay with synthetic 45 FPS application cadence and an independent "
+                    "owner with no accepted or displayed rate sample";
     }
     if (updates_snapshot) {
       interaction = "production update panel; synthetic update state without network or file actions";
@@ -1941,7 +1950,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                      {"current_engine", "AMD FSR"}, {"observed_display", false}};
     } else if (fg_monitor_snapshot) {
       entry["checks"]["base_fps_without_display_claim"] = true;
-      entry["frame_generation"] = {{"synthetic", true}, {"application_fps", 45}, {"observed_display", false}};
+      entry["checks"]["accepted_rate_pending"] = true;
+      entry["frame_generation"] = {{"synthetic", true}, {"application_fps", 45},
+                                     {"observed_accepted_output", false}, {"observed_display", false}};
     }
     if (round_seven) {
       entry["editor"] = {{"passes", scenario.passes}, {"selected_pass", scenario.selected_pass + 1},
