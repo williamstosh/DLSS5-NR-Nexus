@@ -109,8 +109,8 @@
       ],
       "commands": [],
       "producer": "The ordinary loader reads the saved DXGI engine, Intel interpolation count and output FPS preference.",
-      "consumer": "The existing Intel frontend uses the requested count and converts output FPS to its minimum interval in microseconds.",
-      "success": "The paired software tests observe the engine, count and interval mapping, the same owner acceptance and retirement behavior, and the signed jitter values passed to Intel frame constants.",
+      "consumer": "The Intel frontend uses the requested count and converts output FPS to its minimum interval in microseconds. Its D3D11 latency handle exposes the accepted queue capacity before the first base frame, then relays actual SDK readiness.",
+      "success": "The paired software tests observe the engine, count and interval mapping, the same owner acceptance and retirement behavior, and the signed jitter values passed to Intel frame constants. Native D3D11 startup and resize qualify the application waitable handle separately.",
       "refusal": "A saved request does not certify a running Intel owner, SDK acceptance or an actual rate.",
       "fallback": "The existing window uses the appropriate runtime result and does not substitute a requested setting for observed output.",
       "sources": [
@@ -126,6 +126,8 @@
           "temporal/standalone_xefg_dx12.hpp",
           "runtime.xefgSwapChainSetNumInterpolatedFrames"
         ],
+        ["temporal/dx11_frontend.hpp", "class FrameLatencyBridge {"],
+        ["temporal/dx11_frontend.hpp", "frame_latency_bridge->EndResize(physical.Get(), result == S_OK)"],
         [
           "temporal/standalone_xefg_present_adapter.hpp",
           "inputs.camera.jitter_pixels.value_or("

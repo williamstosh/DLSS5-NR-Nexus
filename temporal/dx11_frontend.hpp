@@ -10,10 +10,12 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <shared_mutex>
 #include <utility>
 #include <vector>
@@ -88,6 +90,232 @@ struct CopySlot {
   uint64_t completed = 0;
 };
 
+class FrameLatencyBridge {
+  std::shared_mutex mutex;
+  std::shared_mutex source_mutex;
+  HANDLE app_ready = nullptr;
+  HANDLE sdk_ready = nullptr;
+  PTP_WAIT wait = nullptr;
+  LONG extra_capacity = 0, extra_consumed = 0, extra_published = 0;
+  bool watching = false, presenting = false, accepted_base = false;
+  bool resizing = false, resize_signal = false;
+  bool sdk_signaled = false, deferred_sdk_signal = false;
+  std::atomic_bool reacquire_source{false};
+
+  void PublishReady() {
+    // Coalesce pending readiness on the application semaphore. The SDK event
+    // is touched only by the thread pool's ordinary wait and by CloseHandle.
+    WaitForSingleObject(app_ready, 0);
+    ReleaseSemaphore(app_ready, 1, nullptr);
+  }
+
+  void PublishBootstrap() {
+    if (accepted_base || presenting || resizing || reacquire_source.load(std::memory_order_relaxed)
+        || !sdk_signaled || extra_published != 0) return;
+    // Stock DXGI's empty generation admits the accepted latency. XeFG supplies the first admission.
+    const LONG count = extra_capacity - extra_consumed;
+    if (count > 0 && ReleaseSemaphore(app_ready, count, nullptr)) {
+      extra_published = count;
+    }
+  }
+
+  void WithdrawBootstrap() {
+    // The first admission comes from the SDK. While the extra admissions are
+    // published, separate later signals so we can withdraw only the unused count.
+    LONG withdrawn = 0;
+    while (withdrawn < extra_published && WaitForSingleObject(app_ready, 0) == WAIT_OBJECT_0) {
+      ++withdrawn;
+    }
+    extra_consumed += extra_published - withdrawn;
+    extra_published = 0;
+    if (std::exchange(deferred_sdk_signal, false)) {
+      PublishReady();
+    }
+  }
+
+  void ObserveSdkReady() {
+    if (resizing) {
+      resize_signal = true;
+    } else if (extra_published != 0) {
+      deferred_sdk_signal = true;
+    } else {
+      PublishReady();
+      sdk_signaled = true;
+      PublishBootstrap();
+    }
+  }
+
+  static void CALLBACK OnReady(PTP_CALLBACK_INSTANCE, void* context, PTP_WAIT, TP_WAIT_RESULT) {
+    auto& bridge = *static_cast<FrameLatencyBridge*>(context);
+    std::unique_lock lock(bridge.mutex);
+    if (!bridge.watching) return;
+    bridge.ObserveSdkReady();
+    SetThreadpoolWait(bridge.wait, bridge.sdk_ready, nullptr);
+  }
+
+  // The caller holds source_mutex across the wait drain. The callback only takes mutex.
+  void RefreshSource(IDXGISwapChain4* physical, std::unique_lock<std::shared_mutex>& lock) {
+    const auto next = physical->GetFrameLatencyWaitableObject();
+    if (next == nullptr) {
+      // A committed resize can keep its previous live source until the SDK returns a handle again.
+      reacquire_source.store(sdk_ready != nullptr, std::memory_order_relaxed);
+      return;
+    }
+    if (sdk_ready != nullptr) {
+      // Keep the live wait when the SDK returns a new handle to the same event.
+      const auto compare = reinterpret_cast<decltype(&CompareObjectHandles)>(
+          GetProcAddress(GetModuleHandleW(L"KernelBase.dll"), "CompareObjectHandles"));
+      if (next == sdk_ready || (compare != nullptr && compare(sdk_ready, next))) {
+        if (next != sdk_ready) {
+          CloseHandle(next);
+        }
+        reacquire_source.store(false, std::memory_order_relaxed);
+        return;
+      }
+      watching = false;
+      SetThreadpoolWait(wait, nullptr, nullptr);
+      lock.unlock();
+      WaitForThreadpoolWaitCallbacks(wait, TRUE);
+      lock.lock();
+      CloseHandle(sdk_ready);
+      // Discard only readiness from the retired SDK event.
+      WaitForSingleObject(app_ready, 0);
+      sdk_signaled = false;
+      resize_signal = false;
+    }
+    sdk_ready = next;
+    reacquire_source.store(false, std::memory_order_relaxed);
+    watching = true;
+    SetThreadpoolWait(wait, sdk_ready, nullptr);
+  }
+
+ public:
+  ~FrameLatencyBridge() {
+    if (wait != nullptr) {
+      {
+        std::unique_lock lock(mutex);
+        watching = false;
+        SetThreadpoolWait(wait, nullptr, nullptr);
+      }
+      WaitForThreadpoolWaitCallbacks(wait, TRUE);
+      CloseThreadpoolWait(wait);
+    }
+    if (sdk_ready != nullptr) {
+      CloseHandle(sdk_ready);
+    }
+    if (app_ready != nullptr) {
+      CloseHandle(app_ready);
+    }
+  }
+
+  HRESULT Initialize() {
+    app_ready = CreateSemaphoreW(nullptr, 0, std::numeric_limits<LONG>::max(), nullptr);
+    if (app_ready == nullptr) return HRESULT_FROM_WIN32(GetLastError());
+    wait = CreateThreadpoolWait(&OnReady, this, nullptr);
+    if (wait == nullptr) return HRESULT_FROM_WIN32(GetLastError());
+    return S_OK;
+  }
+
+  HANDLE Get(IDXGISwapChain4* physical) {
+    std::unique_lock source_lock(source_mutex);
+    std::unique_lock lock(mutex);
+    HANDLE application_handle = nullptr;
+    const auto process = GetCurrentProcess();
+    if (!DuplicateHandle(process, app_ready, process, &application_handle, SYNCHRONIZE, FALSE, 0)) return nullptr;
+    if (sdk_ready == nullptr || (!resizing && reacquire_source.load(std::memory_order_relaxed))) {
+      RefreshSource(physical, lock);
+      PublishBootstrap();
+    }
+    if (sdk_ready == nullptr) {
+      CloseHandle(application_handle);
+      return nullptr;
+    }
+    return application_handle;
+  }
+
+  void ReacquireIfNeeded(IDXGISwapChain4* physical) {
+    if (!reacquire_source.load(std::memory_order_relaxed)) return;
+    std::unique_lock source_lock(source_mutex);
+    std::unique_lock lock(mutex);
+    if (!resizing && reacquire_source.load(std::memory_order_relaxed)) {
+      RefreshSource(physical, lock);
+      PublishBootstrap();
+    }
+  }
+
+  HRESULT SetMaximumLatency(IDXGISwapChain4* physical, UINT value) {
+    std::unique_lock lock(mutex);
+    const auto result = physical->SetMaximumFrameLatency(value);
+    if (result != S_OK) return result;
+    const LONG capacity = (value > 1 && value <= static_cast<UINT>(std::numeric_limits<LONG>::max())
+                               ? static_cast<LONG>(value - 1) : 0);
+    if (capacity != extra_capacity) {
+      if (!accepted_base) {
+        WithdrawBootstrap();
+      }
+      extra_capacity = capacity;
+      PublishBootstrap();
+    }
+    return result;
+  }
+
+  void BeginResize() {
+    std::unique_lock source_lock(source_mutex);
+    std::unique_lock lock(mutex);
+    resizing = true;
+    WithdrawBootstrap();
+  }
+
+  void EndResize(IDXGISwapChain4* physical, bool committed) {
+    std::unique_lock source_lock(source_mutex);
+    std::unique_lock lock(mutex);
+    if (!committed) {
+      resizing = false;
+      if (std::exchange(resize_signal, false)) {
+        ObserveSdkReady();
+      }
+      PublishBootstrap();
+      return;
+    }
+    extra_consumed = 0;
+    accepted_base = false;
+    UINT latency = 0;
+    if (extra_capacity > 0 && (FAILED(physical->GetMaximumFrameLatency(&latency))
+                              || latency != static_cast<UINT>(extra_capacity) + 1)) {
+      extra_capacity = 0;
+    }
+    if (sdk_ready != nullptr) {
+      RefreshSource(physical, lock);
+    }
+    const bool pending = WaitForSingleObject(app_ready, 0) == WAIT_OBJECT_0;
+    sdk_signaled = std::exchange(resize_signal, false) || pending;
+    if (sdk_signaled) {
+      ReleaseSemaphore(app_ready, 1, nullptr);
+    }
+    resizing = false;
+    PublishBootstrap();
+  }
+
+  void BeforePresent() {
+    std::unique_lock lock(mutex);
+    presenting = true;
+    if (!accepted_base) {
+      WithdrawBootstrap();
+    }
+  }
+
+  void AfterPresent(HRESULT result) {
+    std::unique_lock lock(mutex);
+    presenting = false;
+    if (result == S_OK) {
+      accepted_base = true;
+    } else {
+      // Only the withdrawn, unspent portion remains available after rejection.
+      PublishBootstrap();
+    }
+  }
+};
+
 class Frontend final : public IDXGISwapChain4 {
   std::shared_mutex frame_mutex;
   std::condition_variable_any frame_condition;
@@ -150,6 +378,7 @@ class Frontend final : public IDXGISwapChain4 {
   WindowFunctionsDx12 window_functions;
   void* window_owner = nullptr;
   ComPtr<IDXGISwapChain4> physical;
+  std::optional<FrameLatencyBridge> frame_latency_bridge;
   VisibleDisplayCadence display_cadence;
 
  public:
@@ -261,6 +490,15 @@ class Frontend final : public IDXGISwapChain4 {
     if (window_functions.create(&creation, &window_owner, &physical) != WindowResult::READY) {
       initialization = E_FAIL;
       return;
+    }
+    if ((description.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0) {
+      // Standalone XeFG records its fixed proxy buffer count when it creates the physical owner.
+      UINT fixed_count = 0, size = sizeof(fixed_count);
+      if (SUCCEEDED(physical->GetPrivateData(FIXED_BUFFER_COUNT_DXGI, &size, &fixed_count))
+          && size == sizeof(fixed_count) && fixed_count != 0) {
+        frame_latency_bridge.emplace();
+        if (FAILED(initialization = frame_latency_bridge->Initialize())) return;
+      }
     }
     initialization = S_OK;
     try {
@@ -602,6 +840,7 @@ class Frontend final : public IDXGISwapChain4 {
       std::unique_lock lock(frontends_mutex);
       frontends.erase(this);
     }
+    frame_latency_bridge.reset();
     display_cadence.Stop();
     ConfigureCallbacks({});
     const auto drained = WaitForCopies();
@@ -852,6 +1091,9 @@ class Frontend final : public IDXGISwapChain4 {
     if ((flags & DXGI_PRESENT_TEST) != 0) return window_functions.present(window_owner, sync, flags, nullptr);
     if (const auto removed = device11->GetDeviceRemovedReason(); FAILED(removed)) return removed;
     if (const auto removed = device12->GetDeviceRemovedReason(); FAILED(removed)) return removed;
+    if (frame_latency_bridge) {
+      frame_latency_bridge->ReacquireIfNeeded(physical.Get());
+    }
     if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0 && begin_resize_failed) return DXGI_ERROR_WAS_STILL_DRAWING;
     if (const auto result = RecoverWindow(); FAILED(result)) return result;
     if (application_buffers.empty() || application_buffers[0].texture == nullptr || scenes[0].image11 == nullptr
@@ -1078,7 +1320,14 @@ class Frontend final : public IDXGISwapChain4 {
       pending_gui_read = queued_gui_read && window_functions.prepare != &NexusTemporalPrepareWindowDx12;
       pending = true;
     }
+    auto* startup_latency = (frame_latency_bridge && application_sequence == 0 ? &*frame_latency_bridge : nullptr);
+    if (startup_latency != nullptr) {
+      startup_latency->BeforePresent();
+    }
     const auto result = window_functions.present(window_owner, pending_sync, pending_flags, &pending_receipt);
+    if (startup_latency != nullptr) {
+      startup_latency->AfterPresent(result);
+    }
     if (pending_gui_read) {
       // XeFG can acquire a deferred Tag slot in Present. End this borrow
       // after the actual call, even if its Present result requests a retry.
@@ -1226,6 +1475,9 @@ class Frontend final : public IDXGISwapChain4 {
     }
 
     const auto begin = BeginWindowChange();
+    if (SUCCEEDED(begin) && frame_latency_bridge) {
+      frame_latency_bridge->BeginResize();
+    }
     result = FAILED(begin) ? begin : physical->ResizeBuffers(output.BufferCount, output.Width, output.Height, output.Format, output.Flags);
     lock.lock();
     ClearApplicationAttempt();
@@ -1245,10 +1497,14 @@ class Frontend final : public IDXGISwapChain4 {
       ++generation;
       display_cadence.ClearAccepted();
     }
+    if (SUCCEEDED(begin) && frame_latency_bridge) {
+      frame_latency_bridge->EndResize(physical.Get(), result == S_OK);
+    }
     lock.unlock();
     if (FAILED(begin)) return begin;
-    const auto recovery = RecoverWindow();
-    return FAILED(result) ? result : FAILED(recovery) ? recovery : result;
+    // The physical Resize result is final. Present retries any pending window recovery.
+    RecoverWindow();
+    return result;
   }
   HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags,
                                            const UINT* nodes, IUnknown* const* queues) override {
@@ -1358,6 +1614,7 @@ class Frontend final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT value) override {
     std::shared_lock lock(frame_mutex);
     if ((description.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0) return DXGI_ERROR_INVALID_CALL;
+    if (frame_latency_bridge) return frame_latency_bridge->SetMaximumLatency(physical.Get(), value);
     return physical->SetMaximumFrameLatency(value);
   }
   HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT* value) override {
@@ -1368,6 +1625,7 @@ class Frontend final : public IDXGISwapChain4 {
   HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override {
     std::shared_lock lock(frame_mutex);
     if ((description.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0) return nullptr;
+    if (frame_latency_bridge) return frame_latency_bridge->Get(physical.Get());
     return physical->GetFrameLatencyWaitableObject();
   }
   HRESULT STDMETHODCALLTYPE SetMatrixTransform(const DXGI_MATRIX_3X2_F* value) override { return physical->SetMatrixTransform(value); }
