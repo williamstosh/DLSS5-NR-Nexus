@@ -1642,6 +1642,10 @@ struct BridgeSrAttempt {
   ID3D11Resource* exposure = nullptr;
 };
 
+// The guide pool is defined after the bridge's NGX hooks.
+inline void CapturePresentGuides11(ID3D11DeviceContext* context, const NVSDK_NGX_Handle* handle,
+                                  const NVSDK_NGX_Parameter* parameters, const BridgeSrAttempt& sr_attempt);
+
 inline bool RunBridge(ID3D11DeviceContext* context,
                       const NVSDK_NGX_Handle* handle,
                       const NVSDK_NGX_Parameter* parameters,
@@ -2448,6 +2452,11 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           auto& published = *present->temporal_delivery;
           published.context = slot.temporal;
           published.guides = slot.temporal_output;
+          published.native_depth = present->temporal_native_depth;
+          published.native_depth_inverted = present->temporal_native_depth_inverted;
+          published.native_depth_convention_known = present->temporal_native_depth;
+          published.native_depth_source = present->temporal_native_depth_source;
+          published.reset = present->temporal_reset;
           published.nvof = nvof_outcome;
           published.nvof_settings = nvof_settings;
           published.motion_source = used_motion_source;
@@ -2894,6 +2903,15 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     return result;
   }
   if (!enabled.load()) {
+    if (standalone_xefg_frontend.load(std::memory_order_acquire) != 0
+        && independent_fg_enabled.load(std::memory_order_relaxed) != 0
+        && sr_attempt.sequence != 0) {
+      const BridgeDeviceLock device_lock(context);
+      if (device_lock.OwnsSection()) {
+        RuntimeLock lock(runtime_mutex);
+        GuardHook([&] { CapturePresentGuides11(context, handle, parameters, sr_attempt); });
+      }
+    }
     CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
     return result;
   }
@@ -2920,7 +2938,13 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     }
     if (PresentTakesEvaluate()) {
       ngx11_dlss_evaluate_seen.store(true, std::memory_order_relaxed);
-      GuardHook([&] { CapturePresentGuides11(context, handle, parameters); });
+      GuardHook([&] {
+        if (device_lock.OwnsSection() && sr_attempt.sequence != 0) {
+          CapturePresentGuides11(context, handle, parameters, sr_attempt);
+        } else {
+          CapturePresentGuides11(context, handle, parameters);
+        }
+      });
       CountNrDecline(NrDeclineReason::kPresentHook);
       return result;
     }

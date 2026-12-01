@@ -4689,6 +4689,14 @@ inline void ReleaseStandaloneImages() noexcept {
   std::unique_lock lock(internal::install_mutex);
   internal::standalone_images = {};
 }
+
+inline bool OwnsStandaloneImage(HMODULE image) noexcept {
+  if (image == nullptr) return false;
+  std::shared_lock lock(internal::install_mutex, std::try_to_lock);
+  if (!lock.owns_lock()) return false;
+  const auto& owned = internal::standalone_images;
+  return image == owned.frame_generation_image || image == owned.latency_image;
+}
 inline void Poll(bool force_discovery = true) {
   if (internal::stopped.load(std::memory_order_acquire)) return;
   if (!internal::sdk_detours_enabled.load(std::memory_order_acquire)) return;

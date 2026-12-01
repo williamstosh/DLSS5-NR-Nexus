@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -62,9 +63,23 @@ struct BufferAllocation {
   ComPtr<IDXGISwapChain1> sdr_storage;
   std::vector<ApplicationBuffer> application_buffers;
   ComPtr<ID3D11Texture2D> raw_color;
+  ComPtr<ID3D11Texture2D> sequence_color;
   ComPtr<ID3D11ShaderResourceView> raw_view;
   std::array<SharedScene, 2> scenes;
   bool expand_bgra = false;
+};
+struct UnpredicatedCopies {
+  ID3D11DeviceContext* context;
+  ComPtr<ID3D11Predicate> predicate;
+  BOOL value = FALSE;
+
+  explicit UnpredicatedCopies(ID3D11DeviceContext* context) : context(context) {
+    context->GetPredication(&predicate, &value);
+    if (predicate != nullptr) context->SetPredication(nullptr, FALSE);
+  }
+  ~UnpredicatedCopies() {
+    if (predicate != nullptr) context->SetPredication(predicate.Get(), value);
+  }
 };
 struct CopySlot {
   ComPtr<ID3D12CommandAllocator> allocator;
@@ -91,25 +106,40 @@ class Frontend final : public IDXGISwapChain4 {
   ComPtr<ID3D11SamplerState> sampler;
   ComPtr<ID3D11RasterizerState> rasterizer;
   ComPtr<ID3D11Texture2D> raw_color;
+  ComPtr<ID3D11Texture2D> sequence_color;
   ComPtr<ID3D11ShaderResourceView> raw_view;
   ComPtr<IDXGISwapChain1> sdr_storage;
   std::vector<ApplicationBuffer> application_buffers;
   std::array<SharedScene, 2> scenes;
   SharedScene pre_effects;
   SharedScene host_gui_scene, host_gui_layer;
+  ComPtr<ID3D11Texture2D> host_gui_input;
+  ComPtr<ID3D11ShaderResourceView> host_gui_input_view;
   uint64_t host_gui_draw_attempt = 0;
   uint64_t host_gui_attempt = 0;
   uint64_t pre_effects_attempt = 0, pre_effects_value = 0;
   bool pre_effects_reader_unfenced = false;
-  uint64_t pre_effects_early_completion = 0;
   DXGI_COLOR_SPACE_TYPE pre_effects_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   std::array<CopySlot, 8> copy_slots;
   uint32_t previous_scene = 0;
-  uint64_t generation = 1, application_sequence = 0, ready_value = 0, completed_value = 0;
+  uint64_t generation = 1, application_sequence = 0, application_attempt = 1;
+  uint64_t ready_value = 0, completed_value = 0;
   bool pending = false, expand_bgra = false;
+  bool begin_resize_failed = false, end_resize_pending = false;
+  bool superseded = false, pending_gui_read = false;
+  UINT pending_buffer_index = 0;
+  UINT pending_sync = 0, pending_flags = 0;
+  DXGI_PRESENT_PARAMETERS pending_parameters{};
+  std::vector<RECT> pending_dirty;
+  RECT pending_scroll{};
+  POINT pending_scroll_offset{};
   Dx11SourceFrame pending_source;
   WindowReceiptDx12 pending_receipt;
   uint64_t pending_callback_revision = 0;
+  CopySlot* unfenced_copy = nullptr;
+  SharedScene* unfenced_scene = nullptr;
+  ComPtr<ID3D12Resource> unfenced_destination;
+  bool unfenced_gui = false, unfenced_pre_effects = false;
   DXGI_SWAP_CHAIN_DESC1 description{};
   DXGI_SWAP_CHAIN_DESC1 physical_description{};
   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen{};
@@ -257,57 +287,63 @@ class Frontend final : public IDXGISwapChain4 {
     return fg_dx12::ApplyOwnedPacing(window_functions, window_owner, application_generation, settings, receipt);
   }
 
-  bool SealPreEffectsReader() {
-    if (!pre_effects_reader_unfenced) return true;
-    if (completed12->GetCompletedValue() == UINT64_MAX) {
-      pre_effects_reader_unfenced = false;
-      return true;
-    }
+  HRESULT SealReads() {
+    if (!pre_effects_reader_unfenced && unfenced_copy == nullptr && !unfenced_gui) return S_OK;
+    if (completed12->GetCompletedValue() == UINT64_MAX) return device12->GetDeviceRemovedReason();
     const auto next = completed_value + 1;
-    if (FAILED(queue12->Signal(completed12.Get(), next))) return false;
+    const auto result = queue12->Signal(completed12.Get(), next);
+    if (FAILED(result)) return result;
     completed_value = next;
-    pre_effects.read_completed = next;
-    pre_effects_early_completion = next;
-    pre_effects_reader_unfenced = false;
-    return true;
-  }
-
-  bool RetireEarlyPreEffectsReader() {
-    if (!SealPreEffectsReader()) return false;
-    return pre_effects_early_completion == 0
-           || completed12->GetCompletedValue() >= pre_effects_early_completion
-           || SUCCEEDED(completed12->SetEventOnCompletion(pre_effects_early_completion, nullptr));
-  }
-
-  void WaitForCopies() {
-    if (context11 != nullptr) context11->Flush();
-    if (completed12 != nullptr && completed12->GetCompletedValue() < completed_value) {
-      const auto event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-      if (event != nullptr) {
-        if (SUCCEEDED(completed12->SetEventOnCompletion(completed_value, event))) WaitForSingleObject(event, INFINITE);
-        CloseHandle(event);
-      }
+    if (pre_effects_reader_unfenced) {
+      pre_effects_reader_unfenced = false;
+      pre_effects.read_completed = next;
     }
+    if (unfenced_copy != nullptr) {
+      unfenced_copy->completed = next;
+      unfenced_scene->read_completed = next;
+      if (unfenced_pre_effects) pre_effects.read_completed = next;
+      unfenced_copy = nullptr;
+      unfenced_scene = nullptr;
+      unfenced_pre_effects = false;
+    }
+    if (unfenced_gui) {
+      host_gui_scene.read_completed = next;
+      host_gui_layer.read_completed = next;
+      unfenced_gui = false;
+    }
+    return S_OK;
+  }
+
+  HRESULT WaitForCopies() {
+    if (context11 != nullptr) context11->Flush();
+    if (completed12 == nullptr || completed12->GetCompletedValue() == UINT64_MAX) return S_OK;
+    const auto result = SealReads();
+    if (FAILED(result)) return result;
+    if (completed12->GetCompletedValue() >= completed_value) return S_OK;
+    return completed12->SetEventOnCompletion(completed_value, nullptr);
   }
 
   void AdoptBuffers(BufferAllocation&& next, bool retain_shared_scenes) {
     application_buffers = std::move(next.application_buffers);
     sdr_storage = std::move(next.sdr_storage);
     raw_color = std::move(next.raw_color);
+    sequence_color = std::move(next.sequence_color);
     raw_view = std::move(next.raw_view);
     expand_bgra = next.expand_bgra;
     if (!retain_shared_scenes) {
       scenes = std::move(next.scenes);
       pre_effects = {};
-      pre_effects_early_completion = 0;
       host_gui_scene = {};
       host_gui_layer = {};
+      host_gui_input_view.Reset();
+      host_gui_input.Reset();
     }
     previous_scene = 0;
     ClearApplicationAttempt();
   }
 
   void ClearApplicationAttempt() {
+    if (pending) ++application_attempt;
     host_gui_draw_attempt = 0;
     host_gui_attempt = 0;
     pre_effects_attempt = 0;
@@ -316,6 +352,36 @@ class Frontend final : public IDXGISwapChain4 {
     pending_receipt = {};
     pending_callback_revision = 0;
     pending = false;
+    pending_gui_read = false;
+    superseded = false;
+  }
+
+  HRESULT BeginWindowChange() {
+    const auto result = WaitForCopies();
+    if (FAILED(result)) return result;
+    if (const auto removed = device12->GetDeviceRemovedReason(); FAILED(removed)) return removed;
+    unfenced_destination.Reset();
+    window_functions.begin_resize(window_owner);
+    WindowStatusDx12 status{};
+    window_functions.query(window_owner, &status);
+    begin_resize_failed = FAILED(static_cast<HRESULT>(status.sdk_return_code));
+    end_resize_pending = true;
+    return begin_resize_failed ? E_FAIL : S_OK;
+  }
+
+  HRESULT RecoverWindow() {
+    if (begin_resize_failed) {
+      const auto result = BeginWindowChange();
+      if (FAILED(result)) return result;
+    }
+    if (end_resize_pending) {
+      if (window_functions.end_resize(window_owner, color_space) != WindowResult::READY) {
+        const auto removed = device12->GetDeviceRemovedReason();
+        return FAILED(removed) ? removed : E_FAIL;
+      }
+      end_resize_pending = false;
+    }
+    return S_OK;
   }
 
   HRESULT InitializeSharedScene(const DXGI_SWAP_CHAIN_DESC1& output, SharedScene* scene) {
@@ -349,26 +415,23 @@ class Frontend final : public IDXGISwapChain4 {
   }
 
   void CopyUnpredicated(ID3D11Texture2D* destination, ID3D11Texture2D* source) {
-    // A private snapshot or rollback cannot inherit the application's
-    // predicate. Restore the application's original setting.
-    ComPtr<ID3D11Predicate> predicate;
-    BOOL predicate_value = FALSE;
-    context11->GetPredication(&predicate, &predicate_value);
-    if (predicate != nullptr) context11->SetPredication(nullptr, FALSE);
+    const UnpredicatedCopies copies(context11.Get());
     context11->CopyResource(destination, source);
-    if (predicate != nullptr) context11->SetPredication(predicate.Get(), predicate_value);
   }
 
-  void DrawEncodedColor(const SharedScene& scene, uint32_t count, const RECT* dirty_rects) {
-    // The FI surface requires UAV-compatible RGBA. Reading an encoded UNORM
-    // view preserves the code values; only channel layout changes.
+  void DrawColor(const SharedScene& scene, ID3D11ShaderResourceView* input, uint32_t count, const RECT* dirty_rects) {
+    // Sample code values directly. The destination RTV determines the
+    // channel layout and quantization.
+    const UnpredicatedCopies copies(context11.Get());
     ComPtr<ID3DDeviceContextState> application_state;
     context11->SwapDeviceContextState(own_context.Get(), &application_state);
     ID3D11RenderTargetView* target[]{scene.target.Get()};
-    ID3D11ShaderResourceView* source[]{raw_view.Get()};
+    ID3D11ShaderResourceView* source[]{input};
     ID3D11SamplerState* samplers[]{sampler.Get()};
     const D3D11_VIEWPORT viewport{0, 0, static_cast<float>(description.Width), static_cast<float>(description.Height), 0, 1};
     context11->OMSetRenderTargets(1, target, nullptr);
+    context11->OMSetBlendState(nullptr, nullptr, ~0u);
+    context11->SetPredication(nullptr, FALSE);
     context11->IASetInputLayout(nullptr);
     context11->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context11->VSSetShader(vertex_shader.Get(), nullptr, 0);
@@ -474,7 +537,10 @@ class Frontend final : public IDXGISwapChain4 {
                                             : device11->CreateTexture2D(&buffer_description, nullptr, &buffer.texture));
       if (FAILED(result)) return result;
     }
-    if (next->expand_bgra || next->application_buffers.size() > 1) {
+    // A typed sRGB MSAA source must resolve into its own format before the
+    // encoded values can be copied into the UNORM bridge texture.
+    const bool resolve_srgb = requested.SampleDesc.Count > 1 && requested.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    if (next->expand_bgra || next->application_buffers.size() > 1 || resolve_srgb) {
       auto raw_description = application_description;
       raw_description.SampleDesc = {1, 0};
       raw_description.MiscFlags = 0;
@@ -490,6 +556,13 @@ class Frontend final : public IDXGISwapChain4 {
         result = device11->CreateShaderResourceView(next->raw_color.Get(), &view, &next->raw_view);
         if (FAILED(result)) return result;
       }
+    }
+    if (next->application_buffers.size() > 1 && requested.SampleDesc.Count > 1) {
+      auto snapshot = application_description;
+      snapshot.BindFlags = 0;
+      snapshot.MiscFlags = 0;
+      const auto result = device11->CreateTexture2D(&snapshot, nullptr, &next->sequence_color);
+      if (FAILED(result)) return result;
     }
     if (!retain_shared_scenes) {
       for (auto& scene : next->scenes) {
@@ -509,14 +582,19 @@ class Frontend final : public IDXGISwapChain4 {
     }
     display_cadence.Stop();
     ConfigureCallbacks({});
-    if (!RetireEarlyPreEffectsReader()) {
-      // A failed Signal on a live device has no safe retirement point.
-      // Keep this single source allocated until process exit rather than
-      // reclaiming a texture that a submitted command list can still read.
-      pre_effects.image11.Detach();
-      pre_effects.image12.Detach();
+    const auto drained = WaitForCopies();
+    if (FAILED(drained) && SUCCEEDED(device12->GetDeviceRemovedReason())) {
+      // Keep live GPU operands owned if even teardown cannot establish a queue tail.
+      for (auto* scene : {&scenes[0], &scenes[1], &pre_effects, &host_gui_scene, &host_gui_layer}) {
+        scene->image11.Detach();
+        scene->image12.Detach();
+      }
+      for (auto& copy : copy_slots) {
+        copy.allocator.Detach();
+        copy.commands.Detach();
+      }
+      unfenced_destination.Detach();
     }
-    WaitForCopies();
     // The SDK's extra context reference keeps its object/code alive after
     // this primary reference is dropped, until the matching owner is drained.
     physical.Reset();
@@ -579,21 +657,34 @@ class Frontend final : public IDXGISwapChain4 {
     // ReShade holds the native immediate-context lock around this event.
     // Do not wait for Present/Resize while holding that host lock.
     std::unique_lock lock(frame_mutex, std::try_to_lock);
-    if (!lock.owns_lock() || frame_active || resizing || pending || application_buffers.empty()
+    if (!lock.owns_lock() || frame_active || resizing || application_buffers.empty()
         || application_buffers[0].texture == nullptr) return false;
-    const auto attempt = application_sequence + 1;
+    if (pending) {
+      // A new host effects event supersedes the previous nonblocking submission.
+      superseded = true;
+      return false;
+    }
+    const auto attempt = application_attempt;
     if (pre_effects_attempt == attempt) return true;
-    if (!SealPreEffectsReader()) return false;
+    if (FAILED(SealReads())) return false;
     if (pre_effects.image12 == nullptr && FAILED(InitializeSharedScene(physical_description, &pre_effects))) return false;
     if (pre_effects.read_completed != 0 && FAILED(context11->Wait(completed11.Get(), pre_effects.read_completed))) return false;
     auto* application_color = application_buffers[0].texture.Get();
-    if (expand_bgra) {
-      CopyApplicationColor(raw_color.Get(), application_color);
-      DrawEncodedColor(pre_effects, 0, nullptr);
-    } else {
-      CopyApplicationColor(pre_effects.image11.Get(), application_color);
+    {
+      const UnpredicatedCopies copies(context11.Get());
+      if (expand_bgra) {
+        CopyApplicationColor(raw_color.Get(), application_color);
+        DrawColor(pre_effects, raw_view.Get(), 0, nullptr);
+      } else if (description.SampleDesc.Count > 1 && description.Format != physical_description.Format) {
+        CopyApplicationColor(raw_color.Get(), application_color);
+        context11->CopyResource(pre_effects.image11.Get(), raw_color.Get());
+      } else {
+        CopyApplicationColor(pre_effects.image11.Get(), application_color);
+      }
     }
-    if (FAILED(context11->Signal(ready11.Get(), ++ready_value))) return false;
+    const auto next = ready_value + 1;
+    if (FAILED(context11->Signal(ready11.Get(), next))) return false;
+    ready_value = next;
     pre_effects_attempt = attempt;
     pre_effects_value = ready_value;
     pre_effects_color_space = color_space;
@@ -611,7 +702,7 @@ class Frontend final : public IDXGISwapChain4 {
     lock.lock();
     // StageNvof can have read the capture even if the main guide pass failed.
     pre_effects_reader_unfenced = true;
-    const bool sealed = SealPreEffectsReader();
+    const bool sealed = SUCCEEDED(SealReads());
     frame_active = false;
     lock.unlock();
     frame_condition.notify_all();
@@ -620,8 +711,12 @@ class Frontend final : public IDXGISwapChain4 {
 
   bool ObserveHostGui(DXGI_COLOR_SPACE_TYPE* domain) {
     std::unique_lock lock(frame_mutex);
-    if (frame_active || resizing || pending || window_functions.prepare != &NexusTemporalPrepareWindowDx12) return false;
-    host_gui_draw_attempt = application_sequence + 1;
+    if (frame_active || resizing) return false;
+    if (pending) {
+      superseded = true;
+      return false;
+    }
+    host_gui_draw_attempt = application_attempt;
     if (domain != nullptr) *domain = color_space;
     return true;
   }
@@ -629,7 +724,6 @@ class Frontend final : public IDXGISwapChain4 {
   bool CaptureHostGui(ID3D11Texture2D* scene, ID3D11Texture2D* layer, HostGuiDeviceIdentityDx11 identify_device) {
     std::unique_lock lock(frame_mutex, std::try_to_lock);
     if (!lock.owns_lock() || frame_active || resizing || pending
-        || window_functions.prepare != &NexusTemporalPrepareWindowDx12
         || scene == nullptr || layer == nullptr || layer == scene
         || application_buffers.empty() || application_buffers[0].texture.Get() != scene
         || description.SampleDesc.Count != 1 || expand_bgra
@@ -655,22 +749,41 @@ class Frontend final : public IDXGISwapChain4 {
       const auto* identity = identify_device(layer_device.Get());
       if (identity == nullptr || identity != identify_device(device11.Get())) return false;
     }
+    const bool ffx = window_functions.prepare == &NexusTemporalPrepareWindowDx12;
+    if (!ffx && physical_description.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) return false;
     auto layer_description = physical_description;
-    layer_description.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (ffx) {
+      layer_description.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    } else if (host_gui_input.Get() != layer) {
+      ComPtr<ID3D11ShaderResourceView> input_view;
+      if (FAILED(device11->CreateShaderResourceView(layer, nullptr, &input_view))) return false;
+      host_gui_input = layer;
+      host_gui_input_view = std::move(input_view);
+    }
     if ((host_gui_scene.image12 == nullptr && FAILED(InitializeSharedScene(physical_description, &host_gui_scene)))
         || (host_gui_layer.image12 == nullptr && FAILED(InitializeSharedScene(layer_description, &host_gui_layer)))) return false;
+    if (FAILED(SealReads())) return false;
     const auto prior_reader = std::max(host_gui_scene.read_completed, host_gui_layer.read_completed);
     if (prior_reader != 0 && FAILED(context11->Wait(completed11.Get(), prior_reader))) return false;
-    // Same immediate context as the producer. These writes are part of the
-    // existing D11 signal that closes this actual application attempt.
+    // Only the SDK layer is packed. ReShade still composites its original
+    // FP16 layer into the application buffer before the final B copy.
     CopyUnpredicated(host_gui_scene.image11.Get(), scene);
-    CopyUnpredicated(host_gui_layer.image11.Get(), layer);
-    host_gui_attempt = application_sequence + 1;
+    if (ffx) {
+      CopyUnpredicated(host_gui_layer.image11.Get(), layer);
+    } else {
+      DrawColor(host_gui_layer, host_gui_input_view.Get(), 0, nullptr);
+    }
+    host_gui_attempt = application_attempt;
     return true;
   }
   HRESULT PresentFrame(UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) {
-    std::unique_lock frame_lock(frame_mutex);
-    frame_condition.wait(frame_lock, [&] { return !frame_active && !resizing; });
+    std::unique_lock frame_lock(frame_mutex, std::defer_lock);
+    if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) {
+      if (!frame_lock.try_lock() || frame_active || resizing) return DXGI_ERROR_WAS_STILL_DRAWING;
+    } else {
+      frame_lock.lock();
+      frame_condition.wait(frame_lock, [&] { return !frame_active && !resizing; });
+    }
     frame_active = true;
     const auto current_color_space = color_space;
     const auto current_windowed = fullscreen.Windowed;
@@ -679,6 +792,7 @@ class Frontend final : public IDXGISwapChain4 {
     const auto settle_frame = [&](int*) {
       std::unique_lock lock(frame_mutex);
       if (!retain_source) {
+        ++application_attempt;
         pre_effects_attempt = 0;
         pre_effects_value = 0;
         host_gui_draw_attempt = 0;
@@ -703,7 +817,11 @@ class Frontend final : public IDXGISwapChain4 {
             || rectangle.right > static_cast<LONG>(description.Width) || rectangle.bottom > static_cast<LONG>(description.Height)) return E_INVALIDARG;
       }
     }
-    if ((flags & DXGI_PRESENT_TEST) != 0) return physical->Present(sync, flags);
+    if ((flags & DXGI_PRESENT_TEST) != 0) return window_functions.present(window_owner, sync, flags, nullptr);
+    if (const auto removed = device11->GetDeviceRemovedReason(); FAILED(removed)) return removed;
+    if (const auto removed = device12->GetDeviceRemovedReason(); FAILED(removed)) return removed;
+    if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0 && begin_resize_failed) return DXGI_ERROR_WAS_STILL_DRAWING;
+    if (const auto result = RecoverWindow(); FAILED(result)) return result;
     if (application_buffers.empty() || application_buffers[0].texture == nullptr || scenes[0].image11 == nullptr
         || scenes[1].image11 == nullptr) return E_FAIL;
     CallbackLease callback_lease;
@@ -730,66 +848,134 @@ class Frontend final : public IDXGISwapChain4 {
       std::shared_lock lock(registration.mutex);
       if (callback_revision != registration.revision) callbacks_for_frame = {};
     }
+    const auto buffer_index = physical->GetCurrentBackBufferIndex();
+    if (pending) {
+      const auto* original = pending_source.presentation_parameters;
+      const bool same_regions = parameters == nullptr ? original == nullptr
+          : original != nullptr && parameters->DirtyRectsCount == original->DirtyRectsCount
+            && std::equal(pending_dirty.begin(), pending_dirty.end(), parameters->pDirtyRects,
+                          [](const RECT& left, const RECT& right) { return EqualRect(&left, &right) != FALSE; })
+            && ((parameters->pScrollRect == nullptr && original->pScrollRect == nullptr)
+                || (parameters->pScrollRect != nullptr && original->pScrollRect != nullptr
+                    && EqualRect(parameters->pScrollRect, &pending_scroll)
+                    && parameters->pScrollOffset->x == pending_scroll_offset.x
+                    && parameters->pScrollOffset->y == pending_scroll_offset.y));
+      if (superseded || callback_revision != pending_callback_revision || sync != pending_sync
+          || flags != pending_flags || buffer_index != pending_buffer_index || !same_regions) {
+        window_functions.disable(window_owner);
+        std::unique_lock lock(frame_mutex);
+        ClearApplicationAttempt();
+        retain_source = false;
+      }
+    }
     if (!pending) {
-      auto& copy = copy_slots[application_sequence % copy_slots.size()];
-      if (completed12->GetCompletedValue() < copy.completed) {
+      if (const auto result = SealReads(); FAILED(result)) return result;
+      auto& copy = copy_slots[application_attempt % copy_slots.size()];
+      // A recovered tail can belong to an earlier attempt's slot.
+      const auto previous_copy = (unfenced_destination != nullptr ? completed_value : copy.completed);
+      if (completed12->GetCompletedValue() < previous_copy) {
         if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) {
           retain_source = true;
           return DXGI_ERROR_WAS_STILL_DRAWING;
         }
-        const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (event == nullptr) return E_FAIL;
-        const bool completed = SUCCEEDED(completed12->SetEventOnCompletion(copy.completed, event))
-                               && WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0;
-        CloseHandle(event);
-        if (!completed) return DXGI_ERROR_DEVICE_REMOVED;
+        const auto result = completed12->SetEventOnCompletion(previous_copy, nullptr);
+        if (FAILED(result)) return result;
       }
+      unfenced_destination.Reset();
+      pending_parameters = {};
+      pending_dirty.clear();
+      if (parameters != nullptr) {
+        try {
+          if (parameters->DirtyRectsCount != 0) {
+            pending_dirty.assign(parameters->pDirtyRects, parameters->pDirtyRects + parameters->DirtyRectsCount);
+          }
+        } catch (const std::bad_alloc&) {
+          return E_OUTOFMEMORY;
+        }
+        pending_parameters.DirtyRectsCount = static_cast<UINT>(pending_dirty.size());
+        pending_parameters.pDirtyRects = pending_dirty.data();
+        if (parameters->pScrollRect != nullptr) {
+          pending_scroll = *parameters->pScrollRect;
+          pending_scroll_offset = *parameters->pScrollOffset;
+          pending_parameters.pScrollRect = &pending_scroll;
+          pending_parameters.pScrollOffset = &pending_scroll_offset;
+        }
+        parameters = &pending_parameters;
+      }
+      ComPtr<ID3D12Resource> destination;
+      const auto buffer_result = physical->GetBuffer(buffer_index, IID_PPV_ARGS(&destination));
+      if (FAILED(buffer_result)) return buffer_result;
       const uint32_t current_scene = 1u - previous_scene;
       auto& scene = scenes[current_scene];
       const auto last_reader = std::max(scene.read_completed, scenes[previous_scene].read_completed);
-      if (last_reader != 0 && FAILED(context11->Wait(completed11.Get(), last_reader))) return DXGI_ERROR_DEVICE_REMOVED;
+      if (last_reader != 0) {
+        const auto result = context11->Wait(completed11.Get(), last_reader);
+        if (FAILED(result)) return result;
+      }
       auto* application_color = application_buffers[0].texture.Get();
-      if (raw_color != nullptr) {
-        CopyApplicationColor(raw_color.Get(), application_color);
-      }
-      const bool partial = application_sequence != 0 && parameters != nullptr && parameters->DirtyRectsCount != 0;
-      if (partial) {
-        context11->CopyResource(scene.image11.Get(), scenes[previous_scene].image11.Get());
-      }
-      if (partial && parameters->pScrollRect != nullptr) {
-        // Scroll reads the previous accepted application base, not an interpolated output.
-        const auto& rectangle = *parameters->pScrollRect;
-        const auto& offset = *parameters->pScrollOffset;
-        const auto left = std::max<int64_t>({0, rectangle.left, offset.x});
-        const auto top = std::max<int64_t>({0, rectangle.top, offset.y});
-        const auto right = std::min<int64_t>({description.Width, rectangle.right, int64_t(description.Width) + offset.x});
-        const auto bottom = std::min<int64_t>({description.Height, rectangle.bottom, int64_t(description.Height) + offset.y});
-        if (right > left && bottom > top) {
-          const D3D11_BOX box{static_cast<UINT>(left - offset.x), static_cast<UINT>(top - offset.y), 0,
-                              static_cast<UINT>(right - offset.x), static_cast<UINT>(bottom - offset.y), 1};
-          context11->CopySubresourceRegion(scene.image11.Get(), 0, static_cast<UINT>(left), static_cast<UINT>(top), 0,
-                                           scenes[previous_scene].image11.Get(), 0, &box);
+      const bool partial = application_sequence != 0 && parameters != nullptr
+                           && (parameters->DirtyRectsCount != 0 || parameters->pScrollRect != nullptr);
+      const bool full_source = parameters == nullptr
+          || (parameters->pScrollRect == nullptr && (parameters->DirtyRectsCount == 0
+              || (parameters->DirtyRectsCount == 1 && parameters->pDirtyRects[0].left == 0
+                  && parameters->pDirtyRects[0].top == 0
+                  && parameters->pDirtyRects[0].right == static_cast<LONG>(description.Width)
+                  && parameters->pDirtyRects[0].bottom == static_cast<LONG>(description.Height))));
+      {
+        const UnpredicatedCopies copies(context11.Get());
+        if (sequence_color != nullptr) {
+          context11->CopyResource(sequence_color.Get(), application_color);
         }
-      }
+        if (raw_color != nullptr) {
+          CopyApplicationColor(raw_color.Get(), application_color);
+        }
+        if (partial) {
+          context11->CopyResource(scene.image11.Get(), scenes[previous_scene].image11.Get());
+        }
+        if (partial && parameters->pScrollRect != nullptr) {
+          // Scroll reads the previous accepted application base, not an interpolated output.
+          const auto& rectangle = *parameters->pScrollRect;
+          const auto& offset = *parameters->pScrollOffset;
+          const auto left = std::max<int64_t>({0, rectangle.left, offset.x});
+          const auto top = std::max<int64_t>({0, rectangle.top, offset.y});
+          const auto right = std::min<int64_t>({description.Width, rectangle.right, int64_t(description.Width) + offset.x});
+          const auto bottom = std::min<int64_t>({description.Height, rectangle.bottom, int64_t(description.Height) + offset.y});
+          if (right > left && bottom > top) {
+            const D3D11_BOX box{static_cast<UINT>(left - offset.x), static_cast<UINT>(top - offset.y), 0,
+                                static_cast<UINT>(right - offset.x), static_cast<UINT>(bottom - offset.y), 1};
+            context11->CopySubresourceRegion(scene.image11.Get(), 0, static_cast<UINT>(left), static_cast<UINT>(top), 0,
+                                             scenes[previous_scene].image11.Get(), 0, &box);
+          }
+        }
 
-      if (expand_bgra) {
-        DrawEncodedColor(scene, partial ? parameters->DirtyRectsCount : 0, partial ? parameters->pDirtyRects : nullptr);
-      } else if (partial) {
-        for (uint32_t index = 0; index < parameters->DirtyRectsCount; ++index) {
-          const auto& rectangle = parameters->pDirtyRects[index];
-          const D3D11_BOX box{static_cast<UINT>(rectangle.left), static_cast<UINT>(rectangle.top), 0,
-                              static_cast<UINT>(rectangle.right), static_cast<UINT>(rectangle.bottom), 1};
-          context11->CopySubresourceRegion(scene.image11.Get(), 0, box.left, box.top, 0, application_color, 0, &box);
+        if (expand_bgra) {
+          if (!partial || parameters->DirtyRectsCount != 0) {
+            DrawColor(scene, raw_view.Get(), partial ? parameters->DirtyRectsCount : 0, partial ? parameters->pDirtyRects : nullptr);
+          }
+        } else if (partial) {
+          for (uint32_t index = 0; index < parameters->DirtyRectsCount; ++index) {
+            const auto& rectangle = parameters->pDirtyRects[index];
+            const D3D11_BOX box{static_cast<UINT>(rectangle.left), static_cast<UINT>(rectangle.top), 0,
+                                static_cast<UINT>(rectangle.right), static_cast<UINT>(rectangle.bottom), 1};
+            context11->CopySubresourceRegion(scene.image11.Get(), 0, box.left, box.top, 0, application_color, 0, &box);
+          }
+        } else if (description.SampleDesc.Count > 1 && description.Format != physical_description.Format) {
+          context11->CopyResource(scene.image11.Get(), raw_color.Get());
+        } else {
+          CopyApplicationColor(scene.image11.Get(), application_color);
         }
-      } else {
-        CopyApplicationColor(scene.image11.Get(), application_color);
       }
-      if (FAILED(context11->Signal(ready11.Get(), ++ready_value))) return DXGI_ERROR_DEVICE_REMOVED;
+      const auto next_ready = ready_value + 1;
+      if (const auto result = context11->Signal(ready11.Get(), next_ready); FAILED(result)) return result;
+      ready_value = next_ready;
       context11->Flush();
-      if (FAILED(queue12->Wait(ready12.Get(), ready_value))) return DXGI_ERROR_DEVICE_REMOVED;
-      if (FAILED(copy.allocator->Reset()) || FAILED(copy.commands->Reset(copy.allocator.Get(), nullptr))) return E_FAIL;
-      ComPtr<ID3D12Resource> destination;
-      if (FAILED(physical->GetBuffer(physical->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&destination)))) return E_FAIL;
+      if (const auto result = queue12->Wait(ready12.Get(), ready_value); FAILED(result)) return result;
+      if (const auto result = copy.allocator->Reset(); FAILED(result)) return result;
+      const auto open = (copy.commands == nullptr
+                             ? device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, copy.allocator.Get(), nullptr,
+                                                           IID_PPV_ARGS(&copy.commands))
+                             : copy.commands->Reset(copy.allocator.Get(), nullptr));
+      if (FAILED(open)) return open;
       D3D12_RESOURCE_BARRIER barriers[2]{
           {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, .Transition = {.pResource = scene.image12.Get(), .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = D3D12_RESOURCE_STATE_COMMON, .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}},
           {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, .Transition = {.pResource = destination.Get(), .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = D3D12_RESOURCE_STATE_PRESENT, .StateAfter = D3D12_RESOURCE_STATE_COPY_DEST}}};
@@ -797,14 +983,18 @@ class Frontend final : public IDXGISwapChain4 {
       copy.commands->CopyResource(destination.Get(), scene.image12.Get());
       for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
       copy.commands->ResourceBarrier(2, barriers);
-      if (FAILED(copy.commands->Close())) return E_FAIL;
+      if (const auto result = copy.commands->Close(); FAILED(result)) {
+        copy.commands.Reset();
+        return result;
+      }
       ID3D12CommandList* lists[]{copy.commands.Get()};
       queue12->ExecuteCommandLists(1, lists);
-      pending_source = {.application = this, .application_color = application_color, .shared_color = scene.image12.Get(), .producer_fence = ready12.Get(), .producer_value = ready_value, .buffer_generation = generation, .application_attempt = application_sequence + 1, .color_space = current_color_space, .presentation_parameters = parameters};
+      unfenced_copy = &copy;
+      unfenced_scene = &scene;
+      pending_source = {.application = this, .application_color = application_color, .shared_color = scene.image12.Get(), .producer_fence = ready12.Get(), .producer_value = ready_value, .buffer_generation = generation, .application_attempt = application_attempt, .color_space = current_color_space, .presentation_parameters = parameters};
       // A dirty/scrolled Present1 closes B from the last accepted B.
       // The current pre-effects buffer alone cannot prove the unchanged part of S.
-      if (pre_effects_attempt == pending_source.application_attempt
-          && (parameters == nullptr || parameters->DirtyRectsCount == 0)) {
+      if (pre_effects_attempt == pending_source.application_attempt && full_source) {
         pending_source.pre_effects_color = pre_effects.image12.Get();
         pending_source.pre_effects_fence = ready12.Get();
         pending_source.pre_effects_value = pre_effects_value;
@@ -812,25 +1002,24 @@ class Frontend final : public IDXGISwapChain4 {
       }
       // The real queue already copied the closed base into its SDK buffer.
       // Reading that same buffer avoids writing an unchanged base twice.
-      WindowFrameDx12 input{.final_color = destination.Get(), .color_state = D3D12_RESOURCE_STATE_PRESENT, .producer_fence = ready12.Get(), .producer_value = ready_value, .source_epoch = generation, .source_sequence = application_sequence + 1, .color_version = application_sequence + 1, .color_space = current_color_space, .enabled = false};
+      WindowFrameDx12 input{.final_color = destination.Get(), .color_state = D3D12_RESOURCE_STATE_PRESENT, .producer_fence = ready12.Get(), .producer_value = ready_value, .source_epoch = generation, .source_sequence = application_attempt, .color_version = application_attempt, .color_space = current_color_space, .enabled = false, .do_not_wait = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0, .complete_base = destination.Get()};
       pending_receipt = {.result = WindowResult::DISABLED};
       bool queued_gui_read = false;
-      if (callbacks_for_frame.prepare != nullptr && callbacks_for_frame.prepare(&pending_source, &input, callbacks_for_frame.context)) {
+      if (current_windowed && callbacks_for_frame.prepare != nullptr
+          && callbacks_for_frame.prepare(&pending_source, &input, callbacks_for_frame.context)) {
         if ((flags & DXGI_PRESENT_RESTART) != 0) input.discontinuity = true;
-        const bool full_source = parameters == nullptr
-            || (parameters->pScrollRect == nullptr && (parameters->DirtyRectsCount == 0
-                || (parameters->DirtyRectsCount == 1 && parameters->pDirtyRects[0].left == 0
-                    && parameters->pDirtyRects[0].top == 0
-                    && parameters->pDirtyRects[0].right == static_cast<LONG>(description.Width)
-                    && parameters->pDirtyRects[0].bottom == static_cast<LONG>(description.Height))));
-        if (host_gui_attempt == pending_source.application_attempt
-            && window_functions.prepare == &NexusTemporalPrepareWindowDx12 && full_source) {
-          PrepareWindowWithHostGuiDx12(window_owner, &input, &pending_receipt,
-                                        host_gui_scene.image12.Get(), host_gui_layer.image12.Get());
-          // A failing final signal can still follow an actual Execute.
+        if (host_gui_attempt == pending_source.application_attempt && full_source) {
+          if (window_functions.prepare == &NexusTemporalPrepareWindowDx12) {
+            PrepareWindowWithHostGuiDx12(window_owner, &input, &pending_receipt,
+                                          host_gui_scene.image12.Get(), host_gui_layer.image12.Get());
+          } else {
+            input.final_color = host_gui_scene.image12.Get();
+            input.color_state = D3D12_RESOURCE_STATE_COMMON;
+            input.ui = host_gui_layer.image12.Get();
+            window_functions.prepare(window_owner, &input, &pending_receipt);
+          }
           queued_gui_read = true;
-        } else if (input.enabled && host_gui_draw_attempt == pending_source.application_attempt
-                   && window_functions.prepare == &NexusTemporalPrepareWindowDx12) {
+        } else if (input.enabled && host_gui_draw_attempt == pending_source.application_attempt) {
           // Stock GUI drew, but there is no matching clean scene and layer.
           // Its closed B is still valid; it must not become an FI color input.
           window_functions.disable(window_owner);
@@ -841,36 +1030,39 @@ class Frontend final : public IDXGISwapChain4 {
       } else {
         window_functions.disable(window_owner);
       }
-      pending_source.presentation_parameters = nullptr;
       pending_callback_revision = callback_revision;
-      copy.completed = ++completed_value;
-      scene.read_completed = completed_value;
-      if (queued_gui_read) {
-        host_gui_scene.read_completed = completed_value;
-        host_gui_layer.read_completed = completed_value;
+      unfenced_gui = queued_gui_read;
+      unfenced_pre_effects = pending_source.pre_effects_color != nullptr;
+      const auto signal_result = SealReads();
+      if (FAILED(signal_result)) {
+        unfenced_destination = destination;
+        window_functions.disable(window_owner);
+        return signal_result;
       }
-      if (FAILED(queue12->Signal(completed12.Get(), completed_value))) return DXGI_ERROR_DEVICE_REMOVED;
-      if (pre_effects_reader_unfenced) {
-        pre_effects_early_completion = completed_value;
-        pre_effects_reader_unfenced = false;
-      }
-      if (pending_source.pre_effects_color != nullptr) pre_effects.read_completed = completed_value;
-      pre_effects.read_completed = std::max(pre_effects.read_completed, pre_effects_early_completion);
+      if (const auto removed = device12->GetDeviceRemovedReason(); FAILED(removed)) return removed;
+      pending_sync = sync;
+      pending_flags = flags;
+      pending_buffer_index = buffer_index;
+      pending_gui_read = queued_gui_read && window_functions.prepare != &NexusTemporalPrepareWindowDx12;
       pending = true;
     }
-    pending_source.presentation_parameters = parameters;
-    const auto result = window_functions.present(window_owner, sync, flags, &pending_receipt);
+    const auto result = window_functions.present(window_owner, pending_sync, pending_flags, &pending_receipt);
+    if (pending_gui_read) {
+      // XeFG can acquire a deferred Tag slot in Present. End this borrow
+      // after the actual call, even if its Present result requests a retry.
+      unfenced_gui = true;
+      SealReads();
+    }
     window_functions.observe_present(window_owner, result);
     if (callbacks_for_frame.submitted != nullptr && callback_revision == pending_callback_revision) {
       callbacks_for_frame.submitted(&pending_source, &pending_receipt, result, callbacks_for_frame.context);
     }
-    pending_source.presentation_parameters = nullptr;
     retain_source = (result == DXGI_ERROR_WAS_STILL_DRAWING);
     if (!retain_source) {
       if (result == S_OK) {
         previous_scene = 1u - previous_scene;
         ++application_sequence;
-        if ((flags & DXGI_PRESENT_DO_NOT_SEQUENCE) == 0) {
+        if ((pending_flags & DXGI_PRESENT_DO_NOT_SEQUENCE) == 0) {
           const bool flip = description.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD
                             || description.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
           if (flip) {
@@ -902,16 +1094,19 @@ class Frontend final : public IDXGISwapChain4 {
           if (application_buffers.size() > 1) {
             // The physical ring advances independently. Move preserved content
             // through the D3D11 ring without changing its visible COM identities.
+            const UnpredicatedCopies copies(context11.Get());
             for (size_t index = 0; index + 1 < application_buffers.size(); ++index) {
               context11->CopyResource(application_buffers[index].texture.Get(), application_buffers[index + 1].texture.Get());
             }
-            context11->CopyResource(application_buffers.back().texture.Get(), raw_color.Get());
+            context11->CopyResource(application_buffers.back().texture.Get(),
+                                    sequence_color != nullptr ? sequence_color.Get() : raw_color.Get());
           }
         }
       } else {
         window_functions.disable(window_owner);
       }
       pending = false;
+      pending_gui_read = false;
       pending_source = {};
     }
     return result;
@@ -974,7 +1169,7 @@ class Frontend final : public IDXGISwapChain4 {
     auto result = AllocateBuffers(requested, output, retain_shared_scenes, &next);
     if (FAILED(result)) return result;
 
-    if (!RetireEarlyPreEffectsReader()) return E_FAIL;
+    if (const auto drained = WaitForCopies(); FAILED(drained)) return drained;
     ComPtr<ID3D11Texture2D> old_color;
     if (sdr_storage != nullptr) {
       // Native DXGI is the authority for indirect view references. If it
@@ -996,48 +1191,73 @@ class Frontend final : public IDXGISwapChain4 {
       if (FAILED(reacquire)) return reacquire;
     }
 
-    WaitForCopies();
-    window_functions.begin_resize(window_owner);
-    result = physical->ResizeBuffers(output.BufferCount, output.Width, output.Height, output.Format, output.Flags);
+    const auto begin = BeginWindowChange();
+    result = FAILED(begin) ? begin : physical->ResizeBuffers(output.BufferCount, output.Width, output.Height, output.Format, output.Flags);
     lock.lock();
+    ClearApplicationAttempt();
     if (SUCCEEDED(result)) {
       description = requested;
       physical_description = output;
       AdoptBuffers(std::move(next), retain_shared_scenes);
       ++generation;
       application_sequence = 0;
+      application_attempt = 1;
     } else if (old_color != nullptr) {
       // No application references survived the native probe, but its extent
       // and content still belong to the original physical window on failure.
       // Keep the accepted base for dirty/scroll; invalidate only the old read.
       CopyUnpredicated(application_buffers[0].texture.Get(), old_color.Get());
-      ClearApplicationAttempt();
       ++generation;
     }
-    const auto resize_color_space = color_space;
     lock.unlock();
-    window_functions.end_resize(window_owner, resize_color_space);
-    return result;
+    if (FAILED(begin)) return begin;
+    const auto recovery = RecoverWindow();
+    return FAILED(result) ? result : FAILED(recovery) ? recovery : result;
   }
   HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags,
-                                           const UINT*, IUnknown* const* queues) override {
-    if (queues != nullptr) return DXGI_ERROR_INVALID_CALL;
+                                           const UINT* nodes, IUnknown* const* queues) override {
+    if (nodes != nullptr || queues != nullptr) return DXGI_ERROR_UNSUPPORTED;
     return ResizeBuffers(count, width, height, format, flags);
   }
   HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE value) override {
     std::unique_lock lock(frame_mutex);
     frame_condition.wait(lock, [&] { return !frame_active && !resizing; });
+    if (value == color_space) {
+      if (const auto recovery = RecoverWindow(); FAILED(recovery)) return recovery;
+      return physical->SetColorSpace1(value);
+    }
+    const auto begin = BeginWindowChange();
+    if (FAILED(begin)) {
+      if (begin_resize_failed) ClearApplicationAttempt();
+      return begin;
+    }
+    ClearApplicationAttempt();
     const auto result = physical->SetColorSpace1(value);
-    if (SUCCEEDED(result)) color_space = value;
-    return result;
+    if (SUCCEEDED(result)) {
+      color_space = value;
+      ++generation;
+      application_sequence = 0;
+      application_attempt = 1;
+    }
+    const auto recovery = RecoverWindow();
+    return FAILED(result) ? result : FAILED(recovery) ? recovery : result;
   }
   HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL enabled, IDXGIOutput* output) override {
+    std::unique_lock lock(frame_mutex);
+    frame_condition.wait(lock, [&] { return !frame_active && !resizing; });
+    const auto begin = BeginWindowChange();
+    if (FAILED(begin)) {
+      if (begin_resize_failed) ClearApplicationAttempt();
+      return begin;
+    }
+    ClearApplicationAttempt();
     const auto result = physical->SetFullscreenState(enabled, output);
     if (SUCCEEDED(result)) {
-      std::unique_lock lock(frame_mutex);
       fullscreen.Windowed = !enabled;
+      ++generation;
     }
-    return result;
+    const auto recovery = RecoverWindow();
+    return FAILED(result) ? result : FAILED(recovery) ? recovery : result;
   }
   HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC* value) override {
     if (value == nullptr) return E_INVALIDARG;
@@ -1057,7 +1277,18 @@ class Frontend final : public IDXGISwapChain4 {
   }
   HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override { return physical->SetPrivateData(name, size, data); }
   HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID name, const IUnknown* value) override { return physical->SetPrivateDataInterface(name, value); }
-  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override { return physical->GetPrivateData(name, size, data); }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override {
+    if (name != APPLICATION_FRAME_IDENTITY_DXGI) return physical->GetPrivateData(name, size, data);
+    if (size == nullptr) return E_INVALIDARG;
+    const auto capacity = *size;
+    *size = sizeof(ApplicationFrameIdentityDxgi);
+    if (data == nullptr) return S_OK;
+    if (capacity < *size) return DXGI_ERROR_MORE_DATA;
+    std::shared_lock lock(frame_mutex);
+    const ApplicationFrameIdentityDxgi identity{.buffer_generation = generation, .application_attempt = application_attempt};
+    std::memcpy(data, &identity, sizeof(identity));
+    return S_OK;
+  }
   HRESULT STDMETHODCALLTYPE GetParent(REFIID iid, void** value) override { return physical->GetParent(iid, value); }
   HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL* enabled, IDXGIOutput** output) override { return physical->GetFullscreenState(enabled, output); }
   HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput** value) override { return physical->GetContainingOutput(value); }
@@ -1072,7 +1303,19 @@ class Frontend final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE GetBackgroundColor(DXGI_RGBA* value) override { return physical->GetBackgroundColor(value); }
   HRESULT STDMETHODCALLTYPE SetRotation(DXGI_MODE_ROTATION value) override { return physical->SetRotation(value); }
   HRESULT STDMETHODCALLTYPE GetRotation(DXGI_MODE_ROTATION* value) override { return physical->GetRotation(value); }
-  HRESULT STDMETHODCALLTYPE SetSourceSize(UINT width, UINT height) override { return physical->SetSourceSize(width, height); }
+  HRESULT STDMETHODCALLTYPE SetSourceSize(UINT width, UINT height) override {
+    std::unique_lock lock(frame_mutex);
+    frame_condition.wait(lock, [&] { return !frame_active && !resizing; });
+    UINT old_width = 0, old_height = 0;
+    physical->GetSourceSize(&old_width, &old_height);
+    const auto result = physical->SetSourceSize(width, height);
+    if (SUCCEEDED(result) && (width != old_width || height != old_height)) {
+      window_functions.disable(window_owner);
+      if (!pending) ++application_attempt;
+      ClearApplicationAttempt();
+    }
+    return result;
+  }
   HRESULT STDMETHODCALLTYPE GetSourceSize(UINT* width, UINT* height) override { return physical->GetSourceSize(width, height); }
   HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT value) override {
     std::shared_lock lock(frame_mutex);

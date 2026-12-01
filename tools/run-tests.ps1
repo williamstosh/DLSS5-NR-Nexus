@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','temporal-media','temporal-opti-ffx')]
+    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -19,6 +19,7 @@ param(
     [string]$NativeNgxProjectIdPath,
     [string]$NativeNgxSdkLibraryDirectory,
     [string]$NativeXeFgSdkRoot,
+    [string]$HostGuiShaderDirectory,
     [string]$FidelityFxIncludeDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/temporal/fidelityfx-v1.1.4/ffx-api/include'),
     [string]$NativeNgxRuntimePath = $(if ($env:NR_NEXUS_NGX_RUNTIME_DIR) { Join-Path $env:NR_NEXUS_NGX_RUNTIME_DIR 'nvngx_dlssnr.dll' }),
     [string]$NativeNgxSrRuntimePath,
@@ -67,16 +68,21 @@ $sources = [ordered]@{
     'adaptive-resolution'='adaptive_resolution_tests'
     'copy-slots'='copy_slots_tests'
     'temporal-guides'='temporal_guides_tests'
+    'standalone-camera'='standalone_camera_source_tests'
+    'standalone-xefg'='standalone_xefg_owner_tests'
+    'standalone-depth-dx11'='standalone_depth_dx11_tests'
+    'host-gui-dx12'='host_gui_dx12_tests'
+    'temporal-submission'='temporal_guide_submission_tests'
     'temporal-media'='temporal_media_tests'
     'temporal-opti-ffx'='temporal_opti_ffx_contract_tests'
 }
 $executionPolicySuites = @('edit-reuse-policy','present-frame-policy','capability-policy')
 $dependencyCheckedSuites = $executionPolicySuites + @('adaptive-resolution')
-$macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','temporal-guides','temporal-media','temporal-opti-ffx')
+$macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','temporal-guides','standalone-camera','standalone-xefg','temporal-media','temporal-opti-ffx')
 if ($Suite -contains 'all') { $Suite = @($sources.Keys) }
 if ($DevControlMode -ne 'Auto') {
     if (-not @($Suite | Where-Object { $_ -in $macroSuites }).Count) {
-        throw '-DevControlMode Off/On requires fg-native, look-motion-ring, bridge-motion, adaptive-resolution, vulkan-control-mask, update, update-lifecycle, temporal-guides, temporal-media or temporal-opti-ffx.'
+        throw '-DevControlMode Off/On requires a suite with explicit ordinary/DEV support, including temporal-guides, standalone-camera or standalone-xefg.'
     }
     if ($env:CL -match 'NR_NEXUS_DEV_CONTROL\b' -or $env:_CL_ -match 'NR_NEXUS_DEV_CONTROL\b') {
         throw 'Explicit DEV control mode cannot be combined with NR_NEXUS_DEV_CONTROL in CL or _CL_.'
@@ -234,6 +240,18 @@ foreach ($item in $Suite) {
         $arguments += "/I$HostRoot/external/reshade/include"
     }
     $link = $libraries
+    if ($item -in @('standalone-depth-dx11','host-gui-dx12','temporal-submission')) {
+        $link += @('d3dcompiler.lib','user32.lib')
+    }
+    if ($item -eq 'host-gui-dx12') { $arguments += "/I$ShaderIncludeDirectory" }
+    if ($item -eq 'standalone-xefg') {
+        $intelSdkRoot = if ($NativeXeFgSdkRoot) { $NativeXeFgSdkRoot } else { Join-Path $SourceRoot '.local/temporal/intel-xess-v3.0.2' }
+        if (-not (Test-Path -LiteralPath (Join-Path $intelSdkRoot 'inc/xess_fg/xefg_swapchain_d3d12.h'))) {
+            throw 'standalone-xefg requires the pinned Intel XeSS public headers; prepare temporal dependencies first.'
+        }
+        $arguments += "/I$intelSdkRoot/inc"
+        $link += 'user32.lib'
+    }
     if ($item -eq 'temporal-media') {
         $link += @('mf.lib','mfplat.lib','mfreadwrite.lib','mfuuid.lib','ole32.lib','user32.lib')
     }
@@ -293,6 +311,12 @@ foreach ($item in $Suite) {
     if ($explicitMode) { $executableHash = (Get-FileHash -LiteralPath $exe).Hash }
     $dependencyFile = Join-Path $directory 'dependencies.json'
     $inputPaths = @((Join-Path $testRoot "$name.cpp"), $PSCommandPath)
+    if ($item -eq 'host-gui-dx12' -and $HostGuiShaderDirectory) {
+        $HostGuiShaderDirectory = (Resolve-Path -LiteralPath $HostGuiShaderDirectory).Path
+        $inputPaths += @('imgui_vs_4_0.cso','imgui_ps_4_0.cso') | ForEach-Object {
+            (Resolve-Path -LiteralPath (Join-Path $HostGuiShaderDirectory $_)).Path
+        }
+    }
     if ($item -in $productionHeaderSuites) {
         $inputPaths += @((Resolve-Path -LiteralPath $BuildProject).Path, (Resolve-Path -LiteralPath $ngxLink).Path)
     }
@@ -589,6 +613,11 @@ foreach ($item in $Suite) {
             Invoke-TestProcess $exe $directory 'test' @('--cpu')
         } elseif ($item -eq 'temporal-opti-ffx') {
             Invoke-TestProcess $exe $directory 'test' @($providerFixture)
+        } elseif ($item -eq 'standalone-depth-dx11') {
+            $depthShader = Join-Path $SourceRoot 'shaders/bridge_depth.cs_5_0.hlsl'
+            Invoke-TestProcess $exe $directory 'test' @($depthShader)
+        } elseif ($item -eq 'host-gui-dx12' -and $HostGuiShaderDirectory) {
+            Invoke-TestProcess $exe $directory 'test' @($HostGuiShaderDirectory)
         } else {
             Invoke-TestProcess $exe $directory 'test'
             if ($item -in $executionPolicySuites) {

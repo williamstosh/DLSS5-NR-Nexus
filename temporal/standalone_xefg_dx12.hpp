@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "../temporal_fg_api.hpp"
 #include "standalone_xefg_camera.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg {
@@ -184,6 +185,8 @@ inline const void* CanonicalDeviceIdentity(IUnknown* device, DeviceIdentity iden
   return identity.Get();
 }
 
+// The observer may record readback on this private list. It must not modify
+// application camera resources.
 using ObserveBase = void (*)(ID3D12GraphicsCommandList*, ID3D12Resource*, D3D12_RESOURCE_STATES,
                              uint64_t, uint64_t, uint64_t, void*) noexcept;
 struct CreateInfo {
@@ -708,13 +711,17 @@ class Window {
     if (const auto reset = slot.allocator->Reset(); FAILED(reset)) {
       return finish(reset, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
     }
-    const auto open = (slot.commands != nullptr
-        ? slot.commands->Reset(slot.allocator.Get(), nullptr)
-        : device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
-                                     IID_PPV_ARGS(&slot.commands)));
+    const bool create_list = slot.commands == nullptr;
+    const auto open = (create_list
+        ? device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
+                                     IID_PPV_ARGS(&slot.commands))
+        : slot.commands->Reset(slot.allocator.Get(), nullptr));
     if (FAILED(open)) {
       slot.commands.Reset();
       return finish(open, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+    }
+    if (create_list) {
+      MarkCameraNeutralCommandsDx12(slot.commands.Get());
     }
     const auto wait_for_producer = [&](ID3D12Fence* fence, uint64_t value) {
       if (fence == nullptr || value == 0) return (fence == nullptr && value == 0 ? S_OK : E_INVALIDARG);

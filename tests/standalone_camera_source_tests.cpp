@@ -115,6 +115,13 @@ void NativeBatch(camera::Observer* observer, camera::DeviceQueue queue, bool gra
   observer->NativeSubmit(queue, graphics, submitted);
 }
 
+template <typename... Lists>
+void ForeignBatch(camera::Observer* observer, camera::DeviceQueue queue, Lists... native_lists) {
+  const std::array<ID3D12CommandList*, sizeof...(Lists)> submitted{
+      reinterpret_cast<ID3D12CommandList*>(static_cast<uintptr_t>(native_lists))...};
+  observer->NativeForeignSubmit(queue, submitted);
+}
+
 void TestD11Immediate() {
   D11Fixture fixture;
   auto& observe = fixture.observer;
@@ -379,7 +386,7 @@ void TestD12ExecutionAndNativeDepth() {
       observe.ResetList(LIST);
     }
     Check(observe.ObservedViews(SOURCE, token).empty(), "D12 registered list and closed recording do not publish before native submit");
-    NativeBatch(&observe, OTHER_QUEUE, true, 1000);
+    ForeignBatch(&observe, OTHER_QUEUE, 1000);
     if (execute) {
       if (indirect_main || indirect_shadow) {
         NativeBatch(&observe, SOURCE, true, 1000, 1001);
@@ -424,7 +431,8 @@ void TestD12ExecutionAndNativeDepth() {
 
 void TestD12FiniteBufferProvenance() {
   camera::Observer observe;
-  const auto capture = [&observe](uint64_t sequence, float position, bool finite_range, bool same_queue, bool reverse_order = false) {
+  const auto capture = [&observe](uint64_t sequence, float position, bool finite_range, bool same_queue,
+                                  bool reverse_order = false, bool write_current = true, bool private_immediate = false) {
     const auto token = observe.Activate(SOURCE);
     if (sequence == 1) {
       observe.AddList(LIST, 1000, SOURCE.device, ListKind::D12_DIRECT);
@@ -438,10 +446,12 @@ void TestD12FiniteBufferProvenance() {
       observe.ResetList(81);
     }
     const auto write_list = (same_queue && !reverse_order ? LIST : 80);
-    WriteMatrixBuffers(&observe, position, write_list);
+    if (write_current) {
+      WriteMatrixBuffers(&observe, position, write_list);
+    }
     if (!same_queue) {
       observe.CloseList(80);
-      NativeBatch(&observe, OTHER_QUEUE, false, 1001);
+      ForeignBatch(&observe, OTHER_QUEUE, 1001);
     }
     if (reverse_order) {
       WriteMatrixBuffers(&observe, 0.73f, 81);
@@ -459,6 +469,9 @@ void TestD12FiniteBufferProvenance() {
     } else {
       NativeBatch(&observe, SOURCE, true, 1000);
     }
+    if (private_immediate) {
+      NativeBatch(&observe, SOURCE, true, 1003);
+    }
     return observe.SealFrame(token, Target(sequence));
   };
   const auto first = capture(1, 0.01f, true, true);
@@ -470,9 +483,40 @@ void TestD12FiniteBufferProvenance() {
   const auto ordered = capture(4, 0.31f, true, true, true);
   const auto snapshot = ordered ? observe.FreezeSnapshot(*ordered) : std::nullopt;
   Check(snapshot && snapshot->view == View(0.31f), "native B-A-draw submission wins over A-B recording order");
-  const auto unknown_range = capture(5, 0.35f, false, true);
+  observe.AddList(82, 1003, SOURCE.device, ListKind::D12_OTHER);
+  observe.CloseList(82);
+  ForeignBatch(&observe, OTHER_QUEUE, 1003);
+  Check(ordered && observe.FreezeSnapshot(*ordered), "closed neutral foreign list preserves old byte provenance");
+  observe.ResetList(82);
+  observe.Write(SOURCE.device, 82, VIEW_BUFFER, 0, 16, nullptr);
+  observe.CloseList(82);
+  ForeignBatch(&observe, OTHER_QUEUE, 1003);
+  Check(ordered && observe.FreezeSnapshot(*ordered), "foreign writes outside the camera range preserve the snapshot");
+  observe.ResetList(82);
+  observe.Write(SOURCE.device, 82, VIEW_BUFFER, 144, 16, nullptr);
+  observe.CloseList(82);
+  ForeignBatch(&observe, OTHER_QUEUE, 1003);
+  Check(ordered && !observe.FreezeSnapshot(*ordered), "foreign buffer overwrite revokes a sealed snapshot");
+  const auto stale = capture(5, 0.35f, true, true, false, false);
+  Check(stale && !observe.FreezeSnapshot(*stale), "the next direct draw cannot reuse a foreign-overwritten buffer version");
+  const auto recovered = capture(6, 0.36f, true, true);
+  Check(recovered && observe.FreezeSnapshot(*recovered), "a fresh legal local update restores the locked camera");
+
+  ForeignBatch(&observe, {.device = 999, .queue = 88}, 2000);
+  Check(recovered && observe.FreezeSnapshot(*recovered), "unknown lists on a different device leave this camera alone");
+  ForeignBatch(&observe, OTHER_QUEUE, 2000);
+  Check(recovered && !observe.FreezeSnapshot(*recovered), "unknown foreign list revokes the latest sealed same-device frame");
+
+  observe.ResetList(82);
+  observe.RegisterPrivateImmediateList(SOURCE, 82, 1003);
+  const auto private_submit = capture(7, 0.38f, true, true, false, true, true);
+  Check(private_submit && observe.FreezeSnapshot(*private_submit), "registered SDK private immediate list needs no Close event");
+  ForeignBatch(&observe, OTHER_QUEUE, 1003);
+  Check(private_submit && !observe.FreezeSnapshot(*private_submit), "private registration cannot exempt a different native queue");
+
+  const auto unknown_range = capture(8, 0.40f, false, true);
   Check(unknown_range && !observe.FreezeSnapshot(*unknown_range), "native D12 root CBV with unproven extent does not prove bytes");
-  const auto cross_queue = capture(6, 0.36f, true, false);
+  const auto cross_queue = capture(9, 0.42f, true, false);
   Check(cross_queue && !observe.FreezeSnapshot(*cross_queue), "D12 buffer from another queue without ordering proof is rejected");
 }
 }  // namespace

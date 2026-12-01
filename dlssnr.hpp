@@ -131,7 +131,11 @@
 #include "present_frame_policy.hpp"
 #include "temporal_client.hpp"
 #include "host_gui_dx11.hpp"
+#include "host_gui_dx12.hpp"
 #include "temporal/standalone_xefg_present_adapter.hpp"
+#include "temporal/standalone_source_frame.hpp"
+#include "temporal/standalone_camera_events.hpp"
+#include "temporal/standalone_depth_dx11.hpp"
 #include "temporal/native_dlaa_session.hpp"
 #include "temporal/native_dlaa_present_vulkan.hpp"
 #include "temporal_guides.hpp"
@@ -1279,6 +1283,8 @@ struct PresentTarget {
   int64_t temporal_source_time_ns = 0;
   temporal_guides::Rect temporal_visible;
   bool temporal_native_motion = false, temporal_native_depth = false;
+  uintptr_t temporal_native_depth_source = 0;
+  bool temporal_native_depth_inverted = true;
   bool temporal_reset = false, temporal_fg_consumer = false;
   bool temporal_xefg_camera = false;
   bool reusable_dx11_neutral_guides = false;
@@ -2056,6 +2062,39 @@ struct PresentQueueOrder {
 inline std::atomic<ID3D12CommandQueue*> observed_present_queue = nullptr;
 inline std::atomic<std::shared_ptr<PresentQueueOrder>> present_queue_order;
 inline thread_local PresentQueueOrder* committing_present_queue = nullptr;
+
+// The actual XeFG source owns this queue observation independently of NR.
+struct StandaloneCameraQueueOrder {
+  explicit StandaloneCameraQueueOrder(ID3D12CommandQueue* value) : queue(value) {
+    value->GetDevice(IID_PPV_ARGS(&device));
+  }
+  ID3D12CommandQueue* const queue;
+  Microsoft::WRL::ComPtr<ID3D12Device> device;
+  std::mutex submit_mutex;
+  Microsoft::WRL::ComPtr<ID3D12CommandList> host_immediate_commands;
+};
+inline std::atomic<std::shared_ptr<StandaloneCameraQueueOrder>> standalone_camera_queue_order;
+
+inline void ForgetStandaloneCameraSource(temporal_backend::standalone_camera_source::DeviceQueue source) {
+  temporal_backend::standalone_camera_source::observer.Forget(source);
+  auto order = standalone_camera_queue_order.load(std::memory_order_acquire);
+  if (order != nullptr && reinterpret_cast<uintptr_t>(order->queue) == source.queue) {
+    standalone_camera_queue_order.compare_exchange_strong(order, {}, std::memory_order_acq_rel);
+  }
+}
+
+inline void ObserveStandaloneHostCommands(reshade::api::command_queue* source, reshade::api::command_list* list) {
+  if (source == nullptr || list == nullptr) return;
+  auto* queue = reinterpret_cast<ID3D12CommandQueue*>(source->get_native());
+  auto* commands = reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native());
+  renodx::utils::directx::NativeFromReShadeProxy(&queue);
+  renodx::utils::directx::NativeFromReShadeProxy(&commands);
+  auto order = standalone_camera_queue_order.load(std::memory_order_acquire);
+  if (order == nullptr || order->queue != queue || commands == nullptr) return;
+  const std::lock_guard lock(order->submit_mutex);
+  order->host_immediate_commands = commands;
+  temporal_backend::standalone_camera_source::RegisterPrivateImmediateList(source, list);
+}
 
 // Built-in defaults - the single source of truth for every user setting.  The
 // setting atomics below initialize from these, LoadConfiguration falls back
@@ -6609,6 +6648,8 @@ inline bool AdaptiveSessionRetirementPending(const std::shared_ptr<adaptive_reso
 }
 
 inline void DrainRetiredResources(bool nr_release_allowed) {
+  temporal_backend::client::GuideSubmission::CollectRetired();
+  temporal_backend::StandaloneDepthDx11::PollRetired();
   std::erase_if(adaptive_retiring_collections, [](const auto& pending) {
     return !features.contains(pending.first) && !AdaptiveRetirementPending(pending.first);
   });
@@ -22251,6 +22292,7 @@ inline void STDMETHODCALLTYPE HookedCmdSetPipelineState(
   });
   reinterpret_cast<CmdSetPipelineStateFn>(real_cmd_set_pipeline_state)(
       command_list, pipeline_state);
+  host_gui_dx12::ObservePipelineBound(command_list, pipeline_state);
 }
 
 // A bundle's bindings persist into the parent list after ExecuteBundle, and
@@ -23497,13 +23539,16 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
       entry = order->entered.fetch_add(1) + 1;
       isolated = order->returned.load() == entry - 1;
     }
-    ~SubmissionScope() {
-      if (order != nullptr) {
+    void Release() {
+      if (order != nullptr && entry != 0) {
         order->returned.fetch_add(1);
+        entry = 0;
       }
+      if (lock.owns_lock()) lock.unlock();
     }
+    ~SubmissionScope() { Release(); }
   };
-  const SubmissionScope present_submit(present_order.get());
+  SubmissionScope present_submit(present_order.get());
   // Phase 1 of the exact submission proof (v6 audit issue 01): reserve
   // pending submission slots on the submitted lists' current recording
   // generations BEFORE forwarding.  The reservation exists before this call
@@ -23556,8 +23601,52 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
   }
   const auto edit_fg_execute_entry_ns = (!edit_fg_submissions.empty() ? edit_fg_observation::NowNs() : 0);
 #endif
-  const auto ordered = control_mask_execution::ExecuteOrdered(queue, count, command_lists,
-      reinterpret_cast<QueueExecuteCommandListsFn>(real_queue_execute_command_lists));
+  control_mask_execution::ExecutionResult ordered;
+  {
+    const auto camera_order = temporal_backend::standalone_camera_source::observer.Enabled()
+        ? standalone_camera_queue_order.load(std::memory_order_acquire) : nullptr;
+    // Lists submitted by our own producer do not mutate game camera inputs.
+    // Application lists still require an observed, ordered recording.
+    const bool observe_camera = injected_command_scope_depth == 0 && camera_order != nullptr
+        && camera_order->queue == queue && temporal_backend::standalone_camera_source::observer.Enabled()
+        && temporal_backend::standalone_camera_source::observer.NativeQueueSource(reinterpret_cast<uintptr_t>(queue)).has_value();
+    bool observe_foreign = false;
+    if (!observe_camera && injected_command_scope_depth == 0 && camera_order != nullptr && camera_order->queue != queue) {
+      HMODULE caller = nullptr;
+      GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                        reinterpret_cast<LPCWSTR>(_ReturnAddress()), &caller);
+      Microsoft::WRL::ComPtr<ID3D12Device> device;
+      observe_foreign = !fg::xefg::OwnsStandaloneImage(caller)
+          && SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device)))
+          && renodx::utils::directx::SameNativeObject(device.Get(), camera_order->device.Get());
+    }
+    std::unique_lock<std::mutex> camera_lock;
+    // Foreign CB writes and their invalidation share the source's ordering
+    // domain, so a draw cannot consume old bytes between these two operations.
+    if (observe_camera || observe_foreign) camera_lock = std::unique_lock(camera_order->submit_mutex);
+    ordered = control_mask_execution::ExecuteOrdered(queue, count, command_lists,
+        reinterpret_cast<QueueExecuteCommandListsFn>(real_queue_execute_command_lists));
+    if (observe_camera) GuardHook([&] {
+      if (ordered.forward_calls != 0 && ordered.unsafe_lists == 0) {
+        for (UINT index = 0; index < count; ++index) {
+          if (temporal_backend::IsCameraNeutralCommandsDx12(command_lists[index])) continue;
+          temporal_backend::standalone_camera_source::NativeSubmit(queue, 1, command_lists + index);
+        }
+      } else {
+        temporal_backend::standalone_camera_source::InvalidateNativeSubmission(queue);
+      }
+    });
+    if (observe_foreign && ordered.forward_calls != 0) {
+      // The admitted SDK owns these queues and only mutates its private inputs.
+      // Application queues still revoke provenance after actual foreign writes.
+      GuardHook([&] {
+        for (UINT index = 0; index < count; ++index) {
+          if (temporal_backend::IsCameraNeutralCommandsDx12(command_lists[index])) continue;
+          temporal_backend::standalone_camera_source::NativeForeignSubmit(queue, 1, command_lists + index);
+        }
+      });
+    }
+  }
   if (ordered.forward_calls != 0 && ordered.unsafe_lists == 0) {
     GuardHook([&] { temporal_media::native_color_writes.Submit(count, command_lists); });
   }
@@ -23705,6 +23794,12 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
       }
     }
   });
+  present_submit.Release();
+  if (ordered.forward_calls != 0) {
+    // Publishing to a frontend can take its Present lock. No queue-order lock
+    // may be held here because Present itself can submit a private GPU list.
+    GuardHook([&] { host_gui_dx12::OnSubmitted(queue, count, command_lists, ordered.unsafe_lists == 0); });
+  }
 }
 
 // Fault injection for the queue-hook install.  A retry nothing ever makes
@@ -24632,6 +24727,19 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
   }
   ObserveReleasedD3D12Source(command_list, handle);
   if (!enabled.load()) {
+    if (source_scope.owner && handle != nullptr && parameters != nullptr
+        && standalone_xefg_frontend.load(std::memory_order_acquire) != 0
+        && independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+      RuntimeLock lock(runtime_mutex);
+      if (CreatedSrHandle(handle)) {
+        evaluate_chain.ngx_owned = true;
+        const SuccessfulSrCoreScope core_scope(command_list, handle);
+        ObserveAdaptiveSourceOutput(handle, parameters);
+        CapturePresentGuides(command_list, handle, parameters,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true);
+      }
+    }
     CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
     return result;
   }
@@ -24976,6 +25084,19 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
   }
   ObserveReleasedD3D12Source(command_list, handle);
   if (!enabled.load()) {
+    if (source_scope.owner && handle != nullptr && parameters != nullptr
+        && standalone_xefg_frontend.load(std::memory_order_acquire) != 0
+        && independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+      RuntimeLock lock(runtime_mutex);
+      if (CreatedSrHandle(handle)) {
+        evaluate_chain.ngx_owned = true;
+        const SuccessfulSrCoreScope core_scope(command_list, handle);
+        ObserveAdaptiveSourceOutput(handle, parameters);
+        CapturePresentGuides(command_list, handle, parameters,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true);
+      }
+    }
     CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
     return result;
   }
@@ -26040,6 +26161,9 @@ inline sl::Result HookedStreamlineEvaluate(
   if (result == sl::Result::eOk) {
     GuardHook([&] { ConfirmAdaptiveSourceOutput(streamline_output_context); });
   }
+  // With NR off, only the confirmed inner SR evaluate lends native guides.
+  // The fallback's synthetic viewport handle carries no SR sequence receipt.
+  if (!enabled.load(std::memory_order_relaxed)) return result;
   if (result != sl::Result::eOk
       || (feature != sl::kFeatureDLSS && feature != sl::kFeatureDLSS_RR)
       || NrYieldsToForeign()
@@ -26784,6 +26908,11 @@ inline void OnInitDevice(reshade::api::device* device) {
     temporal_backend::client::Load();
     if (device->get_api() == reshade::api::device_api::d3d12
         && independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+      GuardHook([&] {
+        auto* native = reinterpret_cast<ID3D12Device*>(device->get_native());
+        renodx::utils::directx::NativeFromReShadeProxy(&native);
+        if (fg::PinRuntimeCallback()) host_gui_dx12::InstallPipelineCapture(native, reshade::internal::get_reshade_module_handle());
+      });
       std::shared_ptr<temporal_backend::client::Module> module;
       {
         std::shared_lock lock(temporal_backend::client::modules.mutex);
@@ -29984,6 +30113,7 @@ inline void OnInitEffectRuntime(reshade::api::effect_runtime* runtime) {
 inline void OnDestroyEffectRuntime(reshade::api::effect_runtime* runtime) {
   ObserveOrdinaryPresentEffects(runtime, false);
   host_gui_dx11::Forget(runtime);
+  host_gui_dx12::Forget(runtime);
   std::scoped_lock lock(overlay_listener_mutex);
   std::erase(live_effect_runtimes, runtime);
   effect_runtime_generations.erase(runtime);
@@ -30069,7 +30199,19 @@ inline void ServiceDisabledNr() {
   // proof. No age, CPU present count or abandoned-device rule can free it.
   if (!ReleasePresentPath()) return;
   if (fg_service::HasResources()) return;
+  decltype(features) standalone_sources;
+  if (standalone_xefg_frontend.load(std::memory_order_acquire) != 0
+      && independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+    // The game still owns these SR handles. Keep their clock and Create
+    // contract so FG can capture the next success after NR frees its state.
+    for (const auto& [handle, feature] : features) {
+      if (!CreatedSrHandle(handle) || !EditReuseSourceConfirmed(handle, feature)) continue;
+      auto& source = standalone_sources.emplace(handle, create_contracts.at(handle)).first->second;
+      source.sr_sequence = feature.sr_sequence;
+    }
+  }
   ReleaseFeatureStates();
+  features.swap(standalone_sources);
   ReleaseAllWorksets();
   FlushRetiredResources();
   ReleaseCodecPipeline();
@@ -38802,6 +38944,10 @@ inline void OnDestroyDevice(reshade::api::device* device) {
 // A surviving D3D12 Present stream with an active output keeps its device
 // state. The destroyed swapchain's own recordings still retire locally.
 inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  std::optional<BridgeDeviceLock> depth_section;
+  if (swapchain != nullptr && swapchain->get_device()->get_api() == reshade::api::device_api::d3d11) {
+    depth_section.emplace();
+  }
   CancelLateBridgePresent(swapchain);
 #if defined(NR_NEXUS_DEV_CONTROL)
   native_ui_alpha_observation::EndScope("swapchain_lifecycle_changed");
@@ -38811,6 +38957,9 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
     RuntimeLock lock(runtime_mutex);
     InvalidateOrdinaryPresentAttemptsLocked(reinterpret_cast<uintptr_t>(swapchain));
     if (auto stream = present_streams.find(swapchain); stream != present_streams.end()) {
+      if (!resize && stream->second.standalone_depth11 != nullptr) {
+        stream->second.standalone_depth11->Retire(depth_section && depth_section->OwnsSection() ? bridge.context_native : nullptr);
+      }
       if (auto& dlaa = stream->second.dlaa; dlaa.output != nullptr) {
         stream->second.standalone_submission.WaitForRetirement();
         dlaa.output->edit.Collect();
@@ -38840,6 +38989,8 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
     RuntimeLock lock(runtime_mutex);
     RetirePresentStream(swapchain);
   });
+  temporal_backend::client::GuideSubmission::CollectRetired();
+  temporal_backend::StandaloneDepthDx11::PollRetired(depth_section && depth_section->OwnsSection() ? bridge.context_native : nullptr);
   destroy_swapchain_events.fetch_add(1, std::memory_order_relaxed);
   // The bridge can hold its private device before NR itself ever
   // initialized on it (no evaluate reached the runtime yet).
@@ -39312,6 +39463,7 @@ inline void RegisterReShadeCallbacks() {
   internal::overlay_listeners = {};
   internal::hud_overlay_open.store(false, std::memory_order_relaxed);
 
+  temporal_backend::standalone_camera_source::Install();
   reshade::register_event<reshade::addon_event::create_device>(internal::OnCreateTemporalDevice);
   reshade::register_event<reshade::addon_event::init_device>(internal::OnInitDevice);
   reshade::register_event<reshade::addon_event::init_command_list>(
@@ -39355,6 +39507,7 @@ inline void RegisterReShadeCallbacks() {
   // must not remove the current window's layer before it is replaced.
   reshade::register_event<reshade::addon_event::reshade_overlay>(internal::OnHostGuiOverlay);
   reshade::register_event<reshade::addon_event::reshade_present>(host_gui_dx11::AfterPresent);
+  reshade::register_event<reshade::addon_event::reshade_present>(host_gui_dx12::AfterPresent);
   reshade::register_event<reshade::addon_event::reshade_open_overlay>(internal::OnReshadeOpenOverlay);
   if (!internal::ui_capture_dir.empty()) {
     reshade::register_event<reshade::addon_event::reshade_overlay>(internal::OnUiCaptureOverlay);

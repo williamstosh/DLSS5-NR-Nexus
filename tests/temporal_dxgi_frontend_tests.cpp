@@ -1,8 +1,14 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #include <d3d12sdklayers.h>
 #include <windows.h>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 #include "../temporal/fg_dx12.hpp"
 #define NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT 1
@@ -11,21 +17,79 @@
 
 namespace dxgi = renodx::addons::dlss5::temporal_dxgi;
 namespace backend = renodx::addons::dlss5::temporal_backend;
+namespace detours = renodx::addons::dlss5::detour_guard;
 using Microsoft::WRL::ComPtr;
 
 using SdkPresent = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain4*, UINT, UINT);
 inline SdkPresent sdk_present = nullptr;
 inline IDXGISwapChain4* sdk_chain = nullptr;  // Owned by the active test frontend.
-inline renodx::addons::dlss5::detour_guard::Record sdk_present_record;
+inline detours::Record sdk_present_record;
 inline std::atomic<HRESULT> inject_result{S_OK};
-inline UINT injected_flags = 0;
+inline std::atomic_uint32_t physical_tests{0};
+inline std::atomic_bool mock_overlapping_test{false};
+inline UINT last_physical_sync = 0, last_physical_flags = 0;
 inline bool sdk_discontinuity = false;
+inline bool fail_next_end_resize = false;
+inline uint32_t end_resize_calls = 0;
+struct PresentOverlap {
+  std::promise<void> formal_entered;
+  std::future<void> test_finished;
+  bool completed_in_present = false;
+};
+inline PresentOverlap* present_overlap = nullptr;
+
 HRESULT STDMETHODCALLTYPE OverridePresent(IDXGISwapChain4* chain, UINT sync, UINT flags) {
+  if (chain != sdk_chain) return sdk_present(chain, sync, flags);
+  if ((flags & DXGI_PRESENT_TEST) != 0) {
+    ++physical_tests;
+    if (mock_overlapping_test) return S_OK;
+    return sdk_present(chain, sync, flags);
+  }
+  last_physical_sync = sync;
+  last_physical_flags = flags;
   if (const auto result = inject_result.exchange(S_OK); result != S_OK) {
-    injected_flags = flags;
+    if (present_overlap != nullptr) {
+      present_overlap->formal_entered.set_value();
+      present_overlap->completed_in_present =
+          present_overlap->test_finished.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    }
     return result;
   }
   return sdk_present(chain, sync, flags);
+}
+backend::WindowResult EndResize(void* owner, DXGI_COLOR_SPACE_TYPE color_space) noexcept {
+  ++end_resize_calls;
+  if (std::exchange(fail_next_end_resize, false)) return backend::WindowResult::FAILED;
+  return NexusTemporalEndWindowResizeDx12(owner, color_space);
+}
+
+using QueueSignal = HRESULT(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64);
+inline QueueSignal queue_signal = nullptr;
+inline detours::Record queue_signal_record;
+struct SignalFailure {
+  ID3D12CommandQueue* queue = nullptr;
+  DWORD thread = 0;
+  ComPtr<ID3D12Fence> missed_fence;
+  UINT64 missed_value = 0;
+  HRESULT repair_result = E_PENDING;
+};
+inline std::atomic<SignalFailure*> signal_failure{nullptr};
+
+HRESULT STDMETHODCALLTYPE OverrideSignal(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) {
+  auto* fault = signal_failure.load();
+  if (fault == nullptr || queue != fault->queue || GetCurrentThreadId() != fault->thread) {
+    return queue_signal(queue, fence, value);
+  }
+  if (fault->missed_fence == nullptr) {
+    fault->missed_fence = fence;
+    fault->missed_value = value;
+    return E_ACCESSDENIED;
+  }
+  const auto result = queue_signal(queue, fence, value);
+  if (fence == fault->missed_fence.Get() && value == fault->missed_value) {
+    fault->repair_result = result;
+  }
+  return result;
 }
 backend::WindowResult CreateSdkWindow(const backend::CreateWindowDx12* info, void** owner, IDXGISwapChain4** output) noexcept {
   const auto result = NexusTemporalCreateWindowDx12(info, owner, output);
@@ -85,7 +149,10 @@ struct TestState {
   void* frontend_owner = nullptr;
   ComPtr<ID3D12Resource> motion, depth;
   std::vector<uint8_t> last_closed, last_presentation;
-  uint64_t last_attempt = 0;
+  uint64_t last_generation = 0, last_attempt = 0, submitted_attempt = 0;
+  bool last_do_not_wait = false, submitted_regions = false;
+  RECT submitted_dirty{}, submitted_scroll{};
+  POINT submitted_offset{};
   DXGI_COLOR_SPACE_TYPE last_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 };
 
@@ -93,12 +160,15 @@ bool Prepare(const dxgi::Dx12SourceFrame* source, backend::WindowFrameDx12* fram
   auto* state = static_cast<TestState*>(context);
   try {
     ++state->preparations;
+    state->last_generation = source->buffer_generation;
     state->last_attempt = source->application_attempt;
+    state->last_do_not_wait = frame->do_not_wait;
     state->last_color_space = source->color_space;
     ComPtr<ID3D12Resource> placed;
     state->last_present_identity = sdk_chain != nullptr
         && SUCCEEDED(sdk_chain->GetBuffer(sdk_chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&placed)))
-        && placed.Get() == frame->final_color && frame->color_state == D3D12_RESOURCE_STATE_PRESENT
+        && placed.Get() == frame->final_color && placed.Get() == frame->complete_base
+        && frame->color_state == D3D12_RESOURCE_STATE_PRESENT
         && frame->producer_fence == source->producer_fence && frame->producer_value == source->producer_value
         && source->producer_fence != nullptr && source->producer_value != 0;
     auto transfer = state->gpu->CreateTextureTransfer(source->closed_color);
@@ -127,10 +197,19 @@ bool Prepare(const dxgi::Dx12SourceFrame* source, backend::WindowFrameDx12* fram
     return false;
   }
 }
-void Submitted(const dxgi::Dx12SourceFrame*, const backend::WindowReceiptDx12* receipt, HRESULT, void* context) noexcept {
+void Submitted(const dxgi::Dx12SourceFrame* source, const backend::WindowReceiptDx12* receipt, HRESULT, void* context) noexcept {
   auto* state = static_cast<TestState*>(context);
   ++state->submissions;
   if (receipt->generation_scheduled) ++state->generated;
+  state->submitted_attempt = source->application_attempt;
+  const auto* regions = source->presentation_parameters;
+  state->submitted_regions = regions != nullptr && regions->DirtyRectsCount == 1
+                             && regions->pScrollRect != nullptr && regions->pScrollOffset != nullptr;
+  if (state->submitted_regions) {
+    state->submitted_dirty = regions->pDirtyRects[0];
+    state->submitted_scroll = *regions->pScrollRect;
+    state->submitted_offset = *regions->pScrollOffset;
+  }
 }
 HRESULT Create(const dxgi::FactoryRequest* request, IDXGISwapChain4** output, void* context) noexcept {
   auto* state = static_cast<TestState*>(context);
@@ -145,7 +224,7 @@ HRESULT Create(const dxgi::FactoryRequest* request, IDXGISwapChain4** output, vo
                                    backend::WindowReceiptDx12* receipt) noexcept {
                       sdk_discontinuity = frame->discontinuity;
                       return NexusTemporalPrepareWindowDx12(owner, frame, receipt);
-                    }, .disable = &NexusTemporalDisableWindowDx12, .observe_present = &NexusTemporalObserveWindowPresentDx12, .begin_resize = &NexusTemporalBeginWindowResizeDx12, .end_resize = &NexusTemporalEndWindowResizeDx12, .query = &NexusTemporalQueryWindowDx12, .destroy = &DestroyWindowOwner, .present = &NexusTemporalPresentWindowDx12},
+                    }, .disable = &NexusTemporalDisableWindowDx12, .observe_present = &NexusTemporalObserveWindowPresentDx12, .begin_resize = &NexusTemporalBeginWindowResizeDx12, .end_resize = &EndResize, .query = &NexusTemporalQueryWindowDx12, .destroy = &DestroyWindowOwner, .present = &NexusTemporalPresentWindowDx12},
       .callbacks = {.prepare = &Prepare, .submitted = &Submitted, .context = state}};
   const auto result = NexusTemporalCreateFrontendDx12(&create, &state->frontend_owner, output);
   return (result == backend::WindowResult::READY ? S_OK : E_FAIL);
@@ -205,6 +284,27 @@ int wmain(int argc, wchar_t** argv) {
     d3d12_test::Check(SUCCEEDED(frontend->GetBuffer(0, IID_PPV_ARGS(&unknown))), "GetBuffer generic IID normalized through real resource");
     unknown.Reset();
     d3d12_test::Check(frontend->GetFrameLatencyWaitableObject() != nullptr, "waitable object preserved");
+    const auto application_identity = [&] {
+      backend::ApplicationFrameIdentityDxgi identity;
+      UINT size = sizeof(identity);
+      d3d12_test::Check(frontend->GetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, &size, &identity) == S_OK
+                            && size == sizeof(identity),
+                        "DX12 current application identity");
+      return identity;
+    };
+    UINT size = 0;
+    d3d12_test::Check(frontend->GetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, &size, nullptr) == S_OK
+                          && size == sizeof(backend::ApplicationFrameIdentityDxgi),
+                      "DX12 application identity size-only query");
+    uint32_t short_identity = 0x12345678;
+    size = sizeof(short_identity);
+    d3d12_test::Check(frontend->GetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, &size, &short_identity)
+                              == DXGI_ERROR_MORE_DATA
+                          && size == sizeof(backend::ApplicationFrameIdentityDxgi) && short_identity == 0x12345678,
+                      "DX12 short application identity query leaves destination intact");
+    const auto first_identity = application_identity();
+    d3d12_test::Check(first_identity.buffer_generation == 1 && first_identity.application_attempt == 1,
+                      "DX12 first window generation and attempt");
     auto upload = [&](const std::vector<uint8_t>& pixels) {
       ComPtr<ID3D12Resource> texture;
       d3d12_test::Check(SUCCEEDED(frontend->GetBuffer(frontend->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&texture))), "app buffer");
@@ -227,7 +327,13 @@ int wmain(int argc, wchar_t** argv) {
     d3d12_test::Check(state.last_closed == base && state.last_presentation == base && state.preparations == 1,
                       "complete B copied after effects boundary");
     d3d12_test::Check(state.last_present_identity, "complete B already on the actual current SDK buffer and producer fence");
-    d3d12_test::Check(SUCCEEDED(frontend->Present(0, DXGI_PRESENT_TEST)) && state.preparations == 1, "TEST leaves source history unchanged");
+    d3d12_test::Check(state.last_generation == first_identity.buffer_generation && state.last_attempt == first_identity.application_attempt
+                          && state.submitted_attempt == first_identity.application_attempt
+                          && application_identity().application_attempt == first_identity.application_attempt + 1,
+                      "DX12 early identity follows the same prepared and submitted B");
+    d3d12_test::Check(SUCCEEDED(frontend->Present(0, DXGI_PRESENT_TEST)) && state.preparations == 1
+                          && application_identity().application_attempt == first_identity.application_attempt + 1,
+                      "TEST leaves source history unchanged");
     upload(std::vector<uint8_t>(base.size(), 0x21));
     inject_result.store(DXGI_STATUS_OCCLUDED);
     d3d12_test::Check(frontend->Present(1, 0) == DXGI_STATUS_OCCLUDED && state.last_attempt == 2,
@@ -253,22 +359,168 @@ int wmain(int argc, wchar_t** argv) {
           const auto expected = (x < 4 ? partial[index] : base[(y * 256 + x - 4) * 4 + channel]);
           d3d12_test::Check(state.last_closed[index] == expected, "scroll reads prior application B; dirty wins");
         }
-    d3d12_test::Check(state.last_attempt == 2 && state.submissions == 3, "occlusion did not replace the previous accepted base or advance the source");
+    d3d12_test::Check(state.last_attempt == 3 && state.submissions == 3,
+                      "occlusion kept the previous accepted base and consumed its own attempt");
     state.fg = true;
     upload(base);
-    inject_result.store(DXGI_ERROR_WAS_STILL_DRAWING);
+    constexpr UINT nonblocking = DXGI_PRESENT_DO_NOT_WAIT;
+    constexpr UINT restart = nonblocking | DXGI_PRESENT_RESTART;
     const auto before_retry = state.preparations;
-    constexpr UINT restart = DXGI_PRESENT_DO_NOT_WAIT | DXGI_PRESENT_RESTART;
-    d3d12_test::Check(frontend->Present(0, restart) == DXGI_ERROR_WAS_STILL_DRAWING, "fault-injected SDK nonblocking retry");
-    d3d12_test::Check(injected_flags == restart && state.preparations == before_retry + 1, "original flags and one preparation retained");
+    const auto retry_identity = application_identity();
+    RECT retry_dirty = dirty, retry_scroll = scroll;
+    POINT retry_offset = offset;
+    const DXGI_PRESENT_PARAMETERS retry_parameters{.DirtyRectsCount = 1, .pDirtyRects = &retry_dirty,
+                                                    .pScrollRect = &retry_scroll, .pScrollOffset = &retry_offset};
+    const auto tests_before_overlap = physical_tests.load();
+    std::promise<void> test_finished;
+    PresentOverlap overlap{.test_finished = test_finished.get_future()};
+    auto competing_test = std::async(std::launch::async, [&, entered = overlap.formal_entered.get_future()] {
+      if (entered.wait_for(std::chrono::seconds(5)) != std::future_status::ready) return E_PENDING;
+      const auto result = frontend->Present(0, DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_WAIT);
+      test_finished.set_value();
+      return result;
+    });
+    mock_overlapping_test = true;
+    present_overlap = &overlap;
+    inject_result.store(DXGI_ERROR_WAS_STILL_DRAWING);
+    const auto pending_result = frontend->Present1(0, nonblocking, &parameters);
+    present_overlap = nullptr;
+    const auto overlap_result = competing_test.get();
+    mock_overlapping_test = false;
+    d3d12_test::Check(pending_result == DXGI_ERROR_WAS_STILL_DRAWING, "fault-injected SDK nonblocking retry");
+    d3d12_test::Check(overlap.completed_in_present && overlap_result == DXGI_ERROR_WAS_STILL_DRAWING
+                          && physical_tests == tests_before_overlap,
+                      "concurrent nonblocking TEST cannot enter the owner during a formal Present");
+    d3d12_test::Check(last_physical_sync == 0 && last_physical_flags == nonblocking && state.preparations == before_retry + 1
+                          && state.last_do_not_wait && application_identity().application_attempt == retry_identity.application_attempt,
+                      "original flags, nonblocking Prepare and one pending attempt retained");
+    const auto before_pending_test = state.submissions;
+    d3d12_test::Check(SUCCEEDED(frontend->Present(0, DXGI_PRESENT_TEST)) && state.submissions == before_pending_test
+                          && physical_tests == tests_before_overlap + 1
+                          && application_identity().application_attempt == retry_identity.application_attempt,
+                      "serialized TEST reaches the owner and preserves the pending B");
+    ++dirty.left;
+    ++scroll.left;
+    ++offset.x;
+    HRESULT retry_result = DXGI_ERROR_WAS_STILL_DRAWING;
+    for (uint32_t try_count = 0; try_count < 100 && retry_result == DXGI_ERROR_WAS_STILL_DRAWING; ++try_count) {
+      retry_result = frontend->Present1(0, nonblocking, &retry_parameters);
+      if (retry_result == DXGI_ERROR_WAS_STILL_DRAWING) Sleep(2);
+    }
+    d3d12_test::Check(retry_result == S_OK && state.preparations == before_retry + 1 && last_physical_flags == nonblocking
+                          && state.submitted_attempt == retry_identity.application_attempt && state.submitted_regions
+                          && EqualRect(&state.submitted_dirty, &retry_dirty) && EqualRect(&state.submitted_scroll, &retry_scroll)
+                          && state.submitted_offset.x == retry_offset.x && state.submitted_offset.y == retry_offset.y
+                          && application_identity().application_attempt == retry_identity.application_attempt + 1,
+                      "same B retry uses the saved rectangles, scroll, flags and identity");
+
+    upload(base);
+    const auto replacement_identity = application_identity();
+    const auto before_replacement = state.preparations;
+    inject_result.store(DXGI_ERROR_WAS_STILL_DRAWING);
+    d3d12_test::Check(frontend->Present1(0, restart, &retry_parameters) == DXGI_ERROR_WAS_STILL_DRAWING,
+                      "dirty replacement starts from a pending B");
     d3d12_test::Check(sdk_discontinuity, "restart reaches the presentation backend before its next Present");
-    d3d12_test::Check(SUCCEEDED(frontend->Present(1, 0)) && state.preparations == before_retry + 1, "retry reuses same B and receipt without source advance");
+    upload(std::vector<uint8_t>(base.size(), 0x79));
+    inject_result.store(DXGI_STATUS_OCCLUDED);
+    d3d12_test::Check(frontend->Present1(0, restart, &parameters) == DXGI_STATUS_OCCLUDED
+                          && state.preparations == before_replacement + 2
+                          && state.submitted_attempt == replacement_identity.application_attempt + 1
+                          && EqualRect(&state.submitted_dirty, &dirty) && EqualRect(&state.submitted_scroll, &scroll)
+                          && state.submitted_offset.x == offset.x && state.last_closed[dirty.left * 4] == 0x79
+                          && application_identity().application_attempt == replacement_identity.application_attempt + 2,
+                      "changed dirty and scroll submit fresh pixels under a new attempt");
     for (uint32_t sequence = 0; sequence < 14; ++sequence) {
       upload(base);
       d3d12_test::Check(SUCCEEDED(frontend->Present(1, 0)), "FG-enabled app frame accepted");
       d3d12_test::Check(!sdk_discontinuity, "normal subsequent frames do not inherit restart");
     }
     d3d12_test::Check(state.generated >= 7, "frontend really prepares independent FG after warmup");
+    state.fg = false;
+    {
+      const std::vector<uint8_t> after_signal(base.size(), 0x47);
+      upload(after_signal);
+      ComPtr<ID3D12Fence> gate;
+      d3d12_test::Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))),
+                        "D3D12 signal test queue gate");
+      queue_signal = reinterpret_cast<QueueSignal>((*reinterpret_cast<void***>(gpu.queue.Get()))[14]);
+      const detours::Hook signal_hook{"test D3D12 frontend copy Signal", reinterpret_cast<void**>(&queue_signal),
+                                      reinterpret_cast<void*>(&OverrideSignal), &queue_signal_record};
+      size_t failed_hooks = 0;
+      d3d12_test::Check(detours::AttachAll(std::array{signal_hook}, &failed_hooks) == 1, "D3D12 Signal test hook install");
+      const auto detach = [&](int*) {
+        signal_failure = nullptr;
+        detours::Detach(signal_hook);
+      };
+      int hook_key = 0;
+      const std::unique_ptr<int, decltype(detach)> signal_hook_scope(&hook_key, detach);
+      const auto before_signal = application_identity();
+      const auto before_signal_prepare = state.preparations;
+      const auto before_signal_submit = state.submissions;
+      const auto before_signal_index = frontend->GetCurrentBackBufferIndex();
+      std::promise<void> finish_probe;
+      auto release_gate = std::async(std::launch::async, [gate, finished = finish_probe.get_future()] {
+        const bool finished_before_timeout = finished.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        return std::pair{gate->Signal(1), finished_before_timeout};
+      });
+      d3d12_test::Check(SUCCEEDED(gpu.queue->Wait(gate.Get(), 1)), "hold actual queue behind the signal fault");
+      SignalFailure fault{.queue = gpu.queue.Get(), .thread = GetCurrentThreadId()};
+      signal_failure = &fault;
+      const auto signal_result = frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+      const auto failed_attempt = application_identity();
+      const auto repair_result = frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+      const bool repair_is_pending = fault.missed_fence != nullptr
+                                     && fault.missed_fence->GetCompletedValue() < fault.missed_value;
+      signal_failure = nullptr;
+      finish_probe.set_value();
+      const auto [gate_result, did_not_block] = release_gate.get();
+      d3d12_test::Check(SUCCEEDED(gate_result) && did_not_block, "nonblocking Present returns with its queue gate still closed");
+      d3d12_test::Check(signal_result == E_ACCESSDENIED && fault.missed_value != 0
+                            && failed_attempt.application_attempt == before_signal.application_attempt + 1
+                            && repair_result == DXGI_ERROR_WAS_STILL_DRAWING && fault.repair_result == S_OK
+                            && repair_is_pending && state.preparations == before_signal_prepare
+                            && state.submissions == before_signal_submit
+                            && frontend->GetCurrentBackBufferIndex() == before_signal_index
+                            && application_identity().application_attempt == failed_attempt.application_attempt,
+                        "failed Signal leaves no accepted B and repair queues a real completion without blocking");
+      gpu.Submit();
+      d3d12_test::Check(fault.missed_fence->GetCompletedValue() >= fault.missed_value,
+                        "same-queue repair point actually completed");
+      d3d12_test::Check(frontend->Present(1, 0) == S_OK && state.last_closed == after_signal
+                            && state.submitted_attempt == failed_attempt.application_attempt,
+                        "frontend recovered after an Execute followed by a failed Signal");
+    }
+    {
+      ComPtr<ID3D12CommandQueue> migrated_queue;
+      const D3D12_COMMAND_QUEUE_DESC queue_description{};
+      d3d12_test::Check(SUCCEEDED(gpu.device->CreateCommandQueue(&queue_description, IID_PPV_ARGS(&migrated_queue))),
+                        "D3D12 alternate valid direct queue");
+      const UINT nodes[]{1, 1};
+      IUnknown* queues[]{migrated_queue.Get(), migrated_queue.Get()};
+      const auto before_resize = application_identity();
+      const auto before_end_resize = end_resize_calls;
+      d3d12_test::Check(frontend->ResizeBuffers1(2, 256, 128, description.Format, description.Flags, nodes, queues)
+                                == DXGI_ERROR_UNSUPPORTED
+                            && end_resize_calls == before_end_resize
+                            && application_identity().buffer_generation == before_resize.buffer_generation,
+                        "explicit queue migration is rejected before the physical lifecycle changes");
+      fail_next_end_resize = true;
+      d3d12_test::Check(frontend->ResizeBuffers(3, 256, 128, description.Format, description.Flags) == E_FAIL
+                            && !fail_next_end_resize && end_resize_calls == before_end_resize + 1,
+                        "physical success does not hide an EndResize failure");
+      DXGI_SWAP_CHAIN_DESC1 resized{};
+      d3d12_test::Check(sdk_chain->GetDesc1(&resized) == S_OK && resized.BufferCount == 3
+                            && application_identity().buffer_generation == before_resize.buffer_generation + 1
+                            && frontend->GetFrameLatencyWaitableObject() != nullptr,
+                        "the actual physical generation changed and still exposes a waitable handle");
+      const auto new_identity = application_identity();
+      upload(base);
+      d3d12_test::Check(frontend->Present(1, 0) == S_OK && end_resize_calls == before_end_resize + 2
+                            && state.last_generation == new_identity.buffer_generation
+                            && state.submitted_attempt == new_identity.application_attempt
+                            && state.last_closed == base && state.last_presentation == base,
+                        "first legal B after EndResize recovery uses only the new generation");
+    }
     const auto prepared = state.preparations;
     NexusTemporalClearAllFrontendsDx12(reinterpret_cast<const void*>(uintptr_t{1}));
     upload(base);
@@ -354,7 +606,8 @@ int wmain(int argc, wchar_t** argv) {
         }
       }
     }
-    std::cout << "PASS cached-native factory + host-overwritten vtable before/after; exact app device/GetBuffer QI; Present1 closed pixels; TEST; injected nonblocking retry; FG-on; context clear; resize; BGRA GPU swizzle; scRGB float/PQ10 HDR; teardown; debug=0\n";
+    std::cout << "PASS DX12 frontend identity, closed pixels, TEST serialization, retry and replacement, Signal recovery, "
+                 "ResizeBuffers1 rejection, EndResize recovery, waitable object, FG warmup, context clear, color formats and teardown\n";
     return 0;
   } catch (const std::exception& error) {
     dxgi::ClearFactoryCallbacks();

@@ -1,6 +1,9 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <atomic>
+#include <cstdint>
+
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <d3d12.h>
@@ -10,6 +13,13 @@
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_camera_source {
 
+struct Dx11CpuEventCounts {
+  uint64_t initial_data = 0;
+  uint64_t immediate_updates_seen = 0;
+  uint64_t deferred_updates_recorded = 0;
+  uint64_t write_maps_seen = 0;
+};
+
 inline DeviceQueue SourceIdentity(reshade::api::command_queue* queue) {
   if (queue == nullptr) return {};
   return {.device = queue->get_device()->get_native(), .queue = queue->get_native()};
@@ -18,6 +28,11 @@ inline DeviceQueue SourceIdentity(reshade::api::command_queue* queue) {
 namespace internal {
 
 namespace api = reshade::api;
+
+inline std::atomic_uint64_t d11_initial_data = 0;
+inline std::atomic_uint64_t d11_immediate_updates = 0;
+inline std::atomic_uint64_t d11_deferred_updates = 0;
+inline std::atomic_uint64_t d11_write_maps = 0;
 
 template <typename Callback>
 void Observe(Callback&& callback) noexcept {
@@ -82,12 +97,13 @@ inline bool IsObservedBuffer(api::device_api backend, const api::resource_desc& 
          && (desc.usage & api::resource_usage::unordered_access) == api::resource_usage::undefined;
 }
 
-inline void RememberBuffer(api::device* device, api::resource resource) {
-  if (resource.handle == 0 || observer.HasBuffer(device->get_native(), resource.handle)) return;
+inline bool RememberBuffer(api::device* device, api::resource resource) {
+  if (resource.handle == 0) return false;
+  if (observer.HasBuffer(device->get_native(), resource.handle)) return true;
   const auto desc = device->get_resource_desc(resource);
-  if (IsObservedBuffer(device->get_api(), desc)) {
-    observer.AddBuffer(device->get_native(), resource.handle, desc.buffer.size);
-  }
+  if (!IsObservedBuffer(device->get_api(), desc)) return false;
+  observer.AddBuffer(device->get_native(), resource.handle, desc.buffer.size);
+  return true;
 }
 
 inline void OnInitResource(api::device* device, const api::resource_desc& desc, const api::subresource_data* initial,
@@ -97,6 +113,7 @@ inline void OnInitResource(api::device* device, const api::resource_desc& desc, 
         || !IsObservedBuffer(device->get_api(), desc)) return;
     observer.AddBuffer(device->get_native(), resource.handle, desc.buffer.size);
     if (initial != nullptr && initial->data != nullptr) {
+      d11_initial_data.fetch_add(1, std::memory_order_relaxed);
       observer.Write(device->get_native(), 0, resource.handle, 0, desc.buffer.size, initial->data);
     }
   });
@@ -141,7 +158,9 @@ inline void OnResetList(api::command_list* list) noexcept {
 inline bool OnUpdateBuffer(api::device* device, const void* data, api::resource resource, uint64_t offset, uint64_t size) noexcept {
   Observe([&] {
     if (!observer.WatchesDevice(device->get_native())) return;
-    RememberBuffer(device, resource);
+    if (RememberBuffer(device, resource) && device->get_api() == api::device_api::d3d11 && data != nullptr && size != 0) {
+      d11_immediate_updates.fetch_add(1, std::memory_order_relaxed);
+    }
     // ReShade reports the written range, but does not expose the D3D11.1
     // COPY_DISCARD flag. Bytes outside a partial update are unproven.
     observer.Write(device->get_native(), 0, resource.handle, offset, size, data,
@@ -156,7 +175,9 @@ inline bool OnUpdateBufferCommand(api::command_list* list, const void* data, api
     const uint64_t id = ObserveList(list);
     if (id == 0) return;
     auto* device = list->get_device();
-    RememberBuffer(device, resource);
+    if (RememberBuffer(device, resource) && device->get_api() == api::device_api::d3d11 && data != nullptr && size != 0) {
+      d11_deferred_updates.fetch_add(1, std::memory_order_relaxed);
+    }
     observer.Write(device->get_native(), id, resource.handle, offset, size, data,
                    device->get_api() == api::device_api::d3d11 && size != UINT64_MAX);
   });
@@ -167,7 +188,9 @@ inline void OnMapBuffer(api::device* device, api::resource resource, uint64_t of
                         uint64_t size, api::map_access access, void**) noexcept {
   Observe([&] {
     if (access == api::map_access::read_only || !observer.WatchesDevice(device->get_native())) return;
-    RememberBuffer(device, resource);
+    if (RememberBuffer(device, resource) && device->get_api() == api::device_api::d3d11) {
+      d11_write_maps.fetch_add(1, std::memory_order_relaxed);
+    }
     observer.MapWrite(device->get_native(), resource.handle, offset, size, access == api::map_access::write_discard);
   });
 }
@@ -183,6 +206,10 @@ inline bool OnCopyBuffer(api::command_list* list, api::resource, uint64_t, api::
     if (id != 0) {
       auto* device = list->get_device();
       const bool d11 = device->get_api() == api::device_api::d3d11;
+      if (!d11) {
+        // This destination can become a tracked CB before submission.
+        RememberBuffer(device, dest);
+      }
       observer.Write(device->get_native(), id, dest.handle, offset, size, nullptr, d11);
     }
   });
@@ -380,6 +407,16 @@ inline bool events_installed = false;
 
 }  // namespace internal
 
+// Process-lifetime totals for watched D3D11 constant buffers. The update
+// callbacks observe the native call inputs before execution; they do not
+// prove that those bytes were applied or used by a draw.
+inline Dx11CpuEventCounts ReadDx11CpuEventCounts() noexcept {
+  return {.initial_data = internal::d11_initial_data.load(std::memory_order_relaxed),
+          .immediate_updates_seen = internal::d11_immediate_updates.load(std::memory_order_relaxed),
+          .deferred_updates_recorded = internal::d11_deferred_updates.load(std::memory_order_relaxed),
+          .write_maps_seen = internal::d11_write_maps.load(std::memory_order_relaxed)};
+}
+
 // Call on the native queue only after the ordered forward actually submits
 // every list and before another submit can overtake this publication.
 inline void NativeSubmit(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) noexcept {
@@ -388,6 +425,29 @@ inline void NativeSubmit(ID3D12CommandQueue* queue, UINT count, ID3D12CommandLis
     const auto source = internal::NativeQueueIdentity(queue);
     if (source.device == 0) return;
     observer.NativeSubmit(source, queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT, {lists, count});
+  });
+}
+
+// The caller reports foreign lists after actual forward. This path only
+// invalidates provenance and never adopts foreign draws or payloads.
+inline void NativeForeignSubmit(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) noexcept {
+  if (queue == nullptr || count == 0 || lists == nullptr) return;
+  internal::Observe([&] {
+    const auto source = internal::NativeQueueIdentity(queue);
+    if (source.device == 0) return;
+    observer.NativeForeignSubmit(source, {lists, count});
+  });
+}
+
+// The producer certifies that this SDK immediate list writes only private
+// resources. Registration is scoped to the native list and owning queue.
+inline void RegisterPrivateImmediateList(reshade::api::command_queue* queue, reshade::api::command_list* list) noexcept {
+  if (queue == nullptr || list == nullptr) return;
+  internal::Observe([&] {
+    auto* device = queue->get_device();
+    if (device == nullptr || device->get_api() != reshade::api::device_api::d3d12 || list->get_device() != device
+        || queue->get_immediate_command_list() != list) return;
+    observer.RegisterPrivateImmediateList(SourceIdentity(queue), internal::ListKey(list), list->get_native());
   });
 }
 

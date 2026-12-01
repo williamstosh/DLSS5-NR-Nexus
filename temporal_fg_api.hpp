@@ -16,6 +16,25 @@ struct ApplicationFrameIdentityDxgi {
   uint64_t buffer_generation = 0, application_attempt = 0;
   bool operator==(const ApplicationFrameIdentityDxgi&) const = default;
 };
+
+// Owners set this on private command lists whose recordings never change
+// application camera constants. The contract covers every Reset of that list.
+inline constexpr GUID CAMERA_NEUTRAL_COMMANDS_DX12{0xf591bc5c, 0x9525, 0x46a0, {0xa6, 0x9d, 0x34, 0xdd, 0x46, 0xb0, 0x8b, 0x42}};
+inline constexpr uint32_t CAMERA_NEUTRAL_COMMANDS_DX12_VERSION = 1;
+
+inline bool MarkCameraNeutralCommandsDx12(ID3D12CommandList* commands) noexcept {
+  return commands != nullptr && SUCCEEDED(commands->SetPrivateData(
+      CAMERA_NEUTRAL_COMMANDS_DX12, sizeof(CAMERA_NEUTRAL_COMMANDS_DX12_VERSION), &CAMERA_NEUTRAL_COMMANDS_DX12_VERSION));
+}
+
+inline bool IsCameraNeutralCommandsDx12(ID3D12CommandList* commands) noexcept {
+  if (commands == nullptr) return false;
+  uint32_t version = 0;
+  UINT size = sizeof(version);
+  return SUCCEEDED(commands->GetPrivateData(CAMERA_NEUTRAL_COMMANDS_DX12, &size, &version))
+      && size == sizeof(version) && version == CAMERA_NEUTRAL_COMMANDS_DX12_VERSION;
+}
+
 enum class WindowResult : uint32_t { READY,
                                      WARMING,
                                      DISABLED,

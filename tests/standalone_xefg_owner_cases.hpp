@@ -61,6 +61,7 @@ struct Mock {
   HRESULT color_space = S_OK;
   HRESULT set_proxy_private_data = S_OK;
   bool recording = false;
+  bool camera_neutral_marked = false;
   bool auto_complete = true;
   bool fail_signal = false;
   bool fail_disable = false;
@@ -87,6 +88,7 @@ struct Mock {
     device.Set(12, +[](Com* self, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*,
                        ID3D12PipelineState*, REFIID, void** out) -> HRESULT {
       self->mock->recording = true;
+      self->mock->camera_neutral_marked = false;
       return self->mock->list.Give(out);
     });
     device.Set(36, +[](Com* self, UINT64, D3D12_FENCE_FLAGS, REFIID, void** out) -> HRESULT {
@@ -123,6 +125,12 @@ struct Mock {
       return out;
     });
     allocator.Set(8, +[](Com*) -> HRESULT { return S_OK; });
+    list.Set(4, +[](Com* self, REFGUID tag, UINT size, const void* data) -> HRESULT {
+      if (tag != backend::CAMERA_NEUTRAL_COMMANDS_DX12 || size != sizeof(uint32_t) || data == nullptr
+          || *static_cast<const uint32_t*>(data) != backend::CAMERA_NEUTRAL_COMMANDS_DX12_VERSION) return E_INVALIDARG;
+      self->mock->camera_neutral_marked = true;
+      return S_OK;
+    });
     list.Set(9, +[](Com* self) -> HRESULT {
       ++self->mock->close_calls;
       return std::exchange(self->mock->recording, false) ? S_OK : E_FAIL;
@@ -320,10 +328,10 @@ void Run(Check check) {
   mock.auto_complete = false;
   mock.fail_signal = true;
   check(prepare() == backend::WindowResult::FAILED && present() == E_ACCESSDENIED
-            && receipt.first_read_fence == nullptr && mock.executed == 1 && mock.motion.refs > 1
+            && receipt.first_read_fence == nullptr && mock.executed == 1 && mock.camera_neutral_marked && mock.motion.refs > 1
             && mock.waits == std::vector<std::pair<ID3D12Fence*, uint64_t>>{
                 {mock.fence.As<ID3D12Fence>(), 3}, {mock.guide_fence.As<ID3D12Fence>(), 7}},
-        "partial Tag executes and retains resources through a failed Signal with independent guide ordering");
+        "the marked SDK list executes partial Tags and retains resources through failed Signal");
 
   frame = mock.Frame(2);
   frame.do_not_wait = true;

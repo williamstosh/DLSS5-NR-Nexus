@@ -16,6 +16,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <set>
 #include <shared_mutex>
@@ -23,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../temporal/dx11_frontend.hpp"
@@ -45,6 +47,12 @@ struct Observations {
   std::set<uint32_t> consumed_writes;
   std::map<uint32_t, uint32_t> presented;
 };
+
+struct Dx11FrontendFaults {
+  HRESULT next_get_buffer = S_OK, next_present = S_OK;
+  uint32_t get_buffer_calls = 0, failed_get_buffers = 0, present_calls = 0, test_calls = 0;
+};
+static Dx11FrontendFaults dx11_frontend_faults;
 
 struct DisplayEvents {
   std::atomic_bool stopping{false};
@@ -75,9 +83,11 @@ class DriverSwapchain : public IDXGISwapChain4 {
   std::atomic_ulong references{1};
   ComPtr<IDXGISwapChain4> original;
   Observations* observations;
+  Dx11FrontendFaults* frontend_faults;
 
  public:
-  DriverSwapchain(IDXGISwapChain4* chain, Observations* data) : original(chain), observations(data) {}
+  DriverSwapchain(IDXGISwapChain4* chain, Observations* data, Dx11FrontendFaults* faults = nullptr)
+      : original(chain), observations(data), frontend_faults(faults) {}
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** value) override {
     if (value == nullptr) return E_POINTER;
     *value = nullptr;
@@ -95,6 +105,7 @@ class DriverSwapchain : public IDXGISwapChain4 {
     return remaining;
   }
   HRESULT STDMETHODCALLTYPE Present(UINT sync, UINT flags) override {
+    if (observations == nullptr || (flags & DXGI_PRESENT_TEST) != 0) return original->Present(sync, flags);
     ComPtr<ID3D12Resource> buffer;
     original->GetBuffer(original->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&buffer));
     uint32_t capture = UINT32_MAX;
@@ -123,7 +134,17 @@ class DriverSwapchain : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override { return original->GetPrivateData(name, size, data); }
   HRESULT STDMETHODCALLTYPE GetParent(REFIID iid, void** value) override { return original->GetParent(iid, value); }
   HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid, void** value) override { return original->GetDevice(iid, value); }
-  HRESULT STDMETHODCALLTYPE GetBuffer(UINT index, REFIID iid, void** value) override { return original->GetBuffer(index, iid, value); }
+  HRESULT STDMETHODCALLTYPE GetBuffer(UINT index, REFIID iid, void** value) override {
+    if (frontend_faults != nullptr) {
+      ++frontend_faults->get_buffer_calls;
+      const auto result = std::exchange(frontend_faults->next_get_buffer, S_OK);
+      if (FAILED(result)) {
+        ++frontend_faults->failed_get_buffers;
+        return result;
+      }
+    }
+    return original->GetBuffer(index, iid, value);
+  }
   HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL enabled, IDXGIOutput* output) override { return original->SetFullscreenState(enabled, output); }
   HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL* enabled, IDXGIOutput** output) override { return original->GetFullscreenState(enabled, output); }
   HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC* value) override { return original->GetDesc(value); }
@@ -239,6 +260,39 @@ static void Observe(const backend::WindowObservationDx12* frame, void* context) 
   auto restored = to_copy;
   std::swap(restored.Transition.StateBefore, restored.Transition.StateAfter);
   frame->commands->ResourceBarrier(1, &restored);
+}
+
+static std::atomic_bool fail_dx11_end_resize{false};
+
+static backend::WindowResult CreateDx11Window(const backend::CreateWindowDx12* info, void** owner,
+                                              IDXGISwapChain4** physical) noexcept {
+  ComPtr<IDXGISwapChain4> sdk_proxy;
+  const auto result = NexusTemporalCreateWindowDx12(info, owner, &sdk_proxy);
+  if (result != backend::WindowResult::READY) return result;
+  // The factory's observer wraps DXGI below FFX. Fault the GetBuffer
+  // actually called by the frontend, above FFX's replacement buffers.
+  *physical = new (std::nothrow) DriverSwapchain(sdk_proxy.Get(), nullptr, &dx11_frontend_faults);
+  if (*physical != nullptr) return result;
+  sdk_proxy.Reset();
+  NexusTemporalDestroyWindowDx12(*owner);
+  *owner = nullptr;
+  return backend::WindowResult::FAILED;
+}
+
+static HRESULT PresentDx11Window(void* owner, UINT sync, UINT flags, backend::WindowReceiptDx12* receipt) noexcept {
+  if ((flags & DXGI_PRESENT_TEST) != 0) {
+    ++dx11_frontend_faults.test_calls;
+  } else {
+    ++dx11_frontend_faults.present_calls;
+    const auto result = std::exchange(dx11_frontend_faults.next_present, S_OK);
+    if (result != S_OK) return result;
+  }
+  return NexusTemporalPresentWindowDx12(owner, sync, flags, receipt);
+}
+
+static backend::WindowResult EndDx11Resize(void* owner, DXGI_COLOR_SPACE_TYPE color_space) noexcept {
+  if (fail_dx11_end_resize.exchange(false)) return backend::WindowResult::FAILED;
+  return NexusTemporalEndWindowResizeDx12(owner, color_space);
 }
 
 int wmain(int count, wchar_t** arguments) {
@@ -407,6 +461,235 @@ int wmain(int count, wchar_t** arguments) {
     const auto instance = GetModuleHandleW(nullptr);
     const WNDCLASSW window_class{.lpfnWndProc = DefWindowProcW, .hInstance = instance, .lpszClassName = L"NexusTemporalNativeWindow"};
     RegisterClassW(&window_class);
+    if (std::wstring_view(arguments[1]) == L"--dx11-hdr-gui-pack") {
+      constexpr UINT width = 64, height = 96;
+      constexpr auto format = DXGI_FORMAT_R10G10B10A2_UNORM;
+      constexpr auto domain = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+      struct GuiProbe {
+        Observations samples;
+        ComPtr<IDXGISwapChain4> physical;
+        ComPtr<ID3D12Resource> ui;
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> commands;
+        ID3D12CommandQueue* queue = nullptr;
+        uint32_t prepared = 0;
+        backend::WindowResult presented = backend::WindowResult::FAILED;
+      } probe;
+      probe.queue = queue.Get();
+      probe.samples.frames.resize(2);
+      const D3D12_HEAP_PROPERTIES read_heap{.Type = D3D12_HEAP_TYPE_READBACK};
+      const D3D12_RESOURCE_DESC row{
+          .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = width * 4, .Height = 1,
+          .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+      for (auto& sample : probe.samples.frames) {
+        sample.footprint = {.Footprint = {.Format = format, .Width = width, .Height = 1,
+                                         .Depth = 1, .RowPitch = width * 4}};
+        require(SUCCEEDED(device->CreateCommittedResource(&read_heap, D3D12_HEAP_FLAG_NONE, &row,
+                                                           D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                           IID_PPV_ARGS(&sample.pixels))),
+                "HDR GUI readback allocation");
+      }
+      require(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&probe.allocator)))
+                  && SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, probe.allocator.Get(), nullptr,
+                                                         IID_PPV_ARGS(&probe.commands)))
+                  && SUCCEEDED(probe.commands->Close()), "HDR GUI mock reader commands");
+      const backend::WindowFunctionsDx12 functions{
+          .create = +[](const backend::CreateWindowDx12* info, void** owner, IDXGISwapChain4** physical) noexcept {
+            auto* probe = static_cast<GuiProbe*>(info->observer_context);
+            ComPtr<IDXGIFactory2> factory;
+            ComPtr<IDXGISwapChain1> chain;
+            if (FAILED(info->factory->QueryInterface(IID_PPV_ARGS(&factory)))
+                || FAILED(factory->CreateSwapChainForHwnd(info->queue, info->window, info->description, nullptr, nullptr, &chain))
+                || FAILED(chain.As(&probe->physical))) return backend::WindowResult::FAILED;
+            *owner = probe;
+            return SUCCEEDED(probe->physical.CopyTo(physical)) ? backend::WindowResult::READY : backend::WindowResult::FAILED;
+          },
+          .prepare = +[](void* owner, const backend::WindowFrameDx12* frame, backend::WindowReceiptDx12* receipt) noexcept {
+            auto* probe = static_cast<GuiProbe*>(owner);
+            ++probe->prepared;
+            if (!frame->enabled || frame->complete_base == nullptr || frame->final_color == frame->complete_base
+                || frame->ui == nullptr || frame->complete_base->GetDesc().Format != DXGI_FORMAT_R10G10B10A2_UNORM
+                || frame->ui->GetDesc().Format != frame->complete_base->GetDesc().Format
+                || frame->producer_fence == nullptr || frame->producer_value == 0
+                || frame->color_space != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+              return backend::WindowResult::FAILED;
+            }
+            probe->ui = frame->ui;
+            receipt->result = backend::WindowResult::READY;
+            return receipt->result;
+          },
+          .disable = +[](void* owner) noexcept { static_cast<GuiProbe*>(owner)->ui.Reset(); },
+          .observe_present = +[](void*, HRESULT) noexcept {},
+          .begin_resize = +[](void*) noexcept {},
+          .end_resize = +[](void*, DXGI_COLOR_SPACE_TYPE) noexcept { return backend::WindowResult::READY; },
+          .query = +[](void*, backend::WindowStatusDx12* status) noexcept { *status = {}; },
+          .destroy = +[](void* owner) noexcept { static_cast<GuiProbe*>(owner)->physical.Reset(); },
+          .present = +[](void* owner, UINT, UINT flags, backend::WindowReceiptDx12* receipt) noexcept {
+            if ((flags & DXGI_PRESENT_TEST) != 0) return S_OK;
+            auto* probe = static_cast<GuiProbe*>(owner);
+            ComPtr<ID3D12Resource> base;
+            if (FAILED(probe->physical->GetBuffer(probe->physical->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&base)))
+                || FAILED(probe->allocator->Reset()) || FAILED(probe->commands->Reset(probe->allocator.Get(), nullptr))) return E_FAIL;
+            const backend::WindowObservationDx12 base_read{
+                .commands = probe->commands.Get(), .color = base.Get(), .color_state = D3D12_RESOURCE_STATE_PRESENT};
+            Observe(&base_read, &probe->samples);
+            if (probe->ui != nullptr) {
+              const backend::WindowObservationDx12 ui_read{.commands = probe->commands.Get(), .color = probe->ui.Get()};
+              Observe(&ui_read, &probe->samples);
+            }
+            if (FAILED(probe->commands->Close())) return E_FAIL;
+            ID3D12CommandList* reads[]{probe->commands.Get()};
+            probe->queue->ExecuteCommandLists(1, reads);
+            probe->ui.Reset();
+            probe->presented = receipt->result;
+            return S_OK;
+          }};
+
+      ComPtr<ID3D11Device> device11;
+      ComPtr<ID3D11DeviceContext> context11;
+      require(SUCCEEDED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
+                                          D3D11_SDK_VERSION, &device11, nullptr, &context11)), "HDR GUI D11 device");
+      hwnd = CreateWindowExW(0, window_class.lpszClassName, L"DX11 HDR GUI pack fixture", WS_POPUP,
+                             0, 0, width, height, nullptr, nullptr, instance, nullptr);
+      require(hwnd != nullptr, "HDR GUI hidden test window");
+      const DXGI_SWAP_CHAIN_DESC1 description{.Width = width, .Height = height, .Format = format, .SampleDesc = {1, 0},
+                                              .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2,
+                                              .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                                              .AlphaMode = DXGI_ALPHA_MODE_IGNORE};
+      const backend::CreateFrontendDx11 create{
+          .application_device = device11.Get(), .application_context = context11.Get(), .bridge_device = device.Get(),
+          .window = {.queue = queue.Get(), .factory = factory.Get(), .window = hwnd, .description = &description,
+                     .library_path = L"", .color_space = domain, .observer_context = &probe},
+          .callbacks = {.prepare = +[](const backend::Dx11SourceFrame*, backend::WindowFrameDx12* frame, void*) noexcept {
+            frame->enabled = true;
+            return true;
+          }}};
+      ComPtr<IDXGISwapChain4> frontend;
+      void* frontend_owner = nullptr;
+      require(NexusTemporalCreateConfiguredFrontendDx11(&create, &functions, &frontend_owner, &frontend)
+                  == backend::WindowResult::READY, "HDR GUI frontend creation");
+      ComPtr<ID3D11Texture2D> scene;
+      ComPtr<ID3D11RenderTargetView> destination;
+      require(SUCCEEDED(frontend->GetBuffer(0, IID_PPV_ARGS(&scene)))
+                  && SUCCEEDED(device11->CreateRenderTargetView(scene.Get(), nullptr, &destination)), "HDR GUI app buffer");
+
+      constexpr char composite_shader[] =
+          "float4 VS(uint id:SV_VertexID):SV_Position{float2 uv=float2((id<<1)&2,id&2);"
+          "return float4(uv*float2(2,-2)+float2(-1,1),0,1);}"
+          "Texture2D<float4> layer:register(t0);"
+          "float4 PS(float4 pixel:SV_Position):SV_Target{return layer.Load(int3(uint2(pixel.xy),0));}";
+      ComPtr<ID3DBlob> vertex_code, pixel_code;
+      ComPtr<ID3D11VertexShader> vertex;
+      ComPtr<ID3D11PixelShader> pixel;
+      require(SUCCEEDED(D3DCompile(composite_shader, sizeof(composite_shader) - 1, nullptr, nullptr, nullptr, "VS", "vs_5_0",
+                                    0, 0, &vertex_code, nullptr))
+                  && SUCCEEDED(D3DCompile(composite_shader, sizeof(composite_shader) - 1, nullptr, nullptr, nullptr, "PS", "ps_5_0",
+                                           0, 0, &pixel_code, nullptr))
+                  && SUCCEEDED(device11->CreateVertexShader(vertex_code->GetBufferPointer(), vertex_code->GetBufferSize(), nullptr, &vertex))
+                  && SUCCEEDED(device11->CreatePixelShader(pixel_code->GetBufferPointer(), pixel_code->GetBufferSize(), nullptr, &pixel)),
+              "HDR GUI FP16 host compositor");
+      const D3D11_BLEND_DESC blend_description{.RenderTarget = {{
+          .BlendEnable = TRUE, .SrcBlend = D3D11_BLEND_ONE, .DestBlend = D3D11_BLEND_INV_SRC_ALPHA,
+          .BlendOp = D3D11_BLEND_OP_ADD, .SrcBlendAlpha = D3D11_BLEND_ONE, .DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA,
+          .BlendOpAlpha = D3D11_BLEND_OP_ADD, .RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL}}};
+      ComPtr<ID3D11BlendState> blend;
+      const D3D11_RASTERIZER_DESC raster_description{.FillMode = D3D11_FILL_SOLID, .CullMode = D3D11_CULL_NONE, .DepthClipEnable = TRUE};
+      ComPtr<ID3D11RasterizerState> raster;
+      const D3D11_QUERY_DESC predicate_description{.Query = D3D11_QUERY_OCCLUSION_PREDICATE};
+      ComPtr<ID3D11Predicate> suppress_draw;
+      require(SUCCEEDED(device11->CreateBlendState(&blend_description, &blend))
+                  && SUCCEEDED(device11->CreateRasterizerState(&raster_description, &raster))
+                  && SUCCEEDED(device11->CreatePredicate(&predicate_description, &suppress_draw)), "HDR GUI host draw state");
+      context11->Begin(suppress_draw.Get());
+      context11->End(suppress_draw.Get());
+      const D3D11_TEXTURE2D_DESC fp16_description{.Width = width, .Height = height, .MipLevels = 1, .ArraySize = 1,
+                                                 .Format = DXGI_FORMAT_R16G16B16A16_FLOAT, .SampleDesc = {1, 0},
+                                                 .Usage = D3D11_USAGE_DEFAULT,
+                                                 .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE};
+      ComPtr<ID3D12Fence> read_completed;
+      require(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&read_completed))), "HDR GUI readback fence");
+      const std::unique_ptr<void, decltype(&CloseHandle)> completed(CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle);
+      require(completed != nullptr, "HDR GUI readback event");
+      const auto pack = [](uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
+        return r | (g << 10) | (b << 20) | (a << 30);
+      };
+      const auto check_row = [&](uint32_t index, uint32_t wanted, const char* message) {
+        auto& sample = probe.samples.frames[index];
+        const D3D12_RANGE range{0, width * 4};
+        void* bytes = nullptr;
+        require(SUCCEEDED(sample.pixels->Map(0, &range, &bytes)), "HDR GUI R10 readback map");
+        const auto* pixels = static_cast<const uint32_t*>(bytes);
+        const bool matches = std::all_of(pixels, pixels + width, [wanted](uint32_t pixel) { return pixel == wanted; });
+        sample.pixels->Unmap(0, nullptr);
+        require(matches, message);
+      };
+      const std::vector<uint32_t> background(width * height, pack(768, 640, 512, 3));
+      const D3D11_VIEWPORT viewport{0.f, 0.f, float(width), float(height), 0.f, 1.f};
+      for (uint32_t attempt = 0; attempt < 3; ++attempt) {
+        const bool captured = attempt != 1;
+        const float layer_color[]{0.125f, 0.0625f, 0.03125f, attempt == 0 ? 0.25f : 0.625f};
+        ComPtr<ID3D11Texture2D> fp16_layer;
+        ComPtr<ID3D11RenderTargetView> layer_target;
+        ComPtr<ID3D11ShaderResourceView> layer_view;
+        require(SUCCEEDED(device11->CreateTexture2D(&fp16_description, nullptr, &fp16_layer))
+                    && SUCCEEDED(device11->CreateRenderTargetView(fp16_layer.Get(), nullptr, &layer_target))
+                    && SUCCEEDED(device11->CreateShaderResourceView(fp16_layer.Get(), nullptr, &layer_view)), "HDR GUI FP16 input layer");
+        context11->UpdateSubresource(scene.Get(), 0, nullptr, background.data(), width * 4, 0);
+        context11->ClearRenderTargetView(layer_target.Get(), layer_color);
+        DXGI_COLOR_SPACE_TYPE observed_domain{};
+        require(NexusTemporalObserveHostGuiFrontendDx11(frontend.Get(), &observed_domain)
+                    && observed_domain == domain, "HDR GUI actual attempt and color space");
+        context11->OMSetBlendState(blend.Get(), nullptr, ~0u);
+        context11->SetPredication(suppress_draw.Get(), FALSE);
+        require(NexusTemporalCaptureHostGuiFrontendDx11(frontend.Get(), scene.Get(), captured ? fp16_layer.Get() : nullptr)
+                    == captured, "HDR GUI capture or missing-layer fallback");
+        ComPtr<ID3D11Predicate> restored;
+        BOOL predicate_value = TRUE;
+        context11->GetPredication(&restored, &predicate_value);
+        ComPtr<ID3D11BlendState> restored_blend;
+        context11->OMGetBlendState(&restored_blend, nullptr, nullptr);
+        require(restored == suppress_draw && !predicate_value && restored_blend == blend,
+                "HDR GUI pack restored application predication and blending");
+        context11->SetPredication(nullptr, FALSE);
+        context11->RSSetState(raster.Get());
+        context11->RSSetViewports(1, &viewport);
+        context11->OMSetRenderTargets(1, destination.GetAddressOf(), nullptr);
+        context11->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context11->VSSetShader(vertex.Get(), nullptr, 0);
+        context11->PSSetShader(pixel.Get(), nullptr, 0);
+        context11->PSSetShaderResources(0, 1, layer_view.GetAddressOf());
+        context11->Draw(3, 0);
+        ID3D11ShaderResourceView* no_view = nullptr;
+        context11->PSSetShaderResources(0, 1, &no_view);
+        context11->OMSetRenderTargets(0, nullptr, nullptr);
+
+        probe.samples.count = 0;
+        const auto before_prepare = probe.prepared;
+        require(frontend->Present(0, 0) == S_OK && probe.prepared == before_prepare + uint32_t(captured)
+                    && probe.presented == (captured ? backend::WindowResult::READY : backend::WindowResult::HOST_GUI_FAILED),
+                "HDR GUI SDK-facing submission or base-only fallback");
+        const uint64_t read_value = attempt + 1;
+        require(SUCCEEDED(queue->Signal(read_completed.Get(), read_value))
+                    && SUCCEEDED(read_completed->SetEventOnCompletion(read_value, completed.get()))
+                    && WaitForSingleObject(completed.get(), 10000) == WAIT_OBJECT_0
+                    && probe.samples.count == (captured ? 2u : 1u), "HDR GUI consumer readback completion");
+        const float keep = 1.f - layer_color[3];
+        check_row(0, pack(std::lround(layer_color[0] * 1023 + 768 * keep),
+                          std::lround(layer_color[1] * 1023 + 640 * keep),
+                          std::lround(layer_color[2] * 1023 + 512 * keep), 3),
+                  "HDR complete B lost the original FP16 blend");
+        if (captured) {
+          check_row(1, pack(std::lround(layer_color[0] * 1023), std::lround(layer_color[1] * 1023),
+                            std::lround(layer_color[2] * 1023), std::lround(layer_color[3] * 3)),
+                    "HDR SDK UI pixels are not the expected premultiplied R10 layer");
+        }
+      }
+      frontend.Reset();
+      DestroyWindow(hwnd);
+      hwnd = nullptr;
+      std::cout << "DX11_HDR_GUI_PACK exact_r10_b=3 packed_ui=2 base_only_fallback=1 recovered=1\n";
+      return 0;
+    }
     constexpr uint32_t width = 512, height = 288;
     hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOPMOST, window_class.lpszClassName, L"Temporal FG native test",
                            WS_POPUP, 32, 32, width, height, nullptr, nullptr, instance, nullptr);
@@ -747,7 +1030,18 @@ int wmain(int count, wchar_t** arguments) {
         .context = &state11};
     const backend::CreateFrontendDx11 create11{
         .application_device = device11.Get(), .application_context = context11.Get(), .bridge_device = device.Get(), .window = {.queue = queue.Get(), .factory = factory11.Get(), .window = hwnd, .description = &description11, .library_path = arguments[1], .observer = Observe, .observer_context = &dx11_observations}, .callbacks = callbacks11};
-    require(NexusTemporalCreateFrontendDx11(&create11, &state11.owner, &swapchain) == backend::WindowResult::READY,
+    const backend::WindowFunctionsDx12 functions11{
+        .create = &CreateDx11Window,
+        .prepare = &NexusTemporalPrepareWindowDx12,
+        .disable = &NexusTemporalDisableWindowDx12,
+        .observe_present = &NexusTemporalObserveWindowPresentDx12,
+        .begin_resize = &NexusTemporalBeginWindowResizeDx12,
+        .end_resize = &EndDx11Resize,
+        .query = &NexusTemporalQueryWindowDx12,
+        .destroy = &NexusTemporalDestroyWindowDx12,
+        .present = &PresentDx11Window};
+    require(NexusTemporalCreateConfiguredFrontendDx11(&create11, &functions11, &state11.owner, &swapchain)
+                == backend::WindowResult::READY,
             "D3D11 application frontend or unique physical SDK chain failed");
     require(NexusTemporalOwnsFrontendDx11(swapchain.Get()) && NexusTemporalActiveFrontendsDx11() == 1
                 && !NexusTemporalOwnsFrontendDx11(dx11_observations.driver.Get()),
@@ -844,9 +1138,20 @@ int wmain(int count, wchar_t** arguments) {
       }
     }
     context11->UpdateSubresource(retained_texture.Get(), 0, nullptr, application_pixels.data(), width * 4, 0);
+    const D3D11_QUERY_DESC query{.Query = D3D11_QUERY_OCCLUSION_PREDICATE};
+    ComPtr<ID3D11Predicate> skip_copies;
+    require(SUCCEEDED(device11->CreatePredicate(&query, &skip_copies)), "D3D11 occlusion predicate creation failed");
+    context11->Begin(skip_copies.Get());
+    context11->End(skip_copies.Get());
+    context11->SetPredication(skip_copies.Get(), FALSE);
     const DXGI_PRESENT_PARAMETERS regions{.DirtyRectsCount = 1, .pDirtyRects = &dirty, .pScrollRect = &scroll, .pScrollOffset = &offset};
     NexusTemporalClearAllFrontendsDx11(&regions);
     require(swapchain->Present1(0, 0, &regions) == S_OK && state11.accepted == 49, "D3D11 partial Present1 failed");
+    ComPtr<ID3D11Predicate> restored_predicate;
+    BOOL restored_value = TRUE;
+    context11->GetPredication(&restored_predicate, &restored_value);
+    require(restored_predicate == skip_copies && !restored_value, "D3D11 partial copy changed application predication");
+    context11->SetPredication(nullptr, FALSE);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     UINT before_clear = 0;
     require(SUCCEEDED(swapchain->GetLastPresentCount(&before_clear)), "D3D11 physical present count unavailable");
@@ -923,8 +1228,10 @@ int wmain(int count, wchar_t** arguments) {
     original.Reset();
     retained_srgb.Reset();
     retained_texture.Reset();
-    require(swapchain->ResizeBuffers(3, 640, 360, description11.Format, description11.Flags) == S_OK,
-            "D3D11 frontend/SDK resize failed after releasing app references");
+    fail_dx11_end_resize = true;
+    require(swapchain->ResizeBuffers(3, 640, 360, description11.Format, description11.Flags) == E_FAIL
+                && !fail_dx11_end_resize.load(),
+            "D3D11 resize hid the injected EndResize failure");
     require(SUCCEEDED(swapchain->GetBuffer(0, IID_PPV_ARGS(&retained_texture))), "New D3D11 application buffer unavailable");
     D3D11_TEXTURE2D_DESC resized11{};
     retained_texture->GetDesc(&resized11);
@@ -948,6 +1255,79 @@ int wmain(int count, wchar_t** arguments) {
     }
     require(state11.epoch == 2 && state11.scheduled == before_recovery + 2 && state11.errors == 0,
             "D3D11 resize did not establish a new source epoch with actual FG recovery");
+    NexusTemporalClearAllFrontendsDx11(&state11);
+    const auto application_identity = [&] {
+      backend::ApplicationFrameIdentityDxgi identity;
+      UINT size = sizeof(identity);
+      require(swapchain->GetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, &size, &identity) == S_OK
+                  && size == sizeof(identity),
+              "D3D11 application identity is unavailable");
+      return identity;
+    };
+    const auto before_failures = application_identity();
+    UINT identity_size = sizeof(uint32_t);
+    uint32_t too_short = 0;
+    require(swapchain->GetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, &identity_size, &too_short) == DXGI_ERROR_MORE_DATA
+                && identity_size == sizeof(backend::ApplicationFrameIdentityDxgi),
+            "D3D11 identity did not return its required size");
+    const auto before_get_buffer_present = dx11_frontend_faults.present_calls;
+    dx11_frontend_faults.next_get_buffer = E_ACCESSDENIED;
+    const auto get_buffer_failure = swapchain->Present(0, 0);
+    require(dx11_frontend_faults.failed_get_buffers == 1 && dx11_frontend_faults.next_get_buffer == S_OK,
+            "D3D11 fault did not reach the frontend's SDK proxy GetBuffer");
+    require(get_buffer_failure == E_ACCESSDENIED && dx11_frontend_faults.present_calls == before_get_buffer_present,
+            "D3D11 GetBuffer HRESULT was lost or its failed B reached the owner");
+    require(application_identity().application_attempt == before_failures.application_attempt + 1,
+            "D3D11 terminal attempt reused its application identity");
+    // Reuse the same copy slot after enough formal attempts. A list left open
+    // by GetBuffer failure would fail its next Reset.
+    for (uint32_t attempt = 0; attempt < 8; ++attempt) {
+      require(swapchain->Present(0, 0) == S_OK, "D3D11 copy slot failed to recover after GetBuffer failure");
+    }
+    const auto drain_frontend_queue = [&] {
+      require(SUCCEEDED(queue->Signal(producer.Get(), ++producer_value))
+                  && SUCCEEDED(producer->SetEventOnCompletion(producer_value, completed))
+                  && WaitForSingleObject(completed, 30000) == WAIT_OBJECT_0,
+              "D3D11 setup left the frontend copy queue busy");
+    };
+    drain_frontend_queue();
+    const auto before_retry = application_identity();
+    const auto before_retry_calls = dx11_frontend_faults.present_calls;
+    dx11_frontend_faults.next_present = DXGI_ERROR_WAS_STILL_DRAWING;
+    require(swapchain->Present1(0, DXGI_PRESENT_DO_NOT_WAIT, &regions) == DXGI_ERROR_WAS_STILL_DRAWING
+                && dx11_frontend_faults.next_present == S_OK
+                && dx11_frontend_faults.present_calls == before_retry_calls + 1,
+            "D3D11 nonblocking injection did not reach the owner");
+    const auto pending_copy_count = dx11_frontend_faults.get_buffer_calls;
+    const auto before_pending_test = dx11_frontend_faults.test_calls;
+    require(swapchain->Present(0, DXGI_PRESENT_TEST) == S_OK
+                && dx11_frontend_faults.test_calls == before_pending_test + 1
+                && application_identity().application_attempt == before_retry.application_attempt,
+            "D3D11 TEST changed the pending attempt");
+    dx11_frontend_faults.next_present = DXGI_STATUS_OCCLUDED;
+    require(swapchain->Present1(0, DXGI_PRESENT_DO_NOT_WAIT, &regions) == DXGI_STATUS_OCCLUDED
+                && dx11_frontend_faults.get_buffer_calls == pending_copy_count
+                && application_identity().application_attempt == before_retry.application_attempt + 1,
+            "D3D11 same-argument retry did not finish the original attempt");
+    drain_frontend_queue();
+    const auto before_replacement = application_identity();
+    dx11_frontend_faults.next_present = DXGI_ERROR_WAS_STILL_DRAWING;
+    require(swapchain->Present1(0, DXGI_PRESENT_DO_NOT_WAIT, &regions) == DXGI_ERROR_WAS_STILL_DRAWING
+                && dx11_frontend_faults.next_present == S_OK,
+            "D3D11 dirty replacement setup failed");
+    const auto before_replacement_copy = dx11_frontend_faults.get_buffer_calls;
+    ++dirty.left;
+    dx11_frontend_faults.next_present = DXGI_STATUS_OCCLUDED;
+    require(swapchain->Present1(0, DXGI_PRESENT_DO_NOT_WAIT, &regions) == DXGI_STATUS_OCCLUDED
+                && dx11_frontend_faults.get_buffer_calls == before_replacement_copy + 1
+                && application_identity().application_attempt == before_replacement.application_attempt + 2,
+            "D3D11 changed dirty rectangle reused the pending B");
+    UINT node_masks[]{1, 1, 1};
+    IUnknown* other_queues[]{queue.Get(), queue.Get(), queue.Get()};
+    require(swapchain->ResizeBuffers1(3, 640, 360, description11.Format, description11.Flags, node_masks, other_queues)
+                    == DXGI_ERROR_UNSUPPORTED
+                && application_identity().buffer_generation == before_retry.buffer_generation,
+            "D3D11 queue resize changed the window generation");
     const auto* dx11_identity = swapchain.Get();
     swapchain.Reset();
     retained_texture.Reset();
@@ -956,6 +1336,91 @@ int wmain(int count, wchar_t** arguments) {
     DestroyWindow(hwnd);
     hwnd = nullptr;
     dx11_observations.driver.Reset();
+    UINT msaa_quality = 0;
+    if (SUCCEEDED(device11->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 4, &msaa_quality))
+        && msaa_quality != 0) {
+      hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOPMOST, window_class.lpszClassName, L"D3D11 sRGB MSAA resolve",
+                             WS_POPUP, 32, 32, width, height, nullptr, nullptr, instance, nullptr);
+      require(hwnd != nullptr, "D3D11 MSAA window creation failed");
+      Observations resolved;
+      resolved.frames.push_back(std::move(dx11_observations.frames[0]));
+      resolved.frames.push_back(std::move(dx11_observations.frames[1]));
+      ComPtr<DriverFactory> msaa_factory;
+      msaa_factory.Attach(new DriverFactory(factory.Get(), &resolved));
+      struct ResolveCapture {
+        Observations* output;
+        ID3D12CommandQueue* queue;
+        ID3D12CommandAllocator* allocator;
+        ID3D12GraphicsCommandList* commands;
+        bool recorded = false;
+      } capture{&resolved, queue.Get(), allocator.Get(), commands.Get()};
+      auto msaa_description = description11;
+      msaa_description.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+      msaa_description.SampleDesc = {4, 0};
+      msaa_description.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+      auto create_msaa = create11;
+      create_msaa.window.window = hwnd;
+      create_msaa.window.factory = msaa_factory.Get();
+      create_msaa.window.description = &msaa_description;
+      create_msaa.window.observer = nullptr;
+      create_msaa.window.observer_context = nullptr;
+      create_msaa.callbacks = {.prepare = +[](const backend::Dx11SourceFrame* source, backend::WindowFrameDx12* frame,
+                                             void* context) noexcept {
+        auto* capture = static_cast<ResolveCapture*>(context);
+        if (source->pre_effects_color == nullptr || frame->complete_base == nullptr
+            || FAILED(capture->allocator->Reset()) || FAILED(capture->commands->Reset(capture->allocator, nullptr))) {
+          return false;
+        }
+        const backend::WindowObservationDx12 scene{
+            .commands = capture->commands, .color = source->pre_effects_color, .color_state = source->pre_effects_state};
+        const backend::WindowObservationDx12 base{
+            .commands = capture->commands, .color = frame->complete_base, .color_state = frame->color_state};
+        Observe(&scene, capture->output);
+        Observe(&base, capture->output);
+        if (FAILED(capture->commands->Close())) return false;
+        ID3D12CommandList* reads[]{capture->commands};
+        capture->queue->ExecuteCommandLists(1, reads);
+        capture->recorded = true;
+        return false;
+      }, .context = &capture};
+      void* msaa_owner = nullptr;
+      require(NexusTemporalCreateFrontendDx11(&create_msaa, &msaa_owner, &swapchain) == backend::WindowResult::READY,
+              "D3D11 typed sRGB MSAA frontend creation failed");
+      ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+      require(SUCCEEDED(swapchain->GetBuffer(0, IID_PPV_ARGS(&retained_texture)))
+                  && SUCCEEDED(device11->CreateRenderTargetView(retained_texture.Get(), nullptr, &retained_target)),
+              "D3D11 typed sRGB MSAA application target failed");
+      const float red[]{1.f, 0.f, 0.f, 1.f};
+      context11->ClearRenderTargetView(retained_target.Get(), red);
+      context11->SetPredication(skip_copies.Get(), FALSE);
+      require(NexusTemporalCapturePreEffectsFrontendDx11(swapchain.Get()), "D3D11 typed sRGB early Resolve was not captured");
+      require(swapchain->Present(0, 0) == S_OK && capture.recorded, "D3D11 typed sRGB MSAA base did not submit");
+      restored_predicate.Reset();
+      context11->GetPredication(&restored_predicate, &restored_value);
+      require(restored_predicate == skip_copies && !restored_value, "D3D11 MSAA resolve changed application predication");
+      context11->SetPredication(nullptr, FALSE);
+      require(SUCCEEDED(queue->Signal(producer.Get(), ++producer_value))
+                  && SUCCEEDED(producer->SetEventOnCompletion(producer_value, completed))
+                  && WaitForSingleObject(completed, 30000) == WAIT_OBJECT_0,
+              "D3D11 typed sRGB MSAA resolve readback timed out");
+      for (const auto& row : resolved.frames) {
+        const D3D12_RANGE samples{0, width * 4};
+        void* pixels = nullptr;
+        require(SUCCEEDED(row.pixels->Map(0, &samples, &pixels)), "D3D11 typed sRGB MSAA resolve row unavailable");
+        const auto* values = static_cast<const uint32_t*>(pixels);
+        const bool red_row = std::all_of(values, values + width, [](uint32_t pixel) { return pixel == 0xff0000ffu; });
+        row.pixels->Unmap(0, nullptr);
+        require(red_row, "D3D11 typed sRGB MSAA Resolve lost early scene or final base pixels");
+      }
+      retained_target.Reset();
+      retained_texture.Reset();
+      swapchain.Reset();
+      DestroyWindow(hwnd);
+      hwnd = nullptr;
+      std::cout << "DX11_SRGB_MSAA early_and_base_rows=2 samples=4 predicate_restored=1\n";
+    } else {
+      std::cout << "DX11_SRGB_MSAA skipped=unsupported_format_sample_count\n";
+    }
     if (errors11 != nullptr) {
       uint64_t invalid = 0;
       for (uint64_t index = 0; index < errors11->GetNumStoredMessagesAllowedByRetrievalFilter(); ++index) {

@@ -43,6 +43,7 @@ struct Module {
   ReadCameraDx12Fn read_camera = nullptr;
   ReadCameraWithStatusDx12Fn read_camera_with_status = nullptr;
   ReadCameraWithDeviceDepthDx12Fn read_camera_with_device_depth = nullptr;
+  ReadCameraSamplesDx12Fn read_camera_samples = nullptr;
   DiscardCameraDx12Fn discard_camera = nullptr;
   DestroyDx12Fn destroy = nullptr;
   temporal_dxgi::WindowFunctions window;
@@ -57,6 +58,8 @@ struct Module {
   CaptureHostGuiFrontendDx11Fn capture_host_gui11 = nullptr;
   CaptureHostGuiWithDeviceIdentityFrontendDx11Fn capture_host_gui_with_device_identity11 = nullptr;
   ObserveHostGuiFrontendDx11Fn observe_host_gui11 = nullptr;
+  temporal_dxgi::ObserveHostGuiDx12Fn observe_host_gui12 = nullptr;
+  temporal_dxgi::PublishHostGuiDx12Fn publish_host_gui12 = nullptr;
   using OwnsFrontend = bool (*)(const IDXGISwapChain4*) noexcept;
   OwnsFrontend owns_frontend11 = nullptr;
   OwnsFrontend owns_frontend12 = nullptr;
@@ -122,6 +125,7 @@ inline void Load() {
   candidate->read_camera_with_status = reinterpret_cast<ReadCameraWithStatusDx12Fn>(symbol("NexusTemporalReadCameraWithStatusDx12"));
   candidate->read_camera_with_device_depth = reinterpret_cast<ReadCameraWithDeviceDepthDx12Fn>(
       symbol("NexusTemporalReadCameraWithDeviceDepthDx12"));
+  candidate->read_camera_samples = reinterpret_cast<ReadCameraSamplesDx12Fn>(symbol("NexusTemporalReadCameraSamplesDx12"));
   candidate->stage_nvof = reinterpret_cast<StageNvofDx12Fn>(symbol("NexusTemporalStageNvofDx12"));
   candidate->stage_nvof_tuned = reinterpret_cast<StageNvofTunedDx12Fn>(symbol("NexusTemporalStageNvofTunedDx12"));
   candidate->stage_nvof_analysis = reinterpret_cast<StageNvofWithAnalysisDx12Fn>(symbol("NexusTemporalStageNvofWithAnalysisDx12"));
@@ -157,6 +161,10 @@ inline void Load() {
       symbol("NexusTemporalCaptureHostGuiWithDeviceIdentityFrontendDx11"));
   candidate->observe_host_gui11 = reinterpret_cast<ObserveHostGuiFrontendDx11Fn>(
       symbol("NexusTemporalObserveHostGuiFrontendDx11"));
+  candidate->observe_host_gui12 = reinterpret_cast<temporal_dxgi::ObserveHostGuiDx12Fn>(
+      symbol("NexusTemporalObserveHostGuiFrontendDx12"));
+  candidate->publish_host_gui12 = reinterpret_cast<temporal_dxgi::PublishHostGuiDx12Fn>(
+      symbol("NexusTemporalPublishHostGuiFrontendDx12"));
   candidate->create_frontend12 = reinterpret_cast<temporal_dxgi::CreateFrontendDx12Fn>(symbol("NexusTemporalCreateFrontendDx12"));
   candidate->owns_frontend11 = reinterpret_cast<Module::OwnsFrontend>(symbol("NexusTemporalOwnsFrontendDx11"));
   candidate->owns_frontend12 = reinterpret_cast<Module::OwnsFrontend>(symbol("NexusTemporalOwnsFrontendDx12"));
@@ -279,6 +287,11 @@ struct Delivery {
   // True after actual NR color was submitted, including a partial group.
   bool edited = false;
   bool nr_used_estimated_guides = false;
+  bool native_depth = false;
+  bool native_depth_inverted = true;
+  bool native_depth_convention_known = false;
+  uintptr_t native_depth_source = 0;
+  bool reset = false;
   NvofOutcomeDx12 nvof;
   NvofSettingsReceiptDx12 nvof_settings;
   MotionSourceDx12 motion_source = MotionSourceDx12::UNAVAILABLE;
@@ -300,6 +313,13 @@ struct SceneEditDx12 {
 };
 
 struct GuideSubmission {
+  struct ReadPoint {
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    uint64_t value = 0;
+
+    explicit operator bool() const { return fence != nullptr && value != 0; }
+  };
+
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
   Microsoft::WRL::ComPtr<ID3D12Fence> fence;
@@ -307,32 +327,111 @@ struct GuideSubmission {
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands;
     std::shared_ptr<Dx12Context> source;
+    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 3> inputs;
+    Microsoft::WRL::ComPtr<ID3D12Fence> input_fence;
+    SubmittedDx12 pending_commit;
     uint64_t fence_value = 0;
-  };
-  std::array<Slot, RING_SIZE> slots;
-  uint64_t submitted = 0;
+    Microsoft::WRL::ComPtr<ID3D12Device> retirement_device;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> retirement_queue;
+    Microsoft::WRL::ComPtr<ID3D12Fence> retirement_fence;
+    bool retirement_needs_signal = false;
+    std::unique_ptr<Slot> next_retired;
 
-  ~GuideSubmission() { WaitForRetirement(); }
+    bool SignalTail(ID3D12CommandQueue* queue, ID3D12Fence* fence) noexcept {
+      if (FAILED(queue->Signal(fence, fence_value))) return false;
+      if (pending_commit.value != 0) {
+        source->module->commit(source->native, &pending_commit);
+        pending_commit = {};
+      }
+      return true;
+    }
+  };
+  std::array<std::unique_ptr<Slot>, RING_SIZE> slots;
+  uint64_t submitted = 0, signaled = 0;
+
+  GuideSubmission() = default;
+  GuideSubmission(const GuideSubmission&) = delete;
+  GuideSubmission& operator=(const GuideSubmission&) = delete;
+
+  GuideSubmission(GuideSubmission&& other) noexcept { Swap(other); }
+
+  GuideSubmission& operator=(GuideSubmission&& other) noexcept {
+    if (this == &other) return *this;
+    GuideSubmission retired;
+    retired.Swap(*this);
+    Swap(other);
+    return *this;
+  }
+
+  ~GuideSubmission() {
+    WaitForRetirement();
+    if (fence == nullptr) return;
+    const auto completed = fence->GetCompletedValue();
+    if (completed == UINT64_MAX || (signaled == submitted && completed >= submitted)
+        || FAILED(device->GetDeviceRemovedReason())) return;
+    // Move the existing slot ownership. The destructor need not allocate
+    // to keep an unfenced Execute and its producer alive.
+    std::unique_ptr<Slot> pending;
+    for (auto& slot : slots) {
+      if (slot != nullptr && slot->fence_value > std::min(completed, signaled)) {
+        slot->retirement_device = device;
+        slot->retirement_queue = queue;
+        slot->retirement_fence = fence;
+        slot->retirement_needs_signal = slot->fence_value > signaled;
+        slot->next_retired = std::move(pending);
+        pending = std::move(slot);
+      }
+    }
+    KeepRetired(std::move(pending));
+  }
+
+  static void CollectRetired() noexcept {
+    std::unique_ptr<Slot> retired;
+    {
+      std::unique_lock lock(retired_mutex_);
+      retired = std::move(retired_slots_);
+    }
+    std::unique_ptr<Slot> pending;
+    // Drivers and producer destruction can call back into the host.
+    while (retired != nullptr) {
+      auto slot = std::move(retired);
+      retired = std::move(slot->next_retired);
+      auto completed = slot->retirement_fence->GetCompletedValue();
+      if (completed == UINT64_MAX || FAILED(slot->retirement_device->GetDeviceRemovedReason())) continue;
+      if (slot->retirement_needs_signal && slot->SignalTail(slot->retirement_queue.Get(), slot->retirement_fence.Get())) {
+        slot->retirement_needs_signal = false;
+        completed = slot->retirement_fence->GetCompletedValue();
+      }
+      if (!slot->retirement_needs_signal && completed >= slot->fence_value) continue;
+      slot->next_retired = std::move(pending);
+      pending = std::move(slot);
+    }
+    KeepRetired(std::move(pending));
+  }
 
   void WaitForRetirement() {
-    if (fence != nullptr && submitted != 0) {
-      // Retirement, not a per-frame wait. The last queue point owns every
-      // earlier submission, including resources shared with a worker.
-      if (const auto completed = fence->GetCompletedValue(); completed != UINT64_MAX && completed < submitted) {
-        fence->SetEventOnCompletion(submitted, nullptr);
-      }
+    if (fence == nullptr) return;
+    SealTail();
+    // A reserved read point may still lack a real queue Signal.
+    if (const auto completed = fence->GetCompletedValue(); completed != UINT64_MAX && completed < signaled) {
+      fence->SetEventOnCompletion(signaled, nullptr);
     }
   }
 
   void RetireCompleted(Delivery* delivery) {
-    if (fence == nullptr || delivery == nullptr) return;
+    if (fence == nullptr) return;
+    SealTail();
     const auto completed = fence->GetCompletedValue();
     for (auto& slot : slots) {
-      if (completed >= slot.fence_value) {
-        slot.source.reset();
+      if (slot != nullptr && (completed == UINT64_MAX || (slot->fence_value <= signaled && slot->fence_value <= completed))) {
+        slot->source.reset();
+        slot->inputs = {};
+        slot->input_fence.Reset();
+        slot->pending_commit = {};
+        slot->fence_value = 0;
       }
     }
-    if (completed >= delivery->value) {
+    if (delivery != nullptr && delivery->fence.Get() == fence.Get() && completed >= delivery->value) {
       *delivery = {};
     }
   }
@@ -341,16 +440,20 @@ struct GuideSubmission {
               ID3D12Fence* input_fence = nullptr, uint64_t input_value = 0,
               const MediaTicketDx12* media = nullptr, const NvofOptionDx12& nvof = {},
               const Shader* camera = nullptr, const SceneEditDx12* edit = nullptr,
-              AmdAnalysisSettings amd_settings = {}, const Shader* camera_depth_domain = nullptr) {
+              AmdAnalysisSettings amd_settings = {}, const Shader* camera_depth_domain = nullptr,
+              ReadPoint* read_point = nullptr) {
+    if (read_point != nullptr) *read_point = {};
     if (owner == nullptr || frame.color == nullptr || delivery == nullptr) return false;
+    CollectRetired();
     if (queue != nullptr && queue.Get() != owner) {
-      if (fence == nullptr || fence->GetCompletedValue() < submitted) return false;
       RetireCompleted(delivery);
+      const auto completed = fence->GetCompletedValue();
+      if (completed != UINT64_MAX && (signaled != submitted || completed < submitted)) return false;
       slots = {};
       fence.Reset();
       queue.Reset();
       device.Reset();
-      submitted = 0;
+      submitted = signaled = 0;
     }
     if (queue == nullptr) {
       if (FAILED(owner->GetDevice(IID_PPV_ARGS(&device)))) return false;
@@ -361,16 +464,19 @@ struct GuideSubmission {
       if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return false;
       queue = owner;
     }
-    if (owner != queue.Get()) return false;
+    if (!SealTail()) return false;
     const auto completed = fence->GetCompletedValue();
-    auto& slot = slots[submitted % slots.size()];
-    if (completed == UINT64_MAX || completed < slot.fence_value) return false;
-    if (slot.allocator == nullptr) {
-      if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)))
-          || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(),
-                                              nullptr, IID_PPV_ARGS(&slot.commands)))
-          || FAILED(slot.commands->Close())) return false;
+    auto& ring_slot = slots[submitted % slots.size()];
+    if (completed == UINT64_MAX || (ring_slot != nullptr && completed < ring_slot->fence_value)) return false;
+    if (ring_slot == nullptr) {
+      auto created = std::make_unique<Slot>();
+      if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&created->allocator)))
+          || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, created->allocator.Get(),
+                                              nullptr, IID_PPV_ARGS(&created->commands)))
+          || FAILED(created->commands->Close())) return false;
+      ring_slot = std::move(created);
     }
+    auto& slot = *ring_slot;
     if (FAILED(slot.allocator->Reset()) || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) return false;
     const auto desc = frame.color->GetDesc();
     const auto& current = delivery->context;
@@ -420,28 +526,43 @@ struct GuideSubmission {
       return false;
     }
     slot.source = std::move(producer);
+    slot.inputs = {frame.color, frame.native_motion, frame.native_depth};
+    slot.input_fence = input_fence;
     ID3D12CommandList* lists[]{slot.commands.Get()};
     queue->ExecuteCommandLists(1, lists);
     slot.fence_value = ++submitted;
-    if (FAILED(queue->Signal(fence.Get(), submitted))) {
+    if (read_point != nullptr) {
+      // This receipt covers the exact Execute even if its first Signal fails.
+      *read_point = {.fence = fence, .value = submitted};
+    }
+    const SubmittedDx12 commit{.fence = fence.Get(), .value = submitted, .source_generation = frame.source_generation,
+                              .source_sequence = frame.source_sequence, .slot = frame.slot};
+    if (!SealTail()) {
       const auto removed = device->GetDeviceRemovedReason();
-      const bool recovered = claimed_edit && SUCCEEDED(removed) && SUCCEEDED(queue->Signal(fence.Get(), submitted));
+      const bool recovered = claimed_edit && SUCCEEDED(removed) && SealTail();
       if (claimed_edit && !recovered) {
         // Execute happened. Never describe the recorded write as discarded
         // or recycle the consumer's references without its completion proof.
         edit->settle(edit->context, true, nullptr, 0);
       }
       if (!recovered) {
+        if (!body_only) {
+          slot.pending_commit = commit;
+        }
         delivery->context.reset();
         return false;
       }
     }
     if (claimed_edit) edit->settle(edit->context, true, fence.Get(), submitted);
-    const SubmittedDx12 commit{.fence = fence.Get(), .value = submitted, .source_generation = frame.source_generation, .source_sequence = frame.source_sequence, .slot = frame.slot};
     if (!body_only) {
       slot.source->module->commit(slot.source->native, &commit);
     }
     delivery->guides = output;
+    delivery->native_depth = frame.native_depth != nullptr;
+    delivery->native_depth_inverted = frame.native_depth_inverted;
+    delivery->native_depth_convention_known = frame.native_depth != nullptr;
+    delivery->native_depth_source = reinterpret_cast<uintptr_t>(frame.native_depth);
+    delivery->reset = frame.reset;
     delivery->nvof = nvof_outcome;
     delivery->nvof_settings = nvof_settings;
     delivery->motion_source = motion_source;
@@ -451,6 +572,37 @@ struct GuideSubmission {
     delivery->value = submitted;
     return true;
   }
+
+ private:
+  void Swap(GuideSubmission& other) noexcept {
+    device.Swap(other.device);
+    queue.Swap(other.queue);
+    fence.Swap(other.fence);
+    slots.swap(other.slots);
+    std::swap(submitted, other.submitted);
+    std::swap(signaled, other.signaled);
+  }
+
+  bool SealTail() {
+    if (signaled == submitted) return true;
+    if (!slots[(submitted - 1) % slots.size()]->SignalTail(queue.Get(), fence.Get())) return false;
+    signaled = submitted;
+    return true;
+  }
+
+  static void KeepRetired(std::unique_ptr<Slot> pending) noexcept {
+    if (pending == nullptr) return;
+    auto* tail = pending.get();
+    while (tail->next_retired != nullptr) {
+      tail = tail->next_retired.get();
+    }
+    std::unique_lock lock(retired_mutex_);
+    tail->next_retired = std::move(retired_slots_);
+    retired_slots_ = std::move(pending);
+  }
+
+  inline static std::shared_mutex retired_mutex_;
+  inline static std::unique_ptr<Slot> retired_slots_;
 };
 
 }  // namespace renodx::addons::dlss5::temporal_backend::client

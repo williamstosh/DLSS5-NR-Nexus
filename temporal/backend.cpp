@@ -11,6 +11,16 @@
 
 namespace backend = renodx::addons::dlss5::temporal_backend;
 
+extern "C" __declspec(dllexport) uint64_t NexusTemporalObserveHostGuiFrontendDx12(
+    const backend::HostGuiDrawDx12* draw) noexcept {
+  return renodx::addons::dlss5::temporal_dxgi::ObserveHostGuiDx12(draw);
+}
+
+extern "C" __declspec(dllexport) bool NexusTemporalPublishHostGuiFrontendDx12(
+    uint64_t observation, const backend::HostGuiFrameDx12* frame) noexcept {
+  return renodx::addons::dlss5::temporal_dxgi::PublishHostGuiDx12(observation, frame);
+}
+
 extern "C" __declspec(dllexport) backend::Result NexusTemporalCreateDx12(
     const backend::CreateDx12* info, void** context) noexcept {
   if (info == nullptr || context == nullptr || info->abi_version != backend::ABI_VERSION
@@ -155,6 +165,13 @@ extern "C" __declspec(dllexport) bool NexusTemporalReadCameraDx12(
     void* context, uint64_t epoch, uint64_t sequence, backend::CameraEstimateDx12* output) noexcept {
   if (context == nullptr || output == nullptr) return false;
   try { return static_cast<backend::dx12::Context*>(context)->ReadCamera(epoch, sequence, output); }
+  catch (...) { return false; }
+}
+
+extern "C" __declspec(dllexport) bool NexusTemporalReadCameraSamplesDx12(
+    void* context, uint64_t epoch, uint64_t before_sequence, backend::CameraSamplesDx12* output) noexcept {
+  if (context == nullptr || output == nullptr) return false;
+  try { return static_cast<backend::dx12::Context*>(context)->ReadCameraSamples(epoch, before_sequence, output); }
   catch (...) { return false; }
 }
 

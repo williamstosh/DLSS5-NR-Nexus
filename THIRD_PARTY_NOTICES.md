@@ -197,6 +197,12 @@ them under `licenses/` alongside this notice and the original project license.
 The package does not redistribute the ReShade loader, proprietary NVIDIA
 runtime/model files, complete SDK distributions or shader compiler binaries.
 Those dependencies remain subject to their own terms and are obtained separately.
+`host_gui_dx12.hpp` recognizes the loaded ReShade 6.8.0.2155 GUI pixel shader
+and transforms its output declaration at runtime to capture a separate UI layer
+while preserving SDR blending on the original backbuffer. This adaptation uses
+ReShade's BSD-3-Clause shader asset; no original or transformed shader blob is
+distributed in the repository. The ReShade copyright and license above remain
+applicable to that runtime derivative.
 The temporal components bundle the redistributable runtime files and the
 Apache-licensed Small depth graph listed below.
 
@@ -226,6 +232,7 @@ player package rather than downloaded by a game's rendering thread.
 | Component | Exact source and terms | Distributed form and adaptation |
 | --- | --- | --- |
 | AMD FidelityFX SDK 1.1.4 | [Commit c6efa6bf7f2027b3ec94f28578bb5965eabb9e55](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55), MIT, Copyright (C) 2024 Advanced Micro Devices, Inc. | Optical Flow 1.1.2 and Frame Interpolation/Swapchain 1.1.3 APIs; SDK code linked into `nexus-temporal.dll` and the unmodified official `amd_fidelityfx_dx12.dll` (packaged as `nexus-ffx-dx12.dll`). Nexus supplies resource, source-frame, guide and window adapters; the upstream algorithms are not rewritten. The Vulkan window target compiles the four pinned upstream swapchain sources unmodified. A local Vulkan dispatch shim and the required SDK format mappings in temporal/vk_sdk_formats.hpp preserve upstream MIT notices. The DX12 backend also preserves Microsoft's included MIT notice. |
+| Intel XeSS Frame Generation (XeFG) and Xe Low Latency (XeLL) | [Intel XeSS SDK v3.0.2](https://github.com/intel/xess/releases/tag/v3.0.2), commit `8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0`. [Intel Simplified Software License (Version October 2022)](https://raw.githubusercontent.com/intel/xess/8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0/LICENSE.txt). Copyright (C) 2025 Intel Corporation. See Intel's [third-party programs notice](https://raw.githubusercontent.com/intel/xess/8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0/third-party-programs.txt). | Unmodified Windows x64 `nexus-temporal/libxess_fg.dll` (PE 1.3.1.78) and `nexus-temporal/libxell.dll` (PE 1.3.2.10). Nexus supplies the D3D12 presentation adapter and D3D11 bridge. The package includes both original texts as `licenses/temporal/IntelXeSS/LICENSE.txt` and `licenses/temporal/IntelXeSS/third-party-programs.txt`. |
 | ONNX Runtime DirectML 1.24.4 | [Microsoft.ML.OnnxRuntime.DirectML NuGet](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime.DirectML/1.24.4), source commit `2d924974ef147392ced8409d36bd6d2e7fcc8a74`, MIT and included third-party notices. | Unmodified Windows x64 `onnxruntime.dll`. DirectML is the built-in execution provider in this package; no CUDA/TensorRT provider is distributed. |
 | Microsoft DirectML 1.15.4 | [Microsoft.AI.DirectML NuGet](https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4). The binary uses the Microsoft DirectML Software License Terms; headers/build files use the separately supplied MIT license. | Unmodified `DirectML.dll`, distributed with this Windows game add-on under the terms permitting distribution in Windows/Xbox applications and games. The binary is not relicensed as MIT. |
 | WinPixEventRuntime 1.0.240308001 | [Official NuGet](https://www.nuget.org/packages/WinPixEventRuntime/1.0.240308001), MIT and included third-party notices. | Unmodified x64 `WinPixEventRuntime.dll` used by the FidelityFX backend. It is the same binary supplied in the pinned SDK. No PIX capture/debugger application is included. |

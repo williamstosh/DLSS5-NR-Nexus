@@ -72,6 +72,47 @@ struct PreEffectsXeFGDx11Attempt {
   bool share_with_nr = false;
 };
 
+inline uintptr_t StandaloneDepthIdentity(uint64_t resource) {
+  return resource == 0 ? 0 : reinterpret_cast<uintptr_t>(
+      renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(resource)));
+}
+
+inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream, IUnknown* color,
+                                                   IUnknown* queue, bool d3d11) {
+  if (!stream.temporal_fg_owner || !stream.standalone_source.complete_scene || color == nullptr || queue == nullptr) return nullptr;
+  const auto resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color));
+  PresentGuideSet* selected = nullptr;
+  for (auto& candidate : present_guide_sets) {
+    if (candidate.serial == 0 || candidate.d3d11 != d3d11
+        || candidate.output != stream.application_output || candidate.sr_source.resource != resource
+        || candidate.sr_configuration != configuration_generation.load(std::memory_order_relaxed)
+        || candidate.captured_ns <= stream.standalone_source_begin_ns || candidate.captured_ns > stream.application_time_ns
+        || candidate.sr_sequence == 0) continue;
+    const auto source = features.find(candidate.source_handle);
+    if (source == features.end() || source->second.source_generation != candidate.sr_source.generation
+        || source->second.sr_sequence != candidate.sr_sequence) continue;
+    if (d3d11) {
+      if (candidate.sr_context != queue) continue;
+    } else {
+      if (candidate.sr_recording == nullptr || !candidate.sr_recording->commands_closed.load()
+          || !candidate.sr_recording->submitted.load()) continue;
+      std::vector<std::pair<FenceRef, uint64_t>> receipts;
+      if (submission::UseSubmissionTokens(candidate.marker, &receipts) == submission::UseSubmission::kUnsubmitted) continue;
+      if (!candidate.completed_fence.empty()) receipts.emplace_back(candidate.completed_fence, candidate.completed_value);
+      std::shared_lock completions(queue_completion_mutex);
+      const auto producer = queue_completions.find(static_cast<ID3D12CommandQueue*>(queue));
+      if (producer == queue_completions.end() || receipts.empty()
+          || std::ranges::any_of(receipts, [&](const auto& receipt) {
+               return receipt.first.fence != producer->second.fence || receipt.second == 0
+                   || receipt.first->GetCompletedValue() == UINT64_MAX;
+             })) continue;
+    }
+    if (selected != nullptr) return nullptr;
+    selected = &candidate;
+  }
+  return selected;
+}
+
 inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSource& captured, void* raw) noexcept {
   const auto& request = *static_cast<const PreEffectsXeFGDx11Attempt*>(raw);
   GuardHook([&] {
@@ -79,6 +120,8 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         || captured.producer_fence == nullptr || captured.producer_value == 0
         || captured.buffer_generation == 0 || captured.application_attempt == 0
         || standalone_xefg_frontend.load(std::memory_order_acquire) != reinterpret_cast<uintptr_t>(captured.frontend)) return;
+    const BridgeDeviceLock depth_section;
+    if (!depth_section.OwnsSection()) return;
     RuntimeLock lock(runtime_mutex);
     const auto entry = present_streams.find(request.logical);
     if (entry == present_streams.end() || request.output != entry->second.application_output
@@ -103,21 +146,87 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         || !stream.temporal_source_new || stream.temporal_source_pending || stream.temporal_media_source.associated
         || stream.temporal_delivery.edited || stream.temporal_delivery.HasGuides(request.epoch, request.sequence)
         || stream.standalone_guides.HasGuides(request.epoch, request.sequence)) return;
+    stream.standalone_dx11_early = {.output = request.output, .shared_with_nr = request.share_with_nr,
+        .color_space = captured.color_space, .source_epoch = request.epoch, .source_sequence = request.sequence,
+        .buffer_generation = captured.buffer_generation, .application_attempt = captured.application_attempt,
+        .application_color = application_color, .color = captured.color,
+        .producer_fence = captured.producer_fence, .producer_value = captured.producer_value};
     const InjectedCommandScope injected;
-    const bool submitted = stream.standalone_submission.Submit(captured.queue, {.color = captured.color, .color_state = D3D12_RESOURCE_STATE_COMMON,
+    temporal_backend::FrameDx12 frame{.color = captured.color, .color_state = D3D12_RESOURCE_STATE_COMMON,
         .color_space = captured.color_space, .source_generation = request.epoch, .source_sequence = request.sequence,
         .reset = !pair.continuous, .visible_x = pair.current.region.x, .visible_y = pair.current.region.y,
-        .visible_width = pair.current.region.width, .visible_height = pair.current.region.height},
-        {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
-        captured.producer_fence, captured.producer_value, nullptr, RequestedTemporalNvof(), &kStandaloneCameraShader,
-        nullptr, RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader);
-    if (submitted) {
-      stream.standalone_dx11_early = {.output = request.output, .shared_with_nr = request.share_with_nr,
-          .color_space = captured.color_space, .source_epoch = request.epoch, .source_sequence = request.sequence,
-          .buffer_generation = captured.buffer_generation, .application_attempt = captured.application_attempt,
-          .application_color = application_color, .color = captured.color,
-          .producer_fence = captured.producer_fence, .producer_value = captured.producer_value};
+        .visible_width = pair.current.region.width, .visible_height = pair.current.region.height};
+    const auto submit = [&] {
+      return stream.standalone_submission.Submit(captured.queue, frame,
+          {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
+          captured.producer_fence, captured.producer_value, nullptr, RequestedTemporalNvof(), &kStandaloneCameraShader,
+          nullptr, RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader);
+    };
+    bool submitted = false;
+    const auto& observed = stream.standalone_camera_frames[request.sequence % stream.standalone_camera_frames.size()];
+    auto* native_guides = SelectStandaloneNativeGuides(stream, captured.application_color,
+        renodx::utils::directx::NativeIdentity(bridge.context_native), true);
+    if (observed && observed->frame == temporal_backend::standalone_xefg_camera::FrameId{request.epoch, request.sequence}
+        && observed->surface.depth_resource != 0 && bridge.context_native != nullptr) {
+      if (stream.standalone_depth11 == nullptr) {
+        stream.standalone_depth11 = std::make_unique<temporal_backend::StandaloneDepthDx11>(
+            std::span{reinterpret_cast<const std::byte*>(__bridge_depth.data()), __bridge_depth.size()},
+            &renodx::utils::directx::SameNativeObject);
+      }
+      auto depth = stream.standalone_depth11->Capture(bridge.device11_base, bridge.context_native,
+          bridge.device12, captured.queue, reinterpret_cast<ID3D11Texture2D*>(observed->surface.depth_resource),
+          request.epoch, request.sequence, (native_guides != nullptr ? native_guides->motion11 : nullptr));
+      if (depth) {
+        auto* native_motion = depth.Motion12();
+        const bool native_depth_known = native_guides != nullptr
+            && native_guides->native_depth_source == StandaloneDepthIdentity(observed->surface.depth_resource);
+        const auto result = depth.SubmitRead([&](ID3D12Resource* resource) {
+          frame.native_depth = resource;
+          // Before validation, either orientation is only a reversible gather
+          // encoding. The resolver cannot tag it as a calibrated projection.
+          frame.native_depth_inverted = (native_depth_known
+              ? (native_guides->contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0
+              : stream.standalone_camera
+                    && stream.standalone_camera->depth_direction == temporal_backend::standalone_camera_source::DepthDirection::REVERSED);
+          const auto extent = resource->GetDesc();
+          const auto& viewport = observed->surface.viewport;
+          frame.depth_view_scale_x = viewport.width / static_cast<float>(extent.Width);
+          frame.depth_view_scale_y = viewport.height / static_cast<float>(extent.Height);
+          frame.depth_view_offset_x = viewport.x / static_cast<float>(extent.Width);
+          frame.depth_view_offset_y = viewport.y / static_cast<float>(extent.Height);
+          if (observed->jitter_ndc) {
+            frame.native_jitter_known = true;
+            frame.native_jitter_u = (*observed->jitter_ndc)[0] * .5f;
+            frame.native_jitter_v = (*observed->jitter_ndc)[1] * -.5f;
+          }
+          if (native_motion != nullptr && native_guides != nullptr) {
+            const auto motion = native_motion->GetDesc();
+            const auto& contract = native_guides->contract;
+            const bool low_resolution = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+            const auto color = captured.color->GetDesc();
+            const float width = static_cast<float>(low_resolution ? contract.input_width : color.Width);
+            const float height = static_cast<float>(low_resolution ? contract.input_height : color.Height);
+            frame.native_motion = native_motion;
+            frame.motion_view_scale_x = width / static_cast<float>(motion.Width);
+            frame.motion_view_scale_y = height / motion.Height;
+            frame.motion_view_offset_x = static_cast<float>(contract.motion_x) / static_cast<float>(motion.Width);
+            frame.motion_view_offset_y = static_cast<float>(contract.motion_y) / motion.Height;
+            frame.motion_to_uv_x = contract.motion_scale_x / width;
+            frame.motion_to_uv_y = contract.motion_scale_y / height;
+            frame.motion_includes_jitter = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+          }
+          frame.reset |= native_guides != nullptr && native_guides->contract.frame_reset != 0;
+          submitted = submit();
+        });
+        if (submitted) {
+          stream.standalone_guides.native_depth_source = StandaloneDepthIdentity(observed->surface.depth_resource);
+          stream.standalone_guides.native_depth_convention_known = native_depth_known || stream.standalone_camera.has_value();
+          stream.standalone_depth_sources[request.sequence % stream.standalone_depth_sources.size()] = StandaloneDepthIdentity(observed->surface.depth_resource);
+        }
+        if (FAILED(result) || !submitted) return;
+      }
     }
+    if (!submitted) submitted = submit();
   });
 }
 
@@ -187,6 +296,12 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
   UINT installed_size = sizeof(installed_engine);
   if (own_window && (FAILED(frontend->GetPrivateData(kIndependentFrontendEngine, &installed_size, &installed_engine))
       || installed_size != sizeof(installed_engine) || installed_engine > 1)) installed_engine = UINT32_MAX;
+  temporal_backend::ApplicationFrameIdentityDxgi application_identity;
+  UINT identity_size = sizeof(application_identity);
+  if (!own_window || FAILED(frontend->GetPrivateData(temporal_backend::APPLICATION_FRAME_IDENTITY_DXGI,
+          &identity_size, &application_identity)) || identity_size != sizeof(application_identity)) {
+    application_identity = {};
+  }
   const auto provider_feed = fg::xefg::ReadSourceTemporalFeed(output);
   const bool provider_consumer = api == reshade::api::device_api::d3d12
                                  && independent_fg_enabled.load(std::memory_order_relaxed) != 0
@@ -213,11 +328,24 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     temporal_media::mf::PollBody(native);
   }
   bool capture_pre_effects = false;
+  bool camera_hooks_ready = api != reshade::api::device_api::d3d12;
+  if (api == reshade::api::device_api::d3d12 && own_window && requested && installed_engine == 1) {
+    auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+    renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
+    camera_hooks_ready = InstallQueueCompletionHooks(native_queue);
+  }
   PreEffectsXeFGDx11Attempt early_xefg;
   {
     RuntimeLock lock(runtime_mutex);
     auto& stream = present_streams[swapchain];
     if (stream.application_output != output) {
+      ForgetStandaloneCameraSource(stream.standalone_camera_source);
+      stream.standalone_camera_source = {};
+      stream.standalone_camera_token = 0;
+      stream.standalone_camera_frames = {};
+      stream.standalone_depth_sources = {};
+      stream.standalone_camera_samples_sequence = 0;
+      stream.standalone_camera_samples_epoch = 0;
       stream.application_output = output;
       stream.application_sequence = 0;
       stream.application_time_ns = 0;
@@ -237,6 +365,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     // DO_NOT_WAIT attempt. The downstream physical FG swaps never reenter it.
     ++stream.application_sequence;
     const int64_t previous_application = stream.application_time_ns;
+    stream.standalone_source_begin_ns = previous_application;
     stream.application_time_ns = now;
     if (previous_application != 0 && now > previous_application) {
       stream.application_interval_ms = static_cast<float>(now - previous_application) / 1'000'000.f;
@@ -290,10 +419,21 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.temporal_fg_owner = requested && own_window && !foreign;
     stream.temporal_provider_consumer = provider_consumer;
     stream.temporal_frontend = (stream.temporal_fg_owner ? reinterpret_cast<uintptr_t>(frontend) : 0);
+    if (!stream.temporal_fg_owner && stream.standalone_camera_token != 0) {
+      ForgetStandaloneCameraSource(stream.standalone_camera_source);
+      stream.standalone_camera_source = {};
+      stream.standalone_camera_token = 0;
+      stream.standalone_camera_frames = {};
+      stream.standalone_depth_sources = {};
+      stream.standalone_camera_samples_sequence = 0;
+    }
     stream.temporal_media_ticket = {};
     stream.temporal_delivery.edited = false;
     stream.temporal_delivery.nr_used_estimated_guides = false;
     stream.temporal_source_pending = false;
+    stream.standalone_source = {};
+    stream.temporal_game_reset = false;
+    stream.standalone_camera.reset();
     // No estimator/consumer is available, but this same normal DXGI window
     // still carries its startup and external-owner status into the UI.
     if (module == nullptr) return;
@@ -358,6 +498,11 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           media && !media->metadata.public_pts && !media->body_evidence) {
         stream.temporal_source_new = false;
         stream.temporal_source_pending = true;
+        ForgetStandaloneCameraSource(stream.standalone_camera_source);
+        stream.standalone_camera_source = {};
+        stream.standalone_camera_token = 0;
+        stream.standalone_camera_frames = {};
+        stream.standalone_depth_sources = {};
         if (api == reshade::api::device_api::d3d12 && body_delivery.guides.body_readback == nullptr) {
           auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
           renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
@@ -399,6 +544,138 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           guide_context, &stream.temporal_media_route);
     }
     const auto sequence = stream.temporal_source.pair.current.source.sequence;
+    if (stream.temporal_fg_owner && installed_engine == 1 && stream.temporal_source_new && !stream.temporal_media_source.associated) {
+      const auto owner = ordinary_present_attempts.find(swapchain);
+      const bool complete = (api == reshade::api::device_api::d3d11
+          ? full_dx11_pre_effects_event
+          : owner != ordinary_present_attempts.end() && owner->second.pre_effects_full_color);
+      stream.standalone_source = {
+          .frontend = reinterpret_cast<uintptr_t>(frontend),
+          .application_color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
+              reinterpret_cast<IUnknown*>(color.handle))),
+          .buffer_generation = application_identity.buffer_generation,
+          .application_attempt = application_identity.application_attempt,
+          .source_epoch = stream.temporal_epoch, .source_sequence = sequence, .complete_scene = complete};
+    }
+    namespace camera_source = temporal_backend::standalone_camera_source;
+    const auto camera_queue = camera_source::SourceIdentity(queue);
+    if (stream.temporal_fg_owner && installed_engine == 1 && stream.temporal_source_new && !stream.temporal_media_source.associated) {
+      std::shared_ptr<StandaloneCameraQueueOrder> camera_order;
+      std::unique_lock<std::mutex> camera_submission;
+      std::unique_lock<std::shared_mutex> camera_registration;
+      bool camera_queue_ready = true;
+      if (api == reshade::api::device_api::d3d12) {
+        auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+        renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
+        camera_queue_ready = camera_hooks_ready;
+        if (camera_queue_ready) {
+          camera_order = standalone_camera_queue_order.load(std::memory_order_acquire);
+          if (camera_order == nullptr || camera_order->queue != native_queue) {
+            auto& pending = PendingQueueExecute::ForQueue(native_queue);
+            camera_registration = std::unique_lock(pending.mutex);
+            auto* execute = pending.first;
+            while (execute != nullptr && execute->queue != native_queue) execute = execute->next;
+            camera_queue_ready = execute == nullptr;
+            if (camera_queue_ready) {
+              camera_order = std::make_shared<StandaloneCameraQueueOrder>(native_queue);
+              standalone_camera_queue_order.store(camera_order, std::memory_order_release);
+            }
+          }
+        }
+        if (camera_queue_ready) {
+          camera_submission = std::unique_lock(camera_order->submit_mutex, std::try_to_lock);
+          if (camera_submission.owns_lock()) {
+            auto* immediate = queue->get_immediate_command_list();
+            auto* native = immediate == nullptr ? nullptr : reinterpret_cast<ID3D12GraphicsCommandList*>(immediate->get_native());
+            renodx::utils::directx::NativeFromReShadeProxy(&native);
+            camera_order->host_immediate_commands = native;
+          }
+        }
+        if (!camera_submission.owns_lock()) {
+          ForgetStandaloneCameraSource(camera_queue);
+          stream.standalone_camera_token = 0;
+          stream.standalone_camera_frames = {};
+          stream.standalone_camera.reset();
+        }
+      }
+      if (stream.standalone_camera_source != camera_queue) {
+        ForgetStandaloneCameraSource(stream.standalone_camera_source);
+        stream.standalone_camera_frames = {};
+        stream.standalone_camera_token = 0;
+        stream.standalone_camera_source = camera_queue;
+      }
+      const auto& region = stream.temporal_source.pair.current.region;
+      const bool camera_turn = camera_queue_ready
+          && (api != reshade::api::device_api::d3d12 || camera_submission.owns_lock());
+      const auto observed_views = camera_source::observer.ObservedViews(camera_queue, stream.standalone_camera_token);
+      if (camera_turn && stream.standalone_camera_token != 0 && stream.standalone_source.complete_scene) {
+        auto* native_guides = SelectStandaloneNativeGuides(stream, reinterpret_cast<IUnknown*>(color.handle),
+            renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(queue->get_native())),
+            api == reshade::api::device_api::d3d11);
+        std::optional<std::array<float, 2>> jitter;
+        if (native_guides != nullptr && native_guides->contract.has_jitter
+            && native_guides->contract.input_width != 0 && native_guides->contract.input_height != 0) {
+          jitter = std::array{2.f * native_guides->contract.jitter_x / native_guides->contract.input_width,
+                             -2.f * native_guides->contract.jitter_y / native_guides->contract.input_height};
+        }
+        camera_source::FrameTarget target{.source = camera_queue, .frame = {stream.temporal_epoch, sequence},
+             .viewport = {static_cast<float>(region.x), static_cast<float>(region.y),
+                          static_cast<float>(region.width), static_cast<float>(region.height), 0.f, 1.f},
+             .jitter_ndc = jitter};
+        bool matching_native_view = true;
+        if (native_guides != nullptr && native_guides->native_depth_source != 0) {
+          const auto& contract = native_guides->contract;
+          target.viewport = {static_cast<float>(contract.depth_x), static_cast<float>(contract.depth_y),
+                             static_cast<float>(contract.input_width), static_cast<float>(contract.input_height), 0.f, 1.f};
+          const camera_source::Surface* surface = nullptr;
+          for (const auto& candidate : observed_views) {
+            if (candidate.viewport != target.viewport
+                || StandaloneDepthIdentity(candidate.depth_resource) != native_guides->native_depth_source) continue;
+            if (surface != nullptr && *surface != candidate) { surface = nullptr; break; }
+            surface = &candidate;
+          }
+          if (surface != nullptr) {
+            target.depth_resource = surface->depth_resource;
+            target.depth_view = surface->depth_view;
+          } else {
+            // A different DSV with the same dimensions cannot inherit this
+            // SR call's jitter or native-depth convention.
+            matching_native_view = false;
+          }
+        }
+        const auto view = matching_native_view ? camera_source::observer.SealFrame(stream.standalone_camera_token, target)
+                                               : std::optional<camera_source::FrameView>{};
+        stream.standalone_camera_frames[sequence % stream.standalone_camera_frames.size()] = view;
+        if (view) stream.standalone_camera = camera_source::observer.FreezeSnapshot(*view);
+      }
+      if (camera_turn) {
+        stream.standalone_camera_token = camera_source::observer.Activate(camera_queue);
+        if (api == reshade::api::device_api::d3d12) {
+          camera_source::RegisterPrivateImmediateList(queue, queue->get_immediate_command_list());
+        }
+      }
+      if (sequence % 120 == 1) {
+        const auto status = camera_source::observer.Diagnostics(camera_queue);
+        const auto events = camera_source::ReadDx11CpuEventCounts();
+        std::ostringstream message;
+        message << "Independent XeFG CPU camera source: epoch=" << stream.temporal_epoch << " sequence=" << sequence
+                << " status=" << static_cast<unsigned>(status.status) << " legal_updates=" << status.legal_updates
+                << " mapped_invalidations=" << status.mapped_invalidations << " views=" << status.matching_views
+                << " bound_draw_states=" << status.bound_draw_states << " validated=" << status.validated
+                << " observed_views=" << observed_views.size();
+        for (size_t index = 0; index < std::min<size_t>(observed_views.size(), 4); ++index) {
+          message << " viewport" << index << '=' << observed_views[index].viewport.width << 'x' << observed_views[index].viewport.height;
+        }
+        message << " d11_initial_total=" << events.initial_data << " d11_update_total=" << events.immediate_updates_seen
+                << " d11_deferred_update_total=" << events.deferred_updates_recorded << " d11_map_total=" << events.write_maps_seen;
+        Log(reshade::log::level::info, message.str());
+      }
+    } else if (stream.standalone_camera_token != 0) {
+      ForgetStandaloneCameraSource(stream.standalone_camera_source);
+      stream.standalone_camera_source = {};
+      stream.standalone_camera_token = 0;
+      stream.standalone_camera_frames = {};
+    }
     capture_pre_effects = stream.temporal_fg_owner && stream.temporal_source_new
                           && api == reshade::api::device_api::d3d11
                           && !stream.temporal_delivery.HasGuides(stream.temporal_epoch, sequence);
@@ -449,20 +726,54 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
 inline void OnHostGuiOverlay(reshade::api::effect_runtime* runtime) {
   if (runtime == nullptr || !temporal_callbacks_active.load(std::memory_order_acquire)
       || shutting_down.load(std::memory_order_acquire) || independent_fg_enabled.load(std::memory_order_relaxed) == 0
-      || runtime->get_device()->get_api() != reshade::api::device_api::d3d11) return;
+      || runtime->get_device() == nullptr) return;
   auto* frontend = reinterpret_cast<IDXGISwapChain4*>(runtime->get_native());
   std::shared_ptr<temporal_backend::client::Module> module;
   {
     std::shared_lock lock(temporal_backend::client::modules.mutex);
     module = temporal_backend::client::modules.current;
   }
-  if (module == nullptr || module->owns_frontend11 == nullptr || !module->owns_frontend11(frontend)) return;
-  // A saved switch requires recreation; only the actually installed FFX
-  // window can consume this GUI layer, including while a restart is pending.
+  if (module == nullptr) return;
+  const auto api = runtime->get_device()->get_api();
+  if (api == reshade::api::device_api::d3d12) {
+    if (module->owns_frontend12 == nullptr || !module->owns_frontend12(frontend)
+        || module->observe_host_gui12 == nullptr || module->publish_host_gui12 == nullptr || !fg::PinRuntimeCallback()) return;
+    DXGI_SWAP_CHAIN_DESC1 description{};
+    if (SUCCEEDED(frontend->GetDesc1(&description))
+        && (description.Format == DXGI_FORMAT_R10G10B10A2_UNORM || description.Format == DXGI_FORMAT_R8G8B8A8_UNORM
+            || description.Format == DXGI_FORMAT_B8G8R8A8_UNORM)) {
+      auto* queue = runtime->get_command_queue();
+      auto* list = (queue != nullptr ? queue->get_immediate_command_list() : nullptr);
+      if (list != nullptr) {
+        auto* native = reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native());
+        renodx::utils::directx::NativeFromReShadeProxy(&native);
+        ObserveStandaloneHostCommands(queue, list);
+        GuardHook([&] { InstallCommandListStateHooks(native); });
+      }
+    }
+    host_gui_dx12::Overlay(runtime,
+        {.observe = +[](const host_gui_dx12::Draw& draw, void* context) noexcept -> uint64_t {
+           auto* owner = static_cast<temporal_backend::client::Module*>(context);
+           const temporal_backend::HostGuiDrawDx12 source{.frontend = draw.frontend, .queue = draw.queue,
+               .complete_base = draw.complete_base, .buffer_index = draw.buffer_index};
+           return owner->observe_host_gui12(&source);
+         },
+         .publish = +[](uint64_t observation, const host_gui_dx12::Frame& frame, void* context) noexcept {
+           auto* owner = static_cast<temporal_backend::client::Module*>(context);
+           const temporal_backend::HostGuiFrameDx12 source{
+               .draw = {.frontend = frame.draw.frontend, .queue = frame.draw.queue,
+                        .complete_base = frame.draw.complete_base, .buffer_index = frame.draw.buffer_index},
+               .clean_fx = frame.clean_fx, .layer = frame.layer, .producer_fence = frame.producer_fence,
+               .reader_fence = frame.reader_fence, .value = frame.value};
+           return owner->publish_host_gui12(observation, &source);
+         }, .context = module.get(), .lifetime = module}, queue_tracking_active.load(std::memory_order_acquire));
+    return;
+  }
+  if (api != reshade::api::device_api::d3d11 || module->owns_frontend11 == nullptr || !module->owns_frontend11(frontend)) return;
   uint32_t installed_engine = UINT32_MAX;
   UINT size = sizeof(installed_engine);
   if (FAILED(frontend->GetPrivateData(kIndependentFrontendEngine, &size, &installed_engine))
-      || size != sizeof(installed_engine) || installed_engine != 0) return;
+      || size != sizeof(installed_engine) || installed_engine > 1) return;
   auto color_space = reshade::api::color_space::unknown;
   {
     RuntimeTryLock lock(runtime_mutex);
@@ -579,11 +890,45 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   if (native_queue == nullptr) return;
   if (early_xefg && (owner->second.queue != reinterpret_cast<uintptr_t>(NativeIdentity(native_queue))
                      || owner->second.backbuffer != reinterpret_cast<uintptr_t>(NativeIdentity(color)))) return;
-  const temporal_backend::FrameDx12 frame{
+  temporal_backend::FrameDx12 frame{
       .color = color, .color_state = D3D12_RESOURCE_STATE_PRESENT, .color_space = space,
       .source_generation = stream.temporal_epoch, .source_sequence = sequence, .reset = !pair.continuous,
       .visible_x = pair.current.region.x, .visible_y = pair.current.region.y,
       .visible_width = pair.current.region.width, .visible_height = pair.current.region.height};
+  auto* native_guides = (!bridged ? SelectStandaloneNativeGuides(stream, color, native_queue, false) : nullptr);
+  if (native_guides != nullptr) {
+    const auto& contract = native_guides->contract;
+    if (native_guides->motion != nullptr) {
+      const auto size = native_guides->motion->GetDesc();
+      const auto color_size = color->GetDesc();
+      const bool low_resolution = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+      const float width = static_cast<float>(low_resolution ? contract.input_width : color_size.Width);
+      const float height = static_cast<float>(low_resolution ? contract.input_height : color_size.Height);
+      frame.native_motion = native_guides->motion;
+      frame.motion_view_scale_x = width / static_cast<float>(size.Width);
+      frame.motion_view_scale_y = height / size.Height;
+      frame.motion_view_offset_x = static_cast<float>(contract.motion_x) / static_cast<float>(size.Width);
+      frame.motion_view_offset_y = static_cast<float>(contract.motion_y) / size.Height;
+      frame.motion_to_uv_x = contract.motion_scale_x / width;
+      frame.motion_to_uv_y = contract.motion_scale_y / height;
+      frame.motion_includes_jitter = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+    }
+    if (native_guides->depth != nullptr) {
+      const auto size = native_guides->depth->GetDesc();
+      frame.native_depth = native_guides->depth;
+      frame.native_depth_inverted = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
+      frame.depth_view_scale_x = static_cast<float>(contract.input_width) / static_cast<float>(size.Width);
+      frame.depth_view_scale_y = static_cast<float>(contract.input_height) / size.Height;
+      frame.depth_view_offset_x = static_cast<float>(contract.depth_x) / static_cast<float>(size.Width);
+      frame.depth_view_offset_y = static_cast<float>(contract.depth_y) / size.Height;
+    }
+    frame.native_jitter_known = contract.has_jitter && contract.input_width != 0 && contract.input_height != 0;
+    if (frame.native_jitter_known) {
+      frame.native_jitter_u = contract.jitter_x / contract.input_width;
+      frame.native_jitter_v = contract.jitter_y / contract.input_height;
+    }
+    frame.reset |= contract.frame_reset != 0;
+  }
   struct EditTurn {
     native_dlaa::StreamDx12* stream = nullptr;
     native_dlaa::RuntimeDx12* runtime = nullptr;
@@ -743,13 +1088,22 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       // Evaluate. CPU recording completed on the worker, never here.
       stream.dlaa.output->preparation.Submit(native_queue);
     }
-    return stream.standalone_submission.Submit(native_queue, frame,
+    temporal_backend::client::GuideSubmission::ReadPoint read_point;
+    const bool submitted = stream.standalone_submission.Submit(native_queue, frame,
         {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
         nullptr, 0, nullptr, RequestedTemporalNvof(),
         (stream.temporal_frontend != 0 && stream.temporal_frontend ==
              standalone_xefg_frontend.load(std::memory_order_acquire)
          && !stream.temporal_media_source.associated ? &kStandaloneCameraShader : nullptr),
-        (before_nr ? &edit : nullptr), RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader);
+        (before_nr ? &edit : nullptr), RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, &read_point);
+    if (native_guides != nullptr && read_point) {
+      native_guides->standalone_readers.emplace_back(std::move(read_point.fence), read_point.value);
+    }
+    if (submitted && native_guides != nullptr) {
+      stream.standalone_guides.native_depth_source = native_guides->native_depth_source;
+      stream.standalone_depth_sources[sequence % stream.standalone_depth_sources.size()] = native_guides->native_depth_source;
+    }
+    return submitted;
   };
   if (!before_nr) {
     submit();
@@ -863,7 +1217,7 @@ inline bool FillTemporalWindowFrame(
                   .observed_timing = observed_media,
                   .base_due_qpc = stream->temporal_media_due.base_due_qpc,
                   .clock = stream->temporal_media_due.clock};
-  frame->discontinuity = !pair.continuous;
+  frame->discontinuity = !pair.continuous || stream->temporal_game_reset || delivery.reset;
   frame->frame_time_ms = stream->application_interval_ms;
   if (const auto duration = stream->temporal_media_source.metadata.duration_100ns;
       stream->temporal_media_source.associated && duration && *duration > 0) {
@@ -883,13 +1237,15 @@ inline bool FillTemporalWindowFrame(
     frame->depth = guides.depth;
     frame->motion_scale_x = static_cast<float>(guides.width);
     frame->motion_scale_y = static_cast<float>(guides.height);
-    frame->enabled = frame->frame_time_ms > 0.f;
+    frame->enabled = frame->frame_time_ms > 0.f
+        || stream->temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire);
   }
   return frame->enabled || observed_media;
 }
 
 inline bool PrepareIndependentWindow(
-    IDXGISwapChain4* chain, const temporal_backend::Dx11SourceFrame* bridge_frame, temporal_backend::WindowFrameDx12* frame) {
+    IDXGISwapChain4* chain, const temporal_backend::Dx11SourceFrame* bridge_frame, temporal_backend::WindowFrameDx12* frame,
+    const temporal_dxgi::Dx12SourceFrame* source_frame = nullptr) {
   if (!temporal_callbacks_active.load(std::memory_order_acquire) || independent_fg_enabled.load(std::memory_order_relaxed) == 0) {
     return false;
   }
@@ -903,6 +1259,14 @@ inline bool PrepareIndependentWindow(
   const auto& pair = stream.temporal_source.pair;
   if (stream.temporal_source_pending || !temporal_guides::Known(pair.current)) return false;
   const auto sequence = pair.current.source.sequence;
+  if (reinterpret_cast<uintptr_t>(chain) == standalone_xefg_frontend.load(std::memory_order_acquire)) {
+    const auto matches = [&](const auto* source) {
+      return source != nullptr && stream.standalone_source.Matches(reinterpret_cast<uintptr_t>(source->application),
+          reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(source->application_color)),
+          source->buffer_generation, source->application_attempt, stream.temporal_epoch, sequence);
+    };
+    if (bridge_frame != nullptr ? !matches(bridge_frame) : !matches(source_frame)) return false;
+  }
   const auto& early = stream.standalone_dx11_early;
   if (bridge_frame != nullptr && early.source_epoch == stream.temporal_epoch && early.source_sequence == sequence) {
     const auto application_color = reinterpret_cast<uintptr_t>(
@@ -1177,6 +1541,33 @@ inline void AfterIndependentWindowFrame(
 inline constexpr wchar_t INDEPENDENT_XEFG_DX12_DLL[] = L"libxess_fg.dll";
 inline constexpr wchar_t INDEPENDENT_XELL_DX12_DLL[] = L"libxell.dll";
 
+static std::shared_mutex standalone_xefg_retirement_mutex;
+static std::vector<void*> standalone_xefg_retirements;
+
+inline void RetainStandaloneXeFGRetirement(void* owner, xefg_swapchain_result_t, void*) noexcept {
+  std::unique_lock lock(standalone_xefg_retirement_mutex);
+  if (std::ranges::find(standalone_xefg_retirements, owner) == standalone_xefg_retirements.end()) {
+    standalone_xefg_retirements.push_back(owner);
+  }
+}
+
+inline bool RetryStandaloneXeFGRetirements() {
+  std::vector<void*> retiring;
+  {
+    std::unique_lock lock(standalone_xefg_retirement_mutex);
+    retiring.swap(standalone_xefg_retirements);
+  }
+  for (auto* owner : retiring) {
+    // TryDestroy calls the retention callback again if references or GPU work
+    // still prevent retirement; never call it with the registry lock held.
+    if (temporal_backend::standalone_xefg_present::TryDestroy(owner)) {
+      fg::xefg::ReleaseStandaloneImages();
+    }
+  }
+  std::shared_lock lock(standalone_xefg_retirement_mutex);
+  return standalone_xefg_retirements.empty();
+}
+
 inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12* frame, IDXGISwapChain4*,
     temporal_backend::standalone_xefg_present::FrameInputs* inputs, void*) noexcept {
   using namespace temporal_backend;
@@ -1191,18 +1582,78 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
           && item.second.temporal_source.pair.current.source.sequence == frame->source_sequence;
     });
     if (stream == present_streams.end()) return;
-    const auto& state = stream->second;
+    auto& state = stream->second;
     const auto matches = [&](const client::Delivery& delivery) {
       return delivery.HasGuides(frame->source_epoch, frame->source_sequence) && delivery.context != nullptr
              && delivery.guides.motion == frame->motion && delivery.guides.depth == frame->depth;
     };
     const auto& delivery = (matches(state.temporal_delivery) ? state.temporal_delivery : state.standalone_guides);
     if (!matches(delivery)) return;
+    inputs->guides_fence = delivery.fence.Get();
+    inputs->guides_value = delivery.value;
     const auto& module = *delivery.context->module;
     auto* const producer = delivery.context->native;
+    namespace camera_source = standalone_camera_source;
+    if (state.standalone_camera_samples_epoch != frame->source_epoch) {
+      state.standalone_camera_samples_epoch = frame->source_epoch;
+      state.standalone_camera_samples_sequence = 0;
+    }
+    if (module.read_camera_samples != nullptr) {
+      CameraSamplesDx12 completed;
+      if (module.read_camera_samples(producer, frame->source_epoch, frame->source_sequence, &completed)
+          && completed.current.epoch == frame->source_epoch && completed.previous.epoch == frame->source_epoch
+          && completed.current.sequence > state.standalone_camera_samples_sequence
+          && completed.current.depth == CameraSampleDepthDx12::NATIVE_DEVICE
+          && completed.previous.depth == CameraSampleDepthDx12::NATIVE_DEVICE) {
+        state.standalone_camera_samples_sequence = completed.current.sequence;
+        const auto& previous = state.standalone_camera_frames[completed.previous.sequence % state.standalone_camera_frames.size()];
+        const auto& current = state.standalone_camera_frames[completed.current.sequence % state.standalone_camera_frames.size()];
+        if (previous && current && previous->frame == standalone_xefg_camera::FrameId{completed.previous.epoch, completed.previous.sequence}
+            && current->frame == standalone_xefg_camera::FrameId{completed.current.epoch, completed.current.sequence}
+            && state.standalone_depth_sources[completed.previous.sequence % state.standalone_depth_sources.size()] == StandaloneDepthIdentity(previous->surface.depth_resource)
+            && state.standalone_depth_sources[completed.current.sequence % state.standalone_depth_sources.size()] == StandaloneDepthIdentity(current->surface.depth_resource)) {
+          std::array<standalone_xefg_camera::Sample, CAMERA_SAMPLE_COUNT_DX12> samples;
+          static_assert(sizeof(samples) == sizeof(completed.samples));
+          std::memcpy(samples.data(), completed.samples, sizeof(samples));
+          for (auto& sample : samples) {
+            sample.current_depth = (completed.current.native_depth_inverted ? sample.current_depth : 1.f - sample.current_depth);
+            sample.previous_depth = (completed.previous.native_depth_inverted ? sample.previous_depth : 1.f - sample.previous_depth);
+          }
+          camera_source::observer.ValidateCompleted({.previous = *previous, .current = *current,
+              .samples = samples, .raw_native_depth = true});
+        }
+      }
+    }
+    const auto& current_view = state.standalone_camera_frames[frame->source_sequence % state.standalone_camera_frames.size()];
+    if (current_view && current_view->frame == standalone_xefg_camera::FrameId{frame->source_epoch, frame->source_sequence}) {
+      state.standalone_camera = camera_source::observer.FreezeSnapshot(*current_view);
+    }
     CameraEstimateDx12 camera;
     bool camera_ready = false;
-    if (module.read_camera_with_device_depth != nullptr) {
+    if (state.standalone_camera
+        && state.standalone_camera->frame.frame == standalone_xefg_camera::FrameId{frame->source_epoch, frame->source_sequence}
+        && delivery.native_depth && delivery.native_depth_convention_known
+        && delivery.native_depth_source == StandaloneDepthIdentity(state.standalone_camera->frame.surface.depth_resource)
+        && delivery.native_depth_inverted == (state.standalone_camera->depth_direction == camera_source::DepthDirection::REVERSED)) {
+      const auto& source = *state.standalone_camera;
+      std::copy(source.view.begin(), source.view.end(), camera.view);
+      std::copy(source.projection.begin(), source.projection.end(), camera.projection);
+      if (source.depth_direction == camera_source::DepthDirection::FORWARD) {
+        // The guide output is near-one; use the matching reverse-Z projection.
+        for (size_t row = 0; row < 4; ++row) camera.projection[4 * row + 2] = camera.projection[4 * row + 3] - camera.projection[4 * row + 2];
+      }
+      camera.epoch = frame->source_epoch;
+      camera.sequence = frame->source_sequence;
+      const auto& visible = state.temporal_source.pair.current.region;
+      camera.visible_x = visible.x;
+      camera.visible_y = visible.y;
+      camera.visible_width = visible.width;
+      camera.visible_height = visible.height;
+      inputs->camera_read.stage = CameraReadStageDx12::READY;
+      camera_ready = true;
+    } else if (delivery.native_depth && !delivery.native_depth_convention_known) {
+      inputs->camera_read.stage = CameraReadStageDx12::CPU_SOURCE_UNAVAILABLE;
+    } else if (module.read_camera_with_device_depth != nullptr) {
       camera_ready = module.read_camera_with_device_depth(producer, frame->source_epoch, frame->source_sequence,
           &camera, &inputs->camera_read, &inputs->depth_map);
     } else if (module.read_camera_with_status != nullptr) {
@@ -1281,10 +1732,12 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
   try {
     const auto frame_generation_path = std::filesystem::path(window->library_path).lexically_normal().make_preferred();
     const auto latency_path = frame_generation_path.parent_path() / INDEPENDENT_XELL_DX12_DLL;
+    if (!RetryStandaloneXeFGRetirements()) return WindowResult::FAILED;
     const standalone_xefg_present::Options options{
         .paths = {.frame_generation = frame_generation_path, .low_latency = latency_path,
                   .admit = &fg::xefg::AdmitStandaloneImages},
-         .resolve = &ResolveStandaloneXeFGInputs, .settings = RequestedStandaloneXeFGSettings(),
+         .resolve = &ResolveStandaloneXeFGInputs, .retirement_failure = &RetainStandaloneXeFGRetirement,
+         .settings = RequestedStandaloneXeFGSettings(),
          .device_identity = +[](IUnknown* device) noexcept -> const void* {
            return renodx::utils::directx::NativeIdentity(device);
          },
@@ -1296,9 +1749,10 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
       return WindowResult::FAILED;
     }
     std::optional<xefg_swapchain_result_t> initialization;
-    const auto created = standalone_xefg_present::Create(window, options, owner, output, &initialization);
+    bool retirement_deferred = false;
+    const auto created = standalone_xefg_present::Create(window, options, owner, output, &initialization, &retirement_deferred);
     if (created != WindowResult::READY) {
-      fg::xefg::ReleaseStandaloneImages();
+      if (!retirement_deferred) fg::xefg::ReleaseStandaloneImages();
       GuardHook([&] {
         Log(reshade::log::level::warning, "Independent XeFG initialization: "
             + (initialization ? "SDK result " + std::to_string(*initialization) : "SDK initialization was not reached"));
@@ -1382,6 +1836,7 @@ inline HRESULT CreateIndependentDxgi(
       if (length == 0 || length == file.size()) return false;
       const auto name = std::filesystem::path(file.data()).filename();
       return _wcsicmp(name.c_str(), L"libxess_fg.dll") == 0
+             || _wcsicmp(name.c_str(), L"libxess_fg_dx12.dll") == 0
              || _wcsicmp(name.c_str(), L"nvngx_dlssg.dll") == 0
              || _wcsicmp(name.c_str(), L"sl.dlss_g.dll") == 0
              || _wcsicmp(name.c_str(), L"amd_fidelityfx_dx12.dll") == 0
@@ -1415,15 +1870,11 @@ inline HRESULT CreateIndependentDxgi(
     WindowResult result = WindowResult::INVALID_INPUT;
     if (SUCCEEDED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&queue)))) {
       if (module->create_frontend12 == nullptr) return decline(Startup::MISSING_COMPONENTS);
-      // The loaded Opti public input can answer before its SDK context exists.
-      // Let that selected route retain the factory; Nexus will supply the
-      // finished application color at the verified source Present instead.
-      if (temporal_backend::opti_ffx::UsesPublicFfxInput()) return decline(Startup::EXTERNAL_PENDING);
       window.queue = queue.Get();
       const temporal_dxgi::CreateFrontendDx12 create{.window = window, .functions = functions, .callbacks = {.prepare = +[](const temporal_dxgi::Dx12SourceFrame* source, WindowFrameDx12* frame, void*) noexcept {
                                                                                                                     try {
                                                                                                                       UpdateDxgiFfxPacing(source->application, source->buffer_generation);
-                                                                                                                       return PrepareIndependentWindow(source->application, nullptr, frame);
+                                                                                                                       return PrepareIndependentWindow(source->application, nullptr, frame, source);
                                                                                                                     } catch (...) {
                                                                                                                       return false;
                                                                                                                     }
@@ -1502,6 +1953,9 @@ inline bool OnCreateTemporalDevice(reshade::api::device_api api, uint32_t&) {
 }
 
 inline void OnTemporalHostUnload() {
+  temporal_backend::standalone_camera_source::Stop();
+  standalone_camera_queue_order.store({}, std::memory_order_release);
+  host_gui_dx12::UninstallPipelineCapture();
   {
     std::scoped_lock lock(dx11_present_color_registration_mutex);
     temporal_callbacks_active.store(false, std::memory_order_release);
@@ -1511,6 +1965,7 @@ inline void OnTemporalHostUnload() {
   fg::xefg::ConfigureSourceTemporalFeed(nullptr, nullptr);
   temporal_backend::opti_ffx::Stop();
   temporal_media::mf::Uninstall();
+  RetryStandaloneXeFGRetirements();
   std::shared_ptr<temporal_backend::client::Module> module;
   {
     std::unique_lock lock(temporal_backend::client::modules.mutex);
@@ -1520,4 +1975,6 @@ inline void OnTemporalHostUnload() {
     if (module->clear_frontends11 != nullptr) module->clear_frontends11(&temporal_callbacks_active);
     if (module->clear_frontends12 != nullptr) module->clear_frontends12(&temporal_callbacks_active);
   }
+  temporal_backend::client::GuideSubmission::CollectRetired();
+  temporal_backend::StandaloneDepthDx11::PollRetired();
 }

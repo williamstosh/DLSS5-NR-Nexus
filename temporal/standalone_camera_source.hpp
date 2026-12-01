@@ -230,11 +230,13 @@ struct CapturedFrame {
   FrameView identity;
   std::vector<Draw> draws;
   bool depth_claim_retired = false;
+  bool foreign_submission_unproven = false;
 
   // Once a binding has been identified, each draw that uses both of its
   // locations must agree. A subsequent unknown or per-object value cannot
   // leave an earlier plausible value eligible for this frame.
   std::optional<Snapshot> Resolve(const CameraLocation& location) const {
+    if (foreign_submission_unproven) return {};
     std::optional<Snapshot> snapshot;
     for (const auto& draw : draws) {
       if (draw.bindings_unproven) return {};
@@ -283,6 +285,7 @@ struct Queue {
   DeviceQueue source;
   uint64_t token = 0;
   bool incomplete = false;
+  bool foreign_submission_unproven = false;
   std::vector<Draw> draws;
   std::deque<CapturedFrame> history;
   std::optional<CameraLocation> lock;
@@ -292,8 +295,12 @@ struct Queue {
 };
 
 struct Device {
+  struct PrivateImmediateList {
+    uint64_t queue = 0, native = 0;
+  };
   std::unordered_map<uint64_t, Resource> resources;
   std::unordered_map<uint64_t, uint64_t> layouts;
+  std::unordered_map<uint64_t, PrivateImmediateList> private_immediate_lists;
   uint64_t legal_updates = 0, mapped_invalidations = 0;
 };
 
@@ -332,6 +339,7 @@ class Observer {
     }
     queue.draws.clear();
     queue.incomplete = false;
+    queue.foreign_submission_unproven = false;
     auto& device = devices_[source.device];
     queue.start_updates = device.legal_updates;
     queue.start_invalidations = device.mapped_invalidations;
@@ -446,10 +454,10 @@ class Observer {
              && std::ranges::any_of(draw.bindings, [](const internal::BoundBytes& binding) { return binding.bytes != nullptr; });
     }));
     const bool has_indirect = std::ranges::any_of(queue.draws, &internal::Draw::indirect);
-    queue.diagnostics.status = (has_indirect       ? CaptureStatus::INCOMPLETE
-                                : frame.jitter_ndc ? CaptureStatus::NEEDS_VALIDATION
-                                                   : CaptureStatus::UNKNOWN_JITTER);
-    queue.history.push_back({.identity = frame, .draws = std::move(queue.draws)});
+    queue.diagnostics.status = (has_indirect || queue.foreign_submission_unproven ? CaptureStatus::INCOMPLETE
+                                : frame.jitter_ndc                                ? CaptureStatus::NEEDS_VALIDATION
+                                                                                  : CaptureStatus::UNKNOWN_JITTER);
+    queue.history.push_back({.identity = frame, .draws = std::move(queue.draws), .foreign_submission_unproven = queue.foreign_submission_unproven});
     if (queue.history.size() > internal::HISTORY_LENGTH) {
       queue.history.pop_front();
     }
@@ -611,6 +619,9 @@ class Observer {
 
   void RemoveList(uint64_t list) {
     const internal::ObservationLock lock(mutex_);
+    for (auto& [device, state] : devices_) {
+      state.private_immediate_lists.erase(list);
+    }
     const auto entry = lists_.find(list);
     if (entry == lists_.end()) return;
     const auto native = native_lists_.find(entry->second.native);
@@ -897,25 +908,36 @@ class Observer {
     return {};
   }
 
+  void RegisterPrivateImmediateList(DeviceQueue source, uint64_t list, uint64_t native) {
+    if (source.queue == 0 || list == 0 || native == 0) return;
+    const internal::ObservationLock lock(mutex_);
+    if (const auto device = devices_.find(source.device); device != devices_.end()) {
+      device->second.private_immediate_lists.insert_or_assign(list, internal::Device::PrivateImmediateList{source.queue, native});
+    }
+  }
+
   // The native caller must keep forwarding and this publication in the same
   // queue order. Unordered submissions go through InvalidateNativeSubmission.
   void NativeSubmit(DeviceQueue source, bool graphics, std::span<ID3D12CommandList* const> lists) {
     const internal::ObservationLock lock(mutex_);
-    if (!devices_.contains(source.device)) return;
-    for (auto* native : lists) {
-      const auto id = native_lists_.find(reinterpret_cast<uintptr_t>(native));
-      const auto entry = (id == native_lists_.end() ? lists_.end() : lists_.find(id->second));
-      if (entry == lists_.end() || !entry->second.closed || entry->second.source.device != source.device) {
-        InvalidateSubmission(source);
-        continue;
-      }
-      Replay(source, &entry->second, graphics);
-    }
+    const auto watched = queues_.find(source.queue);
+    const bool foreign = watched == queues_.end() || watched->second.source != source;
+    ObserveNativeSubmission(source, graphics, lists, foreign);
+  }
+
+  void NativeForeignSubmit(DeviceQueue source, std::span<ID3D12CommandList* const> lists) {
+    const internal::ObservationLock lock(mutex_);
+    ObserveNativeSubmission(source, false, lists, true);
   }
 
   void InvalidateNativeSubmission(DeviceQueue source) {
     const internal::ObservationLock lock(mutex_);
-    InvalidateSubmission(source);
+    const auto watched = queues_.find(source.queue);
+    if (watched != queues_.end() && watched->second.source == source) {
+      InvalidateSubmission(source);
+    } else {
+      InvalidateForeignSubmission(source.device);
+    }
   }
   void ExecuteSecondary(uint64_t parent, uint64_t child) {
     const internal::ObservationLock lock(mutex_);
@@ -945,6 +967,79 @@ class Observer {
   }
 
  private:
+  void InvalidateForeignSubmission(uint64_t device) {
+    const auto owner = devices_.find(device);
+    if (owner == devices_.end()) return;
+    for (auto& [handle, resource] : owner->second.resources) {
+      resource.bytes.reset();
+    }
+    for (auto& [queue_id, queue] : queues_) {
+      if (queue.source.device != device) continue;
+      queue.foreign_submission_unproven = true;
+      if (!queue.history.empty()) {
+        queue.history.back().foreign_submission_unproven = true;
+      }
+    }
+  }
+
+  void ObserveNativeSubmission(DeviceQueue source, bool graphics, std::span<ID3D12CommandList* const> lists, bool foreign) {
+    const auto device = devices_.find(source.device);
+    if (device == devices_.end()) return;
+    for (auto* native : lists) {
+      const auto identity = reinterpret_cast<uintptr_t>(native);
+      if (std::ranges::any_of(device->second.private_immediate_lists, [source, identity](const auto& item) {
+            return item.second.queue == source.queue && item.second.native == identity;
+          })) continue;
+      const auto id = native_lists_.find(identity);
+      const auto entry = (id == native_lists_.end() ? lists_.end() : lists_.find(id->second));
+      const bool known = entry != lists_.end() && entry->second.closed && !entry->second.incomplete
+                         && entry->second.source.device == source.device;
+      if (!foreign) {
+        if (known) {
+          Replay(source, &entry->second, graphics);
+        } else {
+          InvalidateSubmission(source);
+        }
+        continue;
+      }
+      if (!known) {
+        InvalidateForeignSubmission(source.device);
+        continue;
+      }
+      for (const auto& operation : entry->second.operations) {
+        const auto* write = std::get_if<internal::BufferWrite>(&operation);
+        if (write == nullptr) continue;
+        const auto target = device->second.resources.find(write->resource);
+        if (target == device->second.resources.end() || target->second.generation != write->generation) continue;
+        auto& resource = target->second;
+        const uint32_t offset = (write->discard_unwritten ? 0 : write->offset);
+        const uint32_t size = (write->discard_unwritten ? resource.size : write->size);
+        const uint64_t version = ++serial_;
+        internal::WriteBytes(&resource.bytes, resource.size, offset, size, {}, version);
+        const auto invalidate_draws = [&](std::vector<internal::Draw>* draws) {
+          for (auto& draw : *draws) {
+            for (auto& bound : draw.bindings) {
+              const auto& binding = bound.location;
+              if (bound.bytes != nullptr && binding.resource == write->resource && binding.resource_generation == write->generation
+                  && binding.offset < offset + size && offset < binding.offset + binding.size) {
+                internal::WriteBytes(&bound.bytes, resource.size, offset, size, {}, bound.bytes->version);
+              }
+            }
+          }
+        };
+        // A foreign submit may overlap the most recently sealed frame even
+        // when the owner already opened its next observation interval.
+        for (auto& [queue_id, queue] : queues_) {
+          if (queue.source.device != source.device) continue;
+          invalidate_draws(&queue.draws);
+          if (!queue.history.empty()) {
+            invalidate_draws(&queue.history.back().draws);
+          }
+        }
+      }
+    }
+  }
+
   void InvalidateSurface(uint64_t device, uint64_t identity, uint64_t Surface::* member) {
     for (auto& [key, list] : lists_) {
       if (list.source.device != device) continue;
