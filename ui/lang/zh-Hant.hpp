@@ -13,7 +13,7 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kZhHant[] = {
     {"DLAA (Estimated Motion)", "DLAA（估算運動）"},
-    {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime.", "使用估算運動，在目前輸出尺寸執行 NVIDIA DLAA。需要官方 DLSS Super Resolution 執行環境。"},
+    {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.", "使用估算運動，在目前輸出尺寸執行 NVIDIA DLAA。需要官方 DLSS Super Resolution 執行環境。 已啟用時域超解析度或 DLAA 時，不建議疊加，可能降低畫面更新率。"},
     {"Motion estimator", "動作估算器"},
     {"AMD analysis detail", "AMD 分析精細度"},
     {"Custom source scale", "自訂來源比例"},

@@ -33354,7 +33354,7 @@ inline void DrawAmdMotionAnalysis(const temporal_backend::AmdAnalysisUse& amd) {
 inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_runtime* runtime) {
   constexpr const char* kFgToggleValues[] = {"Off", "On"};
   ChoiceSetting(text, kSetNativeDlaa, "DLAA (Estimated Motion)", kFgToggleValues,
-      "Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime.");
+      "Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.");
   if (ui_open_motion_settings) {
     ImGui::SetScrollHereY(0.f);
     ui_open_motion_settings = false;

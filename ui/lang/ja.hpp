@@ -13,7 +13,7 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kJa[] = {
     {"DLAA (Estimated Motion)", "DLAA (推定モーション)"},
-    {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime.", "現在の出力サイズで、推定モーションを使って NVIDIA DLAA を適用します。公式の DLSS Super Resolution ランタイムが必要です。"},
+    {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.", "現在の出力サイズで、推定モーションを使って NVIDIA DLAA を適用します。公式の DLSS Super Resolution ランタイムが必要です。 時間方向のアップスケーリングや DLAA との併用は避けてください。フレームレートが下がることがあります。"},
     {"Motion estimator", "動き推定"},
     {"AMD analysis detail", "AMD の解析精度"},
     {"Custom source scale", "ソース比率を指定"},

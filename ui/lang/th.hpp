@@ -13,7 +13,7 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kTh[] = {
     {"DLAA (Estimated Motion)", "DLAA (การเคลื่อนไหวที่ประมาณ)"},
-    {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime.", "ใช้ NVIDIA DLAA ที่ขนาดเอาต์พุตปัจจุบันด้วยการเคลื่อนไหวที่ประมาณ ต้องใช้รันไทม์ DLSS Super Resolution อย่างเป็นทางการ"},
+    {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.", "ใช้ NVIDIA DLAA ที่ขนาดเอาต์พุตปัจจุบันด้วยการเคลื่อนไหวที่ประมาณ ต้องใช้รันไทม์ DLSS Super Resolution อย่างเป็นทางการ หลีกเลี่ยงการใช้ร่วมกับการอัปสเกลแบบอาศัยข้อมูลข้ามเฟรมหรือ DLAA เพราะอาจลดอัตราเฟรม"},
     {"Motion estimator", "การประมาณการเคลื่อนไหว"},
     {"AMD analysis detail", "ความละเอียดการวิเคราะห์ AMD"},
     {"Custom source scale", "สัดส่วนต้นฉบับกำหนดเอง"},

@@ -13,7 +13,7 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kKo[] = {
     {"DLAA (Estimated Motion)", "DLAA (추정 모션)"},
-    {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime.", "추정 모션으로 현재 출력 크기에서 NVIDIA DLAA를 사용합니다. 공식 DLSS Super Resolution 런타임이 필요합니다."},
+    {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.", "추정 모션으로 현재 출력 크기에서 NVIDIA DLAA를 사용합니다. 공식 DLSS Super Resolution 런타임이 필요합니다. 시간적 업스케일링이나 DLAA와 함께 사용하면 프레임 속도가 떨어질 수 있으므로 피하세요."},
     {"Motion estimator", "모션 추정"},
     {"AMD analysis detail", "AMD 분석 정밀도"},
     {"Custom source scale", "사용자 지정 원본 배율"},

@@ -13,7 +13,7 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kPtBr[] = {
     {"DLAA (Estimated Motion)", "DLAA (movimento estimado)"},
-    {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime.", "Usa NVIDIA DLAA no tamanho de saída atual com movimento estimado. Requer o runtime oficial do DLSS Super Resolution."},
+    {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.", "Usa NVIDIA DLAA no tamanho de saída atual com movimento estimado. Requer o runtime oficial do DLSS Super Resolution. Evite combinar com redimensionamento temporal ou DLAA, pois isso pode reduzir a taxa de quadros."},
     {"Motion estimator", "Estimativa de movimento"},
     {"AMD analysis detail", "Detalhe da análise AMD"},
     {"Custom source scale", "Escala da fonte personalizada"},

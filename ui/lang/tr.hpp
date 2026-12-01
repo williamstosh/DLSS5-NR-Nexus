@@ -13,7 +13,7 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kTr[] = {
     {"DLAA (Estimated Motion)", "DLAA (tahmini hareket)"},
-    {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime.", "Tahmini hareketle geçerli çıkış boyutunda NVIDIA DLAA kullanır. Resmî DLSS Super Resolution çalışma zamanı gerekir."},
+    {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.", "Tahmini hareketle geçerli çıkış boyutunda NVIDIA DLAA kullanır. Resmî DLSS Super Resolution çalışma zamanı gerekir. Zamansal ölçekleme veya DLAA ile birlikte kullanmaktan kaçının; kare hızı düşebilir."},
     {"Motion estimator", "Hareket kestirimi"},
     {"AMD analysis detail", "AMD analiz ayrıntısı"},
     {"Custom source scale", "Özel kaynak ölçeği"},
