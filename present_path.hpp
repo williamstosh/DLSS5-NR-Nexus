@@ -808,7 +808,10 @@ inline std::array<std::atomic<ID3D12GraphicsCommandList*>, kPresentGuideSets> st
 // Preserve replayable recordings until the submission tracker retires them.
 inline std::vector<StandaloneSceneWrite> standalone_scene_writes;
 inline uint64_t present_capture_serial = 0;
-inline std::unordered_map<const void*, PresentStream> present_streams;
+// Live swapchain and device callbacks retire these streams. Process termination
+// can hand the remaining streams to the OS before the CRT runs destructors.
+inline auto present_streams_owner = std::make_unique<std::unordered_map<const void*, PresentStream>>();
+inline auto& present_streams = *present_streams_owner;
 inline uint64_t present_base_epoch_serial = 0;
 
 struct OrdinaryPresentOwnerState {

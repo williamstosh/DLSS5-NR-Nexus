@@ -40059,7 +40059,14 @@ inline void Use(DWORD reason, HMODULE module, LPVOID reserved) {
       // FreeLibrary unload only (process termination frees nothing): D3D12
       // must not keep pointers into this module's vtable, and the shadow's
       // references die with the module.
-      if (reserved == nullptr) ClearListShadowAtTeardown();
+      if (reserved == nullptr) {
+        ClearListShadowAtTeardown();
+      } else {
+        // The CRT runs static destructors after this callback. Leave any live
+        // guide submission and its ORT/DirectML session with the terminating process.
+        (void)internal::present_streams_owner.release();
+        temporal_backend::client::GuideSubmission::AbandonRetirementsAtProcessExit();
+      }
       break;
   }
 }

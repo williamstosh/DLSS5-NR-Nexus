@@ -419,6 +419,12 @@ struct GuideSubmission {
     KeepRetired(std::move(pending));
   }
 
+  static void AbandonRetirementsAtProcessExit() noexcept {
+    // The process owns the remaining queue and SDK references after its worker
+    // threads have stopped. Releasing them from CRT detach would call the driver.
+    (void)retired_slots_.release();
+  }
+
   void WaitForRetirement() {
     if (fence == nullptr) return;
     SealTail();
