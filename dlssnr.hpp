@@ -23707,10 +23707,12 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
       });
     }
   }
-  if (ordered.forward_calls != 0 && ordered.unsafe_lists == 0) {
+  const bool healthy_native_forward = ordered.forward_calls != 0 && ordered.forwarded_lists == count
+      && ordered.unsafe_lists == 0;
+  if (healthy_native_forward) {
     GuardHook([&] { temporal_media::native_color_writes.Submit(count, command_lists); });
   }
-  const auto queue_order = (present_submit.isolated && ordered.forward_calls != 0
+  const auto queue_order = (present_submit.isolated && healthy_native_forward
                             && present_order->entered.load() == present_submit.entry
       ? submission::QueueOrderProof{.domain = present_order->domain_id, .entry = present_submit.entry}
       : submission::QueueOrderProof{});
@@ -23819,8 +23821,8 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
     // the reservations unprovable - their generations retain until teardown,
     // never guessed.
     submission::CompleteSubmission(
-        pending_submissions, completion_fence.fence, completion_value, queue_order);
-    if (present_submit.isolated && count == 1 && !completion_fence.empty()
+        pending_submissions, completion_fence.fence, completion_value, queue_order, healthy_native_forward);
+    if (present_submit.isolated && healthy_native_forward && count == 1 && !completion_fence.empty()
         && present_order->entered.load() == present_submit.entry) {
       present_order->producer_entry = present_submit.entry;
       present_order->producer_value = completion_value;

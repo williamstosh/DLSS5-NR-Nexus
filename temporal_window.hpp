@@ -79,11 +79,12 @@ inline uintptr_t StandaloneDepthIdentity(uint64_t resource) {
 
 inline std::pair<FenceRef, uint64_t> StandaloneDx12GuideSubmission(const PresentGuideSet& capture) {
   if (capture.sr_recording == nullptr || !capture.sr_recording->commands_closed.load()
-      || !capture.sr_recording->submitted.load() || !capture.observes_scene_copies
-      || capture.completed_multiple_queues || StandaloneSceneCopySuperseded(capture)) return {};
+      || !capture.sr_recording->submitted.load() || !capture.observes_scene_writes
+      || capture.completed_multiple_queues || StandaloneSceneSuperseded(capture)) return {};
 
   std::vector<std::pair<FenceRef, uint64_t>> receipts;
-  const auto use = submission::UseSubmissionTokens(capture.marker, &receipts, capture.sr_recording.get());
+  const auto use = submission::UseSubmissionTokens(capture.marker, &receipts, capture.sr_recording.get(),
+                                                   /*require_native_forward=*/true);
   if (use == submission::UseSubmission::kRetiredOnce) {
     receipts.emplace_back(capture.completed_fence, capture.completed_value);
   } else if (use != submission::UseSubmission::kTokens || !capture.completed_fence.empty()) {

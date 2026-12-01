@@ -417,7 +417,7 @@ struct PresentBaseFrame {
   bool attempted = false;
 };
 
-struct StandaloneSceneCopy {
+struct StandaloneSceneWrite {
   output_framerate::OutputIdentity output;
   uintptr_t resource = 0;
   uint64_t resource_generation = 0;
@@ -478,9 +478,9 @@ struct PresentGuideSet {
   std::shared_ptr<submission::RecordingStatus> sr_recording;
   const void* sr_context = nullptr;
   std::shared_ptr<const StreamlineCameraFrame> streamline_camera;
-  bool observes_scene_copies = false;
+  bool observes_scene_writes = false;
   submission::QueueOrderProof retired_scene_order;
-  std::vector<StandaloneSceneCopy> scene_copies;
+  std::vector<StandaloneSceneWrite> scene_writes;
   std::vector<std::pair<Microsoft::WRL::ComPtr<ID3D12Fence>, uint64_t>> standalone_readers;
 };
 
@@ -781,9 +781,9 @@ struct PresentRetired {
 
 inline PresentRing present_ring;
 inline PresentGuideSet present_guide_sets[kPresentGuideSets];
-// Copies can be recorded before the SR command and submitted after it.
+// Writes can be recorded before the SR command and submitted after it.
 // Preserve replayable recordings until the submission tracker retires them.
-inline std::vector<StandaloneSceneCopy> standalone_scene_copies;
+inline std::vector<StandaloneSceneWrite> standalone_scene_writes;
 inline uint64_t present_capture_serial = 0;
 inline std::unordered_map<const void*, PresentStream> present_streams;
 inline uint64_t present_base_epoch_serial = 0;
@@ -2121,9 +2121,9 @@ inline void StampPresentCapture(PresentGuideSet* set, const FeatureState& contra
   set->sr_recording.reset();
   set->sr_context = nullptr;
   set->streamline_camera.reset();
-  set->observes_scene_copies = false;
+  set->observes_scene_writes = false;
   set->retired_scene_order = {};
-  set->scene_copies.clear();
+  set->scene_writes.clear();
   set->comparison_request = screenshot::evaluation_request;
   set->completed_fence = {};
   set->completed_value = 0;
@@ -2222,6 +2222,51 @@ inline void PreservePresentCaptureProof(
 // copy Detours, after the guide and stream storage they update.
 inline bool InstallPresentSourceHooks(ID3D12GraphicsCommandList* list);
 inline bool InstallMixedPresentCopyHooks(ID3D12GraphicsCommandList* list, bool ui_alpha_only = false);
+
+inline void ObserveStandaloneSceneWrite(ID3D12GraphicsCommandList* list, ID3D12Resource* destination) {
+  if (destination == nullptr || SuppressCommandStateObservation()
+      || independent_fg_enabled.load(std::memory_order_relaxed) == 0
+      || standalone_xefg_frontend.load(std::memory_order_acquire) == 0
+      || temporal_backend::IsCameraNeutralCommandsDx12(list)) return;
+  const auto resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(destination));
+  if (resource == 0) return;
+  const auto output = output_framerate::FindPresentOutput(0, resource);
+  if (!output) return;
+  std::optional<RuntimeLock> lock;
+  if (!HoldingRuntimeLock()) {
+    lock.emplace(runtime_mutex);
+  }
+  const auto frontend = standalone_xefg_frontend.load(std::memory_order_acquire);
+  if (output != output_framerate::MatchNativeSwapchain(frontend)) return;
+  const auto generation = AdaptiveResourceGeneration(destination);
+  auto recording = submission::ObserveRecording(list);
+  if (generation == 0 || recording == nullptr) return;
+  const StandaloneSceneWrite observed{
+      .output = output, .resource = resource, .resource_generation = generation, .recording = std::move(recording)};
+  const auto enroll = [&](auto* writes) {
+    if (std::ranges::none_of(*writes, [&](const auto& write) {
+          return write.recording == observed.recording && write.resource == resource
+              && write.resource_generation == generation;
+        })) {
+      writes->push_back(observed);
+    }
+  };
+  submission::TrackUse(list, observed.recording.get());
+  enroll(&standalone_scene_writes);
+  const auto stream = std::ranges::find_if(present_streams, [frontend](const auto& entry) {
+    return entry.second.temporal_frontend == frontend;
+  });
+  for (auto& capture : present_guide_sets) {
+    if (!capture.observes_scene_writes || capture.d3d11 || capture.sr_recording == nullptr
+        || capture.output != output || capture.sr_source.resource != resource
+        || capture.sr_source.resource_generation != generation
+        || (stream != present_streams.end() && capture.captured_ns <= stream->second.standalone_source_begin_ns)) continue;
+    std::erase_if(capture.scene_writes, [](const auto& write) {
+      return write.recording->closed.load() && !write.recording->submitted.load();
+    });
+    enroll(&capture.scene_writes);
+  }
+}
 
 inline void CapturePresentGuides(
     ID3D12GraphicsCommandList* command_list,
@@ -2464,13 +2509,13 @@ inline void CapturePresentGuides(
     if (target->sr_recording != nullptr && !target->mixed_predecessor
         && independent_fg_enabled.load(std::memory_order_relaxed) != 0
         && standalone_xefg_frontend.load(std::memory_order_acquire) != 0) {
-      target->observes_scene_copies = InstallMixedPresentCopyHooks(command_list);
-      if (target->observes_scene_copies) {
+      target->observes_scene_writes = InstallMixedPresentCopyHooks(command_list) && InstallPresentSourceHooks(command_list);
+      if (target->observes_scene_writes) {
         submission::TrackUse(command_list, target->sr_recording.get());
-        for (const auto& copy : standalone_scene_copies) {
-          if (copy.output == target->output && copy.resource == output_resource
-              && copy.resource_generation == output_generation && copy.recording != target->sr_recording) {
-            target->scene_copies.push_back(copy);
+        for (const auto& write : standalone_scene_writes) {
+          if (write.output == target->output && write.resource == output_resource
+              && write.resource_generation == output_generation && write.recording != target->sr_recording) {
+            target->scene_writes.push_back(write);
           }
         }
       }
@@ -3589,16 +3634,16 @@ inline void CompactPresentNativeColourWritesLocked(PresentStream::NativeColour& 
 // held. Preserve ordering before the exact generation's receipts are removed.
 inline void PreservePresentColourProof(
     const void* marker, const std::vector<submission::GenerationSubmission>& submissions) {
-  std::erase_if(standalone_scene_copies, [&](const auto& copy) { return marker == copy.recording.get(); });
+  std::erase_if(standalone_scene_writes, [&](const auto& write) { return marker == write.recording.get(); });
   for (auto& capture : present_guide_sets) {
-    if (!capture.observes_scene_copies || capture.sr_recording == nullptr) continue;
+    if (!capture.observes_scene_writes || capture.sr_recording == nullptr) continue;
     if (marker == capture.marker) {
       capture.retired_scene_order = LatestColourOrder(submissions,
           {capture.sr_recording->list, capture.sr_recording->generation});
     }
-    for (auto& copy : capture.scene_copies) {
-      if (marker == copy.recording.get()) {
-        copy.retired_order = LatestColourOrder(submissions, {copy.recording->list, copy.recording->generation});
+    for (auto& write : capture.scene_writes) {
+      if (marker == write.recording.get()) {
+        write.retired_order = LatestColourOrder(submissions, {write.recording->list, write.recording->generation});
       }
     }
   }
@@ -3653,16 +3698,15 @@ inline submission::QueueOrderProof ColourRecordingOrder(
                                                                                                       : submission::QueueOrderProof{});
 }
 
-inline bool StandaloneSceneCopySuperseded(const PresentGuideSet& capture) {
-  if (capture.scene_copies.empty()) return false;
+inline bool StandaloneSceneSuperseded(const PresentGuideSet& capture) {
+  if (capture.scene_writes.empty()) return false;
   const auto source_order = ColourRecordingOrder(capture.sr_recording, capture.retired_scene_order);
-  return std::ranges::any_of(capture.scene_copies, [&](const auto& copy) {
-    if (!copy.recording->submitted.load()) return false;
-    // Copies in the SR recording were enrolled only after the SR command.
-    // Executing that recording necessarily includes the later copy.
-    if (copy.recording == capture.sr_recording) return true;
-    const auto copy_order = ColourRecordingOrder(copy.recording, copy.retired_order);
-    return !copy_order.Precedes(source_order);
+  return std::ranges::any_of(capture.scene_writes, [&](const auto& write) {
+    if (!write.recording->submitted.load()) return false;
+    // A same-list write is enrolled only after the captured SR command.
+    if (write.recording == capture.sr_recording || !write.recording->commands_closed.load()) return true;
+    const auto write_order = ColourRecordingOrder(write.recording, write.retired_order);
+    return !write_order.Precedes(source_order);
   });
 }
 
@@ -4928,15 +4972,15 @@ inline void ObservePresentSourceWork(ID3D12GraphicsCommandList* list, bool unkno
 inline void ObservePresentSourceCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* source,
                                      ID3D12Resource* destination, bool full) {
   if (source == nullptr || destination == nullptr || SuppressCommandStateObservation()) return;
-  const bool observe_scene = independent_fg_enabled.load(std::memory_order_relaxed) != 0
-      && standalone_xefg_frontend.load(std::memory_order_acquire) != 0
-      && !temporal_backend::IsCameraNeutralCommandsDx12(list);
   const bool observe_base = ObservesPresentBaseFrames() || ObservesAdaptiveSourceDelivery();
-  if (!observe_scene && !observe_base) return;
+  if (!observe_base && (independent_fg_enabled.load(std::memory_order_relaxed) == 0
+                        || standalone_xefg_frontend.load(std::memory_order_acquire) == 0)) return;
   const auto input = renodx::utils::directx::NativeIdentity(source);
   const auto output = renodx::utils::directx::NativeIdentity(destination);
   if (input == nullptr || output == nullptr || input == output) return;
   if (output == renodx::utils::directx::NativeIdentity(native_tag_source::NativeBackbufferWrite::destination)) return;
+  ObserveStandaloneSceneWrite(list, destination);
+  if (!observe_base) return;
   const bool watched = IsPresentSourceList(list);
   const auto output_owner = output_framerate::FindPresentOutput(0, reinterpret_cast<uintptr_t>(output));
   if (!watched && !output_owner) return;
@@ -4944,45 +4988,10 @@ inline void ObservePresentSourceCopy(ID3D12GraphicsCommandList* list, ID3D12Reso
   if (!HoldingRuntimeLock()) {
     lock.emplace(runtime_mutex);
   }
-  if (observe_scene && output_owner) {
-    const auto frontend = standalone_xefg_frontend.load(std::memory_order_acquire);
-    const auto standalone_owner = output_framerate::MatchNativeSwapchain(frontend);
-    if (output_owner == standalone_owner) {
-      const auto resource = reinterpret_cast<uintptr_t>(output);
-      const auto generation = AdaptiveResourceGeneration(destination);
-      const auto recording = submission::ObserveRecording(list);
-      if (generation != 0 && recording != nullptr) {
-        const StandaloneSceneCopy observed{.output = output_owner, .resource = resource,
-            .resource_generation = generation, .recording = recording};
-        const auto enroll = [&](auto* copies) {
-          if (std::ranges::none_of(*copies, [&](const auto& copy) {
-                return copy.recording == recording && copy.resource == resource && copy.resource_generation == generation;
-              })) {
-            copies->push_back(observed);
-          }
-        };
-        enroll(&standalone_scene_copies);
-        submission::TrackUse(list, recording.get());
-        const auto stream = std::ranges::find_if(present_streams, [frontend](const auto& entry) {
-          return entry.second.temporal_frontend == frontend;
-        });
-        for (auto& capture : present_guide_sets) {
-          if (!capture.observes_scene_copies || capture.d3d11 || capture.sr_recording == nullptr
-              || capture.output != output_owner || capture.sr_source.resource != resource
-              || capture.sr_source.resource_generation != generation
-              || (stream != present_streams.end() && capture.captured_ns <= stream->second.standalone_source_begin_ns)) continue;
-          std::erase_if(capture.scene_copies, [](const auto& copy) {
-            return copy.recording->closed.load() && !copy.recording->submitted.load();
-          });
-          enroll(&capture.scene_copies);
-        }
-      }
-    }
-  }
-  if (observe_base && output_owner) {
+  if (output_owner) {
     ObserveOrdinaryPresentProducerLocked(output, list);
   }
-  if (!observe_base || !watched) return;
+  if (!watched) return;
   const auto recording = submission::RecordingIdentity(list);
   PresentStream* target = nullptr;
   for (auto& [_, stream] : present_streams) {

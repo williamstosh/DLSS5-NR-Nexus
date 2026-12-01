@@ -74,6 +74,7 @@ struct QueueOrderProof {
 // ever prove it, so its generation retains until teardown.
 struct GenerationSubmission {
   bool pending = true;
+  bool healthy_native_forward = false;
   FenceRef fence;
   uint64_t value = 0;
   uint64_t list_identity = 0;
@@ -126,6 +127,7 @@ struct RecordingStatus {
   // objects whose last recording is no longer in live_uses.
   bool completed_healthy = false;
   size_t completed_submission_count = 0;
+  bool completed_native_forward = false;
   std::vector<const void*> completed_uses;
 };
 
@@ -499,7 +501,8 @@ inline void CompleteSubmission(
     const std::vector<PendingSubmission>& pending,
     ID3D12Fence* fence,
     uint64_t value,
-    QueueOrderProof queue_order = {}) {
+    QueueOrderProof queue_order = {},
+    bool healthy_native_forward = false) {
   if (pending.empty()) return;
   std::lock_guard<std::mutex> lock(tracker_mutex);
   for (const PendingSubmission& reservation : pending) {
@@ -512,6 +515,7 @@ inline void CompleteSubmission(
     auto& submission = submissions[reservation.submission_index];
     if (!submission.pending) continue;
     submission.pending = false;
+    submission.healthy_native_forward = healthy_native_forward;
     submission.fence = FenceRef(fence);
     submission.value = value;
     submission.queue_order = queue_order;
@@ -571,6 +575,8 @@ inline size_t PruneCompletedGenerations(
         if (healthy) {
           generation.status->completed_healthy = true;
           generation.status->completed_submission_count = generation.submissions.size();
+          generation.status->completed_native_forward = std::ranges::all_of(
+              generation.submissions, &GenerationSubmission::healthy_native_forward);
         }
       }
       for (const void* use : generation.uses) {
@@ -976,11 +982,12 @@ inline bool OutputWriteOrdered(const OutputUse& output,
 enum class UseSubmission : uint8_t { kComplete, kTokens, kUnsubmitted, kRetiredOnce };
 inline UseSubmission UseSubmissionTokens(
     const void* use, std::vector<std::pair<FenceRef, uint64_t>>* tokens,
-    const RecordingStatus* recording = nullptr) {
+    const RecordingStatus* recording = nullptr, bool require_native_forward = false) {
   tokens->clear();
   std::lock_guard<std::mutex> lock(tracker_mutex);
-  const auto no_live_use = [recording, use] {
+  const auto no_live_use = [recording, use, require_native_forward] {
     if (recording != nullptr && recording->completed_healthy && recording->completed_submission_count == 1
+        && (!require_native_forward || recording->completed_native_forward)
         && std::ranges::find(recording->completed_uses, use) != recording->completed_uses.end()) {
       return UseSubmission::kRetiredOnce;
     }
@@ -992,10 +999,13 @@ inline UseSubmission UseSubmissionTokens(
       bool carries = false;
       for (const void* tracked : generation.uses) carries |= tracked == use;
       if (!carries) continue;
+      if (require_native_forward && (recording == nullptr || key != recording->list || id != recording->generation)) {
+        return UseSubmission::kUnsubmitted;
+      }
       if (generation.unreserved_submissions != 0) return UseSubmission::kUnsubmitted;
       if (generation.submissions.empty()) return UseSubmission::kUnsubmitted;
       for (const GenerationSubmission& submission : generation.submissions) {
-        if (submission.pending || submission.fence.empty()) {
+        if (submission.pending || submission.fence.empty() || (require_native_forward && !submission.healthy_native_forward)) {
           return UseSubmission::kUnsubmitted;
         }
         tokens->emplace_back(submission.fence, submission.value);
