@@ -13,6 +13,8 @@ import subprocess
 import sys
 import uuid
 
+from guard import _plain_path
+
 ROOT = Path(__file__).resolve().parents[2]
 JOBS = ROOT / 'tmp' / 'normal-process'
 MARKER = 'NR_NEXUS_NORMAL_USER_CONTEXT'
@@ -68,55 +70,111 @@ if os.name == 'nt':
     kernel.GetExitCodeProcess.restype = wintypes.BOOL
     kernel.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
     kernel.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                   wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.GetCurrentPackageFullName.argtypes = [ctypes.POINTER(wintypes.UINT), wintypes.LPWSTR]
+    kernel.GetCurrentPackageFullName.restype = wintypes.LONG
+
+
+def _final_path(handle):
+    size = kernel.GetFinalPathNameByHandleW(handle, None, 0, 0)
+    if not size:
+        raise ctypes.WinError(ctypes.get_last_error())
+    buffer = ctypes.create_unicode_buffer(size + 1)
+    length = kernel.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
+    if not length or length >= len(buffer):
+        raise OSError('Cannot obtain the final path from the file handle.')
+    actual = buffer.value
+    if actual.startswith('\\\\?\\UNC\\'):
+        return '\\\\' + actual[8:]
+    return actual[4:] if actual.startswith('\\\\?\\') else actual
+
+
+def _same_path(actual, expected):
+    return os.path.normcase(os.path.normpath(actual)) == os.path.normcase(os.path.normpath(expected))
+
+
+def _directory_path(path, *, missing_ok=False):
+    # FILE_READ_ATTRIBUTES, shared read/write/delete, OPEN_EXISTING, BACKUP_SEMANTICS.
+    handle = kernel.CreateFileW(str(path), 0x80, 7, None, 3, 0x02000000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        error = ctypes.get_last_error()
+        if missing_ok and error in (2, 3):
+            return None
+        raise ctypes.WinError(error)
+    try:
+        if not path.is_dir():
+            raise NotADirectoryError(path)
+        return _final_path(handle)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _has_package_identity():
+    length = wintypes.UINT(0)
+    result = kernel.GetCurrentPackageFullName(ctypes.byref(length), None)
+    if result == 15700:  # APPMODEL_ERROR_NO_PACKAGE
+        return False
+    if result == 122:  # ERROR_INSUFFICIENT_BUFFER with a package name to return.
+        return True
+    raise ctypes.WinError(result)
+
+
+def _job_directory():
+    if JOBS != ROOT / 'tmp' / 'normal-process' or not _same_path(_directory_path(ROOT), ROOT):
+        raise ValueError('Normal-process output must stay in the verified project workspace.')
+    # Verify each parent before creating anything below it. A junction can
+    # point to another volume even when its spelling is inside the workspace.
+    for directory in (JOBS.parent, JOBS):
+        _plain_path(directory)
+        directory.mkdir(exist_ok=True)
+        if not _same_path(_directory_path(directory), directory):
+            raise ValueError(f'Normal-process output path was redirected: {directory}')
+    return JOBS
 
 
 def probe():
-    """Test an actual unique file; package identity is not a filesystem oracle."""
+    """Check the user directory read-only and test writes in project scratch."""
     if os.name != 'nt':
         raise OSError('Normal-context launching requires Windows.')
     import msvcrt
-    directory = Path(os.environ['LOCALAPPDATA']) / 'NR Nexus'
-    created_directory = False
-    try:
-        directory.mkdir()
-        created_directory = True
-    except FileExistsError:
-        pass
+    local = Path(os.environ['LOCALAPPDATA'])
+    if not local.is_absolute():
+        raise ValueError('LOCALAPPDATA must be an absolute path.')
+    nexus = local / 'NR Nexus'
+    local_actual = _directory_path(local)
+    nexus_actual = _directory_path(nexus, missing_ok=True)
+    packaged = _has_package_identity()
+
+    directory = _job_directory()
     path = directory / ('.normal-context-' + uuid.uuid4().hex + '.tmp')
     created_file = False
     try:
         with path.open('xb') as stream:
             created_file = True
+            actual = _final_path(msvcrt.get_osfhandle(stream.fileno()))
+            if not _same_path(actual, path):
+                raise RuntimeError(f'Workspace write probe was redirected: {actual}')
             stream.write(b'NR Nexus synthetic filesystem context probe\n')
             stream.flush()
-            handle = msvcrt.get_osfhandle(stream.fileno())
-            size = kernel.GetFinalPathNameByHandleW(handle, None, 0, 0)
-            if not size:
-                raise ctypes.WinError(ctypes.get_last_error())
-            buffer = ctypes.create_unicode_buffer(size + 1)
-            length = kernel.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
-            if not length or length >= len(buffer):
-                raise OSError('Cannot obtain the probe file final path.')
-            actual = buffer.value
-        if actual.startswith('\\\\?\\UNC\\'):
-            actual = '\\\\' + actual[8:]
-        elif actual.startswith('\\\\?\\'):
-            actual = actual[4:]
-        expected = os.path.abspath(path)
-        return dict(pid=os.getpid(), expected=expected, actual=actual,
-                    redirected=os.path.normcase(os.path.normpath(actual)) != os.path.normcase(os.path.normpath(expected)))
     finally:
         if created_file:
             path.unlink()
-        if created_directory:
-            directory.rmdir()
+
+    # MSIX can redirect new AppData files even when existing AppData is read
+    # at the ordinary path. A successful workspace write says nothing about it.
+    redirected = packaged or not _same_path(local_actual, local) or (
+        nexus_actual is not None and not _same_path(nexus_actual, nexus))
+    return dict(pid=os.getpid(), expected=str(path), actual=actual, redirected=redirected,
+                packaged=packaged, local_appdata=dict(expected=str(local), actual=local_actual),
+                nexus_appdata=dict(expected=str(nexus), actual=nexus_actual))
 
 
 def require_normal_context():
     result = probe()
     if result['redirected']:
-        raise RuntimeError('Filesystem redirection detected; use the normal-context protected entry point. '
-                           f"Expected {result['expected']}; actual {result['actual']}")
+        raise RuntimeError('AppData context is redirected or packaged; use the normal-context protected entry point.')
     return result
 
 
@@ -191,8 +249,8 @@ def worker(job_path):
 def run(argv=None, *, entry=None, parameters=None):
     """Run one complete entry, streaming logs while its protected lifetime lasts."""
     cwd = str(Path.cwd())
-    directory = JOBS / uuid.uuid4().hex
-    directory.mkdir(parents=True)
+    directory = _job_directory() / uuid.uuid4().hex
+    directory.mkdir()
     if entry is not None:
         entry = Path(entry)
         parameters = Path(parameters)

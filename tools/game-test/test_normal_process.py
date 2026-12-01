@@ -28,14 +28,46 @@ class NormalProcessTests(unittest.TestCase):
                               capture_output=True, encoding='utf-8', timeout=30)
 
     def test_probe_uses_real_unique_file_and_cleans_it(self):
-        result = normal.probe()
+        with mock.patch.object(Path, 'open', autospec=True, side_effect=Path.open) as file_open, \
+                mock.patch.object(Path, 'mkdir', autospec=True, side_effect=Path.mkdir) as mkdir, \
+                mock.patch.object(normal.kernel, 'CreateFileW', wraps=normal.kernel.CreateFileW) as native_open:
+            result = normal.probe()
+        probe_path = Path(result['expected'])
+        self.assertEqual(probe_path.parent, normal.JOBS)
+        self.assertTrue(normal._same_path(result['actual'], probe_path))
+        self.assertEqual([call.args for call in file_open.call_args_list], [(probe_path, 'xb')])
+        self.assertEqual([call.args[0] for call in mkdir.call_args_list], [normal.JOBS.parent, normal.JOBS])
+        user_paths = (result['local_appdata']['expected'], result['nexus_appdata']['expected'])
+        user_opens = [call.args for call in native_open.call_args_list if call.args[0] in user_paths]
+        self.assertEqual([args[0] for args in user_opens], list(user_paths))
+        self.assertTrue(all(args[1] == 0x80 and args[4] == 3 for args in user_opens))
         self.assertIn('redirected', result)
-        self.assertFalse(Path(result['expected']).exists())
-        self.assertEqual(result['redirected'], os.path.normcase(result['actual']) != os.path.normcase(result['expected']))
+        self.assertFalse(probe_path.exists())
         cli = self.invoke('--probe')
         receipt = json.loads(cli.stdout)
         self.assertEqual(cli.returncode, 2 if receipt['redirected'] else 0)
+        self.assertEqual(Path(receipt['expected']).parent, normal.JOBS)
         self.assertFalse(Path(receipt['expected']).exists())
+
+    def test_missing_profile_stays_absent_and_packaged_context_requires_relay(self):
+        local = self.scratch / 'synthetic-local-appdata'
+        local.mkdir()
+        with mock.patch.dict(os.environ, {'LOCALAPPDATA': str(local)}), \
+                mock.patch.object(normal.kernel, 'GetCurrentPackageFullName', return_value=122):
+            result = normal.probe()
+            self.assertTrue(result['packaged'])
+            self.assertTrue(result['redirected'])
+            self.assertIsNone(result['nexus_appdata']['actual'])
+            self.assertFalse((local / 'NR Nexus').exists())
+            with self.assertRaisesRegex(RuntimeError, 'normal-context protected entry point'):
+                normal.require_normal_context()
+
+    def test_probe_refuses_output_outside_designated_project_directory(self):
+        outside = self.scratch / 'other-directory'
+        with mock.patch.object(normal, 'JOBS', outside):
+            with self.assertRaisesRegex(ValueError, 'verified project workspace'):
+                normal.probe()
+        self.assertFalse(outside.exists())
 
     def test_redirected_parent_to_normal_shell_worker_and_descendant(self):
         parent = normal.probe()
