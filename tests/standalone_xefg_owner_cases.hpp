@@ -54,6 +54,7 @@ struct Mock {
   std::vector<uint32_t> tagged_resets;
   float tagged_frame_time_ms = -1.f;
   std::optional<std::array<float, 2>> camera_jitter_pixels;
+  uint64_t estimate_reference_sequence = 0;
   std::array<float, 2> tagged_jitter_pixels{};
   std::vector<xefg_swapchain_resource_type_t> tags;
   xefg_swapchain_d3d12_init_params_t initialization{};
@@ -321,6 +322,7 @@ struct Mock {
     out->camera.jitter_pixels = mock->camera_jitter_pixels;
     out->guides_fence = mock->guide_fence.As<ID3D12Fence>();
     out->guides_value = 7;
+    out->estimate_reference_sequence = mock->estimate_reference_sequence;
   }
 };
 
@@ -460,6 +462,16 @@ void Run(Check check) {
   frame = mock.Frame(14);
   check(prepare() == backend::WindowResult::READY && present() == S_OK && receipt.generation_scheduled,
         "the following eligible pair can generate");
+  frame = mock.Frame(15);
+  mock.estimate_reference_sequence = 13;
+  check(prepare() == backend::WindowResult::READY && present() == S_OK && receipt.reset_to_scratch
+            && !receipt.generation_scheduled,
+        "an estimated reference behind the last accepted base cannot authorize interpolation");
+  frame = mock.Frame(16);
+  mock.estimate_reference_sequence = 15;
+  check(prepare() == backend::WindowResult::READY && present() == S_OK && !receipt.reset_to_scratch
+            && receipt.generation_scheduled,
+        "a matching estimate can follow the newly accepted base");
   check(adapter::BeginResizeChecked(context) == S_OK, "the next resize can retire the recovered generation");
   mock.color_space = DXGI_ERROR_INVALID_CALL;
   check(adapter::EndResize(context, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) == backend::WindowResult::FAILED,

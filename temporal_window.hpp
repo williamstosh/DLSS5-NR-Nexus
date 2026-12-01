@@ -1805,8 +1805,8 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       }
       std::ranges::fill(inputs->camera.view, 0.f);
       std::ranges::copy(projection, inputs->camera.projection);
-      // This value describes the estimator's raster. The game's underlying
-      // sampling phase is independent and must be qualified on the source.
+      // Use zero SDK offsets for estimates on the presented scene raster.
+      // Native motion keeps its own phase contract.
       inputs->camera.jitter_pixels = std::array{0.f, 0.f};
       inputs->camera.available = true;
       inputs->camera_read.stage = CameraReadStageDx12::READY;
