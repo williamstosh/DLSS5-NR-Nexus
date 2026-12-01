@@ -98,10 +98,11 @@ inline std::pair<FenceRef, uint64_t> StandaloneDx12GuideSubmission(const Present
 }
 
 inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const PresentStream& stream,
-                                           IUnknown* queue, uintptr_t application_buffer) {
+                                           IUnknown* queue, IUnknown* application_color) {
   const auto& read = capture.dx12_guide_read;
   const auto& source = stream.standalone_source;
-  return read != nullptr && read->returned.load(std::memory_order_acquire)
+  const auto application_buffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(application_color));
+  const bool reader_matches = read != nullptr && read->returned.load(std::memory_order_acquire)
       && read->commands.executed && SUCCEEDED(read->commands.signal)
       && read->fence->GetCompletedValue() != UINT64_MAX
       && read->capture_serial == capture.serial && capture.output == stream.application_output
@@ -110,6 +111,17 @@ inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const
       && read->application_buffer == application_buffer && read->application_buffer == source.application_color
       && read->buffer_generation == source.buffer_generation && read->queue == stream.standalone_dx12_queue
       && renodx::utils::directx::SameNativeObject(read->queue.Get(), queue);
+  if (!reader_matches) return false;
+  const auto& tail = capture.native_copy_tail;
+  if (!tail.sealed) return true;
+  Microsoft::WRL::ComPtr<ID3D12Resource> color;
+  uint64_t generation = 0;
+  UINT bytes = sizeof(generation);
+  return tail.destination == application_buffer && tail.buffer_generation == source.buffer_generation
+      && output_framerate::MatchPresentColorOwner(capture.output, application_buffer) == tail.owner
+      && SUCCEEDED(application_color->QueryInterface(IID_PPV_ARGS(&color)))
+      && SUCCEEDED(color->GetPrivateData(kAdaptiveOutputIdentityGuid, &bytes, &generation))
+      && bytes == sizeof(generation) && generation == tail.destination_generation;
 }
 
 inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream, IUnknown* color,
@@ -118,8 +130,10 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
   const auto resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color));
   PresentGuideSet* selected = nullptr;
   for (auto& candidate : present_guide_sets) {
+    const auto copied_scene = (!d3d11 && candidate.native_copy_tail.sealed
+        ? candidate.native_copy_tail.destination : 0);
     if (candidate.serial == 0 || candidate.d3d11 != d3d11
-        || candidate.output != stream.application_output || candidate.sr_source.resource != resource
+        || candidate.output != stream.application_output || (candidate.sr_source.resource != resource && copied_scene != resource)
         || candidate.sr_configuration != configuration_generation.load(std::memory_order_relaxed)
         || candidate.captured_ns <= stream.standalone_source_begin_ns || candidate.captured_ns > stream.application_time_ns
         || candidate.sr_sequence == 0) continue;
@@ -129,7 +143,7 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
     if (d3d11) {
       if (candidate.sr_context != queue) continue;
     } else {
-      if (candidate.dx12_guide_read_required && !MatchesStandaloneDx12GuideRead(candidate, stream, queue, resource)) continue;
+      if (candidate.dx12_guide_read_required && !MatchesStandaloneDx12GuideRead(candidate, stream, queue, color)) continue;
       const auto [fence, value] = StandaloneDx12GuideSubmission(candidate);
       if (value == 0) continue;
       std::shared_lock completions(queue_completion_mutex);
@@ -1361,7 +1375,7 @@ inline bool PrepareIndependentWindow(
       if (capture == std::end(present_guide_sets) || capture->dx12_guide_read != private_guides.read
           || source_frame->producer_fence == nullptr || source_frame->producer_value == 0
           || source_frame->producer_fence->GetCompletedValue() == UINT64_MAX
-          || !MatchesStandaloneDx12GuideRead(*capture, stream, private_guides.read->queue.Get(), stream.standalone_source.application_color)
+          || !MatchesStandaloneDx12GuideRead(*capture, stream, private_guides.read->queue.Get(), source_frame->application_color)
           || StandaloneDx12GuideSubmission(*capture).second == 0) return false;
     }
     const auto& camera = stream.standalone_explicit_camera;

@@ -4217,6 +4217,8 @@ inline void CaptureAdaptivePresentSource(ID3D12GraphicsCommandList* list,
 // whose command traffic is hidden from the regular observation hooks.
 inline void ObservePresentSourceWork(ID3D12GraphicsCommandList* list, bool unknown_layout);
 inline void ObservePresentSourceNativeReset(ID3D12GraphicsCommandList* list);
+// The native Close hook publishes the copy proof from the Present implementation below.
+inline void SealStandaloneCopyGuideRead(ID3D12GraphicsCommandList* list);
 inline void CapturePresentGuides(
     ID3D12GraphicsCommandList* command_list,
     const NVSDK_NGX_Handle* handle,
@@ -22230,6 +22232,7 @@ inline HRESULT STDMETHODCALLTYPE HookedNativeCmdClose(ID3D12GraphicsCommandList*
   const auto result = reinterpret_cast<HRESULT (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*)>(
       real_native_cmd_close)(list);
   if (SUCCEEDED(result)) {
+    GuardHook([&] { SealStandaloneCopyGuideRead(list); });
     GuardHook([&] { submission::ObserveCommandListClose(list); });
   }
   return result;
