@@ -102,6 +102,8 @@ constexpr std::uint32_t kDeviceSlotCreateCommandSignature = 41;
 // to be right; a slot number that is only as good as its luck belongs here,
 // where the compiler checks it.
 constexpr std::uint32_t kQueueSlotExecuteCommandLists = 10;
+constexpr std::uint32_t kQueueSlotSignal = 14;
+constexpr std::uint32_t kQueueSlotWait = 15;
 
 // Every slot the shadow detours.  Install/validate/unhook iterate THIS list,
 // never a slot-index-sized array (sparse by construction).  kCmdSlotRelease

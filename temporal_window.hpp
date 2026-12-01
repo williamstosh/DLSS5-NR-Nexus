@@ -97,6 +97,21 @@ inline std::pair<FenceRef, uint64_t> StandaloneDx12GuideSubmission(const Present
   return std::move(receipts.front());
 }
 
+inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const PresentStream& stream,
+                                           IUnknown* queue, uintptr_t application_buffer) {
+  const auto& read = capture.dx12_guide_read;
+  const auto& source = stream.standalone_source;
+  return read != nullptr && read->returned.load(std::memory_order_acquire)
+      && read->commands.executed && SUCCEEDED(read->commands.signal)
+      && read->fence->GetCompletedValue() != UINT64_MAX
+      && read->capture_serial == capture.serial && capture.output == stream.application_output
+      && read->configuration == configuration_generation.load(std::memory_order_relaxed)
+      && read->frontend == stream.temporal_frontend && read->frontend == source.frontend
+      && read->application_buffer == application_buffer && read->application_buffer == source.application_color
+      && read->buffer_generation == source.buffer_generation && read->queue == stream.standalone_dx12_queue
+      && renodx::utils::directx::SameNativeObject(read->queue.Get(), queue);
+}
+
 inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream, IUnknown* color,
                                                    IUnknown* queue, bool d3d11) {
   if (!stream.temporal_fg_owner || !stream.standalone_source.complete_scene || color == nullptr || queue == nullptr) return nullptr;
@@ -114,10 +129,13 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
     if (d3d11) {
       if (candidate.sr_context != queue) continue;
     } else {
+      if (candidate.dx12_guide_read_required && !MatchesStandaloneDx12GuideRead(candidate, stream, queue, resource)) continue;
       const auto [fence, value] = StandaloneDx12GuideSubmission(candidate);
       if (value == 0) continue;
       std::shared_lock completions(queue_completion_mutex);
-      const auto producer = queue_completions.find(static_cast<ID3D12CommandQueue*>(queue));
+      auto* native_queue = (candidate.dx12_guide_read != nullptr ? candidate.dx12_guide_read->queue.Get()
+                                                               : static_cast<ID3D12CommandQueue*>(queue));
+      const auto producer = queue_completions.find(native_queue);
       if (producer == queue_completions.end() || fence.fence != producer->second.fence) continue;
     }
     if (selected != nullptr) return nullptr;
@@ -345,10 +363,14 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
   }
   bool capture_pre_effects = false;
   bool camera_hooks_ready = api != reshade::api::device_api::d3d12;
+  Microsoft::WRL::ComPtr<ID3D12CommandQueue> dx12_guide_queue;
   if (api == reshade::api::device_api::d3d12 && own_window && requested && installed_engine == 1) {
     auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
     renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
     camera_hooks_ready = InstallQueueCompletionHooks(native_queue);
+    if (camera_hooks_ready && application_identity.buffer_generation != 0 && RegisterD12OffscreenReadQueue(native_queue)) {
+      dx12_guide_queue = native_queue;
+    }
   }
   PreEffectsXeFGDx11Attempt early_xefg;
   {
@@ -435,6 +457,12 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.temporal_fg_owner = requested && own_window && !foreign;
     stream.temporal_provider_consumer = provider_consumer;
     stream.temporal_frontend = (stream.temporal_fg_owner ? reinterpret_cast<uintptr_t>(frontend) : 0);
+    stream.standalone_dx12_queue.Reset();
+    stream.standalone_dx12_buffer_generation = 0;
+    if (stream.temporal_fg_owner && dx12_guide_queue != nullptr) {
+      stream.standalone_dx12_queue = std::move(dx12_guide_queue);
+      stream.standalone_dx12_buffer_generation = application_identity.buffer_generation;
+    }
     if (!stream.temporal_fg_owner && stream.standalone_camera_token != 0) {
       ForgetStandaloneCameraSource(stream.standalone_camera_source);
       stream.standalone_camera_source = {};
@@ -939,15 +967,18 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       .visible_width = pair.current.region.width, .visible_height = pair.current.region.height};
   auto* native_guides = (!bridged ? SelectStandaloneNativeGuides(stream, color, native_queue, false) : nullptr);
   const auto explicit_camera = StandaloneStreamlineCamera(stream, native_guides, color);
+  const auto* private_guides = (native_guides != nullptr ? native_guides->dx12_guide_read.get() : nullptr);
   if (native_guides != nullptr) {
     const auto& contract = native_guides->contract;
-    if (native_guides->motion != nullptr) {
-      const auto size = native_guides->motion->GetDesc();
+    auto* native_motion = (private_guides != nullptr ? private_guides->motion.Get() : native_guides->motion);
+    auto* native_depth = (private_guides != nullptr ? private_guides->depth.Get() : native_guides->depth);
+    if (native_motion != nullptr) {
+      const auto size = native_motion->GetDesc();
       const auto color_size = color->GetDesc();
       const bool low_resolution = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
       const float width = static_cast<float>(low_resolution ? contract.input_width : color_size.Width);
       const float height = static_cast<float>(low_resolution ? contract.input_height : color_size.Height);
-      frame.native_motion = native_guides->motion;
+      frame.native_motion = native_motion;
       frame.motion_view_scale_x = width / static_cast<float>(size.Width);
       frame.motion_view_scale_y = height / size.Height;
       frame.motion_view_offset_x = static_cast<float>(contract.motion_x) / static_cast<float>(size.Width);
@@ -956,9 +987,9 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       frame.motion_to_uv_y = contract.motion_scale_y / height;
       frame.motion_includes_jitter = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
     }
-    if (native_guides->depth != nullptr) {
-      const auto size = native_guides->depth->GetDesc();
-      frame.native_depth = native_guides->depth;
+    if (native_depth != nullptr) {
+      const auto size = native_depth->GetDesc();
+      frame.native_depth = native_depth;
       frame.native_depth_inverted = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
       frame.depth_view_scale_x = static_cast<float>(contract.input_width) / static_cast<float>(size.Width);
       frame.depth_view_scale_y = static_cast<float>(contract.input_height) / size.Height;
@@ -1141,11 +1172,14 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
              standalone_xefg_frontend.load(std::memory_order_acquire)
          && !stream.temporal_media_source.associated ? &kStandaloneCameraShader : nullptr),
         (before_nr ? &edit : nullptr), RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, &read_point);
-    if (native_guides != nullptr && read_point) {
+    if (native_guides != nullptr && private_guides == nullptr && read_point) {
       native_guides->standalone_readers.emplace_back(std::move(read_point.fence), read_point.value);
     }
     if (submitted && native_guides != nullptr) {
       stream.standalone_guides.native_depth_source = native_guides->native_depth_source;
+      if (private_guides != nullptr) {
+        stream.standalone_dx12_guides = {.frame = {stream.temporal_epoch, sequence}, .read = native_guides->dx12_guide_read};
+      }
       if (explicit_camera) {
         const auto& delivery = stream.standalone_guides;
         stream.standalone_explicit_camera = {.camera = explicit_camera, .frame = {stream.temporal_epoch, sequence},
@@ -1320,6 +1354,16 @@ inline bool PrepareIndependentWindow(
           source->buffer_generation, source->application_attempt, stream.temporal_epoch, sequence);
     };
     if (bridge_frame != nullptr ? !matches(bridge_frame) : !matches(source_frame)) return false;
+    const auto& private_guides = stream.standalone_dx12_guides;
+    if (source_frame != nullptr && private_guides.read != nullptr
+        && private_guides.frame == temporal_backend::standalone_xefg_camera::FrameId{stream.temporal_epoch, sequence}) {
+      const auto capture = std::ranges::find(present_guide_sets, private_guides.read->capture_serial, &PresentGuideSet::serial);
+      if (capture == std::end(present_guide_sets) || capture->dx12_guide_read != private_guides.read
+          || source_frame->producer_fence == nullptr || source_frame->producer_value == 0
+          || source_frame->producer_fence->GetCompletedValue() == UINT64_MAX
+          || !MatchesStandaloneDx12GuideRead(*capture, stream, private_guides.read->queue.Get(), stream.standalone_source.application_color)
+          || StandaloneDx12GuideSubmission(*capture).second == 0) return false;
+    }
     const auto& camera = stream.standalone_explicit_camera;
     if (source_frame != nullptr && camera.dx12_capture_serial != 0
         && camera.frame == temporal_backend::standalone_xefg_camera::FrameId{stream.temporal_epoch, sequence}) {
@@ -2027,6 +2071,15 @@ inline HRESULT CreateIndependentDxgi(
     const uint32_t installed_engine = (use_xefg ? 1u : 0u);
     (*output)->SetPrivateData(kIndependentFrontendEngine, sizeof(installed_engine), &installed_engine);
     if (use_xefg) {
+      if (queue != nullptr) {
+        auto* native = queue.Get();
+        renodx::utils::directx::NativeFromReShadeProxy(&native);
+        GuardHook([&] {
+          if (InstallQueueCompletionHooks(native)) {
+            RegisterD12OffscreenReadQueue(native);
+          }
+        });
+      }
       standalone_xefg_frontend.store(reinterpret_cast<uintptr_t>(*output), std::memory_order_release);
       report(queue != nullptr ? "attached_dx12" : "attached_dx11");
     }

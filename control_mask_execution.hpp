@@ -23,6 +23,8 @@ namespace renodx::addons::dlss5::control_mask_execution {
 using Microsoft::WRL::ComPtr;
 using Forward = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 
+enum class ForwardKind { kOrdinaryBatch, kControlMaskBatch };
+
 enum class BeginResult {
   READY,
   SAME_RECORDING,
@@ -182,11 +184,12 @@ inline StreamStatus GetStatus(const std::shared_ptr<Stream>& stream) {
 
 // The global narrow lock makes read-tail/Wait/real Execute/Signal/publish atomic
 // across queues. It never waits on the CPU or invents a future submission value.
-inline ExecutionResult ExecuteOrdered(ID3D12CommandQueue* queue, UINT count,
-                                      ID3D12CommandList* const* lists, Forward forward) {
+template <typename ForwardBatch>
+inline ExecutionResult ExecuteOrderedWithKind(ID3D12CommandQueue* queue, UINT count,
+                                              ID3D12CommandList* const* lists, ForwardBatch forward) {
   ExecutionResult result;
   if (count == 0 || lists == nullptr || internal::active_recordings.load(std::memory_order_acquire) == 0) {
-    forward(queue, count, lists);
+    forward(queue, count, lists, ForwardKind::kOrdinaryBatch);
     result.forward_calls = 1;
     result.forwarded_lists = count;
     return result;
@@ -211,7 +214,7 @@ inline ExecutionResult ExecuteOrdered(ID3D12CommandQueue* queue, UINT count,
     }
   }
   if (!protected_batch) {
-    forward(queue, count, lists);
+    forward(queue, count, lists, ForwardKind::kOrdinaryBatch);
     result.forward_calls = 1;
     result.forwarded_lists = count;
     return result;
@@ -222,7 +225,7 @@ inline ExecutionResult ExecuteOrdered(ID3D12CommandQueue* queue, UINT count,
   for (UINT index = 0; index < count; ++index) {
     auto* recording = lookup(lists[index]);
     if (recording == nullptr) {
-      forward(queue, 1, lists + index);
+      forward(queue, 1, lists + index, ForwardKind::kControlMaskBatch);
       ++result.forward_calls;
       ++result.forwarded_lists;
       continue;
@@ -263,7 +266,7 @@ inline ExecutionResult ExecuteOrdered(ID3D12CommandQueue* queue, UINT count,
     }
     // Failure still forwards every external host list exactly once. Subsequent
     // execution is unsafe/unproven; no fallback can establish missing GPU order.
-    forward(queue, 1, lists + index);
+    forward(queue, 1, lists + index, ForwardKind::kControlMaskBatch);
     ++result.forward_calls;
     ++result.forwarded_lists;
     ++recording->executions;
@@ -312,4 +315,12 @@ inline bool ReleaseIfIdle() {
   std::shared_lock lock(internal::execution_mutex);
   return internal::recordings.empty();
 }
+inline ExecutionResult ExecuteOrdered(ID3D12CommandQueue* queue, UINT count,
+                                      ID3D12CommandList* const* lists, Forward forward) {
+  return ExecuteOrderedWithKind(queue, count, lists,
+      [forward](ID3D12CommandQueue* native, UINT batch_count, ID3D12CommandList* const* batch, ForwardKind) {
+        forward(native, batch_count, batch);
+      });
+}
+
 }  // namespace renodx::addons::dlss5::control_mask_execution

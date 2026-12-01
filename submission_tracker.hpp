@@ -51,6 +51,7 @@
 #include "../../utils/directx.hpp"
 #include "gpu_lease.hpp"
 #include "module_guid.hpp"
+#include "native_guide_read.hpp"
 
 namespace renodx::addons::dlss5::submission {
 
@@ -150,6 +151,8 @@ struct Generation {
   // Marked before any reservation allocation. If bookkeeping throws, the
   // real Execute still runs and Reset must not turn this into a discarded use.
   uint64_t unreserved_submissions = 0;
+  std::shared_ptr<native_guide_queue::GuideReadPacket> guide_read;
+  bool guide_read_conflict = false;
 };
 
 struct ListState {
@@ -431,6 +434,7 @@ struct PendingSubmission {
   uint64_t list = 0;
   uint64_t generation = 0;
   size_t submission_index = 0;
+  std::shared_ptr<native_guide_queue::GuideReadPacket> guide_read;
 };
 
 #ifdef NR_NEXUS_TEST_SUBMISSION_FAILURE
@@ -485,13 +489,54 @@ inline std::vector<PendingSubmission> BeginSubmission(
 #ifdef NR_NEXUS_TEST_SUBMISSION_FAILURE
     if (reservation_fault != nullptr) reservation_fault(1);
 #endif
-    pending.push_back({.list = key, .generation = state.current, .submission_index = submission_index});
+    pending.push_back({.list = key, .generation = state.current, .submission_index = submission_index,
+                       .guide_read = generation.guide_read});
     if (generation.first_execute == execute && generation.first_submission_index == SIZE_MAX) {
       generation.first_submission_index = submission_index;
     }
     --generation.unreserved_submissions;
   }
   return pending;
+}
+
+// The source owner calls this after recording its tracked clone writes. Two
+// capture owners on one recording make the one-reader seam ambiguous.
+inline bool RegisterGuideRead(const RecordingStatus& status, const std::shared_ptr<native_guide_queue::GuideReadPacket>& read) {
+  const std::lock_guard lock(tracker_mutex);
+  if (read == nullptr || read->recording != std::pair{status.list, status.generation}
+      || status.list == 0 || (status.list >> 63) != 0 || status.commands_closed.load()) return false;
+  const auto list = tracked_lists.find(status.list);
+  if (list == tracked_lists.end() || list->second.current != status.generation) return false;
+  const auto found = list->second.generations.find(status.generation);
+  if (found == list->second.generations.end() || found->second.status.get() != &status) return false;
+  auto& generation = found->second;
+  if (!generation.open || generation.owner != RecordingOwner::kBorrowedGame || generation.first_execute != 0
+      || generation.guide_read_conflict) return false;
+  if (generation.guide_read != nullptr) {
+    generation.guide_read.reset();
+    generation.guide_read_conflict = true;
+    return false;
+  }
+  generation.guide_read = read;
+  return true;
+}
+
+// Use only at the native ordinary-list forward. The gate must cover that
+// forward and the following reader and real Signal on the named queue.
+inline bool CanForwardGuideRead(const PendingSubmission& pending, ID3D12CommandQueue* queue, ID3D12CommandList* list,
+                                uintptr_t frontend, uint64_t configuration) {
+  const auto& read = pending.guide_read;
+  if (read == nullptr || read->queue.Get() != queue || read->commands.producer != list
+      || read->frontend != frontend || read->configuration != configuration) return false;
+  const std::lock_guard lock(tracker_mutex);
+  const auto tracked = tracked_lists.find(pending.list);
+  if (tracked == tracked_lists.end() || tracked->second.current != pending.generation) return false;
+  const auto found = tracked->second.generations.find(pending.generation);
+  if (found == tracked->second.generations.end()) return false;
+  const auto& generation = found->second;
+  return generation.open && generation.owner == RecordingOwner::kBorrowedGame && generation.guide_read == read
+      && generation.status != nullptr && generation.status->commands_closed.load() && generation.unreserved_submissions == 0
+      && pending.submission_index == 0 && generation.submissions.size() == 1 && generation.submissions.front().pending;
 }
 
 // Phase 2, called after the post-submit Signal: fill the reserved slots with

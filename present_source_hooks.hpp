@@ -16,6 +16,20 @@ struct Hook {
   void* target = nullptr;
 };
 
+inline const GUID kUnpredicated = ModuleScopedGuid(
+    {0x8bae006f, 0x319d, 0x4d7a, {0xa0, 0x51, 0xb2, 0xb8, 0x36, 0x3e, 0x45, 0x86}});
+inline std::atomic_uint64_t predicate_epoch{0};
+inline uint64_t next_predicate_epoch = 0;
+
+inline void ObservePredication(ID3D12GraphicsCommandList* list, ID3D12Resource* predicate) {
+  auto epoch = predicate_epoch.load(std::memory_order_acquire);
+  if (epoch == 0) return;
+  const auto disabled = (predicate == nullptr ? epoch : 0);
+  if (FAILED(list->SetPrivateData(kUnpredicated, sizeof(disabled), &disabled))) {
+    predicate_epoch.compare_exchange_strong(epoch, 0, std::memory_order_acq_rel);
+  }
+}
+
 template <typename List, size_t Slot, bool UnknownLayout, typename... Args>
 struct Command {
   inline static constexpr size_t slot = Slot;
@@ -24,6 +38,12 @@ struct Command {
     const CallbackScope callback;
     const PresentCommandScope scope;
     auto forward = reinterpret_cast<void(STDMETHODCALLTYPE*)(List*, Args...)>(original);
+    if constexpr (Slot == 55) {
+      forward(list, args...);
+      // NGX and addon-injected calls can also change inherited predication.
+      ObservePredication(list, std::get<0>(std::tie(args...)));
+      return;
+    }
     if constexpr (Slot == 19 || Slot == 49 || Slot == 50 || Slot == 51 || Slot == 64) {
       forward(list, args...);
       if (callback && scope.outermost) {
@@ -65,6 +85,7 @@ using ClearUInt = Command<ID3D12GraphicsCommandList, 49, false, D3D12_GPU_DESCRI
 using ClearFloat = Command<ID3D12GraphicsCommandList, 50, false, D3D12_GPU_DESCRIPTOR_HANDLE,
     D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource*, const FLOAT*, UINT, const D3D12_RECT*>;
 using Discard = Command<ID3D12GraphicsCommandList, 51, true, ID3D12Resource*, const D3D12_DISCARD_REGION*>;
+using Predication = Command<ID3D12GraphicsCommandList, 55, false, ID3D12Resource*, UINT64, D3D12_PREDICATION_OP>;
 using Indirect = Command<ID3D12GraphicsCommandList, 59, true, ID3D12CommandSignature*, UINT,
     ID3D12Resource*, UINT64, ID3D12Resource*, UINT64>;
 using ResolveRegion = Command<ID3D12GraphicsCommandList1, 64, false, ID3D12Resource*, UINT, UINT, UINT,
@@ -78,10 +99,23 @@ using Graph = Command<ID3D12GraphicsCommandList10, 85, true, const D3D12_DISPATC
 
 inline std::array hooks{&Draw::hook, &DrawIndexed::hook, &Dispatch::hook, &CopyTiles::hook, &Resolve::hook,
     &Barriers::hook, &Bundle::hook, &ClearUInt::hook, &ClearFloat::hook, &Discard::hook, &Indirect::hook,
-    &ResolveRegion::hook, &InitMeta::hook, &ExecuteMeta::hook, &Rays::hook, &Mesh::hook, &EnhancedBarriers::hook, &Graph::hook};
+    &Predication::hook, &ResolveRegion::hook, &InitMeta::hook, &ExecuteMeta::hook, &Rays::hook, &Mesh::hook, &EnhancedBarriers::hook, &Graph::hook};
 inline std::shared_mutex mutex;
 
 }  // namespace present_source_hooks
+
+inline void ObservePresentSourceNativeReset(ID3D12GraphicsCommandList* list) {
+  present_source_hooks::ObservePredication(list, nullptr);
+}
+
+inline bool PresentSourceUnpredicated(ID3D12GraphicsCommandList* list) {
+  const auto epoch = present_source_hooks::predicate_epoch.load(std::memory_order_acquire);
+  uint64_t disabled = 0;
+  UINT size = sizeof(disabled);
+  return epoch != 0 && SUCCEEDED(list->GetPrivateData(present_source_hooks::kUnpredicated, &size, &disabled))
+      && size == sizeof(disabled) && disabled == epoch
+      && present_source_hooks::predicate_epoch.load(std::memory_order_acquire) == epoch;
+}
 
 inline bool InstallPresentSourceHooks(ID3D12GraphicsCommandList* list) {
   using namespace present_source_hooks;
@@ -109,7 +143,7 @@ inline bool InstallPresentSourceHooks(ID3D12GraphicsCommandList* list) {
   const auto ray_tracing = (list4 != nullptr ? entries(list4.Get()) : nullptr);
   const std::array targets{base[Draw::slot], base[DrawIndexed::slot], base[Dispatch::slot], base[CopyTiles::slot], base[Resolve::slot],
       base[Barriers::slot], base[Bundle::slot], base[ClearUInt::slot], base[ClearFloat::slot], base[Discard::slot],
-      base[Indirect::slot], (list1 != nullptr ? entries(list1.Get())[ResolveRegion::slot] : nullptr),
+      base[Indirect::slot], base[Predication::slot], (list1 != nullptr ? entries(list1.Get())[ResolveRegion::slot] : nullptr),
       (ray_tracing != nullptr ? ray_tracing[InitMeta::slot] : nullptr),
       (ray_tracing != nullptr ? ray_tracing[ExecuteMeta::slot] : nullptr), (ray_tracing != nullptr ? ray_tracing[Rays::slot] : nullptr),
       (list6 != nullptr ? entries(list6.Get())[Mesh::slot] : nullptr),
@@ -122,7 +156,7 @@ inline bool InstallPresentSourceHooks(ID3D12GraphicsCommandList* list) {
     }
     return true;
   }
-  if (!fg::PinRuntimeCallback()) return false;
+  if (base[Predication::slot] == nullptr || !fg::PinRuntimeCallback()) return false;
   std::lock_guard transaction(renodx::utils::vtable::TransactionMutex());
   if (!renodx::utils::vtable::BeginTransaction()) return false;
   DetourUpdateThread(GetCurrentThread());
@@ -139,6 +173,7 @@ inline bool InstallPresentSourceHooks(ID3D12GraphicsCommandList* list) {
   for (size_t i = 0; i < hooks.size(); ++i) {
     hooks[i]->target = targets[i];
   }
+  predicate_epoch.store(++next_predicate_epoch, std::memory_order_release);
   return true;
 }
 
@@ -156,6 +191,7 @@ inline void UnhookPresentSourceHooks() {
     }
   }
   if (DetourTransactionCommit() == NO_ERROR) {
+    predicate_epoch.store(0, std::memory_order_release);
     for (auto* hook : hooks) {
       hook->target = nullptr;
     }

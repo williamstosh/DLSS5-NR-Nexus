@@ -150,6 +150,7 @@
 #include "nr_fg_output_probe.hpp"
 #endif
 #include "control_mask_execution.hpp"
+#include "native_guide_queue_gate.hpp"
 #include "fg_xefg.hpp"
 #include "fg_native_options.hpp"
 #include "native_fg_ui_alpha_observation.hpp"
@@ -4216,6 +4217,7 @@ inline void CaptureAdaptivePresentSource(ID3D12GraphicsCommandList* list,
 // The wrapper must invalidate a still-writable source before calling NGX,
 // whose command traffic is hidden from the regular observation hooks.
 inline void ObservePresentSourceWork(ID3D12GraphicsCommandList* list, bool unknown_layout);
+inline void ObservePresentSourceNativeReset(ID3D12GraphicsCommandList* list);
 inline void CapturePresentGuides(
     ID3D12GraphicsCommandList* command_list,
     const NVSDK_NGX_Handle* handle,
@@ -22279,9 +22281,12 @@ inline HRESULT STDMETHODCALLTYPE HookedNativeCmdReset(ID3D12GraphicsCommandList*
   GuardHook([&] {
     if (SUCCEEDED(result)) {
       temporal_media::native_color_writes.Forget(command_list);
+      ObservePresentSourceNativeReset(command_list);
     }
     if (updates_shadow) {
       ObserveCmdResetState(command_list, initial_state, result);
+    } else if (SUCCEEDED(result)) {
+      submission::OnCommandListReset(command_list);
     }
   });
   return result;
@@ -23489,6 +23494,43 @@ static_assert(std::is_same_v<decltype(&ID3D12CommandQueue::ExecuteCommandLists),
               "(count, command_lists)");
 
 inline void* real_queue_execute_command_lists = nullptr;
+
+struct D12GuideReadQueue {
+  ID3D12CommandQueue* const queue;  // The frontend and any claimed reader own the queue.
+  IUnknown* const identity;
+  native_guide_queue::Gate gate;
+
+  explicit D12GuideReadQueue(ID3D12CommandQueue* native)
+      : queue(native), identity(renodx::utils::directx::NativeIdentity(native)) {}
+
+  bool Matches(ID3D12CommandQueue* native) const noexcept {
+    return native == queue || (native != nullptr && identity != nullptr
+        && renodx::utils::directx::NativeIdentity(native) == identity);
+  }
+};
+
+inline std::atomic<std::shared_ptr<D12GuideReadQueue>> d12_guide_read_queue;
+inline void* real_guide_queue_signal = nullptr;
+inline void* real_guide_queue_wait = nullptr;
+// Targets are inspected only while queue_hook_mutex is held.
+inline void* native_queue_execute_target = nullptr;
+inline void* guide_queue_signal_target = nullptr;
+inline void* guide_queue_wait_target = nullptr;
+
+inline HRESULT STDMETHODCALLTYPE HookedD12GuideQueueSignal(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) {
+  const auto signal = reinterpret_cast<native_guide_queue::QueueFenceCall>(real_guide_queue_signal);
+  const auto scope = d12_guide_read_queue.load(std::memory_order_acquire);
+  return scope != nullptr && scope->Matches(queue) ? scope->gate.FenceCall(queue, fence, value, signal)
+                                                   : signal(queue, fence, value);
+}
+
+inline HRESULT STDMETHODCALLTYPE HookedD12GuideQueueWait(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) {
+  const auto wait = reinterpret_cast<native_guide_queue::QueueFenceCall>(real_guide_queue_wait);
+  const auto scope = d12_guide_read_queue.load(std::memory_order_acquire);
+  return scope != nullptr && scope->Matches(queue) ? scope->gate.FenceCall(queue, fence, value, wait)
+                                                   : wait(queue, fence, value);
+}
+
 // Near-zero detour cost when no lease can be handed out (tracker not yet
 // installed or already unhooked).  The flag itself is declared next to the
 // retirement paths that consume it (see RetireWorksetResources).
@@ -23684,8 +23726,33 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
     // Foreign CB writes and their invalidation share the source's ordering
     // domain, so a draw cannot consume old bytes between these two operations.
     if (observe_camera || observe_foreign) camera_lock = std::unique_lock(camera_order->submit_mutex);
-    ordered = control_mask_execution::ExecuteOrdered(queue, count, command_lists,
-        reinterpret_cast<QueueExecuteCommandListsFn>(real_queue_execute_command_lists));
+    const auto forward = reinterpret_cast<QueueExecuteCommandListsFn>(real_queue_execute_command_lists);
+    const auto scope = d12_guide_read_queue.load(std::memory_order_acquire);
+    if (scope == nullptr || !scope->Matches(queue)) {
+      ordered = control_mask_execution::ExecuteOrdered(queue, count, command_lists, forward);
+    } else {
+      ordered = control_mask_execution::ExecuteOrderedWithKind(queue, count, command_lists,
+          [&](ID3D12CommandQueue* actual, UINT actual_count, ID3D12CommandList* const* actual_lists,
+              control_mask_execution::ForwardKind kind) {
+            std::shared_ptr<native_guide_queue::GuideReadPacket> packet;
+            if (kind == control_mask_execution::ForwardKind::kOrdinaryBatch && actual_count == 1
+                && actual_lists != nullptr && pending_submissions.size() == 1
+                && !shutting_down.load(std::memory_order_acquire)) {
+              const auto& pending = pending_submissions.front();
+              if (submission::CanForwardGuideRead(pending, scope->queue, actual_lists[0],
+                      standalone_xefg_frontend.load(std::memory_order_acquire),
+                      configuration_generation.load(std::memory_order_relaxed))) {
+                packet = pending.guide_read;
+              }
+            }
+            scope->gate.Execute(actual, actual_count, actual_lists,
+                packet != nullptr ? &packet->commands : nullptr, forward,
+                reinterpret_cast<native_guide_queue::QueueFenceCall>(real_guide_queue_signal));
+            if (packet != nullptr) {
+              packet->returned.store(true, std::memory_order_release);
+            }
+          });
+    }
     if (observe_camera) GuardHook([&] {
       if (ordered.forward_calls != 0 && ordered.unsafe_lists == 0) {
         for (UINT index = 0; index < count; ++index) {
@@ -23978,11 +24045,49 @@ inline bool InstallQueueCompletionHooks(ID3D12CommandQueue* queue) {
     queue_hook_attempts = 0;
     queue_hook_next_attempt_present = 0;
   }
+  native_queue_execute_target = target;
   queue_hook_installed = true;
   queue_tracking_active.store(true, std::memory_order_release);
   Log(reshade::log::level::info,
       "queue completion tracker installed on the D3D12 command queue "
       "(post-submit signal fences drive resource retirement)");
+  return true;
+}
+
+
+// Register the native queue before the source can record any private guide
+// reads. The same real implementation must cover Execute, Signal and Wait.
+inline bool RegisterD12OffscreenReadQueue(ID3D12CommandQueue* queue) {
+  if (queue == nullptr || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
+  std::lock_guard lock(queue_hook_mutex);
+  auto* const* table = *reinterpret_cast<void***>(queue);
+  if (!queue_hook_installed || table[kQueueSlotExecuteCommandLists] != native_queue_execute_target) return false;
+  auto* signal = table[kQueueSlotSignal];
+  auto* wait = table[kQueueSlotWait];
+  if (signal == nullptr || wait == nullptr || signal == wait) return false;
+  if (guide_queue_signal_target != nullptr
+      && (guide_queue_signal_target != signal || guide_queue_wait_target != wait)) return false;
+  const auto active = d12_guide_read_queue.load(std::memory_order_acquire);
+  if (active != nullptr && active->Matches(queue)) return true;
+  const auto next = std::make_shared<D12GuideReadQueue>(queue);
+  if (next->identity == nullptr) return false;
+  if (guide_queue_signal_target == nullptr) {
+    std::lock_guard transaction(renodx::utils::vtable::TransactionMutex());
+    if (!renodx::utils::vtable::BeginTransaction()) return false;
+    real_guide_queue_signal = signal;
+    real_guide_queue_wait = wait;
+    DetourUpdateThread(GetCurrentThread());
+    if (DetourAttach(&real_guide_queue_signal, &HookedD12GuideQueueSignal) != NO_ERROR
+        || DetourAttach(&real_guide_queue_wait, &HookedD12GuideQueueWait) != NO_ERROR
+        || DetourTransactionCommit() != NO_ERROR) {
+      DetourTransactionAbort();
+      return false;
+    }
+    guide_queue_signal_target = signal;
+    guide_queue_wait_target = wait;
+  }
+  if (active != nullptr) active->gate.StopReads();
+  d12_guide_read_queue.store(next, std::memory_order_release);
   return true;
 }
 
@@ -23999,6 +24104,9 @@ inline void UnhookQueueCompletionHooks() {
         DetourDetach(
             &real_queue_execute_command_lists,
             &HookedQueueExecuteCommandLists) == NO_ERROR
+        && (guide_queue_signal_target == nullptr
+            || (DetourDetach(&real_guide_queue_signal, &HookedD12GuideQueueSignal) == NO_ERROR
+                && DetourDetach(&real_guide_queue_wait, &HookedD12GuideQueueWait) == NO_ERROR))
         && DetourTransactionCommit() == NO_ERROR;
   }
   if (detours_detached) {
@@ -24006,6 +24114,10 @@ inline void UnhookQueueCompletionHooks() {
     // (UnhookCommandListStateHooks): detaching at a device rebuild nulled
     // the forward pointer under game threads still inside this detour, and
     // every engine submits from threads the teardown does not stop.
+    d12_guide_read_queue.store({}, std::memory_order_release);
+    native_queue_execute_target = nullptr;
+    guide_queue_signal_target = nullptr;
+    guide_queue_wait_target = nullptr;
     queue_hook_installed = false;
     queue_hook_attempts = 0;
     queue_hook_next_attempt_present = 0;
@@ -39729,7 +39841,13 @@ inline void RegisterReShadeCallbacks() {
         auto* native = reinterpret_cast<ID3D12GraphicsCommandList*>(commands->get_native());
         if (native == nullptr || native->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
         // Media color lineage is also needed by applications with no native SR.
-        internal::GuardHook([&] { internal::InstallMixedPresentCopyHooks(native); });
+        internal::GuardHook([&] {
+          internal::InstallMixedPresentCopyHooks(native);
+          if (internal::standalone_xefg_frontend.load(std::memory_order_acquire) != 0
+              && internal::independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+            internal::InstallPresentSourceHooks(native);
+          }
+        });
       });
   reshade::register_event<reshade::addon_event::init_resource_view>(internal::RememberMediaColorView);
   reshade::register_event<reshade::addon_event::destroy_resource>(
