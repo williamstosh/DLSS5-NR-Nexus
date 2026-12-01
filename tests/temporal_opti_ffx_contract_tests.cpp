@@ -98,11 +98,47 @@ int wmain(int count, wchar_t** arguments) {
   if (opti::UsesPublicFfxInput()) return 13;
   opti::internal::state.installed = false;
   opti::internal::state.query = nullptr;
+  const renodx::addons::dlss5::output_framerate::OutputIdentity window_a{.swapchain = 0x31, .device = 0x44, .view = 0x61, .generation = 2};
+  const auto window_b = renodx::addons::dlss5::output_framerate::OutputIdentity{.swapchain = 0x32, .device = 0x44, .view = 0x62, .generation = 2};
+  auto window_a_new = window_a;
+  ++window_a_new.generation;
+  opti::internal::state.configured_native_outputs.emplace(handle, window_a);
+  if (!opti::internal::NativeOwnsOutputLocked(window_a)) return 18;
+  if (opti::internal::NativeOwnsOutputLocked(window_b) || opti::internal::NativeOwnsOutputLocked(window_a_new)) return 19;
+  auto pending = std::make_shared<opti::internal::Owner>();
+  pending->access = {.output = window_a_new, .source_owner = 9, .source_generation = 2,
+                     .context = 24, .epoch = 3, .backbuffer = 52, .attempt = 90};
+  pending->pending_slot = 0;
+  pending->pending_attempt = 90;
+  opti::internal::state.owner = pending;
+  auto older = pending->access;
+  older.epoch = 2;
+  opti::Finish(older, S_OK);
+  older = pending->access;
+  --older.attempt;
+  opti::Finish(older, S_OK);
+  if (pending->pending_slot != 0 || pending->pending_attempt != 90) return 20;
+  opti::internal::RetireOwner(9, false);
+  if (!pending->retired || pending->pending_slot != 0 || opti::internal::state.owner != pending) return 21;
+  pending->pending_slot = UINT32_MAX;
+  opti::internal::RetireOwner(9, false);
+  if (opti::internal::state.owner != nullptr) return 22;
+  const auto app = renodx::addons::dlss5::output_framerate::OutputIdentity{
+      .swapchain = 0x55, .device = 0x44, .generation = 9};
+  const xefg::ExternalSourceFrame pair{.application_output = app, .application_registration = app,
+      .backbuffer = pending->access.backbuffer, .application_sequence = 6,
+      .sdk = pending->access.Identity(), .sdk_output = pending->access.output, .queue = pending->access.queue};
+  if (app == window_a_new || !pair.Matches(pending->access, app, 6)) return 23;
+  auto wrong_source = pending->access;
+  ++wrong_source.source_generation;
+  if (pair.Matches(wrong_source, app, 6) || pair.Matches(pending->access, app, 7)
+      || pair.Matches(pending->access, window_a_new, 6)) return 24;
+  opti::internal::state.configured_native_outputs.clear();
 #if defined(NR_NEXUS_DEV_CONTROL)
   constexpr uint32_t dev = 1;
 #else
   constexpr uint32_t dev = 0;
 #endif
-  std::cout << "PASS temporal opti ffx evidence=CPU+MOCK cases=12 dev=" << dev << '\n';
+  std::cout << "PASS temporal opti ffx evidence=CPU+MOCK cases=19 dev=" << dev << '\n';
   return 0;
 }

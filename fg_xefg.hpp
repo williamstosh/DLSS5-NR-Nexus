@@ -152,11 +152,29 @@ struct SourceTemporalAccess {
   uintptr_t context = 0;
   uint64_t epoch = 0;
   uintptr_t backbuffer = 0;
+  uint64_t attempt = 0;
   bool native_guides = false;
 
   SourceTemporalIdentity Identity() const {
     return {.owner = source_owner, .context = context, .source_generation = source_generation, .context_epoch = epoch};
   }
+};
+struct ExternalSourceFrame {
+  output_framerate::OutputIdentity application_output;
+  output_framerate::OutputIdentity application_registration;
+  uintptr_t backbuffer = 0;
+  uint64_t application_sequence = 0;
+  SourceTemporalIdentity sdk;
+  output_framerate::OutputIdentity sdk_output;
+  ID3D12CommandQueue* queue = nullptr;
+
+  bool Matches(const SourceTemporalAccess& access,
+               const output_framerate::OutputIdentity& expected_output, uint64_t sequence) const {
+    return sdk && application_registration && application_output == expected_output && application_sequence == sequence
+        && backbuffer != 0 && backbuffer == access.backbuffer && sdk == access.Identity()
+        && sdk_output == access.output && queue == access.queue;
+  }
+  bool operator==(const ExternalSourceFrame&) const = default;
 };
 using SourceTemporalFeed = bool (*)(const SourceTemporalAccess&, UINT,
                                     const DXGI_PRESENT_PARAMETERS*) noexcept;
@@ -635,6 +653,7 @@ struct BridgeSourceSwapchain {
   uint32_t source_present_thread_id = 0;
   uint32_t source_present_proxy_entry_depth = 0;
   std::weak_ptr<Context> temporal_context;
+  uint64_t temporal_context_epoch = 0;
 };
 struct State {
   std::shared_mutex mutex;
@@ -1472,11 +1491,21 @@ inline SourceTemporalSnapshot FindSourceTemporal(uintptr_t owner,
   for (const auto& [candidate_owner, source] : state.bridge_swapchains) {
     if ((owner != 0 && owner != candidate_owner) || (require_hook && !source->hook_ready)
         || source->device12 == nullptr) continue;
-    const auto mapped = source->temporal_context.lock();
+
     for (const auto& [handle, candidate] : state.contexts) {
-      if ((candidate->proxy_identity != source->identity && candidate != mapped)
+      const auto matches = [&candidate](const BridgeSourceSwapchain& registration) {
+        return registration.device12 != nullptr && registration.device12.Get() == candidate->device_identity.Get()
+            && (candidate->proxy_identity == registration.identity
+                || candidate->application_swapchain_identity == registration.identity
+                || (registration.temporal_context_epoch == candidate->epoch
+                    && registration.temporal_context.lock() == candidate));
+      };
+      if (!matches(*source)
           || candidate->queue == nullptr || candidate->device_identity.Get() != source->device12.Get()
           || !candidate->output_identity || (output && candidate->output_identity != output)) continue;
+      for (const auto& [other_owner, other] : state.bridge_swapchains) {
+        if (other_owner != candidate_owner && matches(*other)) return {};
+      }
       if (snapshot.context != nullptr) return {};
       snapshot.context = candidate;
       snapshot.queue = candidate->queue;
@@ -1523,6 +1552,7 @@ inline bool PreserveSourceSdkCaller(void* handle, uint32_t enabled) noexcept {
 // argument is borrowed only on this thread's call stack, including on unwind.
 struct BridgeSourcePresent : BridgeSourcePresentMapping {
   inline static thread_local BridgeSourcePresent* current = nullptr;
+  inline static std::atomic<uint64_t> next_temporal_attempt{1};
   BridgeSourcePresent* previous = current;
   BridgeSourcePresent* root = this;
   PresentUpdate update;
@@ -1533,6 +1563,7 @@ struct BridgeSourcePresent : BridgeSourcePresentMapping {
   SourceTemporalAccess temporal_access;
   SourceTemporalCallbacks temporal_callbacks;
   bool temporal_feeding = false;
+  bool proxy_completed = false;
   bool temporal_fed = false;
   bool test = false;
   bool finished = false;
@@ -1627,6 +1658,7 @@ struct BridgeSourcePresent : BridgeSourcePresentMapping {
       if (FAILED(borrowed_swapchain->QueryInterface(IID_PPV_ARGS(&chain)))
           || FAILED(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&color)))) return;
       snapshot.access.backbuffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color.Get()));
+      snapshot.access.attempt = next_temporal_attempt.fetch_add(1, std::memory_order_relaxed);
       temporal_access = snapshot.access;
       temporal_callbacks = callbacks;
       temporal_feeding = true;
@@ -1657,10 +1689,18 @@ struct BridgeSourcePresent : BridgeSourcePresentMapping {
       {
         std::unique_lock lock(state.mutex);
         if (registration->device12 != nullptr) {
-          registration->temporal_context.reset();
-          if (SUCCEEDED(status) && proxy_calls == 1 && temporal_context != nullptr
-              && temporal_context->device_identity.Get() == registration->device12.Get()) {
-            registration->temporal_context = temporal_context;
+          const auto current_source = state.bridge_swapchains.find(registration->owner);
+          const auto current_context = state.contexts.find(context_handle);
+          if (current_source != state.bridge_swapchains.end() && current_source->second == registration) {
+            registration->temporal_context.reset();
+            registration->temporal_context_epoch = 0;
+            if (status == S_OK && failure == nullptr && proxy_completed && proxy_calls == 1
+                && context != nullptr && current_context != state.contexts.end() && current_context->second == context
+                && context->epoch == epoch && context->proxy_identity == proxy
+                && context->device_identity.Get() == registration->device12.Get() && context->output_identity) {
+              registration->temporal_context = context;
+              registration->temporal_context_epoch = epoch;
+            }
           }
           for (const auto& [handle, candidate] : state.contexts) {
             if (candidate->proxy_identity == registration->identity || candidate == temporal_context) {
@@ -1845,6 +1885,7 @@ struct BridgeProxyPresent {
       if (source->context != nullptr || source->proxy_calls != 1) {
         source->failure = "multiple_proxy_presents";
       } else {
+        source->proxy_completed = status == S_OK;
         source->context = context;
         source->context_handle = handle;
         source->proxy = proxy;
@@ -3984,22 +4025,30 @@ inline void ConfigureSourceTemporalFeed(SourceTemporalFeed feed, RetireSourceTem
   internal::state.temporal = {.feed = feed, .ready = ready, .retire = retire, .finish = finish};
 }
 
-inline SourceTemporalIdentity ReadSourceTemporalFeed(const output_framerate::OutputIdentity& output) noexcept {
+inline SourceTemporalAccess ReadSourceTemporalFeed(uintptr_t owner, IDXGISwapChain* application) noexcept {
   const auto callbacks = internal::SourceCallbacks();
-  if (!output || callbacks.ready == nullptr || callbacks.feed == nullptr
+  if (owner == 0 || application == nullptr || callbacks.ready == nullptr || callbacks.feed == nullptr
       || internal::stopped.load(std::memory_order_acquire)) return {};
   try {
-    const auto snapshot = internal::FindSourceTemporal(0, output);
-    if (snapshot.context != nullptr && callbacks.ready(snapshot.access)) {
-      return snapshot.access.Identity();
+    renodx::utils::directx::NativeFromReShadeProxy(&application);
+    const auto native_swapchain = internal::Identity(application);
+    const auto native_device = internal::D3D12SourceDeviceIdentity(application);
+    if (native_swapchain == 0 || native_device == nullptr) return {};
+    auto snapshot = internal::FindSourceTemporal(owner);
+    if (snapshot.context == nullptr) return {};
+    {
+      std::shared_lock lock(internal::state.mutex);
+      const auto live = internal::state.bridge_swapchains.find(owner);
+      if (live == internal::state.bridge_swapchains.end()
+          || live->second->generation != snapshot.access.source_generation
+          || live->second->identity != native_swapchain || live->second->device12.Get() != native_device.Get()
+          || snapshot.context->epoch != snapshot.access.epoch
+          || snapshot.context->output_identity != snapshot.access.output) return {};
     }
+    if (callbacks.ready(snapshot.access)) return snapshot.access;
   } catch (...) {
   }
   return {};
-}
-
-inline bool HasSourceTemporalFeed(const output_framerate::OutputIdentity& output) noexcept {
-  return static_cast<bool>(ReadSourceTemporalFeed(output));
 }
 
 inline bool ObserveSourceTemporalStatus(const SourceTemporalAccess& access) noexcept {

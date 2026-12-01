@@ -171,6 +171,7 @@ struct Owner {
   bool inverted_depth = true;
   uint64_t sequence = 0, signaled = 0;
   uint32_t next_slot = 0, pending_slot = UINT32_MAX;
+  uint64_t pending_attempt = 0;
   DestroyGeneratorDx12Fn destroy = nullptr;
   bool retired = false;
 
@@ -202,7 +203,7 @@ struct State {
   std::array<void*, 4> real{};
   std::array<detour_guard::Record, 4> hooks{};
   std::shared_ptr<Owner> owner;
-  void* native_context = nullptr;
+  std::unordered_map<void*, output_framerate::OutputIdentity> configured_native_outputs;
   void* estimated_context = nullptr;
   bool installed = false, stopped = false;
 };
@@ -215,7 +216,7 @@ inline std::recursive_mutex calls;
 inline std::unordered_map<void*, EffectBinding> observed_effects;
 inline uint64_t effect_lifetime = 0;
 
-inline void RetireOwner(uintptr_t source_owner) noexcept {
+inline void RetireOwner(uintptr_t source_owner, bool wait_for_pending = true) noexcept {
   try {
     const std::lock_guard operation(calls);
     std::shared_ptr<Owner> removed;
@@ -227,6 +228,7 @@ inline void RetireOwner(uintptr_t source_owner) noexcept {
     }
     std::unique_lock lock(removed->mutex);
     removed->retired = true;
+    if (!wait_for_pending && removed->pending_slot != UINT32_MAX) return;
     removed->finished.wait(lock,
                            [&] { return removed->pending_slot == UINT32_MAX; });
     lock.unlock();
@@ -241,13 +243,29 @@ inline void RetireOwner(uintptr_t source_owner) noexcept {
   }
 }
 
+inline output_framerate::OutputIdentity ReadNativeTarget(uintptr_t chain) {
+  if (chain == 0) return {};
+  output_framerate::OutputIdentity result;
+  auto& sdk = fg::xefg::internal::state;
+  std::shared_lock lock(sdk.mutex);
+  for (const auto& [handle, context] : sdk.contexts) {
+    if (context->proxy_identity != chain || !context->output_identity) continue;
+    if (result) return {};
+    result = context->output_identity;
+  }
+  return result;
+}
+inline bool NativeOwnsOutputLocked(const output_framerate::OutputIdentity& output) {
+  return output && std::ranges::any_of(state.configured_native_outputs,
+      [&output](const auto& entry) { return entry.second == output; });
+}
+
 inline uint32_t ObserveCreate(void** context, Header* description,
                               const void* allocation) {
   const std::lock_guard operation(calls);
   const bool native = own_calls == 0 && description != nullptr && description->type == CREATE_EFFECT;
   uintptr_t device = 0;
   if (native) {
-    RetireOwner(0);
     for (const auto* option = description->next; option != nullptr; option = option->next) {
       if (option->type == CREATE_DX12_BACKEND) {
         BackendDx12 backend;
@@ -260,10 +278,7 @@ inline uint32_t ObserveCreate(void** context, Header* description,
   const auto result =
       reinterpret_cast<Create>(state.real[0])(context, description, allocation);
   if (native && result == 0 && context != nullptr) {
-    {
-      std::unique_lock lock(state.mutex);
-      state.native_context = *context;
-    }
+
     if (*context != nullptr) {
       observed_effects.erase(*context);
       if (device != 0) {
@@ -288,15 +303,6 @@ inline uint32_t ObserveDestroy(void** context, const void* allocation) {
     effect->second.configured_frame.reset();
     retiring = effect->second.lifetime;
   }
-  bool native = false;
-  {
-    std::shared_lock lock(state.mutex);
-    native =
-        own_calls == 0 && handle != nullptr && (handle == state.native_context || handle == state.estimated_context);
-  }
-  if (native) {
-    RetireOwner(0);
-  }
   const auto result =
       reinterpret_cast<Destroy>(state.real[1])(context, allocation);
   if (result == 0) {
@@ -305,9 +311,7 @@ inline uint32_t ObserveDestroy(void** context, const void* allocation) {
       observed_effects.erase(effect);
     }
     std::unique_lock lock(state.mutex);
-    if (native && state.native_context == handle) {
-      state.native_context = nullptr;
-    }
+    if (own_calls == 0) state.configured_native_outputs.erase(handle);
     if (state.estimated_context == handle) {
       state.estimated_context = nullptr;
     }
@@ -320,11 +324,13 @@ inline uint32_t ObserveConfigure(void** context, const Header* description) {
   const bool native = own_calls == 0 && description != nullptr && description->type == CONFIGURE_EFFECT;
   uint64_t frame_id = 0, configuring = 0;
   uintptr_t swapchain = 0;
+  uintptr_t native_target = 0;
   if (native) {
-    RetireOwner(0);
-    {
-      std::unique_lock lock(state.mutex);
-      state.native_context = handle;
+    ConfigureEffect configuration;
+    std::memcpy(&configuration, description, sizeof(configuration));
+    if (configuration.enabled && (configuration.flags & NO_SWAPCHAIN_CONTEXT_NOTIFY) == 0) {
+      native_target = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
+          static_cast<IUnknown*>(configuration.swapchain)));
     }
     if (auto observed = observed_effects.find(handle); observed != observed_effects.end()) {
       observed->second.configured_frame.reset();
@@ -341,6 +347,24 @@ inline uint32_t ObserveConfigure(void** context, const Header* description) {
     }
   }
   const auto result = reinterpret_cast<Configure>(state.real[2])(context, description);
+  if (native && result == 0 && handle != nullptr && context != nullptr && *context == handle) {
+    const auto native_output = ReadNativeTarget(native_target);
+    uintptr_t retire_source = 0;
+    {
+      std::unique_lock lock(state.mutex);
+      state.configured_native_outputs.erase(handle);
+      if (native_output) {
+        try {
+          state.configured_native_outputs.emplace(handle, native_output);
+        } catch (...) {
+          // Preserve the public call result; only known ownership can retire a source.
+        }
+        if (state.owner != nullptr && state.owner->access.output == native_output)
+          retire_source = state.owner->access.source_owner;
+      }
+    }
+    if (retire_source != 0) RetireOwner(retire_source, false);
+  }
   if (result == 0 && swapchain != 0 && context != nullptr && *context == handle) {
     if (auto observed = observed_effects.find(handle);
         observed != observed_effects.end() && observed->second.lifetime == configuring) {
@@ -357,11 +381,9 @@ inline uint32_t ObserveDispatch(void** context, const Header* description) {
   ScopedDx11ClosedColorPrepare* matched = nullptr;
   bool color_queued = false;
   if (own_calls == 0 && (type == DISPATCH_PREPARE || type == DISPATCH_PREPARE_V2)) {
-    RetireOwner(0);
     bool running = false;
     {
-      std::unique_lock lock(state.mutex);
-      state.native_context = handle;
+      std::shared_lock lock(state.mutex);
       running = state.installed && !state.stopped;
     }
     if (auto effect = observed_effects.find(handle); effect != observed_effects.end()) {
@@ -639,7 +661,7 @@ inline bool UsesPublicFfxInput() noexcept {
 inline bool Ready(const SourceTemporalAccess& access) noexcept {
   {
     std::shared_lock lock(internal::state.mutex);
-    if (internal::state.native_context != nullptr || access.native_guides || access.queue == nullptr
+    if (internal::NativeOwnsOutputLocked(access.output) || access.native_guides || access.queue == nullptr
         || !access.output || access.context == 0 || access.source_owner == 0)
       return false;
   }
@@ -650,16 +672,27 @@ inline void Retire(uintptr_t source_owner) noexcept {
   internal::RetireOwner(source_owner);
 }
 
+inline void Retire(const SourceTemporalAccess& access) noexcept {
+  using namespace internal;
+  const std::lock_guard operation(calls);
+  {
+    std::shared_lock lock(state.mutex);
+    if (state.owner == nullptr || state.owner->access.Identity() != access.Identity()
+        || state.owner->access.output != access.output || state.owner->queue.Get() != access.queue) return;
+  }
+  RetireOwner(access.source_owner);
+}
+
 inline WindowResult Submit(const SourceTemporalAccess& access,
                            const WindowFrameDx12& frame) noexcept {
   using namespace internal;
   const std::lock_guard operation(calls);
   const fg::xefg::ScopedSourceTemporalSdkCall sdk_call(access);
   if (!frame.enabled) {
-    RetireOwner(access.source_owner);
+    Retire(access);
     return WindowResult::DISABLED;
   }
-  if (!Ready(access) || frame.final_color == nullptr || frame.motion == nullptr || frame.depth == nullptr)
+  if (access.attempt == 0 || !Ready(access) || frame.final_color == nullptr || frame.motion == nullptr || frame.depth == nullptr)
     return WindowResult::INVALID_INPUT;
   try {
     const auto color = frame.final_color->GetDesc();
@@ -668,7 +701,14 @@ inline WindowResult Submit(const SourceTemporalAccess& access,
       std::shared_lock lock(state.mutex);
       owner = state.owner;
     }
-    if (owner != nullptr && (owner->access.source_owner != access.source_owner || owner->access.source_generation != access.source_generation || owner->access.output != access.output || owner->access.context != access.context || owner->width != color.Width || owner->height != color.Height || owner->format != color.Format || owner->color_space != frame.color_space || owner->inverted_depth != frame.inverted_depth)) {
+    bool retired = false;
+    if (owner != nullptr) {
+      std::unique_lock lock(owner->mutex);
+      retired = owner->retired;
+      if (owner->pending_slot != UINT32_MAX) return WindowResult::DISABLED;
+    }
+    if (owner != nullptr && owner->access.source_owner != access.source_owner && !retired) return WindowResult::DISABLED;
+    if (owner != nullptr && (retired || owner->access.Identity() != access.Identity() || owner->access.output != access.output || owner->queue.Get() != access.queue || owner->width != color.Width || owner->height != color.Height || owner->format != color.Format || owner->color_space != frame.color_space || owner->inverted_depth != frame.inverted_depth)) {
       RetireOwner(0);
       owner.reset();
     }
@@ -697,7 +737,7 @@ inline WindowResult Submit(const SourceTemporalAccess& access,
       if (state.create(&information, state.library, &owner->generator) != WindowResult::READY)
         return WindowResult::FAILED;
       std::unique_lock lock(state.mutex);
-      if (state.native_context != nullptr || state.owner != nullptr)
+      if (NativeOwnsOutputLocked(access.output) || state.owner != nullptr)
         return WindowResult::INVALID_INPUT;
       state.owner = owner;
     }
@@ -796,6 +836,7 @@ inline WindowResult Submit(const SourceTemporalAccess& access,
     owner->queue->ExecuteCommandLists(1, commands);
     ++owner->sequence;
     owner->pending_slot = owner->next_slot;
+    owner->pending_attempt = access.attempt;
     owner->next_slot = (owner->next_slot + 1) % RING_SIZE;
     submitted = true;
     return result;
@@ -812,11 +853,11 @@ inline void Finish(const SourceTemporalAccess& access,
     std::shared_lock lock(state.mutex);
     owner = state.owner;
   }
-  if (owner == nullptr || owner->access.source_owner != access.source_owner)
+  if (owner == nullptr || owner->access.Identity() != access.Identity()
+      || owner->access.output != access.output || owner->queue.Get() != access.queue)
     return;
   std::unique_lock lock(owner->mutex);
-  if (owner->pending_slot == UINT32_MAX)
-    return;
+  if (owner->pending_slot == UINT32_MAX || owner->pending_attempt != access.attempt) return;
   const uint64_t value = owner->signaled + 1;
   if (SUCCEEDED(owner->queue->Signal(owner->fence.Get(), value))) {
     owner->signaled = value;
@@ -825,6 +866,7 @@ inline void Finish(const SourceTemporalAccess& access,
     owner->retired = true;
   }
   owner->pending_slot = UINT32_MAX;
+  owner->pending_attempt = 0;
   owner->finished.notify_all();
   if (FAILED(status)) {
     owner->retired = true;

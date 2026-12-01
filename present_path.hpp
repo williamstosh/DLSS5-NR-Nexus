@@ -645,6 +645,7 @@ struct PresentStream {
   } prepared_fg_motion;
   int64_t temporal_external_input_ns = 0;
   fg::xefg::SourceTemporalIdentity temporal_external_input_owner;
+  fg::xefg::ExternalSourceFrame external_source_frame;
   std::optional<temporal_backend::standalone_xefg_present::Diagnostics> temporal_xefg_ui;
   std::optional<temporal_backend::ffx_pacing::Receipt> temporal_ffx_pacing;
   uintptr_t temporal_registered_frontend = 0;

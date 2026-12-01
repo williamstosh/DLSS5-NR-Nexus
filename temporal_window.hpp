@@ -379,10 +379,18 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           &identity_size, &application_identity)) || identity_size != sizeof(application_identity)) {
     application_identity = {};
   }
-  const auto provider_feed = fg::xefg::ReadSourceTemporalFeed(output);
+  const auto provider = (api == reshade::api::device_api::d3d12 && requested && !own_window
+      ? fg::xefg::ReadSourceTemporalFeed(reinterpret_cast<uintptr_t>(swapchain), frontend)
+      : fg::xefg::SourceTemporalAccess{});
+  const auto provider_feed = provider.Identity();
+  const auto provider_application_registration = (provider_feed
+      ? output_framerate::MatchPresentColorOwner(output, color.handle)
+      : output_framerate::OutputIdentity{});
+  const auto provider_backbuffer = (provider_feed ? reinterpret_cast<uintptr_t>(
+      renodx::utils::directx::NativeIdentity(reinterpret_cast<ID3D12Resource*>(color.handle))) : 0);
   const bool provider_consumer = api == reshade::api::device_api::d3d12
                                  && independent_fg_enabled.load(std::memory_order_relaxed) != 0
-                                 && provider_feed;
+                                 && provider_feed && provider_application_registration;
   uint32_t width = 0, height = 0;
   if (api == reshade::api::device_api::d3d12) {
     const auto desc = reinterpret_cast<ID3D12Resource*>(color.handle)->GetDesc();
@@ -445,6 +453,13 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     // The host excludes DXGI TEST and retries for an already prepared
     // DO_NOT_WAIT attempt. The downstream physical FG swaps never reenter it.
     ++stream.application_sequence;
+    stream.external_source_frame = {};
+    if (provider_consumer && provider_backbuffer != 0) {
+      stream.external_source_frame = {.application_output = output,
+          .application_registration = provider_application_registration,
+          .backbuffer = provider_backbuffer, .application_sequence = stream.application_sequence,
+          .sdk = provider_feed, .sdk_output = provider.output, .queue = provider.queue};
+    }
     const int64_t previous_application = stream.application_time_ns;
     stream.standalone_source_begin_ns = previous_application;
     stream.application_time_ns = now;
@@ -457,7 +472,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     const bool foreign = OtherFgOwnsTemporalOutput(output);
     auto& actual = stream.temporal_fg_ui;
     actual.current_output = true;
-    actual.owner = (foreign ? (external_xefg ? panel::Owner::OPTI_XEFG
+    const bool provider_active = provider_consumer && fg::xefg::Enabled(provider.output);
+    actual.owner = (provider_active ? panel::Owner::OPTI_XEFG
+        : foreign ? (external_xefg ? panel::Owner::OPTI_XEFG
         : external_native ? panel::Owner::GAME : panel::Owner::UNKNOWN)
         : own_window ? (installed_engine == 1 ? panel::Owner::NEXUS_XEFG
             : installed_engine == 0 ? panel::Owner::NEXUS_FSR : panel::Owner::NEXUS_UNKNOWN)
@@ -470,7 +487,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     using Startup = temporal_dxgi::StartupOutcome;
     actual.availability = panel::Availability::UNKNOWN;
     actual.attach_requires_restart = false;
-    if (own_window || foreign) {
+    if (own_window || foreign || provider_active) {
       actual.availability = panel::Availability::ATTACHED;
     } else if (startup.outcome == Startup::MISSING_COMPONENTS || companion == CompanionStatus::MISSING_OR_INCOMPATIBLE) {
       actual.availability = panel::Availability::MISSING_COMPONENTS;
@@ -486,7 +503,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     actual.installed_engine = (installed_engine <= 1
         ? std::optional(static_cast<panel::Engine>(installed_engine)) : std::nullopt);
     actual.external_input_registered = static_cast<bool>(provider_feed);
-    if (!foreign || !requested || !provider_feed || stream.temporal_external_input_owner != provider_feed) {
+    if (!provider_consumer || stream.temporal_external_input_owner != provider_feed) {
       stream.temporal_external_input_ns = 0;
       stream.temporal_external_input_owner = {};
     }
@@ -1504,11 +1521,11 @@ inline bool SubmitOptiTemporalFrame(const fg::xefg::SourceTemporalAccess& access
     return false;
   }
   const auto retire = [&access]() noexcept {
-    temporal_backend::opti_ffx::Retire(access.source_owner);
+    temporal_backend::opti_ffx::Retire(access);
     GuardHook([&] {
       RuntimeLock lock(runtime_mutex);
       const auto stream = present_streams.find(reinterpret_cast<const void*>(access.source_owner));
-      if (stream != present_streams.end() && stream->second.application_output == access.output
+      if (stream != present_streams.end() && stream->second.external_source_frame.sdk == access.Identity()
           && stream->second.temporal_external_input_owner == access.Identity()) {
         stream->second.temporal_external_input_ns = 0;
         stream->second.temporal_external_input_owner = {};
@@ -1534,13 +1551,19 @@ inline bool SubmitOptiTemporalFrame(const fg::xefg::SourceTemporalAccess& access
     }
     temporal_backend::WindowFrameDx12 frame{.final_color = color.Get(), .enabled = false};
     temporal_backend::client::Delivery retained;
+    decltype(present_streams.begin()->second.external_source_frame) ticket;
     {
       RuntimeLock lock(runtime_mutex);
       const auto stream = present_streams.find(reinterpret_cast<const void*>(access.source_owner));
-      if (stream != present_streams.end() && stream->second.application_output == access.output
+      if (stream != present_streams.end() && stream->second.external_source_frame.Matches(access, stream->second.application_output, stream->second.application_sequence)
           && stream->second.temporal_provider_consumer && !stream->second.temporal_source_pending
           && temporal_guides::Known(stream->second.temporal_source.pair.current)) {
         auto& current = stream->second;
+        ticket = current.external_source_frame;
+        if (output_framerate::ResolveRegisteredPresentOutput(ticket.application_registration) != ticket.application_output
+            || current.temporal_source.pair.current.source.sequence != ticket.application_sequence) {
+          return false;
+        }
         const auto& source = current.temporal_source.pair.current;
         retained = (current.temporal_delivery.HasGuides(current.temporal_epoch, source.source.sequence)
                         ? current.temporal_delivery
@@ -1561,7 +1584,7 @@ inline bool SubmitOptiTemporalFrame(const fg::xefg::SourceTemporalAccess& access
     if (result == temporal_backend::WindowResult::READY || result == temporal_backend::WindowResult::WARMING) {
       RuntimeLock lock(runtime_mutex);
       const auto stream = present_streams.find(reinterpret_cast<const void*>(access.source_owner));
-      if (stream != present_streams.end() && stream->second.application_output == access.output
+      if (stream != present_streams.end() && stream->second.external_source_frame == ticket
           && stream->second.temporal_epoch == frame.source_epoch
           && stream->second.temporal_source.pair.current.source.sequence == frame.source_sequence) {
         stream->second.temporal_external_input_ns = SteadyNowNs();
