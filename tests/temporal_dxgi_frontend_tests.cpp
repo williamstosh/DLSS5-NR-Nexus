@@ -8,6 +8,7 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include "../temporal/fg_dx12.hpp"
@@ -232,7 +233,8 @@ HRESULT Create(const dxgi::FactoryRequest* request, IDXGISwapChain4** output, vo
 
 int wmain(int argc, wchar_t** argv) {
   try {
-    if (argc != 2) throw std::runtime_error("pass signed AMD library path");
+    const bool resize_buffers1_only = argc == 3 && std::wstring_view{argv[2]} == L"--resize-buffers1";
+    if (argc != 2 && !resize_buffers1_only) throw std::runtime_error("pass signed AMD library path [--resize-buffers1]");
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
     d3d12_test::Gpu gpu(true, 256, 128);
@@ -268,6 +270,21 @@ int wmain(int argc, wchar_t** argv) {
     ComPtr<IDXGISwapChain1> chain;
     d3d12_test::Check(SUCCEEDED(cached_create(factory.Get(), gpu.queue.Get(), window, &description, nullptr, nullptr, &chain)), "cached factory passthrough");
     d3d12_test::Check(state.factory_calls == 1, "cached native method entered hook");
+    const UINT nodes[]{1, 1, 1};
+    ComPtr<IUnknown> creation_queue;
+    IUnknown* queues[]{gpu.queue.Get(), gpu.queue.Get(), gpu.queue.Get()};
+    if (resize_buffers1_only) {
+      d3d12_test::Check(gpu.device->GetNodeCount() == 1 && SUCCEEDED(gpu.queue.As(&creation_queue)),
+                        "single-node DXGI contract fixture");
+      queues[1] = creation_queue.Get();
+      ComPtr<IDXGISwapChain3> native;
+      d3d12_test::Check(SUCCEEDED(chain.As(&native)), "native ResizeBuffers1 interface");
+      const auto result = native->ResizeBuffers1(3, 256, 128, description.Format, description.Flags, nodes, queues);
+      std::cout << "native ResizeBuffers1 HRESULT 0x" << std::hex << static_cast<uint32_t>(result) << std::dec << '\n';
+      DXGI_SWAP_CHAIN_DESC1 resized{};
+      d3d12_test::Check(result == S_OK && native->GetDesc1(&resized) == S_OK && resized.BufferCount == 3,
+                        "native DXGI accepts explicit creation queue and node for all buffers");
+    }
     chain.Reset();
     state.intercept = true;
     description.Width = 252;
@@ -322,6 +339,34 @@ int wmain(int argc, wchar_t** argv) {
         base[index + 1] = static_cast<uint8_t>(y);
         base[index + 3] = 255;
       }
+    if (resize_buffers1_only) {
+      const auto before_end_resize = end_resize_calls;
+      DXGI_SWAP_CHAIN_DESC1 resized{};
+      d3d12_test::Check(sdk_chain->GetDesc1(&resized) == S_OK && resized.BufferCount == 2 && resized.Height == 128,
+                        "original SDK buffer count and height");
+      constexpr UINT RESIZED_HEIGHT = 120;
+      const auto result = frontend->ResizeBuffers1(3, 256, RESIZED_HEIGHT, DXGI_FORMAT_UNKNOWN, description.Flags, nodes, queues);
+      std::cout << "frontend ResizeBuffers1 HRESULT 0x" << std::hex << static_cast<uint32_t>(result) << std::dec << '\n';
+      d3d12_test::Check(result == S_OK && end_resize_calls == before_end_resize + 1
+                            && sdk_chain->GetDesc1(&resized) == S_OK && resized.BufferCount == 3
+                            && resized.Format == description.Format && resized.Width == 256 && resized.Height == RESIZED_HEIGHT,
+                        "same-queue ResizeBuffers1 changes the SDK buffer count and native height, then completes EndResize");
+      const auto resized_identity = application_identity();
+      d3d12_test::Check(resized_identity.buffer_generation == first_identity.buffer_generation + 1,
+                        "same-queue ResizeBuffers1 publishes one new generation");
+      base.resize(256 * RESIZED_HEIGHT * 4);
+      upload(base);
+      d3d12_test::Check(frontend->Present(1, 0) == S_OK && state.last_generation == resized_identity.buffer_generation
+                            && state.submitted_attempt == resized_identity.application_attempt
+                            && state.last_present_identity && state.last_closed == base && state.last_presentation == base,
+                        "the next real Present delivers the resized generation and exact pixels");
+      frontend.Reset();
+      dxgi::ClearFactoryCallbacks();
+      dxgi::UninstallFactoryCallbacks();
+      DestroyWindow(window);
+      std::cout << "PASS DX12 same-queue ResizeBuffers1 and post-resize Present\n";
+      return 0;
+    }
     upload(base);
     d3d12_test::Check(SUCCEEDED(frontend->Present(1, 0)), "full app present");
     d3d12_test::Check(state.last_closed == base && state.last_presentation == base && state.preparations == 1,

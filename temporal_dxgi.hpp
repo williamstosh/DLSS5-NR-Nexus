@@ -1070,9 +1070,33 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   }
   HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags,
                                            const UINT* nodes, IUnknown* const* queues) override {
-    // ResizeBuffers1 can rotate the physical presentation queues per buffer.
-    // This frontend's copies and the SDK owner remain on the creation queue.
-    if (nodes != nullptr || queues != nullptr) return DXGI_ERROR_UNSUPPORTED;
+    if (nodes == nullptr && queues == nullptr) return ResizeBuffers(count, width, height, format, flags);
+    // The explicit arrays are sized by count, so zero supplies no entries to validate.
+    if (nodes == nullptr || queues == nullptr || count == 0) return DXGI_ERROR_UNSUPPORTED;
+    if (count < 2 || count > DXGI_MAX_SWAP_CHAIN_BUFFERS) return DXGI_ERROR_INVALID_CALL;
+#ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
+    // The FidelityFX proxy indexes a fixed six-entry replacement buffer ring.
+    constexpr UINT FFX_MAX_BUFFERS = 6;
+    if (count > FFX_MAX_BUFFERS && functions.create == &NexusTemporalCreateWindowDx12) return DXGI_ERROR_UNSUPPORTED;
+#endif
+
+    // Explicit node masks make DXGI buffers visible to every node. The ordinary
+    // ResizeBuffers path preserves that visibility on a single-node device.
+    if (device->GetNodeCount() != 1 || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+      return DXGI_ERROR_UNSUPPORTED;
+    }
+    ComPtr<IUnknown> creation_queue;
+    if (FAILED(queue.As(&creation_queue))) return DXGI_ERROR_UNSUPPORTED;
+    for (UINT index = 0; index < count; ++index) {
+      if (nodes[index] != 1) return DXGI_ERROR_UNSUPPORTED;
+      if (queues[index] == nullptr) return DXGI_ERROR_INVALID_CALL;
+      ComPtr<IUnknown> present_queue;
+      if (FAILED(queues[index]->QueryInterface(IID_PPV_ARGS(&present_queue))) || present_queue != creation_queue) {
+        return DXGI_ERROR_UNSUPPORTED;
+      }
+    }
+    // The frontend copies on this same queue. XeFG chooses its own physical
+    // present queue, and both FG backends support ordinary ResizeBuffers.
     return ResizeBuffers(count, width, height, format, flags);
   }
   HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE space) override {
