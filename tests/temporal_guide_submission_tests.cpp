@@ -56,8 +56,6 @@ struct Probe {
   std::array<ComPtr<ID3D12Resource>, 3> outputs;
   backend::SubmittedDx12 first_commit, last_commit;
   unsigned commits = 0, discards = 0;
-  ID3D12CommandQueue* estimate_queue = nullptr;
-  ID3D12Fence* estimate_gate = nullptr;
 };
 
 Probe* probe = nullptr;
@@ -235,69 +233,6 @@ int main() try {
     ++frame.source_sequence;
     Check(submit(&queue) && detached_source.expired(), "a later Submit collects the completed retired owner");
     Wait(point);
-  }
-  {
-    GuideSubmission::ReadPoint direct_tail{.value = 1};
-    GuideSubmission parallel;
-    backend::client::Delivery parallel_delivery;
-    // Open the compute gate on failure before the submission destructor waits.
-    Gate depth_gate{{}, &queue};
-    Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&depth_gate.fence))), "depth gate");
-    Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&direct_tail.fence))), "DIRECT tail fence");
-    observation.estimate_gate = depth_gate.fence.Get();
-    auto& companion = *backend::client::modules.current;
-    companion.record_motion_source = +[](void* context, const backend::FrameDx12* source, backend::OutputDx12* output,
-                                         backend::MotionSourceDx12* motion_source) noexcept {
-      source->commands->CopyResource(static_cast<Probe*>(context)->outputs[0].Get(), source->color);
-      *output = {.result = backend::Result::READY, .source_generation = source->source_generation,
-                 .source_sequence = source->source_sequence, .motion_ready = true};
-      *motion_source = backend::MotionSourceDx12::AMD_ESTIMATED;
-      return output->result;
-    };
-    companion.enable_standalone_estimate = +[](void* context, ID3D12CommandQueue* owner) noexcept {
-      static_cast<Probe*>(context)->estimate_queue = owner;
-    };
-    companion.enqueue_standalone_estimate = +[](void*, const backend::FrameDx12*, backend::StandaloneEstimatedGuidesDx12*) noexcept {
-      return false;
-    };
-    companion.enqueue_standalone_estimate_after = +[](void* context, const backend::FrameDx12* source,
-        backend::StandaloneEstimateInputDx12* input, backend::StandaloneEstimatedGuidesDx12* output) noexcept {
-      auto& state = *static_cast<Probe*>(context);
-      auto* compute = state.estimate_queue;
-      const auto& prefix = state.last_commit;
-      if (compute == nullptr || compute->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_COMPUTE
-          || input->fence != prefix.fence || input->value != prefix.value || input->value == 0
-          || prefix.source_generation != source->source_generation || prefix.source_sequence != source->source_sequence
-          || FAILED(compute->Wait(input->fence, input->value)) || FAILED(compute->Wait(state.estimate_gate, 1))) return false;
-      input->queued = true;
-      *output = {.motion = state.outputs[1].Get(), .depth = state.outputs[2].Get(), .reference_sequence = source->source_sequence - 1};
-      return true;
-    };
-    const backend::FrameDx12 source{.color = later_color.Get(), .color_state = copy_state, .source_generation = 9, .source_sequence = 2};
-    GuideSubmission::ReadPoint prefix;
-    Check(parallel.Submit(gpu.queue.Get(), source, {}, &parallel_delivery, nullptr, 0, nullptr, {}, nullptr,
-              nullptr, {}, nullptr, &prefix, true, true) && prefix, "submit a real DIRECT prefix with parallel estimated depth");
-    const GuideSubmission::ReadPoint depth_done{.fence = parallel_delivery.standalone_depth_fence,
-                                               .value = parallel_delivery.standalone_depth_value};
-    const auto& guides = parallel_delivery.standalone_estimate;
-    Check(depth_done && depth_done.fence.Get() != prefix.fence.Get() && depth_done.value == prefix.value
-              && parallel_delivery.fence.Get() == prefix.fence.Get() && parallel_delivery.value == prefix.value
-              && parallel_delivery.HasGuides(9, 2) && guides.motion == observation.outputs[1].Get()
-              && guides.depth == observation.outputs[2].Get() && guides.reference_sequence == 1,
-          "parallel estimate waits for the exact prefix and delivers both resources and their reference sequence");
-    // Drain the DIRECT tail so an incorrectly routed depth Signal cannot race this check.
-    Check(SUCCEEDED(gpu.queue->Signal(direct_tail.fence.Get(), direct_tail.value)), "mark the DIRECT queue tail");
-    Wait(direct_tail);
-    Wait(prefix);
-    const std::weak_ptr<backend::client::Dx12Context> active_source = parallel_delivery.context;
-    parallel.RetireCompleted(&parallel_delivery);
-    Check(depth_done.fence->GetCompletedValue() == 0 && !active_source.expired() && parallel.slots[0] != nullptr
-              && parallel.slots[0]->source == parallel_delivery.context && parallel_delivery.HasGuides(9, 2),
-          "completed graphics prefix cannot retire the pending depth context or delivery");
-    Check(SUCCEEDED(depth_gate.fence->Signal(1)), "release the compute depth gate");
-    Wait(depth_done);
-    parallel.RetireCompleted(&parallel_delivery);
-    Check(active_source.expired() && !parallel_delivery.HasGuides(9, 2), "both completed fences retire the parallel guide source");
   }
   ComPtr<ID3D12InfoQueue> info;
   if (debug != nullptr && SUCCEEDED(gpu.device.As(&info))) {

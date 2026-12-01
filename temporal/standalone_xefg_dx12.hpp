@@ -266,7 +266,6 @@ struct Receipt {
   uint64_t first_read_value = 0;
   bool color_read_submitted = false;
   bool resources_tagged = false;
-  bool depth_producer_ordered = false;
   bool depth_pair_available = true;
   bool interpolation_enabled = false;
   bool present_status_valid = false;
@@ -807,8 +806,6 @@ class Window {
       if (FAILED(wait_result)) {
         prepared.Record(XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE);
         interpolate = false;
-      } else {
-        prepared.depth_producer_ordered = frame.depth.producer_fence != nullptr;
       }
     }
     Resource sdk_depth = frame.depth;

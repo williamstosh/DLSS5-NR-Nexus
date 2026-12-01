@@ -100,14 +100,13 @@ struct StandaloneEstimateSlot {
 
   bool Initialize(ID3D12Device* device, uint32_t width, uint32_t height) {
     const uint64_t pixels = uint64_t{session->width} * session->height;
-    const auto list_type = session->queue->GetDesc().Type;
     depth.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     return input.Create(device, pixels * 3 * sizeof(float))
         && output.Create(device, pixels * sizeof(float))
         && session->Bind(input.resource.Get(), output.resource.Get(), &binding)
         && depth.Create(device, width, height, DXGI_FORMAT_R16_FLOAT, true)
-        && SUCCEEDED(device->CreateCommandAllocator(list_type, IID_PPV_ARGS(&allocator)))
-        && SUCCEEDED(device->CreateCommandList(0, list_type, allocator.Get(), nullptr,
+        && SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))
+        && SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
                                                  IID_PPV_ARGS(&convert)))
         && SUCCEEDED(convert->Close());
   }
@@ -179,9 +178,8 @@ struct Context {
 
   void EnableStandaloneEstimate(ID3D12CommandQueue* queue) {
     standalone_estimate_requested = true;
-    if (current_depth != nullptr || queue == nullptr || assets.empty() || body_only) return;
-    const auto type = queue->GetDesc().Type;
-    if (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COMPUTE) return;
+    if (current_depth != nullptr || queue == nullptr || assets.empty() || body_only
+        || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
     auto state = std::make_shared<CurrentDepthModel>();
     state->device = device;
     state->queue = queue;
@@ -200,24 +198,15 @@ struct Context {
     CloseHandle(worker);
   }
 
-  bool EnqueueStandaloneEstimate(const FrameDx12& input, StandaloneEstimatedGuidesDx12* result,
-                                StandaloneEstimateInputDx12* dependency = nullptr) {
+  bool EnqueueStandaloneEstimate(const FrameDx12& input, StandaloneEstimatedGuidesDx12* result) {
     *result = {};
     if (input.slot >= standalone_estimates.size()) return false;
     const auto& target = standalone_estimates[input.slot];
     if (target == nullptr || target->prepared != camera::FrameId{input.source_generation, input.source_sequence}) return false;
     target->prepared = {};
-    auto* queue = target->session->queue.Get();
-    if (dependency != nullptr) {
-      if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_COMPUTE
-          || FAILED(queue->Wait(dependency->fence, dependency->value))) return false;
-      dependency->queued = true;
-    } else if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
-      return false;
-    }
     if (!target->session->RunQueued(target->binding)) return false;
     ID3D12CommandList* lists[]{target->convert.Get()};
-    queue->ExecuteCommandLists(1, lists);
+    current_depth->queue->ExecuteCommandLists(1, lists);
     *result = {.motion = outputs[input.slot].motion.texture.Get(), .depth = target->depth.texture.Get(),
                .reference_sequence = target->reference_sequence};
     return true;
@@ -1002,10 +991,7 @@ struct Context {
       const auto cpu = [&](uint32_t index) { return D3D12_CPU_DESCRIPTOR_HANDLE{cpu_start.ptr + (base + index) * descriptor_size}; };
       const auto gpu = [&](uint32_t index) { return D3D12_GPU_DESCRIPTOR_HANDLE{gpu_start.ptr + (base + index) * descriptor_size}; };
       std::array<ID3D12Resource*, 20> sources{};
-      // The conversion can run while the graphics queue reuses scene color.
-      if (mode != 11) {
-        sources[0] = current.texture.Get();
-      }
+      sources[0] = current.texture.Get();
       if (mode == 1 || mode == 6 || mode == 9) {
         sources[1] = previous.texture.Get();
         if (mode == 1) {

@@ -81,20 +81,6 @@ extern "C" __declspec(dllexport) bool NexusTemporalEnqueueStandaloneEstimateDx12
   }
 }
 
-extern "C" __declspec(dllexport) bool NexusTemporalEnqueueStandaloneEstimateAfterDx12(
-    void* context, const backend::FrameDx12* frame, backend::StandaloneEstimateInputDx12* input,
-    backend::StandaloneEstimatedGuidesDx12* guides) noexcept {
-  if (input == nullptr || guides == nullptr) return false;
-  input->queued = false;
-  *guides = {};
-  if (context == nullptr || frame == nullptr || input->fence == nullptr || input->value == 0) return false;
-  try {
-    return static_cast<backend::dx12::Context*>(context)->EnqueueStandaloneEstimate(*frame, guides, input);
-  } catch (...) {
-    return false;
-  }
-}
-
 extern "C" __declspec(dllexport) backend::Result NexusTemporalStageNvofDx12(
     void* context, const backend::StageNvofDx12* stage, backend::NvofOutcomeDx12* outcome) noexcept {
   if (context == nullptr || stage == nullptr || stage->source == nullptr || outcome == nullptr) {

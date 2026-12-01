@@ -29763,9 +29763,6 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
         line << " sdk_present=" << submission.sdk_present.framesPresented
              << " sdk_fg_result=" << static_cast<int>(submission.sdk_present.frameGenResult);
       }
-      if (submission.depth_producer_ordered) {
-        line << " depth_producer_ordered=1";
-      }
       line << " queued_outputs=" << facts.sdk_frames_queued << " not_displayed_measurement=1]";
     }
   }
