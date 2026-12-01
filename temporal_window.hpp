@@ -95,13 +95,14 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
       if (candidate.sr_context != queue) continue;
     } else {
       if (candidate.sr_recording == nullptr || !candidate.sr_recording->commands_closed.load()
-          || !candidate.sr_recording->submitted.load()) continue;
+          || !candidate.sr_recording->submitted.load() || !candidate.observes_scene_copies
+          || candidate.completed_multiple_queues || StandaloneSceneCopySuperseded(candidate)) continue;
       std::vector<std::pair<FenceRef, uint64_t>> receipts;
       if (submission::UseSubmissionTokens(candidate.marker, &receipts) == submission::UseSubmission::kUnsubmitted) continue;
       if (!candidate.completed_fence.empty()) receipts.emplace_back(candidate.completed_fence, candidate.completed_value);
       std::shared_lock completions(queue_completion_mutex);
       const auto producer = queue_completions.find(static_cast<ID3D12CommandQueue*>(queue));
-      if (producer == queue_completions.end() || receipts.empty()
+      if (producer == queue_completions.end() || receipts.size() != 1
           || std::ranges::any_of(receipts, [&](const auto& receipt) {
                return receipt.first.fence != producer->second.fence || receipt.second == 0
                    || receipt.first->GetCompletedValue() == UINT64_MAX;
@@ -1136,7 +1137,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       if (explicit_camera) {
         const auto& delivery = stream.standalone_guides;
         stream.standalone_explicit_camera = {.camera = explicit_camera, .frame = {stream.temporal_epoch, sequence},
-            .fence = delivery.fence.Get(), .value = delivery.value, .native_depth = delivery.native_depth_source};
+            .fence = delivery.fence.Get(), .value = delivery.value, .native_depth = delivery.native_depth_source,
+            .dx12_capture_serial = native_guides->serial};
       }
     }
     return submitted;
@@ -1306,6 +1308,12 @@ inline bool PrepareIndependentWindow(
           source->buffer_generation, source->application_attempt, stream.temporal_epoch, sequence);
     };
     if (bridge_frame != nullptr ? !matches(bridge_frame) : !matches(source_frame)) return false;
+    const auto& camera = stream.standalone_explicit_camera;
+    if (source_frame != nullptr && camera.dx12_capture_serial != 0
+        && camera.frame == temporal_backend::standalone_xefg_camera::FrameId{stream.temporal_epoch, sequence}) {
+      const auto capture = std::ranges::find(present_guide_sets, camera.dx12_capture_serial, &PresentGuideSet::serial);
+      if (capture == std::end(present_guide_sets) || StandaloneSceneCopySuperseded(*capture)) return false;
+    }
   }
   const auto& early = stream.standalone_dx11_early;
   if (bridge_frame != nullptr && early.source_epoch == stream.temporal_epoch && early.source_sequence == sequence) {

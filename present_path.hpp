@@ -417,6 +417,14 @@ struct PresentBaseFrame {
   bool attempted = false;
 };
 
+struct StandaloneSceneCopy {
+  output_framerate::OutputIdentity output;
+  uintptr_t resource = 0;
+  uint64_t resource_generation = 0;
+  std::shared_ptr<submission::RecordingStatus> recording;
+  submission::QueueOrderProof retired_order;
+};
+
 struct PresentGuideSet {
   bool mixed_predecessor = false;
   ID3D12Resource* motion = nullptr;
@@ -470,6 +478,9 @@ struct PresentGuideSet {
   std::shared_ptr<submission::RecordingStatus> sr_recording;
   const void* sr_context = nullptr;
   std::shared_ptr<const StreamlineCameraFrame> streamline_camera;
+  bool observes_scene_copies = false;
+  submission::QueueOrderProof retired_scene_order;
+  std::vector<StandaloneSceneCopy> scene_copies;
   std::vector<std::pair<Microsoft::WRL::ComPtr<ID3D12Fence>, uint64_t>> standalone_readers;
 };
 
@@ -598,6 +609,7 @@ struct PresentStream {
     ID3D12Fence* fence = nullptr;  // Compared to the delivery's owned fence.
     uint64_t value = 0;
     uintptr_t native_depth = 0;
+    uint64_t dx12_capture_serial = 0;
   } standalone_explicit_camera;
   std::unique_ptr<temporal_backend::StandaloneDepthDx11> standalone_depth11;
   temporal_backend::client::Delivery temporal_body_delivery;
@@ -769,6 +781,9 @@ struct PresentRetired {
 
 inline PresentRing present_ring;
 inline PresentGuideSet present_guide_sets[kPresentGuideSets];
+// Copies can be recorded before the SR command and submitted after it.
+// Preserve replayable recordings until the submission tracker retires them.
+inline std::vector<StandaloneSceneCopy> standalone_scene_copies;
 inline uint64_t present_capture_serial = 0;
 inline std::unordered_map<const void*, PresentStream> present_streams;
 inline uint64_t present_base_epoch_serial = 0;
@@ -2106,6 +2121,9 @@ inline void StampPresentCapture(PresentGuideSet* set, const FeatureState& contra
   set->sr_recording.reset();
   set->sr_context = nullptr;
   set->streamline_camera.reset();
+  set->observes_scene_copies = false;
+  set->retired_scene_order = {};
+  set->scene_copies.clear();
   set->comparison_request = screenshot::evaluation_request;
   set->completed_fence = {};
   set->completed_value = 0;
@@ -2443,6 +2461,20 @@ inline void CapturePresentGuides(
     target->sr_sequence = source->second.sr_sequence;
     target->sr_configuration = configuration_generation.load(std::memory_order_relaxed);
     target->sr_recording = submission::ObserveRecording(command_list);
+    if (target->sr_recording != nullptr && !target->mixed_predecessor
+        && independent_fg_enabled.load(std::memory_order_relaxed) != 0
+        && standalone_xefg_frontend.load(std::memory_order_acquire) != 0) {
+      target->observes_scene_copies = InstallMixedPresentCopyHooks(command_list);
+      if (target->observes_scene_copies) {
+        submission::TrackUse(command_list, target->sr_recording.get());
+        for (const auto& copy : standalone_scene_copies) {
+          if (copy.output == target->output && copy.resource == output_resource
+              && copy.resource_generation == output_generation && copy.recording != target->sr_recording) {
+            target->scene_copies.push_back(copy);
+          }
+        }
+      }
+    }
     const auto& sl_source = streamline_output_context;
     const auto& receipt = sl_source.camera;
     if (target->sr_recording && target->native_motion_source != 0 && target->native_depth_source != 0
@@ -3557,6 +3589,19 @@ inline void CompactPresentNativeColourWritesLocked(PresentStream::NativeColour& 
 // held. Preserve ordering before the exact generation's receipts are removed.
 inline void PreservePresentColourProof(
     const void* marker, const std::vector<submission::GenerationSubmission>& submissions) {
+  std::erase_if(standalone_scene_copies, [&](const auto& copy) { return marker == copy.recording.get(); });
+  for (auto& capture : present_guide_sets) {
+    if (!capture.observes_scene_copies || capture.sr_recording == nullptr) continue;
+    if (marker == capture.marker) {
+      capture.retired_scene_order = LatestColourOrder(submissions,
+          {capture.sr_recording->list, capture.sr_recording->generation});
+    }
+    for (auto& copy : capture.scene_copies) {
+      if (marker == copy.recording.get()) {
+        copy.retired_order = LatestColourOrder(submissions, {copy.recording->list, copy.recording->generation});
+      }
+    }
+  }
   const auto last_submission = [&](std::pair<uint64_t, uint64_t> recording) {
     std::vector<std::pair<FenceRef, uint64_t>> receipts;
     for (const auto& proof : submissions) {
@@ -3606,6 +3651,19 @@ inline submission::QueueOrderProof ColourRecordingOrder(
   return (recording->completed_healthy
       && std::ranges::find(recording->completed_uses, recording.get()) != recording->completed_uses.end() ? retired_order
                                                                                                       : submission::QueueOrderProof{});
+}
+
+inline bool StandaloneSceneCopySuperseded(const PresentGuideSet& capture) {
+  if (capture.scene_copies.empty()) return false;
+  const auto source_order = ColourRecordingOrder(capture.sr_recording, capture.retired_scene_order);
+  return std::ranges::any_of(capture.scene_copies, [&](const auto& copy) {
+    if (!copy.recording->submitted.load()) return false;
+    // Copies in the SR recording were enrolled only after the SR command.
+    // Executing that recording necessarily includes the later copy.
+    if (copy.recording == capture.sr_recording) return true;
+    const auto copy_order = ColourRecordingOrder(copy.recording, copy.retired_order);
+    return !copy_order.Precedes(source_order);
+  });
 }
 
 inline std::pair<FenceRef, uint64_t> NativeColourSubmission(const PresentStream::NativeColour& color) {
@@ -4648,7 +4706,8 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       published.value = slot->value;
       if (explicit_camera) {
         stream.standalone_explicit_camera = {.camera = explicit_camera, .frame = {source_generation, source_sequence},
-            .fence = published.fence.Get(), .value = published.value, .native_depth = published.native_depth_source};
+            .fence = published.fence.Get(), .value = published.value, .native_depth = published.native_depth_source,
+            .dx12_capture_serial = guides->serial};
       } else if (shared_estimate && stream.standalone_explicit_camera.fence == shared_source.fence.Get()
                  && stream.standalone_explicit_camera.value == shared_source.value) {
         stream.standalone_explicit_camera.fence = published.fence.Get();
@@ -4868,8 +4927,12 @@ inline void ObservePresentSourceWork(ID3D12GraphicsCommandList* list, bool unkno
 
 inline void ObservePresentSourceCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* source,
                                      ID3D12Resource* destination, bool full) {
-  if (source == nullptr || destination == nullptr || SuppressCommandStateObservation()
-      || (!ObservesPresentBaseFrames() && !ObservesAdaptiveSourceDelivery())) return;
+  if (source == nullptr || destination == nullptr || SuppressCommandStateObservation()) return;
+  const bool observe_scene = independent_fg_enabled.load(std::memory_order_relaxed) != 0
+      && standalone_xefg_frontend.load(std::memory_order_acquire) != 0
+      && !temporal_backend::IsCameraNeutralCommandsDx12(list);
+  const bool observe_base = ObservesPresentBaseFrames() || ObservesAdaptiveSourceDelivery();
+  if (!observe_scene && !observe_base) return;
   const auto input = renodx::utils::directx::NativeIdentity(source);
   const auto output = renodx::utils::directx::NativeIdentity(destination);
   if (input == nullptr || output == nullptr || input == output) return;
@@ -4881,10 +4944,45 @@ inline void ObservePresentSourceCopy(ID3D12GraphicsCommandList* list, ID3D12Reso
   if (!HoldingRuntimeLock()) {
     lock.emplace(runtime_mutex);
   }
-  if (output_owner) {
+  if (observe_scene && output_owner) {
+    const auto frontend = standalone_xefg_frontend.load(std::memory_order_acquire);
+    const auto standalone_owner = output_framerate::MatchNativeSwapchain(frontend);
+    if (output_owner == standalone_owner) {
+      const auto resource = reinterpret_cast<uintptr_t>(output);
+      const auto generation = AdaptiveResourceGeneration(destination);
+      const auto recording = submission::ObserveRecording(list);
+      if (generation != 0 && recording != nullptr) {
+        const StandaloneSceneCopy observed{.output = output_owner, .resource = resource,
+            .resource_generation = generation, .recording = recording};
+        const auto enroll = [&](auto* copies) {
+          if (std::ranges::none_of(*copies, [&](const auto& copy) {
+                return copy.recording == recording && copy.resource == resource && copy.resource_generation == generation;
+              })) {
+            copies->push_back(observed);
+          }
+        };
+        enroll(&standalone_scene_copies);
+        submission::TrackUse(list, recording.get());
+        const auto stream = std::ranges::find_if(present_streams, [frontend](const auto& entry) {
+          return entry.second.temporal_frontend == frontend;
+        });
+        for (auto& capture : present_guide_sets) {
+          if (!capture.observes_scene_copies || capture.d3d11 || capture.sr_recording == nullptr
+              || capture.output != output_owner || capture.sr_source.resource != resource
+              || capture.sr_source.resource_generation != generation
+              || (stream != present_streams.end() && capture.captured_ns <= stream->second.standalone_source_begin_ns)) continue;
+          std::erase_if(capture.scene_copies, [](const auto& copy) {
+            return copy.recording->closed.load() && !copy.recording->submitted.load();
+          });
+          enroll(&capture.scene_copies);
+        }
+      }
+    }
+  }
+  if (observe_base && output_owner) {
     ObserveOrdinaryPresentProducerLocked(output, list);
   }
-  if (!watched) return;
+  if (!observe_base || !watched) return;
   const auto recording = submission::RecordingIdentity(list);
   PresentStream* target = nullptr;
   for (auto& [_, stream] : present_streams) {
