@@ -164,22 +164,24 @@ void StartRuntime(const AddonApi& addon, VulkanDevice* device) {
           && host.events[Event::init_effect_runtime].size() == 2
           && host.events[Event::destroy_effect_runtime].size() == 1
           && host.events[Event::present].size() == 2
-          && host.events[Event::reshade_present].size() == 2
+          && host.events[Event::reshade_present].size() == 4
+          && host.events[Event::reshade_overlay].size() == 1
           && host.overlays.size() == 1,
-      "expected one copy of each device, runtime, present and overlay callback");
+      "expected the device, runtime, present and permanent host GUI callbacks");
   uint64_t before = 0;
   Check(addon.read_callbacks(&before) == 0, "previous runtime still registered");
   Dispatch<Event::init_device>(device);
   for (const auto event : VULKAN_DEVICE_EVENTS) {
     Check(host.events[event].size() == 1, "Vulkan device callback missing or duplicated after init_device");
   }
-  // With no effect runtime walking the overlay callback list, Present can
-  // register the HUD for the pending notice without a real surface or ImGui.
-  Check(!host.events.contains(Event::reshade_overlay), "HUD callback registered before it was needed");
+  // Present adds the pending update HUD beside the permanent host GUI
+  // callback, without needing a real effect runtime or ImGui.
+  const auto host_overlay = host.events.at(Event::reshade_overlay).front();
   addon.request_hud();
   Present();
-  const auto hud = host.events[Event::reshade_overlay];
-  Check(hud.size() == 1, "HUD callback missing or duplicated on first eligible present");
+  const auto hud = host.events.at(Event::reshade_overlay);
+  Check(hud.size() == 2 && std::count(hud.begin(), hud.end(), host_overlay) == 1,
+      "pending update HUD did not add exactly one distinct overlay beside the host GUI");
   addon.request_hud();
   Present();
   Check(host.events.at(Event::reshade_overlay) == hud, "second eligible present changed the HUD registration");
