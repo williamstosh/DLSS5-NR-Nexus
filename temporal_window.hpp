@@ -1079,7 +1079,7 @@ inline void UpdateDxgiFfxPacing(IDXGISwapChain4* chain, uint64_t generation) {
 
 inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_generation,
     const temporal_backend::WindowReceiptDx12& receipt, HRESULT result,
-    std::optional<uint64_t> submitted_id, double displayed_fps) noexcept {
+    std::optional<uint64_t> submitted_id, double displayed_fps, int64_t display_age_ns, int64_t display_query_ns) noexcept {
   if (frontend == 0) return;
   GuardHook([&] {
     RuntimeLock lock(runtime_mutex);
@@ -1102,7 +1102,7 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
     const auto now = SteadyNowNs();
     if (result == S_OK) ++cadence.application_presents;
     cadence.submitted.Observe(submitted_id, now, false);
-    cadence.displayed = {.measured_ns = (displayed_fps > 0. ? now : 0), .fps = displayed_fps};
+    cadence.displayed.PublishDisplay(displayed_fps, display_age_ns, display_query_ns);
     if (status == WindowResult::REPEATED) {
       // A re-presented source counts as a native accepted base, not as
       // generation evidence. It does not change the last source status.
@@ -1144,6 +1144,7 @@ inline void AfterIndependentWindowFrame(
       || result == DXGI_ERROR_WAS_STILL_DRAWING) return;
   std::optional<uint64_t> submitted_id;
   double displayed_fps = 0.;
+  int64_t display_age_ns = -1, display_query_ns = 0;
   uint32_t engine = UINT32_MAX;
   UINT size = sizeof(engine);
   HWND window = nullptr;
@@ -1161,13 +1162,16 @@ inline void AfterIndependentWindowFrame(
         std::shared_lock lock(temporal_backend::client::modules.mutex);
         module = temporal_backend::client::modules.current;
       }
-      if (module != nullptr && module->read_displayed_rate_dxgi != nullptr) {
-        displayed_fps = module->read_displayed_rate_dxgi(source->application, window, source->buffer_generation);
+      if (module != nullptr && module->read_displayed_sample_dxgi != nullptr) {
+        // Only age crosses the ABI; measure our epoch before the call so
+        // waiting for the provider cannot artificially extend freshness.
+        display_query_ns = SteadyNowNs();
+        displayed_fps = module->read_displayed_sample_dxgi(source->application, window, source->buffer_generation, &display_age_ns);
       }
     }
   }
   PublishIndependentWindowFrame(reinterpret_cast<uintptr_t>(source->application), source->buffer_generation,
-                                *receipt, result, submitted_id, displayed_fps);
+                                *receipt, result, submitted_id, displayed_fps, display_age_ns, display_query_ns);
 }
 
 inline constexpr wchar_t INDEPENDENT_XEFG_DX12_DLL[] = L"libxess_fg.dll";

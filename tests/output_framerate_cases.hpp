@@ -123,6 +123,22 @@ void RunOutputFramerateCases(const Check& check) {
           && sample.Read({}, 7, start, lag) == nullptr,
         "resize, changed configuration, and cleared owner cannot reuse display FPS");
   }
+  {
+    rate::PresenterCadence cadence;
+    cadence.displayed.PublishDisplay(90., 0, start);
+    cadence.displayed.PublishDisplay(90., 700'000'000, start + 700'000'000);
+    check(cadence.displayed.measured_ns == start && cadence.displayed.Read(start + 750'000'001) == 0.,
+        "republishing retained physical FPS cannot extend its original expiration");
+    cadence.displayed.PublishDisplay(93., 10'000'000, start + 800'000'000);
+    check(cadence.displayed.Read(start + 850'000'000) == 93., "genuine new physical sample renews publication");
+    cadence.displayed.PublishDisplay(0., -1, start + 810'000'000);
+    check(cadence.displayed.Read(start + 810'000'000) == 0., "occlusion or invalid physical identity withdraws displayed FPS");
+    cadence.displayed.PublishDisplay(93., rate::PresenterCadence::STALE_NS + 1, start + 850'000'000);
+    check(cadence.displayed.Read(start + 850'000'000) == 0., "expired publication cannot revive display FPS");
+    cadence.displayed.PublishDisplay(96., 0, start + 900'000'000);
+    cadence = {.application_generation = 2};
+    check(cadence.displayed.Read(start + 900'000'001) == 0., "new application generation clears the old published measurement");
+  }
   rate::Stream stream;
   for (int64_t index = 0; index <= 200; ++index) {
     stream.Observe(rate::Source::XEFG_STATUS, 1, 2, start + index * step, 3, 4, 3);

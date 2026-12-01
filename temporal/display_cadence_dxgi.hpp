@@ -22,7 +22,8 @@ class VisibleDisplayCadence {
  public:
   ~VisibleDisplayCadence() { Stop(); }
 
-  double Renew(IDXGISwapChain* chain, HWND window, uint64_t generation) {
+  double Renew(IDXGISwapChain* chain, HWND window, uint64_t generation, int64_t* sample_age_ns = nullptr) {
+    if (sample_age_ns != nullptr) *sample_age_ns = -1;
     if (chain == nullptr || window == nullptr || generation == 0) return 0.;
     const auto now = Clock::now();
     std::unique_lock lock(mutex_);
@@ -39,7 +40,10 @@ class VisibleDisplayCadence {
     wake_.notify_one();
     LARGE_INTEGER now_qpc{};
     if (!QueryPerformanceCounter(&now_qpc)) return 0.;
-    return cadence_.Read(now_qpc.QuadPart, frequency_);
+    const auto now_ns = output_framerate::NativeDisplayCadence::ClockNs(now_qpc.QuadPart, frequency_);
+    const auto fps = cadence_.samples.Read(now_ns);
+    if (fps > 0. && sample_age_ns != nullptr) *sample_age_ns = now_ns - cadence_.samples.measured_ns;
+    return fps;
   }
 
   // The frontend owns the borrowed chain; it stops observation before

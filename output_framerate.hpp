@@ -78,6 +78,15 @@ struct PresenterCadence {
     double Read(int64_t now) const {
       return (measured_ns != 0 && now >= measured_ns && now - measured_ns <= STALE_NS ? fps : 0.);
     }
+
+    // The companion reports sample age, not its clock's absolute epoch.
+    void PublishDisplay(double rate, int64_t age_ns, int64_t query_start_ns) {
+      *this = {};
+      if (std::isfinite(rate) && rate > 0. && age_ns >= 0 && age_ns <= STALE_NS && query_start_ns > age_ns) {
+        measured_ns = query_start_ns - age_ns;
+        fps = rate;
+      }
+    }
   };
   // The live presenter reports actual accepted output ordinals or a pair of
   // role counts. Compare with accepted bases over the same observation window,

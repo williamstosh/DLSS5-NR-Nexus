@@ -349,9 +349,9 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   }
 
 #ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
-  double ReadDisplayedRate(HWND window, uint64_t application_generation) {
+  double ReadDisplayedRate(HWND window, uint64_t application_generation, int64_t* sample_age_ns = nullptr) {
     if (swapchain == nullptr || application_generation != generation.load(std::memory_order_relaxed)) return 0.;
-    return display_cadence.Renew(swapchain.Get(), window, application_generation);
+    return display_cadence.Renew(swapchain.Get(), window, application_generation, sample_age_ns);
   }
 
   backend::ffx_pacing::Result ApplyFfxPacing(uint64_t application_generation,

@@ -240,10 +240,10 @@ class Frontend final : public IDXGISwapChain4 {
     }
   }
 
-  double ReadDisplayedRate(HWND window, uint64_t application_generation) {
+  double ReadDisplayedRate(HWND window, uint64_t application_generation, int64_t* sample_age_ns = nullptr) {
     std::shared_lock lock(frame_mutex);
     if (window != window_handle || physical == nullptr || resizing || application_generation != generation) return 0.;
-    return display_cadence.Renew(physical.Get(), window, application_generation);
+    return display_cadence.Renew(physical.Get(), window, application_generation, sample_age_ns);
   }
 
   void ConfigureCallbacks(const Dx11Callbacks& information) {

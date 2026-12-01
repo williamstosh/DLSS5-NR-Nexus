@@ -216,8 +216,9 @@ extern "C" __declspec(dllexport) backend::ffx_pacing::Result NexusTemporalApplyF
   return receipt->result;
 }
 
-extern "C" __declspec(dllexport) double NexusTemporalReadDisplayedRateDxgi(
-    IDXGISwapChain4* frontend, HWND window, uint64_t generation) noexcept {
+extern "C" __declspec(dllexport) double NexusTemporalReadDisplayedSampleDxgi(
+    IDXGISwapChain4* frontend, HWND window, uint64_t generation, int64_t* sample_age_ns) noexcept {
+  if (sample_age_ns != nullptr) *sample_age_ns = -1;
   namespace dxgi = renodx::addons::dlss5::temporal_dxgi;
   namespace dx11 = backend::dx11_frontend;
   if (frontend == nullptr || window == nullptr || generation == 0) return 0.;
@@ -225,17 +226,22 @@ extern "C" __declspec(dllexport) double NexusTemporalReadDisplayedRateDxgi(
     {
       std::shared_lock lock(dx11::frontends_mutex);
       if (dx11::frontends.contains(frontend)) {
-        return static_cast<dx11::Frontend*>(frontend)->ReadDisplayedRate(window, generation);
+        return static_cast<dx11::Frontend*>(frontend)->ReadDisplayedRate(window, generation, sample_age_ns);
       }
     }
     auto& registry = dxgi::frontend_registry;
     std::shared_lock lock(registry.mutex);
     if (std::find(registry.objects.begin(), registry.objects.end(), frontend) != registry.objects.end()) {
-      return static_cast<dxgi::FrontendDx12*>(frontend)->ReadDisplayedRate(window, generation);
+      return static_cast<dxgi::FrontendDx12*>(frontend)->ReadDisplayedRate(window, generation, sample_age_ns);
     }
   } catch (...) {
   }
   return 0.;
+}
+
+extern "C" __declspec(dllexport) double NexusTemporalReadDisplayedRateDxgi(
+    IDXGISwapChain4* frontend, HWND window, uint64_t generation) noexcept {
+  return NexusTemporalReadDisplayedSampleDxgi(frontend, window, generation, nullptr);
 }
 
 extern "C" __declspec(dllexport) void NexusTemporalRetainFrontendModule() noexcept {

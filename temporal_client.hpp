@@ -46,7 +46,7 @@ struct Module {
   DiscardCameraDx12Fn discard_camera = nullptr;
   DestroyDx12Fn destroy = nullptr;
   temporal_dxgi::WindowFunctions window;
-  double (*read_displayed_rate_dxgi)(IDXGISwapChain4*, HWND, uint64_t) noexcept = nullptr;
+  double (*read_displayed_sample_dxgi)(IDXGISwapChain4*, HWND, uint64_t, int64_t*) noexcept = nullptr;
   ffx_pacing::Result (*apply_ffx_pacing_dxgi)(IDXGISwapChain4*, uint64_t, const ffx_pacing::Settings*, ffx_pacing::Receipt*) noexcept = nullptr;
   ffx_pacing::Result (*apply_ffx_pacing_vk)(void*, uint64_t, const ffx_pacing::Settings*, ffx_pacing::Receipt*) noexcept = nullptr;
   temporal_dxgi::CreateFrontendDx12Fn create_frontend12 = nullptr;
@@ -141,8 +141,8 @@ inline void Load() {
       .query = reinterpret_cast<QueryWindowDx12Fn>(symbol("NexusTemporalQueryWindowDx12")),
       .destroy = reinterpret_cast<DestroyWindowDx12Fn>(symbol("NexusTemporalDestroyWindowDx12")),
       .present = reinterpret_cast<PresentWindowDx12Fn>(symbol("NexusTemporalPresentWindowDx12"))};
-  candidate->read_displayed_rate_dxgi = reinterpret_cast<decltype(Module::read_displayed_rate_dxgi)>(
-      symbol("NexusTemporalReadDisplayedRateDxgi"));
+  candidate->read_displayed_sample_dxgi = reinterpret_cast<decltype(Module::read_displayed_sample_dxgi)>(
+      symbol("NexusTemporalReadDisplayedSampleDxgi"));
   candidate->apply_ffx_pacing_dxgi = reinterpret_cast<decltype(Module::apply_ffx_pacing_dxgi)>(symbol("NexusTemporalApplyFfxPacingDxgi"));
   candidate->apply_ffx_pacing_vk = reinterpret_cast<decltype(Module::apply_ffx_pacing_vk)>(symbol("NexusTemporalApplyFfxPacingVulkan"));
   candidate->create_frontend11 = reinterpret_cast<CreateFrontendDx11Fn>(symbol("NexusTemporalCreateFrontendDx11"));
