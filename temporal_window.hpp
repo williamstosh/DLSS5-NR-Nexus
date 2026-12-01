@@ -670,6 +670,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         for (size_t index = 0; index < std::min<size_t>(observed_views.size(), 4); ++index) {
           message << " viewport" << index << '=' << observed_views[index].viewport.width << 'x' << observed_views[index].viewport.height
                   << " depth_resource" << index << '=' << observed_views[index].depth_resource
+                  << " depth_identity" << index << '=' << StandaloneDepthIdentity(observed_views[index].depth_resource)
                   << " depth_view" << index << '=' << observed_views[index].depth_view;
         }
         message << " native_jitter_known=" << native_jitter_known << " native_depth_source=" << native_depth_source;
