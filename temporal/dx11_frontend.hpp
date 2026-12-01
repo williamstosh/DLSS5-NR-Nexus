@@ -746,7 +746,10 @@ class Frontend final : public IDXGISwapChain4 {
     if (!lock.owns_lock() || frame_active || resizing || pending
         || scene == nullptr || layer == nullptr || layer == scene
         || application_buffers.empty() || application_buffers[0].texture.Get() != scene
-        || description.SampleDesc.Count != 1 || expand_bgra
+        || description.SampleDesc.Count != 1
+        || (expand_bgra && (description.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                            || physical_description.Format != DXGI_FORMAT_R8G8B8A8_UNORM
+                            || color_space != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))
         || !((physical_description.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
               && color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
              || (physical_description.Format == DXGI_FORMAT_R10G10B10A2_UNORM
@@ -787,7 +790,14 @@ class Frontend final : public IDXGISwapChain4 {
     if (prior_reader != 0 && FAILED(context11->Wait(completed11.Get(), prior_reader))) return false;
     // Only the SDK layer is packed. ReShade still composites its original
     // FP16 layer into the application buffer before the final B copy.
-    CopyUnpredicated(host_gui_scene.image11.Get(), scene);
+    if (expand_bgra) {
+      // Use the same UNORM channel conversion as the closed application B.
+      // This snapshot must precede the host's blend into the logical buffer.
+      CopyUnpredicated(raw_color.Get(), scene);
+      DrawColor(host_gui_scene, raw_view.Get(), 0, nullptr);
+    } else {
+      CopyUnpredicated(host_gui_scene.image11.Get(), scene);
+    }
     if (ffx) {
       CopyUnpredicated(host_gui_layer.image11.Get(), layer);
     } else {

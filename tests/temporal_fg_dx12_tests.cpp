@@ -491,14 +491,19 @@ int wmain(int count, wchar_t** arguments) {
     const auto instance = GetModuleHandleW(nullptr);
     const WNDCLASSW window_class{.lpfnWndProc = DefWindowProcW, .hInstance = instance, .lpszClassName = L"NexusTemporalNativeWindow"};
     RegisterClassW(&window_class);
-    if (std::wstring_view(arguments[1]) == L"--dx11-hdr-gui-pack") {
+    const auto gui_mode = std::wstring_view(arguments[1]);
+    if (gui_mode == L"--dx11-hdr-gui-pack" || gui_mode == L"--dx11-bgra-gui-pack") {
       constexpr UINT width = 64, height = 96;
-      constexpr auto format = DXGI_FORMAT_R10G10B10A2_UNORM;
-      constexpr auto domain = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+      const bool bgra = gui_mode == L"--dx11-bgra-gui-pack";
+      const auto format = (bgra ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R10G10B10A2_UNORM);
+      const auto app_format = (bgra ? DXGI_FORMAT_B8G8R8A8_UNORM : format);
+      const auto domain = (bgra ? DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
       struct GuiProbe {
         Observations samples;
         ComPtr<IDXGISwapChain4> physical;
-        ComPtr<ID3D12Resource> ui;
+        ComPtr<ID3D12Resource> ui, clean;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        DXGI_COLOR_SPACE_TYPE domain = DXGI_COLOR_SPACE_CUSTOM;
         ComPtr<ID3D12CommandAllocator> allocator;
         ComPtr<ID3D12GraphicsCommandList> commands;
         ID3D12CommandQueue* queue = nullptr;
@@ -506,7 +511,9 @@ int wmain(int count, wchar_t** arguments) {
         backend::WindowResult presented = backend::WindowResult::FAILED;
       } probe;
       probe.queue = queue.Get();
-      probe.samples.frames.resize(2);
+      probe.format = format;
+      probe.domain = domain;
+      probe.samples.frames.resize(3);
       const D3D12_HEAP_PROPERTIES read_heap{.Type = D3D12_HEAP_TYPE_READBACK};
       const D3D12_RESOURCE_DESC row{
           .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = width * 4, .Height = 1,
@@ -538,17 +545,22 @@ int wmain(int count, wchar_t** arguments) {
             auto* probe = static_cast<GuiProbe*>(owner);
             ++probe->prepared;
             if (!frame->enabled || frame->complete_base == nullptr || frame->final_color == frame->complete_base
-                || frame->ui == nullptr || frame->complete_base->GetDesc().Format != DXGI_FORMAT_R10G10B10A2_UNORM
+                || frame->ui == nullptr || frame->complete_base->GetDesc().Format != probe->format
                 || frame->ui->GetDesc().Format != frame->complete_base->GetDesc().Format
                 || frame->producer_fence == nullptr || frame->producer_value == 0
-                || frame->color_space != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+                || frame->color_space != probe->domain || frame->final_color->GetDesc().Format != probe->format) {
               return backend::WindowResult::FAILED;
             }
             probe->ui = frame->ui;
+            probe->clean = frame->final_color;
             receipt->result = backend::WindowResult::READY;
             return receipt->result;
           },
-          .disable = +[](void* owner) noexcept { static_cast<GuiProbe*>(owner)->ui.Reset(); },
+          .disable = +[](void* owner) noexcept {
+            auto* probe = static_cast<GuiProbe*>(owner);
+            probe->ui.Reset();
+            probe->clean.Reset();
+          },
           .observe_present = +[](void*, HRESULT) noexcept {},
           .begin_resize = +[](void*) noexcept {},
           .end_resize = +[](void*, DXGI_COLOR_SPACE_TYPE) noexcept { return backend::WindowResult::READY; },
@@ -566,11 +578,14 @@ int wmain(int count, wchar_t** arguments) {
             if (probe->ui != nullptr) {
               const backend::WindowObservationDx12 ui_read{.commands = probe->commands.Get(), .color = probe->ui.Get()};
               Observe(&ui_read, &probe->samples);
+              const backend::WindowObservationDx12 clean_read{.commands = probe->commands.Get(), .color = probe->clean.Get()};
+              Observe(&clean_read, &probe->samples);
             }
             if (FAILED(probe->commands->Close())) return E_FAIL;
             ID3D12CommandList* reads[]{probe->commands.Get()};
             probe->queue->ExecuteCommandLists(1, reads);
             probe->ui.Reset();
+            probe->clean.Reset();
             probe->presented = receipt->result;
             return S_OK;
           }};
@@ -582,7 +597,7 @@ int wmain(int count, wchar_t** arguments) {
       hwnd = CreateWindowExW(0, window_class.lpszClassName, L"DX11 HDR GUI pack fixture", WS_POPUP,
                              0, 0, width, height, nullptr, nullptr, instance, nullptr);
       require(hwnd != nullptr, "HDR GUI hidden test window");
-      const DXGI_SWAP_CHAIN_DESC1 description{.Width = width, .Height = height, .Format = format, .SampleDesc = {1, 0},
+      const DXGI_SWAP_CHAIN_DESC1 description{.Width = width, .Height = height, .Format = app_format, .SampleDesc = {1, 0},
                                               .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2,
                                               .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
                                               .AlphaMode = DXGI_ALPHA_MODE_IGNORE};
@@ -640,9 +655,12 @@ int wmain(int count, wchar_t** arguments) {
       require(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&read_completed))), "HDR GUI readback fence");
       const std::unique_ptr<void, decltype(&CloseHandle)> completed(CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle);
       require(completed != nullptr, "HDR GUI readback event");
-      const auto pack = [](uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
-        return r | (g << 10) | (b << 20) | (a << 30);
+      const auto pack = [bgra](uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
+        return (bgra ? r | (g << 8) | (b << 16) | (a << 24)
+                     : r | (g << 10) | (b << 20) | (a << 30));
       };
+      const uint32_t max_rgb = (bgra ? 255 : 1023), max_alpha = (bgra ? 255 : 3);
+      const uint32_t r = (bgra ? 192 : 768), g = (bgra ? 160 : 640), b = (bgra ? 128 : 512);
       const auto check_row = [&](uint32_t index, uint32_t wanted, const char* message) {
         auto& sample = probe.samples.frames[index];
         const D3D12_RANGE range{0, width * 4};
@@ -653,7 +671,7 @@ int wmain(int count, wchar_t** arguments) {
         sample.pixels->Unmap(0, nullptr);
         require(matches, message);
       };
-      const std::vector<uint32_t> background(width * height, pack(768, 640, 512, 3));
+      const std::vector<uint32_t> background(width * height, bgra ? pack(b, g, r, max_alpha) : pack(r, g, b, max_alpha));
       const D3D11_VIEWPORT viewport{0.f, 0.f, float(width), float(height), 0.f, 1.f};
       for (uint32_t attempt = 0; attempt < 3; ++attempt) {
         const bool captured = attempt != 1;
@@ -702,22 +720,27 @@ int wmain(int count, wchar_t** arguments) {
         require(SUCCEEDED(queue->Signal(read_completed.Get(), read_value))
                     && SUCCEEDED(read_completed->SetEventOnCompletion(read_value, completed.get()))
                     && WaitForSingleObject(completed.get(), 10000) == WAIT_OBJECT_0
-                    && probe.samples.count == (captured ? 2u : 1u), "HDR GUI consumer readback completion");
+                    && probe.samples.count == (captured ? 3u : 1u), "HDR GUI consumer readback completion");
         const float keep = 1.f - layer_color[3];
-        check_row(0, pack(std::lround(layer_color[0] * 1023 + 768 * keep),
-                          std::lround(layer_color[1] * 1023 + 640 * keep),
-                          std::lround(layer_color[2] * 1023 + 512 * keep), 3),
-                  "HDR complete B lost the original FP16 blend");
+        check_row(0, pack(std::lround(layer_color[0] * max_rgb + r * keep),
+                          std::lround(layer_color[1] * max_rgb + g * keep),
+                          std::lround(layer_color[2] * max_rgb + b * keep), max_alpha),
+                  "complete B lost the original FP16 host blend");
         if (captured) {
-          check_row(1, pack(std::lround(layer_color[0] * 1023), std::lround(layer_color[1] * 1023),
-                            std::lround(layer_color[2] * 1023), std::lround(layer_color[3] * 3)),
-                    "HDR SDK UI pixels are not the expected premultiplied R10 layer");
+          check_row(1, pack(std::lround(layer_color[0] * max_rgb), std::lround(layer_color[1] * max_rgb),
+                            std::lround(layer_color[2] * max_rgb), std::lround(layer_color[3] * max_alpha)),
+                    "SDK UI pixels are not the expected premultiplied layer");
+          check_row(2, pack(r, g, b, max_alpha), "SDK clean color swizzled RGB or included the host UI");
         }
       }
       frontend.Reset();
       DestroyWindow(hwnd);
       hwnd = nullptr;
-      std::cout << "DX11_HDR_GUI_PACK exact_r10_b=3 packed_ui=2 base_only_fallback=1 recovered=1\n";
+      if (bgra) {
+        std::cout << "DX11_BGRA_GUI_PACK exact_rgba_b=3 clean_rgb=2 packed_ui=2 base_only_fallback=1 recovered=1\n";
+      } else {
+        std::cout << "DX11_HDR_GUI_PACK exact_r10_b=3 packed_ui=2 base_only_fallback=1 recovered=1\n";
+      }
       return 0;
     }
     constexpr uint32_t width = 512, height = 288;
