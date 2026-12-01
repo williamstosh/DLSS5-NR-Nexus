@@ -79,7 +79,9 @@ int wmain(int argc, wchar_t** argv) {
         .create = reinterpret_cast<backend::CreateDx12Fn>(GetProcAddress(module, "NexusTemporalCreateDx12")),
         .record = reinterpret_cast<backend::RecordDx12Fn>(GetProcAddress(module, "NexusTemporalRecordDx12")),
         .commit = reinterpret_cast<backend::CommitDx12Fn>(GetProcAddress(module, "NexusTemporalCommitDx12")),
-        .destroy = reinterpret_cast<backend::DestroyDx12Fn>(GetProcAddress(module, "NexusTemporalDestroyDx12"))};
+        .destroy = reinterpret_cast<backend::DestroyDx12Fn>(GetProcAddress(module, "NexusTemporalDestroyDx12")),
+        .record_motion_source = reinterpret_cast<backend::RecordWithMotionSourceDx12Fn>(
+            GetProcAddress(module, "NexusTemporalRecordWithMotionSourceDx12"))};
     std::ifstream stream(argv[2], std::ios::binary);
     const std::vector<char> shader((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
     if (shader.empty()) throw std::runtime_error("production shader missing");
@@ -90,7 +92,15 @@ int wmain(int argc, wchar_t** argv) {
     Image depth(context, VK_FORMAT_R16_SFLOAT, extent);
     Buffer upload(context, extent.width * extent.height * 4);
     Buffer readback(context, extent.width * extent.height * 4);
-    const bool compare_native = argc > 4 && std::wstring_view(argv[4]) == L"mixed-native";
+    const bool dual_motion = argc > 4 && std::wstring_view(argv[4]) == L"dual-motion";
+    const bool compare_native = dual_motion || (argc > 4 && std::wstring_view(argv[4]) == L"mixed-native");
+    std::unique_ptr<Image> estimated;
+    std::unique_ptr<Buffer> estimated_readback;
+    if (dual_motion) {
+      if (api.record_motion_source == nullptr) throw std::runtime_error("actual motion provenance API missing");
+      estimated = std::make_unique<Image>(context, VK_FORMAT_R16G16_SFLOAT, extent);
+      estimated_readback = std::make_unique<Buffer>(context, extent.width * extent.height * 4);
+    }
     std::unique_ptr<Buffer> source_motion, source_depth;
     if (compare_native) {
       source_motion = std::make_unique<Buffer>(context, uint64_t{extent.width} * extent.height * 8);
@@ -120,6 +130,15 @@ int wmain(int argc, wchar_t** argv) {
       VkImageLayout color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
       bool depth_ready = false;
       bool estimated_motion_native_depth = false, native_motion_estimated_depth = false;
+      vk::Guides dlaa_target;
+      if (dual_motion) {
+        dlaa_target.motion = estimated->image;
+        dlaa_target.motion_view = estimated->view;
+      }
+      const auto acquire_test_motion = [](void* cookie, vk::Guides* output) noexcept {
+        *output = *static_cast<const vk::Guides*>(cookie);
+      };
+      uint32_t distinct_frames = 0;
       const uint32_t frames = argc > 3 ? 120u : 18u;
       for (uint32_t frame = 1; frame <= frames; ++frame) {
         auto* pixels = static_cast<uint32_t*>(upload.mapped);
@@ -160,7 +179,21 @@ int wmain(int argc, wchar_t** argv) {
           fields.motion_to_uv_x = 1.f / extent.width;
           fields.motion_to_uv_y = 1.f / extent.height;
         }
-        const auto result = estimator.Record(source, targets, pending, true, compare_native ? &fields : nullptr);
+        const auto result = estimator.Record(source, targets, pending, true, compare_native ? &fields : nullptr,
+            nullptr, &dlaa_target, {}, dual_motion ? +acquire_test_motion : nullptr);
+        if (dual_motion && result.dlaa.guides.motion == estimated->image) {
+          const auto& same_frame = result.dlaa.guides;
+          if (!result.native_motion || result.motion_source != backend::MotionSourceDx12::NATIVE
+              || result.dlaa.source != backend::MotionSourceDx12::AMD_ESTIMATED
+              || same_frame.source_epoch != source.source_epoch || same_frame.source_sequence != source.source_sequence
+              || same_frame.depth != result.guides.depth || same_frame.motion == result.guides.motion) {
+            throw std::runtime_error("real native NR input and independent DLAA motion/depth are not same-frame distinct receipts");
+          }
+          dlaa_target.motion_layout = same_frame.motion_layout;
+          if (same_frame.depth_ready) ++distinct_frames;
+        } else if (dual_motion && frame == frames) {
+          throw std::runtime_error("final current dual-motion receipt missing");
+        }
         if (compare_native && frame > 12 && frame <= 24) {
           estimated_motion_native_depth |= result.guides.motion_ready && !result.native_motion && result.native_depth;
         }
@@ -187,6 +220,15 @@ int wmain(int argc, wchar_t** argv) {
       const VkBufferImageCopy copy{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {extent.width, extent.height, 1}};
       context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(context.command_buffer, motion.image,
           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &copy);
+      if (dual_motion) {
+        auto read_estimate = readable;
+        read_estimate.image = estimated->image;
+        read_estimate.oldLayout = dlaa_target.motion_layout;
+        barrier(context.command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &read_estimate);
+        context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(context.command_buffer,
+            estimated->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, estimated_readback->buffer, 1, &copy);
+      }
       Require(end(context.command_buffer), "end readback");
       const VkSubmitInfo readback_submit{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &context.command_buffer};
       Require(submit(context.queue, 1, &readback_submit, VK_NULL_HANDLE), "submit readback"); Require(idle(context.queue), "finish readback");
@@ -205,6 +247,22 @@ int wmain(int argc, wchar_t** argv) {
       std::printf("Vulkan_AMD_OF_frames=%u normalized_motion_median_pixels=%.6f depth_ready=%d\n", frames, median, depth_ready);
       const float expected = (compare_native ? 4.f : -8.f);
       if (std::abs(median - expected) > 1.f) throw std::runtime_error("Vulkan selected motion direction or scale mismatch");
+      if (dual_motion) {
+        values.clear();
+        const auto* pixels = static_cast<const uint16_t*>(estimated_readback->mapped);
+        for (uint32_t y = 24; y + 24 < extent.height; ++y) {
+          for (uint32_t x = 40; x + 40 < extent.width; ++x) {
+            values.push_back(from_half(pixels[(y * extent.width + x) * 2]) * extent.width);
+          }
+        }
+        std::ranges::sort(values);
+        const float estimated_median = values[values.size() / 2];
+        std::printf("same_frame_distinct=%u native_pixels=%.6f dlaa_estimated_pixels=%.6f\n",
+            distinct_frames, median, estimated_median);
+        if (distinct_frames == 0 || std::abs(estimated_median - (-8.f)) > 1.f) {
+          throw std::runtime_error("DLAA estimated motion must differ from retained native vectors");
+        }
+      }
       if (compare_native) {
         std::printf("Vulkan_estimated_motion_native_depth=%d native_motion_estimated_depth=%d\n",
             estimated_motion_native_depth, native_motion_estimated_depth);

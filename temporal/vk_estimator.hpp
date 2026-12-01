@@ -23,6 +23,11 @@ struct EstimatorApi {
   StageNvofWithAnalysisDx12Fn stage_nvof_analysis = nullptr;
 };
 
+struct EstimatedMotionReceipt {
+  Guides guides;
+  MotionSourceDx12 source = MotionSourceDx12::UNAVAILABLE;
+};
+
 struct EstimateReceipt {
   Guides guides;
   OutputDx12 dx12;
@@ -34,6 +39,7 @@ struct EstimateReceipt {
   bool source_submitted = false;
   bool guides_submitted = false;
   bool native_motion = false, native_depth = false;
+  EstimatedMotionReceipt dlaa;
 };
 
 struct EstimatorSlot {
@@ -57,6 +63,10 @@ struct Estimator {
     uint64_t value = 0;
   };
   RetiredContext retired;
+  RetiredContext retired_dlaa;
+  void* dlaa_context = nullptr;
+  uint64_t dlaa_generation = 0, dlaa_sequence = 0;
+  std::unique_ptr<SharedBuffer> dlaa_motion_buffer;
   VkExtent2D extent{};
   VkFormat source_format = VK_FORMAT_UNDEFINED;
   DXGI_FORMAT dx12_format = DXGI_FORMAT_UNKNOWN;
@@ -218,6 +228,8 @@ struct Estimator {
       retired = {};
     }
     if (context != nullptr) api.destroy(context);
+    if (dlaa_context != nullptr) api.destroy(dlaa_context);
+    if (retired_dlaa.native != nullptr) api.destroy(retired_dlaa.native);
     if (pool != VK_NULL_HANDLE) destroy_pool(device.native.device, pool, nullptr);
     if (event != nullptr) CloseHandle(event);
     context = nullptr; pool = VK_NULL_HANDLE; event = nullptr;
@@ -258,6 +270,7 @@ struct Estimator {
     next_value = retirement;
     retired = {.native = context, .value = retirement};
     context = replacement;
+    RetireDlaaMotion();
     create_info = requested;
     return true;
   }
@@ -266,10 +279,16 @@ struct Estimator {
   // after this exact submission proves that NR is importing estimated motion.
   using EnsureConfidenceTarget = void (*)(void*, Guides*) noexcept;
 
+  void RetireDlaaMotion() {
+    if (dlaa_context == nullptr) return;
+    retired_dlaa = {.native = std::exchange(dlaa_context, nullptr), .value = next_value};
+    dlaa_generation = dlaa_sequence = 0;
+  }
+
   EstimateReceipt Record(const Source& source, const Guides& targets, const VkPresentInfoKHR& pending,
       bool import_guides = true, const NativeGuides* native = nullptr,
       EnsureConfidenceTarget ensure_confidence = nullptr, void* confidence_owner = nullptr,
-      const NvofOptionDx12& nvof = {}) {
+      const NvofOptionDx12& nvof = {}, EnsureConfidenceTarget ensure_dlaa_motion = nullptr) {
     EstimateReceipt receipt;
     const auto cancel = [&](int*) { if (receipt.source_submitted && receipt.completion_value == 0) { failed = true; } };
     int cancellation_key = 0;
@@ -285,6 +304,13 @@ struct Estimator {
         || (slot.dx12_value != 0 && guides_ready->dx12->GetCompletedValue() < slot.dx12_value)) return receipt;
     const auto complete = guides_ready->dx12->GetCompletedValue();
     if (complete == UINT64_MAX) return receipt;
+    if (retired_dlaa.native != nullptr && complete >= retired_dlaa.value) {
+      api.destroy(retired_dlaa.native);
+      retired_dlaa = {};
+    }
+    if (ensure_dlaa_motion == nullptr) {
+      RetireDlaaMotion();
+    }
     auto transfer = std::ranges::find_if(source_transfers, [complete](const auto& candidate) {
       return candidate.read_complete <= complete;
     });
@@ -303,8 +329,30 @@ struct Estimator {
     const bool native_motion = native != nullptr && copy_buffer != nullptr
         && (!native->motion_jittered || native->jitter_known) && slot.native_motion.Ensure(&device, native->motion);
     const bool native_depth = native != nullptr && copy_buffer != nullptr && slot.native_depth.Ensure(&device, native->depth);
-    bool stage_nvof = nvof && !native_motion;
-    if (nvof && native_motion) {
+    Guides dlaa_target;
+    if (native_motion && import_guides && ensure_dlaa_motion != nullptr && api.record_motion_source != nullptr
+        && retired_dlaa.native == nullptr) {
+      ensure_dlaa_motion(confidence_owner, &dlaa_target);
+      if (dlaa_target.motion != VK_NULL_HANDLE && dlaa_target.motion != targets.motion
+          && dlaa_target.motion_view != VK_NULL_HANDLE) {
+        try {
+          if (dlaa_motion_buffer == nullptr) {
+            dlaa_motion_buffer = std::make_unique<SharedBuffer>(&device, motion_buffer->bytes);
+          }
+          if (dlaa_context == nullptr) {
+            api.create(&create_info, &dlaa_context);
+          }
+        } catch (const std::exception&) {
+          dlaa_target = {};
+        }
+      } else {
+        dlaa_target = {};
+      }
+    }
+    const bool split_motion = dlaa_target.motion != VK_NULL_HANDLE && dlaa_motion_buffer != nullptr
+        && dlaa_context != nullptr;
+    bool stage_nvof = nvof && (!native_motion || split_motion);
+    if (nvof && native_motion && !split_motion) {
       receipt.nvof = {.result = Result::UNSUPPORTED, .reason = "native_motion_preferred"};
     }
     if (stage_nvof && ((api.stage_nvof == nullptr && api.stage_nvof_tuned == nullptr) || api.discard_nvof == nullptr)) {
@@ -427,10 +475,19 @@ struct Estimator {
         .native_jitter_known = (native != nullptr && native->jitter_known),
         .native_jitter_u = (native != nullptr ? native->jitter_u : 0.f),
         .native_jitter_v = (native != nullptr ? native->jitter_v : 0.f)};
+    auto estimate_input = input;
+    estimate_input.native_motion = nullptr;
+    estimate_input.native_depth = nullptr;
+    estimate_input.motion_to_uv_x = estimate_input.motion_to_uv_y = 1.f;
+    estimate_input.motion_includes_jitter = false;
+    estimate_input.want_estimated_depth = false;  // Reuse main's matching depth plane.
+    estimate_input.reset |= (dlaa_generation != source.source_epoch || dlaa_sequence + 1 != source.source_sequence);
+    auto* nvof_context = (split_motion ? dlaa_context : context);
+    const auto& nvof_input = (split_motion ? estimate_input : input);
     bool final_commands_submitted = false;
     const auto discard = [&](const FrameDx12* frame) {
       if (!final_commands_submitted) {
-        api.discard_nvof(context, frame);
+        api.discard_nvof(nvof_context, frame);
       }
     };
     std::unique_ptr<const FrameDx12, decltype(discard)> staged(nullptr, discard);
@@ -452,11 +509,11 @@ struct Estimator {
       }
       // The original Vulkan submission already consumed the app's waits.
       // Downstream can use only the D3D12 fence for the actual captured S.
-      const StageNvofDx12 request{.source = &input, .queue = queue.Get(),
+      const StageNvofDx12 request{.source = &nvof_input, .queue = queue.Get(),
           .source_fence = guides_ready->dx12.Get(), .source_value = value,
           .shader = nvof.shader, .quality = nvof.quality};
-      staged.reset(&input);
-      receipt.nvof = DispatchNvofStage(context, api.stage_nvof, api.stage_nvof_tuned, api.stage_nvof_analysis,
+      staged.reset(&nvof_input);
+      receipt.nvof = DispatchNvofStage(nvof_context, api.stage_nvof, api.stage_nvof_tuned, api.stage_nvof_analysis,
           request, nvof, {.width = extent.width, .height = extent.height}, &receipt.nvof_settings);
       value = next_value + 1;
     }
@@ -464,6 +521,16 @@ struct Estimator {
         ? api.record_motion_source(context, &input, &receipt.dx12, &receipt.motion_source)
         : api.record(context, &input, &receipt.dx12));
     if (result != Result::READY && result != Result::WARMING) { slot.commands->Close(); return receipt; }
+    OutputDx12 estimated;
+    MotionSourceDx12 estimate_source = MotionSourceDx12::UNAVAILABLE;
+    bool recorded_estimate = false;
+    if (split_motion) {
+      const auto outcome = api.record_motion_source(dlaa_context, &estimate_input, &estimated, &estimate_source);
+      recorded_estimate = outcome == Result::READY || outcome == Result::WARMING;
+      if (!recorded_estimate && staged.get() == &estimate_input) {
+        staged.reset();
+      }
+    }
     const auto copy_guide = [&](ID3D12Resource* texture, SharedBuffer* buffer, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint) {
       D3D12_RESOURCE_BARRIER transition{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
           .Transition = {.pResource = texture, .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -482,18 +549,27 @@ struct Estimator {
       copy_guide(receipt.dx12.motion, motion_buffer.get(), motion_footprint);
       copy_guide(receipt.dx12.depth, depth_buffer.get(), depth_footprint);
     }
+    const auto is_current_estimate = [&](const OutputDx12& output, MotionSourceDx12 provider) {
+      return (provider == MotionSourceDx12::AMD_ESTIMATED || provider == MotionSourceDx12::NV_ESTIMATED)
+          && output.motion_ready && output.source_generation == source.source_epoch
+          && output.source_sequence == source.source_sequence && output.width == extent.width && output.height == extent.height;
+    };
+    const bool split_ready = recorded_estimate && is_current_estimate(estimated, estimate_source);
+    if (split_ready) {
+      copy_guide(estimated.motion, dlaa_motion_buffer.get(), motion_footprint);
+    }
+    const auto& estimate_output = (split_ready ? estimated : receipt.dx12);
+    const auto estimate_provider = (split_ready ? estimate_source : receipt.motion_source);
     Guides confidence_target;
-    const bool estimated_motion = !native_motion && receipt.dx12.motion_ready
-        && receipt.dx12.source_generation == source.source_epoch && receipt.dx12.source_sequence == source.source_sequence;
-    if (import_guides && ensure_confidence != nullptr && estimated_motion && receipt.dx12.confidence != nullptr
-        && receipt.dx12.width == extent.width && receipt.dx12.height == extent.height) {
+    if (import_guides && ensure_confidence != nullptr && is_current_estimate(estimate_output, estimate_provider)
+        && estimate_output.confidence != nullptr) {
       ensure_confidence(confidence_owner, &confidence_target);
       if (confidence_target.confidence != VK_NULL_HANDLE && confidence_target.confidence_view != VK_NULL_HANDLE) {
         try {
           if (confidence_buffer == nullptr) {
             confidence_buffer = std::make_unique<SharedBuffer>(&device, depth_buffer->bytes);
           }
-          copy_guide(receipt.dx12.confidence, confidence_buffer.get(), depth_footprint);
+          copy_guide(estimate_output.confidence, confidence_buffer.get(), depth_footprint);
         } catch (const std::exception&) {
           confidence_target = {};
         }
@@ -505,6 +581,11 @@ struct Estimator {
     const SubmittedDx12 submitted{.fence = guides_ready->dx12.Get(), .value = value,
         .source_generation = source.source_epoch, .source_sequence = source.source_sequence, .slot = slot_index};
     api.commit(context, &submitted);
+    if (recorded_estimate) {
+      api.commit(dlaa_context, &submitted);
+      dlaa_generation = source.source_epoch;
+      dlaa_sequence = source.source_sequence;
+    }
     receipt.completion_value = value;
     receipt.amd_analysis = ObserveAmdAnalysis({.width = create_info.analysis_width, .height = create_info.analysis_height},
                                                {.width = extent.width, .height = extent.height},
@@ -542,6 +623,9 @@ struct Estimator {
     };
     import_guide(targets.motion, targets.motion_layout, motion_buffer.get(), motion_footprint, 4);
     import_guide(targets.depth, targets.depth_layout, depth_buffer.get(), depth_footprint, 2);
+    if (split_ready) {
+      import_guide(dlaa_target.motion, dlaa_target.motion_layout, dlaa_motion_buffer.get(), motion_footprint, 4);
+    }
     if (confidence_target.confidence != VK_NULL_HANDLE) {
       const auto layout = (submitted_confidence == confidence_target.confidence
                                ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED);
@@ -561,8 +645,8 @@ struct Estimator {
     receipt.guides_submitted = true;
     receipt.guides = targets;
     // This receipt owns the provenance: a previous window target is never an input here.
-    receipt.guides.confidence = confidence_target.confidence;
-    receipt.guides.confidence_view = confidence_target.confidence_view;
+    receipt.guides.confidence = (split_ready ? VK_NULL_HANDLE : confidence_target.confidence);
+    receipt.guides.confidence_view = (split_ready ? VK_NULL_HANDLE : confidence_target.confidence_view);
     if (confidence_target.confidence != VK_NULL_HANDLE) {
       submitted_confidence = confidence_target.confidence;
     }
@@ -571,6 +655,17 @@ struct Estimator {
     receipt.guides.source_sequence = source.source_sequence;
     receipt.guides.motion_ready = receipt.dx12.motion_ready;
     receipt.guides.depth_ready = receipt.dx12.depth_ready;
+    if (split_ready) {
+      auto guides = receipt.guides;
+      guides.motion = dlaa_target.motion;
+      guides.motion_view = dlaa_target.motion_view;
+      guides.motion_ready = true;
+      guides.confidence = confidence_target.confidence;
+      guides.confidence_view = confidence_target.confidence_view;
+      receipt.dlaa = {.guides = guides, .source = estimate_source};
+    } else if (ensure_dlaa_motion != nullptr && is_current_estimate(receipt.dx12, receipt.motion_source)) {
+      receipt.dlaa = {.guides = receipt.guides, .source = receipt.motion_source};
+    }
     return receipt;
   }
 };

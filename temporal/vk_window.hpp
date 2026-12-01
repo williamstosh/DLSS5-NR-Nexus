@@ -115,6 +115,8 @@ struct PresentWindow {
   bool dlaa_color = false;
   std::unique_ptr<PresentTexture> color, motion, depth, neutral_motion, neutral_depth, confidence;
   vulkan_backend::Guides targets;
+  std::unique_ptr<PresentTexture> dlaa_motion;
+  VkImageLayout dlaa_motion_layout = VK_IMAGE_LAYOUT_UNDEFINED;
   // This key never crosses to NGX. The recorder only looks it up in the
   // existing per-feature bookkeeping; real Feature18 handles stay vendor-owned.
   const NVSDK_NGX_Handle* nr_key = reinterpret_cast<const NVSDK_NGX_Handle*>(this);
@@ -944,8 +946,27 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
             // Optional visibility does not change the existing motion/depth path.
           }
         };
+        const auto dlaa_motion_target = [](void* owner, vulkan_backend::Guides* target) noexcept {
+          auto* output = static_cast<PresentWindow*>(owner);
+          try {
+            if (output->dlaa_motion == nullptr) {
+              output->dlaa_motion = std::make_unique<PresentTexture>(
+                  output->motion->device, output->extent, format::r16g16_float, false);
+            }
+            target->motion = reinterpret_cast<VkImage>(output->dlaa_motion->image.handle);
+            target->motion_view = reinterpret_cast<VkImageView>(output->dlaa_motion->view.handle);
+            target->motion_layout = output->dlaa_motion_layout;
+          } catch (const std::exception&) {
+            // NR/FG still own their native motion on this output.
+          }
+        };
         receipt = window->estimator->Record(source, window->targets, request, import_guides, &native,
-                                             ((nr && estimate_nr) || dlaa_ready) ? +confidence_target : nullptr, window, nvof);
+            ((nr && estimate_nr) || dlaa_ready) ? +confidence_target : nullptr, window, nvof,
+            dlaa_ready ? +dlaa_motion_target : nullptr);
+        if (window->dlaa_motion != nullptr
+            && receipt.dlaa.guides.motion == reinterpret_cast<VkImage>(window->dlaa_motion->image.handle)) {
+          window->dlaa_motion_layout = receipt.dlaa.guides.motion_layout;
+        }
       } else if (estimate && nvof && window->estimator_unavailable) {
         receipt.nvof = {.result = temporal_backend::Result::UNSUPPORTED, .reason = "nvof_estimator_unavailable"};
       }
@@ -969,7 +990,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
           prepared.dlaa = PresentDlaaWrite{.status = {.result = native_dlaa::ResultVk::UNSUPPORTED,
               .reason = "vulkan_dlaa_estimator_unavailable"}};
         } else {
-          prepared.dlaa = window->dlaa->Record(api, source, receipt, frame_ms);
+          prepared.dlaa = window->dlaa->Record(api, source, receipt.dlaa, frame_ms);
           if (prepared.dlaa->status.native == VK_ERROR_DEVICE_LOST) {
             prepared.status = VK_ERROR_DEVICE_LOST;
             return prepared;

@@ -237,7 +237,7 @@ class NativeDlaaWindow {
   }
 
   PresentDlaaWrite Record(reshade::api::device* host, const vulkan_backend::Source& source,
-                          const vulkan_backend::EstimateReceipt& receipt, float frame_ms) {
+                          const vulkan_backend::EstimatedMotionReceipt& receipt, float frame_ms) {
     using native_dlaa::ResultVk;
     using temporal_backend::MotionSourceDx12;
     if (unresolved_ != 0 || phase_.load(std::memory_order_acquire) != Phase::LIVE) {
@@ -248,16 +248,14 @@ class NativeDlaaWindow {
       return {.status = {.result = ResultVk::UNSUPPORTED, .reason = "vulkan_dlaa_color_region_changed"}};
     }
     const auto& guides = receipt.guides;
-    if (!receipt.guides_submitted || !guides.motion_ready || !guides.depth_ready
-        || !receipt.dx12.motion_ready || !receipt.dx12.depth_ready
-        || guides.extent.width != receipt.dx12.width || guides.extent.height != receipt.dx12.height
-        || guides.source_epoch != source.source_epoch || guides.source_sequence != source.source_sequence
-        || receipt.dx12.source_generation != source.source_epoch || receipt.dx12.source_sequence != source.source_sequence) {
+    if (!guides.motion_ready || !guides.depth_ready
+        || guides.extent.width != source.extent.width || guides.extent.height != source.extent.height
+        || guides.source_epoch != source.source_epoch || guides.source_sequence != source.source_sequence) {
       return {.status = {.result = ResultVk::BUSY, .reason = "current_guides_not_ready"}};
     }
-    const auto provider = (!receipt.native_motion && receipt.motion_source == MotionSourceDx12::AMD_ESTIMATED  ? native_dlaa::EstimatedMotionVk::AMD
-                           : !receipt.native_motion && receipt.motion_source == MotionSourceDx12::NV_ESTIMATED ? native_dlaa::EstimatedMotionVk::NVOF
-                                                                                                               : native_dlaa::EstimatedMotionVk::NONE);
+    const auto provider = (receipt.source == MotionSourceDx12::AMD_ESTIMATED  ? native_dlaa::EstimatedMotionVk::AMD
+                           : receipt.source == MotionSourceDx12::NV_ESTIMATED ? native_dlaa::EstimatedMotionVk::NVOF
+                                                                              : native_dlaa::EstimatedMotionVk::NONE);
     if (provider == native_dlaa::EstimatedMotionVk::NONE) {
       return {.status = {.result = ResultVk::UNSUPPORTED, .reason = "vulkan_dlaa_no_current_estimated_motion"}};
     }
