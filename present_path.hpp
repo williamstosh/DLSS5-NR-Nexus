@@ -2205,7 +2205,7 @@ inline void PreservePresentCaptureProof(
     const void* marker, const std::vector<submission::GenerationSubmission>& submissions) {
   if (marker == native_fg_marker.load(std::memory_order_acquire)) {
     bool submitted = false;
-    for (const auto& proof : submissions) submitted |= !proof.pending && !proof.fence.empty();
+    for (const auto& proof : submissions) submitted |= proof.CanSupplyContents();
     native_fg_result.store(submitted ? fg::Result::SUBMITTED : fg::Result::FAILED, std::memory_order_release);
     if (submitted) CountNativeFgSubmission(native_fg_recording_serial.load(std::memory_order_acquire));
   }
@@ -2215,6 +2215,19 @@ inline void PreservePresentCaptureProof(
       if (auto source = features.find(set.source_handle); source != features.end()) {
         source->second.mixed_recording_discarded = true;
       }
+    }
+    return;
+  }
+  if (std::ranges::any_of(submissions, &submission::GenerationSubmission::retirement_only)) {
+    for (auto& [_, stream] : present_streams) {
+      if (stream.mixed_write_marker == marker) stream.mixed_write_ambiguous = true;
+      if (stream.mixed_copy_marker == marker) stream.mixed_copy_ambiguous = true;
+    }
+    for (auto& set : present_guide_sets) {
+      if (set.marker != marker) continue;
+      set.completed_fence = {};
+      set.completed_value = 0;
+      set.completed_multiple_queues = true;
     }
     return;
   }
@@ -3764,7 +3777,7 @@ inline submission::QueueOrderProof LatestColourOrder(
     const std::vector<submission::GenerationSubmission>& submissions, std::pair<uint64_t, uint64_t> recording) {
   submission::QueueOrderProof last;
   for (const auto& proof : submissions) {
-    if (proof.pending || proof.fence.empty() || proof.value == 0 || proof.fence->GetCompletedValue() == UINT64_MAX
+    if (!proof.CanSupplyContents() || proof.fence->GetCompletedValue() == UINT64_MAX
         || std::pair{proof.list_identity, proof.recording_generation} != recording || proof.queue_order.domain == 0
         || (last.domain != 0 && last.domain != proof.queue_order.domain)) return {};
     if (last.domain == 0 || last.Precedes(proof.queue_order)) last = proof.queue_order;
@@ -3819,7 +3832,7 @@ inline void PreservePresentColourProof(
   const auto last_submission = [&](std::pair<uint64_t, uint64_t> recording) {
     std::vector<std::pair<FenceRef, uint64_t>> receipts;
     for (const auto& proof : submissions) {
-      if (proof.pending || std::pair{proof.list_identity, proof.recording_generation} != recording) {
+      if (!proof.CanSupplyContents() || std::pair{proof.list_identity, proof.recording_generation} != recording) {
         return std::pair<FenceRef, uint64_t>{};
       }
       receipts.emplace_back(proof.fence, proof.value);

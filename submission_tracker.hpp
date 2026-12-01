@@ -76,11 +76,21 @@ struct QueueOrderProof {
 struct GenerationSubmission {
   bool pending = true;
   bool healthy_native_forward = false;
+  bool retirement_only = false;
   FenceRef fence;
+  // Zero with a fence means that only observed device removal can retire it.
   uint64_t value = 0;
   uint64_t list_identity = 0;
   uint64_t recording_generation = 0;
   QueueOrderProof queue_order;
+
+  bool CanSupplyContents() const noexcept {
+    return !pending && !retirement_only && !fence.empty() && value != 0;
+  }
+
+  bool CompletedForRetirement(uint64_t completed) const noexcept {
+    return completed == UINT64_MAX || (value != 0 && completed >= value);
+  }
 };
 
 enum class RecordingOwner : uint8_t {
@@ -552,7 +562,8 @@ inline void CompleteSubmission(
     ID3D12Fence* fence,
     uint64_t value,
     QueueOrderProof queue_order = {},
-    bool healthy_native_forward = false) {
+    bool healthy_native_forward = false,
+    bool retirement_only = false) {
   if (pending.empty()) return;
   std::lock_guard<std::mutex> lock(tracker_mutex);
   for (const PendingSubmission& reservation : pending) {
@@ -566,6 +577,7 @@ inline void CompleteSubmission(
     if (!submission.pending) continue;
     submission.pending = false;
     submission.healthy_native_forward = healthy_native_forward;
+    submission.retirement_only = retirement_only;
     submission.fence = FenceRef(fence);
     submission.value = value;
     submission.queue_order = queue_order;
@@ -601,7 +613,7 @@ inline size_t PruneCompletedGenerations(
           }
           const uint64_t completed = submission.fence->GetCompletedValue();
           device_removed &= completed == UINT64_MAX;
-          if (completed != UINT64_MAX && completed < submission.value) {
+          if (!submission.CompletedForRetirement(completed)) {
             done = false;
             break;
           }
@@ -620,7 +632,7 @@ inline size_t PruneCompletedGenerations(
         generation.status->completed_uses = generation.uses;
         bool healthy = !generation.submissions.empty() && !device_removed;
         for (const auto& receipt : generation.submissions) {
-          healthy &= receipt.fence->GetCompletedValue() != UINT64_MAX;
+          healthy &= receipt.CanSupplyContents() && receipt.fence->GetCompletedValue() != UINT64_MAX;
         }
         if (healthy) {
           generation.status->completed_healthy = true;
@@ -754,7 +766,7 @@ inline bool CanReuseRecordingObjects(
           return false;
         }
         for (const auto& receipt : data.submissions) {
-          if (receipt.pending || receipt.fence.empty()) return false;
+          if (!receipt.CanSupplyContents()) return false;
           const auto completed = receipt.fence->GetCompletedValue();
           if (completed == UINT64_MAX || completed < receipt.value) return false;
         }
@@ -798,7 +810,8 @@ inline bool HasUnprovenSubmissions() {
       if (generation.uses.empty()) continue;
       if (generation.unreserved_submissions != 0) return true;
       for (const GenerationSubmission& submission : generation.submissions) {
-        if (submission.pending || submission.fence.empty()) return true;
+        if (submission.pending || submission.fence.empty()
+            || (submission.value == 0 && submission.fence->GetCompletedValue() != UINT64_MAX)) return true;
       }
     }
   }
@@ -839,6 +852,10 @@ inline SubmissionFact ReadSubmission(const GenerationSubmission& submission) {
   if (submission.pending) return {.state = SubmissionProofState::kReserved};
   if (submission.fence.empty()) return {.state = SubmissionProofState::kSignalFailed};
   const uint64_t completed = submission.fence->GetCompletedValue();
+  if (!submission.CanSupplyContents()) {
+    return {.state = (completed == UINT64_MAX ? SubmissionProofState::kDeviceRemoved : SubmissionProofState::kSignalFailed),
+            .completed_value = completed};
+  }
   const auto state = (completed == UINT64_MAX ? SubmissionProofState::kDeviceRemoved
                       : completed >= submission.value ? SubmissionProofState::kComplete
                                                       : SubmissionProofState::kInFlight);
@@ -916,7 +933,7 @@ inline RecordedWork InspectRecordedWork(Includes includes, std::vector<Recording
         device_removed &= completed == UINT64_MAX;
         const bool already_ordered = !generation.open && ordered_queue_fence != nullptr
             && submission.fence.fence == ordered_queue_fence && submission.value != 0;
-        pending |= completed != UINT64_MAX && completed < submission.value && !already_ordered;
+        pending |= !submission.CompletedForRetirement(completed) && !already_ordered;
       }
       const auto work = (pending ? RecordedWork::kPending
                          : generation.open && !device_removed ? RecordedWork::kReplayable
@@ -1055,7 +1072,7 @@ inline UseSubmission UseSubmissionTokens(
       if (generation.unreserved_submissions != 0) return UseSubmission::kUnsubmitted;
       if (generation.submissions.empty()) return UseSubmission::kUnsubmitted;
       for (const GenerationSubmission& submission : generation.submissions) {
-        if (submission.pending || submission.fence.empty() || (require_native_forward && !submission.healthy_native_forward)) {
+        if (!submission.CanSupplyContents() || (require_native_forward && !submission.healthy_native_forward)) {
           return UseSubmission::kUnsubmitted;
         }
         tokens->emplace_back(submission.fence, submission.value);
@@ -1093,7 +1110,7 @@ inline TrackerStats Snapshot() {
       if (generation.open) ++stats.open_generations;
       stats.unprovable_submissions += generation.unreserved_submissions;
       for (const GenerationSubmission& submission : generation.submissions) {
-        if (!submission.pending && submission.fence.empty()) {
+        if (!submission.pending && (submission.fence.empty() || submission.value == 0)) {
           ++stats.unprovable_submissions;
         }
       }

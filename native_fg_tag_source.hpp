@@ -33,8 +33,10 @@ inline PremiseRecording ReadPremiseRecording(uint64_t identity, uint64_t generat
   if (result.receipts == 1) {
     const auto& receipt = generation->second.submissions.front();
     result.pending = receipt.pending;
-    result.fence = reinterpret_cast<uintptr_t>(receipt.fence.fence);
-    result.value = receipt.value;
+    if (receipt.CanSupplyContents()) {
+      result.fence = reinterpret_cast<uintptr_t>(receipt.fence.fence);
+      result.value = receipt.value;
+    }
   }
   return result;
 }
@@ -984,7 +986,7 @@ inline void PreserveProof(const void* marker,
     const std::vector<submission::GenerationSubmission>& receipts) {
   for (auto& version : state.versions) {
     if (version.direct || version.producer != marker) continue;
-    if (receipts.size() != 1 || receipts.front().pending || receipts.front().fence.empty()
+    if (receipts.size() != 1 || !receipts.front().CanSupplyContents()
         || std::pair{receipts.front().list_identity, receipts.front().recording_generation} != version.recording) {
       version.valid = false;
       version.reason = (receipts.empty() ? "tag_copy_producer_discarded" : "tag_copy_producer_replayed");

@@ -133,7 +133,7 @@ inline GpuLease AcquireGpuLease(uint64_t ahead = 1) {
   if (queue_completions.empty()) return lease;
   lease.coverage_complete = true;
   for (auto& [queue, tracker] : queue_completions) {
-    if (tracker.fence != nullptr && !tracker.faulted) {
+    if (tracker.fence != nullptr && (!tracker.faulted || tracker.fence->GetCompletedValue() == UINT64_MAX)) {
       lease.waits.emplace_back(
           FenceRef(tracker.fence),
           tracker.last_assigned.load(std::memory_order_relaxed) + ahead);

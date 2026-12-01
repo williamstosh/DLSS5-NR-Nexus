@@ -15131,14 +15131,14 @@ inline void ResolveAdaptiveBorrowedDeliveries() {
           const auto& proofs = generation->second.submissions;
           if (proofs.empty() && generation->second.unreserved_submissions == 0 && generation->second.open) return false;
           if (edit_copy
-              && (generation->second.unreserved_submissions != 0 || (!proofs.empty() && proofs.front().fence.empty()))) {
+              && (generation->second.unreserved_submissions != 0 || (!proofs.empty() && !proofs.front().CanSupplyContents()))) {
             // Execute may have run but neither replay nor Reset can prove its
             // first submission. The tracker retains its referenced resources.
             return false;
           }
           if (generation->second.unreserved_submissions == 0 && !proofs.empty()) {
             if (proofs.front().pending) return false;
-            submitted = !proofs.front().fence.empty() && proofs.front().fence->GetCompletedValue() != UINT64_MAX;
+            submitted = proofs.front().CanSupplyContents() && proofs.front().fence->GetCompletedValue() != UINT64_MAX;
           }
         }
       }
@@ -23947,13 +23947,18 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
             completion_fence = FenceRef(tracker->fence);
           }
           completion_value = value;
-        } else if (!tracker->faulted) {
-          // The fence can no longer prove completions. Keep the queue entry marked
-          // faulted so future leases are incomplete and retirement fails closed.
-          tracker->faulted = true;
-          Log(reshade::log::level::warning,
-              "queue completion tracker: Signal failed; future retirement leases "
-              "are incomplete and unproven resources stay alive until teardown");
+        } else {
+          if (appended_guide != nullptr) {
+            // The fence can still report a later device removal. Without a
+            // queued signal there is no completion value a consumer can wait on.
+            completion_fence = FenceRef(tracker->fence);
+          }
+          if (!tracker->faulted) {
+            tracker->faulted = true;
+            Log(reshade::log::level::warning,
+                "queue completion tracker: Signal failed; future retirement leases "
+                "are incomplete and unproven resources stay alive until teardown");
+          }
         }
       }
     }
@@ -23962,7 +23967,8 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
     // never guessed.
     submission::CompleteSubmission(
         pending_submissions, completion_fence.fence, completion_value,
-        (retirement_only ? submission::QueueOrderProof{} : queue_order), healthy_native_forward && !retirement_only);
+        (retirement_only ? submission::QueueOrderProof{} : queue_order), healthy_native_forward && !retirement_only,
+        retirement_only);
     if (guide_receipt && healthy_native_forward && !completion_fence.empty()) {
       appended_guide->producer_queue = queue;
       appended_guide->forwarded_with_receipt.store(true, std::memory_order_release);

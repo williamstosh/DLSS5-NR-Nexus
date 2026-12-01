@@ -253,9 +253,7 @@ inline MonitorEditReuseResult ReadDeliveredEditReuse(
     if (list == submission::tracked_lists.end()) return false;
     const auto generation = list->second.generations.find(frame.recording->generation);
     if (generation == list->second.generations.end()) return false;
-    return std::ranges::any_of(generation->second.submissions, [](const auto& receipt) {
-      return !receipt.pending && !receipt.fence.empty();
-    });
+    return std::ranges::any_of(generation->second.submissions, &submission::GenerationSubmission::CanSupplyContents);
   };
   const auto& latest = frames[0];
   const auto& previous = frames[1];
