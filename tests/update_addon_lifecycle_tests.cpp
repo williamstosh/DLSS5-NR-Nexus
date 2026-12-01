@@ -160,7 +160,7 @@ std::string_view Transfer(const AddonApi& addon) {
 
 void StartRuntime(const AddonApi& addon, VulkanDevice* device) {
   Check(host.events[Event::init_device].size() == 1
-          && host.events[Event::destroy_device].size() == 1
+          && host.events[Event::destroy_device].size() == 2
           && host.events[Event::init_effect_runtime].size() == 2
           && host.events[Event::destroy_effect_runtime].size() == 1
           && host.events[Event::present].size() == 2
@@ -170,9 +170,15 @@ void StartRuntime(const AddonApi& addon, VulkanDevice* device) {
       "expected the device, runtime, present and permanent host GUI callbacks");
   uint64_t before = 0;
   Check(addon.read_callbacks(&before) == 0, "previous runtime still registered");
+  const auto device_baseline = host.events;
   Dispatch<Event::init_device>(device);
   for (const auto event : VULKAN_DEVICE_EVENTS) {
-    Check(host.events[event].size() == 1, "Vulkan device callback missing or duplicated after init_device");
+    const auto before_event = device_baseline.find(event);
+    const auto& callbacks = host.events.at(event);
+    const auto previous_count = (before_event == device_baseline.end() ? 0 : before_event->second.size());
+    Check(callbacks.size() == previous_count + 1, "Vulkan device callback missing or duplicated after init_device");
+    Check(std::count(callbacks.begin(), callbacks.end(), callbacks.back()) == 1,
+        "Vulkan device registered an existing callback twice");
   }
   // Present adds the pending update HUD beside the permanent host GUI
   // callback, without needing a real effect runtime or ImGui.
