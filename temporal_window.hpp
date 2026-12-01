@@ -1227,7 +1227,8 @@ inline void OnDx11PresentColor(
 }
 
 inline bool FillTemporalWindowFrame(
-    PresentStream* stream, const temporal_backend::client::Delivery& delivery, temporal_backend::WindowFrameDx12* frame) {
+    PresentStream* stream, const temporal_backend::client::Delivery& delivery, temporal_backend::WindowFrameDx12* frame,
+    bool standalone_xefg = false) {
   const auto& pair = stream->temporal_source.pair;
   const auto sequence = pair.current.source.sequence;
   const bool guides_current = delivery.HasGuides(stream->temporal_epoch, sequence);
@@ -1242,18 +1243,21 @@ inline bool FillTemporalWindowFrame(
                   .base_due_qpc = stream->temporal_media_due.base_due_qpc,
                   .clock = stream->temporal_media_due.clock};
   frame->discontinuity = !pair.continuous || stream->temporal_game_reset || delivery.reset;
-  frame->frame_time_ms = stream->application_interval_ms;
-  if (const auto duration = stream->temporal_media_source.metadata.duration_100ns;
-      stream->temporal_media_source.associated && duration && *duration > 0) {
-    frame->frame_time_ms = static_cast<float>(*duration) / 10'000.f;
-  }
   const auto current = pair.current.time.Seconds();
-  const auto previous = pair.previous.time.Seconds();
   if (current) {
     frame->source_time_ns = static_cast<int64_t>(*current * 1'000'000'000.L);
   }
-  if (pair.continuous && current && previous) {
-    frame->frame_time_ms = static_cast<float>((*current - *previous) * 1000.L);
+  if (standalone_xefg) {
+    frame->frame_time_ms = temporal_guides::SourceIntervalMs(pair);
+  } else {
+    frame->frame_time_ms = stream->application_interval_ms;
+    if (const auto duration = stream->temporal_media_source.metadata.duration_100ns;
+        stream->temporal_media_source.associated && duration && *duration > 0) {
+      frame->frame_time_ms = static_cast<float>(*duration) / 10'000.f;
+    }
+    if (const auto previous = pair.previous.time.Seconds(); pair.continuous && current && previous) {
+      frame->frame_time_ms = static_cast<float>((*current - *previous) * 1000.L);
+    }
   }
   const auto& guides = delivery.guides;
   if (guides_current && guides.motion_ready && guides.depth_ready) {
@@ -1261,8 +1265,7 @@ inline bool FillTemporalWindowFrame(
     frame->depth = guides.depth;
     frame->motion_scale_x = static_cast<float>(guides.width);
     frame->motion_scale_y = static_cast<float>(guides.height);
-    frame->enabled = frame->frame_time_ms > 0.f
-        || stream->temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire);
+    frame->enabled = standalone_xefg || frame->frame_time_ms > 0.f;
   }
   return frame->enabled || observed_media;
 }
@@ -1283,7 +1286,8 @@ inline bool PrepareIndependentWindow(
   const auto& pair = stream.temporal_source.pair;
   if (stream.temporal_source_pending || !temporal_guides::Known(pair.current)) return false;
   const auto sequence = pair.current.source.sequence;
-  if (reinterpret_cast<uintptr_t>(chain) == standalone_xefg_frontend.load(std::memory_order_acquire)) {
+  const bool standalone_xefg = reinterpret_cast<uintptr_t>(chain) == standalone_xefg_frontend.load(std::memory_order_acquire);
+  if (standalone_xefg) {
     const auto matches = [&](const auto* source) {
       return source != nullptr && stream.standalone_source.Matches(reinterpret_cast<uintptr_t>(source->application),
           reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(source->application_color)),
@@ -1327,7 +1331,7 @@ inline bool PrepareIndependentWindow(
                                          && !stream.temporal_media_source.associated ? &kStandaloneCameraShader : nullptr),
                                         nullptr, RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader);
   }
-  const bool prepared = FillTemporalWindowFrame(&stream, *delivery, frame);
+  const bool prepared = FillTemporalWindowFrame(&stream, *delivery, frame, standalone_xefg);
   if (prepared && frame->enabled && frame->motion != nullptr && frame->motion == delivery->guides.motion
       && delivery->motion_source != temporal_backend::MotionSourceDx12::UNAVAILABLE) {
     stream.prepared_fg_motion = {.epoch = frame->source_epoch, .sequence = frame->source_sequence,

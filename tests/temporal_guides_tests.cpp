@@ -118,6 +118,7 @@ int main() {
   second.source.sequence = 2;
   second.time.ticks = 40;
   check(sequence.Observe(second) == temporal::Observation::NEW_FRAME && sequence.pair.continuous, "new application frame advances even when its pixels are identical");
+  check(temporal::SourceIntervalMs(sequence.pair) == 0.f, "a Present interval does not supply SDK render time");
   auto generated = second;
   generated.content = temporal::Content::GENERATED;
   generated.source.sequence = 3;
@@ -164,6 +165,15 @@ int main() {
   media.time = {.ticks = -40, .numerator = 1, .denominator = 1000, .kind = temporal::ClockKind::MEDIA_PTS, .clock = 19};
   media.content = temporal::Content::MEDIA;
   check(sequence.Observe(media) == temporal::Observation::NEW_FRAME && !sequence.pair.continuous, "seek and source PTS restart independently of backend/display IDs");
+  check(temporal::SourceIntervalMs(sequence.pair) == 0.f, "render time is unknown across a source clock change");
+  temporal::Sequence source_clock;
+  source_clock.Observe(media);
+  auto next_media = media;
+  next_media.source.sequence++;
+  next_media.time.ticks = 0;
+  check(source_clock.Observe(next_media) == temporal::Observation::NEW_FRAME
+            && temporal::SourceIntervalMs(source_clock.pair) == 40.f,
+        "adjacent source timestamps supply the interval in milliseconds");
   auto resize = media;
   resize.source.sequence++;
   resize.time.ticks = 0;

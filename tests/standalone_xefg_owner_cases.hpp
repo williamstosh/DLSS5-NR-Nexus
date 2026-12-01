@@ -52,6 +52,7 @@ struct Mock {
   std::vector<std::pair<ID3D12Fence*, uint64_t>> waits;
   std::vector<uint32_t> bound_ids;
   std::vector<uint32_t> tagged_resets;
+  float tagged_frame_time_ms = -1.f;
   std::vector<xefg_swapchain_resource_type_t> tags;
   xefg_swapchain_d3d12_init_params_t initialization{};
   xefg_swapchain_present_status_t status{};
@@ -253,6 +254,7 @@ struct Mock {
         +[](xefg_swapchain_handle_t handle, uint32_t, const xefg_swapchain_frame_constant_data_t* constants) {
           auto& m = *reinterpret_cast<Mock*>(handle);
           m.tagged_resets.push_back(constants->resetHistory);
+          m.tagged_frame_time_ms = constants->frameRenderTime;
           m.wants_reset = constants->resetHistory != 0;
           return XEFG_SWAPCHAIN_RESULT_SUCCESS;
         };
@@ -371,8 +373,9 @@ void Run(Check check) {
   frame.nr_edited = true;
   frame.ui = mock.ui.As<ID3D12Resource>();
   frame.complete_base = frame.final_color;
-  check(prepare() == backend::WindowResult::READY && present() == S_OK && receipt.generation_scheduled,
-        "first valid pair after the accepted reset can generate");
+  check(prepare() == backend::WindowResult::READY && present() == S_OK && receipt.generation_scheduled
+            && mock.tagged_frame_time_ms == 0.f,
+        "first valid pair after the accepted reset can generate with unknown render time");
 
   frame = mock.Frame(5);
   mock.id_result = XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
@@ -381,9 +384,11 @@ void Run(Check check) {
   const auto failed_id = mock.bound_ids.back();
   mock.id_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   frame = mock.Frame(6);
+  frame.frame_time_ms = 23.5f;
   mock.present = DXGI_STATUS_OCCLUDED;
   check(prepare() == backend::WindowResult::READY && present() == DXGI_STATUS_OCCLUDED
-            && mock.bound_ids.back() > failed_id, "occlusion does not reuse an earlier attempted ID");
+            && mock.bound_ids.back() > failed_id && mock.tagged_frame_time_ms == 23.5f,
+        "a new attempted ID tags the supplied render time even if the base is later occluded");
   mock.present = S_OK;
   frame = mock.Frame(7);
   check(prepare() == backend::WindowResult::READY && present() == S_OK && receipt.reset_to_scratch,

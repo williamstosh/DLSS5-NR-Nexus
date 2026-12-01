@@ -88,6 +88,15 @@ struct Pair {
   bool continuous = false;
 };
 
+// Present observations can include waits on the output queue.
+inline float SourceIntervalMs(const Pair& pair) {
+  if (!pair.continuous || pair.current.time.kind != ClockKind::MEDIA_PTS) return 0.f;
+  const auto previous = pair.previous.time.Seconds();
+  const auto current = pair.current.time.Seconds();
+  if (!previous || !current || *current <= *previous) return 0.f;
+  return static_cast<float>((*current - *previous) * 1000.L);
+}
+
 // Owned by a single output's source adapter. NR passes and physical Presents
 // consume its current pair without advancing it.
 struct Sequence {
