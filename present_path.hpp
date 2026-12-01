@@ -703,7 +703,7 @@ struct PresentStream {
   uint64_t mixed_write_value = 0;
   std::pair<uint64_t, uint64_t> mixed_write_recording;
   bool mixed_write_ambiguous = false;
-  bool mixed_write_foreign = false;
+  bool mixed_write_unordered = false;
   uint32_t mixed_width = 0;
   uint32_t mixed_height = 0;
   DXGI_FORMAT mixed_format = DXGI_FORMAT_UNKNOWN;
@@ -2221,7 +2221,8 @@ inline void PreservePresentCaptureProof(
   }
   if (std::ranges::any_of(submissions, &submission::GenerationSubmission::retirement_only)) {
     for (auto& [_, stream] : present_streams) {
-      if (stream.mixed_write_marker == marker) stream.mixed_write_ambiguous = true;
+      // Retirement does not order this write against the current output copy.
+      if (stream.mixed_write_marker == marker) stream.mixed_write_unordered = true;
       if (stream.mixed_copy_marker == marker) stream.mixed_copy_ambiguous = true;
     }
     for (auto& set : present_guide_sets) {
@@ -2237,7 +2238,7 @@ inline void PreservePresentCaptureProof(
       for (const auto& proof : submissions) {
         if (proof.pending || proof.fence.empty()) continue;
         if (stream.mixed_write_fence.empty()) stream.mixed_write_fence = proof.fence;
-        if (stream.mixed_write_fence.fence != proof.fence.fence) stream.mixed_write_foreign = true;
+        if (stream.mixed_write_fence.fence != proof.fence.fence) stream.mixed_write_unordered = true;
         const std::pair recording{proof.list_identity, proof.recording_generation};
         if (proof.value > stream.mixed_write_value) {
           stream.mixed_write_value = proof.value;
@@ -5836,7 +5837,7 @@ inline void UnhookMixedPresentCopyHooks() {
 // live/replayable writer. CPU copy-observation order is not GPU submit order.
 inline bool MixedCopyOrdered(const PresentStream& stream,
     const std::vector<std::pair<FenceRef, uint64_t>>& copies) {
-  if (copies.size() != 1 || stream.mixed_write_marker == nullptr || stream.mixed_write_foreign
+  if (copies.size() != 1 || stream.mixed_write_marker == nullptr || stream.mixed_write_unordered
       || !submission::OnlyRecordingUses(stream.mixed_write_marker, stream.mixed_recording)) return false;
   const auto& [fence, value] = copies.front();
   if (!stream.mixed_write_fence.empty()) {
@@ -6452,7 +6453,7 @@ inline void RunPresentPath(
       stream.mixed_write_value = 0;
       stream.mixed_write_recording = {};
       stream.mixed_write_ambiguous = false;
-      stream.mixed_write_foreign = false;
+      stream.mixed_write_unordered = false;
     }
     if (observes_source_delivery && !deferred && native_queue != nullptr && !stream.mixed_buffers.empty()) {
       if (stream.base_frame_epoch == 0) {
