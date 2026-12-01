@@ -180,7 +180,7 @@
         ["dlssnr.hpp", "struct StreamlineDx12GuideStates {"],
         ["dlssnr.hpp", "StreamlineFeatureLookupSeh(lookup, sl::kFeatureCommon, \"slEvaluateFeature\")"],
         ["d3d11_bridge.hpp", "CapturePresentGuides11(context, handle, parameters, sr_attempt, true)"],
-        ["d3d11_bridge.hpp", "ObserveStandaloneSrActivity(device, output, true)"],
+        ["d3d11_bridge.hpp", "ObserveStandaloneSrActivity(sr_observation, device, owner, true)"],
         ["present_path.hpp", "inline void ObserveSuccessfulD3D12SrOutput("],
         ["present_source_hooks.hpp", "inline bool PresentSourceUnpredicated("],
         ["present_path.hpp", "inline void SealStandaloneCopyGuideRead("],

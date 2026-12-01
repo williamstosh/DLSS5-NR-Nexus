@@ -2825,10 +2825,10 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
             && sr_section->OwnsSection() && streamline_output_context.camera != nullptr;
       }
     }
+    auto sr_observation = BeginStandaloneSrObservation(sr_attempt.sequence != 0);
     const NVSDK_NGX_Result result = real();
-    if (NVSDK_NGX_SUCCEED(result) && sr_attempt.sequence != 0
-        && independent_fg_enabled.load(std::memory_order_relaxed) != 0
-        && standalone_xefg_frontend.load(std::memory_order_acquire) != 0) {
+    sr_observation.Finish(result);
+    if (sr_observation.returned_ns != 0) {
       RuntimeLock lock(runtime_mutex);
       const auto source = features.find(handle);
       if (source != features.end() && source->second.source_generation == sr_attempt.generation
@@ -2836,9 +2836,9 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
         const auto* device = source->second.source_device11_identity.Get();
         const auto* color = renodx::utils::directx::NativeIdentity(
             bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Output));
-        const auto output = output_framerate::FindPresentOutput(reinterpret_cast<uintptr_t>(device),
-                                                                reinterpret_cast<uintptr_t>(color));
-        if (output) ObserveStandaloneSrActivity(device, output, true);
+        const auto owner = output_framerate::FindPresentOwner(reinterpret_cast<uintptr_t>(device),
+                                                               reinterpret_cast<uintptr_t>(color));
+        if (owner) ObserveStandaloneSrActivity(sr_observation, device, owner, true);
       }
     }
     if (NVSDK_NGX_SUCCEED(result) && (ordered_sr || observe_camera)) {

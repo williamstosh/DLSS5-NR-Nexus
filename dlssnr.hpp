@@ -21603,9 +21603,26 @@ inline uint64_t NativePreFgParameterBorrowSerial(const NVSDK_NGX_Parameter* para
 inline void RetireNativePreFgParameters(const NVSDK_NGX_Parameter* parameters, uint64_t serial);
 inline void ObservePresentFrameGeneration(const NVSDK_NGX_Parameter* parameters);
 inline void ObservePresentDlssEvaluate(const NVSDK_NGX_Parameter* parameters);
-inline void ObserveStandaloneSrActivity(const void* device, output_framerate::OutputIdentity routed_output, bool d3d11);
+struct StandaloneSrObservation {
+  output_framerate::OutputIdentity owner;
+  uint64_t configuration = 0;
+  int64_t returned_ns = 0;
+
+  void Finish(NVSDK_NGX_Result result) {
+    if (owner && NVSDK_NGX_SUCCEED(result)) returned_ns = SteadyNowNs();
+  }
+};
+
+inline StandaloneSrObservation BeginStandaloneSrObservation(bool source_owner) {
+  if (!source_owner || independent_fg_enabled.load(std::memory_order_relaxed) == 0) return {};
+  return {.owner = output_framerate::MatchNativeSwapchain(standalone_xefg_frontend.load(std::memory_order_acquire)),
+          .configuration = configuration_generation.load(std::memory_order_relaxed)};
+}
+
+inline void ObserveStandaloneSrActivity(const StandaloneSrObservation& observation, const void* device,
+                                         output_framerate::OutputIdentity source_owner, bool d3d11);
 inline void ObserveSuccessfulD3D12SrOutput(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters,
-                                           bool source_owner);
+                                           bool source_owner, const StandaloneSrObservation& observation);
 
 // `parameters` null: a Direct3D 11 block (no DLSS-G there), by handle only.
 inline bool RegisteredDlssEvaluate(const NVSDK_NGX_Handle* handle,
@@ -24880,6 +24897,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
       ? BeginNativeFgConsumerCapture(command_list, handle, parameters, Slot) : 0);
   int64_t sr_benchmark_return_ns = 0;
 #endif
+  auto sr_observation = BeginStandaloneSrObservation(source_scope.owner && !frame_generation);
   const NVSDK_NGX_Result result = [&] {
     const NgxRuntimeCommandScope runtime_scope;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -24894,6 +24912,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
     ObserveSrBenchmarkRenderInput(parameters, pre_sr);
 #endif
     const auto result = real(command_list, handle, parameters, callback);
+    sr_observation.Finish(result);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (source_scope.owner ? sr_benchmark.has_value() : control_mask_capture::benchmark::current_scope != nullptr) {
       sr_benchmark_return_ns = SteadyNowNs();
@@ -24958,7 +24977,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
       if (CreatedSrHandle(handle)) {
         evaluate_chain.ngx_owned = true;
         const SuccessfulSrCoreScope core_scope(command_list, handle);
-        ObserveSuccessfulD3D12SrOutput(handle, parameters, true);
+        ObserveSuccessfulD3D12SrOutput(handle, parameters, true, sr_observation);
         CapturePresentGuides(command_list, handle, parameters,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true);
@@ -25001,7 +25020,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
   fg::xefg::ReconcileNrService();
   const SuccessfulSrCoreScope core_scope(
       CreatedSrHandle(handle) ? command_list : nullptr, handle);
-  ObserveSuccessfulD3D12SrOutput(handle, parameters, source_scope.owner);
+  ObserveSuccessfulD3D12SrOutput(handle, parameters, source_scope.owner, sr_observation);
   ObservePresentDlssEvaluate(parameters);
   ngx_dlss_evaluate_seen.store(true, std::memory_order_relaxed);
   // Both insertion modes: the pre-SR block above skipped its pass silently.
@@ -25258,6 +25277,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
     renodx::utils::directx::NativeFromReShadeProxy(&native_list);
     ObservePresentSourceWork(native_list, false);
   }
+  auto sr_observation = BeginStandaloneSrObservation(source_scope.owner && !frame_generation);
   const NVSDK_NGX_Result result = [&] {
     const NgxRuntimeCommandScope runtime_scope;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -25266,7 +25286,10 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
         frame_generation, Slot, true, false,
         reinterpret_cast<uintptr_t>(handle), reinterpret_cast<uintptr_t>(command_list));
     ObserveSrBenchmarkRenderInput(parameters, pre_sr);
+#endif
     const auto result = real(command_list, handle, parameters, callback);
+    sr_observation.Finish(result);
+#if defined(NR_NEXUS_DEV_CONTROL)
     if (source_scope.owner ? sr_benchmark.has_value() : control_mask_capture::benchmark::current_scope != nullptr) {
       sr_benchmark_return_ns = SteadyNowNs();
     }
@@ -25283,10 +25306,8 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
           PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputInterpolated),
           static_cast<uint32_t>(result), NVSDK_NGX_SUCCEED(result));
     }
-    return result;
-#else
-    return real(command_list, handle, parameters, callback);
 #endif
+    return result;
   }();
   inside_game_evaluate_wrapper = false;
   state_envelope.StopCapture();
@@ -25323,7 +25344,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
       if (CreatedSrHandle(handle)) {
         evaluate_chain.ngx_owned = true;
         const SuccessfulSrCoreScope core_scope(command_list, handle);
-        ObserveSuccessfulD3D12SrOutput(handle, parameters, true);
+        ObserveSuccessfulD3D12SrOutput(handle, parameters, true, sr_observation);
         CapturePresentGuides(command_list, handle, parameters,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true);
@@ -25354,7 +25375,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
   fg::xefg::ReconcileNrService();
   const SuccessfulSrCoreScope core_scope(
       CreatedSrHandle(handle) ? command_list : nullptr, handle);
-  ObserveSuccessfulD3D12SrOutput(handle, parameters, source_scope.owner);
+  ObserveSuccessfulD3D12SrOutput(handle, parameters, source_scope.owner, sr_observation);
   ObservePresentDlssEvaluate(parameters);
   ngx_dlss_evaluate_seen.store(true, std::memory_order_relaxed);
   if (NrYieldsToForeign()) {

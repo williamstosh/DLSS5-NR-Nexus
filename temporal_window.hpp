@@ -165,11 +165,16 @@ inline bool CanEstimateStandaloneFrame(const PresentStream& stream, const void* 
       || stream.temporal_media_source.associated
       || stream.temporal_frontend != standalone_xefg_frontend.load(std::memory_order_acquire)) return false;
   const auto configuration = configuration_generation.load(std::memory_order_relaxed);
-  if (std::ranges::any_of(stream.standalone_sr_activity, [&](const PresentStream::StandaloneSrActivity& activity) {
-        return activity.output == stream.application_output && activity.output.device == reinterpret_cast<uintptr_t>(device)
-            && activity.d3d11 == d3d11 && activity.configuration == configuration
-            && activity.observed_ns > stream.standalone_source_begin_ns && activity.observed_ns <= stream.application_time_ns;
-      })) return false;
+  if (!stream.standalone_sr_activity.empty()) {
+    const auto owner = output_framerate::MatchNativeSwapchain(stream.temporal_frontend);
+    if (owner.device == reinterpret_cast<uintptr_t>(device)
+        && output_framerate::ResolveRegisteredPresentOutput(owner) == stream.application_output
+        && std::ranges::any_of(stream.standalone_sr_activity, [&](const PresentStream::StandaloneSrActivity& activity) {
+             const auto& observation = activity.observation;
+             return observation.owner == owner && activity.d3d11 == d3d11 && observation.configuration == configuration
+                 && observation.returned_ns > stream.standalone_source_begin_ns && observation.returned_ns <= stream.application_time_ns;
+           })) return false;
+  }
   return std::ranges::none_of(present_guide_sets, [&](const PresentGuideSet& capture) {
     // A game SR execution can be known even when its offscreen output cannot
     // be associated with S. Leave that source on the native investigation path.
