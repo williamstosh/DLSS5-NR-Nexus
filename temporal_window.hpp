@@ -1024,6 +1024,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     native_dlaa::RuntimeDx12* runtime = nullptr;
     uint64_t id = 0;
     float interval_ms = 0.f;
+    DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     bool recorded = false;
   };
   EditTurn edit_turn;
@@ -1050,6 +1051,19 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         || owner->second.backbuffer != reinterpret_cast<uintptr_t>(application_color)) {
       dlaa.status.reason = "current_color_identity_mismatch";
       return;
+    }
+    // ReShade writes the exact native value to this chain only after a successful SetColorSpace1.
+    // Its public color enum no longer distinguishes full from studio range.
+    constexpr GUID kReShadeSwapchainColorSpace{
+        0x018b57e4, 0x1493, 0x4953, {0xad, 0xf2, 0xde, 0x6d, 0x99, 0xcc, 0x05, 0xe5}};
+    auto dlaa_color_space = space;
+    if (auto* chain = reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()); chain != nullptr) {
+      DXGI_COLOR_SPACE_TYPE tagged_space{};
+      UINT bytes = sizeof(tagged_space);
+      if (SUCCEEDED(chain->GetPrivateData(kReShadeSwapchainColorSpace, &bytes, &tagged_space))
+          && bytes == sizeof(tagged_space)) {
+        dlaa_color_space = tagged_space;
+      }
     }
     Microsoft::WRL::ComPtr<ID3D12Device> actual_device;
     if (FAILED(native_queue->GetDevice(IID_PPV_ARGS(&actual_device)))) return;
@@ -1111,8 +1125,9 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     // optical flow/depth are ready. Feature Create itself consumes no frame.
     const auto configuration = native_dlaa::PresentDx12::FeatureConfiguration(
         frame.visible_width, frame.visible_height,
-        space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 || space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
-            || space == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020,
+        dlaa_color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+            || dlaa_color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+            || dlaa_color_space == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020,
         false);
     if (!dlaa.output->preparation.Matches(runtime, configuration, native_queue)) {
       dlaa.Retire();
@@ -1122,7 +1137,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       dlaa.status = dlaa.output->preparation.Start(runtime, configuration, native_queue, dlaa.output->session);
     }
     edit_turn = {.stream = &dlaa, .runtime = runtime, .id = application_attempt.serial,
-                 .interval_ms = stream.application_interval_ms};
+                 .interval_ms = stream.application_interval_ms, .color_space = dlaa_color_space};
     edit = {.context = &edit_turn,
         .record = +[](void* context, ID3D12CommandQueue* owner, const temporal_backend::FrameDx12& source,
                       const temporal_backend::OutputDx12& guides, temporal_backend::MotionSourceDx12 provenance) noexcept {
@@ -1133,8 +1148,10 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
                                                                                                 : native_dlaa::EstimatedMotionDx12::NONE);
           native_dlaa::ContextDx12* pending_feature = nullptr;
           auto** ready_feature = stream.output->preparation.CompletedFeature();
+          auto material_source = source;
+          material_source.color_space = turn.color_space;
           const auto record = stream.output->edit.Record(turn.runtime,
-              {.commands = source.commands, .queue = owner, .source = &source, .guides = &guides,
+              {.commands = source.commands, .queue = owner, .source = &material_source, .guides = &guides,
                .shaders = {.prepare = {.data = __temporal_native_dlaa_prepare.data(), .size = __temporal_native_dlaa_prepare.size()},
                            .vertex = {.data = __temporal_native_dlaa_vertex.data(), .size = __temporal_native_dlaa_vertex.size()},
                            .pixel = {.data = __temporal_native_dlaa_pixel.data(), .size = __temporal_native_dlaa_pixel.size()}},
