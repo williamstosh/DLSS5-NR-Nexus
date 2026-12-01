@@ -2499,8 +2499,10 @@ inline void PreserveNativePreFgProof(
     }
     for (const auto& proof : submissions) {
       if (std::pair{proof.list_identity, proof.recording_generation} != stream.native_pair_recording) continue;
-      if (submissions.size() != 1 || proof.pending || proof.fence.empty()) {
+      if (submissions.size() != 1 || !proof.CanSupplyContents()) {
         stream.native_pair_replayed = true;
+        stream.native_pair_completion = {};
+        stream.native_pair_completion_value = 0;
         continue;
       }
       stream.native_pair_completion = proof.fence;

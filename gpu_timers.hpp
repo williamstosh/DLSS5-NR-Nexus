@@ -954,6 +954,8 @@ inline void PreserveSubmissionProof(
   const auto completed = receipt.fence->GetCompletedValue();
   if (completed == UINT64_MAX) {
     s.proof = SampleState::DEVICE_REMOVED;
+  } else if (!receipt.CanSupplyContents()) {
+    s.proof = SampleState::PROOF_UNAVAILABLE;
   } else if (completed >= receipt.value) {
     s.proof = SampleState::VALID;
     s.proof_fence = receipt.fence;

@@ -23942,29 +23942,27 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
           // can retire it, but cannot make this frame's guide receipt usable.
           result = queue->Signal(tracker->fence, value);
         }
-        if (SUCCEEDED(result) || (appended_guide != nullptr && tracker->fence->GetCompletedValue() == UINT64_MAX)) {
+        if (SUCCEEDED(result)) {
           if (!pending_submissions.empty()) {
             completion_fence = FenceRef(tracker->fence);
           }
           completion_value = value;
-        } else {
-          if (appended_guide != nullptr) {
-            // The fence can still report a later device removal. Without a
-            // queued signal there is no completion value a consumer can wait on.
-            completion_fence = FenceRef(tracker->fence);
-          }
-          if (!tracker->faulted) {
-            tracker->faulted = true;
-            Log(reshade::log::level::warning,
-                "queue completion tracker: Signal failed; future retirement leases "
-                "are incomplete and unproven resources stay alive until teardown");
-          }
+        } else if (!tracker->faulted) {
+          tracker->faulted = true;
+          Log(reshade::log::level::warning,
+              "queue completion tracker: Signal failed; future retirement leases "
+              "are incomplete and unproven resources stay alive until teardown");
         }
       }
+      if (tracker != nullptr && tracker->faulted && completion_fence.empty() && !pending_submissions.empty()) {
+        // Both a failed signal and a replay on a faulted queue keep the real
+        // fence for observing device removal. No signal was queued for them.
+        completion_fence = FenceRef(tracker->fence);
+        retirement_only = true;
+      }
     }
-    // Phase 2: attach the exact proof.  A null fence (faulted Signal) leaves
-    // the reservations unprovable - their generations retain until teardown,
-    // never guessed.
+    // Phase 2: attach the exact proof. A failed signal can retire on observed
+    // device removal, while a missing fence leaves the work unproven.
     submission::CompleteSubmission(
         pending_submissions, completion_fence.fence, completion_value,
         (retirement_only ? submission::QueueOrderProof{} : queue_order), healthy_native_forward && !retirement_only,
