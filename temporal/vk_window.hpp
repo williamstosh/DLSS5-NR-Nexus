@@ -732,6 +732,23 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
   }
 }
 
+// The calling queue owns this output. Retire only previously submitted
+// work; do not consume waits or alter a raw application's Present.
+inline void CollectDisabledVulkanDlaa(PresentWindow* window, VkQueue queue) {
+  if (queue != window->device.game_queue) return;
+  if (window->dlaa != nullptr) {
+    window->dlaa->Reset();
+    if (window->dlaa->Retire(false)) {
+      window->dlaa.reset();
+    }
+  }
+  const bool import_retired = (window->estimator == nullptr || window->estimator->CollectDlaaMotionOff());
+  if (window->dlaa == nullptr && import_retired && window->dlaa_motion != nullptr) {
+    window->dlaa_motion.reset();
+    window->dlaa_motion_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+  }
+}
+
 struct PreparedPresent {
   vulkan_backend::Source source;
   vulkan_backend::EstimateReceipt guides;
@@ -786,18 +803,8 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       reason = "vulkan_dlaa_foreign_color_owner";
     }
     prepared.dlaa = PresentDlaaWrite{.status = {.result = Result::UNSUPPORTED, .reason = reason}};
-  } else if (native_queue == window->device.game_queue) {
-    if (window->dlaa != nullptr) {
-      window->dlaa->Reset();
-      if (window->dlaa->Retire(false)) {
-        window->dlaa.reset();
-      }
-    }
-    const bool import_retired = (window->estimator == nullptr || window->estimator->CollectDlaaMotionOff());
-    if (window->dlaa == nullptr && import_retired && window->dlaa_motion != nullptr) {
-      window->dlaa_motion.reset();
-      window->dlaa_motion_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    }
+  } else {
+    CollectDisabledVulkanDlaa(window, native_queue);
   }
   const bool new_acquire = slot.acquire_id != 0 && slot.acquire_id != slot.presented_acquire;
   const bool transfer = (window->usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))
@@ -1515,6 +1522,16 @@ inline const vulkan_backend::Services PRESENT_SERVICES{
         });
         const bool all_observed = std::ranges::all_of(windows, [](const auto& window) { return window != nullptr; });
         if (!has_proxy && (!all_observed || !enabled.load(std::memory_order_relaxed) || hook_point.load() != kHookPresent)) {
+          if (native_dlaa_enabled.load(std::memory_order_relaxed) == 0
+              || !temporal_callbacks_active.load(std::memory_order_acquire)) {
+            for (const auto& window : windows) {
+              if (window == nullptr || queue != window->device.game_queue) continue;
+              std::unique_lock calls(window->calls, std::try_to_lock);
+              if (calls.owns_lock() && window->accepting) {
+                CollectDisabledVulkanDlaa(window.get(), queue);
+              }
+            }
+          }
           return false;
         }
         const auto create_gate = reinterpret_cast<PFN_vkCreateSemaphore>(
