@@ -469,6 +469,7 @@ struct PresentGuideSet {
   uint64_t sr_configuration = 0;
   std::shared_ptr<submission::RecordingStatus> sr_recording;
   const void* sr_context = nullptr;
+  std::shared_ptr<const StreamlineCameraFrame> streamline_camera;
   std::vector<std::pair<Microsoft::WRL::ComPtr<ID3D12Fence>, uint64_t>> standalone_readers;
 };
 
@@ -591,6 +592,13 @@ struct PresentStream {
   uint64_t standalone_camera_samples_epoch = 0;
   int64_t standalone_source_begin_ns = 0;
   std::optional<temporal_backend::standalone_camera_source::Snapshot> standalone_camera;
+  struct ExplicitCameraDelivery {
+    std::shared_ptr<const StreamlineCameraFrame> camera;
+    temporal_backend::standalone_xefg_camera::FrameId frame;
+    ID3D12Fence* fence = nullptr;  // Compared to the delivery's owned fence.
+    uint64_t value = 0;
+    uintptr_t native_depth = 0;
+  } standalone_explicit_camera;
   std::unique_ptr<temporal_backend::StandaloneDepthDx11> standalone_depth11;
   temporal_backend::client::Delivery temporal_body_delivery;
   temporal_backend::client::GuideSubmission temporal_body_submission;
@@ -2048,6 +2056,27 @@ inline PresentGuideSet* NextPresentCaptureSet() {
   return target;
 }
 
+inline std::shared_ptr<const StreamlineCameraFrame> StandaloneStreamlineCamera(
+    const PresentStream& stream, const PresentGuideSet* native_guides, ID3D12Resource* application_color) {
+  if (native_guides == nullptr || application_color == nullptr || !stream.standalone_source.complete_scene) return {};
+  const auto& camera = native_guides->streamline_camera;
+  const auto& current = stream.temporal_source.pair.current;
+  uint64_t color_generation = 0;
+  UINT identity_size = sizeof(color_generation);
+  if (!camera || !camera->confirmed || !camera->constants || camera->pending_write
+      || camera->captured_ns <= stream.standalone_source_begin_ns || camera->captured_ns > native_guides->captured_ns
+      || camera->configuration != configuration_generation.load(std::memory_order_relaxed)
+      || native_guides->motion == nullptr || native_guides->depth == nullptr
+      || FAILED(application_color->GetPrivateData(kAdaptiveOutputIdentityGuid, &identity_size, &color_generation))
+      || identity_size != sizeof(color_generation) || color_generation == 0
+      || native_guides->sr_source.resource_generation != color_generation
+      || stream.standalone_source.source_epoch != stream.temporal_epoch
+      || stream.standalone_source.source_sequence != current.source.sequence
+      || current.region.x != 0 || current.region.y != 0
+      || current.region.width != native_guides->output_width || current.region.height != native_guides->output_height) return {};
+  return camera;
+}
+
 inline bool PresentAspectMatches(uint32_t source_width, uint32_t source_height,
                                  uint32_t target_width, uint32_t target_height) {
   return source_width != 0 && source_height != 0 && target_width != 0 && target_height != 0
@@ -2076,6 +2105,7 @@ inline void StampPresentCapture(PresentGuideSet* set, const FeatureState& contra
   set->sr_configuration = 0;
   set->sr_recording.reset();
   set->sr_context = nullptr;
+  set->streamline_camera.reset();
   set->comparison_request = screenshot::evaluation_request;
   set->completed_fence = {};
   set->completed_value = 0;
@@ -2180,9 +2210,9 @@ inline void CapturePresentGuides(
     const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* parameters,
     D3D12_RESOURCE_STATES motion_state,
-    D3D12_RESOURCE_STATES depth_state, bool mixed_predecessor, bool successful_dlss_sr) {
+    D3D12_RESOURCE_STATES depth_state, bool mixed_predecessor, bool successful_dlss_sr, bool standalone_camera_only) {
   ID3D12Resource* const output = GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Output);
-  const bool nr_enabled = enabled.load(std::memory_order_relaxed);
+  const bool nr_enabled = enabled.load(std::memory_order_relaxed) && !standalone_camera_only;
   const bool nr_wants_guides = nr_enabled && (mixed_predecessor || screenshot::WantsFinalPresent()
       || diagnostics::GuideMode(debug_guide_mode.load(std::memory_order_relaxed),
                                 present_guides.load(std::memory_order_relaxed)) != kPresentGuidesNever);
@@ -2413,6 +2443,21 @@ inline void CapturePresentGuides(
     target->sr_sequence = source->second.sr_sequence;
     target->sr_configuration = configuration_generation.load(std::memory_order_relaxed);
     target->sr_recording = submission::ObserveRecording(command_list);
+    const auto& sl_source = streamline_output_context;
+    const auto& receipt = sl_source.camera;
+    if (target->sr_recording && target->native_motion_source != 0 && target->native_depth_source != 0
+        && source->second.source_feature == kFeatureDlss && sl_source.source == target->sr_source
+        && receipt && receipt->constants && receipt->configuration == target->sr_configuration) {
+      const auto& camera = *receipt->constants;
+      if (contract.has_jitter && camera.jitter_x == contract.jitter_x && camera.jitter_y == contract.jitter_y
+          && GetInt(parameters, NVSDK_NGX_Parameter_Reset, -1) == static_cast<int32_t>(camera.reset)
+          && camera.depth_inverted == ((contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0)
+          && camera.motion_jittered == ((contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0)
+          && !contract.output_subrects_enabled && contract.output_x == 0 && contract.output_y == 0
+          && contract.declared_output_width == output_desc.Width && contract.declared_output_height == output_desc.Height) {
+        target->streamline_camera = receipt;
+      }
+    }
   }
   target->base_frame = base_frame;
   target->marker = reinterpret_cast<const void*>(kPresentGuideMarkerPrefix | target->serial);
@@ -4190,6 +4235,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       && shared_source.guides.width == guide_configuration.input_width
       && shared_source.guides.height == guide_configuration.input_height
       && (guides == nullptr || (guides->motion == nullptr && guides->depth == nullptr));
+  std::shared_ptr<const StreamlineCameraFrame> explicit_camera;
   auto used_motion_source = temporal_backend::MotionSourceDx12::UNAVAILABLE;
   temporal_backend::AmdAnalysisUse amd_analysis;
   if (shared_estimate) {
@@ -4282,6 +4328,15 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
           source_frame.depth_view_scale_y = static_cast<float>(native_contract.input_height) / extent.Height;
           source_frame.depth_view_offset_x = static_cast<float>(native_contract.depth_x) / extent.Width;
           source_frame.depth_view_offset_y = static_cast<float>(native_contract.depth_y) / extent.Height;
+        }
+        if (target.temporal_xefg_camera && guides->streamline_camera
+            && guides == SelectStandaloneNativeGuides(stream, backbuffer, native_queue, false)) {
+          explicit_camera = StandaloneStreamlineCamera(stream, guides, backbuffer);
+          if (explicit_camera) {
+            source_frame.native_jitter_u = explicit_camera->constants->jitter_x / native_contract.input_width;
+            source_frame.native_jitter_v = explicit_camera->constants->jitter_y / native_contract.input_height;
+            source_frame.reset |= explicit_camera->constants->reset;
+          }
         }
       }
       if (const auto nvof = RequestedTemporalNvof(); nvof) {
@@ -4545,6 +4600,14 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       published.amd_analysis = amd_analysis;
       published.fence = present_ring.fence;
       published.value = slot->value;
+      if (explicit_camera) {
+        stream.standalone_explicit_camera = {.camera = explicit_camera, .frame = {source_generation, source_sequence},
+            .fence = published.fence.Get(), .value = published.value, .native_depth = published.native_depth_source};
+      } else if (shared_estimate && stream.standalone_explicit_camera.fence == shared_source.fence.Get()
+                 && stream.standalone_explicit_camera.value == shared_source.value) {
+        stream.standalone_explicit_camera.fence = published.fence.Get();
+        stream.standalone_explicit_camera.value = published.value;
+      }
     }
   }
   const fg::xefg::OrdinarySubmissionFact submission_fact{

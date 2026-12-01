@@ -735,12 +735,40 @@ struct StreamlineResourceRef {
 // (sl.common's ResourceTaggingForFrame reads a frame's tags only when the
 // index matches, over a ring of 32 frames; kFrames matches it).  Until rc11
 // both kinds were dropped at every present and the frame was never compared.
+struct StreamlineCameraConstants {
+  std::array<float, 16> view{};
+  std::array<float, 16> projection{};
+  float jitter_x = 0.f, jitter_y = 0.f;
+  bool depth_inverted = false;
+  bool motion_jittered = false;
+  bool reset = false;
+  bool operator==(const StreamlineCameraConstants&) const = default;
+};
+
+// Guarded by runtime_mutex, including while a guide retains its receipt.
+struct StreamlineCameraFrame {
+  uintptr_t token = 0;
+  uint32_t frame = 0;
+  uint32_t viewport = 0;
+  int64_t captured_ns = 0;
+  uint64_t configuration = 0;
+  std::optional<StreamlineCameraConstants> constants;
+  bool pending_write = false;
+  bool claimed = false;
+  bool confirmed = false;
+};
+
 struct StreamlineViewportState {
   static constexpr size_t kFrames = 32;
   using Tags = std::unordered_map<sl::BufferType, StreamlineResourceRef>;
   Tags resources;
   // Oldest first; at most kFrames.
   std::vector<std::pair<uint32_t, Tags>> frames;
+  // sl.common 2.12 stores three common-constant frames per viewport.
+  std::array<std::shared_ptr<StreamlineCameraFrame>, 3> camera_frames;
+  uint64_t camera_write_revision = 0;
+  uint64_t camera_first_write_revision = 0;
+  unsigned camera_writes = 0;
 };
 
 struct StreamlineCapture {
@@ -1629,6 +1657,7 @@ inline std::unordered_map<const NVSDK_NGX_Handle*, FeatureState> create_contract
 // the one the game created the feature with (DATA-12): kept, not adopted.
 inline std::atomic<uint64_t> create_flags_disagree{0};
 inline std::unordered_map<uint32_t, StreamlineViewportState> streamline_viewports;
+inline uint64_t streamline_camera_write_revision = 0;  // Guarded by runtime_mutex.
 struct StreamlineLocalOutput {
   output_framerate::OutputIdentity owner;
   uintptr_t resource = 0;
@@ -1641,6 +1670,8 @@ struct StreamlineOutputContext {
   std::optional<StreamlineLocalOutput> local_output;
   std::optional<output_framerate::SourceIdentity> source;
   bool source_ambiguous = false;
+  std::shared_ptr<StreamlineCameraFrame> camera;
+  bool camera_source_observed = false;
 };
 inline thread_local StreamlineOutputContext streamline_output_context;
 
@@ -4189,7 +4220,8 @@ inline void CapturePresentGuides(
     const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* parameters,
     D3D12_RESOURCE_STATES motion_state,
-    D3D12_RESOURCE_STATES depth_state, bool mixed_predecessor = false, bool successful_dlss_sr = false);
+    D3D12_RESOURCE_STATES depth_state, bool mixed_predecessor = false, bool successful_dlss_sr = false,
+    bool standalone_camera_only = false);
 // NGX wrappers precede the Present storage needed by the B1 handoff.
 inline bool ProcessMixedPresentPredecessor(ID3D12GraphicsCommandList* list,
     const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters, bool* touched);
@@ -4257,11 +4289,12 @@ inline void RecordOutputPass(const ID3D12Resource* resource, const void* handle,
 inline decltype(&slEvaluateFeature) real_streamline_evaluate = nullptr;
 inline decltype(&slSetTag) real_streamline_set_tag = nullptr;
 inline decltype(&slSetTagForFrame) real_streamline_set_tag_for_frame = nullptr;
+inline PFun_slSetConstants* real_streamline_set_constants = nullptr;
 // slFreeResources is implemented per feature plugin: [0] sl.dlss, [1]
 // sl.dlss_d (DLSS-RR).  Each detour calls its own plugin's original.
 inline decltype(&slFreeResources) real_streamline_free[2] = {};
 // detour_guard records, in kStreamlineHooks order.
-inline detour_guard::Record streamline_records[5];
+inline detour_guard::Record streamline_records[6];
 
 inline void Log(reshade::log::level level, const std::string& message) {
 #if defined(NR_NEXUS_TEST_NATIVE_NGX) && defined(NR_NEXUS_TEST_COLD_CPU_TRACE)
@@ -4785,7 +4818,8 @@ inline ID3D12Resource* GetD3D12Resource(
              : nullptr;
 }
 
-inline void ObserveAdaptiveSourceOutput(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters) {
+inline void ObserveAdaptiveSourceOutput(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters,
+                                       bool source_owner) {
   auto& context = streamline_output_context;
   if (successful_sr_device == nullptr || !context.viewport.has_value() || context.source_ambiguous) return;
   const auto created = create_contracts.find(handle);
@@ -4798,6 +4832,10 @@ inline void ObserveAdaptiveSourceOutput(const NVSDK_NGX_Handle* handle, const NV
       .device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(successful_sr_device)),
       .resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(resource)),
       .resource_generation = AdaptiveResourceGeneration(resource)};
+  if (context.camera && source_owner && std::exchange(context.camera_source_observed, true)) {
+    // A common-constants receipt may describe exactly one successful native SR.
+    context.camera.reset();
+  }
   if (context.source && context.source != source) {
     context.source_ambiguous = true;
     context.source.reset();
@@ -24735,7 +24773,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
       if (CreatedSrHandle(handle)) {
         evaluate_chain.ngx_owned = true;
         const SuccessfulSrCoreScope core_scope(command_list, handle);
-        ObserveAdaptiveSourceOutput(handle, parameters);
+        ObserveAdaptiveSourceOutput(handle, parameters, true);
         CapturePresentGuides(command_list, handle, parameters,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true);
@@ -24778,7 +24816,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
   fg::xefg::ReconcileNrService();
   const SuccessfulSrCoreScope core_scope(
       CreatedSrHandle(handle) ? command_list : nullptr, handle);
-  ObserveAdaptiveSourceOutput(handle, parameters);
+  ObserveAdaptiveSourceOutput(handle, parameters, source_scope.owner);
   ObservePresentDlssEvaluate(parameters);
   ngx_dlss_evaluate_seen.store(true, std::memory_order_relaxed);
   // Both insertion modes: the pre-SR block above skipped its pass silently.
@@ -24792,6 +24830,10 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
   }
   if (!StagePlanAdmitted(EvaluationStagePlan(handle))) return result;
   if (PreSrTakes(handle) && !EvaluationStagePlan(handle).mixed) {
+    if (source_scope.owner && streamline_output_context.camera) {
+      CapturePresentGuides(command_list, handle, parameters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true, true);
+    }
     if (source_scope.owner && pre_sr.result != nullptr) {
       CaptureAdaptivePresentSource(command_list, handle, parameters);
     }
@@ -24810,6 +24852,10 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, source_scope.owner);
     return result;
+  }
+  if (source_scope.owner && streamline_output_context.camera) {
+    CapturePresentGuides(command_list, handle, parameters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true, true);
   }
   // Without a complete restore target the injected binds would be the last
   // thing the game records against - the bindless-engine device-removal
@@ -25092,7 +25138,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
       if (CreatedSrHandle(handle)) {
         evaluate_chain.ngx_owned = true;
         const SuccessfulSrCoreScope core_scope(command_list, handle);
-        ObserveAdaptiveSourceOutput(handle, parameters);
+        ObserveAdaptiveSourceOutput(handle, parameters, true);
         CapturePresentGuides(command_list, handle, parameters,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true);
@@ -25123,7 +25169,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
   fg::xefg::ReconcileNrService();
   const SuccessfulSrCoreScope core_scope(
       CreatedSrHandle(handle) ? command_list : nullptr, handle);
-  ObserveAdaptiveSourceOutput(handle, parameters);
+  ObserveAdaptiveSourceOutput(handle, parameters, source_scope.owner);
   ObservePresentDlssEvaluate(parameters);
   ngx_dlss_evaluate_seen.store(true, std::memory_order_relaxed);
   if (NrYieldsToForeign()) {
@@ -25136,6 +25182,10 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
   }
   if (!StagePlanAdmitted(EvaluationStagePlan(handle))) return result;
   if (PreSrTakes(handle) && !EvaluationStagePlan(handle).mixed) {
+    if (source_scope.owner && streamline_output_context.camera) {
+      CapturePresentGuides(command_list, handle, parameters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true, true);
+    }
     if (source_scope.owner && pre_sr.result != nullptr) {
       CaptureAdaptivePresentSource(command_list, handle, parameters);
     }
@@ -25154,6 +25204,10 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, source_scope.owner);
     return result;
+  }
+  if (source_scope.owner && streamline_output_context.camera) {
+    CapturePresentGuides(command_list, handle, parameters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true, true);
   }
   if (!state_envelope.Admit(
           "after-upscale, C export", NrDeclineReason::kStateShadowUnavailable,
@@ -26114,6 +26168,118 @@ inline void InstallHooks() {
                     || ngx11_any_hooked.load(std::memory_order_relaxed);
 }
 
+inline sl::Result HookedStreamlineSetConstants(
+    const sl::Constants& values, const sl::FrameToken& frame, const sl::ViewportHandle& viewport) {
+  CallbackScope callback_scope;
+  if (real_streamline_set_constants == nullptr) return sl::Result::eErrorInvalidParameter;
+  if (!callback_scope || inside_game_evaluate_wrapper || InsideDirectCall()
+      || vulkan_device_seen.load(std::memory_order_relaxed)
+      || standalone_xefg_frontend.load(std::memory_order_acquire) == 0
+      || independent_fg_enabled.load(std::memory_order_relaxed) == 0) {
+    return real_streamline_set_constants(values, frame, viewport);
+  }
+  const uint32_t index = static_cast<uint32_t>(frame);
+  const uint32_t view = static_cast<uint32_t>(viewport);
+  uint64_t write_revision = 0;
+  uint64_t configuration = 0;
+  bool overlap = false;
+  GuardHook([&] {
+    RuntimeLock lock(runtime_mutex);
+    auto& state = streamline_viewports[view];
+    configuration = configuration_generation.load(std::memory_order_relaxed);
+    write_revision = ++streamline_camera_write_revision;
+    state.camera_write_revision = write_revision;
+    overlap = state.camera_writes++ != 0;
+    if (!overlap) {
+      state.camera_first_write_revision = write_revision;
+    }
+    for (const auto& entry : state.camera_frames) {
+      if (!entry) continue;
+      if (entry->frame == index) {
+        entry->pending_write = true;
+      }
+      if (overlap) {
+        entry->constants.reset();
+      }
+    }
+  });
+  const auto result = real_streamline_set_constants(values, frame, viewport);
+  if (write_revision == 0) return result;
+  GuardHook([&] {
+    std::optional<StreamlineCameraConstants> camera;
+    if (result == sl::Result::eOk && index == static_cast<uint32_t>(frame)
+        && values.structType == sl::Constants::s_structType && values.structVersion >= sl::kStructVersion1
+        && values.orthographicProjection == sl::eFalse && values.cameraMotionIncluded == sl::eTrue
+        && values.motionVectors3D == sl::eFalse
+        && (values.depthInverted == sl::eFalse || values.depthInverted == sl::eTrue)
+        && (values.reset == sl::eFalse || values.reset == sl::eTrue)
+        && (values.motionVectorsJittered == sl::eFalse || values.motionVectorsJittered == sl::eTrue)) {
+      namespace geometry = temporal_backend::standalone_camera_source::internal;
+      const auto valid = [](float value) { return std::isfinite(value) && value != sl::INVALID_FLOAT; };
+      StreamlineCameraConstants candidate{
+          .jitter_x = values.jitterOffset.x, .jitter_y = values.jitterOffset.y,
+          .depth_inverted = values.depthInverted == sl::eTrue,
+          .motion_jittered = values.motionVectorsJittered == sl::eTrue, .reset = values.reset == sl::eTrue};
+      for (uint32_t row = 0; row < 4; ++row) {
+        const auto& value = values.cameraViewToClip.row[row];
+        std::copy_n(std::array{value.x, value.y, value.z, value.w}.begin(), 4, candidate.projection.begin() + row * 4);
+      }
+      const auto& p = values.cameraPos;
+      const auto& r = values.cameraRight;
+      const auto& u = values.cameraUp;
+      const auto& f = values.cameraFwd;
+      const std::array position{p.x, p.y, p.z};
+      if (std::ranges::all_of(candidate.projection, valid) && std::ranges::all_of(position, valid)
+          && std::ranges::all_of(std::array{r.x, r.y, r.z, u.x, u.y, u.z, f.x, f.y, f.z}, valid)
+          && valid(candidate.jitter_x) && valid(candidate.jitter_y)) {
+        const auto projection = geometry::ReadPerspectiveProjection(candidate.projection);
+        if (projection && candidate.depth_inverted ==
+                (projection->direction == temporal_backend::standalone_camera_source::DepthDirection::REVERSED)) {
+          // Invert the orthonormal camera-to-world basis into XeFG's row-major world-to-view.
+          const float sign = projection->forward_sign;
+          const float x = -(r.x * p.x + r.y * p.y + r.z * p.z);
+          const float y = -(u.x * p.x + u.y * p.y + u.z * p.z);
+          const float z = -sign * (f.x * p.x + f.y * p.y + f.z * p.z);
+          candidate.view = {r.x, u.x, sign * f.x, 0.f, r.y, u.y, sign * f.y, 0.f,
+                            r.z, u.z, sign * f.z, 0.f, x, y, z, 1.f};
+          if (valid(x) && valid(y) && valid(z) && geometry::IsRigidView(candidate.view)) {
+            camera = candidate;
+          }
+        }
+      }
+    }
+    RuntimeLock lock(runtime_mutex);
+    const auto found = streamline_viewports.find(view);
+    if (found == streamline_viewports.end() || found->second.camera_writes == 0
+        || write_revision < found->second.camera_first_write_revision) return;
+    auto& state = found->second;
+    --state.camera_writes;
+    if (overlap || write_revision != state.camera_write_revision
+        || configuration != configuration_generation.load(std::memory_order_relaxed)) return;
+    auto& frames = state.camera_frames;
+    const auto token = reinterpret_cast<uintptr_t>(&frame);
+    if (const auto& newest = frames.back(); newest && newest->frame == index) {
+      newest->pending_write = false;
+      if (newest->token != token || newest->configuration != configuration || newest->constants != camera) {
+        newest->constants.reset();
+      }
+      return;
+    }
+    // A repeated index in a different SDK slot has no unambiguous exact lookup.
+    for (const auto& old : frames) {
+      if (old && old->frame == index) {
+        old->constants.reset();
+        camera.reset();
+      }
+    }
+    std::rotate(frames.begin(), frames.begin() + 1, frames.end());
+    frames.back() = std::make_shared<StreamlineCameraFrame>(StreamlineCameraFrame{
+        .token = token, .frame = index, .viewport = view, .captured_ns = SteadyNowNs(),
+        .configuration = configuration, .constants = camera});
+  });
+  return result;
+}
+
 inline sl::Result HookedStreamlineEvaluate(
     sl::Feature feature,
     const sl::FrameToken& frame,
@@ -26158,7 +26324,39 @@ inline sl::Result HookedStreamlineEvaluate(
   }
   const uint64_t nr_before = successful_evaluations.load();
   // Its NGX turn (ngx_serial.hpp): sl.dlss evaluates NGX inside.
-  const sl::Result result = forward();
+  const sl::Result result = [&] {
+    auto& context = streamline_output_context;
+    if (feature != sl::kFeatureDLSS || !context.viewport
+        || standalone_xefg_frontend.load(std::memory_order_acquire) == 0
+        || independent_fg_enabled.load(std::memory_order_relaxed) == 0) return forward();
+    uint64_t camera_write_revision = 0;
+    {
+      RuntimeLock lock(runtime_mutex);
+      if (const auto viewport = streamline_viewports.find(*context.viewport);
+          viewport != streamline_viewports.end() && viewport->second.camera_writes == 0) {
+        camera_write_revision = viewport->second.camera_write_revision;
+        for (const auto& entry : viewport->second.camera_frames) {
+          if (!entry || entry->frame != context.frame || entry->token != reinterpret_cast<uintptr_t>(&frame)) continue;
+          if (entry->claimed) {
+            entry->constants.reset();
+          } else if (entry->constants && entry->configuration == configuration_generation.load(std::memory_order_relaxed)) {
+            context.camera = entry;
+          }
+          entry->claimed = true;
+        }
+      }
+    }
+    const auto result = forward();
+    if (result == sl::Result::eOk && context.camera && context.camera_source_observed && context.source && !context.source_ambiguous
+        && context.frame == static_cast<uint32_t>(frame)) {
+      RuntimeLock lock(runtime_mutex);
+      const auto viewport = streamline_viewports.find(*context.viewport);
+      context.camera->confirmed = viewport != streamline_viewports.end()
+          && viewport->second.camera_write_revision == camera_write_revision
+          && context.camera->constants.has_value() && !context.camera->pending_write;
+    }
+    return result;
+  }();
   if (result == sl::Result::eOk) {
     GuardHook([&] { ConfirmAdaptiveSourceOutput(streamline_output_context); });
   }
@@ -26532,11 +26730,13 @@ inline const detour_guard::Hook kStreamlineHooks[] = {
     {"slFreeResources", reinterpret_cast<void**>(&real_streamline_free[1]),
      reinterpret_cast<void*>(&HookedStreamlineFreeResources<1>),
      &streamline_records[4]},
+    {"slSetConstants", reinterpret_cast<void**>(&real_streamline_set_constants),
+     reinterpret_cast<void*>(&HookedStreamlineSetConstants), &streamline_records[5]},
 };
 // The plugin that implements each kStreamlineHooks entry.
 inline constexpr const wchar_t* kStreamlineHookPlugins[] = {
     L"sl.common.dll", L"sl.common.dll", L"sl.common.dll",
-    L"sl.dlss.dll",   L"sl.dlss_d.dll",
+    L"sl.dlss.dll",   L"sl.dlss_d.dll", L"sl.common.dll",
 };
 inline NgxHookRetry streamline_retry;
 // The sl.common image already judged unhookable (no gateway, not Streamline
@@ -26603,10 +26803,15 @@ inline void InstallStreamlineHooks() {
     // tool has wrapped could hand back anything.
     const uintptr_t offset = reinterpret_cast<uintptr_t>(function)
                              - reinterpret_cast<uintptr_t>(plugin);
-    if (function != nullptr
-        && offset < (detour_guard::ImageIdentity(plugin) & 0xFFFFFFFFu)) {
-      resolved[i] = function;
+    if (function == nullptr || offset >= (detour_guard::ImageIdentity(plugin) & 0xFFFFFFFFu)) continue;
+    if (kStreamlineHooks[i].real == reinterpret_cast<void**>(&real_streamline_set_constants)) {
+      MEMORY_BASIC_INFORMATION page{};
+      if (VirtualQuery(function, &page, sizeof(page)) != sizeof(page) || page.AllocationBase != plugin
+          || page.State != MEM_COMMIT || page.Type != MEM_IMAGE
+          || (page.Protect != PAGE_EXECUTE_READ && page.Protect != PAGE_EXECUTE)
+          || DetourCodeFromPointer(function, nullptr) != function) continue;
     }
+    resolved[i] = function;
   }
   const HMODULE interposer = GetModuleHandleW(L"sl.interposer.dll");
   const bool streamline2 =
@@ -26666,7 +26871,7 @@ inline void InstallStreamlineHooks() {
   for (size_t i = 0; i < std::size(kStreamlineHooks); ++i) {
     std::string& list = *kStreamlineHooks[i].real != nullptr ? live : missing;
     list += (list.empty() ? "" : ", ") + std::string(kStreamlineHooks[i].name);
-    if (i >= 3) list += " (" + NarrowPath(kStreamlineHookPlugins[i]) + ")";
+    if (i == 3 || i == 4) list += " (" + NarrowPath(kStreamlineHookPlugins[i]) + ")";
   }
   Log(reshade::log::level::info,
       "Streamline hooks installed in sl.common.dll: " + live

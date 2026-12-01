@@ -921,6 +921,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       .visible_x = pair.current.region.x, .visible_y = pair.current.region.y,
       .visible_width = pair.current.region.width, .visible_height = pair.current.region.height};
   auto* native_guides = (!bridged ? SelectStandaloneNativeGuides(stream, color, native_queue, false) : nullptr);
+  const auto explicit_camera = StandaloneStreamlineCamera(stream, native_guides, color);
   if (native_guides != nullptr) {
     const auto& contract = native_guides->contract;
     if (native_guides->motion != nullptr) {
@@ -949,10 +950,12 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     }
     frame.native_jitter_known = contract.has_jitter && contract.input_width != 0 && contract.input_height != 0;
     if (frame.native_jitter_known) {
-      frame.native_jitter_u = contract.jitter_x / contract.input_width;
-      frame.native_jitter_v = contract.jitter_y / contract.input_height;
+      frame.native_jitter_u = (explicit_camera ? explicit_camera->constants->jitter_x : contract.jitter_x)
+          / contract.input_width;
+      frame.native_jitter_v = (explicit_camera ? explicit_camera->constants->jitter_y : contract.jitter_y)
+          / contract.input_height;
     }
-    frame.reset |= contract.frame_reset != 0;
+    frame.reset |= (explicit_camera ? explicit_camera->constants->reset : contract.frame_reset != 0);
   }
   struct EditTurn {
     native_dlaa::StreamDx12* stream = nullptr;
@@ -1126,6 +1129,11 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     }
     if (submitted && native_guides != nullptr) {
       stream.standalone_guides.native_depth_source = native_guides->native_depth_source;
+      if (explicit_camera) {
+        const auto& delivery = stream.standalone_guides;
+        stream.standalone_explicit_camera = {.camera = explicit_camera, .frame = {stream.temporal_epoch, sequence},
+            .fence = delivery.fence.Get(), .value = delivery.value, .native_depth = delivery.native_depth_source};
+      }
     }
     return submitted;
   };
@@ -1628,11 +1636,22 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     inputs->guides_fence = delivery.fence.Get();
     inputs->guides_value = delivery.value;
     namespace camera_source = standalone_camera_source;
+    const auto& explicit_delivery = state.standalone_explicit_camera;
+    const auto& explicit_receipt = explicit_delivery.camera;
+    const bool explicit_camera = explicit_receipt && explicit_receipt->confirmed
+        && explicit_receipt->constants && !explicit_receipt->pending_write
+        && explicit_receipt->configuration == configuration_generation.load(std::memory_order_relaxed)
+        && explicit_delivery.frame == standalone_xefg_camera::FrameId{frame->source_epoch, frame->source_sequence}
+        && explicit_delivery.fence == delivery.fence.Get() && explicit_delivery.value == delivery.value
+        && delivery.motion_source == MotionSourceDx12::NATIVE
+        && delivery.native_depth && delivery.native_depth_convention_known && explicit_delivery.native_depth != 0
+        && explicit_delivery.native_depth == delivery.native_depth_source
+        && delivery.native_depth_inverted == explicit_receipt->constants->depth_inverted;
     if (state.standalone_camera_samples_epoch != frame->source_epoch) {
       state.standalone_camera_samples_epoch = frame->source_epoch;
       state.standalone_camera_samples_sequence = 0;
     }
-    if (module.read_camera_samples != nullptr) {
+    if (!explicit_camera && module.read_camera_samples != nullptr) {
       CameraSamplesDx12 completed;
       if (module.read_camera_samples(producer, frame->source_epoch, frame->source_sequence, &completed)
           && completed.current.epoch == frame->source_epoch && completed.previous.epoch == frame->source_epoch
@@ -1663,22 +1682,27 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       }
     }
     const auto& current_view = state.standalone_camera_frames[frame->source_sequence % state.standalone_camera_frames.size()];
-    if (current_view && current_view->frame == standalone_xefg_camera::FrameId{frame->source_epoch, frame->source_sequence}) {
+    if (!explicit_camera && current_view
+        && current_view->frame == standalone_xefg_camera::FrameId{frame->source_epoch, frame->source_sequence}) {
       state.standalone_camera = camera_source::observer.FreezeSnapshot(*current_view);
     }
     CameraEstimateDx12 camera;
     bool camera_ready = false;
-    if (state.standalone_camera
+    const bool observed_camera = !explicit_camera && state.standalone_camera
         && state.standalone_camera->frame.frame == standalone_xefg_camera::FrameId{frame->source_epoch, frame->source_sequence}
         && delivery.native_depth && delivery.native_depth_convention_known
         && delivery.native_depth_source == StandaloneDepthIdentity(state.standalone_camera->frame.surface.depth_resource)
-        && delivery.native_depth_inverted == (state.standalone_camera->depth_direction == camera_source::DepthDirection::REVERSED)) {
-      const auto& source = *state.standalone_camera;
-      std::copy(source.view.begin(), source.view.end(), camera.view);
-      std::copy(source.projection.begin(), source.projection.end(), camera.projection);
-      if (source.depth_direction == camera_source::DepthDirection::FORWARD) {
+        && delivery.native_depth_inverted == (state.standalone_camera->depth_direction == camera_source::DepthDirection::REVERSED);
+    if (explicit_camera || observed_camera) {
+      const auto& view = (explicit_camera ? explicit_receipt->constants->view : state.standalone_camera->view);
+      const auto& projection = (explicit_camera ? explicit_receipt->constants->projection : state.standalone_camera->projection);
+      std::ranges::copy(view, camera.view);
+      std::ranges::copy(projection, camera.projection);
+      if (!delivery.native_depth_inverted) {
         // The guide output is near-one; use the matching reverse-Z projection.
-        for (size_t row = 0; row < 4; ++row) camera.projection[4 * row + 2] = camera.projection[4 * row + 3] - camera.projection[4 * row + 2];
+        for (size_t row = 0; row < 4; ++row) {
+          camera.projection[4 * row + 2] = camera.projection[4 * row + 3] - camera.projection[4 * row + 2];
+        }
       }
       camera.epoch = frame->source_epoch;
       camera.sequence = frame->source_sequence;
@@ -1687,6 +1711,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       camera.visible_y = visible.y;
       camera.visible_width = visible.width;
       camera.visible_height = visible.height;
+      camera.reset_history = explicit_camera && explicit_receipt->constants->reset;
       inputs->camera_read.stage = CameraReadStageDx12::READY;
       camera_ready = true;
     } else if (delivery.native_depth && !delivery.native_depth_convention_known) {
@@ -1737,6 +1762,15 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     inputs->depth.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     inputs->motion_scale_x = static_cast<float>(color.Width);
     inputs->motion_scale_y = static_cast<float>(color.Height);
+    if (explicit_camera) {
+      static std::atomic_bool logged_streamline_camera = false;
+      if (!logged_streamline_camera.exchange(true)) {
+        Log(reshade::log::level::info, "Independent XeFG accepted Streamline camera: viewport="
+            + std::to_string(explicit_receipt->viewport) + " token_frame=" + std::to_string(explicit_receipt->frame)
+            + " source_epoch=" + std::to_string(frame->source_epoch)
+            + " source_sequence=" + std::to_string(frame->source_sequence));
+      }
+    }
   } catch (...) {
     return;
   }
