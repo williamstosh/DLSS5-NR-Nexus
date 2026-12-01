@@ -1142,6 +1142,30 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       choose_engine(fg_panel::Engine::INTEL_XEFG);
       check(shows(restart_line) && shows(ui::Tr("Unmeasured")), "pending engine keeps real output rate unmeasured");
       fit_settings_page();
+      check(shows(ui::Tr("Intel XeSS-FG generated frames")) && shows(ui::Tr("XeLL output FPS limit")) && shows(ui::Tr("FG engine")),
+            "a saved Intel engine exposes its controls when Nexus owns frame generation");
+      const auto window = reinterpret_cast<const void*>(fg_runtime->output.swapchain);
+      fg_panel::Runtime previous;
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& actual = runtime::present_streams.at(window).temporal_fg_ui;
+        previous = actual;
+        actual.owner = fg_panel::Owner::EXTERNAL_XEFG;
+        actual.installed_engine.reset();
+      }
+      settle();
+      check(shows(ui::Tr(fg_panel::OwnerLabel(fg_panel::Owner::EXTERNAL_XEFG)))
+                && shows(ui::Tr("Provide inputs to external FG"))
+                && runtime::kSetIndependentDxgiBackend.Get() == 1,
+            "the actual external owner is rendered without changing the saved Intel engine");
+      check(!shows(ui::Tr("Intel XeSS-FG generated frames")) && !shows(ui::Tr("XeLL output FPS limit")) && !shows(ui::Tr("FG engine")),
+            "external frame generation hides saved Intel controls and the independent engine summary");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        runtime::present_streams.at(window).temporal_fg_ui = previous;
+      }
+      settle();
+      fit_settings_page();
       interaction = "production OnOverlay, actual ImGui navigation and engine selection, isolated INI readback; "
                     "synthetic AMD-owned DX12 window, no generation or display evidence";
     } else if (fg_monitor_snapshot) {

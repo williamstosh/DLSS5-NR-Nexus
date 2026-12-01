@@ -34018,7 +34018,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   settings.engine.requested = independent_dxgi_backend.load(std::memory_order_relaxed);
   settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;
   const auto status = panel::Project(settings, actual);
-  if (!vulkan_output && (actual.owner == panel::Owner::NEXUS_XEFG || settings.engine.requested == 1u)) {
+  if (!external && !vulkan_output && (actual.owner == panel::Owner::NEXUS_XEFG || settings.engine.requested == 1u)) {
     const auto maximum = (intel ? std::min(intel->settings.device_max_interpolations, panel::kMaxSavedXeFGInterpolations) : 0u);
     const auto chosen = xefg_interpolations.load(std::memory_order_relaxed);
     ui::RowLabel("Intel XeSS-FG generated frames", "Select how many frames to add between two game frames.");
@@ -34114,9 +34114,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         : actual.external_input_submitted ? panel::ProgressLabel(panel::Progress::EXTERNAL_INPUT) : "Pending confirmation");
   } else {
     draw_saved("FG switch", settings.enabled, actual.enabled ? (*actual.enabled ? "On" : "Off") : "Unconfirmed");
+    draw_saved("FG engine", settings.engine,
+        actual.installed_engine ? panel::EngineLabel(*actual.installed_engine) : "Unconfirmed");
   }
-  draw_saved("FG engine", settings.engine,
-      actual.installed_engine ? panel::EngineLabel(*actual.installed_engine) : "Unconfirmed");
   const auto restart = [&](bool required, const char* item) {
     if (!required) return;
     ImGui::TextColored(ui::CurrentTheme().warn, "%s: %s",
