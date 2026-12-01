@@ -104,13 +104,14 @@ struct Context {
     camera::FrameId frame;
     uint32_t x = 0, y = 0, width = 0, height = 0;
     bool missed_cutoff = false;
+    bool contains_estimated_depth = false;
   };
   std::unique_ptr<camera::D3D12Gather> camera_gather;
   std::array<CameraSample, camera::D3D12Gather::SLOT_COUNT> camera_samples;
   std::unique_ptr<camera::Tracker> camera_tracker;
   CameraEstimateDx12 confirmed_camera;
-  CameraDepthMapDx12 confirmed_camera_depth;
-  camera::GatherConstants camera_previous;
+  CameraSampleFrameDx12 previous_camera_input;
+  uint32_t previous_camera_transfer = 0;
   camera::FrameId camera_resource_mismatch;
   std::optional<std::array<float, 2>> previous_jitter;
   std::array<OutputDx12, RING_SIZE> receipts{};
@@ -415,15 +416,11 @@ struct Context {
     return finish(result, result == Result::FAILED ? "nvof_submission_unavailable" : nullptr);
   }
 
-  bool EnableCamera(const Shader& shader, CameraDeviceIdentityDx12 identity = nullptr, const Shader* depth_shader = nullptr) {
+  bool EnableCamera(const Shader& shader, CameraDeviceIdentityDx12 identity = nullptr) {
     if (camera_gather != nullptr) return true;
     if (shader.data == nullptr || shader.size == 0) return false;
     auto gather = std::make_unique<camera::D3D12Gather>();
-    std::span<const std::byte> depth;
-    if (depth_shader != nullptr && depth_shader->data != nullptr && depth_shader->size != 0) {
-      depth = {static_cast<const std::byte*>(depth_shader->data), depth_shader->size};
-    }
-    if (!gather->Initialize(device.Get(), {static_cast<const std::byte*>(shader.data), shader.size}, identity, depth)) return false;
+    if (!gather->Initialize(device.Get(), {static_cast<const std::byte*>(shader.data), shader.size}, identity)) return false;
     camera_tracker = std::make_unique<camera::Tracker>();
     camera_gather = std::move(gather);
     return true;
@@ -433,19 +430,24 @@ struct Context {
     if (previous.sequence == 0 || camera_tracker->HasAnchor(previous, current.width, current.height)) return;
     for (uint32_t i = 0; i < camera_samples.size(); ++i) {
       auto& sample = camera_samples[i];
-      if (sample.frame != previous || (missed_only && !sample.missed_cutoff)
+      if (sample.frame != previous || sample.contains_estimated_depth || (missed_only && !sample.missed_cutoff)
           || sample.x != current.x || sample.y != current.y
           || sample.width != current.width || sample.height != current.height) continue;
       camera::SampleBatch completed;
       const auto outcome = camera_gather->Read(i, previous, &completed);
       if (outcome != camera::Readback::PENDING) sample = {};
-      if (outcome == camera::Readback::READY) {
+      if (outcome == camera::Readback::READY && completed.current_depth == CameraSampleDepthDx12::NATIVE_DEVICE
+          && completed.previous_depth == CameraSampleDepthDx12::NATIVE_DEVICE) {
         camera_tracker->RecoverCompletedPredecessor(previous, {.previous = completed.previous,
             .current = completed.current, .width = current.width, .height = current.height,
-            .samples = completed.tracks}, completed.depth_domain);
+            .samples = completed.tracks}, {});
       }
       return;
     }
+  }
+
+  bool ReadCameraSamples(uint64_t epoch, uint64_t before_sequence, CameraSamplesDx12* output) const {
+    return camera_gather != nullptr && camera_gather->Peek(epoch, before_sequence, output);
   }
 
   bool ReadCamera(uint64_t epoch, uint64_t source_sequence, CameraEstimateDx12* output,
@@ -460,8 +462,6 @@ struct Context {
     if (output == nullptr || epoch == 0 || source_sequence == 0) return finish(Stage::INVALID_INPUT);
     if (camera_gather == nullptr || camera_tracker == nullptr) return finish(Stage::DISABLED);
     if (confirmed_camera.epoch == epoch && confirmed_camera.sequence == source_sequence) {
-      if (depth_map == nullptr && confirmed_camera_depth.Needed()) return finish(Stage::DEPTH_MAP_CONSUMER_REQUIRED);
-      if (depth_map != nullptr) *depth_map = confirmed_camera_depth;
       *output = confirmed_camera;
       return finish(Stage::READY);
     }
@@ -472,6 +472,7 @@ struct Context {
       camera::SampleBatch batch;
       const auto state = camera_gather->Read(i, expected, &batch);
       if (state == camera::Readback::PENDING) {
+        if (sample.contains_estimated_depth) return finish(Stage::ESTIMATED_DEPTH_NOT_CURRENT_VIEW);
         sample.missed_cutoff = true;
         return finish(Stage::PENDING);
       }
@@ -485,9 +486,13 @@ struct Context {
         case camera::Readback::PENDING: return finish(Stage::PENDING);
       }
       if (batch.current != expected) return finish(Stage::WRONG_FRAME);
-      RecoverCameraPredecessor(batch.previous, actual, false);
+      if (batch.current_depth != batch.previous_depth) return finish(Stage::ESTIMATED_DEPTH_NOT_CURRENT_VIEW);
+      const bool estimated = (batch.current_depth == CameraSampleDepthDx12::ESTIMATED_RELATIVE_INVERSE);
+      if (!estimated) {
+        RecoverCameraPredecessor(batch.previous, actual, false);
+      }
       const auto solved = camera_tracker->Solve({.previous = batch.previous, .current = batch.current,
-          .width = actual.width, .height = actual.height, .samples = batch.tracks});
+          .width = actual.width, .height = actual.height, .samples = batch.tracks, .relative_inverse_depth = estimated});
       if (status != nullptr) {
         using Fit = CameraFitCodeDx12;
         using Code = camera::ResultCode;
@@ -503,6 +508,9 @@ struct Context {
               case camera::ProjectionFailure::MEASURED_PARAMETERS: status->fit_code = Fit::INVALID_MEASURED_PROJECTION; break;
               case camera::ProjectionFailure::ESTIMATED_INVERSE_GAUGE: status->fit_code = Fit::ESTIMATED_DEPTH_GAUGE; break;
               case camera::ProjectionFailure::CLIP_PARAMETERS: status->fit_code = Fit::INVALID_CLIP_PROJECTION; break;
+              case camera::ProjectionFailure::RELATIVE_DEPTH_NOT_CURRENT_VIEW:
+                status->fit_code = Fit::RELATIVE_DEPTH_NOT_CURRENT_VIEW;
+                break;
               default: status->fit_code = Fit::INCONSISTENT_PROJECTION; break;
             }
             break;
@@ -515,19 +523,15 @@ struct Context {
         status->held_out_p80_px = solved.held_out_p80_px;
         status->held_out_p80_depth = solved.held_out_p80_depth;
       }
+      if (estimated) return finish(Stage::ESTIMATED_DEPTH_NOT_CURRENT_VIEW);
       if (!solved) return finish(Stage::FIT_REJECTED);
       if (solved.frame != expected) return finish(Stage::WRONG_FRAME);
-      if (solved.device_depth.Needed()) {
-        if (depth_map == nullptr) {
-          camera_tracker->Reset();
-          return finish(Stage::DEPTH_MAP_CONSUMER_REQUIRED);
-        }
-        if (!batch.depth_domain.Admits(expected, solved.device_depth)) {
-          camera_tracker->Reset();
-          return finish(batch.depth_domain.frame == expected ? Stage::DEPTH_DOMAIN_REJECTED : Stage::DEPTH_DOMAIN_UNCONFIRMED);
-        }
+      // A fitted projection for native depth must agree with the existing
+      // device-depth domain in both frames. There is no calibrated substitute.
+      if (solved.device_depth.Needed() || solved.previous_device_depth.Needed()) {
+        camera_tracker->Reset();
+        return finish(Stage::DEPTH_DOMAIN_REJECTED);
       }
-      confirmed_camera_depth = {.scale = solved.device_depth.scale, .bias = solved.device_depth.bias};
       std::copy(solved.view.begin(), solved.view.end(), confirmed_camera.view);
       std::copy(solved.projection.begin(), solved.projection.end(), confirmed_camera.projection);
       confirmed_camera.epoch = epoch;
@@ -537,9 +541,12 @@ struct Context {
       confirmed_camera.visible_width = actual.width;
       confirmed_camera.visible_height = actual.height;
       confirmed_camera.reset_history = solved.reset_history;
-      if (depth_map != nullptr) *depth_map = confirmed_camera_depth;
       *output = confirmed_camera;
       return finish(Stage::READY);
+    }
+    if (camera::SampleFrameId(previous_camera_input) == expected
+        && previous_camera_input.depth == CameraSampleDepthDx12::ESTIMATED_RELATIVE_INVERSE) {
+      return finish(Stage::ESTIMATED_DEPTH_NOT_CURRENT_VIEW);
     }
     return finish(camera_resource_mismatch == expected ? Stage::GATHER_RESOURCE_MISMATCH : Stage::NO_MATCHING_SAMPLE);
   }
@@ -558,7 +565,8 @@ struct Context {
       const auto i = submitted.slot % camera::D3D12Gather::SLOT_COUNT;
       const camera::FrameId actual{submitted.source_generation, submitted.source_sequence};
       if (camera_samples[i].frame == actual
-          && camera_gather->Submitted(i, actual, submitted.fence, submitted.value) && actual.sequence > 1) {
+          && camera_gather->Submitted(i, actual, submitted.fence, submitted.value) && actual.sequence > 1
+          && !camera_samples[i].contains_estimated_depth) {
         // GPU work for this frame is already queued. If the immediately
         // preceding camera missed its presentation cutoff, retain its
         // confirmed calibration without publishing the old pose to XeFG.
@@ -1053,42 +1061,64 @@ struct Context {
       input.commands->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
       output.depth.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
-    const bool depth_ready = depth_history_valid || (normalize_native_depth && input.native_depth != nullptr);
+    const bool native_depth_ready = normalize_native_depth && input.native_depth != nullptr;
+    const bool depth_ready = depth_history_valid || native_depth_ready;
     if (camera_gather != nullptr) {
       const auto index = input.slot % camera::D3D12Gather::SLOT_COUNT;
       auto& sample = camera_samples[index];
       if (sample.frame.sequence != 0 && camera_gather->Read(index, sample.frame, nullptr) != camera::Readback::PENDING) {
         sample = {};
       }
-      const camera::GatherConstants gather_constants{
-          .current_visible = SourceVisible(input), .previous_visible = camera_previous.current_visible,
-          .transfer_function = transfer_function, .previous_transfer_function = camera_previous.transfer_function};
-      if (reset) camera_tracker->Reset();
-      if (!reset && ready && depth_ready && previous_slot != input.slot && receipts[previous_slot].depth_ready
-          && sample.frame.sequence == 0) {
-        const camera::FrameId current_frame{input.source_generation, input.source_sequence};
-        const camera::FrameId previous_frame{generation, sequence};
-        const auto device_depth_rect = (infer_depth
-            ? camera::MapDepthRect({.x = (cropped ? input.visible_x : 0u), .y = (cropped ? input.visible_y : 0u),
-                                   .width = (cropped ? input.visible_width : width),
-                                   .height = (cropped ? input.visible_height : height)},
-                                  width, height, depth_width, depth_height)
-            : camera::DepthRect{});
+      using Depth = CameraSampleDepthDx12;
+      const CameraSampleFrameDx12 current_camera_input{
+          .epoch = input.source_generation, .sequence = input.source_sequence,
+          .visible_x = (cropped ? input.visible_x : 0u), .visible_y = (cropped ? input.visible_y : 0u),
+          .visible_width = (cropped ? input.visible_width : width), .visible_height = (cropped ? input.visible_height : height),
+          .depth = (native_depth_ready ? Depth::NATIVE_DEVICE
+                                      : depth_history_valid ? Depth::ESTIMATED_RELATIVE_INVERSE : Depth::UNAVAILABLE),
+          .native_depth_inverted = native_depth_ready && input.native_depth_inverted,
+          .jitter_known = jitter_known, .motion_is_unjittered = native_motion != nullptr,
+          .raster_jitter_u = (jitter_known ? input.native_jitter_u : 0.f),
+          .raster_jitter_v = (jitter_known ? input.native_jitter_v : 0.f)};
+      const bool same_visible = current_camera_input.visible_x == previous_camera_input.visible_x
+          && current_camera_input.visible_y == previous_camera_input.visible_y
+          && current_camera_input.visible_width == previous_camera_input.visible_width
+          && current_camera_input.visible_height == previous_camera_input.visible_height;
+      const bool compatible_jitter = current_camera_input.jitter_known == previous_camera_input.jitter_known;
+      if (reset || !same_visible || !compatible_jitter) {
+        camera_tracker->Reset();
+      }
+      if (!reset && same_visible && compatible_jitter && ready && depth_ready && previous_slot != input.slot
+          && previous_camera_input.depth != Depth::UNAVAILABLE && sample.frame.sequence == 0) {
+        const std::array current_jitter{current_camera_input.raster_jitter_u, current_camera_input.raster_jitter_v};
+        const std::array previous_jitter_uv{previous_camera_input.raster_jitter_u, previous_camera_input.raster_jitter_v};
+        const camera::GatherConstants gather_constants{
+            .current_visible = visible, .previous_visible = visible,
+            .transfer_function = transfer_function, .previous_transfer_function = previous_camera_transfer,
+            .current_depth_is_estimated = current_camera_input.depth == Depth::ESTIMATED_RELATIVE_INVERSE,
+            .previous_depth_is_estimated = previous_camera_input.depth == Depth::ESTIMATED_RELATIVE_INVERSE,
+            .current_raster_jitter_uv = current_jitter, .previous_raster_jitter_uv = previous_jitter_uv,
+            .motion_to_raster_uv = (current_camera_input.motion_is_unjittered
+                ? std::array{previous_jitter_uv[0] - current_jitter[0], previous_jitter_uv[1] - current_jitter[1]}
+                : std::array{0.f, 0.f})};
+        const auto current_frame = camera::SampleFrameId(current_camera_input);
         bool resource_mismatch = false;
         if (camera_gather->Record(index, input.commands,
-                {.previous = previous_frame, .current = current_frame, .constants = gather_constants,
+                {.previous = previous_camera_input, .current = current_camera_input, .constants = gather_constants,
                  .motion = {output.motion.texture.Get()}, .current_depth = {output.depth.texture.Get()},
                  .previous_depth = {outputs[previous_slot].depth.texture.Get()}, .confidence = {output.confidence.texture.Get()},
-                 .current_color = {current.texture.Get()}, .previous_color = {source_color[previous_source].texture.Get()},
-                 .device_depth_rect = device_depth_rect},
+                 .current_color = {current.texture.Get()}, .previous_color = {source_color[previous_source].texture.Get()}},
                 &resource_mismatch)) {
-          sample = {.frame = current_frame, .x = (cropped ? input.visible_x : 0u), .y = (cropped ? input.visible_y : 0u),
-                    .width = (cropped ? input.visible_width : width), .height = (cropped ? input.visible_height : height)};
+          sample = {.frame = current_frame, .x = current_camera_input.visible_x, .y = current_camera_input.visible_y,
+                    .width = current_camera_input.visible_width, .height = current_camera_input.visible_height,
+                    .contains_estimated_depth = gather_constants.current_depth_is_estimated != 0
+                        || gather_constants.previous_depth_is_estimated != 0};
         } else if (resource_mismatch) {
           camera_resource_mismatch = current_frame;
         }
       }
-      camera_previous = gather_constants;
+      previous_camera_input = current_camera_input;
+      previous_camera_transfer = transfer_function;
     }
     previous_jitter = (jitter_known ? std::optional(std::array{input.native_jitter_u, input.native_jitter_v}) : std::nullopt);
     generation = input.source_generation;

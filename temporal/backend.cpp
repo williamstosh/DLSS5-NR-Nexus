@@ -147,7 +147,7 @@ extern "C" __declspec(dllexport) bool NexusTemporalEnableCameraWithDepthDomainDx
     void* context, const backend::Shader* tracking, const backend::Shader* depth_domain,
     backend::CameraDeviceIdentityDx12 identity) noexcept {
   if (context == nullptr || tracking == nullptr || depth_domain == nullptr || identity == nullptr) return false;
-  try { return static_cast<backend::dx12::Context*>(context)->EnableCamera(*tracking, identity, depth_domain); }
+  try { return static_cast<backend::dx12::Context*>(context)->EnableCamera(*tracking, identity); }
   catch (...) { return false; }
 }
 

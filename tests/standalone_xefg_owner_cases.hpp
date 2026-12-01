@@ -46,6 +46,7 @@ struct Mock {
 
   Com device{this}, queue{this}, proxy{this}, allocator{this}, list{this};
   Com backbuffer{this}, motion{this}, depth{this}, ui{this}, fence{this}, guide_fence{this};
+  sdk::ComPtr<IUnknown> proxy_lifetime;
   std::shared_ptr<sdk::Runtime> runtime = std::make_shared<sdk::Runtime>();
   std::vector<uint64_t> signals;
   std::vector<std::pair<ID3D12Fence*, uint64_t>> waits;
@@ -58,6 +59,7 @@ struct Mock {
   HRESULT present = S_OK;
   HRESULT get_buffer = S_OK;
   HRESULT color_space = S_OK;
+  HRESULT set_proxy_private_data = S_OK;
   bool recording = false;
   bool auto_complete = true;
   bool fail_signal = false;
@@ -92,8 +94,10 @@ struct Mock {
     });
     device.Set(37, +[](Com*) -> HRESULT { return S_OK; });
     const auto get_device = +[](Com* self, REFIID, void** out) -> HRESULT { return self->mock->device.Give(out); };
-    const auto resource_desc = +[](Com*, D3D12_RESOURCE_DESC* out) -> D3D12_RESOURCE_DESC* {
-      *out = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = 20, .Height = 10,
+    const auto resource_desc = +[](Com* self, D3D12_RESOURCE_DESC* out) -> D3D12_RESOURCE_DESC* {
+      const bool low_resolution_guide = self == &self->mock->motion || self == &self->mock->depth;
+      *out = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+              .Width = (low_resolution_guide ? 10u : 20u), .Height = (low_resolution_guide ? 5u : 10u),
               .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0}};
       return out;
     };
@@ -130,6 +134,20 @@ struct Mock {
     list.Set(26, +[](Com*, UINT, const D3D12_RESOURCE_BARRIER*) {});
     fence.Set(8, +[](Com* self) -> UINT64 { return self->mock->completed; });
     fence.Set(9, +[](Com*, UINT64, HANDLE) -> HRESULT { return E_FAIL; });
+    proxy.Set(2, +[](Com* self) -> ULONG {
+      const auto refs = --self->refs;
+      if (refs == 0) {
+        self->mock->proxy_lifetime.Reset();
+      }
+      return refs;
+    });
+    proxy.Set(4, +[](Com* self, REFGUID, const IUnknown* data) -> HRESULT {
+      const auto result = self->mock->set_proxy_private_data;
+      if (SUCCEEDED(result)) {
+        self->mock->proxy_lifetime = const_cast<IUnknown*>(data);
+      }
+      return result;
+    });
     proxy.Set(8, +[](Com* self, UINT, UINT flags) -> HRESULT {
       auto& m = *self->mock;
       if ((flags & DXGI_PRESENT_TEST) != 0) {
@@ -247,7 +265,8 @@ struct Mock {
     runtime->xefgSwapChainDestroy = +[](xefg_swapchain_handle_t handle) {
       auto& m = *reinterpret_cast<Mock*>(handle);
       ++m.fg_destroys;
-      return m.proxy.refs > 1 ? XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE : XEFG_SWAPCHAIN_RESULT_SUCCESS;
+      return m.proxy.As<IDXGISwapChain4>()->Release() != 0
+          ? XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE : XEFG_SWAPCHAIN_RESULT_SUCCESS;
     };
   }
 
@@ -393,11 +412,16 @@ void Run(Check check) {
         "resize can explicitly recover the same physical generation");
 
   sdk::ComPtr<IDXGISwapChain4> outstanding = owner->window.SwapChain();
+  const std::weak_ptr<sdk::Runtime> runtime = mock.runtime;
+  mock.runtime.reset();
   owner.release();
-  check(!adapter::TryDestroy(context) && mock.fg_destroys == 1 && mock.ll_destroys == 0,
+  check(!adapter::TryDestroy(context) && mock.fg_destroys == 1 && mock.ll_destroys == 0 && !runtime.expired(),
         "-19 keeps XeLL and owner alive after FG's terminal destroy");
+  check(!adapter::TryDestroy(context) && mock.fg_destroys == 1 && mock.ll_destroys == 0 && !runtime.expired()
+            && adapter::QueryDiagnostics(context).retirement_result == XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE,
+        "another retirement attempt stays blocked while the external proxy reference is held");
   outstanding.Reset();
-  check(adapter::TryDestroy(context) && mock.fg_destroys == 1 && mock.ll_destroys == 1,
+  check(adapter::TryDestroy(context) && mock.fg_destroys == 1 && mock.ll_destroys == 1 && runtime.expired(),
         "returning proxy refs permits remaining retirement without destroying FG twice");
 
   Mock failed_init;
@@ -415,8 +439,18 @@ void Run(Check check) {
   check(failure == XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED && !adapter::TryDestroy(failed_owner)
             && retired == failed_owner && failed_init.ll_destroys == 0,
         "partial initialization transfers failed cleanup to the retirement callback");
+  check(!adapter::TryDestroy(failed_owner) && failed_init.fg_destroys == 1 && failed_init.ll_destroys == 0,
+        "retirement of a partially initialized owner also waits for proxy destruction");
   initialization_reference.Reset();
   check(adapter::TryDestroy(failed_owner) && failed_init.fg_destroys == 1 && failed_init.ll_destroys == 1,
         "partially initialized owner retires after returning the remaining references");
+
+  Mock no_lifetime;
+  sdk::Window unpublished;
+  no_lifetime.set_proxy_private_data = E_ACCESSDENIED;
+  check(no_lifetime.Initialize(&unpublished) == XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE
+            && unpublished.Close() == XEFG_SWAPCHAIN_RESULT_SUCCESS
+            && no_lifetime.fg_destroys == 1 && no_lifetime.ll_destroys == 1,
+        "a proxy without a lifetime witness fails initialization before publication and retires normally");
 }
 }  // namespace standalone_xefg_owner_cases

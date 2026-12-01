@@ -10,8 +10,11 @@
 
 #include <funnel.hpp>
 #include <temporal/standalone_xefg_camera.hpp>
+#include <temporal/standalone_source_frame.hpp>
 #include <temporal_guides.hpp>
 #include <temporal_media.hpp>
+
+#include "standalone_xefg_camera_boundary_cases.hpp"
 
 int main() {
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -29,6 +32,21 @@ int main() {
       std::cerr << "FAIL temporal guides: " << message << '\n';
     }
   };
+  renodx::addons::dlss5::temporal_backend::standalone_xefg_camera::tests::CheckCameraDepthBoundary(check);
+  {
+    using renodx::addons::dlss5::temporal_backend::StandaloneSourceFrame;
+    const StandaloneSourceFrame observed{.frontend = 11, .application_color = 22,
+        .buffer_generation = 3, .application_attempt = 4, .source_epoch = 5, .source_sequence = 6,
+        .complete_scene = true};
+    check(observed.Matches(11, 22, 3, 4, 5, 6), "current complete source binds the closed application base");
+    check(!observed.Matches(11, 22, 3, 5, 5, 6), "missing source callback cannot pair old guides with a new base");
+    check(!observed.Matches(11, 23, 3, 4, 5, 6) && !observed.Matches(11, 22, 4, 4, 5, 6),
+          "buffer identity and generation cannot borrow another source");
+    auto partial = observed;
+    partial.complete_scene = false;
+    check(!partial.Matches(11, 22, 3, 4, 5, 6), "a closed dirty base does not prove a complete pre-edit scene");
+    check(!StandaloneSourceFrame{}.Matches(11, 22, 3, 4, 5, 6), "unobserved sources have no interpolation history");
+  }
   {
     namespace camera = renodx::addons::dlss5::temporal_backend::standalone_xefg_camera;
     constexpr uint32_t width = 1664, height = 986;

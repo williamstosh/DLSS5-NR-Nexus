@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -436,6 +437,7 @@ struct Slot {
   std::vector<std::pair<ComPtr<ID3D12Fence>, uint64_t>> producer_fences;
   ComPtr<ID3D12Resource> calibrated_depth;
   camera::D3D12DeviceDepth::Slot depth_descriptors;
+  camera::D3D12DeviceDepth::Slot motion_descriptors;
   D3D12_RESOURCE_STATES depth_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   uint64_t fence_value = 0;
 };
@@ -465,6 +467,35 @@ inline void Transition(ID3D12GraphicsCommandList* commands, ID3D12Resource* reso
   commands->ResourceBarrier(1, &barrier);
 }
 
+class ProxyLifetime final : public IUnknown {
+ public:
+  static inline constexpr GUID PRIVATE_DATA{0x7d4deb69, 0xc8f7, 0x40e7, {0x86, 0x0d, 0xe2, 0xe1, 0x98, 0x57, 0x38, 0x03}};
+
+  explicit ProxyLifetime(std::shared_ptr<std::atomic_bool> released) noexcept : released_(std::move(released)) {}
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** output) override {
+    if (output == nullptr) return E_POINTER;
+    *output = nullptr;
+    if (iid != __uuidof(IUnknown)) return E_NOINTERFACE;
+    *output = static_cast<IUnknown*>(this);
+    AddRef();
+    return S_OK;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const auto remaining = --references_;
+    if (remaining == 0) {
+      released_->store(true, std::memory_order_release);
+      delete this;
+    }
+    return remaining;
+  }
+
+ private:
+  std::atomic_ulong references_{1};
+  std::shared_ptr<std::atomic_bool> released_;
+};
+
 class Window {
  public:
   Window() = default;
@@ -486,6 +517,7 @@ class Window {
     sdk_enabled_.reset();
     submitted_ = 0;
     runtime_ = info.runtime;
+    inverted_depth_ = info.inverted_depth;
     observe_base_ = info.observe_base;
     observer_context_ = info.observer_context;
     quiesce_xell_gpu_ = info.quiesce_xell_gpu;
@@ -546,6 +578,16 @@ class Window {
     if (result < 0) return result;
     result = runtime_->xefgSwapChainD3D12GetSwapChainPtr(context_, IID_PPV_ARGS(&swapchain_));
     if (result < 0) return result;
+    {
+      auto released = std::make_shared<std::atomic_bool>(false);
+      ComPtr<IUnknown> lifetime;
+      lifetime.Attach(new ProxyLifetime(released));
+      if (FAILED(swapchain_->SetPrivateDataInterface(ProxyLifetime::PRIVATE_DATA, lifetime.Get()))) {
+        return XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
+      }
+      // The swap chain is the sole owner of the notification interface.
+      proxy_released_ = std::move(released);
+    }
     result = runtime_->xefgSwapChainD3D12GetInitializationParameters(context_, &initialization_);
     if (result < 0) return result;
     result = runtime_->xefgSwapChainGetProperties(context_, &properties_);
@@ -752,6 +794,7 @@ class Window {
       }
     }
     Resource sdk_depth = frame.depth;
+    Resource sdk_motion = frame.motion;
     auto depth_state = slot.depth_state;
     if (interpolate && frame.device_depth.Needed()) {
       const auto source_depth = frame.depth.texture->GetDesc();
@@ -788,6 +831,29 @@ class Window {
       prepared.depth_pair_available = rebased;
       interpolate = rebased;
     }
+    if (interpolate && motion_extent.x == base_extent.x && motion_extent.y == base_extent.y) {
+      // Target-resolution motion needs foreground dilation. Keep the original
+      // guides intact for camera fitting and the other consumers.
+      auto* const commands = slot.commands.Get();
+      Transition(commands, frame.motion.texture, frame.motion.state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      Transition(commands, sdk_depth.texture, sdk_depth.state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      auto* dilated = depth_rebase_available_ && frame.motion.offset.x == sdk_depth.offset.x
+          && frame.motion.offset.y == sdk_depth.offset.y ? depth_rebase_.RecordDilate(commands,
+          {.resource = frame.motion.texture, .format = frame.motion.texture->GetDesc().Format},
+          {.resource = sdk_depth.texture, .format = sdk_depth.texture->GetDesc().Format},
+          {.x = frame.motion.offset.x, .y = frame.motion.offset.y, .width = motion_extent.x, .height = motion_extent.y},
+          &slot.motion_descriptors, inverted_depth_) : nullptr;
+      Transition(commands, frame.motion.texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, frame.motion.state);
+      Transition(commands, sdk_depth.texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, sdk_depth.state);
+      if (dilated != nullptr) {
+        slot.inputs.emplace_back(frame.motion.texture);
+        slot.inputs.emplace_back(sdk_depth.texture);
+        sdk_motion.texture = dilated;
+        sdk_motion.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      } else {
+        interpolate = false;
+      }
+    }
     auto result = prepared.Record(SetEnabledLocked(interpolate,
         (interpolate ? &prepared.enable_result : &prepared.disable_result)));
     if (result >= 0 && interpolate) {
@@ -807,7 +873,7 @@ class Window {
           .type = XEFG_SWAPCHAIN_RES_BACKBUFFER, .resourceBase = frame.base.offset, .resourceSize = base_extent};
       result = tag(backbuffer);
       for (const auto& [resource, type] : std::array{
-               std::pair{&frame.motion, XEFG_SWAPCHAIN_RES_MOTION_VECTOR},
+               std::pair{static_cast<const Resource*>(&sdk_motion), XEFG_SWAPCHAIN_RES_MOTION_VECTOR},
                std::pair{static_cast<const Resource*>(&sdk_depth), XEFG_SWAPCHAIN_RES_DEPTH},
                std::pair{&frame.hudless, XEFG_SWAPCHAIN_RES_HUDLESS_COLOR}, std::pair{&frame.ui, XEFG_SWAPCHAIN_RES_UI}}) {
         if (result < 0) break;
@@ -1020,10 +1086,9 @@ class Window {
     return SetEnabledLocked(false);
   }
 
-  // All application/frontend proxy references must already be released. Intel
-  // destroys the context even when it reports outstanding proxy references.
-  // In that case retain XeLL/modules and call Close again only after those
-  // references have been returned; never call the destroyed FG context again.
+  // Intel terminates the FG handle even when the proxy has outstanding
+  // references. Keep XeLL and both modules alive until DXGI releases our
+  // private interface from the proxy's lifetime.
   xefg_swapchain_result_t Close() {
     std::unique_lock lock(mutex_);
     retiring_ = true;
@@ -1039,10 +1104,17 @@ class Window {
       const auto result = runtime_->xefgSwapChainDestroy(context_);
       if (result == XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE) {
         context_ = nullptr;
+        proxy_retirement_pending_ = true;
         return result;
       }
       if (result < 0) return result;
       context_ = nullptr;
+    }
+    if (proxy_retirement_pending_) {
+      if (proxy_released_ == nullptr || !proxy_released_->load(std::memory_order_acquire)) {
+        return XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE;
+      }
+      proxy_retirement_pending_ = false;
     }
     if (latency_ != nullptr) {
       const auto result = runtime_->xellDestroyContext(latency_);
@@ -1056,6 +1128,7 @@ class Window {
     device_identity_ = nullptr;
     if (event_ != nullptr) CloseHandle(event_);
     event_ = nullptr;
+    proxy_released_.reset();
     runtime_.reset();
     return XEFG_SWAPCHAIN_RESULT_SUCCESS;
   }
@@ -1100,7 +1173,7 @@ class Window {
       std::vector<Slot> slots(count);
       for (auto& slot : slots) {
         // Reserve all retained references before any command list can be open.
-        slot.inputs.reserve(7);
+        slot.inputs.reserve(10);
         slot.producer_fences.reserve(7);
         const auto result = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator));
         if (FAILED(result)) return result;
@@ -1155,6 +1228,7 @@ class Window {
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> queue_;
   ComPtr<IDXGISwapChain4> swapchain_;
+  std::shared_ptr<std::atomic_bool> proxy_released_;
   ComPtr<ID3D12Fence> fence_;
   HANDLE event_ = nullptr;
   xefg_swapchain_handle_t context_ = nullptr;
@@ -1168,6 +1242,7 @@ class Window {
   bool prepared_ = false;
   bool resizing_ = false;
   bool retiring_ = false;
+  bool proxy_retirement_pending_ = false;
   bool generation_available_ = true;
   bool reset_history_ = true;
   UINT current_slot_ = 0;
@@ -1179,6 +1254,7 @@ class Window {
   SettingsControl settings_;
   camera::D3D12DeviceDepth depth_rebase_;
   bool depth_rebase_available_ = false;
+  bool inverted_depth_ = false;
   DeviceIdentity device_identity_ = nullptr;
   const void* queue_device_identity_ = nullptr;
   QuiesceXeLLGpu quiesce_xell_gpu_ = nullptr;

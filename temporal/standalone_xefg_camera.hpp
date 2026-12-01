@@ -31,9 +31,8 @@ struct FrameId {
 };
 
 // Coordinates are in the active render rectangle, not the backing texture.
-// Depth is q = reverse device depth (near = 1), even for a forward-Z output.
-// For relative estimates, q is the exact guide value the caller will tag;
-// it must first pass the physical model's independent depth check.
+// A native sample carries reverse device depth (near = 1). An estimated
+// sample carries decoded relative inverse depth, in model units.
 struct Sample {
   float current_u = 0.f, current_v = 0.f;
   float previous_u = 0.f, previous_v = 0.f;
@@ -47,7 +46,7 @@ struct Projection {
   // Focal scales and optical center are in D3D NDC, without jitter.
   float focal_x = 0.f, focal_y = 0.f;
   float center_x = 0.f, center_y = 0.f;
-  // Camera depth units: Z = inverse_numerator / (q + inverse_offset).
+  // Camera depth units: Z = inverse_numerator / (depth + inverse_offset).
   // A zero offset means infinite far plane; units may be an estimated gauge.
   float inverse_offset = 0.f, inverse_numerator = 0.f;
   bool operator==(const Projection&) const = default;
@@ -64,6 +63,7 @@ struct Pair {
   const Projection* current_projection = nullptr;
   bool inverted_depth = true;
   bool discontinuity = false;
+  bool relative_inverse_depth = false;
 };
 
 enum class ResultCode : uint8_t {
@@ -77,7 +77,9 @@ enum class ResultCode : uint8_t {
   HELD_OUT_MISMATCH
 };
 
-enum class ProjectionFailure : uint8_t { NONE, MEASURED_PARAMETERS, ESTIMATED_INVERSE_GAUGE, CLIP_PARAMETERS };
+enum class ProjectionFailure : uint8_t {
+  NONE, MEASURED_PARAMETERS, ESTIMATED_INVERSE_GAUGE, CLIP_PARAMETERS, RELATIVE_DEPTH_NOT_CURRENT_VIEW
+};
 
 enum class ProjectionSource : uint8_t { UNKNOWN,
                                         MEASURED,
@@ -214,10 +216,10 @@ inline bool Valid(const Projection& parameters) {
          && std::isfinite(parameters.inverse_numerator) && parameters.inverse_numerator > 0.f;
 }
 
-inline bool FitDepthValid(Projection p) {
-  // The tracker can fit an estimated relative inverse-depth gauge with a
-  // signed offset. Only the paired hardware projection must use nonnegative far.
-  if (!std::isfinite(p.inverse_offset) || p.inverse_offset <= -1.f + 1.e-6f) return false;
+inline bool FitDepthValid(Projection p, bool relative_inverse_depth) {
+  // The unit endpoint for normalized device depth does not constrain the
+  // offset of an unbounded relative inverse-depth fit.
+  if (!std::isfinite(p.inverse_offset) || (!relative_inverse_depth && p.inverse_offset <= -1.f + 1.e-6f)) return false;
   p.inverse_offset = 0.f;
   return Valid(p);
 }
@@ -405,7 +407,8 @@ class Tracker {
       return result;
     }
     if ((pair.previous_projection != nullptr && !Valid(*pair.previous_projection))
-        || (pair.current_projection != nullptr && !Valid(*pair.current_projection))) {
+        || (pair.current_projection != nullptr && !Valid(*pair.current_projection))
+        || (pair.relative_inverse_depth && (pair.previous_projection != nullptr || pair.current_projection != nullptr))) {
       result.code = ResultCode::INCONSISTENT_PROJECTION;
       result.projection_failure = ProjectionFailure::MEASURED_PARAMETERS;
       return result;
@@ -416,13 +419,15 @@ class Tracker {
     std::array<uint32_t, MAX_SAMPLES> fit_indices{}, validation_indices{};
     size_t count = 0, fit_count = 0, validation_count = 0;
     double current_sum = 0., previous_sum = 0., current_squares = 0., previous_squares = 0.;
+    const auto valid_depth = [&](float depth) {
+      return depth > 0.f && (pair.relative_inverse_depth ? std::isfinite(depth) : depth < 1.f);
+    };
     for (size_t i = 0; i < std::min(pair.samples.size(), MAX_SAMPLES); ++i) {
       const auto& sample = pair.samples[i];
       const auto uv = [](float v) { return std::isfinite(v) && v >= 0.f && v <= 1.f; };
       if (!(sample.visible > 0.f && sample.confidence >= 0.35f) || !uv(sample.current_u) || !uv(sample.current_v)
           || !uv(sample.previous_u) || !uv(sample.previous_v)
-          || !(sample.current_depth > 0.f && sample.current_depth < 1.f)
-          || !(sample.previous_depth > 0.f && sample.previous_depth < 1.f)) continue;
+          || !valid_depth(sample.current_depth) || !valid_depth(sample.previous_depth)) continue;
       tracks[count] = {.input = {(2. * sample.current_u - 1.) * aspect, 1. - 2. * sample.current_v, sample.current_depth, 1.},
                        .target = {(2. * sample.previous_u - 1.) * aspect, 1. - 2. * sample.previous_v, sample.previous_depth},
                        .weight = std::min(static_cast<double>(sample.confidence), 1.)};
@@ -508,7 +513,7 @@ class Tracker {
       return result;
     }
 
-    const bool anchored = HasAnchor(pair.previous, pair.width, pair.height, pair.inverted_depth)
+    const bool anchored = !pair.relative_inverse_depth && HasAnchor(pair.previous, pair.width, pair.height, pair.inverted_depth)
                           && (pair.previous_projection == nullptr || anchor_.calibration == *pair.previous_projection);
     const auto* previous_calibration = (pair.previous_projection != nullptr ? pair.previous_projection
                                                                             : (anchored ? &anchor_.calibration : nullptr));
@@ -535,8 +540,8 @@ class Tracker {
     const double recovered_offset = (old_depth[3] + previous_offset * denominator[3]) / depth_scale;
     const double current_offset = (pair.current_projection == nullptr ? recovered_offset
                                                                       : static_cast<double>(pair.current_projection->inverse_offset));
-    if (current_offset <= -1. + 1.e-6 || previous_offset <= -1. + 1.e-6
-        || !std::isfinite(current_offset) || !std::isfinite(previous_offset)) {
+    if (!std::isfinite(current_offset) || !std::isfinite(previous_offset)
+        || (!pair.relative_inverse_depth && (current_offset <= -1. + 1.e-6 || previous_offset <= -1. + 1.e-6))) {
       result.code = ResultCode::INCONSISTENT_PROJECTION;
       result.projection_failure = ProjectionFailure::ESTIMATED_INVERSE_GAUGE;
       return result;
@@ -605,7 +610,7 @@ class Tracker {
     if (pair.current_projection == nullptr) {
       current.inverse_numerator = static_cast<float>(old.inverse_numerator * metric_scale / depth_scale);
     }
-    if (!FitDepthValid(old) || !FitDepthValid(current)) {
+    if (!FitDepthValid(old, pair.relative_inverse_depth) || !FitDepthValid(current, pair.relative_inverse_depth)) {
       result.code = ResultCode::INCONSISTENT_PROJECTION;
       result.projection_failure = ProjectionFailure::CLIP_PARAMETERS;
       return result;
@@ -750,6 +755,14 @@ class Tracker {
       return result;
     }
 
+    if (pair.relative_inverse_depth) {
+      // Even a successful sparse fit cannot certify dense history warped
+      // from an older view without recomputing the surface's current Z.
+      result.code = ResultCode::INCONSISTENT_PROJECTION;
+      result.projection_failure = ProjectionFailure::RELATIVE_DEPTH_NOT_CURRENT_VIEW;
+      return result;
+    }
+
     const auto& old_pose = (anchored ? anchor_.pose : Pose{});
     Matrix3 inverse_rotation{};
     for (size_t row = 0; row < 3; ++row) {
@@ -793,16 +806,20 @@ class Tracker {
 
 #if defined(_WIN32)
 
-// The recorder stages sparse correspondences and, only for inferred depth of
-// an owning XeFG window, a whole-active-region range proof in small tiles.
+// The recorder stages sparse correspondences in the two source viewports.
 struct GatherConstants {
   std::array<float, 4> current_visible{};
   std::array<float, 4> previous_visible{};
   uint32_t transfer_function = 0;
   uint32_t previous_transfer_function = 0;
-  std::array<float, 2> dejitter_motion_uv{};
+  uint32_t current_depth_is_estimated = 0;
+  uint32_t previous_depth_is_estimated = 0;
+  std::array<float, 2> current_raster_jitter_uv{};
+  std::array<float, 2> previous_raster_jitter_uv{};
+  std::array<float, 2> motion_to_raster_uv{};
 };
-static_assert(sizeof(GatherConstants) == 12 * sizeof(uint32_t));
+inline constexpr uint32_t GATHER_CONSTANT_COUNT = 18;
+static_assert(sizeof(GatherConstants) == GATHER_CONSTANT_COUNT * sizeof(uint32_t));
 
 struct TextureRead {
   ID3D12Resource* resource = nullptr;
@@ -810,17 +827,18 @@ struct TextureRead {
 };
 
 struct GatherInputs {
-  FrameId previous;
-  FrameId current;
+  CameraSampleFrameDx12 previous;
+  CameraSampleFrameDx12 current;
   GatherConstants constants;
   TextureRead motion, current_depth, previous_depth, confidence, current_color, previous_color;
-  DepthRect device_depth_rect{};
 };
+
+inline FrameId SampleFrameId(const CameraSampleFrameDx12& frame) { return {frame.epoch, frame.sequence}; }
 
 struct SampleBatch {
   FrameId previous, current;
+  CameraSampleDepthDx12 previous_depth, current_depth;
   std::array<Sample, MAX_SAMPLES> tracks;
-  DepthDomain depth_domain{};
 };
 
 enum class Readback : uint8_t { NOT_RECORDED,
@@ -829,8 +847,8 @@ enum class Readback : uint8_t { NOT_RECORDED,
                                 READY,
                                 FAILED };
 
-// One shader serves the estimator queue's bounds proof and the window queue's
-// private SDK texture. Slot reassignment is owned by each queue's real fence.
+// The window records private XeFG guide passes in a slot it can reuse only
+// after that slot's actual GPU consumer fence completes.
 class D3D12DeviceDepth {
  public:
   struct Slot {
@@ -838,6 +856,8 @@ class D3D12DeviceDepth {
     Microsoft::WRL::ComPtr<ID3D12Resource> bounds, readback;
     DepthRect active;
     UINT tile_count = 0;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dilate_heap;
+    Microsoft::WRL::ComPtr<ID3D12Resource> dilated_motion;
   };
 
   bool Initialize(ID3D12Device* device, std::span<const std::byte> shader) {
@@ -845,10 +865,13 @@ class D3D12DeviceDepth {
     D3D12_FEATURE_DATA_FORMAT_SUPPORT format{.Format = DXGI_FORMAT_R16_FLOAT};
     if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &format, sizeof(format)))
         || (format.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) == 0) return false;
+    format = {.Format = DXGI_FORMAT_R16G16_FLOAT};
+    dilate_supported_ = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &format, sizeof(format)))
+        && (format.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
     device_ = device;
     const D3D12_DESCRIPTOR_RANGE ranges[]{
-        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
-        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 1}};
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 2}};
     const D3D12_ROOT_PARAMETER parameters[]{
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {0, 0, 8}, .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {2, ranges}, .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL}};
@@ -942,57 +965,110 @@ class D3D12DeviceDepth {
     return true;
   }
 
+  // Both inputs must be shader-readable on this list, on an identical grid
+  // and active rect. Pass the device-depth direction of the SDK input. The
+  // window retains the sources and slot through execution. The output is readable
+  // after this dispatch and has the same grid and motion units as the input.
+  ID3D12Resource* RecordDilate(ID3D12GraphicsCommandList* commands, const TextureRead& motion,
+                               const TextureRead& depth, const DepthRect& active, Slot* slot,
+                               bool inverted_depth = true) {
+    if (commands == nullptr || pipeline_ == nullptr || !dilate_supported_ || slot == nullptr
+        || motion.resource == nullptr || depth.resource == nullptr || motion.resource == slot->dilated_motion.Get()) return nullptr;
+    const auto motion_desc = motion.resource->GetDesc();
+    const auto depth_desc = depth.resource->GetDesc();
+    if (!ValidSource(motion_desc, motion.format, active, DXGI_FORMAT_R16G16_FLOAT)
+        || (depth_desc.Format != DXGI_FORMAT_R16_FLOAT && depth_desc.Format != DXGI_FORMAT_R32_FLOAT)
+        || !ValidSource(depth_desc, depth.format, active, depth_desc.Format)
+        || motion_desc.Width != depth_desc.Width || motion_desc.Height != depth_desc.Height) return nullptr;
+
+    auto& output = slot->dilated_motion;
+    constexpr auto READ_STATE = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const auto allocation = (output != nullptr ? output->GetDesc() : D3D12_RESOURCE_DESC{});
+    if (allocation.Width != motion_desc.Width || allocation.Height != motion_desc.Height) {
+      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+      const D3D12_RESOURCE_DESC target{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                       .Width = motion_desc.Width, .Height = motion_desc.Height,
+                                       .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R16G16_FLOAT,
+                                       .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+      Microsoft::WRL::ComPtr<ID3D12Resource> replacement;
+      if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &target, READ_STATE,
+                                                   nullptr, IID_PPV_ARGS(&replacement)))) return nullptr;
+      output = std::move(replacement);
+    }
+    if (!Bind(commands, depth, active, (inverted_depth ? 1.f : 0.f), nullptr, 0, slot, motion.resource)) return nullptr;
+    D3D12_RESOURCE_BARRIER writable{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                    .Transition = {.pResource = output.Get(), .Subresource = 0,
+                                                   .StateBefore = READ_STATE,
+                                                   .StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS}};
+    commands->ResourceBarrier(1, &writable);
+    commands->Dispatch((static_cast<UINT>(motion_desc.Width) + 7) / 8, (motion_desc.Height + 7) / 8, 1);
+    std::swap(writable.Transition.StateBefore, writable.Transition.StateAfter);
+    commands->ResourceBarrier(1, &writable);
+    return output.Get();
+  }
+
  private:
   struct Tile {
     uint32_t minimum, maximum, known, unknown, invalid;
   };
   static_assert(sizeof(Tile) == 5 * sizeof(uint32_t));
 
-  static bool ValidSource(const D3D12_RESOURCE_DESC& desc, DXGI_FORMAT format, const DepthRect& active) {
+  static bool ValidSource(const D3D12_RESOURCE_DESC& desc, DXGI_FORMAT format, const DepthRect& active,
+                          DXGI_FORMAT expected = DXGI_FORMAT_R16_FLOAT) {
     return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.SampleDesc.Count == 1
-           && desc.DepthOrArraySize == 1 && desc.Format == DXGI_FORMAT_R16_FLOAT
-           && (format == DXGI_FORMAT_UNKNOWN || format == DXGI_FORMAT_R16_FLOAT)
+           && desc.DepthOrArraySize == 1 && desc.Format == expected
+           && (format == DXGI_FORMAT_UNKNOWN || format == expected)
            && (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0
            && desc.Width <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
            && active.Fits(static_cast<UINT>(desc.Width), desc.Height);
   }
 
   bool Bind(ID3D12GraphicsCommandList* commands, const TextureRead& source, const DepthRect& active,
-            float bias, ID3D12Resource* destination, UINT tiles, Slot* slot) {
-    if (slot->heap == nullptr) {
-      const D3D12_DESCRIPTOR_HEAP_DESC description{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = 3,
+            float depth_parameter, ID3D12Resource* destination, UINT tiles, Slot* slot, ID3D12Resource* motion = nullptr) {
+    // Rebase and dilation can both be recorded before this slot executes.
+    const bool dilate = motion != nullptr;
+    auto& heap = (dilate ? slot->dilate_heap : slot->heap);
+    if (heap == nullptr) {
+      const D3D12_DESCRIPTOR_HEAP_DESC description{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = 5,
                                                      .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
-      if (FAILED(device_->CreateDescriptorHeap(&description, IID_PPV_ARGS(&slot->heap)))) return false;
+      if (FAILED(device_->CreateDescriptorHeap(&description, IID_PPV_ARGS(&heap)))) return false;
     }
     const auto step = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    auto descriptor = slot->heap->GetCPUDescriptorHandleForHeapStart();
-    const D3D12_SHADER_RESOURCE_VIEW_DESC src{.Format = DXGI_FORMAT_R16_FLOAT, .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
-                                             .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                                             .Texture2D = {.MostDetailedMip = 0, .MipLevels = 1}};
+    auto descriptor = heap->GetCPUDescriptorHandleForHeapStart();
+    const auto size = source.resource->GetDesc();
+    D3D12_SHADER_RESOURCE_VIEW_DESC src{.Format = size.Format, .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+                                        .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                        .Texture2D = {.MostDetailedMip = 0, .MipLevels = 1}};
     device_->CreateShaderResourceView(source.resource, &src, descriptor);
+    descriptor.ptr += step;
+    src.Format = DXGI_FORMAT_R16G16_FLOAT;
+    device_->CreateShaderResourceView(motion, &src, descriptor);
     descriptor.ptr += step;
     const D3D12_UNORDERED_ACCESS_VIEW_DESC bounds{.Format = DXGI_FORMAT_UNKNOWN, .ViewDimension = D3D12_UAV_DIMENSION_BUFFER,
                                                  .Buffer = {.NumElements = std::max(tiles, 1u), .StructureByteStride = sizeof(Tile)}};
     device_->CreateUnorderedAccessView(tiles == 0 ? nullptr : slot->bounds.Get(), nullptr, &bounds, descriptor);
     descriptor.ptr += step;
-    const D3D12_UNORDERED_ACCESS_VIEW_DESC depth{.Format = DXGI_FORMAT_R16_FLOAT, .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D,
-                                                .Texture2D = {}};
-    device_->CreateUnorderedAccessView(destination, nullptr, &depth, descriptor);
-    ID3D12DescriptorHeap* heaps[]{slot->heap.Get()};
+    D3D12_UNORDERED_ACCESS_VIEW_DESC texture{.Format = DXGI_FORMAT_R16_FLOAT, .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D,
+                                             .Texture2D = {}};
+    device_->CreateUnorderedAccessView(destination, nullptr, &texture, descriptor);
+    descriptor.ptr += step;
+    texture.Format = DXGI_FORMAT_R16G16_FLOAT;
+    device_->CreateUnorderedAccessView(dilate ? slot->dilated_motion.Get() : nullptr, nullptr, &texture, descriptor);
+    ID3D12DescriptorHeap* heaps[]{heap.Get()};
     commands->SetDescriptorHeaps(1, heaps);
     commands->SetComputeRootSignature(root_.Get());
     commands->SetPipelineState(pipeline_.Get());
-    const auto size = source.resource->GetDesc();
     const std::array constants{active.x, active.y, active.width, active.height, static_cast<uint32_t>(size.Width), size.Height,
-                               (destination != nullptr ? 1u : 0u), std::bit_cast<uint32_t>(bias)};
+                               (dilate ? 2u : destination != nullptr ? 1u : 0u), std::bit_cast<uint32_t>(depth_parameter)};
     commands->SetComputeRoot32BitConstants(0, static_cast<UINT>(constants.size()), constants.data(), 0);
-    commands->SetComputeRootDescriptorTable(1, slot->heap->GetGPUDescriptorHandleForHeapStart());
+    commands->SetComputeRootDescriptorTable(1, heap->GetGPUDescriptorHandleForHeapStart());
     return true;
   }
 
   Microsoft::WRL::ComPtr<ID3D12Device> device_;
   Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;
+  bool dilate_supported_ = false;
 };
 
 
@@ -1005,7 +1081,7 @@ class D3D12Gather {
   static constexpr uint32_t SLOT_COUNT = 4;
 
   bool Initialize(ID3D12Device* device, std::span<const std::byte> shader,
-                  CameraDeviceIdentityDx12 identify = nullptr, std::span<const std::byte> depth_shader = {}) {
+                  CameraDeviceIdentityDx12 identify = nullptr) {
     if (device == nullptr || pipeline_ != nullptr || shader.empty()) return false;
     device_ = device;
     identify_device_ = identify;
@@ -1017,7 +1093,7 @@ class D3D12Gather {
         {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, SRV_COUNT, 0, 0, 0},
         {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0}};
     const D3D12_ROOT_PARAMETER parameters[]{
-        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {0, 0, 12}, .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {0, 0, GATHER_CONSTANT_COUNT}, .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &ranges[0]}, .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &ranges[1]}, .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL}};
     const D3D12_STATIC_SAMPLER_DESC sampler{.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR,
@@ -1050,9 +1126,6 @@ class D3D12Gather {
       if (FAILED(device_->CreateCommittedResource(&cpu, D3D12_HEAP_FLAG_NONE, &buffer,
                                                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&slot.readback)))) return false;
     }
-    if (!depth_shader.empty()) {
-      static_cast<void>(device_depth_.Initialize(device, depth_shader));
-    }
     ready_ = true;
     return true;
   }
@@ -1064,13 +1137,12 @@ class D3D12Gather {
         || input.previous.epoch != input.current.epoch || input.previous.sequence == 0
         || input.current.sequence <= input.previous.sequence || input.current.sequence - input.previous.sequence != 1) return false;
     auto& slot = slots_[index];
-    if (slot.current.sequence != 0) return false;
+    if (slot.current.sequence != 0 && !slot.consumed) return false;
     const auto valid_region = [](const std::array<float, 4>& r) {
       return r[0] > 0.f && r[1] > 0.f && r[2] >= 0.f && r[3] >= 0.f
              && r[0] + r[2] <= 1.00001f && r[1] + r[3] <= 1.00001f;
     };
-    if (!valid_region(input.constants.current_visible) || !valid_region(input.constants.previous_visible)
-        || !std::isfinite(input.constants.dejitter_motion_uv[0]) || !std::isfinite(input.constants.dejitter_motion_uv[1])) return false;
+    if (!valid_region(input.constants.current_visible) || !valid_region(input.constants.previous_visible)) return false;
     const std::array reads{input.motion, input.current_depth, input.previous_depth,
                            input.confidence, input.current_color, input.previous_color};
     for (const auto& read : reads) {
@@ -1108,7 +1180,7 @@ class D3D12Gather {
     commands->SetDescriptorHeaps(1, heaps);
     commands->SetComputeRootSignature(root_.Get());
     commands->SetPipelineState(pipeline_.Get());
-    const auto settings = std::bit_cast<std::array<uint32_t, 12>>(input.constants);
+    const auto settings = std::bit_cast<std::array<uint32_t, GATHER_CONSTANT_COUNT>>(input.constants);
     commands->SetComputeRoot32BitConstants(0, static_cast<UINT>(settings.size()), settings.data(), 0);
     commands->SetComputeRootDescriptorTable(1, active);
     active.ptr += SRV_COUNT * step_;
@@ -1120,19 +1192,16 @@ class D3D12Gather {
     commands->CopyBufferRegion(slot.readback.Get(), 0, slot.samples.Get(), 0, BUFFER_SIZE);
     std::swap(copy.Transition.StateBefore, copy.Transition.StateAfter);
     commands->ResourceBarrier(1, &copy);
-    slot.depth.tile_count = 0;
-    if (input.device_depth_rect.width != 0) {
-      static_cast<void>(device_depth_.RecordBounds(commands, input.current_depth, input.device_depth_rect, &slot.depth));
-    }
     slot.previous = input.previous;
     slot.current = input.current;
+    slot.consumed = false;
     return true;
   }
 
   bool Submitted(uint32_t index, FrameId current, ID3D12Fence* fence, uint64_t value) {
     if (index >= SLOT_COUNT || current.sequence == 0 || fence == nullptr || value == 0) return false;
     auto& slot = slots_[index];
-    if (slot.current != current || slot.fence != nullptr) return false;
+    if (SampleFrameId(slot.current) != current || slot.consumed || slot.fence != nullptr) return false;
     slot.fence = fence;
     slot.value = value;
     return true;
@@ -1142,56 +1211,86 @@ class D3D12Gather {
   Readback Read(uint32_t index, FrameId expected, SampleBatch* output) {
     if (index >= SLOT_COUNT) return Readback::NOT_RECORDED;
     auto& slot = slots_[index];
-    if (slot.current.sequence == 0) return Readback::NOT_RECORDED;
-    if (slot.current != expected) return Readback::WRONG_FRAME;
-    if (slot.fence == nullptr) return Readback::PENDING;
-    const auto completed = slot.fence->GetCompletedValue();
-    if (completed < slot.value) return Readback::PENDING;
-    if (completed == std::numeric_limits<uint64_t>::max()) {
-      slot.current = {};
-      slot.fence.Reset();
-      slot.textures = {};
-      return Readback::FAILED;
-    }
-    bool success = true;
-    if (output != nullptr) {
-      const D3D12_RANGE range{0, BUFFER_SIZE};
-      void* data = nullptr;
-      success = SUCCEEDED(slot.readback->Map(0, &range, &data)) && data != nullptr;
-      if (success) {
-        output->previous = slot.previous;
-        output->current = slot.current;
-        std::memcpy(output->tracks.data(), data, BUFFER_SIZE);
-        const D3D12_RANGE no_write{};
-        slot.readback->Unmap(0, &no_write);
-        output->depth_domain = {};
-        static_cast<void>(device_depth_.ReadBounds(slot.depth, slot.current, &output->depth_domain));
+    if (slot.current.sequence == 0 || slot.consumed) return Readback::NOT_RECORDED;
+    if (SampleFrameId(slot.current) != expected) return Readback::WRONG_FRAME;
+    auto state = Completion(slot);
+    if (state == Readback::PENDING) return state;
+    if (state == Readback::READY && output != nullptr) {
+      if (CopyTracks(slot, output->tracks.data())) {
+        output->previous = SampleFrameId(slot.previous);
+        output->current = SampleFrameId(slot.current);
+        output->previous_depth = slot.previous.depth;
+        output->current_depth = slot.current.depth;
+      } else {
+        state = Readback::FAILED;
       }
     }
-    slot.current = {};
+    // Retire solve ownership at completion. The CPU readback remains intact
+    // until Record reuses this slot, so history can still inspect it.
+    slot.consumed = (state == Readback::READY);
+    if (!slot.consumed) {
+      slot.current = {};
+    }
     slot.fence.Reset();
     slot.textures = {};
-    return (success ? Readback::READY : Readback::FAILED);
+    return state;
+  }
+
+  bool Peek(uint64_t epoch, uint64_t before_sequence, CameraSamplesDx12* output) const {
+    if (epoch == 0 || before_sequence <= 1 || output == nullptr) return false;
+    const Slot* newest = nullptr;
+    for (const auto& slot : slots_) {
+      if (slot.current.epoch == epoch && slot.current.sequence < before_sequence
+          && (newest == nullptr || slot.current.sequence > newest->current.sequence)
+          && Completion(slot) == Readback::READY) {
+        newest = &slot;
+      }
+    }
+    if (newest == nullptr || !CopyTracks(*newest, output->samples)) return false;
+    output->current = newest->current;
+    output->previous = newest->previous;
+    return true;
   }
 
   // Only for a command list that was discarded without execution.
   void Discard(uint32_t index, FrameId current) {
-    if (index >= SLOT_COUNT || slots_[index].current != current || slots_[index].fence != nullptr) return;
-    slots_[index].current = {};
-    slots_[index].textures = {};
+    if (index >= SLOT_COUNT) return;
+    auto& slot = slots_[index];
+    if (SampleFrameId(slot.current) != current || slot.consumed || slot.fence != nullptr) return;
+    slot.current = {};
+    slot.textures = {};
   }
 
  private:
   static constexpr UINT SRV_COUNT = 6;
   static constexpr size_t BUFFER_SIZE = MAX_SAMPLES * sizeof(Sample);
+  static_assert(BUFFER_SIZE == sizeof(CameraSamplesDx12::samples));
   struct Slot {
     Microsoft::WRL::ComPtr<ID3D12Resource> samples, readback;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, SRV_COUNT> textures;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     uint64_t value = 0;
-    FrameId previous, current;
-    D3D12DeviceDepth::Slot depth;
+    CameraSampleFrameDx12 previous, current;
+    bool consumed = false;
   };
+
+  static Readback Completion(const Slot& slot) {
+    if (slot.consumed) return Readback::READY;
+    if (slot.fence == nullptr) return Readback::PENDING;
+    const auto completed = slot.fence->GetCompletedValue();
+    if (completed == std::numeric_limits<uint64_t>::max()) return Readback::FAILED;
+    return (completed >= slot.value ? Readback::READY : Readback::PENDING);
+  }
+
+  static bool CopyTracks(const Slot& slot, void* output) {
+    const D3D12_RANGE range{0, BUFFER_SIZE};
+    void* data = nullptr;
+    if (FAILED(slot.readback->Map(0, &range, &data)) || data == nullptr) return false;
+    std::memcpy(output, data, BUFFER_SIZE);
+    const D3D12_RANGE no_write{};
+    slot.readback->Unmap(0, &no_write);
+    return true;
+  }
 
   Microsoft::WRL::ComPtr<ID3D12Device> device_;
   // Borrowed identity of the held device, not an adapter-wide LUID.
@@ -1200,7 +1299,6 @@ class D3D12Gather {
   Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;
   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
-  D3D12DeviceDepth device_depth_;
   std::array<Slot, SLOT_COUNT> slots_;
   UINT step_ = 0;
   bool ready_ = false;

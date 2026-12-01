@@ -362,14 +362,38 @@ using CameraDeviceIdentityDx12 = DeviceIdentityDx12;
 using EnableCameraWithDeviceIdentityDx12Fn = bool (*)(void*, const Shader*, CameraDeviceIdentityDx12) noexcept;
 using EnableCameraWithDepthDomainDx12Fn = bool (*)(void*, const Shader*, const Shader*, CameraDeviceIdentityDx12) noexcept;
 using ReadCameraDx12Fn = bool (*)(void*, uint64_t, uint64_t, CameraEstimateDx12*) noexcept;
+
+inline constexpr uint32_t CAMERA_SAMPLE_COUNT_DX12 = 192;
+enum class CameraSampleDepthDx12 : uint32_t { UNAVAILABLE, NATIVE_DEVICE, ESTIMATED_RELATIVE_INVERSE };
+struct CameraSampleFrameDx12 {
+  uint64_t epoch = 0, sequence = 0;
+  uint32_t visible_x = 0, visible_y = 0, visible_width = 0, visible_height = 0;
+  CameraSampleDepthDx12 depth = CameraSampleDepthDx12::UNAVAILABLE;
+  bool native_depth_inverted = false;  // Original native input, before near-one normalization.
+  bool jitter_known = false;
+  bool motion_is_unjittered = false;  // The normalized native vector guide; optical flow follows the raster.
+  float raster_jitter_u = 0.f, raster_jitter_v = 0.f;  // Offsets in full source UV.
+};
+struct CameraSamplesDx12 {
+  CameraSampleFrameDx12 current, previous;
+  // Current UV, previous UV, current depth, previous depth, confidence, visibility.
+  // UV is local to each visible rect and corrected when jitter_known. Native
+  // depth is near-one device depth. Estimated depth is relative inverse depth.
+  float samples[CAMERA_SAMPLE_COUNT_DX12][8]{};
+};
+// Same owner serialization as ReadCamera. Returns the newest readable pair in
+// epoch strictly before before_sequence, without waiting or consuming the solve.
+// On false the output is untouched. History only validates the sample pair's source.
+using ReadCameraSamplesDx12Fn = bool (*)(void*, uint64_t, uint64_t, CameraSamplesDx12*) noexcept;
 enum class CameraReadStageDx12 : uint32_t {
   INVALID_INPUT, DISABLED, NO_MATCHING_SAMPLE, PENDING, WRONG_FRAME, READBACK_FAILED, FIT_REJECTED, READY,
-  GATHER_RESOURCE_MISMATCH, DEPTH_DOMAIN_UNCONFIRMED, DEPTH_MAP_CONSUMER_REQUIRED, DEPTH_DOMAIN_REJECTED
+  GATHER_RESOURCE_MISMATCH, DEPTH_DOMAIN_UNCONFIRMED, DEPTH_MAP_CONSUMER_REQUIRED, DEPTH_DOMAIN_REJECTED,
+  ESTIMATED_DEPTH_NOT_CURRENT_VIEW, CPU_SOURCE_UNAVAILABLE
 };
 enum class CameraFitCodeDx12 : uint32_t {
   NOT_ATTEMPTED, READY, NO_PAIR, TOO_FEW_MATCHES, DEGENERATE_GEOMETRY, UNOBSERVABLE_CALIBRATION,
   NON_RIGID_GEOMETRY, INCONSISTENT_PROJECTION, HELD_OUT_MISMATCH,
-  INVALID_MEASURED_PROJECTION, ESTIMATED_DEPTH_GAUGE, INVALID_CLIP_PROJECTION
+  INVALID_MEASURED_PROJECTION, ESTIMATED_DEPTH_GAUGE, INVALID_CLIP_PROJECTION, RELATIVE_DEPTH_NOT_CURRENT_VIEW
 };
 // Optional status from the same consuming camera read. No extra GPU work or polling.
 struct CameraReadStatusDx12 {
