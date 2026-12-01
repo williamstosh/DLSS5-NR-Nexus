@@ -15,8 +15,8 @@ namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_present {
 namespace sdk = standalone_xefg;
 using Microsoft::WRL::ComPtr;
 
-// Only actual/reconstructed camera data belongs here. WindowFrameDx12's FFX
-// near/far/FOV defaults are deliberately not interpreted as camera evidence.
+// Camera constants belong to the selected guide domain. A paired virtual
+// projection is supplied explicitly by the standalone estimation path.
 struct FrameCamera {
   float view[16]{};
   float projection[16]{};
@@ -38,6 +38,7 @@ struct FrameInputs {
   CameraDepthMapDx12 depth_map;
   ID3D12Fence* guides_fence = nullptr;
   uint64_t guides_value = 0;
+  uint64_t estimate_reference_sequence = 0;
 };
 using ResolveInputs = void (*)(const WindowFrameDx12*, IDXGISwapChain4*, FrameInputs*, void*) noexcept;
 using RetirementFailure = void (*)(void*, xefg_swapchain_result_t, void*) noexcept;
@@ -330,7 +331,10 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
     if (std::isfinite(frame->frame_time_ms) && frame->frame_time_ms > 0.f) {
       native.constants.frameRenderTime = frame->frame_time_ms;
     }
-    native.constants.resetHistory = (frame->discontinuity || inputs.camera.reset_history ? 1u : 0u);
+    const bool reference_mismatch = inputs.estimate_reference_sequence != 0
+        && (owner.status.last_source_epoch != frame->source_epoch
+            || owner.status.last_source_sequence != inputs.estimate_reference_sequence);
+    native.constants.resetHistory = (frame->discontinuity || inputs.camera.reset_history || reference_mismatch ? 1u : 0u);
     PrepareResolved(&owner, native);
     *receipt = owner.receipt;
     return owner.receipt.result;

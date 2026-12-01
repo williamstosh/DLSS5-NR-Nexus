@@ -133,6 +133,7 @@
 #include "host_gui_dx11.hpp"
 #include "host_gui_dx12.hpp"
 #include "temporal/standalone_xefg_present_adapter.hpp"
+#include "temporal/standalone_xefg_virtual_camera.hpp"
 #include "temporal/standalone_source_frame.hpp"
 #include "temporal/standalone_camera_events.hpp"
 #include "temporal/standalone_depth_dx11.hpp"

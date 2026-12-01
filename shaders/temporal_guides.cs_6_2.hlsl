@@ -109,6 +109,17 @@ float SampleConfidence(float2 uv) {
       lerp(DecodeConfidence(encoded.z), DecodeConfidence(encoded.w), f.x), f.y);
 }
 
+float SampleModelDepth(float2 uv) {
+  uv = uv * float2(viewport_scale_x, viewport_scale_y) + float2(viewport_offset_x, viewport_offset_y);
+  const float2 last = float2(anchor_width - 1, anchor_height - 1);
+  const float2 position = clamp(uv * float2(anchor_width, anchor_height) - 0.5, 0.0, last);
+  const int2 first = int2(floor(position));
+  const int2 second = min(first + 1, int2(last));
+  const float2 blend = frac(position);
+  return lerp(lerp(AnchorDepth[first.y * anchor_width + first.x], AnchorDepth[first.y * anchor_width + second.x], blend.x),
+      lerp(AnchorDepth[second.y * anchor_width + first.x], AnchorDepth[second.y * anchor_width + second.x], blend.x), blend.y);
+}
+
 float SampleAnchor(float2 uv) {
   [loop] for (uint index = 0; index < anchor_chain_count; ++index) {
     uv += MotionChain[index].SampleLevel(LinearClamp, uv, 0);
@@ -128,6 +139,38 @@ float SampleAnchor(float2 uv) {
   return max(value, 0.0) / (max(value, 0.0) + 4.0);
 }
 
+void WriteXeFGGuides(uint2 pixel, float2 uv) {
+  const float2 local_uv = (uv - source_visible.zw) / source_visible.xy;
+  const bool covered = all(local_uv >= 0.0) && all(local_uv <= 1.0);
+  if (mode == 11) {
+    // Raw current inverse depth is in model units. Its zero denotes the
+    // virtual far plane, independently of NR's uncovered q=0 history.
+    const float model_inverse_z = (covered ? SampleModelDepth(local_uv) : 0.0);
+    const float inverse_z = depth_view.z + depth_view.w * max(model_inverse_z, 0.0);
+    Depth[pixel] = saturate(depth_view.x + depth_view.y * inverse_z);
+    return;
+  }
+  if (!covered) {
+    Motion[pixel] = 0.0;
+    return;
+  }
+  const int2 origin = int2(round(source_visible.zw * float2(width, height)));
+  const int2 last = origin + int2(round(source_visible.xy * float2(width, height))) - 1;
+  int2 foreground = int2(pixel);
+  float closest = NativeDepth.Load(int3(foreground, 0));
+  [unroll] for (int dy = -1; dy <= 1; ++dy) {
+    [unroll] for (int dx = -1; dx <= 1; ++dx) {
+      const int2 tap = clamp(int2(pixel) + int2(dx, dy), origin, last);
+      const float depth = NativeDepth.Load(int3(tap, 0));
+      if (depth > closest) {
+        closest = depth;
+        foreground = tap;
+      }
+    }
+  }
+  Motion[pixel] = CurrentMotion.Load(int3(foreground, 0));
+}
+
 groupshared float sums[6][64];
 
 [numthreads(8, 8, 1)]
@@ -142,12 +185,19 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     Analysis[pixel] = float4(color, Luminance(PhotoColor(color, transfer_function)));
     return;
   }
-  if (mode == 2) {
+  if (mode == 2 || mode == 13) {
     if (any(pixel >= uint2(anchor_width, anchor_height))) return;
     const float2 uv = ((pixel + 0.5) / float2(anchor_width, anchor_height) - float2(viewport_offset_x, viewport_offset_y))
         / float2(viewport_scale_x, viewport_scale_y);
     float3 color = float3(0.485, 0.456, 0.406);
-    if (all(uv >= 0.0) && all(uv <= 1.0)) color = PhotoColor(Current.SampleLevel(LinearClamp, uv * source_visible.xy + source_visible.zw, 0).rgb, transfer_function);
+    if (all(uv >= 0.0) && all(uv <= 1.0)) {
+      float2 source_uv = uv * source_visible.xy + source_visible.zw;
+      if (mode == 13) {
+        const float2 half_texel = 0.5 / float2(width, height);
+        source_uv = clamp(source_uv, source_visible.zw + half_texel, source_visible.zw + source_visible.xy - half_texel);
+      }
+      color = PhotoColor(Current.SampleLevel(LinearClamp, source_uv, 0).rgb, transfer_function);
+    }
     color = (color - float3(0.485, 0.456, 0.406)) / float3(0.229, 0.224, 0.225);
     const uint offset = pixel.y * anchor_width + pixel.x;
     const uint plane = anchor_width * anchor_height;
@@ -166,6 +216,11 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       }
     }
     Alignment[group_index] = total * 0.25;
+    return;
+  }
+  if (mode == 11 || mode == 12) {
+    if (any(pixel >= uint2(width, height))) return;
+    WriteXeFGGuides(pixel, (pixel + 0.5) / float2(width, height));
     return;
   }
   // The eight history bits cover the complete motion chain back to a retained anchor.

@@ -248,8 +248,8 @@ struct Frame {
   uint64_t source_epoch = 0, source_sequence = 0, color_version = 0;
   uint32_t present_id = 0;
   xefg_swapchain_frame_constant_data_t constants{};
-  // Matrices must describe this frame's actual or explicitly reconstructed
-  // camera. The backend does not substitute sample/identity matrices for a game.
+  // The source owner supplies matrices for this frame's device depth domain,
+  // including the virtual camera paired with standalone estimated depth.
   bool camera_valid = false;
   bool enabled = true;
   camera::DeviceDepthMap device_depth;

@@ -36,6 +36,35 @@ struct Buffer {
   }
 };
 
+struct CurrentDepthModel {
+  std::shared_mutex mutex;
+  std::shared_ptr<DepthSession> ready;
+  Microsoft::WRL::ComPtr<ID3D12Device> device;
+  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+  std::filesystem::path assets;
+  HMODULE module = nullptr;
+};
+
+static DWORD WINAPI LoadCurrentDepthModel(void* argument) {
+  HMODULE module = nullptr;
+  {
+    std::unique_ptr<std::shared_ptr<CurrentDepthModel>> initializer(
+        static_cast<std::shared_ptr<CurrentDepthModel>*>(argument));
+    const auto& state = *initializer;
+    module = state->module;
+    try {
+      auto session = std::make_shared<DepthSession>();
+      if (session->Initialize(state->device.Get(), state->queue.Get(), state->assets, true)) {
+        std::unique_lock lock(state->mutex);
+        state->ready = std::move(session);
+      }
+    } catch (...) {
+      // An unavailable session leaves the ordinary window's base path active.
+    }
+  }
+  FreeLibraryAndExitThread(module, 0);
+}
+
 struct Anchor {
   Buffer input;
   Buffer output;

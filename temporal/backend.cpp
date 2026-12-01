@@ -59,6 +59,28 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordWithMotionSo
   }
 }
 
+extern "C" __declspec(dllexport) void NexusTemporalEnableStandaloneEstimateDx12(
+    void* context, ID3D12CommandQueue* queue) noexcept {
+  if (context == nullptr) return;
+  try {
+    static_cast<backend::dx12::Context*>(context)->EnableStandaloneEstimate(queue);
+  } catch (...) {
+    return;
+  }
+}
+
+extern "C" __declspec(dllexport) bool NexusTemporalEnqueueStandaloneEstimateDx12(
+    void* context, const backend::FrameDx12* frame, backend::StandaloneEstimatedGuidesDx12* guides) noexcept {
+  if (guides == nullptr) return false;
+  *guides = {};
+  if (context == nullptr || frame == nullptr) return false;
+  try {
+    return static_cast<backend::dx12::Context*>(context)->EnqueueStandaloneEstimate(*frame, guides);
+  } catch (...) {
+    return false;
+  }
+}
+
 extern "C" __declspec(dllexport) backend::Result NexusTemporalStageNvofDx12(
     void* context, const backend::StageNvofDx12* stage, backend::NvofOutcomeDx12* outcome) noexcept {
   if (context == nullptr || stage == nullptr || stage->source == nullptr || outcome == nullptr) {

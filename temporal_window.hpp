@@ -158,6 +158,21 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
   return selected;
 }
 
+inline bool CanEstimateStandaloneFrame(const PresentStream& stream, const void* device, bool d3d11) {
+  if (device == nullptr || !stream.temporal_fg_owner || !stream.standalone_source.complete_scene
+      || stream.temporal_media_source.associated
+      || stream.temporal_frontend != standalone_xefg_frontend.load(std::memory_order_acquire)) return false;
+  return std::ranges::none_of(present_guide_sets, [&](const PresentGuideSet& capture) {
+    // A game SR execution can be known even when its offscreen output cannot
+    // be associated with S. Leave that source on the native investigation path.
+    return capture.serial != 0 && capture.d3d11 == d3d11 && capture.device_identity == device
+        && (!capture.output || capture.output == stream.application_output)
+        && capture.sr_sequence != 0 && capture.captured_ns > stream.standalone_source_begin_ns
+        && capture.captured_ns <= stream.application_time_ns
+        && capture.sr_configuration == configuration_generation.load(std::memory_order_relaxed);
+  });
+}
+
 inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSource& captured, void* raw) noexcept {
   const auto& request = *static_cast<const PreEffectsXeFGDx11Attempt*>(raw);
   GuardHook([&] {
@@ -201,16 +216,26 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         .color_space = captured.color_space, .source_generation = request.epoch, .source_sequence = request.sequence,
         .reset = !pair.continuous, .visible_x = pair.current.region.x, .visible_y = pair.current.region.y,
         .visible_width = pair.current.region.width, .visible_height = pair.current.region.height};
+    auto* native_guides = SelectStandaloneNativeGuides(stream, captured.application_color,
+        renodx::utils::directx::NativeIdentity(bridge.context_native), true);
+    const bool estimate = native_guides == nullptr
+        && CanEstimateStandaloneFrame(stream, renodx::utils::directx::NativeIdentity(bridge.device11_base), true);
+    if (estimate && !request.share_with_nr) {
+      frame.want_estimated_depth = false;
+    }
     const auto submit = [&] {
       return stream.standalone_submission.Submit(captured.queue, frame,
           {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
-          captured.producer_fence, captured.producer_value, nullptr, RequestedTemporalNvof(), &kStandaloneCameraShader,
-          nullptr, RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader);
+          captured.producer_fence, captured.producer_value, nullptr, RequestedTemporalNvof(),
+          (estimate ? nullptr : &kStandaloneCameraShader), nullptr, RequestedAmdAnalysisSettings(),
+          &kStandaloneSdkDepthShader, nullptr, estimate);
     };
+    if (estimate) {
+      submit();
+      return;
+    }
     bool submitted = false;
     const auto& observed = stream.standalone_camera_frames[request.sequence % stream.standalone_camera_frames.size()];
-    auto* native_guides = SelectStandaloneNativeGuides(stream, captured.application_color,
-        renodx::utils::directx::NativeIdentity(bridge.context_native), true);
     if (observed && observed->frame == temporal_backend::standalone_xefg_camera::FrameId{request.epoch, request.sequence}
         && observed->surface.depth_resource != 0 && bridge.context_native != nullptr) {
       if (stream.standalone_depth11 == nullptr) {
@@ -901,8 +926,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   if (api != reshade::api::device_api::d3d12 && (!bridged || !before_nr)) return;
   const bool dlaa_requested = native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
   const bool fg_requested = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
-  if (early_xefg && (dlaa_requested
-                    || (enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent))) return;
+  if (early_xefg && dlaa_requested) return;
   if ((before_nr && (!dlaa_requested || !hooks_enabled.load(std::memory_order_relaxed)))
       || (!before_nr && !fg_requested)) return;
   ID3D11DeviceContext* dx11 = nullptr;
@@ -980,6 +1004,14 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       .visible_x = pair.current.region.x, .visible_y = pair.current.region.y,
       .visible_width = pair.current.region.width, .visible_height = pair.current.region.height};
   auto* native_guides = (!bridged ? SelectStandaloneNativeGuides(stream, color, native_queue, false) : nullptr);
+  const bool estimate = !bridged && native_guides == nullptr
+      && CanEstimateStandaloneFrame(stream, NativeIdentity(reinterpret_cast<IUnknown*>(queue->get_device()->get_native())), false);
+  if (early_xefg && !estimate && enabled.load(std::memory_order_relaxed)
+      && hook_point.load(std::memory_order_relaxed) == kHookPresent) return;
+  if (estimate && (!before_nr || !enabled.load(std::memory_order_relaxed)
+                   || hook_point.load(std::memory_order_relaxed) != kHookPresent)) {
+    frame.want_estimated_depth = false;
+  }
   const auto explicit_camera = StandaloneStreamlineCamera(stream, native_guides, color);
   const auto* private_guides = (native_guides != nullptr ? native_guides->dx12_guide_read.get() : nullptr);
   if (native_guides != nullptr) {
@@ -1199,10 +1231,10 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     const bool submitted = stream.standalone_submission.Submit(native_queue, frame,
         {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
         nullptr, 0, nullptr, RequestedTemporalNvof(),
-        (stream.temporal_frontend != 0 && stream.temporal_frontend ==
+        (!estimate && stream.temporal_frontend != 0 && stream.temporal_frontend ==
              standalone_xefg_frontend.load(std::memory_order_acquire)
          && !stream.temporal_media_source.associated ? &kStandaloneCameraShader : nullptr),
-        (before_nr ? &edit : nullptr), RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, &read_point);
+        (before_nr ? &edit : nullptr), RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, &read_point, estimate);
     if (native_guides != nullptr && private_guides == nullptr && read_point) {
       native_guides->standalone_readers.emplace_back(std::move(read_point.fence), read_point.value);
     }
@@ -1351,6 +1383,12 @@ inline bool FillTemporalWindowFrame(
     }
   }
   const auto& guides = delivery.guides;
+  if (standalone_xefg && guides_current && delivery.standalone_estimate_requested) {
+    frame->motion = delivery.standalone_estimate.motion;
+    frame->depth = delivery.standalone_estimate.depth;
+    frame->enabled = true;
+    return true;
+  }
   if (guides_current && guides.motion_ready && guides.depth_ready) {
     frame->motion = guides.motion;
     frame->depth = guides.depth;
@@ -1421,7 +1459,9 @@ inline bool PrepareIndependentWindow(
     }
   }
   auto* delivery = &stream.temporal_delivery;
-  if (!delivery->HasGuides(stream.temporal_epoch, sequence)) {
+  if (!delivery->HasGuides(stream.temporal_epoch, sequence)
+      || (standalone_xefg && stream.standalone_guides.standalone_estimate_requested
+          && stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence))) {
     delivery = &stream.standalone_guides;
   }
   if (bridge_frame != nullptr && bridge_frame->pre_effects_color != nullptr
@@ -1429,17 +1469,20 @@ inline bool PrepareIndependentWindow(
     // FG-only analysis reads the earlier scene snapshot, not the finished
     // color to be presented. The frontend keeps it until this queue read.
     const InjectedCommandScope injected;
-    stream.standalone_submission.Submit(bridge.queue, {.color = bridge_frame->pre_effects_color, .color_state = bridge_frame->pre_effects_state, .color_space = bridge_frame->pre_effects_color_space, .source_generation = stream.temporal_epoch, .source_sequence = sequence, .reset = !pair.continuous, .visible_x = pair.current.region.x, .visible_y = pair.current.region.y, .visible_width = pair.current.region.width, .visible_height = pair.current.region.height},
+    const bool estimate = standalone_xefg && CanEstimateStandaloneFrame(
+        stream, renodx::utils::directx::NativeIdentity(bridge.device11_base), true);
+    stream.standalone_submission.Submit(bridge.queue, {.color = bridge_frame->pre_effects_color, .color_state = bridge_frame->pre_effects_state, .color_space = bridge_frame->pre_effects_color_space, .source_generation = stream.temporal_epoch, .source_sequence = sequence, .reset = !pair.continuous, .want_estimated_depth = !estimate, .visible_x = pair.current.region.x, .visible_y = pair.current.region.y, .visible_width = pair.current.region.width, .visible_height = pair.current.region.height},
                                         {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, delivery,
                                         bridge_frame->pre_effects_fence, bridge_frame->pre_effects_value,
                                         &stream.temporal_media_ticket, RequestedTemporalNvof(),
-                                        (stream.temporal_frontend != 0 && stream.temporal_frontend ==
+                                        (!estimate && stream.temporal_frontend != 0 && stream.temporal_frontend ==
                                              standalone_xefg_frontend.load(std::memory_order_acquire)
                                          && !stream.temporal_media_source.associated ? &kStandaloneCameraShader : nullptr),
-                                        nullptr, RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader);
+                                        nullptr, RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, nullptr, estimate);
   }
   const bool prepared = FillTemporalWindowFrame(&stream, *delivery, frame, standalone_xefg);
-  if (prepared && frame->enabled && frame->motion != nullptr && frame->motion == delivery->guides.motion
+  if (prepared && frame->enabled && frame->motion != nullptr
+      && (frame->motion == delivery->guides.motion || frame->motion == delivery->standalone_estimate.motion)
       && delivery->motion_source != temporal_backend::MotionSourceDx12::UNAVAILABLE) {
     stream.prepared_fg_motion = {.epoch = frame->source_epoch, .sequence = frame->source_sequence,
                                  .source = delivery->motion_source};
@@ -1706,8 +1749,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     temporal_backend::standalone_xefg_present::FrameInputs* inputs, void*) noexcept {
   using namespace temporal_backend;
   try {
-    if (frame == nullptr || inputs == nullptr || frame->media.identified || frame->motion == nullptr
-        || frame->depth == nullptr || !inputs->complete_base_known) return;
+    if (frame == nullptr || inputs == nullptr || frame->media.identified || !inputs->complete_base_known) return;
     const auto actual_owner = standalone_xefg_frontend.load(std::memory_order_acquire);
     if (actual_owner == 0) return;
     RuntimeLock lock(runtime_mutex);
@@ -1717,6 +1759,59 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     });
     if (stream == present_streams.end()) return;
     auto& state = stream->second;
+    const auto color = inputs->complete_base.texture->GetDesc();
+    const auto& visible = state.temporal_source.pair.current.region;
+    if (color.Width == 0 || color.Width > UINT32_MAX || color.Height == 0
+        || visible.width == 0 || visible.height == 0 || uint64_t(visible.x) + visible.width > color.Width
+        || uint64_t(visible.y) + visible.height > color.Height) return;
+    const auto map_rectangle = [&](auto* resource) {
+      if (resource->texture == nullptr) return true;
+      const auto size = resource->texture->GetDesc();
+      if (size.Width > UINT32_MAX) return false;
+      const uint64_t left = uint64_t(visible.x) * size.Width, right = (uint64_t(visible.x) + visible.width) * size.Width;
+      const uint64_t top = uint64_t(visible.y) * size.Height, bottom = (uint64_t(visible.y) + visible.height) * size.Height;
+      if (left % color.Width != 0 || right % color.Width != 0
+          || top % color.Height != 0 || bottom % color.Height != 0 || left == right || top == bottom) return false;
+      resource->offset = {static_cast<uint32_t>(left / color.Width), static_cast<uint32_t>(top / color.Height)};
+      resource->extent = {static_cast<uint32_t>((right - left) / color.Width),
+                          static_cast<uint32_t>((bottom - top) / color.Height)};
+      return true;
+    };
+    // The SDK interpolates only the common active region. Each texture's
+    // mapping must land on exact texel boundaries.
+    const auto map_inputs = [&] {
+      return map_rectangle(&inputs->motion) && map_rectangle(&inputs->depth)
+          && map_rectangle(&inputs->hudless) && map_rectangle(&inputs->ui) && map_rectangle(&inputs->complete_base);
+    };
+    const auto& estimated = state.standalone_guides;
+    if (estimated.standalone_estimate_requested && estimated.HasGuides(frame->source_epoch, frame->source_sequence)
+        && estimated.standalone_estimate.motion == frame->motion && estimated.standalone_estimate.depth == frame->depth) {
+      const auto projection = standalone_xefg_camera::VirtualCamera::Projection(visible.width, visible.height);
+      const bool has_pair = frame->motion != nullptr && frame->depth != nullptr;
+      if (has_pair) {
+        const auto motion = frame->motion->GetDesc();
+        const auto depth = frame->depth->GetDesc();
+        if (motion.Width != color.Width || motion.Height != color.Height
+            || depth.Width != color.Width || depth.Height != color.Height
+            || estimated.standalone_estimate.reference_sequence == 0 || !map_inputs()) return;
+        inputs->guides_fence = estimated.fence.Get();
+        inputs->guides_value = estimated.value;
+        inputs->estimate_reference_sequence = estimated.standalone_estimate.reference_sequence;
+      }
+      std::ranges::fill(inputs->camera.view, 0.f);
+      std::ranges::copy(projection, inputs->camera.projection);
+      // The estimator works in the fixed raster of the pre-effects image.
+      // Its sampling grid has no applied projection offset.
+      inputs->camera.jitter_pixels = std::array{0.f, 0.f};
+      inputs->camera.available = true;
+      inputs->camera_read.stage = CameraReadStageDx12::READY;
+      inputs->motion.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      inputs->depth.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      inputs->motion_scale_x = static_cast<float>(color.Width);
+      inputs->motion_scale_y = static_cast<float>(color.Height);
+      return;
+    }
+    if (frame->motion == nullptr || frame->depth == nullptr) return;
     const auto matches = [&](const client::Delivery& delivery) {
       return delivery.HasGuides(frame->source_epoch, frame->source_sequence) && delivery.context != nullptr
              && delivery.guides.motion == frame->motion && delivery.guides.depth == frame->depth;
@@ -1825,34 +1920,11 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       camera_ready = module.read_camera(producer, frame->source_epoch, frame->source_sequence, &camera);
     }
     if (!camera_ready || camera.epoch != frame->source_epoch || camera.sequence != frame->source_sequence) return;
-    const auto color = inputs->complete_base.texture->GetDesc();
     const auto motion = frame->motion->GetDesc();
     const auto depth = frame->depth->GetDesc();
-    const auto& visible = state.temporal_source.pair.current.region;
-    if (color.Width == 0 || color.Width > UINT32_MAX || color.Height == 0
-        || visible.width == 0 || visible.height == 0
-        || camera.visible_x != visible.x || camera.visible_y != visible.y || camera.visible_width != visible.width
-        || camera.visible_height != visible.height || uint64_t(visible.x) + visible.width > color.Width
-        || uint64_t(visible.y) + visible.height > color.Height
-        || motion.Width != depth.Width || motion.Height != depth.Height) return;
-    const auto map_rectangle = [&](auto* resource) {
-      if (resource->texture == nullptr) return true;
-      const auto size = resource->texture->GetDesc();
-      const uint64_t left = uint64_t(visible.x) * size.Width, right = (uint64_t(visible.x) + visible.width) * size.Width;
-      const uint64_t top = uint64_t(visible.y) * size.Height, bottom = (uint64_t(visible.y) + visible.height) * size.Height;
-      if (size.Width > UINT32_MAX || left % color.Width != 0 || right % color.Width != 0
-          || top % color.Height != 0 || bottom % color.Height != 0 || left == right || top == bottom) return false;
-      resource->offset = {static_cast<uint32_t>(left / color.Width), static_cast<uint32_t>(top / color.Height)};
-      resource->extent = {static_cast<uint32_t>((right - left) / color.Width),
-                          static_cast<uint32_t>((bottom - top) / color.Height)};
-      return true;
-    };
-    // The SDK reads the complete B, but interpolates only its proven active
-    // rectangle. Guide planes must describe that same region without rounding
-    // into letterbox or borrowing an earlier projection.
-    if (!map_rectangle(&inputs->motion) || !map_rectangle(&inputs->depth)
-        || !map_rectangle(&inputs->hudless) || !map_rectangle(&inputs->ui)
-        || !map_rectangle(&inputs->complete_base)) return;
+    if (camera.visible_x != visible.x || camera.visible_y != visible.y || camera.visible_width != visible.width
+        || camera.visible_height != visible.height || motion.Width != depth.Width || motion.Height != depth.Height
+        || !map_inputs()) return;
     std::optional<std::array<float, 2>> jitter;
     if (explicit_camera) {
       jitter = std::array{explicit_receipt->constants->jitter_x, explicit_receipt->constants->jitter_y};

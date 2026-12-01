@@ -19,12 +19,13 @@
 #include "depth_worker.hpp"
 #include "nvof_stage.hpp"
 #include "standalone_xefg_camera.hpp"
+#include "standalone_xefg_virtual_camera.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::dx12 {
 
 using Microsoft::WRL::ComPtr;
 inline constexpr uint32_t DESCRIPTORS_PER_PASS = 32;
-inline constexpr uint32_t PASSES_PER_SOURCE = 6;
+inline constexpr uint32_t PASSES_PER_SOURCE = 9;
 namespace camera = standalone_xefg_camera;
 
 inline DXGI_FORMAT NativeDepthSrvFormat(const D3D12_RESOURCE_DESC& depth) {
@@ -86,6 +87,33 @@ struct Output {
   bool media_anchor = false;
 };
 
+struct StandaloneEstimateSlot {
+  std::shared_ptr<DepthSession> session;
+  Buffer input;
+  Buffer output;
+  DepthSession::Binding binding;
+  Surface depth;
+  Surface motion;
+  ComPtr<ID3D12CommandAllocator> allocator;
+  ComPtr<ID3D12GraphicsCommandList> convert;
+  camera::FrameId prepared;
+  uint64_t reference_sequence = 0;
+
+  bool Initialize(ID3D12Device* device, uint32_t width, uint32_t height) {
+    const uint64_t pixels = uint64_t{session->width} * session->height;
+    depth.state = motion.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    return input.Create(device, pixels * 3 * sizeof(float))
+        && output.Create(device, pixels * sizeof(float))
+        && session->Bind(input.resource.Get(), output.resource.Get(), &binding)
+        && depth.Create(device, width, height, DXGI_FORMAT_R16_FLOAT, true)
+        && motion.Create(device, width, height, DXGI_FORMAT_R16G16_FLOAT, true)
+        && SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))
+        && SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+                                                 IID_PPV_ARGS(&convert)))
+        && SUCCEEDED(convert->Close());
+  }
+};
+
 struct Context {
   using Constants = GuideConstants;
   ComPtr<ID3D12Device> device;
@@ -98,6 +126,8 @@ struct Context {
   std::array<Output, RING_SIZE> outputs;
   std::array<std::shared_ptr<Anchor>, RING_SIZE> pending_anchors;
   std::shared_ptr<AnchorWorker> anchor_worker;
+  std::shared_ptr<CurrentDepthModel> current_depth;
+  std::array<std::unique_ptr<StandaloneEstimateSlot>, RING_SIZE> standalone_estimates;
   std::atomic<AnchorWorker*> stage_worker{nullptr};
   std::atomic<bool> stage_refresh{false};
   std::shared_ptr<Anchor> verified_media_anchor;
@@ -146,6 +176,43 @@ struct Context {
   NvofSettingsReceiptDx12 nvof_failed_settings;
   const char* nvof_unavailable_reason = nullptr;
   bool nvof_was_used = false;
+  bool standalone_estimate_requested = false;
+
+  void EnableStandaloneEstimate(ID3D12CommandQueue* queue) {
+    standalone_estimate_requested = true;
+    if (current_depth != nullptr || queue == nullptr || assets.empty() || body_only
+        || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+    auto state = std::make_shared<CurrentDepthModel>();
+    state->device = device;
+    state->queue = queue;
+    state->assets = assets;
+    auto argument = std::make_unique<std::shared_ptr<CurrentDepthModel>>(state);
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                            reinterpret_cast<LPCWSTR>(&LoadCurrentDepthModel), &state->module)) return;
+    auto* worker_argument = argument.release();
+    const auto worker = CreateThread(nullptr, 0, LoadCurrentDepthModel, worker_argument, 0, nullptr);
+    if (worker == nullptr) {
+      delete worker_argument;
+      FreeLibrary(state->module);
+      return;
+    }
+    current_depth = std::move(state);
+    CloseHandle(worker);
+  }
+
+  bool EnqueueStandaloneEstimate(const FrameDx12& input, StandaloneEstimatedGuidesDx12* result) {
+    *result = {};
+    if (input.slot >= standalone_estimates.size()) return false;
+    const auto& target = standalone_estimates[input.slot];
+    if (target == nullptr || target->prepared != camera::FrameId{input.source_generation, input.source_sequence}) return false;
+    target->prepared = {};
+    if (!target->session->RunQueued(target->binding)) return false;
+    ID3D12CommandList* lists[]{target->convert.Get()};
+    current_depth->queue->ExecuteCommandLists(1, lists);
+    *result = {.motion = target->motion.texture.Get(), .depth = target->depth.texture.Get(),
+               .reference_sequence = target->reference_sequence};
+    return true;
+  }
 
   ~Context() {
     if (anchor_worker != nullptr) {
@@ -625,6 +692,7 @@ struct Context {
 
   Result Record(const FrameDx12& input, OutputDx12* result, const MediaTicketDx12* confirmed_media = nullptr,
                 MotionSourceDx12* motion_source = nullptr) {
+    const bool prepare_standalone = std::exchange(standalone_estimate_requested, false);
     if (motion_source != nullptr) *motion_source = MotionSourceDx12::UNAVAILABLE;
     if (input.commands == nullptr || input.color == nullptr || input.slot >= RING_SIZE) return Result::INVALID_INPUT;
     const auto color_description = input.color->GetDesc();
@@ -747,6 +815,10 @@ struct Context {
         && (staged_nvof->result == Result::READY || staged_nvof->result == Result::WARMING));
     const bool reset = input.reset || generation != input.source_generation || sequence == 0
                        || input.source_sequence != sequence + 1 || nvof_was_used != use_nvof;
+    auto& estimated_slot = standalone_estimates[input.slot];
+    if (estimated_slot != nullptr) {
+      estimated_slot->prepared = {};
+    }
     const bool native_ready = !reset && (!input.motion_includes_jitter || previous_jitter.has_value());
     const std::array<float, 2> jitter_delta{
         (native_ready && input.motion_includes_jitter ? input.native_jitter_u - (*previous_jitter)[0] : 0.f),
@@ -897,7 +969,24 @@ struct Context {
     const float scale_x = (model_width != 0 ? visible_width * fit_scale / model_width : 1.f);
     const float scale_y = (model_height != 0 ? visible_height * fit_scale / model_height : 1.f);
     Constants constants{depth_width, depth_height, analysis_width, analysis_height, 0, 0, transfer_function, depth_history_valid ? 1u : 0u, model_width, model_height, chain_count, use_anchor ? 1u : 0u, scale_x, scale_y, (1.f - scale_x) * 0.5f, (1.f - scale_y) * 0.5f, {input.motion_view_scale_x, input.motion_view_scale_y, input.motion_view_offset_x, input.motion_view_offset_y}, {input.motion_to_uv_x, input.motion_to_uv_y}, native_motion != nullptr ? 1u : 0u, input.native_depth != nullptr ? 1u : 0u, {input.depth_view_scale_x, input.depth_view_scale_y, input.depth_view_offset_x, input.depth_view_offset_y}, {input.native_depth_inverted ? 1u : 0u, std::bit_cast<uint32_t>(jitter_delta[0]), std::bit_cast<uint32_t>(jitter_delta[1]), 0u}, {visible[0], visible[1], visible[2], visible[3]}};
-    const auto bind = [&](uint32_t mode, uint32_t page) {
+    StandaloneEstimateSlot* current_estimate = nullptr;
+    const auto bind = [&](uint32_t mode, uint32_t page, ID3D12GraphicsCommandList* commands = nullptr) {
+      if (commands == nullptr) {
+        commands = input.commands;
+      }
+      auto pass = constants;
+      const bool current_depth_pass = (mode == 11 || mode == 13);
+      if (current_depth_pass) {
+        pass.anchor_width = current_estimate->session->width;
+        pass.anchor_height = current_estimate->session->height;
+        const float scale = std::min(pass.anchor_width / visible_width, pass.anchor_height / visible_height);
+        pass.scale_x = visible_width * scale / pass.anchor_width;
+        pass.scale_y = visible_height * scale / pass.anchor_height;
+        pass.offset_x = (1.f - pass.scale_x) * .5f;
+        pass.offset_y = (1.f - pass.scale_y) * .5f;
+        const auto depth_constants = camera::VirtualCamera::DepthConstants();
+        std::ranges::copy(depth_constants, pass.depth_view);
+      }
       const auto cpu_start = descriptors->GetCPUDescriptorHandleForHeapStart();
       const auto gpu_start = descriptors->GetGPUDescriptorHandleForHeapStart();
       const auto base = (input.slot * PASSES_PER_SOURCE + page) * DESCRIPTORS_PER_PASS;
@@ -926,6 +1015,13 @@ struct Context {
         sources[14] = output.confidence.texture.Get();
         sources[15] = output.motion.texture.Get();
       }
+      if (mode == 11) {
+        sources[4] = current_estimate->output.resource.Get();
+      }
+      if (mode == 12) {
+        sources[15] = output.motion.texture.Get();
+        sources[17] = current_estimate->depth.texture.Get();
+      }
       for (uint32_t index = 0; index < sources.size(); ++index) {
         DXGI_FORMAT source_format = DXGI_FORMAT_R16_FLOAT;
         if (index < 2) {
@@ -934,7 +1030,10 @@ struct Context {
         if (index == 2) source_format = DXGI_FORMAT_R16G16_SINT;
         if (index == 3) source_format = DXGI_FORMAT_R32_UINT;
         if (index == 16) source_format = (sources[index] != nullptr ? sources[index]->GetDesc().Format : DXGI_FORMAT_R16G16_FLOAT);
-        if (index == 17) source_format = (sources[index] != nullptr ? native_depth_view : DXGI_FORMAT_R32_FLOAT);
+        if (index == 17) {
+          source_format = (mode == 12 ? DXGI_FORMAT_R16_FLOAT
+                           : sources[index] != nullptr ? native_depth_view : DXGI_FORMAT_R32_FLOAT);
+        }
         if (index >= 18) source_format = format;
         if ((index >= 6 && index < 14) || index == 15) source_format = DXGI_FORMAT_R16G16_FLOAT;
         D3D12_SHADER_RESOURCE_VIEW_DESC view{.Format = source_format,
@@ -944,7 +1043,9 @@ struct Context {
         if (index == 4) {
           view.Format = DXGI_FORMAT_UNKNOWN;
           view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-          view.Buffer = {.NumElements = (use_anchor ? model_width * model_height : 1u), .StructureByteStride = sizeof(float)};
+          view.Buffer = {.NumElements = (mode == 11 ? pass.anchor_width * pass.anchor_height
+                                         : use_anchor ? model_width * model_height : 1u),
+                         .StructureByteStride = sizeof(float)};
         }
         device->CreateShaderResourceView(sources[index], &view, cpu(index));
       }
@@ -957,27 +1058,35 @@ struct Context {
       if (mode == 2) destinations[3] = pending_anchors[input.slot]->input.resource.Get();
       if (mode == 3 || mode == 9) destinations[4] = output.depth.texture.Get();
       if (mode >= 3 && mode <= 5) destinations[5] = output.alignment.resource.Get();
+      if (mode == 11) {
+        destinations[4] = current_estimate->depth.texture.Get();
+      } else if (mode == 12) {
+        destinations[1] = current_estimate->motion.texture.Get();
+      } else if (mode == 13) {
+        destinations[3] = current_estimate->input.resource.Get();
+      }
       const std::array<DXGI_FORMAT, 6> formats{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT,
                                                DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_UNKNOWN};
       for (uint32_t index = 0; index < destinations.size(); ++index) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC view{.Format = formats[index], .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
         if (index == 3 || index == 5) {
           view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-          view.Buffer = {.NumElements = (index == 3 && model_width != 0 ? model_width * model_height * 3 : 64u),
+          view.Buffer = {.NumElements = (index == 3 && pass.anchor_width != 0
+                                             ? pass.anchor_width * pass.anchor_height * 3 : 64u),
                          .StructureByteStride = sizeof(float)};
         }
         device->CreateUnorderedAccessView(destinations[index], nullptr, &view, cpu(24 + index));
       }
       ID3D12DescriptorHeap* heaps[]{descriptors.Get()};
-      input.commands->SetDescriptorHeaps(1, heaps);
-      input.commands->SetComputeRootSignature(root.Get());
-      input.commands->SetPipelineState(pipeline.Get());
-      constants.mode = mode;
-      constants.width = depth_width;
-      constants.height = depth_height;
-      input.commands->SetComputeRoot32BitConstants(0, 36, &constants, 0);
-      input.commands->SetComputeRootDescriptorTable(1, gpu(0));
-      input.commands->SetComputeRootDescriptorTable(2, gpu(24));
+      commands->SetDescriptorHeaps(1, heaps);
+      commands->SetComputeRootSignature(root.Get());
+      commands->SetPipelineState(pipeline.Get());
+      pass.mode = mode;
+      pass.width = depth_width;
+      pass.height = depth_height;
+      commands->SetComputeRoot32BitConstants(0, 36, &pass, 0);
+      commands->SetComputeRootDescriptorTable(1, gpu(0));
+      commands->SetComputeRootDescriptorTable(2, gpu(24));
     };
     const auto uav_barrier = [&](ID3D12Resource* resource) {
       const D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {.pResource = resource}};
@@ -1022,6 +1131,54 @@ struct Context {
     constants.warmed = ready ? 1u : 0u;
     output.motion.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     output.confidence.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (prepare_standalone && current_depth != nullptr && ready && !reset && !body_only
+        && native_motion == nullptr && input.native_depth == nullptr && width == depth_width && height == depth_height) {
+      if (estimated_slot == nullptr) {
+        std::shared_ptr<DepthSession> session;
+        {
+          std::shared_lock lock(current_depth->mutex, std::try_to_lock);
+          if (lock.owns_lock()) {
+            session = current_depth->ready;
+          }
+        }
+        if (session != nullptr) {
+          auto candidate = std::make_unique<StandaloneEstimateSlot>();
+          candidate->session = std::move(session);
+          if (candidate->Initialize(device.Get(), width, height)) {
+            estimated_slot = std::move(candidate);
+          }
+        }
+      }
+      current_estimate = estimated_slot.get();
+      if (current_estimate != nullptr && SUCCEEDED(current_estimate->allocator->Reset())
+          && SUCCEEDED(current_estimate->convert->Reset(current_estimate->allocator.Get(), nullptr))) {
+        auto* const conversion = current_estimate->convert.Get();
+        bind(13, 6);
+        input.commands->Dispatch((current_estimate->session->width + 7) / 8,
+                                 (current_estimate->session->height + 7) / 8, 1);
+        uav_barrier(current_estimate->input.resource.Get());
+
+        D3D12_RESOURCE_BARRIER raw_depth{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            .Transition = {.pResource = current_estimate->output.resource.Get(), .Subresource = 0,
+                           .StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                           .StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE}};
+        conversion->ResourceBarrier(1, &raw_depth);
+        current_estimate->depth.Transition(conversion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        bind(11, 7, conversion);
+        conversion->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
+        current_estimate->depth.Transition(conversion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        std::swap(raw_depth.Transition.StateBefore, raw_depth.Transition.StateAfter);
+        conversion->ResourceBarrier(1, &raw_depth);
+        current_estimate->motion.Transition(conversion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        bind(12, 8, conversion);
+        conversion->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
+        current_estimate->motion.Transition(conversion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (SUCCEEDED(conversion->Close())) {
+          current_estimate->prepared = {input.source_generation, input.source_sequence};
+          current_estimate->reference_sequence = sequence;
+        }
+      }
+    }
     if (infer_depth && !media_anchor && model_width != 0 && model_height != 0
         && (refresh_depth || requested_anchor == 0 || input.source_sequence - requested_anchor >= 15)) {
       {

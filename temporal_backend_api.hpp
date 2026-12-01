@@ -297,6 +297,18 @@ inline AmdAnalysisUse ObserveAmdAnalysis(AnalysisExtent grid, AnalysisExtent ful
 using RecordWithMotionSourceDx12Fn = Result (*)(
     void*, const FrameDx12*, OutputDx12*, MotionSourceDx12*) noexcept;
 
+struct StandaloneEstimatedGuidesDx12 {
+  ID3D12Resource* motion = nullptr;
+  ID3D12Resource* depth = nullptr;
+  uint64_t reference_sequence = 0;
+};
+
+// Both calls are serialized with Record on the source owner. Enqueue only
+// follows a real Execute and submits the current model and guide conversion
+// ahead of the caller's existing guide completion Signal on the same queue.
+using EnableStandaloneEstimateDx12Fn = void (*)(void*, ID3D12CommandQueue*) noexcept;
+using EnqueueStandaloneEstimateDx12Fn = bool (*)(void*, const FrameDx12*, StandaloneEstimatedGuidesDx12*) noexcept;
+
 struct SubmittedDx12 {
   ID3D12Fence* fence = nullptr;
   uint64_t value = 0;

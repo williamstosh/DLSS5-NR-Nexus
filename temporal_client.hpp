@@ -28,6 +28,8 @@ struct Module {
   CreateDx12Fn create = nullptr;
   RecordDx12Fn record = nullptr;
   RecordWithMotionSourceDx12Fn record_motion_source = nullptr;
+  EnableStandaloneEstimateDx12Fn enable_standalone_estimate = nullptr;
+  EnqueueStandaloneEstimateDx12Fn enqueue_standalone_estimate = nullptr;
   StageNvofDx12Fn stage_nvof = nullptr;
   StageNvofTunedDx12Fn stage_nvof_tuned = nullptr;
   StageNvofWithAnalysisDx12Fn stage_nvof_analysis = nullptr;
@@ -119,6 +121,10 @@ inline void Load() {
   candidate->discard_camera = reinterpret_cast<DiscardCameraDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalDiscardCameraDx12"));
   candidate->destroy = reinterpret_cast<DestroyDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalDestroyDx12"));
   const auto symbol = [&](const char* name) { return GetProcAddress(candidate->image, name); };
+  candidate->enable_standalone_estimate = reinterpret_cast<EnableStandaloneEstimateDx12Fn>(
+      symbol("NexusTemporalEnableStandaloneEstimateDx12"));
+  candidate->enqueue_standalone_estimate = reinterpret_cast<EnqueueStandaloneEstimateDx12Fn>(
+      symbol("NexusTemporalEnqueueStandaloneEstimateDx12"));
   candidate->enable_camera_with_device_identity = reinterpret_cast<EnableCameraWithDeviceIdentityDx12Fn>(
       symbol("NexusTemporalEnableCameraWithDeviceIdentityDx12"));
   candidate->enable_camera_with_depth_domain = reinterpret_cast<EnableCameraWithDepthDomainDx12Fn>(
@@ -297,6 +303,8 @@ struct Delivery {
   NvofOutcomeDx12 nvof;
   NvofSettingsReceiptDx12 nvof_settings;
   MotionSourceDx12 motion_source = MotionSourceDx12::UNAVAILABLE;
+  bool standalone_estimate_requested = false;
+  StandaloneEstimatedGuidesDx12 standalone_estimate;
   AmdAnalysisUse amd_analysis;
 
   bool HasGuides(uint64_t generation, uint64_t sequence) const {
@@ -443,7 +451,7 @@ struct GuideSubmission {
               const MediaTicketDx12* media = nullptr, const NvofOptionDx12& nvof = {},
               const Shader* camera = nullptr, const SceneEditDx12* edit = nullptr,
               AmdAnalysisSettings amd_settings = {}, const Shader* camera_depth_domain = nullptr,
-              ReadPoint* read_point = nullptr) {
+              ReadPoint* read_point = nullptr, bool standalone_estimate = false) {
     if (read_point != nullptr) *read_point = {};
     if (owner == nullptr || frame.color == nullptr || delivery == nullptr) return false;
     CollectRetired();
@@ -494,6 +502,11 @@ struct GuideSubmission {
     }
     auto producer = delivery->context;
     if (camera != nullptr && !body_only) producer->EnableCamera(*camera, camera_depth_domain);
+    const bool estimate_available = standalone_estimate && producer->native != nullptr
+        && producer->module->enable_standalone_estimate != nullptr && producer->module->enqueue_standalone_estimate != nullptr;
+    if (estimate_available) {
+      producer->module->enable_standalone_estimate(producer->native, queue.Get());
+    }
     frame.commands = slot.commands.Get();
     frame.slot = static_cast<uint32_t>(submitted % slots.size());
     NvofSettingsReceiptDx12 nvof_settings;
@@ -532,6 +545,11 @@ struct GuideSubmission {
     slot.input_fence = input_fence;
     ID3D12CommandList* lists[]{slot.commands.Get()};
     queue->ExecuteCommandLists(1, lists);
+    StandaloneEstimatedGuidesDx12 estimated_guides;
+    if (estimate_available && (motion_source == MotionSourceDx12::AMD_ESTIMATED
+                               || motion_source == MotionSourceDx12::NV_ESTIMATED)) {
+      slot.source->module->enqueue_standalone_estimate(slot.source->native, &frame, &estimated_guides);
+    }
     slot.fence_value = ++submitted;
     if (read_point != nullptr) {
       // This receipt covers the exact Execute even if its first Signal fails.
@@ -568,6 +586,8 @@ struct GuideSubmission {
     delivery->nvof = nvof_outcome;
     delivery->nvof_settings = nvof_settings;
     delivery->motion_source = motion_source;
+    delivery->standalone_estimate_requested = standalone_estimate;
+    delivery->standalone_estimate = estimated_guides;
     delivery->amd_analysis = ObserveAmdAnalysis(slot.source->analysis, {.width = slot.source->width, .height = slot.source->height},
                                                 frame, motion_source, output);
     delivery->fence = fence;
