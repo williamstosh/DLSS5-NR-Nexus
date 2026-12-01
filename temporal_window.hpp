@@ -682,6 +682,18 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                 << " replayed_list_budget_hits=" << status.replayed_list_budget_hits
                 << " summary_surfaces=" << status.summary_surfaces << " summary_candidates=" << status.summary_candidates
                 << " summary_budget_hits=" << status.summary_budget_hits << " deferred_candidates=" << status.deferred_candidates;
+        const auto& provenance = status.provenance;
+        message << " bindings_unproven=" << provenance.bindings_unproven
+                << " first_unproven_draw=" << provenance.first_unproven_draw
+                << " cpu_bound_ranges=" << provenance.bound_ranges << " cpu_byte_ranges=" << provenance.cpu_byte_ranges
+                << " cpu_never_legal_ranges=" << provenance.never_legal_ranges
+                << " cpu_map_invalidated_ranges=" << provenance.map_invalidated_ranges
+                << " cpu_overwritten_ranges=" << provenance.overwritten_ranges << " cpu_unknown_ranges=" << provenance.unknown_ranges
+                << " matrix_scan_windows=" << provenance.scanned_windows << " matrix_known64_windows=" << provenance.known64_windows
+                << " matrix_finite_windows=" << provenance.finite_windows << " matrix_discovery_draws=" << provenance.discovery_draws
+                << " matrix_max_v_fields=" << provenance.max_active_v_fields << " matrix_max_p_fields=" << provenance.max_active_p_fields
+                << " matrix_v_only_draws=" << provenance.view_only_draws << " matrix_p_only_draws=" << provenance.projection_only_draws
+                << " matrix_vp_draws=" << provenance.view_projection_draws;
         Log(reshade::log::level::info, message.str());
       }
     } else if (stream.standalone_camera_token != 0) {

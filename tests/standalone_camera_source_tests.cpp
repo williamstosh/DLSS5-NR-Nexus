@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -270,6 +271,150 @@ void TestAlternatingDepthAttachments() {
 
 constexpr camera::Dx11DepthSubresource D11_DEPTH_SUBRESOURCE{
     .format = DXGI_FORMAT_D24_UNORM_S8_UINT, .dimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY};
+
+void TestZeroCandidateProvenance() {
+  enum class Gap { MAP_VIEW,
+                   JOINT_VIEW_PROJECTION,
+                   DISJOINT_DRAWS,
+                   UNVERIFIED_BINDING };
+  const auto capture = [](Gap gap) {
+    camera::Observer observe;
+    const auto interval = observe.Activate(SOURCE);
+    observe.AddList(LIST, SOURCE.queue, SOURCE.device, ListKind::D11_IMMEDIATE);
+    constexpr uint64_t unrelated = 255;
+    for (auto resource : {VIEW_BUFFER, PROJECTION_BUFFER, OBJECT_BUFFER, unrelated}) {
+      observe.AddBuffer(SOURCE.device, resource, sizeof(camera::Matrix));
+    }
+    const auto view = View(0.2f);
+    const auto projection = Projection(true, false, true);
+    auto vp = projection;
+    vp[12] += view[12] * projection[0];
+    const camera::Matrix zero{};
+    observe.Write(SOURCE.device, 0, VIEW_BUFFER, 0, UINT64_MAX,
+                  gap == Gap::JOINT_VIEW_PROJECTION ? vp.data() : view.data());
+    observe.Write(SOURCE.device, 0, PROJECTION_BUFFER, 0, UINT64_MAX, projection.data());
+    observe.Write(SOURCE.device, 0, OBJECT_BUFFER, 0, UINT64_MAX, zero.data());
+    const auto mapped = (gap == Gap::MAP_VIEW ? VIEW_BUFFER : unrelated);
+    observe.MapWrite(SOURCE.device, mapped, 0, UINT64_MAX, true);
+    observe.Unmap(SOURCE.device, mapped);
+    BindMain(&observe, LIST);
+    const auto bind = [&observe](uint32_t slot, uint64_t resource) {
+      observe.BindBuffer(LIST, 1, 0, 0, slot, resource, 0, sizeof(camera::Matrix));
+    };
+    bind(0, OBJECT_BUFFER);
+    bind(1, VIEW_BUFFER);
+    const bool start_with_pair = gap == Gap::MAP_VIEW || gap == Gap::JOINT_VIEW_PROJECTION;
+    bind(2, start_with_pair ? PROJECTION_BUFFER : 0);
+    observe.DrawGeometry(LIST);
+    if (gap == Gap::DISJOINT_DRAWS) {
+      bind(1, 0);
+      bind(2, PROJECTION_BUFFER);
+    }
+    observe.DrawGeometry(LIST);
+    if (gap == Gap::UNVERIFIED_BINDING) {
+      bind(2, PROJECTION_BUFFER);
+      const camera::Surface surface{.depth_view = MAIN_DSV, .depth_resource = MAIN_DEPTH, .viewport = MAIN_VIEW};
+      observe.DrawGeometry(LIST, &surface, true);
+    } else {
+      bind(0, 0);
+      bind(1, 0);
+      bind(2, 0);
+      observe.DrawGeometry(LIST);
+    }
+    auto target = Target(1);
+    target.jitter_ndc.reset();
+    observe.SealFrame(interval, target);
+    return observe.Diagnostics(SOURCE);
+  };
+
+  for (const auto gap : {Gap::MAP_VIEW, Gap::JOINT_VIEW_PROJECTION, Gap::DISJOINT_DRAWS, Gap::UNVERIFIED_BINDING}) {
+    const auto diagnostics = capture(gap);
+    Check(diagnostics.status == camera::CaptureStatus::UNKNOWN_JITTER && diagnostics.summary_candidates == 0
+              && diagnostics.legal_updates == 3 && diagnostics.mapped_invalidations == 1
+              && diagnostics.draw_states == 3 && diagnostics.bound_draw_states == 2,
+          "each input gap keeps the same existing zero-candidate telemetry");
+    const auto& evidence = diagnostics.provenance;
+    switch (gap) {
+      case Gap::MAP_VIEW:
+        Check(evidence.map_invalidated_ranges == 2 && evidence.cpu_byte_ranges == 4 && evidence.projection_only_draws == 2,
+              "bound ranges identify the write-map loss even when other bytes are current");
+        break;
+      case Gap::JOINT_VIEW_PROJECTION:
+        Check(evidence.map_invalidated_ranges == 0 && evidence.cpu_byte_ranges == 6 && evidence.finite_windows == 3
+                  && evidence.max_active_v_fields == 0 && evidence.projection_only_draws == 2,
+              "joint VP bytes plus explicit P reach discovery without a supported V field");
+        break;
+      case Gap::DISJOINT_DRAWS:
+        Check(evidence.max_active_v_fields == 1 && evidence.max_active_p_fields == 1 && evidence.view_only_draws == 1
+                  && evidence.projection_only_draws == 1 && evidence.view_projection_draws == 0,
+              "view and projection field peaks do not imply same-draw cooccurrence");
+        break;
+      case Gap::UNVERIFIED_BINDING:
+        Check(evidence.bindings_unproven && evidence.first_unproven_draw == 3 && evidence.discovery_draws == 2
+                  && evidence.view_only_draws == 2,
+              "the native binding veto reports its draw and the observed discovery prefix");
+        break;
+    }
+  }
+}
+
+void TestSelectedDepthProvenance() {
+  camera::Observer observe;
+  const auto interval = observe.Activate(SOURCE);
+  observe.AddList(LIST, SOURCE.queue, SOURCE.device, ListKind::D11_IMMEDIATE);
+  constexpr uint64_t partial = 250, nonfinite = 251, never_observed = 252, mapped = 253, overwritten = 254, unknown = 255;
+  const std::array ranges{VIEW_BUFFER, PROJECTION_BUFFER, partial, nonfinite, never_observed, mapped, overwritten, unknown};
+  for (uint32_t index = 0; index < ranges.size(); ++index) {
+    observe.AddBuffer(SOURCE.device, ranges[index], sizeof(camera::Matrix));
+    observe.BindBuffer(LIST, 1, 0, 0, index, ranges[index], 0, sizeof(camera::Matrix));
+  }
+  const auto view = View(0.2f);
+  const auto column_layout = camera::internal::Transpose(view);
+  const auto projection = Projection(true, false, true);
+  const camera::Matrix zero{};
+  auto nan = zero;
+  nan[0] = std::numeric_limits<float>::quiet_NaN();
+  observe.Write(SOURCE.device, 0, VIEW_BUFFER, 0, UINT64_MAX, column_layout.data());
+  observe.Write(SOURCE.device, 0, PROJECTION_BUFFER, 0, UINT64_MAX, projection.data());
+  observe.Write(SOURCE.device, 0, partial, 0, 32, zero.data());
+  observe.Write(SOURCE.device, 0, nonfinite, 0, UINT64_MAX, nan.data());
+  observe.Write(SOURCE.device, 0, mapped, 0, UINT64_MAX, zero.data());
+  observe.MapWrite(SOURCE.device, mapped, 0, sizeof(camera::Matrix), false);
+  observe.Unmap(SOURCE.device, mapped);
+  observe.Write(SOURCE.device, 0, overwritten, 0, UINT64_MAX, zero.data());
+  observe.Write(SOURCE.device, 0, overwritten, 0, UINT64_MAX, nullptr);
+  observe.Write(SOURCE.device, 0, unknown, 0, 32, nullptr);
+
+  auto unrelated_viewport = MAIN_VIEW;
+  ++unrelated_viewport.x;
+  const camera::Surface different_viewport{.depth_view = MAIN_DSV, .depth_resource = MAIN_DEPTH, .viewport = unrelated_viewport, .dx11_subresource = D11_DEPTH_SUBRESOURCE};
+  observe.DrawGeometry(LIST, &different_viewport, true);
+  observe.BindViewport(LIST, MAIN_VIEW);
+  observe.BindDepth(LIST, MAIN_DSV, MAIN_DEPTH, {}, D11_DEPTH_SUBRESOURCE);
+  observe.DrawGeometry(LIST);
+  observe.Write(SOURCE.device, 0, VIEW_BUFFER, 0, UINT64_MAX, zero.data());
+  observe.BindDepth(LIST, ALT_DSV, MAIN_DEPTH, {}, D11_DEPTH_SUBRESOURCE);
+  observe.DrawGeometry(LIST);
+  observe.Write(SOURCE.device, 0, VIEW_BUFFER, 0, UINT64_MAX, view.data());
+  observe.DrawGeometry(LIST);
+  observe.DrawGeometry(LIST);
+  auto target = Target(1);
+  target.depth_view = ALT_DSV;
+  const auto frame = observe.SealFrame(interval, target);
+  const auto diagnostics = observe.Diagnostics(SOURCE);
+  const auto& evidence = diagnostics.provenance;
+  Check(frame && frame->surface.depth_view == ALT_DSV && diagnostics.draw_states == 4
+            && !evidence.bindings_unproven && evidence.first_unproven_draw == 0,
+        "main-depth aliases share diagnostics while the same attachment in another viewport is excluded");
+  Check(evidence.bound_ranges == 32 && evidence.cpu_byte_ranges == 16 && evidence.never_legal_ranges == 4
+            && evidence.map_invalidated_ranges == 4 && evidence.overwritten_ranges == 4 && evidence.unknown_ranges == 4,
+        "each bound range reports evidence presence or its supported missing reason");
+  Check(evidence.scanned_windows == 6 && evidence.known64_windows == 5 && evidence.finite_windows == 4,
+        "window checks distinguish gaps and nonfinite bytes without rescanning unchanged bindings");
+  Check(evidence.discovery_draws == 4 && evidence.max_active_v_fields == 1 && evidence.max_active_p_fields == 1
+            && evidence.view_projection_draws == 3 && evidence.projection_only_draws == 1,
+        "both matrix layouts are recognized and inactive fields cannot count as same-draw evidence");
+}
 
 void TestD11DepthViewAliases() {
   D11Fixture fixture;
@@ -567,6 +712,32 @@ void TestDeferredD11() {
   observe.ExecuteSecondary(LIST, 85);
   Check(!observe.SealFrame(token, Target(5)) && observe.Diagnostics(SOURCE).d11_unproven_secondary_executes == 1,
         "retiring a recorded alias prevents replay of its partial same-domain draw evidence");
+}
+
+void TestDeferredD11MappedProvenance() {
+  for (const bool records_write : {false, true}) {
+    D11Fixture fixture;
+    fixture.Capture(1, 0.01f);
+    auto& observe = fixture.observer;
+    const auto token = observe.Activate(SOURCE);
+    observe.MapWrite(SOURCE.device, VIEW_BUFFER, 0, UINT64_MAX, true);
+    observe.Unmap(SOURCE.device, VIEW_BUFFER);
+    WriteMatrixBuffers(&observe, 0.02f);
+
+    observe.AddList(80, 180, SOURCE.device, ListKind::D11_DEFERRED);
+    observe.AddList(81, 181, SOURCE.device, ListKind::D11_FINISHED);
+    if (records_write) WriteMatrixBuffers(&observe, 0.03f, 80);
+    observe.CloseList(80);
+    observe.ExecuteSecondary(81, 80);
+    observe.ExecuteSecondary(LIST, 81);
+    observe.DrawGeometry(LIST);
+    const auto sealed = observe.SealFrame(token, Target(2));
+    const auto evidence = observe.Diagnostics(SOURCE).provenance;
+    Check(sealed && evidence.bound_ranges == 2 && evidence.map_invalidated_ranges == 1 && evidence.unknown_ranges == 0
+              && evidence.cpu_byte_ranges == 1 && evidence.finite_windows == 1 && evidence.projection_only_draws == 1,
+          records_write ? "deferred write suppressed by map history retains its map attribution"
+                        : "deferred playback invalidating previously mapped bytes reports the map attribution");
+  }
 }
 
 void TestSurfaceBudgetDiagnostics() {
@@ -1064,6 +1235,41 @@ void TestD12FiniteBufferProvenance() {
   Check(invalidated && !observe.FreezeSnapshot(*invalidated),
         "a same-value local rewrite cannot revive a foreign-invalidated candidate in the same token");
 }
+
+void TestD12UnwrittenRangeProvenance() {
+  camera::Observer observe;
+  auto token = observe.Activate(SOURCE);
+  observe.AddList(LIST, 1000, SOURCE.device, ListKind::D12_DIRECT);
+  observe.AddBuffer(SOURCE.device, VIEW_BUFFER, 256);
+  observe.AddBuffer(SOURCE.device, PROJECTION_BUFFER, 128);
+  const auto capture = [&observe](uint64_t interval, uint64_t sequence) {
+    observe.BindLayout(LIST, ROOT_LAYOUT, 0, 0);
+    observe.BindBuffer(LIST, 1, ROOT_LAYOUT, 2, 0, VIEW_BUFFER, 128, sizeof(camera::Matrix));
+    observe.BindBuffer(LIST, 1, ROOT_LAYOUT, 6, 0, PROJECTION_BUFFER, 32, sizeof(camera::Matrix));
+    BindMain(&observe, LIST);
+    observe.DrawGeometry(LIST);
+    observe.CloseList(LIST);
+    NativeBatch(&observe, SOURCE, true, 1000);
+    observe.SealFrame(interval, Target(sequence));
+    return observe.Diagnostics(SOURCE).provenance;
+  };
+  const auto unwritten = capture(token, 1);
+  Check(unwritten.bound_ranges == 2 && unwritten.never_legal_ranges == 2 && unwritten.unknown_ranges == 0
+            && unwritten.cpu_byte_ranges == 0 && unwritten.scanned_windows == 0,
+        "known bound D12 resource generations with no observed writer report never observed bytes");
+
+  observe.Activate(OTHER_QUEUE);
+  observe.AddList(80, 1001, SOURCE.device, ListKind::D12_OTHER);
+  WriteMatrixBuffers(&observe, 0.15f, 80);
+  observe.CloseList(80);
+  NativeBatch(&observe, OTHER_QUEUE, false, 1001);
+  token = observe.Activate(SOURCE);
+  observe.ResetList(LIST);
+  const auto different_writer = capture(token, 2);
+  Check(different_writer.unknown_ranges == 2 && different_writer.never_legal_ranges == 0
+            && different_writer.cpu_byte_ranges == 0 && different_writer.scanned_windows == 0,
+        "present CPU bytes from another watched D12 queue remain outside the discovery input");
+}
 }  // namespace
 
 int main() {
@@ -1075,10 +1281,13 @@ int main() {
   TestD11Immediate();
   TestDrawSelectionAndPhase();
   TestAlternatingDepthAttachments();
+  TestZeroCandidateProvenance();
+  TestSelectedDepthProvenance();
   TestD11DepthViewAliases();
   TestD11DepthViewAliasBoundaries();
   TestDepthResourceLifetime();
   TestDeferredD11();
+  TestDeferredD11MappedProvenance();
   TestSurfaceBudgetDiagnostics();
   TestManyDrawsWithChangingObjectBuffers();
   TestCandidateDiscoveryAndCooccurrence();
@@ -1090,6 +1299,7 @@ int main() {
   TestReplayedListBudgetDiagnostics();
   TestD12ExecutionAndNativeDepth();
   TestD12FiniteBufferProvenance();
+  TestD12UnwrittenRangeProvenance();
   std::cout << "Standalone camera source contracts: " << checks << " checks, " << failures << " failures\n";
   return failures == 0 ? 0 : 1;
 }

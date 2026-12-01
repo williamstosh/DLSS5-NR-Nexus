@@ -87,6 +87,21 @@ enum class CaptureStatus { NO_FRAME,
                            NEEDS_VALIDATION,
                            READY };
 
+struct FrameProvenanceDiagnostics {
+  bool bindings_unproven = false;
+  // The first native binding verification failure, one-based within this domain.
+  uint32_t first_unproven_draw = 0;
+  // Range observations on processed draws after any binding lock filter.
+  // A CPU byte object can contain gaps. Missing reasons apply only without it.
+  uint64_t bound_ranges = 0, cpu_byte_ranges = 0;
+  uint64_t never_legal_ranges = 0, map_invalidated_ranges = 0, overwritten_ranges = 0, unknown_ranges = 0;
+  // Counts actual discovery visits, once per window before layout testing.
+  // A changed version can revisit a window. A binding lock skips discovery.
+  uint64_t scanned_windows = 0, known64_windows = 0, finite_windows = 0;
+  uint32_t discovery_draws = 0, max_active_v_fields = 0, max_active_p_fields = 0;
+  uint32_t view_only_draws = 0, projection_only_draws = 0, view_projection_draws = 0;
+};
+
 struct FrameDiagnostics {
   FrameId frame;
   CaptureStatus status = CaptureStatus::NO_FRAME;
@@ -95,6 +110,7 @@ struct FrameDiagnostics {
   uint32_t draw_state_high_water = 0, draw_budget_hits = 0;
   uint32_t d11_unproven_secondary_executes = 0, replayed_list_budget_hits = 0;
   uint32_t summary_surfaces = 0, summary_candidates = 0, summary_budget_hits = 0, deferred_candidates = 0;
+  FrameProvenanceDiagnostics provenance;
 };
 
 enum class BindingType { CONSTANT_BUFFER,
@@ -200,10 +216,12 @@ struct Bytes {
   std::vector<uint64_t> change_versions;
   uint64_t lineage = 0, version = 0;
 
-  std::optional<Matrix> ReadMatrix(size_t offset, bool transpose) const {
+  std::optional<Matrix> ReadMatrix(size_t offset, bool transpose, bool* fully_known = nullptr) const {
+    if (fully_known != nullptr) *fully_known = false;
     if (offset > data.size() || sizeof(Matrix) > data.size() - offset) return {};
     const auto first = known.begin() + offset;
     if (std::find(first, first + sizeof(Matrix), 0) != first + sizeof(Matrix)) return {};
+    if (fully_known != nullptr) *fully_known = true;
     Matrix matrix;
     std::memcpy(matrix.data(), data.data() + offset, sizeof(matrix));
     if (!std::ranges::all_of(matrix, [](float v) { return std::isfinite(v); })) return {};
@@ -311,6 +329,7 @@ struct BindingShapes {
   BindingLocation binding;
   std::vector<ShapedField> views, projections;
   uint64_t lineage = 0, version = 0;
+  uint32_t active_views = 0, active_projections = 0;
 };
 
 inline bool HasDepthView(const std::vector<uint64_t>& views, uint64_t view) {
@@ -327,6 +346,7 @@ struct SurfaceSummary {
   size_t discovery_bytes = 0, discovery_fields = 0;
   uint32_t draw_count = 0, bound_draw_count = 0;
   bool bindings_unproven = false, budget_exhausted = false, depth_claim_retired = false;
+  FrameProvenanceDiagnostics provenance;
 
   bool Covers(const Surface& other) const {
     return surface == other
@@ -359,6 +379,11 @@ struct CapturedFrame {
   }
 };
 
+enum class MissingCpuBytes { NEVER_OBSERVED,
+                             WRITE_MAP,
+                             OVERWRITTEN,
+                             UNKNOWN };
+
 struct Resource {
   uint64_t generation = 0;
   uint32_t size = 0;
@@ -366,6 +391,12 @@ struct Resource {
   bool ever_write_mapped = false;
   uint64_t writer_queue = 0;
   std::shared_ptr<Bytes> bytes;
+  MissingCpuBytes missing_bytes = MissingCpuBytes::NEVER_OBSERVED;
+
+  void InvalidateBytes(MissingCpuBytes reason = MissingCpuBytes::UNKNOWN) {
+    bytes.reset();
+    missing_bytes = reason;
+  }
 };
 
 struct List {
@@ -561,6 +592,7 @@ class Observer {
     queue.diagnostics.matching_views = 1;
     queue.diagnostics.draw_states = selected->draw_count;
     queue.diagnostics.bound_draw_states = selected->bound_draw_count;
+    queue.diagnostics.provenance = selected->provenance;
     queue.diagnostics.summary_candidates = static_cast<uint32_t>(selected->cameras.size());
     queue.diagnostics.deferred_candidates = static_cast<uint32_t>(std::ranges::count_if(selected->cameras,
                                                                                         [](const internal::CameraSummary& camera) { return !camera.eligible; }));
@@ -838,7 +870,7 @@ class Observer {
       size = entry->second.size - offset;
     }
     if (size > entry->second.size - offset) {
-      entry->second.bytes.reset();
+      entry->second.InvalidateBytes();
       return;
     }
     internal::BufferWrite write{.resource = resource, .generation = entry->second.generation, .offset = static_cast<uint32_t>(offset), .size = static_cast<uint32_t>(size), .discard_unwritten = discard_unwritten};
@@ -852,7 +884,7 @@ class Observer {
     }
     const auto recording = lists_.find(list);
     if (recording == lists_.end() || recording->second.source.device != device) {
-      entry->second.bytes.reset();
+      entry->second.InvalidateBytes();
       return;
     }
     auto& state = recording->second;
@@ -863,7 +895,7 @@ class Observer {
     } else {
       state.incomplete = true;
       state.operation_budget_exhausted = true;
-      entry->second.bytes.reset();
+      entry->second.InvalidateBytes();
     }
   }
   void MapWrite(uint64_t device, uint64_t resource, uint64_t offset, uint64_t size, bool discard) {
@@ -877,9 +909,10 @@ class Observer {
     buffer.mapped_for_write = true;
     buffer.ever_write_mapped = true;
     if (discard || offset >= buffer.size || size == UINT64_MAX || size > buffer.size - offset) {
-      buffer.bytes.reset();
+      buffer.InvalidateBytes((discard || size == UINT64_MAX) ? internal::MissingCpuBytes::WRITE_MAP : internal::MissingCpuBytes::UNKNOWN);
       return;
     }
+    buffer.missing_bytes = (offset == 0 && size == buffer.size ? internal::MissingCpuBytes::WRITE_MAP : internal::MissingCpuBytes::UNKNOWN);
     internal::WriteBytes(&buffer.bytes, buffer.size, static_cast<uint32_t>(offset), static_cast<uint32_t>(size), {}, ++serial_);
   }
   void Unmap(uint64_t device, uint64_t resource) {
@@ -1137,7 +1170,7 @@ class Observer {
     const auto owner = devices_.find(device);
     if (owner == devices_.end()) return;
     for (auto& [handle, resource] : owner->second.resources) {
-      resource.bytes.reset();
+      resource.InvalidateBytes();
     }
     for (auto& [queue_id, queue] : queues_) {
       if (queue.source.device != device) continue;
@@ -1184,6 +1217,9 @@ class Observer {
         const uint32_t offset = (write->discard_unwritten ? 0 : write->offset);
         const uint32_t size = (write->discard_unwritten ? resource.size : write->size);
         const uint64_t version = ++serial_;
+        resource.missing_bytes = (write->offset == 0 && write->size == resource.size
+                                      ? internal::MissingCpuBytes::OVERWRITTEN
+                                      : internal::MissingCpuBytes::UNKNOWN);
         internal::WriteBytes(&resource.bytes, resource.size, offset, size, {}, version);
         InvalidateCandidateFields(source.device, [write, offset, size](const internal::MatrixLocation& field) {
           const auto& binding = field.binding;
@@ -1240,7 +1276,7 @@ class Observer {
   void InvalidateSubmission(DeviceQueue source) {
     if (const auto owner = devices_.find(source.device); owner != devices_.end()) {
       for (auto& [handle, resource] : owner->second.resources) {
-        resource.bytes.reset();
+        resource.InvalidateBytes();
       }
     }
     if (const auto queue = queues_.find(source.queue); queue != queues_.end() && queue->second.source == source) {
@@ -1256,15 +1292,18 @@ class Observer {
     auto& resource = entry->second;
     resource.writer_queue = source.queue;
     if (resource.mapped_for_write || (replay && resource.ever_write_mapped)) {
-      resource.bytes.reset();
+      resource.InvalidateBytes(internal::MissingCpuBytes::WRITE_MAP);
       return;
     }
     if (write.discard_unwritten) {
-      resource.bytes.reset();
+      resource.InvalidateBytes();
     }
     if (!write.data.empty()) {
       ++device->second.legal_updates;
     }
+    resource.missing_bytes = (write.data.empty() && write.offset == 0 && write.size == resource.size
+                                  ? internal::MissingCpuBytes::OVERWRITTEN
+                                  : internal::MissingCpuBytes::UNKNOWN);
     internal::WriteBytes(&resource.bytes, resource.size, write.offset, write.size, write.data, ++serial_);
   }
   void CollectDraw(DeviceQueue source, internal::Draw draw) {
@@ -1306,6 +1345,11 @@ class Observer {
       }
     }
     ++surface->draw_count;
+    auto& provenance = surface->provenance;
+    if (draw.bindings_unproven && !provenance.bindings_unproven) {
+      provenance.bindings_unproven = true;
+      provenance.first_unproven_draw = surface->draw_count;
+    }
     if (surface->depth_claim_retired || surface->budget_exhausted) return;
     if (!internal::HasDepthView(surface->depth_views, draw.surface.depth_view)) {
       if (surface->depth_views.size() == internal::MAX_DEPTH_VIEWS_PER_SURFACE) {
@@ -1323,28 +1367,50 @@ class Observer {
       });
     }
     const auto owner = devices_.find(source.device);
+    bool has_cpu_bytes = false;
     for (auto& binding : draw.bindings) {
       const auto& location = binding.location;
+      auto missing = internal::MissingCpuBytes::UNKNOWN;
+      ++provenance.bound_ranges;
       if (location.layout_generation != 0) {
         if (owner == devices_.end()) {
           binding.bytes.reset();
+          ++provenance.unknown_ranges;
           continue;
         }
         const auto layout = owner->second.layouts.find(location.layout);
         if (layout == owner->second.layouts.end() || layout->second != location.layout_generation) {
           binding.bytes.reset();
+          ++provenance.unknown_ranges;
           continue;
         }
       }
-      if (location.type != BindingType::CONSTANT_BUFFER || owner == devices_.end()) continue;
-      const auto resource = owner->second.resources.find(location.resource);
-      if (resource != owner->second.resources.end() && resource->second.generation == location.resource_generation
-          && !resource->second.mapped_for_write
-          && (location.layout_generation == 0 || resource->second.writer_queue == source.queue)) {
-        binding.bytes = resource->second.bytes;
+      if (location.type == BindingType::CONSTANT_BUFFER && owner != devices_.end()) {
+        const auto resource = owner->second.resources.find(location.resource);
+        if (resource != owner->second.resources.end() && resource->second.generation == location.resource_generation) {
+          if (resource->second.mapped_for_write) {
+            missing = internal::MissingCpuBytes::WRITE_MAP;
+          } else if (location.layout_generation == 0 || resource->second.writer_queue == source.queue) {
+            binding.bytes = resource->second.bytes;
+            missing = resource->second.missing_bytes;
+          } else if (resource->second.writer_queue == 0 && !resource->second.bytes) {
+            missing = resource->second.missing_bytes;
+          }
+        }
+      }
+      if (binding.bytes) {
+        has_cpu_bytes = true;
+        ++provenance.cpu_byte_ranges;
+      } else {
+        switch (missing) {
+          case internal::MissingCpuBytes::NEVER_OBSERVED: ++provenance.never_legal_ranges; break;
+          case internal::MissingCpuBytes::WRITE_MAP:      ++provenance.map_invalidated_ranges; break;
+          case internal::MissingCpuBytes::OVERWRITTEN:    ++provenance.overwritten_ranges; break;
+          case internal::MissingCpuBytes::UNKNOWN:        ++provenance.unknown_ranges; break;
+        }
       }
     }
-    if (std::ranges::any_of(draw.bindings, [](const internal::BoundBytes& bound) { return bound.bytes != nullptr; })) {
+    if (has_cpu_bytes) {
       ++surface->bound_draw_count;
     }
     if (!queue.lock) {
@@ -1355,6 +1421,7 @@ class Observer {
       std::array<size_t, internal::MAX_DISCOVERY_BINDINGS> layout;
       size_t layout_count = 0;
       bool shapes_changed = false;
+      uint32_t active_views = 0, active_projections = 0;
       for (const auto& bound : draw.bindings) {
         if (bound.bytes == nullptr) continue;
         auto shapes = std::ranges::find(surface->shapes, bound.location, &internal::BindingShapes::binding);
@@ -1374,27 +1441,38 @@ class Observer {
           constexpr uint32_t matrix_bytes = sizeof(Matrix);
           const uint32_t last_window = end - matrix_bytes;
           const auto scan = [&](uint32_t offset) {
-            const auto raw = bytes.ReadMatrix(offset, false);
+            bool fully_known = false;
+            const auto raw = bytes.ReadMatrix(offset, false, &fully_known);
+            ++provenance.scanned_windows;
+            provenance.known64_windows += fully_known;
+            provenance.finite_windows += raw.has_value();
             for (const bool transposed : {false, true}) {
               const internal::MatrixLocation field{.binding = bound.location, .offset = offset, .transposed = transposed};
               const auto matrix = (raw && transposed ? std::optional(internal::Transpose(*raw)) : raw);
               const bool distinct = matrix && (!transposed || *matrix != *raw);
-              const auto update_field = [&](std::vector<internal::ShapedField>* fields, bool active) {
+              const auto update_field = [&](std::vector<internal::ShapedField>* fields, uint32_t* count, bool active) {
                 const auto found = std::ranges::find(*fields, field, &internal::ShapedField::location);
                 if (found == fields->end()) {
                   if (!active) return true;
                   if (surface->discovery_fields == internal::MAX_DISCOVERY_FIELDS) return false;
                   ++surface->discovery_fields;
                   fields->push_back({.location = field});
+                  ++*count;
                   shapes_changed = true;
                 } else if (found->active != active) {
                   found->active = active;
+                  if (active) {
+                    ++*count;
+                  } else {
+                    --*count;
+                  }
                   shapes_changed = true;
                 }
                 return true;
               };
-              if (!update_field(&shapes->views, distinct && internal::IsRigidView(*matrix))
-                  || !update_field(&shapes->projections, distinct && internal::ReadPerspectiveProjection(*matrix).has_value())) return false;
+              if (!update_field(&shapes->views, &shapes->active_views, distinct && internal::IsRigidView(*matrix))
+                  || !update_field(&shapes->projections, &shapes->active_projections,
+                                   distinct && internal::ReadPerspectiveProjection(*matrix).has_value())) return false;
             }
             return true;
           };
@@ -1430,10 +1508,21 @@ class Observer {
           shapes->lineage = bytes.lineage;
           shapes->version = bytes.version;
         }
-        if (std::ranges::any_of(shapes->views, &internal::ShapedField::active)
-            || std::ranges::any_of(shapes->projections, &internal::ShapedField::active)) {
+        active_views += shapes->active_views;
+        active_projections += shapes->active_projections;
+        if (shapes->active_views != 0 || shapes->active_projections != 0) {
           layout[layout_count++] = static_cast<size_t>(shapes - surface->shapes.begin());
         }
+      }
+      ++provenance.discovery_draws;
+      provenance.max_active_v_fields = std::max(provenance.max_active_v_fields, active_views);
+      provenance.max_active_p_fields = std::max(provenance.max_active_p_fields, active_projections);
+      if (active_views != 0 && active_projections != 0) {
+        ++provenance.view_projection_draws;
+      } else if (active_views != 0) {
+        ++provenance.view_only_draws;
+      } else if (active_projections != 0) {
+        ++provenance.projection_only_draws;
       }
       const std::span<const size_t> discovery_layout{layout.data(), layout_count};
       if (shapes_changed || !std::ranges::equal(discovery_layout, surface->last_discovery_bindings)) {
@@ -1475,7 +1564,7 @@ class Observer {
           // D3D11 Map has only device identity. An unobserved deferred map
           // playback cannot restore CPU provenance for a mapped resource.
           if (resource.ever_write_mapped) {
-            resource.bytes.reset();
+            resource.InvalidateBytes(internal::MissingCpuBytes::WRITE_MAP);
           }
         }
       }
