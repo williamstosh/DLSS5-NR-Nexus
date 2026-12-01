@@ -608,6 +608,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       const bool camera_turn = camera_queue_ready
           && (api != reshade::api::device_api::d3d12 || camera_submission.owns_lock());
       const auto observed_views = camera_source::observer.ObservedViews(camera_queue, stream.standalone_camera_token);
+      bool native_jitter_known = false;
+      uintptr_t native_depth_source = 0;
       if (camera_turn && stream.standalone_camera_token != 0 && stream.standalone_source.complete_scene) {
         auto* native_guides = SelectStandaloneNativeGuides(stream, reinterpret_cast<IUnknown*>(color.handle),
             renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(queue->get_native())),
@@ -618,6 +620,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           jitter = std::array{2.f * native_guides->contract.jitter_x / native_guides->contract.input_width,
                              -2.f * native_guides->contract.jitter_y / native_guides->contract.input_height};
         }
+        native_jitter_known = jitter && std::ranges::all_of(*jitter, [](float value) { return std::isfinite(value); });
+        if (native_guides != nullptr) native_depth_source = native_guides->native_depth_source;
         camera_source::FrameTarget target{.source = camera_queue, .frame = {stream.temporal_epoch, sequence},
              .viewport = {static_cast<float>(region.x), static_cast<float>(region.y),
                           static_cast<float>(region.width), static_cast<float>(region.height), 0.f, 1.f},
@@ -664,8 +668,11 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                 << " bound_draw_states=" << status.bound_draw_states << " validated=" << status.validated
                 << " observed_views=" << observed_views.size();
         for (size_t index = 0; index < std::min<size_t>(observed_views.size(), 4); ++index) {
-          message << " viewport" << index << '=' << observed_views[index].viewport.width << 'x' << observed_views[index].viewport.height;
+          message << " viewport" << index << '=' << observed_views[index].viewport.width << 'x' << observed_views[index].viewport.height
+                  << " depth_resource" << index << '=' << observed_views[index].depth_resource
+                  << " depth_view" << index << '=' << observed_views[index].depth_view;
         }
+        message << " native_jitter_known=" << native_jitter_known << " native_depth_source=" << native_depth_source;
         message << " d11_initial_total=" << events.initial_data << " d11_update_total=" << events.immediate_updates_seen
                 << " d11_deferred_update_total=" << events.deferred_updates_recorded << " d11_map_total=" << events.write_maps_seen;
         message << " status_epoch=" << status.frame.epoch << " status_sequence=" << status.frame.sequence
