@@ -8,7 +8,6 @@
 #include <intrin.h>
 #include <algorithm>
 #include <array>
-#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -163,7 +162,6 @@ struct Slot {
 };
 struct Owner {
   std::shared_mutex mutex;
-  std::condition_variable_any finished;
   SourceTemporalAccess access;
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12CommandQueue> queue;
@@ -204,10 +202,30 @@ struct Owner {
     return true;
   }
 
+  bool TailComplete() const {
+    if (device != nullptr && FAILED(device->GetDeviceRemovedReason())) return true;
+    if (pending_slot != UINT32_MAX || unfenced_tail != 0) return false;
+    return signaled == 0 || (fence != nullptr && fence->GetCompletedValue() >= signaled);
+  }
+
+  // Only called under the public operation lock, before unregistering this owner.
+  void CloseEffect() {
+    auto* context = std::exchange(generator, nullptr);
+    if (context == nullptr) return;
+    if (effect_revoked.load(std::memory_order_acquire)) {
+      if (release_revoked != nullptr) {
+        release_revoked(context);
+      }
+    } else if (destroy != nullptr) {
+      const fg::xefg::ScopedSourceTemporalSdkCall sdk_call(access);
+      const OwnCall scope(this);
+      destroy(context);
+    }
+  }
+
   ~Owner() {
-    if (unfenced_tail != 0 && (device == nullptr || SUCCEEDED(device->GetDeviceRemovedReason()))) {
-      // Teardown has no proven queue tail. Keep the GPU operands and
-      // generator wrapper referenced until the process tears down.
+    if (!TailComplete()) {
+      // Shutdown without completion proof cannot safely release these GPU operands.
       for (auto& slot : slots) {
         slot.allocator.Detach();
         slot.commands.Detach();
@@ -219,21 +237,9 @@ struct Owner {
       device.Detach();
       return;
     }
-    if (fence != nullptr && signaled != 0 && fence->GetCompletedValue() < signaled) {
-      if (const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-          event != nullptr) {
-        if (SUCCEEDED(fence->SetEventOnCompletion(signaled, event))) {
-          WaitForSingleObject(event, INFINITE);
-        }
-        CloseHandle(event);
-      }
-    }
-    if (generator != nullptr && effect_revoked.load(std::memory_order_acquire)) {
-      if (release_revoked != nullptr) release_revoked(generator);
-    } else if (generator != nullptr && destroy != nullptr) {
-      const fg::xefg::ScopedSourceTemporalSdkCall sdk_call(access);
-      const OwnCall scope(this);
-      destroy(generator);
+    // Reference release is never authority to call the stock singleton.
+    if (generator != nullptr && release_revoked != nullptr) {
+      release_revoked(generator);
     }
   }
 };
@@ -263,7 +269,7 @@ inline std::recursive_mutex calls;
 inline std::unordered_map<void*, EffectBinding> observed_effects;
 inline uint64_t effect_lifetime = 0;
 
-inline bool RetireOwner(uintptr_t source_owner, bool wait_for_pending = true) noexcept {
+inline bool RetireOwner(uintptr_t source_owner) noexcept {
   try {
     const std::lock_guard operation(calls);
     std::shared_ptr<Owner> removed;
@@ -275,11 +281,9 @@ inline bool RetireOwner(uintptr_t source_owner, bool wait_for_pending = true) no
     }
     std::unique_lock lock(removed->mutex);
     removed->retired = true;
-    if (!wait_for_pending && removed->pending_slot != UINT32_MAX) return false;
-    removed->finished.wait(lock,
-                           [&] { return removed->pending_slot == UINT32_MAX; });
-    if (!removed->RecoverTail()) return false;
+    if (removed->pending_slot != UINT32_MAX || !removed->RecoverTail() || !removed->TailComplete()) return false;
     lock.unlock();
+    removed->CloseEffect();
     {
       std::unique_lock state_lock(state.mutex);
       if (state.owner == removed) {
@@ -317,6 +321,15 @@ inline Owner* OwnedEffectCaller(const void* address) noexcept {
                            reinterpret_cast<LPCWSTR>(address), &module) && module == state.backend ? own_effect : nullptr;
 }
 
+inline bool NativeCallCanReplaceEffect() noexcept {
+  {
+    std::shared_lock lock(state.mutex);
+    // Stop disables new Nexus submissions, not an already owned stock effect.
+    if (state.owner != nullptr || own_effect != nullptr) return true;
+  }
+  return UsesPublicFfxInput();
+}
+
 inline void RevokeBeforeNativeStockEffect() {
   // A callback can reenter here while the source holds its Owner mutex and
   // has not yet been able to return to Finish. Revoke vendor access only.
@@ -343,7 +356,7 @@ inline uint32_t ObserveCreate(void** context, Header* description,
       }
     }
   }
-  if (native && context != nullptr && device != 0 && UsesPublicFfxInput()) RevokeBeforeNativeStockEffect();
+  if (native && context != nullptr && device != 0 && NativeCallCanReplaceEffect()) RevokeBeforeNativeStockEffect();
   const auto result =
       reinterpret_cast<Create>(state.real[0])(context, description, allocation);
   if (native && result == 0 && context != nullptr) {
@@ -419,7 +432,7 @@ inline uint32_t ObserveConfigure(void** context, const Header* description) {
       }
     }
   }
-  if (native && handle != nullptr && UsesPublicFfxInput()) RevokeBeforeNativeStockEffect();
+  if (native && handle != nullptr && NativeCallCanReplaceEffect()) RevokeBeforeNativeStockEffect();
   const auto result = reinterpret_cast<Configure>(state.real[2])(context, description);
   if (native && result == 0 && handle != nullptr && context != nullptr && *context == handle) {
     const auto native_output = ReadNativeTarget(native_target);
@@ -456,7 +469,7 @@ inline uint32_t ObserveDispatch(void** context, const Header* description) {
   ScopedDx11ClosedColorPrepare* matched = nullptr;
   bool color_queued = false;
   if (self == nullptr && (type == DISPATCH_PREPARE || type == DISPATCH_PREPARE_V2)) {
-    if (handle != nullptr && UsesPublicFfxInput()) RevokeBeforeNativeStockEffect();
+    if (handle != nullptr && NativeCallCanReplaceEffect()) RevokeBeforeNativeStockEffect();
     bool running = false;
     {
       std::shared_lock lock(state.mutex);
@@ -816,11 +829,18 @@ inline WindowResult Submit(const SourceTemporalAccess& access,
           .color_space = frame.color_space,
           .inverted_depth = frame.inverted_depth,
           .library_path = state.path.c_str()};
-      if (state.create(&information, state.library, &owner->generator) != WindowResult::READY)
+      const auto result = state.create(&information, state.library, &owner->generator);
+      if (result != WindowResult::READY) {
+        owner->CloseEffect();
         return WindowResult::FAILED;
+      }
       std::unique_lock lock(state.mutex);
-      if (NativeOwnsOutputLocked(access.output) || state.owner != nullptr)
+      if (owner->effect_revoked.load(std::memory_order_acquire) || NativeOwnsOutputLocked(access.output)
+          || state.owner != nullptr) {
+        lock.unlock();
+        owner->CloseEffect();
         return WindowResult::INVALID_INPUT;
+      }
       state.owner = owner;
     }
     std::unique_lock lock(owner->mutex);
@@ -946,19 +966,21 @@ inline void Finish(const SourceTemporalAccess& access,
   owner->CompleteTail(tail_status, value);
   owner->pending_slot = UINT32_MAX;
   owner->pending_attempt = 0;
-  owner->finished.notify_all();
   if (FAILED(status)) {
     owner->retired = true;
   }
   lock.unlock();
   if (status != S_OK || FAILED(tail_status)) return;
-  // Return the old slot before consulting calls: a concurrent retirement
-  // can hold calls while waiting for this callback to finish that slot.
+  // Release the old reservation before consulting the current effect owner.
   std::unique_lock operation(calls, std::try_to_lock);
   if (!operation.owns_lock()) return;
   {
     std::shared_lock lock(state.mutex);
     if (state.owner != owner || owner->effect_revoked.load(std::memory_order_acquire)) return;
+  }
+  {
+    std::shared_lock owner_lock(owner->mutex);
+    if (owner->retired) return;
   }
   fg::xefg::ObserveSourceTemporalStatus(access);
 }

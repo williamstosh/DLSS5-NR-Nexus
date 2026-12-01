@@ -128,10 +128,10 @@ int wmain(int count, wchar_t** arguments) {
   --older.attempt;
   opti::Finish(older, S_OK);
   if (pending->pending_slot != 0 || pending->pending_attempt != 90) return 20;
-  opti::internal::RetireOwner(9, false);
+  opti::internal::RetireOwner(9);
   if (!pending->retired || pending->pending_slot != 0 || opti::internal::state.owner != pending) return 21;
   pending->pending_slot = UINT32_MAX;
-  opti::internal::RetireOwner(9, false);
+  opti::internal::RetireOwner(9);
   if (opti::internal::state.owner != nullptr) return 22;
   const auto app = renodx::addons::dlss5::output_framerate::OutputIdentity{
       .swapchain = 0x55, .device = 0x44, .generation = 9};
@@ -204,29 +204,104 @@ int wmain(int count, wchar_t** arguments) {
     if (opti::internal::ObserveConfigure(&handle, &native_config.header) != 0
         || !stock->effect_revoked.load() || stock->pending_slot != 0) return 39;
   }
-  opti::internal::state.owner.reset();
+  stock->pending_slot = UINT32_MAX;
+  if (!opti::internal::RetireOwner(0)) return 40;
   pending_stock = nullptr;
   stock.reset();
   if (native_stock_calls != 1 || local_releases != 1 || vendor_destroys != 0) return 40;
+  static struct FenceMock final : ID3D12Fence {
+    uint64_t completed = 2;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID, void**) override { return E_NOTIMPL; }
+    UINT64 STDMETHODCALLTYPE GetCompletedValue() override { return completed; }
+    HRESULT STDMETHODCALLTYPE SetEventOnCompletion(UINT64, HANDLE) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Signal(UINT64) override { return E_NOTIMPL; }
+  } fence;
+  static struct QueueMock final : ID3D12CommandQueue {
+    ID3D12Fence* expected_fence = nullptr;
+    bool accept = false;
+    uint64_t enqueued = 0;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID, void**) override { return E_NOTIMPL; }
+    void STDMETHODCALLTYPE UpdateTileMappings(ID3D12Resource*, UINT, const D3D12_TILED_RESOURCE_COORDINATE*,
+        const D3D12_TILE_REGION_SIZE*, ID3D12Heap*, UINT, const D3D12_TILE_RANGE_FLAGS*, const UINT*,
+        const UINT*, D3D12_TILE_MAPPING_FLAGS) override {}
+    void STDMETHODCALLTYPE CopyTileMappings(ID3D12Resource*, const D3D12_TILED_RESOURCE_COORDINATE*,
+        ID3D12Resource*, const D3D12_TILED_RESOURCE_COORDINATE*, const D3D12_TILE_REGION_SIZE*,
+        D3D12_TILE_MAPPING_FLAGS) override {}
+    void STDMETHODCALLTYPE ExecuteCommandLists(UINT, ID3D12CommandList* const*) override {}
+    void STDMETHODCALLTYPE SetMarker(UINT, const void*, UINT) override {}
+    void STDMETHODCALLTYPE BeginEvent(UINT, const void*, UINT) override {}
+    void STDMETHODCALLTYPE EndEvent() override {}
+    HRESULT STDMETHODCALLTYPE Signal(ID3D12Fence* target, UINT64 value) override {
+      if (!accept || target != expected_fence) return E_FAIL;
+      enqueued = value;
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Wait(ID3D12Fence*, UINT64) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetTimestampFrequency(UINT64*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetClockCalibration(UINT64*, UINT64*) override { return E_NOTIMPL; }
+    D3D12_COMMAND_QUEUE_DESC STDMETHODCALLTYPE GetDesc() override { return {}; }
+  } queue;
+  queue.expected_fence = &fence;
   auto unfenced = std::make_shared<opti::internal::Owner>();
   unfenced->access.source_owner = 10;
+  unfenced->queue = &queue;
+  unfenced->fence = &fence;
   unfenced->pending_slot = 0;
   unfenced->signaled = 2;
+  unfenced->generator = handle;
+  unfenced->destroy = DestroyVendor;
+  unfenced->release_revoked = ReleaseRevoked;
   unfenced->CompleteTail(E_FAIL, 3);
   unfenced->pending_slot = UINT32_MAX;
   opti::internal::state.owner = unfenced;
+  opti::Stop();
   if (!unfenced->retired || unfenced->unfenced_tail != 3 || unfenced->signaled != 2
-      || opti::internal::RetireOwner(10, false) || opti::internal::state.owner != unfenced) return 41;
-  unfenced->pending_slot = 0;
-  unfenced->CompleteTail(S_OK, 3);
-  unfenced->pending_slot = UINT32_MAX;
-  unfenced->unfenced_tail = 0;
-  if (!opti::internal::RetireOwner(10, false) || opti::internal::state.owner != nullptr) return 42;
+      || opti::UsesPublicFfxInput() || opti::internal::state.owner != unfenced) return 41;
+  pending_stock = unfenced.get();
+  if (opti::internal::ObserveConfigure(&handle, &native_config.header) != 0
+      || !unfenced->effect_revoked.load() || opti::internal::state.owner != unfenced) return 42;
+  pending_stock = nullptr;
+  queue.accept = true;
+  if (opti::internal::RetireOwner(10) || queue.enqueued != 3 || unfenced->unfenced_tail != 0
+      || unfenced->signaled != 3 || opti::internal::state.owner != unfenced
+      || local_releases != 1 || vendor_destroys != 0) return 43;
+  fence.completed = 3;
+  if (!opti::internal::RetireOwner(10) || opti::internal::state.owner != nullptr
+      || local_releases != 2 || vendor_destroys != 0) return 44;
+  unfenced.reset();
+  if (local_releases != 2 || vendor_destroys != 0) return 45;
+
+  // A late Finish reference can outlive removal. End A's vendor authority
+  // before its state slot vanishes or B begins, not at reference destruction.
+  auto late = std::make_shared<opti::internal::Owner>();
+  late->generator = handle;
+  late->destroy = DestroyVendor;
+  late->release_revoked = ReleaseRevoked;
+  opti::internal::state.owner = late;
+  if (!opti::internal::RetireOwner(0) || opti::internal::state.owner != nullptr
+      || vendor_destroys != 1 || late->generator != nullptr) return 46;
+  opti::internal::RevokeBeforeNativeStockEffect();
+  late.reset();
+  if (vendor_destroys != 1 || local_releases != 2) return 47;
 #if defined(NR_NEXUS_DEV_CONTROL)
   constexpr uint32_t dev = 1;
 #else
   constexpr uint32_t dev = 0;
 #endif
-  std::cout << "PASS temporal opti ffx evidence=CPU+MOCK cases=37 dev=" << dev << '\n';
+  std::cout << "PASS temporal opti ffx evidence=CPU+MOCK cases=42 dev=" << dev << '\n';
   return 0;
 }
