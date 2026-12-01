@@ -345,10 +345,15 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
     r::present_streams.erase(&swapchain_b);
   }
   const auto fixture_directory = std::filesystem::current_path();
-  std::array<wchar_t, 32768> appdata{};
+  const auto appdata_capacity = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+  if (appdata_capacity == 0) {
+    check(false, "monitor session cases require the existing isolated menu fixture environment");
+    return;
+  }
+  std::wstring appdata(appdata_capacity, L'\0');
   const auto appdata_length = GetEnvironmentVariableW(L"LOCALAPPDATA", appdata.data(),
-                                                      static_cast<DWORD>(appdata.size()));
-  if (appdata_length == 0 || appdata_length >= appdata.size()
+                                                      appdata_capacity);
+  if (appdata_length == 0 || appdata_length >= appdata_capacity
       || std::filesystem::path(appdata.data()).lexically_normal()
           != (fixture_directory / "profile-fixture-local").lexically_normal()) {
     check(false, "monitor session cases require the existing isolated menu fixture environment");
@@ -444,7 +449,9 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
   preserve(r::effect_runtime_generation_serial);
   preserve(r::monitor_status_output);
   preserve(r::monitor_snapshot);
-  preserve(r::monitor_cadence);
+  restore_values.emplace_back([saved = std::make_shared<r::MonitorCadence>(r::monitor_cadence)] {
+    r::monitor_cadence = std::move(*saved);
+  });
   preserve(ImGui::GetIO().Framerate);
   preserve(r::ui_monitor_seen_epoch);
   preserve(r::ui_monitor_drawn_frame);
@@ -744,7 +751,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
   check(no_old_gpu(refresh_while_locked()), "runtime recreation cannot reuse old cached GPU evidence");
 
   // Source selection and warming use deterministic timestamps in RunFrameMetricsCases.
-  r::monitor_cadence = {};
+  r::monitor_cadence = std::move(*std::make_unique<r::MonitorCadence>());
   ImGui::GetIO().Framerate = 144.f;
   r::UpdateMonitorCadence(nullptr);
   check(r::monitor_cadence.text.empty(), "offscreen null-runtime fixtures cannot invent a real FPS source");

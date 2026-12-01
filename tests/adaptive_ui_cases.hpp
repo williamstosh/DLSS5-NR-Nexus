@@ -1,6 +1,8 @@
 #if !defined(NR_NEXUS_TEST_OUTPUT_RUNTIME_FIXTURE_DEFINED)
 #define NR_NEXUS_TEST_OUTPUT_RUNTIME_FIXTURE_DEFINED
 
+#include <memory>
+
 // CPU ReShade interfaces for owner matching.
 namespace fixture_rate = renodx::addons::dlss5::output_framerate;
 namespace fixture_runtime = renodx::addons::dlss5::internal;
@@ -67,7 +69,7 @@ struct OutputRuntimeFixture final : reshade::api::effect_runtime {
   uint32_t current_buffer = 0;
   fixture_rate::OutputIdentity output;
   reshade::api::effect_runtime* saved_owner = fixture_runtime::monitor_runtime.load();
-  fixture_runtime::MonitorCadence saved_cadence = fixture_runtime::monitor_cadence;
+  std::unique_ptr<fixture_runtime::MonitorCadence> saved_cadence;
   fixture_runtime::MonitorSnapshot saved_snapshot = fixture_runtime::monitor_snapshot;
   decltype(fixture_rate::internal::state.present) saved_present;
   decltype(fixture_rate::internal::state.xefg) saved_xefg;
@@ -77,6 +79,8 @@ struct OutputRuntimeFixture final : reshade::api::effect_runtime {
 
   explicit OutputRuntimeFixture(bool register_output = true) : has_output(register_output) {
     if (!has_output) return;
+    saved_cadence = std::make_unique<fixture_runtime::MonitorCadence>(fixture_runtime::monitor_cadence);
+    auto initial_cadence = std::make_unique<fixture_runtime::MonitorCadence>();
     {
       std::unique_lock lock(fixture_rate::internal::state.mutex);
       saved_present.swap(fixture_rate::internal::state.present);
@@ -90,15 +94,17 @@ struct OutputRuntimeFixture final : reshade::api::effect_runtime {
         reinterpret_cast<uintptr_t>(this), back_buffers);
     output = fixture_runtime::MatchRuntimeOutput(this);
     fixture_runtime::monitor_runtime = this;
-    fixture_runtime::monitor_cadence = {.owner = this, .output = output,
-        .epoch = fixture_runtime::monitor_history_epoch.load()};
+    initial_cadence->owner = this;
+    initial_cadence->output = output;
+    initial_cadence->epoch = fixture_runtime::monitor_history_epoch.load();
+    fixture_runtime::monitor_cadence = std::move(*initial_cadence);
     fixture_runtime::monitor_snapshot = {};
   }
 
   ~OutputRuntimeFixture() {
     if (!has_output) return;
     fixture_runtime::monitor_runtime = saved_owner;
-    fixture_runtime::monitor_cadence = std::move(saved_cadence);
+    fixture_runtime::monitor_cadence = std::move(*saved_cadence);
     fixture_runtime::monitor_snapshot = std::move(saved_snapshot);
     std::unique_lock lock(fixture_rate::internal::state.mutex);
     saved_present.swap(fixture_rate::internal::state.present);
@@ -394,14 +400,15 @@ struct OutputRuntimeFixture final : reshade::api::effect_runtime {
   namespace rate = renodx::addons::dlss5::output_framerate;
   rate::Snapshot output{.available = true, .source = rate::Source::XEFG_STATUS, .fps = 153.4};
   cadence.FormatRate(output, raw);
-  check(cadence.text == "153" && std::string(cadence.fps_tip) == rate::SourceText(output.source)
-            && raw.raw_interval_ms == 28.f,
-        "shared FPS formatting prefers output without manufacturing a frame interval");
+  check(cadence.text == "35" && std::string_view(cadence.fps_tip) == ui::frame_metrics::SourceTip(raw.source)
+            && runtime::MonitorSdkOutputEstimate(output) == 153.4 && raw.raw_interval_ms == 28.f,
+        "Game FPS uses the base cadence and keeps the SDK estimate separate from the measured frame interval");
   output.available = false;
   cadence.FormatRate(output, raw);
-  check(cadence.text == "35" && std::string(cadence.fps_tip) == ui::frame_metrics::SourceTip(raw.source),
-        "unknown output falls back to accurately labelled current cadence");
-  const auto summary_for = [&](rate::Snapshot snapshot) {
+  check(cadence.text == "35" && std::string_view(cadence.fps_tip) == ui::frame_metrics::SourceTip(raw.source)
+            && runtime::MonitorSdkOutputEstimate(output) == 0.,
+        "unavailable SDK estimates leave the labelled base cadence intact");
+  const auto monitor_for = [&](rate::Snapshot snapshot) -> ui::MonitorInputs {
     {
       std::unique_lock lock(rate::internal::state.mutex);
       auto& published = rate::internal::state.present.at(output_runtime.output.swapchain);
@@ -417,14 +424,17 @@ struct OutputRuntimeFixture final : reshade::api::effect_runtime {
       }
     }
     runtime::monitor_snapshot.attempted_ns = 0;
-    return refresh_monitor().summary;
+    return refresh_monitor().monitor;
   };
-  check(summary_for({}).fg == "—", "unknown FG is not labelled disabled");
-  check(summary_for({.fg_off = true}).fg == ui::Tr("Not enabled"), "confirmed disabled FG has a distinct value");
-  const auto observed = summary_for({.available = true, .source = rate::Source::NATIVE_STATE, .fps = 153.,
+  check(monitor_for({}).summary.fg == "—", "unknown FG is not labelled disabled");
+  check(monitor_for({.fg_off = true}).summary.fg == ui::Tr("Not enabled"), "confirmed disabled FG has a distinct value");
+  const auto& observed = monitor_for({.available = true, .source = rate::Source::NATIVE_STATE, .fps = 153.,
       .observed_multiplier = 3.99});
-  check(observed.fg == "4x" && observed.fps == "153", "observed near-integer FG and output FPS share concise values");
-  check(observed.fg_tip.find("Observed") != std::string::npos, "FG estimation and source details remain discoverable in its tooltip");
+  check(observed.summary.fg == "4x" && observed.summary.fps.empty()
+            && observed.output_rates.sdk_estimate == 153. && observed.output_rates.displayed == 0.,
+        "SDK evidence reports the FG multiplier and estimate while game cadence and displayed FPS remain unmeasured");
+  check(observed.summary.fg_tip.find("Observed") != std::string::npos,
+        "FG estimation and source details remain discoverable in its tooltip");
   const auto saved_route = runtime::ui_fg_route;
   const auto saved_hook = runtime::hook_point.load();
   const bool saved_vulkan = runtime::vulkan_present_seen.load();

@@ -834,6 +834,13 @@ int main() {
       io.AddMousePosEvent(-100.f, -100.f);
       frame();
     };
+    const auto menu_settings_window = [&]() -> ImGuiWindow* {
+      for (auto* window : ImGui::GetCurrentContext()->Windows) {
+        const auto* settings_name = std::strstr(window->Name, "/##nr_settings_");
+        if (window->Active && settings_name != nullptr && std::strchr(settings_name + 1, '/') == nullptr) return window;
+      }
+      throw std::runtime_error("menu settings window is missing");
+    };
     const char* retention_environment = std::getenv("NR_NEXUS_TEST_RETENTION");
     const std::string retention = (retention_environment == nullptr ? "Standard" : retention_environment);
     if (retention != "Standard" && retention != "Full" && retention != "Acceptance") {
@@ -1780,10 +1787,18 @@ int main() {
     runtime::kLookResult[0].max_brighten.Store(0.f);
     click(find("collapse_all"));
 
-    click(find("nr_resolution_balanced"));
+    ImGui::SetScrollY(menu_settings_window(), 0.f);
+    frame();
+    frame();
+    const bool resolution_dropdown = std::ranges::any_of(items, [](const auto& entry) {
+      return entry.second.label == "##resolution";
+    });
+    if (resolution_dropdown) click(find("##resolution"));
     hover(find("nr_resolution_balanced"), ui::text::kResBalancedTip, ui::text::kResQualityTip);
+    click(find("nr_resolution_balanced"));
     check(!runtime::nr_follow_input_res.load() && std::abs(runtime::nr_resolution_scale.load() - 0.58f) < 0.001f,
           "resolution preset did not select its original parameter pair");
+    if (resolution_dropdown) click(find("##resolution"));
     click(find("nr_resolution_follow"));
     check(runtime::nr_follow_input_res.load() && runtime::nr_resolution_scale.load() == .58f,
           "Follow input did not retain the saved scale");
@@ -1877,12 +1892,24 @@ int main() {
     hover(find("Optional"), ui::text::kGuideOptional, ui::text::kGuideRequired);
     hover(find("Required"), ui::text::kGuideRequired, ui::text::kGuideNever);
     hover(find("Never"), ui::text::kGuideNever, ui::text::kGuideOptional);
+    const float tooltip_panel_width = panel_width;
+    const float tooltip_panel_height = panel_height;
+    const ImVec2 tooltip_display_size = io.DisplaySize;
+    // Keep the stage and appearance rows visible together after testing the shortcut's scroll target.
+    panel_width = 1400.f;
+    panel_height = 2400.f;
+    io.DisplaySize = ImVec2(panel_width, panel_height);
+    ImGui::SetScrollY(menu_settings_window(), 0.f);
+    frame();
+    frame();
     hover(find("Present"), ui::text::kHookPresentTip, ui::text::kHookRenderTip);
     hover(find("Natural"), ui::text::kStyleNaturalTip, ui::text::kStyleCinematicTip);
-    click(find(ui::text::kFgAdvanced));
+    click(find("Frame generation"));
+    click(find("With game or OptiScaler frame generation"));
     hover(find("Every frame"), ui::text::kFgEveryTip, ui::text::kFgGameTip);
     hover(find("Game frames"), ui::text::kFgGameTip, ui::text::kFgEveryTip);
     hover(find("Stable timing"), ui::text::kFgDetectStableTip, ui::text::kFgDetectAutoTip);
+    click(find("Quality"));
     const auto has_text = [&](const char* value) {
       for (const auto& text : rendered_text) {
         if (text.text == value) return true;
@@ -1932,6 +1959,10 @@ int main() {
     frame();
     check(has_text(ui::text::kResultStrength), "enabling result shaping lost its parameters");
 
+    panel_width = tooltip_panel_width;
+    panel_height = tooltip_panel_height;
+    io.DisplaySize = tooltip_display_size;
+    frame();
     click(find("Multi-Pass"));
     const auto chain_nodes = [&]() {
       std::vector<Item> nodes;
