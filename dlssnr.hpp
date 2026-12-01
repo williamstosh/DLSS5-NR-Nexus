@@ -748,7 +748,6 @@ struct StreamlineCameraConstants {
 
 // Guarded by runtime_mutex, including while a guide retains its receipt.
 struct StreamlineCameraFrame {
-  uintptr_t token = 0;
   uint32_t frame = 0;
   uint32_t viewport = 0;
   int64_t captured_ns = 0;
@@ -26384,7 +26383,8 @@ inline sl::Result HookedStreamlineSetConstants(
           const float z = -sign * (f.x * p.x + f.y * p.y + f.z * p.z);
           candidate.view = {r.x, u.x, sign * f.x, 0.f, r.y, u.y, sign * f.y, 0.f,
                             r.z, u.z, sign * f.z, 0.f, x, y, z, 1.f};
-          if (valid(x) && valid(y) && valid(z) && geometry::IsRigidView(candidate.view)) {
+          if (valid(x) && valid(y) && valid(z)
+              && geometry::IsRigidView(candidate.view, geometry::ViewHandedness::ALLOW_CHANGE)) {
             camera = candidate;
           }
         }
@@ -26399,15 +26399,14 @@ inline sl::Result HookedStreamlineSetConstants(
     if (overlap || write_revision != state.camera_write_revision
         || configuration != configuration_generation.load(std::memory_order_relaxed)) return;
     auto& frames = state.camera_frames;
-    const auto token = reinterpret_cast<uintptr_t>(&frame);
     if (const auto& newest = frames.back(); newest && newest->frame == index) {
       newest->pending_write = false;
-      if (newest->token != token || newest->configuration != configuration || newest->constants != camera) {
+      if (newest->configuration != configuration || newest->constants != camera) {
         newest->constants.reset();
       }
       return;
     }
-    // A repeated index in a different SDK slot has no unambiguous exact lookup.
+    // A repeated index outside the newest slot has no unambiguous exact lookup.
     for (const auto& old : frames) {
       if (old && old->frame == index) {
         old->constants.reset();
@@ -26416,7 +26415,7 @@ inline sl::Result HookedStreamlineSetConstants(
     }
     std::rotate(frames.begin(), frames.begin() + 1, frames.end());
     frames.back() = std::make_shared<StreamlineCameraFrame>(StreamlineCameraFrame{
-        .token = token, .frame = index, .viewport = view, .captured_ns = SteadyNowNs(),
+        .frame = index, .viewport = view, .captured_ns = SteadyNowNs(),
         .configuration = configuration, .constants = camera});
   });
   return result;
@@ -26478,7 +26477,8 @@ inline sl::Result HookedStreamlineEvaluate(
           viewport != streamline_viewports.end() && viewport->second.camera_writes == 0) {
         camera_write_revision = viewport->second.camera_write_revision;
         for (const auto& entry : viewport->second.camera_frames) {
-          if (!entry || entry->frame != context.frame || entry->token != reinterpret_cast<uintptr_t>(&frame)) continue;
+          // Streamline's common constants use the numeric frame index within the viewport.
+          if (!entry || entry->frame != context.frame) continue;
           if (entry->claimed) {
             entry->constants.reset();
           } else if (entry->constants && entry->configuration == configuration_generation.load(std::memory_order_relaxed)) {

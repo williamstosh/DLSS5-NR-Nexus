@@ -67,6 +67,63 @@ std::array<camera::Sample, 48> Tracks(float from, float to, bool reversed, bool 
   return tracks;
 }
 
+void TestExplicitViewHandedness() {
+  using camera::internal::IsRigidView;
+  constexpr auto allow_change = camera::internal::ViewHandedness::ALLOW_CHANGE;
+  const auto world_to_view = [](float eye_x, float eye_z) -> camera::Matrix {
+    return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0, -eye_x, 0, eye_z, 1};
+  };
+  constexpr float previous_x = 1.f, previous_z = -1.f;
+  constexpr float current_x = 1.25f, current_z = -0.5f;
+  const auto previous_view = world_to_view(previous_x, previous_z);
+  const auto current_view = world_to_view(current_x, current_z);
+  Check(IsRigidView(View(current_x)) && IsRigidView(View(current_x), allow_change),
+        "both rigid view checks accept a handedness-preserving transform");
+  Check(!IsRigidView(current_view) && IsRigidView(current_view, allow_change),
+        "only the explicit check accepts a right-handed world to left-handed view");
+
+  auto scaled = current_view;
+  scaled[10] = -1.1f;
+  auto sheared = current_view;
+  sheared[4] = 0.1f;
+  auto projective = current_view;
+  projective[3] = 0.1f;
+  auto invalid_translation = current_view;
+  invalid_translation[14] = std::numeric_limits<float>::quiet_NaN();
+  Check(!IsRigidView(scaled, allow_change) && !IsRigidView(sheared, allow_change)
+            && !IsRigidView(projective, allow_change) && !IsRigidView(invalid_translation, allow_change),
+        "the explicit check still rejects scale, shear, projective terms and nonfinite translation");
+
+  const auto matrix = Projection(true, false, false);
+  const auto projection = camera::internal::ReadPerspectiveProjection(matrix);
+  Check(projection && projection->forward_sign == 1.f, "left-handed projection uses positive view Z");
+  if (!projection) return;
+
+  std::array<camera::Sample, 48> tracks;
+  for (size_t i = 0; i < tracks.size(); ++i) {
+    const float x = 1.f + (static_cast<float>(i % 8) - 3.5f) * 0.4f;
+    const float y = (static_cast<float>(i / 8) - 2.5f) * 0.35f;
+    const float z = -4.f - static_cast<float>(i % 5);
+    const auto project = [&](float eye_x, float eye_z) -> std::array<float, 3> {
+      const float depth = eye_z - z;
+      return {0.5f + (x - eye_x) * matrix[0] / (2.f * depth),
+              0.5f - y * matrix[5] / (2.f * depth), 0.25f / depth};
+    };
+    const auto [cu, cv, cd] = project(current_x, current_z);
+    const auto [pu, pv, pd] = project(previous_x, previous_z);
+    tracks[i] = {.current_u = cu, .current_v = cv, .previous_u = pu, .previous_v = pv,
+                 .current_depth = cd, .previous_depth = pd, .confidence = 1.f, .visible = 1.f};
+  }
+
+  const camera::internal::CameraMatrices current{.view = current_view, .projection = *projection};
+  camera::internal::CameraMatrices previous{.view = previous_view, .projection = *projection};
+  const auto score = camera::internal::Reproject(current, previous, MAIN_VIEW.width, MAIN_VIEW.height, tracks, true);
+  Check(score.Fits() && score.matches == tracks.size(), "handedness-changing views reproject translated world points");
+  previous.view[14] += 0.5f;
+  Check(!camera::internal::Reproject(current, previous, MAIN_VIEW.width, MAIN_VIEW.height, tracks, true).Fits(),
+        "incorrect view translation fails reprojection");
+}
+
 camera::FrameTarget Target(uint64_t sequence, uint64_t epoch = 1) {
   return {.source = SOURCE, .frame = {.epoch = epoch, .sequence = sequence}, .viewport = MAIN_VIEW, .jitter_ndc = JITTER};
 }
@@ -1278,6 +1335,7 @@ int main() {
 #else
   std::cout << "Standalone camera source fixture mode ordinary\n";
 #endif
+  TestExplicitViewHandedness();
   TestD11Immediate();
   TestDrawSelectionAndPhase();
   TestAlternatingDepthAttachments();

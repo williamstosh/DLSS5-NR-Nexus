@@ -41,7 +41,11 @@ inline Matrix Transpose(const Matrix& matrix) {
   return result;
 }
 
-inline bool IsRigidView(const Matrix& m) {
+enum class ViewHandedness { PRESERVE,
+                            ALLOW_CHANGE };
+
+// An explicit world-to-view transform can change coordinate handedness.
+inline bool IsRigidView(const Matrix& m, ViewHandedness handedness = ViewHandedness::PRESERVE) {
   if (std::abs(m[3]) > 1e-5f || std::abs(m[7]) > 1e-5f || std::abs(m[11]) > 1e-5f
       || std::abs(m[15] - 1.f) > 1e-5f) return false;
   for (size_t row = 0; row < 3; ++row) {
@@ -54,7 +58,9 @@ inline bool IsRigidView(const Matrix& m) {
   const float det = m[0] * ((m[5] * m[10]) - (m[6] * m[9]))
                     - m[1] * ((m[4] * m[10]) - (m[6] * m[8]))
                     + m[2] * ((m[4] * m[9]) - (m[5] * m[8]));
-  return std::abs(det - 1.f) <= 3e-4f;
+  const float expected_det = (handedness == ViewHandedness::ALLOW_CHANGE && det < 0.f ? -1.f : 1.f);
+  return std::abs(det - expected_det) <= 3e-4f
+         && std::ranges::all_of(m, [](float value) { return std::isfinite(value); });
 }
 
 inline std::optional<DeviceProjection> ReadPerspectiveProjection(const Matrix& m) {
