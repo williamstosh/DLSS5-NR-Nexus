@@ -2485,6 +2485,32 @@ inline void CapturePresentGuides(
     copy_owner = nullptr;
     if (!nr_enabled && !capture_output) return;
   }
+  const auto direct_owner = (owner && output_framerate::MatchPresentColorOwner(capture_output, output_resource) == owner
+      ? owner : output_framerate::OutputIdentity{});
+  bool exact_guide_states = true;
+  if (const auto* states = streamline_output_context.guide_states;
+      states != nullptr && (direct_owner || copy_owner != nullptr)) {
+    // The NGX contract alone does not describe Streamline's outer transitions.
+    std::optional<D3D12_RESOURCE_STATES> motion_read;
+    std::optional<D3D12_RESOURCE_STATES> depth_read;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> native;
+    if (states->list != nullptr) {
+      native.Attach(NativeStreamlineCommandList(reinterpret_cast<sl::CommandBuffer*>(command_list)));
+      if (native.Get() == states->list) {
+        motion_read = states->Read(renodx::utils::directx::NativeIdentity(motion));
+        depth_read = states->Read(renodx::utils::directx::NativeIdentity(depth));
+      }
+    }
+    constexpr auto shader_read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    exact_guide_states = (motion == nullptr || (motion_read && (*motion_read & shader_read) != 0))
+        && (depth == nullptr || (depth_read && (*depth_read & shader_read) != 0));
+    if (!exact_guide_states && standalone_only) return;
+    if (exact_guide_states) {
+      motion_state = motion_read.value_or(motion_state);
+      depth_state = depth_read.value_or(depth_state);
+    }
+  }
   PresentBaseFrame base_frame;
   if (!standalone_only && successful_dlss_sr && !mixed_predecessor && motion != nullptr && depth != nullptr
       && ObservesPresentBaseFrames()
@@ -2586,12 +2612,9 @@ inline void CapturePresentGuides(
   target->device_identity = device_identity;
   target->source_handle = handle;
   device->Release();
-  const auto direct_owner = (identified_sr && frontend != 0 && independent_fg_enabled.load(std::memory_order_relaxed) != 0
-          && command_list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT
-      ? output_framerate::MatchPresentColorOwner(capture_output, output_resource) : output_framerate::OutputIdentity{});
   auto* native_list = command_list;
   const bool unpredicated_clones = [&] {
-    if ((!direct_owner && copy_owner == nullptr) || motion == nullptr || depth == nullptr) return false;
+    if (!exact_guide_states || (!direct_owner && copy_owner == nullptr) || motion == nullptr || depth == nullptr) return false;
     renodx::utils::directx::NativeFromReShadeProxy(&native_list);
     return InstallCommandListStateHooks(native_list) && InstallNativeCmdReset(native_list)
         && InstallPresentSourceHooks(native_list) && PresentSourceUnpredicated(native_list);
@@ -2649,7 +2672,7 @@ inline void CapturePresentGuides(
     }
     const auto& sl_source = streamline_output_context;
     const auto& receipt = sl_source.camera;
-    if (target->sr_recording && target->native_motion_source != 0 && target->native_depth_source != 0
+    if (exact_guide_states && target->sr_recording && target->native_motion_source != 0 && target->native_depth_source != 0
         && source->second.source_feature == kFeatureDlss && sl_source.source == target->sr_source
         && receipt && receipt->constants && receipt->configuration == target->sr_configuration) {
       const auto& camera = *receipt->constants;
@@ -5057,9 +5080,34 @@ struct PresentCommandScope {
 
 inline void ObservePresentSourceBarriers(ID3D12GraphicsCommandList* list, UINT count,
                                          const D3D12_RESOURCE_BARRIER* barriers) {
+  if (barriers == nullptr) return;
+  auto* guide_states = streamline_output_context.guide_states;
+  if (guide_states != nullptr && guide_states->list == list && !SuppressCommandStateObservation()) {
+    for (UINT i = 0; i < count; ++i) {
+      const auto& barrier = barriers[i];
+      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+        const auto& alias = barrier.Aliasing;
+        if (alias.pResourceBefore == nullptr || alias.pResourceAfter == nullptr) {
+          guide_states->resources = {};
+        } else {
+          guide_states->Record(renodx::utils::directx::NativeIdentity(alias.pResourceBefore), {});
+          guide_states->Record(renodx::utils::directx::NativeIdentity(alias.pResourceAfter), {});
+        }
+      } else if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+        const auto& transition = barrier.Transition;
+        if (transition.Subresource != 0 && transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) continue;
+        const auto identity = renodx::utils::directx::NativeIdentity(transition.pResource);
+        if (barrier.Flags == D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) {
+          guide_states->Record(identity, {});
+        } else {
+          guide_states->Record(identity, transition.StateAfter);
+        }
+      }
+    }
+  }
   const bool observe_base = IsPresentSourceList(list) && (ObservesPresentBaseFrames() || ObservesAdaptiveSourceDelivery());
   const bool observe_copy = IsStandaloneCopyList(list);
-  if (barriers == nullptr || (!observe_base && !observe_copy)) return;
+  if (!observe_base && !observe_copy) return;
   RuntimeLock lock(runtime_mutex);
   const auto recording = submission::RecordingIdentity(list);
   for (UINT i = 0; i < count; ++i) {
@@ -5155,6 +5203,10 @@ inline void ObservePresentSourceBarriers(ID3D12GraphicsCommandList* list, UINT c
 }
 
 inline void ObservePresentSourceWork(ID3D12GraphicsCommandList* list, bool unknown_layout) {
+  if (auto* states = streamline_output_context.guide_states;
+      unknown_layout && states != nullptr && states->list == list && !SuppressCommandStateObservation()) {
+    states->resources = {};
+  }
   const bool observe_base = IsPresentSourceList(list) && (ObservesPresentBaseFrames() || ObservesAdaptiveSourceDelivery());
   const bool observe_copy = IsStandaloneCopyList(list);
   if (!observe_base && !observe_copy) return;

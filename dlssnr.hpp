@@ -1663,6 +1663,39 @@ struct StreamlineLocalOutput {
   uintptr_t resource = 0;
   uint64_t resource_generation = 0;
 };
+
+// Streamline transitions SR inputs before calling NGX and restores them after
+// NGX returns. The native copy needs the state inside that interval.
+struct StreamlineDx12GuideStates {
+  struct Resource {
+    const void* identity = nullptr;
+    std::optional<D3D12_RESOURCE_STATES> state;
+  };
+  ID3D12GraphicsCommandList* list = nullptr;
+  std::array<Resource, 32> resources{};
+
+  void Record(const void* identity, std::optional<D3D12_RESOURCE_STATES> state) {
+    if (identity == nullptr) return;
+    const auto existing = std::ranges::find(resources, identity, &Resource::identity);
+    if (existing != resources.end()) {
+      existing->state = state;
+      return;
+    }
+    const auto vacant = std::ranges::find_if(resources, [](const Resource& resource) {
+      return resource.identity == nullptr;
+    });
+    if (vacant != resources.end()) {
+      *vacant = {.identity = identity, .state = state};
+    }
+  }
+
+  std::optional<D3D12_RESOURCE_STATES> Read(const void* identity) const {
+    if (identity == nullptr) return {};
+    const auto resource = std::ranges::find(resources, identity, &Resource::identity);
+    return resource != resources.end() ? resource->state : std::nullopt;
+  }
+};
+
 struct StreamlineOutputContext {
   std::optional<uint32_t> viewport;
   uint32_t frame = 0;
@@ -1673,6 +1706,7 @@ struct StreamlineOutputContext {
   std::shared_ptr<StreamlineCameraFrame> camera;
   bool camera_source_observed = false;
   bool camera_source_dx11 = false;
+  StreamlineDx12GuideStates* guide_states = nullptr;
 };
 inline thread_local StreamlineOutputContext streamline_output_context;
 
@@ -4542,6 +4576,39 @@ inline StreamlineResourceRef ToStreamlineResourceRef(const sl::ResourceTag& tag)
     result.extent.height = desc.Height;
   }
   return result;
+}
+
+// The common plugin can record on the base list, bypassing both known proxies.
+// Keep an owned reference for the duration of the public call.
+inline ID3D12GraphicsCommandList* NativeStreamlineCommandList(sl::CommandBuffer* command_buffer) {
+  if (command_buffer == nullptr || vulkan_device_seen.load(std::memory_order_relaxed)) return nullptr;
+  ID3D12GraphicsCommandList* list = nullptr;
+  if (FAILED(reinterpret_cast<IUnknown*>(command_buffer)->QueryInterface(IID_PPV_ARGS(&list))) || list == nullptr) {
+    return nullptr;
+  }
+  const auto unwrap_reshade = [&] {
+    auto* native = list;
+    renodx::utils::directx::NativeFromReShadeProxy(&native);
+    if (native != list) {
+      native->AddRef();
+      list->Release();
+      list = native;
+    }
+  };
+  unwrap_reshade();
+  static constexpr GUID kStreamlineRetrieveBaseInterface = {
+      0xADEC44E2, 0x61F0, 0x45C3, {0xAD, 0x9F, 0x1B, 0x37, 0x37, 0x92, 0x84, 0xFF}};
+  IUnknown* base = nullptr;
+  if (SUCCEEDED(list->QueryInterface(kStreamlineRetrieveBaseInterface, reinterpret_cast<void**>(&base))) && base != nullptr) {
+    ID3D12GraphicsCommandList* native = nullptr;
+    if (SUCCEEDED(base->QueryInterface(IID_PPV_ARGS(&native))) && native != nullptr) {
+      list->Release();
+      list = native;
+    }
+    base->Release();
+  }
+  unwrap_reshade();
+  return list;
 }
 
 inline uint64_t AdaptiveStreamlineTagGeneration(const sl::ResourceTag* tags, uint32_t count) {
@@ -26470,11 +26537,10 @@ inline sl::Result HookedStreamlineEvaluate(
   // Its NGX turn (ngx_serial.hpp): sl.dlss evaluates NGX inside.
   const sl::Result result = [&] {
     auto& context = streamline_output_context;
-    if (feature != sl::kFeatureDLSS || !context.viewport
-        || standalone_xefg_frontend.load(std::memory_order_acquire) == 0
+    if (feature != sl::kFeatureDLSS || standalone_xefg_frontend.load(std::memory_order_acquire) == 0
         || independent_fg_enabled.load(std::memory_order_relaxed) == 0) return forward();
     uint64_t camera_write_revision = 0;
-    {
+    if (context.viewport) {
       RuntimeLock lock(runtime_mutex);
       if (const auto viewport = streamline_viewports.find(*context.viewport);
           viewport != streamline_viewports.end() && viewport->second.camera_writes == 0) {
@@ -26491,7 +26557,37 @@ inline sl::Result HookedStreamlineEvaluate(
         }
       }
     }
+    StreamlineDx12GuideStates guide_states;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> guide_list;
+    if (d3d12_device_seen.load(std::memory_order_relaxed)) {
+      context.guide_states = &guide_states;
+      GuardHook([&] {
+        guide_list.Attach(NativeStreamlineCommandList(command_buffer));
+        if (guide_list == nullptr || !InstallPresentSourceHooks(guide_list.Get())) return;
+        std::array<const sl::ResourceTag*, 2> tags{};
+        std::array<bool, 2> conflicting{};
+        VisitStreamlineLocalTags(inputs, num_inputs, [](uint32_t) {}, [&](const sl::ResourceTag& tag) {
+          if (tag.type != sl::kBufferTypeMotionVectors && tag.type != sl::kBufferTypeDepth) return;
+          const size_t slot = (tag.type == sl::kBufferTypeMotionVectors ? 0 : 1);
+          conflicting[slot] |= tags[slot] != nullptr && tags[slot] != &tag;
+          tags[slot] = &tag;
+        });
+        for (size_t slot = 0; slot < tags.size(); ++slot) {
+          const auto* tag = tags[slot];
+          if (tag == nullptr || conflicting[slot]
+              || (tag->lifecycle != sl::ResourceLifecycle::eValidUntilEvaluate
+                  && tag->lifecycle != sl::ResourceLifecycle::eValidUntilPresent)) continue;
+          const auto resource = ToStreamlineResourceRef(*tag);
+          if (resource.state != UINT_MAX) {
+            guide_states.Record(renodx::utils::directx::NativeIdentity(resource.resource),
+                                static_cast<D3D12_RESOURCE_STATES>(resource.state));
+          }
+        }
+        guide_states.list = guide_list.Get();
+      });
+    }
     const auto result = forward();
+    context.guide_states = nullptr;
     if (result == sl::Result::eOk && context.camera && context.camera_source_observed
         && (context.source || context.camera_source_dx11) && !context.source_ambiguous
         && context.frame == static_cast<uint32_t>(frame)) {
@@ -26621,38 +26717,6 @@ inline sl::Result HookedStreamlineSetTag(
   return result;
 }
 
-// The common plugin records its volatile-tag copy on the base list, bypassing
-// both known proxy layers. Keep an owned reference while observing that call.
-inline ID3D12GraphicsCommandList* NativeStreamlineTagList(sl::CommandBuffer* command_buffer) {
-  if (command_buffer == nullptr || vulkan_device_seen.load(std::memory_order_relaxed)) return nullptr;
-  ID3D12GraphicsCommandList* list = nullptr;
-  if (FAILED(reinterpret_cast<IUnknown*>(command_buffer)->QueryInterface(IID_PPV_ARGS(&list))) || list == nullptr) {
-    return nullptr;
-  }
-  const auto unwrap_reshade = [&] {
-    auto* native = list;
-    renodx::utils::directx::NativeFromReShadeProxy(&native);
-    if (native != list) {
-      native->AddRef();
-      list->Release();
-      list = native;
-    }
-  };
-  unwrap_reshade();
-  static constexpr GUID kStreamlineRetrieveBaseInterface = {
-      0xADEC44E2, 0x61F0, 0x45C3, {0xAD, 0x9F, 0x1B, 0x37, 0x37, 0x92, 0x84, 0xFF}};
-  IUnknown* base = nullptr;
-  if (SUCCEEDED(list->QueryInterface(kStreamlineRetrieveBaseInterface, reinterpret_cast<void**>(&base))) && base != nullptr) {
-    ID3D12GraphicsCommandList* native = nullptr;
-    if (SUCCEEDED(base->QueryInterface(IID_PPV_ARGS(&native))) && native != nullptr) {
-      list->Release();
-      list = native;
-    }
-    base->Release();
-  }
-  unwrap_reshade();
-  return list;
-}
 inline sl::Result HookedStreamlineSetTagForFrame(
     const sl::FrameToken& frame,
     const sl::ViewportHandle& viewport,
@@ -26723,7 +26787,7 @@ inline sl::Result HookedStreamlineSetTagForFrame(
       }
       if (alpha_tags != 1 || ui_alpha_tags_incomplete) ui_alpha_copy.source = nullptr;
       if (ui_alpha_copy.source != nullptr) {
-        tag_list.reset(NativeStreamlineTagList(command_buffer));
+        tag_list.reset(NativeStreamlineCommandList(command_buffer));
         ui_alpha_copy.list = tag_list.get();
         if (ui_alpha_copy.list != nullptr) {
           RuntimeLock lock(runtime_mutex);
@@ -26742,7 +26806,7 @@ inline sl::Result HookedStreamlineSetTagForFrame(
       [](const sl::ResourceTag& tag) { return tag.type == sl::kBufferTypeHUDLessColor; });
   if (fg_service::Requested() && fg::native_options::ObservesPresentDecisions()
       && has_hudless_tag && !fg::xefg::Enabled()) {
-    tag_list.reset(NativeStreamlineTagList(command_buffer));
+    tag_list.reset(NativeStreamlineCommandList(command_buffer));
     bool hooks_ready = false;
     {
       RuntimeLock lock(runtime_mutex);
