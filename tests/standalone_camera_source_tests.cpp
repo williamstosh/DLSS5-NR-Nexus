@@ -268,6 +268,196 @@ void TestAlternatingDepthAttachments() {
         "retiring one depth view preserves its sealed historical evidence and the alternate live claim");
 }
 
+constexpr camera::Dx11DepthSubresource D11_DEPTH_SUBRESOURCE{
+    .format = DXGI_FORMAT_D24_UNORM_S8_UINT, .dimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY};
+
+void TestD11DepthViewAliases() {
+  D11Fixture fixture;
+  auto& observe = fixture.observer;
+  fixture.Capture(1, 0.01f);
+  const auto start = [&](float position) {
+    const auto token = observe.Activate(SOURCE);
+    WriteMatrixBuffers(&observe, position);
+    return token;
+  };
+  const auto draw = [&](uint64_t view) {
+    observe.BindDepth(LIST, view, MAIN_DEPTH, {}, D11_DEPTH_SUBRESOURCE);
+    observe.DrawGeometry(LIST);
+  };
+  const auto capture = [&](uint64_t sequence, float position) {
+    const auto token = start(position);
+    draw(MAIN_DSV);
+    draw(ALT_DSV);
+    draw(SHADOW_DSV);
+    return observe.SealFrame(token, Target(sequence)).value_or(camera::FrameView{});
+  };
+  const auto second = capture(2, 0.02f);
+  const auto third = capture(3, 0.24f);
+  const auto diagnostics = observe.Diagnostics(SOURCE);
+  Check(second.surface.depth_view == MAIN_DSV && third.surface.depth_view == MAIN_DSV
+            && diagnostics.matching_views == 1 && diagnostics.summary_surfaces == 1 && diagnostics.bound_draw_states == 3,
+        "same native subresource and viewport count every alias draw as one surface");
+  const auto tracks = Tracks(0.02f, 0.24f, true, false);
+  auto wrong_identity = second;
+  wrong_identity.surface.depth_view = ALT_DSV;
+  Check(!observe.ValidateCompleted({wrong_identity, third, tracks, true})
+            && observe.ValidateCompleted({second, third, tracks, true}),
+        "observed aliases share draw evidence and retain exact sealed frame identity");
+
+  auto token = start(0.31f);
+  draw(MAIN_DSV);
+  draw(ALT_DSV);
+  draw(SHADOW_DSV);
+  const auto observed = observe.ObservedViews(SOURCE, token);
+  Check(observed.size() == 1 && observed.front().depth_view == MAIN_DSV,
+        "the producer sees one same-subresource surface with an actual observed handle");
+  auto target = Target(4);
+  target.depth_view = ALT_DSV;
+  const auto fourth = observe.SealFrame(token, target);
+  const auto snapshot = fourth ? observe.FreezeSnapshot(*fourth) : std::nullopt;
+  Check(snapshot && snapshot->frame.surface.depth_view == ALT_DSV && snapshot->view == View(0.31f),
+        "an explicitly observed alias resolves the common camera and keeps its real DSV handle");
+  observe.RemoveDepthView(SOURCE.device, MAIN_DSV);
+  Check(fourth && !observe.FreezeSnapshot(*fourth), "retiring the representative revokes a snapshot sealed with a different alias");
+
+  token = start(0.40f);
+  draw(MAIN_DSV);
+  WriteMatrixBuffers(&observe, 0.65f);
+  draw(ALT_DSV);
+  WriteMatrixBuffers(&observe, 0.40f);
+  draw(MAIN_DSV);
+  const auto conflict = observe.SealFrame(token, Target(5));
+  Check(conflict && !observe.FreezeSnapshot(*conflict), "camera conflict on an alias stays sticky after same-domain restoration");
+
+  token = start(0.50f);
+  draw(MAIN_DSV);
+  observe.MapWrite(SOURCE.device, VIEW_BUFFER, 0, UINT64_MAX, true);
+  observe.Unmap(SOURCE.device, VIEW_BUFFER);
+  draw(ALT_DSV);
+  WriteMatrixBuffers(&observe, 0.50f);
+  draw(MAIN_DSV);
+  const auto unknown = observe.SealFrame(token, Target(6));
+  Check(unknown && !observe.FreezeSnapshot(*unknown), "an alias draw with unproven bound bytes taints the common camera");
+
+  const auto clean = capture(7, 0.60f);
+  Check(observe.FreezeSnapshot(clean).has_value(), "a new interval with complete alias evidence can publish the existing camera lock");
+  observe.RemoveDepthView(SOURCE.device, SHADOW_DSV);
+  Check(!observe.FreezeSnapshot(clean), "retiring a nonselected alias also revokes the live claim");
+
+  token = start(0.70f);
+  draw(MAIN_DSV);
+  const camera::Surface unverified_alias{.depth_view = ALT_DSV, .depth_resource = MAIN_DEPTH, .viewport = MAIN_VIEW, .dx11_subresource = D11_DEPTH_SUBRESOURCE};
+  observe.DrawGeometry(LIST, &unverified_alias, true);
+  draw(MAIN_DSV);
+  const auto unverified = observe.SealFrame(token, Target(8));
+  Check(unverified && !observe.FreezeSnapshot(*unverified),
+        "a draw whose native binding could not be verified invalidates the common depth domain");
+}
+
+void TestD11DepthViewAliasBoundaries() {
+  D11Fixture fixture;
+  auto& observe = fixture.observer;
+  fixture.Capture(1, 0.01f);
+  const auto draw = [&](uint64_t view, uint64_t depth, std::optional<camera::Dx11DepthSubresource> subresource) {
+    observe.BindDepth(LIST, view, depth, {}, subresource);
+    observe.DrawGeometry(LIST);
+  };
+  uint64_t sequence = 2;
+  const auto ambiguous = [&](uint64_t depth, std::optional<camera::Dx11DepthSubresource> subresource) {
+    const auto token = observe.Activate(SOURCE);
+    draw(MAIN_DSV, MAIN_DEPTH, D11_DEPTH_SUBRESOURCE);
+    draw(ALT_DSV, depth, subresource);
+    return !observe.SealFrame(token, Target(sequence++))
+           && observe.Diagnostics(SOURCE).status == camera::CaptureStatus::AMBIGUOUS_DEPTH;
+  };
+  auto distinct = D11_DEPTH_SUBRESOURCE;
+  distinct.mip = 1;
+  Check(ambiguous(MAIN_DEPTH, distinct), "different native depth mips remain distinct");
+  distinct = D11_DEPTH_SUBRESOURCE;
+  distinct.first_slice = 1;
+  Check(ambiguous(MAIN_DEPTH, distinct), "different native depth array slices remain distinct");
+  distinct = D11_DEPTH_SUBRESOURCE;
+  distinct.slice_count = 2;
+  Check(ambiguous(MAIN_DEPTH, distinct), "different native depth array spans remain distinct");
+  distinct = D11_DEPTH_SUBRESOURCE;
+  distinct.dimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+  Check(ambiguous(MAIN_DEPTH, distinct), "different native view dimensions remain distinct");
+  distinct = D11_DEPTH_SUBRESOURCE;
+  distinct.format = DXGI_FORMAT_D32_FLOAT;
+  Check(ambiguous(MAIN_DEPTH, distinct), "different depth view formats remain distinct");
+  distinct = D11_DEPTH_SUBRESOURCE;
+  distinct.flags = 4;
+  Check(ambiguous(MAIN_DEPTH, distinct), "flags outside the native read-only mask remain part of identity");
+  Check(ambiguous(MAIN_DEPTH, std::nullopt), "an unknown descriptor cannot alias a proven descriptor");
+  Check(ambiguous(ALT_DEPTH, D11_DEPTH_SUBRESOURCE), "matching descriptors cannot alias different resources");
+
+  auto token = observe.Activate(SOURCE);
+  draw(MAIN_DSV, MAIN_DEPTH, D11_DEPTH_SUBRESOURCE);
+  auto shifted = MAIN_VIEW;
+  ++shifted.x;
+  observe.BindViewport(LIST, shifted);
+  draw(ALT_DSV, MAIN_DEPTH, D11_DEPTH_SUBRESOURCE);
+  const auto observed = observe.ObservedViews(SOURCE, token);
+  Check(observed.size() == 2 && observe.SealFrame(token, Target(sequence++)).has_value(),
+        "same-sized native viewports with different origins remain separate");
+
+  const auto capture_after_alias_destroy = [&](const camera::Viewport& target_viewport) {
+    const auto interval = observe.Activate(SOURCE);
+    observe.BindViewport(LIST, MAIN_VIEW);
+    draw(MAIN_DSV, MAIN_DEPTH, D11_DEPTH_SUBRESOURCE);
+    draw(ALT_DSV, MAIN_DEPTH, D11_DEPTH_SUBRESOURCE);
+    observe.BindViewport(LIST, shifted);
+    draw(MAIN_DSV, MAIN_DEPTH, D11_DEPTH_SUBRESOURCE);
+    observe.RemoveDepthView(SOURCE.device, ALT_DSV);
+    draw(MAIN_DSV, MAIN_DEPTH, D11_DEPTH_SUBRESOURCE);
+    auto target = Target(sequence++);
+    target.viewport = target_viewport;
+    return observe.SealFrame(interval, target);
+  };
+  Check(!capture_after_alias_destroy(MAIN_VIEW) && observe.Diagnostics(SOURCE).status == camera::CaptureStatus::NO_DEPTH_DRAW,
+        "destroying a member revokes the domain where both aliases drew");
+  const auto surviving = capture_after_alias_destroy(shifted);
+  Check(surviving && surviving->surface.viewport == shifted && surviving->surface.depth_view == MAIN_DSV
+            && observe.Diagnostics(SOURCE).draw_states == 2,
+        "the surviving handle still seals its separate viewport after another alias is destroyed");
+
+  observe.BindViewport(LIST, MAIN_VIEW);
+  token = observe.Activate(SOURCE);
+  draw(MAIN_DSV, MAIN_DEPTH, D11_DEPTH_SUBRESOURCE);
+  draw(ALT_DSV, MAIN_DEPTH, D11_DEPTH_SUBRESOURCE);
+  observe.RemoveDepthView(SOURCE.device, ALT_DSV);
+  draw(MAIN_DSV, MAIN_DEPTH, D11_DEPTH_SUBRESOURCE);
+  draw(ALT_DSV, MAIN_DEPTH, D11_DEPTH_SUBRESOURCE);
+  Check(!observe.SealFrame(token, Target(sequence++)), "surviving or reused aliases cannot revive a retired active depth claim");
+
+  token = observe.Activate(SOURCE);
+  draw(MAIN_DSV, MAIN_DEPTH, D11_DEPTH_SUBRESOURCE);
+  draw(ALT_DSV, MAIN_DEPTH, D11_DEPTH_SUBRESOURCE);
+  observe.RemoveDepthView(SOURCE.device, ALT_DSV);
+  draw(ALT_DSV, ALT_DEPTH, D11_DEPTH_SUBRESOURCE);
+  auto target = Target(sequence++);
+  target.depth_resource = ALT_DEPTH;
+  target.depth_view = ALT_DSV;
+  Check(!observe.SealFrame(token, target) && observe.Diagnostics(SOURCE).status == camera::CaptureStatus::INCOMPLETE,
+        "same-token handle reuse on a different resource cannot substitute a depth claim");
+
+  token = observe.Activate(SOURCE);
+  draw(MAIN_DSV, MAIN_DEPTH, D11_DEPTH_SUBRESOURCE);
+  draw(ALT_DSV, MAIN_DEPTH, D11_DEPTH_SUBRESOURCE);
+  target = Target(sequence++);
+  target.jitter_ndc.reset();
+  Check(observe.SealFrame(token, target).has_value()
+            && observe.Diagnostics(SOURCE).status == camera::CaptureStatus::UNKNOWN_JITTER,
+        "a later token can observe fresh aliases and keeps absent jitter unknown");
+
+  token = observe.Activate(SOURCE);
+  for (size_t i = 0; i <= camera::internal::MAX_DEPTH_VIEWS_PER_SURFACE; ++i) {
+    draw(5000 + i, MAIN_DEPTH, D11_DEPTH_SUBRESOURCE);
+  }
+  Check(!observe.SealFrame(token, Target(sequence)) && observe.Diagnostics(SOURCE).summary_budget_hits == 1,
+        "alias-handle budget exhaustion cannot certify a partially observed domain");
+}
+
 struct CountedDepth final : IUnknown {
   explicit CountedDepth(camera::Observer* observer) : observer(observer) {}
 
@@ -361,6 +551,22 @@ void TestDeferredD11() {
   Check(snapshot && snapshot->view == View(0.30f) && snapshot->view_binding.command_list == 184
             && snapshot->view_binding.submission != 0,
         "D11 deferred snapshot identifies the executed list and submission");
+
+  token = observe.Activate(SOURCE);
+  observe.AddList(85, 185, SOURCE.device, ListKind::D11_FINISHED);
+  WriteMatrixBuffers(&observe, 0.31f, 80);
+  BindD11(&observe, 80);
+  observe.BindViewport(80, MAIN_VIEW);
+  observe.BindDepth(80, MAIN_DSV, MAIN_DEPTH, {}, D11_DEPTH_SUBRESOURCE);
+  observe.DrawGeometry(80);
+  observe.BindDepth(80, ALT_DSV, MAIN_DEPTH, {}, D11_DEPTH_SUBRESOURCE);
+  observe.DrawGeometry(80);
+  observe.CloseList(80);
+  observe.ExecuteSecondary(85, 80);
+  observe.RemoveDepthView(SOURCE.device, ALT_DSV);
+  observe.ExecuteSecondary(LIST, 85);
+  Check(!observe.SealFrame(token, Target(5)) && observe.Diagnostics(SOURCE).d11_unproven_secondary_executes == 1,
+        "retiring a recorded alias prevents replay of its partial same-domain draw evidence");
 }
 
 void TestSurfaceBudgetDiagnostics() {
@@ -869,6 +1075,8 @@ int main() {
   TestD11Immediate();
   TestDrawSelectionAndPhase();
   TestAlternatingDepthAttachments();
+  TestD11DepthViewAliases();
+  TestD11DepthViewAliasBoundaries();
   TestDepthResourceLifetime();
   TestDeferredD11();
   TestSurfaceBudgetDiagnostics();

@@ -54,6 +54,45 @@ inline std::shared_ptr<void> HoldDepth(uint64_t resource) {
   return {std::move(reference), native};
 }
 
+inline std::optional<Dx11DepthSubresource> ReadDx11DepthSubresource(ID3D11DepthStencilView* view) {
+  if (view == nullptr) return {};
+  D3D11_DEPTH_STENCIL_VIEW_DESC desc;
+  view->GetDesc(&desc);
+  if (desc.Format == DXGI_FORMAT_UNKNOWN) return {};
+  constexpr UINT read_only_flags = D3D11_DSV_READ_ONLY_DEPTH | D3D11_DSV_READ_ONLY_STENCIL;
+  Dx11DepthSubresource subresource{.format = static_cast<uint32_t>(desc.Format),
+                                   .dimension = static_cast<uint32_t>(desc.ViewDimension),
+                                   .flags = desc.Flags & ~read_only_flags};
+  switch (desc.ViewDimension) {
+    case D3D11_DSV_DIMENSION_TEXTURE1D:
+      subresource.mip = desc.Texture1D.MipSlice;
+      break;
+    case D3D11_DSV_DIMENSION_TEXTURE1DARRAY:
+      subresource.mip = desc.Texture1DArray.MipSlice;
+      subresource.first_slice = desc.Texture1DArray.FirstArraySlice;
+      subresource.slice_count = desc.Texture1DArray.ArraySize;
+      break;
+    case D3D11_DSV_DIMENSION_TEXTURE2D:
+      subresource.mip = desc.Texture2D.MipSlice;
+      break;
+    case D3D11_DSV_DIMENSION_TEXTURE2DARRAY:
+      subresource.mip = desc.Texture2DArray.MipSlice;
+      subresource.first_slice = desc.Texture2DArray.FirstArraySlice;
+      subresource.slice_count = desc.Texture2DArray.ArraySize;
+      break;
+    case D3D11_DSV_DIMENSION_TEXTURE2DMS:
+      break;
+    case D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY:
+      subresource.first_slice = desc.Texture2DMSArray.FirstArraySlice;
+      subresource.slice_count = desc.Texture2DMSArray.ArraySize;
+      break;
+    default:
+      return {};
+  }
+  if (subresource.slice_count == 0 || subresource.slice_count == UINT32_MAX) return {};
+  return subresource;
+}
+
 inline DeviceQueue NativeQueueIdentity(ID3D12CommandQueue* queue) {
   const auto native_queue = reinterpret_cast<uintptr_t>(queue);
   if (const auto observed = observer.NativeQueueSource(native_queue)) return *observed;
@@ -236,10 +275,12 @@ inline void OnRenderTargets(api::command_list* list, uint32_t, const api::resour
   Observe([&] {
     const uint64_t id = ObserveList(list);
     if (id == 0) return;
-    const uint64_t resource = (depth.handle == 0 ? 0 : list->get_device()->get_resource_from_view(depth).handle);
+    auto* device = list->get_device();
+    const uint64_t resource = (depth.handle == 0 ? 0 : device->get_resource_from_view(depth).handle);
     const auto cached = observer.DepthBinding(id, depth.handle);
     if (cached && cached->depth_resource == resource) return;
-    observer.BindDepth(id, depth.handle, resource, HoldDepth(resource));
+    auto* dsv = (device->get_api() == api::device_api::d3d11 ? reinterpret_cast<ID3D11DepthStencilView*>(depth.handle) : nullptr);
+    observer.BindDepth(id, depth.handle, resource, HoldDepth(resource), ReadDx11DepthSubresource(dsv));
   });
 }
 
@@ -326,7 +367,8 @@ inline bool OnDraw(api::command_list* list, uint32_t count, uint32_t instances, 
       dsv->GetResource(&depth);
       surface.depth_resource = reinterpret_cast<uintptr_t>(depth.Get());
       surface.depth_owner = HoldDepth(surface.depth_resource);
-      observer.BindDepth(id, native_dsv, surface.depth_resource, surface.depth_owner);
+      surface.dx11_subresource = ReadDx11DepthSubresource(dsv.Get());
+      observer.BindDepth(id, native_dsv, surface.depth_resource, surface.depth_owner, surface.dx11_subresource);
     }
     surface.viewport = {viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height,
                         viewport.MinDepth, viewport.MaxDepth};

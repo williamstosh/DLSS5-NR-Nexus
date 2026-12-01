@@ -39,14 +39,24 @@ struct Viewport {
   bool operator==(const Viewport&) const = default;
 };
 
+struct Dx11DepthSubresource {
+  uint32_t format = 0, dimension = 0;
+  uint32_t mip = 0, first_slice = 0, slice_count = 1;
+  // The native event adapter removes only the DSV read-only bits.
+  uint32_t flags = 0;
+  bool operator==(const Dx11DepthSubresource&) const = default;
+};
+
 struct Surface {
   uint64_t depth_view = 0;
   uint64_t depth_resource = 0;
   Viewport viewport;
   std::shared_ptr<void> depth_owner;
+  std::optional<Dx11DepthSubresource> dx11_subresource;
 
   bool operator==(const Surface& other) const {
-    return depth_view == other.depth_view && depth_resource == other.depth_resource && viewport == other.viewport;
+    return depth_view == other.depth_view && depth_resource == other.depth_resource && viewport == other.viewport
+           && dx11_subresource == other.dx11_subresource;
   }
 };
 
@@ -137,6 +147,7 @@ enum class ListKind { D11_IMMEDIATE,
 inline constexpr uint32_t MAX_BUFFER_BYTES = 64 * 1024;
 inline constexpr uint32_t ROOT_CONSTANT_BYTES = 64 * sizeof(uint32_t);
 inline constexpr size_t MAX_SURFACE_SUMMARIES = 32;
+inline constexpr size_t MAX_DEPTH_VIEWS_PER_SURFACE = 32;
 inline constexpr size_t MAX_CAMERA_SUMMARIES = 192;
 inline constexpr size_t MAX_DISCOVERY_BINDINGS = 192;
 inline constexpr size_t MAX_DISCOVERY_FIELDS = 384;
@@ -302,18 +313,31 @@ struct BindingShapes {
   uint64_t lineage = 0, version = 0;
 };
 
+inline bool HasDepthView(const std::vector<uint64_t>& views, uint64_t view) {
+  return std::ranges::find(views, view) != views.end();
+}
+
 struct SurfaceSummary {
   Surface surface;
+  std::vector<uint64_t> depth_views;
+  std::vector<uint64_t> destroyed_depth_views;
   std::vector<CameraSummary> cameras;
   std::vector<BindingShapes> shapes;
   std::vector<size_t> last_discovery_bindings;
   size_t discovery_bytes = 0, discovery_fields = 0;
   uint32_t draw_count = 0, bound_draw_count = 0;
-  bool bindings_unproven = false, budget_exhausted = false;
+  bool bindings_unproven = false, budget_exhausted = false, depth_claim_retired = false;
+
+  bool Covers(const Surface& other) const {
+    return surface == other
+           || (surface.dx11_subresource && surface.dx11_subresource == other.dx11_subresource
+               && surface.depth_resource == other.depth_resource && surface.viewport == other.viewport);
+  }
 };
 
 struct CapturedFrame {
   FrameView identity;
+  std::vector<uint64_t> depth_views;
   std::vector<CameraSummary> cameras;
   bool depth_claim_retired = false;
   bool foreign_submission_unproven = false;
@@ -476,7 +500,7 @@ class Observer {
     if (queue == queues_.end() || queue->second.source != source || token == 0 || queue->second.token != token
         || queue->second.incomplete) return views;
     for (const auto& surface : queue->second.surfaces) {
-      views.push_back(surface.surface);
+      if (!surface.depth_claim_retired) views.push_back(surface.surface);
     }
     return views;
   }
@@ -526,7 +550,7 @@ class Observer {
       const auto& surface = summary.surface;
       if (surface.viewport != target.viewport
           || (target.depth_resource != 0 && surface.depth_resource != target.depth_resource)
-          || (target.depth_view != 0 && surface.depth_view != target.depth_view)) continue;
+          || (target.depth_view != 0 && !internal::HasDepthView(summary.depth_views, target.depth_view))) continue;
       if (selected != nullptr) {
         queue.diagnostics.matching_views = 2;
         return reject(CaptureStatus::AMBIGUOUS_DEPTH);
@@ -541,7 +565,9 @@ class Observer {
     queue.diagnostics.deferred_candidates = static_cast<uint32_t>(std::ranges::count_if(selected->cameras,
                                                                                         [](const internal::CameraSummary& camera) { return !camera.eligible; }));
     if (selected->budget_exhausted) return reject(CaptureStatus::INCOMPLETE);
+    if (selected->depth_claim_retired) return reject(CaptureStatus::NO_DEPTH_DRAW);
     FrameView frame{.source = target.source, .frame = target.frame, .surface = selected->surface, .jitter_ndc = target.jitter_ndc};
+    if (target.depth_view != 0) frame.surface.depth_view = target.depth_view;
     if (frame.jitter_ndc && !std::ranges::all_of(*frame.jitter_ndc, [](float v) { return std::isfinite(v); })) {
       frame.jitter_ndc.reset();
     }
@@ -595,7 +621,11 @@ class Observer {
         }
       }
     }
-    queue.history.push_back({.identity = frame, .cameras = std::move(selected->cameras), .foreign_submission_unproven = queue.foreign_submission_unproven, .bindings_unproven = selected->bindings_unproven || has_indirect});
+    queue.history.push_back({.identity = frame,
+                             .depth_views = std::move(selected->depth_views),
+                             .cameras = std::move(selected->cameras),
+                             .foreign_submission_unproven = queue.foreign_submission_unproven,
+                             .bindings_unproven = selected->bindings_unproven || has_indirect});
     queue.surfaces.clear();
     queue.indirect_surfaces.clear();
     if (queue.history.size() > internal::HISTORY_LENGTH) {
@@ -868,12 +898,14 @@ class Observer {
     return entry->second.surface;
   }
 
-  void BindDepth(uint64_t list, uint64_t depth_view, uint64_t depth_resource, std::shared_ptr<void> depth_owner = {}) {
+  void BindDepth(uint64_t list, uint64_t depth_view, uint64_t depth_resource, std::shared_ptr<void> depth_owner = {},
+                 std::optional<Dx11DepthSubresource> dx11_subresource = {}) {
     const internal::ObservationLock lock(mutex_);
     if (const auto entry = lists_.find(list); entry != lists_.end()) {
       entry->second.surface.depth_view = depth_view;
       entry->second.surface.depth_resource = depth_resource;
       entry->second.surface.depth_owner = std::move(depth_owner);
+      entry->second.surface.dx11_subresource = dx11_subresource;
     }
   }
   void BindViewport(uint64_t list, const Viewport& viewport) {
@@ -1170,19 +1202,35 @@ class Observer {
         list.surface.depth_view = 0;
         list.surface.depth_resource = 0;
         list.surface.depth_owner.reset();
+        list.surface.dx11_subresource.reset();
       }
-      std::erase_if(list.operations, [identity, member](const auto& operation) {
+      std::erase_if(list.operations, [identity, member, &list](const auto& operation) {
         const auto* draw = std::get_if<internal::Draw>(&operation);
-        return draw != nullptr && !draw->indirect && draw->surface.*member == identity;
+        if (draw == nullptr || draw->indirect || draw->surface.*member != identity) return false;
+        // Replaying only the surviving aliases would lose the removed draw's evidence.
+        list.incomplete |= draw->surface.dx11_subresource.has_value();
+        return true;
       });
     }
+    const auto matches = [identity, member](const Surface& surface, const std::vector<uint64_t>& depth_views) {
+      return member == &Surface::depth_view ? internal::HasDepthView(depth_views, identity) : surface.*member == identity;
+    };
     for (auto& [native_queue, queue] : queues_) {
       if (queue.source.device != device) continue;
-      std::erase_if(queue.surfaces, [identity, member](const internal::SurfaceSummary& surface) {
-        return surface.surface.*member == identity;
-      });
+      for (auto& summary : queue.surfaces) {
+        if (!matches(summary.surface, summary.depth_views)) continue;
+        // Only destroyed members can indicate reuse in a different domain.
+        // This list is a subset of the bounded observed handles.
+        if (member == &Surface::depth_view && !internal::HasDepthView(summary.destroyed_depth_views, identity)) {
+          summary.destroyed_depth_views.push_back(identity);
+        }
+        // Preserve the retired domain until the token closes. A surviving
+        // alias or a reused handle cannot restore the partial-frame proof.
+        summary.depth_claim_retired = true;
+        summary.surface.depth_owner.reset();
+      }
       for (auto& frame : queue.history) {
-        if (frame.identity.surface.*member == identity) {
+        if (matches(frame.identity.surface, frame.depth_views)) {
           frame.depth_claim_retired = true;
         }
       }
@@ -1236,10 +1284,18 @@ class Observer {
       return;
     }
     ++queue.draw_state_high_water;
-    auto surface = std::ranges::find(queue.surfaces, draw.surface, &internal::SurfaceSummary::surface);
+    auto surface = queue.surfaces.end();
+    for (auto it = queue.surfaces.begin(); it != queue.surfaces.end(); ++it) {
+      if (it->Covers(draw.surface)) {
+        surface = it;
+      } else if (internal::HasDepthView(it->destroyed_depth_views, draw.surface.depth_view)) {
+        queue.incomplete = true;
+        return;
+      }
+    }
     if (surface == queue.surfaces.end()) {
       if (surface_budget_exhausted()) return;
-      queue.surfaces.push_back({.surface = draw.surface});
+      queue.surfaces.push_back({.surface = draw.surface, .depth_views = {draw.surface.depth_view}});
       surface = std::prev(queue.surfaces.end());
       if (queue.lock) {
         surface->cameras.push_back({.location = *queue.lock, .eligible = true});
@@ -1250,8 +1306,17 @@ class Observer {
       }
     }
     ++surface->draw_count;
+    if (surface->depth_claim_retired || surface->budget_exhausted) return;
+    if (!internal::HasDepthView(surface->depth_views, draw.surface.depth_view)) {
+      if (surface->depth_views.size() == internal::MAX_DEPTH_VIEWS_PER_SURFACE) {
+        ++queue.summary_budget_hits;
+        surface->budget_exhausted = true;
+        return;
+      }
+      surface->depth_views.push_back(draw.surface.depth_view);
+    }
     surface->bindings_unproven |= draw.bindings_unproven;
-    if (surface->bindings_unproven || surface->budget_exhausted) return;
+    if (surface->bindings_unproven) return;
     if (queue.lock) {
       std::erase_if(draw.bindings, [&queue](const internal::BoundBytes& binding) {
         return binding.location != queue.lock->view.binding && binding.location != queue.lock->projection.binding;
