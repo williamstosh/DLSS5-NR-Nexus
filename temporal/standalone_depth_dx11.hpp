@@ -11,6 +11,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <utility>
 
@@ -36,6 +38,7 @@ class StandaloneDepthDx11 {
     DXGI_FORMAT stage_format = DXGI_FORMAT_UNKNOWN;
     uint64_t ready_value = 0, done_value = 0;
     bool write_unfenced = false, read_unfenced = false;
+    std::shared_ptr<DepthSlotDx11> next_retired;
 
     HRESULT SealWrite() noexcept {
       const auto next = ready_value + 1;
@@ -58,52 +61,46 @@ class StandaloneDepthDx11 {
       return result;
     }
 
-    ~DepthSlotDx11() {
+    bool PollCompletion(ID3D11DeviceContext* locked_context) noexcept {
       if (read_unfenced && SUCCEEDED(device12->GetDeviceRemovedReason())) {
         SealRead();
       }
-      const auto retired = [](auto* fence, uint64_t value) {
-        if (value == 0) return true;
-        auto completed = fence->GetCompletedValue();
-        if (completed == UINT64_MAX) return false;
-        if (completed >= value) return true;
-        const auto event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (event == nullptr) return false;
-        if (SUCCEEDED(fence->SetEventOnCompletion(value, event))) {
-          WaitForSingleObject(event, 100);
+      if (write_unfenced && context11.Get() == locked_context && SUCCEEDED(device11->GetDeviceRemovedReason())) {
+        SealWrite();
+      }
+      if (source != nullptr) {
+        const auto written = ready11->GetCompletedValue();
+        if ((!write_unfenced && written != UINT64_MAX && written >= ready_value)
+            || FAILED(device11->GetDeviceRemovedReason())) {
+          source.Reset();
+          motion_source.Reset();
         }
-        CloseHandle(event);
-        completed = fence->GetCompletedValue();
-        return completed != UINT64_MAX && completed >= value;
-      };
-      const bool written = (source == nullptr || (!write_unfenced && retired(ready11.Get(), ready_value))
-                            || FAILED(device11->GetDeviceRemovedReason()));
-      const bool read = (done_value == 0 && !read_unfenced)
-                        || (!read_unfenced && retired(done12.Get(), done_value))
-                        || FAILED(device12->GetDeviceRemovedReason());
-      // Keep the actual operands if a live device has no completed tail at teardown.
-      if (!written) {
-        source.Detach();
-        motion_source.Detach();
-        stage.Detach();
-        stage_srv.Detach();
-        shared_uav.Detach();
-        shader11.Detach();
-        ready11.Detach();
       }
-      if (!read) {
-        ready12.Detach();
-        done12.Detach();
-        queue12.Detach();
-      }
-      if (!written || !read) {
-        shared11.Detach();
-        shared12.Detach();
-        motion11.Detach();
-        motion12.Detach();
-      }
+      if (source != nullptr) return false;
+      if (!read_unfenced && done_value == 0) return true;
+      const auto read = done12->GetCompletedValue();
+      return (!read_unfenced && read != UINT64_MAX && read >= done_value)
+             || FAILED(device12->GetDeviceRemovedReason());
     }
   };
+
+  static void CollectRetired(std::shared_ptr<DepthSlotDx11> retired, ID3D11DeviceContext* locked_context) noexcept {
+    std::shared_ptr<DepthSlotDx11> pending;
+    auto* tail = &pending;
+    // Driver calls and COM release can enter the host. Keep them outside the list lock.
+    while (retired != nullptr) {
+      auto slot = std::move(retired);
+      retired = std::move(slot->next_retired);
+      if (slot.use_count() == 1 && slot->PollCompletion(locked_context)) continue;
+      *tail = std::move(slot);
+      tail = &(*tail)->next_retired;
+    }
+    if (pending != nullptr) {
+      std::unique_lock lock(retired_mutex_);
+      *tail = std::move(retired_slots_);
+      retired_slots_ = std::move(pending);
+    }
+  }
 
  public:
   class Lease {
@@ -162,6 +159,29 @@ class StandaloneDepthDx11 {
       : shader_(shader), same_device_(same_device) {}
   StandaloneDepthDx11(const StandaloneDepthDx11&) = delete;
   StandaloneDepthDx11& operator=(const StandaloneDepthDx11&) = delete;
+  ~StandaloneDepthDx11() { Retire(); }
+
+  // Supply the matching native immediate context only while its D3D11 lock is held.
+  // With no context, polling can still retire completed/removed devices and repair D3D12 tails.
+  static void PollRetired(ID3D11DeviceContext* locked_context = nullptr) noexcept {
+    std::shared_ptr<DepthSlotDx11> retired;
+    {
+      std::unique_lock lock(retired_mutex_);
+      retired = std::move(retired_slots_);
+    }
+    CollectRetired(std::move(retired), locked_context);
+  }
+
+  void Retire(ID3D11DeviceContext* locked_context = nullptr) noexcept {
+    PollRetired(locked_context);
+    std::shared_ptr<DepthSlotDx11> retired;
+    for (auto& slot : slots_) {
+      if (slot == nullptr) continue;
+      slot->next_retired = std::move(retired);
+      retired = std::move(slot);
+    }
+    CollectRetired(std::move(retired), locked_context);
+  }
 
   // The source owner has paired the depth texture and any SR motion with the viewport and FrameID.
   [[nodiscard]] Lease Capture(ID3D11Device* device11, ID3D11DeviceContext* context11,
@@ -172,6 +192,7 @@ class StandaloneDepthDx11 {
     if (device11 == nullptr || context11 == nullptr || device12 == nullptr || queue12 == nullptr
         || depth == nullptr || shader_.empty() || epoch == 0 || sequence == 0
         || context11->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return {};
+    PollRetired(context11);
 
     D3D11_TEXTURE2D_DESC desc{};
     depth->GetDesc(&desc);
@@ -220,25 +241,12 @@ class StandaloneDepthDx11 {
     std::shared_ptr<DepthSlotDx11>* available = nullptr;
     for (auto& slot : slots_) {
       if (slot != nullptr) {
-        if (slot.use_count() != 1) continue;
-        if (slot->read_unfenced && SUCCEEDED(slot->device12->GetDeviceRemovedReason())) {
-          slot->SealRead();
-        }
-        if (slot->write_unfenced && slot->context11.Get() == context11
-            && SUCCEEDED(slot->device11->GetDeviceRemovedReason())) {
-          slot->SealWrite();
-        }
+        if (slot.use_count() != 1 || !slot->PollCompletion(context11)) continue;
         const auto written = slot->ready11->GetCompletedValue();
-        if (written != UINT64_MAX ? (!slot->write_unfenced && written >= slot->ready_value)
-                                  : FAILED(slot->device11->GetDeviceRemovedReason())) {
-          slot->source.Reset();
-          slot->motion_source.Reset();
-        }
         const auto read = slot->done12->GetCompletedValue();
-        const bool read_retired = (read != UINT64_MAX ? (!slot->read_unfenced && read >= slot->done_value)
-                                                      : FAILED(slot->device12->GetDeviceRemovedReason()));
-        if (slot->source != nullptr || !read_retired) continue;
-        if (reusable == nullptr && written != UINT64_MAX && read != UINT64_MAX && slot->device11.Get() == device11
+        if (reusable == nullptr && !slot->write_unfenced && !slot->read_unfenced
+            && written != UINT64_MAX && written >= slot->ready_value && read != UINT64_MAX && read >= slot->done_value
+            && slot->device11.Get() == device11
             && slot->context11.Get() == context11 && slot->device12.Get() == device12 && slot->queue12.Get() == queue12
             && slot->width == desc.Width && slot->height == desc.Height && slot->stage_format == stage_format) {
           reusable = &slot;
@@ -421,6 +429,8 @@ class StandaloneDepthDx11 {
   }
 
  private:
+  inline static std::shared_mutex retired_mutex_;
+  inline static std::shared_ptr<DepthSlotDx11> retired_slots_;
   std::span<const std::byte> shader_;
   SameDevice same_device_;
   std::array<std::shared_ptr<DepthSlotDx11>, 3> slots_;

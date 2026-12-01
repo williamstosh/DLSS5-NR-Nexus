@@ -3,11 +3,14 @@
 #include <d3d12sdklayers.h>
 #include <d3dcompiler.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -20,7 +23,8 @@ using d3d12_test::Check;
 using Microsoft::WRL::ComPtr;
 using renodx::addons::dlss5::temporal_backend::StandaloneDepthDx11;
 
-void Wait(ID3D12Fence* fence, uint64_t value) {
+template <typename Fence>
+void Wait(Fence* fence, uint64_t value) {
   const auto event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   Check(event != nullptr, "fence event");
   const auto registration = fence->SetEventOnCompletion(value, event);
@@ -28,6 +32,11 @@ void Wait(ID3D12Fence* fence, uint64_t value) {
   CloseHandle(event);
   Check(wait == WAIT_OBJECT_0 && fence->GetCompletedValue() != UINT64_MAX, "healthy fence completion");
 }
+
+struct OpenGate {
+  ID3D12Fence* gate;
+  ~OpenGate() { gate->Signal(1); }
+};
 
 struct Fixture {
   d3d12_test::Gpu gpu;
@@ -82,13 +91,27 @@ struct Fixture {
 
 // Forward native commands but inject Wait and Signal failures without removing the device.
 struct QueueFault final : ID3D12CommandQueue {
-  ID3D12CommandQueue* native = nullptr;
+  ComPtr<ID3D12CommandQueue> native;
   bool fail_wait = false, fail_signal = false;
   uint64_t signals = 0;
+  ULONG references = 1;
+
+  static ComPtr<QueueFault> Wrap(ID3D12CommandQueue* queue) {
+    ComPtr<QueueFault> result;
+    result.Attach(new QueueFault);
+    result->native = queue;
+    return result;
+  }
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override { return native->QueryInterface(iid, out); }
-  ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
-  ULONG STDMETHODCALLTYPE Release() override { return 1; }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const auto remaining = --references;
+    if (remaining == 0) {
+      delete this;
+    }
+    return remaining;
+  }
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
@@ -116,6 +139,44 @@ struct QueueFault final : ID3D12CommandQueue {
   HRESULT STDMETHODCALLTYPE GetTimestampFrequency(UINT64*) override { return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE GetClockCalibration(UINT64*, UINT64*) override { return E_NOTIMPL; }
   D3D12_COMMAND_QUEUE_DESC STDMETHODCALLTYPE GetDesc() override { return native->GetDesc(); }
+};
+
+// Shadow this fixture's native context vtable to fail only its producer Signal.
+// d3d11_3.h ID3D11DeviceContext4Vtbl ends with Signal (147) and Wait (148).
+struct ProducerSignalFault {
+  using Signal = HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext4*, ID3D11Fence*, UINT64);
+  static constexpr size_t SIGNAL_INDEX = 147;
+  inline static ProducerSignalFault* active = nullptr;
+
+  void*** vtable;
+  void** original;
+  std::array<void*, 149> shadow;
+  ComPtr<ID3D11Fence> missed_fence;
+  uint64_t missed_value = 0;
+  uint32_t attempts = 0;
+  bool fail = true;
+
+  explicit ProducerSignalFault(ID3D11DeviceContext4* context)
+      : vtable(reinterpret_cast<void***>(context)), original(*vtable) {
+    std::copy_n(original, shadow.size(), shadow.begin());
+    shadow[SIGNAL_INDEX] = reinterpret_cast<void*>(&Call);
+    active = this;
+    *vtable = shadow.data();
+  }
+  ~ProducerSignalFault() {
+    *vtable = original;
+    active = nullptr;
+  }
+
+  static HRESULT STDMETHODCALLTYPE Call(ID3D11DeviceContext4* context, ID3D11Fence* fence, UINT64 value) {
+    ++active->attempts;
+    if (active->fail) {
+      active->missed_fence = fence;
+      active->missed_value = value;
+      return E_FAIL;
+    }
+    return reinterpret_cast<Signal>(active->original[SIGNAL_INDEX])(context, fence, value);
+  }
 };
 
 void CheckDepth(Fixture* fixture, const d3d12_test::TextureTransfer& transfer, float expected) {
@@ -253,8 +314,8 @@ void FormatsAndState(std::span<const std::byte> shader) {
 
 void FailedReadAndReuse(std::span<const std::byte> shader) {
   Fixture fixture;
-  QueueFault faults;
-  faults.native = fixture.gpu.queue.Get();
+  const auto queue = QueueFault::Wrap(fixture.gpu.queue.Get());
+  auto& faults = *queue.Get();
   StandaloneDepthDx11 depth_copy(shader, &renodx::utils::directx::SameNativeObject);
   const auto source = fixture.Texture(DXGI_FORMAT_D32_FLOAT, D3D11_BIND_DEPTH_STENCIL);
   const auto dsv = fixture.Dsv(source.Get(), DXGI_FORMAT_D32_FLOAT, 0.75f);
@@ -287,10 +348,7 @@ void FailedReadAndReuse(std::span<const std::byte> shader) {
   const auto transfer = fixture.gpu.CreateTextureTransfer(lease.Resource12());
   const auto motion_transfer = fixture.gpu.CreateTextureTransfer(first_motion);
   Check(SUCCEEDED(faults.native->Wait(gate.Get(), 1)), "block reader queue");
-  struct OpenGate {
-    ID3D12Fence* gate;
-    ~OpenGate() { gate->Signal(1); }
-  } open{gate.Get()};
+  const OpenGate open{gate.Get()};
   faults.fail_signal = true;
   Check(FAILED(lease.SubmitRead([&](ID3D12Resource* resource) {
     fixture.gpu.RecordTextureReadback(resource, transfer);
@@ -331,6 +389,105 @@ void FailedReadAndReuse(std::span<const std::byte> shader) {
   Wait(third.ReadyFence(), third.ReadyValue());
   fixture.CheckDebug();
 }
+
+void CloseWhileReading(std::span<const std::byte> shader, bool fail_signal) {
+  Fixture fixture;
+  const auto queue_ref = QueueFault::Wrap(fixture.gpu.queue.Get());
+  auto& queue = *queue_ref.Get();
+  queue.fail_signal = fail_signal;
+  auto owner = std::make_unique<StandaloneDepthDx11>(shader);
+  const auto depth = fixture.Texture(DXGI_FORMAT_D32_FLOAT, D3D11_BIND_DEPTH_STENCIL);
+  const auto dsv = fixture.Dsv(depth.Get(), DXGI_FORMAT_D32_FLOAT, 0.5f);
+  const auto motion = fixture.Texture(DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE);
+  const auto bytes = FillMotion(fixture.context11.Get(), motion.Get(), 13);
+  auto lease = owner->Capture(fixture.device11.Get(), fixture.context11.Get(), fixture.gpu.device.Get(), &queue,
+                              depth.Get(), 1, 1, motion.Get());
+  Check(lease && lease.Motion12() != nullptr && queue.references == 2, "owner holds one counted queue reference");
+  Wait(lease.ReadyFence(), lease.ReadyValue());
+  const ComPtr<ID3D12Resource> depth12(lease.Resource12());
+  const ComPtr<ID3D12Resource> motion12(lease.Motion12());
+  const auto depth_copy = fixture.gpu.CreateTextureTransfer(depth12.Get());
+  const auto motion_copy = fixture.gpu.CreateTextureTransfer(motion12.Get());
+  ComPtr<ID3D12Fence> gate;
+  Check(SUCCEEDED(fixture.gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)))
+        && SUCCEEDED(queue.native->Wait(gate.Get(), 1)), "hold the read past owner destruction");
+  const OpenGate open{gate.Get()};
+  const auto submit = lease.SubmitRead([&](ID3D12Resource* resource) {
+    fixture.gpu.RecordTextureReadback(resource, depth_copy);
+    fixture.gpu.RecordTextureReadback(motion12.Get(), motion_copy);
+    Check(SUCCEEDED(fixture.gpu.list->Close()), "close the two readbacks");
+    ID3D12CommandList* const lists[]{fixture.gpu.list.Get()};
+    queue.ExecuteCommandLists(1, lists);
+  });
+  Check(fail_signal ? FAILED(submit) : SUCCEEDED(submit), "initial D12 Signal result");
+  owner.reset();
+  if (!fail_signal) {
+    Sleep(125);  // The former destructor's 100 ms timeout would have detached the in-flight operands.
+  }
+  StandaloneDepthDx11::PollRetired();
+  Check(queue.references == 2, "retired owner holds the actual queue reference while in flight");
+  if (fail_signal) {
+    const auto prior = queue.signals;
+    queue.fail_signal = false;
+    StandaloneDepthDx11::PollRetired();
+    Check(queue.signals == prior + 1 && queue.references == 2, "repaired exact reader tail remains in flight");
+  }
+  Check(SUCCEEDED(queue.native->Signal(fixture.gpu.fence.Get(), 1)) && SUCCEEDED(gate->Signal(1)), "release the D12 gate");
+  Wait(fixture.gpu.fence.Get(), 1);
+  const auto references = [](ID3D12Resource* resource) {
+    resource->AddRef();
+    return resource->Release();
+  };
+  const auto depth_references = references(depth12.Get());
+  const auto motion_references = references(motion12.Get());
+  StandaloneDepthDx11::PollRetired();
+  Check(queue.references == 1 && references(depth12.Get()) + 1 == depth_references
+        && references(motion12.Get()) + 1 == motion_references,
+        "complete retired slot releases its counted queue and texture references");
+  CheckDepth(&fixture, depth_copy, 0.5f);
+  Check(fixture.gpu.ReadTexture(motion_copy) == bytes, "motion survived closure for its pending reader");
+  fixture.CheckDebug();
+}
+
+void CloseWithUnfencedWrite(std::span<const std::byte> shader) {
+  Fixture fixture;
+  const auto queue = QueueFault::Wrap(fixture.gpu.queue.Get());
+  ComPtr<ID3D11DeviceContext4> context;
+  ComPtr<ID3D11Device5> device;
+  Check(SUCCEEDED(fixture.context11.As(&context)) && SUCCEEDED(fixture.device11.As(&device)), "D11 fence interfaces");
+  const auto depth = fixture.Texture(DXGI_FORMAT_D32_FLOAT, D3D11_BIND_DEPTH_STENCIL);
+  const auto dsv = fixture.Dsv(depth.Get(), DXGI_FORMAT_D32_FLOAT, 0.5f);
+  const auto motion = fixture.Texture(DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE);
+  FillMotion(fixture.context11.Get(), motion.Get(), 13);
+  ComPtr<ID3D12Fence> gate;
+  HANDLE handle = nullptr;
+  Check(SUCCEEDED(fixture.gpu.device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&gate)))
+        && SUCCEEDED(fixture.gpu.device->CreateSharedHandle(gate.Get(), nullptr, GENERIC_ALL, nullptr, &handle)),
+        "share the D11 GPU gate");
+  ComPtr<ID3D11Fence> gate11;
+  const auto opened = device->OpenSharedFence(handle, IID_PPV_ARGS(&gate11));
+  CloseHandle(handle);
+  Check(SUCCEEDED(opened) && SUCCEEDED(context->Wait(gate11.Get(), 1)), "hold the D11 write past owner destruction");
+  const OpenGate open{gate.Get()};
+  ProducerSignalFault fault(context.Get());
+  auto owner = std::make_unique<StandaloneDepthDx11>(shader);
+  Check(!owner->Capture(fixture.device11.Get(), context.Get(), fixture.gpu.device.Get(), queue.Get(),
+                        depth.Get(), 1, 1, motion.Get()) && fault.attempts == 1 && fault.missed_fence != nullptr,
+        "issued write with a failed producer Signal publishes no lease");
+  owner->Retire(context.Get());
+  Check(fault.attempts == 2, "locked close tries to seal the actual D11 write");
+  owner.reset();
+  StandaloneDepthDx11::PollRetired();
+  Check(fault.attempts == 2 && queue->references == 2, "unlocked poll keeps unfenced writer without touching its context");
+  fault.fail = false;
+  StandaloneDepthDx11::PollRetired(context.Get());
+  Check(fault.attempts == 3 && queue->references == 2, "locked poll seals the writer but retains it until the point arrives");
+  Check(SUCCEEDED(gate->Signal(1)), "release the D11 gate");
+  Wait(fault.missed_fence.Get(), fault.missed_value);
+  StandaloneDepthDx11::PollRetired();
+  Check(queue->references == 1, "complete D11 writer releases its counted slot reference");
+  fixture.CheckDebug();
+}
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -345,7 +502,11 @@ int wmain(int argc, wchar_t** argv) {
     const std::span<const std::byte> shader{static_cast<const std::byte*>(blob->GetBufferPointer()), blob->GetBufferSize()};
     FormatsAndState(shader);
     FailedReadAndReuse(shader);
+    CloseWhileReading(shader, false);
+    CloseWhileReading(shader, true);
+    CloseWithUnfencedWrite(shader);
     std::cout << "PASS WARP: DX11 native depth and motion to DX12 (exact pixels, state, failed Wait/Signal, fixed ring reuse)\n";
+    std::cout << "PASS WARP+MOCK: close with slow D12 completion or failed D12/D11 Signal; retired references released\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "FAIL " << error.what() << '\n';
