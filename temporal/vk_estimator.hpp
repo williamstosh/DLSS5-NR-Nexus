@@ -50,6 +50,7 @@ struct EstimatorSlot {
   NativeGuideTransfer native_motion, native_depth;
   uint64_t dx12_value = 0;
   bool source_submitted = false, guides_submitted = false;
+  bool dlaa_motion_imported = false;
 };
 
 struct Estimator {
@@ -285,6 +286,26 @@ struct Estimator {
     dlaa_generation = dlaa_sequence = 0;
   }
 
+  // Called from the owning Vulkan queue even when no consumer needs Record.
+  // The caller separately retires NGX reads before releasing its target image.
+  bool CollectDlaaMotionOff() {
+    RetireDlaaMotion();
+    if (unsignaled_value != 0) return false;
+    if (retired_dlaa.native != nullptr) {
+      const auto completed = guides_ready->dx12->GetCompletedValue();
+      if (completed == UINT64_MAX || completed < retired_dlaa.value) return false;
+      api.destroy(retired_dlaa.native);
+      retired_dlaa = {};
+    }
+    for (auto& slot : slots) {
+      if (!slot.dlaa_motion_imported) continue;
+      if (fence_status(device.native.device, slot.guides_complete) != VK_SUCCESS) return false;
+      slot.dlaa_motion_imported = false;
+    }
+    dlaa_motion_buffer.reset();
+    return true;
+  }
+
   EstimateReceipt Record(const Source& source, const Guides& targets, const VkPresentInfoKHR& pending,
       bool import_guides = true, const NativeGuides* native = nullptr,
       EnsureConfidenceTarget ensure_confidence = nullptr, void* confidence_owner = nullptr,
@@ -304,12 +325,10 @@ struct Estimator {
         || (slot.dx12_value != 0 && guides_ready->dx12->GetCompletedValue() < slot.dx12_value)) return receipt;
     const auto complete = guides_ready->dx12->GetCompletedValue();
     if (complete == UINT64_MAX) return receipt;
+    slot.dlaa_motion_imported = false;  // Above checked the previous use's own Vulkan fence.
     if (retired_dlaa.native != nullptr && complete >= retired_dlaa.value) {
       api.destroy(retired_dlaa.native);
       retired_dlaa = {};
-    }
-    if (ensure_dlaa_motion == nullptr) {
-      RetireDlaaMotion();
     }
     auto transfer = std::ranges::find_if(source_transfers, [complete](const auto& candidate) {
       return candidate.read_complete <= complete;
@@ -642,6 +661,7 @@ struct Estimator {
     slot.guides_submitted = false;
     if (submit(graphics_queue, 1, &guide_submission, slot.guides_complete) != VK_SUCCESS) return receipt;
     slot.guides_submitted = true;
+    slot.dlaa_motion_imported = split_ready;
     receipt.guides_submitted = true;
     receipt.guides = targets;
     // This receipt owns the provenance: a previous window target is never an input here.

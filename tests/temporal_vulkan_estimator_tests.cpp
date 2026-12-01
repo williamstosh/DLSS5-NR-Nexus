@@ -92,7 +92,8 @@ int wmain(int argc, wchar_t** argv) {
     Image depth(context, VK_FORMAT_R16_SFLOAT, extent);
     Buffer upload(context, extent.width * extent.height * 4);
     Buffer readback(context, extent.width * extent.height * 4);
-    const bool dual_motion = argc > 4 && std::wstring_view(argv[4]) == L"dual-motion";
+    const bool retire_motion = argc > 4 && std::wstring_view(argv[4]) == L"dual-motion-retire";
+    const bool dual_motion = retire_motion || (argc > 4 && std::wstring_view(argv[4]) == L"dual-motion");
     const bool compare_native = dual_motion || (argc > 4 && std::wstring_view(argv[4]) == L"mixed-native");
     std::unique_ptr<Image> estimated;
     std::unique_ptr<Buffer> estimated_readback;
@@ -139,7 +140,9 @@ int wmain(int argc, wchar_t** argv) {
         *output = *static_cast<const vk::Guides*>(cookie);
       };
       uint32_t distinct_frames = 0;
-      const uint32_t frames = argc > 3 ? 120u : 18u;
+      const uint32_t frames = (retire_motion ? 24u : argc > 3 ? 120u : 18u);
+      Microsoft::WRL::ComPtr<ID3D12Fence> retire_gate;
+      const auto release_gate = [](ID3D12Fence* fence) { fence->Signal(1); };
       for (uint32_t frame = 1; frame <= frames; ++frame) {
         auto* pixels = static_cast<uint32_t*>(upload.mapped);
         for (uint32_t y = 0; y < extent.height; ++y) for (uint32_t x = 0; x < extent.width; ++x) {
@@ -169,15 +172,24 @@ int wmain(int argc, wchar_t** argv) {
             .extent = extent, .format = VK_FORMAT_R8G8B8A8_UNORM, .source_epoch = 1, .source_sequence = frame, .reset = frame == 1};
         const VkPresentInfoKHR pending{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         vk::NativeGuides fields;
-        if (compare_native && frame > 12 && frame <= 24) {
+        if (retire_motion || (compare_native && frame > 12 && frame <= 24)) {
           fields.depth = {.buffer = source_depth->buffer, .format = DXGI_FORMAT_R32_FLOAT, .extent = extent,
               .row_bytes = extent.width * 4, .pixel_bytes = 4};
         }
-        if (compare_native && frame > 24) {
+        if (retire_motion || (compare_native && frame > 24)) {
           fields.motion = {.buffer = source_motion->buffer, .format = DXGI_FORMAT_R32G32_FLOAT, .extent = extent,
               .row_bytes = extent.width * 8, .pixel_bytes = 8};
           fields.motion_to_uv_x = 1.f / extent.width;
           fields.motion_to_uv_y = 1.f / extent.height;
+        }
+        std::unique_ptr<ID3D12Fence, decltype(release_gate)> held_gate(nullptr, release_gate);
+        const bool retirement_frame = retire_motion && frame == frames;
+        if (retirement_frame) {
+          if (FAILED(estimator.device.dx12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&retire_gate)))
+              || FAILED(estimator.queue->Wait(retire_gate.Get(), 1))) {
+            throw std::runtime_error("cannot hold the actual retiring guide transfer in flight");
+          }
+          held_gate.reset(retire_gate.Get());
         }
         const auto result = estimator.Record(source, targets, pending, true, compare_native ? &fields : nullptr,
             nullptr, &dlaa_target, {}, dual_motion ? +acquire_test_motion : nullptr);
@@ -202,8 +214,23 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (!result.source_submitted || !result.guides_submitted) throw std::runtime_error("Vulkan estimator did not submit actual guide copy");
         const auto& slot = estimator.slots[frame % backend::RING_SIZE];
+        if (retirement_frame) {
+          auto* const primary = estimator.context;
+          if (!slot.dlaa_motion_imported || estimator.CollectDlaaMotionOff() || estimator.dlaa_context != nullptr
+              || estimator.retired_dlaa.native == nullptr || estimator.dlaa_motion_buffer == nullptr) {
+            throw std::runtime_error("DLAA Off must defer freeing its in-flight Vulkan transfer");
+          }
+          held_gate.reset();
+          Require(context.DeviceProc<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &slot.guides_complete,
+              VK_TRUE, 10'000'000'000ull), "retiring guide completion");
+          if (!estimator.CollectDlaaMotionOff() || estimator.retired_dlaa.native != nullptr
+              || estimator.dlaa_motion_buffer != nullptr || estimator.context != primary) {
+            throw std::runtime_error("DLAA Off must free only its completed motion resources without another Record");
+          }
+          std::puts("PASS Vulkan DLAA Off retains in-flight split import and releases it without another estimate");
+        }
         Require(context.DeviceProc<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &slot.guides_complete, VK_TRUE, 10'000'000'000ull), "guide completion");
-        if (frame <= 6 && result.guides.motion_ready) throw std::runtime_error("warm source incorrectly marked ready");
+        if (!retire_motion && frame <= 6 && result.guides.motion_ready) throw std::runtime_error("warm source incorrectly marked ready");
         if (frame == frames && !result.guides.motion_ready) throw std::runtime_error("actual OF never became ready");
         targets = result.guides;
         depth_ready |= result.guides.depth_ready;
@@ -263,7 +290,7 @@ int wmain(int argc, wchar_t** argv) {
           throw std::runtime_error("DLAA estimated motion must differ from retained native vectors");
         }
       }
-      if (compare_native) {
+      if (compare_native && !retire_motion) {
         std::printf("Vulkan_estimated_motion_native_depth=%d native_motion_estimated_depth=%d\n",
             estimated_motion_native_depth, native_motion_estimated_depth);
         if (!estimated_motion_native_depth || !native_motion_estimated_depth) {

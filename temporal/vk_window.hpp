@@ -786,10 +786,17 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       reason = "vulkan_dlaa_foreign_color_owner";
     }
     prepared.dlaa = PresentDlaaWrite{.status = {.result = Result::UNSUPPORTED, .reason = reason}};
-  } else if (native_queue == window->device.game_queue && window->dlaa != nullptr) {
-    window->dlaa->Reset();
-    if (window->dlaa->Retire(false)) {
-      window->dlaa.reset();
+  } else if (native_queue == window->device.game_queue) {
+    if (window->dlaa != nullptr) {
+      window->dlaa->Reset();
+      if (window->dlaa->Retire(false)) {
+        window->dlaa.reset();
+      }
+    }
+    const bool import_retired = (window->estimator == nullptr || window->estimator->CollectDlaaMotionOff());
+    if (window->dlaa == nullptr && import_retired && window->dlaa_motion != nullptr) {
+      window->dlaa_motion.reset();
+      window->dlaa_motion_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
   }
   const bool new_acquire = slot.acquire_id != 0 && slot.acquire_id != slot.presented_acquire;
