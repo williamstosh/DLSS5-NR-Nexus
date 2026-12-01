@@ -1,0 +1,495 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef RESHADE_ADDON
+#define RESHADE_ADDON 1
+#endif
+
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <string_view>
+
+#include "../temporal/standalone_camera_events.hpp"
+
+namespace {
+namespace camera = renodx::addons::dlss5::temporal_backend::standalone_camera_source;
+using camera::internal::ListKind;
+
+constexpr camera::DeviceQueue SOURCE{.device = 10, .queue = 20};
+constexpr camera::DeviceQueue OTHER_QUEUE{.device = 10, .queue = 21};
+constexpr camera::Viewport MAIN_VIEW{.x = 16.f, .y = 8.f, .width = 1280.f, .height = 720.f};
+constexpr camera::Viewport SHADOW_VIEW{.width = 1024.f, .height = 1024.f};
+constexpr uint64_t MAIN_DSV = 42, MAIN_DEPTH = 43, SHADOW_DSV = 44, SHADOW_DEPTH = 45;
+constexpr uint64_t ALT_DSV = 46, ALT_DEPTH = 47;
+constexpr uint64_t VIEW_BUFFER = 50, PROJECTION_BUFFER = 51, LIST = 72, ROOT_LAYOUT = 90;
+constexpr std::array<float, 2> JITTER{0.0005f, -0.00125f};
+
+int checks = 0, failures = 0;
+
+void Check(bool ok, std::string_view name) {
+  ++checks;
+  if (!ok) {
+    ++failures;
+    std::cerr << "FAIL " << name << '\n';
+  }
+}
+
+camera::Matrix View(float position) {
+  return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -position, 0, 0, 1};
+}
+
+camera::Matrix Projection(bool reversed, bool right_handed, bool jittered) {
+  const float sign = (right_handed ? -1.f : 1.f);
+  const float a = (reversed ? 0.f : 100.f / 99.75f);
+  const float b = (reversed ? 0.25f : -25.f / 99.75f);
+  return {1.7f, 0, 0, 0, 0, 1.8f, 0, 0, (jittered ? JITTER[0] * sign : 0.f),
+          (jittered ? JITTER[1] * sign : 0.f), a * sign, sign, 0, 0, b, 0};
+}
+
+std::array<camera::Sample, 48> Tracks(float from, float to, bool reversed, bool right_handed) {
+  const auto p = Projection(reversed, right_handed, false);
+  std::array<camera::Sample, 48> tracks;
+  for (size_t i = 0; i < tracks.size(); ++i) {
+    const float z = 2.f + (static_cast<float>(i % 5) * 0.9f);
+    const float x = (static_cast<float>(i % 8) - 3.5f) * 0.09f * z;
+    const float y = (static_cast<float>(i / 8) - 2.5f) * 0.11f * z;
+    const float depth = (p[10] * p[11]) + (p[14] / z);
+    const float v = 0.5f - (y * p[5] / z * 0.5f);
+    tracks[i] = {.current_u = 0.5f + ((x - to) * p[0] / z * 0.5f), .current_v = v, .previous_u = 0.5f + ((x - from) * p[0] / z * 0.5f), .previous_v = v, .current_depth = depth, .previous_depth = depth, .confidence = 1.f, .visible = 1.f};
+  }
+  return tracks;
+}
+
+camera::FrameTarget Target(uint64_t sequence, uint64_t epoch = 1) {
+  return {.source = SOURCE, .frame = {.epoch = epoch, .sequence = sequence}, .viewport = MAIN_VIEW, .jitter_ndc = JITTER};
+}
+
+void BindMain(camera::Observer* observer, uint64_t list, uint64_t depth_view = MAIN_DSV, uint64_t depth_resource = MAIN_DEPTH) {
+  observer->BindViewport(list, MAIN_VIEW);
+  observer->BindDepth(list, depth_view, depth_resource);
+}
+
+void BindD11(camera::Observer* observer, uint64_t list, uint64_t size = 64) {
+  observer->BindBuffer(list, 1, 0, 2, 11, VIEW_BUFFER, 128, size);
+  observer->BindBuffer(list, 1, 0, 2, 6, PROJECTION_BUFFER, 32, size);
+}
+
+void WriteMatrixBuffers(camera::Observer* observer, float position, uint64_t list = 0) {
+  const auto view = camera::internal::Transpose(View(position));
+  const auto projection = Projection(true, false, true);
+  std::array<std::byte, 256> view_bytes{};
+  std::array<std::byte, 128> projection_bytes{};
+  std::memcpy(view_bytes.data() + 128, view.data(), sizeof(view));
+  std::memcpy(projection_bytes.data() + 32, projection.data(), sizeof(projection));
+  observer->Write(SOURCE.device, list, VIEW_BUFFER, 0, UINT64_MAX, view_bytes.data());
+  observer->Write(SOURCE.device, list, PROJECTION_BUFFER, 0, UINT64_MAX, projection_bytes.data());
+}
+
+struct D11Fixture {
+  camera::Observer observer;
+
+  camera::FrameView Capture(uint64_t id, float pos, uint64_t depth_view = MAIN_DSV, uint64_t depth_resource = MAIN_DEPTH) {
+    const auto token = observer.Activate(SOURCE);
+    if (id == 1) {
+      observer.AddList(LIST, SOURCE.queue, SOURCE.device, ListKind::D11_IMMEDIATE);
+      observer.AddBuffer(SOURCE.device, VIEW_BUFFER, 256);
+      observer.AddBuffer(SOURCE.device, PROJECTION_BUFFER, 128);
+    }
+    WriteMatrixBuffers(&observer, pos);
+    BindD11(&observer, LIST);
+    BindMain(&observer, LIST, depth_view, depth_resource);
+    observer.DrawGeometry(LIST);
+    return observer.SealFrame(token, Target(id)).value_or(camera::FrameView{});
+  }
+};
+
+template <typename... Lists>
+void NativeBatch(camera::Observer* observer, camera::DeviceQueue queue, bool graphics, Lists... native_lists) {
+  const std::array<ID3D12CommandList*, sizeof...(Lists)> submitted{
+      reinterpret_cast<ID3D12CommandList*>(static_cast<uintptr_t>(native_lists))...};
+  observer->NativeSubmit(queue, graphics, submitted);
+}
+
+void TestD11Immediate() {
+  D11Fixture fixture;
+  auto& observe = fixture.observer;
+  Check(!observe.Enabled(), "inactive before XeFG queue activation");
+  const auto first = fixture.Capture(1, 0.01f);
+  const auto second = fixture.Capture(2, 0.02f);
+  const auto third = fixture.Capture(3, 0.24f);
+  Check(first.surface.depth_resource == MAIN_DEPTH && third.surface.viewport == MAIN_VIEW, "real draw selects DSV and viewport");
+  Check(!observe.FreezeSnapshot(third), "matrices alone cannot qualify a camera");
+  const auto tracks = Tracks(0.02f, 0.24f, true, false);
+  auto wrong = third;
+  wrong.surface.depth_view = SHADOW_DSV;
+  Check(!observe.ValidateCompleted({second, wrong, tracks, true}), "mismatched draw surface rejected");
+  Check(observe.ValidateCompleted({second, third, tracks, true}), "completed native reprojection locks D11 binding");
+  const auto third_snapshot = observe.FreezeSnapshot(third);
+  const auto fourth = fixture.Capture(4, 0.29f);
+  const auto snapshot = observe.FreezeSnapshot(fourth);
+  Check(snapshot && third_snapshot && snapshot->view_binding.version != third_snapshot->view_binding.version,
+        "current draw supplies current bytes and write version before current readback");
+  Check(snapshot && snapshot->frame.source == SOURCE && snapshot->view == View(0.29f)
+            && snapshot->projection == Projection(true, false, false),
+        "row-major split view and no-jitter projection");
+  Check(snapshot && snapshot->view_binding.location.slot == 11 && snapshot->view_binding.location.offset == 128
+            && snapshot->projection_binding.location.slot == 6 && snapshot->depth_direction == camera::DepthDirection::REVERSED,
+        "actual CB range, slot and reverse depth represented");
+  Check(!observe.FreezeSnapshot(third), "stale sealed frame rejected after new frame");
+  Check(observe.Diagnostics(SOURCE).status == camera::CaptureStatus::READY && observe.Diagnostics(SOURCE).legal_updates == 2,
+        "Ready and legal D11 updates reported");
+
+  auto token = observe.Activate(SOURCE);
+  observe.MapWrite(SOURCE.device, VIEW_BUFFER, 128, 64, false);
+  observe.Unmap(SOURCE.device, VIEW_BUFFER);
+  observe.DrawGeometry(LIST);
+  const auto mapped = observe.SealFrame(token, Target(5));
+  Check(mapped && !observe.FreezeSnapshot(*mapped), "write map invalidates overlapping bytes through unmap");
+  Check(observe.Diagnostics(SOURCE).mapped_invalidations == 1, "write map invalidation counted");
+
+  token = observe.Activate(SOURCE);
+  WriteMatrixBuffers(&observe, 0.35f);
+  observe.DrawGeometry(LIST);
+  observe.Write(SOURCE.device, LIST, VIEW_BUFFER, 128, 64, nullptr);
+  observe.DrawGeometry(LIST);
+  const auto copied = observe.SealFrame(token, Target(6));
+  Check(copied && !observe.FreezeSnapshot(*copied), "later unknown GPU copy cannot fall back to earlier draw bytes");
+
+  token = observe.Activate(SOURCE);
+  WriteMatrixBuffers(&observe, 0.36f);
+  std::array<std::byte, 64> other_range{};
+  observe.Write(SOURCE.device, 0, VIEW_BUFFER, 0, other_range.size(), other_range.data(), true);
+  observe.DrawGeometry(LIST);
+  const auto partial = observe.SealFrame(token, Target(7));
+  Check(partial && !observe.FreezeSnapshot(*partial), "D11 update with unknown discard flags cannot reuse an unwritten range");
+
+  token = observe.Activate(SOURCE);
+  WriteMatrixBuffers(&observe, 0.36f);
+  observe.DrawGeometry(LIST);
+  const camera::Surface verified_view{.depth_view = MAIN_DSV, .depth_resource = MAIN_DEPTH, .viewport = MAIN_VIEW};
+  observe.DrawGeometry(LIST, &verified_view, true);
+  const auto swapped = observe.SealFrame(token, Target(8));
+  Check(swapped && !observe.FreezeSnapshot(*swapped), "an unobserved D11 context change cannot resurrect an earlier draw value");
+
+  token = observe.Activate(SOURCE);
+  WriteMatrixBuffers(&observe, 0.37f);
+  observe.DrawGeometry(LIST);
+  auto no_jitter = Target(9);
+  no_jitter.jitter_ndc.reset();
+  const auto unknown = observe.SealFrame(token, no_jitter);
+  Check(unknown && !observe.FreezeSnapshot(*unknown) && observe.Diagnostics(SOURCE).status == camera::CaptureStatus::UNKNOWN_JITTER,
+        "unknown jitter is preserved and depth candidate is available");
+  observe.Forget(SOURCE);
+  Check(!observe.Enabled() && !observe.WatchesDevice(SOURCE.device), "retiring XeFG queue stops observation");
+}
+
+void TestDrawSelectionAndPhase() {
+  D11Fixture fixture;
+  auto& observe = fixture.observer;
+  const auto first = fixture.Capture(1, 0.01f);
+  const auto second = fixture.Capture(2, 0.02f);
+  const auto delayed = fixture.Capture(3, 0.03f);
+  const auto real_tracks = Tracks(0.02f, 0.24f, true, false);
+  Check(!observe.ValidateCompleted({second, delayed, real_tracks, true}), "one-frame late camera fails reprojection");
+  const auto constant_phase = Tracks(0.02f, 0.03f, true, false);
+  Check(!observe.ValidateCompleted({second, delayed, constant_phase, true}), "constant-motion pair cannot prove phase");
+  Check(!observe.ValidateCompleted({first, delayed, real_tracks, true}), "non-adjacent pair cannot prove phase");
+
+  auto token = observe.Activate(SOURCE);
+  WriteMatrixBuffers(&observe, 0.25f);
+  observe.DrawGeometry(LIST);
+  observe.BindDepth(LIST, SHADOW_DSV, SHADOW_DEPTH);
+  observe.DrawGeometry(LIST);
+  Check(!observe.SealFrame(token, Target(4)) && observe.Diagnostics(SOURCE).status == camera::CaptureStatus::AMBIGUOUS_DEPTH,
+        "two DSVs on target viewport rejected without producer depth identity");
+
+  token = observe.Activate(SOURCE);
+  BindMain(&observe, LIST);
+  observe.DrawGeometry(LIST);
+  observe.BindDepth(LIST, SHADOW_DSV, SHADOW_DEPTH);
+  observe.DrawGeometry(LIST);
+  auto explicit_depth = Target(5);
+  explicit_depth.depth_resource = MAIN_DEPTH;
+  const auto chosen = observe.SealFrame(token, explicit_depth);
+  Check(chosen && chosen->surface.depth_view == MAIN_DSV, "known native depth selects the matching real DSV");
+  Check(!observe.SealFrame(token, explicit_depth), "one observation interval cannot tag two frames");
+
+  token = observe.Activate(SOURCE);
+  observe.BindViewport(LIST, SHADOW_VIEW);
+  observe.DrawGeometry(LIST);
+  Check(!observe.SealFrame(token, Target(6)) && observe.Diagnostics(SOURCE).status == camera::CaptureStatus::NO_DEPTH_DRAW,
+        "shadow viewport does not qualify for main view");
+}
+
+void TestAlternatingDepthAttachments() {
+  D11Fixture fixture;
+  auto& observe = fixture.observer;
+  fixture.Capture(1, 0.01f);
+  const auto second = fixture.Capture(2, 0.02f, ALT_DSV, ALT_DEPTH);
+  const auto third = fixture.Capture(3, 0.24f);
+  const auto tracks = Tracks(0.02f, 0.24f, true, false);
+  auto misidentified = second;
+  misidentified.surface.depth_resource = MAIN_DEPTH;
+  Check(!observe.ValidateCompleted({misidentified, third, tracks, true}), "wrong resource for the previous frame is rejected");
+  Check(observe.ValidateCompleted({second, third, tracks, true}), "different sealed depth attachments validate in consecutive frames");
+  const auto fourth = fixture.Capture(4, 0.31f, ALT_DSV, ALT_DEPTH);
+  const auto snapshot = observe.FreezeSnapshot(fourth);
+  Check(snapshot && snapshot->frame.surface.depth_resource == ALT_DEPTH && snapshot->view == View(0.31f),
+        "alternating depth resources keep the camera lock and publish only current depth identity");
+  observe.RemoveDepthView(SOURCE.device, ALT_DSV);
+  Check(!observe.FreezeSnapshot(fourth), "destroyed depth view retires the live snapshot claim");
+  const auto fifth = fixture.Capture(5, 0.40f);
+  const auto delayed = Tracks(0.24f, 0.31f, true, false);
+  Check(observe.ValidateCompleted({third, fourth, delayed, true}) && observe.FreezeSnapshot(fifth),
+        "retiring one depth view preserves its sealed historical evidence and the alternate live claim");
+}
+
+struct CountedDepth final : IUnknown {
+  explicit CountedDepth(camera::Observer* observer) : observer(observer) {}
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** result) override {
+    *result = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    ++adds;
+    return ++references;
+  }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ++releases;
+    static_cast<void>(observer->Diagnostics(SOURCE));
+    return --references;
+  }
+
+  camera::Observer* observer;
+  ULONG references = 1;
+  unsigned adds = 0, releases = 0;
+};
+
+void TestDepthResourceLifetime() {
+  camera::Observer observe;
+  CountedDepth depth(&observe);
+  const auto resource = reinterpret_cast<uintptr_t>(static_cast<IUnknown*>(&depth));
+  auto token = observe.Activate(SOURCE);
+  observe.AddList(LIST, SOURCE.queue, SOURCE.device, ListKind::D11_IMMEDIATE);
+  observe.BindViewport(LIST, MAIN_VIEW);
+  observe.BindDepth(LIST, MAIN_DSV, resource, camera::internal::HoldDepth(resource));
+  observe.DrawGeometry(LIST);
+  observe.DrawGeometry(LIST);
+  auto view = observe.SealFrame(token, Target(1));
+  Check(view && view->surface.depth_owner.get() == &depth && depth.adds == 1,
+        "draws reuse a single strong native resource reference for the depth binding");
+  const camera::Surface identity{.depth_view = MAIN_DSV, .depth_resource = resource, .viewport = MAIN_VIEW};
+  Check(view && view->surface == identity, "the depth holder is separate from frame identity comparison");
+  observe.RemoveResource(SOURCE.device, resource);
+  observe.Forget(SOURCE);
+  Check(depth.references == 2 && depth.releases == 0, "the sealed consumer keeps depth alive after observer teardown");
+  view.reset();
+  Check(depth.references == 1 && depth.releases == 1, "the last published owner releases the depth exactly once");
+
+  token = observe.Activate(SOURCE);
+  observe.AddList(LIST, SOURCE.queue, SOURCE.device, ListKind::D11_IMMEDIATE);
+  observe.BindDepth(LIST, MAIN_DSV, resource, camera::internal::HoldDepth(resource));
+  observe.RemoveDepthView(SOURCE.device, MAIN_DSV);
+  Check(token != 0 && depth.references == 1 && depth.releases == 2,
+        "retiring the last binding releases outside the observer lock and permits a reentrant callback");
+  observe.Forget(SOURCE);
+}
+
+void TestDeferredD11() {
+  camera::Observer observe;
+  auto token = observe.Activate(SOURCE);
+  observe.AddList(LIST, SOURCE.queue, SOURCE.device, ListKind::D11_IMMEDIATE);
+  observe.AddList(80, 180, SOURCE.device, ListKind::D11_DEFERRED);
+  observe.AddList(81, 181, SOURCE.device, ListKind::D11_FINISHED);
+  observe.AddBuffer(SOURCE.device, VIEW_BUFFER, 256);
+  observe.AddBuffer(SOURCE.device, PROJECTION_BUFFER, 128);
+
+  WriteMatrixBuffers(&observe, 0.01f, 80);
+  BindD11(&observe, 80);
+  BindMain(&observe, 80);
+  observe.DrawGeometry(80);
+  observe.CloseList(80);
+  observe.ExecuteSecondary(81, 80);
+  Check(observe.ObservedViews(SOURCE, token).empty(), "FinishCommandList alone does not publish camera or depth");
+  observe.ExecuteSecondary(LIST, 81);
+  const auto first = observe.SealFrame(token, Target(1));
+  Check(first.has_value() && observe.Diagnostics(SOURCE).legal_updates == 2, "D11 recorded UpdateSubresource replays on actual Execute");
+
+  const auto capture = [&observe](uint64_t sequence, uint64_t finished, float position) {
+    const auto interval = observe.Activate(SOURCE);
+    observe.AddList(finished, finished + 100, SOURCE.device, ListKind::D11_FINISHED);
+    WriteMatrixBuffers(&observe, position, 80);
+    BindD11(&observe, 80);
+    BindMain(&observe, 80);
+    observe.DrawGeometry(80);
+    observe.CloseList(80);
+    observe.ExecuteSecondary(finished, 80);
+    observe.ExecuteSecondary(LIST, finished);
+    return observe.SealFrame(interval, Target(sequence)).value_or(camera::FrameView{});
+  };
+  const auto second = capture(2, 82, 0.02f);
+  const auto third = capture(3, 83, 0.24f);
+  const auto tracks = Tracks(0.02f, 0.24f, true, false);
+  Check(observe.ValidateCompleted({second, third, tracks, true}), "D11 replay data validates against native history");
+  const auto fourth = capture(4, 84, 0.30f);
+  const auto snapshot = observe.FreezeSnapshot(fourth);
+  Check(snapshot && snapshot->view == View(0.30f) && snapshot->view_binding.command_list == 184
+            && snapshot->view_binding.submission != 0,
+        "D11 deferred snapshot identifies the executed list and submission");
+}
+
+void TestD12ExecutionAndNativeDepth() {
+  camera::Observer observe;
+  const auto capture = [&observe](uint64_t sequence, float position, bool execute, bool reset_before_execute,
+                                  bool indirect_main = false, bool indirect_shadow = false, bool unordered = false) {
+    const auto token = observe.Activate(SOURCE);
+    if (sequence == 1) {
+      observe.AddList(LIST, 1000, SOURCE.device, ListKind::D12_DIRECT);
+      observe.AddList(80, 1001, SOURCE.device, ListKind::D12_DIRECT);
+    } else {
+      observe.ResetList(LIST);
+      observe.ResetList(80);
+    }
+    const auto view = View(position);
+    const auto projection = Projection(false, true, true);
+    observe.BindLayout(LIST, ROOT_LAYOUT, 0, 0);
+    observe.PushConstants(LIST, 1, ROOT_LAYOUT, 3, 4, 8, view.data());
+    observe.PushConstants(LIST, 1, ROOT_LAYOUT, 3, 12, 8, view.data() + 8);
+    observe.PushConstants(LIST, 1, ROOT_LAYOUT, 7, 0, 16, projection.data());
+    BindMain(&observe, LIST);
+    observe.DrawGeometry(LIST);
+    if (indirect_main || indirect_shadow) {
+      if (indirect_shadow) {
+        observe.BindDepth(80, SHADOW_DSV, SHADOW_DEPTH);
+        observe.BindViewport(80, SHADOW_VIEW);
+      } else {
+        BindMain(&observe, 80);
+      }
+      observe.IndirectCommands(80);
+      observe.CloseList(80);
+    }
+    observe.CloseList(LIST);
+    if (reset_before_execute) {
+      observe.ResetList(LIST);
+    }
+    Check(observe.ObservedViews(SOURCE, token).empty(), "D12 registered list and closed recording do not publish before native submit");
+    NativeBatch(&observe, OTHER_QUEUE, true, 1000);
+    if (execute) {
+      if (indirect_main || indirect_shadow) {
+        NativeBatch(&observe, SOURCE, true, 1000, 1001);
+      } else {
+        NativeBatch(&observe, SOURCE, true, 1000);
+      }
+    }
+    if (unordered) {
+      observe.InvalidateNativeSubmission(SOURCE);
+    }
+    return observe.SealFrame(token, Target(sequence));
+  };
+
+  Check(!capture(1, 0.01f, false, false), "D12 recording/execute on other queue cannot tag target queue");
+  const auto first = capture(2, 0.01f, true, false);
+  const auto second = capture(3, 0.02f, true, false);
+  const auto third = capture(4, 0.24f, true, false);
+  Check(first && second && third, "D12 executed viewport selected");
+  const auto tracks = Tracks(0.02f, 0.24f, false, true);
+  Check(second && third && !observe.ValidateCompleted({*second, *third, tracks, false}), "raw forward depth cannot be treated as near-one");
+  Check(second && third && observe.ValidateCompleted({*second, *third, tracks, true}), "raw native samples establish forward-Z and right-hand view");
+  const auto baseline = third ? observe.FreezeSnapshot(*third) : std::nullopt;
+  const auto fourth = capture(5, 0.31f, true, false);
+  const auto latest = fourth ? observe.FreezeSnapshot(*fourth) : std::nullopt;
+  Check(latest && baseline && latest->view_binding.recording != baseline->view_binding.recording
+            && latest->view_binding.submission != baseline->view_binding.submission,
+        "D12 frame reports actual execute and Reset generations");
+  Check(latest && latest->view_binding.location.type == camera::BindingType::ROOT_CONSTANTS
+            && latest->view_binding.matrix_offset == 16 && latest->projection_binding.location.parameter == 7
+            && latest->depth_direction == camera::DepthDirection::FORWARD && latest->forward_sign == -1.f
+            && std::abs(latest->far_plane - 100.f) < 0.01f,
+        "split D12 root constants preserve bound DWORD ranges and finite clip planes");
+  const auto shadow_indirect = capture(6, 0.36f, true, false, false, true);
+  Check(shadow_indirect && observe.FreezeSnapshot(*shadow_indirect), "indirect work on an unrelated depth view does not revoke the locked camera");
+  const auto main_indirect = capture(7, 0.39f, true, false, true);
+  Check(main_indirect && !observe.FreezeSnapshot(*main_indirect) && observe.Diagnostics(SOURCE).status == camera::CaptureStatus::INCOMPLETE,
+        "unknown indirect work revokes an already locked camera from an earlier direct draw on the main view");
+  Check(!capture(8, 0.47f, true, false, false, false, true) && observe.Diagnostics(SOURCE).status == camera::CaptureStatus::INCOMPLETE,
+        "an unordered native submission invalidates previously observed draws in its observation interval");
+  Check(!capture(9, 0.50f, true, true), "D12 Reset discards earlier draw and root values before execute");
+}
+
+void TestD12FiniteBufferProvenance() {
+  camera::Observer observe;
+  const auto capture = [&observe](uint64_t sequence, float position, bool finite_range, bool same_queue, bool reverse_order = false) {
+    const auto token = observe.Activate(SOURCE);
+    if (sequence == 1) {
+      observe.AddList(LIST, 1000, SOURCE.device, ListKind::D12_DIRECT);
+      observe.AddList(80, 1001, SOURCE.device, ListKind::D12_OTHER);
+      observe.AddList(81, 1002, SOURCE.device, ListKind::D12_OTHER);
+      observe.AddBuffer(SOURCE.device, VIEW_BUFFER, 256);
+      observe.AddBuffer(SOURCE.device, PROJECTION_BUFFER, 128);
+    } else {
+      observe.ResetList(LIST);
+      observe.ResetList(80);
+      observe.ResetList(81);
+    }
+    const auto write_list = (same_queue && !reverse_order ? LIST : 80);
+    WriteMatrixBuffers(&observe, position, write_list);
+    if (!same_queue) {
+      observe.CloseList(80);
+      NativeBatch(&observe, OTHER_QUEUE, false, 1001);
+    }
+    if (reverse_order) {
+      WriteMatrixBuffers(&observe, 0.73f, 81);
+      observe.CloseList(80);
+      observe.CloseList(81);
+    }
+    observe.BindLayout(LIST, ROOT_LAYOUT, 0, 0);
+    observe.BindBuffer(LIST, 1, ROOT_LAYOUT, 2, 0, VIEW_BUFFER, 128, finite_range ? 64 : UINT64_MAX);
+    observe.BindBuffer(LIST, 1, ROOT_LAYOUT, 6, 0, PROJECTION_BUFFER, 32, finite_range ? 64 : UINT64_MAX);
+    BindMain(&observe, LIST);
+    observe.DrawGeometry(LIST);
+    observe.CloseList(LIST);
+    if (reverse_order) {
+      NativeBatch(&observe, SOURCE, true, 1002, 1001, 1000);
+    } else {
+      NativeBatch(&observe, SOURCE, true, 1000);
+    }
+    return observe.SealFrame(token, Target(sequence));
+  };
+  const auto first = capture(1, 0.01f, true, true);
+  const auto second = capture(2, 0.02f, true, true);
+  const auto third = capture(3, 0.24f, true, true);
+  const auto tracks = Tracks(0.02f, 0.24f, true, false);
+  Check(first && second && third && observe.ValidateCompleted({*second, *third, tracks, true}),
+        "explicit CPU update and finite CBV on the same D12 queue can establish provenance");
+  const auto ordered = capture(4, 0.31f, true, true, true);
+  const auto snapshot = ordered ? observe.FreezeSnapshot(*ordered) : std::nullopt;
+  Check(snapshot && snapshot->view == View(0.31f), "native B-A-draw submission wins over A-B recording order");
+  const auto unknown_range = capture(5, 0.35f, false, true);
+  Check(unknown_range && !observe.FreezeSnapshot(*unknown_range), "native D12 root CBV with unproven extent does not prove bytes");
+  const auto cross_queue = capture(6, 0.36f, true, false);
+  Check(cross_queue && !observe.FreezeSnapshot(*cross_queue), "D12 buffer from another queue without ordering proof is rejected");
+}
+}  // namespace
+
+int main() {
+#ifdef NR_NEXUS_DEV_CONTROL
+  std::cout << "Standalone camera source fixture mode DEV\n";
+#else
+  std::cout << "Standalone camera source fixture mode ordinary\n";
+#endif
+  TestD11Immediate();
+  TestDrawSelectionAndPhase();
+  TestAlternatingDepthAttachments();
+  TestDepthResourceLifetime();
+  TestDeferredD11();
+  TestD12ExecutionAndNativeDepth();
+  TestD12FiniteBufferProvenance();
+  std::cout << "Standalone camera source contracts: " << checks << " checks, " << failures << " failures\n";
+  return failures == 0 ? 0 : 1;
+}
