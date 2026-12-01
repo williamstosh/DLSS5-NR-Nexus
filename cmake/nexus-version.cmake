@@ -89,7 +89,10 @@ function(nr_nexus_apply_version)
       "$<TARGET_FILE_DIR:dlss5>/nexus-temporal/"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
       "${nexus_root}/.local/temporal/fidelityfx-v1.1.4/PrebuiltSignedDLL/amd_fidelityfx_dx12.dll"
-      "$<TARGET_FILE_DIR:dlss5>/nexus-temporal/nexus-ffx-dx12.dll")
+      "$<TARGET_FILE_DIR:dlss5>/nexus-temporal/nexus-ffx-dx12.dll"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${nexus_root}/.local/temporal/nvidia-dlss-sr-v310.9.16/lib/Windows_x86_64/rel/nvngx_dlss.dll"
+      "$<TARGET_FILE_DIR:dlss5>/nvngx_dlss.dll")
   message(STATUS "NR Nexus: v${nexus_version}; loader: renodx-dlss5.addon64")
 endfunction()
 

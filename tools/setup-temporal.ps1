@@ -39,7 +39,7 @@ if ($ngxHeaders.Count -ne 1 -or $ngxHeaders[0].commit -cne $lock.nvidia_ngx.comm
     $ngxHeaders[0].repository -cne $lock.nvidia_ngx.repository) {
     throw 'The NVIDIA NGX link libraries and host SDK headers must use the same pinned source.'
 }
-$sdks = @($lock.fidelityfx, $lock.intel_xess, $lock.nvidia_ngx)
+$sdks = @($lock.fidelityfx, $lock.intel_xess, $lock.nvidia_ngx, $lock.dlss_sr)
 
 function Test-InputHash {
     param([string]$Path, [string]$SHA256)

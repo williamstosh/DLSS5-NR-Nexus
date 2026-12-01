@@ -108,6 +108,7 @@ foreach ($taskTemporalLicense in $taskTemporalLock.licenses) {
 }
 $taskTemporalSummary = [ordered]@{
     FidelityFX = [ordered]@{Version = $taskTemporalLock.fidelityfx.version; Commit = $taskTemporalLock.fidelityfx.commit}
+    DlssSR = [ordered]@{Version = $taskTemporalLock.dlss_sr.version; Commit = $taskTemporalLock.dlss_sr.commit}
     RuntimePackages = @($taskTemporalLock.packages | Select-Object id, version)
     Depth = [ordered]@{Model = $taskTemporalLock.depth.name; SourceCommit = $taskTemporalLock.depth.source_commit;
         WeightsSHA256 = $taskTemporalLock.depth.weights.sha256; GraphSHA256 = $taskTemporalLock.depth.graph.sha256;

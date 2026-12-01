@@ -138,6 +138,8 @@ try {
     }
     $taskTemporalSummary = Read-ZipText 'nexus-temporal/DEPENDENCIES.json' | ConvertFrom-Json
     Assert-Test ($taskTemporalSummary.FidelityFX.Commit -ceq $taskTemporalLock.fidelityfx.commit -and
+        $taskTemporalSummary.DlssSR.Commit -ceq $taskTemporalLock.dlss_sr.commit -and
+        $taskTemporalSummary.DlssSR.Version -ceq $taskTemporalLock.dlss_sr.version -and
         $taskTemporalSummary.Depth.GraphSHA256 -ieq $taskTemporalLock.depth.graph.sha256 -and
         $taskTemporalSummary.VisualCRuntime -ceq $taskTemporalLock.msvc.version) 'Temporal source metadata mismatch.'
     $taskCompanionStream = $taskZip.GetEntry($taskCompanionName).Open()

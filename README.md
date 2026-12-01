@@ -44,7 +44,7 @@ The Witcher 3 — Velen · Crookback Bog
 <a id="en-features"></a>
 ### What makes Nexus different
 
-This page describes the features in v0.7.0. See the guide for compatibility conditions on specific combinations.
+This page describes the features in v0.8.0. See the guide for compatibility conditions on specific combinations.
 
 | Feature | What you can use it for |
 | --- | --- |
@@ -74,13 +74,13 @@ The interface offers **15 languages and seven themes**, with automatic ReShade l
 <a id="en-install"></a>
 ### Download, install and use
 
-**[Download v0.7.0 (Windows x64 ZIP)](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.7.0)** · **[View latest stable release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)**
+**[Download v0.8.0 (Windows x64 ZIP)](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.0)** · **[View latest stable release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)**
 
-This page covers **v0.7.0**. Download the ZIP and matching `.zip.sha256` from the [release page](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.7.0), which also contains the Release Notes. GitHub's **Source code** ZIP is source, not the add-on installation package.
+This page covers **v0.8.0**. Download the ZIP and matching `.zip.sha256` from the [release page](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.0), which also contains the Release Notes. GitHub's **Source code** ZIP is source, not the add-on installation package.
 
 **Requirements:** Windows x64; [ReShade with full add-on support](https://reshade.me/), compatible with
 **ReShade API 18**; a legally obtained compatible NVIDIA **`nvngx_dlssnr.dll`**;
-and a GPU and driver supported by that runtime. The v0.7.0 package includes the nexus-temporal companion folder. ReShade and the NVIDIA NR runtime are supplied separately. The interface, translations and shaders are embedded in the add-on.
+and a GPU and driver supported by that runtime. The v0.8.0 package includes the nexus-temporal companion folder and NVIDIA DLSS SR runtime for Nexus DLAA. ReShade and the NVIDIA NR runtime are supplied separately. The interface, translations and shaders are embedded in the add-on.
 
 For a first installation, use the third-party **RHI** tool to prepare ReShade and the runtime, then install Nexus separately. RHI is maintained by its upstream project. See [detailed/manual installation](docs/USER_GUIDE.md#en-install) or the [official RHI guide](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md). Full add-on ReShade and injection tools can trigger anti-cheat; use them only in single-player environments that allow these modifications.
 
@@ -302,7 +302,7 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 <a id="zh-features"></a>
 ### 核心特色
 
-本页介绍 v0.7.0 的功能；特殊组合的兼容性条件见指南。
+本页介绍 v0.8.0 的功能；特殊组合的兼容性条件见指南。
 
 | 能力 | 玩家用途 |
 | --- | --- |
@@ -332,11 +332,11 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 <a id="zh-install"></a>
 ### 下载、安装与使用
 
-**v0.7.0**：[Windows x64 插件 ZIP、SHA-256 与 Release Notes](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.7.0)。在版本页面下载 ZIP 和对应的 `.zip.sha256`。GitHub 的 **Source code** ZIP 是源码，不是安装包。
+**v0.8.0**：[Windows x64 插件 ZIP、SHA-256 与 Release Notes](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.0)。在版本页面下载 ZIP 和对应的 `.zip.sha256`。GitHub 的 **Source code** ZIP 是源码，不是安装包。
 
 **需要：** Windows x64、兼容 **ReShade API 18** 的[完整 Add-on 支持版 ReShade](https://reshade.me/)、
 合法取得的兼容 NVIDIA **`nvngx_dlssnr.dll`**，以及该 Runtime 支持的显卡和驱动。
-v0.7.0 安装包包含 nexus-temporal 配套文件夹；ReShade 和 NVIDIA NR Runtime 需另行准备；界面、翻译和着色器已编入插件。
+v0.8.0 安装包包含 nexus-temporal 配套文件夹；ReShade 和 NVIDIA NR Runtime 需另行准备；界面、翻译和着色器已编入插件。
 
 推荐新手用第三方工具 **RHI** 准备 ReShade 和 Runtime，再单独安装 Nexus；RHI 由其上游维护。[详细安装／手动安装](docs/USER_GUIDE.md#zh-install)与 [RHI 官方教程](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)可供查阅。完整 Add-on ReShade 与注入工具可能触发反作弊，请仅在允许相关修改的单机环境使用。
 

@@ -4552,6 +4552,21 @@
       }
     ]
   },
+  "dlss_sr": {
+    "version": "310.9.16",
+    "commit": "9981c6350dc58c0ce21f024fd65e31e851c31689",
+    "repository": "https://github.com/NVIDIA/DLSS.git",
+    "raw_url": "https://raw.githubusercontent.com/NVIDIA/DLSS",
+    "directory": "nvidia-dlss-sr-v310.9.16",
+    "files": [
+      {
+        "path": "lib/Windows_x86_64/rel/nvngx_dlss.dll",
+        "sha256": "D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E",
+        "git_blob": "23c4672e4a31ef303e8f98ff4f0d146bd1718ccf",
+        "pe_version": "310.9.16.0"
+      }
+    ]
+  },
   "packages": [
     {
       "id": "Microsoft.ML.OnnxRuntime.DirectML",
@@ -4620,6 +4635,11 @@
     "torchvision": "0.24.1+cpu"
   },
   "redistributables": [
+    {
+      "source": "nvidia-dlss-sr-v310.9.16/lib/Windows_x86_64/rel/nvngx_dlss.dll",
+      "package": "nvngx_dlss.dll",
+      "sha256": "D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E"
+    },
     {
       "source": "intel-xess-v3.0.2/bin/libxess_fg.dll",
       "package": "nexus-temporal/libxess_fg.dll",
@@ -4703,6 +4723,11 @@
     ]
   },
   "licenses": [
+    {
+      "source": "third_party/temporal/NVIDIA-DLSS-SR/LICENSE.txt",
+      "package": "licenses/temporal/NVIDIA-DLSS-SR/LICENSE.txt",
+      "sha256": "D4216E39EBEF5F9B50A6712EBB37BEEB5379862A67733A9999C651F21592AAF0"
+    },
     {
       "source": "third_party/temporal/IntelXeSS/LICENSE.txt",
       "package": "licenses/temporal/IntelXeSS/LICENSE.txt",

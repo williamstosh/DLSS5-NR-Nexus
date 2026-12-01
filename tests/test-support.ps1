@@ -385,6 +385,8 @@ function Get-TestTemporalRuntimeInputs {
     $lock = Get-Content -LiteralPath (Join-Path $Root 'host/temporal-lock.json') -Raw | ConvertFrom-Json
     $depot = Join-Path $Root '.local/temporal'
     foreach ($entry in $lock.redistributables) {
+        # Native fixtures inject their own explicitly identified SR input.
+        if ($entry.package -ceq 'nvngx_dlss.dll') { continue }
         if ($entry.package -notmatch '^nexus-temporal/[a-zA-Z0-9_.-]+$' -or $entry.sha256 -notmatch '^[A-Fa-f0-9]{64}$') {
             throw 'Invalid locked temporal fixture entry.'
         }

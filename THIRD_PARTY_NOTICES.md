@@ -245,6 +245,17 @@ translated. PyTorch, torchvision, ONNX, OpenCV and their exporter environment
 are build tools only; their binaries are not included in the player package.
 No Maxine VFG runtime or model is included.
 
+### NVIDIA DLSS Super Resolution runtime for Nexus DLAA
+
+The release includes the unmodified Windows x64 `nvngx_dlss.dll` from the
+[NVIDIA DLSS SDK v310.9.16](https://github.com/NVIDIA/DLSS/tree/9981c6350dc58c0ce21f024fd65e31e851c31689).
+Copyright NVIDIA Corporation. NVIDIA DLSS and NVIDIA NGX are NVIDIA technologies.
+The binary is distributed only as part of NR Nexus, under the
+[NVIDIA RTX SDKs License](https://github.com/NVIDIA/DLSS/blob/9981c6350dc58c0ce21f024fd65e31e851c31689/LICENSE.txt),
+not under the project's MIT license; a copy is included in the package at
+`licenses/temporal/NVIDIA-DLSS-SR/LICENSE.txt`. The separate NVIDIA NR runtime
+(`nvngx_dlssnr.dll`) is not included.
+
 ### Optional NVIDIA Optical Flow
 
 Microsoft Direct3D 12 declarations from the NVIDIA Optical Flow SDK 5.0
