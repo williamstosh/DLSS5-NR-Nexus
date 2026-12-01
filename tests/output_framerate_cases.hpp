@@ -107,6 +107,35 @@ void RunOutputFramerateCases(const Check& check) {
         "a fresh contiguous physical sequence replaces the previous display rate");
   }
   {
+    rate::NativeDisplayCadence display;
+    // Each new present ordinal has a matching refresh pair, but several
+    // adjacent ordinals refer to an already reported display instant.
+    constexpr int64_t qpc_hz = 10'000'000, tick = 125'000;
+    uint32_t ordinal = 6000;
+    for (uint32_t i = 0; i <= 40; ++i) {
+      const auto time = qpc_hz + static_cast<int64_t>(i) * tick;
+      const auto refresh = 9000u + i;
+      display.Observe({++ordinal, refresh, refresh, time}, time + 100, qpc_hz);
+      if (i % 4 == 0) {
+        const auto measured_ns = display.samples.measured_ns;
+        display.Observe({++ordinal, refresh, refresh, time}, time + 200, qpc_hz);
+        check(display.samples.measured_ns == measured_ns,
+            "an advancing DXGI ordinal with the same paired clock is not a new timed frame");
+      }
+    }
+    const auto now = qpc_hz + 40 * tick + 500;
+    check(std::abs(display.Read(now, qpc_hz) - 80.) < .001 && display.samples.measured_ns == 1'500'000'000,
+        "continuous distinct display clocks yield fresh true rate despite aliased ordinals");
+    const auto fresh = display.samples.measured_ns;
+    display.Observe({ordinal + 2, 9040, 9040, qpc_hz + 40 * tick}, now + 100, qpc_hz);
+    display.Observe({ordinal + 3, 9041, 9041, qpc_hz + 41 * tick}, now + tick, qpc_hz);
+    check(display.samples.measured_ns == fresh && display.samples.anchor_ns == 1'512'500'000,
+        "a missing ordinal still re-anchors even when the next seen ordinal is aliased");
+    display.Observe({ordinal + 4, 9039, 9039, qpc_hz + 39 * tick}, now + 2 * tick, qpc_hz);
+    check(display.Read(now + 2 * tick, qpc_hz) == 0.,
+        "a true paired clock rollback revokes existing display FPS");
+  }
+  {
     constexpr int64_t lag = 100'000'000;
     const rate::OutputIdentity output{.swapchain = 1, .device = 2, .view = 3, .generation = 4};
     rate::MonitorPresenterSample sample{.output = output, .configuration = 7, .read_ns = start};

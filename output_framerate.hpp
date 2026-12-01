@@ -146,7 +146,7 @@ struct NativeDisplayStamp {
 // refresh IDs match. Missing presents cannot be filled with submitted IDs.
 struct NativeDisplayCadence {
   PresenterCadence::Counter samples;
-  uint32_t last_refresh = 0;
+  uint32_t last_present = 0, last_refresh = 0;
 
   static int64_t ClockNs(int64_t counter, int64_t frequency) {
     if (counter <= 0 || frequency <= 0) return 0;
@@ -159,7 +159,7 @@ struct NativeDisplayCadence {
 
   void Observe(const NativeDisplayStamp& frame, int64_t now_qpc, int64_t frequency) {
     // The scheduler may move on while the same image remains on screen.
-    if (frame.present != 0 && samples.latest == frame.present) return;
+    if (frame.present != 0 && last_present == frame.present) return;
     if (frame.present == 0 || frame.display_refresh == 0 || frame.display_refresh != frame.clock_refresh
         || frame.clock_qpc <= 0 || frame.clock_qpc > now_qpc || frequency <= 0) {
       // No matched clock for this image. Break the interval, but do not revoke
@@ -169,17 +169,30 @@ struct NativeDisplayCadence {
     }
 
     const auto time_ns = ClockNs(frame.clock_qpc, frequency);
-    if (last_refresh != 0 && (frame.display_refresh <= last_refresh || frame.present < samples.latest
-                             || time_ns <= samples.latest_ns)) {
+    if (last_present != 0 && (frame.present < last_present || frame.display_refresh < last_refresh
+                              || time_ns < samples.latest_ns)) {
       *this = {};
     }
+    const bool skipped = last_present != 0 && frame.present - last_present > 1;
+    last_present = frame.present;
+
+    // DXGI may advance the present ID while both refresh IDs and QPC still
+    // describe the same display instant. Observe its ordinal for continuity,
+    // but neither count it as a timed frame nor discard complete samples.
+    if (last_refresh != 0 && (frame.display_refresh == last_refresh || time_ns == samples.latest_ns)) {
+      if (skipped || frame.display_refresh != last_refresh || time_ns != samples.latest_ns) {
+        samples.anchor_ns = 0;
+      }
+      return;
+    }
+
     last_refresh = frame.display_refresh;
-    if (samples.anchor_ns == 0 || (samples.latest != 0 && frame.present - samples.latest > 1)) {
-      samples.anchor = samples.latest = frame.present;
+    if (samples.anchor_ns == 0 || skipped) {
+      samples.anchor = samples.latest = 0;
       samples.anchor_ns = samples.latest_ns = time_ns;
       return;
     }
-    samples.Observe(frame.present, time_ns, true);
+    samples.Observe(samples.latest + 1, time_ns, true);
   }
 
   double Read(int64_t now_qpc, int64_t frequency) const {
