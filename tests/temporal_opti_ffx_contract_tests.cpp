@@ -133,12 +133,21 @@ int wmain(int count, wchar_t** arguments) {
   ++wrong_source.source_generation;
   if (pair.Matches(wrong_source, app, 6) || pair.Matches(pending->access, app, 7)
       || pair.Matches(pending->access, window_a_new, 6)) return 24;
+  if (!pending->access.SameSdkGeneration(pending->access)) return 25;
+  auto new_sdk = pending->access;
+  ++new_sdk.epoch;
+  if (pending->access.SameSdkGeneration(new_sdk)) return 26;
+  xefg::internal::BridgeSourceSwapchain registration;
+  if (!registration.AcceptTemporalObservation(51, true)) return 27;
+  if (registration.AcceptTemporalObservation(50, true)
+      || registration.AcceptTemporalObservation(52, false) || registration.temporal_observed_attempt != 51) return 28;
+  if (!registration.AcceptTemporalObservation(52, true)) return 29;
   opti::internal::state.configured_native_outputs.clear();
 #if defined(NR_NEXUS_DEV_CONTROL)
   constexpr uint32_t dev = 1;
 #else
   constexpr uint32_t dev = 0;
 #endif
-  std::cout << "PASS temporal opti ffx evidence=CPU+MOCK cases=19 dev=" << dev << '\n';
+  std::cout << "PASS temporal opti ffx evidence=CPU+MOCK cases=24 dev=" << dev << '\n';
   return 0;
 }

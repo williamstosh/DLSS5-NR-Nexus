@@ -155,6 +155,10 @@ struct SourceTemporalAccess {
   uint64_t attempt = 0;
   bool native_guides = false;
 
+  bool SameSdkGeneration(const SourceTemporalAccess& current) const {
+    return Identity() == current.Identity() && output == current.output && queue == current.queue;
+  }
+
   SourceTemporalIdentity Identity() const {
     return {.owner = source_owner, .context = context, .source_generation = source_generation, .context_epoch = epoch};
   }
@@ -654,6 +658,13 @@ struct BridgeSourceSwapchain {
   uint32_t source_present_proxy_entry_depth = 0;
   std::weak_ptr<Context> temporal_context;
   uint64_t temporal_context_epoch = 0;
+  uint64_t temporal_observed_attempt = 0;
+
+  bool AcceptTemporalObservation(uint64_t attempt, bool still_current) {
+    if (!still_current || attempt == 0 || attempt <= temporal_observed_attempt) return false;
+    temporal_observed_attempt = attempt;
+    return true;
+  }
 };
 struct State {
   std::shared_mutex mutex;
@@ -1559,6 +1570,7 @@ struct BridgeSourcePresent : BridgeSourcePresentMapping {
   IDXGISwapChain* borrowed_swapchain = nullptr;
   D3D12ProxyPresentObservation* outer_proxy = nullptr;
   uint32_t proxy_calls = 0;
+  uint64_t temporal_attempt = 0;
   std::shared_ptr<Context> temporal_context;
   SourceTemporalAccess temporal_access;
   SourceTemporalCallbacks temporal_callbacks;
@@ -1607,6 +1619,7 @@ struct BridgeSourcePresent : BridgeSourcePresentMapping {
         }
         if (root == this && registration != nullptr && !test && failure == nullptr) {
           const bool native12 = registration->device12 != nullptr;
+          if (native12) temporal_attempt = next_temporal_attempt.fetch_add(1, std::memory_order_relaxed);
           if (native12 && D3D12ProxyPresentObservation::current != nullptr) {
             outer_proxy = D3D12ProxyPresentObservation::current;
             if (++outer_proxy->source_calls != 1) {
@@ -1658,7 +1671,7 @@ struct BridgeSourcePresent : BridgeSourcePresentMapping {
       if (FAILED(borrowed_swapchain->QueryInterface(IID_PPV_ARGS(&chain)))
           || FAILED(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&color)))) return;
       snapshot.access.backbuffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color.Get()));
-      snapshot.access.attempt = next_temporal_attempt.fetch_add(1, std::memory_order_relaxed);
+      snapshot.access.attempt = temporal_attempt;
       temporal_access = snapshot.access;
       temporal_callbacks = callbacks;
       temporal_feeding = true;
@@ -1691,7 +1704,10 @@ struct BridgeSourcePresent : BridgeSourcePresentMapping {
         if (registration->device12 != nullptr) {
           const auto current_source = state.bridge_swapchains.find(registration->owner);
           const auto current_context = state.contexts.find(context_handle);
-          if (current_source != state.bridge_swapchains.end() && current_source->second == registration) {
+          const bool source_current = current_source != state.bridge_swapchains.end() && current_source->second == registration;
+          const bool context_current = context == nullptr || (current_context != state.contexts.end()
+              && current_context->second == context && context->epoch == epoch);
+          if (registration->AcceptTemporalObservation(temporal_attempt, source_current && context_current)) {
             registration->temporal_context.reset();
             registration->temporal_context_epoch = 0;
             if (status == S_OK && failure == nullptr && proxy_completed && proxy_calls == 1
@@ -1701,10 +1717,10 @@ struct BridgeSourcePresent : BridgeSourcePresentMapping {
               registration->temporal_context = context;
               registration->temporal_context_epoch = epoch;
             }
-          }
-          for (const auto& [handle, candidate] : state.contexts) {
-            if (candidate->proxy_identity == registration->identity || candidate == temporal_context) {
-              candidate->source_native_guides = 0;
+            for (const auto& [handle, candidate] : state.contexts) {
+              if (candidate->proxy_identity == registration->identity || candidate == temporal_context) {
+                candidate->source_native_guides = 0;
+              }
             }
           }
         }
@@ -4054,15 +4070,17 @@ inline SourceTemporalAccess ReadSourceTemporalFeed(uintptr_t owner, IDXGISwapCha
 inline bool ObserveSourceTemporalStatus(const SourceTemporalAccess& access) noexcept {
   try {
     const auto snapshot = internal::FindSourceTemporal(access.source_owner, access.output);
-    if (snapshot.context == nullptr || snapshot.access.context != access.context
-        || snapshot.access.source_generation != access.source_generation || snapshot.context->get_status == nullptr) return false;
+    if (snapshot.context == nullptr || !access.SameSdkGeneration(snapshot.access)
+        || snapshot.context->get_status == nullptr) return false;
     abi::PresentStatus actual{};
     if (snapshot.context->get_status(reinterpret_cast<void*>(access.context), &actual) != 0) return false;
     {
       std::unique_lock lock(internal::state.mutex);
       const auto current = internal::state.contexts.find(reinterpret_cast<void*>(access.context));
-      if (current == internal::state.contexts.end() || current->second != snapshot.context
-          || current->second->output_identity != access.output || current->second->epoch != snapshot.access.epoch) return false;
+      const auto source = internal::state.bridge_swapchains.find(access.source_owner);
+      if (source == internal::state.bridge_swapchains.end() || source->second->generation != access.source_generation
+          || current == internal::state.contexts.end() || current->second != snapshot.context
+          || current->second->output_identity != access.output || current->second->epoch != access.epoch) return false;
       current->second->enabled = actual.enabled != 0;
       if (actual.enabled == 0) {
         current->second->bridge_present_fg_on = false;
