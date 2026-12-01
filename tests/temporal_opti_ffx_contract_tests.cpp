@@ -125,7 +125,7 @@ int wmain(int count, wchar_t** arguments) {
   if (opti::internal::state.owner != nullptr) return 22;
   const auto app = renodx::addons::dlss5::output_framerate::OutputIdentity{
       .swapchain = 0x55, .device = 0x44, .generation = 9};
-  const xefg::ExternalSourceFrame pair{.application_output = app, .application_registration = app,
+  xefg::ExternalSourceFrame pair{.application_output = app, .application_registration = app,
       .backbuffer = pending->access.backbuffer, .application_sequence = 6,
       .sdk = pending->access.Identity(), .sdk_output = pending->access.output, .queue = pending->access.queue};
   if (app == window_a_new || !pair.Matches(pending->access, app, 6)) return 23;
@@ -133,6 +133,26 @@ int wmain(int count, wchar_t** arguments) {
   ++wrong_source.source_generation;
   if (pair.Matches(wrong_source, app, 6) || pair.Matches(pending->access, app, 7)
       || pair.Matches(pending->access, window_a_new, 6)) return 24;
+  if (!pair.Consume() || pair.Consume()) return 30;
+  auto next_application = pair;
+  ++next_application.application_sequence;
+  next_application.consumed = false;
+  if (!next_application.Consume()) return 31;
+  const auto& physical = pending->access;
+  auto observed_source = std::make_shared<xefg::internal::BridgeSourceSwapchain>();
+  observed_source->generation = physical.source_generation;
+  auto observed_context = std::make_shared<xefg::internal::Context>();
+  observed_context->output_identity = physical.output;
+  observed_context->epoch = physical.epoch;
+  observed_context->enabled = true;
+  const auto context_handle = reinterpret_cast<void*>(physical.context);
+  xefg::internal::state.bridge_swapchains.emplace(physical.source_owner, observed_source);
+  xefg::internal::state.contexts.emplace(context_handle, observed_context);
+  if (xefg::SourceTemporalFeedReady(physical) || !xefg::SourceTemporalOutputActive(physical)) return 32;
+  ++observed_context->epoch;
+  if (xefg::SourceTemporalOutputActive(physical)) return 33;
+  xefg::internal::state.contexts.erase(context_handle);
+  xefg::internal::state.bridge_swapchains.erase(physical.source_owner);
   if (!pending->access.SameSdkGeneration(pending->access)) return 25;
   auto new_sdk = pending->access;
   ++new_sdk.epoch;
@@ -148,6 +168,6 @@ int wmain(int count, wchar_t** arguments) {
 #else
   constexpr uint32_t dev = 0;
 #endif
-  std::cout << "PASS temporal opti ffx evidence=CPU+MOCK cases=24 dev=" << dev << '\n';
+  std::cout << "PASS temporal opti ffx evidence=CPU+MOCK cases=28 dev=" << dev << '\n';
   return 0;
 }

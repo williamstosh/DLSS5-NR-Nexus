@@ -171,6 +171,7 @@ struct ExternalSourceFrame {
   SourceTemporalIdentity sdk;
   output_framerate::OutputIdentity sdk_output;
   ID3D12CommandQueue* queue = nullptr;
+  bool consumed = false;
 
   bool Matches(const SourceTemporalAccess& access,
                const output_framerate::OutputIdentity& expected_output, uint64_t sequence) const {
@@ -178,6 +179,12 @@ struct ExternalSourceFrame {
         && backbuffer != 0 && backbuffer == access.backbuffer && sdk == access.Identity()
         && sdk_output == access.output && queue == access.queue;
   }
+  bool Consume() noexcept {
+    if (consumed) return false;
+    consumed = true;
+    return true;
+  }
+
   bool operator==(const ExternalSourceFrame&) const = default;
 };
 using SourceTemporalFeed = bool (*)(const SourceTemporalAccess&, UINT,
@@ -4041,10 +4048,8 @@ inline void ConfigureSourceTemporalFeed(SourceTemporalFeed feed, RetireSourceTem
   internal::state.temporal = {.feed = feed, .ready = ready, .retire = retire, .finish = finish};
 }
 
-inline SourceTemporalAccess ReadSourceTemporalFeed(uintptr_t owner, IDXGISwapChain* application) noexcept {
-  const auto callbacks = internal::SourceCallbacks();
-  if (owner == 0 || application == nullptr || callbacks.ready == nullptr || callbacks.feed == nullptr
-      || internal::stopped.load(std::memory_order_acquire)) return {};
+inline SourceTemporalAccess ReadSourceTemporalAssociation(uintptr_t owner, IDXGISwapChain* application) noexcept {
+  if (owner == 0 || application == nullptr || internal::stopped.load(std::memory_order_acquire)) return {};
   try {
     renodx::utils::directx::NativeFromReShadeProxy(&application);
     const auto native_swapchain = internal::Identity(application);
@@ -4061,10 +4066,26 @@ inline SourceTemporalAccess ReadSourceTemporalFeed(uintptr_t owner, IDXGISwapCha
           || snapshot.context->epoch != snapshot.access.epoch
           || snapshot.context->output_identity != snapshot.access.output) return {};
     }
-    if (callbacks.ready(snapshot.access)) return snapshot.access;
+    return snapshot.access;
   } catch (...) {
   }
   return {};
+}
+
+inline bool SourceTemporalFeedReady(const SourceTemporalAccess& access) noexcept {
+  const auto callbacks = internal::SourceCallbacks();
+  return access.Identity() && callbacks.ready != nullptr && callbacks.feed != nullptr && callbacks.ready(access);
+}
+
+inline bool SourceTemporalOutputActive(const SourceTemporalAccess& access) {
+  if (!access.Identity() || !access.output) return false;
+  std::shared_lock lock(internal::state.mutex);
+  const auto source = internal::state.bridge_swapchains.find(access.source_owner);
+  const auto sdk = internal::state.contexts.find(reinterpret_cast<void*>(access.context));
+  return source != internal::state.bridge_swapchains.end()
+      && source->second->generation == access.source_generation
+      && sdk != internal::state.contexts.end() && sdk->second->output_identity == access.output
+      && sdk->second->epoch == access.epoch && sdk->second->queue.Get() == access.queue && sdk->second->enabled;
 }
 
 inline bool ObserveSourceTemporalStatus(const SourceTemporalAccess& access) noexcept {

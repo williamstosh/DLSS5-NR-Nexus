@@ -379,10 +379,11 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           &identity_size, &application_identity)) || identity_size != sizeof(application_identity)) {
     application_identity = {};
   }
-  const auto provider = (api == reshade::api::device_api::d3d12 && requested && !own_window
-      ? fg::xefg::ReadSourceTemporalFeed(reinterpret_cast<uintptr_t>(swapchain), frontend)
+  const auto provider = (api == reshade::api::device_api::d3d12 && !own_window
+      ? fg::xefg::ReadSourceTemporalAssociation(reinterpret_cast<uintptr_t>(swapchain), frontend)
       : fg::xefg::SourceTemporalAccess{});
-  const auto provider_feed = provider.Identity();
+  const auto provider_feed = (requested && fg::xefg::SourceTemporalFeedReady(provider)
+      ? provider.Identity() : fg::xefg::SourceTemporalIdentity{});
   const auto provider_application_registration = (provider_feed
       ? output_framerate::MatchPresentColorOwner(output, color.handle)
       : output_framerate::OutputIdentity{});
@@ -472,7 +473,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     const bool foreign = OtherFgOwnsTemporalOutput(output);
     auto& actual = stream.temporal_fg_ui;
     actual.current_output = true;
-    const bool provider_active = provider_consumer && fg::xefg::Enabled(provider.output);
+    const bool provider_active = fg::xefg::SourceTemporalOutputActive(provider);
     actual.owner = (provider_active ? panel::Owner::OPTI_XEFG
         : foreign ? (external_xefg ? panel::Owner::OPTI_XEFG
         : external_native ? panel::Owner::GAME : panel::Owner::UNKNOWN)
@@ -1559,6 +1560,9 @@ inline bool SubmitOptiTemporalFrame(const fg::xefg::SourceTemporalAccess& access
           && stream->second.temporal_provider_consumer && !stream->second.temporal_source_pending
           && temporal_guides::Known(stream->second.temporal_source.pair.current)) {
         auto& current = stream->second;
+        // A DO_NOT_WAIT retry can enter the native hook without another
+        // application/FX callback. A prepared frame may only be offered once.
+        if (current.external_source_frame.consumed) return false;
         ticket = current.external_source_frame;
         if (output_framerate::ResolveRegisteredPresentOutput(ticket.application_registration) != ticket.application_output
             || current.temporal_source.pair.current.source.sequence != ticket.application_sequence) {
@@ -1574,6 +1578,8 @@ inline bool SubmitOptiTemporalFrame(const fg::xefg::SourceTemporalAccess& access
                                                                                      : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
           frame.producer_fence = retained.fence.Get();
           frame.producer_value = retained.value;
+          if (!current.external_source_frame.Consume()) return false;
+          ticket = current.external_source_frame;
         }
       }
     }
