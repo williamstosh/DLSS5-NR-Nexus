@@ -2058,7 +2058,7 @@ inline HRESULT CreateIndependentDxgi(
       || request->device_or_queue == nullptr || !temporal_callbacks_active.load(std::memory_order_acquire)
       || !hooks_enabled.load(std::memory_order_relaxed)) return S_FALSE;
   const bool use_xefg = independent_dxgi_backend.load(std::memory_order_relaxed) == 1;
-  const auto report = [&](const char* outcome) {
+  const auto report = [&](const char* outcome, const std::filesystem::path& provider = {}, const char* match = nullptr) {
     if (!use_xefg) return;
     GuardHook([&] {
       const auto& description = *request->description;
@@ -2066,16 +2066,17 @@ inline HRESULT CreateIndependentDxgi(
       message << "Independent XeFG startup: window=" << request->window << ' '
               << description.Width << 'x' << description.Height << " format=" << description.Format
               << " outcome=" << outcome;
+      if (match != nullptr) message << " provider=" << provider.string() << " match=" << match;
       Log(reshade::log::level::info, message.str());
     });
   };
-  const auto decline = [&](Startup reason) {
+  const auto decline = [&](Startup reason, const std::filesystem::path& provider = {}, const char* match = nullptr) {
     if (request->startup != nullptr) *request->startup = {.outcome = reason, .engine = (use_xefg ? 1u : 0u)};
     switch (reason) {
       case Startup::MISSING_COMPONENTS: report("missing_components"); break;
       case Startup::UNSUPPORTED: report("unsupported"); break;
       case Startup::FAILED: report("failed"); break;
-      case Startup::EXTERNAL_PENDING: report("external_path_pending"); break;
+      case Startup::EXTERNAL_PENDING: report("external_path_pending", provider, match); break;
       case Startup::NOT_REQUESTED: report("not_requested"); break;
       default: break;
     }
@@ -2086,26 +2087,33 @@ inline HRESULT CreateIndependentDxgi(
     // An upstream FG provider can reach the native factory through ReShade's
     // trampoline. Its own creation must not acquire a second presenting owner.
     // A provider DLL merely loaded in the process does not claim this call.
-    const auto provider_is_creating = [](const void* address) {
+    const auto creation_provider = [](const void* address) -> std::filesystem::path {
       HMODULE caller = nullptr;
       if (address == nullptr
           || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                 static_cast<LPCWSTR>(address), &caller)) return false;
+                                 static_cast<LPCWSTR>(address), &caller)) return {};
       std::array<wchar_t, MAX_PATH> file{};
       const auto length = GetModuleFileNameW(caller, file.data(), static_cast<DWORD>(file.size()));
-      if (length == 0 || length == file.size()) return false;
-      const auto name = std::filesystem::path(file.data()).filename();
-      return _wcsicmp(name.c_str(), L"libxess_fg.dll") == 0
-             || _wcsicmp(name.c_str(), L"libxess_fg_dx12.dll") == 0
-             || _wcsicmp(name.c_str(), L"nvngx_dlssg.dll") == 0
-             || _wcsicmp(name.c_str(), L"sl.dlss_g.dll") == 0
-             || _wcsicmp(name.c_str(), L"amd_fidelityfx_dx12.dll") == 0
-             || _wcsicmp(name.c_str(), INDEPENDENT_FFX_DX12_DLL) == 0;
+      if (length == 0 || length == file.size()) return {};
+      auto name = std::filesystem::path(file.data()).filename();
+      if (_wcsicmp(name.c_str(), L"libxess_fg.dll") == 0
+          || _wcsicmp(name.c_str(), L"libxess_fg_dx12.dll") == 0
+          || _wcsicmp(name.c_str(), L"nvngx_dlssg.dll") == 0
+          || _wcsicmp(name.c_str(), L"sl.dlss_g.dll") == 0
+          || _wcsicmp(name.c_str(), L"amd_fidelityfx_dx12.dll") == 0
+          || _wcsicmp(name.c_str(), INDEPENDENT_FFX_DX12_DLL) == 0) return name;
+      return {};
     };
-    if (provider_is_creating(request->call_origin)) return decline(Startup::EXTERNAL_PENDING);
+    if (const auto provider = creation_provider(request->call_origin); !provider.empty()) {
+      return decline(Startup::EXTERNAL_PENDING, provider, "direct_call_origin");
+    }
     std::array<void*, 12> stack{};
     const auto depth = CaptureStackBackTrace(1, static_cast<DWORD>(stack.size()), stack.data(), nullptr);
-    if (std::any_of(stack.begin(), stack.begin() + depth, provider_is_creating)) return decline(Startup::EXTERNAL_PENDING);
+    for (auto position = stack.begin(); position != stack.begin() + depth; ++position) {
+      if (const auto provider = creation_provider(*position); !provider.empty()) {
+        return decline(Startup::EXTERNAL_PENDING, provider, "nested_factory_stack");
+      }
+    }
     std::shared_ptr<client::Module> module;
     {
       std::shared_lock lock(client::modules.mutex);
