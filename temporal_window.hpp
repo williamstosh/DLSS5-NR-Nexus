@@ -230,7 +230,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
           {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
           captured.producer_fence, captured.producer_value, nullptr, RequestedTemporalNvof(),
           (estimate ? nullptr : &kStandaloneCameraShader), nullptr, RequestedAmdAnalysisSettings(),
-          &kStandaloneSdkDepthShader, nullptr, estimate);
+          &kStandaloneSdkDepthShader, nullptr, estimate, true);
     };
     if (estimate) {
       submit();
@@ -1483,7 +1483,7 @@ inline bool PrepareIndependentWindow(
                                         (!estimate && stream.temporal_frontend != 0 && stream.temporal_frontend ==
                                              standalone_xefg_frontend.load(std::memory_order_acquire)
                                          && !stream.temporal_media_source.associated ? &kStandaloneCameraShader : nullptr),
-                                        nullptr, RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, nullptr, estimate);
+                                        nullptr, RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, nullptr, estimate, true);
   }
   const bool prepared = FillTemporalWindowFrame(&stream, *delivery, frame, standalone_xefg);
   if (prepared && frame->enabled && frame->motion != nullptr
@@ -1801,6 +1801,8 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
             || estimated.standalone_estimate.reference_sequence == 0 || !map_inputs()) return;
         inputs->guides_fence = estimated.fence.Get();
         inputs->guides_value = estimated.value;
+        inputs->depth.producer_fence = estimated.standalone_depth_fence.Get();
+        inputs->depth.producer_value = estimated.standalone_depth_value;
         inputs->estimate_reference_sequence = estimated.standalone_estimate.reference_sequence;
       }
       std::ranges::fill(inputs->camera.view, 0.f);

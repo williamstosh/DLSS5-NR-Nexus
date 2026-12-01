@@ -190,6 +190,7 @@
         ["temporal_window.hpp", "inline void ResolveStandaloneXeFGInputs("],
         ["temporal_window.hpp", "inline bool CanEstimateStandaloneFrame("],
         ["temporal/backend.cpp", "NexusTemporalEnqueueStandaloneEstimateDx12("],
+        ["temporal/backend.cpp", "NexusTemporalEnqueueStandaloneEstimateAfterDx12("],
         ["temporal/depth.hpp", "bool RunQueued("],
         ["shaders/temporal_guides.cs_6_2.hlsl", "void WriteXeFGDeviceDepth("],
         ["temporal/standalone_xefg_present_adapter.hpp", "const bool reference_mismatch ="],

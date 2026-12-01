@@ -309,6 +309,16 @@ struct StandaloneEstimatedGuidesDx12 {
 using EnableStandaloneEstimateDx12Fn = void (*)(void*, ID3D12CommandQueue*) noexcept;
 using EnqueueStandaloneEstimateDx12Fn = bool (*)(void*, const FrameDx12*, StandaloneEstimatedGuidesDx12*) noexcept;
 
+// The optional compute path waits for the packed input on its own queue.
+// Even a failed inference can queue work that the caller must fence.
+struct StandaloneEstimateInputDx12 {
+  ID3D12Fence* fence = nullptr;
+  uint64_t value = 0;
+  bool queued = false;
+};
+using EnqueueStandaloneEstimateAfterDx12Fn = bool (*)(
+    void*, const FrameDx12*, StandaloneEstimateInputDx12*, StandaloneEstimatedGuidesDx12*) noexcept;
+
 struct SubmittedDx12 {
   ID3D12Fence* fence = nullptr;
   uint64_t value = 0;

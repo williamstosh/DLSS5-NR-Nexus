@@ -39,6 +39,7 @@ struct Module {
   RecordWithMotionSourceDx12Fn record_motion_source = nullptr;
   EnableStandaloneEstimateDx12Fn enable_standalone_estimate = nullptr;
   EnqueueStandaloneEstimateDx12Fn enqueue_standalone_estimate = nullptr;
+  EnqueueStandaloneEstimateAfterDx12Fn enqueue_standalone_estimate_after = nullptr;
   StageNvofDx12Fn stage_nvof = nullptr;
   StageNvofTunedDx12Fn stage_nvof_tuned = nullptr;
   StageNvofWithAnalysisDx12Fn stage_nvof_analysis = nullptr;
@@ -134,6 +135,8 @@ inline void Load() {
       symbol("NexusTemporalEnableStandaloneEstimateDx12"));
   candidate->enqueue_standalone_estimate = reinterpret_cast<EnqueueStandaloneEstimateDx12Fn>(
       symbol("NexusTemporalEnqueueStandaloneEstimateDx12"));
+  candidate->enqueue_standalone_estimate_after = reinterpret_cast<EnqueueStandaloneEstimateAfterDx12Fn>(
+      symbol("NexusTemporalEnqueueStandaloneEstimateAfterDx12"));
   candidate->enable_camera_with_device_identity = reinterpret_cast<EnableCameraWithDeviceIdentityDx12Fn>(
       symbol("NexusTemporalEnableCameraWithDeviceIdentityDx12"));
   candidate->enable_camera_with_depth_domain = reinterpret_cast<EnableCameraWithDepthDomainDx12Fn>(
@@ -314,6 +317,8 @@ struct Delivery {
   MotionSourceDx12 motion_source = MotionSourceDx12::UNAVAILABLE;
   bool standalone_estimate_requested = false;
   StandaloneEstimatedGuidesDx12 standalone_estimate;
+  Microsoft::WRL::ComPtr<ID3D12Fence> standalone_depth_fence;
+  uint64_t standalone_depth_value = 0;
   AmdAnalysisUse amd_analysis;
 
   bool HasGuides(uint64_t generation, uint64_t sequence) const {
@@ -342,6 +347,8 @@ struct GuideSubmission {
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
   Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+  Microsoft::WRL::ComPtr<ID3D12CommandQueue> depth_queue;
+  bool tried_depth_queue = false;
   struct Slot {
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands;
@@ -350,6 +357,9 @@ struct GuideSubmission {
     Microsoft::WRL::ComPtr<ID3D12Fence> input_fence;
     SubmittedDx12 pending_commit;
     uint64_t fence_value = 0;
+    ReadPoint depth_done;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> depth_queue;
+    bool depth_needs_signal = false;
     Microsoft::WRL::ComPtr<ID3D12Device> retirement_device;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> retirement_queue;
     Microsoft::WRL::ComPtr<ID3D12Fence> retirement_fence;
@@ -363,6 +373,17 @@ struct GuideSubmission {
         pending_commit = {};
       }
       return true;
+    }
+
+    bool SealDepthTail() noexcept {
+      if (!depth_needs_signal) return true;
+      if (FAILED(depth_queue->Signal(depth_done.fence.Get(), depth_done.value))) return false;
+      depth_needs_signal = false;
+      return true;
+    }
+
+    bool DepthComplete() const noexcept {
+      return !depth_done || (!depth_needs_signal && depth_done.fence->GetCompletedValue() >= depth_done.value);
     }
   };
   std::array<std::unique_ptr<Slot>, RING_SIZE> slots;
@@ -386,13 +407,12 @@ struct GuideSubmission {
     WaitForRetirement();
     if (fence == nullptr) return;
     const auto completed = fence->GetCompletedValue();
-    if (completed == UINT64_MAX || (signaled == submitted && completed >= submitted)
-        || FAILED(device->GetDeviceRemovedReason())) return;
+    if (completed == UINT64_MAX || FAILED(device->GetDeviceRemovedReason())) return;
     // Move the existing slot ownership. The destructor need not allocate
     // to keep an unfenced Execute and its producer alive.
     std::unique_ptr<Slot> pending;
     for (auto& slot : slots) {
-      if (slot != nullptr && slot->fence_value > std::min(completed, signaled)) {
+      if (slot != nullptr && (slot->fence_value > std::min(completed, signaled) || !slot->DepthComplete())) {
         slot->retirement_device = device;
         slot->retirement_queue = queue;
         slot->retirement_fence = fence;
@@ -421,7 +441,8 @@ struct GuideSubmission {
         slot->retirement_needs_signal = false;
         completed = slot->retirement_fence->GetCompletedValue();
       }
-      if (!slot->retirement_needs_signal && completed >= slot->fence_value) continue;
+      slot->SealDepthTail();
+      if (!slot->retirement_needs_signal && completed >= slot->fence_value && slot->DepthComplete()) continue;
       slot->next_retired = std::move(pending);
       pending = std::move(slot);
     }
@@ -441,6 +462,11 @@ struct GuideSubmission {
     if (const auto completed = fence->GetCompletedValue(); completed != UINT64_MAX && completed < signaled) {
       fence->SetEventOnCompletion(signaled, nullptr);
     }
+    for (const auto& slot : slots) {
+      if (slot != nullptr && slot->SealDepthTail() && !slot->DepthComplete()) {
+        slot->depth_done.fence->SetEventOnCompletion(slot->depth_done.value, nullptr);
+      }
+    }
   }
 
   void RetireCompleted(Delivery* delivery) {
@@ -448,15 +474,21 @@ struct GuideSubmission {
     SealTail();
     const auto completed = fence->GetCompletedValue();
     for (auto& slot : slots) {
-      if (slot != nullptr && (completed == UINT64_MAX || (slot->fence_value <= signaled && slot->fence_value <= completed))) {
+      if (slot != nullptr && (completed == UINT64_MAX
+          || (slot->fence_value <= std::min(signaled, completed) && slot->SealDepthTail() && slot->DepthComplete()))) {
         slot->source.reset();
         slot->inputs = {};
         slot->input_fence.Reset();
         slot->pending_commit = {};
         slot->fence_value = 0;
+        slot->depth_done.value = 0;
+        slot->depth_queue.Reset();
+        slot->depth_needs_signal = false;
       }
     }
-    if (delivery != nullptr && delivery->fence.Get() == fence.Get() && completed >= delivery->value) {
+    if (delivery != nullptr && delivery->fence.Get() == fence.Get() && completed >= delivery->value
+        && (delivery->standalone_depth_fence == nullptr
+            || delivery->standalone_depth_fence->GetCompletedValue() >= delivery->standalone_depth_value)) {
       *delivery = {};
     }
   }
@@ -466,19 +498,25 @@ struct GuideSubmission {
               const MediaTicketDx12* media = nullptr, const NvofOptionDx12& nvof = {},
               const Shader* camera = nullptr, const SceneEditDx12* edit = nullptr,
               AmdAnalysisSettings amd_settings = {}, const Shader* camera_depth_domain = nullptr,
-              ReadPoint* read_point = nullptr, bool standalone_estimate = false) {
+               ReadPoint* read_point = nullptr, bool standalone_estimate = false, bool parallel_depth = false) {
     if (read_point != nullptr) *read_point = {};
     if (owner == nullptr || frame.color == nullptr || delivery == nullptr) return false;
     CollectRetired();
     if (queue != nullptr && queue.Get() != owner) {
       RetireCompleted(delivery);
       const auto completed = fence->GetCompletedValue();
-      if (completed != UINT64_MAX && (signaled != submitted || completed < submitted)) return false;
+      if (completed != UINT64_MAX && (signaled != submitted || completed < submitted
+          || std::ranges::any_of(slots, [](const auto& slot) { return slot != nullptr && !slot->DepthComplete(); }))) {
+        return false;
+      }
       slots = {};
+      depth_queue.Reset();
+      tried_depth_queue = false;
       fence.Reset();
       queue.Reset();
       device.Reset();
       submitted = signaled = 0;
+      *delivery = {};
     }
     if (queue == nullptr) {
       if (FAILED(owner->GetDevice(IID_PPV_ARGS(&device)))) return false;
@@ -492,7 +530,8 @@ struct GuideSubmission {
     if (!SealTail()) return false;
     const auto completed = fence->GetCompletedValue();
     auto& ring_slot = slots[submitted % slots.size()];
-    if (completed == UINT64_MAX || (ring_slot != nullptr && completed < ring_slot->fence_value)) return false;
+    if (completed == UINT64_MAX || (ring_slot != nullptr && (completed < ring_slot->fence_value
+        || !ring_slot->SealDepthTail() || !ring_slot->DepthComplete()))) return false;
     if (ring_slot == nullptr) {
       auto created = std::make_unique<Slot>();
       if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&created->allocator)))
@@ -503,6 +542,8 @@ struct GuideSubmission {
     }
     auto& slot = *ring_slot;
     if (FAILED(slot.allocator->Reset()) || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) return false;
+    slot.depth_done.value = 0;
+    slot.depth_queue.Reset();
     const auto desc = frame.color->GetDesc();
     const auto& current = delivery->context;
     const bool body_only = frame.media_body.sample != 0;
@@ -519,8 +560,18 @@ struct GuideSubmission {
     if (camera != nullptr && !body_only) producer->EnableCamera(*camera, camera_depth_domain);
     const bool estimate_available = standalone_estimate && producer->native != nullptr
         && producer->module->enable_standalone_estimate != nullptr && producer->module->enqueue_standalone_estimate != nullptr;
+    ID3D12CommandQueue* compute_depth_queue = nullptr;
     if (estimate_available) {
-      producer->module->enable_standalone_estimate(producer->native, queue.Get());
+      if (parallel_depth && !tried_depth_queue && producer->module->enqueue_standalone_estimate_after != nullptr) {
+        tried_depth_queue = true;
+        const D3D12_COMMAND_QUEUE_DESC desc{.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE, .NodeMask = queue->GetDesc().NodeMask};
+        if (SUCCEEDED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&depth_queue)))) {
+          depth_queue->SetName(L"XeFG estimated depth");
+        }
+      }
+      compute_depth_queue = depth_queue.Get();
+      producer->module->enable_standalone_estimate(producer->native,
+          compute_depth_queue != nullptr ? compute_depth_queue : queue.Get());
     }
     frame.commands = slot.commands.Get();
     frame.slot = static_cast<uint32_t>(submitted % slots.size());
@@ -561,8 +612,9 @@ struct GuideSubmission {
     ID3D12CommandList* lists[]{slot.commands.Get()};
     queue->ExecuteCommandLists(1, lists);
     StandaloneEstimatedGuidesDx12 estimated_guides;
-    if (estimate_available && (motion_source == MotionSourceDx12::AMD_ESTIMATED
-                               || motion_source == MotionSourceDx12::NV_ESTIMATED)) {
+    const bool estimated_motion = estimate_available && (motion_source == MotionSourceDx12::AMD_ESTIMATED
+                                                         || motion_source == MotionSourceDx12::NV_ESTIMATED);
+    if (estimated_motion && compute_depth_queue == nullptr) {
       slot.source->module->enqueue_standalone_estimate(slot.source->native, &frame, &estimated_guides);
     }
     slot.fence_value = ++submitted;
@@ -592,6 +644,33 @@ struct GuideSubmission {
     if (!body_only) {
       slot.source->module->commit(slot.source->native, &commit);
     }
+    delivery->standalone_depth_fence.Reset();
+    delivery->standalone_depth_value = 0;
+    if (estimated_motion && compute_depth_queue != nullptr) {
+      if (slot.depth_done.fence == nullptr) {
+        device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&slot.depth_done.fence));
+      }
+      if (slot.depth_done.fence != nullptr) {
+        // The graphics queue is already free to use M and the NR inputs.
+        // The next pack on this queue is also ordered after prior XeFG tags.
+        StandaloneEstimateInputDx12 input{.fence = fence.Get(), .value = submitted};
+        const bool estimated = slot.source->module->enqueue_standalone_estimate_after(
+            slot.source->native, &frame, &input, &estimated_guides);
+        if (input.queued) {
+          slot.depth_done.value = submitted;
+          slot.depth_queue = compute_depth_queue;
+          slot.depth_needs_signal = true;
+          if (slot.SealDepthTail() && estimated) {
+            delivery->standalone_depth_fence = slot.depth_done.fence;
+            delivery->standalone_depth_value = slot.depth_done.value;
+          } else {
+            estimated_guides = {};
+          }
+        } else {
+          estimated_guides = {};
+        }
+      }
+    }
     delivery->guides = output;
     delivery->native_depth = frame.native_depth != nullptr;
     delivery->native_depth_inverted = frame.native_depth_inverted;
@@ -615,6 +694,8 @@ struct GuideSubmission {
     device.Swap(other.device);
     queue.Swap(other.queue);
     fence.Swap(other.fence);
+    depth_queue.Swap(other.depth_queue);
+    std::swap(tried_depth_queue, other.tried_depth_queue);
     slots.swap(other.slots);
     std::swap(submitted, other.submitted);
     std::swap(signaled, other.signaled);
