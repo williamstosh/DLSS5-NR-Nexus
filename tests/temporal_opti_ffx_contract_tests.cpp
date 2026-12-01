@@ -208,11 +208,25 @@ int wmain(int count, wchar_t** arguments) {
   pending_stock = nullptr;
   stock.reset();
   if (native_stock_calls != 1 || local_releases != 1 || vendor_destroys != 0) return 40;
+  auto unfenced = std::make_shared<opti::internal::Owner>();
+  unfenced->access.source_owner = 10;
+  unfenced->pending_slot = 0;
+  unfenced->signaled = 2;
+  unfenced->CompleteTail(E_FAIL, 3);
+  unfenced->pending_slot = UINT32_MAX;
+  opti::internal::state.owner = unfenced;
+  if (!unfenced->retired || unfenced->unfenced_tail != 3 || unfenced->signaled != 2
+      || opti::internal::RetireOwner(10, false) || opti::internal::state.owner != unfenced) return 41;
+  unfenced->pending_slot = 0;
+  unfenced->CompleteTail(S_OK, 3);
+  unfenced->pending_slot = UINT32_MAX;
+  unfenced->unfenced_tail = 0;
+  if (!opti::internal::RetireOwner(10, false) || opti::internal::state.owner != nullptr) return 42;
 #if defined(NR_NEXUS_DEV_CONTROL)
   constexpr uint32_t dev = 1;
 #else
   constexpr uint32_t dev = 0;
 #endif
-  std::cout << "PASS temporal opti ffx evidence=CPU+MOCK cases=35 dev=" << dev << '\n';
+  std::cout << "PASS temporal opti ffx evidence=CPU+MOCK cases=37 dev=" << dev << '\n';
   return 0;
 }

@@ -177,12 +177,48 @@ struct Owner {
   uint64_t sequence = 0, signaled = 0;
   uint32_t next_slot = 0, pending_slot = UINT32_MAX;
   uint64_t pending_attempt = 0;
+  uint64_t unfenced_tail = 0;
   DestroyGeneratorDx12Fn destroy = nullptr;
   DestroyGeneratorDx12Fn release_revoked = nullptr;
   std::atomic_bool effect_revoked{false};
   bool retired = false;
 
+  void CompleteTail(HRESULT result, uint64_t value) {
+    if (SUCCEEDED(result)) {
+      signaled = value;
+      slots[pending_slot].consumed = value;
+    } else {
+      unfenced_tail = value;
+      retired = true;
+    }
+  }
+
+  bool RecoverTail() {
+    if (unfenced_tail == 0) return true;
+    if (device != nullptr && FAILED(device->GetDeviceRemovedReason())) {
+      unfenced_tail = 0;
+      return true;
+    }
+    if (queue == nullptr || fence == nullptr || FAILED(queue->Signal(fence.Get(), unfenced_tail))) return false;
+    signaled = std::exchange(unfenced_tail, 0);
+    return true;
+  }
+
   ~Owner() {
+    if (unfenced_tail != 0 && (device == nullptr || SUCCEEDED(device->GetDeviceRemovedReason()))) {
+      // Teardown has no proven queue tail. Keep the GPU operands and
+      // generator wrapper referenced until the process tears down.
+      for (auto& slot : slots) {
+        slot.allocator.Detach();
+        slot.commands.Detach();
+        for (auto& input : slot.inputs) input.Detach();
+        slot.scratch.Detach();
+      }
+      fence.Detach();
+      queue.Detach();
+      device.Detach();
+      return;
+    }
     if (fence != nullptr && signaled != 0 && fence->GetCompletedValue() < signaled) {
       if (const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
           event != nullptr) {
@@ -227,21 +263,22 @@ inline std::recursive_mutex calls;
 inline std::unordered_map<void*, EffectBinding> observed_effects;
 inline uint64_t effect_lifetime = 0;
 
-inline void RetireOwner(uintptr_t source_owner, bool wait_for_pending = true) noexcept {
+inline bool RetireOwner(uintptr_t source_owner, bool wait_for_pending = true) noexcept {
   try {
     const std::lock_guard operation(calls);
     std::shared_ptr<Owner> removed;
     {
       std::shared_lock lock(state.mutex);
       if (state.owner == nullptr || (source_owner != 0 && state.owner->access.source_owner != source_owner))
-        return;
+        return true;
       removed = state.owner;
     }
     std::unique_lock lock(removed->mutex);
     removed->retired = true;
-    if (!wait_for_pending && removed->pending_slot != UINT32_MAX) return;
+    if (!wait_for_pending && removed->pending_slot != UINT32_MAX) return false;
     removed->finished.wait(lock,
                            [&] { return removed->pending_slot == UINT32_MAX; });
+    if (!removed->RecoverTail()) return false;
     lock.unlock();
     {
       std::unique_lock state_lock(state.mutex);
@@ -250,7 +287,9 @@ inline void RetireOwner(uintptr_t source_owner, bool wait_for_pending = true) no
       }
     }
     removed.reset();
+    return true;
   } catch (...) {
+    return false;
   }
 }
 
@@ -751,7 +790,7 @@ inline WindowResult Submit(const SourceTemporalAccess& access,
     }
     if (owner != nullptr && owner->access.source_owner != access.source_owner && !retired) return WindowResult::DISABLED;
     if (owner != nullptr && (retired || owner->access.Identity() != access.Identity() || owner->access.output != access.output || owner->queue.Get() != access.queue || owner->width != color.Width || owner->height != color.Height || owner->format != color.Format || owner->color_space != frame.color_space || owner->inverted_depth != frame.inverted_depth)) {
-      RetireOwner(0);
+      if (!RetireOwner(0)) return WindowResult::DISABLED;
       owner.reset();
     }
     if (owner == nullptr) {
@@ -903,12 +942,8 @@ inline void Finish(const SourceTemporalAccess& access,
   std::unique_lock lock(owner->mutex);
   if (owner->pending_slot == UINT32_MAX || owner->pending_attempt != access.attempt) return;
   const uint64_t value = owner->signaled + 1;
-  if (SUCCEEDED(owner->queue->Signal(owner->fence.Get(), value))) {
-    owner->signaled = value;
-    owner->slots[owner->pending_slot].consumed = value;
-  } else {
-    owner->retired = true;
-  }
+  const auto tail_status = owner->queue->Signal(owner->fence.Get(), value);
+  owner->CompleteTail(tail_status, value);
   owner->pending_slot = UINT32_MAX;
   owner->pending_attempt = 0;
   owner->finished.notify_all();
@@ -916,9 +951,16 @@ inline void Finish(const SourceTemporalAccess& access,
     owner->retired = true;
   }
   lock.unlock();
-  if (status == S_OK && !owner->effect_revoked.load(std::memory_order_acquire)) {
-    fg::xefg::ObserveSourceTemporalStatus(access);
+  if (status != S_OK || FAILED(tail_status)) return;
+  // Return the old slot before consulting calls: a concurrent retirement
+  // can hold calls while waiting for this callback to finish that slot.
+  std::unique_lock operation(calls, std::try_to_lock);
+  if (!operation.owns_lock()) return;
+  {
+    std::shared_lock lock(state.mutex);
+    if (state.owner != owner || owner->effect_revoked.load(std::memory_order_acquire)) return;
   }
+  fg::xefg::ObserveSourceTemporalStatus(access);
 }
 
 inline void Stop() noexcept {
