@@ -351,6 +351,77 @@ void TestDeferredD11() {
         "D11 deferred snapshot identifies the executed list and submission");
 }
 
+void TestDrawBudgetDiagnostics() {
+  camera::Observer observe;
+  const auto token = observe.Activate(SOURCE);
+  observe.AddList(LIST, SOURCE.queue, SOURCE.device, ListKind::D11_IMMEDIATE);
+  BindMain(&observe, LIST);
+  auto viewport = MAIN_VIEW;
+  for (size_t i = 0; i < camera::internal::MAX_DRAW_STATES; ++i) {
+    viewport.x = MAIN_VIEW.x + static_cast<float>(i);
+    observe.BindViewport(LIST, viewport);
+    observe.DrawGeometry(LIST);
+  }
+  observe.DrawGeometry(LIST);
+  Check(observe.ObservedViews(SOURCE, token).size() == camera::internal::MAX_DRAW_STATES,
+        "an identical draw at the state cap remains deduplicated");
+  ++viewport.x;
+  observe.BindViewport(LIST, viewport);
+  observe.DrawGeometry(LIST);
+  const auto target = Target(1);
+  Check(!observe.SealFrame(token, target), "the first draw state over capacity still rejects the frame");
+  const auto status = observe.Diagnostics(SOURCE);
+  Check(status.frame == target.frame && status.status == camera::CaptureStatus::INCOMPLETE
+            && status.draw_state_high_water == camera::internal::MAX_DRAW_STATES && status.draw_budget_hits == 1
+            && status.d11_unproven_secondary_executes == 0 && status.replayed_list_budget_hits == 0,
+        "draw budget rejection retains the pre-clear water mark and its own cause");
+}
+
+void TestUnprovenSecondaryDiagnostics() {
+  camera::Observer observe;
+  const auto token = observe.Activate(SOURCE);
+  observe.AddList(LIST, SOURCE.queue, SOURCE.device, ListKind::D11_IMMEDIATE);
+  BindMain(&observe, LIST);
+  observe.DrawGeometry(LIST);
+  observe.ExecuteSecondary(LIST, 81);
+  Check(!observe.SealFrame(token, Target(1)), "an unproven D11 secondary still rejects the frame");
+  const auto status = observe.Diagnostics(SOURCE);
+  Check(status.status == camera::CaptureStatus::INCOMPLETE && status.draw_state_high_water == 1
+            && status.draw_budget_hits == 0 && status.d11_unproven_secondary_executes == 1
+            && status.replayed_list_budget_hits == 0,
+        "unproven secondary replay is distinguishable from draw and recording caps");
+}
+
+void TestReplayedListBudgetDiagnostics() {
+  camera::Observer observe;
+  const auto token = observe.Activate(SOURCE);
+  observe.AddList(LIST, SOURCE.queue, SOURCE.device, ListKind::D11_IMMEDIATE);
+  observe.AddList(80, 180, SOURCE.device, ListKind::D11_DEFERRED);
+  observe.AddList(81, 181, SOURCE.device, ListKind::D11_FINISHED);
+  observe.AddBuffer(SOURCE.device, VIEW_BUFFER, sizeof(camera::Matrix));
+  BindMain(&observe, LIST);
+  observe.DrawGeometry(LIST);
+  const auto view = View(0.25f);
+  for (size_t i = 0; i <= camera::internal::MAX_LIST_OPERATIONS; ++i) {
+    observe.Write(SOURCE.device, 80, VIEW_BUFFER, 0, sizeof(view), view.data());
+  }
+  observe.CloseList(80);
+  observe.ExecuteSecondary(81, 80);
+  Check(observe.ObservedViews(SOURCE, token).size() == 1, "finishing a capped deferred list does not reject an unrelated draw");
+  observe.ExecuteSecondary(LIST, 81);
+  Check(!observe.SealFrame(token, Target(1)), "executing the capped deferred list still rejects the frame");
+  const auto status = observe.Diagnostics(SOURCE);
+  Check(status.status == camera::CaptureStatus::INCOMPLETE && status.draw_state_high_water == 1
+            && status.draw_budget_hits == 0 && status.d11_unproven_secondary_executes == 0
+            && status.replayed_list_budget_hits == 1,
+        "a recorded operation cap transfers to the finished list and is counted on actual replay");
+  const auto next = observe.Activate(SOURCE);
+  observe.DrawGeometry(LIST);
+  const auto clean = observe.SealFrame(next, Target(2));
+  Check(clean && observe.Diagnostics(SOURCE).replayed_list_budget_hits == 0,
+        "the next interval starts with clean failure counters");
+}
+
 void TestD12ExecutionAndNativeDepth() {
   camera::Observer observe;
   const auto capture = [&observe](uint64_t sequence, float position, bool execute, bool reset_before_execute,
@@ -532,6 +603,9 @@ int main() {
   TestAlternatingDepthAttachments();
   TestDepthResourceLifetime();
   TestDeferredD11();
+  TestDrawBudgetDiagnostics();
+  TestUnprovenSecondaryDiagnostics();
+  TestReplayedListBudgetDiagnostics();
   TestD12ExecutionAndNativeDepth();
   TestD12FiniteBufferProvenance();
   std::cout << "Standalone camera source contracts: " << checks << " checks, " << failures << " failures\n";

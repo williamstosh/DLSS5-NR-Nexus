@@ -82,6 +82,8 @@ struct FrameDiagnostics {
   CaptureStatus status = CaptureStatus::NO_FRAME;
   uint64_t legal_updates = 0, mapped_invalidations = 0;
   uint32_t matching_views = 0, draw_states = 0, bound_draw_states = 0, candidates_tested = 0, validated = 0;
+  uint32_t draw_state_high_water = 0, draw_budget_hits = 0;
+  uint32_t d11_unproven_secondary_executes = 0, replayed_list_budget_hits = 0;
 };
 
 enum class BindingType { CONSTANT_BUFFER,
@@ -279,6 +281,7 @@ struct List {
   std::vector<BoundBytes> bindings;
   std::vector<std::variant<BufferWrite, Draw>> operations;
   bool closed = false, incomplete = false;
+  bool operation_budget_exhausted = false;
 };
 
 struct Queue {
@@ -291,6 +294,8 @@ struct Queue {
   std::optional<CameraLocation> lock;
   FrameId validated;
   uint64_t start_updates = 0, start_invalidations = 0;
+  uint32_t draw_state_high_water = 0, draw_budget_hits = 0;
+  uint32_t d11_unproven_secondary_executes = 0, replayed_list_budget_hits = 0;
   FrameDiagnostics diagnostics;
 };
 
@@ -340,6 +345,10 @@ class Observer {
     queue.draws.clear();
     queue.incomplete = false;
     queue.foreign_submission_unproven = false;
+    queue.draw_state_high_water = 0;
+    queue.draw_budget_hits = 0;
+    queue.d11_unproven_secondary_executes = 0;
+    queue.replayed_list_budget_hits = 0;
     auto& device = devices_[source.device];
     queue.start_updates = device.legal_updates;
     queue.start_invalidations = device.mapped_invalidations;
@@ -402,7 +411,13 @@ class Observer {
     auto& queue = entry->second;
     queue.token = 0;
     const auto& device = devices_.at(target.source.device);
-    queue.diagnostics = {.frame = target.frame, .legal_updates = device.legal_updates - queue.start_updates, .mapped_invalidations = device.mapped_invalidations - queue.start_invalidations};
+    queue.diagnostics = {.frame = target.frame,
+                         .legal_updates = device.legal_updates - queue.start_updates,
+                         .mapped_invalidations = device.mapped_invalidations - queue.start_invalidations,
+                         .draw_state_high_water = queue.draw_state_high_water,
+                         .draw_budget_hits = queue.draw_budget_hits,
+                         .d11_unproven_secondary_executes = queue.d11_unproven_secondary_executes,
+                         .replayed_list_budget_hits = queue.replayed_list_budget_hits};
     const auto reject = [&queue](CaptureStatus status) -> std::optional<FrameView> {
       queue.diagnostics.status = status;
       queue.history.clear();
@@ -656,6 +671,7 @@ class Observer {
         state.operations.emplace_back(internal::Draw{.surface = state.surface, .bindings_unproven = true, .indirect = true});
       } else {
         state.incomplete = true;
+        state.operation_budget_exhausted = true;
       }
       state.bindings.clear();
     }
@@ -737,6 +753,7 @@ class Observer {
       state.operations.emplace_back(std::move(write));
     } else {
       state.incomplete = true;
+      state.operation_budget_exhausted = true;
       entry->second.bytes.reset();
     }
   }
@@ -900,6 +917,7 @@ class Observer {
       state.operations.emplace_back(std::move(draw));
     } else {
       state.incomplete = true;
+      state.operation_budget_exhausted = true;
     }
   }
   std::optional<DeviceQueue> NativeQueueSource(uint64_t queue) const {
@@ -949,6 +967,7 @@ class Observer {
         && source->second.kind == internal::ListKind::D11_DEFERRED && source->second.closed) {
       state.operations = std::move(source->second.operations);
       state.incomplete = std::exchange(source->second.incomplete, false);
+      state.operation_budget_exhausted = std::exchange(source->second.operation_budget_exhausted, false);
       state.closed = true;
       source->second.generation = ++serial_;
       source->second.closed = false;
@@ -958,6 +977,10 @@ class Observer {
                && source->second.kind == internal::ListKind::D11_FINISHED && source->second.closed) {
       Replay({.device = state.source.device, .queue = state.native}, &source->second, true);
     } else if (state.kind == internal::ListKind::D11_IMMEDIATE) {
+      if (const auto queue = queues_.find(state.native);
+          queue != queues_.end() && queue->second.source.device == state.source.device && queue->second.token != 0) {
+        ++queue->second.d11_unproven_secondary_executes;
+      }
       InvalidateSubmission({.device = state.source.device, .queue = state.native});
     } else {
       // A D3D12 bundle or a nested D3D11 list can inherit and mutate binding
@@ -967,6 +990,16 @@ class Observer {
   }
 
  private:
+  void RecordIncompleteReplay(DeviceQueue source, const internal::List& list) {
+    const auto entry = queues_.find(source.queue);
+    if (entry == queues_.end() || entry->second.source != source || entry->second.token == 0) return;
+    if (list.operation_budget_exhausted) {
+      ++entry->second.replayed_list_budget_hits;
+    } else if (list.kind == internal::ListKind::D11_FINISHED) {
+      ++entry->second.d11_unproven_secondary_executes;
+    }
+  }
+
   void InvalidateForeignSubmission(uint64_t device) {
     const auto owner = devices_.find(device);
     if (owner == devices_.end()) return;
@@ -998,6 +1031,9 @@ class Observer {
         if (known) {
           Replay(source, &entry->second, graphics);
         } else {
+          if (entry != lists_.end() && entry->second.closed && entry->second.source.device == source.device) {
+            RecordIncompleteReplay(source, entry->second);
+          }
           InvalidateSubmission(source);
         }
         continue;
@@ -1118,15 +1154,18 @@ class Observer {
     }
     if (!queue.draws.empty() && queue.draws.back() == draw) return;
     if (queue.draws.size() == internal::MAX_DRAW_STATES) {
+      ++queue.draw_budget_hits;
       queue.incomplete = true;
       queue.draws.clear();
       return;
     }
     queue.draws.push_back(std::move(draw));
+    queue.draw_state_high_water = std::max(queue.draw_state_high_water, static_cast<uint32_t>(queue.draws.size()));
   }
   void Replay(DeviceQueue source, internal::List* list, bool graphics) {
     if (list->source.device != source.device) return;
     if (list->incomplete) {
+      RecordIncompleteReplay(source, *list);
       InvalidateSubmission(source);
       return;
     }

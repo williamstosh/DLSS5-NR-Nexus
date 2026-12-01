@@ -668,6 +668,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         }
         message << " d11_initial_total=" << events.initial_data << " d11_update_total=" << events.immediate_updates_seen
                 << " d11_deferred_update_total=" << events.deferred_updates_recorded << " d11_map_total=" << events.write_maps_seen;
+        message << " status_epoch=" << status.frame.epoch << " status_sequence=" << status.frame.sequence
+                << " draw_high_water=" << status.draw_state_high_water << " draw_budget_hits=" << status.draw_budget_hits
+                << " d11_unproven_secondary=" << status.d11_unproven_secondary_executes
+                << " replayed_list_budget_hits=" << status.replayed_list_budget_hits;
         Log(reshade::log::level::info, message.str());
       }
     } else if (stream.standalone_camera_token != 0) {
