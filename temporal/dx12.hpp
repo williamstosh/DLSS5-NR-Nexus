@@ -27,6 +27,24 @@ inline constexpr uint32_t DESCRIPTORS_PER_PASS = 32;
 inline constexpr uint32_t PASSES_PER_SOURCE = 6;
 namespace camera = standalone_xefg_camera;
 
+inline DXGI_FORMAT NativeDepthSrvFormat(const D3D12_RESOURCE_DESC& depth) {
+  if (depth.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || depth.DepthOrArraySize != 1
+      || depth.SampleDesc.Count != 1 || (depth.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) {
+    return DXGI_FORMAT_UNKNOWN;
+  }
+  switch (depth.Format) {
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R32_FLOAT: return depth.Format;
+    case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_R24G8_TYPELESS: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    case DXGI_FORMAT_R32G8X24_TYPELESS: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    case DXGI_FORMAT_R16_TYPELESS:
+      return (depth.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_UNKNOWN;
+    default: return DXGI_FORMAT_UNKNOWN;
+  }
+}
+
 struct Surface {
   ComPtr<ID3D12Resource> texture;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
@@ -675,6 +693,9 @@ struct Context {
       *result = {.result = Result::READY, .body_readback = output.body_readback.Get(), .media_body = input.media_body};
       return Result::READY;
     }
+    const auto native_depth_view = input.native_depth == nullptr
+        ? DXGI_FORMAT_R32_FLOAT : NativeDepthSrvFormat(input.native_depth->GetDesc());
+    if (native_depth_view == DXGI_FORMAT_UNKNOWN) return Result::INVALID_INPUT;
     if (input.source_generation == 0 || input.source_sequence == 0) return Result::INVALID_INPUT;
     if (input.source_generation == generation && input.source_sequence == sequence) {
       for (const auto& receipt : receipts) {
@@ -912,8 +933,8 @@ struct Context {
         }
         if (index == 2) source_format = DXGI_FORMAT_R16G16_SINT;
         if (index == 3) source_format = DXGI_FORMAT_R32_UINT;
-        if (index == 16 || index == 17) source_format = (sources[index] != nullptr ? sources[index]->GetDesc().Format
-                                                                    : (index == 16 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R32_FLOAT));
+        if (index == 16) source_format = (sources[index] != nullptr ? sources[index]->GetDesc().Format : DXGI_FORMAT_R16G16_FLOAT);
+        if (index == 17) source_format = (sources[index] != nullptr ? native_depth_view : DXGI_FORMAT_R32_FLOAT);
         if (index >= 18) source_format = format;
         if ((index >= 6 && index < 14) || index == 15) source_format = DXGI_FORMAT_R16G16_FLOAT;
         D3D12_SHADER_RESOURCE_VIEW_DESC view{.Format = source_format,
