@@ -102,7 +102,7 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
   independent.temporal_epoch = 11;
   independent.temporal_source.pair.current.source.sequence = 19;
   backend::WindowReceiptDx12 fg_receipt{.result = backend::WindowResult::READY, .source_epoch = 11, .source_sequence = 19};
-  r::PublishIndependentWindowFrame(frontend, 1, fg_receipt, S_OK, {}, 0.);
+  r::PublishIndependentWindowFrame(frontend, 1, fg_receipt, S_OK, {}, 0., -1, 0);
   {
     const addon::RuntimeLock lock(r::runtime_mutex);
     check(r::ReadIndependentDxgiStatus(output_a, r::SteadyNowNs()) == backend::WindowResult::WARMING,
@@ -111,11 +111,11 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
   fg_receipt.first_color_read_submitted = true;
   fg_receipt.generation_scheduled = true;
   independent.prepared_fg_motion = {.epoch = 11, .sequence = 18, .source = backend::MotionSourceDx12::NV_ESTIMATED};
-  r::PublishIndependentWindowFrame(frontend, 1, fg_receipt, S_OK, {}, 0.);
+  r::PublishIndependentWindowFrame(frontend, 1, fg_receipt, S_OK, {}, 0., -1, 0);
   check(!independent.temporal_fg_motion.Read(r::SteadyNowNs(), r::configuration_generation.load()),
         "a stale prepared motion source never proves the current FG consumer used it");
   independent.prepared_fg_motion = {.epoch = 11, .sequence = 19, .source = backend::MotionSourceDx12::AMD_ESTIMATED};
-  r::PublishIndependentWindowFrame(frontend, 1, fg_receipt, S_OK, {}, 0.);
+  r::PublishIndependentWindowFrame(frontend, 1, fg_receipt, S_OK, {}, 0., -1, 0);
   check(independent.temporal_fg_motion.Read(r::SteadyNowNs(), r::configuration_generation.load())
             == backend::MotionSourceDx12::AMD_ESTIMATED
         && !independent.temporal_fg_motion.Read(r::SteadyNowNs(), r::configuration_generation.load() + 1),
@@ -127,6 +127,23 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
           "an independent FG result is reported only on its current owner");
     check(!r::ReadIndependentDxgiStatus(output_a, independent.temporal_fg_status_ns + timers::internal::kSampleAgeNs + 1),
           "an old independent FG result does not imply that it is still running");
+  }
+  const auto first_display_ns = r::SteadyNowNs();
+  constexpr int64_t retained_display_age_ns = 700'000'000;
+  constexpr int64_t display_age_limit_ns = addon::output_framerate::PresenterCadence::STALE_NS;
+  r::PublishIndependentWindowFrame(frontend, 1, fg_receipt, S_OK, {}, 88., 0, first_display_ns);
+  r::PublishIndependentWindowFrame(frontend, 1, fg_receipt, S_OK, {}, 88., retained_display_age_ns,
+                                   first_display_ns + retained_display_age_ns);
+  const auto& displayed = independent.temporal_fg_cadence.displayed;
+  check(displayed.Read(first_display_ns + retained_display_age_ns) == 88.
+        && displayed.Read(first_display_ns + display_age_limit_ns + 1) == 0.,
+        "re-publishing a retained native display sample does not extend its expiration");
+  r::PublishIndependentWindowFrame(frontend, 2, fg_receipt, S_OK, {}, 0., -1, 0);
+  check(independent.temporal_fg_cadence.application_generation == 2
+        && displayed.Read(first_display_ns + retained_display_age_ns) == 0.,
+        "new frontend buffer generation cannot publish the prior display rate");
+  {
+    const addon::RuntimeLock lock(r::runtime_mutex);
     r::present_streams.erase(key);
     r::InvalidateOrdinaryPresentAttemptsLocked(output_a.swapchain);
   }
