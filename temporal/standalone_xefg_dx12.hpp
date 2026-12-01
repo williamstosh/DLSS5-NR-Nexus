@@ -14,6 +14,8 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <optional>
 #include <shared_mutex>
 #include <span>
 #include <utility>
@@ -213,6 +215,8 @@ struct Resource {
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
   xefg_swapchain_2d_t offset{};
   xefg_swapchain_2d_t extent{};
+  ID3D12Fence* producer_fence = nullptr;
+  uint64_t producer_value = 0;
 };
 
 inline xefg_swapchain_2d_t Extent(const Resource& resource) {
@@ -245,6 +249,10 @@ struct Frame {
   bool camera_valid = false;
   bool enabled = true;
   camera::DeviceDepthMap device_depth;
+  bool nr_edited = false;
+  bool do_not_wait = false;
+  ID3D12Fence* guides_fence = nullptr;
+  uint64_t guides_value = 0;
 };
 
 struct Receipt {
@@ -260,10 +268,37 @@ struct Receipt {
   xefg_swapchain_present_status_t sdk_present{};  // SDK submissions, not physical display.
   xefg_swapchain_result_t sdk_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   HRESULT present_result = E_PENDING;
+  HRESULT prepare_result = S_OK;
+  HRESULT completion_result = S_OK;
+  std::optional<xefg_swapchain_result_t> enable_result;
+  std::optional<xefg_swapchain_result_t> disable_result;
+  std::array<std::optional<xefg_swapchain_result_t>, XEFG_SWAPCHAIN_RES_COUNT> tag_results;
+  std::optional<xefg_swapchain_result_t> constants_result;
+  std::optional<xefg_swapchain_result_t> ui_state_result;
+  std::optional<xefg_swapchain_result_t> present_id_result;
+  std::optional<xefg_swapchain_result_t> present_status_result;
+  std::optional<xell_result_t> present_start_marker;
+  std::optional<xell_result_t> present_end_marker;
+  bool reset_history = false;
+  bool base_already_queued = false;
+
+  xefg_swapchain_result_t Record(xefg_swapchain_result_t result) {
+    if ((sdk_result >= 0 && result < 0) || sdk_result == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+      sdk_result = result;
+    }
+    return result;
+  }
 
   bool GeneratedOutputWasQueued() const {
-    return present_result == S_OK && interpolation_enabled && resources_tagged
-           && present_status_valid && sdk_present.framesPresented > 1;
+    return present_result == S_OK && !reset_history && interpolation_enabled && resources_tagged
+        && PresentIdBound() && present_status_valid && sdk_present.isFrameGenEnabled != 0
+        && sdk_present.frameGenResult == XEFG_SWAPCHAIN_RESULT_SUCCESS && sdk_present.framesPresented > 1;
+  }
+
+  bool PresentIdBound() const {
+    return present_id_result.has_value() && *present_id_result >= 0
+        && *present_id_result != XEFG_SWAPCHAIN_RESULT_WARNING_FRAMES_ID_MISMATCH
+        && *present_id_result != XEFG_SWAPCHAIN_RESULT_WARNING_TOO_FEW_FRAMES;
   }
 };
 
@@ -322,6 +357,7 @@ class SettingsControl {
     if (receipt.present_result != S_OK || !receipt.present_status_valid || receipt.sdk_present.framesPresented == 0) {
       return;
     }
+    if (receipt.sdk_present.framesPresented > 1 && !receipt.GeneratedOutputWasQueued()) return;
     status.last_sdk_count_valid = true;
     status.last_sdk_interpolations = receipt.sdk_present.framesPresented - 1;
     status.last_sdk_present_id = receipt.present_id;
@@ -397,10 +433,27 @@ struct Slot {
   ComPtr<ID3D12CommandAllocator> allocator;
   ComPtr<ID3D12GraphicsCommandList> commands;
   std::vector<ComPtr<ID3D12Resource>> inputs;
+  std::vector<std::pair<ComPtr<ID3D12Fence>, uint64_t>> producer_fences;
   ComPtr<ID3D12Resource> calibrated_depth;
   camera::D3D12DeviceDepth::Slot depth_descriptors;
   D3D12_RESOURCE_STATES depth_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   uint64_t fence_value = 0;
+};
+
+struct FrameHistory {
+  uint64_t epoch = 0;
+  uint64_t sequence = 0;
+  bool nr_edited = false;
+  std::array<std::array<uint32_t, 4>, 5> regions{};
+
+  bool SameScene(const FrameHistory& previous) const {
+    return sequence != 0 && epoch == previous.epoch && sequence == previous.sequence;
+  }
+
+  bool Follows(const FrameHistory& previous) const {
+    return epoch == previous.epoch && nr_edited == previous.nr_edited && regions == previous.regions
+        && (sequence == 0 || previous.sequence == 0 || sequence - 1 == previous.sequence);
+  }
 };
 
 inline void Transition(ID3D12GraphicsCommandList* commands, ID3D12Resource* resource,
@@ -421,10 +474,17 @@ class Window {
 
   xefg_swapchain_result_t Initialize(const CreateInfo& info) {
     std::unique_lock lock(mutex_);
-    if (context_ != nullptr || info.runtime == nullptr || info.queue == nullptr
+    if (runtime_ != nullptr || info.runtime == nullptr || info.queue == nullptr
         || info.factory == nullptr || info.window == nullptr || info.description.BufferCount == 0) {
       return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
     }
+    retiring_ = false;
+    resizing_ = false;
+    generation_available_ = true;
+    reset_history_ = true;
+    accepted_history_.reset();
+    sdk_enabled_.reset();
+    submitted_ = 0;
     runtime_ = info.runtime;
     observe_base_ = info.observe_base;
     observer_context_ = info.observer_context;
@@ -499,11 +559,11 @@ class Window {
     }
     event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (event_ == nullptr) return XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
-    if (!CreateSlots(info.description.BufferCount)) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
+    if (FAILED(CreateSlots(info.description.BufferCount))) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
     if (!settings_.ReadXeLLMode(*runtime_, latency_, 0, sleep_result)) {
       return XEFG_SWAPCHAIN_RESULT_ERROR_LATENCY_REDUCTION_UNSUPPORTED;
     }
-    result = runtime_->xefgSwapChainSetEnabled(context_, 0);
+    result = SetEnabledLocked(false);
     if (result < 0) return result;
     settings_.SetBounds(device_max_interpolations, initialization_.maxInterpolatedFrames);
     const auto usable_max = std::min(device_max_interpolations, initialization_.maxInterpolatedFrames);
@@ -530,7 +590,7 @@ class Window {
 
   xell_result_t SleepBeforeInput(uint32_t present_id) {
     std::unique_lock lock(mutex_);
-    if (latency_ == nullptr) return XELL_RESULT_ERROR_UNINITIALIZED;
+    if (latency_ == nullptr || retiring_) return XELL_RESULT_ERROR_UNINITIALIZED;
     const auto result = runtime_->xellSleep(latency_, present_id);
     settings_.RecordInputSleep(quiesce_xell_gpu_, result);
     return result;
@@ -538,13 +598,13 @@ class Window {
 
   xell_result_t Mark(uint32_t present_id, xell_latency_marker_type_t marker) {
     std::unique_lock lock(mutex_);
-    if (latency_ == nullptr) return XELL_RESULT_ERROR_INVALID_ARGUMENT;
+    if (latency_ == nullptr || retiring_) return XELL_RESULT_ERROR_INVALID_ARGUMENT;
     return runtime_->xellAddMarkerData(latency_, present_id, marker);
   }
 
   xefg_swapchain_result_t SetInterpolationCount(uint32_t count) {
     std::unique_lock lock(mutex_);
-    if (context_ == nullptr) return XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
+    if (context_ == nullptr || retiring_) return XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
     ApplySettingsLocked({.interpolations = count,
                          .xell_minimum_interval_us = settings_.status.requested.xell_minimum_interval_us});
     return settings_.status.interpolation_result;
@@ -552,7 +612,7 @@ class Window {
 
   SettingsStatus ApplySettings(const Settings& requested) {
     std::unique_lock lock(mutex_);
-    if (context_ != nullptr && latency_ != nullptr) {
+    if (context_ != nullptr && latency_ != nullptr && !retiring_) {
       ApplySettingsLocked(requested);
     }
     return settings_.status;
@@ -565,34 +625,80 @@ class Window {
 
   xefg_swapchain_result_t Prepare(const Frame& frame, Receipt* receipt) {
     std::unique_lock lock(mutex_);
+    Receipt prepared{.present_id = frame.present_id, .source_epoch = frame.source_epoch,
+                     .source_sequence = frame.source_sequence, .color_version = frame.color_version};
+    const auto finish = [&](HRESULT hr, xefg_swapchain_result_t result) {
+      prepared.prepare_result = hr;
+      prepared.Record(result);
+      if (receipt != nullptr) *receipt = prepared;
+      return prepared.sdk_result;
+    };
     if (context_ == nullptr || swapchain_ == nullptr || frame.base.texture == nullptr
-        || prepared_ || resizing_) return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
-    current_ = {.present_id = frame.present_id, .source_epoch = frame.source_epoch,
-                .source_sequence = frame.source_sequence, .color_version = frame.color_version};
+        || frame.present_id == 0 || prepared_ || resizing_ || retiring_) {
+      return finish(DXGI_ERROR_INVALID_CALL, XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT);
+    }
     const UINT index = swapchain_->GetCurrentBackBufferIndex();
-    if (index >= slots_.size()) return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+    if (index >= slots_.size()) return finish(E_FAIL, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+    if (unfenced_slot_.has_value()) {
+      const auto signal = SignalSlot(*unfenced_slot_);
+      if (FAILED(signal)) return finish(signal, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+    }
     auto& slot = slots_[index];
-    if (!Wait(slot.fence_value)) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
-    slot.inputs.clear();
-    if (FAILED(slot.allocator->Reset()) || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) {
-      return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
+    const auto wait = Wait(slot.fence_value, frame.do_not_wait);
+    if (FAILED(wait)) {
+      return finish(wait, (wait == DXGI_ERROR_WAS_STILL_DRAWING ? XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS
+                                                               : XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE));
     }
     ComPtr<ID3D12Resource> target;
-    if (FAILED(swapchain_->GetBuffer(index, IID_PPV_ARGS(&target)))) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
+    if (const auto get = swapchain_->GetBuffer(index, IID_PPV_ARGS(&target)); FAILED(get)) {
+      return finish(get, XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE);
+    }
     const auto source_desc = frame.base.texture->GetDesc();
     const auto target_desc = target->GetDesc();
     const auto base_extent = Extent(frame.base);
     if (base_extent.x == 0 || base_extent.y == 0 || !SameDevice(frame.base.texture)
         || source_desc.Width != target_desc.Width || source_desc.Height != target_desc.Height
         || source_desc.Format != target_desc.Format || source_desc.SampleDesc.Count != 1) {
-      slot.commands->Close();
-      return XEFG_SWAPCHAIN_RESULT_ERROR_INCORRECT_OUTPUT_RESOURCES;
+      return finish(E_INVALIDARG, XEFG_SWAPCHAIN_RESULT_ERROR_INCORRECT_OUTPUT_RESOURCES);
     }
-    if (frame.producer_fence != nullptr && frame.producer_value != 0
-        && FAILED(queue_->Wait(frame.producer_fence, frame.producer_value))) {
-      slot.commands->Close();
-      return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
+    slot.inputs.clear();
+    slot.producer_fences.clear();
+    if (const auto reset = slot.allocator->Reset(); FAILED(reset)) {
+      return finish(reset, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
     }
+    const auto open = (slot.commands != nullptr
+        ? slot.commands->Reset(slot.allocator.Get(), nullptr)
+        : device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
+                                     IID_PPV_ARGS(&slot.commands)));
+    if (FAILED(open)) {
+      slot.commands.Reset();
+      return finish(open, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+    }
+    const auto wait_for_producer = [&](ID3D12Fence* fence, uint64_t value) {
+      if (fence == nullptr || value == 0) return (fence == nullptr && value == 0 ? S_OK : E_INVALIDARG);
+      if (std::any_of(slot.producer_fences.begin(), slot.producer_fences.end(), [&](const auto& wait) {
+            return wait.first.Get() == fence && wait.second >= value;
+          })) return S_OK;
+      const auto result = queue_->Wait(fence, value);
+      if (SUCCEEDED(result)) {
+        slot.producer_fences.emplace_back(ComPtr<ID3D12Fence>{fence}, value);
+      }
+      return result;
+    };
+    auto producer_wait = wait_for_producer(frame.producer_fence, frame.producer_value);
+    if (SUCCEEDED(producer_wait)) {
+      producer_wait = wait_for_producer(frame.base.producer_fence, frame.base.producer_value);
+    }
+    if (FAILED(producer_wait)) {
+      if (FAILED(slot.commands->Close())) {
+        slot.commands.Reset();
+      }
+      if (!slot.producer_fences.empty()) {
+        prepared.completion_result = SignalSlot(index);
+      }
+      return finish(producer_wait, XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE);
+    }
+    slot.inputs.emplace_back(target);
     slot.inputs.emplace_back(frame.base.texture);
     if (frame.base.texture != target.Get()) {
       Transition(slot.commands.Get(), frame.base.texture, frame.base.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -618,12 +724,35 @@ class Window {
       return SameDevice(resource.texture) && extent.x == base_extent.x && extent.y == base_extent.y
           && resource.texture->GetDesc().Format == source_desc.Format;
     };
-    bool interpolate = frame.enabled && settings_.InterpolationUsable() && frame.camera_valid && finite_constants
+    FrameHistory history{.epoch = frame.source_epoch, .sequence = frame.source_sequence, .nr_edited = frame.nr_edited};
+    size_t region_index = 0;
+    for (const auto& [resource, extent] : std::array{
+             std::pair{&frame.base, base_extent}, std::pair{&frame.motion, motion_extent},
+             std::pair{&frame.depth, depth_extent}, std::pair{&frame.hudless, Extent(frame.hudless)},
+             std::pair{&frame.ui, Extent(frame.ui)}}) {
+      history.regions[region_index++] = {resource->offset.x, resource->offset.y, extent.x, extent.y};
+    }
+    const bool same_scene = accepted_history_.has_value() && history.SameScene(*accepted_history_);
+    bool interpolate = frame.enabled && generation_available_ && !same_scene
+        && settings_.InterpolationUsable() && frame.camera_valid && finite_constants
         && motion_extent.x != 0 && motion_extent.y != 0
         && motion_extent.x == depth_extent.x && motion_extent.y == depth_extent.y
         && SameDevice(frame.motion.texture) && SameDevice(frame.depth.texture)
         && optional_valid(frame.hudless) && optional_valid(frame.ui);
+    if (interpolate) {
+      auto wait_result = wait_for_producer(frame.guides_fence, frame.guides_value);
+      for (const auto* input : {&frame.motion, &frame.depth, &frame.hudless, &frame.ui}) {
+        if (FAILED(wait_result)) break;
+        if (input->texture == nullptr) continue;
+        wait_result = wait_for_producer(input->producer_fence, input->producer_value);
+      }
+      if (FAILED(wait_result)) {
+        prepared.Record(XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE);
+        interpolate = false;
+      }
+    }
     Resource sdk_depth = frame.depth;
+    auto depth_state = slot.depth_state;
     if (interpolate && frame.device_depth.Needed()) {
       const auto source_depth = frame.depth.texture->GetDesc();
       bool rebased = false;
@@ -631,155 +760,264 @@ class Window {
         const auto allocation = (slot.calibrated_depth != nullptr ? slot.calibrated_depth->GetDesc() : D3D12_RESOURCE_DESC{});
         if (source_depth.Width != allocation.Width || source_depth.Height != allocation.Height) {
           slot.calibrated_depth.Reset();
-          slot.depth_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+          depth_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
           const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
           auto desc = source_depth;
           desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-          device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, slot.depth_state,
+          device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, depth_state,
                                            nullptr, IID_PPV_ARGS(&slot.calibrated_depth));
         }
         if (slot.calibrated_depth != nullptr) {
           slot.inputs.emplace_back(frame.depth.texture);
           auto* const commands = slot.commands.Get();
           Transition(commands, frame.depth.texture, frame.depth.state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-          Transition(commands, slot.calibrated_depth.Get(), slot.depth_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+          Transition(commands, slot.calibrated_depth.Get(), depth_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
           rebased = depth_rebase_.RecordRebase(commands, {.resource = frame.depth.texture, .format = source_depth.Format},
               {.x = frame.depth.offset.x, .y = frame.depth.offset.y, .width = depth_extent.x, .height = depth_extent.y},
               frame.device_depth, slot.calibrated_depth.Get(), &slot.depth_descriptors);
           Transition(commands, frame.depth.texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, frame.depth.state);
-          slot.depth_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+          depth_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
           if (rebased) {
-            slot.depth_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            Transition(commands, slot.calibrated_depth.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, slot.depth_state);
+            depth_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            Transition(commands, slot.calibrated_depth.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, depth_state);
             sdk_depth.texture = slot.calibrated_depth.Get();
-            sdk_depth.state = slot.depth_state;
+            sdk_depth.state = depth_state;
           }
         }
       }
-      current_.depth_pair_available = rebased;
+      prepared.depth_pair_available = rebased;
       interpolate = rebased;
     }
-    if (!interpolate) reset_history_ = true;
-    auto result = runtime_->xefgSwapChainSetEnabled(context_, interpolate ? 1u : 0u);
+    auto result = prepared.Record(SetEnabledLocked(interpolate,
+        (interpolate ? &prepared.enable_result : &prepared.disable_result)));
     if (result >= 0 && interpolate) {
-      const auto tag = [&](const Resource& resource, xefg_swapchain_resource_type_t type) {
-        if (resource.texture == nullptr) return XEFG_SWAPCHAIN_RESULT_SUCCESS;
-        const xefg_swapchain_d3d12_resource_data_t data{
-            .type = type, .validity = XEFG_SWAPCHAIN_RV_ONLY_NOW, .resourceBase = resource.offset,
-            .resourceSize = Extent(resource),
-            .pResource = resource.texture, .incomingState = resource.state};
-        slot.inputs.emplace_back(resource.texture);
-        return runtime_->xefgSwapChainD3D12TagFrameResource(context_, slot.commands.Get(), frame.present_id, &data);
+      const auto tag = [&](const xefg_swapchain_d3d12_resource_data_t& data) {
+        // A failed call may follow earlier OnlyNow copies in this same list.
+        if (data.pResource != nullptr) {
+          slot.inputs.emplace_back(data.pResource);
+        }
+        const auto tag_result = runtime_->xefgSwapChainD3D12TagFrameResource(context_, slot.commands.Get(),
+                                                                          frame.present_id, &data);
+        prepared.tag_results[data.type] = tag_result;
+        return prepared.Record(tag_result);
       };
       // BACKBUFFER tagging describes the interpolation rectangle; the SDK
       // ignores its other resource fields and reads the current proxy buffer.
       const xefg_swapchain_d3d12_resource_data_t backbuffer{
           .type = XEFG_SWAPCHAIN_RES_BACKBUFFER, .resourceBase = frame.base.offset, .resourceSize = base_extent};
-      result = runtime_->xefgSwapChainD3D12TagFrameResource(context_, slot.commands.Get(), frame.present_id, &backbuffer);
-      if (result >= 0) result = tag(frame.motion, XEFG_SWAPCHAIN_RES_MOTION_VECTOR);
-      if (result >= 0) result = tag(sdk_depth, XEFG_SWAPCHAIN_RES_DEPTH);
-      if (result >= 0) result = tag(frame.hudless, XEFG_SWAPCHAIN_RES_HUDLESS_COLOR);
-      if (result >= 0) result = tag(frame.ui, XEFG_SWAPCHAIN_RES_UI);
-      auto constants = frame.constants;
-      if (reset_history_) constants.resetHistory = 1;
-      if (result >= 0) result = runtime_->xefgSwapChainTagFrameConstants(context_, frame.present_id, &constants);
-      if (result >= 0) {
-        result = runtime_->xefgSwapChainSetUiCompositionState(context_, frame.ui.texture != nullptr || frame.hudless.texture != nullptr
-            ? XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED : XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_DISABLED);
+      result = tag(backbuffer);
+      for (const auto& [resource, type] : std::array{
+               std::pair{&frame.motion, XEFG_SWAPCHAIN_RES_MOTION_VECTOR},
+               std::pair{static_cast<const Resource*>(&sdk_depth), XEFG_SWAPCHAIN_RES_DEPTH},
+               std::pair{&frame.hudless, XEFG_SWAPCHAIN_RES_HUDLESS_COLOR}, std::pair{&frame.ui, XEFG_SWAPCHAIN_RES_UI}}) {
+        if (result < 0) break;
+        if (resource->texture == nullptr) continue;
+        result = tag({.type = type, .validity = XEFG_SWAPCHAIN_RV_ONLY_NOW, .resourceBase = resource->offset,
+                      .resourceSize = Extent(*resource), .pResource = resource->texture, .incomingState = resource->state});
       }
-      current_.resources_tagged = result >= 0;
+      auto constants = frame.constants;
+      prepared.reset_history = constants.resetHistory != 0 || reset_history_
+          || !accepted_history_.has_value() || !history.Follows(*accepted_history_);
+      constants.resetHistory = prepared.reset_history;
+      if (result >= 0) {
+        prepared.constants_result = runtime_->xefgSwapChainTagFrameConstants(context_, frame.present_id, &constants);
+        result = prepared.Record(*prepared.constants_result);
+      }
+      if (result >= 0) {
+        prepared.ui_state_result = runtime_->xefgSwapChainSetUiCompositionState(context_, frame.ui.texture != nullptr || frame.hudless.texture != nullptr
+            ? XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED : XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_DISABLED);
+        result = prepared.Record(*prepared.ui_state_result);
+      }
+      prepared.resources_tagged = result >= 0;
     }
-    // A rejected interpolation retains the legitimate complete base frame.
-    if (result < 0) runtime_->xefgSwapChainSetEnabled(context_, 0);
-    current_.sdk_result = result;
-    current_.interpolation_enabled = interpolate && result >= 0;
+    prepared.interpolation_enabled = interpolate && result >= 0;
     if (observe_base_ != nullptr) {
       observe_base_(slot.commands.Get(), target.Get(), D3D12_RESOURCE_STATE_PRESENT,
                     frame.source_epoch, frame.source_sequence, frame.color_version, observer_context_);
     }
-    if (FAILED(slot.commands->Close())) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
+    if (const auto close = slot.commands->Close(); FAILED(close)) {
+      slot.commands.Reset();
+      reset_history_ = true;
+      prepared.Record(SetEnabledLocked(false, &prepared.disable_result));
+      if (!slot.producer_fences.empty()) {
+        prepared.completion_result = SignalSlot(index);
+      }
+      return finish(close, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+    }
     ID3D12CommandList* lists[]{slot.commands.Get()};
     queue_->ExecuteCommandLists(1, lists);
-    slot.fence_value = ++submitted_;
-    if (FAILED(queue_->Signal(fence_.Get(), slot.fence_value))) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
-    current_.first_read_fence = fence_.Get();
-    current_.first_read_value = slot.fence_value;
-    current_.color_read_submitted = frame.base.texture != target.Get();
-    const auto present_id_result = runtime_->xefgSwapChainSetPresentId(context_, frame.present_id);
-    if (present_id_result < 0) {
-      runtime_->xefgSwapChainSetEnabled(context_, 0);
-      current_.interpolation_enabled = false;
-      current_.sdk_result = present_id_result;
+    slot.depth_state = depth_state;
+    prepared.completion_result = SignalSlot(index);
+    if (FAILED(prepared.completion_result)) {
+      reset_history_ = true;
+      prepared.Record(SetEnabledLocked(false, &prepared.disable_result));
+      return finish(prepared.completion_result, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
     }
+    prepared.first_read_fence = fence_.Get();
+    prepared.first_read_value = slot.fence_value;
+    prepared.base_already_queued = frame.base.texture == target.Get();
+    prepared.color_read_submitted = !prepared.base_already_queued;
+    if (!prepared.interpolation_enabled) {
+      reset_history_ = true;
+      if (result < 0 && interpolate) {
+        result = prepared.Record(SetEnabledLocked(false, &prepared.disable_result));
+      }
+    }
+    if (result < 0) return finish(E_FAIL, result);
+    current_ = prepared;
+    current_slot_ = index;
+    current_history_ = history;
     prepared_ = true;
-    if (receipt != nullptr) *receipt = current_;
-    return current_.sdk_result;
+    return finish(S_OK, XEFG_SWAPCHAIN_RESULT_SUCCESS);
   }
 
   HRESULT Present(UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters, Receipt* receipt) {
     std::unique_lock lock(mutex_);
-    if (swapchain_ == nullptr) return DXGI_ERROR_INVALID_CALL;
+    if (swapchain_ == nullptr || retiring_) return DXGI_ERROR_INVALID_CALL;
     if ((flags & DXGI_PRESENT_TEST) != 0) {
       return (parameters == nullptr ? swapchain_->Present(interval, flags)
                                     : swapchain_->Present1(interval, flags, parameters));
     }
-    if (!prepared_) return DXGI_ERROR_INVALID_CALL;
-    runtime_->xellAddMarkerData(latency_, current_.present_id, XELL_PRESENT_START);
+    if (!prepared_ || resizing_) return DXGI_ERROR_INVALID_CALL;
+    if (current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING
+        && (interval != retry_interval_ || flags != retry_flags_)) return DXGI_ERROR_INVALID_CALL;
+    current_.present_status_valid = false;
+    current_.sdk_present = {};
+    current_.present_status_result.reset();
+    current_.present_start_marker.reset();
+    current_.present_end_marker.reset();
+    if (unfenced_slot_.has_value()) {
+      current_.completion_result = SignalSlot(*unfenced_slot_);
+      if (FAILED(current_.completion_result)) {
+        current_.present_result = current_.completion_result;
+        prepared_ = false;
+        reset_history_ = true;
+        if (receipt != nullptr) *receipt = current_;
+        return current_.present_result;
+      }
+    }
+    current_.present_id_result = runtime_->xefgSwapChainSetPresentId(context_, current_.present_id);
+    current_.Record(*current_.present_id_result);
+    if (!current_.PresentIdBound()) {
+      const auto disabled = current_.Record(SetEnabledLocked(false, &current_.disable_result));
+      current_.interpolation_enabled = false;
+      reset_history_ = true;
+      if (disabled < 0) {
+        current_.present_result = E_FAIL;
+        prepared_ = false;
+        if (receipt != nullptr) *receipt = current_;
+        return current_.present_result;
+      }
+    }
+    if (current_.PresentIdBound()) {
+      current_.present_start_marker = runtime_->xellAddMarkerData(latency_, current_.present_id, XELL_PRESENT_START);
+    }
     current_.present_result = (parameters == nullptr ? swapchain_->Present(interval, flags)
                                                      : swapchain_->Present1(interval, flags, parameters));
-    runtime_->xellAddMarkerData(latency_, current_.present_id, XELL_PRESENT_END);
-    if (current_.present_result == S_OK) {
-      current_.present_status_valid = runtime_->xefgSwapChainGetLastPresentStatus(context_, &current_.sdk_present) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    if (current_.PresentIdBound()) {
+      current_.present_end_marker = runtime_->xellAddMarkerData(latency_, current_.present_id, XELL_PRESENT_END);
     }
-    // The DX11 frontend already queued its closed B into this exact proxy
-    // buffer. A second color copy is not required to prove its submission.
-    if (current_.GeneratedOutputWasQueued()) {
+    current_.present_status_result = runtime_->xefgSwapChainGetLastPresentStatus(context_, &current_.sdk_present);
+    current_.Record(*current_.present_status_result);
+    current_.present_status_valid = *current_.present_status_result >= 0
+        && *current_.present_status_result != XEFG_SWAPCHAIN_RESULT_WARNING_MISSING_PRESENT_STATUS;
+    if (current_.present_status_valid) {
+      current_.Record(current_.sdk_present.frameGenResult);
+      if (current_.present_result == S_OK) {
+        sdk_enabled_ = current_.sdk_present.isFrameGenEnabled != 0;
+      }
+    }
+    // Intel appends interpolation work inside Present. Keep the slot and
+    // proxy buffer alive through a later point on its initialization queue.
+    current_.completion_result = SignalSlot(current_slot_);
+    if (FAILED(current_.completion_result)) {
+      current_.Record(XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+    }
+    if (current_.present_result == S_OK && current_.base_already_queued) {
       current_.color_read_submitted = true;
     }
+    if (current_.present_result == S_OK) {
+      if (!accepted_history_.has_value() || !current_history_.SameScene(*accepted_history_)) {
+        accepted_history_ = current_history_;
+      }
+      const auto interpolation = current_.sdk_present.frameGenResult;
+      reset_history_ = !(current_.interpolation_enabled && current_.resources_tagged && current_.PresentIdBound()
+          && current_.present_status_valid && current_.sdk_present.isFrameGenEnabled != 0
+          && (interpolation == XEFG_SWAPCHAIN_RESULT_SUCCESS || interpolation == XEFG_SWAPCHAIN_RESULT_WARNING_TOO_FEW_FRAMES
+              || (current_.reset_history && interpolation == XEFG_SWAPCHAIN_RESULT_WARNING_RESOURCE_SIZES_MISMATCH)));
+    } else if (current_.present_result != DXGI_ERROR_WAS_STILL_DRAWING) {
+      reset_history_ = true;
+    }
     settings_.ReadPresent(current_);
-    if (current_.present_result == S_OK && current_.resources_tagged) reset_history_ = false;
-    if (current_.present_result != S_OK) reset_history_ = true;
     prepared_ = current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING;
+    retry_interval_ = interval;
+    retry_flags_ = flags;
     if (receipt != nullptr) *receipt = current_;
     return current_.present_result;
   }
 
-  // Call before the frontend releases its backbuffers and invokes the SDK
-  // proxy's ResizeBuffers/ResizeBuffers1; EndResize also handles a failed resize.
-  xefg_swapchain_result_t BeginResize() {
+  xefg_swapchain_result_t CancelPending() {
     std::unique_lock lock(mutex_);
-    if (context_ == nullptr) return XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
-    resizing_ = true;
+    if (context_ == nullptr || retiring_) return XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
+    if (!prepared_) return XEFG_SWAPCHAIN_RESULT_SUCCESS;
     prepared_ = false;
     reset_history_ = true;
     settings_.ClearPresent();
-    const auto result = runtime_->xefgSwapChainSetEnabled(context_, 0);
-    if (fence_ != nullptr && !Wait(submitted_)) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
+    return SetEnabledLocked(false);
+  }
+
+  // Call before the frontend releases its backbuffers and invokes the SDK
+  // proxy's ResizeBuffers/ResizeBuffers1; EndResize also handles a failed resize.
+  xefg_swapchain_result_t BeginResize(HRESULT* failure = nullptr) {
+    std::unique_lock lock(mutex_);
+    if (failure != nullptr) *failure = DXGI_ERROR_INVALID_CALL;
+    if (context_ == nullptr || retiring_) return XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
+    prepared_ = false;
+    reset_history_ = true;
+    settings_.ClearPresent();
+    const auto result = SetEnabledLocked(false);
+    if (result < 0) {
+      if (failure != nullptr) *failure = E_FAIL;
+      return result;
+    }
+    if (const auto drain = Drain(); FAILED(drain)) {
+      if (failure != nullptr) *failure = drain;
+      return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
+    }
     slots_.clear();
+    resizing_ = true;
+    if (failure != nullptr) *failure = S_OK;
     return result;
   }
 
   xefg_swapchain_result_t EndResize(DXGI_COLOR_SPACE_TYPE color_space) {
     std::unique_lock lock(mutex_);
-    if (swapchain_ == nullptr) return XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
-    DXGI_SWAP_CHAIN_DESC1 description{};
-    UINT support = 0;
-    if (FAILED(swapchain_->GetDesc1(&description))
-        || FAILED(swapchain_->CheckColorSpaceSupport(color_space, &support))
-        || (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) == 0
-        || FAILED(swapchain_->SetColorSpace1(color_space))) return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
-    if (!CreateSlots(description.BufferCount)) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
+    if (swapchain_ == nullptr || context_ == nullptr || retiring_ || (!resizing_ && generation_available_)) {
+      return XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
+    }
+    if (resizing_) {
+      DXGI_SWAP_CHAIN_DESC1 description{};
+      UINT support = 0;
+      if (FAILED(swapchain_->GetDesc1(&description))) return XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
+      if (FAILED(swapchain_->CheckColorSpaceSupport(color_space, &support))
+          || (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) == 0
+          || FAILED(swapchain_->SetColorSpace1(color_space))) return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+      if (FAILED(CreateSlots(description.BufferCount))) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
+    }
     const auto result = runtime_->xefgSwapChainD3D12GetProperties(context_, nullptr, 0, 0, DXGI_FORMAT_UNKNOWN, &properties_);
-    if (result >= 0) resizing_ = false;
+    // A valid buffer layout and color space still allow B if the SDK's
+    // optional interpolation configuration cannot be queried after Resize.
+    generation_available_ = result >= 0;
+    resizing_ = false;
     return result;
   }
 
   xefg_swapchain_result_t Disable() {
     std::unique_lock lock(mutex_);
-    if (context_ == nullptr) return XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
+    if (context_ == nullptr || retiring_) return XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
     reset_history_ = true;
     settings_.ClearPresent();
-    return runtime_->xefgSwapChainSetEnabled(context_, 0);
+    return SetEnabledLocked(false);
   }
 
   // All application/frontend proxy references must already be released. Intel
@@ -788,12 +1026,16 @@ class Window {
   // references have been returned; never call the destroyed FG context again.
   xefg_swapchain_result_t Close() {
     std::unique_lock lock(mutex_);
-    if (queue_ != nullptr && fence_ != nullptr && submitted_ != 0 && !Wait(submitted_)) {
+    retiring_ = true;
+    prepared_ = false;
+    const auto drain = Drain();
+    if (FAILED(drain) && SUCCEEDED(device_->GetDeviceRemovedReason())) {
       return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
     }
+    slots_.clear();
+    unfenced_slot_.reset();
     swapchain_.Reset();
     if (context_ != nullptr) {
-      runtime_->xefgSwapChainSetEnabled(context_, 0);
       const auto result = runtime_->xefgSwapChainDestroy(context_);
       if (result == XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE) {
         context_ = nullptr;
@@ -807,7 +1049,6 @@ class Window {
       if (result != XELL_RESULT_SUCCESS) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
       latency_ = nullptr;
     }
-    slots_.clear();
     fence_.Reset();
     queue_.Reset();
     device_.Reset();
@@ -815,20 +1056,34 @@ class Window {
     device_identity_ = nullptr;
     if (event_ != nullptr) CloseHandle(event_);
     event_ = nullptr;
-    prepared_ = false;
     runtime_.reset();
     return XEFG_SWAPCHAIN_RESULT_SUCCESS;
   }
 
  private:
+  xefg_swapchain_result_t SetEnabledLocked(bool enable, std::optional<xefg_swapchain_result_t>* call = nullptr) {
+    if (sdk_enabled_ == enable) return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    const auto result = runtime_->xefgSwapChainSetEnabled(context_, enable ? 1u : 0u);
+    if (call != nullptr) *call = result;
+    if (result >= 0) {
+      sdk_enabled_ = enable;
+    } else {
+      sdk_enabled_.reset();
+    }
+    return result;
+  }
+
   void ApplySettingsLocked(const Settings& requested) {
     const auto applied = settings_.status.applied_interpolations;
-    const bool between_frames = !prepared_ && !resizing_;
+    const bool between_frames = !prepared_ && !resizing_ && !retiring_;
     settings_.ApplyInterpolation(*runtime_, context_, requested.interpolations, between_frames);
     settings_.ApplyXeLL(*runtime_, latency_, requested.xell_minimum_interval_us, between_frames,
                         quiesce_xell_gpu_, xell_context_);
     if (settings_.status.applied_interpolations != applied) {
       reset_history_ = true;
+    }
+    if (settings_.status.interpolation_requires_recreate) {
+      sdk_enabled_.reset();
     }
   }
 
@@ -839,23 +1094,60 @@ class Window {
            && CanonicalDeviceIdentity(device.Get(), device_identity_) == queue_device_identity_;
   }
 
-  bool CreateSlots(UINT count) {
-    if (count == 0) return false;
-    slots_.clear();
-    slots_.resize(count);
-    for (auto& slot : slots_) {
-      if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)))
-          || FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
-                                              IID_PPV_ARGS(&slot.commands)))
-          || FAILED(slot.commands->Close())) return false;
+  HRESULT CreateSlots(UINT count) {
+    if (count == 0) return E_INVALIDARG;
+    try {
+      std::vector<Slot> slots(count);
+      for (auto& slot : slots) {
+        // Reserve all retained references before any command list can be open.
+        slot.inputs.reserve(7);
+        slot.producer_fences.reserve(7);
+        const auto result = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator));
+        if (FAILED(result)) return result;
+      }
+      slots_ = std::move(slots);
+    } catch (const std::bad_alloc&) {
+      return E_OUTOFMEMORY;
     }
-    return true;
+    return S_OK;
   }
 
-  bool Wait(uint64_t value) {
-    if (value == 0 || fence_->GetCompletedValue() >= value) return true;
-    return SUCCEEDED(fence_->SetEventOnCompletion(value, event_))
-        && WaitForSingleObject(event_, INFINITE) == WAIT_OBJECT_0;
+  HRESULT SignalSlot(UINT index) {
+    unfenced_slot_ = index;
+    const auto value = submitted_ + 1;
+    const auto signal = queue_->Signal(fence_.Get(), value);
+    if (SUCCEEDED(signal)) {
+      submitted_ = value;
+      slots_[index].fence_value = value;
+      unfenced_slot_.reset();
+    }
+    return signal;
+  }
+
+  HRESULT Drain() {
+    if (unfenced_slot_.has_value()) {
+      const auto signal = SignalSlot(*unfenced_slot_);
+      if (FAILED(signal)) return signal;
+    }
+    return Wait(submitted_, false);
+  }
+
+  HRESULT Wait(uint64_t value, bool do_not_wait) {
+    if (fence_ == nullptr) return S_OK;
+    auto completed = fence_->GetCompletedValue();
+    if (completed != UINT64_MAX && completed < value) {
+      if (do_not_wait) return DXGI_ERROR_WAS_STILL_DRAWING;
+      const auto result = fence_->SetEventOnCompletion(value, event_);
+      if (FAILED(result)) return result;
+      const auto wait = WaitForSingleObject(event_, INFINITE);
+      if (wait != WAIT_OBJECT_0) return (wait == WAIT_FAILED ? HRESULT_FROM_WIN32(GetLastError()) : E_FAIL);
+      completed = fence_->GetCompletedValue();
+    }
+    if (completed == UINT64_MAX) {
+      const auto removed = device_->GetDeviceRemovedReason();
+      return (FAILED(removed) ? removed : DXGI_ERROR_DEVICE_REMOVED);
+    }
+    return (completed >= value ? S_OK : E_FAIL);
   }
 
   mutable std::shared_mutex mutex_;
@@ -871,9 +1163,18 @@ class Window {
   xefg_swapchain_d3d12_init_params_t initialization_{};
   std::vector<Slot> slots_;
   uint64_t submitted_ = 0;
+  std::optional<UINT> unfenced_slot_;
+  std::optional<bool> sdk_enabled_;
   bool prepared_ = false;
   bool resizing_ = false;
+  bool retiring_ = false;
+  bool generation_available_ = true;
   bool reset_history_ = true;
+  UINT current_slot_ = 0;
+  UINT retry_interval_ = 0;
+  UINT retry_flags_ = 0;
+  std::optional<FrameHistory> accepted_history_;
+  FrameHistory current_history_;
   Receipt current_;
   SettingsControl settings_;
   camera::D3D12DeviceDepth depth_rebase_;

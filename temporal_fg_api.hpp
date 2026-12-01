@@ -8,8 +8,14 @@
 
 namespace renodx::addons::dlss5::temporal_backend {
 
-inline constexpr uint32_t WINDOW_ABI_VERSION = 4;
+inline constexpr uint32_t WINDOW_ABI_VERSION = 5;
 inline constexpr wchar_t INDEPENDENT_FFX_DX12_DLL[] = L"nexus-ffx-dx12.dll";
+
+inline constexpr GUID APPLICATION_FRAME_IDENTITY_DXGI{0x59355a1d, 0x68d3, 0x438f, {0xb5, 0x49, 0x2c, 0xe8, 0xeb, 0x57, 0x9c, 0x71}};
+struct ApplicationFrameIdentityDxgi {
+  uint64_t buffer_generation = 0, application_attempt = 0;
+  bool operator==(const ApplicationFrameIdentityDxgi&) const = default;
+};
 enum class WindowResult : uint32_t { READY,
                                      WARMING,
                                      DISABLED,
@@ -82,6 +88,10 @@ struct WindowFrameDx12 {
   ID3D12Resource* ui = nullptr;
   bool premultiplied_ui = true;
   WindowMediaTimingDx12 media;
+  bool do_not_wait = false;
+  // With a separate host UI, final_color retains the existing scene role.
+  // This is the complete B, including game HUD and the actual host GUI draw.
+  ID3D12Resource* complete_base = nullptr;
 };
 
 struct WindowReceiptDx12 {

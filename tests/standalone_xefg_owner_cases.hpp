@@ -1,0 +1,422 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <array>
+#include <utility>
+#include <vector>
+
+#include <temporal/standalone_xefg_present_adapter.hpp>
+
+namespace standalone_xefg_owner_cases {
+namespace adapter = renodx::addons::dlss5::temporal_backend::standalone_xefg_present;
+namespace sdk = adapter::sdk;
+namespace backend = renodx::addons::dlss5::temporal_backend;
+
+// Only the Windows x64 COM methods used by the owner are populated. All GPU
+// completion, DXGI and XeFG results are driven by the fixture.
+struct Mock {
+  struct Com {
+    using Entry = void (*)();
+    const Entry* vtable = nullptr;
+    std::array<Entry, 42> entries{};
+    Mock* mock;
+    ULONG refs = 1;
+
+    explicit Com(Mock* state) : mock(state) {
+      vtable = entries.data();
+      Set(0, +[](Com* self, REFIID, void** out) -> HRESULT { return self->Give(out); });
+      Set(1, +[](Com* self) -> ULONG { return ++self->refs; });
+      Set(2, +[](Com* self) -> ULONG { return --self->refs; });
+    }
+
+    template <typename F>
+    void Set(size_t slot, F callback) {
+      entries[slot] = reinterpret_cast<Entry>(callback);
+    }
+
+    HRESULT Give(void** out) {
+      ++refs;
+      *out = this;
+      return S_OK;
+    }
+
+    template <typename T>
+    T* As() { return reinterpret_cast<T*>(this); }
+  };
+
+  Com device{this}, queue{this}, proxy{this}, allocator{this}, list{this};
+  Com backbuffer{this}, motion{this}, depth{this}, ui{this}, fence{this}, guide_fence{this};
+  std::shared_ptr<sdk::Runtime> runtime = std::make_shared<sdk::Runtime>();
+  std::vector<uint64_t> signals;
+  std::vector<std::pair<ID3D12Fence*, uint64_t>> waits;
+  std::vector<uint32_t> bound_ids;
+  std::vector<uint32_t> tagged_resets;
+  std::vector<xefg_swapchain_resource_type_t> tags;
+  xefg_swapchain_d3d12_init_params_t initialization{};
+  xefg_swapchain_present_status_t status{};
+  xell_sleep_params_t sleep{};
+  HRESULT present = S_OK;
+  HRESULT get_buffer = S_OK;
+  HRESULT color_space = S_OK;
+  bool recording = false;
+  bool auto_complete = true;
+  bool fail_signal = false;
+  bool fail_disable = false;
+  bool enabled = false;
+  bool wants_reset = false;
+  bool reject_interpolation = false;
+  xefg_swapchain_result_t query_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  xefg_swapchain_result_t end_resize_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  xefg_swapchain_result_t id_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  xefg_swapchain_resource_type_t fail_tag = XEFG_SWAPCHAIN_RES_COUNT;
+  uint64_t completed = 0;
+  unsigned executed = 0;
+  unsigned close_calls = 0;
+  unsigned test_calls = 0;
+  unsigned present_calls = 0;
+  unsigned status_calls = 0;
+  unsigned fg_destroys = 0;
+  unsigned ll_destroys = 0;
+
+  Mock() {
+    device.Set(9, +[](Com* self, D3D12_COMMAND_LIST_TYPE, REFIID, void** out) -> HRESULT {
+      return self->mock->allocator.Give(out);
+    });
+    device.Set(12, +[](Com* self, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*,
+                       ID3D12PipelineState*, REFIID, void** out) -> HRESULT {
+      self->mock->recording = true;
+      return self->mock->list.Give(out);
+    });
+    device.Set(36, +[](Com* self, UINT64, D3D12_FENCE_FLAGS, REFIID, void** out) -> HRESULT {
+      return self->mock->fence.Give(out);
+    });
+    device.Set(37, +[](Com*) -> HRESULT { return S_OK; });
+    const auto get_device = +[](Com* self, REFIID, void** out) -> HRESULT { return self->mock->device.Give(out); };
+    const auto resource_desc = +[](Com*, D3D12_RESOURCE_DESC* out) -> D3D12_RESOURCE_DESC* {
+      *out = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = 20, .Height = 10,
+              .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0}};
+      return out;
+    };
+    for (auto* resource : {&backbuffer, &motion, &depth, &ui}) {
+      resource->Set(7, get_device);
+      resource->Set(10, resource_desc);
+    }
+    queue.Set(7, get_device);
+    queue.Set(10, +[](Com* self, UINT, ID3D12CommandList* const*) { ++self->mock->executed; });
+    queue.Set(14, +[](Com* self, ID3D12Fence*, UINT64 value) -> HRESULT {
+      auto& m = *self->mock;
+      m.signals.push_back(value);
+      if (std::exchange(m.fail_signal, false)) return E_ACCESSDENIED;
+      if (m.auto_complete) m.completed = value;
+      return S_OK;
+    });
+    queue.Set(15, +[](Com* self, ID3D12Fence* fence, UINT64 value) -> HRESULT {
+      self->mock->waits.emplace_back(fence, value);
+      return S_OK;
+    });
+    queue.Set(18, +[](Com*, D3D12_COMMAND_QUEUE_DESC* out) -> D3D12_COMMAND_QUEUE_DESC* {
+      *out = {.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+      return out;
+    });
+    allocator.Set(8, +[](Com*) -> HRESULT { return S_OK; });
+    list.Set(9, +[](Com* self) -> HRESULT {
+      ++self->mock->close_calls;
+      return std::exchange(self->mock->recording, false) ? S_OK : E_FAIL;
+    });
+    list.Set(10, +[](Com* self, ID3D12CommandAllocator*, ID3D12PipelineState*) -> HRESULT {
+      return std::exchange(self->mock->recording, true) ? E_FAIL : S_OK;
+    });
+    list.Set(17, +[](Com*, ID3D12Resource*, ID3D12Resource*) {});
+    list.Set(26, +[](Com*, UINT, const D3D12_RESOURCE_BARRIER*) {});
+    fence.Set(8, +[](Com* self) -> UINT64 { return self->mock->completed; });
+    fence.Set(9, +[](Com*, UINT64, HANDLE) -> HRESULT { return E_FAIL; });
+    proxy.Set(8, +[](Com* self, UINT, UINT flags) -> HRESULT {
+      auto& m = *self->mock;
+      if ((flags & DXGI_PRESENT_TEST) != 0) {
+        ++m.test_calls;
+        m.status = {};
+        return S_OK;
+      }
+      ++m.present_calls;
+      m.status = {.framesPresented = (m.enabled && !m.wants_reset ? 2u : 1u),
+                  .frameGenResult = (m.enabled && m.wants_reset ? XEFG_SWAPCHAIN_RESULT_WARNING_TOO_FEW_FRAMES
+                                                             : XEFG_SWAPCHAIN_RESULT_SUCCESS),
+                  .isFrameGenEnabled = m.enabled};
+      if (m.reject_interpolation) {
+        m.status.frameGenResult = XEFG_SWAPCHAIN_RESULT_WARNING_FRAMES_ID_MISMATCH;
+      }
+      return m.present;
+    });
+    proxy.Set(9, +[](Com* self, UINT, REFIID, void** out) -> HRESULT {
+      return FAILED(self->mock->get_buffer) ? self->mock->get_buffer : self->mock->backbuffer.Give(out);
+    });
+    proxy.Set(18, +[](Com*, DXGI_SWAP_CHAIN_DESC1* out) -> HRESULT {
+      *out = {.Width = 20, .Height = 10, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .BufferCount = 1};
+      return S_OK;
+    });
+    proxy.Set(36, +[](Com*) -> UINT { return 0; });
+    proxy.Set(37, +[](Com*, DXGI_COLOR_SPACE_TYPE, UINT* out) -> HRESULT {
+      *out = DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT;
+      return S_OK;
+    });
+    proxy.Set(38, +[](Com* self, DXGI_COLOR_SPACE_TYPE) -> HRESULT { return self->mock->color_space; });
+
+    runtime->xellD3D12CreateContext = +[](ID3D12Device* device, xell_context_handle_t* out) {
+      *out = reinterpret_cast<xell_context_handle_t>(reinterpret_cast<Com*>(device)->mock);
+      return XELL_RESULT_SUCCESS;
+    };
+    runtime->xellSetSleepMode = +[](xell_context_handle_t handle, const xell_sleep_params_t* request) {
+      reinterpret_cast<Mock*>(handle)->sleep = *request;
+      return XELL_RESULT_SUCCESS;
+    };
+    runtime->xellGetSleepMode = +[](xell_context_handle_t handle, xell_sleep_params_t* out) {
+      *out = reinterpret_cast<Mock*>(handle)->sleep;
+      return XELL_RESULT_SUCCESS;
+    };
+    runtime->xellAddMarkerData = +[](xell_context_handle_t, uint32_t, xell_latency_marker_type_t) {
+      return XELL_RESULT_ERROR_INVALID_ARGUMENT;
+    };
+    runtime->xellDestroyContext = +[](xell_context_handle_t handle) {
+      ++reinterpret_cast<Mock*>(handle)->ll_destroys;
+      return XELL_RESULT_SUCCESS;
+    };
+    runtime->xefgSwapChainD3D12CreateContext = +[](ID3D12Device* device, xefg_swapchain_handle_t* out) {
+      *out = reinterpret_cast<xefg_swapchain_handle_t>(reinterpret_cast<Com*>(device)->mock);
+      return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    };
+    runtime->xefgSwapChainSetLatencyReduction = +[](xefg_swapchain_handle_t, void*) {
+      return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    };
+    runtime->xefgSwapChainGetProperties = +[](xefg_swapchain_handle_t, xefg_swapchain_properties_t* out) {
+      out->maxSupportedInterpolations = 1;
+      return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    };
+    runtime->xefgSwapChainD3D12GetProperties =
+        +[](xefg_swapchain_handle_t handle, const xefg_swapchain_d3d12_init_params_t*, uint32_t,
+            uint32_t, DXGI_FORMAT, xefg_swapchain_properties_t*) {
+          return reinterpret_cast<Mock*>(handle)->end_resize_result;
+        };
+    runtime->xefgSwapChainD3D12InitFromSwapChainDesc =
+        +[](xefg_swapchain_handle_t handle, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*,
+            ID3D12CommandQueue*, IDXGIFactory2*, const xefg_swapchain_d3d12_init_params_t* init) {
+          reinterpret_cast<Mock*>(handle)->initialization = *init;
+          return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+        };
+    runtime->xefgSwapChainD3D12GetInitializationParameters =
+        +[](xefg_swapchain_handle_t handle, xefg_swapchain_d3d12_init_params_t* out) {
+          *out = reinterpret_cast<Mock*>(handle)->initialization;
+          return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+        };
+    runtime->xefgSwapChainD3D12GetSwapChainPtr = +[](xefg_swapchain_handle_t handle, REFIID, void** out) {
+      reinterpret_cast<Mock*>(handle)->proxy.Give(out);
+      return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    };
+    runtime->xefgSwapChainSetEnabled = +[](xefg_swapchain_handle_t handle, uint32_t enabled) {
+      auto& m = *reinterpret_cast<Mock*>(handle);
+      if (enabled == 0 && m.fail_disable) return XEFG_SWAPCHAIN_RESULT_ERROR_WRONG_CALL_ORDER;
+      m.enabled = enabled != 0;
+      return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    };
+    runtime->xefgSwapChainD3D12TagFrameResource =
+        +[](xefg_swapchain_handle_t handle, ID3D12CommandList*, uint32_t, const xefg_swapchain_d3d12_resource_data_t* tag) {
+          auto& m = *reinterpret_cast<Mock*>(handle);
+          m.tags.push_back(tag->type);
+          return tag->type == m.fail_tag ? XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT : XEFG_SWAPCHAIN_RESULT_SUCCESS;
+        };
+    runtime->xefgSwapChainTagFrameConstants =
+        +[](xefg_swapchain_handle_t handle, uint32_t, const xefg_swapchain_frame_constant_data_t* constants) {
+          auto& m = *reinterpret_cast<Mock*>(handle);
+          m.tagged_resets.push_back(constants->resetHistory);
+          m.wants_reset = constants->resetHistory != 0;
+          return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+        };
+    runtime->xefgSwapChainSetUiCompositionState = +[](xefg_swapchain_handle_t, xefg_swapchain_ui_composition_state_t) {
+      return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    };
+    runtime->xefgSwapChainSetPresentId = +[](xefg_swapchain_handle_t handle, uint32_t id) {
+      auto& m = *reinterpret_cast<Mock*>(handle);
+      m.bound_ids.push_back(id);
+      return m.id_result;
+    };
+    runtime->xefgSwapChainGetLastPresentStatus = +[](xefg_swapchain_handle_t handle, xefg_swapchain_present_status_t* out) {
+      auto& m = *reinterpret_cast<Mock*>(handle);
+      ++m.status_calls;
+      *out = m.status;
+      return m.query_result;
+    };
+    runtime->xefgSwapChainDestroy = +[](xefg_swapchain_handle_t handle) {
+      auto& m = *reinterpret_cast<Mock*>(handle);
+      ++m.fg_destroys;
+      return m.proxy.refs > 1 ? XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE : XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    };
+  }
+
+  xefg_swapchain_result_t Initialize(sdk::Window* window) {
+    return window->Initialize({.runtime = runtime, .queue = queue.As<ID3D12CommandQueue>(),
+        .factory = proxy.As<IDXGIFactory2>(), .window = reinterpret_cast<HWND>(this),
+        .description = {.Width = 20, .Height = 10, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .BufferCount = 1},
+        .ui_mode = XEFG_SWAPCHAIN_UI_MODE_AUTO});
+  }
+
+  backend::WindowFrameDx12 Frame(uint64_t sequence) {
+    return {.final_color = backbuffer.As<ID3D12Resource>(), .motion = motion.As<ID3D12Resource>(),
+            .depth = depth.As<ID3D12Resource>(), .producer_fence = fence.As<ID3D12Fence>(), .producer_value = 3,
+            .source_epoch = 1, .source_sequence = sequence, .color_version = sequence};
+  }
+
+  static void Resolve(const backend::WindowFrameDx12*, IDXGISwapChain4*, adapter::FrameInputs* out, void* context) noexcept {
+    auto* mock = static_cast<Mock*>(context);
+    // A stationary perspective camera for the fixture's 20x10 viewport.
+    out->camera.view[0] = out->camera.view[5] = out->camera.view[10] = out->camera.view[15] = 1.f;
+    out->camera.projection[0] = 0.5f;
+    out->camera.projection[5] = 1.f;
+    out->camera.projection[10] = 100.f / 99.f;
+    out->camera.projection[11] = 1.f;
+    out->camera.projection[14] = -100.f / 99.f;
+    out->camera.available = true;
+    out->guides_fence = mock->guide_fence.As<ID3D12Fence>();
+    out->guides_value = 7;
+  }
+};
+
+template <typename Check>
+void Run(Check check) {
+  Mock mock;
+  auto owner = std::make_unique<adapter::Owner>();
+  owner->options = {.resolve = &Mock::Resolve, .context = &mock};
+  const bool initialized = mock.Initialize(&owner->window) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  check(initialized, "XeFG mock owner initializes");
+  if (!initialized) return;
+  backend::WindowReceiptDx12 receipt;
+  auto frame = mock.Frame(1);
+  auto* context = owner.get();
+  const auto prepare = [&] { return adapter::Prepare(context, &frame, &receipt); };
+  const auto present = [&](UINT flags = 0) { return adapter::Present(context, 0, flags, &receipt); };
+
+  mock.get_buffer = DXGI_ERROR_INVALID_CALL;
+  check(prepare() == backend::WindowResult::FAILED && present() == DXGI_ERROR_INVALID_CALL && !mock.recording,
+        "GetBuffer failure leaves no open list and preserves HRESULT");
+  mock.get_buffer = S_OK;
+  mock.fail_tag = XEFG_SWAPCHAIN_RES_DEPTH;
+  mock.auto_complete = false;
+  mock.fail_signal = true;
+  check(prepare() == backend::WindowResult::FAILED && present() == E_ACCESSDENIED
+            && receipt.first_read_fence == nullptr && mock.executed == 1 && mock.motion.refs > 1
+            && mock.waits == std::vector<std::pair<ID3D12Fence*, uint64_t>>{
+                {mock.fence.As<ID3D12Fence>(), 3}, {mock.guide_fence.As<ID3D12Fence>(), 7}},
+        "partial Tag executes and retains resources through a failed Signal with independent guide ordering");
+
+  frame = mock.Frame(2);
+  frame.do_not_wait = true;
+  mock.fail_tag = XEFG_SWAPCHAIN_RES_COUNT;
+  check(prepare() == backend::WindowResult::WARMING && present(DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING
+            && mock.signals == std::vector<uint64_t>{1, 1} && mock.present_calls == 0 && mock.motion.refs > 1,
+        "nonblocking busy slot retains its frame and polls a successfully signaled value only");
+  mock.completed = 1;
+  mock.auto_complete = true;
+  mock.present = DXGI_ERROR_WAS_STILL_DRAWING;
+  check(present(DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING && receipt.first_read_value == 2,
+        "deferred Prepare publishes the read fence at the first actual Present");
+  const auto retry_id = mock.bound_ids.back();
+  check(present(DXGI_PRESENT_TEST) == S_OK && mock.test_calls == 1 && mock.status_calls == 1,
+        "TEST leaves owner state untouched and takes no formal status sample");
+  mock.present = S_OK;
+  mock.query_result = XEFG_SWAPCHAIN_RESULT_WARNING_TOO_FEW_FRAMES;
+  check(present(DXGI_PRESENT_DO_NOT_WAIT) == S_OK && mock.bound_ids.back() == retry_id
+            && mock.bound_ids[mock.bound_ids.size() - 2] == retry_id && receipt.reset_to_scratch
+            && !receipt.generation_scheduled && mock.signals.back() > receipt.first_read_value,
+        "retry rebinds its ID, preserves a query warning and fences after Present");
+  const auto retry = adapter::QueryDiagnostics(context).submission;
+  check(retry.present_status_valid && retry.present_status_result == XEFG_SWAPCHAIN_RESULT_WARNING_TOO_FEW_FRAMES,
+        "positive LastPresentStatus warning retains its raw value and output");
+
+  mock.query_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  frame = mock.Frame(3);
+  frame.nr_edited = true;
+  frame.ui = mock.ui.As<ID3D12Resource>();
+  frame.complete_base = frame.final_color;
+  mock.tags.clear();
+  check(prepare() == backend::WindowResult::READY && present() == S_OK && receipt.reset_to_scratch
+            && mock.tags == std::vector<xefg_swapchain_resource_type_t>{XEFG_SWAPCHAIN_RES_BACKBUFFER,
+                XEFG_SWAPCHAIN_RES_MOTION_VECTOR, XEFG_SWAPCHAIN_RES_DEPTH, XEFG_SWAPCHAIN_RES_UI},
+        "accepted NR edit change resets history and tags complete base plus UI without HUDless");
+  frame = mock.Frame(4);
+  frame.nr_edited = true;
+  frame.ui = mock.ui.As<ID3D12Resource>();
+  frame.complete_base = frame.final_color;
+  check(prepare() == backend::WindowResult::READY && present() == S_OK && receipt.generation_scheduled,
+        "first valid pair after the accepted reset can generate");
+
+  frame = mock.Frame(5);
+  mock.id_result = XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+  check(prepare() == backend::WindowResult::READY && present() == S_OK && !receipt.generation_scheduled && !mock.enabled,
+        "SetPresentId failure disables generation and preserves the accepted base");
+  const auto failed_id = mock.bound_ids.back();
+  mock.id_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  frame = mock.Frame(6);
+  mock.present = DXGI_STATUS_OCCLUDED;
+  check(prepare() == backend::WindowResult::READY && present() == DXGI_STATUS_OCCLUDED
+            && mock.bound_ids.back() > failed_id, "occlusion does not reuse an earlier attempted ID");
+  mock.present = S_OK;
+  frame = mock.Frame(7);
+  check(prepare() == backend::WindowResult::READY && present() == S_OK && receipt.reset_to_scratch,
+        "a nonaccepted attempt does not seed history");
+
+  frame = mock.Frame(8);
+  mock.fail_tag = XEFG_SWAPCHAIN_RES_DEPTH;
+  check(prepare() == backend::WindowResult::WARMING && present() == S_OK
+          && receipt.first_read_fence != nullptr && !receipt.generation_scheduled,
+        "partially tagged base is accepted after teardown of the failed interpolation attempt");
+  frame = mock.Frame(9);
+  mock.fail_disable = true;
+  const auto present_calls = mock.present_calls;
+  check(prepare() == backend::WindowResult::FAILED && FAILED(present()) && mock.present_calls == present_calls,
+        "rejected disable prevents an unsafe fallback Present");
+  mock.fail_disable = false;
+  mock.fail_tag = XEFG_SWAPCHAIN_RES_COUNT;
+  frame = mock.Frame(10);
+  check(prepare() == backend::WindowResult::READY && present() == S_OK && receipt.reset_to_scratch,
+        "accepted history recovers after a failed stop");
+  frame = mock.Frame(11);
+  mock.reject_interpolation = true;
+  check(prepare() == backend::WindowResult::READY && present() == S_OK && !receipt.generation_scheduled
+          && adapter::QueryDiagnostics(context).submission.sdk_present.framesPresented == 2,
+        "SDK count is recorded even when the interpolation result contradicts it");
+  mock.reject_interpolation = false;
+
+  check(adapter::BeginResizeChecked(context) == S_OK, "resize drains the owner and releases old slots");
+  mock.end_resize_result = XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
+  check(adapter::EndResize(context, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) == backend::WindowResult::FAILED,
+        "resize reports the SDK property failure");
+  mock.end_resize_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  check(adapter::EndResize(context, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) == backend::WindowResult::READY,
+        "resize can explicitly recover the same physical generation");
+
+  sdk::ComPtr<IDXGISwapChain4> outstanding = owner->window.SwapChain();
+  owner.release();
+  check(!adapter::TryDestroy(context) && mock.fg_destroys == 1 && mock.ll_destroys == 0,
+        "-19 keeps XeLL and owner alive after FG's terminal destroy");
+  outstanding.Reset();
+  check(adapter::TryDestroy(context) && mock.fg_destroys == 1 && mock.ll_destroys == 1,
+        "returning proxy refs permits remaining retirement without destroying FG twice");
+
+  Mock failed_init;
+  void* retired = nullptr;
+  auto initializing = std::make_unique<adapter::Owner>();
+  initializing->options = {.retirement_failure = +[](void* owner, xefg_swapchain_result_t result, void* state) noexcept {
+      if (result == XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE) {
+        *static_cast<void**>(state) = owner;
+      }
+    }, .context = &retired};
+  failed_init.color_space = DXGI_ERROR_INVALID_CALL;
+  sdk::ComPtr<IDXGISwapChain4> initialization_reference = failed_init.proxy.As<IDXGISwapChain4>();
+  const auto failure = failed_init.Initialize(&initializing->window);
+  const auto failed_owner = initializing.release();
+  check(failure == XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED && !adapter::TryDestroy(failed_owner)
+            && retired == failed_owner && failed_init.ll_destroys == 0,
+        "partial initialization transfers failed cleanup to the retirement callback");
+  initialization_reference.Reset();
+  check(adapter::TryDestroy(failed_owner) && failed_init.fg_destroys == 1 && failed_init.ll_destroys == 1,
+        "partially initialized owner retires after returning the remaining references");
+}
+}  // namespace standalone_xefg_owner_cases
