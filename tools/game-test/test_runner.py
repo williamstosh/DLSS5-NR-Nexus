@@ -1430,15 +1430,108 @@ class ScriptBackendTests(unittest.TestCase):
             session.window = dict(hwnd=101, pid=123, created=456, path='game.exe',
                                   command_line='game.exe -debugscripts')
             replacement = dict(hwnd=202, pid=123, created=456, path='game.exe')
-            with mock.patch.object(runner.desktop, 'same_process', return_value=True):
-                with mock.patch.object(runner.desktop, 'window_alive', return_value=False):
-                    with mock.patch.object(runner.desktop, 'windows', return_value=[replacement]):
-                        with mock.patch.object(session, 'event') as event:
-                            self.assertTrue(session.refresh_startup_window())
+            with mock.patch.object(runner.desktop, 'same_process', return_value=True), \
+                    mock.patch.object(runner.desktop, 'window_exists', return_value=False), \
+                    mock.patch.object(runner.desktop, 'window_alive', side_effect=[False, True]), \
+                    mock.patch.object(runner.desktop, 'windows', return_value=[replacement]), \
+                    mock.patch.object(session, 'event') as event:
+                self.assertTrue(session.refresh_startup_window())
             self.assertEqual(session.window['hwnd'], 202)
             self.assertEqual(session.window['command_line'], 'game.exe -debugscripts')
             event.assert_called_once_with('startup_window_rebound', previous_hwnd=101,
                                           hwnd=202, pid=123, created=456)
+
+    def test_script_startup_capture_distinguishes_hwnd_destruction_from_focus_loss(self):
+        for failure in ('hwnd_destroyed', 'focus_lost', 'focus_lost_before_grab', 'process_changed'):
+            with self.subTest(failure=failure), project_temporary_directory() as directory:
+                root = Path(directory)
+                session = runner.Session(dict(executable='game.exe', logs=[], control_backend='script',
+                                              ocr_executable='fixture-ocr.exe', startup_timeout=10), root)
+                original = dict(hwnd=101, pid=123, created=456, path='game.exe', command_line='game.exe -debugscripts')
+                replacement = dict(hwnd=202, pid=123, created=456, path='game.exe')
+                session.window = original
+                alive = {101}
+                foreground = 101
+                grabbed = []
+                same_process = True
+
+                def client_rect(hwnd, rect):
+                    rect._obj.right, rect._obj.bottom = 64, 64
+                    return True
+
+                def grab(**_):
+                    nonlocal foreground, same_process
+                    grabbed.append(foreground)
+                    if len(grabbed) == 1:
+                        if failure != 'focus_lost':
+                            alive.remove(101)
+                            alive.add(202)
+                        foreground = 202 if failure != 'focus_lost' else 999
+                        same_process = failure != 'process_changed'
+                    return Image.new('RGB', (64, 64), 'red' if len(grabbed) == 1 else 'green')
+
+                ocr = mock.Mock(returncode=0, stdout='{"text":"读取游戏 新游戏 退出游戏","lines":[]}'.encode())
+                user32 = mock.Mock()
+                user32.IsWindow.side_effect = lambda hwnd: hwnd in alive
+                user32.GetForegroundWindow.side_effect = lambda: foreground
+                if failure == 'focus_lost_before_grab':
+                    user32.GetForegroundWindow.side_effect = [101, 101, 999]
+                user32.GetClientRect.side_effect = client_rect
+                with mock.patch.object(runner.desktop, 'u', user32), \
+                        mock.patch.object(runner.desktop, 'same_process', side_effect=lambda _: same_process), \
+                        mock.patch.object(runner.desktop, 'window_alive', side_effect=lambda w: w['hwnd'] in alive), \
+                        mock.patch.object(runner.desktop, 'windows', side_effect=[[], [replacement]]) as windows, \
+                        mock.patch.object(runner.desktop.ImageGrab, 'grab', side_effect=grab), \
+                        mock.patch.object(runner.subprocess, 'run', return_value=ocr) as run_ocr, \
+                        mock.patch.object(runner.desktop, 'key') as key, \
+                        mock.patch.object(runner.time, 'sleep'):
+                    if failure == 'hwnd_destroyed':
+                        session.wait_main_menu_ocr(script_startup=True)
+                        self.assertEqual(grabbed, [101, 202])
+                        self.assertEqual(windows.call_count, 2)
+                        run_ocr.assert_called_once()
+                        self.assertFalse(session.automation_input_blocked)
+                        owner = json.loads((root / 'owned-process.json').read_text(encoding='utf-8'))
+                        self.assertEqual(owner, original | {'hwnd': 202})
+                        with Image.open(root / 'main-menu.png') as image:
+                            self.assertEqual(image.getpixel((0, 0)), (0, 128, 0))
+                    else:
+                        error = {'focus_lost': 'foreground changed during capture',
+                                 'focus_lost_before_grab': 'not foreground',
+                                 'process_changed': 'unexpected_exit'}[failure]
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            session.wait_main_menu_ocr(script_startup=True)
+                        self.assertEqual(session.window, original)
+                        self.assertEqual(grabbed, [] if failure == 'focus_lost_before_grab' else [101])
+                        windows.assert_not_called()
+                        run_ocr.assert_not_called()
+                        self.assertFalse((root / 'latest.png').exists())
+                        self.assertTrue(session.automation_input_blocked)
+                user32.SetForegroundWindow.assert_not_called()
+                key.assert_not_called()
+
+    def test_script_startup_refuses_other_process_windows_until_existing_deadline(self):
+        with project_temporary_directory() as directory:
+            root = Path(directory)
+            session = runner.Session(dict(executable='game.exe', logs=[], control_backend='script'), root)
+            original = dict(hwnd=101, pid=123, created=456, path='game.exe')
+            session.window = original
+            replacement = original | {'hwnd': 202}
+            for field, value in (('pid', 124), ('path', 'other.exe'), ('created', 457)):
+                with self.subTest(field=field), \
+                        mock.patch.object(runner.desktop, 'same_process', return_value=True), \
+                        mock.patch.object(runner.desktop, 'window_alive', side_effect=lambda w: w['hwnd'] == 202), \
+                        mock.patch.object(runner.desktop, 'window_exists', return_value=False), \
+                        mock.patch.object(runner.desktop, 'windows', return_value=[replacement | {field: value}]) as windows, \
+                        mock.patch.object(session, 'observe') as observe, \
+                        mock.patch.object(runner.time, 'monotonic', side_effect=[0, 0, 1]), \
+                        mock.patch.object(runner.time, 'sleep'):
+                    with self.assertRaisesRegex(TimeoutError, 'main_menu_timeout'):
+                        session.wait_main_menu_ocr(timeout=1, script_startup=True)
+                    windows.assert_called_once()
+                    observe.assert_not_called()
+                    self.assertEqual(session.window, original)
+                    self.assertFalse((root / 'owned-process.json').exists())
 
     def test_preflight_does_not_build_startup_ocr(self):
         with project_temporary_directory() as directory:

@@ -47,6 +47,17 @@ class ForegroundActivationDenied(RuntimeError):
         super().__init__(message)
         self.diagnostics = diagnostics
 
+class WindowDestroyed(RuntimeError):
+    """The target HWND no longer exists, independently of process ownership."""
+
+def window_exists(hwnd):
+    return bool(u.IsWindow(hwnd))
+
+def _window_failure(window, error):
+    if not window_exists(window['hwnd']):
+        return WindowDestroyed(str(error))
+    return error
+
 def _running(handle):
     status = k.WaitForSingleObject(handle, 0)
     if status == 0x102:
@@ -108,14 +119,14 @@ def same_process(window):
 
 def window_alive(window):
     """Check HWND existence, ownership, and the recorded process identity."""
-    if not u.IsWindow(window['hwnd']):
+    if not window_exists(window['hwnd']):
         return False
     pid = W.DWORD()
     if not (u.GetWindowThreadProcessId(window['hwnd'], C.byref(pid))
             and pid.value == window['pid'] and same_process(window)):
         return False
     # Recheck ownership after the potentially slower process query.
-    return bool(u.IsWindow(window['hwnd'])
+    return bool(window_exists(window['hwnd'])
                 and u.GetWindowThreadProcessId(window['hwnd'], C.byref(pid))
                 and pid.value == window['pid'])
 
@@ -215,7 +226,7 @@ def activate(window):
     first_attempt = last_attempt = None
     while time.monotonic() < deadline:
         if not window_alive(window):
-            raise RuntimeError('Target window disappeared or process identity changed')
+            raise _window_failure(window, RuntimeError('Target window disappeared or process identity changed'))
         foreground = u.GetForegroundWindow()
         if foreground == window['hwnd']:
             return dict(result='already_foreground', foreground_hwnd=int(foreground))
@@ -263,22 +274,24 @@ def activate(window):
             return dict(result='activated', **diagnostic)
         time.sleep(min(.05, max(0, deadline - time.monotonic())))
     diagnostics = dict(attempts=attempts, first_attempt=first_attempt, last_attempt=last_attempt)
-    raise ForegroundActivationDenied('Target cannot acquire foreground; no input sent', diagnostics)
+    raise _window_failure(window, ForegroundActivationDenied(
+        'Target cannot acquire foreground; no input sent', diagnostics))
 
 def ensure_foreground(window):
     """Acquire and verify the exact target window without a human handoff."""
     started = time.monotonic()
     activation = activate(window)
     if not window_alive(window) or u.GetForegroundWindow() != window['hwnd']:
-        raise ForegroundActivationDenied('Target lost foreground or identity after activation; no input sent')
+        raise _window_failure(window, ForegroundActivationDenied(
+            'Target lost foreground or identity after activation; no input sent'))
     return dict(hwnd=window['hwnd'], pid=window['pid'], created=window['created'],
                 elapsed_ms=round((time.monotonic() - started) * 1000, 3), activation=activation)
 
 def require_foreground(window, action):
     if not window_alive(window):
-        raise RuntimeError(f'Target identity changed; no {action} performed')
+        raise _window_failure(window, RuntimeError(f'Target identity changed; no {action} performed'))
     if u.GetForegroundWindow() != window['hwnd']:
-        raise RuntimeError(f'Target is not foreground; no {action} performed')
+        raise _window_failure(window, RuntimeError(f'Target is not foreground; no {action} performed'))
 
 def grant_foreground_permission(pid):
     """Ask Windows to let this test worker activate its owned game window."""
@@ -300,12 +313,12 @@ def capture(window, destination, *, activate=True):
         require_foreground(window, 'capture')
     rect, point = W.RECT(), W.POINT()
     if not u.GetClientRect(window['hwnd'], C.byref(rect)) or not u.ClientToScreen(window['hwnd'], C.byref(point)):
-        raise C.WinError(C.get_last_error())
+        raise _window_failure(window, C.WinError(C.get_last_error()))
     if rect.right < 64 or rect.bottom < 64:
         raise RuntimeError('Target window is minimized or too small')
     img = ImageGrab.grab(bbox=(point.x, point.y, point.x + rect.right, point.y + rect.bottom), all_screens=True)
     if not window_alive(window) or u.GetForegroundWindow() != window['hwnd']:
-        raise RuntimeError('Target identity or foreground changed during capture')
+        raise _window_failure(window, RuntimeError('Target identity or foreground changed during capture'))
     img.save(destination)
     thumb = img.resize((64, 36)).convert('L')
     stat = ImageStat.Stat(thumb)

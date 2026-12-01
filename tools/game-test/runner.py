@@ -432,11 +432,13 @@ class Session:
         with (self.out / 'events.jsonl').open('a', encoding='utf-8') as stream:
             stream.write(json.dumps(dict(time=stamp(), kind=kind, **data), ensure_ascii=False) + '\n')
 
-    def activate(self):
+    def activate(self, *, startup_observation=False):
         try:
             receipt = desktop.ensure_foreground(self.window)
             self.event('automatic_foreground_confirmed', phase='runner_input', **receipt)
         except Exception as error:
+            if startup_observation and isinstance(error, desktop.WindowDestroyed):
+                raise
             self.automation_input_blocked = True
             self.event('automatic_foreground_failed', phase='runner_input', error=repr(error),
                        diagnostics=getattr(error, 'diagnostics', None))
@@ -444,18 +446,23 @@ class Session:
 
     def refresh_startup_window(self):
         """Rebind a recreated startup HWND only while process identity is unchanged."""
-        if not self.window or not desktop.same_process(self.window):
-            return False
-        if desktop.window_alive(self.window):
+        previous = self.window
+        if not previous or not desktop.same_process(previous):
+            raise RuntimeError('unexpected_exit')
+        if desktop.window_alive(previous):
             return True
+        if desktop.window_exists(previous['hwnd']):
+            raise RuntimeError('Target startup window identity changed')
         candidates = [window for window in desktop.windows(self.cfg['executable'])
-                      if window['pid'] == self.window['pid']
-                      and window['created'] == self.window['created']]
-        if len(candidates) != 1:
+                      if window['hwnd'] != previous['hwnd']
+                      and window['pid'] == previous['pid']
+                      and window['created'] == previous['created']
+                      and window['path'] == previous['path']]
+        if len(candidates) != 1 or not desktop.window_alive(candidates[0]):
             return False
-        previous = dict(self.window)
-        self.window = candidates[0]
-        self.window['command_line'] = previous.get('command_line')
+        if desktop.window_exists(previous['hwnd']):
+            raise RuntimeError('Target startup window identity changed')
+        self.window = dict(candidates[0], command_line=previous.get('command_line'))
         dump(self.out / 'owned-process.json', self.window)
         self.event('startup_window_rebound', previous_hwnd=previous['hwnd'],
                    hwnd=self.window['hwnd'], pid=self.window['pid'],
@@ -468,8 +475,9 @@ class Session:
         if not desktop.same_process(self.window):
             raise RuntimeError('unexpected_exit')
         capture_hold = self.ui_state == 'capture_hold'
+        startup_observation = script_startup and self.ui_state == 'starting'
         if not capture_hold:
-            self.activate()
+            self.activate(startup_observation=startup_observation)
         self.number += 1
         path = self.out / 'latest.png'
         if region_state is None and self.ui_state in ('main_menu', 'pause_menu', 'load_menu'):
@@ -479,7 +487,12 @@ class Session:
                 self.automation_input_blocked = True
                 raise
         region_state = region_state or self.ui_state
-        metrics = desktop.capture(self.window, path, activate=not capture_hold)
+        try:
+            metrics = desktop.capture(self.window, path, activate=not (capture_hold or startup_observation))
+        except Exception as error:
+            if startup_observation and not isinstance(error, desktop.WindowDestroyed):
+                self.automation_input_blocked = True
+            raise
         region = {
             'main_menu': (.08, .31, .27, .73), 'pause_menu': (.08, .31, .27, .73),
             'load_menu': (.29, .15, .84, .80), 'scene': (.78, .25, .995, .37),
@@ -660,14 +673,21 @@ class Session:
     def wait_main_menu_ocr(self, timeout=None, *, script_startup=False):
         deadline = time.monotonic() + (timeout or self.cfg['startup_timeout'])
         last_skip = 0
+        startup_observation = script_startup and self.ui_state == 'starting'
         while time.monotonic() < deadline:
-            if self.control_backend == 'script':
+            if startup_observation and not self.refresh_startup_window():
+                time.sleep(.25)
+                continue
+            try:
+                obs = self.observe('startup', script_startup=script_startup)
+            except desktop.WindowDestroyed as error:
+                if not startup_observation:
+                    raise
                 if not desktop.same_process(self.window):
-                    raise RuntimeError('unexpected_exit')
-                if not self.refresh_startup_window():
-                    time.sleep(.25)
-                    continue
-            obs = self.observe('startup', script_startup=script_startup)
+                    self.automation_input_blocked = True
+                    raise RuntimeError('unexpected_exit') from error
+                time.sleep(.25)
+                continue
             text = compact(obs['text'])
             normalized_text = text.casefold()
             if 'unexpected' in normalized_text and 'token_' in normalized_text:
