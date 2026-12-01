@@ -744,7 +744,7 @@ inline void CollectDisabledVulkanDlaa(PresentWindow* window, VkQueue queue) {
     }
   }
   const bool import_retired = (window->estimator == nullptr || window->estimator->CollectDlaaMotionOff());
-  if (window->dlaa == nullptr && import_retired && window->estimator != nullptr
+  if (window->dlaa == nullptr && import_retired && window->estimator != nullptr && window->generator == nullptr
       && !window->estimator_has_nr_or_fg_reader && window->estimator->TransfersComplete()) {
     window->estimator.reset();
     window->targets = {};
@@ -1267,6 +1267,8 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
                 : window->color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
                 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
             library.c_str());
+        // A late FG enable may borrow the already prepared DLAA estimator.
+        window->estimator_has_nr_or_fg_reader = true;
       } catch (const std::exception& error) {
         window->generator_unavailable = true;
         Log(reshade::log::level::warning, error.what());
