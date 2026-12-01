@@ -1,4 +1,9 @@
 """Start a protected entry point in the shell's filesystem context, without UI."""
+import sys
+
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
+
 import argparse
 import codecs
 import ctypes
@@ -10,12 +15,24 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
-import sys
 import uuid
 
 from guard import _plain_path
 
-ROOT = Path(__file__).resolve().parents[2]
+def _project_root():
+    source = Path(__file__).resolve()
+    entry = Path('tools/game-test/normal_process.py')
+    # Frozen workers live below an attempt directory in tmp/ or artifacts/.
+    for root in source.parents:
+        relative = source.relative_to(root)
+        if relative == entry:
+            return root
+        if relative.parts[0].lower() in ('tmp', 'artifacts') and (root / entry).is_file():
+            return root
+    raise ValueError('Cannot locate the project workspace for the normal-context probe.')
+
+
+ROOT = _project_root()
 JOBS = ROOT / 'tmp' / 'normal-process'
 MARKER = 'NR_NEXUS_NORMAL_USER_CONTEXT'
 
@@ -121,14 +138,15 @@ def _has_package_identity():
     raise ctypes.WinError(result)
 
 
-def _job_directory():
+def _job_directory(*, create=True):
     if JOBS != ROOT / 'tmp' / 'normal-process' or not _same_path(_directory_path(ROOT), ROOT):
         raise ValueError('Normal-process output must stay in the verified project workspace.')
     # Verify each parent before creating anything below it. A junction can
     # point to another volume even when its spelling is inside the workspace.
     for directory in (JOBS.parent, JOBS):
         _plain_path(directory)
-        directory.mkdir(exist_ok=True)
+        if create:
+            directory.mkdir(exist_ok=True)
         if not _same_path(_directory_path(directory), directory):
             raise ValueError(f'Normal-process output path was redirected: {directory}')
     return JOBS
@@ -223,13 +241,24 @@ def launch(argv, cwd=None):
 
 
 def worker(job_path):
-    job_path = Path(job_path).resolve(strict=True)
+    job_path = Path(os.path.abspath(job_path))
     directory = job_path.parent
-    if (job_path.name != 'job.json' or directory.parent != JOBS.resolve()
+    if (job_path.name != 'job.json' or directory.parent != JOBS
             or uuid.UUID(directory.name).hex != directory.name):
         raise ValueError('Worker jobs must be ROOT/tmp/normal-process/<uuid>/job.json.')
+    _job_directory(create=False)
+    _plain_path(job_path, file=True)
+    if not _same_path(_directory_path(directory), directory):
+        raise ValueError(f'Normal-process job path was redirected: {directory}')
+    stdout_path = directory / 'stdout.log'
+    stderr_path = directory / 'stderr.log'
+    result_path = directory / 'result.json'
+    for path in (stdout_path, stderr_path, result_path):
+        _plain_path(path)
+        if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
+            raise ValueError(f'Expected an independent worker output file: {path}')
     result = dict(exitcode=1, pid=os.getpid())
-    with (directory / 'stdout.log').open('ab', buffering=0) as stdout, (directory / 'stderr.log').open('ab', buffering=0) as stderr:
+    with stdout_path.open('ab', buffering=0) as stdout, stderr_path.open('ab', buffering=0) as stderr:
         try:
             result['filesystem_context'] = require_normal_context()
             job = json.loads(job_path.read_text(encoding='utf-8'))
@@ -242,7 +271,7 @@ def worker(job_path):
         except Exception as error:
             result['error'] = str(error)
             stderr.write((str(error) + '\n').encode('utf-8', errors='replace'))
-    (directory / 'result.json').write_text(json.dumps(result, ensure_ascii=False), encoding='utf-8')
+    result_path.write_text(json.dumps(result, ensure_ascii=False), encoding='utf-8')
     return result['exitcode']
 
 

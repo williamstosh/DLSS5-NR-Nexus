@@ -18,8 +18,8 @@ import normal_process as normal
 @unittest.skipUnless(os.name == 'nt', 'Windows shell parent required')
 class NormalProcessTests(unittest.TestCase):
     def setUp(self):
-        self.scratch = normal.JOBS / uuid.uuid4().hex
-        self.scratch.mkdir(parents=True)
+        self.scratch = normal._job_directory() / uuid.uuid4().hex
+        self.scratch.mkdir()
         self.addCleanup(shutil.rmtree, self.scratch)
         self.helper = str(Path(normal.__file__).resolve())
 
@@ -68,6 +68,63 @@ class NormalProcessTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'verified project workspace'):
                 normal.probe()
         self.assertFalse(outside.exists())
+
+    def test_standalone_probe_without_b_does_not_cache_guard(self):
+        source = self.scratch / 'source'
+        source.mkdir()
+        for name in ('normal_process.py', 'guard.py'):
+            shutil.copyfile(Path(self.helper).with_name(name), source / name)
+        cache = self.scratch / 'cache'
+        result = subprocess.run([sys.executable, '-E', '-S', '-X', f'pycache_prefix={cache}',
+                                 str(source / 'normal_process.py'), '--probe'],
+                                cwd=self.scratch, capture_output=True, encoding='utf-8', timeout=15)
+        self.assertIn(result.returncode, (0, 2), result.stdout + result.stderr)
+        self.assertFalse(list(self.scratch.rglob('guard.*.pyc')))
+
+    def test_worker_refuses_junction_before_opening_outputs(self):
+        jobs = self.scratch / 'tmp/normal-process'
+        jobs.parent.mkdir()
+        redirected = self.scratch / 'redirected'
+        directory = redirected / uuid.uuid4().hex
+        directory.mkdir(parents=True)
+        (directory / 'job.json').write_text('{}', encoding='utf-8')
+        junction, target = ("'" + str(path).replace("'", "''") + "'" for path in (jobs, redirected))
+        subprocess.run(['pwsh.exe', '-NoProfile', '-NonInteractive', '-Command',
+                        f'New-Item -ItemType Junction -Path {junction} -Target {target} -ErrorAction Stop | Out-Null'],
+                       capture_output=True, check=True, timeout=15)
+        self.addCleanup(jobs.rmdir)
+        with mock.patch.multiple(normal, ROOT=self.scratch, JOBS=jobs):
+            with self.assertRaisesRegex(ValueError, 'Reparse points are forbidden'):
+                normal.worker(jobs / directory.name / 'job.json')
+        self.assertEqual(list(directory.iterdir()), [directory / 'job.json'])
+
+    def test_worker_refuses_linked_output_before_opening_logs(self):
+        job = self.scratch / 'job.json'
+        job.write_text('{}', encoding='utf-8')
+        original = self.scratch / 'original.json'
+        original.write_text('keep', encoding='utf-8')
+        os.link(original, self.scratch / 'result.json')
+        with self.assertRaisesRegex(ValueError, 'independent worker output file'):
+            normal.worker(job)
+        self.assertEqual(original.read_text(encoding='utf-8'), 'keep')
+        self.assertFalse((self.scratch / 'stdout.log').exists())
+        self.assertFalse((self.scratch / 'stderr.log').exists())
+
+    def test_worker_accepts_plain_job_and_writes_receipt(self):
+        job = self.scratch / 'job.json'
+        stdout = self.scratch / 'stdout.log'
+        stderr = self.scratch / 'stderr.log'
+        stdout.touch()
+        stderr.touch()
+        code = "import sys; print('relay stdout'); print('relay stderr', file=sys.stderr); sys.exit(7)"
+        job.write_text(json.dumps(dict(argv=[sys.executable, '-B', '-c', code], cwd=str(self.scratch))),
+                       encoding='utf-8')
+        self.assertEqual(normal.worker(job), 7)
+        receipt = json.loads((self.scratch / 'result.json').read_text(encoding='utf-8'))
+        self.assertEqual(receipt['exitcode'], 7)
+        self.assertEqual(Path(receipt['filesystem_context']['actual']).parent, normal.JOBS)
+        self.assertEqual(stdout.read_text(encoding='utf-8'), 'relay stdout\n')
+        self.assertEqual(stderr.read_text(encoding='utf-8'), 'relay stderr\n')
 
     def test_redirected_parent_to_normal_shell_worker_and_descendant(self):
         parent = normal.probe()

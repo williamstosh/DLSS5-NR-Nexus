@@ -1,4 +1,9 @@
 """Bounded real-game smoke tests. All receipts are local; no automatic upload."""
+import sys
+
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
+
 import argparse
 import hashlib
 import json
@@ -9,7 +14,6 @@ import re
 import shutil
 import statistics
 import subprocess
-import sys
 import time
 import traceback
 import uuid

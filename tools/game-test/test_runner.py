@@ -1015,17 +1015,47 @@ class ExitTests(unittest.TestCase):
         self.assertEqual(result['result'], 'failed')
         self.assertIn('log inaccessible', result['diagnostic_error'])
 
-    def test_frozen_worker_imports_all_runtime_dependencies(self):
+    def test_frozen_worker_runs_context_probe_in_repository_scratch(self):
         (self.out / 'saves').mkdir()
-        cfg = self.session.cfg | dict(profile=str(self.out), save_dir='saves')
-        with mock.patch('guard.ProtectedFiles', side_effect=RuntimeError('synthetic stop before launch')):
+        cfg = self.session.cfg | dict(profile=str(self.out), save_dir='saves', scenario='menu')
+        with (mock.patch('guard.ProtectedFiles', side_effect=RuntimeError('synthetic stop before launch')),
+              mock.patch.object(runner, 'crash_reports', return_value={}),
+              mock.patch.object(runner.crash_evidence, 'collect', return_value={})):
             runner.run_attempt(cfg, self.out / 'attempt')
         source = self.out / 'attempt/source'
         manifest = json.loads((self.out / 'attempt/source-manifest.json').read_text(encoding='utf-8'))
         self.assertIn('normal_process.py', [item['name'] for item in manifest['files']])
-        result = runner.subprocess.run([sys.executable, '-B', '-c', 'import runner'], cwd=source,
+        code = '''
+import json
+import sys
+from unittest.mock import patch
+import runner
+
+require_context = runner.normal_process.require_normal_context
+
+def report_context():
+    context = require_context()
+    print(json.dumps(context))
+    return context
+
+with (patch.object(runner.normal_process, 'require_normal_context', report_context),
+      patch.object(runner.Session, 'launch', side_effect=RuntimeError('synthetic worker stop')),
+      patch.object(runner.Session, 'shutdown'), patch.object(runner.Session, 'finish_script_log_capture')):
+    sys.exit(runner.main())
+'''
+        local_appdata = self.out / 'synthetic-local-appdata'
+        local_appdata.mkdir()
+        result = runner.subprocess.run([sys.executable, '-B', '-c', code, '--worker', str(source.parent)],
+                                       cwd=source, env=dict(os.environ, LOCALAPPDATA=str(local_appdata)),
                                        capture_output=True, text=True, timeout=20)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(Path(receipt['expected']).parent, runner.ROOT / 'tmp/normal-process')
+        self.assertEqual(Path(receipt['actual']), Path(receipt['expected']))
+        self.assertFalse(Path(receipt['actual']).exists())
+        self.assertFalse((local_appdata / 'NR Nexus').exists())
+        worker_result = json.loads((source.parent / 'result.json').read_text(encoding='utf-8'))
+        self.assertEqual(worker_result['error'], 'synthetic worker stop')
 
     def test_transient_failure_retries_at_most_twice_and_keeps_attempt_records(self):
         cfg = dict(executable='game.exe', scenario='smoke')

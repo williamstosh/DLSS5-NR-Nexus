@@ -219,7 +219,7 @@ with (run / 'actions.jsonl').open('a', encoding='utf-8') as journal:
 
 Windows 入口在替换安装文件前只读核对 `LocalAppData` 与已存在的 `NR Nexus` 目录的最终句柄路径，并检查当前进程的 Windows 包身份。合成写入只在本仓库验证过的 `tmp/normal-process/` 内执行，核对实际文件句柄路径后清除该次探针。发现 AppData 路径重定向或包身份时，整个入口从当前用户的普通桌面上下文重新运行。备份、游戏启动、存档保护和恢复处于同一上下文。验证失败会拒绝安装，插件仍使用原来的保存路径，启动输出仍实时转发给采集流程。
 
-已经运行的平台客户端可能保留旧启动环境；首次切换前须正常退出并从普通桌面环境重启 Steam，不接管已有游戏。预设仍保存到普通 `%LOCALAPPDATA%\NR Nexus\Presets`。排查时可单独运行 `normal_process.py --probe`（正常返回0，重定向返回2，检查失败返回1）；直接调用 `runner.py` 遇到重定向会拒绝启动，应改用上述 PowerShell 入口。
+已经运行的平台客户端可能保留旧启动环境；首次切换前须正常退出并从普通桌面环境重启 Steam，不接管已有游戏。预设仍保存到普通 `%LOCALAPPDATA%\NR Nexus\Presets`。在仓库根目录使用上文指定的 Python 执行 `-B tools/game-test/normal_process.py --probe` 可单独排查（正常返回0，重定向返回2，检查失败返回1）。直接调用 `runner.py` 遇到重定向会拒绝启动，应改用上述 PowerShell 入口。
 
 ## 不启动游戏的回归
 
