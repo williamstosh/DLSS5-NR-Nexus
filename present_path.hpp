@@ -2328,7 +2328,9 @@ inline void RegisterPresentGuideRead(PresentGuideSet* capture, ID3D12GraphicsCom
   auto* native_device = reader_device.Get();
   renodx::utils::directx::NativeFromReShadeProxy(&native_device);
   auto read = std::make_shared<native_guide_queue::GuideReadPacket>();
-  read->queue = queue;
+  read->present_queue = queue;
+  read->device = renodx::utils::directx::NativeIdentity(native_device);
+  read->producer = native_list;
   read->motion_clone = capture->motion;
   read->depth_clone = capture->depth;
   read->recording = {capture->sr_recording->list, capture->sr_recording->generation};
@@ -2350,14 +2352,12 @@ inline void RegisterPresentGuideRead(PresentGuideSet* capture, ID3D12GraphicsCom
     Transition(read->reader.Get(), *snapshot, D3D12_RESOURCE_STATE_COPY_DEST, kGuideReadState, 0);
     return true;
   };
-  if (FAILED(native_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&read->fence)))
-      || FAILED(native_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&read->allocator)))
+  if (FAILED(native_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&read->allocator)))
       || FAILED(native_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, read->allocator.Get(),
           nullptr, IID_PPV_ARGS(&read->reader)))
       || !copy_guide(read->motion_clone.Get(), read->motion.GetAddressOf())
       || !copy_guide(read->depth_clone.Get(), read->depth.GetAddressOf())
       || FAILED(read->reader->Close())) return;
-  read->commands = {.producer = native_list, .reader = read->reader.Get(), .fence = read->fence.Get(), .value = 1};
   if (submission::RegisterGuideRead(*capture->sr_recording, read)) {
     capture->dx12_guide_read = std::move(read);
   }
@@ -2699,6 +2699,11 @@ inline void CapturePresentGuides(
     target->native_copy_tail = {.list = native_list, .owner = owner, .frontend = frontend,
         .buffer_generation = copy_owner->standalone_dx12_buffer_generation};
     standalone_copy_lists[target - present_guide_sets].store(native_list, std::memory_order_release);
+    if (target->streamline_camera != nullptr) {
+      // Color ownership may only become known in a later recording. Capture
+      // the guides while this exact SR recording still owns their versions.
+      RegisterPresentGuideRead(target, native_list, *copy_owner, 0);
+    }
   } else if (unpredicated_clones && target->observes_scene_writes && direct_owner) {
     const auto stream = present_streams.find(reinterpret_cast<const void*>(direct_owner.swapchain));
     if (stream != present_streams.end() && stream->second.application_output == capture_output
@@ -5255,7 +5260,9 @@ inline void SealStandaloneCopyGuideRead(ID3D12GraphicsCommandList* list) {
       ClearStandaloneCopy(&capture);
       continue;
     }
-    RegisterPresentGuideRead(&capture, list, stream->second, tail.destination);
+    if (capture.dx12_guide_read == nullptr) {
+      RegisterPresentGuideRead(&capture, list, stream->second, tail.destination);
+    }
     if (capture.dx12_guide_read == nullptr) {
       ClearStandaloneCopy(&capture);
       continue;

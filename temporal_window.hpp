@@ -81,6 +81,8 @@ inline std::pair<FenceRef, uint64_t> StandaloneDx12GuideSubmission(const Present
   if (capture.sr_recording == nullptr || !capture.sr_recording->commands_closed.load()
       || !capture.sr_recording->submitted.load() || !capture.observes_scene_writes
       || capture.completed_multiple_queues || StandaloneSceneSuperseded(capture)) return {};
+  if (capture.dx12_guide_read_required && (capture.dx12_guide_read == nullptr
+      || !capture.dx12_guide_read->forwarded_with_receipt.load(std::memory_order_acquire))) return {};
 
   std::vector<std::pair<FenceRef, uint64_t>> receipts;
   const auto use = submission::UseSubmissionTokens(capture.marker, &receipts, capture.sr_recording.get(),
@@ -101,18 +103,18 @@ inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const
                                            IUnknown* queue, IUnknown* application_color) {
   const auto& read = capture.dx12_guide_read;
   const auto& source = stream.standalone_source;
+  const auto& tail = capture.native_copy_tail;
   const auto application_buffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(application_color));
-  const bool reader_matches = read != nullptr && read->returned.load(std::memory_order_acquire)
-      && read->commands.executed && SUCCEEDED(read->commands.signal)
-      && read->fence->GetCompletedValue() != UINT64_MAX
+  const bool reader_matches = read != nullptr && read->forwarded_with_receipt.load(std::memory_order_acquire)
       && read->capture_serial == capture.serial && capture.output == stream.application_output
       && read->configuration == configuration_generation.load(std::memory_order_relaxed)
       && read->frontend == stream.temporal_frontend && read->frontend == source.frontend
-      && read->application_buffer == application_buffer && read->application_buffer == source.application_color
-      && read->buffer_generation == source.buffer_generation && read->queue == stream.standalone_dx12_queue
-      && renodx::utils::directx::SameNativeObject(read->queue.Get(), queue);
+      && (read->application_buffer == application_buffer || (read->application_buffer == 0 && tail.sealed))
+      && application_buffer == source.application_color && read->buffer_generation == source.buffer_generation
+      && read->present_queue == stream.standalone_dx12_queue
+      && renodx::utils::directx::SameNativeObject(read->present_queue.Get(), queue)
+      && renodx::utils::directx::SameNativeObject(read->producer_queue.Get(), queue);
   if (!reader_matches) return false;
-  const auto& tail = capture.native_copy_tail;
   if (!tail.sealed) return true;
   Microsoft::WRL::ComPtr<ID3D12Resource> color;
   uint64_t generation = 0;
@@ -147,7 +149,7 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
       const auto [fence, value] = StandaloneDx12GuideSubmission(candidate);
       if (value == 0) continue;
       std::shared_lock completions(queue_completion_mutex);
-      auto* native_queue = (candidate.dx12_guide_read != nullptr ? candidate.dx12_guide_read->queue.Get()
+      auto* native_queue = (candidate.dx12_guide_read != nullptr ? candidate.dx12_guide_read->producer_queue.Get()
                                                                : static_cast<ID3D12CommandQueue*>(queue));
       const auto producer = queue_completions.find(native_queue);
       if (producer == queue_completions.end() || fence.fence != producer->second.fence) continue;
@@ -409,7 +411,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
     renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
     camera_hooks_ready = InstallQueueCompletionHooks(native_queue);
-    if (camera_hooks_ready && application_identity.buffer_generation != 0 && RegisterD12OffscreenReadQueue(native_queue)) {
+    if (camera_hooks_ready && application_identity.buffer_generation != 0 && TracksNativeGuideQueue(native_queue)) {
       dx12_guide_queue = native_queue;
     }
   }
@@ -1435,7 +1437,7 @@ inline bool PrepareIndependentWindow(
       if (capture == std::end(present_guide_sets) || capture->dx12_guide_read != private_guides.read
           || source_frame->producer_fence == nullptr || source_frame->producer_value == 0
           || source_frame->producer_fence->GetCompletedValue() == UINT64_MAX
-          || !MatchesStandaloneDx12GuideRead(*capture, stream, private_guides.read->queue.Get(), source_frame->application_color)
+          || !MatchesStandaloneDx12GuideRead(*capture, stream, private_guides.read->present_queue.Get(), source_frame->application_color)
           || StandaloneDx12GuideSubmission(*capture).second == 0) return false;
     }
     const auto& camera = stream.standalone_explicit_camera;
@@ -2190,11 +2192,7 @@ inline HRESULT CreateIndependentDxgi(
       if (queue != nullptr) {
         auto* native = queue.Get();
         renodx::utils::directx::NativeFromReShadeProxy(&native);
-        GuardHook([&] {
-          if (InstallQueueCompletionHooks(native)) {
-            RegisterD12OffscreenReadQueue(native);
-          }
-        });
+        GuardHook([&] { InstallQueueCompletionHooks(native); });
       }
       standalone_xefg_frontend.store(reinterpret_cast<uintptr_t>(*output), std::memory_order_release);
       report(queue != nullptr ? "attached_dx12" : "attached_dx11");

@@ -151,7 +151,6 @@
 #include "nr_fg_output_probe.hpp"
 #endif
 #include "control_mask_execution.hpp"
-#include "native_guide_queue_gate.hpp"
 #include "fg_xefg.hpp"
 #include "fg_native_options.hpp"
 #include "native_fg_ui_alpha_observation.hpp"
@@ -23564,42 +23563,8 @@ static_assert(std::is_same_v<decltype(&ID3D12CommandQueue::ExecuteCommandLists),
               "(count, command_lists)");
 
 inline void* real_queue_execute_command_lists = nullptr;
-
-struct D12GuideReadQueue {
-  ID3D12CommandQueue* const queue;  // The frontend and any claimed reader own the queue.
-  IUnknown* const identity;
-  native_guide_queue::Gate gate;
-
-  explicit D12GuideReadQueue(ID3D12CommandQueue* native)
-      : queue(native), identity(renodx::utils::directx::NativeIdentity(native)) {}
-
-  bool Matches(ID3D12CommandQueue* native) const noexcept {
-    return native == queue || (native != nullptr && identity != nullptr
-        && renodx::utils::directx::NativeIdentity(native) == identity);
-  }
-};
-
-inline std::atomic<std::shared_ptr<D12GuideReadQueue>> d12_guide_read_queue;
-inline void* real_guide_queue_signal = nullptr;
-inline void* real_guide_queue_wait = nullptr;
-// Targets are inspected only while queue_hook_mutex is held.
+// The target is inspected only while queue_hook_mutex is held.
 inline void* native_queue_execute_target = nullptr;
-inline void* guide_queue_signal_target = nullptr;
-inline void* guide_queue_wait_target = nullptr;
-
-inline HRESULT STDMETHODCALLTYPE HookedD12GuideQueueSignal(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) {
-  const auto signal = reinterpret_cast<native_guide_queue::QueueFenceCall>(real_guide_queue_signal);
-  const auto scope = d12_guide_read_queue.load(std::memory_order_acquire);
-  return scope != nullptr && scope->Matches(queue) ? scope->gate.FenceCall(queue, fence, value, signal)
-                                                   : signal(queue, fence, value);
-}
-
-inline HRESULT STDMETHODCALLTYPE HookedD12GuideQueueWait(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) {
-  const auto wait = reinterpret_cast<native_guide_queue::QueueFenceCall>(real_guide_queue_wait);
-  const auto scope = d12_guide_read_queue.load(std::memory_order_acquire);
-  return scope != nullptr && scope->Matches(queue) ? scope->gate.FenceCall(queue, fence, value, wait)
-                                                   : wait(queue, fence, value);
-}
 
 // Near-zero detour cost when no lease can be handed out (tracker not yet
 // installed or already unhooked).  The flag itself is declared next to the
@@ -23640,6 +23605,21 @@ inline void ResolveQueueCompletionLocked(ID3D12CommandQueue* queue) {
           "unproven resources until teardown");
     }
   }
+}
+
+inline QueueCompletion* ResolveSubmitQueueCompletion(ID3D12CommandQueue* queue, std::shared_lock<std::shared_mutex>* map) {
+  runtime_lock::LockCounted(map, &submit_lock_blocked, &submit_lock_wait_max_ns);
+  auto entry = queue_completions.find(queue);
+  if (entry == queue_completions.end()) {
+    map->unlock();
+    {
+      const std::lock_guard create(queue_completion_mutex);
+      ResolveQueueCompletionLocked(queue);
+    }
+    map->lock();
+    entry = queue_completions.find(queue);
+  }
+  return (entry != queue_completions.end() && entry->second.fence != nullptr ? &entry->second : nullptr);
 }
 
 // A submit can reach the driver after the Present observer that it saw has
@@ -23774,6 +23754,7 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
   const auto edit_fg_execute_entry_ns = (!edit_fg_submissions.empty() ? edit_fg_observation::NowNs() : 0);
 #endif
   control_mask_execution::ExecutionResult ordered;
+  std::shared_ptr<native_guide_queue::GuideReadPacket> appended_guide;
   {
     const auto camera_order = temporal_backend::standalone_camera_source::observer.Enabled()
         ? standalone_camera_queue_order.load(std::memory_order_acquire) : nullptr;
@@ -23797,37 +23778,58 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
     // domain, so a draw cannot consume old bytes between these two operations.
     if (observe_camera || observe_foreign) camera_lock = std::unique_lock(camera_order->submit_mutex);
     const auto forward = reinterpret_cast<QueueExecuteCommandListsFn>(real_queue_execute_command_lists);
-    const auto scope = d12_guide_read_queue.load(std::memory_order_acquire);
-    if (scope == nullptr || !scope->Matches(queue)) {
+    if (std::ranges::none_of(pending_submissions, [](const auto& pending) { return pending.guide_read != nullptr; })) {
       ordered = control_mask_execution::ExecuteOrdered(queue, count, command_lists, forward);
     } else {
       ordered = control_mask_execution::ExecuteOrderedWithKind(queue, count, command_lists,
           [&](ID3D12CommandQueue* actual, UINT actual_count, ID3D12CommandList* const* actual_lists,
               control_mask_execution::ForwardKind kind) {
+            if (kind != control_mask_execution::ForwardKind::kOrdinaryBatch || actual_count == 0
+                || actual_count == std::numeric_limits<UINT>::max() || actual_lists == nullptr
+                || shutting_down.load(std::memory_order_acquire)) {
+              forward(actual, actual_count, actual_lists);
+              return;
+            }
             std::shared_ptr<native_guide_queue::GuideReadPacket> packet;
-            if (kind == control_mask_execution::ForwardKind::kOrdinaryBatch && actual_count != 0
-                && actual_lists != nullptr
-                && !shutting_down.load(std::memory_order_acquire)) {
-              const auto frontend = standalone_xefg_frontend.load(std::memory_order_acquire);
-              const auto configuration = configuration_generation.load(std::memory_order_relaxed);
-              for (const auto& pending : pending_submissions) {
-                if (pending.guide_read == nullptr) continue;
-                auto* producer = pending.guide_read->commands.producer;
-                if (producer == nullptr || std::count(actual_lists, actual_lists + actual_count, producer) != 1
-                    || !submission::CanForwardGuideRead(pending, scope->queue, producer, frontend, configuration)) continue;
-                if (packet != nullptr) {
-                  packet.reset();
-                  break;
-                }
-                packet = pending.guide_read;
+            const auto frontend = standalone_xefg_frontend.load(std::memory_order_acquire);
+            const auto configuration = configuration_generation.load(std::memory_order_relaxed);
+            for (const auto& pending : pending_submissions) {
+              if (pending.guide_read == nullptr) continue;
+              auto* producer = pending.guide_read->producer;
+              if (producer == nullptr || std::count(actual_lists, actual_lists + actual_count, producer) != 1
+                  || !submission::CanForwardGuideRead(pending, actual, producer, frontend, configuration)) continue;
+              if (packet != nullptr) {
+                forward(actual, actual_count, actual_lists);
+                return;
               }
+              packet = pending.guide_read;
             }
-            scope->gate.Execute(actual, actual_count, actual_lists,
-                packet != nullptr ? &packet->commands : nullptr, forward,
-                reinterpret_cast<native_guide_queue::QueueFenceCall>(real_guide_queue_signal));
-            if (packet != nullptr) {
-              packet->returned.store(true, std::memory_order_release);
+            if (packet == nullptr) {
+              forward(actual, actual_count, actual_lists);
+              return;
             }
+            std::vector<ID3D12CommandList*> batch;
+            GuardHook([&] {
+              {
+                std::shared_lock map(queue_completion_mutex, std::defer_lock);
+                auto* tracker = ResolveSubmitQueueCompletion(actual, &map);
+                if (tracker == nullptr) return;
+                const std::lock_guard signal(tracker->signal_mutex);
+                if (tracker->faulted) return;
+              }
+              batch.reserve(static_cast<size_t>(actual_count) + 1);
+              batch.insert(batch.end(), actual_lists, actual_lists + actual_count);
+              batch.push_back(packet->reader.Get());
+            });
+            if (batch.size() != static_cast<size_t>(actual_count) + 1) {
+              forward(actual, actual_count, actual_lists);
+              return;
+            }
+            // The tail list touches only private textures and has explicit
+            // barriers for the clone writes. A queue Signal or Wait cannot
+            // split a single native batch between those writes and this read.
+            forward(actual, actual_count + 1, batch.data());
+            appended_guide = std::move(packet);
           });
     }
     if (observe_camera) GuardHook([&] {
@@ -23906,29 +23908,15 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
     // below would otherwise AddRef a released fence.
     FenceRef completion_fence;
     uint64_t completion_value = 0;
+    bool guide_receipt = false;
+    bool retirement_only = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     uintptr_t edit_fg_signal_fence = 0;
     uint64_t edit_fg_signal_value = 0;
 #endif
     {
-      std::shared_lock<std::shared_mutex> map(queue_completion_mutex,
-                                              std::defer_lock);
-      runtime_lock::LockCounted(&map, &submit_lock_blocked,
-                                &submit_lock_wait_max_ns);
-      auto entry = queue_completions.find(queue);
-      if (entry == queue_completions.end()) {
-        map.unlock();
-        {
-          std::lock_guard<std::shared_mutex> create(queue_completion_mutex);
-          ResolveQueueCompletionLocked(queue);
-        }
-        map.lock();
-        entry = queue_completions.find(queue);
-      }
-      QueueCompletion* const tracker =
-          entry != queue_completions.end() && entry->second.fence != nullptr
-              ? &entry->second
-              : nullptr;
+      std::shared_lock map(queue_completion_mutex, std::defer_lock);
+      auto* tracker = ResolveSubmitQueueCompletion(queue, &map);
       std::unique_lock<std::mutex> signal;
       if (tracker != nullptr) {
         tracker->last_submit_ns.store(SteadyNowNs(), std::memory_order_relaxed);
@@ -23937,7 +23925,7 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
         runtime_lock::LockCounted(&signal, &submit_lock_blocked,
                                   &submit_lock_wait_max_ns);
       }
-      if (tracker != nullptr && !tracker->faulted) {
+      if (tracker != nullptr && (!tracker->faulted || appended_guide != nullptr)) {
         const uint64_t value =
             tracker->last_assigned.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -23946,12 +23934,20 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
           edit_fg_signal_value = value;
         }
 #endif
-        if (SUCCEEDED(queue->Signal(tracker->fence, value))) {
+        auto result = queue->Signal(tracker->fence, value);
+        guide_receipt = appended_guide != nullptr && !tracker->faulted && SUCCEEDED(result);
+        retirement_only = appended_guide != nullptr && !guide_receipt;
+        if (FAILED(result) && appended_guide != nullptr && tracker->fence->GetCompletedValue() != UINT64_MAX) {
+          // The reader already ran in the forwarded batch. A second signal
+          // can retire it, but cannot make this frame's guide receipt usable.
+          result = queue->Signal(tracker->fence, value);
+        }
+        if (SUCCEEDED(result) || (appended_guide != nullptr && tracker->fence->GetCompletedValue() == UINT64_MAX)) {
           if (!pending_submissions.empty()) {
             completion_fence = FenceRef(tracker->fence);
           }
           completion_value = value;
-        } else {
+        } else if (!tracker->faulted) {
           // The fence can no longer prove completions. Keep the queue entry marked
           // faulted so future leases are incomplete and retirement fails closed.
           tracker->faulted = true;
@@ -23965,8 +23961,13 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
     // the reservations unprovable - their generations retain until teardown,
     // never guessed.
     submission::CompleteSubmission(
-        pending_submissions, completion_fence.fence, completion_value, queue_order, healthy_native_forward);
-    if (present_submit.isolated && healthy_native_forward && count == 1 && !completion_fence.empty()
+        pending_submissions, completion_fence.fence, completion_value,
+        (retirement_only ? submission::QueueOrderProof{} : queue_order), healthy_native_forward && !retirement_only);
+    if (guide_receipt && healthy_native_forward && !completion_fence.empty()) {
+      appended_guide->producer_queue = queue;
+      appended_guide->forwarded_with_receipt.store(true, std::memory_order_release);
+    }
+    if (present_submit.isolated && healthy_native_forward && !retirement_only && count == 1 && !completion_fence.empty()
         && present_order->entered.load() == present_submit.entry) {
       present_order->producer_entry = present_submit.entry;
       present_order->producer_value = completion_value;
@@ -24132,40 +24133,11 @@ inline bool InstallQueueCompletionHooks(ID3D12CommandQueue* queue) {
 }
 
 
-// Register the native queue before the source can record any private guide
-// reads. The same real implementation must cover Execute, Signal and Wait.
-inline bool RegisterD12OffscreenReadQueue(ID3D12CommandQueue* queue) {
+inline bool TracksNativeGuideQueue(ID3D12CommandQueue* queue) {
   if (queue == nullptr || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
-  std::lock_guard lock(queue_hook_mutex);
+  const std::lock_guard lock(queue_hook_mutex);
   auto* const* table = *reinterpret_cast<void***>(queue);
-  if (!queue_hook_installed || table[kQueueSlotExecuteCommandLists] != native_queue_execute_target) return false;
-  auto* signal = table[kQueueSlotSignal];
-  auto* wait = table[kQueueSlotWait];
-  if (signal == nullptr || wait == nullptr || signal == wait) return false;
-  if (guide_queue_signal_target != nullptr
-      && (guide_queue_signal_target != signal || guide_queue_wait_target != wait)) return false;
-  const auto active = d12_guide_read_queue.load(std::memory_order_acquire);
-  if (active != nullptr && active->Matches(queue)) return true;
-  const auto next = std::make_shared<D12GuideReadQueue>(queue);
-  if (next->identity == nullptr) return false;
-  if (guide_queue_signal_target == nullptr) {
-    std::lock_guard transaction(renodx::utils::vtable::TransactionMutex());
-    if (!renodx::utils::vtable::BeginTransaction()) return false;
-    real_guide_queue_signal = signal;
-    real_guide_queue_wait = wait;
-    DetourUpdateThread(GetCurrentThread());
-    if (DetourAttach(&real_guide_queue_signal, &HookedD12GuideQueueSignal) != NO_ERROR
-        || DetourAttach(&real_guide_queue_wait, &HookedD12GuideQueueWait) != NO_ERROR
-        || DetourTransactionCommit() != NO_ERROR) {
-      DetourTransactionAbort();
-      return false;
-    }
-    guide_queue_signal_target = signal;
-    guide_queue_wait_target = wait;
-  }
-  if (active != nullptr) active->gate.StopReads();
-  d12_guide_read_queue.store(next, std::memory_order_release);
-  return true;
+  return queue_hook_installed && table[kQueueSlotExecuteCommandLists] == native_queue_execute_target;
 }
 
 inline void UnhookQueueCompletionHooks() {
@@ -24181,9 +24153,6 @@ inline void UnhookQueueCompletionHooks() {
         DetourDetach(
             &real_queue_execute_command_lists,
             &HookedQueueExecuteCommandLists) == NO_ERROR
-        && (guide_queue_signal_target == nullptr
-            || (DetourDetach(&real_guide_queue_signal, &HookedD12GuideQueueSignal) == NO_ERROR
-                && DetourDetach(&real_guide_queue_wait, &HookedD12GuideQueueWait) == NO_ERROR))
         && DetourTransactionCommit() == NO_ERROR;
   }
   if (detours_detached) {
@@ -24191,10 +24160,7 @@ inline void UnhookQueueCompletionHooks() {
     // (UnhookCommandListStateHooks): detaching at a device rebuild nulled
     // the forward pointer under game threads still inside this detour, and
     // every engine submits from threads the teardown does not stop.
-    d12_guide_read_queue.store({}, std::memory_order_release);
     native_queue_execute_target = nullptr;
-    guide_queue_signal_target = nullptr;
-    guide_queue_wait_target = nullptr;
     queue_hook_installed = false;
     queue_hook_attempts = 0;
     queue_hook_next_attempt_present = 0;

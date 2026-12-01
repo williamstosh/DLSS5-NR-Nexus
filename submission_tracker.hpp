@@ -521,13 +521,18 @@ inline bool RegisterGuideRead(const RecordingStatus& status, const std::shared_p
   return true;
 }
 
-// Use only at the native ordinary-list forward. The gate must cover that
-// forward and the following reader and real Signal on the named queue.
+// The reader is appended to the real ordinary batch on this producer queue.
 inline bool CanForwardGuideRead(const PendingSubmission& pending, ID3D12CommandQueue* queue, ID3D12CommandList* list,
                                 uintptr_t frontend, uint64_t configuration) {
   const auto& read = pending.guide_read;
-  if (read == nullptr || read->queue.Get() != queue || read->commands.producer != list
-      || read->frontend != frontend || read->configuration != configuration) return false;
+  if (read == nullptr || read->producer != list || read->reader == nullptr || read->reader.Get() == list
+      || read->present_queue == nullptr || read->device == nullptr || read->frontend != frontend
+      || read->configuration != configuration || queue == nullptr) return false;
+  Microsoft::WRL::ComPtr<ID3D12Device> device;
+  if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT
+      || FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || device == nullptr
+      || renodx::utils::directx::NativeIdentity(device.Get()) != read->device.Get()) return false;
+  if (!renodx::utils::directx::SameNativeObject(queue, read->present_queue.Get()) && device->GetNodeCount() != 1) return false;
   const std::lock_guard lock(tracker_mutex);
   const auto tracked = tracked_lists.find(pending.list);
   if (tracked == tracked_lists.end() || tracked->second.current != pending.generation) return false;
