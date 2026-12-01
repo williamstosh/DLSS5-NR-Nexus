@@ -2,8 +2,10 @@
 #pragma once
 
 #include <windows.h>
+#include <psapi.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
 #include <condition_variable>
 #include <cstdint>
@@ -14,8 +16,10 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "../detour_guard.hpp"
 #include "../fg_xefg.hpp"
@@ -191,7 +195,7 @@ struct State {
   std::shared_mutex mutex;
   HMODULE backend = nullptr, library = nullptr;
   std::wstring path;
-  CreateGeneratorDx12Fn create = nullptr;
+  WindowResult (*create)(const CreateGeneratorDx12*, HMODULE, void**) noexcept = nullptr;
   RecordGeneratorDx12Fn record = nullptr;
   DestroyGeneratorDx12Fn destroy = nullptr;
   Query query = nullptr;
@@ -437,7 +441,7 @@ inline uint32_t ObserveDispatch(void** context, const Header* description) {
   return result;
 }
 
-inline HMODULE OptiTarget(void* address) noexcept {
+inline HMODULE OptiTarget(void* address, void** entry = nullptr) noexcept {
   for (uint32_t hop = 0; address != nullptr && hop < 12; ++hop) {
     HMODULE image = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -453,8 +457,10 @@ inline HMODULE OptiTarget(void* address) noexcept {
       constexpr wchar_t name[] = L"OptiScaler";
       for (uint32_t index = 0;
            text != nullptr && index + std::size(name) <= size; ++index) {
-        if (std::memcmp(text + index, name, sizeof(name) - sizeof(wchar_t)) == 0)
+        if (std::memcmp(text + index, name, sizeof(name) - sizeof(wchar_t)) == 0) {
+          if (entry != nullptr) *entry = address;
           return image;
+        }
       }
     }
     std::array<uint8_t, 6> bytes{};
@@ -480,11 +486,69 @@ inline HMODULE OptiTarget(void* address) noexcept {
   }
   return nullptr;
 }
+struct PublicFfxTable {
+  HMODULE library = nullptr;
+  HMODULE opti = nullptr;
+  std::wstring path;
+  std::array<void*, 5> exports{};
+  std::array<void*, 5> opti_entries{};
+};
+
+inline bool SameOptiPublicEntries(const PublicFfxTable& left, const PublicFfxTable& right) noexcept {
+  return left.opti != nullptr && left.opti == right.opti && left.opti_entries == right.opti_entries;
+}
+inline std::optional<PublicFfxTable> ReadPublicFfxTable(HMODULE library, std::wstring path) {
+  PublicFfxTable table{.library = library, .path = std::move(path)};
+  constexpr std::array names{"ffxCreateContext", "ffxDestroyContext",
+                             "ffxConfigure", "ffxDispatch", "ffxQuery"};
+  for (size_t index = 0; index < names.size(); ++index) {
+    table.exports[index] = reinterpret_cast<void*>(GetProcAddress(library, names[index]));
+    const auto owner = OptiTarget(table.exports[index], &table.opti_entries[index]);
+    if (owner == nullptr || (table.opti != nullptr && table.opti != owner)) return std::nullopt;
+    table.opti = owner;
+  }
+  return table;
+}
+
+inline std::optional<PublicFfxTable> FindLoadedPublicFfx() {
+  std::vector<HMODULE> loaded(128);
+  DWORD bytes = 0;
+  for (size_t attempt = 0;; ++attempt) {
+    const auto capacity = static_cast<DWORD>(loaded.size() * sizeof(HMODULE));
+    if (!K32EnumProcessModules(GetCurrentProcess(), loaded.data(), capacity, &bytes)) return std::nullopt;
+    if (bytes <= capacity) break;
+    if (attempt >= 2) return std::nullopt;
+    loaded.resize(bytes / sizeof(HMODULE));
+  }
+  std::optional<PublicFfxTable> selected;
+  for (size_t index = 0; index < bytes / sizeof(HMODULE); ++index) {
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                           reinterpret_cast<LPCWSTR>(loaded[index]), &module)) continue;
+    const std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> reference(module, FreeLibrary);
+    std::array<wchar_t, 32768> path{};
+    const auto length = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
+    if (length == 0 || length == path.size()) continue;
+    const auto name = std::filesystem::path(path.data()).filename();
+    if (_wcsicmp(name.c_str(), L"amd_fidelityfx_loader_dx12.dll") != 0
+        && _wcsicmp(name.c_str(), L"amd_fidelityfx_framegeneration_dx12.dll") != 0
+        && _wcsicmp(name.c_str(), L"amd_fidelityfx_dx12.dll") != 0) continue;
+    auto candidate = ReadPublicFfxTable(module, std::wstring(path.data(), length));
+    if (!candidate) continue;
+    if (selected && !SameOptiPublicEntries(*selected, *candidate)) {
+      return std::nullopt;
+    }
+    if (!selected || _wcsicmp(name.c_str(), L"amd_fidelityfx_loader_dx12.dll") == 0) {
+      selected = std::move(candidate);
+    }
+  }
+  return selected;
+}
 }  // namespace internal
 
 // Device-time setup, outside the rendering path. A changed player INI is never
 // used to manufacture readiness: the loaded public FFX input must answer it.
-inline bool Configure(HMODULE backend, const wchar_t* library_path) noexcept {
+inline bool Configure(HMODULE backend) noexcept {
   using namespace internal;
   try {
     const std::lock_guard operation(calls);
@@ -493,34 +557,27 @@ inline bool Configure(HMODULE backend, const wchar_t* library_path) noexcept {
       state.stopped = false;
       return true;
     }
-    if (backend == nullptr || library_path == nullptr || !std::filesystem::path(library_path).is_absolute())
+    if (backend == nullptr) return false;
+    const auto public_table = FindLoadedPublicFfx();
+    if (!public_table) return false;
+    HMODULE library = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                           reinterpret_cast<LPCWSTR>(public_table->library), &library)) return false;
+    std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> reference(library, FreeLibrary);
+    const auto confirmed = ReadPublicFfxTable(library, public_table->path);
+    if (!confirmed || library != public_table->library || confirmed->opti != public_table->opti
+        || confirmed->exports != public_table->exports || confirmed->opti_entries != public_table->opti_entries) {
       return false;
-    const auto library = LoadLibraryExW(library_path, nullptr,
-                                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-    if (library == nullptr)
-      return false;
-    const std::array<const char*, 4> names{
-        "ffxCreateContext", "ffxDestroyContext", "ffxConfigure", "ffxDispatch"};
-    HMODULE opti = nullptr;
-    for (size_t index = 0; index < names.size(); ++index) {
-      state.real[index] =
-          reinterpret_cast<void*>(GetProcAddress(library, names[index]));
-      const auto target = OptiTarget(state.real[index]);
-      if (target == nullptr || (opti != nullptr && target != opti)) {
-        FreeLibrary(library);
-        return false;
-      }
-      opti = target;
     }
-    state.query = reinterpret_cast<Query>(GetProcAddress(library, "ffxQuery"));
-    state.create = reinterpret_cast<CreateGeneratorDx12Fn>(
-        GetProcAddress(backend, "NexusTemporalCreateGeneratorDx12"));
+    std::copy_n(confirmed->exports.begin(), state.real.size(), state.real.begin());
+    state.query = reinterpret_cast<Query>(confirmed->exports.back());
+    state.create = reinterpret_cast<decltype(state.create)>(
+        GetProcAddress(backend, "NexusTemporalCreateBoundGeneratorDx12"));
     state.record = reinterpret_cast<RecordGeneratorDx12Fn>(
         GetProcAddress(backend, "NexusTemporalRecordGeneratorDx12"));
     state.destroy = reinterpret_cast<DestroyGeneratorDx12Fn>(
         GetProcAddress(backend, "NexusTemporalDestroyGeneratorDx12"));
-    if (state.query == nullptr || OptiTarget(reinterpret_cast<void*>(state.query)) != opti || state.create == nullptr || state.record == nullptr || state.destroy == nullptr) {
-      FreeLibrary(library);
+    if (state.create == nullptr || state.record == nullptr || state.destroy == nullptr) {
       return false;
     }
     HMODULE pinned = nullptr;
@@ -529,7 +586,6 @@ inline bool Configure(HMODULE backend, const wchar_t* library_path) noexcept {
                             &pinned)
         || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                                reinterpret_cast<LPCWSTR>(state.create), &pinned)) {
-      FreeLibrary(library);
       return false;
     }
     const std::array<void*, 4> detours{
@@ -546,10 +602,17 @@ inline bool Configure(HMODULE backend, const wchar_t* library_path) noexcept {
     }
     size_t failed = 0;
     const auto count = detour_guard::AttachAll(hooks, &failed);
-    state.installed = count == hooks.size();
-    state.stopped = !state.installed;
-    state.library = library;
-    state.path = library_path;
+    if (count != hooks.size()) {
+      for (const auto& hook : hooks) {
+        if (*hook.real != nullptr) (void)detour_guard::Detach(hook);
+      }
+      state.stopped = true;
+      return false;
+    }
+    state.installed = true;
+    state.stopped = false;
+    state.library = reference.release();
+    state.path = confirmed->path;
     state.backend = backend;
     return state.installed;
   } catch (...) {
@@ -631,7 +694,7 @@ inline WindowResult Submit(const SourceTemporalAccess& access,
           .color_space = frame.color_space,
           .inverted_depth = frame.inverted_depth,
           .library_path = state.path.c_str()};
-      if (state.create(&information, &owner->generator) != WindowResult::READY)
+      if (state.create(&information, state.library, &owner->generator) != WindowResult::READY)
         return WindowResult::FAILED;
       std::unique_lock lock(state.mutex);
       if (state.native_context != nullptr || state.owner != nullptr)

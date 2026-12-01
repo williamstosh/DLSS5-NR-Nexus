@@ -75,6 +75,18 @@ int wmain(int count, wchar_t** arguments) {
   xefg::internal::source_temporal_sdk_context = 0;
   if (invoke(forward, handle, 0) != 47 || observed != 4)
     return 10;
+  if (opti::internal::ReadPublicFfxTable(library, arguments[1])) return 14;
+  const auto entry = reinterpret_cast<void*>(invoke);
+  const opti::internal::PublicFfxTable loader{.opti = library,
+      .opti_entries = {entry, entry, entry, entry, entry}};
+  auto split = loader;
+  split.library = GetModuleHandleW(nullptr);
+  if (!opti::internal::SameOptiPublicEntries(loader, split)) return 15;
+  split.opti_entries.back() = reinterpret_cast<void*>(&QueryInput);
+  if (opti::internal::SameOptiPublicEntries(loader, split)) return 16;
+  split = loader;
+  split.opti = GetModuleHandleW(nullptr);
+  if (opti::internal::SameOptiPublicEntries(loader, split)) return 17;
   FreeLibrary(library);
   opti::internal::state.installed = true;
   opti::internal::state.query = QueryInput;
@@ -91,6 +103,6 @@ int wmain(int count, wchar_t** arguments) {
 #else
   constexpr uint32_t dev = 0;
 #endif
-  std::cout << "PASS temporal opti ffx evidence=CPU+MOCK cases=8 dev=" << dev << '\n';
+  std::cout << "PASS temporal opti ffx evidence=CPU+MOCK cases=12 dev=" << dev << '\n';
   return 0;
 }

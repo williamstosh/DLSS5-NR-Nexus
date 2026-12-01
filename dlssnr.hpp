@@ -26232,6 +26232,7 @@ inline void InstallHooks() {
       && ((count <= 5) || (count % 90 == 0) || ProcessModuleSetChanged());
   module_scan_presents.fetch_add(1, std::memory_order_relaxed);
   if (do_full_scan) module_scans.fetch_add(1, std::memory_order_relaxed);
+  bool opti_ffx_seen = false;
   if (do_full_scan) {
     // NRCrashDump's dbghelp, loaded here: outside DllMain (the full scan's
     // own condition) and before any crash needs it.
@@ -26261,6 +26262,9 @@ inline void InstallHooks() {
             && me.hModule != addon_module) {
           renodx_mod_loaded.store(true, std::memory_order_relaxed);
         }
+        opti_ffx_seen |= (w == L"amd_fidelityfx_loader_dx12.dll"
+                          || w == L"amd_fidelityfx_framegeneration_dx12.dll"
+                          || w == L"amd_fidelityfx_dx12.dll");
         if (w.find(L"nvngx") == std::wstring::npos) continue;   // only NGX copies
         if (w.find(L"dlssnr") != std::wstring::npos) continue;   // never hook our NR runtime
         if (w.find(L"dlssg") != std::wstring::npos) continue;    // never detour the frame-generation plugin
@@ -26281,6 +26285,14 @@ inline void InstallHooks() {
       }
       CloseHandle(snap);
     }
+  }
+  if (opti_ffx_seen && independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+    std::shared_ptr<temporal_backend::client::Module> module;
+    {
+      std::shared_lock lock(temporal_backend::client::modules.mutex);
+      module = temporal_backend::client::modules.current;
+    }
+    if (module != nullptr) temporal_backend::opti_ffx::Configure(module->image);
   }
   // After the scan (auto's tool detection needs one), before the empty
   // check: a D3D11 process that never loads NGX still states its route.
@@ -27360,8 +27372,7 @@ inline void OnInitDevice(reshade::api::device* device) {
         module = temporal_backend::client::modules.current;
       }
       if (module != nullptr) {
-        const auto library = module->assets / L"amd_fidelityfx_dx12.dll";
-        temporal_backend::opti_ffx::Configure(module->image, library.c_str());
+        temporal_backend::opti_ffx::Configure(module->image);
       }
     }
     temporal_media::mf::Install([]() noexcept {

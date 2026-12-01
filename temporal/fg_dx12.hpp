@@ -197,6 +197,16 @@ struct Window {
 
   bool Load(const wchar_t* path) {
     library = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    return BindPublicExports();
+  }
+
+  bool LoadBound(HMODULE module) {
+    if (module == nullptr || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                                reinterpret_cast<LPCWSTR>(module), &library)) return false;
+    return library == module && BindPublicExports();
+  }
+
+  bool BindPublicExports() {
     if (library == nullptr) return false;
     create = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(library, "ffxCreateContext"));
     destroy = reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(library, "ffxDestroyContext"));
@@ -991,8 +1001,8 @@ extern "C" __declspec(dllexport) void NexusTemporalDestroyWindowDx12(void* conte
   delete static_cast<renodx::addons::dlss5::temporal_backend::fg_dx12::Window*>(context);
 }
 
-extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalCreateGeneratorDx12(
-    const renodx::addons::dlss5::temporal_backend::CreateGeneratorDx12* information, void** context) noexcept {
+static renodx::addons::dlss5::temporal_backend::WindowResult CreateTemporalGeneratorDx12(
+    const renodx::addons::dlss5::temporal_backend::CreateGeneratorDx12* information, HMODULE public_library, void** context) noexcept {
   using namespace renodx::addons::dlss5::temporal_backend;
   if (information == nullptr || context == nullptr || information->abi_version != WINDOW_ABI_VERSION
       || information->device == nullptr || information->width == 0 || information->height == 0
@@ -1004,7 +1014,8 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
     owner->description = {.Width = information->width, .Height = information->height, .Format = information->format, .SampleDesc = {1, 0}};
     owner->color_space = information->color_space;
     owner->inverted_depth = information->inverted_depth;
-    if (!owner->Load(information->library_path) || !owner->CreateFeature()) return WindowResult::FAILED;
+    if (!(public_library != nullptr ? owner->LoadBound(public_library) : owner->Load(information->library_path))
+        || !owner->CreateFeature()) return WindowResult::FAILED;
     *context = owner.release();
     return WindowResult::READY;
   } catch (...) {
@@ -1012,6 +1023,16 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
   }
 }
 
+extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalCreateGeneratorDx12(
+    const renodx::addons::dlss5::temporal_backend::CreateGeneratorDx12* information, void** context) noexcept {
+  return CreateTemporalGeneratorDx12(information, nullptr, context);
+}
+
+extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalCreateBoundGeneratorDx12(
+    const renodx::addons::dlss5::temporal_backend::CreateGeneratorDx12* information, HMODULE public_library, void** context) noexcept {
+  if (public_library == nullptr) return renodx::addons::dlss5::temporal_backend::WindowResult::INVALID_INPUT;
+  return CreateTemporalGeneratorDx12(information, public_library, context);
+}
 extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalRecordGeneratorDx12(
     void* context, const renodx::addons::dlss5::temporal_backend::GeneratorFrameDx12* frame) noexcept {
   using namespace renodx::addons::dlss5::temporal_backend;
