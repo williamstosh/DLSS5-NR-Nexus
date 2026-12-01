@@ -191,7 +191,7 @@
         ["temporal_window.hpp", "inline bool CanEstimateStandaloneFrame("],
         ["temporal/backend.cpp", "NexusTemporalEnqueueStandaloneEstimateDx12("],
         ["temporal/depth.hpp", "bool RunQueued("],
-        ["shaders/temporal_guides.cs_6_2.hlsl", "void WriteXeFGGuides("],
+        ["shaders/temporal_guides.cs_6_2.hlsl", "void WriteXeFGDeviceDepth("],
         ["temporal/standalone_xefg_present_adapter.hpp", "const bool reference_mismatch ="],
         ["temporal/standalone_depth_dx11.hpp", "[[nodiscard]] Lease Capture("],
         ["temporal_client.hpp", "struct ReadPoint {"],

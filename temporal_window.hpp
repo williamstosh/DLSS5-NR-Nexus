@@ -189,15 +189,16 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
     const auto application_color = reinterpret_cast<uintptr_t>(
         renodx::utils::directx::NativeIdentity(captured.application_color));
     if (application_color == 0 || request.application_color != application_color) return;
-    if (request.share_with_nr) {
+    bool share_with_nr = request.share_with_nr;
+    if (share_with_nr) {
       D3D11_TEXTURE2D_DESC application_desc{};
       captured.application_color->GetDesc(&application_desc);
       const auto staged_desc = captured.color->GetDesc();
       // The Bridge's own NR inputs describe the unconverted application
       // color. A frontend snapshot that swizzled or changed it is not shared.
-      if (application_desc.Format != staged_desc.Format || application_desc.Width != staged_desc.Width
-          || application_desc.Height != staged_desc.Height || application_desc.SampleDesc.Count != 1
-          || staged_desc.SampleDesc.Count != 1) return;
+      share_with_nr = application_desc.Format == staged_desc.Format && application_desc.Width == staged_desc.Width
+          && application_desc.Height == staged_desc.Height && application_desc.SampleDesc.Count == 1
+          && staged_desc.SampleDesc.Count == 1;
     }
     auto& stream = entry->second;
     const auto& pair = stream.temporal_source.pair;
@@ -206,7 +207,12 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         || !stream.temporal_source_new || stream.temporal_source_pending || stream.temporal_media_source.associated
         || stream.temporal_delivery.edited || stream.temporal_delivery.HasGuides(request.epoch, request.sequence)
         || stream.standalone_guides.HasGuides(request.epoch, request.sequence)) return;
-    stream.standalone_dx11_early = {.output = request.output, .shared_with_nr = request.share_with_nr,
+    auto* native_guides = SelectStandaloneNativeGuides(stream, captured.application_color,
+        renodx::utils::directx::NativeIdentity(bridge.context_native), true);
+    const bool estimate = native_guides == nullptr
+        && CanEstimateStandaloneFrame(stream, renodx::utils::directx::NativeIdentity(bridge.device11_base), true);
+    if (request.share_with_nr && !share_with_nr && !estimate) return;
+    stream.standalone_dx11_early = {.output = request.output, .shared_with_nr = share_with_nr,
         .color_space = captured.color_space, .source_epoch = request.epoch, .source_sequence = request.sequence,
         .buffer_generation = captured.buffer_generation, .application_attempt = captured.application_attempt,
         .application_color = application_color, .color = captured.color,
@@ -216,11 +222,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         .color_space = captured.color_space, .source_generation = request.epoch, .source_sequence = request.sequence,
         .reset = !pair.continuous, .visible_x = pair.current.region.x, .visible_y = pair.current.region.y,
         .visible_width = pair.current.region.width, .visible_height = pair.current.region.height};
-    auto* native_guides = SelectStandaloneNativeGuides(stream, captured.application_color,
-        renodx::utils::directx::NativeIdentity(bridge.context_native), true);
-    const bool estimate = native_guides == nullptr
-        && CanEstimateStandaloneFrame(stream, renodx::utils::directx::NativeIdentity(bridge.device11_base), true);
-    if (estimate && !request.share_with_nr) {
+    if (estimate && !share_with_nr) {
       frame.want_estimated_depth = false;
     }
     const auto submit = [&] {
@@ -792,11 +794,11 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         && !stream.temporal_media_source.associated && native_dlaa_enabled.load(std::memory_order_relaxed) == 0
         && reinterpret_cast<uintptr_t>(frontend) == standalone_xefg_frontend.load(std::memory_order_acquire)
         && !stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence)) {
+      const auto* device = renodx::utils::directx::NativeIdentity(
+          reinterpret_cast<IUnknown*>(queue->get_device()->get_native()));
       bool share_with_nr = false;
       if (nr_present && dx11_pre_effects != nullptr && bridge.queue != nullptr
           && bridge_state.load(std::memory_order_acquire) == BridgeState::kUp) {
-        const auto* device = renodx::utils::directx::NativeIdentity(
-            reinterpret_cast<IUnknown*>(queue->get_device()->get_native()));
         // Native guides retain priority. If this device has any native
         // capture, leave selection and estimation with the usual Bridge path.
         share_with_nr = device != nullptr && std::ranges::none_of(present_guide_sets, [device](const auto& guides) {
@@ -806,7 +808,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       }
       const auto application_color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
           reinterpret_cast<IUnknown*>(color.handle)));
-      if (application_color != 0 && (!nr_present || share_with_nr)) {
+      if (application_color != 0
+          && (!nr_present || share_with_nr || CanEstimateStandaloneFrame(stream, device, true))) {
         early_xefg = {.logical = swapchain, .output = output, .application_color = application_color,
                       .epoch = stream.temporal_epoch, .sequence = sequence, .share_with_nr = share_with_nr};
       }
@@ -814,7 +817,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     if (capture_pre_effects && dx11_pre_effects != nullptr && nr_present) {
       *dx11_pre_effects = {.module = module, .frontend = frontend,
                            .generation = stream.temporal_epoch, .sequence = sequence};
-      capture_pre_effects = early_xefg.share_with_nr;
+      capture_pre_effects = early_xefg.logical != nullptr;
     }
   }
   if (capture_pre_effects) {
@@ -1004,7 +1007,9 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       .visible_x = pair.current.region.x, .visible_y = pair.current.region.y,
       .visible_width = pair.current.region.width, .visible_height = pair.current.region.height};
   auto* native_guides = (!bridged ? SelectStandaloneNativeGuides(stream, color, native_queue, false) : nullptr);
-  const bool estimate = !bridged && native_guides == nullptr
+  // A failed late NR receipt cannot show that the application color was
+  // untouched. Start estimation only at an entry that owns the unedited S.
+  const bool estimate = !bridged && (early_xefg || before_nr) && native_guides == nullptr
       && CanEstimateStandaloneFrame(stream, NativeIdentity(reinterpret_cast<IUnknown*>(queue->get_device()->get_native())), false);
   if (early_xefg && !estimate && enabled.load(std::memory_order_relaxed)
       && hook_point.load(std::memory_order_relaxed) == kHookPresent) return;
@@ -1800,8 +1805,8 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       }
       std::ranges::fill(inputs->camera.view, 0.f);
       std::ranges::copy(projection, inputs->camera.projection);
-      // The estimator works in the fixed raster of the pre-effects image.
-      // Its sampling grid has no applied projection offset.
+      // This value describes the estimator's raster. The game's underlying
+      // sampling phase is independent and must be qualified on the source.
       inputs->camera.jitter_pixels = std::array{0.f, 0.f};
       inputs->camera.available = true;
       inputs->camera_read.stage = CameraReadStageDx12::READY;

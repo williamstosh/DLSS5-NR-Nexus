@@ -25,7 +25,7 @@ namespace renodx::addons::dlss5::temporal_backend::dx12 {
 
 using Microsoft::WRL::ComPtr;
 inline constexpr uint32_t DESCRIPTORS_PER_PASS = 32;
-inline constexpr uint32_t PASSES_PER_SOURCE = 9;
+inline constexpr uint32_t PASSES_PER_SOURCE = 8;
 namespace camera = standalone_xefg_camera;
 
 inline DXGI_FORMAT NativeDepthSrvFormat(const D3D12_RESOURCE_DESC& depth) {
@@ -93,7 +93,6 @@ struct StandaloneEstimateSlot {
   Buffer output;
   DepthSession::Binding binding;
   Surface depth;
-  Surface motion;
   ComPtr<ID3D12CommandAllocator> allocator;
   ComPtr<ID3D12GraphicsCommandList> convert;
   camera::FrameId prepared;
@@ -101,12 +100,11 @@ struct StandaloneEstimateSlot {
 
   bool Initialize(ID3D12Device* device, uint32_t width, uint32_t height) {
     const uint64_t pixels = uint64_t{session->width} * session->height;
-    depth.state = motion.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    depth.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     return input.Create(device, pixels * 3 * sizeof(float))
         && output.Create(device, pixels * sizeof(float))
         && session->Bind(input.resource.Get(), output.resource.Get(), &binding)
         && depth.Create(device, width, height, DXGI_FORMAT_R16_FLOAT, true)
-        && motion.Create(device, width, height, DXGI_FORMAT_R16G16_FLOAT, true)
         && SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))
         && SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
                                                  IID_PPV_ARGS(&convert)))
@@ -209,7 +207,7 @@ struct Context {
     if (!target->session->RunQueued(target->binding)) return false;
     ID3D12CommandList* lists[]{target->convert.Get()};
     current_depth->queue->ExecuteCommandLists(1, lists);
-    *result = {.motion = target->motion.texture.Get(), .depth = target->depth.texture.Get(),
+    *result = {.motion = outputs[input.slot].motion.texture.Get(), .depth = target->depth.texture.Get(),
                .reference_sequence = target->reference_sequence};
     return true;
   }
@@ -975,7 +973,7 @@ struct Context {
         commands = input.commands;
       }
       auto pass = constants;
-      const bool current_depth_pass = (mode == 11 || mode == 13);
+      const bool current_depth_pass = (mode == 11 || mode == 12);
       if (current_depth_pass) {
         pass.anchor_width = current_estimate->session->width;
         pass.anchor_height = current_estimate->session->height;
@@ -1018,10 +1016,6 @@ struct Context {
       if (mode == 11) {
         sources[4] = current_estimate->output.resource.Get();
       }
-      if (mode == 12) {
-        sources[15] = output.motion.texture.Get();
-        sources[17] = current_estimate->depth.texture.Get();
-      }
       for (uint32_t index = 0; index < sources.size(); ++index) {
         DXGI_FORMAT source_format = DXGI_FORMAT_R16_FLOAT;
         if (index < 2) {
@@ -1030,10 +1024,7 @@ struct Context {
         if (index == 2) source_format = DXGI_FORMAT_R16G16_SINT;
         if (index == 3) source_format = DXGI_FORMAT_R32_UINT;
         if (index == 16) source_format = (sources[index] != nullptr ? sources[index]->GetDesc().Format : DXGI_FORMAT_R16G16_FLOAT);
-        if (index == 17) {
-          source_format = (mode == 12 ? DXGI_FORMAT_R16_FLOAT
-                           : sources[index] != nullptr ? native_depth_view : DXGI_FORMAT_R32_FLOAT);
-        }
+        if (index == 17) source_format = (sources[index] != nullptr ? native_depth_view : DXGI_FORMAT_R32_FLOAT);
         if (index >= 18) source_format = format;
         if ((index >= 6 && index < 14) || index == 15) source_format = DXGI_FORMAT_R16G16_FLOAT;
         D3D12_SHADER_RESOURCE_VIEW_DESC view{.Format = source_format,
@@ -1061,8 +1052,6 @@ struct Context {
       if (mode == 11) {
         destinations[4] = current_estimate->depth.texture.Get();
       } else if (mode == 12) {
-        destinations[1] = current_estimate->motion.texture.Get();
-      } else if (mode == 13) {
         destinations[3] = current_estimate->input.resource.Get();
       }
       const std::array<DXGI_FORMAT, 6> formats{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT,
@@ -1153,7 +1142,7 @@ struct Context {
       if (current_estimate != nullptr && SUCCEEDED(current_estimate->allocator->Reset())
           && SUCCEEDED(current_estimate->convert->Reset(current_estimate->allocator.Get(), nullptr))) {
         auto* const conversion = current_estimate->convert.Get();
-        bind(13, 6);
+        bind(12, 6);
         input.commands->Dispatch((current_estimate->session->width + 7) / 8,
                                  (current_estimate->session->height + 7) / 8, 1);
         uav_barrier(current_estimate->input.resource.Get());
@@ -1169,10 +1158,6 @@ struct Context {
         current_estimate->depth.Transition(conversion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         std::swap(raw_depth.Transition.StateBefore, raw_depth.Transition.StateAfter);
         conversion->ResourceBarrier(1, &raw_depth);
-        current_estimate->motion.Transition(conversion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        bind(12, 8, conversion);
-        conversion->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
-        current_estimate->motion.Transition(conversion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         if (SUCCEEDED(conversion->Close())) {
           current_estimate->prepared = {input.source_generation, input.source_sequence};
           current_estimate->reference_sequence = sequence;
