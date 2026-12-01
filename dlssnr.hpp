@@ -5589,6 +5589,24 @@ inline void* GatewayLookupSeh(void* (*gateway)(const char*), const char* name,
   }
 }
 
+inline void* StreamlineFeatureLookupSeh(PFun_slGetFeatureFunction* lookup,
+                                       sl::Feature feature, const char* name) {
+  if (lookup == nullptr) return nullptr;
+  ++lastgasp::expected_fault_depth;
+  __try {
+    __try {
+      void* function = nullptr;
+      return lookup(feature, name, function) == sl::Result::eOk ? function : nullptr;
+    } __except (FatalNativeException(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER
+                                                         : EXCEPTION_CONTINUE_SEARCH) {
+      native_seh_faults.fetch_add(1, std::memory_order_relaxed);
+      return nullptr;
+    }
+  } __finally {
+    --lastgasp::expected_fault_depth;
+  }
+}
+
 // Ask the loader for everything, with no addon lock held.  Cheap and
 // lock-free once both halves are resolved; safe to call on every evaluate and
 // every present, which is what keeps a late-loading NGX core from being
@@ -26745,7 +26763,7 @@ inline NgxHookRetry streamline_retry;
 // 2, or no evaluate in it), so the verdict is logged and counted once.
 inline uint64_t streamline_unhookable_image = 0;
 
-inline void InstallStreamlineHooks() {
+inline void InstallStreamlineHooks(bool allow_active_plugin_lookup = false) {
   // A Vulkan process: the Streamline layer's tags are Vulkan handles, which
   // the fallback cannot read; NR on Vulkan reaches Streamline's DLSS through
   // the NGX Vulkan exports (vulkan_path.hpp).  Hooks installed before the
@@ -26761,15 +26779,30 @@ inline void InstallStreamlineHooks() {
   // lookups returning static function addresses.  The attach runs under the
   // mutex so it serializes against Shutdown's unhook.
   NoteLoaderCall("InstallStreamlineHooks/GetModuleHandleW");
-  const HMODULE common = GetModuleHandleW(L"sl.common.dll");
+  HMODULE common = GetModuleHandleW(L"sl.common.dll");
+  const HMODULE interposer = GetModuleHandleW(L"sl.interposer.dll");
+  const bool frame_tokens = interposer != nullptr
+      && GetProcAddress(interposer, "slGetNewFrameToken") != nullptr;
+  PFun_slGetFeatureFunction* lookup = nullptr;
+  void* active_evaluate = nullptr;
+  if (common == nullptr && allow_active_plugin_lookup && frame_tokens) {
+    // The driver can select an OTA image whose basename is unrelated to the feature.
+    // Query the active SDK after a Present reaches us, outside device initialization.
+    lookup = reinterpret_cast<PFun_slGetFeatureFunction*>(
+        GetProcAddress(interposer, "slGetFeatureFunction"));
+    active_evaluate = StreamlineFeatureLookupSeh(lookup, sl::kFeatureCommon, "slEvaluateFeature");
+    if (active_evaluate != nullptr) {
+      GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         reinterpret_cast<LPCWSTR>(active_evaluate), &common);
+    }
+  }
   if (common == nullptr) {
     // Retried per present until found; report the absence once (~10 s in)
     // so direct-NGX games like KCD2 are identifiable from the log.
     const uint32_t attempt = streamline_hook_attempts.fetch_add(1) + 1;
     if (attempt == 600u && !logged_no_streamline.exchange(true)) {
       Log(reshade::log::level::info,
-          "no Streamline sl.common.dll loaded; Streamline fallback hooks "
-          "skipped (game calls NGX directly)");
+          "no active Streamline common plugin found; Streamline fallback hooks skipped");
     }
     return;
   }
@@ -26779,7 +26812,18 @@ inline void InstallStreamlineHooks() {
   void* resolved[std::size(kStreamlineHooks)] = {};
   static std::atomic_bool logged_gateway_fault{false};
   for (size_t i = 0; i < std::size(kStreamlineHooks); ++i) {
-    const HMODULE plugin = GetModuleHandleW(kStreamlineHookPlugins[i]);
+    const bool is_free = i == 3 || i == 4;
+    HMODULE plugin = is_free ? GetModuleHandleW(kStreamlineHookPlugins[i]) : common;
+    void* active_function = i == 0 ? active_evaluate : nullptr;
+    if (is_free && active_evaluate != nullptr) {
+      active_function = StreamlineFeatureLookupSeh(
+          lookup, i == 3 ? sl::kFeatureDLSS : sl::kFeatureDLSS_RR, kStreamlineHooks[i].name);
+      if (active_function != nullptr) {
+        plugin = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(active_function), &plugin);
+      }
+    }
     const auto gateway = plugin == nullptr
         ? nullptr
         : reinterpret_cast<Gateway>(GetProcAddress(plugin, "slGetPluginFunction"));
@@ -26805,7 +26849,8 @@ inline void InstallStreamlineHooks() {
     // tool has wrapped could hand back anything.
     const uintptr_t offset = reinterpret_cast<uintptr_t>(function)
                              - reinterpret_cast<uintptr_t>(plugin);
-    if (function == nullptr || offset >= (detour_guard::ImageIdentity(plugin) & 0xFFFFFFFFu)) continue;
+    if (function == nullptr || (active_function != nullptr && function != active_function)
+        || offset >= (detour_guard::ImageIdentity(plugin) & 0xFFFFFFFFu)) continue;
     if (kStreamlineHooks[i].real == reinterpret_cast<void**>(&real_streamline_set_constants)) {
       MEMORY_BASIC_INFORMATION page{};
       if (VirtualQuery(function, &page, sizeof(page)) != sizeof(page) || page.AllocationBase != plugin
@@ -26815,16 +26860,12 @@ inline void InstallStreamlineHooks() {
     }
     resolved[i] = function;
   }
-  const HMODULE interposer = GetModuleHandleW(L"sl.interposer.dll");
-  const bool streamline2 =
-      (interposer != nullptr
-       && GetProcAddress(interposer, "slGetNewFrameToken") != nullptr)
-      || resolved[2] != nullptr;
+  const bool streamline2 = frame_tokens || resolved[2] != nullptr;
   if (resolved[0] == nullptr || !streamline2) {
     streamline_unhookable_image = common_image;
     hook_surface.sl_missing.fetch_add(1, std::memory_order_relaxed);
     Log(reshade::log::level::warning,
-        std::string("sl.common.dll is loaded but ")
+        std::string("a Streamline common plugin is loaded but ")
             + (resolved[0] == nullptr
                    ? "offers no slEvaluateFeature through slGetPluginFunction"
                    : "is not Streamline 2 (no slGetNewFrameToken)")
@@ -26843,7 +26884,7 @@ inline void InstallStreamlineHooks() {
   }
   // Marker so a crash during installation is identifiable from the log.
   Log(reshade::log::level::info,
-      "installing Streamline hooks into sl.common.dll's API implementation"
+      "installing Streamline hooks into the common plugin's API implementation"
       " and the DLSS plugins' slFreeResources (sl.interposer.dll is not"
       " detoured)...");
   size_t failed = 0;
@@ -26860,7 +26901,7 @@ inline void InstallStreamlineHooks() {
         announce);
     if (announce) {
       Log(reshade::log::level::warning,
-          "detouring sl.common.dll's slEvaluateFeature FAILED; Streamline"
+          "detouring the common plugin's slEvaluateFeature FAILED; Streamline"
           " evaluates reach NR through the NGX hooks only. Attempt "
               + std::to_string(streamline_retry.attempts) + ", retrying in "
               + std::to_string(delay) + " presents");
@@ -26876,7 +26917,8 @@ inline void InstallStreamlineHooks() {
     if (i == 3 || i == 4) list += " (" + NarrowPath(kStreamlineHookPlugins[i]) + ")";
   }
   Log(reshade::log::level::info,
-      "Streamline hooks installed in sl.common.dll: " + live
+      std::string("Streamline hooks installed in ")
+          + (active_evaluate != nullptr ? "the active common plugin: " : "sl.common.dll: ") + live
           + (missing.empty() ? std::string() : "; not detoured: " + missing)
           + "; NGX/Streamline deduplication armed");
   if (failed != 0) {
@@ -30633,7 +30675,7 @@ inline void OnPresent(
   }
   overlay_lock.unlock();
   InstallHooks();
-  InstallStreamlineHooks();
+  InstallStreamlineHooks(true);
   // The present path is already the addon's designated place for loader work
   // (see the Streamline escalation poll below), so the symbol prime belongs
   // here too: a game that loads its NGX core long after the addon - DLSS

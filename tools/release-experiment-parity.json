@@ -175,6 +175,7 @@
         ["temporal/standalone_source_frame.hpp", "bool Matches("],
         ["temporal/standalone_camera_source.hpp", "FreezeSnapshot("],
         ["dlssnr.hpp", "inline sl::Result HookedStreamlineSetConstants("],
+        ["dlssnr.hpp", "StreamlineFeatureLookupSeh(lookup, sl::kFeatureCommon, \"slEvaluateFeature\")"],
         ["d3d11_bridge.hpp", "CapturePresentGuides11(context, handle, parameters, sr_attempt, true)"],
         ["temporal_window.hpp", "inline void ResolveStandaloneXeFGInputs("],
         ["temporal/standalone_depth_dx11.hpp", "[[nodiscard]] Lease Capture("],
