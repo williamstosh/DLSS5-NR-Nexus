@@ -306,6 +306,20 @@ struct Estimator {
     return true;
   }
 
+  // Owning Vulkan queue only. No client may still read the imported targets.
+  bool TransfersComplete() const {
+    if (unsignaled_value != 0) return false;
+    const auto complete = guides_ready->dx12->GetCompletedValue();
+    if (complete == UINT64_MAX || complete < next_value) return false;
+    for (const auto& slot : slots) {
+      if ((slot.source_submitted && fence_status(device.native.device, slot.source_complete) != VK_SUCCESS)
+          || (slot.guides_submitted && fence_status(device.native.device, slot.guides_complete) != VK_SUCCESS)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   EstimateReceipt Record(const Source& source, const Guides& targets, const VkPresentInfoKHR& pending,
       bool import_guides = true, const NativeGuides* native = nullptr,
       EnsureConfidenceTarget ensure_confidence = nullptr, void* confidence_owner = nullptr,

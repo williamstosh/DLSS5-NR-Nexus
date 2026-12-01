@@ -93,6 +93,7 @@ int wmain(int argc, wchar_t** argv) {
     Buffer upload(context, extent.width * extent.height * 4);
     Buffer readback(context, extent.width * extent.height * 4);
     const bool retire_motion = argc > 4 && std::wstring_view(argv[4]) == L"dual-motion-retire";
+    const bool retire_primary = argc > 4 && std::wstring_view(argv[4]) == L"primary-retire";
     const bool dual_motion = retire_motion || (argc > 4 && std::wstring_view(argv[4]) == L"dual-motion");
     const bool compare_native = dual_motion || (argc > 4 && std::wstring_view(argv[4]) == L"mixed-native");
     std::unique_ptr<Image> estimated;
@@ -140,7 +141,7 @@ int wmain(int argc, wchar_t** argv) {
         *output = *static_cast<const vk::Guides*>(cookie);
       };
       uint32_t distinct_frames = 0;
-      const uint32_t frames = (retire_motion ? 24u : argc > 3 ? 120u : 18u);
+      const uint32_t frames = ((retire_motion || retire_primary) ? 24u : argc > 3 ? 120u : 18u);
       Microsoft::WRL::ComPtr<ID3D12Fence> retire_gate;
       const auto release_gate = [](ID3D12Fence* fence) { fence->Signal(1); };
       for (uint32_t frame = 1; frame <= frames; ++frame) {
@@ -183,7 +184,7 @@ int wmain(int argc, wchar_t** argv) {
           fields.motion_to_uv_y = 1.f / extent.height;
         }
         std::unique_ptr<ID3D12Fence, decltype(release_gate)> held_gate(nullptr, release_gate);
-        const bool retirement_frame = retire_motion && frame == frames;
+        const bool retirement_frame = (retire_motion || retire_primary) && frame == frames;
         if (retirement_frame) {
           if (FAILED(estimator.device.dx12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&retire_gate)))
               || FAILED(estimator.queue->Wait(retire_gate.Get(), 1))) {
@@ -214,7 +215,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (!result.source_submitted || !result.guides_submitted) throw std::runtime_error("Vulkan estimator did not submit actual guide copy");
         const auto& slot = estimator.slots[frame % backend::RING_SIZE];
-        if (retirement_frame) {
+        if (retirement_frame && retire_motion) {
           auto* const primary = estimator.context;
           if (!slot.dlaa_motion_imported || estimator.CollectDlaaMotionOff() || estimator.dlaa_context != nullptr
               || estimator.retired_dlaa.native == nullptr || estimator.dlaa_motion_buffer == nullptr) {
@@ -229,7 +230,14 @@ int wmain(int argc, wchar_t** argv) {
           }
           std::puts("PASS Vulkan DLAA Off retains in-flight split import and releases it without another estimate");
         }
+        if (retirement_frame && retire_primary) {
+          if (estimator.TransfersComplete()) throw std::runtime_error("primary transfers still in flight");
+          held_gate.reset();
+        }
         Require(context.DeviceProc<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &slot.guides_complete, VK_TRUE, 10'000'000'000ull), "guide completion");
+        if (retirement_frame && retire_primary && !estimator.TransfersComplete()) {
+          throw std::runtime_error("completed primary transfers must permit DLAA-only retirement");
+        }
         if (!retire_motion && frame <= 6 && result.guides.motion_ready) throw std::runtime_error("warm source incorrectly marked ready");
         if (frame == frames && !result.guides.motion_ready) throw std::runtime_error("actual OF never became ready");
         targets = result.guides;

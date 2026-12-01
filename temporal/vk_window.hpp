@@ -104,6 +104,7 @@ struct PresentWindow {
   void* proxy = nullptr;
   std::unique_ptr<vulkan_backend::InteropDevice> prepared_interop;
   std::unique_ptr<vulkan_backend::Estimator> estimator;
+  bool estimator_has_nr_or_fg_reader = false;
   std::unique_ptr<vulkan_backend::Generator> generator;
   std::unique_ptr<NativeDlaaWindow> dlaa;
   PresentDlaaReceipt dlaa_receipt;
@@ -743,6 +744,14 @@ inline void CollectDisabledVulkanDlaa(PresentWindow* window, VkQueue queue) {
     }
   }
   const bool import_retired = (window->estimator == nullptr || window->estimator->CollectDlaaMotionOff());
+  if (window->dlaa == nullptr && import_retired && window->estimator != nullptr
+      && !window->estimator_has_nr_or_fg_reader && window->estimator->TransfersComplete()) {
+    window->estimator.reset();
+    window->targets = {};
+    window->confidence.reset();
+    window->motion.reset();
+    window->depth.reset();
+  }
   if (window->dlaa == nullptr && import_retired && window->dlaa_motion != nullptr) {
     window->dlaa_motion.reset();
     window->dlaa_motion_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -974,6 +983,8 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
             // NR/FG still own their native motion on this output.
           }
         };
+        // Transfer completion cannot prove that earlier shared NR/FG reads ended.
+        window->estimator_has_nr_or_fg_reader |= nr || fg;
         receipt = window->estimator->Record(source, window->targets, request, import_guides, &native,
             ((nr && estimate_nr) || dlaa_ready) ? +confidence_target : nullptr, window, nvof,
             dlaa_ready ? +dlaa_motion_target : nullptr);
