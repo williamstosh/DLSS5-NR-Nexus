@@ -23735,13 +23735,20 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
           [&](ID3D12CommandQueue* actual, UINT actual_count, ID3D12CommandList* const* actual_lists,
               control_mask_execution::ForwardKind kind) {
             std::shared_ptr<native_guide_queue::GuideReadPacket> packet;
-            if (kind == control_mask_execution::ForwardKind::kOrdinaryBatch && actual_count == 1
-                && actual_lists != nullptr && pending_submissions.size() == 1
+            if (kind == control_mask_execution::ForwardKind::kOrdinaryBatch && actual_count != 0
+                && actual_lists != nullptr
                 && !shutting_down.load(std::memory_order_acquire)) {
-              const auto& pending = pending_submissions.front();
-              if (submission::CanForwardGuideRead(pending, scope->queue, actual_lists[0],
-                      standalone_xefg_frontend.load(std::memory_order_acquire),
-                      configuration_generation.load(std::memory_order_relaxed))) {
+              const auto frontend = standalone_xefg_frontend.load(std::memory_order_acquire);
+              const auto configuration = configuration_generation.load(std::memory_order_relaxed);
+              for (const auto& pending : pending_submissions) {
+                if (pending.guide_read == nullptr) continue;
+                auto* producer = pending.guide_read->commands.producer;
+                if (producer == nullptr || std::count(actual_lists, actual_lists + actual_count, producer) != 1
+                    || !submission::CanForwardGuideRead(pending, scope->queue, producer, frontend, configuration)) continue;
+                if (packet != nullptr) {
+                  packet.reset();
+                  break;
+                }
                 packet = pending.guide_read;
               }
             }

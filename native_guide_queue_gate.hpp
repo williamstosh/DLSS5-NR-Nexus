@@ -6,6 +6,7 @@
 
 #include <d3d12.h>
 
+#include <algorithm>
 #include <mutex>
 
 #include "control_mask_execution.hpp"
@@ -23,8 +24,8 @@ class Gate {
                PreparedRead* read, control_mask_execution::Forward execute, QueueFenceCall signal) {
     const std::lock_guard lock(mutex_);
     execute(queue, count, lists);
-    if (!accept_reads_ || read == nullptr || count != 1 || lists == nullptr || read->executed
-        || lists[0] != read->producer || read->producer == nullptr
+    if (!accept_reads_ || read == nullptr || count == 0 || lists == nullptr || read->executed
+        || read->producer == nullptr || std::count(lists, lists + count, read->producer) != 1
         || read->reader == nullptr || read->reader == read->producer || read->fence == nullptr
         || read->value == 0 || signal == nullptr) return;
     execute(queue, 1, &read->reader);
