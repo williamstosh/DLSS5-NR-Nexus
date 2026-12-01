@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <future>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -32,6 +33,35 @@
 
 using Microsoft::WRL::ComPtr;
 namespace backend = renodx::addons::dlss5::temporal_backend;
+
+namespace renodx::addons::dlss5::temporal_backend::dx11_frontend {
+struct AcceptedOutputContentionTest {
+  static bool Check(Frontend* frontend, HWND window) {
+    const auto generation = frontend->generation;
+    if (!frontend->AcceptedOutput(window, generation, true, nullptr)) return false;
+    double fps = -1.;
+    for (int i = 0; i < 50 && !frontend->AcceptedOutput(window, generation, false, &fps); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    std::promise<void> held, release;
+    auto ready = held.get_future();
+    std::jthread contender([&] {
+      std::unique_lock lock(frontend->frame_mutex);
+      held.set_value();
+      release.get_future().wait();
+    });
+    ready.wait();
+    const bool stayed = fps == 0. && frontend->AcceptedOutput(window, generation, false, &fps) && fps == 0.;
+    const bool exact = !frontend->AcceptedOutput(nullptr, generation + 1, false, &fps)
+        && !frontend->AcceptedOutput(reinterpret_cast<HWND>(reinterpret_cast<uintptr_t>(window) ^ 1u),
+                                     generation, false, &fps);
+    release.set_value();
+    contender.join();
+    frontend->ClearAcceptedOutput();
+    return stayed && exact && !frontend->AcceptedOutput(window, generation, false, &fps);
+  }
+};
+}  // namespace renodx::addons::dlss5::temporal_backend::dx11_frontend
 
 struct Observed {
   ComPtr<ID3D12Resource> pixels;
@@ -1046,6 +1076,9 @@ int wmain(int count, wchar_t** arguments) {
     require(NexusTemporalOwnsFrontendDx11(swapchain.Get()) && NexusTemporalActiveFrontendsDx11() == 1
                 && !NexusTemporalOwnsFrontendDx11(dx11_observations.driver.Get()),
             "D3D11 frontend's actual COM identity not tracked");
+    require(backend::dx11_frontend::AcceptedOutputContentionTest::Check(
+                static_cast<backend::dx11_frontend::Frontend*>(swapchain.Get()), hwnd),
+            "fresh zero accepted FPS survives frame mutex contention and cannot cross a window, generation or revocation");
     ComPtr<ID3D11Device> retained_device;
     require(SUCCEEDED(swapchain->GetDevice(IID_PPV_ARGS(&retained_device))) && retained_device.Get() == device11.Get(),
             "D3D11 frontend did not preserve the application device");

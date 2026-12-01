@@ -91,6 +91,7 @@ struct CopySlot {
 class Frontend final : public IDXGISwapChain4 {
   std::shared_mutex frame_mutex;
   std::condition_variable_any frame_condition;
+  friend struct AcceptedOutputContentionTest;
   bool frame_active = false, resizing = false;
   CallbackRegistration registration;
   std::atomic_ulong references{1};
@@ -272,16 +273,18 @@ class Frontend final : public IDXGISwapChain4 {
   }
 
   bool AcceptedOutput(HWND window, uint64_t application_generation, bool attached, double* fps) {
-    std::shared_lock lock(frame_mutex, std::try_to_lock);
-    if (!lock.owns_lock() || physical == nullptr || (window != nullptr && window != window_handle) || application_generation == 0
-        || resizing || application_generation != generation) return false;
-    if (fps == nullptr) {
-      display_cadence.BindAccepted(physical.Get(), window, application_generation, attached);
+    // The publication itself owns the exact window/generation and freshness.
+    // Polling and resize invalidate it; reading it never takes the frame lock.
+    if (fps != nullptr) {
+      const auto rate = display_cadence.ReadAccepted(window, application_generation);
+      if (!rate) return false;
+      *fps = *rate;
       return true;
     }
-    const auto rate = display_cadence.ReadAccepted(window, application_generation);
-    if (!rate) return false;
-    *fps = *rate;
+    std::shared_lock lock(frame_mutex);
+    if (physical == nullptr || window != window_handle || application_generation == 0
+        || resizing || application_generation != generation) return false;
+    display_cadence.BindAccepted(physical.Get(), window, application_generation, attached);
     return true;
   }
 
@@ -1169,6 +1172,7 @@ class Frontend final : public IDXGISwapChain4 {
     const bool retain_shared_scenes = output.Width == physical_description.Width
                                       && output.Height == physical_description.Height && output.Format == physical_description.Format;
     resizing = true;
+    display_cadence.ClearAccepted();
     lock.unlock();
     const auto finish = [&](int*) {
       {
@@ -1217,6 +1221,7 @@ class Frontend final : public IDXGISwapChain4 {
       physical_description = output;
       AdoptBuffers(std::move(next), retain_shared_scenes);
       ++generation;
+      display_cadence.ClearAccepted();
       application_sequence = 0;
       application_attempt = 1;
     } else if (old_color != nullptr) {
@@ -1225,6 +1230,7 @@ class Frontend final : public IDXGISwapChain4 {
       // Keep the accepted base for dirty/scroll; invalidate only the old read.
       CopyUnpredicated(application_buffers[0].texture.Get(), old_color.Get());
       ++generation;
+      display_cadence.ClearAccepted();
     }
     lock.unlock();
     if (FAILED(begin)) return begin;
@@ -1253,6 +1259,7 @@ class Frontend final : public IDXGISwapChain4 {
     if (SUCCEEDED(result)) {
       color_space = value;
       ++generation;
+      display_cadence.ClearAccepted();
       application_sequence = 0;
       application_attempt = 1;
     }
@@ -1272,6 +1279,7 @@ class Frontend final : public IDXGISwapChain4 {
     if (SUCCEEDED(result)) {
       fullscreen.Windowed = !enabled;
       ++generation;
+      display_cadence.ClearAccepted();
     }
     const auto recovery = RecoverWindow();
     return FAILED(result) ? result : FAILED(recovery) ? recovery : result;
