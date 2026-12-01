@@ -54,7 +54,11 @@ enum class Engine : uint8_t { AMD_FSR, INTEL_XEFG };
 // The pinned XeSS 3 runtime has up to three generated frames. A saved
 // preference can exceed a particular device; the live SDK cap stays separate.
 inline constexpr uint32_t kMaxSavedXeFGInterpolations = 3;
-enum class Owner : uint8_t { UNKNOWN, NONE, NEXUS_UNKNOWN, NEXUS_FSR, NEXUS_XEFG, OPTI_XEFG, GAME };
+enum class Owner : uint8_t { UNKNOWN, NONE, NEXUS_UNKNOWN, NEXUS_FSR, NEXUS_XEFG, OPTI_XEFG, GAME, EXTERNAL_XEFG };
+constexpr bool IsExternalOwner(Owner owner) {
+  return owner == Owner::OPTI_XEFG || owner == Owner::GAME || owner == Owner::EXTERNAL_XEFG;
+}
+
 enum class Availability : uint8_t { UNKNOWN, NOT_ATTACHED, ATTACHED, MISSING_COMPONENTS, UNSUPPORTED, FAILED };
 enum class Progress : uint8_t { UNKNOWN, OFF, STOPPING, RESTART, PREPARING, FIRST_READ, SCHEDULED, SUBMITTED, DISPLAYED, UNAVAILABLE, EXTERNAL_INPUT };
 enum class RateBasis : uint8_t { NONE, APPLICATION, SUBMITTED, SDK_ESTIMATE, DISPLAYED };
@@ -130,7 +134,7 @@ inline Projection Project(const Settings& settings, const Runtime& runtime) {
   if (!runtime.current_output) return result;
 
   const bool nexus = runtime.owner == Owner::NEXUS_UNKNOWN || runtime.owner == Owner::NEXUS_FSR || runtime.owner == Owner::NEXUS_XEFG;
-  const bool external = runtime.owner == Owner::OPTI_XEFG || runtime.owner == Owner::GAME;
+  const bool external = IsExternalOwner(runtime.owner);
   const bool unavailable = runtime.availability == Availability::MISSING_COMPONENTS
       || runtime.availability == Availability::UNSUPPORTED || runtime.availability == Availability::FAILED;
   result.enable_restart = !unavailable && !external && !(nexus && runtime.availability == Availability::ATTACHED)
@@ -174,6 +178,7 @@ constexpr const char* OwnerLabel(Owner owner) {
     case Owner::NEXUS_XEFG: return NR_NEXUS_NAME " · Intel XeSS-FG";
     case Owner::OPTI_XEFG: return "OptiScaler · XeFG";
     case Owner::GAME: return "Game frame generation";
+    case Owner::EXTERNAL_XEFG: return "External XeSS-FG";
     case Owner::NONE: return "No frame generation owner";
     default: return "Current owner unconfirmed";
   }

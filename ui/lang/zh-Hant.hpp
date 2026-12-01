@@ -2540,6 +2540,7 @@ inline constexpr Translation kZhHant[] = {
     {NR_NEXUS_NAME " · AMD FSR", NR_NEXUS_NAME " · AMD FSR"},
     {NR_NEXUS_NAME " · Intel XeSS-FG", NR_NEXUS_NAME " · Intel XeSS-FG"},
     {"OptiScaler · XeFG", "OptiScaler · XeFG"},
+    {"External XeSS-FG", "外部 XeSS-FG"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

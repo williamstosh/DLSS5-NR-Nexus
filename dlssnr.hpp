@@ -34003,12 +34003,13 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     settings.xefg_single_color.adopted = *external->single_color_preference ? 1u : 0u;
     settings.xefg_single_color.creation_locked = true;
   }
-  ChoiceSetting(text, kSetIndependentFg, (actual.owner == panel::Owner::OPTI_XEFG || actual.owner == panel::Owner::GAME)
+  const bool external = panel::IsExternalOwner(actual.owner);
+  ChoiceSetting(text, kSetIndependentFg, external
       ? "Provide inputs to external FG" : "Independent frame generation", kFgToggleValues,
       "Generate an intermediate frame between application frames using estimated motion and depth. "
       "Works independently of Neural Rendering. Restart the game after enabling it for the first time.");
   if ((runtime == nullptr || runtime->get_device()->get_api() != reshade::api::device_api::vulkan)
-      && actual.owner != panel::Owner::OPTI_XEFG && actual.owner != panel::Owner::GAME) {
+      && !external) {
     constexpr const char* kIndependentFgEngines[] = {"AMD FSR", "Intel XeSS-FG"};
     ChoiceSetting(text, kSetIndependentDxgiBackend, "Independent FG engine", kIndependentFgEngines,
         "The change takes effect after restarting the game.");
@@ -34060,7 +34061,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ImGui::Text("%s: %u", ui::Tr("This window"), 1'000'000u / intel->settings.xell_minimum_interval_us);
     }
   }
-  const bool external = actual.owner == panel::Owner::OPTI_XEFG || actual.owner == panel::Owner::GAME;
   if (!external && (vulkan_output || actual.owner == panel::Owner::NEXUS_FSR || settings.engine.requested == 0u)
       && (!text.modern || ui::TreeNode("independent_ffx_pacing", ui::Tr("AMD FSR frame pacing")))) {
     SliderSetting(text, kSetFfxSafetyMargin, "Pacing safety margin (ms)", 0.f, 1.f, "%.2f",

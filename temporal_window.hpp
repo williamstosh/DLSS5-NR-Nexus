@@ -479,15 +479,17 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.application_interval_ms = static_cast<float>(now - previous_application) / 1'000'000.f;
     }
     namespace panel = ui::independent_fg_panel;
-    const bool external_xefg = fg::xefg::Enabled(output);
+
     const bool external_native = output_framerate::NativeMode(output).value_or(0) != 0;
     const bool foreign = OtherFgOwnsTemporalOutput(output);
     auto& actual = stream.temporal_fg_ui;
     actual.current_output = true;
-    const bool provider_active = fg::xefg::SourceTemporalOutputActive(provider);
-    actual.owner = (provider_active ? panel::Owner::OPTI_XEFG
-        : foreign ? (external_xefg ? panel::Owner::OPTI_XEFG
-        : external_native ? panel::Owner::GAME : panel::Owner::UNKNOWN)
+    const auto external_xefg = (provider.Identity()
+        ? fg::xefg::ReadExternalOwner(provider.output, provider) : fg::xefg::ReadExternalOwner(output));
+    const bool provider_active = external_xefg != fg::xefg::ObservedOwner::NONE;
+    actual.owner = (external_xefg == fg::xefg::ObservedOwner::OPTI ? panel::Owner::OPTI_XEFG
+        : provider_active ? panel::Owner::EXTERNAL_XEFG
+        : foreign ? (external_native ? panel::Owner::GAME : panel::Owner::UNKNOWN)
         : own_window ? (installed_engine == 1 ? panel::Owner::NEXUS_XEFG
             : installed_engine == 0 ? panel::Owner::NEXUS_FSR : panel::Owner::NEXUS_UNKNOWN)
         : panel::Owner::NONE);

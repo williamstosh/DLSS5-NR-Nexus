@@ -10,10 +10,12 @@
 
 #include <ffx_api/ffx_framegeneration.h>
 #include "temporal/opti_ffx.hpp"
+#include "ui/independent_fg_panel.hpp"
 
 namespace {
 namespace opti = renodx::addons::dlss5::temporal_backend::opti_ffx;
 namespace xefg = renodx::addons::dlss5::fg::xefg;
+namespace panel = renodx::addons::dlss5::ui::independent_fg_panel;
 using Enable = int32_t (*)(void*, uint32_t);
 using Invoke = int32_t (*)(Enable, void*, uint32_t);
 uint32_t observed = 0, enabled_value = 0;
@@ -149,6 +151,12 @@ int wmain(int count, wchar_t** arguments) {
   xefg::internal::state.bridge_swapchains.emplace(physical.source_owner, observed_source);
   xefg::internal::state.contexts.emplace(context_handle, observed_context);
   if (xefg::SourceTemporalFeedReady(physical) || !xefg::SourceTemporalOutputActive(physical)) return 32;
+  if (xefg::ReadExternalOwner(physical.output, physical) != xefg::ObservedOwner::UNATTRIBUTED) return 34;
+  observed_context->opti_init_origin = true;
+  if (xefg::ReadExternalOwner(physical.output, physical) != xefg::ObservedOwner::OPTI) return 35;
+  if (xefg::ReadExternalOwner(window_b, physical) != xefg::ObservedOwner::NONE) return 36;
+  if (!panel::IsExternalOwner(panel::Owner::EXTERNAL_XEFG)
+      || panel::IsExternalOwner(panel::Owner::NEXUS_XEFG)) return 37;
   ++observed_context->epoch;
   if (xefg::SourceTemporalOutputActive(physical)) return 33;
   xefg::internal::state.contexts.erase(context_handle);
@@ -168,6 +176,6 @@ int wmain(int count, wchar_t** arguments) {
 #else
   constexpr uint32_t dev = 0;
 #endif
-  std::cout << "PASS temporal opti ffx evidence=CPU+MOCK cases=28 dev=" << dev << '\n';
+  std::cout << "PASS temporal opti ffx evidence=CPU+MOCK cases=32 dev=" << dev << '\n';
   return 0;
 }

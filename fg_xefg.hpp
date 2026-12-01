@@ -10,9 +10,7 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
-#if defined(NR_NEXUS_DEV_CONTROL)
 #include <intrin.h>
-#endif
 
 #include <array>
 #include <algorithm>
@@ -601,6 +599,7 @@ struct Context {
   bool requested_interpolated_known = false;
   output_framerate::OutputIdentity output_identity;
   uintptr_t application_swapchain_identity = 0;
+  bool opti_init_origin = false;
   uint64_t present_serial = 0;
   uint64_t color_serial = 0;
   uint64_t color_submitted_frame = 0;
@@ -1194,8 +1193,23 @@ inline bool OrderCopies(const std::shared_ptr<Frame>& frame, ID3D12CommandQueue*
   return ordered;
 }
 
+inline bool InitCallerIsOpti(const void* address) noexcept {
+  HMODULE image = nullptr;
+  if (address == nullptr || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+          | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(address), &image)) return false;
+  const auto version = FindResourceW(image, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(16));
+  if (version == nullptr) return false;
+  const auto* text = static_cast<const wchar_t*>(LockResource(LoadResource(image, version)));
+  const auto count = SizeofResource(image, version) / sizeof(wchar_t);
+  constexpr wchar_t mark[] = L"OptiScaler";
+  for (size_t i = 0; text != nullptr && i + std::size(mark) <= count; ++i) {
+    if (std::memcmp(text + i, mark, sizeof(mark) - sizeof(wchar_t)) == 0) return true;
+  }
+  return false;
+}
+
 inline void Initialize(void* handle, ID3D12CommandQueue* queue, const abi::Init* parameters,
-                        HMODULE sdk_module = nullptr, const char* init_kind = "Init"
+                        HMODULE sdk_module = nullptr, const char* init_kind = "Init", bool opti_init_origin = false
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
                         , uint32_t probe_sdk_slot = UINT32_MAX
 #endif
@@ -1210,6 +1224,7 @@ inline void Initialize(void* handle, ID3D12CommandQueue* queue, const abi::Init*
   context->application_swapchain_identity = reinterpret_cast<uintptr_t>(
       renodx::utils::directx::NativeIdentity(parameters->application_swapchain));
   context->bridge_init_kind = init_kind;
+  context->opti_init_origin = opti_init_origin;
   context->bridge_application_device11 = BridgeDeviceIdentity(parameters->application_swapchain,
       &context->bridge_application_observation);
   context->omit_optional_hudless = block_optional_hudless.load(std::memory_order_acquire)
@@ -3017,7 +3032,7 @@ struct SdkHooks {
         handle, queue, parameters);
     if (status == 0 && modules[Index].complete && !stopped.load()) {
       try {
-        Initialize(handle, queue, parameters, modules[Index].module, "Init"
+        Initialize(handle, queue, parameters, modules[Index].module, "Init", InitCallerIsOpti(_ReturnAddress())
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
                    , (probe_init.owner ? static_cast<uint32_t>(Index) : UINT32_MAX)
 #endif
@@ -3061,7 +3076,7 @@ struct SdkHooks {
         handle, window, description, fullscreen, queue, factory, parameters);
     if (status == 0 && modules[Index].complete && !stopped.load()) {
       try {
-        Initialize(handle, queue, parameters, modules[Index].module, "InitDesc"
+        Initialize(handle, queue, parameters, modules[Index].module, "InitDesc", InitCallerIsOpti(_ReturnAddress())
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
                    , (probe_init.owner ? static_cast<uint32_t>(Index) : UINT32_MAX)
 #endif
@@ -4077,15 +4092,31 @@ inline bool SourceTemporalFeedReady(const SourceTemporalAccess& access) noexcept
   return access.Identity() && callbacks.ready != nullptr && callbacks.feed != nullptr && callbacks.ready(access);
 }
 
-inline bool SourceTemporalOutputActive(const SourceTemporalAccess& access) {
-  if (!access.Identity() || !access.output) return false;
+enum class ObservedOwner { NONE, UNATTRIBUTED, OPTI };
+
+inline ObservedOwner ReadExternalOwner(const output_framerate::OutputIdentity& output,
+                                       const SourceTemporalAccess& access = {}) {
+  if (!output) return ObservedOwner::NONE;
   std::shared_lock lock(internal::state.mutex);
-  const auto source = internal::state.bridge_swapchains.find(access.source_owner);
-  const auto sdk = internal::state.contexts.find(reinterpret_cast<void*>(access.context));
-  return source != internal::state.bridge_swapchains.end()
-      && source->second->generation == access.source_generation
-      && sdk != internal::state.contexts.end() && sdk->second->output_identity == access.output
-      && sdk->second->epoch == access.epoch && sdk->second->queue.Get() == access.queue && sdk->second->enabled;
+  if (access.Identity()) {
+    const auto source = internal::state.bridge_swapchains.find(access.source_owner);
+    if (source == internal::state.bridge_swapchains.end()
+        || source->second->generation != access.source_generation || output != access.output) return ObservedOwner::NONE;
+  }
+  const internal::Context* match = nullptr;
+  for (const auto& [handle, context] : internal::state.contexts) {
+    if (!context->enabled || context->output_identity != output) continue;
+    if (access.Identity() && (reinterpret_cast<uintptr_t>(handle) != access.context
+        || context->epoch != access.epoch || context->queue.Get() != access.queue)) continue;
+    if (match != nullptr) return ObservedOwner::UNATTRIBUTED;
+    match = context.get();
+  }
+  if (match == nullptr) return ObservedOwner::NONE;
+  return match->opti_init_origin ? ObservedOwner::OPTI : ObservedOwner::UNATTRIBUTED;
+}
+
+inline bool SourceTemporalOutputActive(const SourceTemporalAccess& access) {
+  return access.Identity() && ReadExternalOwner(access.output, access) != ObservedOwner::NONE;
 }
 
 inline bool ObserveSourceTemporalStatus(const SourceTemporalAccess& access) noexcept {
