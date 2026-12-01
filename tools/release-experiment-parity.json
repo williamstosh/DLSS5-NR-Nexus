@@ -110,7 +110,7 @@
       "commands": [],
       "producer": "The ordinary loader reads the saved DXGI engine, Intel interpolation count and output FPS preference.",
       "consumer": "The existing Intel frontend uses the requested count and converts output FPS to its minimum interval in microseconds.",
-      "success": "The paired software tests observe the engine/count/interval mapping and the same owner acceptance, retry, refusal and retirement behavior in ordinary and DEV builds.",
+      "success": "The paired software tests observe the engine, count and interval mapping, the same owner acceptance and retirement behavior, and the signed jitter values passed to Intel frame constants.",
       "refusal": "A saved request does not certify a running Intel owner, SDK acceptance or an actual rate.",
       "fallback": "The existing window uses the appropriate runtime result and does not substitute a requested setting for observed output.",
       "sources": [
@@ -125,6 +125,10 @@
         [
           "temporal/standalone_xefg_dx12.hpp",
           "runtime.xefgSwapChainSetNumInterpolatedFrames"
+        ],
+        [
+          "temporal/standalone_xefg_present_adapter.hpp",
+          "inputs.camera.jitter_pixels.value_or("
         ]
       ],
       "cases": [
@@ -157,7 +161,7 @@
       "intent": ["NRIndependentFG"],
       "commands": [],
       "producer": "The ordinary presentation adapters identify an application frame or a displayed media sample before the shared estimator advances. A selected public media frame can corroborate a matching, earlier prepared depth input.",
-      "consumer": "Present NR retains native fields and can substitute only missing fields; the independent presenter binds the source pair to the exact application buffer generation and attempt. A validated CPU camera uses current legal writes independently of GPU input completion.",
+      "consumer": "Present NR retains native fields and can substitute only missing fields. The independent presenter binds the source pair to the exact application buffer generation and attempt. The XeFG CPU camera can use validated current writes or the matching Streamline constants and native SR guide delivery on D3D11 and D3D12.",
       "success": "A matching native field takes precedence. Valid neighboring source frames share an estimator; physical interpolation does not advance it.",
       "refusal": "Stale or cross-output fields, duplicate sample identities, and invalid source pairs do not provide new guides.",
       "fallback": "Warm-up or missing estimates retain the existing neutral NR policy, while the window can still present its own base frames.",
@@ -170,6 +174,9 @@
         ["temporal_window.hpp", "inline void ObserveTemporalApplication("],
         ["temporal/standalone_source_frame.hpp", "bool Matches("],
         ["temporal/standalone_camera_source.hpp", "FreezeSnapshot("],
+        ["dlssnr.hpp", "inline sl::Result HookedStreamlineSetConstants("],
+        ["d3d11_bridge.hpp", "CapturePresentGuides11(context, handle, parameters, sr_attempt, true)"],
+        ["temporal_window.hpp", "inline void ResolveStandaloneXeFGInputs("],
         ["temporal/standalone_depth_dx11.hpp", "[[nodiscard]] Lease Capture("],
         ["temporal_client.hpp", "struct ReadPoint {"],
         ["host_gui_dx12.hpp", "inline void OnSubmitted("],
