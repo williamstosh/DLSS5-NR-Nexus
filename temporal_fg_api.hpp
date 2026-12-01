@@ -12,6 +12,14 @@ inline constexpr uint32_t WINDOW_ABI_VERSION = 5;
 inline constexpr wchar_t INDEPENDENT_FFX_DX12_DLL[] = L"nexus-ffx-dx12.dll";
 
 inline constexpr GUID APPLICATION_FRAME_IDENTITY_DXGI{0x59355a1d, 0x68d3, 0x438f, {0xb5, 0x49, 0x2c, 0xe8, 0xeb, 0x57, 0x9c, 0x71}};
+inline constexpr GUID FIXED_BUFFER_COUNT_DXGI{0x2a5ab9a3, 0x74df, 0x4570, {0xaf, 0x5b, 0x57, 0xf0, 0x5e, 0xa2, 0x51, 0xb1}};
+
+// The presenting owner may require recreation for a different buffer count.
+inline bool SupportsResizeBufferCount(IDXGISwapChain4* chain, UINT requested) noexcept {
+  if (requested == 0) return true;
+  UINT fixed = 0, size = sizeof(fixed);
+  return FAILED(chain->GetPrivateData(FIXED_BUFFER_COUNT_DXGI, &size, &fixed)) || size != sizeof(fixed) || requested == fixed;
+}
 struct ApplicationFrameIdentityDxgi {
   uint64_t buffer_generation = 0, application_attempt = 0;
   bool operator==(const ApplicationFrameIdentityDxgi&) const = default;

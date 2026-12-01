@@ -1175,6 +1175,7 @@ class Frontend final : public IDXGISwapChain4 {
     output.Width = requested.Width;
     output.Height = requested.Height;
     output.BufferCount = std::max(2u, requested.BufferCount);
+    if (!SupportsResizeBufferCount(physical.Get(), output.BufferCount)) return DXGI_ERROR_INVALID_CALL;
     output.Flags = requested.Flags & ~DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE;
     output.Format = requested.Format;
     if (output.Format == DXGI_FORMAT_B8G8R8A8_UNORM || output.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB

@@ -57,6 +57,7 @@ struct Mock {
   xefg_swapchain_d3d12_init_params_t initialization{};
   xefg_swapchain_present_status_t status{};
   xell_sleep_params_t sleep{};
+  UINT fixed_buffer_count = 0;
   HRESULT present = S_OK;
   HRESULT get_buffer = S_OK;
   HRESULT color_space = S_OK;
@@ -150,12 +151,23 @@ struct Mock {
       }
       return refs;
     });
+    proxy.Set(3, +[](Com* self, REFGUID key, UINT size, const void* data) -> HRESULT {
+      if (key != backend::FIXED_BUFFER_COUNT_DXGI || data == nullptr || size != sizeof(UINT)) return E_INVALIDARG;
+      self->mock->fixed_buffer_count = *static_cast<const UINT*>(data);
+      return S_OK;
+    });
     proxy.Set(4, +[](Com* self, REFGUID, const IUnknown* data) -> HRESULT {
       const auto result = self->mock->set_proxy_private_data;
       if (SUCCEEDED(result)) {
         self->mock->proxy_lifetime = const_cast<IUnknown*>(data);
       }
       return result;
+    });
+    proxy.Set(5, +[](Com* self, REFGUID key, UINT* size, void* data) -> HRESULT {
+      if (key != backend::FIXED_BUFFER_COUNT_DXGI || self->mock->fixed_buffer_count == 0) return DXGI_ERROR_NOT_FOUND;
+      if (size == nullptr || data == nullptr || *size != sizeof(UINT)) return E_INVALIDARG;
+      *static_cast<UINT*>(data) = self->mock->fixed_buffer_count;
+      return S_OK;
     });
     proxy.Set(8, +[](Com* self, UINT, UINT flags) -> HRESULT {
       auto& m = *self->mock;
@@ -316,6 +328,10 @@ void Run(Check check) {
   const bool initialized = mock.Initialize(&owner->window) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
   check(initialized, "XeFG mock owner initializes");
   if (!initialized) return;
+  auto* proxy = owner->window.SwapChain();
+  check(mock.fixed_buffer_count == 1 && backend::SupportsResizeBufferCount(proxy, 0)
+            && backend::SupportsResizeBufferCount(proxy, 1) && !backend::SupportsResizeBufferCount(proxy, 2),
+        "the Intel presenting owner preserves its actual buffer count across resize");
   backend::WindowReceiptDx12 receipt;
   auto frame = mock.Frame(1);
   auto* context = owner.get();

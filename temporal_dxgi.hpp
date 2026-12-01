@@ -1044,6 +1044,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid, void** value) override { return device->QueryInterface(iid, value); }
   HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) override {
     std::unique_lock lock(present_mutex);
+    if (!backend::SupportsResizeBufferCount(swapchain.Get(), count)) return DXGI_ERROR_INVALID_CALL;
     for (const auto& buffer : application_buffers) {
       if (buffer == nullptr) continue;
       const auto external_references = buffer->AddRef();

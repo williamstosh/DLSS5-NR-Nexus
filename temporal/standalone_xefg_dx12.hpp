@@ -591,6 +591,14 @@ class Window {
       // The swap chain is the sole owner of the notification interface.
       proxy_released_ = std::move(released);
     }
+    // The locked SDK accepts a changed proxy buffer count but can fault
+    // during a subsequent generated Present. Keep this proxy's count fixed.
+    DXGI_SWAP_CHAIN_DESC1 proxy_description{};
+    if (FAILED(swapchain_->GetDesc1(&proxy_description)) || proxy_description.BufferCount == 0
+        || FAILED(swapchain_->SetPrivateData(FIXED_BUFFER_COUNT_DXGI, sizeof(proxy_description.BufferCount),
+                                             &proxy_description.BufferCount))) {
+      return XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
+    }
     result = runtime_->xefgSwapChainD3D12GetInitializationParameters(context_, &initialization_);
     if (result < 0) return result;
     result = runtime_->xefgSwapChainGetProperties(context_, &properties_);
