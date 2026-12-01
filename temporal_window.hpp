@@ -77,6 +77,25 @@ inline uintptr_t StandaloneDepthIdentity(uint64_t resource) {
       renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(resource)));
 }
 
+inline std::pair<FenceRef, uint64_t> StandaloneDx12GuideSubmission(const PresentGuideSet& capture) {
+  if (capture.sr_recording == nullptr || !capture.sr_recording->commands_closed.load()
+      || !capture.sr_recording->submitted.load() || !capture.observes_scene_copies
+      || capture.completed_multiple_queues || StandaloneSceneCopySuperseded(capture)) return {};
+
+  std::vector<std::pair<FenceRef, uint64_t>> receipts;
+  const auto use = submission::UseSubmissionTokens(capture.marker, &receipts, capture.sr_recording.get());
+  if (use == submission::UseSubmission::kRetiredOnce) {
+    receipts.emplace_back(capture.completed_fence, capture.completed_value);
+  } else if (use != submission::UseSubmission::kTokens || !capture.completed_fence.empty()) {
+    return {};
+  }
+  // A replay writes the same guide clones. A latest fence, even on the same
+  // queue, cannot stand in for the one execution associated with the camera.
+  if (receipts.size() != 1 || receipts.front().first.empty() || receipts.front().second == 0
+      || receipts.front().first->GetCompletedValue() == UINT64_MAX) return {};
+  return std::move(receipts.front());
+}
+
 inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream, IUnknown* color,
                                                    IUnknown* queue, bool d3d11) {
   if (!stream.temporal_fg_owner || !stream.standalone_source.complete_scene || color == nullptr || queue == nullptr) return nullptr;
@@ -94,19 +113,11 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
     if (d3d11) {
       if (candidate.sr_context != queue) continue;
     } else {
-      if (candidate.sr_recording == nullptr || !candidate.sr_recording->commands_closed.load()
-          || !candidate.sr_recording->submitted.load() || !candidate.observes_scene_copies
-          || candidate.completed_multiple_queues || StandaloneSceneCopySuperseded(candidate)) continue;
-      std::vector<std::pair<FenceRef, uint64_t>> receipts;
-      if (submission::UseSubmissionTokens(candidate.marker, &receipts) == submission::UseSubmission::kUnsubmitted) continue;
-      if (!candidate.completed_fence.empty()) receipts.emplace_back(candidate.completed_fence, candidate.completed_value);
+      const auto [fence, value] = StandaloneDx12GuideSubmission(candidate);
+      if (value == 0) continue;
       std::shared_lock completions(queue_completion_mutex);
       const auto producer = queue_completions.find(static_cast<ID3D12CommandQueue*>(queue));
-      if (producer == queue_completions.end() || receipts.size() != 1
-          || std::ranges::any_of(receipts, [&](const auto& receipt) {
-               return receipt.first.fence != producer->second.fence || receipt.second == 0
-                   || receipt.first->GetCompletedValue() == UINT64_MAX;
-             })) continue;
+      if (producer == queue_completions.end() || fence.fence != producer->second.fence) continue;
     }
     if (selected != nullptr) return nullptr;
     selected = &candidate;
@@ -1312,7 +1323,7 @@ inline bool PrepareIndependentWindow(
     if (source_frame != nullptr && camera.dx12_capture_serial != 0
         && camera.frame == temporal_backend::standalone_xefg_camera::FrameId{stream.temporal_epoch, sequence}) {
       const auto capture = std::ranges::find(present_guide_sets, camera.dx12_capture_serial, &PresentGuideSet::serial);
-      if (capture == std::end(present_guide_sets) || StandaloneSceneCopySuperseded(*capture)) return false;
+      if (capture == std::end(present_guide_sets) || StandaloneDx12GuideSubmission(*capture).second == 0) return false;
     }
   }
   const auto& early = stream.standalone_dx11_early;
