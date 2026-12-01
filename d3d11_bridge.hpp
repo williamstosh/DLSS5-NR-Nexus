@@ -2826,6 +2826,21 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
       }
     }
     const NVSDK_NGX_Result result = real();
+    if (NVSDK_NGX_SUCCEED(result) && sr_attempt.sequence != 0
+        && independent_fg_enabled.load(std::memory_order_relaxed) != 0
+        && standalone_xefg_frontend.load(std::memory_order_acquire) != 0) {
+      RuntimeLock lock(runtime_mutex);
+      const auto source = features.find(handle);
+      if (source != features.end() && source->second.source_generation == sr_attempt.generation
+          && source->second.sr_sequence == sr_attempt.sequence) {
+        const auto* device = source->second.source_device11_identity.Get();
+        const auto* color = renodx::utils::directx::NativeIdentity(
+            bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Output));
+        const auto output = output_framerate::FindPresentOutput(reinterpret_cast<uintptr_t>(device),
+                                                                reinterpret_cast<uintptr_t>(color));
+        if (output) ObserveStandaloneSrActivity(device, output, true);
+      }
+    }
     if (NVSDK_NGX_SUCCEED(result) && (ordered_sr || observe_camera)) {
       sr_attempt.output = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Output);
       sr_attempt.motion = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_MotionVectors);

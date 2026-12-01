@@ -164,6 +164,12 @@ inline bool CanEstimateStandaloneFrame(const PresentStream& stream, const void* 
   if (device == nullptr || !stream.temporal_fg_owner || !stream.standalone_source.complete_scene
       || stream.temporal_media_source.associated
       || stream.temporal_frontend != standalone_xefg_frontend.load(std::memory_order_acquire)) return false;
+  const auto configuration = configuration_generation.load(std::memory_order_relaxed);
+  if (std::ranges::any_of(stream.standalone_sr_activity, [&](const PresentStream::StandaloneSrActivity& activity) {
+        return activity.output == stream.application_output && activity.output.device == reinterpret_cast<uintptr_t>(device)
+            && activity.d3d11 == d3d11 && activity.configuration == configuration
+            && activity.observed_ns > stream.standalone_source_begin_ns && activity.observed_ns <= stream.application_time_ns;
+      })) return false;
   return std::ranges::none_of(present_guide_sets, [&](const PresentGuideSet& capture) {
     // A game SR execution can be known even when its offscreen output cannot
     // be associated with S. Leave that source on the native investigation path.
@@ -171,7 +177,7 @@ inline bool CanEstimateStandaloneFrame(const PresentStream& stream, const void* 
         && (!capture.output || capture.output == stream.application_output)
         && capture.sr_sequence != 0 && capture.captured_ns > stream.standalone_source_begin_ns
         && capture.captured_ns <= stream.application_time_ns
-        && capture.sr_configuration == configuration_generation.load(std::memory_order_relaxed);
+        && capture.sr_configuration == configuration;
   });
 }
 

@@ -623,6 +623,13 @@ struct PresentStream {
   std::array<StandaloneDepthSource, temporal_backend::RING_SIZE> standalone_depth_sources{};
   uint64_t standalone_camera_samples_sequence = 0;
   uint64_t standalone_camera_samples_epoch = 0;
+  struct StandaloneSrActivity {
+    output_framerate::OutputIdentity output;
+    int64_t observed_ns = 0;
+    uint64_t configuration = 0;
+    bool d3d11 = false;
+  };
+  std::deque<StandaloneSrActivity> standalone_sr_activity;
   int64_t standalone_source_begin_ns = 0;
   std::optional<temporal_backend::standalone_camera_source::Snapshot> standalone_camera;
   struct ExplicitCameraDelivery {
@@ -1965,6 +1972,34 @@ inline output_framerate::OutputIdentity ResolvePresentSourceOutput(
       .generation = source->second.source_generation,
       .device = reinterpret_cast<uintptr_t>(source->second.source_device12_identity.Get()),
       .resource = identity, .resource_generation = AdaptiveResourceGeneration(resource)});
+}
+
+// A successful evaluate can keep the source unknown even when no guide was captured.
+// It cannot grant ownership of the application color or deliver guides.
+inline void ObserveStandaloneSrActivity(const void* device, output_framerate::OutputIdentity routed_output, bool d3d11) {
+  if (device == nullptr || independent_fg_enabled.load(std::memory_order_relaxed) == 0) return;
+  const auto frontend = standalone_xefg_frontend.load(std::memory_order_acquire);
+  if (frontend == 0) return;
+  const auto owner = output_framerate::MatchNativeSwapchain(frontend);
+  const auto output = output_framerate::ResolveRegisteredPresentOutput(owner);
+  if (!output || output.device != reinterpret_cast<uintptr_t>(device) || (routed_output && routed_output != output)) return;
+  const auto now = SteadyNowNs();
+  auto& history = present_streams[reinterpret_cast<const void*>(owner.swapchain)].standalone_sr_activity;
+  const auto configuration = configuration_generation.load(std::memory_order_relaxed);
+  while (!history.empty() && (history.front().output != output || history.front().configuration != configuration
+                             || now - history.front().observed_ns > kPresentGuideMaxAgeNs)) history.pop_front();
+  history.push_back({output, now, configuration, d3d11});
+}
+
+inline void ObserveSuccessfulD3D12SrOutput(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters,
+                                           bool source_owner) {
+  ObserveAdaptiveSourceOutput(handle, parameters, source_owner);
+  if (!source_owner || successful_sr_device == nullptr || independent_fg_enabled.load(std::memory_order_relaxed) == 0) return;
+  auto* device = successful_sr_device;
+  renodx::utils::directx::NativeFromReShadeProxy(&device);
+  const auto* identity = renodx::utils::directx::NativeIdentity(device);
+  const auto output = ResolvePresentSourceOutput(handle, GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Output));
+  ObserveStandaloneSrActivity(identity, output, false);
 }
 
 inline bool NativeOwnsPresentOutput(const output_framerate::OutputIdentity& output,

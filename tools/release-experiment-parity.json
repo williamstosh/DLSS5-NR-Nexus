@@ -165,7 +165,7 @@
       "producer": "The ordinary presentation adapters identify an application frame or a displayed media sample before the shared estimator advances. A selected public media frame can corroborate a matching, earlier prepared depth input.",
       "consumer": "Present NR retains native fields and can substitute only missing fields. The independent presenter binds the source pair to the exact application buffer generation and attempt. XeFG selects matching native camera and guides, or submits its own estimated motion and current model depth with a virtual projection in the ordinary application path.",
       "success": "A matching native field takes precedence. The standalone D3D12 SR source requires one healthy native execution and an unchanged scene. The private guide reader is appended to the actual ordinary SR submission, including a same-device producer queue distinct from the presentation queue. The same completion receipt covers both. The scene still needs its own proof before those guides can be used. A Streamline guide copy uses and restores the read state proven for that resource during the current evaluate. The estimation path orders the current GPU model and guide conversion before the Intel resource copies. Its motion reference must agree with the previously accepted base before interpolation.",
-      "refusal": "Stale or cross-output fields, superseded D3D12 scenes, replayed SR captures, unproved predication or native guide copy completion, retirement-only receipts, duplicate sample identities, and invalid source pairs do not provide new guides.",
+      "refusal": "Stale or cross-output fields, superseded D3D12 scenes, replayed SR captures, unproved predication or native guide copy completion, retirement-only receipts, duplicate sample identities, and invalid source pairs do not provide new guides. Successful native SR activity can rule out estimated guides for the current application frame independently of native guide capture.",
       "fallback": "Warm-up or missing estimates retain the existing neutral NR policy, while the window can still present its own base frames.",
       "sources": [
         ["temporal_guides.hpp", "Observation Observe("],
@@ -180,6 +180,8 @@
         ["dlssnr.hpp", "struct StreamlineDx12GuideStates {"],
         ["dlssnr.hpp", "StreamlineFeatureLookupSeh(lookup, sl::kFeatureCommon, \"slEvaluateFeature\")"],
         ["d3d11_bridge.hpp", "CapturePresentGuides11(context, handle, parameters, sr_attempt, true)"],
+        ["d3d11_bridge.hpp", "ObserveStandaloneSrActivity(device, output, true)"],
+        ["present_path.hpp", "inline void ObserveSuccessfulD3D12SrOutput("],
         ["present_source_hooks.hpp", "inline bool PresentSourceUnpredicated("],
         ["present_path.hpp", "inline void SealStandaloneCopyGuideRead("],
         ["submission_tracker.hpp", "inline bool CanForwardGuideRead("],
