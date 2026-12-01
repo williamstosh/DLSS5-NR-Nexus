@@ -60,7 +60,15 @@ class PreparedFeatureOwnerDx12 {
       if (work->context == nullptr || work->retiring.load(std::memory_order_acquire)) return;
 
       work->status = work->context->AllocateScratch();
-      if (work->status.result != Result::READY) return;
+      if (work->status.result != Result::READY) {
+        // Nothing was recorded. Release the SDK parameters without waiting for
+        // the output to close, but keep ownership if retirement takes over.
+        while (!work->retiring.load(std::memory_order_acquire)) {
+          if (ContextDx12::Destroy(&work->context).result != Result::BUSY) break;
+          std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+        return;
+      }
 
       while (!work->retiring.load(std::memory_order_acquire)) {
         const auto result = work->context->PrepareFeature({.commands = work->commands.Get(), .queue = work->queue.Get(),
