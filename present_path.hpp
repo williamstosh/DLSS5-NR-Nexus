@@ -581,7 +581,12 @@ struct PresentStream {
   temporal_backend::standalone_camera_source::DeviceQueue standalone_camera_source;
   uint64_t standalone_camera_token = 0;
   std::array<std::optional<temporal_backend::standalone_camera_source::FrameView>, temporal_backend::RING_SIZE> standalone_camera_frames;
-  std::array<uint64_t, temporal_backend::RING_SIZE> standalone_depth_sources{};
+  struct StandaloneDepthSource {
+    temporal_backend::standalone_xefg_camera::FrameId frame;
+    const void* producer = nullptr;
+    uintptr_t resource = 0;
+  };
+  std::array<StandaloneDepthSource, temporal_backend::RING_SIZE> standalone_depth_sources{};
   uint64_t standalone_camera_samples_sequence = 0;
   uint64_t standalone_camera_samples_epoch = 0;
   int64_t standalone_source_begin_ns = 0;
@@ -4526,10 +4531,13 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     if (slot->temporal != nullptr && slot->temporal_output.source_sequence != 0) {
       published.context = slot->temporal;
       published.guides = slot->temporal_output;
-      published.native_depth = target.temporal_native_depth;
-      published.native_depth_inverted = target.temporal_native_depth_inverted;
-      published.native_depth_convention_known = target.temporal_native_depth;
-      published.native_depth_source = target.temporal_native_depth_source;
+      published.native_depth = (shared_estimate ? shared_source.native_depth : target.temporal_native_depth);
+      published.native_depth_inverted =
+          (shared_estimate ? shared_source.native_depth_inverted : target.temporal_native_depth_inverted);
+      published.native_depth_convention_known =
+          (shared_estimate ? shared_source.native_depth_convention_known : target.temporal_native_depth);
+      published.native_depth_source =
+          (shared_estimate ? shared_source.native_depth_source : target.temporal_native_depth_source);
       published.reset = target.temporal_reset;
       published.nvof = nvof_outcome;
       published.nvof_settings = nvof_settings;
@@ -6895,20 +6903,24 @@ inline void RunPresentPath(
   target.temporal_native_motion = guides != nullptr && (d3d11 ? guides->motion11 != nullptr : guides->motion != nullptr);
   target.temporal_native_depth = guides != nullptr && (d3d11 ? guides->depth11 != nullptr : guides->depth != nullptr);
   target.temporal_native_depth_source = (guides != nullptr ? guides->native_depth_source : 0);
-  if (d3d11 && target.temporal_xefg_camera && target.temporal_native_depth
-      && contract.has_jitter && contract.input_width != 0 && contract.input_height != 0
-      && !contract.output_subrects_enabled && contract.output_x == 0 && contract.output_y == 0
-      && std::isfinite(contract.jitter_x) && std::isfinite(contract.jitter_y)
-      && guides == SelectStandaloneNativeGuides(stream, back11,
-          renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(queue->get_native())), true)) {
-    // The SR creation declares the output extent. The matching Evaluate
-    // supplies the origin and the raster offset of its actual depth.
-    const auto created = create_contracts.find(guides->source_handle);
-    if (created != create_contracts.end() && created->second.source_generation == contract.source_generation
-        && !created->second.output_subrects_enabled && created->second.declared_output_width == back_width
-        && created->second.declared_output_height == back_height) {
-      target.temporal_native_jitter_uv =
-          std::array{contract.jitter_x / contract.input_width, contract.jitter_y / contract.input_height};
+  if (d3d11 && target.temporal_xefg_camera && target.temporal_native_depth) {
+    const auto* actual_guides = SelectStandaloneNativeGuides(stream, back11,
+        renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(queue->get_native())), true);
+    if (actual_guides != guides) {
+      // A compatible NR capture can predate the actual frame.
+      target.temporal_native_depth_source = 0;
+    } else if (contract.has_jitter && contract.input_width != 0 && contract.input_height != 0
+               && !contract.output_subrects_enabled && contract.output_x == 0 && contract.output_y == 0
+               && std::isfinite(contract.jitter_x) && std::isfinite(contract.jitter_y)) {
+      // The SR creation declares the output extent. The matching Evaluate
+      // supplies the origin and the raster offset of its actual depth.
+      const auto created = create_contracts.find(guides->source_handle);
+      if (created != create_contracts.end() && created->second.source_generation == contract.source_generation
+          && !created->second.output_subrects_enabled && created->second.declared_output_width == back_width
+          && created->second.declared_output_height == back_height) {
+        target.temporal_native_jitter_uv =
+            std::array{contract.jitter_x / contract.input_width, contract.jitter_y / contract.input_height};
+      }
     }
   }
   target.temporal_native_depth_inverted = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;

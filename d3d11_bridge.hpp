@@ -2457,10 +2457,13 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           auto& published = *present->temporal_delivery;
           published.context = slot.temporal;
           published.guides = slot.temporal_output;
-          published.native_depth = present->temporal_native_depth;
-          published.native_depth_inverted = present->temporal_native_depth_inverted;
-          published.native_depth_convention_known = present->temporal_native_depth;
-          published.native_depth_source = present->temporal_native_depth_source;
+          published.native_depth = (early_guides != nullptr ? early_guides->native_depth : present->temporal_native_depth);
+          published.native_depth_inverted =
+              (early_guides != nullptr ? early_guides->native_depth_inverted : present->temporal_native_depth_inverted);
+          published.native_depth_convention_known =
+              (early_guides != nullptr ? early_guides->native_depth_convention_known : present->temporal_native_depth);
+          published.native_depth_source =
+              (early_guides != nullptr ? early_guides->native_depth_source : present->temporal_native_depth_source);
           published.reset = present->temporal_reset;
           published.nvof = nvof_outcome;
           published.nvof_settings = nvof_settings;

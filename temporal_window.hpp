@@ -221,7 +221,6 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         if (submitted) {
           stream.standalone_guides.native_depth_source = StandaloneDepthIdentity(observed->surface.depth_resource);
           stream.standalone_guides.native_depth_convention_known = native_depth_known || stream.standalone_camera.has_value();
-          stream.standalone_depth_sources[request.sequence % stream.standalone_depth_sources.size()] = StandaloneDepthIdentity(observed->surface.depth_resource);
         }
         if (FAILED(result) || !submitted) return;
       }
@@ -1127,7 +1126,6 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     }
     if (submitted && native_guides != nullptr) {
       stream.standalone_guides.native_depth_source = native_guides->native_depth_source;
-      stream.standalone_depth_sources[sequence % stream.standalone_depth_sources.size()] = native_guides->native_depth_source;
     }
     return submitted;
   };
@@ -1614,10 +1612,17 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     };
     const auto& delivery = (matches(state.temporal_delivery) ? state.temporal_delivery : state.standalone_guides);
     if (!matches(delivery)) return;
-    inputs->guides_fence = delivery.fence.Get();
-    inputs->guides_value = delivery.value;
     const auto& module = *delivery.context->module;
     auto* const producer = delivery.context->native;
+    // Take provenance from the delivery the window actually selected,
+    // including the shared NR bridge. A reused texture or ring slot is
+    // insufficient to identify an earlier readback's source frame.
+    state.standalone_depth_sources[frame->source_sequence % state.standalone_depth_sources.size()] = {
+        .frame = {frame->source_epoch, frame->source_sequence},
+        .producer = producer,
+        .resource = (delivery.native_depth ? delivery.native_depth_source : 0)};
+    inputs->guides_fence = delivery.fence.Get();
+    inputs->guides_value = delivery.value;
     namespace camera_source = standalone_camera_source;
     if (state.standalone_camera_samples_epoch != frame->source_epoch) {
       state.standalone_camera_samples_epoch = frame->source_epoch;
@@ -1633,10 +1638,14 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
         state.standalone_camera_samples_sequence = completed.current.sequence;
         const auto& previous = state.standalone_camera_frames[completed.previous.sequence % state.standalone_camera_frames.size()];
         const auto& current = state.standalone_camera_frames[completed.current.sequence % state.standalone_camera_frames.size()];
+        const auto matches_depth = [&](const camera_source::FrameView& view) {
+          const auto& depth = state.standalone_depth_sources[view.frame.sequence % state.standalone_depth_sources.size()];
+          return depth.frame == view.frame && depth.producer == producer && depth.resource != 0
+              && depth.resource == StandaloneDepthIdentity(view.surface.depth_resource);
+        };
         if (previous && current && previous->frame == standalone_xefg_camera::FrameId{completed.previous.epoch, completed.previous.sequence}
             && current->frame == standalone_xefg_camera::FrameId{completed.current.epoch, completed.current.sequence}
-            && state.standalone_depth_sources[completed.previous.sequence % state.standalone_depth_sources.size()] == StandaloneDepthIdentity(previous->surface.depth_resource)
-            && state.standalone_depth_sources[completed.current.sequence % state.standalone_depth_sources.size()] == StandaloneDepthIdentity(current->surface.depth_resource)) {
+            && matches_depth(*previous) && matches_depth(*current)) {
           std::array<standalone_xefg_camera::Sample, CAMERA_SAMPLE_COUNT_DX12> samples;
           static_assert(sizeof(samples) == sizeof(completed.samples));
           std::memcpy(samples.data(), completed.samples, sizeof(samples));
