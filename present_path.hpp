@@ -744,6 +744,9 @@ struct PresentStream {
   std::vector<ColourOverwrite> colour_overwrites;
 };
 
+inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream, IUnknown* color,
+                                                   IUnknown* queue, bool d3d11);
+
 struct PresentRetired {
   IUnknown* object = nullptr;
   const void* key = nullptr;
@@ -6892,6 +6895,22 @@ inline void RunPresentPath(
   target.temporal_native_motion = guides != nullptr && (d3d11 ? guides->motion11 != nullptr : guides->motion != nullptr);
   target.temporal_native_depth = guides != nullptr && (d3d11 ? guides->depth11 != nullptr : guides->depth != nullptr);
   target.temporal_native_depth_source = (guides != nullptr ? guides->native_depth_source : 0);
+  if (d3d11 && target.temporal_xefg_camera && target.temporal_native_depth
+      && contract.has_jitter && contract.input_width != 0 && contract.input_height != 0
+      && !contract.output_subrects_enabled && contract.output_x == 0 && contract.output_y == 0
+      && std::isfinite(contract.jitter_x) && std::isfinite(contract.jitter_y)
+      && guides == SelectStandaloneNativeGuides(stream, back11,
+          renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(queue->get_native())), true)) {
+    // The SR creation declares the output extent. The matching Evaluate
+    // supplies the origin and the raster offset of its actual depth.
+    const auto created = create_contracts.find(guides->source_handle);
+    if (created != create_contracts.end() && created->second.source_generation == contract.source_generation
+        && !created->second.output_subrects_enabled && created->second.declared_output_width == back_width
+        && created->second.declared_output_height == back_height) {
+      target.temporal_native_jitter_uv =
+          std::array{contract.jitter_x / contract.input_width, contract.jitter_y / contract.input_height};
+    }
+  }
   target.temporal_native_depth_inverted = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
   target.reusable_dx11_neutral_guides = d3d11 && target.temporal_xefg_camera
       && motion11 != nullptr && motion11 == stream.neutral_motion11

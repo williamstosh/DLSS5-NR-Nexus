@@ -2223,12 +2223,17 @@ inline bool RunBridge(ID3D11DeviceContext* context,
             source_frame.motion_to_uv_y = contract.motion_scale_y / view_height;
             source_frame.motion_includes_jitter =
                 (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
-            source_frame.native_jitter_known = contract.has_jitter
-                && contract.input_width != 0 && contract.input_height != 0;
-            if (source_frame.native_jitter_known) {
+            if (!present->temporal_xefg_camera && contract.has_jitter
+                && contract.input_width != 0 && contract.input_height != 0) {
+              source_frame.native_jitter_known = true;
               source_frame.native_jitter_u = contract.jitter_x / contract.input_width;
               source_frame.native_jitter_v = contract.jitter_y / contract.input_height;
             }
+          }
+          if (const auto& jitter = present->temporal_native_jitter_uv; jitter) {
+            source_frame.native_jitter_known = true;
+            source_frame.native_jitter_u = (*jitter)[0];
+            source_frame.native_jitter_v = (*jitter)[1];
           }
           if (present->temporal_native_depth) {
             const auto extent = set->depth12->GetDesc();
