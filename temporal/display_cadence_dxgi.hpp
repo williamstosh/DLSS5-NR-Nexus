@@ -79,8 +79,10 @@ class VisibleDisplayCadence {
           cadence_.Observe({.present = stats.PresentCount, .display_refresh = stats.PresentRefreshCount,
                             .clock_refresh = stats.SyncRefreshCount, .clock_qpc = stats.SyncQPCTime.QuadPart},
                            now.QuadPart, frequency_);
-        } else {
+        } else if (observed == DXGI_STATUS_OCCLUDED || observed == DXGI_ERROR_FRAME_STATISTICS_DISJOINT) {
           cadence_ = {};
+        } else {
+          cadence_.Observe({}, 0, frequency_);
         }
       }
       lock.unlock();

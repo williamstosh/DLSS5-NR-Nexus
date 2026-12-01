@@ -82,13 +82,46 @@ void RunOutputFramerateCases(const Check& check) {
         "later scheduler clock samples for an unchanged displayed image are not counted");
     display.Observe({.present = 71, .display_refresh = 111, .clock_refresh = 112, .clock_qpc = 13'100'000},
                     13'200'000, qpc_frequency);
-    check(display.Read(13'300'000, qpc_frequency) == 0., "a different clock refresh cannot time the displayed frame");
+    check(std::abs(display.Read(13'300'000, qpc_frequency) - 100.) < .001,
+        "a different clock refresh cannot time a new frame or erase the previous measurement");
+    check(display.Read(21'000'000, qpc_frequency) == 0.,
+        "a missing clock pairing cannot refresh measured displayed FPS");
+    auto reset = display;
+    reset.Observe({.present = 12, .display_refresh = 13, .clock_refresh = 13, .clock_qpc = 13'500'000},
+                  13'600'000, qpc_frequency);
+    check(reset.Read(13'600'000, qpc_frequency) == 0., "a display counter reset revokes the previous measurement");
     for (uint32_t i = 0; i <= 30; ++i) {
       display.Observe({.present = 71u + 2u * i, .display_refresh = 111u + i, .clock_refresh = 111u + i,
                        .clock_qpc = 14'000'000 + i * 100'000},
                       14'100'000 + i * 100'000, qpc_frequency);
     }
-    check(display.Read(17'100'000, qpc_frequency) == 0., "unsampled present IDs do not imply physical frames");
+    check(std::abs(display.Read(17'100'000, qpc_frequency) - 100.) < .001,
+        "unsampled present IDs preserve the prior rate without measuring skipped frames");
+    check(display.Read(21'000'000, qpc_frequency) == 0., "unsampled present IDs cannot extend a measured sample");
+    for (uint32_t i = 1; i <= 30; ++i) {
+      const int64_t qpc = 17'000'000 + i * 200'000;
+      display.Observe({.present = 131u + i, .display_refresh = 141u + i, .clock_refresh = 141u + i,
+                       .clock_qpc = qpc}, qpc + 100'000, qpc_frequency);
+    }
+    check(std::abs(display.Read(23'100'000, qpc_frequency) - 50.) < .001,
+        "a fresh contiguous physical sequence replaces the previous display rate");
+  }
+  {
+    constexpr int64_t lag = 100'000'000;
+    const rate::OutputIdentity output{.swapchain = 1, .device = 2, .view = 3, .generation = 4};
+    rate::MonitorPresenterSample sample{.output = output, .configuration = 7, .read_ns = start};
+    sample.cadence.displayed = {.measured_ns = start - rate::PresenterCadence::STALE_NS + 3, .fps = 80.};
+    const auto* on_contention = sample.Read(output, 7, start + 2, lag);
+    check(on_contention != nullptr && on_contention->displayed.Read(start + 2) == 80.,
+        "busy monitor can reuse a still-fresh measurement of the same output");
+    check(on_contention != nullptr && on_contention->displayed.Read(start + 4) == 0.
+          && sample.Read(output, 7, start + lag + 1, lag) == nullptr,
+        "monitor reuse neither extends the sample timestamp nor the contention window");
+    auto resized = output;
+    ++resized.generation;
+    check(sample.Read(resized, 7, start, lag) == nullptr && sample.Read(output, 8, start, lag) == nullptr
+          && sample.Read({}, 7, start, lag) == nullptr,
+        "resize, changed configuration, and cleared owner cannot reuse display FPS");
   }
   rate::Stream stream;
   for (int64_t index = 0; index <= 200; ++index) {

@@ -70,6 +70,7 @@ struct MonitorCadence {
   output_framerate::Source fps_output_source = output_framerate::Source::NONE;
   uint64_t fps_output_generation = 0;
   uint64_t fps_output_serial = 0;
+  output_framerate::MonitorPresenterSample independent_rates;
   const char* fps_label = "Game FPS";
   const char* fps_tip = ui::frame_metrics::SourceTip(ui::frame_metrics::Source::NONE);
 
@@ -423,7 +424,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     const std::optional<fg::xefg::StatusSnapshot>* observed_xefg = nullptr) {
   auto& cached = monitor_snapshot;
   auto now = SteadyNowNs();
-  const auto& cadence = monitor_cadence;
+  auto& cadence = monitor_cadence;
   const auto owner = monitor_runtime.load();
   const auto epoch = monitor_history_epoch.load();
   const auto& frame = cadence.selected;
@@ -450,6 +451,11 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   std::optional<vk::PresentDlaaReceipt> vulkan_dlaa;
   const bool fg_requested = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
   const bool dlaa_requested = need_monitor && native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
+  const auto rate_configuration = configuration_generation.load();
+  if (!fg_requested || !output || cadence.independent_rates.output != output
+      || cadence.independent_rates.configuration != rate_configuration) {
+    cadence.independent_rates = {};
+  }
   if (owner != nullptr && (fg_requested || dlaa_requested)) {
     const auto* device = owner->get_device();
     if (device != nullptr && device->get_api() == reshade::api::device_api::vulkan && owner->get_back_buffer_count() != 0) {
@@ -465,8 +471,16 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       if (lock.owns_lock()) {
         const auto stream = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
         if (stream != present_streams.end() && stream->second.application_output == output && stream->second.temporal_fg_owner) {
-          output_rates = ReadIndependentMonitorRates(stream->second.temporal_fg_cadence, now);
+          cadence.independent_rates = {.output = output, .cadence = stream->second.temporal_fg_cadence,
+                                       .configuration = rate_configuration, .read_ns = now};
+          output_rates = ReadIndependentMonitorRates(cadence.independent_rates.cadence, now);
+        } else {
+          cadence.independent_rates = {};
         }
+      } else if (const auto* prior = cadence.independent_rates.Read(output, rate_configuration, now, kMonitorRefreshNs)) {
+        // A busy runtime is not an owner change. Keep only this output's
+        // recent sample and apply its original freshness limits.
+        output_rates = ReadIndependentMonitorRates(*prior, now);
       }
     }
   }

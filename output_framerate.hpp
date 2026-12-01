@@ -153,13 +153,24 @@ struct NativeDisplayCadence {
     if (frame.present != 0 && samples.latest == frame.present) return;
     if (frame.present == 0 || frame.display_refresh == 0 || frame.display_refresh != frame.clock_refresh
         || frame.clock_qpc <= 0 || frame.clock_qpc > now_qpc || frequency <= 0) {
-      *this = {};
+      // No matched clock for this image. Break the interval, but do not revoke
+      // the last complete sample or refresh its timestamp.
+      samples.anchor_ns = 0;
       return;
     }
 
-    if (last_refresh != 0 && frame.display_refresh <= last_refresh) samples = {};
+    const auto time_ns = ClockNs(frame.clock_qpc, frequency);
+    if (last_refresh != 0 && (frame.display_refresh <= last_refresh || frame.present < samples.latest
+                             || time_ns <= samples.latest_ns)) {
+      *this = {};
+    }
     last_refresh = frame.display_refresh;
-    samples.Observe(frame.present, ClockNs(frame.clock_qpc, frequency), true);
+    if (samples.anchor_ns == 0 || (samples.latest != 0 && frame.present - samples.latest > 1)) {
+      samples.anchor = samples.latest = frame.present;
+      samples.anchor_ns = samples.latest_ns = time_ns;
+      return;
+    }
+    samples.Observe(frame.present, time_ns, true);
   }
 
   double Read(int64_t now_qpc, int64_t frequency) const {
@@ -175,6 +186,20 @@ struct OutputIdentity {
 
   explicit operator bool() const { return generation != 0; }
   bool operator==(const OutputIdentity&) const = default;
+};
+
+// A monitor may miss the live receipt briefly without updating its clock.
+struct MonitorPresenterSample {
+  OutputIdentity output;
+  PresenterCadence cadence;
+  uint64_t configuration = 0;
+  int64_t read_ns = 0;
+
+  const PresenterCadence* Read(OutputIdentity current, uint64_t revision, int64_t now, int64_t limit) const {
+    if (!current || current != output || revision != configuration || read_ns <= 0 || now < read_ns
+        || now - read_ns > limit) return nullptr;
+    return &cadence;
+  }
 };
 
 struct SourceIdentity {
