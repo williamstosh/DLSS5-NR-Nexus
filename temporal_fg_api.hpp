@@ -250,6 +250,7 @@ using PresentWindowDx12Fn = HRESULT (*)(void*, UINT, UINT, WindowReceiptDx12*) n
 using DisableWindowDx12Fn = void (*)(void*) noexcept;
 using ObserveWindowPresentDx12Fn = void (*)(void*, HRESULT) noexcept;
 using BeginWindowResizeDx12Fn = void (*)(void*) noexcept;
+// WARMING lets the frontend present B and retry optional generation setup on its next turn.
 using EndWindowResizeDx12Fn = WindowResult (*)(void*, DXGI_COLOR_SPACE_TYPE) noexcept;
 using QueryWindowDx12Fn = void (*)(void*, WindowStatusDx12*) noexcept;
 // First release the returned DXGI primary reference; the SDK context's extra

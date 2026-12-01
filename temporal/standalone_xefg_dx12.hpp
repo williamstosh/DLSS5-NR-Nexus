@@ -1063,8 +1063,9 @@ class Window {
     return result;
   }
 
-  xefg_swapchain_result_t EndResize(DXGI_COLOR_SPACE_TYPE color_space) {
+  xefg_swapchain_result_t EndResize(DXGI_COLOR_SPACE_TYPE color_space, bool& base_ready) {
     std::unique_lock lock(mutex_);
+    base_ready = false;
     if (swapchain_ == nullptr || context_ == nullptr || retiring_ || (!resizing_ && generation_available_)) {
       return XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
     }
@@ -1082,6 +1083,8 @@ class Window {
     // optional interpolation configuration cannot be queried after Resize.
     generation_available_ = result >= 0;
     resizing_ = false;
+    base_ready = SUCCEEDED(device_->GetDeviceRemovedReason());
+    if (!base_ready) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
     return result;
   }
 

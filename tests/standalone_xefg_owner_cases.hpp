@@ -418,11 +418,31 @@ void Run(Check check) {
 
   check(adapter::BeginResizeChecked(context) == S_OK, "resize drains the owner and releases old slots");
   mock.end_resize_result = XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
-  check(adapter::EndResize(context, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) == backend::WindowResult::FAILED,
-        "resize reports the SDK property failure");
+  check(adapter::EndResize(context, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) == backend::WindowResult::WARMING
+            && adapter::QueryDiagnostics(context).resize_end_result == XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE,
+        "a usable resized base can present while SDK properties are unavailable");
+  frame = mock.Frame(12);
+  mock.tags.clear();
+  check(prepare() == backend::WindowResult::WARMING && present() == S_OK && receipt.first_color_read_submitted
+            && !receipt.generation_scheduled && mock.tags.empty(),
+        "the new generation presents its base without any interpolation tags");
   mock.end_resize_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   check(adapter::EndResize(context, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) == backend::WindowResult::READY,
         "resize can explicitly recover the same physical generation");
+  frame = mock.Frame(13);
+  check(prepare() == backend::WindowResult::READY && present() == S_OK && receipt.reset_to_scratch
+            && !receipt.generation_scheduled,
+        "the first eligible base seeds fresh interpolation history after recovery");
+  frame = mock.Frame(14);
+  check(prepare() == backend::WindowResult::READY && present() == S_OK && receipt.generation_scheduled,
+        "the following eligible pair can generate");
+  check(adapter::BeginResizeChecked(context) == S_OK, "the next resize can retire the recovered generation");
+  mock.color_space = DXGI_ERROR_INVALID_CALL;
+  check(adapter::EndResize(context, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) == backend::WindowResult::FAILED,
+        "a rejected physical color space keeps the base unavailable");
+  mock.color_space = S_OK;
+  check(adapter::EndResize(context, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) == backend::WindowResult::READY,
+        "the base becomes available once the physical color space is restored");
 
   sdk::ComPtr<IDXGISwapChain4> outstanding = owner->window.SwapChain();
   const std::weak_ptr<sdk::Runtime> runtime = mock.runtime;

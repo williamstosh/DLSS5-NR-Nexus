@@ -446,10 +446,12 @@ inline WindowResult EndResize(void* context, DXGI_COLOR_SPACE_TYPE color_space) 
   if (context == nullptr) return WindowResult::INVALID_INPUT;
   auto& owner = *static_cast<Owner*>(context);
   std::unique_lock lock(owner.mutex);
-  const auto result = owner.window.EndResize(color_space);
+  bool base_ready = false;
+  const auto result = owner.window.EndResize(color_space, base_ready);
   owner.diagnostics.resize_end_result = result;
   owner.status.sdk_return_code = static_cast<uint32_t>(result);
-  return result >= 0 ? WindowResult::READY : WindowResult::FAILED;
+  if (!base_ready) return WindowResult::FAILED;
+  return result >= 0 ? WindowResult::READY : WindowResult::WARMING;
 }
 inline void Query(void* context, WindowStatusDx12* status) noexcept {
   if (context == nullptr || status == nullptr) return;

@@ -395,7 +395,9 @@ class Frontend final : public IDXGISwapChain4 {
       if (FAILED(result)) return result;
     }
     if (end_resize_pending) {
-      if (window_functions.end_resize(window_owner, color_space) != WindowResult::READY) {
+      const auto result = window_functions.end_resize(window_owner, color_space);
+      if (result == WindowResult::WARMING) return S_OK;
+      if (result != WindowResult::READY) {
         const auto removed = device12->GetDeviceRemovedReason();
         return FAILED(removed) ? removed : E_FAIL;
       }
