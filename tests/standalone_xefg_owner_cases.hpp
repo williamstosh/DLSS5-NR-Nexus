@@ -53,6 +53,8 @@ struct Mock {
   std::vector<uint32_t> bound_ids;
   std::vector<uint32_t> tagged_resets;
   float tagged_frame_time_ms = -1.f;
+  std::optional<std::array<float, 2>> camera_jitter_pixels;
+  std::array<float, 2> tagged_jitter_pixels{};
   std::vector<xefg_swapchain_resource_type_t> tags;
   xefg_swapchain_d3d12_init_params_t initialization{};
   xefg_swapchain_present_status_t status{};
@@ -267,6 +269,7 @@ struct Mock {
           auto& m = *reinterpret_cast<Mock*>(handle);
           m.tagged_resets.push_back(constants->resetHistory);
           m.tagged_frame_time_ms = constants->frameRenderTime;
+          m.tagged_jitter_pixels = {constants->jitterOffsetX, constants->jitterOffsetY};
           m.wants_reset = constants->resetHistory != 0;
           return XEFG_SWAPCHAIN_RESULT_SUCCESS;
         };
@@ -315,6 +318,7 @@ struct Mock {
     out->camera.projection[11] = 1.f;
     out->camera.projection[14] = -100.f / 99.f;
     out->camera.available = true;
+    out->camera.jitter_pixels = mock->camera_jitter_pixels;
     out->guides_fence = mock->guide_fence.As<ID3D12Fence>();
     out->guides_value = 7;
   }
@@ -389,13 +393,17 @@ void Run(Check check) {
   frame.nr_edited = true;
   frame.ui = mock.ui.As<ID3D12Resource>();
   frame.complete_base = frame.final_color;
+  frame.jitter_x = -.375f;
+  frame.jitter_y = .25f;
   check(prepare() == backend::WindowResult::READY && present() == S_OK && receipt.generation_scheduled
-            && mock.tagged_frame_time_ms == 0.f,
-        "first valid pair after the accepted reset can generate with unknown render time");
+            && mock.tagged_frame_time_ms == 0.f && mock.tagged_jitter_pixels == std::array{-.375f, .25f},
+        "a valid pair keeps the frontend's jitter when the resolved camera supplies none");
 
   frame = mock.Frame(5);
+  mock.camera_jitter_pixels = std::array{.25f, -.125f};
   mock.id_result = XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
-  check(prepare() == backend::WindowResult::READY && present() == S_OK && !receipt.generation_scheduled && !mock.enabled,
+  check(prepare() == backend::WindowResult::READY && present() == S_OK && !receipt.generation_scheduled && !mock.enabled
+            && mock.tagged_jitter_pixels == *mock.camera_jitter_pixels,
         "SetPresentId failure disables generation and preserves the accepted base");
   const auto failed_id = mock.bound_ids.back();
   mock.id_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;

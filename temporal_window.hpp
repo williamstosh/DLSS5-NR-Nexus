@@ -1754,8 +1754,20 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     if (!map_rectangle(&inputs->motion) || !map_rectangle(&inputs->depth)
         || !map_rectangle(&inputs->hudless) || !map_rectangle(&inputs->ui)
         || !map_rectangle(&inputs->complete_base)) return;
+    std::optional<std::array<float, 2>> jitter;
+    if (explicit_camera) {
+      jitter = std::array{explicit_receipt->constants->jitter_x, explicit_receipt->constants->jitter_y};
+    } else if (current_view && current_view->frame == standalone_xefg_camera::FrameId{camera.epoch, camera.sequence}
+               && current_view->jitter_ndc && delivery.native_depth && delivery.native_depth_source != 0
+               && delivery.native_depth_source == StandaloneDepthIdentity(current_view->surface.depth_resource)) {
+      const auto& view = *current_view;
+      jitter = std::array{.5f * (*view.jitter_ndc)[0] * view.surface.viewport.width,
+                          -.5f * (*view.jitter_ndc)[1] * view.surface.viewport.height};
+    }
+    if (jitter && std::ranges::any_of(*jitter, [](float value) { return !std::isfinite(value) || std::abs(value) > .5f; })) return;
     std::copy(std::begin(camera.view), std::end(camera.view), std::begin(inputs->camera.view));
     std::copy(std::begin(camera.projection), std::end(camera.projection), std::begin(inputs->camera.projection));
+    inputs->camera.jitter_pixels = jitter;
     inputs->camera.available = true;
     inputs->camera.reset_history = camera.reset_history;
     inputs->motion.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;

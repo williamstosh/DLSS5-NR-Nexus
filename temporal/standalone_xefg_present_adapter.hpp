@@ -20,6 +20,7 @@ using Microsoft::WRL::ComPtr;
 struct FrameCamera {
   float view[16]{};
   float projection[16]{};
+  std::optional<std::array<float, 2>> jitter_pixels;
   bool available = false;
   bool reset_history = false;
 };
@@ -321,8 +322,9 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
         .guides_fence = inputs.guides_fence, .guides_value = inputs.guides_value};
     std::copy(std::begin(inputs.camera.view), std::end(inputs.camera.view), native.constants.viewMatrix);
     std::copy(std::begin(inputs.camera.projection), std::end(inputs.camera.projection), native.constants.projectionMatrix);
-    native.constants.jitterOffsetX = frame->jitter_x;
-    native.constants.jitterOffsetY = frame->jitter_y;
+    const auto jitter = inputs.camera.jitter_pixels.value_or(std::array{frame->jitter_x, frame->jitter_y});
+    native.constants.jitterOffsetX = jitter[0];
+    native.constants.jitterOffsetY = jitter[1];
     native.constants.motionVectorScaleX = (inputs.motion_scale_x > 0.f ? inputs.motion_scale_x : frame->motion_scale_x);
     native.constants.motionVectorScaleY = (inputs.motion_scale_y > 0.f ? inputs.motion_scale_y : frame->motion_scale_y);
     if (std::isfinite(frame->frame_time_ms) && frame->frame_time_ms > 0.f) {
