@@ -57,7 +57,7 @@ inline bool IsRigidView(const Matrix& m) {
   return std::abs(det - 1.f) <= 3e-4f;
 }
 
-inline std::optional<DeviceProjection> ReadDeviceProjection(Matrix m, const std::array<float, 2>& jitter_ndc) {
+inline std::optional<DeviceProjection> ReadPerspectiveProjection(const Matrix& m) {
   if (m[0] <= 0.f || m[5] <= 0.f || std::abs(std::abs(m[11]) - 1.f) > 1e-5f) return {};
   for (const size_t i : {1u, 2u, 3u, 4u, 6u, 7u, 12u, 13u, 15u}) {
     if (std::abs(m[i]) > 1e-6f) return {};
@@ -71,9 +71,6 @@ inline std::optional<DeviceProjection> ReadDeviceProjection(Matrix m, const std:
   const double far_plane = (far_depth == scale ? std::numeric_limits<double>::infinity() : m[14] / (far_depth - scale));
   if (!(near_plane > 0. && near_plane < std::numeric_limits<float>::max() && far_plane > near_plane)
       || (std::isfinite(far_plane) && far_plane > std::numeric_limits<float>::max())) return {};
-  m[8] -= jitter_ndc[0] * sign;
-  m[9] -= jitter_ndc[1] * sign;
-  if (!std::isfinite(m[8]) || !std::isfinite(m[9])) return {};
   return DeviceProjection{.matrix = m,
                           .direction = (reversed ? DepthDirection::REVERSED : DepthDirection::FORWARD),
                           .near_plane = static_cast<float>(near_plane),

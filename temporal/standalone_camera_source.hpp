@@ -84,6 +84,7 @@ struct FrameDiagnostics {
   uint32_t matching_views = 0, draw_states = 0, bound_draw_states = 0, candidates_tested = 0, validated = 0;
   uint32_t draw_state_high_water = 0, draw_budget_hits = 0;
   uint32_t d11_unproven_secondary_executes = 0, replayed_list_budget_hits = 0;
+  uint32_t summary_surfaces = 0, summary_candidates = 0, summary_budget_hits = 0, deferred_candidates = 0;
 };
 
 enum class BindingType { CONSTANT_BUFFER,
@@ -135,7 +136,11 @@ enum class ListKind { D11_IMMEDIATE,
 
 inline constexpr uint32_t MAX_BUFFER_BYTES = 64 * 1024;
 inline constexpr uint32_t ROOT_CONSTANT_BYTES = 64 * sizeof(uint32_t);
-inline constexpr size_t MAX_DRAW_STATES = 384;
+inline constexpr size_t MAX_SURFACE_SUMMARIES = 32;
+inline constexpr size_t MAX_CAMERA_SUMMARIES = 192;
+inline constexpr size_t MAX_DISCOVERY_BINDINGS = 192;
+inline constexpr size_t MAX_DISCOVERY_FIELDS = 384;
+inline constexpr size_t MAX_DISCOVERY_BYTES = 4 * 1024 * 1024;
 inline constexpr size_t MAX_LIST_OPERATIONS = 2048;
 inline constexpr size_t HISTORY_LENGTH = 8;
 
@@ -178,9 +183,11 @@ struct ObservationLock {
 };
 
 struct Bytes {
+  static constexpr uint32_t CHANGE_CHUNK_BYTES = 16;
   std::vector<std::byte> data;
   std::vector<uint8_t> known;
-  uint64_t version = 0;
+  std::vector<uint64_t> change_versions;
+  uint64_t lineage = 0, version = 0;
 
   std::optional<Matrix> ReadMatrix(size_t offset, bool transpose) const {
     if (offset > data.size() || sizeof(Matrix) > data.size() - offset) return {};
@@ -228,39 +235,103 @@ struct CameraLocation {
   bool operator==(const CameraLocation&) const = default;
 };
 
+struct RawCamera {
+  Matrix view;
+  DeviceProjection projection;
+  std::array<float, 2> center_min{}, center_max{};
+  std::optional<std::array<float, 2>> center_without_jitter;
+  BindingVersion view_binding, projection_binding;
+};
+
+struct CameraSummary {
+  CameraLocation location;
+  bool eligible = false, conflicted = false;
+  std::optional<RawCamera> value;
+
+  void Observe(const Draw& draw) {
+    if (conflicted) return;
+    const auto v = std::ranges::find(draw.bindings, location.view.binding, &BoundBytes::location);
+    const auto p = std::ranges::find(draw.bindings, location.projection.binding, &BoundBytes::location);
+    // A missing binding is not a joint use. In particular, object or shadow
+    // roles that use one of the fields do not vote on this pair.
+    if (v == draw.bindings.end() || p == draw.bindings.end()) return;
+    if (v->bytes == nullptr || p->bytes == nullptr) {
+      conflicted = true;
+      return;
+    }
+    if (!value || value->view_binding.version != v->bytes->version || value->projection_binding.version != p->bytes->version) {
+      const auto view = v->bytes->ReadMatrix(location.view.offset, location.view.transposed);
+      const auto raw_projection = p->bytes->ReadMatrix(location.projection.offset, location.projection.transposed);
+      const auto projection = (raw_projection ? ReadPerspectiveProjection(*raw_projection) : std::nullopt);
+      if (!view || !IsRigidView(*view) || !projection) {
+        conflicted = true;
+        return;
+      }
+      const auto& raw = projection->matrix;
+      if (!value) {
+        value = RawCamera{.view = *view, .projection = *projection, .center_min = {raw[8], raw[9]}, .center_max = {raw[8], raw[9]}};
+      } else {
+        const auto& first = value->projection.matrix;
+        if (value->view != *view || !std::equal(first.begin(), first.begin() + 8, raw.begin())
+            || !std::equal(first.begin() + 10, first.end(), raw.begin() + 10)) {
+          conflicted = true;
+          return;
+        }
+        for (size_t axis = 0; axis < 2; ++axis) {
+          value->center_min[axis] = std::min(value->center_min[axis], raw[8 + axis]);
+          value->center_max[axis] = std::max(value->center_max[axis], raw[8 + axis]);
+        }
+      }
+    }
+    const auto binding = [&draw](const MatrixLocation& field, uint64_t version) {
+      return BindingVersion{.location = field.binding, .matrix_offset = field.offset, .version = version, .command_list = draw.command_list, .recording = draw.recording, .submission = draw.submission};
+    };
+    value->view_binding = binding(location.view, v->bytes->version);
+    value->projection_binding = binding(location.projection, p->bytes->version);
+  }
+};
+
+struct ShapedField {
+  MatrixLocation location;
+  bool active = true;
+};
+
+struct BindingShapes {
+  BindingLocation binding;
+  std::vector<ShapedField> views, projections;
+  uint64_t lineage = 0, version = 0;
+};
+
+struct SurfaceSummary {
+  Surface surface;
+  std::vector<CameraSummary> cameras;
+  std::vector<BindingShapes> shapes;
+  std::vector<size_t> last_discovery_bindings;
+  size_t discovery_bytes = 0, discovery_fields = 0;
+  uint32_t draw_count = 0, bound_draw_count = 0;
+  bool bindings_unproven = false, budget_exhausted = false;
+};
+
 struct CapturedFrame {
   FrameView identity;
-  std::vector<Draw> draws;
+  std::vector<CameraSummary> cameras;
   bool depth_claim_retired = false;
   bool foreign_submission_unproven = false;
+  bool bindings_unproven = false;
 
   // Once a binding has been identified, each draw that uses both of its
   // locations must agree. A subsequent unknown or per-object value cannot
   // leave an earlier plausible value eligible for this frame.
   std::optional<Snapshot> Resolve(const CameraLocation& location) const {
-    if (foreign_submission_unproven) return {};
-    std::optional<Snapshot> snapshot;
-    for (const auto& draw : draws) {
-      if (draw.bindings_unproven) return {};
-      const auto locate = [&draw](const MatrixLocation& matrix) {
-        return std::ranges::find(draw.bindings, matrix.binding, &BoundBytes::location);
-      };
-      const auto v = locate(location.view);
-      const auto p = locate(location.projection);
-      if (v == draw.bindings.end() || p == draw.bindings.end()) continue;
-      if (v->bytes == nullptr || p->bytes == nullptr) return {};
-      const auto view = v->bytes->ReadMatrix(location.view.offset, location.view.transposed);
-      const auto proj = p->bytes->ReadMatrix(location.projection.offset, location.projection.transposed);
-      if (!view || !proj || !IsRigidView(*view)) return {};
-      const auto projection = ReadDeviceProjection(*proj, *identity.jitter_ndc);
-      if (!projection) return {};
-      if (snapshot && (snapshot->view != *view || snapshot->projection != projection->matrix)) return {};
-      const auto binding = [&draw](const MatrixLocation& m, uint64_t version) {
-        return BindingVersion{.location = m.binding, .matrix_offset = m.offset, .version = version, .command_list = draw.command_list, .recording = draw.recording, .submission = draw.submission};
-      };
-      snapshot = Snapshot{.frame = identity, .view = *view, .projection = projection->matrix, .depth_direction = projection->direction, .near_plane = projection->near_plane, .far_plane = projection->far_plane, .forward_sign = projection->forward_sign, .view_binding = binding(location.view, v->bytes->version), .projection_binding = binding(location.projection, p->bytes->version)};
-    }
-    return snapshot;
+    if (foreign_submission_unproven || bindings_unproven || !identity.jitter_ndc) return {};
+    const auto camera = std::ranges::find(cameras, location, &CameraSummary::location);
+    if (camera == cameras.end() || !camera->eligible || camera->conflicted || !camera->value
+        || !camera->value->center_without_jitter) return {};
+    const auto& raw = *camera->value;
+    auto projection = raw.projection.matrix;
+    projection[8] = (*raw.center_without_jitter)[0];
+    projection[9] = (*raw.center_without_jitter)[1];
+    return Snapshot{.frame = identity, .view = raw.view, .projection = projection, .depth_direction = raw.projection.direction, .near_plane = raw.projection.near_plane, .far_plane = raw.projection.far_plane, .forward_sign = raw.projection.forward_sign, .view_binding = raw.view_binding, .projection_binding = raw.projection_binding};
   }
 };
 
@@ -289,13 +360,17 @@ struct Queue {
   uint64_t token = 0;
   bool incomplete = false;
   bool foreign_submission_unproven = false;
-  std::vector<Draw> draws;
+  std::vector<SurfaceSummary> surfaces;
+  std::vector<Surface> indirect_surfaces;
+  std::optional<Viewport> seed_viewport;
+  std::vector<CameraLocation> seeds;
   std::deque<CapturedFrame> history;
   std::optional<CameraLocation> lock;
   FrameId validated;
   uint64_t start_updates = 0, start_invalidations = 0;
-  uint32_t draw_state_high_water = 0, draw_budget_hits = 0;
+  uint32_t draw_state_high_water = 0;
   uint32_t d11_unproven_secondary_executes = 0, replayed_list_budget_hits = 0;
+  uint32_t summary_budget_hits = 0;
   FrameDiagnostics diagnostics;
 };
 
@@ -317,12 +392,29 @@ inline void WriteBytes(std::shared_ptr<Bytes>* bytes, uint32_t capacity, uint32_
   }
   if (*bytes == nullptr) {
     *bytes = std::make_shared<Bytes>(Bytes{.data = std::vector<std::byte>(capacity),
-                                           .known = std::vector<uint8_t>(capacity)});
+                                           .known = std::vector<uint8_t>(capacity),
+                                           .change_versions = std::vector<uint64_t>((capacity + Bytes::CHANGE_CHUNK_BYTES - 1)
+                                                                                    / Bytes::CHANGE_CHUNK_BYTES),
+                                           .lineage = version});
   } else if (bytes->use_count() != 1) {
     *bytes = std::make_shared<Bytes>(**bytes);
   }
   auto& dest = **bytes;
   dest.version = version;
+  const uint32_t end = offset + size;
+  for (uint32_t begin = offset; begin < end;) {
+    const uint32_t chunk = begin / Bytes::CHANGE_CHUNK_BYTES;
+    const uint32_t next = std::min(end, (chunk + 1) * Bytes::CHANGE_CHUNK_BYTES);
+    const auto known = std::span{dest.known.data() + begin, next - begin};
+    const bool changed = (data.empty()
+                              ? std::ranges::any_of(known, [](uint8_t valid) { return valid != 0; })
+                              : std::memcmp(dest.data.data() + begin, data.data() + (begin - offset), next - begin) != 0
+                                    || std::ranges::find(known, 0) != known.end());
+    if (changed) {
+      dest.change_versions[chunk] = version;
+    }
+    begin = next;
+  }
   std::fill_n(dest.known.begin() + offset, size, data.empty() ? uint8_t{0} : uint8_t{1});
   if (!data.empty()) {
     std::memcpy(dest.data.data() + offset, data.data(), size);
@@ -342,13 +434,14 @@ class Observer {
     if (queue.source != source || queue.token != 0) {
       queue = {.source = source};
     }
-    queue.draws.clear();
+    queue.surfaces.clear();
+    queue.indirect_surfaces.clear();
     queue.incomplete = false;
     queue.foreign_submission_unproven = false;
     queue.draw_state_high_water = 0;
-    queue.draw_budget_hits = 0;
     queue.d11_unproven_secondary_executes = 0;
     queue.replayed_list_budget_hits = 0;
+    queue.summary_budget_hits = 0;
     auto& device = devices_[source.device];
     queue.start_updates = device.legal_updates;
     queue.start_invalidations = device.mapped_invalidations;
@@ -382,11 +475,8 @@ class Observer {
     std::vector<Surface> views;
     if (queue == queues_.end() || queue->second.source != source || token == 0 || queue->second.token != token
         || queue->second.incomplete) return views;
-    for (const auto& draw : queue->second.draws) {
-      if (draw.indirect) continue;
-      if (std::ranges::find(views, draw.surface) == views.end()) {
-        views.push_back(draw.surface);
-      }
+    for (const auto& surface : queue->second.surfaces) {
+      views.push_back(surface.surface);
     }
     return views;
   }
@@ -415,32 +505,43 @@ class Observer {
                          .legal_updates = device.legal_updates - queue.start_updates,
                          .mapped_invalidations = device.mapped_invalidations - queue.start_invalidations,
                          .draw_state_high_water = queue.draw_state_high_water,
-                         .draw_budget_hits = queue.draw_budget_hits,
                          .d11_unproven_secondary_executes = queue.d11_unproven_secondary_executes,
-                         .replayed_list_budget_hits = queue.replayed_list_budget_hits};
+                         .replayed_list_budget_hits = queue.replayed_list_budget_hits,
+                         .summary_surfaces = static_cast<uint32_t>(queue.surfaces.size()),
+                         .summary_budget_hits = queue.summary_budget_hits};
     const auto reject = [&queue](CaptureStatus status) -> std::optional<FrameView> {
       queue.diagnostics.status = status;
       queue.history.clear();
       queue.lock.reset();
       queue.validated = {};
-      queue.draws.clear();
+      queue.surfaces.clear();
+      queue.indirect_surfaces.clear();
+      queue.seeds.clear();
+      queue.seed_viewport.reset();
       return {};
     };
     if (queue.incomplete || target.frame.epoch == 0 || target.frame.sequence == 0) return reject(CaptureStatus::INCOMPLETE);
-    std::optional<Surface> selected;
-    for (const auto& draw : queue.draws) {
-      if (draw.indirect || draw.surface.viewport != target.viewport
-          || (target.depth_resource != 0 && draw.surface.depth_resource != target.depth_resource)
-          || (target.depth_view != 0 && draw.surface.depth_view != target.depth_view)) continue;
-      if (selected && *selected != draw.surface) {
+    internal::SurfaceSummary* selected = nullptr;
+    for (auto& summary : queue.surfaces) {
+      const auto& surface = summary.surface;
+      if (surface.viewport != target.viewport
+          || (target.depth_resource != 0 && surface.depth_resource != target.depth_resource)
+          || (target.depth_view != 0 && surface.depth_view != target.depth_view)) continue;
+      if (selected != nullptr) {
         queue.diagnostics.matching_views = 2;
         return reject(CaptureStatus::AMBIGUOUS_DEPTH);
       }
-      selected = draw.surface;
+      selected = &summary;
     }
-    if (!selected) return reject(CaptureStatus::NO_DEPTH_DRAW);
+    if (selected == nullptr) return reject(CaptureStatus::NO_DEPTH_DRAW);
     queue.diagnostics.matching_views = 1;
-    FrameView frame{.source = target.source, .frame = target.frame, .surface = *selected, .jitter_ndc = target.jitter_ndc};
+    queue.diagnostics.draw_states = selected->draw_count;
+    queue.diagnostics.bound_draw_states = selected->bound_draw_count;
+    queue.diagnostics.summary_candidates = static_cast<uint32_t>(selected->cameras.size());
+    queue.diagnostics.deferred_candidates = static_cast<uint32_t>(std::ranges::count_if(selected->cameras,
+                                                                                        [](const internal::CameraSummary& camera) { return !camera.eligible; }));
+    if (selected->budget_exhausted) return reject(CaptureStatus::INCOMPLETE);
+    FrameView frame{.source = target.source, .frame = target.frame, .surface = selected->surface, .jitter_ndc = target.jitter_ndc};
     if (frame.jitter_ndc && !std::ranges::all_of(*frame.jitter_ndc, [](float v) { return std::isfinite(v); })) {
       frame.jitter_ndc.reset();
     }
@@ -454,25 +555,49 @@ class Observer {
         queue.validated = {};
       }
     }
-    std::erase_if(queue.draws, [&frame](const internal::Draw& draw) {
-      if (!draw.indirect) return draw.surface != frame.surface;
-      if (draw.surface.depth_resource != 0 && draw.surface.depth_resource != frame.surface.depth_resource) return true;
-      const auto& indirect = draw.surface.viewport;
+    const bool has_indirect = std::ranges::any_of(queue.indirect_surfaces, [&frame](const Surface& surface) {
+      if (surface.depth_resource != 0 && surface.depth_resource != frame.surface.depth_resource) return false;
+      const auto& indirect = surface.viewport;
       const auto& viewport = frame.surface.viewport;
-      if (!(indirect.width > 0.f && indirect.height > 0.f)) return false;
-      return indirect.x >= viewport.x + viewport.width || indirect.y >= viewport.y + viewport.height
-             || indirect.x + indirect.width <= viewport.x || indirect.y + indirect.height <= viewport.y;
+      if (!(indirect.width > 0.f && indirect.height > 0.f)) return true;
+      return !(indirect.x >= viewport.x + viewport.width || indirect.y >= viewport.y + viewport.height
+               || indirect.x + indirect.width <= viewport.x || indirect.y + indirect.height <= viewport.y);
     });
-    queue.diagnostics.draw_states = static_cast<uint32_t>(queue.draws.size());
-    queue.diagnostics.bound_draw_states = static_cast<uint32_t>(std::ranges::count_if(queue.draws, [](const internal::Draw& draw) {
-      return !draw.bindings_unproven
-             && std::ranges::any_of(draw.bindings, [](const internal::BoundBytes& binding) { return binding.bytes != nullptr; });
-    }));
-    const bool has_indirect = std::ranges::any_of(queue.draws, &internal::Draw::indirect);
     queue.diagnostics.status = (has_indirect || queue.foreign_submission_unproven ? CaptureStatus::INCOMPLETE
                                 : frame.jitter_ndc                                ? CaptureStatus::NEEDS_VALIDATION
                                                                                   : CaptureStatus::UNKNOWN_JITTER);
-    queue.history.push_back({.identity = frame, .draws = std::move(queue.draws), .foreign_submission_unproven = queue.foreign_submission_unproven});
+    queue.seed_viewport = frame.surface.viewport;
+    queue.seeds.clear();
+    if (!selected->bindings_unproven && !has_indirect && !queue.foreign_submission_unproven) {
+      for (auto& camera : selected->cameras) {
+        if (!camera.value || camera.conflicted) continue;
+        if (frame.jitter_ndc) {
+          auto& raw = *camera.value;
+          std::array<float, 2> center;
+          for (size_t axis = 0; axis < center.size(); ++axis) {
+            const float shift = (*frame.jitter_ndc)[axis] * raw.projection.forward_sign;
+            const float low = raw.center_min[axis] - shift;
+            const float high = raw.center_max[axis] - shift;
+            // Subtracting the same finite shift is monotone after rounding.
+            // Equal endpoints certify every center observed in this frame.
+            if (!std::isfinite(low) || low != high) {
+              camera.conflicted = true;
+              break;
+            }
+            center[axis] = raw.projection.matrix[8 + axis] - shift;
+          }
+          if (!camera.conflicted) {
+            raw.center_without_jitter = center;
+          }
+        }
+        if (!camera.conflicted) {
+          queue.seeds.push_back(camera.location);
+        }
+      }
+    }
+    queue.history.push_back({.identity = frame, .cameras = std::move(selected->cameras), .foreign_submission_unproven = queue.foreign_submission_unproven, .bindings_unproven = selected->bindings_unproven || has_indirect});
+    queue.surfaces.clear();
+    queue.indirect_surfaces.clear();
     if (queue.history.size() > internal::HISTORY_LENGTH) {
       queue.history.pop_front();
     }
@@ -486,7 +611,7 @@ class Observer {
     const auto& queue = entry->second;
     auto result = queue.diagnostics;
     if (result.status == CaptureStatus::NEEDS_VALIDATION && queue.lock && !queue.history.empty()
-        && !queue.history.back().depth_claim_retired && queue.draws.empty()
+        && !queue.history.back().depth_claim_retired && queue.surfaces.empty() && queue.indirect_surfaces.empty()
         && result.frame.epoch == queue.validated.epoch && result.frame.sequence >= queue.validated.sequence
         && result.frame.sequence - queue.validated.sequence < internal::HISTORY_LENGTH
         && queue.history.back().Resolve(*queue.lock)) {
@@ -536,72 +661,22 @@ class Observer {
     const auto older = std::prev(prev);
     if (!older->identity.jitter_ndc) return false;
 
-    // The search is restricted to ranges actually exposed to geometry shaders
-    // in the chosen viewport/DSV. Each byte version is decoded once per search.
-    struct ScannedBinding {
-      internal::BoundBytes bound;
-      std::vector<internal::MatrixLocation> views, projections;
-    };
-    std::deque<ScannedBinding> scanned;
-    std::vector<internal::CameraLocation> tested;
     std::optional<internal::CameraLocation> selected;
-    size_t scanned_bytes = 0;
-    for (const auto& draw : curr->draws) {
-      std::vector<const ScannedBinding*> bindings;
-      for (const auto& bound : draw.bindings) {
-        if (bound.bytes == nullptr) continue;
-        const auto existing = std::ranges::find(scanned, bound, &ScannedBinding::bound);
-        if (existing != scanned.end()) {
-          bindings.push_back(&*existing);
-          continue;
-        }
-        // An over-budget or ambiguous search cannot prove a unique binding.
-        scanned_bytes += bound.location.size;
-        if (scanned_bytes > 4 * 1024 * 1024) return false;
-        auto& found = scanned.emplace_back(ScannedBinding{.bound = bound});
-        const uint32_t step = (bound.location.type == BindingType::ROOT_CONSTANTS ? 4u : 16u);
-        const uint32_t end = bound.location.offset + bound.location.size;
-        for (uint32_t offset = bound.location.offset; offset + sizeof(Matrix) <= end; offset += step) {
-          const auto raw = bound.bytes->ReadMatrix(offset, false);
-          if (!raw) continue;
-          for (const bool transposed : {false, true}) {
-            const auto matrix = (transposed ? internal::Transpose(*raw) : *raw);
-            if (transposed && matrix == *raw) continue;
-            const internal::MatrixLocation location{.binding = bound.location, .offset = offset, .transposed = transposed};
-            if (internal::IsRigidView(matrix)) {
-              found.views.push_back(location);
-            }
-            if (internal::ReadDeviceProjection(matrix, *current.jitter_ndc)) {
-              found.projections.push_back(location);
-            }
-          }
-        }
-        bindings.push_back(&found);
-      }
-      for (const auto* view_binding : bindings) {
-        for (const auto& v : view_binding->views) {
-          for (const auto* projection_binding : bindings) {
-            for (const auto& p : projection_binding->projections) {
-              const internal::CameraLocation candidate{.view = v, .projection = p};
-              if (std::ranges::find(tested, candidate) != tested.end()) continue;
-              if (tested.size() == 192) return false;
-              tested.push_back(candidate);
-              ++queue.diagnostics.candidates_tested;
-              const auto now = curr->Resolve(candidate);
-              const auto before = prev->Resolve(candidate);
-              const auto delayed = older->Resolve(candidate);
-              if (!now || !before || !delayed || !score(*now, *before).Fits()) continue;
-              // A static fit or a fit shifted to N-2→N-1 cannot identify the
-              // temporal phase. Require evidence that separates both from N.
-              const auto static_fit = score(*now, *now);
-              const auto late_fit = score(*before, *delayed);
-              if (static_fit.matches * 5 >= static_fit.points * 3 || late_fit.matches * 5 >= late_fit.points * 3) continue;
-              if (selected) return false;
-              selected = candidate;
-            }
-          }
-        }
-      }
+    for (const auto& summary : curr->cameras) {
+      if (!summary.eligible || !summary.value || summary.conflicted) continue;
+      const auto& candidate = summary.location;
+      ++queue.diagnostics.candidates_tested;
+      const auto now = curr->Resolve(candidate);
+      const auto before = prev->Resolve(candidate);
+      const auto delayed = older->Resolve(candidate);
+      if (!now || !before || !delayed || !score(*now, *before).Fits()) continue;
+      // A static fit or a fit shifted to N-2→N-1 cannot identify the
+      // temporal phase. Require evidence that separates both from N.
+      const auto static_fit = score(*now, *now);
+      const auto late_fit = score(*before, *delayed);
+      if (static_fit.matches * 5 >= static_fit.points * 3 || late_fit.matches * 5 >= late_fit.points * 3) continue;
+      if (selected) return false;
+      selected = candidate;
     }
     if (!selected) return false;
     queue.lock = selected;
@@ -615,7 +690,8 @@ class Observer {
     const auto entry = queues_.find(frame.source.queue);
     if (entry == queues_.end()) return {};
     const auto& queue = entry->second;
-    if (queue.source != frame.source || !queue.draws.empty() || queue.history.empty() || queue.history.back().identity != frame
+    if (queue.source != frame.source || !queue.surfaces.empty() || !queue.indirect_surfaces.empty()
+        || queue.history.empty() || queue.history.back().identity != frame
         || queue.history.back().depth_claim_retired
         || !frame.jitter_ndc || !queue.lock
         || queue.validated.epoch != frame.frame.epoch || queue.validated.sequence > frame.frame.sequence
@@ -690,6 +766,9 @@ class Observer {
     const auto entry = devices_.find(device);
     if (entry == devices_.end()) return;
     entry->second.resources.erase(resource);
+    InvalidateCandidateFields(device, [resource](const internal::MatrixLocation& field) {
+      return field.binding.type == BindingType::CONSTANT_BUFFER && field.binding.resource == resource;
+    });
     InvalidateSurface(device, resource, &Surface::depth_resource);
   }
 
@@ -823,6 +902,9 @@ class Observer {
     const auto entry = devices_.find(device);
     if (entry == devices_.end()) return;
     entry->second.layouts.erase(layout);
+    InvalidateCandidateFields(device, [layout](const internal::MatrixLocation& field) {
+      return field.binding.layout == layout && field.binding.layout_generation != 0;
+    });
     for (auto& [key, list] : lists_) {
       if (list.source.device == device && list.layout == layout) {
         list.layout = 0;
@@ -990,6 +1072,25 @@ class Observer {
   }
 
  private:
+  void InvalidateCandidateFields(uint64_t device, const auto& matches) {
+    const auto invalidate = [&matches](std::vector<internal::CameraSummary>* candidates) {
+      for (auto& candidate : *candidates) {
+        if (candidate.value && (matches(candidate.location.view) || matches(candidate.location.projection))) {
+          candidate.conflicted = true;
+        }
+      }
+    };
+    for (auto& [queue_id, queue] : queues_) {
+      if (queue.source.device != device) continue;
+      for (auto& surface : queue.surfaces) {
+        invalidate(&surface.cameras);
+      }
+      if (!queue.history.empty()) {
+        invalidate(&queue.history.back().cameras);
+      }
+    }
+  }
+
   void RecordIncompleteReplay(DeviceQueue source, const internal::List& list) {
     const auto entry = queues_.find(source.queue);
     if (entry == queues_.end() || entry->second.source != source || entry->second.token == 0) return;
@@ -1052,26 +1153,12 @@ class Observer {
         const uint32_t size = (write->discard_unwritten ? resource.size : write->size);
         const uint64_t version = ++serial_;
         internal::WriteBytes(&resource.bytes, resource.size, offset, size, {}, version);
-        const auto invalidate_draws = [&](std::vector<internal::Draw>* draws) {
-          for (auto& draw : *draws) {
-            for (auto& bound : draw.bindings) {
-              const auto& binding = bound.location;
-              if (bound.bytes != nullptr && binding.resource == write->resource && binding.resource_generation == write->generation
-                  && binding.offset < offset + size && offset < binding.offset + binding.size) {
-                internal::WriteBytes(&bound.bytes, resource.size, offset, size, {}, bound.bytes->version);
-              }
-            }
-          }
-        };
-        // A foreign submit may overlap the most recently sealed frame even
-        // when the owner already opened its next observation interval.
-        for (auto& [queue_id, queue] : queues_) {
-          if (queue.source.device != source.device) continue;
-          invalidate_draws(&queue.draws);
-          if (!queue.history.empty()) {
-            invalidate_draws(&queue.history.back().draws);
-          }
-        }
+        InvalidateCandidateFields(source.device, [write, offset, size](const internal::MatrixLocation& field) {
+          const auto& binding = field.binding;
+          return binding.type == BindingType::CONSTANT_BUFFER && binding.resource == write->resource
+                 && binding.resource_generation == write->generation
+                 && field.offset < offset + size && offset < field.offset + sizeof(Matrix);
+        });
       }
     }
   }
@@ -1091,8 +1178,8 @@ class Observer {
     }
     for (auto& [native_queue, queue] : queues_) {
       if (queue.source.device != device) continue;
-      std::erase_if(queue.draws, [identity, member](const internal::Draw& draw) {
-        return !draw.indirect && draw.surface.*member == identity;
+      std::erase_if(queue.surfaces, [identity, member](const internal::SurfaceSummary& surface) {
+        return surface.surface.*member == identity;
       });
       for (auto& frame : queue.history) {
         if (frame.identity.surface.*member == identity) {
@@ -1136,6 +1223,35 @@ class Observer {
     const auto entry = queues_.find(source.queue);
     if (entry == queues_.end() || entry->second.source != source || entry->second.token == 0 || entry->second.incomplete) return;
     auto& queue = entry->second;
+    const auto surface_budget_exhausted = [&queue] {
+      if (queue.surfaces.size() + queue.indirect_surfaces.size() < internal::MAX_SURFACE_SUMMARIES) return false;
+      ++queue.summary_budget_hits;
+      queue.incomplete = true;
+      return true;
+    };
+    if (draw.indirect) {
+      if (std::ranges::find(queue.indirect_surfaces, draw.surface) == queue.indirect_surfaces.end() && !surface_budget_exhausted()) {
+        queue.indirect_surfaces.push_back(std::move(draw.surface));
+      }
+      return;
+    }
+    ++queue.draw_state_high_water;
+    auto surface = std::ranges::find(queue.surfaces, draw.surface, &internal::SurfaceSummary::surface);
+    if (surface == queue.surfaces.end()) {
+      if (surface_budget_exhausted()) return;
+      queue.surfaces.push_back({.surface = draw.surface});
+      surface = std::prev(queue.surfaces.end());
+      if (queue.lock) {
+        surface->cameras.push_back({.location = *queue.lock, .eligible = true});
+      } else if (queue.seed_viewport == draw.surface.viewport) {
+        for (const auto& seed : queue.seeds) {
+          surface->cameras.push_back({.location = seed, .eligible = true});
+        }
+      }
+    }
+    ++surface->draw_count;
+    surface->bindings_unproven |= draw.bindings_unproven;
+    if (surface->bindings_unproven || surface->budget_exhausted) return;
     if (queue.lock) {
       std::erase_if(draw.bindings, [&queue](const internal::BoundBytes& binding) {
         return binding.location != queue.lock->view.binding && binding.location != queue.lock->projection.binding;
@@ -1144,6 +1260,17 @@ class Observer {
     const auto owner = devices_.find(source.device);
     for (auto& binding : draw.bindings) {
       const auto& location = binding.location;
+      if (location.layout_generation != 0) {
+        if (owner == devices_.end()) {
+          binding.bytes.reset();
+          continue;
+        }
+        const auto layout = owner->second.layouts.find(location.layout);
+        if (layout == owner->second.layouts.end() || layout->second != location.layout_generation) {
+          binding.bytes.reset();
+          continue;
+        }
+      }
       if (location.type != BindingType::CONSTANT_BUFFER || owner == devices_.end()) continue;
       const auto resource = owner->second.resources.find(location.resource);
       if (resource != owner->second.resources.end() && resource->second.generation == location.resource_generation
@@ -1152,15 +1279,123 @@ class Observer {
         binding.bytes = resource->second.bytes;
       }
     }
-    if (!queue.draws.empty() && queue.draws.back() == draw) return;
-    if (queue.draws.size() == internal::MAX_DRAW_STATES) {
-      ++queue.draw_budget_hits;
-      queue.incomplete = true;
-      queue.draws.clear();
-      return;
+    if (std::ranges::any_of(draw.bindings, [](const internal::BoundBytes& bound) { return bound.bytes != nullptr; })) {
+      ++surface->bound_draw_count;
     }
-    queue.draws.push_back(std::move(draw));
-    queue.draw_state_high_water = std::max(queue.draw_state_high_water, static_cast<uint32_t>(queue.draws.size()));
+    if (!queue.lock) {
+      const auto reject_summary_budget = [&queue, &surface] {
+        ++queue.summary_budget_hits;
+        surface->budget_exhausted = true;
+      };
+      std::array<size_t, internal::MAX_DISCOVERY_BINDINGS> layout;
+      size_t layout_count = 0;
+      bool shapes_changed = false;
+      for (const auto& bound : draw.bindings) {
+        if (bound.bytes == nullptr) continue;
+        auto shapes = std::ranges::find(surface->shapes, bound.location, &internal::BindingShapes::binding);
+        if (shapes == surface->shapes.end()) {
+          surface->discovery_bytes += bound.location.size;
+          if (surface->discovery_bytes > internal::MAX_DISCOVERY_BYTES || surface->shapes.size() == internal::MAX_DISCOVERY_BINDINGS) {
+            reject_summary_budget();
+            return;
+          }
+          surface->shapes.push_back({.binding = bound.location});
+          shapes = std::prev(surface->shapes.end());
+        }
+        const auto& bytes = *bound.bytes;
+        if (shapes->lineage != bytes.lineage || shapes->version != bytes.version) {
+          const uint32_t step = (bound.location.type == BindingType::ROOT_CONSTANTS ? 4u : 16u);
+          const uint32_t end = bound.location.offset + bound.location.size;
+          constexpr uint32_t matrix_bytes = sizeof(Matrix);
+          const uint32_t last_window = end - matrix_bytes;
+          const auto scan = [&](uint32_t offset) {
+            const auto raw = bytes.ReadMatrix(offset, false);
+            for (const bool transposed : {false, true}) {
+              const internal::MatrixLocation field{.binding = bound.location, .offset = offset, .transposed = transposed};
+              const auto matrix = (raw && transposed ? std::optional(internal::Transpose(*raw)) : raw);
+              const bool distinct = matrix && (!transposed || *matrix != *raw);
+              const auto update_field = [&](std::vector<internal::ShapedField>* fields, bool active) {
+                const auto found = std::ranges::find(*fields, field, &internal::ShapedField::location);
+                if (found == fields->end()) {
+                  if (!active) return true;
+                  if (surface->discovery_fields == internal::MAX_DISCOVERY_FIELDS) return false;
+                  ++surface->discovery_fields;
+                  fields->push_back({.location = field});
+                  shapes_changed = true;
+                } else if (found->active != active) {
+                  found->active = active;
+                  shapes_changed = true;
+                }
+                return true;
+              };
+              if (!update_field(&shapes->views, distinct && internal::IsRigidView(*matrix))
+                  || !update_field(&shapes->projections, distinct && internal::ReadPerspectiveProjection(*matrix).has_value())) return false;
+            }
+            return true;
+          };
+          uint32_t next_window = bound.location.offset;
+          if (shapes->lineage != bytes.lineage || bytes.version < shapes->version) {
+            // A reset or playback of an earlier recorded version cannot use
+            // the forward change stamps from the previously seen bytes.
+            for (; next_window <= last_window; next_window += step) {
+              if (!scan(next_window)) {
+                reject_summary_budget();
+                return;
+              }
+            }
+          } else {
+            constexpr uint32_t chunk_bytes = internal::Bytes::CHANGE_CHUNK_BYTES;
+            const uint32_t last_chunk = (end - 1) / chunk_bytes;
+            for (uint32_t chunk = bound.location.offset / chunk_bytes; chunk <= last_chunk && next_window <= last_window; ++chunk) {
+              if (bytes.change_versions[chunk] <= shapes->version) continue;
+              const uint32_t begin = chunk * chunk_bytes;
+              const uint32_t earliest = (begin >= matrix_bytes - 1 ? begin - (matrix_bytes - 1) : 0);
+              if (earliest > next_window) {
+                next_window += ((earliest - next_window + step - 1) / step) * step;
+              }
+              const uint32_t last_affected = std::min(last_window, begin + chunk_bytes - 1);
+              for (; next_window <= last_affected; next_window += step) {
+                if (!scan(next_window)) {
+                  reject_summary_budget();
+                  return;
+                }
+              }
+            }
+          }
+          shapes->lineage = bytes.lineage;
+          shapes->version = bytes.version;
+        }
+        if (std::ranges::any_of(shapes->views, &internal::ShapedField::active)
+            || std::ranges::any_of(shapes->projections, &internal::ShapedField::active)) {
+          layout[layout_count++] = static_cast<size_t>(shapes - surface->shapes.begin());
+        }
+      }
+      const std::span<const size_t> discovery_layout{layout.data(), layout_count};
+      if (shapes_changed || !std::ranges::equal(discovery_layout, surface->last_discovery_bindings)) {
+        // Only fields bound together at this draw may nominate a pair.
+        for (size_t view : discovery_layout) {
+          for (const auto& v : surface->shapes[view].views) {
+            if (!v.active) continue;
+            for (size_t projection : discovery_layout) {
+              for (const auto& p : surface->shapes[projection].projections) {
+                if (!p.active) continue;
+                const internal::CameraLocation location{.view = v.location, .projection = p.location};
+                if (std::ranges::find(surface->cameras, location, &internal::CameraSummary::location) != surface->cameras.end()) continue;
+                if (surface->cameras.size() == internal::MAX_CAMERA_SUMMARIES) {
+                  reject_summary_budget();
+                  return;
+                }
+                surface->cameras.push_back({.location = location, .eligible = surface->draw_count == 1});
+              }
+            }
+          }
+        }
+        surface->last_discovery_bindings.assign(discovery_layout.begin(), discovery_layout.end());
+      }
+    }
+    for (auto& candidate : surface->cameras) {
+      candidate.Observe(draw);
+    }
   }
   void Replay(DeviceQueue source, internal::List* list, bool graphics) {
     if (list->source.device != source.device) return;

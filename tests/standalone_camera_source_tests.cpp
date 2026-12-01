@@ -27,6 +27,7 @@ constexpr camera::Viewport SHADOW_VIEW{.width = 1024.f, .height = 1024.f};
 constexpr uint64_t MAIN_DSV = 42, MAIN_DEPTH = 43, SHADOW_DSV = 44, SHADOW_DEPTH = 45;
 constexpr uint64_t ALT_DSV = 46, ALT_DEPTH = 47;
 constexpr uint64_t VIEW_BUFFER = 50, PROJECTION_BUFFER = 51, LIST = 72, ROOT_LAYOUT = 90;
+constexpr uint64_t OBJECT_BUFFER = 52;
 constexpr std::array<float, 2> JITTER{0.0005f, -0.00125f};
 
 int checks = 0, failures = 0;
@@ -93,17 +94,28 @@ void WriteMatrixBuffers(camera::Observer* observer, float position, uint64_t lis
 struct D11Fixture {
   camera::Observer observer;
 
-  camera::FrameView Capture(uint64_t id, float pos, uint64_t depth_view = MAIN_DSV, uint64_t depth_resource = MAIN_DEPTH) {
+  camera::FrameView Capture(uint64_t id, float pos, uint64_t depth_view = MAIN_DSV, uint64_t depth_resource = MAIN_DEPTH,
+                            uint32_t draw_count = 1) {
     const auto token = observer.Activate(SOURCE);
     if (id == 1) {
       observer.AddList(LIST, SOURCE.queue, SOURCE.device, ListKind::D11_IMMEDIATE);
       observer.AddBuffer(SOURCE.device, VIEW_BUFFER, 256);
       observer.AddBuffer(SOURCE.device, PROJECTION_BUFFER, 128);
+      if (draw_count > 1) {
+        observer.AddBuffer(SOURCE.device, OBJECT_BUFFER, sizeof(camera::Matrix));
+      }
     }
     WriteMatrixBuffers(&observer, pos);
     BindD11(&observer, LIST);
     BindMain(&observer, LIST, depth_view, depth_resource);
-    observer.DrawGeometry(LIST);
+    for (uint32_t draw = 0; draw < draw_count; ++draw) {
+      if (draw_count > 1) {
+        const auto world = View(0.5f + static_cast<float>(draw) * 0.01f);
+        observer.Write(SOURCE.device, 0, OBJECT_BUFFER, 0, sizeof(world), world.data());
+        observer.BindBuffer(LIST, 1, 0, 2, 4, OBJECT_BUFFER, 0, sizeof(world));
+      }
+      observer.DrawGeometry(LIST);
+    }
     return observer.SealFrame(token, Target(id)).value_or(camera::FrameView{});
   }
 };
@@ -351,30 +363,262 @@ void TestDeferredD11() {
         "D11 deferred snapshot identifies the executed list and submission");
 }
 
-void TestDrawBudgetDiagnostics() {
+void TestSurfaceBudgetDiagnostics() {
   camera::Observer observe;
   const auto token = observe.Activate(SOURCE);
   observe.AddList(LIST, SOURCE.queue, SOURCE.device, ListKind::D11_IMMEDIATE);
   BindMain(&observe, LIST);
   auto viewport = MAIN_VIEW;
-  for (size_t i = 0; i < camera::internal::MAX_DRAW_STATES; ++i) {
+  for (size_t i = 0; i < camera::internal::MAX_SURFACE_SUMMARIES; ++i) {
     viewport.x = MAIN_VIEW.x + static_cast<float>(i);
     observe.BindViewport(LIST, viewport);
     observe.DrawGeometry(LIST);
   }
   observe.DrawGeometry(LIST);
-  Check(observe.ObservedViews(SOURCE, token).size() == camera::internal::MAX_DRAW_STATES,
-        "an identical draw at the state cap remains deduplicated");
+  Check(observe.ObservedViews(SOURCE, token).size() == camera::internal::MAX_SURFACE_SUMMARIES,
+        "another draw of an existing view occupies no extra surface summary");
   ++viewport.x;
   observe.BindViewport(LIST, viewport);
   observe.DrawGeometry(LIST);
   const auto target = Target(1);
-  Check(!observe.SealFrame(token, target), "the first draw state over capacity still rejects the frame");
+  Check(!observe.SealFrame(token, target), "the first surface over capacity rejects the frame");
   const auto status = observe.Diagnostics(SOURCE);
   Check(status.frame == target.frame && status.status == camera::CaptureStatus::INCOMPLETE
-            && status.draw_state_high_water == camera::internal::MAX_DRAW_STATES && status.draw_budget_hits == 1
+            && status.summary_surfaces == camera::internal::MAX_SURFACE_SUMMARIES && status.summary_budget_hits == 1
+            && status.draw_budget_hits == 0
             && status.d11_unproven_secondary_executes == 0 && status.replayed_list_budget_hits == 0,
-        "draw budget rejection retains the pre-clear water mark and its own cause");
+        "surface budget rejects truncated observations and retains its own cause");
+}
+
+void TestManyDrawsWithChangingObjectBuffers() {
+  D11Fixture fixture;
+  constexpr uint32_t draws = 512;
+  const auto first = fixture.Capture(1, 0.01f, MAIN_DSV, MAIN_DEPTH, draws);
+  const auto second = fixture.Capture(2, 0.02f, MAIN_DSV, MAIN_DEPTH, draws);
+  const auto third = fixture.Capture(3, 0.24f, MAIN_DSV, MAIN_DEPTH, draws);
+  const auto diagnostics = fixture.observer.Diagnostics(SOURCE);
+  Check(first.surface.depth_resource == MAIN_DEPTH && diagnostics.summary_surfaces == 1
+            && diagnostics.draw_states == draws && diagnostics.summary_budget_hits == 0 && diagnostics.summary_candidates < 8,
+        "512 actual draws with changing bound object transforms occupy a fixed number of summaries");
+  const auto tracks = Tracks(0.02f, 0.24f, true, false);
+  Check(fixture.observer.ValidateCompleted({second, third, tracks, true}),
+        "the shared camera wins reprojection while object candidates are conflicted");
+  const auto snapshot = fixture.observer.FreezeSnapshot(third);
+  Check(snapshot && snapshot->view == View(0.24f) && snapshot->view_binding.location.resource == VIEW_BUFFER,
+        "the frame publishes the actual camera binding across the old draw-state threshold");
+}
+
+void TestCandidateDiscoveryAndCooccurrence() {
+  D11Fixture fixture;
+  auto& observe = fixture.observer;
+  auto token = observe.Activate(SOURCE);
+  observe.AddList(LIST, SOURCE.queue, SOURCE.device, ListKind::D11_IMMEDIATE);
+  observe.AddBuffer(SOURCE.device, VIEW_BUFFER, 256);
+  observe.AddBuffer(SOURCE.device, PROJECTION_BUFFER, 128);
+  BindMain(&observe, LIST);
+  WriteMatrixBuffers(&observe, 0.01f);
+  observe.BindBuffer(LIST, 1, 0, 2, 11, VIEW_BUFFER, 128, 64);
+  observe.DrawGeometry(LIST);
+  observe.BindBuffer(LIST, 1, 0, 2, 11, 0, 0, 0);
+  observe.BindBuffer(LIST, 1, 0, 2, 6, PROJECTION_BUFFER, 32, 64);
+  observe.DrawGeometry(LIST);
+  const auto separate = observe.SealFrame(token, Target(1));
+  Check(separate && observe.Diagnostics(SOURCE).summary_candidates == 0,
+        "isolated V-only and P-only draws do not nominate a cross-buffer pair");
+
+  token = observe.Activate(SOURCE);
+  observe.DrawGeometry(LIST);
+  BindD11(&observe, LIST);
+  observe.DrawGeometry(LIST);
+  const auto late = observe.SealFrame(token, Target(2));
+  Check(late && observe.Diagnostics(SOURCE).deferred_candidates == 1,
+        "a newly discovered pair on the second draw is deferred to the next token");
+  const auto third = fixture.Capture(3, 0.02f);
+  Check(observe.Diagnostics(SOURCE).deferred_candidates == 0, "next-token seed can be observed from the first draw");
+  const auto fourth = fixture.Capture(4, 0.24f);
+  const auto premature = Tracks(0.02f, 0.24f, true, false);
+  Check(!observe.ValidateCompleted({third, fourth, premature, true}),
+        "the late original frame cannot fill the three-frame proof retrospectively");
+  const auto fifth = fixture.Capture(5, 0.51f);
+  const auto ready = Tracks(0.24f, 0.51f, true, false);
+  Check(observe.ValidateCompleted({fourth, fifth, ready, true}) && observe.FreezeSnapshot(fifth),
+        "three consecutive eligible frames are sufficient for the learned pair");
+
+  token = observe.Activate(SOURCE);
+  WriteMatrixBuffers(&observe, 0.55f);
+  observe.DrawGeometry(LIST);
+  observe.BindBuffer(LIST, 1, 0, 2, 6, 0, 0, 0);
+  WriteMatrixBuffers(&observe, 0.75f);
+  observe.DrawGeometry(LIST);
+  WriteMatrixBuffers(&observe, 0.55f);
+  BindD11(&observe, LIST);
+  observe.DrawGeometry(LIST);
+  const auto coherent = observe.SealFrame(token, Target(6));
+  const auto snapshot = coherent ? observe.FreezeSnapshot(*coherent) : std::nullopt;
+  Check(snapshot && snapshot->view == View(0.55f), "a changed V on an isolated draw does not conflict with joint uses");
+
+  token = observe.Activate(SOURCE);
+  WriteMatrixBuffers(&observe, 0.60f);
+  observe.DrawGeometry(LIST);
+  WriteMatrixBuffers(&observe, 0.75f);
+  observe.DrawGeometry(LIST);
+  WriteMatrixBuffers(&observe, 0.60f);
+  observe.DrawGeometry(LIST);
+  const auto changed = observe.SealFrame(token, Target(7));
+  Check(changed && !observe.FreezeSnapshot(*changed), "A/B/A on actual joint draws is a sticky conflict");
+
+  token = observe.Activate(SOURCE);
+  WriteMatrixBuffers(&observe, 0.65f);
+  observe.DrawGeometry(LIST);
+  observe.MapWrite(SOURCE.device, VIEW_BUFFER, 128, 64, false);
+  observe.Unmap(SOURCE.device, VIEW_BUFFER);
+  observe.DrawGeometry(LIST);
+  WriteMatrixBuffers(&observe, 0.65f);
+  observe.DrawGeometry(LIST);
+  const auto unknown = observe.SealFrame(token, Target(8));
+  Check(unknown && !observe.FreezeSnapshot(*unknown), "valid/unknown/valid on joint draws is a sticky conflict");
+  const auto fresh = fixture.Capture(9, 0.65f);
+  Check(observe.FreezeSnapshot(fresh).has_value(), "a new token with complete joint evidence can recover");
+  observe.RemoveResource(SOURCE.device, VIEW_BUFFER);
+  observe.AddBuffer(SOURCE.device, VIEW_BUFFER, 256);
+  Check(!observe.FreezeSnapshot(fresh), "reusing a retired resource handle cannot revive a sealed summary");
+}
+
+void TestLateProjectionInSameBindingRange() {
+  D11Fixture fixture;
+  auto& observe = fixture.observer;
+  const auto capture = [&observe](uint64_t sequence, float position) {
+    const auto token = observe.Activate(SOURCE);
+    if (sequence == 1) {
+      observe.AddList(LIST, SOURCE.queue, SOURCE.device, ListKind::D11_IMMEDIATE);
+      observe.AddBuffer(SOURCE.device, VIEW_BUFFER, 256);
+      observe.AddBuffer(SOURCE.device, PROJECTION_BUFFER, 128);
+    }
+    BindMain(&observe, LIST);
+    WriteMatrixBuffers(&observe, position);
+    const camera::Matrix zero{};
+    observe.Write(SOURCE.device, 0, PROJECTION_BUFFER, 32, sizeof(zero), zero.data());
+    observe.BindBuffer(LIST, 1, 0, 2, 11, 0, 0, 0);
+    observe.BindBuffer(LIST, 1, 0, 2, 6, PROJECTION_BUFFER, 32, sizeof(zero));
+    observe.DrawGeometry(LIST);
+    const auto projection = Projection(true, false, true);
+    if (sequence == 1) {
+      for (uint32_t update = 0; update < 4000; ++update) {
+        const auto& value = (update % 2 == 0 ? projection : zero);
+        observe.Write(SOURCE.device, 0, PROJECTION_BUFFER, 32, sizeof(value), value.data());
+        observe.DrawGeometry(LIST);
+      }
+    }
+    observe.Write(SOURCE.device, 0, PROJECTION_BUFFER, 32, sizeof(projection), projection.data());
+    observe.BindBuffer(LIST, 1, 0, 2, 11, VIEW_BUFFER, 128, 64);
+    observe.DrawGeometry(LIST);
+    return observe.SealFrame(token, Target(sequence)).value_or(camera::FrameView{});
+  };
+
+  const auto first = capture(1, 0.01f);
+  const auto discovery = observe.Diagnostics(SOURCE);
+  Check(first.frame == Target(1).frame && discovery.summary_candidates == 1 && discovery.deferred_candidates == 1
+            && discovery.summary_budget_hits == 0,
+        "a zero-first projection range can nominate a late pair without charging repeated versions to the budget");
+  const auto second = capture(2, 0.02f);
+  const auto third = capture(3, 0.24f);
+  const auto early = Tracks(0.02f, 0.24f, true, false);
+  Check(!observe.ValidateCompleted({second, third, early, true}), "refreshing the range does not qualify its original late token");
+  const auto fourth = capture(4, 0.51f);
+  const auto tracks = Tracks(0.24f, 0.51f, true, false);
+  Check(observe.ValidateCompleted({third, fourth, tracks, true}) && observe.FreezeSnapshot(fourth),
+        "a known next-token pair still resolves after the same projection range changes on later draws");
+}
+
+void TestNewFieldWithSameCooccurrenceLayout() {
+  camera::Observer observe;
+  const auto token = observe.Activate(SOURCE);
+  observe.AddList(LIST, SOURCE.queue, SOURCE.device, ListKind::D11_IMMEDIATE);
+  observe.AddBuffer(SOURCE.device, VIEW_BUFFER, 256);
+  observe.AddBuffer(SOURCE.device, PROJECTION_BUFFER, 128);
+  WriteMatrixBuffers(&observe, 0.2f);
+  const std::array<camera::Matrix, 2> initial{camera::Matrix{}, View(0.4f)};
+  observe.Write(SOURCE.device, 0, PROJECTION_BUFFER, 0, sizeof(initial), initial.data());
+  observe.BindBuffer(LIST, 1, 0, 2, 11, VIEW_BUFFER, 128, 64);
+  observe.BindBuffer(LIST, 1, 0, 2, 6, PROJECTION_BUFFER, 0, sizeof(initial));
+  BindMain(&observe, LIST);
+  observe.DrawGeometry(LIST);
+  const auto projection = Projection(true, false, true);
+  observe.Write(SOURCE.device, 0, PROJECTION_BUFFER, 0, sizeof(projection), projection.data());
+  observe.DrawGeometry(LIST);
+
+  const auto frame = observe.SealFrame(token, Target(1));
+  const auto diagnostics = observe.Diagnostics(SOURCE);
+  Check(frame && diagnostics.summary_candidates == 2 && diagnostics.deferred_candidates == 2,
+        "a new projection field reruns cooccurrence discovery even when both bindings already had view shapes");
+}
+
+void TestProjectionCenterRounding() {
+  D11Fixture fixture;
+  auto& observe = fixture.observer;
+  fixture.Capture(1, 0.01f);
+  const auto second = fixture.Capture(2, 0.02f);
+  const auto third = fixture.Capture(3, 0.24f);
+  const auto tracks = Tracks(0.02f, 0.24f, true, false);
+  Check(observe.ValidateCompleted({second, third, tracks, true}), "projection center test starts with a validated binding");
+
+  const auto capture = [&observe](uint64_t id, const camera::Matrix& first, const camera::Matrix& last,
+                                  const std::array<float, 2>& jitter) {
+    const auto token = observe.Activate(SOURCE);
+    WriteMatrixBuffers(&observe, 0.31f);
+    observe.Write(SOURCE.device, 0, PROJECTION_BUFFER, 32, sizeof(first), first.data());
+    observe.DrawGeometry(LIST);
+    observe.Write(SOURCE.device, 0, PROJECTION_BUFFER, 32, sizeof(last), last.data());
+    observe.DrawGeometry(LIST);
+    auto target = Target(id);
+    target.jitter_ndc = jitter;
+    return observe.SealFrame(token, target);
+  };
+
+  auto first = Projection(true, false, true);
+  first[8] = 0x1p-12f;
+  auto last = first;
+  last[8] = std::nextafter(first[8], 1.f);
+  const std::array jitter{0x1p-10f, JITTER[1]};
+  const float center = first[8] - jitter[0];
+  Check(first[8] != last[8] && center == last[8] - jitter[0], "distinct raw X centers round to the same de-jittered value");
+  const auto equivalent = capture(4, first, last, jitter);
+  const auto snapshot = equivalent ? observe.FreezeSnapshot(*equivalent) : std::nullopt;
+  Check(snapshot && snapshot->projection[8] == center, "equal normalized endpoints preserve the original camera acceptance");
+
+  last[8] = first[8] + 0.0001f;
+  const auto changed = capture(5, first, last, jitter);
+  Check(changed && !observe.FreezeSnapshot(*changed), "distinguishable normalized centers still reject the pair");
+
+  first[8] = 0.f;
+  last = first;
+  last[8] = -0.f;
+  const auto signed_zero = capture(6, first, last, {0.f, JITTER[1]});
+  Check(signed_zero && observe.FreezeSnapshot(*signed_zero), "signed zero centers compare equal after normalization");
+}
+
+void TestCandidateSummaryBudget() {
+  camera::Observer observe;
+  const auto token = observe.Activate(SOURCE);
+  observe.AddList(LIST, SOURCE.queue, SOURCE.device, ListKind::D11_IMMEDIATE);
+  std::array<camera::Matrix, camera::internal::MAX_CAMERA_SUMMARIES + 1> views;
+  for (size_t index = 0; index < views.size(); ++index) {
+    views[index] = View(0.01f * static_cast<float>(index + 1));
+  }
+  observe.AddBuffer(SOURCE.device, VIEW_BUFFER, sizeof(views));
+  observe.AddBuffer(SOURCE.device, PROJECTION_BUFFER, sizeof(camera::Matrix));
+  const auto projection = Projection(true, false, true);
+  observe.Write(SOURCE.device, 0, VIEW_BUFFER, 0, sizeof(views), views.data());
+  observe.Write(SOURCE.device, 0, PROJECTION_BUFFER, 0, sizeof(projection), projection.data());
+  observe.BindBuffer(LIST, 1, 0, 2, 11, VIEW_BUFFER, 0, sizeof(views));
+  observe.BindBuffer(LIST, 1, 0, 2, 6, PROJECTION_BUFFER, 0, sizeof(projection));
+  BindMain(&observe, LIST);
+  observe.DrawGeometry(LIST);
+  Check(!observe.SealFrame(token, Target(1)), "the selected view cannot claim a unique candidate from a truncated summary");
+  const auto status = observe.Diagnostics(SOURCE);
+  Check(status.draw_states == 1 && status.summary_candidates == camera::internal::MAX_CAMERA_SUMMARIES
+            && status.summary_budget_hits == 1 && status.status == camera::CaptureStatus::INCOMPLETE,
+        "a one-draw candidate-budget overflow is distinct from a high draw count");
 }
 
 void TestUnprovenSecondaryDiagnostics() {
@@ -492,6 +736,8 @@ void TestD12ExecutionAndNativeDepth() {
         "split D12 root constants preserve bound DWORD ranges and finite clip planes");
   const auto shadow_indirect = capture(6, 0.36f, true, false, false, true);
   Check(shadow_indirect && observe.FreezeSnapshot(*shadow_indirect), "indirect work on an unrelated depth view does not revoke the locked camera");
+  observe.RemoveLayout(SOURCE.device, ROOT_LAYOUT);
+  Check(shadow_indirect && !observe.FreezeSnapshot(*shadow_indirect), "retiring a root layout revokes its sealed summary");
   const auto main_indirect = capture(7, 0.39f, true, false, true);
   Check(main_indirect && !observe.FreezeSnapshot(*main_indirect) && observe.Diagnostics(SOURCE).status == camera::CaptureStatus::INCOMPLETE,
         "unknown indirect work revokes an already locked camera from an earlier direct draw on the main view");
@@ -530,7 +776,7 @@ void TestD12FiniteBufferProvenance() {
       observe.CloseList(81);
     }
     observe.BindLayout(LIST, ROOT_LAYOUT, 0, 0);
-    observe.BindBuffer(LIST, 1, ROOT_LAYOUT, 2, 0, VIEW_BUFFER, 128, finite_range ? 64 : UINT64_MAX);
+    observe.BindBuffer(LIST, 1, ROOT_LAYOUT, 2, 0, VIEW_BUFFER, 128, finite_range ? 128 : UINT64_MAX);
     observe.BindBuffer(LIST, 1, ROOT_LAYOUT, 6, 0, PROJECTION_BUFFER, 32, finite_range ? 64 : UINT64_MAX);
     BindMain(&observe, LIST);
     observe.DrawGeometry(LIST);
@@ -559,10 +805,10 @@ void TestD12FiniteBufferProvenance() {
   ForeignBatch(&observe, OTHER_QUEUE, 1003);
   Check(ordered && observe.FreezeSnapshot(*ordered), "closed neutral foreign list preserves old byte provenance");
   observe.ResetList(82);
-  observe.Write(SOURCE.device, 82, VIEW_BUFFER, 0, 16, nullptr);
+  observe.Write(SOURCE.device, 82, VIEW_BUFFER, 208, 16, nullptr);
   observe.CloseList(82);
   ForeignBatch(&observe, OTHER_QUEUE, 1003);
-  Check(ordered && observe.FreezeSnapshot(*ordered), "foreign writes outside the camera range preserve the snapshot");
+  Check(ordered && observe.FreezeSnapshot(*ordered), "foreign writes within a bound range but outside the matrix preserve the snapshot");
   observe.ResetList(82);
   observe.Write(SOURCE.device, 82, VIEW_BUFFER, 144, 16, nullptr);
   observe.CloseList(82);
@@ -589,6 +835,28 @@ void TestD12FiniteBufferProvenance() {
   Check(unknown_range && !observe.FreezeSnapshot(*unknown_range), "native D12 root CBV with unproven extent does not prove bytes");
   const auto cross_queue = capture(9, 0.42f, true, false);
   Check(cross_queue && !observe.FreezeSnapshot(*cross_queue), "D12 buffer from another queue without ordering proof is rejected");
+
+  const auto token = observe.Activate(SOURCE);
+  const auto redraw = [&observe] {
+    observe.ResetList(LIST);
+    WriteMatrixBuffers(&observe, 0.45f, LIST);
+    observe.BindLayout(LIST, ROOT_LAYOUT, 0, 0);
+    observe.BindBuffer(LIST, 1, ROOT_LAYOUT, 2, 0, VIEW_BUFFER, 128, 128);
+    observe.BindBuffer(LIST, 1, ROOT_LAYOUT, 6, 0, PROJECTION_BUFFER, 32, 64);
+    BindMain(&observe, LIST);
+    observe.DrawGeometry(LIST);
+    observe.CloseList(LIST);
+    NativeBatch(&observe, SOURCE, true, 1000);
+  };
+  redraw();
+  observe.ResetList(81);
+  observe.Write(SOURCE.device, 81, VIEW_BUFFER, 144, 16, nullptr);
+  observe.CloseList(81);
+  ForeignBatch(&observe, OTHER_QUEUE, 1002);
+  redraw();
+  const auto invalidated = observe.SealFrame(token, Target(10));
+  Check(invalidated && !observe.FreezeSnapshot(*invalidated),
+        "a same-value local rewrite cannot revive a foreign-invalidated candidate in the same token");
 }
 }  // namespace
 
@@ -603,7 +871,13 @@ int main() {
   TestAlternatingDepthAttachments();
   TestDepthResourceLifetime();
   TestDeferredD11();
-  TestDrawBudgetDiagnostics();
+  TestSurfaceBudgetDiagnostics();
+  TestManyDrawsWithChangingObjectBuffers();
+  TestCandidateDiscoveryAndCooccurrence();
+  TestLateProjectionInSameBindingRange();
+  TestNewFieldWithSameCooccurrenceLayout();
+  TestProjectionCenterRounding();
+  TestCandidateSummaryBudget();
   TestUnprovenSecondaryDiagnostics();
   TestReplayedListBudgetDiagnostics();
   TestD12ExecutionAndNativeDepth();
