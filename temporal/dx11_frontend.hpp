@@ -29,11 +29,12 @@ struct CallbackRegistration {
   Dx11Callbacks callbacks;
   uint64_t revision = 0;
 
-  void Replace(const Dx11Callbacks& value, const void* expected_context = nullptr) {
+  bool Replace(const Dx11Callbacks& value, const void* expected_context = nullptr) {
     std::unique_lock lock(mutex);
-    if (expected_context != nullptr && callbacks.context != expected_context) return;
+    if (expected_context != nullptr && callbacks.context != expected_context) return false;
     callbacks = value;
     ++revision;
+    return true;
   }
 };
 
@@ -270,11 +271,27 @@ class Frontend final : public IDXGISwapChain4 {
     }
   }
 
+  bool AcceptedOutput(HWND window, uint64_t application_generation, bool attached, double* fps) {
+    std::shared_lock lock(frame_mutex, std::try_to_lock);
+    if (!lock.owns_lock() || physical == nullptr || (window != nullptr && window != window_handle) || application_generation == 0
+        || resizing || application_generation != generation) return false;
+    if (fps == nullptr) {
+      display_cadence.BindAccepted(physical.Get(), window, application_generation, attached);
+      return true;
+    }
+    const auto rate = display_cadence.ReadAccepted(window, application_generation);
+    if (!rate) return false;
+    *fps = *rate;
+    return true;
+  }
+
   double ReadDisplayedRate(HWND window, uint64_t application_generation, int64_t* sample_age_ns = nullptr) {
     std::shared_lock lock(frame_mutex);
     if (window != window_handle || physical == nullptr || resizing || application_generation != generation) return 0.;
     return display_cadence.Renew(physical.Get(), window, application_generation, sample_age_ns);
   }
+
+  void ClearAcceptedOutput() { display_cadence.ClearAccepted(); }
 
   void ConfigureCallbacks(const Dx11Callbacks& information) {
     registration.Replace(information);
@@ -1397,7 +1414,9 @@ extern "C" __declspec(dllexport) void NexusTemporalClearAllFrontendsDx11(const v
   using namespace renodx::addons::dlss5::temporal_backend::dx11_frontend;
   std::shared_lock lock(frontends_mutex);
   for (const auto& [frontend, registration] : frontends) {
-    registration->Replace({}, expected_context);
+    if (registration->Replace({}, expected_context)) {
+      static_cast<Frontend*>(const_cast<IDXGISwapChain4*>(frontend))->ClearAcceptedOutput();
+    }
   }
 }
 

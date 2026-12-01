@@ -166,6 +166,16 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
   check(cadence.text == "92" && std::string_view(cadence.fps_label) == "Game FPS"
         && std::string_view(cadence.fps_tip) == "Displayed output FPS",
         "a current physical display measurement uses the one shared Game FPS field");
+  const rate::Snapshot game_base{.available = true, .source = rate::Source::PRESENT, .fps = 45.};
+  cadence.FormatRate(game_base, {}, 90., true);
+  check(cadence.text == "90" && std::string_view(cadence.fps_tip) == "Submitted FPS",
+        "an independently owned window displays its accepted rate in Game FPS");
+  cadence.FormatRate(game_base, {}, 0., true);
+  check(cadence.text == "0", "a readable independently owned output can report zero");
+  cadence.FormatRate(game_base, {}, {}, true);
+  check(cadence.text.empty(), "an unmeasurable independently owned output never substitutes game base FPS");
+  cadence.FormatRate(game_base, {});
+  check(cadence.text == "45", "after leaving independent ownership the original FPS source resumes");
   cadence.FormatRate(estimate, {.source = frame::Source::IMGUI, .interval_ms = 8.f, .valid = true});
   check(cadence.text.empty() && std::string_view(cadence.fps_label) == "Game FPS",
         "SDK and UI cadence cannot stand in for unavailable base FPS");

@@ -71,6 +71,7 @@ struct MonitorCadence {
   uint64_t fps_output_generation = 0;
   uint64_t fps_output_serial = 0;
   output_framerate::MonitorPresenterSample independent_rates;
+  uintptr_t independent_frontend = 0;
   const char* fps_label = "Game FPS";
   const char* fps_tip = ui::frame_metrics::SourceTip(ui::frame_metrics::Source::NONE);
 
@@ -80,12 +81,16 @@ struct MonitorCadence {
   }
 
   void FormatRate(const output_framerate::Snapshot& output, const ui::frame_metrics::Sample& frame_sample,
-                  double displayed = 0.) {
+                  std::optional<double> displayed = {}, bool independent = false) {
     text.clear();
     fps_tip = ui::frame_metrics::SourceTip(ui::frame_metrics::Source::NONE);
     double fps = 0.;
-    if (std::isfinite(displayed) && displayed > 0.) {
-      fps = displayed;
+    if (independent) {
+      fps_tip = "Submitted FPS";
+      if (!displayed.has_value()) return;
+      fps = *displayed;
+    } else if (displayed && std::isfinite(*displayed) && *displayed > 0.) {
+      fps = *displayed;
       fps_tip = "Displayed output FPS";
     } else if (HasGameBaseRate(output)) {
       fps = output.fps;
@@ -94,7 +99,7 @@ struct MonitorCadence {
       fps = frame_sample.Fps();
       fps_tip = ui::frame_metrics::SourceTip(frame_sample.source);
     }
-    if (std::isfinite(fps) && fps > 0.) {
+    if (std::isfinite(fps) && (fps > 0. || (independent && fps == 0.))) {
       char value[32];
       std::snprintf(value, sizeof(value), "%.0f", fps);
       text = value;
@@ -451,12 +456,11 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   std::optional<vk::PresentDlaaReceipt> vulkan_dlaa;
   const bool fg_requested = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
   const bool dlaa_requested = need_monitor && native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
-  const auto rate_configuration = configuration_generation.load();
-  if (!fg_requested || !output || cadence.independent_rates.output != output
-      || cadence.independent_rates.configuration != rate_configuration) {
+  if (!output || cadence.independent_rates.output != output) {
     cadence.independent_rates = {};
+    cadence.independent_frontend = 0;
   }
-  if (owner != nullptr && (fg_requested || dlaa_requested)) {
+  if (owner != nullptr) {
     const auto* device = owner->get_device();
     if (device != nullptr && device->get_api() == reshade::api::device_api::vulkan && owner->get_back_buffer_count() != 0) {
       const auto observation = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(device->get_native()),
@@ -465,26 +469,46 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
         output_rates = {.submitted = observation.submitted_fps, .accepted_multiplier = observation.accepted_multiplier,
                         .independent_attached = true};
       }
+      output_rates.accepted_output_owner = observation.accepted_output_owner;
+      output_rates.accepted_output_fps = observation.accepted_output_fps;
       if (dlaa_requested) vulkan_dlaa = observation.dlaa;
-    } else if (fg_requested && output) {
-      RuntimeTryLock lock(runtime_mutex);
-      if (lock.owns_lock()) {
-        const auto stream = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
-        if (stream != present_streams.end() && stream->second.application_output == output && stream->second.temporal_fg_owner) {
-          cadence.independent_rates = {.output = output, .cadence = stream->second.temporal_fg_cadence,
-                                       .configuration = rate_configuration, .read_ns = now};
-          output_rates = ReadIndependentMonitorRates(cadence.independent_rates.cadence, now);
-        } else {
-          cadence.independent_rates = {};
+    } else if (output) {
+      {
+        RuntimeTryLock lock(runtime_mutex);
+        if (lock.owns_lock()) {
+          const auto stream = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
+          if (stream != present_streams.end() && stream->second.application_output == output && stream->second.temporal_fg_owner) {
+            cadence.independent_rates = {.output = output, .cadence = stream->second.temporal_fg_cadence, .read_ns = now};
+            cadence.independent_frontend = stream->second.temporal_registered_frontend;
+          } else {
+            cadence.independent_rates = {};
+            cadence.independent_frontend = 0;
+          }
         }
-      } else if (const auto* prior = cadence.independent_rates.Read(output, rate_configuration, now, kMonitorRefreshNs)) {
-        // A busy runtime is not an owner change. Keep only this output's
-        // recent sample and apply its original freshness limits.
-        output_rates = ReadIndependentMonitorRates(*prior, now);
+      }
+      // A busy runtime is not a transfer of ownership. The frontend publication
+      // independently expires its measurement; retain the selected identity only.
+      if (cadence.independent_frontend != 0 && cadence.independent_rates.output == output) {
+        const auto* native = &cadence.independent_rates.cadence;
+        output_rates = ReadIndependentMonitorRates(*native, now);
+        output_rates.accepted_output_owner = true;
+        std::shared_ptr<temporal_backend::client::Module> module;
+        {
+          std::shared_lock lock(temporal_backend::client::modules.mutex);
+          module = temporal_backend::client::modules.current;
+        }
+        double rate = 0.;
+        // This reads an owner publication, not the SDK or swapchain.
+        if (module != nullptr && module->accepted_output_dxgi != nullptr
+            && module->accepted_output_dxgi(reinterpret_cast<IDXGISwapChain4*>(cadence.independent_frontend),
+                nullptr, native->application_generation, false, &rate)) {
+          output_rates.accepted_output_fps = rate;
+        }
       }
     }
   }
-  monitor_cadence.FormatRate(output_rate, cached.frame, output_rates.displayed);
+  monitor_cadence.FormatRate(output_rate, cached.frame, output_rates.accepted_output_fps,
+                             output_rates.accepted_output_owner);
   if (!frame_current && monitor_history.active && monitor_requested.load()) {
     monitor_history.values.Add(ui::MonitorMetric::INTERVAL, now, 0.f, false);
     if (!MonitorCadence::HasGameBaseRate(output_rate)) {
@@ -492,7 +516,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     }
   }
   const auto& previous_rates = cached.monitor.output_rates;
-  const bool display_measurement_changed = (previous_rates.displayed > 0.) != (output_rates.displayed > 0.)
+  const bool display_measurement_changed = previous_rates.accepted_output_fps.has_value() != output_rates.accepted_output_fps.has_value()
+      || previous_rates.accepted_output_owner != output_rates.accepted_output_owner
       || previous_rates.independent_attached != output_rates.independent_attached
       || (previous_rates.accepted_multiplier > 0.) != (output_rates.accepted_multiplier > 0.);
   const auto refresh_cadence = [&] {

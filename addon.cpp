@@ -109,6 +109,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshad
   nr::internal::frame_contract_writer.Stop();
   if (!addon_registered) return;
   nr::internal::OnTemporalHostUnload();
+  nr::internal::vk::StopPresentWindowAcceptedOutputSampling();
   nr::update::OnHostUnload();
   nr::internal::vk::UnregisterDeviceEvents();
   nr::internal::vk::UninstallContextHooks();

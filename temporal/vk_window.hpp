@@ -88,6 +88,13 @@ struct PresentWindow {
   temporal_backend::MotionSourceDx12 motion_source = temporal_backend::MotionSourceDx12::UNAVAILABLE;
   std::optional<temporal_backend::ffx_pacing::Receipt> ffx_pacing;
   output_framerate::PresenterCadence::Counter fg_submitted;
+  output_framerate::AcceptedOutputRate fg_accepted_output;
+  bool fg_accepted_output_owner = false;
+  int64_t fg_accepted_output_bound_ns = 0;
+  vulkan_backend::SdkPresentCounts fg_driver_counts{};
+  std::mutex fg_sampler_wait_mutex;
+  std::condition_variable_any fg_sampler_wait;
+  std::jthread fg_sampler;
   output_framerate::PresenterCadence::AcceptedMultiplicity fg_accepted;
   uint64_t last_driver_interpolations = 0;
   int64_t last_driver_interpolation_ns = 0;
@@ -127,7 +134,15 @@ struct PresentWindow {
   bool nr_ready = false;
   float min_luminance = 0.f, max_luminance = 1000.f;
 
+  void StopAcceptedOutputSampling() {
+    if (fg_sampler.joinable()) {
+      fg_sampler.request_stop();
+      fg_sampler.join();
+    }
+  }
+
   ~PresentWindow() {
+    StopAcceptedOutputSampling();
     if (proxy != nullptr) {
       sdk.destroy(proxy);
     }
@@ -169,6 +184,13 @@ struct PresentWindows {
   uint64_t next_generation = 0;
 };
 inline PresentWindows present_windows;
+
+inline void StopPresentWindowAcceptedOutputSampling() {
+  std::shared_lock lock(present_windows.mutex);
+  for (const auto& [_, window] : present_windows.windows) {
+    window->StopAcceptedOutputSampling();
+  }
+}
 inline std::atomic_bool present_queue_events{false};
 
 inline std::shared_ptr<PresentWindow> PresentWindowFor(VkDevice device, VkSwapchainKHR swapchain) {
@@ -186,6 +208,8 @@ struct PresentOutputReceipt {
   bool generated_submitted = false;
   PresentDlaaReceipt dlaa;
   double submitted_fps = 0.;
+  std::optional<double> accepted_output_fps;
+  bool accepted_output_owner = false;
   double accepted_multiplier = 0.;
   std::optional<temporal_backend::ffx_pacing::Receipt> ffx_pacing;
   std::optional<int64_t> last_nr_submission_ns;
@@ -223,6 +247,13 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
       }
       receipt.ffx_pacing = window->ffx_pacing;
       receipt.submitted_fps = window->fg_submitted.Read(now);
+      receipt.accepted_output_owner = window->fg_accepted_output_owner;
+      if (receipt.accepted_output_owner) {
+        receipt.accepted_output_fps = window->fg_accepted_output.Read(now);
+      }
+      if (window->fg_driver_counts.base != 0 || window->fg_driver_counts.generated != 0) {
+        receipt.driver = window->fg_driver_counts;
+      }
       receipt.accepted_multiplier = window->fg_accepted.Read(now);
       receipt.generated_submitted = window->last_driver_interpolation_ns > 0
           && now >= window->last_driver_interpolation_ns
@@ -234,13 +265,6 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
       }
       if (receipt.nvof.has_value()) {
         receipt.nvof_module = window->module;
-      }
-    }
-    if (window->proxy != nullptr) {
-      vulkan_backend::SdkPresentCounts submitted;
-      window->sdk.counts(window->proxy, &submitted);
-      if (submitted.base != 0 || submitted.generated != 0) {
-        receipt.driver = submitted;
       }
     }
     return receipt;
@@ -317,6 +341,7 @@ inline void RetirePresentWindows(VkDevice device, VkSwapchainKHR swapchain = VK_
   for (const auto& window : retired) {
     std::unique_lock calls(window->calls);
     window->accepting = false;
+    window->StopAcceptedOutputSampling();
     window->work.Wait();
     if (window->dlaa != nullptr) {
       if (window->dlaa->Retire(true)) {
@@ -651,6 +676,30 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
     {
       std::unique_lock lock(present_windows.mutex);
       window->identity = {.device = device->device, .native = *swapchain, .generation = ++present_windows.next_generation};
+      if (window->proxy != nullptr && temporal_callbacks_active.load(std::memory_order_acquire)) {
+        try {
+          window->fg_sampler = std::jthread([owner = window.get()](std::stop_token done) {
+            while (!done.stop_requested()) {
+              // The SDK adapter returns only software counters maintained by
+              // matching, successful native presents. No Vulkan calls/readback.
+              vulkan_backend::SdkPresentCounts counts;
+              const auto now = SteadyNowNs();
+              owner->sdk.counts(owner->proxy, &counts);
+              {
+                std::unique_lock lock(owner->native_guides_mutex);
+                owner->fg_driver_counts = counts;
+                if (owner->fg_accepted_output_owner && now > owner->fg_accepted_output_bound_ns) {
+                  owner->fg_accepted_output.Observe(counts.base + counts.generated, now);
+                }
+              }
+              std::unique_lock wait_lock(owner->fg_sampler_wait_mutex);
+              owner->fg_sampler_wait.wait_for(wait_lock, done, std::chrono::milliseconds(40), [] { return false; });
+            }
+          });
+        } catch (...) {
+          // A monitor sampler failure must not change successful WSI creation.
+        }
+      }
       if (window->proxy != nullptr) {
         std::unique_lock image_lock(replacement_images.mutex);
         for (const auto& slot : window->images) {
@@ -1246,6 +1295,11 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
       const auto now = SteadyNowNs();
       if (pacing.supported_fields != 0) window->ffx_pacing = pacing;
       const auto submitted = counts.base + counts.generated;
+      if (window->fg_accepted_output_owner != fg) {
+        window->fg_accepted_output_owner = fg;
+        window->fg_accepted_output_bound_ns = now;
+        window->fg_accepted_output = {};
+      }
       using MotionSource = temporal_backend::MotionSourceDx12;
       if ((result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) && submitted > 0) {
         if (ready && generated.ready_value != 0 && receipt.completion_value != 0

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <string>
 
 #include "widgets.hpp"
@@ -51,6 +52,8 @@ struct MonitorRecentHealth {
 
 struct MonitorOutputRates {
   double displayed = 0.;
+  std::optional<double> accepted_output_fps;
+  bool accepted_output_owner = false;
   double submitted = 0.;
   double sdk_estimate = 0.;
   double accepted_multiplier = 0.;

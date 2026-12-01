@@ -422,6 +422,19 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   }
 
 #ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
+  bool AcceptedOutput(HWND window, uint64_t application_generation, bool attached, double* fps) {
+    if (swapchain == nullptr || application_generation == 0
+        || application_generation != generation.load(std::memory_order_relaxed)) return false;
+    if (fps == nullptr) {
+      display_cadence.BindAccepted(swapchain.Get(), window, application_generation, attached);
+      return true;
+    }
+    const auto rate = display_cadence.ReadAccepted(window, application_generation);
+    if (!rate) return false;
+    *fps = *rate;
+    return true;
+  }
+
   double ReadDisplayedRate(HWND window, uint64_t application_generation, int64_t* sample_age_ns = nullptr) {
     if (swapchain == nullptr || application_generation != generation.load(std::memory_order_relaxed)) return 0.;
     return display_cadence.Renew(swapchain.Get(), window, application_generation, sample_age_ns);
@@ -444,6 +457,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   void ClearCallbacks(const void* expected_context = nullptr) noexcept {
     std::unique_lock lock(callback_mutex);
     if (expected_context == nullptr || callbacks.context == expected_context) {
+      display_cadence.ClearAccepted();
       callbacks = {};
       ++callback_generation;
     }

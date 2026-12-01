@@ -1449,7 +1449,8 @@ inline void UpdateDxgiFfxPacing(IDXGISwapChain4* chain, uint64_t generation) {
 
 inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_generation,
     const temporal_backend::WindowReceiptDx12& receipt, HRESULT result,
-    std::optional<uint64_t> submitted_id, double displayed_fps, int64_t display_age_ns, int64_t display_query_ns) noexcept {
+    std::optional<uint64_t> submitted_id, double displayed_fps, int64_t display_age_ns, int64_t display_query_ns,
+    bool* accepted_owner = nullptr) noexcept {
   if (frontend == 0) return;
   GuardHook([&] {
     RuntimeLock lock(runtime_mutex);
@@ -1457,6 +1458,10 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
       return item.second.temporal_registered_frontend == frontend;
     });
     if (entry == present_streams.end() || entry->second.temporal_registered_frontend == 0) return;
+    if (accepted_owner != nullptr) {
+      *accepted_owner = entry->second.temporal_fg_owner;
+    }
+    if (result == DXGI_STATUS_OCCLUDED || result == DXGI_ERROR_WAS_STILL_DRAWING) return;
     using temporal_backend::WindowResult;
     auto status = receipt.result;
     if (result != S_OK) {
@@ -1510,38 +1515,32 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
 template <typename Source>
 inline void AfterIndependentWindowFrame(
     const Source* source, const temporal_backend::WindowReceiptDx12* receipt, HRESULT result, void*) noexcept {
-  if (source == nullptr || receipt == nullptr || result == DXGI_STATUS_OCCLUDED
-      || result == DXGI_ERROR_WAS_STILL_DRAWING) return;
+  if (source == nullptr || receipt == nullptr) return;
   std::optional<uint64_t> submitted_id;
-  double displayed_fps = 0.;
-  int64_t display_age_ns = -1, display_query_ns = 0;
   uint32_t engine = UINT32_MAX;
   UINT size = sizeof(engine);
   HWND window = nullptr;
-  if (result == S_OK && SUCCEEDED(source->application->GetPrivateData(kIndependentFrontendEngine, &size, &engine))
+  const bool matched = SUCCEEDED(source->application->GetPrivateData(kIndependentFrontendEngine, &size, &engine))
       && size == sizeof(engine) && engine <= 1u
-      && SUCCEEDED(source->application->GetHwnd(&window)) && window != nullptr && GetForegroundWindow() == window) {
-    // Both pinned SDK proxies include generated presents in this count.
-    // Frame-statistics ordinals without matching event times are not an
-    // independent display-rate sample.
+      && SUCCEEDED(source->application->GetHwnd(&window)) && window != nullptr;
+  if (matched && result == S_OK && GetForegroundWindow() == window) {
+    // Preserve the separate observed multiplier and accepted-role telemetry.
     UINT id = 0;
     if (SUCCEEDED(source->application->GetLastPresentCount(&id)) && id != 0) submitted_id = id;
-    if (monitor_requested.load(std::memory_order_relaxed)) {
-      std::shared_ptr<temporal_backend::client::Module> module;
-      {
-        std::shared_lock lock(temporal_backend::client::modules.mutex);
-        module = temporal_backend::client::modules.current;
-      }
-      if (module != nullptr && module->read_displayed_sample_dxgi != nullptr) {
-        // Only age crosses the ABI; measure our epoch before the call so
-        // waiting for the provider cannot artificially extend freshness.
-        display_query_ns = SteadyNowNs();
-        displayed_fps = module->read_displayed_sample_dxgi(source->application, window, source->buffer_generation, &display_age_ns);
-      }
-    }
   }
+  bool accepted_owner = false;
   PublishIndependentWindowFrame(reinterpret_cast<uintptr_t>(source->application), source->buffer_generation,
-                                *receipt, result, submitted_id, displayed_fps, display_age_ns, display_query_ns);
+                                *receipt, result, submitted_id, 0., -1, 0, &accepted_owner);
+  if (!matched) return;
+  std::shared_ptr<temporal_backend::client::Module> module;
+  {
+    std::shared_lock lock(temporal_backend::client::modules.mutex);
+    module = temporal_backend::client::modules.current;
+  }
+  if (module != nullptr && module->accepted_output_dxgi != nullptr) {
+    // Bind only; the frontend worker reads its own SDK proxy after this returns.
+    module->accepted_output_dxgi(source->application, window, source->buffer_generation, accepted_owner, nullptr);
+  }
 }
 
 inline constexpr wchar_t INDEPENDENT_XEFG_DX12_DLL[] = L"libxess_fg.dll";

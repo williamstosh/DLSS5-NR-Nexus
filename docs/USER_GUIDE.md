@@ -108,7 +108,7 @@ The unreleased Intel engine needs matching camera and depth inputs for the curre
 
 **AMD FSR frame pacing** tunes the timing of Nexus’s own FSR output. Vulkan provides **Pacing safety margin** (default **0.1 ms**, range 0–1) and **Pacing variance factor** (default **0.1**, range 0–1). DX11 and DX12 also offer **Allow hybrid sleep** (off), **Hybrid spin** (2 timer units, range 0–10, used with hybrid sleep) and **Use fence event waits** (off). While FSR is running, changes wait until it stops. Turn it off and on, or restart the game if required for the window, then check **Applied to this window**.
 
-The unreleased **F11** monitor keeps one **Game FPS** readout. It uses measured output FPS when the current display chain reports reliable display timing, and otherwise shows the game's base rate. The **Frame generation** tab lists the base rate, submitted rate and measured output separately. Extra frames accepted by the driver can confirm a generation multiplier without confirming the display rate.
+The unreleased **F11** monitor keeps one **Game FPS** readout. When Nexus independent frame generation owns the window, it shows the rate of base and generated frames accepted by that presentation chain. It does not measure the screen refresh rate. It shows a dash while waiting for an accepted-rate sample and 0 when the presentation chain is still readable but accepts no frames. Other routes keep the existing FPS display.
 
 <a id="en-multipass"></a>
 #### Multi-Pass: combine up to four passes
@@ -742,7 +742,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 **AMD FSR 帧节奏**调节 Nexus 自有 FSR 的出画时机。Vulkan 可调**帧节奏预留时间**（默认 **0.1 毫秒**，可调 0–1）和**帧节奏波动系数**（默认 **0.1**，可调 0–1）。DX11 和 DX12 另可调**允许混合休眠**（默认关）、**混合忙等**（默认 2 个计时器单位，可调 0–10，启用混合休眠后生效）、**通过栅栏事件等待**（默认关）。FSR 运行中修改，待它停止后应用。关闭再开启，或按窗口要求重启游戏，然后查看是否**已应用于当前窗口**。
 
-未发布开发版的 **F11** 只有一个**游戏帧率**读数：当前显示链有可信计时就用实测输出帧率，否则显示游戏基础帧率。**补帧**页签分别列出基础帧率、提交帧率和实测输出。驱动实际接受了额外帧时可以确认补帧倍率，但不能据此确认实显帧率。
+未发布开发版的 **F11** 只有一个**游戏帧率**读数。Nexus 独立补帧接管窗口时，显示该呈现链实际接受的基础帧和插帧速率，不是屏幕实显帧率。等待取数时显示横线；呈现链仍可取数但没有接受新帧时显示 0。其他路径的帧率显示不变。
 
 <a id="zh-multipass"></a>
 #### 叠层：组合最多四层

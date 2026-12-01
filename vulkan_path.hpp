@@ -47,7 +47,10 @@
 #include "temporal/vk_generator.hpp"
 #include "temporal/vk_present_extensions.hpp"
 
+#include <chrono>
+#include <condition_variable>
 #include <latch>
+#include <thread>
 #include <nvsdk_ngx_vk.h>
 
 #elif !defined(RENODX_DLSS5_VULKAN_BODY)
