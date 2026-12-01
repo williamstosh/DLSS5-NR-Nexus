@@ -21,6 +21,14 @@ using Invoke = int32_t (*)(Enable, void*, uint32_t);
 uint32_t observed = 0, enabled_value = 0;
 void* caller = nullptr;
 opti::internal::MemoryUsage input_reply;
+opti::internal::Owner* pending_stock = nullptr;
+uint32_t native_stock_calls = 0, local_releases = 0, vendor_destroys = 0;
+void ReleaseRevoked(void*) noexcept { ++local_releases; }
+void DestroyVendor(void*) noexcept { ++vendor_destroys; }
+uint32_t ConfigureStock(void**, const opti::internal::Header*) {
+  ++native_stock_calls;
+  return pending_stock != nullptr && pending_stock->effect_revoked.load() ? 0u : 23u;
+}
 
 uint32_t QueryInput(void**, opti::internal::Header* header) {
   *reinterpret_cast<opti::internal::QueryMemory*>(header)->memory = input_reply;
@@ -171,11 +179,40 @@ int wmain(int count, wchar_t** arguments) {
       || registration.AcceptTemporalObservation(52, false) || registration.temporal_observed_attempt != 51) return 28;
   if (!registration.AcceptTemporalObservation(52, true)) return 29;
   opti::internal::state.configured_native_outputs.clear();
+  opti::internal::state.query = QueryInput;
+  opti::internal::state.installed = true;
+  opti::internal::state.backend = library;
+  opti::internal::state.real[2] = reinterpret_cast<void*>(&ConfigureStock);
+  input_reply = {.total = 32768, .aliasable = 32768};
+  auto stock_ready = physical;
+  stock_ready.queue = reinterpret_cast<ID3D12CommandQueue*>(uintptr_t{1});
+  if (!opti::UsesPublicFfxInput() || opti::Ready(stock_ready)) return 38; // query does not authorize SaveXeFG Create.
+  auto stock = std::make_shared<opti::internal::Owner>();
+  stock->generator = handle;
+  stock->destroy = DestroyVendor;
+  stock->release_revoked = ReleaseRevoked;
+  stock->pending_slot = 0;
+  stock->pending_attempt = 41;
+  pending_stock = stock.get();
+  opti::internal::state.owner = stock;
+  const opti::internal::ConfigureEffect native_config{
+      .header = {.type = opti::internal::CONFIGURE_EFFECT}};
+  {
+    const std::unique_lock source_owner_busy(stock->mutex);
+    opti::internal::OwnCall nested(stock.get());
+    // The real callsite is the app exe, not the companion, despite TLS.
+    if (opti::internal::ObserveConfigure(&handle, &native_config.header) != 0
+        || !stock->effect_revoked.load() || stock->pending_slot != 0) return 39;
+  }
+  opti::internal::state.owner.reset();
+  pending_stock = nullptr;
+  stock.reset();
+  if (native_stock_calls != 1 || local_releases != 1 || vendor_destroys != 0) return 40;
 #if defined(NR_NEXUS_DEV_CONTROL)
   constexpr uint32_t dev = 1;
 #else
   constexpr uint32_t dev = 0;
 #endif
-  std::cout << "PASS temporal opti ffx evidence=CPU+MOCK cases=32 dev=" << dev << '\n';
+  std::cout << "PASS temporal opti ffx evidence=CPU+MOCK cases=35 dev=" << dev << '\n';
   return 0;
 }

@@ -1099,6 +1099,20 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
   }
 }
 
+extern "C" __declspec(dllexport) void NexusTemporalReleaseRevokedGeneratorDx12(void* context) noexcept {
+  using namespace renodx::addons::dlss5::temporal_backend;
+  auto* owner = static_cast<fg_dx12::Window*>(context);
+  if (owner == nullptr) return;
+  // This companion wrapper is already fenced by its external source owner.
+  // The stock FFX effect has moved away: even a stale Disable or Destroy
+  // would affect the new owner. Release only our local object/resources.
+  owner->provider_configured = false;
+  owner->media_ui_registered = false;
+  owner->generation_context = nullptr;
+  owner->swapchain_context = nullptr;
+  delete owner;
+}
+
 extern "C" __declspec(dllexport) void NexusTemporalDestroyGeneratorDx12(void* context) noexcept {
   delete static_cast<renodx::addons::dlss5::temporal_backend::fg_dx12::Window*>(context);
 }

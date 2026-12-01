@@ -5,6 +5,7 @@
 #include <psapi.h>
 #include <wrl/client.h>
 
+#include <intrin.h>
 #include <algorithm>
 #include <array>
 #include <condition_variable>
@@ -29,6 +30,8 @@
 namespace renodx::addons::dlss5::temporal_backend::opti_ffx {
 using fg::xefg::SourceTemporalAccess;
 using Microsoft::WRL::ComPtr;
+
+inline bool UsesPublicFfxInput() noexcept;
 
 struct Dx11ClosedColorIdentity {
   uintptr_t application = 0;
@@ -143,10 +146,12 @@ struct EffectBinding {
   }
 };
 
-inline thread_local uint32_t own_calls = 0;
+struct Owner;
+inline thread_local Owner* own_effect = nullptr;
 struct OwnCall {
-  OwnCall() { ++own_calls; }
-  ~OwnCall() { --own_calls; }
+  Owner* previous;
+  explicit OwnCall(Owner* owner) : previous(std::exchange(own_effect, owner)) {}
+  ~OwnCall() { own_effect = previous; }
 };
 
 struct Slot {
@@ -173,6 +178,8 @@ struct Owner {
   uint32_t next_slot = 0, pending_slot = UINT32_MAX;
   uint64_t pending_attempt = 0;
   DestroyGeneratorDx12Fn destroy = nullptr;
+  DestroyGeneratorDx12Fn release_revoked = nullptr;
+  std::atomic_bool effect_revoked{false};
   bool retired = false;
 
   ~Owner() {
@@ -185,9 +192,11 @@ struct Owner {
         CloseHandle(event);
       }
     }
-    if (generator != nullptr && destroy != nullptr) {
+    if (generator != nullptr && effect_revoked.load(std::memory_order_acquire)) {
+      if (release_revoked != nullptr) release_revoked(generator);
+    } else if (generator != nullptr && destroy != nullptr) {
       const fg::xefg::ScopedSourceTemporalSdkCall sdk_call(access);
-      const OwnCall scope;
+      const OwnCall scope(this);
       destroy(generator);
     }
   }
@@ -199,6 +208,8 @@ struct State {
   WindowResult (*create)(const CreateGeneratorDx12*, HMODULE, void**) noexcept = nullptr;
   RecordGeneratorDx12Fn record = nullptr;
   DestroyGeneratorDx12Fn destroy = nullptr;
+  DestroyGeneratorDx12Fn release_revoked = nullptr;
+  bool stock_native_seen = false;
   Query query = nullptr;
   std::array<void*, 4> real{};
   std::array<detour_guard::Record, 4> hooks{};
@@ -260,10 +271,28 @@ inline bool NativeOwnsOutputLocked(const output_framerate::OutputIdentity& outpu
       [&output](const auto& entry) { return entry.second == output; });
 }
 
+inline Owner* OwnedEffectCaller(const void* address) noexcept {
+  if (own_effect == nullptr || state.backend == nullptr || address == nullptr) return nullptr;
+  HMODULE module = nullptr;
+  return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(address), &module) && module == state.backend ? own_effect : nullptr;
+}
+
+inline void RevokeBeforeNativeStockEffect() {
+  // A callback can reenter here while the source holds its Owner mutex and
+  // has not yet been able to return to Finish. Revoke vendor access only.
+  std::unique_lock lock(state.mutex);
+  state.stock_native_seen = true;
+  if (own_effect != nullptr) own_effect->effect_revoked.store(true, std::memory_order_release);
+  if (state.owner != nullptr) state.owner->effect_revoked.store(true, std::memory_order_release);
+}
+
 inline uint32_t ObserveCreate(void** context, Header* description,
                               const void* allocation) {
   const std::lock_guard operation(calls);
-  const bool native = own_calls == 0 && description != nullptr && description->type == CREATE_EFFECT;
+  auto* self = OwnedEffectCaller(_ReturnAddress());
+  if (self != nullptr && self->effect_revoked.load(std::memory_order_acquire)) return 1u;
+  const bool native = self == nullptr && description != nullptr && description->type == CREATE_EFFECT;
   uintptr_t device = 0;
   if (native) {
     for (const auto* option = description->next; option != nullptr; option = option->next) {
@@ -275,6 +304,7 @@ inline uint32_t ObserveCreate(void** context, Header* description,
       }
     }
   }
+  if (native && context != nullptr && device != 0 && UsesPublicFfxInput()) RevokeBeforeNativeStockEffect();
   const auto result =
       reinterpret_cast<Create>(state.real[0])(context, description, allocation);
   if (native && result == 0 && context != nullptr) {
@@ -289,7 +319,7 @@ inline uint32_t ObserveCreate(void** context, Header* description,
         }
       }
     }
-  } else if (own_calls != 0 && description != nullptr && description->type == CREATE_EFFECT && result == 0 && context != nullptr) {
+  } else if (self != nullptr && description != nullptr && description->type == CREATE_EFFECT && result == 0 && context != nullptr) {
     std::unique_lock lock(state.mutex);
     state.estimated_context = *context;
   }
@@ -297,6 +327,8 @@ inline uint32_t ObserveCreate(void** context, Header* description,
 }
 inline uint32_t ObserveDestroy(void** context, const void* allocation) {
   const std::lock_guard operation(calls);
+  auto* self = OwnedEffectCaller(_ReturnAddress());
+  if (self != nullptr && self->effect_revoked.load(std::memory_order_acquire)) return 1u;
   const auto handle = (context != nullptr ? *context : nullptr);
   uint64_t retiring = 0;
   if (auto effect = observed_effects.find(handle); effect != observed_effects.end()) {
@@ -311,7 +343,7 @@ inline uint32_t ObserveDestroy(void** context, const void* allocation) {
       observed_effects.erase(effect);
     }
     std::unique_lock lock(state.mutex);
-    if (own_calls == 0) state.configured_native_outputs.erase(handle);
+    if (self == nullptr) state.configured_native_outputs.erase(handle);
     if (state.estimated_context == handle) {
       state.estimated_context = nullptr;
     }
@@ -320,8 +352,10 @@ inline uint32_t ObserveDestroy(void** context, const void* allocation) {
 }
 inline uint32_t ObserveConfigure(void** context, const Header* description) {
   const std::lock_guard operation(calls);
+  auto* self = OwnedEffectCaller(_ReturnAddress());
+  if (self != nullptr && self->effect_revoked.load(std::memory_order_acquire)) return 1u;
   const auto handle = (context != nullptr ? *context : nullptr);
-  const bool native = own_calls == 0 && description != nullptr && description->type == CONFIGURE_EFFECT;
+  const bool native = self == nullptr && description != nullptr && description->type == CONFIGURE_EFFECT;
   uint64_t frame_id = 0, configuring = 0;
   uintptr_t swapchain = 0;
   uintptr_t native_target = 0;
@@ -346,10 +380,11 @@ inline uint32_t ObserveConfigure(void** context, const Header* description) {
       }
     }
   }
+  if (native && handle != nullptr && UsesPublicFfxInput()) RevokeBeforeNativeStockEffect();
   const auto result = reinterpret_cast<Configure>(state.real[2])(context, description);
   if (native && result == 0 && handle != nullptr && context != nullptr && *context == handle) {
     const auto native_output = ReadNativeTarget(native_target);
-    uintptr_t retire_source = 0;
+
     {
       std::unique_lock lock(state.mutex);
       state.configured_native_outputs.erase(handle);
@@ -359,11 +394,10 @@ inline uint32_t ObserveConfigure(void** context, const Header* description) {
         } catch (...) {
           // Preserve the public call result; only known ownership can retire a source.
         }
-        if (state.owner != nullptr && state.owner->access.output == native_output)
-          retire_source = state.owner->access.source_owner;
+
       }
     }
-    if (retire_source != 0) RetireOwner(retire_source, false);
+
   }
   if (result == 0 && swapchain != 0 && context != nullptr && *context == handle) {
     if (auto observed = observed_effects.find(handle);
@@ -376,11 +410,14 @@ inline uint32_t ObserveConfigure(void** context, const Header* description) {
 }
 inline uint32_t ObserveDispatch(void** context, const Header* description) {
   const std::lock_guard operation(calls);
+  auto* self = OwnedEffectCaller(_ReturnAddress());
+  if (self != nullptr && self->effect_revoked.load(std::memory_order_acquire)) return 1u;
   const auto handle = (context != nullptr ? *context : nullptr);
   const auto type = (description != nullptr ? description->type : 0);
   ScopedDx11ClosedColorPrepare* matched = nullptr;
   bool color_queued = false;
-  if (own_calls == 0 && (type == DISPATCH_PREPARE || type == DISPATCH_PREPARE_V2)) {
+  if (self == nullptr && (type == DISPATCH_PREPARE || type == DISPATCH_PREPARE_V2)) {
+    if (handle != nullptr && UsesPublicFfxInput()) RevokeBeforeNativeStockEffect();
     bool running = false;
     {
       std::shared_lock lock(state.mutex);
@@ -450,7 +487,7 @@ inline uint32_t ObserveDispatch(void** context, const Header* description) {
         }
       }
     }
-  } else if (own_calls == 0 && type == DISPATCH_GENERATE) {
+  } else if (self == nullptr && type == DISPATCH_GENERATE) {
     if (auto effect = observed_effects.find(handle); effect != observed_effects.end()) {
       effect->second.configured_frame.reset();
     }
@@ -591,15 +628,19 @@ inline bool Configure(HMODULE backend) noexcept {
         || confirmed->exports != public_table->exports || confirmed->opti_entries != public_table->opti_entries) {
       return false;
     }
-    std::copy_n(confirmed->exports.begin(), state.real.size(), state.real.begin());
+    // The verified split public aliases converge at these same Opti entries.
+    std::copy_n(confirmed->opti_entries.begin(), state.real.size(), state.real.begin());
     state.query = reinterpret_cast<Query>(confirmed->exports.back());
-    state.create = reinterpret_cast<decltype(state.create)>(
-        GetProcAddress(backend, "NexusTemporalCreateBoundGeneratorDx12"));
+    // Pinned stock's public generator Create calls SaveXeFG before creating
+    // the effect. No independently proved no-write path currently qualifies.
+    state.create = nullptr;
     state.record = reinterpret_cast<RecordGeneratorDx12Fn>(
         GetProcAddress(backend, "NexusTemporalRecordGeneratorDx12"));
     state.destroy = reinterpret_cast<DestroyGeneratorDx12Fn>(
         GetProcAddress(backend, "NexusTemporalDestroyGeneratorDx12"));
-    if (state.create == nullptr || state.record == nullptr || state.destroy == nullptr) {
+    state.release_revoked = reinterpret_cast<DestroyGeneratorDx12Fn>(
+        GetProcAddress(backend, "NexusTemporalReleaseRevokedGeneratorDx12"));
+    if (state.record == nullptr || state.destroy == nullptr || state.release_revoked == nullptr) {
       return false;
     }
     HMODULE pinned = nullptr;
@@ -607,7 +648,7 @@ inline bool Configure(HMODULE backend) noexcept {
                             reinterpret_cast<LPCWSTR>(&ObserveCreate),
                             &pinned)
         || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                               reinterpret_cast<LPCWSTR>(state.create), &pinned)) {
+                               reinterpret_cast<LPCWSTR>(state.release_revoked), &pinned)) {
       return false;
     }
     const std::array<void*, 4> detours{
@@ -661,7 +702,8 @@ inline bool UsesPublicFfxInput() noexcept {
 inline bool Ready(const SourceTemporalAccess& access) noexcept {
   {
     std::shared_lock lock(internal::state.mutex);
-    if (internal::NativeOwnsOutputLocked(access.output) || access.native_guides || access.queue == nullptr
+    if (internal::state.create == nullptr || internal::state.stock_native_seen
+        || internal::NativeOwnsOutputLocked(access.output) || access.native_guides || access.queue == nullptr
         || !access.output || access.context == 0 || access.source_owner == 0)
       return false;
   }
@@ -718,6 +760,7 @@ inline WindowResult Submit(const SourceTemporalAccess& access,
       owner->access.swapchain = nullptr;
       owner->queue = access.queue;
       owner->destroy = state.destroy;
+      owner->release_revoked = state.release_revoked;
       owner->width = static_cast<uint32_t>(color.Width);
       owner->height = color.Height;
       owner->format = color.Format;
@@ -725,7 +768,7 @@ inline WindowResult Submit(const SourceTemporalAccess& access,
       owner->inverted_depth = frame.inverted_depth;
       if (FAILED(owner->queue->GetDevice(IID_PPV_ARGS(&owner->device))) || FAILED(owner->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&owner->fence))))
         return WindowResult::FAILED;
-      const OwnCall scope;
+      const OwnCall scope(owner.get());
       const CreateGeneratorDx12 information{
           .device = owner->device.Get(),
           .width = static_cast<uint32_t>(color.Width),
@@ -821,13 +864,14 @@ inline WindowResult Submit(const SourceTemporalAccess& access,
     input.color_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     input.motion = slot.inputs[1].Get();
     input.depth = slot.inputs[2].Get();
-    const OwnCall scope;
+    const OwnCall scope(owner.get());
     const GeneratorFrameDx12 generation{.commands = slot.commands.Get(),
                                         .input = &input,
                                         .output = slot.scratch.Get(),
                                         .backend_sequence = owner->sequence + 1,
                                         .reset = frame.discontinuity};
     const auto result = state.record(owner->generator, &generation);
+    if (owner->effect_revoked.load(std::memory_order_acquire)) return WindowResult::DISABLED;
     if (result != WindowResult::READY && result != WindowResult::WARMING)
       return result;
     if (FAILED(slot.commands->Close()) || (frame.producer_fence != nullptr && FAILED(owner->queue->Wait(frame.producer_fence, frame.producer_value))))
@@ -872,7 +916,7 @@ inline void Finish(const SourceTemporalAccess& access,
     owner->retired = true;
   }
   lock.unlock();
-  if (status == S_OK) {
+  if (status == S_OK && !owner->effect_revoked.load(std::memory_order_acquire)) {
     fg::xefg::ObserveSourceTemporalStatus(access);
   }
 }
