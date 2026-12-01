@@ -52,11 +52,15 @@ class PreparedFeatureOwnerDx12 {
         return;
       }
       while (!work->retiring.load(std::memory_order_acquire)) {
-        work->status = ContextDx12::Create(work->runtime, work->configuration, &work->context);
+        work->status = ContextDx12::Create(work->runtime, work->configuration, &work->context,
+            ContextDx12::ScratchAllocation::DEFER_TO_OWNER);
         if (work->status.result != Result::BUSY) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
       }
       if (work->context == nullptr || work->retiring.load(std::memory_order_acquire)) return;
+
+      work->status = work->context->AllocateScratch();
+      if (work->status.result != Result::READY) return;
 
       while (!work->retiring.load(std::memory_order_acquire)) {
         const auto result = work->context->PrepareFeature({.commands = work->commands.Get(), .queue = work->queue.Get(),

@@ -252,6 +252,8 @@ struct ContextDx12 {
   NVSDK_NGX_Parameter* parameters = nullptr;
   NVSDK_NGX_Handle* feature = nullptr;
   Microsoft::WRL::ComPtr<ID3D12Resource> scratch;
+  size_t scratch_bytes = 0;
+  bool scratch_ready = false;
   struct Completion {
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     uint64_t value = 0;
@@ -277,7 +279,10 @@ struct ContextDx12 {
   } preparation;
   bool prepared_feature_committed = false;
 
-  static Status Create(RuntimeDx12* runtime, const ConfigurationDx12& configuration, ContextDx12** output) {
+  enum class ScratchAllocation { INLINE, DEFER_TO_OWNER };
+
+  static Status Create(RuntimeDx12* runtime, const ConfigurationDx12& configuration, ContextDx12** output,
+                       ScratchAllocation allocation = ScratchAllocation::INLINE) {
     if (runtime == nullptr || output == nullptr || *output != nullptr
         || configuration.width == 0 || configuration.height == 0) {
       return {.result = Result::INVALID_INPUT, .reason = "invalid_output_request"};
@@ -321,27 +326,41 @@ struct ContextDx12 {
       flags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
     }
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, flags);
-    size_t scratch_bytes = 0;
-    result = runtime->api.scratch_size(NVSDK_NGX_Feature_SuperSampling, parameters, &scratch_bytes);
-    HRESULT hr = S_OK;
-    if (NVSDK_NGX_SUCCEED(result) && scratch_bytes != 0) {
-      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-      const D3D12_RESOURCE_DESC description{
-          .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = scratch_bytes, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR, .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-      hr = runtime->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-                                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                                    nullptr, IID_PPV_ARGS(&context->scratch));
-    }
-    if (NVSDK_NGX_FAILED(result) || FAILED(hr)) {
+    result = runtime->api.scratch_size(NVSDK_NGX_Feature_SuperSampling, parameters, &context->scratch_bytes);
+    if (NVSDK_NGX_FAILED(result)) {
       runtime->api.destroy_parameters(parameters);
       delete context;
-      return {.sdk = result, .hresult = hr, .reason = "scratch_allocation_failed"};
+      return {.sdk = result, .reason = "scratch_allocation_failed"};
     }
-    parameters->Set(NVSDK_NGX_Parameter_Scratch, context->scratch.Get());
-    parameters->Set(NVSDK_NGX_Parameter_Scratch_SizeInBytes, static_cast<unsigned long long>(scratch_bytes));
+    if (allocation == ScratchAllocation::INLINE) {
+      const auto prepared = context->AllocateScratch();
+      if (prepared.result != Result::READY) {
+        runtime->api.destroy_parameters(parameters);
+        delete context;
+        return prepared;
+      }
+    }
     ++runtime->outputs;
     *output = context;
     return {.result = Result::READY, .sdk = result};
+  }
+
+  // This touches only the owner's D3D12 device, not the SDK parameter object.
+  // A prepared worker can run this after leaving the process-wide NGX turn.
+  Status AllocateScratch() {
+    if (scratch_ready) return {.result = Result::READY, .sdk = NVSDK_NGX_Result_Success};
+    if (scratch_bytes != 0) {
+      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+      const D3D12_RESOURCE_DESC description{
+          .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = scratch_bytes, .Height = 1, .DepthOrArraySize = 1,
+          .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+          .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+      const auto hr = runtime->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
+          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&scratch));
+      if (FAILED(hr)) return {.sdk = NVSDK_NGX_Result_Success, .hresult = hr, .reason = "scratch_allocation_failed"};
+    }
+    scratch_ready = true;
+    return {.result = Result::READY, .sdk = NVSDK_NGX_Result_Success};
   }
 
   // The owner opens a one-shot DIRECT list using this allocator, exclusively
@@ -596,6 +615,9 @@ struct ContextDx12 {
 
  private:
   Status RecordFeatureCreate(ID3D12GraphicsCommandList* commands) {
+    if (!scratch_ready) return {.result = Result::INVALID_INPUT, .reason = "feature_scratch_not_ready"};
+    parameters->Set(NVSDK_NGX_Parameter_Scratch, scratch.Get());
+    parameters->Set(NVSDK_NGX_Parameter_Scratch_SizeInBytes, static_cast<unsigned long long>(scratch_bytes));
     const auto result = runtime->api.create(commands, NVSDK_NGX_Feature_SuperSampling, parameters, &feature);
     if (NVSDK_NGX_FAILED(result) || feature == nullptr) return {.sdk = result, .reason = "create_feature_failed"};
     return {.result = Result::READY, .sdk = result};
