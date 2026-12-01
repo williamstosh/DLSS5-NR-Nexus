@@ -1982,7 +1982,8 @@ inline void ObserveStandaloneSrActivity(const StandaloneSrObservation& observati
       || observation.configuration != configuration_generation.load(std::memory_order_relaxed)
       || owner != output_framerate::MatchNativeSwapchain(standalone_xefg_frontend.load(std::memory_order_acquire))) return;
   auto& stream = present_streams[reinterpret_cast<const void*>(owner.swapchain)];
-  const auto retired_before = std::max(stream.standalone_source_begin_ns, SteadyNowNs() - kPresentGuideMaxAgeNs);
+  // A game-thread stall can leave the same source window open.
+  const auto retired_before = stream.standalone_source_begin_ns;
   std::erase_if(stream.standalone_sr_activity, [&](const PresentStream::StandaloneSrActivity& activity) {
     return activity.observation.owner != owner || activity.observation.configuration != observation.configuration
         || activity.observation.returned_ns <= retired_before;
