@@ -40035,6 +40035,7 @@ inline void Use(DWORD reason, HMODULE module, LPVOID reserved) {
       lastgasp::MarkOnce("ngx:hooks-installed");
       break;
     case DLL_PROCESS_DETACH:
+      if (reserved != nullptr) temporal_backend::client::BeginProcessTermination();
       update::Shutdown();
 #if defined(NR_NEXUS_DEV_CONTROL)
       dev_control_pipe::Stop();

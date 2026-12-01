@@ -6,6 +6,7 @@
 #include <array>
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -22,6 +23,14 @@ namespace renodx::addons::dlss5::temporal_backend::client {
 inline constexpr DeviceIdentityDx12 NATIVE_DEVICE_IDENTITY = +[](IUnknown* object) noexcept -> const void* {
   return renodx::utils::directx::NativeIdentity(object);
 };
+
+// CRT teardown can drop the last reference from a bridge or Present slot.
+// During process termination the OS owns the remaining companion resources.
+inline constinit std::atomic_bool process_termination_started{false};
+
+inline void BeginProcessTermination() noexcept {
+  process_termination_started.store(true, std::memory_order_relaxed);
+}
 
 struct Module {
   HMODULE image = nullptr;
@@ -73,7 +82,7 @@ struct Module {
   std::filesystem::path assets;
 
   ~Module() {
-    if (image != nullptr) FreeLibrary(image);
+    if (image != nullptr && !process_termination_started.load(std::memory_order_relaxed)) FreeLibrary(image);
   }
 };
 
@@ -269,7 +278,7 @@ struct Dx12Context {
   }
 
   ~Dx12Context() {
-    if (native != nullptr) module->destroy(native);
+    if (native != nullptr && !process_termination_started.load(std::memory_order_relaxed)) module->destroy(native);
   }
 };
 

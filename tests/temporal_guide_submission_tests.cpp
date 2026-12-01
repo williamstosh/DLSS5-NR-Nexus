@@ -59,6 +59,7 @@ struct Probe {
 };
 
 Probe* probe = nullptr;
+unsigned context_destroys = 0;
 
 void Wait(const GuideSubmission::ReadPoint& point) {
   auto event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -85,7 +86,7 @@ int main() try {
     *output = probe;
     return backend::Result::READY;
   };
-  module->destroy = +[](void*) noexcept {};
+  module->destroy = +[](void*) noexcept { ++context_destroys; };
   module->record = +[](void* context, const backend::FrameDx12* frame, backend::OutputDx12* output) noexcept {
     const auto& state = *static_cast<Probe*>(context);
     const std::array inputs{frame->color, frame->native_motion, frame->native_depth};
@@ -240,7 +241,25 @@ int main() try {
     Check(SUCCEEDED(info->AddRetrievalFilterEntries(&filter)) && info->GetNumStoredMessagesAllowedByRetrievalFilter() == 0,
           "D3D12 debug layer reports no resource lifetime errors");
   }
-  std::cout << "PASS WARP+MOCK GuideSubmission Signal failure, ring reuse, and retirement after destruction or move reset\n";
+  submission = {};
+  delivery = {};
+  const auto destroys = context_destroys;
+  auto normal_context = std::make_shared<backend::client::Dx12Context>(gpu.device.Get(), 8, 8, color_format, camera);
+  Check(normal_context->native == &observation, "normal release uses the mock native context");
+  normal_context.reset();
+  Check(context_destroys == destroys + 1, "normal release destroys the mock native context exactly once");
+
+  auto terminating_context = std::make_shared<backend::client::Dx12Context>(gpu.device.Get(), 8, 8, color_format, camera);
+  Check(terminating_context->native == &observation, "termination release uses the mock native context");
+  const std::weak_ptr<backend::client::Dx12Context> terminating_context_lifetime = terminating_context;
+  // Run last because marking process termination is irreversible.
+  backend::client::BeginProcessTermination();
+  terminating_context.reset();
+  Check(terminating_context_lifetime.expired() && context_destroys == destroys + 1,
+        "last context release during process termination skips the mock destroy callback");
+
+  std::cout << "PASS WARP+MOCK GuideSubmission Signal failure, ring reuse, retirement after destruction or move reset, "
+               "and context release during process termination\n";
   return 0;
 } catch (const std::exception& failure) {
   std::cerr << failure.what() << '\n';
