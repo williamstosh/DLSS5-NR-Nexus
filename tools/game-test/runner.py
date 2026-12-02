@@ -191,11 +191,12 @@ def protected_game_files(cfg):
     protected += list(Path(cfg['executable']).parent.glob('*.ini'))
     return protected
 
-def wait_for_fixture_exit(cfg, out):
+def wait_for_fixture_exit(cfg, out, not_before=0):
     waiting = False
     while True:
         try:
-            if not process_inventory(cfg['executable']) and not process_inventory('CrashReporter.exe'):
+            if (time.monotonic() >= not_before and not process_inventory(cfg['executable'])
+                    and not process_inventory('CrashReporter.exe')):
                 return
         except (OSError, subprocess.SubprocessError, ValueError):
             pass  # An unknown process state cannot authorize release of file locks.
@@ -899,15 +900,17 @@ class Session:
         dump(self.out / 'game-launch.json', dict(time=stamp(), backend=self.control_backend,
                                                  command=command, steam_arguments=arguments))
         self.begin_script_log_capture()
-        dump(self.out / 'startup-pending.json', dict(command=command))
+        if process_inventory(self.cfg['executable']):
+            raise RuntimeError('Target already running before Steam request')
+        started = time.time_ns() // 100 + 116444736000000000  # Windows FILETIME
+        deadline = time.monotonic() + self.cfg['startup_timeout']
+        dump(self.out / 'startup-pending.json', dict(command=command, deadline=deadline))
         launcher = subprocess.Popen(command, creationflags=0x08000000)
         # Keep the actual launch handle alive while checking ancestry. A matching
         # name, time or window alone does not establish causation.
         launch_metrics = desktop.process_metrics(launcher.pid)
-        if launch_metrics is None:
-            raise RuntimeError('Cannot verify the Steam launch identity')
-        launch_identity = dict(pid=launcher.pid, created=launch_metrics['created'])
-        deadline = time.monotonic() + self.cfg['startup_timeout']
+        launch_identity = (dict(pid=launcher.pid, created=launch_metrics['created'])
+                           if launch_metrics else None)
         while time.monotonic() < deadline:
             windows = desktop.windows(self.cfg['executable'])
             candidates = []
@@ -917,20 +920,27 @@ class Session:
                 if not path or Path(path) != Path(self.cfg['executable']):
                     continue
                 metrics = desktop.process_metrics(pid)
-                if metrics is None or not steam_launch_proven(process, metrics, launch_identity, steam_launch_parent):
+                if metrics is None or metrics['created'] < started:
                     continue
+                proven = bool(launch_identity and steam_launch_proven(
+                    process, metrics, launch_identity, steam_launch_parent))
                 matching = [w for w in windows if w['pid'] == pid and w['created'] == metrics['created']
                             and Path(w['path']) == Path(path)]
                 if len(matching) > 1:
                     raise RuntimeError('Multiple target windows; refusing input')
+                # A fresh verified window is enough for normal test interaction,
+                # not evidence that the Steam request caused the launch.
+                if not matching and not proven:
+                    continue
                 owned = dict(pid=pid, created=metrics['created'], path=path, hwnd=0,
-                             command_line=process.get('CommandLine'), launch_identity=launch_identity)
+                             command_line=process.get('CommandLine'), launch_identity=launch_identity,
+                             termination_authorized=proven)
                 if matching:
                     owned.update(matching[0])
                 if desktop.same_process(owned):
                     candidates.append(owned)
             if len(candidates) > 1:
-                raise RuntimeError('Multiple launch-related targets; refusing input')
+                raise RuntimeError('Multiple matching startup targets; refusing input')
             if candidates:
                 owned = candidates[0]
                 dump(self.out / 'owned-process.json', owned)
@@ -1348,6 +1358,8 @@ class Session:
             if desktop.same_process(self.window):
                 freeze_logs(self.cfg, self.out / 'recovery-logs')
                 self.status['safe_exit'] = 'failed_required_termination'
+                if self.window.get('termination_authorized') is not True:
+                    raise RuntimeError('Steam startup attribution unproven; refusing forced exit')
                 desktop.terminate(self.window)
                 self.event('recovery', method='owned_process_termination', reason='menu_exit_unavailable')
 
@@ -1501,6 +1513,8 @@ def recover_owned(cfg, out, owned, *, capture_stopped=False):
                     session.debugger.close()
         if not desktop.same_process(owned):
             return 'owned_process_exited_before_termination'
+        if owned.get('termination_authorized') is not True:
+            raise RuntimeError('Steam startup attribution unproven; refusing forced exit')
         method = desktop.close_owned_or_terminate(owned, window=owned)
         dump(out / 'owned-process-recovery.json', dict(time=stamp(), process=owned, method=method))
         if desktop.same_process(owned):
@@ -1804,12 +1818,14 @@ def run_attempt(cfg, out):
                     ownership = out / 'owned-process.json'
                     if ownership.exists():
                         owned = json.loads(ownership.read_text(encoding='utf-8'))
-                    if not owned and (out / 'startup-pending.json').is_file():
+                    pending_path = out / 'startup-pending.json'
+                    if not owned and pending_path.is_file():
                         # Do not claim or terminate an ambiguous target. Keep file
                         # protection while a possible target is present.
                         dump(out / 'ownership-unverified.json', dict(time=stamp(),
                             state='no_proven_launch_ownership'))
-                        wait_for_fixture_exit(cfg, out)
+                        pending = json.loads(pending_path.read_text(encoding='utf-8'))
+                        wait_for_fixture_exit(cfg, out, not_before=pending['deadline'])
                     if hang_capture_reason and owned:
                         try:
                             final['hang_evidence'] = dict(reason=hang_capture_reason,

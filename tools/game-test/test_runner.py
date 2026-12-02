@@ -1108,8 +1108,8 @@ with (patch.object(runner.normal_process, 'require_normal_context', report_conte
         self.session.cfg.update(steam='steam.exe', launch_args=['-applaunch', 'fixture'],
                                 startup_timeout=10, ocr_executable='fixture-ocr.exe')
         self.session.window = None
-        window = dict(hwnd=456, pid=123, created=3, path=self.session.cfg['executable'])
-        expected = window | dict(command_line=None, launch_identity=dict(pid=99, created=1))
+        window = dict(hwnd=456, pid=123, created=116444736000000003, path=self.session.cfg['executable'])
+        expected = window | dict(command_line=None, launch_identity=dict(pid=99, created=1), termination_authorized=True)
         order = []
 
         def capture_fixture(target, path, *, activate=True):
@@ -1118,10 +1118,11 @@ with (patch.object(runner.normal_process, 'require_normal_context', report_conte
             return dict(width=1920, height=1080)
 
         with mock.patch.object(runner.subprocess, 'Popen', return_value=mock.Mock(pid=99)) as launch, \
-                mock.patch.object(runner, 'process_inventory', return_value=[
-                    dict(ProcessId=123, ParentProcessId=99, ExecutablePath=window['path'])]), \
+                mock.patch.object(runner, 'process_inventory', side_effect=[[], [
+                    dict(ProcessId=123, ParentProcessId=99, ExecutablePath=window['path'])]]), \
+                mock.patch.object(runner.time, 'time_ns', return_value=100), \
                 mock.patch.object(runner.desktop, 'process_metrics',
-                                  side_effect=lambda pid: dict(created=1 if pid == 99 else 3)), \
+                                  side_effect=lambda pid: dict(created=1 if pid == 99 else window['created'])), \
                 mock.patch.object(runner.desktop, 'windows', return_value=[window]), \
                 mock.patch.object(runner.desktop, 'modules', return_value=[]), \
                 mock.patch.object(runner.desktop, 'same_process', return_value=True), \
@@ -1136,6 +1137,25 @@ with (patch.object(runner.normal_process, 'require_normal_context', report_conte
         launch.assert_called_once()
         self.assertEqual(order, [('activate', expected), ('capture', expected)])
         self.assertEqual(json.loads((self.out / 'owned-process.json').read_text()), expected)
+
+    def test_resident_steam_window_attaches_without_force_authority(self):
+        self.session.cfg.update(steam='steam.exe', launch_args=[], startup_timeout=10)
+        path = self.session.cfg['executable']
+        created = 116444736000000003
+        window = dict(hwnd=456, pid=123, created=created, path=path)
+        inventory = [dict(ProcessId=123, ParentProcessId=98, ExecutablePath=path)]
+        with mock.patch.object(runner.subprocess, 'Popen', return_value=mock.Mock(pid=99)), \
+                mock.patch.object(runner.time, 'time_ns', return_value=100), \
+                mock.patch.object(runner, 'process_inventory', side_effect=[[], [], inventory]), \
+                mock.patch.object(runner.desktop, 'process_metrics',
+                                  side_effect=lambda pid: None if pid == 99 else dict(created=created)), \
+                mock.patch.object(runner.desktop, 'windows', side_effect=[[], [window]]), \
+                mock.patch.object(runner.desktop, 'modules', return_value=[]), \
+                mock.patch.object(runner.desktop, 'same_process', return_value=True), \
+                mock.patch.object(runner.time, 'sleep'):
+            self.session.launch()
+        self.assertEqual(self.session.window['pid'], 123)
+        self.assertFalse(self.session.window['termination_authorized'])
 
     def test_automatic_activation_failure_blocks_observation_without_input(self):
         with mock.patch.object(runner.desktop, 'same_process', return_value=True), \
@@ -1194,6 +1214,15 @@ class SteamLaunchTests(unittest.TestCase):
             dict(ProcessId=12), dict(created=120), root, mock.Mock()))
 
 
+    def test_guard_does_not_consult_empty_inventory_until_startup_deadline(self):
+        with mock.patch.object(runner.time, 'monotonic', side_effect=[10, 11, 20]), \
+                mock.patch.object(runner.time, 'sleep') as sleep, \
+                mock.patch.object(runner, 'process_inventory', return_value=[]) as inventory:
+            runner.wait_for_fixture_exit(dict(executable='fixture.exe'), Path('.'), not_before=20)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(inventory.call_count, 2)
+
+
 class RecoveryTests(unittest.TestCase):
     def setUp(self):
         (runner.ROOT / 'tmp').mkdir(exist_ok=True)
@@ -1202,7 +1231,7 @@ class RecoveryTests(unittest.TestCase):
         self.out = Path(self.temp.name)
         self.cfg = dict(executable=str(self.out / 'game.exe'), profile=str(self.out), logs=[],
                         control_backend='script', capture_script='fixture-capture.py')
-        self.owned = dict(pid=123, created=1, hwnd=456, path=self.cfg['executable'])
+        self.owned = dict(pid=123, created=1, hwnd=456, path=self.cfg['executable'], termination_authorized=True)
         self.alive = True
         patch = mock.patch.multiple(runner.desktop, same_process=mock.DEFAULT, terminate=mock.DEFAULT,
                                     close=mock.DEFAULT, wait_exit=mock.DEFAULT,
@@ -1289,6 +1318,14 @@ class RecoveryTests(unittest.TestCase):
                 self.debugger_factory.assert_not_called()
                 self.listener.assert_not_called()
                 self.desktop['terminate'].assert_not_called()
+
+    def test_resident_broker_without_proof_never_force_exits(self):
+        owned = self.owned | dict(termination_authorized=False)
+        self.desktop['same_process'].side_effect = [True, True, True, False]
+        with mock.patch.object(runner.time, 'sleep'):
+            runner.recover_owned(self.cfg | dict(capture_script=None), self.out, owned, capture_stopped=False)
+        self.desktop['terminate'].assert_not_called()
+        self.assertIn('refusing forced exit', (self.out / 'intervention-required.json').read_text())
 
     def test_unconfirmed_collector_exit_holds_protection_without_game_operations(self):
         self.desktop['same_process'].side_effect = [True, True, False]

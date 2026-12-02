@@ -370,10 +370,11 @@ XeFG SDK 隔离候选使用 `--nr-off-control --disable-xefg-sdk-detours`，并�
 逐窗口 Evaluate 必须读取 telemetry 的 nr[evals=…]，不能取 nr_stage[evals=…] 累计值。前者用于匹配本窗口的应用帧数和 NR On／Off，后者仅为阶段累计诊断；修正解析后可用已保存的完整日志重新验证，保留修正前派生结果和原始会话记录，不必重新启动游戏。
 
 
-The Steam runner records an atomic owned-process receipt only when its actual
-launch can be traced to the exact game process through Windows parent identities
-and creation times. Forwarding through an already running Steam broker is not
-proof of ownership; without a provable link, the runner does not send game input
-or terminate that process. If a target has appeared, protection is held until it
-exits. A supported protected runner that starts the game directly can instead
-retain its own process handle, where that title supports direct launch.
+The Steam runner distinguishes a verified fresh test window from evidence that
+its particular Steam request created the process. Normal tests and menu exit
+can use the former, including when Steam forwards through a resident broker.
+Forced exit requires a known ancestry from the actual launcher to the game,
+with their Windows creation times, recorded in the atomic process receipt.
+If ancestry is unavailable and normal exit fails, the runner retains protection
+until exit. If startup never binds a window, an early-launcher exit or empty
+scan cannot release protection before the configured startup deadline.
