@@ -94,7 +94,7 @@
       "consumer": "DXGI and Vulkan observe the refinement attached to the matching AMD motion product.",
       "success": "Both builds limit local restart, contour, tap and revisit work, retain verified refinements, and report the completed writes for the same source and producer.",
       "refusal": "A native, NVIDIA or stale product does not inherit the AMD refinement receipt.",
-      "fallback": "Pre-search ineligibility keeps standard refinement on the available analysis grid. Pixels without verified refinements keep their base guides.",
+      "fallback": "Pre-search ineligibility or pending HQ preparation keeps standard refinement on the available analysis grid. Pixels without verified refinements keep their base guides.",
       "sources": [
         ["dlssnr.hpp", "inline temporal_backend::AmdAnalysisSettings RequestedAmdAnalysisSettings()"],
         ["temporal_client.hpp", "module->record_amd_flow(native, &frame, ticket, refinement"],
@@ -106,6 +106,7 @@
         ["temporal/backend.cpp", "NexusTemporalQueryAmdFlowCompletionDx12("],
         ["temporal/backend.cpp", "NexusTemporalQueryAmdFlowLocalCompletionV1Dx12("],
         ["temporal/amd_flow_plan.hpp", "constexpr AmdFlowPlan PlanAmdFlow("],
+        ["temporal/dx12.hpp", "amd_preparation = AmdFlowPreparation::Start("],
         ["temporal/dx12.hpp", "select(GuidePass::TALLY);"],
         ["temporal/dx12.hpp", "active_amd_workspace->CopyGuideWork("],
         ["temporal/dx12.hpp", "const uint32_t limits[]{plan.guide_revisit_limit, AMD_FLOW_GUIDE_TAP_LIMIT};"],

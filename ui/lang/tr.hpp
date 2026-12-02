@@ -34,6 +34,7 @@ inline constexpr Translation kTr[] = {
     {"Analysis area unsupported for refinement", "Analiz alanı iyileştirmeyi desteklemiyor"},
     {"Refinement work budget exceeded", "İyileştirme işlem sınırı aşıldı"},
     {"High-quality shader unavailable", "Yüksek kalite gölgelendiricisi kullanılamıyor"},
+    {"Preparing high-quality shaders", "Yüksek kalite gölgelendiricileri hazırlanıyor"},
     {"High-quality resources unavailable", "Yüksek kalite kaynakları kullanılamıyor"},
     {"Requested analysis grid unavailable", "İstenen analiz ızgarası kullanılamıyor"},
     {"Source area or domain changed", "Kaynak alanı veya etki alanı değişti"},

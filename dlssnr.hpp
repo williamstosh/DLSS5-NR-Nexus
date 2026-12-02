@@ -33973,6 +33973,7 @@ inline void DrawAmdFlowReceipt(temporal_backend::AmdFlowReceiptDx12 flow) {
     case AmdFlowFallback::RESOURCES_UNAVAILABLE: fallback = "High-quality resources unavailable"; break;
     case AmdFlowFallback::ANALYSIS_UNAVAILABLE: fallback = "Requested analysis grid unavailable"; break;
     case AmdFlowFallback::SOURCE_CHANGED: fallback = "Source area or domain changed"; break;
+    case AmdFlowFallback::SHADERS_PREPARING: fallback = "Preparing high-quality shaders"; break;
   }
   const bool actual_pending = flow.actual == AmdFlowRefinement::PENDING;
   const bool actual_unconfirmed = flow.actual == AmdFlowRefinement::UNCONFIRMED;

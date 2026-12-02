@@ -34,6 +34,7 @@ inline constexpr Translation kIt[] = {
     {"Analysis area unsupported for refinement", "Area di analisi non supportata per la rifinitura"},
     {"Refinement work budget exceeded", "Limite di calcolo per la rifinitura superato"},
     {"High-quality shader unavailable", "Shader di alta qualità non disponibile"},
+    {"Preparing high-quality shaders", "Preparazione degli shader di alta qualità"},
     {"High-quality resources unavailable", "Risorse di alta qualità non disponibili"},
     {"Requested analysis grid unavailable", "Griglia di analisi richiesta non disponibile"},
     {"Source area or domain changed", "Area o dominio della sorgente cambiato"},

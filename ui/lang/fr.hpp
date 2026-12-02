@@ -34,6 +34,7 @@ inline constexpr Translation kFr[] = {
     {"Analysis area unsupported for refinement", "Zone d’analyse incompatible avec l’affinage"},
     {"Refinement work budget exceeded", "Budget de calcul de l’affinage dépassé"},
     {"High-quality shader unavailable", "Shader haute qualité indisponible"},
+    {"Preparing high-quality shaders", "Préparation des shaders haute qualité"},
     {"High-quality resources unavailable", "Ressources haute qualité indisponibles"},
     {"Requested analysis grid unavailable", "Grille d’analyse demandée indisponible"},
     {"Source area or domain changed", "Zone ou domaine source modifié"},

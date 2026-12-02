@@ -186,6 +186,9 @@ static backend::Result RecordAmdFlowDx12(
       *receipt = {};
       return output->result;
     }
+    if (!asynchronous_receipt && receipt->fallback == backend::AmdFlowFallback::SHADERS_PREPARING) {
+      receipt->fallback = backend::AmdFlowFallback::RESOURCES_UNAVAILABLE;
+    }
     return result;
   } catch (...) {
     return backend::Result::FAILED;

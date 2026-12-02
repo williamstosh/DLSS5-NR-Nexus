@@ -34,6 +34,7 @@ inline constexpr Translation kKo[] = {
     {"Analysis area unsupported for refinement", "보정을 지원하지 않는 분석 영역"},
     {"Refinement work budget exceeded", "보정 연산 한도 초과"},
     {"High-quality shader unavailable", "고품질 셰이더를 사용할 수 없음"},
+    {"Preparing high-quality shaders", "고품질 셰이더 준비 중"},
     {"High-quality resources unavailable", "고품질 리소스를 사용할 수 없음"},
     {"Requested analysis grid unavailable", "요청한 분석 그리드를 사용할 수 없음"},
     {"Source area or domain changed", "소스 영역 또는 도메인이 변경됨"},

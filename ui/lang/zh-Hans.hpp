@@ -34,6 +34,7 @@ inline constexpr Translation kZhHans[] = {
     {"Analysis area unsupported for refinement", "分析区域不支持细化"},
     {"Refinement work budget exceeded", "细化工作量超预算"},
     {"High-quality shader unavailable", "高质量着色器不可用"},
+    {"Preparing high-quality shaders", "正在准备高质量着色器"},
     {"High-quality resources unavailable", "高质量资源不足"},
     {"Requested analysis grid unavailable", "请求的分析网格不可用"},
     {"Source area or domain changed", "源画面区域或域已变化"},

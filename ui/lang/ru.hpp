@@ -34,6 +34,7 @@ inline constexpr Translation kRu[] = {
     {"Analysis area unsupported for refinement", "Область анализа не поддерживает уточнение"},
     {"Refinement work budget exceeded", "Превышен лимит вычислений для уточнения"},
     {"High-quality shader unavailable", "Шейдер высокого качества недоступен"},
+    {"Preparing high-quality shaders", "Подготовка шейдеров высокого качества"},
     {"High-quality resources unavailable", "Ресурсы для высокого качества недоступны"},
     {"Requested analysis grid unavailable", "Запрошенная сетка анализа недоступна"},
     {"Source area or domain changed", "Изменилась область или домен источника"},

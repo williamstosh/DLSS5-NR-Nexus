@@ -34,6 +34,7 @@ inline constexpr Translation kJa[] = {
     {"Analysis area unsupported for refinement", "解析領域が補正に非対応"},
     {"Refinement work budget exceeded", "補正の処理量上限を超過"},
     {"High-quality shader unavailable", "高品質シェーダーを使用できません"},
+    {"Preparing high-quality shaders", "高品質シェーダーを準備中"},
     {"High-quality resources unavailable", "高品質用のリソースを使用できません"},
     {"Requested analysis grid unavailable", "要求された解析グリッドを使用できません"},
     {"Source area or domain changed", "ソースの領域またはドメインが変更されました"},

@@ -34,6 +34,7 @@ inline constexpr Translation kZhHant[] = {
     {"Analysis area unsupported for refinement", "分析區域不支援細化"},
     {"Refinement work budget exceeded", "細化工作量超出預算"},
     {"High-quality shader unavailable", "高品質著色器無法使用"},
+    {"Preparing high-quality shaders", "正在準備高品質著色器"},
     {"High-quality resources unavailable", "高品質資源不足"},
     {"Requested analysis grid unavailable", "要求的分析網格無法使用"},
     {"Source area or domain changed", "來源畫面區域或域已變更"},

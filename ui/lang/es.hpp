@@ -34,6 +34,7 @@ inline constexpr Translation kEs[] = {
     {"Analysis area unsupported for refinement", "El área de análisis no admite refinamiento"},
     {"Refinement work budget exceeded", "Se superó el límite de trabajo de refinamiento"},
     {"High-quality shader unavailable", "Sombreador de alta calidad no disponible"},
+    {"Preparing high-quality shaders", "Preparando sombreadores de alta calidad"},
     {"High-quality resources unavailable", "Recursos de alta calidad no disponibles"},
     {"Requested analysis grid unavailable", "Cuadrícula de análisis solicitada no disponible"},
     {"Source area or domain changed", "Cambió el área o el dominio de la fuente"},

@@ -34,6 +34,7 @@ inline constexpr Translation kSl[] = {
     {"Analysis area unsupported for refinement", "Območje analize ne podpira izpopolnjevanja"},
     {"Refinement work budget exceeded", "Omejitev izračunov za izpopolnjevanje je presežena"},
     {"High-quality shader unavailable", "Senčnik za visoko kakovost ni na voljo"},
+    {"Preparing high-quality shaders", "Priprava senčil za visoko kakovost"},
     {"High-quality resources unavailable", "Viri za visoko kakovost niso na voljo"},
     {"Requested analysis grid unavailable", "Zahtevana mreža analize ni na voljo"},
     {"Source area or domain changed", "Območje ali domena vira se je spremenila"},

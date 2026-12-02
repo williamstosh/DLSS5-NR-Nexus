@@ -34,6 +34,7 @@ inline constexpr Translation kDe[] = {
     {"Analysis area unsupported for refinement", "Analysebereich für Verfeinerung ungeeignet"},
     {"Refinement work budget exceeded", "Rechenlimit für Verfeinerung überschritten"},
     {"High-quality shader unavailable", "Shader für hohe Qualität nicht verfügbar"},
+    {"Preparing high-quality shaders", "Shader für hohe Qualität werden vorbereitet"},
     {"High-quality resources unavailable", "Ressourcen für hohe Qualität nicht verfügbar"},
     {"Requested analysis grid unavailable", "Angefordertes Analyseraster nicht verfügbar"},
     {"Source area or domain changed", "Quellbereich oder Quelldomäne geändert"},

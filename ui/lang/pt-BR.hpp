@@ -34,6 +34,7 @@ inline constexpr Translation kPtBr[] = {
     {"Analysis area unsupported for refinement", "A área de análise não aceita refinamento"},
     {"Refinement work budget exceeded", "Limite de processamento do refinamento excedido"},
     {"High-quality shader unavailable", "Shader de alta qualidade indisponível"},
+    {"Preparing high-quality shaders", "Preparando shaders de alta qualidade"},
     {"High-quality resources unavailable", "Recursos de alta qualidade indisponíveis"},
     {"Requested analysis grid unavailable", "Grade de análise solicitada indisponível"},
     {"Source area or domain changed", "Área ou domínio da fonte mudou"},

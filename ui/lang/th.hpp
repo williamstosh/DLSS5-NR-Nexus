@@ -34,6 +34,7 @@ inline constexpr Translation kTh[] = {
     {"Analysis area unsupported for refinement", "พื้นที่วิเคราะห์ไม่รองรับการปรับละเอียด"},
     {"Refinement work budget exceeded", "การปรับละเอียดเกินขีดจำกัดการประมวลผล"},
     {"High-quality shader unavailable", "เชดเดอร์สำหรับคุณภาพสูงไม่พร้อมใช้งาน"},
+    {"Preparing high-quality shaders", "กำลังเตรียมเชดเดอร์คุณภาพสูง"},
     {"High-quality resources unavailable", "ทรัพยากรสำหรับคุณภาพสูงไม่พร้อมใช้งาน"},
     {"Requested analysis grid unavailable", "กริดวิเคราะห์ที่ขอไม่พร้อมใช้งาน"},
     {"Source area or domain changed", "พื้นที่หรือโดเมนของแหล่งภาพเปลี่ยนไป"},

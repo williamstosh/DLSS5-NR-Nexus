@@ -429,6 +429,54 @@ struct AmdFlowWorkspace {
   }
 };
 
+struct AmdFlowPreparation {
+  std::unique_ptr<AmdFlowWorkspace> workspace;
+  AmdFlowFallback fallback = AmdFlowFallback::RESOURCES_UNAVAILABLE;
+  std::atomic<bool> complete = false;
+
+  struct Job {
+    std::shared_ptr<AmdFlowPreparation> preparation;
+    ComPtr<ID3D12Device> device;
+    HMODULE module = nullptr;
+  };
+
+  static DWORD WINAPI Prepare(void* argument) noexcept {
+    HMODULE module;
+    {
+      const std::unique_ptr<Job> job(static_cast<Job*>(argument));
+      module = job->module;
+      auto& preparation = *job->preparation;
+      preparation.fallback = preparation.workspace->Initialize(job->device.Get());
+      preparation.complete.store(true, std::memory_order_release);
+    }
+    FreeLibraryAndExitThread(module, 0);
+  }
+
+  static std::shared_ptr<AmdFlowPreparation> Start(ID3D12Device* device, const AmdFlowPlan& plan) noexcept {
+    try {
+      auto preparation = std::make_shared<AmdFlowPreparation>();
+      preparation->workspace = std::make_unique<AmdFlowWorkspace>();
+      preparation->workspace->plan = plan;
+      auto job = std::make_unique<Job>(Job{.preparation = preparation, .device = ComPtr<ID3D12Device>(device)});
+      if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&Prepare), &job->module)) {
+        return {};
+      }
+      // The worker owns its device and workspace. It never refers to the recording context.
+      auto* argument = job.release();
+      const auto thread = CreateThread(nullptr, 0, Prepare, argument, 0, nullptr);
+      if (thread == nullptr) {
+        job.reset(argument);
+        FreeLibrary(job->module);
+        return {};
+      }
+      CloseHandle(thread);
+      return preparation;
+    } catch (const std::bad_alloc&) {
+      return {};
+    }
+  }
+};
+
 struct Output {
   Surface motion;
   Surface depth;
@@ -510,6 +558,7 @@ struct Context {
   Surface scene_change;
   std::array<Output, RING_SIZE> outputs;
   std::unique_ptr<AmdFlowWorkspace> amd_workspace;
+  std::shared_ptr<AmdFlowPreparation> amd_preparation;
   AmdFlowFallback amd_setup_failure = AmdFlowFallback::NONE;
   camera::FrameId amd_retry_frame;
   ComPtr<ID3D12Fence> amd_retry_fence;
@@ -1386,6 +1435,9 @@ struct Context {
         amd_workspace.reset();
       }
     }
+    if (!amd_requested && amd_preparation != nullptr && amd_preparation->complete.load(std::memory_order_acquire)) {
+      amd_preparation.reset();
+    }
     const bool reset = input.reset || generation != input.source_generation || sequence == 0
                        || input.source_sequence != sequence + 1 || nvof_was_used != use_nvof
                        || (depth_policy.has_value() && (visible != previous_visible || input.color_space != previous_color_space));
@@ -1789,17 +1841,36 @@ struct Context {
             amd_flow.fallback = AmdFlowFallback::RESOURCES_UNAVAILABLE;
           }
           if (amd_flow.fallback == AmdFlowFallback::NONE && amd_workspace == nullptr) {
-            auto workspace = std::unique_ptr<AmdFlowWorkspace>(new (std::nothrow) AmdFlowWorkspace{});
-            amd_setup_failure = AmdFlowFallback::RESOURCES_UNAVAILABLE;
-            if (workspace != nullptr) {
-              workspace->plan = plan;
-              amd_setup_failure = workspace->Initialize(device.Get());
-              if (amd_setup_failure == AmdFlowFallback::NONE) amd_workspace = std::move(workspace);
+            if (asynchronous_receipt || amd_preparation != nullptr) {
+              if (amd_preparation == nullptr) {
+                amd_preparation = AmdFlowPreparation::Start(device.Get(), plan);
+              }
+              if (amd_preparation == nullptr) {
+                amd_setup_failure = AmdFlowFallback::RESOURCES_UNAVAILABLE;
+              } else if (amd_preparation->complete.load(std::memory_order_acquire)) {
+                amd_setup_failure = amd_preparation->fallback;
+                if (amd_setup_failure == AmdFlowFallback::NONE) {
+                  amd_workspace = std::move(amd_preparation->workspace);
+                }
+                amd_preparation.reset();
+              } else {
+                amd_flow.fallback = AmdFlowFallback::SHADERS_PREPARING;
+              }
+            } else {
+              auto workspace = std::unique_ptr<AmdFlowWorkspace>(new (std::nothrow) AmdFlowWorkspace{});
+              amd_setup_failure = AmdFlowFallback::RESOURCES_UNAVAILABLE;
+              if (workspace != nullptr) {
+                workspace->plan = plan;
+                amd_setup_failure = workspace->Initialize(device.Get());
+                if (amd_setup_failure == AmdFlowFallback::NONE) amd_workspace = std::move(workspace);
+              }
             }
             if (amd_setup_failure == AmdFlowFallback::RESOURCES_UNAVAILABLE) {
               amd_retry_frame = {input.source_generation, input.source_sequence};
             }
-            amd_flow.fallback = amd_setup_failure;
+            if (amd_setup_failure != AmdFlowFallback::NONE) {
+              amd_flow.fallback = amd_setup_failure;
+            }
           }
         }
         const bool record_high = amd_flow.fallback == AmdFlowFallback::NONE;

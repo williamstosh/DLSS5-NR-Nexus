@@ -34,6 +34,7 @@ inline constexpr Translation kBg[] = {
     {"Analysis area unsupported for refinement", "Областта за анализ не поддържа уточняване"},
     {"Refinement work budget exceeded", "Лимитът за изчисления при уточняване е надхвърлен"},
     {"High-quality shader unavailable", "Шейдърът за високо качество е недостъпен"},
+    {"Preparing high-quality shaders", "Подготовка на шейдърите за високо качество"},
     {"High-quality resources unavailable", "Ресурсите за високо качество са недостъпни"},
     {"Requested analysis grid unavailable", "Заявената решетка за анализ е недостъпна"},
     {"Source area or domain changed", "Областта или домейнът на източника е променен"},
