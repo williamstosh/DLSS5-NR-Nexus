@@ -4630,8 +4630,10 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       ? std::optional{RequestedTemporalDepthPolicy()} : std::nullopt);
   const bool needs_motion = estimate_nr && (!target.temporal_native_motion
       || (shared_policy_source && !target.temporal_native_current));
-  const bool needs_depth = estimate_nr && (!target.temporal_native_depth
-      || (shared_policy_source && !target.temporal_native_current));
+  const bool needs_depth = (estimate_nr && (!target.temporal_native_depth
+      || (shared_policy_source && !target.temporal_native_current)))
+      || (target.guide_mode == kPresentGuidesRequired && target.temporal_native_motion
+          && target.temporal_native_current && !target.temporal_native_depth);
   const uint64_t source_generation = (target.temporal_source_generation != 0
       ? target.temporal_source_generation : stream.application_output.generation);
   const uint64_t source_sequence = (target.temporal_source_sequence != 0
@@ -4731,7 +4733,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         }
       }
     }
-    source_frame.want_estimated_depth = (estimate_nr || target.temporal_fg_consumer);
+    source_frame.want_estimated_depth = needs_depth || target.temporal_fg_consumer;
     const auto nvof = RequestedTemporalNvof();
     const auto owner = ordinary_present_attempts.find(reinterpret_cast<const void*>(target.ordinary_attempt.owner));
     const bool ordered_source = !base_frame && queue != nullptr && target.ordinary_attempt
@@ -7380,9 +7382,30 @@ inline void RunPresentPath(
                " complete capture instead of waiting for it on the GPU, which would"
                " deadlock both queues (present[in_flight=])");
   }
-  if (guides_mode == kPresentGuidesRequired && (guides == nullptr
-      || (d3d11 ? guides->motion11 == nullptr || guides->depth11 == nullptr
-                 : guides->motion == nullptr || guides->depth == nullptr))) {
+  const bool present_temporal_source = stream.temporal_source_new
+      && temporal_guides::Known(stream.temporal_source.pair.current) && stream.fg_multiplier == 1;
+  const bool native_motion_present = guides != nullptr && (d3d11 ? guides->motion11 != nullptr : guides->motion != nullptr);
+  const bool native_depth_present = guides != nullptr && (d3d11 ? guides->depth11 != nullptr : guides->depth != nullptr);
+  if (guides != nullptr && present_temporal_source) {
+    if (d3d11) {
+      auto* context = reinterpret_cast<IUnknown*>(queue->get_native());
+      const auto source = features.find(guides->source_handle);
+      target.temporal_native_current = guides->output == output && guides->sr_sequence != 0
+          && guides->sr_source.resource == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(back11))
+          && guides->sr_context == renodx::utils::directx::NativeIdentity(context)
+          && guides->sr_configuration == configuration_generation.load(std::memory_order_relaxed)
+          && guides->captured_ns > stream.standalone_source_begin_ns && guides->captured_ns <= stream.application_time_ns
+          && source != features.end() && source->second.source_generation == guides->sr_source.generation
+          && source->second.sr_sequence == guides->sr_sequence;
+    } else {
+      renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
+      target.temporal_native_current = guides == identified.guides
+          || guides == SelectStandaloneNativeGuides(stream, back, native_queue, false);
+    }
+  }
+  const bool required_guides_ready = (comparing_clean_frame ? native_motion_present && native_depth_present
+      : native_motion_present && (present_temporal_source ? target.temporal_native_current : native_depth_present));
+  if (guides_mode == kPresentGuidesRequired && !required_guides_ready) {
     if (comparing_clean_frame) {
       // In flight on a game's other queue is not proof of an untouched
       // presented source. Keep the request armed until that raw frame's
@@ -7406,6 +7429,7 @@ inline void RunPresentPath(
     // has stopped updating SR while it presents a new scene or video.
     guides = nullptr;
     waits.clear();
+    target.temporal_native_current = false;
   }
   const bool new_frame = guides != nullptr && guides->serial != stream.consumed_serial;
   if (present_frames.load() == 1 && guides != nullptr && !new_frame) {
@@ -7572,7 +7596,7 @@ inline void RunPresentPath(
       guides != nullptr ? guides->source_handle : nullptr);
   target.workset_key = reinterpret_cast<const ID3D12Resource*>(&stream);
   const auto& temporal_pair = stream.temporal_source.pair;
-  if (stream.temporal_source_new && temporal_guides::Known(temporal_pair.current) && stream.fg_multiplier == 1) {
+  if (present_temporal_source) {
     target.temporal_source_generation = stream.temporal_epoch;
     target.temporal_source_sequence = temporal_pair.current.source.sequence;
     target.temporal_source_time_ns = stream.application_time_ns;
@@ -7594,26 +7618,9 @@ inline void RunPresentPath(
       target.base_frame.roles = static_cast<uint32_t>(((uint64_t{1} << group.count) - 1) << group.begin);
     }
   }
-  target.temporal_native_motion = guides != nullptr && (d3d11 ? guides->motion11 != nullptr : guides->motion != nullptr);
-  target.temporal_native_depth = guides != nullptr && (d3d11 ? guides->depth11 != nullptr : guides->depth != nullptr);
+  target.temporal_native_motion = guides != nullptr && native_motion_present;
+  target.temporal_native_depth = guides != nullptr && native_depth_present;
   target.temporal_native_depth_source = (guides != nullptr ? guides->native_depth_source : 0);
-  if (guides != nullptr && target.temporal_source_sequence != 0) {
-    if (d3d11) {
-      auto* context = reinterpret_cast<IUnknown*>(queue->get_native());
-      const auto source = features.find(guides->source_handle);
-      target.temporal_native_current = guides->output == output && guides->sr_sequence != 0
-          && guides->sr_source.resource == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(back11))
-          && guides->sr_context == renodx::utils::directx::NativeIdentity(context)
-          && guides->sr_configuration == configuration_generation.load(std::memory_order_relaxed)
-          && guides->captured_ns > stream.standalone_source_begin_ns && guides->captured_ns <= stream.application_time_ns
-          && source != features.end() && source->second.source_generation == guides->sr_source.generation
-          && source->second.sr_sequence == guides->sr_sequence;
-    } else {
-      renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
-      target.temporal_native_current = guides == identified.guides
-          || guides == SelectStandaloneNativeGuides(stream, back, native_queue, false);
-    }
-  }
   std::shared_ptr<const StreamlineCameraFrame> dx11_camera;
   if (d3d11 && target.temporal_xefg_camera && target.temporal_native_depth) {
     const auto* actual_guides = SelectStandaloneNativeGuides(stream, back11,

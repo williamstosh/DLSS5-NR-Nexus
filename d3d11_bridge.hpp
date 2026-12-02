@@ -2164,7 +2164,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       const bool native_motion = native_current && present->temporal_native_motion;
       const bool native_depth = native_current && present->temporal_native_depth;
       const bool needs_motion = estimate_nr && !native_motion;
-      const bool needs_depth = estimate_nr && !native_depth;
+      const bool needs_depth = !native_depth && (estimate_nr
+          || (present != nullptr && present->guide_mode == 1 && native_motion && present->temporal_native_current));
       const auto color_space = (present != nullptr && present->hdr_color_space == reshade::api::color_space::hdr10_pq
           ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
           : present != nullptr && present->hdr_color_space == reshade::api::color_space::scrgb
@@ -2249,7 +2250,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           source_frame.depth_view_offset_x = static_cast<float>(contract.depth_x) / extent.Width;
           source_frame.depth_view_offset_y = static_cast<float>(contract.depth_y) / extent.Height;
         }
-        source_frame.want_estimated_depth = (estimate_nr || present->temporal_fg_consumer);
+        source_frame.want_estimated_depth = needs_depth || present->temporal_fg_consumer;
         const auto nvof = RequestedTemporalNvof();
         if (depth_policy.has_value()) {
           if (!submit_input()) return;
