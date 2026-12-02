@@ -2464,6 +2464,9 @@ inline void CapturePresentGuides(
   const bool identified_sr = successful_dlss_sr && !mixed_predecessor && source != features.end()
       && EditReuseSourceConfirmed(handle, source->second) && source->second.sr_sequence != 0;
   auto capture_output = ResolvePresentSourceOutput(handle, output);
+  const bool dlaa_admitted = identified_sr && native_dlaa_enabled.load(std::memory_order_relaxed) != 0
+      && capture_output && output_framerate::FindPresentColorOwnerForRoute(capture_output)
+      && queue_tracking_active.load(std::memory_order_relaxed) && command_list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT;
   const auto frontend = standalone_xefg_frontend.load(std::memory_order_acquire);
   const bool observe_standalone = identified_sr && frontend != 0 && independent_fg_enabled.load(std::memory_order_relaxed) != 0
       && queue_tracking_active.load(std::memory_order_relaxed)
@@ -2498,7 +2501,7 @@ inline void CapturePresentGuides(
     }
     standalone_admitted = copy_owner != nullptr || owner == output_framerate::FindPresentColorOwnerForRoute(capture_output);
   }
-  if (!nr_enabled && !standalone_admitted) return;
+  if (!nr_enabled && !standalone_admitted && !dlaa_admitted) return;
   if (successful_dlss_sr && output != nullptr) {
     const auto resource = reinterpret_cast<const void*>(output_resource);
     if (!SuppressCommandStateObservation()) {
@@ -2521,7 +2524,7 @@ inline void CapturePresentGuides(
   // here, so the mirror is not also counted as lending its guides.
   const bool nr_output_pass = nr_enabled && output != nullptr && !mixed_predecessor;
   const bool nr_admitted = !nr_output_pass || AdmitOutputPass(output, handle);
-  if (!nr_admitted && !standalone_admitted) return;
+  if (!nr_admitted && !standalone_admitted && !dlaa_admitted) return;
   if (nr_output_pass && nr_admitted) {
     RecordOutputPass(output, handle);
     if (successful_dlss_sr && ObservesPresentBaseFrames() && present_base_capture_active.load(std::memory_order_relaxed)) {
@@ -2744,8 +2747,8 @@ inline void CapturePresentGuides(
     target->sr_configuration = configuration_generation.load(std::memory_order_relaxed);
     target->sr_recording = submission::ObserveRecording(command_list);
     if (target->sr_recording != nullptr && !target->mixed_predecessor
-        && independent_fg_enabled.load(std::memory_order_relaxed) != 0
-        && standalone_xefg_frontend.load(std::memory_order_acquire) != 0) {
+        && (dlaa_admitted || (independent_fg_enabled.load(std::memory_order_relaxed) != 0
+                             && standalone_xefg_frontend.load(std::memory_order_acquire) != 0))) {
       target->observes_scene_writes = InstallMixedPresentCopyHooks(command_list) && InstallPresentSourceHooks(command_list);
       if (target->observes_scene_writes) {
         submission::TrackUse(command_list, target->sr_recording.get());
@@ -2878,8 +2881,9 @@ inline bool CapturePresentGuides11(
   const bool standalone_only = !nr_wants_guides;
   const bool require_owner = standalone_only || require_camera;
   const auto frontend = (require_owner ? standalone_xefg_frontend.load(std::memory_order_acquire) : 0);
-  if (require_owner && (frontend == 0 || sr_attempt.sequence == 0
-                        || independent_fg_enabled.load(std::memory_order_relaxed) == 0)) return false;
+  const bool standalone = frontend != 0 && independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  const bool dlaa = !require_camera && native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
+  if (require_owner && ((!standalone && !dlaa) || sr_attempt.sequence == 0)) return false;
   if (context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED) {
     static bool said = false;  // runtime_mutex
     if (!std::exchange(said, true)) {
@@ -2908,9 +2912,8 @@ inline bool CapturePresentGuides11(
       && EditReuseSourceConfirmed(handle, source->second)
       && source->second.source_generation == sr_attempt.generation && source->second.sr_sequence == sr_attempt.sequence;
   if (require_owner) {
-    const auto owner = output_framerate::MatchNativeSwapchain(frontend);
-    if (!owner || !identified_sr
-        || owner != output_framerate::FindPresentColorOwnerForRoute(capture_output)) return false;
+    const auto owner = output_framerate::FindPresentColorOwnerForRoute(capture_output);
+    if (!owner || !identified_sr || (!dlaa && owner != output_framerate::MatchNativeSwapchain(frontend))) return false;
   }
   D3D11_TEXTURE2D_DESC motion_desc = {};
   D3D11_TEXTURE2D_DESC depth_desc = {};
@@ -4642,16 +4645,17 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   const auto& shared_source = stream.standalone_guides;
   const auto guide_configuration = DeriveFeatureState(&block);
   const auto& early_source = stream.standalone_source;
+  const bool dlaa_source_matches = target.ordinary_attempt && stream.dlaa.owner_attempt == target.ordinary_attempt.serial;
   const bool early_source_matches = early_source.complete_scene && early_source.application_color == backbuffer_identity
       && early_source.source_epoch == source_generation && early_source.source_sequence == source_sequence
-      && stream.application_output == target.adaptive_output
-      && (!stream.dlaa.written || stream.dlaa.owner_attempt != target.ordinary_attempt.serial);
+      && stream.application_output == target.adaptive_output;
   const bool legacy_shared = !shared_source.depth_policy.has_value()
       && native_dlaa_enabled.load(std::memory_order_relaxed) != 0
       && shared_source.guides.width == guide_configuration.input_width
       && shared_source.guides.height == guide_configuration.input_height
       && (guides == nullptr || (guides->motion == nullptr && guides->depth == nullptr));
-  const bool shared_estimate = (legacy_shared || (shared_source.depth_policy.has_value() && early_source_matches))
+  const bool shared_estimate = (legacy_shared || (shared_source.depth_policy.has_value()
+          && (early_source_matches || dlaa_source_matches)))
       && (needs_motion || needs_depth || target.temporal_fg_consumer) && !mixed
       && target.domain == present_restore_scope::Domain::FINAL_PRESENT
       && stream.standalone_submission.queue.Get() == native_queue
@@ -7671,18 +7675,22 @@ inline void RunPresentPath(
     temporal_backend::client::Delivery early_guides;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> early_queue;
     const auto& early = stream.standalone_dx11_early;
-    if ((target.reusable_dx11_neutral_guides || stream.standalone_guides.depth_policy.has_value())
-        && early.shared_with_nr && early.output == output
-        && native_dlaa_enabled.load(std::memory_order_relaxed) == 0
-        && (!stream.dlaa.written || stream.dlaa.owner_attempt != monitor_attempt.serial)
+    const bool native_color_turn = early.shared_with_nr && early.output == output
         && early.source_epoch == target.temporal_source_generation && early.source_sequence == target.temporal_source_sequence
-        && early.application_color == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(back11))
-        && stream.standalone_guides.HasGuides(early.source_epoch, early.source_sequence)) {
+        && early.application_color == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(back11));
+    const bool dlaa_color_turn = monitor_attempt && stream.dlaa.owner_attempt == monitor_attempt.serial
+        && stream.application_output == output;
+    if ((target.reusable_dx11_neutral_guides || stream.standalone_guides.depth_policy.has_value())
+        && (native_color_turn || dlaa_color_turn)
+        && stream.standalone_guides.HasGuides(target.temporal_source_generation, target.temporal_source_sequence)) {
       early_guides = stream.standalone_guides;
       early_queue = stream.standalone_submission.queue;
       target.early_dx11_guides = &early_guides;
       target.early_dx11_guide_queue = early_queue.Get();
-      target.early_dx11_guide_color_space = early.color_space;
+      target.early_dx11_guide_color_space = (native_color_turn ? early.color_space
+          : (temporal_pair.current.encoding == temporal_guides::Encoding::PQ     ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+             : temporal_pair.current.encoding == temporal_guides::Encoding::SCRGB ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                                                                                 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709));
     }
     // The bridge's own run path, with this block for the game's: it takes
     // runtime_mutex itself and may bring the bridge up (DLLs, the Detours

@@ -25035,8 +25035,9 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
   ObserveReleasedD3D12Source(command_list, handle);
   if (!enabled.load()) {
     if (source_scope.owner && handle != nullptr && parameters != nullptr
-        && standalone_xefg_frontend.load(std::memory_order_acquire) != 0
-        && independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+        && (native_dlaa_enabled.load(std::memory_order_relaxed) != 0
+            || (standalone_xefg_frontend.load(std::memory_order_acquire) != 0
+                && independent_fg_enabled.load(std::memory_order_relaxed) != 0))) {
       RuntimeLock lock(runtime_mutex);
       if (CreatedSrHandle(handle)) {
         evaluate_chain.ngx_owned = true;
@@ -25402,8 +25403,9 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
   ObserveReleasedD3D12Source(command_list, handle);
   if (!enabled.load()) {
     if (source_scope.owner && handle != nullptr && parameters != nullptr
-        && standalone_xefg_frontend.load(std::memory_order_acquire) != 0
-        && independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+        && (native_dlaa_enabled.load(std::memory_order_relaxed) != 0
+            || (standalone_xefg_frontend.load(std::memory_order_acquire) != 0
+                && independent_fg_enabled.load(std::memory_order_relaxed) != 0))) {
       RuntimeLock lock(runtime_mutex);
       if (CreatedSrHandle(handle)) {
         evaluate_chain.ngx_owned = true;
@@ -30710,10 +30712,11 @@ inline void ServiceDisabledNr() {
   if (!ReleasePresentPath()) return;
   if (fg_service::HasResources()) return;
   decltype(features) standalone_sources;
-  if (standalone_xefg_frontend.load(std::memory_order_acquire) != 0
-      && independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+  if (native_dlaa_enabled.load(std::memory_order_relaxed) != 0
+      || (standalone_xefg_frontend.load(std::memory_order_acquire) != 0
+          && independent_fg_enabled.load(std::memory_order_relaxed) != 0)) {
     // The game still owns these SR handles. Keep their clock and Create
-    // contract so FG can capture the next success after NR frees its state.
+    // contract so an independent reader can capture the next successful source.
     for (const auto& [handle, feature] : features) {
       if (!CreatedSrHandle(handle) || !EditReuseSourceConfirmed(handle, feature)) continue;
       auto& source = standalone_sources.emplace(handle, create_contracts.at(handle)).first->second;

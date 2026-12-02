@@ -3000,8 +3000,9 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     return result;
   }
   if (!enabled.load()) {
-    if (!captured_camera_guides && standalone_xefg_frontend.load(std::memory_order_acquire) != 0
-        && independent_fg_enabled.load(std::memory_order_relaxed) != 0
+    if (!captured_camera_guides && (native_dlaa_enabled.load(std::memory_order_relaxed) != 0
+        || (standalone_xefg_frontend.load(std::memory_order_acquire) != 0
+            && independent_fg_enabled.load(std::memory_order_relaxed) != 0))
         && sr_attempt.sequence != 0) {
       const BridgeDeviceLock device_lock(context);
       if (device_lock.OwnsSection()) {

@@ -36,6 +36,7 @@ class StandaloneDepthDx11 {
     D3D11_TEXTURE2D_DESC motion_desc{};
     UINT width = 0, height = 0;
     DXGI_FORMAT stage_format = DXGI_FORMAT_UNKNOWN;
+    bool depth_stencil = false;
     uint64_t ready_value = 0, done_value = 0;
     bool write_unfenced = false, read_unfenced = false;
     std::shared_ptr<DepthSlotDx11> next_retired;
@@ -196,8 +197,8 @@ class StandaloneDepthDx11 {
 
     D3D11_TEXTURE2D_DESC desc{};
     depth->GetDesc(&desc);
-    if ((desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) == 0
-        || desc.SampleDesc.Count != 1 || desc.ArraySize != 1 || desc.MipLevels != 1) return {};
+    if (desc.SampleDesc.Count != 1 || desc.ArraySize != 1 || desc.MipLevels != 1) return {};
+    const bool depth_stencil = (desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0;
     DXGI_FORMAT stage_format;
     DXGI_FORMAT srv_format;
     switch (desc.Format) {
@@ -220,6 +221,12 @@ class StandaloneDepthDx11 {
       case DXGI_FORMAT_R16_TYPELESS:
         stage_format = DXGI_FORMAT_R16_TYPELESS;
         srv_format = DXGI_FORMAT_R16_UNORM;
+        break;
+      case DXGI_FORMAT_R32_FLOAT:
+      case DXGI_FORMAT_R16_FLOAT:
+      case DXGI_FORMAT_R16_UNORM:
+        if (depth_stencil) return {};
+        stage_format = srv_format = desc.Format;
         break;
       default: return {};
     }
@@ -248,7 +255,8 @@ class StandaloneDepthDx11 {
             && written != UINT64_MAX && written >= slot->ready_value && read != UINT64_MAX && read >= slot->done_value
             && slot->device11.Get() == device11
             && slot->context11.Get() == context11 && slot->device12.Get() == device12 && slot->queue12.Get() == queue12
-            && slot->width == desc.Width && slot->height == desc.Height && slot->stage_format == stage_format) {
+            && slot->width == desc.Width && slot->height == desc.Height && slot->stage_format == stage_format
+            && slot->depth_stencil == depth_stencil) {
           reusable = &slot;
         }
       }
@@ -296,11 +304,12 @@ class StandaloneDepthDx11 {
       next->width = desc.Width;
       next->height = desc.Height;
       next->stage_format = stage_format;
+      next->depth_stencil = depth_stencil;
 
       D3D11_TEXTURE2D_DESC stage_desc{
           .Width = desc.Width, .Height = desc.Height, .MipLevels = 1, .ArraySize = 1, .Format = stage_format,
           .SampleDesc = desc.SampleDesc, .Usage = D3D11_USAGE_DEFAULT,
-          .BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE};
+          .BindFlags = UINT{D3D11_BIND_SHADER_RESOURCE} | (depth_stencil ? UINT{D3D11_BIND_DEPTH_STENCIL} : 0u)};
       const D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{
           .Format = srv_format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = {.MipLevels = 1}};
       if (FAILED(context11->QueryInterface(IID_PPV_ARGS(&next->context11)))

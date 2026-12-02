@@ -57,6 +57,8 @@ struct PresentRecordDx12 {
   bool needs_resolution = false;
   bool recorded_rgb = false;
   bool experimental_zero_jitter = false;
+  ID3D12Resource* bound_depth = nullptr;
+  uint32_t depth_x = 0, depth_y = 0;
 };
 
 namespace internal {
@@ -152,8 +154,7 @@ class PresentDx12 {
         || guides->source_generation != source->source_generation || guides->source_sequence != source->source_sequence) {
       return {.status = {.result = Result::BUSY, .reason = "current_guides_not_ready"}};
     }
-    const bool has_native_motion = source->native_motion != nullptr && (!source->motion_includes_jitter || (source->native_jitter_known && std::isfinite(source->native_jitter_u) && std::isfinite(source->native_jitter_v)));
-    if (input.estimated_motion == EstimatedMotionDx12::NONE || has_native_motion) {
+    if (input.estimated_motion == EstimatedMotionDx12::NONE || guides->motion == source->native_motion) {
       return {.status = {.result = Result::UNSUPPORTED, .reason = "motion_is_not_nexus_estimated"}};
     }
     const bool measured_jitter = input.jitter == FrameJitterDx12::MEASURED;
@@ -306,7 +307,12 @@ class PresentDx12 {
                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     Transition(commands, output_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    const auto evaluated = context_->Record({.commands = commands, .queue = input.queue, .color = (prepare_color ? color_.Get() : source->color), .motion = (expand_guides ? motion_.Get() : guides->motion), .depth = (expand_guides ? depth_.Get() : guides->depth), .output = output_.Get(), .generation = slot.generation, .sequence = slot.sequence, .recording = input.recording, .color_x = (prepare_color ? 0u : shape.x), .color_y = (prepare_color ? 0u : shape.y), .motion_x = (expand_guides ? 0u : shape.x), .motion_y = (expand_guides ? 0u : shape.y), .depth_x = (expand_guides ? 0u : shape.x), .depth_y = (expand_guides ? 0u : shape.y), .motion_scale_x = static_cast<float>(source_width), .motion_scale_y = static_cast<float>(desc.Height), .jitter_x = (measured_jitter ? input.jitter_x : 0.f), .jitter_y = (measured_jitter ? input.jitter_y : 0.f), .delta_ms = input.delta_ms, .reset = source->reset || input.estimated_motion != last_estimated_motion_});
+    // The shared producer exports synthesized and native-normalized depth
+    // in the near-one convention used by this Feature.
+    auto* bound_depth = (expand_guides ? depth_.Get() : guides->depth);
+    const auto depth_x = (expand_guides ? 0u : shape.x);
+    const auto depth_y = (expand_guides ? 0u : shape.y);
+    const auto evaluated = context_->Record({.commands = commands, .queue = input.queue, .color = (prepare_color ? color_.Get() : source->color), .motion = (expand_guides ? motion_.Get() : guides->motion), .depth = bound_depth, .output = output_.Get(), .generation = slot.generation, .sequence = slot.sequence, .recording = input.recording, .color_x = (prepare_color ? 0u : shape.x), .color_y = (prepare_color ? 0u : shape.y), .motion_x = (expand_guides ? 0u : shape.x), .motion_y = (expand_guides ? 0u : shape.y), .depth_x = depth_x, .depth_y = depth_y, .motion_scale_x = static_cast<float>(source_width), .motion_scale_y = static_cast<float>(desc.Height), .jitter_x = (measured_jitter ? input.jitter_x : 0.f), .jitter_y = (measured_jitter ? input.jitter_y : 0.f), .delta_ms = input.delta_ms, .reset = source->reset || input.estimated_motion != last_estimated_motion_});
     slot.sdk_recorded = context_->pending == input.recording;
     const std::array prepared{color_.Get(), motion_.Get(), depth_.Get()};
     for (auto* image : prepared) Transition(commands, image, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -351,7 +357,9 @@ class PresentDx12 {
     }
     Transition(commands, source->color, D3D12_RESOURCE_STATE_RENDER_TARGET, source->color_state);
     slot.rgb_recorded = true;
-    return {.status = evaluated, .needs_resolution = true, .recorded_rgb = true, .experimental_zero_jitter = input.jitter == FrameJitterDx12::EXPERIMENTAL_ZERO};
+    return {.status = evaluated, .needs_resolution = true, .recorded_rgb = true,
+            .experimental_zero_jitter = input.jitter == FrameJitterDx12::EXPERIMENTAL_ZERO,
+            .bound_depth = bound_depth, .depth_x = depth_x, .depth_y = depth_y};
   }
 
   // Feed the actual owner Signal after ExecuteCommandLists. This private

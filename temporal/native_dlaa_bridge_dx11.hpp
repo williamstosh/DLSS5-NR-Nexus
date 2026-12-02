@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 #include "../temporal_client.hpp"
@@ -34,7 +35,7 @@ struct BridgeInputDx11 {
   bool (*same_device)(ID3D11Device*, ID3D11Device*) noexcept = nullptr;
   // Only scene metadata is taken from this frame. The same typed shared
   // twin is the producer color and the live SDK color target.
-  // Optional already-verified native depth stays owned and ordered by the
+  // Optional verified D12 native guides stay owned and ordered by the
   // caller until this transfer's actual D12 completion.
   temporal_backend::FrameDx12 frame;
   temporal_backend::Shader guides_shader;
@@ -45,6 +46,7 @@ struct BridgeInputDx11 {
   const temporal_backend::client::SceneEditDx12* edit = nullptr;
   // Set by edit->settle only after a real SDK color submission and its proof.
   const bool* edit_committed = nullptr;
+  std::optional<temporal_backend::DepthPolicy> depth_policy;
 };
 
 struct BridgeResultDx11 {
@@ -163,7 +165,6 @@ class BridgeDx11 {
     frame.commands = nullptr;
     frame.color = color12_.Get();
     frame.color_state = D3D12_RESOURCE_STATE_COMMON;
-    frame.native_motion = nullptr;
 
     const D3D11_BOX active{.left = frame.visible_x, .top = frame.visible_y, .front = 0, .right = frame.visible_x + visible_width, .bottom = frame.visible_y + visible_height, .back = 1};
     // The estimator can sample near the active edge. Give it the current
@@ -191,7 +192,8 @@ class BridgeDx11 {
     BridgeResultDx11 result{.consumed_value = endpoint.value};
     try {
       result.guides_submitted = input.submission->Submit(endpoint.queue, frame, input.guides_shader, input.delivery,
-                                                         endpoint.input12, endpoint.value, nullptr, input.nvof, nullptr, input.edit, input.amd_settings);
+          endpoint.input12, endpoint.value, nullptr, input.nvof, nullptr, input.edit, input.amd_settings,
+          nullptr, nullptr, false, false, input.depth_policy);
     } catch (...) {
       // The D11 write already exists. Retire its true input fence before
       // reusing the twin even when preparation or its split NVOF copy fails.

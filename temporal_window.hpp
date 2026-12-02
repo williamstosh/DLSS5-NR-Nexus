@@ -127,8 +127,9 @@ inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const
 }
 
 inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream, IUnknown* color,
-                                                   IUnknown* queue, bool d3d11) {
-  if (!stream.temporal_fg_owner || !stream.standalone_source.complete_scene || color == nullptr || queue == nullptr) return nullptr;
+                                                   IUnknown* queue, bool d3d11, bool dlaa_source = false) {
+  if ((!stream.temporal_fg_owner && !dlaa_source) || !stream.standalone_source.complete_scene
+      || color == nullptr || queue == nullptr) return nullptr;
   const auto resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color));
   PresentGuideSet* selected = nullptr;
   for (auto& candidate : present_guide_sets) {
@@ -661,7 +662,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           guide_context, &stream.temporal_media_route);
     }
     const auto sequence = stream.temporal_source.pair.current.source.sequence;
-    if (stream.temporal_fg_owner && stream.temporal_source_new && !stream.temporal_media_source.associated) {
+    if ((stream.temporal_fg_owner || dlaa_consumer) && stream.temporal_source_new && !stream.temporal_media_source.associated) {
       const auto owner = ordinary_present_attempts.find(swapchain);
       const bool complete = (api == reshade::api::device_api::d3d11
           ? full_dx11_pre_effects_event
@@ -1058,7 +1059,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       .source_generation = stream.temporal_epoch, .source_sequence = sequence, .reset = !pair.continuous,
       .visible_x = pair.current.region.x, .visible_y = pair.current.region.y,
       .visible_width = pair.current.region.width, .visible_height = pair.current.region.height};
-  auto* native_guides = (!bridged ? SelectStandaloneNativeGuides(stream, color, native_queue, false) : nullptr);
+  auto* native_guides = (!bridged ? SelectStandaloneNativeGuides(stream, color, native_queue, false, before_nr) : nullptr);
   // A failed late NR receipt cannot show that the application color was
   // untouched. Start estimation only at an entry that owns the unedited S.
   const bool virtual_view = xefg && !bridged && (early_guides || before_nr) && native_guides == nullptr
@@ -1225,7 +1226,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
                  .interval_ms = stream.application_interval_ms, .color_space = dlaa_color_space};
     edit = {.context = &edit_turn,
         .record = +[](void* context, ID3D12CommandQueue* owner, const temporal_backend::FrameDx12& source,
-                      const temporal_backend::OutputDx12& guides, temporal_backend::MotionSourceDx12 provenance) noexcept {
+                      const temporal_backend::OutputDx12& guides, temporal_backend::MotionSourceDx12 provenance,
+                      temporal_backend::client::DepthBindingDx12) noexcept {
           auto& turn = *static_cast<EditTurn*>(context);
           auto& stream = *turn.stream;
           const auto motion = (provenance == temporal_backend::MotionSourceDx12::AMD_ESTIMATED ? native_dlaa::EstimatedMotionDx12::AMD
@@ -1286,10 +1288,10 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         nullptr, 0, nullptr, RequestedTemporalNvof(),
         (xefg && !virtual_view && !stream.temporal_media_source.associated ? &kStandaloneCameraShader : nullptr),
         (before_nr ? &edit : nullptr), RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, &read_point,
-        false, false, (before_nr ? std::nullopt : std::optional{RequestedTemporalDepthPolicy()}));
+        false, false, RequestedTemporalDepthPolicy());
     if (submitted && before_nr && stream.dlaa.written
         && stream.standalone_guides.HasGuides(frame.source_generation, frame.source_sequence)) {
-      stream.prepared_dlaa_amd_analysis = stream.standalone_guides.amd_analysis;
+      stream.prepared_dlaa_amd_analysis = stream.standalone_guides.scene_edit_amd_analysis;
     }
     if (native_guides != nullptr && private_guides == nullptr && read_point) {
       native_guides->standalone_readers.emplace_back(std::move(read_point.fence), read_point.value);
@@ -1334,7 +1336,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   const InjectedCommandScope injected;
   auto& dlaa = stream.dlaa;
   dlaa.output->preparation.Submit(bridge.queue);
-  const auto result = dlaa.output->bridge_dx11.Submit(
+  const auto submit_bridge = [&] { return dlaa.output->bridge_dx11.Submit(
       {.bridge = {.context = bridge.context11, .queue = bridge.queue, .input11 = bridge.fence_in11,
                   .input12 = bridge.fence_in12, .done11 = bridge.fence_done11, .done12 = bridge.fence_done12,
                   .value = bridge_submitted_value.load(std::memory_order_relaxed) + 1},
@@ -1346,13 +1348,67 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
        .guides_shader = {.data = __temporal_guides.data(), .size = __temporal_guides.size()},
        .nvof = RequestedTemporalNvof(), .amd_settings = RequestedAmdAnalysisSettings(),
        .submission = &stream.standalone_submission, .delivery = &stream.standalone_guides,
-       .edit = &edit, .edit_committed = &dlaa.written},
+       .edit = &edit, .edit_committed = &dlaa.written, .depth_policy = RequestedTemporalDepthPolicy()},
       CreateSharedTwin,
-      [&](auto&& deliver) { return fg::xefg::WithOrdinaryPresentCommit(access, deliver); });
+      [&](auto&& deliver) { return fg::xefg::WithOrdinaryPresentCommit(access, deliver); }); };
+  native_dlaa::BridgeResultDx11 result;
+  bool submitted_with_native = false;
+  const auto* captured = SelectStandaloneNativeGuides(stream, color11, NativeIdentity(dx11), true, true);
+  if (captured != nullptr && captured->depth11 != nullptr) {
+    if (stream.standalone_depth11 == nullptr) {
+      stream.standalone_depth11 = std::make_unique<temporal_backend::StandaloneDepthDx11>(
+          std::span{reinterpret_cast<const std::byte*>(__bridge_depth.data()), __bridge_depth.size()},
+          &renodx::utils::directx::SameNativeObject);
+    }
+    auto native = stream.standalone_depth11->Capture(bridge.device11_base, dx11, bridge.device12, bridge.queue,
+        captured->depth11, frame.source_generation, frame.source_sequence, captured->motion11);
+    if (native) {
+      auto* native_motion = native.Motion12();
+      native.SubmitRead([&](ID3D12Resource* depth) {
+        const auto& contract = captured->contract;
+        const auto extent = depth->GetDesc();
+        frame.native_depth = depth;
+        frame.native_depth_inverted = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
+        frame.depth_view_scale_x = static_cast<float>(contract.input_width) / extent.Width;
+        frame.depth_view_scale_y = static_cast<float>(contract.input_height) / extent.Height;
+        frame.depth_view_offset_x = static_cast<float>(contract.depth_x) / extent.Width;
+        frame.depth_view_offset_y = static_cast<float>(contract.depth_y) / extent.Height;
+        frame.native_jitter_known = contract.has_jitter && contract.input_width != 0 && contract.input_height != 0;
+        if (frame.native_jitter_known) {
+          frame.native_jitter_u = contract.jitter_x / contract.input_width;
+          frame.native_jitter_v = contract.jitter_y / contract.input_height;
+        }
+        if (native_motion != nullptr) {
+          const auto motion = native_motion->GetDesc();
+          D3D11_TEXTURE2D_DESC color_desc{};
+          color11->GetDesc(&color_desc);
+          const bool low_resolution = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+          const float mv_width = static_cast<float>(low_resolution ? contract.input_width : color_desc.Width);
+          const float mv_height = static_cast<float>(low_resolution ? contract.input_height : color_desc.Height);
+          frame.native_motion = native_motion;
+          frame.motion_view_scale_x = mv_width / motion.Width;
+          frame.motion_view_scale_y = mv_height / motion.Height;
+          frame.motion_view_offset_x = static_cast<float>(contract.motion_x) / motion.Width;
+          frame.motion_view_offset_y = static_cast<float>(contract.motion_y) / motion.Height;
+          frame.motion_to_uv_x = contract.motion_scale_x / mv_width;
+          frame.motion_to_uv_y = contract.motion_scale_y / mv_height;
+          frame.motion_includes_jitter = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+        }
+        submitted_with_native = true;
+        result = submit_bridge();
+        if (result.guides_submitted) {
+          stream.standalone_guides.native_depth_source = captured->native_depth_source;
+        }
+      });
+    }
+  }
+  if (!submitted_with_native) {
+    result = submit_bridge();
+  }
   const bool performed_sdk_edit = dlaa.written;
   dlaa.written = result.written;
   if (result.written && stream.standalone_guides.HasGuides(frame.source_generation, frame.source_sequence)) {
-    stream.prepared_dlaa_amd_analysis = stream.standalone_guides.amd_analysis;
+    stream.prepared_dlaa_amd_analysis = stream.standalone_guides.scene_edit_amd_analysis;
   }
   if (result.written || !result.guides_submitted || performed_sdk_edit) {
     dlaa.status = result.status;
