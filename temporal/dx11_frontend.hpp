@@ -97,6 +97,98 @@ struct CopySlot {
   uint64_t completed = 0;
 };
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+class BaseGpuTiming {
+ public:
+  enum Point : size_t { PackBegin, PackEnd, BaseBegin, BaseEnd, Count };
+
+  bool Begin(ID3D11Device* device, ID3D11DeviceContext* context, uint64_t frontend,
+             uint64_t generation, uint64_t attempt) noexcept {
+    if (!Enabled()) return false;
+    Cancel(context);
+    if (pending_ && !Retire(context, attempt)) return false;
+    if (attempt % 16 != 0) return false;
+    if (disjoint_ == nullptr && !Allocate(device)) return false;
+    frontend_ = frontend;
+    generation_ = generation;
+    attempt_ = attempt;
+    ready_ = 0;
+    recording_ = true;
+    context->Begin(disjoint_.Get());
+    Mark(context, PackBegin);
+    return true;
+  }
+
+  bool Matches(uint64_t generation, uint64_t attempt) const noexcept {
+    return recording_ && generation_ == generation && attempt_ == attempt;
+  }
+
+  void Mark(ID3D11DeviceContext* context, Point point) noexcept {
+    context->End(ticks_[point].Get());
+  }
+
+  void Close(ID3D11DeviceContext* context, uint64_t ready = 0) noexcept {
+    context->End(disjoint_.Get());
+    ready_ = ready;
+    recording_ = false;
+    pending_ = true;
+  }
+
+  void Cancel(ID3D11DeviceContext* context) noexcept {
+    if (recording_) Close(context);
+  }
+
+ private:
+  static bool Enabled() noexcept {
+    static const bool requested = [] {
+      wchar_t flag[2]{};
+      return GetEnvironmentVariableW(L"NR_NEXUS_DEV_DX11_S_TO_B", flag, 2) == 1 && flag[0] == L'1';
+    }();
+    return requested && xefg_stage_timing::Enabled();
+  }
+
+  bool Allocate(ID3D11Device* device) noexcept {
+    const D3D11_QUERY_DESC timestamp{.Query = D3D11_QUERY_TIMESTAMP};
+    for (auto& query : ticks_) {
+      if (query == nullptr && FAILED(device->CreateQuery(&timestamp, &query))) return false;
+    }
+    const D3D11_QUERY_DESC disjoint{.Query = D3D11_QUERY_TIMESTAMP_DISJOINT};
+    return SUCCEEDED(device->CreateQuery(&disjoint, &disjoint_));
+  }
+
+  bool Retire(ID3D11DeviceContext* context, uint64_t attempt) noexcept {
+    if (attempt <= attempt_ || attempt - attempt_ < 4) return false;
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT calibration{};
+    constexpr auto flags = D3D11_ASYNC_GETDATA_DONOTFLUSH;
+    auto status = context->GetData(disjoint_.Get(), &calibration, sizeof(calibration), flags);
+    if (status == S_FALSE) return false;
+    if (status == S_OK && !calibration.Disjoint && calibration.Frequency != 0 && ready_ != 0) {
+      std::array<uint64_t, Count> values{};
+      for (size_t i = 0; i < values.size(); ++i) {
+        status = context->GetData(ticks_[i].Get(), &values[i], sizeof(values[i]), flags);
+        if (status == S_FALSE) return false;
+        if (status != S_OK) break;
+      }
+      if (status == S_OK && std::is_sorted(values.begin(), values.end())) {
+        TraceLoggingWrite(xefg_stage_timing::Provider(), "Dx11BaseGpuStages", TraceLoggingLevel(5),
+            TraceLoggingUInt64(frontend_, "Frontend"), TraceLoggingUInt64(generation_, "Generation"),
+            TraceLoggingUInt64(attempt_, "Attempt"), TraceLoggingUInt64(ready_, "BaseReadyValue"),
+            TraceLoggingUInt64(calibration.Frequency, "Frequency"),
+            TraceLoggingUInt64(values[PackBegin], "PackBegin"), TraceLoggingUInt64(values[PackEnd], "PackEnd"),
+            TraceLoggingUInt64(values[BaseBegin], "BaseBegin"), TraceLoggingUInt64(values[BaseEnd], "BaseEnd"));
+      }
+    }
+    pending_ = false;
+    return true;
+  }
+
+  ComPtr<ID3D11Query> disjoint_;
+  std::array<ComPtr<ID3D11Query>, Count> ticks_;
+  uint64_t frontend_ = 0, generation_ = 0, attempt_ = 0, ready_ = 0;
+  bool recording_ = false, pending_ = false;
+};
+#endif
+
 class FrameLatencyBridge {
   std::shared_mutex mutex;
   std::shared_mutex source_mutex;
@@ -389,6 +481,9 @@ class Frontend final : public IDXGISwapChain4 {
   ComPtr<IDXGISwapChain4> physical;
   std::optional<FrameLatencyBridge> frame_latency_bridge;
   VisibleDisplayCadence display_cadence;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  BaseGpuTiming base_gpu_timing;
+#endif
 
  public:
   HRESULT initialization = E_FAIL;
@@ -620,6 +715,9 @@ class Frontend final : public IDXGISwapChain4 {
   }
 
   void ClearApplicationAttempt() {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    base_gpu_timing.Cancel(context11.Get());
+#endif
     if (pending) ++application_attempt;
     host_gui_draw_attempt = 0;
     host_gui_attempt = 0;
@@ -862,6 +960,9 @@ class Frontend final : public IDXGISwapChain4 {
     frame_latency_bridge.reset();
     display_cadence.Stop();
     ConfigureCallbacks({});
+#if defined(NR_NEXUS_DEV_CONTROL)
+    base_gpu_timing.Cancel(context11.Get());
+#endif
     const auto drained = WaitForCopies();
     if (FAILED(drained) && SUCCEEDED(device12->GetDeviceRemovedReason())) {
       // Keep live GPU operands owned if even teardown cannot establish a queue tail.
@@ -1063,7 +1164,15 @@ class Frontend final : public IDXGISwapChain4 {
     if (ffx) {
       CopyUnpredicated(host_gui_layer.image11.Get(), layer);
     } else {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const bool sample_pack = host_gui_reads_end_in_prepare && !host_gui_needs_clean_scene
+                               && base_gpu_timing.Begin(device11.Get(), context11.Get(), reinterpret_cast<uintptr_t>(this),
+                                                       generation, application_attempt);
+#endif
       DrawColor(host_gui_layer, host_gui_input_view.Get(), 0, nullptr);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (sample_pack) base_gpu_timing.Mark(context11.Get(), BaseGpuTiming::PackEnd);
+#endif
     }
     host_gui_attempt = application_attempt;
     return true;
@@ -1111,6 +1220,9 @@ class Frontend final : public IDXGISwapChain4 {
     bool retain_source = pending || (flags & DXGI_PRESENT_TEST) != 0;
     const auto settle_frame = [&](int*) {
       std::unique_lock lock(frame_mutex);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (base_gpu_timing.Matches(generation, application_attempt)) base_gpu_timing.Close(context11.Get());
+#endif
       if (!retain_source) {
         ++application_attempt;
         pre_effects_attempt = 0;
@@ -1264,6 +1376,11 @@ class Frontend final : public IDXGISwapChain4 {
                   && parameters->pDirtyRects[0].top == 0
                   && parameters->pDirtyRects[0].right == static_cast<LONG>(description.Width)
                   && parameters->pDirtyRects[0].bottom == static_cast<LONG>(description.Height))));
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const bool sample_base = !partial && host_gui_attempt == application_attempt
+                               && base_gpu_timing.Matches(generation, application_attempt);
+      if (sample_base) base_gpu_timing.Mark(context11.Get(), BaseGpuTiming::BaseBegin);
+#endif
       {
         const UnpredicatedCopies copies(context11.Get());
         if (sequence_color != nullptr) {
@@ -1309,7 +1426,13 @@ class Frontend final : public IDXGISwapChain4 {
         }
       }
       const auto next_ready = ready_value + 1;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (sample_base) base_gpu_timing.Mark(context11.Get(), BaseGpuTiming::BaseEnd);
+#endif
       if (const auto result = context11->Signal(ready11.Get(), next_ready); FAILED(result)) return result;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (sample_base) base_gpu_timing.Close(context11.Get(), next_ready);
+#endif
       ready_value = next_ready;
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (timing != nullptr) {
