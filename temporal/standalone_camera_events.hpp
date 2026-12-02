@@ -347,7 +347,8 @@ inline bool OnDraw(api::command_list* list, uint32_t count, uint32_t instances, 
     if (id == 0) return;
     const auto expected = observer.ImmediateBindings(id);
     if (!expected) {
-      observer.DrawGeometry(id);
+      const Observer::ImmediateDrawBindings inactive;
+      observer.DrawGeometry(id, nullptr, false, &inactive);
       return;
     }
 
@@ -372,17 +373,17 @@ inline bool OnDraw(api::command_list* list, uint32_t count, uint32_t instances, 
     }
     surface.viewport = {viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height,
                         viewport.MinDepth, viewport.MaxDepth};
-    if (expected->empty()) {
-      observer.DrawGeometry(id, &surface);
+    if (expected->ranges.empty()) {
+      observer.DrawGeometry(id, &surface, false, &*expected);
       return;
     }
 
     Microsoft::WRL::ComPtr<ID3D11DeviceContext1> ranged;
     if (FAILED(native->QueryInterface(IID_PPV_ARGS(&ranged)))) {
-      observer.DrawGeometry(id, &surface, true);
+      observer.DrawGeometry(id, &surface, true, &*expected);
       return;
     }
-    const bool verified = std::ranges::all_of(*expected, [&ranged](const BindingLocation& binding) {
+    const bool verified = std::ranges::all_of(expected->ranges, [&ranged](const BindingLocation& binding) {
       Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
       UINT first = 0, count = 0;
       switch (static_cast<api::shader_stage>(binding.stages)) {
@@ -408,7 +409,7 @@ inline bool OnDraw(api::command_list* list, uint32_t count, uint32_t instances, 
       if (binding.offset >= desc.ByteWidth) return false;
       return std::min(static_cast<uint64_t>(count) * 16, static_cast<uint64_t>(desc.ByteWidth - binding.offset)) == binding.size;
     });
-    observer.DrawGeometry(id, &surface, !verified);
+    observer.DrawGeometry(id, &surface, !verified, &*expected);
   });
   return false;
 }

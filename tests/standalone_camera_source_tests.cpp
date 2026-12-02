@@ -281,7 +281,7 @@ void TestD11DepthOnlyObservation() {
   observe.DrawGeometry(LIST);
   const auto depth_only = observe.SealFrame(token, Target(4));
   const auto diagnostics = observe.Diagnostics(SOURCE);
-  Check(skipped && skipped->empty() && diagnostics.provenance.scanned_windows == 0 && diagnostics.bound_draw_states == 0,
+  Check(skipped && skipped->ranges.empty() && diagnostics.provenance.scanned_windows == 0 && diagnostics.bound_draw_states == 0,
         "depth observation does not verify constant bindings or scan matrices");
   Check(depth_only && depth_only->surface.depth_resource == MAIN_DEPTH && depth_only->surface.viewport == MAIN_VIEW,
         "the same draw proves depth for an explicit source");
@@ -295,12 +295,45 @@ void TestD11DepthOnlyObservation() {
   const auto preceding = fixture.Capture(6, 0.30f);
   const auto next = fixture.Capture(7, 0.52f);
   const auto resumed_tracks = Tracks(0.30f, 0.52f, true, false);
-  Check(resumed && resumed->size() == 2 && from_retained_bytes
+  Check(resumed && resumed->ranges.size() == 2 && from_retained_bytes
             && observe.ValidateCompleted({preceding, next, resumed_tracks, true}),
         "a later native pair validates using the still-current binding bytes");
   const auto restored = observe.FreezeSnapshot(next);
   Check(restored && restored->view == View(0.52f) && restored->projection == Projection(true, false, false),
         "native observation resumes with current matrices");
+}
+
+void TestD11MatrixObservationBoundaries() {
+  D11Fixture fixture;
+  auto& observe = fixture.observer;
+  fixture.Capture(1, 0.02f);
+  const auto token = observe.Activate(SOURCE, false);
+  const auto depth_only = observe.ImmediateBindings(LIST);
+  observe.BeginDx11MatrixObservation(OTHER_QUEUE.device + 1);
+  const auto unrelated = observe.ImmediateBindings(LIST);
+  Check(unrelated && unrelated->ranges.empty(), "another device cannot enable matrix capture");
+  observe.BeginDx11MatrixObservation(SOURCE.device);
+  const auto first_geometry = observe.ImmediateBindings(LIST);
+  Check(first_geometry && first_geometry->token == token && first_geometry->ranges.size() == 2,
+        "native creation restores full capture before its first draw");
+  if (!depth_only || !first_geometry) return;
+  const camera::Surface verified{.depth_view = MAIN_DSV, .depth_resource = MAIN_DEPTH, .viewport = MAIN_VIEW};
+  observe.DrawGeometry(LIST, &verified, false, &*depth_only);
+  const auto depth_on_transition = observe.SealFrame(token, Target(2));
+  Check(depth_on_transition && observe.Diagnostics(SOURCE).provenance.bindings_unproven,
+        "racing activation preserves depth without claiming unverified matrices");
+
+  const auto late_token = observe.Activate(SOURCE, false);
+  observe.DrawGeometry(LIST, &verified);
+  observe.BeginDx11MatrixObservation(SOURCE.device);
+  const auto late = observe.ImmediateBindings(LIST);
+  Check(late && late->ranges.empty() && observe.SealFrame(late_token, Target(3)),
+        "creation after a draw leaves its interval in depth-only mode");
+
+  const auto fresh = observe.Activate(SOURCE);
+  observe.DrawGeometry(LIST, &verified, false, &*first_geometry);
+  Check(!observe.SealFrame(fresh, Target(4)) && observe.Diagnostics(SOURCE).status == camera::CaptureStatus::INCOMPLETE,
+        "a changed interval cannot use an earlier binding proof");
 }
 
 void TestDrawSelectionAndPhase() {
@@ -1376,6 +1409,7 @@ int main() {
   TestExplicitViewHandedness();
   TestD11Immediate();
   TestD11DepthOnlyObservation();
+  TestD11MatrixObservationBoundaries();
   TestDrawSelectionAndPhase();
   TestAlternatingDepthAttachments();
   TestZeroCandidateProvenance();

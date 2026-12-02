@@ -3063,6 +3063,11 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeature11Slot(
   Microsoft::WRL::ComPtr<IUnknown> device11_identity = renodx::utils::directx::NativeIdentity(device11.Get());
   RuntimeLock lock(runtime_mutex);
   RegisterCreatedFeatureLocked(*output_handle, feature, &view, device11_identity.Get());
+  if (feature == kFeatureDlss || feature == kFeatureDlssd) {
+    auto* native = device11.Get();
+    renodx::utils::directx::NativeFromReShadeProxy(&native);
+    temporal_backend::standalone_camera_source::observer.BeginDx11MatrixObservation(reinterpret_cast<uintptr_t>(native));
+  }
   return result;
 }
 

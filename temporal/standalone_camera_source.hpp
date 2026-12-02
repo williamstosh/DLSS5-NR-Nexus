@@ -428,6 +428,16 @@ struct Queue {
   uint32_t d11_unproven_secondary_executes = 0, replayed_list_budget_hits = 0;
   uint32_t summary_budget_hits = 0;
   FrameDiagnostics diagnostics;
+
+  void SetMatrixObservation(bool enabled) {
+    if (observe_matrices == enabled) return;
+    history.clear();
+    seeds.clear();
+    seed_viewport.reset();
+    lock.reset();
+    validated = {};
+    observe_matrices = enabled;
+  }
 };
 
 struct Device {
@@ -490,14 +500,7 @@ class Observer {
     if (queue.source != source || queue.token != 0) {
       queue = {.source = source};
     }
-    if (queue.observe_matrices != observe_matrices) {
-      queue.history.clear();
-      queue.seeds.clear();
-      queue.seed_viewport.reset();
-      queue.lock.reset();
-      queue.validated = {};
-      queue.observe_matrices = observe_matrices;
-    }
+    queue.SetMatrixObservation(observe_matrices);
     queue.surfaces.clear();
     queue.indirect_surfaces.clear();
     queue.incomplete = false;
@@ -512,6 +515,17 @@ class Observer {
     queue.token = ++serial_;
     enabled_.store(true, std::memory_order_release);
     return queue.token;
+  }
+
+  void BeginDx11MatrixObservation(uint64_t device) {
+    if (!Enabled()) return;
+    const internal::ObservationLock lock(mutex_);
+    for (auto& [_, queue] : queues_) {
+      if (queue.source.device == device && queue.token != 0 && !queue.incomplete
+          && queue.draw_state_high_water == 0 && queue.indirect_surfaces.empty()) {
+        queue.SetMatrixObservation(true);
+      }
+    }
   }
 
   bool Enabled() const noexcept { return enabled_.load(std::memory_order_acquire); }
@@ -1028,25 +1042,32 @@ class Observer {
   }
   // The D3D11 immediate context can swap pipeline state without a ReShade
   // binding event. Its draw callback verifies the nominated ranges natively.
-  std::optional<std::vector<BindingLocation>> ImmediateBindings(uint64_t list) const {
+  struct ImmediateDrawBindings {
+    uint64_t token = 0;
+    bool observe_matrices = false;
+    std::vector<BindingLocation> ranges;
+  };
+
+  std::optional<ImmediateDrawBindings> ImmediateBindings(uint64_t list) const {
     const std::shared_lock lock(mutex_);
     const auto entry = lists_.find(list);
     if (entry == lists_.end() || entry->second.kind != internal::ListKind::D11_IMMEDIATE) return {};
     const auto& state = entry->second;
     const auto queue = queues_.find(state.native);
-    std::vector<BindingLocation> bindings;
     if (queue == queues_.end() || queue->second.source.device != state.source.device || queue->second.token == 0) return {};
-    if (!queue->second.observe_matrices) return bindings;
+    ImmediateDrawBindings bindings{.token = queue->second.token, .observe_matrices = queue->second.observe_matrices};
+    if (!bindings.observe_matrices) return bindings;
     for (const auto& bound : state.bindings) {
       if (!queue->second.lock || bound.location == queue->second.lock->view.binding
           || bound.location == queue->second.lock->projection.binding) {
-        bindings.push_back(bound.location);
+        bindings.ranges.push_back(bound.location);
       }
     }
     return bindings;
   }
 
-  void DrawGeometry(uint64_t list, const Surface* verified_surface = nullptr, bool bindings_unproven = false) {
+  void DrawGeometry(uint64_t list, const Surface* verified_surface = nullptr, bool bindings_unproven = false,
+                    const ImmediateDrawBindings* immediate = nullptr) {
     const internal::ObservationLock lock(mutex_);
     const auto entry = lists_.find(list);
     if (entry == lists_.end()) return;
@@ -1055,7 +1076,16 @@ class Observer {
     if (state.kind == internal::ListKind::D11_IMMEDIATE) {
       const auto queue = queues_.find(state.native);
       if (queue == queues_.end() || queue->second.source.device != state.source.device || queue->second.token == 0) return;
+      if (immediate != nullptr && immediate->token != queue->second.token) {
+        // The draw executes after the callback. Its verification belongs to
+        // the previous interval and cannot establish this frame's provenance.
+        queue->second.incomplete = true;
+        return;
+      }
       observe_matrices = queue->second.observe_matrices;
+      if (observe_matrices && immediate != nullptr && !immediate->observe_matrices) {
+        bindings_unproven = true;
+      }
     }
     const auto& surface = (verified_surface != nullptr ? *verified_surface : state.surface);
     const auto& viewport = surface.viewport;
