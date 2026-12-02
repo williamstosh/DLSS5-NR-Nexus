@@ -1223,6 +1223,26 @@ class SteamLaunchTests(unittest.TestCase):
         self.assertEqual(inventory.call_count, 2)
 
 
+    def test_only_live_attached_startup_receipt_skips_wait(self):
+        with project_temporary_directory() as temp:
+            out = Path(temp)
+            cfg = dict(executable='fixture.exe')
+            runner.dump(out / 'startup-pending.json', dict(deadline=20))
+            attached = dict(hwnd=44, pid=10, created=100, path='fixture.exe')
+            for ticket, alive in ((None, False), (attached | dict(hwnd=0), False),
+                                  (attached, False), (attached, True)):
+                with self.subTest(ticket=ticket, alive=alive), \
+                        mock.patch.object(runner.desktop, 'window_alive', return_value=alive) as check, \
+                        mock.patch.object(runner, 'wait_for_fixture_exit') as wait:
+                    self.assertEqual(runner.guard_pending_startup(cfg, out, ticket),
+                                     ticket if alive else None)
+                    if alive:
+                        wait.assert_not_called()
+                    else:
+                        wait.assert_called_once_with(cfg, out, not_before=20)
+                    self.assertEqual(check.called, bool(ticket and ticket['hwnd']))
+
+
 class RecoveryTests(unittest.TestCase):
     def setUp(self):
         (runner.ROOT / 'tmp').mkdir(exist_ok=True)

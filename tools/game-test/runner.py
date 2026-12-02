@@ -205,6 +205,22 @@ def wait_for_fixture_exit(cfg, out, not_before=0):
             waiting = True
         time.sleep(2)
 
+def guard_pending_startup(cfg, out, owned):
+    pending_path = out / 'startup-pending.json'
+    if not pending_path.is_file():
+        return owned
+    try:
+        if owned and owned.get('hwnd') and desktop.window_alive(owned):
+            return owned
+    except OSError:
+        pass  # An unverifiable receipt cannot skip the startup window.
+    dump(out / 'ownership-unverified.json', dict(time=stamp(),
+        state='no_live_attached_window', last_receipt=owned))
+    pending = json.loads(pending_path.read_text(encoding='utf-8'))
+    wait_for_fixture_exit(cfg, out, not_before=pending['deadline'])
+    return None
+
+
 @contextmanager
 def protected_game_run(cfg, out, protected):
     from guard import ProtectedFiles
@@ -1818,14 +1834,7 @@ def run_attempt(cfg, out):
                     ownership = out / 'owned-process.json'
                     if ownership.exists():
                         owned = json.loads(ownership.read_text(encoding='utf-8'))
-                    pending_path = out / 'startup-pending.json'
-                    if not owned and pending_path.is_file():
-                        # Do not claim or terminate an ambiguous target. Keep file
-                        # protection while a possible target is present.
-                        dump(out / 'ownership-unverified.json', dict(time=stamp(),
-                            state='no_proven_launch_ownership'))
-                        pending = json.loads(pending_path.read_text(encoding='utf-8'))
-                        wait_for_fixture_exit(cfg, out, not_before=pending['deadline'])
+                    owned = guard_pending_startup(cfg, out, owned)
                     if hang_capture_reason and owned:
                         try:
                             final['hang_evidence'] = dict(reason=hang_capture_reason,
