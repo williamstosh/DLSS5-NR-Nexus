@@ -139,29 +139,34 @@ bool HqContextSupports(float2 uv, float2 spacing, float4 centers, float3 referen
 }
 
 static const int kHqBandProbeStep = 4;
+static const int kHqBandRadius = 12;
 
 float HqBandColorError(float3 reference, float3 sample) {
   const float signal = max(0.1, dot(abs(reference) + abs(sample), 1.0 / 3.0));
   return SurfaceColorPenalty(reference, sample) + dot(abs(reference - sample), 1.0 / 3.0) / signal;
 }
 
-int2 HqBandEdges(Texture2D<float4> source, float2 center, float2 texel, float4 centers, float3 color) {
-  const int radius = 12;
-  if (any(center - radius * texel < centers.xy) || any(center + radius * texel > centers.zw)) return 0;
+bool HqBandHasEndpoints(Texture2D<float4> source, float2 center, float2 texel, float4 centers, float3 color) {
+  if (any(center - kHqBandRadius * texel < centers.xy) || any(center + kHqBandRadius * texel > centers.zw)) return false;
   // Both endpoints must pass before either side needs to be bisected.
   [unroll] for (uint side = 0; side < 2; ++side) {
     const int sign = (side == 0 ? -1 : 1);
     const float2 direction = sign * texel;
-    const float3 outside = source.SampleLevel(LinearClamp, center + radius * direction, 0).rgb;
-    if (HqBandColorError(color, outside) < 0.15) return 0;
+    const float3 outside = source.SampleLevel(LinearClamp, center + kHqBandRadius * direction, 0).rgb;
+    if (HqBandColorError(color, outside) < 0.15) return false;
   }
+  return true;
+}
+
+int2 HqBandEdges(Texture2D<float4> source, float2 center, float2 texel, float4 centers, float3 color) {
+  if (!HqBandHasEndpoints(source, center, texel, centers, color)) return 0;
 
   int2 edges;
   [unroll] for (uint side = 0; side < 2; ++side) {
     const int sign = (side == 0 ? -1 : 1);
     const float2 direction = sign * texel;
     int inner = 0;
-    int outer = radius;
+    int outer = kHqBandRadius;
     [loop] while (outer - inner > 1) {
       const int middle = (inner + outer) / 2;
       const float3 tap = source.SampleLevel(LinearClamp, center + middle * direction, 0).rgb;
@@ -306,9 +311,12 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
   const bool short_match = any(regular_motion != 0.0) && all(abs(regular_motion) <= 8.01 * source_texel);
   [branch] if (regular_error > 0.07 || (short_match && regular_error > 0.003)) {
     if (planning) {
-      // Both directions together need at most 72 color and eight depth taps.
-      work.taps = 80u;
-      work.revisit = true;
+      const bool horizontal_band = HqBandHasEndpoints(CurrentSource, uv, float2(source_texel.x, 0.0), centers, current_center);
+      const bool vertical_band = HqBandHasEndpoints(CurrentSource, uv, float2(0.0, source_texel.y), centers, current_center);
+      const uint axes = uint(horizontal_band) + uint(vertical_band);
+      // A viable axis can use 40 color and depth taps. A rejected one only rereads its endpoints if another check revisits the pixel.
+      work.taps = 4u + 38u * axes;
+      work.revisit = axes != 0u;
     } else {
       float2 thin_motion;
       float thin_error;
