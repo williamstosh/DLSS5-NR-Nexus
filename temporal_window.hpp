@@ -1375,7 +1375,10 @@ inline void OnDx11PresentColor(
           || frame.temporal_source.pair.current.source.sequence != fallback.sequence) return;
       const auto& early = frame.standalone_dx11_early;
       if (early.shared_with_nr && early.source_epoch == fallback.generation && early.source_sequence == fallback.sequence
-          && frame.standalone_guides.HasGuides(fallback.generation, fallback.sequence)) {
+          && frame.standalone_guides.HasGuides(fallback.generation, fallback.sequence)
+          && frame.standalone_submission.queue.Get() == bridge.queue
+          && bridge_state.load(std::memory_order_acquire) == BridgeState::kUp
+          && !bridge_tripped.load(std::memory_order_acquire) && !bridge_device_removed.load(std::memory_order_acquire)) {
         // The bridge has queued its NR return signal. The model reads its
         // packed tensor and can run while D11 copies back and finishes B.
         const InjectedCommandScope injected;
