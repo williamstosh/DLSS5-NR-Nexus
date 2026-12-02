@@ -1555,6 +1555,14 @@ inline bool PrepareIndependentWindow(
           source->buffer_generation, source->application_attempt, stream.temporal_epoch, sequence);
     };
     if (bridge_frame != nullptr ? !matches(bridge_frame) : !matches(source_frame)) return false;
+    if (bridge_frame != nullptr && frame->complete_base != nullptr
+        && frame->producer_fence == bridge_frame->producer_fence
+        && frame->producer_value == bridge_frame->producer_value) {
+      // The DX11 frontend has already waited on this value and submitted the
+      // base copy on the DIRECT queue used to initialize this XeFG owner.
+      frame->producer_fence = nullptr;
+      frame->producer_value = 0;
+    }
     const auto& private_guides = stream.standalone_dx12_guides;
     if (source_frame != nullptr && private_guides.read != nullptr
         && private_guides.frame == temporal_backend::standalone_xefg_camera::FrameId{stream.temporal_epoch, sequence}) {
