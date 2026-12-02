@@ -641,18 +641,27 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     WriteXeFGDeviceDepth(pixel, (pixel + 0.5) / float2(width, height));
     return;
   }
-  if (mode == 13 || mode == 14) {
+  if (mode == 13 || mode == 14 || mode == 18) {
     if (any(pixel >= uint2(width, height))) return;
     const float2 uv = (pixel + 0.5) / float2(width, height);
     const float2 local_uv = (uv - source_visible.zw) / source_visible.xy;
     const bool covered = all(local_uv >= 0.0) && all(local_uv <= 1.0);
-    const float value = (covered ? (mode == 13 ? 0.5 : RelativeInverseDepth(SampleModelDepth(local_uv))) : 0.0);
+    const float value = (covered ? (mode == 14 ? RelativeInverseDepth(SampleModelDepth(local_uv)) : 0.5) : 0.0);
     Depth[pixel] = value;
     if (mode == 14 && covered) RecordUnknownDepth(value);
     return;
   }
   if (mode == 15) {
     if (group_index == 0) Alignment.Store(20u, 0u);
+    return;
+  }
+  if (mode == 16 || mode == 17) {
+    if (any(pixel >= uint2(width, height))) return;
+    const bool plane = Alignment.Load(20u) != 0u;
+    if (mode == 16 && !plane) return;
+    const float2 uv = (pixel + 0.5) / float2(width, height);
+    // The same domain-wide decision applies to every consumer texel.
+    Depth[pixel] = (plane ? (InSourceView(uv) ? 0.5 : 0.0) : PreviousDepth.Load(int3(pixel, 0)));
     return;
   }
   // The eight history bits cover the complete motion chain back to a retained anchor.

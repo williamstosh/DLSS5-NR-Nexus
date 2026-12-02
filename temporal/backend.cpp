@@ -159,7 +159,7 @@ static backend::Result RecordAmdFlowDx12(
     backend::AmdFlowRefinement refinement, backend::OutputDx12* output,
     backend::MotionSourceDx12* origin, backend::AmdFlowReceiptDx12* receipt, bool asynchronous_receipt,
     backend::StandaloneDepthPrefixDx12* depth_prefix = nullptr,
-    std::optional<backend::DepthPolicy> depth_policy = std::nullopt) noexcept {
+    std::optional<backend::DepthPolicy> depth_policy = std::nullopt, bool resolve_depth = false) noexcept {
   if (output != nullptr) *output = {};
   if (origin != nullptr) *origin = backend::MotionSourceDx12::UNAVAILABLE;
   if (receipt != nullptr) *receipt = {};
@@ -176,7 +176,7 @@ static backend::Result RecordAmdFlowDx12(
       source->EnableStandaloneEstimate(depth_prefix->owner, depth_prefix->compute);
     }
     const auto result = source->Record(*input, output, ticket, origin, refinement, receipt,
-                                       asynchronous_receipt, depth_prefix, depth_policy);
+                                       asynchronous_receipt, depth_prefix, depth_policy, resolve_depth);
     if (!asynchronous_receipt && (receipt->actual == backend::AmdFlowRefinement::PENDING
         || receipt->actual == backend::AmdFlowRefinement::UNCONFIRMED)) {
       // A v1 caller may reread a product recorded through v2 on this context.
@@ -218,10 +218,10 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordAmdFlowWithD
   return RecordAmdFlowDx12(context, input, nullptr, refinement, output, origin, receipt, true, prefix);
 }
 
-extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordSharedGuidesDx12(
+static backend::Result RecordSharedGuidesDx12(
     void* context, const backend::FrameDx12* input, backend::AmdFlowRefinement refinement,
     backend::OutputDx12* output, backend::MotionSourceDx12* origin, backend::AmdFlowReceiptDx12* receipt,
-    backend::StandaloneDepthPrefixDx12* prefix, backend::DepthPolicy depth_policy) noexcept {
+    backend::StandaloneDepthPrefixDx12* prefix, backend::DepthPolicy depth_policy, bool resolve_depth) noexcept {
   if (depth_policy > backend::DepthPolicy::INTERMITTENT) return backend::Result::INVALID_INPUT;
   if (prefix != nullptr) {
     prefix->recorded = prefix->packed = false;
@@ -229,7 +229,21 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordSharedGuides
         || (prefix->compute != nullptr && (prefix->commands == nullptr
             || prefix->compute->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_COMPUTE))) return backend::Result::INVALID_INPUT;
   }
-  return RecordAmdFlowDx12(context, input, nullptr, refinement, output, origin, receipt, true, prefix, depth_policy);
+  return RecordAmdFlowDx12(context, input, nullptr, refinement, output, origin, receipt, true, prefix, depth_policy, resolve_depth);
+}
+
+extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordSharedGuidesDx12(
+    void* context, const backend::FrameDx12* input, backend::AmdFlowRefinement refinement,
+    backend::OutputDx12* output, backend::MotionSourceDx12* origin, backend::AmdFlowReceiptDx12* receipt,
+    backend::StandaloneDepthPrefixDx12* prefix, backend::DepthPolicy depth_policy) noexcept {
+  return RecordSharedGuidesDx12(context, input, refinement, output, origin, receipt, prefix, depth_policy, false);
+}
+
+extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordResolvedGuidesDx12(
+    void* context, const backend::FrameDx12* input, backend::AmdFlowRefinement refinement,
+    backend::OutputDx12* output, backend::MotionSourceDx12* origin, backend::AmdFlowReceiptDx12* receipt,
+    backend::StandaloneDepthPrefixDx12* prefix, backend::DepthPolicy depth_policy) noexcept {
+  return RecordSharedGuidesDx12(context, input, refinement, output, origin, receipt, prefix, depth_policy, true);
 }
 
 extern "C" __declspec(dllexport) backend::DepthCoverage NexusTemporalReadDepthCoverageDx12(

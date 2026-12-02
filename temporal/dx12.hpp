@@ -33,7 +33,7 @@ namespace renodx::addons::dlss5::temporal_backend::dx12 {
 
 using Microsoft::WRL::ComPtr;
 inline constexpr uint32_t DESCRIPTORS_PER_PASS = 32;
-inline constexpr uint32_t PASSES_PER_SOURCE = 8;
+inline constexpr uint32_t PASSES_PER_SOURCE = 9;
 inline constexpr uint32_t DEPTH_COVERAGE_OFFSET = 5 * sizeof(float);
 namespace camera = standalone_xefg_camera;
 
@@ -350,6 +350,7 @@ struct AmdFlowWorkspace {
 struct Output {
   Surface motion;
   Surface depth;
+  Surface resolved_depth;
   Surface confidence;
   Surface vectors;
   Buffer alignment;
@@ -1092,7 +1093,7 @@ struct Context {
                 MotionSourceDx12* motion_source = nullptr, AmdFlowRefinement refinement = AmdFlowRefinement::STANDARD,
                 AmdFlowReceiptDx12* flow_receipt = nullptr, bool asynchronous_receipt = false,
                 StandaloneDepthPrefixDx12* depth_prefix = nullptr,
-                std::optional<DepthPolicy> depth_policy = std::nullopt) {
+                std::optional<DepthPolicy> depth_policy = std::nullopt, bool resolve_depth = false) {
     const bool prepare_standalone = std::exchange(standalone_estimate_requested, false);
     if (motion_source != nullptr) *motion_source = MotionSourceDx12::UNAVAILABLE;
     if (input.commands == nullptr || input.color == nullptr || input.slot >= RING_SIZE) return Result::INVALID_INPUT;
@@ -1195,6 +1196,11 @@ struct Context {
     const bool infer_depth = missing_depth && depth_policy.value_or(DepthPolicy::INTERMITTENT) == DepthPolicy::INTERMITTENT;
     const bool fixed_depth = missing_depth && depth_policy == DepthPolicy::FIXED_PLANE;
     const bool current_model_depth = missing_depth && depth_policy == DepthPolicy::EVERY_FRAME;
+    auto& output = outputs[input.slot];
+    if (resolve_depth && infer_depth && output.resolved_depth.texture == nullptr
+        && !output.resolved_depth.Create(device.Get(), depth_width, depth_height, DXGI_FORMAT_R16_FLOAT, true)) {
+      return Result::FAILED;
+    }
     if (infer_depth && anchor_worker == nullptr && !assets.empty()) {
       anchor_worker = std::make_shared<AnchorWorker>();
       anchor_worker->device = device;
@@ -1363,7 +1369,6 @@ struct Context {
     auto& previous = source_color[previous_source];
     auto& analyzed = analysis_color[current_source];
     auto& analyzed_previous = analysis_color[previous_source];
-    auto& output = outputs[input.slot];
     output.anchor.reset();
     output.media_anchor = false;
     output.feedback_fence.Reset();
@@ -1556,6 +1561,9 @@ struct Context {
       if (mode == 11 || mode == 14) {
         sources[4] = current_estimate->output.resource.Get();
       }
+      if (mode == 17) {
+        sources[5] = output.depth.texture.Get();
+      }
       for (uint32_t index = 0; index < sources.size(); ++index) {
         DXGI_FORMAT source_format = DXGI_FORMAT_R16_FLOAT;
         if (index < 2) {
@@ -1601,6 +1609,11 @@ struct Context {
       }
       if (mode == 3 || mode == 9 || mode == 13) destinations[4] = output.depth.texture.Get();
       if ((mode >= 3 && mode <= 5) || mode == 14) destinations[5] = output.alignment.resource.Get();
+      if (mode == 17) {
+        destinations[4] = output.resolved_depth.texture.Get();
+        destinations[5] = output.alignment.resource.Get();
+      }
+      if (mode == 18) destinations[4] = output.resolved_depth.texture.Get();
       if (mode == 11 || mode == 14) {
         destinations[4] = current_estimate->depth.texture.Get();
       } else if (mode == 12) {
@@ -1807,6 +1820,13 @@ struct Context {
           conversion->SetComputeRoot32BitConstant(0, 14u, mode);
         }
         conversion->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
+        if (current_model_depth && resolve_depth) {
+          uav_barrier(current_estimate->depth.texture.Get(), conversion);
+          uav_barrier(output.alignment.resource.Get(), conversion);
+          constexpr uint32_t mode = offsetof(Constants, mode) / sizeof(uint32_t);
+          conversion->SetComputeRoot32BitConstant(0, 16u, mode);
+          conversion->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
+        }
         current_estimate->depth.Transition(conversion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         if (current_model_depth) {
           D3D12_RESOURCE_BARRIER coverage{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -1891,17 +1911,27 @@ struct Context {
                                          DEPTH_COVERAGE_OFFSET + sizeof(uint32_t));
         std::swap(copy_point.Transition.StateBefore, copy_point.Transition.StateAfter);
         input.commands->ResourceBarrier(1, &copy_point);
-        output.coverage_depth = output.depth.texture.Get();
+        if (depth_history_valid) {
+          output.coverage_depth = (resolve_depth ? output.resolved_depth.texture.Get() : output.depth.texture.Get());
+        }
       }
     }
-    if (fixed_depth || (normalize_native_depth && input.native_depth != nullptr)) {
+    const bool native_depth_ready = normalize_native_depth && input.native_depth != nullptr;
+    const bool use_resolved_depth = resolve_depth && infer_depth && depth_history_valid;
+    const bool plane_ready = fixed_depth || (resolve_depth && missing_depth && !use_resolved_depth);
+    if (resolve_depth && infer_depth) {
+      // Preserve the partially valid producer history while making a whole-domain SDK input.
+      output.resolved_depth.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      bind(use_resolved_depth ? 17u : 18u, 8);
+      input.commands->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
+      output.resolved_depth.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    } else if (plane_ready || native_depth_ready) {
       output.depth.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      bind(fixed_depth ? 13u : 9u, 5);
+      bind(plane_ready ? 13u : 9u, 5);
       input.commands->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
       output.depth.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
-    const bool native_depth_ready = normalize_native_depth && input.native_depth != nullptr;
-    const bool depth_ready = depth_history_valid || native_depth_ready || fixed_depth;
+    const bool depth_ready = depth_history_valid || native_depth_ready || plane_ready;
     if (camera_gather != nullptr) {
       const auto index = input.slot % camera::D3D12Gather::SLOT_COUNT;
       auto& sample = camera_samples[index];
@@ -1977,7 +2007,8 @@ struct Context {
     if (flow_receipt != nullptr) {
       *flow_receipt = output.amd_flow;
     }
-    *result = {.result = (ready ? Result::READY : Result::WARMING), .motion = output.motion.texture.Get(), .depth = output.depth.texture.Get(), .confidence = output.confidence.texture.Get(), .source_color = current.texture.Get(), .source_generation = generation, .source_sequence = sequence, .dispatched_sources = dispatched_sources, .width = depth_width, .height = depth_height, .motion_ready = ready, .depth_ready = depth_ready};
+    auto* consumer_depth = (resolve_depth && infer_depth ? output.resolved_depth.texture.Get() : output.depth.texture.Get());
+    *result = {.result = (ready ? Result::READY : Result::WARMING), .motion = output.motion.texture.Get(), .depth = consumer_depth, .confidence = output.confidence.texture.Get(), .source_color = current.texture.Get(), .source_generation = generation, .source_sequence = sequence, .dispatched_sources = dispatched_sources, .width = depth_width, .height = depth_height, .motion_ready = ready, .depth_ready = depth_ready};
     output.media_anchor = media_anchor && use_anchor;
     // This advisory uses the confirmed Present cadence, never the decoder's order.
     stage_refresh.store(infer_depth && !output.media_anchor

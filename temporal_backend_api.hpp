@@ -434,6 +434,8 @@ using RecordAmdFlowDx12Fn = Result (*)(void*, const FrameDx12*, const MediaTicke
 using RecordAmdFlowWithDepthPrefixDx12Fn = Result (*)(void*, const FrameDx12*, AmdFlowRefinement,
     OutputDx12*, MotionSourceDx12*, AmdFlowReceiptDx12*, StandaloneDepthPrefixDx12*) noexcept;
 // Keeps the ABI 4 frame and output layouts available to existing companions.
+// The ResolvedGuides export records a whole-domain SDK depth. ReadDepthCoverage
+// reports the model candidate's coverage before the ordered plane selection.
 using RecordSharedGuidesDx12Fn = Result (*)(void*, const FrameDx12*, AmdFlowRefinement,
     OutputDx12*, MotionSourceDx12*, AmdFlowReceiptDx12*, StandaloneDepthPrefixDx12*, DepthPolicy) noexcept;
 enum class DepthCoverage : uint32_t { UNAVAILABLE, PENDING, FULL, INCOMPLETE };
