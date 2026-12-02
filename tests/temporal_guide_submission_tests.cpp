@@ -56,6 +56,8 @@ struct Probe {
   std::array<ComPtr<ID3D12Resource>, 3> outputs;
   backend::SubmittedDx12 first_commit, last_commit;
   unsigned commits = 0, discards = 0;
+  unsigned shared_records = 0, inference_submissions = 0;
+  bool depth_prepared = false;
 };
 
 Probe* probe = nullptr;
@@ -72,6 +74,11 @@ void Wait(const GuideSubmission::ReadPoint& point) {
 }  // namespace
 
 int main() try {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  std::cout << "Guide submission fixture mode: DEV\n";
+#else
+  std::cout << "Guide submission fixture mode: ordinary\n";
+#endif
   ComPtr<ID3D12Debug> debug;
   if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
     debug->EnableDebugLayer();
@@ -285,6 +292,76 @@ int main() try {
     ++frame.source_sequence;
     Check(submit(&queue) && detached_source.expired(), "a later Submit collects the completed retired owner");
     Wait(point);
+  }
+  {
+    using backend::DepthPolicy;
+    using backend::DepthCoverage;
+    Check(backend::CanReadOrderedDepth(DepthCoverage::PENDING)
+            && backend::CanReadOrderedDepth(DepthCoverage::FULL)
+            && !backend::CanReadOrderedDepth(DepthCoverage::INCOMPLETE)
+            && !backend::CanReadOrderedDepth(DepthCoverage::UNAVAILABLE),
+          "a valid GPU dependency allows a depth read while coverage is pending");
+    auto shared_module = backend::client::modules.current;
+    shared_module->record_shared_guides = +[](void* context, const backend::FrameDx12* source,
+        backend::AmdFlowRefinement, backend::OutputDx12* output, backend::MotionSourceDx12* origin,
+        backend::AmdFlowReceiptDx12*, backend::StandaloneDepthPrefixDx12* prefix, DepthPolicy policy) noexcept {
+      auto& state = *static_cast<Probe*>(context);
+      ++state.shared_records;
+      state.depth_prepared = prefix != nullptr && prefix->owner != nullptr
+          && policy == DepthPolicy::EVERY_FRAME && source->want_estimated_depth && source->native_depth == nullptr;
+      *origin = backend::MotionSourceDx12::AMD_ESTIMATED;
+      *output = {.result = backend::Result::READY, .motion = state.outputs[1].Get(), .depth = state.outputs[2].Get(),
+          .source_generation = source->source_generation, .source_sequence = source->source_sequence, .motion_ready = true,
+          .depth_ready = source->native_depth != nullptr || (source->want_estimated_depth && policy == DepthPolicy::FIXED_PLANE)};
+      return output->result;
+    };
+    shared_module->enable_standalone_estimate = +[](void*, ID3D12CommandQueue*) noexcept {};
+    shared_module->enqueue_standalone_estimate = +[](void* context, const backend::FrameDx12*,
+        backend::StandaloneEstimatedGuidesDx12* output) noexcept {
+      auto& state = *static_cast<Probe*>(context);
+      if (!state.depth_prepared) return false;
+      ++state.inference_submissions;
+      state.depth_prepared = false;
+      *output = {.depth = state.outputs[2].Get()};
+      return true;
+    };
+    GuideSubmission shared_submission;
+    backend::client::Delivery shared_delivery;
+    backend::FrameDx12 source{.color = later_color.Get(), .color_state = copy_state,
+        .source_generation = 10, .source_sequence = 1};
+    const auto submit_shared = [&](DepthPolicy policy, uint64_t write = 1) {
+      return shared_submission.Submit(&queue, source, {}, &shared_delivery, gate.fence.Get(), write,
+                                      nullptr, {}, nullptr, nullptr, {}, nullptr, nullptr, false, false, policy);
+    };
+    Check(submit_shared(DepthPolicy::FIXED_PLANE) && shared_delivery.guides.depth_ready
+            && shared_delivery.depth_policy == DepthPolicy::FIXED_PLANE
+            && observation.inference_submissions == 0, "fixed depth publishes without inference");
+    Wait({.fence = shared_delivery.fence, .value = shared_delivery.value});
+    Check(submit_shared(DepthPolicy::EVERY_FRAME) && shared_delivery.depth_policy == DepthPolicy::FIXED_PLANE
+            && observation.shared_records == 1, "a second reader keeps the source's selected policy");
+    Check(SUCCEEDED(gate.fence->Signal(2)), "mark the rewritten source");
+    Check(submit_shared(DepthPolicy::EVERY_FRAME, 2) && shared_delivery.guides.depth_ready
+            && shared_delivery.depth_policy == DepthPolicy::EVERY_FRAME
+            && observation.shared_records == 2 && observation.inference_submissions == 1,
+          "a rewritten source gets exactly one current-depth submission");
+    Wait({.fence = shared_delivery.fence, .value = shared_delivery.value});
+    ++source.source_sequence;
+    source.native_depth = later_depth.Get();
+    Check(submit_shared(DepthPolicy::EVERY_FRAME, 2) && shared_delivery.native_depth && shared_delivery.guides.depth_ready
+            && observation.shared_records == 3 && observation.inference_submissions == 1, "native depth skips inference");
+    Wait({.fence = shared_delivery.fence, .value = shared_delivery.value});
+
+    ++source.source_sequence;
+    source.native_depth = nullptr;
+    queue.fail_signal = true;
+    Check(!submit_shared(DepthPolicy::EVERY_FRAME, 2) && observation.inference_submissions == 2,
+          "an executed source with a missing Signal publishes no guides");
+    queue.fail_signal = false;
+    auto moved_submission = std::move(shared_submission);
+    shared_submission = std::move(moved_submission);
+    Check(!submit_shared(DepthPolicy::EVERY_FRAME, 2) && observation.shared_records == 4
+            && observation.inference_submissions == 2, "the same source never retries model execution");
+    std::cout << "PASS shared depth selection, native priority and one submission per source version\n";
   }
   ComPtr<ID3D12InfoQueue> info;
   if (debug != nullptr && SUCCEEDED(gpu.device.As(&info))) {

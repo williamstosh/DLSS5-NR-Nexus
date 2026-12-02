@@ -1,6 +1,36 @@
 {
   "rows": [
     {
+      "id": "shared-depth-policy",
+      "state": "ready",
+      "intent": ["NRMissingDepthPolicy"],
+      "commands": [],
+      "producer": "The source owner freezes the selected depth policy before recording the guide for the current scene version.",
+      "consumer": "Ordinary Present NR and independent FG borrow the depth that the selected policy produced for that source.",
+      "success": "The two builds produce the selected depth once for a source version while sharing its motion product.",
+      "refusal": "Native depth keeps priority. A repeated source does not run inference again after a failed submission.",
+      "fallback": "The delivery keeps independently available motion and marks depth missing when its model cannot supply a result.",
+      "sources": [
+        ["dlssnr.hpp", "inline temporal_backend::DepthPolicy RequestedTemporalDepthPolicy()"],
+        ["temporal_client.hpp", "const SourceVersion source{.generation = frame.source_generation"],
+        ["temporal/backend.cpp", "NexusTemporalRecordSharedGuidesDx12("],
+        ["temporal/dx12.hpp", "const bool current_model_depth = missing_depth"]
+      ],
+      "cases": [
+        {
+          "suite": "temporal-submission",
+          "name": "test",
+          "log": "test",
+          "existingTrace": true,
+          "receipt": "^PASS shared depth selection, native priority and one submission per source version$",
+          "scenarios": ["shared-depth-submission"],
+          "expect": {
+            "shared-depth-submission": "^(?<trace>PASS shared depth selection, native priority and one submission per source version)$"
+          }
+        }
+      ]
+    },
+    {
       "id": "temporal-motion-settings",
       "state": "ready",
       "intent": [
@@ -254,7 +284,7 @@
         ["temporal/backend.cpp", "NexusTemporalStageNvofWithAnalysisDx12("],
         ["temporal/backend.cpp", "NexusTemporalReadCameraWithDeviceDepthDx12("],
         ["temporal/dx12.hpp", ".relative_inverse_depth = estimated"],
-        ["temporal/standalone_xefg_dx12.hpp", "depth_rebase_.RecordRebase("],
+        ["temporal/standalone_xefg_dx12.hpp", "depth_rebase_.RecordDeviceDepth("],
         ["host_gui_dx11.hpp", "attempt.module->observe_host_gui11(attempt.frontend, &actual)"],
         ["temporal_window.hpp", "(*output)->SetPrivateData(HOST_GUI_COMPLETE_BASE_DXGI"],
         ["temporal/dx11_frontend.hpp", "host_gui_needs_clean_scene = FAILED(physical->GetPrivateData(HOST_GUI_COMPLETE_BASE_DXGI"],
