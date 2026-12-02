@@ -492,9 +492,10 @@ int wmain(int count, wchar_t** arguments) {
     const WNDCLASSW window_class{.lpfnWndProc = DefWindowProcW, .hInstance = instance, .lpszClassName = L"NexusTemporalNativeWindow"};
     RegisterClassW(&window_class);
     const auto gui_mode = std::wstring_view(arguments[1]);
-    if (gui_mode == L"--dx11-hdr-gui-pack" || gui_mode == L"--dx11-bgra-gui-pack") {
+    const bool complete_base_with_ui = gui_mode == L"--dx11-hdr-gui-base-ui" || gui_mode == L"--dx11-bgra-gui-base-ui";
+    if (complete_base_with_ui || gui_mode == L"--dx11-hdr-gui-pack" || gui_mode == L"--dx11-bgra-gui-pack") {
       constexpr UINT width = 64, height = 96;
-      const bool bgra = gui_mode == L"--dx11-bgra-gui-pack";
+      const bool bgra = gui_mode == L"--dx11-bgra-gui-pack" || gui_mode == L"--dx11-bgra-gui-base-ui";
       const auto format = (bgra ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R10G10B10A2_UNORM);
       const auto app_format = (bgra ? DXGI_FORMAT_B8G8R8A8_UNORM : format);
       const auto domain = (bgra ? DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
@@ -507,12 +508,14 @@ int wmain(int count, wchar_t** arguments) {
         ComPtr<ID3D12CommandAllocator> allocator;
         ComPtr<ID3D12GraphicsCommandList> commands;
         ID3D12CommandQueue* queue = nullptr;
+        bool complete_base_with_ui = false;
         uint32_t prepared = 0;
         backend::WindowResult presented = backend::WindowResult::FAILED;
       } probe;
       probe.queue = queue.Get();
       probe.format = format;
       probe.domain = domain;
+      probe.complete_base_with_ui = complete_base_with_ui;
       probe.samples.frames.resize(3);
       const D3D12_HEAP_PROPERTIES read_heap{.Type = D3D12_HEAP_TYPE_READBACK};
       const D3D12_RESOURCE_DESC row{
@@ -538,13 +541,17 @@ int wmain(int count, wchar_t** arguments) {
             if (FAILED(info->factory->QueryInterface(IID_PPV_ARGS(&factory)))
                 || FAILED(factory->CreateSwapChainForHwnd(info->queue, info->window, info->description, nullptr, nullptr, &chain))
                 || FAILED(chain.As(&probe->physical))) return backend::WindowResult::FAILED;
+            if (probe->complete_base_with_ui && FAILED(probe->physical->SetPrivateData(
+                    backend::HOST_GUI_COMPLETE_BASE_DXGI, sizeof(backend::HOST_GUI_COMPLETE_BASE_DXGI_VERSION),
+                    &backend::HOST_GUI_COMPLETE_BASE_DXGI_VERSION))) return backend::WindowResult::FAILED;
             *owner = probe;
             return SUCCEEDED(probe->physical.CopyTo(physical)) ? backend::WindowResult::READY : backend::WindowResult::FAILED;
           },
           .prepare = +[](void* owner, const backend::WindowFrameDx12* frame, backend::WindowReceiptDx12* receipt) noexcept {
             auto* probe = static_cast<GuiProbe*>(owner);
             ++probe->prepared;
-            if (!frame->enabled || frame->complete_base == nullptr || frame->final_color == frame->complete_base
+            if (!frame->enabled || frame->complete_base == nullptr || frame->final_color == nullptr
+                || (frame->final_color == frame->complete_base) != probe->complete_base_with_ui
                 || frame->ui == nullptr || frame->complete_base->GetDesc().Format != probe->format
                 || frame->ui->GetDesc().Format != frame->complete_base->GetDesc().Format
                 || frame->producer_fence == nullptr || frame->producer_value == 0
@@ -552,7 +559,7 @@ int wmain(int count, wchar_t** arguments) {
               return backend::WindowResult::FAILED;
             }
             probe->ui = frame->ui;
-            probe->clean = frame->final_color;
+            if (!probe->complete_base_with_ui) probe->clean = frame->final_color;
             receipt->result = backend::WindowResult::READY;
             return receipt->result;
           },
@@ -578,6 +585,8 @@ int wmain(int count, wchar_t** arguments) {
             if (probe->ui != nullptr) {
               const backend::WindowObservationDx12 ui_read{.commands = probe->commands.Get(), .color = probe->ui.Get()};
               Observe(&ui_read, &probe->samples);
+            }
+            if (probe->clean != nullptr) {
               const backend::WindowObservationDx12 clean_read{.commands = probe->commands.Get(), .color = probe->clean.Get()};
               Observe(&clean_read, &probe->samples);
             }
@@ -717,10 +726,11 @@ int wmain(int count, wchar_t** arguments) {
                     && probe.presented == (captured ? backend::WindowResult::READY : backend::WindowResult::HOST_GUI_FAILED),
                 "HDR GUI SDK-facing submission or base-only fallback");
         const uint64_t read_value = attempt + 1;
+        const uint32_t read_count = 1u + uint32_t(captured) + uint32_t(captured && !complete_base_with_ui);
         require(SUCCEEDED(queue->Signal(read_completed.Get(), read_value))
                     && SUCCEEDED(read_completed->SetEventOnCompletion(read_value, completed.get()))
                     && WaitForSingleObject(completed.get(), 10000) == WAIT_OBJECT_0
-                    && probe.samples.count == (captured ? 3u : 1u), "HDR GUI consumer readback completion");
+                    && probe.samples.count == read_count, "HDR GUI consumer readback completion");
         const float keep = 1.f - layer_color[3];
         check_row(0, pack(std::lround(layer_color[0] * max_rgb + r * keep),
                           std::lround(layer_color[1] * max_rgb + g * keep),
@@ -730,13 +740,18 @@ int wmain(int count, wchar_t** arguments) {
           check_row(1, pack(std::lround(layer_color[0] * max_rgb), std::lround(layer_color[1] * max_rgb),
                             std::lround(layer_color[2] * max_rgb), std::lround(layer_color[3] * max_alpha)),
                     "SDK UI pixels are not the expected premultiplied layer");
-          check_row(2, pack(r, g, b, max_alpha), "SDK clean color swizzled RGB or included the host UI");
+          if (!complete_base_with_ui) {
+            check_row(2, pack(r, g, b, max_alpha), "SDK clean color swizzled RGB or included the host UI");
+          }
         }
       }
       frontend.Reset();
       DestroyWindow(hwnd);
       hwnd = nullptr;
-      if (bgra) {
+      if (complete_base_with_ui) {
+        std::cout << "DX11_GUI_BASE_UI format=" << (bgra ? "BGRA" : "HDR10")
+                  << " exact_b=3 packed_ui=2 base_only_fallback=1 recovered=1\n";
+      } else if (bgra) {
         std::cout << "DX11_BGRA_GUI_PACK exact_rgba_b=3 clean_rgb=2 packed_ui=2 base_only_fallback=1 recovered=1\n";
       } else {
         std::cout << "DX11_HDR_GUI_PACK exact_r10_b=3 packed_ui=2 base_only_fallback=1 recovered=1\n";

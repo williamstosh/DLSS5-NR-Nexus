@@ -352,6 +352,7 @@ class Frontend final : public IDXGISwapChain4 {
   SharedScene host_gui_scene, host_gui_layer;
   ComPtr<ID3D11Texture2D> host_gui_input;
   ComPtr<ID3D11ShaderResourceView> host_gui_input_view;
+  bool host_gui_needs_clean_scene = true;
   uint64_t host_gui_draw_attempt = 0;
   uint64_t host_gui_attempt = 0;
   uint64_t pre_effects_attempt = 0, pre_effects_value = 0;
@@ -499,6 +500,12 @@ class Frontend final : public IDXGISwapChain4 {
       initialization = E_FAIL;
       return;
     }
+    if (window_functions.prepare != &NexusTemporalPrepareWindowDx12) {
+      uint32_t version = 0;
+      UINT size = sizeof(version);
+      host_gui_needs_clean_scene = FAILED(physical->GetPrivateData(HOST_GUI_COMPLETE_BASE_DXGI, &size, &version))
+                                  || size != sizeof(version) || version != HOST_GUI_COMPLETE_BASE_DXGI_VERSION;
+    }
     if ((description.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0) {
       // Standalone XeFG records its fixed proxy buffer count when it creates the physical owner.
       UINT fixed_count = 0, size = sizeof(fixed_count);
@@ -573,7 +580,7 @@ class Frontend final : public IDXGISwapChain4 {
       unfenced_pre_effects = false;
     }
     if (unfenced_gui) {
-      host_gui_scene.read_completed = next;
+      if (host_gui_needs_clean_scene) host_gui_scene.read_completed = next;
       host_gui_layer.read_completed = next;
       unfenced_gui = false;
     }
@@ -1032,20 +1039,22 @@ class Frontend final : public IDXGISwapChain4 {
       host_gui_input = layer;
       host_gui_input_view = std::move(input_view);
     }
-    if ((host_gui_scene.image12 == nullptr && FAILED(InitializeSharedScene(physical_description, &host_gui_scene)))
+    if ((host_gui_needs_clean_scene && host_gui_scene.image12 == nullptr
+         && FAILED(InitializeSharedScene(physical_description, &host_gui_scene)))
         || (host_gui_layer.image12 == nullptr && FAILED(InitializeSharedScene(layer_description, &host_gui_layer)))) return false;
     if (FAILED(SealReads())) return false;
     const auto prior_reader = std::max(host_gui_scene.read_completed, host_gui_layer.read_completed);
     if (prior_reader != 0 && FAILED(context11->Wait(completed11.Get(), prior_reader))) return false;
     // Only the SDK layer is packed. ReShade still composites its original
     // FP16 layer into the application buffer before the final B copy.
-    if (expand_bgra) {
-      // Use the same UNORM channel conversion as the closed application B.
-      // This snapshot must precede the host's blend into the logical buffer.
-      CopyUnpredicated(raw_color.Get(), scene);
-      DrawColor(host_gui_scene, raw_view.Get(), 0, nullptr);
-    } else {
-      CopyUnpredicated(host_gui_scene.image11.Get(), scene);
+    if (host_gui_needs_clean_scene) {
+      if (expand_bgra) {
+        // Use the same UNORM channel conversion as B, before the host's blend.
+        CopyUnpredicated(raw_color.Get(), scene);
+        DrawColor(host_gui_scene, raw_view.Get(), 0, nullptr);
+      } else {
+        CopyUnpredicated(host_gui_scene.image11.Get(), scene);
+      }
     }
     if (ffx) {
       CopyUnpredicated(host_gui_layer.image11.Get(), layer);
@@ -1368,14 +1377,16 @@ class Frontend final : public IDXGISwapChain4 {
             PrepareWindowWithHostGuiDx12(window_owner, &input, &pending_receipt,
                                           host_gui_scene.image12.Get(), host_gui_layer.image12.Get());
           } else {
-            input.final_color = host_gui_scene.image12.Get();
-            input.color_state = D3D12_RESOURCE_STATE_COMMON;
+            if (host_gui_needs_clean_scene) {
+              input.final_color = host_gui_scene.image12.Get();
+              input.color_state = D3D12_RESOURCE_STATE_COMMON;
+            }
             input.ui = host_gui_layer.image12.Get();
             window_functions.prepare(window_owner, &input, &pending_receipt);
           }
           queued_gui_read = true;
         } else if (input.enabled && host_gui_draw_attempt == pending_source.application_attempt) {
-          // Stock GUI drew, but there is no matching clean scene and layer.
+          // Stock GUI drew, but the matching GUI inputs are missing.
           // Its closed B is still valid; it must not become an FI color input.
           window_functions.disable(window_owner);
           pending_receipt.result = WindowResult::HOST_GUI_FAILED;

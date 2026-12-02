@@ -14,6 +14,11 @@ inline constexpr wchar_t INDEPENDENT_FFX_DX12_DLL[] = L"nexus-ffx-dx12.dll";
 inline constexpr GUID APPLICATION_FRAME_IDENTITY_DXGI{0x59355a1d, 0x68d3, 0x438f, {0xb5, 0x49, 0x2c, 0xe8, 0xeb, 0x57, 0x9c, 0x71}};
 inline constexpr GUID FIXED_BUFFER_COUNT_DXGI{0x2a5ab9a3, 0x74df, 0x4570, {0xaf, 0x5b, 0x57, 0xf0, 0x5e, 0xa2, 0x51, 0xb1}};
 
+// A presenting owner can consume the closed B and the host UI layer directly.
+// Without this opt-in, the D3D11 frontend supplies a separate pre-GUI scene.
+inline constexpr GUID HOST_GUI_COMPLETE_BASE_DXGI{0x622bf73a, 0x3c56, 0x4fa1, {0xa4, 0x05, 0x9b, 0x32, 0x22, 0x77, 0x35, 0xf0}};
+inline constexpr uint32_t HOST_GUI_COMPLETE_BASE_DXGI_VERSION = 1;
+
 // The presenting owner may require recreation for a different buffer count.
 inline bool SupportsResizeBufferCount(IDXGISwapChain4* chain, UINT requested) noexcept {
   if (requested == 0) return true;

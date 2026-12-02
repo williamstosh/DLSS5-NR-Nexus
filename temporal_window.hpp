@@ -2110,7 +2110,11 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     std::optional<xefg_swapchain_result_t> initialization;
     bool retirement_deferred = false;
     const auto created = standalone_xefg_present::Create(window, options, owner, output, &initialization, &retirement_deferred);
-    if (created != WindowResult::READY) {
+    if (created == WindowResult::READY) {
+      // This resolver selects BACKBUFFER_UITEXTURE when a host UI layer is available.
+      (*output)->SetPrivateData(HOST_GUI_COMPLETE_BASE_DXGI, sizeof(HOST_GUI_COMPLETE_BASE_DXGI_VERSION),
+                                &HOST_GUI_COMPLETE_BASE_DXGI_VERSION);
+    } else {
       if (!retirement_deferred) fg::xefg::ReleaseStandaloneImages();
       GuardHook([&] {
         Log(reshade::log::level::warning, "Independent XeFG initialization: "
