@@ -225,7 +225,7 @@ bool MatchHqBand(float2 uv, float2 normal, float2 tangent, float4 centers, float
   const int2 shift = best_step + previous_edges - current_edges;
   if (abs(shift.x - shift.y) > 1 || any(abs(shift) > 16)) return false;
 
-  const float2 stored = f16tof32(f32tof16(0.5 * (shift.x + shift.y) * normal));
+  const float2 stored = GuideStoredMotion(0.5 * (shift.x + shift.y) * normal);
   const float2 old_uv = uv + stored;
   if (any(old_uv < centers.xy) || any(old_uv > centers.zw)) return false;
   float residual = HqBandColorError(color, PreviousSource.SampleLevel(LinearClamp, old_uv, 0).rgb);
@@ -286,6 +286,9 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
   const float4 centers = float4(source_visible.zw + 0.5 * source_texel,
       source_visible.zw + source_visible.xy - 0.5 * source_texel);
   const float2 spacing = 4.0 * source_texel;
+  // FINISH reruns this prefix for admitted pixels. Reserve the current patch
+  // and the base reprojection along with the branches entered during replay.
+  if (planning) work.taps += 8u;
   float3 current_patch[4];
   const float3 current_center = ReadDetailPatch(CurrentSource, uv, spacing, centers, current_patch);
   // Check both sides of the strongest axis. Averaging the sides would let a
@@ -297,8 +300,8 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
   const float3 current_after = horizontal ? current_patch[1] : current_patch[3];
   const float current_signal = dot(abs(current_center), 1.0 / 3.0);
   const float current_range = 4.0 * DetailContrast(current_patch);
-  const float2 regular_motion = f16tof32(f32tof16(regular_vector * source_visible.xy));
-  const float2 alternative_motion = f16tof32(f32tof16(coarse_alternative * source_visible.xy));
+  const float2 regular_motion = GuideStoredMotion(regular_vector * source_visible.xy);
+  const float2 alternative_motion = GuideStoredMotion(coarse_alternative * source_visible.xy);
   const float2 context_spacing = min(16.0 * analysis_to_source_uv, 64.0 * source_texel);
   const float2 alternative_gap = abs(alternative_motion - regular_motion);
   // The regular runner-up is useful only within the area checked below.
@@ -315,7 +318,7 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
       const bool vertical_band = HqBandHasEndpoints(CurrentSource, uv, float2(0.0, source_texel.y), centers, current_center);
       const uint axes = uint(horizontal_band) + uint(vertical_band);
       // A viable axis can use 40 color and depth taps. A rejected one only rereads its endpoints if another check revisits the pixel.
-      work.taps = 4u + 38u * axes;
+      work.taps += 4u + 38u * axes;
       work.revisit = axes != 0u;
     } else {
       float2 thin_motion;
@@ -383,14 +386,16 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
     if (any(cell < 0) || any(cell >= grid) || spatial_weight <= 0.0) continue;
     const float4 seed = HqFlow.Load(int3(cell, 0));
     if (seed.z < 0.35) continue;
-    const float2 motion = f16tof32(f32tof16(seed.xy * analysis_to_source_uv));
+    const float2 motion = GuideStoredMotion(seed.xy * analysis_to_source_uv);
     if (all(motion == regular_motion)) continue;
     const float2 seed_start = float2(cell) * 8.0;
     const float2 seed_uv = source_visible.zw
         + (seed_start + 0.5 * min(8.0, analysis_size - seed_start)) * analysis_to_source_uv;
     if (has_native_depth != 0) {
+      if (planning) ++work.taps;
       if (!HqSameDepth(native_depth, seed_uv)) continue;
     }
+    if (planning) ++work.taps;
     const float3 seed_color = CurrentSource.SampleLevel(LinearClamp, clamp(seed_uv, centers.xy, centers.zw), 0).rgb;
     if (SurfaceColorPenalty(current_center, seed_color) > 0.065) continue;
     // A seed on another light or dark tile can still belong to the same surface.
@@ -399,7 +404,9 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
     const float appearance = 1.0 - 0.5 * saturate((abs(current_signal - seed_signal) - current_range)
         / max(0.1, max(current_signal, seed_signal)));
 
-    const float error = all(motion == best_motion) ? hq_error
+    const bool reuse_error = all(motion == best_motion);
+    if (planning && !reuse_error) work.taps += 3u;
+    const float error = reuse_error ? hq_error
         : HqReprojectionError(uv + motion, axis, centers, current_center, current_before, current_after);
     // Search reliability qualifies the seed, but only a better local
     // reprojection justifies changing the regular vector.
@@ -439,6 +446,7 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
     const float2 offset = (tap < 2 ? float2(footprint.x, 0.0) : float2(0.0, footprint.y))
         * ((tap & 1u) != 0 ? 1.0 : -1.0);
     if (any(abs(offset) > spacing)) {
+      if (planning) ++work.taps;
       const float3 outer = CurrentSource.SampleLevel(LinearClamp, clamp(uv + offset, centers.xy, centers.zw), 0).rgb;
       if (SurfaceColorPenalty(current_center, outer) > 0.065) return regular_motion;
     }
@@ -495,7 +503,7 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
       total_weight += seed.z;
     }
   }
-  const float2 blended = f16tof32(f32tof16(weighted_motion / total_weight * analysis_to_source_uv));
+  const float2 blended = GuideStoredMotion(weighted_motion / total_weight * analysis_to_source_uv);
   if (any(blended != best_motion) && any(blended != regular_motion)) {
     const float blend_error = HqReprojectionError(uv + blended, axis, centers, current_center, current_before, current_after);
     if (blend_error < improvement_limit && blend_error <= hq_error + 0.0015) {
@@ -799,6 +807,13 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     Confidence[pixel] = 0.0;
     return;
   }
+#if defined(NR_NEXUS_AMD_FLOW_HQ)
+  const bool planning = padding.w == GUIDE_WORK_PLAN;
+  const bool finishing = padding.w == GUIDE_WORK_FINISH;
+  // Count the base selection reads that would be repeated for a revisit.
+  // The first pass itself is also used for an ordinary guide and is timed separately.
+  if (planning) work.taps += 3u + uint(has_native_depth != 0);
+#endif
   const float native_depth = has_native_depth != 0
       ? NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0) : 0.0;
   uint flow_width, flow_height;
@@ -835,6 +850,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
         if (offset >= lowest_cell_offset) continue;
         lowest_cell_offset = offset;
       }
+#if defined(NR_NEXUS_AMD_FLOW_HQ)
+      if (planning) work.taps += 3u + uint(has_native_depth != 0);
+#endif
       const float4 old_sample = Previous.SampleLevel(LinearClamp, old_uv, 0);
       const float old_luma = old_sample.a;
       const float2 old_gradient = float2(Previous.SampleLevel(LinearClamp, old_uv + float2(texel.x, 0), 0).a,
@@ -885,6 +903,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     // not at the viewport edges where filtering would mix cropped-out pixels.
     const float4 centers = float4(source_visible.zw + 0.5 * source_texel,
         source_visible.zw + source_visible.xy - 0.5 * source_texel);
+#if defined(NR_NEXUS_AMD_FLOW_HQ)
+    if (planning) work.taps += 5u + 5u * uint(small_motion);
+#endif
     float3 current_patch[4], previous_center;
     const float3 current_center = ReadDetailPatch(CurrentSource, uv, spacing, centers, current_patch);
     const float current_contrast = DetailContrast(current_patch);
@@ -902,6 +923,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
             const float2 candidate = center + direction * step;
             const float2 match_uv = uv + candidate;
             if (any(match_uv < centers.xy) || any(match_uv > centers.zw)) continue;
+#if defined(NR_NEXUS_AMD_FLOW_HQ)
+            if (planning) work.taps += 5u;
+#endif
             float3 match_center;
             const float error = DetailMatch(match_uv, spacing, centers, current_center, current_patch, current_contrast, match_center)
                 + 0.0006 * length(candidate / source_texel);
@@ -923,6 +947,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       const bool check_exposure = small_motion && original_error <= 0.0015 && current_contrast > 0.0015
           && consistent_brightness && dot(abs(brightness_change), 1.0 / 3.0) > 0.0015;
       if (check_exposure || check_competitors) {
+#if defined(NR_NEXUS_AMD_FLOW_HQ)
+        if (planning) work.taps += 5u;
+#endif
         const float2 coarse_uv = uv + coarse_offset;
         float3 match_center;
         const float coarse_error = DetailMatch(coarse_uv, spacing, centers, current_center, current_patch, current_contrast, match_center);
@@ -939,6 +966,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
             supported_taps[tap] = SurfaceColorPenalty(current_center, current_center + current_patch[tap]) < 0.044;
             support_count += (supported_taps[tap] ? 1u : 0u);
           }
+#if defined(NR_NEXUS_AMD_FLOW_HQ)
+          if (planning) work.taps += 5u;
+#endif
           const float coarse_surface_error = SurfaceDetailMatch(
               coarse_uv, spacing, centers, current_center, current_patch, supported_taps, support_count);
           float refined_error = coarse_surface_error;
@@ -952,6 +982,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
             if (all(candidate == vector) || all(candidate == refined_vector)) continue;
             const float2 old_uv = uv + candidate * source_visible.xy;
             if (any(old_uv < centers.xy) || any(old_uv > centers.zw)) continue;
+#if defined(NR_NEXUS_AMD_FLOW_HQ)
+            if (planning) work.taps += 5u + uint(has_native_depth != 0);
+#endif
             float distance_penalty = 0.0005 * min(4.0, length((candidate - vector) / texel));
             if (has_native_depth != 0) {
               const float2 center_uv = (float2(neighbor) + 0.5) * 8.0 * texel * source_visible.xy + source_visible.zw;
@@ -980,34 +1013,35 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
   }
   float2 stored_motion = vector * source_visible.xy;
 #if defined(NR_NEXUS_AMD_FLOW_HQ)
-  const bool planning = padding.w == GUIDE_WORK_PLAN;
-  const bool finishing = padding.w == GUIDE_WORK_FINISH;
   const float base_confidence = saturate(1.0 - best_error * 3.0);
   const float2 refined = DensifyHqMotion(pixel, uv, local_uv, vector,
       (alternative_error < 1e10 ? coarse_alternative : vector), native_depth, source_texel, planning, work, best_error);
-  if (finishing && work.verified) {
-    const uint2 base_bits = uint2(GuideStoredHalf(stored_motion.x), GuideStoredHalf(stored_motion.y));
-    const uint2 refined_bits = uint2(GuideStoredHalf(refined.x), GuideStoredHalf(refined.y));
-    work.motion_written = any(base_bits != refined_bits);
-    if (work.motion_written) stored_motion = f16tof32(refined_bits);
-  } else if (!planning && !finishing) {
-    stored_motion = refined;
+  if (finishing) {
+    const float refined_confidence = saturate(1.0 - best_error * 3.0);
+    work.verified = work.verified && refined_confidence >= 0.15;
+    work.motion_written = work.verified && any(GuideStoredMotion(stored_motion) != refined);
+    if (work.motion_written) {
+      Motion[pixel] = refined;
+      Confidence[pixel] = refined_confidence;
+    } else if ((work.verified || work.confidence_only) && base_confidence >= 0.15
+               && GuideStoredHalf(refined_confidence) != GuideStoredHalf(base_confidence)) {
+      // PLAN already encoded any low-confidence current-surface conflict.
+      // Keep that encoding when the stored vector stays the same.
+      Confidence[pixel] = refined_confidence;
+      work.confidence_written = true;
+    }
+    return;
   }
-  if (!finishing || work.motion_written) Motion[pixel] = stored_motion;
-#else
-  Motion[pixel] = stored_motion;
+  if (!planning) stored_motion = refined;
 #endif
+  Motion[pixel] = stored_motion;
   const float confidence = saturate(1.0 - best_error * 3.0);
   bool current_only = false;
-  // Read the same half-float displacement the consumer receives.
+  // Preserve the ordinary guide's half-float conflict check for the base value.
   const float2 old_uv = uv + f16tof32(f32tof16(stored_motion));
   const float4 centers = float4(source_visible.zw + 0.5 * source_texel,
       source_visible.zw + source_visible.xy - 0.5 * source_texel);
-  bool check_conflict = confidence < 0.15;
-#if defined(NR_NEXUS_AMD_FLOW_HQ)
-  check_conflict = check_conflict || (finishing && !work.motion_written && base_confidence < 0.15);
-#endif
-  [branch] if (check_conflict && all(old_uv >= centers.xy) && all(old_uv <= centers.zw)) {
+  [branch] if (confidence < 0.15 && all(old_uv >= centers.xy) && all(old_uv <= centers.zw)) {
     const float3 current_color = CurrentSource.SampleLevel(LinearClamp, uv, 0).rgb;
     const float3 old_color = PreviousSource.SampleLevel(LinearClamp, old_uv, 0).rgb;
     [branch] if (SurfaceColorPenalty(current_color, old_color) > 0.15) {
@@ -1051,20 +1085,6 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     }
   }
 #if defined(NR_NEXUS_AMD_FLOW_HQ)
-  if (finishing) {
-    const float refined_confidence = (current_only && confidence < 0.15
-        ? (GuideStoredHalf(confidence) == 0u ? kZeroConfidenceConflict : -confidence) : confidence);
-    if (work.motion_written) {
-      Confidence[pixel] = refined_confidence;
-      return;
-    }
-    const float encoded_base = (current_only && base_confidence < 0.15
-        ? (f32tof16(base_confidence) == 0u ? kZeroConfidenceConflict : -base_confidence) : base_confidence);
-    work.confidence_written = (work.verified || work.confidence_only)
-        && GuideStoredHalf(refined_confidence) != GuideStoredHalf(encoded_base);
-    if (work.confidence_written) Confidence[pixel] = refined_confidence;
-    return;
-  }
   if (planning && work.confidence_only) {
     const float lowered = min(confidence, saturate(1.0 - kHqAmbiguousError * 3.0));
     work.confidence_written = GuideStoredHalf(lowered) != GuideStoredHalf(confidence);

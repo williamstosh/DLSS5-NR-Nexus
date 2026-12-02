@@ -130,3 +130,7 @@ uint GuideStoredHalf(float value) {
   const uint half_bits = f32tof16(value);
   return half_bits - uint(abs(f16tof32(half_bits)) > abs(value));
 }
+
+float2 GuideStoredMotion(float2 motion) {
+  return f16tof32(uint2(GuideStoredHalf(motion.x), GuideStoredHalf(motion.y)));
+}
