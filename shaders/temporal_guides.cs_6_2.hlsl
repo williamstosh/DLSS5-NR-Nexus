@@ -381,7 +381,7 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
   float context_quality = 0.0;
   float context_error = 0.0;
   bool ambiguous = false;
-  [unroll] for (uint i = 0; i < 4; ++i) {
+  [loop] for (uint i = 0; i < 4; ++i) {
     accepted[i] = 0.0;
     const int2 offset = int2(i & 1u, i >> 1u);
     const int2 cell = first + offset;
@@ -617,12 +617,13 @@ void WriteXeFGDeviceDepth(uint2 pixel, float2 uv) {
 groupshared float sums[6][64];
 
 #if defined(NR_NEXUS_AMD_FLOW_HQ)
-void WriteGuide(uint3 dispatch_id, uint group_index, inout GuideWorkRequest work) {
+void WriteGuide(uint3 dispatch_id, bool planning, bool finishing, inout GuideWorkRequest work) {
 #else
 [numthreads(8, 8, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIndex) {
 #endif
   const uint2 pixel = dispatch_id.xy;
+#if !defined(NR_NEXUS_AMD_FLOW_HQ)
   if (mode == 0) {
     if (any(pixel >= uint2(analysis_width, analysis_height))) return;
     const float2 uv = (pixel + 0.5) / float2(analysis_width, analysis_height) * source_visible.xy + source_visible.zw;
@@ -813,6 +814,12 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     Confidence[pixel] = warmed != 0 && covered ? 1.0 : 0.0;
     return;
   }
+#else
+  // Only the AMD motion-estimation dispatch binds this pipeline.
+  if (any(pixel >= uint2(width, height))) return;
+  const float2 uv = (pixel + 0.5) / float2(width, height);
+  const bool flow_ready = warmed != 0 && (SceneChange.Load(int3(1, 0, 0)) & 0x0fu) == 0u;
+#endif
   const float2 local_uv = (uv - source_visible.zw) / source_visible.xy;
   // An invalid flow still writes deterministic neutral guides, without the dense search.
   if (!flow_ready || any(local_uv < 0.0) || any(local_uv > 1.0)) {
@@ -821,8 +828,6 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     return;
   }
 #if defined(NR_NEXUS_AMD_FLOW_HQ)
-  const bool planning = padding.w == GUIDE_WORK_PLAN;
-  const bool finishing = padding.w == GUIDE_WORK_FINISH;
   // Count the base selection reads that would be repeated for a revisit.
   // The first pass itself is also used for an ordinary guide and is timed separately.
   if (planning) work.taps += 3u + uint(has_native_depth != 0);
@@ -846,6 +851,18 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
   float2 coarse_alternative = 0.0;
 #endif
   const int2 cell_flow = Flow.Load(int3(cell, 0));
+#if defined(NR_NEXUS_AMD_FLOW_HQ)
+  // Repeated block motion has the same previous color and gradients. The
+  // source cells still supply independent depth and distance penalties.
+  const float2 cell_old_uv = local_uv + float2(cell_flow) * texel;
+  float4 cell_old_sample = 0.0;
+  float2 cell_old_gradient = 0.0;
+  if (all(cell_old_uv >= 0.0) && all(cell_old_uv <= 1.0)) {
+    cell_old_sample = Previous.SampleLevel(LinearClamp, cell_old_uv, 0);
+    cell_old_gradient = float2(Previous.SampleLevel(LinearClamp, cell_old_uv + float2(texel.x, 0), 0).a,
+        Previous.SampleLevel(LinearClamp, cell_old_uv + float2(0, texel.y), 0).a) - cell_old_sample.a;
+  }
+#endif
   int lowest_cell_offset = 3;
   bool competing_flow = false;
   [unroll] for (int y = -1; y <= 1; ++y) {
@@ -865,11 +882,20 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       }
 #if defined(NR_NEXUS_AMD_FLOW_HQ)
       if (planning) work.taps += 3u + uint(has_native_depth != 0);
-#endif
+      float4 old_sample = cell_old_sample;
+      float2 old_gradient = cell_old_gradient;
+      [branch] if (!matches_cell) {
+        old_sample = Previous.SampleLevel(LinearClamp, old_uv, 0);
+        old_gradient = float2(Previous.SampleLevel(LinearClamp, old_uv + float2(texel.x, 0), 0).a,
+            Previous.SampleLevel(LinearClamp, old_uv + float2(0, texel.y), 0).a) - old_sample.a;
+      }
+      const float old_luma = old_sample.a;
+#else
       const float4 old_sample = Previous.SampleLevel(LinearClamp, old_uv, 0);
       const float old_luma = old_sample.a;
       const float2 old_gradient = float2(Previous.SampleLevel(LinearClamp, old_uv + float2(texel.x, 0), 0).a,
           Previous.SampleLevel(LinearClamp, old_uv + float2(0, texel.y), 0).a) - old_luma;
+#endif
       // Local normalized residual and gradients are less sensitive to a global
       // exposure change than absolute RGB distance. The neighborhood chooses
       // motion within the matching surface rather than blending across edges.
@@ -1165,7 +1191,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
     if (group_index < 2u) guide_revisit_mask[group_index] = 0u;
     if (group_index == 0u) guide_tile_taps = 0u;
     GroupMemoryBarrierWithGroupSync();
-    WriteGuide(dispatch_id, group_index, work);
+    WriteGuide(dispatch_id, true, false, work);
     if (work.revisit) InterlockedOr(guide_revisit_mask[word], bit);
     const uint taps = WaveActiveSum(work.revisit ? work.taps : 0u);
     const uint confidence_writes = WaveActiveCountBits(work.confidence_written);
@@ -1185,7 +1211,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
     const uint order = (tile % stride) * GUIDE_WORK_REGIONS + tile / stride;
     const uint cutoff = GuideWork.Load(GUIDE_WORK_TILE_CUTOFF);
     if (order >= cutoff || (GuideWork.Load(mask_offset + 4u * word) & bit) == 0u) return;
-    WriteGuide(dispatch_id, group_index, work);
+    WriteGuide(dispatch_id, false, true, work);
 #if defined(NR_NEXUS_AMD_FLOW_HQ_SEAMS)
     uint2 seam = 0u;
     if (cutoff < stride * GUIDE_WORK_REGIONS && all(GuideSeamReserve() < uint2(padding.z, padding.y))) {
@@ -1214,6 +1240,6 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
     }
     return;
   }
-  WriteGuide(dispatch_id, group_index, work);
+  WriteGuide(dispatch_id, false, false, work);
 }
 #endif
