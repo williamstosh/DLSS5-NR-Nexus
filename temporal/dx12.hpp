@@ -527,7 +527,10 @@ struct Context {
     const auto run_start = target->timing.Active() && (!compute || target->timed_depth_fence != nullptr)
         ? xefg_stage_timing::Qpc() : 0;
 #endif
-    if (!target->session->RunQueued(target->binding)) return false;
+    if (!target->session->RunQueued(target->binding)) {
+      if (current_depth != nullptr) current_depth->RequestStockFallback(target->session);
+      return false;
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto run_end = run_start != 0 ? xefg_stage_timing::Qpc() : 0;
 #endif
@@ -1256,11 +1259,9 @@ struct Context {
     const bool legacy_current_depth = !depth_policy.has_value() && !reset && native_motion == nullptr
         && input.native_depth == nullptr && width == depth_width && height == depth_height;
     if (prepare_standalone && current_depth != nullptr && (current_model_depth || legacy_current_depth)) {
-      if (estimated_slot != nullptr) {
-        estimate_session = estimated_slot->session;
-      } else {
-        std::shared_lock lock(current_depth->mutex, std::try_to_lock);
-        if (lock.owns_lock()) estimate_session = current_depth->ready;
+      estimate_session = current_depth->ReadySession();
+      if (estimated_slot != nullptr && estimated_slot->session != estimate_session) {
+        estimated_slot.reset();
       }
     }
     const bool compute_model = estimate_session != nullptr
@@ -1369,6 +1370,10 @@ struct Context {
         anchor = anchor_worker->completed;
         model_width = anchor_worker->width;
         model_height = anchor_worker->height;
+        if (requested_anchor != 0 && anchor_worker->failed_generation == input.source_generation
+            && anchor_worker->failed_sequence == requested_anchor) {
+          anchor_refresh_due = true;
+        }
       }
       if (confirmed_media != nullptr) {
         std::unique_lock lock(anchor_worker->mutex, std::try_to_lock);

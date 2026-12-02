@@ -23,6 +23,7 @@
 namespace renodx::addons::dlss5::temporal_backend::dx12 {
 
 enum class DepthGraph { NONE, PACKED, STOCK };
+enum class DepthGraphPreference { PREFER_PACKED, STOCK_ONLY };
 
 struct DepthSession {
   static constexpr wchar_t ORIGINAL_GRAPH[] = L"depth-anything-v2-small.onnx";
@@ -116,7 +117,8 @@ struct DepthSession {
   // Initialize on a worker, before using the session on the frame path.
   // DirectML uses the supplied queue on the same native device.
   bool Initialize(ID3D12Device* device, ID3D12CommandQueue* command_queue,
-                  const std::filesystem::path& assets, bool gpu_only = false) {
+                  const std::filesystem::path& assets, bool gpu_only = false,
+                  DepthGraphPreference preference = DepthGraphPreference::PREFER_PACKED) {
     queue = command_queue;
     dml_module = LoadLibraryExW((assets / L"DirectML.dll").c_str(), nullptr,
                                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
@@ -206,11 +208,15 @@ struct DepthSession {
 
     // The packed operator must be supported by DirectML. Stock keeps the
     // worker's existing provider policy and the queued path's GPU-only policy.
-    if (try_graph(PACKED_ATTENTION_GRAPH, true)) {
-      graph = DepthGraph::PACKED;
-    } else {
-      packed_error = std::move(error);
-      error.clear();
+    if (preference == DepthGraphPreference::PREFER_PACKED) {
+      if (try_graph(PACKED_ATTENTION_GRAPH, true)) {
+        graph = DepthGraph::PACKED;
+      } else {
+        packed_error = std::move(error);
+        error.clear();
+      }
+    }
+    if (graph == DepthGraph::NONE) {
       if (!try_graph(ORIGINAL_GRAPH, gpu_only)) return false;
       graph = DepthGraph::STOCK;
     }
@@ -271,9 +277,18 @@ struct DepthSession {
   }
 
   // The anchor worker uses default run options and its existing completion fence.
+  // The caller retains its binding until that fence completes even on failure.
+  bool Run(Binding& binding) {
+    if (binding.owner != this || binding.io == nullptr) {
+      error = "Depth inference requires a binding for this session";
+      return false;
+    }
+    return Check(api->RunWithBinding(session, nullptr, binding.io));
+  }
+
   bool Run(ID3D12Resource* input, ID3D12Resource* output) {
     Binding binding;
-    return Bind(input, output, &binding) && Check(api->RunWithBinding(session, nullptr, binding.io));
+    return Bind(input, output, &binding) && Run(binding);
   }
 
   // Serialize calls to this session. Submit the input write and UAV ordering

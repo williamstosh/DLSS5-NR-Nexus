@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <ranges>
 #include <shared_mutex>
@@ -38,8 +39,8 @@ struct Buffer {
   }
 };
 
-struct CurrentDepthModel {
-  std::shared_mutex mutex;
+struct CurrentDepthModel : std::enable_shared_from_this<CurrentDepthModel> {
+  mutable std::shared_mutex mutex;
   std::shared_ptr<DepthSession> ready;
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
@@ -47,10 +48,10 @@ struct CurrentDepthModel {
   std::filesystem::path assets;
   HMODULE module = nullptr;
 
-  std::shared_ptr<DepthSession> OpenSession() const {
-    const auto open = [this](ID3D12CommandQueue* target, std::string_view purpose) -> std::shared_ptr<DepthSession> {
+  std::shared_ptr<DepthSession> OpenSession(DepthGraphPreference preference = DepthGraphPreference::PREFER_PACKED) const {
+    const auto open = [&](ID3D12CommandQueue* target, std::string_view purpose) -> std::shared_ptr<DepthSession> {
       auto session = std::make_shared<DepthSession>();
-      const bool initialized = session->Initialize(device.Get(), target, assets, true);
+      const bool initialized = session->Initialize(device.Get(), target, assets, true, preference);
       session->ReportSelection(purpose);
       if (!initialized) return {};
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -62,6 +63,64 @@ struct CurrentDepthModel {
       if (auto session = open(preferred_queue.Get(), "on-queue (preferred)")) return session;
     }
     return open(queue.Get(), "on-queue");
+  }
+
+  // A null snapshot means unavailable for this source. Callers compare the
+  // session identity before recording or submitting a slot, and retire an old
+  // slot with its existing queue fences before destroying or rebinding it.
+  std::shared_ptr<DepthSession> ReadySession() const {
+    std::shared_lock lock(mutex, std::try_to_lock);
+    return (lock.owns_lock() ? ready : nullptr);
+  }
+
+ private:
+  struct StockReload {
+    std::shared_ptr<CurrentDepthModel> state;
+    HMODULE module = nullptr;
+  };
+
+  static DWORD WINAPI LoadStock(void* argument) {
+    HMODULE module = nullptr;
+    {
+      const std::unique_ptr<StockReload> job(static_cast<StockReload*>(argument));
+      module = job->module;
+      try {
+        auto session = job->state->OpenSession(DepthGraphPreference::STOCK_ONLY);
+        if (session != nullptr) {
+          std::unique_lock lock(job->state->mutex);
+          job->state->ready = std::move(session);
+        }
+      } catch (...) {
+        OutputDebugStringA("[" NR_NEXUS_NAME "] DA2 on-queue stock reload failed\n");
+      }
+    }
+    FreeLibraryAndExitThread(module, 0);
+  }
+
+ public:
+  // Called after a failed RunQueued. The caller still owns the failed slot,
+  // and must fence any work that RunQueued may already have submitted.
+  void RequestStockFallback(const std::shared_ptr<DepthSession>& failed_session) {
+    if (failed_session == nullptr || failed_session->graph != DepthGraph::PACKED) return;
+    {
+      std::unique_lock lock(mutex);
+      if (ready != failed_session) return;
+      ready.reset();
+    }
+    OutputDebugStringA("[" NR_NEXUS_NAME "] DA2 on-queue packed inference failed; reloading stock\n");
+    auto state = weak_from_this().lock();
+    auto* job = (state != nullptr ? new (std::nothrow) StockReload{.state = std::move(state)} : nullptr);
+    if (job != nullptr) {
+      if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&LoadStock), &job->module)) {
+        if (const auto thread = CreateThread(nullptr, 0, LoadStock, job, 0, nullptr); thread != nullptr) {
+          CloseHandle(thread);
+          return;
+        }
+        FreeLibrary(job->module);
+      }
+      delete job;
+    }
+    OutputDebugStringA("[" NR_NEXUS_NAME "] DA2 on-queue stock reload could not start\n");
   }
 };
 
@@ -153,6 +212,7 @@ struct AnchorWorker {
   bool busy = false;
   bool stopping = false;
   uint32_t width = 0, height = 0;
+  uint64_t failed_generation = 0, failed_sequence = 0;
   std::string error;
   double initialization_ms = 0, inference_ms = 0;
 
@@ -171,29 +231,44 @@ static DWORD WINAPI AnchorWorkerEntry(void* argument) {
         static_cast<std::shared_ptr<AnchorWorker>*>(argument));
     const auto state = *argument_owner;
     module = state->worker_module;
+    struct Dispatch {
+      std::unique_ptr<DepthSession> session = std::make_unique<DepthSession>();
+      std::shared_ptr<Anchor> anchor;
+      std::optional<MediaPreparation> media;
+      Microsoft::WRL::ComPtr<ID3D12Fence> completed;
+      Microsoft::WRL::ComPtr<ID3D12CommandAllocator> media_allocator;
+      Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> media_commands;
+      Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> media_descriptors;
+      Microsoft::WRL::ComPtr<ID3D12RootSignature> guide_root;
+      Microsoft::WRL::ComPtr<ID3D12PipelineState> guide_pipeline;
+      std::optional<DepthSession::Binding> binding;
+    };
+    // Keep submitted operands and their binding together when GPU completion
+    // cannot be proven. Allocate this holder once before any submission.
+    auto dispatch = std::make_unique<Dispatch>();
+    auto& session = dispatch->session;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
     const D3D12_COMMAND_QUEUE_DESC description{.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE};
-    DepthSession session;
     const auto initialization_started = std::chrono::steady_clock::now();
     const bool queue_ready = SUCCEEDED(state->device->CreateCommandQueue(&description, IID_PPV_ARGS(&queue)));
     if (!queue_ready) {
-      session.error = "Depth worker compute queue creation failed";
+      session->error = "Depth worker compute queue creation failed";
     }
-    const bool initialized = queue_ready && session.Initialize(state->device.Get(), queue.Get(), state->assets);
-    session.ReportSelection("anchor worker");
-    Microsoft::WRL::ComPtr<ID3D12Fence> completed;
+    const bool initialized = queue_ready && session->Initialize(state->device.Get(), queue.Get(), state->assets);
+    session->ReportSelection("anchor worker");
+    auto& completed = dispatch->completed;
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     uint64_t completed_value = 0;
     bool completion_ready = initialized && event != nullptr
                             && SUCCEEDED(state->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&completed)));
     decltype(state->pool) pool;
     if (completion_ready) {
-      const uint64_t pixels = uint64_t{session.width} * session.height;
+      const uint64_t pixels = uint64_t{session->width} * session->height;
       for (auto& slot : pool) {
         slot = std::make_shared<Anchor>();
-        slot->width = session.width;
-        slot->height = session.height;
-        slot->graph = session.graph;
+        slot->width = session->width;
+        slot->height = session->height;
+        slot->graph = session->graph;
         if (!slot->input.Create(state->device.Get(), pixels * 3 * sizeof(float))
             || !slot->output.Create(state->device.Get(), pixels * sizeof(float))) {
           completion_ready = false;
@@ -209,17 +284,17 @@ static DWORD WINAPI AnchorWorkerEntry(void* argument) {
         if (state->guide_root != nullptr && state->guide_pipeline != nullptr) {
           state->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&state->media_retired));
         }
-        state->width = session.width;
-        state->height = session.height;
+        state->width = session->width;
+        state->height = session->height;
       }
-      state->error = session.error;
+      state->error = session->error;
       state->initialization_ms = std::chrono::duration<double, std::milli>(
                                      std::chrono::steady_clock::now() - initialization_started)
                                      .count();
     }
-    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> media_allocator;
-    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> media_commands;
-    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> media_descriptors;
+    auto& media_allocator = dispatch->media_allocator;
+    auto& media_commands = dispatch->media_commands;
+    auto& media_descriptors = dispatch->media_descriptors;
     const auto prepare_media = [&](const MediaPreparation& media, const Anchor& anchor) {
       if (media_allocator == nullptr || media_commands == nullptr || media_descriptors == nullptr) {
         constexpr D3D12_DESCRIPTOR_HEAP_DESC heap{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -281,18 +356,20 @@ static DWORD WINAPI AnchorWorkerEntry(void* argument) {
       queue->ExecuteCommandLists(1, lists);
       return true;
     };
-    const auto wait_completed = [&] {
+    const auto wait_completed = [&](DWORD timeout) {
       const auto value = ++completed_value;
-      return SUCCEEDED(queue->Signal(completed.Get(), value))
-             && SUCCEEDED(completed->SetEventOnCompletion(value, event))
-             && WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0
-             && completed->GetCompletedValue() != UINT64_MAX;
+      if (FAILED(queue->Signal(completed.Get(), value))) return false;
+      if (SUCCEEDED(completed->SetEventOnCompletion(value, event))) {
+        WaitForSingleObject(event, timeout);
+      }
+      const auto reached = completed->GetCompletedValue();
+      return reached != UINT64_MAX && reached >= value;
     };
     LARGE_INTEGER frequency{};
     QueryPerformanceFrequency(&frequency);
     while (completion_ready) {
-      std::shared_ptr<Anchor> anchor;
-      std::optional<MediaPreparation> media;
+      auto& anchor = dispatch->anchor;
+      auto& media = dispatch->media;
       bool stop = false;
       {
         std::unique_lock lock(state->mutex);
@@ -346,10 +423,15 @@ static DWORD WINAPI AnchorWorkerEntry(void* argument) {
       }
       if (stop && !media.has_value()) break;
       const auto inference_started = std::chrono::steady_clock::now();
+      const auto infer = [&] {
+        dispatch->binding.emplace();
+        return session->Bind(anchor->input.resource.Get(), anchor->output.resource.Get(), &*dispatch->binding)
+            && session->Run(*dispatch->binding);
+      };
       if (media.has_value()) {
         const bool recorded = anchor != nullptr && prepare_media(*media, *anchor);
-        const bool inferred = recorded && session.Run(anchor->input.resource.Get(), anchor->output.resource.Get());
-        const bool drained = !recorded || wait_completed();
+        const bool inferred = recorded && infer();
+        const bool drained = !recorded || wait_completed(INFINITE) || wait_completed(5000);
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
         {
@@ -368,25 +450,72 @@ static DWORD WINAPI AnchorWorkerEntry(void* argument) {
           }
           state->media_running = false;
         }
-        if (!drained || stop) break;
+        if (!drained) {
+          if (SUCCEEDED(state->device->GetDeviceRemovedReason())) {
+            dispatch->guide_root = state->guide_root;
+            dispatch->guide_pipeline = state->guide_pipeline;
+            (void)dispatch.release();
+            module = nullptr;  // The unfenced dispatch retains this reference until process exit.
+          }
+          break;
+        }
+        dispatch->binding.reset();
+        anchor.reset();
+        media.reset();
+        if (stop) break;
         continue;
       }
-      const bool inferred = SUCCEEDED(queue->Wait(anchor->producer_fence.Get(), anchor->producer_value))
-                            && session.Run(anchor->input.resource.Get(), anchor->output.resource.Get())
-                            && wait_completed();
+      const bool ordered = SUCCEEDED(queue->Wait(anchor->producer_fence.Get(), anchor->producer_value));
+      const bool inferred = ordered && infer();
+      const bool drained = !ordered || wait_completed(INFINITE) || wait_completed(5000);
+      if (!drained) {
+        {
+          std::unique_lock lock(state->mutex);
+          state->stopping = true;
+          state->initialized = false;
+          state->error = "Depth model work has no proven completion";
+        }
+        if (SUCCEEDED(state->device->GetDeviceRemovedReason())) {
+          (void)dispatch.release();
+          module = nullptr;
+        }
+        break;
+      }
+      dispatch->binding.reset();
+      const auto inference_error = session->error;
+      if (ordered && !inferred && session->graph == DepthGraph::PACKED) {
+        auto stock = std::make_unique<DepthSession>();
+        const bool opened = stock->Initialize(state->device.Get(), queue.Get(), state->assets, false,
+                                               DepthGraphPreference::STOCK_ONLY);
+        stock->ReportSelection("anchor worker after packed inference failed");
+        std::unique_lock lock(state->mutex);
+        state->completed.reset();
+        if (opened) {
+          session = std::move(stock);
+        } else {
+          state->initialized = false;
+          completion_ready = false;
+        }
+      }
       // Only an actual completion fence publishes the anchor across queues.
       // Waiting is confined to this worker, never a frame-recording callback.
       {
         std::unique_lock lock(state->mutex);
         if (inferred) {
+          anchor->graph = session->graph;
+          state->failed_generation = state->failed_sequence = 0;
           state->completed = std::move(anchor);
+        } else {
+          state->failed_generation = anchor->generation;
+          state->failed_sequence = anchor->sequence;
         }
         state->inference_ms = std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - inference_started)
                                   .count();
-        state->error = session.error;
+        state->error = inference_error;
         state->busy = false;
       }
+      anchor.reset();
     }
 
     if (event != nullptr) CloseHandle(event);
