@@ -127,7 +127,7 @@ inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const
 }
 
 inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream, IUnknown* color,
-                                                   IUnknown* queue, bool d3d11, bool dlaa_source = false) {
+                                                   IUnknown* queue, bool d3d11, bool dlaa_source) {
   if ((!stream.temporal_fg_owner && !dlaa_source) || !stream.standalone_source.complete_scene
       || color == nullptr || queue == nullptr) return nullptr;
   const auto resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color));

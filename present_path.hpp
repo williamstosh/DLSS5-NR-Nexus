@@ -805,7 +805,7 @@ struct PresentStream {
 };
 
 inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream, IUnknown* color,
-                                                   IUnknown* queue, bool d3d11);
+                                                   IUnknown* queue, bool d3d11, bool dlaa_source = false);
 
 struct PresentRetired {
   IUnknown* object = nullptr;
