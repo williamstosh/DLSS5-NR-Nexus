@@ -255,6 +255,7 @@ struct GuideSampleIdentity {
   uint64_t guide_fence = 0;
   uint64_t guide_fence_value = 0;
   uint32_t present_id = 0;
+  uint32_t depth_policy = UINT32_MAX;
 };
 
 struct GuideSampleResource {
@@ -340,6 +341,7 @@ class GuideSample {
     readback_->Unmap(0, &no_writes);
     TraceLoggingWrite(Provider(), "OnlyNowGuidePixels", TraceLoggingLevel(5),
         TraceLoggingUInt64(identity_.context, "Context"), TraceLoggingUInt32(identity_.present_id, "PresentId"),
+        TraceLoggingUInt32(identity_.depth_policy, "DepthPolicy"),
         TraceLoggingUInt64(identity_.epoch, "Epoch"), TraceLoggingUInt64(identity_.sequence, "Sequence"),
         TraceLoggingUInt64(identity_.reference_sequence, "ReferenceSequence"),
         TraceLoggingUInt64(identity_.color_version, "ColorVersion"), TraceLoggingUInt64(list_, "TagList"),

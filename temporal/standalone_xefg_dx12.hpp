@@ -927,7 +927,9 @@ class Window {
             {.context = reinterpret_cast<uintptr_t>(context_), .epoch = frame.source_epoch, .sequence = frame.source_sequence,
              .reference_sequence = frame.estimate_reference_sequence, .color_version = frame.color_version,
              .guide_fence = reinterpret_cast<uintptr_t>(frame.guides_fence), .guide_fence_value = frame.guides_value,
-             .present_id = frame.present_id}, sdk_motion.offset.x, sdk_motion.offset.y, motion_extent.x, motion_extent.y,
+             .present_id = frame.present_id,
+             .depth_policy = (frame.shared_depth_policy ? static_cast<uint32_t>(*frame.shared_depth_policy) : UINT32_MAX)},
+            sdk_motion.offset.x, sdk_motion.offset.y, motion_extent.x, motion_extent.y,
             {{{frame.motion.texture, frame.motion.state}, {sdk_motion.texture, sdk_motion.state},
               {sdk_depth.texture, sdk_depth.state}}});
       }
@@ -1019,6 +1021,15 @@ class Window {
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (timing_this_list) {
       slot.timing.Submitted(fence_.Get(), slot.fence_value, frame.source_epoch, frame.source_sequence);
+    }
+    if (prepared.resources_tagged && frame.shared_depth_policy && xefg_stage_timing::Enabled()) {
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "SharedDepthXeFGTag", TraceLoggingLevel(5),
+          TraceLoggingUInt64(frame.source_epoch, "Epoch"), TraceLoggingUInt64(frame.source_sequence, "Sequence"),
+          TraceLoggingUInt64(frame.color_version, "ColorVersion"), TraceLoggingUInt32(frame.present_id, "PresentId"),
+          TraceLoggingUInt32(static_cast<uint32_t>(*frame.shared_depth_policy), "DepthPolicy"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(sdk_depth.texture), "TaggedDepth"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(fence_.Get()), "Fence"), TraceLoggingUInt64(slot.fence_value, "FenceValue"),
+          TraceLoggingBool(prepared.reset_history, "Reset"));
     }
     if (sample_this_list && prepared.resources_tagged) {
       slot.guide_sample.Submitted(slot.fence_value);

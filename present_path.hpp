@@ -7727,6 +7727,8 @@ inline void RunPresentPath(
       // Only the delivered branch holds runtime_mutex and may read the publication.
       const auto* guides = (delivered ? target.temporal_delivery : nullptr);
       const auto& receipt = amd_analysis.refinement;
+      const bool depth_delivery = guides != nullptr && guides->depth_policy.has_value()
+          && guides->HasGuides(target.temporal_source_generation, target.temporal_source_sequence);
       const bool exact = guides != nullptr && guides->context != nullptr && guides->context->native != nullptr
                          && written_color.motion_source == temporal_backend::MotionSourceDx12::AMD_ESTIMATED
                          && guides->HasGuides(target.temporal_source_generation, target.temporal_source_sequence)
@@ -7751,6 +7753,9 @@ inline void RunPresentPath(
           TraceLoggingUInt32(exact ? static_cast<uint32_t>(receipt.fallback) : 0, "FallbackSeen"),
           TraceLoggingUInt32(exact ? receipt.grid.width : 0, "GridWidth"),
           TraceLoggingUInt32(exact ? receipt.grid.height : 0, "GridHeight"),
+          TraceLoggingUInt32(depth_delivery ? static_cast<uint32_t>(*guides->depth_policy) : UINT32_MAX, "DepthPolicy"),
+          TraceLoggingUInt32(depth_delivery ? static_cast<uint32_t>(guides->depth_binding) : 0u, "DepthBinding"),
+          TraceLoggingBool(depth_delivery && guides->guides.depth_ready, "DepthReady"),
           TraceLoggingUInt32(written_color.pass_count, "PassCount"),
           TraceLoggingBool(delivered, "Delivered"));
     };
