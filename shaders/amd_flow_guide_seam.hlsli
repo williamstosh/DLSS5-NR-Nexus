@@ -62,7 +62,8 @@ bool TryGuideSeam(uint2 pixel, uint2 donor, int2 direction, GuideWorkRequest wor
       || any(max(uv, max(candidate, incumbent)) > centers.zw)) return false;
   const float3 current = CurrentSource.SampleLevel(LinearClamp, uv, 0).rgb;
   const float3 donor_color = CurrentSource.SampleLevel(LinearClamp, donor_uv, 0).rgb;
-  if (SurfaceColorPenalty(current, donor_color) > 0.044) return false;
+  // Chroma alone accepts two gray surfaces at very different luminance.
+  if (!(GuideSeamError(current, donor_color) <= 0.044)) return false;
   const float depth = has_native_depth != 0 ? NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0) : 0.0;
   if (has_native_depth != 0 && !HqSameDepth(depth, donor_uv)) return false;
   const float new_center = GuideSeamError(current, PreviousSource.SampleLevel(LinearClamp, candidate, 0).rgb);
@@ -76,7 +77,7 @@ bool TryGuideSeam(uint2 pixel, uint2 donor, int2 direction, GuideWorkRequest wor
     if (any(min(uv, min(candidate, incumbent)) + offset < centers.xy)
         || any(max(uv, max(candidate, incumbent)) + offset > centers.zw)) continue;
     const float3 side = CurrentSource.SampleLevel(LinearClamp, uv + offset, 0).rgb;
-    if (SurfaceColorPenalty(current, side) > 0.044 || (has_native_depth != 0 && !HqSameDepth(depth, uv + offset))) continue;
+    if (!(GuideSeamError(current, side) <= 0.044) || (has_native_depth != 0 && !HqSameDepth(depth, uv + offset))) continue;
     const float next = GuideSeamError(side, PreviousSource.SampleLevel(LinearClamp, candidate + offset, 0).rgb);
     const float old = GuideSeamError(side, PreviousSource.SampleLevel(LinearClamp, incumbent + offset, 0).rgb);
     if (!(next <= min(0.055, old + 0.008))) return false;
