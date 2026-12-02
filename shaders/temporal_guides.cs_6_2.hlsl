@@ -147,12 +147,18 @@ float HqBandColorError(float3 reference, float3 sample) {
 int2 HqBandEdges(Texture2D<float4> source, float2 center, float2 texel, float4 centers, float3 color) {
   const int radius = 12;
   if (any(center - radius * texel < centers.xy) || any(center + radius * texel > centers.zw)) return 0;
-  int2 edges;
+  // Both endpoints must pass before either side needs to be bisected.
   [unroll] for (uint side = 0; side < 2; ++side) {
     const int sign = (side == 0 ? -1 : 1);
     const float2 direction = sign * texel;
     const float3 outside = source.SampleLevel(LinearClamp, center + radius * direction, 0).rgb;
     if (HqBandColorError(color, outside) < 0.15) return 0;
+  }
+
+  int2 edges;
+  [unroll] for (uint side = 0; side < 2; ++side) {
+    const int sign = (side == 0 ? -1 : 1);
+    const float2 direction = sign * texel;
     int inner = 0;
     int outer = radius;
     [loop] while (outer - inner > 1) {
