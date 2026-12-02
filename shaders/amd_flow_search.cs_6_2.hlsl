@@ -14,7 +14,7 @@ cbuffer SearchConstants : register(b0) {
   uint restart_limit;
   uint contour_pixel_limit;
   uint has_native_depth;
-  uint budget_padding;
+  uint contour_enabled;
   float4 source_visible;
   float4 depth_view;
 };
@@ -229,13 +229,13 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
   if (mode == 5) {
     // Each thread represents one final 8x8 guide tile. Charge the valid
     // pixels that could use its contour before running the edge search.
-    if (RestartBudget.Load(RESTART_REQUESTS_OFFSET) > restart_limit) return;
+    if (contour_enabled != 0u && RestartBudget.Load(RESTART_REQUESTS_OFFSET) > restart_limit) return;
     const uint2 tile = dispatch_id.xy;
     const uint2 origin = tile * 8u;
     if (any(origin >= output_extent)) return;
     const uint2 anchor = origin + 3u;
     uint3 proposal = 0u;
-    if (all(anchor < output_extent) && (SceneChange.Load(int3(1, 0, 0)) & 0x0fu) == 0) {
+    if (contour_enabled != 0u && all(anchor < output_extent) && (SceneChange.Load(int3(1, 0, 0)) & 0x0fu) == 0) {
       const float2 uv = (anchor + 0.5) / float2(output_extent);
       const float2 texel = 1.0 / float2(source_extent);
       const HqContourGate gate = CheckHqContour(uv, texel, float2(analysis_extent));

@@ -23,7 +23,7 @@ constexpr bool ValidFixedAnalysisWidth(uint32_t width, bool allow_preset = false
 }
 
 enum class AmdAnalysisQuality : uint8_t { STANDARD, FINE };
-enum class AmdFlowRefinement : uint32_t { STANDARD, HIGH, PENDING };
+enum class AmdFlowRefinement : uint32_t { STANDARD, HIGH, PENDING, UNCONFIRMED };
 
 // Application-side sampling policies, not FidelityFX SDK quality presets.
 enum class AmdAnalysisSize : uint8_t { PRESET, HALF_SOURCE, ORIGINAL_SOURCE, FIXED_WIDTH, SOURCE_SCALE };
@@ -287,7 +287,7 @@ enum class AmdFlowWriteStatus : uint32_t { UNKNOWN, WARMING, SCENE_CHANGE, WRITT
 
 struct AmdFlowReceiptDx12 {
   AmdFlowRefinement requested = AmdFlowRefinement::STANDARD;
-  // PENDING leaves the actual tier to GPU completion. It is never a request.
+  // Only the v2 entry can report a pending or unconfirmed tier.
   AmdFlowRefinement actual = AmdFlowRefinement::STANDARD;
   AmdFlowFallback fallback = AmdFlowFallback::NONE;
   AmdFlowWriteStatus write_status = AmdFlowWriteStatus::UNKNOWN;
@@ -304,11 +304,22 @@ struct AmdFlowCompletionDx12 {
   uint32_t restart_limit = 0;
 };
 
+enum class AmdFlowCompletionState : uint32_t { PENDING, COMPLETE, UNAVAILABLE };
+
 // Apply a successful completion read for this receipt's product_id.
 inline void CompleteAmdFlowReceipt(AmdFlowReceiptDx12* receipt, const AmdFlowCompletionDx12& completion) noexcept {
   receipt->actual = completion.actual;
   if (completion.fallback != AmdFlowFallback::NONE) receipt->fallback = completion.fallback;
   receipt->write_status = completion.write_status;
+}
+
+inline void ApplyAmdFlowObservation(AmdFlowReceiptDx12* receipt, AmdFlowCompletionState state,
+                                   const AmdFlowCompletionDx12& completion) noexcept {
+  if (state == AmdFlowCompletionState::COMPLETE) {
+    CompleteAmdFlowReceipt(receipt, completion);
+  } else if (state == AmdFlowCompletionState::UNAVAILABLE && receipt->actual == AmdFlowRefinement::PENDING) {
+    receipt->actual = AmdFlowRefinement::UNCONFIRMED;
+  }
 }
 
 struct AmdAnalysisUse {
@@ -401,8 +412,9 @@ using StageMediaDx12Fn = Result (*)(void*, const StageMediaDx12*, StagedMediaDx1
 using RecordMediaDx12Fn = Result (*)(void*, const FrameDx12*, const MediaTicketDx12*, OutputDx12*) noexcept;
 using RetireMediaDx12Fn = void (*)(void*, uint64_t) noexcept;
 
-// Optional v1 record extension; all v4 frame, output and media layouts are unchanged.
-// Even a STANDARD request returns the recorded receipt on a repeated source.
+// Optional Record extensions use this signature with the ABI 4 layouts.
+// v1 reports a fixed tier. v2 negotiates asynchronous per-frame selection.
+// A repeated source returns its existing product even when the request changes.
 using RecordAmdFlowDx12Fn = Result (*)(void*, const FrameDx12*, const MediaTicketDx12*, AmdFlowRefinement,
                                      OutputDx12*, MotionSourceDx12*, AmdFlowReceiptDx12*) noexcept;
 // A product id refers to one recorded AMD output until its slot is recycled.
@@ -412,6 +424,9 @@ using ReadAmdFlowStatusDx12Fn = AmdFlowWriteStatus (*)(uint64_t product_id) noex
 // unchanged. Restart counts are raw GPU requests and the applicable limit;
 // both are zero for products without a dynamic budget.
 using ReadAmdFlowCompletionDx12Fn = bool (*)(uint64_t product_id, AmdFlowCompletionDx12* completion) noexcept;
+// v2 polling distinguishes an in-flight product from unavailable evidence.
+using QueryAmdFlowCompletionDx12Fn = AmdFlowCompletionState (*)(
+    uint64_t product_id, AmdFlowCompletionDx12* completion) noexcept;
 
 
 // Optional companion extensions. They do not change the base v4 frame ABI.

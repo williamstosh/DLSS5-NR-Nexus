@@ -86,4 +86,10 @@ constexpr AmdFlowPlan PlanAmdFlow(AnalysisExtent analysis, AnalysisExtent guide,
   return plan;
 }
 
+constexpr bool FitsFixedAmdFlowBudget(const AmdFlowPlan& plan) {
+  return plan.fallback == AmdFlowFallback::NONE
+      && plan.template_comparisons - plan.base_template_comparisons
+            <= uint64_t{plan.restart_limit} * AMD_FLOW_RESTART_COMPARISONS;
+}
+
 }  // namespace renodx::addons::dlss5::temporal_backend::dx12

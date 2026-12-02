@@ -152,10 +152,10 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordMediaDx12(
   catch (...) { return backend::Result::FAILED; }
 }
 
-extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordAmdFlowDx12(
+static backend::Result RecordAmdFlowDx12(
     void* context, const backend::FrameDx12* input, const backend::MediaTicketDx12* ticket,
     backend::AmdFlowRefinement refinement, backend::OutputDx12* output,
-    backend::MotionSourceDx12* origin, backend::AmdFlowReceiptDx12* receipt) noexcept {
+    backend::MotionSourceDx12* origin, backend::AmdFlowReceiptDx12* receipt, bool asynchronous_receipt) noexcept {
   if (output != nullptr) *output = {};
   if (origin != nullptr) *origin = backend::MotionSourceDx12::UNAVAILABLE;
   if (receipt != nullptr) *receipt = {};
@@ -166,10 +166,35 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordAmdFlowDx12(
     refinement = backend::AmdFlowRefinement::STANDARD;
   }
   try {
-    return static_cast<backend::dx12::Context*>(context)->Record(*input, output, ticket, origin, refinement, receipt);
+    const auto result = static_cast<backend::dx12::Context*>(context)->Record(
+        *input, output, ticket, origin, refinement, receipt, asynchronous_receipt);
+    if (!asynchronous_receipt && (receipt->actual == backend::AmdFlowRefinement::PENDING
+        || receipt->actual == backend::AmdFlowRefinement::UNCONFIRMED)) {
+      // A v1 caller may reread a product recorded through v2 on this context.
+      // Only offer that product through v1 once its tier is known.
+      *output = {.result = backend::Result::UNSUPPORTED};
+      *origin = backend::MotionSourceDx12::UNAVAILABLE;
+      *receipt = {};
+      return output->result;
+    }
+    return result;
   } catch (...) {
     return backend::Result::FAILED;
   }
+}
+
+extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordAmdFlowDx12(
+    void* context, const backend::FrameDx12* input, const backend::MediaTicketDx12* ticket,
+    backend::AmdFlowRefinement refinement, backend::OutputDx12* output,
+    backend::MotionSourceDx12* origin, backend::AmdFlowReceiptDx12* receipt) noexcept {
+  return RecordAmdFlowDx12(context, input, ticket, refinement, output, origin, receipt, false);
+}
+
+extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordAmdFlowV2Dx12(
+    void* context, const backend::FrameDx12* input, const backend::MediaTicketDx12* ticket,
+    backend::AmdFlowRefinement refinement, backend::OutputDx12* output,
+    backend::MotionSourceDx12* origin, backend::AmdFlowReceiptDx12* receipt) noexcept {
+  return RecordAmdFlowDx12(context, input, ticket, refinement, output, origin, receipt, true);
 }
 
 extern "C" __declspec(dllexport) backend::AmdFlowWriteStatus NexusTemporalReadAmdFlowStatusDx12(uint64_t product_id) noexcept {
@@ -179,6 +204,11 @@ extern "C" __declspec(dllexport) backend::AmdFlowWriteStatus NexusTemporalReadAm
 extern "C" __declspec(dllexport) bool NexusTemporalReadAmdFlowCompletionDx12(
     uint64_t product_id, backend::AmdFlowCompletionDx12* completion) noexcept {
   return backend::dx12::ReadAmdFlowCompletion(product_id, completion);
+}
+
+extern "C" __declspec(dllexport) backend::AmdFlowCompletionState NexusTemporalQueryAmdFlowCompletionDx12(
+    uint64_t product_id, backend::AmdFlowCompletionDx12* completion) noexcept {
+  return backend::dx12::QueryAmdFlowCompletion(product_id, completion);
 }
 
 extern "C" __declspec(dllexport) void NexusTemporalRetireMediaDx12(void* context, uint64_t owner) noexcept {

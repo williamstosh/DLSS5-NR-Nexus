@@ -106,38 +106,40 @@ inline AmdFlowCompletionDx12 ResolveAmdFlowCompletion(
   return provisional;
 }
 
-inline AmdFlowWriteStatus ReadAmdFlowStatus(uint64_t product_id, AmdFlowCompletionDx12* completion) noexcept {
-  if (product_id == 0) return AmdFlowWriteStatus::UNKNOWN;
-  auto& registry = FlowStatusRegistry();
-  const std::shared_lock lock(registry.mutex, std::try_to_lock);
-  if (!lock.owns_lock()) return AmdFlowWriteStatus::UNKNOWN;
-  const auto found = registry.slots.find(product_id);
-  if (found == registry.slots.end() || found->second.fence == nullptr) return AmdFlowWriteStatus::UNKNOWN;
-  const auto& slot = found->second;
-  const auto completed = slot.fence->GetCompletedValue();
-  if (completed == UINT64_MAX || completed < slot.submitted) return AmdFlowWriteStatus::UNKNOWN;
-  void* mapped = nullptr;
-  const bool dynamic = completion != nullptr && slot.provisional.actual == AmdFlowRefinement::PENDING;
-  const D3D12_RANGE read{0, dynamic ? AmdFlowStatusSlot::READBACK_BYTES : sizeof(uint32_t)};
-  if (FAILED(slot.buffer->Map(0, &read, &mapped))) return AmdFlowWriteStatus::UNKNOWN;
-  const auto* words = static_cast<const uint32_t*>(mapped);
-  const auto write_status = ((words[0] & 0x0fu) == 0 ? AmdFlowWriteStatus::WRITTEN : AmdFlowWriteStatus::SCENE_CHANGE);
-  if (completion != nullptr) {
-    *completion = ResolveAmdFlowCompletion(slot.provisional, write_status, words);
-  }
-  const D3D12_RANGE written{0, 0};
-  slot.buffer->Unmap(0, &written);
-  return write_status;
-}
-
 }  // namespace internal
 
-inline AmdFlowWriteStatus ReadAmdFlowWriteStatus(uint64_t product_id) {
-  return internal::ReadAmdFlowStatus(product_id, nullptr);
+inline AmdFlowCompletionState QueryAmdFlowCompletion(uint64_t product_id, AmdFlowCompletionDx12* completion) noexcept {
+  if (product_id == 0 || completion == nullptr) return AmdFlowCompletionState::UNAVAILABLE;
+  auto& registry = internal::FlowStatusRegistry();
+  const std::shared_lock lock(registry.mutex, std::try_to_lock);
+  if (!lock.owns_lock()) return AmdFlowCompletionState::PENDING;
+  const auto found = registry.slots.find(product_id);
+  if (found == registry.slots.end()) return AmdFlowCompletionState::UNAVAILABLE;
+  const auto& slot = found->second;
+  if (slot.fence == nullptr) return AmdFlowCompletionState::PENDING;
+  const auto completed = slot.fence->GetCompletedValue();
+  if (completed == UINT64_MAX) return AmdFlowCompletionState::UNAVAILABLE;
+  if (completed < slot.submitted) return AmdFlowCompletionState::PENDING;
+  void* mapped = nullptr;
+  const bool dynamic = slot.provisional.actual == AmdFlowRefinement::PENDING;
+  const D3D12_RANGE read{0, dynamic ? AmdFlowStatusSlot::READBACK_BYTES : sizeof(uint32_t)};
+  if (FAILED(slot.buffer->Map(0, &read, &mapped))) return AmdFlowCompletionState::UNAVAILABLE;
+  const auto* words = static_cast<const uint32_t*>(mapped);
+  const auto write_status = ((words[0] & 0x0fu) == 0 ? AmdFlowWriteStatus::WRITTEN : AmdFlowWriteStatus::SCENE_CHANGE);
+  *completion = internal::ResolveAmdFlowCompletion(slot.provisional, write_status, words);
+  const D3D12_RANGE written{0, 0};
+  slot.buffer->Unmap(0, &written);
+  return AmdFlowCompletionState::COMPLETE;
+}
+
+inline AmdFlowWriteStatus ReadAmdFlowWriteStatus(uint64_t product_id) noexcept {
+  AmdFlowCompletionDx12 completion;
+  return QueryAmdFlowCompletion(product_id, &completion) == AmdFlowCompletionState::COMPLETE
+      ? completion.write_status : AmdFlowWriteStatus::UNKNOWN;
 }
 
 inline bool ReadAmdFlowCompletion(uint64_t product_id, AmdFlowCompletionDx12* completion) noexcept {
-  return completion != nullptr && internal::ReadAmdFlowStatus(product_id, completion) != AmdFlowWriteStatus::UNKNOWN;
+  return QueryAmdFlowCompletion(product_id, completion) == AmdFlowCompletionState::COMPLETE;
 }
 
 }  // namespace renodx::addons::dlss5::temporal_backend::dx12

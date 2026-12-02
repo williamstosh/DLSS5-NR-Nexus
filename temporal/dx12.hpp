@@ -99,7 +99,7 @@ struct AmdFlowWorkspace {
     AnalysisExtent parent_extent, source_extent;
     uint32_t restart_limit = 0;
     uint32_t contour_pixel_limit = 0;
-    uint32_t has_native_depth = 0, padding = 0;
+    uint32_t has_native_depth = 0, contour_enabled = 0;
     std::array<float, 4> source_visible{}, depth_view{};
   };
   static_assert(sizeof(SearchConstants) == 24 * sizeof(uint32_t));
@@ -194,7 +194,7 @@ struct AmdFlowWorkspace {
   void Record(ID3D12Device* device, const FrameDx12& frame, uint32_t descriptor_size, AnalysisExtent guide,
               ID3D12Resource* current, ID3D12Resource* previous, ID3D12Resource* scene,
               ID3D12Resource* current_source, ID3D12Resource* previous_source,
-              const std::array<float, 4>& visible, DXGI_FORMAT depth_format) {
+              const std::array<float, 4>& visible, DXGI_FORMAT depth_format, bool dynamic_budget) {
     auto* commands = frame.commands;
     const auto transition_budget = [&](D3D12_RESOURCE_STATES next) {
       if (budget_state == next) return;
@@ -289,13 +289,17 @@ struct AmdFlowWorkspace {
     dispatch({.analysis_extent = analysis, .output_extent = guide, .mode = 5,
               .source_extent = {static_cast<uint32_t>(source_desc.Width), source_desc.Height}, .restart_limit = plan.restart_limit,
               .contour_pixel_limit = plan.contour_pixel_limit, .has_native_depth = (frame.native_depth != nullptr ? 1u : 0u),
-              .source_visible = visible,
+              .contour_enabled = (dynamic_budget ? 1u : 0u), .source_visible = visible,
               .depth_view = {frame.depth_view_scale_x, frame.depth_view_scale_y, frame.depth_view_offset_x, frame.depth_view_offset_y}},
              nullptr, nullptr, {});
-    dispatch({.output_extent = {(guide.width + 7) / 8, (guide.height + 7) / 8}, .mode = 4,
-              .restart_limit = plan.restart_limit, .contour_pixel_limit = plan.contour_pixel_limit}, nullptr, nullptr, {});
-    transition_budget(D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_SOURCE
-                      | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (dynamic_budget) {
+      dispatch({.output_extent = {(guide.width + 7) / 8, (guide.height + 7) / 8}, .mode = 4,
+                .restart_limit = plan.restart_limit, .contour_pixel_limit = plan.contour_pixel_limit}, nullptr, nullptr, {});
+      transition_budget(D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_SOURCE
+                        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    } else {
+      transition_budget(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
     recording = {frame.source_generation, frame.source_sequence};
   }
 };
@@ -957,9 +961,22 @@ struct Context {
   }
 
 
+  bool AmdFlowResourcesReady(const FrameDx12& input) {
+    if (amd_retry_frame == camera::FrameId{}) return true;
+    const bool aged = amd_retry_frame.epoch != input.source_generation
+        || (input.source_sequence > amd_retry_frame.sequence && input.source_sequence - amd_retry_frame.sequence >= RING_SIZE);
+    const auto retired = (amd_retry_fence != nullptr ? amd_retry_fence->GetCompletedValue() : 0);
+    if (!aged || retired == UINT64_MAX || retired < amd_retry_value) return false;
+    if (amd_setup_failure == AmdFlowFallback::RESOURCES_UNAVAILABLE) amd_setup_failure = AmdFlowFallback::NONE;
+    amd_retry_fence.Reset();
+    amd_retry_frame = {};
+    amd_retry_value = 0;
+    return true;
+  }
+
   Result Record(const FrameDx12& input, OutputDx12* result, const MediaTicketDx12* confirmed_media = nullptr,
                 MotionSourceDx12* motion_source = nullptr, AmdFlowRefinement refinement = AmdFlowRefinement::STANDARD,
-                AmdFlowReceiptDx12* flow_receipt = nullptr) {
+                AmdFlowReceiptDx12* flow_receipt = nullptr, bool asynchronous_receipt = false) {
     const bool prepare_standalone = std::exchange(standalone_estimate_requested, false);
     if (motion_source != nullptr) *motion_source = MotionSourceDx12::UNAVAILABLE;
     if (input.commands == nullptr || input.color == nullptr || input.slot >= RING_SIZE) return Result::INVALID_INPUT;
@@ -1045,9 +1062,8 @@ struct Context {
         if (flow_receipt != nullptr) {
           *flow_receipt = cached.amd_flow;
           AmdFlowCompletionDx12 completion;
-          if (ReadAmdFlowCompletion(flow_receipt->product_id, &completion)) {
-            CompleteAmdFlowReceipt(flow_receipt, completion);
-          }
+          const auto state = QueryAmdFlowCompletion(flow_receipt->product_id, &completion);
+          ApplyAmdFlowObservation(flow_receipt, state, completion);
         }
         return receipt.result;
       }
@@ -1427,54 +1443,59 @@ struct Context {
       ready = (native_motion != nullptr ? native_ready : flow_sources > 6);
       constants.warmed = ready ? 1u : 0u;
       if (amd_requested && ready) {
+        const bool resources_ready = AmdFlowResourcesReady(input);
         if (visible != previous_visible || input.color_space != previous_color_space) {
           amd_flow.fallback = AmdFlowFallback::SOURCE_CHANGED;
         } else if (cropped && !SupportsAmdFlowCrop(amd_flow.grid, {width, height}, {input.visible_width, input.visible_height})) {
           amd_flow.fallback = AmdFlowFallback::UNSUPPORTED_GEOMETRY;
-        } else if (amd_workspace == nullptr) {
-          const auto plan = PlanAmdFlow(amd_flow.grid, {.width = depth_width, .height = depth_height});
+        } else {
+          const auto plan = (amd_workspace != nullptr ? amd_workspace->plan
+                                                     : PlanAmdFlow(amd_flow.grid, {depth_width, depth_height}));
           amd_flow.fallback = plan.fallback;
-          if (amd_flow.fallback == AmdFlowFallback::NONE) {
-            if (amd_setup_failure == AmdFlowFallback::RESOURCES_UNAVAILABLE) {
-              // The same producer fence covers the work in flight at failure.
-              const auto retired = (amd_retry_fence != nullptr ? amd_retry_fence->GetCompletedValue() : 0);
-              const bool aged = (amd_retry_frame.epoch != input.source_generation
-                  || (input.source_sequence > amd_retry_frame.sequence
-                      && input.source_sequence - amd_retry_frame.sequence >= RING_SIZE));
-              if (aged && retired != UINT64_MAX && retired >= amd_retry_value) {
-                amd_setup_failure = AmdFlowFallback::NONE;
-                amd_retry_fence.Reset();
-                amd_retry_frame = {};
-                amd_retry_value = 0;
-              }
+          if (amd_flow.fallback == AmdFlowFallback::NONE && !asynchronous_receipt && !FitsFixedAmdFlowBudget(plan)) {
+            amd_flow.fallback = AmdFlowFallback::WORK_BUDGET;
+          }
+          if (amd_flow.fallback == AmdFlowFallback::NONE && amd_setup_failure != AmdFlowFallback::NONE) {
+            amd_flow.fallback = amd_setup_failure;
+          }
+          if (amd_flow.fallback == AmdFlowFallback::NONE && !resources_ready) {
+            amd_flow.fallback = AmdFlowFallback::RESOURCES_UNAVAILABLE;
+          }
+          if (amd_flow.fallback == AmdFlowFallback::NONE && amd_workspace == nullptr) {
+            auto workspace = std::unique_ptr<AmdFlowWorkspace>(new (std::nothrow) AmdFlowWorkspace{});
+            amd_setup_failure = AmdFlowFallback::RESOURCES_UNAVAILABLE;
+            if (workspace != nullptr) {
+              workspace->plan = plan;
+              amd_setup_failure = workspace->Initialize(device.Get());
+              if (amd_setup_failure == AmdFlowFallback::NONE) amd_workspace = std::move(workspace);
             }
-            if (amd_setup_failure == AmdFlowFallback::NONE) {
-              auto workspace = std::unique_ptr<AmdFlowWorkspace>(new (std::nothrow) AmdFlowWorkspace{});
-              amd_setup_failure = (workspace != nullptr ? AmdFlowFallback::NONE : AmdFlowFallback::RESOURCES_UNAVAILABLE);
-              if (workspace != nullptr) {
-                workspace->plan = plan;
-                amd_setup_failure = workspace->Initialize(device.Get());
-                if (amd_setup_failure == AmdFlowFallback::NONE) {
-                  amd_workspace = std::move(workspace);
-                }
-              }
-              if (amd_setup_failure == AmdFlowFallback::RESOURCES_UNAVAILABLE) {
-                amd_retry_frame = {input.source_generation, input.source_sequence};
-              }
+            if (amd_setup_failure == AmdFlowFallback::RESOURCES_UNAVAILABLE) {
+              amd_retry_frame = {input.source_generation, input.source_sequence};
             }
             amd_flow.fallback = amd_setup_failure;
           }
         }
-        if (amd_flow.fallback == AmdFlowFallback::NONE && amd_workspace != nullptr) {
+        const bool record_high = amd_flow.fallback == AmdFlowFallback::NONE;
+        if (record_high) amd_flow.actual = (asynchronous_receipt ? AmdFlowRefinement::PENDING : AmdFlowRefinement::HIGH);
+        if (resources_ready) {
+          const auto restart_limit = (record_high && asynchronous_receipt ? amd_workspace->plan.restart_limit : 0u);
+          amd_flow.product_id = flow_status.Begin(device.Get(), amd_flow, restart_limit);
+          if (amd_flow.product_id == 0) amd_retry_frame = {input.source_generation, input.source_sequence};
+        }
+        if (record_high && amd_flow.product_id != 0) {
           active_amd_workspace = amd_workspace.get();
           active_amd_workspace->Record(device.Get(), input, descriptor_size, {depth_width, depth_height},
                                        analyzed.texture.Get(), analyzed_previous.texture.Get(), scene_change.texture.Get(),
-                                       current.texture.Get(), previous.texture.Get(), visible, native_depth_view);
-          amd_flow.actual = AmdFlowRefinement::PENDING;
+                                       current.texture.Get(), previous.texture.Get(), visible, native_depth_view, asynchronous_receipt);
+        } else if (record_high) {
+          // Reserve the completion before recording HQ so the fallback tier
+          // remains knowable even if the status allocation fails.
+          amd_flow.actual = AmdFlowRefinement::STANDARD;
+          amd_flow.fallback = AmdFlowFallback::RESOURCES_UNAVAILABLE;
         }
       }
       bind(native_motion != nullptr ? 6u : 1u, 1);
-      if (active_amd_workspace != nullptr) {
+      if (active_amd_workspace != nullptr && asynchronous_receipt) {
         active_amd_workspace->DispatchGuides(input.commands, true);
         // Only one dispatch has work. Keep the potential UAV writers ordered.
         uav_barrier(output.motion.texture.Get());
@@ -1485,27 +1506,23 @@ struct Context {
         input.commands->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
       }
       if (amd_requested) {
-        if (ready) {
-          const auto restart_limit = (active_amd_workspace != nullptr ? active_amd_workspace->plan.restart_limit : 0u);
-          amd_flow.product_id = output.amd_status.Begin(device.Get(), amd_flow, restart_limit);
-          if (amd_flow.product_id != 0) {
-            scene_change.Transition(input.commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            const D3D12_TEXTURE_COPY_LOCATION source{.pResource = scene_change.texture.Get(),
-                .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0};
-            const D3D12_TEXTURE_COPY_LOCATION target{.pResource = output.amd_status.readback.Get(),
-                .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                .PlacedFootprint = {.Footprint = {.Format = DXGI_FORMAT_R32_UINT, .Width = 1, .Height = 1,
-                    .Depth = 1, .RowPitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT}}};
-            const D3D12_BOX history_bits{1, 0, 0, 2, 1, 1};
-            input.commands->CopyTextureRegion(&target, 0, 0, 0, &source, &history_bits);
-            scene_change.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            if (active_amd_workspace != nullptr) {
-              input.commands->CopyBufferRegion(output.amd_status.readback.Get(), AmdFlowStatusSlot::RESTART_REQUESTS_OFFSET,
-                                               active_amd_workspace->budget.resource.Get(), 0,
-                                               AmdFlowWorkspace::BUDGET_COMPLETION_BYTES);
-            }
+        if (amd_flow.product_id != 0) {
+          scene_change.Transition(input.commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
+          const D3D12_TEXTURE_COPY_LOCATION source{.pResource = scene_change.texture.Get(),
+              .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0};
+          const D3D12_TEXTURE_COPY_LOCATION target{.pResource = flow_status.readback.Get(),
+              .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+              .PlacedFootprint = {.Footprint = {.Format = DXGI_FORMAT_R32_UINT, .Width = 1, .Height = 1,
+                  .Depth = 1, .RowPitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT}}};
+          const D3D12_BOX history_bits{1, 0, 0, 2, 1, 1};
+          input.commands->CopyTextureRegion(&target, 0, 0, 0, &source, &history_bits);
+          scene_change.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+          if (active_amd_workspace != nullptr && asynchronous_receipt) {
+            input.commands->CopyBufferRegion(flow_status.readback.Get(), AmdFlowStatusSlot::RESTART_REQUESTS_OFFSET,
+                                             active_amd_workspace->budget.resource.Get(), 0,
+                                             AmdFlowWorkspace::BUDGET_COMPLETION_BYTES);
           }
-        } else {
+        } else if (!ready) {
           amd_flow.write_status = AmdFlowWriteStatus::WARMING;
         }
       }

@@ -33811,11 +33811,13 @@ inline void DrawAmdFlowReceipt(temporal_backend::AmdFlowReceiptDx12 flow) {
     case AmdFlowFallback::SOURCE_CHANGED: fallback = "Source area or domain changed"; break;
   }
   const bool actual_pending = flow.actual == AmdFlowRefinement::PENDING;
+  const bool actual_unconfirmed = flow.actual == AmdFlowRefinement::UNCONFIRMED;
   const char* actual = (actual_pending ? "Pending confirmation"
-      : kAmdFlowRefinementLabels[flow.actual == AmdFlowRefinement::HIGH]);
+      : actual_unconfirmed ? "Unconfirmed" : kAmdFlowRefinementLabels[flow.actual == AmdFlowRefinement::HIGH]);
   ImGui::TextWrapped("%s: %s / %s: %s", ui::Tr("Requested"),
       ui::Tr(kAmdFlowRefinementLabels[flow.requested == AmdFlowRefinement::HIGH]),
-      ui::Tr(actual_pending || flow.write_status == AmdFlowWriteStatus::WRITTEN ? "Actual algorithm" : "Selected algorithm"),
+      ui::Tr(actual_pending || actual_unconfirmed || flow.write_status == AmdFlowWriteStatus::WRITTEN
+                 ? "Actual algorithm" : "Selected algorithm"),
       ui::Tr(actual));
   if (fallback != nullptr) {
     ImGui::TextWrapped("%s · %s", ui::Tr(status), ui::Tr(fallback));

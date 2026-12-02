@@ -49,7 +49,7 @@ struct Module {
   RetireMediaDx12Fn retire_media = nullptr;
   RecordAmdFlowDx12Fn record_amd_flow = nullptr;
   ReadAmdFlowStatusDx12Fn read_amd_flow_status = nullptr;
-  ReadAmdFlowCompletionDx12Fn read_amd_flow_completion = nullptr;
+  QueryAmdFlowCompletionDx12Fn query_amd_flow_completion = nullptr;
   CommitDx12Fn commit = nullptr;
   EnableCameraDx12Fn enable_camera = nullptr;
   EnableCameraWithDeviceIdentityDx12Fn enable_camera_with_device_identity = nullptr;
@@ -155,10 +155,12 @@ inline void Load() {
   candidate->stage_media = reinterpret_cast<StageMediaDx12Fn>(symbol("NexusTemporalStageMediaDx12"));
   candidate->record_media = reinterpret_cast<RecordMediaDx12Fn>(symbol("NexusTemporalRecordMediaDx12"));
   candidate->retire_media = reinterpret_cast<RetireMediaDx12Fn>(symbol("NexusTemporalRetireMediaDx12"));
-  candidate->record_amd_flow = reinterpret_cast<RecordAmdFlowDx12Fn>(symbol("NexusTemporalRecordAmdFlowDx12"));
   candidate->read_amd_flow_status = reinterpret_cast<ReadAmdFlowStatusDx12Fn>(symbol("NexusTemporalReadAmdFlowStatusDx12"));
-  candidate->read_amd_flow_completion = reinterpret_cast<ReadAmdFlowCompletionDx12Fn>(
-      symbol("NexusTemporalReadAmdFlowCompletionDx12"));
+  candidate->query_amd_flow_completion = reinterpret_cast<QueryAmdFlowCompletionDx12Fn>(
+      symbol("NexusTemporalQueryAmdFlowCompletionDx12"));
+  if (candidate->query_amd_flow_completion != nullptr) {
+    candidate->record_amd_flow = reinterpret_cast<RecordAmdFlowDx12Fn>(symbol("NexusTemporalRecordAmdFlowV2Dx12"));
+  }
   candidate->window = {
       .create = reinterpret_cast<CreateWindowDx12Fn>(symbol("NexusTemporalCreateWindowDx12")),
       .prepare = reinterpret_cast<PrepareWindowDx12Fn>(symbol("NexusTemporalPrepareWindowDx12")),
@@ -209,20 +211,24 @@ inline void Load() {
 
 inline void RefreshAmdFlowReceipt(AmdFlowReceiptDx12* receipt) noexcept {
   const bool pending = receipt->actual == AmdFlowRefinement::PENDING;
-  if (receipt->product_id == 0 || (!pending && receipt->write_status != AmdFlowWriteStatus::UNKNOWN)) return;
+  if (receipt->product_id == 0) {
+    ApplyAmdFlowObservation(receipt, AmdFlowCompletionState::UNAVAILABLE, {});
+    return;
+  }
+  if (!pending && receipt->write_status != AmdFlowWriteStatus::UNKNOWN) return;
   std::shared_ptr<Module> module;
   {
     const std::shared_lock lock(modules.mutex, std::try_to_lock);
     if (!lock.owns_lock()) return;
     module = modules.current;
   }
-  if (module == nullptr) return;
-  if (pending && module->read_amd_flow_completion != nullptr) {
+  if (module != nullptr && module->query_amd_flow_completion != nullptr) {
     AmdFlowCompletionDx12 completion;
-    if (module->read_amd_flow_completion(receipt->product_id, &completion)) {
-      CompleteAmdFlowReceipt(receipt, completion);
-    }
-  } else if (receipt->write_status == AmdFlowWriteStatus::UNKNOWN && module->read_amd_flow_status != nullptr) {
+    const auto state = module->query_amd_flow_completion(receipt->product_id, &completion);
+    ApplyAmdFlowObservation(receipt, state, completion);
+  } else if (pending) {
+    ApplyAmdFlowObservation(receipt, AmdFlowCompletionState::UNAVAILABLE, {});
+  } else if (module != nullptr && module->read_amd_flow_status != nullptr) {
     receipt->write_status = module->read_amd_flow_status(receipt->product_id);
   }
 }

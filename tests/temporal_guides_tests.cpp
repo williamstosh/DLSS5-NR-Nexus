@@ -60,6 +60,8 @@ int main() {
               && limited_plan.base_template_comparisons == custom_plan.base_template_comparisons
               && limited_plan.template_comparisons > reduced_cap,
           "a limit below worst-case work still admits a grid and caps actual restart requests");
+    check(backend::dx12::FitsFixedAmdFlowBudget(custom_plan) && !backend::dx12::FitsFixedAmdFlowBudget(limited_plan),
+          "the old receipt requires an immediately knowable tier while v2 admits a dynamically limited grid");
     constexpr auto contour_limited = backend::dx12::PlanAmdFlow(custom, full, reduced_cap, 4096);
     constexpr auto partial_tiles = backend::dx12::PlanAmdFlow(standard, {257, 129});
     check(contour_limited.fallback == AmdFlowFallback::NONE && contour_limited.restart_limit == 24
@@ -151,6 +153,27 @@ int main() {
     backend::CompleteAmdFlowReceipt(&receipt, high);
     check(receipt.actual == AmdFlowRefinement::HIGH && receipt.fallback == AmdFlowFallback::ANALYSIS_UNAVAILABLE,
           "GPU completion retains a known client-side fallback to a different analysis grid");
+    using backend::AmdFlowCompletionState;
+    check(backend::dx12::QueryAmdFlowCompletion(0, &completion) == AmdFlowCompletionState::UNAVAILABLE
+              && backend::dx12::QueryAmdFlowCompletion(receipt.product_id, &completion) == AmdFlowCompletionState::UNAVAILABLE
+              && backend::dx12::ReadAmdFlowWriteStatus(receipt.product_id) == AmdFlowWriteStatus::UNKNOWN,
+          "zero and retired ids are unavailable on v2 and preserve the legacy write status contract");
+    receipt.actual = AmdFlowRefinement::PENDING;
+    receipt.write_status = AmdFlowWriteStatus::UNKNOWN;
+    backend::ApplyAmdFlowObservation(&receipt, AmdFlowCompletionState::PENDING, {});
+    check(receipt.actual == AmdFlowRefinement::PENDING && receipt.product_id == 19,
+          "an in-flight product retains its pending tier");
+    backend::ApplyAmdFlowObservation(&receipt, AmdFlowCompletionState::UNAVAILABLE, {});
+    check(receipt.actual == AmdFlowRefinement::UNCONFIRMED && receipt.requested == AmdFlowRefinement::HIGH
+              && receipt.fallback == AmdFlowFallback::ANALYSIS_UNAVAILABLE && receipt.product_id == 19
+              && receipt.write_status == AmdFlowWriteStatus::UNKNOWN && receipt.grid == standard,
+          "lost evidence terminates the pending tier and preserves the last known facts");
+    receipt.actual = AmdFlowRefinement::STANDARD;
+    receipt.product_id = 0;
+    receipt.fallback = AmdFlowFallback::RESOURCES_UNAVAILABLE;
+    backend::ApplyAmdFlowObservation(&receipt, AmdFlowCompletionState::UNAVAILABLE, {});
+    check(receipt.actual == AmdFlowRefinement::STANDARD && receipt.fallback == AmdFlowFallback::RESOURCES_UNAVAILABLE,
+          "a known same-grid fallback stays known when no status could be reserved");
     if (failures == prior_failures) {
       std::cout << "PASS AMD refinement budgets and product attribution\n";
     }
