@@ -67,6 +67,7 @@ struct Module {
   temporal_dxgi::CreateFrontendDx12Fn create_frontend12 = nullptr;
   CreateFrontendDx11Fn create_frontend11 = nullptr;
   CreateConfiguredFrontendDx11Fn create_configured_frontend11 = nullptr;
+  CreateConfiguredFrontendWithReceiptDx11Fn create_configured_frontend_with_receipt11 = nullptr;
   CapturePreEffectsFrontendDx11Fn capture_pre_effects11 = nullptr;
   CapturePreEffectsWithReaderDx11Fn capture_pre_effects_with_reader11 = nullptr;
   CaptureHostGuiFrontendDx11Fn capture_host_gui11 = nullptr;
@@ -172,6 +173,8 @@ inline void Load() {
   candidate->apply_ffx_pacing_vk = reinterpret_cast<decltype(Module::apply_ffx_pacing_vk)>(symbol("NexusTemporalApplyFfxPacingVulkan"));
   candidate->create_frontend11 = reinterpret_cast<CreateFrontendDx11Fn>(symbol("NexusTemporalCreateFrontendDx11"));
   candidate->create_configured_frontend11 = reinterpret_cast<CreateConfiguredFrontendDx11Fn>(symbol("NexusTemporalCreateConfiguredFrontendDx11"));
+  candidate->create_configured_frontend_with_receipt11 = reinterpret_cast<CreateConfiguredFrontendWithReceiptDx11Fn>(
+      symbol("NexusTemporalCreateConfiguredFrontendWithReceiptDx11"));
   candidate->capture_pre_effects11 = reinterpret_cast<CapturePreEffectsFrontendDx11Fn>(
       symbol("NexusTemporalCapturePreEffectsFrontendDx11"));
   candidate->capture_pre_effects_with_reader11 = reinterpret_cast<CapturePreEffectsWithReaderDx11Fn>(

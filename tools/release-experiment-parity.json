@@ -226,6 +226,8 @@
         ["present_path.hpp", "inline bool StandaloneSceneSuperseded("],
         ["temporal_window.hpp", "inline void ResolveStandaloneXeFGInputs("],
         ["temporal_window.hpp", "inline bool CanEstimateStandaloneFrame("],
+        ["temporal_window.hpp", "prepare_receipt->pre_effects_not_read = true;"],
+        ["temporal/dx11_frontend.hpp", "&& (!prepared || !prepare_receipt.pre_effects_not_read);"],
         ["temporal/backend.cpp", "NexusTemporalEnqueueStandaloneEstimateDx12("],
         ["temporal/depth.hpp", "bool RunQueued("],
         ["shaders/temporal_guides.cs_6_2.hlsl", "void WriteXeFGDeviceDepth("],

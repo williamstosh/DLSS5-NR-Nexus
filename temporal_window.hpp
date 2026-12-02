@@ -1465,7 +1465,8 @@ inline bool FillTemporalWindowFrame(
 
 inline bool PrepareIndependentWindow(
     IDXGISwapChain4* chain, const temporal_backend::Dx11SourceFrame* bridge_frame, temporal_backend::WindowFrameDx12* frame,
-    const temporal_dxgi::Dx12SourceFrame* source_frame = nullptr) {
+    const temporal_dxgi::Dx12SourceFrame* source_frame = nullptr,
+    temporal_backend::Dx11PrepareReceipt* prepare_receipt = nullptr) {
   if (!temporal_callbacks_active.load(std::memory_order_acquire) || independent_fg_enabled.load(std::memory_order_relaxed) == 0) {
     return false;
   }
@@ -1505,6 +1506,7 @@ inline bool PrepareIndependentWindow(
     }
   }
   const auto& early = stream.standalone_dx11_early;
+  bool early_source_matches = false;
   if (bridge_frame != nullptr && early.source_epoch == stream.temporal_epoch && early.source_sequence == sequence) {
     const auto application_color = reinterpret_cast<uintptr_t>(
         renodx::utils::directx::NativeIdentity(bridge_frame->application_color));
@@ -1521,6 +1523,7 @@ inline bool PrepareIndependentWindow(
       stream.standalone_guides = {};
       return false;
     }
+    early_source_matches = standalone_xefg;
   }
   auto* delivery = &stream.temporal_delivery;
   if (!delivery->HasGuides(stream.temporal_epoch, sequence)
@@ -1532,6 +1535,7 @@ inline bool PrepareIndependentWindow(
       && stream.temporal_source_new && !delivery->HasGuides(stream.temporal_epoch, sequence)) {
     // FG-only analysis reads the earlier scene snapshot, not the finished
     // color to be presented. The frontend keeps it until this queue read.
+    early_source_matches = false;
     const InjectedCommandScope injected;
     const bool estimate = standalone_xefg && CanEstimateStandaloneFrame(
         stream, renodx::utils::directx::NativeIdentity(bridge.device11_base), true);
@@ -1545,6 +1549,9 @@ inline bool PrepareIndependentWindow(
                                         nullptr, RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, nullptr, estimate);
   }
   const bool prepared = FillTemporalWindowFrame(&stream, *delivery, frame, standalone_xefg);
+  if (prepared && early_source_matches && prepare_receipt != nullptr) {
+    prepare_receipt->pre_effects_not_read = true;
+  }
   if (prepared && frame->enabled && frame->motion != nullptr
       && (frame->motion == delivery->guides.motion || frame->motion == delivery->standalone_estimate.motion)
       && delivery->motion_source != temporal_backend::MotionSourceDx12::UNAVAILABLE) {
@@ -1701,6 +1708,17 @@ inline void UpdateDxgiFfxPacing(IDXGISwapChain4* chain, uint64_t generation) {
     return entry.second.temporal_registered_frontend == reinterpret_cast<uintptr_t>(chain);
   });
   if (stream != present_streams.end()) stream->second.temporal_ffx_pacing = receipt;
+}
+
+inline bool PrepareIndependentDx11Frame(const temporal_backend::Dx11SourceFrame* source,
+                                        temporal_backend::WindowFrameDx12* frame,
+                                        temporal_backend::Dx11PrepareReceipt* receipt, void*) noexcept {
+  try {
+    UpdateDxgiFfxPacing(source->application, source->buffer_generation);
+    return PrepareIndependentWindow(source->application, source, frame, nullptr, receipt);
+  } catch (...) {
+    return false;
+  }
 }
 
 inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_generation,
@@ -2258,17 +2276,16 @@ inline HRESULT CreateIndependentDxgi(
                                       .application_context = bridge.context_native,
                                       .bridge_device = bridge.device12,
                                       .window = window,
-                                      .callbacks = {.prepare = +[](const Dx11SourceFrame* source, WindowFrameDx12* frame, void*) noexcept {
-                                                      try {
-                                                        UpdateDxgiFfxPacing(source->application, source->buffer_generation);
-                                                         return PrepareIndependentWindow(source->application, source, frame);
-                                                      } catch (...) {
-                                                        return false;
-                                                      }
+                                      .callbacks = {.prepare = +[](const Dx11SourceFrame* source, WindowFrameDx12* frame,
+                                                                  void* context) noexcept {
+                                                      return PrepareIndependentDx11Frame(source, frame, nullptr, context);
                                                     },
                                                     .submitted = AfterIndependentWindowFrame<Dx11SourceFrame>,
                                                     .context = &temporal_callbacks_active}};
-      if (use_xefg) {
+      if (use_xefg && module->create_configured_frontend_with_receipt11 != nullptr) {
+        result = module->create_configured_frontend_with_receipt11(&create, &functions, &PrepareIndependentDx11Frame,
+                                                                   &owner, output);
+      } else if (use_xefg) {
         result = module->create_configured_frontend11(&create, &functions, &owner, output);
       } else {
         result = module->create_frontend11(&create, &owner, output);

@@ -195,6 +195,13 @@ struct Dx11SourceFrame {
 using PrepareDx11Frame = bool (*)(const Dx11SourceFrame*, WindowFrameDx12*, void*) noexcept;
 using SubmittedDx11Frame = void (*)(const Dx11SourceFrame*, const WindowReceiptDx12*, HRESULT, void*) noexcept;
 
+struct Dx11PrepareReceipt {
+  // The early fence can cover the whole borrow only when late preparation
+  // has no reader of pre_effects_color, including the window owner.
+  bool pre_effects_not_read = false;
+};
+using PrepareDx11FrameWithReceipt = bool (*)(const Dx11SourceFrame*, WindowFrameDx12*, Dx11PrepareReceipt*, void*) noexcept;
+
 struct Dx11Callbacks {
   PrepareDx11Frame prepare = nullptr;
   SubmittedDx11Frame submitted = nullptr;
@@ -281,4 +288,7 @@ struct WindowFunctionsDx12 {
 
 using CreateConfiguredFrontendDx11Fn = WindowResult (*)(const CreateFrontendDx11*, const WindowFunctionsDx12*,
                                                          void**, IDXGISwapChain4**) noexcept;
+using CreateConfiguredFrontendWithReceiptDx11Fn = WindowResult (*)(const CreateFrontendDx11*, const WindowFunctionsDx12*,
+                                                                    PrepareDx11FrameWithReceipt, void**,
+                                                                    IDXGISwapChain4**) noexcept;
 }  // namespace renodx::addons::dlss5::temporal_backend

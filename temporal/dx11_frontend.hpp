@@ -32,12 +32,15 @@ using Microsoft::WRL::ComPtr;
 struct CallbackRegistration {
   std::shared_mutex mutex;
   Dx11Callbacks callbacks;
+  PrepareDx11FrameWithReceipt prepare_with_receipt = nullptr;
   uint64_t revision = 0;
 
-  bool Replace(const Dx11Callbacks& value, const void* expected_context = nullptr) {
+  bool Replace(const Dx11Callbacks& value, const void* expected_context = nullptr,
+               PrepareDx11FrameWithReceipt prepare = nullptr) {
     std::unique_lock lock(mutex);
     if (expected_context != nullptr && callbacks.context != expected_context) return false;
     callbacks = value;
+    prepare_with_receipt = prepare;
     ++revision;
     return true;
   }
@@ -45,6 +48,7 @@ struct CallbackRegistration {
 
 struct CallbackLease {
   Dx11Callbacks callbacks;
+  PrepareDx11FrameWithReceipt prepare_with_receipt = nullptr;
   HMODULE prepare_module = nullptr, submitted_module = nullptr;
 
   ~CallbackLease() {
@@ -386,9 +390,10 @@ class Frontend final : public IDXGISwapChain4 {
 
  public:
   HRESULT initialization = E_FAIL;
-  Frontend(const CreateFrontendDx11& information, const WindowFunctionsDx12& functions)
+  Frontend(const CreateFrontendDx11& information, const WindowFunctionsDx12& functions,
+           PrepareDx11FrameWithReceipt prepare_with_receipt)
       : window_functions(functions) {
-    registration.Replace(information.callbacks);
+    registration.Replace(information.callbacks, nullptr, prepare_with_receipt);
     description = *information.window.description;
     fullscreen = (information.window.fullscreen != nullptr ? *information.window.fullscreen : DXGI_SWAP_CHAIN_FULLSCREEN_DESC{.Windowed = TRUE});
     color_space = information.window.color_space;
@@ -1134,15 +1139,19 @@ class Frontend final : public IDXGISwapChain4 {
     {
       std::shared_lock lock(registration.mutex);
       callback_lease.callbacks = registration.callbacks;
+      callback_lease.prepare_with_receipt = registration.prepare_with_receipt;
       callback_revision = registration.revision;
     }
     // Do not hold a callback lock when the loader supplies the short module
     // reference. Unregister only publishes a new revision, even at unload.
     auto& callbacks_for_frame = callback_lease.callbacks;
-    if (callbacks_for_frame.prepare != nullptr
-        && !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                               reinterpret_cast<LPCWSTR>(callbacks_for_frame.prepare), &callback_lease.prepare_module)) {
+    auto& prepare_with_receipt = callback_lease.prepare_with_receipt;
+    const auto prepare_address = (prepare_with_receipt != nullptr ? reinterpret_cast<LPCWSTR>(prepare_with_receipt)
+                                                                  : reinterpret_cast<LPCWSTR>(callbacks_for_frame.prepare));
+    if (prepare_address != nullptr && !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, prepare_address,
+                                                          &callback_lease.prepare_module)) {
       callbacks_for_frame.prepare = nullptr;
+      prepare_with_receipt = nullptr;
     }
     if (callbacks_for_frame.submitted != nullptr
         && !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
@@ -1151,7 +1160,10 @@ class Frontend final : public IDXGISwapChain4 {
     }
     {
       std::shared_lock lock(registration.mutex);
-      if (callback_revision != registration.revision) callbacks_for_frame = {};
+      if (callback_revision != registration.revision) {
+        callbacks_for_frame = {};
+        prepare_with_receipt = nullptr;
+      }
     }
     const auto buffer_index = physical->GetCurrentBackBufferIndex();
     if (pending) {
@@ -1340,8 +1352,16 @@ class Frontend final : public IDXGISwapChain4 {
         timing->prepare_begin_qpc = xefg_stage_timing::Qpc();
       }
 #endif
-      if (current_windowed && callbacks_for_frame.prepare != nullptr
-          && callbacks_for_frame.prepare(&pending_source, &input, callbacks_for_frame.context)) {
+      Dx11PrepareReceipt prepare_receipt;
+      bool prepared = false;
+      if (current_windowed) {
+        if (prepare_with_receipt != nullptr) {
+          prepared = prepare_with_receipt(&pending_source, &input, &prepare_receipt, callbacks_for_frame.context);
+        } else if (callbacks_for_frame.prepare != nullptr) {
+          prepared = callbacks_for_frame.prepare(&pending_source, &input, callbacks_for_frame.context);
+        }
+      }
+      if (prepared) {
         if ((flags & DXGI_PRESENT_RESTART) != 0) input.discontinuity = true;
         if (host_gui_attempt == pending_source.application_attempt && full_source) {
           if (window_functions.prepare == &NexusTemporalPrepareWindowDx12) {
@@ -1372,7 +1392,8 @@ class Frontend final : public IDXGISwapChain4 {
 #endif
       pending_callback_revision = callback_revision;
       unfenced_gui = queued_gui_read;
-      unfenced_pre_effects = pending_source.pre_effects_color != nullptr;
+      unfenced_pre_effects = pending_source.pre_effects_color != nullptr
+                            && (!prepared || !prepare_receipt.pre_effects_not_read);
       const auto signal_result = SealReads();
       if (FAILED(signal_result)) {
         unfenced_destination = destination;
@@ -1763,9 +1784,10 @@ class Frontend final : public IDXGISwapChain4 {
 
 }  // namespace renodx::addons::dlss5::temporal_backend::dx11_frontend
 
-extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalCreateConfiguredFrontendDx11(
+extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalCreateConfiguredFrontendWithReceiptDx11(
     const renodx::addons::dlss5::temporal_backend::CreateFrontendDx11* information,
     const renodx::addons::dlss5::temporal_backend::WindowFunctionsDx12* functions,
+    renodx::addons::dlss5::temporal_backend::PrepareDx11FrameWithReceipt prepare_with_receipt,
     void** owner, IDXGISwapChain4** output) noexcept {
   using namespace renodx::addons::dlss5::temporal_backend;
   if (functions == nullptr || functions->create == nullptr || functions->prepare == nullptr
@@ -1780,7 +1802,7 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
   *owner = nullptr;
   *output = nullptr;
   try {
-    auto frontend = std::make_unique<dx11_frontend::Frontend>(*information, *functions);
+    auto frontend = std::make_unique<dx11_frontend::Frontend>(*information, *functions, prepare_with_receipt);
     if (FAILED(frontend->initialization)) return WindowResult::FAILED;
     *output = frontend.release();
     *owner = *output;
@@ -1788,6 +1810,13 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
   } catch (...) {
     return WindowResult::FAILED;
   }
+}
+
+extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalCreateConfiguredFrontendDx11(
+    const renodx::addons::dlss5::temporal_backend::CreateFrontendDx11* information,
+    const renodx::addons::dlss5::temporal_backend::WindowFunctionsDx12* functions,
+    void** owner, IDXGISwapChain4** output) noexcept {
+  return NexusTemporalCreateConfiguredFrontendWithReceiptDx11(information, functions, nullptr, owner, output);
 }
 
 extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalCreateFrontendDx11(
