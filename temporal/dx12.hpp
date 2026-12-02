@@ -441,6 +441,7 @@ struct Context {
   bool created = false;
   bool depth_history_valid = false;
   bool depth_support_low = false;
+  bool anchor_refresh_due = true;
   bool estimate_depth = true;
   bool normalize_native_depth = false;
   bool body_only = false;
@@ -450,6 +451,10 @@ struct Context {
   uint64_t generation = 0, sequence = 0, dispatched_sources = 0, requested_anchor = 0;
   uint64_t flow_sequence = 0, flow_sources = 0;
   uint64_t feedback_sequence = 0, anchor_floor = 0;
+  uint64_t depth_anchor_sequence = 0;
+  static constexpr uint64_t ANCHOR_INTERVAL = 15;
+  static constexpr uint64_t EARLIEST_ANCHOR_REFRESH = 5;
+  static constexpr uint64_t MAX_PROPAGATED_ANCHOR_AGE = 2 * ANCHOR_INTERVAL;
   uint32_t previous_source = 0, previous_slot = 0;
   struct CameraSample {
     camera::FrameId frame;
@@ -1185,6 +1190,8 @@ struct Context {
       requested_anchor = 0;
       verified_media_anchor.reset();
       anchor_floor = input.source_sequence;
+      depth_anchor_sequence = 0;
+      anchor_refresh_due = true;
     }
     const auto* staged_nvof = (nvof_motion != nullptr && nvof_motion->products[input.slot].Matches(input)
         ? &nvof_motion->products[input.slot] : nullptr);
@@ -1273,6 +1280,8 @@ struct Context {
       verified_media_anchor.reset();
       feedback_sequence = 0;
       anchor_floor = input.source_sequence;
+      depth_anchor_sequence = 0;
+      anchor_refresh_due = true;
     }
     if (anchor_worker != nullptr && anchor_worker->media_needs_slot.load(std::memory_order_relaxed)) {
       // Dense passes are the last GPU readers of these raw model buffers;
@@ -1285,7 +1294,12 @@ struct Context {
         }
       }
     }
-    bool refresh_depth = false;
+    if (depth_anchor_sequence != 0
+        && input.source_sequence - depth_anchor_sequence >= MAX_PROPAGATED_ANCHOR_AGE) {
+      depth_history_valid = false;
+      depth_anchor_sequence = 0;
+      anchor_refresh_due = true;
+    }
     for (const auto& prior : outputs) {
       if (!infer_depth || prior.feedback_fence == nullptr || prior.feedback_generation != input.source_generation
           || prior.feedback_sequence <= feedback_sequence) continue;
@@ -1303,12 +1317,13 @@ struct Context {
         if (distance < prior.feedback_sequence && prior.feedback_sequence - distance > anchor_floor) {
           anchor_floor = prior.feedback_sequence - distance;
           depth_history_valid = false;
-          refresh_depth = true;
+          depth_anchor_sequence = 0;
+          anchor_refresh_due = true;
         }
       }
       depth_support_low = (cut_history & 0x0fu) == 0 && samples[3] < 0.65f;
-      if (depth_support_low && requested_anchor != 0 && input.source_sequence - requested_anchor >= 5) {
-        refresh_depth = true;
+      if (depth_support_low && requested_anchor != 0 && input.source_sequence - requested_anchor >= EARLIEST_ANCHOR_REFRESH) {
+        anchor_refresh_due = true;
       }
       prior.feedback->Unmap(0, &unchanged);
     }
@@ -1761,7 +1776,7 @@ struct Context {
       }
     }
     if (infer_depth && !media_anchor && anchor_mapping
-        && (refresh_depth || requested_anchor == 0 || input.source_sequence - requested_anchor >= 15)) {
+        && (anchor_refresh_due || requested_anchor == 0 || input.source_sequence - requested_anchor >= ANCHOR_INTERVAL)) {
       {
         std::unique_lock lock(anchor_worker->mutex);
         if (anchor_worker->initialized && !anchor_worker->busy) {
@@ -1784,6 +1799,7 @@ struct Context {
         input.commands->Dispatch((model_width + 7) / 8, (model_height + 7) / 8, 1);
         uav_barrier(pending_anchors[input.slot]->input.resource.Get());
         requested_anchor = input.source_sequence;
+        anchor_refresh_due = false;
       }
     }
 
@@ -1805,6 +1821,9 @@ struct Context {
       input.commands->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
       output.depth.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       depth_history_valid = ready && (depth_history_valid || use_anchor);
+      if (depth_history_valid && use_anchor) {
+        depth_anchor_sequence = anchor->sequence;
+      }
       if (output.feedback != nullptr) {
         D3D12_RESOURCE_BARRIER copy_point{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                                           .Transition = {.pResource = output.alignment.resource.Get(), .Subresource = 0, .StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
@@ -1901,7 +1920,8 @@ struct Context {
     output.media_anchor = media_anchor && use_anchor;
     // This advisory uses the confirmed Present cadence, never the decoder's order.
     stage_refresh.store(infer_depth && !output.media_anchor
-                            && (requested_anchor == 0 || sequence - requested_anchor >= (depth_support_low ? 4u : 14u)),
+                            && (anchor_refresh_due || requested_anchor == 0
+                                || sequence - requested_anchor >= ((depth_support_low ? EARLIEST_ANCHOR_REFRESH : ANCHOR_INTERVAL) - 1)),
                         std::memory_order_relaxed);
     receipts[input.slot] = *result;
 #if defined(NR_NEXUS_DEV_CONTROL)

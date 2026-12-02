@@ -535,10 +535,16 @@ float RelativeInverseDepth(float value) {
   return inverse_depth / (inverse_depth + 4.0);
 }
 
+bool InSourceView(float2 uv) {
+  return all(uv >= source_visible.zw) && all(uv <= source_visible.zw + source_visible.xy);
+}
+
 float SampleAnchor(float2 uv) {
+  if (!InSourceView(uv)) return 0.0;
+  if (anchor_chain_count != 0 && SampleConfidence(uv) < 0.5) return 0.0;
   [loop] for (uint index = 0; index < anchor_chain_count; ++index) {
     uv += MotionChain[index].SampleLevel(LinearClamp, uv, 0);
-    if (any(uv < 0.0) || any(uv > 1.0)) return 0.0;
+    if (!InSourceView(uv)) return 0.0;
   }
   uv = (uv - source_visible.zw) / source_visible.xy;
   if (any(uv < 0.0) || any(uv > 1.0)) return 0.0;
@@ -692,9 +698,15 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     return;
   }
   if (mode == 3) {
-    const float2 previous_uv = uv + CurrentMotion.SampleLevel(LinearClamp, uv, 0);
-    const float confidence = DecodeConfidence(CurrentConfidence.Load(int3(pixel, 0)));
-    float old_depth = history_ready != 0 && flow_ready && all(previous_uv >= 0.0) && all(previous_uv <= 1.0)
+    if (!InSourceView(uv)) {
+      Depth[pixel] = 0.0;
+      return;
+    }
+    const float2 motion = CurrentMotion.Load(int3(pixel, 0));
+    const float2 previous_uv = uv + motion;
+    const float encoded_confidence = CurrentConfidence.Load(int3(pixel, 0));
+    const float confidence = DecodeConfidence(encoded_confidence);
+    float old_depth = history_ready != 0 && flow_ready && encoded_confidence >= 0.15 && InSourceView(previous_uv)
         ? PreviousDepth.SampleLevel(LinearClamp, previous_uv, 0) : 0.0;
     const float anchor = (anchor_in_current_shot ? SampleAnchor(uv) : 0.0);
     float value = old_depth;
@@ -717,11 +729,13 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
         const float2 sample_uv = uv + offset;
         const int2 sample_pixel = clamp(int2(pixel) + int2(round(offset * float2(width, height))),
             0, int2(width, height) - 1);
-        const float neighbor_confidence = DecodeConfidence(CurrentConfidence.Load(int3(sample_pixel, 0)));
+        const float neighbor_confidence = CurrentConfidence.Load(int3(sample_pixel, 0));
         const float difference = abs(luma - Luminance(PhotoColor(Current.SampleLevel(LinearClamp, sample_uv, 0).rgb, transfer_function)));
-        if (neighbor_confidence < 0.6 || difference >= best) continue;
-        const float2 old_sample = sample_uv + CurrentMotion.SampleLevel(LinearClamp, sample_uv, 0);
-        if (any(old_sample < 0.0) || any(old_sample > 1.0)) continue;
+        const float2 neighbor_motion = CurrentMotion.Load(int3(sample_pixel, 0));
+        if (encoded_confidence < 0.0 || neighbor_confidence < 0.6 || difference >= best || !InSourceView(sample_uv)
+            || any(abs(neighbor_motion - motion) > texel)) continue;
+        const float2 old_sample = sample_uv + neighbor_motion;
+        if (!InSourceView(old_sample)) continue;
         const float neighbor_depth = PreviousDepth.SampleLevel(LinearClamp, old_sample, 0);
         if (neighbor_depth > 0.0) {
           value = neighbor_depth;
