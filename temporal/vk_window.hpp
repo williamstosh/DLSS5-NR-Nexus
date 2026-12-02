@@ -214,6 +214,7 @@ struct PresentOutputReceipt {
   PresentDlaaReceipt dlaa;
   double submitted_fps = 0.;
   std::optional<double> accepted_output_fps;
+  output_framerate::OutputIdentity accepted_output_identity;
   bool accepted_output_owner = false;
   double accepted_multiplier = 0.;
   std::optional<temporal_backend::ffx_pacing::Receipt> ffx_pacing;
@@ -269,6 +270,8 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
       receipt.accepted_output_owner = window->fg_accepted_output_owner;
       if (receipt.accepted_output_owner) {
         receipt.accepted_output_fps = window->fg_accepted_output.Read(now);
+        receipt.accepted_output_identity = {.swapchain = reinterpret_cast<uintptr_t>(window->identity.native),
+            .device = reinterpret_cast<uintptr_t>(device), .generation = window->identity.generation};
       }
       if (window->fg_driver_counts.base != 0 || window->fg_driver_counts.generated != 0) {
         receipt.driver = window->fg_driver_counts;

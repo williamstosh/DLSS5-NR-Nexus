@@ -176,6 +176,24 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
   check(cadence.text.empty(), "an unmeasurable independently owned output never substitutes game base FPS");
   cadence.FormatRate(game_base, {});
   check(cadence.text == "45", "after leaving independent ownership the original FPS source resumes");
+  constexpr int64_t t = 10'000'000'000;
+  const rate::OutputIdentity first{.swapchain = 10, .device = 20, .generation = 1};
+  cadence.FormatHeadlineRate(game_base, {}, 90., true, first, 1, t);
+  cadence.FormatHeadlineRate(game_base, {}, 95., true, first, 1, t + 249'999'999);
+  check(cadence.text == "90", "independent F11 holds only the headline for 250 ms");
+  cadence.FormatHeadlineRate(game_base, {}, 95., true, first, 1, t + 250'000'000);
+  check(cadence.text == "95", "independent F11 picks the latest measurement at 250 ms");
+  cadence.FormatHeadlineRate(game_base, {}, {}, true, first, 1, t + 251'000'000);
+  check(cadence.text.empty(), "measurement loss clears the held headline immediately");
+  cadence.FormatHeadlineRate(game_base, {}, 0., true, first, 1, t + 252'000'000);
+  check(cadence.text == "0", "a valid zero is immediately available after a gap");
+  cadence.FormatHeadlineRate(game_base, {}, 72., true, first, 2, t + 253'000'000);
+  check(cadence.text == "72", "independent owner generation refreshes immediately");
+  cadence.FormatHeadlineRate(game_base, {}, 84., true,
+      {.swapchain = 30, .device = 20, .generation = 2}, 1, t + 254'000'000);
+  check(cadence.text == "84", "a different output cannot reuse the previous number");
+  cadence.FormatHeadlineRate(game_base, {}, {}, false, {}, 0, t + 255'000'000);
+  check(cadence.text == "45", "giving up independent ownership restores the unchanged base path");
   cadence.FormatRate(estimate, {.source = frame::Source::IMGUI, .interval_ms = 8.f, .valid = true});
   check(cadence.text.empty() && std::string_view(cadence.fps_label) == "Game FPS",
         "SDK and UI cadence cannot stand in for unavailable base FPS");

@@ -28,6 +28,7 @@ struct MonitorSnapshot {
 };
 inline thread_local MonitorSnapshot monitor_snapshot;
 inline constexpr int64_t kMonitorRefreshNs = 100'000'000;
+inline constexpr int64_t kIndependentHeadlineRefreshNs = 250'000'000;
 inline uint64_t ui_monitor_seen_epoch = UINT64_MAX;
 inline int ui_monitor_drawn_frame = -1;
 inline uint64_t ui_monitor_hidden_requests = 0;
@@ -72,6 +73,10 @@ struct MonitorCadence {
   uint64_t fps_output_serial = 0;
   output_framerate::MonitorPresenterSample independent_rates;
   uintptr_t independent_frontend = 0;
+  output_framerate::OutputIdentity headline_output;
+  uint64_t headline_generation = 0;
+  int64_t headline_sampled_ns = 0;
+  std::optional<double> headline_rate;
   const char* fps_label = "Game FPS";
   const char* fps_tip = ui::frame_metrics::SourceTip(ui::frame_metrics::Source::NONE);
 
@@ -105,6 +110,24 @@ struct MonitorCadence {
       text = value;
     }
   }
+  void FormatHeadlineRate(const output_framerate::Snapshot& output, const ui::frame_metrics::Sample& frame_sample,
+      std::optional<double> accepted, bool independent, output_framerate::OutputIdentity identity,
+      uint64_t generation, int64_t now) {
+    if (!independent || !accepted || !std::isfinite(*accepted) || *accepted < 0.) {
+      headline_rate.reset();
+      FormatRate(output, frame_sample, {}, independent);
+      return;
+    }
+    if (!identity || !headline_rate || identity != headline_output || generation != headline_generation
+        || now < headline_sampled_ns || now - headline_sampled_ns >= kIndependentHeadlineRefreshNs) {
+      headline_output = identity;
+      headline_generation = generation;
+      headline_sampled_ns = now;
+      headline_rate = accepted;
+    }
+    FormatRate(output, frame_sample, headline_rate, true);
+  }
+
 };
 inline thread_local MonitorCadence monitor_cadence;
 
@@ -452,6 +475,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   }
   ui::MonitorOutputRates output_rates{.sdk_estimate = MonitorSdkOutputEstimate(output_rate)};
   std::optional<vk::PresentDlaaReceipt> vulkan_dlaa;
+  output_framerate::OutputIdentity headline_output;
+  uint64_t headline_generation = 0;
   const bool fg_requested = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
   const bool dlaa_requested = need_monitor && native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
   if (!output || cadence.independent_rates.output != output) {
@@ -469,6 +494,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       }
       output_rates.accepted_output_owner = observation.accepted_output_owner;
       output_rates.accepted_output_fps = observation.accepted_output_fps;
+      headline_output = observation.accepted_output_identity;
       if (dlaa_requested) vulkan_dlaa = observation.dlaa;
     } else if (output) {
       {
@@ -490,6 +516,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
         const auto* native = &cadence.independent_rates.cadence;
         output_rates = ReadIndependentMonitorRates(*native, now);
         output_rates.accepted_output_owner = true;
+        headline_output = output;
+        headline_generation = native->application_generation;
         std::shared_ptr<temporal_backend::client::Module> module;
         {
           std::shared_lock lock(temporal_backend::client::modules.mutex);
@@ -505,8 +533,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       }
     }
   }
-  monitor_cadence.FormatRate(output_rate, cached.frame, output_rates.accepted_output_fps,
-                             output_rates.accepted_output_owner);
+  monitor_cadence.FormatHeadlineRate(output_rate, cached.frame, output_rates.accepted_output_fps,
+      output_rates.accepted_output_owner, headline_output, headline_generation, now);
   if (!frame_current && monitor_history.active && monitor_requested.load()) {
     monitor_history.values.Add(ui::MonitorMetric::INTERVAL, now, 0.f, false);
     if (!MonitorCadence::HasGameBaseRate(output_rate)) {
