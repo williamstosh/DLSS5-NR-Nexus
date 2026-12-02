@@ -243,7 +243,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
           {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
           captured.producer_fence, captured.producer_value, nullptr, RequestedTemporalNvof(),
           (estimate ? nullptr : &kStandaloneCameraShader), nullptr, RequestedAmdAnalysisSettings(),
-          &kStandaloneSdkDepthShader, nullptr, estimate);
+          &kStandaloneSdkDepthShader, nullptr, estimate, estimate && share_with_nr);
     };
     if (estimate) {
       submit();
@@ -1364,16 +1364,24 @@ inline void OnDx11PresentColor(
   GuardHook([&] {
     RecordStandaloneD3DSource(queue, swapchain, StandaloneSourceTurn::BEFORE_NR);
     RunPresentPath(queue, swapchain, turn.auto_fallback, OrdinaryPresentColorTurn::AFTER_PRODUCERS, nullptr, &fallback);
-    if (!fallback.Needed(nullptr)) return;
+    if (fallback.frontend == nullptr) return;
     {
       RuntimeLock lock(runtime_mutex);
       const auto stream = present_streams.find(swapchain);
       if (stream == present_streams.end()) return;
-      const auto& frame = stream->second;
+      auto& frame = stream->second;
       if (frame.temporal_frontend != reinterpret_cast<uintptr_t>(fallback.frontend)
           || frame.temporal_epoch != fallback.generation
-          || frame.temporal_source.pair.current.source.sequence != fallback.sequence
-          || frame.temporal_delivery.edited
+          || frame.temporal_source.pair.current.source.sequence != fallback.sequence) return;
+      const auto& early = frame.standalone_dx11_early;
+      if (early.shared_with_nr && early.source_epoch == fallback.generation && early.source_sequence == fallback.sequence
+          && frame.standalone_guides.HasGuides(fallback.generation, fallback.sequence)) {
+        // The bridge has queued its NR return signal. The model reads its
+        // packed tensor and can run while D11 copies back and finishes B.
+        const InjectedCommandScope injected;
+        frame.standalone_submission.SubmitStandaloneEstimate(&frame.standalone_guides);
+      }
+      if (frame.temporal_delivery.edited
           || !fallback.Needed(&frame.temporal_delivery)
           || frame.standalone_guides.HasGuides(fallback.generation, fallback.sequence)) return;
     }

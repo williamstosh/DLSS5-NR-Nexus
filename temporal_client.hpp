@@ -349,6 +349,7 @@ struct GuideSubmission {
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 3> inputs;
     Microsoft::WRL::ComPtr<ID3D12Fence> input_fence;
     SubmittedDx12 pending_commit;
+    bool pending_standalone_estimate = false;
     uint64_t fence_value = 0;
     Microsoft::WRL::ComPtr<ID3D12Device> retirement_device;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> retirement_queue;
@@ -367,6 +368,7 @@ struct GuideSubmission {
   };
   std::array<std::unique_ptr<Slot>, RING_SIZE> slots;
   uint64_t submitted = 0, signaled = 0;
+  uint32_t next_slot = 0, last_submitted_slot = 0;
 
   GuideSubmission() = default;
   GuideSubmission(const GuideSubmission&) = delete;
@@ -453,6 +455,7 @@ struct GuideSubmission {
         slot->inputs = {};
         slot->input_fence.Reset();
         slot->pending_commit = {};
+        slot->pending_standalone_estimate = false;
         slot->fence_value = 0;
       }
     }
@@ -461,12 +464,31 @@ struct GuideSubmission {
     }
   }
 
+  bool SubmitStandaloneEstimate(Delivery* delivery) {
+    if (delivery == nullptr || fence == nullptr || delivery->fence.Get() != fence.Get() || submitted == 0
+        || delivery->value != submitted || !SealTail() || fence->GetCompletedValue() == UINT64_MAX) return false;
+    auto& slot = *slots[last_submitted_slot];
+    if (slot.source != delivery->context || !std::exchange(slot.pending_standalone_estimate, false)) return false;
+
+    StandaloneEstimatedGuidesDx12 guides;
+    const FrameDx12 frame{.source_generation = delivery->guides.source_generation,
+        .source_sequence = delivery->guides.source_sequence, .slot = last_submitted_slot};
+    const bool enqueued = slot.source->module->enqueue_standalone_estimate(slot.source->native, &frame, &guides);
+    // A failed model run can still have enqueued work. Extend slot retirement
+    // in either case. The ordinary guide receipt continues to cover its own work.
+    slot.fence_value = ++submitted;
+    if (!SealTail() || !enqueued) return false;
+    delivery->standalone_estimate = guides;
+    delivery->value = submitted;
+    return true;
+  }
+
   bool Submit(ID3D12CommandQueue* owner, FrameDx12 frame, Shader shader, Delivery* delivery,
               ID3D12Fence* input_fence = nullptr, uint64_t input_value = 0,
               const MediaTicketDx12* media = nullptr, const NvofOptionDx12& nvof = {},
               const Shader* camera = nullptr, const SceneEditDx12* edit = nullptr,
               AmdAnalysisSettings amd_settings = {}, const Shader* camera_depth_domain = nullptr,
-              ReadPoint* read_point = nullptr, bool standalone_estimate = false) {
+              ReadPoint* read_point = nullptr, bool standalone_estimate = false, bool defer_standalone_estimate = false) {
     if (read_point != nullptr) *read_point = {};
     if (owner == nullptr || frame.color == nullptr || delivery == nullptr) return false;
     CollectRetired();
@@ -479,6 +501,7 @@ struct GuideSubmission {
       queue.Reset();
       device.Reset();
       submitted = signaled = 0;
+      next_slot = last_submitted_slot = 0;
     }
     if (queue == nullptr) {
       if (FAILED(owner->GetDevice(IID_PPV_ARGS(&device)))) return false;
@@ -491,7 +514,7 @@ struct GuideSubmission {
     }
     if (!SealTail()) return false;
     const auto completed = fence->GetCompletedValue();
-    auto& ring_slot = slots[submitted % slots.size()];
+    auto& ring_slot = slots[next_slot];
     if (completed == UINT64_MAX || (ring_slot != nullptr && completed < ring_slot->fence_value)) return false;
     if (ring_slot == nullptr) {
       auto created = std::make_unique<Slot>();
@@ -502,6 +525,7 @@ struct GuideSubmission {
       ring_slot = std::move(created);
     }
     auto& slot = *ring_slot;
+    slot.pending_standalone_estimate = false;
     if (FAILED(slot.allocator->Reset()) || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) return false;
     const auto desc = frame.color->GetDesc();
     const auto& current = delivery->context;
@@ -523,7 +547,7 @@ struct GuideSubmission {
       producer->module->enable_standalone_estimate(producer->native, queue.Get());
     }
     frame.commands = slot.commands.Get();
-    frame.slot = static_cast<uint32_t>(submitted % slots.size());
+    frame.slot = next_slot;
     NvofSettingsReceiptDx12 nvof_settings;
     const auto nvof_outcome = (nvof && !body_only ? producer->StageNvof(frame, queue.Get(), nvof, input_fence, input_value, &nvof_settings)
                                                  : NvofOutcomeDx12{});
@@ -560,9 +584,12 @@ struct GuideSubmission {
     slot.input_fence = input_fence;
     ID3D12CommandList* lists[]{slot.commands.Get()};
     queue->ExecuteCommandLists(1, lists);
+    last_submitted_slot = next_slot;
+    next_slot = (next_slot + 1) % RING_SIZE;
     StandaloneEstimatedGuidesDx12 estimated_guides;
-    if (estimate_available && (motion_source == MotionSourceDx12::AMD_ESTIMATED
-                               || motion_source == MotionSourceDx12::NV_ESTIMATED)) {
+    const bool has_estimated_motion = estimate_available && (motion_source == MotionSourceDx12::AMD_ESTIMATED
+                                                              || motion_source == MotionSourceDx12::NV_ESTIMATED);
+    if (has_estimated_motion && !defer_standalone_estimate) {
       slot.source->module->enqueue_standalone_estimate(slot.source->native, &frame, &estimated_guides);
     }
     slot.fence_value = ++submitted;
@@ -592,6 +619,7 @@ struct GuideSubmission {
     if (!body_only) {
       slot.source->module->commit(slot.source->native, &commit);
     }
+    slot.pending_standalone_estimate = defer_standalone_estimate && has_estimated_motion && output.motion_ready;
     delivery->guides = output;
     delivery->native_depth = frame.native_depth != nullptr;
     delivery->native_depth_inverted = frame.native_depth_inverted;
@@ -618,11 +646,13 @@ struct GuideSubmission {
     slots.swap(other.slots);
     std::swap(submitted, other.submitted);
     std::swap(signaled, other.signaled);
+    std::swap(next_slot, other.next_slot);
+    std::swap(last_submitted_slot, other.last_submitted_slot);
   }
 
   bool SealTail() {
     if (signaled == submitted) return true;
-    if (!slots[(submitted - 1) % slots.size()]->SignalTail(queue.Get(), fence.Get())) return false;
+    if (!slots[last_submitted_slot]->SignalTail(queue.Get(), fence.Get())) return false;
     signaled = submitted;
     return true;
   }

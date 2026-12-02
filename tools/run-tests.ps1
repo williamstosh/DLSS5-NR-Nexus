@@ -78,7 +78,7 @@ $sources = [ordered]@{
 }
 $executionPolicySuites = @('edit-reuse-policy','present-frame-policy','capability-policy')
 $dependencyCheckedSuites = $executionPolicySuites + @('adaptive-resolution')
-$macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','temporal-guides','standalone-camera','standalone-xefg','temporal-media','temporal-opti-ffx')
+$macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','temporal-guides','standalone-camera','standalone-xefg','temporal-media','temporal-opti-ffx','temporal-submission')
 if ($Suite -contains 'all') { $Suite = @($sources.Keys) }
 if ($DevControlMode -ne 'Auto') {
     if (-not @($Suite | Where-Object { $_ -in $macroSuites }).Count) {

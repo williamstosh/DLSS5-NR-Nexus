@@ -56,6 +56,10 @@ struct Probe {
   std::array<ComPtr<ID3D12Resource>, 3> outputs;
   backend::SubmittedDx12 first_commit, last_commit;
   unsigned commits = 0, discards = 0;
+  SignalFaultQueue* estimate_queue = nullptr;
+  ID3D12Fence* estimate_gate = nullptr;
+  ID3D12GraphicsCommandList* estimate_list = nullptr;
+  unsigned estimates = 0;
 };
 
 Probe* probe = nullptr;
@@ -234,6 +238,81 @@ int main() try {
     Check(submit(&queue) && detached_source.expired(), "a later Submit collects the completed retired owner");
     Wait(point);
   }
+  submission = {};
+  delivery = {};
+
+  // NR can retire before a model that reads only the already-packed input.
+  // Keep the guide slot alive through the separately submitted model tail.
+  auto& estimator = *backend::client::modules.current;
+  estimator.record_motion_source = +[](void* context, const backend::FrameDx12* frame,
+      backend::OutputDx12* output, backend::MotionSourceDx12* motion) noexcept {
+    auto& state = *static_cast<Probe*>(context);
+    if (state.estimate_queue == nullptr) return backend::Result::FAILED;
+    frame->commands->CopyResource(state.outputs[0].Get(), frame->color);
+    *motion = backend::MotionSourceDx12::AMD_ESTIMATED;
+    *output = {.result = backend::Result::READY, .motion = state.outputs[1].Get(),
+               .source_generation = frame->source_generation, .source_sequence = frame->source_sequence,
+               .motion_ready = true};
+    return output->result;
+  };
+  estimator.enable_standalone_estimate = +[](void* context, ID3D12CommandQueue* owner) noexcept {
+    static_cast<Probe*>(context)->estimate_queue = static_cast<SignalFaultQueue*>(owner);
+  };
+  estimator.enqueue_standalone_estimate = +[](void* context, const backend::FrameDx12* frame,
+      backend::StandaloneEstimatedGuidesDx12* result) noexcept {
+    auto& state = *static_cast<Probe*>(context);
+    if (state.last_commit.source_sequence != frame->source_sequence || state.last_commit.slot != frame->slot
+        || FAILED(state.estimate_queue->Wait(state.estimate_gate, 1))) return false;
+    ID3D12CommandList* work[]{state.estimate_list};
+    state.estimate_queue->ExecuteCommandLists(1, work);
+    ++state.estimates;
+    *result = {.motion = state.outputs[1].Get(), .depth = state.outputs[2].Get(),
+               .reference_sequence = frame->source_sequence - 1};
+    return true;
+  };
+  gpu.list->CopyResource(observation.outputs[2].Get(), later_depth.Get());
+  Check(SUCCEEDED(gpu.list->Close()), "mock current model output write");
+  observation.estimate_list = gpu.list.Get();
+  frame.source_sequence = 80;
+  frame.native_motion = frame.native_depth = nullptr;
+  for (const bool fail_tail : {false, true}) {
+    const auto invoked = observation.estimates;
+    GuideSubmission::ReadPoint retirement;
+    Gate delayed{{}, &queue, &retirement};
+    Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&delayed.fence))), "model hold fence");
+    observation.estimate_gate = delayed.fence.Get();
+    ++frame.source_sequence;
+    Check(submission.Submit(&queue, frame, {}, &delivery, nullptr, 0, nullptr, {}, nullptr, nullptr,
+                            {}, nullptr, &point, true, true)
+          && delivery.HasGuides(frame.source_generation, frame.source_sequence) && delivery.standalone_estimate.depth == nullptr
+          && observation.estimates == invoked, "early submission exposes ordinary guides without executing current D");
+    GuideSubmission::ReadPoint nr_done;
+    Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&nr_done.fence))), "ordinary NR fence");
+    nr_done.value = 1;
+    Check(SUCCEEDED(queue.Signal(nr_done.fence.Get(), nr_done.value)), "queue ordinary NR tail before current D");
+    const auto early_value = delivery.value;
+    queue.fail_signal = fail_tail;
+    Check(submission.SubmitStandaloneEstimate(&delivery) != fail_tail && observation.estimates == invoked + 1
+          && (delivery.standalone_estimate.depth != nullptr) != fail_tail,
+          "only a signaled current depth is delivered");
+    retirement = {.fence = point.fence, .value = early_value + 1};
+    Check(!submission.SubmitStandaloneEstimate(&delivery), "current D is submitted at most once");
+    Wait(nr_done);
+    Check(point.fence->GetCompletedValue() == early_value, "ordinary NR retires while current depth is held");
+    Check(delivery.value == (fail_tail ? early_value : retirement.value), "normal and XeFG receipts track their own work");
+    submission.RetireCompleted(nullptr);
+    Check(std::ranges::any_of(submission.slots, [&](const auto& slot) {
+            return slot != nullptr && slot->source == delivery.context && slot->fence_value == retirement.value;
+          }), "extension retains the exact source slot until its real GPU tail");
+    queue.fail_signal = false;
+    Check(SUCCEEDED(delayed.fence->Signal(1)), "release model write");
+    submission.RetireCompleted(nullptr);
+    Wait(retirement);
+    submission.RetireCompleted(&delivery);
+    retirement = {};
+  }
+  submission = {};
+  delivery = {};
   ComPtr<ID3D12InfoQueue> info;
   if (debug != nullptr && SUCCEEDED(gpu.device.As(&info))) {
     D3D12_MESSAGE_SEVERITY severities[]{D3D12_MESSAGE_SEVERITY_CORRUPTION, D3D12_MESSAGE_SEVERITY_ERROR};
@@ -241,8 +320,12 @@ int main() try {
     Check(SUCCEEDED(info->AddRetrievalFilterEntries(&filter)) && info->GetNumStoredMessagesAllowedByRetrievalFilter() == 0,
           "D3D12 debug layer reports no resource lifetime errors");
   }
-  submission = {};
-  delivery = {};
+#if defined(NR_NEXUS_DEV_CONTROL)
+  constexpr int dev = 1;
+#else
+  constexpr int dev = 0;
+#endif
+  std::cout << "PASS deferred XeFG depth evidence=WARP+MOCK nr_retires_first=1 late_signal_failure_keeps_slot=1 dev=" << dev << '\n';
   const auto destroys = context_destroys;
   auto normal_context = std::make_shared<backend::client::Dx12Context>(gpu.device.Get(), 8, 8, color_format, camera);
   Check(normal_context->native == &observation, "normal release uses the mock native context");
@@ -259,7 +342,7 @@ int main() try {
         "last context release during process termination skips the mock destroy callback");
 
   std::cout << "PASS WARP+MOCK GuideSubmission Signal failure, ring reuse, retirement after destruction or move reset, "
-               "and context release during process termination\n";
+               "NR before same-queue current depth, and context release during process termination\n";
   return 0;
 } catch (const std::exception& failure) {
   std::cerr << failure.what() << '\n';
