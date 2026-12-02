@@ -395,6 +395,9 @@ void FailedReadAndReuse(std::span<const std::byte> shader) {
         "motion-only capture exports the actual shared motion without creating native depth");
   auto* const shared_motion = motion_only.Motion12();
   const auto motion_only_transfer = fixture.gpu.CreateTextureTransfer(shared_motion);
+  Check(SUCCEEDED(fixture.gpu.allocator->Reset())
+            && SUCCEEDED(fixture.gpu.list->Reset(fixture.gpu.allocator.Get(), nullptr)),
+        "start the motion-only readback after retiring the earlier list");
   Check(SUCCEEDED(motion_only.SubmitRead([&](ID3D12Resource* depth) {
     Check(depth == nullptr, "motion-only ordered reader receives no native depth");
     fixture.gpu.RecordTextureReadback(shared_motion, motion_only_transfer);
