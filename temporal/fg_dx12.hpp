@@ -21,6 +21,7 @@
 #include "../temporal_fg_api.hpp"
 #include "ffx_pacing_settings.hpp"
 #include "fg_ui_composition_dx12.hpp"
+#include "fsr_prepare_depth_dx12.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::fg_dx12 {
 using Microsoft::WRL::ComPtr;
@@ -93,6 +94,7 @@ struct Window {
   ComPtr<IDXGIFactory> factory;
   ComPtr<ID3D12Fence> fence;
   ComPtr<ID3D12Resource> reset_output;
+  fsr_prepare::Plane fallback_depth;
   D3D12_RESOURCE_STATES reset_state = D3D12_RESOURCE_STATE_COMMON;
   DXGI_SWAP_CHAIN_DESC1 description{};
   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen{};
@@ -491,7 +493,7 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
     if (frame->final_color == nullptr || frame->source_epoch == 0 || frame->source_sequence == 0
         || frame->color_version == 0) return WindowResult::INVALID_INPUT;
     const bool can_prepare = frame->enabled && window->generation_context != nullptr
-                             && frame->motion != nullptr && frame->depth != nullptr
+                             && frame->motion != nullptr && (!observed_media || frame->depth != nullptr)
                              && std::isfinite(frame->frame_time_ms) && frame->frame_time_ms > 0.f
                              && frame->motion_scale_x != 0.f && frame->motion_scale_y != 0.f
                              && frame->near_plane > 0.f && frame->far_plane > frame->near_plane;
@@ -583,10 +585,12 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
     }
     const auto color = frame->final_color->GetDesc();
     const auto motion = frame->motion->GetDesc();
-    const auto depth = frame->depth->GetDesc();
     if (color.Width != window->description.Width || color.Height != window->description.Height
-        || color.Format != window->description.Format || motion.Width == 0 || motion.Height == 0
-        || depth.Width != motion.Width || depth.Height != motion.Height) return WindowResult::INVALID_INPUT;
+        || color.Format != window->description.Format || motion.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || motion.Width == 0 || motion.Height == 0 || motion.DepthOrArraySize != 1 || motion.SampleDesc.Count != 1
+        || (frame->depth != nullptr && !fsr_prepare::MatchesRaster(frame->depth, static_cast<uint32_t>(motion.Width), motion.Height))) {
+      return WindowResult::INVALID_INPUT;
+    }
     if (window->color_space != frame->color_space || window->inverted_depth != frame->inverted_depth
         || motion.Width > std::max(window->description.Width, window->maximum_render_width)
         || motion.Height > std::max(window->description.Height, window->maximum_render_height)) {
@@ -673,6 +677,7 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
       receipt->result = WindowResult::HOST_GUI_FAILED;
       return receipt->result;
     }
+    if (frame->depth == nullptr && !window->fallback_depth.Ensure(window->device.Get(), motion)) return WindowResult::FAILED;
     Microsoft::WRL::ComPtr<ID3D12Resource> application_buffer;
     if (FAILED(window->swapchain->GetBuffer(index, IID_PPV_ARGS(&application_buffer)))
         || FAILED(slot.allocator->Reset()) || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) return WindowResult::FAILED;
@@ -684,6 +689,10 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
     };
     slot.motion = frame->motion;
     slot.depth = frame->depth;
+    // A missing depth here has already passed the independent owner's motion and view checks.
+    if (slot.depth == nullptr) {
+      slot.depth = window->fallback_depth.Record(slot.commands.Get());
+    }
     slot.ui = frame->ui;
     auto* estimation_color = frame->final_color;
     auto estimation_color_state = frame->color_state;
@@ -722,7 +731,7 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
       if (separate_gui) slot.interpolation_gui = window->accepted_gui;
     }
     const ffxDispatchDescFrameGenerationPrepare prepare{
-        .header = {.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE}, .frameID = backend_sequence, .commandList = slot.commands.Get(), .renderSize = {static_cast<uint32_t>(motion.Width), motion.Height}, .jitterOffset = {frame->jitter_x, frame->jitter_y}, .motionVectorScale = {frame->motion_scale_x, frame->motion_scale_y}, .frameTimeDelta = frame->frame_time_ms, .cameraNear = frame->near_plane, .cameraFar = frame->far_plane, .cameraFovAngleVertical = frame->vertical_fov, .viewSpaceToMetersFactor = frame->world_units_to_meters, .depth = fg_dx12::Resource(frame->depth, FFX_API_RESOURCE_STATE_COMPUTE_READ), .motionVectors = fg_dx12::Resource(frame->motion, FFX_API_RESOURCE_STATE_COMPUTE_READ)};
+        .header = {.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE}, .frameID = backend_sequence, .commandList = slot.commands.Get(), .renderSize = {static_cast<uint32_t>(motion.Width), motion.Height}, .jitterOffset = {frame->jitter_x, frame->jitter_y}, .motionVectorScale = {frame->motion_scale_x, frame->motion_scale_y}, .frameTimeDelta = frame->frame_time_ms, .cameraNear = frame->near_plane, .cameraFar = frame->far_plane, .cameraFovAngleVertical = frame->vertical_fov, .viewSpaceToMetersFactor = frame->world_units_to_meters, .depth = fg_dx12::Resource(slot.depth.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ), .motionVectors = fg_dx12::Resource(slot.motion.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ)};
     const bool stable = !reset && window->warm_sources >= 6;
     const bool generate = !media && stable;
     // Closed colors retain whatever overlays they already contain. A

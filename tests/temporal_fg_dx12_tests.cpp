@@ -986,8 +986,9 @@ int wmain(int count, wchar_t** arguments) {
               "Resized guide upload failed");
       const D3D12_RANGE no_read{};
       require(SUCCEEDED(resized_uploads[index]->Map(0, &no_read, &resized_mapping[index])), "Resize upload mapping failed");
-      std::fill_n(static_cast<float*>(resized_mapping[index]), guide_width * guide_height * (index == 0 ? 2 : 1), index == 0 ? 0.f : 0.5f);
+      std::fill_n(static_cast<float*>(resized_mapping[index]), guide_width * guide_height * (index == 0 ? 2 : 1), index == 0 ? 0.f : 0.8f);
     }
+    auto* resized_window = static_cast<backend::fg_dx12::Window*>(window);
     for (uint32_t frame = 0; frame < 8; ++frame) {
       require(SUCCEEDED(allocator->Reset()) && SUCCEEDED(commands->Reset(allocator.Get(), nullptr)), "Resize list reset failed");
       if (frame == 0) {
@@ -1016,18 +1017,69 @@ int wmain(int count, wchar_t** arguments) {
       ID3D12CommandList* lists[]{commands.Get()};
       queue->ExecuteCommandLists(1, lists);
       require(SUCCEEDED(queue->Signal(producer.Get(), ++producer_value)), "Resize source signal failed");
-      const backend::WindowFrameDx12 input{.final_color = image.Get(), .motion = resized_guides[0].Get(), .depth = resized_guides[1].Get(), .producer_fence = producer.Get(), .producer_value = producer_value, .source_epoch = 3, .source_sequence = frame + 1, .color_version = 100 + frame, .frame_time_ms = 1000.f / 30.f, .motion_scale_x = guide_width, .motion_scale_y = guide_height};
+      const bool missing_depth = frame == 6;
+      const auto slot_index = swapchain->GetCurrentBackBufferIndex();
+      const backend::WindowFrameDx12 input{.final_color = image.Get(), .motion = resized_guides[0].Get(),
+          .depth = (missing_depth ? nullptr : resized_guides[1].Get()), .producer_fence = producer.Get(), .producer_value = producer_value,
+          .source_epoch = 3, .source_sequence = frame + 1, .color_version = 100 + frame, .frame_time_ms = 1000.f / 30.f,
+          .motion_scale_x = guide_width, .motion_scale_y = guide_height};
       backend::WindowReceiptDx12 receipt;
       const auto result = NexusTemporalPrepareWindowDx12(window, &input, &receipt);
       require(result == (frame < 6 ? backend::WindowResult::WARMING : backend::WindowResult::READY), "Resize reset/recovery history is wrong");
+      const auto& prepared_slot = resized_window->slots[slot_index];
+      auto* expected_depth = (missing_depth ? resized_window->fallback_depth.texture.Get() : resized_guides[1].Get());
+      require(expected_depth != nullptr && prepared_slot.depth.Get() == expected_depth
+                  && prepared_slot.motion.Get() == resized_guides[0].Get()
+                  && backend::fsr_prepare::MatchesRaster(expected_depth, guide_width, guide_height),
+              "FFX Prepare depth-only fallback changed motion, missed its raster, or failed to restore depth");
       require(SUCCEEDED(swapchain->Present(0, 0)), "New-sized SDK Present failed");
       producer->SetEventOnCompletion(producer_value, completed);
       WaitForSingleObject(completed, 30000);
     }
     for (uint32_t index = 0; index < 2; ++index) resized_uploads[index]->Unmap(0, nullptr);
     NexusTemporalDisableWindowDx12(window);
-    static_cast<backend::fg_dx12::Window*>(window)->Wait();
-    std::cout << "RESIZE_NATIVE 512x288->640x360 guide_grid=320x180 source_frames=8 reset_scratch=1 resumed_generated=2\n";
+    resized_window->Wait();
+    auto* plane = resized_window->fallback_depth.texture.Get();
+    const auto plane_desc = plane->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT plane_layout{};
+    uint64_t plane_bytes = 0;
+    device->GetCopyableFootprints(&plane_desc, 0, 1, 0, &plane_layout, nullptr, nullptr, &plane_bytes);
+    const D3D12_HEAP_PROPERTIES plane_heap{.Type = D3D12_HEAP_TYPE_READBACK};
+    const D3D12_RESOURCE_DESC plane_buffer{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = plane_bytes,
+        .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    ComPtr<ID3D12Resource> plane_pixels;
+    require(SUCCEEDED(device->CreateCommittedResource(&plane_heap, D3D12_HEAP_FLAG_NONE, &plane_buffer,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&plane_pixels)))
+                && SUCCEEDED(allocator->Reset()) && SUCCEEDED(commands->Reset(allocator.Get(), nullptr)), "Read plane setup failed");
+    D3D12_RESOURCE_BARRIER plane_barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        .Transition = {.pResource = plane, .Subresource = 0, .StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
+    commands->ResourceBarrier(1, &plane_barrier);
+    const D3D12_TEXTURE_COPY_LOCATION plane_to{.pResource = plane_pixels.Get(),
+        .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = plane_layout};
+    const D3D12_TEXTURE_COPY_LOCATION plane_from{.pResource = plane, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    commands->CopyTextureRegion(&plane_to, 0, 0, 0, &plane_from, nullptr);
+    std::swap(plane_barrier.Transition.StateBefore, plane_barrier.Transition.StateAfter);
+    commands->ResourceBarrier(1, &plane_barrier);
+    require(SUCCEEDED(commands->Close()), "Read plane close failed");
+    ID3D12CommandList* read_plane[]{commands.Get()};
+    queue->ExecuteCommandLists(1, read_plane);
+    require(SUCCEEDED(queue->Signal(producer.Get(), ++producer_value))
+                && SUCCEEDED(producer->SetEventOnCompletion(producer_value, completed))
+                && WaitForSingleObject(completed, 30000) == WAIT_OBJECT_0, "Read plane did not retire");
+    void* mapped_plane = nullptr;
+    require(SUCCEEDED(plane_pixels->Map(0, nullptr, &mapped_plane)), "Read plane map failed");
+    bool all_plane = true;
+    for (uint32_t y = 0; y < guide_height; ++y) {
+      const auto* row = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(mapped_plane)
+          + plane_layout.Offset + uint64_t{plane_layout.Footprint.RowPitch} * y);
+      all_plane &= std::all_of(row, row + guide_width, [](uint16_t value) { return value == 0x3800; });
+    }
+    const D3D12_RANGE no_plane_write{};
+    plane_pixels->Unmap(0, &no_plane_write);
+    require(all_plane, "Prepared FSR plane contains undefined or non-plane depth in its raster");
+    std::cout << "RESIZE_NATIVE 512x288->640x360 guide_grid=320x180 source_frames=8 reset_scratch=1 resumed_generated=2"
+                 " depth_only_fallback=1 depth_restored=1 plane_pixels=57600\n";
     std::cout << "release DX12 primary chain, then provider\n";
     swapchain.Reset();
     NexusTemporalDestroyWindowDx12(window);

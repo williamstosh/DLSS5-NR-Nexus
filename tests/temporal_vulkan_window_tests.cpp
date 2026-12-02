@@ -874,7 +874,10 @@ int wmain(int argc, wchar_t** argv) {
       const VkCommandBufferAllocateInfo allocate{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
           .commandPool = estimator.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
       Require(estimator.allocate_commands(native.device, &allocate, &app_commands), "allocate source producer commands");
+      const bool test_depth_region = mode == L"fsr-depth-region";
       uint64_t ready_count = 0, depth_count = 0;
+      uint64_t cropped_ready = 0;
+      bool missing_depth_ready = false;
       uint64_t last_present_id = 0;
       for (uint64_t frame = 1; frame <= 120; ++frame) {
         MSG message;
@@ -911,19 +914,40 @@ int wmain(int argc, wchar_t** argv) {
         layouts[index] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         const VkSubmitInfo produced{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &app_commands};
         Require(estimator.submit(native.game_queue, 1, &produced, VK_NULL_HANDLE), "submit genuine input color");
+        const bool cropped_view = test_depth_region && frame >= 16 && frame < 48;
+        const VkRect2D crop{.offset = {8, 8}, .extent = {extent.width - 16, extent.height - 16}};
         const vk::Source source{.queue = native.game_queue, .color = slots[index], .layout = layouts[index], .extent = extent,
             .format = window.color.format, .color_space = window.color.colorSpace, .source_epoch = 1,
-            .source_sequence = frame, .reset = frame == 1,
-            .minimum_luminance = (mode == L"pq" ? 0.005f : 0.f)};
+            .source_sequence = frame, .reset = frame == 1 || (test_depth_region && (frame == 16 || frame == 48)),
+            .minimum_luminance = (mode == L"pq" ? 0.005f : 0.f), .visible = (cropped_view ? crop : VkRect2D{})};
         const VkPresentIdKHR present_ids{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &frame};
         const VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = window.id ? &present_ids : nullptr,
             .swapchainCount = 1, .pSwapchains = &real, .pImageIndices = &index};
-        const auto estimated = estimator.Record(source, targets, present);
+        auto estimated = estimator.Record(source, targets, present);
         if (!estimated.guides_submitted) throw std::runtime_error("real Vulkan guide submit declined");
         targets = estimated.guides;
         depth_count += targets.depth_ready;
+        const bool missing_depth = test_depth_region && frame == 70;
+        if (missing_depth) {
+          auto invalid_source = source;
+          invalid_source.visible = {.offset = {8, 0}, .extent = extent};
+          auto invalid_motion = estimated;
+          invalid_motion.dx12.motion = nullptr;
+          auto invalid_color = estimated;
+          invalid_color.dx12.source_color = nullptr;
+          if (!estimated.dx12.motion_ready || generator.Record(invalid_source, estimated, frame, 28.f, false).ready_value != 0
+              || generator.Record(source, invalid_motion, frame, 28.f, false).ready_value != 0
+              || generator.Record(source, invalid_color, frame, 28.f, false).ready_value != 0) {
+            throw std::runtime_error("FSR treated invalid B, M, or an out-of-bounds view as depth-only");
+          }
+          estimated.dx12.depth_ready = false;
+          estimated.dx12.depth = nullptr;
+        }
         const auto generated = generator.Record(source, estimated, frame, 28.f, false);
-        ready_count += generated.status == backend::WindowResult::READY;
+        const bool ready = generated.status == backend::WindowResult::READY;
+        ready_count += ready;
+        cropped_ready += cropped_view && ready;
+        missing_depth_ready |= missing_depth && ready;
         const vk::SdkConfiguration config{.backend_sequence = generated.backend_sequence, .extent = extent,
             .enabled = generated.status == backend::WindowResult::READY,
             .generate = vk::Generator::RecordImport, .context = &generator};
@@ -938,8 +962,16 @@ int wmain(int argc, wchar_t** argv) {
       api.counts(context, &counts);
       std::printf("real_present_base=%llu generated=%llu FI_READY=%llu depth_sources=%llu native_status=%d\n",
           counts.base, counts.generated, ready_count, depth_count, counts.native_result);
-      if (counts.base < 110 || counts.generated == 0 || ready_count == 0 || depth_count == 0) {
+      if (counts.base < 110 || counts.generated == 0 || ready_count == 0 || (!test_depth_region && depth_count == 0)) {
         throw std::runtime_error("actual constructed window did not send FI frames");
+      }
+      if (test_depth_region) {
+        if (cropped_ready == 0 || !missing_depth_ready
+            || !backend::fsr_prepare::MatchesRaster(generator.fallback_depth.texture.Get(), extent.width, extent.height)) {
+          throw std::runtime_error("FSR failed to prepare a full-raster plane for cropped or missing depth");
+        }
+        std::printf("fsr_offset_crop_ready=%llu fsr_missing_depth_ready=%d invalid_B_M_rect_rejected=1\n",
+            cropped_ready, missing_depth_ready);
       }
       if (window.id) {
         Require(window.Device<PFN_vkWaitForPresentKHR>("vkWaitForPresentKHR")(native.device, real, last_present_id, 2'000'000'000ull),

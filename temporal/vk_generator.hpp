@@ -7,6 +7,7 @@
 #include <optional>
 #include <stdexcept>
 #include "../temporal_fg_api.hpp"
+#include "fsr_prepare_depth_dx12.hpp"
 #include "vk_estimator.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::vulkan {
@@ -39,6 +40,7 @@ struct Generator {
   void* context = nullptr;
   Microsoft::WRL::ComPtr<ID3D12Resource> final_color;
   Microsoft::WRL::ComPtr<ID3D12Resource> generated_color;
+  fsr_prepare::Plane fallback_depth;
   std::unique_ptr<SharedBuffer> output;
   std::unique_ptr<SharedFence> input_available;
   std::unique_ptr<SharedFence> output_available;
@@ -99,22 +101,39 @@ struct Generator {
   Generated Record(const Source& source, const EstimateReceipt& guides, uint64_t color_version,
       float frame_time_ms, bool edited, bool finalized_after_estimate = false) {
     pending = {};
-    if (!guides.dx12.motion_ready || !guides.dx12.depth_ready || !std::isfinite(frame_time_ms) || frame_time_ms <= 0.f) return pending;
+    if (!guides.dx12.motion_ready || !std::isfinite(frame_time_ms) || frame_time_ms <= 0.f) return pending;
     if (guides.completion_value == 0 || guides.dx12.source_generation != source.source_epoch
         || guides.dx12.source_sequence != source.source_sequence) return pending;
-    // Prepare and Generate use the full motion and color raster. A packed
-    // view has no confirmed motion/color mapping for that raster here.
+    // The source and normalized motion must still map to the full SDK rasters.
+    // An interior view can limit valid depth coverage without changing that mapping.
+    const auto& extent = estimator->extent;
+    if (source.color == VK_NULL_HANDLE || source.format != estimator->source_format
+        || source.extent.width != extent.width || source.extent.height != extent.height
+        || guides.dx12.width != extent.width || guides.dx12.height != extent.height
+        || !fsr_prepare::MatchesRaster(guides.dx12.source_color, extent.width, extent.height)
+        || !fsr_prepare::MatchesRaster(guides.dx12.motion, extent.width, extent.height)
+        || guides.dx12.source_color->GetDesc().Format != estimator->dx12_format) return pending;
     const auto& visible = source.visible;
-    const bool full_view = visible.offset.x == 0 && visible.offset.y == 0
-        && ((visible.extent.width == 0 && visible.extent.height == 0)
-            || (visible.extent.width == source.extent.width && visible.extent.height == source.extent.height));
-    if (!full_view) return pending;
+    if (visible.offset.x < 0 || visible.offset.y < 0) return pending;
+    const auto x = static_cast<uint32_t>(visible.offset.x);
+    const auto y = static_cast<uint32_t>(visible.offset.y);
+    const bool default_view = x == 0 && y == 0 && visible.extent.width == 0 && visible.extent.height == 0;
+    if (!default_view && (x >= extent.width || y >= extent.height
+        || visible.extent.width == 0 || visible.extent.height == 0
+        || visible.extent.width > extent.width - x || visible.extent.height > extent.height - y)) return pending;
+    const bool full_view = default_view || (visible.extent.width == extent.width && visible.extent.height == extent.height);
+    auto* depth = guides.dx12.depth;
+    if (!full_view || !guides.dx12.depth_ready
+        || !fsr_prepare::MatchesRaster(depth, extent.width, extent.height)) {
+      depth = nullptr;
+    }
     const auto value = proposed_value + 1;
     auto& slot = slots[value % RING_SIZE];
     // The output can be copied by the subsequent SDK interpolation submit on
     // this graphics queue. The shared input is only reused after that ordered
     // submit, and the allocator waits for its own D3D12 completion.
     if (slot.value != 0 && output_available->dx12->GetCompletedValue() < slot.value) return pending;
+    if (depth == nullptr && !fallback_depth.Ensure(estimator->device.dx12.Get(), guides.dx12.motion->GetDesc())) return pending;
     if (FAILED(slot.allocator->Reset()) || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) return pending;
     bool commands_closed = false;
     const auto close = [&](int*) {
@@ -180,8 +199,11 @@ struct Generator {
       state = D3D12_RESOURCE_STATE_COPY_DEST;
     }
 
+    if (depth == nullptr) {
+      depth = fallback_depth.Record(slot.commands.Get());
+    }
     const WindowFrameDx12 frame{.final_color = color, .color_state = state,
-        .motion = guides.dx12.motion, .depth = guides.dx12.depth,
+        .motion = guides.dx12.motion, .depth = depth,
         .source_epoch = source.source_epoch, .source_sequence = source.source_sequence, .color_version = color_version,
         .source_time_ns = source.observed_ns, .frame_time_ms = frame_time_ms,
         .motion_scale_x = static_cast<float>(guides.dx12.width), .motion_scale_y = static_cast<float>(guides.dx12.height),

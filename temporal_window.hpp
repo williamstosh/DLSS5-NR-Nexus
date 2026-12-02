@@ -1482,7 +1482,7 @@ inline void OnDx11PresentColor(
 
 inline bool FillTemporalWindowFrame(
     PresentStream* stream, const temporal_backend::client::Delivery& delivery, temporal_backend::WindowFrameDx12* frame,
-    bool standalone_xefg = false) {
+    bool standalone_xefg = false, bool independent_fsr = false) {
   const auto& pair = stream->temporal_source.pair;
   const auto sequence = pair.current.source.sequence;
   const bool guides_current = delivery.HasGuides(stream->temporal_epoch, sequence);
@@ -1520,24 +1520,14 @@ inline bool FillTemporalWindowFrame(
     frame->enabled = true;
     return true;
   }
-  if (guides_current && guides.motion_ready && guides.depth_ready) {
+  if (guides_current && guides.motion_ready && (guides.depth_ready || independent_fsr)) {
     frame->motion = guides.motion;
-    frame->depth = guides.depth;
+    frame->depth = (guides.depth_ready ? guides.depth : nullptr);
     frame->motion_scale_x = static_cast<float>(guides.width);
     frame->motion_scale_y = static_cast<float>(guides.height);
     frame->enabled = standalone_xefg || frame->frame_time_ms > 0.f;
   }
   return frame->enabled || observed_media;
-}
-
-inline bool FsrDepthMatchesRaster(const temporal_backend::client::Delivery& delivery,
-                                  const temporal_guides::Frame& source) {
-  // FSR Prepare reads the full render raster. A validated crop certifies only its own pixels.
-  const auto& region = source.region;
-  const auto& producer = delivery.context;
-  return !delivery.depth_policy || delivery.native_depth
-      || (producer != nullptr && region.x == 0 && region.y == 0
-          && region.width == producer->width && region.height == producer->height);
 }
 
 inline bool PrepareIndependentWindow(
@@ -1625,12 +1615,34 @@ inline bool PrepareIndependentWindow(
                                         nullptr, RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader,
                                         nullptr, false, false, RequestedTemporalDepthPolicy());
   }
-  const bool prepared = FillTemporalWindowFrame(&stream, *delivery, frame, standalone_xefg);
+  const bool prepared = FillTemporalWindowFrame(&stream, *delivery, frame, standalone_xefg, !standalone_xefg);
   if (prepared && frame->enabled && !standalone_xefg) {
-    // The selected guide is complete in its domain. A split model queue still needs a GPU dependency.
-    const bool ordered = delivery->standalone_depth_fence == nullptr
-        || (bridge_frame != nullptr && WaitForTemporalPresentDepth(bridge.queue, *delivery));
-    frame->enabled = FsrDepthMatchesRaster(*delivery, pair.current) && ordered;
+    const auto* producer = delivery->context.get();
+    const auto& region = pair.current.region;
+    frame->enabled = false;
+    if (producer != nullptr && frame->final_color != nullptr && frame->motion != nullptr
+        && region.x < producer->width && region.y < producer->height
+        && region.width <= producer->width - region.x && region.height <= producer->height - region.y) {
+      const auto color = frame->final_color->GetDesc();
+      const auto motion = frame->motion->GetDesc();
+      // Motion is normalized to the whole producer raster, including when analysis used an interior view.
+      frame->enabled = color.Width == producer->width && color.Height == producer->height
+          && motion.Width != 0 && motion.Height != 0
+          && motion.Width == delivery->guides.width && motion.Height == delivery->guides.height;
+      if (frame->enabled && frame->depth != nullptr) {
+        const auto depth = frame->depth->GetDesc();
+        const bool full_depth = region.width == producer->width && region.height == producer->height
+            && depth.Width == motion.Width && depth.Height == motion.Height
+            && depth.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && depth.DepthOrArraySize == 1
+            && depth.SampleDesc.Count == 1 && (depth.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0;
+        const bool ordered = full_depth && (delivery->standalone_depth_fence == nullptr
+            || (bridge_frame != nullptr && WaitForTemporalPresentDepth(bridge.queue, *delivery)));
+        if (!ordered) {
+          // The independent FSR owner supplies a plane over the full Prepare raster.
+          frame->depth = nullptr;
+        }
+      }
+    }
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = temporal_backend::xefg_stage_timing;
@@ -1739,8 +1751,14 @@ inline bool SubmitOptiTemporalFrame(const fg::xefg::SourceTemporalAccess& access
         retained = (current.temporal_delivery.HasGuides(current.temporal_epoch, source.source.sequence)
                         ? current.temporal_delivery
                         : current.standalone_guides);
+        // External supply still requires the producer's own full-raster depth and coverage receipt.
+        const auto& region = source.region;
+        const auto& producer = retained.context;
+        const bool depth_matches_raster = !retained.depth_policy || retained.native_depth
+            || (producer != nullptr && region.x == 0 && region.y == 0
+                && region.width == producer->width && region.height == producer->height);
         if (FillTemporalWindowFrame(&current, retained, &frame) && frame.enabled
-            && FsrDepthMatchesRaster(retained, source)
+            && depth_matches_raster
             && retained.ReadDepthCoverage() == temporal_backend::DepthCoverage::FULL) {
           frame.color_space = (source.encoding == temporal_guides::Encoding::PQ      ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
                                : source.encoding == temporal_guides::Encoding::SCRGB ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
