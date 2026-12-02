@@ -387,6 +387,20 @@ void FailedReadAndReuse(std::span<const std::byte> shader) {
   Wait(lease.ReadyFence(), lease.ReadyValue());
   Wait(second.ReadyFence(), second.ReadyValue());
   Wait(third.ReadyFence(), third.ReadyValue());
+  StandaloneDepthDx11 motion_copy({});
+  const auto motion_only_bytes = FillMotion(fixture.context11.Get(), motion.Get(), 23);
+  auto motion_only = motion_copy.Capture(fixture.device11.Get(), fixture.context11.Get(), fixture.gpu.device.Get(), &faults,
+                                         nullptr, 1, ++sequence, motion.Get());
+  Check(motion_only && motion_only.Resource12() == nullptr && motion_only.Motion12() != nullptr,
+        "motion-only capture exports the actual shared motion without creating native depth");
+  auto* const shared_motion = motion_only.Motion12();
+  const auto motion_only_transfer = fixture.gpu.CreateTextureTransfer(shared_motion);
+  Check(SUCCEEDED(motion_only.SubmitRead([&](ID3D12Resource* depth) {
+    Check(depth == nullptr, "motion-only ordered reader receives no native depth");
+    fixture.gpu.RecordTextureReadback(shared_motion, motion_only_transfer);
+    fixture.gpu.Submit();
+  })), "motion-only shared write and read preserve both fence directions");
+  Check(fixture.gpu.ReadTexture(motion_only_transfer) == motion_only_bytes, "motion-only read preserves the native input bytes");
   fixture.CheckDebug();
 }
 

@@ -497,86 +497,6 @@ int RunNativeRequiredMenuTest() {
     owner.prefg_target.diagnostic.bypass_host_look = true;
     owner.prefg_target.pass_transfer_strength[0] = 1.f;
     owner.prefg_target.pass_color_strength[0] = 1.f;
-    if (r3_warp) {
-      namespace backend = renodx::addons::dlss5::temporal_backend;
-      namespace adapter = backend::standalone_xefg_present;
-      const auto* key = static_cast<const void*>(&gpu);
-      auto& window = native::present_streams[key];
-      const uintptr_t frontend = reinterpret_cast<uintptr_t>(key);
-      const auto previous_frontend = native::standalone_xefg_frontend.exchange(frontend);
-      window.temporal_frontend = frontend;
-      window.temporal_epoch = 7;
-      auto& pair = window.temporal_source.pair;
-      pair.current.source.sequence = 4;
-      pair.current.region = {2, 1, 4, 6};
-      pair.previous.source.sequence = 3;
-      pair.continuous = true;
-      auto motion = gpu.Texture(width, height, DXGI_FORMAT_R16G16_FLOAT);
-      auto depth = gpu.Texture(width, height, DXGI_FORMAT_R16_FLOAT);
-      ComPtr<ID3D12Fence> model_fence;
-      Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&model_fence))),
-            "mixed XeFG depth has a separate model fence");
-      auto context = std::make_shared<backend::client::Dx12Context>(gpu.device.Get(), width, height, color_format, backend::Shader{});
-      context->module = std::make_shared<backend::client::Module>();
-      auto& delivery = window.temporal_delivery;
-      delivery.context = context;
-      delivery.guides = {.motion = motion.Get(), .depth = depth.Get(), .source_generation = 7, .source_sequence = 4,
-          .width = width, .height = height, .motion_ready = true, .depth_ready = true};
-      delivery.fence = gpu.fence;
-      delivery.value = 8;
-      delivery.motion_source = backend::MotionSourceDx12::NATIVE;
-      delivery.depth_policy = backend::DepthPolicy::EVERY_FRAME;
-      delivery.standalone_depth_fence = model_fence;
-      delivery.standalone_depth_value = 11;
-      constexpr uintptr_t original_depth = 42;
-      delivery.native_depth_source = original_depth;
-      auto proof = std::make_shared<native::StreamlineCameraFrame>();
-      proof->confirmed = true;
-      proof->configuration = native::configuration_generation.load();
-      proof->constants = native::StreamlineCameraConstants{
-          .view = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, .2f, 0.f, 0.f, 1.f},
-          .projection = backend::standalone_xefg_camera::SdkProjection(
-              {.focal_x = 1.f, .focal_y = 1.2f, .inverse_offset = .02f, .inverse_numerator = .60f}, false),
-          .jitter_x = .25f, .jitter_y = -.125f};
-      window.standalone_explicit_camera = {.camera = proof, .frame = {7, 4},
-          .fence = gpu.fence.Get(), .value = 8, .native_depth = original_depth};
-      const backend::WindowFrameDx12 frame{.motion = motion.Get(), .depth = depth.Get(),
-          .source_epoch = 7, .source_sequence = 4};
-      const auto resolve = [&] {
-        adapter::FrameInputs inputs{.complete_base = {.texture = color.Get()},
-            .motion = {.texture = motion.Get()}, .depth = {.texture = depth.Get()}, .complete_base_known = true};
-        native::ResolveStandaloneXeFGInputs(&frame, nullptr, &inputs, nullptr);
-        return inputs;
-      };
-      for (const auto policy : {backend::DepthPolicy::EVERY_FRAME, backend::DepthPolicy::INTERMITTENT,
-                               backend::DepthPolicy::FIXED_PLANE}) {
-        delivery.depth_policy = policy;
-        const auto inputs = resolve();
-        Check(inputs.camera.available && inputs.camera.view[12] == .2f
-                  && inputs.camera.jitter_pixels == std::array{.25f, -.125f}
-                  && std::abs(inputs.camera.projection[10] - -.02f) < 1e-5f && inputs.camera.projection[14] == .60f
-                  && inputs.relative_depth_device_scale && std::abs(*inputs.relative_depth_device_scale - .58f) < 1e-5f
-                  && inputs.shared_depth_policy == policy && inputs.estimate_reference_sequence == 3,
-              "native motion plus shared depth keeps the real camera, phase and projected depth encoding");
-        Check(inputs.motion.texture == motion.Get() && inputs.depth.texture == depth.Get()
-                  && inputs.motion.offset.x == 2 && inputs.motion.offset.y == 1
-                  && inputs.motion.extent.x == 4 && inputs.motion.extent.y == 6
-                  && inputs.guides_fence == gpu.fence.Get() && inputs.guides_value == 8
-                  && inputs.depth.producer_fence == model_fence.Get() && inputs.depth.producer_value == 11,
-              "native motion and shared depth keep the cropped view and their ordered GPU dependencies");
-      }
-      proof->constants->projection[11] = 0.f;
-      Check(!resolve().camera.available, "an unsupported real projection cannot inherit a virtual camera");
-      window.standalone_explicit_camera = {};
-      Check(!resolve().camera.available, "missing real camera keeps the base when only synthetic depth is available");
-      delivery.motion_source = backend::MotionSourceDx12::AMD_ESTIMATED;
-      Check(resolve().camera.available && resolve().camera.view[0] == 0.f, "fully estimated input keeps the existing virtual camera");
-      pair.continuous = false;
-      Check(!resolve().camera.available, "a broken pair never becomes interpolation eligible by filling depth");
-      native::standalone_xefg_frontend.store(previous_frontend);
-      native::present_streams.erase(key);
-      std::cout << "PASS XeFG native motion keeps the real projection and phase with shared replacement depth\n";
-    }
     renodx::addons::dlss5::bridge::OwnedParameters parameters;
     parameters.Set(NVSDK_NGX_DLSSG_Parameter_Backbuffer, backbuffer.Get());
     parameters.Set(NVSDK_NGX_DLSSG_Parameter_HUDLess, hudless.Get());
@@ -5089,6 +5009,111 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
     owner.prefg_target.diagnostic.bypass_host_look = true;
     owner.prefg_target.pass_transfer_strength[0] = 1.f;
     owner.prefg_target.pass_color_strength[0] = 1.f;
+    if (r3_warp) {
+      namespace backend = renodx::addons::dlss5::temporal_backend;
+      namespace adapter = backend::standalone_xefg_present;
+      const auto* key = static_cast<const void*>(&gpu);
+      auto& window = native::present_streams[key];
+      const uintptr_t frontend = reinterpret_cast<uintptr_t>(key);
+      const auto previous_frontend = native::standalone_xefg_frontend.exchange(frontend);
+      window.temporal_frontend = frontend;
+      window.temporal_epoch = 7;
+      window.standalone_source.complete_scene = true;
+      window.standalone_source.source_epoch = 7;
+      window.standalone_source.source_sequence = 4;
+      window.standalone_source_begin_ns = 100;
+      auto& pair = window.temporal_source.pair;
+      pair.current.source.sequence = 4;
+      pair.current.region = {0, 0, width, height};
+      pair.previous.source.sequence = 3;
+      pair.continuous = true;
+      auto application_color = gpu.Texture(width, height, color_format);
+      auto motion = gpu.Texture(width, height, DXGI_FORMAT_R16G16_FLOAT);
+      auto depth = gpu.Texture(width, height, DXGI_FORMAT_R16_FLOAT);
+      constexpr uint64_t color_generation = 23;
+      Check(SUCCEEDED(application_color->SetPrivateData(native::kAdaptiveOutputIdentityGuid, sizeof(color_generation),
+                                                          &color_generation)), "give the real color resource its owner generation");
+      ComPtr<ID3D12Fence> model_fence;
+      Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&model_fence))),
+            "mixed XeFG depth has a separate model fence");
+      auto context = std::make_shared<backend::client::Dx12Context>(gpu.device.Get(), width, height, color_format, backend::Shader{});
+      context->module = std::make_shared<backend::client::Module>();
+      auto& delivery = window.temporal_delivery;
+      delivery.context = context;
+      delivery.guides = {.motion = motion.Get(), .depth = depth.Get(), .source_generation = 7, .source_sequence = 4,
+          .width = width, .height = height, .motion_ready = true, .depth_ready = true};
+      delivery.fence = gpu.fence;
+      delivery.value = 8;
+      delivery.motion_source = backend::MotionSourceDx12::NATIVE;
+      delivery.depth_policy = backend::DepthPolicy::EVERY_FRAME;
+      delivery.standalone_depth_fence = model_fence;
+      delivery.standalone_depth_value = 11;
+      auto proof = std::make_shared<native::StreamlineCameraFrame>();
+      proof->confirmed = true;
+      proof->configuration = native::configuration_generation.load();
+      proof->captured_ns = 130;
+      proof->constants = native::StreamlineCameraConstants{
+          .view = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, .2f, 0.f, 0.f, 1.f},
+          .projection = backend::standalone_xefg_camera::internal::SdkProjection(
+              {.focal_x = 1.f, .focal_y = 1.2f, .inverse_offset = .02f, .inverse_numerator = .60f}, false),
+          .jitter_x = .25f, .jitter_y = -.125f};
+      native::PresentGuideSet capture;
+      capture.serial = 1;
+      capture.sr_source.resource_generation = color_generation;
+      capture.captured_ns = 140;
+      capture.output_width = width;
+      capture.output_height = height;
+      capture.motion = motion.Get();
+      capture.native_motion_source = reinterpret_cast<uintptr_t>(motion.Get());
+      capture.streamline_camera = proof;
+      const auto camera = native::StandaloneStreamlineCamera(window, &capture, application_color.Get());
+      native::PublishStandaloneStreamlineCamera(window, camera, delivery, &capture, 7, 4);
+      Check(camera == proof && window.standalone_explicit_camera.native_depth == 0 && delivery.native_depth_source == 0,
+            "the production camera turn publishes proven motion with no native depth resource or identity");
+      const backend::WindowFrameDx12 frame{.motion = motion.Get(), .depth = depth.Get(),
+          .source_epoch = 7, .source_sequence = 4};
+      const auto resolve = [&] {
+        adapter::FrameInputs inputs{.complete_base = {.texture = application_color.Get()},
+            .motion = {.texture = motion.Get()}, .depth = {.texture = depth.Get()}, .complete_base_known = true};
+        native::ResolveStandaloneXeFGInputs(&frame, nullptr, &inputs, nullptr);
+        return inputs;
+      };
+      for (const auto policy : {backend::DepthPolicy::EVERY_FRAME, backend::DepthPolicy::INTERMITTENT,
+                               backend::DepthPolicy::FIXED_PLANE}) {
+        delivery.depth_policy = policy;
+        const auto inputs = resolve();
+        Check(inputs.camera.available && inputs.camera.view[12] == .2f
+                  && inputs.camera.jitter_pixels == std::array{.25f, -.125f}
+                  && std::abs(inputs.camera.projection[10] - -.02f) < 1e-5f && inputs.camera.projection[14] == .60f
+                  && inputs.relative_depth_device_scale && std::abs(*inputs.relative_depth_device_scale - .58f) < 1e-5f
+                  && inputs.shared_depth_policy == policy && inputs.estimate_reference_sequence == 3,
+              "native motion plus shared depth keeps the real camera, phase and projected depth encoding");
+        Check(inputs.motion.texture == motion.Get() && inputs.depth.texture == depth.Get()
+                  && inputs.motion.offset.x == 0 && inputs.motion.offset.y == 0
+                  && inputs.motion.extent.x == width && inputs.motion.extent.y == height
+                  && inputs.guides_fence == gpu.fence.Get() && inputs.guides_value == 8
+                  && inputs.depth.producer_fence == model_fence.Get() && inputs.depth.producer_value == 11,
+              "native motion and shared depth keep the admitted view and their ordered GPU dependencies");
+      }
+      delivery.native_motion_source = 0;
+      Check(!resolve().camera.available, "unproven native motion cannot reuse a camera receipt");
+      delivery.native_motion_source = capture.native_motion_source;
+      pair.current.region = {2, 1, 4, 6};
+      Check(!native::StandaloneStreamlineCamera(window, &capture, application_color.Get()),
+            "an unproven application crop cannot inherit the full-view camera");
+      pair.current.region = {0, 0, width, height};
+      proof->constants->projection[11] = 0.f;
+      Check(!resolve().camera.available, "an unsupported real projection cannot inherit a virtual camera");
+      window.standalone_explicit_camera = {};
+      Check(!resolve().camera.available, "missing real camera keeps the base when only synthetic depth is available");
+      delivery.motion_source = backend::MotionSourceDx12::AMD_ESTIMATED;
+      Check(resolve().camera.available && resolve().camera.view[0] == 0.f, "fully estimated input keeps the existing virtual camera");
+      pair.continuous = false;
+      Check(!resolve().camera.available, "a broken pair never becomes interpolation eligible by filling depth");
+      native::standalone_xefg_frontend.store(previous_frontend);
+      native::present_streams.erase(key);
+      std::cout << "PASS XeFG native motion keeps the real projection and phase with shared replacement depth\n";
+    }
     if (temporal_guides) {
       namespace addon = renodx::addons::dlss5;
       addon::temporal_backend::client::Load();

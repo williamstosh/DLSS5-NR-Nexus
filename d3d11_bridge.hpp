@@ -2912,7 +2912,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
       auto& source = streamline_output_context;
       if (std::exchange(source.camera_source_observed, true)) {
         source.camera.reset();
-      } else if (sr_attempt.output != nullptr && sr_attempt.motion != nullptr && sr_attempt.depth != nullptr) {
+      } else if (sr_attempt.output != nullptr && sr_attempt.motion != nullptr) {
         sr_attempt.camera = source.camera;
         RuntimeLock lock(runtime_mutex);
         GuardHook([&] { captured_camera_guides = CapturePresentGuides11(context, handle, parameters, sr_attempt, true); });

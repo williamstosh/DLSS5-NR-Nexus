@@ -410,6 +410,7 @@ struct Delivery {
   bool native_depth = false;
   bool native_depth_inverted = true;
   bool native_depth_convention_known = false;
+  uintptr_t native_motion_source = 0;
   uintptr_t native_depth_source = 0;
   bool reset = false;
   NvofOutcomeDx12 nvof;

@@ -249,35 +249,47 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
     }
     bool submitted = false;
     const auto& observed = stream.standalone_camera_frames[request.sequence % stream.standalone_camera_frames.size()];
-    if (observed && observed->frame == temporal_backend::standalone_xefg_camera::FrameId{request.epoch, request.sequence}
-        && observed->surface.depth_resource != 0 && bridge.context_native != nullptr) {
+    const auto explicit_camera = StandaloneStreamlineCamera11(stream, native_guides);
+    auto* native_motion11 = (native_guides != nullptr ? native_guides->motion11 : nullptr);
+    const bool motion_only = explicit_camera && native_motion11 != nullptr && native_guides->depth11 == nullptr;
+    const bool current_depth_view = observed && observed->frame
+        == temporal_backend::standalone_xefg_camera::FrameId{request.epoch, request.sequence}
+        && observed->surface.depth_resource != 0;
+    if ((current_depth_view || motion_only) && bridge.context_native != nullptr) {
       if (stream.standalone_depth11 == nullptr) {
         stream.standalone_depth11 = std::make_unique<temporal_backend::StandaloneDepthDx11>(
             std::span{reinterpret_cast<const std::byte*>(__bridge_depth.data()), __bridge_depth.size()},
             &renodx::utils::directx::SameNativeObject);
       }
-      auto depth = stream.standalone_depth11->Capture(bridge.device11_base, bridge.context_native,
-          bridge.device12, captured.queue, reinterpret_cast<ID3D11Texture2D*>(observed->surface.depth_resource),
-          request.epoch, request.sequence, (native_guides != nullptr ? native_guides->motion11 : nullptr));
-      if (depth) {
-        auto* native_motion = depth.Motion12();
-        const bool native_depth_known = native_guides != nullptr
-            && native_guides->native_depth_source == StandaloneDepthIdentity(observed->surface.depth_resource);
-        const auto result = depth.SubmitRead([&](ID3D12Resource* resource) {
-          frame.native_depth = resource;
-          // Before validation, either orientation is only a reversible gather
-          // encoding. The resolver cannot tag it as a calibrated projection.
-          frame.native_depth_inverted = (native_depth_known
-              ? (native_guides->contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0
-              : stream.standalone_camera
-                    && stream.standalone_camera->depth_direction == temporal_backend::standalone_camera_source::DepthDirection::REVERSED);
-          const auto extent = resource->GetDesc();
-          const auto& viewport = observed->surface.viewport;
-          frame.depth_view_scale_x = viewport.width / static_cast<float>(extent.Width);
-          frame.depth_view_scale_y = viewport.height / static_cast<float>(extent.Height);
-          frame.depth_view_offset_x = viewport.x / static_cast<float>(extent.Width);
-          frame.depth_view_offset_y = viewport.y / static_cast<float>(extent.Height);
-          if (observed->jitter_ndc) {
+      auto* native_depth11 = (motion_only ? nullptr : reinterpret_cast<ID3D11Texture2D*>(observed->surface.depth_resource));
+      auto guides = stream.standalone_depth11->Capture(bridge.device11_base, bridge.context_native,
+          bridge.device12, captured.queue, native_depth11, request.epoch, request.sequence, native_motion11);
+      if (guides) {
+        auto* native_motion = guides.Motion12();
+        const auto native_depth_identity = StandaloneDepthIdentity(reinterpret_cast<uint64_t>(native_depth11));
+        const bool native_depth_known = native_depth11 != nullptr && native_guides != nullptr
+            && native_guides->native_depth_source == native_depth_identity;
+        const auto result = guides.SubmitRead([&](ID3D12Resource* resource) {
+          if (resource != nullptr) {
+            frame.native_depth = resource;
+            // Before validation this orientation is only a reversible gather encoding.
+            frame.native_depth_inverted = (native_depth_known
+                ? (native_guides->contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0
+                : stream.standalone_camera && stream.standalone_camera->depth_direction
+                    == temporal_backend::standalone_camera_source::DepthDirection::REVERSED);
+            const auto extent = resource->GetDesc();
+            const auto& viewport = observed->surface.viewport;
+            frame.depth_view_scale_x = viewport.width / static_cast<float>(extent.Width);
+            frame.depth_view_scale_y = viewport.height / static_cast<float>(extent.Height);
+            frame.depth_view_offset_x = viewport.x / static_cast<float>(extent.Width);
+            frame.depth_view_offset_y = viewport.y / static_cast<float>(extent.Height);
+          }
+          if (explicit_camera && native_guides->contract.input_width != 0 && native_guides->contract.input_height != 0) {
+            frame.native_jitter_known = true;
+            frame.native_jitter_u = explicit_camera->constants->jitter_x / native_guides->contract.input_width;
+            frame.native_jitter_v = explicit_camera->constants->jitter_y / native_guides->contract.input_height;
+            frame.reset |= explicit_camera->constants->reset;
+          } else if (current_depth_view && observed->jitter_ndc) {
             frame.native_jitter_known = true;
             frame.native_jitter_u = (*observed->jitter_ndc)[0] * .5f;
             frame.native_jitter_v = (*observed->jitter_ndc)[1] * -.5f;
@@ -302,12 +314,11 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
           submitted = submit();
         });
         if (submitted) {
-          stream.standalone_guides.native_depth_source = StandaloneDepthIdentity(observed->surface.depth_resource);
-          stream.standalone_guides.native_depth_convention_known = native_depth_known || stream.standalone_camera.has_value();
-          if (native_depth_known && native_motion != nullptr) {
-            PublishStandaloneStreamlineCamera11(stream, StandaloneStreamlineCamera11(stream, native_guides),
-                                                stream.standalone_guides, request.epoch, request.sequence);
-          }
+          stream.standalone_guides.native_depth_source = native_depth_identity;
+          stream.standalone_guides.native_depth_convention_known = native_depth11 != nullptr
+              && (native_depth_known || stream.standalone_camera.has_value());
+          PublishStandaloneStreamlineCamera(stream, explicit_camera, stream.standalone_guides,
+                                           native_guides, request.epoch, request.sequence);
         }
         if (FAILED(result) || !submitted) return;
       }
@@ -1301,12 +1312,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       if (private_guides != nullptr) {
         stream.standalone_dx12_guides = {.frame = {stream.temporal_epoch, sequence}, .read = native_guides->dx12_guide_read};
       }
-      if (explicit_camera) {
-        const auto& delivery = stream.standalone_guides;
-        stream.standalone_explicit_camera = {.camera = explicit_camera, .frame = {stream.temporal_epoch, sequence},
-            .fence = delivery.fence.Get(), .value = delivery.value, .native_depth = delivery.native_depth_source,
-            .dx12_capture_serial = native_guides->serial};
-      }
+      PublishStandaloneStreamlineCamera(stream, explicit_camera, stream.standalone_guides, native_guides,
+                                       stream.temporal_epoch, sequence);
     }
     return submitted;
   };
@@ -1354,7 +1361,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   native_dlaa::BridgeResultDx11 result;
   bool submitted_with_native = false;
   const auto* captured = SelectStandaloneNativeGuides(stream, color11, NativeIdentity(dx11), true, true);
-  if (captured != nullptr && captured->depth11 != nullptr) {
+  if (captured != nullptr && (captured->depth11 != nullptr || captured->motion11 != nullptr)) {
     if (stream.standalone_depth11 == nullptr) {
       stream.standalone_depth11 = std::make_unique<temporal_backend::StandaloneDepthDx11>(
           std::span{reinterpret_cast<const std::byte*>(__bridge_depth.data()), __bridge_depth.size()},
@@ -1366,13 +1373,15 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       auto* native_motion = native.Motion12();
       native.SubmitRead([&](ID3D12Resource* depth) {
         const auto& contract = captured->contract;
-        const auto extent = depth->GetDesc();
-        frame.native_depth = depth;
-        frame.native_depth_inverted = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
-        frame.depth_view_scale_x = static_cast<float>(contract.input_width) / extent.Width;
-        frame.depth_view_scale_y = static_cast<float>(contract.input_height) / extent.Height;
-        frame.depth_view_offset_x = static_cast<float>(contract.depth_x) / extent.Width;
-        frame.depth_view_offset_y = static_cast<float>(contract.depth_y) / extent.Height;
+        if (depth != nullptr) {
+          const auto extent = depth->GetDesc();
+          frame.native_depth = depth;
+          frame.native_depth_inverted = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
+          frame.depth_view_scale_x = static_cast<float>(contract.input_width) / extent.Width;
+          frame.depth_view_scale_y = static_cast<float>(contract.input_height) / extent.Height;
+          frame.depth_view_offset_x = static_cast<float>(contract.depth_x) / extent.Width;
+          frame.depth_view_offset_y = static_cast<float>(contract.depth_y) / extent.Height;
+        }
         frame.native_jitter_known = contract.has_jitter && contract.input_width != 0 && contract.input_height != 0;
         if (frame.native_jitter_known) {
           frame.native_jitter_u = contract.jitter_x / contract.input_width;
@@ -1398,6 +1407,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         result = submit_bridge();
         if (result.guides_submitted) {
           stream.standalone_guides.native_depth_source = captured->native_depth_source;
+          PublishStandaloneStreamlineCamera(stream, StandaloneStreamlineCamera11(stream, captured),
+              stream.standalone_guides, captured, frame.source_generation, frame.source_sequence);
         }
       });
     }
@@ -2074,8 +2085,9 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
         && explicit_delivery.frame == standalone_xefg_camera::FrameId{frame->source_epoch, frame->source_sequence}
         && explicit_delivery.fence == delivery.fence.Get() && explicit_delivery.value == delivery.value
         && delivery.motion_source == MotionSourceDx12::NATIVE
-        && explicit_delivery.native_depth != 0 && explicit_delivery.native_depth == delivery.native_depth_source
+        && explicit_delivery.native_motion != 0 && explicit_delivery.native_motion == delivery.native_motion_source
         && (shared_depth_with_native_motion || (delivery.native_depth && delivery.native_depth_convention_known
+            && explicit_delivery.native_depth != 0 && explicit_delivery.native_depth == delivery.native_depth_source
             && delivery.native_depth_inverted == explicit_receipt->constants->depth_inverted));
     if (state.standalone_camera_samples_epoch != frame->source_epoch) {
       state.standalone_camera_samples_epoch = frame->source_epoch;
@@ -2180,10 +2192,10 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     }
     if (jitter && std::ranges::any_of(*jitter, [](float value) { return !std::isfinite(value) || std::abs(value) > .5f; })) return;
     if (shared_depth_with_native_motion) {
-      const auto depth_scale = standalone_xefg_camera::RelativeDeviceDepthScale(camera.projection);
+      const auto depth_scale = standalone_xefg_camera::internal::RelativeDeviceDepthScale(camera.projection);
       if (!jitter || !depth_scale) return;
       inputs->shared_depth_policy = delivery.depth_policy;
-      inputs->relative_depth_device_scale = depth_scale;
+      inputs->relative_depth_device_scale = *depth_scale;
       inputs->depth.producer_fence = delivery.standalone_depth_fence.Get();
       inputs->depth.producer_value = delivery.standalone_depth_value;
       inputs->estimate_reference_sequence = pair.previous.source.sequence;
