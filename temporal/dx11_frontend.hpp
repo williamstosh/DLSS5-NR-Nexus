@@ -100,7 +100,7 @@ struct CopySlot {
 #if defined(NR_NEXUS_DEV_CONTROL)
 class BaseGpuTiming {
  public:
-  enum Point : size_t { PackBegin, PackEnd, CompositeBegin, CompositeEnd, BaseBegin, BaseEnd, Count };
+  enum Point : size_t { SceneBegin, SceneEnd, PackBegin, PackEnd, CompositeBegin, CompositeEnd, BaseBegin, BaseEnd, Count };
 
   bool Begin(ID3D11Device* device, ID3D11DeviceContext* context, uint64_t frontend,
              uint64_t generation, uint64_t attempt) noexcept {
@@ -112,11 +112,12 @@ class BaseGpuTiming {
     frontend_ = frontend;
     generation_ = generation;
     attempt_ = attempt;
+    scene_ready_ = 0;
     ready_ = 0;
     points_ = 0;
     recording_ = true;
     context->Begin(disjoint_.Get());
-    Mark(context, PackBegin);
+    Mark(context, SceneBegin);
     return true;
   }
 
@@ -129,9 +130,11 @@ class BaseGpuTiming {
     points_ |= 1u << point;
   }
 
+  void SceneSubmitted(uint64_t ready) noexcept { scene_ready_ = ready; }
+
   void Close(ID3D11DeviceContext* context, uint64_t ready = 0) noexcept {
     context->End(disjoint_.Get());
-    ready_ = (points_ == (1u << Count) - 1 ? ready : 0);
+    ready_ = (scene_ready_ != 0 && points_ == (1u << Count) - 1 ? ready : 0);
     recording_ = false;
     pending_ = true;
   }
@@ -167,7 +170,9 @@ class BaseGpuTiming {
         TraceLoggingWrite(xefg_stage_timing::Provider(), "Dx11BaseGpuStages", TraceLoggingLevel(5),
             TraceLoggingUInt64(frontend_, "Frontend"), TraceLoggingUInt64(generation_, "Generation"),
             TraceLoggingUInt64(attempt_, "Attempt"), TraceLoggingUInt64(ready_, "BaseReadyValue"),
+            TraceLoggingUInt64(scene_ready_, "SceneReadyValue"),
             TraceLoggingUInt64(calibration.Frequency, "Frequency"),
+            TraceLoggingUInt64(values[SceneBegin], "SceneBegin"), TraceLoggingUInt64(values[SceneEnd], "SceneEnd"),
             TraceLoggingUInt64(values[PackBegin], "PackBegin"), TraceLoggingUInt64(values[PackEnd], "PackEnd"),
             TraceLoggingUInt64(values[CompositeBegin], "CompositeBegin"), TraceLoggingUInt64(values[CompositeEnd], "CompositeEnd"),
             TraceLoggingUInt64(values[BaseBegin], "BaseBegin"), TraceLoggingUInt64(values[BaseEnd], "BaseEnd"));
@@ -179,7 +184,7 @@ class BaseGpuTiming {
 
   ComPtr<ID3D11Query> disjoint_;
   std::array<ComPtr<ID3D11Query>, Count> ticks_;
-  uint64_t frontend_ = 0, generation_ = 0, attempt_ = 0, ready_ = 0;
+  uint64_t frontend_ = 0, generation_ = 0, attempt_ = 0, scene_ready_ = 0, ready_ = 0;
   uint32_t points_ = 0;
   bool recording_ = false, pending_ = false;
 };
@@ -1047,6 +1052,11 @@ class Frontend final : public IDXGISwapChain4 {
     if (pre_effects.image12 == nullptr && FAILED(InitializeSharedScene(physical_description, &pre_effects))) return false;
     if (pre_effects.read_completed != 0 && FAILED(context11->Wait(completed11.Get(), pre_effects.read_completed))) return false;
     auto* application_color = application_buffers[0].texture.Get();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const bool sample_scene = reader != nullptr && host_gui_reads_end_in_prepare && !host_gui_needs_clean_scene
+                              && base_gpu_timing.Begin(device11.Get(), context11.Get(), reinterpret_cast<uintptr_t>(this),
+                                                      generation, attempt);
+#endif
     {
       const UnpredicatedCopies copies(context11.Get());
       if (expand_bgra) {
@@ -1059,8 +1069,19 @@ class Frontend final : public IDXGISwapChain4 {
         CopyApplicationColor(pre_effects.image11.Get(), application_color);
       }
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (sample_scene) base_gpu_timing.Mark(context11.Get(), BaseGpuTiming::SceneEnd);
+#endif
     const auto next = ready_value + 1;
-    if (FAILED(context11->Signal(ready11.Get(), next))) return false;
+    if (FAILED(context11->Signal(ready11.Get(), next))) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (sample_scene) base_gpu_timing.Cancel(context11.Get());
+#endif
+      return false;
+    }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (sample_scene) base_gpu_timing.SceneSubmitted(next);
+#endif
     ready_value = next;
     pre_effects_attempt = attempt;
     pre_effects_value = ready_value;
@@ -1161,9 +1182,8 @@ class Frontend final : public IDXGISwapChain4 {
       CopyUnpredicated(host_gui_layer.image11.Get(), layer);
     } else {
 #if defined(NR_NEXUS_DEV_CONTROL)
-      const bool sample_pack = host_gui_reads_end_in_prepare && !host_gui_needs_clean_scene
-                               && base_gpu_timing.Begin(device11.Get(), context11.Get(), reinterpret_cast<uintptr_t>(this),
-                                                       generation, application_attempt);
+      const bool sample_pack = base_gpu_timing.Matches(generation, application_attempt);
+      if (sample_pack) base_gpu_timing.Mark(context11.Get(), BaseGpuTiming::PackBegin);
 #endif
       DrawColor(host_gui_layer, host_gui_input_view.Get(), 0, nullptr);
 #if defined(NR_NEXUS_DEV_CONTROL)
