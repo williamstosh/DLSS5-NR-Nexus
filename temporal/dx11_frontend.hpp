@@ -1400,6 +1400,27 @@ class Frontend final : public IDXGISwapChain4 {
       if (timing != nullptr) {
         timing->prepare_end_qpc = xefg_stage_timing::Qpc();
       }
+      if (window_functions.prepare == &NexusTemporalPrepareWindowDx12 && xefg_stage_timing::Enabled()) {
+        // For this owner, the first-read receipt follows SDK Prepare, Execute and Signal.
+        const bool same_source = pending_receipt.source_epoch == input.source_epoch
+                                 && pending_receipt.source_sequence == input.source_sequence
+                                 && pending_receipt.color_version == input.color_version;
+        TraceLoggingWrite(xefg_stage_timing::Provider(), "AmdFlowDx11FsrPrepare", TraceLoggingLevel(5),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(pending_source.application), "Frontend"),
+            TraceLoggingUInt64(pending_source.buffer_generation, "Generation"),
+            TraceLoggingUInt64(pending_source.application_attempt, "Attempt"),
+            TraceLoggingUInt64(input.source_epoch, "SourceEpoch"),
+            TraceLoggingUInt64(input.source_sequence, "SourceSequence"),
+            TraceLoggingUInt64(input.color_version, "ColorVersion"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(input.motion), "Motion"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue12.Get()), "Queue"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(pending_receipt.first_read_fence), "ReadFence"),
+            TraceLoggingUInt64(pending_receipt.first_read_value, "ReadValue"),
+            TraceLoggingUInt64(pending_receipt.backend_sequence, "BackendSequence"),
+            TraceLoggingUInt32(static_cast<uint32_t>(pending_receipt.result), "PrepareResult"),
+            TraceLoggingBool(same_source && pending_receipt.first_color_read_submitted, "FirstReadSubmitted"),
+            TraceLoggingBool(same_source && pending_receipt.generation_scheduled, "GenerationScheduled"));
+      }
 #endif
       pending_callback_revision = callback_revision;
       unfenced_gui = queued_gui_read;

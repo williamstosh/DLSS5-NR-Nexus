@@ -7646,8 +7646,50 @@ inline void RunPresentPath(
       delivered = RunBridge(context, handle, &block, nullptr, &target, nullptr, &ordinary_access, &amd_analysis);
     }
     context->Release();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto trace_nr_motion_use = [&] {
+      namespace trace = temporal_backend::xefg_stage_timing;
+      if (!trace::Enabled() || !target.adaptive_output || target.temporal_source_generation == 0
+          || target.temporal_source_sequence == 0) return;
+      // Only the delivered branch holds runtime_mutex and may read the publication.
+      const auto* guides = (delivered ? target.temporal_delivery : nullptr);
+      const auto& receipt = amd_analysis.refinement;
+      const bool exact = guides != nullptr && guides->context != nullptr && guides->context->native != nullptr
+                         && written_color.motion_source == temporal_backend::MotionSourceDx12::AMD_ESTIMATED
+                         && guides->HasGuides(target.temporal_source_generation, target.temporal_source_sequence)
+                         && receipt.source_generation == target.temporal_source_generation
+                         && receipt.source_sequence == target.temporal_source_sequence
+                         && receipt.product_id == guides->amd_analysis.refinement.product_id;
+      TraceLoggingWrite(trace::Provider(), "AmdFlowDx11NrUse", TraceLoggingLevel(5),
+          TraceLoggingUInt64(target.adaptive_output.swapchain, "Output"),
+          TraceLoggingUInt64(target.adaptive_output.device, "OutputDevice"),
+          TraceLoggingUInt64(target.adaptive_output.view, "OutputView"),
+          TraceLoggingUInt64(target.adaptive_output.generation, "OutputGeneration"),
+          TraceLoggingUInt64(target.temporal_source_generation, "SourceEpoch"),
+          TraceLoggingUInt64(target.temporal_source_sequence, "SourceSequence"),
+          TraceLoggingUInt64(exact ? reinterpret_cast<uintptr_t>(guides->context->native) : 0, "Producer"),
+          TraceLoggingUInt64(exact ? receipt.product_id : 0, "Product"),
+          TraceLoggingUInt64(exact ? reinterpret_cast<uintptr_t>(guides->fence.Get()) : 0, "GuideFence"),
+          TraceLoggingUInt64(exact ? guides->value : 0, "GuideValue"),
+          TraceLoggingUInt32(static_cast<uint32_t>(written_color.motion_source.value_or(
+              temporal_backend::MotionSourceDx12::UNAVAILABLE)), "MotionSource"),
+          TraceLoggingUInt32(exact ? static_cast<uint32_t>(receipt.requested) : 0, "Requested"),
+          TraceLoggingUInt32(exact ? static_cast<uint32_t>(receipt.write_status) : 0, "WriteSeen"),
+          TraceLoggingUInt32(exact ? static_cast<uint32_t>(receipt.fallback) : 0, "FallbackSeen"),
+          TraceLoggingUInt32(exact ? receipt.grid.width : 0, "GridWidth"),
+          TraceLoggingUInt32(exact ? receipt.grid.height : 0, "GridHeight"),
+          TraceLoggingUInt32(written_color.pass_count, "PassCount"),
+          TraceLoggingBool(delivered, "Delivered"));
+    };
+    if (!delivered) {
+      trace_nr_motion_use();
+    }
+#endif
     if (!delivered) return;
     lock.emplace(runtime_mutex);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    trace_nr_motion_use();
+#endif
     if (target.temporal_delivery != nullptr) {
       target.temporal_delivery->edited = written_color.pass_count != 0;
       PublishStandaloneStreamlineCamera11(stream, dx11_camera, *target.temporal_delivery,

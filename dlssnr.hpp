@@ -130,6 +130,9 @@
 #include "edit_reuse_policy.hpp"
 #include "present_frame_policy.hpp"
 #include "temporal_client.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "temporal/dev_xefg_stage_timing.hpp"
+#endif
 #include "host_gui_dx11.hpp"
 #include "host_gui_dx12.hpp"
 #include "temporal/standalone_xefg_present_adapter.hpp"

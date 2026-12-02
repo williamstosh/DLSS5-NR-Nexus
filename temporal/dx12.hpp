@@ -1150,6 +1150,28 @@ struct Context {
                   .source_sequence = input.source_sequence, .grid = {.width = analysis_width, .height = analysis_height}};
     }
     auto& flow_status = outputs[input.slot].amd_status;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto& prior_flow = outputs[input.slot].amd_flow;
+    if (flow_status.product_id != 0 && prior_flow.product_id == flow_status.product_id
+        && xefg_stage_timing::Enabled()) {
+      AmdFlowCompletionDx12 completion;
+      // The old ID is still registered. Query checks its own fence before mapping.
+      const auto state = QueryAmdFlowCompletion(prior_flow.product_id, &completion);
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "AmdFlowProducerWrite", TraceLoggingLevel(5),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Producer"),
+          TraceLoggingUInt64(prior_flow.product_id, "Product"),
+          TraceLoggingUInt64(prior_flow.source_generation, "SourceEpoch"),
+          TraceLoggingUInt64(prior_flow.source_sequence, "SourceSequence"),
+          TraceLoggingUInt32(static_cast<uint32_t>(state), "Completion"),
+          TraceLoggingUInt32(static_cast<uint32_t>(completion.actual), "Actual"),
+          TraceLoggingUInt32(static_cast<uint32_t>(completion.write_status), "WriteStatus"),
+          TraceLoggingUInt32(static_cast<uint32_t>(prior_flow.requested), "Requested"),
+          TraceLoggingUInt32(static_cast<uint32_t>(completion.fallback == AmdFlowFallback::NONE
+                                                   ? prior_flow.fallback : completion.fallback), "Fallback"),
+          TraceLoggingUInt32(prior_flow.grid.width, "GridWidth"),
+          TraceLoggingUInt32(prior_flow.grid.height, "GridHeight"));
+    }
+#endif
     flow_status.Invalidate();
     if (!amd_requested && flow_status.readback != nullptr) {
       // Record can only reuse a slot after the caller's last reader retires.

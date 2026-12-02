@@ -1549,6 +1549,43 @@ inline bool PrepareIndependentWindow(
                                         nullptr, RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, nullptr, estimate);
   }
   const bool prepared = FillTemporalWindowFrame(&stream, *delivery, frame, standalone_xefg);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  namespace trace = temporal_backend::xefg_stage_timing;
+  if (bridge_frame != nullptr && !standalone_xefg && stream.application_output && trace::Enabled()) {
+    const auto& receipt = delivery->amd_analysis.refinement;
+    const bool current = delivery->HasGuides(stream.temporal_epoch, sequence) && delivery->context != nullptr;
+    const bool bound_motion = current && prepared && frame->enabled && frame->motion != nullptr
+                              && frame->motion == delivery->guides.motion;
+    // A warming product can explain a rejection even when it supplies no motion texture.
+    const bool exact = current && delivery->context->native != nullptr
+                       && delivery->motion_source == temporal_backend::MotionSourceDx12::AMD_ESTIMATED
+                       && receipt.source_generation == stream.temporal_epoch && receipt.source_sequence == sequence;
+    auto* const guide_queue = (delivery == &stream.temporal_delivery ? bridge.queue : stream.standalone_submission.queue.Get());
+    TraceLoggingWrite(trace::Provider(), "AmdFlowDx11FsrBinding", TraceLoggingLevel(5),
+        TraceLoggingUInt64(stream.application_output.swapchain, "Output"),
+        TraceLoggingUInt64(stream.application_output.device, "OutputDevice"),
+        TraceLoggingUInt64(stream.application_output.view, "OutputView"),
+        TraceLoggingUInt64(stream.application_output.generation, "OutputGeneration"),
+        TraceLoggingUInt64(stream.temporal_epoch, "SourceEpoch"),
+        TraceLoggingUInt64(sequence, "SourceSequence"),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(bridge_frame->application), "Frontend"),
+        TraceLoggingUInt64(bridge_frame->buffer_generation, "Generation"),
+        TraceLoggingUInt64(bridge_frame->application_attempt, "Attempt"),
+        TraceLoggingUInt64(frame->color_version, "ColorVersion"),
+        TraceLoggingUInt64(bound_motion ? reinterpret_cast<uintptr_t>(frame->motion) : 0, "Motion"),
+        TraceLoggingUInt64(current ? reinterpret_cast<uintptr_t>(guide_queue) : 0, "Queue"),
+        TraceLoggingUInt64(current ? reinterpret_cast<uintptr_t>(delivery->fence.Get()) : 0, "GuideFence"),
+        TraceLoggingUInt64(current ? delivery->value : 0, "GuideValue"),
+        TraceLoggingUInt64(exact ? reinterpret_cast<uintptr_t>(delivery->context->native) : 0, "Producer"),
+        TraceLoggingUInt64(exact ? receipt.product_id : 0, "Product"),
+        TraceLoggingUInt32(bound_motion ? static_cast<uint32_t>(delivery->motion_source) : 0, "MotionSource"),
+        TraceLoggingUInt32(exact ? static_cast<uint32_t>(receipt.requested) : 0, "Requested"),
+        TraceLoggingUInt32(exact ? static_cast<uint32_t>(receipt.write_status) : 0, "WriteSeen"),
+        TraceLoggingUInt32(exact ? static_cast<uint32_t>(receipt.fallback) : 0, "FallbackSeen"),
+        TraceLoggingUInt32(exact ? receipt.grid.width : 0, "GridWidth"),
+        TraceLoggingUInt32(exact ? receipt.grid.height : 0, "GridHeight"));
+  }
+#endif
   if (prepared && early_source_matches && prepare_receipt != nullptr) {
     prepare_receipt->pre_effects_not_read = true;
   }
