@@ -8,6 +8,12 @@ static const uint GUIDE_WORK_PLAN = 2u;
 static const uint GUIDE_WORK_RESOLVE = 3u;
 static const uint GUIDE_WORK_FINISH = 4u;
 static const uint GUIDE_WORK_TALLY = 5u;
+static const uint GUIDE_WORK_THIN_PLAN = 6u;
+static const uint GUIDE_WORK_THIN_TALLY = 7u;
+static const uint GUIDE_WORK_THIN_RESOLVE = 8u;
+static const uint GUIDE_WORK_THIN_FINISH = 9u;
+static const uint GUIDE_WORK_PHASE_PLAN = 10u;
+static const uint GUIDE_WORK_PHASE_VERIFY = 11u;
 
 static const uint GUIDE_WORK_REQUESTED = 0u;
 static const uint GUIDE_WORK_FLAGS = 8u;
@@ -53,6 +59,11 @@ uint GuideTileOffset(uint index) {
   return GUIDE_WORK_TILES + 16u * index;
 }
 
+uint GuidePhaseHeader() {
+  const uint tiles = GuideTileCount();
+  return GuideTileOffset(tiles) + 8u * ((tiles + GUIDE_WORK_BATCH_TILES - 1u) / GUIDE_WORK_BATCH_TILES);
+}
+
 uint GuideRegionStride(uint tiles) {
   return (tiles + GUIDE_WORK_REGIONS - 1u) / GUIDE_WORK_REGIONS;
 }
@@ -65,22 +76,25 @@ uint GuideOrderedTile(uint order, uint stride) {
 #include "amd_flow_guide_seam.hlsli"
 #endif
 
-void ResolveGuideBudget() {
+void ResolveGuideBudget(bool thin_retry = false) {
   const uint tiles = GuideTileCount();
   const uint stride = GuideRegionStride(tiles);
   const uint orders = stride * GUIDE_WORK_REGIONS;
   const uint batches = (orders + GUIDE_WORK_BATCH_TILES - 1u) / GUIDE_WORK_BATCH_TILES;
-  const uint2 limits = uint2(padding.z, padding.y);
+  const uint2 frame_limits = uint2(padding.z, padding.y);
+  const uint2 prior_admission = thin_retry ? GuideWork.Load2(GUIDE_WORK_ADMITTED) : 0u;
+  const uint2 limits = frame_limits - min(frame_limits, prior_admission);
 #if defined(NR_NEXUS_AMD_FLOW_HQ_SEAMS)
   const uint2 seam_reserve = GuideSeamReserve();
-  const uint2 primary_limits = (all(seam_reserve < limits) ? limits - seam_reserve : limits);
+  const uint2 primary_limits = (!thin_retry && all(seam_reserve < limits) ? limits - seam_reserve : limits);
 #else
   const uint2 primary_limits = limits;
 #endif
   uint2 requested = 0u, admitted = 0u;
   uint cutoff = orders;
   [loop] for (uint batch = 0; batch < batches; ++batch) {
-    const uint2 next = requested + GuideWork.Load2(GuideTileOffset(tiles) + 8u * batch);
+    const uint2 batch_work = GuideWork.Load2(GuideTileOffset(tiles) + 8u * batch);
+    const uint2 next = requested + min(batch_work, 0xffffffffu - requested);
     if (cutoff == orders && any(next > primary_limits)) {
       const uint first = batch * GUIDE_WORK_BATCH_TILES;
       uint low = 0u, high = min(GUIDE_WORK_BATCH_TILES, orders - first);
@@ -111,6 +125,18 @@ void ResolveGuideBudget() {
     admitted = requested;
   }
 #endif
+  if (thin_retry) {
+    // Secondary work may request an entire coarse support group. Admit the
+    // whole reservation or leave it for the base guide, under the same limits.
+    const uint2 prior_requests = GuideWork.Load2(GUIDE_WORK_REQUESTED);
+    const uint2 total = prior_requests + min(requested, 0xffffffffu - prior_requests);
+    const uint old_flags = GuideWork.Load(GUIDE_WORK_FLAGS);
+    const uint flags = (requested.x > limits.x ? 1u : 0u) | (requested.y > limits.y ? 2u : 0u);
+    GuideWork.Store3(GUIDE_WORK_REQUESTED, uint3(total, old_flags | flags));
+    GuideWork.Store2(GUIDE_WORK_ADMITTED, prior_admission + admitted);
+    GuideWork.Store(GUIDE_WORK_TILE_CUTOFF, cutoff);
+    return;
+  }
   const uint flags = (requested.x > limits.x ? 1u : 0u) | (requested.y > limits.y ? 2u : 0u);
   GuideWork.Store4(GUIDE_WORK_REQUESTED, uint4(requested, flags, limits.y));
   GuideWork.Store2(GUIDE_WORK_ADMITTED, admitted);

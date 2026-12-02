@@ -90,13 +90,17 @@ float SurfaceDetailMatch(float2 uv, float2 spacing, float4 centers, float3 curre
 #include "amd_flow_guide_work.hlsli"
 
 float HqReprojectionError(float2 uv, float2 axis, float4 centers, float3 current_center,
-                          float3 current_before, float3 current_after) {
+                          float3 current_before, float3 current_after, bool require_same_color = false) {
   if (!all(uv >= source_visible.zw) || !all(uv <= source_visible.zw + source_visible.xy)) return 1e10;
   const float3 old_center = PreviousSource.SampleLevel(LinearClamp, clamp(uv, centers.xy, centers.zw), 0).rgb;
   const float3 old_before = PreviousSource.SampleLevel(LinearClamp,
       clamp(uv - axis, centers.xy, centers.zw), 0).rgb - old_center;
   const float3 old_after = PreviousSource.SampleLevel(LinearClamp,
       clamp(uv + axis, centers.xy, centers.zw), 0).rgb - old_center;
+  if (require_same_color && (any(uv - axis < centers.xy) || any(uv + axis > centers.zw)
+      || SurfaceColorPenalty(current_center, old_center) > 0.065
+      || SurfaceColorPenalty(current_center + current_before, old_center + old_before) > 0.065
+      || SurfaceColorPenalty(current_center + current_after, old_center + old_after) > 0.065)) return 1e10;
   const float current_signal = dot(abs(current_center), 1.0 / 3.0);
   const float old_signal = dot(abs(old_center), 1.0 / 3.0);
   const float brightness = max(0.1, current_signal + old_signal);
@@ -1111,6 +1115,10 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
 }
 
 #if defined(NR_NEXUS_AMD_FLOW_HQ)
+#if defined(NR_NEXUS_AMD_FLOW_HQ_SEAMS)
+#include "amd_flow_guide_phase.hlsli"
+#include "amd_flow_guide_thin_retry.hlsli"
+#endif
 [numthreads(8, 8, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, uint group_index : SV_GroupIndex) {
   if (padding.w == GUIDE_WORK_CLEAR) {
@@ -1125,6 +1133,28 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
     if (group_index == 0u) ResolveGuideBudget();
     return;
   }
+#if defined(NR_NEXUS_AMD_FLOW_HQ_SEAMS)
+  if (padding.w >= GUIDE_WORK_THIN_PLAN && padding.w <= GUIDE_WORK_PHASE_VERIFY) {
+    if (GuideWork.Load(GUIDE_WORK_FLAGS) == 0u) return;
+    const uint order = group_id.x * 64u + group_index;
+    const uint stride = GuideRegionStride(GuideTileCount());
+    const uint tile = (order < stride * GUIDE_WORK_REGIONS ? GuideOrderedTile(order, stride) : GuideTileCount());
+    if (padding.w == GUIDE_WORK_THIN_PLAN) {
+      if (tile < GuideTileCount()) PlanThinRetries(tile, order);
+    } else if (padding.w == GUIDE_WORK_THIN_TALLY) {
+      TallyGuideTiles(group_id.x, group_index);
+    } else if (padding.w == GUIDE_WORK_THIN_RESOLVE) {
+      if (group_index == 0u) ResolveGuideBudget(true);
+    } else if (padding.w == GUIDE_WORK_THIN_FINISH) {
+      FinishGuideRetries(tile, order);
+    } else if (padding.w == GUIDE_WORK_PHASE_PLAN) {
+      PlanGuidePhase(order);
+    } else {
+      VerifyGuidePhase(order);
+    }
+    return;
+  }
+#endif
 
   GuideWorkRequest work = (GuideWorkRequest)0;
   const uint word = group_index / 32u;

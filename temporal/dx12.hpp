@@ -103,11 +103,14 @@ struct AmdFlowWorkspace {
   };
   static_assert(sizeof(SearchConstants) == 25 * sizeof(uint32_t));
 
-  enum class GuidePass : uint32_t { CLEAR = 1, PLAN, RESOLVE, FINISH, TALLY };
+  enum class GuidePass : uint32_t {
+    CLEAR = 1, PLAN, RESOLVE, FINISH, TALLY, THIN_PLAN, THIN_TALLY, THIN_RESOLVE, THIN_FINISH, PHASE_PLAN, PHASE_VERIFY,
+  };
   // Matches the guide shader's scratch header and the y/z/w members of padding.
   static constexpr uint64_t GUIDE_WORK_HEADER_BYTES = AmdFlowStatusSlot::GUIDE_WORK_BYTES + sizeof(uint32_t);
   static constexpr uint64_t GUIDE_WORK_TILE_BYTES = 4 * sizeof(uint32_t);
   static constexpr uint64_t GUIDE_WORK_BATCH_BYTES = 2 * sizeof(uint32_t);
+  static constexpr uint64_t GUIDE_PHASE_CELL_BYTES = 5 * sizeof(uint32_t);
   static constexpr uint32_t GUIDE_WORK_BATCH_TILES = 256;
   static constexpr uint32_t GUIDE_REVISIT_LIMIT_CONSTANT = 29;
   static constexpr uint32_t GUIDE_PASS_CONSTANT = 31;
@@ -118,6 +121,7 @@ struct AmdFlowWorkspace {
   ComPtr<ID3D12DescriptorHeap> descriptors;
   Buffer budget;
   Buffer guide_work;
+  bool can_revisit_thin = false;
   D3D12_RESOURCE_STATES budget_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   std::array<Surface, 4> pyramid;
   std::array<std::array<Surface, 2>, 5> seeds;
@@ -168,6 +172,10 @@ struct AmdFlowWorkspace {
         && (motion_format.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0) {
       status = create_pipeline(22, 6, 36, 6, {.data = __amd_flow_guides_seam.data(), .size = __amd_flow_guides_seam.size()},
                                guides_root.GetAddressOf(), guides_pipeline.GetAddressOf());
+      D3D12_FEATURE_DATA_FORMAT_SUPPORT confidence_format{.Format = DXGI_FORMAT_R16_FLOAT};
+      can_revisit_thin = SUCCEEDED(status)
+          && SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &confidence_format, sizeof(confidence_format)))
+          && (confidence_format.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0;
     }
     if (guides_pipeline == nullptr) {
       status = create_pipeline(22, 6, 36, 6, {.data = __amd_flow_guides.data(), .size = __amd_flow_guides.size()},
@@ -177,10 +185,16 @@ struct AmdFlowWorkspace {
       return (status == E_OUTOFMEMORY ? AmdFlowFallback::RESOURCES_UNAVAILABLE : AmdFlowFallback::SHADER_UNAVAILABLE);
     }
     const auto guide_batches = (plan.guide_tiles + GUIDE_WORK_BATCH_TILES - 1) / GUIDE_WORK_BATCH_TILES;
-    if (!budget.Create(device, BUDGET_BYTES + plan.guide_tiles * CONTOUR_RECORD_BYTES + plan.search_scratch_bytes)
-        || !guide_work.Create(device, GUIDE_WORK_HEADER_BYTES + plan.guide_tiles * GUIDE_WORK_TILE_BYTES
-                                      + guide_batches * GUIDE_WORK_BATCH_BYTES)) {
+    const auto coarse_cells = plan.levels[0].windows;
+    const uint64_t phase_bytes = can_revisit_thin ? GUIDE_PHASE_CELL_BYTES * coarse_cells.width * coarse_cells.height : 0u;
+    const uint64_t guide_bytes = GUIDE_WORK_HEADER_BYTES + plan.guide_tiles * GUIDE_WORK_TILE_BYTES
+                                 + guide_batches * GUIDE_WORK_BATCH_BYTES;
+    if (!budget.Create(device, BUDGET_BYTES + plan.guide_tiles * CONTOUR_RECORD_BYTES + plan.search_scratch_bytes)) {
       return AmdFlowFallback::RESOURCES_UNAVAILABLE;
+    }
+    if (!guide_work.Create(device, guide_bytes + phase_bytes)) {
+      if (!can_revisit_thin || !guide_work.Create(device, guide_bytes)) return AmdFlowFallback::RESOURCES_UNAVAILABLE;
+      can_revisit_thin = false;
     }
     const D3D12_DESCRIPTOR_HEAP_DESC heap{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
         .NumDescriptors = RING_SIZE * MAX_SEARCH_PASSES * (SEARCH_SRV_COUNT + SEARCH_UAV_COUNT),
@@ -201,7 +215,7 @@ struct AmdFlowWorkspace {
   }
 
   void DispatchPlannedGuides(ID3D12GraphicsCommandList* commands, AnalysisExtent guide,
-                            ID3D12Resource* motion, ID3D12Resource* confidence) const {
+                            ID3D12Resource* motion, ID3D12Resource* confidence, bool has_native_depth) const {
     const auto select = [&](GuidePass pass) {
       commands->SetComputeRoot32BitConstant(0, static_cast<uint32_t>(pass), GUIDE_PASS_CONSTANT);
     };
@@ -213,11 +227,13 @@ struct AmdFlowWorkspace {
     commands->ResourceBarrier(1, &work_order);
     const uint32_t groups_x = (guide.width + 7) / 8;
     const uint32_t groups_y = (guide.height + 7) / 8;
+    const uint32_t tiles = groups_x * groups_y;
+    const uint32_t batches = (tiles + GUIDE_WORK_BATCH_TILES - 1) / GUIDE_WORK_BATCH_TILES;
     select(GuidePass::PLAN);
     commands->Dispatch(groups_x, groups_y, 1);
     commands->ResourceBarrier(1, &work_order);
     select(GuidePass::TALLY);
-    commands->Dispatch((groups_x * groups_y + GUIDE_WORK_BATCH_TILES - 1) / GUIDE_WORK_BATCH_TILES, 1, 1);
+    commands->Dispatch(batches, 1, 1);
     commands->ResourceBarrier(1, &work_order);
     select(GuidePass::RESOLVE);
     commands->Dispatch(1, 1, 1);
@@ -228,6 +244,30 @@ struct AmdFlowWorkspace {
     commands->ResourceBarrier(3, finish_order);
     select(GuidePass::FINISH);
     commands->Dispatch(groups_x, groups_y, 1);
+    if (can_revisit_thin && has_native_depth) {
+      // The same tile storage is free after the primary pass and seam writes.
+      const uint32_t tile_groups = (tiles + 63u) / 64u;
+      const auto coarse = plan.levels[0].windows;
+      const uint32_t phase_groups = (coarse.width * coarse.height + 63u) / 64u;
+      commands->ResourceBarrier(3, finish_order);
+      select(GuidePass::THIN_PLAN);
+      commands->Dispatch(tile_groups, 1, 1);
+      commands->ResourceBarrier(1, &work_order);
+      select(GuidePass::PHASE_PLAN);
+      commands->Dispatch(phase_groups, 1, 1);
+      commands->ResourceBarrier(1, &work_order);
+      select(GuidePass::THIN_TALLY);
+      commands->Dispatch(batches, 1, 1);
+      commands->ResourceBarrier(1, &work_order);
+      select(GuidePass::THIN_RESOLVE);
+      commands->Dispatch(1, 1, 1);
+      commands->ResourceBarrier(1, &work_order);
+      select(GuidePass::PHASE_VERIFY);
+      commands->Dispatch(phase_groups, 1, 1);
+      commands->ResourceBarrier(1, &work_order);
+      select(GuidePass::THIN_FINISH);
+      commands->Dispatch(tile_groups, 1, 1);
+    }
   }
 
   void CopyGuideWork(ID3D12GraphicsCommandList* commands, ID3D12Resource* destination) const {
@@ -1760,7 +1800,8 @@ struct Context {
       bind(native_motion != nullptr ? 6u : 1u, 1);
       if (active_amd_workspace != nullptr && asynchronous_receipt) {
         active_amd_workspace->DispatchPlannedGuides(input.commands, {depth_width, depth_height},
-                                                    output.motion.texture.Get(), output.confidence.texture.Get());
+                                                    output.motion.texture.Get(), output.confidence.texture.Get(),
+                                                    input.native_depth != nullptr);
       } else {
         input.commands->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
       }
