@@ -12,6 +12,11 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kKo[] = {
+    {"When native depth is missing", "게임 깊이 정보가 없을 때"},
+    {"Fixed plane", "고정 평면"},
+    {"DA2 every frame", "프레임마다 DA2"},
+    {"Intermittent DA2 + reprojection", "간헐적 DA2 + 재투영"},
+    {"Choose how Neural Rendering and independent frame generation fill in missing game depth. DA2 is Depth Anything V2.", "게임의 깊이 정보가 없을 때 Neural Rendering과 독립 프레임 생성이 이를 보완하는 방식을 선택합니다. DA2는 Depth Anything V2입니다."},
     {"DLAA (Estimated Motion)", "DLAA (추정 모션)"},
     {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.", "추정 모션으로 현재 출력 크기에서 NVIDIA DLAA를 사용합니다. 공식 DLSS Super Resolution 런타임이 필요합니다. 시간적 업스케일링이나 DLAA와 함께 사용하면 프레임 속도가 떨어질 수 있으므로 피하세요."},
     {"Motion estimator", "모션 추정"},

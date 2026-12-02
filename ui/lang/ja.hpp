@@ -12,6 +12,11 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kJa[] = {
+    {"When native depth is missing", "ゲームの深度が取得できないとき"},
+    {"Fixed plane", "固定平面"},
+    {"DA2 every frame", "毎フレーム DA2"},
+    {"Intermittent DA2 + reprojection", "間欠 DA2＋再投影"},
+    {"Choose how Neural Rendering and independent frame generation fill in missing game depth. DA2 is Depth Anything V2.", "ゲームの深度がないときに、Neural Rendering と独立フレーム生成が深度を補う方法を選びます。DA2 は Depth Anything V2 です。"},
     {"DLAA (Estimated Motion)", "DLAA (推定モーション)"},
     {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.", "現在の出力サイズで、推定モーションを使って NVIDIA DLAA を適用します。公式の DLSS Super Resolution ランタイムが必要です。 時間方向のアップスケーリングや DLAA との併用は避けてください。フレームレートが下がることがあります。"},
     {"Motion estimator", "動き推定"},

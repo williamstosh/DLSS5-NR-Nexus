@@ -130,6 +130,7 @@
 #include "edit_reuse_policy.hpp"
 #include "present_frame_policy.hpp"
 #include "temporal_client.hpp"
+#include "temporal_depth_policy.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "temporal/dev_xefg_stage_timing.hpp"
 #endif
@@ -2185,6 +2186,7 @@ inline constexpr uint32_t kHookPoint = 0;
 // a capture matches the present, neutral ones otherwise), 1 = Required (no
 // capture, no NR), 2 = Never (neutral guides always).
 inline constexpr uint32_t kPresentGuides = 0;
+inline constexpr uint32_t kMissingDepthPolicy = static_cast<uint32_t>(temporal_backend::DepthPolicy::INTERMITTENT);
 // The Present hook point's encoding: 0 = Auto (the swapchain's colour space),
 // 1 = SDR sRGB, 2 = HDR10 (PQ, BT.2020), 3 = scRGB (linear, 80 nits = 1).
 inline constexpr uint32_t kPresentEncoding = 0;
@@ -2502,7 +2504,9 @@ inline std::atomic_uint32_t present_guides = defaults::kPresentGuides;
 inline std::atomic_uint32_t independent_fg_enabled{0};
 inline std::atomic_uint32_t native_dlaa_enabled{0};
 inline std::atomic_uint32_t independent_dxgi_backend{0};
-inline constexpr std::array<std::string_view, 23> independent_temporal_parameters{
+inline constexpr char kMissingDepthPolicyKey[] = "NRMissingDepthPolicy";
+inline constexpr std::array<std::string_view, 24> independent_temporal_parameters{
+    kMissingDepthPolicyKey,
     "NRNativeDlaa", "NRMotionEstimator", "NRAmdAnalysisDetail", "NRAmdAnalysisSize",
     "NRAmdAnalysisWidth", "NRAmdAnalysisPercent", "NRAmdFlowRefinement", "NRNvofPreset", "NRNvofOutputGrid",
     "NRNvofAnalysisWidth", "NRNvofTemporalHints", "NRNvofAnalysisSize", "NRNvofSourcePercent",
@@ -2535,6 +2539,7 @@ inline const temporal_backend::Shader kStandaloneCameraShader{
 inline const temporal_backend::Shader kStandaloneSdkDepthShader{
     .data = __standalone_xefg_sdk_depth.data(), .size = __standalone_xefg_sdk_depth.size()};
 inline std::atomic_uint32_t motion_estimator{0};  // AMD FidelityFX; the portable default
+inline std::atomic_uint32_t missing_depth_policy{defaults::kMissingDepthPolicy};
 inline std::atomic_uint32_t amd_analysis_detail{0};
 inline std::atomic_uint32_t amd_analysis_size{0};
 inline std::atomic_uint32_t amd_analysis_width{0};
@@ -2562,6 +2567,10 @@ inline temporal_backend::ffx_pacing::Settings RequestedFfxPacing() {
           .fence_event_wait = ffx_fence_event.load(std::memory_order_relaxed)};
 }
 inline std::atomic_bool nvof_temporal_hints{true};
+
+inline temporal_backend::DepthPolicy RequestedTemporalDepthPolicy() {
+  return static_cast<temporal_backend::DepthPolicy>(missing_depth_policy.load(std::memory_order_relaxed));
+}
 
 inline temporal_backend::AmdAnalysisSettings RequestedAmdAnalysisSettings() {
   // NVOF owns its source lattice. Preserve the compatible standard AMD
@@ -31309,6 +31318,7 @@ inline std::optional<double> ParseIndependentTemporalParameterValue(size_t index
   if ((key == "NRAmdAnalysisWidth" || key == "NRNvofAnalysisWidth")
       && !temporal_backend::ValidFixedAnalysisWidth(number, key == "NRAmdAnalysisWidth")) return {};
   if (key == "NRAmdFlowRefinement" && number > static_cast<uint32_t>(temporal_backend::AmdFlowRefinement::HIGH)) return {};
+  if (key == kMissingDepthPolicyKey && number > static_cast<uint32_t>(temporal_backend::DepthPolicy::INTERMITTENT)) return {};
   if (key == "NRNvofOutputGrid" && !temporal_backend::ValidNvofOutputGrid(number)) return {};
   if (key == "NRIndependentXeFGFrames"
       && (number == 0 || number > ui::independent_fg_panel::kMaxSavedXeFGInterpolations)) return {};
@@ -31598,6 +31608,7 @@ struct Setting {
   }
   // A player's change: the value, its config write and its restart.
   void Commit(float value) const {
+    if (!CanWrite()) return;
     if (u == &present_sdr_restore_policy
         && !present_sdr_restore_config_writable.load(std::memory_order_relaxed)) return;
     const bool model_selection = IsModelSelection();
@@ -31633,6 +31644,12 @@ struct Setting {
     if (!model_steering || steering_changed) {
       fg::xefg::ReconcileNrService();
     }
+  }
+
+  bool CanWrite() const {
+    if (u != &missing_depth_policy) return true;
+    std::shared_lock lock(present_restore_configuration.mutex);
+    return present_restore_configuration.global_writable;
   }
 
   const char* key;
@@ -31698,6 +31715,8 @@ inline constexpr Setting kSetIndependentDxgiBackend{
     "NRIndependentFGBackend", &independent_dxgi_backend, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetNativeDlaa{"NRNativeDlaa", &native_dlaa_enabled, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetMotionEstimator{"NRMotionEstimator", &motion_estimator, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetMissingDepthPolicy{
+    kMissingDepthPolicyKey, &missing_depth_policy, defaults::kMissingDepthPolicy, SettingEffect::kNone};
 inline constexpr Setting kSetAmdAnalysisDetail{
     "NRAmdAnalysisDetail", &amd_analysis_detail, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetAmdAnalysisSize{
@@ -32321,7 +32340,7 @@ inline constexpr const Setting* kLookResultSettings[] = {
 // the link reset a control drawn outside it.
 inline constexpr const Setting* kHookPointSettings[] = {
     &kSetHookPoint, &kSetPresentGuides, &kSetPresentEncoding,
-    &kSetNativeDlaa, &kSetMotionEstimator, &kSetAmdAnalysisDetail, &kSetAmdAnalysisSize,
+    &kSetNativeDlaa, &kSetMotionEstimator, &kSetMissingDepthPolicy, &kSetAmdAnalysisDetail, &kSetAmdAnalysisSize,
     &kSetAmdAnalysisWidth, &kSetAmdAnalysisPercent, &kSetAmdFlowRefinement, &kSetNvofPreset,
     &kSetNvofOutputGrid, &kSetNvofInputWidth, &kSetNvofTemporalHints, &kSetNvofAnalysisSize, &kSetNvofSourcePercent,
     &kSetPresentWhite, &kSetPresentUiCorrection, &kSetPresentSdrRestorePolicy};
@@ -32662,7 +32681,7 @@ inline void ResetSettings(std::initializer_list<SettingGroup> groups) {
     const auto before = ActiveNrModelRequests();
     for (const SettingGroup& group : groups) {
       for (const Setting* setting : group) {
-        if (!setting->Modified()) continue;
+        if (!setting->Modified() || !setting->CanWrite()) continue;
         if (setting->IsModelSelection()) {
           std::unique_lock config_lock(present_restore_configuration.mutex);
           setting->StoreLocked(setting->fallback);
@@ -33675,15 +33694,14 @@ inline void EditTemporalIntegerSetting(const char* id, const Setting& setting, i
   }
 }
 
-inline void DrawTemporalParameterSaveStatus(bool frame_generation, bool pending = false, bool failed = false) {
+inline void DrawTemporalParameterSaveStatus(std::span<const TemporalParameterSaveState> fields,
+                                            bool pending = false, bool failed = false) {
   bool changed = false;
   {
     std::shared_lock lock(independent_fg_saved.mutex);
-    auto fields = std::span(independent_fg_saved.parameters);
-    const auto group = (frame_generation ? fields.subspan(kMotionPersistenceCount) : fields.first(kMotionPersistenceCount));
-    pending |= std::ranges::any_of(group, &TemporalParameterSaveState::awaiting_disk);
-    failed |= std::ranges::any_of(group, &TemporalParameterSaveState::save_failed);
-    changed = std::ranges::any_of(group, &TemporalParameterSaveState::requested);
+    pending |= std::ranges::any_of(fields, &TemporalParameterSaveState::awaiting_disk);
+    failed |= std::ranges::any_of(fields, &TemporalParameterSaveState::save_failed);
+    changed = std::ranges::any_of(fields, &TemporalParameterSaveState::requested);
   }
   if (pending) {
     ImGui::TextWrapped("%s: %s", ui::Tr("Saved"), ui::Tr("Pending confirmation"));
@@ -33693,6 +33711,20 @@ inline void DrawTemporalParameterSaveStatus(bool frame_generation, bool pending 
   if (failed) {
     ImGui::TextColored(ui::CurrentTheme().warn, "%s",
         ui::Tr("The last configuration write was not confirmed; the last confirmed saved value is retained."));
+  }
+}
+
+inline void DrawMissingDepthPolicy(const ui::PanelText& text) {
+  constexpr const char* kPolicies[] = {"Fixed plane", "DA2 every frame", "Intermittent DA2 + reprojection"};
+  const bool writable = kSetMissingDepthPolicy.CanWrite();
+  ImGui::BeginDisabled(!writable);
+  ChoiceSetting(text, kSetMissingDepthPolicy, "When native depth is missing", kPolicies,
+      "Choose how Neural Rendering and independent frame generation fill in missing game depth. DA2 is Depth Anything V2.");
+  ImGui::EndDisabled();
+  if (writable) {
+    DrawTemporalParameterSaveStatus(std::span(independent_fg_saved.parameters).first<1>());
+  } else {
+    ImGui::TextWrapped("%s", ui::Tr("Newer or invalid game configuration is read-only."));
   }
 }
 
@@ -33919,6 +33951,7 @@ inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_
   constexpr const char* kNvofPresets[] = {"Quality", "Balanced", "Performance"};
   ChoiceSetting(text, kSetMotionEstimator, "Motion estimator", kMotionEstimators,
       "Choose the motion estimator for frames without usable game motion.");
+  DrawMissingDepthPolicy(text);
   const bool nvof_selected = motion_estimator.load(std::memory_order_relaxed) == 1u;
   const auto observation = ObserveMotionEstimator(runtime);
   DrawMotionEstimatorObservation(observation, nvof_selected);
@@ -33997,7 +34030,7 @@ inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_
     }
   }
   DrawAmdMotionAnalysis(observation.amd);
-  DrawTemporalParameterSaveStatus(false);
+  DrawTemporalParameterSaveStatus(std::span(independent_fg_saved.parameters).subspan<1, kMotionPersistenceCount>());
   if (hook_point.load() == kHookPresent) {
     if (text.modern) {
       if (ui_open_present_settings) {
@@ -34127,6 +34160,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ChoiceSetting(text, kSetIndependentDxgiBackend, "Independent FG engine", kIndependentFgEngines,
         "The change takes effect after restarting the game.");
   }
+  DrawMissingDepthPolicy(text);
   settings.enabled.requested = independent_fg_enabled.load(std::memory_order_relaxed);
   settings.engine.requested = independent_dxgi_backend.load(std::memory_order_relaxed);
   settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;
@@ -34242,7 +34276,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   if (status.progress == panel::Progress::UNAVAILABLE || status.enable_restart) {
     ImGui::TextWrapped("%s", ui::Tr(panel::RecoveryLabel(actual.availability)));
   }
-  DrawTemporalParameterSaveStatus(true,
+  DrawTemporalParameterSaveStatus(std::span(independent_fg_saved.parameters).subspan<1 + kMotionPersistenceCount>(),
       settings.enabled.awaiting_disk || settings.engine.awaiting_disk || settings.xefg_single_color.awaiting_disk
           || settings.hook_policy.awaiting_disk,
       settings.enabled.save_failed || settings.engine.save_failed || settings.xefg_single_color.save_failed
@@ -39047,6 +39081,16 @@ inline void LoadConfiguration() {
   independent_dxgi_backend = SanitizeEnumKey(saved_independent_dxgi_backend, 0u, 0u, 1u, kSetIndependentDxgiBackend.key);
   native_dlaa_enabled = SanitizeEnumKey(saved_native_dlaa, 0u, 0u, 1u, kSetNativeDlaa.key);
   motion_estimator = SanitizeEnumKey(saved_motion_estimator, 0u, 0u, 1u, kSetMotionEstimator.key);
+  uint32_t saved_depth_policy = defaults::kMissingDepthPolicy;
+  if (const auto raw = ReadPresentRestoreRaw(kSetMissingDepthPolicy.key)) {
+    const auto parsed = ParseIndependentTemporalParameterValue(0, *raw);
+    if (parsed) {
+      saved_depth_policy = static_cast<uint32_t>(*parsed);
+    } else {
+      NoteIniIssue(kSetMissingDepthPolicy.key, "Invalid depth policy");
+    }
+  }
+  missing_depth_policy.store(saved_depth_policy, std::memory_order_relaxed);
   amd_analysis_detail = SanitizeEnumKey(saved_amd_analysis_detail, 0u, 0u, 1u, kSetAmdAnalysisDetail.key);
   amd_analysis_size = SanitizeEnumKey(saved_amd_analysis_size, 0u, 0u, 4u, kSetAmdAnalysisSize.key);
   amd_analysis_width = (temporal_backend::ValidFixedAnalysisWidth(saved_amd_analysis_width, true)

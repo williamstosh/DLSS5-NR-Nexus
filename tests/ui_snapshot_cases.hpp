@@ -479,9 +479,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     };
     constexpr std::array fg_settings{&runtime::kSetIndependentFg, &runtime::kSetIndependentDxgiBackend,
                                      &runtime::kSetMotionEstimator, &runtime::kSetNvofInputWidth,
-                                     &runtime::kSetNvofAnalysisSize, &runtime::kSetNvofSourcePercent};
+                                     &runtime::kSetNvofAnalysisSize, &runtime::kSetNvofSourcePercent,
+                                     &runtime::kSetMissingDepthPolicy};
     const bool nvof_requested = fg_panel_snapshot && scenario.language == 1;
-    const std::array requested_fg_settings{1.f, 0.f, (nvof_requested ? 1.f : 0.f), 960.f, 0.f, 50.f};
+    const std::array requested_fg_settings{1.f, 0.f, (nvof_requested ? 1.f : 0.f), 960.f, 0.f, 50.f,
+                                          runtime::kSetMissingDepthPolicy.fallback};
     std::array<float, fg_settings.size()> saved_fg_settings{};
     std::array<std::array<char, 32>, fg_settings.size()> saved_fg_ini{};
     if (fg_panel_snapshot || fg_monitor_snapshot) {
@@ -1015,23 +1017,26 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             + " | " + ui::Tr("Saved") + ": " + ui::Tr(selected)
             + " | " + ui::Tr("This window") + ": " + ui::Tr("AMD FSR");
       };
-      const auto choose_engine = [&](fg_panel::Engine engine) {
-        const auto* window = find("open_fg_diagnostics").window;
-        const auto scope = ImHashStr(runtime::kSetIndependentDxgiBackend.key, 0, window->ID);
+      const auto choose_setting = [&](const ImGuiWindow* window, const runtime::Setting& setting, const char* label) {
+        const auto scope = ImHashStr(setting.key, 0, window->ID);
         const auto value_id = ImHashStr("##value", 0, scope);
         Item choice;
         if (const auto combo = items.find(value_id); combo != items.end()) {
           const Item target = combo->second;
           click(target);
-          choice = find(ui::Tr(fg_panel::EngineLabel(engine)));
+          choice = find(ui::Tr(label));
         } else {
           // Clipped segment buttons still emit ItemAdd, but not their label.
-          const auto option = items.find(ImHashStr(ui::Tr(fg_panel::EngineLabel(engine)), 0, value_id));
-          check(option != items.end(), "the production engine option exists before scrolling it into view");
+          const auto option = items.find(ImHashStr(ui::Tr(label), 0, value_id));
+          check(option != items.end(), "the production option exists before scrolling it into view");
           choice = option->second;
         }
-        check(!choice.disabled, "engine choice is enabled");
+        check(!choice.disabled, "the production option is enabled");
         click(choice);
+      };
+      const auto choose_engine = [&](fg_panel::Engine engine) {
+        choose_setting(find("open_fg_diagnostics").window,
+                       runtime::kSetIndependentDxgiBackend, fg_panel::EngineLabel(engine));
         check(wait_for_fg_disk(static_cast<uint32_t>(engine)), "the worker has seen the engine in the isolated INI");
         settle();
         uint32_t saved = UINT32_MAX;
@@ -1057,12 +1062,33 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && shows(ui::Tr("Allow hybrid sleep")) && shows(ui::Tr("Use fence event waits")),
               "the AMD-owned DXGI window exposes its actual advanced pacing controls");
       }
+      check(shows(ui::Tr("When native depth is missing")), "the generation page shows the shared depth setting");
+      choose_setting(find("open_fg_diagnostics").window, runtime::kSetMissingDepthPolicy, "Fixed plane");
+      check(runtime::kSetMissingDepthPolicy.Get() == 0.f
+                && runtime::ReadPresentRestoreRaw(runtime::kSetMissingDepthPolicy.key) == "0",
+            "the generation page changes the shared request and INI");
       choose_engine(fg_panel::Engine::INTEL_XEFG);
+      {
+        std::shared_lock lock(runtime::independent_fg_saved.mutex);
+        const auto index = *runtime::IndependentTemporalParameterIndex(runtime::kSetMissingDepthPolicy.key);
+        const auto& saved = runtime::independent_fg_saved.parameters[index];
+        check(saved.confirmed == 0. && !saved.awaiting_disk && !saved.save_failed,
+              "the disk observer confirms the missing-depth policy independently of the current engine");
+      }
       check(shows(restart_line), "choosing a different saved engine draws the visible restart warning");
       click(find("open_motion_settings"));
       settle();
       check(runtime::ui_menu_page == static_cast<int>(fg_panel::Page::QUALITY),
             "Frame generation links back to the common motion settings");
+      const auto depth_row = std::ranges::find_if(rendered_text, [](const auto& row) {
+        return row.text == ui::Tr("When native depth is missing");
+      });
+      check(depth_row != rendered_text.end() && runtime::kSetMissingDepthPolicy.Get() == 0.f,
+            "the Neural Rendering page opens with the generation page's request");
+      choose_setting(depth_row->window, runtime::kSetMissingDepthPolicy, "DA2 every frame");
+      check(runtime::kSetMissingDepthPolicy.Get() == 1.f
+                && runtime::ReadPresentRestoreRaw(runtime::kSetMissingDepthPolicy.key) == "1",
+            "the Neural Rendering page changes the same request and INI key");
       check(shows(ui::Tr("Motion vectors"))
                 && shows(std::string(ui::Tr("Independent frame generation")) + ": " + ui::Tr("Unconfirmed")),
             "the motion settings show their consumer separately without counting the selected estimator as use");

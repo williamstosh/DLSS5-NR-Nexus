@@ -12,6 +12,11 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kTh[] = {
+    {"When native depth is missing", "เมื่อไม่มีข้อมูลความลึกจากเกม"},
+    {"Fixed plane", "ระนาบคงที่"},
+    {"DA2 every frame", "DA2 ทุกเฟรม"},
+    {"Intermittent DA2 + reprojection", "DA2 เป็นระยะ + ฉายภาพซ้ำ"},
+    {"Choose how Neural Rendering and independent frame generation fill in missing game depth. DA2 is Depth Anything V2.", "เลือกวิธีที่ Neural Rendering และการสร้างเฟรมแบบอิสระใช้เติมข้อมูลความลึกที่เกมไม่ได้ให้มา DA2 คือ Depth Anything V2"},
     {"DLAA (Estimated Motion)", "DLAA (การเคลื่อนไหวที่ประมาณ)"},
     {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.", "ใช้ NVIDIA DLAA ที่ขนาดเอาต์พุตปัจจุบันด้วยการเคลื่อนไหวที่ประมาณ ต้องใช้รันไทม์ DLSS Super Resolution อย่างเป็นทางการ หลีกเลี่ยงการใช้ร่วมกับการอัปสเกลแบบอาศัยข้อมูลข้ามเฟรมหรือ DLAA เพราะอาจลดอัตราเฟรม"},
     {"Motion estimator", "การประมาณการเคลื่อนไหว"},

@@ -12,6 +12,11 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kTr[] = {
+    {"When native depth is missing", "Oyun derinliği eksikse"},
+    {"Fixed plane", "Sabit düzlem"},
+    {"DA2 every frame", "Her karede DA2"},
+    {"Intermittent DA2 + reprojection", "Aralıklı DA2 + yeniden izdüşüm"},
+    {"Choose how Neural Rendering and independent frame generation fill in missing game depth. DA2 is Depth Anything V2.", "Neural Rendering ve bağımsız kare üretiminin eksik oyun derinliğini nasıl tamamlayacağını seçin. DA2, Depth Anything V2 anlamına gelir."},
     {"DLAA (Estimated Motion)", "DLAA (tahmini hareket)"},
     {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.", "Tahmini hareketle geçerli çıkış boyutunda NVIDIA DLAA kullanır. Resmî DLSS Super Resolution çalışma zamanı gerekir. Zamansal ölçekleme veya DLAA ile birlikte kullanmaktan kaçının; kare hızı düşebilir."},
     {"Motion estimator", "Hareket kestirimi"},

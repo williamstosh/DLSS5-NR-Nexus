@@ -503,6 +503,25 @@ int main() {
         check(runtime::kSetAmdFlowRefinement.Get() == 0.f && runtime::RequestedAmdAnalysisSettings() == expected,
               "missing or invalid AMD refinement uses Standard and preserves all analysis size settings");
       }
+      using DepthPolicy = temporal::DepthPolicy;
+      const auto depth_config = section + "ConfigVersion=" + std::to_string(runtime::kConfigVersion) + "\n" + controls;
+      for (const auto policy : {DepthPolicy::FIXED_PLANE, DepthPolicy::EVERY_FRAME, DepthPolicy::INTERMITTENT}) {
+        const auto fixture = depth_config + "NRMissingDepthPolicy=" + std::to_string(static_cast<uint32_t>(policy)) + '\n';
+        load_theme_case(fixture.c_str(), ui::ThemeId::CYBER_NEON);
+        check(runtime::RequestedTemporalDepthPolicy() == policy, "all three explicit depth policies survive INI loading");
+      }
+      for (const char* line : {"", "NRMissingDepthPolicy=3\n", "NRMissingDepthPolicy=1.5\n", "NRMissingDepthPolicy=1x\n"}) {
+        runtime::kSetMissingDepthPolicy.Store(1.f);
+        load_theme_case((depth_config + line).c_str(), ui::ThemeId::CYBER_NEON);
+        check(runtime::RequestedTemporalDepthPolicy() == DepthPolicy::INTERMITTENT,
+              "missing or invalid full depth policy defaults to intermittent with a saved Intel FG preference");
+      }
+      {
+        std::lock_guard lock(runtime::ini_issues_mutex);
+        check(std::ranges::any_of(runtime::ini_issues, [](const auto& issue) {
+          return issue.first == runtime::kSetMissingDepthPolicy.key && issue.second.ends_with("(using 2)");
+        }), "the invalid full depth value records the applied default");
+      }
       std::puts("PASS production DLAA and FSR pacing request mapping");
       std::puts("PASS production AMD and NVOF request mapping");
       std::puts("PASS production Intel FG and XeLL request mapping");
@@ -557,8 +576,13 @@ int main() {
     load_theme_case((section + "ConfigVersion=8\n").c_str(), ui::ThemeId::NEXUS_DARK);
     load_theme_case((section + "UiTheme=invalid-theme\nNRIntensity=1.3\n").c_str(), ui::ThemeId::CYBER_NEON);
     load_theme_case((section + "UiTheme=\n").c_str(), ui::ThemeId::NEXUS_DARK);
-    const std::string future_ini = section + "ConfigVersion=4294967295\nNRIntensity=1.3\n";
+    const std::string future_ini = section + "ConfigVersion=4294967295\nNRIntensity=1.3\nNRMissingDepthPolicy=0\n";
     load_theme_case(future_ini.c_str(), ui::ThemeId::NEXUS_DARK);
+    runtime::kSetMissingDepthPolicy.Commit(1.f);
+    const runtime::Setting* depth_settings[] = {&runtime::kSetMissingDepthPolicy};
+    runtime::ResetSettings({depth_settings});
+    check(runtime::kSetMissingDepthPolicy.Get() == 0.f && !runtime::kSetMissingDepthPolicy.CanWrite(),
+          "future schema reads the saved depth policy and rejects widget or reset writes");
     {
       std::ifstream input("ReShade.ini", std::ios::binary);
       const std::string actual((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());

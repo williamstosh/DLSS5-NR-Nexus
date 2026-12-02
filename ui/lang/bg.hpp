@@ -12,6 +12,11 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kBg[] = {
+    {"When native depth is missing", "При липса на дълбочина от играта"},
+    {"Fixed plane", "Фиксирана равнина"},
+    {"DA2 every frame", "DA2 на всеки кадър"},
+    {"Intermittent DA2 + reprojection", "Периодичен DA2 + репроекция"},
+    {"Choose how Neural Rendering and independent frame generation fill in missing game depth. DA2 is Depth Anything V2.", "Изберете как Neural Rendering и независимото генериране на кадри запълват липсващата дълбочина от играта. DA2 е Depth Anything V2."},
     {"DLAA (Estimated Motion)", "DLAA (оценено движение)"},
     {"Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.", "Използва NVIDIA DLAA при текущия изходен размер с оценено движение. Изисква официалната среда за изпълнение DLSS Super Resolution. Избягвайте комбинирането с времево мащабиране или DLAA, тъй като това може да понижи честотата на кадрите."},
     {"Motion estimator", "Оценка на движение"},
