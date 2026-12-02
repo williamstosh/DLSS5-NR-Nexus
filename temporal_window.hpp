@@ -1463,15 +1463,14 @@ inline bool FillTemporalWindowFrame(
   return frame->enabled || observed_media;
 }
 
-inline bool HasCompleteFsrDepth(const temporal_backend::client::Delivery& delivery,
-                                const temporal_guides::Frame& source) {
+inline bool FsrDepthMatchesRaster(const temporal_backend::client::Delivery& delivery,
+                                  const temporal_guides::Frame& source) {
   // FSR Prepare reads the full render raster. A validated crop certifies only its own pixels.
   const auto& region = source.region;
   const auto& producer = delivery.context;
-  const bool matching_domain = !delivery.depth_policy || delivery.native_depth
+  return !delivery.depth_policy || delivery.native_depth
       || (producer != nullptr && region.x == 0 && region.y == 0
           && region.width == producer->width && region.height == producer->height);
-  return matching_domain && delivery.ReadDepthCoverage() == temporal_backend::DepthCoverage::FULL;
 }
 
 inline bool PrepareIndependentWindow(
@@ -1560,10 +1559,11 @@ inline bool PrepareIndependentWindow(
                                         nullptr, false, false, RequestedTemporalDepthPolicy());
   }
   const bool prepared = FillTemporalWindowFrame(&stream, *delivery, frame, standalone_xefg);
-  if (prepared && frame->enabled && !standalone_xefg && !HasCompleteFsrDepth(*delivery, pair.current)) {
-    frame->motion = nullptr;
-    frame->depth = nullptr;
-    frame->enabled = false;
+  if (prepared && frame->enabled && !standalone_xefg) {
+    // The selected guide is complete in its domain. A split model queue still needs a GPU dependency.
+    const bool ordered = delivery->standalone_depth_fence == nullptr
+        || (bridge_frame != nullptr && WaitForTemporalPresentDepth(bridge.queue, *delivery));
+    frame->enabled = FsrDepthMatchesRaster(*delivery, pair.current) && ordered;
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = temporal_backend::xefg_stage_timing;
@@ -1673,7 +1673,8 @@ inline bool SubmitOptiTemporalFrame(const fg::xefg::SourceTemporalAccess& access
                         ? current.temporal_delivery
                         : current.standalone_guides);
         if (FillTemporalWindowFrame(&current, retained, &frame) && frame.enabled
-            && HasCompleteFsrDepth(retained, source)) {
+            && FsrDepthMatchesRaster(retained, source)
+            && retained.ReadDepthCoverage() == temporal_backend::DepthCoverage::FULL) {
           frame.color_space = (source.encoding == temporal_guides::Encoding::PQ      ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
                                : source.encoding == temporal_guides::Encoding::SCRGB ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
                                                                                      : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
@@ -1955,8 +1956,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
         && standalone.standalone_estimate.motion == frame->motion && standalone.standalone_estimate.depth == frame->depth;
     if (shared_estimate || legacy_estimate) {
       const auto& estimated = (shared_estimate ? delivery : standalone);
-      // The Tag list will unconditionally copy these SDK inputs. A scheduled
-      // producer is eligible only once this exact depth has complete coverage.
+      // The producer resolves missing pixels to a whole-domain plane before the Tag list can read it.
       const bool has_pair = frame->motion != nullptr && frame->depth != nullptr;
       const auto& pair = state.temporal_source.pair;
       const auto reference_sequence = (shared_estimate ? pair.previous.source.sequence
@@ -1973,7 +1973,6 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
         if (motion.Width != color.Width || motion.Height != color.Height
             || depth.Width != color.Width || depth.Height != color.Height
             || reference_sequence == 0 || !map_inputs()) return;
-        if (shared_estimate && estimated.ReadDepthCoverage() != DepthCoverage::FULL) return;
         inputs->guides_fence = estimated.fence.Get();
         inputs->guides_value = estimated.value;
         inputs->depth.producer_fence = estimated.standalone_depth_fence.Get();
