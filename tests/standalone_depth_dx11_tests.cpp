@@ -387,17 +387,20 @@ void FailedReadAndReuse(std::span<const std::byte> shader) {
   Wait(lease.ReadyFence(), lease.ReadyValue());
   Wait(second.ReadyFence(), second.ReadyValue());
   Wait(third.ReadyFence(), third.ReadyValue());
+  fixture.CheckDebug();
+}
+
+void MotionOnly() {
+  Fixture fixture;
+  const auto motion = fixture.Texture(DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE);
   StandaloneDepthDx11 motion_copy({});
   const auto motion_only_bytes = FillMotion(fixture.context11.Get(), motion.Get(), 23);
-  auto motion_only = motion_copy.Capture(fixture.device11.Get(), fixture.context11.Get(), fixture.gpu.device.Get(), &faults,
-                                         nullptr, 1, ++sequence, motion.Get());
+  auto motion_only = motion_copy.Capture(fixture.device11.Get(), fixture.context11.Get(), fixture.gpu.device.Get(),
+                                         fixture.gpu.queue.Get(), nullptr, 1, 1, motion.Get());
   Check(motion_only && motion_only.Resource12() == nullptr && motion_only.Motion12() != nullptr,
         "motion-only capture exports the actual shared motion without creating native depth");
   auto* const shared_motion = motion_only.Motion12();
   const auto motion_only_transfer = fixture.gpu.CreateTextureTransfer(shared_motion);
-  Check(SUCCEEDED(fixture.gpu.allocator->Reset())
-            && SUCCEEDED(fixture.gpu.list->Reset(fixture.gpu.allocator.Get(), nullptr)),
-        "start the motion-only readback after retiring the earlier list");
   Check(SUCCEEDED(motion_only.SubmitRead([&](ID3D12Resource* depth) {
     Check(depth == nullptr, "motion-only ordered reader receives no native depth");
     fixture.gpu.RecordTextureReadback(shared_motion, motion_only_transfer);
@@ -519,6 +522,7 @@ int wmain(int argc, wchar_t** argv) {
     const std::span<const std::byte> shader{static_cast<const std::byte*>(blob->GetBufferPointer()), blob->GetBufferSize()};
     FormatsAndState(shader);
     FailedReadAndReuse(shader);
+    MotionOnly();
     CloseWhileReading(shader, false);
     CloseWhileReading(shader, true);
     CloseWithUnfencedWrite(shader);
