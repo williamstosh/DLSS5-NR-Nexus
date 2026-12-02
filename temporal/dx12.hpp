@@ -10,7 +10,6 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
-#include <cmath>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -1155,15 +1154,19 @@ struct Context {
         pass = constants;
         pass.anchor_width = current_estimate->session->width;
         pass.anchor_height = current_estimate->session->height;
-        const float scale = std::min(pass.anchor_width / visible_width, pass.anchor_height / visible_height);
-        pass.scale_x = std::min(1.f, visible_width * scale / pass.anchor_width);
-        pass.scale_y = std::min(1.f, visible_height * scale / pass.anchor_height);
+        const uint64_t scene_width = (cropped ? input.visible_width : width);
+        const uint64_t scene_height = (cropped ? input.visible_height : height);
+        const uint64_t model_x = pass.anchor_width * scene_height;
+        const uint64_t model_y = pass.anchor_height * scene_width;
+        const uint64_t fitted = std::min(model_x, model_y);
+        pass.scale_x = static_cast<float>(fitted) / static_cast<float>(model_x);
+        pass.scale_y = static_cast<float>(fitted) / static_cast<float>(model_y);
         pass.offset_x = (1.f - pass.scale_x) * .5f;
         pass.offset_y = (1.f - pass.scale_y) * .5f;
-        // Inclusive model texel centers inside the fitted image. The model
-        // input and the depth remap must agree which texels are padding.
-        const auto first_x = static_cast<uint32_t>(std::ceil(pass.offset_x * pass.anchor_width - .5f));
-        const auto first_y = static_cast<uint32_t>(std::ceil(pass.offset_y * pass.anchor_height - .5f));
+        // Use exact texel centers so rounding the normalized pad cannot
+        // discard a center that lies on the inclusive image boundary.
+        const auto first_x = static_cast<uint32_t>((model_x - fitted + scene_height - 1) / (2 * scene_height));
+        const auto first_y = static_cast<uint32_t>((model_y - fitted + scene_width - 1) / (2 * scene_width));
         if (2 * first_x >= pass.anchor_width || 2 * first_y >= pass.anchor_height) {
           current_estimate = nullptr;
         } else {
