@@ -20,6 +20,8 @@
 namespace renodx::addons::dlss5::temporal_backend::dx12 {
 
 struct DepthSession {
+  static constexpr wchar_t ORIGINAL_GRAPH[] = L"depth-anything-v2-small.onnx";
+
   // A binding owns the OrtValues and the DML allocations that retain both
   // tensor buffers. Destroy it before its session and after its last queue use.
   struct Binding {
@@ -104,7 +106,8 @@ struct DepthSession {
   // Initialize on a worker, before using the session on the frame path.
   // DirectML uses the supplied queue on the same native device.
   bool Initialize(ID3D12Device* device, ID3D12CommandQueue* command_queue,
-                  const std::filesystem::path& assets, bool gpu_only = false) {
+                  const std::filesystem::path& assets, bool gpu_only = false,
+                  const wchar_t* graph = ORIGINAL_GRAPH) {
     queue = command_queue;
     dml_module = LoadLibraryExW((assets / L"DirectML.dll").c_str(), nullptr,
                                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
@@ -137,7 +140,7 @@ struct DepthSession {
         || !Check(api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_ALL))
         || (gpu_only && !Check(api->AddSessionConfigEntry(options, "session.disable_cpu_ep_fallback", "1")))
         || !Check(dml_api->SessionOptionsAppendExecutionProvider_DML1(options, dml_device.Get(), queue.Get()))
-        || !Check(api->CreateSession(environment, (assets / L"depth-anything-v2-small.onnx").c_str(), options, &session))
+        || !Check(api->CreateSession(environment, (assets / graph).c_str(), options, &session))
         || !Check(api->CreateMemoryInfo("DML", OrtDeviceAllocator, 0, OrtMemTypeDefault, &memory))) return false;
     OrtTypeInfo* type = nullptr;
     if (!Check(api->SessionGetInputTypeInfo(session, 0, &type))) return false;

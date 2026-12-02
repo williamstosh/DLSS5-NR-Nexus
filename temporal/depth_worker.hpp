@@ -11,10 +11,12 @@
 #include <optional>
 #include <ranges>
 #include <shared_mutex>
+#include <system_error>
 #include <utility>
 
 #include "../temporal_backend_api.hpp"
 #include "depth.hpp"
+#include "dev_xefg_stage_timing.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::dx12 {
 
@@ -37,12 +39,34 @@ struct Buffer {
 };
 
 struct CurrentDepthModel {
+  static constexpr wchar_t PACKED_ATTENTION_GRAPH[] = L"depth-anything-v2-small-xefg.onnx";
+
   std::shared_mutex mutex;
   std::shared_ptr<DepthSession> ready;
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
   std::filesystem::path assets;
   HMODULE module = nullptr;
+
+  std::shared_ptr<DepthSession> OpenSession() const {
+    std::error_code file_error;
+    if (std::filesystem::is_regular_file(assets / PACKED_ATTENTION_GRAPH, file_error)) {
+      auto candidate = std::make_shared<DepthSession>();
+      if (candidate->Initialize(device.Get(), queue.Get(), assets, true, PACKED_ATTENTION_GRAPH)
+          && candidate->width == 518 && candidate->height == 294) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        xefg_stage_timing::CurrentDepthGraphSelected(queue.Get(), true);
+#endif
+        return candidate;
+      }
+    }
+    auto stock = std::make_shared<DepthSession>();
+    if (!stock->Initialize(device.Get(), queue.Get(), assets, true)) return {};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    xefg_stage_timing::CurrentDepthGraphSelected(queue.Get(), false);
+#endif
+    return stock;
+  }
 };
 
 static DWORD WINAPI LoadCurrentDepthModel(void* argument) {
@@ -53,8 +77,7 @@ static DWORD WINAPI LoadCurrentDepthModel(void* argument) {
     const auto& state = *initializer;
     module = state->module;
     try {
-      auto session = std::make_shared<DepthSession>();
-      if (session->Initialize(state->device.Get(), state->queue.Get(), state->assets, true)) {
+      if (auto session = state->OpenSession()) {
         std::unique_lock lock(state->mutex);
         state->ready = std::move(session);
       }

@@ -234,6 +234,7 @@
         ["temporal/dx11_frontend.hpp", "&& (!prepared || !prepare_receipt.pre_effects_not_read);"],
         ["temporal/backend.cpp", "NexusTemporalEnqueueStandaloneEstimateDx12("],
         ["temporal/depth.hpp", "bool RunQueued("],
+        ["temporal/depth_worker.hpp", "if (auto session = state->OpenSession())"],
         ["shaders/temporal_guides.cs_6_2.hlsl", "void WriteXeFGDeviceDepth("],
         ["temporal/standalone_xefg_present_adapter.hpp", "const bool reference_mismatch ="],
         ["temporal/standalone_depth_dx11.hpp", "[[nodiscard]] Lease Capture("],

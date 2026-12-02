@@ -32,6 +32,14 @@ inline bool Enabled() noexcept {
   return TraceLoggingProviderEnabled(Provider(), 5, 0);
 }
 
+inline void CurrentDepthGraphSelected(ID3D12CommandQueue* queue, bool packed_attention) noexcept {
+  if (!Enabled()) return;
+  TraceLoggingWrite(
+      Provider(), "CurrentDepthGraphSelected", TraceLoggingLevel(5),
+      TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue), "Queue"),
+      TraceLoggingBool(packed_attention, "PackedAttention"));
+}
+
 inline uint64_t Qpc() noexcept {
   LARGE_INTEGER now{};
   QueryPerformanceCounter(&now);
