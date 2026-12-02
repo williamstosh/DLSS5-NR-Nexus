@@ -1463,6 +1463,17 @@ inline bool FillTemporalWindowFrame(
   return frame->enabled || observed_media;
 }
 
+inline bool HasCompleteFsrDepth(const temporal_backend::client::Delivery& delivery,
+                                const temporal_guides::Frame& source) {
+  // FSR Prepare reads the full render raster. A validated crop certifies only its own pixels.
+  const auto& region = source.region;
+  const auto& producer = delivery.context;
+  const bool matching_domain = !delivery.depth_policy || delivery.native_depth
+      || (producer != nullptr && region.x == 0 && region.y == 0
+          && region.width == producer->width && region.height == producer->height);
+  return matching_domain && delivery.ReadDepthCoverage() == temporal_backend::DepthCoverage::FULL;
+}
+
 inline bool PrepareIndependentWindow(
     IDXGISwapChain4* chain, const temporal_backend::Dx11SourceFrame* bridge_frame, temporal_backend::WindowFrameDx12* frame,
     const temporal_dxgi::Dx12SourceFrame* source_frame = nullptr,
@@ -1549,19 +1560,10 @@ inline bool PrepareIndependentWindow(
                                         nullptr, false, false, RequestedTemporalDepthPolicy());
   }
   const bool prepared = FillTemporalWindowFrame(&stream, *delivery, frame, standalone_xefg);
-  if (prepared && frame->enabled && !standalone_xefg) {
-    // This FSR window takes a full-raster guide. A covered crop cannot
-    // certify the pixels outside it for Prepare.
-    const auto& region = pair.current.region;
-    const auto& producer = delivery->context;
-    const bool matching_coverage_domain = !delivery->depth_policy || delivery->native_depth
-        || (producer != nullptr && region.x == 0 && region.y == 0
-            && region.width == producer->width && region.height == producer->height);
-    if (!matching_coverage_domain || delivery->ReadDepthCoverage() != temporal_backend::DepthCoverage::FULL) {
-      frame->motion = nullptr;
-      frame->depth = nullptr;
-      frame->enabled = false;
-    }
+  if (prepared && frame->enabled && !standalone_xefg && !HasCompleteFsrDepth(*delivery, pair.current)) {
+    frame->motion = nullptr;
+    frame->depth = nullptr;
+    frame->enabled = false;
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = temporal_backend::xefg_stage_timing;
@@ -1670,7 +1672,8 @@ inline bool SubmitOptiTemporalFrame(const fg::xefg::SourceTemporalAccess& access
         retained = (current.temporal_delivery.HasGuides(current.temporal_epoch, source.source.sequence)
                         ? current.temporal_delivery
                         : current.standalone_guides);
-        if (FillTemporalWindowFrame(&current, retained, &frame) && frame.enabled) {
+        if (FillTemporalWindowFrame(&current, retained, &frame) && frame.enabled
+            && HasCompleteFsrDepth(retained, source)) {
           frame.color_space = (source.encoding == temporal_guides::Encoding::PQ      ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
                                : source.encoding == temporal_guides::Encoding::SCRGB ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
                                                                                      : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
@@ -1678,6 +1681,8 @@ inline bool SubmitOptiTemporalFrame(const fg::xefg::SourceTemporalAccess& access
           frame.producer_value = retained.value;
           if (!current.external_source_frame.Consume()) return false;
           ticket = current.external_source_frame;
+        } else {
+          frame.enabled = false;
         }
       }
     }
