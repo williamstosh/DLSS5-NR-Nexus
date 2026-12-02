@@ -27923,7 +27923,7 @@ inline constexpr const char* kSkipReasonText[] = {
     nullptr,  // present_hook
     "Earlier presents or the game's DLSS work were still busy",
     nullptr,  // present_format
-    "No depth and motion matched the present (Depth and motion: Required)",
+    "No valid game motion vectors matched this frame (Depth and motion: Required)",
     nullptr,  // present_repeat
     "NR is moving to another device and waits for its GPU work",
     "The game switches between two views of its device",
@@ -33765,7 +33765,7 @@ inline void DrawMissingDepthPolicy(reshade::api::effect_runtime* runtime, const 
   const bool writable = kSetMissingDepthPolicy.CanWrite();
   ImGui::BeginDisabled(!writable);
   ChoiceSetting(text, kSetMissingDepthPolicy, "When native depth is missing", kPolicies,
-      "Choose how Neural Rendering and independent frame generation fill in missing game depth. DA2 is Depth Anything V2.");
+      "Choose how Neural Rendering, DLAA (Estimated Motion), and independent frame generation fill in missing game depth. DA2 is Depth Anything V2.");
   ImGui::EndDisabled();
   if (writable) {
     DrawTemporalParameterSaveStatus(std::span(independent_fg_saved.parameters).first<1>());
@@ -33775,6 +33775,7 @@ inline void DrawMissingDepthPolicy(reshade::api::effect_runtime* runtime, const 
   std::optional<DepthPolicy> active;
   bool ready = false;
   bool native = false;
+  bool plane = false;
   const auto* device = (runtime != nullptr ? runtime->get_device() : nullptr);
   if (device != nullptr && device->get_api() == reshade::api::device_api::vulkan && runtime->get_back_buffer_count() != 0) {
     using temporal_backend::vulkan::DepthSource;
@@ -33784,6 +33785,7 @@ inline void DrawMissingDepthPolicy(reshade::api::effect_runtime* runtime, const 
       active = present.guide_depth->policy;
       ready = present.guide_depth->source != DepthSource::UNAVAILABLE;
       native = present.guide_depth->source == DepthSource::NATIVE;
+      plane = present.guide_depth->source == DepthSource::FALLBACK_PLANE;
     }
   } else if (const auto output = MatchRuntimeOutput(runtime); output) {
     RuntimeTryLock lock(runtime_mutex);
@@ -33798,6 +33800,11 @@ inline void DrawMissingDepthPolicy(reshade::api::effect_runtime* runtime, const 
           active = delivery->depth_policy;
           ready = delivery->guides.depth_ready;
           native = ready && delivery->native_depth;
+          if (ready && !native && *active != DepthPolicy::FIXED_PLANE) {
+            const auto coverage = delivery->ReadDepthCoverage();
+            plane = (coverage == temporal_backend::DepthCoverage::UNAVAILABLE
+                     || coverage == temporal_backend::DepthCoverage::INCOMPLETE);
+          }
           break;
         }
       }
@@ -33807,6 +33814,8 @@ inline void DrawMissingDepthPolicy(reshade::api::effect_runtime* runtime, const 
     ImGui::TextWrapped("%s · %s", ui::Tr("Current"), ui::Tr(kPolicies[static_cast<uint32_t>(*active)]));
     if (native) {
       ImGui::TextUnformatted(ui::Tr("Game depth"));
+    } else if (plane) {
+      ImGui::TextUnformatted(ui::Tr("Fixed plane"));
     } else if (!ready) {
       ImGui::TextUnformatted(ui::Tr("Waiting for first valid frame"));
     }

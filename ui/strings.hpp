@@ -138,7 +138,9 @@ inline constexpr const char* kStructureTip = "Controls structure synthesized by 
 inline constexpr const char* kStructureCapped = "Character mask and Independent skin cap the sent structure at 1.00; the stored value is preserved.";
 inline constexpr const char* kGuideTip = "Selects a resource policy for Present NR, not proof that depth and motion were captured. Other frame, resource and compatibility checks still apply.";
 inline constexpr const char* kGuideOptional = "Use matching game depth and motion when available. Estimate missing inputs from consecutive frames; use neutral inputs while estimates are unavailable.";
-inline constexpr const char* kGuideRequired = "Run Present NR only with matching depth and motion; otherwise skip this frame. Avoids neutral guides. This does not directly detect whether DLSS is enabled.";
+inline constexpr const char* kGuideRequired =
+    "Requires valid game motion vectors for this frame. If only depth is missing, NR follows the selected policy "
+    "and uses a fixed plane in the required depth format if complete depth cannot arrive in time.";
 inline constexpr const char* kGuideNever = "Always use neutral depth and motion, ignoring captured game guides. Useful for unreliable or incompatible resources, including games with DLSS. Motion stability may be affected.";
 inline constexpr const char* kHookUpscaledTip = "Process the game output after upscaling. NR uses the existing Upscaled path and its resource contract.";
 inline constexpr const char* kHookRenderTip = "Process before upscaling, using game depth and motion at render resolution. Ray Reconstruction keeps the compatible Upscaled path.";
@@ -608,16 +610,14 @@ inline constexpr const char* kWelcomeBody =
     " game's own DLSS makes, so DLSS or DLAA has to be on in the game's"
     " settings.";
 // The welcome at the Present hook point, by NRPresentGuides (Optional,
-// Required, Never): there DLSS is needed only for Required.  Through v8.0.2
-// every hook point read kWelcomeBody, which says DLSS has to be on.
+// Required, Never).
 inline constexpr const char* kWelcomeBodyPresent[] = {
     "Neural Rendering is NVIDIA's DLSS enhancer.  At the Present hook point it"
     " works on the finished frame the game shows, so DLSS is not required: with"
     " DLSS or DLAA on it uses the game's depth and motion, without it neutral"
     " ones.",
-    "Neural Rendering is NVIDIA's DLSS enhancer.  At the Present hook point it"
-    " works on the finished frame the game shows, and Depth and motion:"
-    " Required needs DLSS or DLAA on in the game's settings.",
+    "In Present mode, Required needs valid game motion vectors for this frame."
+    " NR can fill in missing depth.",
     "Neural Rendering is NVIDIA's DLSS enhancer.  At the Present hook point"
     " with Depth and motion: Never it works on the finished frame the game"
     " shows with neutral depth and motion, so DLSS is not needed.",
