@@ -19,6 +19,11 @@ inline constexpr GUID FIXED_BUFFER_COUNT_DXGI{0x2a5ab9a3, 0x74df, 0x4570, {0xaf,
 inline constexpr GUID HOST_GUI_COMPLETE_BASE_DXGI{0x622bf73a, 0x3c56, 0x4fa1, {0xa4, 0x05, 0x9b, 0x32, 0x22, 0x77, 0x35, 0xf0}};
 inline constexpr uint32_t HOST_GUI_COMPLETE_BASE_DXGI_VERSION = 1;
 
+// This owner submits all reads of the borrowed host GUI inputs on the frontend
+// queue before returning a Prepare receipt with a first-read fence.
+inline constexpr GUID HOST_GUI_READS_END_IN_PREPARE_DXGI{0x3b6a1496, 0x2145, 0x4754, {0xa2, 0x77, 0x69, 0x7f, 0xa9, 0xe8, 0x19, 0x1e}};
+inline constexpr uint32_t HOST_GUI_READS_END_IN_PREPARE_DXGI_VERSION = 1;
+
 // The presenting owner may require recreation for a different buffer count.
 inline bool SupportsResizeBufferCount(IDXGISwapChain4* chain, UINT requested) noexcept {
   if (requested == 0) return true;

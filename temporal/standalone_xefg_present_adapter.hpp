@@ -257,6 +257,9 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
     // The returned application/frontend reference must precede the owner's
     // remaining proxy reference in destruction order.
     *output = owner->window.SwapChain();
+    (*output)->SetPrivateData(HOST_GUI_READS_END_IN_PREPARE_DXGI,
+                              sizeof(HOST_GUI_READS_END_IN_PREPARE_DXGI_VERSION),
+                              &HOST_GUI_READS_END_IN_PREPARE_DXGI_VERSION);
     (*output)->AddRef();
     *context = owner.release();
     return WindowResult::READY;

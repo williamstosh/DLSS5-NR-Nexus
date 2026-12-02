@@ -353,6 +353,7 @@ class Frontend final : public IDXGISwapChain4 {
   ComPtr<ID3D11Texture2D> host_gui_input;
   ComPtr<ID3D11ShaderResourceView> host_gui_input_view;
   bool host_gui_needs_clean_scene = true;
+  bool host_gui_reads_end_in_prepare = false;
   uint64_t host_gui_draw_attempt = 0;
   uint64_t host_gui_attempt = 0;
   uint64_t pre_effects_attempt = 0, pre_effects_value = 0;
@@ -505,6 +506,9 @@ class Frontend final : public IDXGISwapChain4 {
       UINT size = sizeof(version);
       host_gui_needs_clean_scene = FAILED(physical->GetPrivateData(HOST_GUI_COMPLETE_BASE_DXGI, &size, &version))
                                   || size != sizeof(version) || version != HOST_GUI_COMPLETE_BASE_DXGI_VERSION;
+      size = sizeof(version);
+      host_gui_reads_end_in_prepare = SUCCEEDED(physical->GetPrivateData(HOST_GUI_READS_END_IN_PREPARE_DXGI, &size, &version))
+                                     && size == sizeof(version) && version == HOST_GUI_READS_END_IN_PREPARE_DXGI_VERSION;
     }
     if ((description.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0) {
       // Standalone XeFG records its fixed proxy buffer count when it creates the physical owner.
@@ -1446,7 +1450,9 @@ class Frontend final : public IDXGISwapChain4 {
       pending_sync = sync;
       pending_flags = flags;
       pending_buffer_index = buffer_index;
-      pending_gui_read = queued_gui_read && window_functions.prepare != &NexusTemporalPrepareWindowDx12;
+      const bool gui_reads_sealed = host_gui_reads_end_in_prepare && pending_receipt.first_read_fence != nullptr
+                                   && pending_receipt.first_read_value != 0;
+      pending_gui_read = queued_gui_read && window_functions.prepare != &NexusTemporalPrepareWindowDx12 && !gui_reads_sealed;
       pending = true;
     }
     auto* startup_latency = (frame_latency_bridge && application_sequence == 0 ? &*frame_latency_bridge : nullptr);
