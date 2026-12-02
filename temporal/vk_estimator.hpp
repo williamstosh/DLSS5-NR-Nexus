@@ -21,11 +21,13 @@ struct EstimatorApi {
   RecordWithMotionSourceDx12Fn record_motion_source = nullptr;
   StageNvofTunedDx12Fn stage_nvof_tuned = nullptr;
   StageNvofWithAnalysisDx12Fn stage_nvof_analysis = nullptr;
+  RecordAmdFlowDx12Fn record_amd_flow = nullptr;
 };
 
 struct EstimatedMotionReceipt {
   Guides guides;
   MotionSourceDx12 source = MotionSourceDx12::UNAVAILABLE;
+  AmdAnalysisUse amd_analysis;
 };
 
 struct EstimateReceipt {
@@ -58,7 +60,7 @@ struct Estimator {
   EstimatorApi api;
   void* context = nullptr;
   CreateDx12 create_info;
-  AnalysisExtent requested_analysis;
+  AnalysisExtent requested_analysis, attempted_analysis;
   struct RetiredContext {
     void* native = nullptr;
     uint64_t value = 0;
@@ -186,7 +188,7 @@ struct Estimator {
     }
     event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (event == nullptr) throw std::runtime_error("Vulkan estimator completion event failed");
-    requested_analysis = AmdAnalysisExtent(extent.width, extent.height, settings, active);
+    requested_analysis = attempted_analysis = AmdAnalysisExtent(extent.width, extent.height, settings, active);
     create_info = {.device = device.dx12.Get(), .width = extent.width, .height = extent.height,
         .analysis_width = requested_analysis.width, .analysis_height = requested_analysis.height,
         .format = dx12_format, .guides_shader = shader, .asset_directory = assets, .normalize_native_depth = true};
@@ -245,8 +247,9 @@ struct Estimator {
       retired = {};
     }
     const auto next = AmdAnalysisExtent(extent.width, extent.height, settings, active);
-    if (next == requested_analysis || retired.native != nullptr) return false;
     requested_analysis = next;
+    if (next == attempted_analysis || retired.native != nullptr) return false;
+    attempted_analysis = next;
     const AnalysisExtent in_use{.width = create_info.analysis_width, .height = create_info.analysis_height};
     if (next == in_use) return false;
 
@@ -323,7 +326,8 @@ struct Estimator {
   EstimateReceipt Record(const Source& source, const Guides& targets, const VkPresentInfoKHR& pending,
       bool import_guides = true, const NativeGuides* native = nullptr,
       EnsureConfidenceTarget ensure_confidence = nullptr, void* confidence_owner = nullptr,
-      const NvofOptionDx12& nvof = {}, EnsureConfidenceTarget ensure_dlaa_motion = nullptr) {
+      const NvofOptionDx12& nvof = {}, EnsureConfidenceTarget ensure_dlaa_motion = nullptr,
+      AmdFlowRefinement refinement = AmdFlowRefinement::STANDARD) {
     EstimateReceipt receipt;
     const auto cancel = [&](int*) { if (receipt.source_submitted && receipt.completion_value == 0) { failed = true; } };
     int cancellation_key = 0;
@@ -363,7 +367,8 @@ struct Estimator {
         && (!native->motion_jittered || native->jitter_known) && slot.native_motion.Ensure(&device, native->motion);
     const bool native_depth = native != nullptr && copy_buffer != nullptr && slot.native_depth.Ensure(&device, native->depth);
     Guides dlaa_target;
-    if (native_motion && import_guides && ensure_dlaa_motion != nullptr && api.record_motion_source != nullptr
+    if (native_motion && import_guides && ensure_dlaa_motion != nullptr
+        && (api.record_amd_flow != nullptr || api.record_motion_source != nullptr)
         && retired_dlaa.native == nullptr) {
       ensure_dlaa_motion(confidence_owner, &dlaa_target);
       if (dlaa_target.motion != VK_NULL_HANDLE && dlaa_target.motion != targets.motion
@@ -550,15 +555,38 @@ struct Estimator {
           request, nvof, {.width = extent.width, .height = extent.height}, &receipt.nvof_settings);
       value = next_value + 1;
     }
-    const auto result = (api.record_motion_source != nullptr
-        ? api.record_motion_source(context, &input, &receipt.dx12, &receipt.motion_source)
-        : api.record(context, &input, &receipt.dx12));
+    const AnalysisExtent grid{.width = create_info.analysis_width, .height = create_info.analysis_height};
+    const auto record_guides = [&](void* producer, const FrameDx12& frame, OutputDx12* output,
+                                   MotionSourceDx12* origin, AmdFlowReceiptDx12* amd) {
+      if (api.record_amd_flow != nullptr) {
+        const auto result = api.record_amd_flow(producer, &frame, nullptr, refinement, output, origin, amd);
+        if (grid != requested_analysis && *origin == MotionSourceDx12::AMD_ESTIMATED
+            && amd->fallback == AmdFlowFallback::NONE) {
+          amd->fallback = AmdFlowFallback::ANALYSIS_UNAVAILABLE;
+        }
+        return result;
+      }
+      if (api.record_motion_source == nullptr) return api.record(producer, &frame, output);
+      const auto result = api.record_motion_source(producer, &frame, output, origin);
+      if (*origin == MotionSourceDx12::AMD_ESTIMATED) {
+        auto fallback = (refinement == AmdFlowRefinement::HIGH ? AmdFlowFallback::COMPANION_UNAVAILABLE : AmdFlowFallback::NONE);
+        if (grid != requested_analysis) {
+          fallback = AmdFlowFallback::ANALYSIS_UNAVAILABLE;
+        }
+        *amd = {.requested = refinement, .fallback = fallback,
+                .source_generation = output->source_generation, .source_sequence = output->source_sequence, .grid = grid};
+      }
+      return result;
+    };
+    AmdFlowReceiptDx12 main_amd_flow;
+    const auto result = record_guides(context, input, &receipt.dx12, &receipt.motion_source, &main_amd_flow);
     if (result != Result::READY && result != Result::WARMING) { slot.commands->Close(); return receipt; }
     OutputDx12 estimated;
     MotionSourceDx12 estimate_source = MotionSourceDx12::UNAVAILABLE;
+    AmdFlowReceiptDx12 dlaa_amd_flow;
     bool recorded_estimate = false;
     if (split_motion) {
-      const auto outcome = api.record_motion_source(dlaa_context, &estimate_input, &estimated, &estimate_source);
+      const auto outcome = record_guides(dlaa_context, estimate_input, &estimated, &estimate_source, &dlaa_amd_flow);
       recorded_estimate = outcome == Result::READY || outcome == Result::WARMING;
       if (!recorded_estimate && staged.get() == &estimate_input) {
         staged.reset();
@@ -618,11 +646,17 @@ struct Estimator {
       api.commit(dlaa_context, &submitted);
       dlaa_generation = source.source_epoch;
       dlaa_sequence = source.source_sequence;
+    } else if (split_motion) {
+      // A failed Record can still have emitted commands on the shared list.
+      // Its context belongs to the just-submitted fence and cannot be reused.
+      RetireDlaaMotion();
     }
     receipt.completion_value = value;
-    receipt.amd_analysis = ObserveAmdAnalysis({.width = create_info.analysis_width, .height = create_info.analysis_height},
-                                               {.width = extent.width, .height = extent.height},
-                                               input, receipt.motion_source, receipt.dx12);
+    const AnalysisExtent full{.width = extent.width, .height = extent.height};
+    receipt.amd_analysis = ObserveAmdAnalysis(grid, full, input, receipt.motion_source, receipt.dx12, main_amd_flow);
+    if (recorded_estimate) {
+      receipt.dlaa.amd_analysis = ObserveAmdAnalysis(grid, full, estimate_input, estimate_source, estimated, dlaa_amd_flow);
+    }
     receipt.native_motion = native_motion && receipt.dx12.motion_ready;
     receipt.native_depth = native_depth && receipt.dx12.depth_ready;
     // Independent FG consumes these textures on the same D3D12 queue. It must
@@ -696,9 +730,10 @@ struct Estimator {
       guides.motion_ready = true;
       guides.confidence = confidence_target.confidence;
       guides.confidence_view = confidence_target.confidence_view;
-      receipt.dlaa = {.guides = guides, .source = estimate_source};
+      receipt.dlaa.guides = guides;
+      receipt.dlaa.source = estimate_source;
     } else if (ensure_dlaa_motion != nullptr && is_current_estimate(receipt.dx12, receipt.motion_source)) {
-      receipt.dlaa = {.guides = receipt.guides, .source = receipt.motion_source};
+      receipt.dlaa = {.guides = receipt.guides, .source = receipt.motion_source, .amd_analysis = receipt.amd_analysis};
     }
     return receipt;
   }

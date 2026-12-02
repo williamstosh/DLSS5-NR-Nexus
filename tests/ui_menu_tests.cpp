@@ -452,7 +452,7 @@ int main() {
       namespace temporal = renodx::addons::dlss5::temporal_backend;
       const std::string controls =
           "UiTheme=cyber_neon\nNRNativeDlaa=1\nNRMotionEstimator=0\n"
-          "NRAmdAnalysisDetail=1\nNRAmdAnalysisSize=3\nNRAmdAnalysisWidth=1280\nNRAmdAnalysisPercent=70\n"
+          "NRAmdAnalysisDetail=1\nNRAmdAnalysisSize=3\nNRAmdAnalysisWidth=1280\nNRAmdAnalysisPercent=70\nNRAmdFlowRefinement=1\n"
           "NRNvofPreset=2\nNRNvofOutputGrid=2\nNRNvofAnalysisWidth=1280\nNRNvofTemporalHints=0\n"
           "NRNvofAnalysisSize=4\nNRNvofSourcePercent=60\n"
           "NRIndependentFfxSafetyMarginMs=0.25\nNRIndependentFfxVariance=0.5\nNRIndependentFfxHybridSleep=1\n"
@@ -466,7 +466,8 @@ int main() {
           "all five production FSR pacing fields reach its exact requested settings");
       const auto amd = runtime::RequestedAmdAnalysisSettings();
       check(amd.quality == temporal::AmdAnalysisQuality::FINE && amd.size == temporal::AmdAnalysisSize::FIXED_WIDTH
-                && amd.width_limit == 1280 && amd.scale_percent == 70 && runtime::RequestedTemporalNvof().shader.data == nullptr,
+                && amd.width_limit == 1280 && amd.scale_percent == 70
+                && amd.refinement == temporal::AmdFlowRefinement::HIGH && runtime::RequestedTemporalNvof().shader.data == nullptr,
             "AMD selected parameters are applied and dormant NVOF is not requested");
       const auto intel = runtime::RequestedStandaloneXeFGSettings();
       check(runtime::kSetIndependentDxgiBackend.Get() == 1 && intel.interpolations == 3 && intel.xell_minimum_interval_us == 8000,
@@ -482,9 +483,26 @@ int main() {
                 && nv.size == temporal::NvofAnalysisSize::FIXED_WIDTH && nv.source_percent == 60
                 && nv.tuning.analysis_width_limit == 1280 && nv.tuning.output_grid == 2 && !nv.tuning.temporal_hints,
             "all selected NVOF parameters reach the provider request");
-      check(fallback.quality == temporal::AmdAnalysisQuality::STANDARD
-                && fallback.size == temporal::AmdAnalysisSize::PRESET && fallback.width_limit == 0,
-            "NVOF does not inherit dormant AMD quality or size settings");
+      check(fallback == temporal::AmdAnalysisSettings{} && runtime::kSetAmdFlowRefinement.Get() == 1.f,
+            "NVOF keeps its Standard AMD fallback while retaining the saved High quality choice");
+      auto legacy = controls;
+      constexpr std::string_view refinement_line = "NRAmdFlowRefinement=1\n";
+      const auto refinement_start = legacy.find(refinement_line);
+      legacy.erase(refinement_start, refinement_line.size());
+      for (std::string_view invalid_value : {"", "2", "1.5", "1x", "-1"}) {
+        runtime::amd_flow_refinement = 1;
+        auto fixture = section + legacy;
+        if (!invalid_value.empty()) {
+          fixture += "NRAmdFlowRefinement=";
+          fixture += invalid_value;
+          fixture += '\n';
+        }
+        load_theme_case(fixture.c_str(), ui::ThemeId::CYBER_NEON);
+        auto expected = amd;
+        expected.refinement = temporal::AmdFlowRefinement::STANDARD;
+        check(runtime::kSetAmdFlowRefinement.Get() == 0.f && runtime::RequestedAmdAnalysisSettings() == expected,
+              "missing or invalid AMD refinement uses Standard and preserves all analysis size settings");
+      }
       std::puts("PASS production DLAA and FSR pacing request mapping");
       std::puts("PASS production AMD and NVOF request mapping");
       std::puts("PASS production Intel FG and XeLL request mapping");

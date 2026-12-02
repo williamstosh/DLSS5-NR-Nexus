@@ -997,6 +997,12 @@ inline void Pump() {
     notice = "Preset folder opened.";
   } else if (worker.job == Job::READ || worker.job == Job::PARSE || worker.job == Job::CHOOSE_IMPORT) {
     preview = std::move(worker.document);
+    // Legacy preset imports predate the opt-in. Normalize before preview and slot assignment.
+    const auto* refinement = presets::FindRule(kSetAmdFlowRefinement.key);
+    const auto value = preview.settings.find(refinement->key);
+    if (value == preview.settings.end() || !ValidateValue(*refinement, *value)) {
+      preview.settings[refinement->key] = static_cast<uint32_t>(kSetAmdFlowRefinement.fallback);
+    }
     have_preview = true;
     compatibility = confirm_full = false;
     show_kept = false;
@@ -1450,7 +1456,7 @@ inline void DrawManager() {
       }
       const char* scope_names[] = {"Quality preset", "Quality + Multi-Pass", "Full configuration backup"};
       ImGui::TextWrapped("%s: %s", ui::Tr("Export scope"), ui::Tr(scope_names[static_cast<int>(preview.scope)]));
-      ImGui::TextWrapped("%s", ui::Tr("Only confirmed valid fields in this preset will change. Missing fields keep their current values."));
+      ImGui::TextWrapped("%s", ui::Tr("Review which settings will change before applying this preset."));
       if (preview.scope == presets::Scope::FULL) {
         ImGui::TextColored(ui::CurrentTheme().warn, "%s", ui::Tr("Full backups are not guaranteed to work across games."));
         ui::Checkbox(ui::Tr("Confirm the full backup scope shown below"), &confirm_full);
@@ -1826,8 +1832,7 @@ inline void DrawEntry(bool multipass = false, bool management_only = false) {
                                  preview.metadata.value("name", "").c_str());
               ImGui::TextWrapped(
                   "%s",
-                  ui::Tr("Only confirmed valid fields in this preset will "
-                         "change. Missing fields keep their current values."));
+                  ui::Tr("Review which settings will change before applying this preset."));
               if (preview.scope == presets::Scope::FULL) {
                 ui::Checkbox(
                     ui::Tr("Confirm the full backup scope shown below"),

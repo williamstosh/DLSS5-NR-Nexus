@@ -47,6 +47,8 @@ struct Module {
   StageMediaDx12Fn stage_media = nullptr;
   RecordMediaDx12Fn record_media = nullptr;
   RetireMediaDx12Fn retire_media = nullptr;
+  RecordAmdFlowDx12Fn record_amd_flow = nullptr;
+  ReadAmdFlowStatusDx12Fn read_amd_flow_status = nullptr;
   CommitDx12Fn commit = nullptr;
   EnableCameraDx12Fn enable_camera = nullptr;
   EnableCameraWithDeviceIdentityDx12Fn enable_camera_with_device_identity = nullptr;
@@ -151,6 +153,8 @@ inline void Load() {
   candidate->stage_media = reinterpret_cast<StageMediaDx12Fn>(symbol("NexusTemporalStageMediaDx12"));
   candidate->record_media = reinterpret_cast<RecordMediaDx12Fn>(symbol("NexusTemporalRecordMediaDx12"));
   candidate->retire_media = reinterpret_cast<RetireMediaDx12Fn>(symbol("NexusTemporalRetireMediaDx12"));
+  candidate->record_amd_flow = reinterpret_cast<RecordAmdFlowDx12Fn>(symbol("NexusTemporalRecordAmdFlowDx12"));
+  candidate->read_amd_flow_status = reinterpret_cast<ReadAmdFlowStatusDx12Fn>(symbol("NexusTemporalReadAmdFlowStatusDx12"));
   candidate->window = {
       .create = reinterpret_cast<CreateWindowDx12Fn>(symbol("NexusTemporalCreateWindowDx12")),
       .prepare = reinterpret_cast<PrepareWindowDx12Fn>(symbol("NexusTemporalPrepareWindowDx12")),
@@ -195,6 +199,18 @@ inline void Load() {
   } else {
     modules.status = CompanionStatus::MISSING_OR_INCOMPATIBLE;
   }
+}
+
+inline AmdFlowWriteStatus ReadAmdFlowStatus(const AmdFlowReceiptDx12& receipt) noexcept {
+  if (receipt.write_status != AmdFlowWriteStatus::UNKNOWN || receipt.product_id == 0) return receipt.write_status;
+  std::shared_ptr<Module> module;
+  {
+    const std::shared_lock lock(modules.mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return AmdFlowWriteStatus::UNKNOWN;
+    module = modules.current;
+  }
+  if (module == nullptr || module->read_amd_flow_status == nullptr) return AmdFlowWriteStatus::UNKNOWN;
+  return module->read_amd_flow_status(receipt.product_id);
 }
 
 struct Dx12Context {
@@ -265,14 +281,44 @@ struct Dx12Context {
   }
 
   Result Record(const FrameDx12& frame, OutputDx12* output, const MediaTicketDx12* media = nullptr,
-                MotionSourceDx12* motion_source = nullptr) {
-    if (motion_source != nullptr) *motion_source = MotionSourceDx12::UNAVAILABLE;
+                MotionSourceDx12* motion_source = nullptr, AmdFlowRefinement refinement = AmdFlowRefinement::STANDARD,
+                AmdFlowReceiptDx12* receipt = nullptr) {
+    if (motion_source != nullptr) {
+      *motion_source = MotionSourceDx12::UNAVAILABLE;
+    }
+    if (receipt != nullptr) {
+      *receipt = {};
+    }
     if (native == nullptr) return Result::UNSUPPORTED;
-    if (media != nullptr && media->sample != 0 && module->record_media != nullptr) {
-      return module->record_media(native, &frame, media, output);
+    const bool body_only = frame.media_body.sample != 0;
+    const auto* ticket = (media != nullptr && media->sample != 0 ? media : nullptr);
+    if (!body_only && module->record_amd_flow != nullptr) {
+      MotionSourceDx12 local_source;
+      AmdFlowReceiptDx12 local_receipt;
+      auto* recorded_source = (motion_source != nullptr ? motion_source : &local_source);
+      auto* recorded_receipt = (receipt != nullptr ? receipt : &local_receipt);
+      const auto result = module->record_amd_flow(native, &frame, ticket, refinement, output, recorded_source, recorded_receipt);
+      if (analysis != requested_analysis && *recorded_source == MotionSourceDx12::AMD_ESTIMATED
+          && recorded_receipt->fallback == AmdFlowFallback::NONE) {
+        recorded_receipt->fallback = AmdFlowFallback::ANALYSIS_UNAVAILABLE;
+      }
+      return result;
+    }
+    if (ticket != nullptr && module->record_media != nullptr) {
+      return module->record_media(native, &frame, ticket, output);
     }
     if (motion_source != nullptr && module->record_motion_source != nullptr) {
-      return module->record_motion_source(native, &frame, output, motion_source);
+      const auto result = module->record_motion_source(native, &frame, output, motion_source);
+      if (!body_only && receipt != nullptr && *motion_source == MotionSourceDx12::AMD_ESTIMATED) {
+        auto fallback = (refinement == AmdFlowRefinement::HIGH ? AmdFlowFallback::COMPANION_UNAVAILABLE : AmdFlowFallback::NONE);
+        if (analysis != requested_analysis) {
+          fallback = AmdFlowFallback::ANALYSIS_UNAVAILABLE;
+        }
+        *receipt = {.requested = refinement, .fallback = fallback,
+                    .source_generation = output->source_generation, .source_sequence = output->source_sequence,
+                    .grid = analysis};
+      }
+      return result;
     }
     return module->record(native, &frame, output);
   }
@@ -288,6 +334,7 @@ struct MotionUseReceipt {
   std::optional<MotionSourceDx12> source;
   int64_t observed_ns = 0;
   uint64_t configuration = 0;
+  AmdAnalysisUse amd_analysis;
 
   std::optional<MotionSourceDx12> Read(int64_t now, uint64_t current_configuration) const {
     if (configuration != current_configuration || observed_ns <= 0 || now < observed_ns
@@ -540,7 +587,8 @@ struct GuideSubmission {
     };
     OutputDx12 output;
     MotionSourceDx12 motion_source = MotionSourceDx12::UNAVAILABLE;
-    const auto result = producer->Record(frame, &output, media, &motion_source);
+    AmdFlowReceiptDx12 amd_flow;
+    const auto result = producer->Record(frame, &output, media, &motion_source, settings.refinement, &amd_flow);
     const bool valid_record = (result == Result::READY || result == Result::WARMING);
     const bool claimed_edit = valid_record && edit != nullptr && edit->record != nullptr && edit->settle != nullptr
                               && edit->record(edit->context, owner, frame, output, motion_source);
@@ -561,8 +609,8 @@ struct GuideSubmission {
     ID3D12CommandList* lists[]{slot.commands.Get()};
     queue->ExecuteCommandLists(1, lists);
     StandaloneEstimatedGuidesDx12 estimated_guides;
-    if (estimate_available && (motion_source == MotionSourceDx12::AMD_ESTIMATED
-                               || motion_source == MotionSourceDx12::NV_ESTIMATED)) {
+    if (estimate_available && output.motion_ready
+        && (motion_source == MotionSourceDx12::AMD_ESTIMATED || motion_source == MotionSourceDx12::NV_ESTIMATED)) {
       slot.source->module->enqueue_standalone_estimate(slot.source->native, &frame, &estimated_guides);
     }
     slot.fence_value = ++submitted;
@@ -604,7 +652,7 @@ struct GuideSubmission {
     delivery->standalone_estimate_requested = standalone_estimate;
     delivery->standalone_estimate = estimated_guides;
     delivery->amd_analysis = ObserveAmdAnalysis(slot.source->analysis, {.width = slot.source->width, .height = slot.source->height},
-                                                frame, motion_source, output);
+                                                frame, motion_source, output, amd_flow);
     delivery->fence = fence;
     delivery->value = submitted;
     return true;

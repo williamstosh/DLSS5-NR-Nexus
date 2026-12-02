@@ -108,6 +108,7 @@ struct PresentWindow {
   std::unique_ptr<vulkan_backend::Generator> generator;
   std::unique_ptr<NativeDlaaWindow> dlaa;
   PresentDlaaReceipt dlaa_receipt;
+  temporal_backend::AmdAnalysisUse dlaa_amd_analysis;
   int64_t dlaa_log_ns = 0;
   bool dlaa_reported_write = false;
   bool dlaa_revoked = false;  // Protected by calls.
@@ -220,6 +221,7 @@ struct PresentOutputReceipt {
   std::optional<PresentNvofReceipt> nvof;
   std::optional<temporal_backend::MotionSourceDx12> nr_motion_source, fg_motion_source;
   temporal_backend::AmdAnalysisUse amd_analysis;
+  temporal_backend::AmdAnalysisUse nr_amd_analysis, fg_amd_analysis, dlaa_amd_analysis;
   temporal_backend::MotionSourceDx12 motion_source = temporal_backend::MotionSourceDx12::UNAVAILABLE;
   // The optional diagnostic reason is owned by the active companion.
   std::shared_ptr<temporal_backend::client::Module> nvof_module;
@@ -242,7 +244,17 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
       const auto configuration = configuration_generation.load();
       receipt.nr_motion_source = window->nr_motion.Read(now, configuration);
       receipt.fg_motion_source = window->fg_motion.Read(now, configuration);
+      if (receipt.nr_motion_source == temporal_backend::MotionSourceDx12::AMD_ESTIMATED) {
+        receipt.nr_amd_analysis = window->nr_motion.amd_analysis;
+      }
+      if (receipt.fg_motion_source == temporal_backend::MotionSourceDx12::AMD_ESTIMATED) {
+        receipt.fg_amd_analysis = window->fg_motion.amd_analysis;
+      }
       receipt.dlaa = window->dlaa_receipt;
+      if (receipt.dlaa.accepted_ns > 0 && now >= receipt.dlaa.accepted_ns
+          && now - receipt.dlaa.accepted_ns <= 750'000'000) {
+        receipt.dlaa_amd_analysis = window->dlaa_amd_analysis;
+      }
       if (receipt.dlaa.status.reason == nullptr && receipt.dlaa.accepted_ns == 0
           && window->dlaa_device == temporal::vulkan::DlaaDeviceAvailability::NOT_REQUESTED) {
         receipt.dlaa.status = {.result = native_dlaa::ResultVk::UNSUPPORTED,
@@ -313,6 +325,7 @@ inline void RetireNativeDlaaWindows(VkDevice device) {
     {
       std::unique_lock status(window->native_guides_mutex);
       window->dlaa_receipt = {};
+      window->dlaa_amd_analysis = {};
       if (window->dlaa_revoked) {
         window->dlaa_receipt.status = {.result = native_dlaa::ResultVk::FAILED,
                                        .reason = "vulkan_dlaa_previous_session_unretired"};
@@ -388,7 +401,8 @@ inline void RetirePresentWindows(VkDevice device, VkSwapchainKHR swapchain = VK_
 
 inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* queue,
     const vulkan_backend::Source& source, vulkan_backend::Guides guides, const stage_plan::Plan& plan,
-    bool native_motion, bool native_depth, bool before_effects, temporal_backend::MotionSourceDx12 estimated_source) {
+    bool native_motion, bool native_depth, bool before_effects, temporal_backend::MotionSourceDx12 estimated_source,
+    const temporal_backend::AmdAnalysisUse& amd_analysis) {
   using namespace reshade::api;
   auto* command = queue->get_immediate_command_list();
   if (command == nullptr) return false;
@@ -495,11 +509,12 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
             source.extent.width, source.extent.height, guides.extent.width, guides.extent.height),
         .reset = source.reset || window->nr_guide_mask != guide_mask};
   }
+  bool evaluated_model = false;
   const auto result = ProcessNr(buffer, window->nr_key, &parameters, capability, command, {
       .visibility = (estimated_visibility ? resource_view{reinterpret_cast<uint64_t>(guides.confidence_view)} : resource_view{}),
       .width = guides.extent.width, .height = guides.extent.height, .depth = mask_depth,
       .depth_frame = mask_depth_frame, .accepted_depth_frame = window->control_mask_depth_frame},
-      (guide_mask & 1u) != 0 ? std::optional{estimated_source} : std::nullopt);
+      ((guide_mask & 1u) != 0 ? std::optional{estimated_source} : std::nullopt), &evaluated_model);
   if (result == NrDeclineReason::kCount) {
     const resource_usage write_back[]{resource_usage::copy_dest, resource_usage::copy_source};
     command->barrier(2, images, input, write_back);
@@ -529,20 +544,21 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
   present_submit_proof = previous;
   if (result == NrDeclineReason::kCount && proof.accepted) {
     ++window->nr_submitted;
-    window->native_motion_read += native_motion;
-    window->native_depth_read += native_depth;
+    window->native_motion_read += evaluated_model && (guide_mask & 4u) != 0;
+    window->native_depth_read += evaluated_model && (guide_mask & 8u) != 0;
     const auto now = SteadyNowNs();
     window->nr_last_submitted_ns.store(now, std::memory_order_relaxed);
     {
       using MotionSource = temporal_backend::MotionSourceDx12;
       std::unique_lock lock(window->native_guides_mutex);
       std::optional<MotionSource> consumed = MotionSource::UNAVAILABLE;
-      if ((guide_mask & 4u) != 0) {
+      if (evaluated_model && (guide_mask & 4u) != 0) {
         consumed = MotionSource::NATIVE;
-      } else if ((guide_mask & 1u) != 0) {
+      } else if (evaluated_model && (guide_mask & 1u) != 0) {
         consumed = (estimated_source != MotionSource::UNAVAILABLE ? std::optional{estimated_source} : std::nullopt);
       }
-      window->nr_motion = {.source = consumed, .observed_ns = now, .configuration = configuration_generation.load()};
+      window->nr_motion = {.source = consumed, .observed_ns = now, .configuration = configuration_generation.load(),
+          .amd_analysis = (consumed == MotionSource::AMD_ESTIMATED ? amd_analysis : temporal_backend::AmdAnalysisUse{})};
     }
     submitted_injections.fetch_add(1, std::memory_order_relaxed);
     window->nr_guide_mask = guide_mask;
@@ -900,7 +916,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
               vulkan_backend::EstimatorApi{.create = module.create, .record = module.record, .commit = module.commit,
                    .destroy = module.destroy, .stage_nvof = module.stage_nvof, .discard_nvof = module.discard_nvof,
                    .record_motion_source = module.record_motion_source, .stage_nvof_tuned = module.stage_nvof_tuned,
-                   .stage_nvof_analysis = module.stage_nvof_analysis},
+                   .stage_nvof_analysis = module.stage_nvof_analysis, .record_amd_flow = module.record_amd_flow},
                native_queue, window->extent, window->format,
                temporal_backend::Shader{.data = __temporal_guides.data(), .size = __temporal_guides.size()}, module.assets.c_str(),
                std::move(window->prepared_interop), UnwrapPresentInteropDevice, amd_settings, analysis_source);
@@ -987,7 +1003,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
         window->estimator_has_nr_or_fg_reader |= nr || fg;
         receipt = window->estimator->Record(source, window->targets, request, import_guides, &native,
             ((nr && estimate_nr) || dlaa_ready) ? +confidence_target : nullptr, window, nvof,
-            dlaa_ready ? +dlaa_motion_target : nullptr);
+            dlaa_ready ? +dlaa_motion_target : nullptr, amd_settings.refinement);
         if (window->dlaa_motion != nullptr
             && receipt.dlaa.guides.motion == reinterpret_cast<VkImage>(window->dlaa_motion->image.handle)) {
           window->dlaa_motion_layout = receipt.dlaa.guides.motion_layout;
@@ -1027,7 +1043,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
         GuardHook([&] {
           edited = RecordPresentNr(window, host_queue, source, nr_guides ? receipt.guides : vulkan_backend::Guides{},
                                     plan, nr_guides && receipt.native_motion, nr_guides && receipt.native_depth,
-                                    before_effects, receipt.motion_source);
+                                    before_effects, receipt.motion_source, receipt.amd_analysis);
         });
       }
       prepared.source = source;
@@ -1163,6 +1179,8 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
         owner.dlaa_reported_write |= first_write;
       }
       owner.dlaa_receipt = receipt;
+      owner.dlaa_amd_analysis = (receipt.accepted_ns > 0 ? item.frame.guides.dlaa.amd_analysis
+          : temporal_backend::AmdAnalysisUse{});
     }
     if (announce) {
       GuardHook([&] {
@@ -1237,6 +1255,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
     std::unique_lock lock(window->native_guides_mutex);
     window->dlaa_receipt = (prepared.dlaa.has_value() ? PresentDlaaReceipt{.status = prepared.dlaa->status}
                                                     : PresentDlaaReceipt{});
+    window->dlaa_amd_analysis = {};
   }
   bool waits_consumed = upstream == nullptr && prepared.waits_consumed;
   auto generated = vulkan_backend::Generated{};
@@ -1308,8 +1327,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
           && receipt.dx12.source_generation == source.source_epoch
           && receipt.dx12.source_sequence == source.source_sequence;
       window->motion_source = (has_motion ? receipt.motion_source : MotionSourceDx12::UNAVAILABLE);
-      window->amd_analysis = (window->motion_source == MotionSourceDx12::AMD_ESTIMATED
-          ? receipt.amd_analysis : temporal_backend::AmdAnalysisUse{});
+      window->amd_analysis = receipt.amd_analysis;
       window->motion_observed_ns = now;
       if (prepared.nvof_requested
           && (receipt.nvof.reason != nullptr || receipt.nvof.result != temporal_backend::Result::UNSUPPORTED)) {
@@ -1355,7 +1373,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
             && receipt.dx12.source_sequence == source.source_sequence
             && receipt.motion_source != MotionSource::UNAVAILABLE) {
           window->fg_motion = {.source = receipt.motion_source, .observed_ns = now,
-                               .configuration = configuration_generation.load()};
+                               .configuration = configuration_generation.load(), .amd_analysis = receipt.amd_analysis};
         } else if (!fg) {
           window->fg_motion = {.source = MotionSource::UNAVAILABLE, .observed_ns = now,
                                .configuration = configuration_generation.load()};
@@ -1544,6 +1562,7 @@ inline const vulkan_backend::Services PRESENT_SERVICES{
                 CollectDisabledVulkanDlaa(window.get(), queue);
                 std::unique_lock lock(window->native_guides_mutex);
                 window->dlaa_receipt = {};
+                window->dlaa_amd_analysis = {};
               }
             }
           }

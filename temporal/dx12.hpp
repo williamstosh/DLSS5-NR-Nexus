@@ -11,11 +11,16 @@
 #include <bit>
 #include <chrono>
 #include <memory>
+#include <new>
 #include <optional>
 #include <ranges>
 #include <vector>
 
 #include "../temporal_backend_api.hpp"
+#include "amd_flow_guides.h"
+#include "amd_flow_plan.hpp"
+#include "amd_flow_search.h"
+#include "amd_flow_status.hpp"
 #include "depth_worker.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "dev_xefg_stage_timing.hpp"
@@ -76,6 +81,152 @@ struct Surface {
   }
 };
 
+struct AmdFlowWorkspace {
+  static constexpr uint32_t SEARCH_SRV_COUNT = 6;
+  static constexpr uint32_t SEARCH_UAV_COUNT = 3;
+  static constexpr uint32_t MAX_SEARCH_PASSES = 9;
+  struct SearchConstants {
+    AnalysisExtent analysis_extent, output_extent;
+    uint32_t mode = 0, level = 0, parent_step = 0, window_stride = 0;
+    AnalysisExtent parent_extent, source_extent;
+  };
+  static_assert(sizeof(SearchConstants) == 12 * sizeof(uint32_t));
+
+  AmdFlowPlan plan;
+  ComPtr<ID3D12RootSignature> search_root, guides_root;
+  ComPtr<ID3D12PipelineState> search_pipeline, guides_pipeline;
+  ComPtr<ID3D12DescriptorHeap> descriptors;
+  std::array<Surface, 4> pyramid;
+  std::array<std::array<Surface, 2>, 5> seeds;
+  camera::FrameId recording;
+  ComPtr<ID3D12Fence> last_use_fence;
+  uint64_t last_use_value = 0;
+
+  AmdFlowFallback Initialize(ID3D12Device* device) {
+    const auto create_pipeline = [&](uint32_t srv_count, uint32_t uav_count, uint32_t constants,
+                                       Shader shader, ID3D12RootSignature** root, ID3D12PipelineState** pipeline) {
+      const D3D12_DESCRIPTOR_RANGE ranges[]{
+          {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = srv_count},
+          {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV, .NumDescriptors = uav_count}};
+      D3D12_ROOT_PARAMETER parameters[3]{};
+      parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+      parameters[0].Constants = {.ShaderRegister = 0, .Num32BitValues = constants};
+      for (uint32_t index = 0; index < 2; ++index) {
+        parameters[index + 1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        parameters[index + 1].DescriptorTable = {.NumDescriptorRanges = 1, .pDescriptorRanges = &ranges[index]};
+      }
+      const D3D12_STATIC_SAMPLER_DESC sampler{.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+          .AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP, .AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+          .AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP, .MaxLOD = D3D12_FLOAT32_MAX};
+      const D3D12_ROOT_SIGNATURE_DESC signature{.NumParameters = 3, .pParameters = parameters,
+                                                .NumStaticSamplers = 1, .pStaticSamplers = &sampler};
+      ComPtr<ID3DBlob> blob;
+      auto status = D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr);
+      if (FAILED(status)) return status;
+      status = device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(root));
+      if (FAILED(status)) return status;
+      const D3D12_COMPUTE_PIPELINE_STATE_DESC description{.pRootSignature = *root,
+          .CS = {.pShaderBytecode = shader.data, .BytecodeLength = shader.size}};
+      return device->CreateComputePipelineState(&description, IID_PPV_ARGS(pipeline));
+    };
+    auto status = create_pipeline(SEARCH_SRV_COUNT, SEARCH_UAV_COUNT, sizeof(SearchConstants) / 4,
+        {.data = __amd_flow_search.data(), .size = __amd_flow_search.size()},
+        search_root.GetAddressOf(), search_pipeline.GetAddressOf());
+    if (SUCCEEDED(status)) {
+      status = create_pipeline(21, 6, 36, {.data = __amd_flow_guides.data(), .size = __amd_flow_guides.size()},
+                               guides_root.GetAddressOf(), guides_pipeline.GetAddressOf());
+    }
+    if (FAILED(status)) {
+      return (status == E_OUTOFMEMORY ? AmdFlowFallback::RESOURCES_UNAVAILABLE : AmdFlowFallback::SHADER_UNAVAILABLE);
+    }
+    const D3D12_DESCRIPTOR_HEAP_DESC heap{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        .NumDescriptors = RING_SIZE * MAX_SEARCH_PASSES * (SEARCH_SRV_COUNT + SEARCH_UAV_COUNT),
+        .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    if (FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&descriptors)))) return AmdFlowFallback::RESOURCES_UNAVAILABLE;
+    for (uint32_t index = 0; index <= plan.coarsest; ++index) {
+      const auto& level = plan.levels[index];
+      if (index != 0 && !pyramid[index - 1].Create(device, level.extent.width, level.extent.height, DXGI_FORMAT_R16G16_FLOAT, true)) {
+        return AmdFlowFallback::RESOURCES_UNAVAILABLE;
+      }
+      for (auto& seed : seeds[index]) {
+        if (!seed.Create(device, level.windows.width, level.windows.height, DXGI_FORMAT_R16G16B16A16_FLOAT, true)) {
+          return AmdFlowFallback::RESOURCES_UNAVAILABLE;
+        }
+      }
+    }
+    return AmdFlowFallback::NONE;
+  }
+
+  void Record(ID3D12Device* device, const FrameDx12& frame, uint32_t descriptor_size,
+              ID3D12Resource* current, ID3D12Resource* previous, ID3D12Resource* scene) {
+    auto* commands = frame.commands;
+    ID3D12DescriptorHeap* heaps[]{descriptors.Get()};
+    commands->SetDescriptorHeaps(1, heaps);
+    commands->SetComputeRootSignature(search_root.Get());
+    commands->SetPipelineState(search_pipeline.Get());
+    auto cpu = descriptors->GetCPUDescriptorHandleForHeapStart();
+    auto gpu = descriptors->GetGPUDescriptorHandleForHeapStart();
+    const auto stride = descriptor_size * (SEARCH_SRV_COUNT + SEARCH_UAV_COUNT);
+    const auto start = frame.slot * MAX_SEARCH_PASSES * stride;
+    cpu.ptr += start;
+    gpu.ptr += start;
+    const auto dispatch = [&](const SearchConstants& settings, ID3D12Resource* luma, std::array<Surface, 2>* parent,
+                                const std::array<Surface*, SEARCH_UAV_COUNT>& destinations) {
+      const std::array sources{current, previous, luma, (parent != nullptr ? (*parent)[0].texture.Get() : nullptr),
+          (parent != nullptr ? (*parent)[1].texture.Get() : nullptr), scene};
+      constexpr std::array source_formats{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+          DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_UINT};
+      for (uint32_t index = 0; index < sources.size(); ++index) {
+        const D3D12_SHADER_RESOURCE_VIEW_DESC view{.Format = source_formats[index],
+            .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D, .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            .Texture2D = {.MipLevels = 1}};
+        device->CreateShaderResourceView(sources[index], &view, {cpu.ptr + index * descriptor_size});
+      }
+      for (uint32_t index = 0; index < destinations.size(); ++index) {
+        auto* surface = destinations[index];
+        if (surface != nullptr) {
+          surface->Transition(commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC view{.Format = (index == 0 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT),
+                                                    .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
+        device->CreateUnorderedAccessView((surface != nullptr ? surface->texture.Get() : nullptr), nullptr, &view,
+                                          {cpu.ptr + (SEARCH_SRV_COUNT + index) * descriptor_size});
+      }
+      commands->SetComputeRoot32BitConstants(0, sizeof(settings) / 4, &settings, 0);
+      commands->SetComputeRootDescriptorTable(1, gpu);
+      commands->SetComputeRootDescriptorTable(2, {gpu.ptr + SEARCH_SRV_COUNT * descriptor_size});
+      const uint32_t windows_per_group = (settings.mode == 1 ? 1u : 8u);
+      commands->Dispatch((settings.output_extent.width + windows_per_group - 1) / windows_per_group,
+                         (settings.output_extent.height + windows_per_group - 1) / windows_per_group, 1);
+      for (auto* surface : destinations) {
+        if (surface != nullptr) {
+          surface->Transition(commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+      }
+      cpu.ptr += stride;
+      gpu.ptr += stride;
+    };
+    const auto analysis = plan.levels[0].extent;
+    for (uint32_t index = 1; index <= plan.coarsest; ++index) {
+      dispatch({.analysis_extent = analysis, .output_extent = plan.levels[index].extent, .level = 1u << index,
+                .source_extent = plan.levels[index - 1].extent},
+               (index > 1 ? pyramid[index - 2].texture.Get() : nullptr), nullptr, {&pyramid[index - 1], nullptr, nullptr});
+    }
+    for (uint32_t remaining = plan.coarsest + 1; remaining != 0; --remaining) {
+      const auto index = remaining - 1;
+      const bool coarse = index == plan.coarsest;
+      const auto& child = plan.levels[index];
+      const auto& parent = plan.levels[coarse ? index : index + 1];
+      dispatch({.analysis_extent = analysis, .output_extent = child.windows, .mode = (coarse ? 1u : 2u),
+                .level = 1u << index, .parent_step = parent.step, .window_stride = child.step,
+                .parent_extent = parent.windows, .source_extent = child.extent},
+               (index != 0 ? pyramid[index - 1].texture.Get() : nullptr), (coarse ? nullptr : &seeds[index + 1]),
+               {nullptr, &seeds[index][0], &seeds[index][1]});
+    }
+    recording = {frame.source_generation, frame.source_sequence};
+  }
+};
+
 struct Output {
   Surface motion;
   Surface depth;
@@ -86,6 +237,9 @@ struct Output {
   ComPtr<ID3D12Resource> body_readback;
   ComPtr<ID3D12Fence> feedback_fence;
   uint64_t feedback_value = 0, feedback_generation = 0, feedback_sequence = 0;
+  AmdFlowStatusSlot amd_status;
+  AmdFlowReceiptDx12 amd_flow;
+  MotionSourceDx12 motion_source = MotionSourceDx12::UNAVAILABLE;
   std::shared_ptr<Anchor> anchor;
   bool media_anchor = false;
 };
@@ -128,6 +282,11 @@ struct Context {
   std::array<Surface, 2> analysis_color;
   Surface scene_change;
   std::array<Output, RING_SIZE> outputs;
+  std::unique_ptr<AmdFlowWorkspace> amd_workspace;
+  AmdFlowFallback amd_setup_failure = AmdFlowFallback::NONE;
+  camera::FrameId amd_retry_frame;
+  ComPtr<ID3D12Fence> amd_retry_fence;
+  uint64_t amd_retry_value = 0;
   std::array<std::shared_ptr<Anchor>, RING_SIZE> pending_anchors;
   std::shared_ptr<AnchorWorker> anchor_worker;
   std::shared_ptr<CurrentDepthModel> current_depth;
@@ -166,6 +325,8 @@ struct Context {
   uint32_t previous_camera_transfer = 0;
   camera::FrameId camera_resource_mismatch;
   std::optional<std::array<float, 2>> previous_jitter;
+  std::array<float, 4> previous_visible{};
+  DXGI_COLOR_SPACE_TYPE previous_color_space = DXGI_COLOR_SPACE_CUSTOM;
   std::array<OutputDx12, RING_SIZE> receipts{};
   std::unique_ptr<NvofMotionStage> nvof_motion;
   struct NvofWorkset {
@@ -659,6 +820,16 @@ struct Context {
     }
   }
   void Commit(const SubmittedDx12& submitted) {
+    const camera::FrameId frame_id{submitted.source_generation, submitted.source_sequence};
+    if (amd_workspace != nullptr && amd_workspace->recording == frame_id) {
+      amd_workspace->last_use_fence = submitted.fence;
+      amd_workspace->last_use_value = submitted.value;
+      amd_workspace->recording = {};
+    }
+    if (amd_retry_frame == frame_id) {
+      amd_retry_fence = submitted.fence;
+      amd_retry_value = submitted.value;
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (standalone_estimates[submitted.slot] != nullptr) {
       standalone_estimates[submitted.slot]->timing.Submitted(
@@ -681,6 +852,10 @@ struct Context {
       nvof_motion->Commit(submitted);
     }
     auto& output = outputs[submitted.slot];
+    if (output.amd_flow.product_id != 0 && output.amd_flow.source_generation == submitted.source_generation
+        && output.amd_flow.source_sequence == submitted.source_sequence) {
+      output.amd_status.Commit(submitted);
+    }
     if (output.feedback_generation == submitted.source_generation && output.feedback_sequence == submitted.source_sequence) {
       output.feedback_fence = submitted.fence;
       output.feedback_value = submitted.value;
@@ -710,7 +885,8 @@ struct Context {
 
 
   Result Record(const FrameDx12& input, OutputDx12* result, const MediaTicketDx12* confirmed_media = nullptr,
-                MotionSourceDx12* motion_source = nullptr) {
+                MotionSourceDx12* motion_source = nullptr, AmdFlowRefinement refinement = AmdFlowRefinement::STANDARD,
+                AmdFlowReceiptDx12* flow_receipt = nullptr) {
     const bool prepare_standalone = std::exchange(standalone_estimate_requested, false);
     if (motion_source != nullptr) *motion_source = MotionSourceDx12::UNAVAILABLE;
     if (input.commands == nullptr || input.color == nullptr || input.slot >= RING_SIZE) return Result::INVALID_INPUT;
@@ -785,11 +961,22 @@ struct Context {
     if (native_depth_view == DXGI_FORMAT_UNKNOWN) return Result::INVALID_INPUT;
     if (input.source_generation == 0 || input.source_sequence == 0) return Result::INVALID_INPUT;
     if (input.source_generation == generation && input.source_sequence == sequence) {
-      for (const auto& receipt : receipts) {
-        if (receipt.source_generation == generation && receipt.source_sequence == sequence) {
-          *result = receipt;
-          return receipt.result;
+      const auto& receipt = receipts[previous_slot];
+      if (receipt.source_generation == generation && receipt.source_sequence == sequence) {
+        *result = receipt;
+        const auto& cached = outputs[previous_slot];
+        if (motion_source != nullptr && (receipt.motion_ready || (flow_receipt != nullptr
+            && cached.amd_flow.write_status == AmdFlowWriteStatus::WARMING))) {
+          *motion_source = cached.motion_source;
         }
+        if (flow_receipt != nullptr) {
+          *flow_receipt = cached.amd_flow;
+          const auto status = ReadAmdFlowWriteStatus(flow_receipt->product_id);
+          if (status != AmdFlowWriteStatus::UNKNOWN) {
+            flow_receipt->write_status = status;
+          }
+        }
+        return receipt.result;
       }
       return Result::INVALID_INPUT;
     }
@@ -832,6 +1019,25 @@ struct Context {
         ? &nvof_motion->products[input.slot] : nullptr);
     const bool use_nvof = (native_motion == nullptr && staged_nvof != nullptr
         && (staged_nvof->result == Result::READY || staged_nvof->result == Result::WARMING));
+    const bool amd_requested = native_motion == nullptr && !use_nvof && refinement == AmdFlowRefinement::HIGH;
+    AmdFlowReceiptDx12 amd_flow;
+    if (native_motion == nullptr && !use_nvof) {
+      amd_flow = {.requested = refinement, .source_generation = input.source_generation,
+                  .source_sequence = input.source_sequence, .grid = {.width = analysis_width, .height = analysis_height}};
+    }
+    auto& flow_status = outputs[input.slot].amd_status;
+    flow_status.Invalidate();
+    if (!amd_requested && flow_status.readback != nullptr) {
+      // Record can only reuse a slot after the caller's last reader retires.
+      flow_status.readback.Reset();
+    }
+    if (!amd_requested && amd_workspace != nullptr && amd_workspace->recording == camera::FrameId{}
+        && amd_workspace->last_use_fence != nullptr) {
+      const auto complete = amd_workspace->last_use_fence->GetCompletedValue();
+      if (complete != UINT64_MAX && complete >= amd_workspace->last_use_value) {
+        amd_workspace.reset();
+      }
+    }
     const bool reset = input.reset || generation != input.source_generation || sequence == 0
                        || input.source_sequence != sequence + 1 || nvof_was_used != use_nvof;
     auto& estimated_slot = standalone_estimates[input.slot];
@@ -989,6 +1195,7 @@ struct Context {
     const float scale_y = (model_height != 0 ? visible_height * fit_scale / model_height : 1.f);
     Constants constants{depth_width, depth_height, analysis_width, analysis_height, 0, 0, transfer_function, depth_history_valid ? 1u : 0u, model_width, model_height, chain_count, use_anchor ? 1u : 0u, scale_x, scale_y, (1.f - scale_x) * 0.5f, (1.f - scale_y) * 0.5f, {input.motion_view_scale_x, input.motion_view_scale_y, input.motion_view_offset_x, input.motion_view_offset_y}, {input.motion_to_uv_x, input.motion_to_uv_y}, native_motion != nullptr ? 1u : 0u, input.native_depth != nullptr ? 1u : 0u, {input.depth_view_scale_x, input.depth_view_scale_y, input.depth_view_offset_x, input.depth_view_offset_y}, {input.native_depth_inverted ? 1u : 0u, std::bit_cast<uint32_t>(jitter_delta[0]), std::bit_cast<uint32_t>(jitter_delta[1]), 0u}, {visible[0], visible[1], visible[2], visible[3]}};
     StandaloneEstimateSlot* current_estimate = nullptr;
+    AmdFlowWorkspace* active_amd_workspace = nullptr;
     Constants current_depth_constants{};
     const auto bind = [&](uint32_t mode, uint32_t page, ID3D12GraphicsCommandList* commands = nullptr) {
       if (commands == nullptr) {
@@ -1050,6 +1257,13 @@ struct Context {
         }
         device->CreateShaderResourceView(sources[index], &view, cpu(index));
       }
+      const bool high_quality = (mode == 1 && active_amd_workspace != nullptr);
+      if (high_quality) {
+        const D3D12_SHADER_RESOURCE_VIEW_DESC seed_view{.Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+            .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D, .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            .Texture2D = {.MipLevels = 1}};
+        device->CreateShaderResourceView(active_amd_workspace->seeds[0][0].texture.Get(), &seed_view, cpu(20));
+      }
       std::array<ID3D12Resource*, 6> destinations{};
       if (mode == 0) destinations[0] = analyzed.texture.Get();
       if (mode == 1 || mode == 6) {
@@ -1078,8 +1292,8 @@ struct Context {
       }
       ID3D12DescriptorHeap* heaps[]{descriptors.Get()};
       commands->SetDescriptorHeaps(1, heaps);
-      commands->SetComputeRootSignature(root.Get());
-      commands->SetPipelineState(pipeline.Get());
+      commands->SetComputeRootSignature(high_quality ? active_amd_workspace->guides_root.Get() : root.Get());
+      commands->SetPipelineState(high_quality ? active_amd_workspace->guides_pipeline.Get() : pipeline.Get());
       pass.mode = mode;
       pass.width = depth_width;
       pass.height = depth_height;
@@ -1123,8 +1337,73 @@ struct Context {
     } else {
       ready = (native_motion != nullptr ? native_ready : flow_sources > 6);
       constants.warmed = ready ? 1u : 0u;
+      if (amd_requested && ready) {
+        if (visible != previous_visible || input.color_space != previous_color_space) {
+          amd_flow.fallback = AmdFlowFallback::SOURCE_CHANGED;
+        } else if (cropped && !SupportsAmdFlowCrop(amd_flow.grid, {width, height}, {input.visible_width, input.visible_height})) {
+          amd_flow.fallback = AmdFlowFallback::UNSUPPORTED_GEOMETRY;
+        } else if (amd_workspace == nullptr) {
+          const auto plan = PlanAmdFlow(amd_flow.grid, {.width = depth_width, .height = depth_height});
+          amd_flow.fallback = plan.fallback;
+          if (amd_flow.fallback == AmdFlowFallback::NONE) {
+            if (amd_setup_failure == AmdFlowFallback::RESOURCES_UNAVAILABLE) {
+              // The same producer fence covers the work in flight at failure.
+              const auto retired = (amd_retry_fence != nullptr ? amd_retry_fence->GetCompletedValue() : 0);
+              const bool aged = (amd_retry_frame.epoch != input.source_generation
+                  || (input.source_sequence > amd_retry_frame.sequence
+                      && input.source_sequence - amd_retry_frame.sequence >= RING_SIZE));
+              if (aged && retired != UINT64_MAX && retired >= amd_retry_value) {
+                amd_setup_failure = AmdFlowFallback::NONE;
+                amd_retry_fence.Reset();
+                amd_retry_frame = {};
+                amd_retry_value = 0;
+              }
+            }
+            if (amd_setup_failure == AmdFlowFallback::NONE) {
+              auto workspace = std::unique_ptr<AmdFlowWorkspace>(new (std::nothrow) AmdFlowWorkspace{});
+              amd_setup_failure = (workspace != nullptr ? AmdFlowFallback::NONE : AmdFlowFallback::RESOURCES_UNAVAILABLE);
+              if (workspace != nullptr) {
+                workspace->plan = plan;
+                amd_setup_failure = workspace->Initialize(device.Get());
+                if (amd_setup_failure == AmdFlowFallback::NONE) {
+                  amd_workspace = std::move(workspace);
+                }
+              }
+              if (amd_setup_failure == AmdFlowFallback::RESOURCES_UNAVAILABLE) {
+                amd_retry_frame = {input.source_generation, input.source_sequence};
+              }
+            }
+            amd_flow.fallback = amd_setup_failure;
+          }
+        }
+        if (amd_flow.fallback == AmdFlowFallback::NONE && amd_workspace != nullptr) {
+          active_amd_workspace = amd_workspace.get();
+          active_amd_workspace->Record(device.Get(), input, descriptor_size, analyzed.texture.Get(), analyzed_previous.texture.Get(),
+                                       scene_change.texture.Get());
+          amd_flow.actual = AmdFlowRefinement::HIGH;
+        }
+      }
       bind(native_motion != nullptr ? 6u : 1u, 1);
       input.commands->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
+      if (amd_requested) {
+        if (ready) {
+          amd_flow.product_id = output.amd_status.Begin(device.Get());
+          if (amd_flow.product_id != 0) {
+            scene_change.Transition(input.commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            const D3D12_TEXTURE_COPY_LOCATION source{.pResource = scene_change.texture.Get(),
+                .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0};
+            const D3D12_TEXTURE_COPY_LOCATION target{.pResource = output.amd_status.readback.Get(),
+                .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                .PlacedFootprint = {.Footprint = {.Format = DXGI_FORMAT_R32_UINT, .Width = 1, .Height = 1,
+                    .Depth = 1, .RowPitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT}}};
+            const D3D12_BOX history_bits{1, 0, 0, 2, 1, 1};
+            input.commands->CopyTextureRegion(&target, 0, 0, 0, &source, &history_bits);
+            scene_change.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+          }
+        } else {
+          amd_flow.write_status = AmdFlowWriteStatus::WARMING;
+        }
+      }
     }
     // Learned depth uses the selected motion provider to reproject its history.
     constants.warmed = ready ? 1u : 0u;
@@ -1338,10 +1617,16 @@ struct Context {
     nvof_was_used = use_nvof;
     previous_source = current_source;
     previous_slot = input.slot;
-    if (motion_source != nullptr && ready) {
-      *motion_source = (native_motion != nullptr ? MotionSourceDx12::NATIVE
-                        : use_nvof              ? MotionSourceDx12::NV_ESTIMATED
-                                                : MotionSourceDx12::AMD_ESTIMATED);
+    previous_visible = visible;
+    previous_color_space = input.color_space;
+    output.motion_source = (native_motion != nullptr ? MotionSourceDx12::NATIVE
+                            : use_nvof ? MotionSourceDx12::NV_ESTIMATED : MotionSourceDx12::AMD_ESTIMATED);
+    output.amd_flow = amd_flow;
+    if (motion_source != nullptr && (ready || (amd_requested && flow_receipt != nullptr))) {
+      *motion_source = output.motion_source;
+    }
+    if (flow_receipt != nullptr) {
+      *flow_receipt = output.amd_flow;
     }
     *result = {.result = (ready ? Result::READY : Result::WARMING), .motion = output.motion.texture.Get(), .depth = output.depth.texture.Get(), .confidence = output.confidence.texture.Get(), .source_color = current.texture.Get(), .source_generation = generation, .source_sequence = sequence, .dispatched_sources = dispatched_sources, .width = depth_width, .height = depth_height, .motion_ready = ready, .depth_ready = depth_ready};
     output.media_anchor = media_anchor && use_anchor;

@@ -755,6 +755,40 @@ int main(int argc, char** argv) {
         }
         return result;
       };
+      {
+        const char* refinement_key = runtime::kSetAmdFlowRefinement.key;
+        runtime::kSetAmdFlowRefinement.Commit(1.f);
+        auto saved = adapter::Capture(presets::Scope::QUALITY, {{"name", "AMD refinement"}});
+        Check(saved.settings.value(refinement_key, 0u) == 1u && Read(refinement_key) == "1",
+              "High quality is saved to INI and captured in a Quality preset");
+        const auto preview_import = [&](const presets::Document& document) {
+          std::string error;
+          Check(presets::Parse(presets::Serialize(document), &adapter::worker.document, &error), "read AMD refinement preset");
+          adapter::worker.job = adapter::Job::PARSE;
+          adapter::worker.ready = true;
+          adapter::Pump();
+        };
+        preview_import(saved);
+        Check(adapter::preview.settings.value(refinement_key, 0u) == 1u, "preset import keeps explicit High quality");
+        std::string error;
+        Check(adapter::Apply({.scope = presets::Scope::QUALITY}, false, false, &error)
+                  && adapter::ReadSetting(refinement_key) == 1u,
+              "a partial settings transaction keeps the current refinement");
+        for (const auto& settings : {Json::object(), Json{{refinement_key, 2u}}, Json{{refinement_key, "1"}}}) {
+          preview_import({.scope = presets::Scope::QUALITY, .settings = settings});
+          const auto row = std::ranges::find_if(adapter::rows, [&](const auto& item) { return item.key == refinement_key; });
+          Check(row != adapter::rows.end() && row->apply && row->before == 1u && row->after == 0u && Read(refinement_key) == "1",
+                "missing or invalid imported refinement previews Standard before writing");
+          Check(adapter::Apply(adapter::preview, false, true, &error) && Read(refinement_key) == "0"
+                    && adapter::ReadSetting(refinement_key) == 0u,
+                "applying an old or invalid preset replaces the live High quality choice with Standard");
+          Check(adapter::Undo(&error) && adapter::ReadSetting(refinement_key) == 1u,
+                "undo restores the previous High quality choice");
+        }
+        runtime::kSetAmdFlowRefinement.Commit(0.f);
+        adapter::have_preview = false;
+        adapter::Navigate(0);
+      }
       const auto effect_name = [](runtime::SettingEffect effect) {
         switch (effect) {
           case runtime::SettingEffect::kNone: return "none";

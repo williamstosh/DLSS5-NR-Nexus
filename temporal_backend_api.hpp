@@ -23,6 +23,7 @@ constexpr bool ValidFixedAnalysisWidth(uint32_t width, bool allow_preset = false
 }
 
 enum class AmdAnalysisQuality : uint8_t { STANDARD, FINE };
+enum class AmdFlowRefinement : uint32_t { STANDARD, HIGH };
 
 // Application-side sampling policies, not FidelityFX SDK quality presets.
 enum class AmdAnalysisSize : uint8_t { PRESET, HALF_SOURCE, ORIGINAL_SOURCE, FIXED_WIDTH, SOURCE_SCALE };
@@ -32,6 +33,7 @@ struct AmdAnalysisSettings {
   AmdAnalysisSize size = AmdAnalysisSize::PRESET;
   uint32_t width_limit = 0;
   uint32_t scale_percent = 50;
+  AmdFlowRefinement refinement = AmdFlowRefinement::STANDARD;
   bool operator==(const AmdAnalysisSettings&) const = default;
 };
 
@@ -277,21 +279,43 @@ struct OutputDx12 {
 };
 
 enum class MotionSourceDx12 : uint32_t { UNAVAILABLE, NATIVE, AMD_ESTIMATED, NV_ESTIMATED };
+enum class AmdFlowFallback : uint32_t {
+  NONE, COMPANION_UNAVAILABLE, UNSUPPORTED_GEOMETRY, WORK_BUDGET,
+  SHADER_UNAVAILABLE, RESOURCES_UNAVAILABLE, ANALYSIS_UNAVAILABLE, SOURCE_CHANGED
+};
+enum class AmdFlowWriteStatus : uint32_t { UNKNOWN, WARMING, SCENE_CHANGE, WRITTEN };
+
+struct AmdFlowReceiptDx12 {
+  AmdFlowRefinement requested = AmdFlowRefinement::STANDARD;
+  AmdFlowRefinement actual = AmdFlowRefinement::STANDARD;
+  AmdFlowFallback fallback = AmdFlowFallback::NONE;
+  AmdFlowWriteStatus write_status = AmdFlowWriteStatus::UNKNOWN;
+  uint64_t product_id = 0;
+  uint64_t source_generation = 0, source_sequence = 0;
+  AnalysisExtent grid;
+};
+
 struct AmdAnalysisUse {
   AnalysisExtent grid;
   uint32_t x = 0, y = 0, width = 0, height = 0;
+  AmdFlowReceiptDx12 refinement;
 };
 
 inline AmdAnalysisUse ObserveAmdAnalysis(AnalysisExtent grid, AnalysisExtent full, const FrameDx12& source,
-                                          MotionSourceDx12 motion_source, const OutputDx12& delivered) {
-  if (motion_source != MotionSourceDx12::AMD_ESTIMATED || !delivered.motion_ready
-      || delivered.source_generation != source.source_generation || delivered.source_sequence != source.source_sequence) return {};
+                                        MotionSourceDx12 motion_source, const OutputDx12& delivered,
+                                        AmdFlowReceiptDx12 refinement = {}) {
+  if (delivered.source_generation != source.source_generation || delivered.source_sequence != source.source_sequence) return {};
+  const bool exact = refinement.source_generation == source.source_generation
+      && refinement.source_sequence == source.source_sequence && refinement.grid == grid;
+  const bool warming = exact && refinement.requested == AmdFlowRefinement::HIGH
+      && refinement.write_status == AmdFlowWriteStatus::WARMING;
+  if (motion_source != MotionSourceDx12::AMD_ESTIMATED || (!delivered.motion_ready && !warming)) return {};
   const bool cropped = source.visible_width != 0 && source.visible_height != 0
       && source.visible_x < full.width && source.visible_y < full.height
       && source.visible_width <= full.width - source.visible_x && source.visible_height <= full.height - source.visible_y;
   return {.grid = grid, .x = (cropped ? source.visible_x : 0u), .y = (cropped ? source.visible_y : 0u),
           .width = (cropped ? source.visible_width : full.width),
-          .height = (cropped ? source.visible_height : full.height)};
+          .height = (cropped ? source.visible_height : full.height), .refinement = (exact ? refinement : AmdFlowReceiptDx12{})};
 }
 
 using RecordWithMotionSourceDx12Fn = Result (*)(
@@ -360,6 +384,14 @@ struct StagedMediaDx12 {
 using StageMediaDx12Fn = Result (*)(void*, const StageMediaDx12*, StagedMediaDx12*) noexcept;
 using RecordMediaDx12Fn = Result (*)(void*, const FrameDx12*, const MediaTicketDx12*, OutputDx12*) noexcept;
 using RetireMediaDx12Fn = void (*)(void*, uint64_t) noexcept;
+
+// Optional v1 record extension; all v4 frame, output and media layouts are unchanged.
+// Even a STANDARD request returns the recorded receipt on a repeated source.
+using RecordAmdFlowDx12Fn = Result (*)(void*, const FrameDx12*, const MediaTicketDx12*, AmdFlowRefinement,
+                                     OutputDx12*, MotionSourceDx12*, AmdFlowReceiptDx12*) noexcept;
+// A product id refers to one recorded AMD output until its slot is recycled.
+// This reports the GPU write gate only, independently of downstream consumption.
+using ReadAmdFlowStatusDx12Fn = AmdFlowWriteStatus (*)(uint64_t product_id) noexcept;
 
 
 // Optional companion extensions. They do not change the base v4 frame ABI.

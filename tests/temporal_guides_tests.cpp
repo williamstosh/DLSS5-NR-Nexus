@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include <funnel.hpp>
+#include <temporal/amd_flow_plan.hpp>
 #include <temporal/standalone_xefg_camera.hpp>
 #include <temporal/standalone_source_frame.hpp>
 #include <temporal_guides.hpp>
@@ -33,6 +34,60 @@ int main() {
     }
   };
   renodx::addons::dlss5::temporal_backend::standalone_xefg_camera::tests::CheckCameraDepthBoundary(check);
+  {
+    namespace backend = renodx::addons::dlss5::temporal_backend;
+    using backend::AmdFlowFallback;
+    using backend::AmdFlowRefinement;
+    using backend::AmdFlowWriteStatus;
+    using backend::MotionSourceDx12;
+    const auto prior_failures = failures;
+    constexpr backend::AnalysisExtent full{3840, 2160};
+    constexpr backend::AnalysisExtent standard{960, 544};
+    constexpr auto standard_plan = backend::dx12::PlanAmdFlow(standard, full);
+    check(standard_plan.fallback == AmdFlowFallback::NONE && standard_plan.coarsest == 4
+              && standard_plan.levels[0].windows == backend::AnalysisExtent{120, 68},
+          "4K guides admit the standard analysis grid with one seed per eight analysis pixels");
+    constexpr auto half_plan = backend::dx12::PlanAmdFlow({1920, 1080}, full);
+    check(half_plan.fallback == AmdFlowFallback::NONE && half_plan.levels[3].extent.height == 135
+              && half_plan.levels[4].extent.height == 68,
+          "pyramid retains the partial row at half-source 4K");
+    constexpr auto small_plan = backend::dx12::PlanAmdFlow({64, 64}, {256, 128});
+    check(small_plan.fallback == AmdFlowFallback::NONE && small_plan.coarsest == 1,
+          "small grids use the deepest layer with usable search area");
+    check(backend::dx12::PlanAmdFlow(full, full).fallback == AmdFlowFallback::WORK_BUDGET
+              && backend::dx12::PlanAmdFlow(standard, {4096, 2160}).fallback == AmdFlowFallback::WORK_BUDGET
+              && backend::dx12::PlanAmdFlow({32, 32}, {256, 128}).fallback == AmdFlowFallback::UNSUPPORTED_GEOMETRY,
+          "enlarged analysis, full-size guide budget and unsupported geometry fail independently");
+    check(backend::dx12::SupportsAmdFlowCrop({1920, 1080}, full, {3808, 2142})
+              && !backend::dx12::SupportsAmdFlowCrop(standard, full, {832, 2142})
+              && !backend::dx12::SupportsAmdFlowCrop(standard, full, {3808, 512})
+              && backend::dx12::SupportsAmdFlowCrop({256, 128}, {255, 127}, {255, 127}),
+          "fractional footprints may clamp to a texture edge, but cannot cross the active crop");
+    const backend::FrameDx12 source{.source_generation = 5, .source_sequence = 6,
+        .visible_x = 16, .visible_y = 8, .visible_width = 3808, .visible_height = 2142};
+    auto receipt = backend::AmdFlowReceiptDx12{.requested = AmdFlowRefinement::HIGH, .actual = AmdFlowRefinement::HIGH,
+        .product_id = 19, .source_generation = 5, .source_sequence = 6, .grid = standard};
+    auto delivered = backend::OutputDx12{.source_generation = 5, .source_sequence = 6, .motion_ready = true};
+    const auto known = backend::ObserveAmdAnalysis(standard, full, source, MotionSourceDx12::AMD_ESTIMATED, delivered, receipt);
+    check(known.grid == standard && known.x == 16 && known.height == 2142 && known.refinement.product_id == 19,
+          "requested tier follows the matching AMD product and visible area");
+    check(backend::ObserveAmdAnalysis(standard, full, source, MotionSourceDx12::NATIVE, delivered, receipt).grid.width == 0
+              && backend::ObserveAmdAnalysis(standard, full, source, MotionSourceDx12::NV_ESTIMATED, delivered, receipt).grid.width == 0,
+          "native and NVIDIA products do not inherit the AMD receipt");
+    receipt.source_sequence -= 1;
+    check(backend::ObserveAmdAnalysis(standard, full, source, MotionSourceDx12::AMD_ESTIMATED, delivered, receipt)
+              .refinement.product_id == 0,
+          "a different source sequence cannot present a stale HQ product as current");
+    receipt.source_sequence = 6;
+    receipt.write_status = AmdFlowWriteStatus::WARMING;
+    delivered.motion_ready = false;
+    check(backend::ObserveAmdAnalysis(standard, full, source, MotionSourceDx12::AMD_ESTIMATED, delivered, receipt)
+              .refinement.write_status == AmdFlowWriteStatus::WARMING,
+          "an exact warm-up receipt identifies the producer without claiming a motion write");
+    if (failures == prior_failures) {
+      std::cout << "PASS AMD refinement budgets and product attribution\n";
+    }
+  }
   {
     using renodx::addons::dlss5::temporal_backend::StandaloneSourceFrame;
     const StandaloneSourceFrame observed{.frontend = 11, .application_color = 22,

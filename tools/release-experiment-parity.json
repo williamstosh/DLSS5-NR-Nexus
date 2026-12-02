@@ -53,6 +53,39 @@
       ]
     },
     {
+      "id": "amd-flow-refinement",
+      "state": "ready",
+      "intent": ["NRAmdFlowRefinement"],
+      "commands": [],
+      "producer": "The optional companion entry records the requested AMD refinement with the current frame and media ticket.",
+      "consumer": "DXGI and Vulkan observe the refinement attached to the matching AMD motion product.",
+      "success": "Both builds admit the same grids under the work budget and attribute the recorded tier to the same source and producer.",
+      "refusal": "A native, NVIDIA or stale product does not inherit the AMD refinement receipt.",
+      "fallback": "An unsupported geometry, exhausted budget, or missing high-quality resources keeps standard refinement on the available analysis grid.",
+      "sources": [
+        ["dlssnr.hpp", "inline temporal_backend::AmdAnalysisSettings RequestedAmdAnalysisSettings()"],
+        ["temporal_client.hpp", "module->record_amd_flow(native, &frame, ticket, refinement"],
+        ["temporal/vk_estimator.hpp", "api.record_amd_flow(producer, &frame, nullptr, refinement"],
+        ["temporal/backend.cpp", "NexusTemporalRecordAmdFlowDx12("],
+        ["temporal/amd_flow_plan.hpp", "constexpr AmdFlowPlan PlanAmdFlow("],
+        ["shaders/amd_flow_search.cs_6_2.hlsl", "void main("],
+        ["temporal_backend_api.hpp", "inline AmdAnalysisUse ObserveAmdAnalysis("]
+      ],
+      "cases": [
+        {
+          "suite": "temporal-guides",
+          "name": "test",
+          "log": "test",
+          "existingTrace": true,
+          "receipt": "^PASS AMD refinement budgets and product attribution$",
+          "scenarios": ["amd-flow-refinement"],
+          "expect": {
+            "amd-flow-refinement": "^(?<trace>PASS AMD refinement budgets and product attribution)$"
+          }
+        }
+      ]
+    },
+    {
       "id": "temporal-dlaa-ffx-settings",
       "state": "ready",
       "intent": [
@@ -172,7 +205,7 @@
         ["temporal_guides.hpp", "inline Selection Select("],
         ["temporal/media_mf.hpp", "static void STDMETHODCALLTYPE MediaCopyRegion1("],
         ["temporal/media_early_owner.hpp", "inline backend::MediaTicketDx12 Observe("],
-        ["d3d11_bridge.hpp", "source_frame, &slot.temporal_output, &present->temporal_media_ticket, &used_motion_source"],
+        ["d3d11_bridge.hpp", "source_frame, &slot.temporal_output, &present->temporal_media_ticket,"],
         ["temporal_window.hpp", "inline void ObserveTemporalApplication("],
         ["temporal/standalone_source_frame.hpp", "bool Matches("],
         ["temporal/standalone_camera_source.hpp", "FreezeSnapshot("],

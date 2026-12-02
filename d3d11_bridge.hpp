@@ -1654,7 +1654,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                       bridge::ScopedD3D11Redirect* redirect,
                       const PresentTarget* present = nullptr,
                       const BridgeSrAttempt* ordered_sr = nullptr,
-                      const fg::xefg::OrdinaryPresentAccess* ordinary_access = nullptr) {
+                      const fg::xefg::OrdinaryPresentAccess* ordinary_access = nullptr,
+                      temporal_backend::AmdAnalysisUse* nr_amd_analysis = nullptr) {
   using bridge::ResourceKey;
   stage_plan::Plan plan;
   {
@@ -2282,8 +2283,9 @@ inline bool RunBridge(ID3D11DeviceContext* context,
             source_frame.color_state = D3D12_RESOURCE_STATE_COMMON;
             transition_guides(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
           }
-          const auto estimated = slot.temporal->Record(
-              source_frame, &slot.temporal_output, &present->temporal_media_ticket, &used_motion_source);
+          temporal_backend::AmdFlowReceiptDx12 amd_flow;
+          const auto estimated = slot.temporal->Record(source_frame, &slot.temporal_output, &present->temporal_media_ticket,
+              &used_motion_source, amd_settings.refinement, &amd_flow);
           const bool estimated_guides = estimated == temporal_backend::Result::READY
               || estimated == temporal_backend::Result::WARMING;
           if (guide_list != nullptr) {
@@ -2311,7 +2313,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           }
           amd_analysis = temporal_backend::ObserveAmdAnalysis(
               slot.temporal->analysis, {.width = slot.temporal->width, .height = slot.temporal->height},
-              source_frame, used_motion_source, slot.temporal_output);
+              source_frame, used_motion_source, slot.temporal_output, amd_flow);
           guides_recorded = estimated_guides;
           if (!estimated_guides) set->temporal.reset();
         }
@@ -2455,6 +2457,10 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       submitted = SUCCEEDED(bridge.queue->Signal(bridge.fence_done12, value));
       if (submitted && slot.temporal != nullptr && slot.temporal->native != nullptr) {
         if (early_guides == nullptr && guide_completion == nullptr) commit_guides(bridge.fence_done12);
+        if (nr_amd_analysis != nullptr && present != nullptr && present->nr_color_write != nullptr
+            && present->nr_color_write->motion_source == temporal_backend::MotionSourceDx12::AMD_ESTIMATED) {
+          *nr_amd_analysis = amd_analysis;
+        }
         if (present != nullptr && present->temporal_delivery != nullptr && slot.temporal_output.source_sequence != 0) {
           auto& published = *present->temporal_delivery;
           published.context = slot.temporal;

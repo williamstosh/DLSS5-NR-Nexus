@@ -458,6 +458,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.temporal_fg_cadence = {};
       stream.temporal_external_input_ns = 0;
       stream.temporal_external_input_owner = {};
+      stream.temporal_external_fg_motion = {};
       stream.temporal_xefg_ui.reset();
       stream.temporal_ffx_pacing.reset();
       stream.temporal_registered_frontend = 0;
@@ -520,6 +521,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     if (!provider_consumer || stream.temporal_external_input_owner != provider_feed) {
       stream.temporal_external_input_ns = 0;
       stream.temporal_external_input_owner = {};
+      stream.temporal_external_fg_motion = {};
     }
     actual.external_input_submitted = stream.temporal_external_input_ns != 0
         && now >= stream.temporal_external_input_ns && now - stream.temporal_external_input_ns < 750'000'000;
@@ -1012,6 +1014,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   if (before_nr) {
     stream.dlaa.owner_attempt = application_attempt.serial;
     stream.dlaa.written = false;
+    stream.prepared_dlaa_amd_analysis = {};
     stream.dlaa.status = {.result = native_dlaa::Result::UNSUPPORTED, .reason = "output_has_no_color_access"};
   }
   if (!stream.temporal_source_new || stream.temporal_source_pending || stream.temporal_delivery.edited) {
@@ -1289,6 +1292,10 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
              standalone_xefg_frontend.load(std::memory_order_acquire)
          && !stream.temporal_media_source.associated ? &kStandaloneCameraShader : nullptr),
         (before_nr ? &edit : nullptr), RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, &read_point, estimate);
+    if (submitted && before_nr && stream.dlaa.written
+        && stream.standalone_guides.HasGuides(frame.source_generation, frame.source_sequence)) {
+      stream.prepared_dlaa_amd_analysis = stream.standalone_guides.amd_analysis;
+    }
     if (native_guides != nullptr && private_guides == nullptr && read_point) {
       native_guides->standalone_readers.emplace_back(std::move(read_point.fence), read_point.value);
     }
@@ -1344,6 +1351,9 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       [&](auto&& deliver) { return fg::xefg::WithOrdinaryPresentCommit(access, deliver); });
   const bool performed_sdk_edit = dlaa.written;
   dlaa.written = result.written;
+  if (result.written && stream.standalone_guides.HasGuides(frame.source_generation, frame.source_sequence)) {
+    stream.prepared_dlaa_amd_analysis = stream.standalone_guides.amd_analysis;
+  }
   if (result.written || !result.guides_submitted || performed_sdk_edit) {
     dlaa.status = result.status;
   }
@@ -1539,7 +1549,7 @@ inline bool PrepareIndependentWindow(
       && (frame->motion == delivery->guides.motion || frame->motion == delivery->standalone_estimate.motion)
       && delivery->motion_source != temporal_backend::MotionSourceDx12::UNAVAILABLE) {
     stream.prepared_fg_motion = {.epoch = frame->source_epoch, .sequence = frame->source_sequence,
-                                 .source = delivery->motion_source};
+                                 .source = delivery->motion_source, .amd_analysis = delivery->amd_analysis};
   }
   return prepared;
 }
@@ -1559,6 +1569,7 @@ inline bool SubmitOptiTemporalFrame(const fg::xefg::SourceTemporalAccess& access
           && stream->second.temporal_external_input_owner == access.Identity()) {
         stream->second.temporal_external_input_ns = 0;
         stream->second.temporal_external_input_owner = {};
+        stream->second.temporal_external_fg_motion = {};
         stream->second.temporal_fg_ui.external_input_submitted = false;
       }
     });
@@ -1624,6 +1635,11 @@ inline bool SubmitOptiTemporalFrame(const fg::xefg::SourceTemporalAccess& access
           && stream->second.temporal_source.pair.current.source.sequence == frame.source_sequence) {
         stream->second.temporal_external_input_ns = SteadyNowNs();
         stream->second.temporal_external_input_owner = access.Identity();
+        stream->second.temporal_external_fg_motion = {
+            .source = (retained.motion_source != temporal_backend::MotionSourceDx12::UNAVAILABLE
+                ? std::optional{retained.motion_source} : std::nullopt),
+            .observed_ns = stream->second.temporal_external_input_ns,
+            .configuration = configuration_generation.load(), .amd_analysis = retained.amd_analysis};
         stream->second.temporal_fg_ui.external_input_submitted = true;
       }
       return true;
@@ -1729,14 +1745,16 @@ inline void PublishIndependentWindowFrame(uintptr_t frontend, uint64_t buffer_ge
     const auto prepared = std::exchange(entry->second.prepared_fg_motion, {});
     using MotionSource = temporal_backend::MotionSourceDx12;
     std::optional<MotionSource> motion;
+    temporal_backend::AmdAnalysisUse amd_analysis;
     if (actual.first_color_read_submitted && actual.generation_scheduled
         && prepared.epoch == receipt.source_epoch && prepared.sequence == receipt.source_sequence) {
       motion = prepared.source;
+      amd_analysis = prepared.amd_analysis;
     } else if (result == S_OK && status == WindowResult::DISABLED) {
       motion = MotionSource::UNAVAILABLE;
     }
     entry->second.temporal_fg_motion = {.source = motion, .observed_ns = now,
-                                        .configuration = configuration_generation.load()};
+                                        .configuration = configuration_generation.load(), .amd_analysis = amd_analysis};
     if (result == S_OK && status == WindowResult::DISABLED) actual.enabled = false;
     else if (actual.first_color_read_submitted || actual.generation_scheduled) actual.enabled = true;
     entry->second.temporal_fg_status = status;

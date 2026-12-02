@@ -2384,7 +2384,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                                  capability::Input input,
                                  reshade::api::command_list* immediate = nullptr,
                                  PresentGuideEvidence present_guides = {},
-                                 std::optional<temporal_backend::MotionSourceDx12> nr_motion_source = std::nullopt) {
+                                 std::optional<temporal_backend::MotionSourceDx12> nr_motion_source = std::nullopt,
+                                 bool* evaluated_model = nullptr) {
+  if (evaluated_model != nullptr) {
+    *evaluated_model = false;
+  }
   using namespace reshade::api;
   command_list* cmd = immediate;
   if (cmd == nullptr) {
@@ -3602,6 +3606,9 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     configuration_facts.geometry = geometry;
     configuration_facts.group = group;
     configuration_facts.recorded_passes = recorded_passes;
+  }
+  if (evaluated_model != nullptr) {
+    *evaluated_model = (recorded_passes != 0);
   }
   const uint64_t count = nr_evaluates.fetch_add(1, std::memory_order_relaxed) + 1;
   ++successful_evaluations;

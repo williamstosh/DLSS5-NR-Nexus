@@ -2499,15 +2499,15 @@ inline std::atomic_uint32_t present_guides = defaults::kPresentGuides;
 inline std::atomic_uint32_t independent_fg_enabled{0};
 inline std::atomic_uint32_t native_dlaa_enabled{0};
 inline std::atomic_uint32_t independent_dxgi_backend{0};
-inline constexpr std::array<std::string_view, 22> independent_temporal_parameters{
+inline constexpr std::array<std::string_view, 23> independent_temporal_parameters{
     "NRNativeDlaa", "NRMotionEstimator", "NRAmdAnalysisDetail", "NRAmdAnalysisSize",
-    "NRAmdAnalysisWidth", "NRAmdAnalysisPercent", "NRNvofPreset", "NRNvofOutputGrid",
+    "NRAmdAnalysisWidth", "NRAmdAnalysisPercent", "NRAmdFlowRefinement", "NRNvofPreset", "NRNvofOutputGrid",
     "NRNvofAnalysisWidth", "NRNvofTemporalHints", "NRNvofAnalysisSize", "NRNvofSourcePercent",
     "NRPresentGuides",
     "NRPresentFrames", "NRPresentFgSource", "NRIndependentXeFGFrames", "NRIndependentXeLLOutputFps",
     "NRIndependentFfxSafetyMarginMs", "NRIndependentFfxVariance", "NRIndependentFfxHybridSleep",
     "NRIndependentFfxHybridSpin", "NRIndependentFfxFenceEvent"};
-inline constexpr size_t kMotionPersistenceCount = 13;
+inline constexpr size_t kMotionPersistenceCount = 14;
 struct TemporalParameterSaveState {
   std::optional<double> expected;
   std::optional<double> confirmed;
@@ -2536,6 +2536,7 @@ inline std::atomic_uint32_t amd_analysis_detail{0};
 inline std::atomic_uint32_t amd_analysis_size{0};
 inline std::atomic_uint32_t amd_analysis_width{0};
 inline std::atomic_uint32_t amd_analysis_percent{50};
+inline std::atomic_uint32_t amd_flow_refinement{0};
 inline std::atomic_uint32_t nvof_preset{static_cast<uint32_t>(temporal_backend::NvofQuality::BALANCED)};
 inline std::atomic_uint32_t xefg_interpolations{1};
 inline std::atomic_uint32_t xell_output_fps{0};
@@ -2563,12 +2564,15 @@ inline temporal_backend::AmdAnalysisSettings RequestedAmdAnalysisSettings() {
   // NVOF owns its source lattice. Preserve the compatible standard AMD
   // fallback independently of saved AMD analysis controls.
   if (motion_estimator.load(std::memory_order_relaxed) != 0) return {};
+  using Refinement = temporal_backend::AmdFlowRefinement;
   return {.quality = (amd_analysis_detail.load(std::memory_order_relaxed) == 1
                         ? temporal_backend::AmdAnalysisQuality::FINE
                         : temporal_backend::AmdAnalysisQuality::STANDARD),
           .size = static_cast<temporal_backend::AmdAnalysisSize>(amd_analysis_size.load(std::memory_order_relaxed)),
           .width_limit = amd_analysis_width.load(std::memory_order_relaxed),
-          .scale_percent = amd_analysis_percent.load(std::memory_order_relaxed)};
+          .scale_percent = amd_analysis_percent.load(std::memory_order_relaxed),
+          .refinement = (amd_flow_refinement.load(std::memory_order_relaxed) == static_cast<uint32_t>(Refinement::HIGH)
+                             ? Refinement::HIGH : Refinement::STANDARD)};
 }
 
 inline temporal_backend::NvofOptionDx12 RequestedTemporalNvof() {
@@ -31301,6 +31305,7 @@ inline std::optional<double> ParseIndependentTemporalParameterValue(size_t index
   if (parse.ec != std::errc{} || parse.ptr != end) return {};
   if ((key == "NRAmdAnalysisWidth" || key == "NRNvofAnalysisWidth")
       && !temporal_backend::ValidFixedAnalysisWidth(number, key == "NRAmdAnalysisWidth")) return {};
+  if (key == "NRAmdFlowRefinement" && number > static_cast<uint32_t>(temporal_backend::AmdFlowRefinement::HIGH)) return {};
   if (key == "NRNvofOutputGrid" && !temporal_backend::ValidNvofOutputGrid(number)) return {};
   if (key == "NRIndependentXeFGFrames"
       && (number == 0 || number > ui::independent_fg_panel::kMaxSavedXeFGInterpolations)) return {};
@@ -31698,6 +31703,8 @@ inline constexpr Setting kSetAmdAnalysisWidth{
     "NRAmdAnalysisWidth", &amd_analysis_width, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetAmdAnalysisPercent{
     "NRAmdAnalysisPercent", &amd_analysis_percent, 50u, SettingEffect::kNone};
+inline constexpr Setting kSetAmdFlowRefinement{
+    "NRAmdFlowRefinement", &amd_flow_refinement, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetNvofPreset{
     "NRNvofPreset", &nvof_preset, static_cast<uint32_t>(temporal_backend::NvofQuality::BALANCED), SettingEffect::kNone};
 inline constexpr Setting kSetXeFGInterpolations{"NRIndependentXeFGFrames", &xefg_interpolations, 1u, SettingEffect::kNone};
@@ -32312,7 +32319,7 @@ inline constexpr const Setting* kLookResultSettings[] = {
 inline constexpr const Setting* kHookPointSettings[] = {
     &kSetHookPoint, &kSetPresentGuides, &kSetPresentEncoding,
     &kSetNativeDlaa, &kSetMotionEstimator, &kSetAmdAnalysisDetail, &kSetAmdAnalysisSize,
-    &kSetAmdAnalysisWidth, &kSetAmdAnalysisPercent, &kSetNvofPreset,
+    &kSetAmdAnalysisWidth, &kSetAmdAnalysisPercent, &kSetAmdFlowRefinement, &kSetNvofPreset,
     &kSetNvofOutputGrid, &kSetNvofInputWidth, &kSetNvofTemporalHints, &kSetNvofAnalysisSize, &kSetNvofSourcePercent,
     &kSetPresentWhite, &kSetPresentUiCorrection, &kSetPresentSdrRestorePolicy};
 inline constexpr const Setting* kFrameGenerationSettings[] = {
@@ -33691,6 +33698,7 @@ struct MotionEstimatorObservation {
   std::optional<temporal_backend::MotionSourceDx12> nr_source;
   std::optional<temporal_backend::MotionSourceDx12> fg_source;
   temporal_backend::AmdAnalysisUse amd;
+  temporal_backend::AmdAnalysisUse nr_amd, fg_amd, dlaa_amd;
   temporal_backend::NvofSettingsReceiptDx12 nvof;
   temporal_backend::Result nvof_status = temporal_backend::Result::WARMING;
   std::string nvof_reason;
@@ -33714,6 +33722,9 @@ inline MotionEstimatorObservation ObserveMotionEstimator(reshade::api::effect_ru
     observation.nr_source = present.nr_motion_source;
     observation.fg_source = present.fg_motion_source;
     observation.amd = present.amd_analysis;
+    observation.nr_amd = present.nr_amd_analysis;
+    observation.fg_amd = present.fg_amd_analysis;
+    observation.dlaa_amd = present.dlaa_amd_analysis;
     const auto now = SteadyNowNs();
     if (present.nvof && now >= present.nvof->observed_ns && now - present.nvof->observed_ns < 1'000'000'000) {
       read_nvof(present.nvof->outcome, present.nvof->settings);
@@ -33732,20 +33743,36 @@ inline MotionEstimatorObservation ObserveMotionEstimator(reshade::api::effect_ru
         if (nr.output == output && nr.configuration == configuration && nr.reset_epoch == history_reset_epoch.load()
             && nr.accepted_ns > 0 && now >= nr.accepted_ns && now - nr.accepted_ns <= 750'000'000) {
           observation.nr_source = nr.motion_source;
+          if (observation.nr_source == MotionSourceDx12::AMD_ESTIMATED) {
+            observation.nr_amd = scene.ordinary_nr_amd_analysis;
+          }
         }
         if (scene.temporal_fg_owner) {
           observation.fg_source = scene.temporal_fg_motion.Read(now, configuration);
+          if (observation.fg_source == MotionSourceDx12::AMD_ESTIMATED) {
+            observation.fg_amd = scene.temporal_fg_motion.amd_analysis;
+          }
+        }
+        const auto& dlaa = scene.dlaa;
+        if (dlaa.accepted && dlaa.accepted_ns > 0 && now >= dlaa.accepted_ns && now - dlaa.accepted_ns <= 750'000'000) {
+          observation.dlaa_amd = scene.dlaa_amd_analysis;
         }
         for (const auto* delivery : {&scene.temporal_delivery, &scene.standalone_guides}) {
           if (!delivery->HasGuides(scene.temporal_epoch, scene.temporal_source.pair.current.source.sequence)) continue;
+          if (delivery->amd_analysis.grid.width != 0
+              && (observation.amd.grid.width == 0
+                  || (observation.amd.refinement.write_status == temporal_backend::AmdFlowWriteStatus::WARMING
+                      && delivery->guides.motion_ready))) {
+            observation.amd = delivery->amd_analysis;
+          }
+          if (observation.produced_source != MotionSourceDx12::UNAVAILABLE) continue;
           if (delivery->nvof_settings.supported_grids != 0 || delivery->nvof.reason != nullptr
               || delivery->nvof.result != temporal_backend::Result::UNSUPPORTED) {
             read_nvof(delivery->nvof, delivery->nvof_settings);
           }
-          if (!delivery->guides.motion_ready || delivery->motion_source == MotionSourceDx12::UNAVAILABLE) continue;
-          observation.produced_source = delivery->motion_source;
-          observation.amd = delivery->amd_analysis;
-          break;
+          if (delivery->guides.motion_ready) {
+            observation.produced_source = delivery->motion_source;
+          }
         }
       }
     }
@@ -33753,7 +33780,44 @@ inline MotionEstimatorObservation ObserveMotionEstimator(reshade::api::effect_ru
   return observation;
 }
 
+inline constexpr const char* kAmdFlowRefinementLabels[] = {"Standard refinement", "High quality"};
+
+inline void DrawAmdFlowReceipt(const temporal_backend::AmdFlowReceiptDx12& flow) {
+  using temporal_backend::AmdFlowFallback;
+  using temporal_backend::AmdFlowRefinement;
+  using temporal_backend::AmdFlowWriteStatus;
+  const auto write_status = temporal_backend::client::ReadAmdFlowStatus(flow);
+  const char* status = "Motion write unconfirmed";
+  switch (write_status) {
+    case AmdFlowWriteStatus::UNKNOWN: break;
+    case AmdFlowWriteStatus::WARMING: status = "Warming up AMD optical flow"; break;
+    case AmdFlowWriteStatus::SCENE_CHANGE: status = "Scene change protection"; break;
+    case AmdFlowWriteStatus::WRITTEN: status = "Motion vectors written"; break;
+  }
+  const char* fallback = nullptr;
+  switch (flow.fallback) {
+    case AmdFlowFallback::NONE: break;
+    case AmdFlowFallback::COMPANION_UNAVAILABLE: fallback = "Companion update required"; break;
+    case AmdFlowFallback::UNSUPPORTED_GEOMETRY: fallback = "Analysis area unsupported for refinement"; break;
+    case AmdFlowFallback::WORK_BUDGET: fallback = "Refinement work budget exceeded"; break;
+    case AmdFlowFallback::SHADER_UNAVAILABLE: fallback = "High-quality shader unavailable"; break;
+    case AmdFlowFallback::RESOURCES_UNAVAILABLE: fallback = "High-quality resources unavailable"; break;
+    case AmdFlowFallback::ANALYSIS_UNAVAILABLE: fallback = "Requested analysis grid unavailable"; break;
+    case AmdFlowFallback::SOURCE_CHANGED: fallback = "Source area or domain changed"; break;
+  }
+  ImGui::TextWrapped("%s: %s / %s: %s", ui::Tr("Requested"),
+      ui::Tr(kAmdFlowRefinementLabels[flow.requested == AmdFlowRefinement::HIGH]),
+      ui::Tr(write_status == AmdFlowWriteStatus::WRITTEN ? "Actual algorithm" : "Selected algorithm"),
+      ui::Tr(kAmdFlowRefinementLabels[flow.actual == AmdFlowRefinement::HIGH]));
+  if (fallback != nullptr) {
+    ImGui::TextWrapped("%s · %s", ui::Tr(status), ui::Tr(fallback));
+  } else {
+    ImGui::TextWrapped("%s", ui::Tr(status));
+  }
+}
+
 inline void DrawMotionEstimatorObservation(const MotionEstimatorObservation& observation, bool nvof_selected) {
+  using temporal_backend::AmdFlowRefinement;
   using temporal_backend::MotionSourceDx12;
   const auto source_label = [](std::optional<MotionSourceDx12> motion) {
     if (!motion) return "Unconfirmed";
@@ -33764,18 +33828,31 @@ inline void DrawMotionEstimatorObservation(const MotionEstimatorObservation& obs
       default: return "Not used";
     }
   };
+  const auto draw_source = [&](const char* consumer, std::optional<MotionSourceDx12> motion,
+                               const temporal_backend::AmdAnalysisUse& amd) {
+    if (motion == MotionSourceDx12::AMD_ESTIMATED && amd.grid.width != 0
+        && amd.refinement.requested == AmdFlowRefinement::HIGH) {
+      ImGui::TextWrapped("%s: %s · %u × %u", ui::Tr(consumer), ui::Tr(source_label(motion)), amd.grid.width, amd.grid.height);
+      DrawAmdFlowReceipt(amd.refinement);
+    } else {
+      ImGui::TextWrapped("%s: %s", ui::Tr(consumer), ui::Tr(source_label(motion)));
+    }
+  };
   const bool nr = enabled.load(std::memory_order_relaxed);
   const bool independent = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  const bool dlaa = native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
   ui::RowLabel("Motion vectors");
   ImGui::BeginGroup();
   if (nr) {
-    ImGui::TextWrapped("%s: %s", ui::Tr("Neural Rendering"), ui::Tr(source_label(observation.nr_source)));
+    draw_source("Neural Rendering", observation.nr_source, observation.nr_amd);
   }
   if (independent) {
-    ImGui::TextWrapped("%s: %s", ui::Tr("Independent frame generation"), ui::Tr(source_label(observation.fg_source)));
+    draw_source("Independent frame generation", observation.fg_source, observation.fg_amd);
   }
-  if (!nr && !independent) {
-    ImGui::TextUnformatted(ui::Tr(native_dlaa_enabled.load(std::memory_order_relaxed) != 0 ? "Unconfirmed" : "Not used"));
+  if (dlaa && observation.dlaa_amd.grid.width != 0) {
+    draw_source("DLAA (Estimated Motion)", MotionSourceDx12::AMD_ESTIMATED, observation.dlaa_amd);
+  } else if (!nr && !independent) {
+    ImGui::TextUnformatted(ui::Tr(dlaa ? "Unconfirmed" : "Not used"));
   }
   ImGui::EndGroup();
   if (nvof_selected && !observation.nvof_reason.empty() && observation.nvof_reason != "native_motion_preferred"
@@ -33788,12 +33865,26 @@ inline void DrawMotionEstimatorObservation(const MotionEstimatorObservation& obs
 }
 
 inline void DrawAmdMotionAnalysis(const temporal_backend::AmdAnalysisUse& amd) {
-  if (amd.grid.width != 0) {
-    ui::RowLabel("AMD analysis grid");
-    ImGui::Text("%u × %u", amd.grid.width, amd.grid.height);
-    ui::RowLabel("Active source area");
-    ImGui::Text("%u × %u (+%u, +%u)", amd.width, amd.height, amd.x, amd.y);
+  using temporal_backend::AmdFlowRefinement;
+  const auto& flow = amd.refinement;
+  const bool high_selected = motion_estimator.load(std::memory_order_relaxed) == 0
+      && amd_flow_refinement.load(std::memory_order_relaxed) == static_cast<uint32_t>(AmdFlowRefinement::HIGH);
+  if (amd.grid.width == 0) {
+    if (high_selected) {
+      ui::RowLabel("AMD optical flow output");
+      ImGui::TextUnformatted(ui::Tr("Unconfirmed"));
+    }
+    return;
   }
+  ui::RowLabel("AMD analysis grid");
+  ImGui::Text("%u × %u", amd.grid.width, amd.grid.height);
+  ui::RowLabel("Active source area");
+  ImGui::Text("%u × %u (+%u, +%u)", amd.width, amd.height, amd.x, amd.y);
+  if (flow.requested != AmdFlowRefinement::HIGH && !high_selected) return;
+  ui::RowLabel("AMD optical flow output");
+  ImGui::BeginGroup();
+  DrawAmdFlowReceipt(flow);
+  ImGui::EndGroup();
 }
 
 inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_runtime* runtime) {
@@ -33861,6 +33952,8 @@ inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_
     ToggleSetting(text, kSetNvofTemporalHints, "NVIDIA Optical Flow temporal hints",
         "Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.");
   } else {
+    ChoiceSetting(text, kSetAmdFlowRefinement, "AMD flow refinement", kAmdFlowRefinementLabels,
+        "High quality searches for additional motion matches at the chosen analysis size and can use more GPU time.");
     constexpr const char* kAmdDetails[] = {"Standard analysis", "Fine analysis"};
     ChoiceSetting(text, kSetAmdAnalysisDetail, "AMD analysis detail", kAmdDetails,
         "Fine analyzes a larger motion grid. Standard keeps the original detail and cost.");
@@ -37897,6 +37990,7 @@ inline void LoadConfiguration() {
   uint32_t saved_motion_estimator = 0;
   uint32_t saved_amd_analysis_detail = 0;
   uint32_t saved_amd_analysis_size = 0, saved_amd_analysis_width = 0, saved_amd_analysis_percent = 50;
+  uint32_t saved_amd_flow_refinement = 0;
   uint32_t saved_nvof_preset = static_cast<uint32_t>(temporal_backend::NvofQuality::BALANCED);
   uint32_t saved_nvof_output_grid = 4, saved_nvof_input_width = 960;
   uint32_t saved_nvof_analysis_size = 0, saved_nvof_source_percent = 50;
@@ -38049,6 +38143,7 @@ inline void LoadConfiguration() {
   read_temporal_setting(kSetAmdAnalysisSize, &saved_amd_analysis_size);
   read_temporal_setting(kSetAmdAnalysisWidth, &saved_amd_analysis_width);
   read_temporal_setting(kSetAmdAnalysisPercent, &saved_amd_analysis_percent);
+  read_temporal_setting(kSetAmdFlowRefinement, &saved_amd_flow_refinement);
   read_temporal_setting(kSetNvofPreset, &saved_nvof_preset);
   read_temporal_setting(kSetXeFGInterpolations, &saved_xefg_interpolations);
   read_temporal_setting(kSetXeLLOutputFps, &saved_xell_output_fps);
@@ -38937,6 +39032,7 @@ inline void LoadConfiguration() {
   amd_analysis_width = (temporal_backend::ValidFixedAnalysisWidth(saved_amd_analysis_width, true)
                             ? saved_amd_analysis_width : 0u);
   amd_analysis_percent = std::clamp(saved_amd_analysis_percent, 1u, 100u);
+  amd_flow_refinement = saved_amd_flow_refinement;
   nvof_preset = SanitizeEnumKey(saved_nvof_preset, static_cast<uint32_t>(temporal_backend::NvofQuality::BALANCED),
                                  0u, 2u, kSetNvofPreset.key);
   nvof_output_grid = (temporal_backend::ValidNvofOutputGrid(saved_nvof_output_grid) ? saved_nvof_output_grid : 4u);

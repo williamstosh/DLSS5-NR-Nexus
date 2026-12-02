@@ -647,9 +647,11 @@ struct PresentStream {
   struct PreparedFgMotion {
     uint64_t epoch = 0, sequence = 0;
     std::optional<temporal_backend::MotionSourceDx12> source;
+    temporal_backend::AmdAnalysisUse amd_analysis;
   } prepared_fg_motion;
   int64_t temporal_external_input_ns = 0;
   fg::xefg::SourceTemporalIdentity temporal_external_input_owner;
+  temporal_backend::client::MotionUseReceipt temporal_external_fg_motion;
   fg::xefg::ExternalSourceFrame external_source_frame;
   std::optional<temporal_backend::standalone_xefg_present::Diagnostics> temporal_xefg_ui;
   std::optional<temporal_backend::ffx_pacing::Receipt> temporal_ffx_pacing;
@@ -660,6 +662,9 @@ struct PresentStream {
   std::optional<temporal_backend::WindowResult> temporal_fg_status;
   int64_t temporal_fg_status_ns = 0;
   MonitorDelivery ordinary_monitor_delivery;
+  temporal_backend::AmdAnalysisUse ordinary_nr_amd_analysis;
+  temporal_backend::AmdAnalysisUse prepared_dlaa_amd_analysis;
+  temporal_backend::AmdAnalysisUse dlaa_amd_analysis;
   uint64_t temporal_color_version = 0;
   temporal_backend::client::Delivery temporal_delivery;
   native_dlaa::StreamDx12 dlaa;
@@ -824,6 +829,7 @@ struct OrdinaryPresentOwnerState {
   fg::xefg::OrdinaryPresentAttempt attempt;
   fg::xefg::OrdinaryPresentReceipt receipt;
   MonitorDelivery monitor_color;
+  temporal_backend::AmdAnalysisUse monitor_amd_analysis;
   uint64_t monitor_configuration = 0;
   output_framerate::OutputIdentity output;
   uintptr_t swapchain = 0;
@@ -864,6 +870,7 @@ inline void InvalidateOrdinaryPresentAttemptsLocked(uintptr_t swapchain = 0, boo
       // still belongs to this window until the ordinary Present settles.
       state.receipt = {};
       state.monitor_color = {};
+      state.monitor_amd_analysis = {};
       ++it;
     } else {
       it = ordinary_present_attempts.erase(it);
@@ -967,7 +974,8 @@ inline fg::xefg::OrdinaryPresentAttempt BeginOrdinaryPresentAttempt(
 // Called after the final NR write was submitted to this application's buffer.
 inline void RememberOrdinaryMonitorColor(fg::xefg::OrdinaryPresentAttempt attempt,
                                         const output_framerate::OutputIdentity& output,
-                                        const PresentNrColorWrite& written) {
+                                        const PresentNrColorWrite& written,
+                                        const temporal_backend::AmdAnalysisUse& amd_analysis = {}) {
   if (!attempt || !output || output.view != 0 || written.pass_count == 0) return;
   const auto owner = ordinary_present_attempts.find(reinterpret_cast<const void*>(attempt.owner));
   if (owner == ordinary_present_attempts.end() || owner->second.attempt != attempt
@@ -982,6 +990,8 @@ inline void RememberOrdinaryMonitorColor(fg::xefg::OrdinaryPresentAttempt attemp
           .generation = output.generation, .sequence = attempt.serial, .output_epoch = output.generation,
           .pass_begin = written.pass_begin, .pass_count = written.pass_count},
       .consumer = MonitorConsumer::DXGI, .motion_source = written.motion_source};
+  owner->second.monitor_amd_analysis = (written.motion_source == temporal_backend::MotionSourceDx12::AMD_ESTIMATED
+      ? amd_analysis : temporal_backend::AmdAnalysisUse{});
 }
 
 inline void ObserveOrdinaryPresentEffects(reshade::api::effect_runtime* runtime, bool started) {
@@ -1012,6 +1022,7 @@ inline void EndOrdinaryPresentAttempt(fg::xefg::OrdinaryPresentAttempt attempt, 
           stream != present_streams.end() && stream->second.dlaa.owner_attempt == attempt.serial) {
         auto& dlaa = stream->second.dlaa;
         dlaa.accepted = dlaa.written = false;
+        stream->second.dlaa_amd_analysis = {};
         if (dlaa.output != nullptr) dlaa.output->edit.Reset();
       }
     }
@@ -1047,14 +1058,20 @@ inline void ResolveOrdinaryMonitorColor(fg::xefg::OrdinaryPresentAttempt attempt
   if (stream != present_streams.end() && stream->second.dlaa.owner_attempt == attempt.serial
       && output_framerate::IsCurrentOutput(owner->second.output)) {
     stream->second.dlaa.accepted = stream->second.dlaa.written;
-    if (stream->second.dlaa.accepted) stream->second.dlaa.accepted_ns = SteadyNowNs();
+    stream->second.dlaa_amd_analysis = (stream->second.dlaa.accepted
+        ? stream->second.prepared_dlaa_amd_analysis : temporal_backend::AmdAnalysisUse{});
+    if (stream->second.dlaa.accepted) {
+      stream->second.dlaa.accepted_ns = SteadyNowNs();
+    }
   }
   auto receipt = std::exchange(owner->second.monitor_color, {});
+  const auto amd_analysis = std::exchange(owner->second.monitor_amd_analysis, {});
   if (receipt.consumer == MonitorConsumer::NONE || !output_framerate::IsCurrentOutput(receipt.output)
       || receipt.configuration != configuration_generation.load() || receipt.reset_epoch != history_reset_epoch.load()
       || output_framerate::NativeMode(receipt.output).value_or(0) != 0) return;
   if (stream != present_streams.end()) {
     AcceptMonitorDelivery(&stream->second.ordinary_monitor_delivery, receipt, SteadyNowNs());
+    stream->second.ordinary_nr_amd_analysis = amd_analysis;
   }
 }
 
@@ -4756,10 +4773,12 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       if (target.temporal_xefg_camera) {
         slot->temporal->EnableCamera(kStandaloneCameraShader, &kStandaloneSdkDepthShader);
       }
-      const auto estimated = slot->temporal->Record(source_frame, &slot->temporal_output, nullptr, &used_motion_source);
+      temporal_backend::AmdFlowReceiptDx12 amd_flow;
+      const auto estimated = slot->temporal->Record(
+          source_frame, &slot->temporal_output, nullptr, &used_motion_source, amd_settings.refinement, &amd_flow);
       amd_analysis = temporal_backend::ObserveAmdAnalysis(
           slot->temporal->analysis, {.width = slot->temporal->width, .height = slot->temporal->height},
-          source_frame, used_motion_source, slot->temporal_output);
+          source_frame, used_motion_source, slot->temporal_output, amd_flow);
       if (estimated == temporal_backend::Result::READY || estimated == temporal_backend::Result::WARMING) {
         if (estimate_nr && slot->temporal_output.motion_ready && (guides == nullptr || guides->motion == nullptr)) {
           target.temporal_confidence = slot->temporal_output.confidence;
@@ -5094,7 +5113,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   }
   if (signaled && recording.output_ready && recording.group_complete && !mixed
       && target.domain == present_restore_scope::Domain::FINAL_PRESENT) {
-    RememberOrdinaryMonitorColor(target.ordinary_attempt, target.adaptive_output, written_color);
+    RememberOrdinaryMonitorColor(target.ordinary_attempt, target.adaptive_output, written_color, amd_analysis);
   }
   ++stream.nr_presents;
   if (identified_frame && !base_frame) {
@@ -7617,13 +7636,14 @@ inline void RunPresentPath(
     ID3D11DeviceContext* context = nullptr;
     reinterpret_cast<ID3D11Device*>(api_device->get_native())->GetImmediateContext(&context);
     PresentNrColorWrite written_color;
+    temporal_backend::AmdAnalysisUse amd_analysis;
     if (target.temporal_delivery != nullptr || (monitor_attempt && target.domain == present_restore_scope::Domain::FINAL_PRESENT)) {
       target.nr_color_write = &written_color;
     }
     bool delivered = false;
     {
       const EvaluateChainScope chain_scope;
-      delivered = RunBridge(context, handle, &block, nullptr, &target, nullptr, &ordinary_access);
+      delivered = RunBridge(context, handle, &block, nullptr, &target, nullptr, &ordinary_access, &amd_analysis);
     }
     context->Release();
     if (!delivered) return;
@@ -7633,7 +7653,7 @@ inline void RunPresentPath(
       PublishStandaloneStreamlineCamera11(stream, dx11_camera, *target.temporal_delivery,
                                           target.temporal_source_generation, target.temporal_source_sequence);
     }
-    RememberOrdinaryMonitorColor(monitor_attempt, target.adaptive_output, written_color);
+    RememberOrdinaryMonitorColor(monitor_attempt, target.adaptive_output, written_color, amd_analysis);
     gap.ran = true;
     ++stream.nr_presents;
     if (serial != 0) stream.consumed_serial = serial;

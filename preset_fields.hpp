@@ -135,6 +135,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NRIndependentFGBackend", .label = "Independent FG engine", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRNativeDlaa", .label = "DLAA (Estimated Motion)", .group = "Quality", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
       {.key = "NRMotionEstimator", .label = "Motion estimator", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
+      {.key = "NRAmdFlowRefinement", .label = "AMD flow refinement", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
       {.key = "NRAmdAnalysisDetail", .label = "AMD analysis detail", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
       {.key = "NRAmdAnalysisSize", .label = "AMD analysis size", .group = "Motion estimation", .minimum = 0, .maximum = 4, .category = FieldRule::QUALITY},
       {.key = "NRAmdAnalysisWidth", .label = "AMD analysis width", .group = "Motion estimation", .minimum = 0, .maximum = 16384, .category = FieldRule::QUALITY},

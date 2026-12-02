@@ -23,6 +23,11 @@ Texture2D<float2> NativeMotion : register(t16);
 Texture2D<float> NativeDepth : register(t17);
 Texture2D<float4> CurrentSource : register(t18);
 Texture2D<float4> PreviousSource : register(t19);
+#if defined(NR_NEXUS_AMD_FLOW_HQ)
+// Independently verified current-grid seeds. xy is current-to-previous
+// displacement in analysis pixels, z is match confidence and w is peak separation.
+Texture2D<float4> HqFlow : register(t20);
+#endif
 RWTexture2D<float4> Analysis : register(u0);
 RWTexture2D<float2> Motion : register(u1);
 RWTexture2D<float> Confidence : register(u2);
@@ -88,6 +93,207 @@ float SurfaceDetailMatch(float2 uv, float2 spacing, float4 centers, float3 curre
   return SurfaceColorPenalty(current_center, previous_center)
       + 0.25 * dot(residual, 1.0 / 3.0) / (brightness * support_count);
 }
+
+#if defined(NR_NEXUS_AMD_FLOW_HQ)
+float HqReprojectionError(float2 uv, float2 axis, float4 centers, float3 current_center,
+                          float3 current_before, float3 current_after) {
+  if (!all(uv >= source_visible.zw) || !all(uv <= source_visible.zw + source_visible.xy)) return 1e10;
+  const float3 old_center = PreviousSource.SampleLevel(LinearClamp, clamp(uv, centers.xy, centers.zw), 0).rgb;
+  const float3 old_before = PreviousSource.SampleLevel(LinearClamp,
+      clamp(uv - axis, centers.xy, centers.zw), 0).rgb - old_center;
+  const float3 old_after = PreviousSource.SampleLevel(LinearClamp,
+      clamp(uv + axis, centers.xy, centers.zw), 0).rgb - old_center;
+  const float current_signal = dot(abs(current_center), 1.0 / 3.0);
+  const float old_signal = dot(abs(old_center), 1.0 / 3.0);
+  const float brightness = max(0.1, current_signal + old_signal);
+  const float gain = clamp(current_signal / max(old_signal, 0.01), 0.5, 2.0);
+  const float center_error = dot(abs(current_center - old_center), 1.0 / 3.0);
+  const float gradient_error = max(dot(abs(current_before - old_before * gain), 1.0 / 3.0),
+      dot(abs(current_after - old_after * gain), 1.0 / 3.0));
+  return SurfaceColorPenalty(current_center, old_center) + (0.45 * center_error + 0.7 * gradient_error) / brightness;
+}
+
+bool HqContextSupports(float2 uv, float2 spacing, float4 centers, float3 reference_color,
+                       float2 regular_motion, float2 candidate_motion) {
+  float regular_cost = 0.0;
+  float candidate_cost = 0.0;
+  uint support = 0;
+  [unroll] for (uint tap = 0; tap < 4; ++tap) {
+    const float2 axis = (tap < 2 ? float2(spacing.x, 0.0) : float2(0.0, spacing.y));
+    const float2 current_uv = uv + ((tap & 1u) != 0 ? axis : -axis);
+    const float2 regular_uv = current_uv + regular_motion;
+    const float2 candidate_uv = current_uv + candidate_motion;
+    if (any(min(current_uv, min(regular_uv, candidate_uv)) < centers.xy)
+        || any(max(current_uv, max(regular_uv, candidate_uv)) > centers.zw)) continue;
+    const float3 current = CurrentSource.SampleLevel(LinearClamp, current_uv, 0).rgb;
+    if (SurfaceColorPenalty(reference_color, current) > 0.065) continue;
+    const float3 regular = PreviousSource.SampleLevel(LinearClamp, regular_uv, 0).rgb;
+    const float3 candidate = PreviousSource.SampleLevel(LinearClamp, candidate_uv, 0).rgb;
+    const float scale = max(0.1, dot(abs(current), 1.0 / 3.0));
+    const float regular_error = dot(abs(current - regular), 1.0 / 3.0) / scale;
+    const float candidate_error = dot(abs(current - candidate), 1.0 / 3.0) / scale;
+    if (candidate_error > regular_error + 0.03) return false;
+    regular_cost += regular_error;
+    candidate_cost += candidate_error;
+    ++support;
+  }
+  return support >= 3 && candidate_cost <= 0.035 * support
+      && candidate_cost + 0.012 * support < regular_cost;
+}
+
+float2 DensifyHqMotion(float2 uv, float2 local_uv, float2 regular_vector, float native_depth,
+                       float2 source_texel, inout float best_error) {
+  const float2 analysis_size = float2(analysis_width, analysis_height);
+  const float2 analysis_to_source_uv = source_visible.xy / analysis_size;
+  const float4 centers = float4(source_visible.zw + 0.5 * source_texel,
+      source_visible.zw + source_visible.xy - 0.5 * source_texel);
+  const float2 spacing = 4.0 * source_texel;
+  float3 current_patch[4];
+  const float3 current_center = ReadDetailPatch(CurrentSource, uv, spacing, centers, current_patch);
+  // Check both sides of the strongest axis. Averaging the sides would let a
+  // good tap hide the contour error on the opposite side.
+  const bool horizontal = max(dot(abs(current_patch[0]), 1.0), dot(abs(current_patch[1]), 1.0))
+      >= max(dot(abs(current_patch[2]), 1.0), dot(abs(current_patch[3]), 1.0));
+  const float2 axis = horizontal ? float2(spacing.x, 0.0) : float2(0.0, spacing.y);
+  const float3 current_before = horizontal ? current_patch[0] : current_patch[2];
+  const float3 current_after = horizontal ? current_patch[1] : current_patch[3];
+  const float current_signal = dot(abs(current_center), 1.0 / 3.0);
+  const float current_range = 4.0 * DetailContrast(current_patch);
+  const float2 regular_motion = f16tof32(f32tof16(regular_vector * source_visible.xy));
+  const float regular_error = HqReprojectionError(
+      uv + regular_motion, axis, centers, current_center, current_before, current_after);
+  const float noise_floor = 0.002;
+  const float improvement_limit = min(regular_error - noise_floor, 0.8 * regular_error);
+
+  // A partial final cell is centered in its actual coverage. Beyond the
+  // first and last centers, only the in-bounds neighbors contribute.
+  const int2 grid = int2((uint2(analysis_width, analysis_height) + 7) / 8);
+  const float2 analysis_position = local_uv * analysis_size;
+  const float2 last_start = float2(grid - 1) * 8.0;
+  const float2 penultimate_center = last_start - 4.0;
+  const float2 seed_position = min(analysis_position, penultimate_center) / 8.0 - 0.5
+      + max(analysis_position - penultimate_center, 0.0) / (4.0 + 0.5 * (analysis_size - last_start));
+  const int2 first = int2(floor(seed_position));
+  const float2 fraction = frac(seed_position);
+
+  float4 accepted[4];
+  float2 best_seed = 0.0;
+  float2 best_motion = regular_motion;
+  float hq_error = regular_error;
+  float best_context = 0.0;
+  float best_rank = 1e10;
+  float2 context_motion = regular_motion;
+  float context_quality = 0.0;
+  float context_error = 0.0;
+  bool ambiguous = false;
+  [unroll] for (uint i = 0; i < 4; ++i) {
+    accepted[i] = 0.0;
+    const int2 offset = int2(i & 1u, i >> 1u);
+    const int2 cell = first + offset;
+    const float2 spatial = 1.0 - abs(fraction - float2(offset));
+    const float spatial_weight = spatial.x * spatial.y;
+    if (any(cell < 0) || any(cell >= grid) || spatial_weight <= 0.0) continue;
+    const float4 seed = HqFlow.Load(int3(cell, 0));
+    if (seed.z < 0.35) continue;
+    const float2 motion = f16tof32(f32tof16(seed.xy * analysis_to_source_uv));
+    if (all(motion == regular_motion)) continue;
+    const float2 seed_start = float2(cell) * 8.0;
+    const float2 seed_uv = source_visible.zw
+        + (seed_start + 0.5 * min(8.0, analysis_size - seed_start)) * analysis_to_source_uv;
+    if (has_native_depth != 0) {
+      const float seed_depth = NativeDepth.SampleLevel(LinearClamp, seed_uv * depth_view.xy + depth_view.zw, 0);
+      const float depth_scale = max(0.01, max(abs(native_depth), abs(seed_depth)));
+      if (abs(native_depth - seed_depth) > 0.08 * depth_scale) continue;
+    }
+    const float3 seed_color = CurrentSource.SampleLevel(LinearClamp, clamp(seed_uv, centers.xy, centers.zw), 0).rgb;
+    if (SurfaceColorPenalty(current_center, seed_color) > 0.065) continue;
+    // A seed on another light or dark tile can still belong to the same surface.
+    // Prefer similar brightness when the source patch is locally uniform.
+    const float seed_signal = dot(abs(seed_color), 1.0 / 3.0);
+    const float appearance = 1.0 - 0.5 * saturate((abs(current_signal - seed_signal) - current_range)
+        / max(0.1, max(current_signal, seed_signal)));
+
+    const float error = all(motion == best_motion) ? hq_error
+        : HqReprojectionError(uv + motion, axis, centers, current_center, current_before, current_after);
+    // Search reliability qualifies the seed, but only a better local
+    // reprojection justifies changing the regular vector.
+    if (error > 0.10) continue;
+    if (seed.w < 0.12 || error >= improvement_limit) {
+      const bool distinct = any(abs(motion - regular_motion) > 4.0 * analysis_to_source_uv);
+      if (distinct && max(error, regular_error) <= 0.012 && abs(error - regular_error) <= noise_floor) {
+        if (seed.w < 0.12) {
+          ambiguous = true;
+        } else if (seed.z >= 0.60 && seed.w >= 0.50 && seed.z * seed.w > context_quality) {
+          context_motion = motion;
+          context_error = error;
+          context_quality = seed.z * seed.w;
+        }
+      }
+      continue;
+    }
+    const float context = seed.z * seed.w;
+    const float support_weight = spatial_weight * appearance;
+    const float rank = error + 0.014 * (1.0 - context) + 0.006 * (1.0 - support_weight);
+    accepted[i] = float4(seed.xy, support_weight * context * (1.0 - 8.0 * error), context);
+    if (rank < best_rank) {
+      best_rank = rank;
+      best_seed = seed.xy;
+      best_motion = motion;
+      hq_error = error;
+      best_context = context;
+    }
+  }
+  if (best_rank == 1e10 && !ambiguous && context_quality == 0.0) return regular_motion;
+
+  // A matching seed center can sit across a thin surface. Check out to half
+  // a seed cell in both directions, as well as the near taps, before using it.
+  const float2 footprint = clamp(4.0 * analysis_to_source_uv, spacing, 16.0 * source_texel);
+  [unroll] for (uint tap = 0; tap < 4; ++tap) {
+    if (SurfaceColorPenalty(current_center, current_center + current_patch[tap]) > 0.065) return regular_motion;
+    const float2 offset = (tap < 2 ? float2(footprint.x, 0.0) : float2(0.0, footprint.y))
+        * ((tap & 1u) != 0 ? 1.0 : -1.0);
+    if (any(abs(offset) > spacing)) {
+      const float3 outer = CurrentSource.SampleLevel(LinearClamp, clamp(uv + offset, centers.xy, centers.zw), 0).rgb;
+      if (SurfaceColorPenalty(current_center, outer) > 0.065) return regular_motion;
+    }
+  }
+  if (best_rank == 1e10) {
+    // Equal-looking local patches need spatial evidence that separates the
+    // periods. Reproject the same wider taps with both stored vectors.
+    const float2 context_spacing = min(16.0 * analysis_to_source_uv, 64.0 * source_texel);
+    if (context_quality > 0.0
+        && HqContextSupports(uv, context_spacing, centers, current_center, regular_motion, context_motion)) {
+      best_error = context_error + 0.03 * (1.0 - context_quality);
+      return context_motion;
+    }
+    if (ambiguous) best_error = max(best_error, 0.20);
+    return regular_motion;
+  }
+
+  const float2 blend_radius = clamp(3.0 * source_texel / analysis_to_source_uv, 0.5, 1.5);
+  float2 weighted_motion = 0.0;
+  float total_weight = 0.0, weighted_context = 0.0;
+  [unroll] for (uint i = 0; i < 4; ++i) {
+    const float4 seed = accepted[i];
+    if (seed.z > 0.0 && all(abs(seed.xy - best_seed) <= blend_radius)) {
+      weighted_motion += seed.xy * seed.z;
+      weighted_context += seed.w * seed.z;
+      total_weight += seed.z;
+    }
+  }
+  const float2 blended = f16tof32(f32tof16(weighted_motion / total_weight * analysis_to_source_uv));
+  if (any(blended != best_motion) && any(blended != regular_motion)) {
+    const float blend_error = HqReprojectionError(uv + blended, axis, centers, current_center, current_before, current_after);
+    if (blend_error < improvement_limit && blend_error <= hq_error + 0.0015) {
+      best_motion = blended;
+      hq_error = blend_error;
+      best_context = weighted_context / total_weight;
+    }
+  }
+  best_error = max(hq_error, 0.15 * (1.0 - best_context));
+  return best_motion;
+}
+#endif
 
 // A negative encoded confidence means a previous-colour mismatch without a
 // compatible local source. The sentinel retains numeric zero after decoding.
@@ -477,7 +683,11 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       }
     }
   }
+#if defined(NR_NEXUS_AMD_FLOW_HQ)
+  const float2 stored_motion = DensifyHqMotion(uv, local_uv, vector, native_depth, source_texel, best_error);
+#else
   const float2 stored_motion = vector * source_visible.xy;
+#endif
   Motion[pixel] = stored_motion;
   const float confidence = saturate(1.0 - best_error * 3.0);
   bool current_only = false;
