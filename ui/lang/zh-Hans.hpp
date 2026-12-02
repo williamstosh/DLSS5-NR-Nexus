@@ -13,6 +13,7 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kZhHans[] = {
     {"When native depth is missing", "缺少原生深度时"},
+    {"Game depth", "游戏深度"},
     {"Fixed plane", "固定平面"},
     {"DA2 every frame", "每帧 DA2"},
     {"Intermittent DA2 + reprojection", "间歇 DA2＋重投影"},

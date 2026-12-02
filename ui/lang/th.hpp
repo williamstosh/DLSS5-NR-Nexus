@@ -13,6 +13,7 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kTh[] = {
     {"When native depth is missing", "เมื่อไม่มีข้อมูลความลึกจากเกม"},
+    {"Game depth", "ความลึกจากเกม"},
     {"Fixed plane", "ระนาบคงที่"},
     {"DA2 every frame", "DA2 ทุกเฟรม"},
     {"Intermittent DA2 + reprojection", "DA2 เป็นระยะ + ฉายภาพซ้ำ"},

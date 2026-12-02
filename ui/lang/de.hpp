@@ -13,6 +13,7 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kDe[] = {
     {"When native depth is missing", "Wenn native Tiefe fehlt"},
+    {"Game depth", "Spieltiefe"},
     {"Fixed plane", "Feste Ebene"},
     {"DA2 every frame", "DA2 pro Frame"},
     {"Intermittent DA2 + reprojection", "DA2 in Intervallen + Reprojektion"},

@@ -13,6 +13,7 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kJa[] = {
     {"When native depth is missing", "ゲームの深度が取得できないとき"},
+    {"Game depth", "ゲームの深度"},
     {"Fixed plane", "固定平面"},
     {"DA2 every frame", "毎フレーム DA2"},
     {"Intermittent DA2 + reprojection", "間欠 DA2＋再投影"},

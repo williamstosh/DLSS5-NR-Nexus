@@ -13,6 +13,7 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kBg[] = {
     {"When native depth is missing", "При липса на дълбочина от играта"},
+    {"Game depth", "Дълбочина от играта"},
     {"Fixed plane", "Фиксирана равнина"},
     {"DA2 every frame", "DA2 на всеки кадър"},
     {"Intermittent DA2 + reprojection", "Периодичен DA2 + репроекция"},

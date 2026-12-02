@@ -33714,7 +33714,8 @@ inline void DrawTemporalParameterSaveStatus(std::span<const TemporalParameterSav
   }
 }
 
-inline void DrawMissingDepthPolicy(const ui::PanelText& text) {
+inline void DrawMissingDepthPolicy(reshade::api::effect_runtime* runtime, const ui::PanelText& text) {
+  using temporal_backend::DepthPolicy;
   constexpr const char* kPolicies[] = {"Fixed plane", "DA2 every frame", "Intermittent DA2 + reprojection"};
   const bool writable = kSetMissingDepthPolicy.CanWrite();
   ImGui::BeginDisabled(!writable);
@@ -33725,6 +33726,45 @@ inline void DrawMissingDepthPolicy(const ui::PanelText& text) {
     DrawTemporalParameterSaveStatus(std::span(independent_fg_saved.parameters).first<1>());
   } else {
     ImGui::TextWrapped("%s", ui::Tr("Newer or invalid game configuration is read-only."));
+  }
+  std::optional<DepthPolicy> active;
+  bool ready = false;
+  bool native = false;
+  const auto* device = (runtime != nullptr ? runtime->get_device() : nullptr);
+  if (device != nullptr && device->get_api() == reshade::api::device_api::vulkan && runtime->get_back_buffer_count() != 0) {
+    using temporal_backend::vulkan::DepthSource;
+    const auto present = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(device->get_native()),
+        reinterpret_cast<VkImage>(runtime->get_current_back_buffer().handle));
+    if (present.guide_depth) {
+      active = present.guide_depth->policy;
+      ready = present.guide_depth->source != DepthSource::UNAVAILABLE;
+      native = present.guide_depth->source == DepthSource::NATIVE;
+    }
+  } else if (const auto output = MatchRuntimeOutput(runtime); output) {
+    RuntimeTryLock lock(runtime_mutex);
+    if (lock.owns_lock()) {
+      const auto found = std::ranges::find_if(present_streams,
+          [&](const auto& entry) { return entry.second.application_output == output; });
+      if (found != present_streams.end()) {
+        const auto& scene = found->second;
+        const auto sequence = scene.temporal_source.pair.current.source.sequence;
+        for (const auto* delivery : {&scene.temporal_delivery, &scene.standalone_guides, &scene.temporal_nr_guides}) {
+          if (!delivery->depth_policy || !delivery->HasGuides(scene.temporal_epoch, sequence)) continue;
+          active = delivery->depth_policy;
+          ready = delivery->guides.depth_ready;
+          native = ready && delivery->native_depth;
+          break;
+        }
+      }
+    }
+  }
+  if (active) {
+    ImGui::TextWrapped("%s · %s", ui::Tr("Current"), ui::Tr(kPolicies[static_cast<uint32_t>(*active)]));
+    if (native) {
+      ImGui::TextUnformatted(ui::Tr("Game depth"));
+    } else if (!ready) {
+      ImGui::TextUnformatted(ui::Tr("Waiting for first valid frame"));
+    }
   }
 }
 
@@ -33951,7 +33991,7 @@ inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_
   constexpr const char* kNvofPresets[] = {"Quality", "Balanced", "Performance"};
   ChoiceSetting(text, kSetMotionEstimator, "Motion estimator", kMotionEstimators,
       "Choose the motion estimator for frames without usable game motion.");
-  DrawMissingDepthPolicy(text);
+  DrawMissingDepthPolicy(runtime, text);
   const bool nvof_selected = motion_estimator.load(std::memory_order_relaxed) == 1u;
   const auto observation = ObserveMotionEstimator(runtime);
   DrawMotionEstimatorObservation(observation, nvof_selected);
@@ -34160,7 +34200,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ChoiceSetting(text, kSetIndependentDxgiBackend, "Independent FG engine", kIndependentFgEngines,
         "The change takes effect after restarting the game.");
   }
-  DrawMissingDepthPolicy(text);
+  DrawMissingDepthPolicy(runtime, text);
   settings.enabled.requested = independent_fg_enabled.load(std::memory_order_relaxed);
   settings.engine.requested = independent_dxgi_backend.load(std::memory_order_relaxed);
   settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;

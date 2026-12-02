@@ -13,6 +13,7 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kTr[] = {
     {"When native depth is missing", "Oyun derinliği eksikse"},
+    {"Game depth", "Oyun derinliği"},
     {"Fixed plane", "Sabit düzlem"},
     {"DA2 every frame", "Her karede DA2"},
     {"Intermittent DA2 + reprojection", "Aralıklı DA2 + yeniden izdüşüm"},

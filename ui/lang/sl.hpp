@@ -13,6 +13,7 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kSl[] = {
     {"When native depth is missing", "Ko manjka globina iz igre"},
+    {"Game depth", "Globina iz igre"},
     {"Fixed plane", "Fiksna ravnina"},
     {"DA2 every frame", "DA2 za vsako sličico"},
     {"Intermittent DA2 + reprojection", "Občasni DA2 + reprojekcija"},

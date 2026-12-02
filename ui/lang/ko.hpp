@@ -13,6 +13,7 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kKo[] = {
     {"When native depth is missing", "게임 깊이 정보가 없을 때"},
+    {"Game depth", "게임 깊이"},
     {"Fixed plane", "고정 평면"},
     {"DA2 every frame", "프레임마다 DA2"},
     {"Intermittent DA2 + reprojection", "간헐적 DA2 + 재투영"},

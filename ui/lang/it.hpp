@@ -13,6 +13,7 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kIt[] = {
     {"When native depth is missing", "Se manca la profondità nativa"},
+    {"Game depth", "Profondità del gioco"},
     {"Fixed plane", "Piano fisso"},
     {"DA2 every frame", "DA2 a ogni fotogramma"},
     {"Intermittent DA2 + reprojection", "DA2 intermittente + riproiezione"},

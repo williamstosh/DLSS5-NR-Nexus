@@ -13,6 +13,7 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kRu[] = {
     {"When native depth is missing", "Если игра не передаёт глубину"},
+    {"Game depth", "Глубина из игры"},
     {"Fixed plane", "Фиксированная плоскость"},
     {"DA2 every frame", "DA2 каждый кадр"},
     {"Intermittent DA2 + reprojection", "Периодический DA2 + репроекция"},
