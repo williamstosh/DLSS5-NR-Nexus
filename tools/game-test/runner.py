@@ -310,12 +310,49 @@ def prepare_ocr(cfg, output_root):
         raise RuntimeError('OCR self-test did not recognize the fixture')
     return executable
 
+def steam_launch_proven(process, metrics, launcher, parent_lookup):
+    # A pre-existing Steam broker, a fresh timestamp or a matching name
+    # alone is not evidence that our request created the game process.
+    child_created = metrics['created']
+    while True:
+        pid = process.get('ParentProcessId')
+        if not pid or pid == process['ProcessId']:
+            return False
+        if pid == launcher['pid']:
+            return child_created > launcher['created']
+        parent, identity = parent_lookup(pid)
+        if parent is None or identity is None:
+            return False
+        created = identity['created']
+        if not launcher['created'] < created < child_created:
+            return False
+        process, child_created = parent, created
+
+
+def steam_launch_parent(pid):
+    # File creation times come from actual process handles, not CIM wall-clock
+    # values. Recheck after the process-table query to reject PID turnover.
+    before = desktop.process_metrics(pid)
+    if not before:
+        return None, None
+    rows = query_processes(f'ProcessId={pid:d}')
+    after = desktop.process_metrics(pid)
+    if not after or after['created'] != before['created'] or len(rows) != 1:
+        return None, None
+    return rows[0], after
+
+
 def process_inventory(exe):
     # Query every matching process, including those without a window; never adopt a prior session.
     name = Path(exe).name
     if not re.fullmatch(r'[A-Za-z0-9_.-]+', name):
         raise ValueError('Invalid executable filename')
-    command = "Get-CimInstance Win32_Process -Filter \"Name='" + name + "'\" | Select-Object ProcessId,ExecutablePath,CreationDate,CommandLine | ConvertTo-Json -Compress"
+    return query_processes(f"Name='{name}'")
+
+
+def query_processes(filter_expression):
+    command = ('Get-CimInstance Win32_Process -Filter "' + filter_expression
+               + '" | Select-Object ProcessId,ParentProcessId,ExecutablePath,CreationDate,CommandLine | ConvertTo-Json -Compress')
     result = subprocess.run(PS + [command], capture_output=True, encoding='utf-8', timeout=20, check=True)
     if not result.stdout.strip():
         return []
@@ -462,7 +499,7 @@ class Session:
             return False
         if desktop.window_exists(previous['hwnd']):
             raise RuntimeError('Target startup window identity changed')
-        self.window = dict(candidates[0], command_line=previous.get('command_line'))
+        self.window = previous | candidates[0]
         dump(self.out / 'owned-process.json', self.window)
         self.event('startup_window_rebound', previous_hwnd=previous['hwnd'],
                    hwnd=self.window['hwnd'], pid=self.window['pid'],
@@ -862,36 +899,47 @@ class Session:
         dump(self.out / 'game-launch.json', dict(time=stamp(), backend=self.control_backend,
                                                  command=command, steam_arguments=arguments))
         self.begin_script_log_capture()
-        subprocess.Popen(command, creationflags=0x08000000)
+        dump(self.out / 'startup-pending.json', dict(command=command))
+        launcher = subprocess.Popen(command, creationflags=0x08000000)
+        # Keep the actual launch handle alive while checking ancestry. A matching
+        # name, time or window alone does not establish causation.
+        launch_metrics = desktop.process_metrics(launcher.pid)
+        if launch_metrics is None:
+            raise RuntimeError('Cannot verify the Steam launch identity')
+        launch_identity = dict(pid=launcher.pid, created=launch_metrics['created'])
         deadline = time.monotonic() + self.cfg['startup_timeout']
         while time.monotonic() < deadline:
-            found = desktop.windows(self.cfg['executable'])
-            if len(found) > 1:
-                raise RuntimeError('Multiple target windows; refusing input')
-            if found:
-                self.window = found[0]
-                for process in process_inventory(self.cfg['executable']):
-                    if process.get('ProcessId') == self.window['pid']:
-                        self.window['command_line'] = process.get('CommandLine')
-                        break
-                dump(self.out / 'owned-process.json', self.window)
-                dump(self.out / 'early-modules.json', crash_evidence.modules(self.window, desktop.modules, self.cfg.get('required_module')))
-                self.status['startup'] = 'process_and_dx12_path_confirmed'
-                self.event('window', **self.window)
-                return
-            if self.window is None:
-                candidates = [p for p in process_inventory(self.cfg['executable'])
-                              if p.get('ExecutablePath') and Path(p['ExecutablePath']) == Path(self.cfg['executable'])]
-                if len(candidates) > 1:
-                    raise RuntimeError('Multiple newly launched processes; ownership ambiguous')
-                if candidates:
-                    pid = candidates[0]['ProcessId']
-                    metrics = desktop.process_metrics(pid)
-                    if metrics:
-                        self.window = dict(pid=pid, created=metrics['created'], path=candidates[0]['ExecutablePath'], hwnd=0)
-                        self.window['command_line'] = candidates[0].get('CommandLine')
-                        dump(self.out / 'owned-process.json', self.window)
-                        dump(self.out / 'early-modules.json', crash_evidence.modules(self.window, desktop.modules, self.cfg.get('required_module')))
+            windows = desktop.windows(self.cfg['executable'])
+            candidates = []
+            for process in process_inventory(self.cfg['executable']):
+                pid = process['ProcessId']
+                path = process.get('ExecutablePath')
+                if not path or Path(path) != Path(self.cfg['executable']):
+                    continue
+                metrics = desktop.process_metrics(pid)
+                if metrics is None or not steam_launch_proven(process, metrics, launch_identity, steam_launch_parent):
+                    continue
+                matching = [w for w in windows if w['pid'] == pid and w['created'] == metrics['created']
+                            and Path(w['path']) == Path(path)]
+                if len(matching) > 1:
+                    raise RuntimeError('Multiple target windows; refusing input')
+                owned = dict(pid=pid, created=metrics['created'], path=path, hwnd=0,
+                             command_line=process.get('CommandLine'), launch_identity=launch_identity)
+                if matching:
+                    owned.update(matching[0])
+                if desktop.same_process(owned):
+                    candidates.append(owned)
+            if len(candidates) > 1:
+                raise RuntimeError('Multiple launch-related targets; refusing input')
+            if candidates:
+                owned = candidates[0]
+                dump(self.out / 'owned-process.json', owned)
+                self.window = owned
+                dump(self.out / 'early-modules.json', crash_evidence.modules(owned, desktop.modules, self.cfg.get('required_module')))
+                if owned['hwnd']:
+                    self.status['startup'] = 'process_and_dx12_path_confirmed'
+                    self.event('window', **owned)
+                    return
             time.sleep(1)
         raise TimeoutError('startup_timeout: Steam did not produce a DX12 game window')
 
@@ -1756,6 +1804,12 @@ def run_attempt(cfg, out):
                     ownership = out / 'owned-process.json'
                     if ownership.exists():
                         owned = json.loads(ownership.read_text(encoding='utf-8'))
+                    if not owned and (out / 'startup-pending.json').is_file():
+                        # Do not claim or terminate an ambiguous target. Keep file
+                        # protection while a possible target is present.
+                        dump(out / 'ownership-unverified.json', dict(time=stamp(),
+                            state='no_proven_launch_ownership'))
+                        wait_for_fixture_exit(cfg, out)
                     if hang_capture_reason and owned:
                         try:
                             final['hang_evidence'] = dict(reason=hang_capture_reason,

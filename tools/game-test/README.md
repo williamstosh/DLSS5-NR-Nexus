@@ -368,3 +368,12 @@ XeFG SDK 隔离候选使用 `--nr-off-control --disable-xefg-sdk-detours`，并�
 正常 Detour 分支的 `ReShade.log` 可用有限样本 `resource_contract` 和 `ui_composition_contract` 核对：原始／转发 Tag、Present ID、有效期、尺寸、资源是否替换、底层 SDK 返回值及实际应用状态。日志中的 SDK 成功、配置值或 `ui_composition=1` 只证明调用／状态契约，不能替代小地图透影和连续运动画质验收。
 
 逐窗口 Evaluate 必须读取 telemetry 的 nr[evals=…]，不能取 nr_stage[evals=…] 累计值。前者用于匹配本窗口的应用帧数和 NR On／Off，后者仅为阶段累计诊断；修正解析后可用已保存的完整日志重新验证，保留修正前派生结果和原始会话记录，不必重新启动游戏。
+
+
+The Steam runner records an atomic owned-process receipt only when its actual
+launch can be traced to the exact game process through Windows parent identities
+and creation times. Forwarding through an already running Steam broker is not
+proof of ownership; without a provable link, the runner does not send game input
+or terminate that process. If a target has appeared, protection is held until it
+exits. A supported protected runner that starts the game directly can instead
+retain its own process handle, where that title supports direct launch.

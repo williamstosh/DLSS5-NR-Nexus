@@ -1108,7 +1108,8 @@ with (patch.object(runner.normal_process, 'require_normal_context', report_conte
         self.session.cfg.update(steam='steam.exe', launch_args=['-applaunch', 'fixture'],
                                 startup_timeout=10, ocr_executable='fixture-ocr.exe')
         self.session.window = None
-        window = dict(hwnd=456, pid=123, created=1, path='game.exe')
+        window = dict(hwnd=456, pid=123, created=3, path=self.session.cfg['executable'])
+        expected = window | dict(command_line=None, launch_identity=dict(pid=99, created=1))
         order = []
 
         def capture_fixture(target, path, *, activate=True):
@@ -1116,7 +1117,11 @@ with (patch.object(runner.normal_process, 'require_normal_context', report_conte
             Image.new('RGB', (1920, 1080)).save(path)
             return dict(width=1920, height=1080)
 
-        with mock.patch.object(runner.subprocess, 'Popen') as launch, \
+        with mock.patch.object(runner.subprocess, 'Popen', return_value=mock.Mock(pid=99)) as launch, \
+                mock.patch.object(runner, 'process_inventory', return_value=[
+                    dict(ProcessId=123, ParentProcessId=99, ExecutablePath=window['path'])]), \
+                mock.patch.object(runner.desktop, 'process_metrics',
+                                  side_effect=lambda pid: dict(created=1 if pid == 99 else 3)), \
                 mock.patch.object(runner.desktop, 'windows', return_value=[window]), \
                 mock.patch.object(runner.desktop, 'modules', return_value=[]), \
                 mock.patch.object(runner.desktop, 'same_process', return_value=True), \
@@ -1129,8 +1134,8 @@ with (patch.object(runner.normal_process, 'require_normal_context', report_conte
             self.session.launch()
             self.session.observe('startup')
         launch.assert_called_once()
-        self.assertEqual(order, [('activate', window), ('capture', window)])
-        self.assertEqual(json.loads((self.out / 'owned-process.json').read_text()), window)
+        self.assertEqual(order, [('activate', expected), ('capture', expected)])
+        self.assertEqual(json.loads((self.out / 'owned-process.json').read_text()), expected)
 
     def test_automatic_activation_failure_blocks_observation_without_input(self):
         with mock.patch.object(runner.desktop, 'same_process', return_value=True), \
@@ -1172,6 +1177,21 @@ with (patch.object(runner.normal_process, 'require_normal_context', report_conte
                     raise ValueError('body')
             with runner.runner_lock():
                 pass
+
+
+class SteamLaunchTests(unittest.TestCase):
+    def test_only_verified_ancestry_can_be_claimed(self):
+        root = dict(pid=10, created=100)
+        game = dict(ProcessId=12, ParentProcessId=11)
+        helper = dict(ProcessId=11, ParentProcessId=10)
+        for timestamp, row, expected in [(110, helper, True), (99, helper, False),
+                                        (120, helper, False), (110, None, False)]:
+            with self.subTest(timestamp=timestamp, row=row):
+                self.assertEqual(runner.steam_launch_proven(
+                    game, dict(created=120), root,
+                    lambda _: (row, dict(created=timestamp))), expected)
+        self.assertFalse(runner.steam_launch_proven(
+            dict(ProcessId=12), dict(created=120), root, mock.Mock()))
 
 
 class RecoveryTests(unittest.TestCase):
