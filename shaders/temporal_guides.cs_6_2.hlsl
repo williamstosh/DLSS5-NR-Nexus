@@ -323,6 +323,7 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
       if (FindHqThinMotion(uv, source_texel, 8.0 * analysis_to_source_uv / source_texel,
                            centers, current_center, native_depth, regular_error, thin_motion, thin_error)) {
         best_error = thin_error;
+        work.verified = true;
         return thin_motion;
       }
     }
@@ -333,7 +334,8 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
   const uint contour_mask = ContourCandidates.Load(contour_offset);
   [branch] if (contour_mask != 0u) {
     if (planning) {
-      // The contour pass already charged the full area of every eligible tile.
+      // Solving the tile and verifying it at the consuming pixel are separate work.
+      work.taps += (has_native_depth != 0 ? 19u : 14u);
       work.revisit = true;
     } else {
       const uint3 contour = uint3(contour_mask, ContourCandidates.Load2(contour_offset + 4u));
@@ -343,6 +345,7 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
       if (TryHqClosedSurface(contour, anchor_uv, uv, source_texel, centers, native_depth, current_center, current_patch,
                              regular_motion, closed_motion, closed_error)) {
         best_error = max(0.035, closed_error);
+        work.verified = true;
         return closed_motion;
       }
     }
@@ -444,7 +447,8 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
     const bool wide_context = best_rank == 1e10 || any(abs(best_motion - regular_motion) > 4.0 * analysis_to_source_uv);
     const uint wide_checks = (wide_context && (best_rank != 1e10 || context_quality > 0.0) ? 1u : 0u)
         + (wide_context && distinct_alternative ? 1u : 0u);
-    work.taps += 16u * wide_checks;
+    const uint reprojections = uint(wide_context && distinct_alternative) + uint(best_rank != 1e10);
+    work.taps += 16u * wide_checks + 3u * reprojections;
     work.revisit = work.revisit || wide_checks != 0u || best_rank != 1e10;
     // Ambiguity alone keeps the motion and clamps confidence to 0.4.
     work.confidence_only = !work.revisit && ambiguous && best_error < kHqAmbiguousError;
@@ -455,6 +459,7 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
     if (context_quality > 0.0
         && HqContextSupports(uv, context_spacing, centers, current_center, native_depth, regular_motion, context_motion)) {
       best_error = context_error + 0.03 * (1.0 - context_quality);
+      work.verified = true;
       return context_motion;
     }
   } else if (any(abs(best_motion - regular_motion) > 4.0 * analysis_to_source_uv)
@@ -468,10 +473,14 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
           uv + alternative_motion, axis, centers, current_center, current_before, current_after);
       if (error <= 0.10) {
         best_error = error;
+        work.verified = true;
         return alternative_motion;
       }
     }
-    if (ambiguous) best_error = max(best_error, kHqAmbiguousError);
+    if (ambiguous) {
+      best_error = max(best_error, kHqAmbiguousError);
+      work.confidence_only = true;
+    }
     return regular_motion;
   }
 
@@ -496,6 +505,7 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
     }
   }
   best_error = max(hq_error, 0.15 * (1.0 - best_context));
+  work.verified = true;
   return best_motion;
 }
 #endif
@@ -971,25 +981,33 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
   float2 stored_motion = vector * source_visible.xy;
 #if defined(NR_NEXUS_AMD_FLOW_HQ)
   const bool planning = padding.w == GUIDE_WORK_PLAN;
-  // A stale counter can only delay this early-out. The next dispatch resolves the complete count.
-  if (!planning || GuideWork.Load(GUIDE_WORK_TAPS) <= padding.z) {
-    const float2 refined = DensifyHqMotion(pixel, uv, local_uv, vector,
-        (alternative_error < 1e10 ? coarse_alternative : vector), native_depth, source_texel, planning, work, best_error);
-    if (planning) {
-      if (work.revisit) work.revisit = ReserveGuideTaps(work.taps);
-    } else {
-      stored_motion = refined;
-    }
+  const bool finishing = padding.w == GUIDE_WORK_FINISH;
+  const float base_confidence = saturate(1.0 - best_error * 3.0);
+  const float2 refined = DensifyHqMotion(pixel, uv, local_uv, vector,
+      (alternative_error < 1e10 ? coarse_alternative : vector), native_depth, source_texel, planning, work, best_error);
+  if (finishing && work.verified) {
+    const uint2 base_bits = uint2(GuideStoredHalf(stored_motion.x), GuideStoredHalf(stored_motion.y));
+    const uint2 refined_bits = uint2(GuideStoredHalf(refined.x), GuideStoredHalf(refined.y));
+    work.motion_written = any(base_bits != refined_bits);
+    if (work.motion_written) stored_motion = f16tof32(refined_bits);
+  } else if (!planning && !finishing) {
+    stored_motion = refined;
   }
-#endif
+  if (!finishing || work.motion_written) Motion[pixel] = stored_motion;
+#else
   Motion[pixel] = stored_motion;
+#endif
   const float confidence = saturate(1.0 - best_error * 3.0);
   bool current_only = false;
   // Read the same half-float displacement the consumer receives.
   const float2 old_uv = uv + f16tof32(f32tof16(stored_motion));
   const float4 centers = float4(source_visible.zw + 0.5 * source_texel,
       source_visible.zw + source_visible.xy - 0.5 * source_texel);
-  [branch] if (confidence < 0.15 && all(old_uv >= centers.xy) && all(old_uv <= centers.zw)) {
+  bool check_conflict = confidence < 0.15;
+#if defined(NR_NEXUS_AMD_FLOW_HQ)
+  check_conflict = check_conflict || (finishing && !work.motion_written && base_confidence < 0.15);
+#endif
+  [branch] if (check_conflict && all(old_uv >= centers.xy) && all(old_uv <= centers.zw)) {
     const float3 current_color = CurrentSource.SampleLevel(LinearClamp, uv, 0).rgb;
     const float3 old_color = PreviousSource.SampleLevel(LinearClamp, old_uv, 0).rgb;
     [branch] if (SurfaceColorPenalty(current_color, old_color) > 0.15) {
@@ -1032,6 +1050,28 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       }
     }
   }
+#if defined(NR_NEXUS_AMD_FLOW_HQ)
+  if (finishing) {
+    const float refined_confidence = (current_only && confidence < 0.15
+        ? (GuideStoredHalf(confidence) == 0u ? kZeroConfidenceConflict : -confidence) : confidence);
+    if (work.motion_written) {
+      Confidence[pixel] = refined_confidence;
+      return;
+    }
+    const float encoded_base = (current_only && base_confidence < 0.15
+        ? (f32tof16(base_confidence) == 0u ? kZeroConfidenceConflict : -base_confidence) : base_confidence);
+    work.confidence_written = (work.verified || work.confidence_only)
+        && GuideStoredHalf(refined_confidence) != GuideStoredHalf(encoded_base);
+    if (work.confidence_written) Confidence[pixel] = refined_confidence;
+    return;
+  }
+  if (planning && work.confidence_only) {
+    const float lowered = min(confidence, saturate(1.0 - kHqAmbiguousError * 3.0));
+    work.confidence_written = GuideStoredHalf(lowered) != GuideStoredHalf(confidence);
+    Confidence[pixel] = (current_only ? (f32tof16(lowered) == 0u ? kZeroConfidenceConflict : -lowered) : lowered);
+    return;
+  }
+#endif
   Confidence[pixel] = current_only
       ? (f32tof16(confidence) == 0 ? kZeroConfidenceConflict : -confidence) : confidence;
 }
@@ -1040,44 +1080,58 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
 [numthreads(8, 8, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, uint group_index : SV_GroupIndex) {
   if (padding.w == GUIDE_WORK_CLEAR) {
-    if (group_index == 0u) GuideWork.Store3(GUIDE_WORK_TAPS, uint3(0u, 0u, 0u));
+    if (group_index == 0u) GuideWork.Store4(GUIDE_WORK_EXECUTED, 0u);
+    return;
+  }
+  if (padding.w == GUIDE_WORK_TALLY) {
+    TallyGuideTiles(group_id.x, group_index);
     return;
   }
   if (padding.w == GUIDE_WORK_RESOLVE) {
-    if (group_index == 0u) {
-      const bool exhausted = GuideWork.Load(GUIDE_WORK_TAPS) > padding.z
-          || GuideWork.Load(GUIDE_WORK_REVISITS) > padding.y;
-      // Echo the applied limit alongside this frame's fallback decision.
-      GuideWork.Store2(GUIDE_WORK_FALLBACK, uint2(exhausted ? 1u : 0u, padding.y));
-    }
+    if (group_index == 0u) ResolveGuideBudget();
     return;
   }
 
   GuideWorkRequest work = (GuideWorkRequest)0;
   const uint word = group_index / 32u;
   const uint bit = 1u << (group_index % 32u);
-  const uint mask_offset = GuideMaskOffset(group_id.xy);
+  const uint tile = GuideTileIndex(group_id.xy);
+  const uint mask_offset = GuideTileOffset(tile);
   if (padding.w == GUIDE_WORK_PLAN) {
-    if (group_index < 4u) guide_work_masks[group_index] = 0u;
+    if (group_index < 2u) guide_revisit_mask[group_index] = 0u;
+    if (group_index == 0u) guide_tile_taps = 0u;
     GroupMemoryBarrierWithGroupSync();
-    // Reserve a complete regular output. The later pass can amend it only if the entire frame fits.
     WriteGuide(dispatch_id, group_index, work);
-    if (work.revisit) InterlockedOr(guide_work_masks[word], bit);
-    if (work.confidence_only) InterlockedOr(guide_work_masks[word + 2u], bit);
-    const uint revisits = WaveActiveCountBits(work.revisit);
-    if (WaveIsFirstLane() && revisits != 0u) GuideWork.InterlockedAdd(GUIDE_WORK_REVISITS, revisits);
+    if (work.revisit) InterlockedOr(guide_revisit_mask[word], bit);
+    const uint taps = WaveActiveSum(work.revisit ? work.taps : 0u);
+    const uint confidence_writes = WaveActiveCountBits(work.confidence_written);
+    if (WaveIsFirstLane()) {
+      if (taps != 0u) InterlockedAdd(guide_tile_taps, taps);
+      if (confidence_writes != 0u) GuideWork.InterlockedAdd(GUIDE_WORK_CONFIDENCE_WRITES, confidence_writes);
+    }
     GroupMemoryBarrierWithGroupSync();
-    if (group_index < 4u) GuideWork.Store(mask_offset + 4u * group_index, guide_work_masks[group_index]);
+    if (group_index == 0u) {
+      const uint revisits = countbits(guide_revisit_mask[0]) + countbits(guide_revisit_mask[1]);
+      GuideWork.Store4(mask_offset, uint4(guide_revisit_mask[0], guide_revisit_mask[1], guide_tile_taps, revisits));
+    }
     return;
   }
   if (padding.w == GUIDE_WORK_FINISH) {
-    if (GuideWork.Load(GUIDE_WORK_FALLBACK) != 0u) return;
-    if ((GuideWork.Load(mask_offset + 4u * word) & bit) == 0u) {
-      if ((GuideWork.Load(mask_offset + 4u * (word + 2u)) & bit) != 0u) {
-        Confidence[dispatch_id.xy] = saturate(1.0 - 3.0 * kHqAmbiguousError);
-      }
-      return;
+    const uint stride = GuideRegionStride(GuideTileCount());
+    const uint order = (tile % stride) * GUIDE_WORK_REGIONS + tile / stride;
+    if (order >= GuideWork.Load(GUIDE_WORK_TILE_CUTOFF) || (GuideWork.Load(mask_offset + 4u * word) & bit) == 0u) return;
+    WriteGuide(dispatch_id, group_index, work);
+    const uint executed = WaveActiveCountBits(true);
+    const uint motion_writes = WaveActiveCountBits(work.motion_written);
+    const uint confidence_writes = WaveActiveCountBits(work.confidence_written);
+    const uint verified_unchanged = WaveActiveCountBits(work.verified && !work.motion_written && !work.confidence_written);
+    if (WaveIsFirstLane()) {
+      GuideWork.InterlockedAdd(GUIDE_WORK_EXECUTED, executed);
+      if (motion_writes != 0u) GuideWork.InterlockedAdd(GUIDE_WORK_MOTION_WRITES, motion_writes);
+      if (confidence_writes != 0u) GuideWork.InterlockedAdd(GUIDE_WORK_CONFIDENCE_WRITES, confidence_writes);
+      if (verified_unchanged != 0u) GuideWork.InterlockedAdd(GUIDE_WORK_VERIFIED_UNCHANGED, verified_unchanged);
     }
+    return;
   }
   WriteGuide(dispatch_id, group_index, work);
 }

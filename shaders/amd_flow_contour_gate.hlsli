@@ -1,6 +1,5 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 
-static const uint CONTOUR_REQUESTS_OFFSET = 8;
 static const uint CONTOUR_RECORDS_OFFSET = 40;
 
 uint HqContourOffset(uint2 tile, uint2 guide_extent) {
@@ -37,7 +36,7 @@ struct HqContourGate {
   uint mask;
 };
 
-HqContourGate CheckHqContour(float2 uv, float2 texel, float2 analysis_size) {
+HqContourGate SampleHqContourAnchor(float2 uv, float2 texel, float2 analysis_size) {
   HqContourGate gate = (HqContourGate)0;
   gate.centers = float4(source_visible.zw + 0.5 * texel, source_visible.zw + source_visible.xy - 0.5 * texel);
   if (!HqClosedInBounds(uv, gate.centers)) return gate;
@@ -46,6 +45,12 @@ HqContourGate CheckHqContour(float2 uv, float2 texel, float2 analysis_size) {
   gate.reach = int2(min(64.0, ceil(5.0 * gate.cell_pixels)));
   gate.color = CurrentSource.SampleLevel(LinearClamp, uv, 0).rgb;
   gate.depth = (has_native_depth != 0 ? NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0) : 0.0);
+  return gate;
+}
+
+HqContourGate CheckHqContour(float2 uv, float2 texel, float2 analysis_size) {
+  HqContourGate gate = SampleHqContourAnchor(uv, texel, analysis_size);
+  if (!HqClosedInBounds(uv, gate.centers)) return gate;
   [unroll] for (uint side = 0; side < 4; ++side) {
     const float2 far_uv = uv + HqClosedDirection(side, texel) * (side < 2 ? gate.reach.x : gate.reach.y);
     if (HqClosedInBounds(far_uv, gate.centers) && !HqClosedCurrentInside(far_uv, gate.color, gate.depth)) {

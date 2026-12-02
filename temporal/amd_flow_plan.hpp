@@ -21,6 +21,7 @@ struct AmdFlowPlan {
   uint64_t base_template_comparisons = 0;
   uint64_t guide_pixels = 0;
   uint64_t guide_tiles = 0;
+  uint64_t search_scratch_bytes = 0;
   uint32_t restart_limit = 0;
   uint32_t contour_pixel_limit = 0;
   uint32_t guide_revisit_limit = 0;
@@ -42,8 +43,8 @@ inline constexpr uint32_t AMD_FLOW_GUIDE_TAP_LIMIT = 32u << 20;
 constexpr AmdFlowPlan PlanAmdFlow(AnalysisExtent analysis, AnalysisExtent guide,
                                  uint64_t comparison_limit = AMD_FLOW_TEMPLATE_COMPARISON_LIMIT,
                                  uint32_t contour_pixel_limit = AMD_FLOW_CONTOUR_PIXEL_LIMIT) {
-  // One complete guide write fits regardless of which algorithm the GPU
-  // selects. Child restarts share the remaining template comparison budget.
+  // Reserve one complete guide write. Child restarts share the remaining
+  // template comparison budget across levels.
   // Contour tiles, thin and wide taps, and repeated guide work have separate GPU limits.
   constexpr uint64_t max_guide_pixels = 8u * 1024u * 1024u;
   constexpr uint32_t full_search_extent = 19;  // 3 template taps across, plus 8 offsets on either side.
@@ -85,6 +86,17 @@ constexpr AmdFlowPlan PlanAmdFlow(AnalysisExtent analysis, AnalysisExtent guide,
   const auto guide_tiles = divide(guide, 8);
   plan.guide_tiles = uint64_t{guide_tiles.width} * guide_tiles.height;
   plan.contour_pixel_limit = static_cast<uint32_t>(std::min<uint64_t>(plan.guide_pixels, contour_pixel_limit));
+  // Matches the allocation header, per-group prefixes and per-window
+  // parent scores in amd_flow_search_budget.hlsli. The finest child has
+  // the most windows, and each stage reuses the same storage.
+  const auto child_windows = plan.levels[0].windows;
+  const auto child_groups = divide(child_windows, 8);
+  const auto contour_groups = divide(guide_tiles, 8);
+  const uint64_t contour_words = 8 * uint64_t{contour_groups.width} * contour_groups.height;
+  const uint64_t child_words = (plan.restart_limit < restart_windows
+      ? 8 * uint64_t{child_groups.width} * child_groups.height + 10 * uint64_t{child_windows.width} * child_windows.height
+      : 0);
+  plan.search_scratch_bytes = sizeof(uint32_t) * (16 + std::max(contour_words, child_words));
   // Keep the measured 960x544 limit as a ceiling. Dense replay writes guide
   // pixels, so a larger search grid does not warrant a larger replay budget.
   constexpr uint64_t reference_analysis_pixels = 960u * 544u;

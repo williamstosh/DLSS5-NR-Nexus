@@ -266,6 +266,12 @@ extern "C" __declspec(dllexport) backend::AmdFlowCompletionState NexusTemporalQu
   return backend::dx12::QueryAmdFlowCompletion(product_id, completion);
 }
 
+extern "C" __declspec(dllexport) backend::AmdFlowCompletionState NexusTemporalQueryAmdFlowLocalCompletionV1Dx12(
+    uint64_t product_id, backend::AmdFlowLocalCompletionV1Dx12* completion) noexcept {
+  if (completion == nullptr) return backend::AmdFlowCompletionState::UNAVAILABLE;
+  return backend::dx12::QueryAmdFlowCompletion(product_id, &completion->completion, &completion->work);
+}
+
 extern "C" __declspec(dllexport) void NexusTemporalRetireMediaDx12(void* context, uint64_t owner) noexcept {
   if (context == nullptr || owner == 0) return;
   try { static_cast<backend::dx12::Context*>(context)->RetireMedia(owner); }

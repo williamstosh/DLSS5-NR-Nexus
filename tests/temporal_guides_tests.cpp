@@ -118,40 +118,56 @@ int main() {
               .refinement.write_status == AmdFlowWriteStatus::WARMING,
           "an exact warm-up receipt identifies the producer without claiming a motion write");
     using backend::AmdFlowCompletionDx12;
+    using backend::AmdFlowLocalWorkDx12;
     using backend::dx12::AmdFlowStatusSlot;
-    static_assert(backend::ABI_VERSION == 4 && sizeof(backend::AmdFlowReceiptDx12) == 48);
-    static_assert(sizeof(AmdFlowCompletionDx12) == 20
-                  && AmdFlowStatusSlot::RESTART_REQUESTS_OFFSET == 256
-                  && AmdFlowStatusSlot::FALLBACK_FLAG_OFFSET == 260
-                  && AmdFlowStatusSlot::GUIDE_TAPS_OFFSET == 264
-                  && AmdFlowStatusSlot::GUIDE_REVISITS_OFFSET == 268
-                  && AmdFlowStatusSlot::GUIDE_FALLBACK_OFFSET == 272
-                  && AmdFlowStatusSlot::GUIDE_REVISIT_LIMIT_OFFSET == 276
-                  && AmdFlowStatusSlot::READBACK_BYTES == 280);
+    static_assert(backend::ABI_VERSION == 4 && sizeof(backend::AmdFlowReceiptDx12) == 48
+                  && sizeof(AmdFlowCompletionDx12) == 20 && sizeof(backend::AmdFlowLocalCompletionV1Dx12) == 80);
+    static_assert(AmdFlowStatusSlot::SEARCH_WORK_OFFSET == 256 && AmdFlowStatusSlot::SEARCH_WORK_BYTES == 16
+                  && AmdFlowStatusSlot::GUIDE_WORK_OFFSET == 272 && AmdFlowStatusSlot::GUIDE_WORK_BYTES == 40
+                  && AmdFlowStatusSlot::READBACK_BYTES == 312);
     const AmdFlowCompletionDx12 provisional{.restart_limit = 8};
     std::array<uint32_t, AmdFlowStatusSlot::READBACK_BYTES / sizeof(uint32_t)> readback{};
-    readback[AmdFlowStatusSlot::RESTART_REQUESTS_OFFSET / sizeof(uint32_t)] = 8;
+    auto* search_work = readback.data() + AmdFlowStatusSlot::SEARCH_WORK_OFFSET / sizeof(uint32_t);
+    auto* guide_work = readback.data() + AmdFlowStatusSlot::GUIDE_WORK_OFFSET / sizeof(uint32_t);
+    const std::array<uint32_t, 4> search_counts{9, 8, 96, 64};
+    const std::array<uint32_t, 10> guide_counts{64, 8, AmdFlowLocalWorkDx12::REVISITS_LIMIT, 7, 48, 7, 7, 3, 4, 1};
+    std::copy(search_counts.begin(), search_counts.end(), search_work);
+    std::copy(guide_counts.begin(), guide_counts.end(), guide_work);
+    AmdFlowLocalWorkDx12 work;
     const auto high = backend::dx12::internal::ResolveAmdFlowCompletion(
-        provisional, AmdFlowWriteStatus::WRITTEN, readback.data());
+        provisional, AmdFlowWriteStatus::WRITTEN, readback.data(), &work);
     check(high.actual == AmdFlowRefinement::HIGH && high.fallback == AmdFlowFallback::NONE
-              && high.write_status == AmdFlowWriteStatus::WRITTEN && high.restart_requests == 8 && high.restart_limit == 8,
-          "a completed HQ product reports requests equal to the limit without falling back");
-    readback[AmdFlowStatusSlot::RESTART_REQUESTS_OFFSET / sizeof(uint32_t)] = 9;
-    readback[AmdFlowStatusSlot::FALLBACK_FLAG_OFFSET / sizeof(uint32_t)] = 1;
-    auto completion = backend::dx12::internal::ResolveAmdFlowCompletion(
+              && high.write_status == AmdFlowWriteStatus::WRITTEN && high.restart_requests == 9 && high.restart_limit == 8
+              && work.available && work.restart_admitted == 8 && work.contour_requested_pixels == 96
+              && work.contour_admitted_pixels == 64 && work.requested_taps == 64 && work.admitted_taps == 48
+              && work.local_flags == AmdFlowLocalWorkDx12::REVISITS_LIMIT && work.applied_revisit_limit == 7
+              && work.requested_revisits == 8 && work.admitted_revisits == 7 && work.executed_revisits == 7
+              && work.motion_writes == 3 && work.confidence_only_writes == 4 && work.verified_unchanged == 1,
+          "the completed tier retains verified writes under simultaneous local limits");
+    const auto cut = backend::dx12::internal::ResolveAmdFlowCompletion(
         provisional, AmdFlowWriteStatus::SCENE_CHANGE, readback.data());
+    check(cut.actual == AmdFlowRefinement::STANDARD && cut.fallback == AmdFlowFallback::NONE
+              && cut.write_status == AmdFlowWriteStatus::SCENE_CHANGE,
+          "the protected product keeps its scene-change status separate from local limits");
+    guide_work[7] = 0;
+    guide_work[2] |= AmdFlowLocalWorkDx12::TAPS_LIMIT;
+    const auto confidence_only = backend::dx12::internal::ResolveAmdFlowCompletion(
+        provisional, AmdFlowWriteStatus::WRITTEN, readback.data(), &work);
+    check(confidence_only.actual == AmdFlowRefinement::HIGH && confidence_only.fallback == AmdFlowFallback::NONE
+              && work.motion_writes == 0 && work.confidence_only_writes == 4,
+          "verified confidence-only writes remain a local refinement");
+    guide_work[8] = 0;
+    const auto unchanged = backend::dx12::internal::ResolveAmdFlowCompletion(
+        provisional, AmdFlowWriteStatus::WRITTEN, readback.data(), &work);
+    check(unchanged.actual == AmdFlowRefinement::STANDARD && unchanged.fallback == AmdFlowFallback::NONE
+              && work.available && work.verified_unchanged == 1,
+          "same-value checks retain the base tier and carry separate completed work evidence");
+    auto completion = backend::dx12::internal::ResolveAmdFlowCompletion(
+        {.actual = AmdFlowRefinement::STANDARD, .fallback = AmdFlowFallback::WORK_BUDGET},
+        AmdFlowWriteStatus::WRITTEN, readback.data(), &work);
     check(completion.actual == AmdFlowRefinement::STANDARD && completion.fallback == AmdFlowFallback::WORK_BUDGET
-              && completion.write_status == AmdFlowWriteStatus::SCENE_CHANGE
-              && completion.restart_requests == 9 && completion.restart_limit == 8,
-          "GPU budget fallback and scene change are independent facts for the same product");
-    readback[AmdFlowStatusSlot::RESTART_REQUESTS_OFFSET / sizeof(uint32_t)] = 8;
-    readback[AmdFlowStatusSlot::FALLBACK_FLAG_OFFSET / sizeof(uint32_t)] = 0;
-    readback[AmdFlowStatusSlot::GUIDE_FALLBACK_OFFSET / sizeof(uint32_t)] = 1;
-    const auto late = backend::dx12::internal::ResolveAmdFlowCompletion(
-        provisional, AmdFlowWriteStatus::WRITTEN, readback.data());
-    check(late.actual == AmdFlowRefinement::STANDARD && late.fallback == AmdFlowFallback::WORK_BUDGET
-              && late.write_status == AmdFlowWriteStatus::WRITTEN && late.restart_requests == 8 && late.restart_limit == 8,
-          "guide work exhaustion falls back even when the search fit the frame budget");
+              && completion.restart_requests == 0 && !work.available,
+          "pre-search rejection never claims local work");
     const auto fixed = backend::dx12::internal::ResolveAmdFlowCompletion(
         {.actual = AmdFlowRefinement::STANDARD, .fallback = AmdFlowFallback::SHADER_UNAVAILABLE},
         AmdFlowWriteStatus::WRITTEN, readback.data());
@@ -162,15 +178,15 @@ int main() {
     receipt.write_status = AmdFlowWriteStatus::UNKNOWN;
     backend::CompleteAmdFlowReceipt(&receipt, completion);
     check(receipt.requested == AmdFlowRefinement::HIGH && receipt.actual == AmdFlowRefinement::STANDARD
-              && receipt.fallback == AmdFlowFallback::WORK_BUDGET && receipt.write_status == AmdFlowWriteStatus::SCENE_CHANGE
+              && receipt.fallback == AmdFlowFallback::WORK_BUDGET && receipt.write_status == AmdFlowWriteStatus::WRITTEN
               && receipt.product_id == 19 && receipt.source_generation == 5 && receipt.source_sequence == 6
               && receipt.grid == standard,
           "completion updates observed facts and retains the original request and product identity");
     check(!backend::dx12::ReadAmdFlowCompletion(0, &completion)
               && !backend::dx12::ReadAmdFlowCompletion(receipt.product_id, &completion)
               && completion.actual == AmdFlowRefinement::STANDARD && completion.fallback == AmdFlowFallback::WORK_BUDGET
-              && completion.write_status == AmdFlowWriteStatus::SCENE_CHANGE
-              && completion.restart_requests == 9 && completion.restart_limit == 8,
+              && completion.write_status == AmdFlowWriteStatus::WRITTEN
+              && completion.restart_requests == 0 && completion.restart_limit == 0,
           "unregistered products cannot overwrite the caller's completion");
     receipt.fallback = AmdFlowFallback::ANALYSIS_UNAVAILABLE;
     backend::CompleteAmdFlowReceipt(&receipt, high);

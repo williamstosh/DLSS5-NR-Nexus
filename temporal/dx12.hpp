@@ -85,14 +85,10 @@ struct Surface {
 struct AmdFlowWorkspace {
   static constexpr uint32_t SEARCH_SRV_COUNT = 9;
   static constexpr uint32_t SEARCH_UAV_COUNT = 3;
-  static constexpr uint32_t MAX_SEARCH_PASSES = 12;
-  // The first two dwords are the completed request count and overflow flag.
-  // The remaining values are GPU-written indirect counts and dispatch arguments.
-  static constexpr uint64_t HIGH_DISPATCH_ARGUMENTS = 16;
-  static constexpr uint64_t STANDARD_DISPATCH_ARGUMENTS = HIGH_DISPATCH_ARGUMENTS + sizeof(D3D12_DISPATCH_ARGUMENTS);
-  static constexpr uint64_t BUDGET_BYTES = STANDARD_DISPATCH_ARGUMENTS + sizeof(D3D12_DISPATCH_ARGUMENTS);
+  // Clear, four reductions, coarse search, four child levels and contour.
+  static constexpr uint32_t MAX_SEARCH_PASSES = 1 + 4 + 1 + 4 * 3 + 3;
+  static constexpr uint64_t BUDGET_BYTES = 40;
   static constexpr uint64_t CONTOUR_RECORD_BYTES = 3 * sizeof(uint32_t);
-  static constexpr uint64_t BUDGET_COMPLETION_BYTES = 2 * sizeof(uint32_t);
 
   struct SearchConstants {
     AnalysisExtent analysis_extent, output_extent;
@@ -102,21 +98,22 @@ struct AmdFlowWorkspace {
     uint32_t contour_pixel_limit = 0;
     uint32_t has_native_depth = 0, contour_enabled = 0;
     std::array<float, 4> source_visible{}, depth_view{};
+    uint32_t search_scratch_offset = 0;
   };
-  static_assert(sizeof(SearchConstants) == 24 * sizeof(uint32_t));
-  static_assert(sizeof(D3D12_DISPATCH_ARGUMENTS) == 3 * sizeof(uint32_t));
+  static_assert(sizeof(SearchConstants) == 25 * sizeof(uint32_t));
 
-  enum class GuidePass : uint32_t { CLEAR = 1, PLAN, RESOLVE, FINISH };
+  enum class GuidePass : uint32_t { CLEAR = 1, PLAN, RESOLVE, FINISH, TALLY };
   // Matches the guide shader's scratch header and the y/z/w members of padding.
-  static constexpr uint64_t GUIDE_WORK_HEADER_BYTES = AmdFlowStatusSlot::READBACK_BYTES - AmdFlowStatusSlot::GUIDE_TAPS_OFFSET;
+  static constexpr uint64_t GUIDE_WORK_HEADER_BYTES = AmdFlowStatusSlot::GUIDE_WORK_BYTES + sizeof(uint32_t);
   static constexpr uint64_t GUIDE_WORK_TILE_BYTES = 4 * sizeof(uint32_t);
+  static constexpr uint64_t GUIDE_WORK_BATCH_BYTES = 2 * sizeof(uint32_t);
+  static constexpr uint32_t GUIDE_WORK_BATCH_TILES = 256;
   static constexpr uint32_t GUIDE_REVISIT_LIMIT_CONSTANT = 29;
   static constexpr uint32_t GUIDE_PASS_CONSTANT = 31;
 
   AmdFlowPlan plan;
   ComPtr<ID3D12RootSignature> search_root, guides_root;
   ComPtr<ID3D12PipelineState> search_pipeline, guides_pipeline;
-  ComPtr<ID3D12CommandSignature> guide_dispatch_signature;
   ComPtr<ID3D12DescriptorHeap> descriptors;
   Buffer budget;
   Buffer guide_work;
@@ -163,17 +160,13 @@ struct AmdFlowWorkspace {
       status = create_pipeline(22, 6, 36, 6, {.data = __amd_flow_guides.data(), .size = __amd_flow_guides.size()},
                                guides_root.GetAddressOf(), guides_pipeline.GetAddressOf());
     }
-    if (SUCCEEDED(status)) {
-      const D3D12_INDIRECT_ARGUMENT_DESC argument{.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
-      const D3D12_COMMAND_SIGNATURE_DESC signature{.ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS),
-                                                   .NumArgumentDescs = 1, .pArgumentDescs = &argument};
-      status = device->CreateCommandSignature(&signature, nullptr, IID_PPV_ARGS(&guide_dispatch_signature));
-    }
     if (FAILED(status)) {
       return (status == E_OUTOFMEMORY ? AmdFlowFallback::RESOURCES_UNAVAILABLE : AmdFlowFallback::SHADER_UNAVAILABLE);
     }
-    if (!budget.Create(device, BUDGET_BYTES + plan.guide_tiles * CONTOUR_RECORD_BYTES)
-        || !guide_work.Create(device, GUIDE_WORK_HEADER_BYTES + plan.guide_tiles * GUIDE_WORK_TILE_BYTES)) {
+    const auto guide_batches = (plan.guide_tiles + GUIDE_WORK_BATCH_TILES - 1) / GUIDE_WORK_BATCH_TILES;
+    if (!budget.Create(device, BUDGET_BYTES + plan.guide_tiles * CONTOUR_RECORD_BYTES + plan.search_scratch_bytes)
+        || !guide_work.Create(device, GUIDE_WORK_HEADER_BYTES + plan.guide_tiles * GUIDE_WORK_TILE_BYTES
+                                      + guide_batches * GUIDE_WORK_BATCH_BYTES)) {
       return AmdFlowFallback::RESOURCES_UNAVAILABLE;
     }
     const D3D12_DESCRIPTOR_HEAP_DESC heap{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -194,13 +187,8 @@ struct AmdFlowWorkspace {
     return AmdFlowFallback::NONE;
   }
 
-  void DispatchGuides(ID3D12GraphicsCommandList* commands, bool high_quality) const {
-    // The unselected pipeline gets zero groups and cannot write guides.
-    commands->ExecuteIndirect(guide_dispatch_signature.Get(), 1, budget.resource.Get(),
-                              high_quality ? HIGH_DISPATCH_ARGUMENTS : STANDARD_DISPATCH_ARGUMENTS, nullptr, 0);
-  }
-
-  void DispatchPlannedGuides(ID3D12GraphicsCommandList* commands, ID3D12Resource* motion, ID3D12Resource* confidence) const {
+  void DispatchPlannedGuides(ID3D12GraphicsCommandList* commands, AnalysisExtent guide,
+                            ID3D12Resource* motion, ID3D12Resource* confidence) const {
     const auto select = [&](GuidePass pass) {
       commands->SetComputeRoot32BitConstant(0, static_cast<uint32_t>(pass), GUIDE_PASS_CONSTANT);
     };
@@ -210,8 +198,13 @@ struct AmdFlowWorkspace {
     select(GuidePass::CLEAR);
     commands->Dispatch(1, 1, 1);
     commands->ResourceBarrier(1, &work_order);
+    const uint32_t groups_x = (guide.width + 7) / 8;
+    const uint32_t groups_y = (guide.height + 7) / 8;
     select(GuidePass::PLAN);
-    DispatchGuides(commands, true);
+    commands->Dispatch(groups_x, groups_y, 1);
+    commands->ResourceBarrier(1, &work_order);
+    select(GuidePass::TALLY);
+    commands->Dispatch((groups_x * groups_y + GUIDE_WORK_BATCH_TILES - 1) / GUIDE_WORK_BATCH_TILES, 1, 1);
     commands->ResourceBarrier(1, &work_order);
     select(GuidePass::RESOLVE);
     commands->Dispatch(1, 1, 1);
@@ -221,7 +214,7 @@ struct AmdFlowWorkspace {
         {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {.pResource = confidence}}};
     commands->ResourceBarrier(3, finish_order);
     select(GuidePass::FINISH);
-    DispatchGuides(commands, true);
+    commands->Dispatch(groups_x, groups_y, 1);
   }
 
   void CopyGuideWork(ID3D12GraphicsCommandList* commands, ID3D12Resource* destination) const {
@@ -229,7 +222,8 @@ struct AmdFlowWorkspace {
         .Transition = {.pResource = guide_work.resource.Get(), .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             .StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
     commands->ResourceBarrier(1, &barrier);
-    commands->CopyBufferRegion(destination, AmdFlowStatusSlot::GUIDE_TAPS_OFFSET, guide_work.resource.Get(), 0, GUIDE_WORK_HEADER_BYTES);
+    commands->CopyBufferRegion(destination, AmdFlowStatusSlot::GUIDE_WORK_OFFSET,
+                                guide_work.resource.Get(), 0, AmdFlowStatusSlot::GUIDE_WORK_BYTES);
     std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
     commands->ResourceBarrier(1, &barrier);
   }
@@ -260,9 +254,9 @@ struct AmdFlowWorkspace {
     const auto start = frame.slot * MAX_SEARCH_PASSES * stride;
     cpu.ptr += start;
     gpu.ptr += start;
-    const auto dispatch = [&](const SearchConstants& settings, ID3D12Resource* luma, std::array<Surface, 2>* parent,
+    const auto dispatch = [&](SearchConstants settings, ID3D12Resource* luma, std::array<Surface, 2>* parent,
                                 const std::array<Surface*, SEARCH_UAV_COUNT>& destinations) {
-      const bool contour_pass = settings.mode == 5;
+      const bool contour_pass = settings.mode == 5 || settings.mode == 9;
       const std::array sources{current, previous, luma, (parent != nullptr ? (*parent)[0].texture.Get() : nullptr),
           (parent != nullptr ? (*parent)[1].texture.Get() : nullptr), scene,
           (contour_pass ? current_source : nullptr), (contour_pass ? previous_source : nullptr),
@@ -287,17 +281,18 @@ struct AmdFlowWorkspace {
         device->CreateUnorderedAccessView((surface != nullptr ? surface->texture.Get() : nullptr), nullptr, &view,
                                           {cpu.ptr + (SEARCH_SRV_COUNT + index) * descriptor_size});
       }
+      settings.search_scratch_offset = static_cast<uint32_t>(BUDGET_BYTES + plan.guide_tiles * CONTOUR_RECORD_BYTES);
       commands->SetComputeRoot32BitConstants(0, sizeof(settings) / 4, &settings, 0);
       commands->SetComputeRootDescriptorTable(1, gpu);
       commands->SetComputeRootDescriptorTable(2, {gpu.ptr + SEARCH_SRV_COUNT * descriptor_size});
-      if (settings.mode == 3 || settings.mode == 4) {
+      if (settings.mode == 3 || settings.mode == 7) {
         commands->Dispatch(1, 1, 1);
       } else {
         const uint32_t windows_per_group = (settings.mode == 1 ? 1u : contour_pass ? 64u : 8u);
         commands->Dispatch((settings.output_extent.width + windows_per_group - 1) / windows_per_group,
                            (settings.output_extent.height + windows_per_group - 1) / windows_per_group, 1);
       }
-      if (settings.mode == 2 || settings.mode == 3 || contour_pass) {
+      if (settings.mode >= 2) {
         const D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
                                              .UAV = {.pResource = budget.resource.Get()}};
         commands->ResourceBarrier(1, &barrier);
@@ -317,29 +312,39 @@ struct AmdFlowWorkspace {
                 .source_extent = plan.levels[index - 1].extent},
                (index > 1 ? pyramid[index - 2].texture.Get() : nullptr), nullptr, {&pyramid[index - 1], nullptr, nullptr});
     }
+    const bool local_restarts = !FitsFixedAmdFlowBudget(plan);
     for (uint32_t remaining = plan.coarsest + 1; remaining != 0; --remaining) {
       const auto index = remaining - 1;
       const bool coarse = index == plan.coarsest;
       const auto& child = plan.levels[index];
       const auto& parent = plan.levels[coarse ? index : index + 1];
-      dispatch({.analysis_extent = analysis, .output_extent = child.windows, .mode = (coarse ? 1u : 2u),
+      SearchConstants settings{.analysis_extent = analysis, .output_extent = child.windows, .mode = (coarse ? 1u : 2u),
                 .level = 1u << index, .parent_step = parent.step, .window_stride = child.step,
-                .parent_extent = parent.windows, .source_extent = child.extent, .restart_limit = plan.restart_limit},
-               (index != 0 ? pyramid[index - 1].texture.Get() : nullptr), (coarse ? nullptr : &seeds[index + 1]),
-               {nullptr, &seeds[index][0], &seeds[index][1]});
+                .parent_extent = parent.windows, .source_extent = child.extent, .restart_limit = plan.restart_limit};
+      auto* luma = (index != 0 ? pyramid[index - 1].texture.Get() : nullptr);
+      auto* parent_seeds = (coarse ? nullptr : &seeds[index + 1]);
+      if (!coarse && local_restarts) {
+        settings.mode = 6;
+        dispatch(settings, luma, parent_seeds, {});
+        settings.mode = 7;
+        dispatch(settings, nullptr, nullptr, {});
+        settings.mode = 8;
+      }
+      dispatch(settings, luma, parent_seeds, {nullptr, &seeds[index][0], &seeds[index][1]});
     }
     const auto source_desc = current_source->GetDesc();
-    dispatch({.analysis_extent = analysis, .output_extent = guide, .mode = 5,
+    SearchConstants contour{.analysis_extent = analysis, .output_extent = guide, .mode = 5,
               .source_extent = {static_cast<uint32_t>(source_desc.Width), source_desc.Height}, .restart_limit = plan.restart_limit,
               .contour_pixel_limit = plan.contour_pixel_limit, .has_native_depth = (frame.native_depth != nullptr ? 1u : 0u),
               .contour_enabled = (dynamic_budget ? 1u : 0u), .source_visible = visible,
-              .depth_view = {frame.depth_view_scale_x, frame.depth_view_scale_y, frame.depth_view_offset_x, frame.depth_view_offset_y}},
-             nullptr, nullptr, {});
+              .depth_view = {frame.depth_view_scale_x, frame.depth_view_scale_y, frame.depth_view_offset_x, frame.depth_view_offset_y}};
+    dispatch(contour, nullptr, nullptr, {});
     if (dynamic_budget) {
-      dispatch({.output_extent = {(guide.width + 7) / 8, (guide.height + 7) / 8}, .mode = 4,
-                .restart_limit = plan.restart_limit, .contour_pixel_limit = plan.contour_pixel_limit}, nullptr, nullptr, {});
-      transition_budget(D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_SOURCE
-                        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      contour.mode = 7;
+      dispatch(contour, nullptr, nullptr, {});
+      contour.mode = 9;
+      dispatch(contour, nullptr, nullptr, {});
+      transition_budget(D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     } else {
       transition_budget(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
@@ -1248,7 +1253,7 @@ struct Context {
     if (flow_status.product_id != 0 && prior_flow.product_id == flow_status.product_id
         && xefg_stage_timing::Enabled()) {
       AmdFlowCompletionDx12 completion;
-      AmdFlowWorkStats work;
+      AmdFlowLocalWorkDx12 work;
       // The old ID is still registered. Query checks its own fence before mapping.
       const auto state = QueryAmdFlowCompletion(prior_flow.product_id, &completion, &work);
       TraceLoggingWrite(xefg_stage_timing::Provider(), "AmdFlowProducerWrite", TraceLoggingLevel(5),
@@ -1263,13 +1268,33 @@ struct Context {
           TraceLoggingUInt32(static_cast<uint32_t>(completion.fallback == AmdFlowFallback::NONE
                                                    ? prior_flow.fallback : completion.fallback), "Fallback"),
           TraceLoggingBool(work.available, "WorkAvailable"),
-          TraceLoggingBool(work.search_exhausted, "SearchBudgetExhausted"),
-          TraceLoggingBool(work.guides_exhausted, "GuideBudgetExhausted"),
-          TraceLoggingUInt32(work.guide_taps, "GuideTapsCharged"),
-          TraceLoggingUInt32(work.guide_revisits, "GuideRevisitsPlanned"),
-          TraceLoggingUInt32(work.guide_revisit_limit, "GuideRevisitLimit"),
+          TraceLoggingBool(work.restart_requests > work.restart_admitted
+                           || work.contour_requested_pixels > work.contour_admitted_pixels, "SearchBudgetExhausted"),
+          TraceLoggingBool(work.local_flags != 0, "GuideBudgetExhausted"),
+          TraceLoggingUInt32(work.requested_taps, "GuideTapsCharged"),
+          TraceLoggingUInt32(work.admitted_revisits, "GuideRevisitsPlanned"),
+          TraceLoggingUInt32(work.applied_revisit_limit, "GuideRevisitLimit"),
           TraceLoggingUInt32(prior_flow.grid.width, "GridWidth"),
           TraceLoggingUInt32(prior_flow.grid.height, "GridHeight"));
+      if (work.available) {
+        TraceLoggingWrite(xefg_stage_timing::Provider(), "AmdFlowLocalWrites", TraceLoggingLevel(5),
+            TraceLoggingUInt64(prior_flow.product_id, "Product"),
+            TraceLoggingUInt64(prior_flow.source_generation, "SourceEpoch"),
+            TraceLoggingUInt64(prior_flow.source_sequence, "SourceSequence"),
+            TraceLoggingUInt32(work.restart_requests, "RestartRequests"),
+            TraceLoggingUInt32(work.restart_admitted, "RestartAdmitted"),
+            TraceLoggingUInt32(work.contour_requested_pixels, "ContourRequestedPixels"),
+            TraceLoggingUInt32(work.contour_admitted_pixels, "ContourAdmittedPixels"),
+            TraceLoggingUInt32(work.requested_taps, "GuideTapsRequested"),
+            TraceLoggingUInt32(work.admitted_taps, "GuideTapsAdmitted"),
+            TraceLoggingUInt32(work.requested_revisits, "GuideRevisitsRequested"),
+            TraceLoggingUInt32(work.admitted_revisits, "GuideRevisitsAdmitted"),
+            TraceLoggingUInt32(work.executed_revisits, "GuideRevisitsExecuted"),
+            TraceLoggingUInt32(work.local_flags, "GuideLimitFlags"),
+            TraceLoggingUInt32(work.motion_writes, "MotionWrites"),
+            TraceLoggingUInt32(work.confidence_only_writes, "ConfidenceOnlyWrites"),
+            TraceLoggingUInt32(work.verified_unchanged, "VerifiedUnchanged"));
+      }
     }
 #endif
     flow_status.Invalidate();
@@ -1496,8 +1521,7 @@ struct Context {
     StandaloneEstimateSlot* current_estimate = nullptr;
     AmdFlowWorkspace* active_amd_workspace = nullptr;
     Constants current_depth_constants{};
-    const auto bind = [&](uint32_t mode, uint32_t page, ID3D12GraphicsCommandList* commands = nullptr,
-                          bool reuse_for_standard = false) {
+    const auto bind = [&](uint32_t mode, uint32_t page, ID3D12GraphicsCommandList* commands = nullptr) {
       if (commands == nullptr) {
         commands = input.commands;
       }
@@ -1529,12 +1553,6 @@ struct Context {
           commands->SetComputeRootUnorderedAccessView(3, workspace->guide_work.resource->GetGPUVirtualAddress());
         }
       };
-      if (reuse_for_standard) {
-        // Both guide PSOs use the same ordinary descriptors. Preserve the
-        // table already referenced by the preceding indirect command.
-        bind_pipeline(nullptr);
-        return;
-      }
       std::array<ID3D12Resource*, 20> sources{};
       if (mode != 11 && mode != 14) sources[0] = current.texture.Get();
       if (mode == 1 || mode == 6 || mode == 9) {
@@ -1728,12 +1746,8 @@ struct Context {
       }
       bind(native_motion != nullptr ? 6u : 1u, 1);
       if (active_amd_workspace != nullptr && asynchronous_receipt) {
-        active_amd_workspace->DispatchPlannedGuides(input.commands, output.motion.texture.Get(), output.confidence.texture.Get());
-        // The search selected either the HQ passes or the direct Standard write.
-        uav_barrier(output.motion.texture.Get());
-        uav_barrier(output.confidence.texture.Get());
-        bind(1, 1, input.commands, true);
-        active_amd_workspace->DispatchGuides(input.commands, false);
+        active_amd_workspace->DispatchPlannedGuides(input.commands, {depth_width, depth_height},
+                                                    output.motion.texture.Get(), output.confidence.texture.Get());
       } else {
         input.commands->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
       }
@@ -1750,9 +1764,9 @@ struct Context {
           input.commands->CopyTextureRegion(&target, 0, 0, 0, &source, &history_bits);
           scene_change.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
           if (active_amd_workspace != nullptr && asynchronous_receipt) {
-            input.commands->CopyBufferRegion(flow_status.readback.Get(), AmdFlowStatusSlot::RESTART_REQUESTS_OFFSET,
+            input.commands->CopyBufferRegion(flow_status.readback.Get(), AmdFlowStatusSlot::SEARCH_WORK_OFFSET,
                                              active_amd_workspace->budget.resource.Get(), 0,
-                                             AmdFlowWorkspace::BUDGET_COMPLETION_BYTES);
+                                             AmdFlowStatusSlot::SEARCH_WORK_BYTES);
             active_amd_workspace->CopyGuideWork(input.commands, flow_status.readback.Get());
           }
         } else if (!ready) {

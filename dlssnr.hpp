@@ -33945,15 +33945,23 @@ inline constexpr const char* kAmdFlowRefinementLabels[] = {"Standard refinement"
 
 inline void DrawAmdFlowReceipt(temporal_backend::AmdFlowReceiptDx12 flow) {
   using temporal_backend::AmdFlowFallback;
+  using temporal_backend::AmdFlowLocalWorkDx12;
   using temporal_backend::AmdFlowRefinement;
   using temporal_backend::AmdFlowWriteStatus;
-  temporal_backend::client::RefreshAmdFlowReceipt(&flow);
+  using temporal_backend::client::AmdFlowLocalObservation;
+  AmdFlowLocalWorkDx12 work;
+  const auto local = temporal_backend::client::RefreshAmdFlowReceipt(&flow, &work);
   const char* status = "Motion write unconfirmed";
   switch (flow.write_status) {
     case AmdFlowWriteStatus::UNKNOWN: break;
     case AmdFlowWriteStatus::WARMING: status = "Warming up AMD optical flow"; break;
     case AmdFlowWriteStatus::SCENE_CHANGE: status = "Scene change protection"; break;
-    case AmdFlowWriteStatus::WRITTEN: status = "Motion vectors written"; break;
+    case AmdFlowWriteStatus::WRITTEN:
+      status = "Motion vectors written";
+      if (local == AmdFlowLocalObservation::CONFIRMED && work.motion_writes == 0) {
+        status = (work.confidence_only_writes != 0 ? "Only motion confidence was refined" : "This frame used the base result");
+      }
+      break;
   }
   const char* fallback = nullptr;
   switch (flow.fallback) {
@@ -33979,6 +33987,25 @@ inline void DrawAmdFlowReceipt(temporal_backend::AmdFlowReceiptDx12 flow) {
     ImGui::TextWrapped("%s · %s", ui::Tr(status), ui::Tr(fallback));
   } else {
     ImGui::TextWrapped("%s", ui::Tr(status));
+  }
+  if (local == AmdFlowLocalObservation::CONFIRMED && flow.write_status == AmdFlowWriteStatus::WRITTEN) {
+    if (work.restart_admitted < work.restart_requests) {
+      ImGui::TextWrapped("%s", ui::Tr("Local search limited"));
+    }
+    if (work.contour_admitted_pixels < work.contour_requested_pixels) {
+      ImGui::TextWrapped("%s", ui::Tr("Local contour refinement limited"));
+    }
+    if ((work.local_flags & AmdFlowLocalWorkDx12::TAPS_LIMIT) != 0) {
+      ImGui::TextWrapped("%s", ui::Tr("Local sampling limited"));
+    }
+    if ((work.local_flags & AmdFlowLocalWorkDx12::REVISITS_LIMIT) != 0) {
+      ImGui::TextWrapped("%s", ui::Tr("Local revisits limited"));
+    }
+  } else if ((local == AmdFlowLocalObservation::DOWNLEVEL || local == AmdFlowLocalObservation::UNCONFIRMED)
+             && flow.write_status != AmdFlowWriteStatus::WARMING && flow.write_status != AmdFlowWriteStatus::SCENE_CHANGE
+             && (flow.fallback == AmdFlowFallback::NONE || flow.fallback == AmdFlowFallback::ANALYSIS_UNAVAILABLE
+                 || (local == AmdFlowLocalObservation::DOWNLEVEL && flow.fallback == AmdFlowFallback::WORK_BUDGET))) {
+    ImGui::TextWrapped("%s", ui::Tr("Local refinement details unconfirmed"));
   }
 }
 

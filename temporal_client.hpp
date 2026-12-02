@@ -55,6 +55,7 @@ struct Module {
   ReadDepthCoverageDx12Fn read_depth_coverage = nullptr;
   ReadAmdFlowStatusDx12Fn read_amd_flow_status = nullptr;
   QueryAmdFlowCompletionDx12Fn query_amd_flow_completion = nullptr;
+  QueryAmdFlowLocalCompletionV1Dx12Fn query_amd_flow_local_completion = nullptr;
   CommitDx12Fn commit = nullptr;
   EnableCameraDx12Fn enable_camera = nullptr;
   EnableCameraWithDeviceIdentityDx12Fn enable_camera_with_device_identity = nullptr;
@@ -163,6 +164,8 @@ inline void Load() {
   candidate->read_amd_flow_status = reinterpret_cast<ReadAmdFlowStatusDx12Fn>(symbol("NexusTemporalReadAmdFlowStatusDx12"));
   candidate->query_amd_flow_completion = reinterpret_cast<QueryAmdFlowCompletionDx12Fn>(
       symbol("NexusTemporalQueryAmdFlowCompletionDx12"));
+  candidate->query_amd_flow_local_completion = reinterpret_cast<QueryAmdFlowLocalCompletionV1Dx12Fn>(
+      symbol("NexusTemporalQueryAmdFlowLocalCompletionV1Dx12"));
   if (candidate->query_amd_flow_completion != nullptr) {
     candidate->record_amd_flow = reinterpret_cast<RecordAmdFlowDx12Fn>(symbol("NexusTemporalRecordAmdFlowV2Dx12"));
     candidate->record_amd_flow_with_depth_prefix = reinterpret_cast<RecordAmdFlowWithDepthPrefixDx12Fn>(
@@ -219,28 +222,54 @@ inline void Load() {
   }
 }
 
-inline void RefreshAmdFlowReceipt(AmdFlowReceiptDx12* receipt) noexcept {
+enum class AmdFlowLocalObservation { NOT_APPLICABLE, PENDING, CONFIRMED, UNCONFIRMED, DOWNLEVEL };
+
+inline AmdFlowLocalObservation RefreshAmdFlowReceipt(
+    AmdFlowReceiptDx12* receipt, AmdFlowLocalWorkDx12* work = nullptr) noexcept {
+  if (work != nullptr) {
+    *work = {};
+  }
+  const bool observe_local = work != nullptr && receipt->requested == AmdFlowRefinement::HIGH;
   const bool pending = receipt->actual == AmdFlowRefinement::PENDING;
   if (receipt->product_id == 0) {
     ApplyAmdFlowObservation(receipt, AmdFlowCompletionState::UNAVAILABLE, {});
-    return;
+    return (observe_local && pending ? AmdFlowLocalObservation::UNCONFIRMED : AmdFlowLocalObservation::NOT_APPLICABLE);
   }
-  if (!pending && receipt->write_status != AmdFlowWriteStatus::UNKNOWN) return;
+  const bool refresh_completion = pending || receipt->write_status == AmdFlowWriteStatus::UNKNOWN;
+  if (!observe_local && !refresh_completion) return AmdFlowLocalObservation::NOT_APPLICABLE;
   std::shared_ptr<Module> module;
   {
     const std::shared_lock lock(modules.mutex, std::try_to_lock);
-    if (!lock.owns_lock()) return;
+    if (!lock.owns_lock()) {
+      return (observe_local ? AmdFlowLocalObservation::PENDING : AmdFlowLocalObservation::NOT_APPLICABLE);
+    }
     module = modules.current;
   }
+  if (observe_local && module != nullptr && module->query_amd_flow_local_completion != nullptr) {
+    AmdFlowLocalCompletionV1Dx12 local;
+    const auto state = module->query_amd_flow_local_completion(receipt->product_id, &local);
+    ApplyAmdFlowObservation(receipt, state, local.completion);
+    switch (state) {
+      case AmdFlowCompletionState::PENDING: return AmdFlowLocalObservation::PENDING;
+      case AmdFlowCompletionState::UNAVAILABLE: return AmdFlowLocalObservation::UNCONFIRMED;
+      case AmdFlowCompletionState::COMPLETE:
+        *work = local.work;
+        return (work->available ? AmdFlowLocalObservation::CONFIRMED : AmdFlowLocalObservation::NOT_APPLICABLE);
+    }
+  }
   if (module != nullptr && module->query_amd_flow_completion != nullptr) {
-    AmdFlowCompletionDx12 completion;
-    const auto state = module->query_amd_flow_completion(receipt->product_id, &completion);
-    ApplyAmdFlowObservation(receipt, state, completion);
+    if (refresh_completion) {
+      AmdFlowCompletionDx12 completion;
+      const auto state = module->query_amd_flow_completion(receipt->product_id, &completion);
+      ApplyAmdFlowObservation(receipt, state, completion);
+    }
+    return (observe_local ? AmdFlowLocalObservation::DOWNLEVEL : AmdFlowLocalObservation::NOT_APPLICABLE);
   } else if (pending) {
     ApplyAmdFlowObservation(receipt, AmdFlowCompletionState::UNAVAILABLE, {});
-  } else if (module != nullptr && module->read_amd_flow_status != nullptr) {
+  } else if (refresh_completion && module != nullptr && module->read_amd_flow_status != nullptr) {
     receipt->write_status = module->read_amd_flow_status(receipt->product_id);
   }
+  return (observe_local ? AmdFlowLocalObservation::UNCONFIRMED : AmdFlowLocalObservation::NOT_APPLICABLE);
 }
 
 struct Dx12Context {

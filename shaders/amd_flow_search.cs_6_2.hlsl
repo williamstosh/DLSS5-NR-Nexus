@@ -1,7 +1,8 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 
 // Level is the base-analysis texel span. Coarse search uses one group per
-// candidate cell; reduction and refinement use one thread per output texel.
+// window, child search one lane per window, and contours one lane per 8x8
+// guide tile. Mode 7 allocates requests for one child level or all contours.
 cbuffer SearchConstants : register(b0) {
   uint2 analysis_extent;
   uint2 output_extent;
@@ -17,6 +18,7 @@ cbuffer SearchConstants : register(b0) {
   uint contour_enabled;
   float4 source_visible;
   float4 depth_view;
+  uint search_scratch_offset;
 };
 
 Texture2D<float4> CurrentAnalysis : register(t0);
@@ -37,6 +39,7 @@ SamplerState LinearClamp : register(s0);
 #include "temporal_analysis_color.hlsli"
 #include "amd_flow_contour_gate.hlsli"
 #include "amd_flow_contour_solve.hlsli"
+#include "amd_flow_search_budget.hlsli"
 
 static const uint TAP_COUNT = 9;
 static const int COARSE_RADIUS = 8;
@@ -45,11 +48,6 @@ static const uint COARSE_COUNT = COARSE_DIAMETER * COARSE_DIAMETER;
 static const uint GROUP_SIZE = 64;
 static const uint INVALID_KEY = 0xffffffffu;
 static const float INVALID_COST = 2.0;
-static const uint RESTART_REQUESTS_OFFSET = 0;
-static const uint RESTART_GATE_OFFSET = 4;
-static const uint HIGH_DISPATCH_ARGUMENTS = 16;
-static const uint STANDARD_DISPATCH_ARGUMENTS = 28;
-
 static const int2 PYRAMID_OFFSETS[TAP_COUNT] = {
     int2(0, 0), int2(-1, -1), int2(0, -1), int2(1, -1), int2(-1, 0),
     int2(1, 0), int2(-1, 1), int2(0, 1), int2(1, 1),
@@ -208,51 +206,163 @@ uint CoarseKey(float cost, uint index, float2 delta) {
   return (uint(rank * 1048576.0) << 9) | index;
 }
 
-[numthreads(8, 8, 1)]
-void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, uint group_index : SV_GroupIndex) {
-  if (mode == 3 || mode == 4) {
-    if (group_index != 0) return;
-    if (mode == 3) {
-      RestartBudget.Store(RESTART_REQUESTS_OFFSET, 0u);
-      RestartBudget.Store(CONTOUR_REQUESTS_OFFSET, 0u);
+Patch LoadPatch(uint2 cell) {
+  Patch patch;
+  patch.base_center = WindowCenter(cell);
+  patch.center = int2(patch.base_center / level);
+  patch.covered = 0;
+  float4 min_sample = 65504.0;
+  float4 max_sample = -65504.0;
+  [unroll] for (uint tap = 0; tap < TAP_COUNT; ++tap) {
+    float4 sample;
+    if (mode == 1) {
+      sample = float4(0.0, 0.0, 0.0, CoarseLuma[tap]);
     } else {
-      const uint overflow = (RestartBudget.Load(RESTART_REQUESTS_OFFSET) > restart_limit
-          || RestartBudget.Load(CONTOUR_REQUESTS_OFFSET) > contour_pixel_limit ? 1u : 0u);
-      // The inactive pipeline receives no thread groups.
-      RestartBudget.Store(RESTART_GATE_OFFSET, overflow);
-      const uint3 groups = uint3(output_extent, 1u);
-      RestartBudget.Store3(HIGH_DISPATCH_ARGUMENTS, overflow == 0u ? groups : 0u);
-      RestartBudget.Store3(STANDARD_DISPATCH_ARGUMENTS, overflow != 0u ? groups : 0u);
+      sample = LoadCurrent(patch.center + PatchOffset(tap));
     }
-    return;
+    if (isfinite(sample.a) && sample.a >= 0.0) {
+      min_sample = min(min_sample, sample);
+      max_sample = max(max_sample, sample);
+      ++patch.covered;
+    } else {
+      sample.a = -1.0;
+    }
+    patch.taps[tap] = sample;
   }
-  if (mode == 5) {
-    // Each thread represents one final 8x8 guide tile. Charge the valid
-    // pixels that could use its contour before running the edge search.
-    if (contour_enabled != 0u && RestartBudget.Load(RESTART_REQUESTS_OFFSET) > restart_limit) return;
-    const uint2 tile = dispatch_id.xy;
-    const uint2 origin = tile * 8u;
-    if (any(origin >= output_extent)) return;
-    const uint2 anchor = origin + 3u;
-    uint3 proposal = 0u;
-    if (contour_enabled != 0u && all(anchor < output_extent) && (SceneChange.Load(int3(1, 0, 0)) & 0x0fu) == 0) {
-      const float2 uv = (anchor + 0.5) / float2(output_extent);
-      const float2 texel = 1.0 / float2(source_extent);
-      const HqContourGate gate = CheckHqContour(uv, texel, float2(analysis_extent));
-      if (gate.mask != 0u) {
-        const uint2 tile_extent = min(8u, output_extent - origin);
-        const uint guide_pixels = tile_extent.x * tile_extent.y;
-        uint prior;
-        RestartBudget.InterlockedAdd(CONTOUR_REQUESTS_OFFSET, guide_pixels, prior);
-        if (prior + guide_pixels <= contour_pixel_limit) proposal = SolveHqContour(gate, uv, texel);
+  const float4 range = max_sample - min_sample;
+  const float3 channel_range = range.rgb / (0.35 + max(abs(min_sample.rgb), abs(max_sample.rgb)));
+  patch.contrast = max(range.a, 0.25 * max(channel_range.r, max(channel_range.g, channel_range.b)));
+  return patch;
+}
+
+void ScoreParentSeeds(Patch patch, uint cache, out Match seeds[17], out Match best) {
+  // The four bracketing parent windows contribute both hypotheses. Past
+  // the penultimate center, the final pair brackets full and partial cells.
+  const float2 parent_position = patch.base_center / parent_step - 0.5;
+  const int2 parent_first = clamp(int2(floor(parent_position)), 0, max(int2(parent_extent) - 2, 0));
+  best = NO_MATCH;
+  [loop] for (uint index = 0; index <= 8; ++index) {
+    Match seed = NO_MATCH;
+    const uint cost_offset = cache + 4u + 4u * index;
+    if (index == 0) {
+      seed.cost = (mode == 8 ? asfloat(RestartBudget.Load(cost_offset)) : MatchCost(patch, seed.delta));
+    } else {
+      const uint parent_index = (index - 1) / 2;
+      const int2 parent = parent_first + int2(parent_index % 2, parent_index / 2);
+      if (all(parent < int2(parent_extent))) {
+        float4 packed;
+        if ((index & 1u) != 0) {
+          packed = ParentPrimary.Load(int3(parent, 0));
+        } else {
+          packed = ParentSecondary.Load(int3(parent, 0));
+        }
+        if (packed.z > 0.0) {
+          // Parent deltas are already in base pixels, including shortened
+          // center intervals. Cache only the scores and reuse these deltas.
+          seed.delta = packed.xy;
+          if (mode == 8) {
+            seed.cost = asfloat(RestartBudget.Load(cost_offset));
+          } else {
+            seed.cost = (all(seed.delta == best.delta) ? best.cost : MatchCost(patch, seed.delta));
+          }
+        }
       }
     }
-    RestartBudget.Store3(HqContourOffset(tile, output_extent), proposal);
+    if (mode == 6) RestartBudget.Store(cost_offset, asuint(seed.cost));
+    seeds[index] = seed;
+    if (Rank(seed) < Rank(best)) best = seed;
+  }
+  [unroll] for (uint index = 9; index < 17; ++index) seeds[index] = NO_MATCH;
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, uint group_index : SV_GroupIndex) {
+  if (mode == 3) {
+    if (group_index == 0) RestartBudget.Store4(RESTART_REQUESTS_OFFSET, uint4(0, 0, 0, 0));
+    return;
+  }
+  if (mode == 7) {
+    AllocateSearchRequests(group_index);
+    return;
+  }
+  if (mode == 5 || mode == 9) {
+    const uint2 tile = dispatch_id.xy;
+    const uint2 origin = tile * 8u;
+    const bool valid = all(origin < output_extent);
+    const uint2 tiles = SearchGroupExtent(output_extent);
+    const uint2 anchor = origin + 3u;
+    const float2 uv = (anchor + 0.5) / float2(output_extent);
+    const float2 texel = 1.0 / float2(source_extent);
+    if (mode == 5) {
+      uint mask = 0;
+      if (contour_enabled != 0u && all(anchor < output_extent) && (SceneChange.Load(int3(1, 0, 0)) & 0x0fu) == 0) {
+        mask = CheckHqContour(uv, texel, float2(analysis_extent)).mask;
+      }
+      // Use the first record word for the gate mask until solve replaces it
+      // with a proposal or clears it. The fixed path always publishes zero.
+      if (valid) RestartBudget.Store3(HqContourOffset(tile, output_extent), uint3(mask, 0u, 0u));
+      if (contour_enabled != 0u) {
+        PublishSearchRequests(group_id.xy, group_index, tiles, ContourRequestClass(tile, mask));
+      }
+    } else {
+      uint mask = 0;
+      if (valid) mask = RestartBudget.Load(HqContourOffset(tile, output_extent));
+      const bool granted = AdmitSearchRequest(group_id.xy, group_index, tiles, ContourRequestClass(tile, mask));
+      if (valid) {
+        uint3 proposal = 0u;
+        if (granted) {
+          HqContourGate gate = SampleHqContourAnchor(uv, texel, float2(analysis_extent));
+          gate.mask = mask;
+          proposal = SolveHqContour(gate, uv, texel);
+        }
+        RestartBudget.Store3(HqContourOffset(tile, output_extent), proposal);
+      }
+    }
     return;
   }
 
   const uint2 cell = (mode == 1 ? group_id.xy : dispatch_id.xy);
-  if (any(cell >= output_extent)) return;
+  const bool valid = all(cell < output_extent);
+  const uint cache = ((mode == 6 || mode == 8) && valid ? SearchWindowOffset(cell) : 0u);
+  bool granted_restart = false;
+  if (mode == 6) {
+    // Zero skips an invalid window, one keeps only parent seeds, and higher
+    // values identify the request class for an optional local restart.
+    uint window_state = 0;
+    uint request_class = NO_SEARCH_REQUEST;
+    if (valid) {
+      if ((SceneChange.Load(int3(1, 0, 0)) & 0x0fu) == 0) {
+        const Patch patch = LoadPatch(cell);
+        if (patch.covered != 0 && patch.contrast > 0.004) {
+          Match seeds[17];
+          Match best;
+          ScoreParentSeeds(patch, cache, seeds, best);
+          window_state = 1u;
+          if (best.cost > 0.020) {
+            request_class = (patch.contrast >= 0.035 && best.cost >= 0.035 ? 0u : 4u);
+            window_state = 2u + request_class;
+          }
+        }
+      }
+      RestartBudget.Store(cache, window_state);
+    }
+    PublishSearchRequests(group_id.xy, group_index, output_extent, request_class);
+    return;
+  }
+  if (mode == 8) {
+    uint window_state = 0;
+    if (valid) window_state = RestartBudget.Load(cache);
+    const uint request_class = (window_state >= 2u ? window_state - 2u : NO_SEARCH_REQUEST);
+    granted_restart = AdmitSearchRequest(group_id.xy, group_index, output_extent, request_class);
+    if (window_state == 0u) {
+      if (valid) {
+        Primary[cell] = 0.0;
+        Secondary[cell] = 0.0;
+      }
+      return;
+    }
+  }
+  if (!valid) return;
 
   if (mode == 0) {
     if ((SceneChange.Load(int3(1, 0, 0)) & 0x0fu) != 0) return;
@@ -293,44 +403,21 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
       }
       return;
     }
-  } else if ((SceneChange.Load(int3(1, 0, 0)) & 0x0fu) != 0) {
+  } else if (mode != 8 && (SceneChange.Load(int3(1, 0, 0)) & 0x0fu) != 0) {
     Primary[cell] = 0.0;
     Secondary[cell] = 0.0;
     return;
   }
 
-  Patch patch;
-  patch.base_center = WindowCenter(cell);
-  patch.center = int2(patch.base_center / level);
   if (mode == 1) {
     if (group_index < TAP_COUNT) {
-      CoarseLuma[group_index] = LoadCurrent(patch.center + PatchOffset(group_index)).a;
+      const int2 center = int2(WindowCenter(cell) / level);
+      CoarseLuma[group_index] = LoadCurrent(center + PatchOffset(group_index)).a;
     }
     GroupMemoryBarrierWithGroupSync();
   }
 
-  patch.covered = 0;
-  float4 min_sample = 65504.0;
-  float4 max_sample = -65504.0;
-  [unroll] for (uint tap = 0; tap < TAP_COUNT; ++tap) {
-    float4 sample;
-    if (mode == 1) {
-      sample = float4(0.0, 0.0, 0.0, CoarseLuma[tap]);
-    } else {
-      sample = LoadCurrent(patch.center + PatchOffset(tap));
-    }
-    if (isfinite(sample.a) && sample.a >= 0.0) {
-      min_sample = min(min_sample, sample);
-      max_sample = max(max_sample, sample);
-      ++patch.covered;
-    } else {
-      sample.a = -1.0;
-    }
-    patch.taps[tap] = sample;
-  }
-  const float4 range = max_sample - min_sample;
-  const float3 channel_range = range.rgb / (0.35 + max(abs(min_sample.rgb), abs(max_sample.rgb)));
-  patch.contrast = max(range.a, 0.25 * max(channel_range.r, max(channel_range.g, channel_range.b)));
+  const Patch patch = LoadPatch(cell);
   if (patch.covered == 0 || patch.contrast <= 0.004) {
     if (mode != 1 || group_index == 0) {
       Primary[cell] = 0.0;
@@ -375,45 +462,27 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
       runner.cost = CoarseCosts[runner_index];
     }
   } else {
-    // The four bracketing parent windows contribute both hypotheses. Each
-    // displacement is re-scored on this child window before it can propagate.
-    // Past the penultimate center, the final pair brackets the same point
-    // for a full or partial last parent cell.
-    const float2 parent_position = patch.base_center / parent_step - 0.5;
-    const int2 parent_first = clamp(int2(floor(parent_position)), 0, max(int2(parent_extent) - 2, 0));
     Match seeds[17];
+    ScoreParentSeeds(patch, cache, seeds, best);
     const float separation = max(4.0, 2.0 * level);
-    bool restart = false;
-    [loop] for (uint index = 0; index < 17; ++index) {
-      Match seed = NO_MATCH;
-      if (index > 0 && index <= 8) {
-        const uint parent_index = (index - 1) / 2;
-        const int2 parent = parent_first + int2(parent_index % 2, parent_index / 2);
-        if (all(parent >= 0) && all(parent < int2(parent_extent))) {
-          float4 packed;
-          if ((index & 1u) != 0) {
-            packed = ParentPrimary.Load(int3(parent, 0));
-          } else {
-            packed = ParentSecondary.Load(int3(parent, 0));
-          }
-          if (packed.z > 0.0) {
-            // Parent deltas are already in base pixels, including when the
-            // parent's last center interval was shorter than a full step.
-            seed.delta = packed.xy;
-            seed.cost = (all(seed.delta == best.delta) ? best.cost : MatchCost(patch, seed.delta));
-          }
+    if (mode == 2 && best.cost > 0.020) {
+      // Host proof bounds every possible request on the single-pass path.
+      granted_restart = true;
+      if (search_scratch_offset != 0u) {
+        const uint wave_requests = WaveActiveCountBits(true);
+        if (WaveIsFirstLane()) {
+          uint ignored;
+          RestartBudget.InterlockedAdd(RESTART_REQUESTS_OFFSET, wave_requests, ignored);
+          RestartBudget.InterlockedAdd(RESTART_GRANTED_OFFSET, wave_requests, ignored);
         }
-      } else if (index == 0 || restart) {
-        seed.delta = (index == 0 ? 0.0 : LevelOffsetDelta(patch.center, 4 * PYRAMID_OFFSETS[index - 8]));
-        seed.cost = MatchCost(patch, seed.delta);
       }
-      seeds[index] = seed;
-      if (Rank(seed) < Rank(best)) best = seed;
-      if (index == 8 && best.cost > 0.020) {
-        // Count denied requests too: any denial makes this frame use Standard.
-        uint request_index;
-        RestartBudget.InterlockedAdd(RESTART_REQUESTS_OFFSET, 1u, request_index);
-        restart = request_index < restart_limit;
+    }
+    if (granted_restart) {
+      [loop] for (uint index = 9; index < 17; ++index) {
+        const float2 delta = LevelOffsetDelta(patch.center, 4 * PYRAMID_OFFSETS[index - 8]);
+        const Match seed = {delta, MatchCost(patch, delta)};
+        seeds[index] = seed;
+        if (Rank(seed) < Rank(best)) best = seed;
       }
     }
     [loop] for (uint index = 0; index < 17; ++index) {

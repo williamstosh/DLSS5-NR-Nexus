@@ -36,13 +36,11 @@ inline AmdFlowStatusRegistry& FlowStatusRegistry() {
 
 struct AmdFlowStatusSlot {
   // The cut texture starts at byte zero and occupies the first pitched row.
-  static constexpr uint32_t RESTART_REQUESTS_OFFSET = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
-  static constexpr uint32_t FALLBACK_FLAG_OFFSET = RESTART_REQUESTS_OFFSET + sizeof(uint32_t);
-  static constexpr uint32_t GUIDE_TAPS_OFFSET = FALLBACK_FLAG_OFFSET + sizeof(uint32_t);
-  static constexpr uint32_t GUIDE_REVISITS_OFFSET = GUIDE_TAPS_OFFSET + sizeof(uint32_t);
-  static constexpr uint32_t GUIDE_FALLBACK_OFFSET = GUIDE_REVISITS_OFFSET + sizeof(uint32_t);
-  static constexpr uint32_t GUIDE_REVISIT_LIMIT_OFFSET = GUIDE_FALLBACK_OFFSET + sizeof(uint32_t);
-  static constexpr uint32_t READBACK_BYTES = GUIDE_REVISIT_LIMIT_OFFSET + sizeof(uint32_t);
+  static constexpr uint32_t SEARCH_WORK_OFFSET = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+  static constexpr uint32_t SEARCH_WORK_BYTES = 4 * sizeof(uint32_t);
+  static constexpr uint32_t GUIDE_WORK_OFFSET = SEARCH_WORK_OFFSET + SEARCH_WORK_BYTES;
+  static constexpr uint32_t GUIDE_WORK_BYTES = 10 * sizeof(uint32_t);
+  static constexpr uint32_t READBACK_BYTES = GUIDE_WORK_OFFSET + GUIDE_WORK_BYTES;
 
   Microsoft::WRL::ComPtr<ID3D12Resource> readback;
   uint64_t product_id = 0;
@@ -99,31 +97,47 @@ struct AmdFlowStatusSlot {
 namespace internal {
 
 inline AmdFlowCompletionDx12 ResolveAmdFlowCompletion(
-    AmdFlowCompletionDx12 provisional, AmdFlowWriteStatus write_status, const uint32_t* words) noexcept {
+    AmdFlowCompletionDx12 provisional, AmdFlowWriteStatus write_status, const uint32_t* words,
+    AmdFlowLocalWorkDx12* work = nullptr) noexcept {
   provisional.write_status = write_status;
-  if (provisional.actual == AmdFlowRefinement::PENDING) {
-    provisional.restart_requests = words[AmdFlowStatusSlot::RESTART_REQUESTS_OFFSET / sizeof(uint32_t)];
-    const bool fallback = words[AmdFlowStatusSlot::FALLBACK_FLAG_OFFSET / sizeof(uint32_t)] != 0
-        || words[AmdFlowStatusSlot::GUIDE_FALLBACK_OFFSET / sizeof(uint32_t)] != 0;
-    provisional.actual = (fallback ? AmdFlowRefinement::STANDARD : AmdFlowRefinement::HIGH);
-    if (fallback) provisional.fallback = AmdFlowFallback::WORK_BUDGET;
+  if (provisional.actual != AmdFlowRefinement::PENDING) {
+    if (work != nullptr) {
+      *work = {};
+    }
+    return provisional;
+  }
+
+  const auto* search = words + AmdFlowStatusSlot::SEARCH_WORK_OFFSET / sizeof(uint32_t);
+  const auto* guide = words + AmdFlowStatusSlot::GUIDE_WORK_OFFSET / sizeof(uint32_t);
+  const uint32_t motion_writes = guide[7];
+  const uint32_t confidence_only_writes = guide[8];
+  const bool refined = write_status == AmdFlowWriteStatus::WRITTEN && (motion_writes != 0 || confidence_only_writes != 0);
+  provisional.actual = (refined ? AmdFlowRefinement::HIGH : AmdFlowRefinement::STANDARD);
+  provisional.restart_requests = search[0];
+  if (work != nullptr) {
+    *work = {.restart_requests = search[0],
+             .restart_admitted = search[1],
+             .contour_requested_pixels = search[2],
+             .contour_admitted_pixels = search[3],
+             .requested_taps = guide[0],
+             .requested_revisits = guide[1],
+             .local_flags = guide[2],
+             .applied_revisit_limit = guide[3],
+             .admitted_taps = guide[4],
+             .admitted_revisits = guide[5],
+             .executed_revisits = guide[6],
+             .motion_writes = motion_writes,
+             .confidence_only_writes = confidence_only_writes,
+             .verified_unchanged = guide[9],
+             .available = true};
   }
   return provisional;
 }
 
 }  // namespace internal
 
-struct AmdFlowWorkStats {
-  uint32_t guide_taps = 0;
-  uint32_t guide_revisits = 0;
-  uint32_t guide_revisit_limit = 0;
-  bool search_exhausted = false;
-  bool guides_exhausted = false;
-  bool available = false;
-};
-
-inline AmdFlowCompletionState QueryAmdFlowCompletion(uint64_t product_id, AmdFlowCompletionDx12* completion,
-                                                      AmdFlowWorkStats* work = nullptr) noexcept {
+inline AmdFlowCompletionState QueryAmdFlowCompletion(
+    uint64_t product_id, AmdFlowCompletionDx12* completion, AmdFlowLocalWorkDx12* work = nullptr) noexcept {
   if (product_id == 0 || completion == nullptr) return AmdFlowCompletionState::UNAVAILABLE;
   auto& registry = internal::FlowStatusRegistry();
   const std::shared_lock lock(registry.mutex, std::try_to_lock);
@@ -137,18 +151,11 @@ inline AmdFlowCompletionState QueryAmdFlowCompletion(uint64_t product_id, AmdFlo
   if (completed < slot.submitted) return AmdFlowCompletionState::PENDING;
   void* mapped = nullptr;
   const bool dynamic = slot.provisional.actual == AmdFlowRefinement::PENDING;
-  const D3D12_RANGE read{0, dynamic ? AmdFlowStatusSlot::READBACK_BYTES : sizeof(uint32_t)};
+  const D3D12_RANGE read{0, (dynamic ? AmdFlowStatusSlot::READBACK_BYTES : sizeof(uint32_t))};
   if (FAILED(slot.buffer->Map(0, &read, &mapped))) return AmdFlowCompletionState::UNAVAILABLE;
   const auto* words = static_cast<const uint32_t*>(mapped);
   const auto write_status = ((words[0] & 0x0fu) == 0 ? AmdFlowWriteStatus::WRITTEN : AmdFlowWriteStatus::SCENE_CHANGE);
-  *completion = internal::ResolveAmdFlowCompletion(slot.provisional, write_status, words);
-  if (work != nullptr && dynamic) {
-    *work = {.guide_taps = words[AmdFlowStatusSlot::GUIDE_TAPS_OFFSET / sizeof(uint32_t)],
-        .guide_revisits = words[AmdFlowStatusSlot::GUIDE_REVISITS_OFFSET / sizeof(uint32_t)],
-        .guide_revisit_limit = words[AmdFlowStatusSlot::GUIDE_REVISIT_LIMIT_OFFSET / sizeof(uint32_t)],
-        .search_exhausted = words[AmdFlowStatusSlot::FALLBACK_FLAG_OFFSET / sizeof(uint32_t)] != 0,
-        .guides_exhausted = words[AmdFlowStatusSlot::GUIDE_FALLBACK_OFFSET / sizeof(uint32_t)] != 0, .available = true};
-  }
+  *completion = internal::ResolveAmdFlowCompletion(slot.provisional, write_status, words, work);
   const D3D12_RANGE written{0, 0};
   slot.buffer->Unmap(0, &written);
   return AmdFlowCompletionState::COMPLETE;

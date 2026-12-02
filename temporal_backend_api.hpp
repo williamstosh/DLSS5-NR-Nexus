@@ -306,6 +306,36 @@ struct AmdFlowCompletionDx12 {
   uint32_t restart_limit = 0;
 };
 
+static_assert(sizeof(AmdFlowReceiptDx12) == 48 && sizeof(AmdFlowCompletionDx12) == 20);
+
+struct AmdFlowLocalWorkDx12 {
+  static constexpr uint32_t TAPS_LIMIT = 1u;
+  static constexpr uint32_t REVISITS_LIMIT = 2u;
+
+  uint32_t restart_requests = 0;
+  uint32_t restart_admitted = 0;
+  uint32_t contour_requested_pixels = 0;
+  uint32_t contour_admitted_pixels = 0;
+  uint32_t requested_taps = 0;
+  uint32_t requested_revisits = 0;
+  uint32_t local_flags = 0;
+  uint32_t applied_revisit_limit = 0;
+  uint32_t admitted_taps = 0;
+  uint32_t admitted_revisits = 0;
+  uint32_t executed_revisits = 0;
+  uint32_t motion_writes = 0;
+  uint32_t confidence_only_writes = 0;
+  uint32_t verified_unchanged = 0;
+  bool available = false;
+};
+
+struct AmdFlowLocalCompletionV1Dx12 {
+  AmdFlowCompletionDx12 completion;
+  AmdFlowLocalWorkDx12 work;
+};
+
+static_assert(sizeof(AmdFlowLocalCompletionV1Dx12) == 80);
+
 enum class AmdFlowCompletionState : uint32_t { PENDING, COMPLETE, UNAVAILABLE };
 
 // Apply a successful completion read for this receipt's product_id.
@@ -450,6 +480,10 @@ using ReadAmdFlowCompletionDx12Fn = bool (*)(uint64_t product_id, AmdFlowComplet
 // v2 polling distinguishes an in-flight product from unavailable evidence.
 using QueryAmdFlowCompletionDx12Fn = AmdFlowCompletionState (*)(
     uint64_t product_id, AmdFlowCompletionDx12* completion) noexcept;
+// Optional versioned query for the same product and fence. Only COMPLETE writes
+// the destination. Fixed-tier products complete with work.available == false.
+using QueryAmdFlowLocalCompletionV1Dx12Fn = AmdFlowCompletionState (*)(
+    uint64_t product_id, AmdFlowLocalCompletionV1Dx12* completion) noexcept;
 
 
 // Optional companion extensions. They do not change the base v4 frame ABI.
