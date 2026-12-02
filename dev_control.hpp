@@ -63,7 +63,9 @@ inline Json Snapshot() {
   Json settings = Json::object();
   for (const auto& group : kSettingSections) {
     for (const auto* setting : group) {
-      if (Allowed(setting->key)) settings[setting->key] = preset_ui::ReadSetting(setting->key);
+      if (setting != &kSetMissingDepthPolicy && Allowed(setting->key)) {
+        settings[setting->key] = preset_ui::ReadSetting(setting->key);
+      }
     }
   }
   for (const auto& setting : preset_ui::kExtraSettings) {
@@ -828,6 +830,9 @@ inline Json Execute(const Json& request) {
     } else {
       response["state"] = Snapshot();
       if (response["state"].value("available", false)) {
+        if (*operation == "set" && request.contains("key") && request["key"] == kSetMissingDepthPolicy.key) {
+          response["state"]["settings"][kSetMissingDepthPolicy.key] = preset_ui::ReadSetting(kSetMissingDepthPolicy.key);
+        }
         // Status can contain both the current state and this cached receipt.
         // Keep bounded events in the current status, rather than duplicating
         // them into every mutation receipt under the same 64 KiB pipe limit.
