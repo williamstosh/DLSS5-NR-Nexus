@@ -299,6 +299,8 @@ IME 等交互专项可在 `menu` 场景显式传 `-CaptureHoldSeconds 900`，只
 
 由用户操作的 IME 验收须额外传 `-ManualImeSession -Scenario menu -RestoreInstallation`，不自动重试。此模式到期只请求介入并继续保护，不向游戏发退出按键；即使工作线程／看门狗失败，恢复路径也保持文件锁等待用户退出，不强退游戏。完成输入后先关闭编辑窗及叠加层，写入上述完成信号，再由用户从游戏菜单正常退出。实际退出、插件 detach 日志、崩溃检查及原文件恢复仍分别验证；提前退出或没有完成信号不记为通过。无人处理时保护会一直保持到所属游戏进程退出，不能关闭保护器进程代替收尾。
 
+自动验收先走正常退出；失败或宽限到期后，仅结束本轮启动、且在操作句柄上核过 EXE、PID 和创建时间的测试进程，不用先证明崩溃。确认进程退出和本轮采集收尾后才解除文件保护。ManualImeSession 不走此兜底。
+
 人工模式启动后不执行 OCR、截图、激活窗口或按键；程序仅确认本次进程／DX12 路径和实际加载模块后等待。用户负责进入主菜单并操作界面；自动记录的进程路径不等于已确认主菜单。非人工 menu／smoke 由脚本桥处理，不执行 OCR 菜单导航。脚本桥使用 [Rusty Witcher 3 Debugger](https://github.com/SpontanCombust/rusty_witcher_debugger) v0.8.0 CLI；将 rw3d_cli.exe 放在被忽略的 .local/game-test/rw3d_cli.exe，SHA-256 必须为 0f04cccc69a9d833d59006fc9a7ff57b6342ac0c7a5b4c985d9379fbc07adf4c。不自动下载或随项目分发；runner 每个脚本请求调用一次 CLI，并记录退出码及回执。冻结 worker 快照包含 runner、desktop、guard、normal_process、桥接客户端及脚本 Mod；依赖导入回归不启动游戏。
 
 双模型定向验证可向直接 wrapper 传 `-NrRuntimePath <310.9.16-DLL>`、

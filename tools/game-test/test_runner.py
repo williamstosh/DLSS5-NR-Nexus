@@ -1185,6 +1185,7 @@ class RecoveryTests(unittest.TestCase):
         self.owned = dict(pid=123, created=1, hwnd=456, path=self.cfg['executable'])
         self.alive = True
         patch = mock.patch.multiple(runner.desktop, same_process=mock.DEFAULT, terminate=mock.DEFAULT,
+                                    close=mock.DEFAULT, wait_exit=mock.DEFAULT,
                                     capture=mock.DEFAULT, key=mock.DEFAULT, ensure_foreground=mock.DEFAULT)
         self.desktop = patch.start()
         self.addCleanup(patch.stop)
@@ -1195,6 +1196,7 @@ class RecoveryTests(unittest.TestCase):
             self.alive = False
 
         self.desktop['terminate'].side_effect = terminate
+        self.desktop['wait_exit'].return_value = False
         self.debugger = mock.Mock(port=37001, last_invocation=None)
 
         def exit_script(function, request_id):

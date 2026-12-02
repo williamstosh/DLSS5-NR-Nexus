@@ -501,6 +501,22 @@ def wait_exit(window, timeout=5):
     finally:
         k.CloseHandle(h)
 
+def close_owned_or_terminate(owned, window=None, timeout=15):
+    """Fall back to terminating only the identity already bound by this run."""
+    if not same_process(owned):
+        return 'already_exited'
+    if window is not None and all(window.get(key) == owned.get(key) for key in ('pid', 'created', 'path')):
+        try:
+            close(window)
+        except OSError:
+            # The owned window may have stopped responding or disappeared.
+            pass
+    if wait_exit(owned, timeout):
+        return 'normal_exit_confirmed'
+    terminate(owned)
+    return 'owned_process_terminated'
+
+
 def terminate(window, timeout=5):
     milliseconds = _timeout_ms(timeout)
     h = k.OpenProcess(QUERY_SYNC | 1, False, window['pid'])

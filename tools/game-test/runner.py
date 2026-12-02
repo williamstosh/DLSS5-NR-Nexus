@@ -1453,7 +1453,8 @@ def recover_owned(cfg, out, owned, *, capture_stopped=False):
                     session.debugger.close()
         if not desktop.same_process(owned):
             return 'owned_process_exited_before_termination'
-        desktop.terminate(owned)
+        method = desktop.close_owned_or_terminate(owned, window=owned)
+        dump(out / 'owned-process-recovery.json', dict(time=stamp(), process=owned, method=method))
         if desktop.same_process(owned):
             raise RuntimeError('Owned process survived termination')
     except Exception as error:
