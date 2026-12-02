@@ -986,7 +986,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
   if (padding.w == GUIDE_WORK_RESOLVE) {
     if (group_index == 0u) {
       const bool exhausted = GuideWork.Load(GUIDE_WORK_TAPS) > padding.z
-          || GuideWork.Load(GUIDE_WORK_REVISITS) > padding.z / GUIDE_WORK_TAPS_PER_REVISIT;
+          || GuideWork.Load(GUIDE_WORK_REVISITS) > GUIDE_WORK_REVISIT_LIMIT;
       GuideWork.Store(GUIDE_WORK_FALLBACK, exhausted ? 1u : 0u);
     }
     return;
