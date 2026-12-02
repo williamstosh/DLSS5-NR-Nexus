@@ -1929,6 +1929,8 @@ int main() {
     frame();
     frame();
     click(find(ui::text::kOpenPresentSettings));
+    frame();
+    frame();
     check(runtime::ui_menu_page == 0 && !runtime::ui_open_present_settings,
           "Present shortcut did not reach the Quality group");
     hover(find("Optional"), ui::text::kGuideOptional, ui::text::kGuideRequired);

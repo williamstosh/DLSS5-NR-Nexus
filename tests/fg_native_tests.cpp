@@ -5057,7 +5057,8 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         Series evaluation;
         std::vector<uint8_t> previous;
         uint32_t previous_actor = 0;
-        native::present_guides.store(estimate ? native::kPresentGuidesOptional : native::kPresentGuidesNever);
+        target.guide_mode = (estimate ? native::kPresentGuidesOptional : native::kPresentGuidesNever);
+        native::present_guides.store(target.guide_mode);
         if (!estimate) {
           const addon::RuntimeLock lock(native::runtime_mutex);
           native::ResetPresentStreamHistory(&owner);
