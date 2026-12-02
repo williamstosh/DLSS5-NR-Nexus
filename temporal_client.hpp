@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 
 #include "../../utils/directx.hpp"
@@ -50,6 +51,7 @@ struct Module {
   RecordAmdFlowDx12Fn record_amd_flow = nullptr;
   RecordAmdFlowWithDepthPrefixDx12Fn record_amd_flow_with_depth_prefix = nullptr;
   RecordSharedGuidesDx12Fn record_shared_guides = nullptr;
+  ReadDepthCoverageDx12Fn read_depth_coverage = nullptr;
   ReadAmdFlowStatusDx12Fn read_amd_flow_status = nullptr;
   QueryAmdFlowCompletionDx12Fn query_amd_flow_completion = nullptr;
   CommitDx12Fn commit = nullptr;
@@ -166,6 +168,7 @@ inline void Load() {
         symbol("NexusTemporalRecordAmdFlowWithDepthPrefixDx12"));
     candidate->record_shared_guides = reinterpret_cast<RecordSharedGuidesDx12Fn>(
         symbol("NexusTemporalRecordSharedGuidesDx12"));
+    candidate->read_depth_coverage = reinterpret_cast<ReadDepthCoverageDx12Fn>(symbol("NexusTemporalReadDepthCoverageDx12"));
   }
   candidate->window = {
       .create = reinterpret_cast<CreateWindowDx12Fn>(symbol("NexusTemporalCreateWindowDx12")),
@@ -410,6 +413,17 @@ struct Delivery {
   bool HasGuides(uint64_t generation, uint64_t sequence) const {
     return fence != nullptr && value != 0 && guides.source_generation == generation
            && guides.source_sequence == sequence;
+  }
+
+  DepthCoverage ReadDepthCoverage() const {
+    if (!guides.depth_ready) return DepthCoverage::UNAVAILABLE;
+    if (native_depth || depth_policy == DepthPolicy::FIXED_PLANE || !depth_policy.has_value()) return DepthCoverage::FULL;
+    if (context == nullptr || context->native == nullptr || context->module->read_depth_coverage == nullptr) {
+      return DepthCoverage::UNAVAILABLE;
+    }
+    return context->module->read_depth_coverage(context->native, &guides,
+        standalone_depth_fence != nullptr ? standalone_depth_fence.Get() : fence.Get(),
+        standalone_depth_fence != nullptr ? standalone_depth_value : value);
   }
 };
 
@@ -871,6 +885,7 @@ struct GuideSubmission {
   }
 
   void Swap(GuideSubmission& other) noexcept {
+    std::swap(claimed_source, other.claimed_source);
     device.Swap(other.device);
     queue.Swap(other.queue);
     fence.Swap(other.fence);

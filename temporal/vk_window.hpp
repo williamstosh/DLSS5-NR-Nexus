@@ -861,7 +861,8 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
             : temporal_guides::Encoding::SDR)};
     const auto resolved = temporal_media::registry.Resolve({reinterpret_cast<uintptr_t>(slot.image), 0}, application);
     if (window->timeline.Observe(resolved.frame) == temporal_guides::Observation::NEW_FRAME) {
-      const auto depth_policy = RequestedTemporalDepthPolicy();
+      const bool shared_depth_needed = (nr && estimate_nr) || fg;
+      const auto depth_policy = (shared_depth_needed ? std::optional{RequestedTemporalDepthPolicy()} : std::nullopt);
       const auto& pair = window->timeline.pair;
       if (!pair.continuous) {
         ++window->source_epoch;
@@ -932,7 +933,8 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
                    .record_motion_source = module.record_motion_source, .stage_nvof_tuned = module.stage_nvof_tuned,
                    .stage_nvof_analysis = module.stage_nvof_analysis, .record_amd_flow = module.record_amd_flow,
                    .record_shared_guides = module.record_shared_guides,
-                   .enqueue_standalone_estimate = module.enqueue_standalone_estimate},
+                   .enqueue_standalone_estimate = module.enqueue_standalone_estimate,
+                   .read_depth_coverage = module.read_depth_coverage},
                native_queue, window->extent, window->format,
                temporal_backend::Shader{.data = __temporal_guides.data(), .size = __temporal_guides.size()}, module.assets.c_str(),
                std::move(window->prepared_interop), UnwrapPresentInteropDevice, amd_settings, analysis_source);
@@ -985,8 +987,9 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
         }
       }
       const bool import_guides = nr_guides || dlaa_ready;
-      const bool want_depth = (nr && estimate_nr) || fg || dlaa_ready || dlaa_warming;
-      vulkan_backend::EstimateReceipt receipt{.depth = {.policy = depth_policy,
+      const bool want_depth = shared_depth_needed || dlaa_ready || dlaa_warming;
+      vulkan_backend::EstimateReceipt receipt{.depth = {
+          .policy = depth_policy.value_or(temporal_backend::DepthPolicy::INTERMITTENT),
           .unavailable_reason = (want_depth ? "vulkan_depth_estimator_unavailable" : nullptr)}};
       const auto nvof = RequestedTemporalNvof();
       if ((nr_guides || fg || dlaa_ready || dlaa_warming) && window->estimator != nullptr) {
@@ -1037,7 +1040,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       }
       {
         std::unique_lock lock(window->native_guides_mutex);
-        window->guide_depth = (estimate ? std::optional{receipt.depth} : std::nullopt);
+        window->guide_depth = (shared_depth_needed ? std::optional{receipt.depth} : std::nullopt);
       }
       bool waits_consumed = receipt.source_submitted;
       if (nr && !waits_consumed && request.waitSemaphoreCount != 0) {

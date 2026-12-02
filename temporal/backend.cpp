@@ -2,6 +2,8 @@
  * Copyright (C) 2026
  * SPDX-License-Identifier: MIT
  */
+#include <optional>
+
 #include "dx12.hpp"
 #include "fg_dx12.hpp"
 #include "dx11_frontend.hpp"
@@ -228,6 +230,12 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordSharedGuides
             || prefix->compute->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_COMPUTE))) return backend::Result::INVALID_INPUT;
   }
   return RecordAmdFlowDx12(context, input, nullptr, refinement, output, origin, receipt, true, prefix, depth_policy);
+}
+
+extern "C" __declspec(dllexport) backend::DepthCoverage NexusTemporalReadDepthCoverageDx12(
+    void* context, const backend::OutputDx12* output, ID3D12Fence* fence, uint64_t value) noexcept {
+  if (context == nullptr || output == nullptr) return backend::DepthCoverage::UNAVAILABLE;
+  return static_cast<backend::dx12::Context*>(context)->ReadDepthCoverage(*output, fence, value);
 }
 
 extern "C" __declspec(dllexport) backend::AmdFlowWriteStatus NexusTemporalReadAmdFlowStatusDx12(uint64_t product_id) noexcept {

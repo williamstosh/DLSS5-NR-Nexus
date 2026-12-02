@@ -34,6 +34,7 @@ namespace renodx::addons::dlss5::temporal_backend::dx12 {
 using Microsoft::WRL::ComPtr;
 inline constexpr uint32_t DESCRIPTORS_PER_PASS = 32;
 inline constexpr uint32_t PASSES_PER_SOURCE = 8;
+inline constexpr uint32_t DEPTH_COVERAGE_OFFSET = 5 * sizeof(float);
 namespace camera = standalone_xefg_camera;
 
 inline DXGI_FORMAT NativeDepthSrvFormat(const D3D12_RESOURCE_DESC& depth) {
@@ -356,6 +357,8 @@ struct Output {
   ComPtr<ID3D12Resource> body_readback;
   ComPtr<ID3D12Fence> feedback_fence;
   uint64_t feedback_value = 0, feedback_generation = 0, feedback_sequence = 0;
+  ID3D12Resource* coverage_depth = nullptr;
+  bool propagation_feedback = false;
   AmdFlowStatusSlot amd_status;
   AmdFlowReceiptDx12 amd_flow;
   MotionSourceDx12 motion_source = MotionSourceDx12::UNAVAILABLE;
@@ -372,6 +375,7 @@ struct StandaloneEstimateSlot {
   ComPtr<ID3D12CommandAllocator> allocator;
   ComPtr<ID3D12GraphicsCommandList> convert;
   camera::FrameId prepared;
+  bool writes_coverage = false;
   uint64_t reference_sequence = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   xefg_stage_timing::Sample timing;
@@ -545,7 +549,33 @@ struct Context {
 #endif
     *result = {.motion = outputs[input.slot].motion.texture.Get(), .depth = target->depth.texture.Get(),
                .reference_sequence = target->reference_sequence};
+    if (target->writes_coverage) {
+      outputs[input.slot].coverage_depth = result->depth;
+    }
     return true;
+  }
+
+  DepthCoverage ReadDepthCoverage(const OutputDx12& guide, ID3D12Fence* fence, uint64_t value) const {
+    if (fence == nullptr || value == 0 || guide.depth == nullptr || !guide.depth_ready) return DepthCoverage::UNAVAILABLE;
+    for (const auto& output : outputs) {
+      if (output.coverage_depth != guide.depth || output.feedback == nullptr
+          || output.feedback_generation != guide.source_generation || output.feedback_sequence != guide.source_sequence) continue;
+      const auto completed = fence->GetCompletedValue();
+      if (completed == UINT64_MAX) return DepthCoverage::UNAVAILABLE;
+      if (completed < value) return DepthCoverage::PENDING;
+      const D3D12_RANGE read{DEPTH_COVERAGE_OFFSET, DEPTH_COVERAGE_OFFSET + sizeof(uint32_t)};
+      const D3D12_RANGE unchanged{0, 0};
+      void* mapped = nullptr;
+      if (FAILED(output.feedback->Map(0, &read, &mapped))) {
+        return DepthCoverage::UNAVAILABLE;
+      }
+      const auto* fields = static_cast<const uint32_t*>(mapped);
+      const auto coverage = (fields[DEPTH_COVERAGE_OFFSET / sizeof(uint32_t)] == 0
+                                 ? DepthCoverage::FULL : DepthCoverage::INCOMPLETE);
+      output.feedback->Unmap(0, &unchanged);
+      return coverage;
+    }
+    return DepthCoverage::UNAVAILABLE;
   }
 
   ~Context() {
@@ -1102,9 +1132,9 @@ struct Context {
                                                         .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
                                                         .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                                                         .Texture2D = {.MipLevels = 1}};
-      const D3D12_UNORDERED_ACCESS_VIEW_DESC body_view{.Format = DXGI_FORMAT_UNKNOWN,
+      const D3D12_UNORDERED_ACCESS_VIEW_DESC body_view{.Format = DXGI_FORMAT_R32_TYPELESS,
                                                        .ViewDimension = D3D12_UAV_DIMENSION_BUFFER,
-                                                       .Buffer = {.NumElements = 64, .StructureByteStride = sizeof(float)}};
+                                                       .Buffer = {.NumElements = 64, .Flags = D3D12_BUFFER_UAV_FLAG_RAW}};
       device->CreateShaderResourceView(input.color, &source_view, cpu(0));
       device->CreateUnorderedAccessView(output.alignment.resource.Get(), nullptr, &body_view, cpu(29));
       Constants constants{.mode = 10, .transfer_function = transfer_function, .source_visible = {visible[0], visible[1], visible[2], visible[3]}};
@@ -1302,7 +1332,7 @@ struct Context {
       anchor_refresh_due = true;
     }
     for (const auto& prior : outputs) {
-      if (!infer_depth || prior.feedback_fence == nullptr || prior.feedback_generation != input.source_generation
+      if (!infer_depth || !prior.propagation_feedback || prior.feedback_fence == nullptr || prior.feedback_generation != input.source_generation
           || prior.feedback_sequence <= feedback_sequence) continue;
       const auto completed = prior.feedback_fence->GetCompletedValue();
       if (completed == UINT64_MAX || completed < prior.feedback_value) continue;
@@ -1338,8 +1368,10 @@ struct Context {
     output.media_anchor = false;
     output.feedback_fence.Reset();
     output.feedback_value = 0;
-    output.feedback_generation = infer_depth ? input.source_generation : 0;
+    output.feedback_generation = (infer_depth || current_model_depth ? input.source_generation : 0);
     output.feedback_sequence = input.source_sequence;
+    output.coverage_depth = nullptr;
+    output.propagation_feedback = infer_depth;
     if (pending_anchors[input.slot] != nullptr && anchor_worker != nullptr) {
       std::unique_lock lock(anchor_worker->mutex);
       pending_anchors[input.slot].reset();
@@ -1568,7 +1600,7 @@ struct Context {
         destinations[2] = output.confidence.texture.Get();
       }
       if (mode == 3 || mode == 9 || mode == 13) destinations[4] = output.depth.texture.Get();
-      if (mode >= 3 && mode <= 5) destinations[5] = output.alignment.resource.Get();
+      if ((mode >= 3 && mode <= 5) || mode == 14) destinations[5] = output.alignment.resource.Get();
       if (mode == 11 || mode == 14) {
         destinations[4] = current_estimate->depth.texture.Get();
       } else if (mode == 12) {
@@ -1579,11 +1611,15 @@ struct Context {
                                                DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_UNKNOWN};
       for (uint32_t index = 0; index < destinations.size(); ++index) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC view{.Format = formats[index], .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
-        if (index == 3 || index == 5) {
+        if (index == 3) {
           view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-          view.Buffer = {.NumElements = (index == 3 && pass.anchor_width != 0
-                                             ? pass.anchor_width * pass.anchor_height * 3 : 64u),
+          view.Buffer = {.NumElements = (pass.anchor_width != 0 ? pass.anchor_width * pass.anchor_height * 3 : 64u),
                          .StructureByteStride = sizeof(float)};
+        }
+        if (index == 5) {
+          view.Format = DXGI_FORMAT_R32_TYPELESS;
+          view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+          view.Buffer = {.NumElements = 64, .Flags = D3D12_BUFFER_UAV_FLAG_RAW};
         }
         device->CreateUnorderedAccessView(destinations[index], nullptr, &view, cpu(24 + index));
       }
@@ -1763,8 +1799,25 @@ struct Context {
         conversion->ResourceBarrier(1, &raw_depth);
         current_estimate->depth.Transition(conversion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         bind(current_model_depth ? 14u : 11u, 7, conversion);
+        if (current_model_depth) {
+          constexpr uint32_t mode = offsetof(Constants, mode) / sizeof(uint32_t);
+          conversion->SetComputeRoot32BitConstant(0, 15u, mode);
+          conversion->Dispatch(1, 1, 1);
+          uav_barrier(output.alignment.resource.Get(), conversion);
+          conversion->SetComputeRoot32BitConstant(0, 14u, mode);
+        }
         conversion->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
         current_estimate->depth.Transition(conversion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (current_model_depth) {
+          D3D12_RESOURCE_BARRIER coverage{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+              .Transition = {.pResource = output.alignment.resource.Get(), .Subresource = 0,
+                  .StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
+          conversion->ResourceBarrier(1, &coverage);
+          conversion->CopyBufferRegion(output.feedback.Get(), DEPTH_COVERAGE_OFFSET, output.alignment.resource.Get(),
+                                       DEPTH_COVERAGE_OFFSET, sizeof(uint32_t));
+          std::swap(coverage.Transition.StateBefore, coverage.Transition.StateAfter);
+          conversion->ResourceBarrier(1, &coverage);
+        }
         std::swap(raw_depth.Transition.StateBefore, raw_depth.Transition.StateAfter);
         conversion->ResourceBarrier(1, &raw_depth);
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1775,6 +1828,7 @@ struct Context {
 #endif
         if (SUCCEEDED(conversion->Close())) {
           current_estimate->prepared = {input.source_generation, input.source_sequence};
+          current_estimate->writes_coverage = current_model_depth;
           current_estimate->reference_sequence = (ready && !reset ? sequence : 0);
           if (split_pack) depth_prefix->packed = true;
         }
@@ -1833,9 +1887,11 @@ struct Context {
         D3D12_RESOURCE_BARRIER copy_point{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                                           .Transition = {.pResource = output.alignment.resource.Get(), .Subresource = 0, .StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
         input.commands->ResourceBarrier(1, &copy_point);
-        input.commands->CopyBufferRegion(output.feedback.Get(), 0, output.alignment.resource.Get(), 0, 5 * sizeof(float));
+        input.commands->CopyBufferRegion(output.feedback.Get(), 0, output.alignment.resource.Get(), 0,
+                                         DEPTH_COVERAGE_OFFSET + sizeof(uint32_t));
         std::swap(copy_point.Transition.StateBefore, copy_point.Transition.StateAfter);
         input.commands->ResourceBarrier(1, &copy_point);
+        output.coverage_depth = output.depth.texture.Get();
       }
     }
     if (fixed_depth || (normalize_native_depth && input.native_depth != nullptr)) {

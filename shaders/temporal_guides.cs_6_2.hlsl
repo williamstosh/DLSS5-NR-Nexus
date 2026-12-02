@@ -34,7 +34,7 @@ RWTexture2D<float2> Motion : register(u1);
 RWTexture2D<float> Confidence : register(u2);
 RWStructuredBuffer<float> ModelInput : register(u3);
 RWTexture2D<float> Depth : register(u4);
-RWStructuredBuffer<float> Alignment : register(u5);
+RWByteAddressBuffer Alignment : register(u5);
 SamplerState LinearClamp : register(s0);
 
 #include "temporal_analysis_color.hlsli"
@@ -535,6 +535,13 @@ float RelativeInverseDepth(float value) {
   return inverse_depth / (inverse_depth + 4.0);
 }
 
+void RecordUnknownDepth(float value) {
+  const float stored = f16tof32(f32tof16(value));
+  if (WaveActiveAnyTrue(!(stored > 0.0 && stored < 1.0)) && WaveIsFirstLane()) {
+    Alignment.InterlockedOr(20u, 1u);
+  }
+}
+
 bool InSourceView(float2 uv) {
   return all(uv >= source_visible.zw) && all(uv <= source_visible.zw + source_visible.xy);
 }
@@ -626,7 +633,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
         total += Luminance(PhotoColor(Current.SampleLevel(LinearClamp, uv, 0).rgb, transfer_function));
       }
     }
-    Alignment[group_index] = total * 0.25;
+    Alignment.Store(group_index * 4u, asuint(total * 0.25));
     return;
   }
   if (mode == 11) {
@@ -639,7 +646,13 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     const float2 uv = (pixel + 0.5) / float2(width, height);
     const float2 local_uv = (uv - source_visible.zw) / source_visible.xy;
     const bool covered = all(local_uv >= 0.0) && all(local_uv <= 1.0);
-    Depth[pixel] = (covered ? (mode == 13 ? 0.5 : RelativeInverseDepth(SampleModelDepth(local_uv))) : 0.0);
+    const float value = (covered ? (mode == 13 ? 0.5 : RelativeInverseDepth(SampleModelDepth(local_uv))) : 0.0);
+    Depth[pixel] = value;
+    if (mode == 14 && covered) RecordUnknownDepth(value);
+    return;
+  }
+  if (mode == 15) {
+    if (group_index == 0) Alignment.Store(20u, 0u);
     return;
   }
   // The eight history bits cover the complete motion chain back to a retained anchor.
@@ -661,7 +674,10 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       const float2 texel = 1.0 / float2(width, height);
       const float edge = abs(y - PreviousDepth.SampleLevel(LinearClamp, old_uv + texel, 0));
       weight *= saturate(1.0 - edge * 20.0);
-      if (mode == 5) weight *= min(1.0, 0.025 / max(abs(Alignment[0] * x + Alignment[1] - y), 1e-5));
+      if (mode == 5) {
+        const float2 fit = asfloat(Alignment.Load2(0));
+        weight *= min(1.0, 0.025 / max(abs(fit.x * x + fit.y - y), 1e-5));
+      }
       total_weight += weight;
       x_sum += weight * x; y_sum += weight * y;
       xx_sum += weight * x * x; xy_sum += weight * x * y;
@@ -681,11 +697,10 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       const float denominator = sums[0][0] * sums[3][0] - sums[1][0] * sums[1][0];
       const float scale = (sums[0][0] * sums[4][0] - sums[1][0] * sums[2][0]) / max(denominator, 1e-5);
       const bool aligned = sums[0][0] >= 32.0 && denominator > 1e-5 && scale > 0.0 && scale < 8.0;
-      Alignment[0] = aligned ? scale : 1.0;
-      Alignment[1] = aligned ? (sums[2][0] - scale * sums[1][0]) / sums[0][0] : 0.0;
-      Alignment[2] = aligned ? 1.0 : 0.0;
-      Alignment[3] = sums[5][0] / 2304.0;
-      Alignment[4] = float(cut_history);
+      Alignment.Store4(0, asuint(float4(aligned ? scale : 1.0,
+          aligned ? (sums[2][0] - scale * sums[1][0]) / sums[0][0] : 0.0,
+          aligned ? 1.0 : 0.0, sums[5][0] / 2304.0)));
+      Alignment.Store2(16, uint2(asuint(float(cut_history)), 0u));
     }
     return;
   }
@@ -711,7 +726,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     const float anchor = (anchor_in_current_shot ? SampleAnchor(uv) : 0.0);
     float value = old_depth;
     if (anchor > 0.0) {
-      const float aligned = saturate(Alignment[0] * anchor + Alignment[1]);
+      const float2 fit = asfloat(Alignment.Load2(0));
+      const float aligned = saturate(fit.x * anchor + fit.y);
       const float difference = abs(aligned - old_depth);
       const float weight = old_depth <= 0.0 ? 1.0 : max(1.0 - confidence, difference > 0.12 ? 0.8 : 0.15);
       value = lerp(old_depth, aligned, weight);
@@ -743,7 +759,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
         }
       }
     }
-    Depth[pixel] = saturate(value);
+    const float stored = saturate(value);
+    Depth[pixel] = stored;
+    RecordUnknownDepth(stored);
     return;
   }
   if (mode == 6) {

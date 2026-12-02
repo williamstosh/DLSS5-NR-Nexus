@@ -3,6 +3,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -24,6 +25,7 @@ struct EstimatorApi {
   RecordAmdFlowDx12Fn record_amd_flow = nullptr;
   RecordSharedGuidesDx12Fn record_shared_guides = nullptr;
   EnqueueStandaloneEstimateDx12Fn enqueue_standalone_estimate = nullptr;
+  ReadDepthCoverageDx12Fn read_depth_coverage = nullptr;
 };
 
 enum class DepthSource : uint8_t { UNAVAILABLE, NATIVE, FIXED_PLANE, CURRENT_MODEL, INTERMITTENT };
@@ -339,7 +341,8 @@ struct Estimator {
       EnsureConfidenceTarget ensure_confidence = nullptr, void* confidence_owner = nullptr,
       const NvofOptionDx12& nvof = {}, EnsureConfidenceTarget ensure_dlaa_motion = nullptr,
       AmdFlowRefinement refinement = AmdFlowRefinement::STANDARD,
-      DepthPolicy depth_policy = DepthPolicy::INTERMITTENT, bool want_depth = true) {
+      std::optional<DepthPolicy> shared_depth_policy = std::nullopt, bool want_depth = true) {
+    const auto depth_policy = shared_depth_policy.value_or(DepthPolicy::INTERMITTENT);
     EstimateReceipt receipt{.depth = {.policy = depth_policy,
         .unavailable_reason = (want_depth ? "vulkan_guide_submission_unavailable" : nullptr)}};
     const auto cancel = [&](int*) { if (receipt.source_submitted && receipt.completion_value == 0) { failed = true; } };
@@ -595,7 +598,7 @@ struct Estimator {
     const AnalysisExtent grid{.width = create_info.analysis_width, .height = create_info.analysis_height};
     const auto record_guides = [&](void* producer, const FrameDx12& frame, OutputDx12* output,
                                    MotionSourceDx12* origin, AmdFlowReceiptDx12* amd) {
-      const bool shared = producer == context && api.record_shared_guides != nullptr;
+      const bool shared = producer == context && shared_depth_policy.has_value() && api.record_shared_guides != nullptr;
       if (shared || api.record_amd_flow != nullptr) {
         Result result;
         if (shared) {
