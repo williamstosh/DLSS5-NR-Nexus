@@ -18,6 +18,8 @@
 
 #include "../temporal_backend_api.hpp"
 #include "amd_flow_guides.h"
+#include "amd_flow_guides_plan.h"
+#include "amd_flow_guides_retry.h"
 #include "amd_flow_guides_seam.h"
 #include "amd_flow_plan.hpp"
 #include "amd_flow_search.h"
@@ -118,6 +120,7 @@ struct AmdFlowWorkspace {
   AmdFlowPlan plan;
   ComPtr<ID3D12RootSignature> search_root, guides_root;
   ComPtr<ID3D12PipelineState> search_pipeline, guides_pipeline;
+  ComPtr<ID3D12PipelineState> guide_plan_pipeline, guide_retry_pipeline;
   ComPtr<ID3D12DescriptorHeap> descriptors;
   Buffer budget;
   Buffer guide_work;
@@ -132,28 +135,30 @@ struct AmdFlowWorkspace {
   AmdFlowFallback Initialize(ID3D12Device* device) {
     const auto create_pipeline = [&](uint32_t srv_count, uint32_t uav_count, uint32_t constants, uint32_t budget_register,
                                      Shader shader, ID3D12RootSignature** root, ID3D12PipelineState** pipeline) {
-      const D3D12_DESCRIPTOR_RANGE ranges[]{
-          {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = srv_count},
-          {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV, .NumDescriptors = uav_count}};
-      D3D12_ROOT_PARAMETER parameters[4]{};
-      parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-      parameters[0].Constants = {.ShaderRegister = 0, .Num32BitValues = constants};
-      parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-      parameters[3].Descriptor = {.ShaderRegister = budget_register};
-      for (uint32_t index = 0; index < 2; ++index) {
-        parameters[index + 1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        parameters[index + 1].DescriptorTable = {.NumDescriptorRanges = 1, .pDescriptorRanges = &ranges[index]};
+      if (*root == nullptr) {
+        const D3D12_DESCRIPTOR_RANGE ranges[]{
+            {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = srv_count},
+            {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV, .NumDescriptors = uav_count}};
+        D3D12_ROOT_PARAMETER parameters[4]{};
+        parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        parameters[0].Constants = {.ShaderRegister = 0, .Num32BitValues = constants};
+        parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        parameters[3].Descriptor = {.ShaderRegister = budget_register};
+        for (uint32_t index = 0; index < 2; ++index) {
+          parameters[index + 1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+          parameters[index + 1].DescriptorTable = {.NumDescriptorRanges = 1, .pDescriptorRanges = &ranges[index]};
+        }
+        const D3D12_STATIC_SAMPLER_DESC sampler{.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            .AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP, .AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            .AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP, .MaxLOD = D3D12_FLOAT32_MAX};
+        const D3D12_ROOT_SIGNATURE_DESC signature{.NumParameters = 4, .pParameters = parameters,
+                                                  .NumStaticSamplers = 1, .pStaticSamplers = &sampler};
+        ComPtr<ID3DBlob> blob;
+        auto status = D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr);
+        if (FAILED(status)) return status;
+        status = device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(root));
+        if (FAILED(status)) return status;
       }
-      const D3D12_STATIC_SAMPLER_DESC sampler{.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-          .AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP, .AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-          .AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP, .MaxLOD = D3D12_FLOAT32_MAX};
-      const D3D12_ROOT_SIGNATURE_DESC signature{.NumParameters = 4, .pParameters = parameters,
-                                                .NumStaticSamplers = 1, .pStaticSamplers = &sampler};
-      ComPtr<ID3DBlob> blob;
-      auto status = D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr);
-      if (FAILED(status)) return status;
-      status = device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(root));
-      if (FAILED(status)) return status;
       const D3D12_COMPUTE_PIPELINE_STATE_DESC description{.pRootSignature = *root,
           .CS = {.pShaderBytecode = shader.data, .BytecodeLength = shader.size}};
       return device->CreateComputePipelineState(&description, IID_PPV_ARGS(pipeline));
@@ -170,16 +175,28 @@ struct AmdFlowWorkspace {
         && options.TypedUAVLoadAdditionalFormats
         && SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &motion_format, sizeof(motion_format)))
         && (motion_format.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0) {
-      status = create_pipeline(22, 6, 36, 6, {.data = __amd_flow_guides_seam.data(), .size = __amd_flow_guides_seam.size()},
-                               guides_root.GetAddressOf(), guides_pipeline.GetAddressOf());
+      status = create_pipeline(22, 6, 36, 6, {.data = __amd_flow_guides_plan.data(), .size = __amd_flow_guides_plan.size()},
+                               guides_root.GetAddressOf(), guide_plan_pipeline.GetAddressOf());
+      if (SUCCEEDED(status)) {
+        status = create_pipeline(22, 6, 36, 6, {.data = __amd_flow_guides_seam.data(), .size = __amd_flow_guides_seam.size()},
+                                 guides_root.GetAddressOf(), guides_pipeline.GetAddressOf());
+      }
+      if (FAILED(status)) {
+        guide_plan_pipeline.Reset();
+        guides_pipeline.Reset();
+      }
       D3D12_FEATURE_DATA_FORMAT_SUPPORT confidence_format{.Format = DXGI_FORMAT_R16_FLOAT};
-      can_revisit_thin = SUCCEEDED(status)
+      if (SUCCEEDED(status)
           && SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &confidence_format, sizeof(confidence_format)))
-          && (confidence_format.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0;
+          && (confidence_format.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0) {
+        can_revisit_thin = SUCCEEDED(create_pipeline(22, 6, 36, 6,
+            {.data = __amd_flow_guides_retry.data(), .size = __amd_flow_guides_retry.size()},
+            guides_root.GetAddressOf(), guide_retry_pipeline.GetAddressOf()));
+      }
     }
     if (guides_pipeline == nullptr) {
       status = create_pipeline(22, 6, 36, 6, {.data = __amd_flow_guides.data(), .size = __amd_flow_guides.size()},
-                               guides_root.ReleaseAndGetAddressOf(), guides_pipeline.ReleaseAndGetAddressOf());
+                               guides_root.GetAddressOf(), guides_pipeline.GetAddressOf());
     }
     if (FAILED(status)) {
       return (status == E_OUTOFMEMORY ? AmdFlowFallback::RESOURCES_UNAVAILABLE : AmdFlowFallback::SHADER_UNAVAILABLE);
@@ -220,6 +237,9 @@ struct AmdFlowWorkspace {
       commands->SetComputeRoot32BitConstant(0, static_cast<uint32_t>(pass), GUIDE_PASS_CONSTANT);
     };
     const D3D12_RESOURCE_BARRIER work_order{.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {.pResource = guide_work.resource.Get()}};
+    if (guide_plan_pipeline != nullptr) {
+      commands->SetPipelineState(guide_plan_pipeline.Get());
+    }
     const uint32_t limits[]{plan.guide_revisit_limit, AMD_FLOW_GUIDE_TAP_LIMIT};
     commands->SetComputeRoot32BitConstants(0, 2, limits, GUIDE_REVISIT_LIMIT_CONSTANT);
     select(GuidePass::CLEAR);
@@ -242,6 +262,9 @@ struct AmdFlowWorkspace {
         {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {.pResource = motion}},
         {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {.pResource = confidence}}};
     commands->ResourceBarrier(3, finish_order);
+    if (guide_plan_pipeline != nullptr) {
+      commands->SetPipelineState(guides_pipeline.Get());
+    }
     select(GuidePass::FINISH);
     commands->Dispatch(groups_x, groups_y, 1);
     if (can_revisit_thin && has_native_depth) {
@@ -250,6 +273,7 @@ struct AmdFlowWorkspace {
       const auto coarse = plan.levels[0].windows;
       const uint32_t phase_groups = (coarse.width * coarse.height + 63u) / 64u;
       commands->ResourceBarrier(3, finish_order);
+      commands->SetPipelineState(guide_retry_pipeline.Get());
       select(GuidePass::THIN_PLAN);
       commands->Dispatch(tile_groups, 1, 1);
       commands->ResourceBarrier(1, &work_order);

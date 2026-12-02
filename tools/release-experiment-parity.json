@@ -116,6 +116,8 @@
         ["shaders/amd_flow_guide_thin_retry.hlsli", "bool RecoverThinGuide("],
         ["shaders/amd_flow_guide_phase.hlsli", "void VerifyGuidePhase("],
         ["shaders/amd_flow_guides_seam.cs_6_2.hlsl", "#define NR_NEXUS_AMD_FLOW_HQ_SEAMS"],
+        ["shaders/amd_flow_guides_plan.cs_6_2.hlsl", "#define NR_NEXUS_AMD_FLOW_GUIDE_PLAN"],
+        ["shaders/amd_flow_guides_retry.cs_6_2.hlsl", "#define NR_NEXUS_AMD_FLOW_GUIDE_RETRY"],
         ["temporal/dx12.hpp", "options.TypedUAVLoadAdditionalFormats"],
         ["shaders/amd_flow_contour_solve.hlsli", "uint3 SolveHqContour("],
         ["shaders/temporal_guides.cs_6_2.hlsl", "bool FindHqThinMotion("],

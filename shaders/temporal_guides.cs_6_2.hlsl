@@ -1141,12 +1141,13 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
 }
 
 #if defined(NR_NEXUS_AMD_FLOW_HQ)
-#if defined(NR_NEXUS_AMD_FLOW_HQ_SEAMS)
+#if defined(NR_NEXUS_AMD_FLOW_GUIDE_RETRY)
 #include "amd_flow_guide_phase.hlsli"
 #include "amd_flow_guide_thin_retry.hlsli"
 #endif
 [numthreads(8, 8, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, uint group_index : SV_GroupIndex) {
+#if !defined(NR_NEXUS_AMD_FLOW_GUIDE_FINISH) && !defined(NR_NEXUS_AMD_FLOW_GUIDE_RETRY)
   if (padding.w == GUIDE_WORK_CLEAR) {
     if (group_index == 0u) GuideWork.Store4(GUIDE_WORK_EXECUTED, 0u);
     return;
@@ -1159,7 +1160,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
     if (group_index == 0u) ResolveGuideBudget();
     return;
   }
-#if defined(NR_NEXUS_AMD_FLOW_HQ_SEAMS)
+#endif
+#if defined(NR_NEXUS_AMD_FLOW_GUIDE_RETRY)
   if (padding.w >= GUIDE_WORK_THIN_PLAN && padding.w <= GUIDE_WORK_PHASE_VERIFY) {
     if (GuideWork.Load(GUIDE_WORK_FLAGS) == 0u) return;
     const uint order = group_id.x * 64u + group_index;
@@ -1180,13 +1182,13 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
     }
     return;
   }
-#endif
-
+#else
   GuideWorkRequest work = (GuideWorkRequest)0;
   const uint word = group_index / 32u;
   const uint bit = 1u << (group_index % 32u);
   const uint tile = GuideTileIndex(group_id.xy);
   const uint mask_offset = GuideTileOffset(tile);
+#if !defined(NR_NEXUS_AMD_FLOW_GUIDE_FINISH)
   if (padding.w == GUIDE_WORK_PLAN) {
     if (group_index < 2u) guide_revisit_mask[group_index] = 0u;
     if (group_index == 0u) guide_tile_taps = 0u;
@@ -1206,6 +1208,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
     }
     return;
   }
+#endif
+#if !defined(NR_NEXUS_AMD_FLOW_GUIDE_PLAN)
   if (padding.w == GUIDE_WORK_FINISH) {
     const uint stride = GuideRegionStride(GuideTileCount());
     const uint order = (tile % stride) * GUIDE_WORK_REGIONS + tile / stride;
@@ -1241,5 +1245,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
     return;
   }
   WriteGuide(dispatch_id, false, false, work);
+#endif
+#endif
 }
 #endif
