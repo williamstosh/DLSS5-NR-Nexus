@@ -9,14 +9,15 @@
 
 #include "standalone_xefg_dx12.hpp"
 #include "../temporal_backend_api.hpp"
+#include "../temporal_depth_policy.hpp"
 #include "../temporal_fg_api.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_present {
 namespace sdk = standalone_xefg;
 using Microsoft::WRL::ComPtr;
 
-// Camera constants belong to the selected guide domain. A paired virtual
-// projection is supplied explicitly by the standalone estimation path.
+// Camera constants belong to the selected guide domain, including the
+// virtual projection paired with relative depth and estimated motion.
 struct FrameCamera {
   float view[16]{};
   float projection[16]{};
@@ -39,6 +40,7 @@ struct FrameInputs {
   ID3D12Fence* guides_fence = nullptr;
   uint64_t guides_value = 0;
   uint64_t estimate_reference_sequence = 0;
+  std::optional<DepthPolicy> shared_depth_policy;
 };
 using ResolveInputs = void (*)(const WindowFrameDx12*, IDXGISwapChain4*, FrameInputs*, void*) noexcept;
 using RetirementFailure = void (*)(void*, xefg_swapchain_result_t, void*) noexcept;
@@ -327,7 +329,8 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
         .camera_valid = inputs.camera.available, .enabled = frame->enabled && inputs.complete_base_known && configuration_matches,
         .device_depth = {.scale = inputs.depth_map.scale, .bias = inputs.depth_map.bias},
         .nr_edited = frame->nr_edited, .do_not_wait = frame->do_not_wait,
-        .guides_fence = inputs.guides_fence, .guides_value = inputs.guides_value};
+        .guides_fence = inputs.guides_fence, .guides_value = inputs.guides_value,
+        .shared_depth_policy = inputs.shared_depth_policy};
 #if defined(NR_NEXUS_DEV_CONTROL)
     native.estimate_reference_sequence = inputs.estimate_reference_sequence;
 #endif

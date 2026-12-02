@@ -1207,6 +1207,8 @@ struct EvaluationContract {
   uint32_t motion_height = 0;
   uint32_t depth_x = 0;
   uint32_t depth_y = 0;
+  uint32_t depth_width = 0;
+  uint32_t depth_height = 0;
   uint32_t create_flags = 0;
   float motion_scale_x = 0.f;
   float motion_scale_y = 0.f;
@@ -1229,6 +1231,9 @@ struct EvaluationContract {
   bool ui_correction = false;
   uint32_t diagnostic_model_ui = 0;
   std::optional<bool> synthetic_depth_inverted;
+
+  uint32_t DepthWidth() const { return (depth_width != 0 ? depth_width : input_width); }
+  uint32_t DepthHeight() const { return (depth_height != 0 ? depth_height : input_height); }
 };
 
 // One application turn can source its guides from NR's existing input. Keep
@@ -1295,8 +1300,10 @@ struct PresentTarget {
   // Ordinary source tracking distinguishes compatible NR guides from depth
   // matching this color. Other adapters retain their existing guide contract.
   std::optional<bool> depth_matches_color;
-  // XeFG's private fill and its Evaluate share one depth convention.
+  // The depth convention of the synthetic texture actually bound by this reader.
   std::optional<bool> synthetic_depth_inverted;
+  bool temporal_motion_bound = false;
+  bool temporal_depth_bound = false;
   // Borrowed from the Present slot through submission completion. Its first
   // uint is finalized under the queue's submit lock before ExecuteCommandLists.
   ID3D12Resource* control_mask_depth_proof = nullptr;
@@ -1315,6 +1322,7 @@ struct PresentTarget {
   int64_t temporal_source_time_ns = 0;
   temporal_guides::Rect temporal_visible;
   bool temporal_native_motion = false, temporal_native_depth = false;
+  bool temporal_native_current = false;
   uintptr_t temporal_native_depth_source = 0;
   std::optional<std::array<float, 2>> temporal_native_jitter_uv;
   bool temporal_native_depth_inverted = true;
@@ -2976,10 +2984,12 @@ inline temporal_guides::Rect ControlMaskDepthView(
 }
 
 inline void SetControlMaskEstimatedDepth(
-    PresentTarget* target, const temporal_backend::OutputDx12& guides, uint64_t generation, uint64_t sequence) {
+    PresentTarget* target, const temporal_backend::OutputDx12& guides, uint64_t generation, uint64_t sequence,
+    std::optional<temporal_backend::DepthPolicy> policy = std::nullopt) {
   using temporal_backend::Result;
   target->control_mask_present_estimated_depth = nullptr;
-  if (!control_mask_enabled.load(std::memory_order_relaxed)
+  if (policy == temporal_backend::DepthPolicy::FIXED_PLANE
+      || !control_mask_enabled.load(std::memory_order_relaxed)
       || (guides.result != Result::READY && guides.result != Result::WARMING)
       || !guides.depth_ready || guides.depth == nullptr || guides.source_color == nullptr
       || generation == 0 || sequence == 0
@@ -2991,6 +3001,31 @@ inline void SetControlMaskEstimatedDepth(
   target->control_mask_present_estimated_depth = guides.depth;
   target->control_mask_depth_frame = {.generation = generation, .sequence = sequence,
       .view = visible, .reset = target->temporal_reset};
+}
+
+inline void BindTemporalPresentGuides(PresentTarget* target, const temporal_backend::OutputDx12& guides,
+    bool motion_bound, bool depth_bound, std::optional<temporal_backend::DepthPolicy> policy) {
+  if (motion_bound) {
+    target->temporal_motion_bound = true;
+    target->temporal_confidence = guides.confidence;
+  }
+  if (depth_bound) {
+    target->temporal_depth_bound = true;
+    target->synthetic_depth_inverted = true;
+    SetControlMaskEstimatedDepth(target, guides, target->temporal_source_generation,
+                                 target->temporal_source_sequence, policy);
+  } else if (!target->temporal_native_depth) {
+    target->control_mask_present_estimated_depth = nullptr;
+  }
+}
+
+inline bool WaitForTemporalPresentDepth(ID3D12CommandQueue* queue, const temporal_backend::client::Delivery& delivery) {
+  const auto& fence = delivery.standalone_depth_fence;
+  if (fence == nullptr) return true;
+  const uint64_t completed = fence->GetCompletedValue();
+  return delivery.standalone_depth_value != 0 && completed != UINT64_MAX
+      && (completed >= delivery.standalone_depth_value
+          || SUCCEEDED(queue->Wait(fence.Get(), delivery.standalone_depth_value)));
 }
 
 inline bool MigrateControlMaskDepthDefaults(float* depth_near, float* depth_far) {
@@ -10043,8 +10078,8 @@ inline void SetEvaluationParameters(
   NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.ColorSubrectHeight", input_height);
   NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.DepthSubrectBaseX", frame.depth_x);
   NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.DepthSubrectBaseY", frame.depth_y);
-  NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.DepthSubrectWidth", frame.input_width);
-  NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.DepthSubrectHeight", frame.input_height);
+  NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.DepthSubrectWidth", frame.DepthWidth());
+  NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.DepthSubrectHeight", frame.DepthHeight());
   NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.MVecSubrectBaseX", frame.motion_x);
   NVSDK_NGX_Parameter_SetUI(parameters, "DLSSNR.MVecSubrectBaseY", frame.motion_y);
   // The grid the vectors are rendered at (ResolveMotionWindow, rc11).
@@ -11053,9 +11088,9 @@ inline bool DispatchControlMask(
       && depth_desc.DepthOrArraySize == 1 && depth_desc.SampleDesc.Count == 1
       && (depth_desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0
       && ControlMaskDepthViewFormat(depth_desc.Format) != DXGI_FORMAT_UNKNOWN
-      && frame.input_width != 0 && frame.input_height != 0
-      && frame.depth_x <= depth_desc.Width && frame.input_width <= depth_desc.Width - frame.depth_x
-      && frame.depth_y <= depth_desc.Height && frame.input_height <= depth_desc.Height - frame.depth_y;
+      && frame.DepthWidth() != 0 && frame.DepthHeight() != 0
+      && frame.depth_x <= depth_desc.Width && frame.DepthWidth() <= depth_desc.Width - frame.depth_x
+      && frame.depth_y <= depth_desc.Height && frame.DepthHeight() <= depth_desc.Height - frame.depth_y;
   if (estimated_depth != nullptr) {
     const auto& view = estimated_depth->view;
     depth_usable &= resources.control_mask_depth_range != nullptr && view.width != 0 && view.height != 0
@@ -11200,7 +11235,7 @@ inline bool DispatchControlMask(
   } constants{
       width, height, parameters.mode, width / 2, height / 2,
       parameters.rgb[0], parameters.rgb[1], parameters.rgb[2],
-      frame.depth_x, frame.depth_y, depth_usable ? frame.input_width : 0u, depth_usable ? frame.input_height : 0u,
+      frame.depth_x, frame.depth_y, depth_usable ? frame.DepthWidth() : 0u, depth_usable ? frame.DepthHeight() : 0u,
       estimated_depth ? 2u : (depth_inverted ? 1u : 0u),
       estimated_depth ? ControlMaskDepthRangePosition(parameters.depth_near) : parameters.depth_near,
       estimated_depth ? ControlMaskDepthRangePosition(parameters.depth_far) : parameters.depth_far,
@@ -16263,6 +16298,8 @@ inline bool RecordInline(
     return false;
   }
   const bool control_mask_guides_have_provenance = present == nullptr || present->guide_serial != 0;
+  const bool control_mask_motion_has_provenance = control_mask_guides_have_provenance
+      || (present != nullptr && present->temporal_motion_bound);
   const bool mask_uses_estimated_depth = present != nullptr && depth != nullptr
       && present->control_mask_present_estimated_depth.value_or(nullptr) == depth;
   const bool control_mask_depth_has_provenance = mask_uses_estimated_depth || (control_mask_guides_have_provenance
@@ -17194,13 +17231,24 @@ inline bool RecordInline(
   frame.depth_x = current.depth_x;
   frame.depth_y = current.depth_y;
   frame.create_flags = feature.create_flags;
+  const bool temporal_motion_bound = present != nullptr && present->temporal_motion_bound;
   if (present != nullptr) {
     frame.synthetic_depth_inverted = present->synthetic_depth_inverted;
+    if (present->temporal_depth_bound) {
+      frame.depth_x = frame.depth_y = 0;
+      frame.depth_width = static_cast<uint32_t>(depth_desc.Width);
+      frame.depth_height = depth_desc.Height;
+    }
+    if (temporal_motion_bound) {
+      frame.motion_x = frame.motion_y = 0;
+      frame.create_flags &= ~NVSDK_NGX_DLSS_Feature_Flags_MVJittered;
+    }
   }
   // The display grid of the after path is the DLSS output rect.
-  const MotionWindow motion_window = ResolveMotionWindow(
-      frame.create_flags, frame.motion_x, frame.motion_y, frame.input_width,
-      frame.input_height, width, height, motion_desc.Width, motion_desc.Height);
+  const MotionWindow motion_window = (temporal_motion_bound
+      ? MotionWindow{.width = static_cast<uint32_t>(motion_desc.Width), .height = motion_desc.Height}
+      : ResolveMotionWindow(frame.create_flags, frame.motion_x, frame.motion_y, frame.input_width,
+                           frame.input_height, width, height, motion_desc.Width, motion_desc.Height));
   frame.motion_width = motion_window.width;
   frame.motion_height = motion_window.height;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -17209,8 +17257,8 @@ inline bool RecordInline(
     benchmark_frame->motion_height = frame.motion_height;
   }
 #endif
-  frame.motion_scale_x = current.motion_scale_x;
-  frame.motion_scale_y = current.motion_scale_y;
+  frame.motion_scale_x = (temporal_motion_bound ? static_cast<float>(frame.motion_width) : current.motion_scale_x);
+  frame.motion_scale_y = (temporal_motion_bound ? static_cast<float>(frame.motion_height) : current.motion_scale_y);
   frame.jitter_x = current.jitter_x;
   frame.jitter_y = current.jitter_y;
   frame.has_jitter = current.has_jitter;
@@ -17815,7 +17863,7 @@ inline bool RecordInline(
         pass_control_mask_eligible = DispatchControlMask(
             device, command_list, res, frame.depth, depth_desc, frame,
             nr_input_width, nr_input_height, mask_parameters,
-            control_mask_depth_has_provenance, control_mask_guides_have_provenance,
+            control_mask_depth_has_provenance, control_mask_motion_has_provenance,
             adaptive.enabled ? adaptive.upper[group.begin + pass].width : 0u,
             adaptive.enabled ? adaptive.upper[group.begin + pass].height : 0u,
             present != nullptr && !mask_uses_estimated_depth ? present->control_mask_depth_proof : nullptr,
@@ -18020,7 +18068,7 @@ inline bool RecordInline(
         .evaluation_sequence = observed.sequence, .source_generation = observed.source_generation,
         .present_generation = present_generation,
         .tail_inputs_aligned = pass_color == 1.f && frame.depth_x == 0 && frame.depth_y == 0
-            && frame.input_width == width && frame.input_height == height,
+            && frame.DepthWidth() == width && frame.DepthHeight() == height,
         .model_evaluation_index = stage_stats.evaluates,
         .source_feature = static_cast<uint64_t>(observed.source_feature)};
     const auto claim_inline_roi = [&](bool tail_only) -> uint64_t {
@@ -18259,8 +18307,8 @@ inline bool RecordInline(
                      model_resources.control_mask_state, 0u);
           if (last_model_control_mask_mode == kControlMaskDepthFar && control_mask_depth_has_provenance
               && screenshot::PrepareDiagnosticPlane(
-                  device, "control_mask_depth", frame.depth, frame.input_width, frame.input_height,
-                  screenshot::CaptureRect{frame.depth_x, frame.depth_y, frame.input_width, frame.input_height},
+                  device, "control_mask_depth", frame.depth, frame.DepthWidth(), frame.DepthHeight(),
+                  screenshot::CaptureRect{frame.depth_x, frame.depth_y, frame.DepthWidth(), frame.DepthHeight()},
                   true, capture_serial)) {
             Transition(command_list, frame.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                        D3D12_RESOURCE_STATE_COPY_SOURCE, 0u);
@@ -30714,11 +30762,8 @@ inline void OnPresent(
   if (!observe_dx11_temporal) {
     GuardHook([&] {
       ObserveTemporalApplication(queue, swapchain);
-      if (standalone_xefg_frontend.load(std::memory_order_acquire) != 0) {
-        // Let exact pre-effects guides and their sparse camera readback run
-        // during the existing host work. The ordinary producer still handles
-        // incomplete frames, editing routes and failed early submissions.
-        RecordStandaloneD3DSource(queue, swapchain, StandaloneSourceTurn::EARLY_XEFG);
+      if (independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+        RecordStandaloneD3DSource(queue, swapchain, StandaloneSourceTurn::EARLY_GUIDES);
       }
     });
   }

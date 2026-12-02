@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "../temporal_depth_policy.hpp"
 #include "../temporal_fg_api.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "dev_xefg_stage_timing.hpp"
@@ -260,6 +261,7 @@ struct Frame {
   bool do_not_wait = false;
   ID3D12Fence* guides_fence = nullptr;
   uint64_t guides_value = 0;
+  std::optional<DepthPolicy> shared_depth_policy;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t estimate_reference_sequence = 0;
 #endif
@@ -459,6 +461,7 @@ struct FrameHistory {
   uint64_t epoch = 0;
   uint64_t sequence = 0;
   bool nr_edited = false;
+  std::optional<DepthPolicy> shared_depth_policy;
   std::array<std::array<uint32_t, 4>, 5> regions{};
 
   bool SameScene(const FrameHistory& previous) const {
@@ -467,6 +470,7 @@ struct FrameHistory {
 
   bool Follows(const FrameHistory& previous) const {
     return epoch == previous.epoch && nr_edited == previous.nr_edited && regions == previous.regions
+        && shared_depth_policy == previous.shared_depth_policy
         && (sequence == 0 || previous.sequence == 0 || sequence - 1 == previous.sequence);
   }
 };
@@ -801,7 +805,8 @@ class Window {
       return SameDevice(resource.texture) && extent.x == base_extent.x && extent.y == base_extent.y
           && resource.texture->GetDesc().Format == source_desc.Format;
     };
-    FrameHistory history{.epoch = frame.source_epoch, .sequence = frame.source_sequence, .nr_edited = frame.nr_edited};
+    FrameHistory history{.epoch = frame.source_epoch, .sequence = frame.source_sequence, .nr_edited = frame.nr_edited,
+                         .shared_depth_policy = frame.shared_depth_policy};
     size_t region_index = 0;
     for (const auto& [resource, extent] : std::array{
              std::pair{&frame.base, base_extent}, std::pair{&frame.motion, motion_extent},
@@ -835,10 +840,12 @@ class Window {
     bool timing_this_list = false;
     bool sample_this_list = false;
 #endif
-    if (interpolate && frame.device_depth.Needed()) {
+    const bool relative_depth = frame.shared_depth_policy.has_value();
+    if (interpolate && (relative_depth || frame.device_depth.Needed())) {
       const auto source_depth = frame.depth.texture->GetDesc();
-      bool rebased = false;
-      if (depth_rebase_available_ && source_depth.Format == DXGI_FORMAT_R16_FLOAT) {
+      bool depth_adapted = false;
+      if (depth_rebase_available_ && source_depth.Format == DXGI_FORMAT_R16_FLOAT
+          && (!relative_depth || inverted_depth_)) {
         const auto allocation = (slot.calibrated_depth != nullptr ? slot.calibrated_depth->GetDesc() : D3D12_RESOURCE_DESC{});
         if (source_depth.Width != allocation.Width || source_depth.Height != allocation.Height) {
           slot.calibrated_depth.Reset();
@@ -854,12 +861,13 @@ class Window {
           auto* const commands = slot.commands.Get();
           Transition(commands, frame.depth.texture, frame.depth.state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
           Transition(commands, slot.calibrated_depth.Get(), depth_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-          rebased = depth_rebase_.RecordRebase(commands, {.resource = frame.depth.texture, .format = source_depth.Format},
+          depth_adapted = depth_rebase_.RecordDeviceDepth(
+              commands, {.resource = frame.depth.texture, .format = source_depth.Format},
               {.x = frame.depth.offset.x, .y = frame.depth.offset.y, .width = depth_extent.x, .height = depth_extent.y},
-              frame.device_depth, slot.calibrated_depth.Get(), &slot.depth_descriptors);
+              frame.device_depth, relative_depth, slot.calibrated_depth.Get(), &slot.depth_descriptors);
           Transition(commands, frame.depth.texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, frame.depth.state);
           depth_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-          if (rebased) {
+          if (depth_adapted) {
             depth_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             Transition(commands, slot.calibrated_depth.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, depth_state);
             sdk_depth.texture = slot.calibrated_depth.Get();
@@ -867,8 +875,8 @@ class Window {
           }
         }
       }
-      prepared.depth_pair_available = rebased;
-      interpolate = rebased;
+      prepared.depth_pair_available = depth_adapted;
+      interpolate = depth_adapted;
     }
     if (interpolate && motion_extent.x == base_extent.x && motion_extent.y == base_extent.y) {
       // Target-resolution motion needs foreground dilation. Keep the original
@@ -911,7 +919,7 @@ class Window {
         (interpolate ? &prepared.enable_result : &prepared.disable_result)));
     if (result >= 0 && interpolate) {
 #if defined(NR_NEXUS_DEV_CONTROL)
-      if (frame.estimate_reference_sequence != 0 && sdk_depth.texture == frame.depth.texture
+      if (frame.estimate_reference_sequence != 0
           && sdk_motion.offset.x == sdk_depth.offset.x && sdk_motion.offset.y == sdk_depth.offset.y) {
         sample_this_list = slot.guide_sample.Record(device_.Get(), slot.commands.Get(),
             {.context = reinterpret_cast<uintptr_t>(context_), .epoch = frame.source_epoch, .sequence = frame.source_sequence,

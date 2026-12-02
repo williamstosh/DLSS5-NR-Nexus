@@ -18,6 +18,7 @@
 #include <cstring>
 
 #include "../temporal_backend_api.hpp"
+#include "standalone_xefg_virtual_camera.hpp"
 #endif
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_camera {
@@ -912,7 +913,7 @@ class D3D12DeviceDepth {
       slot->bounds = std::move(bounds);
       slot->readback = std::move(readback);
     }
-    if (!Bind(commands, source, active, 0.f, nullptr, tile_count, slot)) return false;
+    if (!Bind(commands, source, active, Mode::BOUNDS, 0.f, nullptr, tile_count, slot)) return false;
     commands->Dispatch(groups_x, groups_y, 1);
     D3D12_RESOURCE_BARRIER copy{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                                 .Transition = {.pResource = slot->bounds.Get(), .Subresource = 0,
@@ -948,19 +949,25 @@ class D3D12DeviceDepth {
     return true;
   }
 
-  // Called only with the admitted map of this exact source and active rect.
-  // The destination is a private, equally sized R16_FLOAT UAV. The window
-  // takes its real compute-write -> SDK-read transition and lifetime.
-  bool RecordRebase(ID3D12GraphicsCommandList* commands, const TextureRead& source,
-                    const DepthRect& active, const DeviceDepthMap& map, ID3D12Resource* destination, Slot* slot) {
+  // Native rebasing takes the admitted map of this source and active rect.
+  // Relative depth uses the virtual camera. In both cases the window owns
+  // the private R16_FLOAT UAV and its compute-write -> SDK-read transition.
+  bool RecordDeviceDepth(ID3D12GraphicsCommandList* commands, const TextureRead& source,
+                         const DepthRect& active, const DeviceDepthMap& map, bool relative_depth,
+                         ID3D12Resource* destination, Slot* slot) {
     if (commands == nullptr || pipeline_ == nullptr || source.resource == nullptr || destination == nullptr
-        || slot == nullptr || !map.Needed() || !map.Valid() || source.resource == destination) return false;
+        || slot == nullptr || source.resource == destination
+        || (!relative_depth && (!map.Needed() || !map.Valid()))) return false;
     const auto input = source.resource->GetDesc();
     const auto output = destination->GetDesc();
     if (!ValidSource(input, source.format, active) || !ValidSource(output, DXGI_FORMAT_R16_FLOAT, active)
         || output.Width != input.Width || output.Height != input.Height
         || (output.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0) return false;
-    if (!Bind(commands, source, active, map.bias, destination, 0, slot)) return false;
+    // A + C / far cancels. Substitute r = 4q / (1 - q) in C * inverse_z.
+    constexpr float RELATIVE_TO_DEVICE_SCALE = VirtualCamera::DEPTH_SCALE * (4.f * VirtualCamera::INVERSE_DEPTH_SCALE);
+    const auto mode = (relative_depth ? Mode::RELATIVE_DEPTH : Mode::REBASE);
+    const auto depth_parameter = (relative_depth ? RELATIVE_TO_DEVICE_SCALE : map.bias);
+    if (!Bind(commands, source, active, mode, depth_parameter, destination, 0, slot)) return false;
     commands->Dispatch((static_cast<UINT>(input.Width) + 7) / 8, (input.Height + 7) / 8, 1);
     return true;
   }
@@ -995,7 +1002,7 @@ class D3D12DeviceDepth {
                                                    nullptr, IID_PPV_ARGS(&replacement)))) return nullptr;
       output = std::move(replacement);
     }
-    if (!Bind(commands, depth, active, (inverted_depth ? 1.f : 0.f), nullptr, 0, slot, motion.resource)) return nullptr;
+    if (!Bind(commands, depth, active, Mode::DILATE, (inverted_depth ? 1.f : 0.f), nullptr, 0, slot, motion.resource)) return nullptr;
     D3D12_RESOURCE_BARRIER writable{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                                     .Transition = {.pResource = output.Get(), .Subresource = 0,
                                                    .StateBefore = READ_STATE,
@@ -1008,6 +1015,8 @@ class D3D12DeviceDepth {
   }
 
  private:
+  enum class Mode : uint32_t { BOUNDS, REBASE, DILATE, RELATIVE_DEPTH };
+
   struct Tile {
     uint32_t minimum, maximum, known, unknown, invalid;
   };
@@ -1024,9 +1033,10 @@ class D3D12DeviceDepth {
   }
 
   bool Bind(ID3D12GraphicsCommandList* commands, const TextureRead& source, const DepthRect& active,
-            float depth_parameter, ID3D12Resource* destination, UINT tiles, Slot* slot, ID3D12Resource* motion = nullptr) {
-    // Rebase and dilation can both be recorded before this slot executes.
-    const bool dilate = motion != nullptr;
+            Mode mode, float depth_parameter, ID3D12Resource* destination, UINT tiles, Slot* slot,
+            ID3D12Resource* motion = nullptr) {
+    // Depth adaptation and dilation can both be recorded before the list executes.
+    const bool dilate = mode == Mode::DILATE;
     auto& heap = (dilate ? slot->dilate_heap : slot->heap);
     if (heap == nullptr) {
       const D3D12_DESCRIPTOR_HEAP_DESC description{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = 5,
@@ -1059,7 +1069,7 @@ class D3D12DeviceDepth {
     commands->SetComputeRootSignature(root_.Get());
     commands->SetPipelineState(pipeline_.Get());
     const std::array constants{active.x, active.y, active.width, active.height, static_cast<uint32_t>(size.Width), size.Height,
-                               (dilate ? 2u : destination != nullptr ? 1u : 0u), std::bit_cast<uint32_t>(depth_parameter)};
+                               static_cast<uint32_t>(mode), std::bit_cast<uint32_t>(depth_parameter)};
     commands->SetComputeRoot32BitConstants(0, static_cast<UINT>(constants.size()), constants.data(), 0);
     commands->SetComputeRootDescriptorTable(1, heap->GetGPUDescriptorHandleForHeapStart());
     return true;

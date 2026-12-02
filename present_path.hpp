@@ -682,6 +682,8 @@ struct PresentStream {
   } standalone_dx11_early;
   temporal_backend::client::GuideSubmission standalone_submission;
   std::shared_ptr<temporal_backend::client::Dx12Context> temporal;
+  temporal_backend::client::Delivery temporal_nr_guides;
+  temporal_backend::client::GuideSubmission temporal_nr_submission;
 
   output_framerate::OutputIdentity output;
   WarmPresentColor warm_color;
@@ -4618,8 +4620,18 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   slot->temporal.reset();
   slot->temporal_guide_read.reset();
   slot->temporal_output = {};
-  const bool estimate_nr = present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional;
-  const bool missing_guides = guides == nullptr || guides->motion == nullptr || guides->depth == nullptr;
+  using temporal_backend::DepthPolicy;
+  target.temporal_native_motion = guides != nullptr && guides->motion != nullptr;
+  target.temporal_native_depth = guides != nullptr && guides->depth != nullptr;
+  const bool estimate_nr = target.guide_mode == kPresentGuidesOptional;
+  const bool shared_policy_source = target.temporal_source_generation != 0
+      && target.temporal_source_sequence != 0 && target.temporal_media_ticket.sample == 0;
+  const std::optional<DepthPolicy> depth_policy = (shared_policy_source
+      ? std::optional{RequestedTemporalDepthPolicy()} : std::nullopt);
+  const bool needs_motion = estimate_nr && (!target.temporal_native_motion
+      || (shared_policy_source && !target.temporal_native_current));
+  const bool needs_depth = estimate_nr && (!target.temporal_native_depth
+      || (shared_policy_source && !target.temporal_native_current));
   const uint64_t source_generation = (target.temporal_source_generation != 0
       ? target.temporal_source_generation : stream.application_output.generation);
   const uint64_t source_sequence = (target.temporal_source_sequence != 0
@@ -4627,186 +4639,209 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   const auto amd_settings = RequestedAmdAnalysisSettings();
   const auto& shared_source = stream.standalone_guides;
   const auto guide_configuration = DeriveFeatureState(&block);
-  const bool shared_estimate = native_dlaa_enabled.load(std::memory_order_relaxed) != 0
-      && (estimate_nr || target.temporal_fg_consumer) && !mixed
-      && target.domain == present_restore_scope::Domain::FINAL_PRESENT
-      && stream.standalone_submission.queue.Get() == native_queue
-      && shared_source.context != nullptr && shared_source.HasGuides(source_generation, source_sequence)
+  const auto& early_source = stream.standalone_source;
+  const bool early_source_matches = early_source.complete_scene && early_source.application_color == backbuffer_identity
+      && early_source.source_epoch == source_generation && early_source.source_sequence == source_sequence
+      && stream.application_output == target.adaptive_output
+      && (!stream.dlaa.written || stream.dlaa.owner_attempt != target.ordinary_attempt.serial);
+  const bool legacy_shared = !shared_source.depth_policy.has_value()
+      && native_dlaa_enabled.load(std::memory_order_relaxed) != 0
       && shared_source.guides.width == guide_configuration.input_width
       && shared_source.guides.height == guide_configuration.input_height
       && (guides == nullptr || (guides->motion == nullptr && guides->depth == nullptr));
+  const bool shared_estimate = (legacy_shared || (shared_source.depth_policy.has_value() && early_source_matches))
+      && (needs_motion || needs_depth || target.temporal_fg_consumer) && !mixed
+      && target.domain == present_restore_scope::Domain::FINAL_PRESENT
+      && stream.standalone_submission.queue.Get() == native_queue
+      && shared_source.context != nullptr && shared_source.HasGuides(source_generation, source_sequence);
   std::shared_ptr<const StreamlineCameraFrame> explicit_camera;
   bool temporal_native_depth = target.temporal_native_depth;
   auto used_motion_source = temporal_backend::MotionSourceDx12::UNAVAILABLE;
   temporal_backend::AmdAnalysisUse amd_analysis;
-  if (shared_estimate) {
-    slot->temporal = shared_source.context;
-    slot->temporal_output = shared_source.guides;
-    nvof_outcome = shared_source.nvof;
-    nvof_settings = shared_source.nvof_settings;
-    used_motion_source = shared_source.motion_source;
-    amd_analysis = shared_source.amd_analysis;
-    if (estimate_nr && shared_source.guides.motion_ready) {
-      target.temporal_confidence = shared_source.guides.confidence;
-      motion = shared_source.guides.motion;
-      block.Set(NVSDK_NGX_Parameter_MotionVectors, motion);
-    }
-    if (estimate_nr && shared_source.guides.depth_ready) {
-      depth = shared_source.guides.depth;
-      block.Set(NVSDK_NGX_Parameter_Depth, depth);
-    }
-  }
-  if (!shared_estimate && ((estimate_nr && missing_guides) || target.temporal_fg_consumer)
+  const temporal_backend::client::Delivery* guide_delivery = (shared_estimate ? &shared_source : nullptr);
+  std::optional<DepthPolicy> recorded_depth_policy;
+  if (!shared_estimate && (needs_motion || needs_depth || target.temporal_fg_consumer)
       && !mixed && target.domain == present_restore_scope::Domain::FINAL_PRESENT
       && stream.fg_multiplier == 1 && stream.application_output == target.adaptive_output
       && source_sequence != 0 && backbuffer != nullptr
       && !stream.temporal_source_pending
       && (stream.temporal_source_new || !temporal_guides::Known(stream.temporal_source.pair.current))) {
     const auto source = backbuffer->GetDesc();
-    // The SDK and its asynchronous worker use the native device. ReShade's
-    // application face remains the authority for the existing NR runtime.
-    const auto analysis_source = temporal_backend::AnalysisSourceExtent(
-        static_cast<uint32_t>(source.Width), source.Height, target.temporal_visible.x, target.temporal_visible.y,
-        target.temporal_visible.width, target.temporal_visible.height);
-    auto* estimator_device = present_ring.device;
-    renodx::utils::directx::NativeFromReShadeProxy(&estimator_device);
-    if (stream.temporal == nullptr || stream.temporal->device != estimator_device
-        || stream.temporal->width != source.Width || stream.temporal->height != source.Height
-        || stream.temporal->format != source.Format
-        || stream.temporal->requested_analysis != temporal_backend::AmdAnalysisExtent(
-            static_cast<uint32_t>(source.Width), source.Height, amd_settings, analysis_source)
-        || stream.temporal->depth_width != DeriveFeatureState(&block).input_width
-        || stream.temporal->depth_height != DeriveFeatureState(&block).input_height
-        || !stream.temporal->estimates_depth) {
-      stream.temporal = std::make_shared<temporal_backend::client::Dx12Context>(estimator_device,
-          static_cast<uint32_t>(source.Width), source.Height, source.Format,
-          temporal_backend::Shader{.data = __temporal_guides.data(), .size = __temporal_guides.size()},
-          DeriveFeatureState(&block).input_width, DeriveFeatureState(&block).input_height, true, true, false, amd_settings, analysis_source);
-    }
-    slot->temporal = stream.temporal;
-    if (slot->temporal->native != nullptr) {
-      const auto color_space = (target.hdr_color_space == reshade::api::color_space::hdr10_pq
-          ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : target.hdr_color_space == reshade::api::color_space::scrgb
-          ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-      auto* estimator_commands = slot->list;
-      renodx::utils::directx::NativeFromReShadeProxy(&estimator_commands);
-      temporal_backend::FrameDx12 source_frame{.commands = estimator_commands, .color = backbuffer,
-          .color_state = target.output_state, .color_space = color_space,
-          .source_generation = source_generation, .source_sequence = source_sequence,
-          .slot = static_cast<uint32_t>(slot - present_ring.slots),
-          .reset = target.temporal_reset,
-          .visible_x = target.temporal_visible.x, .visible_y = target.temporal_visible.y,
-          .visible_width = target.temporal_visible.width, .visible_height = target.temporal_visible.height};
-      const bool native_guides_match = guides != nullptr && (!target.temporal_xefg_camera
-          || guides == SelectStandaloneNativeGuides(stream, backbuffer, native_queue, false));
-      if (target.temporal_xefg_camera) {
-        temporal_native_depth = native_guides_match && target.temporal_native_depth;
-        if (native_guides_match) {
-          slot->temporal_guide_read = guides->dx12_guide_read;
-        }
-      }
+    const auto color_space = (target.hdr_color_space == reshade::api::color_space::hdr10_pq
+        ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : target.hdr_color_space == reshade::api::color_space::scrgb
+        ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    auto* estimator_commands = slot->list;
+    renodx::utils::directx::NativeFromReShadeProxy(&estimator_commands);
+    temporal_backend::FrameDx12 source_frame{.commands = estimator_commands, .color = backbuffer,
+        .color_state = target.output_state, .color_space = color_space,
+        .source_generation = source_generation, .source_sequence = source_sequence,
+        .slot = static_cast<uint32_t>(slot - present_ring.slots),
+        .reset = target.temporal_reset,
+        .visible_x = target.temporal_visible.x, .visible_y = target.temporal_visible.y,
+        .visible_width = target.temporal_visible.width, .visible_height = target.temporal_visible.height};
+    const bool native_guides_match = guides != nullptr && (shared_policy_source ? target.temporal_native_current
+        : (!target.temporal_xefg_camera || guides == SelectStandaloneNativeGuides(stream, backbuffer, native_queue, false)));
+    temporal_native_depth = native_guides_match && target.temporal_native_depth;
+    if (target.temporal_xefg_camera) {
       if (native_guides_match) {
-        const auto& native_contract = guides->contract;
-        auto* motion_guide = (slot->temporal_guide_read ? slot->temporal_guide_read->motion.Get() : guides->motion);
-        auto* depth_guide = (slot->temporal_guide_read ? slot->temporal_guide_read->depth.Get() : guides->depth);
-        if (motion_guide != nullptr) {
-          const auto extent = motion_guide->GetDesc();
-          const bool low_resolution = (native_contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
-          const float view_width = static_cast<float>(low_resolution ? native_contract.input_width : source.Width);
-          const float view_height = static_cast<float>(low_resolution ? native_contract.input_height : source.Height);
-          source_frame.native_motion = motion_guide;
-          source_frame.motion_view_scale_x = view_width / static_cast<float>(extent.Width);
-          source_frame.motion_view_scale_y = view_height / static_cast<float>(extent.Height);
-          source_frame.motion_view_offset_x = static_cast<float>(native_contract.motion_x) / extent.Width;
-          source_frame.motion_view_offset_y = static_cast<float>(native_contract.motion_y) / extent.Height;
-          source_frame.motion_to_uv_x = native_contract.motion_scale_x / view_width;
-          source_frame.motion_to_uv_y = native_contract.motion_scale_y / view_height;
-          source_frame.motion_includes_jitter =
-              (native_contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
-          source_frame.native_jitter_known = native_contract.has_jitter
-              && native_contract.input_width != 0 && native_contract.input_height != 0;
-          if (source_frame.native_jitter_known) {
-            source_frame.native_jitter_u = native_contract.jitter_x / native_contract.input_width;
-            source_frame.native_jitter_v = native_contract.jitter_y / native_contract.input_height;
-          }
-        }
-        if (depth_guide != nullptr) {
-          const auto extent = depth_guide->GetDesc();
-          source_frame.native_depth = depth_guide;
-          source_frame.native_depth_inverted =
-              (native_contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
-          source_frame.depth_view_scale_x = static_cast<float>(native_contract.input_width) / extent.Width;
-          source_frame.depth_view_scale_y = static_cast<float>(native_contract.input_height) / extent.Height;
-          source_frame.depth_view_offset_x = static_cast<float>(native_contract.depth_x) / extent.Width;
-          source_frame.depth_view_offset_y = static_cast<float>(native_contract.depth_y) / extent.Height;
-        }
-        if (target.temporal_xefg_camera && guides->streamline_camera) {
-          explicit_camera = StandaloneStreamlineCamera(stream, guides, backbuffer);
-          if (explicit_camera) {
-            source_frame.native_jitter_u = explicit_camera->constants->jitter_x / native_contract.input_width;
-            source_frame.native_jitter_v = explicit_camera->constants->jitter_y / native_contract.input_height;
-            source_frame.reset |= explicit_camera->constants->reset;
-          }
-        }
-      }
-      if (const auto nvof = RequestedTemporalNvof(); nvof) {
-        using temporal_backend::Result;
-        if (source_frame.native_motion != nullptr
-            && (!source_frame.motion_includes_jitter || source_frame.native_jitter_known)) {
-          nvof_outcome = {.result = Result::UNSUPPORTED, .reason = "native_motion_preferred"};
-        } else if (const auto owner = ordinary_present_attempts.find(reinterpret_cast<const void*>(target.ordinary_attempt.owner));
-                   !base_frame && queue != nullptr && target.ordinary_attempt
-                       && owner != ordinary_present_attempts.end() && owner->second.attempt == target.ordinary_attempt
-                       && owner->second.pre_effects_full_color && owner->second.queue ==
-                           reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(native_queue))) {
-          // The ordinary application source has already been observed at the
-          // pre-effects cut. Submit the host's preceding source commands once
-          // before the independent OF engine can read this same color.
-          queue->flush_immediate_command_list();
-          source_flushed = true;
-          staged_motion_source = source_frame;
-          nvof_outcome = slot->temporal->StageNvof(source_frame, native_queue, nvof, nullptr, 0, &nvof_settings);
-        } else {
-          nvof_outcome = {.result = Result::UNSUPPORTED, .reason = "nvof_unverified_source"};
-        }
-      }
-      if (target.temporal_xefg_camera) {
-        slot->temporal->EnableCamera(kStandaloneCameraShader, &kStandaloneSdkDepthShader);
-      }
-      temporal_backend::AmdFlowReceiptDx12 amd_flow;
-      const auto estimated = slot->temporal->Record(
-          source_frame, &slot->temporal_output, nullptr, &used_motion_source, amd_settings.refinement, &amd_flow);
-      amd_analysis = temporal_backend::ObserveAmdAnalysis(
-          slot->temporal->analysis, {.width = slot->temporal->width, .height = slot->temporal->height},
-          source_frame, used_motion_source, slot->temporal_output, amd_flow);
-      if (estimated == temporal_backend::Result::READY || estimated == temporal_backend::Result::WARMING) {
-        if (estimate_nr && slot->temporal_output.motion_ready && (guides == nullptr || guides->motion == nullptr)) {
-          target.temporal_confidence = slot->temporal_output.confidence;
-          motion = slot->temporal_output.motion;
-          block.Set(NVSDK_NGX_Parameter_MotionVectors, motion);
-        }
-        if (estimate_nr && slot->temporal_output.depth_ready && (guides == nullptr || guides->depth == nullptr)) {
-          depth = slot->temporal_output.depth;
-          block.Set(NVSDK_NGX_Parameter_Depth, depth);
-        }
-      } else {
-        stream.temporal.reset();
+        slot->temporal_guide_read = guides->dx12_guide_read;
       }
     }
-  }
-  if (guides == nullptr || guides->depth == nullptr) {
-    if (estimate_nr) {
-      SetControlMaskEstimatedDepth(&target, slot->temporal_output, source_generation, source_sequence);
+    if (native_guides_match) {
+      const auto& native_contract = guides->contract;
+      auto* motion_guide = (slot->temporal_guide_read ? slot->temporal_guide_read->motion.Get() : guides->motion);
+      auto* depth_guide = (slot->temporal_guide_read ? slot->temporal_guide_read->depth.Get() : guides->depth);
+      if (motion_guide != nullptr) {
+        const auto extent = motion_guide->GetDesc();
+        const bool low_resolution = (native_contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+        const float view_width = static_cast<float>(low_resolution ? native_contract.input_width : source.Width);
+        const float view_height = static_cast<float>(low_resolution ? native_contract.input_height : source.Height);
+        source_frame.native_motion = motion_guide;
+        source_frame.motion_view_scale_x = view_width / static_cast<float>(extent.Width);
+        source_frame.motion_view_scale_y = view_height / static_cast<float>(extent.Height);
+        source_frame.motion_view_offset_x = static_cast<float>(native_contract.motion_x) / extent.Width;
+        source_frame.motion_view_offset_y = static_cast<float>(native_contract.motion_y) / extent.Height;
+        source_frame.motion_to_uv_x = native_contract.motion_scale_x / view_width;
+        source_frame.motion_to_uv_y = native_contract.motion_scale_y / view_height;
+        source_frame.motion_includes_jitter =
+            (native_contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+        source_frame.native_jitter_known = native_contract.has_jitter
+            && native_contract.input_width != 0 && native_contract.input_height != 0;
+        if (source_frame.native_jitter_known) {
+          source_frame.native_jitter_u = native_contract.jitter_x / native_contract.input_width;
+          source_frame.native_jitter_v = native_contract.jitter_y / native_contract.input_height;
+        }
+      }
+      if (depth_guide != nullptr) {
+        const auto extent = depth_guide->GetDesc();
+        source_frame.native_depth = depth_guide;
+        source_frame.native_depth_inverted =
+            (native_contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
+        source_frame.depth_view_scale_x = static_cast<float>(native_contract.input_width) / extent.Width;
+        source_frame.depth_view_scale_y = static_cast<float>(native_contract.input_height) / extent.Height;
+        source_frame.depth_view_offset_x = static_cast<float>(native_contract.depth_x) / extent.Width;
+        source_frame.depth_view_offset_y = static_cast<float>(native_contract.depth_y) / extent.Height;
+      }
+      if (target.temporal_xefg_camera && guides->streamline_camera) {
+        explicit_camera = StandaloneStreamlineCamera(stream, guides, backbuffer);
+        if (explicit_camera) {
+          source_frame.native_jitter_u = explicit_camera->constants->jitter_x / native_contract.input_width;
+          source_frame.native_jitter_v = explicit_camera->constants->jitter_y / native_contract.input_height;
+          source_frame.reset |= explicit_camera->constants->reset;
+        }
+      }
+    }
+    source_frame.want_estimated_depth = (estimate_nr || target.temporal_fg_consumer);
+    const auto nvof = RequestedTemporalNvof();
+    const auto owner = ordinary_present_attempts.find(reinterpret_cast<const void*>(target.ordinary_attempt.owner));
+    const bool ordered_source = !base_frame && queue != nullptr && target.ordinary_attempt
+        && owner != ordinary_present_attempts.end() && owner->second.attempt == target.ordinary_attempt
+        && owner->second.pre_effects_full_color && owner->second.backbuffer == backbuffer_identity
+        && owner->second.queue == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(native_queue));
+    if (depth_policy.has_value() && ordered_source) {
+      // Finish the source writer's turn before queuing model work. The
+      // NR list is still private and contains no Evaluate at this point.
+      queue->flush_immediate_command_list();
+      source_flushed = true;
+      temporal_backend::client::GuideSubmission::ReadPoint read_point;
+      const InjectedCommandScope injected;
+      if (EnqueueWarmPresentQueueWaits(native_queue, handoff_waits) && EnqueueWarmPresentQueueWaits(native_queue, waits)
+          && stream.temporal_nr_submission.Submit(native_queue, source_frame,
+              {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.temporal_nr_guides,
+              nullptr, 0, nullptr, nvof, target.temporal_xefg_camera ? &kStandaloneCameraShader : nullptr,
+              nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, false, depth_policy)) {
+        guide_delivery = &stream.temporal_nr_guides;
+        if (target.temporal_delivery != nullptr) *target.temporal_delivery = *guide_delivery;
+      }
+      if (native_guides_match && read_point) {
+        guides->standalone_readers.emplace_back(std::move(read_point.fence), read_point.value);
+      }
     } else {
-      target.control_mask_present_estimated_depth = nullptr;
+      // The SDK and its asynchronous worker use the native device. ReShade's
+      // application face remains the authority for the existing NR runtime.
+      const auto analysis_source = temporal_backend::AnalysisSourceExtent(
+          static_cast<uint32_t>(source.Width), source.Height, target.temporal_visible.x, target.temporal_visible.y,
+          target.temporal_visible.width, target.temporal_visible.height);
+      auto* estimator_device = present_ring.device;
+      renodx::utils::directx::NativeFromReShadeProxy(&estimator_device);
+      if (stream.temporal == nullptr || stream.temporal->device != estimator_device
+          || stream.temporal->width != source.Width || stream.temporal->height != source.Height
+          || stream.temporal->format != source.Format
+          || stream.temporal->requested_analysis != temporal_backend::AmdAnalysisExtent(
+              static_cast<uint32_t>(source.Width), source.Height, amd_settings, analysis_source)
+          || stream.temporal->depth_width != guide_configuration.input_width
+          || stream.temporal->depth_height != guide_configuration.input_height
+          || !stream.temporal->estimates_depth) {
+        stream.temporal = std::make_shared<temporal_backend::client::Dx12Context>(estimator_device,
+            static_cast<uint32_t>(source.Width), source.Height, source.Format,
+            temporal_backend::Shader{.data = __temporal_guides.data(), .size = __temporal_guides.size()},
+            guide_configuration.input_width, guide_configuration.input_height, true, true, false, amd_settings, analysis_source);
+      }
+      slot->temporal = stream.temporal;
+      if (slot->temporal->native != nullptr) {
+        if (nvof) {
+          using temporal_backend::Result;
+          if (source_frame.native_motion != nullptr
+              && (!source_frame.motion_includes_jitter || source_frame.native_jitter_known)) {
+            nvof_outcome = {.result = Result::UNSUPPORTED, .reason = "native_motion_preferred"};
+          } else if (ordered_source) {
+            // The ordinary application source has already been observed at the
+            // pre-effects cut. Submit the host's preceding source commands once
+            // before the independent OF engine can read this same color.
+            queue->flush_immediate_command_list();
+            source_flushed = true;
+            staged_motion_source = source_frame;
+            nvof_outcome = slot->temporal->StageNvof(source_frame, native_queue, nvof, nullptr, 0, &nvof_settings);
+          } else {
+            nvof_outcome = {.result = Result::UNSUPPORTED, .reason = "nvof_unverified_source"};
+          }
+        }
+        if (target.temporal_xefg_camera) {
+          slot->temporal->EnableCamera(kStandaloneCameraShader, &kStandaloneSdkDepthShader);
+        }
+        temporal_backend::AmdFlowReceiptDx12 amd_flow;
+        const auto estimated = slot->temporal->Record(
+            source_frame, &slot->temporal_output, nullptr, &used_motion_source, amd_settings.refinement, &amd_flow,
+            nullptr, depth_policy);
+        amd_analysis = temporal_backend::ObserveAmdAnalysis(
+            slot->temporal->analysis, {.width = slot->temporal->width, .height = slot->temporal->height},
+            source_frame, used_motion_source, slot->temporal_output, amd_flow);
+        if (estimated == temporal_backend::Result::READY || estimated == temporal_backend::Result::WARMING) {
+          if (slot->temporal->module->record_shared_guides != nullptr) recorded_depth_policy = depth_policy;
+        } else {
+          stream.temporal.reset();
+        }
+      }
     }
   }
+  if (guide_delivery != nullptr) {
+    slot->temporal = guide_delivery->context;
+    slot->temporal_output = guide_delivery->guides;
+    nvof_outcome = guide_delivery->nvof;
+    nvof_settings = guide_delivery->nvof_settings;
+    used_motion_source = guide_delivery->motion_source;
+    amd_analysis = guide_delivery->amd_analysis;
+    recorded_depth_policy = guide_delivery->depth_policy;
+  }
+  const bool bound_motion = needs_motion && slot->temporal_output.motion_ready && slot->temporal_output.motion != nullptr;
+  const bool bound_depth = needs_depth && slot->temporal_output.depth_ready && slot->temporal_output.depth != nullptr
+      && !(guide_delivery != nullptr ? guide_delivery->native_depth : temporal_native_depth)
+      && (guide_delivery == nullptr || WaitForTemporalPresentDepth(native_queue, *guide_delivery));
+  if (bound_motion) {
+    motion = slot->temporal_output.motion;
+    block.Set(NVSDK_NGX_Parameter_MotionVectors, motion);
+  }
+  if (bound_depth) {
+    depth = slot->temporal_output.depth;
+    block.Set(NVSDK_NGX_Parameter_Depth, depth);
+  }
+  BindTemporalPresentGuides(&target, slot->temporal_output, bound_motion, bound_depth, recorded_depth_policy);
   const std::array temporal_models{stream.Handle(), stream.Handle(true)};
   ObserveTemporalGuideSources(temporal_models, &stream.temporal_guide_sources,
-      static_cast<uint8_t>((guides != nullptr && guides->motion != nullptr ? 1u : 0u)
-          | (guides != nullptr && guides->depth != nullptr ? 2u : 0u)
-          | (estimate_nr && slot->temporal_output.motion_ready && (guides == nullptr || guides->motion == nullptr) ? 4u : 0u)
-          | (estimate_nr && slot->temporal_output.depth_ready && (guides == nullptr || guides->depth == nullptr) ? 8u : 0u)));
+      static_cast<uint8_t>((!bound_motion && guides != nullptr && guides->motion != nullptr ? 1u : 0u)
+          | (!bound_depth && guides != nullptr && guides->depth != nullptr ? 2u : 0u)
+          | (bound_motion ? 4u : 0u) | (bound_depth ? 8u : 0u)
+          | (bound_depth && recorded_depth_policy ? (static_cast<uint8_t>(*recorded_depth_policy) + 1u) << 4 : 0u)));
   // Our own list has no host state for the restore-target gate to wait on.
   gate_ever_opened.store(true, std::memory_order_relaxed);
   bool touched = false;
@@ -4985,7 +5020,8 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   submitted = true;
   slot->value = ++present_ring.submitted;
   const bool signaled = SUCCEEDED(native_queue->Signal(present_ring.fence, slot->value));
-  if (signaled && !shared_estimate && slot->temporal != nullptr && slot->temporal->native != nullptr) {
+  if (signaled && guide_delivery == nullptr && slot->temporal != nullptr && slot->temporal->native != nullptr
+      && slot->temporal_output.source_sequence != 0) {
     const temporal_backend::SubmittedDx12 temporal_submission{.fence = present_ring.fence, .value = slot->value,
         .source_generation = slot->temporal_output.source_generation,
         .source_sequence = slot->temporal_output.source_sequence,
@@ -4994,17 +5030,15 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   }
   if (signaled && target.temporal_delivery != nullptr) {
     auto& published = *target.temporal_delivery;
-    published.edited = frame_ordered && written_color.pass_count != 0;
-    if (slot->temporal != nullptr && slot->temporal_output.source_sequence != 0) {
+    if (guide_delivery != nullptr) published = *guide_delivery;
+    if (guide_delivery == nullptr && slot->temporal != nullptr && slot->temporal_output.source_sequence != 0) {
+      published = {};
       published.context = slot->temporal;
       published.guides = slot->temporal_output;
-      published.native_depth = (shared_estimate ? shared_source.native_depth : temporal_native_depth);
-      published.native_depth_inverted =
-          (shared_estimate ? shared_source.native_depth_inverted : target.temporal_native_depth_inverted);
-      published.native_depth_convention_known =
-          (shared_estimate ? shared_source.native_depth_convention_known : temporal_native_depth);
-      published.native_depth_source =
-          (shared_estimate ? shared_source.native_depth_source : (temporal_native_depth ? target.temporal_native_depth_source : 0));
+      published.native_depth = temporal_native_depth;
+      published.native_depth_inverted = target.temporal_native_depth_inverted;
+      published.native_depth_convention_known = temporal_native_depth;
+      published.native_depth_source = (temporal_native_depth ? target.temporal_native_depth_source : 0);
       published.reset = target.temporal_reset;
       published.nvof = nvof_outcome;
       published.nvof_settings = nvof_settings;
@@ -5012,6 +5046,11 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       published.amd_analysis = amd_analysis;
       published.fence = present_ring.fence;
       published.value = slot->value;
+      published.depth_policy = recorded_depth_policy;
+    }
+    published.edited = frame_ordered && written_color.pass_count != 0;
+    if (slot->temporal != nullptr && slot->temporal_output.source_sequence != 0) {
+      published.nr_used_estimated_guides = bound_motion || bound_depth;
       if (slot->temporal_guide_read) {
         stream.standalone_dx12_guides = {.frame = {source_generation, source_sequence}, .read = slot->temporal_guide_read};
       }
@@ -5019,10 +5058,6 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         stream.standalone_explicit_camera = {.camera = explicit_camera, .frame = {source_generation, source_sequence},
             .fence = published.fence.Get(), .value = published.value, .native_depth = published.native_depth_source,
             .dx12_capture_serial = guides->serial};
-      } else if (shared_estimate && stream.standalone_explicit_camera.fence == shared_source.fence.Get()
-                 && stream.standalone_explicit_camera.value == shared_source.value) {
-        stream.standalone_explicit_camera.fence = published.fence.Get();
-        stream.standalone_explicit_camera.value = published.value;
       }
     }
   }
@@ -7271,7 +7306,8 @@ inline void RunPresentPath(
   // An ordered SR-to-BB proof identifies both the color and its guides.
   // The latest compatible capture is only a fallback for the legacy path.
   auto* guides = identified.guides;
-  if (guides == nullptr || !fresh(*guides) || (comparing_clean_frame && guides->serial != comparison_serial)) {
+  if (guides_mode == kPresentGuidesNever || guides == nullptr || !fresh(*guides)
+      || (comparing_clean_frame && guides->serial != comparison_serial)) {
     identified = {};
     guides = nullptr;
   }
@@ -7561,6 +7597,23 @@ inline void RunPresentPath(
   target.temporal_native_motion = guides != nullptr && (d3d11 ? guides->motion11 != nullptr : guides->motion != nullptr);
   target.temporal_native_depth = guides != nullptr && (d3d11 ? guides->depth11 != nullptr : guides->depth != nullptr);
   target.temporal_native_depth_source = (guides != nullptr ? guides->native_depth_source : 0);
+  if (guides != nullptr && target.temporal_source_sequence != 0) {
+    if (d3d11) {
+      auto* context = reinterpret_cast<IUnknown*>(queue->get_native());
+      const auto source = features.find(guides->source_handle);
+      target.temporal_native_current = guides->output == output && guides->sr_sequence != 0
+          && guides->sr_source.resource == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(back11))
+          && guides->sr_context == renodx::utils::directx::NativeIdentity(context)
+          && guides->sr_configuration == configuration_generation.load(std::memory_order_relaxed)
+          && guides->captured_ns > stream.standalone_source_begin_ns && guides->captured_ns <= stream.application_time_ns
+          && source != features.end() && source->second.source_generation == guides->sr_source.generation
+          && source->second.sr_sequence == guides->sr_sequence;
+    } else {
+      renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
+      target.temporal_native_current = guides == identified.guides
+          || guides == SelectStandaloneNativeGuides(stream, back, native_queue, false);
+    }
+  }
   std::shared_ptr<const StreamlineCameraFrame> dx11_camera;
   if (d3d11 && target.temporal_xefg_camera && target.temporal_native_depth) {
     const auto* actual_guides = SelectStandaloneNativeGuides(stream, back11,
@@ -7611,7 +7664,8 @@ inline void RunPresentPath(
     temporal_backend::client::Delivery early_guides;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> early_queue;
     const auto& early = stream.standalone_dx11_early;
-    if (target.reusable_dx11_neutral_guides && early.shared_with_nr && early.output == output
+    if ((target.reusable_dx11_neutral_guides || stream.standalone_guides.depth_policy.has_value())
+        && early.shared_with_nr && early.output == output
         && native_dlaa_enabled.load(std::memory_order_relaxed) == 0
         && (!stream.dlaa.written || stream.dlaa.owner_attempt != monitor_attempt.serial)
         && early.source_epoch == target.temporal_source_generation && early.source_sequence == target.temporal_source_sequence

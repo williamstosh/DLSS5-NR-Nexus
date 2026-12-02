@@ -4,7 +4,7 @@ cbuffer Settings : register(b0) {
   uint4 active_rect;
   uint2 texture_size;
   uint mode;
-  float depth_parameter;  // Rebase bias (mode 1) or near-one flag (mode 2).
+  float depth_parameter;  // Rebase bias (1), near-one flag (2), or relative-to-device scale (3).
 }
 
 Texture2D<float> SourceDepth : register(t0);
@@ -58,19 +58,26 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID, uint index : 
     return;
   }
 
-  if (mode == 1) {
+  if (mode == 1 || mode == 3) {
     const uint2 pixel = group.xy * 8 + lane.xy;
     if (any(pixel >= texture_size)) return;
     float depth = 0.0;
     if (all(pixel >= active_rect.xy) && all(pixel - active_rect.xy < active_rect.zw)) {
-      depth = SourceDepth.Load(int3(pixel, 0));
-      if (depth > 0.0) {
+      const float source = SourceDepth.Load(int3(pixel, 0));
+      if (mode == 3) {
+        // Shared q=0 means unknown. A saturated q=1 has no recoverable r.
+        if (source > 0.0 && source < 1.0) {
+          depth = saturate(depth_parameter * (source / (1.0 - source)));
+        }
+      } else if (source > 0.0) {
         // The caller supplies a projection-compatible depth domain verified
         // over the active rect. Preserve the near endpoint and missing zero.
         // Relative model depth r / (r + 4) cannot enter this affine pass.
-        precise float correction = (depth - 1.0) * -depth_parameter;
-        precise float rebased = depth + correction;
+        precise float correction = (source - 1.0) * -depth_parameter;
+        precise float rebased = source + correction;
         depth = rebased;
+      } else {
+        depth = source;
       }
     }
     DeviceDepth[pixel] = depth;

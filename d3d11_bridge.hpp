@@ -261,6 +261,8 @@ inline uint64_t bridge_pending_delivery_value = 0;
 // the map, completion counters and retired list.
 struct BridgeSurfaceSet {
   std::shared_ptr<temporal_backend::client::Dx12Context> temporal;
+  temporal_backend::client::Delivery temporal_nr_guides;
+  temporal_backend::client::GuideSubmission temporal_nr_submission;
   uint8_t temporal_guide_sources = 0;
 
   D3D11_TEXTURE2D_DESC descs[bridge::kResourceKeyCount] = {};
@@ -875,7 +877,7 @@ inline BridgeSurfaceSet* EnsureBridgeSet(const NVSDK_NGX_Handle* handle,
       Log(reshade::log::level::warning,
           shape + "; this shape declines as bridge_format until it changes");
     }
-    resident = refused;
+    resident = std::move(refused);
     return nullptr;
   }
   for (ID3D12Resource* shared :
@@ -902,7 +904,7 @@ inline BridgeSurfaceSet* EnsureBridgeSet(const NVSDK_NGX_Handle* handle,
           + (attempts != 0 ? ", after " + std::to_string(attempts)
                                  + " failed allocation attempt(s)"
                            : ""));
-  resident = set;
+  resident = std::move(set);
   return &resident;
 }
 
@@ -2094,8 +2096,10 @@ inline bool RunBridge(ID3D11DeviceContext* context,
     temporal_backend::AmdAnalysisUse amd_analysis;
     bool stage_owned = false;
     bool guide_issued = false;
+    bool independent_guides = false;
     ID3D12Fence* guide_completion = nullptr;
     const temporal_backend::client::Delivery* early_guides = nullptr;
+    std::optional<temporal_backend::DepthPolicy> recorded_depth_policy;
     const auto commit_guides = [&](ID3D12Fence* completion) {
       const temporal_backend::SubmittedDx12 receipt{.fence = completion, .value = value,
           .source_generation = slot.temporal_output.source_generation,
@@ -2113,7 +2117,9 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       // Do not reuse their slot when later NR recording fails.
       const bool done_queued = (guide_issued || SUCCEEDED(bridge.queue->Wait(bridge.fence_in12, value)))
           && SUCCEEDED(bridge.queue->Signal(bridge.fence_done12, value));
-      if (done_queued && guide_issued && guide_completion == nullptr) commit_guides(bridge.fence_done12);
+      if (done_queued && guide_issued && !independent_guides && guide_completion == nullptr) {
+        commit_guides(bridge.fence_done12);
+      }
       const bool queued = done_queued && SUCCEEDED(bridge.queue->Signal(bridge.fence_out12, value));
       slot.value = value;
       set->last_value = value;
@@ -2148,14 +2154,24 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       }
       ID3D12Resource* twins[bridge::kResourceKeyCount] = {
           set->color12, set->output12, set->motion12, set->depth12, set->exposure12};
+      using temporal_backend::DepthPolicy;
       const bool estimate_nr = present != nullptr && present->guide_mode == 0;
+      const bool shared_policy_source = present != nullptr && present->temporal_source_generation != 0
+          && present->temporal_source_sequence != 0 && present->temporal_media_ticket.sample == 0;
+      const std::optional<DepthPolicy> depth_policy = (shared_policy_source
+          ? std::optional{RequestedTemporalDepthPolicy()} : std::nullopt);
+      const bool native_current = present != nullptr && (!shared_policy_source || present->temporal_native_current);
+      const bool native_motion = native_current && present->temporal_native_motion;
+      const bool native_depth = native_current && present->temporal_native_depth;
+      const bool needs_motion = estimate_nr && !native_motion;
+      const bool needs_depth = estimate_nr && !native_depth;
       const auto color_space = (present != nullptr && present->hdr_color_space == reshade::api::color_space::hdr10_pq
           ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
           : present != nullptr && present->hdr_color_space == reshade::api::color_space::scrgb
               ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
       bool guides_recorded = false;
       if (const auto* candidate = (present != nullptr ? present->early_dx11_guides : nullptr);
-          candidate != nullptr && present->reusable_dx11_neutral_guides
+          candidate != nullptr && (present->reusable_dx11_neutral_guides || candidate->depth_policy.has_value())
           && present->early_dx11_guide_queue == bridge.queue && present->early_dx11_guide_color_space == color_space
           && candidate->context != nullptr
           && candidate->context->device == bridge.device12 && candidate->context->native != nullptr
@@ -2165,8 +2181,9 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         const auto contract = DeriveFeatureState(&contract_view);
         if (candidate->context->format == color_desc.Format && candidate->context->width == color_desc.Width
             && candidate->context->height == color_desc.Height
-            && candidate->guides.width == (contract.input_width != 0 ? contract.input_width : color_desc.Width)
-            && candidate->guides.height == (contract.input_height != 0 ? contract.input_height : color_desc.Height)) {
+            && (candidate->depth_policy.has_value()
+                || (candidate->guides.width == (contract.input_width != 0 ? contract.input_width : color_desc.Width)
+                    && candidate->guides.height == (contract.input_height != 0 ? contract.input_height : color_desc.Height)))) {
           // The earlier producer has already submitted these reads/writes
           // and owns its slot number. Use this queue's order and retain its
           // context on the real NR recording, without another Record/Commit.
@@ -2178,159 +2195,195 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           nvof_settings = candidate->nvof_settings;
           used_motion_source = candidate->motion_source;
           amd_analysis = candidate->amd_analysis;
+          recorded_depth_policy = candidate->depth_policy;
         }
       }
       if (early_guides == nullptr && present != nullptr && present->temporal_source_generation != 0
           && present->temporal_source_sequence != 0
-          && (present->temporal_fg_consumer
-              || (estimate_nr && (!present->temporal_native_motion || !present->temporal_native_depth)))) {
+          && (present->temporal_fg_consumer || needs_motion || needs_depth)) {
         const auto color = nr_twin->GetDesc();
         const auto amd_settings = RequestedAmdAnalysisSettings();
         const auto analysis_source = temporal_backend::AnalysisSourceExtent(
             static_cast<uint32_t>(color.Width), color.Height, present->temporal_visible.x, present->temporal_visible.y,
             present->temporal_visible.width, present->temporal_visible.height);
-        if (set->temporal == nullptr || set->temporal->device != bridge.device12
-            || set->temporal->width != color.Width || set->temporal->height != color.Height
-            || set->temporal->format != color.Format
-            || set->temporal->requested_analysis != temporal_backend::AmdAnalysisExtent(
-                static_cast<uint32_t>(color.Width), color.Height, amd_settings, analysis_source)
-            || !set->temporal->estimates_depth) {
-          const bridge::ParameterView contract_view(parameters, twins);
-          const auto contract = DeriveFeatureState(&contract_view);
-          set->temporal = std::make_shared<temporal_backend::client::Dx12Context>(bridge.device12,
-              static_cast<uint32_t>(color.Width), color.Height, color.Format,
-              temporal_backend::Shader{.data = __temporal_guides.data(), .size = __temporal_guides.size()},
-              contract.input_width, contract.input_height, true, true, false, amd_settings, analysis_source);
-        }
-        slot.temporal = set->temporal;
-        if (slot.temporal->native != nullptr) {
-          temporal_backend::FrameDx12 source_frame{.commands = slot.list, .color = nr_twin,
-              .color_state = nr_twin_state, .color_space = color_space,
-              .source_generation = present->temporal_source_generation, .source_sequence = present->temporal_source_sequence,
-              .slot = static_cast<uint32_t>(value % kBridgeRing), .reset = present->temporal_reset,
-              .visible_x = present->temporal_visible.x, .visible_y = present->temporal_visible.y,
-              .visible_width = present->temporal_visible.width, .visible_height = present->temporal_visible.height};
-          const bridge::ParameterView contract_view(parameters, twins);
-          const auto contract = DeriveFeatureState(&contract_view);
-          if (present->temporal_native_motion) {
-            const auto extent = set->motion12->GetDesc();
-            const bool low_resolution = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
-            const float view_width = static_cast<float>(low_resolution ? contract.input_width : color.Width);
-            const float view_height = static_cast<float>(low_resolution ? contract.input_height : color.Height);
-            source_frame.native_motion = set->motion12;
-            source_frame.motion_view_scale_x = view_width / static_cast<float>(extent.Width);
-            source_frame.motion_view_scale_y = view_height / static_cast<float>(extent.Height);
-            source_frame.motion_view_offset_x = static_cast<float>(contract.motion_x) / extent.Width;
-            source_frame.motion_view_offset_y = static_cast<float>(contract.motion_y) / extent.Height;
-            source_frame.motion_to_uv_x = contract.motion_scale_x / view_width;
-            source_frame.motion_to_uv_y = contract.motion_scale_y / view_height;
-            source_frame.motion_includes_jitter =
-                (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
-            if (!present->temporal_xefg_camera && contract.has_jitter
-                && contract.input_width != 0 && contract.input_height != 0) {
-              source_frame.native_jitter_known = true;
-              source_frame.native_jitter_u = contract.jitter_x / contract.input_width;
-              source_frame.native_jitter_v = contract.jitter_y / contract.input_height;
-            }
-          }
-          if (const auto& jitter = present->temporal_native_jitter_uv; jitter) {
+        const bridge::ParameterView contract_view(parameters, twins);
+        const auto contract = DeriveFeatureState(&contract_view);
+        temporal_backend::FrameDx12 source_frame{.commands = slot.list, .color = nr_twin,
+            .color_state = nr_twin_state, .color_space = color_space,
+            .source_generation = present->temporal_source_generation, .source_sequence = present->temporal_source_sequence,
+            .slot = static_cast<uint32_t>(value % kBridgeRing), .reset = present->temporal_reset,
+            .visible_x = present->temporal_visible.x, .visible_y = present->temporal_visible.y,
+            .visible_width = present->temporal_visible.width, .visible_height = present->temporal_visible.height};
+        if (native_motion) {
+          const auto extent = set->motion12->GetDesc();
+          const bool low_resolution = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+          const float view_width = static_cast<float>(low_resolution ? contract.input_width : color.Width);
+          const float view_height = static_cast<float>(low_resolution ? contract.input_height : color.Height);
+          source_frame.native_motion = set->motion12;
+          source_frame.motion_view_scale_x = view_width / static_cast<float>(extent.Width);
+          source_frame.motion_view_scale_y = view_height / static_cast<float>(extent.Height);
+          source_frame.motion_view_offset_x = static_cast<float>(contract.motion_x) / extent.Width;
+          source_frame.motion_view_offset_y = static_cast<float>(contract.motion_y) / extent.Height;
+          source_frame.motion_to_uv_x = contract.motion_scale_x / view_width;
+          source_frame.motion_to_uv_y = contract.motion_scale_y / view_height;
+          source_frame.motion_includes_jitter =
+              (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+          if (!present->temporal_xefg_camera && contract.has_jitter
+              && contract.input_width != 0 && contract.input_height != 0) {
             source_frame.native_jitter_known = true;
-            source_frame.native_jitter_u = (*jitter)[0];
-            source_frame.native_jitter_v = (*jitter)[1];
+            source_frame.native_jitter_u = contract.jitter_x / contract.input_width;
+            source_frame.native_jitter_v = contract.jitter_y / contract.input_height;
           }
-          if (present->temporal_native_depth) {
-            const auto extent = set->depth12->GetDesc();
-            source_frame.native_depth = set->depth12;
-            source_frame.native_depth_inverted = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
-            source_frame.depth_view_scale_x = static_cast<float>(contract.input_width) / extent.Width;
-            source_frame.depth_view_scale_y = static_cast<float>(contract.input_height) / extent.Height;
-            source_frame.depth_view_offset_x = static_cast<float>(contract.depth_x) / extent.Width;
-            source_frame.depth_view_offset_y = static_cast<float>(contract.depth_y) / extent.Height;
+        }
+        if (const auto& jitter = present->temporal_native_jitter_uv; jitter) {
+          source_frame.native_jitter_known = true;
+          source_frame.native_jitter_u = (*jitter)[0];
+          source_frame.native_jitter_v = (*jitter)[1];
+        }
+        if (native_depth) {
+          const auto extent = set->depth12->GetDesc();
+          source_frame.native_depth = set->depth12;
+          source_frame.native_depth_inverted = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
+          source_frame.depth_view_scale_x = static_cast<float>(contract.input_width) / extent.Width;
+          source_frame.depth_view_scale_y = static_cast<float>(contract.input_height) / extent.Height;
+          source_frame.depth_view_offset_x = static_cast<float>(contract.depth_x) / extent.Width;
+          source_frame.depth_view_offset_y = static_cast<float>(contract.depth_y) / extent.Height;
+        }
+        source_frame.want_estimated_depth = (estimate_nr || present->temporal_fg_consumer);
+        const auto nvof = RequestedTemporalNvof();
+        if (depth_policy.has_value()) {
+          if (!submit_input()) return;
+          stage_owned = true;
+          independent_guides = true;
+          source_frame.color_state = D3D12_RESOURCE_STATE_COMMON;
+          temporal_backend::client::GuideSubmission::ReadPoint read_point;
+          // The submitted input twin is in COMMON. Native guides promote
+          // for shader reads and decay before the bridge's NR transitions.
+          if (set->temporal_nr_submission.Submit(bridge.queue, source_frame,
+                  {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &set->temporal_nr_guides,
+                  bridge.fence_in12, value, nullptr, nvof,
+                  present->temporal_xefg_camera ? &kStandaloneCameraShader : nullptr,
+                  nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, true, depth_policy)) {
+            early_guides = &set->temporal_nr_guides;
+            if (present->temporal_delivery != nullptr) *present->temporal_delivery = *early_guides;
+            slot.temporal = early_guides->context;
+            slot.temporal_output = early_guides->guides;
+            nvof_outcome = early_guides->nvof;
+            nvof_settings = early_guides->nvof_settings;
+            used_motion_source = early_guides->motion_source;
+            amd_analysis = early_guides->amd_analysis;
+            recorded_depth_policy = early_guides->depth_policy;
+            guides_recorded = true;
           }
-          if (const auto nvof = RequestedTemporalNvof(); nvof) {
-            if (source_frame.native_motion != nullptr
-                && (!source_frame.motion_includes_jitter || source_frame.native_jitter_known)) {
-              nvof_outcome = {.result = temporal_backend::Result::UNSUPPORTED, .reason = "native_motion_preferred"};
-            } else {
-              // The bridge input copy was already required. Move that same
-              // copy before the asynchronous optical-flow reader; the still
-              // unsubmitted NR recording has not changed the actual twin state.
-              if (!submit_input()) return;
-              stage_owned = true;
-              staged_nvof_source = source_frame;
-              staged_nvof_source->color_state = D3D12_RESOURCE_STATE_COMMON;
-              nvof_outcome = slot.temporal->StageNvof(*staged_nvof_source, bridge.queue, nvof,
-                                                     bridge.fence_in12, value, &nvof_settings);
+          guide_issued = static_cast<bool>(read_point);
+        } else {
+          if (set->temporal == nullptr || set->temporal->device != bridge.device12
+              || set->temporal->width != color.Width || set->temporal->height != color.Height
+              || set->temporal->format != color.Format
+              || set->temporal->requested_analysis != temporal_backend::AmdAnalysisExtent(
+                  static_cast<uint32_t>(color.Width), color.Height, amd_settings, analysis_source)
+              || !set->temporal->estimates_depth) {
+            set->temporal = std::make_shared<temporal_backend::client::Dx12Context>(bridge.device12,
+                static_cast<uint32_t>(color.Width), color.Height, color.Format,
+                temporal_backend::Shader{.data = __temporal_guides.data(), .size = __temporal_guides.size()},
+                contract.input_width, contract.input_height, true, true, false, amd_settings, analysis_source);
+          }
+          slot.temporal = set->temporal;
+          if (slot.temporal->native != nullptr) {
+            if (nvof) {
+              if (source_frame.native_motion != nullptr
+                  && (!source_frame.motion_includes_jitter || source_frame.native_jitter_known)) {
+                nvof_outcome = {.result = temporal_backend::Result::UNSUPPORTED, .reason = "native_motion_preferred"};
+              } else {
+                // The bridge input copy was already required. Move that same
+                // copy before the asynchronous optical-flow reader; the still
+                // unsubmitted NR recording has not changed the actual twin state.
+                if (!submit_input()) return;
+                stage_owned = true;
+                staged_nvof_source = source_frame;
+                staged_nvof_source->color_state = D3D12_RESOURCE_STATE_COMMON;
+                nvof_outcome = slot.temporal->StageNvof(*staged_nvof_source, bridge.queue, nvof,
+                                                       bridge.fence_in12, value, &nvof_settings);
+              }
             }
-          }
-          if (present->temporal_xefg_camera) {
-            slot.temporal->EnableCamera(kStandaloneCameraShader, &kStandaloneSdkDepthShader);
-          }
-          auto* const guide_list = (present->temporal_xefg_camera && !pre ? BeginBridgeGuidePrefix(&slot) : nullptr);
-          const auto transition_guides = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
-            if (source_frame.native_motion != nullptr) Transition(guide_list, source_frame.native_motion, before, after);
-            if (source_frame.native_depth != nullptr) Transition(guide_list, source_frame.native_depth, before, after);
-          };
-          if (guide_list != nullptr) {
-            // Let the existing D3D11 input copy run while recording the
-            // guides. The private queue still waits for that exact copy.
-            if (!submit_input()) {
-              guide_list->Close();
-              return;
+            if (present->temporal_xefg_camera) {
+              slot.temporal->EnableCamera(kStandaloneCameraShader, &kStandaloneSdkDepthShader);
             }
-            stage_owned = true;
-            source_frame.commands = guide_list;
-            source_frame.color_state = D3D12_RESOURCE_STATE_COMMON;
-            transition_guides(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-          }
-          temporal_backend::AmdFlowReceiptDx12 amd_flow;
-          const auto estimated = slot.temporal->Record(source_frame, &slot.temporal_output, &present->temporal_media_ticket,
-              &used_motion_source, amd_settings.refinement, &amd_flow);
-          const bool estimated_guides = estimated == temporal_backend::Result::READY
-              || estimated == temporal_backend::Result::WARMING;
-          if (guide_list != nullptr) {
-            transition_guides(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-            if (FAILED(guide_list->Close())) {
-              set->temporal.reset();
-              decline(NrDeclineReason::kBridgeDown, "the XeFG guide recording could not be closed");
-              return;
-            }
-            if (estimated_guides) {
-              // The same queue orders NR behind these guides. This fence
-              // never authorizes a color copy or resource retirement.
-              if (FAILED(bridge.queue->Wait(bridge.fence_in12, value))) {
-                set->temporal.reset();
-                decline(NrDeclineReason::kBridgeDown, "the XeFG guide input wait could not be queued");
+            auto* const guide_list = (present->temporal_xefg_camera && !pre ? BeginBridgeGuidePrefix(&slot) : nullptr);
+            const auto transition_guides = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+              if (source_frame.native_motion != nullptr) Transition(guide_list, source_frame.native_motion, before, after);
+              if (source_frame.native_depth != nullptr) Transition(guide_list, source_frame.native_depth, before, after);
+            };
+            if (guide_list != nullptr) {
+              // Let the existing D3D11 input copy run while recording the
+              // guides. The private queue still waits for that exact copy.
+              if (!submit_input()) {
+                guide_list->Close();
                 return;
               }
-              ID3D12CommandList* const guide_lists[] = {guide_list};
-              bridge.queue->ExecuteCommandLists(1, guide_lists);
-              guide_issued = true;
-              if (SUCCEEDED(bridge.queue->Signal(bridge.fence_guide.Get(), value))) {
-                commit_guides(bridge.fence_guide.Get());
+              stage_owned = true;
+              source_frame.commands = guide_list;
+              source_frame.color_state = D3D12_RESOURCE_STATE_COMMON;
+              transition_guides(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
+            temporal_backend::AmdFlowReceiptDx12 amd_flow;
+            const auto estimated = slot.temporal->Record(source_frame, &slot.temporal_output, &present->temporal_media_ticket,
+                &used_motion_source, amd_settings.refinement, &amd_flow, nullptr, depth_policy);
+            const bool estimated_guides = estimated == temporal_backend::Result::READY
+                || estimated == temporal_backend::Result::WARMING;
+            if (guide_list != nullptr) {
+              transition_guides(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+              if (FAILED(guide_list->Close())) {
+                set->temporal.reset();
+                decline(NrDeclineReason::kBridgeDown, "the XeFG guide recording could not be closed");
+                return;
+              }
+              if (estimated_guides) {
+                // The same queue orders NR behind these guides. This fence
+                // never authorizes a color copy or resource retirement.
+                if (FAILED(bridge.queue->Wait(bridge.fence_in12, value))) {
+                  set->temporal.reset();
+                  decline(NrDeclineReason::kBridgeDown, "the XeFG guide input wait could not be queued");
+                  return;
+                }
+                ID3D12CommandList* const guide_lists[] = {guide_list};
+                bridge.queue->ExecuteCommandLists(1, guide_lists);
+                guide_issued = true;
+                if (SUCCEEDED(bridge.queue->Signal(bridge.fence_guide.Get(), value))) {
+                  commit_guides(bridge.fence_guide.Get());
+                }
               }
             }
+            amd_analysis = temporal_backend::ObserveAmdAnalysis(
+                slot.temporal->analysis, {.width = slot.temporal->width, .height = slot.temporal->height},
+                source_frame, used_motion_source, slot.temporal_output, amd_flow);
+            guides_recorded = estimated_guides;
+            if (estimated_guides && slot.temporal->module->record_shared_guides != nullptr) {
+              recorded_depth_policy = depth_policy;
+            } else if (!estimated_guides) {
+              set->temporal.reset();
+            }
           }
-          amd_analysis = temporal_backend::ObserveAmdAnalysis(
-              slot.temporal->analysis, {.width = slot.temporal->width, .height = slot.temporal->height},
-              source_frame, used_motion_source, slot.temporal_output, amd_flow);
-          guides_recorded = estimated_guides;
-          if (!estimated_guides) set->temporal.reset();
         }
       }
+      const bool bound_motion = guides_recorded && needs_motion && slot.temporal_output.motion_ready
+          && slot.temporal_output.motion != nullptr;
+      const bool bound_depth = guides_recorded && needs_depth && slot.temporal_output.depth_ready
+          && slot.temporal_output.depth != nullptr && !(early_guides != nullptr ? early_guides->native_depth : native_depth)
+          && (early_guides == nullptr || WaitForTemporalPresentDepth(bridge.queue, *early_guides));
       if (present != nullptr) {
-        if (guides_recorded && estimate_nr && !present->temporal_native_motion && slot.temporal_output.motion_ready) {
+        if (bound_motion) {
           twins[at(ResourceKey::kMotionVectors)] = slot.temporal_output.motion;
         }
-        if (guides_recorded && estimate_nr && !present->temporal_native_depth && slot.temporal_output.depth_ready) {
+        if (bound_depth) {
           twins[at(ResourceKey::kDepth)] = slot.temporal_output.depth;
         }
         const std::array temporal_models{handle};
         ObserveTemporalGuideSources(temporal_models, &set->temporal_guide_sources,
-            static_cast<uint8_t>((present->temporal_native_motion ? 1u : 0u)
-                | (present->temporal_native_depth ? 2u : 0u)
-                | (estimate_nr && !present->temporal_native_motion && slot.temporal_output.motion_ready ? 4u : 0u)
-                | (estimate_nr && !present->temporal_native_depth && slot.temporal_output.depth_ready ? 8u : 0u)));
+            static_cast<uint8_t>((!bound_motion && present->temporal_native_motion ? 1u : 0u)
+                | (!bound_depth && present->temporal_native_depth ? 2u : 0u)
+                | (bound_motion ? 4u : 0u) | (bound_depth ? 8u : 0u)
+                | (bound_depth && recorded_depth_policy ? (static_cast<uint8_t>(*recorded_depth_policy) + 1u) << 4 : 0u)));
       }
       const bridge::ParameterView view(parameters, twins);
       // There is no host state on the bridge's own list to restore, so the
@@ -2362,22 +2415,12 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         PresentTarget at_present = present != nullptr ? *present : PresentTarget{};
         at_present.output_state = nr_twin_state;
         at_present.d3d11_bridge = true;
-        if (present != nullptr && !present->temporal_native_depth) {
-          if (estimate_nr) {
-            SetControlMaskEstimatedDepth(&at_present, slot.temporal_output,
-                present->temporal_source_generation, present->temporal_source_sequence);
-          } else {
-            at_present.control_mask_present_estimated_depth = nullptr;
-          }
-        }
-        if (estimate_nr && present != nullptr && !present->temporal_native_motion && slot.temporal_output.motion_ready) {
-          at_present.temporal_confidence = slot.temporal_output.confidence;
-        }
         if (present != nullptr) {
+          BindTemporalPresentGuides(&at_present, slot.temporal_output, bound_motion, bound_depth, recorded_depth_policy);
           using MotionSource = temporal_backend::MotionSourceDx12;
           const auto* bound_motion = twins[at(ResourceKey::kMotionVectors)];
           at_present.nr_motion_source = MotionSource::UNAVAILABLE;
-          if (present->temporal_native_motion && bound_motion != nullptr) {
+          if (!at_present.temporal_motion_bound && present->temporal_native_motion && bound_motion != nullptr) {
             at_present.nr_motion_source = MotionSource::NATIVE;
           } else if (estimate_nr && bound_motion != nullptr && bound_motion == slot.temporal_output.motion) {
             at_present.nr_motion_source = (used_motion_source != MotionSource::UNAVAILABLE
@@ -2455,30 +2498,37 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       issued = true;
       bridge_submits.fetch_add(1, std::memory_order_relaxed);
       submitted = SUCCEEDED(bridge.queue->Signal(bridge.fence_done12, value));
-      if (submitted && slot.temporal != nullptr && slot.temporal->native != nullptr) {
-        if (early_guides == nullptr && guide_completion == nullptr) commit_guides(bridge.fence_done12);
+      if (submitted && slot.temporal != nullptr && slot.temporal->native != nullptr
+          && slot.temporal_output.source_sequence != 0) {
+        if (early_guides == nullptr && !independent_guides && guide_completion == nullptr) {
+          commit_guides(bridge.fence_done12);
+        }
         if (nr_amd_analysis != nullptr && present != nullptr && present->nr_color_write != nullptr
             && present->nr_color_write->motion_source == temporal_backend::MotionSourceDx12::AMD_ESTIMATED) {
           *nr_amd_analysis = amd_analysis;
         }
         if (present != nullptr && present->temporal_delivery != nullptr && slot.temporal_output.source_sequence != 0) {
           auto& published = *present->temporal_delivery;
-          published.context = slot.temporal;
-          published.guides = slot.temporal_output;
-          published.native_depth = (early_guides != nullptr ? early_guides->native_depth : present->temporal_native_depth);
-          published.native_depth_inverted =
-              (early_guides != nullptr ? early_guides->native_depth_inverted : present->temporal_native_depth_inverted);
-          published.native_depth_convention_known =
-              (early_guides != nullptr ? early_guides->native_depth_convention_known : present->temporal_native_depth);
-          published.native_depth_source =
-              (early_guides != nullptr ? early_guides->native_depth_source : present->temporal_native_depth_source);
-          published.reset = present->temporal_reset;
-          published.nvof = nvof_outcome;
-          published.nvof_settings = nvof_settings;
-          published.motion_source = used_motion_source;
-          published.amd_analysis = amd_analysis;
-          published.fence = (early_guides != nullptr ? early_guides->fence.Get() : guide_completion);
-          published.value = (early_guides != nullptr ? early_guides->value : value);
+          if (early_guides != nullptr) {
+            published = *early_guides;
+          } else {
+            published = {};
+            published.context = slot.temporal;
+            published.guides = slot.temporal_output;
+            published.native_depth = present->temporal_native_depth
+                && (!recorded_depth_policy.has_value() || present->temporal_native_current);
+            published.native_depth_inverted = present->temporal_native_depth_inverted;
+            published.native_depth_convention_known = published.native_depth;
+            published.native_depth_source = (published.native_depth ? present->temporal_native_depth_source : 0);
+            published.reset = present->temporal_reset;
+            published.nvof = nvof_outcome;
+            published.nvof_settings = nvof_settings;
+            published.motion_source = used_motion_source;
+            published.amd_analysis = amd_analysis;
+            published.fence = guide_completion;
+            published.value = value;
+            published.depth_policy = recorded_depth_policy;
+          }
           published.nr_used_estimated_guides = (set->temporal_guide_sources & 12u) != 0;
         }
       }
