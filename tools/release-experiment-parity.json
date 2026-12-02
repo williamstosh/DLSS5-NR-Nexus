@@ -70,6 +70,7 @@
         ["temporal/backend.cpp", "NexusTemporalRecordAmdFlowDx12("],
         ["temporal/amd_flow_plan.hpp", "constexpr AmdFlowPlan PlanAmdFlow("],
         ["shaders/amd_flow_search.cs_6_2.hlsl", "void main("],
+        ["shaders/temporal_guides.cs_6_2.hlsl", "bool FindHqThinMotion("],
         ["temporal_backend_api.hpp", "inline AmdAnalysisUse ObserveAmdAnalysis("]
       ],
       "cases": [
