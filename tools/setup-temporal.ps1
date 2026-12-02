@@ -62,6 +62,27 @@ function Get-VerifiedArtifact {
     return $target
 }
 
+function Get-DepthPython {
+    $modelEnvironment = Resolve-NexusProjectPath -Root $root -Path (Join-Path $dependencies 'model-env')
+    $python = Join-Path $modelEnvironment 'Scripts/python.exe'
+    if (Test-Path -LiteralPath $python -PathType Leaf) { return $python }
+    $basePython = $PythonPath
+    if (-not $basePython) {
+        $pythonRoot = Resolve-NexusProjectPath -Root $root -Path (Join-Path $dependencies 'python-build')
+        $basePython = Join-Path $pythonRoot 'python/python.exe'
+        if (-not (Test-Path -LiteralPath $basePython -PathType Leaf)) {
+            $pythonLock = (Get-Content -LiteralPath (Join-Path $root 'host/tools.lock.json') -Raw | ConvertFrom-Json).python
+            $archive = Get-VerifiedArtifact -URL $pythonLock.url -SHA256 $pythonLock.sha256
+            [void][IO.Directory]::CreateDirectory($pythonRoot)
+            & tar.exe -xzf $archive -C $pythonRoot | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw 'Pinned Python extraction failed.' }
+        }
+    }
+    & $basePython -m venv $modelEnvironment | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Depth-export environment creation failed.' }
+    return $python
+}
+
 function Assert-PreparedInputs {
     foreach ($sdk in $sdks) {
         foreach ($dependencyInput in $sdk.files) {
@@ -180,23 +201,7 @@ try {
             if (-not (Test-Path -LiteralPath (Join-Path $modelSource 'depth_anything_v2/dpt.py'))) {
                 [IO.Compression.ZipFile]::ExtractToDirectory($sourceArchive, $modelSources, $true)
             }
-            if (-not $PythonPath) {
-                $pythonRoot = Resolve-NexusProjectPath -Root $root -Path (Join-Path $dependencies 'python-build')
-                $PythonPath = Join-Path $pythonRoot 'python/python.exe'
-                if (-not (Test-Path -LiteralPath $PythonPath -PathType Leaf)) {
-                    $pythonLock = (Get-Content -LiteralPath (Join-Path $root 'host/tools.lock.json') -Raw | ConvertFrom-Json).python
-                    $archive = Get-VerifiedArtifact -URL $pythonLock.url -SHA256 $pythonLock.sha256
-                    [void][IO.Directory]::CreateDirectory($pythonRoot)
-                    & tar.exe -xzf $archive -C $pythonRoot
-                    if ($LASTEXITCODE -ne 0) { throw 'Pinned Python extraction failed.' }
-                }
-            }
-            $modelEnvironment = Resolve-NexusProjectPath -Root $root -Path (Join-Path $dependencies 'model-env')
-            $python = Join-Path $modelEnvironment 'Scripts/python.exe'
-            if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
-                & $PythonPath -m venv $modelEnvironment
-                if ($LASTEXITCODE -ne 0) { throw 'Depth-export environment creation failed.' }
-            }
+            $python = Get-DepthPython
             if ($Offline) {
                 & $python -m pip install --no-index --find-links (Join-Path $cache 'wheels') @($lock.depth.export_packages) "torch==$($lock.depth.torch)" "torchvision==$($lock.depth.torchvision)"
             } else {
@@ -209,6 +214,34 @@ try {
             if ($LASTEXITCODE -ne 0 -or -not (Test-InputHash -Path $graph -SHA256 $lock.depth.graph.sha256)) {
                 throw 'Depth graph differs from the approved export recipe. Keep the actual output for diagnosis; do not ship it as the locked model.'
             }
+        }
+    }
+    $packed = Resolve-NexusProjectPath -Root $root -Path (Join-Path $dependencies $lock.depth.packed_graph.file)
+    if (-not (Test-InputHash -Path $packed -SHA256 $lock.depth.packed_graph.sha256)) {
+        $cachedPacked = if ($SourceCache) { Join-Path $SourceCache $lock.depth.packed_graph.file } else { $null }
+        $candidate = Join-Path $processTemp ('packed-depth-' + [guid]::NewGuid().ToString('N') + '.onnx')
+        try {
+            if ($cachedPacked -and (Test-InputHash -Path $cachedPacked -SHA256 $lock.depth.packed_graph.sha256)) {
+                Copy-Item -LiteralPath $cachedPacked -Destination $candidate
+            } else {
+                $python = Get-DepthPython
+                # This rewrite uses the pinned ONNX toolchain without PyTorch.
+                $fusionPackages = @($lock.depth.export_packages | Where-Object { $_ -match '^(ml_dtypes|numpy|onnx|protobuf|typing_extensions)==' })
+                if ($Offline) {
+                    & $python -m pip install --no-index --find-links (Join-Path $cache 'wheels') @fusionPackages
+                } else {
+                    & $python -m pip install --index-url https://pypi.org/simple @fusionPackages
+                }
+                if ($LASTEXITCODE -ne 0) { throw 'Pinned attention-fusion dependencies failed.' }
+                & $python (Join-Path $PSScriptRoot 'fuse-temporal-depth.py') --source $graph --output $candidate
+                if ($LASTEXITCODE -ne 0) { throw 'Packed depth graph generation failed.' }
+            }
+            if (-not (Test-InputHash -Path $candidate -SHA256 $lock.depth.packed_graph.sha256)) {
+                throw 'Packed depth graph differs from the locked attention rewrite.'
+            }
+            Move-Item -LiteralPath $candidate -Destination $packed -Force
+        } finally {
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { Remove-Item -LiteralPath $candidate }
         }
     }
     $sdkBuildRun = $false

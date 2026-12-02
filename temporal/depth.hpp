@@ -15,12 +15,20 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
 #include "../brand.h"
 
 namespace renodx::addons::dlss5::temporal_backend::dx12 {
 
+enum class DepthGraph { NONE, PACKED, STOCK };
+
 struct DepthSession {
   static constexpr wchar_t ORIGINAL_GRAPH[] = L"depth-anything-v2-small.onnx";
+  static constexpr wchar_t PACKED_ATTENTION_GRAPH[] = L"depth-anything-v2-small-xefg.onnx";
+  static constexpr char INPUT_NAME[] = "image";
+  static constexpr char OUTPUT_NAME[] = "inverse_depth";
 
   // A binding owns the OrtValues and the DML allocations that retain both
   // tensor buffers. Destroy it before its session and after its last queue use.
@@ -79,6 +87,8 @@ struct DepthSession {
   Microsoft::WRL::ComPtr<IDMLDevice> dml_device;
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
   uint32_t width = 0, height = 0;
+  DepthGraph graph = DepthGraph::NONE;
+  std::string packed_error;
   std::string error;
 
   ~DepthSession() {
@@ -106,8 +116,7 @@ struct DepthSession {
   // Initialize on a worker, before using the session on the frame path.
   // DirectML uses the supplied queue on the same native device.
   bool Initialize(ID3D12Device* device, ID3D12CommandQueue* command_queue,
-                  const std::filesystem::path& assets, bool gpu_only = false,
-                  const wchar_t* graph = ORIGINAL_GRAPH) {
+                  const std::filesystem::path& assets, bool gpu_only = false) {
     queue = command_queue;
     dml_module = LoadLibraryExW((assets / L"DirectML.dll").c_str(), nullptr,
                                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
@@ -130,39 +139,99 @@ struct DepthSession {
     }
     if (!Check(api->GetExecutionProviderApi("DML", ORT_API_VERSION, reinterpret_cast<const void**>(&dml_api)))
         || !Check(api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, NR_NEXUS_NAME " depth", &environment))
-        || !Check(api->DisableTelemetryEvents(environment))) return false;
-    OrtSessionOptions* options = nullptr;
-    if (!Check(api->CreateSessionOptions(&options))) return false;
-    const auto release_options = [this](OrtSessionOptions* value) { api->ReleaseSessionOptions(value); };
-    const std::unique_ptr<OrtSessionOptions, decltype(release_options)> option_owner(options, release_options);
-    if (!Check(api->DisableMemPattern(options))
-        || !Check(api->SetSessionExecutionMode(options, ORT_SEQUENTIAL))
-        || !Check(api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_ALL))
-        || (gpu_only && !Check(api->AddSessionConfigEntry(options, "session.disable_cpu_ep_fallback", "1")))
-        || !Check(dml_api->SessionOptionsAppendExecutionProvider_DML1(options, dml_device.Get(), queue.Get()))
-        || !Check(api->CreateSession(environment, (assets / graph).c_str(), options, &session))
+        || !Check(api->DisableTelemetryEvents(environment))
         || !Check(api->CreateMemoryInfo("DML", OrtDeviceAllocator, 0, OrtMemTypeDefault, &memory))) return false;
-    OrtTypeInfo* type = nullptr;
-    if (!Check(api->SessionGetInputTypeInfo(session, 0, &type))) return false;
-    const auto release_type = [this](OrtTypeInfo* value) { api->ReleaseTypeInfo(value); };
-    const std::unique_ptr<OrtTypeInfo, decltype(release_type)> type_owner(type, release_type);
-    const OrtTensorTypeAndShapeInfo* shape = nullptr;
-    size_t dimensions = 0;
-    std::array<int64_t, 4> input_shape{};
-    if (!Check(api->CastTypeInfoToTensorInfo(type, &shape)) || !Check(api->GetDimensionsCount(shape, &dimensions))) return false;
-    if (dimensions != input_shape.size() || !Check(api->GetDimensions(shape, input_shape.data(), input_shape.size()))
-        || input_shape[0] != 1 || input_shape[1] != 3 || input_shape[2] <= 0 || input_shape[3] <= 0
-        || input_shape[2] > 4096 || input_shape[3] > 4096) {
-      error = "Depth model input is not a fixed RGB anchor graph";
-      return false;
-    }
     if (gpu_only && (!Check(api->CreateRunOptions(&queued_options_))
-                     || !Check(api->AddRunConfigEntry(queued_options_, "disable_synchronize_execution_providers", "1")))) {
-      return false;
+                     || !Check(api->AddRunConfigEntry(queued_options_, "disable_synchronize_execution_providers", "1")))) return false;
+
+    constexpr uint32_t model_height = 294, model_width = 518;
+    const auto try_graph = [&](const wchar_t* file, bool require_dml) {
+      const auto path = assets / file;
+      std::error_code file_error;
+      if (!std::filesystem::is_regular_file(path, file_error)) {
+        error = (file_error ? file_error.message() : "Model file missing or not a regular file");
+        return false;
+      }
+      OrtSessionOptions* options = nullptr;
+      if (!Check(api->CreateSessionOptions(&options))) return false;
+      const auto release_options = [this](OrtSessionOptions* value) { api->ReleaseSessionOptions(value); };
+      const std::unique_ptr<OrtSessionOptions, decltype(release_options)> option_owner(options, release_options);
+      OrtSession* candidate = nullptr;
+      if (!Check(api->DisableMemPattern(options))
+          || !Check(api->SetSessionExecutionMode(options, ORT_SEQUENTIAL))
+          || !Check(api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_ALL))
+          || (require_dml && !Check(api->AddSessionConfigEntry(options, "session.disable_cpu_ep_fallback", "1")))
+          || !Check(dml_api->SessionOptionsAppendExecutionProvider_DML1(options, dml_device.Get(), queue.Get()))
+          || !Check(api->CreateSession(environment, path.c_str(), options, &candidate))) return false;
+      const auto release_session = [this](OrtSession* value) { api->ReleaseSession(value); };
+      std::unique_ptr<OrtSession, decltype(release_session)> session_owner(candidate, release_session);
+
+      OrtAllocator* allocator = nullptr;
+      if (!Check(api->GetAllocatorWithDefaultOptions(&allocator))) return false;
+      const auto check_tensor = [&](auto get_count, auto get_name, auto get_type, std::string_view name,
+                                    const auto& expected_shape) {
+        size_t count = 0;
+        if (!Check(get_count(candidate, &count))) return false;
+        if (count != 1) return false;
+        char* tensor_name = nullptr;
+        if (!Check(get_name(candidate, 0, allocator, &tensor_name))) return false;
+        const auto release_name = [allocator](char* value) { allocator->Free(allocator, value); };
+        const std::unique_ptr<char, decltype(release_name)> name_owner(tensor_name, release_name);
+        if (tensor_name == nullptr || name != tensor_name) return false;
+        OrtTypeInfo* type = nullptr;
+        if (!Check(get_type(candidate, 0, &type))) return false;
+        const auto release_type = [this](OrtTypeInfo* value) { api->ReleaseTypeInfo(value); };
+        const std::unique_ptr<OrtTypeInfo, decltype(release_type)> type_owner(type, release_type);
+        const OrtTensorTypeAndShapeInfo* shape = nullptr;
+        ONNXTensorElementDataType element_type{};
+        size_t dimensions = 0;
+        auto actual_shape = expected_shape;
+        return Check(api->CastTypeInfoToTensorInfo(type, &shape)) && shape != nullptr
+               && Check(api->GetTensorElementType(shape, &element_type)) && element_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+               && Check(api->GetDimensionsCount(shape, &dimensions)) && dimensions == actual_shape.size()
+               && Check(api->GetDimensions(shape, actual_shape.data(), actual_shape.size())) && actual_shape == expected_shape;
+      };
+      if (!check_tensor(api->SessionGetInputCount, api->SessionGetInputName, api->SessionGetInputTypeInfo,
+                        INPUT_NAME, std::array<int64_t, 4>{1, 3, model_height, model_width})
+          || !check_tensor(api->SessionGetOutputCount, api->SessionGetOutputName, api->SessionGetOutputTypeInfo,
+                           OUTPUT_NAME, std::array<int64_t, 3>{1, model_height, model_width})) {
+        if (error.empty()) {
+          error = "Depth graph must bind FP32 image [1,3,294,518] and inverse_depth [1,294,518]";
+        }
+        return false;
+      }
+      session = session_owner.release();
+      return true;
+    };
+
+    // The packed operator must be supported by DirectML. Stock keeps the
+    // worker's existing provider policy and the queued path's GPU-only policy.
+    if (try_graph(PACKED_ATTENTION_GRAPH, true)) {
+      graph = DepthGraph::PACKED;
+    } else {
+      packed_error = std::move(error);
+      error.clear();
+      if (!try_graph(ORIGINAL_GRAPH, gpu_only)) return false;
+      graph = DepthGraph::STOCK;
     }
-    height = static_cast<uint32_t>(input_shape[2]);
-    width = static_cast<uint32_t>(input_shape[3]);
+    height = model_height;
+    width = model_width;
     return true;
+  }
+
+  void ReportSelection(std::string_view purpose) const {
+    std::string message = "[" NR_NEXUS_NAME "] DA2 ";
+    message += purpose;
+    switch (graph) {
+      case DepthGraph::PACKED: message += " selected packed attention (depth-anything-v2-small-xefg.onnx)"; break;
+      case DepthGraph::STOCK:  message += " selected stock (depth-anything-v2-small.onnx)"; break;
+      case DepthGraph::NONE:   message += " unavailable; " + error; break;
+    }
+    if (!packed_error.empty()) {
+      message += "; packed attention rejected: " + packed_error;
+    }
+    message += '\n';
+    OutputDebugStringA(message.c_str());
   }
 
   // Bind once per slot. Both resources are distinct GPU UAV buffers of this device.
@@ -193,8 +262,8 @@ struct DepthSession {
                                                       output_shape.data(), output_shape.size(),
                                                       ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &binding->output_value))
         || !Check(api->CreateIoBinding(session, &binding->io))
-        || !Check(api->BindInput(binding->io, "image", binding->input_value))
-        || !Check(api->BindOutput(binding->io, "inverse_depth", binding->output_value))) {
+        || !Check(api->BindInput(binding->io, INPUT_NAME, binding->input_value))
+        || !Check(api->BindOutput(binding->io, OUTPUT_NAME, binding->output_value))) {
       binding->Reset();
       return false;
     }

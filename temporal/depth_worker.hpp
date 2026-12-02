@@ -11,7 +11,7 @@
 #include <optional>
 #include <ranges>
 #include <shared_mutex>
-#include <system_error>
+#include <string_view>
 #include <utility>
 
 #include "../temporal_backend_api.hpp"
@@ -39,8 +39,6 @@ struct Buffer {
 };
 
 struct CurrentDepthModel {
-  static constexpr wchar_t PACKED_ATTENTION_GRAPH[] = L"depth-anything-v2-small-xefg.onnx";
-
   std::shared_mutex mutex;
   std::shared_ptr<DepthSession> ready;
   Microsoft::WRL::ComPtr<ID3D12Device> device;
@@ -50,31 +48,20 @@ struct CurrentDepthModel {
   HMODULE module = nullptr;
 
   std::shared_ptr<DepthSession> OpenSession() const {
+    const auto open = [this](ID3D12CommandQueue* target, std::string_view purpose) -> std::shared_ptr<DepthSession> {
+      auto session = std::make_shared<DepthSession>();
+      const bool initialized = session->Initialize(device.Get(), target, assets, true);
+      session->ReportSelection(purpose);
+      if (!initialized) return {};
+#if defined(NR_NEXUS_DEV_CONTROL)
+      xefg_stage_timing::CurrentDepthGraphSelected(target, session->graph == DepthGraph::PACKED);
+#endif
+      return session;
+    };
     if (preferred_queue != nullptr) {
-      if (auto session = OpenOnQueue(preferred_queue.Get())) return session;
+      if (auto session = open(preferred_queue.Get(), "on-queue (preferred)")) return session;
     }
-    return OpenOnQueue(queue.Get());
-  }
-
- private:
-  std::shared_ptr<DepthSession> OpenOnQueue(ID3D12CommandQueue* target) const {
-    std::error_code file_error;
-    if (std::filesystem::is_regular_file(assets / PACKED_ATTENTION_GRAPH, file_error)) {
-      auto candidate = std::make_shared<DepthSession>();
-      if (candidate->Initialize(device.Get(), target, assets, true, PACKED_ATTENTION_GRAPH)
-          && candidate->width == 518 && candidate->height == 294) {
-#if defined(NR_NEXUS_DEV_CONTROL)
-        xefg_stage_timing::CurrentDepthGraphSelected(target, true);
-#endif
-        return candidate;
-      }
-    }
-    auto stock = std::make_shared<DepthSession>();
-    if (!stock->Initialize(device.Get(), target, assets, true)) return {};
-#if defined(NR_NEXUS_DEV_CONTROL)
-    xefg_stage_timing::CurrentDepthGraphSelected(target, false);
-#endif
-    return stock;
+    return open(queue.Get(), "on-queue");
   }
 };
 
@@ -104,6 +91,7 @@ struct Anchor {
   uint64_t producer_value = 0;
   uint64_t generation = 0, sequence = 0;
   uint32_t width = 0, height = 0;
+  DepthGraph graph = DepthGraph::NONE;
 };
 
 struct GuideConstants {
@@ -187,8 +175,12 @@ static DWORD WINAPI AnchorWorkerEntry(void* argument) {
     const D3D12_COMMAND_QUEUE_DESC description{.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE};
     DepthSession session;
     const auto initialization_started = std::chrono::steady_clock::now();
-    const bool initialized = SUCCEEDED(state->device->CreateCommandQueue(&description, IID_PPV_ARGS(&queue)))
-                             && session.Initialize(state->device.Get(), queue.Get(), state->assets);
+    const bool queue_ready = SUCCEEDED(state->device->CreateCommandQueue(&description, IID_PPV_ARGS(&queue)));
+    if (!queue_ready) {
+      session.error = "Depth worker compute queue creation failed";
+    }
+    const bool initialized = queue_ready && session.Initialize(state->device.Get(), queue.Get(), state->assets);
+    session.ReportSelection("anchor worker");
     Microsoft::WRL::ComPtr<ID3D12Fence> completed;
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     uint64_t completed_value = 0;
@@ -201,6 +193,7 @@ static DWORD WINAPI AnchorWorkerEntry(void* argument) {
         slot = std::make_shared<Anchor>();
         slot->width = session.width;
         slot->height = session.height;
+        slot->graph = session.graph;
         if (!slot->input.Create(state->device.Get(), pixels * 3 * sizeof(float))
             || !slot->output.Create(state->device.Get(), pixels * sizeof(float))) {
           completion_ready = false;

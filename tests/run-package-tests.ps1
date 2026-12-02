@@ -141,6 +141,8 @@ try {
         $taskTemporalSummary.DlssSR.Commit -ceq $taskTemporalLock.dlss_sr.commit -and
         $taskTemporalSummary.DlssSR.Version -ceq $taskTemporalLock.dlss_sr.version -and
         $taskTemporalSummary.Depth.GraphSHA256 -ieq $taskTemporalLock.depth.graph.sha256 -and
+        $taskTemporalSummary.Depth.PackedGraphSHA256 -ieq $taskTemporalLock.depth.packed_graph.sha256 -and
+        $taskTemporalSummary.Depth.MicrosoftOpset -eq $taskTemporalLock.depth.packed_graph.microsoft_opset -and
         $taskTemporalSummary.VisualCRuntime -ceq $taskTemporalLock.msvc.version) 'Temporal source metadata mismatch.'
     $taskCompanionStream = $taskZip.GetEntry($taskCompanionName).Open()
     $taskHasher = [Security.Cryptography.SHA256]::Create()
@@ -317,6 +319,27 @@ $taskWrongRuntime = Join-Path $taskTemporalFixture $taskFirstTemporalInput.packa
 [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($taskWrongRuntime))
 [IO.File]::WriteAllText($taskWrongRuntime, 'Not the pinned runtime.')
 Assert-PackageRejected $taskNegative 'Temporal candidate input differs'
+$taskNegative.BinaryPath = $taskBinary
+
+# The packed graph is required in distribution even though the runtime can fall back.
+$taskPackedInput = @($taskTemporalLock.redistributables | Where-Object {
+    $_.source -ceq $taskTemporalLock.depth.packed_graph.file
+})
+Assert-Test ($taskPackedInput.Count -eq 1) 'Missing or ambiguous packed graph lock entry.'
+$taskGraphFixture = Join-Path $taskOutput 'packed-graph-candidate'
+$taskCandidateRoot = Split-Path -Parent $taskBinary
+$taskPackedPath = Join-Path $taskGraphFixture $taskPackedInput[0].package
+foreach ($taskRelative in @('renodx-dlss5.addon64', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)) {
+    if ($taskRelative -ceq $taskPackedInput[0].package) { continue }
+    Add-TestReadOnlyInputLink -Directory $taskOutput -Source (Join-Path $taskCandidateRoot $taskRelative) `
+        -Destination (Join-Path $taskGraphFixture $taskRelative)
+}
+$taskNegative.BinaryPath = Join-Path $taskGraphFixture 'renodx-dlss5.addon64'
+$taskPackedName = [regex]::Escape($taskPackedInput[0].package)
+Assert-PackageRejected $taskNegative "Missing temporal candidate input: $taskPackedName"
+[IO.File]::WriteAllText($taskPackedPath, 'Invalid depth graph')
+Register-TestDisposable -Directory $taskOutput -Path $taskPackedPath
+Assert-PackageRejected $taskNegative "Temporal candidate input differs from its fixed source: $taskPackedName"
 $taskNegative.BinaryPath = $taskBinary
 
 # 复制最小源码夹具以验证文档门禁；不删除或改写生产指南。

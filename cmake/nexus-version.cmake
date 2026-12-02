@@ -86,6 +86,7 @@ function(nr_nexus_apply_version)
       "${nexus_root}/.local/temporal/onnxruntime-directml-1.24.4/runtimes/win-x64/native/onnxruntime.dll"
       "${nexus_root}/.local/temporal/directml-1.15.4/bin/x64-win/DirectML.dll"
       "${nexus_root}/.local/temporal/depth-anything-v2-small.onnx"
+      "${nexus_root}/.local/temporal/depth-anything-v2-small-xefg.onnx"
       "${nexus_root}/.local/temporal/intel-xess-v3.0.2/bin/libxess_fg.dll"
       "${nexus_root}/.local/temporal/intel-xess-v3.0.2/bin/libxell.dll"
       "$<TARGET_FILE_DIR:dlss5>/nexus-temporal/"

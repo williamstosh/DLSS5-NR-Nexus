@@ -112,6 +112,7 @@ $taskTemporalSummary = [ordered]@{
     RuntimePackages = @($taskTemporalLock.packages | Select-Object id, version)
     Depth = [ordered]@{Model = $taskTemporalLock.depth.name; SourceCommit = $taskTemporalLock.depth.source_commit;
         WeightsSHA256 = $taskTemporalLock.depth.weights.sha256; GraphSHA256 = $taskTemporalLock.depth.graph.sha256;
+        PackedGraphSHA256 = $taskTemporalLock.depth.packed_graph.sha256; MicrosoftOpset = $taskTemporalLock.depth.packed_graph.microsoft_opset;
         Shape = $taskTemporalLock.depth.graph.shape; Opset = $taskTemporalLock.depth.graph.opset; License = $taskTemporalLock.depth.license}
     VisualCRuntime = $taskTemporalLock.msvc.version
     Inputs = @($taskTemporalLock.redistributables | Select-Object package, sha256)

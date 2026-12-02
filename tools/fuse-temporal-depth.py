@@ -1,4 +1,4 @@
-"""Derive the optional XeFG FP32 attention graph from the locked DA2 export."""
+"""Derive the shared FP32 depth graph with fused attention from the locked DA2 export."""
 
 from __future__ import annotations
 
