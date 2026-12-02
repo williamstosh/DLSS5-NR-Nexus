@@ -52,6 +52,7 @@ struct Module {
   ReadAmdFlowStatusDx12Fn read_amd_flow_status = nullptr;
   QueryAmdFlowCompletionDx12Fn query_amd_flow_completion = nullptr;
   CommitDx12Fn commit = nullptr;
+  CommitDx12WithCurrentDepthFn commit_with_current_depth = nullptr;
   EnableCameraDx12Fn enable_camera = nullptr;
   EnableCameraWithDeviceIdentityDx12Fn enable_camera_with_device_identity = nullptr;
   EnableCameraWithDepthDomainDx12Fn enable_camera_with_depth_domain = nullptr;
@@ -135,6 +136,8 @@ inline void Load() {
   candidate->discard_camera = reinterpret_cast<DiscardCameraDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalDiscardCameraDx12"));
   candidate->destroy = reinterpret_cast<DestroyDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalDestroyDx12"));
   const auto symbol = [&](const char* name) { return GetProcAddress(candidate->image, name); };
+  candidate->commit_with_current_depth = reinterpret_cast<CommitDx12WithCurrentDepthFn>(
+      symbol("NexusTemporalCommitDx12WithCurrentDepth"));
   candidate->enable_standalone_estimate = reinterpret_cast<EnableStandaloneEstimateDx12Fn>(
       symbol("NexusTemporalEnableStandaloneEstimateDx12"));
   candidate->enqueue_standalone_estimate = reinterpret_cast<EnqueueStandaloneEstimateDx12Fn>(
@@ -427,6 +430,7 @@ struct GuideSubmission {
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 3> inputs;
     Microsoft::WRL::ComPtr<ID3D12Fence> input_fence;
     SubmittedDx12 pending_commit;
+    ReadPoint pending_commit_depth;
     uint64_t fence_value = 0;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> pack_allocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> pack_commands;
@@ -440,11 +444,21 @@ struct GuideSubmission {
     bool retirement_needs_signal = false;
     std::unique_ptr<Slot> next_retired;
 
+    void Commit(const SubmittedDx12& submission, const ReadPoint& current_depth) const noexcept {
+      if (current_depth && source->module->commit_with_current_depth != nullptr) {
+        source->module->commit_with_current_depth(source->native, &submission,
+                                                  current_depth.fence.Get(), current_depth.value);
+      } else {
+        source->module->commit(source->native, &submission);
+      }
+    }
+
     bool SignalTail(ID3D12CommandQueue* queue, ID3D12Fence* fence) noexcept {
       if (FAILED(queue->Signal(fence, fence_value))) return false;
       if (pending_commit.value != 0) {
-        source->module->commit(source->native, &pending_commit);
+        Commit(pending_commit, pending_commit_depth);
         pending_commit = {};
+        pending_commit_depth = {};
       }
       return true;
     }
@@ -561,6 +575,7 @@ struct GuideSubmission {
         slot->inputs = {};
         slot->input_fence.Reset();
         slot->pending_commit = {};
+        slot->pending_commit_depth = {};
         slot->fence_value = 0;
         slot->ClearDepth();
       }
@@ -756,6 +771,7 @@ struct GuideSubmission {
       if (!recovered) {
         if (!body_only) {
           slot.pending_commit = commit;
+          slot.pending_commit_depth = depth_ready;
         }
         delivery->context.reset();
         return false;
@@ -763,7 +779,7 @@ struct GuideSubmission {
     }
     if (claimed_edit) edit->settle(edit->context, true, fence.Get(), submitted);
     if (!body_only) {
-      slot.source->module->commit(slot.source->native, &commit);
+      slot.Commit(commit, depth_ready);
     }
     delivery->guides = output;
     delivery->native_depth = frame.native_depth != nullptr;

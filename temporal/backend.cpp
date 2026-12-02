@@ -294,12 +294,17 @@ extern "C" __declspec(dllexport) void NexusTemporalDiscardCameraDx12(void* conte
   if (context == nullptr || frame == nullptr) return;
   static_cast<backend::dx12::Context*>(context)->DiscardCamera(*frame);
 }
-extern "C" __declspec(dllexport) void NexusTemporalCommitDx12(
-    void* context, const renodx::addons::dlss5::temporal_backend::SubmittedDx12* submitted) noexcept {
-  using namespace renodx::addons::dlss5::temporal_backend;
+extern "C" __declspec(dllexport) void NexusTemporalCommitDx12WithCurrentDepth(
+    void* context, const backend::SubmittedDx12* submitted,
+    ID3D12Fence* current_depth_fence, uint64_t current_depth_value) noexcept {
   if (context == nullptr || submitted == nullptr || submitted->fence == nullptr || submitted->value == 0
-      || submitted->slot >= RING_SIZE) return;
-  static_cast<dx12::Context*>(context)->Commit(*submitted);
+      || submitted->slot >= backend::RING_SIZE) return;
+  static_cast<backend::dx12::Context*>(context)->Commit(*submitted, current_depth_fence, current_depth_value);
+}
+
+extern "C" __declspec(dllexport) void NexusTemporalCommitDx12(
+    void* context, const backend::SubmittedDx12* submitted) noexcept {
+  NexusTemporalCommitDx12WithCurrentDepth(context, submitted, nullptr, 0);
 }
 
 extern "C" __declspec(dllexport) backend::ffx_pacing::Result NexusTemporalApplyFfxPacingDxgi(

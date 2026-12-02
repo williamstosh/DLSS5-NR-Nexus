@@ -504,6 +504,9 @@ struct CameraDepthMapDx12 {
 using ReadCameraWithDeviceDepthDx12Fn = bool (*)(void*, uint64_t, uint64_t, CameraEstimateDx12*, CameraReadStatusDx12*, CameraDepthMapDx12*) noexcept;
 using DiscardCameraDx12Fn = void (*)(void*, const FrameDx12*) noexcept;
 using CommitDx12Fn = void (*)(void*, const SubmittedDx12*) noexcept;
+// The second fence is an already submitted same-frame estimate. Only the
+// independent NR anchor inference is ordered after it. The guide receipt is unchanged.
+using CommitDx12WithCurrentDepthFn = void (*)(void*, const SubmittedDx12*, ID3D12Fence*, uint64_t) noexcept;
 using CreateDx12Fn = Result (*)(const CreateDx12*, void**) noexcept;
 using RecordDx12Fn = Result (*)(void*, const FrameDx12*, OutputDx12*) noexcept;
 // The caller releases its context only after the final GPU reader completes.
