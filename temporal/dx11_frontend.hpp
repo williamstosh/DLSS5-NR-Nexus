@@ -1243,14 +1243,17 @@ class Frontend final : public IDXGISwapChain4 {
       if (FAILED(buffer_result)) return buffer_result;
       const uint32_t current_scene = 1u - previous_scene;
       auto& scene = scenes[current_scene];
-      const auto last_reader = std::max(scene.read_completed, scenes[previous_scene].read_completed);
+      const bool partial = application_sequence != 0 && parameters != nullptr
+                           && (parameters->DirtyRectsCount != 0 || parameters->pScrollRect != nullptr);
+      // Only partial reconstruction reads the previous accepted scene. A full
+      // copy can proceed as soon as its destination scene is reusable.
+      const auto last_reader = (partial ? std::max(scene.read_completed, scenes[previous_scene].read_completed)
+                                       : scene.read_completed);
       if (last_reader != 0) {
         const auto result = context11->Wait(completed11.Get(), last_reader);
         if (FAILED(result)) return result;
       }
       auto* application_color = application_buffers[0].texture.Get();
-      const bool partial = application_sequence != 0 && parameters != nullptr
-                           && (parameters->DirtyRectsCount != 0 || parameters->pScrollRect != nullptr);
       const bool full_source = parameters == nullptr
           || (parameters->pScrollRect == nullptr && (parameters->DirtyRectsCount == 0
               || (parameters->DirtyRectsCount == 1 && parameters->pDirtyRects[0].left == 0
