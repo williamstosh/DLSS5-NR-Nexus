@@ -772,20 +772,22 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       }
       if (camera_turn) {
         bool observe_matrices = true;
+        const void* device11_identity = nullptr;
         if (api == reshade::api::device_api::d3d11) {
-          const auto* device = renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(camera_queue.device));
-          if (CanEstimateStandaloneFrame(stream, device, true)) {
+          device11_identity = renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(camera_queue.device));
+          if (CanEstimateStandaloneFrame(stream, device11_identity, true)) {
             // Keep depth identity and buffer versions available if a native
             // source appears before the next Present. A live feature can need
             // CPU matrices on its next draw even when this frame used estimates.
-            observe_matrices = std::ranges::any_of(create_contracts, [device](const auto& entry) {
+            observe_matrices = std::ranges::any_of(create_contracts, [device11_identity](const auto& entry) {
               const auto& contract = entry.second;
-              return contract.source_device11_identity.Get() == device
+              return contract.source_device11_identity.Get() == device11_identity
                      && contract.source_type_confirmed && contract.source_generation != 0;
             });
           }
         }
-        stream.standalone_camera_token = camera_source::observer.Activate(camera_queue, observe_matrices);
+        stream.standalone_camera_token = camera_source::observer.Activate(
+            camera_queue, observe_matrices, reinterpret_cast<uintptr_t>(device11_identity));
         if (api == reshade::api::device_api::d3d12) {
           camera_source::RegisterPrivateImmediateList(queue, queue->get_immediate_command_list());
         }

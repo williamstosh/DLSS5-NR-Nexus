@@ -408,12 +408,15 @@ struct List {
   std::vector<std::variant<BufferWrite, Draw>> operations;
   bool closed = false, incomplete = false;
   bool operation_budget_exhausted = false;
+  bool dx11_indirect_draw = false;
 };
 
 struct Queue {
   DeviceQueue source;
   uint64_t token = 0;
+  uint64_t dx11_device_identity = 0;
   bool observe_matrices = true;
+  bool dx11_indirect_draw = false;
   bool incomplete = false;
   bool foreign_submission_unproven = false;
   std::vector<SurfaceSummary> surfaces;
@@ -493,7 +496,7 @@ class Observer {
  public:
   // The owner opens one interval before the first app draw/execute for a base
   // frame. An interval cannot be relabeled, merged, or sealed a second time.
-  uint64_t Activate(DeviceQueue source, bool observe_matrices = true) {
+  uint64_t Activate(DeviceQueue source, bool observe_matrices = true, uint64_t dx11_device_identity = 0) {
     if (source.device == 0 || source.queue == 0) return 0;
     const internal::ObservationLock lock(mutex_);
     auto& queue = queues_[source.queue];
@@ -501,6 +504,8 @@ class Observer {
       queue = {.source = source};
     }
     queue.SetMatrixObservation(observe_matrices);
+    queue.dx11_device_identity = dx11_device_identity;
+    queue.dx11_indirect_draw = false;
     queue.surfaces.clear();
     queue.indirect_surfaces.clear();
     queue.incomplete = false;
@@ -517,12 +522,12 @@ class Observer {
     return queue.token;
   }
 
-  void BeginDx11MatrixObservation(uint64_t device) {
-    if (!Enabled()) return;
+  void BeginDx11MatrixObservation(uint64_t device_identity) {
+    if (device_identity == 0 || !Enabled()) return;
     const internal::ObservationLock lock(mutex_);
     for (auto& [_, queue] : queues_) {
-      if (queue.source.device == device && queue.token != 0 && !queue.incomplete
-          && queue.draw_state_high_water == 0 && queue.indirect_surfaces.empty()) {
+      if (queue.dx11_device_identity == device_identity && queue.token != 0 && !queue.incomplete
+          && queue.draw_state_high_water == 0 && !queue.dx11_indirect_draw) {
         queue.SetMatrixObservation(true);
       }
     }
@@ -822,10 +827,12 @@ class Observer {
     }
   }
 
-  void IndirectCommands(uint64_t list) {
+  void IndirectCommands(uint64_t list, bool graphics = false) {
     const internal::ObservationLock lock(mutex_);
-    if (const auto entry = lists_.find(list); entry != lists_.end() && entry->second.kind == internal::ListKind::D12_DIRECT) {
-      auto& state = entry->second;
+    const auto entry = lists_.find(list);
+    if (entry == lists_.end()) return;
+    auto& state = entry->second;
+    if (state.kind == internal::ListKind::D12_DIRECT) {
       // The native D3D12 event cannot distinguish an indirect dispatch from
       // a draw that changes root parameters and writes this view.
       if (state.operations.size() < internal::MAX_LIST_OPERATIONS) {
@@ -835,6 +842,10 @@ class Observer {
         state.operation_budget_exhausted = true;
       }
       state.bindings.clear();
+    } else if (graphics && state.kind == internal::ListKind::D11_IMMEDIATE) {
+      NoteDx11IndirectDraw({.device = state.source.device, .queue = state.native});
+    } else if (graphics && state.kind == internal::ListKind::D11_DEFERRED) {
+      state.dx11_indirect_draw = true;
     }
   }
 
@@ -1159,6 +1170,7 @@ class Observer {
       state.operations = std::move(source->second.operations);
       state.incomplete = std::exchange(source->second.incomplete, false);
       state.operation_budget_exhausted = std::exchange(source->second.operation_budget_exhausted, false);
+      state.dx11_indirect_draw = std::exchange(source->second.dx11_indirect_draw, false);
       state.closed = true;
       source->second.generation = ++serial_;
       source->second.closed = false;
@@ -1181,6 +1193,13 @@ class Observer {
   }
 
  private:
+  void NoteDx11IndirectDraw(DeviceQueue source) {
+    if (const auto queue = queues_.find(source.queue);
+        queue != queues_.end() && queue->second.source == source && queue->second.token != 0) {
+      queue->second.dx11_indirect_draw = true;
+    }
+  }
+
   void InvalidateCandidateFields(uint64_t device, const auto& matches) {
     const auto invalidate = [&matches](std::vector<internal::CameraSummary>* candidates) {
       for (auto& candidate : *candidates) {
@@ -1604,6 +1623,7 @@ class Observer {
       return;
     }
     if (list->kind == internal::ListKind::D11_FINISHED) {
+      if (list->dx11_indirect_draw) NoteDx11IndirectDraw(source);
       if (const auto owner = devices_.find(source.device); owner != devices_.end()) {
         for (auto& [handle, resource] : owner->second.resources) {
           // D3D11 Map has only device identity. An unobserved deferred map

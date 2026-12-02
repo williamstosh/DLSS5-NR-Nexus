@@ -418,11 +418,11 @@ inline bool OnDrawIndexed(api::command_list* list, uint32_t count, uint32_t inst
   return OnDraw(list, count, instances, 0, 0);
 }
 
-inline bool OnIndirect(api::command_list* list, api::indirect_command, api::resource, uint64_t, uint32_t count, uint32_t) noexcept {
+inline bool OnIndirect(api::command_list* list, api::indirect_command command, api::resource, uint64_t, uint32_t count, uint32_t) noexcept {
   Observe([&] {
     if (count == 0) return;
     if (const auto id = ObserveList(list); id != 0) {
-      observer.IndirectCommands(id);
+      observer.IndirectCommands(id, command == api::indirect_command::draw || command == api::indirect_command::draw_indexed);
     }
   });
   return false;

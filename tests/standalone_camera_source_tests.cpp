@@ -304,15 +304,16 @@ void TestD11DepthOnlyObservation() {
 }
 
 void TestD11MatrixObservationBoundaries() {
+  constexpr uint64_t device_identity = 1001;
   D11Fixture fixture;
   auto& observe = fixture.observer;
   fixture.Capture(1, 0.02f);
-  const auto token = observe.Activate(SOURCE, false);
+  const auto token = observe.Activate(SOURCE, false, device_identity);
   const auto depth_only = observe.ImmediateBindings(LIST);
-  observe.BeginDx11MatrixObservation(OTHER_QUEUE.device + 1);
-  const auto unrelated = observe.ImmediateBindings(LIST);
-  Check(unrelated && unrelated->ranges.empty(), "another device cannot enable matrix capture");
   observe.BeginDx11MatrixObservation(SOURCE.device);
+  const auto unrelated = observe.ImmediateBindings(LIST);
+  Check(unrelated && unrelated->ranges.empty(), "a proxy interface pointer does not identify the native device");
+  observe.BeginDx11MatrixObservation(device_identity);
   const auto first_geometry = observe.ImmediateBindings(LIST);
   Check(first_geometry && first_geometry->token == token && first_geometry->ranges.size() == 2,
         "native creation restores full capture before its first draw");
@@ -323,17 +324,51 @@ void TestD11MatrixObservationBoundaries() {
   Check(depth_on_transition && observe.Diagnostics(SOURCE).provenance.bindings_unproven,
         "racing activation preserves depth without claiming unverified matrices");
 
-  const auto late_token = observe.Activate(SOURCE, false);
+  const auto late_token = observe.Activate(SOURCE, false, device_identity);
   observe.DrawGeometry(LIST, &verified);
-  observe.BeginDx11MatrixObservation(SOURCE.device);
+  observe.BeginDx11MatrixObservation(device_identity);
   const auto late = observe.ImmediateBindings(LIST);
   Check(late && late->ranges.empty() && observe.SealFrame(late_token, Target(3)),
         "creation after a draw leaves its interval in depth-only mode");
 
-  const auto fresh = observe.Activate(SOURCE);
+  const auto fresh = observe.Activate(SOURCE, true, device_identity);
   observe.DrawGeometry(LIST, &verified, false, &*first_geometry);
   Check(!observe.SealFrame(fresh, Target(4)) && observe.Diagnostics(SOURCE).status == camera::CaptureStatus::INCOMPLETE,
         "a changed interval cannot use an earlier binding proof");
+}
+
+void TestD11IndirectBeforeMatrixObservation() {
+  constexpr uint64_t device_identity = 1001;
+  D11Fixture fixture;
+  auto& observe = fixture.observer;
+  fixture.Capture(1, 0.02f);
+
+  const auto immediate = observe.Activate(SOURCE, false, device_identity);
+  observe.IndirectCommands(LIST, true);
+  observe.BeginDx11MatrixObservation(device_identity);
+  const auto after_indirect = observe.ImmediateBindings(LIST);
+  observe.DrawGeometry(LIST);
+  Check(after_indirect && after_indirect->ranges.empty() && observe.SealFrame(immediate, Target(2)),
+        "an executed indirect draw prevents a late matrix start while preserving depth");
+
+  constexpr uint64_t deferred = 80, finished = 81;
+  observe.Activate(SOURCE, false, device_identity);
+  observe.AddList(deferred, 180, SOURCE.device, ListKind::D11_DEFERRED);
+  observe.AddList(finished, 181, SOURCE.device, ListKind::D11_FINISHED);
+  observe.IndirectCommands(deferred, true);
+  observe.CloseList(deferred);
+  observe.ExecuteSecondary(finished, deferred);
+  observe.BeginDx11MatrixObservation(device_identity);
+  const auto before_execute = observe.ImmediateBindings(LIST);
+  Check(before_execute && before_execute->ranges.size() == 2,
+        "recording alone does not prevent an early matrix start");
+
+  observe.Activate(SOURCE, false, device_identity);
+  observe.ExecuteSecondary(LIST, finished);
+  observe.BeginDx11MatrixObservation(device_identity);
+  const auto after_execute = observe.ImmediateBindings(LIST);
+  Check(after_execute && after_execute->ranges.empty(),
+        "executing a deferred indirect draw prevents a late matrix start");
 }
 
 void TestDrawSelectionAndPhase() {
@@ -1410,6 +1445,7 @@ int main() {
   TestD11Immediate();
   TestD11DepthOnlyObservation();
   TestD11MatrixObservationBoundaries();
+  TestD11IndirectBeforeMatrixObservation();
   TestDrawSelectionAndPhase();
   TestAlternatingDepthAttachments();
   TestZeroCandidateProvenance();
