@@ -29,6 +29,7 @@
 #include <include/reshade.hpp>
 
 #include "detour_guard.hpp"
+#include "temporal_dxgi.hpp"
 
 namespace renodx::addons::dlss5::host_gui_dx12 {
 struct Draw {
@@ -312,6 +313,9 @@ struct Storage {
     if (image.Format == DXGI_FORMAT_R10G10B10A2_UNORM) {
       if (FAILED(native_device->CreateGraphicsPipelineState(&state, IID_PPV_ARGS(&pipeline)))) return false;
     }
+    // Export the UI in the physical swapchain format. The application draw
+    // and its clean FX snapshot keep the original format.
+    state.RTVFormats[0] = temporal_dxgi::PresentationFormat(image.Format);
     state.BlendState.RenderTarget[0].BlendEnable = FALSE;
     if (FAILED(native_device->CreateGraphicsPipelineState(&state, IID_PPV_ARGS(&export_pipeline)))) return false;
     queue = native_queue;
@@ -339,6 +343,7 @@ struct Storage {
                                          .NumDescriptors = 1, .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
     if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,
                                                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&slot.clean_fx)))) return nullptr;
+    texture.Format = temporal_dxgi::PresentationFormat(description.Format);
     texture.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,
                                                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&slot.layer)))

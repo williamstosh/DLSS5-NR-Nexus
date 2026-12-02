@@ -10,11 +10,102 @@
 #include <filesystem>
 #include <vector>
 
+#define NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT 1
 #include "../host_gui_dx12.hpp"
+#include "../temporal_dxgi.hpp"
+#include "d3d12_test_gpu.hpp"
 
 namespace {
 using namespace renodx::addons::dlss5::host_gui_dx12;
 using internal::ComPtr;
+namespace dxgi = renodx::addons::dlss5::temporal_dxgi;
+namespace backend = renodx::addons::dlss5::temporal_backend;
+
+void CheckBgraFrontendDelivery() {
+  using d3d12_test::Check;
+  d3d12_test::Gpu gpu;
+  constexpr DXGI_FORMAT bgra = DXGI_FORMAT_B8G8R8A8_UNORM;
+  constexpr DXGI_FORMAT rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+  const auto clean = gpu.Texture(8, 8, bgra);
+  const auto layer = gpu.Texture(8, 8, rgba);
+  struct Delivery {
+    ComPtr<IDXGISwapChain4> physical;
+    ID3D12Resource* clean = nullptr;
+    ID3D12Resource* layer = nullptr;
+    backend::WindowResult result = backend::WindowResult::FAILED;
+    uint64_t attempt = 0;
+  } delivery{.clean = clean.Get(), .layer = layer.Get()};
+  const DXGI_SWAP_CHAIN_DESC1 description{.Width = 8, .Height = 8, .Format = bgra, .SampleDesc = {1, 0},
+      .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2, .Scaling = DXGI_SCALING_STRETCH,
+      .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .AlphaMode = DXGI_ALPHA_MODE_IGNORE};
+  const dxgi::CreateFrontendDx12 create{
+      .window = {.queue = gpu.queue.Get(), .factory = gpu.factory.Get(), .description = &description, .observer_context = &delivery},
+      .functions = {
+          .create = +[](const backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output) noexcept {
+            auto* state = static_cast<Delivery*>(window->observer_context);
+            ComPtr<IDXGIFactory2> factory;
+            ComPtr<IDXGISwapChain1> swapchain;
+            if (FAILED(window->factory->QueryInterface(IID_PPV_ARGS(&factory)))
+                || FAILED(factory->CreateSwapChainForComposition(window->queue, window->description, nullptr, &swapchain))
+                || FAILED(swapchain.As(&state->physical))) return backend::WindowResult::FAILED;
+            *owner = state;
+            return SUCCEEDED(state->physical.CopyTo(output)) ? backend::WindowResult::READY : backend::WindowResult::FAILED;
+          },
+          .prepare = +[](void* owner, const backend::WindowFrameDx12* frame, backend::WindowReceiptDx12* receipt) noexcept {
+            auto& state = *static_cast<Delivery*>(owner);
+            ComPtr<ID3D12Resource> back;
+            const bool valid = SUCCEEDED(state.physical->GetBuffer(state.physical->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)))
+                               && frame->complete_base == back.Get() && back->GetDesc().Format == rgba
+                               && frame->final_color == state.clean && frame->ui == state.layer && frame->premultiplied_ui
+                               && frame->producer_fence != nullptr && frame->producer_value != 0;
+            receipt->result = valid ? backend::WindowResult::READY : backend::WindowResult::INVALID_INPUT;
+            return receipt->result;
+          },
+          .disable = +[](void*) noexcept {},
+          .observe_present = +[](void*, HRESULT) noexcept {},
+          .begin_resize = +[](void*) noexcept {},
+          .end_resize = +[](void*, DXGI_COLOR_SPACE_TYPE) noexcept { return backend::WindowResult::READY; },
+          .query = +[](void*, backend::WindowStatusDx12*) noexcept {},
+          .destroy = +[](void*) noexcept {},
+          .present = +[](void*, UINT, UINT, backend::WindowReceiptDx12*) noexcept { return S_OK; }},
+      .callbacks = {
+          .prepare = +[](const dxgi::Dx12SourceFrame*, backend::WindowFrameDx12* frame, void*) noexcept {
+            frame->enabled = true;
+            return true;
+          },
+          .submitted = +[](const dxgi::Dx12SourceFrame* source, const backend::WindowReceiptDx12* receipt,
+                           HRESULT, void* context) noexcept {
+            auto& state = *static_cast<Delivery*>(context);
+            state.result = receipt->result;
+            state.attempt = source->application_attempt;
+          },
+          .context = &delivery}};
+  ComPtr<IDXGISwapChain4> frontend;
+  void* owner = nullptr;
+  Check(NexusTemporalCreateFrontendDx12(&create, &owner, &frontend) == backend::WindowResult::READY, "BGRA GUI frontend");
+  ComPtr<ID3D12Resource> application;
+  const auto index = frontend->GetCurrentBackBufferIndex();
+  Check(SUCCEEDED(frontend->GetBuffer(index, IID_PPV_ARGS(&application))) && application->GetDesc().Format == bgra,
+        "GUI draw keeps the BGRA application buffer");
+  const backend::HostGuiDrawDx12 draw{.frontend = frontend.Get(), .queue = gpu.queue.Get(),
+      .complete_base = application.Get(), .buffer_index = index};
+  const auto ticket = dxgi::ObserveHostGuiDx12(&draw);
+  Check(ticket != 0, "BGRA GUI draw gets a ticket");
+  ComPtr<ID3D12Fence> producer, reader;
+  Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&producer)))
+            && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&reader)))
+            && SUCCEEDED(gpu.queue->Signal(producer.Get(), 1)), "GUI publication fences");
+  const auto wrong_layer = gpu.Texture(8, 8, bgra);
+  backend::HostGuiFrameDx12 capture{.draw = draw, .clean_fx = clean.Get(), .layer = wrong_layer.Get(),
+      .producer_fence = producer.Get(), .reader_fence = reader.Get(), .value = 1};
+  Check(!dxgi::PublishHostGuiDx12(ticket, &capture), "GUI rejects the layer in application format");
+  capture.layer = layer.Get();
+  Check(dxgi::PublishHostGuiDx12(ticket, &capture), "GUI publishes the layer in physical format");
+  Check(frontend->Present(0, 0) == S_OK && delivery.result == backend::WindowResult::READY && delivery.attempt == 1,
+        "same-attempt BGRA GUI and full RGBA B reach the owner");
+  gpu.Submit();
+  Check(reader->GetCompletedValue() == 1, "the frontend retires the published GUI read");
+}
 
 bool CreateGuiDraw(ID3D12Device* device, DXGI_FORMAT format, const std::filesystem::path& source,
                    uint32_t color, ID3D12RootSignature** root, ID3D12PipelineState** pipeline,
@@ -139,9 +230,11 @@ bool CheckFormat(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_FORMAT fo
                                   .Format = format, .SampleDesc = {1, 0},
                                   .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
   const bool hdr10 = format == DXGI_FORMAT_R10G10B10A2_UNORM;
+  const bool bgra = format == DXGI_FORMAT_B8G8R8A8_UNORM;
+  const auto layer_format = bgra ? DXGI_FORMAT_R8G8B8A8_UNORM : format;
   if (internal::GuiFormat(image) != format || !storage.Initialize(queue, device, image)) return false;
   auto* slot = storage.Acquire();
-  if (slot == nullptr || slot->layer->GetDesc().Format != format
+  if (slot == nullptr || slot->clean_fx->GetDesc().Format != format || slot->layer->GetDesc().Format != layer_format
       || slot->working_layer->GetDesc().Format != internal::HDR_LAYER_FORMAT) return false;
 
   ComPtr<ID3D12CommandAllocator> allocator;
@@ -150,7 +243,7 @@ bool CheckFormat(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_FORMAT fo
   ComPtr<ID3D12Resource> base, reference_base, readback, vertices, white;
   ComPtr<ID3D12RootSignature> gui_root;
   ComPtr<ID3D12PipelineState> original, redirected;
-  const uint32_t color = (hdr10 ? 0x40000000u : overlap ? 0x40000100u : 0x80000100u);
+  const uint32_t color = (hdr10 ? 0x40000000u : overlap ? 0x40000100u : bgra ? 0x800001ffu : 0x80000100u);
   if (!CreateGuiDraw(device, format, shader_directory, color, gui_root.GetAddressOf(), original.GetAddressOf(),
                      vertices.GetAddressOf())) return false;
   internal::Slot reference;
@@ -251,7 +344,7 @@ bool CheckFormat(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_FORMAT fo
                                               .SubresourceIndex = 0};
     const D3D12_TEXTURE_COPY_LOCATION destination{
         .pResource = readback.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        .PlacedFootprint = {.Offset = index * 512, .Footprint = {format, 1, 1, 1, 256}}};
+        .PlacedFootprint = {.Offset = index * 512, .Footprint = {images[index]->GetDesc().Format, 1, 1, 1, 256}}};
     commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
     internal::Transition(commands.Get(), images[index], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
   }
@@ -332,6 +425,7 @@ bool CheckFormat(ID3D12Device* device, ID3D12CommandQueue* queue, DXGI_FORMAT fo
               static_cast<unsigned>(format), static_cast<unsigned>(native_pass), static_cast<unsigned>(overlap),
               scene_green, layer_alpha, composed_green, reference_green);
   return pixels[0] == pixels[3]
+         && (!bgra || overlap || (pixels[2] & 0x00ff00ffu) == 128u)
          && (hdr10 ? scene_green == 1023 && layer_alpha == 1
                    : overlap ? scene_green == 0 && layer_alpha == 148 && reference_green == 0
                              : scene_green == 2 && layer_alpha == 128 && reference_green == 1);
@@ -383,5 +477,11 @@ int wmain(int argc, wchar_t** argv) {
     }
   }
   std::printf("d3d12_debug_layer=%u\n", static_cast<unsigned>(messages != nullptr));
+  try {
+    CheckBgraFrontendDelivery();
+  } catch (const std::exception& error) {
+    std::fprintf(stderr, "%s\n", error.what());
+    passed = false;
+  }
   return (UninstallPipelineCapture() && passed ? 0 : 2);
 }

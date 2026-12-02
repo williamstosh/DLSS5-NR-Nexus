@@ -51,6 +51,10 @@ namespace renodx::addons::dlss5::temporal_dxgi {
 using Microsoft::WRL::ComPtr;
 namespace backend = temporal_backend;
 
+inline constexpr DXGI_FORMAT PresentationFormat(DXGI_FORMAT format) noexcept {
+  return format == DXGI_FORMAT_B8G8R8A8_UNORM ? DXGI_FORMAT_R8G8B8A8_UNORM : format;
+}
+
 struct Dx12SourceFrame {
   IDXGISwapChain4* application = nullptr;
   ID3D12Resource* application_color = nullptr;
@@ -512,7 +516,11 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         .queue = reinterpret_cast<uintptr_t>(draw.queue), .application_color = reinterpret_cast<uintptr_t>(draw.complete_base),
         .buffer_index = draw.buffer_index};
     if (draw.complete_base == nullptr || draw.queue == nullptr || host_gui_capture.reader != nullptr
-        || description.Format != application_format) return 0;
+        || description.Format != PresentationFormat(application_format)) return 0;
+#ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
+    // This owner consumes the clean scene directly for interpolation.
+    if (functions.prepare == &NexusTemporalPrepareWindowDx12 && description.Format != application_format) return 0;
+#endif
     if (draw.queue != queue.Get()) {
       ComPtr<IUnknown> observed_queue, presentation_queue;
       if (FAILED(draw.queue->QueryInterface(IID_PPV_ARGS(&observed_queue))) || FAILED(queue.As(&presentation_queue))
@@ -540,12 +548,13 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         || frame.producer_fence == nullptr || frame.reader_fence == nullptr
         || frame.producer_fence == frame.reader_fence || frame.value == 0
         || frame.reader_fence->GetCompletedValue() >= frame.value) return false;
-    for (auto* image : {frame.clean_fx, frame.layer}) {
+    const auto matches = [this](ID3D12Resource* image, DXGI_FORMAT format) {
       const auto texture = image->GetDesc();
-      if (texture.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || texture.Width != description.Width
-          || texture.Height != description.Height || texture.Format != description.Format
-          || texture.SampleDesc.Count != 1 || texture.DepthOrArraySize != 1 || texture.MipLevels != 1) return false;
-    }
+      return texture.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && texture.Width == description.Width
+          && texture.Height == description.Height && texture.Format == format
+          && texture.SampleDesc.Count == 1 && texture.DepthOrArraySize == 1 && texture.MipLevels == 1;
+    };
+    if (!matches(frame.clean_fx, application_format) || !matches(frame.layer, description.Format)) return false;
     host_gui_capture = {.clean_fx = frame.clean_fx, .layer = frame.layer,
         .producer = frame.producer_fence, .reader = frame.reader_fence, .value = frame.value, .ticket = ticket};
     return true;
@@ -606,11 +615,6 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       end_resize_pending = false;
     }
     return S_OK;
-  }
-
-  static DXGI_FORMAT PresentationFormat(DXGI_FORMAT format) noexcept {
-    if (format == DXGI_FORMAT_B8G8R8A8_UNORM) return DXGI_FORMAT_R8G8B8A8_UNORM;
-    return format;
   }
 
   bool ResetStorage() try {
