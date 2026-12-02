@@ -1311,9 +1311,16 @@ class Frontend final : public IDXGISwapChain4 {
       if (FAILED(signal_result)) {
         unfenced_destination = destination;
         window_functions.disable(window_owner);
-        return signal_result;
       }
-      if (const auto removed = device12->GetDeviceRemovedReason(); FAILED(removed)) return removed;
+      const auto pre_present_result = FAILED(signal_result) ? signal_result : device12->GetDeviceRemovedReason();
+      if (FAILED(pre_present_result)) {
+        // A configured owner can defer publishing a successful Prepare until the
+        // attempt returns. This attempt ends before calling its presentation API.
+        if (pending_receipt.result == WindowResult::READY && window_functions.prepare != &NexusTemporalPrepareWindowDx12) {
+          window_functions.observe_present(window_owner, pre_present_result);
+        }
+        return pre_present_result;
+      }
       pending_sync = sync;
       pending_flags = flags;
       pending_buffer_index = buffer_index;

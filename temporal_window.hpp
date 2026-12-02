@@ -2086,7 +2086,10 @@ inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneXeFGWindowFunc
       return result;
     },
     .disable = &temporal_backend::standalone_xefg_present::Disable,
-    .observe_present = &temporal_backend::standalone_xefg_present::ObservePresent,
+    .observe_present = +[](void* context, HRESULT result) noexcept {
+      temporal_backend::standalone_xefg_present::ObservePresent(context, result);
+      RememberStandaloneXeFGSettings(context);
+    },
     .begin_resize = &temporal_backend::standalone_xefg_present::BeginResize,
     .end_resize = &temporal_backend::standalone_xefg_present::EndResize,
     .query = &temporal_backend::standalone_xefg_present::Query,
@@ -2100,7 +2103,7 @@ inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneXeFGWindowFunc
     },
     .present = +[](void* context, UINT sync, UINT flags, temporal_backend::WindowReceiptDx12* receipt) noexcept {
       const auto result = temporal_backend::standalone_xefg_present::Present(context, sync, flags, receipt);
-      RememberStandaloneXeFGSettings(context);
+      if ((flags & DXGI_PRESENT_TEST) != 0) RememberStandaloneXeFGSettings(context);
       return result;
     }};
 inline HRESULT CreateIndependentDxgi(
