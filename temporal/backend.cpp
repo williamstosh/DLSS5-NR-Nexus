@@ -176,6 +176,10 @@ extern "C" __declspec(dllexport) backend::AmdFlowWriteStatus NexusTemporalReadAm
   return backend::dx12::ReadAmdFlowWriteStatus(product_id);
 }
 
+extern "C" __declspec(dllexport) bool NexusTemporalReadAmdFlowCompletionDx12(
+    uint64_t product_id, backend::AmdFlowCompletionDx12* completion) noexcept {
+  return backend::dx12::ReadAmdFlowCompletion(product_id, completion);
+}
 
 extern "C" __declspec(dllexport) void NexusTemporalRetireMediaDx12(void* context, uint64_t owner) noexcept {
   if (context == nullptr || owner == 0) return;

@@ -23,7 +23,7 @@ constexpr bool ValidFixedAnalysisWidth(uint32_t width, bool allow_preset = false
 }
 
 enum class AmdAnalysisQuality : uint8_t { STANDARD, FINE };
-enum class AmdFlowRefinement : uint32_t { STANDARD, HIGH };
+enum class AmdFlowRefinement : uint32_t { STANDARD, HIGH, PENDING };
 
 // Application-side sampling policies, not FidelityFX SDK quality presets.
 enum class AmdAnalysisSize : uint8_t { PRESET, HALF_SOURCE, ORIGINAL_SOURCE, FIXED_WIDTH, SOURCE_SCALE };
@@ -287,6 +287,7 @@ enum class AmdFlowWriteStatus : uint32_t { UNKNOWN, WARMING, SCENE_CHANGE, WRITT
 
 struct AmdFlowReceiptDx12 {
   AmdFlowRefinement requested = AmdFlowRefinement::STANDARD;
+  // PENDING leaves the actual tier to GPU completion. It is never a request.
   AmdFlowRefinement actual = AmdFlowRefinement::STANDARD;
   AmdFlowFallback fallback = AmdFlowFallback::NONE;
   AmdFlowWriteStatus write_status = AmdFlowWriteStatus::UNKNOWN;
@@ -294,6 +295,21 @@ struct AmdFlowReceiptDx12 {
   uint64_t source_generation = 0, source_sequence = 0;
   AnalysisExtent grid;
 };
+
+struct AmdFlowCompletionDx12 {
+  AmdFlowRefinement actual = AmdFlowRefinement::PENDING;
+  AmdFlowFallback fallback = AmdFlowFallback::NONE;
+  AmdFlowWriteStatus write_status = AmdFlowWriteStatus::UNKNOWN;
+  uint32_t restart_requests = 0;
+  uint32_t restart_limit = 0;
+};
+
+// Apply a successful completion read for this receipt's product_id.
+inline void CompleteAmdFlowReceipt(AmdFlowReceiptDx12* receipt, const AmdFlowCompletionDx12& completion) noexcept {
+  receipt->actual = completion.actual;
+  if (completion.fallback != AmdFlowFallback::NONE) receipt->fallback = completion.fallback;
+  receipt->write_status = completion.write_status;
+}
 
 struct AmdAnalysisUse {
   AnalysisExtent grid;
@@ -392,6 +408,10 @@ using RecordAmdFlowDx12Fn = Result (*)(void*, const FrameDx12*, const MediaTicke
 // A product id refers to one recorded AMD output until its slot is recycled.
 // This reports the GPU write gate only, independently of downstream consumption.
 using ReadAmdFlowStatusDx12Fn = AmdFlowWriteStatus (*)(uint64_t product_id) noexcept;
+// Optional GPU completion for the exact product. False leaves the destination
+// unchanged. Restart counts are raw GPU requests and the applicable limit;
+// both are zero for products without a dynamic budget.
+using ReadAmdFlowCompletionDx12Fn = bool (*)(uint64_t product_id, AmdFlowCompletionDx12* completion) noexcept;
 
 
 // Optional companion extensions. They do not change the base v4 frame ABI.

@@ -18,7 +18,9 @@ struct AmdFlowPlan {
   std::array<Level, 5> levels;
   uint32_t coarsest = 0;
   uint64_t template_comparisons = 0;
+  uint64_t base_template_comparisons = 0;
   uint64_t guide_pixels = 0;
+  uint32_t restart_limit = 0;
   AmdFlowFallback fallback = AmdFlowFallback::NONE;
 };
 
@@ -29,10 +31,13 @@ constexpr bool SupportsAmdFlowCrop(AnalysisExtent analysis, AnalysisExtent sourc
       && (visible.height == source.height || analysis.height <= visible.height);
 }
 
-constexpr AmdFlowPlan PlanAmdFlow(AnalysisExtent analysis, AnalysisExtent guide) {
-  // Bound even a frame with rejected parents in every window and edges at
-  // every guide pixel. Neither bound depends on the previous frame's timing.
-  constexpr uint64_t max_template_comparisons = 48'000'000;
+inline constexpr uint64_t AMD_FLOW_TEMPLATE_COMPARISON_LIMIT = 48'000'000;
+inline constexpr uint32_t AMD_FLOW_RESTART_COMPARISONS = 8 * 9;
+
+constexpr AmdFlowPlan PlanAmdFlow(AnalysisExtent analysis, AnalysisExtent guide,
+                                 uint64_t comparison_limit = AMD_FLOW_TEMPLATE_COMPARISON_LIMIT) {
+  // One complete guide write fits regardless of which algorithm the GPU
+  // selects. Child restarts share the remaining template comparison budget.
   constexpr uint64_t max_guide_pixels = 8u * 1024u * 1024u;
   constexpr uint32_t full_search_extent = 19;  // 3 template taps across, plus 8 offsets on either side.
   AmdFlowPlan plan{};
@@ -51,17 +56,25 @@ constexpr AmdFlowPlan PlanAmdFlow(AnalysisExtent analysis, AnalysisExtent guide)
     plan.fallback = AmdFlowFallback::UNSUPPORTED_GEOMETRY;
     return plan;
   }
+  uint64_t restart_windows = 0;
   for (uint32_t index = 0; index <= plan.coarsest; ++index) {
     const auto& grid = plan.levels[index].windows;
-    // Coarse: 17x17. Children: up to 17 seeds and two peaks with eight
-    // directions in each round, once on the pyramid or three times at full size.
-    const uint64_t candidates = (index == plan.coarsest ? 289 : index == 0 ? 65 : 33);
-    plan.template_comparisons += uint64_t{grid.width} * grid.height * candidates * 9;
+    const uint64_t windows = uint64_t{grid.width} * grid.height;
+    const bool coarse = index == plan.coarsest;
+    // Coarse: 17x17. Children: zero and eight parent candidates, then
+    // eight directions per peak in one pyramid round or three fine rounds.
+    const uint64_t candidates = (coarse ? 289 : index == 0 ? 57 : 25);
+    plan.base_template_comparisons += windows * candidates * 9;
+    if (!coarse) restart_windows += windows;
   }
+  plan.template_comparisons = plan.base_template_comparisons + restart_windows * AMD_FLOW_RESTART_COMPARISONS;
   plan.guide_pixels = uint64_t{guide.width} * guide.height;
-  if (plan.template_comparisons > max_template_comparisons || plan.guide_pixels > max_guide_pixels) {
+  if (plan.base_template_comparisons > comparison_limit || plan.guide_pixels > max_guide_pixels) {
     plan.fallback = AmdFlowFallback::WORK_BUDGET;
+    return plan;
   }
+  const uint64_t remaining = comparison_limit - plan.base_template_comparisons;
+  plan.restart_limit = static_cast<uint32_t>(std::min(restart_windows, remaining / AMD_FLOW_RESTART_COMPARISONS));
   return plan;
 }
 

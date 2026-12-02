@@ -10,6 +10,7 @@
 
 #include <funnel.hpp>
 #include <temporal/amd_flow_plan.hpp>
+#include <temporal/amd_flow_status.hpp>
 #include <temporal/standalone_xefg_camera.hpp>
 #include <temporal/standalone_source_frame.hpp>
 #include <temporal_guides.hpp>
@@ -51,6 +52,19 @@ int main() {
     check(half_plan.fallback == AmdFlowFallback::NONE && half_plan.levels[3].extent.height == 135
               && half_plan.levels[4].extent.height == 68,
           "pyramid retains the partial row at half-source 4K");
+    constexpr backend::AnalysisExtent custom{2240, 1264};
+    constexpr auto custom_plan = backend::dx12::PlanAmdFlow(custom, full);
+    constexpr auto reduced_cap = custom_plan.base_template_comparisons + 24 * backend::dx12::AMD_FLOW_RESTART_COMPARISONS;
+    constexpr auto limited_plan = backend::dx12::PlanAmdFlow(custom, full, reduced_cap);
+    check(limited_plan.fallback == AmdFlowFallback::NONE && limited_plan.restart_limit == 24
+              && limited_plan.base_template_comparisons == custom_plan.base_template_comparisons
+              && limited_plan.template_comparisons > reduced_cap,
+          "a limit below worst-case work still admits a grid and caps actual restart requests");
+    constexpr auto mandatory_only = backend::dx12::PlanAmdFlow(custom, full, custom_plan.base_template_comparisons);
+    check(mandatory_only.fallback == AmdFlowFallback::NONE && mandatory_only.restart_limit == 0
+              && backend::dx12::PlanAmdFlow(custom, full, custom_plan.base_template_comparisons - 1).fallback
+                     == AmdFlowFallback::WORK_BUDGET,
+          "zero restart capacity permits HQ when nobody requests work, and insufficient mandatory capacity falls back");
     constexpr auto small_plan = backend::dx12::PlanAmdFlow({64, 64}, {256, 128});
     check(small_plan.fallback == AmdFlowFallback::NONE && small_plan.coarsest == 1,
           "small grids use the deepest layer with usable search area");
@@ -84,6 +98,53 @@ int main() {
     check(backend::ObserveAmdAnalysis(standard, full, source, MotionSourceDx12::AMD_ESTIMATED, delivered, receipt)
               .refinement.write_status == AmdFlowWriteStatus::WARMING,
           "an exact warm-up receipt identifies the producer without claiming a motion write");
+    using backend::AmdFlowCompletionDx12;
+    using backend::dx12::AmdFlowStatusSlot;
+    static_assert(backend::ABI_VERSION == 4 && sizeof(backend::AmdFlowReceiptDx12) == 48);
+    static_assert(sizeof(AmdFlowCompletionDx12) == 20
+                  && AmdFlowStatusSlot::RESTART_REQUESTS_OFFSET == 256
+                  && AmdFlowStatusSlot::FALLBACK_FLAG_OFFSET == 260
+                  && AmdFlowStatusSlot::READBACK_BYTES == 264);
+    const AmdFlowCompletionDx12 provisional{.restart_limit = 8};
+    std::array<uint32_t, AmdFlowStatusSlot::READBACK_BYTES / sizeof(uint32_t)> readback{};
+    readback[AmdFlowStatusSlot::RESTART_REQUESTS_OFFSET / sizeof(uint32_t)] = 8;
+    const auto high = backend::dx12::internal::ResolveAmdFlowCompletion(
+        provisional, AmdFlowWriteStatus::WRITTEN, readback.data());
+    check(high.actual == AmdFlowRefinement::HIGH && high.fallback == AmdFlowFallback::NONE
+              && high.write_status == AmdFlowWriteStatus::WRITTEN && high.restart_requests == 8 && high.restart_limit == 8,
+          "a completed HQ product reports requests equal to the limit without falling back");
+    readback[AmdFlowStatusSlot::RESTART_REQUESTS_OFFSET / sizeof(uint32_t)] = 9;
+    readback[AmdFlowStatusSlot::FALLBACK_FLAG_OFFSET / sizeof(uint32_t)] = 1;
+    auto completion = backend::dx12::internal::ResolveAmdFlowCompletion(
+        provisional, AmdFlowWriteStatus::SCENE_CHANGE, readback.data());
+    check(completion.actual == AmdFlowRefinement::STANDARD && completion.fallback == AmdFlowFallback::WORK_BUDGET
+              && completion.write_status == AmdFlowWriteStatus::SCENE_CHANGE
+              && completion.restart_requests == 9 && completion.restart_limit == 8,
+          "GPU budget fallback and scene change are independent facts for the same product");
+    const auto fixed = backend::dx12::internal::ResolveAmdFlowCompletion(
+        {.actual = AmdFlowRefinement::STANDARD, .fallback = AmdFlowFallback::SHADER_UNAVAILABLE},
+        AmdFlowWriteStatus::WRITTEN, readback.data());
+    check(fixed.actual == AmdFlowRefinement::STANDARD && fixed.fallback == AmdFlowFallback::SHADER_UNAVAILABLE
+              && fixed.restart_requests == 0 && fixed.restart_limit == 0,
+          "a fixed product retains its recorded tier and ignores dynamic readback words");
+    receipt.actual = AmdFlowRefinement::PENDING;
+    receipt.write_status = AmdFlowWriteStatus::UNKNOWN;
+    backend::CompleteAmdFlowReceipt(&receipt, completion);
+    check(receipt.requested == AmdFlowRefinement::HIGH && receipt.actual == AmdFlowRefinement::STANDARD
+              && receipt.fallback == AmdFlowFallback::WORK_BUDGET && receipt.write_status == AmdFlowWriteStatus::SCENE_CHANGE
+              && receipt.product_id == 19 && receipt.source_generation == 5 && receipt.source_sequence == 6
+              && receipt.grid == standard,
+          "completion updates observed facts and retains the original request and product identity");
+    check(!backend::dx12::ReadAmdFlowCompletion(0, &completion)
+              && !backend::dx12::ReadAmdFlowCompletion(receipt.product_id, &completion)
+              && completion.actual == AmdFlowRefinement::STANDARD && completion.fallback == AmdFlowFallback::WORK_BUDGET
+              && completion.write_status == AmdFlowWriteStatus::SCENE_CHANGE
+              && completion.restart_requests == 9 && completion.restart_limit == 8,
+          "unregistered products cannot overwrite the caller's completion");
+    receipt.fallback = AmdFlowFallback::ANALYSIS_UNAVAILABLE;
+    backend::CompleteAmdFlowReceipt(&receipt, high);
+    check(receipt.actual == AmdFlowRefinement::HIGH && receipt.fallback == AmdFlowFallback::ANALYSIS_UNAVAILABLE,
+          "GPU completion retains a known client-side fallback to a different analysis grid");
     if (failures == prior_failures) {
       std::cout << "PASS AMD refinement budgets and product attribution\n";
     }

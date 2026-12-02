@@ -33787,13 +33787,13 @@ inline MotionEstimatorObservation ObserveMotionEstimator(reshade::api::effect_ru
 
 inline constexpr const char* kAmdFlowRefinementLabels[] = {"Standard refinement", "High quality"};
 
-inline void DrawAmdFlowReceipt(const temporal_backend::AmdFlowReceiptDx12& flow) {
+inline void DrawAmdFlowReceipt(temporal_backend::AmdFlowReceiptDx12 flow) {
   using temporal_backend::AmdFlowFallback;
   using temporal_backend::AmdFlowRefinement;
   using temporal_backend::AmdFlowWriteStatus;
-  const auto write_status = temporal_backend::client::ReadAmdFlowStatus(flow);
+  temporal_backend::client::RefreshAmdFlowReceipt(&flow);
   const char* status = "Motion write unconfirmed";
-  switch (write_status) {
+  switch (flow.write_status) {
     case AmdFlowWriteStatus::UNKNOWN: break;
     case AmdFlowWriteStatus::WARMING: status = "Warming up AMD optical flow"; break;
     case AmdFlowWriteStatus::SCENE_CHANGE: status = "Scene change protection"; break;
@@ -33810,10 +33810,13 @@ inline void DrawAmdFlowReceipt(const temporal_backend::AmdFlowReceiptDx12& flow)
     case AmdFlowFallback::ANALYSIS_UNAVAILABLE: fallback = "Requested analysis grid unavailable"; break;
     case AmdFlowFallback::SOURCE_CHANGED: fallback = "Source area or domain changed"; break;
   }
+  const bool actual_pending = flow.actual == AmdFlowRefinement::PENDING;
+  const char* actual = (actual_pending ? "Pending confirmation"
+      : kAmdFlowRefinementLabels[flow.actual == AmdFlowRefinement::HIGH]);
   ImGui::TextWrapped("%s: %s / %s: %s", ui::Tr("Requested"),
       ui::Tr(kAmdFlowRefinementLabels[flow.requested == AmdFlowRefinement::HIGH]),
-      ui::Tr(write_status == AmdFlowWriteStatus::WRITTEN ? "Actual algorithm" : "Selected algorithm"),
-      ui::Tr(kAmdFlowRefinementLabels[flow.actual == AmdFlowRefinement::HIGH]));
+      ui::Tr(actual_pending || flow.write_status == AmdFlowWriteStatus::WRITTEN ? "Actual algorithm" : "Selected algorithm"),
+      ui::Tr(actual));
   if (fallback != nullptr) {
     ImGui::TextWrapped("%s · %s", ui::Tr(status), ui::Tr(fallback));
   } else {

@@ -11,6 +11,7 @@ cbuffer SearchConstants : register(b0) {
   uint window_stride;
   uint2 parent_extent;
   uint2 source_extent;
+  uint restart_limit;
 };
 
 Texture2D<float4> CurrentAnalysis : register(t0);
@@ -22,6 +23,8 @@ Texture2D<uint> SceneChange : register(t5);
 RWTexture2D<float2> Lowpass : register(u0);
 RWTexture2D<float4> Primary : register(u1);
 RWTexture2D<float4> Secondary : register(u2);
+// The final dword of the 32-byte frame buffer is reserved.
+RWByteAddressBuffer RestartBudget : register(u3);
 SamplerState LinearClamp : register(s0);
 
 static const uint TAP_COUNT = 9;
@@ -31,6 +34,9 @@ static const uint COARSE_COUNT = COARSE_DIAMETER * COARSE_DIAMETER;
 static const uint GROUP_SIZE = 64;
 static const uint INVALID_KEY = 0xffffffffu;
 static const float INVALID_COST = 2.0;
+static const uint RESTART_REQUESTS_OFFSET = 0;
+static const uint RESTART_GATE_OFFSET = 4;
+static const uint GUIDE_DISPATCH_ARGS_OFFSET = 16;
 
 static const int2 PYRAMID_OFFSETS[TAP_COUNT] = {
     int2(0, 0), int2(-1, -1), int2(0, -1), int2(1, -1), int2(-1, 0),
@@ -192,6 +198,20 @@ uint CoarseKey(float cost, uint index, float2 delta) {
 
 [numthreads(8, 8, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, uint group_index : SV_GroupIndex) {
+  if (mode == 3 || mode == 4) {
+    if (group_index != 0) return;
+    if (mode == 3) {
+      RestartBudget.Store(RESTART_REQUESTS_OFFSET, 0u);
+    } else {
+      const uint overflow = (RestartBudget.Load(RESTART_REQUESTS_OFFSET) > restart_limit ? 1u : 0u);
+      // The gate and mutually exclusive HQ/Standard indirect counts share
+      // the same dispatch dimensions. The host orders this after all levels.
+      RestartBudget.Store3(RESTART_GATE_OFFSET, uint3(overflow, 1u - overflow, overflow));
+      RestartBudget.Store3(GUIDE_DISPATCH_ARGS_OFFSET, uint3(output_extent, 1u));
+    }
+    return;
+  }
+
   const uint2 cell = (mode == 1 ? group_id.xy : dispatch_id.xy);
   if (any(cell >= output_extent)) return;
 
@@ -324,7 +344,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
     const int2 parent_first = clamp(int2(floor(parent_position)), 0, max(int2(parent_extent) - 2, 0));
     Match seeds[17];
     const float separation = max(4.0, 2.0 * level);
-    bool restart = true;
+    bool restart = false;
     [loop] for (uint index = 0; index < 17; ++index) {
       Match seed = NO_MATCH;
       if (index > 0 && index <= 8) {
@@ -350,9 +370,12 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
       }
       seeds[index] = seed;
       if (Rank(seed) < Rank(best)) best = seed;
-      // Sparse zero-centered restart only when the parent hypotheses lack a
-      // good photometric match. Its eight sites have the same bound at borders.
-      if (index == 8) restart = best.cost > 0.020;
+      if (index == 8 && best.cost > 0.020) {
+        // Count denied requests too: any denial makes this frame use Standard.
+        uint request_index;
+        RestartBudget.InterlockedAdd(RESTART_REQUESTS_OFFSET, 1u, request_index);
+        restart = request_index < restart_limit;
+      }
     }
     [loop] for (uint index = 0; index < 17; ++index) {
       const Match seed = seeds[index];
