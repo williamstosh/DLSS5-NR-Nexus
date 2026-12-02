@@ -333,18 +333,39 @@ struct StandaloneEstimateSlot {
   uint64_t reference_sequence = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   xefg_stage_timing::Sample timing;
+  ComPtr<ID3D12GraphicsCommandList> timed_compute_begin;
+  ID3D12Fence* timed_depth_fence = nullptr;
+  uint64_t timed_depth_value = 0;
+
+  void MarkComputeBegin(ID3D12Device* device, const StandaloneDepthPrefixDx12& prefix) {
+    timed_depth_fence = nullptr;
+    timed_depth_value = 0;
+    if (!timing.Active() || prefix.depth_fence == nullptr || prefix.depth_value == 0) return;
+    const auto opened = timed_compute_begin == nullptr
+        ? device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, allocator.Get(), nullptr,
+                                    IID_PPV_ARGS(&timed_compute_begin))
+        : timed_compute_begin->Reset(allocator.Get(), nullptr);
+    if (FAILED(opened)) return;
+    timing.Mark(timed_compute_begin.Get(), 0);
+    if (FAILED(timed_compute_begin->Close())) {
+      timed_compute_begin.Reset();
+      return;
+    }
+    timed_depth_fence = prefix.depth_fence;
+    timed_depth_value = prefix.depth_value;
+  }
 #endif
 
   bool Initialize(ID3D12Device* device, uint32_t width, uint32_t height) {
     const uint64_t pixels = uint64_t{session->width} * session->height;
+    const auto list_type = session->queue->GetDesc().Type;
     depth.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     return input.Create(device, pixels * 3 * sizeof(float))
         && output.Create(device, pixels * sizeof(float))
         && session->Bind(input.resource.Get(), output.resource.Get(), &binding)
         && depth.Create(device, width, height, DXGI_FORMAT_R16_FLOAT, true)
-        && SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))
-        && SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
-                                                 IID_PPV_ARGS(&convert)))
+        && SUCCEEDED(device->CreateCommandAllocator(list_type, IID_PPV_ARGS(&allocator)))
+        && SUCCEEDED(device->CreateCommandList(0, list_type, allocator.Get(), nullptr, IID_PPV_ARGS(&convert)))
         && SUCCEEDED(convert->Close());
   }
 };
@@ -420,13 +441,14 @@ struct Context {
   bool nvof_was_used = false;
   bool standalone_estimate_requested = false;
 
-  void EnableStandaloneEstimate(ID3D12CommandQueue* queue) {
+  void EnableStandaloneEstimate(ID3D12CommandQueue* queue, ID3D12CommandQueue* preferred = nullptr) {
     standalone_estimate_requested = true;
     if (current_depth != nullptr || queue == nullptr || assets.empty() || body_only
         || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
     auto state = std::make_shared<CurrentDepthModel>();
     state->device = device;
     state->queue = queue;
+    state->preferred_queue = preferred;
     state->assets = assets;
     auto argument = std::make_unique<std::shared_ptr<CurrentDepthModel>>(state);
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
@@ -448,17 +470,28 @@ struct Context {
     const auto& target = standalone_estimates[input.slot];
     if (target == nullptr || target->prepared != camera::FrameId{input.source_generation, input.source_sequence}) return false;
     target->prepared = {};
+    auto* queue = target->session->queue.Get();
 #if defined(NR_NEXUS_DEV_CONTROL)
-    const auto run_start = target->timing.Active() ? xefg_stage_timing::Qpc() : 0;
+    const bool compute = queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if (compute && target->timed_depth_fence != nullptr) {
+      ID3D12CommandList* begin[]{target->timed_compute_begin.Get()};
+      queue->ExecuteCommandLists(1, begin);
+    }
+    const auto run_start = target->timing.Active() && (!compute || target->timed_depth_fence != nullptr)
+        ? xefg_stage_timing::Qpc() : 0;
 #endif
     if (!target->session->RunQueued(target->binding)) return false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto run_end = run_start != 0 ? xefg_stage_timing::Qpc() : 0;
 #endif
     ID3D12CommandList* lists[]{target->convert.Get()};
-    current_depth->queue->ExecuteCommandLists(1, lists);
+    queue->ExecuteCommandLists(1, lists);
 #if defined(NR_NEXUS_DEV_CONTROL)
     target->timing.RecordCpu(run_start, run_end);
+    if (compute && target->timed_depth_fence != nullptr) {
+      target->timing.Submitted(target->timed_depth_fence, target->timed_depth_value,
+                               input.source_generation, input.source_sequence);
+    }
 #endif
     *result = {.motion = outputs[input.slot].motion.texture.Get(), .depth = target->depth.texture.Get(),
                .reference_sequence = target->reference_sequence};
@@ -908,7 +941,8 @@ struct Context {
       amd_retry_value = submitted.value;
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (standalone_estimates[submitted.slot] != nullptr) {
+    if (standalone_estimates[submitted.slot] != nullptr
+        && standalone_estimates[submitted.slot]->session->queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
       standalone_estimates[submitted.slot]->timing.Submitted(
           submitted.fence, submitted.value, submitted.source_generation, submitted.source_sequence);
     }
@@ -976,7 +1010,8 @@ struct Context {
 
   Result Record(const FrameDx12& input, OutputDx12* result, const MediaTicketDx12* confirmed_media = nullptr,
                 MotionSourceDx12* motion_source = nullptr, AmdFlowRefinement refinement = AmdFlowRefinement::STANDARD,
-                AmdFlowReceiptDx12* flow_receipt = nullptr, bool asynchronous_receipt = false) {
+                AmdFlowReceiptDx12* flow_receipt = nullptr, bool asynchronous_receipt = false,
+                StandaloneDepthPrefixDx12* depth_prefix = nullptr) {
     const bool prepare_standalone = std::exchange(standalone_estimate_requested, false);
     if (motion_source != nullptr) *motion_source = MotionSourceDx12::UNAVAILABLE;
     if (input.commands == nullptr || input.color == nullptr || input.slot >= RING_SIZE) return Result::INVALID_INPUT;
@@ -1133,6 +1168,21 @@ struct Context {
     if (estimated_slot != nullptr) {
       estimated_slot->prepared = {};
     }
+    std::shared_ptr<DepthSession> estimate_session;
+    if (prepare_standalone && current_depth != nullptr && !reset && native_motion == nullptr
+        && input.native_depth == nullptr && width == depth_width && height == depth_height) {
+      if (estimated_slot != nullptr) {
+        estimate_session = estimated_slot->session;
+      } else {
+        std::shared_lock lock(current_depth->mutex, std::try_to_lock);
+        if (lock.owns_lock()) estimate_session = current_depth->ready;
+      }
+    }
+    const bool compute_model = estimate_session != nullptr
+                               && estimate_session->queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    const bool split_pack = compute_model && depth_prefix != nullptr && !use_nvof
+                            && depth_prefix->compute == estimate_session->queue.Get();
+    if (compute_model && !split_pack) estimate_session.reset();
     const bool native_ready = !reset && (!input.motion_includes_jitter || previous_jitter.has_value());
     const std::array<float, 2> jitter_delta{
         (native_ready && input.motion_includes_jitter ? input.native_jitter_u - (*previous_jitter)[0] : 0.f),
@@ -1200,19 +1250,21 @@ struct Context {
       pending_anchors[input.slot].reset();
       anchor_worker->recording_mask &= ~(1u << input.slot);
     }
+    auto* const source_copy = (split_pack ? depth_prefix->commands : input.commands);
+    if (split_pack) depth_prefix->recorded = true;
     if (staged_nvof == nullptr || !staged_nvof->copied) {
-      current.Transition(input.commands, D3D12_RESOURCE_STATE_COPY_DEST);
+      current.Transition(source_copy, D3D12_RESOURCE_STATE_COPY_DEST);
       const auto transition_input = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
         if (before == after) return;
         const D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                                              .Transition = {.pResource = input.color, .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = before, .StateAfter = after}};
-        input.commands->ResourceBarrier(1, &barrier);
+        source_copy->ResourceBarrier(1, &barrier);
       };
       transition_input(input.color_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-      input.commands->CopyResource(current.texture.Get(), input.color);
+      source_copy->CopyResource(current.texture.Get(), input.color);
       transition_input(D3D12_RESOURCE_STATE_COPY_SOURCE, input.color_state);
     }
-    current.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    current.Transition(source_copy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     previous.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     std::shared_ptr<Anchor> anchor;
     uint32_t model_width = 0, model_height = 0;
@@ -1316,7 +1368,7 @@ struct Context {
         return;
       }
       std::array<ID3D12Resource*, 20> sources{};
-      sources[0] = current.texture.Get();
+      if (mode != 11) sources[0] = current.texture.Get();
       if (mode == 1 || mode == 6 || mode == 9) {
         sources[1] = previous.texture.Get();
         if (mode == 1) {
@@ -1406,9 +1458,9 @@ struct Context {
       }
       bind_pipeline(high_quality ? active_amd_workspace : nullptr);
     };
-    const auto uav_barrier = [&](ID3D12Resource* resource) {
+    const auto uav_barrier = [&](ID3D12Resource* resource, ID3D12GraphicsCommandList* list = nullptr) {
       const D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {.pResource = resource}};
-      input.commands->ResourceBarrier(1, &barrier);
+      (list != nullptr ? list : input.commands)->ResourceBarrier(1, &barrier);
     };
     if (native_motion == nullptr && !use_nvof) {
       analyzed.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -1531,22 +1583,12 @@ struct Context {
     constants.warmed = ready ? 1u : 0u;
     output.motion.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     output.confidence.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    if (prepare_standalone && current_depth != nullptr && ready && !reset && !body_only
-        && native_motion == nullptr && input.native_depth == nullptr && width == depth_width && height == depth_height) {
+    if (ready && estimate_session != nullptr) {
       if (estimated_slot == nullptr) {
-        std::shared_ptr<DepthSession> session;
-        {
-          std::shared_lock lock(current_depth->mutex, std::try_to_lock);
-          if (lock.owns_lock()) {
-            session = current_depth->ready;
-          }
-        }
-        if (session != nullptr) {
-          auto candidate = std::make_unique<StandaloneEstimateSlot>();
-          candidate->session = std::move(session);
-          if (candidate->Initialize(device.Get(), width, height)) {
-            estimated_slot = std::move(candidate);
-          }
+        auto candidate = std::make_unique<StandaloneEstimateSlot>();
+        candidate->session = std::move(estimate_session);
+        if (candidate->Initialize(device.Get(), width, height)) {
+          estimated_slot = std::move(candidate);
         }
       }
       current_estimate = estimated_slot.get();
@@ -1579,19 +1621,25 @@ struct Context {
           std::ranges::copy(depth_constants, pass.depth_view);
         }
       }
-      if (current_estimate != nullptr && SUCCEEDED(current_estimate->allocator->Reset())
-          && SUCCEEDED(current_estimate->convert->Reset(current_estimate->allocator.Get(), nullptr))) {
-        auto* const conversion = current_estimate->convert.Get();
+      const bool can_record = current_estimate != nullptr && SUCCEEDED(current_estimate->allocator->Reset());
 #if defined(NR_NEXUS_DEV_CONTROL)
-        current_estimate->timing.Start(device.Get(), current_depth->queue.Get(),
+      if (can_record) {
+        current_estimate->timing.Start(device.Get(), current_estimate->session->queue.Get(),
             {.group = 1, .epoch = input.source_generation, .sequence = input.source_sequence,
              .reference_sequence = sequence}, 3);
-        current_estimate->timing.Mark(conversion, 1);
+        if (split_pack) current_estimate->MarkComputeBegin(device.Get(), *depth_prefix);
+      }
 #endif
-        bind(12, 6);
-        input.commands->Dispatch((current_estimate->session->width + 7) / 8,
-                                 (current_estimate->session->height + 7) / 8, 1);
-        uav_barrier(current_estimate->input.resource.Get());
+      if (can_record && SUCCEEDED(current_estimate->convert->Reset(current_estimate->allocator.Get(), nullptr))) {
+        auto* const conversion = current_estimate->convert.Get();
+#if defined(NR_NEXUS_DEV_CONTROL)
+        const bool time_model = !split_pack || current_estimate->timed_depth_fence != nullptr;
+        if (time_model) current_estimate->timing.Mark(conversion, 1);
+#endif
+        bind(12, 6, source_copy);
+        source_copy->Dispatch((current_estimate->session->width + 7) / 8,
+                              (current_estimate->session->height + 7) / 8, 1);
+        uav_barrier(current_estimate->input.resource.Get(), source_copy);
 
         D3D12_RESOURCE_BARRIER raw_depth{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             .Transition = {.pResource = current_estimate->output.resource.Get(), .Subresource = 0,
@@ -1605,12 +1653,15 @@ struct Context {
         std::swap(raw_depth.Transition.StateBefore, raw_depth.Transition.StateAfter);
         conversion->ResourceBarrier(1, &raw_depth);
 #if defined(NR_NEXUS_DEV_CONTROL)
-        current_estimate->timing.Mark(conversion, 2);
-        current_estimate->timing.Resolve(conversion);
+        if (time_model) {
+          current_estimate->timing.Mark(conversion, 2);
+          current_estimate->timing.Resolve(conversion);
+        }
 #endif
         if (SUCCEEDED(conversion->Close())) {
           current_estimate->prepared = {input.source_generation, input.source_sequence};
           current_estimate->reference_sequence = sequence;
+          if (split_pack) depth_prefix->packed = true;
         }
       }
     }
@@ -1758,7 +1809,7 @@ struct Context {
                         std::memory_order_relaxed);
     receipts[input.slot] = *result;
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (current_estimate != nullptr && current_estimate->prepared == camera::FrameId{generation, sequence}) {
+    if (!split_pack && current_estimate != nullptr && current_estimate->prepared == camera::FrameId{generation, sequence}) {
       // This list executes before the model and the conversion resolves its timestamps.
       current_estimate->timing.Mark(input.commands, 0);
     }

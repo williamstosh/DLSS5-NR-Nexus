@@ -109,6 +109,10 @@ int main() try {
 
   SignalFaultQueue queue;
   queue.real = gpu.queue.Get();
+  ComPtr<ID3D12CommandQueue> compute;
+  SignalFaultQueue depth_queue;
+  ComPtr<ID3D12CommandAllocator> depth_allocator;
+  ComPtr<ID3D12GraphicsCommandList> depth_commands;
   GuideSubmission submission;
   backend::client::Delivery delivery;
   struct Gate {
@@ -124,7 +128,7 @@ int main() try {
         GuideSubmission::CollectRetired();
       }
     }
-  } gate{gpu.fence, &queue};
+  } gate{gpu.fence, &queue}, depth_gate{{}, &depth_queue};
   const auto color_format = DXGI_FORMAT_R8G8B8A8_UNORM;
   const auto copy_state = D3D12_RESOURCE_STATE_COPY_SOURCE;
   auto color = gpu.Texture(8, 8, color_format, copy_state);
@@ -144,7 +148,7 @@ int main() try {
   Check(!submit(&queue) && point && point.value == 1 && queue.executions == 1 && observation.commits == 0
             && !delivery.HasGuides(7, 1), "failed Signal reports the actual Execute without publishing guides");
   const auto first = point;
-  const auto* slot = submission.slots[0].get();
+  auto* slot = submission.slots[0].get();
   Check(slot != nullptr && slot->inputs[0].Get() == color.Get() && slot->inputs[1].Get() == motion.Get()
             && slot->inputs[2].Get() == depth.Get() && slot->input_fence.Get() == gate.fence.Get(),
         "submission holds exact raw resources and inbound fence");
@@ -176,10 +180,58 @@ int main() try {
         "ring never reuses the recovered first slot before its queue point completes");
   Check(SUCCEEDED(gate.fence->Signal(1)), "release real GPU work");
   Wait({.fence = first.fence, .value = backend::RING_SIZE});
+
+  constexpr auto compute_type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+  const D3D12_COMMAND_QUEUE_DESC depth_desc{.Type = compute_type};
+  Check(SUCCEEDED(gpu.device->CreateCommandQueue(&depth_desc, IID_PPV_ARGS(&compute))), "WARP depth queue");
+  depth_queue.real = compute.Get();
+  Check(SUCCEEDED(gpu.device->CreateCommandAllocator(compute_type, IID_PPV_ARGS(&depth_allocator))),
+        "depth read allocator");
+  Check(SUCCEEDED(gpu.device->CreateCommandList(0, compute_type, depth_allocator.Get(), nullptr,
+                                               IID_PPV_ARGS(&depth_commands))),
+        "depth read commands");
+  depth_commands->CopyResource(observation.outputs[0].Get(), slot->inputs[0].Get());
+  Check(SUCCEEDED(depth_commands->Close()), "close depth read");
+  ComPtr<ID3D12Fence> packed_input;
+  GuideSubmission::ReadPoint depth_read{.value = first.value};
+  Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&packed_input)))
+            && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&depth_gate.fence)))
+            && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&depth_read.fence))),
+        "depth input, gate and completion fences");
+  Check(SUCCEEDED(queue.Signal(packed_input.Get(), depth_read.value))
+            && SUCCEEDED(depth_queue.Wait(packed_input.Get(), depth_read.value))
+            && SUCCEEDED(depth_queue.Wait(depth_gate.fence.Get(), 1)),
+        "compute queue waits for the packed input and test gate");
+  slot->depth_input_fence = packed_input;
+  slot->in_flight_depth_queue = &depth_queue;
+  slot->depth_done = depth_read;
+  slot->depth_unfenced = true;
+  auto* packed_input_identity = packed_input.Get();
+  packed_input.Reset();
+  ID3D12CommandList* depth_lists[]{depth_commands.Get()};
+  depth_queue.ExecuteCommandLists(1, depth_lists);
+
+  Check(!slot->SealDepth() && !slot->DepthRetired(), "failed depth Signal leaves the compute read unfenced");
+  submission.RetireCompleted(&delivery);
+  Check(!submit(&queue) && !point && queue.executions == backend::RING_SIZE && slot->depth_unfenced
+            && slot->depth_input_fence.Get() == packed_input_identity && slot->inputs[0] != nullptr,
+        "completed DIRECT work cannot retire or reuse a slot with an unfenced compute read");
+
+  depth_queue.fail_signal = false;
+  submission.RetireCompleted(&delivery);
+  Check(!submit(&queue) && !point && queue.executions == backend::RING_SIZE && !slot->depth_unfenced
+            && !slot->DepthRetired() && slot->depth_input_fence.Get() == packed_input_identity
+            && slot->inputs[0] != nullptr,
+        "a successful depth Signal still holds the slot and packed input until compute completion");
+
+  Check(SUCCEEDED(depth_gate.fence->Signal(1)), "release the compute read");
+  Wait(depth_read);
+  Check(slot->DepthRetired(), "compute completion retires the depth read");
   submission.RetireCompleted(&delivery);
   Check(slot->inputs[0] == nullptr && slot->inputs[1] == nullptr && slot->inputs[2] == nullptr
-            && slot->input_fence == nullptr && slot->source == nullptr && observation.discards == 0,
-        "actual completion releases the first slot without a fake discard");
+            && slot->input_fence == nullptr && slot->source == nullptr && observation.discards == 0
+            && !slot->depth_done && slot->depth_input_fence == nullptr && slot->in_flight_depth_queue == nullptr,
+        "both queues completing releases the first slot and its depth input without a fake discard");
   Check(submit(&queue) && point && point.value == backend::RING_SIZE + 1 && submission.slots[0].get() == slot,
         "ring reuses the exact retired slot");
   Wait(point);
@@ -258,7 +310,8 @@ int main() try {
   Check(terminating_context_lifetime.expired() && context_destroys == destroys + 1,
         "last context release during process termination skips the mock destroy callback");
 
-  std::cout << "PASS WARP+MOCK GuideSubmission Signal failure, ring reuse, retirement after destruction or move reset, "
+  std::cout << "PASS WARP+MOCK GuideSubmission Signal failure, split depth retirement, ring reuse, "
+               "retirement after destruction or move reset, "
                "and context release during process termination\n";
   return 0;
 } catch (const std::exception& failure) {

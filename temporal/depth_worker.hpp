@@ -45,25 +45,34 @@ struct CurrentDepthModel {
   std::shared_ptr<DepthSession> ready;
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+  Microsoft::WRL::ComPtr<ID3D12CommandQueue> preferred_queue;
   std::filesystem::path assets;
   HMODULE module = nullptr;
 
   std::shared_ptr<DepthSession> OpenSession() const {
+    if (preferred_queue != nullptr) {
+      if (auto session = OpenOnQueue(preferred_queue.Get())) return session;
+    }
+    return OpenOnQueue(queue.Get());
+  }
+
+ private:
+  std::shared_ptr<DepthSession> OpenOnQueue(ID3D12CommandQueue* target) const {
     std::error_code file_error;
     if (std::filesystem::is_regular_file(assets / PACKED_ATTENTION_GRAPH, file_error)) {
       auto candidate = std::make_shared<DepthSession>();
-      if (candidate->Initialize(device.Get(), queue.Get(), assets, true, PACKED_ATTENTION_GRAPH)
+      if (candidate->Initialize(device.Get(), target, assets, true, PACKED_ATTENTION_GRAPH)
           && candidate->width == 518 && candidate->height == 294) {
 #if defined(NR_NEXUS_DEV_CONTROL)
-        xefg_stage_timing::CurrentDepthGraphSelected(queue.Get(), true);
+        xefg_stage_timing::CurrentDepthGraphSelected(target, true);
 #endif
         return candidate;
       }
     }
     auto stock = std::make_shared<DepthSession>();
-    if (!stock->Initialize(device.Get(), queue.Get(), assets, true)) return {};
+    if (!stock->Initialize(device.Get(), target, assets, true)) return {};
 #if defined(NR_NEXUS_DEV_CONTROL)
-    xefg_stage_timing::CurrentDepthGraphSelected(queue.Get(), false);
+    xefg_stage_timing::CurrentDepthGraphSelected(target, false);
 #endif
     return stock;
   }

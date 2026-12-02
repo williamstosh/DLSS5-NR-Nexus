@@ -360,6 +360,18 @@ struct StandaloneEstimatedGuidesDx12 {
 using EnableStandaloneEstimateDx12Fn = void (*)(void*, ID3D12CommandQueue*) noexcept;
 using EnqueueStandaloneEstimateDx12Fn = bool (*)(void*, const FrameDx12*, StandaloneEstimatedGuidesDx12*) noexcept;
 
+// The prefix keeps the retained scene copy and model packing on the DIRECT
+// owner. Only the packed tensor crosses to the model's compute queue.
+struct StandaloneDepthPrefixDx12 {
+  ID3D12GraphicsCommandList* commands = nullptr;
+  ID3D12CommandQueue* owner = nullptr;
+  ID3D12CommandQueue* compute = nullptr;
+  ID3D12Fence* depth_fence = nullptr;
+  uint64_t depth_value = 0;
+  bool recorded = false;
+  bool packed = false;
+};
+
 struct SubmittedDx12 {
   ID3D12Fence* fence = nullptr;
   uint64_t value = 0;
@@ -417,6 +429,8 @@ using RetireMediaDx12Fn = void (*)(void*, uint64_t) noexcept;
 // A repeated source returns its existing product even when the request changes.
 using RecordAmdFlowDx12Fn = Result (*)(void*, const FrameDx12*, const MediaTicketDx12*, AmdFlowRefinement,
                                      OutputDx12*, MotionSourceDx12*, AmdFlowReceiptDx12*) noexcept;
+using RecordAmdFlowWithDepthPrefixDx12Fn = Result (*)(void*, const FrameDx12*, AmdFlowRefinement,
+    OutputDx12*, MotionSourceDx12*, AmdFlowReceiptDx12*, StandaloneDepthPrefixDx12*) noexcept;
 // A product id refers to one recorded AMD output until its slot is recycled.
 // This reports the GPU write gate only, independently of downstream consumption.
 using ReadAmdFlowStatusDx12Fn = AmdFlowWriteStatus (*)(uint64_t product_id) noexcept;

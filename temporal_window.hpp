@@ -243,7 +243,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
           {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
           captured.producer_fence, captured.producer_value, nullptr, RequestedTemporalNvof(),
           (estimate ? nullptr : &kStandaloneCameraShader), nullptr, RequestedAmdAnalysisSettings(),
-          &kStandaloneSdkDepthShader, nullptr, estimate);
+          &kStandaloneSdkDepthShader, nullptr, estimate, share_with_nr);
     };
     if (estimate) {
       submit();
@@ -1900,6 +1900,8 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
             || estimated.standalone_estimate.reference_sequence == 0 || !map_inputs()) return;
         inputs->guides_fence = estimated.fence.Get();
         inputs->guides_value = estimated.value;
+        inputs->depth.producer_fence = estimated.standalone_depth_fence.Get();
+        inputs->depth.producer_value = estimated.standalone_depth_value;
         inputs->estimate_reference_sequence = estimated.standalone_estimate.reference_sequence;
       }
       std::ranges::fill(inputs->camera.view, 0.f);
