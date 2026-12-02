@@ -100,7 +100,7 @@ struct CopySlot {
 #if defined(NR_NEXUS_DEV_CONTROL)
 class BaseGpuTiming {
  public:
-  enum Point : size_t { PackBegin, PackEnd, BaseBegin, BaseEnd, Count };
+  enum Point : size_t { PackBegin, PackEnd, CompositeBegin, CompositeEnd, BaseBegin, BaseEnd, Count };
 
   bool Begin(ID3D11Device* device, ID3D11DeviceContext* context, uint64_t frontend,
              uint64_t generation, uint64_t attempt) noexcept {
@@ -113,6 +113,7 @@ class BaseGpuTiming {
     generation_ = generation;
     attempt_ = attempt;
     ready_ = 0;
+    points_ = 0;
     recording_ = true;
     context->Begin(disjoint_.Get());
     Mark(context, PackBegin);
@@ -125,11 +126,12 @@ class BaseGpuTiming {
 
   void Mark(ID3D11DeviceContext* context, Point point) noexcept {
     context->End(ticks_[point].Get());
+    points_ |= 1u << point;
   }
 
   void Close(ID3D11DeviceContext* context, uint64_t ready = 0) noexcept {
     context->End(disjoint_.Get());
-    ready_ = ready;
+    ready_ = (points_ == (1u << Count) - 1 ? ready : 0);
     recording_ = false;
     pending_ = true;
   }
@@ -167,6 +169,7 @@ class BaseGpuTiming {
             TraceLoggingUInt64(attempt_, "Attempt"), TraceLoggingUInt64(ready_, "BaseReadyValue"),
             TraceLoggingUInt64(calibration.Frequency, "Frequency"),
             TraceLoggingUInt64(values[PackBegin], "PackBegin"), TraceLoggingUInt64(values[PackEnd], "PackEnd"),
+            TraceLoggingUInt64(values[CompositeBegin], "CompositeBegin"), TraceLoggingUInt64(values[CompositeEnd], "CompositeEnd"),
             TraceLoggingUInt64(values[BaseBegin], "BaseBegin"), TraceLoggingUInt64(values[BaseEnd], "BaseEnd"));
       }
     }
@@ -177,6 +180,7 @@ class BaseGpuTiming {
   ComPtr<ID3D11Query> disjoint_;
   std::array<ComPtr<ID3D11Query>, Count> ticks_;
   uint64_t frontend_ = 0, generation_ = 0, attempt_ = 0, ready_ = 0;
+  uint32_t points_ = 0;
   bool recording_ = false, pending_ = false;
 };
 #endif
@@ -1170,6 +1174,13 @@ class Frontend final : public IDXGISwapChain4 {
     return true;
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
+  void MarkHostGuiComposite(ID3D11DeviceContext* context, bool begin) {
+    std::unique_lock lock(frame_mutex, std::try_to_lock);
+    if (!lock.owns_lock() || frame_active || resizing || context11.Get() != context
+        || host_gui_attempt != application_attempt || !base_gpu_timing.Matches(generation, application_attempt)) return;
+    base_gpu_timing.Mark(context, begin ? BaseGpuTiming::CompositeBegin : BaseGpuTiming::CompositeEnd);
+  }
+
   struct AppPresentTiming {
     xefg_stage_timing::ThreadPoint owner_enter;
     xefg_stage_timing::ThreadPoint owner_return;
@@ -2089,3 +2100,21 @@ extern "C" __declspec(dllexport) bool NexusTemporalCaptureHostGuiFrontendDx11(
     IDXGISwapChain4* frontend, ID3D11Texture2D* scene, ID3D11Texture2D* layer) noexcept {
   return NexusTemporalCaptureHostGuiWithDeviceIdentityFrontendDx11(frontend, scene, layer, nullptr);
 }
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+extern "C" __declspec(dllexport) void NexusTemporalMarkDx11GuiComposite(
+    IDXGISwapChain4* frontend, ID3D11DeviceContext* context, bool begin) noexcept {
+  using namespace renodx::addons::dlss5::temporal_backend;
+  if (!xefg_stage_timing::Enabled()) return;
+  try {
+    Microsoft::WRL::ComPtr<dx11_frontend::Frontend> owner;
+    {
+      std::shared_lock lock(dx11_frontend::frontends_mutex);
+      if (!dx11_frontend::frontends.contains(frontend)) return;
+      owner = static_cast<dx11_frontend::Frontend*>(frontend);
+    }
+    owner->MarkHostGuiComposite(context, begin);
+  } catch (...) {
+  }
+}
+#endif

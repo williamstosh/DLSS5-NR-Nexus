@@ -123,7 +123,14 @@ inline void Finish(bool host_closed) noexcept {
   context->PSSetShader(objects.pixel.Get(), nullptr, 0);
   auto* layer = objects.view.Get();
   context->PSSetShaderResources(0, 1, &layer);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto mark_composite = host_closed ? frame.module->mark_host_gui_composite11 : nullptr;
+  if (mark_composite != nullptr) mark_composite(frame.frontend, context, true);
+#endif
   context->Draw(3, 0);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (mark_composite != nullptr) mark_composite(frame.frontend, context, false);
+#endif
   ID3D11ShaderResourceView* no_layer = nullptr;
   context->PSSetShaderResources(0, 1, &no_layer);
   context->OMSetRenderTargets(0, nullptr, nullptr);
