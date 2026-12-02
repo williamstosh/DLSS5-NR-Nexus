@@ -23,6 +23,7 @@ struct AmdFlowPlan {
   uint64_t guide_tiles = 0;
   uint32_t restart_limit = 0;
   uint32_t contour_pixel_limit = 0;
+  uint32_t guide_revisit_limit = 0;
   AmdFlowFallback fallback = AmdFlowFallback::NONE;
 };
 
@@ -84,6 +85,14 @@ constexpr AmdFlowPlan PlanAmdFlow(AnalysisExtent analysis, AnalysisExtent guide,
   const auto guide_tiles = divide(guide, 8);
   plan.guide_tiles = uint64_t{guide_tiles.width} * guide_tiles.height;
   plan.contour_pixel_limit = static_cast<uint32_t>(std::min<uint64_t>(plan.guide_pixels, contour_pixel_limit));
+  // Keep the measured 960x544 limit as a ceiling. Dense replay writes guide
+  // pixels, so a larger search grid does not warrant a larger replay budget.
+  constexpr uint64_t reference_analysis_pixels = 960u * 544u;
+  constexpr uint64_t base_revisits = 2u << 20;
+  constexpr uint64_t minimum_revisits = 1u << 20;
+  const uint64_t analysis_pixels = std::min(uint64_t{analysis.width} * analysis.height, reference_analysis_pixels);
+  const uint64_t revisits = minimum_revisits + (base_revisits - minimum_revisits) * analysis_pixels / reference_analysis_pixels;
+  plan.guide_revisit_limit = static_cast<uint32_t>(std::min(plan.guide_pixels, revisits));
   return plan;
 }
 

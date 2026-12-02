@@ -106,10 +106,10 @@ struct AmdFlowWorkspace {
   static_assert(sizeof(D3D12_DISPATCH_ARGUMENTS) == 3 * sizeof(uint32_t));
 
   enum class GuidePass : uint32_t { CLEAR = 1, PLAN, RESOLVE, FINISH };
-  // Matches the guide shader's scratch header and the z/w members of padding.
-  static constexpr uint64_t GUIDE_WORK_HEADER_BYTES = 3 * sizeof(uint32_t);
+  // Matches the guide shader's scratch header and the y/z/w members of padding.
+  static constexpr uint64_t GUIDE_WORK_HEADER_BYTES = AmdFlowStatusSlot::READBACK_BYTES - AmdFlowStatusSlot::GUIDE_TAPS_OFFSET;
   static constexpr uint64_t GUIDE_WORK_TILE_BYTES = 4 * sizeof(uint32_t);
-  static constexpr uint32_t GUIDE_TAP_LIMIT_CONSTANT = 30;
+  static constexpr uint32_t GUIDE_REVISIT_LIMIT_CONSTANT = 29;
   static constexpr uint32_t GUIDE_PASS_CONSTANT = 31;
 
   AmdFlowPlan plan;
@@ -204,7 +204,8 @@ struct AmdFlowWorkspace {
       commands->SetComputeRoot32BitConstant(0, static_cast<uint32_t>(pass), GUIDE_PASS_CONSTANT);
     };
     const D3D12_RESOURCE_BARRIER work_order{.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {.pResource = guide_work.resource.Get()}};
-    commands->SetComputeRoot32BitConstant(0, AMD_FLOW_GUIDE_TAP_LIMIT, GUIDE_TAP_LIMIT_CONSTANT);
+    const uint32_t limits[]{plan.guide_revisit_limit, AMD_FLOW_GUIDE_TAP_LIMIT};
+    commands->SetComputeRoot32BitConstants(0, 2, limits, GUIDE_REVISIT_LIMIT_CONSTANT);
     select(GuidePass::CLEAR);
     commands->Dispatch(1, 1, 1);
     commands->ResourceBarrier(1, &work_order);
@@ -1215,6 +1216,7 @@ struct Context {
           TraceLoggingBool(work.guides_exhausted, "GuideBudgetExhausted"),
           TraceLoggingUInt32(work.guide_taps, "GuideTapsCharged"),
           TraceLoggingUInt32(work.guide_revisits, "GuideRevisitsPlanned"),
+          TraceLoggingUInt32(work.guide_revisit_limit, "GuideRevisitLimit"),
           TraceLoggingUInt32(prior_flow.grid.width, "GridWidth"),
           TraceLoggingUInt32(prior_flow.grid.height, "GridHeight"));
     }

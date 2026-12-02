@@ -59,7 +59,7 @@
       "commands": [],
       "producer": "The optional companion entry records the requested AMD refinement with the current frame and media ticket.",
       "consumer": "DXGI and Vulkan observe the refinement attached to the matching AMD motion product.",
-      "success": "Both builds enforce frame-wide restart, contour, thin-structure and wide-context budgets and report the completed GPU-selected tier for the same source and producer.",
+      "success": "Both builds enforce frame-wide restart, contour and source tap budgets, set the revisit limit from the effective analysis grid, and report the completed GPU-selected tier for the same source and producer.",
       "refusal": "A native, NVIDIA or stale product does not inherit the AMD refinement receipt.",
       "fallback": "An unsupported geometry, exhausted budget, or missing high-quality resources keeps standard refinement on the available analysis grid.",
       "sources": [
@@ -74,6 +74,8 @@
         ["temporal/amd_flow_plan.hpp", "constexpr AmdFlowPlan PlanAmdFlow("],
         ["temporal/dx12.hpp", "commands->ExecuteIndirect(guide_dispatch_signature.Get()"],
         ["temporal/dx12.hpp", "active_amd_workspace->CopyGuideWork("],
+        ["temporal/dx12.hpp", "const uint32_t limits[]{plan.guide_revisit_limit, AMD_FLOW_GUIDE_TAP_LIMIT};"],
+        ["shaders/temporal_guides.cs_6_2.hlsl", "GuideWork.Load(GUIDE_WORK_REVISITS) > padding.y"],
         ["shaders/amd_flow_search.cs_6_2.hlsl", "void main("],
         ["shaders/amd_flow_guide_work.hlsli", "bool ReserveGuideTaps("],
         ["shaders/amd_flow_contour_solve.hlsli", "uint3 SolveHqContour("],

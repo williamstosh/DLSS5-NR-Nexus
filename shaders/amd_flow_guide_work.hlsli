@@ -10,9 +10,7 @@ static const uint GUIDE_WORK_FINISH = 4u;
 static const uint GUIDE_WORK_TAPS = 0u;
 static const uint GUIDE_WORK_REVISITS = 4u;
 static const uint GUIDE_WORK_FALLBACK = 8u;
-static const uint GUIDE_WORK_MASKS = 12u;
-// Cap repeated guide evaluation independently from the cost of source reprojection taps.
-static const uint GUIDE_WORK_REVISIT_LIMIT = 2u << 20;
+static const uint GUIDE_WORK_MASKS = 16u;
 
 struct GuideWorkRequest {
   uint taps;

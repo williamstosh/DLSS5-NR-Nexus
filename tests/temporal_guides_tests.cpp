@@ -54,6 +54,16 @@ int main() {
           "pyramid retains the partial row at half-source 4K");
     constexpr backend::AnalysisExtent custom{2240, 1264};
     constexpr auto custom_plan = backend::dx12::PlanAmdFlow(custom, full);
+    constexpr auto small_grid = backend::MotionAnalysisExtent(full.width, full.height, 480);
+    constexpr auto aliased_grid = backend::MotionAnalysisExtent(full.width, full.height, 479);
+    constexpr auto below_reference = backend::dx12::PlanAmdFlow(small_grid, full);
+    check(small_grid == backend::AnalysisExtent{480, 272} && aliased_grid == small_grid
+              && below_reference.guide_revisit_limit == 1'310'720
+              && backend::dx12::PlanAmdFlow(aliased_grid, full).guide_revisit_limit == below_reference.guide_revisit_limit
+              && standard_plan.guide_revisit_limit == 2'097'152
+              && half_plan.guide_revisit_limit == standard_plan.guide_revisit_limit
+              && custom_plan.guide_revisit_limit == standard_plan.guide_revisit_limit,
+          "guide revisits use both axes of the actual aligned grid and stay within the measured ceiling");
     constexpr auto reduced_cap = custom_plan.base_template_comparisons + 24 * backend::dx12::AMD_FLOW_RESTART_COMPARISONS;
     constexpr auto limited_plan = backend::dx12::PlanAmdFlow(custom, full, reduced_cap);
     check(limited_plan.fallback == AmdFlowFallback::NONE && limited_plan.restart_limit == 24
@@ -66,7 +76,8 @@ int main() {
     constexpr auto partial_tiles = backend::dx12::PlanAmdFlow(standard, {257, 129});
     check(contour_limited.fallback == AmdFlowFallback::NONE && contour_limited.restart_limit == 24
               && contour_limited.guide_tiles == 480 * 270 && contour_limited.contour_pixel_limit == 4096
-              && partial_tiles.guide_tiles == 33 * 17 && partial_tiles.contour_pixel_limit == 257 * 129,
+              && partial_tiles.guide_tiles == 33 * 17 && partial_tiles.contour_pixel_limit == 257 * 129
+              && partial_tiles.guide_revisit_limit == 257 * 129,
           "the independent contour limit uses the actual guide area and reserves tiles for partial edges");
     constexpr auto mandatory_only = backend::dx12::PlanAmdFlow(custom, full, custom_plan.base_template_comparisons);
     check(mandatory_only.fallback == AmdFlowFallback::NONE && mandatory_only.restart_limit == 0
@@ -115,7 +126,8 @@ int main() {
                   && AmdFlowStatusSlot::GUIDE_TAPS_OFFSET == 264
                   && AmdFlowStatusSlot::GUIDE_REVISITS_OFFSET == 268
                   && AmdFlowStatusSlot::GUIDE_FALLBACK_OFFSET == 272
-                  && AmdFlowStatusSlot::READBACK_BYTES == 276);
+                  && AmdFlowStatusSlot::GUIDE_REVISIT_LIMIT_OFFSET == 276
+                  && AmdFlowStatusSlot::READBACK_BYTES == 280);
     const AmdFlowCompletionDx12 provisional{.restart_limit = 8};
     std::array<uint32_t, AmdFlowStatusSlot::READBACK_BYTES / sizeof(uint32_t)> readback{};
     readback[AmdFlowStatusSlot::RESTART_REQUESTS_OFFSET / sizeof(uint32_t)] = 8;

@@ -986,8 +986,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
   if (padding.w == GUIDE_WORK_RESOLVE) {
     if (group_index == 0u) {
       const bool exhausted = GuideWork.Load(GUIDE_WORK_TAPS) > padding.z
-          || GuideWork.Load(GUIDE_WORK_REVISITS) > GUIDE_WORK_REVISIT_LIMIT;
-      GuideWork.Store(GUIDE_WORK_FALLBACK, exhausted ? 1u : 0u);
+          || GuideWork.Load(GUIDE_WORK_REVISITS) > padding.y;
+      // Echo the applied limit alongside this frame's fallback decision.
+      GuideWork.Store2(GUIDE_WORK_FALLBACK, uint2(exhausted ? 1u : 0u, padding.y));
     }
     return;
   }

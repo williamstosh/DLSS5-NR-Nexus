@@ -41,7 +41,8 @@ struct AmdFlowStatusSlot {
   static constexpr uint32_t GUIDE_TAPS_OFFSET = FALLBACK_FLAG_OFFSET + sizeof(uint32_t);
   static constexpr uint32_t GUIDE_REVISITS_OFFSET = GUIDE_TAPS_OFFSET + sizeof(uint32_t);
   static constexpr uint32_t GUIDE_FALLBACK_OFFSET = GUIDE_REVISITS_OFFSET + sizeof(uint32_t);
-  static constexpr uint32_t READBACK_BYTES = GUIDE_FALLBACK_OFFSET + sizeof(uint32_t);
+  static constexpr uint32_t GUIDE_REVISIT_LIMIT_OFFSET = GUIDE_FALLBACK_OFFSET + sizeof(uint32_t);
+  static constexpr uint32_t READBACK_BYTES = GUIDE_REVISIT_LIMIT_OFFSET + sizeof(uint32_t);
 
   Microsoft::WRL::ComPtr<ID3D12Resource> readback;
   uint64_t product_id = 0;
@@ -115,6 +116,7 @@ inline AmdFlowCompletionDx12 ResolveAmdFlowCompletion(
 struct AmdFlowWorkStats {
   uint32_t guide_taps = 0;
   uint32_t guide_revisits = 0;
+  uint32_t guide_revisit_limit = 0;
   bool search_exhausted = false;
   bool guides_exhausted = false;
   bool available = false;
@@ -143,6 +145,7 @@ inline AmdFlowCompletionState QueryAmdFlowCompletion(uint64_t product_id, AmdFlo
   if (work != nullptr && dynamic) {
     *work = {.guide_taps = words[AmdFlowStatusSlot::GUIDE_TAPS_OFFSET / sizeof(uint32_t)],
         .guide_revisits = words[AmdFlowStatusSlot::GUIDE_REVISITS_OFFSET / sizeof(uint32_t)],
+        .guide_revisit_limit = words[AmdFlowStatusSlot::GUIDE_REVISIT_LIMIT_OFFSET / sizeof(uint32_t)],
         .search_exhausted = words[AmdFlowStatusSlot::FALLBACK_FLAG_OFFSET / sizeof(uint32_t)] != 0,
         .guides_exhausted = words[AmdFlowStatusSlot::GUIDE_FALLBACK_OFFSET / sizeof(uint32_t)] != 0, .available = true};
   }
