@@ -1053,7 +1053,8 @@ struct Context {
   Result Record(const FrameDx12& input, OutputDx12* result, const MediaTicketDx12* confirmed_media = nullptr,
                 MotionSourceDx12* motion_source = nullptr, AmdFlowRefinement refinement = AmdFlowRefinement::STANDARD,
                 AmdFlowReceiptDx12* flow_receipt = nullptr, bool asynchronous_receipt = false,
-                StandaloneDepthPrefixDx12* depth_prefix = nullptr) {
+                StandaloneDepthPrefixDx12* depth_prefix = nullptr,
+                std::optional<DepthPolicy> depth_policy = std::nullopt) {
     const bool prepare_standalone = std::exchange(standalone_estimate_requested, false);
     if (motion_source != nullptr) *motion_source = MotionSourceDx12::UNAVAILABLE;
     if (input.commands == nullptr || input.color == nullptr || input.slot >= RING_SIZE) return Result::INVALID_INPUT;
@@ -1152,7 +1153,10 @@ struct Context {
     const bool jitter_known = input.native_jitter_known && std::isfinite(input.native_jitter_u)
                               && std::isfinite(input.native_jitter_v);
     auto* native_motion = (!input.motion_includes_jitter || jitter_known ? input.native_motion : nullptr);
-    const bool infer_depth = estimate_depth && input.want_estimated_depth && input.native_depth == nullptr;
+    const bool missing_depth = estimate_depth && input.want_estimated_depth && input.native_depth == nullptr;
+    const bool infer_depth = missing_depth && depth_policy.value_or(DepthPolicy::INTERMITTENT) == DepthPolicy::INTERMITTENT;
+    const bool fixed_depth = missing_depth && depth_policy == DepthPolicy::FIXED_PLANE;
+    const bool current_model_depth = missing_depth && depth_policy == DepthPolicy::EVERY_FRAME;
     if (infer_depth && anchor_worker == nullptr && !assets.empty()) {
       anchor_worker = std::make_shared<AnchorWorker>();
       anchor_worker->device = device;
@@ -1180,6 +1184,7 @@ struct Context {
       depth_support_low = false;
       requested_anchor = 0;
       verified_media_anchor.reset();
+      anchor_floor = input.source_sequence;
     }
     const auto* staged_nvof = (nvof_motion != nullptr && nvof_motion->products[input.slot].Matches(input)
         ? &nvof_motion->products[input.slot] : nullptr);
@@ -1234,14 +1239,16 @@ struct Context {
       }
     }
     const bool reset = input.reset || generation != input.source_generation || sequence == 0
-                       || input.source_sequence != sequence + 1 || nvof_was_used != use_nvof;
+                       || input.source_sequence != sequence + 1 || nvof_was_used != use_nvof
+                       || (depth_policy.has_value() && (visible != previous_visible || input.color_space != previous_color_space));
     auto& estimated_slot = standalone_estimates[input.slot];
     if (estimated_slot != nullptr) {
       estimated_slot->prepared = {};
     }
     std::shared_ptr<DepthSession> estimate_session;
-    if (prepare_standalone && current_depth != nullptr && !reset && native_motion == nullptr
-        && input.native_depth == nullptr && width == depth_width && height == depth_height) {
+    const bool legacy_current_depth = !depth_policy.has_value() && !reset && native_motion == nullptr
+        && input.native_depth == nullptr && width == depth_width && height == depth_height;
+    if (prepare_standalone && current_depth != nullptr && (current_model_depth || legacy_current_depth)) {
       if (estimated_slot != nullptr) {
         estimate_session = estimated_slot->session;
       } else {
@@ -1251,7 +1258,7 @@ struct Context {
     }
     const bool compute_model = estimate_session != nullptr
                                && estimate_session->queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_COMPUTE;
-    const bool split_pack = compute_model && depth_prefix != nullptr && !use_nvof
+    const bool split_pack = compute_model && depth_prefix != nullptr && depth_prefix->commands != nullptr && !use_nvof
                             && depth_prefix->compute == estimate_session->queue.Get();
     if (compute_model && !split_pack) estimate_session.reset();
     const bool native_ready = !reset && (!input.motion_includes_jitter || previous_jitter.has_value());
@@ -1264,7 +1271,8 @@ struct Context {
       depth_support_low = false;
       requested_anchor = 0;
       verified_media_anchor.reset();
-      feedback_sequence = anchor_floor = 0;
+      feedback_sequence = 0;
+      anchor_floor = input.source_sequence;
     }
     if (anchor_worker != nullptr && anchor_worker->media_needs_slot.load(std::memory_order_relaxed)) {
       // Dense passes are the last GPU readers of these raw model buffers;
@@ -1440,7 +1448,7 @@ struct Context {
       auto pass = constants;
       if (pack_anchor || (mode >= 3 && mode <= 5 && anchor_mapping && !media_anchor && anchor != verified_media_anchor)) {
         pass = anchor_constants;
-      } else if (mode == 11 || mode == 12) {
+      } else if (mode == 11 || mode == 12 || mode == 14) {
         pass = current_depth_constants;
       }
       pass.mode = mode;
@@ -1471,7 +1479,7 @@ struct Context {
         return;
       }
       std::array<ID3D12Resource*, 20> sources{};
-      if (mode != 11) sources[0] = current.texture.Get();
+      if (mode != 11 && mode != 14) sources[0] = current.texture.Get();
       if (mode == 1 || mode == 6 || mode == 9) {
         sources[1] = previous.texture.Get();
         if (mode == 1) {
@@ -1493,7 +1501,7 @@ struct Context {
         sources[14] = output.confidence.texture.Get();
         sources[15] = output.motion.texture.Get();
       }
-      if (mode == 11) {
+      if (mode == 11 || mode == 14) {
         sources[4] = current_estimate->output.resource.Get();
       }
       for (uint32_t index = 0; index < sources.size(); ++index) {
@@ -1514,7 +1522,7 @@ struct Context {
         if (index == 4) {
           view.Format = DXGI_FORMAT_UNKNOWN;
           view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-          view.Buffer = {.NumElements = (mode == 11 ? pass.anchor_width * pass.anchor_height
+          view.Buffer = {.NumElements = (mode == 11 || mode == 14 ? pass.anchor_width * pass.anchor_height
                                          : use_anchor ? model_width * model_height : 1u),
                          .StructureByteStride = sizeof(float)};
         }
@@ -1539,9 +1547,9 @@ struct Context {
         destinations[1] = output.motion.texture.Get();
         destinations[2] = output.confidence.texture.Get();
       }
-      if (mode == 3 || mode == 9) destinations[4] = output.depth.texture.Get();
+      if (mode == 3 || mode == 9 || mode == 13) destinations[4] = output.depth.texture.Get();
       if (mode >= 3 && mode <= 5) destinations[5] = output.alignment.resource.Get();
-      if (mode == 11) {
+      if (mode == 11 || mode == 14) {
         destinations[4] = current_estimate->depth.texture.Get();
       } else if (mode == 12) {
         destinations[3] = (pack_anchor ? pending_anchors[input.slot]->input.resource.Get()
@@ -1687,11 +1695,11 @@ struct Context {
     constants.warmed = ready ? 1u : 0u;
     output.motion.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     output.confidence.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    if (ready && estimate_session != nullptr) {
+    if ((ready || current_model_depth) && estimate_session != nullptr) {
       if (estimated_slot == nullptr) {
         auto candidate = std::make_unique<StandaloneEstimateSlot>();
         candidate->session = std::move(estimate_session);
-        if (candidate->Initialize(device.Get(), width, height)) {
+        if (candidate->Initialize(device.Get(), depth_width, depth_height)) {
           estimated_slot = std::move(candidate);
         }
       }
@@ -1734,7 +1742,7 @@ struct Context {
                            .StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE}};
         conversion->ResourceBarrier(1, &raw_depth);
         current_estimate->depth.Transition(conversion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        bind(11, 7, conversion);
+        bind(current_model_depth ? 14u : 11u, 7, conversion);
         conversion->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
         current_estimate->depth.Transition(conversion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         std::swap(raw_depth.Transition.StateBefore, raw_depth.Transition.StateAfter);
@@ -1747,7 +1755,7 @@ struct Context {
 #endif
         if (SUCCEEDED(conversion->Close())) {
           current_estimate->prepared = {input.source_generation, input.source_sequence};
-          current_estimate->reference_sequence = sequence;
+          current_estimate->reference_sequence = (ready && !reset ? sequence : 0);
           if (split_pack) depth_prefix->packed = true;
         }
       }
@@ -1806,14 +1814,14 @@ struct Context {
         input.commands->ResourceBarrier(1, &copy_point);
       }
     }
-    if (normalize_native_depth && input.native_depth != nullptr) {
+    if (fixed_depth || (normalize_native_depth && input.native_depth != nullptr)) {
       output.depth.Transition(input.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      bind(9, 5);
+      bind(fixed_depth ? 13u : 9u, 5);
       input.commands->Dispatch((depth_width + 7) / 8, (depth_height + 7) / 8, 1);
       output.depth.Transition(input.commands, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     const bool native_depth_ready = normalize_native_depth && input.native_depth != nullptr;
-    const bool depth_ready = depth_history_valid || native_depth_ready;
+    const bool depth_ready = depth_history_valid || native_depth_ready || fixed_depth;
     if (camera_gather != nullptr) {
       const auto index = input.slot % camera::D3D12Gather::SLOT_COUNT;
       auto& sample = camera_samples[index];
@@ -1839,7 +1847,8 @@ struct Context {
       if (reset || !same_visible || !compatible_jitter) {
         camera_tracker->Reset();
       }
-      if (!reset && same_visible && compatible_jitter && ready && depth_ready && previous_slot != input.slot
+      if (!reset && same_visible && compatible_jitter && ready && current_camera_input.depth != Depth::UNAVAILABLE
+          && previous_slot != input.slot
           && previous_camera_input.depth != Depth::UNAVAILABLE && sample.frame.sequence == 0) {
         const std::array current_jitter{current_camera_input.raster_jitter_u, current_camera_input.raster_jitter_v};
         const std::array previous_jitter_uv{previous_camera_input.raster_jitter_u, previous_camera_input.raster_jitter_v};

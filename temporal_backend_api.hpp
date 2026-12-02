@@ -11,6 +11,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "temporal_depth_policy.hpp"
+
 namespace renodx::addons::dlss5::temporal_backend {
 
 inline constexpr uint32_t ABI_VERSION = 4;
@@ -431,6 +433,9 @@ using RecordAmdFlowDx12Fn = Result (*)(void*, const FrameDx12*, const MediaTicke
                                      OutputDx12*, MotionSourceDx12*, AmdFlowReceiptDx12*) noexcept;
 using RecordAmdFlowWithDepthPrefixDx12Fn = Result (*)(void*, const FrameDx12*, AmdFlowRefinement,
     OutputDx12*, MotionSourceDx12*, AmdFlowReceiptDx12*, StandaloneDepthPrefixDx12*) noexcept;
+// Keeps the ABI 4 frame and output layouts available to existing companions.
+using RecordSharedGuidesDx12Fn = Result (*)(void*, const FrameDx12*, AmdFlowRefinement,
+    OutputDx12*, MotionSourceDx12*, AmdFlowReceiptDx12*, StandaloneDepthPrefixDx12*, DepthPolicy) noexcept;
 // A product id refers to one recorded AMD output until its slot is recycled.
 // This reports the GPU write gate only, independently of downstream consumption.
 using ReadAmdFlowStatusDx12Fn = AmdFlowWriteStatus (*)(uint64_t product_id) noexcept;

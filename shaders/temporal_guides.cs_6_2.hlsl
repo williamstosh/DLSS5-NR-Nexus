@@ -530,6 +530,11 @@ float SampleModelDepth(float2 uv) {
       lerp(AnchorDepth[second.y * anchor_width + first.x], AnchorDepth[second.y * anchor_width + second.x], blend.x), blend.y);
 }
 
+float RelativeInverseDepth(float value) {
+  const float inverse_depth = max(value, 0.0);
+  return inverse_depth / (inverse_depth + 4.0);
+}
+
 float SampleAnchor(float2 uv) {
   [loop] for (uint index = 0; index < anchor_chain_count; ++index) {
     uv += MotionChain[index].SampleLevel(LinearClamp, uv, 0);
@@ -552,7 +557,7 @@ float SampleAnchor(float2 uv) {
   }
   // One fixed monotone mapping anchors the relative inverse-depth domain.
   // Later anchors are aligned to the propagated domain, not normalized per frame.
-  return max(value, 0.0) / (max(value, 0.0) + 4.0);
+  return RelativeInverseDepth(value);
 }
 
 void WriteXeFGDeviceDepth(uint2 pixel, float2 uv) {
@@ -621,6 +626,14 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
   if (mode == 11) {
     if (any(pixel >= uint2(width, height))) return;
     WriteXeFGDeviceDepth(pixel, (pixel + 0.5) / float2(width, height));
+    return;
+  }
+  if (mode == 13 || mode == 14) {
+    if (any(pixel >= uint2(width, height))) return;
+    const float2 uv = (pixel + 0.5) / float2(width, height);
+    const float2 local_uv = (uv - source_visible.zw) / source_visible.xy;
+    const bool covered = all(local_uv >= 0.0) && all(local_uv <= 1.0);
+    Depth[pixel] = (covered ? (mode == 13 ? 0.5 : RelativeInverseDepth(SampleModelDepth(local_uv))) : 0.0);
     return;
   }
   // The eight history bits cover the complete motion chain back to a retained anchor.
