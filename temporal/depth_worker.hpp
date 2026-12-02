@@ -102,8 +102,6 @@ struct Anchor {
   Buffer output;
   Microsoft::WRL::ComPtr<ID3D12Fence> producer_fence;
   uint64_t producer_value = 0;
-  Microsoft::WRL::ComPtr<ID3D12Fence> current_depth_fence;
-  uint64_t current_depth_value = 0;
   uint64_t generation = 0, sequence = 0;
   uint32_t width = 0, height = 0;
 };
@@ -354,6 +352,7 @@ static DWORD WINAPI AnchorWorkerEntry(void* argument) {
         }
       }
       if (stop && !media.has_value()) break;
+      const auto inference_started = std::chrono::steady_clock::now();
       if (media.has_value()) {
         const bool recorded = anchor != nullptr && prepare_media(*media, *anchor);
         const bool inferred = recorded && session.Run(anchor->input.resource.Get(), anchor->output.resource.Get());
@@ -379,23 +378,7 @@ static DWORD WINAPI AnchorWorkerEntry(void* argument) {
         if (!drained || stop) break;
         continue;
       }
-      // The current frame consumes XeFG depth. History is used only from a
-      // completed anchor on a later frame. Give the current estimate the GPU
-      // first while keeping the anchor's own tensor and real producer fence.
-      bool device_available = true;
-      if (anchor->current_depth_fence != nullptr && anchor->current_depth_value != 0) {
-        auto* const fence = anchor->current_depth_fence.Get();
-        // This waits only on the anchor worker. Its GPU queue stays idle.
-        const auto wait = fence->SetEventOnCompletion(anchor->current_depth_value, nullptr);
-        // A failed scheduling wait on a live device still allows the original inference.
-        device_available = fence->GetCompletedValue() != UINT64_MAX
-            && (SUCCEEDED(wait) || SUCCEEDED(state->device->GetDeviceRemovedReason()));
-        anchor->current_depth_fence.Reset();
-        anchor->current_depth_value = 0;
-      }
-      const auto inference_started = std::chrono::steady_clock::now();
-      const bool inferred = device_available
-                            && SUCCEEDED(queue->Wait(anchor->producer_fence.Get(), anchor->producer_value))
+      const bool inferred = SUCCEEDED(queue->Wait(anchor->producer_fence.Get(), anchor->producer_value))
                             && session.Run(anchor->input.resource.Get(), anchor->output.resource.Get())
                             && wait_completed();
       // Only an actual completion fence publishes the anchor across queues.

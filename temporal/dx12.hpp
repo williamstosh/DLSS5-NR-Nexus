@@ -929,8 +929,7 @@ struct Context {
       camera_samples[i] = {};
     }
   }
-  void Commit(const SubmittedDx12& submitted, ID3D12Fence* current_depth_fence = nullptr,
-              uint64_t current_depth_value = 0) {
+  void Commit(const SubmittedDx12& submitted) {
     const camera::FrameId frame_id{submitted.source_generation, submitted.source_sequence};
     if (amd_workspace != nullptr && amd_workspace->recording == frame_id) {
       amd_workspace->last_use_fence = submitted.fence;
@@ -989,8 +988,6 @@ struct Context {
           || anchor->sequence != submitted.source_sequence) return;
       anchor->producer_fence = submitted.fence;
       anchor->producer_value = submitted.value;
-      anchor->current_depth_fence = current_depth_fence;
-      anchor->current_depth_value = current_depth_value;
       anchor_worker->pending = std::move(anchor);
       anchor_worker->busy = true;
     }

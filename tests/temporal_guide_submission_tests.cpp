@@ -3,7 +3,6 @@
 #include <d3d12sdklayers.h>
 
 #include <array>
-#include <cstdint>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -22,8 +21,6 @@ using Microsoft::WRL::ComPtr;
 struct SignalFaultQueue final : ID3D12CommandQueue {
   ID3D12CommandQueue* real = nullptr;
   bool fail_signal = true;
-  ID3D12Fence* allowed_signal = nullptr;
-  GuideSubmission::ReadPoint last_signal;
   uint32_t executions = 0;
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override { return real->QueryInterface(iid, out); }
@@ -47,13 +44,7 @@ struct SignalFaultQueue final : ID3D12CommandQueue {
   void STDMETHODCALLTYPE BeginEvent(UINT, const void*, UINT) override {}
   void STDMETHODCALLTYPE EndEvent() override {}
   HRESULT STDMETHODCALLTYPE Signal(ID3D12Fence* fence, UINT64 value) override {
-    if (fail_signal && fence != allowed_signal) return E_FAIL;
-    const auto result = real->Signal(fence, value);
-    if (SUCCEEDED(result)) {
-      last_signal.fence = fence;
-      last_signal.value = value;
-    }
-    return result;
+    return (fail_signal ? E_FAIL : real->Signal(fence, value));
   }
   HRESULT STDMETHODCALLTYPE Wait(ID3D12Fence* fence, UINT64 value) override { return real->Wait(fence, value); }
   HRESULT STDMETHODCALLTYPE GetTimestampFrequency(UINT64*) override { return E_NOTIMPL; }
@@ -65,13 +56,6 @@ struct Probe {
   std::array<ComPtr<ID3D12Resource>, 3> outputs;
   backend::SubmittedDx12 first_commit, last_commit;
   unsigned commits = 0, discards = 0;
-  backend::SubmittedDx12 depth_commit;
-  GuideSubmission::ReadPoint depth_commit_input;
-  unsigned depth_commits = 0;
-  ID3D12CommandQueue* estimate_queue = nullptr;
-  ID3D12GraphicsCommandList* estimate_commands = nullptr;
-  bool estimate_produced = false;
-  unsigned estimate_attempts = 0;
 };
 
 Probe* probe = nullptr;
@@ -121,7 +105,7 @@ int main() try {
     }
   };
   module->discard_camera = +[](void* context, const backend::FrameDx12*) noexcept { ++static_cast<Probe*>(context)->discards; };
-  backend::client::modules.current = module;
+  backend::client::modules.current = std::move(module);
 
   SignalFaultQueue queue;
   queue.real = gpu.queue.Get();
@@ -302,127 +286,6 @@ int main() try {
     Check(submit(&queue) && detached_source.expired(), "a later Submit collects the completed retired owner");
     Wait(point);
   }
-  module->record_amd_flow = +[](void* context, const backend::FrameDx12* frame, const backend::MediaTicketDx12*,
-      backend::AmdFlowRefinement, backend::OutputDx12* output,
-      backend::MotionSourceDx12*, backend::AmdFlowReceiptDx12*) noexcept {
-    return backend::client::modules.current->record(context, frame, output);
-  };
-  module->record_amd_flow_with_depth_prefix = +[](void* context, const backend::FrameDx12* frame,
-      backend::AmdFlowRefinement, backend::OutputDx12* output, backend::MotionSourceDx12* motion_source,
-      backend::AmdFlowReceiptDx12*, backend::StandaloneDepthPrefixDx12* prefix) noexcept {
-    auto& state = *static_cast<Probe*>(context);
-    state.estimate_queue = prefix->compute;
-    prefix->recorded = true;
-    prefix->packed = true;
-    *motion_source = backend::MotionSourceDx12::AMD_ESTIMATED;
-    *output = {.result = backend::Result::READY, .source_generation = frame->source_generation,
-               .source_sequence = frame->source_sequence, .motion_ready = true};
-    return output->result;
-  };
-  module->enable_standalone_estimate = +[](void*, ID3D12CommandQueue*) noexcept {};
-  module->enqueue_standalone_estimate = +[](void* context, const backend::FrameDx12* frame,
-      backend::StandaloneEstimatedGuidesDx12* estimated) noexcept {
-    auto& state = *static_cast<Probe*>(context);
-    ++state.estimate_attempts;
-    ID3D12CommandList* lists[]{state.estimate_commands};
-    state.estimate_queue->ExecuteCommandLists(1, lists);
-    if (!state.estimate_produced) return false;
-    *estimated = {.motion = state.outputs[1].Get(), .depth = state.outputs[2].Get(),
-                  .reference_sequence = frame->source_sequence - 1};
-    return true;
-  };
-  module->commit_with_current_depth = +[](void* context, const backend::SubmittedDx12* point,
-      ID3D12Fence* depth_fence, uint64_t depth_value) noexcept {
-    auto& state = *static_cast<Probe*>(context);
-    ++state.depth_commits;
-    state.depth_commit = *point;
-    state.depth_commit_input.fence = depth_fence;
-    state.depth_commit_input.value = depth_value;
-  };
-
-  GuideSubmission split_submission;
-  backend::client::Delivery split_delivery;
-  split_submission.depth_queue = &depth_queue;
-  split_submission.tried_depth_queue = true;
-  Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&split_submission.packed_depth_fence))),
-        "packed input fence for the actual split submissions");
-  enum class SplitCase { READY, RETRY_GUIDE_SIGNAL, NO_ESTIMATE, FAILED_DEPTH_SIGNAL, LEGACY };
-  for (const auto scenario : {SplitCase::READY, SplitCase::RETRY_GUIDE_SIGNAL, SplitCase::NO_ESTIMATE,
-                              SplitCase::FAILED_DEPTH_SIGNAL, SplitCase::LEGACY}) {
-    Gate reset_guide_signal{{}, &queue};
-    Gate split_depth_gate{{}, &depth_queue};
-    Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&split_depth_gate.fence))),
-          "gate the actual compute queue completion");
-    Check(SUCCEEDED(depth_allocator->Reset()) && SUCCEEDED(depth_commands->Reset(depth_allocator.Get(), nullptr)),
-          "record fresh mock compute work");
-    depth_commands->CopyResource(observation.outputs[0].Get(), frame.color);
-    Check(SUCCEEDED(depth_commands->Close()) && SUCCEEDED(depth_queue.Wait(split_depth_gate.fence.Get(), 1)),
-          "queue the compute gate before submitting the estimate");
-
-    const bool retry_guide_signal = scenario == SplitCase::RETRY_GUIDE_SIGNAL;
-    const bool fail_depth_signal = scenario == SplitCase::FAILED_DEPTH_SIGNAL;
-    const bool expect_depth_commit = scenario == SplitCase::READY || retry_guide_signal;
-    if (scenario == SplitCase::LEGACY) {
-      module->commit_with_current_depth = nullptr;
-    }
-    observation.estimate_commands = depth_commands.Get();
-    observation.estimate_produced = scenario != SplitCase::NO_ESTIMATE;
-    const auto estimate_attempts = observation.estimate_attempts;
-    const auto commits = observation.commits;
-    const auto depth_commits = observation.depth_commits;
-    ++frame.source_sequence;
-    const auto slot_index = split_submission.submitted % split_submission.slots.size();
-
-    // Fail the guide tail, while still letting DIRECT signal the packed compute input.
-    queue.allowed_signal = split_submission.packed_depth_fence.Get();
-    queue.fail_signal = retry_guide_signal;
-    depth_queue.last_signal = {};
-    depth_queue.fail_signal = fail_depth_signal;
-    GuideSubmission::ReadPoint split_point;
-    const bool submitted = split_submission.Submit(&queue, frame, {}, &split_delivery, gate.fence.Get(), 1,
-        nullptr, {}, nullptr, nullptr, {}, nullptr, &split_point, true, true);
-    Check(submitted == !retry_guide_signal && split_point && observation.estimate_attempts == estimate_attempts + 1,
-          "each case executes a real split submission and calls the current estimate once");
-    const auto current_depth_signal = depth_queue.last_signal;
-    Check(static_cast<bool>(current_depth_signal) == !fail_depth_signal,
-          "the mock failure control distinguishes a queued compute Signal from an unfenced estimate");
-    if (retry_guide_signal) {
-      Check(observation.commits == commits && observation.depth_commits == depth_commits,
-            "failed guide Signal defers both commit callbacks despite the queued compute Signal");
-      queue.fail_signal = false;
-      split_submission.RetireCompleted(&split_delivery);
-    }
-    queue.allowed_signal = nullptr;
-
-    const unsigned expected_commits = commits + (expect_depth_commit ? 0u : 1u);
-    const unsigned expected_depth_commits = depth_commits + (expect_depth_commit ? 1u : 0u);
-    Check(observation.commits == expected_commits && observation.depth_commits == expected_depth_commits,
-          "commit uses the depth callback only for a successful fenced estimate and a supporting companion");
-    const auto& committed = (expect_depth_commit ? observation.depth_commit : observation.last_commit);
-    Check(committed.fence == split_point.fence.Get() && committed.value == split_point.value
-              && committed.source_generation == frame.source_generation && committed.source_sequence == frame.source_sequence
-              && committed.slot == slot_index,
-          "both callbacks carry the exact guide submission receipt");
-    if (expect_depth_commit) {
-      Check(observation.depth_commit_input.fence.Get() == current_depth_signal.fence.Get()
-                && observation.depth_commit_input.value == current_depth_signal.value
-                && current_depth_signal.fence.Get() != split_point.fence.Get()
-                && current_depth_signal.fence->GetCompletedValue() == 0,
-            "commit receives the actual pending compute Signal point, including after guide retry");
-    }
-
-    Wait(split_point);
-    depth_queue.fail_signal = false;
-    split_submission.RetireCompleted(&split_delivery);
-    Check(static_cast<bool>(depth_queue.last_signal), "compute work has a completion point for retirement");
-    Check(SUCCEEDED(split_depth_gate.fence->Signal(1)), "release the mock current estimate");
-    Wait(depth_queue.last_signal);
-    split_submission.RetireCompleted(&split_delivery);
-    Check(observation.commits == expected_commits && observation.depth_commits == expected_depth_commits
-              && observation.estimate_attempts == estimate_attempts + 1,
-          "queue completion neither repeats commit nor reruns the current estimate");
-  }
-
   ComPtr<ID3D12InfoQueue> info;
   if (debug != nullptr && SUCCEEDED(gpu.device.As(&info))) {
     D3D12_MESSAGE_SEVERITY severities[]{D3D12_MESSAGE_SEVERITY_CORRUPTION, D3D12_MESSAGE_SEVERITY_ERROR};
@@ -447,7 +310,7 @@ int main() try {
   Check(terminating_context_lifetime.expired() && context_destroys == destroys + 1,
         "last context release during process termination skips the mock destroy callback");
 
-  std::cout << "PASS WARP+MOCK GuideSubmission Signal failure, split depth retirement and commit, ring reuse, "
+  std::cout << "PASS WARP+MOCK GuideSubmission Signal failure, split depth retirement, ring reuse, "
                "retirement after destruction or move reset, "
                "and context release during process termination\n";
   return 0;
