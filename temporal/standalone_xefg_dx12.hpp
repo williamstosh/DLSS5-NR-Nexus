@@ -23,6 +23,9 @@
 #include <vector>
 
 #include "../temporal_fg_api.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "dev_xefg_stage_timing.hpp"
+#endif
 #include "standalone_xefg_camera.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg {
@@ -443,6 +446,9 @@ struct Slot {
   camera::D3D12DeviceDepth::Slot motion_descriptors;
   D3D12_RESOURCE_STATES depth_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   uint64_t fence_value = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  xefg_stage_timing::Sample timing;
+#endif
 };
 
 struct FrameHistory {
@@ -697,7 +703,13 @@ class Window {
       if (FAILED(signal)) return finish(signal, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
     }
     auto& slot = slots_[index];
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto slot_wait_start = xefg_stage_timing::Enabled() ? xefg_stage_timing::Qpc() : 0;
+#endif
     const auto wait = Wait(slot.fence_value, frame.do_not_wait);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto slot_wait_end = slot_wait_start != 0 ? xefg_stage_timing::Qpc() : 0;
+#endif
     if (FAILED(wait)) {
       return finish(wait, (wait == DXGI_ERROR_WAS_STILL_DRAWING ? XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS
                                                                : XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE));
@@ -811,6 +823,9 @@ class Window {
     Resource sdk_depth = frame.depth;
     Resource sdk_motion = frame.motion;
     auto depth_state = slot.depth_state;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    bool timing_this_list = false;
+#endif
     if (interpolate && frame.device_depth.Needed()) {
       const auto source_depth = frame.depth.texture->GetDesc();
       bool rebased = false;
@@ -850,6 +865,17 @@ class Window {
       // Target-resolution motion needs foreground dilation. Keep the original
       // guides intact for camera fitting and the other consumers.
       auto* const commands = slot.commands.Get();
+#if defined(NR_NEXUS_DEV_CONTROL)
+      slot.timing.Start(device_.Get(), queue_.Get(),
+          {.group = 2, .epoch = frame.source_epoch, .sequence = frame.source_sequence,
+           .color_version = frame.color_version, .guide_fence = reinterpret_cast<uintptr_t>(frame.guides_fence),
+           .guide_fence_value = frame.guides_value, .slot_wait_begin_cpu_qpc = slot_wait_start,
+           .slot_wait_end_cpu_qpc = slot_wait_end, .xell_sleep_count = settings_.status.xell_pre_input_sleeps,
+           .present_id = frame.present_id, .xell_mode_valid = settings_.status.xell_mode_valid,
+           .xell_min_us = settings_.status.xell_minimum_interval_us}, 4);
+      timing_this_list = slot.timing.Active();
+      slot.timing.Mark(commands, 0);
+#endif
       Transition(commands, frame.motion.texture, frame.motion.state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       Transition(commands, sdk_depth.texture, sdk_depth.state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       auto* dilated = depth_rebase_available_ && frame.motion.offset.x == sdk_depth.offset.x
@@ -860,6 +886,9 @@ class Window {
           &slot.motion_descriptors, inverted_depth_) : nullptr;
       Transition(commands, frame.motion.texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, frame.motion.state);
       Transition(commands, sdk_depth.texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, sdk_depth.state);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      slot.timing.Mark(commands, 1);
+#endif
       if (dilated != nullptr) {
         slot.inputs.emplace_back(frame.motion.texture);
         slot.inputs.emplace_back(sdk_depth.texture);
@@ -872,6 +901,9 @@ class Window {
     auto result = prepared.Record(SetEnabledLocked(interpolate,
         (interpolate ? &prepared.enable_result : &prepared.disable_result)));
     if (result >= 0 && interpolate) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (timing_this_list) slot.timing.Mark(slot.commands.Get(), 2);
+#endif
       const auto tag = [&](const xefg_swapchain_d3d12_resource_data_t& data) {
         // A failed call may follow earlier OnlyNow copies in this same list.
         if (data.pResource != nullptr) {
@@ -896,6 +928,12 @@ class Window {
         result = tag({.type = type, .validity = XEFG_SWAPCHAIN_RV_ONLY_NOW, .resourceBase = resource->offset,
                       .resourceSize = Extent(*resource), .pResource = resource->texture, .incomingState = resource->state});
       }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (timing_this_list && result >= 0) {
+        slot.timing.Mark(slot.commands.Get(), 3);
+        slot.timing.Resolve(slot.commands.Get());
+      }
+#endif
       auto constants = frame.constants;
       prepared.reset_history = constants.resetHistory != 0 || reset_history_
           || !accepted_history_.has_value() || !history.Follows(*accepted_history_);
@@ -926,7 +964,15 @@ class Window {
       return finish(close, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
     }
     ID3D12CommandList* lists[]{slot.commands.Get()};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto submit_start = timing_this_list ? xefg_stage_timing::Qpc() : 0;
+#endif
     queue_->ExecuteCommandLists(1, lists);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (prepared.resources_tagged && submit_start != 0) {
+      slot.timing.RecordCpu(submit_start, xefg_stage_timing::Qpc());
+    }
+#endif
     slot.depth_state = depth_state;
     prepared.completion_result = SignalSlot(index);
     if (FAILED(prepared.completion_result)) {
@@ -934,6 +980,11 @@ class Window {
       prepared.Record(SetEnabledLocked(false, &prepared.disable_result));
       return finish(prepared.completion_result, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (timing_this_list) {
+      slot.timing.Submitted(fence_.Get(), slot.fence_value, frame.source_epoch, frame.source_sequence);
+    }
+#endif
     prepared.first_read_fence = fence_.Get();
     prepared.first_read_value = slot.fence_value;
     prepared.base_already_queued = frame.base.texture == target.Get();

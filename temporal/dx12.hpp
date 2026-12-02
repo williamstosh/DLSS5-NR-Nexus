@@ -17,6 +17,9 @@
 
 #include "../temporal_backend_api.hpp"
 #include "depth_worker.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "dev_xefg_stage_timing.hpp"
+#endif
 #include "nvof_stage.hpp"
 #include "standalone_xefg_camera.hpp"
 #include "standalone_xefg_virtual_camera.hpp"
@@ -97,6 +100,9 @@ struct StandaloneEstimateSlot {
   ComPtr<ID3D12GraphicsCommandList> convert;
   camera::FrameId prepared;
   uint64_t reference_sequence = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  xefg_stage_timing::Sample timing;
+#endif
 
   bool Initialize(ID3D12Device* device, uint32_t width, uint32_t height) {
     const uint64_t pixels = uint64_t{session->width} * session->height;
@@ -204,9 +210,18 @@ struct Context {
     const auto& target = standalone_estimates[input.slot];
     if (target == nullptr || target->prepared != camera::FrameId{input.source_generation, input.source_sequence}) return false;
     target->prepared = {};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto run_start = target->timing.Active() ? xefg_stage_timing::Qpc() : 0;
+#endif
     if (!target->session->RunQueued(target->binding)) return false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto run_end = run_start != 0 ? xefg_stage_timing::Qpc() : 0;
+#endif
     ID3D12CommandList* lists[]{target->convert.Get()};
     current_depth->queue->ExecuteCommandLists(1, lists);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    target->timing.RecordCpu(run_start, run_end);
+#endif
     *result = {.motion = outputs[input.slot].motion.texture.Get(), .depth = target->depth.texture.Get(),
                .reference_sequence = target->reference_sequence};
     return true;
@@ -644,6 +659,12 @@ struct Context {
     }
   }
   void Commit(const SubmittedDx12& submitted) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (standalone_estimates[submitted.slot] != nullptr) {
+      standalone_estimates[submitted.slot]->timing.Submitted(
+          submitted.fence, submitted.value, submitted.source_generation, submitted.source_sequence);
+    }
+#endif
     if (camera_gather != nullptr) {
       const auto i = submitted.slot % camera::D3D12Gather::SLOT_COUNT;
       const camera::FrameId actual{submitted.source_generation, submitted.source_sequence};
@@ -1142,6 +1163,12 @@ struct Context {
       if (current_estimate != nullptr && SUCCEEDED(current_estimate->allocator->Reset())
           && SUCCEEDED(current_estimate->convert->Reset(current_estimate->allocator.Get(), nullptr))) {
         auto* const conversion = current_estimate->convert.Get();
+#if defined(NR_NEXUS_DEV_CONTROL)
+        current_estimate->timing.Start(device.Get(), current_depth->queue.Get(),
+            {.group = 1, .epoch = input.source_generation, .sequence = input.source_sequence,
+             .reference_sequence = sequence}, 3);
+        current_estimate->timing.Mark(conversion, 1);
+#endif
         bind(12, 6);
         input.commands->Dispatch((current_estimate->session->width + 7) / 8,
                                  (current_estimate->session->height + 7) / 8, 1);
@@ -1158,6 +1185,10 @@ struct Context {
         current_estimate->depth.Transition(conversion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         std::swap(raw_depth.Transition.StateBefore, raw_depth.Transition.StateAfter);
         conversion->ResourceBarrier(1, &raw_depth);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        current_estimate->timing.Mark(conversion, 2);
+        current_estimate->timing.Resolve(conversion);
+#endif
         if (SUCCEEDED(conversion->Close())) {
           current_estimate->prepared = {input.source_generation, input.source_sequence};
           current_estimate->reference_sequence = sequence;
@@ -1301,6 +1332,12 @@ struct Context {
                             && (requested_anchor == 0 || sequence - requested_anchor >= (depth_support_low ? 4u : 14u)),
                         std::memory_order_relaxed);
     receipts[input.slot] = *result;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (current_estimate != nullptr && current_estimate->prepared == camera::FrameId{generation, sequence}) {
+      // This list executes before the model and the conversion resolves its timestamps.
+      current_estimate->timing.Mark(input.commands, 0);
+    }
+#endif
     return result->result;
   }
 };

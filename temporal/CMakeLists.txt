@@ -35,6 +35,10 @@ target_include_directories(nexus_temporal_vk_vendor SYSTEM PRIVATE "${vulkan_sta
 add_library(nexus_temporal SHARED backend.cpp vk_sdk.cpp $<TARGET_OBJECTS:nexus_temporal_vk_vendor>)
 set_property(TARGET nexus_temporal PROPERTY MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
 target_compile_definitions(nexus_temporal PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+if(NR_NEXUS_DEV_CONTROL)
+  target_compile_definitions(nexus_temporal PRIVATE NR_NEXUS_DEV_CONTROL=1)
+  target_link_libraries(nexus_temporal PRIVATE advapi32)
+endif()
 target_compile_options(nexus_temporal PRIVATE /W4 /utf-8)
 target_include_directories(nexus_temporal SYSTEM PRIVATE "${ffx}/include" "${vulkan_stage}" "${vk_swapchain}"
   "${NEXUS_TEMPORAL_DEPENDENCIES}/fidelityfx-v1.1.4/ffx-api/include"

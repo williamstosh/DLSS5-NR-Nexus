@@ -1,0 +1,230 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+
+#include <windows.h>
+#include <d3d12.h>
+#include <TraceLoggingProvider.h>
+#include <wrl/client.h>
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+
+namespace renodx::addons::dlss5::temporal_backend::xefg_stage_timing {
+
+namespace internal {
+
+inline TraceLoggingHProvider Provider() noexcept {
+  TRACELOGGING_DEFINE_PROVIDER_STORAGE(
+      provider, "NRNexusXeFGGpu",
+      (0xc00e8f13, 0xa380, 0x4f1c, 0xb7, 0x63, 0x76, 0x5f, 0x85, 0x2b, 0x4e, 0x1f));
+  struct Registration {
+    Registration() noexcept { TraceLoggingRegister(&provider); }
+    ~Registration() { TraceLoggingUnregister(&provider); }
+  };
+  static const Registration registration;
+  return &provider;
+}
+
+}  // namespace internal
+
+inline bool Enabled() noexcept {
+  return TraceLoggingProviderEnabled(internal::Provider(), 5, 0);
+}
+
+inline uint64_t Qpc() noexcept {
+  LARGE_INTEGER now{};
+  QueryPerformanceCounter(&now);
+  return static_cast<uint64_t>(now.QuadPart);
+}
+
+struct Identity {
+  uint32_t group = 0;
+  uint64_t epoch = 0;
+  uint64_t sequence = 0;
+  uint64_t reference_sequence = 0;
+  uint64_t color_version = 0;
+  uint64_t guide_fence = 0;
+  uint64_t guide_fence_value = 0;
+  uint64_t slot_wait_begin_cpu_qpc = 0;
+  uint64_t slot_wait_end_cpu_qpc = 0;
+  uint64_t xell_sleep_count = 0;
+  uint32_t present_id = 0;
+  uint32_t xell_mode_valid = 0;
+  uint32_t xell_min_us = 0;
+};
+
+class Sample {
+ public:
+  Sample() = default;
+  Sample(const Sample&) = delete;
+  Sample& operator=(const Sample&) = delete;
+  Sample(Sample&&) noexcept = default;
+  Sample& operator=(Sample&&) noexcept = default;
+
+  void Start(ID3D12Device* device, ID3D12CommandQueue* queue, Identity identity, uint32_t count) noexcept {
+    active_ = false;
+    const bool enabled = Enabled();
+    if (fence_ != nullptr) {
+      const auto completed = fence_->GetCompletedValue();
+      if (completed < fence_value_) return;
+      if (completed != UINT64_MAX && enabled && emit_pending_) {
+        const D3D12_RANGE read_range{0, count_ * sizeof(uint64_t)};
+        void* data = nullptr;
+        if (SUCCEEDED(readback_->Map(0, &read_range, &data))) {
+          std::array<uint64_t, 4> gpu{};
+          std::memcpy(gpu.data(), data, read_range.End);
+          const D3D12_RANGE no_writes{0, 0};
+          readback_->Unmap(0, &no_writes);
+          TraceLoggingWrite(
+              internal::Provider(), "FrameGpuStages", TraceLoggingLevel(5),
+              TraceLoggingUInt64(identity_.epoch, "Epoch"),
+              TraceLoggingUInt64(identity_.sequence, "Sequence"),
+              TraceLoggingUInt64(identity_.reference_sequence, "ReferenceSequence"),
+              TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue_.Get()), "Queue"),
+              TraceLoggingUInt64(reinterpret_cast<uintptr_t>(fence_.Get()), "Fence"),
+              TraceLoggingUInt64(fence_value_, "FenceValue"),
+              TraceLoggingUInt64(frequency_, "Frequency"),
+              TraceLoggingUInt64(cpu_calibration_, "CpuCalibration"),
+              TraceLoggingUInt64(gpu_calibration_, "GpuCalibration"),
+              TraceLoggingUInt64(submit_cpu_qpc_, "SubmitCpuQpc"),
+              TraceLoggingUInt64(return_cpu_qpc_, "ReturnCpuQpc"),
+              TraceLoggingUInt64(gpu[0], "Gpu0"),
+              TraceLoggingUInt64(gpu[1], "Gpu1"),
+              TraceLoggingUInt64(gpu[2], "Gpu2"),
+              TraceLoggingUInt64(gpu[3], "Gpu3"),
+              TraceLoggingUInt64(identity_.color_version, "ColorVersion"),
+              TraceLoggingUInt64(identity_.guide_fence, "GuideFence"),
+              TraceLoggingUInt64(identity_.guide_fence_value, "GuideFenceValue"),
+              TraceLoggingUInt64(identity_.slot_wait_begin_cpu_qpc, "SlotWaitBeginCpuQpc"),
+              TraceLoggingUInt64(identity_.slot_wait_end_cpu_qpc, "SlotWaitEndCpuQpc"),
+              TraceLoggingUInt64(identity_.xell_sleep_count, "XeLLSleepCount"),
+              TraceLoggingUInt32(identity_.group, "StageGroup"),
+              TraceLoggingUInt32(identity_.present_id, "PresentId"),
+              TraceLoggingUInt32(identity_.xell_mode_valid, "XeLLModeValid"),
+              TraceLoggingUInt32(identity_.xell_min_us, "XeLLMinUs"));
+        }
+      }
+      fence_.Reset();
+      if (completed == UINT64_MAX) return;
+    }
+
+    if (queue_ != nullptr && (!enabled || queue_.Get() != queue)) {
+      queue_.Reset();
+      queries_.Reset();
+      readback_.Reset();
+      calibration_qpc_ = 0;
+    }
+    if (!enabled || device == nullptr || queue == nullptr || count < 3 || count > 4) return;
+
+    static const uint64_t calibration_period = []() noexcept {
+      LARGE_INTEGER frequency{};
+      QueryPerformanceFrequency(&frequency);
+      return static_cast<uint64_t>(frequency.QuadPart);
+    }();
+    const auto now = Qpc();
+    if (queue_ == nullptr) {
+      queue_ = queue;
+    }
+    if (calibration_qpc_ == 0 || now - calibration_qpc_ >= calibration_period) {
+      calibration_qpc_ = now;
+      if (FAILED(queue->GetTimestampFrequency(&frequency_))
+          || FAILED(queue->GetClockCalibration(&gpu_calibration_, &cpu_calibration_))) {
+        frequency_ = 0;
+      }
+    }
+    if (frequency_ == 0) return;
+
+    if (queries_ == nullptr || count_ != count) {
+      Microsoft::WRL::ComPtr<ID3D12QueryHeap> queries;
+      const D3D12_QUERY_HEAP_DESC query_desc{.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP, .Count = count};
+      if (FAILED(device->CreateQueryHeap(&query_desc, IID_PPV_ARGS(&queries)))) return;
+
+      Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_READBACK};
+      const D3D12_RESOURCE_DESC readback_desc{
+          .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+          .Width = count * sizeof(uint64_t),
+          .Height = 1,
+          .DepthOrArraySize = 1,
+          .MipLevels = 1,
+          .SampleDesc = {.Count = 1},
+          .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+      };
+      if (FAILED(device->CreateCommittedResource(
+              &heap, D3D12_HEAP_FLAG_NONE, &readback_desc, D3D12_RESOURCE_STATE_COPY_DEST,
+              nullptr, IID_PPV_ARGS(&readback)))) return;
+      queries_.Swap(queries);
+      readback_.Swap(readback);
+      count_ = count;
+    }
+
+    identity_ = identity;
+    marked_ = 0;
+    resolved_ = false;
+    submit_cpu_qpc_ = 0;
+    return_cpu_qpc_ = 0;
+    active_ = true;
+  }
+
+  bool Active() const noexcept { return active_; }
+
+  void Mark(ID3D12GraphicsCommandList* commands, uint32_t index) noexcept {
+    if (!active_ || commands == nullptr || index >= count_) return;
+    const uint32_t bit = 1u << index;
+    if ((marked_ & bit) != 0) return;
+    commands->EndQuery(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index);
+    marked_ |= bit;
+  }
+
+  void Resolve(ID3D12GraphicsCommandList* commands) noexcept {
+    if (!active_ || resolved_ || commands == nullptr) return;
+    // The model's Gpu0 is recorded later on the guide list, which executes first.
+    const uint32_t required = (count_ == 3 ? 0b110u : 0b1111u);
+    if ((marked_ & required) != required) return;
+    commands->ResolveQueryData(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, count_, readback_.Get(), 0);
+    resolved_ = true;
+  }
+
+  void RecordCpu(uint64_t before, uint64_t after) noexcept {
+    if (!active_) return;
+    submit_cpu_qpc_ = before;
+    return_cpu_qpc_ = after;
+  }
+
+  void Submitted(ID3D12Fence* fence, uint64_t value, uint64_t epoch, uint64_t sequence) noexcept {
+    if (!active_ || identity_.epoch != epoch || identity_.sequence != sequence) return;
+    active_ = false;
+    if (marked_ == 0 || fence == nullptr || value == 0) return;
+    // Partial recordings also used the query heap and must retire on the slot fence.
+    fence_ = fence;
+    fence_value_ = value;
+    emit_pending_ = resolved_ && (marked_ == (1u << count_) - 1u)
+                    && submit_cpu_qpc_ != 0 && return_cpu_qpc_ >= submit_cpu_qpc_;
+  }
+
+ private:
+  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
+  Microsoft::WRL::ComPtr<ID3D12QueryHeap> queries_;
+  Microsoft::WRL::ComPtr<ID3D12Resource> readback_;
+  Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
+  Identity identity_;
+  uint64_t fence_value_ = 0;
+  uint64_t calibration_qpc_ = 0;
+  uint64_t frequency_ = 0;
+  uint64_t cpu_calibration_ = 0;
+  uint64_t gpu_calibration_ = 0;
+  uint64_t submit_cpu_qpc_ = 0;
+  uint64_t return_cpu_qpc_ = 0;
+  uint32_t count_ = 0;
+  uint32_t marked_ = 0;
+  bool active_ = false;
+  bool resolved_ = false;
+  bool emit_pending_ = false;
+};
+
+}  // namespace renodx::addons::dlss5::temporal_backend::xefg_stage_timing
+
+#endif  // defined(NR_NEXUS_DEV_CONTROL)
