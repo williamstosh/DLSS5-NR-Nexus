@@ -113,8 +113,13 @@ float HqReprojectionError(float2 uv, float2 axis, float4 centers, float3 current
   return SurfaceColorPenalty(current_center, old_center) + (0.45 * center_error + 0.7 * gradient_error) / brightness;
 }
 
+bool HqSameDepth(float reference, float2 uv) {
+  const float sample = NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0);
+  return abs(reference - sample) <= 0.08 * max(0.01, max(abs(reference), abs(sample)));
+}
+
 bool HqContextSupports(float2 uv, float2 spacing, float4 centers, float3 reference_color,
-                       float2 regular_motion, float2 candidate_motion) {
+                       float native_depth, float2 regular_motion, float2 candidate_motion) {
   float regular_cost = 0.0;
   float candidate_cost = 0.0;
   uint support = 0;
@@ -127,6 +132,9 @@ bool HqContextSupports(float2 uv, float2 spacing, float4 centers, float3 referen
         || any(max(current_uv, max(regular_uv, candidate_uv)) > centers.zw)) continue;
     const float3 current = CurrentSource.SampleLevel(LinearClamp, current_uv, 0).rgb;
     if (SurfaceColorPenalty(reference_color, current) > 0.065) continue;
+    if (has_native_depth != 0) {
+      if (!HqSameDepth(native_depth, current_uv)) continue;
+    }
     const float3 regular = PreviousSource.SampleLevel(LinearClamp, regular_uv, 0).rgb;
     const float3 candidate = PreviousSource.SampleLevel(LinearClamp, candidate_uv, 0).rgb;
     const float scale = max(0.1, dot(abs(current), 1.0 / 3.0));
@@ -142,11 +150,6 @@ bool HqContextSupports(float2 uv, float2 spacing, float4 centers, float3 referen
 }
 
 static const int kHqBandProbeStep = 4;
-
-bool HqSameDepth(float reference, float2 uv) {
-  const float sample = NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0);
-  return abs(reference - sample) <= 0.08 * max(0.01, max(abs(reference), abs(sample)));
-}
 
 float HqBandColorError(float3 reference, float3 sample) {
   const float signal = max(0.1, dot(abs(reference) + abs(sample), 1.0 / 3.0));
@@ -271,8 +274,8 @@ bool FindHqThinMotion(float2 uv, float2 source_texel, float2 block_pixels, float
   return false;
 }
 
-float2 DensifyHqMotion(float2 uv, float2 local_uv, float2 regular_vector, float native_depth,
-                       float2 source_texel, inout float best_error) {
+float2 DensifyHqMotion(float2 uv, float2 local_uv, float2 regular_vector, float2 coarse_alternative,
+                       float native_depth, float2 source_texel, inout float best_error) {
   const float2 analysis_size = float2(analysis_width, analysis_height);
   const float2 analysis_to_source_uv = source_visible.xy / analysis_size;
   const float4 centers = float4(source_visible.zw + 0.5 * source_texel,
@@ -290,6 +293,12 @@ float2 DensifyHqMotion(float2 uv, float2 local_uv, float2 regular_vector, float 
   const float current_signal = dot(abs(current_center), 1.0 / 3.0);
   const float current_range = 4.0 * DetailContrast(current_patch);
   const float2 regular_motion = f16tof32(f32tof16(regular_vector * source_visible.xy));
+  const float2 alternative_motion = f16tof32(f32tof16(coarse_alternative * source_visible.xy));
+  const float2 context_spacing = min(16.0 * analysis_to_source_uv, 64.0 * source_texel);
+  const float2 alternative_gap = abs(alternative_motion - regular_motion);
+  // The regular runner-up is useful only within the area checked below.
+  const bool distinct_alternative = any(alternative_gap > 4.0 * analysis_to_source_uv)
+      && all(alternative_gap <= context_spacing);
   const float regular_error = HqReprojectionError(
       uv + regular_motion, axis, centers, current_center, current_before, current_after);
   // A short regular vector can hit the right band at the wrong point. A
@@ -385,7 +394,7 @@ float2 DensifyHqMotion(float2 uv, float2 local_uv, float2 regular_vector, float 
       best_context = context;
     }
   }
-  if (best_rank == 1e10 && !ambiguous && context_quality == 0.0) return regular_motion;
+  if (best_rank == 1e10 && !ambiguous && context_quality == 0.0 && !distinct_alternative) return regular_motion;
 
   // A matching seed center can sit across a thin surface. Check out to half
   // a seed cell in both directions, as well as the near taps, before using it.
@@ -399,14 +408,26 @@ float2 DensifyHqMotion(float2 uv, float2 local_uv, float2 regular_vector, float 
       if (SurfaceColorPenalty(current_center, outer) > 0.065) return regular_motion;
     }
   }
+  // Near taps alone can mistake a different period for a better match.
   if (best_rank == 1e10) {
-    // Equal-looking local patches need spatial evidence that separates the
-    // periods. Reproject the same wider taps with both stored vectors.
-    const float2 context_spacing = min(16.0 * analysis_to_source_uv, 64.0 * source_texel);
     if (context_quality > 0.0
-        && HqContextSupports(uv, context_spacing, centers, current_center, regular_motion, context_motion)) {
+        && HqContextSupports(uv, context_spacing, centers, current_center, native_depth, regular_motion, context_motion)) {
       best_error = context_error + 0.03 * (1.0 - context_quality);
       return context_motion;
+    }
+  } else if (any(abs(best_motion - regular_motion) > 4.0 * analysis_to_source_uv)
+             && !HqContextSupports(uv, context_spacing, centers, current_center, native_depth, regular_motion, best_motion)) {
+    best_rank = 1e10;
+  }
+  if (best_rank == 1e10) {
+    if (distinct_alternative
+        && HqContextSupports(uv, context_spacing, centers, current_center, native_depth, regular_motion, alternative_motion)) {
+      const float error = HqReprojectionError(
+          uv + alternative_motion, axis, centers, current_center, current_before, current_after);
+      if (error <= 0.10) {
+        best_error = error;
+        return alternative_motion;
+      }
     }
     if (ambiguous) best_error = max(best_error, 0.20);
     return regular_motion;
@@ -675,6 +696,11 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
   const float relative_contrast = max(abs(current_gradient.x) + abs(current_gradient.y), 0.02);
   float best_error = 1e10;
   float2 vector = 0.0;
+#if defined(NR_NEXUS_AMD_FLOW_HQ)
+  // Retain the best distinct coarse candidate for the wider source check.
+  float alternative_error = 1e10;
+  float2 coarse_alternative = 0.0;
+#endif
   const int2 cell_flow = Flow.Load(int3(cell, 0));
   int lowest_cell_offset = 3;
   bool competing_flow = false;
@@ -712,6 +738,17 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       const float error = 0.65 * luminance_error + 0.25 * structure_error
           + depth_difference * 0.2 + 0.004 * offset
           + SurfaceColorPenalty(current_sample.rgb, old_sample.rgb);
+#if defined(NR_NEXUS_AMD_FLOW_HQ)
+      if (any(candidate != vector)) {
+        if (error < best_error) {
+          alternative_error = best_error;
+          coarse_alternative = vector;
+        } else if (error < alternative_error) {
+          alternative_error = error;
+          coarse_alternative = candidate;
+        }
+      }
+#endif
       if (error < best_error) { best_error = error; vector = candidate; }
     }
   }
@@ -826,7 +863,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     }
   }
 #if defined(NR_NEXUS_AMD_FLOW_HQ)
-  const float2 stored_motion = DensifyHqMotion(uv, local_uv, vector, native_depth, source_texel, best_error);
+  const float2 stored_motion = DensifyHqMotion(uv, local_uv, vector,
+      (alternative_error < 1e10 ? coarse_alternative : vector), native_depth, source_texel, best_error);
 #else
   const float2 stored_motion = vector * source_visible.xy;
 #endif
