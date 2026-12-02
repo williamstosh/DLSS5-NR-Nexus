@@ -2071,9 +2071,18 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
 inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneXeFGWindowFunctions{
     .create = &CreateStandaloneXeFG,
     .prepare = +[](void* context, const temporal_backend::WindowFrameDx12* frame, temporal_backend::WindowReceiptDx12* receipt) noexcept {
-      temporal_backend::standalone_xefg_present::ApplySettings(context, RequestedStandaloneXeFGSettings());
-      const auto result = temporal_backend::standalone_xefg_present::Prepare(context, frame, receipt);
-      RememberStandaloneXeFGSettings(context);
+      using temporal_backend::WindowResult;
+      using temporal_backend::standalone_xefg::SettingState;
+      const auto settings = temporal_backend::standalone_xefg_present::ApplySettings(context, RequestedStandaloneXeFGSettings());
+      bool replaced_pending;
+      const auto result = temporal_backend::standalone_xefg_present::Prepare(context, frame, receipt, &replaced_pending);
+      // Keep the first Prepare after count invalidation visible. A steady
+      // frame replaces the mirror once, with its own SDK status after Present.
+      if (result != WindowResult::READY || replaced_pending || !settings.last_sdk_count_valid
+          || settings.interpolation_state != SettingState::APPLIED
+          || settings.xell_state != SettingState::APPLIED) {
+        RememberStandaloneXeFGSettings(context);
+      }
       return result;
     },
     .disable = &temporal_backend::standalone_xefg_present::Disable,

@@ -263,7 +263,11 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
   }
 }
 
-inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowReceiptDx12* receipt) noexcept {
+inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowReceiptDx12* receipt,
+                            bool* replaced_pending = nullptr) noexcept {
+  if (replaced_pending != nullptr) {
+    *replaced_pending = false;
+  }
   if (context == nullptr || frame == nullptr || receipt == nullptr) return WindowResult::INVALID_INPUT;
   auto& owner = *static_cast<Owner*>(context);
   std::unique_lock lock(owner.mutex);
@@ -277,6 +281,9 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
       *receipt = {};
       owner.prepare_failure = E_FAIL;
       return WindowResult::FAILED;
+    }
+    if (replaced_pending != nullptr) {
+      *replaced_pending = true;
     }
   }
   if (owner.next_present_id == 0) {
