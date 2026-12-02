@@ -13,7 +13,7 @@ inline Json last_receipt;
 inline bool Allowed(std::string_view key) {
   constexpr std::string_view base[] = {
       "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
-      kSetMissingDepthPolicy.key,
+      kSetMissingDepthPolicy.key, kSetAmdFlowRefinement.key,
       "NRAdaptiveEnabled", "NRAdaptiveTargetFPS", "NRAdaptiveMinScale", "NRAdaptiveLevelCount", "NRAdaptiveLimitedResidency",
       presets::ADAPTIVE_RESOURCE_STRATEGY_KEY,
       "NRControlMaskEnabled",

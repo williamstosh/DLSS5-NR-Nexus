@@ -474,6 +474,20 @@
   rate::DestroyPresentOutput(secondary_swapchain);
   rate::ReleaseXeFGOutput(sdk_output);
   check(set("EnableHooks", 0)["reason"] == "invalid_setting", "startup hook policy stays outside the control whitelist");
+  {
+    const auto previous = runtime::amd_flow_refinement.load();
+    const auto next = (previous == 0u ? 1u : 0u);
+    const auto set_refinement = set("NRAmdFlowRefinement", next);
+    check(set_refinement["ok"] && set_refinement["changes"].size() == 1
+              && set_refinement["state"]["settings"]["NRAmdFlowRefinement"] == next
+              && runtime::amd_flow_refinement.load() == next,
+        "AMD refinement uses the persisted setting and exposes the applied request");
+    check(set("NRAmdFlowRefinement", 2u)["reason"] == "invalid_value"
+              && runtime::amd_flow_refinement.load() == next,
+        "asynchronous completion cannot be requested as an AMD refinement setting");
+    check(set("NRAmdFlowRefinement", previous)["ok"] && runtime::amd_flow_refinement.load() == previous,
+        "AMD refinement restores the previous request");
+  }
   check(set("NREditReuse", 1)["reason"] == "invalid_value", "x2 requires a JSON boolean");
   {
     const bool previous = runtime::edit_reuse_enabled.load();
