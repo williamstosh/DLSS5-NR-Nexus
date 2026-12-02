@@ -63,7 +63,7 @@ inline Json Snapshot() {
   Json settings = Json::object();
   for (const auto& group : kSettingSections) {
     for (const auto* setting : group) {
-      if (setting != &kSetMissingDepthPolicy && Allowed(setting->key)) {
+      if (setting != &kSetMissingDepthPolicy && setting != &kSetAmdFlowRefinement && Allowed(setting->key)) {
         settings[setting->key] = preset_ui::ReadSetting(setting->key);
       }
     }
@@ -830,8 +830,12 @@ inline Json Execute(const Json& request) {
     } else {
       response["state"] = Snapshot();
       if (response["state"].value("available", false)) {
-        if (*operation == "set" && request.contains("key") && request["key"] == kSetMissingDepthPolicy.key) {
-          response["state"]["settings"][kSetMissingDepthPolicy.key] = preset_ui::ReadSetting(kSetMissingDepthPolicy.key);
+        if (*operation == "set" && request.contains("key")) {
+          const auto& requested_key = request["key"];
+          if (requested_key == kSetMissingDepthPolicy.key || requested_key == kSetAmdFlowRefinement.key) {
+            const auto& key = requested_key.get_ref<const std::string&>();
+            response["state"]["settings"][key] = preset_ui::ReadSetting(key);
+          }
         }
         // Status can contain both the current state and this cached receipt.
         // Keep bounded events in the current status, rather than duplicating

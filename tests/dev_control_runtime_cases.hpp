@@ -482,6 +482,8 @@
               && set_refinement["state"]["settings"]["NRAmdFlowRefinement"] == next
               && runtime::amd_flow_refinement.load() == next,
         "AMD refinement uses the persisted setting and exposes the applied request");
+    check(!control::Snapshot()["settings"].contains("NRAmdFlowRefinement"),
+        "AMD refinement is reported only in its request receipt to preserve the bounded status payload");
     check(set("NRAmdFlowRefinement", 2u)["reason"] == "invalid_value"
               && runtime::amd_flow_refinement.load() == next,
         "asynchronous completion cannot be requested as an AMD refinement setting");
