@@ -532,6 +532,12 @@ inline void InvalidateNativeSubmission(ID3D12CommandQueue* queue) noexcept {
 
 inline void Install() {
   if (internal::events_installed) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  // Isolate generic capture from the virtual-camera path in a DEV comparison.
+  bool skip_observer = false;
+  if (reshade::get_config_value(nullptr, "RenoDX.DLSS5", "NRDevXeFGSkipCameraObserver", skip_observer)
+      && skip_observer) return;
+#endif
 #define NR_NEXUS_CAMERA_REGISTER(event, callback) reshade::register_event<reshade::addon_event::event>(&internal::callback);
   NR_NEXUS_STANDALONE_CAMERA_EVENTS(NR_NEXUS_CAMERA_REGISTER)
 #undef NR_NEXUS_CAMERA_REGISTER
