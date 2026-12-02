@@ -392,6 +392,12 @@ enum HistoryResetReason : uint32_t {
 // the original single-pass NR feature; slots 1..kMaxNrPasses-1 exist only
 // while NR stacking is enabled.
 struct NrFeatureSlot {
+  struct DepthReadLayout {
+    uint32_t x, y, width, height;
+    bool inverted;
+    bool operator==(const DepthReadLayout&) const = default;
+  };
+
   NVSDK_NGX_Handle* handle = nullptr;
   NVSDK_NGX_Parameter* parameters = nullptr;
   DestroyParametersFn destroy_parameters = nullptr;
@@ -403,6 +409,7 @@ struct NrFeatureSlot {
   std::shared_ptr<submission::RecordingStatus> fallback_recording;
   bool control_mask_bound = false;
   bool jitter_bound = false;
+  std::optional<DepthReadLayout> depth_read_layout;
   uint8_t nr_hdr_mode = 0;  // hdr_mode the NR feature was created with
   uint32_t nr_create_flags = 0;  // effective flags sent when this handle was created
   uint32_t nr_preset = 0;  // Resolved creation request, not a runtime confirmation.
@@ -10033,6 +10040,14 @@ inline void ClearControlMaskBinding(NrFeatureSlot& slot) {
   slot.control_mask_bound = false;
 }
 
+inline bool ResolveDepthInverted(uint32_t create_flags) {
+  const uint32_t mode = depth_mode.load();
+  if (mode == 1) return false;
+  if (mode == 2) return true;
+  return (create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
+}
+
+// Shared with Vulkan for the evaluate parameters that do not name a resource.
 inline void SetModelParameters(NrFeatureSlot& slot, uint32_t slot_index,
                                uint64_t chain_reset_epoch, uint32_t create_flags,
                                int32_t frame_reset, bool frame_ui_correction,
@@ -10050,7 +10065,8 @@ inline void SetEvaluationParameters(
     uint32_t output_width,
     uint32_t output_height,
     bool bind_control_mask = false,
-    uint32_t control_mask_blend = 0) {
+    uint32_t control_mask_blend = 0,
+    bool track_depth_layout = false) {
   NVSDK_NGX_Parameter* parameters = slot.parameters;
   parameters->Set("DLSSNR.Color", resources.proxy);
   parameters->Set("DLSSNR.Output", resources.nr_output);
@@ -10127,19 +10143,23 @@ inline void SetEvaluationParameters(
     NVSDK_NGX_Parameter_SetF(parameters, "DLSSNR.JitterOffsetY", (frame.has_jitter ? frame.jitter_y : 0.f));
     slot.jitter_bound = frame.has_jitter;
   }
+  auto depth_inverted = frame.synthetic_depth_inverted;
+  if (track_depth_layout) {
+    if (!depth_inverted.has_value()) {
+      depth_inverted = ResolveDepthInverted(frame.create_flags);
+    }
+    const NrFeatureSlot::DepthReadLayout layout{.x = frame.depth_x, .y = frame.depth_y,
+        .width = frame.DepthWidth(), .height = frame.DepthHeight(), .inverted = *depth_inverted};
+    if (slot.depth_read_layout && *slot.depth_read_layout != layout) {
+      slot.pending_reset = true;
+      slot.pending_reset_reasons |= kResetSourceChange;
+    }
+    slot.depth_read_layout = layout;
+  } else {
+    slot.depth_read_layout.reset();
+  }
   SetModelParameters(slot, slot_index, chain_reset_epoch, frame.create_flags,
-                     frame.frame_reset, frame.ui_correction, frame.diagnostic_model_ui, frame.synthetic_depth_inverted);
-}
-
-// The depth convention, the reset and the model steering of one evaluate:
-// the half of the evaluate block that names no resource, shared by the
-// D3D12 after path (SetEvaluationParameters) and the Vulkan one
-// (vulkan_path.hpp), so both send the Look section the same way.
-inline bool ResolveDepthInverted(uint32_t create_flags) {
-  const uint32_t mode = depth_mode.load();
-  if (mode == 1) return false;
-  if (mode == 2) return true;
-  return (create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
+                     frame.frame_reset, frame.ui_correction, frame.diagnostic_model_ui, depth_inverted);
 }
 
 struct EffectiveModelSteering {
@@ -17888,7 +17908,8 @@ inline bool RecordInline(
           feature_out_width,
           feature_out_height,
           pass_control_mask_eligible,
-          mask_blend);
+          mask_blend,
+          present != nullptr);
       if (measure_mask_settings) {
         adaptive.session->ObserveMaskSettings(adaptive.role, group.begin + pass, mask_measurement_identity, SteadyNowNs());
       }
@@ -26085,8 +26106,11 @@ inline bool ProcessModuleSetChanged() {
 // Path B: the D3D11 NGX detours and the Direct3D 11 bridge.
 inline void ObserveTemporalGuideSources(std::span<const NVSDK_NGX_Handle* const> handles,
     uint8_t* previous_sources, uint8_t sources) {
-  if (*previous_sources == sources) return;
-  *previous_sources = sources;
+  constexpr uint8_t motion_sources = 1u | 4u;
+  const auto previous = std::exchange(*previous_sources, sources);
+  // Evaluate checks the actual depth layout. An equivalent native image or
+  // resolved guide, including a fallback plane, can keep its depth history.
+  if ((previous & motion_sources) == (sources & motion_sources)) return;
   for (const auto* handle : handles) {
     if (const auto feature = features.find(handle); feature != features.end()) {
       for (auto& slot : feature->second.slots) {

@@ -5895,13 +5895,15 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
     target.workset_key = reinterpret_cast<const ID3D12Resource*>(&owner);
     target.output_state = NATIVE_INPUT_STATE;
     target.domain = renodx::addons::dlss5::present_restore_scope::Domain::FINAL_PRESENT;
-    const auto record = [&](bool neutral, int reset, const NVSDK_NGX_Handle* source = nullptr) {
+    const auto record = [&](bool neutral, int reset, const NVSDK_NGX_Handle* source = nullptr,
+                            ID3D12Resource* depth_override = nullptr) {
       const size_t index = (neutral ? 1 : 0);
       if (source != nullptr) {
         native::EvaluationStagePlan(source);
       }
       const auto source_plan_sequence = native::last_source_plan.sequence;
-      native::FillPresentBlock(&owner, color.Get(), guides[index * 2].Get(), guides[index * 2 + 1].Get(),
+      auto* depth = (depth_override != nullptr ? depth_override : guides[index * 2 + 1].Get());
+      native::FillPresentBlock(&owner, color.Get(), guides[index * 2].Get(), depth,
           contracts[index], 8, 8, 1.f, reset, neutral, source);
       target.diagnostic_source_generation = (source != nullptr ? contracts[index].source_generation : 0);
       target.diagnostic_source_feature = (source != nullptr ? contracts[index].source_feature : NVSDK_NGX_Feature_Reserved_Unknown);
@@ -6007,6 +6009,45 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
     Check(record(false, 0, other_source).output_ready && model_resets.back() == 1,
           "different real handles reset shared Present History even without a create generation");
     submit();
+
+    // Fill the same SDK view first with native D, then with the plane, and
+    // restore native D. The source bits move while M and the read layout stay.
+    auto plane = gpu.Texture(4, 4, DXGI_FORMAT_R32_FLOAT);
+    auto plane_upload = gpu.CreateTextureTransfer(plane.Get());
+    std::array<float, 4 * 4> plane_values;
+    plane_values.fill(0.5f);
+    gpu.Transition(plane.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    gpu.UploadTexture(plane.Get(), plane_upload, reinterpret_cast<const uint8_t*>(plane_values.data()),
+                      sizeof(plane_values), 4 * sizeof(float));
+    gpu.Transition(plane.Get(), D3D12_RESOURCE_STATE_COPY_DEST, NATIVE_INPUT_STATE);
+    submit();
+    uint8_t temporal_sources = 1u | 2u;
+    native::ObserveTemporalGuideSources(handles, &temporal_sources, 1u | 8u);
+    target.synthetic_depth_inverted = true;
+    target.temporal_depth_bound = true;
+    Check(record(false, 0, other_source, plane.Get()).output_ready && model_resets.back() == 0,
+          "equivalent depth-only plane substitution keeps actual Present NR History");
+    submit();
+    native::ObserveTemporalGuideSources(handles, &temporal_sources, 1u | 2u);
+    target.synthetic_depth_inverted.reset();
+    target.temporal_depth_bound = false;
+    Check(record(false, 0, other_source).output_ready && model_resets.back() == 0,
+          "native depth recovery keeps actual Present NR History");
+    submit();
+    target.synthetic_depth_inverted = false;
+    Check(record(false, 0, other_source).output_ready && model_resets.back() == 1,
+          "changing the bound SDK depth convention resets actual Present NR History");
+    submit();
+    target.synthetic_depth_inverted.reset();
+    Check(record(false, 0, other_source).output_ready && model_resets.back() == 1,
+          "restoring the bound SDK depth convention resets actual Present NR History");
+    submit();
+    native::ObserveTemporalGuideSources(handles, &temporal_sources, 4u | 2u);
+    Check(record(false, 0, other_source).output_ready && model_resets.back() == 1,
+          "changing the motion producer still resets actual Present NR History");
+    submit();
+    std::cout << "PASS equivalent depth-only transitions preserve Present NR History\n";
+
     for (uint32_t round = 0; round < 6; ++round) {
       native::ResetPresentStreamHistory(&owner);
       for (bool neutral : {true, false}) {
