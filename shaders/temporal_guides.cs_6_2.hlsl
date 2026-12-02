@@ -274,6 +274,8 @@ bool FindHqThinMotion(float2 uv, float2 source_texel, float2 block_pixels, float
   return false;
 }
 
+#include "amd_flow_closed_surface.hlsli"
+
 float2 DensifyHqMotion(float2 uv, float2 local_uv, float2 regular_vector, float2 coarse_alternative,
                        float native_depth, float2 source_texel, inout float best_error) {
   const float2 analysis_size = float2(analysis_width, analysis_height);
@@ -314,6 +316,13 @@ float2 DensifyHqMotion(float2 uv, float2 local_uv, float2 regular_vector, float2
       best_error = thin_error;
       return thin_motion;
     }
+  }
+  float2 closed_motion;
+  float closed_error;
+  if (TryHqClosedSurface(uv, source_texel, centers, native_depth, current_center, current_patch,
+                         regular_motion, closed_motion, closed_error)) {
+    best_error = max(0.035, closed_error);
+    return closed_motion;
   }
   const float noise_floor = 0.002;
   const float improvement_limit = min(regular_error - noise_floor, 0.8 * regular_error);
@@ -618,6 +627,20 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     }
     return;
   }
+#if defined(NR_NEXUS_AMD_FLOW_HQ)
+  // Edge padding participates in the barrier even when it writes no guide.
+  if (mode == 1 && warmed != 0 && has_native_motion == 0) {
+    if (group_index == 27u) {
+      hq_closed_mask = 0;
+      if ((cut_history & 0x0fu) == 0 && all(pixel < uint2(width, height))) {
+        uint source_width, source_height;
+        CurrentSource.GetDimensions(source_width, source_height);
+        PrepareHqClosedSurface((pixel + 0.5) / float2(width, height), 1.0 / float2(source_width, source_height));
+      }
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+#endif
   if (any(pixel >= uint2(width, height))) return;
   const float2 uv = (pixel + 0.5) / float2(width, height);
   const bool flow_ready = warmed != 0 && (cut_history & 0x0fu) == 0;
