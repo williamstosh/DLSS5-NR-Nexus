@@ -12,6 +12,11 @@ cbuffer SearchConstants : register(b0) {
   uint2 parent_extent;
   uint2 source_extent;
   uint restart_limit;
+  uint contour_pixel_limit;
+  uint has_native_depth;
+  uint budget_padding;
+  float4 source_visible;
+  float4 depth_view;
 };
 
 Texture2D<float4> CurrentAnalysis : register(t0);
@@ -20,12 +25,18 @@ Texture2D<float2> Pyramid : register(t2);
 Texture2D<float4> ParentPrimary : register(t3);
 Texture2D<float4> ParentSecondary : register(t4);
 Texture2D<uint> SceneChange : register(t5);
+Texture2D<float4> CurrentSource : register(t6);
+Texture2D<float4> PreviousSource : register(t7);
+Texture2D<float> NativeDepth : register(t8);
 RWTexture2D<float2> Lowpass : register(u0);
 RWTexture2D<float4> Primary : register(u1);
 RWTexture2D<float4> Secondary : register(u2);
-// The final dword of the 32-byte frame buffer is reserved.
 RWByteAddressBuffer RestartBudget : register(u3);
 SamplerState LinearClamp : register(s0);
+
+#include "temporal_analysis_color.hlsli"
+#include "amd_flow_contour_gate.hlsli"
+#include "amd_flow_contour_solve.hlsli"
 
 static const uint TAP_COUNT = 9;
 static const int COARSE_RADIUS = 8;
@@ -36,7 +47,8 @@ static const uint INVALID_KEY = 0xffffffffu;
 static const float INVALID_COST = 2.0;
 static const uint RESTART_REQUESTS_OFFSET = 0;
 static const uint RESTART_GATE_OFFSET = 4;
-static const uint GUIDE_DISPATCH_ARGS_OFFSET = 16;
+static const uint HIGH_DISPATCH_ARGUMENTS = 16;
+static const uint STANDARD_DISPATCH_ARGUMENTS = 28;
 
 static const int2 PYRAMID_OFFSETS[TAP_COUNT] = {
     int2(0, 0), int2(-1, -1), int2(0, -1), int2(1, -1), int2(-1, 0),
@@ -202,13 +214,40 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
     if (group_index != 0) return;
     if (mode == 3) {
       RestartBudget.Store(RESTART_REQUESTS_OFFSET, 0u);
+      RestartBudget.Store(CONTOUR_REQUESTS_OFFSET, 0u);
     } else {
-      const uint overflow = (RestartBudget.Load(RESTART_REQUESTS_OFFSET) > restart_limit ? 1u : 0u);
-      // The gate and mutually exclusive HQ/Standard indirect counts share
-      // the same dispatch dimensions. The host orders this after all levels.
-      RestartBudget.Store3(RESTART_GATE_OFFSET, uint3(overflow, 1u - overflow, overflow));
-      RestartBudget.Store3(GUIDE_DISPATCH_ARGS_OFFSET, uint3(output_extent, 1u));
+      const uint overflow = (RestartBudget.Load(RESTART_REQUESTS_OFFSET) > restart_limit
+          || RestartBudget.Load(CONTOUR_REQUESTS_OFFSET) > contour_pixel_limit ? 1u : 0u);
+      // The inactive pipeline receives no thread groups.
+      RestartBudget.Store(RESTART_GATE_OFFSET, overflow);
+      const uint3 groups = uint3(output_extent, 1u);
+      RestartBudget.Store3(HIGH_DISPATCH_ARGUMENTS, overflow == 0u ? groups : 0u);
+      RestartBudget.Store3(STANDARD_DISPATCH_ARGUMENTS, overflow != 0u ? groups : 0u);
     }
+    return;
+  }
+  if (mode == 5) {
+    // Each thread represents one final 8x8 guide tile. Charge the valid
+    // pixels that could use its contour before running the edge search.
+    if (RestartBudget.Load(RESTART_REQUESTS_OFFSET) > restart_limit) return;
+    const uint2 tile = dispatch_id.xy;
+    const uint2 origin = tile * 8u;
+    if (any(origin >= output_extent)) return;
+    const uint2 anchor = origin + 3u;
+    uint3 proposal = 0u;
+    if (all(anchor < output_extent) && (SceneChange.Load(int3(1, 0, 0)) & 0x0fu) == 0) {
+      const float2 uv = (anchor + 0.5) / float2(output_extent);
+      const float2 texel = 1.0 / float2(source_extent);
+      const HqContourGate gate = CheckHqContour(uv, texel, float2(analysis_extent));
+      if (gate.mask != 0u) {
+        const uint2 tile_extent = min(8u, output_extent - origin);
+        const uint guide_pixels = tile_extent.x * tile_extent.y;
+        uint prior;
+        RestartBudget.InterlockedAdd(CONTOUR_REQUESTS_OFFSET, guide_pixels, prior);
+        if (prior + guide_pixels <= contour_pixel_limit) proposal = SolveHqContour(gate, uv, texel);
+      }
+    }
+    RestartBudget.Store3(HqContourOffset(tile, output_extent), proposal);
     return;
   }
 

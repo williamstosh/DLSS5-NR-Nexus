@@ -20,7 +20,9 @@ struct AmdFlowPlan {
   uint64_t template_comparisons = 0;
   uint64_t base_template_comparisons = 0;
   uint64_t guide_pixels = 0;
+  uint64_t guide_tiles = 0;
   uint32_t restart_limit = 0;
+  uint32_t contour_pixel_limit = 0;
   AmdFlowFallback fallback = AmdFlowFallback::NONE;
 };
 
@@ -33,11 +35,14 @@ constexpr bool SupportsAmdFlowCrop(AnalysisExtent analysis, AnalysisExtent sourc
 
 inline constexpr uint64_t AMD_FLOW_TEMPLATE_COMPARISON_LIMIT = 48'000'000;
 inline constexpr uint32_t AMD_FLOW_RESTART_COMPARISONS = 8 * 9;
+inline constexpr uint32_t AMD_FLOW_CONTOUR_PIXEL_LIMIT = 1u << 20;
 
 constexpr AmdFlowPlan PlanAmdFlow(AnalysisExtent analysis, AnalysisExtent guide,
-                                 uint64_t comparison_limit = AMD_FLOW_TEMPLATE_COMPARISON_LIMIT) {
+                                 uint64_t comparison_limit = AMD_FLOW_TEMPLATE_COMPARISON_LIMIT,
+                                 uint32_t contour_pixel_limit = AMD_FLOW_CONTOUR_PIXEL_LIMIT) {
   // One complete guide write fits regardless of which algorithm the GPU
   // selects. Child restarts share the remaining template comparison budget.
+  // The contour pass charges eligible guide tiles separately before tracing.
   constexpr uint64_t max_guide_pixels = 8u * 1024u * 1024u;
   constexpr uint32_t full_search_extent = 19;  // 3 template taps across, plus 8 offsets on either side.
   AmdFlowPlan plan{};
@@ -75,6 +80,9 @@ constexpr AmdFlowPlan PlanAmdFlow(AnalysisExtent analysis, AnalysisExtent guide,
   }
   const uint64_t remaining = comparison_limit - plan.base_template_comparisons;
   plan.restart_limit = static_cast<uint32_t>(std::min(restart_windows, remaining / AMD_FLOW_RESTART_COMPARISONS));
+  const auto guide_tiles = divide(guide, 8);
+  plan.guide_tiles = uint64_t{guide_tiles.width} * guide_tiles.height;
+  plan.contour_pixel_limit = static_cast<uint32_t>(std::min<uint64_t>(plan.guide_pixels, contour_pixel_limit));
   return plan;
 }
 

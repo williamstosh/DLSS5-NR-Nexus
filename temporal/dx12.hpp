@@ -82,15 +82,15 @@ struct Surface {
 };
 
 struct AmdFlowWorkspace {
-  static constexpr uint32_t SEARCH_SRV_COUNT = 6;
+  static constexpr uint32_t SEARCH_SRV_COUNT = 9;
   static constexpr uint32_t SEARCH_UAV_COUNT = 3;
-  static constexpr uint32_t MAX_SEARCH_PASSES = 11;
+  static constexpr uint32_t MAX_SEARCH_PASSES = 12;
   // The first two dwords are the completed request count and overflow flag.
   // The remaining values are GPU-written indirect counts and dispatch arguments.
-  static constexpr uint64_t HIGH_COMMAND_COUNT = 8;
-  static constexpr uint64_t STANDARD_COMMAND_COUNT = 12;
-  static constexpr uint64_t GUIDE_DISPATCH_ARGUMENTS = 16;
-  static constexpr uint64_t BUDGET_BYTES = 32;
+  static constexpr uint64_t HIGH_DISPATCH_ARGUMENTS = 16;
+  static constexpr uint64_t STANDARD_DISPATCH_ARGUMENTS = HIGH_DISPATCH_ARGUMENTS + sizeof(D3D12_DISPATCH_ARGUMENTS);
+  static constexpr uint64_t BUDGET_BYTES = STANDARD_DISPATCH_ARGUMENTS + sizeof(D3D12_DISPATCH_ARGUMENTS);
+  static constexpr uint64_t CONTOUR_RECORD_BYTES = 3 * sizeof(uint32_t);
   static constexpr uint64_t BUDGET_COMPLETION_BYTES = 2 * sizeof(uint32_t);
 
   struct SearchConstants {
@@ -98,8 +98,11 @@ struct AmdFlowWorkspace {
     uint32_t mode = 0, level = 0, parent_step = 0, window_stride = 0;
     AnalysisExtent parent_extent, source_extent;
     uint32_t restart_limit = 0;
+    uint32_t contour_pixel_limit = 0;
+    uint32_t has_native_depth = 0, padding = 0;
+    std::array<float, 4> source_visible{}, depth_view{};
   };
-  static_assert(sizeof(SearchConstants) == 13 * sizeof(uint32_t));
+  static_assert(sizeof(SearchConstants) == 24 * sizeof(uint32_t));
   static_assert(sizeof(D3D12_DISPATCH_ARGUMENTS) == 3 * sizeof(uint32_t));
 
   AmdFlowPlan plan;
@@ -149,7 +152,7 @@ struct AmdFlowWorkspace {
         {.data = __amd_flow_search.data(), .size = __amd_flow_search.size()},
         search_root.GetAddressOf(), search_pipeline.GetAddressOf(), true);
     if (SUCCEEDED(status)) {
-      status = create_pipeline(21, 6, 36, {.data = __amd_flow_guides.data(), .size = __amd_flow_guides.size()},
+      status = create_pipeline(22, 6, 36, {.data = __amd_flow_guides.data(), .size = __amd_flow_guides.size()},
                                guides_root.GetAddressOf(), guides_pipeline.GetAddressOf());
     }
     if (SUCCEEDED(status)) {
@@ -161,7 +164,9 @@ struct AmdFlowWorkspace {
     if (FAILED(status)) {
       return (status == E_OUTOFMEMORY ? AmdFlowFallback::RESOURCES_UNAVAILABLE : AmdFlowFallback::SHADER_UNAVAILABLE);
     }
-    if (!budget.Create(device, BUDGET_BYTES)) return AmdFlowFallback::RESOURCES_UNAVAILABLE;
+    if (!budget.Create(device, BUDGET_BYTES + plan.guide_tiles * CONTOUR_RECORD_BYTES)) {
+      return AmdFlowFallback::RESOURCES_UNAVAILABLE;
+    }
     const D3D12_DESCRIPTOR_HEAP_DESC heap{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
         .NumDescriptors = RING_SIZE * MAX_SEARCH_PASSES * (SEARCH_SRV_COUNT + SEARCH_UAV_COUNT),
         .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
@@ -181,12 +186,15 @@ struct AmdFlowWorkspace {
   }
 
   void DispatchGuides(ID3D12GraphicsCommandList* commands, bool high_quality) const {
-    commands->ExecuteIndirect(guide_dispatch_signature.Get(), 1, budget.resource.Get(), GUIDE_DISPATCH_ARGUMENTS,
-                              budget.resource.Get(), high_quality ? HIGH_COMMAND_COUNT : STANDARD_COMMAND_COUNT);
+    // The unselected pipeline gets zero groups and cannot write guides.
+    commands->ExecuteIndirect(guide_dispatch_signature.Get(), 1, budget.resource.Get(),
+                              high_quality ? HIGH_DISPATCH_ARGUMENTS : STANDARD_DISPATCH_ARGUMENTS, nullptr, 0);
   }
 
   void Record(ID3D12Device* device, const FrameDx12& frame, uint32_t descriptor_size, AnalysisExtent guide,
-              ID3D12Resource* current, ID3D12Resource* previous, ID3D12Resource* scene) {
+              ID3D12Resource* current, ID3D12Resource* previous, ID3D12Resource* scene,
+              ID3D12Resource* current_source, ID3D12Resource* previous_source,
+              const std::array<float, 4>& visible, DXGI_FORMAT depth_format) {
     auto* commands = frame.commands;
     const auto transition_budget = [&](D3D12_RESOURCE_STATES next) {
       if (budget_state == next) return;
@@ -211,10 +219,15 @@ struct AmdFlowWorkspace {
     gpu.ptr += start;
     const auto dispatch = [&](const SearchConstants& settings, ID3D12Resource* luma, std::array<Surface, 2>* parent,
                                 const std::array<Surface*, SEARCH_UAV_COUNT>& destinations) {
+      const bool contour_pass = settings.mode == 5;
       const std::array sources{current, previous, luma, (parent != nullptr ? (*parent)[0].texture.Get() : nullptr),
-          (parent != nullptr ? (*parent)[1].texture.Get() : nullptr), scene};
-      constexpr std::array source_formats{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
-          DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_UINT};
+          (parent != nullptr ? (*parent)[1].texture.Get() : nullptr), scene,
+          (contour_pass ? current_source : nullptr), (contour_pass ? previous_source : nullptr),
+          (contour_pass ? frame.native_depth : nullptr)};
+      const auto source_format = (contour_pass ? current_source->GetDesc().Format : DXGI_FORMAT_R16G16B16A16_FLOAT);
+      const std::array source_formats{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+          DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_UINT,
+          source_format, source_format, depth_format};
       for (uint32_t index = 0; index < sources.size(); ++index) {
         const D3D12_SHADER_RESOURCE_VIEW_DESC view{.Format = source_formats[index],
             .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D, .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
@@ -234,14 +247,14 @@ struct AmdFlowWorkspace {
       commands->SetComputeRoot32BitConstants(0, sizeof(settings) / 4, &settings, 0);
       commands->SetComputeRootDescriptorTable(1, gpu);
       commands->SetComputeRootDescriptorTable(2, {gpu.ptr + SEARCH_SRV_COUNT * descriptor_size});
-      if (settings.mode >= 3) {
+      if (settings.mode == 3 || settings.mode == 4) {
         commands->Dispatch(1, 1, 1);
       } else {
-        const uint32_t windows_per_group = (settings.mode == 1 ? 1u : 8u);
+        const uint32_t windows_per_group = (settings.mode == 1 ? 1u : contour_pass ? 64u : 8u);
         commands->Dispatch((settings.output_extent.width + windows_per_group - 1) / windows_per_group,
                            (settings.output_extent.height + windows_per_group - 1) / windows_per_group, 1);
       }
-      if (settings.mode == 2 || settings.mode == 3) {
+      if (settings.mode == 2 || settings.mode == 3 || contour_pass) {
         const D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
                                              .UAV = {.pResource = budget.resource.Get()}};
         commands->ResourceBarrier(1, &barrier);
@@ -272,9 +285,17 @@ struct AmdFlowWorkspace {
                (index != 0 ? pyramid[index - 1].texture.Get() : nullptr), (coarse ? nullptr : &seeds[index + 1]),
                {nullptr, &seeds[index][0], &seeds[index][1]});
     }
+    const auto source_desc = current_source->GetDesc();
+    dispatch({.analysis_extent = analysis, .output_extent = guide, .mode = 5,
+              .source_extent = {static_cast<uint32_t>(source_desc.Width), source_desc.Height}, .restart_limit = plan.restart_limit,
+              .contour_pixel_limit = plan.contour_pixel_limit, .has_native_depth = (frame.native_depth != nullptr ? 1u : 0u),
+              .source_visible = visible,
+              .depth_view = {frame.depth_view_scale_x, frame.depth_view_scale_y, frame.depth_view_offset_x, frame.depth_view_offset_y}},
+             nullptr, nullptr, {});
     dispatch({.output_extent = {(guide.width + 7) / 8, (guide.height + 7) / 8}, .mode = 4,
-              .restart_limit = plan.restart_limit}, nullptr, nullptr, {});
-    transition_budget(D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_SOURCE);
+              .restart_limit = plan.restart_limit, .contour_pixel_limit = plan.contour_pixel_limit}, nullptr, nullptr, {});
+    transition_budget(D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_SOURCE
+                      | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     recording = {frame.source_generation, frame.source_sequence};
   }
 };
@@ -1334,6 +1355,12 @@ struct Context {
             .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D, .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             .Texture2D = {.MipLevels = 1}};
         device->CreateShaderResourceView(active_amd_workspace->seeds[0][0].texture.Get(), &seed_view, cpu(20));
+        auto* contours = active_amd_workspace->budget.resource.Get();
+        const D3D12_SHADER_RESOURCE_VIEW_DESC contour_view{.Format = DXGI_FORMAT_R32_TYPELESS,
+            .ViewDimension = D3D12_SRV_DIMENSION_BUFFER, .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            .Buffer = {.NumElements = static_cast<uint32_t>(contours->GetDesc().Width / sizeof(uint32_t)),
+                       .Flags = D3D12_BUFFER_SRV_FLAG_RAW}};
+        device->CreateShaderResourceView(contours, &contour_view, cpu(21));
       }
       std::array<ID3D12Resource*, 6> destinations{};
       if (mode == 0) destinations[0] = analyzed.texture.Get();
@@ -1441,14 +1468,15 @@ struct Context {
         if (amd_flow.fallback == AmdFlowFallback::NONE && amd_workspace != nullptr) {
           active_amd_workspace = amd_workspace.get();
           active_amd_workspace->Record(device.Get(), input, descriptor_size, {depth_width, depth_height},
-                                       analyzed.texture.Get(), analyzed_previous.texture.Get(), scene_change.texture.Get());
+                                       analyzed.texture.Get(), analyzed_previous.texture.Get(), scene_change.texture.Get(),
+                                       current.texture.Get(), previous.texture.Get(), visible, native_depth_view);
           amd_flow.actual = AmdFlowRefinement::PENDING;
         }
       }
       bind(native_motion != nullptr ? 6u : 1u, 1);
       if (active_amd_workspace != nullptr) {
         active_amd_workspace->DispatchGuides(input.commands, true);
-        // The counts are exclusive. Keep both potential UAV writers ordered.
+        // Only one dispatch has work. Keep the potential UAV writers ordered.
         uav_barrier(output.motion.texture.Get());
         uav_barrier(output.confidence.texture.Get());
         bind(1, 1, input.commands, true);

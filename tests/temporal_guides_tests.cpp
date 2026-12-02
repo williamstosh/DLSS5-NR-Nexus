@@ -60,6 +60,12 @@ int main() {
               && limited_plan.base_template_comparisons == custom_plan.base_template_comparisons
               && limited_plan.template_comparisons > reduced_cap,
           "a limit below worst-case work still admits a grid and caps actual restart requests");
+    constexpr auto contour_limited = backend::dx12::PlanAmdFlow(custom, full, reduced_cap, 4096);
+    constexpr auto partial_tiles = backend::dx12::PlanAmdFlow(standard, {257, 129});
+    check(contour_limited.fallback == AmdFlowFallback::NONE && contour_limited.restart_limit == 24
+              && contour_limited.guide_tiles == 480 * 270 && contour_limited.contour_pixel_limit == 4096
+              && partial_tiles.guide_tiles == 33 * 17 && partial_tiles.contour_pixel_limit == 257 * 129,
+          "the independent contour limit uses the actual guide area and reserves tiles for partial edges");
     constexpr auto mandatory_only = backend::dx12::PlanAmdFlow(custom, full, custom_plan.base_template_comparisons);
     check(mandatory_only.fallback == AmdFlowFallback::NONE && mandatory_only.restart_limit == 0
               && backend::dx12::PlanAmdFlow(custom, full, custom_plan.base_template_comparisons - 1).fallback

@@ -23,4 +23,14 @@ float3 PhotoColor(float3 value, uint transfer_function) {
   return saturate(value);
 }
 
+// A single exposure gain changes brightness without changing normalized
+// channel proportions. Luma alone can match two different surfaces.
+float SurfaceColorPenalty(float3 current, float3 previous) {
+  current = max(current, 0.0);
+  previous = max(previous, 0.0);
+  const float3 current_chroma = current / max(dot(current, 1.0), 1e-3);
+  const float3 previous_chroma = previous / max(dot(previous, 1.0), 1e-3);
+  return 0.55 * max(0.0, dot(abs(current_chroma - previous_chroma), 1.0) - 0.08);
+}
+
 #endif

@@ -27,6 +27,7 @@ Texture2D<float4> PreviousSource : register(t19);
 // Independently verified current-grid seeds. xy is current-to-previous
 // displacement in analysis pixels, z is match confidence and w is peak separation.
 Texture2D<float4> HqFlow : register(t20);
+ByteAddressBuffer ContourCandidates : register(t21);
 #endif
 RWTexture2D<float4> Analysis : register(u0);
 RWTexture2D<float2> Motion : register(u1);
@@ -47,16 +48,6 @@ float3 ReadDetailPatch(Texture2D<float4> source, float2 uv, float2 spacing, floa
   patch[2] = source.SampleLevel(LinearClamp, clamp(uv - y, centers.xy, centers.zw), 0).rgb - center;
   patch[3] = source.SampleLevel(LinearClamp, clamp(uv + y, centers.xy, centers.zw), 0).rgb - center;
   return center;
-}
-
-// A single exposure gain changes brightness without changing normalized
-// channel proportions. Luma alone can match two different surfaces.
-float SurfaceColorPenalty(float3 current, float3 previous) {
-  current = max(current, 0.0);
-  previous = max(previous, 0.0);
-  const float3 current_chroma = current / max(dot(current, 1.0), 1e-3);
-  const float3 previous_chroma = previous / max(dot(previous, 1.0), 1e-3);
-  return 0.55 * max(0.0, dot(abs(current_chroma - previous_chroma), 1.0) - 0.08);
 }
 
 float DetailContrast(float3 patch[4]) {
@@ -95,6 +86,8 @@ float SurfaceDetailMatch(float2 uv, float2 spacing, float4 centers, float3 curre
 }
 
 #if defined(NR_NEXUS_AMD_FLOW_HQ)
+#include "amd_flow_contour_gate.hlsli"
+
 float HqReprojectionError(float2 uv, float2 axis, float4 centers, float3 current_center,
                           float3 current_before, float3 current_after) {
   if (!all(uv >= source_visible.zw) || !all(uv <= source_visible.zw + source_visible.xy)) return 1e10;
@@ -111,11 +104,6 @@ float HqReprojectionError(float2 uv, float2 axis, float4 centers, float3 current
   const float gradient_error = max(dot(abs(current_before - old_before * gain), 1.0 / 3.0),
       dot(abs(current_after - old_after * gain), 1.0 / 3.0));
   return SurfaceColorPenalty(current_center, old_center) + (0.45 * center_error + 0.7 * gradient_error) / brightness;
-}
-
-bool HqSameDepth(float reference, float2 uv) {
-  const float sample = NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0);
-  return abs(reference - sample) <= 0.08 * max(0.01, max(abs(reference), abs(sample)));
 }
 
 bool HqContextSupports(float2 uv, float2 spacing, float4 centers, float3 reference_color,
@@ -276,7 +264,7 @@ bool FindHqThinMotion(float2 uv, float2 source_texel, float2 block_pixels, float
 
 #include "amd_flow_closed_surface.hlsli"
 
-float2 DensifyHqMotion(float2 uv, float2 local_uv, float2 regular_vector, float2 coarse_alternative,
+float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_vector, float2 coarse_alternative,
                        float native_depth, float2 source_texel, inout float best_error) {
   const float2 analysis_size = float2(analysis_width, analysis_height);
   const float2 analysis_to_source_uv = source_visible.xy / analysis_size;
@@ -317,12 +305,20 @@ float2 DensifyHqMotion(float2 uv, float2 local_uv, float2 regular_vector, float2
       return thin_motion;
     }
   }
-  float2 closed_motion;
-  float closed_error;
-  if (TryHqClosedSurface(uv, source_texel, centers, native_depth, current_center, current_patch,
-                         regular_motion, closed_motion, closed_error)) {
-    best_error = max(0.035, closed_error);
-    return closed_motion;
+  const uint2 guide_extent = uint2(width, height);
+  const uint2 tile = pixel / 8u;
+  const uint contour_offset = HqContourOffset(tile, guide_extent);
+  const uint contour_mask = ContourCandidates.Load(contour_offset);
+  [branch] if (contour_mask != 0u) {
+    const uint3 contour = uint3(contour_mask, ContourCandidates.Load2(contour_offset + 4u));
+    const float2 anchor_uv = (tile * 8u + 3.5) / float2(guide_extent);
+    float2 closed_motion;
+    float closed_error;
+    if (TryHqClosedSurface(contour, anchor_uv, uv, source_texel, centers, native_depth, current_center, current_patch,
+                           regular_motion, closed_motion, closed_error)) {
+      best_error = max(0.035, closed_error);
+      return closed_motion;
+    }
   }
   const float noise_floor = 0.002;
   const float improvement_limit = min(regular_error - noise_floor, 0.8 * regular_error);
@@ -627,20 +623,6 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     }
     return;
   }
-#if defined(NR_NEXUS_AMD_FLOW_HQ)
-  // Edge padding participates in the barrier even when it writes no guide.
-  if (mode == 1 && warmed != 0 && has_native_motion == 0) {
-    if (group_index == 27u) {
-      hq_closed_mask = 0;
-      if ((cut_history & 0x0fu) == 0 && all(pixel < uint2(width, height))) {
-        uint source_width, source_height;
-        CurrentSource.GetDimensions(source_width, source_height);
-        PrepareHqClosedSurface((pixel + 0.5) / float2(width, height), 1.0 / float2(source_width, source_height));
-      }
-    }
-    GroupMemoryBarrierWithGroupSync();
-  }
-#endif
   if (any(pixel >= uint2(width, height))) return;
   const float2 uv = (pixel + 0.5) / float2(width, height);
   const bool flow_ready = warmed != 0 && (cut_history & 0x0fu) == 0;
@@ -886,7 +868,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     }
   }
 #if defined(NR_NEXUS_AMD_FLOW_HQ)
-  const float2 stored_motion = DensifyHqMotion(uv, local_uv, vector,
+  const float2 stored_motion = DensifyHqMotion(pixel, uv, local_uv, vector,
       (alternative_error < 1e10 ? coarse_alternative : vector), native_depth, source_texel, best_error);
 #else
   const float2 stored_motion = vector * source_visible.xy;
