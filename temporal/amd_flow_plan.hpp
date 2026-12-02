@@ -36,13 +36,14 @@ constexpr bool SupportsAmdFlowCrop(AnalysisExtent analysis, AnalysisExtent sourc
 inline constexpr uint64_t AMD_FLOW_TEMPLATE_COMPARISON_LIMIT = 48'000'000;
 inline constexpr uint32_t AMD_FLOW_RESTART_COMPARISONS = 8 * 9;
 inline constexpr uint32_t AMD_FLOW_CONTOUR_PIXEL_LIMIT = 1u << 20;
+inline constexpr uint32_t AMD_FLOW_GUIDE_TAP_LIMIT = 32u << 20;
 
 constexpr AmdFlowPlan PlanAmdFlow(AnalysisExtent analysis, AnalysisExtent guide,
                                  uint64_t comparison_limit = AMD_FLOW_TEMPLATE_COMPARISON_LIMIT,
                                  uint32_t contour_pixel_limit = AMD_FLOW_CONTOUR_PIXEL_LIMIT) {
   // One complete guide write fits regardless of which algorithm the GPU
   // selects. Child restarts share the remaining template comparison budget.
-  // The contour pass charges eligible guide tiles separately before tracing.
+  // Contour tiles, thin and wide taps, and repeated guide work have separate GPU limits.
   constexpr uint64_t max_guide_pixels = 8u * 1024u * 1024u;
   constexpr uint32_t full_search_extent = 19;  // 3 template taps across, plus 8 offsets on either side.
   AmdFlowPlan plan{};

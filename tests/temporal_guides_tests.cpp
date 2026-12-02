@@ -112,7 +112,8 @@ int main() {
     static_assert(sizeof(AmdFlowCompletionDx12) == 20
                   && AmdFlowStatusSlot::RESTART_REQUESTS_OFFSET == 256
                   && AmdFlowStatusSlot::FALLBACK_FLAG_OFFSET == 260
-                  && AmdFlowStatusSlot::READBACK_BYTES == 264);
+                  && AmdFlowStatusSlot::GUIDE_FALLBACK_OFFSET == 264
+                  && AmdFlowStatusSlot::READBACK_BYTES == 268);
     const AmdFlowCompletionDx12 provisional{.restart_limit = 8};
     std::array<uint32_t, AmdFlowStatusSlot::READBACK_BYTES / sizeof(uint32_t)> readback{};
     readback[AmdFlowStatusSlot::RESTART_REQUESTS_OFFSET / sizeof(uint32_t)] = 8;
@@ -129,6 +130,14 @@ int main() {
               && completion.write_status == AmdFlowWriteStatus::SCENE_CHANGE
               && completion.restart_requests == 9 && completion.restart_limit == 8,
           "GPU budget fallback and scene change are independent facts for the same product");
+    readback[AmdFlowStatusSlot::RESTART_REQUESTS_OFFSET / sizeof(uint32_t)] = 8;
+    readback[AmdFlowStatusSlot::FALLBACK_FLAG_OFFSET / sizeof(uint32_t)] = 0;
+    readback[AmdFlowStatusSlot::GUIDE_FALLBACK_OFFSET / sizeof(uint32_t)] = 1;
+    const auto late = backend::dx12::internal::ResolveAmdFlowCompletion(
+        provisional, AmdFlowWriteStatus::WRITTEN, readback.data());
+    check(late.actual == AmdFlowRefinement::STANDARD && late.fallback == AmdFlowFallback::WORK_BUDGET
+              && late.write_status == AmdFlowWriteStatus::WRITTEN && late.restart_requests == 8 && late.restart_limit == 8,
+          "guide work exhaustion falls back even when the search fit the frame budget");
     const auto fixed = backend::dx12::internal::ResolveAmdFlowCompletion(
         {.actual = AmdFlowRefinement::STANDARD, .fallback = AmdFlowFallback::SHADER_UNAVAILABLE},
         AmdFlowWriteStatus::WRITTEN, readback.data());

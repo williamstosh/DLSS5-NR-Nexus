@@ -38,7 +38,8 @@ struct AmdFlowStatusSlot {
   // The cut texture starts at byte zero and occupies the first pitched row.
   static constexpr uint32_t RESTART_REQUESTS_OFFSET = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
   static constexpr uint32_t FALLBACK_FLAG_OFFSET = RESTART_REQUESTS_OFFSET + sizeof(uint32_t);
-  static constexpr uint32_t READBACK_BYTES = FALLBACK_FLAG_OFFSET + sizeof(uint32_t);
+  static constexpr uint32_t GUIDE_FALLBACK_OFFSET = FALLBACK_FLAG_OFFSET + sizeof(uint32_t);
+  static constexpr uint32_t READBACK_BYTES = GUIDE_FALLBACK_OFFSET + sizeof(uint32_t);
 
   Microsoft::WRL::ComPtr<ID3D12Resource> readback;
   uint64_t product_id = 0;
@@ -99,7 +100,8 @@ inline AmdFlowCompletionDx12 ResolveAmdFlowCompletion(
   provisional.write_status = write_status;
   if (provisional.actual == AmdFlowRefinement::PENDING) {
     provisional.restart_requests = words[AmdFlowStatusSlot::RESTART_REQUESTS_OFFSET / sizeof(uint32_t)];
-    const bool fallback = words[AmdFlowStatusSlot::FALLBACK_FLAG_OFFSET / sizeof(uint32_t)] != 0;
+    const bool fallback = words[AmdFlowStatusSlot::FALLBACK_FLAG_OFFSET / sizeof(uint32_t)] != 0
+        || words[AmdFlowStatusSlot::GUIDE_FALLBACK_OFFSET / sizeof(uint32_t)] != 0;
     provisional.actual = (fallback ? AmdFlowRefinement::STANDARD : AmdFlowRefinement::HIGH);
     if (fallback) provisional.fallback = AmdFlowFallback::WORK_BUDGET;
   }
