@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <cstdio>
 #include <utility>
 #include <vector>
 
@@ -57,6 +58,7 @@ struct Mock {
   uint64_t estimate_reference_sequence = 0;
   std::array<float, 2> tagged_jitter_pixels{};
   std::vector<xefg_swapchain_resource_type_t> tags;
+  std::vector<xefg_swapchain_ui_composition_state_t> ui_states;
   xefg_swapchain_d3d12_init_params_t initialization{};
   xefg_swapchain_present_status_t status{};
   xell_sleep_params_t sleep{};
@@ -76,6 +78,7 @@ struct Mock {
   xefg_swapchain_result_t query_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   xefg_swapchain_result_t end_resize_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   xefg_swapchain_result_t id_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  xefg_swapchain_result_t ui_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   xefg_swapchain_resource_type_t fail_tag = XEFG_SWAPCHAIN_RES_COUNT;
   uint64_t completed = 0;
   unsigned executed = 0;
@@ -274,8 +277,10 @@ struct Mock {
           m.wants_reset = constants->resetHistory != 0;
           return XEFG_SWAPCHAIN_RESULT_SUCCESS;
         };
-    runtime->xefgSwapChainSetUiCompositionState = +[](xefg_swapchain_handle_t, xefg_swapchain_ui_composition_state_t) {
-      return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    runtime->xefgSwapChainSetUiCompositionState = +[](xefg_swapchain_handle_t handle, xefg_swapchain_ui_composition_state_t state) {
+      auto& mock = *reinterpret_cast<Mock*>(handle);
+      mock.ui_states.push_back(state);
+      return mock.ui_result;
     };
     runtime->xefgSwapChainSetPresentId = +[](xefg_swapchain_handle_t handle, uint32_t id) {
       auto& m = *reinterpret_cast<Mock*>(handle);
@@ -521,5 +526,78 @@ void Run(Check check) {
             && unpublished.Close() == XEFG_SWAPCHAIN_RESULT_SUCCESS
             && no_lifetime.fg_destroys == 1 && no_lifetime.ll_destroys == 1,
         "a proxy without a lifetime witness fails initialization before publication and retires normally");
+
+  Mock composition;
+  sdk::Window window;
+  const bool composition_ready = composition.Initialize(&window) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  check(composition_ready, "UI cadence fixture initializes");
+  if (!composition_ready) return;
+  sdk::Frame ui_frame{.base = {.texture = composition.backbuffer.As<ID3D12Resource>()},
+      .motion = {.texture = composition.motion.As<ID3D12Resource>()}, .depth = {.texture = composition.depth.As<ID3D12Resource>()},
+      .ui = {.texture = composition.ui.As<ID3D12Resource>()}, .source_epoch = 1, .camera_valid = true};
+  sdk::Receipt ui_receipt;
+  const auto prepare_ui = [&](uint32_t id) {
+    ui_frame.source_sequence = id;
+    ui_frame.color_version = id;
+    ui_frame.present_id = id;
+    return window.Prepare(ui_frame, &ui_receipt);
+  };
+  const auto present_ui = [&](UINT flags = 0) { return window.Present(0, flags, nullptr, &ui_receipt); };
+  const auto accept_ui = [&](uint32_t id) {
+    return prepare_ui(id) == XEFG_SWAPCHAIN_RESULT_SUCCESS && present_ui() == S_OK;
+  };
+  check(accept_ui(1) && ui_receipt.ui_state_result == XEFG_SWAPCHAIN_RESULT_SUCCESS
+            && composition.ui_states == std::vector{XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED},
+        "a new context establishes UI composition with a real setter receipt");
+  bool steady_ui = true;
+  for (uint32_t id = 2; id <= 8; ++id) {
+    steady_ui &= accept_ui(id) && ui_receipt.GeneratedOutputWasQueued() && !ui_receipt.ui_state_result.has_value();
+  }
+  std::printf("XeFG UI composition cadence (MOCK): prepares=8 setter_calls=%zu resource_tags=%zu\n",
+              composition.ui_states.size(), composition.tags.size());
+  check(steady_ui && composition.ui_states.size() == 1 && composition.tags.size() == 32,
+        "steady UI skips the redundant setter and keeps each frame's B, M, D and UI tags");
+
+  ui_frame.ui = {};
+  ui_frame.do_not_wait = true;
+  const bool prepared_without_ui = prepare_ui(9) == XEFG_SWAPCHAIN_RESULT_SUCCESS
+      && ui_receipt.ui_state_result == XEFG_SWAPCHAIN_RESULT_SUCCESS
+      && composition.ui_states.back() == XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_DISABLED;
+  const auto transition_calls = composition.ui_states.size();
+  composition.present = DXGI_ERROR_WAS_STILL_DRAWING;
+  const bool retry_ui = present_ui(DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING;
+  composition.present = S_OK;
+  check(prepared_without_ui && retry_ui && present_ui(DXGI_PRESENT_TEST) == S_OK
+            && present_ui(DXGI_PRESENT_DO_NOT_WAIT) == S_OK && composition.ui_states.size() == transition_calls
+            && composition.bound_ids[composition.bound_ids.size() - 2] == 9 && composition.bound_ids.back() == 9,
+        "closing UI switches composition once; retry and TEST reuse the same prepared ID");
+  ui_frame.do_not_wait = false;
+  ui_frame.ui.texture = composition.ui.As<ID3D12Resource>();
+  composition.ui_result = XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+  check(prepare_ui(10) == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT
+            && ui_receipt.ui_state_result == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT
+            && !ui_receipt.interpolation_enabled && !composition.enabled && present_ui() == S_OK,
+        "a failed setter keeps its raw result and allows only the complete base");
+  composition.ui_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  check(accept_ui(11) && ui_receipt.ui_state_result == XEFG_SWAPCHAIN_RESULT_SUCCESS,
+        "the next legal preparation retries the failed UI state");
+  check(window.Disable() == XEFG_SWAPCHAIN_RESULT_SUCCESS
+            && accept_ui(12) && ui_receipt.ui_state_result == XEFG_SWAPCHAIN_RESULT_SUCCESS,
+        "re-enabling generation reestablishes the unchanged UI state");
+  bool base_ready = false;
+  check(window.BeginResize() == XEFG_SWAPCHAIN_RESULT_SUCCESS
+            && window.EndResize(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, base_ready) == XEFG_SWAPCHAIN_RESULT_SUCCESS
+            && base_ready && accept_ui(13) && ui_receipt.ui_state_result == XEFG_SWAPCHAIN_RESULT_SUCCESS,
+        "resize reestablishes the UI state in the next usable generation");
+  composition.query_result = XEFG_SWAPCHAIN_RESULT_WARNING_MISSING_PRESENT_STATUS;
+  const bool status_missing = accept_ui(14) && !ui_receipt.present_status_valid;
+  composition.query_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  check(status_missing && accept_ui(15) && ui_receipt.ui_state_result == XEFG_SWAPCHAIN_RESULT_SUCCESS,
+        "an unknown accepted SDK status does not keep stale UI composition proof");
+  composition.present = DXGI_STATUS_OCCLUDED;
+  const bool occluded = prepare_ui(16) == XEFG_SWAPCHAIN_RESULT_SUCCESS && present_ui() == DXGI_STATUS_OCCLUDED;
+  composition.present = S_OK;
+  check(occluded && accept_ui(17) && ui_receipt.ui_state_result == XEFG_SWAPCHAIN_RESULT_SUCCESS,
+        "a nonaccepted Present reestablishes UI state on the next new preparation");
 }
 }  // namespace standalone_xefg_owner_cases

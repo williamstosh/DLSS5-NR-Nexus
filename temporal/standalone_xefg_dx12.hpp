@@ -524,6 +524,7 @@ class Window {
     reset_history_ = true;
     accepted_history_.reset();
     sdk_enabled_.reset();
+    sdk_ui_state_.reset();
     submitted_ = 0;
     runtime_ = info.runtime;
     inverted_depth_ = info.inverted_depth;
@@ -942,10 +943,17 @@ class Window {
         prepared.constants_result = runtime_->xefgSwapChainTagFrameConstants(context_, frame.present_id, &constants);
         result = prepared.Record(*prepared.constants_result);
       }
-      if (result >= 0) {
-        prepared.ui_state_result = runtime_->xefgSwapChainSetUiCompositionState(context_, frame.ui.texture != nullptr || frame.hudless.texture != nullptr
-            ? XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED : XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_DISABLED);
+      const auto ui_state = (frame.ui.texture != nullptr || frame.hudless.texture != nullptr
+                                 ? XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED
+                                 : XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_DISABLED);
+      if (result >= 0 && sdk_ui_state_ != ui_state) {
+        prepared.ui_state_result = runtime_->xefgSwapChainSetUiCompositionState(context_, ui_state);
         result = prepared.Record(*prepared.ui_state_result);
+        if (result == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+          sdk_ui_state_ = ui_state;
+        } else {
+          sdk_ui_state_.reset();
+        }
       }
       prepared.resources_tagged = result >= 0;
     }
@@ -1059,6 +1067,10 @@ class Window {
         sdk_enabled_ = current_.sdk_present.isFrameGenEnabled != 0;
       }
     }
+    if (current_.present_result != DXGI_ERROR_WAS_STILL_DRAWING
+        && (current_.present_result != S_OK || !current_.present_status_valid || sdk_enabled_ != true)) {
+      sdk_ui_state_.reset();
+    }
     // Intel appends interpolation work inside Present. Keep the slot and
     // proxy buffer alive through a later point on its initialization queue.
     current_.completion_result = SignalSlot(current_slot_);
@@ -1107,6 +1119,7 @@ class Window {
     prepared_ = false;
     reset_history_ = true;
     settings_.ClearPresent();
+    sdk_ui_state_.reset();
     const auto result = SetEnabledLocked(false);
     if (result < 0) {
       if (failure != nullptr) *failure = E_FAIL;
@@ -1205,6 +1218,8 @@ class Window {
  private:
   xefg_swapchain_result_t SetEnabledLocked(bool enable, std::optional<xefg_swapchain_result_t>* call = nullptr) {
     if (sdk_enabled_ == enable) return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    // Keep UI-state proof within the current enabled cadence of this context.
+    sdk_ui_state_.reset();
     const auto result = runtime_->xefgSwapChainSetEnabled(context_, enable ? 1u : 0u);
     if (call != nullptr) *call = result;
     if (result >= 0) {
@@ -1308,6 +1323,7 @@ class Window {
   uint64_t submitted_ = 0;
   std::optional<UINT> unfenced_slot_;
   std::optional<bool> sdk_enabled_;
+  std::optional<xefg_swapchain_ui_composition_state_t> sdk_ui_state_;
   bool prepared_ = false;
   bool resizing_ = false;
   bool retiring_ = false;
