@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include "../temporal_fg_api.hpp"
 #include "vk_estimator.hpp"
@@ -45,6 +46,7 @@ struct Generator {
   uint64_t sequence = 0;
   uint64_t proposed_value = 0;
   bool previous_edited = false;
+  std::optional<DepthPolicy> previous_synthetic_depth_policy;
   DXGI_COLOR_SPACE_TYPE color_space;
   Generated pending;
 
@@ -177,9 +179,12 @@ struct Generator {
         .minimum_luminance = source.minimum_luminance, .maximum_luminance = source.maximum_luminance,
         .color_space = color_space, .discontinuity = source.reset, .nr_edited = edited,
         .media = {.identified = source.media_identified, .base_due_qpc = source.media_base_due_qpc, .clock = source.media_clock}};
+    const bool synthetic_depth = guides.depth.source != DepthSource::NATIVE;
+    const bool depth_policy_changed = synthetic_depth && previous_synthetic_depth_policy.has_value()
+        && guides.depth.policy != *previous_synthetic_depth_policy;
     const GeneratorFrameDx12 request{.commands = slot.commands.Get(), .input = &frame,
         .output = generated_color.Get(), .backend_sequence = sequence + 1,
-        .reset = source.reset || (edited != previous_edited)};
+        .reset = source.reset || (edited != previous_edited) || depth_policy_changed};
     const auto result = api.record(context, &request);
     if (result == WindowResult::READY) {
       D3D12_RESOURCE_BARRIER transition{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -202,6 +207,9 @@ struct Generator {
       estimator->queue->ExecuteCommandLists(1, submitted);
       ++sequence;
       previous_edited = edited;
+      if (synthetic_depth) {
+        previous_synthetic_depth_policy = guides.depth.policy;
+      }
     }
     if (FAILED(estimator->queue->Signal(output_available->dx12.Get(), value))) return pending;
     proposed_value = slot.value = value;

@@ -22,6 +22,16 @@ struct EstimatorApi {
   StageNvofTunedDx12Fn stage_nvof_tuned = nullptr;
   StageNvofWithAnalysisDx12Fn stage_nvof_analysis = nullptr;
   RecordAmdFlowDx12Fn record_amd_flow = nullptr;
+  RecordSharedGuidesDx12Fn record_shared_guides = nullptr;
+  EnqueueStandaloneEstimateDx12Fn enqueue_standalone_estimate = nullptr;
+};
+
+enum class DepthSource : uint8_t { UNAVAILABLE, NATIVE, FIXED_PLANE, CURRENT_MODEL, INTERMITTENT };
+
+struct DepthUse {
+  DepthPolicy policy = DepthPolicy::INTERMITTENT;
+  DepthSource source = DepthSource::UNAVAILABLE;
+  const char* unavailable_reason = nullptr;
 };
 
 struct EstimatedMotionReceipt {
@@ -42,11 +52,12 @@ struct EstimateReceipt {
   bool guides_submitted = false;
   bool native_motion = false, native_depth = false;
   EstimatedMotionReceipt dlaa;
+  DepthUse depth;
 };
 
 struct EstimatorSlot {
   Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands, capture_commands;
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands, capture_commands, depth_copy_commands;
   VkCommandBuffer source_commands = VK_NULL_HANDLE, guide_commands = VK_NULL_HANDLE;
   VkFence source_complete = VK_NULL_HANDLE, guides_complete = VK_NULL_HANDLE;
   NativeGuideTransfer native_motion, native_depth;
@@ -327,8 +338,10 @@ struct Estimator {
       bool import_guides = true, const NativeGuides* native = nullptr,
       EnsureConfidenceTarget ensure_confidence = nullptr, void* confidence_owner = nullptr,
       const NvofOptionDx12& nvof = {}, EnsureConfidenceTarget ensure_dlaa_motion = nullptr,
-      AmdFlowRefinement refinement = AmdFlowRefinement::STANDARD) {
-    EstimateReceipt receipt;
+      AmdFlowRefinement refinement = AmdFlowRefinement::STANDARD,
+      DepthPolicy depth_policy = DepthPolicy::INTERMITTENT, bool want_depth = true) {
+    EstimateReceipt receipt{.depth = {.policy = depth_policy,
+        .unavailable_reason = (want_depth ? "vulkan_guide_submission_unavailable" : nullptr)}};
     const auto cancel = [&](int*) { if (receipt.source_submitted && receipt.completion_value == 0) { failed = true; } };
     int cancellation_key = 0;
     const std::unique_ptr<int, decltype(cancel)> cancellation(&cancellation_key, cancel);
@@ -397,19 +410,39 @@ struct Estimator {
       stage_nvof = false;
       receipt.nvof = {.result = Result::UNSUPPORTED, .reason = "nvof_companion_unavailable"};
     }
-    if (stage_nvof && slot.capture_commands == nullptr) {
-      // The previous execution of the capture list can still be in flight
-      // when guide work is submitted. Keep distinct lists, but one allocator.
-      Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> capture;
+    const auto ensure_list = [&](Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>* list) {
+      if (*list != nullptr) return true;
+      Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> candidate;
       if (SUCCEEDED(device.dx12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
-                                                  IID_PPV_ARGS(&capture)))
-          && SUCCEEDED(capture->Close())) {
-        slot.capture_commands = std::move(capture);
-      } else {
-        stage_nvof = false;
-        receipt.nvof = {.result = Result::FAILED, .reason = "nvof_source_commands_unavailable"};
+                                                  IID_PPV_ARGS(&candidate)))
+          && SUCCEEDED(candidate->Close())) {
+        *list = std::move(candidate);
+        return true;
+      }
+      return false;
+    };
+    if (stage_nvof && !ensure_list(std::addressof(slot.capture_commands))) {
+      stage_nvof = false;
+      receipt.nvof = {.result = Result::FAILED, .reason = "nvof_source_commands_unavailable"};
+    }
+    const bool missing_depth = want_depth && !native_depth;
+    bool record_depth = missing_depth;
+    const char* depth_unavailable = (want_depth ? "vulkan_depth_unavailable" : nullptr);
+    if (missing_depth && depth_policy != DepthPolicy::INTERMITTENT && api.record_shared_guides == nullptr) {
+      record_depth = false;
+      depth_unavailable = "vulkan_shared_depth_export_unavailable";
+    }
+    if (record_depth && depth_policy == DepthPolicy::EVERY_FRAME) {
+      depth_unavailable = "vulkan_current_depth_unavailable";
+      if (api.enqueue_standalone_estimate == nullptr) {
+        record_depth = false;
+        depth_unavailable = "vulkan_current_depth_enqueue_unavailable";
+      } else if (import_guides && !ensure_list(std::addressof(slot.depth_copy_commands))) {
+        record_depth = false;
+        depth_unavailable = "vulkan_depth_copy_commands_unavailable";
       }
     }
+    const bool enqueue_depth = record_depth && depth_policy == DepthPolicy::EVERY_FRAME;
     const VkCommandBufferBeginInfo begin_info{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     if (reset(slot.source_commands, 0) != VK_SUCCESS || begin(slot.source_commands, &begin_info) != VK_SUCCESS) return receipt;
@@ -506,6 +539,7 @@ struct Estimator {
         .motion_to_uv_x = (native_motion ? native->motion_to_uv_x : 1.f),
         .motion_to_uv_y = (native_motion ? native->motion_to_uv_y : 1.f),
         .native_depth_inverted = (native_depth && native->depth_inverted),
+        .want_estimated_depth = record_depth,
         .visible_x = static_cast<uint32_t>(std::max(0, source.visible.offset.x)),
         .visible_y = static_cast<uint32_t>(std::max(0, source.visible.offset.y)),
         .visible_width = source.visible.extent.width, .visible_height = source.visible.extent.height,
@@ -529,19 +563,22 @@ struct Estimator {
       }
     };
     std::unique_ptr<const FrameDx12, decltype(discard)> staged(nullptr, discard);
-    const auto submit_dx12 = [&](ID3D12GraphicsCommandList* commands, bool final) {
+    const auto execute_dx12 = [&](ID3D12GraphicsCommandList* commands, bool final) {
       if (FAILED(commands->Close())) return false;
       ID3D12CommandList* lists[]{commands};
       queue->ExecuteCommandLists(1, lists);
       final_commands_submitted = final;
       unsignaled_value = value;
+      return true;
+    };
+    const auto signal_dx12 = [&] {
       if (FAILED(queue->Signal(guides_ready->dx12.Get(), value))) return false;
       unsignaled_value = 0;
       next_value = slot.dx12_value = transfer->read_complete = value;
       return true;
     };
     if (stage_nvof) {
-      if (!submit_dx12(capture, false) || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) {
+      if (!execute_dx12(capture, false) || !signal_dx12() || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) {
         receipt.nvof = {.result = Result::FAILED, .reason = "nvof_source_copy_unavailable"};
         return receipt;
       }
@@ -558,8 +595,16 @@ struct Estimator {
     const AnalysisExtent grid{.width = create_info.analysis_width, .height = create_info.analysis_height};
     const auto record_guides = [&](void* producer, const FrameDx12& frame, OutputDx12* output,
                                    MotionSourceDx12* origin, AmdFlowReceiptDx12* amd) {
-      if (api.record_amd_flow != nullptr) {
-        const auto result = api.record_amd_flow(producer, &frame, nullptr, refinement, output, origin, amd);
+      const bool shared = producer == context && api.record_shared_guides != nullptr;
+      if (shared || api.record_amd_flow != nullptr) {
+        Result result;
+        if (shared) {
+          StandaloneDepthPrefixDx12 prefix{.owner = queue.Get()};
+          result = api.record_shared_guides(producer, &frame, refinement, output, origin, amd,
+                                          enqueue_depth ? &prefix : nullptr, depth_policy);
+        } else {
+          result = api.record_amd_flow(producer, &frame, nullptr, refinement, output, origin, amd);
+        }
         if (grid != requested_analysis && *origin == MotionSourceDx12::AMD_ESTIMATED
             && amd->fallback == AmdFlowFallback::NONE) {
           amd->fallback = AmdFlowFallback::ANALYSIS_UNAVAILABLE;
@@ -581,6 +626,11 @@ struct Estimator {
     AmdFlowReceiptDx12 main_amd_flow;
     const auto result = record_guides(context, input, &receipt.dx12, &receipt.motion_source, &main_amd_flow);
     if (result != Result::READY && result != Result::WARMING) { slot.commands->Close(); return receipt; }
+    receipt.dx12.depth_ready = receipt.dx12.depth_ready && (native_depth || (record_depth && !enqueue_depth));
+    auto depth_source = (receipt.dx12.depth_ready
+        ? (native_depth ? DepthSource::NATIVE
+           : depth_policy == DepthPolicy::FIXED_PLANE ? DepthSource::FIXED_PLANE : DepthSource::INTERMITTENT)
+        : DepthSource::UNAVAILABLE);
     OutputDx12 estimated;
     MotionSourceDx12 estimate_source = MotionSourceDx12::UNAVAILABLE;
     AmdFlowReceiptDx12 dlaa_amd_flow;
@@ -592,23 +642,27 @@ struct Estimator {
         staged.reset();
       }
     }
-    const auto copy_guide = [&](ID3D12Resource* texture, SharedBuffer* buffer, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint) {
+    const auto copy_guide = [](ID3D12GraphicsCommandList* commands, ID3D12Resource* texture, SharedBuffer* buffer,
+                               const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint) {
       D3D12_RESOURCE_BARRIER transition{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
           .Transition = {.pResource = texture, .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
               .StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
-      slot.commands->ResourceBarrier(1, &transition);
-      buffer->Transition(slot.commands.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+      commands->ResourceBarrier(1, &transition);
+      buffer->Transition(commands, D3D12_RESOURCE_STATE_COPY_DEST);
       const D3D12_TEXTURE_COPY_LOCATION destination{.pResource = buffer->dx12.Get(),
           .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = footprint};
       const D3D12_TEXTURE_COPY_LOCATION origin{.pResource = texture, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-      slot.commands->CopyTextureRegion(&destination, 0, 0, 0, &origin, nullptr);
+      commands->CopyTextureRegion(&destination, 0, 0, 0, &origin, nullptr);
       std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
-      slot.commands->ResourceBarrier(1, &transition);
-      buffer->Transition(slot.commands.Get(), D3D12_RESOURCE_STATE_COMMON);
+      commands->ResourceBarrier(1, &transition);
+      buffer->Transition(commands, D3D12_RESOURCE_STATE_COMMON);
     };
-    if (import_guides) {
-      copy_guide(receipt.dx12.motion, motion_buffer.get(), motion_footprint);
-      copy_guide(receipt.dx12.depth, depth_buffer.get(), depth_footprint);
+    if (import_guides && receipt.dx12.motion_ready) {
+      copy_guide(slot.commands.Get(), receipt.dx12.motion, motion_buffer.get(), motion_footprint);
+    }
+    bool copied_depth = import_guides && receipt.dx12.depth_ready;
+    if (copied_depth) {
+      copy_guide(slot.commands.Get(), receipt.dx12.depth, depth_buffer.get(), depth_footprint);
     }
     const auto is_current_estimate = [&](const OutputDx12& output, MotionSourceDx12 provider) {
       return (provider == MotionSourceDx12::AMD_ESTIMATED || provider == MotionSourceDx12::NV_ESTIMATED)
@@ -617,7 +671,7 @@ struct Estimator {
     };
     const bool split_ready = recorded_estimate && is_current_estimate(estimated, estimate_source);
     if (split_ready) {
-      copy_guide(estimated.motion, dlaa_motion_buffer.get(), motion_footprint);
+      copy_guide(slot.commands.Get(), estimated.motion, dlaa_motion_buffer.get(), motion_footprint);
     }
     const auto& estimate_output = (split_ready ? estimated : receipt.dx12);
     const auto estimate_provider = (split_ready ? estimate_source : receipt.motion_source);
@@ -630,7 +684,7 @@ struct Estimator {
           if (confidence_buffer == nullptr) {
             confidence_buffer = std::make_unique<SharedBuffer>(&device, depth_buffer->bytes);
           }
-          copy_guide(estimate_output.confidence, confidence_buffer.get(), depth_footprint);
+          copy_guide(slot.commands.Get(), estimate_output.confidence, confidence_buffer.get(), depth_footprint);
         } catch (const std::exception&) {
           confidence_target = {};
         }
@@ -638,7 +692,24 @@ struct Estimator {
         confidence_target = {};
       }
     }
-    if (!submit_dx12(slot.commands.Get(), true)) return receipt;
+    if (!execute_dx12(slot.commands.Get(), true)) return receipt;
+    if (enqueue_depth) {
+      // The model reads its packed input and leaves normalized depth on the
+      // same DIRECT queue. A separate list makes the subsequent copy legal.
+      StandaloneEstimatedGuidesDx12 current;
+      if (api.enqueue_standalone_estimate(context, &input, &current) && current.depth != nullptr) {
+        receipt.dx12.depth = current.depth;
+        receipt.dx12.depth_ready = true;
+        depth_source = DepthSource::CURRENT_MODEL;
+        if (import_guides
+            && SUCCEEDED(slot.depth_copy_commands->Reset(slot.allocator.Get(), nullptr))) {
+          copy_guide(slot.depth_copy_commands.Get(), current.depth, depth_buffer.get(), depth_footprint);
+          copied_depth = execute_dx12(slot.depth_copy_commands.Get(), true);
+        }
+      }
+    }
+    // Fence the model even if Enqueue reports failure after submitting work.
+    if (!signal_dx12()) return receipt;
     const SubmittedDx12 submitted{.fence = guides_ready->dx12.Get(), .value = value,
         .source_generation = source.source_epoch, .source_sequence = source.source_sequence, .slot = slot_index};
     api.commit(context, &submitted);
@@ -652,13 +723,15 @@ struct Estimator {
       RetireDlaaMotion();
     }
     receipt.completion_value = value;
+    receipt.depth.source = depth_source;
+    receipt.depth.unavailable_reason = (receipt.dx12.depth_ready ? nullptr : depth_unavailable);
     const AnalysisExtent full{.width = extent.width, .height = extent.height};
     receipt.amd_analysis = ObserveAmdAnalysis(grid, full, input, receipt.motion_source, receipt.dx12, main_amd_flow);
     if (recorded_estimate) {
       receipt.dlaa.amd_analysis = ObserveAmdAnalysis(grid, full, estimate_input, estimate_source, estimated, dlaa_amd_flow);
     }
     receipt.native_motion = native_motion && receipt.dx12.motion_ready;
-    receipt.native_depth = native_depth && receipt.dx12.depth_ready;
+    receipt.native_depth = depth_source == DepthSource::NATIVE;
     // Independent FG consumes these textures on the same D3D12 queue. It must
     // not insert an estimator read-back/wait into Vulkan's base present lane.
     if (!import_guides) return receipt;
@@ -688,8 +761,12 @@ struct Estimator {
       barrier(slot.guide_commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
           0, nullptr, 1, &acquired, 1, &readable);
     };
-    import_guide(targets.motion, targets.motion_layout, motion_buffer.get(), motion_footprint, 4);
-    import_guide(targets.depth, targets.depth_layout, depth_buffer.get(), depth_footprint, 2);
+    if (receipt.dx12.motion_ready) {
+      import_guide(targets.motion, targets.motion_layout, motion_buffer.get(), motion_footprint, 4);
+    }
+    if (copied_depth) {
+      import_guide(targets.depth, targets.depth_layout, depth_buffer.get(), depth_footprint, 2);
+    }
     if (split_ready) {
       import_guide(dlaa_target.motion, dlaa_target.motion_layout, dlaa_motion_buffer.get(), motion_footprint, 4);
     }
@@ -718,11 +795,16 @@ struct Estimator {
     if (confidence_target.confidence != VK_NULL_HANDLE) {
       submitted_confidence = confidence_target.confidence;
     }
-    receipt.guides.motion_layout = receipt.guides.depth_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (receipt.dx12.motion_ready) {
+      receipt.guides.motion_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    if (copied_depth) {
+      receipt.guides.depth_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
     receipt.guides.source_epoch = source.source_epoch;
     receipt.guides.source_sequence = source.source_sequence;
     receipt.guides.motion_ready = receipt.dx12.motion_ready;
-    receipt.guides.depth_ready = receipt.dx12.depth_ready;
+    receipt.guides.depth_ready = copied_depth;
     if (split_ready) {
       auto guides = receipt.guides;
       guides.motion = dlaa_target.motion;

@@ -84,6 +84,7 @@ struct PresentWindow {
   std::shared_mutex native_guides_mutex;
   std::optional<PresentNvofReceipt> nvof_receipt;
   temporal_backend::client::MotionUseReceipt nr_motion, fg_motion;
+  std::optional<vulkan_backend::DepthUse> guide_depth;
   temporal_backend::AmdAnalysisUse amd_analysis;
   temporal_backend::MotionSourceDx12 motion_source = temporal_backend::MotionSourceDx12::UNAVAILABLE;
   std::optional<temporal_backend::ffx_pacing::Receipt> ffx_pacing;
@@ -130,6 +131,7 @@ struct PresentWindow {
   uint64_t native_motion_read = 0, native_depth_read = 0, pre_effects_sources = 0;
   std::atomic_int64_t nr_last_submitted_ns{0};
   uint32_t nr_guide_mask = 0;
+  vulkan_backend::DepthSource nr_depth_source = vulkan_backend::DepthSource::UNAVAILABLE;
   ControlMaskDepthFrame control_mask_depth_frame;
   bool color_initialized = false;
   std::atomic_bool estimator_unavailable{false};
@@ -219,6 +221,8 @@ struct PresentOutputReceipt {
   std::optional<int64_t> last_nr_submission_ns;
   std::optional<vulkan_backend::SdkPresentCounts> driver;
   std::optional<PresentNvofReceipt> nvof;
+  // This describes the shared producer. Vulkan import and SDK reads settle separately.
+  std::optional<vulkan_backend::DepthUse> guide_depth;
   std::optional<temporal_backend::MotionSourceDx12> nr_motion_source, fg_motion_source;
   temporal_backend::AmdAnalysisUse amd_analysis;
   temporal_backend::AmdAnalysisUse nr_amd_analysis, fg_amd_analysis, dlaa_amd_analysis;
@@ -241,6 +245,7 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
       std::shared_lock source_lock(window->native_guides_mutex);
       const auto now = SteadyNowNs();
       receipt.nvof = window->nvof_receipt;
+      receipt.guide_depth = window->guide_depth;
       const auto configuration = configuration_generation.load();
       receipt.nr_motion_source = window->nr_motion.Read(now, configuration);
       receipt.fg_motion_source = window->fg_motion.Read(now, configuration);
@@ -401,7 +406,8 @@ inline void RetirePresentWindows(VkDevice device, VkSwapchainKHR swapchain = VK_
 
 inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* queue,
     const vulkan_backend::Source& source, vulkan_backend::Guides guides, const stage_plan::Plan& plan,
-    bool native_motion, bool native_depth, bool before_effects, temporal_backend::MotionSourceDx12 estimated_source,
+    bool native_motion, vulkan_backend::DepthSource produced_depth, bool before_effects,
+    temporal_backend::MotionSourceDx12 estimated_source,
     const temporal_backend::AmdAnalysisUse& amd_analysis) {
   using namespace reshade::api;
   auto* command = queue->get_immediate_command_list();
@@ -414,9 +420,13 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
   }
   const auto buffer = reinterpret_cast<VkCommandBuffer>(command->get_native());
   const bool matching_source = guides.source_epoch == source.source_epoch && guides.source_sequence == source.source_sequence;
+  using vulkan_backend::DepthSource;
+  const auto depth_source = (matching_source && guides.depth_ready ? produced_depth : DepthSource::UNAVAILABLE);
   const uint32_t guide_mask = (matching_source
-      ? (guides.motion_ready ? (native_motion ? 4u : 1u) : 0u) | (guides.depth_ready ? (native_depth ? 8u : 2u) : 0u)
+      ? (guides.motion_ready ? (native_motion ? 4u : 1u) : 0u)
+          | (guides.depth_ready ? (depth_source == DepthSource::NATIVE ? 8u : 2u) : 0u)
       : 0u);
+  const bool reset = source.reset || window->nr_guide_mask != guide_mask || window->nr_depth_source != depth_source;
   guides.extent = source.extent;
   if (!matching_source || !guides.motion_ready || !guides.depth_ready) {
     const auto clear = reinterpret_cast<PFN_vkCmdClearColorImage>(
@@ -487,7 +497,7 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
   parameters.Set(NVSDK_NGX_Parameter_Height, guides.extent.height);
   parameters.Set(NVSDK_NGX_Parameter_MV_Scale_X, static_cast<float>(guides.extent.width));
   parameters.Set(NVSDK_NGX_Parameter_MV_Scale_Y, static_cast<float>(guides.extent.height));
-  parameters.Set(NVSDK_NGX_Parameter_Reset, static_cast<int>(source.reset || window->nr_guide_mask != guide_mask));
+  parameters.Set(NVSDK_NGX_Parameter_Reset, static_cast<int>(reset));
   capability::Input capability{
       .api = capability::Api::VULKAN, .backend = capability::Backend::NATIVE, .plan = plan,
       .main_resolution = {.follow_input = nr_follow_input_res.load(), .scale = nr_resolution_scale.load()},
@@ -497,8 +507,10 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
   }
   const bool estimated_visibility = (guide_mask & 1u) != 0 && guides.confidence != VK_NULL_HANDLE
                                     && guides.confidence_view != VK_NULL_HANDLE;
-  const auto mask_depth = ((guide_mask & 2u) != 0 ? PresentGuideEvidence::Depth::ESTIMATED
-      : (guide_mask & 8u) != 0 ? PresentGuideEvidence::Depth::NATIVE : PresentGuideEvidence::Depth::UNAVAILABLE);
+  const auto mask_depth = (depth_source == DepthSource::NATIVE ? PresentGuideEvidence::Depth::NATIVE
+      : depth_source == DepthSource::CURRENT_MODEL || depth_source == DepthSource::INTERMITTENT
+          ? PresentGuideEvidence::Depth::ESTIMATED
+          : PresentGuideEvidence::Depth::UNAVAILABLE);
   ControlMaskDepthFrame mask_depth_frame;
   if (mask_depth == PresentGuideEvidence::Depth::ESTIMATED
       && source.visible.offset.x >= 0 && source.visible.offset.y >= 0) {
@@ -507,7 +519,7 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
         .view = ControlMaskDepthView({static_cast<uint32_t>(source.visible.offset.x),
             static_cast<uint32_t>(source.visible.offset.y), source.visible.extent.width, source.visible.extent.height},
             source.extent.width, source.extent.height, guides.extent.width, guides.extent.height),
-        .reset = source.reset || window->nr_guide_mask != guide_mask};
+        .reset = reset};
   }
   bool evaluated_model = false;
   const auto result = ProcessNr(buffer, window->nr_key, &parameters, capability, command, {
@@ -562,6 +574,7 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
     }
     submitted_injections.fetch_add(1, std::memory_order_relaxed);
     window->nr_guide_mask = guide_mask;
+    window->nr_depth_source = depth_source;
     window->control_mask_depth_frame = mask_depth_frame;
     if (!window->nr_ready) {
       window->nr_ready = true;
@@ -848,6 +861,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
             : temporal_guides::Encoding::SDR)};
     const auto resolved = temporal_media::registry.Resolve({reinterpret_cast<uintptr_t>(slot.image), 0}, application);
     if (window->timeline.Observe(resolved.frame) == temporal_guides::Observation::NEW_FRAME) {
+      const auto depth_policy = RequestedTemporalDepthPolicy();
       const auto& pair = window->timeline.pair;
       if (!pair.continuous) {
         ++window->source_epoch;
@@ -916,7 +930,9 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
               vulkan_backend::EstimatorApi{.create = module.create, .record = module.record, .commit = module.commit,
                    .destroy = module.destroy, .stage_nvof = module.stage_nvof, .discard_nvof = module.discard_nvof,
                    .record_motion_source = module.record_motion_source, .stage_nvof_tuned = module.stage_nvof_tuned,
-                   .stage_nvof_analysis = module.stage_nvof_analysis, .record_amd_flow = module.record_amd_flow},
+                   .stage_nvof_analysis = module.stage_nvof_analysis, .record_amd_flow = module.record_amd_flow,
+                   .record_shared_guides = module.record_shared_guides,
+                   .enqueue_standalone_estimate = module.enqueue_standalone_estimate},
                native_queue, window->extent, window->format,
                temporal_backend::Shader{.data = __temporal_guides.data(), .size = __temporal_guides.size()}, module.assets.c_str(),
                std::move(window->prepared_interop), UnwrapPresentInteropDevice, amd_settings, analysis_source);
@@ -969,7 +985,9 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
         }
       }
       const bool import_guides = nr_guides || dlaa_ready;
-      vulkan_backend::EstimateReceipt receipt;
+      const bool want_depth = (nr && estimate_nr) || fg || dlaa_ready || dlaa_warming;
+      vulkan_backend::EstimateReceipt receipt{.depth = {.policy = depth_policy,
+          .unavailable_reason = (want_depth ? "vulkan_depth_estimator_unavailable" : nullptr)}};
       const auto nvof = RequestedTemporalNvof();
       if ((nr_guides || fg || dlaa_ready || dlaa_warming) && window->estimator != nullptr) {
         const auto confidence_target = [](void* owner, vulkan_backend::Guides* target) noexcept {
@@ -1003,7 +1021,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
         window->estimator_has_nr_or_fg_reader |= nr || fg;
         receipt = window->estimator->Record(source, window->targets, request, import_guides, &native,
             ((nr && estimate_nr) || dlaa_ready) ? +confidence_target : nullptr, window, nvof,
-            dlaa_ready ? +dlaa_motion_target : nullptr, amd_settings.refinement);
+            dlaa_ready ? +dlaa_motion_target : nullptr, amd_settings.refinement, depth_policy, want_depth);
         if (window->dlaa_motion != nullptr
             && receipt.dlaa.guides.motion == reinterpret_cast<VkImage>(window->dlaa_motion->image.handle)) {
           window->dlaa_motion_layout = receipt.dlaa.guides.motion_layout;
@@ -1016,6 +1034,10 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       }
       if (receipt.guides_submitted) {
         window->targets = receipt.guides;
+      }
+      {
+        std::unique_lock lock(window->native_guides_mutex);
+        window->guide_depth = (estimate ? std::optional{receipt.depth} : std::nullopt);
       }
       bool waits_consumed = receipt.source_submitted;
       if (nr && !waits_consumed && request.waitSemaphoreCount != 0) {
@@ -1038,11 +1060,12 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
           }
         }
       }
-      if (nr && (!require_native || (receipt.native_motion && receipt.native_depth))) {
+      if (nr && (!require_native || (receipt.native_motion && receipt.native_depth
+          && receipt.guides.motion_ready && receipt.guides.depth_ready))) {
         present_frames_seen.fetch_add(1, std::memory_order_relaxed);
         GuardHook([&] {
           edited = RecordPresentNr(window, host_queue, source, nr_guides ? receipt.guides : vulkan_backend::Guides{},
-                                    plan, nr_guides && receipt.native_motion, nr_guides && receipt.native_depth,
+                                    plan, nr_guides && receipt.native_motion, receipt.depth.source,
                                     before_effects, receipt.motion_source, receipt.amd_analysis);
         });
       }
