@@ -10,7 +10,8 @@ inline uint32_t RecordNativePresentGuides(
   const bool fg = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
   const bool nr = enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent
       && policy != kPresentGuidesNever && temporal_vulkan_present_ready.load(std::memory_order_relaxed);
-  if (!fg && !nr) return 0;
+  const bool dlaa = native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
+  if (!fg && !nr && !dlaa) return 0;
 
   auto* block = const_cast<NVSDK_NGX_Parameter*>(parameters);
   const auto get_resource = [&](const char* name) -> const NVSDK_NGX_ImageViewInfo_VK* {
@@ -42,7 +43,8 @@ inline uint32_t RecordNativePresentGuides(
   {
     std::shared_lock lock(present_windows.mutex);
     for (const auto& [identity, window] : present_windows.windows) {
-      if (window->device.device != native || (!window->nr_capable && window->proxy == nullptr)) continue;
+      if (window->device.device != native
+          || (!window->nr_capable && window->proxy == nullptr && (!dlaa || !window->dlaa_color))) continue;
       const auto image = std::ranges::find_if(window->images, [&](const PresentSlot& item) { return item.image == output->Image; });
       if (image == window->images.end()) continue;
       owner = window;
@@ -51,7 +53,7 @@ inline uint32_t RecordNativePresentGuides(
     }
   }
   if (owner == nullptr || owner->device.game_queue == VK_NULL_HANDLE
-      || !((nr && owner->nr_capable) || (fg && owner->proxy != nullptr))) return 0;
+      || !((nr && owner->nr_capable) || (fg && owner->proxy != nullptr) || (dlaa && owner->dlaa_color))) return 0;
   std::shared_lock calls(owner->calls);
   if (!owner->accepting) return 0;
   // The native write must cover the same actual output. The exact image

@@ -248,16 +248,20 @@ class NativeDlaaWindow {
       return {.status = {.result = ResultVk::UNSUPPORTED, .reason = "vulkan_dlaa_color_region_changed"}};
     }
     const auto& guides = receipt.guides;
-    if (!guides.motion_ready || !guides.depth_ready
-        || guides.extent.width != source.extent.width || guides.extent.height != source.extent.height
+    if (guides.extent.width != source.extent.width || guides.extent.height != source.extent.height
         || guides.source_epoch != source.source_epoch || guides.source_sequence != source.source_sequence) {
       return {.status = {.result = ResultVk::BUSY, .reason = "current_guides_not_ready"}};
     }
     const auto provider = (receipt.source == MotionSourceDx12::AMD_ESTIMATED  ? native_dlaa::EstimatedMotionVk::AMD
                            : receipt.source == MotionSourceDx12::NV_ESTIMATED ? native_dlaa::EstimatedMotionVk::NVOF
                                                                               : native_dlaa::EstimatedMotionVk::NONE);
-    if (provider == native_dlaa::EstimatedMotionVk::NONE) {
-      return {.status = {.result = ResultVk::UNSUPPORTED, .reason = "vulkan_dlaa_no_current_estimated_motion"}};
+    if (provider == native_dlaa::EstimatedMotionVk::NONE || !guides.motion_ready) {
+      return {.status = {.result = ResultVk::BUSY, .reason = "vulkan_dlaa_no_current_estimated_motion"}};
+    }
+    // The estimator imports one normalized reverse-Z surface for this source
+    // before this queue's Evaluate. The same binding accepts a fallback plane.
+    if (!guides.depth_ready) {
+      return {.status = {.result = ResultVk::BUSY, .reason = "vulkan_dlaa_no_current_depth"}};
     }
     auto input = Input(source);
     const auto color = Color(host, source, &input);
@@ -294,8 +298,8 @@ class NativeDlaaWindow {
     input.frame.estimated_motion = provider;
     input.guides_generation = guides.source_epoch;
     input.guides_sequence = guides.source_sequence;
-    input.motion_ready = true;
-    input.depth_ready = true;
+    input.motion_ready = guides.motion_ready;
+    input.depth_ready = guides.depth_ready;
     if (guides.confidence != VK_NULL_HANDLE && guides.confidence_view != VK_NULL_HANDLE) {
       input.confidence = read(guides.confidence, guides.confidence_view, VK_FORMAT_R16_SFLOAT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
