@@ -113,7 +113,7 @@ int wmain(int argc, wchar_t** argv) try {
         GetProcAddress(module.get(), "NexusTemporalReadDepthCoverageDx12"));
     Check(create && destroy && legacy && resolved && coverage, "require legacy and resolved companion exports");
 
-    constexpr uint32_t WIDTH = 32, HEIGHT = 24, LEFT = 3, TOP = 5, ROI_WIDTH = 22, ROI_HEIGHT = 13;
+    constexpr uint32_t WIDTH = 256, HEIGHT = 128, LEFT = 3, TOP = 5, ROI_WIDTH = 222, ROI_HEIGHT = 111;
     constexpr auto FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
     const backend::CreateDx12 create_info{.device = gpu.device.Get(), .width = WIDTH, .height = HEIGHT,
         .analysis_width = WIDTH, .analysis_height = HEIGHT, .format = FORMAT,
