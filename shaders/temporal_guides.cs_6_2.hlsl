@@ -864,6 +864,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
   }
 #endif
   int lowest_cell_offset = 3;
+#if defined(NR_NEXUS_AMD_FLOW_GUIDE_PLAN)
+  int exact_depth_offset = 3;
+#endif
   bool competing_flow = false;
   [unroll] for (int y = -1; y <= 1; ++y) {
     [unroll] for (int x = -1; x <= 1; ++x) {
@@ -882,6 +885,11 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       }
 #if defined(NR_NEXUS_AMD_FLOW_HQ)
       if (planning) work.taps += 3u + uint(has_native_depth != 0);
+#if defined(NR_NEXUS_AMD_FLOW_GUIDE_PLAN)
+      // The same displacement already scored at least as well at a closer zero-penalty match.
+      // Keep the replay charge because FINISH still evaluates these taps.
+      if (matches_cell && offset >= exact_depth_offset) continue;
+#endif
       float4 old_sample = cell_old_sample;
       float2 old_gradient = cell_old_gradient;
       [branch] if (!matches_cell) {
@@ -904,6 +912,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       const float candidate_depth = has_native_depth != 0
           ? NativeDepth.SampleLevel(LinearClamp, candidate_uv * depth_view.xy + depth_view.zw, 0) : native_depth;
       const float depth_difference = abs(native_depth - candidate_depth) / max(max(abs(native_depth), abs(candidate_depth)), 0.01);
+#if defined(NR_NEXUS_AMD_FLOW_GUIDE_PLAN)
+      if (has_native_depth != 0 && matches_cell && depth_difference == 0.0) exact_depth_offset = offset;
+#endif
       const float exposure_match = clamp(current_luma / max(old_luma, 0.02), 0.5, 2.0);
       const float2 difference = abs(current_gradient - old_gradient * exposure_match);
       const float structure_error = (difference.x + difference.y) / relative_contrast;
