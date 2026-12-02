@@ -10,6 +10,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -989,23 +990,12 @@ struct Context {
     const float scale_y = (model_height != 0 ? visible_height * fit_scale / model_height : 1.f);
     Constants constants{depth_width, depth_height, analysis_width, analysis_height, 0, 0, transfer_function, depth_history_valid ? 1u : 0u, model_width, model_height, chain_count, use_anchor ? 1u : 0u, scale_x, scale_y, (1.f - scale_x) * 0.5f, (1.f - scale_y) * 0.5f, {input.motion_view_scale_x, input.motion_view_scale_y, input.motion_view_offset_x, input.motion_view_offset_y}, {input.motion_to_uv_x, input.motion_to_uv_y}, native_motion != nullptr ? 1u : 0u, input.native_depth != nullptr ? 1u : 0u, {input.depth_view_scale_x, input.depth_view_scale_y, input.depth_view_offset_x, input.depth_view_offset_y}, {input.native_depth_inverted ? 1u : 0u, std::bit_cast<uint32_t>(jitter_delta[0]), std::bit_cast<uint32_t>(jitter_delta[1]), 0u}, {visible[0], visible[1], visible[2], visible[3]}};
     StandaloneEstimateSlot* current_estimate = nullptr;
+    Constants current_depth_constants{};
     const auto bind = [&](uint32_t mode, uint32_t page, ID3D12GraphicsCommandList* commands = nullptr) {
       if (commands == nullptr) {
         commands = input.commands;
       }
-      auto pass = constants;
-      const bool current_depth_pass = (mode == 11 || mode == 12);
-      if (current_depth_pass) {
-        pass.anchor_width = current_estimate->session->width;
-        pass.anchor_height = current_estimate->session->height;
-        const float scale = std::min(pass.anchor_width / visible_width, pass.anchor_height / visible_height);
-        pass.scale_x = visible_width * scale / pass.anchor_width;
-        pass.scale_y = visible_height * scale / pass.anchor_height;
-        pass.offset_x = (1.f - pass.scale_x) * .5f;
-        pass.offset_y = (1.f - pass.scale_y) * .5f;
-        const auto depth_constants = camera::VirtualCamera::DepthConstants();
-        std::ranges::copy(depth_constants, pass.depth_view);
-      }
+      auto pass = (mode == 11 || mode == 12 ? current_depth_constants : constants);
       const auto cpu_start = descriptors->GetCPUDescriptorHandleForHeapStart();
       const auto gpu_start = descriptors->GetGPUDescriptorHandleForHeapStart();
       const auto base = (input.slot * PASSES_PER_SOURCE + page) * DESCRIPTORS_PER_PASS;
@@ -1160,6 +1150,31 @@ struct Context {
         }
       }
       current_estimate = estimated_slot.get();
+      if (current_estimate != nullptr) {
+        auto& pass = current_depth_constants;
+        pass = constants;
+        pass.anchor_width = current_estimate->session->width;
+        pass.anchor_height = current_estimate->session->height;
+        const float scale = std::min(pass.anchor_width / visible_width, pass.anchor_height / visible_height);
+        pass.scale_x = std::min(1.f, visible_width * scale / pass.anchor_width);
+        pass.scale_y = std::min(1.f, visible_height * scale / pass.anchor_height);
+        pass.offset_x = (1.f - pass.scale_x) * .5f;
+        pass.offset_y = (1.f - pass.scale_y) * .5f;
+        // Inclusive model texel centers inside the fitted image. The model
+        // input and the depth remap must agree which texels are padding.
+        const auto first_x = static_cast<uint32_t>(std::ceil(pass.offset_x * pass.anchor_width - .5f));
+        const auto first_y = static_cast<uint32_t>(std::ceil(pass.offset_y * pass.anchor_height - .5f));
+        if (2 * first_x >= pass.anchor_width || 2 * first_y >= pass.anchor_height) {
+          current_estimate = nullptr;
+        } else {
+          pass.padding[0] = first_x;
+          pass.padding[1] = first_y;
+          pass.padding[2] = pass.anchor_width - 1 - first_x;
+          pass.padding[3] = pass.anchor_height - 1 - first_y;
+          const auto depth_constants = camera::VirtualCamera::DepthConstants();
+          std::ranges::copy(depth_constants, pass.depth_view);
+        }
+      }
       if (current_estimate != nullptr && SUCCEEDED(current_estimate->allocator->Reset())
           && SUCCEEDED(current_estimate->convert->Reset(current_estimate->allocator.Get(), nullptr))) {
         auto* const conversion = current_estimate->convert.Get();

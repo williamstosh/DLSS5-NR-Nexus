@@ -7,7 +7,7 @@ cbuffer Settings : register(b0) {
   float4 motion_view;
   float2 motion_to_uv; uint has_native_motion, has_native_depth;
   float4 depth_view;
-  uint4 padding;
+  uint4 padding;  // Modes 11/12: first and last inclusive model image texels.
   float4 source_visible;
 }
 Texture2D<float4> Current : register(t0);
@@ -111,10 +111,9 @@ float SampleConfidence(float2 uv) {
 
 float SampleModelDepth(float2 uv) {
   uv = uv * float2(viewport_scale_x, viewport_scale_y) + float2(viewport_offset_x, viewport_offset_y);
-  const float2 last = float2(anchor_width - 1, anchor_height - 1);
-  const float2 position = clamp(uv * float2(anchor_width, anchor_height) - 0.5, 0.0, last);
+  const float2 position = clamp(uv * float2(anchor_width, anchor_height) - 0.5, float2(padding.xy), float2(padding.zw));
   const int2 first = int2(floor(position));
-  const int2 second = min(first + 1, int2(last));
+  const int2 second = min(first + 1, int2(padding.zw));
   const float2 blend = frac(position);
   return lerp(lerp(AnchorDepth[first.y * anchor_width + first.x], AnchorDepth[first.y * anchor_width + second.x], blend.x),
       lerp(AnchorDepth[second.y * anchor_width + first.x], AnchorDepth[second.y * anchor_width + second.x], blend.x), blend.y);
@@ -168,7 +167,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     const float2 uv = ((pixel + 0.5) / float2(anchor_width, anchor_height) - float2(viewport_offset_x, viewport_offset_y))
         / float2(viewport_scale_x, viewport_scale_y);
     float3 color = float3(0.485, 0.456, 0.406);
-    if (all(uv >= 0.0) && all(uv <= 1.0)) {
+    const bool image_texel = (mode == 12 ? all(pixel >= padding.xy) && all(pixel <= padding.zw)
+                                        : all(uv >= 0.0) && all(uv <= 1.0));
+    if (image_texel) {
       float2 source_uv = uv * source_visible.xy + source_visible.zw;
       if (mode == 12) {
         const float2 half_texel = 0.5 / float2(width, height);
