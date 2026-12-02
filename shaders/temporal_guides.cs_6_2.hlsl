@@ -141,6 +141,13 @@ bool HqContextSupports(float2 uv, float2 spacing, float4 centers, float3 referen
       && candidate_cost + 0.012 * support < regular_cost;
 }
 
+static const int kHqBandProbeStep = 4;
+
+bool HqSameDepth(float reference, float2 uv) {
+  const float sample = NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0);
+  return abs(reference - sample) <= 0.08 * max(0.01, max(abs(reference), abs(sample)));
+}
+
 float HqBandColorError(float3 reference, float3 sample) {
   const float signal = max(0.1, dot(abs(reference) + abs(sample), 1.0 / 3.0));
   return SurfaceColorPenalty(reference, sample) + dot(abs(reference - sample), 1.0 / 3.0) / signal;
@@ -181,8 +188,7 @@ bool MatchHqBand(float2 uv, float2 normal, float2 tangent, float4 centers, float
     const float3 outside = CurrentSource.SampleLevel(LinearClamp, outside_uv, 0).rgb;
     if (SurfaceColorPenalty(color, outside) > 0.065) continue;
     if (has_native_depth == 0) return false;
-    const float outside_depth = NativeDepth.SampleLevel(LinearClamp, outside_uv * depth_view.xy + depth_view.zw, 0);
-    if (abs(native_depth - outside_depth) <= 0.08 * max(0.01, max(abs(native_depth), abs(outside_depth)))) return false;
+    if (HqSameDepth(native_depth, outside_uv)) return false;
   }
 
   // A whole analysis block can belong to the background. Find an interior
@@ -192,7 +198,7 @@ bool MatchHqBand(float2 uv, float2 normal, float2 tangent, float4 centers, float
   float3 previous_color = 0.0;
   bool saw_interior = false;
   bool left_interior = false;
-  [loop] for (int step = -16; step <= 16; step += 4) {
+  [loop] for (int step = -16; step <= 16; step += kHqBandProbeStep) {
     const float2 trial = uv + normal * step;
     if (any(trial < centers.xy) || any(trial > centers.zw)) continue;
     const float3 tap = PreviousSource.SampleLevel(LinearClamp, trial, 0).rgb;
@@ -212,7 +218,7 @@ bool MatchHqBand(float2 uv, float2 normal, float2 tangent, float4 centers, float
   }
   if (best_score >= 0.15) return false;
   const int2 previous_edges = HqBandEdges(PreviousSource, uv + normal * best_step, normal, centers, previous_color);
-  if (previous_edges.y - previous_edges.x < 4) return false;
+  if (previous_edges.y - previous_edges.x - 1 < kHqBandProbeStep) return false;
   const int2 shift = best_step + previous_edges - current_edges;
   if (abs(shift.x - shift.y) > 1 || any(abs(shift) > 16)) return false;
 
@@ -226,6 +232,9 @@ bool MatchHqBand(float2 uv, float2 normal, float2 tangent, float4 centers, float
     if (any(min(uv, old_uv) + offset < centers.xy) || any(max(uv, old_uv) + offset > centers.zw)) continue;
     const float3 current = CurrentSource.SampleLevel(LinearClamp, uv + offset, 0).rgb;
     if (HqBandColorError(color, current) >= 0.15) continue;
+    if (has_native_depth != 0) {
+      if (!HqSameDepth(native_depth, uv + offset)) continue;
+    }
     const float3 previous = PreviousSource.SampleLevel(LinearClamp, old_uv + offset, 0).rgb;
     residual = max(residual, HqBandColorError(current, previous));
     ++tangent_support;
@@ -246,8 +255,9 @@ bool FindHqThinMotion(float2 uv, float2 source_texel, float2 block_pixels, float
   const int2 vertical = HqBandEdges(CurrentSource, uv, y, centers, color);
   const int width = horizontal.y - horizontal.x - 1;
   const int height = vertical.y - vertical.x - 1;
-  const bool thin_x = width >= 3 && width < block_pixels.x;
-  const bool thin_y = height >= 3 && height < block_pixels.y;
+  // The sparse previous-frame probes must have a site inside the band.
+  const bool thin_x = width >= kHqBandProbeStep && width < block_pixels.x;
+  const bool thin_y = height >= kHqBandProbeStep && height < block_pixels.y;
   const bool prefer_x = (thin_x && (!thin_y || width <= height));
   // At the end of a thin object its texture can make the tangent look
   // narrower than the silhouette. Try the other supported axis if that
@@ -286,7 +296,7 @@ float2 DensifyHqMotion(float2 uv, float2 local_uv, float2 regular_vector, float 
   // residual on that match can justify checking the full silhouette.
   const bool short_match = any(regular_motion != 0.0) && all(abs(regular_motion) <= 8.01 * source_texel);
   // The guide pixel cap also bounds this work: at most 72 color taps and
-  // four current-depth taps across the two searches.
+  // eight current-depth taps across the two searches.
   [branch] if (regular_error > 0.07 || (short_match && regular_error > 0.003)) {
     float2 thin_motion;
     float thin_error;
@@ -335,9 +345,7 @@ float2 DensifyHqMotion(float2 uv, float2 local_uv, float2 regular_vector, float 
     const float2 seed_uv = source_visible.zw
         + (seed_start + 0.5 * min(8.0, analysis_size - seed_start)) * analysis_to_source_uv;
     if (has_native_depth != 0) {
-      const float seed_depth = NativeDepth.SampleLevel(LinearClamp, seed_uv * depth_view.xy + depth_view.zw, 0);
-      const float depth_scale = max(0.01, max(abs(native_depth), abs(seed_depth)));
-      if (abs(native_depth - seed_depth) > 0.08 * depth_scale) continue;
+      if (!HqSameDepth(native_depth, seed_uv)) continue;
     }
     const float3 seed_color = CurrentSource.SampleLevel(LinearClamp, clamp(seed_uv, centers.xy, centers.zw), 0).rgb;
     if (SurfaceColorPenalty(current_center, seed_color) > 0.065) continue;
