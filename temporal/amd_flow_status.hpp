@@ -38,7 +38,9 @@ struct AmdFlowStatusSlot {
   // The cut texture starts at byte zero and occupies the first pitched row.
   static constexpr uint32_t RESTART_REQUESTS_OFFSET = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
   static constexpr uint32_t FALLBACK_FLAG_OFFSET = RESTART_REQUESTS_OFFSET + sizeof(uint32_t);
-  static constexpr uint32_t GUIDE_FALLBACK_OFFSET = FALLBACK_FLAG_OFFSET + sizeof(uint32_t);
+  static constexpr uint32_t GUIDE_TAPS_OFFSET = FALLBACK_FLAG_OFFSET + sizeof(uint32_t);
+  static constexpr uint32_t GUIDE_REVISITS_OFFSET = GUIDE_TAPS_OFFSET + sizeof(uint32_t);
+  static constexpr uint32_t GUIDE_FALLBACK_OFFSET = GUIDE_REVISITS_OFFSET + sizeof(uint32_t);
   static constexpr uint32_t READBACK_BYTES = GUIDE_FALLBACK_OFFSET + sizeof(uint32_t);
 
   Microsoft::WRL::ComPtr<ID3D12Resource> readback;
@@ -110,7 +112,16 @@ inline AmdFlowCompletionDx12 ResolveAmdFlowCompletion(
 
 }  // namespace internal
 
-inline AmdFlowCompletionState QueryAmdFlowCompletion(uint64_t product_id, AmdFlowCompletionDx12* completion) noexcept {
+struct AmdFlowWorkStats {
+  uint32_t guide_taps = 0;
+  uint32_t guide_revisits = 0;
+  bool search_exhausted = false;
+  bool guides_exhausted = false;
+  bool available = false;
+};
+
+inline AmdFlowCompletionState QueryAmdFlowCompletion(uint64_t product_id, AmdFlowCompletionDx12* completion,
+                                                      AmdFlowWorkStats* work = nullptr) noexcept {
   if (product_id == 0 || completion == nullptr) return AmdFlowCompletionState::UNAVAILABLE;
   auto& registry = internal::FlowStatusRegistry();
   const std::shared_lock lock(registry.mutex, std::try_to_lock);
@@ -129,6 +140,12 @@ inline AmdFlowCompletionState QueryAmdFlowCompletion(uint64_t product_id, AmdFlo
   const auto* words = static_cast<const uint32_t*>(mapped);
   const auto write_status = ((words[0] & 0x0fu) == 0 ? AmdFlowWriteStatus::WRITTEN : AmdFlowWriteStatus::SCENE_CHANGE);
   *completion = internal::ResolveAmdFlowCompletion(slot.provisional, write_status, words);
+  if (work != nullptr && dynamic) {
+    *work = {.guide_taps = words[AmdFlowStatusSlot::GUIDE_TAPS_OFFSET / sizeof(uint32_t)],
+        .guide_revisits = words[AmdFlowStatusSlot::GUIDE_REVISITS_OFFSET / sizeof(uint32_t)],
+        .search_exhausted = words[AmdFlowStatusSlot::FALLBACK_FLAG_OFFSET / sizeof(uint32_t)] != 0,
+        .guides_exhausted = words[AmdFlowStatusSlot::GUIDE_FALLBACK_OFFSET / sizeof(uint32_t)] != 0, .available = true};
+  }
   const D3D12_RANGE written{0, 0};
   slot.buffer->Unmap(0, &written);
   return AmdFlowCompletionState::COMPLETE;

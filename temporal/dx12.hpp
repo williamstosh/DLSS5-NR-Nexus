@@ -107,7 +107,6 @@ struct AmdFlowWorkspace {
 
   enum class GuidePass : uint32_t { CLEAR = 1, PLAN, RESOLVE, FINISH };
   // Matches the guide shader's scratch header and the z/w members of padding.
-  static constexpr uint64_t GUIDE_WORK_FALLBACK_OFFSET = 2 * sizeof(uint32_t);
   static constexpr uint64_t GUIDE_WORK_HEADER_BYTES = 3 * sizeof(uint32_t);
   static constexpr uint64_t GUIDE_WORK_TILE_BYTES = 4 * sizeof(uint32_t);
   static constexpr uint32_t GUIDE_TAP_LIMIT_CONSTANT = 30;
@@ -223,13 +222,12 @@ struct AmdFlowWorkspace {
     DispatchGuides(commands, true);
   }
 
-  void CopyGuideFallback(ID3D12GraphicsCommandList* commands, ID3D12Resource* destination) const {
+  void CopyGuideWork(ID3D12GraphicsCommandList* commands, ID3D12Resource* destination) const {
     D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         .Transition = {.pResource = guide_work.resource.Get(), .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             .StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
     commands->ResourceBarrier(1, &barrier);
-    commands->CopyBufferRegion(destination, AmdFlowStatusSlot::GUIDE_FALLBACK_OFFSET, guide_work.resource.Get(),
-                               GUIDE_WORK_FALLBACK_OFFSET, sizeof(uint32_t));
+    commands->CopyBufferRegion(destination, AmdFlowStatusSlot::GUIDE_TAPS_OFFSET, guide_work.resource.Get(), 0, GUIDE_WORK_HEADER_BYTES);
     std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
     commands->ResourceBarrier(1, &barrier);
   }
@@ -1198,8 +1196,9 @@ struct Context {
     if (flow_status.product_id != 0 && prior_flow.product_id == flow_status.product_id
         && xefg_stage_timing::Enabled()) {
       AmdFlowCompletionDx12 completion;
+      AmdFlowWorkStats work;
       // The old ID is still registered. Query checks its own fence before mapping.
-      const auto state = QueryAmdFlowCompletion(prior_flow.product_id, &completion);
+      const auto state = QueryAmdFlowCompletion(prior_flow.product_id, &completion, &work);
       TraceLoggingWrite(xefg_stage_timing::Provider(), "AmdFlowProducerWrite", TraceLoggingLevel(5),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Producer"),
           TraceLoggingUInt64(prior_flow.product_id, "Product"),
@@ -1211,6 +1210,11 @@ struct Context {
           TraceLoggingUInt32(static_cast<uint32_t>(prior_flow.requested), "Requested"),
           TraceLoggingUInt32(static_cast<uint32_t>(completion.fallback == AmdFlowFallback::NONE
                                                    ? prior_flow.fallback : completion.fallback), "Fallback"),
+          TraceLoggingBool(work.available, "WorkAvailable"),
+          TraceLoggingBool(work.search_exhausted, "SearchBudgetExhausted"),
+          TraceLoggingBool(work.guides_exhausted, "GuideBudgetExhausted"),
+          TraceLoggingUInt32(work.guide_taps, "GuideTapsCharged"),
+          TraceLoggingUInt32(work.guide_revisits, "GuideRevisitsPlanned"),
           TraceLoggingUInt32(prior_flow.grid.width, "GridWidth"),
           TraceLoggingUInt32(prior_flow.grid.height, "GridHeight"));
     }
@@ -1641,7 +1645,7 @@ struct Context {
             input.commands->CopyBufferRegion(flow_status.readback.Get(), AmdFlowStatusSlot::RESTART_REQUESTS_OFFSET,
                                              active_amd_workspace->budget.resource.Get(), 0,
                                              AmdFlowWorkspace::BUDGET_COMPLETION_BYTES);
-            active_amd_workspace->CopyGuideFallback(input.commands, flow_status.readback.Get());
+            active_amd_workspace->CopyGuideWork(input.commands, flow_status.readback.Get());
           }
         } else if (!ready) {
           amd_flow.write_status = AmdFlowWriteStatus::WARMING;

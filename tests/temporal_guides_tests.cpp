@@ -112,8 +112,10 @@ int main() {
     static_assert(sizeof(AmdFlowCompletionDx12) == 20
                   && AmdFlowStatusSlot::RESTART_REQUESTS_OFFSET == 256
                   && AmdFlowStatusSlot::FALLBACK_FLAG_OFFSET == 260
-                  && AmdFlowStatusSlot::GUIDE_FALLBACK_OFFSET == 264
-                  && AmdFlowStatusSlot::READBACK_BYTES == 268);
+                  && AmdFlowStatusSlot::GUIDE_TAPS_OFFSET == 264
+                  && AmdFlowStatusSlot::GUIDE_REVISITS_OFFSET == 268
+                  && AmdFlowStatusSlot::GUIDE_FALLBACK_OFFSET == 272
+                  && AmdFlowStatusSlot::READBACK_BYTES == 276);
     const AmdFlowCompletionDx12 provisional{.restart_limit = 8};
     std::array<uint32_t, AmdFlowStatusSlot::READBACK_BYTES / sizeof(uint32_t)> readback{};
     readback[AmdFlowStatusSlot::RESTART_REQUESTS_OFFSET / sizeof(uint32_t)] = 8;
