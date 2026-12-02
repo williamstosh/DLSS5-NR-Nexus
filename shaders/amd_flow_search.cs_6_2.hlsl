@@ -68,7 +68,29 @@ groupshared uint CoarseSecondaryKey;
 
 float2 WindowCenter(uint2 cell) {
   const uint2 first = cell * window_stride;
-  return 0.5 * (first + min(first + window_stride, analysis_extent) - 1);
+  return 0.5 * (first + min(first + window_stride, analysis_extent));
+}
+
+float2 LevelToBaseCenter(float2 position) {
+  const float2 last = float2(source_extent - 1);
+  const float2 shift = 0.5 * float2(source_extent * level - analysis_extent);
+  // Only the interval ending at a partial last texel is shorter. Beyond the
+  // valid centers use the nominal spacing so outside samples stay outside.
+  const float2 weight = max(saturate(position - (last - 1.0)), float2(last == 0.0));
+  return (position + 0.5) * level - shift * weight;
+}
+
+float2 BaseToLevelCenter(float2 center) {
+  const float2 last = float2(source_extent - 1);
+  const float2 shift = 0.5 * float2(source_extent * level - analysis_extent) / level;
+  const float2 nominal = center / level - 0.5;
+  const float2 weight = max(saturate((nominal - (last - 1.0)) / (1.0 - shift)), float2(last == 0.0));
+  return nominal + shift * weight;
+}
+
+float2 LevelOffsetDelta(float2 position, float2 offset) {
+  if (all(source_extent * level == analysis_extent)) return offset * level;
+  return LevelToBaseCenter(position + offset) - LevelToBaseCenter(position);
 }
 
 int2 PatchOffset(uint tap) {
@@ -93,9 +115,12 @@ float4 LoadCurrent(int2 position) {
 
 float MatchCost(Patch patch, float2 delta) {
   const float2 base_previous_center = patch.base_center + delta;
-  if (any(base_previous_center < 0.0) || any(base_previous_center > float2(analysis_extent - 1))) return INVALID_COST;
+  if (any(base_previous_center < 0.5) || any(base_previous_center > float2(analysis_extent) - 0.5)) return INVALID_COST;
 
-  const float2 previous_center = patch.center + delta / level;
+  const bool partial_level = any(source_extent * level != analysis_extent);
+  const float2 level_delta = delta / level;
+  const float2 previous_center = patch.center + level_delta;
+  const bool integral_pyramid = !partial_level && all(frac(level_delta) == 0.0);
   const float2 previous_last = float2(source_extent - 1);
   const float2 inv_extent = rcp(float2(source_extent));
   uint covered = 0;
@@ -104,8 +129,15 @@ float MatchCost(Patch patch, float2 delta) {
   float color = 0.0;
   [unroll] for (uint tap = 0; tap < TAP_COUNT; ++tap) {
     const float4 current = patch.taps[tap];
-    const float2 position = previous_center + PatchOffset(tap);
-    if (current.a < 0.0 || any(position < 0.0) || any(position > previous_last)) continue;
+    if (current.a < 0.0) continue;
+    const int2 offset = PatchOffset(tap);
+    float2 position = previous_center + offset;
+    if (partial_level) {
+      // Apply the same base displacement at each tap's own center. Shifting
+      // the patch center alone would distort taps spanning the shortened gap.
+      position = BaseToLevelCenter(LevelToBaseCenter(patch.center + offset) + delta);
+    }
+    if (any(position < 0.0) || any(position > previous_last)) continue;
 
     float previous_luma;
     if (level == 1) {
@@ -116,8 +148,10 @@ float MatchCost(Patch patch, float2 delta) {
       const float3 a = clamp(current.rgb, -64.0, 64.0);
       const float3 b = clamp(previous.rgb, -64.0, 64.0);
       color += dot(abs(a - b) / (0.35 + max(abs(a), abs(b))), 1.0 / 3.0);
-    } else {
+    } else if (integral_pyramid) {
       previous_luma = Pyramid.Load(int3(int2(position), 0)).y;
+    } else {
+      previous_luma = Pyramid.SampleLevel(LinearClamp, (position + 0.5) * inv_extent, 0.0).y;
     }
     const float difference = current.a - previous_luma;
     signed_luma += difference;
@@ -142,13 +176,14 @@ float4 EncodeMatch(Match match, Match alternative, float contrast) {
   return float4(match.delta, confidence, margin);
 }
 
-float2 CoarseDelta(uint index) {
-  return float2(int2(index % COARSE_DIAMETER, index / COARSE_DIAMETER) - COARSE_RADIUS) * level;
+float2 CoarseDelta(uint index, float2 position) {
+  const int2 offset = int2(index % COARSE_DIAMETER, index / COARSE_DIAMETER) - COARSE_RADIUS;
+  return LevelOffsetDelta(position, offset);
 }
 
-uint CoarseKey(float cost, uint index) {
+uint CoarseKey(float cost, uint index, float2 delta) {
   if (cost >= INVALID_COST) return INVALID_KEY;
-  const float2 distance = abs(CoarseDelta(index));
+  const float2 distance = abs(delta);
   // At low resolution an unresolved periodic match can land several periods
   // away. A weak displacement prior keeps those ties near the observed patch.
   const float rank = cost + 0.00006 * (distance.x + distance.y);
@@ -207,7 +242,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
 
   Patch patch;
   patch.base_center = WindowCenter(cell);
-  patch.center = int2((patch.base_center + 0.5) / level);
+  patch.center = int2(patch.base_center / level);
   if (mode == 1) {
     if (group_index < TAP_COUNT) {
       CoarseLuma[group_index] = LoadCurrent(patch.center + PatchOffset(group_index)).a;
@@ -251,9 +286,10 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
   if (mode == 1) {
     uint lane_best = INVALID_KEY;
     [loop] for (uint index = group_index; index < COARSE_COUNT; index += GROUP_SIZE) {
-      const float cost = MatchCost(patch, CoarseDelta(index));
+      const float2 delta = CoarseDelta(index, patch.center);
+      const float cost = MatchCost(patch, delta);
       CoarseCosts[index] = cost;
-      lane_best = min(lane_best, CoarseKey(cost, index));
+      lane_best = min(lane_best, CoarseKey(cost, index, delta));
     }
     const uint wave_best = WaveActiveMin(lane_best);
     if (WaveIsFirstLane()) InterlockedMin(CoarsePrimaryKey, wave_best);
@@ -261,12 +297,13 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
 
     const uint best_index = CoarsePrimaryKey & 0x1ffu;
     if (CoarsePrimaryKey != INVALID_KEY) {
-      best.delta = CoarseDelta(best_index);
+      best.delta = CoarseDelta(best_index, patch.center);
       best.cost = CoarseCosts[best_index];
       uint lane_runner = INVALID_KEY;
       [loop] for (uint index = group_index; index < COARSE_COUNT; index += GROUP_SIZE) {
-        if (MotionDistance(best.delta, CoarseDelta(index)) < 2 * level) continue;
-        lane_runner = min(lane_runner, CoarseKey(CoarseCosts[index], index));
+        const float2 delta = CoarseDelta(index, patch.center);
+        if (MotionDistance(best.delta, delta) < 2 * level) continue;
+        lane_runner = min(lane_runner, CoarseKey(CoarseCosts[index], index, delta));
       }
       const uint wave_runner = WaveActiveMin(lane_runner);
       if (WaveIsFirstLane()) InterlockedMin(CoarseSecondaryKey, wave_runner);
@@ -275,7 +312,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
     if (group_index != 0) return;
     if (CoarseSecondaryKey != INVALID_KEY) {
       const uint runner_index = CoarseSecondaryKey & 0x1ffu;
-      runner.delta = CoarseDelta(runner_index);
+      runner.delta = CoarseDelta(runner_index, patch.center);
       runner.cost = CoarseCosts[runner_index];
     }
   } else {
@@ -283,7 +320,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
     // displacement is re-scored on this child window before it can propagate.
     // Past the penultimate center, the final pair brackets the same point
     // for a full or partial last parent cell.
-    const float2 parent_position = (patch.base_center + 0.5) / parent_step - 0.5;
+    const float2 parent_position = patch.base_center / parent_step - 0.5;
     const int2 parent_first = clamp(int2(floor(parent_position)), 0, max(int2(parent_extent) - 2, 0));
     Match seeds[17];
     const float separation = max(4.0, 2.0 * level);
@@ -301,12 +338,14 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
             packed = ParentSecondary.Load(int3(parent, 0));
           }
           if (packed.z > 0.0) {
+            // Parent deltas are already in base pixels, including when the
+            // parent's last center interval was shorter than a full step.
             seed.delta = packed.xy;
             seed.cost = (all(seed.delta == best.delta) ? best.cost : MatchCost(patch, seed.delta));
           }
         }
       } else if (index == 0 || restart) {
-        seed.delta = (index == 0 ? 0.0 : float2(PYRAMID_OFFSETS[index - 8]) * (4 * level));
+        seed.delta = (index == 0 ? 0.0 : LevelOffsetDelta(patch.center, 4 * PYRAMID_OFFSETS[index - 8]));
         seed.cost = MatchCost(patch, seed.delta);
       }
       seeds[index] = seed;
@@ -324,13 +363,14 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
     [unroll] for (uint peak = 0; peak < 2; ++peak) {
       Match match = peaks[peak];
       if (match.cost >= INVALID_COST) continue;
-      float step = float(level);
+      float step = 1.0;
       const uint steps = (level == 1 ? 3 : 1);
       [loop] for (uint iteration = 0; iteration < steps; ++iteration) {
         if (match.cost <= 0.000001) break;
         const float2 origin = match.delta;
+        const float2 level_origin = BaseToLevelCenter(LevelToBaseCenter(patch.center) + origin);
         [loop] for (uint offset = 1; offset < TAP_COUNT; ++offset) {
-          const float2 delta = origin + float2(PYRAMID_OFFSETS[offset]) * step;
+          const float2 delta = origin + LevelOffsetDelta(level_origin, PYRAMID_OFFSETS[offset] * step);
           const Match candidate = {delta, MatchCost(patch, delta)};
           if (Rank(candidate) < Rank(match)) match = candidate;
         }
