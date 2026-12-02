@@ -728,6 +728,104 @@ int main(int argc, char** argv) {
       RunProfileRuntimeCases(base_directory / "profile-runtime-cases");
     }
     if (test_case == "presets") {
+      {
+        namespace profile = runtime::profile_ui;
+        namespace data = renodx::addons::dlss5::profiles;
+        using data::Json;
+        const auto root = base_directory / "amd-refinement-slot";
+        std::filesystem::create_directories(root);
+        const DWORD required = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+        std::wstring previous_appdata(required, L'\0');
+        if (required != 0) {
+          const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", previous_appdata.data(), required);
+          if (length >= required) throw std::runtime_error("LOCALAPPDATA changed during test setup.");
+          previous_appdata.resize(length);
+        }
+        struct AppDataGuard {
+          std::wstring previous;
+          ~AppDataGuard() { SetEnvironmentVariableW(L"LOCALAPPDATA", previous.empty() ? nullptr : previous.c_str()); }
+        } appdata_guard{std::move(previous_appdata)};
+        if (!SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str())) {
+          throw std::runtime_error("Cannot isolate AMD refinement Slot storage.");
+        }
+        const auto settle = [] {
+          const auto deadline = GetTickCount64() + 10000;
+          while (profile::Busy()) {
+            profile::Tick();
+            if (GetTickCount64() >= deadline) throw std::runtime_error("AMD refinement Slot worker did not settle.");
+            Sleep(1);
+          }
+        };
+        profile::Initialize();
+        settle();
+        if (!profile::loaded) throw std::runtime_error(profile::notice);
+
+        const auto* refinement_key = runtime::kSetAmdFlowRefinement.key;
+        const auto saved_intensity = runtime::kSetIntensity.Get();
+        const auto saved_refinement = runtime::kSetAmdFlowRefinement.Get();
+        const auto saved_width = runtime::kSetAmdAnalysisWidth.Get();
+        const auto fixture_path = profile::storage_path;
+        const auto fixture_id = profile::game_id;
+        auto manifest = profile::state;
+        manifest.slots[3] = {.populated = true, .snapshot = {{"NRIntensity", 0.5f}}};
+        manifest.slots[4] = {.populated = true, .snapshot = {{refinement_key, 1u}}};
+        if (!WritePrivateProfileStringA(runtime::kConfigSection, "ProfileGameId", fixture_id.c_str(), ini_path.c_str())) {
+          throw std::runtime_error("Cannot bind the synthetic Slot manifest.");
+        }
+        const auto reload = [&] {
+          std::ofstream stream(fixture_path, std::ios::binary | std::ios::trunc);
+          stream << data::internal::Encode(manifest).dump();
+          stream.close();
+          if (!stream) throw std::runtime_error("Cannot write the synthetic Slot manifest.");
+          profile::loaded = false;
+          profile::Initialize();
+          settle();
+          return profile::loaded && profile::writable && profile::storage_path == fixture_path;
+        };
+        const auto switch_slot = [&](int index, unsigned expected, const char* description) {
+          profile::Request(profile::Action::SWITCH, index);
+          settle();
+          std::cout << "AMD_SLOT " << description << " active=" << profile::active
+                    << " requested=" << runtime::kSetAmdFlowRefinement.Get()
+                    << " ini=" << Read(refinement_key) << '\n';
+          Check(profile::active == index && !profile::dirty && !profile::save_failed
+                    && runtime::kSetAmdFlowRefinement.Get() == static_cast<float>(expected)
+                    && Read(refinement_key) == std::to_string(expected), description);
+        };
+        if (!reload()) throw std::runtime_error(profile::notice);
+        runtime::kSetAmdAnalysisWidth.Commit(1280.f);
+        switch_slot(4, 1u, "Explicit high-quality Slot applies its saved choice.");
+        switch_slot(3, 0u, "Activating a legacy Slot resets high quality to Standard.");
+        Check(runtime::kSetIntensity.Get() == 0.5f && runtime::kSetAmdAnalysisWidth.Get() == 1280.f,
+              "Legacy Slot applies its saved intensity and inherits the missing AMD analysis width.");
+        profile::Request(profile::Action::UNDO);
+        settle();
+        Check(profile::active == 4 && runtime::kSetAmdFlowRefinement.Get() == 1.f && Read(refinement_key) == "1",
+              "Undo restores the preceding high-quality Slot and its saved setting.");
+
+        manifest = profile::state;
+        manifest.slots[3].snapshot[refinement_key] = 2u;
+        manifest.slots[5] = {.populated = true, .snapshot = {{refinement_key, "1"}}};
+        const bool invalid_loaded = reload();
+        std::cout << "AMD_SLOT invalid manifest loaded=" << invalid_loaded << " notice=" << profile::notice << '\n';
+        Check(invalid_loaded, "Invalid refinement values do not prevent loading the Slot manifest.");
+        if (invalid_loaded) {
+          switch_slot(3, 0u, "An out-of-range refinement in a Slot applies Standard.");
+          data::State persisted;
+          Check(data::Read(fixture_path, profile::Validate, &persisted)
+                    && persisted.slots[3].snapshot.value(refinement_key, 1u) == 0u
+                    && persisted.slots[5].snapshot.value(refinement_key, 1u) == 0u,
+                "The next Slot save persists valid refinement values for both malformed fields.");
+          switch_slot(4, 1u, "An invalid value in another Slot preserves an explicit high-quality choice.");
+          switch_slot(5, 0u, "A string refinement in a Slot applies Standard.");
+        }
+        profile::loaded = false;
+        profile::active = -1;
+        runtime::kSetIntensity.Commit(saved_intensity);
+        runtime::kSetAmdFlowRefinement.Commit(saved_refinement);
+        runtime::kSetAmdAnalysisWidth.Commit(saved_width);
+        WritePrivateProfileStringA(runtime::kConfigSection, "ProfileGameId", nullptr, ini_path.c_str());
+      }
 #include "profile_runtime_cases.hpp"
       RunProfileRuntimeCases(base_directory / "profile-runtime-cases");
       namespace presets = renodx::addons::dlss5::presets;

@@ -66,6 +66,10 @@ inline Json Resolve(std::size_t index, const Slot& slot, const Json& registered_
     settings.update(slot.overrides);
   } else {
     settings = slot.snapshot;
+    // An older custom Slot predates this opt-in and must resolve to Standard.
+    if (const auto refinement = registered_defaults.find("NRAmdFlowRefinement"); refinement != registered_defaults.end()) {
+      settings.emplace(refinement.key(), *refinement);
+    }
   }
   if (!internal::ValidateSettings(settings, validator, &error)) throw std::invalid_argument(error);
   // Strict encoding also rejects malformed UTF-8 in caller-owned JSON values/keys.

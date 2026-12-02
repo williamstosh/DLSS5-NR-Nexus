@@ -20,6 +20,12 @@ inline bool Validate(std::string_view key, const Json& value) {
   return Managed(key) && preset_ui::ValidateValue(*rule, value);
 }
 
+inline bool ValidateStored(std::string_view key, const Json& value) {
+  // Load repairs this field. Revision checks must also accept the old value
+  // when the worker replaces the manifest.
+  return key == kSetAmdFlowRefinement.key || Validate(key, value);
+}
+
 inline Json Snapshot(bool defaults = false) {
   Json result = Json::object();
   RuntimeLock lock(runtime_mutex);
@@ -269,7 +275,7 @@ inline DWORD WINAPI WorkerMain(LPVOID module) {
         } else if (data::StoragePath(id, &path, &error)) {
           const DWORD attributes = GetFileAttributesW(path.c_str());
           if (attributes != INVALID_FILE_ATTRIBUTES) {
-            if (data::Read(path, Validate, &result, &error) && result.owner != owner) {
+            if (data::Read(path, ValidateStored, &result, &error) && result.owner != owner) {
               // A copied INI or moved installation forks its slot data. It must
               // never start writing another game's existing profile document.
               relocated = true;
@@ -309,7 +315,7 @@ inline DWORD WINAPI WorkerMain(LPVOID module) {
                 if ((flags & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
                 data::State existing;
                 std::string read_error;
-                if (!data::Read(entry.path() / L"slots.json", Validate, &existing, &read_error) || existing.owner == owner) {
+                if (!data::Read(entry.path() / L"slots.json", ValidateStored, &existing, &read_error) || existing.owner == owner) {
                   fresh = false;
                   break;
                 }
@@ -353,7 +359,7 @@ inline DWORD WINAPI WorkerMain(LPVOID module) {
           path = worker.path;
           saving_serial = worker.serial;
         }
-        const bool saved = data::Write(path, &saving, saving.revision, Validate, &error);
+        const bool saved = data::Write(path, &saving, saving.revision, ValidateStored, &error);
         std::unique_lock lock(worker.mutex);
         if (saved) {
           worker.pending.revision = saving.revision;
@@ -871,9 +877,18 @@ inline void Tick() {
             (*snapshot)[presets::ADAPTIVE_RESOURCE_STRATEGY_KEY] = 0u;
           }
         };
+        const auto restore_invalid_refinement = [](Json* settings) {
+          const auto* key = kSetAmdFlowRefinement.key;
+          if (const auto value = settings->find(key); value != settings->end() && !Validate(key, *value)) {
+            *value = static_cast<uint32_t>(kSetAmdFlowRefinement.fallback);
+          }
+        };
         restore_resource_strategy_default(&state.last_applied);
+        restore_invalid_refinement(&state.last_applied);
         for (auto& slot : state.slots) {
           restore_resource_strategy_default(&slot.snapshot);
+          restore_invalid_refinement(&slot.snapshot);
+          restore_invalid_refinement(&slot.overrides);
         }
         game_id = std::move(worker.id);
         storage_path = std::move(worker.path);
