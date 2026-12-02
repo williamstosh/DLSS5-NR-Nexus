@@ -1121,6 +1121,9 @@ with (patch.object(runner.normal_process, 'require_normal_context', report_conte
                 mock.patch.object(runner, 'process_inventory', side_effect=[[], [
                     dict(ProcessId=123, ParentProcessId=99, ExecutablePath=window['path'])]]), \
                 mock.patch.object(runner.time, 'time_ns', return_value=100), \
+                mock.patch.object(runner, 'steam_launch_parent', return_value=(
+                    dict(ProcessId=123, ParentProcessId=99, ExecutablePath=window['path']),
+                    dict(created=window['created']))), \
                 mock.patch.object(runner.desktop, 'process_metrics',
                                   side_effect=lambda pid: dict(created=1 if pid == 99 else window['created'])), \
                 mock.patch.object(runner.desktop, 'windows', return_value=[window]), \
@@ -1214,6 +1217,18 @@ class SteamLaunchTests(unittest.TestCase):
             dict(ProcessId=12), dict(created=120), root, mock.Mock()))
 
 
+    def test_stale_enumeration_cannot_authorize_reused_pid(self):
+        original = dict(ProcessId=12, ParentProcessId=10, ExecutablePath='game.exe')
+        live = original | dict(ParentProcessId=11)
+        launcher = dict(pid=10, created=100)
+        with self.subTest('new generation between Win32 and CIM'):
+            self.assertFalse(runner.steam_candidate_proven(original, dict(created=120), launcher,
+                lambda _: (original, dict(created=119))))
+        with self.subTest('new actual parent is not the original launch'):
+            lookup = lambda pid: ((live, dict(created=120)) if pid == 12 else (None, None))
+            self.assertFalse(runner.steam_candidate_proven(original, dict(created=120), launcher, lookup))
+
+
     def test_guard_does_not_consult_empty_inventory_until_startup_deadline(self):
         with mock.patch.object(runner.time, 'monotonic', side_effect=[10, 11, 20]), \
                 mock.patch.object(runner.time, 'sleep') as sleep, \
@@ -1232,14 +1247,8 @@ class SteamLaunchTests(unittest.TestCase):
             for ticket, alive in ((None, False), (attached | dict(hwnd=0), False),
                                   (attached, False), (attached, True)):
                 with self.subTest(ticket=ticket, alive=alive), \
-                        mock.patch.object(runner.desktop, 'window_alive', return_value=alive) as check, \
-                        mock.patch.object(runner, 'wait_for_fixture_exit') as wait:
-                    self.assertEqual(runner.guard_pending_startup(cfg, out, ticket),
-                                     ticket if alive else None)
-                    if alive:
-                        wait.assert_not_called()
-                    else:
-                        wait.assert_called_once_with(cfg, out, not_before=20)
+                        mock.patch.object(runner.desktop, 'window_alive', return_value=alive) as check:
+                    self.assertEqual(runner.pending_startup_deadline(out, ticket), None if alive else 20)
                     self.assertEqual(check.called, bool(ticket and ticket['hwnd']))
 
 
@@ -1338,6 +1347,15 @@ class RecoveryTests(unittest.TestCase):
                 self.debugger_factory.assert_not_called()
                 self.listener.assert_not_called()
                 self.desktop['terminate'].assert_not_called()
+
+    def test_proven_startup_process_without_hwnd_can_be_recovered(self):
+        self.owned.update(hwnd=0)
+        runner.dump(self.out / 'startup-pending.json', dict(deadline=20))
+        self.assertEqual(runner.pending_startup_deadline(self.out, self.owned), 20)
+        with mock.patch.object(runner.desktop, 'window_alive', return_value=False):
+            runner.recover_owned(self.cfg | dict(capture_script=None), self.out, self.owned)
+        self.desktop['terminate'].assert_called_once_with(self.owned)
+
 
     def test_resident_broker_without_proof_never_force_exits(self):
         owned = self.owned | dict(termination_authorized=False)

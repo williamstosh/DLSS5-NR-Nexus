@@ -205,20 +205,17 @@ def wait_for_fixture_exit(cfg, out, not_before=0):
             waiting = True
         time.sleep(2)
 
-def guard_pending_startup(cfg, out, owned):
+def pending_startup_deadline(out, owned):
     pending_path = out / 'startup-pending.json'
     if not pending_path.is_file():
-        return owned
+        return None
     try:
         if owned and owned.get('hwnd') and desktop.window_alive(owned):
-            return owned
+            return None
     except OSError:
         pass  # An unverifiable receipt cannot skip the startup window.
-    dump(out / 'ownership-unverified.json', dict(time=stamp(),
-        state='no_live_attached_window', last_receipt=owned))
     pending = json.loads(pending_path.read_text(encoding='utf-8'))
-    wait_for_fixture_exit(cfg, out, not_before=pending['deadline'])
-    return None
+    return pending['deadline']
 
 
 @contextmanager
@@ -344,6 +341,19 @@ def steam_launch_proven(process, metrics, launcher, parent_lookup):
         if not launcher['created'] < created < child_created:
             return False
         process, child_created = parent, created
+
+
+def steam_candidate_proven(process, metrics, launcher, lookup):
+    if launcher is None:
+        return False
+    # The enumeration row and subsequent native handle could have observed
+    # different processes reusing the PID. Rebind also the leaf before granting
+    # termination authority, not just the intermediate parents.
+    leaf, identity = lookup(process['ProcessId'])
+    if (leaf is None or identity is None or identity['created'] != metrics['created']
+            or leaf.get('ExecutablePath') != process.get('ExecutablePath')):
+        return False
+    return steam_launch_proven(leaf, identity, launcher, lookup)
 
 
 def steam_launch_parent(pid):
@@ -938,8 +948,7 @@ class Session:
                 metrics = desktop.process_metrics(pid)
                 if metrics is None or metrics['created'] < started:
                     continue
-                proven = bool(launch_identity and steam_launch_proven(
-                    process, metrics, launch_identity, steam_launch_parent))
+                proven = steam_candidate_proven(process, metrics, launch_identity, steam_launch_parent)
                 matching = [w for w in windows if w['pid'] == pid and w['created'] == metrics['created']
                             and Path(w['path']) == Path(path)]
                 if len(matching) > 1:
@@ -1834,7 +1843,7 @@ def run_attempt(cfg, out):
                     ownership = out / 'owned-process.json'
                     if ownership.exists():
                         owned = json.loads(ownership.read_text(encoding='utf-8'))
-                    owned = guard_pending_startup(cfg, out, owned)
+                    startup_deadline = pending_startup_deadline(out, owned)
                     if hang_capture_reason and owned:
                         try:
                             final['hang_evidence'] = dict(reason=hang_capture_reason,
@@ -1854,6 +1863,14 @@ def run_attempt(cfg, out):
                             final['diagnostic_error'] = str(error)
                             problem = problem or 'diagnostic_collection_failed'
                     recovery_method = recover_owned(cfg, out, owned, capture_stopped=capture_stopped)
+                    # Process recovery never requires a live HWND. When startup
+                    # itself was still incomplete, retain protection and rescan
+                    # after the remaining launch window as well.
+                    if startup_deadline is not None:
+                        dump(out / 'ownership-unverified.json', dict(time=stamp(),
+                            state='no_live_attached_window', last_receipt=owned))
+                        wait_for_fixture_exit(cfg, out, not_before=startup_deadline)
+
                     if recovery_method:
                         problem = problem or 'worker_left_owned_process'
                         final['protected_recovery_method'] = recovery_method
