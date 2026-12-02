@@ -1520,7 +1520,7 @@ inline bool FillTemporalWindowFrame(
     frame->enabled = true;
     return true;
   }
-  if (guides_current && guides.motion_ready && (guides.depth_ready || independent_fsr)) {
+  if (guides_current && guides.motion_ready && (guides.depth_ready || (independent_fsr && !frame->media.identified))) {
     frame->motion = guides.motion;
     frame->depth = (guides.depth_ready ? guides.depth : nullptr);
     frame->motion_scale_x = static_cast<float>(guides.width);
@@ -1619,8 +1619,14 @@ inline bool PrepareIndependentWindow(
   if (prepared && frame->enabled && !standalone_xefg) {
     const auto* producer = delivery->context.get();
     const auto& region = pair.current.region;
-    frame->enabled = false;
-    if (producer != nullptr && frame->final_color != nullptr && frame->motion != nullptr
+    if (frame->media.identified) {
+      // Keep the existing published and inferred media admission contracts.
+      const bool full_depth = !delivery->depth_policy || delivery->native_depth
+          || (producer != nullptr && region.x == 0 && region.y == 0
+              && region.width == producer->width && region.height == producer->height);
+      frame->enabled = full_depth && (delivery->standalone_depth_fence == nullptr
+          || (bridge_frame != nullptr && WaitForTemporalPresentDepth(bridge.queue, *delivery)));
+    } else if (producer != nullptr && frame->final_color != nullptr && frame->motion != nullptr
         && region.x < producer->width && region.y < producer->height
         && region.width <= producer->width - region.x && region.height <= producer->height - region.y) {
       const auto color = frame->final_color->GetDesc();
@@ -1642,6 +1648,8 @@ inline bool PrepareIndependentWindow(
           frame->depth = nullptr;
         }
       }
+    } else {
+      frame->enabled = false;
     }
   }
 #if defined(NR_NEXUS_DEV_CONTROL)

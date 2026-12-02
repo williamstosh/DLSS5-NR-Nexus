@@ -1293,7 +1293,8 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   const auto& source = prepared.source;
   const auto& receipt = prepared.guides;
   const bool finalized_after_estimate = upstream != nullptr;
-  if (fg && receipt.completion_value != 0 && receipt.dx12.motion_ready && receipt.dx12.depth_ready) {
+  if (fg && receipt.completion_value != 0 && receipt.dx12.motion_ready
+      && (receipt.dx12.depth_ready || !source.media_identified)) {
     // The source copy ran before ReShade. FG's first color read must instead
     // follow the exact after-effects dependency furnished by the lower WSI.
     if (!waits_consumed && request.waitSemaphoreCount != 0) {

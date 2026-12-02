@@ -125,6 +125,7 @@ struct Generator {
     auto* depth = guides.dx12.depth;
     if (!full_view || !guides.dx12.depth_ready
         || !fsr_prepare::MatchesRaster(depth, extent.width, extent.height)) {
+      if (source.media_identified) return pending;
       depth = nullptr;
     }
     const auto value = proposed_value + 1;
