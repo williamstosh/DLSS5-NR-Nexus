@@ -104,7 +104,7 @@ class BaseGpuTiming {
 
   bool Begin(ID3D11Device* device, ID3D11DeviceContext* context, uint64_t frontend,
              uint64_t generation, uint64_t attempt) noexcept {
-    if (!Enabled()) return false;
+    if (!xefg_stage_timing::Enabled()) return false;
     Cancel(context);
     if (pending_ && !Retire(context, attempt)) return false;
     if (attempt % 16 != 0) return false;
@@ -139,14 +139,6 @@ class BaseGpuTiming {
   }
 
  private:
-  static bool Enabled() noexcept {
-    static const bool requested = [] {
-      wchar_t flag[2]{};
-      return GetEnvironmentVariableW(L"NR_NEXUS_DEV_DX11_S_TO_B", flag, 2) == 1 && flag[0] == L'1';
-    }();
-    return requested && xefg_stage_timing::Enabled();
-  }
-
   bool Allocate(ID3D11Device* device) noexcept {
     const D3D11_QUERY_DESC timestamp{.Query = D3D11_QUERY_TIMESTAMP};
     for (auto& query : ticks_) {
