@@ -3,10 +3,17 @@
 #include <d3d12sdklayers.h>
 
 #include <array>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 #include <temporal_client.hpp>
 
@@ -73,7 +80,11 @@ void Wait(const GuideSubmission::ReadPoint& point) {
 }
 }  // namespace
 
-int main() try {
+int wmain(int argc, wchar_t** argv) try {
+  if (argc != 1 && (argc != 4 || std::wstring_view(argv[1]) != L"--resolved-depth")) {
+    std::cerr << "usage: temporal_guide_submission_tests [--resolved-depth <companion.dll> <guides.cso>]\n";
+    return 2;
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::cout << "Guide submission fixture mode: DEV\n";
 #else
@@ -82,6 +93,86 @@ int main() try {
   ComPtr<ID3D12Debug> debug;
   if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
     debug->EnableDebugLayer();
+  }
+  if (argc == 4) {
+    d3d12_test::Gpu gpu;
+    std::ifstream shader_file(std::filesystem::path(argv[3]), std::ios::binary);
+    const std::vector<uint8_t> shader((std::istreambuf_iterator<char>(shader_file)), {});
+    Check(!shader.empty(), "read production guide shader");
+    std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> module(
+        LoadLibraryExW(argv[2], nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS),
+        &FreeLibrary);
+    Check(module != nullptr, "load production temporal companion");
+    const auto create = reinterpret_cast<backend::CreateDx12Fn>(GetProcAddress(module.get(), "NexusTemporalCreateDx12"));
+    const auto destroy = reinterpret_cast<backend::DestroyDx12Fn>(GetProcAddress(module.get(), "NexusTemporalDestroyDx12"));
+    const auto legacy = reinterpret_cast<backend::RecordSharedGuidesDx12Fn>(
+        GetProcAddress(module.get(), "NexusTemporalRecordSharedGuidesDx12"));
+    const auto resolved = reinterpret_cast<backend::RecordSharedGuidesDx12Fn>(
+        GetProcAddress(module.get(), "NexusTemporalRecordResolvedGuidesDx12"));
+    const auto coverage = reinterpret_cast<backend::ReadDepthCoverageDx12Fn>(
+        GetProcAddress(module.get(), "NexusTemporalReadDepthCoverageDx12"));
+    Check(create && destroy && legacy && resolved && coverage, "require legacy and resolved companion exports");
+
+    constexpr uint32_t WIDTH = 32, HEIGHT = 24, LEFT = 3, TOP = 5, ROI_WIDTH = 22, ROI_HEIGHT = 13;
+    constexpr auto FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+    const backend::CreateDx12 create_info{.device = gpu.device.Get(), .width = WIDTH, .height = HEIGHT,
+        .analysis_width = WIDTH, .analysis_height = HEIGHT, .format = FORMAT,
+        .guides_shader = {.data = shader.data(), .size = shader.size()}};
+    void* raw = nullptr;
+    Check(create(&create_info, &raw) == backend::Result::READY && raw != nullptr, "create guide context without a model");
+    const std::unique_ptr<void, backend::DestroyDx12Fn> context(raw, destroy);
+    auto color = gpu.Texture(WIDTH, HEIGHT, FORMAT);
+    auto motion = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R16G16_FLOAT);
+    gpu.Write(color.Get(), 0x7f);
+    gpu.Write(motion.Get(), 0);
+    gpu.Transition(motion.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    gpu.Submit();
+
+    using backend::DepthPolicy;
+    using backend::DepthCoverage;
+    backend::FrameDx12 frame{.commands = gpu.list.Get(), .color = color.Get(),
+        .source_generation = 1, .native_motion = motion.Get(), .visible_x = LEFT, .visible_y = TOP,
+        .visible_width = ROI_WIDTH, .visible_height = ROI_HEIGHT};
+    for (const auto [record, policy] : {std::pair{legacy, DepthPolicy::INTERMITTENT},
+             std::pair{resolved, DepthPolicy::INTERMITTENT}, std::pair{resolved, DepthPolicy::EVERY_FRAME},
+             std::pair{resolved, DepthPolicy::FIXED_PLANE}}) {
+      ++frame.source_sequence;
+      backend::OutputDx12 delivered;
+      backend::MotionSourceDx12 origin;
+      backend::AmdFlowReceiptDx12 receipt{};
+      backend::StandaloneDepthPrefixDx12 prefix{.owner = gpu.queue.Get()};
+      const auto result = record(context.get(), &frame, backend::AmdFlowRefinement::STANDARD,
+                                 &delivered, &origin, &receipt, &prefix, policy);
+      Check(result == backend::Result::READY || result == backend::Result::WARMING, "record guides on WARP");
+      if (record == legacy) {
+        Check(!delivered.depth_ready, "legacy missing depth stays unavailable");
+        gpu.Submit();
+        continue;
+      }
+      Check(delivered.motion_ready && origin == backend::MotionSourceDx12::NATIVE,
+            "missing modeled depth preserves native motion");
+      Check(delivered.depth_ready && delivered.depth != nullptr, "resolved depth is available to the ordered reader");
+      const auto desc = delivered.depth->GetDesc();
+      Check(desc.Format == DXGI_FORMAT_R16_FLOAT && desc.Width == WIDTH && desc.Height == HEIGHT,
+            "resolved depth format and extent match the producer contract");
+      const auto transfer = gpu.CreateTextureTransfer(delivered.depth);
+      // Model an ordered first reader by recording its copy on the producer list.
+      gpu.Transition(delivered.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(delivered.depth, transfer);
+      gpu.Transition(delivered.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      gpu.Submit();
+      Check(coverage(context.get(), &delivered, gpu.fence.Get(), gpu.serial) == DepthCoverage::UNAVAILABLE,
+            "raw coverage stays unavailable for a plane without a depth candidate");
+      const auto pixels = gpu.ReadTexture(transfer);
+      for (uint32_t y = 0; y < HEIGHT; ++y) {
+        for (uint32_t x = 0; x < WIDTH; ++x) {
+          const bool inside = x >= LEFT && x < LEFT + ROI_WIDTH && y >= TOP && y < TOP + ROI_HEIGHT;
+          Check(pixels[(y * WIDTH + x) * 2] == 0 && pixels[(y * WIDTH + x) * 2 + 1] == (inside ? 0x38 : 0),
+                "ordered depth read sees R16 0.5 throughout the ROI and zero outside");
+        }
+      }
+    }
+    std::cout << "PASS WARP resolved depth on model warmup and fixed depth, with legacy missing depth unchanged\n";
   }
   d3d12_test::Gpu gpu;
   Probe observation{.outputs = {gpu.Texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COPY_DEST),

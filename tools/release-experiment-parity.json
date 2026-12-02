@@ -6,15 +6,18 @@
       "intent": ["NRMissingDepthPolicy"],
       "commands": [],
       "producer": "The source owner freezes the selected depth policy before recording the guide for the current scene version.",
-      "consumer": "Ordinary Present NR and independent FG borrow the depth that the selected policy produced for that source.",
-      "success": "The two builds produce the selected depth once for a source version while sharing its motion product.",
+      "consumer": "Ordinary Present NR, optical-flow DLAA and independent FG bind ordered depth for their current source and view.",
+      "success": "The two builds produce one depth candidate per source version. The GPU chooses complete modeled depth or a full plane before SDK reads. DLAA still binds estimated motion when the other readers have native motion.",
       "refusal": "Native depth keeps priority. A repeated source does not run inference again after a failed submission.",
-      "fallback": "The delivery keeps independently available motion and marks depth missing when its model cannot supply a result.",
+      "fallback": "When only depth is missing, readers retain the valid motion and bind a whole-domain plane. The saved policy and consumer history survive this fallback and depth recovery.",
       "sources": [
         ["dlssnr.hpp", "inline temporal_backend::DepthPolicy RequestedTemporalDepthPolicy()"],
         ["temporal_client.hpp", "const SourceVersion source{.generation = frame.source_generation"],
-        ["temporal/backend.cpp", "NexusTemporalRecordSharedGuidesDx12("],
-        ["temporal/dx12.hpp", "const bool current_model_depth = missing_depth"]
+        ["temporal/backend.cpp", "NexusTemporalRecordResolvedGuidesDx12("],
+        ["temporal/dx12.hpp", "const bool current_model_depth = missing_depth"],
+        ["shaders/temporal_guides.cs_6_2.hlsl", "const bool plane = Alignment.Load(20u) != 0u;"],
+        ["temporal_client.hpp", "bool QueueSceneEdit("],
+        ["temporal/vk_estimator.hpp", "api.enqueue_standalone_estimate(context, &input, &current)"]
       ],
       "cases": [
         {
@@ -241,7 +244,7 @@
       "consumer": "Present NR retains native fields and can substitute only missing fields. The independent presenter binds the source pair to the exact application buffer generation and attempt. XeFG selects matching native camera and guides, or submits its own estimated motion and current model depth with a virtual projection in the ordinary application path.",
       "success": "A matching native field takes precedence. The standalone D3D12 SR source requires one healthy native execution and an unchanged scene. The private guide reader is appended to the actual ordinary SR submission, including a same-device producer queue distinct from the presentation queue. The same completion receipt covers both. The scene still needs its own proof before those guides can be used. A Streamline guide copy uses and restores the read state proven for that resource during the current evaluate. The estimation path orders the current GPU model and guide conversion before the Intel resource copies. Its motion reference must agree with the previously accepted base before interpolation.",
       "refusal": "Stale or cross-output fields, superseded D3D12 scenes, replayed SR captures, unproved predication or native guide copy completion, retirement-only receipts, duplicate sample identities, and invalid source pairs do not provide new guides. Successful native SR activity can rule out estimated guides for the current application frame independently of native guide capture.",
-      "fallback": "Warm-up or missing estimates retain the existing neutral NR policy, while the window can still present its own base frames.",
+      "fallback": "The independent presenters retain the existing base-only behavior for incompatible motion, frame pairs or delivery. When only depth is missing, a whole-domain plane lets an otherwise valid frame pair continue.",
       "sources": [
         ["temporal_guides.hpp", "Observation Observe("],
         ["temporal_guides.hpp", "inline Selection Select("],
