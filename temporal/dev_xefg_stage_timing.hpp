@@ -9,8 +9,10 @@
 #include <wrl/client.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 
 namespace renodx::addons::dlss5::temporal_backend::xefg_stage_timing {
 
@@ -234,6 +236,129 @@ class Sample {
   bool active_ = false;
   bool resolved_ = false;
   bool emit_pending_ = false;
+};
+
+struct GuideSampleIdentity {
+  uint64_t context = 0;
+  uint64_t epoch = 0;
+  uint64_t sequence = 0;
+  uint64_t reference_sequence = 0;
+  uint64_t color_version = 0;
+  uint64_t guide_fence = 0;
+  uint64_t guide_fence_value = 0;
+  uint32_t present_id = 0;
+};
+
+struct GuideSampleResource {
+  ID3D12Resource* texture;
+  D3D12_RESOURCE_STATES state;
+};
+
+class GuideSample {
+ public:
+  bool Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, const GuideSampleIdentity& identity,
+              uint32_t left, uint32_t top, uint32_t width, uint32_t height,
+              const std::array<GuideSampleResource, 3>& guides) noexcept {
+    static const bool requested = [] {
+      wchar_t value[2]{};
+      return GetEnvironmentVariableW(L"NR_NEXUS_DEV_XEFG_GUIDE_SAMPLES", value, 2) == 1 && value[0] == L'1';
+    }();
+    if (!requested || identity.reference_sequence == 0 || identity.present_id % 32 != 0 || !Enabled()
+        || width < SAMPLE_WIDTH || height < SAMPLE_HEIGHT || fence_value_ != 0) return false;
+    for (size_t plane = 0; plane < guides.size(); ++plane) {
+      if (guides[plane].texture == nullptr || guides[plane].texture->GetDesc().Format != FORMATS[plane]) return false;
+    }
+    if (readback_ == nullptr) {
+      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_READBACK};
+      const D3D12_RESOURCE_DESC buffer{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+          .Width = PLANE_STRIDE * guides.size(), .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
+          .SampleDesc = {.Count = 1}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+      if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                nullptr, IID_PPV_ARGS(&readback_)))) return false;
+    }
+    const uint32_t band = (identity.present_id / 32) % 3;
+    const uint32_t x = left + (width - SAMPLE_WIDTH) / 2;
+    const uint32_t y = top + (height - SAMPLE_HEIGHT) * band / 2;
+    region_ = {x, y, 0, x + SAMPLE_WIDTH, y + SAMPLE_HEIGHT, 1};
+    identity_ = identity;
+    list_ = reinterpret_cast<uintptr_t>(list);
+    for (size_t plane = 0; plane < guides.size(); ++plane) {
+      const auto& guide = guides[plane];
+      resources_[plane] = reinterpret_cast<uintptr_t>(guide.texture);
+      states_[plane] = guide.state;
+      D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+          .Transition = {guide.texture, 0, guide.state, D3D12_RESOURCE_STATE_COPY_SOURCE}};
+      if (guide.state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+        list->ResourceBarrier(1, &barrier);
+      }
+      const D3D12_TEXTURE_COPY_LOCATION src{.pResource = guide.texture, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+      const D3D12_TEXTURE_COPY_LOCATION dst{.pResource = readback_.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+          .PlacedFootprint = {.Offset = PLANE_STRIDE * plane, .Footprint = {.Format = FORMATS[plane], .Width = SAMPLE_WIDTH,
+              .Height = SAMPLE_HEIGHT, .Depth = 1, .RowPitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT}}};
+      list->CopyTextureRegion(&dst, 0, 0, 0, &src, &region_);
+      if (guide.state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        list->ResourceBarrier(1, &barrier);
+      }
+    }
+    return true;
+  }
+
+  void Submitted(uint64_t completion_value) noexcept {
+    fence_value_ = completion_value;
+  }
+
+  void Collect(ID3D12CommandQueue* queue, ID3D12Fence* fence) noexcept {
+    if (fence_value_ == 0 || fence == nullptr) return;
+    const auto completed = fence->GetCompletedValue();
+    if (completed < fence_value_) return;
+    const auto submitted = std::exchange(fence_value_, 0);
+    if (completed == UINT64_MAX || !Enabled()) return;
+    const D3D12_RANGE range{0, PLANE_STRIDE * FORMATS.size()};
+    void* data = nullptr;
+    if (FAILED(readback_->Map(0, &range, &data)) || data == nullptr) return;
+    // Row-major fp16 values: original motion XY, actual tagged motion XY, actual tagged depth.
+    std::array<uint16_t, 5 * SAMPLE_WIDTH * SAMPLE_HEIGHT> pixels{};
+    auto* write = pixels.data();
+    for (size_t plane = 0; plane < FORMATS.size(); ++plane) {
+      const size_t values_per_row = (plane == 2 ? SAMPLE_WIDTH : 2 * SAMPLE_WIDTH);
+      for (size_t row = 0; row < SAMPLE_HEIGHT; ++row) {
+        std::memcpy(write, static_cast<const std::byte*>(data) + plane * PLANE_STRIDE
+                               + row * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, values_per_row * sizeof(*write));
+        write += values_per_row;
+      }
+    }
+    const D3D12_RANGE no_writes{0, 0};
+    readback_->Unmap(0, &no_writes);
+    TraceLoggingWrite(Provider(), "OnlyNowGuidePixels", TraceLoggingLevel(5),
+        TraceLoggingUInt64(identity_.context, "Context"), TraceLoggingUInt32(identity_.present_id, "PresentId"),
+        TraceLoggingUInt64(identity_.epoch, "Epoch"), TraceLoggingUInt64(identity_.sequence, "Sequence"),
+        TraceLoggingUInt64(identity_.reference_sequence, "ReferenceSequence"),
+        TraceLoggingUInt64(identity_.color_version, "ColorVersion"), TraceLoggingUInt64(list_, "TagList"),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue), "Queue"),
+        TraceLoggingUInt64(identity_.guide_fence, "GuideFence"), TraceLoggingUInt64(identity_.guide_fence_value, "GuideFenceValue"),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(fence), "TagFence"),
+        TraceLoggingUInt64(submitted, "TagFenceValue"), TraceLoggingUInt64(completed, "Completed"),
+        TraceLoggingUInt64(resources_[0], "OriginalMotion"), TraceLoggingUInt64(resources_[1], "TaggedMotion"),
+        TraceLoggingUInt64(resources_[2], "TaggedDepth"), TraceLoggingUInt32(states_[1], "MotionState"),
+        TraceLoggingUInt32(states_[2], "DepthState"), TraceLoggingUInt32(region_.left, "Left"),
+        TraceLoggingUInt32(region_.top, "Top"), TraceLoggingUInt32(SAMPLE_WIDTH, "Width"),
+        TraceLoggingUInt32(SAMPLE_HEIGHT, "Height"), TraceLoggingBinary(pixels.data(), sizeof(pixels), "Pixels"));
+  }
+
+ private:
+  static constexpr uint32_t SAMPLE_WIDTH = 32;
+  static constexpr uint32_t SAMPLE_HEIGHT = 3;
+  static constexpr size_t PLANE_STRIDE = 2 * D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+  static constexpr std::array FORMATS{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16_FLOAT};
+
+  Microsoft::WRL::ComPtr<ID3D12Resource> readback_;
+  GuideSampleIdentity identity_;
+  std::array<uint64_t, 3> resources_{};
+  std::array<D3D12_RESOURCE_STATES, 3> states_{};
+  D3D12_BOX region_{};
+  uint64_t list_ = 0;
+  uint64_t fence_value_ = 0;
 };
 
 }  // namespace renodx::addons::dlss5::temporal_backend::xefg_stage_timing

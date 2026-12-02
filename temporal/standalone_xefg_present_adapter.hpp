@@ -328,6 +328,9 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
         .device_depth = {.scale = inputs.depth_map.scale, .bias = inputs.depth_map.bias},
         .nr_edited = frame->nr_edited, .do_not_wait = frame->do_not_wait,
         .guides_fence = inputs.guides_fence, .guides_value = inputs.guides_value};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    native.estimate_reference_sequence = inputs.estimate_reference_sequence;
+#endif
     std::copy(std::begin(inputs.camera.view), std::end(inputs.camera.view), native.constants.viewMatrix);
     std::copy(std::begin(inputs.camera.projection), std::end(inputs.camera.projection), native.constants.projectionMatrix);
     const auto jitter = inputs.camera.jitter_pixels.value_or(std::array{frame->jitter_x, frame->jitter_y});

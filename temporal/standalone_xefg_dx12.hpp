@@ -260,6 +260,9 @@ struct Frame {
   bool do_not_wait = false;
   ID3D12Fence* guides_fence = nullptr;
   uint64_t guides_value = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uint64_t estimate_reference_sequence = 0;
+#endif
 };
 
 struct Receipt {
@@ -448,6 +451,7 @@ struct Slot {
   uint64_t fence_value = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   xefg_stage_timing::Sample timing;
+  xefg_stage_timing::GuideSample guide_sample;
 #endif
 };
 
@@ -715,6 +719,9 @@ class Window {
       return finish(wait, (wait == DXGI_ERROR_WAS_STILL_DRAWING ? XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS
                                                                : XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE));
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    slot.guide_sample.Collect(queue_.Get(), fence_.Get());
+#endif
     ComPtr<ID3D12Resource> target;
     if (const auto get = swapchain_->GetBuffer(index, IID_PPV_ARGS(&target)); FAILED(get)) {
       return finish(get, XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE);
@@ -826,6 +833,7 @@ class Window {
     auto depth_state = slot.depth_state;
 #if defined(NR_NEXUS_DEV_CONTROL)
     bool timing_this_list = false;
+    bool sample_this_list = false;
 #endif
     if (interpolate && frame.device_depth.Needed()) {
       const auto source_depth = frame.depth.texture->GetDesc();
@@ -903,6 +911,16 @@ class Window {
         (interpolate ? &prepared.enable_result : &prepared.disable_result)));
     if (result >= 0 && interpolate) {
 #if defined(NR_NEXUS_DEV_CONTROL)
+      if (frame.estimate_reference_sequence != 0 && sdk_depth.texture == frame.depth.texture
+          && sdk_motion.offset.x == sdk_depth.offset.x && sdk_motion.offset.y == sdk_depth.offset.y) {
+        sample_this_list = slot.guide_sample.Record(device_.Get(), slot.commands.Get(),
+            {.context = reinterpret_cast<uintptr_t>(context_), .epoch = frame.source_epoch, .sequence = frame.source_sequence,
+             .reference_sequence = frame.estimate_reference_sequence, .color_version = frame.color_version,
+             .guide_fence = reinterpret_cast<uintptr_t>(frame.guides_fence), .guide_fence_value = frame.guides_value,
+             .present_id = frame.present_id}, sdk_motion.offset.x, sdk_motion.offset.y, motion_extent.x, motion_extent.y,
+            {{{frame.motion.texture, frame.motion.state}, {sdk_motion.texture, sdk_motion.state},
+              {sdk_depth.texture, sdk_depth.state}}});
+      }
       if (timing_this_list) slot.timing.Mark(slot.commands.Get(), 2);
 #endif
       const auto tag = [&](const xefg_swapchain_d3d12_resource_data_t& data) {
@@ -991,6 +1009,9 @@ class Window {
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (timing_this_list) {
       slot.timing.Submitted(fence_.Get(), slot.fence_value, frame.source_epoch, frame.source_sequence);
+    }
+    if (sample_this_list && prepared.resources_tagged) {
+      slot.guide_sample.Submitted(slot.fence_value);
     }
 #endif
     prepared.first_read_fence = fence_.Get();
@@ -1286,7 +1307,15 @@ class Window {
       const auto signal = SignalSlot(*unfenced_slot_);
       if (FAILED(signal)) return signal;
     }
-    return Wait(submitted_, false);
+    const auto wait = Wait(submitted_, false);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (SUCCEEDED(wait)) {
+      for (auto& slot : slots_) {
+        slot.guide_sample.Collect(queue_.Get(), fence_.Get());
+      }
+    }
+#endif
+    return wait;
   }
 
   HRESULT Wait(uint64_t value, bool do_not_wait) {
