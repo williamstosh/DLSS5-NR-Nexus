@@ -552,6 +552,8 @@ void RunProductionMaskDispatchMock() {
   constexpr uint32_t depth_height = 8;
   constexpr uint32_t estimated_depth_base_y = 1;
   constexpr uint32_t estimated_depth_height = 4;
+  constexpr uint32_t plane_base_y = 14;
+  constexpr uint32_t plane_height = 2;
 
   reshade::api::resource depth{};
   reshade::api::resource motion{};
@@ -601,6 +603,9 @@ void RunProductionMaskDispatchMock() {
     for (uint32_t x = 0; x < depth_width; ++x) {
       depths[(estimated_depth_base_y + y) * 16 + depth_base_x + x] = (x < depth_width / 2 ? 0.20f : 0.28f);
     }
+  }
+  for (uint32_t y = 0; y < plane_height; ++y) {
+    std::fill_n(depths.begin() + (plane_base_y + y) * 16 + depth_base_x, depth_width, 0.5f);
   }
   Buffer upload = CreateHostBuffer(context, sizeof(depths), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
   Buffer readback = CreateHostBuffer(context, width * height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -748,6 +753,7 @@ void RunProductionMaskDispatchMock() {
 
   enum class DepthArm { NONE, NATIVE, ESTIMATED_WITHOUT_PROFILE };
   std::array<uint8_t, width * height * 4> rgb_motion_output{};
+  addon::vk::ControlMaskConstants rgb_motion_constants{};
   for (const auto arm : {DepthArm::NONE, DepthArm::NATIVE, DepthArm::ESTIMATED_WITHOUT_PROFILE}) {
     auto motion_constants = (arm == DepthArm::ESTIMATED_WITHOUT_PROFILE ? estimated_constants : constants);
     motion_constants.mode = (arm == DepthArm::NONE ? addon::kControlMaskRgb : addon::kControlMaskDepthFar);
@@ -770,6 +776,7 @@ void RunProductionMaskDispatchMock() {
               && motion_pixels[3] == 255 && (!combine_depth || motion_pixels[14 * 4] == 0),
           "Vulkan combines strongest R protection while preserving G/B/A");
     if (arm == DepthArm::NONE) {
+      rgb_motion_constants = motion_constants;
       std::memcpy(rgb_motion_output.data(), motion_pixels, rgb_motion_output.size());
     } else if (arm == DepthArm::ESTIMATED_WITHOUT_PROFILE) {
       Check(std::memcmp(rgb_motion_output.data(), motion_pixels, rgb_motion_output.size()) == 0,
@@ -804,6 +811,39 @@ void RunProductionMaskDispatchMock() {
   context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, readback.memory);
   std::cout << "VULKAN_ESTIMATED_DEPTH evidence=NATIVE_GPU+MOCK real_profile=1"
             << " near_red=" << near_red << " far_red=" << far_red << '\n';
+
+  auto depth_motion_constants = rgb_motion_constants;
+  depth_motion_constants.mode = addon::kControlMaskDepthFar;
+  depth_motion_constants.depth_encoding = estimated_constants.depth_encoding;
+  depth_motion_constants.depth_near = estimated_constants.depth_near;
+  depth_motion_constants.depth_far = estimated_constants.depth_far;
+  depth_motion_constants.depth_range_pass = 1u;
+  auto plane_constants = depth_motion_constants;
+  plane_constants.depth_base_y = plane_base_y;
+  plane_constants.depth_height = plane_height;
+  plane_constants.packed_depth_view = addon::ControlMaskDepthFrame{
+      .view = {depth_base_x, plane_base_y, depth_width, plane_height}}.PackedView();
+  Begin(context);
+  addon::vk::OnResetCommandList(&command_list);
+  const auto* plane_pixels = read_mask_dispatch(plane_constants, depth_range, depth_range_view);
+  Check(std::memcmp(rgb_motion_output.data(), plane_pixels, rgb_motion_output.size()) == 0,
+        "Vulkan GPU-selected flat depth preserves the complete RGB and motion mask");
+  context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, readback.memory);
+
+  depth_motion_constants.depth_base_y = estimated_depth_base_y;
+  depth_motion_constants.depth_height = estimated_depth_height;
+  depth_motion_constants.packed_depth_view = estimated_constants.packed_depth_view;
+  Begin(context);
+  addon::vk::OnResetCommandList(&command_list);
+  const auto* recovered_pixels = read_mask_dispatch(depth_motion_constants, depth_range, depth_range_view);
+  Check(recovered_pixels[6 * 4] == 0 && rgb_motion_output[6 * 4] > 0 && recovered_pixels[(width - 1) * 4] == 191,
+        "Vulkan varied depth recovers its red attenuation after the flat frame");
+  for (size_t offset = 0; offset < rgb_motion_output.size(); offset += 4) {
+    Check(std::memcmp(rgb_motion_output.data() + offset + 1, recovered_pixels + offset + 1, 3) == 0,
+          "Vulkan depth recovery preserves green, blue and alpha");
+  }
+  context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, readback.memory);
+  std::cout << "PASS Vulkan bound plane preserves RGB and motion while depth falls back and recovers\n";
 
   constexpr uint64_t discarded_use = 0xC0A71002;
   Begin(context);

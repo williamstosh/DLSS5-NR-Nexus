@@ -2417,7 +2417,11 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         at_present.output_state = nr_twin_state;
         at_present.d3d11_bridge = true;
         if (present != nullptr) {
-          BindTemporalPresentGuides(&at_present, slot.temporal_output, bound_motion, bound_depth, recorded_depth_policy);
+          const bool bound_plane = recorded_depth_policy == DepthPolicy::FIXED_PLANE
+              || (early_guides != nullptr
+                  ? early_guides->depth_binding == temporal_backend::client::DepthBindingDx12::FALLBACK_PLANE
+                  : recorded_depth_policy == DepthPolicy::EVERY_FRAME);
+          BindTemporalPresentGuides(&at_present, slot.temporal_output, bound_motion, bound_depth, bound_plane);
           using MotionSource = temporal_backend::MotionSourceDx12;
           const auto* bound_motion = twins[at(ResourceKey::kMotionVectors)];
           at_present.nr_motion_source = MotionSource::UNAVAILABLE;

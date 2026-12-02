@@ -510,7 +510,6 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
                                     && guides.confidence_view != VK_NULL_HANDLE;
   const auto mask_depth = (depth_source == DepthSource::NATIVE ? PresentGuideEvidence::Depth::NATIVE
       : depth_source == DepthSource::CURRENT_MODEL || depth_source == DepthSource::INTERMITTENT
-          || depth_source == DepthSource::FALLBACK_PLANE
           ? PresentGuideEvidence::Depth::ESTIMATED
           : PresentGuideEvidence::Depth::UNAVAILABLE);
   ControlMaskDepthFrame mask_depth_frame;

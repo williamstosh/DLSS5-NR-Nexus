@@ -4841,7 +4841,11 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     depth = slot->temporal_output.depth;
     block.Set(NVSDK_NGX_Parameter_Depth, depth);
   }
-  BindTemporalPresentGuides(&target, slot->temporal_output, bound_motion, bound_depth, recorded_depth_policy);
+  const bool bound_plane = recorded_depth_policy == DepthPolicy::FIXED_PLANE
+      || (guide_delivery != nullptr
+          ? guide_delivery->depth_binding == temporal_backend::client::DepthBindingDx12::FALLBACK_PLANE
+          : recorded_depth_policy == DepthPolicy::EVERY_FRAME);
+  BindTemporalPresentGuides(&target, slot->temporal_output, bound_motion, bound_depth, bound_plane);
   const std::array temporal_models{stream.Handle(), stream.Handle(true)};
   ObserveTemporalGuideSources(temporal_models, &stream.temporal_guide_sources,
       static_cast<uint8_t>((!bound_motion && guides != nullptr && guides->motion != nullptr ? 1u : 0u)

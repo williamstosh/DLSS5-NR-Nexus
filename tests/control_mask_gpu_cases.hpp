@@ -1179,8 +1179,7 @@ void RunInline(Gpu& gpu, bool hardware, bool safety) {
     Check(target.control_mask_present_estimated_depth.has_value()
               && *target.control_mask_present_estimated_depth == nullptr,
           "estimated depth from another source generation is ineligible");
-    const auto verify_estimated = [&](bool expected_fade) {
-      target.guide_serial = (expected_fade ? 0 : 1);  // A native motion serial cannot prove the missing depth.
+    const auto read_estimated_mask = [&]() {
       const auto model_before = model_calls;
       present_mask = nullptr;
       for (uint32_t attempt = 0; attempt < addon::kContractDebounceFrames + 32; ++attempt) {
@@ -1196,7 +1195,11 @@ void RunInline(Gpu& gpu, bool hardware, bool safety) {
       gpu.RecordTextureReadback(present_mask, transfer);
       gpu.Transition(present_mask, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       gpu.Submit();
-      const auto bytes = gpu.ReadTexture(transfer);
+      return gpu.ReadTexture(transfer);
+    };
+    const auto verify_estimated = [&](bool expected_fade) {
+      target.guide_serial = (expected_fade ? 0 : 1);  // A native motion serial cannot prove the missing depth.
+      const auto bytes = read_estimated_mask();
       for (size_t i = 0; i < inverse_depth.size(); ++i) {
         const uint8_t red = (expected_fade && i % 8 >= 2 && i % 8 < 4 ? 0 : 255);
         Check(bytes[4 * i] == red && bytes[4 * i + 1] == 255
@@ -1215,10 +1218,46 @@ void RunInline(Gpu& gpu, bool hardware, bool safety) {
     verify_estimated(true);
     addon::control_mask_mode = addon::kControlMaskRgb;
     verify_estimated(false);
+
+    const auto write_estimate = [&](const std::array<uint16_t, 8 * 8>& values) {
+      gpu.Transition(estimated_depth.Get(), NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_DEST);
+      gpu.UploadTexture(estimated_depth.Get(), depth_transfer, reinterpret_cast<const uint8_t*>(values.data()),
+                        sizeof(values), 8 * sizeof(uint16_t));
+      gpu.Transition(estimated_depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, NATIVE_INPUT_STATE);
+      gpu.Submit();
+    };
+    auto plane = inverse_depth;
+    for (uint32_t y = 0; y < 8; ++y) {
+      std::fill_n(plane.begin() + y * 8, 4, uint16_t{0x3800});
+    }
+    target.guide_serial = 1;
+    addon::control_mask_motion_enabled = true;
+    const auto rgb_motion = read_estimated_mask();
+    addon::control_mask_mode = addon::kControlMaskDepthFar;
+    const auto stable = read_estimated_mask();
+    Check(stable != rgb_motion, "R4 uses the varying depth alongside motion and RGB");
+    write_estimate(plane);
+    auto carried = estimated;
+    carried.source_sequence = 8;
+    target.temporal_source_generation = 3;
+    target.temporal_source_sequence = 8;
+    addon::BindTemporalPresentGuides(&target, carried, false, true, false);
+    Check(read_estimated_mask() == rgb_motion, "GPU-selected plane keeps the exact RGB and motion mask");
+    addon::BindTemporalPresentGuides(&target, carried, false, true, true);
+    Check(read_estimated_mask() == rgb_motion, "known bound plane clears only the depth rule");
+    write_estimate(inverse_depth);
+    carried.source_sequence = 9;
+    target.temporal_source_sequence = 9;
+    addon::BindTemporalPresentGuides(&target, carried, false, true, false);
+    Check(read_estimated_mask() == stable, "R4 restores the depth rule when varying depth returns");
+    std::cout << "PASS DXGI bound plane preserves RGB and motion while depth falls back and recovers\n";
+
     addon::control_mask_mode = addon::kControlMaskDepthFar;
     addon::control_mask_motion_enabled = saved_motion_enabled;
     target.control_mask_present_estimated_depth.reset();
     target.temporal_visible = {};
+    target.temporal_depth_bound = false;
+    target.synthetic_depth_inverted.reset();
     target.guide_serial = 0;
     parameters.Set(NVSDK_NGX_Parameter_Depth, depth.Get());
     std::cout << "CASE path=D3D12-final-Present estimated-depth current/stale/wrong/off ngx=MOCK completion=Fence" << std::endl;

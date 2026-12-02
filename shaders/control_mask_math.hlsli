@@ -55,8 +55,8 @@ float2 ControlMaskUpdateEstimatedDepthRange(Texture2D<float> depth, uint2 first,
     const bool has_span = ControlMaskValidDepthRange(current);
     const float2 anchored = float2(previous.x, abs(previous.y));
     if (ControlMaskValidDepthRange(anchored)) {
-      // A flat estimate temporarily disables fade. Retain its continuous
-      // scale so that NR does not breathe as real contrast returns.
+      // A GPU-resolved plane is flat over the bound view. Disable its fade
+      // and retain the scale for when varied scene depth returns.
       limits = float2(anchored.x, has_span ? anchored.y : -anchored.y);
     } else if (has_span) {
       limits = current;

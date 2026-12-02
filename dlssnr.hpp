@@ -2985,10 +2985,10 @@ inline temporal_guides::Rect ControlMaskDepthView(
 
 inline void SetControlMaskEstimatedDepth(
     PresentTarget* target, const temporal_backend::OutputDx12& guides, uint64_t generation, uint64_t sequence,
-    std::optional<temporal_backend::DepthPolicy> policy = std::nullopt) {
+    bool bound_plane = false) {
   using temporal_backend::Result;
   target->control_mask_present_estimated_depth = nullptr;
-  if (policy == temporal_backend::DepthPolicy::FIXED_PLANE
+  if (bound_plane
       || !control_mask_enabled.load(std::memory_order_relaxed)
       || (guides.result != Result::READY && guides.result != Result::WARMING)
       || !guides.depth_ready || guides.depth == nullptr || guides.source_color == nullptr
@@ -3004,7 +3004,7 @@ inline void SetControlMaskEstimatedDepth(
 }
 
 inline void BindTemporalPresentGuides(PresentTarget* target, const temporal_backend::OutputDx12& guides,
-    bool motion_bound, bool depth_bound, std::optional<temporal_backend::DepthPolicy> policy) {
+    bool motion_bound, bool depth_bound, bool bound_plane) {
   if (motion_bound) {
     target->temporal_motion_bound = true;
     target->temporal_confidence = guides.confidence;
@@ -3013,7 +3013,7 @@ inline void BindTemporalPresentGuides(PresentTarget* target, const temporal_back
     target->temporal_depth_bound = true;
     target->synthetic_depth_inverted = true;
     SetControlMaskEstimatedDepth(target, guides, target->temporal_source_generation,
-                                 target->temporal_source_sequence, policy);
+                                 target->temporal_source_sequence, bound_plane);
   } else if (!target->temporal_native_depth) {
     target->control_mask_present_estimated_depth = nullptr;
   }
