@@ -65,6 +65,7 @@
       "sources": [
         ["dlssnr.hpp", "inline temporal_backend::AmdAnalysisSettings RequestedAmdAnalysisSettings()"],
         ["temporal_client.hpp", "module->record_amd_flow(native, &frame, ticket, refinement"],
+        ["dlssnr.hpp", "observation.external_ffx_amd = scene.temporal_external_fg_motion.amd_analysis;"],
         ["temporal/vk_estimator.hpp", "api.record_amd_flow(producer, &frame, nullptr, refinement"],
         ["temporal/backend.cpp", "NexusTemporalRecordAmdFlowDx12("],
         ["temporal/amd_flow_plan.hpp", "constexpr AmdFlowPlan PlanAmdFlow("],

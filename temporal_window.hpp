@@ -1635,11 +1635,14 @@ inline bool SubmitOptiTemporalFrame(const fg::xefg::SourceTemporalAccess& access
           && stream->second.temporal_source.pair.current.source.sequence == frame.source_sequence) {
         stream->second.temporal_external_input_ns = SteadyNowNs();
         stream->second.temporal_external_input_owner = access.Identity();
+        const bool supplied_motion = frame.motion != nullptr && frame.motion == retained.guides.motion
+            && retained.guides.motion_ready;
         stream->second.temporal_external_fg_motion = {
-            .source = (retained.motion_source != temporal_backend::MotionSourceDx12::UNAVAILABLE
+            .source = (supplied_motion && retained.motion_source != temporal_backend::MotionSourceDx12::UNAVAILABLE
                 ? std::optional{retained.motion_source} : std::nullopt),
             .observed_ns = stream->second.temporal_external_input_ns,
-            .configuration = configuration_generation.load(), .amd_analysis = retained.amd_analysis};
+            .configuration = configuration_generation.load(),
+            .amd_analysis = (supplied_motion ? retained.amd_analysis : temporal_backend::AmdAnalysisUse{})};
         stream->second.temporal_fg_ui.external_input_submitted = true;
       }
       return true;

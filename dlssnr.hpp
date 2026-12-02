@@ -33699,6 +33699,7 @@ struct MotionEstimatorObservation {
   std::optional<temporal_backend::MotionSourceDx12> fg_source;
   temporal_backend::AmdAnalysisUse amd;
   temporal_backend::AmdAnalysisUse nr_amd, fg_amd, dlaa_amd;
+  temporal_backend::AmdAnalysisUse external_ffx_amd;
   temporal_backend::NvofSettingsReceiptDx12 nvof;
   temporal_backend::Result nvof_status = temporal_backend::Result::WARMING;
   std::string nvof_reason;
@@ -33752,6 +33753,10 @@ inline MotionEstimatorObservation ObserveMotionEstimator(reshade::api::effect_ru
           if (observation.fg_source == MotionSourceDx12::AMD_ESTIMATED) {
             observation.fg_amd = scene.temporal_fg_motion.amd_analysis;
           }
+        }
+        if (scene.temporal_provider_consumer && scene.temporal_fg_ui.external_input_submitted
+            && scene.temporal_external_fg_motion.Read(now, configuration) == MotionSourceDx12::AMD_ESTIMATED) {
+          observation.external_ffx_amd = scene.temporal_external_fg_motion.amd_analysis;
         }
         const auto& dlaa = scene.dlaa;
         if (dlaa.accepted && dlaa.accepted_ns > 0 && now >= dlaa.accepted_ns && now - dlaa.accepted_ns <= 750'000'000) {
@@ -33841,6 +33846,8 @@ inline void DrawMotionEstimatorObservation(const MotionEstimatorObservation& obs
   const bool nr = enabled.load(std::memory_order_relaxed);
   const bool independent = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
   const bool dlaa = native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
+  const auto& external = observation.external_ffx_amd;
+  const bool external_hq = external.grid.width != 0 && external.refinement.requested == AmdFlowRefinement::HIGH;
   ui::RowLabel("Motion vectors");
   ImGui::BeginGroup();
   if (nr) {
@@ -33849,9 +33856,14 @@ inline void DrawMotionEstimatorObservation(const MotionEstimatorObservation& obs
   if (independent) {
     draw_source("Independent frame generation", observation.fg_source, observation.fg_amd);
   }
+  if (external_hq) {
+    ImGui::TextWrapped("%s", ui::Tr("External frame input submitted; consumption and display unconfirmed"));
+    ImGui::TextWrapped("%s · %u × %u", ui::Tr("AMD optical flow output"), external.grid.width, external.grid.height);
+    DrawAmdFlowReceipt(external.refinement);
+  }
   if (dlaa && observation.dlaa_amd.grid.width != 0) {
     draw_source("DLAA (Estimated Motion)", MotionSourceDx12::AMD_ESTIMATED, observation.dlaa_amd);
-  } else if (!nr && !independent) {
+  } else if (!nr && !independent && !external_hq) {
     ImGui::TextUnformatted(ui::Tr(dlaa ? "Unconfirmed" : "Not used"));
   }
   ImGui::EndGroup();
