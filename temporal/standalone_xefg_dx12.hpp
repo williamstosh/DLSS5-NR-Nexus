@@ -262,6 +262,7 @@ struct Frame {
   ID3D12Fence* guides_fence = nullptr;
   uint64_t guides_value = 0;
   std::optional<DepthPolicy> shared_depth_policy;
+  std::optional<float> relative_depth_device_scale;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t estimate_reference_sequence = 0;
 #endif
@@ -864,7 +865,8 @@ class Window {
           depth_adapted = depth_rebase_.RecordDeviceDepth(
               commands, {.resource = frame.depth.texture, .format = source_depth.Format},
               {.x = frame.depth.offset.x, .y = frame.depth.offset.y, .width = depth_extent.x, .height = depth_extent.y},
-              frame.device_depth, relative_depth, slot.calibrated_depth.Get(), &slot.depth_descriptors);
+              frame.device_depth, relative_depth, frame.relative_depth_device_scale,
+              slot.calibrated_depth.Get(), &slot.depth_descriptors);
           Transition(commands, frame.depth.texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, frame.depth.state);
           depth_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
           if (depth_adapted) {

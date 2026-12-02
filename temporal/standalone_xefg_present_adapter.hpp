@@ -41,6 +41,7 @@ struct FrameInputs {
   uint64_t guides_value = 0;
   uint64_t estimate_reference_sequence = 0;
   std::optional<DepthPolicy> shared_depth_policy;
+  std::optional<float> relative_depth_device_scale;
 };
 using ResolveInputs = void (*)(const WindowFrameDx12*, IDXGISwapChain4*, FrameInputs*, void*) noexcept;
 using RetirementFailure = void (*)(void*, xefg_swapchain_result_t, void*) noexcept;
@@ -330,7 +331,8 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
         .device_depth = {.scale = inputs.depth_map.scale, .bias = inputs.depth_map.bias},
         .nr_edited = frame->nr_edited, .do_not_wait = frame->do_not_wait,
         .guides_fence = inputs.guides_fence, .guides_value = inputs.guides_value,
-        .shared_depth_policy = inputs.shared_depth_policy};
+        .shared_depth_policy = inputs.shared_depth_policy,
+        .relative_depth_device_scale = inputs.relative_depth_device_scale};
 #if defined(NR_NEXUS_DEV_CONTROL)
     native.estimate_reference_sequence = inputs.estimate_reference_sequence;
 #endif

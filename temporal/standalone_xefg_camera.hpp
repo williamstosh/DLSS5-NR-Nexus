@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <utility>
 
@@ -257,6 +258,21 @@ inline std::array<float, 16> SdkProjection(const Projection& calibration, bool i
           0.f, calibration.focal_y, 0.f, 0.f,
           calibration.center_x, calibration.center_y, z_scale, 1.f,
           0.f, 0.f, z_offset, 0.f};
+}
+
+inline std::optional<float> RelativeDeviceDepthScale(std::span<const float, 16> projection) {
+  // For a row-vector perspective matrix, device Z is A + C / distance
+  // along the viewing axis. A real projection can have either handedness.
+  if (!std::ranges::all_of(projection, [](float value) { return std::isfinite(value); })
+      || projection[2] != 0.f || projection[3] != 0.f || projection[6] != 0.f || projection[7] != 0.f
+      || projection[11] == 0.f || projection[15] != 0.f) return {};
+  const double offset = static_cast<double>(projection[10]) / projection[11];
+  const double scale = static_cast<double>(projection[14]) / std::abs(projection[11]);
+  if (offset > 0.0 || scale <= 0.0) return {};
+  // The relative q=0.5 plane normally lies at one scene unit. If that
+  // distance is clipped, use the midpoint of the admitted device range.
+  const double unit_depth = offset + scale;
+  return (unit_depth >= 0x1p-14 && unit_depth < 1.0 ? static_cast<float>(unit_depth) : .5f);
 }
 
 template <size_t UNKNOWNS>
@@ -950,10 +966,11 @@ class D3D12DeviceDepth {
   }
 
   // Native rebasing takes the admitted map of this source and active rect.
-  // Relative depth uses the virtual camera. In both cases the window owns
+  // Relative depth uses the admitted camera's normalized inverse-depth scale. The window owns
   // the private R16_FLOAT UAV and its compute-write -> SDK-read transition.
   bool RecordDeviceDepth(ID3D12GraphicsCommandList* commands, const TextureRead& source,
                          const DepthRect& active, const DeviceDepthMap& map, bool relative_depth,
+                         std::optional<float> relative_device_scale,
                          ID3D12Resource* destination, Slot* slot) {
     if (commands == nullptr || pipeline_ == nullptr || source.resource == nullptr || destination == nullptr
         || slot == nullptr || source.resource == destination
@@ -966,7 +983,7 @@ class D3D12DeviceDepth {
     // A + C / far cancels. Substitute r = 4q / (1 - q) in C * inverse_z.
     constexpr float RELATIVE_TO_DEVICE_SCALE = VirtualCamera::DEPTH_SCALE * (4.f * VirtualCamera::INVERSE_DEPTH_SCALE);
     const auto mode = (relative_depth ? Mode::RELATIVE_DEPTH : Mode::REBASE);
-    const auto depth_parameter = (relative_depth ? RELATIVE_TO_DEVICE_SCALE : map.bias);
+    const auto depth_parameter = (relative_depth ? relative_device_scale.value_or(RELATIVE_TO_DEVICE_SCALE) : map.bias);
     if (!Bind(commands, source, active, mode, depth_parameter, destination, 0, slot)) return false;
     commands->Dispatch((static_cast<UINT>(input.Width) + 7) / 8, (input.Height + 7) / 8, 1);
     return true;

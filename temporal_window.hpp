@@ -2010,18 +2010,19 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     const bool legacy_estimate = !standalone.depth_policy && standalone.standalone_estimate_requested
         && standalone.HasGuides(frame->source_epoch, frame->source_sequence)
         && standalone.standalone_estimate.motion == frame->motion && standalone.standalone_estimate.depth == frame->depth;
-    if (shared_estimate || legacy_estimate) {
+    const bool shared_depth_with_native_motion = shared_estimate && delivery.motion_source == MotionSourceDx12::NATIVE;
+    const auto& pair = state.temporal_source.pair;
+    if (shared_estimate && (frame->motion == nullptr || frame->depth == nullptr || !delivery.guides.motion_ready
+        || !delivery.guides.depth_ready || !pair.continuous || pair.previous.source.sequence == 0
+        || (delivery.standalone_depth_fence == nullptr) != (delivery.standalone_depth_value == 0))) return;
+    if (!shared_depth_with_native_motion && (shared_estimate || legacy_estimate)) {
       const auto& estimated = (shared_estimate ? delivery : standalone);
       // The producer resolves missing pixels to a whole-domain plane before the Tag list can read it.
       const bool has_pair = frame->motion != nullptr && frame->depth != nullptr;
-      const auto& pair = state.temporal_source.pair;
       const auto reference_sequence = (shared_estimate ? pair.previous.source.sequence
                                                        : estimated.standalone_estimate.reference_sequence);
-      if (shared_estimate && (!has_pair || !estimated.guides.motion_ready || !estimated.guides.depth_ready
-          || !pair.continuous
-          || (estimated.motion_source != MotionSourceDx12::AMD_ESTIMATED
-              && estimated.motion_source != MotionSourceDx12::NV_ESTIMATED)
-          || (estimated.standalone_depth_fence == nullptr) != (estimated.standalone_depth_value == 0))) return;
+      if (shared_estimate && estimated.motion_source != MotionSourceDx12::AMD_ESTIMATED
+          && estimated.motion_source != MotionSourceDx12::NV_ESTIMATED) return;
       const auto projection = standalone_xefg_camera::VirtualCamera::Projection(visible.width, visible.height);
       if (has_pair) {
         const auto motion = frame->motion->GetDesc();
@@ -2073,9 +2074,9 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
         && explicit_delivery.frame == standalone_xefg_camera::FrameId{frame->source_epoch, frame->source_sequence}
         && explicit_delivery.fence == delivery.fence.Get() && explicit_delivery.value == delivery.value
         && delivery.motion_source == MotionSourceDx12::NATIVE
-        && delivery.native_depth && delivery.native_depth_convention_known && explicit_delivery.native_depth != 0
-        && explicit_delivery.native_depth == delivery.native_depth_source
-        && delivery.native_depth_inverted == explicit_receipt->constants->depth_inverted;
+        && explicit_delivery.native_depth != 0 && explicit_delivery.native_depth == delivery.native_depth_source
+        && (shared_depth_with_native_motion || (delivery.native_depth && delivery.native_depth_convention_known
+            && delivery.native_depth_inverted == explicit_receipt->constants->depth_inverted));
     if (state.standalone_camera_samples_epoch != frame->source_epoch) {
       state.standalone_camera_samples_epoch = frame->source_epoch;
       state.standalone_camera_samples_sequence = 0;
@@ -2119,15 +2120,20 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     bool camera_ready = false;
     const bool observed_camera = !explicit_camera && state.standalone_camera
         && state.standalone_camera->frame.frame == standalone_xefg_camera::FrameId{frame->source_epoch, frame->source_sequence}
-        && delivery.native_depth && delivery.native_depth_convention_known
-        && delivery.native_depth_source == StandaloneDepthIdentity(state.standalone_camera->frame.surface.depth_resource)
-        && delivery.native_depth_inverted == (state.standalone_camera->depth_direction == camera_source::DepthDirection::REVERSED);
+        && (shared_depth_with_native_motion
+            ? current_view && state.standalone_camera->frame == *current_view
+            : delivery.native_depth && delivery.native_depth_convention_known
+                && delivery.native_depth_source == StandaloneDepthIdentity(state.standalone_camera->frame.surface.depth_resource)
+                && delivery.native_depth_inverted
+                    == (state.standalone_camera->depth_direction == camera_source::DepthDirection::REVERSED));
     if (explicit_camera || observed_camera) {
       const auto& view = (explicit_camera ? explicit_receipt->constants->view : state.standalone_camera->view);
       const auto& projection = (explicit_camera ? explicit_receipt->constants->projection : state.standalone_camera->projection);
       std::ranges::copy(view, camera.view);
       std::ranges::copy(projection, camera.projection);
-      if (!delivery.native_depth_inverted) {
+      const bool inverted = (explicit_camera ? explicit_receipt->constants->depth_inverted
+          : state.standalone_camera->depth_direction == camera_source::DepthDirection::REVERSED);
+      if (!inverted) {
         // The guide output is near-one; use the matching reverse-Z projection.
         for (size_t row = 0; row < 4; ++row) {
           camera.projection[4 * row + 2] = camera.projection[4 * row + 3] - camera.projection[4 * row + 2];
@@ -2143,7 +2149,8 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       camera.reset_history = explicit_camera && explicit_receipt->constants->reset;
       inputs->camera_read.stage = CameraReadStageDx12::READY;
       camera_ready = true;
-    } else if (delivery.native_depth && !delivery.native_depth_convention_known) {
+    } else if (shared_depth_with_native_motion || (delivery.native_depth && !delivery.native_depth_convention_known)) {
+      // Synthetic D cannot calibrate the real camera paired with native motion.
       inputs->camera_read.stage = CameraReadStageDx12::CPU_SOURCE_UNAVAILABLE;
     } else if (module.read_camera_with_device_depth != nullptr) {
       camera_ready = module.read_camera_with_device_depth(producer, frame->source_epoch, frame->source_sequence,
@@ -2164,13 +2171,23 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     if (explicit_camera) {
       jitter = std::array{explicit_receipt->constants->jitter_x, explicit_receipt->constants->jitter_y};
     } else if (current_view && current_view->frame == standalone_xefg_camera::FrameId{camera.epoch, camera.sequence}
-               && current_view->jitter_ndc && delivery.native_depth && delivery.native_depth_source != 0
-               && delivery.native_depth_source == StandaloneDepthIdentity(current_view->surface.depth_resource)) {
+               && current_view->jitter_ndc && (shared_depth_with_native_motion
+                   || (delivery.native_depth && delivery.native_depth_source != 0
+                       && delivery.native_depth_source == StandaloneDepthIdentity(current_view->surface.depth_resource)))) {
       const auto& view = *current_view;
       jitter = std::array{.5f * (*view.jitter_ndc)[0] * view.surface.viewport.width,
                           -.5f * (*view.jitter_ndc)[1] * view.surface.viewport.height};
     }
     if (jitter && std::ranges::any_of(*jitter, [](float value) { return !std::isfinite(value) || std::abs(value) > .5f; })) return;
+    if (shared_depth_with_native_motion) {
+      const auto depth_scale = standalone_xefg_camera::RelativeDeviceDepthScale(camera.projection);
+      if (!jitter || !depth_scale) return;
+      inputs->shared_depth_policy = delivery.depth_policy;
+      inputs->relative_depth_device_scale = depth_scale;
+      inputs->depth.producer_fence = delivery.standalone_depth_fence.Get();
+      inputs->depth.producer_value = delivery.standalone_depth_value;
+      inputs->estimate_reference_sequence = pair.previous.source.sequence;
+    }
     std::copy(std::begin(camera.view), std::end(camera.view), std::begin(inputs->camera.view));
     std::copy(std::begin(camera.projection), std::end(camera.projection), std::begin(inputs->camera.projection));
     inputs->camera.jitter_pixels = jitter;
