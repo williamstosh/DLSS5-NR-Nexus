@@ -7,7 +7,7 @@ cbuffer Settings : register(b0) {
   float4 motion_view;
   float2 motion_to_uv; uint has_native_motion, has_native_depth;
   float4 depth_view;
-  uint4 padding;  // Modes 11/12: first and last inclusive model image texels.
+  uint4 padding;  // Model sampling: first and last inclusive image texels.
   float4 source_visible;
 }
 Texture2D<float4> Current : register(t0);
@@ -537,13 +537,19 @@ float SampleAnchor(float2 uv) {
   }
   uv = (uv - source_visible.zw) / source_visible.xy;
   if (any(uv < 0.0) || any(uv > 1.0)) return 0.0;
-  uv = uv * float2(viewport_scale_x, viewport_scale_y) + float2(viewport_offset_x, viewport_offset_y);
-  const float2 position = uv * float2(anchor_width, anchor_height) - 0.5;
-  const int2 first = clamp(int2(floor(position)), int2(0, 0), int2(anchor_width, anchor_height) - 1);
-  const int2 second = min(first + 1, int2(anchor_width, anchor_height) - 1);
-  const float2 blend = frac(position);
-  const float value = lerp(lerp(AnchorDepth[first.y * anchor_width + first.x], AnchorDepth[first.y * anchor_width + second.x], blend.x),
-      lerp(AnchorDepth[second.y * anchor_width + first.x], AnchorDepth[second.y * anchor_width + second.x], blend.x), blend.y);
+  float value;
+  if (padding.w != 0u) {
+    value = SampleModelDepth(uv);
+  } else {
+    // Decoder-supplied anchors still carry their original model mapping.
+    uv = uv * float2(viewport_scale_x, viewport_scale_y) + float2(viewport_offset_x, viewport_offset_y);
+    const float2 position = uv * float2(anchor_width, anchor_height) - 0.5;
+    const int2 first = clamp(int2(floor(position)), int2(0, 0), int2(anchor_width, anchor_height) - 1);
+    const int2 second = min(first + 1, int2(anchor_width, anchor_height) - 1);
+    const float2 blend = frac(position);
+    value = lerp(lerp(AnchorDepth[first.y * anchor_width + first.x], AnchorDepth[first.y * anchor_width + second.x], blend.x),
+        lerp(AnchorDepth[second.y * anchor_width + first.x], AnchorDepth[second.y * anchor_width + second.x], blend.x), blend.y);
+  }
   // One fixed monotone mapping anchors the relative inverse-depth domain.
   // Later anchors are aligned to the propagated domain, not normalized per frame.
   return max(value, 0.0) / (max(value, 0.0) + 4.0);

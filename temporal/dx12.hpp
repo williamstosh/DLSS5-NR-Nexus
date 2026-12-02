@@ -1406,6 +1406,28 @@ struct Context {
     const float scale_x = (model_width != 0 ? visible_width * fit_scale / model_width : 1.f);
     const float scale_y = (model_height != 0 ? visible_height * fit_scale / model_height : 1.f);
     Constants constants{depth_width, depth_height, analysis_width, analysis_height, 0, 0, transfer_function, depth_history_valid ? 1u : 0u, model_width, model_height, chain_count, use_anchor ? 1u : 0u, scale_x, scale_y, (1.f - scale_x) * 0.5f, (1.f - scale_y) * 0.5f, {input.motion_view_scale_x, input.motion_view_scale_y, input.motion_view_offset_x, input.motion_view_offset_y}, {input.motion_to_uv_x, input.motion_to_uv_y}, native_motion != nullptr ? 1u : 0u, input.native_depth != nullptr ? 1u : 0u, {input.depth_view_scale_x, input.depth_view_scale_y, input.depth_view_offset_x, input.depth_view_offset_y}, {input.native_depth_inverted ? 1u : 0u, std::bit_cast<uint32_t>(jitter_delta[0]), std::bit_cast<uint32_t>(jitter_delta[1]), 0u}, {visible[0], visible[1], visible[2], visible[3]}};
+    const auto fit_model_image = [&](Constants* pass) {
+      const uint64_t scene_width = (cropped ? input.visible_width : width);
+      const uint64_t scene_height = (cropped ? input.visible_height : height);
+      const uint64_t model_x = pass->anchor_width * scene_height;
+      const uint64_t model_y = pass->anchor_height * scene_width;
+      const uint64_t fitted = std::min(model_x, model_y);
+      pass->scale_x = static_cast<float>(fitted) / static_cast<float>(model_x);
+      pass->scale_y = static_cast<float>(fitted) / static_cast<float>(model_y);
+      pass->offset_x = (1.f - pass->scale_x) * .5f;
+      pass->offset_y = (1.f - pass->scale_y) * .5f;
+      // Use exact texel centers to retain samples at the inclusive fitted boundary.
+      const auto first_x = static_cast<uint32_t>((model_x - fitted + scene_height - 1) / (2 * scene_height));
+      const auto first_y = static_cast<uint32_t>((model_y - fitted + scene_width - 1) / (2 * scene_width));
+      if (2 * first_x >= pass->anchor_width || 2 * first_y >= pass->anchor_height) return false;
+      pass->padding[0] = first_x;
+      pass->padding[1] = first_y;
+      pass->padding[2] = pass->anchor_width - 1 - first_x;
+      pass->padding[3] = pass->anchor_height - 1 - first_y;
+      return true;
+    };
+    auto anchor_constants = constants;
+    const bool anchor_mapping = model_width != 0 && model_height != 0 && fit_model_image(&anchor_constants);
     StandaloneEstimateSlot* current_estimate = nullptr;
     AmdFlowWorkspace* active_amd_workspace = nullptr;
     Constants current_depth_constants{};
@@ -1414,10 +1436,17 @@ struct Context {
       if (commands == nullptr) {
         commands = input.commands;
       }
-      auto pass = (mode == 11 || mode == 12 ? current_depth_constants : constants);
+      const bool pack_anchor = mode == 12 && page == 2;
+      auto pass = constants;
+      if (pack_anchor || (mode >= 3 && mode <= 5 && anchor_mapping && !media_anchor && anchor != verified_media_anchor)) {
+        pass = anchor_constants;
+      } else if (mode == 11 || mode == 12) {
+        pass = current_depth_constants;
+      }
       pass.mode = mode;
-      pass.width = depth_width;
-      pass.height = depth_height;
+      pass.warmed = constants.warmed;
+      pass.width = (mode == 12 ? width : depth_width);
+      pass.height = (mode == 12 ? height : depth_height);
       const auto cpu_start = descriptors->GetCPUDescriptorHandleForHeapStart();
       const auto gpu_start = descriptors->GetGPUDescriptorHandleForHeapStart();
       const auto base = (input.slot * PASSES_PER_SOURCE + page) * DESCRIPTORS_PER_PASS;
@@ -1510,13 +1539,13 @@ struct Context {
         destinations[1] = output.motion.texture.Get();
         destinations[2] = output.confidence.texture.Get();
       }
-      if (mode == 2) destinations[3] = pending_anchors[input.slot]->input.resource.Get();
       if (mode == 3 || mode == 9) destinations[4] = output.depth.texture.Get();
       if (mode >= 3 && mode <= 5) destinations[5] = output.alignment.resource.Get();
       if (mode == 11) {
         destinations[4] = current_estimate->depth.texture.Get();
       } else if (mode == 12) {
-        destinations[3] = current_estimate->input.resource.Get();
+        destinations[3] = (pack_anchor ? pending_anchors[input.slot]->input.resource.Get()
+                                      : current_estimate->input.resource.Get());
       }
       const std::array<DXGI_FORMAT, 6> formats{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT,
                                                DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_UNKNOWN};
@@ -1672,26 +1701,9 @@ struct Context {
         pass = constants;
         pass.anchor_width = current_estimate->session->width;
         pass.anchor_height = current_estimate->session->height;
-        const uint64_t scene_width = (cropped ? input.visible_width : width);
-        const uint64_t scene_height = (cropped ? input.visible_height : height);
-        const uint64_t model_x = pass.anchor_width * scene_height;
-        const uint64_t model_y = pass.anchor_height * scene_width;
-        const uint64_t fitted = std::min(model_x, model_y);
-        pass.scale_x = static_cast<float>(fitted) / static_cast<float>(model_x);
-        pass.scale_y = static_cast<float>(fitted) / static_cast<float>(model_y);
-        pass.offset_x = (1.f - pass.scale_x) * .5f;
-        pass.offset_y = (1.f - pass.scale_y) * .5f;
-        // Use exact texel centers so rounding the normalized pad cannot
-        // discard a center that lies on the inclusive image boundary.
-        const auto first_x = static_cast<uint32_t>((model_x - fitted + scene_height - 1) / (2 * scene_height));
-        const auto first_y = static_cast<uint32_t>((model_y - fitted + scene_width - 1) / (2 * scene_width));
-        if (2 * first_x >= pass.anchor_width || 2 * first_y >= pass.anchor_height) {
+        if (!fit_model_image(&pass)) {
           current_estimate = nullptr;
         } else {
-          pass.padding[0] = first_x;
-          pass.padding[1] = first_y;
-          pass.padding[2] = pass.anchor_width - 1 - first_x;
-          pass.padding[3] = pass.anchor_height - 1 - first_y;
           const auto depth_constants = camera::VirtualCamera::DepthConstants();
           std::ranges::copy(depth_constants, pass.depth_view);
         }
@@ -1740,7 +1752,7 @@ struct Context {
         }
       }
     }
-    if (infer_depth && !media_anchor && model_width != 0 && model_height != 0
+    if (infer_depth && !media_anchor && anchor_mapping
         && (refresh_depth || requested_anchor == 0 || input.source_sequence - requested_anchor >= 15)) {
       {
         std::unique_lock lock(anchor_worker->mutex);
@@ -1760,7 +1772,7 @@ struct Context {
         }
       }
       if (pending_anchors[input.slot] != nullptr) {
-        bind(2, 2);
+        bind(12, 2);
         input.commands->Dispatch((model_width + 7) / 8, (model_height + 7) / 8, 1);
         uav_barrier(pending_anchors[input.slot]->input.resource.Get());
         requested_anchor = input.source_sequence;
