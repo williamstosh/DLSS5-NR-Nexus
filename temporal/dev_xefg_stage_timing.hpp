@@ -14,8 +14,6 @@
 
 namespace renodx::addons::dlss5::temporal_backend::xefg_stage_timing {
 
-namespace internal {
-
 inline TraceLoggingHProvider Provider() noexcept {
   TRACELOGGING_DEFINE_PROVIDER_STORAGE(
       provider, "NRNexusXeFGGpu",
@@ -28,16 +26,29 @@ inline TraceLoggingHProvider Provider() noexcept {
   return &provider;
 }
 
-}  // namespace internal
-
 inline bool Enabled() noexcept {
-  return TraceLoggingProviderEnabled(internal::Provider(), 5, 0);
+  return TraceLoggingProviderEnabled(Provider(), 5, 0);
 }
 
 inline uint64_t Qpc() noexcept {
   LARGE_INTEGER now{};
   QueryPerformanceCounter(&now);
   return static_cast<uint64_t>(now.QuadPart);
+}
+
+struct ThreadPoint {
+  uint64_t qpc = 0;
+  uint64_t cycles = 0;
+};
+
+inline ThreadPoint ReadThreadPoint() noexcept {
+  const auto qpc = Qpc();
+  ULONG64 cycles = 0;
+  // Keep the raw scheduling counter. CPU cycles do not share QPC units.
+  if (!QueryThreadCycleTime(GetCurrentThread(), &cycles)) {
+    cycles = 0;
+  }
+  return {.qpc = qpc, .cycles = cycles};
 }
 
 struct Identity {
@@ -79,7 +90,7 @@ class Sample {
           const D3D12_RANGE no_writes{0, 0};
           readback_->Unmap(0, &no_writes);
           TraceLoggingWrite(
-              internal::Provider(), "FrameGpuStages", TraceLoggingLevel(5),
+              Provider(), "FrameGpuStages", TraceLoggingLevel(5),
               TraceLoggingUInt64(identity_.epoch, "Epoch"),
               TraceLoggingUInt64(identity_.sequence, "Sequence"),
               TraceLoggingUInt64(identity_.reference_sequence, "ReferenceSequence"),

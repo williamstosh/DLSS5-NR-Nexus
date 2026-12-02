@@ -23,6 +23,9 @@
 #include "../temporal_dxgi_native.hpp"
 #include "display_cadence_dxgi.hpp"
 #include "fg_dx12.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "dev_xefg_stage_timing.hpp"
+#endif
 
 namespace renodx::addons::dlss5::temporal_backend::dx11_frontend {
 using Microsoft::WRL::ComPtr;
@@ -1047,7 +1050,28 @@ class Frontend final : public IDXGISwapChain4 {
     host_gui_attempt = application_attempt;
     return true;
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  struct AppPresentTiming {
+    xefg_stage_timing::ThreadPoint owner_enter;
+    xefg_stage_timing::ThreadPoint owner_return;
+    uint64_t generation = 0;
+    uint64_t attempt = 0;
+    uint64_t source_epoch = 0;
+    uint64_t source_sequence = 0;
+    uint64_t gate_qpc = 0;
+    uint64_t copy_wait_begin_qpc = 0;
+    uint64_t copy_wait_end_qpc = 0;
+    uint64_t late_flush_begin_qpc = 0;
+    uint64_t late_flush_end_qpc = 0;
+    uint64_t ready_wait_enqueued_qpc = 0;
+    uint64_t prepare_begin_qpc = 0;
+    uint64_t prepare_end_qpc = 0;
+  };
+
+  HRESULT PresentFrame(UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters, AppPresentTiming* timing) {
+#else
   HRESULT PresentFrame(UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) {
+#endif
     std::unique_lock frame_lock(frame_mutex, std::defer_lock);
     if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) {
       if (!frame_lock.try_lock() || frame_active || resizing) return DXGI_ERROR_WAS_STILL_DRAWING;
@@ -1059,6 +1083,13 @@ class Frontend final : public IDXGISwapChain4 {
     const auto current_color_space = color_space;
     const auto current_windowed = fullscreen.Windowed;
     frame_lock.unlock();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (timing != nullptr) {
+      timing->gate_qpc = xefg_stage_timing::Qpc();
+      timing->generation = generation;
+      timing->attempt = application_attempt;
+    }
+#endif
     bool retain_source = pending || (flags & DXGI_PRESENT_TEST) != 0;
     const auto settle_frame = [&](int*) {
       std::unique_lock lock(frame_mutex);
@@ -1152,7 +1183,17 @@ class Frontend final : public IDXGISwapChain4 {
           retain_source = true;
           return DXGI_ERROR_WAS_STILL_DRAWING;
         }
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (timing != nullptr) {
+          timing->copy_wait_begin_qpc = xefg_stage_timing::Qpc();
+        }
+#endif
         const auto result = completed12->SetEventOnCompletion(previous_copy, nullptr);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (timing != nullptr) {
+          timing->copy_wait_end_qpc = xefg_stage_timing::Qpc();
+        }
+#endif
         if (FAILED(result)) return result;
       }
       unfenced_destination.Reset();
@@ -1242,8 +1283,23 @@ class Frontend final : public IDXGISwapChain4 {
       const auto next_ready = ready_value + 1;
       if (const auto result = context11->Signal(ready11.Get(), next_ready); FAILED(result)) return result;
       ready_value = next_ready;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (timing != nullptr) {
+        timing->late_flush_begin_qpc = xefg_stage_timing::Qpc();
+      }
+#endif
       context11->Flush();
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (timing != nullptr) {
+        timing->late_flush_end_qpc = xefg_stage_timing::Qpc();
+      }
+#endif
       if (const auto result = queue12->Wait(ready12.Get(), ready_value); FAILED(result)) return result;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (timing != nullptr) {
+        timing->ready_wait_enqueued_qpc = xefg_stage_timing::Qpc();
+      }
+#endif
       if (const auto result = copy.allocator->Reset(); FAILED(result)) return result;
       const auto open = (copy.commands == nullptr
                              ? device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, copy.allocator.Get(), nullptr,
@@ -1279,6 +1335,11 @@ class Frontend final : public IDXGISwapChain4 {
       WindowFrameDx12 input{.final_color = destination.Get(), .color_state = D3D12_RESOURCE_STATE_PRESENT, .producer_fence = ready12.Get(), .producer_value = ready_value, .source_epoch = generation, .source_sequence = application_attempt, .color_version = application_attempt, .color_space = current_color_space, .enabled = false, .do_not_wait = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0, .complete_base = destination.Get()};
       pending_receipt = {.result = WindowResult::DISABLED};
       bool queued_gui_read = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (timing != nullptr) {
+        timing->prepare_begin_qpc = xefg_stage_timing::Qpc();
+      }
+#endif
       if (current_windowed && callbacks_for_frame.prepare != nullptr
           && callbacks_for_frame.prepare(&pending_source, &input, callbacks_for_frame.context)) {
         if ((flags & DXGI_PRESENT_RESTART) != 0) input.discontinuity = true;
@@ -1304,6 +1365,11 @@ class Frontend final : public IDXGISwapChain4 {
       } else {
         window_functions.disable(window_owner);
       }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (timing != nullptr) {
+        timing->prepare_end_qpc = xefg_stage_timing::Qpc();
+      }
+#endif
       pending_callback_revision = callback_revision;
       unfenced_gui = queued_gui_read;
       unfenced_pre_effects = pending_source.pre_effects_color != nullptr;
@@ -1331,7 +1397,21 @@ class Frontend final : public IDXGISwapChain4 {
     if (startup_latency != nullptr) {
       startup_latency->BeforePresent();
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (timing != nullptr) {
+      timing->generation = pending_source.buffer_generation;
+      timing->attempt = pending_source.application_attempt;
+      timing->owner_enter = xefg_stage_timing::ReadThreadPoint();
+    }
+#endif
     const auto result = window_functions.present(window_owner, pending_sync, pending_flags, &pending_receipt);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (timing != nullptr) {
+      timing->owner_return = xefg_stage_timing::ReadThreadPoint();
+      timing->source_epoch = pending_receipt.source_epoch;
+      timing->source_sequence = pending_receipt.source_sequence;
+    }
+#endif
     if (startup_latency != nullptr) {
       startup_latency->AfterPresent(result);
     }
@@ -1399,6 +1479,46 @@ class Frontend final : public IDXGISwapChain4 {
     }
     return result;
   }
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+  HRESULT PresentFrame(UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) {
+    if (!xefg_stage_timing::Enabled()) return PresentFrame(sync, flags, parameters, nullptr);
+
+    AppPresentTiming timing{};
+    const auto entry = xefg_stage_timing::ReadThreadPoint();
+    const auto result = PresentFrame(sync, flags, parameters, &timing);
+    const auto returned = xefg_stage_timing::ReadThreadPoint();
+    TraceLoggingWrite(
+        xefg_stage_timing::Provider(), "Dx11ApplicationPresent", TraceLoggingLevel(5),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Frontend"),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(window_handle), "Window"),
+        TraceLoggingUInt64(timing.generation, "Generation"),
+        TraceLoggingUInt64(timing.attempt, "Attempt"),
+        TraceLoggingUInt64(timing.source_epoch, "SourceEpoch"),
+        TraceLoggingUInt64(timing.source_sequence, "SourceSequence"),
+        TraceLoggingUInt64(entry.qpc, "EntryQpc"),
+        TraceLoggingUInt64(timing.gate_qpc, "GateAcquiredQpc"),
+        TraceLoggingUInt64(timing.copy_wait_begin_qpc, "CopySlotWaitBeginQpc"),
+        TraceLoggingUInt64(timing.copy_wait_end_qpc, "CopySlotWaitEndQpc"),
+        TraceLoggingUInt64(timing.late_flush_begin_qpc, "LateFlushBeginQpc"),
+        TraceLoggingUInt64(timing.late_flush_end_qpc, "LateFlushEndQpc"),
+        TraceLoggingUInt64(timing.ready_wait_enqueued_qpc, "ReadyWaitEnqueuedQpc"),
+        TraceLoggingUInt64(timing.prepare_begin_qpc, "PrepareBeginQpc"),
+        TraceLoggingUInt64(timing.prepare_end_qpc, "PrepareEndQpc"),
+        TraceLoggingUInt64(timing.owner_enter.qpc, "OwnerEnterQpc"),
+        TraceLoggingUInt64(timing.owner_return.qpc, "OwnerReturnQpc"),
+        TraceLoggingUInt64(returned.qpc, "ReturnQpc"),
+        TraceLoggingUInt64(entry.cycles, "EntryCycles"),
+        TraceLoggingUInt64(timing.owner_enter.cycles, "OwnerEnterCycles"),
+        TraceLoggingUInt64(timing.owner_return.cycles, "OwnerReturnCycles"),
+        TraceLoggingUInt64(returned.cycles, "ReturnCycles"),
+        TraceLoggingUInt32(sync, "Sync"),
+        TraceLoggingUInt32(flags, "Flags"),
+        TraceLoggingInt32(result, "Result"),
+        TraceLoggingBool(window_functions.prepare == &NexusTemporalPrepareWindowDx12, "BuiltinFfxOwner"));
+    return result;
+  }
+#endif
 
   HRESULT STDMETHODCALLTYPE Present(UINT sync, UINT flags) override {
     return PresentFrame(sync, flags, nullptr);
