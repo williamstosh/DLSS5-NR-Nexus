@@ -89,14 +89,52 @@ float SurfaceDetailMatch(float2 uv, float2 spacing, float4 centers, float3 curre
 #include "amd_flow_contour_gate.hlsli"
 #include "amd_flow_guide_work.hlsli"
 
+#if defined(NR_NEXUS_AMD_FLOW_GUIDE_PLAN)
+void PlanNeighborTaps(float2 before_uv, float2 after_uv, float2 center_uv, float3 old_center,
+                      uint lane_offset, out float3 before, out float3 after) {
+  const uint4 active = WaveActiveBallot(true);
+  const uint lane = WaveGetLaneIndex();
+  const uint neighbor = lane ^ lane_offset;
+  const uint word = (neighbor / 32u) & 3u;
+  const bool available = neighbor < WaveGetLaneCount() && (active[word] & (1u << (neighbor % 32u))) != 0u;
+  const uint candidate = available ? neighbor : lane;
+  // Both reads precede the divergent sample branches so the supplying lane is still active.
+  const float2 existing_uv = WaveReadLaneAt(center_uv, candidate);
+  const float3 existing_rgb = WaveReadLaneAt(old_center, candidate);
+  [branch] if (all(existing_uv == before_uv)) before = existing_rgb - old_center;
+  else before = PreviousSource.SampleLevel(LinearClamp, before_uv, 0).rgb - old_center;
+  [branch] if (all(existing_uv == after_uv)) after = existing_rgb - old_center;
+  else after = PreviousSource.SampleLevel(LinearClamp, after_uv, 0).rgb - old_center;
+}
+#endif
+
 float HqReprojectionError(float2 uv, float2 axis, float4 centers, float3 current_center,
-                          float3 current_before, float3 current_after, bool require_same_color = false) {
+                          float3 current_before, float3 current_after, bool require_same_color = false
+#if defined(NR_NEXUS_AMD_FLOW_GUIDE_PLAN)
+                          , int lane_stride = 0
+#endif
+) {
   if (!all(uv >= source_visible.zw) || !all(uv <= source_visible.zw + source_visible.xy)) return 1e10;
+#if defined(NR_NEXUS_AMD_FLOW_GUIDE_PLAN)
+  const float2 center_uv = clamp(uv, centers.xy, centers.zw);
+  const float3 old_center = PreviousSource.SampleLevel(LinearClamp, center_uv, 0).rgb;
+  const float2 before_uv = clamp(uv - axis, centers.xy, centers.zw);
+  const float2 after_uv = clamp(uv + axis, centers.xy, centers.zw);
+  float3 old_before;
+  float3 old_after;
+  [branch] if (lane_stride != 0) {
+    PlanNeighborTaps(before_uv, after_uv, center_uv, old_center, uint(lane_stride), old_before, old_after);
+  } else {
+    old_before = PreviousSource.SampleLevel(LinearClamp, before_uv, 0).rgb - old_center;
+    old_after = PreviousSource.SampleLevel(LinearClamp, after_uv, 0).rgb - old_center;
+  }
+#else
   const float3 old_center = PreviousSource.SampleLevel(LinearClamp, clamp(uv, centers.xy, centers.zw), 0).rgb;
   const float3 old_before = PreviousSource.SampleLevel(LinearClamp,
       clamp(uv - axis, centers.xy, centers.zw), 0).rgb - old_center;
   const float3 old_after = PreviousSource.SampleLevel(LinearClamp,
       clamp(uv + axis, centers.xy, centers.zw), 0).rgb - old_center;
+#endif
   if (require_same_color && (any(uv - axis < centers.xy) || any(uv + axis > centers.zw)
       || SurfaceColorPenalty(current_center, old_center) > 0.065
       || SurfaceColorPenalty(current_center + current_before, old_center + old_before) > 0.065
@@ -300,6 +338,10 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
   const bool horizontal = max(dot(abs(current_patch[0]), 1.0), dot(abs(current_patch[1]), 1.0))
       >= max(dot(abs(current_patch[2]), 1.0), dot(abs(current_patch[3]), 1.0));
   const float2 axis = horizontal ? float2(spacing.x, 0.0) : float2(0.0, spacing.y);
+#if defined(NR_NEXUS_AMD_FLOW_GUIDE_PLAN)
+  // The lane offset is a hint. Sharing requires the same clamped source UV.
+  const int lane_stride = all(source_texel == 1.0 / float2(width, height)) ? (horizontal ? 4 : 32) : 0;
+#endif
   const float3 current_before = horizontal ? current_patch[0] : current_patch[2];
   const float3 current_after = horizontal ? current_patch[1] : current_patch[3];
   const float current_signal = dot(abs(current_center), 1.0 / 3.0);
@@ -411,7 +453,11 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
     const bool reuse_error = all(motion == best_motion);
     if (planning && !reuse_error) work.taps += 3u;
     const float error = reuse_error ? hq_error
+#if defined(NR_NEXUS_AMD_FLOW_GUIDE_PLAN)
+        : HqReprojectionError(uv + motion, axis, centers, current_center, current_before, current_after, false, lane_stride);
+#else
         : HqReprojectionError(uv + motion, axis, centers, current_center, current_before, current_after);
+#endif
     // Search reliability qualifies the seed, but only a better local
     // reprojection justifies changing the regular vector.
     if (error > 0.10) continue;
