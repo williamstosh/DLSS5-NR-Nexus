@@ -265,6 +265,44 @@ void TestD11Immediate() {
   Check(!observe.Enabled() && !observe.WatchesDevice(SOURCE.device), "retiring XeFG queue stops observation");
 }
 
+void TestD11DepthOnlyObservation() {
+  D11Fixture fixture;
+  auto& observe = fixture.observer;
+  fixture.Capture(1, 0.01f);
+  const auto previous = fixture.Capture(2, 0.02f);
+  const auto current = fixture.Capture(3, 0.24f);
+  const auto initial_tracks = Tracks(0.02f, 0.24f, true, false);
+  Check(observe.ValidateCompleted({previous, current, initial_tracks, true}) && observe.FreezeSnapshot(current),
+        "live matrix observation can validate the native camera");
+
+  auto token = observe.Activate(SOURCE, false);
+  WriteMatrixBuffers(&observe, 0.29f);
+  const auto skipped = observe.ImmediateBindings(LIST);
+  observe.DrawGeometry(LIST);
+  const auto depth_only = observe.SealFrame(token, Target(4));
+  const auto diagnostics = observe.Diagnostics(SOURCE);
+  Check(skipped && skipped->empty() && diagnostics.provenance.scanned_windows == 0 && diagnostics.bound_draw_states == 0,
+        "depth observation does not verify constant bindings or scan matrices");
+  Check(depth_only && depth_only->surface.depth_resource == MAIN_DEPTH && depth_only->surface.viewport == MAIN_VIEW,
+        "the same draw proves depth for an explicit source");
+  Check(depth_only && !observe.FreezeSnapshot(*depth_only) && !observe.FreezeSnapshot(current),
+        "a depth-only interval does not publish a camera from old validation");
+
+  token = observe.Activate(SOURCE);
+  const auto resumed = observe.ImmediateBindings(LIST);
+  observe.DrawGeometry(LIST);
+  const auto from_retained_bytes = observe.SealFrame(token, Target(5));
+  const auto preceding = fixture.Capture(6, 0.30f);
+  const auto next = fixture.Capture(7, 0.52f);
+  const auto resumed_tracks = Tracks(0.30f, 0.52f, true, false);
+  Check(resumed && resumed->size() == 2 && from_retained_bytes
+            && observe.ValidateCompleted({preceding, next, resumed_tracks, true}),
+        "a later native pair validates using the still-current binding bytes");
+  const auto restored = observe.FreezeSnapshot(next);
+  Check(restored && restored->view == View(0.52f) && restored->projection == Projection(true, false, false),
+        "native observation resumes with current matrices");
+}
+
 void TestDrawSelectionAndPhase() {
   D11Fixture fixture;
   auto& observe = fixture.observer;
@@ -1337,6 +1375,7 @@ int main() {
 #endif
   TestExplicitViewHandedness();
   TestD11Immediate();
+  TestD11DepthOnlyObservation();
   TestDrawSelectionAndPhase();
   TestAlternatingDepthAttachments();
   TestZeroCandidateProvenance();

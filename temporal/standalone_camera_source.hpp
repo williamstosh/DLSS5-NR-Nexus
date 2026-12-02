@@ -413,6 +413,7 @@ struct List {
 struct Queue {
   DeviceQueue source;
   uint64_t token = 0;
+  bool observe_matrices = true;
   bool incomplete = false;
   bool foreign_submission_unproven = false;
   std::vector<SurfaceSummary> surfaces;
@@ -482,12 +483,20 @@ class Observer {
  public:
   // The owner opens one interval before the first app draw/execute for a base
   // frame. An interval cannot be relabeled, merged, or sealed a second time.
-  uint64_t Activate(DeviceQueue source) {
+  uint64_t Activate(DeviceQueue source, bool observe_matrices = true) {
     if (source.device == 0 || source.queue == 0) return 0;
     const internal::ObservationLock lock(mutex_);
     auto& queue = queues_[source.queue];
     if (queue.source != source || queue.token != 0) {
       queue = {.source = source};
+    }
+    if (queue.observe_matrices != observe_matrices) {
+      queue.history.clear();
+      queue.seeds.clear();
+      queue.seed_viewport.reset();
+      queue.lock.reset();
+      queue.validated = {};
+      queue.observe_matrices = observe_matrices;
     }
     queue.surfaces.clear();
     queue.indirect_surfaces.clear();
@@ -1027,6 +1036,7 @@ class Observer {
     const auto queue = queues_.find(state.native);
     std::vector<BindingLocation> bindings;
     if (queue == queues_.end() || queue->second.source.device != state.source.device || queue->second.token == 0) return {};
+    if (!queue->second.observe_matrices) return bindings;
     for (const auto& bound : state.bindings) {
       if (!queue->second.lock || bound.location == queue->second.lock->view.binding
           || bound.location == queue->second.lock->projection.binding) {
@@ -1041,16 +1051,20 @@ class Observer {
     const auto entry = lists_.find(list);
     if (entry == lists_.end()) return;
     auto& state = entry->second;
-    if (state.kind == internal::ListKind::D11_IMMEDIATE && verified_surface == nullptr) {
+    bool observe_matrices = true;
+    if (state.kind == internal::ListKind::D11_IMMEDIATE) {
       const auto queue = queues_.find(state.native);
-      if (queue == queues_.end() || queue->second.token == 0) return;
+      if (queue == queues_.end() || queue->second.source.device != state.source.device || queue->second.token == 0) return;
+      observe_matrices = queue->second.observe_matrices;
     }
     const auto& surface = (verified_surface != nullptr ? *verified_surface : state.surface);
     const auto& viewport = surface.viewport;
     if (surface.depth_view == 0 || surface.depth_resource == 0 || !std::isfinite(viewport.x) || !std::isfinite(viewport.y)
         || !std::isfinite(viewport.width) || !std::isfinite(viewport.height) || viewport.width <= 0.f || viewport.height <= 0.f
         || viewport.min_depth != 0.f || viewport.max_depth != 1.f) return;
-    internal::Draw draw{.surface = surface, .bindings = state.bindings, .command_list = state.native, .recording = state.generation, .bindings_unproven = bindings_unproven};
+    internal::Draw draw{.surface = surface, .command_list = state.native, .recording = state.generation,
+                        .bindings_unproven = bindings_unproven};
+    if (observe_matrices) draw.bindings = state.bindings;
     if (state.kind == internal::ListKind::D11_IMMEDIATE) {
       CollectDraw({.device = state.source.device, .queue = state.native}, std::move(draw));
       return;
@@ -1359,6 +1373,7 @@ class Observer {
       }
       surface->depth_views.push_back(draw.surface.depth_view);
     }
+    if (!queue.observe_matrices) return;
     surface->bindings_unproven |= draw.bindings_unproven;
     if (surface->bindings_unproven) return;
     if (queue.lock) {

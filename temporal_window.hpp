@@ -771,7 +771,21 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         if (view) stream.standalone_camera = camera_source::observer.FreezeSnapshot(*view);
       }
       if (camera_turn) {
-        stream.standalone_camera_token = camera_source::observer.Activate(camera_queue);
+        bool observe_matrices = true;
+        if (api == reshade::api::device_api::d3d11) {
+          const auto* device = renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(camera_queue.device));
+          if (CanEstimateStandaloneFrame(stream, device, true)) {
+            // Keep depth identity and buffer versions available if a native
+            // source appears before the next Present. A live feature can need
+            // CPU matrices on its next draw even when this frame used estimates.
+            observe_matrices = std::ranges::any_of(create_contracts, [device](const auto& entry) {
+              const auto& contract = entry.second;
+              return contract.source_device11_identity.Get() == device
+                     && contract.source_type_confirmed && contract.source_generation != 0;
+            });
+          }
+        }
+        stream.standalone_camera_token = camera_source::observer.Activate(camera_queue, observe_matrices);
         if (api == reshade::api::device_api::d3d12) {
           camera_source::RegisterPrivateImmediateList(queue, queue->get_immediate_command_list());
         }
