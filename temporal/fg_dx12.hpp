@@ -494,7 +494,7 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
     if (frame->final_color == nullptr || frame->source_epoch == 0 || frame->source_sequence == 0
         || frame->color_version == 0) return WindowResult::INVALID_INPUT;
     const bool can_prepare = frame->enabled && window->generation_context != nullptr
-                             && frame->motion != nullptr && (!media || frame->depth != nullptr)
+                             && frame->motion != nullptr && (!observed_media || frame->depth != nullptr)
                              && std::isfinite(frame->frame_time_ms) && frame->frame_time_ms > 0.f
                              && frame->motion_scale_x != 0.f && frame->motion_scale_y != 0.f
                              && frame->near_plane > 0.f && frame->far_plane > frame->near_plane;
