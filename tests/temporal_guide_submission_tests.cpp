@@ -295,12 +295,6 @@ int main() try {
   }
   {
     using backend::DepthPolicy;
-    using backend::DepthCoverage;
-    Check(backend::CanReadOrderedDepth(DepthCoverage::PENDING)
-            && backend::CanReadOrderedDepth(DepthCoverage::FULL)
-            && !backend::CanReadOrderedDepth(DepthCoverage::INCOMPLETE)
-            && !backend::CanReadOrderedDepth(DepthCoverage::UNAVAILABLE),
-          "a valid GPU dependency allows a depth read while coverage is pending");
     auto shared_module = backend::client::modules.current;
     shared_module->record_shared_guides = +[](void* context, const backend::FrameDx12* source,
         backend::AmdFlowRefinement, backend::OutputDx12* output, backend::MotionSourceDx12* origin,

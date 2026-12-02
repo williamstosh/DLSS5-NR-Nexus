@@ -1453,7 +1453,7 @@ inline bool FillTemporalWindowFrame(
     frame->enabled = true;
     return true;
   }
-  if (guides_current && guides.motion_ready && temporal_backend::CanReadOrderedDepth(delivery.ReadDepthCoverage())) {
+  if (guides_current && guides.motion_ready && guides.depth_ready) {
     frame->motion = guides.motion;
     frame->depth = guides.depth;
     frame->motion_scale_x = static_cast<float>(guides.width);
@@ -1549,10 +1549,19 @@ inline bool PrepareIndependentWindow(
                                         nullptr, false, false, RequestedTemporalDepthPolicy());
   }
   const bool prepared = FillTemporalWindowFrame(&stream, *delivery, frame, standalone_xefg);
-  if (prepared && frame->enabled && !standalone_xefg && delivery->standalone_depth_fence != nullptr
-      && (bridge_frame == nullptr || !WaitForTemporalPresentDepth(bridge.queue, *delivery))) {
-    frame->enabled = false;
-    return false;
+  if (prepared && frame->enabled && !standalone_xefg) {
+    // This FSR window takes a full-raster guide. A covered crop cannot
+    // certify the pixels outside it for Prepare.
+    const auto& region = pair.current.region;
+    const auto& producer = delivery->context;
+    const bool matching_coverage_domain = !delivery->depth_policy || delivery->native_depth
+        || (producer != nullptr && region.x == 0 && region.y == 0
+            && region.width == producer->width && region.height == producer->height);
+    if (!matching_coverage_domain || delivery->ReadDepthCoverage() != temporal_backend::DepthCoverage::FULL) {
+      frame->motion = nullptr;
+      frame->depth = nullptr;
+      frame->enabled = false;
+    }
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = temporal_backend::xefg_stage_timing;
@@ -1600,7 +1609,7 @@ inline bool PrepareIndependentWindow(
     stream.prepared_fg_motion = {.epoch = frame->source_epoch, .sequence = frame->source_sequence,
                                  .source = delivery->motion_source, .amd_analysis = delivery->amd_analysis};
   }
-  return prepared;
+  return prepared && (frame->enabled || frame->media.observed_timing);
 }
 
 inline bool SubmitOptiTemporalFrame(const fg::xefg::SourceTemporalAccess& access, UINT flags,
@@ -1941,6 +1950,8 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
         && standalone.standalone_estimate.motion == frame->motion && standalone.standalone_estimate.depth == frame->depth;
     if (shared_estimate || legacy_estimate) {
       const auto& estimated = (shared_estimate ? delivery : standalone);
+      // The Tag list will unconditionally copy these SDK inputs. A scheduled
+      // producer is eligible only once this exact depth has complete coverage.
       const bool has_pair = frame->motion != nullptr && frame->depth != nullptr;
       const auto& pair = state.temporal_source.pair;
       const auto reference_sequence = (shared_estimate ? pair.previous.source.sequence
@@ -1957,6 +1968,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
         if (motion.Width != color.Width || motion.Height != color.Height
             || depth.Width != color.Width || depth.Height != color.Height
             || reference_sequence == 0 || !map_inputs()) return;
+        if (shared_estimate && estimated.ReadDepthCoverage() != DepthCoverage::FULL) return;
         inputs->guides_fence = estimated.fence.Get();
         inputs->guides_value = estimated.value;
         inputs->depth.producer_fence = estimated.standalone_depth_fence.Get();

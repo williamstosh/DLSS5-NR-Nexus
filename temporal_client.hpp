@@ -835,12 +835,15 @@ struct GuideSubmission {
       output.depth = estimated_guides.depth;
       output.depth_ready = true;
     }
+    const auto adopted_policy = (slot.source->module->record_shared_guides != nullptr ? depth_policy : std::nullopt);
+    const bool depth_convention_changed = output.depth_ready && frame.native_depth == nullptr && adopted_policy.has_value()
+        && delivery->depth_policy.has_value() && adopted_policy != delivery->depth_policy;
     delivery->guides = output;
     delivery->native_depth = frame.native_depth != nullptr;
     delivery->native_depth_inverted = frame.native_depth_inverted;
     delivery->native_depth_convention_known = frame.native_depth != nullptr;
     delivery->native_depth_source = reinterpret_cast<uintptr_t>(frame.native_depth);
-    delivery->reset = frame.reset;
+    delivery->reset = frame.reset || depth_convention_changed;
     delivery->nvof = nvof_outcome;
     delivery->nvof_settings = nvof_settings;
     delivery->motion_source = motion_source;
@@ -848,7 +851,7 @@ struct GuideSubmission {
     delivery->standalone_estimate = estimated_guides;
     delivery->standalone_depth_fence = std::move(depth_ready.fence);
     delivery->standalone_depth_value = depth_ready.value;
-    delivery->depth_policy = (slot.source->module->record_shared_guides != nullptr ? depth_policy : std::nullopt);
+    delivery->depth_policy = adopted_policy;
     delivery->amd_analysis = ObserveAmdAnalysis(slot.source->analysis, {.width = slot.source->width, .height = slot.source->height},
                                                 frame, motion_source, output, amd_flow);
     delivery->fence = fence;

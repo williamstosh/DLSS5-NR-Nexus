@@ -100,13 +100,6 @@ struct Generator {
       float frame_time_ms, bool edited, bool finalized_after_estimate = false) {
     pending = {};
     if (!guides.dx12.motion_ready || !guides.dx12.depth_ready || !std::isfinite(frame_time_ms) || frame_time_ms <= 0.f) return pending;
-    if ((guides.depth.source == DepthSource::CURRENT_MODEL || guides.depth.source == DepthSource::INTERMITTENT)
-        && estimator->api.record_shared_guides != nullptr
-        && (estimator->api.read_depth_coverage == nullptr
-            || !CanReadOrderedDepth(estimator->api.read_depth_coverage(estimator->context, &guides.dx12,
-                estimator->guides_ready->dx12.Get(), guides.completion_value)))) {
-      return pending;
-    }
     const auto value = proposed_value + 1;
     auto& slot = slots[value % RING_SIZE];
     // The output can be copied by the subsequent SDK interpolation submit on
@@ -192,7 +185,14 @@ struct Generator {
     const GeneratorFrameDx12 request{.commands = slot.commands.Get(), .input = &frame,
         .output = generated_color.Get(), .backend_sequence = sequence + 1,
         .reset = source.reset || (edited != previous_edited) || depth_policy_changed};
-    const auto result = api.record(context, &request);
+    const bool needs_coverage = estimator->api.record_shared_guides != nullptr
+        && (guides.depth.source == DepthSource::CURRENT_MODEL || guides.depth.source == DepthSource::INTERMITTENT);
+    const bool full_view = !synthetic_depth || (source.visible.offset.x == 0 && source.visible.offset.y == 0
+        && source.visible.extent.width == source.extent.width && source.visible.extent.height == source.extent.height);
+    const bool covered = full_view && (!needs_coverage || (estimator->api.read_depth_coverage != nullptr
+        && estimator->api.read_depth_coverage(estimator->context, &guides.dx12, estimator->guides_ready->dx12.Get(),
+                                              guides.completion_value) == DepthCoverage::FULL));
+    const auto result = (covered ? api.record(context, &request) : WindowResult::DISABLED);
     if (result == WindowResult::READY) {
       D3D12_RESOURCE_BARRIER transition{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
           .Transition = {.pResource = generated_color.Get(), .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,

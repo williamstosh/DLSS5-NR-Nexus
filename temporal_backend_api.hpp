@@ -438,10 +438,6 @@ using RecordSharedGuidesDx12Fn = Result (*)(void*, const FrameDx12*, AmdFlowRefi
     OutputDx12*, MotionSourceDx12*, AmdFlowReceiptDx12*, StandaloneDepthPrefixDx12*, DepthPolicy) noexcept;
 enum class DepthCoverage : uint32_t { UNAVAILABLE, PENDING, FULL, INCOMPLETE };
 using ReadDepthCoverageDx12Fn = DepthCoverage (*)(void*, const OutputDx12*, ID3D12Fence*, uint64_t) noexcept;
-// The reader still orders its GPU access against the product's completion point.
-constexpr bool CanReadOrderedDepth(DepthCoverage coverage) {
-  return coverage == DepthCoverage::FULL || coverage == DepthCoverage::PENDING;
-}
 // A product id refers to one recorded AMD output until its slot is recycled.
 // This reports the GPU write gate only, independently of downstream consumption.
 using ReadAmdFlowStatusDx12Fn = AmdFlowWriteStatus (*)(uint64_t product_id) noexcept;
