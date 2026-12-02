@@ -18,6 +18,7 @@
 
 #include "../temporal_backend_api.hpp"
 #include "amd_flow_guides.h"
+#include "amd_flow_guides_seam.h"
 #include "amd_flow_plan.hpp"
 #include "amd_flow_search.h"
 #include "amd_flow_status.hpp"
@@ -156,9 +157,21 @@ struct AmdFlowWorkspace {
     auto status = create_pipeline(SEARCH_SRV_COUNT, SEARCH_UAV_COUNT, sizeof(SearchConstants) / 4, 3,
         {.data = __amd_flow_search.data(), .size = __amd_flow_search.size()},
         search_root.GetAddressOf(), search_pipeline.GetAddressOf());
-    if (SUCCEEDED(status)) {
-      status = create_pipeline(22, 6, 36, 6, {.data = __amd_flow_guides.data(), .size = __amd_flow_guides.size()},
+    if (FAILED(status)) {
+      return (status == E_OUTOFMEMORY ? AmdFlowFallback::RESOURCES_UNAVAILABLE : AmdFlowFallback::SHADER_UNAVAILABLE);
+    }
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT motion_format{.Format = DXGI_FORMAT_R16G16_FLOAT};
+    if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)))
+        && options.TypedUAVLoadAdditionalFormats
+        && SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &motion_format, sizeof(motion_format)))
+        && (motion_format.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0) {
+      status = create_pipeline(22, 6, 36, 6, {.data = __amd_flow_guides_seam.data(), .size = __amd_flow_guides_seam.size()},
                                guides_root.GetAddressOf(), guides_pipeline.GetAddressOf());
+    }
+    if (guides_pipeline == nullptr) {
+      status = create_pipeline(22, 6, 36, 6, {.data = __amd_flow_guides.data(), .size = __amd_flow_guides.size()},
+                               guides_root.ReleaseAndGetAddressOf(), guides_pipeline.ReleaseAndGetAddressOf());
     }
     if (FAILED(status)) {
       return (status == E_OUTOFMEMORY ? AmdFlowFallback::RESOURCES_UNAVAILABLE : AmdFlowFallback::SHADER_UNAVAILABLE);

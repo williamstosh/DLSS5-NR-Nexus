@@ -468,6 +468,9 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
         && HqContextSupports(uv, context_spacing, centers, current_center, native_depth, regular_motion, context_motion)) {
       best_error = context_error + 0.03 * (1.0 - context_quality);
       work.verified = true;
+#if defined(NR_NEXUS_AMD_FLOW_HQ_SEAMS)
+      work.surface_witness = true;
+#endif
       return context_motion;
     }
   } else if (any(abs(best_motion - regular_motion) > 4.0 * analysis_to_source_uv)
@@ -482,6 +485,9 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
       if (error <= 0.10) {
         best_error = error;
         work.verified = true;
+#if defined(NR_NEXUS_AMD_FLOW_HQ_SEAMS)
+        work.surface_witness = true;
+#endif
         return alternative_motion;
       }
     }
@@ -514,6 +520,9 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
   }
   best_error = max(hq_error, 0.15 * (1.0 - best_context));
   work.verified = true;
+#if defined(NR_NEXUS_AMD_FLOW_HQ_SEAMS)
+  work.surface_witness = true;
+#endif
   return best_motion;
 }
 #endif
@@ -1021,6 +1030,11 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     work.verified = work.verified && refined_confidence >= 0.15;
     work.motion_written = work.verified && any(GuideStoredMotion(stored_motion) != refined);
     if (work.motion_written) {
+#if defined(NR_NEXUS_AMD_FLOW_HQ_SEAMS)
+      work.witness_base = GuideStoredMotion(stored_motion);
+      work.witness_motion = refined;
+      work.witness_confidence = refined_confidence;
+#endif
       Motion[pixel] = refined;
       Confidence[pixel] = refined_confidence;
     } else if ((work.verified || work.confidence_only) && base_confidence >= 0.15
@@ -1139,14 +1153,31 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, 
   if (padding.w == GUIDE_WORK_FINISH) {
     const uint stride = GuideRegionStride(GuideTileCount());
     const uint order = (tile % stride) * GUIDE_WORK_REGIONS + tile / stride;
-    if (order >= GuideWork.Load(GUIDE_WORK_TILE_CUTOFF) || (GuideWork.Load(mask_offset + 4u * word) & bit) == 0u) return;
+    const uint cutoff = GuideWork.Load(GUIDE_WORK_TILE_CUTOFF);
+    if (order >= cutoff || (GuideWork.Load(mask_offset + 4u * word) & bit) == 0u) return;
     WriteGuide(dispatch_id, group_index, work);
+#if defined(NR_NEXUS_AMD_FLOW_HQ_SEAMS)
+    uint2 seam = 0u;
+    if (cutoff < stride * GUIDE_WORK_REGIONS && all(GuideSeamReserve() < uint2(padding.z, padding.y))) {
+      seam = RefineGuideSeam(dispatch_id.xy, cutoff, work);
+    }
+    const uint seam_count = WaveActiveSum(seam.x);
+    const uint executed = WaveActiveCountBits(true) + seam_count;
+    const uint motion_writes = WaveActiveCountBits(work.motion_written) + WaveActiveSum(seam.y);
+#else
     const uint executed = WaveActiveCountBits(true);
     const uint motion_writes = WaveActiveCountBits(work.motion_written);
+#endif
     const uint confidence_writes = WaveActiveCountBits(work.confidence_written);
     const uint verified_unchanged = WaveActiveCountBits(work.verified && !work.motion_written && !work.confidence_written);
     if (WaveIsFirstLane()) {
       GuideWork.InterlockedAdd(GUIDE_WORK_EXECUTED, executed);
+#if defined(NR_NEXUS_AMD_FLOW_HQ_SEAMS)
+      if (seam_count != 0u) {
+        GuideWork.InterlockedAdd(GUIDE_WORK_ADMITTED, seam_count * GUIDE_SEAM_TAPS);
+        GuideWork.InterlockedAdd(GUIDE_WORK_ADMITTED + 4u, seam_count);
+      }
+#endif
       if (motion_writes != 0u) GuideWork.InterlockedAdd(GUIDE_WORK_MOTION_WRITES, motion_writes);
       if (confidence_writes != 0u) GuideWork.InterlockedAdd(GUIDE_WORK_CONFIDENCE_WRITES, confidence_writes);
       if (verified_unchanged != 0u) GuideWork.InterlockedAdd(GUIDE_WORK_VERIFIED_UNCHANGED, verified_unchanged);

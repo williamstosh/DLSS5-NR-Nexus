@@ -29,6 +29,12 @@ struct GuideWorkRequest {
   bool verified;
   bool motion_written;
   bool confidence_written;
+#if defined(NR_NEXUS_AMD_FLOW_HQ_SEAMS)
+  bool surface_witness;
+  float2 witness_base;
+  float2 witness_motion;
+  float witness_confidence;
+#endif
 };
 
 groupshared uint guide_revisit_mask[2];
@@ -55,17 +61,27 @@ uint GuideOrderedTile(uint order, uint stride) {
   return (order % GUIDE_WORK_REGIONS) * stride + order / GUIDE_WORK_REGIONS;
 }
 
+#if defined(NR_NEXUS_AMD_FLOW_HQ_SEAMS)
+#include "amd_flow_guide_seam.hlsli"
+#endif
+
 void ResolveGuideBudget() {
   const uint tiles = GuideTileCount();
   const uint stride = GuideRegionStride(tiles);
   const uint orders = stride * GUIDE_WORK_REGIONS;
   const uint batches = (orders + GUIDE_WORK_BATCH_TILES - 1u) / GUIDE_WORK_BATCH_TILES;
   const uint2 limits = uint2(padding.z, padding.y);
+#if defined(NR_NEXUS_AMD_FLOW_HQ_SEAMS)
+  const uint2 seam_reserve = GuideSeamReserve();
+  const uint2 primary_limits = (all(seam_reserve < limits) ? limits - seam_reserve : limits);
+#else
+  const uint2 primary_limits = limits;
+#endif
   uint2 requested = 0u, admitted = 0u;
   uint cutoff = orders;
   [loop] for (uint batch = 0; batch < batches; ++batch) {
     const uint2 next = requested + GuideWork.Load2(GuideTileOffset(tiles) + 8u * batch);
-    if (cutoff == orders && any(next > limits)) {
+    if (cutoff == orders && any(next > primary_limits)) {
       const uint first = batch * GUIDE_WORK_BATCH_TILES;
       uint low = 0u, high = min(GUIDE_WORK_BATCH_TILES, orders - first);
       [loop] while (low < high) {
@@ -75,7 +91,7 @@ void ResolveGuideBudget() {
         // Padding at the end of an interleaved row carries the preceding prefix.
         const uint last_region = min(order % GUIDE_WORK_REGIONS, (tiles - 1u - row) / stride);
         const uint2 prefix = GuideWork.Load2(GuideTileOffset(last_region * stride + row) + 8u);
-        if (all(requested + prefix <= limits)) {
+        if (all(requested + prefix <= primary_limits)) {
           low = middle;
           admitted = requested + prefix;
         } else {
@@ -88,6 +104,13 @@ void ResolveGuideBudget() {
     }
     requested = next;
   }
+#if defined(NR_NEXUS_AMD_FLOW_HQ_SEAMS)
+  // A frame that fits has no admission boundary to extend across.
+  if (all(requested <= limits)) {
+    cutoff = orders;
+    admitted = requested;
+  }
+#endif
   const uint flags = (requested.x > limits.x ? 1u : 0u) | (requested.y > limits.y ? 2u : 0u);
   GuideWork.Store4(GUIDE_WORK_REQUESTED, uint4(requested, flags, limits.y));
   GuideWork.Store2(GUIDE_WORK_ADMITTED, admitted);

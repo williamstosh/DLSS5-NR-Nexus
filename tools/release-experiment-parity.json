@@ -112,6 +112,8 @@
         ["shaders/temporal_guides.cs_6_2.hlsl", "if (group_index == 0u) ResolveGuideBudget();"],
         ["shaders/amd_flow_search.cs_6_2.hlsl", "void main("],
         ["shaders/amd_flow_guide_work.hlsli", "void TallyGuideTiles("],
+        ["shaders/amd_flow_guides_seam.cs_6_2.hlsl", "#define NR_NEXUS_AMD_FLOW_HQ_SEAMS"],
+        ["temporal/dx12.hpp", "options.TypedUAVLoadAdditionalFormats"],
         ["shaders/amd_flow_contour_solve.hlsli", "uint3 SolveHqContour("],
         ["shaders/temporal_guides.cs_6_2.hlsl", "bool FindHqThinMotion("],
         ["shaders/temporal_guides.cs_6_2.hlsl", "bool HqContextSupports("],
