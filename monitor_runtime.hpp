@@ -1251,6 +1251,8 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
     const auto window = static_cast<HWND>(runtime->get_hwnd());
     // A hidden swapchain's last image can be stretched when its window first appears.
     if (IsWindow(window) && !IsWindowVisible(window)) {
+      // Keep the regular monitor state warm without renewing display statistics.
+      RefreshMonitorSnapshot(true);
       if (++ui_monitor_hidden_requests == 1) {
         const auto extent = ImGui::GetIO().DisplaySize;
         std::ostringstream message;
