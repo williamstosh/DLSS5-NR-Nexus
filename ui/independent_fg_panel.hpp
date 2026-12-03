@@ -45,7 +45,8 @@ constexpr std::optional<int> ResetTarget(Page page) {
 constexpr bool OwnsSetting(std::string_view key) {
   return key == "NRIndependentFG" || key == "NRIndependentFGBackend" || key == "NRPresentFrames"
       || key == "NRPresentFgSource" || key == "NRPresentBlockHudless"
-      || key == "NRIndependentXeFGFrames" || key == "NRIndependentXeFGPresentPacing" || key == "NRIndependentXeLLOutputFps"
+      || key == "NRIndependentXeFGFrames" || key == "NRIndependentXeFGPresentPacing"
+      || key == "NRIndependentXeFGDisplayQueuePriority" || key == "NRIndependentXeLLOutputFps"
       || key == "NRIndependentFfxSafetyMarginMs" || key == "NRIndependentFfxVariance" || key == "NRIndependentFfxHybridSleep"
       || key == "NRIndependentFfxHybridSpin" || key == "NRIndependentFfxFenceEvent";
 }

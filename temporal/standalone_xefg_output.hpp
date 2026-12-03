@@ -681,6 +681,9 @@ class SwapChain final : public IDXGISwapChain4 {
 
   void Run() noexcept {
     SetThreadDescription(GetCurrentThread(), L"Nexus XeFG output");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto display_priority = display_queue_->GetDesc().Priority;
+#endif
     for (;;) {
       Output item;
       {
@@ -752,6 +755,7 @@ class SwapChain final : public IDXGISwapChain4 {
             TraceLoggingUInt64(issued ? entry : 0, "PresentEnterQpc"), TraceLoggingUInt64(returned, "PresentReturnQpc"),
             TraceLoggingUInt32(GetCurrentThreadId(), "ThreadId"),
             TraceLoggingUInt32(item.caller, "ProducerThreadId"),
+            TraceLoggingInt32(display_priority, "QueuePriority"),
             TraceLoggingUInt32(item.arrival.application_thread, "ApplicationThreadId"),
             TraceLoggingBool(item.arrival.application_in_present, "ApplicationInPresent"),
             TraceLoggingBool(item.display_paced, "DisplayPaced"), TraceLoggingBool(waited, "Waited"),

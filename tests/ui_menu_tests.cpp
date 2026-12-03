@@ -485,6 +485,21 @@ int main() {
             "the XeFG pacing control commits and saves Off");
       runtime::LoadConfiguration();
       check(xefg_pacing.Get() == 0.f, "an explicit XeFG pacing Off survives the production loader");
+      const auto& xefg_queue_priority = runtime::kSetXeFGDisplayQueuePriority;
+      check(xefg_queue_priority.Get() == 0.f && xefg_queue_priority.fallback == 0.f,
+            "a missing XeFG output priority starts Normal");
+      xefg_queue_priority.Commit(1.f);
+      check(runtime::ReadPresentRestoreRaw(xefg_queue_priority.key) == "1",
+            "the XeFG display queue saves High");
+      runtime::LoadConfiguration();
+      check(xefg_queue_priority.Get() == 1.f && xefg_pacing.Get() == 0.f,
+            "High survives reload without enabling experimental XeFG pacing");
+      xefg_queue_priority.Commit(0.f);
+      runtime::LoadConfiguration();
+      check(xefg_queue_priority.Get() == 0.f && runtime::ReadPresentRestoreRaw(xefg_queue_priority.key) == "0",
+            "an explicit Normal choice survives reload");
+      load_theme_case((section + controls + "NRIndependentXeFGDisplayQueuePriority=2\n").c_str(), ui::ThemeId::CYBER_NEON);
+      check(xefg_queue_priority.Get() == 0.f, "an invalid XeFG queue priority uses Normal");
       auto alternate = controls;
       alternate.replace(alternate.find("NRMotionEstimator=0"), sizeof("NRMotionEstimator=0") - 1, "NRMotionEstimator=1");
       alternate.replace(alternate.find("NRNativeDlaa=1"), sizeof("NRNativeDlaa=1") - 1, "NRNativeDlaa=0");

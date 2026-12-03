@@ -9,6 +9,7 @@
 #include <wrl/client.h>
 
 #include <atomic>
+#include <initializer_list>
 #include <memory>
 #include <utility>
 
@@ -27,7 +28,7 @@ class Factory final : public IDXGIFactory7 {
   // it leaves no physical chain reference in the callback context.
   Factory(HWND window, IDXGIFactory2* original_factory, IDXGIOutput* bound_output, ID3D12Device* expected_device,
           CreatePhysical create_physical, WrapOutput wrap_output, std::shared_ptr<void> wrap_context,
-          DeviceIdentity identify = nullptr) noexcept
+          DeviceIdentity identify = nullptr, bool high_priority_display_queue = false) noexcept
       : window_(window),
         original_(original_factory),
         bound_output_(bound_output),
@@ -35,7 +36,8 @@ class Factory final : public IDXGIFactory7 {
         create_physical_(create_physical),
         wrap_output_(wrap_output),
         wrap_context_(std::move(wrap_context)),
-        identify_(identify) {
+        identify_(identify),
+        high_priority_display_queue_(high_priority_display_queue) {
     original_.As(&factory3_);
     original_.As(&factory4_);
     original_.As(&factory5_);
@@ -159,21 +161,31 @@ class Factory final : public IDXGIFactory7 {
                                  && (description->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0
                                  && (description->Flags & UNSUPPORTED_FLAGS) == 0;
     if (can_try_display) {
-      const D3D12_COMMAND_QUEUE_DESC display_description{
-          .Type = D3D12_COMMAND_LIST_TYPE_DIRECT,
-          .Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
-          .Flags = D3D12_COMMAND_QUEUE_FLAG_NONE,
-          .NodeMask = producer_description.NodeMask,
+      D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY high_priority{
+          .CommandListType = D3D12_COMMAND_LIST_TYPE_DIRECT,
+          .Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH,
       };
-      Microsoft::WRL::ComPtr<ID3D12CommandQueue> display;
-      if (const auto queue_result = producer_device->CreateCommandQueue(&display_description, IID_PPV_ARGS(&display));
-          SUCCEEDED(queue_result) && display != nullptr) {
+      const bool supports_high = high_priority_display_queue_
+                                 && SUCCEEDED(producer_device->CheckFeatureSupport(
+                                     D3D12_FEATURE_COMMAND_QUEUE_PRIORITY, &high_priority, sizeof(high_priority)))
+                                 && high_priority.PriorityForTypeIsSupported;
+      for (const auto priority : {D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL}) {
+        if (priority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH && !supports_high) continue;
+        const D3D12_COMMAND_QUEUE_DESC display_description{
+            .Type = D3D12_COMMAND_LIST_TYPE_DIRECT,
+            .Priority = priority,
+            .Flags = D3D12_COMMAND_QUEUE_FLAG_NONE,
+            .NodeMask = producer_description.NodeMask,
+        };
+        Microsoft::WRL::ComPtr<ID3D12CommandQueue> display;
+        if (FAILED(producer_device->CreateCommandQueue(&display_description, IID_PPV_ARGS(&display)))
+            || display == nullptr) continue;
         Microsoft::WRL::ComPtr<IDXGISwapChain1> candidate;
         const auto result = create_physical_(original_.Get(), display.Get(), window, description, fullscreen,
                                              physical_output, candidate.GetAddressOf());
         if (SUCCEEDED(result) && candidate != nullptr && try_wrap(candidate.Get(), display.Get()) == S_OK) return result;
         // The HWND accepts one flip chain. Release this unpublished chain and
-        // its display queue before asking DXGI to create the original path.
+        // its display queue before trying the next compatible path.
       }
     }
 
@@ -301,6 +313,7 @@ class Factory final : public IDXGIFactory7 {
   const WrapOutput wrap_output_;
   const std::shared_ptr<void> wrap_context_;
   const DeviceIdentity identify_;
+  const bool high_priority_display_queue_;
 };
 
 }  // namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_output

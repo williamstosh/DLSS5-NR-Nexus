@@ -2334,7 +2334,8 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
          .device_depth_shader = {static_cast<const std::byte*>(kStandaloneSdkDepthShader.data),
                                  kStandaloneSdkDepthShader.size},
          .create_paced_output = (bind_application_latency != nullptr ? create_paced_output : nullptr),
-         .restrict_output = temporal_dxgi::internal_restrict_output};
+         .restrict_output = temporal_dxgi::internal_restrict_output,
+         .high_priority_display_queue = standalone_xefg_high_priority_display_queue.load(std::memory_order_relaxed)};
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.
     if (!fg::PinRuntimeCallback() || !fg::xefg::ReserveStandaloneImages(frame_generation_path.c_str(), latency_path.c_str())) {

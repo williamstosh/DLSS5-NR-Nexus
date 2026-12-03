@@ -63,6 +63,7 @@ struct Options {
   std::span<const std::byte> device_depth_shader;
   standalone_xefg_output::CreatePhysical create_paced_output = nullptr;
   IDXGIOutput* restrict_output = nullptr;
+  bool high_priority_display_queue = false;
 };
 
 enum class InputState : uint32_t { BASE_ONLY, CAMERA_UNAVAILABLE, BASE_UNAVAILABLE, INITIALIZATION_MISMATCH, GUIDES_UNAVAILABLE, TAGGED, SDK_REJECTED, DEPTH_PAIR_UNAVAILABLE };
@@ -245,7 +246,31 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
     if (runtime == nullptr) return WindowResult::FAILED;
     ComPtr<IDXGIFactory2> factory;
     if (FAILED(info->factory->QueryInterface(IID_PPV_ARGS(&factory)))) return WindowResult::INVALID_INPUT;
-    const auto result = owner->window.Initialize({.runtime = runtime, .queue = info->queue, .factory = factory.Get(), .window = info->window, .description = *info->description, .fullscreen = info->fullscreen, .color_space = info->color_space, .maximum_interpolations = options.maximum_interpolations, .inverted_depth = options.inverted_depth, .motion_in_ndc = options.motion_in_ndc, .motion_contains_jitter = options.motion_contains_jitter, .premultiplied_ui = options.premultiplied_ui, .ui_mode = options.ui_mode, .observe_base = &ObserveBase, .observer_context = owner.get(), .settings = options.settings, .quiesce_xell_gpu = options.quiesce_xell_gpu, .xell_context = options.context, .device_identity = options.device_identity, .device_depth_shader = options.device_depth_shader, .create_paced_output = options.create_paced_output, .restrict_output = options.restrict_output});
+    const auto result = owner->window.Initialize({
+        .runtime = runtime,
+        .queue = info->queue,
+        .factory = factory.Get(),
+        .window = info->window,
+        .description = *info->description,
+        .fullscreen = info->fullscreen,
+        .color_space = info->color_space,
+        .maximum_interpolations = options.maximum_interpolations,
+        .inverted_depth = options.inverted_depth,
+        .motion_in_ndc = options.motion_in_ndc,
+        .motion_contains_jitter = options.motion_contains_jitter,
+        .premultiplied_ui = options.premultiplied_ui,
+        .ui_mode = options.ui_mode,
+        .observe_base = &ObserveBase,
+        .observer_context = owner.get(),
+        .settings = options.settings,
+        .quiesce_xell_gpu = options.quiesce_xell_gpu,
+        .xell_context = options.context,
+        .device_identity = options.device_identity,
+        .device_depth_shader = options.device_depth_shader,
+        .create_paced_output = options.create_paced_output,
+        .restrict_output = options.restrict_output,
+        .high_priority_display_queue = options.high_priority_display_queue,
+    });
     owner->diagnostics.initialization_result = result;
     if (initialization != nullptr) *initialization = result;
     if (result < 0) {

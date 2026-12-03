@@ -220,6 +220,7 @@ struct CreateInfo {
   std::span<const std::byte> device_depth_shader;
   standalone_xefg_output::CreatePhysical create_paced_output = nullptr;
   IDXGIOutput* restrict_output = nullptr;
+  bool high_priority_display_queue = false;
 };
 
 struct Resource {
@@ -604,7 +605,8 @@ class Window {
         if (output_timing_->Available()) {
           output_factory.Attach(new (std::nothrow) standalone_xefg_output::Factory(
               info.window, info.factory, info.restrict_output, device_.Get(), info.create_paced_output,
-              &standalone_xefg_output::SwapChain::Wrap, output_timing_, info.device_identity));
+              &standalone_xefg_output::SwapChain::Wrap, output_timing_, info.device_identity,
+              info.high_priority_display_queue));
         }
       } catch (const std::bad_alloc&) {
         output_timing_.reset();
