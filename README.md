@@ -190,8 +190,14 @@ pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 On the development branch, use a D-drive checkout for the fixed temporal dependency preparation.
 [host/temporal-lock.json](host/temporal-lock.json) pins the frame-generation, estimation and depth assets.
 The output is **`build/Release/renodx-dlss5.addon64`**, with the companion DLL and assets in **`build/Release/nexus-temporal/`**.
-For an unpublished build, package the candidate with `./tools/package.ps1` and keep its companion files in the
-same layout when testing it. The package includes the FG provider and one shared depth model,
+For the first local Windows x64 package, install x64 CPython **3.12.14** and MSVC **14.44.35207** with the SDK above. With that Python on `PATH`, build and stage the pinned full Add-on ReShade, then create the ZIP.
+
+```powershell
+pwsh ./tools/setup-bundled-reshade.ps1 -PythonExe (Get-Command python.exe).Source
+pwsh ./tools/package.ps1
+```
+
+The setup command writes `.local/reshade-package/stage`. Reuse that stage when packaging again with the same ReShade lock. Keep companion files in their package layout when testing. The package includes the FG provider and one shared depth model,
 `nexus-temporal/depth-anything-v2-small-nexus.onnx`. Setup renames an existing, hash-verified
 `depth-anything-v2-small-xefg.onnx` in the local dependency directory without regenerating it.
 
@@ -439,7 +445,14 @@ pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 
 开发分支在 D 盘目录准备时域依赖。[host/temporal-lock.json](host/temporal-lock.json) 固定帧生成、估算和深度模型版本。
 产物为 **`build/Release/renodx-dlss5.addon64`**，伴随 DLL 和资源位于同级的 **`build/Release/nexus-temporal/`** 文件夹。
-测试未发布构建时，用 `./tools/package.ps1` 打包候选并保持包内的伴随文件布局。包内含 FG 组件和一份共用深度模型
+首次本地打包 Windows x64 安装 ZIP 时，除上述 SDK 外还需 x64 CPython **3.12.14** 和 MSVC **14.44.35207**。将该版本的 Python 加入 `PATH`，先从源码构建并暂存锁定的完整 Add-on ReShade，再打包。
+
+```powershell
+pwsh ./tools/setup-bundled-reshade.ps1 -PythonExe (Get-Command python.exe).Source
+pwsh ./tools/package.ps1
+```
+
+准备命令将产物放在 `.local/reshade-package/stage`。ReShade 锁定输入相同时，后续打包可复用该目录。测试时保持包内伴随文件布局。包内含 FG 组件和一份共用深度模型
 `nexus-temporal/depth-anything-v2-small-nexus.onnx`。本地依赖目录已有 `depth-anything-v2-small-xefg.onnx` 时，准备脚本会在校验哈希后直接改名，省去重新生成。
 
 软件回归入口为 `pwsh ./tools/run-tests.ps1 -Suite all -SoftwareOnly`。
