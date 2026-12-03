@@ -1139,6 +1139,9 @@ class Window {
     }
     current_.present_result = (parameters == nullptr ? swapchain_->Present(interval, flags)
                                                      : swapchain_->Present1(interval, flags, parameters));
+    if (output_timing_ != nullptr) {
+      output_timing_->EndApplicationCall();
+    }
     if (current_.PresentIdBound()) {
       current_.present_end_marker = runtime_->xellAddMarkerData(latency_, current_.present_id, XELL_PRESENT_END);
     }

@@ -45,6 +45,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
     uint32_t source_id = 0;
     DWORD application_thread = 0;
     bool application_in_present = false;
+    bool scoped_source = false;
   };
 
   struct ReleaseTime {
@@ -108,24 +109,30 @@ class Timing : public std::enable_shared_from_this<Timing> {
     std::unique_lock lock(mutex_);
     application_thread_ = GetCurrentThreadId();
     application_in_present_ = true;
+    application_entry_ = 0;
     if (!eligible) {
       ResetSchedule();
       return;
     }
     eligible_ = true;
-    const auto entry = OutputQpc();
-    policy_.ObserveSource(entry, true);
+    application_entry_ = OutputQpc();
+    policy_.ObserveSource(application_entry_, true);
     auto& stamp = sources_[source_index_++ % sources_.size()];
-    stamp = {.entry = entry, .source_id = source_id};
+    stamp = {.entry = application_entry_, .source_id = source_id};
     if (source_wait_ != nullptr && SUCCEEDED(source_queue_->Signal(source_fence_.Get(), next_source_signal_ + 1))) {
       stamp.fence = ++next_source_signal_;
       RefreshSources();
     }
   }
 
-  void EndApplication(bool accepted_pair) noexcept {
+  void EndApplicationCall() noexcept {
     std::unique_lock lock(mutex_);
     application_in_present_ = false;
+    application_entry_ = 0;
+  }
+
+  void EndApplication(bool accepted_pair) noexcept {
+    std::unique_lock lock(mutex_);
     if (!accepted_pair) {
       ResetSchedule();
     }
@@ -147,13 +154,17 @@ class Timing : public std::enable_shared_from_this<Timing> {
     --output_changes_;
   }
 
-  Arrival Assign(int64_t now, bool paced) noexcept {
+  Arrival Assign(int64_t now, DWORD caller, bool paced) noexcept {
     std::unique_lock lock(mutex_);
-    const auto slot = (paced && eligible_ && output_changes_ == 0 ? policy_.Assign(now) : PacingPolicy::Slot{});
+    // A callback on the thread inside the Intel proxy call can use that
+    // source's stamp. Other callbacks keep the burst's existing clock.
+    const auto scope = (application_in_present_ && caller == application_thread_ ? application_entry_ : 0);
+    const auto slot = (paced && eligible_ && output_changes_ == 0 ? policy_.Assign(now, scope) : PacingPolicy::Slot{});
     const auto* stamp = FindSource(slot.source_entry);
     const auto source_id = (stamp != nullptr ? stamp->source_id : 0u);
     return {.slot = slot, .generation = generation_, .source_id = source_id,
-            .application_thread = application_thread_, .application_in_present = application_in_present_};
+            .application_thread = application_thread_, .application_in_present = application_in_present_,
+            .scoped_source = scope != 0 && slot.source_entry == scope};
   }
 
   void Returned(const Arrival& arrival, int64_t now) noexcept {
@@ -302,6 +313,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
   HANDLE cancel_ = nullptr;
   HANDLE timer_ = nullptr;
   int64_t frequency_ = 0;
+  int64_t application_entry_ = 0;
   DWORD application_thread_ = 0;
   unsigned output_changes_ = 0;
   std::atomic<HRESULT> failure_{S_OK};
@@ -624,7 +636,7 @@ class SwapChain final : public IDXGISwapChain4 {
       if (admit == S_OK) {
         item.sequence = ++sequence_;
         item.epoch = epoch_.load(std::memory_order_relaxed);
-        item.arrival = timing_->Assign(item.handoff, !item.display_paced);
+        item.arrival = timing_->Assign(item.handoff, item.caller, !item.display_paced);
         at_wrap = !nonblocking && !staged_.Writable();
         if (at_wrap) {
           capacity_pressure_ = true;
@@ -644,6 +656,7 @@ class SwapChain final : public IDXGISwapChain4 {
               TraceLoggingUInt64(item.arrival.slot.batch, "TimingBatch"),
               TraceLoggingUInt64(item.arrival.generation, "TimingGeneration"),
               TraceLoggingUInt32(item.arrival.slot.position, "BatchPosition"),
+              TraceLoggingBool(item.arrival.scoped_source, "ScopedSource"),
               TraceLoggingBool(at_wrap, "CapacityWait"));
         }
 #endif

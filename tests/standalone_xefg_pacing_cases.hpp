@@ -48,6 +48,41 @@ void Run(Check check) {
         "a third arrival starts a new burst and consumes the previously unused source");
 
   start_stable();
+  const auto scoped_head = policy.Assign(301, 300);
+  policy.Returned(scoped_head.batch, 303);
+  policy.ObserveSource(400, true);
+  const auto wide_follower = policy.Assign(410);
+  policy.Returned(wide_follower.batch, 411);
+  const auto next_scoped = policy.Assign(412, 400);
+  check(scoped_head.batch != 0 && wide_follower.batch == scoped_head.batch && wide_follower.position == 1 &&
+            wide_follower.source_entry == 300 && wide_follower.step == scoped_head.step,
+        "a delayed unscoped follower keeps the owned source after a new app stamp");
+  check(next_scoped.batch == scoped_head.batch + 1 && next_scoped.source_entry == 400 && next_scoped.position == 0,
+        "the scoped callback starts its own batch instead of following the nearby callback");
+
+  start_stable();
+  const auto lone_scoped = policy.Assign(301, 300);
+  policy.Returned(lone_scoped.batch, 390);
+  policy.ObserveSource(400, true);
+  const auto close_scoped = policy.Assign(401, 400);
+  check(close_scoped.batch == lone_scoped.batch + 1 && close_scoped.source_entry == 400 && close_scoped.position == 0,
+        "an exact newer stamp opens a new batch even within the ordinary split");
+  check(policy.Assign(402, 399).batch == 0, "an unmatched scoped stamp cannot claim a slot");
+  const auto inline_follower = policy.Assign(403, 400);
+  check(inline_follower.batch == close_scoped.batch && inline_follower.position == 1 && inline_follower.source_entry == 400,
+        "two callbacks in the same scope share the batch and source stamp");
+  check(policy.Assign(404, 400).batch == 0, "a third callback in the same scope is unpaced");
+
+  start_stable();
+  const auto expired_owner = policy.Assign(301, 300);
+  policy.ObserveSource(400, true);
+  policy.ObserveSource(500, true);
+  check(policy.Assign(500).batch == 0, "an owned batch expires at two base periods");
+  const auto after_expiry = policy.Assign(501, 500);
+  check(after_expiry.batch == expired_owner.batch + 1 && after_expiry.source_entry == 500 && after_expiry.position == 0,
+        "an expired unscoped callback leaves the next exact stamp available");
+
+  start_stable();
   const auto short_batch = policy.Assign(301);
   policy.Returned(short_batch.batch, 315);
   policy.ObserveSource(400, true);

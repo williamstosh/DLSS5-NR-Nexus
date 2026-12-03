@@ -52,33 +52,55 @@ class PacingPolicy {
     next_source_ = (next_source_ + 1) % source_stamps_.size();
   }
 
-  // Call in admission order. Burst positions describe timing only. Measure
-  // from callback return so a wait for capacity does not split a burst.
-  [[nodiscard]] Slot Assign(std::int64_t arrival) noexcept {
-    if (arrival <= 0) return {};
-    if (batch_.batch != 0 && batch_.position == 0 && last_return_ != 0 &&
-        (burst_split_ == 0 || arrival - last_return_ <= burst_split_)) {
+  // Only the caller inside the actual SDK Present supplies a scoped source.
+  // For worker-only paths, measure the gap from callback return as before.
+  [[nodiscard]] Slot Assign(std::int64_t arrival, std::int64_t scoped_source_entry = 0) noexcept {
+    if (arrival <= 0 || scoped_source_entry > arrival) return {};
+    const bool scoped = scoped_source_entry > 0;
+    if (scoped && scoped_source_entry == batch_.source_entry) {
+      if (batch_.position != 0) return {};
+      batch_owned_ = true;
       batch_.position = 1;
       return batch_;
     }
+    if (!scoped) {
+      const auto burst_split = burst_period_ - burst_period_ / 4;
+      bool follows = last_return_ != 0 && (burst_split == 0 || arrival - last_return_ <= burst_split);
+      if (batch_owned_) {
+        // The owned source expires after two base periods, even if no other
+        // scoped callback arrives to close it.
+        follows = burst_period_ > 0 && arrival >= batch_.source_entry && (arrival - batch_.source_entry) / 2 < burst_period_;
+      }
+      if (batch_.batch != 0 && batch_.position == 0 && follows) {
+        batch_.position = 1;
+        return batch_;
+      }
+      // An unscoped callback outside the owned batch's budget leaves the next
+      // app stamp available for its actual scoped callback.
+      if (batch_owned_) return {};
+    }
 
-    batch_ = {.batch = batch_.batch + 1};
-    last_return_ = 0;
-    burst_split_ = base_period_ - base_period_ / 4;
+    SourceStamp matched;
+    const auto newest_entry = (scoped ? scoped_source_entry : arrival);
     for (std::size_t i = 0; i < source_stamps_.size(); ++i) {
       const auto index = (next_source_ + source_stamps_.size() - 1 - i) % source_stamps_.size();
       const auto& stamp = source_stamps_[index];
       if (stamp.entry <= consumed_source_) break;
-      if (stamp.entry > arrival) continue;
-      if (base_period_ > 0 && (arrival - stamp.entry) / 2 >= base_period_) break;
+      if (stamp.entry > newest_entry) continue;
+      if (scoped && stamp.entry != scoped_source_entry) break;
+      if (!scoped && base_period_ > 0 && (arrival - stamp.entry) / 2 >= base_period_) break;
 
-      // Only a burst head consumes a stamp. Older stamps cannot be matched
-      // to a later burst once a newer one has been selected.
-      consumed_source_ = stamp.entry;
-      batch_.source_entry = stamp.entry;
-      batch_.step = stamp.step;
+      matched = stamp;
       break;
     }
+    if (scoped && matched.entry == 0) return {};
+    if (matched.entry != 0) {
+      consumed_source_ = matched.entry;
+    }
+    batch_ = {.source_entry = matched.entry, .step = matched.step, .batch = batch_.batch + 1};
+    batch_owned_ = scoped;
+    last_return_ = 0;
+    burst_period_ = base_period_;
     return batch_;
   }
 
@@ -177,7 +199,8 @@ class PacingPolicy {
   std::int64_t base_period_ = 0;
   std::int64_t unmatched_period_ = 0;
   Slot batch_;
-  std::int64_t burst_split_ = 0;
+  bool batch_owned_ = false;
+  std::int64_t burst_period_ = 0;
   std::int64_t last_return_ = 0;
   std::uint64_t scheduled_batch_ = 0;
   std::int64_t batch_base_ = 0;
