@@ -16,6 +16,7 @@
 
 #include "../../utils/directx.hpp"
 
+#include "output_framerate.hpp"
 #include "temporal/ffx_pacing_types.hpp"
 #include "temporal_backend_api.hpp"
 #include "temporal_dxgi.hpp"
