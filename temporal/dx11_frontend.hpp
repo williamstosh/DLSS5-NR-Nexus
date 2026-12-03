@@ -481,7 +481,7 @@ class Frontend final : public IDXGISwapChain4 {
   WindowFunctionsDx12 window_functions;
   void* window_owner = nullptr;
   ComPtr<IDXGISwapChain4> physical;
-  IDXGISwapChain2* application_latency_chain = nullptr;
+  ComPtr<IDXGISwapChain2> application_latency_chain;
   std::optional<FrameLatencyBridge> frame_latency_bridge;
   VisibleDisplayCadence display_cadence;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -988,6 +988,7 @@ class Frontend final : public IDXGISwapChain4 {
     // this primary reference is dropped, until the matching owner is drained.
     physical.Reset();
     if (window_owner != nullptr) window_functions.destroy(window_owner);
+    application_latency_chain.Reset();
     application_buffers.clear();
     sdr_storage.Reset();
   }
