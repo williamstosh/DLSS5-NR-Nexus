@@ -61,9 +61,9 @@ void Run(Check check) {
   send_first();
   check(policy.Schedule(320, false) == 320, "pacing bypasses VSync and other ineligible calls");
   policy.OnSent(320, true, false);
-  check(policy.Schedule(321, true) == 321, "pacing sends the first output after bypass immediately");
-  policy.OnSent(321, true, false);
-  check(policy.Schedule(322, true) == 371, "pacing can resume after bypass");
+  check(policy.Schedule(321, true) == 370, "a successful ineligible send supplies the next head's anchor");
+  policy.OnSent(370, true, false);
+  check(policy.Schedule(371, true) == 420, "the next deadline follows the real send");
   policy.ObserveSource(400, false);
   check(policy.Schedule(401, true) == 401, "pacing forgets the period outside active 2x");
 
@@ -73,6 +73,11 @@ void Run(Check check) {
   check(policy.Schedule(312, true) == 312, "pacing releases the next head after backpressure");
   policy.OnSent(312, true, false);
   check(policy.Schedule(313, true) == 362, "pacing reanchors after backpressure");
+
+  send_first();
+  check(policy.Schedule(360, false) == 360, "a late application-thread output always sends immediately");
+  policy.OnSent(360, true, false);
+  check(policy.Schedule(361, true) == 361, "the head after a late application-thread output does not wait");
 
   send_first();
   check(policy.Schedule(330, false) == 330, "pacing can attempt a nonblocking output immediately");
