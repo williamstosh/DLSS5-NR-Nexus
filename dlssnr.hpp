@@ -2202,6 +2202,7 @@ inline constexpr uint32_t kHookPoint = 0;
 // capture, no NR), 2 = Never (neutral guides always).
 inline constexpr uint32_t kPresentGuides = 0;
 inline constexpr uint32_t kMissingDepthPolicy = static_cast<uint32_t>(temporal_backend::DepthPolicy::INTERMITTENT);
+inline constexpr bool kStandaloneXeFGPresentPacing = true;
 // The Present hook point's encoding: 0 = Auto (the swapchain's colour space),
 // 1 = SDR sRGB, 2 = HDR10 (PQ, BT.2020), 3 = scRGB (linear, 80 nits = 1).
 inline constexpr uint32_t kPresentEncoding = 0;
@@ -2520,7 +2521,7 @@ inline std::atomic_uint32_t independent_fg_enabled{0};
 inline std::atomic_uint32_t native_dlaa_enabled{0};
 inline std::atomic_uint32_t independent_dxgi_backend{0};
 // Sample the requested preference when creating a standalone XeFG swap chain.
-inline std::atomic_bool standalone_xefg_present_pacing{false};
+inline std::atomic_bool standalone_xefg_present_pacing{defaults::kStandaloneXeFGPresentPacing};
 inline constexpr char kMissingDepthPolicyKey[] = "NRMissingDepthPolicy";
 inline constexpr std::array<std::string_view, 25> independent_temporal_parameters{
     kMissingDepthPolicyKey,
@@ -31807,7 +31808,7 @@ inline constexpr Setting kSetNvofPreset{
     "NRNvofPreset", &nvof_preset, static_cast<uint32_t>(temporal_backend::NvofQuality::BALANCED), SettingEffect::kNone};
 inline constexpr Setting kSetXeFGInterpolations{"NRIndependentXeFGFrames", &xefg_interpolations, 1u, SettingEffect::kNone};
 inline constexpr Setting kSetXeFGPresentPacing{
-    presets::XEFG_PRESENT_PACING_KEY, &standalone_xefg_present_pacing, false, SettingEffect::kNone};
+    presets::XEFG_PRESENT_PACING_KEY, &standalone_xefg_present_pacing, defaults::kStandaloneXeFGPresentPacing, SettingEffect::kNone};
 inline constexpr Setting kSetXeLLOutputFps{"NRIndependentXeLLOutputFps", &xell_output_fps, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetNvofOutputGrid{"NRNvofOutputGrid", &nvof_output_grid, 4u, SettingEffect::kNone};
 inline constexpr Setting kSetNvofInputWidth{"NRNvofAnalysisWidth", &nvof_input_width, 960u, SettingEffect::kNone};
@@ -38208,7 +38209,7 @@ inline void LoadConfiguration() {
   uint32_t saved_nvof_analysis_size = 0, saved_nvof_source_percent = 50;
   auto saved_ffx_pacing = kDefaultFfxPacing;
   uint32_t saved_xefg_interpolations = 1, saved_xell_output_fps = 0;
-  bool saved_xefg_present_pacing = false;
+  bool saved_xefg_present_pacing = defaults::kStandaloneXeFGPresentPacing;
   bool saved_nvof_temporal_hints = true;
   bool saved_debug_restore = false;
   bool saved_debug_hdr_pedestal = false;

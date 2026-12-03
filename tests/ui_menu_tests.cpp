@@ -472,6 +472,14 @@ int main() {
       const auto intel = runtime::RequestedStandaloneXeFGSettings();
       check(runtime::kSetIndependentDxgiBackend.Get() == 1 && intel.interpolations == 3 && intel.xell_minimum_interval_us == 8000,
             "Intel request selects the DXGI engine and maps saved frame count and XeLL FPS");
+      const auto& xefg_pacing = runtime::kSetXeFGPresentPacing;
+      check(xefg_pacing.Get() == 1.f && xefg_pacing.fallback == 1.f,
+            "a missing XeFG pacing preference starts On and the control resets to On");
+      xefg_pacing.Commit(0.f);
+      check(xefg_pacing.Get() == 0.f && runtime::ReadPresentRestoreRaw(xefg_pacing.key) == "0",
+            "the XeFG pacing control commits and saves Off");
+      runtime::LoadConfiguration();
+      check(xefg_pacing.Get() == 0.f, "an explicit XeFG pacing Off survives the production loader");
       auto alternate = controls;
       alternate.replace(alternate.find("NRMotionEstimator=0"), sizeof("NRMotionEstimator=0") - 1, "NRMotionEstimator=1");
       alternate.replace(alternate.find("NRNativeDlaa=1"), sizeof("NRNativeDlaa=1") - 1, "NRNativeDlaa=0");

@@ -4,7 +4,7 @@
 
 ## English
 
-This guide covers **v0.8.1**. Start with installation, profiles and picture comparisons, then combine up to four NR passes, independent sizes and result edits as needed. **Experimental** marks trial paths with special conditions that are off by default. **Not supported yet** marks unavailable combinations. [v0.8.1 downloads and release details](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.1)
+This guide covers **v0.8.1**. Start with installation, profiles and picture comparisons, then combine up to four NR passes, independent sizes and result edits as needed. **Experimental** marks trial paths with special conditions. **Not supported yet** marks unavailable combinations. [v0.8.1 downloads and release details](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.1)
 
 Images are reviewed offscreen previews with example states and numbers. See each feature's text for supported paths and usage.
 
@@ -106,7 +106,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 AMD FSR remains the default independent engine; it inserts at most one frame between adjacent game frames. Where the Intel device and window support it, **Intel XeSS-FG generated frames** sets the number to insert, with one by default. **XeLL output FPS limit** counts game and generated frames together, and zero adds no limit. It is available only when the window exposes a verified timing point for XeLL; a disabled control is not an active limiter. These settings do not change the game's built-in FG or OptiScaler settings.
 
-**XeSS-FG pacing (experimental)** is available in v0.8.1 and starts off. It uses a separate presenter to schedule frames when Nexus runs independent XeSS-FG at 2× in compatible DX11 and DX12 windows. It can make some frames reach the screen later. In a commercial DX12 test, generated frames reached the screen with either setting, and the experimental setting increased long gaps between displayed frames. Change it under **Frame generation** and restart the game. Other windows use standard XeSS-FG presentation.
+**XeSS-FG pacing (experimental)** uses a separate presenter to schedule frames when Nexus runs independent XeSS-FG at 2× in compatible DX11 and DX12 windows. It defaults to on in v0.8.1 and keeps saved choices, including Off. In a commercial DX12 test, generated frames reached the screen with either setting, and asynchronous pacing increased long gaps between displayed frames. To turn it off, use **Frame generation → XeSS-FG pacing (experimental)**, then restart the game. Other windows use standard XeSS-FG presentation.
 
 The Intel engine needs compatible camera and motion inputs for the current game frame. When depth alone is missing, it follows the shared depth setting. The game continues to show its base frames if another required input is unavailable. Opening Home or F11 is supported only when the window can also supply the separate host interface layer. Game compatibility and HDR interface output are still being validated.
 
@@ -647,7 +647,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 ## 简体中文
 
-本指南对应 **v0.8.1**。从安装、选方案和比较画面开始，再按需组合最多四层 NR、独立尺寸和结果编辑。**实验性**表示有特殊条件且默认关闭的试用路径，**暂不支持**表示不可用组合。[v0.8.1 下载及版本说明](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.1)
+本指南对应 **v0.8.1**。从安装、选方案和比较画面开始，再按需组合最多四层 NR、独立尺寸和结果编辑。**实验性**表示有特殊条件的试用路径，**暂不支持**表示不可用组合。[v0.8.1 下载及版本说明](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.1)
 
 配图来自已审核的开发界面离屏预览，状态和数字为界面示例；各功能的安装包支持范围见正文。
 
@@ -749,7 +749,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 默认独立引擎仍是 AMD FSR，每对相邻游戏帧最多插入一张。设备和窗口支持时，可在 **Intel XeSS-FG 生成帧数**选择插入多少张，默认为一张。**XeLL 输出帧率上限**限制基础帧和生成帧的合计，设为 0 不设限。只有窗口提供经确认可用的 XeLL 时点才可启用；灰色控件不代表已经限帧。不改游戏自带 FG 或 OptiScaler 的设置。
 
-**XeSS-FG 送显节奏（实验性）**随 v0.8.1 提供，默认关闭。它由独立线程为兼容 DX11 和 DX12 窗口下的独立 XeSS-FG 2× 安排送显时点，部分画面可能因此稍晚上屏。商业 DX12 游戏测试中，开关两种状态下均有插帧实显，开启后较长的出屏间隔进一步变长。在**补帧**页更改设置后重启游戏。其他窗口沿用标准 XeSS-FG 送显。
+**XeSS-FG 送显节奏（实验性）**由独立线程为兼容 DX11 和 DX12 窗口下的独立 XeSS-FG 2× 安排送显时点。v0.8.1 默认开启，保留已保存的选择，包括关闭。商业 DX12 游戏测试中，开关两种状态下均有插帧实显，开启后较长的出屏间隔进一步变长。可在**补帧 → XeSS-FG 送显节奏（实验性）**关闭，然后重启游戏。其他窗口沿用标准 XeSS-FG 送显。
 
 Intel 引擎需要与当前游戏帧匹配的相机和运动输入。仅缺深度时采用共用深度设置。其他必要输入缺失时，游戏继续显示基础帧。开启 Home 或 F11 时，还需要窗口能提供独立的宿主界面图层。游戏兼容性与 HDR 界面输出仍在验证。
 
