@@ -253,7 +253,7 @@
       "consumer": "Compatible standalone XeSS-FG 2x DX11 and DX12 windows use a bounded SDK staging ring. Their application waitable and SDK capacity signals follow their respective physical chain and staging slots.",
       "success": "SDK admission transfers the slot to a FIFO and orders its GPU handoff. An output batch shares a source clock. The worker overlaps the transfer with optional timing and submits one physical DXGI Present on the transfer queue. The staging slot becomes writable after copy retirement.",
       "refusal": "A busy nonblocking request leaves the SDK slot untouched. Display-paced output and ring pressure bypass optional timing. A failed physical Present is recorded against its accepted output and a failed chain rejects new admissions.",
-      "fallback": "The factory prefers HIGH for the isolated display queue where supported and tries NORMAL if that path cannot attach. If the isolated display queue cannot attach, the factory releases the unpublished chain and uses the original queue. After publication the existing output interface can pass through without optional timing.",
+      "fallback": "If the isolated display queue cannot attach, the factory releases the unpublished chain and uses the original queue. After publication the existing output interface can pass through without optional timing.",
       "sources": [
         ["temporal_window.hpp", "standalone_xefg_present_pacing.load(std::memory_order_relaxed)"],
         ["temporal/standalone_xefg_output_factory.hpp", "HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd("],
