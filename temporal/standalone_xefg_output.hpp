@@ -711,6 +711,15 @@ class SwapChain final : public IDXGISwapChain4 {
         presenting_ = true;
       }
       auto result = timing_->Failure();
+      StagedOutput::Transfer transfer;
+      [[maybe_unused]] const auto copy_begin = OutputQpc();
+      if (SUCCEEDED(result)) {
+        // Use the current physical buffer while this worker owns it. The
+        // copy can run during the cadence wait, and the physical Present is
+        // ordered after the copy on the same DIRECT queue.
+        result = staged_.Begin(physical_.Get(), item.slot, &transfer);
+      }
+      [[maybe_unused]] const auto copy_end = OutputQpc();
       bool can_pace = false;
       if (SUCCEEDED(result)) {
         std::unique_lock lock(work_mutex_);
@@ -725,16 +734,6 @@ class SwapChain final : public IDXGISwapChain4 {
       const auto plan = timing_->Schedule(item.arrival, head, can_pace);
       const bool waiting_for_target = plan.target > OutputQpc();
       const bool waited = waiting_for_target && timing_->WaitUntil(plan.target);
-      const bool scheduled_copy = plan.scheduled && (!waiting_for_target || waited);
-      StagedOutput::Transfer transfer;
-      [[maybe_unused]] const auto copy_begin = OutputQpc();
-      if (SUCCEEDED(result)) {
-        result = staged_.Begin(physical_.Get(), item.slot, &transfer);
-      }
-      [[maybe_unused]] const auto copy_end = OutputQpc();
-      if (scheduled_copy && SUCCEEDED(result)) {
-        result = staged_.WaitForCopy(transfer.fence_value);
-      }
 #if defined(NR_NEXUS_DEV_CONTROL)
       const auto completed = (transfer.fence_value != 0 ? staged_.Fence()->GetCompletedValue() : 0);
       const auto ready = (completed != 0 && completed != UINT64_MAX && transfer.fence_value <= completed ? OutputQpc() : 0);
@@ -780,8 +779,7 @@ class SwapChain final : public IDXGISwapChain4 {
             TraceLoggingBool(item.arrival.application_in_present, "ApplicationInPresent"),
             TraceLoggingBool(item.display_paced, "DisplayPaced"), TraceLoggingBool(waited, "Waited"),
             TraceLoggingString(item.display_paced ? "display-paced" : waited ? "timer"
-                               : scheduled_copy ? "deadline-due" : waiting_for_target ? "cancelled" : "immediate", "Reason"),
-            TraceLoggingBool(scheduled_copy, "CopyWait"),
+                               : waiting_for_target ? "cancelled" : plan.scheduled ? "deadline-due" : "immediate", "Reason"),
             TraceLoggingBool(issued, "Issued"), TraceLoggingBool(result == S_OK, "Accepted"),
             TraceLoggingHResult(result, "Result"), TraceLoggingUInt64(plan.source_ready, "SourceReadyObservedQpc"),
             TraceLoggingUInt64(ready, "CopyReadyObservedQpc"),
