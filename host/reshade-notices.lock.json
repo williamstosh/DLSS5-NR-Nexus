@@ -1,0 +1,210 @@
+{
+  "schema": "nr-nexus-reshade-notice-lock/1",
+  "sourceRevision": "18deaa52de0c425a78b329e9cb3c497281cd00ec",
+  "notices": [
+    {
+      "name": "ReShade-LICENSE.md",
+      "location": "source",
+      "file": "LICENSE.md",
+      "url": "https://raw.githubusercontent.com/crosire/reshade/18deaa52de0c425a78b329e9cb3c497281cd00ec/LICENSE.md",
+      "sourceSha256": "237DED5B8344F820113EFAB1E65E91E1F159D9202C5B4856606A0590D3FFDAB0",
+      "sha256": "237DED5B8344F820113EFAB1E65E91E1F159D9202C5B4856606A0590D3FFDAB0"
+    },
+    {
+      "name": "DirectX-Headers-LICENSE.txt",
+      "location": "source",
+      "file": "deps/d3d12/LICENSE",
+      "url": "https://raw.githubusercontent.com/microsoft/DirectX-Headers/9e393d6d8a3b30dcc6f2806ef604ec16a27b0d7e/LICENSE",
+      "sourceSha256": "903DF5512F7D02609FED0C780A9B704F5A3EEB6E4D84EBE42A29845C81899A3C",
+      "sha256": "903DF5512F7D02609FED0C780A9B704F5A3EEB6E4D84EBE42A29845C81899A3C"
+    },
+    {
+      "name": "D3D11On12-LICENSE.txt",
+      "location": "source",
+      "file": "deps/d3d911on12/LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/crosire/reshade/18deaa52de0c425a78b329e9cb3c497281cd00ec/deps/d3d911on12/LICENSE.txt",
+      "sourceSha256": "FD532481D828E13A0B13CCB598E02338A3617740675A862EE6BDC1541B68E93D",
+      "sha256": "FD532481D828E13A0B13CCB598E02338A3617740675A862EE6BDC1541B68E93D"
+    },
+    {
+      "name": "D3D12On7-LICENSE.txt",
+      "location": "source",
+      "file": "deps/d3d12on7/LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/crosire/reshade/18deaa52de0c425a78b329e9cb3c497281cd00ec/deps/d3d12on7/LICENSE.txt",
+      "sourceSha256": "DB7F7695C04C02150BE7EF961A106120E7CB516584CE6BCF9E14DC4907851887",
+      "sha256": "DB7F7695C04C02150BE7EF961A106120E7CB516584CE6BCF9E14DC4907851887"
+    },
+    {
+      "name": "fpng-UNLICENSE.txt",
+      "location": "source",
+      "file": "deps/fpng/src/fpng.cpp",
+      "url": "https://raw.githubusercontent.com/richgel999/fpng/925796543b9d26b8edfcdcecd94c1dac280f29fc/src/fpng.cpp",
+      "sourceSha256": "B2B953F53F4B472B427BFB04A0EE1839BA66E8F32A02580E7A09D31313EDD975",
+      "offset": 113834,
+      "length": 1273,
+      "sha256": "A314029EDF45966E51F74AA05DF7E7F024A2259EAE67AF1DDA7F5C15B2652928"
+    },
+    {
+      "name": "GLAD-LICENSE.txt",
+      "location": "source",
+      "file": "deps/glad/LICENSE",
+      "url": "https://raw.githubusercontent.com/Dav1dde/glad/27bed1181560211b55e39a9b132fef8c5846aae5/LICENSE",
+      "sourceSha256": "CBB325CD4AC5BD06717FFA34A322B984F9D285E4C67C8CA1B7380D6EF08C2A77",
+      "sha256": "CBB325CD4AC5BD06717FFA34A322B984F9D285E4C67C8CA1B7380D6EF08C2A77"
+    },
+    {
+      "name": "Dear-ImGui-LICENSE.txt",
+      "location": "source",
+      "file": "deps/imgui/LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/ocornut/imgui/3912b3d9a9c1b3f17431aebafd86d2f40ee6e59c/LICENSE.txt",
+      "sourceSha256": "C80C5789748D955C4A650562BAA0D750494E2C7128C2CA66AAEBE2E3C4E198BF",
+      "sha256": "C80C5789748D955C4A650562BAA0D750494E2C7128C2CA66AAEBE2E3C4E198BF"
+    },
+    {
+      "name": "JPEG-XL-Simple-Lossless-LICENSE.txt",
+      "location": "source",
+      "file": "deps/jxl_simple_lossless/LICENSE",
+      "url": "https://raw.githubusercontent.com/kampidh/simple-lossless-encoder/8dc970fc771e35239db55dfbce8f46f83f8e9b73/LICENSE",
+      "sourceSha256": "8405932022A556380C2D8C272EFF154A923FEB197233F348CE5F7334FB0A5EDE",
+      "sha256": "8405932022A556380C2D8C272EFF154A923FEB197233F348CE5F7334FB0A5EDE"
+    },
+    {
+      "name": "JPEG-XL-Simple-Lossless-PATENTS.txt",
+      "location": "source",
+      "file": "deps/jxl_simple_lossless/PATENTS",
+      "url": "https://raw.githubusercontent.com/kampidh/simple-lossless-encoder/8dc970fc771e35239db55dfbce8f46f83f8e9b73/PATENTS",
+      "sourceSha256": "91915F8AE056A68A3C5BDF05D9F6F78BB6903E27A8CA3A8434C9E4AC87300575",
+      "sha256": "91915F8AE056A68A3C5BDF05D9F6F78BB6903E27A8CA3A8434C9E4AC87300575"
+    },
+    {
+      "name": "Khronos-GL-registry-notice.txt",
+      "location": "source",
+      "file": "deps/khronos/gl.xml",
+      "url": "https://raw.githubusercontent.com/crosire/reshade/18deaa52de0c425a78b329e9cb3c497281cd00ec/deps/khronos/gl.xml",
+      "sourceSha256": "26476646E9446DC3963BDACF7D698700E1C48C148484C39B0FF166C00DC64CC3",
+      "offset": 54,
+      "length": 420,
+      "sha256": "1363E7F3094751874FCC681810EC40C5794EC42EB5F11296B226686E2B741F7C"
+    },
+    {
+      "name": "Khronos-WGL-registry-notice.txt",
+      "location": "source",
+      "file": "deps/khronos/wgl.xml",
+      "url": "https://raw.githubusercontent.com/crosire/reshade/18deaa52de0c425a78b329e9cb3c497281cd00ec/deps/khronos/wgl.xml",
+      "sourceSha256": "3AB52EC2EFA5B2800A68CAAF39583C532FE25441E5B3989687D9A03EE8473755",
+      "offset": 54,
+      "length": 390,
+      "sha256": "5E7ABCDA25FCB4F22CC87C5C3009C1AE77938D43050AF0E3D81A7BD2EAE5E8AB"
+    },
+    {
+      "name": "Khronos-Vulkan-registry-notice.txt",
+      "location": "source",
+      "file": "deps/khronos/vk.xml",
+      "url": "https://raw.githubusercontent.com/crosire/reshade/18deaa52de0c425a78b329e9cb3c497281cd00ec/deps/khronos/vk.xml",
+      "sourceSha256": "B527FA6AFEB508AE71CC5859C43593458FFABBD92A03E545450B6E6C5A73AF28",
+      "offset": 54,
+      "length": 111,
+      "sha256": "7475703B04955EF45145E4704E8B6189F3B3CA09668FB2B4C2992243D70EA001"
+    },
+    {
+      "name": "MinHook-LICENSE.txt",
+      "location": "source",
+      "file": "deps/minhook/LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/TsudaKageyu/minhook/8fda4f5481fed5797dc2651cd91e238e9b3928c6/LICENSE.txt",
+      "sourceSha256": "D5C2224982B0B95A16B098A561335FA93F3EAF4D0AA964B7843EDB986DF78DC8",
+      "sha256": "D5C2224982B0B95A16B098A561335FA93F3EAF4D0AA964B7843EDB986DF78DC8"
+    },
+    {
+      "name": "OpenVR-LICENSE.txt",
+      "location": "source",
+      "file": "deps/openvr/LICENSE",
+      "url": "https://raw.githubusercontent.com/crosire/reshade/18deaa52de0c425a78b329e9cb3c497281cd00ec/deps/openvr/LICENSE",
+      "sourceSha256": "F56FF606104D4EF18E617921A75C73AD73B5A1A1D70C69590C29DE16919E04AD",
+      "sha256": "F56FF606104D4EF18E617921A75C73AD73B5A1A1D70C69590C29DE16919E04AD"
+    },
+    {
+      "name": "OpenXR-LICENSE.txt",
+      "location": "source",
+      "file": "deps/openxr/LICENSE",
+      "url": "https://raw.githubusercontent.com/KhronosGroup/OpenXR-SDK/288d3a7ebc1ad959f62d51da75baa3d27438c499/LICENSE",
+      "sourceSha256": "CFC7749B96F63BD31C3C42B5C471BF756814053E847C10F3EB003417BC523D30",
+      "sha256": "CFC7749B96F63BD31C3C42B5C471BF756814053E847C10F3EB003417BC523D30"
+    },
+    {
+      "name": "OpenXR-Headers-MIT.txt",
+      "location": "source",
+      "file": "deps/openxr/LICENSES/MIT.txt",
+      "url": "https://raw.githubusercontent.com/KhronosGroup/OpenXR-SDK/288d3a7ebc1ad959f62d51da75baa3d27438c499/LICENSES/MIT.txt",
+      "sourceSha256": "8F25018489D6FE0DEC34A352314C38DC146247B7DE65735790F4398A92AFA84B",
+      "sha256": "8F25018489D6FE0DEC34A352314C38DC146247B7DE65735790F4398A92AFA84B"
+    },
+    {
+      "name": "SPIRV-Headers-LICENSE.txt",
+      "location": "source",
+      "file": "deps/spirv/LICENSE",
+      "url": "https://raw.githubusercontent.com/KhronosGroup/SPIRV-Headers/7845730cab6ebbdeb621e7349b7dc1a59c3377be/LICENSE",
+      "sourceSha256": "9B243F6F0BF44E295FF411A0F7B7642D1D0DFF7CDC42507E9F7206F439E51B5A",
+      "sha256": "9B243F6F0BF44E295FF411A0F7B7642D1D0DFF7CDC42507E9F7206F439E51B5A"
+    },
+    {
+      "name": "stb-LICENSE.txt",
+      "location": "source",
+      "file": "deps/stb/LICENSE",
+      "url": "https://raw.githubusercontent.com/nothings/stb/28d546d5eb77d4585506a20480f4de2e706dff4c/LICENSE",
+      "sourceSha256": "BEBFE904B14301657E4E5D655C811D51FD31B97C455B9CC2D8600D6BAC6CFF63",
+      "sha256": "BEBFE904B14301657E4E5D655C811D51FD31B97C455B9CC2D8600D6BAC6CFF63"
+    },
+    {
+      "name": "stb-DDS-notice.txt",
+      "location": "source",
+      "file": "deps/stb_image/stb_image_dds.h",
+      "url": "https://raw.githubusercontent.com/crosire/reshade/18deaa52de0c425a78b329e9cb3c497281cd00ec/deps/stb_image/stb_image_dds.h",
+      "sourceSha256": "6740AF5E5D6E6BDA48AD25B7F5FD990E5CD2F2C0442F9BA060700171F76A2EA0",
+      "offset": 0,
+      "length": 212,
+      "sha256": "6BA7EB44E9CFF689DCBA9572D05950139BF6CCCEA994D0AEBA696CD5B51B6021"
+    },
+    {
+      "name": "stb-HDR-PNG-notice.txt",
+      "location": "source",
+      "file": "deps/stb_image/stb_image_write_hdr_png.h",
+      "url": "https://raw.githubusercontent.com/crosire/reshade/18deaa52de0c425a78b329e9cb3c497281cd00ec/deps/stb_image/stb_image_write_hdr_png.h",
+      "sourceSha256": "DBC51AC9FCE576DDA6C37A3C7CB485E93056488E86A210964C85A615BC2B8415",
+      "offset": 0,
+      "length": 127,
+      "sha256": "A2FBD6373325932C6F78DF3E4518479657DD59A156660CEEF717BFA09967CFFE"
+    },
+    {
+      "name": "utfcpp-LICENSE.txt",
+      "location": "source",
+      "file": "deps/utfcpp/LICENSE",
+      "url": "https://raw.githubusercontent.com/nemtrif/utfcpp/819011bb01628fe1aa2f1da9f2c842a48fd5680b/LICENSE",
+      "sourceSha256": "C9BFF75738922193E67FA726FA225535870D2AA1059F91452C411736284AD566",
+      "sha256": "C9BFF75738922193E67FA726FA225535870D2AA1059F91452C411736284AD566"
+    },
+    {
+      "name": "VulkanMemoryAllocator-LICENSE.txt",
+      "location": "source",
+      "file": "deps/vma/LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/1076b348abd17859a116f4b111c43d58a588a086/LICENSE.txt",
+      "sourceSha256": "8D70E4CF2A9941F6454DA71CD60E38484DD3E34810C824760D550E982AF6D97A",
+      "sha256": "8D70E4CF2A9941F6454DA71CD60E38484DD3E34810C824760D550E982AF6D97A"
+    },
+    {
+      "name": "Fork-Awesome-LICENSES.txt",
+      "location": "archives",
+      "file": "fork-awesome-LICENSES",
+      "url": "https://raw.githubusercontent.com/ForkAwesome/Fork-Awesome/1e3849530d0266ece3a883649e1398414b92241d/LICENSES",
+      "sourceSha256": "39D9B2BD7BE6D01E38D7BEC7DD031233301AEDC307062E7D19AE738155779851",
+      "sha256": "39D9B2BD7BE6D01E38D7BEC7DD031233301AEDC307062E7D19AE738155779851"
+    },
+    {
+      "name": "ProggyClean-LICENSE.txt",
+      "location": "archives",
+      "file": "proggyfonts-LICENSE",
+      "url": "https://raw.githubusercontent.com/bluescan/proggyfonts/139ec08a38096161291792313ef5803fc4f0e37b/LICENSE",
+      "sourceSha256": "FE61D069DF303C697E04200F5F8232C2CB09DD3572F4357B323469F7D592D142",
+      "sha256": "FE61D069DF303C697E04200F5F8232C2CB09DD3572F4357B323469F7D592D142"
+    }
+  ]
+}

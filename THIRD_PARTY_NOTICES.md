@@ -194,9 +194,14 @@ RenoDX, ReShade, Dear ImGui, nlohmann/json, Streamline and DLSS SDK headers.
 `tools/package.ps1` obtains the applicable license texts from the commits in
 `host/lock.json`, preserves additional header copyright notices and includes
 them under `licenses/` alongside this notice and the original project license.
-The package does not redistribute the ReShade loader, proprietary NVIDIA
-runtime/model files, complete SDK distributions or shader compiler binaries.
-Those dependencies remain subject to their own terms and are obtained separately.
+The package includes `dxgi.dll`, an x64 full add-on build compiled from
+[ReShade v6.8.0 source](https://github.com/crosire/reshade/tree/v6.8.0) under
+the upstream BSD-3-Clause license. `tools/setup-bundled-reshade.ps1` uses the
+pinned inputs in `host/reshade-build.lock.json`. The archive includes the
+source and build identity in `licenses/ReShade/SOURCE.json` and the exact
+upstream runtime notices under `licenses/ReShade/Runtime/`. The main package
+includes the redistributable NVIDIA DLSS SR DLL. The community-modified NR DLL
+is a planned separate attachment under its own terms.
 `host_gui_dx12.hpp` recognizes the loaded ReShade 6.8.0.2155 GUI pixel shader
 and transforms its output declaration at runtime to capture a separate UI layer
 while preserving SDR blending on the original backbuffer. This adaptation uses

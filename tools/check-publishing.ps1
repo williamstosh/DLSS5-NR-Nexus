@@ -2,6 +2,7 @@
 param(
     [string]$BuildDirectory = (Join-Path $PSScriptRoot '../build'),
     [string]$HostRoot = (Join-Path $PSScriptRoot '../.local/renodx'),
+    [string]$ReShadePackageDirectory = (Join-Path $PSScriptRoot '../.local/reshade-package/stage'),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '../dist'),
     [string]$ExpectedTag
 )
@@ -49,7 +50,8 @@ $binary = Join-Path $BuildDirectory 'Release/renodx-dlss5.addon64'
 $isolation = Assert-PublishingIsolation -BuildDirectory $BuildDirectory -BinaryPath $binary
 # package.ps1 checks PE version/brand, pinned license inputs, the exact ZIP
 # allowlist and every embedded file hash, then emits the archive checksum.
-$package = & (Join-Path $PSScriptRoot 'package.ps1') -BinaryPath $binary -HostRoot $HostRoot -OutputDirectory $OutputDirectory -ExpectedTag $ExpectedTag
+$package = & (Join-Path $PSScriptRoot 'package.ps1') -BinaryPath $binary -HostRoot $HostRoot `
+    -ReShadePackageDirectory $ReShadePackageDirectory -OutputDirectory $OutputDirectory -ExpectedTag $ExpectedTag
 $hash = (Get-FileHash -LiteralPath $package.ArchivePath).Hash.ToLowerInvariant()
 $expected = "$hash  $([IO.Path]::GetFileName($package.ArchivePath))`n"
 if ([IO.File]::ReadAllText($package.ChecksumPath) -cne $expected) { throw 'Publishing archive checksum mismatch.' }

@@ -2,6 +2,7 @@
 param(
     [string]$BinaryPath = (Join-Path $PSScriptRoot '../build/Release/renodx-dlss5.addon64'),
     [string]$HostRoot = (Join-Path $PSScriptRoot '../.local/renodx'),
+    [string]$ReShadePackageDirectory = (Join-Path $PSScriptRoot '../.local/reshade-package/stage'),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '../dist'),
     [string]$ExpectedTag
 )
@@ -19,21 +20,25 @@ $taskHost = (Resolve-Path -LiteralPath $HostRoot).Path
 $taskOutput = [IO.Path]::GetFullPath($OutputDirectory)
 
 # 不执行 DLL；直接检查 PE 头及版本资源。Debug 资源不可作为发布输入。
-$taskBytes = [IO.File]::ReadAllBytes($taskBinary)
-if ($taskBytes.Length -lt 64 -or [BitConverter]::ToUInt16($taskBytes, 0) -ne 0x5a4d) {
-    throw 'Package input is not a PE DLL.'
+function Read-ReleaseDll([string]$Path) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -lt 64 -or [BitConverter]::ToUInt16($bytes, 0) -ne 0x5a4d) {
+        throw 'Package input is not a PE DLL.'
+    }
+    $offset = [BitConverter]::ToInt32($bytes, 0x3c)
+    if ($offset -lt 64 -or $offset -gt $bytes.Length - 26 -or
+        [BitConverter]::ToUInt32($bytes, $offset) -ne 0x4550 -or
+        [BitConverter]::ToUInt16($bytes, $offset + 4) -ne 0x8664 -or
+        [BitConverter]::ToUInt16($bytes, $offset + 24) -ne 0x20b -or
+        ([BitConverter]::ToUInt16($bytes, $offset + 22) -band 0x2000) -eq 0) {
+        throw 'Package requires an AMD64 PE32+ DLL.'
+    }
+    if ([Diagnostics.FileVersionInfo]::GetVersionInfo($Path).IsDebug) {
+        throw 'Debug binaries cannot be packaged for release.'
+    }
+    return ,$bytes
 }
-$taskPeOffset = [BitConverter]::ToInt32($taskBytes, 0x3c)
-if ($taskPeOffset -lt 64 -or $taskPeOffset -gt $taskBytes.Length - 26 -or
-    [BitConverter]::ToUInt32($taskBytes, $taskPeOffset) -ne 0x4550 -or
-    [BitConverter]::ToUInt16($taskBytes, $taskPeOffset + 4) -ne 0x8664 -or
-    [BitConverter]::ToUInt16($taskBytes, $taskPeOffset + 24) -ne 0x20b -or
-    ([BitConverter]::ToUInt16($taskBytes, $taskPeOffset + 22) -band 0x2000) -eq 0) {
-    throw 'Package requires an AMD64 PE32+ DLL.'
-}
-if ([Diagnostics.FileVersionInfo]::GetVersionInfo($taskBinary).IsDebug) {
-    throw 'Debug binaries cannot be packaged for release.'
-}
+$taskBytes = Read-ReleaseDll $taskBinary
 $taskVersion = & (Join-Path $PSScriptRoot 'check-version.ps1') -BinaryPath $taskBinary -ExpectedTag $ExpectedTag
 $taskCommit = & git --no-optional-locks -C $taskRoot rev-parse HEAD
 if ($LASTEXITCODE -ne 0) { throw 'Cannot identify source commit.' }
@@ -126,6 +131,52 @@ foreach ($taskDocument in $taskDocuments.Keys) {
     if (-not (Test-Path -LiteralPath $taskDocumentPath -PathType Leaf)) { throw "Missing package input: $taskDocument" }
     $taskDocumentInputs[$taskDocument] = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($taskDocumentPath))
     if ([string]::IsNullOrWhiteSpace($taskDocumentInputs[$taskDocument])) { throw "Empty package input: $taskDocument" }
+}
+
+# The app-local DXGI proxy comes from a pinned source build with full add-on support.
+$taskReShadeSource = Join-Path $ReShadePackageDirectory 'SOURCE.json'
+if (-not (Test-Path -LiteralPath $taskReShadeSource -PathType Leaf)) {
+    throw 'Missing the source-built ReShade package. Run tools/setup-bundled-reshade.ps1 first.'
+}
+$taskReShadeSource = (Resolve-Path -LiteralPath $taskReShadeSource).Path
+$taskReShadeRoot = Split-Path -Parent $taskReShadeSource
+$taskReShadeLockPath = Join-Path $taskRoot 'host/reshade-build.lock.json'
+$taskReShadeNoticePath = Join-Path $taskRoot 'host/reshade-notices.lock.json'
+$taskReShadeLock = Get-Content -Raw -LiteralPath $taskReShadeLockPath | ConvertFrom-Json
+$taskReShadeNoticeLock = Get-Content -Raw -LiteralPath $taskReShadeNoticePath | ConvertFrom-Json
+$taskReShadeReceipt = Get-Content -Raw -LiteralPath $taskReShadeSource | ConvertFrom-Json
+if ($taskReShadeReceipt.schema -cne 'nr-nexus-reshade-source/1' -or
+    $taskReShadeReceipt.sourceTag -cne $taskReShadeLock.source.tag -or
+    $taskReShadeReceipt.sourceRevision -cne $taskReShadeLock.source.revision -or
+    $taskReShadeReceipt.sourceTree -cne $taskReShadeLock.source.tree -or
+    $taskReShadeNoticeLock.sourceRevision -cne $taskReShadeLock.source.revision -or
+    $taskReShadeReceipt.buildLockSha256 -cne (Get-FileHash -LiteralPath $taskReShadeLockPath).Hash -or
+    $taskReShadeReceipt.noticeLockSha256 -cne (Get-FileHash -LiteralPath $taskReShadeNoticePath).Hash -or
+    $taskReShadeReceipt.configuration -cne 'Release' -or $taskReShadeReceipt.architecture -cne 'x64' -or
+    $taskReShadeReceipt.dll -cne 'dxgi.dll' -or $taskReShadeReceipt.fullAddonLevel -ne 2 -or
+    $taskReShadeReceipt.addonApi -ne $taskReShadeLock.addonApi) {
+    throw 'ReShade package provenance does not match the pinned full add-on build.'
+}
+$taskReShadeDllPath = Join-Path $taskReShadeRoot 'dxgi.dll'
+$taskReShadeDll = Read-ReleaseDll $taskReShadeDllPath
+$taskReShadeVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($taskReShadeDllPath)
+$taskReShadeProduct = $taskReShadeLock.source.tag.TrimStart('v') + ' UNOFFICIAL'
+if ($taskReShadeDll.Length -ne $taskReShadeReceipt.dllBytes -or
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskReShadeDll)) -cne $taskReShadeReceipt.dllSha256 -or
+    $taskReShadeVersion.FileVersion -cne $taskReShadeReceipt.fileVersion -or
+    $taskReShadeVersion.ProductVersion -cne $taskReShadeReceipt.productVersion -or $taskReShadeVersion.ProductVersion -cne $taskReShadeProduct) {
+    throw 'The ReShade DLL differs from its source build receipt.'
+}
+$taskFiles['dxgi.dll'] = $taskReShadeDll
+$taskFiles['licenses/ReShade/SOURCE.json'] = [IO.File]::ReadAllBytes($taskReShadeSource)
+foreach ($taskNotice in $taskReShadeNoticeLock.notices) {
+    if ($taskNotice.name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]+$') { throw 'Invalid ReShade notice name.' }
+    $taskRelativeNotice = "licenses/ReShade/Runtime/$($taskNotice.name)"
+    $taskNoticeBytes = [IO.File]::ReadAllBytes((Join-Path $taskReShadeRoot $taskRelativeNotice))
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskNoticeBytes)) -cne $taskNotice.sha256) {
+        throw "ReShade notice differs from its pinned source: $($taskNotice.name)"
+    }
+    $taskFiles[$taskRelativeNotice] = $taskNoticeBytes
 }
 $taskImageNames = @('quality', 'multipass', 'results', 'diagnostics', 'advanced', 'themes', 'presets',
     'quality-zh', 'multipass-zh', 'results-zh', 'diagnostics-zh', 'advanced-zh', 'themes-zh', 'presets-zh',

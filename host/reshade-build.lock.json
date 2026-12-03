@@ -1,0 +1,232 @@
+{
+  "schema": "nr-nexus-reshade-build-lock/1",
+  "source": {
+    "repository": "https://github.com/crosire/reshade",
+    "tag": "v6.8.0",
+    "revision": "18deaa52de0c425a78b329e9cb3c497281cd00ec",
+    "tree": "76acccd51dedd5bb60fc26fb579dea5648b8077c",
+    "archive": {
+      "filename": "reshade.tar.gz",
+      "sha256": "582184D6B278ED670A7B6811B5CB99541E3CF1DE996998B8B9FED0DE9991EF76",
+      "prefix": "reshade-18deaa52de0c425a78b329e9cb3c497281cd00ec",
+      "url": "https://codeload.github.com/crosire/reshade/tar.gz/18deaa52de0c425a78b329e9cb3c497281cd00ec"
+    }
+  },
+  "dependencies": [
+    {
+      "name": "d3d12",
+      "path": "deps/d3d12",
+      "repository": "https://github.com/microsoft/DirectX-Headers.git",
+      "revision": "9e393d6d8a3b30dcc6f2806ef604ec16a27b0d7e",
+      "archive": {
+        "name": "d3d12",
+        "sha256": "5B9AB816A4EEBEA0261E59B4F1E2885F901D7DF629C41C7D6B5F8770C52283B1",
+        "filename": "d3d12.tar.gz",
+        "prefix": "DirectX-Headers-9e393d6d8a3b30dcc6f2806ef604ec16a27b0d7e",
+        "url": "https://codeload.github.com/microsoft/DirectX-Headers/tar.gz/9e393d6d8a3b30dcc6f2806ef604ec16a27b0d7e"
+      },
+      "cachedGitArchive": {
+        "filename": "d3d12.tar",
+        "sha256": "E8FC8F0EAF004289BBBAC688A76E496FBAB9870CEDFE6159DC96F4DDFA35C10C"
+      }
+    },
+    {
+      "name": "fpng",
+      "path": "deps/fpng",
+      "repository": "https://github.com/richgel999/fpng",
+      "revision": "925796543b9d26b8edfcdcecd94c1dac280f29fc",
+      "archive": {
+        "name": "fpng",
+        "sha256": "471CEFB6240B4FA84317D9B8820AAC302AE00ED833A5386861B912144E63165B",
+        "filename": "fpng.tar.gz",
+        "prefix": "fpng-925796543b9d26b8edfcdcecd94c1dac280f29fc",
+        "url": "https://codeload.github.com/richgel999/fpng/tar.gz/925796543b9d26b8edfcdcecd94c1dac280f29fc"
+      },
+      "cachedGitArchive": {
+        "filename": "fpng.tar",
+        "sha256": "A19B5B0FD1E74AB14EB01E2A6B5C8E5911495DF03E03BC8D1C85AF950E7137B6"
+      }
+    },
+    {
+      "name": "glad",
+      "path": "deps/glad",
+      "repository": "https://github.com/Dav1dde/glad",
+      "revision": "27bed1181560211b55e39a9b132fef8c5846aae5",
+      "archive": {
+        "name": "glad",
+        "sha256": "49E6F71B13ED4348EB1DAA56A5308C44D1FD49912AEF16F6B26F7A7DB2C6B143",
+        "filename": "glad.tar.gz",
+        "prefix": "glad-27bed1181560211b55e39a9b132fef8c5846aae5",
+        "url": "https://codeload.github.com/Dav1dde/glad/tar.gz/27bed1181560211b55e39a9b132fef8c5846aae5"
+      },
+      "cachedGitArchive": {
+        "filename": "glad.tar",
+        "sha256": "67FA6C88B8FA620A623728A87CEAAD33A7E68D1F4C9ADFABCE7464CD2131E3DE"
+      }
+    },
+    {
+      "name": "imgui",
+      "path": "deps/imgui",
+      "repository": "https://github.com/ocornut/imgui.git",
+      "revision": "3912b3d9a9c1b3f17431aebafd86d2f40ee6e59c",
+      "archive": {
+        "name": "imgui",
+        "sha256": "CD1CD7D279E568217E9CAEF0D49B2F199EDC65CF0B9497712BC422CEF5339BC0",
+        "filename": "imgui.tar.gz",
+        "prefix": "imgui-3912b3d9a9c1b3f17431aebafd86d2f40ee6e59c",
+        "url": "https://codeload.github.com/ocornut/imgui/tar.gz/3912b3d9a9c1b3f17431aebafd86d2f40ee6e59c"
+      },
+      "cachedGitArchive": {
+        "filename": "imgui.tar",
+        "sha256": "16B85F2F86650DC7A97375F2D5446429A197C77949A9AB5B056E3C18D744C202"
+      }
+    },
+    {
+      "name": "jxl_simple_lossless",
+      "path": "deps/jxl_simple_lossless",
+      "repository": "https://github.com/kampidh/simple-lossless-encoder.git",
+      "revision": "8dc970fc771e35239db55dfbce8f46f83f8e9b73",
+      "archive": {
+        "name": "jxl_simple_lossless",
+        "sha256": "40897F3EED63B2419D4E2AFB936C7ABDBA2DF6E96AD3388F27B3260D1B6FB2F0",
+        "filename": "jxl_simple_lossless.tar.gz",
+        "prefix": "simple-lossless-encoder-8dc970fc771e35239db55dfbce8f46f83f8e9b73",
+        "url": "https://codeload.github.com/kampidh/simple-lossless-encoder/tar.gz/8dc970fc771e35239db55dfbce8f46f83f8e9b73"
+      },
+      "cachedGitArchive": {
+        "filename": "jxl_simple_lossless.tar",
+        "sha256": "1C0E23659BFA4B15C22A4A7E50E162AFAB277A05585C52FB5D3EAC17A11186A5"
+      }
+    },
+    {
+      "name": "minhook",
+      "path": "deps/minhook",
+      "repository": "https://github.com/TsudaKageyu/minhook.git",
+      "revision": "8fda4f5481fed5797dc2651cd91e238e9b3928c6",
+      "archive": {
+        "name": "minhook",
+        "sha256": "157EE8BD01C1BB2FA342DB3ABAAF22A240E6577A0F0277EF511F5CD82445B6C2",
+        "filename": "minhook.tar.gz",
+        "prefix": "minhook-8fda4f5481fed5797dc2651cd91e238e9b3928c6",
+        "url": "https://codeload.github.com/TsudaKageyu/minhook/tar.gz/8fda4f5481fed5797dc2651cd91e238e9b3928c6"
+      },
+      "cachedGitArchive": {
+        "filename": "minhook.tar",
+        "sha256": "2115CC158649609E3929D8DEBAD02B1CDF1D1362FA721481AF4BDAC0ABAAB6E2"
+      }
+    },
+    {
+      "name": "openxr",
+      "path": "deps/openxr",
+      "repository": "https://github.com/KhronosGroup/OpenXR-SDK.git",
+      "revision": "288d3a7ebc1ad959f62d51da75baa3d27438c499",
+      "archive": {
+        "name": "openxr",
+        "sha256": "7E95C7618B92237DE74CE5FFEBF2A604D84B450EF762EF314B75DDCD0DBE7BCD",
+        "filename": "openxr.tar.gz",
+        "prefix": "OpenXR-SDK-288d3a7ebc1ad959f62d51da75baa3d27438c499",
+        "url": "https://codeload.github.com/KhronosGroup/OpenXR-SDK/tar.gz/288d3a7ebc1ad959f62d51da75baa3d27438c499"
+      },
+      "cachedGitArchive": {
+        "filename": "openxr.tar",
+        "sha256": "B0408B656D49F3D6E47A9862689E687B677E3E22E1C6BD73C71314E51112078D"
+      }
+    },
+    {
+      "name": "spirv",
+      "path": "deps/spirv",
+      "repository": "https://github.com/KhronosGroup/SPIRV-Headers.git",
+      "revision": "7845730cab6ebbdeb621e7349b7dc1a59c3377be",
+      "archive": {
+        "name": "spirv",
+        "sha256": "18D0841F8B510C6EE7E361E725BDDEF5913DBACB507CBD6951FBC29F15474288",
+        "filename": "spirv.tar.gz",
+        "prefix": "SPIRV-Headers-7845730cab6ebbdeb621e7349b7dc1a59c3377be",
+        "url": "https://codeload.github.com/KhronosGroup/SPIRV-Headers/tar.gz/7845730cab6ebbdeb621e7349b7dc1a59c3377be"
+      },
+      "cachedGitArchive": {
+        "filename": "spirv.tar",
+        "sha256": "697297714614B79067159C8EA2F3B4984868B068477E8A2DD0889CAF871FB743"
+      }
+    },
+    {
+      "name": "stb",
+      "path": "deps/stb",
+      "repository": "https://github.com/nothings/stb.git",
+      "revision": "28d546d5eb77d4585506a20480f4de2e706dff4c",
+      "archive": {
+        "name": "stb",
+        "sha256": "4EF16A0E174BC33887FEC582B01CA239155466E0B48081CC27304298556BED47",
+        "filename": "stb.tar.gz",
+        "prefix": "stb-28d546d5eb77d4585506a20480f4de2e706dff4c",
+        "url": "https://codeload.github.com/nothings/stb/tar.gz/28d546d5eb77d4585506a20480f4de2e706dff4c"
+      },
+      "cachedGitArchive": {
+        "filename": "stb.tar",
+        "sha256": "149BD17F0C32293A9A4F15EAFC4EDA90D651C46962D884955B1CCC23D77297BD"
+      }
+    },
+    {
+      "name": "utfcpp",
+      "path": "deps/utfcpp",
+      "repository": "https://github.com/nemtrif/utfcpp.git",
+      "revision": "819011bb01628fe1aa2f1da9f2c842a48fd5680b",
+      "archive": {
+        "name": "utfcpp",
+        "sha256": "4DA14D9108757C7C7E8BB7E94706DBB6E1B5B976ABC868B75D18A7D28B719729",
+        "filename": "utfcpp.tar.gz",
+        "prefix": "utfcpp-819011bb01628fe1aa2f1da9f2c842a48fd5680b",
+        "url": "https://codeload.github.com/nemtrif/utfcpp/tar.gz/819011bb01628fe1aa2f1da9f2c842a48fd5680b"
+      },
+      "cachedGitArchive": {
+        "filename": "utfcpp.tar",
+        "sha256": "F4265835E29A8D1FE58B1B9EBC6755535D5807B5BCE2D6897E50D690626A5CC2"
+      }
+    },
+    {
+      "name": "vma",
+      "path": "deps/vma",
+      "repository": "https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator",
+      "revision": "1076b348abd17859a116f4b111c43d58a588a086",
+      "archive": {
+        "name": "vma",
+        "sha256": "09D35C5A6F964B8816682430256D48C16749E9EB6C21694D7CD03E5FD0EEA842",
+        "filename": "vma.tar.gz",
+        "prefix": "VulkanMemoryAllocator-1076b348abd17859a116f4b111c43d58a588a086",
+        "url": "https://codeload.github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/tar.gz/1076b348abd17859a116f4b111c43d58a588a086"
+      },
+      "cachedGitArchive": {
+        "filename": "vma.tar",
+        "sha256": "8679DF952A3B98845E3F510C66F72192494A9D5AE3F1C1125D6E4DF94D39D662"
+      }
+    }
+  ],
+  "generatorWheels": [
+    {
+      "name": "Jinja2",
+      "version": "3.1.6",
+      "filename": "jinja2-3.1.6-py3-none-any.whl",
+      "sha256": "85ECE4451F492D0C13C5DD7C13A64681A86AFAE63A5F347908DAF103CE6D2F67",
+      "url": "https://files.pythonhosted.org/packages/62/a1/3d680cbfd5f4b8f15abc1d571870c5fc3e594bb582bc3b64ea099db13e56/jinja2-3.1.6-py3-none-any.whl",
+      "scope": "generator-only"
+    },
+    {
+      "name": "MarkupSafe",
+      "version": "3.0.3",
+      "filename": "markupsafe-3.0.3-cp312-cp312-win_amd64.whl",
+      "sha256": "26A5784DED40C9E318CFC2BDB30FE164BDB8665DED9CD64D500A34FB42067B1C",
+      "url": "https://files.pythonhosted.org/packages/aa/5b/bec5aa9bbbb2c946ca2733ef9c4ca91c91b6a24580193e891b5f7dbe8e1e/markupsafe-3.0.3-cp312-cp312-win_amd64.whl",
+      "scope": "generator-only"
+    }
+  ],
+  "configuration": "Release",
+  "solutionPlatform": "64-bit",
+  "architecture": "x64",
+  "addonApi": 20,
+  "fullAddonLevel": 2,
+  "toolchain": {
+    "msvc": "14.44.35207",
+    "windowsSdk": "10.0.26100.0",
+    "python": "3.12.14"
+  }
+}

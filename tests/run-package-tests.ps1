@@ -2,6 +2,7 @@
 param(
     [string]$BinaryPath = (Join-Path $PSScriptRoot '../build/Release/renodx-dlss5.addon64'),
     [string]$HostRoot = (Join-Path $PSScriptRoot '../.local/renodx'),
+    [string]$ReShadePackageDirectory = (Join-Path $PSScriptRoot '../.local/reshade-package/stage'),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot ('../tmp/package-tests-' + [guid]::NewGuid().ToString('N')))
 )
 
@@ -12,6 +13,7 @@ $taskBinary = (Resolve-Path -LiteralPath $BinaryPath).Path
 $taskHost = (Resolve-Path -LiteralPath $HostRoot).Path
 $taskVersion = & (Join-Path $taskRoot 'tools/check-version.ps1') -BinaryPath $taskBinary
 $taskTemporalLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/temporal-lock.json') -Raw | ConvertFrom-Json
+$taskReShadeNotices = Get-Content -LiteralPath (Join-Path $taskRoot 'host/reshade-notices.lock.json') -Raw | ConvertFrom-Json
 $taskCompanionName = 'nexus-temporal/nexus-temporal.dll'
 $taskCompanionPath = Join-Path (Split-Path $taskBinary -Parent) $taskCompanionName
 # 仅在新项目的隔离输出下生成测试夹具；不替换真实输入或安装环境。
@@ -99,6 +101,7 @@ function Assert-DocumentLinks([string]$Name, [string]$Text, [hashtable]$Document
 $taskArguments = @{
     BinaryPath = $taskBinary
     HostRoot = $taskHost
+    ReShadePackageDirectory = $ReShadePackageDirectory
     OutputDirectory = (Join-Path $taskOutput 'valid')
     ExpectedTag = $taskVersion.Tag
 }
@@ -113,7 +116,8 @@ try {
         'licenses/ReShade/LICENSE.md', 'licenses/DearImGui/LICENSE.txt', 'licenses/nlohmann-json/LICENSE.MIT',
         'licenses/nlohmann-json/NOTICE.txt', 'licenses/Streamline/license.txt', 'licenses/Streamline/NOTICE.txt',
         'licenses/NVIDIA-DLSS/LICENSE.txt')
-    $taskExpected += @($taskCompanionName, 'nexus-temporal/DEPENDENCIES.json')
+    $taskExpected += @($taskCompanionName, 'nexus-temporal/DEPENDENCIES.json', 'dxgi.dll', 'licenses/ReShade/SOURCE.json')
+    $taskExpected += @($taskReShadeNotices.notices | ForEach-Object { "licenses/ReShade/Runtime/$($_.name)" })
     $taskExpected += @($taskTemporalLock.redistributables | ForEach-Object package)
     $taskExpected += @($taskTemporalLock.licenses | ForEach-Object package)
     $taskImageNames = @('quality', 'multipass', 'results', 'diagnostics', 'advanced', 'themes', 'presets',
@@ -123,9 +127,16 @@ try {
     Assert-Test ($taskNames.Count -eq $taskExpected.Count -and
         -not (Compare-Object $taskExpected $taskNames -CaseSensitive)) 'Complete ZIP whitelist mismatch.'
     $taskBinaries = @($taskNames | Where-Object { $_ -match '(?i)\.(addon64|dll|exe|pdb|lib|exp|ini|bin|onnx|safetensors)$' })
-    $taskExpectedBinaries = @('renodx-dlss5.addon64', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)
+    $taskExpectedBinaries = @('renodx-dlss5.addon64', 'dxgi.dll', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)
     Assert-Test ($taskBinaries.Count -eq $taskExpectedBinaries.Count -and
         -not (Compare-Object $taskBinaries $taskExpectedBinaries -CaseSensitive)) 'Unexpected binary/config/model in ZIP.'
+    $taskReShadeReceipt = Read-ZipText 'licenses/ReShade/SOURCE.json' | ConvertFrom-Json
+    $taskReShadeStream = $taskZip.GetEntry('dxgi.dll').Open()
+    try { $taskReShadeHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskReShadeStream)) }
+    finally { $taskReShadeStream.Dispose() }
+    Assert-Test ($taskReShadeHash -ceq $taskReShadeReceipt.dllSha256 -and
+        $taskReShadeHash -ceq (Get-FileHash -LiteralPath (Join-Path $ReShadePackageDirectory 'dxgi.dll')).Hash -and
+        $taskReShadeReceipt.fullAddonLevel -eq 2) 'Archived ReShade differs from the verified full add-on source build.'
     $taskModels = @($taskNames | Where-Object { $_ -match '\.onnx$' })
     Assert-Test ($taskModels.Count -eq 1 -and
         $taskModels[0] -ceq 'nexus-temporal/depth-anything-v2-small-nexus.onnx') 'The ZIP must contain exactly the Nexus-optimized depth model.'
@@ -276,6 +287,9 @@ $taskNegative.BinaryPath = $taskBinary
 $taskNegative.HostRoot = Join-Path $taskOutput 'missing-host'
 Assert-PackageRejected $taskNegative 'PathNotFound'
 $taskNegative.HostRoot = $taskHost
+$taskNegative.ReShadePackageDirectory = Join-Path $taskOutput 'missing-reshade'
+Assert-PackageRejected $taskNegative 'Missing the source-built ReShade package'
+$taskNegative.ReShadePackageDirectory = $ReShadePackageDirectory
 
 $taskFakePath = Join-Path $taskOutput 'fake.addon64'
 [IO.File]::WriteAllText($taskFakePath, 'This is not a plugin.')
