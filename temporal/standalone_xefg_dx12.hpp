@@ -453,7 +453,9 @@ class SettingsControl {
   }
 
   bool InterpolationUsable() const {
-    return !status.interpolation_requires_recreate && status.xell_low_latency_configured;
+    // The current proxy can still carry B while the requested capacity needs
+    // a new FG context. Keep new sources out of its interpolation history.
+    return status.interpolation_state != SettingState::RECREATE_REQUIRED && status.xell_low_latency_configured;
   }
 };
 

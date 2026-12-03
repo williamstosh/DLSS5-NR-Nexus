@@ -335,11 +335,12 @@ struct Mock {
     };
   }
 
-  xefg_swapchain_result_t Initialize(sdk::Window* window, const sdk::Settings& settings = {}) {
+  xefg_swapchain_result_t Initialize(sdk::Window* window, const sdk::Settings& settings = {},
+                                   uint32_t maximum_interpolations = 0) {
     return window->Initialize({.runtime = runtime, .queue = queue.As<ID3D12CommandQueue>(),
         .factory = proxy.As<IDXGIFactory2>(), .window = reinterpret_cast<HWND>(this),
         .description = {.Width = 20, .Height = 10, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .BufferCount = 1},
-        .maximum_interpolations = 0, .ui_mode = XEFG_SWAPCHAIN_UI_MODE_AUTO, .settings = settings});
+        .maximum_interpolations = maximum_interpolations, .ui_mode = XEFG_SWAPCHAIN_UI_MODE_AUTO, .settings = settings});
   }
 
   backend::WindowFrameDx12 Frame(uint64_t sequence) {
@@ -754,5 +755,42 @@ void Run(Check check) {
             && accept_base(&limited, &limited_owner, 2) && receipt.generation_scheduled
             && adapter::QueryDiagnostics(&limited_owner).settings.last_sdk_interpolations == 1,
         "a live unsupported 3x request leaves the limited proxy reporting one interpolation on a steady 2x pair");
+
+  Mock smaller_context;
+  smaller_context.max_supported_interpolations = 3;
+  adapter::Owner active_owner;
+  active_owner.options = {.resolve = &Mock::Resolve, .context = &smaller_context};
+  const bool active_ready = smaller_context.Initialize(&active_owner.window, {}, 1) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  check(active_ready, "a live context can have less capacity than its device");
+  if (!active_ready) return;
+  check(accept_base(&smaller_context, &active_owner, 1) && accept_base(&smaller_context, &active_owner, 2)
+            && receipt.generation_scheduled && prepare_base(&smaller_context, &active_owner, 3),
+        "2x is generating before the request and already has a prepared base");
+  const auto needs_new = adapter::ApplySettings(&active_owner, {.interpolations = 2});
+  check(needs_new.interpolation_state == sdk::SettingState::RECREATE_REQUIRED
+            && needs_new.applied_interpolations == 1 && smaller_context.interpolation_requests.empty()
+            && adapter::Present(&active_owner, 0, 0, &receipt) == S_OK && receipt.generation_scheduled,
+        "the source prepared before the capacity request can finish at its original count");
+
+  const auto previous_tags = smaller_context.tags.size();
+  const auto submit_warming = [&](uint64_t sequence) {
+    const auto source = smaller_context.Frame(sequence);
+    const auto prepared = adapter::Prepare(&active_owner, &source, &receipt);
+    const auto presented = adapter::Present(&active_owner, 0, 0, &receipt);
+    return prepared == backend::WindowResult::WARMING && presented == S_OK && !receipt.generation_scheduled;
+  };
+  const bool three_x_base = submit_warming(4);
+  const auto needs_larger = adapter::ApplySettings(&active_owner, {.interpolations = 3});
+  const bool four_x_base = submit_warming(5);
+  check(three_x_base && four_x_base && needs_larger.interpolation_state == sdk::SettingState::RECREATE_REQUIRED
+            && smaller_context.tags.size() == previous_tags && !smaller_context.enabled
+            && smaller_context.present_calls == 5 && smaller_context.fg_destroys == 0,
+        "sources after a 3x or 4x rebuild request submit one base each without tagging old FG");
+  const auto use_current = adapter::ApplySettings(&active_owner, {});
+  check(use_current.interpolation_state == sdk::SettingState::APPLIED
+            && accept_base(&smaller_context, &active_owner, 6) && receipt.reset_to_scratch && !receipt.generation_scheduled
+            && accept_base(&smaller_context, &active_owner, 7) && receipt.generation_scheduled
+            && smaller_context.present_calls == 7,
+        "returning within the current context capacity warms from a fresh base before generating");
 }
 }  // namespace standalone_xefg_owner_cases
