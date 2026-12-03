@@ -15,6 +15,13 @@ inline constexpr wchar_t INDEPENDENT_FFX_DX12_DLL[] = L"nexus-ffx-dx12.dll";
 inline constexpr GUID APPLICATION_FRAME_IDENTITY_DXGI{0x59355a1d, 0x68d3, 0x438f, {0xb5, 0x49, 0x2c, 0xe8, 0xeb, 0x57, 0x9c, 0x71}};
 inline constexpr GUID FIXED_BUFFER_COUNT_DXGI{0x2a5ab9a3, 0x74df, 0x4570, {0xaf, 0x5b, 0x57, 0xf0, 0x5e, 0xa2, 0x51, 0xb1}};
 inline constexpr GUID XEFG_APPLICATION_LATENCY_CHAIN_DXGI{0x80c1e745, 0x94b7, 0x45d2, {0x9b, 0xb4, 0xea, 0xc3, 0x64, 0xb3, 0x63, 0x82}};
+inline constexpr GUID XEFG_SELECT_BASE_DXGI{0x35e45ce2, 0xac42, 0x48ce, {0x95, 0xac, 0xf6, 0x2d, 0x01, 0x4a, 0x00, 0xa9}};
+using XeFGSelectBaseDx12 = bool (*)(void*) noexcept;
+struct XeFGHandoffDx12 {
+  XeFGSelectBaseDx12 select_base = nullptr;
+  // Borrowed under the frontend's present lock until the control call returns.
+  IDXGISwapChain4* (*output_control)(void*) noexcept = nullptr;
+};
 
 // The staged owner supplies a borrowed physical chain during construction.
 // Keep a frontend reference so its latency control outlives the Intel proxy.

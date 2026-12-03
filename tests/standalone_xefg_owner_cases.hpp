@@ -455,10 +455,10 @@ void Run(Check check) {
   Mock mock;
   auto owner = std::make_unique<adapter::Owner>();
   owner->options = {.resolve = &Mock::Resolve, .context = &mock};
-  const bool initialized = mock.Initialize(&owner->window) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  const bool initialized = mock.Initialize(owner->window.get()) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
   check(initialized, "XeFG mock owner initializes");
   if (!initialized) return;
-  auto* proxy = owner->window.SwapChain();
+  auto* proxy = owner->window->SwapChain();
   check(mock.fixed_buffer_count == 1 && backend::SupportsResizeBufferCount(proxy, 0)
             && backend::SupportsResizeBufferCount(proxy, 1) && !backend::SupportsResizeBufferCount(proxy, 2),
         "the Intel presenting owner preserves its actual buffer count across resize");
@@ -613,7 +613,7 @@ void Run(Check check) {
   sdk::ComPtr<IDXGISwapChain2> staged_owner;
   staged_owner.Attach(physical.As<IDXGISwapChain2>());
   mock.latency_chain = staged_owner.Get();
-  sdk::ComPtr<IDXGISwapChain4> outstanding = owner->window.SwapChain();
+  sdk::ComPtr<IDXGISwapChain4> outstanding = owner->window->SwapChain();
   auto application_latency = backend::TakeXeFGApplicationLatencyChain(outstanding.Get());
   check(application_latency.Get() == staged_owner.Get() && physical.refs == 2
             && backend::TakeXeFGApplicationLatencyChain(outstanding.Get()) == nullptr,
@@ -646,7 +646,7 @@ void Run(Check check) {
     }, .context = &retired};
   failed_init.color_space = DXGI_ERROR_INVALID_CALL;
   sdk::ComPtr<IDXGISwapChain4> initialization_reference = failed_init.proxy.As<IDXGISwapChain4>();
-  const auto failure = failed_init.Initialize(&initializing->window);
+  const auto failure = failed_init.Initialize(initializing->window.get());
   const auto failed_owner = initializing.release();
   check(failure == XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED && !adapter::TryDestroy(failed_owner)
             && retired == failed_owner && failed_init.ll_destroys == 0,
@@ -750,10 +750,10 @@ void Run(Check check) {
   mfg.max_supported_interpolations = 3;
   adapter::Owner mfg_owner;
   mfg_owner.options = {.resolve = &Mock::Resolve, .context = &mfg};
-  const bool mfg_ready = mfg.Initialize(&mfg_owner.window, {.interpolations = 2}) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  const bool mfg_ready = mfg.Initialize(mfg_owner.window.get(), {.interpolations = 2}) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
   check(mfg_ready, "a 3x request initializes on a device that supports three interpolations");
   if (!mfg_ready) return;
-  const auto* direct_proxy = mfg_owner.window.SwapChain();
+  const auto* direct_proxy = mfg_owner.window->SwapChain();
   const auto initial_selection = adapter::QueryDiagnostics(&mfg_owner).settings;
   check(direct_proxy == mfg.proxy.As<IDXGISwapChain4>() && mfg.initialization_factory == mfg.proxy.As<IDXGIFactory2>()
             && initial_selection.device_max_interpolations == 3 && initial_selection.initialized_max_interpolations == 3
@@ -785,7 +785,7 @@ void Run(Check check) {
   const auto four_x_selected = adapter::ApplySettings(&mfg_owner, {.interpolations = 3});
   check(four_x_selected.interpolation_state == sdk::SettingState::APPLIED && four_x_selected.applied_interpolations == 3
             && !four_x_selected.last_sdk_count_valid && mfg.interpolation_requests == std::vector{2u, 3u}
-            && mfg_owner.window.SwapChain() == direct_proxy,
+            && mfg_owner.window->SwapChain() == direct_proxy,
         "the inter-frame switch applies three interpolations on the same proxy and clears the prior SDK count");
   check(accept_base(&mfg, &mfg_owner, 4) && receipt.reset_to_scratch && !receipt.generation_scheduled
             && accept_base(&mfg, &mfg_owner, 5) && receipt.generation_scheduled,
@@ -815,7 +815,7 @@ void Run(Check check) {
   mfg.reported_frames.reset();
   const auto three_x_selected = adapter::ApplySettings(&mfg_owner, {.interpolations = 2});
   check(three_x_selected.interpolation_state == sdk::SettingState::APPLIED && three_x_selected.applied_interpolations == 2
-            && mfg.interpolation_requests == std::vector{2u, 3u, 2u} && mfg_owner.window.SwapChain() == direct_proxy
+            && mfg.interpolation_requests == std::vector{2u, 3u, 2u} && mfg_owner.window->SwapChain() == direct_proxy
             && accept_base(&mfg, &mfg_owner, 7) && receipt.reset_to_scratch && !receipt.generation_scheduled
             && accept_base(&mfg, &mfg_owner, 8) && receipt.generation_scheduled
             && adapter::QueryDiagnostics(&mfg_owner).settings.last_sdk_interpolations == 2,
@@ -824,7 +824,7 @@ void Run(Check check) {
   Mock limited;
   adapter::Owner limited_owner;
   limited_owner.options = {.resolve = &Mock::Resolve, .context = &limited};
-  const bool limited_ready = limited.Initialize(&limited_owner.window, {.interpolations = 3}) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  const bool limited_ready = limited.Initialize(limited_owner.window.get(), {.interpolations = 3}) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
   check(limited_ready, "a saved 4x request can initialize on a device limited to 2x");
   if (!limited_ready) return;
   const auto fallback = adapter::QueryDiagnostics(&limited_owner).settings;
@@ -844,7 +844,7 @@ void Run(Check check) {
   smaller_context.max_supported_interpolations = 3;
   adapter::Owner active_owner;
   active_owner.options = {.resolve = &Mock::Resolve, .context = &smaller_context};
-  const bool active_ready = smaller_context.Initialize(&active_owner.window, {}, 1) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  const bool active_ready = smaller_context.Initialize(active_owner.window.get(), {}, 1) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
   check(active_ready, "a live context can have less capacity than its device");
   if (!active_ready) return;
   check(accept_base(&smaller_context, &active_owner, 1) && accept_base(&smaller_context, &active_owner, 2)

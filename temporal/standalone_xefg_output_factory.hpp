@@ -23,12 +23,37 @@ using DeviceIdentity = const void* (*)(IUnknown*) noexcept;
 
 class PhysicalOutput {
  public:
+  explicit PhysicalOutput(bool managed_handoff = false) noexcept : managed_handoff_(managed_handoff) {}
   IDXGISwapChain4* Chain() const noexcept { return chain_.Get(); }
+  ID3D12CommandQueue* DisplayQueue() const noexcept { return queue_.Get(); }
+  bool ManagedHandoff() const noexcept { return managed_handoff_; }
+
+  bool CanPresent(const void* writer) const noexcept {
+    return !managed_handoff_ || writer_.load(std::memory_order_acquire) == writer;
+  }
+
+  bool ChangeWriter(const void* current, const void* replacement) noexcept {
+    return managed_handoff_ && writer_.compare_exchange_strong(current, replacement, std::memory_order_acq_rel);
+  }
+
+  HRESULT RefreshDescription(DXGI_SWAP_CHAIN_DESC1* description) noexcept {
+    if (presenter_attached_.load(std::memory_order_acquire)) return DXGI_ERROR_INVALID_CALL;
+    const auto result = chain_->GetDesc1(description);
+    if (SUCCEEDED(result)) {
+      request_ = *description;
+      description_ = *description;
+    }
+    return result;
+  }
+
+  std::atomic<DXGI_COLOR_SPACE_TYPE> color_space{DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709};
 
  private:
   friend class Factory;
 
   std::atomic_bool presenter_attached_{false};
+  const bool managed_handoff_;
+  std::atomic<const void*> writer_{nullptr};
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
   Microsoft::WRL::ComPtr<IDXGISwapChain4> chain_;
   Microsoft::WRL::ComPtr<IDXGIOutput> restriction_;
@@ -163,6 +188,9 @@ class Factory final : public IDXGIFactory7 {
     }
 
     const auto try_wrap = [&](IDXGISwapChain1* physical, ID3D12CommandQueue* display, bool remember) noexcept -> HRESULT {
+      if (physical_output_ != nullptr && physical_output_->ManagedHandoff() && SameObject(display, producer.Get())) {
+        return S_FALSE;
+      }
       Microsoft::WRL::ComPtr<IDXGISwapChain4> physical4;
       if (FAILED(physical->QueryInterface(IID_PPV_ARGS(&physical4))) || physical4 == nullptr) return S_FALSE;
 

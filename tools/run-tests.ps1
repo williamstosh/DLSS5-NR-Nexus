@@ -250,7 +250,7 @@ foreach ($item in $Suite) {
             throw 'standalone-xefg requires the pinned Intel XeSS public headers; prepare temporal dependencies first.'
         }
         $arguments += "/I$intelSdkRoot/inc"
-        $link += 'user32.lib'
+        $link += @('user32.lib','d3dcompiler.lib')
     }
     if ($item -eq 'temporal-media') {
         $link += @('mf.lib','mfplat.lib','mfreadwrite.lib','mfuuid.lib','ole32.lib','user32.lib')

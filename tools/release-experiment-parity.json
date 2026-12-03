@@ -197,7 +197,7 @@
       "commands": [],
       "producer": "The ordinary loader reads the saved DXGI engine, Intel interpolation count and output FPS preference.",
       "consumer": "The Intel frontend uses the requested count and converts output FPS to its minimum interval in microseconds. Its D3D11 latency handle exposes the accepted queue capacity before the first base frame, then relays actual SDK readiness.",
-      "success": "The paired software tests observe the engine, count and interval mapping, the same owner acceptance and retirement behavior, and the signed jitter values passed to Intel frame constants. Native D3D11 startup and resize qualify the application waitable handle separately.",
+      "success": "The paired software tests observe engine, count, interval and signed jitter mapping. The staged DX12 frontend submits base frames and completes application-queue work while the previous FG queue is held, rejects late old output and rebinds on the same physical receiver. Native D3D11 startup and resize qualify the application waitable handle separately.",
       "refusal": "A saved request does not certify a running Intel owner, SDK acceptance or an actual rate.",
       "fallback": "The existing window uses the appropriate runtime result and does not substitute a requested setting for observed output.",
       "sources": [
@@ -218,15 +218,18 @@
         [
           "temporal/standalone_xefg_present_adapter.hpp",
           "inputs.camera.jitter_pixels.value_or("
-        ]
+        ],
+        ["temporal/standalone_xefg_present_adapter.hpp", "owner.window->TryHandoffTo(handoff.base.Get())"],
+        ["temporal_dxgi.hpp", "xefg_handoff.select_base(window_owner)"]
       ],
       "cases": [
         {
           "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^Standalone XeFG owner contracts: [1-9][0-9]* checks, 0 failures$",
-          "scenarios": ["owner-submit-retry-and-retirement"],
+          "scenarios": ["owner-submit-retry-and-retirement", "staged-dx12-fg-handoff"],
           "expect": {
-            "owner-submit-retry-and-retirement": "^Standalone XeFG owner contracts: [1-9][0-9]* checks, 0 failures$"
+            "owner-submit-retry-and-retirement": "^Standalone XeFG owner contracts: [1-9][0-9]* checks, 0 failures$",
+            "staged-dx12-fg-handoff": "^PASS staged DX12 FG handoff evidence=WARP\\+MOCK$"
           }
         },
         {

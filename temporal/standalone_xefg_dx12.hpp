@@ -232,6 +232,8 @@ struct CreateInfo {
   IDXGIOutput* restrict_output = nullptr;
   bool high_priority_display_queue = false;
   std::shared_ptr<standalone_xefg_output::PhysicalOutput> retained_output;
+  bool managed_handoff = false;
+  ID3D12CommandQueue* application_queue = nullptr;
 };
 
 struct Resource {
@@ -463,6 +465,10 @@ class SettingsControl {
 struct Slot {
   ComPtr<ID3D12CommandAllocator> allocator;
   ComPtr<ID3D12GraphicsCommandList> commands;
+  ComPtr<ID3D12CommandAllocator> ingress_allocator;
+  ComPtr<ID3D12GraphicsCommandList> ingress_commands;
+  std::array<ComPtr<ID3D12Resource>, 5> ingress_images;
+  uint64_t ingress_value = 0;
   std::vector<ComPtr<ID3D12Resource>> inputs;
   std::vector<std::pair<ComPtr<ID3D12Fence>, uint64_t>> producer_fences;
   ComPtr<ID3D12Resource> calibrated_depth;
@@ -554,6 +560,7 @@ class Window {
     sdk_enabled_.reset();
     sdk_ui_state_.reset();
     submitted_ = 0;
+    expected_staged_outputs_ = 0;
     runtime_ = info.runtime;
     inverted_depth_ = info.inverted_depth;
     observe_base_ = info.observe_base;
@@ -563,6 +570,11 @@ class Window {
     settings_ = {};
     queue_ = info.queue;
     if (FAILED(queue_->GetDevice(IID_PPV_ARGS(&device_)))) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
+    ingress_queue_ = info.application_queue;
+    if (ingress_queue_ != nullptr &&
+        FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ingress_fence_)))) {
+      return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
+    }
     device_identity_ = info.device_identity;
     queue_device_identity_ = CanonicalDeviceIdentity(device_.Get(), device_identity_);
     if (queue_device_identity_ == nullptr) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
@@ -615,10 +627,10 @@ class Window {
     if (info.create_paced_output != nullptr && (info.settings.interpolations == 1 || info.retained_output != nullptr)
         && (info.fullscreen == nullptr || info.fullscreen->Windowed)) {
       try {
-        output_timing_ = std::make_shared<standalone_xefg_output::Timing>(queue_.Get());
+        physical_output_ = (info.retained_output != nullptr ? info.retained_output
+            : std::make_shared<standalone_xefg_output::PhysicalOutput>(info.managed_handoff));
+        output_timing_ = std::make_shared<standalone_xefg_output::Timing>(queue_.Get(), physical_output_);
         if (output_timing_->Available()) {
-          physical_output_ = (info.retained_output != nullptr ? info.retained_output
-                                                              : std::make_shared<standalone_xefg_output::PhysicalOutput>());
           output_factory.Attach(new (std::nothrow) standalone_xefg_output::Factory(
               info.window, info.factory, info.restrict_output, device_.Get(), info.create_paced_output,
               &standalone_xefg_output::SwapChain::Wrap, output_timing_, info.device_identity,
@@ -705,6 +717,19 @@ class Window {
     std::shared_lock lock(mutex_);
     return physical_output_;
   }
+  standalone_xefg_output::SwapChain* StagedPresenter() const noexcept {
+    return (output_timing_ != nullptr ? output_timing_->presenter : nullptr);
+  }
+  bool TryHandoffTo(standalone_xefg_output::SwapChain* replacement) noexcept {
+    std::shared_lock lock(mutex_);
+    auto* presenter = StagedPresenter();
+    return presenter != nullptr && !prepared_ && expected_staged_outputs_.has_value()
+        && presenter->TryHandoffTo(replacement, *expected_staged_outputs_);
+  }
+  bool ProxyRetired() const noexcept {
+    std::shared_lock lock(mutex_);
+    return proxy_retirement_pending_ && proxy_released_ != nullptr && proxy_released_->load(std::memory_order_acquire);
+  }
   xefg_swapchain_handle_t Context() const { return context_; }
   xell_context_handle_t LatencyContext() const { return latency_; }
   const xefg_swapchain_properties_t& Properties() const { return properties_; }
@@ -744,8 +769,9 @@ class Window {
     return settings_.status;
   }
 
-  xefg_swapchain_result_t Prepare(const Frame& frame, Receipt* receipt) {
+  xefg_swapchain_result_t Prepare(const Frame& source_frame, Receipt* receipt) {
     std::unique_lock lock(mutex_);
+    Frame frame = source_frame;
     Receipt prepared{.present_id = frame.present_id, .source_epoch = frame.source_epoch,
                      .source_sequence = frame.source_sequence, .color_version = frame.color_version};
     const auto finish = [&](HRESULT hr, xefg_swapchain_result_t result) {
@@ -776,6 +802,20 @@ class Window {
       return finish(wait, (wait == DXGI_ERROR_WAS_STILL_DRAWING ? XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS
                                                                : XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE));
     }
+    if (ingress_queue_ != nullptr) {
+      if (const auto signal = SealIngress(); FAILED(signal)) {
+        return finish(signal, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+      }
+      const auto completed = ingress_fence_->GetCompletedValue();
+      if (completed == UINT64_MAX) return finish(DXGI_ERROR_DEVICE_REMOVED, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+      if (completed < slot.ingress_value) {
+        if (frame.do_not_wait) {
+          return finish(DXGI_ERROR_WAS_STILL_DRAWING, XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS);
+        }
+        const auto result = ingress_fence_->SetEventOnCompletion(slot.ingress_value, nullptr);
+        if (FAILED(result)) return finish(result, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+      }
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     slot.guide_sample.Collect(queue_.Get(), fence_.Get());
 #endif
@@ -793,6 +833,11 @@ class Window {
     }
     slot.inputs.clear();
     slot.producer_fences.clear();
+    if (ingress_queue_ != nullptr) {
+      if (const auto result = SnapshotInputs(slot, &frame); FAILED(result)) {
+        return finish(result, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+      }
+    }
     if (const auto reset = slot.allocator->Reset(); FAILED(reset)) {
       return finish(reset, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
     }
@@ -1005,7 +1050,8 @@ class Window {
       for (const auto& [resource, type] : std::array{
                std::pair{static_cast<const Resource*>(&sdk_motion), XEFG_SWAPCHAIN_RES_MOTION_VECTOR},
                std::pair{static_cast<const Resource*>(&sdk_depth), XEFG_SWAPCHAIN_RES_DEPTH},
-               std::pair{&frame.hudless, XEFG_SWAPCHAIN_RES_HUDLESS_COLOR}, std::pair{&frame.ui, XEFG_SWAPCHAIN_RES_UI}}) {
+               std::pair{static_cast<const Resource*>(&frame.hudless), XEFG_SWAPCHAIN_RES_HUDLESS_COLOR},
+               std::pair{static_cast<const Resource*>(&frame.ui), XEFG_SWAPCHAIN_RES_UI}}) {
         if (result < 0) break;
         if (resource->texture == nullptr) continue;
         result = tag({.type = type, .validity = XEFG_SWAPCHAIN_RV_ONLY_NOW, .resourceBase = resource->offset,
@@ -1087,8 +1133,8 @@ class Window {
       slot.guide_sample.Submitted(slot.fence_value);
     }
 #endif
-    prepared.first_read_fence = fence_.Get();
-    prepared.first_read_value = slot.fence_value;
+    prepared.first_read_fence = (ingress_queue_ != nullptr ? ingress_fence_.Get() : fence_.Get());
+    prepared.first_read_value = (ingress_queue_ != nullptr ? slot.ingress_value : slot.fence_value);
     prepared.base_already_queued = frame.base.texture == target.Get();
     prepared.color_read_submitted = !prepared.base_already_queued;
     if (!prepared.interpolation_enabled) {
@@ -1211,6 +1257,16 @@ class Window {
       reset_history_ = true;
     }
     settings_.ReadPresent(current_);
+    if (output_timing_ != nullptr && physical_output_->ManagedHandoff()
+        && current_.present_result == S_OK && expected_staged_outputs_.has_value()) {
+      if (current_.present_status_valid && current_.sdk_present.framesPresented != 0) {
+        *expected_staged_outputs_ += current_.sdk_present.framesPresented;
+      } else if (!current_.interpolation_enabled) {
+        ++*expected_staged_outputs_;
+      } else {
+        expected_staged_outputs_.reset();
+      }
+    }
     prepared_ = current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING;
     retry_interval_ = interval;
     retry_flags_ = flags;
@@ -1323,6 +1379,9 @@ class Window {
       latency_ = nullptr;
     }
     fence_.Reset();
+    ingress_fence_.Reset();
+    ingress_queue_.Reset();
+    ingress_submitted_ = 0;
     queue_.Reset();
     device_.Reset();
     queue_device_identity_ = nullptr;
@@ -1337,6 +1396,115 @@ class Window {
   }
 
  private:
+  HRESULT SealIngress() noexcept {
+    if (ingress_unfenced_ == nullptr) return S_OK;
+    const auto next = ingress_submitted_ + 1;
+    const auto result = ingress_queue_->Signal(ingress_fence_.Get(), next);
+    if (SUCCEEDED(result)) {
+      ingress_submitted_ = next;
+      ingress_unfenced_->ingress_value = next;
+      ingress_unfenced_ = nullptr;
+    }
+    return result;
+  }
+
+  // Snapshot on the application's queue. The old FG queue owns only these
+  // copies, so its retirement cannot extend the application's color/guide reads.
+  HRESULT SnapshotInputs(Slot& slot, Frame* frame) noexcept {
+    if (const auto result = SealIngress(); FAILED(result)) return result;
+    if (!frame->enabled || !settings_.InterpolationUsable()) {
+      frame->motion = {};
+      frame->depth = {};
+      frame->hudless = {};
+      frame->ui = {};
+      frame->guides_fence = nullptr;
+      frame->guides_value = 0;
+    }
+    if (slot.ingress_allocator == nullptr) {
+      const auto result = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                           IID_PPV_ARGS(&slot.ingress_allocator));
+      if (FAILED(result)) return result;
+    }
+    if (const auto result = slot.ingress_allocator->Reset(); FAILED(result)) return result;
+    const std::array resources{&frame->base, &frame->motion, &frame->depth, &frame->hudless, &frame->ui};
+    for (size_t index = 0; index < resources.size(); ++index) {
+      const auto& input = *resources[index];
+      if (input.texture == nullptr) continue;
+      if (!SameDevice(input.texture)) return E_INVALIDARG;
+      const auto desc = input.texture->GetDesc();
+      auto& image = slot.ingress_images[index];
+      if (image != nullptr) {
+        const auto old = image->GetDesc();
+        if (old.Dimension != desc.Dimension || old.Width != desc.Width || old.Height != desc.Height
+            || old.DepthOrArraySize != desc.DepthOrArraySize || old.MipLevels != desc.MipLevels
+            || old.Format != desc.Format || old.SampleDesc.Count != desc.SampleDesc.Count
+            || old.SampleDesc.Quality != desc.SampleDesc.Quality || old.Layout != desc.Layout || old.Flags != desc.Flags) {
+          image.Reset();
+        }
+      }
+      if (image == nullptr) {
+        const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+        const auto result = device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&image));
+        if (FAILED(result)) return result;
+      }
+    }
+    const auto wait_source = [&](ID3D12Fence* fence, uint64_t value) noexcept {
+      if (fence == nullptr || value == 0) return (fence == nullptr && value == 0 ? S_OK : E_INVALIDARG);
+      const auto result = ingress_queue_->Wait(fence, value);
+      if (SUCCEEDED(result)) {
+        slot.producer_fences.emplace_back(ComPtr<ID3D12Fence>{fence}, value);
+        ingress_unfenced_ = &slot;
+      }
+      return result;
+    };
+    for (const auto [fence, value] : std::array{std::pair{frame->producer_fence, frame->producer_value},
+                                               std::pair{frame->guides_fence, frame->guides_value}}) {
+      if (const auto result = wait_source(fence, value); FAILED(result)) return result;
+    }
+    for (const auto* input : resources) {
+      if (input->texture == nullptr) continue;
+      if (const auto result = wait_source(input->producer_fence, input->producer_value); FAILED(result)) return result;
+    }
+    const bool new_list = slot.ingress_commands == nullptr;
+    const auto open = (new_list
+        ? device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.ingress_allocator.Get(), nullptr,
+                                     IID_PPV_ARGS(&slot.ingress_commands))
+        : slot.ingress_commands->Reset(slot.ingress_allocator.Get(), nullptr));
+    if (FAILED(open)) return open;
+    if (new_list) MarkCameraNeutralCommandsDx12(slot.ingress_commands.Get());
+    auto* commands = slot.ingress_commands.Get();
+    for (size_t index = 0; index < resources.size(); ++index) {
+      auto& input = *resources[index];
+      if (input.texture == nullptr) continue;
+      auto* image = slot.ingress_images[index].Get();
+      slot.inputs.emplace_back(input.texture);
+      Transition(commands, input.texture, input.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      Transition(commands, image, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+      commands->CopyResource(image, input.texture);
+      Transition(commands, image, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+      Transition(commands, input.texture, D3D12_RESOURCE_STATE_COPY_SOURCE, input.state);
+      input.texture = image;
+      input.state = D3D12_RESOURCE_STATE_COMMON;
+      input.producer_fence = nullptr;
+      input.producer_value = 0;
+    }
+    if (const auto result = commands->Close(); FAILED(result)) {
+      slot.ingress_commands.Reset();
+      return result;
+    }
+    ID3D12CommandList* work[]{commands};
+    ingress_queue_->ExecuteCommandLists(1, work);
+    ingress_unfenced_ = &slot;
+    const auto signal = SealIngress();
+    if (FAILED(signal)) return signal;
+    frame->producer_fence = ingress_fence_.Get();
+    frame->producer_value = ingress_submitted_;
+    frame->guides_fence = nullptr;
+    frame->guides_value = 0;
+    return S_OK;
+  }
+
   xefg_swapchain_result_t SetEnabledLocked(bool enable, std::optional<xefg_swapchain_result_t>* call = nullptr) {
     if (!enable && output_timing_ != nullptr) output_timing_->Suspend();
     if (sdk_enabled_ == enable) return XEFG_SWAPCHAIN_RESULT_SUCCESS;
@@ -1380,8 +1548,8 @@ class Window {
       std::vector<Slot> slots(count);
       for (auto& slot : slots) {
         // Reserve all retained references before any command list can be open.
-        slot.inputs.reserve(10);
-        slot.producer_fences.reserve(7);
+        slot.inputs.reserve(16);
+        slot.producer_fences.reserve(10);
         const auto result = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator));
         if (FAILED(result)) return result;
       }
@@ -1405,6 +1573,13 @@ class Window {
   }
 
   HRESULT Drain() {
+    if (ingress_queue_ != nullptr) {
+      if (const auto signal = SealIngress(); FAILED(signal)) return signal;
+      if (ingress_submitted_ != 0 && ingress_fence_->GetCompletedValue() < ingress_submitted_) {
+        const auto result = ingress_fence_->SetEventOnCompletion(ingress_submitted_, nullptr);
+        if (FAILED(result)) return result;
+      }
+    }
     if (unfenced_slot_.has_value()) {
       const auto signal = SignalSlot(*unfenced_slot_);
       if (FAILED(signal)) return signal;
@@ -1442,9 +1617,14 @@ class Window {
   std::shared_ptr<Runtime> runtime_;
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> queue_;
+  ComPtr<ID3D12CommandQueue> ingress_queue_;
+  ComPtr<ID3D12Fence> ingress_fence_;
+  uint64_t ingress_submitted_ = 0;
+  Slot* ingress_unfenced_ = nullptr;
   ComPtr<IDXGISwapChain4> swapchain_;
   std::shared_ptr<standalone_xefg_output::Timing> output_timing_;
   std::shared_ptr<standalone_xefg_output::PhysicalOutput> physical_output_;
+  std::optional<uint64_t> expected_staged_outputs_;
   std::shared_ptr<std::atomic_bool> proxy_released_;
   ComPtr<ID3D12Fence> fence_;
   HANDLE event_ = nullptr;

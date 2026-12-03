@@ -4,6 +4,7 @@
 
 #include "standalone_xefg_owner_cases.hpp"
 #include "standalone_xefg_pacing_cases.hpp"
+#include "standalone_xefg_handoff_cases.hpp"
 
 int main() {
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -24,6 +25,11 @@ int main() {
   standalone_xefg_pacing_cases::Run(check);
   if (failures == pacing_begin) {
     std::cout << "PASS standalone XeFG bounded output pacing policy\n";
+  }
+  const bool handoff = standalone_xefg_handoff_cases::Run() == 0;
+  check(handoff, "staged DX12 FG handoff under a held old fence");
+  if (handoff) {
+    std::cout << "PASS staged DX12 FG handoff evidence=WARP+MOCK\n";
   }
   std::cout << "Standalone XeFG owner contracts: " << checks << " checks, " << failures << " failures\n";
   return (failures == 0 ? 0 : 1);

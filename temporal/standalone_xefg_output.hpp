@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "standalone_xefg_pacing_policy.hpp"
+#include "standalone_xefg_output_factory.hpp"
 #include "standalone_xefg_staged_output.hpp"
 
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -34,6 +35,8 @@ inline int64_t OutputQpc() noexcept {
   QueryPerformanceCounter(&point);
   return point.QuadPart;
 }
+
+class SwapChain;
 
 // Source cadence belongs to the application queue. GPU-ready observations
 // use a private fence on that queue, separate from the SDK's output queue.
@@ -55,7 +58,9 @@ class Timing : public std::enable_shared_from_this<Timing> {
     bool scheduled = false;
   };
 
-  explicit Timing(ID3D12CommandQueue* source_queue) noexcept : source_queue_(source_queue) {
+  explicit Timing(ID3D12CommandQueue* source_queue, std::shared_ptr<PhysicalOutput> physical = {},
+                  bool foreground_writer = true) noexcept
+      : physical_(std::move(physical)), foreground_writer_(foreground_writer), source_queue_(source_queue) {
     LARGE_INTEGER frequency{};
     QueryPerformanceFrequency(&frequency);
     frequency_ = frequency.QuadPart;
@@ -100,6 +105,10 @@ class Timing : public std::enable_shared_from_this<Timing> {
   bool Available() const noexcept {
     return frequency_ > 0 && cancel_ != nullptr && timer_ != nullptr;
   }
+
+  const std::shared_ptr<PhysicalOutput> physical_;
+  const bool foreground_writer_;
+  SwapChain* presenter = nullptr;  // Borrowed while the corresponding SDK proxy is live.
 
   void BeginApplication(bool eligible, uint32_t source_id) noexcept {
     std::unique_lock lock(mutex_);
@@ -351,6 +360,10 @@ class SwapChain final : public IDXGISwapChain4 {
       wrapper->Release();
       return S_FALSE;
     }
+    if (timing->physical_ != nullptr && timing->foreground_writer_) {
+      timing->physical_->ChangeWriter(nullptr, wrapper);
+    }
+    timing->presenter = wrapper;
     *output = wrapper;
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (xefg_stage_timing::Enabled()) {
@@ -371,6 +384,15 @@ class SwapChain final : public IDXGISwapChain4 {
     }
 #endif
     return S_OK;
+  }
+
+  bool TryHandoffTo(SwapChain* next, uint64_t expected_outputs) noexcept {
+    if (next == nullptr || timing_->physical_ == nullptr || next->timing_->physical_ != timing_->physical_) return false;
+    std::unique_lock present(present_mutex_, std::try_to_lock);
+    if (!present.owns_lock()) return false;
+    std::unique_lock work(work_mutex_, std::try_to_lock);
+    if (!work.owns_lock() || pending_ != 0 || presenting_ || sequence_ != expected_outputs || !staged_.DisplayIdle()) return false;
+    return timing_->physical_->ChangeWriter(this, next);
   }
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** value) override {
@@ -503,7 +525,8 @@ class SwapChain final : public IDXGISwapChain4 {
     return physical_->GetRestrictToOutput(output);
   }
   HRESULT STDMETHODCALLTYPE SetBackgroundColor(const DXGI_RGBA* color) override {
-    return physical_->SetBackgroundColor(color);
+    if (timing_->physical_ == nullptr || !timing_->physical_->ManagedHandoff()) return physical_->SetBackgroundColor(color);
+    return ChangeOutput([&] { return physical_->SetBackgroundColor(color); });
   }
   HRESULT STDMETHODCALLTYPE GetBackgroundColor(DXGI_RGBA* color) override { return physical_->GetBackgroundColor(color); }
   HRESULT STDMETHODCALLTYPE SetRotation(DXGI_MODE_ROTATION rotation) override {
@@ -539,7 +562,17 @@ class SwapChain final : public IDXGISwapChain4 {
     return physical_->CheckColorSpaceSupport(space, flags);
   }
   HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE space) override {
-    return ChangeOutput([&] { return physical_->SetColorSpace1(space); });
+    const auto& output = timing_->physical_;
+    if (output != nullptr && !output->CanPresent(this)) {
+      return (output->color_space.load(std::memory_order_acquire) == space ? S_OK : DXGI_ERROR_INVALID_CALL);
+    }
+    return ChangeOutput([&] {
+      const auto result = physical_->SetColorSpace1(space);
+      if (SUCCEEDED(result) && output != nullptr) {
+        output->color_space.store(space, std::memory_order_release);
+      }
+      return result;
+    });
   }
   HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE type, UINT size, void* data) override {
     return ChangeOutput([&] { return physical_->SetHDRMetaData(type, size, data); });
@@ -559,6 +592,10 @@ class SwapChain final : public IDXGISwapChain4 {
     }
     work_changed_.notify_all();
     worker_.join();
+    if (timing_->physical_ != nullptr) {
+      timing_->physical_->ChangeWriter(this, nullptr);
+    }
+    timing_->presenter = nullptr;
     timing_->EndOutputChange();
   }
 
@@ -584,6 +621,10 @@ class SwapChain final : public IDXGISwapChain4 {
   HRESULT ChangeOutput(const Change& change) noexcept {
     timing_->BeginOutputChange();
     std::unique_lock lock(present_mutex_);
+    if (timing_->physical_ != nullptr && !timing_->physical_->CanPresent(this)) {
+      timing_->EndOutputChange();
+      return DXGI_ERROR_INVALID_CALL;
+    }
     {
       std::unique_lock work(work_mutex_);
       work_changed_.wait(work, [this] { return pending_ == 0 && !presenting_; });
@@ -626,6 +667,7 @@ class SwapChain final : public IDXGISwapChain4 {
     } else {
       lock.lock();
     }
+    if (timing_->physical_ != nullptr && !timing_->physical_->CanPresent(this)) return DXGI_ERROR_INVALID_CALL;
     if (const auto error = timing_->Failure(); FAILED(error)) return error;
     item.display_paced = (interval != 0 || fullscreen_ || (chain_flags_ & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == 0
                           || (flags & DXGI_PRESENT_ALLOW_TEARING) == 0);
@@ -728,7 +770,8 @@ class SwapChain final : public IDXGISwapChain4 {
         // Use the current physical buffer while this worker owns it. The
         // copy can run during the cadence wait, and the physical Present is
         // ordered after the copy on the same DIRECT queue.
-        result = staged_.Begin(physical_.Get(), item.slot, &transfer);
+        result = staged_.Begin(physical_.Get(), item.slot, &transfer,
+                               timing_->physical_ != nullptr && timing_->physical_->ManagedHandoff());
       }
       [[maybe_unused]] const auto copy_end = OutputQpc();
       bool can_pace = false;

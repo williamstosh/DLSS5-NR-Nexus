@@ -2299,7 +2299,8 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
 }
 
 inline temporal_backend::WindowResult CreateStandaloneXeFG(
-    const temporal_backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output) noexcept {
+    const temporal_backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output,
+    bool managed_handoff) noexcept {
   using namespace temporal_backend;
   if (window == nullptr || window->library_path == nullptr || window->description == nullptr
       || fg::xefg::OwnsStream()) return WindowResult::INVALID_INPUT;
@@ -2335,7 +2336,10 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
                                  kStandaloneSdkDepthShader.size},
          .create_paced_output = (bind_application_latency != nullptr ? create_paced_output : nullptr),
          .restrict_output = temporal_dxgi::internal_restrict_output,
-         .high_priority_display_queue = standalone_xefg_high_priority_display_queue.load(std::memory_order_relaxed)};
+         .high_priority_display_queue = standalone_xefg_high_priority_display_queue.load(std::memory_order_relaxed),
+         .select_base = (managed_handoff ? +[](void* context) noexcept {
+           return standalone_xefg_present::SelectBase(context, RequestedStandaloneXeFGSettings());
+         } : nullptr)};
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.
     if (!fg::PinRuntimeCallback() || !fg::xefg::ReserveStandaloneImages(frame_generation_path.c_str(), latency_path.c_str())) {
@@ -2347,7 +2351,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     auto created = standalone_xefg_present::Create(window, options, owner, output, &initialization, &retirement_deferred);
     if (created == WindowResult::READY && bind_application_latency != nullptr) {
       auto& staged_window = static_cast<standalone_xefg_present::Owner*>(*owner)->window;
-      if (const auto physical = staged_window.RetainPhysicalOutput(); physical != nullptr) {
+      if (const auto physical = staged_window->RetainPhysicalOutput(); physical != nullptr) {
         latency_result = bind_application_latency(*output, physical->Chain());
       }
       if (FAILED(latency_result)) {
@@ -2378,7 +2382,9 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
 }
 
 inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneXeFGWindowFunctions{
-    .create = &CreateStandaloneXeFG,
+    .create = +[](const temporal_backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output) noexcept {
+      return CreateStandaloneXeFG(window, owner, output, false);
+    },
     .prepare = +[](void* context, const temporal_backend::WindowFrameDx12* frame, temporal_backend::WindowReceiptDx12* receipt) noexcept {
       using temporal_backend::WindowResult;
       using temporal_backend::standalone_xefg::SettingState;
@@ -2508,7 +2514,13 @@ inline HRESULT CreateIndependentDxgi(
     if (SUCCEEDED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&queue)))) {
       if (module->create_frontend12 == nullptr) return decline(Startup::MISSING_COMPONENTS);
       window.queue = queue.Get();
-      const temporal_dxgi::CreateFrontendDx12 create{.window = window, .functions = functions, .callbacks = {.prepare = +[](const temporal_dxgi::Dx12SourceFrame* source, WindowFrameDx12* frame, void*) noexcept {
+      auto frontend_functions = functions;
+      if (use_xefg && GetProcAddress(module->image, temporal_dxgi::SUPPORTS_XEFG_HANDOFF) != nullptr) {
+        frontend_functions.create = +[](const CreateWindowDx12* window, void** configured, IDXGISwapChain4** chain) noexcept {
+          return CreateStandaloneXeFG(window, configured, chain, true);
+        };
+      }
+      const temporal_dxgi::CreateFrontendDx12 create{.window = window, .functions = frontend_functions, .callbacks = {.prepare = +[](const temporal_dxgi::Dx12SourceFrame* source, WindowFrameDx12* frame, void*) noexcept {
                                                                                                                     try {
                                                                                                                       UpdateDxgiFfxPacing(source->application, source->buffer_generation);
                                                                                                                        return PrepareIndependentWindow(source->application, nullptr, frame, source);

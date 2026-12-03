@@ -152,6 +152,12 @@ class StagedOutput {
   ID3D12Fence* HandoffFence() const noexcept { return handoff_fence_.Get(); }
   uint64_t AllocationBytes() const noexcept { return allocation_bytes_.load(std::memory_order_relaxed); }
 
+  // The output worker must be idle before testing its most recent display copy.
+  bool DisplayIdle() const noexcept {
+    const auto completed = fence_->GetCompletedValue();
+    return completed != UINT64_MAX && completed >= submitted_;
+  }
+
   HRESULT SetMaximumLatency(UINT value) noexcept {
     if (value == 0 || value > DXGI_MAX_SWAP_CHAIN_BUFFERS) return DXGI_ERROR_INVALID_CALL;
     std::unique_lock lock(mutex_);
@@ -229,7 +235,7 @@ class StagedOutput {
 
   // The sole output worker takes the slot from the FIFO. The caller drains
   // that FIFO and excludes the worker and admission during physical resize.
-  HRESULT Begin(IDXGISwapChain4* physical, UINT slot, Transfer* transfer) noexcept {
+  HRESULT Begin(IDXGISwapChain4* physical, UINT slot, Transfer* transfer, bool separate_writer = false) noexcept {
     if (transfer == nullptr) return E_POINTER;
     const auto end = copies_.begin() + copy_count_;
     auto copy = end;
@@ -253,6 +259,22 @@ class StagedOutput {
       return error;
     };
     auto& source = buffers_[slot];
+    if (separate_writer && source.handoff != 0) {
+      // An admitted producer may still be running. Never put its wait on
+      // the physical display queue, which has to survive FG retirement.
+      auto completed = handoff_fence_->GetCompletedValue();
+      if (completed < source.handoff) {
+        const auto result = handoff_fence_->SetEventOnCompletion(source.handoff, copy_ready_);
+        if (FAILED(result)) return fail(result);
+        const HANDLE events[]{copy_ready_, failed_};
+        const auto outcome = WaitForMultipleObjects(2, events, FALSE, INFINITE);
+        if (outcome != WAIT_OBJECT_0) {
+          return fail(outcome == WAIT_FAILED ? HRESULT_FROM_WIN32(GetLastError()) : E_FAIL);
+        }
+        completed = handoff_fence_->GetCompletedValue();
+      }
+      if (completed == UINT64_MAX || completed < source.handoff) return fail(DXGI_ERROR_DEVICE_REMOVED);
+    }
     const UINT destination_index = physical->GetCurrentBackBufferIndex();
     ComPtr<ID3D12Resource> destination;
     if (const auto hr = physical->GetBuffer(destination_index, IID_PPV_ARGS(&destination)); FAILED(hr)) return fail(hr);
@@ -290,7 +312,7 @@ class StagedOutput {
 #endif
     if (const auto hr = commands_->Close(); FAILED(hr)) return fail(hr);
 
-    if (source.handoff != 0) {
+    if (source.handoff != 0 && !separate_writer) {
       if (const auto hr = display_->Wait(handoff_fence_.Get(), source.handoff); FAILED(hr)) return fail(hr);
     }
     copy->destination = std::move(destination);
