@@ -25,39 +25,75 @@ void Run(Check check) {
         "pacing passes through while cadence settles");
 
   start_stable();
-  const auto first = policy.Assign(302);
+  const auto first = policy.Assign(330);
   policy.ObserveSource(300, true);
   policy.ObserveSource(299, true);
-  const auto second = policy.Assign(303);
-  check(first.source_entry == 300 && first.step == 50 && first.position == 0 &&
-            second.source_entry == 300 && second.step == 50 && second.position == 1,
-        "duplicate and out-of-order CPU stamps preserve the two FIFO slots");
-  check(policy.Assign(304).source_entry == 0, "a third arrival has no slot in the same source batch");
-  check(policy.Schedule(first, 315, 317, true) == 317, "the first slot goes out when its GPU anchor has arrived");
-  policy.OnSent(323, true, false);
-  check(policy.Schedule(second, 315, 324, true) == 365, "the second slot uses the GPU anchor plus half the base period");
-  check(policy.Schedule(second, 0, 324, true) == 350, "without GPU time the second slot uses the source CPU stamp");
-  check(policy.Schedule(second, 325, 324, true) == 374, "a stamp newer than the worker's clock sample still caps the hold at one step");
-  check(policy.Schedule(second, 315, 366, true) == 366, "an overdue slot adds no wait");
-  policy.OnSent(370, true, false);
-
+  policy.Returned(first.batch, 392);
   policy.ObserveSource(400, true);
-  const auto next_first = policy.Assign(403);
-  const auto next_second = policy.Assign(404);
-  check(policy.Schedule(next_first, 400, 405, true) == 405, "the next source starts from its own anchor");
-  policy.OnSent(405, true, false);
-  check(policy.Schedule(next_second, 400, 406, true) == 450, "send jitter does not accumulate across batches");
+  const auto second = policy.Assign(410);
+  check(first.batch != 0 && first.batch == second.batch && first.source_entry == 300 && second.source_entry == 300 &&
+            first.position == 0 && second.position == 1 && first.step == 50 && second.step == 50,
+        "a short return-to-arrival gap retains the original source across a newer app stamp");
+  check(policy.Schedule(first, 370, 393, true) == 393 && policy.BatchBase() == 370,
+        "the first slot freezes the app GPU base");
+  policy.OnSent(394, true, false);
+  check(policy.Schedule(second, 408, 411, true) == 420 && policy.BatchBase() == 370,
+        "the second slot uses the same base even when given a different GPU stamp");
+  check(policy.Schedule(second, 0, 412, false) == 412 && policy.BatchBase() == 370,
+        "cancel removes the hold and preserves the batch's frozen base");
+  policy.OnSent(412, true, false);
+  policy.Returned(second.batch, 413);
+  const auto third = policy.Assign(414);
+  check(third.batch == first.batch + 1 && third.position == 0 && third.source_entry == 400,
+        "a third arrival starts a new burst and consumes the previously unused source");
 
   start_stable();
-  check(policy.Assign(302).position == 0, "a source can begin with a single output");
+  const auto short_batch = policy.Assign(301);
+  policy.Returned(short_batch.batch, 315);
   policy.ObserveSource(400, true);
-  const auto prior = policy.Assign(399);
-  const auto newest = policy.Assign(401);
-  check(prior.source_entry == 300 && prior.position == 1 && newest.source_entry == 400 && newest.position == 0,
-        "a pre-source arrival keeps its prior batch without shifting the next batch");
+  const auto after_gap = policy.Assign(401);
+  check(after_gap.batch == short_batch.batch + 1 && after_gap.position == 0 && after_gap.source_entry == 400,
+        "a gap beyond three quarters of a base period opens a fresh batch");
+  policy.Returned(after_gap.batch, 402);
+  policy.Returned(short_batch.batch, 470);
   policy.ObserveSource(500, true);
-  check(policy.Assign(501).position == 0, "a one-output batch leaves the next source's first slot available");
-  check(policy.Assign(700).source_entry == 0, "pacing stops associating arrivals after a source stall");
+  const auto unmatched = policy.Assign(480);
+  check(unmatched.batch == after_gap.batch + 1 && unmatched.source_entry == 0,
+        "a stale return cannot extend the current batch and no consumed or future source is assigned");
+  policy.Returned(unmatched.batch, 481);
+  const auto unmatched_second = policy.Assign(501);
+  check(unmatched_second.batch == unmatched.batch && unmatched_second.position == 1 && unmatched_second.source_entry == 0,
+        "a newer source does not stamp the second slot of an unmatched batch");
+  check(policy.Schedule(unmatched_second, 0, 501, true) == 501 && policy.BatchBase() == 0,
+        "an unmatched batch drains without a timing target");
+  check(policy.Assign(502).source_entry == 500, "the next batch can claim the now-current unused source");
+
+  start_stable();
+  check(policy.Assign(500).source_entry == 0, "an old unused stamp expires after a source stall");
+
+  start_stable();
+  const auto measured = policy.Assign(301);
+  policy.Returned(measured.batch, 303);
+  const auto measured_second = policy.Assign(304);
+  check(policy.Schedule(measured, 320, 322, true) == 322 && policy.BatchBase() == 320,
+        "the first measured batch anchors on GPU time");
+  policy.OnSent(322, true, false);
+  check(policy.Schedule(measured_second, 0, 323, true) == 370, "a missing second stamp leaves the measured base intact");
+  policy.OnSent(370, true, false);
+  policy.ObserveSource(400, true);
+  const auto fallback = policy.Assign(402);
+  policy.Returned(fallback.batch, 403);
+  const auto fallback_second = policy.Assign(405);
+  check(policy.Schedule(fallback, 0, 425, true) == 425 && policy.BatchBase() == 420,
+        "a missing GPU stamp uses the CPU stamp plus the observed GPU offset");
+  policy.OnSent(425, true, false);
+  check(policy.Schedule(fallback_second, 430, 435, true) == 470 && policy.BatchBase() == 420,
+        "a late GPU stamp does not move a batch already anchored by fallback");
+  policy.OnSent(470, true, false);
+  policy.ObserveSource(500, true);
+  const auto jittered = policy.Assign(502);
+  check(policy.Schedule(jittered, 535, 540, true) == 540 && policy.BatchBase() == 528,
+        "small GPU stamp jitter adjusts the phase without inheriting physical send time");
 
   start_stable();
   policy.ObserveSource(600, true);
@@ -75,6 +111,7 @@ void Run(Check check) {
 
   start_stable();
   const auto drain_first = policy.Assign(301);
+  policy.Returned(drain_first.batch, 301);
   const auto drain_second = policy.Assign(302);
   check(policy.Schedule(drain_first, 315, 316, true) == 316, "a queue can reach its first hold normally");
   policy.OnSent(316, true, false);
@@ -83,13 +120,15 @@ void Run(Check check) {
   policy.OnSent(321, true, false);
   policy.ObserveSource(400, true);
   const auto resumed_first = policy.Assign(401);
+  policy.Returned(resumed_first.batch, 401);
   const auto resumed_second = policy.Assign(402);
   check(policy.Schedule(resumed_first, 410, 411, true) == 411, "the next batch resumes after drain");
   policy.OnSent(411, true, false);
-  check(policy.Schedule(resumed_second, 410, 412, true) == 460, "drain leaves no timing debt");
+  check(policy.Schedule(resumed_second, 410, 412, true) == 461, "drain leaves no timing debt");
 
   start_stable();
   const auto blocked_first = policy.Assign(301);
+  policy.Returned(blocked_first.batch, 301);
   const auto blocked_second = policy.Assign(302);
   check(policy.Schedule(blocked_first, 310, 311, true) == 311, "the first output can attempt a physical Present");
   policy.OnSent(311, false, true);
@@ -101,6 +140,7 @@ void Run(Check check) {
 
   start_stable();
   const auto late_first = policy.Assign(301);
+  policy.Returned(late_first.batch, 301);
   const auto late_second = policy.Assign(302);
   check(policy.Schedule(late_first, 310, 350, true) == 350, "a late first slot goes out immediately");
   policy.OnSent(350, true, false);
@@ -109,6 +149,7 @@ void Run(Check check) {
 
   start_stable();
   const auto stalled_first = policy.Assign(301);
+  policy.Returned(stalled_first.batch, 301);
   const auto stalled_second = policy.Assign(302);
   check(policy.Schedule(stalled_first, 310, 412, true) == 412, "a source-sized stall goes out immediately");
   policy.OnSent(412, true, false);

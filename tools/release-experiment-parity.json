@@ -251,7 +251,7 @@
       "commands": [],
       "producer": "The ordinary loader defaults to the standard Intel presenter and reads the optional window-creation preference.",
       "consumer": "Compatible standalone XeSS-FG 2x DX11 and DX12 windows use a bounded SDK staging ring. Their application waitable and SDK capacity signals follow their respective physical chain and staging slots.",
-      "success": "SDK admission transfers the slot to a FIFO. Its worker uses the application cadence and available source-ready stamps to schedule a single real DXGI chain. The staging slot is writable again after its GPU copy retires.",
+      "success": "SDK admission transfers the slot to a FIFO. An output batch shares a source clock. The worker reaches the release deadline, submits the transfer and waits for scheduled copies before the one physical DXGI Present. The staging slot becomes writable after copy retirement.",
       "refusal": "A busy nonblocking request leaves the SDK slot untouched. Display-paced output and ring pressure bypass optional timing. A failed physical Present is recorded against its accepted output and a failed chain rejects new admissions.",
       "fallback": "Before virtual publication the factory can return the same original chain. After publication the existing output interface can pass through without optional timing.",
       "sources": [

@@ -1,6 +1,8 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 
@@ -12,6 +14,7 @@ class PacingPolicy {
     std::int64_t source_entry = 0;
     std::int64_t step = 0;
     unsigned position = 0;
+    std::uint64_t batch = 0;
   };
 
   void Reset() noexcept { *this = {}; }
@@ -22,11 +25,11 @@ class PacingPolicy {
       Reset();
       return;
     }
-    if (entry <= source_.source_entry) return;
+    if (entry <= last_source_entry_) return;
 
     std::int64_t step = 0;
-    if (source_.source_entry != 0) {
-      const auto period = entry - source_.source_entry;
+    if (last_source_entry_ != 0) {
+      const auto period = entry - last_source_entry_;
       const auto agrees_with = [period](std::int64_t reference) {
         const auto difference = period - reference;
         return reference > 0 && difference >= -(reference / 4) && difference <= reference / 4;
@@ -44,20 +47,45 @@ class PacingPolicy {
         unmatched_period_ = period;
       }
     }
-    previous_source_ = source_;
-    source_ = {.source_entry = entry, .step = step};
+    last_source_entry_ = entry;
+    source_stamps_[next_source_] = {.entry = entry, .step = step};
+    next_source_ = (next_source_ + 1) % source_stamps_.size();
   }
 
-  // Call in admission order. Positions describe timing only. Keep one prior
-  // source for arrivals stamped before the latest source took the caller's lock.
+  // Call in admission order. Burst positions describe timing only. Measure
+  // from callback return so a wait for capacity does not split a burst.
   [[nodiscard]] Slot Assign(std::int64_t arrival) noexcept {
-    auto& batch = (arrival >= source_.source_entry ? source_ : previous_source_);
-    if (batch.source_entry == 0 || arrival < batch.source_entry || batch.position >= SLOTS_PER_SOURCE) return {};
-    // A stalled source cannot open or extend a batch two base periods later.
-    if (batch.step > 0 && (arrival - batch.source_entry) / 4 >= batch.step) return {};
-    const auto slot = batch;
-    ++batch.position;
-    return slot;
+    if (arrival <= 0) return {};
+    if (batch_.batch != 0 && batch_.position == 0 && last_return_ != 0 &&
+        (burst_split_ == 0 || arrival - last_return_ <= burst_split_)) {
+      batch_.position = 1;
+      return batch_;
+    }
+
+    batch_ = {.batch = batch_.batch + 1};
+    last_return_ = 0;
+    burst_split_ = base_period_ - base_period_ / 4;
+    for (std::size_t i = 0; i < source_stamps_.size(); ++i) {
+      const auto index = (next_source_ + source_stamps_.size() - 1 - i) % source_stamps_.size();
+      const auto& stamp = source_stamps_[index];
+      if (stamp.entry <= consumed_source_) break;
+      if (stamp.entry > arrival) continue;
+      if (base_period_ > 0 && (arrival - stamp.entry) / 2 >= base_period_) break;
+
+      // Only a burst head consumes a stamp. Older stamps cannot be matched
+      // to a later burst once a newer one has been selected.
+      consumed_source_ = stamp.entry;
+      batch_.source_entry = stamp.entry;
+      batch_.step = stamp.step;
+      break;
+    }
+    return batch_;
+  }
+
+  void Returned(std::uint64_t batch, std::int64_t returned) noexcept {
+    if (batch != 0 && batch == batch_.batch && returned > last_return_) {
+      last_return_ = returned;
+    }
   }
 
   // Times are QPC ticks. The serialized worker supplies the matched GPU app
@@ -65,16 +93,47 @@ class PacingPolicy {
   [[nodiscard]] std::int64_t Schedule(const Slot& slot, std::int64_t gpu_ready, std::int64_t now, bool eligible) noexcept {
     pending_target_ = 0;
     pending_step_ = 0;
-    if (!eligible || catch_up_ || slot.source_entry <= 0 || slot.source_entry > now ||
+    if (slot.batch == 0 || slot.batch < scheduled_batch_) return now;
+    if (slot.batch != scheduled_batch_) {
+      scheduled_batch_ = slot.batch;
+      batch_base_ = 0;
+    }
+    if (slot.source_entry <= 0 || slot.source_entry > now ||
         slot.step <= 0 || slot.position >= SLOTS_PER_SOURCE) return now;
 
-    // An absolute source anchor prevents a late Present from shifting later
-    // batches. The worker may have sampled now just before the GPU stamp arrived.
-    const auto source_stamp = (gpu_ready > 0 ? gpu_ready : slot.source_entry);
-    const auto anchor = (source_stamp > now ? now : source_stamp);
+    if (batch_base_ == 0) {
+      const auto period = slot.step * 2;
+      const auto source_gap = slot.source_entry - last_timed_source_;
+      const bool continuous = last_timed_source_ > 0 && source_gap >= slot.step && source_gap - slot.step <= period;
+      if (!continuous) {
+        gpu_offset_ = 0;
+      }
+      if (gpu_ready > 0) {
+        batch_base_ = (gpu_ready > now ? now : gpu_ready);
+        const auto offset = (batch_base_ > slot.source_entry ? batch_base_ - slot.source_entry : 0);
+        gpu_offset_ = (gpu_offset_ > 0 ? gpu_offset_ + (offset - gpu_offset_) / 4 : offset);
+      } else {
+        const auto age = now - slot.source_entry;
+        batch_base_ = slot.source_entry + (gpu_offset_ > age ? age : gpu_offset_);
+      }
+      if (continuous && batch_base_ >= last_timed_base_) {
+        const auto phase_error = (batch_base_ - last_timed_base_) - period;
+        if (phase_error >= -slot.step && phase_error <= slot.step) {
+          // Follow the source cadence through small stamp jitter, then
+          // reanchor on a discontinuity. No physical flip feeds this clock.
+          const auto adjustment = -(phase_error / 2);
+          const auto headroom = now - batch_base_;
+          batch_base_ += (adjustment > headroom ? headroom : adjustment);
+        }
+      }
+      last_timed_base_ = batch_base_;
+      last_timed_source_ = slot.source_entry;
+    }
+    if (!eligible || catch_up_) return now;
+
     const auto offset = (slot.position == 0 ? 0 : slot.step);
-    if (anchor > (std::numeric_limits<std::int64_t>::max)() - offset) return now;
-    pending_target_ = anchor + offset;
+    if (batch_base_ > (std::numeric_limits<std::int64_t>::max)() - offset) return now;
+    pending_target_ = batch_base_ + offset;
     // After a late flip, keep half a slot between eligible outputs. The
     // next source still uses its own anchor, and capacity pressure bypasses it.
     const auto minimum_gap = slot.step / 2;
@@ -86,6 +145,8 @@ class PacingPolicy {
     pending_step_ = slot.step;
     return (pending_target_ > now ? pending_target_ : now);
   }
+
+  [[nodiscard]] std::int64_t BatchBase() const noexcept { return batch_base_; }
 
   // Entry is the physical Present call's time. A full-source overrun or
   // actual backpressure lets the next accepted output catch up without a hold.
@@ -102,11 +163,27 @@ class PacingPolicy {
 
  private:
   static constexpr unsigned SLOTS_PER_SOURCE = 2;
+  static constexpr std::size_t SOURCE_HISTORY = 16;
 
-  Slot source_;
-  Slot previous_source_;
+  struct SourceStamp {
+    std::int64_t entry = 0;
+    std::int64_t step = 0;
+  };
+
+  std::array<SourceStamp, SOURCE_HISTORY> source_stamps_{};
+  std::size_t next_source_ = 0;
+  std::int64_t last_source_entry_ = 0;
+  std::int64_t consumed_source_ = 0;
   std::int64_t base_period_ = 0;
   std::int64_t unmatched_period_ = 0;
+  Slot batch_;
+  std::int64_t burst_split_ = 0;
+  std::int64_t last_return_ = 0;
+  std::uint64_t scheduled_batch_ = 0;
+  std::int64_t batch_base_ = 0;
+  std::int64_t last_timed_base_ = 0;
+  std::int64_t last_timed_source_ = 0;
+  std::int64_t gpu_offset_ = 0;
   std::int64_t last_release_ = 0;
   std::int64_t pending_target_ = 0;
   std::int64_t pending_step_ = 0;

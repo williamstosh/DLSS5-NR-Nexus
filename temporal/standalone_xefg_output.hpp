@@ -50,6 +50,8 @@ class Timing : public std::enable_shared_from_this<Timing> {
   struct ReleaseTime {
     int64_t target = 0;
     int64_t source_ready = 0;
+    int64_t batch_base = 0;
+    bool scheduled = false;
   };
 
   explicit Timing(ID3D12CommandQueue* source_queue) noexcept : source_queue_(source_queue) {
@@ -64,6 +66,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
         || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&source_fence_)))) return;
     source_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (source_event_ == nullptr) return;
+    source_progress_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     source_wait_ = CreateThreadpoolWait(
         +[](PTP_CALLBACK_INSTANCE, void* context, PTP_WAIT, TP_WAIT_RESULT) {
           auto& timing = *static_cast<Timing*>(context);
@@ -87,6 +90,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
         source_fence_->SetEventOnCompletion(next_source_signal_, nullptr);
       }
     }
+    if (source_progress_ != nullptr) CloseHandle(source_progress_);
     if (source_event_ != nullptr) CloseHandle(source_event_);
     if (timer_ != nullptr) CloseHandle(timer_);
     if (cancel_ != nullptr) CloseHandle(cancel_);
@@ -146,20 +150,56 @@ class Timing : public std::enable_shared_from_this<Timing> {
   Arrival Assign(int64_t now, bool paced) noexcept {
     std::unique_lock lock(mutex_);
     const auto slot = (paced && eligible_ && output_changes_ == 0 ? policy_.Assign(now) : PacingPolicy::Slot{});
-    uint32_t source_id = 0;
-    for (const auto& stamp : sources_) {
-      if (slot.source_entry != 0 && stamp.entry == slot.source_entry) {
-        source_id = stamp.source_id;
-        break;
-      }
-    }
+    const auto* stamp = FindSource(slot.source_entry);
+    const auto source_id = (stamp != nullptr ? stamp->source_id : 0u);
     return {.slot = slot, .generation = generation_, .source_id = source_id,
             .application_thread = application_thread_, .application_in_present = application_in_present_};
   }
 
+  void Returned(const Arrival& arrival, int64_t now) noexcept {
+    if (arrival.slot.batch == 0) return;
+    std::unique_lock lock(mutex_);
+    if (generation_ == arrival.generation) {
+      policy_.Returned(arrival.slot.batch, now);
+    }
+  }
+
+  bool BeginRelease(const Arrival& arrival) noexcept {
+    std::unique_lock lock(mutex_);
+    if (generation_ != arrival.generation || !eligible_ || output_changes_ != 0 || arrival.slot.step <= 0) return false;
+    ResetEvent(cancel_);
+    return true;
+  }
+
+  // Resolve the observed source clock once at the batch head. The worker
+  // can already hold the output when the application's queued fence fires.
+  void AwaitSource(const Arrival& arrival) noexcept {
+    if (source_progress_ == nullptr || source_wait_ == nullptr || arrival.slot.source_entry <= 0) return;
+    const auto max_wait = frequency_ / 20;
+    const auto min_wait = frequency_ / 250;
+    const auto source_wait = (arrival.slot.step < max_wait / 4 ? arrival.slot.step * 4 : max_wait);
+    const auto deadline = OutputQpc() + (source_wait < min_wait ? min_wait : source_wait);
+    const HANDLE events[]{cancel_, source_progress_};
+    for (;;) {
+      {
+        std::unique_lock lock(mutex_);
+        if (generation_ != arrival.generation || !eligible_ || output_changes_ != 0) return;
+        RefreshSources();
+        const auto* stamp = FindSource(arrival.slot.source_entry);
+        if (stamp == nullptr || stamp->fence == 0 || stamp->ready != 0) return;
+        ResetEvent(source_progress_);
+      }
+      const auto remaining = deadline - OutputQpc();
+      if (remaining <= 0) return;
+      const auto timeout_ms = static_cast<DWORD>((remaining * 1000 + frequency_ - 1) / frequency_);
+      if (WaitForMultipleObjects(2, events, FALSE, timeout_ms) != WAIT_OBJECT_0 + 1) return;
+    }
+  }
+
   ReleaseTime Schedule(const Arrival& arrival, int64_t now, bool paced) noexcept {
     std::unique_lock lock(mutex_);
-    if (generation_ != arrival.generation || !eligible_ || output_changes_ != 0 || !paced) {
+    if (generation_ != arrival.generation || !eligible_ || output_changes_ != 0 || !paced
+        || WaitForSingleObject(cancel_, 0) != WAIT_TIMEOUT) {
       if (generation_ == arrival.generation) {
         static_cast<void>(policy_.Schedule(arrival.slot, 0, now, false));
       }
@@ -168,18 +208,10 @@ class Timing : public std::enable_shared_from_this<Timing> {
     if (source_wait_ != nullptr) {
       RefreshSources();
     }
-    int64_t gpu_ready = 0;
-    for (const auto& stamp : sources_) {
-      if (arrival.slot.source_entry != 0 && stamp.entry == arrival.slot.source_entry) {
-        gpu_ready = stamp.ready;
-        break;
-      }
-    }
+    const auto* stamp = FindSource(arrival.slot.source_entry);
+    const auto gpu_ready = (stamp != nullptr ? stamp->ready : 0);
     const auto target = policy_.Schedule(arrival.slot, gpu_ready, now, true);
-    if (target > now) {
-      ResetEvent(cancel_);
-    }
-    return {.target = target, .source_ready = gpu_ready};
+    return {.target = target, .source_ready = gpu_ready, .batch_base = policy_.BatchBase(), .scheduled = true};
   }
 
   void Expedite() const noexcept { SetEvent(cancel_); }
@@ -225,16 +257,27 @@ class Timing : public std::enable_shared_from_this<Timing> {
     Expedite();
   }
 
+  const Stamp* FindSource(int64_t entry) const noexcept {
+    if (entry <= 0) return nullptr;
+    for (const auto& stamp : sources_) {
+      if (stamp.entry == entry) return &stamp;
+    }
+    return nullptr;
+  }
+
   void RefreshSources() noexcept {
     if (stopping_) return;
     const auto completed = source_fence_->GetCompletedValue();
     if (completed == UINT64_MAX) return;
     const auto observed = OutputQpc();
+    bool advanced = false;
     for (auto& stamp : sources_) {
       if (stamp.fence != 0 && stamp.fence <= completed && stamp.ready == 0) {
         stamp.ready = observed;
+        advanced = true;
       }
     }
+    if (advanced && source_progress_ != nullptr) SetEvent(source_progress_);
     if (completed < next_source_signal_ && !armed_source_) {
       SetThreadpoolWait(source_wait_, source_event_, nullptr);
       armed_source_ = SUCCEEDED(source_fence_->SetEventOnCompletion(completed + 1, source_event_));
@@ -254,6 +297,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
   uint64_t next_source_signal_ = 0;
   uint64_t generation_ = 1;
   HANDLE source_event_ = nullptr;
+  HANDLE source_progress_ = nullptr;
   PTP_WAIT source_wait_ = nullptr;
   HANDLE cancel_ = nullptr;
   HANDLE timer_ = nullptr;
@@ -597,6 +641,9 @@ class SwapChain final : public IDXGISwapChain4 {
               TraceLoggingUInt32(item.caller, "ThreadId"), TraceLoggingUInt32(item.slot, "Slot"),
               TraceLoggingUInt32(static_cast<uint32_t>(pending_ + 1 + (presenting_ ? 1 : 0)), "QueueDepth"),
               TraceLoggingUInt32(item.arrival.source_id, "TimingSourceId"),
+              TraceLoggingUInt64(item.arrival.slot.batch, "TimingBatch"),
+              TraceLoggingUInt64(item.arrival.generation, "TimingGeneration"),
+              TraceLoggingUInt32(item.arrival.slot.position, "BatchPosition"),
               TraceLoggingBool(at_wrap, "CapacityWait"));
         }
 #endif
@@ -621,13 +668,15 @@ class SwapChain final : public IDXGISwapChain4 {
         timing_->Fail(failure);
       }
     }
+    const auto sdk_return = OutputQpc();
+    timing_->Returned(item.arrival, sdk_return);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (xefg_stage_timing::Enabled()) {
       TraceLoggingWrite(
           xefg_stage_timing::Provider(), "StandaloneXeFGOutputReturned", TraceLoggingLevel(5),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Output"),
           TraceLoggingUInt64(item.epoch, "Epoch"), TraceLoggingUInt64(item.sequence, "Sequence"),
-          TraceLoggingUInt64(OutputQpc(), "ReturnQpc"), TraceLoggingUInt32(item.caller, "ThreadId"));
+          TraceLoggingUInt64(sdk_return, "ReturnQpc"), TraceLoggingUInt32(item.caller, "ThreadId"));
     }
 #endif
     return S_OK;
@@ -635,6 +684,8 @@ class SwapChain final : public IDXGISwapChain4 {
 
   void Run() noexcept {
     SetThreadDescription(GetCurrentThread(), L"Nexus XeFG output");
+    uint64_t last_batch = 0;
+    uint64_t last_generation = 0;
     for (;;) {
       Output item;
       {
@@ -646,23 +697,31 @@ class SwapChain final : public IDXGISwapChain4 {
         --pending_;
         presenting_ = true;
       }
-      StagedOutput::Transfer transfer;
-      [[maybe_unused]] const auto copy_begin = OutputQpc();
       auto result = timing_->Failure();
-      if (SUCCEEDED(result)) {
-        result = staged_.Begin(physical_.Get(), item.slot, &transfer);
-      }
-      const auto now = OutputQpc();
-      Timing::ReleaseTime plan{.target = now};
       bool can_pace = false;
       if (SUCCEEDED(result)) {
         std::unique_lock lock(work_mutex_);
-        can_pace = !stopping_ && !capacity_pressure_ && !item.display_paced && item.arrival.slot.step > 0;
-        plan = timing_->Schedule(item.arrival, now, can_pace);
+        can_pace = !stopping_ && !capacity_pressure_ && !item.display_paced && timing_->BeginRelease(item.arrival);
       }
-      // DXGI orders the flip after the copy on its own DIRECT queue. Once
-      // the release time is due, it can queue that dependency immediately.
-      [[maybe_unused]] const bool waited = (SUCCEEDED(result) && plan.target > OutputQpc() && timing_->WaitUntil(plan.target));
+      if (can_pace && (last_batch != item.arrival.slot.batch || last_generation != item.arrival.generation)) {
+        timing_->AwaitSource(item.arrival);
+        last_batch = item.arrival.slot.batch;
+        last_generation = item.arrival.generation;
+      }
+      const auto head = OutputQpc();
+      const auto plan = timing_->Schedule(item.arrival, head, can_pace);
+      const bool waiting_for_target = plan.target > OutputQpc();
+      const bool waited = waiting_for_target && timing_->WaitUntil(plan.target);
+      const bool scheduled_copy = plan.scheduled && (!waiting_for_target || waited);
+      StagedOutput::Transfer transfer;
+      [[maybe_unused]] const auto copy_begin = OutputQpc();
+      if (SUCCEEDED(result)) {
+        result = staged_.Begin(physical_.Get(), item.slot, &transfer);
+      }
+      [[maybe_unused]] const auto copy_end = OutputQpc();
+      if (scheduled_copy && SUCCEEDED(result)) {
+        result = staged_.WaitForCopy(transfer.fence_value);
+      }
 #if defined(NR_NEXUS_DEV_CONTROL)
       const auto completed = (transfer.fence_value != 0 ? staged_.Fence()->GetCompletedValue() : 0);
       const auto ready = (completed != 0 && completed != UINT64_MAX && transfer.fence_value <= completed ? OutputQpc() : 0);
@@ -696,7 +755,11 @@ class SwapChain final : public IDXGISwapChain4 {
             TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue_.Get()), "Queue"),
             TraceLoggingUInt64(item.epoch, "Epoch"), TraceLoggingUInt64(item.sequence, "Attempt"),
             TraceLoggingUInt64(item.sequence, "Sequence"), TraceLoggingUInt64(item.handoff, "HandoffQpc"),
-            TraceLoggingUInt64(now, "HeadQpc"), TraceLoggingInt64(plan.target, "PlannedQpc"),
+            TraceLoggingUInt64(head, "HeadQpc"), TraceLoggingInt64(plan.target, "PlannedQpc"),
+            TraceLoggingUInt64(item.arrival.slot.batch, "TimingBatch"),
+            TraceLoggingUInt64(item.arrival.generation, "TimingGeneration"),
+            TraceLoggingUInt32(item.arrival.slot.position, "BatchPosition"),
+            TraceLoggingUInt64(plan.batch_base, "BatchBaseQpc"),
             TraceLoggingUInt64(issued ? entry : 0, "PresentEnterQpc"), TraceLoggingUInt64(returned, "PresentReturnQpc"),
             TraceLoggingUInt32(GetCurrentThreadId(), "ThreadId"),
             TraceLoggingUInt32(item.caller, "ProducerThreadId"),
@@ -704,13 +767,14 @@ class SwapChain final : public IDXGISwapChain4 {
             TraceLoggingBool(item.arrival.application_in_present, "ApplicationInPresent"),
             TraceLoggingBool(item.display_paced, "DisplayPaced"), TraceLoggingBool(waited, "Waited"),
             TraceLoggingString(item.display_paced ? "display-paced" : waited ? "timer"
-                               : can_pace ? "deadline-due" : "immediate", "Reason"),
+                               : scheduled_copy ? "deadline-due" : waiting_for_target ? "cancelled" : "immediate", "Reason"),
+            TraceLoggingBool(scheduled_copy, "CopyWait"),
             TraceLoggingBool(issued, "Issued"), TraceLoggingBool(result == S_OK, "Accepted"),
             TraceLoggingHResult(result, "Result"), TraceLoggingUInt64(plan.source_ready, "SourceReadyObservedQpc"),
             TraceLoggingUInt64(ready, "CopyReadyObservedQpc"),
             TraceLoggingUInt64(reinterpret_cast<uintptr_t>(staged_.Fence()), "CopyFence"),
             TraceLoggingUInt64(transfer.fence_value, "CopyFenceValue"),
-            TraceLoggingUInt64(copy_begin, "CopySubmitBeginQpc"), TraceLoggingUInt64(now, "CopySubmitEndQpc"),
+            TraceLoggingUInt64(copy_begin, "CopySubmitBeginQpc"), TraceLoggingUInt64(copy_end, "CopySubmitEndQpc"),
             TraceLoggingUInt64(reinterpret_cast<uintptr_t>(transfer.source), "StageBuffer"),
             TraceLoggingUInt64(reinterpret_cast<uintptr_t>(transfer.destination), "DestinationBuffer"),
             TraceLoggingUInt32(transfer.destination_index, "DestinationSlot"),
