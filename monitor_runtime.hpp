@@ -448,7 +448,7 @@ inline ui::MonitorOutputRates ReadIndependentMonitorRates(const output_framerate
 }
 
 inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
-    const std::optional<fg::xefg::StatusSnapshot>* observed_xefg = nullptr) {
+    const std::optional<fg::xefg::StatusSnapshot>* observed_xefg = nullptr, bool read_display_intervals = false) {
   auto& cached = monitor_snapshot;
   auto now = SteadyNowNs();
   auto& cadence = monitor_cadence;
@@ -534,7 +534,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
                 nullptr, native->application_generation, false, &rate)) {
           output_rates.accepted_output_fps = rate;
         }
-        if (need_monitor && cadence.independent_xefg) {
+        if (read_display_intervals && cadence.independent_xefg) {
           output_framerate::DisplayIntervals intervals{};
           if (module != nullptr && module->read_display_intervals_dxgi != nullptr) {
             module->read_display_intervals_dxgi(reinterpret_cast<IDXGISwapChain4*>(cadence.independent_frontend),
@@ -1246,7 +1246,6 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
   const bool record_history = ui_runtime_monitor_state.trends;
   PrepareMonitorHistory(record_history);
   UpdateMonitorCadence(runtime);
-  const auto& snapshot = RefreshMonitorSnapshot(true);
   const bool interactive = menu || hud_overlay_open.load();
   if (!interactive && runtime != nullptr) {
     const auto window = static_cast<HWND>(runtime->get_hwnd());
@@ -1261,6 +1260,7 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
       return;
     }
   }
+  const auto& snapshot = RefreshMonitorSnapshot(true, nullptr, /*read_display_intervals=*/true);
   ui_monitor_drawn_frame = ImGui::GetFrameCount();
   ui::SetTheme(ui_theme_choice.load());
   ui_runtime_monitor_state.open = true;

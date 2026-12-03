@@ -2042,6 +2042,104 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     output.close();
     check(static_cast<bool>(output), "snapshot mesh metadata write failed");
     registry["captures"].push_back(entry);
+    if (fg_monitor_snapshot && scenario.language == 1) {
+      // Use the same production overlay fixture after capturing the AMD warm-up state.
+      namespace temporal_client = renodx::addons::dlss5::temporal_backend::client;
+      static struct {
+        IDXGISwapChain4* frontend = nullptr;
+        HWND window = nullptr;
+        uint64_t generation = 0;
+        unsigned intervals = 0, accepted = 0, mismatches = 0;
+      } calls;
+      constexpr uint64_t generation = 7;
+      const auto window = reinterpret_cast<HWND>(&fg_runtime->window);
+      calls = {.frontend = reinterpret_cast<IDXGISwapChain4*>(fg_runtime->output.swapchain),
+               .window = window, .generation = generation};
+      auto module = std::make_shared<temporal_client::Module>();
+      module->accepted_output_dxgi = +[](IDXGISwapChain4* frontend, HWND hwnd, uint64_t current, bool attached,
+                                         double* rate) noexcept {
+        ++calls.accepted;
+        if (frontend != calls.frontend || hwnd != nullptr || current != calls.generation || attached || rate == nullptr) {
+          ++calls.mismatches;
+          return false;
+        }
+        *rate = 73.;
+        return true;
+      };
+      module->read_display_intervals_dxgi = +[](IDXGISwapChain4* frontend, HWND hwnd, uint64_t current,
+                                               fixture_rate::DisplayIntervals* intervals) noexcept {
+        ++calls.intervals;
+        if (frontend != calls.frontend || hwnd != calls.window || current != calls.generation || intervals == nullptr) {
+          ++calls.mismatches;
+          return;
+        }
+        *intervals = {.samples = 12, .p50_ms = 5., .p95_ms = 17.};
+      };
+      std::shared_ptr<temporal_client::Module> saved_module;
+      {
+        std::unique_lock lock(temporal_client::modules.mutex);
+        saved_module = std::exchange(temporal_client::modules.current, std::move(module));
+      }
+      const auto owner_key = reinterpret_cast<const void*>(fg_runtime->output.swapchain);
+      fg_panel::Runtime saved_owner;
+      uint64_t saved_generation = 0;
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& stream = runtime::present_streams.at(owner_key);
+        saved_owner = stream.temporal_fg_ui;
+        saved_generation = std::exchange(stream.temporal_fg_cadence.application_generation, generation);
+        stream.temporal_fg_ui.owner = fg_panel::Owner::NEXUS_XEFG;
+        stream.temporal_fg_ui.installed_engine = fg_panel::Engine::INTEL_XEFG;
+      }
+      const auto saved_page = runtime::ui_menu_page;
+      const auto saved_window = std::exchange(fg_runtime->window, window);
+      const auto saved_monitor_state = runtime::ui_runtime_monitor_state;
+      const auto* saved_monitor_view = runtime::ui_monitor_view;
+      const bool saved_monitor_requested = runtime::monitor_requested.exchange(false);
+      const bool saved_hud_fixture = std::exchange(independent_hud_fixture, false);
+      const auto check_accepted = [&] {
+        const auto& monitor = runtime::monitor_snapshot.monitor;
+        check(std::exchange(calls.accepted, 0u) > 0 && monitor.output_rates.accepted_output_fps == 73.
+                  && monitor.summary.fps == "73" && std::string_view(monitor.summary.fps_tip) == "Submitted FPS",
+              "visible UI routes keep the independent accepted FPS on its existing submission source");
+      };
+      for (const auto page : {fg_panel::Page::QUALITY, fg_panel::Page::MULTIPASS}) {
+        runtime::ui_menu_page = static_cast<int>(page);
+        settle();
+        check(calls.intervals == 0, "Home Quality and Multi-Pass do not renew display intervals with F11 hidden");
+        check_accepted();
+      }
+      runtime::ui_menu_page = static_cast<int>(fg_panel::Page::FRAME_GENERATION);
+      settle();
+      check(std::exchange(calls.intervals, 0u) > 0, "Home Frame generation renews display intervals with F11 hidden");
+      check_accepted();
+
+      independent_hud_fixture = true;
+      runtime::monitor_requested = true;
+      settle();
+      const auto& intervals = runtime::monitor_snapshot.monitor.output_rates.displayed_intervals;
+      check(calls.intervals > 0 && intervals && intervals->samples == 12
+                && intervals->p50_ms == 5. && intervals->p95_ms == 17. && calls.mismatches == 0,
+            "passive F11 renews and reads intervals for the exact attached frontend, window and generation");
+      check_accepted();
+
+      runtime::monitor_requested = saved_monitor_requested;
+      independent_hud_fixture = saved_hud_fixture;
+      runtime::ui_runtime_monitor_state = saved_monitor_state;
+      runtime::ui_monitor_view = saved_monitor_view;
+      runtime::ui_menu_page = saved_page;
+      fg_runtime->window = saved_window;
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& stream = runtime::present_streams.at(owner_key);
+        stream.temporal_fg_ui = saved_owner;
+        stream.temporal_fg_cadence.application_generation = saved_generation;
+      }
+      {
+        std::unique_lock lock(temporal_client::modules.mutex);
+        temporal_client::modules.current = std::move(saved_module);
+      }
+    }
     if (scenario.action.starts_with("slot-") || scenario.action == "official-context") {
       profile::state = profile_state_before;
       profile::active = -1;
