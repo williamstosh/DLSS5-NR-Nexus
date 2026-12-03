@@ -249,7 +249,7 @@
       "state": "ready",
       "intent": ["NRIndependentXeFGPresentPacing"],
       "commands": [],
-      "producer": "The ordinary loader defaults to the standard Intel presenter and reads the optional window-creation preference.",
+      "producer": "The ordinary loader reads the saved Intel pacing preference for the next standalone window creation.",
       "consumer": "Compatible standalone XeSS-FG 2x DX11 and DX12 windows use a bounded SDK staging ring. Their application waitable and SDK capacity signals follow their respective physical chain and staging slots.",
       "success": "SDK admission transfers the slot to a FIFO and orders its GPU handoff. An output batch shares a source clock. The worker overlaps the transfer with optional timing and submits one physical DXGI Present on the transfer queue. The staging slot becomes writable after copy retirement.",
       "refusal": "A busy nonblocking request leaves the SDK slot untouched. Display-paced output and ring pressure bypass optional timing. A failed physical Present is recorded against its accepted output and a failed chain rejects new admissions.",
@@ -261,7 +261,9 @@
         ["temporal/standalone_xefg_output.hpp", "void Run() noexcept"],
         ["temporal/standalone_xefg_staged_output.hpp", "HRESULT Admit("],
         ["temporal/standalone_xefg_staged_output.hpp", "void RefreshCapacity() noexcept"],
-        ["temporal/standalone_xefg_pacing_policy.hpp", "void ObserveSource("]
+        ["temporal/standalone_xefg_pacing_policy.hpp", "void ObserveSource("],
+        ["temporal/display_cadence_dxgi.hpp", "RenewIntervals(HWND window, uint64_t generation)"],
+        ["ui/runtime_monitor.hpp", "void DrawDisplayedFrameIntervals("]
       ],
       "cases": [
         {

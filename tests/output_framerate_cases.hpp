@@ -160,6 +160,67 @@ void RunOutputFramerateCases(const Check& check) {
         "a true paired clock rollback revokes existing display FPS");
   }
   {
+    rate::NativeDisplayCadence display;
+    constexpr int64_t qpc_hz = 1'000'000'000, ms = 1'000'000;
+    const auto observe = [&](uint32_t present, uint32_t refresh, int64_t offset, uint32_t clock_refresh_delta = 0) {
+      const auto qpc = start + offset * ms;
+      display.Observe({present, refresh, refresh + clock_refresh_delta, qpc}, qpc + 1, qpc_hz);
+    };
+    observe(1, 1, 0);
+    check(!display.ReadIntervals(start, qpc_hz), "one displayed image cannot measure an interval");
+    observe(2, 2, 4);
+    observe(2, 2, 8, 1);
+    observe(3, 3, 14);
+    observe(4, 4, 20);
+    observe(5, 5, 40);
+    const auto first = display.ReadIntervals(start + 40 * ms, qpc_hz);
+    check(first && first->samples == 4 && first->p50_ms == 6. && first->p95_ms == 20.,
+        "display intervals use matched timestamps and ignore repeated polling of the same image");
+
+    observe(6, 6, 40);
+    observe(7, 7, 50);
+    observe(8, 8, 60);
+    observe(9, 9, 65, 1);
+    observe(10, 10, 70);
+    observe(11, 11, 75);
+    observe(13, 13, 100);
+    observe(14, 14, 110);
+    display.Observe({}, 0, qpc_hz);
+    observe(15, 15, 115);
+    observe(16, 16, 119);
+    const auto recovered = display.ReadIntervals(start + 119 * ms, qpc_hz);
+    check(recovered && recovered->samples == 8 && recovered->p50_ms == 6. && recovered->p95_ms == 20.,
+        "aliases, missing IDs, unmatched clocks and absent observations break interval adjacency");
+    check(!display.ReadIntervals(start + 119 * ms + rate::PresenterCadence::STALE_NS + 1, qpc_hz),
+        "rereading a displayed interval snapshot never renews its age");
+    observe(1, 1, 130);
+    check(!display.ReadIntervals(start + 130 * ms, qpc_hz), "counter rollback discards interval history");
+    observe(2, 2, 134);
+    display = {};
+    check(!display.ReadIntervals(start + 134 * ms, qpc_hz), "a new display binding or disjoint has no prior intervals");
+  }
+  {
+    rate::NativeDisplayCadence display;
+    constexpr int64_t qpc_hz = 1'000'000'000, ms = 1'000'000;
+    for (uint32_t i = 1; i <= 3; ++i) {
+      const auto qpc = start + static_cast<int64_t>(i - 1) * 300 * ms;
+      display.Observe({i, i, i, qpc}, qpc, qpc_hz);
+    }
+    const auto recent = display.ReadIntervals(start + 1200 * ms, qpc_hz);
+    check(recent && recent->samples == 1 && recent->p95_ms == 300.,
+        "both endpoints must lie inside the recent interval horizon");
+
+    constexpr uint32_t total = static_cast<uint32_t>(rate::NativeDisplayCadence::INTERVAL_CAPACITY) + 10;
+    display = {};
+    for (uint32_t i = 1; i <= total; ++i) {
+      const auto qpc = start + static_cast<int64_t>(i) * 2 * ms;
+      display.Observe({i, i, i, qpc}, qpc, qpc_hz);
+    }
+    const auto bounded = display.ReadIntervals(start + total * 2 * ms, qpc_hz);
+    check(bounded && bounded->samples == rate::NativeDisplayCadence::INTERVAL_CAPACITY && bounded->p50_ms == 2.,
+        "display interval storage retains a bounded number of recent pairs");
+  }
+  {
     constexpr int64_t lag = 100'000'000;
     const rate::OutputIdentity output{.swapchain = 1, .device = 2, .view = 3, .generation = 4};
     rate::MonitorPresenterSample sample{.output = output, .configuration = 7, .read_ns = start};

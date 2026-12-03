@@ -187,10 +187,18 @@ struct NativeDisplayStamp {
   int64_t clock_qpc = 0;
 };
 
+struct DisplayIntervals {
+  size_t samples = 0;
+  double p50_ms = 0.;
+  double p95_ms = 0.;
+};
+
 // DXGI reports the last displayed present ID and the scheduler's last clock
 // sample separately. The QPC belongs to this displayed ID only when the
 // refresh IDs match. Missing presents cannot be filled with submitted IDs.
 struct NativeDisplayCadence {
+  static constexpr int64_t INTERVAL_HORIZON_NS = 1'000'000'000;
+  static constexpr size_t INTERVAL_CAPACITY = 256;
   PresenterCadence::Counter samples;
   uint32_t last_present = 0, last_refresh = 0;
 
@@ -211,6 +219,7 @@ struct NativeDisplayCadence {
       // No matched clock for this image. Break the interval, but do not revoke
       // the last complete sample or refresh its timestamp.
       samples.anchor_ns = 0;
+      interval_endpoint_ns_ = 0;
       return;
     }
 
@@ -226,12 +235,20 @@ struct NativeDisplayCadence {
     // describe the same display instant. Observe its ordinal for continuity,
     // but neither count it as a timed frame nor discard complete samples.
     if (last_refresh != 0 && (frame.display_refresh == last_refresh || time_ns == samples.latest_ns)) {
+      interval_endpoint_ns_ = 0;
       if (skipped || frame.display_refresh != last_refresh || time_ns != samples.latest_ns) {
         samples.anchor_ns = 0;
       }
       return;
     }
 
+    if (!skipped && interval_endpoint_ns_ > 0 && time_ns > interval_endpoint_ns_
+        && time_ns - interval_endpoint_ns_ <= INTERVAL_HORIZON_NS) {
+      intervals_[interval_tail_] = {.begin_ns = interval_endpoint_ns_, .end_ns = time_ns};
+      interval_tail_ = (interval_tail_ + 1) % intervals_.size();
+      interval_size_ = std::min(interval_size_ + 1, intervals_.size());
+    }
+    interval_endpoint_ns_ = time_ns;
     last_refresh = frame.display_refresh;
     if (samples.anchor_ns == 0 || skipped) {
       samples.anchor = samples.latest = 0;
@@ -244,6 +261,38 @@ struct NativeDisplayCadence {
   double Read(int64_t now_qpc, int64_t frequency) const {
     return samples.Read(ClockNs(now_qpc, frequency));
   }
+
+  int64_t LatestIntervalNs() const {
+    if (interval_size_ == 0) return 0;
+    return intervals_[(interval_tail_ + intervals_.size() - 1) % intervals_.size()].end_ns;
+  }
+
+  // Called by the observer, away from the UI and presentation threads.
+  std::optional<DisplayIntervals> ReadIntervals(int64_t now_qpc, int64_t frequency) const {
+    const auto latest_ns = LatestIntervalNs();
+    const auto now_ns = ClockNs(now_qpc, frequency);
+    if (latest_ns == 0 || now_ns < latest_ns || now_ns - latest_ns > PresenterCadence::STALE_NS) return {};
+    std::array<int64_t, INTERVAL_CAPACITY> durations;
+    size_t count = 0;
+    for (size_t offset = 1; offset <= interval_size_; ++offset) {
+      const auto& interval = intervals_[(interval_tail_ + intervals_.size() - offset) % intervals_.size()];
+      if (now_ns - interval.begin_ns > INTERVAL_HORIZON_NS) break;
+      durations[count++] = interval.end_ns - interval.begin_ns;
+    }
+    if (count == 0) return {};
+    std::sort(durations.begin(), durations.begin() + count);
+    return DisplayIntervals{.samples = count, .p50_ms = durations[(50 * count - 1) / 100] / 1'000'000.,
+                            .p95_ms = durations[(95 * count - 1) / 100] / 1'000'000.};
+  }
+
+ private:
+  struct Interval {
+    int64_t begin_ns = 0;
+    int64_t end_ns = 0;
+  };
+  std::array<Interval, INTERVAL_CAPACITY> intervals_{};
+  size_t interval_tail_ = 0, interval_size_ = 0;
+  int64_t interval_endpoint_ns_ = 0;
 };
 
 struct OutputIdentity {

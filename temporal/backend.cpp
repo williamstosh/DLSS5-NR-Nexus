@@ -427,6 +427,31 @@ extern "C" __declspec(dllexport) double NexusTemporalReadDisplayedRateDxgi(
   return NexusTemporalReadDisplayedSampleDxgi(frontend, window, generation, nullptr);
 }
 
+extern "C" __declspec(dllexport) void NexusTemporalReadDisplayIntervalsDxgi(
+    IDXGISwapChain4* frontend, HWND window, uint64_t generation,
+    renodx::addons::dlss5::output_framerate::DisplayIntervals* intervals) noexcept {
+  namespace dxgi = renodx::addons::dlss5::temporal_dxgi;
+  namespace dx11 = backend::dx11_frontend;
+  if (intervals == nullptr) return;
+  *intervals = {};
+  if (frontend == nullptr || window == nullptr || generation == 0) return;
+  try {
+    {
+      std::shared_lock lock(dx11::frontends_mutex);
+      if (dx11::frontends.contains(frontend)) {
+        *intervals = static_cast<dx11::Frontend*>(frontend)->ReadDisplayIntervals(window, generation);
+        return;
+      }
+    }
+    auto& registry = dxgi::frontend_registry;
+    std::shared_lock lock(registry.mutex);
+    if (std::find(registry.objects.begin(), registry.objects.end(), frontend) != registry.objects.end()) {
+      *intervals = static_cast<dxgi::FrontendDx12*>(frontend)->ReadDisplayIntervals(window, generation);
+    }
+  } catch (...) {
+  }
+}
+
 extern "C" __declspec(dllexport) void NexusTemporalRetainFrontendModule() noexcept {
   // Virtual COM calls can outlive a ReShade add-on registration. Keep one
   // reference to the module that implements them; individual windows still

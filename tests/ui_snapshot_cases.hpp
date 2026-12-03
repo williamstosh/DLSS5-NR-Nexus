@@ -1170,6 +1170,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       fit_settings_page();
       check(shows(ui::Tr("Intel XeSS-FG generated frames")) && shows(ui::Tr("XeLL output FPS limit")) && shows(ui::Tr("FG engine")),
             "a saved Intel engine exposes its controls when Nexus owns frame generation");
+      check(shows(ui::Tr("If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game.")),
+            "the XeSS-FG pacing guidance is visible without a tooltip");
       const auto window = reinterpret_cast<const void*>(fg_runtime->output.swapchain);
       fg_panel::Runtime previous;
       {

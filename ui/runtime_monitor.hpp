@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 
+#include "../output_framerate.hpp"
 #include "widgets.hpp"
 #include "recent_health.hpp"
 #include "monitor_history.hpp"
@@ -58,7 +59,18 @@ struct MonitorOutputRates {
   double sdk_estimate = 0.;
   double accepted_multiplier = 0.;
   bool independent_attached = false;
+  std::optional<output_framerate::DisplayIntervals> displayed_intervals;
 };
+
+inline void DrawDisplayedFrameIntervals(const output_framerate::DisplayIntervals& intervals) {
+  RowLabel("Displayed frame intervals");
+  if (intervals.samples == 0) {
+    ImGui::TextWrapped("%s", Tr("No confirmed display intervals"));
+  } else {
+    ImGui::TextWrapped(Tr("P50 %.1f ms / P95 %.1f ms (%u samples)"),
+                       intervals.p50_ms, intervals.p95_ms, static_cast<unsigned>(intervals.samples));
+  }
+}
 
 struct MonitorInputs {
   StatusCard card;
@@ -451,6 +463,9 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       metric("NR GPU", inputs.summary.gpu, inputs.summary.gpu_tip);
       metric("FG", inputs.summary.fg, inputs.summary.fg_tip.c_str());
       ImGui::EndTable();
+    }
+    if (inputs.output_rates.displayed_intervals) {
+      DrawDisplayedFrameIntervals(*inputs.output_rates.displayed_intervals);
     }
     const auto field = [](const char* label, const std::string& value) {
       ImGui::TextWrapped("%s: %s", Tr(label), value.empty() ? Tr("Pending confirmation") : value.c_str());

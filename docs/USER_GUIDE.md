@@ -114,6 +114,8 @@ The Intel engine needs compatible camera and motion inputs for the current game 
 
 The **F11** monitor keeps one **Game FPS** readout. When Nexus independent frame generation owns the window, it shows the rate of base and generated frames accepted by that presentation chain. It does not measure the screen refresh rate. It shows a dash while waiting for an accepted-rate sample and 0 when the presentation chain is still readable but accepts no frames. Other routes keep the existing FPS display.
 
+With Nexus independent XeSS-FG active, **F11** and **Frame generation** also show **Displayed frame intervals**. The P50 and P95 reflect recent adjacent frames whose display timestamps Windows confirmed. Both base and generated frames contribute to the sample count. The reading is available while the relevant panel is open and enough display feedback is available.
+
 <a id="en-multipass"></a>
 #### Multi-Pass: combine up to four passes
 
@@ -756,6 +758,8 @@ Intel 引擎需要与当前游戏帧匹配的相机和运动输入。仅缺深�
 **AMD FSR 帧节奏**调节 Nexus 自有 FSR 的出画时机。Vulkan 可调**帧节奏预留时间**（默认 **0.1 毫秒**，可调 0–1）和**帧节奏波动系数**（默认 **0.1**，可调 0–1）。DX11 和 DX12 另可调**允许混合休眠**（默认关）、**混合忙等**（默认 2 个计时器单位，可调 0–10，启用混合休眠后生效）、**通过栅栏事件等待**（默认关）。FSR 运行中修改，待它停止后应用。关闭再开启，或按窗口要求重启游戏，然后查看是否**已应用于当前窗口**。
 
 **F11** 只有一个**游戏帧率**读数。Nexus 独立补帧接管窗口时，显示该呈现链实际接受的基础帧和插帧速率，不是屏幕实显帧率。等待取数时显示横线；呈现链仍可取数但没有接受新帧时显示 0。其他路径的帧率显示不变。
+
+Nexus 独立 XeSS-FG 生效时，**F11** 和**补帧**页还会显示**实显帧间隔**。P50 和 P95 来自最近有 Windows 出屏时间反馈的相邻帧，样本包含基础帧和生成帧。打开相应面板且取得有效反馈时才显示读数。
 
 <a id="zh-multipass"></a>
 #### 叠层：组合最多四层

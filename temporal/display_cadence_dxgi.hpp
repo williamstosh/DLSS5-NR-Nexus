@@ -30,6 +30,7 @@ class VisibleDisplayCadence {
     std::unique_lock lock(mutex_);
     if (accepted_mode_ || chain_ != chain || window_ != window || generation_ != generation || now >= deadline_) {
       cadence_ = {};
+      ++binding_;
     }
     chain_ = chain;
     window_ = window;
@@ -52,6 +53,8 @@ class VisibleDisplayCadence {
     std::unique_lock lock(mutex_);
     if (!accepted_mode_ || chain_ != chain || window_ != window || generation_ != generation || !attached) {
       accepted_ = {};
+      interval_deadline_ = {};
+      interval_snapshot_.reset();
       ++binding_;
     }
     accepted_mode_ = true;
@@ -71,11 +74,31 @@ class VisibleDisplayCadence {
     return accepted_.Read(now);
   }
 
+  std::optional<output_framerate::DisplayIntervals> RenewIntervals(HWND window, uint64_t generation) {
+    std::unique_lock lock(mutex_);
+    if (!accepted_mode_ || chain_ == nullptr || window == nullptr || window_ != window || generation_ != generation) return {};
+    const auto now = Clock::now();
+    if (now >= interval_deadline_) {
+      interval_snapshot_.reset();
+      ++interval_lease_;
+      wake_.notify_one();
+    }
+    interval_deadline_ = now + std::chrono::milliseconds(350);
+    if (!interval_snapshot_) return {};
+    LARGE_INTEGER qpc{};
+    if (!QueryPerformanceCounter(&qpc)) return {};
+    const auto now_ns = output_framerate::NativeDisplayCadence::ClockNs(qpc.QuadPart, frequency_);
+    if (now_ns < interval_end_ns_ || now_ns - interval_end_ns_ > output_framerate::PresenterCadence::STALE_NS) return {};
+    return interval_snapshot_;
+  }
+
   void ClearAccepted() {
     std::unique_lock lock(mutex_);
     if (!accepted_mode_) return;
     accepted_ = {};
     chain_ = nullptr;
+    interval_deadline_ = {};
+    interval_snapshot_.reset();
     ++binding_;
   }
 
@@ -93,49 +116,105 @@ class VisibleDisplayCadence {
 
  private:
   void Observe(std::stop_token stop) {
+    SetThreadDescription(GetCurrentThread(), L"Nexus display feedback");
     LARGE_INTEGER frequency{};
     if (!QueryPerformanceFrequency(&frequency)) return;
     auto timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                         TIMER_MODIFY_STATE | SYNCHRONIZE);
+    output_framerate::NativeDisplayCadence intervals;
+    uint64_t sampled_accepted_binding = 0;
+    uint64_t sampled_interval_binding = 0, sampled_interval_lease = 0;
+    Clock::time_point next_accepted{}, next_summary{};
     std::unique_lock lock(mutex_);
     frequency_ = frequency.QuadPart;
     while (!stop.stop_requested()) {
       wake_.wait(lock, [&] { return stop.stop_requested() || (chain_ != nullptr && (accepted_mode_ || Clock::now() < deadline_)); });
       if (stop.stop_requested()) break;
+      const auto started = Clock::now();
+      const bool accepted = accepted_mode_;
+      const bool sample_intervals = accepted && started < interval_deadline_;
+      const bool sample_accepted = accepted && (sampled_accepted_binding != binding_ || started >= next_accepted);
+      if (accepted && !sample_intervals && !sample_accepted) {
+        // Keep the accepted-only observer asleep between its existing polls.
+        lock.unlock();
+        std::this_thread::sleep_until(next_accepted);
+        lock.lock();
+        continue;
+      }
       auto* const chain = chain_;
       const auto window = window_;
       const auto generation = generation_;
       const auto binding = binding_;
-      const bool accepted = accepted_mode_;
+      const auto interval_lease = interval_lease_;
       lock.unlock();
-      DXGI_FRAME_STATISTICS stats{};
+
       UINT ordinal = 0;
-      const auto observed = (accepted ? chain->GetLastPresentCount(&ordinal)
-          : GetForegroundWindow() == window ? chain->GetFrameStatistics(&stats) : DXGI_STATUS_OCCLUDED);
-      const auto observed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
-      LARGE_INTEGER now{};
-      const bool have_clock = QueryPerformanceCounter(&now);
+      HRESULT accepted_result = E_FAIL;
+      int64_t accepted_ns = 0;
+      if (sample_accepted) {
+        accepted_result = chain->GetLastPresentCount(&ordinal);
+        const auto returned = Clock::now();
+        accepted_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(returned.time_since_epoch()).count();
+        sampled_accepted_binding = binding;
+        next_accepted = returned + std::chrono::milliseconds(40);
+      }
+      DXGI_FRAME_STATISTICS stats{};
+      HRESULT observed = E_FAIL;
+      LARGE_INTEGER qpc{};
+      bool have_clock = false;
+      if (!accepted || sample_intervals) {
+        observed = (GetForegroundWindow() == window ? chain->GetFrameStatistics(&stats) : DXGI_STATUS_OCCLUDED);
+        have_clock = QueryPerformanceCounter(&qpc) != FALSE;
+      }
+      const output_framerate::NativeDisplayStamp stamp{
+          .present = stats.PresentCount, .display_refresh = stats.PresentRefreshCount,
+          .clock_refresh = stats.SyncRefreshCount, .clock_qpc = stats.SyncQPCTime.QuadPart};
+      std::optional<output_framerate::DisplayIntervals> snapshot;
+      bool publish = false;
+      if (sample_intervals) {
+        if (sampled_interval_binding != binding || sampled_interval_lease != interval_lease) {
+          intervals = {};
+          next_summary = {};
+          sampled_interval_binding = binding;
+          sampled_interval_lease = interval_lease;
+        }
+        if (observed == S_OK && have_clock) {
+          intervals.Observe(stamp, qpc.QuadPart, frequency.QuadPart);
+        } else {
+          intervals = {};
+        }
+        if (intervals.LatestIntervalNs() == 0) {
+          // Disjoint, occlusion and counter resets withdraw any cached summary now.
+          publish = true;
+          next_summary = {};
+        } else if (started >= next_summary) {
+          snapshot = intervals.ReadIntervals(qpc.QuadPart, frequency.QuadPart);
+          publish = true;
+          next_summary = started + std::chrono::milliseconds(100);
+        }
+      }
       lock.lock();
       if (chain == chain_ && generation == generation_ && window == window_ && binding == binding_
           && accepted == accepted_mode_) {
         if (accepted) {
-          if (observed == S_OK) accepted_.Observe(ordinal, observed_ns);
+          if (sample_accepted && accepted_result == S_OK) accepted_.Observe(ordinal, accepted_ns);
+          if (publish && interval_lease == interval_lease_ && Clock::now() < interval_deadline_) {
+            interval_snapshot_ = snapshot;
+            interval_end_ns_ = intervals.LatestIntervalNs();
+          }
         } else if (observed == S_OK && have_clock) {
-          cadence_.Observe({.present = stats.PresentCount, .display_refresh = stats.PresentRefreshCount,
-                            .clock_refresh = stats.SyncRefreshCount, .clock_qpc = stats.SyncQPCTime.QuadPart},
-                           now.QuadPart, frequency_);
+          cadence_.Observe(stamp, qpc.QuadPart, frequency_);
         } else if (observed == DXGI_STATUS_OCCLUDED || observed == DXGI_ERROR_FRAME_STATISTICS_DISJOINT) {
           cadence_ = {};
         } else {
           cadence_.Observe({}, 0, frequency_);
         }
       }
+      if (accepted && !sample_intervals) continue;
       lock.unlock();
       LARGE_INTEGER interval{};
       interval.QuadPart = -20'000;  // This timer changes no system or presenter timing.
-      if (accepted) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
-      } else if (timer == nullptr || !SetWaitableTimer(timer, &interval, 0, nullptr, nullptr, FALSE)) {
+      if (timer == nullptr || !SetWaitableTimer(timer, &interval, 0, nullptr, nullptr, FALSE)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
       } else {
         WaitForSingleObject(timer, 8);
@@ -156,6 +235,10 @@ class VisibleDisplayCadence {
   uint64_t generation_ = 0;
   int64_t frequency_ = 0;
   Clock::time_point deadline_{};
+  Clock::time_point interval_deadline_{};
+  uint64_t interval_lease_ = 0;
+  int64_t interval_end_ns_ = 0;
+  std::optional<output_framerate::DisplayIntervals> interval_snapshot_;
   std::jthread thread_;
 };
 

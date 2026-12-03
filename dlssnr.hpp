@@ -34241,6 +34241,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;
   panel::Runtime actual;
   double submitted_fps = 0., displayed_fps = 0.;
+  uintptr_t xefg_frontend = 0;
+  uint64_t xefg_generation = 0;
   std::optional<temporal_backend::standalone_xefg_present::Diagnostics> intel;
   std::optional<temporal_backend::ffx_pacing::Receipt> ffx;
   const auto output = MatchRuntimeOutput(runtime);
@@ -34281,6 +34283,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         const auto& cadence = entry->second.temporal_fg_cadence;
         submitted_fps = cadence.submitted.Read(now);
         displayed_fps = cadence.displayed.Read(now);
+        if (actual.owner == panel::Owner::NEXUS_XEFG) {
+          xefg_frontend = entry->second.temporal_registered_frontend;
+          xefg_generation = cadence.application_generation;
+        }
         intel = entry->second.temporal_xefg_ui;
         ffx = entry->second.temporal_ffx_pacing;
         const auto external_at = entry->second.temporal_external_input_ns;
@@ -34355,6 +34361,12 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ToggleSetting(text, kSetXeFGPresentPacing, "XeSS-FG pacing (experimental)",
         "Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. "
         "If unavailable, standard XeSS-FG presentation is used.");
+    ImGui::TextWrapped("%s", ui::Tr(
+        "If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game."));
+    if (actual.owner == panel::Owner::NEXUS_XEFG && runtime != nullptr) {
+      ui::DrawDisplayedFrameIntervals(temporal_backend::client::ReadDisplayIntervalsDxgi(
+          xefg_frontend, static_cast<HWND>(runtime->get_hwnd()), xefg_generation));
+    }
     const bool limiter_available = intel && intel->settings.xell_limiter_available;
     ui::RowLabel("XeLL output FPS limit",
                  "Caps base and generated frames together. Zero adds no cap.");

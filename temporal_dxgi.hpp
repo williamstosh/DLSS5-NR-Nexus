@@ -450,6 +450,10 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     return display_cadence.Renew(swapchain.Get(), window, application_generation, sample_age_ns);
   }
 
+  output_framerate::DisplayIntervals ReadDisplayIntervals(HWND window, uint64_t application_generation) {
+    return display_cadence.RenewIntervals(window, application_generation).value_or(output_framerate::DisplayIntervals{});
+  }
+
   backend::ffx_pacing::Result ApplyFfxPacing(uint64_t application_generation,
                                              const backend::ffx_pacing::Settings& settings,
                                              backend::ffx_pacing::Receipt* receipt) {

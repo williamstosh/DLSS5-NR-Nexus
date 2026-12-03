@@ -73,6 +73,7 @@ struct MonitorCadence {
   uint64_t fps_output_serial = 0;
   output_framerate::MonitorPresenterSample independent_rates;
   uintptr_t independent_frontend = 0;
+  bool independent_xefg = false;
   output_framerate::OutputIdentity headline_output;
   uint64_t headline_generation = 0;
   int64_t headline_sampled_ns = 0;
@@ -482,6 +483,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   if (!output || cadence.independent_rates.output != output) {
     cadence.independent_rates = {};
     cadence.independent_frontend = 0;
+    cadence.independent_xefg = false;
   }
   if (owner != nullptr) {
     const auto* device = owner->get_device();
@@ -504,9 +506,11 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
           if (stream != present_streams.end() && stream->second.application_output == output && stream->second.temporal_fg_owner) {
             cadence.independent_rates = {.output = output, .cadence = stream->second.temporal_fg_cadence, .read_ns = now};
             cadence.independent_frontend = stream->second.temporal_registered_frontend;
+            cadence.independent_xefg = stream->second.temporal_fg_ui.owner == ui::independent_fg_panel::Owner::NEXUS_XEFG;
           } else {
             cadence.independent_rates = {};
             cadence.independent_frontend = 0;
+            cadence.independent_xefg = false;
           }
         }
       }
@@ -529,6 +533,14 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
             && module->accepted_output_dxgi(reinterpret_cast<IDXGISwapChain4*>(cadence.independent_frontend),
                 nullptr, native->application_generation, false, &rate)) {
           output_rates.accepted_output_fps = rate;
+        }
+        if (need_monitor && cadence.independent_xefg) {
+          output_framerate::DisplayIntervals intervals{};
+          if (module != nullptr && module->read_display_intervals_dxgi != nullptr) {
+            module->read_display_intervals_dxgi(reinterpret_cast<IDXGISwapChain4*>(cadence.independent_frontend),
+                static_cast<HWND>(owner->get_hwnd()), native->application_generation, &intervals);
+          }
+          output_rates.displayed_intervals = intervals;
         }
       }
     }

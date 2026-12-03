@@ -69,6 +69,7 @@ struct Module {
   temporal_dxgi::WindowFunctions window;
   bool (*accepted_output_dxgi)(IDXGISwapChain4*, HWND, uint64_t, bool, double*) noexcept = nullptr;
   double (*read_displayed_sample_dxgi)(IDXGISwapChain4*, HWND, uint64_t, int64_t*) noexcept = nullptr;
+  void (*read_display_intervals_dxgi)(IDXGISwapChain4*, HWND, uint64_t, output_framerate::DisplayIntervals*) noexcept = nullptr;
   ffx_pacing::Result (*apply_ffx_pacing_dxgi)(IDXGISwapChain4*, uint64_t, const ffx_pacing::Settings*, ffx_pacing::Receipt*) noexcept = nullptr;
   ffx_pacing::Result (*apply_ffx_pacing_vk)(void*, uint64_t, const ffx_pacing::Settings*, ffx_pacing::Receipt*) noexcept = nullptr;
   temporal_dxgi::CreateFrontendDx12Fn create_frontend12 = nullptr;
@@ -106,6 +107,20 @@ struct Modules {
   CompanionStatus status = CompanionStatus::NOT_CHECKED;
 };
 inline Modules modules;
+
+inline output_framerate::DisplayIntervals ReadDisplayIntervalsDxgi(uintptr_t frontend, HWND window, uint64_t generation) {
+  if (frontend == 0 || window == nullptr || generation == 0) return {};
+  std::shared_ptr<Module> module;
+  {
+    std::shared_lock lock(modules.mutex);
+    module = modules.current;
+  }
+  output_framerate::DisplayIntervals intervals{};
+  if (module != nullptr && module->read_display_intervals_dxgi != nullptr) {
+    module->read_display_intervals_dxgi(reinterpret_cast<IDXGISwapChain4*>(frontend), window, generation, &intervals);
+  }
+  return intervals;
+}
 
 // Called at device creation, outside the frame-recording path. The worker
 // loads its model; Record never searches files or starts a download.
@@ -190,6 +205,8 @@ inline void Load() {
   candidate->accepted_output_dxgi = reinterpret_cast<decltype(Module::accepted_output_dxgi)>(symbol("NexusTemporalAcceptedOutputDxgi"));
   candidate->read_displayed_sample_dxgi = reinterpret_cast<decltype(Module::read_displayed_sample_dxgi)>(
       symbol("NexusTemporalReadDisplayedSampleDxgi"));
+  candidate->read_display_intervals_dxgi = reinterpret_cast<decltype(Module::read_display_intervals_dxgi)>(
+      symbol("NexusTemporalReadDisplayIntervalsDxgi"));
   candidate->apply_ffx_pacing_dxgi = reinterpret_cast<decltype(Module::apply_ffx_pacing_dxgi)>(symbol("NexusTemporalApplyFfxPacingDxgi"));
   candidate->apply_ffx_pacing_vk = reinterpret_cast<decltype(Module::apply_ffx_pacing_vk)>(symbol("NexusTemporalApplyFfxPacingVulkan"));
   candidate->create_frontend11 = reinterpret_cast<CreateFrontendDx11Fn>(symbol("NexusTemporalCreateFrontendDx11"));

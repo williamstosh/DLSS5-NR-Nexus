@@ -650,6 +650,10 @@ class Frontend final : public IDXGISwapChain4 {
     return display_cadence.Renew(physical.Get(), window, application_generation, sample_age_ns);
   }
 
+  output_framerate::DisplayIntervals ReadDisplayIntervals(HWND window, uint64_t application_generation) {
+    return display_cadence.RenewIntervals(window, application_generation).value_or(output_framerate::DisplayIntervals{});
+  }
+
   void ClearAcceptedOutput() { display_cadence.ClearAccepted(); }
 
   void ConfigureCallbacks(const Dx11Callbacks& information) {
