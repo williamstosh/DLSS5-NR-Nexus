@@ -107,6 +107,15 @@ void Run(Check check) {
   check(policy.Assign(500).source_entry == 0, "an old unused stamp expires after a source stall");
 
   start_stable();
+  const auto early_head = policy.Assign(305, 300);
+  const auto early_follow = policy.Assign(306, 300);
+  check(policy.Schedule(early_head, 0, 326, true) == 326 && policy.BatchBase() == 300,
+        "a batch without a completed GPU observation can send its head using the CPU source");
+  policy.OnSent(326, true, false);
+  check(policy.Schedule(early_follow, 329, 330, true) == 351 && policy.BatchBase() == 300,
+        "an observation arriving after the first send leaves the same batch anchor and minimum gap");
+
+  start_stable();
   const auto measured = policy.Assign(301);
   policy.Returned(measured.batch, 303);
   const auto measured_second = policy.Assign(304);

@@ -67,7 +67,6 @@ class Timing : public std::enable_shared_from_this<Timing> {
         || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&source_fence_)))) return;
     source_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (source_event_ == nullptr) return;
-    source_progress_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     source_wait_ = CreateThreadpoolWait(
         +[](PTP_CALLBACK_INSTANCE, void* context, PTP_WAIT, TP_WAIT_RESULT) {
           auto& timing = *static_cast<Timing*>(context);
@@ -91,7 +90,6 @@ class Timing : public std::enable_shared_from_this<Timing> {
         source_fence_->SetEventOnCompletion(next_source_signal_, nullptr);
       }
     }
-    if (source_progress_ != nullptr) CloseHandle(source_progress_);
     if (source_event_ != nullptr) CloseHandle(source_event_);
     if (timer_ != nullptr) CloseHandle(timer_);
     if (cancel_ != nullptr) CloseHandle(cancel_);
@@ -182,31 +180,6 @@ class Timing : public std::enable_shared_from_this<Timing> {
     return true;
   }
 
-  // Resolve the observed source clock once at the batch head. The worker
-  // can already hold the output when the application's queued fence fires.
-  void AwaitSource(const Arrival& arrival) noexcept {
-    if (source_progress_ == nullptr || source_wait_ == nullptr || arrival.slot.source_entry <= 0) return;
-    const auto max_wait = frequency_ / 20;
-    const auto min_wait = frequency_ / 250;
-    const auto source_wait = (arrival.slot.step < max_wait / 4 ? arrival.slot.step * 4 : max_wait);
-    const auto deadline = OutputQpc() + (source_wait < min_wait ? min_wait : source_wait);
-    const HANDLE events[]{cancel_, source_progress_};
-    for (;;) {
-      {
-        std::unique_lock lock(mutex_);
-        if (generation_ != arrival.generation || !eligible_ || output_changes_ != 0) return;
-        RefreshSources();
-        const auto* stamp = FindSource(arrival.slot.source_entry);
-        if (stamp == nullptr || stamp->fence == 0 || stamp->ready != 0) return;
-        ResetEvent(source_progress_);
-      }
-      const auto remaining = deadline - OutputQpc();
-      if (remaining <= 0) return;
-      const auto timeout_ms = static_cast<DWORD>((remaining * 1000 + frequency_ - 1) / frequency_);
-      if (WaitForMultipleObjects(2, events, FALSE, timeout_ms) != WAIT_OBJECT_0 + 1) return;
-    }
-  }
-
   ReleaseTime Schedule(const Arrival& arrival, int64_t now, bool paced) noexcept {
     std::unique_lock lock(mutex_);
     if (generation_ != arrival.generation || !eligible_ || output_changes_ != 0 || !paced
@@ -219,6 +192,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
     if (source_wait_ != nullptr) {
       RefreshSources();
     }
+    // Source timing is optional; the staged read has its own GPU fence.
     const auto* stamp = FindSource(arrival.slot.source_entry);
     const auto gpu_ready = (stamp != nullptr ? stamp->ready : 0);
     const auto target = policy_.Schedule(arrival.slot, gpu_ready, now, true);
@@ -281,14 +255,11 @@ class Timing : public std::enable_shared_from_this<Timing> {
     const auto completed = source_fence_->GetCompletedValue();
     if (completed == UINT64_MAX) return;
     const auto observed = OutputQpc();
-    bool advanced = false;
     for (auto& stamp : sources_) {
       if (stamp.fence != 0 && stamp.fence <= completed && stamp.ready == 0) {
         stamp.ready = observed;
-        advanced = true;
       }
     }
-    if (advanced && source_progress_ != nullptr) SetEvent(source_progress_);
     if (completed < next_source_signal_ && !armed_source_) {
       SetThreadpoolWait(source_wait_, source_event_, nullptr);
       armed_source_ = SUCCEEDED(source_fence_->SetEventOnCompletion(completed + 1, source_event_));
@@ -308,7 +279,6 @@ class Timing : public std::enable_shared_from_this<Timing> {
   uint64_t next_source_signal_ = 0;
   uint64_t generation_ = 1;
   HANDLE source_event_ = nullptr;
-  HANDLE source_progress_ = nullptr;
   PTP_WAIT source_wait_ = nullptr;
   HANDLE cancel_ = nullptr;
   HANDLE timer_ = nullptr;
@@ -711,8 +681,6 @@ class SwapChain final : public IDXGISwapChain4 {
 
   void Run() noexcept {
     SetThreadDescription(GetCurrentThread(), L"Nexus XeFG output");
-    uint64_t last_batch = 0;
-    uint64_t last_generation = 0;
     for (;;) {
       Output item;
       {
@@ -738,11 +706,6 @@ class SwapChain final : public IDXGISwapChain4 {
       if (SUCCEEDED(result)) {
         std::unique_lock lock(work_mutex_);
         can_pace = !stopping_ && !capacity_pressure_ && !item.display_paced && timing_->BeginRelease(item.arrival);
-      }
-      if (can_pace && (last_batch != item.arrival.slot.batch || last_generation != item.arrival.generation)) {
-        timing_->AwaitSource(item.arrival);
-        last_batch = item.arrival.slot.batch;
-        last_generation = item.arrival.generation;
       }
       const auto head = OutputQpc();
       const auto plan = timing_->Schedule(item.arrival, head, can_pace);
