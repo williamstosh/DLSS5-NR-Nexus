@@ -15,6 +15,7 @@
 #include <shared_mutex>
 
 #include "standalone_xefg_pacing_policy.hpp"
+#include "standalone_xefg_staged_output.hpp"
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "dev_xefg_stage_timing.hpp"
@@ -142,9 +143,8 @@ class Timing : public std::enable_shared_from_this<Timing> {
   bool application_in_present_ = false;
 };
 
-// This implementation uses the same physical slot for the SDK writer and the
-// Windows flip. It adds no texture alias or buffer lease. DXGI remains the only
-// authority on which index may be written and when a slot can be used again.
+// Separate the SDK's output ring from the physical flip ring. The only
+// physical Present is still the one issued synchronously by this object.
 class SwapChain final : public IDXGISwapChain4 {
  public:
   static HRESULT Wrap(IDXGISwapChain4* physical, IDXGIFactory2* factory, ID3D12CommandQueue* queue,
@@ -157,6 +157,7 @@ class SwapChain final : public IDXGISwapChain4 {
     BOOL fullscreen = FALSE;
     if (FAILED(physical->GetDesc1(&desc)) || FAILED(physical->GetFullscreenState(&fullscreen, nullptr))
         || fullscreen || desc.Stereo || desc.SampleDesc.Count != 1 || desc.BufferCount < 2
+        || (desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0
         || (desc.SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD && desc.SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
         || (desc.Flags & (DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED | DXGI_SWAP_CHAIN_FLAG_RESTRICTED_CONTENT
                          | DXGI_SWAP_CHAIN_FLAG_DISPLAY_ONLY | DXGI_SWAP_CHAIN_FLAG_FOREGROUND_LAYER)) != 0) return S_FALSE;
@@ -165,18 +166,26 @@ class SwapChain final : public IDXGISwapChain4 {
     if (slot >= desc.BufferCount || FAILED(physical->GetBuffer(slot, IID_PPV_ARGS(&buffer)))) return S_FALSE;
     auto* wrapper = new (std::nothrow) SwapChain(physical, factory, queue, timing, desc.Flags);
     if (wrapper == nullptr) return S_FALSE;
+    if (FAILED(wrapper->staged_.Initialize(queue, physical, desc.BufferCount))) {
+      wrapper->Release();
+      return S_FALSE;
+    }
     *output = wrapper;
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (xefg_stage_timing::Enabled()) {
+      ComPtr<ID3D12Resource> source;
+      wrapper->staged_.GetBuffer(wrapper->staged_.Current(), IID_PPV_ARGS(&source));
       TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGOutputAttach", TraceLoggingLevel(5),
                         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(wrapper), "Output"),
                         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(physical), "SwapChain"),
                         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue), "Queue"),
                         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(buffer.Get()), "Buffer"),
+                        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source.Get()), "SourceBuffer"),
+                        TraceLoggingUInt64(wrapper->staged_.AllocationBytes(), "Bytes"),
                         TraceLoggingUInt32(slot, "Slot"), TraceLoggingUInt32(desc.BufferCount, "BufferCount"),
                         TraceLoggingUInt32(desc.Flags, "ChainFlags"), TraceLoggingUInt32(desc.Format, "Format"),
                         TraceLoggingUInt32(desc.Width, "Width"), TraceLoggingUInt32(desc.Height, "Height"),
-                        TraceLoggingBool(true, "ZeroCopy"));
+                        TraceLoggingBool(false, "ZeroCopy"));
     }
 #endif
     return S_OK;
@@ -217,7 +226,7 @@ class SwapChain final : public IDXGISwapChain4 {
     return PresentOutput(interval, flags, parameters, true);
   }
   HRESULT STDMETHODCALLTYPE GetBuffer(UINT index, REFIID iid, void** value) override {
-    const auto result = physical_->GetBuffer(index, iid, value);
+    const auto result = staged_.GetBuffer(index, iid, value);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (SUCCEEDED(result) && xefg_stage_timing::Enabled()) {
       TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGOutputBuffer", TraceLoggingLevel(5),
@@ -230,7 +239,7 @@ class SwapChain final : public IDXGISwapChain4 {
 #endif
     return result;
   }
-  UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return physical_->GetCurrentBackBufferIndex(); }
+  UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return staged_.Current(); }
   HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL enabled, IDXGIOutput* target) override {
     return ChangeOutput([&] {
       const auto result = physical_->SetFullscreenState(enabled, target);
@@ -252,7 +261,9 @@ class SwapChain final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE GetCoreWindow(REFIID iid, void** value) override { return physical_->GetCoreWindow(iid, value); }
   HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) override {
     return ChangeOutput([&] {
-      const auto result = physical_->ResizeBuffers(count, width, height, format, flags);
+      const auto result = staged_.ResizeBuffers(physical_.Get(), count, width, height, format, [&] {
+        return physical_->ResizeBuffers(count, width, height, format, flags);
+      });
       if (SUCCEEDED(result)) {
         chain_flags_ = flags;
       }
@@ -262,14 +273,25 @@ class SwapChain final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags,
                                            const UINT* nodes, IUnknown* const* queues) override {
     return ChangeOutput([&] {
-      const auto result = physical_->ResizeBuffers1(count, width, height, format, flags, nodes, queues);
+      DXGI_SWAP_CHAIN_DESC1 desc{};
+      if (const auto hr = physical_->GetDesc1(&desc); FAILED(hr)) return hr;
+      const auto buffers = (count != 0 ? count : desc.BufferCount);
+      if (buffers < 2 || buffers > DXGI_MAX_SWAP_CHAIN_BUFFERS) return DXGI_ERROR_INVALID_CALL;
+      ComPtr<IUnknown> expected;
+      if (FAILED(queue_.As(&expected))) return DXGI_ERROR_INVALID_CALL;
+      for (UINT index = 0; index < buffers; ++index) {
+        if (nodes != nullptr && nodes[index] > 1) return DXGI_ERROR_UNSUPPORTED;
+        if (queues != nullptr) {
+          ComPtr<IUnknown> actual;
+          if (queues[index] == nullptr || FAILED(queues[index]->QueryInterface(IID_PPV_ARGS(&actual)))
+              || actual != expected) return DXGI_ERROR_UNSUPPORTED;
+        }
+      }
+      const auto result = staged_.ResizeBuffers(physical_.Get(), count, width, height, format, [&] {
+        return physical_->ResizeBuffers1(count, width, height, format, flags, nodes, queues);
+      });
       if (SUCCEEDED(result)) {
         chain_flags_ = flags;
-        if (queues != nullptr) {
-          // The real IDXGI call owns a new per-buffer queue mapping. Preserve
-          // it verbatim on this object and leave scheduling and queue attribution off.
-          queue_.Reset();
-        }
       }
       return result;
     });
@@ -300,7 +322,19 @@ class SwapChain final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE GetSourceSize(UINT* width, UINT* height) override { return physical_->GetSourceSize(width, height); }
   HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT value) override { return physical_->SetMaximumFrameLatency(value); }
   HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT* value) override { return physical_->GetMaximumFrameLatency(value); }
-  HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override { return physical_->GetFrameLatencyWaitableObject(); }
+  HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override {
+    const auto handle = staged_.DuplicateCapacity();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (xefg_stage_timing::Enabled()) {
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGOutputCapacity", TraceLoggingLevel(5),
+                        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Output"),
+                        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(physical_.Get()), "SwapChain"),
+                        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(handle), "Handle"),
+                        TraceLoggingUInt64(OutputQpc(), "Qpc"), TraceLoggingUInt32(GetCurrentThreadId(), "ThreadId"));
+    }
+#endif
+    return handle;
+  }
   HRESULT STDMETHODCALLTYPE SetMatrixTransform(const DXGI_MATRIX_3X2_F* transform) override {
     return ChangeOutput([&] { return physical_->SetMatrixTransform(transform); });
   }
@@ -366,13 +400,30 @@ class SwapChain final : public IDXGISwapChain4 {
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     const bool trace = xefg_stage_timing::Enabled();
-    const auto slot = (trace ? physical_->GetCurrentBackBufferIndex() : 0u);
     const auto attempt = ++attempt_;
     const auto sequence = sequence_ + 1;
 #endif
     const bool display_paced = (interval != 0 || fullscreen_
                                 || (chain_flags_ & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == 0
                                 || (flags & DXGI_PRESENT_ALLOW_TEARING) == 0);
+    StagedOutput::Transfer transfer;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto copy_begin = (trace ? OutputQpc() : 0);
+#endif
+    const auto prepared = staged_.Begin(physical_.Get(), nonblocking, &transfer);
+    if (FAILED(prepared)) {
+      timing_->Suspend();
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (trace) {
+        TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGOutputCopyRejected", TraceLoggingLevel(5),
+                          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Output"),
+                          TraceLoggingUInt64(epoch_.load(std::memory_order_relaxed), "Epoch"),
+                          TraceLoggingUInt64(attempt, "Attempt"), TraceLoggingUInt64(handoff, "HandoffQpc"),
+                          TraceLoggingUInt32(thread, "ThreadId"), TraceLoggingHResult(prepared, "Result"));
+      }
+#endif
+      return prepared;
+    }
     const auto now = OutputQpc();
     const auto plan = timing_->Select(now, thread, !display_paced && !nonblocking && queue_ != nullptr);
     [[maybe_unused]] const auto waited = (plan.target > now && timing_->WaitUntil(plan.target));
@@ -383,6 +434,7 @@ class SwapChain final : public IDXGISwapChain4 {
     const auto returned = (trace ? OutputQpc() : 0);
     if (accepted) ++sequence_;
 #endif
+    staged_.Finish(result, physical_->GetCurrentBackBufferIndex() != transfer.destination_index);
     timing_->Sent(entry, accepted, result == DXGI_ERROR_WAS_STILL_DRAWING);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (trace) {
@@ -403,7 +455,13 @@ class SwapChain final : public IDXGISwapChain4 {
                              : plan.application_in_present || plan.application_thread == thread ? "application"
                              : plan.target <= now ? "immediate" : waited ? "timer" : "cancelled", "Reason"),
           TraceLoggingBool(accepted, "Accepted"), TraceLoggingHResult(result, "Result"),
-          TraceLoggingUInt32(slot, "Slot"), TraceLoggingUInt32(interval, "Interval"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(staged_.Fence()), "CopyFence"),
+          TraceLoggingUInt64(transfer.fence_value, "CopyFenceValue"),
+          TraceLoggingUInt64(copy_begin, "CopySubmitBeginQpc"), TraceLoggingUInt64(now, "CopySubmitEndQpc"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(transfer.source), "StageBuffer"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(transfer.destination), "DestinationBuffer"),
+          TraceLoggingUInt32(transfer.destination_index, "DestinationSlot"),
+          TraceLoggingUInt32(transfer.slot, "Slot"), TraceLoggingUInt32(interval, "Interval"),
           TraceLoggingUInt32(flags, "Flags"), TraceLoggingBool(is_present1, "Present1"));
     }
 #endif
@@ -417,6 +475,7 @@ class SwapChain final : public IDXGISwapChain4 {
   const ComPtr<IDXGIFactory2> factory_;
   ComPtr<ID3D12CommandQueue> queue_;
   const std::shared_ptr<Timing> timing_;
+  StagedOutput staged_;
   std::shared_mutex present_mutex_;
   std::atomic<ULONG> references_{1};
   std::atomic_uint64_t epoch_{1};

@@ -2301,7 +2301,8 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
 inline temporal_backend::WindowResult CreateStandaloneXeFG(
     const temporal_backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output) noexcept {
   using namespace temporal_backend;
-  if (window == nullptr || window->library_path == nullptr || fg::xefg::OwnsStream()) return WindowResult::INVALID_INPUT;
+  if (window == nullptr || window->library_path == nullptr || window->description == nullptr
+      || fg::xefg::OwnsStream()) return WindowResult::INVALID_INPUT;
   try {
     const auto frame_generation_path = std::filesystem::path(window->library_path).lexically_normal().make_preferred();
     const auto latency_path = frame_generation_path.parent_path() / INDEPENDENT_XELL_DX12_DLL;
@@ -2312,6 +2313,10 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
       temporal_dxgi::InternalCreationScope creation(restrict_output);
       return factory->CreateSwapChainForHwnd(queue, hwnd, desc, fullscreen, restrict_output, chain);
     };
+    // Only the DX11 frontend without an application waitable request keeps
+    // Intel's virtual handle private. Preserve the other windows' SDK topology.
+    const bool capacity_isolated = (window->queue == bridge.queue
+                                   && (window->description->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0);
     const standalone_xefg_present::Options options{
         .paths = {.frame_generation = frame_generation_path, .low_latency = latency_path,
                   .admit = &fg::xefg::AdmitStandaloneImages},
@@ -2323,7 +2328,8 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
          },
          .device_depth_shader = {static_cast<const std::byte*>(kStandaloneSdkDepthShader.data),
                                  kStandaloneSdkDepthShader.size},
-         .create_paced_output = (standalone_xefg_present_pacing.load(std::memory_order_relaxed) ? create_paced_output : nullptr),
+         .create_paced_output = (capacity_isolated && standalone_xefg_present_pacing.load(std::memory_order_relaxed)
+                                     ? create_paced_output : nullptr),
          .restrict_output = temporal_dxgi::internal_restrict_output};
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.
