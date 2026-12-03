@@ -4,6 +4,7 @@
 #include <d3d11_4.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
+#include <wrl/client.h>
 #include <cstdint>
 
 namespace renodx::addons::dlss5::temporal_backend {
@@ -15,17 +16,18 @@ inline constexpr GUID APPLICATION_FRAME_IDENTITY_DXGI{0x59355a1d, 0x68d3, 0x438f
 inline constexpr GUID FIXED_BUFFER_COUNT_DXGI{0x2a5ab9a3, 0x74df, 0x4570, {0xaf, 0x5b, 0x57, 0xf0, 0x5e, 0xa2, 0x51, 0xb1}};
 inline constexpr GUID XEFG_APPLICATION_LATENCY_CHAIN_DXGI{0x80c1e745, 0x94b7, 0x45d2, {0x9b, 0xb4, 0xea, 0xc3, 0x64, 0xb3, 0x63, 0x82}};
 
-// The staged owner keeps the physical latency target alive. The frontend
-// consumes this loan during construction, before publishing its COM interface.
-inline IDXGISwapChain2* TakeXeFGApplicationLatencyChain(IDXGISwapChain4* proxy) noexcept {
-  if (proxy == nullptr) return nullptr;
+// The staged owner supplies a borrowed physical chain during construction.
+// Keep a frontend reference so its latency control outlives the Intel proxy.
+inline Microsoft::WRL::ComPtr<IDXGISwapChain2> TakeXeFGApplicationLatencyChain(IDXGISwapChain4* proxy) noexcept {
+  if (proxy == nullptr) return {};
   IDXGISwapChain2* chain = nullptr;
   UINT size = sizeof(chain);
   if (FAILED(proxy->GetPrivateData(XEFG_APPLICATION_LATENCY_CHAIN_DXGI, &size, &chain)) || size != sizeof(chain)) {
-    return nullptr;
+    return {};
   }
+  Microsoft::WRL::ComPtr<IDXGISwapChain2> retained = chain;
   proxy->SetPrivateData(XEFG_APPLICATION_LATENCY_CHAIN_DXGI, 0, nullptr);
-  return chain;
+  return retained;
 }
 
 // A presenting owner can consume the closed B and the host UI layer directly.

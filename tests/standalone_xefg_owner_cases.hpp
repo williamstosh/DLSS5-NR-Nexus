@@ -49,6 +49,7 @@ struct Mock {
   Com device{this}, queue{this}, proxy{this}, allocator{this}, list{this};
   Com backbuffer{this}, motion{this}, depth{this}, ui{this}, fence{this}, guide_fence{this};
   sdk::ComPtr<IUnknown> proxy_lifetime;
+  IDXGISwapChain2* latency_chain = nullptr;
   std::shared_ptr<sdk::Runtime> runtime = std::make_shared<sdk::Runtime>();
   std::vector<uint64_t> signals;
   std::vector<std::pair<ID3D12Fence*, uint64_t>> waits;
@@ -165,6 +166,10 @@ struct Mock {
       return refs;
     });
     proxy.Set(3, +[](Com* self, REFGUID key, UINT size, const void* data) -> HRESULT {
+      if (key == backend::XEFG_APPLICATION_LATENCY_CHAIN_DXGI && size == 0 && data == nullptr) {
+        self->mock->latency_chain = nullptr;
+        return S_OK;
+      }
       if (key != backend::FIXED_BUFFER_COUNT_DXGI || data == nullptr || size != sizeof(UINT)) return E_INVALIDARG;
       self->mock->fixed_buffer_count = *static_cast<const UINT*>(data);
       return S_OK;
@@ -177,6 +182,11 @@ struct Mock {
       return result;
     });
     proxy.Set(5, +[](Com* self, REFGUID key, UINT* size, void* data) -> HRESULT {
+      if (key == backend::XEFG_APPLICATION_LATENCY_CHAIN_DXGI && self->mock->latency_chain != nullptr) {
+        if (size == nullptr || data == nullptr || *size != sizeof(IDXGISwapChain2*)) return E_INVALIDARG;
+        *static_cast<IDXGISwapChain2**>(data) = self->mock->latency_chain;
+        return S_OK;
+      }
       if (key != backend::FIXED_BUFFER_COUNT_DXGI || self->mock->fixed_buffer_count == 0) return DXGI_ERROR_NOT_FOUND;
       if (size == nullptr || data == nullptr || *size != sizeof(UINT)) return E_INVALIDARG;
       *static_cast<UINT*>(data) = self->mock->fixed_buffer_count;
@@ -509,7 +519,20 @@ void Run(Check check) {
   check(adapter::EndResize(context, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) == backend::WindowResult::READY,
         "the base becomes available once the physical color space is restored");
 
+  Mock::Com physical{&mock};
+  physical.Set(32, +[](Mock::Com* self, UINT* latency) -> HRESULT {
+    if (self->refs == 0) return DXGI_ERROR_INVALID_CALL;
+    *latency = 2;
+    return S_OK;
+  });
+  sdk::ComPtr<IDXGISwapChain2> staged_owner;
+  staged_owner.Attach(physical.As<IDXGISwapChain2>());
+  mock.latency_chain = staged_owner.Get();
   sdk::ComPtr<IDXGISwapChain4> outstanding = owner->window.SwapChain();
+  auto application_latency = backend::TakeXeFGApplicationLatencyChain(outstanding.Get());
+  check(application_latency.Get() == staged_owner.Get() && physical.refs == 2
+            && backend::TakeXeFGApplicationLatencyChain(outstanding.Get()) == nullptr,
+        "frontend takes one reference to the original physical latency target");
   const std::weak_ptr<sdk::Runtime> runtime = mock.runtime;
   mock.runtime.reset();
   owner.release();
@@ -521,6 +544,12 @@ void Run(Check check) {
   outstanding.Reset();
   check(adapter::TryDestroy(context) && mock.fg_destroys == 1 && mock.ll_destroys == 1 && runtime.expired(),
         "returning proxy refs permits remaining retirement without destroying FG twice");
+  staged_owner.Reset();
+  UINT latency = 0;
+  check(physical.refs == 1 && application_latency->GetMaximumFrameLatency(&latency) == S_OK && latency == 2,
+        "frontend can still control the original physical chain after the old owners retire");
+  application_latency.Reset();
+  check(physical.refs == 0, "frontend releases the last reference to the physical chain");
 
   Mock failed_init;
   void* retired = nullptr;

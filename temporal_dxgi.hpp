@@ -329,7 +329,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   ComPtr<ID3D12CommandQueue> queue;
   ComPtr<ID3D12Device> device;
   ComPtr<IDXGISwapChain4> swapchain;
-  IDXGISwapChain2* application_latency_chain = nullptr;
+  ComPtr<IDXGISwapChain2> application_latency_chain;
   UINT application_waitable_flag = 0;
   backend::VisibleDisplayCadence display_cadence;
   void* window_owner = nullptr;
@@ -429,6 +429,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     // primary reference before destroying that context and its implementation.
     swapchain.Reset();
     if (window_owner != nullptr) functions.destroy(window_owner);
+    application_latency_chain.Reset();
   }
 
 #ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
