@@ -57,11 +57,13 @@ jobs:
           ./tools/setup-temporal.ps1
       - uses: astral-sh/setup-uv@2ddd2b9cb38ad8efd50337e8ab201519a34c9f24 # v7.1.1
         with:
-          python-version: '3.12.14'
           enable-cache: false
       - name: Build the pinned full add-on ReShade package input
         run: |
-          $python = uv python find 3.12.14 --managed-python
+          $pythonVersion = (Get-Content ./host/reshade-build.lock.json -Raw | ConvertFrom-Json).toolchain.python
+          uv python install $pythonVersion --no-bin
+          if ($LASTEXITCODE -ne 0) { throw "Could not install locked Python $pythonVersion." }
+          $python = uv python find $pythonVersion --managed-python
           if ($LASTEXITCODE -ne 0 -or -not $python) { throw 'Pinned Python was not prepared.' }
           ./tools/setup-bundled-reshade.ps1 -PythonExe $python
       - name: Build clean Publishing Release x64
