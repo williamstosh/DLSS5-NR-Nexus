@@ -41,6 +41,19 @@ struct Fixture : cases::Mock {
 
   static Fixture& Get(Com* object) { return *static_cast<Fixture*>(object->mock); }
 
+  HRESULT AllocateBackbuffers() {
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC texture{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        .Width = physical_desc.Width, .Height = physical_desc.Height, .DepthOrArraySize = 1, .MipLevels = 1,
+        .Format = physical_desc.Format, .SampleDesc = physical_desc.SampleDesc, .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    for (auto& buffer : backbuffers) {
+      const auto result = graphics_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,
+          D3D12_RESOURCE_STATE_PRESENT, nullptr, IID_PPV_ARGS(&buffer));
+      if (FAILED(result)) return result;
+    }
+    return S_OK;
+  }
+
   HRESULT InitializeFixture(const DXGI_SWAP_CHAIN_DESC1& description) {
     physical_desc = description;
     max_supported_interpolations = 3;
@@ -54,21 +67,12 @@ struct Fixture : cases::Mock {
         || FAILED(result = graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&block_old)))
         || FAILED(result = graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&old_progress)))
         || FAILED(result = graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&application_progress)))
-        || FAILED(result = graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&display_progress)))) return result;
+        || FAILED(result = graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&display_progress)))
+        || FAILED(result = AllocateBackbuffers())) return result;
     const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-    const D3D12_RESOURCE_DESC texture{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        .Width = description.Width, .Height = description.Height, .DepthOrArraySize = 1, .MipLevels = 1,
-        .Format = description.Format, .SampleDesc = description.SampleDesc, .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
-    for (auto& buffer : backbuffers) {
-      result = graphics_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,
-          D3D12_RESOURCE_STATE_PRESENT, nullptr, IID_PPV_ARGS(&buffer));
-      if (FAILED(result)) return result;
-    }
-    auto guide = texture;
-    guide.Width /= 2;
-    guide.Height /= 2;
-    guide.Flags = D3D12_RESOURCE_FLAG_NONE;
-    guide.Format = DXGI_FORMAT_R16G16_FLOAT;
+    D3D12_RESOURCE_DESC guide{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        .Width = description.Width / 2, .Height = description.Height / 2, .DepthOrArraySize = 1, .MipLevels = 1,
+        .Format = DXGI_FORMAT_R16G16_FLOAT, .SampleDesc = description.SampleDesc};
     if (FAILED(result = graphics_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &guide,
             D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&motion_texture)))) return result;
     guide.Format = DXGI_FORMAT_R32_FLOAT;
@@ -101,6 +105,15 @@ struct Fixture : cases::Mock {
     proxy.Set(11, +[](Com*, BOOL* fullscreen, IDXGIOutput**) -> HRESULT {
       *fullscreen = FALSE;
       return S_OK;
+    });
+    proxy.Set(13, +[](Com* object, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) -> HRESULT {
+      auto& fixture = Get(object);
+      if (count != 0 && count != fixture.backbuffers.size()) return DXGI_ERROR_INVALID_CALL;
+      fixture.physical_desc.Width = width;
+      fixture.physical_desc.Height = height;
+      if (format != DXGI_FORMAT_UNKNOWN) fixture.physical_desc.Format = format;
+      fixture.physical_desc.Flags = flags;
+      return fixture.AllocateBackbuffers();
     });
     proxy.Set(18, +[](Com* object, DXGI_SWAP_CHAIN_DESC1* desc) -> HRESULT {
       *desc = Get(object).physical_desc;
@@ -264,6 +277,14 @@ inline int Run() {
   check(Await([&] { return fixture.presented.load() == 5; }) && fixture.app_sources == 5
             && fixture.tags.size() == 6 && fixture.warmed_from_base,
         "the new FG generation warms from a new B without replaying application history");
+  check(frontend->ResizeBuffers(0, 40, 40, DXGI_FORMAT_UNKNOWN, description.Flags) == S_OK
+            && owner->handoff->base_active && present() == S_OK
+            && Await([&] { return fixture.presented.load() == 6 && owner->handoff->ready.load(); })
+            && SUCCEEDED(fixture.display_queue->Signal(fixture.display_progress.Get(), 3))
+            && Await([&] { return fixture.display_progress->GetCompletedValue() == 3; })
+            && present() == S_OK && !owner->handoff->base_active && fixture.initializations == 3
+            && fixture.creations == 1,
+        "an actual ResizeBuffers updates the staged target and restores FG on the same physical object");
   return failures == 0 ? 0 : 1;
 }
 }  // namespace standalone_xefg_handoff_cases
