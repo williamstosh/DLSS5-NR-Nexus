@@ -126,6 +126,9 @@ try {
     $taskExpectedBinaries = @('renodx-dlss5.addon64', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)
     Assert-Test ($taskBinaries.Count -eq $taskExpectedBinaries.Count -and
         -not (Compare-Object $taskBinaries $taskExpectedBinaries -CaseSensitive)) 'Unexpected binary/config/model in ZIP.'
+    $taskModels = @($taskNames | Where-Object { $_ -match '\.onnx$' })
+    Assert-Test ($taskModels.Count -eq 1 -and
+        $taskModels[0] -ceq 'nexus-temporal/depth-anything-v2-small-nexus.onnx') 'The ZIP must contain exactly the Nexus-optimized depth model.'
     foreach ($taskPrivateDll in @('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'WinPixEventRuntime.dll')) {
         Assert-Test ($taskNames -ccontains "nexus-temporal/$taskPrivateDll" -and $taskNames -notcontains $taskPrivateDll) "Temporal dependency must stay out of the game root: $taskPrivateDll"
     }

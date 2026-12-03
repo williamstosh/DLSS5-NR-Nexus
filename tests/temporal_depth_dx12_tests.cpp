@@ -11,6 +11,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <string_view>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -36,11 +37,21 @@ int wmain(int count, wchar_t** arguments) {
     require(SUCCEEDED(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue))), "Queue creation failed");
     backend::dx12::DepthSession session;
     const auto initialized_at = std::chrono::steady_clock::now();
-    if (!session.Initialize(device.Get(), queue.Get(), arguments[1])) {
+    const bool initialized = session.Initialize(device.Get(), queue.Get(), arguments[1]);
+    if (std::wstring_view(arguments[2]) == L"--expect-init-failure") {
+      const auto expected_error = std::filesystem::path(arguments[3]).string();
+      require(!expected_error.empty() && !initialized && session.session == nullptr
+                  && session.error.find(expected_error) != std::string::npos,
+              "Unexpected DA2 initialization result or failure reason");
+      std::cout << "DML_DEPTH_REJECTED " << session.error << '\n';
+      return 0;
+    }
+    if (!initialized) {
       std::cerr << session.error << '\n';
       return 1;
     }
-    std::cout << "DML model initialized width=" << session.width << " height=" << session.height
+    std::cout << "DML model initialized graph=" << session.graph_name
+              << " width=" << session.width << " height=" << session.height
               << " cpu_ms=" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - initialized_at).count() << '\n';
     const auto read = [&](const wchar_t* path) {
       std::ifstream stream(std::filesystem::path(path), std::ios::binary);

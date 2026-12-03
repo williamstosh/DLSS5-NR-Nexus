@@ -4615,7 +4615,8 @@
       ]
     },
     "packed_graph": {
-      "file": "depth-anything-v2-small-xefg.onnx",
+      "file": "depth-anything-v2-small-nexus.onnx",
+      "legacy_file": "depth-anything-v2-small-xefg.onnx",
       "sha256": "DF5CCD641D2467F57E7889958AF63A347A7861ABB57105A3989750B8F6C453F0",
       "microsoft_opset": 1
     },
@@ -4676,13 +4677,8 @@
       "sha256": "9C9E6D822561C6C41B90E6994B3E8857CF1D66DBFB1E0C4C799C7C89B4E92DA1"
     },
     {
-      "source": "depth-anything-v2-small.onnx",
-      "package": "nexus-temporal/depth-anything-v2-small.onnx",
-      "sha256": "028D5697DCC8AB08E5A94F06D71A4C70E4B0594E781C69C6EC939F16FC7CDCEC"
-    },
-    {
-      "source": "depth-anything-v2-small-xefg.onnx",
-      "package": "nexus-temporal/depth-anything-v2-small-xefg.onnx",
+      "source": "depth-anything-v2-small-nexus.onnx",
+      "package": "nexus-temporal/depth-anything-v2-small-nexus.onnx",
       "sha256": "DF5CCD641D2467F57E7889958AF63A347A7861ABB57105A3989750B8F6C453F0"
     },
     {

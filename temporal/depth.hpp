@@ -9,25 +9,26 @@
 #include <dml_provider_factory.h>
 #include <onnxruntime_c_api.h>
 #include <windows.h>
+#include <bcrypt.h>
 #include <wrl/client.h>
 
 #include <array>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
-#include <system_error>
-#include <utility>
 #include "../brand.h"
 
 namespace renodx::addons::dlss5::temporal_backend::dx12 {
 
-enum class DepthGraph { NONE, PACKED, STOCK };
-enum class DepthGraphPreference { PREFER_PACKED, STOCK_ONLY };
-
 struct DepthSession {
-  static constexpr wchar_t ORIGINAL_GRAPH[] = L"depth-anything-v2-small.onnx";
-  static constexpr wchar_t PACKED_ATTENTION_GRAPH[] = L"depth-anything-v2-small-xefg.onnx";
+  static constexpr wchar_t PACKED_ATTENTION_GRAPH[] = L"depth-anything-v2-small-nexus.onnx";
+  static constexpr wchar_t LEGACY_PACKED_ATTENTION_GRAPH[] = L"depth-anything-v2-small-xefg.onnx";
+  // SHA-256 of the packed graph pinned by host/temporal-lock.json.
+  static constexpr std::array<UCHAR, 32> PACKED_ATTENTION_SHA256{
+      0xdf, 0x5c, 0xcd, 0x64, 0x1d, 0x24, 0x67, 0xf5, 0x7e, 0x78, 0x89, 0x95, 0x8a, 0xf6, 0x3a, 0x34,
+      0x7a, 0x78, 0x61, 0xab, 0xb5, 0x71, 0x05, 0xa3, 0x98, 0x97, 0x50, 0xb8, 0xf6, 0xc4, 0x53, 0xf0};
   static constexpr char INPUT_NAME[] = "image";
   static constexpr char OUTPUT_NAME[] = "inverse_depth";
 
@@ -88,8 +89,7 @@ struct DepthSession {
   Microsoft::WRL::ComPtr<IDMLDevice> dml_device;
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
   uint32_t width = 0, height = 0;
-  DepthGraph graph = DepthGraph::NONE;
-  std::string packed_error;
+  std::string graph_name;
   std::string error;
 
   ~DepthSession() {
@@ -117,8 +117,45 @@ struct DepthSession {
   // Initialize on a worker, before using the session on the frame path.
   // DirectML uses the supplied queue on the same native device.
   bool Initialize(ID3D12Device* device, ID3D12CommandQueue* command_queue,
-                  const std::filesystem::path& assets, bool gpu_only = false,
-                  DepthGraphPreference preference = DepthGraphPreference::PREFER_PACKED) {
+                  const std::filesystem::path& assets, bool gpu_only = false) {
+    auto graph_path = assets / PACKED_ATTENTION_GRAPH;
+    if (GetFileAttributesW(graph_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+      const auto attribute_error = GetLastError();
+      if (attribute_error == ERROR_FILE_NOT_FOUND || attribute_error == ERROR_PATH_NOT_FOUND) {
+        graph_path = assets / LEGACY_PACKED_ATTENTION_GRAPH;
+      }
+    }
+    const auto file = CreateFileW(graph_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+      error = "Cannot open " + graph_path.filename().string();
+      return false;
+    }
+    const std::unique_ptr<void, decltype(&CloseHandle)> file_owner(file, &CloseHandle);
+    LARGE_INTEGER file_size{};
+    if (!GetFileSizeEx(file, &file_size) || file_size.QuadPart <= 0
+        || file_size.QuadPart > std::numeric_limits<ULONG>::max()) {
+      error = "Invalid size for " + graph_path.filename().string();
+      return false;
+    }
+    // Load the same read-only bytes that were checked against the Nexus graph.
+    const std::unique_ptr<void, decltype(&CloseHandle)> mapping(
+        CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr), &CloseHandle);
+    const std::unique_ptr<void, decltype(&UnmapViewOfFile)> graph_bytes(
+        (mapping ? MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 0) : nullptr), &UnmapViewOfFile);
+    const auto graph_size = static_cast<ULONG>(file_size.QuadPart);
+    std::array<UCHAR, PACKED_ATTENTION_SHA256.size()> digest{};
+    if (graph_bytes == nullptr
+        || BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, static_cast<PUCHAR>(graph_bytes.get()), graph_size,
+                      digest.data(), static_cast<ULONG>(digest.size())) < 0) {
+      error = "Cannot read or hash " + graph_path.filename().string();
+      return false;
+    }
+    if (digest != PACKED_ATTENTION_SHA256) {
+      error = "Packed attention SHA-256 mismatch for " + graph_path.filename().string();
+      return false;
+    }
+
     queue = command_queue;
     dml_module = LoadLibraryExW((assets / L"DirectML.dll").c_str(), nullptr,
                                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
@@ -147,13 +184,7 @@ struct DepthSession {
                      || !Check(api->AddRunConfigEntry(queued_options_, "disable_synchronize_execution_providers", "1")))) return false;
 
     constexpr uint32_t model_height = 294, model_width = 518;
-    const auto try_graph = [&](const wchar_t* file, bool require_dml) {
-      const auto path = assets / file;
-      std::error_code file_error;
-      if (!std::filesystem::is_regular_file(path, file_error)) {
-        error = (file_error ? file_error.message() : "Model file missing or not a regular file");
-        return false;
-      }
+    {
       OrtSessionOptions* options = nullptr;
       if (!Check(api->CreateSessionOptions(&options))) return false;
       const auto release_options = [this](OrtSessionOptions* value) { api->ReleaseSessionOptions(value); };
@@ -162,9 +193,9 @@ struct DepthSession {
       if (!Check(api->DisableMemPattern(options))
           || !Check(api->SetSessionExecutionMode(options, ORT_SEQUENTIAL))
           || !Check(api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_ALL))
-          || (require_dml && !Check(api->AddSessionConfigEntry(options, "session.disable_cpu_ep_fallback", "1")))
+          || !Check(api->AddSessionConfigEntry(options, "session.disable_cpu_ep_fallback", "1"))
           || !Check(dml_api->SessionOptionsAppendExecutionProvider_DML1(options, dml_device.Get(), queue.Get()))
-          || !Check(api->CreateSession(environment, path.c_str(), options, &candidate))) return false;
+          || !Check(api->CreateSessionFromArray(environment, graph_bytes.get(), graph_size, options, &candidate))) return false;
       const auto release_session = [this](OrtSession* value) { api->ReleaseSession(value); };
       std::unique_ptr<OrtSession, decltype(release_session)> session_owner(candidate, release_session);
 
@@ -203,23 +234,8 @@ struct DepthSession {
         return false;
       }
       session = session_owner.release();
-      return true;
-    };
-
-    // The packed operator must be supported by DirectML. Stock keeps the
-    // worker's existing provider policy and the queued path's GPU-only policy.
-    if (preference == DepthGraphPreference::PREFER_PACKED) {
-      if (try_graph(PACKED_ATTENTION_GRAPH, true)) {
-        graph = DepthGraph::PACKED;
-      } else {
-        packed_error = std::move(error);
-        error.clear();
-      }
     }
-    if (graph == DepthGraph::NONE) {
-      if (!try_graph(ORIGINAL_GRAPH, gpu_only)) return false;
-      graph = DepthGraph::STOCK;
-    }
+    graph_name = graph_path.filename().string();
     height = model_height;
     width = model_width;
     return true;
@@ -228,13 +244,10 @@ struct DepthSession {
   void ReportSelection(std::string_view purpose) const {
     std::string message = "[" NR_NEXUS_NAME "] DA2 ";
     message += purpose;
-    switch (graph) {
-      case DepthGraph::PACKED: message += " selected packed attention (depth-anything-v2-small-xefg.onnx)"; break;
-      case DepthGraph::STOCK:  message += " selected stock (depth-anything-v2-small.onnx)"; break;
-      case DepthGraph::NONE:   message += " unavailable; " + error; break;
-    }
-    if (!packed_error.empty()) {
-      message += "; packed attention rejected: " + packed_error;
+    if (session != nullptr) {
+      message += " selected packed attention (" + graph_name + ')';
+    } else {
+      message += " unavailable; " + error;
     }
     message += '\n';
     OutputDebugStringA(message.c_str());

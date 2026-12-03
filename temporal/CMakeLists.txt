@@ -44,7 +44,7 @@ target_include_directories(nexus_temporal SYSTEM PRIVATE "${ffx}/include" "${vul
   "${NEXUS_TEMPORAL_DEPENDENCIES}/fidelityfx-v1.1.4/ffx-api/include"
   "${NEXUS_TEMPORAL_DEPENDENCIES}/onnxruntime-directml-1.24.4/build/native/include"
   "${NEXUS_TEMPORAL_DEPENDENCIES}/directml-1.15.4/include")
-target_link_libraries(nexus_temporal PRIVATE d3d12 d3d11 d3dcompiler dxgi user32 winmm
+target_link_libraries(nexus_temporal PRIVATE bcrypt d3d12 d3d11 d3dcompiler dxgi user32 winmm
   "${ffx}/bin/ffx_sdk/ffx_backend_dx12_x64.lib"
   "${ffx}/bin/ffx_sdk/ffx_opticalflow_x64.lib"
   "${ffx}/bin/ffx_sdk/ffx_frameinterpolation_x64.lib"
@@ -61,4 +61,4 @@ target_compile_options(nexus_temporal_depth_test PRIVATE /W4 /utf-8)
 target_include_directories(nexus_temporal_depth_test SYSTEM PRIVATE
   "${NEXUS_TEMPORAL_DEPENDENCIES}/onnxruntime-directml-1.24.4/build/native/include"
   "${NEXUS_TEMPORAL_DEPENDENCIES}/directml-1.15.4/include")
-target_link_libraries(nexus_temporal_depth_test PRIVATE d3d12 dxgi)
+target_link_libraries(nexus_temporal_depth_test PRIVATE bcrypt d3d12 dxgi)

@@ -84,7 +84,7 @@ def fuse_attention(model: onnx.ModelProto) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path, help="locked depth-anything-v2-small.onnx")
-    parser.add_argument("--output", required=True, type=Path, help="new depth-anything-v2-small-xefg.onnx")
+    parser.add_argument("--output", required=True, type=Path, help="new depth-anything-v2-small-nexus.onnx")
     args = parser.parse_args()
 
     source = args.source.read_bytes()

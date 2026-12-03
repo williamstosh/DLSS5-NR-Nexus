@@ -8,7 +8,6 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
-#include <new>
 #include <optional>
 #include <ranges>
 #include <shared_mutex>
@@ -39,7 +38,7 @@ struct Buffer {
   }
 };
 
-struct CurrentDepthModel : std::enable_shared_from_this<CurrentDepthModel> {
+struct CurrentDepthModel {
   mutable std::shared_mutex mutex;
   std::shared_ptr<DepthSession> ready;
   Microsoft::WRL::ComPtr<ID3D12Device> device;
@@ -48,14 +47,14 @@ struct CurrentDepthModel : std::enable_shared_from_this<CurrentDepthModel> {
   std::filesystem::path assets;
   HMODULE module = nullptr;
 
-  std::shared_ptr<DepthSession> OpenSession(DepthGraphPreference preference = DepthGraphPreference::PREFER_PACKED) const {
+  std::shared_ptr<DepthSession> OpenSession() const {
     const auto open = [&](ID3D12CommandQueue* target, std::string_view purpose) -> std::shared_ptr<DepthSession> {
       auto session = std::make_shared<DepthSession>();
-      const bool initialized = session->Initialize(device.Get(), target, assets, true, preference);
+      const bool initialized = session->Initialize(device.Get(), target, assets, true);
       session->ReportSelection(purpose);
       if (!initialized) return {};
 #if defined(NR_NEXUS_DEV_CONTROL)
-      xefg_stage_timing::CurrentDepthGraphSelected(target, session->graph == DepthGraph::PACKED);
+      xefg_stage_timing::CurrentDepthGraphSelected(target, true);
 #endif
       return session;
     };
@@ -71,56 +70,6 @@ struct CurrentDepthModel : std::enable_shared_from_this<CurrentDepthModel> {
   std::shared_ptr<DepthSession> ReadySession() const {
     std::shared_lock lock(mutex, std::try_to_lock);
     return (lock.owns_lock() ? ready : nullptr);
-  }
-
- private:
-  struct StockReload {
-    std::shared_ptr<CurrentDepthModel> state;
-    HMODULE module = nullptr;
-  };
-
-  static DWORD WINAPI LoadStock(void* argument) {
-    HMODULE module = nullptr;
-    {
-      const std::unique_ptr<StockReload> job(static_cast<StockReload*>(argument));
-      module = job->module;
-      try {
-        auto session = job->state->OpenSession(DepthGraphPreference::STOCK_ONLY);
-        if (session != nullptr) {
-          std::unique_lock lock(job->state->mutex);
-          job->state->ready = std::move(session);
-        }
-      } catch (...) {
-        OutputDebugStringA("[" NR_NEXUS_NAME "] DA2 on-queue stock reload failed\n");
-      }
-    }
-    FreeLibraryAndExitThread(module, 0);
-  }
-
- public:
-  // Called after a failed RunQueued. The caller still owns the failed slot,
-  // and must fence any work that RunQueued may already have submitted.
-  void RequestStockFallback(const std::shared_ptr<DepthSession>& failed_session) {
-    if (failed_session == nullptr || failed_session->graph != DepthGraph::PACKED) return;
-    {
-      std::unique_lock lock(mutex);
-      if (ready != failed_session) return;
-      ready.reset();
-    }
-    OutputDebugStringA("[" NR_NEXUS_NAME "] DA2 on-queue packed inference failed; reloading stock\n");
-    auto state = weak_from_this().lock();
-    auto* job = (state != nullptr ? new (std::nothrow) StockReload{.state = std::move(state)} : nullptr);
-    if (job != nullptr) {
-      if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&LoadStock), &job->module)) {
-        if (const auto thread = CreateThread(nullptr, 0, LoadStock, job, 0, nullptr); thread != nullptr) {
-          CloseHandle(thread);
-          return;
-        }
-        FreeLibrary(job->module);
-      }
-      delete job;
-    }
-    OutputDebugStringA("[" NR_NEXUS_NAME "] DA2 on-queue stock reload could not start\n");
   }
 };
 
@@ -150,7 +99,6 @@ struct Anchor {
   uint64_t producer_value = 0;
   uint64_t generation = 0, sequence = 0;
   uint32_t width = 0, height = 0;
-  DepthGraph graph = DepthGraph::NONE;
 };
 
 struct GuideConstants {
@@ -199,6 +147,7 @@ struct AnchorWorker {
   std::optional<MediaPreparation> media_pending;
   std::shared_ptr<Anchor> media_ready;
   MediaTicketDx12 last_media;
+  MediaTicketDx12 failed_media;
   MediaImageDx12 media_target;
   int64_t media_retain_until_qpc = 0;
   bool media_running = false;
@@ -268,7 +217,6 @@ static DWORD WINAPI AnchorWorkerEntry(void* argument) {
         slot = std::make_shared<Anchor>();
         slot->width = session->width;
         slot->height = session->height;
-        slot->graph = session->graph;
         if (!slot->input.Create(state->device.Get(), pixels * 3 * sizeof(float))
             || !slot->output.Create(state->device.Get(), pixels * sizeof(float))) {
           completion_ready = false;
@@ -431,6 +379,12 @@ static DWORD WINAPI AnchorWorkerEntry(void* argument) {
       if (media.has_value()) {
         const bool recorded = anchor != nullptr && prepare_media(*media, *anchor);
         const bool inferred = recorded && infer();
+        if (recorded && !inferred) {
+          std::unique_lock lock(state->mutex);
+          if (state->last_media == media->ticket) {
+            state->failed_media = media->ticket;
+          }
+        }
         const bool drained = !recorded || wait_completed(INFINITE) || wait_completed(5000);
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
@@ -445,6 +399,9 @@ static DWORD WINAPI AnchorWorkerEntry(void* argument) {
           if (!drained) {
             // A failed GPU completion can't return write ownership to the producer.
             state->stopping = true;
+            if (state->last_media == media->ticket) {
+              state->failed_media = media->ticket;
+            }
           } else {
             state->media_retired->Signal(media->retired_value);
           }
@@ -467,10 +424,23 @@ static DWORD WINAPI AnchorWorkerEntry(void* argument) {
       }
       const bool ordered = SUCCEEDED(queue->Wait(anchor->producer_fence.Get(), anchor->producer_value));
       const bool inferred = ordered && infer();
+      const auto invalidate_anchor = [&] {
+        state->completed.reset();
+        state->failed_generation = anchor->generation;
+        state->failed_sequence = anchor->sequence;
+      };
+      if (!inferred) {
+        // Withdraw the old prediction as soon as failure is known. Its GPU
+        // readers and the failed model call still retire on their own fences.
+        std::unique_lock lock(state->mutex);
+        invalidate_anchor();
+        state->error = (ordered ? session->error : "Depth model producer wait failed");
+      }
       const bool drained = !ordered || wait_completed(INFINITE) || wait_completed(5000);
       if (!drained) {
         {
           std::unique_lock lock(state->mutex);
+          invalidate_anchor();
           state->stopping = true;
           state->initialized = false;
           state->error = "Depth model work has no proven completion";
@@ -482,37 +452,17 @@ static DWORD WINAPI AnchorWorkerEntry(void* argument) {
         break;
       }
       dispatch->binding.reset();
-      const auto inference_error = session->error;
-      if (ordered && !inferred && session->graph == DepthGraph::PACKED) {
-        auto stock = std::make_unique<DepthSession>();
-        const bool opened = stock->Initialize(state->device.Get(), queue.Get(), state->assets, false,
-                                               DepthGraphPreference::STOCK_ONLY);
-        stock->ReportSelection("anchor worker after packed inference failed");
-        std::unique_lock lock(state->mutex);
-        state->completed.reset();
-        if (opened) {
-          session = std::move(stock);
-        } else {
-          state->initialized = false;
-          completion_ready = false;
-        }
-      }
       // Only an actual completion fence publishes the anchor across queues.
       // Waiting is confined to this worker, never a frame-recording callback.
       {
         std::unique_lock lock(state->mutex);
         if (inferred) {
-          anchor->graph = session->graph;
-          state->failed_generation = state->failed_sequence = 0;
           state->completed = std::move(anchor);
-        } else {
-          state->failed_generation = anchor->generation;
-          state->failed_sequence = anchor->sequence;
+          state->error.clear();
         }
         state->inference_ms = std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - inference_started)
                                   .count();
-        state->error = inference_error;
         state->busy = false;
       }
       anchor.reset();

@@ -83,6 +83,87 @@ function Get-DepthPython {
     return $python
 }
 
+function Export-DepthGraph {
+    param([string]$Python, [string]$Output)
+    $sourceCandidates = @()
+    $weightCandidates = @()
+    if ($SourceCache) {
+        $sourceCandidates += Join-Path $SourceCache $lock.depth.source.archive
+        $weightCandidates += Join-Path $SourceCache $lock.depth.weights.archive
+    }
+    $sourceArchive = Get-VerifiedArtifact -URL $lock.depth.source.url -SHA256 $lock.depth.source.sha256 -Existing $sourceCandidates
+    $weights = Get-VerifiedArtifact -URL $lock.depth.weights.url -SHA256 $lock.depth.weights.sha256 -Existing $weightCandidates
+    $modelSources = Resolve-NexusProjectPath -Root $root -Path (Join-Path $work 'depth-source')
+    $modelSource = Join-Path $modelSources $lock.depth.source_directory
+    if (-not (Test-Path -LiteralPath (Join-Path $modelSource 'depth_anything_v2/dpt.py'))) {
+        [IO.Compression.ZipFile]::ExtractToDirectory($sourceArchive, $modelSources, $true)
+    }
+    if ($Offline) {
+        & $Python -m pip install --no-index --find-links (Join-Path $cache 'wheels') @($lock.depth.export_packages) "torch==$($lock.depth.torch)" "torchvision==$($lock.depth.torchvision)"
+    } else {
+        & $Python -m pip install --index-url https://pypi.org/simple @($lock.depth.export_packages)
+        if ($LASTEXITCODE -ne 0) { throw 'Pinned depth-export dependencies failed.' }
+        & $Python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==$($lock.depth.torch)" "torchvision==$($lock.depth.torchvision)"
+    }
+    if ($LASTEXITCODE -ne 0) { throw 'Pinned PyTorch exporter setup failed.' }
+    & $Python (Join-Path $PSScriptRoot 'export-temporal-depth.py') --source $modelSource --weights $weights --output $Output --height $lock.depth.graph.shape[2] --width $lock.depth.graph.shape[3]
+    if ($LASTEXITCODE -ne 0 -or -not (Test-InputHash -Path $Output -SHA256 $lock.depth.graph.sha256)) {
+        throw 'Depth graph differs from the approved export recipe. Keep the actual output for diagnosis; do not ship it as the locked model.'
+    }
+}
+
+function Initialize-PackedDepthGraph {
+    $packed = Resolve-NexusProjectPath -Root $root -Path (Join-Path $dependencies $lock.depth.packed_graph.file)
+    $packedHash = $lock.depth.packed_graph.sha256
+    if (Test-InputHash -Path $packed -SHA256 $packedHash) { return }
+
+    $legacyPacked = Resolve-NexusProjectPath -Root $root -Path (Join-Path $dependencies $lock.depth.packed_graph.legacy_file)
+    if (Test-InputHash -Path $legacyPacked -SHA256 $packedHash) {
+        Move-Item -LiteralPath $legacyPacked -Destination $packed -Force
+        return
+    }
+
+    $candidate = Join-Path $processTemp ('packed-depth-' + [guid]::NewGuid().ToString('N') + '.onnx')
+    try {
+        $cachedPacked = if ($SourceCache) {
+            foreach ($name in @($lock.depth.packed_graph.file, $lock.depth.packed_graph.legacy_file)) {
+                $cached = Join-Path $SourceCache $name
+                if (Test-InputHash -Path $cached -SHA256 $packedHash) { $cached; break }
+            }
+        }
+        if ($cachedPacked) {
+            Copy-Item -LiteralPath $cachedPacked -Destination $candidate
+        } else {
+            $export = Resolve-NexusProjectPath -Root $root -Path (Join-Path $cache $lock.depth.graph.cache_file)
+            $graphCandidates = @($export, (Join-Path $dependencies $lock.depth.graph.file))
+            if ($SourceCache) { $graphCandidates += Join-Path $SourceCache $lock.depth.graph.cache_file }
+            $graph = $graphCandidates | Where-Object { Test-InputHash -Path $_ -SHA256 $lock.depth.graph.sha256 } | Select-Object -First 1
+            $python = Get-DepthPython
+            if ($graph) {
+                # An existing export only needs the pinned ONNX toolchain.
+                $fusionPackages = @($lock.depth.export_packages | Where-Object { $_ -match '^(ml_dtypes|numpy|onnx|protobuf|typing_extensions)==' })
+                if ($Offline) {
+                    & $python -m pip install --no-index --find-links (Join-Path $cache 'wheels') @fusionPackages
+                } else {
+                    & $python -m pip install --index-url https://pypi.org/simple @fusionPackages
+                }
+                if ($LASTEXITCODE -ne 0) { throw 'Pinned attention-fusion dependencies failed.' }
+            } else {
+                $graph = $export
+                Export-DepthGraph -Python $python -Output $graph
+            }
+            & $python (Join-Path $PSScriptRoot 'fuse-temporal-depth.py') --source $graph --output $candidate
+            if ($LASTEXITCODE -ne 0) { throw 'Packed depth graph generation failed.' }
+        }
+        if (-not (Test-InputHash -Path $candidate -SHA256 $packedHash)) {
+            throw 'Packed depth graph differs from the locked attention rewrite.'
+        }
+        Move-Item -LiteralPath $candidate -Destination $packed -Force
+    } finally {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { Remove-Item -LiteralPath $candidate }
+    }
+}
+
 function Assert-PreparedInputs {
     foreach ($sdk in $sdks) {
         foreach ($dependencyInput in $sdk.files) {
@@ -182,68 +263,7 @@ try {
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
         Copy-Item -LiteralPath $source[0] -Destination $target
     }
-    $graph = Resolve-NexusProjectPath -Root $root -Path (Join-Path $dependencies $lock.depth.graph.file)
-    if (-not (Test-InputHash -Path $graph -SHA256 $lock.depth.graph.sha256)) {
-        $cachedGraph = if ($SourceCache) { Join-Path $SourceCache $lock.depth.graph.cache_file } else { $null }
-        if ($cachedGraph -and (Test-InputHash -Path $cachedGraph -SHA256 $lock.depth.graph.sha256)) {
-            Copy-Item -LiteralPath $cachedGraph -Destination $graph
-        } else {
-            $sourceCandidates = @()
-            $weightCandidates = @()
-            if ($SourceCache) {
-                $sourceCandidates += Join-Path $SourceCache $lock.depth.source.archive
-                $weightCandidates += Join-Path $SourceCache $lock.depth.weights.archive
-            }
-            $sourceArchive = Get-VerifiedArtifact -URL $lock.depth.source.url -SHA256 $lock.depth.source.sha256 -Existing $sourceCandidates
-            $weights = Get-VerifiedArtifact -URL $lock.depth.weights.url -SHA256 $lock.depth.weights.sha256 -Existing $weightCandidates
-            $modelSources = Resolve-NexusProjectPath -Root $root -Path (Join-Path $work 'depth-source')
-            $modelSource = Join-Path $modelSources $lock.depth.source_directory
-            if (-not (Test-Path -LiteralPath (Join-Path $modelSource 'depth_anything_v2/dpt.py'))) {
-                [IO.Compression.ZipFile]::ExtractToDirectory($sourceArchive, $modelSources, $true)
-            }
-            $python = Get-DepthPython
-            if ($Offline) {
-                & $python -m pip install --no-index --find-links (Join-Path $cache 'wheels') @($lock.depth.export_packages) "torch==$($lock.depth.torch)" "torchvision==$($lock.depth.torchvision)"
-            } else {
-                & $python -m pip install --index-url https://pypi.org/simple @($lock.depth.export_packages)
-                if ($LASTEXITCODE -ne 0) { throw 'Pinned depth-export dependencies failed.' }
-                & $python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==$($lock.depth.torch)" "torchvision==$($lock.depth.torchvision)"
-            }
-            if ($LASTEXITCODE -ne 0) { throw 'Pinned PyTorch exporter setup failed.' }
-            & $python (Join-Path $PSScriptRoot 'export-temporal-depth.py') --source $modelSource --weights $weights --output $graph --height $lock.depth.graph.shape[2] --width $lock.depth.graph.shape[3]
-            if ($LASTEXITCODE -ne 0 -or -not (Test-InputHash -Path $graph -SHA256 $lock.depth.graph.sha256)) {
-                throw 'Depth graph differs from the approved export recipe. Keep the actual output for diagnosis; do not ship it as the locked model.'
-            }
-        }
-    }
-    $packed = Resolve-NexusProjectPath -Root $root -Path (Join-Path $dependencies $lock.depth.packed_graph.file)
-    if (-not (Test-InputHash -Path $packed -SHA256 $lock.depth.packed_graph.sha256)) {
-        $cachedPacked = if ($SourceCache) { Join-Path $SourceCache $lock.depth.packed_graph.file } else { $null }
-        $candidate = Join-Path $processTemp ('packed-depth-' + [guid]::NewGuid().ToString('N') + '.onnx')
-        try {
-            if ($cachedPacked -and (Test-InputHash -Path $cachedPacked -SHA256 $lock.depth.packed_graph.sha256)) {
-                Copy-Item -LiteralPath $cachedPacked -Destination $candidate
-            } else {
-                $python = Get-DepthPython
-                # This rewrite uses the pinned ONNX toolchain without PyTorch.
-                $fusionPackages = @($lock.depth.export_packages | Where-Object { $_ -match '^(ml_dtypes|numpy|onnx|protobuf|typing_extensions)==' })
-                if ($Offline) {
-                    & $python -m pip install --no-index --find-links (Join-Path $cache 'wheels') @fusionPackages
-                } else {
-                    & $python -m pip install --index-url https://pypi.org/simple @fusionPackages
-                }
-                if ($LASTEXITCODE -ne 0) { throw 'Pinned attention-fusion dependencies failed.' }
-                & $python (Join-Path $PSScriptRoot 'fuse-temporal-depth.py') --source $graph --output $candidate
-                if ($LASTEXITCODE -ne 0) { throw 'Packed depth graph generation failed.' }
-            }
-            if (-not (Test-InputHash -Path $candidate -SHA256 $lock.depth.packed_graph.sha256)) {
-                throw 'Packed depth graph differs from the locked attention rewrite.'
-            }
-            Move-Item -LiteralPath $candidate -Destination $packed -Force
-        } finally {
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) { Remove-Item -LiteralPath $candidate }
-        }
-    }
+    Initialize-PackedDepthGraph
     $sdkBuildRun = $false
     if (-not $PrepareOnly) {
         if (-not $CMakePath) {

@@ -587,7 +587,7 @@ struct Context {
   uint64_t generation = 0, sequence = 0, dispatched_sources = 0, requested_anchor = 0;
   uint64_t flow_sequence = 0, flow_sources = 0;
   uint64_t feedback_sequence = 0, anchor_floor = 0;
-  uint64_t depth_anchor_sequence = 0;
+  uint64_t depth_anchor_sequence = 0, depth_failure_sequence = 0;
   static constexpr uint64_t ANCHOR_INTERVAL = 15;
   static constexpr uint64_t EARLIEST_ANCHOR_REFRESH = 5;
   static constexpr uint64_t MAX_PROPAGATED_ANCHOR_AGE = 2 * ANCHOR_INTERVAL;
@@ -663,10 +663,17 @@ struct Context {
     const auto run_start = target->timing.Active() && (!compute || target->timed_depth_fence != nullptr)
         ? xefg_stage_timing::Qpc() : 0;
 #endif
+    const bool first_failure = target->session->error.empty();
     if (!target->session->RunQueued(target->binding)) {
-      if (current_depth != nullptr) current_depth->RequestStockFallback(target->session);
+      // The guide list already contains the plane. The caller still fences
+      // work the failed run may have submitted for this slot.
+      if (first_failure) {
+        const auto message = "[" NR_NEXUS_NAME "] DA2 on-queue inference failed; using plane: " + target->session->error + '\n';
+        OutputDebugStringA(message.c_str());
+      }
       return false;
     }
+    target->session->error.clear();
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto run_end = run_start != 0 ? xefg_stage_timing::Qpc() : 0;
 #endif
@@ -1361,6 +1368,7 @@ struct Context {
       verified_media_anchor.reset();
       anchor_floor = input.source_sequence;
       depth_anchor_sequence = 0;
+      depth_failure_sequence = 0;
       anchor_refresh_due = true;
     }
     const auto* staged_nvof = (nvof_motion != nullptr && nvof_motion->products[input.slot].Matches(input)
@@ -1472,6 +1480,7 @@ struct Context {
       feedback_sequence = 0;
       anchor_floor = input.source_sequence;
       depth_anchor_sequence = 0;
+      depth_failure_sequence = 0;
       anchor_refresh_due = true;
     }
     if (anchor_worker != nullptr && anchor_worker->media_needs_slot.load(std::memory_order_relaxed)) {
@@ -1561,10 +1570,22 @@ struct Context {
         anchor = anchor_worker->completed;
         model_width = anchor_worker->width;
         model_height = anchor_worker->height;
-        if (requested_anchor != 0 && anchor_worker->failed_generation == input.source_generation
-            && anchor_worker->failed_sequence == requested_anchor) {
-          anchor_refresh_due = true;
+        if (anchor_worker->failed_generation == input.source_generation
+            && anchor_worker->failed_sequence <= input.source_sequence) {
+          depth_failure_sequence = std::max(depth_failure_sequence, anchor_worker->failed_sequence);
+          if (requested_anchor != 0 && anchor_worker->failed_sequence == requested_anchor) {
+            anchor_refresh_due = true;
+          }
         }
+        if (confirmed_media != nullptr && anchor_worker->failed_media == *confirmed_media) {
+          depth_failure_sequence = input.source_sequence;
+        }
+      }
+      // A failed refresh can invalidate both the raw anchor and a dense
+      // prediction propagated from it. Motion and reader history are separate.
+      if (depth_anchor_sequence <= depth_failure_sequence) {
+        depth_history_valid = false;
+        depth_anchor_sequence = 0;
       }
       if (confirmed_media != nullptr) {
         std::unique_lock lock(anchor_worker->mutex, std::try_to_lock);
@@ -1585,6 +1606,7 @@ struct Context {
       }
       if (verified_media_anchor != nullptr) {
         if (verified_media_anchor->generation != input.source_generation || verified_media_anchor->sequence < anchor_floor
+            || verified_media_anchor->sequence <= depth_failure_sequence
             || verified_media_anchor->sequence > input.source_sequence
             || input.source_sequence - verified_media_anchor->sequence >= RING_SIZE
             || (!media_anchor && anchor != nullptr && anchor->generation == input.source_generation
@@ -1599,6 +1621,7 @@ struct Context {
     std::array<ID3D12Resource*, RING_SIZE> chain{};
     uint32_t chain_count = 0;
     if (anchor != nullptr && anchor->generation == input.source_generation && anchor->sequence >= anchor_floor
+        && anchor->sequence > depth_failure_sequence
         && anchor->sequence <= input.source_sequence && input.source_sequence - anchor->sequence < RING_SIZE) {
       for (uint64_t source = input.source_sequence; source > anchor->sequence; --source) {
         if (source == input.source_sequence) {
