@@ -14,6 +14,10 @@
 #include <shared_mutex>
 #include <utility>
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "dev_xefg_stage_timing.hpp"
+#endif
+
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_output {
 using Microsoft::WRL::ComPtr;
 
@@ -255,6 +259,12 @@ class StagedOutput {
     if (const auto hr = copy->allocator->Reset(); FAILED(hr)) return fail(hr);
     if (const auto hr = commands_->Reset(copy->allocator.Get(), nullptr); FAILED(hr)) return fail(hr);
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto copy_value = submitted_ + 1;
+    copy->timing.Start(device_.Get(), display_.Get(),
+                       {.group = xefg_stage_timing::OUTPUT_COPY_GROUP, .sequence = copy_value}, 4);
+    copy->timing.Mark(commands_.Get(), 0);
+#endif
     // The producer handoff includes any SDK waits ahead of the final write.
     std::array<D3D12_RESOURCE_BARRIER, 2> barriers{
         D3D12_RESOURCE_BARRIER{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -263,11 +273,21 @@ class StagedOutput {
                               .Transition = {destination.Get(), 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST}},
     };
     commands_->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+#if defined(NR_NEXUS_DEV_CONTROL)
+    copy->timing.Mark(commands_.Get(), 1);
+#endif
     commands_->CopyResource(destination.Get(), source.image.Get());
+#if defined(NR_NEXUS_DEV_CONTROL)
+    copy->timing.Mark(commands_.Get(), 2);
+#endif
     for (auto& barrier : barriers) {
       std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
     }
     commands_->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+#if defined(NR_NEXUS_DEV_CONTROL)
+    copy->timing.Mark(commands_.Get(), 3);
+    copy->timing.Resolve(commands_.Get());
+#endif
     if (const auto hr = commands_->Close(); FAILED(hr)) return fail(hr);
 
     if (source.handoff != 0) {
@@ -275,9 +295,20 @@ class StagedOutput {
     }
     copy->destination = std::move(destination);
     ID3D12CommandList* work[]{commands_.Get()};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto submit_before = (copy->timing.Active() ? xefg_stage_timing::Qpc() : 0);
+#endif
     display_->ExecuteCommandLists(1, work);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (submit_before != 0) {
+      copy->timing.RecordCpu(submit_before, xefg_stage_timing::Qpc());
+    }
+#endif
     copy->retire = ++submitted_;
     const auto hr = display_->Signal(fence_.Get(), submitted_);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    copy->timing.Submitted(fence_.Get(), submitted_, 0, copy_value);
+#endif
     {
       std::unique_lock lock(mutex_);
       source.retire = copy->retire;
@@ -397,6 +428,9 @@ class StagedOutput {
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12Resource> destination;
     uint64_t retire = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    xefg_stage_timing::Sample timing;
+#endif
   };
 
   HRESULT MakeAllocators(UINT count) noexcept {

@@ -16,6 +16,8 @@
 
 namespace renodx::addons::dlss5::temporal_backend::xefg_stage_timing {
 
+inline constexpr uint32_t OUTPUT_COPY_GROUP = 3;
+
 inline TraceLoggingHProvider Provider() noexcept {
   TRACELOGGING_DEFINE_PROVIDER_STORAGE(
       provider, "NRNexusXeFGGpu",
