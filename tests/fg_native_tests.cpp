@@ -2648,6 +2648,7 @@ int main(int argc, char** argv) {
       std::array<const NVSDK_NGX_Handle*, 4> temporal_handles{};
       uint32_t observed_frame = 0;
       uint32_t observed_calls = 0;
+      bool expected_reset = false;
       std::vector<std::string> parameter_errors;
       const auto observe_parameter = [&](bool matches, const std::string& message) {
         if (!matches) {
@@ -2694,8 +2695,8 @@ int main(int argc, char** argv) {
                  std::pair{"DLSSNR.MVecSubrectHeight", composition_input.guide_height}}) {
           observe_parameter(native::GetUInt(block, key, UINT32_MAX) == expected, key);
         }
-        observe_parameter(native::GetInt(block, "DLSSNR.Reset", -1) == (composition_input.reset ? 1 : 0),
-              "DLSSNR.Reset expected=" + std::to_string(composition_input.reset ? 1 : 0)
+        observe_parameter(native::GetInt(block, "DLSSNR.Reset", -1) == (expected_reset ? 1 : 0),
+              "DLSSNR.Reset expected=" + std::to_string(expected_reset ? 1 : 0)
                   + " actual=" + std::to_string(native::GetInt(block, "DLSSNR.Reset", -1)));
         ++observed_calls;
       };
@@ -2707,9 +2708,11 @@ int main(int argc, char** argv) {
         composition_input.jitter_y = (observed_frame % 2 == 0 ? -0.375f : 0.5f);
         composition_input.motion_x = observed_frame % 3;
         composition_input.motion_y = observed_frame % 2;
-        composition_input.depth_x = 2 - observed_frame % 3;
-        composition_input.depth_y = 1 - observed_frame % 2;
+        // Change the depth read layout once, independently of the game reset.
+        composition_input.depth_x = (observed_frame == 0 ? 2 : 1);
+        composition_input.depth_y = (observed_frame == 0 ? 1 : 0);
         composition_input.reset = observed_frame == 2;
+        expected_reset = observed_frame == 1 || composition_input.reset;
         observed_calls = 0;
         const auto calls_before = model_calls;
         native::fg_service::Record(&stream, &composition_slot, gpu.list.Get(), composition_input,
@@ -2723,8 +2726,8 @@ int main(int argc, char** argv) {
               "each consecutive real frame updates both two-pass contracts at the NGX boundary");
         for (const auto& recorded : composition_recordings) {
           Check(recorded.model_evaluate_mask == 3u && recorded.model_pass_mask == 3u
-                    && recorded.model_reset_mask == (composition_input.reset ? 3u : 0u),
-                "both pass histories reset once and recover on the next real frame");
+                    && recorded.model_reset_mask == (expected_reset ? 3u : 0u),
+                "both pass histories follow the depth layout and game resets");
         }
         gpu.Submit();
       }
