@@ -658,19 +658,15 @@ class SwapChain final : public IDXGISwapChain4 {
       if (SUCCEEDED(result)) {
         std::unique_lock lock(work_mutex_);
         can_pace = !stopping_ && !capacity_pressure_ && !item.display_paced && item.arrival.slot.step > 0;
+        plan = timing_->Schedule(item.arrival, now, can_pace);
       }
-      if (can_pace) {
-        // The frame's contents are ready when it enters Windows' flip queue.
-        // The worker waits on the existing copy fence, off the SDK caller.
-        result = staged_.WaitForCopy(transfer.fence_value);
-      }
-      [[maybe_unused]] const auto ready = (can_pace && SUCCEEDED(result) ? OutputQpc() : 0);
-      if (SUCCEEDED(result)) {
-        std::unique_lock lock(work_mutex_);
-        can_pace = can_pace && !stopping_ && !capacity_pressure_;
-        plan = timing_->Schedule(item.arrival, OutputQpc(), can_pace);
-      }
+      // DXGI orders the flip after the copy on its own DIRECT queue. Once
+      // the release time is due, it can queue that dependency immediately.
       [[maybe_unused]] const bool waited = (SUCCEEDED(result) && plan.target > OutputQpc() && timing_->WaitUntil(plan.target));
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const auto completed = (transfer.fence_value != 0 ? staged_.Fence()->GetCompletedValue() : 0);
+      const auto ready = (completed != 0 && completed != UINT64_MAX && transfer.fence_value <= completed ? OutputQpc() : 0);
+#endif
       const auto entry = OutputQpc();
       const bool issued = SUCCEEDED(result);
       if (issued) {
@@ -708,7 +704,7 @@ class SwapChain final : public IDXGISwapChain4 {
             TraceLoggingBool(item.arrival.application_in_present, "ApplicationInPresent"),
             TraceLoggingBool(item.display_paced, "DisplayPaced"), TraceLoggingBool(waited, "Waited"),
             TraceLoggingString(item.display_paced ? "display-paced" : waited ? "timer"
-                               : can_pace ? "scheduled-ready" : "immediate", "Reason"),
+                               : can_pace ? "deadline-due" : "immediate", "Reason"),
             TraceLoggingBool(issued, "Issued"), TraceLoggingBool(result == S_OK, "Accepted"),
             TraceLoggingHResult(result, "Result"), TraceLoggingUInt64(plan.source_ready, "SourceReadyObservedQpc"),
             TraceLoggingUInt64(ready, "CopyReadyObservedQpc"),
