@@ -44,12 +44,12 @@ The Witcher 3 — Velen · Crookback Bog
 <a id="en-features"></a>
 ### What makes Nexus different
 
-This page describes the features in v0.8.0. See the guide for compatibility conditions on specific combinations.
+This page describes the features in v0.8.1. See the guide for compatibility conditions on specific combinations.
 
 | Feature | What you can use it for |
 | --- | --- |
-| **Estimate missing motion vectors and depth** | On compatible paths, choose AMD FidelityFX or NVIDIA Optical Flow to estimate motion when usable game motion is missing. Present NR can estimate missing depth separately. Matching game data takes priority. [Setup and checks](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
-| **Independent frame generation** | Enable it in the **Frame generation** tab for a compatible game without active frame generation. AMD FSR is the default engine. Intel XeSS-FG is selectable on compatible DX11 Bridge and DX12 windows. Vulkan uses AMD FSR. Independent FG starts off and can run with NR off. [Engine, restart and status](docs/USER_GUIDE.md#en-frame-generation) |
+| **Estimate missing motion and choose shared depth** | On compatible paths, fill in missing motion with AMD FidelityFX or NVIDIA Optical Flow. For missing depth, Present NR, Nexus DLAA and independent FG share the Fixed plane, DA2 every frame, and Intermittent DA2 + reprojection (default) options. Valid game depth takes priority. Present NR in **Required** mode still needs valid motion vectors from the game and can fill in depth alone. [Setup and checks](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
+| **Independent frame generation** | Enable it in the **Frame generation** tab for a compatible game without active frame generation. AMD FSR is the default engine, including on Vulkan. Compatible DX11 Bridge and DX12 windows can use Intel XeSS-FG and opt into experimental asynchronous pacing for XeSS-FG 2×. Independent FG and experimental pacing start off. FG can run with NR off. [Engine, restart and status](docs/USER_GUIDE.md#en-frame-generation) |
 | **Nexus optical-flow DLAA** | Smooth edges at the game's output resolution without upscaling. Use it on a compatible path with the game's and other add-ons' temporal upscaling and DLAA disabled. [How to enable it](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
 | **Set a target FPS and adjust NR resolution automatically** | Set a target output FPS including generated frames, a minimum scale and Default or 2–15 levels. Choose Prepare all levels or experimental On-demand preparation. NR lowers its resolution one level at a time while FPS stays below target, holds at the exact target and tries a higher level only with sustained FPS headroom. [Adaptive resolution and supported paths](docs/USER_GUIDE.md#en-adaptive-resolution) |
 | **Reuse NR edits every other frame (experimental)** | Enable x2 on the Quality page to refresh the NR edit every two base frames and apply its motion-reprojected edit to the new image between refreshes, aiming to lower NR cost. Off by default, with eligible same-hook multi-pass DX12 Render/Upscaled paths. Present remains single-pass; dynamic quality and frame pacing await acceptance. [Usage and requirements](docs/USER_GUIDE.md#en-edit-reuse) |
@@ -75,11 +75,11 @@ The interface offers **15 languages and seven themes**, with automatic ReShade l
 <a id="en-install"></a>
 ### Download, install and use
 
-**[Download v0.8.0 (Windows x64 ZIP)](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.0)** · **[View latest stable release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)**
+**[Download v0.8.1 (Windows x64 ZIP)](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.1)** · **[View latest stable release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)**
 
-This page covers **v0.8.0**. Download the ZIP and matching `.zip.sha256` from the [release page](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.0), which also contains the Release Notes. GitHub's **Source code** ZIP is source, not the add-on installation package.
+The release page contains the installation ZIP, matching `.zip.sha256` and Release Notes. Choose the Windows x64 installation asset under **Assets**.
 
-**Requirements.** Use Windows x64 and install [ReShade with full add-on support](https://reshade.me/) and **ReShade API 18** separately. To enable Neural Rendering, also obtain a compatible NVIDIA **`nvngx_dlssnr.dll`** and use a GPU and driver supported by that runtime. The v0.8.0 ZIP includes `nexus-temporal/` with the FidelityFX, Intel XeSS-FG/XeLL and depth dependencies. It also includes `nvngx_dlss.dll` (NVIDIA DLSS SR) for Nexus DLAA. The interface, translations and shaders are embedded in the add-on.
+**Requirements.** Use Windows x64 and install [ReShade with full add-on support](https://reshade.me/) and **ReShade API 18** separately. To enable Neural Rendering, also obtain a compatible NVIDIA **`nvngx_dlssnr.dll`** and use a GPU and driver supported by that runtime. The v0.8.1 ZIP includes `nexus-temporal/` with the FidelityFX, Intel XeSS-FG/XeLL and depth dependencies, including one shared optimized DA2 model. It also includes `nvngx_dlss.dll` (NVIDIA DLSS SR) for Nexus DLAA. The interface, translations and shaders are embedded in the add-on.
 
 For a first installation, use the third-party **RHI** tool to prepare ReShade and the runtime, then install Nexus separately. RHI is maintained by its upstream project. See [detailed/manual installation](docs/USER_GUIDE.md#en-install) or the [official RHI guide](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md). Full add-on ReShade and injection tools can trigger anti-cheat; use them only in single-player environments that allow these modifications.
 
@@ -303,12 +303,12 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 <a id="zh-features"></a>
 ### 核心特色
 
-本页介绍 v0.8.0 的功能；特殊组合的兼容性条件见指南。
+本页介绍 v0.8.1 的功能。特殊组合的兼容性条件见指南。
 
 | 能力 | 玩家用途 |
 | --- | --- |
-| **估算缺失的运动矢量和深度** | 在兼容路径上，游戏运动矢量不可用时可选 AMD FidelityFX 或 NVIDIA 光流。Present NR 可单独估算缺失的深度。游戏已有匹配数据时优先使用。[开启与确认](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
-| **独立补帧** | 兼容游戏未启用其他补帧时，可在**补帧**页开启。默认引擎是 AMD FSR，兼容的 DX11 Bridge 和 DX12 窗口可选 Intel XeSS-FG，Vulkan 使用 AMD FSR。独立补帧默认关闭，关闭 NR 时也可使用。[引擎、重启与状态](docs/USER_GUIDE.md#zh-frame-generation) |
+| **补足缺失的运动矢量，共用深度设置** | 在兼容路径上，可选 AMD FidelityFX 或 NVIDIA 光流补足缺失的运动矢量。缺少深度时，Present NR、Nexus DLAA 和独立补帧共用固定平面、每帧 DA2 或间歇 DA2＋重投影（默认）三档。有效的游戏深度优先。Present NR 的**必需**模式仍要求有效的游戏运动矢量，可以单独补深度。[开启与确认](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
+| **独立补帧** | 兼容游戏未启用其他补帧时，可在**补帧**页开启。默认引擎是 AMD FSR，Vulkan 也使用它。兼容的 DX11 Bridge 和 DX12 窗口可选 Intel XeSS-FG，也可为 XeSS-FG 2× 试用实验性异步送显。独立补帧和实验性送显均默认关闭，关闭 NR 时也可使用补帧。[引擎、重启与状态](docs/USER_GUIDE.md#zh-frame-generation) |
 | **Nexus 光流 DLAA** | 在游戏输出分辨率平滑边缘，无需放大画面。适用于兼容路径，使用前关闭游戏及其他插件的时域超分和 DLAA。[开启方法](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
 | **设定目标帧率，自动调整 NR 分辨率** | 设置含生成帧的目标输出 FPS、最低比例和默认或 2–15 档，选择全档预备或按需备档（实验）。持续欠帧时逐档降低 NR 分辨率，恰好达标即保持，持续有帧率余量才试升。[自适应分辨率与支持范围](docs/USER_GUIDE.md#zh-adaptive-resolution) |
 | **隔帧复用 NR 编辑（实验）** | 在画质页开启 x2，每两个基础帧更新一次 NR 编辑，中间帧将编辑随运动应用于新画面，用于降低 NR 开销。默认关闭，支持符合条件的 DX12 Render／Upscaled 同阶段多层；Present 维持单层限制，动态画质与帧节奏仍待验收。[操作与条件](docs/USER_GUIDE.md#zh-edit-reuse) |
@@ -334,9 +334,11 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 <a id="zh-install"></a>
 ### 下载、安装与使用
 
-**v0.8.0**：[Windows x64 插件 ZIP、SHA-256 与 Release Notes](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.0)。在版本页面下载 ZIP 和对应的 `.zip.sha256`。GitHub 的 **Source code** ZIP 是源码，不是安装包。
+**[下载 v0.8.1（Windows x64 ZIP）](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.1)** · **[查看最新正式版](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)**
 
-**运行条件。** 需要 Windows x64，并另行安装兼容 **ReShade API 18** 的[完整 Add-on 支持版 ReShade](https://reshade.me/)。只有启用神经渲染才需另行取得兼容的 NVIDIA **`nvngx_dlssnr.dll`**，并使用该 Runtime 支持的显卡和驱动。v0.8.0 安装包的 `nexus-temporal/` 包含 FidelityFX、Intel XeSS-FG／XeLL 和深度估算依赖，另附 Nexus DLAA 所用的 `nvngx_dlss.dll`（NVIDIA DLSS SR）。界面、翻译和着色器已编入插件。
+版本页面包含安装 ZIP、对应的 `.zip.sha256` 及版本说明。在 **Assets** 列表选择 Windows x64 安装包。
+
+**运行条件。** 需要 Windows x64，并另行安装兼容 **ReShade API 18** 的[完整 Add-on 支持版 ReShade](https://reshade.me/)。只有启用神经渲染才需另行取得兼容的 NVIDIA **`nvngx_dlssnr.dll`**，并使用该 Runtime 支持的显卡和驱动。v0.8.1 安装包的 `nexus-temporal/` 包含 FidelityFX、Intel XeSS-FG／XeLL 和深度估算依赖，其中包括一份共用的优化版 DA2。另附 Nexus DLAA 所用的 `nvngx_dlss.dll`（NVIDIA DLSS SR）。界面、翻译和着色器已编入插件。
 
 推荐新手用第三方工具 **RHI** 准备 ReShade 和 Runtime，再单独安装 Nexus；RHI 由其上游维护。[详细安装／手动安装](docs/USER_GUIDE.md#zh-install)与 [RHI 官方教程](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)可供查阅。完整 Add-on ReShade 与注入工具可能触发反作弊，请仅在允许相关修改的单机环境使用。
 

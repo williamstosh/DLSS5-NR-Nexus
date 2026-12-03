@@ -4,7 +4,7 @@
 
 ## English
 
-This guide covers **v0.8.0**. Start with installation, profiles and picture comparisons, then combine up to four NR passes, independent sizes and result edits as needed. **Experimental** marks trial paths with special conditions that are off by default; **Not supported yet** marks unavailable combinations. Downloads and release details: [v0.8.0](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.0).
+This guide covers **v0.8.1**. Start with installation, profiles and picture comparisons, then combine up to four NR passes, independent sizes and result edits as needed. **Experimental** marks trial paths with special conditions that are off by default. **Not supported yet** marks unavailable combinations. [v0.8.1 downloads and release details](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.1)
 
 Images are reviewed offscreen previews with example states and numbers. See each feature's text for supported paths and usage.
 
@@ -21,11 +21,11 @@ Images are reviewed offscreen previews with example states and numbers. See each
 <a id="en-install"></a>
 ### Install, upgrade and uninstall
 
-You need Windows x64, a [compatible NVIDIA RTX GPU/driver](../README.md#en-gpu) and ReShade with full Add-on/API 18 support. The v0.8.0 ZIP includes `renodx-dlss5.addon64`, the `nexus-temporal/` folder with the FidelityFX, Intel XeSS-FG/XeLL and depth dependencies, and `nvngx_dlss.dll` for Nexus DLAA. Install ReShade separately. For Neural Rendering, obtain the compatible `nvngx_dlssnr.dll` runtime separately. Use only in single-player environments that permit modifications. Full Add-on support, injection and DLL replacement can trigger anti-cheat.
+You need Windows x64, a [compatible NVIDIA RTX GPU/driver](../README.md#en-gpu) and ReShade with full Add-on/API 18 support. The v0.8.1 ZIP includes `renodx-dlss5.addon64`, the `nexus-temporal/` folder with the FidelityFX, Intel XeSS-FG/XeLL and shared depth dependencies, and `nvngx_dlss.dll` for Nexus DLAA. Install ReShade separately. For Neural Rendering, obtain the compatible `nvngx_dlssnr.dll` runtime separately. Use only in single-player environments that permit modifications. Full Add-on support, injection and DLL replacement can trigger anti-cheat.
 
 #### Prepare ReShade and the runtime with RHI
 
-1. Close the game and back up existing add-ons, ReShade configuration and DLLs you will replace. Download the Windows x64 ZIP and matching `.zip.sha256` from the [v0.8.0 release page](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.0), then verify the archive. Download [the latest RHI](https://github.com/RankFTW/RHI/releases/latest).
+1. Close the game and back up existing add-ons, ReShade configuration and DLLs you will replace. Download the Windows x64 ZIP and matching `.zip.sha256` from the [v0.8.1 release page](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.1), then verify the archive. Download [the latest RHI](https://github.com/RankFTW/RHI/releases/latest).
 2. Select the game in RHI. If missing, click **+ (Manually add a game)**, select the actual game `.exe` and click **Add Game**, or drag the `.exe` onto the window. Select the executable used by the game process rather than its launcher; it may be under `Binaries/Win64`.
 3. Select **Game Overrides → ReShade Channel → Stable** for full Add-on support, then install under **Components → ReShade**. **No Addons cannot load NR Nexus.** For existing ReShade installations, check Add-on support and the API version before installing again.
 4. In the **DLSS / Streamline → Neural Rendering** column, choose **310.9.16 (20/30/40/50)** and click **Deploy DLL** to deploy the NR runtime separately, without another NR Add-on. **RHI 2.8.8 also attempts to deploy the newest `nvngx_dlss.dll` (SR) in the game installation root, backing up an existing file as `.original`. Use manual installation to keep your SR version.** If the game already has DLSS but this column is missing, use **Settings → Tools & Maintenance → Full refresh**. Without game DLSS, or if the column remains missing, follow manual installation below.
@@ -106,9 +106,9 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 AMD FSR remains the default independent engine; it inserts at most one frame between adjacent game frames. Where the Intel device and window support it, **Intel XeSS-FG generated frames** sets the number to insert, with one by default. **XeLL output FPS limit** counts game and generated frames together, and zero adds no limit. It is available only when the window exposes a verified timing point for XeLL; a disabled control is not an active limiter. These settings do not change the game's built-in FG or OptiScaler settings.
 
-**XeSS-FG pacing (experimental)** uses a separate presenter to space frames when Nexus runs standalone XeSS-FG at 2× in compatible DX11 and DX12 windows. Spacing can make some frames reach the screen later. This unreleased setting is off by default. Change it under **Frame generation** and restart the game to apply it to the next eligible swap chain. Other windows use standard XeSS-FG presentation.
+**XeSS-FG pacing (experimental)** is available in v0.8.1 and starts off. It uses a separate presenter to schedule frames when Nexus runs independent XeSS-FG at 2× in compatible DX11 and DX12 windows. It can make some frames reach the screen later. In a commercial DX12 test, generated frames reached the screen with either setting, and the experimental setting increased long gaps between displayed frames. Change it under **Frame generation** and restart the game. Other windows use standard XeSS-FG presentation.
 
-The Intel engine needs matching camera and depth inputs for the current game frame. If those inputs are unavailable, the game continues to show its base frames. Opening Home or F11 is supported only when the window can also supply the separate host interface layer; game compatibility and HDR interface output are still being validated.
+The Intel engine needs compatible camera and motion inputs for the current game frame. When depth alone is missing, it follows the shared depth setting. The game continues to show its base frames if another required input is unavailable. Opening Home or F11 is supported only when the window can also supply the separate host interface layer. Game compatibility and HDR interface output are still being validated.
 
 **AMD FSR frame pacing** tunes the timing of Nexus’s own FSR output. Vulkan provides **Pacing safety margin** (default **0.1 ms**, range 0–1) and **Pacing variance factor** (default **0.1**, range 0–1). DX11 and DX12 also offer **Allow hybrid sleep** (off), **Hybrid spin** (2 timer units, range 0–10, used with hybrid sleep) and **Use fence event waits** (off). While FSR is running, changes wait until it stops. Turn it off and on, or restart the game if required for the window, then check **Applied to this window**.
 
@@ -323,21 +323,21 @@ The add-on reports locations available through the actual input path. Standalone
 | --- | --- | --- |
 | Independent frame generation | **Off** / On | In compatible DX11 Bridge, DX12 and Vulkan windows, Nexus can insert an intermediate frame without game FG, even with NR off. Turn it on and restart the game. An existing FG provider stays in control. Interpolation can add input lag. |
 | DLAA (Estimated Motion) | **Off** / On | Runs NVIDIA DLAA at the current output size using Nexus optical flow, including with NR and independent FG off. Requires the DLSS Super Resolution runtime. Use it in games without temporal upscaling or DLAA. |
-| Depth and motion | **Optional** / Required / Never | Optional prefers matching game depth and motion and can fill in missing inputs. In v0.8.0, Required needs matching game depth and motion. With the unreleased shared depth update, Required needs valid game motion vectors for the current frame and follows the depth setting below if only depth is missing. Never uses neutral depth and motion for Present NR. |
+| Depth and motion | **Optional** / Required / Never | Optional prefers matching game depth and motion and can fill in missing inputs. Required needs valid game motion vectors for the current frame. If only depth is missing, Required follows the shared depth setting below. Never uses neutral depth and motion for Present NR. |
 | Independent FG engine | **AMD FSR** / Intel XeSS-FG | In supported DX11 and DX12 windows, choose the engine Nexus owns and restart the game. Intel XeSS-FG does not require OptiScaler. An existing game or external frame generator keeps control. |
 | Motion estimator | **AMD FidelityFX** / NVIDIA Optical Flow | Choose how Nexus estimates motion when it cannot use the game motion vectors. AMD works across compatible GPUs. Game motion takes priority when valid. Motion settings show controls for the selected estimator and preserve settings for the other estimator. Next to the selector, **Motion vectors** shows what NR and independent FG actually used, separately. An unconfirmed source does not mean the selected estimator was used. |
-| When native depth is missing (unreleased) | Fixed plane / DA2 every frame / **Intermittent DA2 + reprojection** | Present NR, Nexus independent FG and DLAA (Estimated Motion) share this setting. Valid game depth takes priority. Fixed plane gives the whole active area one depth. DA2 every frame estimates depth for each frame that needs it. Intermittent DA2 refreshes periodically and uses motion to carry depth forward. If an estimate is unavailable, for example due to model load failure, inference failure or incomplete coverage, an otherwise eligible frame uses a fixed plane for the whole active area. Configurations without this setting use Intermittent. |
+| When native depth is missing | Fixed plane / DA2 every frame / **Intermittent DA2 + reprojection** | Present NR, Nexus independent FG and DLAA (Estimated Motion) share this setting. Valid game depth takes priority. Fixed plane gives the whole active area one depth. DA2 every frame estimates depth for each frame that needs it. Intermittent DA2 refreshes periodically and uses motion to carry depth forward. Configurations without this setting use Intermittent. |
 | NVIDIA Optical Flow analysis size | **Compatible (960 pixels)** / Half source / Original source / Custom source scale / Fixed width | The default limits analysis to the compatible 960-pixel width. Half and Original use the active source area. Set a custom percentage with the slider and release or confirm to apply; use Fixed width to enter a pixel cap. The actual size may be adjusted in both axes to fit the device’s limits while keeping the aspect ratio. Check the current grid and analysis dimensions in Motion settings. The Quality / **Balanced** / Performance preset, output grid (**4 × 4** by default) and temporal hints (**on** by default) can be adjusted independently; only supported grid sizes apply. |
 | AMD analysis detail | **Standard** / Fine | Standard keeps the original motion-analysis grid (960 × 544 for full 4K). Fine uses a larger grid there (1280 × 720) and may take more GPU time. Finer analysis does not guarantee better motion in every scene. This changes only estimated AMD motion, not output or NR resolution. Diagnostics shows the actual grid and active source area after AMD motion has been submitted. |
 | AMD analysis size / width | **Use preset** / Half source / Original source / Custom source scale / Fixed width | The default preserves Standard/Fine. Half and Original analyze the active source area at half or original dimensions, aligned to 8 pixels. The custom percentage slider previews locally and applies once released or confirmed; each axis is at least 64 pixels. Fixed width accepts 64–16384 pixels, or 0 for the selected preset; the source is never deliberately enlarged. These are Nexus sampling policies, not AMD SDK quality modes. A failed custom allocation falls back to the compatible Standard grid. Motion settings and Diagnostics report the actual grid and source crop after real AMD motion delivery. Changing size rebuilds only the estimator when safe; output and NR resolution stay unchanged. |
-| AMD flow refinement (in development) | **Standard refinement** / High quality | This setting is absent from the current release package. With **AMD FidelityFX** selected, choose **High quality** to search for more motion matches at the analysis size you already use. It may take more GPU time. Frames use **Standard refinement** at the same size while high-quality shaders are being prepared or when the enhanced search cannot start. Once the search starts, the frame keeps verified refinements in eligible areas and the base result everywhere else. Old presets and custom slots restore **Standard refinement** if they lack this setting. **AMD optical flow output** shows the request, actual result, and any confirmed local limits. **Motion vectors** reports the source used by NR, independent FG, and DLAA when confirmed. It also shows the refinement submitted to external FFX when high quality was requested. |
+| AMD flow refinement | **Standard refinement** / High quality | With **AMD FidelityFX** selected, choose **High quality** to search for more motion matches at the same analysis size. It may take more GPU time. Frames use **Standard refinement** at the same size while high-quality shaders are being prepared or when the enhanced search cannot start. Once the search starts, the frame keeps verified refinements in eligible areas and the base result everywhere else. Old presets and custom slots restore **Standard refinement** if they lack this setting. **AMD optical flow output** shows the request, actual result, and any confirmed local limits. **Motion vectors** reports the source used by NR, independent FG and DLAA when confirmed. It also shows the refinement submitted to external FFX when high quality was requested. |
 | Keep the HUD | **On** | Uses model UI correction for the presented frame. If HUD elements still change, compare Upscaled instead. |
 | Frame encoding | **Auto** / SDR / HDR10 / scRGB | Auto uses swapchain colour-space evidence. Override only for incorrect declarations. |
 | HDR paper white | **0**, **0–1000 nits** | Zero follows a loaded, tone-mapping RenoDX HDR mod's game brightness, otherwise Windows SDR content brightness. A positive value overrides it. |
 | FG frame processing policy (Generated frames / Present Frames) | **Every frame (Every present, `NRPresentFrames=0`)** / Game frames (Game frames only, `NRPresentFrames=1`) | Every frame retains compatibility by enhancing each output that reaches ordinary Present. Game frames skips repeats when the captured input has not changed. Without identification evidence, permitted neutral depth/motion can still lead to per-present processing. Change game or third-party FG in its own settings, or see [Nexus independent FG](#en-estimated-guides-and-fg). |
 | Frame generation detection | **Auto** / Stable timing / Legacy timing | Auto uses the declared multiplier when available, otherwise stable cadence. Stable timing ignores declarations. Legacy timing is a compatibility fallback. |
 
-With the shared depth update, when depth is the only missing input and complete game or estimated depth cannot be supplied in time, the feature uses a fixed plane in its required depth format over the whole area it needs. It continues processing that frame and returns to complete depth as soon as it is available. This per-frame fallback leaves your saved depth choice in place.
+When depth is the only missing input, these features keep processing with a fixed plane over the whole active area until complete depth is available. This also applies if the model fails to load, inference fails, or an estimate has incomplete coverage. The fallback leaves your saved depth choice in place. Both DA2 modes use the same bundled `nexus-temporal/depth-anything-v2-small-nexus.onnx` model.
 
 Every frame remains the default. When a usable Render/Upscaled or Pre-FG entry exists, NR can enhance the game frame before the normal downstream handoff. Scenes served only at final presentation retain every-present compatibility. Game frames and x2 are separate choices; selecting Game frames does not enable edit reuse. Old INIs without `NRPresentFrames` still load `0`, and explicit `0/1` keep their meanings. Partial shared presets without this key keep the current choice; an explicit `0` in a Full preset restores Every frame. Older versions use the same key and values on rollback.
 
@@ -520,7 +520,7 @@ When reuse is available, NR generates a new edit every two base frames and repro
 
 Under the working-resolution controls in **Quality → Core quality**, enable **x2 edit reuse (experimental)** without restarting. Turn it off to restore regular NR. Present follows the selected frame policy. The toggle is saved with quality profiles and shared presets. The existing `NREditReuse` key under `[RenoDX.DLSS5]` remains supported.
 
-**The v0.8.0 package** uses the same switch. Under **Processing & compatibility → Hook point**, choose Upscaled (after SR) or Render (before SR) for eligible single-pass and same-hook multi-pass D3D12 configurations. Reuse follows the actual model request, which may be A, B or Auto resolving to a supported model. With Render, the game's SR still runs on every base frame. Ray Reconstruction uses the compatible Upscaled path.
+Under **Processing & compatibility → Hook point**, choose Upscaled (after SR) or Render (before SR) for eligible single-pass and same-hook multi-pass D3D12 configurations. Reuse follows the actual model request, which may be A, B or Auto resolving to a supported model. With Render, the game's SR still runs on every base frame. Ray Reconstruction uses the compatible Upscaled path.
 
 Reuse requires NR Runtime 310.9.16.0, writable HDR color for the current frame, matching depth and motion vectors, and both jitter offsets. Each offset may be up to half a render pixel. Motion vectors must exclude jitter. Multi-pass x2 with temporal filtering requires every pass to run at the hook point's full resolution. If any pass uses a smaller working resolution, the group runs every frame with its original settings. Eligible groups with mixed working resolutions and spatial-only Look can still reuse. Single-pass Upscaled can also reuse at a lower resolution with standard bilinear upsampling. It runs every frame when it needs lower-resolution Look transport. Mixed hook points and bound Region masks also run every frame. Adaptive resolution keeps its usual preparation and tier changes.
 
@@ -647,7 +647,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 ## 简体中文
 
-本指南对应 **v0.8.0**：从安装、选方案和比较画面开始，再按需组合最多四层 NR、独立尺寸和结果编辑。**实验性**表示有特殊条件且默认关闭的试用路径，**暂不支持**表示不可用组合。下载及版本说明见 [v0.8.0](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.0)。
+本指南对应 **v0.8.1**。从安装、选方案和比较画面开始，再按需组合最多四层 NR、独立尺寸和结果编辑。**实验性**表示有特殊条件且默认关闭的试用路径，**暂不支持**表示不可用组合。[v0.8.1 下载及版本说明](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.1)
 
 配图来自已审核的开发界面离屏预览，状态和数字为界面示例；各功能的安装包支持范围见正文。
 
@@ -664,11 +664,11 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 <a id="zh-install"></a>
 ### 安装、升级与卸载
 
-需要 Windows x64、[兼容的 NVIDIA RTX GPU／驱动](../README.md#zh-gpu)，以及支持完整 Add-on／API 18 的 ReShade。v0.8.0 安装包含 `renodx-dlss5.addon64`、带 FidelityFX、Intel XeSS-FG／XeLL 和深度估算依赖的 `nexus-temporal/`，以及 Nexus DLAA 使用的 `nvngx_dlss.dll`。ReShade 需另行安装，启用神经渲染还需另行取得兼容的 `nvngx_dlssnr.dll`。仅用于允许修改的单机环境。完整 Add-on、注入与 DLL 替换可能触发反作弊。
+需要 Windows x64、[兼容的 NVIDIA RTX GPU／驱动](../README.md#zh-gpu)，以及支持完整 Add-on／API 18 的 ReShade。v0.8.1 安装包包含 `renodx-dlss5.addon64`、带 FidelityFX、Intel XeSS-FG／XeLL 和共用深度估算依赖的 `nexus-temporal/`，以及 Nexus DLAA 使用的 `nvngx_dlss.dll`。ReShade 需另行安装，启用神经渲染还需另行取得兼容的 `nvngx_dlssnr.dll`。仅用于允许修改的单机环境。完整 Add-on、注入与 DLL 替换可能触发反作弊。
 
 #### 用 RHI 准备 ReShade 和 Runtime
 
-1. 关闭游戏，备份现有插件、ReShade 配置和将替换的 DLL。在 [v0.8.0 版本页面](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.0)下载 Windows x64 ZIP 与对应的 `.zip.sha256` 并校验；从 [RHI 最新版](https://github.com/RankFTW/RHI/releases/latest) 下载 RHI。
+1. 关闭游戏，备份现有插件、ReShade 配置和将替换的 DLL。在 [v0.8.1 版本页面](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.8.1)下载 Windows x64 ZIP 与对应的 `.zip.sha256` 并校验；从 [RHI 最新版](https://github.com/RankFTW/RHI/releases/latest) 下载 RHI。
 2. 在 RHI 选中游戏；未找到时点 **+（Manually add a game）**，选择实际游戏 `.exe` 后点 **Add Game**，或把 `.exe` 拖入窗口。选游戏进程使用的程序，不选启动器；例如实际程序可能在 `Binaries/Win64`。
 3. 在 **Game Overrides → ReShade Channel → Stable** 选择支持完整 Add-on 的渠道，在 **Components → ReShade** 安装；**No Addons 不能加载本插件**。已有 ReShade 时先核对其 Add-on 支持及 API 版本，避免重复安装。
 4. 在 **DLSS / Streamline → Neural Rendering** 列选 **310.9.16 (20/30/40/50)**，点 **Deploy DLL** 单独部署 NR Runtime，无需其他 NR Add-on。**RHI 2.8.8 还会尝试在游戏安装根目录部署最新 `nvngx_dlss.dll`（SR），已有文件先备份为 `.original`；希望保持 SR 版本时使用手动安装。**如果游戏原有 DLSS 但缺此栏，先用 **Settings → Tools & Maintenance → Full refresh**；无 DLSS 或刷新后仍无此栏，使用下方手动安装。
@@ -749,9 +749,9 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 默认独立引擎仍是 AMD FSR，每对相邻游戏帧最多插入一张。设备和窗口支持时，可在 **Intel XeSS-FG 生成帧数**选择插入多少张，默认为一张。**XeLL 输出帧率上限**限制基础帧和生成帧的合计，设为 0 不设限。只有窗口提供经确认可用的 XeLL 时点才可启用；灰色控件不代表已经限帧。不改游戏自带 FG 或 OptiScaler 的设置。
 
-**XeSS-FG 送显节奏（实验性）**由独立线程为兼容 DX11 和 DX12 窗口下的独立 XeSS-FG 2× 安排送显时点。部分画面可能因此稍晚上屏。此设置尚未发布，默认关闭。在**补帧**页更改设置后重启游戏，设置会在下一次创建符合条件的交换链时生效。其他窗口沿用标准 XeSS-FG 送显。
+**XeSS-FG 送显节奏（实验性）**随 v0.8.1 提供，默认关闭。它由独立线程为兼容 DX11 和 DX12 窗口下的独立 XeSS-FG 2× 安排送显时点，部分画面可能因此稍晚上屏。商业 DX12 游戏测试中，开关两种状态下均有插帧实显，开启后较长的出屏间隔进一步变长。在**补帧**页更改设置后重启游戏。其他窗口沿用标准 XeSS-FG 送显。
 
-Intel 引擎需要与当前游戏帧匹配的相机和深度输入。输入不可用时，游戏继续显示基础帧。开启 Home 或 F11 时，还需要窗口能提供独立的宿主界面图层；游戏兼容性与 HDR 界面输出仍在验证。
+Intel 引擎需要与当前游戏帧匹配的相机和运动输入。仅缺深度时采用共用深度设置。其他必要输入缺失时，游戏继续显示基础帧。开启 Home 或 F11 时，还需要窗口能提供独立的宿主界面图层。游戏兼容性与 HDR 界面输出仍在验证。
 
 **AMD FSR 帧节奏**调节 Nexus 自有 FSR 的出画时机。Vulkan 可调**帧节奏预留时间**（默认 **0.1 毫秒**，可调 0–1）和**帧节奏波动系数**（默认 **0.1**，可调 0–1）。DX11 和 DX12 另可调**允许混合休眠**（默认关）、**混合忙等**（默认 2 个计时器单位，可调 0–10，启用混合休眠后生效）、**通过栅栏事件等待**（默认关）。FSR 运行中修改，待它停止后应用。关闭再开启，或按窗口要求重启游戏，然后查看是否**已应用于当前窗口**。
 
@@ -966,21 +966,21 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | --- | --- | --- |
 | 独立帧生成 | **关** / 开 | 在兼容的 DX11 Bridge、DX12 和 Vulkan 窗口，Nexus 可以自行插入一张中间帧，关闭 NR 也能使用。开启后重启游戏。已有帧生成插件或游戏自身的 FG 时，仍由它们负责出画。插帧可能增加操作延迟。 |
 | DLAA（估算运动） | **关** / 开 | 在当前输出尺寸运行 NVIDIA DLAA，使用 Nexus 光流。关闭 NR 和独立补帧时也可单独使用。需要 DLSS Super Resolution 运行时。适合未使用时域超分或 DLAA 的游戏。 |
-| 深度与运动 | **Optional／可选**；Required／必需；Never／从不 | 可选模式优先使用匹配的游戏深度和运动，也可补足缺项。v0.8.0 的必需模式要求匹配的游戏深度和运动。在尚未发布的共享深度更新中，必需模式要求当前帧有有效的游戏运动矢量。若只缺深度，就按下方的深度设置补足。从不模式为 Present NR 使用中性深度和运动。 |
+| 深度与运动 | **Optional／可选**；Required／必需；Never／从不 | 可选模式优先使用匹配的游戏深度和运动，也可补足缺项。必需模式要求当前帧有有效的游戏运动矢量。若只缺深度，就按下方的共用深度设置补足。从不模式为 Present NR 使用中性深度和运动。 |
 | 独立帧生成引擎 | **AMD FSR** / Intel XeSS-FG | 在支持的 DX11 和 DX12 窗口中选择 Nexus 自有的补帧引擎，重启游戏后生效。Intel XeSS-FG 无需 OptiScaler。游戏或其他插件已有补帧时，仍由原来的补帧方负责。 |
 | 运动估算器 | **AMD FidelityFX** / NVIDIA Optical Flow | 游戏自身的运动矢量无法使用时，可选择 Nexus 的估算方式。AMD 适用于兼容的显卡。有效的游戏运动矢量优先。运动设置只显示所选估算器的专属控件，切回保留旧值。选择器旁的**运动矢量**分别显示 NR 和独立补帧实际使用的来源；未确认时不会把选项当成实际来源。 |
-| 缺少原生深度时（尚未发布） | 固定平面／每帧 DA2／**间歇 DA2＋重投影** | Present NR、Nexus 独立补帧和 DLAA（估算运动）共用此设置。有效的游戏深度优先。固定平面为整个有效区提供同一深度。每帧 DA2 为每张需要估深的帧重新估算。间歇 DA2 定期刷新，其余帧用运动将深度传到当前画面。估深不可用时（例如模型加载或推理失败、覆盖不全），已满足其他条件的帧临时使用覆盖整个有效区的固定平面。配置缺少此项时使用间歇档。 |
+| 缺少原生深度时 | 固定平面／每帧 DA2／**间歇 DA2＋重投影** | Present NR、Nexus 独立补帧和 DLAA（估算运动）共用此设置。有效的游戏深度优先。固定平面为整个有效区提供同一深度。每帧 DA2 为每张需要估深的帧重新估算。间歇 DA2 定期刷新，其余帧用运动将深度传到当前画面。配置缺少此项时使用间歇档。 |
 | NVIDIA Optical Flow 分析尺寸 | **兼容（960 像素）**／源画面一半／源画面原尺寸／自定义源比例／固定宽度 | 默认为兼容的 960 像素分析宽度上限。一半和原尺寸按源画面有效区域计算；自定义比例在松开滑块或确认后应用，也可在固定宽度中直接输入像素上限。实际尺寸可能按宽高一起缩放以符合设备限制并保留画面比例。在运动设置查看当前网格和分析尺寸。精度／**均衡**／性能档位、输出网格（默认 **4 × 4**）及默认开启的时序提示可分别调整；只有设备支持的网格可生效。 |
 | AMD 分析精细度 | **标准**／精细 | 标准沿用原运动分析网格（完整 4K 为 960 × 544）；精细使用更大的网格（完整 4K 为 1280 × 720），可能增加 GPU 用时，并不保证每个场景的估算都更准确。只改变 AMD 估算的运动矢量，不改变输出或 NR 分辨率。实际提交 AMD 估算后，诊断页显示网格和源画面有效范围。 |
 | AMD 分析尺寸／宽度 | **使用预设**／源画面一半／源画面原尺寸／自定义源比例／固定宽度 | 默认沿用标准／精细档。按源比例时，以有效源区域的宽高一半或原尺寸分析并对齐到 8 像素；自定义百分比滑块仅在松开或确认时应用，每轴至少 64 像素；固定宽度可输入 64–16384，0 沿用所选预设，不主动放大源图。这些是 Nexus 的取样策略，不是 AMD SDK 的质量开关。所选网格分配失败时回退兼容的标准网格；实际交付 AMD 运动后，运动设置及诊断显示本局网格和源裁切。只在资源安全时重建估算器，不改变输出或 NR 分辨率。 |
-| AMD 光流细化（开发中） | **常规**／高质量 | 此设置尚未随已发布的安装包提供。选择 **AMD FidelityFX** 后，可设为**高质量**，在现有分析尺寸下搜索更多运动匹配，可能增加 GPU 用时。高质量着色器正在准备或无法开始高质量搜索时，该帧在同一分析尺寸使用**常规**细化。搜索开始后，有充分匹配依据的位置保留细化，其余位置沿用基础结果。旧预设和自定义槽缺少此项时恢复**常规**。**AMD 光流输出**显示请求、实际结果和已确认的局部限制。**运动矢量**分别显示 NR、独立帧生成和 DLAA 已确认的运动来源。请求高质量时，也会显示已提交给外部 FFX 的细化档。 |
+| AMD 光流细化 | **常规**／高质量 | 选择 **AMD FidelityFX** 后，可设为**高质量**，在相同分析尺寸下搜索更多运动匹配，可能增加 GPU 用时。高质量着色器正在准备或无法开始高质量搜索时，该帧在同一分析尺寸使用**常规**细化。搜索开始后，有充分匹配依据的位置保留细化，其余位置沿用基础结果。旧预设和自定义槽缺少此项时恢复**常规**。**AMD 光流输出**显示请求、实际结果和已确认的局部限制。**运动矢量**分别显示 NR、独立帧生成和 DLAA 已确认的运动来源。请求高质量时，也会显示已提交给外部 FFX 的细化档。 |
 | 保留 HUD | **开** | 请求模型修正已经包含 HUD 的呈现帧，HUD 仍有变化时可改用 Upscaled。 |
 | 帧编码 | **Auto**／SDR／HDR10／scRGB | Auto 根据交换链色彩空间证据判断，只有错误声明时才覆盖。 |
 | HDR 纸白 | **0**，**0–1000 nits** | 0 跟随已加载且进行色调映射的 RenoDX HDR Mod 的游戏亮度，否则用 Windows SDR 内容亮度；正数覆盖。 |
 | FG 帧处理策略（Generated frames／Present Frames） | **每帧（Every present，`NRPresentFrames=0`）**／游戏帧（Game frames only，`NRPresentFrames=1`） | 每帧保留逐呈现兼容，增强入口实际收到的每次输出。游戏帧在捕获输入未更新时跳过重复处理；缺少识别线索且允许中性深度／运动时，仍可能逐呈现。游戏或第三方补帧仍在原处设置；Nexus 独立补帧见[开启方法](#zh-estimated-guides-and-fg)。 |
 | 帧生成检测 | **Auto**；Stable timing／稳定时序；Legacy timing／旧版时序 | Auto 优先读取声明倍率，缺失则稳定时序估计；稳定时序忽略声明；旧版时序用于兼容。 |
 
-共享深度更新中，若只缺深度，且完整的游戏深度或估算深度无法及时提供，相应功能会使用符合自身深度格式、覆盖所需区域的固定平面，继续处理当帧。完整深度恢复可用后即会接回。临时回退期间保留已保存的深度档位。
+只缺深度时，相应功能会用覆盖整个有效区的固定平面继续处理，直到能取得完整深度。模型加载失败、推理失败或估深覆盖不全也适用这一规则。临时兜底期间保留已保存的深度档位。两个 DA2 档共用随包的 `nexus-temporal/depth-anything-v2-small-nexus.onnx`。
 
 每帧仍是默认值。已有可用的 Render／Upscaled 或 Pre-FG 入口时，可先增强游戏帧，再由原有后续流程交付；只有最终呈现可用的场景继续保留每帧兼容。游戏帧选项与 x2 分别设置，不会自动开启隔帧复用。旧 INI 缺少 `NRPresentFrames` 时仍取 `0`，显式 `0/1` 按原义读取。部分共享预设不含此键时保留当前选择，Full 预设中的显式 `0` 可恢复每帧；退回旧版也沿用相同键和值。
 
@@ -1163,7 +1163,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 在**画质 → 核心画质**的工作分辨率设置下方，打开**隔帧编辑复用 x2（实验）**，无需重启。关闭后恢复常规 NR，Present 按所选帧处理策略运行。开关随画质方案和共享预设保存。已有 `[RenoDX.DLSS5]` 配置键 `NREditReuse` 继续有效。
 
-**v0.8.0 安装包**沿用同一个开关。在**处理与兼容性 → 介入点**选择**超分后（Upscaled）**或**渲染（Render）**，可对符合条件的单层及同介入点多层组合启用 x2。模型按实际请求判断，可用 A、B 或解析为受支持模型的 Auto。Render 仍在每个基础帧运行原有 SR，Ray Reconstruction 走兼容的 Upscaled 路径。
+在**处理与兼容性 → 介入点**选择**超分后（Upscaled）**或**渲染（Render）**，可对符合条件的单层及同介入点多层组合启用 x2。模型按实际请求判断，可用 A、B 或解析为受支持模型的 Auto。Render 仍在每个基础帧运行原有 SR，Ray Reconstruction 走兼容的 Upscaled 路径。
 
 复用需要 NR Runtime 310.9.16.0、可写的当帧 HDR 颜色和匹配的深度、运动矢量及两轴 jitter 偏移。每轴偏移最大半个渲染像素，运动矢量须排除 jitter。多层使用时域滤波时，各层须使用当前介入点的完整分辨率。任一层使用更小的工作尺寸时，整组按原设置逐帧处理。仅空间 Look 的异尺寸组可在满足复用条件时使用 x2。单层 Upscaled 在较低工作尺寸且只需普通双线性缩放时也可复用，需要低格 Look 传输时则逐帧处理。跨介入点或实际绑定区域遮罩时继续逐帧处理，自适应分辨率准备与切档沿用原处理流程。
 
