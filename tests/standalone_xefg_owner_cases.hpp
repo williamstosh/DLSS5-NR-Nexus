@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdio>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -59,6 +60,12 @@ struct Mock {
   std::array<float, 2> tagged_jitter_pixels{};
   std::vector<xefg_swapchain_resource_type_t> tags;
   std::vector<xefg_swapchain_ui_composition_state_t> ui_states;
+  std::vector<uint32_t> interpolation_requests;
+  uint32_t max_supported_interpolations = 1;
+  uint32_t sdk_interpolations = 0;
+  std::optional<uint32_t> reported_frames;
+  std::optional<DXGI_FRAME_STATISTICS> display_statistics;
+  IDXGIFactory2* initialization_factory = nullptr;
   xefg_swapchain_d3d12_init_params_t initialization{};
   xefg_swapchain_present_status_t status{};
   xell_sleep_params_t sleep{};
@@ -183,7 +190,8 @@ struct Mock {
         return S_OK;
       }
       ++m.present_calls;
-      m.status = {.framesPresented = (m.enabled && !m.wants_reset ? 2u : 1u),
+      m.status = {.framesPresented = (m.enabled && !m.wants_reset
+                                         ? m.reported_frames.value_or(1u + m.sdk_interpolations) : 1u),
                   .frameGenResult = (m.enabled && m.wants_reset ? XEFG_SWAPCHAIN_RESULT_WARNING_TOO_FEW_FRAMES
                                                              : XEFG_SWAPCHAIN_RESULT_SUCCESS),
                   .isFrameGenEnabled = m.enabled};
@@ -194,6 +202,12 @@ struct Mock {
     });
     proxy.Set(9, +[](Com* self, UINT, REFIID, void** out) -> HRESULT {
       return FAILED(self->mock->get_buffer) ? self->mock->get_buffer : self->mock->backbuffer.Give(out);
+    });
+    proxy.Set(16, +[](Com* self, DXGI_FRAME_STATISTICS* out) -> HRESULT {
+      const auto& statistics = self->mock->display_statistics;
+      if (!statistics.has_value()) return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
+      *out = *statistics;
+      return S_OK;
     });
     proxy.Set(18, +[](Com*, DXGI_SWAP_CHAIN_DESC1* out) -> HRESULT {
       *out = {.Width = 20, .Height = 10, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .BufferCount = 1};
@@ -232,8 +246,8 @@ struct Mock {
     runtime->xefgSwapChainSetLatencyReduction = +[](xefg_swapchain_handle_t, void*) {
       return XEFG_SWAPCHAIN_RESULT_SUCCESS;
     };
-    runtime->xefgSwapChainGetProperties = +[](xefg_swapchain_handle_t, xefg_swapchain_properties_t* out) {
-      out->maxSupportedInterpolations = 1;
+    runtime->xefgSwapChainGetProperties = +[](xefg_swapchain_handle_t handle, xefg_swapchain_properties_t* out) {
+      out->maxSupportedInterpolations = reinterpret_cast<Mock*>(handle)->max_supported_interpolations;
       return XEFG_SWAPCHAIN_RESULT_SUCCESS;
     };
     runtime->xefgSwapChainD3D12GetProperties =
@@ -243,8 +257,11 @@ struct Mock {
         };
     runtime->xefgSwapChainD3D12InitFromSwapChainDesc =
         +[](xefg_swapchain_handle_t handle, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*,
-            ID3D12CommandQueue*, IDXGIFactory2*, const xefg_swapchain_d3d12_init_params_t* init) {
-          reinterpret_cast<Mock*>(handle)->initialization = *init;
+            ID3D12CommandQueue*, IDXGIFactory2* factory, const xefg_swapchain_d3d12_init_params_t* init) {
+          auto& m = *reinterpret_cast<Mock*>(handle);
+          m.initialization_factory = factory;
+          m.initialization = *init;
+          m.sdk_interpolations = init->maxInterpolatedFrames;
           return XEFG_SWAPCHAIN_RESULT_SUCCESS;
         };
     runtime->xefgSwapChainD3D12GetInitializationParameters =
@@ -260,6 +277,13 @@ struct Mock {
       auto& m = *reinterpret_cast<Mock*>(handle);
       if (enabled == 0 && m.fail_disable) return XEFG_SWAPCHAIN_RESULT_ERROR_WRONG_CALL_ORDER;
       m.enabled = enabled != 0;
+      return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    };
+    runtime->xefgSwapChainSetNumInterpolatedFrames = +[](xefg_swapchain_handle_t handle, uint32_t count) {
+      auto& m = *reinterpret_cast<Mock*>(handle);
+      m.interpolation_requests.push_back(count);
+      if (count == 0 || count > m.initialization.maxInterpolatedFrames) return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+      m.sdk_interpolations = count;
       return XEFG_SWAPCHAIN_RESULT_SUCCESS;
     };
     runtime->xefgSwapChainD3D12TagFrameResource =
@@ -301,11 +325,11 @@ struct Mock {
     };
   }
 
-  xefg_swapchain_result_t Initialize(sdk::Window* window) {
+  xefg_swapchain_result_t Initialize(sdk::Window* window, const sdk::Settings& settings = {}) {
     return window->Initialize({.runtime = runtime, .queue = queue.As<ID3D12CommandQueue>(),
         .factory = proxy.As<IDXGIFactory2>(), .window = reinterpret_cast<HWND>(this),
         .description = {.Width = 20, .Height = 10, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .BufferCount = 1},
-        .ui_mode = XEFG_SWAPCHAIN_UI_MODE_AUTO});
+        .maximum_interpolations = 0, .ui_mode = XEFG_SWAPCHAIN_UI_MODE_AUTO, .settings = settings});
   }
 
   backend::WindowFrameDx12 Frame(uint64_t sequence) {
@@ -599,5 +623,107 @@ void Run(Check check) {
   composition.present = S_OK;
   check(occluded && accept_ui(17) && ui_receipt.ui_state_result == XEFG_SWAPCHAIN_RESULT_SUCCESS,
         "a nonaccepted Present reestablishes UI state on the next new preparation");
+
+  const auto prepare_base = [&](Mock* fixture, adapter::Owner* active_owner, uint64_t sequence) {
+    const auto source = fixture->Frame(sequence);
+    return adapter::Prepare(active_owner, &source, &receipt) == backend::WindowResult::READY;
+  };
+  const auto accept_base = [&](Mock* fixture, adapter::Owner* active_owner, uint64_t sequence) {
+    return prepare_base(fixture, active_owner, sequence) && adapter::Present(active_owner, 0, 0, &receipt) == S_OK;
+  };
+
+  Mock mfg;
+  mfg.max_supported_interpolations = 3;
+  adapter::Owner mfg_owner;
+  mfg_owner.options = {.resolve = &Mock::Resolve, .context = &mfg};
+  const bool mfg_ready = mfg.Initialize(&mfg_owner.window, {.interpolations = 2}) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  check(mfg_ready, "a 3x request initializes on a device that supports three interpolations");
+  if (!mfg_ready) return;
+  const auto* direct_proxy = mfg_owner.window.SwapChain();
+  const auto initial_selection = adapter::QueryDiagnostics(&mfg_owner).settings;
+  check(direct_proxy == mfg.proxy.As<IDXGISwapChain4>() && mfg.initialization_factory == mfg.proxy.As<IDXGIFactory2>()
+            && initial_selection.device_max_interpolations == 3 && initial_selection.initialized_max_interpolations == 3
+            && initial_selection.requested.interpolations == 2 && initial_selection.applied_interpolations == 2
+            && initial_selection.interpolation_state == sdk::SettingState::APPLIED
+            && mfg.interpolation_requests == std::vector{2u},
+        "the direct XeFG proxy is initialized for three interpolations and receives two for 3x");
+
+  check(accept_base(&mfg, &mfg_owner, 1) && receipt.reset_to_scratch && !receipt.generation_scheduled
+            && accept_base(&mfg, &mfg_owner, 2) && receipt.generation_scheduled,
+        "3x primes with one base and allows generation on the following pair");
+  const auto three_x = adapter::QueryDiagnostics(&mfg_owner);
+  backend::WindowStatusDx12 mfg_status;
+  adapter::Query(&mfg_owner, &mfg_status);
+  check(three_x.submission.present_status_valid && three_x.submission.sdk_present.framesPresented == 3
+            && three_x.settings.last_sdk_count_valid && three_x.settings.last_sdk_interpolations == 2
+            && three_x.settings.last_sdk_present_id == 2 && three_x.sdk_frames_queued == 4
+            && mfg.bound_ids == std::vector{1u, 2u} && mfg.present_calls == 2 && mfg.status_calls == 2
+            && mfg_status.accepted_app_presents == 2 && mfg_status.generated_dispatches == 2,
+        "3x submits one proxy Present per base and attributes two SDK interpolations to the second ID");
+
+  check(prepare_base(&mfg, &mfg_owner, 3), "a 3x base is prepared before requesting 4x");
+  const auto waiting = adapter::ApplySettings(&mfg_owner, {.interpolations = 3});
+  check(waiting.interpolation_state == sdk::SettingState::WAITING && waiting.requested.interpolations == 3
+            && waiting.applied_interpolations == 2 && mfg.interpolation_requests == std::vector{2u}
+            && adapter::Present(&mfg_owner, 0, 0, &receipt) == S_OK && receipt.generation_scheduled
+            && adapter::QueryDiagnostics(&mfg_owner).settings.last_sdk_interpolations == 2,
+        "the pending 3x base completes at its applied count before the waiting 4x request reaches the SDK");
+  const auto four_x_selected = adapter::ApplySettings(&mfg_owner, {.interpolations = 3});
+  check(four_x_selected.interpolation_state == sdk::SettingState::APPLIED && four_x_selected.applied_interpolations == 3
+            && !four_x_selected.last_sdk_count_valid && mfg.interpolation_requests == std::vector{2u, 3u}
+            && mfg_owner.window.SwapChain() == direct_proxy,
+        "the inter-frame switch applies three interpolations on the same proxy and clears the prior SDK count");
+  check(accept_base(&mfg, &mfg_owner, 4) && receipt.reset_to_scratch && !receipt.generation_scheduled
+            && accept_base(&mfg, &mfg_owner, 5) && receipt.generation_scheduled,
+        "4x warms history after the switch and resumes generation on the following pair");
+  const auto four_x = adapter::QueryDiagnostics(&mfg_owner);
+  adapter::Query(&mfg_owner, &mfg_status);
+  check(four_x.submission.present_status_valid && four_x.submission.sdk_present.framesPresented == 4
+            && four_x.settings.last_sdk_count_valid && four_x.settings.last_sdk_interpolations == 3
+            && four_x.settings.last_sdk_present_id == 5 && four_x.sdk_frames_queued == 12
+            && mfg.present_calls == 5 && mfg.status_calls == 5
+            && mfg_status.accepted_app_presents == 5 && mfg_status.generated_dispatches == 7
+            && !mfg_status.display_statistics_valid,
+        "4x accounts for three SDK interpolations on one proxy Present while DXGI display statistics are unavailable");
+
+  mfg.reported_frames = 3;
+  mfg.display_statistics = DXGI_FRAME_STATISTICS{.PresentCount = 19};
+  const bool partial = accept_base(&mfg, &mfg_owner, 6);
+  const auto partial_report = adapter::QueryDiagnostics(&mfg_owner);
+  adapter::Query(&mfg_owner, &mfg_status);
+  check(partial && partial_report.settings.requested.interpolations == 3
+            && partial_report.settings.applied_interpolations == 3 && partial_report.settings.last_sdk_count_valid
+            && partial_report.settings.last_sdk_interpolations == 2 && partial_report.sdk_frames_queued == 15
+            && mfg_status.generated_dispatches == 9 && mfg_status.display_statistics_valid
+            && mfg_status.display_statistics.PresentCount == 19,
+        "a partial SDK report stays separate from both the requested 4x count and the independent DXGI statistic");
+
+  mfg.reported_frames.reset();
+  const auto three_x_selected = adapter::ApplySettings(&mfg_owner, {.interpolations = 2});
+  check(three_x_selected.interpolation_state == sdk::SettingState::APPLIED && three_x_selected.applied_interpolations == 2
+            && mfg.interpolation_requests == std::vector{2u, 3u, 2u} && mfg_owner.window.SwapChain() == direct_proxy
+            && accept_base(&mfg, &mfg_owner, 7) && receipt.reset_to_scratch && !receipt.generation_scheduled
+            && accept_base(&mfg, &mfg_owner, 8) && receipt.generation_scheduled
+            && adapter::QueryDiagnostics(&mfg_owner).settings.last_sdk_interpolations == 2,
+        "switching back to 3x restores two reported interpolations after warming the same proxy");
+
+  Mock limited;
+  adapter::Owner limited_owner;
+  limited_owner.options = {.resolve = &Mock::Resolve, .context = &limited};
+  const bool limited_ready = limited.Initialize(&limited_owner.window, {.interpolations = 3}) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  check(limited_ready, "a saved 4x request can initialize on a device limited to 2x");
+  if (!limited_ready) return;
+  const auto fallback = adapter::QueryDiagnostics(&limited_owner).settings;
+  check(fallback.device_max_interpolations == 1 && fallback.initialized_max_interpolations == 1
+            && fallback.requested.interpolations == 3 && fallback.applied_interpolations == 1
+            && fallback.interpolation_state == sdk::SettingState::UNSUPPORTED,
+        "the limited device preserves the unsupported 4x request and applies 2x");
+  const auto unsupported = adapter::ApplySettings(&limited_owner, {.interpolations = 2});
+  check(unsupported.interpolation_state == sdk::SettingState::UNSUPPORTED && unsupported.requested.interpolations == 2
+            && unsupported.applied_interpolations == 1 && limited.interpolation_requests.empty()
+            && accept_base(&limited, &limited_owner, 1) && receipt.reset_to_scratch && !receipt.generation_scheduled
+            && accept_base(&limited, &limited_owner, 2) && receipt.generation_scheduled
+            && adapter::QueryDiagnostics(&limited_owner).settings.last_sdk_interpolations == 1,
+        "a live unsupported 3x request leaves the limited proxy reporting one interpolation on a steady 2x pair");
 }
 }  // namespace standalone_xefg_owner_cases
