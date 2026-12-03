@@ -105,6 +105,7 @@ struct Handoff {
   sdk::CreateInfo setup;
   ComPtr<standalone_xefg_output::SwapChain> base;
   uint64_t base_outputs = 0;
+  ComPtr<ID3D12Fence> transition_read_fence;
   std::unique_ptr<sdk::Window> replacement;
   std::thread worker;
   std::atomic_bool ready{false};
@@ -372,6 +373,37 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
   }
 }
 
+inline bool ActivateHostBaseLocked(Owner& owner) noexcept {
+  auto& handoff = *owner.handoff;
+  if (!owner.window->TryHandoffTo(handoff.base.Get())) return false;
+  handoff.base_active = true;
+  handoff.replacement = std::move(owner.window);
+  owner.status.enabled = false;
+  return true;
+}
+
+inline void StartReplacementLocked(Handoff* handoff, const sdk::Settings& requested) noexcept {
+  if (handoff->worker.joinable()) return;
+  handoff->setup.settings = requested;
+  handoff->setup.maximum_interpolations = 0;
+  try {
+    handoff->worker = std::thread([handoff] {
+      try {
+        handoff->result = handoff->replacement->Close();
+        if (handoff->result >= 0) {
+          handoff->replacement = std::make_unique<sdk::Window>();
+          handoff->result = handoff->replacement->Initialize(handoff->setup);
+        }
+      } catch (...) {
+        handoff->result = XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
+      }
+      handoff->ready.store(true, std::memory_order_release);
+    });
+  } catch (...) {
+    // B keeps the writer. A subsequent source can retry starting the worker.
+  }
+}
+
 inline bool SelectBase(void* context, const sdk::Settings& requested) noexcept {
   auto& owner = *static_cast<Owner*>(context);
   std::unique_lock lock(owner.mutex);
@@ -379,14 +411,11 @@ inline bool SelectBase(void* context, const sdk::Settings& requested) noexcept {
   auto& handoff = *owner.handoff;
   if (!handoff.base_active) {
     if (owner.pending || owner.deferred.has_value() || owner.prepare_failure.has_value()) return false;
-    if (owner.next_present_id != 0) {
+    if (owner.next_present_id != 0 && !owner.window->NeedsBaseHandoff()) {
       owner.diagnostics.settings = owner.window->ApplySettings(requested);
       if (owner.diagnostics.settings.interpolation_state != sdk::SettingState::RECREATE_REQUIRED) return false;
     }
-    if (!owner.window->TryHandoffTo(handoff.base.Get())) return false;
-    handoff.base_active = true;
-    handoff.replacement = std::move(owner.window);
-    owner.status.enabled = false;
+    if (!ActivateHostBaseLocked(owner)) return false;
   }
   if (handoff.ready.load(std::memory_order_acquire)) {
     if (handoff.worker.joinable()) handoff.worker.join();
@@ -397,6 +426,7 @@ inline bool SelectBase(void* context, const sdk::Settings& requested) noexcept {
       owner.diagnostics.settings = owner.window->ReadSettings();
       owner.next_present_id = 1;
       handoff.base_active = false;
+      handoff.transition_read_fence.Reset();
       handoff.ready.store(false, std::memory_order_relaxed);
       return false;
     }
@@ -405,26 +435,7 @@ inline bool SelectBase(void* context, const sdk::Settings& requested) noexcept {
     if (!released && requested.interpolations == handoff.setup.settings.interpolations) return true;
     handoff.ready.store(false, std::memory_order_relaxed);
   }
-  if (!handoff.worker.joinable()) {
-    handoff.setup.settings = requested;
-    handoff.setup.maximum_interpolations = 0;
-    try {
-      handoff.worker = std::thread([&handoff] {
-        try {
-          handoff.result = handoff.replacement->Close();
-          if (handoff.result >= 0) {
-            handoff.replacement = std::make_unique<sdk::Window>();
-            handoff.result = handoff.replacement->Initialize(handoff.setup);
-          }
-        } catch (...) {
-          handoff.result = XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
-        }
-        handoff.ready.store(true, std::memory_order_release);
-      });
-    } catch (...) {
-      // B keeps the writer. A subsequent source can retry starting the worker.
-    }
-  }
+  StartReplacementLocked(&handoff, requested);
   return true;
 }
 
@@ -605,6 +616,15 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       // Zero marks exhaustion. A replacement context is required before
       // reusing any Intel ID from this context.
       ++owner.next_present_id;
+    }
+    if (result == S_OK && owner.handoff != nullptr && owner.window->NeedsBaseHandoff()) {
+      const auto requested = owner.window->ReadSettings().requested;
+      // The returning receipt can still be read after the old Window closes.
+      owner.handoff->transition_read_fence = owner.receipt.first_read_fence;
+      if (ActivateHostBaseLocked(owner)) {
+        owner.receipt.result = WindowResult::WARMING;
+        StartReplacementLocked(owner.handoff.get(), requested);
+      }
     }
     if (receipt != nullptr) *receipt = owner.receipt;
     return result;

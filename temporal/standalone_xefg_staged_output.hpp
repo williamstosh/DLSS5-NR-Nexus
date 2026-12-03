@@ -23,12 +23,15 @@
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_output {
 using Microsoft::WRL::ComPtr;
 
+enum class BaseDelivery { PREPARING, SDK, HOST };
+
 struct BaseFrame {
   ComPtr<ID3D12Resource> image;
   ComPtr<ID3D12Fence> ready_fence;
   uint64_t ready_value = 0;
   uint64_t source_sequence = 0;
   uint64_t output_sequence = 0;
+  BaseDelivery delivery = BaseDelivery::PREPARING;
   UINT interval = 0;
   UINT flags = 0;
 };
@@ -196,6 +199,11 @@ class StagedOutput {
     std::unique_lock lock(mutex_);
     uint64_t completed = 0;
     return !stopping_ && SUCCEEDED(ReadCompleted(&completed)) && SlotWritable(current_, completed);
+  }
+
+  UINT BufferCount() const noexcept {
+    std::shared_lock lock(mutex_);
+    return buffer_count_;
   }
 
   void StopAdmission() noexcept {

@@ -555,6 +555,7 @@ class Window {
     }
     retiring_ = false;
     expected_staged_outputs_ = 0;
+    staged_outputs_indeterminate_ = false;
     pending_bases_.clear();
     resizing_ = false;
     generation_available_ = true;
@@ -709,6 +710,9 @@ class Window {
     if (settings_.status.interpolation_state == SettingState::SDK_REJECTED || settings_.status.interpolation_requires_recreate) {
       return settings_.status.interpolation_result;
     }
+    if (auto* presenter = StagedPresenter(); ingress_queue_ != nullptr && presenter != nullptr) {
+      expected_staged_outputs_ = presenter->BeginConfirmingOutputs();
+    }
     return result;
   }
 
@@ -722,11 +726,15 @@ class Window {
   standalone_xefg_output::SwapChain* StagedPresenter() const noexcept {
     return (output_timing_ != nullptr ? output_timing_->presenter : nullptr);
   }
+  bool NeedsBaseHandoff() const noexcept {
+    std::shared_lock lock(mutex_);
+    return staged_outputs_indeterminate_;
+  }
   bool TryHandoffTo(standalone_xefg_output::SwapChain* replacement) noexcept {
     std::unique_lock lock(mutex_);
     auto* presenter = StagedPresenter();
     if (presenter == nullptr || prepared_) return false;
-    if (!pending_bases_.empty() && pending_bases_.back().output_sequence == 0) {
+    if (!pending_bases_.empty() && pending_bases_.back().delivery == standalone_xefg_output::BaseDelivery::PREPARING) {
       pending_bases_.pop_back();
     }
     return presenter->RetireTo(replacement, &pending_bases_);
@@ -786,16 +794,17 @@ class Window {
       return prepared.sdk_result;
     };
     if (context_ == nullptr || swapchain_ == nullptr || frame.base.texture == nullptr
-        || frame.present_id == 0 || prepared_ || resizing_ || retiring_) {
+        || frame.present_id == 0 || prepared_ || resizing_ || retiring_ || staged_outputs_indeterminate_) {
       return finish(DXGI_ERROR_INVALID_CALL, XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT);
     }
     auto* presenter = (ingress_queue_ != nullptr ? StagedPresenter() : nullptr);
     if (presenter != nullptr) {
-      if (!pending_bases_.empty() && pending_bases_.back().output_sequence == 0) {
+      if (!pending_bases_.empty() && pending_bases_.back().delivery == standalone_xefg_output::BaseDelivery::PREPARING) {
         pending_bases_.pop_back();
       }
       const auto submitted = presenter->SubmittedSequence();
-      while (!pending_bases_.empty() && pending_bases_.front().output_sequence <= submitted) {
+      while (!pending_bases_.empty() && pending_bases_.front().delivery == standalone_xefg_output::BaseDelivery::SDK
+             && pending_bases_.front().output_sequence <= submitted) {
         pending_bases_.pop_front();
       }
     }
@@ -1165,7 +1174,7 @@ class Window {
       }
     }
     if (result < 0) return finish(E_FAIL, result);
-    if (presenter != nullptr && expected_staged_outputs_.has_value()) {
+    if (presenter != nullptr) {
       pending_bases_.push_back({.image = slot.ingress_images.front(), .ready_fence = ingress_fence_,
           .ready_value = slot.ingress_value, .source_sequence = frame.source_sequence});
     }
@@ -1186,6 +1195,9 @@ class Window {
     if (!prepared_ || resizing_) return DXGI_ERROR_INVALID_CALL;
     if (current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING
         && (interval != retry_interval_ || flags != retry_flags_)) return DXGI_ERROR_INVALID_CALL;
+    auto* presenter = (ingress_queue_ != nullptr ? StagedPresenter() : nullptr);
+    const bool unconfirmed_retry = current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING
+        && presenter != nullptr && presenter->HasUnconfirmedOutputs();
     current_.present_status_valid = false;
     current_.sdk_present = {};
     current_.present_status_result.reset();
@@ -1282,32 +1294,35 @@ class Window {
       reset_history_ = true;
     }
     settings_.ReadPresent(current_);
-    if (!pending_bases_.empty() && pending_bases_.back().output_sequence == 0) {
+    using standalone_xefg_output::BaseDelivery;
+    if (!pending_bases_.empty() && pending_bases_.back().delivery == BaseDelivery::PREPARING) {
       if (current_.present_result == S_OK) {
         auto& base = pending_bases_.back();
-        const auto& version = runtime_->fg_version;
-        bool base_sequence_known = !current_.interpolation_enabled;
-        if (current_.present_status_valid && current_.sdk_present.framesPresented != 0) {
-          const auto outputs = current_.sdk_present.framesPresented;
-          *expected_staged_outputs_ += outputs;
+        base.interval = interval;
+        base.flags = flags;
+        const auto outputs = current_.sdk_present.framesPresented;
+        if (!unconfirmed_retry && current_.present_status_valid && outputs != 0
+            && presenter->ConfirmOutputs(expected_staged_outputs_ + outputs)) {
+          expected_staged_outputs_ += outputs;
           // In the locked staged 2× runtime, I precedes the matching B. The
           // B callback can arrive after the proxy Present has returned.
-          base_sequence_known = outputs == 1
-              || (outputs == 2 && version.major == 1 && version.minor == 3 && version.patch == 1);
-        } else if (!current_.interpolation_enabled) {
-          ++*expected_staged_outputs_;
+          const auto& version = runtime_->fg_version;
+          if (outputs == 1 || (outputs == 2 && version.major == 1 && version.minor == 3 && version.patch == 1)) {
+            base.output_sequence = expected_staged_outputs_;
+            base.delivery = BaseDelivery::SDK;
+          } else {
+            pending_bases_.pop_back();
+          }
         } else {
-          expected_staged_outputs_.reset();
-        }
-        if (base_sequence_known && expected_staged_outputs_.has_value()) {
-          base.output_sequence = *expected_staged_outputs_;
-          base.interval = interval;
-          base.flags = flags;
-        } else {
-          pending_bases_.pop_back();
+          // None of this source's staged outputs could have reached DXGI.
+          // Its accepted B belongs to the host even if the SDK calls back later.
+          base.delivery = BaseDelivery::HOST;
+          staged_outputs_indeterminate_ = true;
+          current_.reset_history = true;
         }
       } else if (current_.present_result != DXGI_ERROR_WAS_STILL_DRAWING) {
         pending_bases_.pop_back();
+        staged_outputs_indeterminate_ = presenter->HasUnconfirmedOutputs();
       }
     }
     prepared_ = current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING;
@@ -1321,6 +1336,9 @@ class Window {
     std::unique_lock lock(mutex_);
     if (context_ == nullptr || retiring_) return XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
     if (!prepared_) return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    if (ingress_queue_ != nullptr && current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING) {
+      staged_outputs_indeterminate_ = true;
+    }
     prepared_ = false;
     reset_history_ = true;
     settings_.ClearPresent();
@@ -1392,6 +1410,9 @@ class Window {
     std::unique_lock lock(mutex_);
     retiring_ = true;
     if (output_timing_ != nullptr) output_timing_->Suspend();
+    if (auto* presenter = StagedPresenter(); ingress_queue_ != nullptr && presenter != nullptr) {
+      presenter->StopReceivingOutputs();
+    }
     prepared_ = false;
     const auto drain = Drain();
     if (FAILED(drain) && SUCCEEDED(device_->GetDeviceRemovedReason())) {
@@ -1673,8 +1694,9 @@ class Window {
   ComPtr<ID3D12Fence> ingress_fence_;
   uint64_t ingress_submitted_ = 0;
   Slot* ingress_unfenced_ = nullptr;
-  std::optional<uint64_t> expected_staged_outputs_;
+  uint64_t expected_staged_outputs_ = 0;
   std::deque<standalone_xefg_output::BaseFrame> pending_bases_;
+  bool staged_outputs_indeterminate_ = false;
   ComPtr<IDXGISwapChain4> swapchain_;
   std::shared_ptr<standalone_xefg_output::Timing> output_timing_;
   std::shared_ptr<standalone_xefg_output::PhysicalOutput> physical_output_;

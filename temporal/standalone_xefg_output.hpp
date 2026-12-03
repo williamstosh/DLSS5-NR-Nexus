@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <shared_mutex>
 #include <thread>
 #include <utility>
@@ -399,6 +400,37 @@ class SwapChain final : public IDXGISwapChain4 {
 
   uint64_t SubmittedSequence() const noexcept { return submitted_sequence_.load(std::memory_order_acquire); }
 
+  uint64_t BeginConfirmingOutputs() noexcept {
+    std::unique_lock lock(work_mutex_);
+    confirmed_sequence_ = sequence_;
+    return sequence_;
+  }
+
+  bool ConfirmOutputs(uint64_t sequence) noexcept {
+    {
+      std::unique_lock lock(work_mutex_);
+      if (discard_unconfirmed_) return false;
+      confirmed_sequence_ = sequence;
+    }
+    work_changed_.notify_all();
+    return true;
+  }
+
+  bool HasUnconfirmedOutputs() noexcept {
+    std::unique_lock lock(work_mutex_);
+    return confirmed_sequence_.has_value() && sequence_ > *confirmed_sequence_;
+  }
+
+  void StopReceivingOutputs() noexcept {
+    {
+      std::unique_lock lock(work_mutex_);
+      stopping_ = true;
+      staged_.StopAdmission();
+      timing_->Suspend();
+    }
+    work_changed_.notify_all();
+  }
+
   bool RetireTo(SwapChain* next, std::deque<BaseFrame>* bases) noexcept {
     const auto& output = timing_->physical_;
     if (next == nullptr || output == nullptr || next->timing_->physical_ != output) return false;
@@ -408,7 +440,8 @@ class SwapChain final : public IDXGISwapChain4 {
       // The old worker and its staged resources can retire on their own queues.
       auto submission = output->LockSubmission();
       if (!output->ChangeWriter(this, next)) return false;
-      while (!bases->empty() && bases->front().output_sequence <= SubmittedSequence()) {
+      while (!bases->empty() && bases->front().delivery == BaseDelivery::SDK
+             && bases->front().output_sequence <= SubmittedSequence()) {
         bases->pop_front();
       }
       {
@@ -750,11 +783,25 @@ class SwapChain final : public IDXGISwapChain4 {
         // larger than the virtual ring. The worker holds its head separately.
         jobs_[(head_ + pending_) % jobs_.size()] = std::move(item);
         ++pending_;
+        if (confirmed_sequence_.has_value() && sequence_ > *confirmed_sequence_
+            && sequence_ - *confirmed_sequence_ > staged_.BufferCount()) {
+          // The SDK filled the ring before it could return the group count.
+          // Let the worker release these slots and recover B from the host.
+          discard_unconfirmed_ = true;
+        }
         work.unlock();
         work_changed_.notify_all();
         break;
       }
-      if (admit != DXGI_ERROR_WAS_STILL_DRAWING || nonblocking) return admit;
+      if (admit != DXGI_ERROR_WAS_STILL_DRAWING) return admit;
+      if (nonblocking) {
+        if (waiting_for_confirmation_ && sequence_ >= *confirmed_sequence_
+            && sequence_ - *confirmed_sequence_ >= staged_.BufferCount()) {
+          discard_unconfirmed_ = true;
+          work_changed_.notify_all();
+        }
+        return admit;
+      }
       capacity_pressure_ = true;
       timing_->Expedite();
       work.unlock();
@@ -826,7 +873,17 @@ class SwapChain final : public IDXGISwapChain4 {
       bool can_pace = false;
       if (result == S_OK) {
         std::unique_lock lock(work_mutex_);
-        can_pace = !stopping_ && !capacity_pressure_ && !item.display_paced && timing_->BeginRelease(item.arrival);
+        // The copy can free a virtual slot before the SDK returns its count.
+        // The worker must not hand an unconfirmed B to DXGI at that point.
+        const auto confirmed = [&] { return !confirmed_sequence_.has_value() || item.sequence <= *confirmed_sequence_; };
+        waiting_for_confirmation_ = !confirmed();
+        work_changed_.wait(lock, [&] { return stopping_ || confirmed() || discard_unconfirmed_; });
+        waiting_for_confirmation_ = false;
+        if (confirmed()) {
+          can_pace = !stopping_ && !capacity_pressure_ && !item.display_paced && timing_->BeginRelease(item.arrival);
+        } else {
+          result = S_FALSE;
+        }
       }
       if (can_pace && (last_batch != item.arrival.slot.batch || last_generation != item.arrival.generation)) {
         timing_->AwaitSource(item.arrival);
@@ -944,6 +1001,7 @@ class SwapChain final : public IDXGISwapChain4 {
   size_t head_ = 0;
   size_t pending_ = 0;
   uint64_t sequence_ = 0;
+  std::optional<uint64_t> confirmed_sequence_;
   std::atomic_uint64_t submitted_sequence_ = 0;
   std::atomic<ULONG> references_{1};
   std::atomic_uint64_t epoch_{1};
@@ -951,6 +1009,8 @@ class SwapChain final : public IDXGISwapChain4 {
   bool fullscreen_ = false;
   bool presenting_ = false;
   bool capacity_pressure_ = false;
+  bool waiting_for_confirmation_ = false;
+  bool discard_unconfirmed_ = false;
   bool stopping_ = false;
 };
 }  // namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_output
