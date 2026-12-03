@@ -1002,11 +1002,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         return std::ranges::any_of(rendered_text, [&](const auto& text) { return text.text == phrase; });
       };
       const auto select_page = [&](fg_panel::Page page) {
-        if (std::ranges::any_of(items, [](const auto& item) { return item.second.label == "##nr_pages"; })) {
-          click(find("##nr_pages"));
-        }
-        for (const char* name : fg_panel::kPageNames) {
-          check(!find(ui::Tr(name)).disabled, "all five production navigation options are available");
+        const bool dropdown = std::ranges::any_of(items, [](const auto& item) { return item.second.label == "##nr_pages"; });
+        if (dropdown) click(find("##nr_pages"));
+        std::optional<float> previous_position;
+        for (const char* name : {"Quality", "Multi-Pass", "Frame generation", "Diagnostics", "Advanced"}) {
+          const Item item = find(ui::Tr(name));
+          const float position = dropdown ? item.rect.Min.y : item.rect.Min.x;
+          check(!item.disabled && (!previous_position || *previous_position < position),
+                "production navigation shows all five pages in order");
+          previous_position = position;
         }
         click(find(ui::Tr(fg_panel::kPageNames[fg_panel::PagePosition(page)])));
         settle();
@@ -1050,7 +1054,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(wait_for_fg_disk(0u), "the worker has seen the initial AMD engine in the isolated INI");
       settle();
       if (scenario.language == 14) {
-        check(std::string_view(ui::Tr("Frame generation")) == "补帧", "the fifth tab uses its Simplified Chinese translation");
+        check(std::string_view(ui::Tr("Frame generation")) == "补帧", "the FG page uses its Simplified Chinese translation");
       }
       check(shows(engine_line("AMD FSR")) && !shows(restart_line), "the installed engine matches the initial saved engine");
       if (nvof_requested) {
