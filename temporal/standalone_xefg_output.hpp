@@ -101,10 +101,6 @@ class Timing : public std::enable_shared_from_this<Timing> {
     return frequency_ > 0 && cancel_ != nullptr && timer_ != nullptr;
   }
 
-  // Set during factory initialization, before the game frontend takes its loan.
-  void BindApplicationLatencyChain(IDXGISwapChain4* chain) noexcept { application_latency_chain_ = chain; }
-  IDXGISwapChain4* ApplicationLatencyChain() const noexcept { return application_latency_chain_.Get(); }
-
   void BeginApplication(bool eligible, uint32_t source_id) noexcept {
     std::unique_lock lock(mutex_);
     application_thread_ = GetCurrentThreadId();
@@ -300,7 +296,6 @@ class Timing : public std::enable_shared_from_this<Timing> {
 
   std::shared_mutex mutex_;
   PacingPolicy policy_;
-  ComPtr<IDXGISwapChain4> application_latency_chain_;
   const ComPtr<ID3D12CommandQueue> source_queue_;
   ComPtr<ID3D12Fence> source_fence_;
   std::array<Stamp, 16> sources_{};
@@ -356,7 +351,6 @@ class SwapChain final : public IDXGISwapChain4 {
       wrapper->Release();
       return S_FALSE;
     }
-    timing->BindApplicationLatencyChain(physical);
     *output = wrapper;
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (xefg_stage_timing::Enabled()) {

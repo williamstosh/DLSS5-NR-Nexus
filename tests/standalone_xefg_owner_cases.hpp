@@ -367,7 +367,91 @@ struct Mock {
 };
 
 template <typename Check>
+void CheckPhysicalOutputRebinding(Check check) {
+  namespace staged = backend::standalone_xefg_output;
+  struct Fixture : Mock {
+    Com display{this}, physical{this}, stage{this};
+    sdk::ComPtr<IDXGIFactory2> stage_parent;
+    DXGI_SWAP_CHAIN_DESC1 physical_description{};
+    ID3D12CommandQueue* display_queue_seen = nullptr;
+    unsigned creates = 0;
+    unsigned wraps = 0;
+  };
+  auto fixture = std::make_shared<Fixture>();
+  fixture->device.Set(7, +[](Mock::Com*) -> UINT { return 1; });
+  fixture->device.Set(8, +[](Mock::Com* self, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void** out) -> HRESULT {
+    return static_cast<Fixture*>(self->mock)->display.Give(out);
+  });
+  fixture->display.Set(7, +[](Mock::Com* self, REFIID, void** out) -> HRESULT {
+    return self->mock->device.Give(out);
+  });
+  fixture->physical.Set(18, +[](Mock::Com* self, DXGI_SWAP_CHAIN_DESC1* out) -> HRESULT {
+    *out = static_cast<Fixture*>(self->mock)->physical_description;
+    return S_OK;
+  });
+  const auto create = +[](IDXGIFactory2*, IUnknown* queue, HWND, const DXGI_SWAP_CHAIN_DESC1* desc,
+                          const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1** out) noexcept -> HRESULT {
+    auto& fixture = *static_cast<Fixture*>(reinterpret_cast<Mock::Com*>(queue)->mock);
+    ++fixture.creates;
+    fixture.physical_description = *desc;
+    return fixture.physical.Give(reinterpret_cast<void**>(out));
+  };
+  const auto wrap = +[](IDXGISwapChain4*, IDXGIFactory2* parent, ID3D12CommandQueue*, ID3D12CommandQueue* display,
+                        void* context, IDXGISwapChain1** out) noexcept -> HRESULT {
+    auto& fixture = *static_cast<Fixture*>(context);
+    ++fixture.wraps;
+    fixture.stage_parent = parent;
+    fixture.display_queue_seen = display;
+    return fixture.stage.Give(reinterpret_cast<void**>(out));
+  };
+  const HWND hwnd = reinterpret_cast<HWND>(fixture.get());
+  const auto retained = std::make_shared<staged::PhysicalOutput>();
+  const DXGI_SWAP_CHAIN_DESC1 desc{.Width = 20, .Height = 10, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+      .SampleDesc = {1, 0}, .BufferCount = 2, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
+      .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+  const auto create_factory = [&] {
+    sdk::ComPtr<staged::Factory> factory;
+    factory.Attach(new staged::Factory(hwnd, fixture->proxy.As<IDXGIFactory2>(), nullptr,
+        fixture->device.As<ID3D12Device>(), create, wrap, fixture, nullptr, false, retained));
+    return factory;
+  };
+  const auto open = [&](staged::Factory* factory, const DXGI_SWAP_CHAIN_DESC1& description, IDXGISwapChain1** chain) {
+    return factory->CreateSwapChainForHwnd(fixture->queue.As<ID3D12CommandQueue>(), hwnd, &description, nullptr, nullptr, chain);
+  };
+  auto first = create_factory();
+  sdk::ComPtr<IDXGISwapChain1> stage;
+  check(open(first.Get(), desc, &stage) == S_OK && first->Attached()
+            && retained->Chain() == fixture->physical.As<IDXGISwapChain4>()
+            && fixture->display_queue_seen == fixture->display.As<ID3D12CommandQueue>(),
+        "the first presenter retains the real chain and the display queue used to create it");
+  first.Reset();
+  auto early = create_factory();
+  sdk::ComPtr<IDXGISwapChain1> other;
+  check(open(early.Get(), desc, &other) == DXGI_ERROR_INVALID_CALL && other == nullptr
+            && fixture->creates == 1 && fixture->wraps == 1,
+        "a second generation cannot wrap the chain while the first staging presenter holds its factory");
+  early.Reset();
+  stage.Reset();
+  fixture->stage_parent.Reset();
+  auto changed = create_factory();
+  auto changed_desc = desc;
+  ++changed_desc.Width;
+  check(open(changed.Get(), changed_desc, &other) == DXGI_ERROR_INVALID_CALL && other == nullptr
+            && fixture->creates == 1,
+        "a changed output description does not cause a second physical creation");
+  changed.Reset();
+  auto second = create_factory();
+  check(open(second.Get(), desc, &stage) == S_OK && second->Attached()
+            && retained->Chain() == fixture->physical.As<IDXGISwapChain4>() && fixture->creates == 1
+            && fixture->wraps == 2 && fixture->display_queue_seen == fixture->display.As<ID3D12CommandQueue>(),
+        "the new presenter binds the original physical chain on its original display queue after retirement");
+  stage.Reset();
+  fixture->stage_parent.Reset();
+}
+
+template <typename Check>
 void Run(Check check) {
+  CheckPhysicalOutputRebinding(check);
   Mock mock;
   auto owner = std::make_unique<adapter::Owner>();
   owner->options = {.resolve = &Mock::Resolve, .context = &mock};

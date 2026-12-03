@@ -21,6 +21,22 @@ using WrapOutput = HRESULT (*)(IDXGISwapChain4*, IDXGIFactory2* virtual_parent, 
                                ID3D12CommandQueue* display, void* context, IDXGISwapChain1**) noexcept;
 using DeviceIdentity = const void* (*)(IUnknown*) noexcept;
 
+class PhysicalOutput {
+ public:
+  IDXGISwapChain4* Chain() const noexcept { return chain_.Get(); }
+
+ private:
+  friend class Factory;
+
+  std::atomic_bool presenter_attached_{false};
+  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
+  Microsoft::WRL::ComPtr<IDXGISwapChain4> chain_;
+  Microsoft::WRL::ComPtr<IDXGIOutput> restriction_;
+  HWND window_ = nullptr;
+  DXGI_SWAP_CHAIN_DESC1 request_{};
+  DXGI_SWAP_CHAIN_DESC1 description_{};
+};
+
 class Factory final : public IDXGIFactory7 {
  public:
   // original_factory is the non-null native factory used by the physical callback.
@@ -28,7 +44,8 @@ class Factory final : public IDXGIFactory7 {
   // it leaves no physical chain reference in the callback context.
   Factory(HWND window, IDXGIFactory2* original_factory, IDXGIOutput* bound_output, ID3D12Device* expected_device,
           CreatePhysical create_physical, WrapOutput wrap_output, std::shared_ptr<void> wrap_context,
-          DeviceIdentity identify = nullptr, bool high_priority_display_queue = false) noexcept
+          DeviceIdentity identify = nullptr, bool high_priority_display_queue = false,
+          std::shared_ptr<PhysicalOutput> physical_output = {}) noexcept
       : window_(window),
         original_(original_factory),
         bound_output_(bound_output),
@@ -37,7 +54,8 @@ class Factory final : public IDXGIFactory7 {
         wrap_output_(wrap_output),
         wrap_context_(std::move(wrap_context)),
         identify_(identify),
-        high_priority_display_queue_(high_priority_display_queue) {
+        high_priority_display_queue_(high_priority_display_queue),
+        physical_output_(std::move(physical_output)) {
     original_.As(&factory3_);
     original_.As(&factory4_);
     original_.As(&factory5_);
@@ -123,6 +141,13 @@ class Factory final : public IDXGIFactory7 {
     if (!creation_.compare_exchange_strong(available, Creation::CREATING)) return DXGI_ERROR_INVALID_CALL;
 
     auto* physical_output = (restrict_output != nullptr ? restrict_output : bound_output_.Get());
+    if (physical_output_ != nullptr && !owns_physical_output_) {
+      if (physical_output_->presenter_attached_.exchange(true, std::memory_order_acq_rel)) {
+        creation_.store(Creation::CLOSED);
+        return DXGI_ERROR_INVALID_CALL;
+      }
+      owns_physical_output_ = true;
+    }
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> producer;
     Microsoft::WRL::ComPtr<ID3D12Device> producer_device;
     D3D12_COMMAND_QUEUE_DESC producer_description{};
@@ -137,15 +162,25 @@ class Factory final : public IDXGIFactory7 {
                  && producer_description.NodeMask <= 1 && producer_device->GetNodeCount() == 1;
     }
 
-    const auto try_wrap = [&](IDXGISwapChain1* physical, ID3D12CommandQueue* display) noexcept -> HRESULT {
+    const auto try_wrap = [&](IDXGISwapChain1* physical, ID3D12CommandQueue* display, bool remember) noexcept -> HRESULT {
       Microsoft::WRL::ComPtr<IDXGISwapChain4> physical4;
       if (FAILED(physical->QueryInterface(IID_PPV_ARGS(&physical4))) || physical4 == nullptr) return S_FALSE;
 
+      DXGI_SWAP_CHAIN_DESC1 actual{};
+      if (remember && physical_output_ != nullptr && FAILED(physical4->GetDesc1(&actual))) return S_FALSE;
       Microsoft::WRL::ComPtr<IDXGISwapChain1> wrapped;
       const auto result = wrap_output_(physical4.Get(), this, producer.Get(), display, wrap_context_.get(),
                                        wrapped.GetAddressOf());
       if (result == S_FALSE || FAILED(result)) return result;
       if (result != S_OK || wrapped == nullptr || SameObject(physical, wrapped.Get())) return E_UNEXPECTED;
+      if (remember && physical_output_ != nullptr) {
+        physical_output_->chain_ = std::move(physical4);
+        physical_output_->queue_ = display;
+        physical_output_->restriction_ = physical_output;
+        physical_output_->window_ = window;
+        physical_output_->request_ = *description;
+        physical_output_->description_ = actual;
+      }
       *output = wrapped.Detach();
       creation_.store(Creation::VIRTUAL_PUBLISHED);
       return S_OK;
@@ -160,6 +195,34 @@ class Factory final : public IDXGIFactory7 {
                                      || description->SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
                                  && (description->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0
                                  && (description->Flags & UNSUPPORTED_FLAGS) == 0;
+    if (physical_output_ != nullptr && physical_output_->chain_ != nullptr) {
+      DXGI_SWAP_CHAIN_DESC1 actual{};
+      Microsoft::WRL::ComPtr<ID3D12Device> display_device;
+      const bool same_restriction = physical_output == nullptr && physical_output_->restriction_ == nullptr;
+      const auto same_description = [](const DXGI_SWAP_CHAIN_DESC1& first, const DXGI_SWAP_CHAIN_DESC1& second) {
+        return first.Width == second.Width && first.Height == second.Height && first.Format == second.Format
+            && first.Stereo == second.Stereo && first.SampleDesc.Count == second.SampleDesc.Count
+            && first.SampleDesc.Quality == second.SampleDesc.Quality && first.BufferUsage == second.BufferUsage
+            && first.BufferCount == second.BufferCount && first.Scaling == second.Scaling
+            && first.SwapEffect == second.SwapEffect && first.AlphaMode == second.AlphaMode && first.Flags == second.Flags;
+      };
+      if (!can_try_display || physical_output_->window_ != window
+          || (!same_restriction && !SameObject(physical_output, physical_output_->restriction_.Get()))
+          || !same_description(*description, physical_output_->request_)
+          || FAILED(physical_output_->chain_->GetDesc1(&actual))
+          || !same_description(actual, physical_output_->description_)
+          || FAILED(physical_output_->queue_->GetDevice(IID_PPV_ARGS(&display_device)))
+          || !SameObject(producer_device.Get(), display_device.Get(), identify_)) {
+        creation_.store(Creation::CLOSED);
+        return DXGI_ERROR_INVALID_CALL;
+      }
+      const auto result = try_wrap(physical_output_->chain_.Get(), physical_output_->queue_.Get(), false);
+      if (result != S_OK) {
+        creation_.store(Creation::CLOSED);
+        return (FAILED(result) ? result : DXGI_ERROR_UNSUPPORTED);
+      }
+      return S_OK;
+    }
     if (can_try_display) {
       D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY high_priority{
           .CommandListType = D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -183,7 +246,7 @@ class Factory final : public IDXGIFactory7 {
         Microsoft::WRL::ComPtr<IDXGISwapChain1> candidate;
         const auto result = create_physical_(original_.Get(), display.Get(), window, description, fullscreen,
                                              physical_output, candidate.GetAddressOf());
-        if (SUCCEEDED(result) && candidate != nullptr && try_wrap(candidate.Get(), display.Get()) == S_OK) return result;
+        if (SUCCEEDED(result) && candidate != nullptr && try_wrap(candidate.Get(), display.Get(), true) == S_OK) return result;
         // The HWND accepts one flip chain. Release this unpublished chain and
         // its display queue before trying the next compatible path.
       }
@@ -203,7 +266,7 @@ class Factory final : public IDXGIFactory7 {
     }
 
     if (can_wrap) {
-      const auto wrap_result = try_wrap(physical.Get(), producer.Get());
+      const auto wrap_result = try_wrap(physical.Get(), producer.Get(), true);
       if (wrap_result == S_OK) return result;
       if (FAILED(wrap_result)) {
         creation_.store(Creation::PHYSICAL_CLAIMED);
@@ -274,7 +337,13 @@ class Factory final : public IDXGIFactory7 {
  private:
   enum class Creation { AVAILABLE, CREATING, PHYSICAL_CLAIMED, VIRTUAL_PUBLISHED, CLOSED };
 
-  ~Factory() = default;
+  ~Factory() {
+    // The staging swapchain retains its factory through worker shutdown and
+    // the last display copy. Its successor may borrow this target afterwards.
+    if (owns_physical_output_) {
+      physical_output_->presenter_attached_.store(false, std::memory_order_release);
+    }
+  }
 
   template <typename SwapChain>
   static HRESULT RejectCreation(SwapChain** output) noexcept {
@@ -314,6 +383,8 @@ class Factory final : public IDXGIFactory7 {
   const std::shared_ptr<void> wrap_context_;
   const DeviceIdentity identify_;
   const bool high_priority_display_queue_;
+  const std::shared_ptr<PhysicalOutput> physical_output_;
+  bool owns_physical_output_ = false;
 };
 
 }  // namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_output

@@ -231,6 +231,7 @@ struct CreateInfo {
   standalone_xefg_output::CreatePhysical create_paced_output = nullptr;
   IDXGIOutput* restrict_output = nullptr;
   bool high_priority_display_queue = false;
+  std::shared_ptr<standalone_xefg_output::PhysicalOutput> retained_output;
 };
 
 struct Resource {
@@ -541,7 +542,8 @@ class Window {
   xefg_swapchain_result_t Initialize(const CreateInfo& info) {
     std::unique_lock lock(mutex_);
     if (runtime_ != nullptr || info.runtime == nullptr || info.queue == nullptr
-        || info.factory == nullptr || info.window == nullptr || info.description.BufferCount == 0) {
+        || info.factory == nullptr || info.window == nullptr || info.description.BufferCount == 0
+        || (info.retained_output != nullptr && info.retained_output->Chain() == nullptr)) {
       return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
     }
     retiring_ = false;
@@ -610,19 +612,24 @@ class Window {
         height, info.description.Format, &properties_);
     if (result < 0) return result;
     ComPtr<standalone_xefg_output::Factory> output_factory;
-    if (info.create_paced_output != nullptr && info.settings.interpolations == 1
+    if (info.create_paced_output != nullptr && (info.settings.interpolations == 1 || info.retained_output != nullptr)
         && (info.fullscreen == nullptr || info.fullscreen->Windowed)) {
       try {
         output_timing_ = std::make_shared<standalone_xefg_output::Timing>(queue_.Get());
         if (output_timing_->Available()) {
+          physical_output_ = (info.retained_output != nullptr ? info.retained_output
+                                                              : std::make_shared<standalone_xefg_output::PhysicalOutput>());
           output_factory.Attach(new (std::nothrow) standalone_xefg_output::Factory(
               info.window, info.factory, info.restrict_output, device_.Get(), info.create_paced_output,
               &standalone_xefg_output::SwapChain::Wrap, output_timing_, info.device_identity,
-              info.high_priority_display_queue));
+              info.high_priority_display_queue, physical_output_));
         }
       } catch (const std::bad_alloc&) {
         output_timing_.reset();
       }
+    }
+    if (info.retained_output != nullptr && output_factory == nullptr) {
+      return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
     }
     auto* factory = (output_factory != nullptr ? static_cast<IDXGIFactory2*>(output_factory.Get()) : info.factory);
     result = runtime_->xefgSwapChainD3D12InitFromSwapChainDesc(context_, info.window, &info.description,
@@ -630,6 +637,10 @@ class Window {
     if (output_factory != nullptr) output_factory->FinishInitialization();
     if (output_factory == nullptr || !output_factory->Attached()) {
       output_timing_.reset();
+      physical_output_.reset();
+      if (info.retained_output != nullptr && result >= 0) {
+        return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+      }
     }
     if (result < 0) return result;
     result = runtime_->xefgSwapChainD3D12GetSwapChainPtr(context_, IID_PPV_ARGS(&swapchain_));
@@ -690,8 +701,9 @@ class Window {
   // Borrow only. The application/frontend must release its own acquired proxy
   // references and backbuffers before Close, as required by the Intel context.
   IDXGISwapChain4* SwapChain() const { return swapchain_.Get(); }
-  IDXGISwapChain4* ApplicationLatencyChain() const noexcept {
-    return (output_timing_ != nullptr ? output_timing_->ApplicationLatencyChain() : nullptr);
+  std::shared_ptr<standalone_xefg_output::PhysicalOutput> RetainPhysicalOutput() const noexcept {
+    std::shared_lock lock(mutex_);
+    return physical_output_;
   }
   xefg_swapchain_handle_t Context() const { return context_; }
   xell_context_handle_t LatencyContext() const { return latency_; }
@@ -1319,6 +1331,7 @@ class Window {
     event_ = nullptr;
     proxy_released_.reset();
     output_timing_.reset();
+    physical_output_.reset();
     runtime_.reset();
     return XEFG_SWAPCHAIN_RESULT_SUCCESS;
   }
@@ -1431,6 +1444,7 @@ class Window {
   ComPtr<ID3D12CommandQueue> queue_;
   ComPtr<IDXGISwapChain4> swapchain_;
   std::shared_ptr<standalone_xefg_output::Timing> output_timing_;
+  std::shared_ptr<standalone_xefg_output::PhysicalOutput> physical_output_;
   std::shared_ptr<std::atomic_bool> proxy_released_;
   ComPtr<ID3D12Fence> fence_;
   HANDLE event_ = nullptr;

@@ -2347,8 +2347,8 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     auto created = standalone_xefg_present::Create(window, options, owner, output, &initialization, &retirement_deferred);
     if (created == WindowResult::READY && bind_application_latency != nullptr) {
       auto& staged_window = static_cast<standalone_xefg_present::Owner*>(*owner)->window;
-      if (auto* physical = staged_window.ApplicationLatencyChain(); physical != nullptr) {
-        latency_result = bind_application_latency(*output, physical);
+      if (const auto physical = staged_window.RetainPhysicalOutput(); physical != nullptr) {
+        latency_result = bind_application_latency(*output, physical->Chain());
       }
       if (FAILED(latency_result)) {
         std::exchange(*output, nullptr)->Release();
