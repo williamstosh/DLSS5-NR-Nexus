@@ -2202,7 +2202,7 @@ inline constexpr uint32_t kHookPoint = 0;
 // capture, no NR), 2 = Never (neutral guides always).
 inline constexpr uint32_t kPresentGuides = 0;
 inline constexpr uint32_t kMissingDepthPolicy = static_cast<uint32_t>(temporal_backend::DepthPolicy::INTERMITTENT);
-inline constexpr bool kStandaloneXeFGPresentPacing = true;
+inline constexpr bool kStandaloneXeFGPresentPacing = false;
 // The Present hook point's encoding: 0 = Auto (the swapchain's colour space),
 // 1 = SDR sRGB, 2 = HDR10 (PQ, BT.2020), 3 = scRGB (linear, 80 nits = 1).
 inline constexpr uint32_t kPresentEncoding = 0;

@@ -473,8 +473,13 @@ int main() {
       check(runtime::kSetIndependentDxgiBackend.Get() == 1 && intel.interpolations == 3 && intel.xell_minimum_interval_us == 8000,
             "Intel request selects the DXGI engine and maps saved frame count and XeLL FPS");
       const auto& xefg_pacing = runtime::kSetXeFGPresentPacing;
-      check(xefg_pacing.Get() == 1.f && xefg_pacing.fallback == 1.f,
-            "a missing XeFG pacing preference starts On and the control resets to On");
+      check(xefg_pacing.Get() == 0.f && xefg_pacing.fallback == 0.f,
+            "a missing XeFG pacing preference starts Off and the control resets to Off");
+      xefg_pacing.Commit(1.f);
+      check(xefg_pacing.Get() == 1.f && runtime::ReadPresentRestoreRaw(xefg_pacing.key) == "1",
+            "the XeFG pacing control commits and saves On");
+      runtime::LoadConfiguration();
+      check(xefg_pacing.Get() == 1.f, "an explicit XeFG pacing On survives the production loader");
       xefg_pacing.Commit(0.f);
       check(xefg_pacing.Get() == 0.f && runtime::ReadPresentRestoreRaw(xefg_pacing.key) == "0",
             "the XeFG pacing control commits and saves Off");

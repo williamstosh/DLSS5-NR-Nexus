@@ -106,7 +106,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 AMD FSR remains the default independent engine; it inserts at most one frame between adjacent game frames. Where the Intel device and window support it, **Intel XeSS-FG generated frames** sets the number to insert, with one by default. **XeLL output FPS limit** counts game and generated frames together, and zero adds no limit. It is available only when the window exposes a verified timing point for XeLL; a disabled control is not an active limiter. These settings do not change the game's built-in FG or OptiScaler settings.
 
-**XeSS-FG pacing (experimental)** uses a separate presenter to schedule frames when Nexus runs independent XeSS-FG at 2× in compatible DX11 and DX12 windows. It defaults to on in v0.8.1 and keeps saved choices, including Off. In a commercial DX12 test, generated frames reached the screen with either setting, and asynchronous pacing increased long gaps between displayed frames. To turn it off, use **Frame generation → XeSS-FG pacing (experimental)**, then restart the game. Other windows use standard XeSS-FG presentation.
+**XeSS-FG pacing (experimental)** uses a separate presenter to schedule frames when Nexus runs independent XeSS-FG at 2× in compatible DX11 and DX12 windows. It defaults to off in v0.8.1 and keeps saved choices, including On. In *The Bridge Curse: Road to Salvation*, enabling it increased long gaps between displayed frames in both DX11 and DX12 tests. If frame pacing is uneven or the camera stutters, try either setting under **Frame generation → XeSS-FG pacing (experimental)**, then restart the game. Other windows use standard XeSS-FG presentation.
 
 The Intel engine needs compatible camera and motion inputs for the current game frame. When depth alone is missing, it follows the shared depth setting. The game continues to show its base frames if another required input is unavailable. Opening Home or F11 is supported only when the window can also supply the separate host interface layer. Game compatibility and HDR interface output are still being validated.
 
@@ -751,7 +751,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 默认独立引擎仍是 AMD FSR，每对相邻游戏帧最多插入一张。设备和窗口支持时，可在 **Intel XeSS-FG 生成帧数**选择插入多少张，默认为一张。**XeLL 输出帧率上限**限制基础帧和生成帧的合计，设为 0 不设限。只有窗口提供经确认可用的 XeLL 时点才可启用；灰色控件不代表已经限帧。不改游戏自带 FG 或 OptiScaler 的设置。
 
-**XeSS-FG 送显节奏（实验性）**由独立线程为兼容 DX11 和 DX12 窗口下的独立 XeSS-FG 2× 安排送显时点。v0.8.1 默认开启，保留已保存的选择，包括关闭。商业 DX12 游戏测试中，开关两种状态下均有插帧实显，开启后较长的出屏间隔进一步变长。可在**补帧 → XeSS-FG 送显节奏（实验性）**关闭，然后重启游戏。其他窗口沿用标准 XeSS-FG 送显。
+**XeSS-FG 送显节奏（实验性）**由独立线程为兼容 DX11 和 DX12 窗口下的独立 XeSS-FG 2× 安排送显时点。v0.8.1 默认关闭，保留已保存的选择，包括开启。《女鬼桥：开魂路》的 DX11 和 DX12 测试中，开启后较长的出屏间隔进一步变长。如果帧节奏不稳定或转镜卡顿，可在**补帧 → XeSS-FG 送显节奏（实验性）**尝试开／关，然后重启游戏。其他窗口沿用标准 XeSS-FG 送显。
 
 Intel 引擎需要与当前游戏帧匹配的相机和运动输入。仅缺深度时采用共用深度设置。其他必要输入缺失时，游戏继续显示基础帧。开启 Home 或 F11 时，还需要窗口能提供独立的宿主界面图层。游戏兼容性与 HDR 界面输出仍在验证。
 
