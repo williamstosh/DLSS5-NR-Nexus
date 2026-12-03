@@ -78,6 +78,8 @@ inline constexpr Translation kZhHans[] = {
     {"NVIDIA Optical Flow active grid", "NVIDIA Optical Flow 当前输出网格"},
     {"NVIDIA Optical Flow temporal hints", "NVIDIA Optical Flow 时序提示"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "相邻源帧复用估算提示，切镜或断帧后仍会重置。"},
+    {"XeSS-FG frame pacing (experimental)", "XeSS-FG 送显节奏（实验性）"},
+    {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "尝试让兼容窗口模式下独立 XeSS-FG 2x 的画面显示间隔更均匀。重启游戏后应用。不可用时沿用标准 XeSS-FG 送显。"},
     {"Intel XeSS-FG generated frames", "Intel XeSS-FG 生成帧数"},
     {"Select how many frames to add between two game frames.", "选择在两张游戏帧之间插入的帧数。"},
     {"The selected multiplier is unsupported on this device.", "当前设备不支持所选倍率。"},

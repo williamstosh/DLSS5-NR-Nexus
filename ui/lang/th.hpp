@@ -78,6 +78,8 @@ inline constexpr Translation kTh[] = {
     {"NVIDIA Optical Flow active grid", "กริด NVIDIA Optical Flow ที่ใช้งานอยู่"},
     {"NVIDIA Optical Flow temporal hints", "ข้อมูลบอกใบ้ข้ามเฟรมของ NVIDIA Optical Flow"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "นำข้อมูลบอกใบ้กลับมาใช้ระหว่างเฟรมต้นทางที่ติดกัน และรีเซ็ตเมื่อเปลี่ยนฉากหรือเฟรมขาดช่วง"},
+    {"XeSS-FG frame pacing (experimental)", "การจัดจังหวะแสดงเฟรม XeSS-FG (ทดลอง)"},
+    {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "พยายามให้ช่วงห่างระหว่างเฟรมสม่ำเสมอขึ้นเมื่อใช้ XeSS-FG แบบอิสระ 2x ในโหมดหน้าต่างที่รองรับ เริ่มเกมใหม่เพื่อใช้การตั้งค่า หากใช้ไม่ได้ ระบบจะใช้การแสดงผลมาตรฐานของ XeSS-FG"},
     {"Intel XeSS-FG generated frames", "เฟรมที่ Intel XeSS-FG สร้าง"},
     {"Select how many frames to add between two game frames.", "เลือกจำนวนเฟรมที่จะแทรกระหว่างสองเฟรมของเกม"},
     {"The selected multiplier is unsupported on this device.", "อุปกรณ์นี้ไม่รองรับตัวคูณที่เลือก"},

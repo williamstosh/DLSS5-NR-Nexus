@@ -2519,14 +2519,17 @@ inline std::atomic_uint32_t present_guides = defaults::kPresentGuides;
 inline std::atomic_uint32_t independent_fg_enabled{0};
 inline std::atomic_uint32_t native_dlaa_enabled{0};
 inline std::atomic_uint32_t independent_dxgi_backend{0};
+// Sample the requested preference when creating a standalone XeFG swap chain.
+inline std::atomic_bool standalone_xefg_present_pacing{false};
 inline constexpr char kMissingDepthPolicyKey[] = "NRMissingDepthPolicy";
-inline constexpr std::array<std::string_view, 24> independent_temporal_parameters{
+inline constexpr std::array<std::string_view, 25> independent_temporal_parameters{
     kMissingDepthPolicyKey,
     "NRNativeDlaa", "NRMotionEstimator", "NRAmdAnalysisDetail", "NRAmdAnalysisSize",
     "NRAmdAnalysisWidth", "NRAmdAnalysisPercent", "NRAmdFlowRefinement", "NRNvofPreset", "NRNvofOutputGrid",
     "NRNvofAnalysisWidth", "NRNvofTemporalHints", "NRNvofAnalysisSize", "NRNvofSourcePercent",
     "NRPresentGuides",
     "NRPresentFrames", "NRPresentFgSource", "NRIndependentXeFGFrames", "NRIndependentXeLLOutputFps",
+    presets::XEFG_PRESENT_PACING_KEY,
     "NRIndependentFfxSafetyMarginMs", "NRIndependentFfxVariance", "NRIndependentFfxHybridSleep",
     "NRIndependentFfxHybridSpin", "NRIndependentFfxFenceEvent"};
 inline constexpr size_t kMotionPersistenceCount = 14;
@@ -31394,6 +31397,7 @@ inline std::optional<double> ParseIndependentTemporalParameterValue(size_t index
   if (key == "NRNvofOutputGrid" && !temporal_backend::ValidNvofOutputGrid(number)) return {};
   if (key == "NRIndependentXeFGFrames"
       && (number == 0 || number > ui::independent_fg_panel::kMaxSavedXeFGInterpolations)) return {};
+  if (key == presets::XEFG_PRESENT_PACING_KEY && number > 1) return {};
   return static_cast<double>(number);
 }
 
@@ -31802,6 +31806,8 @@ inline constexpr Setting kSetAmdFlowRefinement{
 inline constexpr Setting kSetNvofPreset{
     "NRNvofPreset", &nvof_preset, static_cast<uint32_t>(temporal_backend::NvofQuality::BALANCED), SettingEffect::kNone};
 inline constexpr Setting kSetXeFGInterpolations{"NRIndependentXeFGFrames", &xefg_interpolations, 1u, SettingEffect::kNone};
+inline constexpr Setting kSetXeFGPresentPacing{
+    presets::XEFG_PRESENT_PACING_KEY, &standalone_xefg_present_pacing, false, SettingEffect::kNone};
 inline constexpr Setting kSetXeLLOutputFps{"NRIndependentXeLLOutputFps", &xell_output_fps, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetNvofOutputGrid{"NRNvofOutputGrid", &nvof_output_grid, 4u, SettingEffect::kNone};
 inline constexpr Setting kSetNvofInputWidth{"NRNvofAnalysisWidth", &nvof_input_width, 960u, SettingEffect::kNone};
@@ -32419,7 +32425,7 @@ inline constexpr const Setting* kHookPointSettings[] = {
 inline constexpr const Setting* kFrameGenerationSettings[] = {
     &kSetIndependentFg, &kSetIndependentDxgiBackend, &kSetPresentFrames,
     &kSetPresentFgSource, &kSetPresentBlockHudless,
-    &kSetXeFGInterpolations, &kSetXeLLOutputFps,
+    &kSetXeFGInterpolations, &kSetXeFGPresentPacing, &kSetXeLLOutputFps,
     &kSetFfxSafetyMargin, &kSetFfxVariance, &kSetFfxHybridSleep, &kSetFfxHybridSpin, &kSetFfxFenceEvent,
 };
 inline constexpr const Setting* kPerformanceSettings[] = {
@@ -34345,6 +34351,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         ImGui::Text("%s: %u", ui::Tr("Generated frames reported by SDK"), observed.last_sdk_interpolations);
       }
     }
+    ToggleSetting(text, kSetXeFGPresentPacing, "XeSS-FG frame pacing (experimental)",
+        "Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. "
+        "If unavailable, standard XeSS-FG presentation is used.");
     const bool limiter_available = intel && intel->settings.xell_limiter_available;
     ui::RowLabel("XeLL output FPS limit",
                  "Caps base and generated frames together. Zero adds no cap.");
@@ -38199,6 +38208,7 @@ inline void LoadConfiguration() {
   uint32_t saved_nvof_analysis_size = 0, saved_nvof_source_percent = 50;
   auto saved_ffx_pacing = kDefaultFfxPacing;
   uint32_t saved_xefg_interpolations = 1, saved_xell_output_fps = 0;
+  bool saved_xefg_present_pacing = false;
   bool saved_nvof_temporal_hints = true;
   bool saved_debug_restore = false;
   bool saved_debug_hdr_pedestal = false;
@@ -38349,6 +38359,7 @@ inline void LoadConfiguration() {
   read_temporal_setting(kSetAmdFlowRefinement, &saved_amd_flow_refinement);
   read_temporal_setting(kSetNvofPreset, &saved_nvof_preset);
   read_temporal_setting(kSetXeFGInterpolations, &saved_xefg_interpolations);
+  read_temporal_setting(kSetXeFGPresentPacing, &saved_xefg_present_pacing);
   read_temporal_setting(kSetXeLLOutputFps, &saved_xell_output_fps);
   read_temporal_setting(kSetNvofOutputGrid, &saved_nvof_output_grid);
   read_temporal_setting(kSetNvofInputWidth, &saved_nvof_input_width);
@@ -39254,6 +39265,7 @@ inline void LoadConfiguration() {
   nvof_temporal_hints = saved_nvof_temporal_hints;
   xefg_interpolations = SanitizeEnumKey(saved_xefg_interpolations, 1u, 1u,
       ui::independent_fg_panel::kMaxSavedXeFGInterpolations, kSetXeFGInterpolations.key);
+  standalone_xefg_present_pacing.store(saved_xefg_present_pacing, std::memory_order_relaxed);
   xell_output_fps = std::min(saved_xell_output_fps, 1'000'000u);
   if (!saved_nvof_size_mode && nvof_input_width.load(std::memory_order_relaxed) != 960u) {
     saved_nvof_analysis_size = static_cast<uint32_t>(temporal_backend::NvofAnalysisSize::FIXED_WIDTH);

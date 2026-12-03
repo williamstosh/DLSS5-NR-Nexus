@@ -78,6 +78,8 @@ inline constexpr Translation kBg[] = {
     {"NVIDIA Optical Flow active grid", "Активна решетка на NVIDIA Optical Flow"},
     {"NVIDIA Optical Flow temporal hints", "Времеви подсказки за NVIDIA Optical Flow"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "Подсказките се използват между съседни изходни кадри. Нулират се след смяна на сцена или прекъсване."},
+    {"XeSS-FG frame pacing (experimental)", "Интервали между кадрите на XeSS-FG (експериментално)"},
+    {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "Опитва да изравни интервалите между кадрите при съвместим самостоятелен XeSS-FG 2x в прозорец. Рестартирайте играта, за да приложите настройката. Ако режимът не е наличен, се използва стандартното представяне на XeSS-FG."},
     {"Intel XeSS-FG generated frames", "Генерирани кадри от Intel XeSS-FG"},
     {"Select how many frames to add between two game frames.", "Изберете колко кадъра да се добавят между два игрови кадъра."},
     {"The selected multiplier is unsupported on this device.", "Устройството не поддържа избрания множител."},

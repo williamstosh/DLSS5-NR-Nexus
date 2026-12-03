@@ -28,6 +28,8 @@
 #include "dev_xefg_stage_timing.hpp"
 #endif
 #include "standalone_xefg_camera.hpp"
+#include "standalone_xefg_output.hpp"
+#include "standalone_xefg_output_factory.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg {
 namespace camera = standalone_xefg_camera;
@@ -216,6 +218,8 @@ struct CreateInfo {
   void* xell_context = nullptr;
   DeviceIdentity device_identity = nullptr;
   std::span<const std::byte> device_depth_shader;
+  standalone_xefg_output::CreatePhysical create_paced_output = nullptr;
+  IDXGIOutput* restrict_output = nullptr;
 };
 
 struct Resource {
@@ -592,8 +596,27 @@ class Window {
     result = runtime_->xefgSwapChainD3D12GetProperties(context_, &initialization_, width,
         height, info.description.Format, &properties_);
     if (result < 0) return result;
+    ComPtr<standalone_xefg_output::Factory> output_factory;
+    if (info.create_paced_output != nullptr && info.settings.interpolations == 1
+        && (info.fullscreen == nullptr || info.fullscreen->Windowed)) {
+      try {
+        output_timing_ = std::make_shared<standalone_xefg_output::Timing>();
+        if (output_timing_->Available()) {
+          output_factory.Attach(new (std::nothrow) standalone_xefg_output::Factory(
+              info.window, info.factory, info.restrict_output, device_.Get(), info.create_paced_output,
+              &standalone_xefg_output::SwapChain::Wrap, output_timing_, info.device_identity));
+        }
+      } catch (const std::bad_alloc&) {
+        output_timing_.reset();
+      }
+    }
+    auto* factory = (output_factory != nullptr ? static_cast<IDXGIFactory2*>(output_factory.Get()) : info.factory);
     result = runtime_->xefgSwapChainD3D12InitFromSwapChainDesc(context_, info.window, &info.description,
-        info.fullscreen, queue_.Get(), info.factory, &initialization_);
+        info.fullscreen, queue_.Get(), factory, &initialization_);
+    if (output_factory != nullptr) output_factory->FinishInitialization();
+    if (output_factory == nullptr || !output_factory->Attached()) {
+      output_timing_.reset();
+    }
     if (result < 0) return result;
     result = runtime_->xefgSwapChainD3D12GetSwapChainPtr(context_, IID_PPV_ARGS(&swapchain_));
     if (result < 0) return result;
@@ -1094,8 +1117,20 @@ class Window {
     if (current_.PresentIdBound()) {
       current_.present_start_marker = runtime_->xellAddMarkerData(latency_, current_.present_id, XELL_PRESENT_START);
     }
+    int64_t application_entry = 0;
+    if (output_timing_ != nullptr) {
+      const bool can_pace = (current_.interpolation_enabled && !current_.reset_history
+                             && settings_.status.applied_interpolations == 1 && interval == 0
+                             && settings_.status.xell_minimum_interval_us == 0
+                             && (flags & DXGI_PRESENT_DO_NOT_WAIT) == 0);
+      output_timing_->BeginApplication(can_pace);
+      application_entry = standalone_xefg_output::OutputQpc();
+    }
     current_.present_result = (parameters == nullptr ? swapchain_->Present(interval, flags)
                                                      : swapchain_->Present1(interval, flags, parameters));
+    if (output_timing_ != nullptr) {
+      output_timing_->EndApplication(current_.present_result == S_OK);
+    }
     if (current_.PresentIdBound()) {
       current_.present_end_marker = runtime_->xellAddMarkerData(latency_, current_.present_id, XELL_PRESENT_END);
     }
@@ -1108,6 +1143,10 @@ class Window {
       if (current_.present_result == S_OK) {
         sdk_enabled_ = current_.sdk_present.isFrameGenEnabled != 0;
       }
+    }
+    if (output_timing_ != nullptr && current_.present_result == S_OK) {
+      output_timing_->ObserveSource(application_entry, current_.GeneratedOutputWasQueued()
+                                                       && current_.sdk_present.framesPresented == 2);
     }
     if (current_.present_result != DXGI_ERROR_WAS_STILL_DRAWING
         && (current_.present_result != S_OK || !current_.present_status_valid || sdk_enabled_ != true)) {
@@ -1216,6 +1255,7 @@ class Window {
   xefg_swapchain_result_t Close() {
     std::unique_lock lock(mutex_);
     retiring_ = true;
+    if (output_timing_ != nullptr) output_timing_->Suspend();
     prepared_ = false;
     const auto drain = Drain();
     if (FAILED(drain) && SUCCEEDED(device_->GetDeviceRemovedReason())) {
@@ -1253,12 +1293,14 @@ class Window {
     if (event_ != nullptr) CloseHandle(event_);
     event_ = nullptr;
     proxy_released_.reset();
+    output_timing_.reset();
     runtime_.reset();
     return XEFG_SWAPCHAIN_RESULT_SUCCESS;
   }
 
  private:
   xefg_swapchain_result_t SetEnabledLocked(bool enable, std::optional<xefg_swapchain_result_t>* call = nullptr) {
+    if (!enable && output_timing_ != nullptr) output_timing_->Suspend();
     if (sdk_enabled_ == enable) return XEFG_SWAPCHAIN_RESULT_SUCCESS;
     // Keep UI-state proof within the current enabled cadence of this context.
     sdk_ui_state_.reset();
@@ -1280,6 +1322,7 @@ class Window {
                         quiesce_xell_gpu_, xell_context_);
     if (settings_.status.applied_interpolations != applied) {
       reset_history_ = true;
+      if (output_timing_ != nullptr) output_timing_->Suspend();
     }
     if (settings_.status.interpolation_requires_recreate) {
       sdk_enabled_.reset();
@@ -1362,6 +1405,7 @@ class Window {
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> queue_;
   ComPtr<IDXGISwapChain4> swapchain_;
+  std::shared_ptr<standalone_xefg_output::Timing> output_timing_;
   std::shared_ptr<std::atomic_bool> proxy_released_;
   ComPtr<ID3D12Fence> fence_;
   HANDLE event_ = nullptr;

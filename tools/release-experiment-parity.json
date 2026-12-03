@@ -245,6 +245,31 @@
       ]
     },
     {
+      "id": "temporal-intel-output-pacing",
+      "state": "ready",
+      "intent": ["NRIndependentXeFGPresentPacing"],
+      "commands": [],
+      "producer": "The ordinary loader defaults to the standard Intel presenter and reads the optional window-creation preference.",
+      "consumer": "A compatible independent 2x window uses one physical DXGI output chain on the SDK-supplied queue. The SDK writes the physical slots through the window's output interface.",
+      "success": "The shared policy schedules only the current output, bounds optional delay using prior accepted source periods and keeps the real Present result synchronous.",
+      "refusal": "Nonblocking, display-paced, uncertain or late output and any potential overlap with the application Present bypass optional timing.",
+      "fallback": "Before virtual publication the factory can return the same original chain. After publication the existing output interface can pass through without optional timing.",
+      "sources": [
+        ["temporal_window.hpp", ".create_paced_output = (standalone_xefg_present_pacing.load"],
+        ["temporal/standalone_xefg_output_factory.hpp", "HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd("],
+        ["temporal/standalone_xefg_output.hpp", "HRESULT PresentOutput("],
+        ["temporal/standalone_xefg_pacing_policy.hpp", "void ObserveSource("]
+      ],
+      "cases": [
+        {
+          "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^PASS standalone XeFG bounded output pacing policy$",
+          "scenarios": ["bounded-output-cadence"],
+          "expect": {"bounded-output-cadence": "^PASS standalone XeFG bounded output pacing policy$"}
+        }
+      ]
+    },
+    {
       "id": "temporal-guides",
       "state": "ready",
       "intent": ["NRIndependentFG"],

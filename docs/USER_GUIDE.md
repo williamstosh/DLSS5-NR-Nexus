@@ -104,6 +104,8 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 AMD FSR remains the default independent engine; it inserts at most one frame between adjacent game frames. Where the Intel device and window support it, **Intel XeSS-FG generated frames** sets the number to insert, with one by default. **XeLL output FPS limit** counts game and generated frames together, and zero adds no limit. It is available only when the window exposes a verified timing point for XeLL; a disabled control is not an active limiter. These settings do not change the game's built-in FG or OptiScaler settings.
 
+**XeSS-FG frame pacing (experimental)** tries to space displayed frames more evenly when Nexus runs standalone XeSS-FG at 2× in a compatible windowed mode. This unreleased setting is off by default. Change it under **Frame generation** and restart the game to apply it when the next eligible swap chain is created. Standard XeSS-FG presentation is used when the experiment is unavailable.
+
 The Intel engine needs matching camera and depth inputs for the current game frame. If those inputs are unavailable, the game continues to show its base frames. Opening Home or F11 is supported only when the window can also supply the separate host interface layer; game compatibility and HDR interface output are still being validated.
 
 **AMD FSR frame pacing** tunes the timing of Nexus’s own FSR output. Vulkan provides **Pacing safety margin** (default **0.1 ms**, range 0–1) and **Pacing variance factor** (default **0.1**, range 0–1). DX11 and DX12 also offer **Allow hybrid sleep** (off), **Hybrid spin** (2 timer units, range 0–10, used with hybrid sleep) and **Use fence event waits** (off). While FSR is running, changes wait until it stops. Turn it off and on, or restart the game if required for the window, then check **Applied to this window**.
@@ -742,6 +744,8 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 使用独立**补帧**页签，分开显示已保存的设置与当前窗口实际接入的引擎。更换引擎，或窗口创建时未装配补帧而现在开启，需要重启游戏。对应控件会持续提示，改回当前值或新窗口采用设置后才撤下。若游戏或 OptiScaler 已经负责出画，**向外部补帧提供输入**只控制 Nexus 在可用路径上的供帧。**已向外部补帧提交输入**表示 Nexus 已经提交，外部补帧方是否使用、生成画面是否实际显示仍未确认。
 
 默认独立引擎仍是 AMD FSR，每对相邻游戏帧最多插入一张。设备和窗口支持时，可在 **Intel XeSS-FG 生成帧数**选择插入多少张，默认为一张。**XeLL 输出帧率上限**限制基础帧和生成帧的合计，设为 0 不设限。只有窗口提供经确认可用的 XeLL 时点才可启用；灰色控件不代表已经限帧。不改游戏自带 FG 或 OptiScaler 的设置。
+
+**XeSS-FG 送显节奏（实验性）**尝试让兼容窗口模式下独立 XeSS-FG 2× 的画面显示间隔更均匀。此设置尚未发布，默认关闭。在**补帧**页更改设置后重启游戏，设置会在下一次创建符合条件的交换链时生效。实验路径不可用时，沿用标准 XeSS-FG 送显。
 
 Intel 引擎需要与当前游戏帧匹配的相机和深度输入。输入不可用时，游戏继续显示基础帧。开启 Home 或 F11 时，还需要窗口能提供独立的宿主界面图层；游戏兼容性与 HDR 界面输出仍在验证。
 

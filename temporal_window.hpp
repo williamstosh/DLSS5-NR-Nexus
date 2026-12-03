@@ -2279,6 +2279,12 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     const auto frame_generation_path = std::filesystem::path(window->library_path).lexically_normal().make_preferred();
     const auto latency_path = frame_generation_path.parent_path() / INDEPENDENT_XELL_DX12_DLL;
     if (!RetryStandaloneXeFGRetirements()) return WindowResult::FAILED;
+    const auto create_paced_output = +[](IDXGIFactory2* factory, IUnknown* queue, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1* desc,
+                                         const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* restrict_output,
+                                         IDXGISwapChain1** chain) noexcept {
+      temporal_dxgi::InternalCreationScope creation(restrict_output);
+      return factory->CreateSwapChainForHwnd(queue, hwnd, desc, fullscreen, restrict_output, chain);
+    };
     const standalone_xefg_present::Options options{
         .paths = {.frame_generation = frame_generation_path, .low_latency = latency_path,
                   .admit = &fg::xefg::AdmitStandaloneImages},
@@ -2288,7 +2294,9 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
            return renodx::utils::directx::NativeIdentity(device);
          },
          .device_depth_shader = {static_cast<const std::byte*>(kStandaloneSdkDepthShader.data),
-                                 kStandaloneSdkDepthShader.size}};
+                                 kStandaloneSdkDepthShader.size},
+         .create_paced_output = (standalone_xefg_present_pacing.load(std::memory_order_relaxed) ? create_paced_output : nullptr),
+         .restrict_output = temporal_dxgi::internal_restrict_output};
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.
     if (!fg::PinRuntimeCallback() || !fg::xefg::ReserveStandaloneImages(frame_generation_path.c_str(), latency_path.c_str())) {

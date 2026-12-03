@@ -78,6 +78,8 @@ inline constexpr Translation kIt[] = {
     {"NVIDIA Optical Flow active grid", "Griglia attiva NVIDIA Optical Flow"},
     {"NVIDIA Optical Flow temporal hints", "Suggerimenti temporali NVIDIA Optical Flow"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "Riusa i suggerimenti tra fotogrammi sorgente consecutivi. Si azzerano dopo un taglio o un'interruzione."},
+    {"XeSS-FG frame pacing (experimental)", "Cadenza di presentazione XeSS-FG (sperimentale)"},
+    {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "Cerca di rendere più regolari gli intervalli tra i fotogrammi con XeSS-FG indipendente a 2x in una finestra compatibile. Riavvia il gioco per applicare l’impostazione. Se il modo non è disponibile, viene usata la presentazione standard di XeSS-FG."},
     {"Intel XeSS-FG generated frames", "Fotogrammi generati da Intel XeSS-FG"},
     {"Select how many frames to add between two game frames.", "Scegli quanti fotogrammi inserire fra due fotogrammi del gioco."},
     {"The selected multiplier is unsupported on this device.", "Questo dispositivo non supporta il moltiplicatore selezionato."},
