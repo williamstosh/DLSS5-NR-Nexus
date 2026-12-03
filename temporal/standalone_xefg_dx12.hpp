@@ -109,8 +109,18 @@ struct Runtime {
     if (paths.admit != nullptr
         && !paths.admit(fg_path.c_str(), ll_path.c_str(),
                        runtime->frame_generation, runtime->low_latency, paths.context)) return {};
+    const auto resolve_export = [](HMODULE image, const char* name) -> FARPROC {
+      const auto address = GetProcAddress(image, name);
+      if (address == nullptr) return nullptr;
+      HMODULE owner = nullptr;
+      // An export may resolve through a forwarder to an image the backend did not bind.
+      if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              reinterpret_cast<LPCWSTR>(address), &owner)
+          || owner != image) return nullptr;
+      return address;
+    };
 #define NR_XEFG_BIND(name, module) \
-    runtime->name = reinterpret_cast<decltype(runtime->name)>(GetProcAddress(runtime->module, #name)); \
+    runtime->name = reinterpret_cast<decltype(runtime->name)>(resolve_export(runtime->module, #name)); \
     if (runtime->name == nullptr) return {}
     NR_XEFG_BIND(xefgSwapChainD3D12CreateContext, frame_generation);
     NR_XEFG_BIND(xefgSwapChainD3D12GetProperties, frame_generation);
