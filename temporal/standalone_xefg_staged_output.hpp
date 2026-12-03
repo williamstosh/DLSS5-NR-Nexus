@@ -17,9 +17,8 @@
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_output {
 using Microsoft::WRL::ComPtr;
 
-// The SDK's index and readiness describe the virtual ring. The destination is
-// selected separately at the actual flip. Both writes and reads use the DIRECT
-// associated with the SDK's physical DXGI create call.
+// The SDK writes the virtual ring on its producer queue. The output worker
+// selects and fills the physical backbuffer on the display queue.
 class StagedOutput {
  public:
   struct Transfer {
@@ -42,18 +41,23 @@ class StagedOutput {
       SetThreadpoolWait(capacity_wait_, nullptr, nullptr);
       WaitForThreadpoolWaitCallbacks(capacity_wait_, TRUE);
     }
-    // The proxy stops admission and joins the output worker before destruction.
-    // An error may have stopped the worker before its last copy retired.
-    if (submitted_ != 0) {
-      while (fence_->GetCompletedValue() < submitted_ && SUCCEEDED(device_->GetDeviceRemovedReason())) {
-        if (FAILED(signal_error_)) {
-          signal_error_ = queue_->Signal(fence_.Get(), submitted_);
+    const auto drain = [this](ID3D12CommandQueue* queue, ID3D12Fence* fence, uint64_t value, HRESULT signal_error) {
+      if (value == 0) return;
+      while (fence->GetCompletedValue() < value && SUCCEEDED(device_->GetDeviceRemovedReason())) {
+        if (FAILED(signal_error)) {
+          signal_error = queue->Signal(fence, value);
         }
-        if (SUCCEEDED(signal_error_) && SUCCEEDED(fence_->SetEventOnCompletion(submitted_, nullptr))) break;
+        if (SUCCEEDED(signal_error) && SUCCEEDED(fence->SetEventOnCompletion(value, nullptr))) break;
         // A failed signal or wait registration leaves GPU ownership unchanged.
         Sleep(1);
       }
-    }
+    };
+    // The proxy has joined the worker, but a failed output may still own GPU work.
+    drain(display_.Get(), fence_.Get(), submitted_, signal_error_);
+    // A handoff without a copy still protects the SDK's last write. A failed
+    // admission signal may also have followed a write to the current slot.
+    const auto last_writer = handoff_submitted_ + (FAILED(handoff_signal_error_) ? 1 : 0);
+    drain(producer_.Get(), handoff_fence_.Get(), last_writer, handoff_signal_error_);
     fence_.Reset();
     if (capacity_wait_ != nullptr) {
       CloseThreadpoolWait(capacity_wait_);
@@ -72,13 +76,21 @@ class StagedOutput {
     }
   }
 
-  HRESULT Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* chain, UINT count) noexcept {
+  HRESULT Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* display, IDXGISwapChain4* chain, UINT count) noexcept {
+    if (producer == nullptr || display == nullptr) return E_INVALIDARG;
     if (count < 2 || count > buffers_.size()) return DXGI_ERROR_UNSUPPORTED;
-    if (const auto hr = queue->GetDevice(IID_PPV_ARGS(&device_)); FAILED(hr)) return hr;
+    if (const auto hr = display->GetDevice(IID_PPV_ARGS(&device_)); FAILED(hr)) return hr;
+    if (producer != display) {
+      ComPtr<ID3D12Device> producer_device;
+      if (const auto hr = producer->GetDevice(IID_PPV_ARGS(&producer_device)); FAILED(hr)) return hr;
+      if (producer_device.Get() != device_.Get()) return DXGI_ERROR_UNSUPPORTED;
+      if (const auto hr = device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&handoff_fence_)); FAILED(hr)) return hr;
+      producer_ = producer;
+    }
     ComPtr<ID3D12Resource> physical;
     if (const auto hr = chain->GetBuffer(0, IID_PPV_ARGS(&physical)); FAILED(hr)) return hr;
 
-    queue_ = queue;
+    display_ = display;
     const auto description = physical->GetDesc();
     if (const auto hr = MakeTextures(description, count, &buffers_); FAILED(hr)) return hr;
     buffer_count_ = count;
@@ -133,6 +145,7 @@ class StagedOutput {
   }
 
   ID3D12Fence* Fence() const noexcept { return fence_.Get(); }
+  ID3D12Fence* HandoffFence() const noexcept { return handoff_fence_.Get(); }
   uint64_t AllocationBytes() const noexcept { return allocation_bytes_.load(std::memory_order_relaxed); }
 
   HRESULT SetMaximumLatency(UINT value) noexcept {
@@ -173,7 +186,7 @@ class StagedOutput {
   }
 
   // The caller publishes the accepted slot to its FIFO before waiting again.
-  HRESULT Admit(bool nonblocking, UINT* slot) noexcept {
+  HRESULT Admit(bool nonblocking, UINT* slot, uint64_t* handoff_value = nullptr) noexcept {
     if (slot == nullptr) return E_POINTER;
     std::unique_lock lock(mutex_, std::defer_lock);
     if (nonblocking) {
@@ -189,8 +202,22 @@ class StagedOutput {
       return DXGI_ERROR_WAS_STILL_DRAWING;
     }
 
+    auto& buffer = buffers_[current_];
+    if (handoff_fence_ != nullptr) {
+      const auto value = handoff_submitted_ + 1;
+      const auto hr = producer_->Signal(handoff_fence_.Get(), value);
+      if (FAILED(hr)) {
+        handoff_signal_error_ = hr;
+        return LatchFailure(hr);
+      }
+      handoff_submitted_ = value;
+      buffer.handoff = value;
+    }
     *slot = current_;
-    buffers_[current_].pending = true;
+    if (handoff_value != nullptr) {
+      *handoff_value = buffer.handoff;
+    }
+    buffer.pending = true;
     current_ = successor;
     RefreshCapacity();
     return S_OK;
@@ -228,8 +255,7 @@ class StagedOutput {
     if (const auto hr = copy->allocator->Reset(); FAILED(hr)) return fail(hr);
     if (const auto hr = commands_->Reset(copy->allocator.Get(), nullptr); FAILED(hr)) return fail(hr);
 
-    // Intel's handoff is ordered on this real presentation queue, including
-    // any SDK waits ahead of the final write on another queue.
+    // The producer handoff includes any SDK waits ahead of the final write.
     std::array<D3D12_RESOURCE_BARRIER, 2> barriers{
         D3D12_RESOURCE_BARRIER{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                               .Transition = {source.image.Get(), 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE}},
@@ -244,11 +270,14 @@ class StagedOutput {
     commands_->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
     if (const auto hr = commands_->Close(); FAILED(hr)) return fail(hr);
 
+    if (source.handoff != 0) {
+      if (const auto hr = display_->Wait(handoff_fence_.Get(), source.handoff); FAILED(hr)) return fail(hr);
+    }
     copy->destination = std::move(destination);
     ID3D12CommandList* work[]{commands_.Get()};
-    queue_->ExecuteCommandLists(1, work);
+    display_->ExecuteCommandLists(1, work);
     copy->retire = ++submitted_;
-    const auto hr = queue_->Signal(fence_.Get(), submitted_);
+    const auto hr = display_->Signal(fence_.Get(), submitted_);
     {
       std::unique_lock lock(mutex_);
       source.retire = copy->retire;
@@ -361,6 +390,7 @@ class StagedOutput {
   struct Buffer {
     ComPtr<ID3D12Resource> image;
     uint64_t retire = 0;
+    uint64_t handoff = 0;
     bool pending = false;
   };
   struct Copy {
@@ -466,9 +496,11 @@ class StagedOutput {
 
   mutable std::shared_mutex mutex_;
   ComPtr<ID3D12Device> device_;
-  ComPtr<ID3D12CommandQueue> queue_;
+  ComPtr<ID3D12CommandQueue> display_;
+  ComPtr<ID3D12CommandQueue> producer_;
   ComPtr<ID3D12GraphicsCommandList> commands_;
   ComPtr<ID3D12Fence> fence_;
+  ComPtr<ID3D12Fence> handoff_fence_;
   std::array<Buffer, DXGI_MAX_SWAP_CHAIN_BUFFERS> buffers_;
   std::array<Copy, DXGI_MAX_SWAP_CHAIN_BUFFERS + 1> copies_;
   HANDLE capacity_ = nullptr;
@@ -481,10 +513,12 @@ class StagedOutput {
   UINT copy_count_ = 0;
   UINT maximum_latency_ = 0;
   uint64_t submitted_ = 0;
+  uint64_t handoff_submitted_ = 0;
   std::atomic_uint64_t allocation_bytes_ = 0;
   bool notification_pending_ = false;
   bool stopping_ = false;
   HRESULT failure_ = S_OK;
   HRESULT signal_error_ = S_OK;
+  HRESULT handoff_signal_error_ = S_OK;
 };
 }  // namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_output

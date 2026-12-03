@@ -327,8 +327,8 @@ class Timing : public std::enable_shared_from_this<Timing> {
 // FIFO order and releases the staging slot only after the GPU copy retires.
 class SwapChain final : public IDXGISwapChain4 {
  public:
-  static HRESULT Wrap(IDXGISwapChain4* physical, IDXGIFactory2* factory, ID3D12CommandQueue* queue,
-                      void* context, IDXGISwapChain1** output) noexcept {
+  static HRESULT Wrap(IDXGISwapChain4* physical, IDXGIFactory2* factory, ID3D12CommandQueue* producer,
+                      ID3D12CommandQueue* display_queue, void* context, IDXGISwapChain1** output) noexcept {
     if (context == nullptr) return S_FALSE;
     const auto timing = static_cast<Timing*>(context)->weak_from_this().lock();
     if (timing == nullptr || !timing->Available()) return S_FALSE;
@@ -344,9 +344,9 @@ class SwapChain final : public IDXGISwapChain4 {
     const auto slot = physical->GetCurrentBackBufferIndex();
     ComPtr<ID3D12Resource> buffer;
     if (slot >= desc.BufferCount || FAILED(physical->GetBuffer(slot, IID_PPV_ARGS(&buffer)))) return S_FALSE;
-    auto* wrapper = new (std::nothrow) SwapChain(physical, factory, queue, timing, desc.Flags);
+    auto* wrapper = new (std::nothrow) SwapChain(physical, factory, producer, display_queue, timing, desc.Flags);
     if (wrapper == nullptr) return S_FALSE;
-    if (FAILED(wrapper->staged_.Initialize(queue, physical, desc.BufferCount))) {
+    if (FAILED(wrapper->staged_.Initialize(producer, display_queue, physical, desc.BufferCount))) {
       wrapper->Release();
       return S_FALSE;
     }
@@ -365,7 +365,8 @@ class SwapChain final : public IDXGISwapChain4 {
       TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGOutputAttach", TraceLoggingLevel(5),
                         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(wrapper), "Output"),
                         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(physical), "SwapChain"),
-                        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue), "Queue"),
+                        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(display_queue), "Queue"),
+                        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(producer), "ProducerQueue"),
                         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(buffer.Get()), "Buffer"),
                         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source.Get()), "SourceBuffer"),
                         TraceLoggingUInt64(wrapper->staged_.AllocationBytes(), "Bytes"),
@@ -406,7 +407,14 @@ class SwapChain final : public IDXGISwapChain4 {
     return physical_->GetPrivateData(name, size, data);
   }
   HRESULT STDMETHODCALLTYPE GetParent(REFIID iid, void** value) override { return factory_->QueryInterface(iid, value); }
-  HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid, void** value) override { return physical_->GetDevice(iid, value); }
+  HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid, void** value) override {
+    const auto result = physical_->GetDevice(iid, value);
+    if (SUCCEEDED(result) && iid == __uuidof(ID3D12CommandQueue) && *value != nullptr && producer_ != display_queue_) {
+      static_cast<ID3D12CommandQueue*>(*value)->Release();
+      return producer_->QueryInterface(iid, value);
+    }
+    return result;
+  }
 
   HRESULT STDMETHODCALLTYPE Present(UINT interval, UINT flags) override { return PresentOutput(interval, flags, nullptr, false); }
   HRESULT STDMETHODCALLTYPE Present1(UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) override {
@@ -467,17 +475,20 @@ class SwapChain final : public IDXGISwapChain4 {
       const auto buffers = (count != 0 ? count : desc.BufferCount);
       if (buffers < 2 || buffers > DXGI_MAX_SWAP_CHAIN_BUFFERS) return DXGI_ERROR_INVALID_CALL;
       ComPtr<IUnknown> expected;
-      if (FAILED(queue_.As(&expected))) return DXGI_ERROR_INVALID_CALL;
+      if (FAILED(producer_.As(&expected))) return DXGI_ERROR_INVALID_CALL;
+      std::array<IUnknown*, DXGI_MAX_SWAP_CHAIN_BUFFERS> display_queues{};
       for (UINT index = 0; index < buffers; ++index) {
         if (nodes != nullptr && nodes[index] > 1) return DXGI_ERROR_UNSUPPORTED;
         if (queues != nullptr) {
           ComPtr<IUnknown> actual;
           if (queues[index] == nullptr || FAILED(queues[index]->QueryInterface(IID_PPV_ARGS(&actual)))
               || actual != expected) return DXGI_ERROR_UNSUPPORTED;
+          display_queues[index] = display_queue_.Get();
         }
       }
       const auto result = staged_.ResizeBuffers(physical_.Get(), count, width, height, format, [&] {
-        return physical_->ResizeBuffers1(count, width, height, format, flags, nodes, queues);
+        return physical_->ResizeBuffers1(count, width, height, format, flags, nodes,
+                                         queues != nullptr ? display_queues.data() : nullptr);
       });
       if (SUCCEEDED(result)) {
         chain_flags_ = flags;
@@ -541,9 +552,9 @@ class SwapChain final : public IDXGISwapChain4 {
   }
 
  private:
-  SwapChain(IDXGISwapChain4* physical, IDXGIFactory2* factory, ID3D12CommandQueue* queue,
+  SwapChain(IDXGISwapChain4* physical, IDXGIFactory2* factory, ID3D12CommandQueue* producer, ID3D12CommandQueue* display_queue,
             const std::shared_ptr<Timing>& timing, UINT flags) noexcept
-      : physical_(physical), factory_(factory), queue_(queue), timing_(timing), chain_flags_(flags) {}
+      : physical_(physical), factory_(factory), producer_(producer), display_queue_(display_queue), timing_(timing), chain_flags_(flags) {}
 
   ~SwapChain() {
     if (!worker_.joinable()) return;
@@ -632,7 +643,8 @@ class SwapChain final : public IDXGISwapChain4 {
       } else {
         work.lock();
       }
-      const auto admit = staged_.Admit(nonblocking, &item.slot);
+      uint64_t handoff_value = 0;
+      const auto admit = staged_.Admit(nonblocking, &item.slot, &handoff_value);
       if (admit == S_OK) {
         item.sequence = ++sequence_;
         item.epoch = epoch_.load(std::memory_order_relaxed);
@@ -650,6 +662,8 @@ class SwapChain final : public IDXGISwapChain4 {
               TraceLoggingUInt64(reinterpret_cast<uintptr_t>(physical_.Get()), "SwapChain"),
               TraceLoggingUInt64(item.epoch, "Epoch"), TraceLoggingUInt64(item.sequence, "Sequence"),
               TraceLoggingUInt64(item.handoff, "HandoffQpc"), TraceLoggingUInt64(OutputQpc(), "AdmitQpc"),
+              TraceLoggingUInt64(reinterpret_cast<uintptr_t>(staged_.HandoffFence()), "HandoffFence"),
+              TraceLoggingUInt64(handoff_value, "HandoffFenceValue"),
               TraceLoggingUInt32(item.caller, "ThreadId"), TraceLoggingUInt32(item.slot, "Slot"),
               TraceLoggingUInt32(static_cast<uint32_t>(pending_ + 1 + (presenting_ ? 1 : 0)), "QueueDepth"),
               TraceLoggingUInt32(item.arrival.source_id, "TimingSourceId"),
@@ -764,7 +778,7 @@ class SwapChain final : public IDXGISwapChain4 {
             xefg_stage_timing::Provider(), "StandaloneXeFGOutputPresent", TraceLoggingLevel(5),
             TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Output"),
             TraceLoggingUInt64(reinterpret_cast<uintptr_t>(physical_.Get()), "SwapChain"),
-            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue_.Get()), "Queue"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(display_queue_.Get()), "Queue"),
             TraceLoggingUInt64(item.epoch, "Epoch"), TraceLoggingUInt64(item.sequence, "Attempt"),
             TraceLoggingUInt64(item.sequence, "Sequence"), TraceLoggingUInt64(item.handoff, "HandoffQpc"),
             TraceLoggingUInt64(head, "HeadQpc"), TraceLoggingInt64(plan.target, "PlannedQpc"),
@@ -806,7 +820,8 @@ class SwapChain final : public IDXGISwapChain4 {
 
   const ComPtr<IDXGISwapChain4> physical_;
   const ComPtr<IDXGIFactory2> factory_;
-  ComPtr<ID3D12CommandQueue> queue_;
+  const ComPtr<ID3D12CommandQueue> producer_;
+  const ComPtr<ID3D12CommandQueue> display_queue_;
   const std::shared_ptr<Timing> timing_;
   StagedOutput staged_;
   std::shared_mutex present_mutex_;
