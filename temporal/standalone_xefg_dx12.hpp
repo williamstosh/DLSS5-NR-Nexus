@@ -600,7 +600,7 @@ class Window {
     if (info.create_paced_output != nullptr && info.settings.interpolations == 1
         && (info.fullscreen == nullptr || info.fullscreen->Windowed)) {
       try {
-        output_timing_ = std::make_shared<standalone_xefg_output::Timing>();
+        output_timing_ = std::make_shared<standalone_xefg_output::Timing>(queue_.Get());
         if (output_timing_->Available()) {
           output_factory.Attach(new (std::nothrow) standalone_xefg_output::Factory(
               info.window, info.factory, info.restrict_output, device_.Get(), info.create_paced_output,
@@ -676,6 +676,9 @@ class Window {
   // Borrow only. The application/frontend must release its own acquired proxy
   // references and backbuffers before Close, as required by the Intel context.
   IDXGISwapChain4* SwapChain() const { return swapchain_.Get(); }
+  IDXGISwapChain4* ApplicationLatencyChain() const noexcept {
+    return (output_timing_ != nullptr ? output_timing_->ApplicationLatencyChain() : nullptr);
+  }
   xefg_swapchain_handle_t Context() const { return context_; }
   xell_context_handle_t LatencyContext() const { return latency_; }
   const xefg_swapchain_properties_t& Properties() const { return properties_; }
@@ -1091,6 +1094,17 @@ class Window {
     current_.present_status_result.reset();
     current_.present_start_marker.reset();
     current_.present_end_marker.reset();
+    if (output_timing_ != nullptr) {
+      if (const auto failure = output_timing_->Failure(); FAILED(failure)) {
+        // This transaction has not entered the SDK. A prior accepted output
+        // remains accepted even when the physical chain later fails.
+        current_.present_result = failure;
+        prepared_ = false;
+        reset_history_ = true;
+        if (receipt != nullptr) *receipt = current_;
+        return failure;
+      }
+    }
     if (unfenced_slot_.has_value()) {
       current_.completion_result = SignalSlot(*unfenced_slot_);
       if (FAILED(current_.completion_result)) {
@@ -1117,20 +1131,14 @@ class Window {
     if (current_.PresentIdBound()) {
       current_.present_start_marker = runtime_->xellAddMarkerData(latency_, current_.present_id, XELL_PRESENT_START);
     }
-    int64_t application_entry = 0;
     if (output_timing_ != nullptr) {
       const bool can_pace = (current_.interpolation_enabled && !current_.reset_history
                              && settings_.status.applied_interpolations == 1 && interval == 0
-                             && settings_.status.xell_minimum_interval_us == 0
-                             && (flags & DXGI_PRESENT_DO_NOT_WAIT) == 0);
-      output_timing_->BeginApplication(can_pace);
-      application_entry = standalone_xefg_output::OutputQpc();
+                             && settings_.status.xell_minimum_interval_us == 0);
+      output_timing_->BeginApplication(can_pace, current_.present_id);
     }
     current_.present_result = (parameters == nullptr ? swapchain_->Present(interval, flags)
                                                      : swapchain_->Present1(interval, flags, parameters));
-    if (output_timing_ != nullptr) {
-      output_timing_->EndApplication(current_.present_result == S_OK);
-    }
     if (current_.PresentIdBound()) {
       current_.present_end_marker = runtime_->xellAddMarkerData(latency_, current_.present_id, XELL_PRESENT_END);
     }
@@ -1144,9 +1152,9 @@ class Window {
         sdk_enabled_ = current_.sdk_present.isFrameGenEnabled != 0;
       }
     }
-    if (output_timing_ != nullptr && current_.present_result == S_OK) {
-      output_timing_->ObserveSource(application_entry, current_.GeneratedOutputWasQueued()
-                                                       && current_.sdk_present.framesPresented == 2);
+    if (output_timing_ != nullptr) {
+      output_timing_->EndApplication(current_.present_result == S_OK && current_.GeneratedOutputWasQueued()
+                                     && current_.sdk_present.framesPresented == 2);
     }
     if (current_.present_result != DXGI_ERROR_WAS_STILL_DRAWING
         && (current_.present_result != S_OK || !current_.present_status_valid || sdk_enabled_ != true)) {

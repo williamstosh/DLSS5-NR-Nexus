@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <mutex>
 #include <shared_mutex>
+#include <utility>
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_output {
 using Microsoft::WRL::ComPtr;
@@ -41,17 +42,34 @@ class StagedOutput {
       SetThreadpoolWait(capacity_wait_, nullptr, nullptr);
       WaitForThreadpoolWaitCallbacks(capacity_wait_, TRUE);
     }
-    // The proxy destroys this object after the last SDK callback has returned.
-    // Destination resources and command allocators remain alive through the
-    // last queued copy even if the last physical Present failed.
-    if (fence_ != nullptr && submitted_ != 0 && fence_->GetCompletedValue() < submitted_
-        && (SUCCEEDED(signal_error_) || SUCCEEDED(queue_->Signal(fence_.Get(), submitted_)))) {
-      // A null event waits for this one final retirement.
-      fence_->SetEventOnCompletion(submitted_, nullptr);
+    // The proxy stops admission and joins the output worker before destruction.
+    // An error may have stopped the worker before its last copy retired.
+    if (submitted_ != 0) {
+      while (fence_->GetCompletedValue() < submitted_ && SUCCEEDED(device_->GetDeviceRemovedReason())) {
+        if (FAILED(signal_error_)) {
+          signal_error_ = queue_->Signal(fence_.Get(), submitted_);
+        }
+        if (SUCCEEDED(signal_error_) && SUCCEEDED(fence_->SetEventOnCompletion(submitted_, nullptr))) break;
+        // A failed signal or wait registration leaves GPU ownership unchanged.
+        Sleep(1);
+      }
     }
-    if (capacity_wait_ != nullptr) CloseThreadpoolWait(capacity_wait_);
-    if (notify_ != nullptr) CloseHandle(notify_);
-    if (capacity_ != nullptr) CloseHandle(capacity_);
+    fence_.Reset();
+    if (capacity_wait_ != nullptr) {
+      CloseThreadpoolWait(capacity_wait_);
+    }
+    if (notify_ != nullptr) {
+      CloseHandle(notify_);
+    }
+    if (copy_ready_ != nullptr) {
+      CloseHandle(copy_ready_);
+    }
+    if (failed_ != nullptr) {
+      CloseHandle(failed_);
+    }
+    if (capacity_ != nullptr) {
+      CloseHandle(capacity_);
+    }
   }
 
   HRESULT Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* chain, UINT count) noexcept {
@@ -64,6 +82,7 @@ class StagedOutput {
     const auto description = physical->GetDesc();
     if (const auto hr = MakeTextures(description, count, &buffers_); FAILED(hr)) return hr;
     buffer_count_ = count;
+    allocation_bytes_ = device_->GetResourceAllocationInfo(0, 1, &description).SizeInBytes * count;
     // In addition to the actual backbuffers, allow one recording in front of
     // the real Present that will apply DXGI's own submission backpressure.
     if (const auto hr = MakeAllocators(count + 1); FAILED(hr)) return hr;
@@ -74,8 +93,13 @@ class StagedOutput {
     if (const auto hr = commands_->Close(); FAILED(hr)) return hr;
     if (const auto hr = device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)); FAILED(hr)) return hr;
     capacity_ = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+    if (capacity_ == nullptr) return HRESULT_FROM_WIN32(GetLastError());
     notify_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (capacity_ == nullptr || notify_ == nullptr) return HRESULT_FROM_WIN32(GetLastError());
+    if (notify_ == nullptr) return HRESULT_FROM_WIN32(GetLastError());
+    copy_ready_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (copy_ready_ == nullptr) return HRESULT_FROM_WIN32(GetLastError());
+    failed_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (failed_ == nullptr) return HRESULT_FROM_WIN32(GetLastError());
     capacity_wait_ = CreateThreadpoolWait(
         +[](PTP_CALLBACK_INSTANCE, void* owner, PTP_WAIT, TP_WAIT_RESULT) {
           auto& output = *static_cast<StagedOutput*>(owner);
@@ -84,7 +108,9 @@ class StagedOutput {
           output.RefreshCapacity();
         }, this, nullptr);
     if (capacity_wait_ == nullptr) return HRESULT_FROM_WIN32(GetLastError());
-    return S_OK;
+    // Device removal must also wake DXGI waiters when the ring is full of
+    // admitted outputs and the worker has yet to submit a copy for this slot.
+    return fence_->SetEventOnCompletion(UINT64_MAX, capacity_);
   }
 
   HRESULT GetBuffer(UINT index, REFIID iid, void** value) const noexcept {
@@ -109,73 +135,164 @@ class StagedOutput {
   ID3D12Fence* Fence() const noexcept { return fence_.Get(); }
   uint64_t AllocationBytes() const noexcept { return allocation_bytes_.load(std::memory_order_relaxed); }
 
-  // The caller serializes this transaction with physical Present and resize.
-  HRESULT Begin(IDXGISwapChain4* physical, bool nonblocking, Transfer* transfer) noexcept {
+  HRESULT SetMaximumLatency(UINT value) noexcept {
+    if (value == 0 || value > DXGI_MAX_SWAP_CHAIN_BUFFERS) return DXGI_ERROR_INVALID_CALL;
     std::unique_lock lock(mutex_);
-    if (FAILED(failure_)) return failure_;
-    const auto completed = fence_->GetCompletedValue();
-    if (completed == UINT64_MAX) {
-      const auto removed = device_->GetDeviceRemovedReason();
-      return FAILED(removed) ? removed : DXGI_ERROR_DEVICE_REMOVED;
+    uint64_t completed = 0;
+    if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
+    maximum_latency_ = value;
+    RefreshCapacity();
+    return failure_;
+  }
+
+  HRESULT GetMaximumLatency(UINT* value) const noexcept {
+    if (value == nullptr) return E_INVALIDARG;
+    std::shared_lock lock(mutex_);
+    *value = (maximum_latency_ == 0 ? buffer_count_ : maximum_latency_);
+    return failure_;
+  }
+
+  bool Writable() noexcept {
+    std::unique_lock lock(mutex_);
+    uint64_t completed = 0;
+    return SUCCEEDED(ReadCompleted(&completed)) && SlotWritable(current_, completed);
+  }
+
+  HRESULT WaitWritable(bool for_admission = false) noexcept {
+    for (;;) {
+      {
+        std::unique_lock lock(mutex_);
+        uint64_t completed = 0;
+        if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
+        if (SlotWritable(current_, completed) && (!for_admission || HasAdmissionRoom(completed))) return S_OK;
+      }
+      if (WaitForSingleObject(capacity_, INFINITE) == WAIT_FAILED) {
+        Fail(HRESULT_FROM_WIN32(GetLastError()));
+      }
     }
+  }
+
+  // The caller publishes the accepted slot to its FIFO before waiting again.
+  HRESULT Admit(bool nonblocking, UINT* slot) noexcept {
+    if (slot == nullptr) return E_POINTER;
+    std::unique_lock lock(mutex_, std::defer_lock);
+    if (nonblocking) {
+      if (!lock.try_lock()) return DXGI_ERROR_WAS_STILL_DRAWING;
+    } else {
+      lock.lock();
+    }
+    uint64_t completed = 0;
+    if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
+    const auto successor = (current_ + 1) % buffer_count_;
+    if (!SlotWritable(current_, completed) || !HasAdmissionRoom(completed)
+        || (nonblocking && !SlotWritable(successor, completed))) {
+      return DXGI_ERROR_WAS_STILL_DRAWING;
+    }
+
+    *slot = current_;
+    buffers_[current_].pending = true;
+    current_ = successor;
+    RefreshCapacity();
+    return S_OK;
+  }
+
+  // The sole output worker takes the slot from the FIFO. The caller drains
+  // that FIFO and excludes the worker and admission during physical resize.
+  HRESULT Begin(IDXGISwapChain4* physical, UINT slot, Transfer* transfer) noexcept {
+    if (transfer == nullptr) return E_POINTER;
     const auto end = copies_.begin() + copy_count_;
-    auto copy = std::find_if(copies_.begin(), end, [completed](const auto& item) { return item.retire <= completed; });
-    auto& slot = buffers_[current_];
-    if (nonblocking && (copy == end || slot.retire > completed)) return DXGI_ERROR_WAS_STILL_DRAWING;
-    if (copy == end) {
-      // This is command memory, bounded by the real flip allowance. No new
-      // output has been admitted, and there is no safe GPU recording to reuse.
-      return E_OUTOFMEMORY;
+    auto copy = end;
+    for (;;) {
+      uint64_t completed = 0;
+      {
+        std::unique_lock lock(mutex_);
+        if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
+        if (slot >= buffer_count_ || !buffers_[slot].pending) return DXGI_ERROR_INVALID_CALL;
+      }
+      copy = std::find_if(copies_.begin(), end, [completed](const auto& item) { return item.retire <= completed; });
+      if (copy != end) break;
+      const auto oldest = std::min_element(copies_.begin(), end, [](const auto& a, const auto& b) {
+        return a.retire < b.retire;
+      });
+      if (const auto hr = WaitForCopy(oldest->retire); FAILED(hr)) return hr;
     }
+
+    const auto fail = [this](HRESULT error) {
+      Fail(error);
+      return error;
+    };
+    auto& source = buffers_[slot];
     const UINT destination_index = physical->GetCurrentBackBufferIndex();
     ComPtr<ID3D12Resource> destination;
-    if (const auto hr = physical->GetBuffer(destination_index, IID_PPV_ARGS(&destination)); FAILED(hr)) return hr;
-    if (const auto hr = copy->allocator->Reset(); FAILED(hr)) return hr;
-    if (const auto hr = commands_->Reset(copy->allocator.Get(), nullptr); FAILED(hr)) return hr;
+    if (const auto hr = physical->GetBuffer(destination_index, IID_PPV_ARGS(&destination)); FAILED(hr)) return fail(hr);
+    if (const auto hr = copy->allocator->Reset(); FAILED(hr)) return fail(hr);
+    if (const auto hr = commands_->Reset(copy->allocator.Get(), nullptr); FAILED(hr)) return fail(hr);
 
     // Intel's handoff is ordered on this real presentation queue, including
-    // any SDK waits ahead of the final write on another queue. The same queue
-    // sequences a later write to this slot behind our previously queued read.
+    // any SDK waits ahead of the final write on another queue.
     std::array<D3D12_RESOURCE_BARRIER, 2> barriers{
         D3D12_RESOURCE_BARRIER{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                              .Transition = {slot.image.Get(), 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE}},
+                              .Transition = {source.image.Get(), 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE}},
         D3D12_RESOURCE_BARRIER{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                               .Transition = {destination.Get(), 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST}},
     };
     commands_->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-    commands_->CopyResource(destination.Get(), slot.image.Get());
+    commands_->CopyResource(destination.Get(), source.image.Get());
     for (auto& barrier : barriers) {
       std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
     }
     commands_->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-    if (const auto hr = commands_->Close(); FAILED(hr)) return hr;
+    if (const auto hr = commands_->Close(); FAILED(hr)) return fail(hr);
 
-    submitting_ = true;
-    ResetEvent(capacity_);
     copy->destination = std::move(destination);
     ID3D12CommandList* work[]{commands_.Get()};
     queue_->ExecuteCommandLists(1, work);
     copy->retire = ++submitted_;
-    slot.retire = submitted_;
     const auto hr = queue_->Signal(fence_.Get(), submitted_);
-    *transfer = {.fence_value = submitted_, .slot = current_, .destination_index = destination_index,
-                 .source = slot.image.Get(), .destination = copy->destination.Get()};
-    if (FAILED(hr)) {
-      failure_ = hr;
-      signal_error_ = hr;
-      submitting_ = false;
-      SetEvent(capacity_);
+    {
+      std::unique_lock lock(mutex_);
+      source.retire = copy->retire;
+      source.pending = false;
+      if (FAILED(hr)) {
+        signal_error_ = hr;
+        return LatchFailure(hr);
+      }
+      RefreshCapacity();
+      if (FAILED(failure_)) return failure_;
     }
-    return hr;
+    *transfer = {.fence_value = copy->retire, .slot = slot, .destination_index = destination_index,
+                 .source = source.image.Get(), .destination = copy->destination.Get()};
+    return S_OK;
   }
 
-  void Finish(HRESULT result, bool advanced) noexcept {
+  // The worker owns the copy event. A terminal failure can cancel its wait,
+  // while the staged resources still belong to this object until retirement.
+  HRESULT WaitForCopy(uint64_t value) noexcept {
+    if (value > submitted_) return DXGI_ERROR_INVALID_CALL;
+    uint64_t completed = 0;
+    {
+      std::unique_lock lock(mutex_);
+      if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
+      if (completed >= value) return S_OK;
+    }
+
+    if (const auto hr = fence_->SetEventOnCompletion(value, copy_ready_); FAILED(hr)) {
+      Fail(hr);
+    } else {
+      const HANDLE events[]{copy_ready_, failed_};
+      if (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_FAILED) {
+        Fail(HRESULT_FROM_WIN32(GetLastError()));
+      }
+    }
     std::unique_lock lock(mutex_);
-    // WAS_STILL_DRAWING leaves the same index and no accepted output, even if
-    // a copy already ran. A retry can contain new writes to that same slot.
-    if (result == S_OK || (SUCCEEDED(result) && advanced)) current_ = (current_ + 1) % buffer_count_;
-    submitting_ = false;
-    RefreshCapacity();
+    if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
+    if (completed >= value) return S_OK;
+    return LatchFailure(E_UNEXPECTED);
+  }
+
+  void Fail(HRESULT error) noexcept {
+    std::unique_lock lock(mutex_);
+    LatchFailure(error);
   }
 
   template <class Resize>
@@ -195,34 +312,48 @@ class StagedOutput {
       if (width == 0) width = static_cast<UINT>((std::max)(1L, client.right - client.left));
       if (height == 0) height = static_cast<UINT>((std::max)(1L, client.bottom - client.top));
     }
-    std::unique_lock lock(mutex_);
-    auto description = buffers_[0].image->GetDesc();
+    D3D12_RESOURCE_DESC description{};
+    uint64_t completed = 0;
+    {
+      std::unique_lock lock(mutex_);
+      if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
+      const auto end = buffers_.begin() + buffer_count_;
+      if (std::any_of(buffers_.begin(), end, [](const auto& buffer) { return buffer.pending; })) {
+        return DXGI_ERROR_INVALID_CALL;
+      }
+      description = buffers_[0].image->GetDesc();
+    }
     description.Width = width;
     description.Height = height;
-    if (format != DXGI_FORMAT_UNKNOWN) description.Format = format;
+    if (format != DXGI_FORMAT_UNKNOWN) {
+      description.Format = format;
+    }
     std::array<Buffer, DXGI_MAX_SWAP_CHAIN_BUFFERS> next;
-    const auto previous_size = allocation_bytes_.load(std::memory_order_relaxed);
     if (const auto hr = MakeAllocators(next_count + 1); FAILED(hr)) return hr;
     if (const auto hr = MakeTextures(description, next_count, &next); FAILED(hr)) return hr;
-    if (fence_->GetCompletedValue() < submitted_) {
+    if (completed < submitted_) {
       if (const auto hr = fence_->SetEventOnCompletion(submitted_, nullptr); FAILED(hr)) {
-        allocation_bytes_ = previous_size;
         return hr;
       }
+    }
+    {
+      std::unique_lock lock(mutex_);
+      if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
     }
     for (auto& copy : copies_) {
       copy.destination.Reset();
     }
     const auto result = resize();
     if (SUCCEEDED(result)) {
+      const auto allocation = device_->GetResourceAllocationInfo(0, 1, &description).SizeInBytes * next_count;
+      std::unique_lock lock(mutex_);
       buffers_ = std::move(next);
       buffer_count_ = next_count;
       copy_count_ = next_count + 1;
       current_ = 0;
-    } else {
-      allocation_bytes_ = previous_size;
+      allocation_bytes_ = allocation;
+      RefreshCapacity();
     }
-    RefreshCapacity();
     return result;
   }
 
@@ -230,6 +361,7 @@ class StagedOutput {
   struct Buffer {
     ComPtr<ID3D12Resource> image;
     uint64_t retire = 0;
+    bool pending = false;
   };
   struct Copy {
     ComPtr<ID3D12CommandAllocator> allocator;
@@ -256,49 +388,80 @@ class StagedOutput {
           nullptr, IID_PPV_ARGS(&(*buffers)[index].image));
       if (FAILED(result)) return result;
     }
-    allocation_bytes_ = device_->GetResourceAllocationInfo(0, 1, &description).SizeInBytes * count;
     return S_OK;
+  }
+
+  // State lock held. UINT64_MAX signals device removal, not a usable slot.
+  HRESULT ReadCompleted(uint64_t* completed) noexcept {
+    if (FAILED(failure_)) return failure_;
+    *completed = fence_->GetCompletedValue();
+    if (*completed == UINT64_MAX) {
+      const auto removed = device_->GetDeviceRemovedReason();
+      return LatchFailure(FAILED(removed) ? removed : DXGI_ERROR_DEVICE_REMOVED);
+    }
+    return S_OK;
+  }
+
+  HRESULT LatchFailure(HRESULT error) noexcept {
+    if (SUCCEEDED(failure_)) {
+      failure_ = (FAILED(error) ? error : E_FAIL);
+      SetEvent(failed_);
+      SetEvent(capacity_);
+    }
+    return failure_;
+  }
+
+  bool SlotWritable(UINT slot, uint64_t completed) const noexcept {
+    const auto& buffer = buffers_[slot];
+    return !buffer.pending && buffer.retire <= completed;
+  }
+
+  bool HasAdmissionRoom(uint64_t completed) const noexcept {
+    if (maximum_latency_ == 0 || maximum_latency_ >= buffer_count_) return true;
+    UINT occupied = 0;
+    for (UINT index = 0; index < buffer_count_; ++index) {
+      if (!SlotWritable(index, completed)) ++occupied;
+    }
+    return occupied < maximum_latency_;
   }
 
   void RefreshCapacity() noexcept {
     if (stopping_) return;
-    if (FAILED(failure_)) {
-      SetEvent(capacity_);
-      return;
-    }
-    if (submitting_) {
-      ResetEvent(capacity_);
-      return;
-    }
-    const auto completed = fence_->GetCompletedValue();
-    if (completed == UINT64_MAX) {
-      // Wake the SDK so its next real call can observe device removal.
-      SetEvent(capacity_);
-      return;
-    }
-    auto required = buffers_[current_].retire;
-    uint64_t reusable_copy = copies_[0].retire;
-    for (UINT index = 1; index < copy_count_; ++index) {
-      reusable_copy = (std::min)(reusable_copy, copies_[index].retire);
-    }
-    required = (std::max)(required, reusable_copy);
-    if (completed >= required) {
+    uint64_t completed = 0;
+    if (FAILED(ReadCompleted(&completed))) return;
+    if (SlotWritable(current_, completed) && HasAdmissionRoom(completed)) {
       SetEvent(capacity_);
       return;
     }
 
     ResetEvent(capacity_);
-    if (!notification_pending_) {
-      SetThreadpoolWait(capacity_wait_, notify_, nullptr);
-      const auto registered = fence_->SetEventOnCompletion(required, notify_);
-      notification_pending_ = SUCCEEDED(registered);
-      if (!notification_pending_) {
-        failure_ = registered;
-        SetEvent(capacity_);
-      }
-      // Re-evaluate on CPU before exposing capacity again. In particular an
-      // earlier fence notification must never open the gate for a newer slot.
+    // Recheck after resetting so removal cannot race with clearing the event.
+    if (FAILED(ReadCompleted(&completed))) return;
+    if (SlotWritable(current_, completed) && HasAdmissionRoom(completed)) {
+      SetEvent(capacity_);
+      return;
     }
+    if (buffers_[current_].pending || notification_pending_) return;
+
+    uint64_t next_retirement = buffers_[current_].retire;
+    if (next_retirement <= completed) {
+      next_retirement = UINT64_MAX;
+      for (UINT index = 0; index < buffer_count_; ++index) {
+        const auto& buffer = buffers_[index];
+        if (!buffer.pending && buffer.retire > completed) {
+          next_retirement = (std::min)(next_retirement, buffer.retire);
+        }
+      }
+      if (next_retirement == UINT64_MAX) return;
+    }
+
+    SetThreadpoolWait(capacity_wait_, notify_, nullptr);
+    const auto registered = fence_->SetEventOnCompletion(next_retirement, notify_);
+    notification_pending_ = SUCCEEDED(registered);
+    if (!notification_pending_) {
+      LatchFailure(registered);
+    }
+    // The callback rechecks the current slot before restoring the signal.
   }
 
   mutable std::shared_mutex mutex_;
@@ -310,13 +473,15 @@ class StagedOutput {
   std::array<Copy, DXGI_MAX_SWAP_CHAIN_BUFFERS + 1> copies_;
   HANDLE capacity_ = nullptr;
   HANDLE notify_ = nullptr;
+  HANDLE copy_ready_ = nullptr;
+  HANDLE failed_ = nullptr;
   PTP_WAIT capacity_wait_ = nullptr;
   UINT current_ = 0;
   UINT buffer_count_ = 0;
   UINT copy_count_ = 0;
+  UINT maximum_latency_ = 0;
   uint64_t submitted_ = 0;
   std::atomic_uint64_t allocation_bytes_ = 0;
-  bool submitting_ = false;
   bool notification_pending_ = false;
   bool stopping_ = false;
   HRESULT failure_ = S_OK;

@@ -86,6 +86,8 @@ using ClearFrontendDx12Fn = void (*)(void*) noexcept;
 using ActiveFrontendsDx12Fn = uint32_t (*)() noexcept;
 using OwnsFrontendDx12Fn = bool (*)(const IDXGISwapChain4*) noexcept;
 using ClearAllFrontendsDx12Fn = void (*)(const void*) noexcept;
+using BindXeFGApplicationLatencyFn = HRESULT (*)(IDXGISwapChain4* proxy, IDXGISwapChain2* physical) noexcept;
+inline constexpr char BIND_XEFG_APPLICATION_LATENCY[] = "NexusTemporalBindXeFGApplicationLatency";
 // The publisher keeps the frontend alive through both calls. A nonzero
 // observation admits this draw. On Publish acceptance the frontend owns
 // completing the reader value, and both capture textures arrive in COMMON.
@@ -327,6 +329,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   ComPtr<ID3D12CommandQueue> queue;
   ComPtr<ID3D12Device> device;
   ComPtr<IDXGISwapChain4> swapchain;
+  IDXGISwapChain2* application_latency_chain = nullptr;
+  UINT application_waitable_flag = 0;
   backend::VisibleDisplayCadence display_cadence;
   void* window_owner = nullptr;
   ComPtr<ID3D12Fence> fence;
@@ -375,6 +379,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       window.description = &physical_description;
       exclusive = window.fullscreen != nullptr && !window.fullscreen->Windowed;
       if (functions.create(&window, &window_owner, &swapchain) != backend::WindowResult::READY) return;
+      application_latency_chain = backend::TakeXeFGApplicationLatencyChain(swapchain.Get());
+      application_waitable_flag = info.window.description->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
       if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) || !ResetStorage()) return;
       initialized = true;
       counted = true;
@@ -1048,6 +1054,10 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid, void** value) override { return device->QueryInterface(iid, value); }
   HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) override {
     std::unique_lock lock(present_mutex);
+    if (application_latency_chain != nullptr
+        && (flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != application_waitable_flag) {
+      return DXGI_ERROR_INVALID_CALL;
+    }
     if (!backend::SupportsResizeBufferCount(swapchain.Get(), count)) return DXGI_ERROR_INVALID_CALL;
     for (const auto& buffer : application_buffers) {
       if (buffer == nullptr) continue;
@@ -1154,7 +1164,12 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL* enabled, IDXGIOutput** output) override { return swapchain->GetFullscreenState(enabled, output); }
   HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC* value) override {
     const auto result = swapchain->GetDesc(value);
-    if (SUCCEEDED(result)) value->BufferDesc.Format = application_format;
+    if (SUCCEEDED(result)) {
+      value->BufferDesc.Format = application_format;
+      if (application_latency_chain != nullptr) {
+        value->Flags = (value->Flags & ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) | application_waitable_flag;
+      }
+    }
     return result;
   }
   HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC* value) override { return swapchain->ResizeTarget(value); }
@@ -1163,7 +1178,12 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT* value) override { return swapchain->GetLastPresentCount(value); }
   HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_SWAP_CHAIN_DESC1* value) override {
     const auto result = swapchain->GetDesc1(value);
-    if (SUCCEEDED(result)) value->Format = application_format;
+    if (SUCCEEDED(result)) {
+      value->Format = application_format;
+      if (application_latency_chain != nullptr) {
+        value->Flags = (value->Flags & ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) | application_waitable_flag;
+      }
+    }
     return result;
   }
   HRESULT STDMETHODCALLTYPE GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC* value) override { return swapchain->GetFullscreenDesc(value); }
@@ -1187,9 +1207,21 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     return result;
   }
   HRESULT STDMETHODCALLTYPE GetSourceSize(UINT* width, UINT* height) override { return swapchain->GetSourceSize(width, height); }
-  HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT value) override { return swapchain->SetMaximumFrameLatency(value); }
-  HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT* value) override { return swapchain->GetMaximumFrameLatency(value); }
-  HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override { return swapchain->GetFrameLatencyWaitableObject(); }
+  HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT value) override {
+    if (application_latency_chain == nullptr) return swapchain->SetMaximumFrameLatency(value);
+    if (application_waitable_flag == 0) return DXGI_ERROR_INVALID_CALL;
+    return application_latency_chain->SetMaximumFrameLatency(value);
+  }
+  HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT* value) override {
+    if (application_latency_chain == nullptr) return swapchain->GetMaximumFrameLatency(value);
+    if (application_waitable_flag == 0) return DXGI_ERROR_INVALID_CALL;
+    return application_latency_chain->GetMaximumFrameLatency(value);
+  }
+  HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override {
+    if (application_latency_chain == nullptr) return swapchain->GetFrameLatencyWaitableObject();
+    if (application_waitable_flag == 0) return nullptr;
+    return application_latency_chain->GetFrameLatencyWaitableObject();
+  }
   HRESULT STDMETHODCALLTYPE SetMatrixTransform(const DXGI_MATRIX_3X2_F* value) override { return swapchain->SetMatrixTransform(value); }
   HRESULT STDMETHODCALLTYPE GetMatrixTransform(DXGI_MATRIX_3X2_F* value) override { return swapchain->GetMatrixTransform(value); }
   UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return swapchain->GetCurrentBackBufferIndex(); }
@@ -1219,6 +1251,13 @@ inline bool PublishHostGuiDx12(uint64_t observation, const backend::HostGuiFrame
 }
 
 }  // namespace renodx::addons::dlss5::temporal_dxgi
+
+extern "C" __declspec(dllexport) HRESULT NexusTemporalBindXeFGApplicationLatency(
+    IDXGISwapChain4* proxy, IDXGISwapChain2* physical) noexcept {
+  if (proxy == nullptr || physical == nullptr) return E_INVALIDARG;
+  return proxy->SetPrivateData(
+      renodx::addons::dlss5::temporal_backend::XEFG_APPLICATION_LATENCY_CHAIN_DXGI, sizeof(physical), &physical);
+}
 
 extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalCreateFrontendDx12(
     const renodx::addons::dlss5::temporal_dxgi::CreateFrontendDx12* info, void** owner, IDXGISwapChain4** output) noexcept {

@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "../temporal_dxgi_native.hpp"
+#include "../temporal_fg_api.hpp"
 #include "display_cadence_dxgi.hpp"
 #include "fg_dx12.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -480,6 +481,7 @@ class Frontend final : public IDXGISwapChain4 {
   WindowFunctionsDx12 window_functions;
   void* window_owner = nullptr;
   ComPtr<IDXGISwapChain4> physical;
+  IDXGISwapChain2* application_latency_chain = nullptr;
   std::optional<FrameLatencyBridge> frame_latency_bridge;
   VisibleDisplayCadence display_cadence;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -606,7 +608,8 @@ class Frontend final : public IDXGISwapChain4 {
       host_gui_reads_end_in_prepare = SUCCEEDED(physical->GetPrivateData(HOST_GUI_READS_END_IN_PREPARE_DXGI, &size, &version))
                                      && size == sizeof(version) && version == HOST_GUI_READS_END_IN_PREPARE_DXGI_VERSION;
     }
-    if ((description.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0) {
+    application_latency_chain = TakeXeFGApplicationLatencyChain(physical.Get());
+    if (application_latency_chain == nullptr && (description.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0) {
       // Standalone XeFG records its fixed proxy buffer count when it creates the physical owner.
       UINT fixed_count = 0, size = sizeof(fixed_count);
       if (SUCCEEDED(physical->GetPrivateData(FIXED_BUFFER_COUNT_DXGI, &size, &fixed_count))
@@ -1949,17 +1952,20 @@ class Frontend final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT value) override {
     std::shared_lock lock(frame_mutex);
     if ((description.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0) return DXGI_ERROR_INVALID_CALL;
+    if (application_latency_chain != nullptr) return application_latency_chain->SetMaximumFrameLatency(value);
     if (frame_latency_bridge) return frame_latency_bridge->SetMaximumLatency(physical.Get(), value);
     return physical->SetMaximumFrameLatency(value);
   }
   HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT* value) override {
     std::shared_lock lock(frame_mutex);
     if ((description.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0) return DXGI_ERROR_INVALID_CALL;
+    if (application_latency_chain != nullptr) return application_latency_chain->GetMaximumFrameLatency(value);
     return physical->GetMaximumFrameLatency(value);
   }
   HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override {
     std::shared_lock lock(frame_mutex);
     if ((description.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0) return nullptr;
+    if (application_latency_chain != nullptr) return application_latency_chain->GetFrameLatencyWaitableObject();
     if (frame_latency_bridge) return frame_latency_bridge->Get(physical.Get());
     return physical->GetFrameLatencyWaitableObject();
   }

@@ -2313,10 +2313,15 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
       temporal_dxgi::InternalCreationScope creation(restrict_output);
       return factory->CreateSwapChainForHwnd(queue, hwnd, desc, fullscreen, restrict_output, chain);
     };
-    // Only the DX11 frontend without an application waitable request keeps
-    // Intel's virtual handle private. Preserve the other windows' SDK topology.
-    const bool capacity_isolated = (window->queue == bridge.queue
-                                   && (window->description->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0);
+    temporal_dxgi::BindXeFGApplicationLatencyFn bind_application_latency = nullptr;
+    if (standalone_xefg_present_pacing.load(std::memory_order_relaxed)) {
+      // A downlevel companion forwards the Intel proxy's waitable to the game.
+      std::shared_lock lock(client::modules.mutex);
+      if (const auto& module = client::modules.current; module != nullptr) {
+        bind_application_latency = reinterpret_cast<temporal_dxgi::BindXeFGApplicationLatencyFn>(
+            GetProcAddress(module->image, temporal_dxgi::BIND_XEFG_APPLICATION_LATENCY));
+      }
+    }
     const standalone_xefg_present::Options options{
         .paths = {.frame_generation = frame_generation_path, .low_latency = latency_path,
                   .admit = &fg::xefg::AdmitStandaloneImages},
@@ -2328,8 +2333,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
          },
          .device_depth_shader = {static_cast<const std::byte*>(kStandaloneSdkDepthShader.data),
                                  kStandaloneSdkDepthShader.size},
-         .create_paced_output = (capacity_isolated && standalone_xefg_present_pacing.load(std::memory_order_relaxed)
-                                     ? create_paced_output : nullptr),
+         .create_paced_output = (bind_application_latency != nullptr ? create_paced_output : nullptr),
          .restrict_output = temporal_dxgi::internal_restrict_output};
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.
@@ -2338,7 +2342,19 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     }
     std::optional<xefg_swapchain_result_t> initialization;
     bool retirement_deferred = false;
-    const auto created = standalone_xefg_present::Create(window, options, owner, output, &initialization, &retirement_deferred);
+    HRESULT latency_result = S_OK;
+    auto created = standalone_xefg_present::Create(window, options, owner, output, &initialization, &retirement_deferred);
+    if (created == WindowResult::READY && bind_application_latency != nullptr) {
+      auto& staged_window = static_cast<standalone_xefg_present::Owner*>(*owner)->window;
+      if (auto* physical = staged_window.ApplicationLatencyChain(); physical != nullptr) {
+        latency_result = bind_application_latency(*output, physical);
+      }
+      if (FAILED(latency_result)) {
+        std::exchange(*output, nullptr)->Release();
+        retirement_deferred = !standalone_xefg_present::TryDestroy(std::exchange(*owner, nullptr));
+        created = WindowResult::FAILED;
+      }
+    }
     if (created == WindowResult::READY) {
       // This resolver selects BACKBUFFER_UITEXTURE when a host UI layer is available.
       (*output)->SetPrivateData(HOST_GUI_COMPLETE_BASE_DXGI, sizeof(HOST_GUI_COMPLETE_BASE_DXGI_VERSION),
@@ -2346,8 +2362,12 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     } else {
       if (!retirement_deferred) fg::xefg::ReleaseStandaloneImages();
       GuardHook([&] {
-        Log(reshade::log::level::warning, "Independent XeFG initialization: "
-            + (initialization ? "SDK result " + std::to_string(*initialization) : "SDK initialization was not reached"));
+        if (FAILED(latency_result)) {
+          Log(reshade::log::level::warning, "Independent XeFG application latency binding failed: " + std::to_string(latency_result));
+        } else {
+          Log(reshade::log::level::warning, "Independent XeFG initialization: "
+              + (initialization ? "SDK result " + std::to_string(*initialization) : "SDK initialization was not reached"));
+        }
       });
     }
     return created;

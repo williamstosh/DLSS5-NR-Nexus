@@ -6,13 +6,18 @@
 #include <windows.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <shared_mutex>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #include "standalone_xefg_pacing_policy.hpp"
 #include "standalone_xefg_staged_output.hpp"
@@ -30,27 +35,59 @@ inline int64_t OutputQpc() noexcept {
   return point.QuadPart;
 }
 
-// Shared by the SDK output and its application-side owner. Neither access
-// path needs the other's lock while Intel is dispatching a Present.
+// Source cadence belongs to the application queue. GPU-ready observations
+// use a private fence on that queue, separate from the SDK's output queue.
 class Timing : public std::enable_shared_from_this<Timing> {
  public:
-  struct Plan {
-    int64_t target = 0;
+  struct Arrival {
+    PacingPolicy::Slot slot;
+    uint64_t generation = 0;
+    uint32_t source_id = 0;
     DWORD application_thread = 0;
     bool application_in_present = false;
   };
 
-  Timing() noexcept {
+  struct ReleaseTime {
+    int64_t target = 0;
+    int64_t source_ready = 0;
+  };
+
+  explicit Timing(ID3D12CommandQueue* source_queue) noexcept : source_queue_(source_queue) {
     LARGE_INTEGER frequency{};
     QueryPerformanceFrequency(&frequency);
     frequency_ = frequency.QuadPart;
     cancel_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                   TIMER_MODIFY_STATE | SYNCHRONIZE);
+    ComPtr<ID3D12Device> device;
+    if (source_queue_ == nullptr || FAILED(source_queue_->GetDevice(IID_PPV_ARGS(&device)))
+        || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&source_fence_)))) return;
+    source_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (source_event_ == nullptr) return;
+    source_wait_ = CreateThreadpoolWait(
+        +[](PTP_CALLBACK_INSTANCE, void* context, PTP_WAIT, TP_WAIT_RESULT) {
+          auto& timing = *static_cast<Timing*>(context);
+          std::unique_lock lock(timing.mutex_);
+          timing.armed_source_ = false;
+          timing.RefreshSources();
+        }, this, nullptr);
   }
   Timing(const Timing&) = delete;
   Timing& operator=(const Timing&) = delete;
   ~Timing() {
+    if (source_wait_ != nullptr) {
+      {
+        std::unique_lock lock(mutex_);
+        stopping_ = true;
+      }
+      SetThreadpoolWait(source_wait_, nullptr, nullptr);
+      WaitForThreadpoolWaitCallbacks(source_wait_, TRUE);
+      CloseThreadpoolWait(source_wait_);
+      if (next_source_signal_ > source_fence_->GetCompletedValue()) {
+        source_fence_->SetEventOnCompletion(next_source_signal_, nullptr);
+      }
+    }
+    if (source_event_ != nullptr) CloseHandle(source_event_);
     if (timer_ != nullptr) CloseHandle(timer_);
     if (cancel_ != nullptr) CloseHandle(cancel_);
   }
@@ -59,43 +96,46 @@ class Timing : public std::enable_shared_from_this<Timing> {
     return frequency_ > 0 && cancel_ != nullptr && timer_ != nullptr;
   }
 
-  void BeginApplication(bool eligible) noexcept {
+  // Set during factory initialization, before the game frontend takes its loan.
+  void BindApplicationLatencyChain(IDXGISwapChain4* chain) noexcept { application_latency_chain_ = chain; }
+  IDXGISwapChain4* ApplicationLatencyChain() const noexcept { return application_latency_chain_.Get(); }
+
+  void BeginApplication(bool eligible, uint32_t source_id) noexcept {
     std::unique_lock lock(mutex_);
     application_thread_ = GetCurrentThreadId();
     application_in_present_ = true;
-    if (eligible_ != eligible) {
-      policy_.Reset();
-      eligible_ = eligible;
+    if (!eligible) {
+      ResetSchedule();
+      return;
     }
-    SetEvent(cancel_);
+    eligible_ = true;
+    const auto entry = OutputQpc();
+    policy_.ObserveSource(entry, true);
+    auto& stamp = sources_[source_index_++ % sources_.size()];
+    stamp = {.entry = entry, .source_id = source_id};
+    if (source_wait_ != nullptr && SUCCEEDED(source_queue_->Signal(source_fence_.Get(), next_source_signal_ + 1))) {
+      stamp.fence = ++next_source_signal_;
+      RefreshSources();
+    }
   }
 
-  void EndApplication(bool accepted) noexcept {
+  void EndApplication(bool accepted_pair) noexcept {
     std::unique_lock lock(mutex_);
     application_in_present_ = false;
-    if (!accepted) {
-      policy_.Reset();
-      eligible_ = false;
+    if (!accepted_pair) {
+      ResetSchedule();
     }
-  }
-
-  void ObserveSource(int64_t entry, bool interpolating) noexcept {
-    std::unique_lock lock(mutex_);
-    policy_.ObserveSource(entry, eligible_ && interpolating);
   }
 
   void Suspend() noexcept {
     std::unique_lock lock(mutex_);
-    policy_.Reset();
-    eligible_ = false;
-    SetEvent(cancel_);
+    ResetSchedule();
   }
 
   void BeginOutputChange() noexcept {
     std::unique_lock lock(mutex_);
     ++output_changes_;
-    policy_.Reset();
-    SetEvent(cancel_);
+    ResetSchedule();
   }
 
   void EndOutputChange() noexcept {
@@ -103,19 +143,48 @@ class Timing : public std::enable_shared_from_this<Timing> {
     --output_changes_;
   }
 
-  Plan Select(int64_t now, DWORD caller, bool can_wait) noexcept {
+  Arrival Assign(int64_t now, bool paced) noexcept {
     std::unique_lock lock(mutex_);
-    const bool eligible = (eligible_ && can_wait && output_changes_ == 0
-                           && !application_in_present_ && caller != application_thread_);
-    const auto target = policy_.Schedule(now, eligible);
+    const auto slot = (paced && eligible_ && output_changes_ == 0 ? policy_.Assign(now) : PacingPolicy::Slot{});
+    uint32_t source_id = 0;
+    for (const auto& stamp : sources_) {
+      if (slot.source_entry != 0 && stamp.entry == slot.source_entry) {
+        source_id = stamp.source_id;
+        break;
+      }
+    }
+    return {.slot = slot, .generation = generation_, .source_id = source_id,
+            .application_thread = application_thread_, .application_in_present = application_in_present_};
+  }
+
+  ReleaseTime Schedule(const Arrival& arrival, int64_t now, bool paced) noexcept {
+    std::unique_lock lock(mutex_);
+    if (generation_ != arrival.generation || !eligible_ || output_changes_ != 0 || !paced) {
+      if (generation_ == arrival.generation) {
+        static_cast<void>(policy_.Schedule(arrival.slot, 0, now, false));
+      }
+      return {.target = now};
+    }
+    if (source_wait_ != nullptr) {
+      RefreshSources();
+    }
+    int64_t gpu_ready = 0;
+    for (const auto& stamp : sources_) {
+      if (arrival.slot.source_entry != 0 && stamp.entry == arrival.slot.source_entry) {
+        gpu_ready = stamp.ready;
+        break;
+      }
+    }
+    const auto target = policy_.Schedule(arrival.slot, gpu_ready, now, true);
     if (target > now) {
       ResetEvent(cancel_);
     }
-    return {.target = target, .application_thread = application_thread_, .application_in_present = application_in_present_};
+    return {.target = target, .source_ready = gpu_ready};
   }
 
-  // The output callback itself supplies the FIFO. At most the current call
-  // can wait for a time slot, and it always returns its own DXGI result.
+  void Expedite() const noexcept { SetEvent(cancel_); }
+
+  // Only the physical presenter waits for a release time.
   bool WaitUntil(int64_t target) const noexcept {
     const auto remaining = target - OutputQpc();
     if (remaining <= 0) return true;
@@ -126,25 +195,80 @@ class Timing : public std::enable_shared_from_this<Timing> {
     return WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1;
   }
 
-  void Sent(int64_t entry, bool accepted, bool backpressured) noexcept {
+  void Sent(const Arrival& arrival, int64_t entry, bool accepted, bool backpressured) noexcept {
     std::unique_lock lock(mutex_);
-    policy_.OnSent(entry, accepted, backpressured);
+    if (arrival.generation == generation_) {
+      policy_.OnSent(entry, accepted, backpressured);
+    }
+  }
+
+  HRESULT Failure() const noexcept { return failure_.load(std::memory_order_acquire); }
+
+  void Fail(HRESULT error) noexcept {
+    HRESULT previous = S_OK;
+    failure_.compare_exchange_strong(previous, error, std::memory_order_acq_rel);
+    Suspend();
   }
 
  private:
+  struct Stamp {
+    int64_t entry = 0;
+    uint32_t source_id = 0;
+    uint64_t fence = 0;
+    int64_t ready = 0;
+  };
+
+  void ResetSchedule() noexcept {
+    if (eligible_) ++generation_;
+    eligible_ = false;
+    policy_.Reset();
+    Expedite();
+  }
+
+  void RefreshSources() noexcept {
+    if (stopping_) return;
+    const auto completed = source_fence_->GetCompletedValue();
+    if (completed == UINT64_MAX) return;
+    const auto observed = OutputQpc();
+    for (auto& stamp : sources_) {
+      if (stamp.fence != 0 && stamp.fence <= completed && stamp.ready == 0) {
+        stamp.ready = observed;
+      }
+    }
+    if (completed < next_source_signal_ && !armed_source_) {
+      SetThreadpoolWait(source_wait_, source_event_, nullptr);
+      armed_source_ = SUCCEEDED(source_fence_->SetEventOnCompletion(completed + 1, source_event_));
+      if (!armed_source_) {
+        SetThreadpoolWait(source_wait_, nullptr, nullptr);
+      }
+    }
+  }
+
   std::shared_mutex mutex_;
   PacingPolicy policy_;
+  ComPtr<IDXGISwapChain4> application_latency_chain_;
+  const ComPtr<ID3D12CommandQueue> source_queue_;
+  ComPtr<ID3D12Fence> source_fence_;
+  std::array<Stamp, 16> sources_{};
+  uint64_t source_index_ = 0;
+  uint64_t next_source_signal_ = 0;
+  uint64_t generation_ = 1;
+  HANDLE source_event_ = nullptr;
+  PTP_WAIT source_wait_ = nullptr;
   HANDLE cancel_ = nullptr;
   HANDLE timer_ = nullptr;
   int64_t frequency_ = 0;
   DWORD application_thread_ = 0;
   unsigned output_changes_ = 0;
+  std::atomic<HRESULT> failure_{S_OK};
   bool eligible_ = false;
   bool application_in_present_ = false;
+  bool armed_source_ = false;
+  bool stopping_ = false;
 };
 
-// Separate the SDK's output ring from the physical flip ring. The only
-// physical Present is still the one issued synchronously by this object.
+// SDK calls reserve staging slots. A single worker makes the real flip in
+// FIFO order and releases the staging slot only after the GPU copy retires.
 class SwapChain final : public IDXGISwapChain4 {
  public:
   static HRESULT Wrap(IDXGISwapChain4* physical, IDXGIFactory2* factory, ID3D12CommandQueue* queue,
@@ -170,6 +294,13 @@ class SwapChain final : public IDXGISwapChain4 {
       wrapper->Release();
       return S_FALSE;
     }
+    try {
+      wrapper->worker_ = std::thread([wrapper] { wrapper->Run(); });
+    } catch (...) {
+      wrapper->Release();
+      return S_FALSE;
+    }
+    timing->BindApplicationLatencyChain(physical);
     *output = wrapper;
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (xefg_stage_timing::Enabled()) {
@@ -260,6 +391,7 @@ class SwapChain final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE GetHwnd(HWND* window) override { return physical_->GetHwnd(window); }
   HRESULT STDMETHODCALLTYPE GetCoreWindow(REFIID iid, void** value) override { return physical_->GetCoreWindow(iid, value); }
   HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) override {
+    flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     return ChangeOutput([&] {
       const auto result = staged_.ResizeBuffers(physical_.Get(), count, width, height, format, [&] {
         return physical_->ResizeBuffers(count, width, height, format, flags);
@@ -272,6 +404,7 @@ class SwapChain final : public IDXGISwapChain4 {
   }
   HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags,
                                            const UINT* nodes, IUnknown* const* queues) override {
+    flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     return ChangeOutput([&] {
       DXGI_SWAP_CHAIN_DESC1 desc{};
       if (const auto hr = physical_->GetDesc1(&desc); FAILED(hr)) return hr;
@@ -320,8 +453,8 @@ class SwapChain final : public IDXGISwapChain4 {
     return ChangeOutput([&] { return physical_->SetSourceSize(width, height); });
   }
   HRESULT STDMETHODCALLTYPE GetSourceSize(UINT* width, UINT* height) override { return physical_->GetSourceSize(width, height); }
-  HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT value) override { return physical_->SetMaximumFrameLatency(value); }
-  HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT* value) override { return physical_->GetMaximumFrameLatency(value); }
+  HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT value) override { return staged_.SetMaximumLatency(value); }
+  HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT* value) override { return staged_.GetMaximumLatency(value); }
   HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override {
     const auto handle = staged_.DuplicateCapacity();
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -356,10 +489,44 @@ class SwapChain final : public IDXGISwapChain4 {
             const std::shared_ptr<Timing>& timing, UINT flags) noexcept
       : physical_(physical), factory_(factory), queue_(queue), timing_(timing), chain_flags_(flags) {}
 
+  ~SwapChain() {
+    if (!worker_.joinable()) return;
+    timing_->BeginOutputChange();
+    {
+      std::unique_lock lock(work_mutex_);
+      stopping_ = true;
+    }
+    work_changed_.notify_all();
+    worker_.join();
+    timing_->EndOutputChange();
+  }
+
+  struct Output {
+    Timing::Arrival arrival;
+    std::vector<RECT> dirty_rects;
+    RECT scroll_rect{};
+    POINT scroll_offset{};
+    int64_t handoff = 0;
+    uint64_t sequence = 0;
+    uint64_t epoch = 0;
+    DWORD caller = 0;
+    UINT slot = 0;
+    UINT interval = 0;
+    UINT flags = 0;
+    bool present1 = false;
+    bool parameters = false;
+    bool scroll = false;
+    bool display_paced = false;
+  };
+
   template <class Change>
   HRESULT ChangeOutput(const Change& change) noexcept {
     timing_->BeginOutputChange();
     std::unique_lock lock(present_mutex_);
+    {
+      std::unique_lock work(work_mutex_);
+      work_changed_.wait(work, [this] { return pending_ == 0 && !presenting_; });
+    }
     const auto result = change();
     if (SUCCEEDED(result)) {
       epoch_.fetch_add(1, std::memory_order_relaxed);
@@ -369,106 +536,201 @@ class SwapChain final : public IDXGISwapChain4 {
   }
 
   HRESULT PresentOutput(UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters, bool is_present1) noexcept {
-    [[maybe_unused]] const auto handoff = OutputQpc();
-    const auto thread = GetCurrentThreadId();
-    const auto raw_present = [&] {
+    if ((flags & DXGI_PRESENT_TEST) != 0) {
       return (is_present1 ? physical_->Present1(interval, flags, parameters) : physical_->Present(interval, flags));
-    };
-    if ((flags & DXGI_PRESENT_TEST) != 0) return raw_present();
+    }
     const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
-    std::unique_lock lock(present_mutex_, std::defer_lock);
+    Output item{.handoff = OutputQpc(), .caller = GetCurrentThreadId(), .interval = interval,
+                .flags = flags, .present1 = is_present1, .parameters = parameters != nullptr};
+    if (parameters != nullptr) {
+      if ((parameters->DirtyRectsCount != 0 && parameters->pDirtyRects == nullptr)
+          || ((parameters->pScrollRect == nullptr) != (parameters->pScrollOffset == nullptr))) return E_INVALIDARG;
+      if (parameters->DirtyRectsCount != 0) {
+        try {
+          item.dirty_rects.assign(parameters->pDirtyRects, parameters->pDirtyRects + parameters->DirtyRectsCount);
+        } catch (...) {
+          return E_OUTOFMEMORY;
+        }
+      }
+      if (parameters->pScrollRect != nullptr) {
+        item.scroll = true;
+        item.scroll_rect = *parameters->pScrollRect;
+        item.scroll_offset = *parameters->pScrollOffset;
+      }
+    }
+
+    std::shared_lock lock(present_mutex_, std::defer_lock);
     if (nonblocking) {
-      if (!lock.try_lock()) {
-        timing_->Suspend();
+      if (!lock.try_lock()) return DXGI_ERROR_WAS_STILL_DRAWING;
+    } else {
+      lock.lock();
+    }
+    if (const auto error = timing_->Failure(); FAILED(error)) return error;
+    item.display_paced = (interval != 0 || fullscreen_ || (chain_flags_ & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == 0
+                          || (flags & DXGI_PRESENT_ALLOW_TEARING) == 0);
+    bool at_wrap = false;
+    for (;;) {
+      std::unique_lock work(work_mutex_, std::defer_lock);
+      if (nonblocking) {
+        if (!work.try_lock()) return DXGI_ERROR_WAS_STILL_DRAWING;
+      } else {
+        work.lock();
+      }
+      const auto admit = staged_.Admit(nonblocking, &item.slot);
+      if (admit == S_OK) {
+        item.sequence = ++sequence_;
+        item.epoch = epoch_.load(std::memory_order_relaxed);
+        item.arrival = timing_->Assign(item.handoff, !item.display_paced);
+        at_wrap = !nonblocking && !staged_.Writable();
+        if (at_wrap) {
+          capacity_pressure_ = true;
+          timing_->Expedite();
+        }
 #if defined(NR_NEXUS_DEV_CONTROL)
         if (xefg_stage_timing::Enabled()) {
-          TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGOutputBusy", TraceLoggingLevel(5),
-                            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Output"),
-                            TraceLoggingUInt64(handoff, "HandoffQpc"), TraceLoggingUInt32(thread, "ThreadId"),
-                            TraceLoggingUInt32(flags, "Flags"));
+          TraceLoggingWrite(
+              xefg_stage_timing::Provider(), "StandaloneXeFGOutputAdmitted", TraceLoggingLevel(5),
+              TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Output"),
+              TraceLoggingUInt64(reinterpret_cast<uintptr_t>(physical_.Get()), "SwapChain"),
+              TraceLoggingUInt64(item.epoch, "Epoch"), TraceLoggingUInt64(item.sequence, "Sequence"),
+              TraceLoggingUInt64(item.handoff, "HandoffQpc"), TraceLoggingUInt64(OutputQpc(), "AdmitQpc"),
+              TraceLoggingUInt32(item.caller, "ThreadId"), TraceLoggingUInt32(item.slot, "Slot"),
+              TraceLoggingUInt32(static_cast<uint32_t>(pending_ + 1 + (presenting_ ? 1 : 0)), "QueueDepth"),
+              TraceLoggingUInt32(item.arrival.source_id, "TimingSourceId"),
+              TraceLoggingBool(at_wrap, "CapacityWait"));
         }
 #endif
-        return DXGI_ERROR_WAS_STILL_DRAWING;
+        // A queued item still owns a staging slot, so the FIFO cannot be
+        // larger than the virtual ring. The worker holds its head separately.
+        jobs_[(head_ + pending_) % jobs_.size()] = std::move(item);
+        ++pending_;
+        work.unlock();
+        work_changed_.notify_all();
+        break;
       }
-    } else {
-      // SDK normally serializes this interface. A concurrent caller cancels
-      // an optional hold before it has to wait for the prior real Present.
-      if (!lock.try_lock()) {
-        timing_->Suspend();
-        lock.lock();
+      if (admit != DXGI_ERROR_WAS_STILL_DRAWING || nonblocking) return admit;
+      capacity_pressure_ = true;
+      timing_->Expedite();
+      work.unlock();
+      if (const auto available = staged_.WaitWritable(true); FAILED(available)) return available;
+    }
+    if (at_wrap) {
+      // Acceptance has happened. Await only the next writable slot to keep
+      // the SDK from writing a slot that the worker is still reading.
+      if (const auto failure = staged_.WaitWritable(); FAILED(failure)) {
+        timing_->Fail(failure);
       }
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
-    const bool trace = xefg_stage_timing::Enabled();
-    const auto attempt = ++attempt_;
-    const auto sequence = sequence_ + 1;
-#endif
-    const bool display_paced = (interval != 0 || fullscreen_
-                                || (chain_flags_ & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == 0
-                                || (flags & DXGI_PRESENT_ALLOW_TEARING) == 0);
-    StagedOutput::Transfer transfer;
-#if defined(NR_NEXUS_DEV_CONTROL)
-    const auto copy_begin = (trace ? OutputQpc() : 0);
-#endif
-    const auto prepared = staged_.Begin(physical_.Get(), nonblocking, &transfer);
-    if (FAILED(prepared)) {
-      timing_->Suspend();
-#if defined(NR_NEXUS_DEV_CONTROL)
-      if (trace) {
-        TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGOutputCopyRejected", TraceLoggingLevel(5),
-                          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Output"),
-                          TraceLoggingUInt64(epoch_.load(std::memory_order_relaxed), "Epoch"),
-                          TraceLoggingUInt64(attempt, "Attempt"), TraceLoggingUInt64(handoff, "HandoffQpc"),
-                          TraceLoggingUInt32(thread, "ThreadId"), TraceLoggingHResult(prepared, "Result"));
-      }
-#endif
-      return prepared;
-    }
-    const auto now = OutputQpc();
-    const auto plan = timing_->Select(now, thread, !display_paced && !nonblocking && queue_ != nullptr);
-    [[maybe_unused]] const auto waited = (plan.target > now && timing_->WaitUntil(plan.target));
-    const auto entry = OutputQpc();
-    const auto result = raw_present();
-    const bool accepted = result == S_OK;
-#if defined(NR_NEXUS_DEV_CONTROL)
-    const auto returned = (trace ? OutputQpc() : 0);
-    if (accepted) ++sequence_;
-#endif
-    staged_.Finish(result, physical_->GetCurrentBackBufferIndex() != transfer.destination_index);
-    timing_->Sent(entry, accepted, result == DXGI_ERROR_WAS_STILL_DRAWING);
-#if defined(NR_NEXUS_DEV_CONTROL)
-    if (trace) {
+    if (xefg_stage_timing::Enabled()) {
       TraceLoggingWrite(
-          xefg_stage_timing::Provider(), "StandaloneXeFGOutputPresent", TraceLoggingLevel(5),
+          xefg_stage_timing::Provider(), "StandaloneXeFGOutputReturned", TraceLoggingLevel(5),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Output"),
-          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(physical_.Get()), "SwapChain"),
-          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue_.Get()), "Queue"),
-          TraceLoggingUInt64(epoch_.load(std::memory_order_relaxed), "Epoch"),
-          TraceLoggingUInt64(attempt, "Attempt"), TraceLoggingUInt64(sequence, "Sequence"),
-          TraceLoggingUInt64(handoff, "HandoffQpc"), TraceLoggingUInt64(now, "HeadQpc"),
-          TraceLoggingInt64(plan.target, "PlannedQpc"), TraceLoggingUInt64(entry, "PresentEnterQpc"),
-          TraceLoggingUInt64(returned, "PresentReturnQpc"), TraceLoggingUInt32(thread, "ThreadId"),
-          TraceLoggingUInt32(plan.application_thread, "ApplicationThreadId"),
-          TraceLoggingBool(plan.application_in_present, "ApplicationInPresent"),
-          TraceLoggingBool(display_paced, "DisplayPaced"), TraceLoggingBool(waited, "Waited"),
-          TraceLoggingString(nonblocking ? "nonblocking" : display_paced ? "display-paced"
-                             : plan.application_in_present || plan.application_thread == thread ? "application"
-                             : plan.target <= now ? "immediate" : waited ? "timer" : "cancelled", "Reason"),
-          TraceLoggingBool(accepted, "Accepted"), TraceLoggingHResult(result, "Result"),
-          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(staged_.Fence()), "CopyFence"),
-          TraceLoggingUInt64(transfer.fence_value, "CopyFenceValue"),
-          TraceLoggingUInt64(copy_begin, "CopySubmitBeginQpc"), TraceLoggingUInt64(now, "CopySubmitEndQpc"),
-          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(transfer.source), "StageBuffer"),
-          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(transfer.destination), "DestinationBuffer"),
-          TraceLoggingUInt32(transfer.destination_index, "DestinationSlot"),
-          TraceLoggingUInt32(transfer.slot, "Slot"), TraceLoggingUInt32(interval, "Interval"),
-          TraceLoggingUInt32(flags, "Flags"), TraceLoggingBool(is_present1, "Present1"));
+          TraceLoggingUInt64(item.epoch, "Epoch"), TraceLoggingUInt64(item.sequence, "Sequence"),
+          TraceLoggingUInt64(OutputQpc(), "ReturnQpc"), TraceLoggingUInt32(item.caller, "ThreadId"));
     }
 #endif
-    if (FAILED(result) && result != DXGI_ERROR_WAS_STILL_DRAWING) {
-      timing_->Suspend();
+    return S_OK;
+  }
+
+  void Run() noexcept {
+    SetThreadDescription(GetCurrentThread(), L"Nexus XeFG output");
+    for (;;) {
+      Output item;
+      {
+        std::unique_lock lock(work_mutex_);
+        work_changed_.wait(lock, [this] { return pending_ != 0 || stopping_; });
+        if (pending_ == 0) return;
+        item = std::move(jobs_[head_]);
+        head_ = (head_ + 1) % jobs_.size();
+        --pending_;
+        presenting_ = true;
+      }
+      StagedOutput::Transfer transfer;
+      [[maybe_unused]] const auto copy_begin = OutputQpc();
+      auto result = timing_->Failure();
+      if (SUCCEEDED(result)) {
+        result = staged_.Begin(physical_.Get(), item.slot, &transfer);
+      }
+      const auto now = OutputQpc();
+      Timing::ReleaseTime plan{.target = now};
+      bool can_pace = false;
+      if (SUCCEEDED(result)) {
+        std::unique_lock lock(work_mutex_);
+        can_pace = !stopping_ && !capacity_pressure_ && !item.display_paced && item.arrival.slot.step > 0;
+      }
+      if (can_pace) {
+        // The frame's contents are ready when it enters Windows' flip queue.
+        // The worker waits on the existing copy fence, off the SDK caller.
+        result = staged_.WaitForCopy(transfer.fence_value);
+      }
+      [[maybe_unused]] const auto ready = (can_pace && SUCCEEDED(result) ? OutputQpc() : 0);
+      if (SUCCEEDED(result)) {
+        std::unique_lock lock(work_mutex_);
+        can_pace = can_pace && !stopping_ && !capacity_pressure_;
+        plan = timing_->Schedule(item.arrival, OutputQpc(), can_pace);
+      }
+      [[maybe_unused]] const bool waited = (SUCCEEDED(result) && plan.target > OutputQpc() && timing_->WaitUntil(plan.target));
+      const auto entry = OutputQpc();
+      const bool issued = SUCCEEDED(result);
+      if (issued) {
+        const DXGI_PRESENT_PARAMETERS damage{
+            .DirtyRectsCount = static_cast<UINT>(item.dirty_rects.size()),
+            .pDirtyRects = item.dirty_rects.empty() ? nullptr : item.dirty_rects.data(),
+            .pScrollRect = item.scroll ? &item.scroll_rect : nullptr,
+            .pScrollOffset = item.scroll ? &item.scroll_offset : nullptr};
+        // DO_NOT_WAIT governs virtual admission. Any physical backpressure
+        // belongs to this worker and never causes the SDK to retry this image.
+        const UINT physical_flags = item.flags & ~DXGI_PRESENT_DO_NOT_WAIT;
+        result = (item.present1 ? physical_->Present1(item.interval, physical_flags, item.parameters ? &damage : nullptr)
+                                : physical_->Present(item.interval, physical_flags));
+      }
+      [[maybe_unused]] const auto returned = OutputQpc();
+      if (FAILED(result)) {
+        staged_.Fail(result);
+        timing_->Fail(result);
+      }
+      timing_->Sent(item.arrival, entry, result == S_OK, result == DXGI_ERROR_WAS_STILL_DRAWING);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (xefg_stage_timing::Enabled()) {
+        TraceLoggingWrite(
+            xefg_stage_timing::Provider(), "StandaloneXeFGOutputPresent", TraceLoggingLevel(5),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Output"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(physical_.Get()), "SwapChain"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue_.Get()), "Queue"),
+            TraceLoggingUInt64(item.epoch, "Epoch"), TraceLoggingUInt64(item.sequence, "Attempt"),
+            TraceLoggingUInt64(item.sequence, "Sequence"), TraceLoggingUInt64(item.handoff, "HandoffQpc"),
+            TraceLoggingUInt64(now, "HeadQpc"), TraceLoggingInt64(plan.target, "PlannedQpc"),
+            TraceLoggingUInt64(issued ? entry : 0, "PresentEnterQpc"), TraceLoggingUInt64(returned, "PresentReturnQpc"),
+            TraceLoggingUInt32(GetCurrentThreadId(), "ThreadId"),
+            TraceLoggingUInt32(item.caller, "ProducerThreadId"),
+            TraceLoggingUInt32(item.arrival.application_thread, "ApplicationThreadId"),
+            TraceLoggingBool(item.arrival.application_in_present, "ApplicationInPresent"),
+            TraceLoggingBool(item.display_paced, "DisplayPaced"), TraceLoggingBool(waited, "Waited"),
+            TraceLoggingString(item.display_paced ? "display-paced" : waited ? "timer"
+                               : can_pace ? "scheduled-ready" : "immediate", "Reason"),
+            TraceLoggingBool(issued, "Issued"), TraceLoggingBool(result == S_OK, "Accepted"),
+            TraceLoggingHResult(result, "Result"), TraceLoggingUInt64(plan.source_ready, "SourceReadyObservedQpc"),
+            TraceLoggingUInt64(ready, "CopyReadyObservedQpc"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(staged_.Fence()), "CopyFence"),
+            TraceLoggingUInt64(transfer.fence_value, "CopyFenceValue"),
+            TraceLoggingUInt64(copy_begin, "CopySubmitBeginQpc"), TraceLoggingUInt64(now, "CopySubmitEndQpc"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(transfer.source), "StageBuffer"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(transfer.destination), "DestinationBuffer"),
+            TraceLoggingUInt32(transfer.destination_index, "DestinationSlot"),
+            TraceLoggingUInt32(item.slot, "Slot"), TraceLoggingUInt32(item.interval, "Interval"),
+            TraceLoggingUInt32(item.flags, "Flags"), TraceLoggingBool(item.present1, "Present1"));
+      }
+#endif
+      {
+        std::unique_lock lock(work_mutex_);
+        presenting_ = false;
+        if (staged_.Writable()) {
+          capacity_pressure_ = false;
+        }
+      }
+      work_changed_.notify_all();
     }
-    return result;
   }
 
   const ComPtr<IDXGISwapChain4> physical_;
@@ -477,13 +739,19 @@ class SwapChain final : public IDXGISwapChain4 {
   const std::shared_ptr<Timing> timing_;
   StagedOutput staged_;
   std::shared_mutex present_mutex_;
+  std::mutex work_mutex_;
+  std::condition_variable work_changed_;
+  std::array<Output, DXGI_MAX_SWAP_CHAIN_BUFFERS> jobs_;
+  std::thread worker_;
+  size_t head_ = 0;
+  size_t pending_ = 0;
+  uint64_t sequence_ = 0;
   std::atomic<ULONG> references_{1};
   std::atomic_uint64_t epoch_{1};
   UINT chain_flags_ = 0;
   bool fullscreen_ = false;
-#if defined(NR_NEXUS_DEV_CONTROL)
-  uint64_t attempt_ = 0;
-  uint64_t sequence_ = 0;
-#endif
+  bool presenting_ = false;
+  bool capacity_pressure_ = false;
+  bool stopping_ = false;
 };
 }  // namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_output
