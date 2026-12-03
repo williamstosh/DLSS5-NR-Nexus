@@ -1168,6 +1168,51 @@ inline void STDMETHODCALLTYPE HookedBridgeCopyRegion(ID3D11DeviceContext* contex
   }
 }
 
+inline HRESULT CreatePrivateBridgeDevice(IDXGIAdapter* adapter, ID3D12Device** device,
+                                         bool* independent) {
+  using namespace renodx::utils::directx;
+  *independent = false;
+
+  if (pD3D12GetInterface != nullptr) {
+    // Public CLSID_D3D12DeviceFactory from d3d12.h; no separate D3D12Core.
+    constexpr GUID kDeviceFactory{0x114863bf, 0xc386, 0x4aee, {0xb3, 0x9d, 0x8f, 0x0b, 0xbb, 0x06, 0x29, 0x55}};
+    ID3D12DeviceFactory* factory = nullptr;
+    HRESULT hr = pD3D12GetInterface(kDeviceFactory, IID_PPV_ARGS(&factory));
+    if (SUCCEEDED(hr)) {
+      if (factory == nullptr) return E_UNEXPECTED;
+      hr = factory->SetFlags(D3D12_DEVICE_FACTORY_FLAG_DISALLOW_STORING_NEW_DEVICE_AS_SINGLETON);
+      if (SUCCEEDED(hr)) {
+        hr = factory->CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(device));
+        if (hr == DXGI_ERROR_UNSUPPORTED || hr == E_INVALIDARG) {
+          hr = factory->CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device));
+        }
+        factory->Release();
+        if (SUCCEEDED(hr)) {
+          *independent = true;
+          return hr;
+        }
+        // With these flags this means the driver cannot create independent devices.
+        if (hr != DXGI_ERROR_UNSUPPORTED && hr != DXGI_ERROR_ALREADY_EXISTS) return hr;
+      } else {
+        factory->Release();
+        if (hr != E_NOTIMPL && hr != DXGI_ERROR_UNSUPPORTED) return hr;
+      }
+    } else if (hr != E_NOINTERFACE && hr != CLASS_E_CLASSNOTAVAILABLE
+               && hr != E_NOTIMPL && hr != DXGI_ERROR_UNSUPPORTED) {
+      return hr;
+    }
+  }
+
+  // Older runtimes or drivers keep the previous bridge path.
+  bridge_creating_device = true;
+  HRESULT hr = pD3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(device));
+  if (FAILED(hr)) {
+    hr = pD3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device));
+  }
+  bridge_creating_device = false;
+  return hr;
+}
+
 // Called from the game's D3D11 evaluate, outside every lock: the bring-up
 // loads DLLs (d3d12.dll, the NR runtime) and takes the Detours transaction.
 // One thread brings the bridge up; any other evaluate meanwhile declines.
@@ -1200,6 +1245,7 @@ inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context, bool need_nr
   }
   HRESULT hr = S_OK;
   IDXGIAdapter* adapter = nullptr;
+  bool independent_device = false;
   const char* step = [&]() -> const char* {
     ID3D11DeviceContext* native = context;
     renodx::utils::directx::NativeFromReShadeProxy(&native);
@@ -1226,15 +1272,8 @@ inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context, bool need_nr
       return "d3d12.dll";
     }
     ID3D12Device* created = nullptr;
-    bridge_creating_device = true;
-    hr = renodx::utils::directx::pD3D12CreateDevice(
-        adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&created));
-    if (FAILED(hr)) {
-      hr = renodx::utils::directx::pD3D12CreateDevice(
-          adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&created));
-    }
-    bridge_creating_device = false;
-    if (FAILED(hr) || created == nullptr) return "D3D12CreateDevice";
+    hr = CreatePrivateBridgeDevice(adapter, &created, &independent_device);
+    if (FAILED(hr) || created == nullptr) return "private D3D12 device creation";
     bridge.proxy12 = created;
     bridge.device12 = created;
     renodx::utils::directx::NativeFromReShadeProxy(&bridge.device12);
@@ -1409,6 +1448,7 @@ inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context, bool need_nr
   Log(reshade::log::level::info,
       "D3D11 bridge up: a private Direct3D 12 device on "
           + NarrowPath(adapter_desc.Description)
+          + (independent_device ? " (independent factory)" : " (legacy device creation)")
           + ", a " + std::to_string(kBridgeRing)
           + "-deep submission ring, a 500 ms watchdog, depth conversion "
           + (depth_conversion ? "available" : "UNAVAILABLE (depth-stencil"
