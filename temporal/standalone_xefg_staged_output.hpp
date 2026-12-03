@@ -89,6 +89,7 @@ class StagedOutput {
       if (const auto hr = producer->GetDevice(IID_PPV_ARGS(&producer_device)); FAILED(hr)) return hr;
       if (producer_device.Get() != device_.Get()) return DXGI_ERROR_UNSUPPORTED;
       if (const auto hr = device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&handoff_fence_)); FAILED(hr)) return hr;
+      static_cast<void>(device_.As(&fence_wait_device_));
       producer_ = producer;
     }
     ComPtr<ID3D12Resource> physical;
@@ -291,7 +292,57 @@ class StagedOutput {
     if (const auto hr = commands_->Close(); FAILED(hr)) return fail(hr);
 
     if (source.handoff != 0) {
-      if (const auto hr = display_->Wait(handoff_fence_.Get(), source.handoff); FAILED(hr)) return fail(hr);
+      auto ready = handoff_fence_->GetCompletedValue();
+      if (ready < source.handoff && fence_->GetCompletedValue() < submitted_) {
+        // Keep an unresolved producer wait off the display queue while an
+        // earlier transfer is still in flight. Either fence can unblock this
+        // worker without delaying the SDK callback or the earlier transfer.
+#if defined(NR_NEXUS_DEV_CONTROL)
+        const auto wait_begin = (xefg_stage_timing::Enabled() ? xefg_stage_timing::Qpc() : 0);
+#endif
+        HRESULT result;
+        if (fence_wait_device_ != nullptr) {
+          ID3D12Fence* fences[]{fence_.Get(), handoff_fence_.Get()};
+          const UINT64 values[]{submitted_, source.handoff};
+          result = fence_wait_device_->SetEventOnMultipleFenceCompletion(
+              fences, values, 2, D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY, copy_ready_);
+          if (SUCCEEDED(result)) {
+            const HANDLE events[]{copy_ready_, failed_};
+            if (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_FAILED) {
+              result = HRESULT_FROM_WIN32(GetLastError());
+            } else {
+              std::unique_lock lock(mutex_);
+              uint64_t completed = 0;
+              result = ReadCompleted(&completed);
+            }
+          }
+        } else {
+          result = WaitForCopy(submitted_);
+        }
+        if (FAILED(result)) return fail(result);
+        ready = handoff_fence_->GetCompletedValue();
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (wait_begin != 0) {
+          TraceLoggingWrite(
+              xefg_stage_timing::Provider(), "StandaloneXeFGOutputHandoffDeferred", TraceLoggingLevel(5),
+              TraceLoggingUInt64(reinterpret_cast<uintptr_t>(display_.Get()), "Queue"),
+              TraceLoggingUInt64(reinterpret_cast<uintptr_t>(fence_.Get()), "CopyFence"),
+              TraceLoggingUInt64(submitted_, "PreviousCopyFenceValue"),
+              TraceLoggingUInt64(reinterpret_cast<uintptr_t>(handoff_fence_.Get()), "HandoffFence"),
+              TraceLoggingUInt64(source.handoff, "HandoffFenceValue"),
+              TraceLoggingUInt64(wait_begin, "BeginQpc"),
+              TraceLoggingUInt64(xefg_stage_timing::Qpc(), "EndQpc"),
+              TraceLoggingBool(ready >= source.handoff, "HandoffReady"));
+        }
+#endif
+      }
+      if (ready == UINT64_MAX) {
+        const auto removed = device_->GetDeviceRemovedReason();
+        return fail(FAILED(removed) ? removed : DXGI_ERROR_DEVICE_REMOVED);
+      }
+      if (ready < source.handoff) {
+        if (const auto hr = display_->Wait(handoff_fence_.Get(), source.handoff); FAILED(hr)) return fail(hr);
+      }
     }
     copy->destination = std::move(destination);
     ID3D12CommandList* work[]{commands_.Get()};
@@ -530,6 +581,7 @@ class StagedOutput {
 
   mutable std::shared_mutex mutex_;
   ComPtr<ID3D12Device> device_;
+  ComPtr<ID3D12Device1> fence_wait_device_;
   ComPtr<ID3D12CommandQueue> display_;
   ComPtr<ID3D12CommandQueue> producer_;
   ComPtr<ID3D12GraphicsCommandList> commands_;
