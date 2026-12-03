@@ -21,7 +21,7 @@ Images are reviewed offscreen previews with example states and numbers. See each
 <a id="en-install"></a>
 ### Install, upgrade and uninstall
 
-You need Windows x64, a [compatible NVIDIA RTX GPU/driver](../README.md#en-gpu), ReShade with full Add-on/API 18 support and a separately supplied NVIDIA NR runtime. **NR Nexus** is `renodx-dlss5.addon64`; the **runtime** is `nvngx_dlssnr.dll`. Both are needed; the v0.8.0 add-on package includes the nexus-temporal companion folder and the DLSS SR runtime for Nexus DLAA; it excludes ReShade and the separate NVIDIA NR runtime. Use only in single-player environments that permit modifications. Full Add-on support, injection and DLL replacement can trigger anti-cheat; avoid protected online games.
+You need Windows x64, a [compatible NVIDIA RTX GPU/driver](../README.md#en-gpu) and ReShade with full Add-on/API 18 support. The v0.8.0 ZIP includes `renodx-dlss5.addon64`, the `nexus-temporal/` folder with the FidelityFX, Intel XeSS-FG/XeLL and depth dependencies, and `nvngx_dlss.dll` for Nexus DLAA. Install ReShade separately. For Neural Rendering, obtain the compatible `nvngx_dlssnr.dll` runtime separately. Use only in single-player environments that permit modifications. Full Add-on support, injection and DLL replacement can trigger anti-cheat.
 
 #### Prepare ReShade and the runtime with RHI
 
@@ -29,20 +29,20 @@ You need Windows x64, a [compatible NVIDIA RTX GPU/driver](../README.md#en-gpu),
 2. Select the game in RHI. If missing, click **+ (Manually add a game)**, select the actual game `.exe` and click **Add Game**, or drag the `.exe` onto the window. Select the executable used by the game process rather than its launcher; it may be under `Binaries/Win64`.
 3. Select **Game Overrides → ReShade Channel → Stable** for full Add-on support, then install under **Components → ReShade**. **No Addons cannot load NR Nexus.** For existing ReShade installations, check Add-on support and the API version before installing again.
 4. In the **DLSS / Streamline → Neural Rendering** column, choose **310.9.16 (20/30/40/50)** and click **Deploy DLL** to deploy the NR runtime separately, without another NR Add-on. **RHI 2.8.8 also attempts to deploy the newest `nvngx_dlss.dll` (SR) in the game installation root, backing up an existing file as `.original`. Use manual installation to keep your SR version.** If the game already has DLSS but this column is missing, use **Settings → Tools & Maintenance → Full refresh**. Without game DLSS, or if the column remains missing, follow manual installation below.
-5. Extract NR Nexus's `renodx-dlss5.addon64` into the Add-on directory **actually loaded by ReShade**, normally beside the game EXE; use the configured `AddonPath` when customized. If the ZIP includes `nexus-temporal/`, copy the entire folder alongside the add-on. Retain license files. **Browse** beside the game title or in its context menu opens the game folder, which may differ from the EXE directory. Check RHI's selected EXE, `ReShade.log` and the deployed runtime's actual location. NR Nexus searches beside its own Add-on first, then beside the game EXE; an older DLL in a central Add-on directory takes priority.
+5. Extract `renodx-dlss5.addon64` and the entire `nexus-temporal/` folder into the Add-on directory **actually loaded by ReShade**. Follow `AddonPath` when configured, or use the game EXE directory otherwise. For Nexus DLAA, put the bundled `nvngx_dlss.dll` beside the add-on if that location has no SR DLL. Back up and keep the existing game DLL if present. Retain license files. **Browse** in RHI can open a different folder from the actual EXE directory. Check the selected EXE, `ReShade.log` and the runtime's location. Nexus looks beside the add-on first, then beside the game EXE.
 6. Start the game, open ReShade with its overlay key (default **Home**) and confirm **NR Nexus** is loaded under Add-ons. Check **Version & about/Diagnostics** for the runtime version, NR route and status, then follow [Quick start](#en-start).
 
 Do not use **Install Neural Rendering** for this procedure: it installs separate NR add-ons such as ShortFuse, DLSS5 Tool, Bridge or Feeder, which do not replace NR Nexus. Do not apply an RTX 30 OptiScaler/Magpie bundle as NR Nexus installation instructions. RHI already provides backups, restoration and automatic updates; check actual file locations, duplicate add-ons and update settings so another tool does not replace your selection. See the [official RHI guide](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md).
 
 #### Manual installation and maintenance
 
-- **Manual installation:** Install ReShade with full Add-on/API 18 support from [the official site](https://reshade.me/), selecting the actual game EXE and its graphics API. Put `renodx-dlss5.addon64` in the actual Add-on directory together with the entire `nexus-temporal/` folder if included in the ZIP. Legally obtain a compatible `nvngx_dlssnr.dll` separately and place it beside the Add-on or actual game EXE. The [310.9.16 runtime ZIP](https://github.com/RankFTW/rhi-repo/releases/download/dlssnr-310.9.16/nvngx_dlssnr_310.9.16.zip) listed by RHI is separate from the NR Nexus ZIP. Follow the runtime/model licenses; this project's MIT license does not change their terms.
+- **Manual installation.** Install ReShade with full Add-on/API 18 support from [the official site](https://reshade.me/), selecting the actual game EXE and its graphics API. Copy the add-on and companion files as in step 5 above, including the DLSS SR file for Nexus DLAA where applicable. For Neural Rendering, obtain a compatible `nvngx_dlssnr.dll` such as the [310.9.16 runtime ZIP](https://github.com/RankFTW/rhi-repo/releases/download/dlssnr-310.9.16/nvngx_dlssnr_310.9.16.zip) listed by RHI and place the DLL beside the add-on or game EXE. Follow the runtime and model licenses.
 - **Built-in update checks and downloads (v0.6.4 and later)**
 
   1. Open **Version & about** in NR Nexus. In the classic layout, it is at the bottom of the panel. In the modern layout, it is under **Advanced → Development & maintenance**. Check manually and view the current version, latest stable version, publication time (UTC) and a formatted preview of the release notes. You can also view the original Markdown or open the release page.
   2. Automatic checks are on by default at game startup. Startup checks are skipped for 24 hours after a successful check or 1 hour after a failed check. Turning the option off affects future automatic requests. You can still check manually.
   3. When an update is available, download the ZIP and follow its progress. The ZIP keeps its original release filename and goes into the folder the current Add-on is loaded from by default. You can choose another folder. An existing ZIP with the same name and size is reused. You can retry a failed download. If the game is forced to close, you can remove any leftover `.nr-nexus.part` files manually. After the download completes, follow the steps below to install the update manually.
-- **Upgrade:** Exit the game, back up the current add-on, its companion folder if present, and settings. Extract the update ZIP and replace `renodx-dlss5.addon64` in the Add-on directory ReShade actually loads from. If the ZIP includes `nexus-temporal/`, update the add-on and the entire folder together. Keep the existing NVIDIA NR runtime, configuration and required licenses. Check beside the EXE, in custom `AddonPath` locations and in other tools' managed folders to avoid loading two versions or a separate NR add-on alongside Nexus. Restart the game and verify the loaded Add-on and runtime versions.
+- **Upgrade.** Exit the game and back up the current add-on, companion files and settings. Update `renodx-dlss5.addon64` and the entire `nexus-temporal/` folder together. Preserve the existing game SR DLL, configuration and licenses. Keep the NVIDIA NR runtime and follow step 5 if Nexus DLAA needs the bundled SR DLL. Check beside the EXE, in custom `AddonPath` locations and in other tools' managed folders to avoid loading two versions. Restart and verify the loaded add-on and runtime versions.
 - **Uninstall/restore:** Close the game and remove only the NR Nexus Add-on you installed. Back up or retain the independent library and per-game profiles; see [storage locations](#en-profile-details). Remove the runtime only if you added it and no other component needs it. Restore replaced files from backup; use the corresponding restore/uninstall controls for RHI-managed files. For rollback, restore matching Add-on and configuration backups, leaving other mods' files intact.
 
 ![Built-in update checks and downloads](images/ui/updates.webp)
@@ -58,7 +58,7 @@ Do not use **Install Neural Rendering** for this procedure: it installs separate
 4. Compare the same scene stationary and moving. **Model styling** changes generation; **Adjust NR's look** controls its resulting light, colour and detail.
 5. Save favourite settings to a **custom profile**; use **F11** for watching NR GPU cost while playing.
 
-There are four main tabs: **Quality, Multi-Pass, Diagnostics and Advanced**. **Manage profiles** opens a separate window from Quality. Expand all/Collapse all at the top right affects only advanced groups on the page or current pass; common settings stay visible. Narrow windows use +/− buttons. Ordinary edits save automatically. Let the picture settle after changing models, pass count, location or size.
+The modern layout has **Quality**, **Multi-Pass**, **Frame generation**, **Diagnostics** and **Advanced**. In the classic layout, look for the same-named sections. **Manage profiles** opens a separate window from Quality. Expand all/Collapse all affects the current page or pass's advanced groups. Ordinary edits save automatically. Let the picture settle after changing models, pass count, location or size.
 
 <a id="en-scenarios"></a>
 #### Start with your goal
@@ -69,6 +69,7 @@ There are four main tabs: **Quality, Multi-Pass, Diagnostics and Advanced**. **M
 | Reduce NR cost | Reduce passes, then compare [working resolution](#en-resolution); use [GPU A/B](#en-gpu-ab). |
 | Keep and switch favourites | Create a [custom profile](#en-presets), then export files or copy share text. |
 | Add FG to a game without active FG | [Turn on independent frame generation](#en-estimated-guides-and-fg). |
+| Smooth edges at the current output resolution | [Use Nexus DLAA](#en-estimated-guides-and-fg). |
 | Use the game's own FG or another FG tool | Keep its settings; check the NR route and FG status in [Diagnostics](#en-diagnostics). |
 | Use NR when the game provides no usable motion or depth | [Set Present depth and motion to Optional](#en-estimated-guides-and-fg). |
 | Fix darkening, colour or halos | Tune Darken, Colour, limits or halo suppression in [result edits](#en-results). |
@@ -78,7 +79,8 @@ There are four main tabs: **Quality, Multi-Pass, Diagnostics and Advanced**. **M
 #### Estimate missing inputs or turn on independent frame generation
 
 - **Estimate inputs for NR.** In **NR Nexus → Quality → Processing & compatibility**, select **Present** as the NR processing location, and set **Depth and motion → Optional** (the default). This helps games without native upscaling use Present NR. On compatible DX11 Bridge, DX12 and Vulkan paths, Nexus prefers matching game data and can fill in missing motion and depth separately. See [Location and Present](#en-present) for the depth options. In **Diagnostics → Resources & compatibility → Depth and motion**, check how often the game data, neutral inputs and estimates were used.
-- **Turn on independent frame generation.** This is for games without native frame generation. In **NR Nexus → Quality → Processing & compatibility**, set **Independent frame generation → On**, then restart the game. It is off by default and works when Neural Rendering is off. In compatible DX11 Bridge, DX12 and Vulkan windows, Nexus uses AMD FidelityFX to insert an intermediate frame. Verify the **Independent frame generation** status in **Diagnostics → Resources & compatibility** after restarting. If the game or another tool is already generating frames, it retains control.
+- **Turn on independent frame generation.** Open **NR Nexus → Frame generation** and enable **Independent frame generation**. Choose AMD FSR or, on eligible DX11 Bridge and DX12 windows, Intel XeSS-FG. Vulkan uses AMD FSR. Restart the game after enabling it for a window created without it or switching engines, then check **Applied to this window**. The feature starts off and can run with NR off. Existing game or external frame generation retains control. [Frame generation controls](#en-frame-generation)
+- **Smooth edges with Nexus DLAA.** Under **Quality → Processing & compatibility**, turn on **DLAA (Estimated Motion)** for a compatible game after disabling other temporal upscaling and DLAA. Nexus DLAA starts off and uses the current output resolution. It can run with NR and independent FG off. Use the bundled DLSS SR DLL described under [installation](#en-install).
 
 ### Everyday controls
 
@@ -662,7 +664,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 <a id="zh-install"></a>
 ### 安装、升级与卸载
 
-需要 Windows x64、[兼容的 NVIDIA RTX GPU／驱动](../README.md#zh-gpu)、支持完整 Add-on／API 18 的 ReShade，以及独立准备的 NVIDIA NR Runtime。**NR Nexus** 是 `renodx-dlss5.addon64`，**Runtime** 是 `nvngx_dlssnr.dll`，两者都要有；v0.8.0 插件包包含 nexus-temporal 配套文件夹及 Nexus DLAA 所用的 DLSS SR Runtime；ReShade 和 NVIDIA NR Runtime 需另行准备。仅用于允许修改的单机环境，完整 Add-on、注入与 DLL 替换可能触发反作弊，勿用于受保护的联机游戏。
+需要 Windows x64、[兼容的 NVIDIA RTX GPU／驱动](../README.md#zh-gpu)，以及支持完整 Add-on／API 18 的 ReShade。v0.8.0 安装包含 `renodx-dlss5.addon64`、带 FidelityFX、Intel XeSS-FG／XeLL 和深度估算依赖的 `nexus-temporal/`，以及 Nexus DLAA 使用的 `nvngx_dlss.dll`。ReShade 需另行安装，启用神经渲染还需另行取得兼容的 `nvngx_dlssnr.dll`。仅用于允许修改的单机环境。完整 Add-on、注入与 DLL 替换可能触发反作弊。
 
 #### 用 RHI 准备 ReShade 和 Runtime
 
@@ -670,20 +672,20 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 2. 在 RHI 选中游戏；未找到时点 **+（Manually add a game）**，选择实际游戏 `.exe` 后点 **Add Game**，或把 `.exe` 拖入窗口。选游戏进程使用的程序，不选启动器；例如实际程序可能在 `Binaries/Win64`。
 3. 在 **Game Overrides → ReShade Channel → Stable** 选择支持完整 Add-on 的渠道，在 **Components → ReShade** 安装；**No Addons 不能加载本插件**。已有 ReShade 时先核对其 Add-on 支持及 API 版本，避免重复安装。
 4. 在 **DLSS / Streamline → Neural Rendering** 列选 **310.9.16 (20/30/40/50)**，点 **Deploy DLL** 单独部署 NR Runtime，无需其他 NR Add-on。**RHI 2.8.8 还会尝试在游戏安装根目录部署最新 `nvngx_dlss.dll`（SR），已有文件先备份为 `.original`；希望保持 SR 版本时使用手动安装。**如果游戏原有 DLSS 但缺此栏，先用 **Settings → Tools & Maintenance → Full refresh**；无 DLSS 或刷新后仍无此栏，使用下方手动安装。
-5. 解压 NR Nexus 的 `renodx-dlss5.addon64` 到 ReShade **实际加载的 Add-on 目录**，默认在游戏 EXE 旁；自定义 `AddonPath` 时按该路径放置。如果安装包内有 `nexus-temporal/`，把整个文件夹放在插件旁。保留许可文件。RHI 游戏标题旁或右键菜单的 **Browse** 打开 game folder，未必是实际 EXE 目录：核对 RHI 选中的 EXE 和 `ReShade.log`，同时确认 Runtime 的实际位置。插件先找自身目录的 DLL，再找游戏 EXE 目录；集中 Add-on 目录里的旧 DLL 会优先。
+5. 将 `renodx-dlss5.addon64` 和整个 `nexus-temporal/` 解压到 ReShade **实际加载的 Add-on 目录**。配置了 `AddonPath` 时按该路径放置，否则放在游戏 EXE 旁。使用 Nexus DLAA 时，若插件旁没有 SR DLL，就放入包内的 `nvngx_dlss.dll`。已有游戏自带 SR DLL 时先备份并保留原件。保留许可文件。RHI 的 **Browse** 可能打开不同于实际 EXE 目录的文件夹，核对选中的 EXE、`ReShade.log` 和 Runtime 实际位置。插件优先查找自身目录，其次查找游戏 EXE 目录。
 6. 启动游戏，按 ReShade 的覆盖层键（默认 **Home**），在 Add-ons 中确认 **NR Nexus** 已加载；打开插件的**版本与关于／诊断**，确认 Runtime 版本、NR 路径和状态，再按[快速上手](#zh-start)比较。
 
 这里不使用 **Install Neural Rendering**：该按钮安装 ShortFuse、DLSS5 Tool、Bridge 或 Feeder 等其他独立 NR 插件，不能代替 NR Nexus。也不要将 RTX 30 的 OptiScaler／Magpie 整包作为本插件安装步骤。RHI 已有备份、恢复和自动更新功能；安装后检查实际文件位置、重复 Add-on 与自动更新设置，避免其他工具替换当前选择。详情见 [RHI 官方指南](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md)。
 
 #### 手动安装与后续维护
 
-- **手动安装：** 从 [ReShade 官网](https://reshade.me/) 安装支持完整 Add-on／API 18 的版本，选择实际游戏 EXE 及其图形 API；再将 `renodx-dlss5.addon64` 放入实际 Add-on 目录。如果安装包内有 `nexus-temporal/`，把整个文件夹放在插件旁。另行合法取得兼容的 `nvngx_dlssnr.dll`，放在插件旁或实际 EXE 旁；RHI 清单提供的 [310.9.16 Runtime ZIP](https://github.com/RankFTW/rhi-repo/releases/download/dlssnr-310.9.16/nvngx_dlssnr_310.9.16.zip) 与 NR Nexus 插件 ZIP 是不同文件。遵守 Runtime／模型各自许可；项目 MIT 许可不改变这些条件。
+- **手动安装。** 从 [ReShade 官网](https://reshade.me/) 安装支持完整 Add-on／API 18 的版本，选择实际游戏 EXE 及其图形 API。按上方第 5 步放置插件和配套文件，使用 Nexus DLAA 时也核对 DLSS SR 文件。需用神经渲染时，另行取得兼容的 `nvngx_dlssnr.dll`，例如 RHI 清单中的 [310.9.16 Runtime ZIP](https://github.com/RankFTW/rhi-repo/releases/download/dlssnr-310.9.16/nvngx_dlssnr_310.9.16.zip)，将 DLL 放在插件旁或游戏 EXE 旁。遵守 Runtime 和模型的许可。
 - **内置更新检查和下载（v0.6.4 及以后版本）**
 
   1. 在 NR Nexus 打开**版本与关于**，经典布局在面板底部，现代布局在**高级 → 开发与维护**。在这里手动检查新版，查看当前版本、最新正式版、发布时间（UTC）和基础排版的发布说明。也可查看原始 Markdown 或打开发行页。
   2. 默认在游戏启动时自动检查。检查成功后 24 小时内、失败后 1 小时内，再启动时会跳过自动检查。关闭此选项只影响后续自动请求，仍可手动检查。
   3. 有新版时，从这里下载 ZIP 并查看进度。ZIP 保留发行文件名，默认保存到当前插件所在的 Add-on 目录，也可自选文件夹。同名且大小一致的 ZIP 会直接复用，下载失败可重试。强制退出后留下的 `.nr-nexus.part` 文件可手动清理。下载完成后，按下方升级步骤手动安装。
-- **升级：** 退出游戏，备份当前插件、已有的配套文件夹和设置。解压更新包，在 ReShade 实际加载的 Add-on 目录中替换 `renodx-dlss5.addon64`。如果更新包内有 `nexus-temporal/`，一起更换插件和整个文件夹。保留现有 NVIDIA NR Runtime、配置及所需许可。检查 EXE 旁、自定义 `AddonPath` 及其他工具管理目录，避免同时加载两个版本或其他独立 NR 插件。重启后核对实际加载的插件和 Runtime 版本。
+- **升级。** 退出游戏，备份现有插件、配套文件和设置。一起更换 `renodx-dlss5.addon64` 与整个 `nexus-temporal/`。保留已有游戏 SR DLL、NVIDIA NR Runtime、配置及许可。使用 Nexus DLAA 时按第 5 步核对 SR DLL。检查 EXE 旁、自定义 `AddonPath` 和其他工具管理目录，避免同时加载两个版本。重启后核对实际加载的插件和 Runtime 版本。
 - **卸载／恢复：** 关闭游戏，仅移除本次安装的 NR Nexus Add-on；独立的方案库与每游戏方案需自行备份或保留，见[存储位置](#zh-profile-details)。只有本次添加且无其他组件使用时才移除 Runtime；被替换文件用备份恢复，RHI 管理的文件优先通过对应恢复／卸载功能处理。需要回退时同时恢复匹配的插件与配置，不删除其他模组的文件。
 
 ![内置更新检查与下载](images/ui/updates-zh.webp)
@@ -699,7 +701,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 4. 比较同一场景的静止和移动画面。想改变生成风格，调整**模型风格**；想控制生成后的亮暗、颜色和细节，开启**调整 NR 的外观**。
 5. 将喜欢的配置存入**自定义方案**；按 **F11** 边玩边看 NR GPU 开销。
 
-菜单有**画质、叠层、诊断、高级**四个主标签；**管理方案**从画质页打开独立窗口。各页右上角的全部展开／收起仅作用于本页或当前 Pass 的高级分组，常用设置保持可见；窄窗口使用 +／− 按钮。一般参数会自动保存；更换模型、层数、位置或尺寸后，等画面稳定再比较。
+现代布局有**画质、叠层、补帧、诊断、高级**五个页签，经典布局可找同名分区。**管理方案**从画质页打开。全部展开／收起作用于本页或当前 Pass 的高级分组。一般参数会自动保存。更换模型、层数、位置或尺寸后，等画面稳定再比较。
 
 <a id="zh-scenarios"></a>
 #### 从你的目标开始
@@ -710,6 +712,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 | 降低 NR 开销 | 先减少层数，再比较[工作分辨率](#zh-resolution)；使用 [GPU A/B](#zh-gpu-ab)。 |
 | 保留并切换喜欢的设置 | 创建[自定义方案](#zh-presets)，需要分享时导出文件或复制分享文本。 |
 | 给没有启用补帧的游戏加补帧 | [开启独立帧生成](#zh-estimated-guides-and-fg)。 |
+| 在当前输出分辨率平滑边缘 | [使用 Nexus DLAA](#zh-estimated-guides-and-fg)。 |
 | 沿用游戏或其他工具的补帧 | 保留原有设置，在[诊断](#zh-diagnostics)查看 NR 路径和补帧状态。 |
 | 游戏没有可用的运动矢量或深度，仍想使用 NR | [将 Present 的「深度与运动」设为「可选」](#zh-estimated-guides-and-fg)。 |
 | 画面过暗、过艳或有光晕 | 调[结果编辑](#zh-results)的压暗、颜色、限制或光晕抑制。 |
@@ -719,7 +722,8 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 #### 使用估算输入或开启独立帧生成
 
 - **为 NR 估算缺失输入。** 在 **NR Nexus → 画质 → 处理与兼容性**将 NR 处理位置选为 **Present**，再将 **深度与运动**设为**可选**（默认）。这让没有原生超分技术的兼容游戏也能用上 Present NR。在兼容的 DX11 Bridge、DX12 和 Vulkan 路径上，Nexus 优先使用与当前帧匹配的游戏数据，也可分别补足缺失的运动和深度。深度档位见[处理位置与 Present](#zh-present)。到 **诊断 → 资源与兼容性 → 深度与运动**可查看游戏数据、中性输入和估算各用了多少帧。
-- **开启独立帧生成。** 这项功能面向没有原生帧生成的游戏。在 **NR Nexus → 画质 → 处理与兼容性**将**独立帧生成**设为**开**，然后重启游戏。它默认关闭，关闭 NR 也能使用。Nexus 通过 AMD FidelityFX 在兼容的 DX11 Bridge、DX12 和 Vulkan 窗口插入一张中间帧。重启后到 **诊断 → 资源与兼容性**查看「独立帧生成」的状态。游戏或其他工具已经在补帧时，仍由原有补帧接管。
+- **开启独立补帧。** 打开 **NR Nexus → 补帧**，开启**独立补帧**。可选 AMD FSR，兼容的 DX11 Bridge 和 DX12 窗口也可选 Intel XeSS-FG，Vulkan 使用 AMD FSR。为原先未启用补帧的窗口开启，或更换后端时，需重启游戏，再查看**已应用于当前窗口**。独立补帧默认关闭，关闭 NR 时也能使用。已有的游戏或外部补帧继续接管出画。[补帧控件](#zh-frame-generation)
+- **用 Nexus DLAA 平滑边缘。** 在兼容游戏中关闭其他时域超分和 DLAA，再到 **画质 → 处理与兼容性**开启 **DLAA（估算运动）**。它默认关闭，以当前输出分辨率处理，关掉 NR 和独立补帧也能使用。按[安装步骤](#zh-install)准备随包的 DLSS SR DLL。
 
 ### 日常操作
 
