@@ -34351,7 +34351,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         ImGui::Text("%s: %u", ui::Tr("Generated frames reported by SDK"), observed.last_sdk_interpolations);
       }
     }
-    ToggleSetting(text, kSetXeFGPresentPacing, "XeSS-FG frame pacing (experimental)",
+    ToggleSetting(text, kSetXeFGPresentPacing, "XeSS-FG pacing (experimental)",
         "Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. "
         "If unavailable, standard XeSS-FG presentation is used.");
     const bool limiter_available = intel && intel->settings.xell_limiter_available;

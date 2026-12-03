@@ -78,7 +78,7 @@ inline constexpr Translation kDe[] = {
     {"NVIDIA Optical Flow active grid", "Aktives Raster von NVIDIA Optical Flow"},
     {"NVIDIA Optical Flow temporal hints", "Zeitliche Hinweise für NVIDIA Optical Flow"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "Hinweise benachbarter Quellframes wiederverwenden. Nach einem Schnitt oder einer Lücke werden sie zurückgesetzt."},
-    {"XeSS-FG frame pacing (experimental)", "XeSS-FG-Ausgaberhythmus (experimentell)"},
+    {"XeSS-FG pacing (experimental)", "XeSS-FG-Ausgaberhythmus (experimentell)"},
     {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "Versucht, die Abstände zwischen den angezeigten Bildern bei kompatiblem eigenständigem XeSS-FG mit 2x im Fenstermodus anzugleichen. Zum Anwenden das Spiel neu starten. Falls die Option nicht verfügbar ist, wird die normale XeSS-FG-Ausgabe verwendet."},
     {"Intel XeSS-FG generated frames", "Von Intel XeSS-FG erzeugte Frames"},
     {"Select how many frames to add between two game frames.", "Wählen, wie viele Zwischenframes pro Spielbildpaar erzeugt werden."},

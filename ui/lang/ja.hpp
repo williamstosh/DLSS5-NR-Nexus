@@ -78,7 +78,7 @@ inline constexpr Translation kJa[] = {
     {"NVIDIA Optical Flow active grid", "使用中の NVIDIA Optical Flow グリッド"},
     {"NVIDIA Optical Flow temporal hints", "NVIDIA Optical Flow の時系列ヒント"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "連続する元フレーム間でヒントを再利用します。カットや途切れの後はリセットされます。"},
-    {"XeSS-FG frame pacing (experimental)", "XeSS-FG のフレームペーシング（実験的）"},
+    {"XeSS-FG pacing (experimental)", "XeSS-FG のフレームペーシング（実験的）"},
     {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "対応するウィンドウモードの独立 XeSS-FG 2x で、フレームの表示間隔を均等に近づけます。適用するにはゲームを再起動してください。利用できない場合は、標準の XeSS-FG 表示を使用します。"},
     {"Intel XeSS-FG generated frames", "Intel XeSS-FG の生成フレーム数"},
     {"Select how many frames to add between two game frames.", "ゲームの 2 フレームの間に追加する枚数を選びます。"},

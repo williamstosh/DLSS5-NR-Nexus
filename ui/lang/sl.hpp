@@ -78,7 +78,7 @@ inline constexpr Translation kSl[] = {
     {"NVIDIA Optical Flow active grid", "Aktivna mreža NVIDIA Optical Flow"},
     {"NVIDIA Optical Flow temporal hints", "Časovni namigi NVIDIA Optical Flow"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "Namigi se ponovno uporabijo med sosednjimi izvornimi sličicami. Po rezu ali preskoku se ponastavijo."},
-    {"XeSS-FG frame pacing (experimental)", "Časovna razporeditev sličic XeSS-FG (poskusno)"},
+    {"XeSS-FG pacing (experimental)", "Časovna razporeditev sličic XeSS-FG (poskusno)"},
     {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "Poskuša izenačiti razmike med prikazanimi sličicami pri samostojnem XeSS-FG 2x v združljivem okenskem načinu. Za uveljavitev znova zaženite igro. Če možnost ni na voljo, se uporabi standardni prikaz XeSS-FG."},
     {"Intel XeSS-FG generated frames", "Ustvarjene sličice Intel XeSS-FG"},
     {"Select how many frames to add between two game frames.", "Izberite, koliko sličic se vstavi med dve igralni sličici."},

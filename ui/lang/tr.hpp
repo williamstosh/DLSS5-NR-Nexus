@@ -78,7 +78,7 @@ inline constexpr Translation kTr[] = {
     {"NVIDIA Optical Flow active grid", "Etkin NVIDIA Optical Flow ızgarası"},
     {"NVIDIA Optical Flow temporal hints", "NVIDIA Optical Flow zamansal ipuçları"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "Ardışık kaynak kareler arasında ipuçlarını yeniden kullanır. Sahne kesilince veya kare atlanınca ipuçları sıfırlanır."},
-    {"XeSS-FG frame pacing (experimental)", "XeSS-FG kare zamanlaması (deneysel)"},
+    {"XeSS-FG pacing (experimental)", "XeSS-FG kare zamanlaması (deneysel)"},
     {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "Uyumlu pencere modunda bağımsız XeSS-FG 2x kullanılırken kare aralıklarını eşitlemeye çalışır. Uygulamak için oyunu yeniden başlatın. Bu mod kullanılamazsa standart XeSS-FG sunumu kullanılır."},
     {"Intel XeSS-FG generated frames", "Intel XeSS-FG tarafından üretilen kareler"},
     {"Select how many frames to add between two game frames.", "İki oyun karesi arasına kaç kare ekleneceğini seçin."},

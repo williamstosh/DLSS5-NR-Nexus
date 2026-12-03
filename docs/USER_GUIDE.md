@@ -104,7 +104,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 AMD FSR remains the default independent engine; it inserts at most one frame between adjacent game frames. Where the Intel device and window support it, **Intel XeSS-FG generated frames** sets the number to insert, with one by default. **XeLL output FPS limit** counts game and generated frames together, and zero adds no limit. It is available only when the window exposes a verified timing point for XeLL; a disabled control is not an active limiter. These settings do not change the game's built-in FG or OptiScaler settings.
 
-**XeSS-FG frame pacing (experimental)** tries to space displayed frames more evenly when Nexus runs standalone XeSS-FG at 2× in a compatible windowed mode. This unreleased setting is off by default. Change it under **Frame generation** and restart the game to apply it when the next eligible swap chain is created. Standard XeSS-FG presentation is used when the experiment is unavailable.
+**XeSS-FG pacing (experimental)** tries to space displayed frames more evenly when Nexus runs standalone XeSS-FG at 2× in a compatible windowed mode. This unreleased setting is off by default. Change it under **Frame generation** and restart the game to apply it when the next eligible swap chain is created. Standard XeSS-FG presentation is used when the experiment is unavailable.
 
 The Intel engine needs matching camera and depth inputs for the current game frame. If those inputs are unavailable, the game continues to show its base frames. Opening Home or F11 is supported only when the window can also supply the separate host interface layer; game compatibility and HDR interface output are still being validated.
 

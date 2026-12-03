@@ -78,7 +78,7 @@ inline constexpr Translation kPtBr[] = {
     {"NVIDIA Optical Flow active grid", "Grade ativa do NVIDIA Optical Flow"},
     {"NVIDIA Optical Flow temporal hints", "Dicas temporais do NVIDIA Optical Flow"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "Reutiliza dicas em quadros de origem adjacentes. Elas são redefinidas após um corte ou uma lacuna."},
-    {"XeSS-FG frame pacing (experimental)", "Cadência de apresentação do XeSS-FG (experimental)"},
+    {"XeSS-FG pacing (experimental)", "Cadência de apresentação do XeSS-FG (experimental)"},
     {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "Tenta regularizar os intervalos entre quadros com XeSS-FG independente a 2x em janelas compatíveis. Reinicie o jogo para aplicar. Se o modo estiver indisponível, será usada a apresentação padrão do XeSS-FG."},
     {"Intel XeSS-FG generated frames", "Quadros gerados pelo Intel XeSS-FG"},
     {"Select how many frames to add between two game frames.", "Escolha quantos quadros inserir entre dois quadros do jogo."},

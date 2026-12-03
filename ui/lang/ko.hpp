@@ -78,7 +78,7 @@ inline constexpr Translation kKo[] = {
     {"NVIDIA Optical Flow active grid", "사용 중인 NVIDIA Optical Flow 격자"},
     {"NVIDIA Optical Flow temporal hints", "NVIDIA Optical Flow 시간 힌트"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "인접한 원본 프레임 간에 힌트를 재사용합니다. 장면 전환 또는 프레임 간격이 생기면 초기화됩니다."},
-    {"XeSS-FG frame pacing (experimental)", "XeSS-FG 프레임 페이싱(실험적)"},
+    {"XeSS-FG pacing (experimental)", "XeSS-FG 프레임 페이싱(실험적)"},
     {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "호환되는 창 모드의 독립형 XeSS-FG 2x에서 프레임 표시 간격을 고르게 조정합니다. 적용하려면 게임을 다시 시작하세요. 사용할 수 없으면 표준 XeSS-FG 표시 방식을 사용합니다."},
     {"Intel XeSS-FG generated frames", "Intel XeSS-FG 생성 프레임 수"},
     {"Select how many frames to add between two game frames.", "두 게임 프레임 사이에 추가할 프레임 수를 선택합니다."},

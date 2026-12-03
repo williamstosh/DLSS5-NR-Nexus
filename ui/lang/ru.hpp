@@ -78,7 +78,7 @@ inline constexpr Translation kRu[] = {
     {"NVIDIA Optical Flow active grid", "Активная сетка NVIDIA Optical Flow"},
     {"NVIDIA Optical Flow temporal hints", "Временные подсказки NVIDIA Optical Flow"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "Повторно использует подсказки между соседними исходными кадрами. При смене сцены или пропуске они сбрасываются."},
-    {"XeSS-FG frame pacing (experimental)", "Равномерность показа кадров XeSS-FG (экспериментально)"},
+    {"XeSS-FG pacing (experimental)", "Равномерность показа кадров XeSS-FG (экспериментально)"},
     {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "Пытается выровнять интервалы между кадрами при автономном XeSS-FG 2x в совместимом оконном режиме. Для применения перезапустите игру. Если режим недоступен, используется стандартный вывод XeSS-FG."},
     {"Intel XeSS-FG generated frames", "Кадры, создаваемые Intel XeSS-FG"},
     {"Select how many frames to add between two game frames.", "Число кадров, добавляемых между двумя кадрами игры."},

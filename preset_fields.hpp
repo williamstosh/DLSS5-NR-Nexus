@@ -154,7 +154,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NRIndependentFfxHybridSpin", .label = "Hybrid spin (timer units)", .group = "Frame generation", .minimum = 0, .maximum = 10, .category = FieldRule::COMPATIBILITY},
       {.key = "NRIndependentFfxFenceEvent", .label = "Use fence event waits", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRIndependentXeFGFrames", .label = "Intel XeSS-FG generated frames", .group = "Frame generation", .minimum = 1, .maximum = ui::independent_fg_panel::kMaxSavedXeFGInterpolations, .category = FieldRule::COMPATIBILITY},
-      {.key = XEFG_PRESENT_PACING_KEY, .label = "XeSS-FG frame pacing (experimental)", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
+      {.key = XEFG_PRESENT_PACING_KEY, .label = "XeSS-FG pacing (experimental)", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRIndependentXeLLOutputFps", .label = "XeLL output FPS limit", .group = "Frame generation", .minimum = 0, .maximum = 1000000, .category = FieldRule::COMPATIBILITY},
       {.key = "NRPresentGuides", .label = "Depth and motion", .group = "Hook", .minimum = 0, .maximum = 2, .category = FieldRule::COMPATIBILITY},
       {.key = "NRPresentEncoding", .label = "Frame encoding", .group = "HDR", .minimum = 0, .maximum = 3, .category = FieldRule::COMPATIBILITY},
