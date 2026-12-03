@@ -1176,17 +1176,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "a saved Intel engine exposes its controls when Nexus owns frame generation");
       check(shows(ui::Tr("If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game.")),
             "the XeSS-FG pacing guidance is visible without a tooltip");
-      check(shows(ui::Tr("XeSS-FG display queue priority")) && shows(ui::Tr("Normal priority")),
-            "the actual XeFG panel shows the default display queue priority");
       const auto saved_pacing = runtime::kSetXeFGPresentPacing.Get();
+      const char* priority_combo = "##independent_xefg_display_queue_priority";
+      check(shows(ui::Tr("XeSS-FG display queue priority"))
+                && find(priority_combo).disabled == (saved_pacing == 0.f)
+                && runtime::kSetXeFGDisplayQueuePriority.Get() == 0.f,
+            "the actual XeFG panel starts at Normal and gates the combo on async pacing");
       runtime::kSetXeFGPresentPacing.Commit(1.f);
       settle();
-      click(find("##independent_xefg_display_queue_priority"));
+      click(find(priority_combo));
       click(find(ui::Tr("High priority")));
       check(runtime::kSetXeFGDisplayQueuePriority.Get() == 1.f
                 && runtime::ReadPresentRestoreRaw(runtime::kSetXeFGDisplayQueuePriority.key) == "1",
             "the actual display queue priority combo saves High");
-      click(find("##independent_xefg_display_queue_priority"));
+      click(find(priority_combo));
       click(find(ui::Tr("Normal priority")));
       check(runtime::kSetXeFGDisplayQueuePriority.Get() == 0.f
                 && runtime::ReadPresentRestoreRaw(runtime::kSetXeFGDisplayQueuePriority.key) == "0",
