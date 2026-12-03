@@ -1974,25 +1974,52 @@ inline constexpr wchar_t INDEPENDENT_XEFG_DX12_DLL[] = L"libxess_fg.dll";
 inline constexpr wchar_t INDEPENDENT_XELL_DX12_DLL[] = L"libxell.dll";
 
 static std::shared_mutex standalone_xefg_retirement_mutex;
-static std::vector<void*> standalone_xefg_retirements;
+struct StandaloneXeFGRetirement {
+  void* owner = nullptr;
+  HWND window = nullptr;
+  bool checking = false;
+};
+static std::vector<StandaloneXeFGRetirement> standalone_xefg_retirements;
 
-inline void RetainStandaloneXeFGRetirement(void* owner, xefg_swapchain_result_t, void*) noexcept {
+inline void RetainStandaloneXeFGRetirement(void* owner, xefg_swapchain_result_t, void* window) noexcept {
   std::unique_lock lock(standalone_xefg_retirement_mutex);
-  if (std::ranges::find(standalone_xefg_retirements, owner) == standalone_xefg_retirements.end()) {
-    standalone_xefg_retirements.push_back(owner);
+  if (std::ranges::find(standalone_xefg_retirements, owner, &StandaloneXeFGRetirement::owner)
+      == standalone_xefg_retirements.end()) {
+    standalone_xefg_retirements.push_back({.owner = owner, .window = static_cast<HWND>(window)});
   }
+}
+
+inline bool StandaloneXeFGWindowRetiring(HWND window) {
+  std::shared_lock lock(standalone_xefg_retirement_mutex);
+  return std::ranges::find(standalone_xefg_retirements, window, &StandaloneXeFGRetirement::window)
+         != standalone_xefg_retirements.end();
 }
 
 inline bool RetryStandaloneXeFGRetirements() {
   std::vector<void*> retiring;
   {
     std::unique_lock lock(standalone_xefg_retirement_mutex);
-    retiring.swap(standalone_xefg_retirements);
+    retiring.reserve(standalone_xefg_retirements.size());
+    for (auto& entry : standalone_xefg_retirements) {
+      if (entry.checking) continue;
+      entry.checking = true;
+      retiring.push_back(entry.owner);
+    }
   }
   for (auto* owner : retiring) {
-    // TryDestroy calls the retention callback again if references or GPU work
-    // still prevent retirement; never call it with the registry lock held.
-    if (temporal_backend::standalone_xefg_present::TryDestroy(owner)) {
+    // Leave the HWND reserved while TryDestroy checks the real proxy. It can
+    // call the retention callback, so check it outside the registry lock.
+    const bool finished = temporal_backend::standalone_xefg_present::TryDestroy(owner);
+    {
+      std::unique_lock lock(standalone_xefg_retirement_mutex);
+      const auto entry = std::ranges::find(standalone_xefg_retirements, owner, &StandaloneXeFGRetirement::owner);
+      if (finished) {
+        standalone_xefg_retirements.erase(entry);
+      } else {
+        entry->checking = false;
+      }
+    }
+    if (finished) {
       fg::xefg::ReleaseStandaloneImages();
     }
   }
@@ -2289,6 +2316,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
         .paths = {.frame_generation = frame_generation_path, .low_latency = latency_path,
                   .admit = &fg::xefg::AdmitStandaloneImages},
          .resolve = &ResolveStandaloneXeFGInputs, .retirement_failure = &RetainStandaloneXeFGRetirement,
+         .context = window->window,
          .settings = RequestedStandaloneXeFGSettings(),
          .device_identity = +[](IUnknown* device) noexcept -> const void* {
            return renodx::utils::directx::NativeIdentity(device);
@@ -2392,8 +2420,12 @@ inline HRESULT CreateIndependentDxgi(
     }
     return S_FALSE;
   };
-  if (independent_fg_enabled.load(std::memory_order_relaxed) == 0) return decline(Startup::NOT_REQUESTED);
   try {
+    if (StandaloneXeFGWindowRetiring(request->window)) {
+      RetryStandaloneXeFGRetirements();
+      if (StandaloneXeFGWindowRetiring(request->window)) return DXGI_ERROR_INVALID_CALL;
+    }
+    if (independent_fg_enabled.load(std::memory_order_relaxed) == 0) return decline(Startup::NOT_REQUESTED);
     // An upstream FG provider can reach the native factory through ReShade's
     // trampoline. Its own creation must not acquire a second presenting owner.
     // A provider DLL merely loaded in the process does not claim this call.
@@ -2491,6 +2523,7 @@ inline HRESULT CreateIndependentDxgi(
       }
     }
     if (result != WindowResult::READY || *output == nullptr) {
+      if (StandaloneXeFGWindowRetiring(request->window)) return DXGI_ERROR_INVALID_CALL;
       return decline(result == WindowResult::INVALID_INPUT ? Startup::UNSUPPORTED : Startup::FAILED);
     }
     const uint32_t installed_engine = (use_xefg ? 1u : 0u);
@@ -2510,6 +2543,7 @@ inline HRESULT CreateIndependentDxgi(
     if (module->retain_frontend_module != nullptr) module->retain_frontend_module();
     return S_OK;
   } catch (...) {
+    if (StandaloneXeFGWindowRetiring(request->window)) return DXGI_ERROR_INVALID_CALL;
     return decline(Startup::FAILED);
   }
 }
