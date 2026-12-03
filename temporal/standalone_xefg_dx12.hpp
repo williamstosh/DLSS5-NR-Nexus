@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -553,6 +554,8 @@ class Window {
       return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
     }
     retiring_ = false;
+    expected_staged_outputs_ = 0;
+    pending_bases_.clear();
     resizing_ = false;
     generation_available_ = true;
     reset_history_ = true;
@@ -560,7 +563,6 @@ class Window {
     sdk_enabled_.reset();
     sdk_ui_state_.reset();
     submitted_ = 0;
-    expected_staged_outputs_ = 0;
     runtime_ = info.runtime;
     inverted_depth_ = info.inverted_depth;
     observe_base_ = info.observe_base;
@@ -721,10 +723,13 @@ class Window {
     return (output_timing_ != nullptr ? output_timing_->presenter : nullptr);
   }
   bool TryHandoffTo(standalone_xefg_output::SwapChain* replacement) noexcept {
-    std::shared_lock lock(mutex_);
+    std::unique_lock lock(mutex_);
     auto* presenter = StagedPresenter();
-    return presenter != nullptr && !prepared_ && expected_staged_outputs_.has_value()
-        && presenter->TryHandoffTo(replacement, *expected_staged_outputs_);
+    if (presenter == nullptr || prepared_) return false;
+    if (!pending_bases_.empty() && pending_bases_.back().output_sequence == 0) {
+      pending_bases_.pop_back();
+    }
+    return presenter->RetireTo(replacement, &pending_bases_);
   }
   bool ProxyRetired() const noexcept {
     std::shared_lock lock(mutex_);
@@ -783,6 +788,16 @@ class Window {
     if (context_ == nullptr || swapchain_ == nullptr || frame.base.texture == nullptr
         || frame.present_id == 0 || prepared_ || resizing_ || retiring_) {
       return finish(DXGI_ERROR_INVALID_CALL, XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT);
+    }
+    auto* presenter = (ingress_queue_ != nullptr ? StagedPresenter() : nullptr);
+    if (presenter != nullptr) {
+      if (!pending_bases_.empty() && pending_bases_.back().output_sequence == 0) {
+        pending_bases_.pop_back();
+      }
+      const auto submitted = presenter->SubmittedSequence();
+      while (!pending_bases_.empty() && pending_bases_.front().output_sequence <= submitted) {
+        pending_bases_.pop_front();
+      }
     }
     const UINT index = swapchain_->GetCurrentBackBufferIndex();
     if (index >= slots_.size()) return finish(E_FAIL, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
@@ -880,11 +895,17 @@ class Window {
     slot.inputs.emplace_back(target);
     slot.inputs.emplace_back(frame.base.texture);
     if (frame.base.texture != target.Get()) {
-      Transition(slot.commands.Get(), frame.base.texture, frame.base.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      // The ingress base is read-only on the FG and display queues. Let both
+      // promote it from COMMON without publishing an exclusive transition.
+      if (ingress_queue_ == nullptr) {
+        Transition(slot.commands.Get(), frame.base.texture, frame.base.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      }
       Transition(slot.commands.Get(), target.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
       slot.commands->CopyResource(target.Get(), frame.base.texture);
       Transition(slot.commands.Get(), target.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-      Transition(slot.commands.Get(), frame.base.texture, D3D12_RESOURCE_STATE_COPY_SOURCE, frame.base.state);
+      if (ingress_queue_ == nullptr) {
+        Transition(slot.commands.Get(), frame.base.texture, D3D12_RESOURCE_STATE_COPY_SOURCE, frame.base.state);
+      }
     } else {
       Transition(slot.commands.Get(), target.Get(), frame.base.state, D3D12_RESOURCE_STATE_PRESENT);
     }
@@ -1144,6 +1165,10 @@ class Window {
       }
     }
     if (result < 0) return finish(E_FAIL, result);
+    if (presenter != nullptr && expected_staged_outputs_.has_value()) {
+      pending_bases_.push_back({.image = slot.ingress_images.front(), .ready_fence = ingress_fence_,
+          .ready_value = slot.ingress_value, .source_sequence = frame.source_sequence});
+    }
     current_ = prepared;
     current_slot_ = index;
     current_history_ = history;
@@ -1257,14 +1282,32 @@ class Window {
       reset_history_ = true;
     }
     settings_.ReadPresent(current_);
-    if (output_timing_ != nullptr && physical_output_->ManagedHandoff()
-        && current_.present_result == S_OK && expected_staged_outputs_.has_value()) {
-      if (current_.present_status_valid && current_.sdk_present.framesPresented != 0) {
-        *expected_staged_outputs_ += current_.sdk_present.framesPresented;
-      } else if (!current_.interpolation_enabled) {
-        ++*expected_staged_outputs_;
-      } else {
-        expected_staged_outputs_.reset();
+    if (!pending_bases_.empty() && pending_bases_.back().output_sequence == 0) {
+      if (current_.present_result == S_OK) {
+        auto& base = pending_bases_.back();
+        const auto& version = runtime_->fg_version;
+        bool base_sequence_known = !current_.interpolation_enabled;
+        if (current_.present_status_valid && current_.sdk_present.framesPresented != 0) {
+          const auto outputs = current_.sdk_present.framesPresented;
+          *expected_staged_outputs_ += outputs;
+          // In the locked staged 2× runtime, I precedes the matching B. The
+          // B callback can arrive after the proxy Present has returned.
+          base_sequence_known = outputs == 1
+              || (outputs == 2 && version.major == 1 && version.minor == 3 && version.patch == 1);
+        } else if (!current_.interpolation_enabled) {
+          ++*expected_staged_outputs_;
+        } else {
+          expected_staged_outputs_.reset();
+        }
+        if (base_sequence_known && expected_staged_outputs_.has_value()) {
+          base.output_sequence = *expected_staged_outputs_;
+          base.interval = interval;
+          base.flags = flags;
+        } else {
+          pending_bases_.pop_back();
+        }
+      } else if (current_.present_result != DXGI_ERROR_WAS_STILL_DRAWING) {
+        pending_bases_.pop_back();
       }
     }
     prepared_ = current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING;
@@ -1355,6 +1398,7 @@ class Window {
       return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
     }
     slots_.clear();
+    pending_bases_.clear();
     unfenced_slot_.reset();
     swapchain_.Reset();
     if (context_ != nullptr) {
@@ -1431,8 +1475,16 @@ class Window {
       const auto& input = *resources[index];
       if (input.texture == nullptr) continue;
       if (!SameDevice(input.texture)) return E_INVALIDARG;
-      const auto desc = input.texture->GetDesc();
+      auto desc = input.texture->GetDesc();
       auto& image = slot.ingress_images[index];
+      if (index == 0) {
+        desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        if (image != nullptr && std::any_of(pending_bases_.begin(), pending_bases_.end(), [&](const auto& base) {
+              return base.image == image;
+            })) {
+          image.Reset();
+        }
+      }
       if (image != nullptr) {
         const auto old = image->GetDesc();
         if (old.Dimension != desc.Dimension || old.Width != desc.Width || old.Height != desc.Height
@@ -1621,10 +1673,11 @@ class Window {
   ComPtr<ID3D12Fence> ingress_fence_;
   uint64_t ingress_submitted_ = 0;
   Slot* ingress_unfenced_ = nullptr;
+  std::optional<uint64_t> expected_staged_outputs_;
+  std::deque<standalone_xefg_output::BaseFrame> pending_bases_;
   ComPtr<IDXGISwapChain4> swapchain_;
   std::shared_ptr<standalone_xefg_output::Timing> output_timing_;
   std::shared_ptr<standalone_xefg_output::PhysicalOutput> physical_output_;
-  std::optional<uint64_t> expected_staged_outputs_;
   std::shared_ptr<std::atomic_bool> proxy_released_;
   ComPtr<ID3D12Fence> fence_;
   HANDLE event_ = nullptr;

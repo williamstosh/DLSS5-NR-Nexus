@@ -378,11 +378,12 @@ inline bool SelectBase(void* context, const sdk::Settings& requested) noexcept {
   if (owner.handoff == nullptr) return false;
   auto& handoff = *owner.handoff;
   if (!handoff.base_active) {
-    owner.diagnostics.settings = owner.window->ApplySettings(requested);
-    if (owner.pending || owner.deferred.has_value() || owner.prepare_failure.has_value()
-        || (owner.diagnostics.settings.interpolation_state != sdk::SettingState::RECREATE_REQUIRED
-            && owner.next_present_id != 0)
-        || !owner.window->TryHandoffTo(handoff.base.Get())) return false;
+    if (owner.pending || owner.deferred.has_value() || owner.prepare_failure.has_value()) return false;
+    if (owner.next_present_id != 0) {
+      owner.diagnostics.settings = owner.window->ApplySettings(requested);
+      if (owner.diagnostics.settings.interpolation_state != sdk::SettingState::RECREATE_REQUIRED) return false;
+    }
+    if (!owner.window->TryHandoffTo(handoff.base.Get())) return false;
     handoff.base_active = true;
     handoff.replacement = std::move(owner.window);
     owner.status.enabled = false;
@@ -412,6 +413,7 @@ inline bool SelectBase(void* context, const sdk::Settings& requested) noexcept {
         try {
           handoff.result = handoff.replacement->Close();
           if (handoff.result >= 0) {
+            handoff.replacement = std::make_unique<sdk::Window>();
             handoff.result = handoff.replacement->Initialize(handoff.setup);
           }
         } catch (...) {

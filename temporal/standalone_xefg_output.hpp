@@ -11,6 +11,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -391,8 +392,36 @@ class SwapChain final : public IDXGISwapChain4 {
     std::unique_lock present(present_mutex_, std::try_to_lock);
     if (!present.owns_lock()) return false;
     std::unique_lock work(work_mutex_, std::try_to_lock);
-    if (!work.owns_lock() || pending_ != 0 || presenting_ || sequence_ != expected_outputs || !staged_.DisplayIdle()) return false;
+    if (!work.owns_lock() || pending_ != 0 || !recovered_bases_.empty() || presenting_
+        || sequence_ != expected_outputs || !staged_.DisplayIdle()) return false;
     return timing_->physical_->ChangeWriter(this, next);
+  }
+
+  uint64_t SubmittedSequence() const noexcept { return submitted_sequence_.load(std::memory_order_acquire); }
+
+  bool RetireTo(SwapChain* next, std::deque<BaseFrame>* bases) noexcept {
+    const auto& output = timing_->physical_;
+    if (next == nullptr || output == nullptr || next->timing_->physical_ != output) return false;
+    {
+      std::unique_lock work(work_mutex_);
+      // Only actual physical submissions are serialized across the boundary.
+      // The old worker and its staged resources can retire on their own queues.
+      auto submission = output->LockSubmission();
+      if (!output->ChangeWriter(this, next)) return false;
+      while (!bases->empty() && bases->front().output_sequence <= SubmittedSequence()) {
+        bases->pop_front();
+      }
+      {
+        std::unique_lock next_work(next->work_mutex_);
+        next->recovered_bases_.swap(*bases);
+      }
+      stopping_ = true;
+      staged_.StopAdmission();
+      timing_->Suspend();
+    }
+    work_changed_.notify_all();
+    next->work_changed_.notify_all();
+    return true;
   }
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** value) override {
@@ -621,13 +650,19 @@ class SwapChain final : public IDXGISwapChain4 {
   HRESULT ChangeOutput(const Change& change) noexcept {
     timing_->BeginOutputChange();
     std::unique_lock lock(present_mutex_);
-    if (timing_->physical_ != nullptr && !timing_->physical_->CanPresent(this)) {
+    const auto& output = timing_->physical_;
+    if (output != nullptr && !output->CanPresent(this)) {
       timing_->EndOutputChange();
       return DXGI_ERROR_INVALID_CALL;
     }
     {
       std::unique_lock work(work_mutex_);
-      work_changed_.wait(work, [this] { return pending_ == 0 && !presenting_; });
+      work_changed_.wait(work, [this] { return stopping_ || (pending_ == 0 && recovered_bases_.empty() && !presenting_); });
+    }
+    auto submission = (output != nullptr ? output->LockSubmission() : std::unique_lock<std::shared_mutex>{});
+    if (output != nullptr && !output->CanPresent(this)) {
+      timing_->EndOutputChange();
+      return DXGI_ERROR_INVALID_CALL;
     }
     const auto result = change();
     if (SUCCEEDED(result)) {
@@ -679,6 +714,7 @@ class SwapChain final : public IDXGISwapChain4 {
       } else {
         work.lock();
       }
+      if (stopping_) return DXGI_ERROR_INVALID_CALL;
       uint64_t handoff_value = 0;
       const auto admit = staged_.Admit(nonblocking, &item.slot, &handoff_value);
       if (admit == S_OK) {
@@ -727,7 +763,8 @@ class SwapChain final : public IDXGISwapChain4 {
     if (at_wrap) {
       // Acceptance has happened. Await only the next writable slot to keep
       // the SDK from writing a slot that the worker is still reading.
-      if (const auto failure = staged_.WaitWritable(); FAILED(failure)) {
+      if (const auto failure = staged_.WaitWritable(); FAILED(failure)
+          && (timing_->physical_ == nullptr || timing_->physical_->CanPresent(this))) {
         timing_->Fail(failure);
       }
     }
@@ -752,15 +789,27 @@ class SwapChain final : public IDXGISwapChain4 {
 #endif
     uint64_t last_batch = 0;
     uint64_t last_generation = 0;
+    auto* output = timing_->physical_.get();
+    const bool managed = output != nullptr && output->ManagedHandoff();
     for (;;) {
       Output item;
+      BaseFrame recovered;
       {
         std::unique_lock lock(work_mutex_);
-        work_changed_.wait(lock, [this] { return pending_ != 0 || stopping_; });
-        if (pending_ == 0) return;
-        item = std::move(jobs_[head_]);
-        head_ = (head_ + 1) % jobs_.size();
-        --pending_;
+        work_changed_.wait(lock, [this] { return pending_ != 0 || !recovered_bases_.empty() || stopping_; });
+        if (!recovered_bases_.empty()) {
+          recovered = std::move(recovered_bases_.front());
+          recovered_bases_.pop_front();
+          item.handoff = OutputQpc();
+          item.interval = recovered.interval;
+          item.flags = recovered.flags;
+          item.display_paced = true;
+        } else {
+          if (pending_ == 0) return;
+          item = std::move(jobs_[head_]);
+          head_ = (head_ + 1) % jobs_.size();
+          --pending_;
+        }
         presenting_ = true;
       }
       auto result = timing_->Failure();
@@ -770,12 +819,12 @@ class SwapChain final : public IDXGISwapChain4 {
         // Use the current physical buffer while this worker owns it. The
         // copy can run during the cadence wait, and the physical Present is
         // ordered after the copy on the same DIRECT queue.
-        result = staged_.Begin(physical_.Get(), item.slot, &transfer,
-                               timing_->physical_ != nullptr && timing_->physical_->ManagedHandoff());
+        result = staged_.Begin(physical_.Get(), item.slot, &transfer, output, this,
+                               recovered.image != nullptr ? &recovered : nullptr);
       }
       [[maybe_unused]] const auto copy_end = OutputQpc();
       bool can_pace = false;
-      if (SUCCEEDED(result)) {
+      if (result == S_OK) {
         std::unique_lock lock(work_mutex_);
         can_pace = !stopping_ && !capacity_pressure_ && !item.display_paced && timing_->BeginRelease(item.arrival);
       }
@@ -787,31 +836,51 @@ class SwapChain final : public IDXGISwapChain4 {
       const auto head = OutputQpc();
       const auto plan = timing_->Schedule(item.arrival, head, can_pace);
       const bool waiting_for_target = plan.target > OutputQpc();
-      const bool waited = waiting_for_target && timing_->WaitUntil(plan.target);
+      [[maybe_unused]] const bool waited = waiting_for_target && timing_->WaitUntil(plan.target);
 #if defined(NR_NEXUS_DEV_CONTROL)
       const auto completed = (transfer.fence_value != 0 ? staged_.Fence()->GetCompletedValue() : 0);
       const auto ready = (completed != 0 && completed != UINT64_MAX && transfer.fence_value <= completed ? OutputQpc() : 0);
 #endif
-      const auto entry = OutputQpc();
-      const bool issued = SUCCEEDED(result);
-      if (issued) {
+      auto entry = OutputQpc();
+      bool issued = false;
+      bool backpressured = false;
+      if (result == S_OK) {
         const DXGI_PRESENT_PARAMETERS damage{
             .DirtyRectsCount = static_cast<UINT>(item.dirty_rects.size()),
             .pDirtyRects = item.dirty_rects.empty() ? nullptr : item.dirty_rects.data(),
             .pScrollRect = item.scroll ? &item.scroll_rect : nullptr,
             .pScrollOffset = item.scroll ? &item.scroll_offset : nullptr};
-        // DO_NOT_WAIT governs virtual admission. Any physical backpressure
-        // belongs to this worker and never causes the SDK to retry this image.
         const UINT physical_flags = item.flags & ~DXGI_PRESENT_DO_NOT_WAIT;
-        result = (item.present1 ? physical_->Present1(item.interval, physical_flags, item.parameters ? &damage : nullptr)
-                                : physical_->Present(item.interval, physical_flags));
+        // Retry actual DXGI backpressure here, outside the ownership lock.
+        // Closing an old lane must be able to cancel its unaccepted Present.
+        const UINT flags = physical_flags | (managed ? DXGI_PRESENT_DO_NOT_WAIT : 0u);
+        for (;;) {
+          {
+            auto submission = (output != nullptr ? output->LockSubmission() : std::unique_lock<std::shared_mutex>{});
+            if (output != nullptr && !output->CanPresent(this)) {
+              result = S_FALSE;
+              break;
+            }
+            entry = OutputQpc();
+            issued = true;
+            result = (item.present1 ? physical_->Present1(item.interval, flags, item.parameters ? &damage : nullptr)
+                                    : physical_->Present(item.interval, flags));
+            if (result == S_OK && item.sequence != 0) {
+              submitted_sequence_.store(item.sequence, std::memory_order_release);
+            }
+          }
+          if (result != DXGI_ERROR_WAS_STILL_DRAWING) break;
+          backpressured = true;
+          if (!managed) break;
+          Sleep(1);
+        }
       }
       [[maybe_unused]] const auto returned = OutputQpc();
       if (FAILED(result)) {
         staged_.Fail(result);
         timing_->Fail(result);
       }
-      timing_->Sent(item.arrival, entry, result == S_OK, result == DXGI_ERROR_WAS_STILL_DRAWING);
+      timing_->Sent(item.arrival, entry, result == S_OK, backpressured);
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (xefg_stage_timing::Enabled()) {
         TraceLoggingWrite(
@@ -821,6 +890,7 @@ class SwapChain final : public IDXGISwapChain4 {
             TraceLoggingUInt64(reinterpret_cast<uintptr_t>(display_queue_.Get()), "Queue"),
             TraceLoggingUInt64(item.epoch, "Epoch"), TraceLoggingUInt64(item.sequence, "Attempt"),
             TraceLoggingUInt64(item.sequence, "Sequence"), TraceLoggingUInt64(item.handoff, "HandoffQpc"),
+            TraceLoggingUInt64(recovered.source_sequence, "RecoveredSourceSequence"),
             TraceLoggingUInt64(head, "HeadQpc"), TraceLoggingInt64(plan.target, "PlannedQpc"),
             TraceLoggingUInt64(item.arrival.slot.batch, "TimingBatch"),
             TraceLoggingUInt64(item.arrival.generation, "TimingGeneration"),
@@ -833,7 +903,7 @@ class SwapChain final : public IDXGISwapChain4 {
             TraceLoggingUInt32(item.arrival.application_thread, "ApplicationThreadId"),
             TraceLoggingBool(item.arrival.application_in_present, "ApplicationInPresent"),
             TraceLoggingBool(item.display_paced, "DisplayPaced"), TraceLoggingBool(waited, "Waited"),
-            TraceLoggingString(item.display_paced ? "display-paced" : waited ? "timer"
+            TraceLoggingString(!issued && result == S_FALSE ? "retired" : item.display_paced ? "display-paced" : waited ? "timer"
                                : waiting_for_target ? "cancelled" : plan.scheduled ? "deadline-due" : "immediate", "Reason"),
             TraceLoggingBool(issued, "Issued"), TraceLoggingBool(result == S_OK, "Accepted"),
             TraceLoggingHResult(result, "Result"), TraceLoggingUInt64(plan.source_ready, "SourceReadyObservedQpc"),
@@ -869,10 +939,12 @@ class SwapChain final : public IDXGISwapChain4 {
   std::mutex work_mutex_;
   std::condition_variable work_changed_;
   std::array<Output, DXGI_MAX_SWAP_CHAIN_BUFFERS> jobs_;
+  std::deque<BaseFrame> recovered_bases_;
   std::thread worker_;
   size_t head_ = 0;
   size_t pending_ = 0;
   uint64_t sequence_ = 0;
+  std::atomic_uint64_t submitted_sequence_ = 0;
   std::atomic<ULONG> references_{1};
   std::atomic_uint64_t epoch_{1};
   UINT chain_flags_ = 0;

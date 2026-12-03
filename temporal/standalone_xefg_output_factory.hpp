@@ -11,6 +11,8 @@
 #include <atomic>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <utility>
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_output {
@@ -36,6 +38,11 @@ class PhysicalOutput {
     return managed_handoff_ && writer_.compare_exchange_strong(current, replacement, std::memory_order_acq_rel);
   }
 
+  std::unique_lock<std::shared_mutex> LockSubmission() noexcept {
+    if (!managed_handoff_) return {};
+    return std::unique_lock(submission_mutex_);
+  }
+
   HRESULT RefreshDescription(DXGI_SWAP_CHAIN_DESC1* description) noexcept {
     if (presenter_attached_.load(std::memory_order_acquire)) return DXGI_ERROR_INVALID_CALL;
     const auto result = chain_->GetDesc1(description);
@@ -51,6 +58,7 @@ class PhysicalOutput {
  private:
   friend class Factory;
 
+  std::shared_mutex submission_mutex_;
   std::atomic_bool presenter_attached_{false};
   const bool managed_handoff_;
   std::atomic<const void*> writer_{nullptr};

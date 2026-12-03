@@ -14,12 +14,24 @@
 #include <shared_mutex>
 #include <utility>
 
+#include "standalone_xefg_output_factory.hpp"
+
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "dev_xefg_stage_timing.hpp"
 #endif
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_output {
 using Microsoft::WRL::ComPtr;
+
+struct BaseFrame {
+  ComPtr<ID3D12Resource> image;
+  ComPtr<ID3D12Fence> ready_fence;
+  uint64_t ready_value = 0;
+  uint64_t source_sequence = 0;
+  uint64_t output_sequence = 0;
+  UINT interval = 0;
+  UINT flags = 0;
+};
 
 // The SDK writes the virtual ring on its producer queue. The output worker
 // selects and fills the physical backbuffer on the display queue.
@@ -37,9 +49,11 @@ class StagedOutput {
   StagedOutput(const StagedOutput&) = delete;
   StagedOutput& operator=(const StagedOutput&) = delete;
   ~StagedOutput() {
+    bool admission_closed = false;
     if (capacity_wait_ != nullptr) {
       {
         std::unique_lock lock(mutex_);
+        admission_closed = stopping_;
         stopping_ = true;
       }
       SetThreadpoolWait(capacity_wait_, nullptr, nullptr);
@@ -58,10 +72,13 @@ class StagedOutput {
     };
     // The proxy has joined the worker, but a failed output may still own GPU work.
     drain(display_.Get(), fence_.Get(), submitted_, signal_error_);
-    // A handoff without a copy still protects the SDK's last write. A failed
-    // admission signal may also have followed a write to the current slot.
-    const auto last_writer = handoff_submitted_ + (FAILED(handoff_signal_error_) ? 1 : 0);
-    drain(producer_.Get(), handoff_fence_.Get(), last_writer, handoff_signal_error_);
+    if (producer_ != nullptr) {
+      // An SDK callback can have written its slot before its Present gets
+      // rejected by retirement. Seal the producer after the proxy is released.
+      const auto last_writer = handoff_submitted_ + ((admission_closed || FAILED(handoff_signal_error_)) ? 1 : 0);
+      const auto signal = (admission_closed ? producer_->Signal(handoff_fence_.Get(), last_writer) : handoff_signal_error_);
+      drain(producer_.Get(), handoff_fence_.Get(), last_writer, signal);
+    }
     fence_.Reset();
     if (capacity_wait_ != nullptr) {
       CloseThreadpoolWait(capacity_wait_);
@@ -178,13 +195,20 @@ class StagedOutput {
   bool Writable() noexcept {
     std::unique_lock lock(mutex_);
     uint64_t completed = 0;
-    return SUCCEEDED(ReadCompleted(&completed)) && SlotWritable(current_, completed);
+    return !stopping_ && SUCCEEDED(ReadCompleted(&completed)) && SlotWritable(current_, completed);
+  }
+
+  void StopAdmission() noexcept {
+    std::unique_lock lock(mutex_);
+    stopping_ = true;
+    SetEvent(capacity_);
   }
 
   HRESULT WaitWritable(bool for_admission = false) noexcept {
     for (;;) {
       {
         std::unique_lock lock(mutex_);
+        if (stopping_) return DXGI_ERROR_INVALID_CALL;
         uint64_t completed = 0;
         if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
         if (SlotWritable(current_, completed) && (!for_admission || HasAdmissionRoom(completed))) return S_OK;
@@ -204,6 +228,7 @@ class StagedOutput {
     } else {
       lock.lock();
     }
+    if (stopping_) return DXGI_ERROR_INVALID_CALL;
     uint64_t completed = 0;
     if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
     const auto successor = (current_ + 1) % buffer_count_;
@@ -235,8 +260,11 @@ class StagedOutput {
 
   // The sole output worker takes the slot from the FIFO. The caller drains
   // that FIFO and excludes the worker and admission during physical resize.
-  HRESULT Begin(IDXGISwapChain4* physical, UINT slot, Transfer* transfer, bool separate_writer = false) noexcept {
+  HRESULT Begin(IDXGISwapChain4* physical, UINT slot, Transfer* transfer,
+                PhysicalOutput* output, const void* writer, const BaseFrame* base) noexcept {
     if (transfer == nullptr) return E_POINTER;
+    if (output != nullptr && !output->CanPresent(writer)) return S_FALSE;
+    const bool managed = output != nullptr && output->ManagedHandoff();
     const auto end = copies_.begin() + copy_count_;
     auto copy = end;
     for (;;) {
@@ -244,7 +272,7 @@ class StagedOutput {
       {
         std::unique_lock lock(mutex_);
         if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
-        if (slot >= buffer_count_ || !buffers_[slot].pending) return DXGI_ERROR_INVALID_CALL;
+        if (base == nullptr && (slot >= buffer_count_ || !buffers_[slot].pending)) return DXGI_ERROR_INVALID_CALL;
       }
       copy = std::find_if(copies_.begin(), end, [completed](const auto& item) { return item.retire <= completed; });
       if (copy != end) break;
@@ -258,23 +286,30 @@ class StagedOutput {
       Fail(error);
       return error;
     };
-    auto& source = buffers_[slot];
-    if (separate_writer && source.handoff != 0) {
+    auto* source = (base != nullptr ? nullptr : &buffers_[slot]);
+    auto* image = (base != nullptr ? base->image.Get() : source->image.Get());
+    auto* ready_fence = (base != nullptr ? base->ready_fence.Get() : handoff_fence_.Get());
+    const auto ready_value = (base != nullptr ? base->ready_value : source->handoff);
+    if (managed && ready_value != 0) {
       // An admitted producer may still be running. Never put its wait on
       // the physical display queue, which has to survive FG retirement.
-      auto completed = handoff_fence_->GetCompletedValue();
-      if (completed < source.handoff) {
-        const auto result = handoff_fence_->SetEventOnCompletion(source.handoff, copy_ready_);
+      auto completed = ready_fence->GetCompletedValue();
+      if (completed < ready_value) {
+        const auto result = ready_fence->SetEventOnCompletion(ready_value, copy_ready_);
         if (FAILED(result)) return fail(result);
         const HANDLE events[]{copy_ready_, failed_};
         const auto outcome = WaitForMultipleObjects(2, events, FALSE, INFINITE);
         if (outcome != WAIT_OBJECT_0) {
           return fail(outcome == WAIT_FAILED ? HRESULT_FROM_WIN32(GetLastError()) : E_FAIL);
         }
-        completed = handoff_fence_->GetCompletedValue();
+        completed = ready_fence->GetCompletedValue();
       }
-      if (completed == UINT64_MAX || completed < source.handoff) return fail(DXGI_ERROR_DEVICE_REMOVED);
+      if (completed == UINT64_MAX || completed < ready_value) return fail(DXGI_ERROR_DEVICE_REMOVED);
     }
+    // Check ownership while serialized with the other physical writers.
+    // Producer waits stay outside this lock even when retirement is pending.
+    auto submission = (output != nullptr ? output->LockSubmission() : std::unique_lock<std::shared_mutex>{});
+    if (output != nullptr && !output->CanPresent(writer)) return S_FALSE;
     const UINT destination_index = physical->GetCurrentBackBufferIndex();
     ComPtr<ID3D12Resource> destination;
     if (const auto hr = physical->GetBuffer(destination_index, IID_PPV_ARGS(&destination)); FAILED(hr)) return fail(hr);
@@ -287,34 +322,36 @@ class StagedOutput {
                        {.group = xefg_stage_timing::OUTPUT_COPY_GROUP, .sequence = copy_value}, 4);
     copy->timing.Mark(commands_.Get(), 0);
 #endif
-    // The producer handoff includes any SDK waits ahead of the final write.
+    // The snapshot uses implicit read promotion so display and FG can read it concurrently.
+    const UINT barrier_count = (base != nullptr ? 1u : 2u);
     std::array<D3D12_RESOURCE_BARRIER, 2> barriers{
         D3D12_RESOURCE_BARRIER{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                              .Transition = {source.image.Get(), 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE}},
-        D3D12_RESOURCE_BARRIER{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                               .Transition = {destination.Get(), 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST}},
+        D3D12_RESOURCE_BARRIER{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                              .Transition = {image, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE}},
     };
-    commands_->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+    commands_->ResourceBarrier(barrier_count, barriers.data());
 #if defined(NR_NEXUS_DEV_CONTROL)
     copy->timing.Mark(commands_.Get(), 1);
 #endif
-    commands_->CopyResource(destination.Get(), source.image.Get());
+    commands_->CopyResource(destination.Get(), image);
 #if defined(NR_NEXUS_DEV_CONTROL)
     copy->timing.Mark(commands_.Get(), 2);
 #endif
     for (auto& barrier : barriers) {
       std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
     }
-    commands_->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+    commands_->ResourceBarrier(barrier_count, barriers.data());
 #if defined(NR_NEXUS_DEV_CONTROL)
     copy->timing.Mark(commands_.Get(), 3);
     copy->timing.Resolve(commands_.Get());
 #endif
     if (const auto hr = commands_->Close(); FAILED(hr)) return fail(hr);
 
-    if (source.handoff != 0 && !separate_writer) {
-      if (const auto hr = display_->Wait(handoff_fence_.Get(), source.handoff); FAILED(hr)) return fail(hr);
+    if (ready_value != 0 && !managed) {
+      if (const auto hr = display_->Wait(ready_fence, ready_value); FAILED(hr)) return fail(hr);
     }
+    copy->snapshot = (base != nullptr ? base->image : nullptr);
     copy->destination = std::move(destination);
     ID3D12CommandList* work[]{commands_.Get()};
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -333,8 +370,10 @@ class StagedOutput {
 #endif
     {
       std::unique_lock lock(mutex_);
-      source.retire = copy->retire;
-      source.pending = false;
+      if (source != nullptr) {
+        source->retire = copy->retire;
+        source->pending = false;
+      }
       if (FAILED(hr)) {
         signal_error_ = hr;
         return LatchFailure(hr);
@@ -343,7 +382,7 @@ class StagedOutput {
       if (FAILED(failure_)) return failure_;
     }
     *transfer = {.fence_value = copy->retire, .slot = slot, .destination_index = destination_index,
-                 .source = source.image.Get(), .destination = copy->destination.Get()};
+                 .source = image, .destination = copy->destination.Get()};
     return S_OK;
   }
 
@@ -423,6 +462,7 @@ class StagedOutput {
       if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
     }
     for (auto& copy : copies_) {
+      copy.snapshot.Reset();
       copy.destination.Reset();
     }
     const auto result = resize();
@@ -448,6 +488,7 @@ class StagedOutput {
   };
   struct Copy {
     ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12Resource> snapshot;
     ComPtr<ID3D12Resource> destination;
     uint64_t retire = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
