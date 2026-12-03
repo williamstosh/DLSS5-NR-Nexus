@@ -79,7 +79,7 @@ The modern layout has **Quality**, **Multi-Pass**, **Frame generation**, **Diagn
 #### Estimate missing inputs or turn on independent frame generation
 
 - **Estimate inputs for NR.** In **NR Nexus → Quality → Processing & compatibility**, select **Present** as the NR processing location, and set **Depth and motion → Optional** (the default). This helps games without native upscaling use Present NR. On compatible DX11 Bridge, DX12 and Vulkan paths, Nexus prefers matching game data and can fill in missing motion and depth separately. See [Location and Present](#en-present) for the depth options. In **Diagnostics → Resources & compatibility → Depth and motion**, check how often the game data, neutral inputs and estimates were used.
-- **Turn on independent frame generation.** Open **NR Nexus → Frame generation** and enable **Independent frame generation**. Choose AMD FSR or, on eligible DX11 Bridge and DX12 windows, Intel XeSS-FG. Vulkan uses AMD FSR. Restart the game after enabling it for a window created without it or switching engines, then check **Applied to this window**. The feature starts off and can run with NR off. Existing game or external frame generation retains control. [Frame generation controls](#en-frame-generation)
+- **Turn on independent frame generation.** Open **NR Nexus → Frame generation** and enable **Independent frame generation**. Choose AMD FSR or, on eligible DX11 Bridge and DX12 windows, Intel XeSS-FG. Vulkan uses AMD FSR. Restart after enabling it for a window created without it or switching engines. Then check **Current owner**, **Current window** and **FG engine → This window**. The feature starts off and can run with NR off. Existing game or external frame generation retains control. [Frame generation controls](#en-frame-generation)
 - **Smooth edges with Nexus DLAA.** Under **Quality → Processing & compatibility**, turn on **DLAA (Estimated Motion)** for a compatible game after disabling other temporal upscaling and DLAA. Nexus DLAA starts off and uses the current output resolution. It can run with NR and independent FG off. Use the bundled DLSS SR DLL described under [installation](#en-install).
 
 ### Everyday controls
@@ -722,7 +722,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 #### 使用估算输入或开启独立帧生成
 
 - **为 NR 估算缺失输入。** 在 **NR Nexus → 画质 → 处理与兼容性**将 NR 处理位置选为 **Present**，再将 **深度与运动**设为**可选**（默认）。这让没有原生超分技术的兼容游戏也能用上 Present NR。在兼容的 DX11 Bridge、DX12 和 Vulkan 路径上，Nexus 优先使用与当前帧匹配的游戏数据，也可分别补足缺失的运动和深度。深度档位见[处理位置与 Present](#zh-present)。到 **诊断 → 资源与兼容性 → 深度与运动**可查看游戏数据、中性输入和估算各用了多少帧。
-- **开启独立补帧。** 打开 **NR Nexus → 补帧**，开启**独立补帧**。可选 AMD FSR，兼容的 DX11 Bridge 和 DX12 窗口也可选 Intel XeSS-FG，Vulkan 使用 AMD FSR。为原先未启用补帧的窗口开启，或更换后端时，需重启游戏，再查看**已应用于当前窗口**。独立补帧默认关闭，关闭 NR 时也能使用。已有的游戏或外部补帧继续接管出画。[补帧控件](#zh-frame-generation)
+- **开启独立补帧。** 打开 **NR Nexus → 补帧**，开启**独立帧生成**。可选 AMD FSR，兼容的 DX11 Bridge 和 DX12 窗口也可选 Intel XeSS-FG，Vulkan 使用 AMD FSR。为原先未启用补帧的窗口开启，或更换后端时，需重启游戏。随后查看**当前呈现者**、**当前窗口**和**补帧引擎 → 本局**。独立补帧默认关闭，关闭 NR 时也能使用。已有的游戏或外部补帧继续接管出画。[补帧控件](#zh-frame-generation)
 - **用 Nexus DLAA 平滑边缘。** 在兼容游戏中关闭其他时域超分和 DLAA，再到 **画质 → 处理与兼容性**开启 **DLAA（估算运动）**。它默认关闭，以当前输出分辨率处理，关掉 NR 和独立补帧也能使用。按[安装步骤](#zh-install)准备随包的 DLSS SR DLL。
 
 ### 日常操作
