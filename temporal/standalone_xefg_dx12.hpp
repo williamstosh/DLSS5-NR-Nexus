@@ -30,6 +30,7 @@
 #endif
 #include "standalone_xefg_camera.hpp"
 #include "standalone_xefg_compatibility.hpp"
+#include "standalone_xefg_guides.hpp"
 #include "standalone_xefg_output.hpp"
 #include "standalone_xefg_output_factory.hpp"
 
@@ -323,6 +324,7 @@ struct Frame {
   uint64_t guides_value = 0;
   std::optional<DepthPolicy> shared_depth_policy;
   std::optional<float> relative_depth_device_scale;
+  std::shared_ptr<const EarlyGuides> early_guides;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t estimate_reference_sequence = 0;
 #endif
@@ -508,12 +510,14 @@ class SettingsControl {
 struct Slot {
   ComPtr<ID3D12CommandAllocator> allocator;
   ComPtr<ID3D12GraphicsCommandList> commands;
+  ComPtr<ID3D12GraphicsCommandList> base_commands;
   ComPtr<ID3D12CommandAllocator> ingress_allocator;
   ComPtr<ID3D12GraphicsCommandList> ingress_commands;
   std::array<ComPtr<ID3D12Resource>, 5> ingress_images;
   uint64_t ingress_value = 0;
   std::vector<ComPtr<ID3D12Resource>> inputs;
   std::vector<std::pair<ComPtr<ID3D12Fence>, uint64_t>> producer_fences;
+  std::shared_ptr<const EarlyGuides> early_guides;
   ComPtr<ID3D12Resource> calibrated_depth;
   camera::D3D12DeviceDepth::Slot depth_descriptors;
   camera::D3D12DeviceDepth::Slot motion_descriptors;
@@ -941,6 +945,18 @@ class Window {
     }
     slot.inputs.clear();
     slot.producer_fences.clear();
+    const auto& early = frame.early_guides;
+    const auto applied = settings_.status.applied_interpolations;
+    const bool split_guides = presenter != nullptr && max_paced_interpolations_ > 1 && applied >= 2 && applied <= 3
+        && early != nullptr && frame.enabled && generation_available_ && frame.camera_valid && settings_.InterpolationUsable()
+        && frame.hudless.texture == nullptr && frame.ui.texture == nullptr
+        && early->source_epoch == frame.source_epoch && early->source_sequence == frame.source_sequence
+        && early->fence != nullptr && early->value != 0
+        && early->fence.Get() == frame.guides_fence && early->value == frame.guides_value
+        && early->originals[0].Get() == frame.motion.texture && early->originals[1].Get() == frame.depth.texture
+        && SameDevice(early->images[0].Get()) && SameDevice(early->images[1].Get());
+    if (!split_guides) frame.early_guides.reset();
+    slot.early_guides = frame.early_guides;
     if (ingress_queue_ != nullptr) {
       if (const auto result = SnapshotInputs(slot, &frame); FAILED(result)) {
         return finish(result, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
@@ -961,9 +977,10 @@ class Window {
     if (create_list) {
       MarkCameraNeutralCommandsDx12(slot.commands.Get());
     }
+    const auto fg_waits_begin = slot.producer_fences.size();
     const auto wait_for_producer = [&](ID3D12Fence* fence, uint64_t value) {
       if (fence == nullptr || value == 0) return (fence == nullptr && value == 0 ? S_OK : E_INVALIDARG);
-      if (std::any_of(slot.producer_fences.begin(), slot.producer_fences.end(), [&](const auto& wait) {
+      if (std::any_of(slot.producer_fences.begin() + fg_waits_begin, slot.producer_fences.end(), [&](const auto& wait) {
             return wait.first.Get() == fence && wait.second >= value;
           })) return S_OK;
       const auto result = queue_->Wait(fence, value);
@@ -972,36 +989,42 @@ class Window {
       }
       return result;
     };
-    auto producer_wait = wait_for_producer(frame.producer_fence, frame.producer_value);
-    if (SUCCEEDED(producer_wait)) {
-      producer_wait = wait_for_producer(frame.base.producer_fence, frame.base.producer_value);
-    }
-    if (FAILED(producer_wait)) {
-      if (FAILED(slot.commands->Close())) {
-        slot.commands.Reset();
+    const auto wait_for_base = [&]() {
+      const auto result = wait_for_producer(frame.producer_fence, frame.producer_value);
+      if (FAILED(result)) return result;
+      return wait_for_producer(frame.base.producer_fence, frame.base.producer_value);
+    };
+    const auto record_base = [&](ID3D12GraphicsCommandList* commands) {
+      if (frame.base.texture != target.Get()) {
+        // The ingress base is read-only on the FG and display queues. Let both
+        // promote it from COMMON without publishing an exclusive transition.
+        if (ingress_queue_ == nullptr) {
+          Transition(commands, frame.base.texture, frame.base.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        }
+        Transition(commands, target.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+        commands->CopyResource(target.Get(), frame.base.texture);
+        Transition(commands, target.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+        if (ingress_queue_ == nullptr) {
+          Transition(commands, frame.base.texture, D3D12_RESOURCE_STATE_COPY_SOURCE, frame.base.state);
+        }
+      } else {
+        Transition(commands, target.Get(), frame.base.state, D3D12_RESOURCE_STATE_PRESENT);
       }
-      if (!slot.producer_fences.empty()) {
-        prepared.completion_result = SignalSlot(index);
+    };
+    if (!split_guides) {
+      if (const auto producer_wait = wait_for_base(); FAILED(producer_wait)) {
+        if (FAILED(slot.commands->Close())) {
+          slot.commands.Reset();
+        }
+        if (!slot.producer_fences.empty()) {
+          prepared.completion_result = SignalSlot(index);
+        }
+        return finish(producer_wait, XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE);
       }
-      return finish(producer_wait, XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE);
+      record_base(slot.commands.Get());
     }
     slot.inputs.emplace_back(target);
     slot.inputs.emplace_back(frame.base.texture);
-    if (frame.base.texture != target.Get()) {
-      // The ingress base is read-only on the FG and display queues. Let both
-      // promote it from COMMON without publishing an exclusive transition.
-      if (ingress_queue_ == nullptr) {
-        Transition(slot.commands.Get(), frame.base.texture, frame.base.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-      }
-      Transition(slot.commands.Get(), target.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
-      slot.commands->CopyResource(target.Get(), frame.base.texture);
-      Transition(slot.commands.Get(), target.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-      if (ingress_queue_ == nullptr) {
-        Transition(slot.commands.Get(), frame.base.texture, D3D12_RESOURCE_STATE_COPY_SOURCE, frame.base.state);
-      }
-    } else {
-      Transition(slot.commands.Get(), target.Get(), frame.base.state, D3D12_RESOURCE_STATE_PRESENT);
-    }
     bool finite_constants = true;
     for (float value : frame.constants.viewMatrix) finite_constants &= std::isfinite(value);
     for (float value : frame.constants.projectionMatrix) finite_constants &= std::isfinite(value);
@@ -1200,30 +1223,83 @@ class Window {
       prepared.resources_tagged = result >= 0;
     }
     prepared.interpolation_enabled = interpolate && result >= 0;
-    if (observe_base_ != nullptr) {
-      observe_base_(slot.commands.Get(), target.Get(), D3D12_RESOURCE_STATE_PRESENT,
-                    frame.source_epoch, frame.source_sequence, frame.color_version, observer_context_);
-    }
-    if (const auto close = slot.commands->Close(); FAILED(close)) {
-      slot.commands.Reset();
+    const auto observe = [&](ID3D12GraphicsCommandList* commands) {
+      if (observe_base_ != nullptr) {
+        observe_base_(commands, target.Get(), D3D12_RESOURCE_STATE_PRESENT,
+                      frame.source_epoch, frame.source_sequence, frame.color_version, observer_context_);
+      }
+    };
+    const auto failed_submission = [&](HRESULT error, xefg_swapchain_result_t status) {
       reset_history_ = true;
       prepared.Record(SetEnabledLocked(false, &prepared.disable_result));
       if (!slot.producer_fences.empty()) {
         prepared.completion_result = SignalSlot(index);
       }
-      return finish(close, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+      return finish(error, status);
+    };
+    if (!split_guides) observe(slot.commands.Get());
+    if (const auto close = slot.commands->Close(); FAILED(close)) {
+      slot.commands.Reset();
+      return failed_submission(close, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+    }
+    if (split_guides) {
+      const bool new_base_list = slot.base_commands == nullptr;
+      const auto open_base = (new_base_list
+          ? device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
+                                       IID_PPV_ARGS(&slot.base_commands))
+          : slot.base_commands->Reset(slot.allocator.Get(), nullptr));
+      if (FAILED(open_base)) {
+        slot.base_commands.Reset();
+        return failed_submission(open_base, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+      }
+      if (new_base_list) MarkCameraNeutralCommandsDx12(slot.base_commands.Get());
+      record_base(slot.base_commands.Get());
+      observe(slot.base_commands.Get());
+      if (const auto close_base = slot.base_commands->Close(); FAILED(close_base)) {
+        slot.base_commands.Reset();
+        return failed_submission(close_base, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+      }
     }
     ID3D12CommandList* lists[]{slot.commands.Get()};
 #if defined(NR_NEXUS_DEV_CONTROL)
-    const auto submit_start = timing_this_list ? xefg_stage_timing::Qpc() : 0;
+    const auto submit_start = (timing_this_list || (split_guides && xefg_stage_timing::Enabled())
+                                ? xefg_stage_timing::Qpc() : 0);
 #endif
     queue_->ExecuteCommandLists(1, lists);
 #if defined(NR_NEXUS_DEV_CONTROL)
+    const auto submit_end = (submit_start != 0 ? xefg_stage_timing::Qpc() : 0);
     if (prepared.resources_tagged && submit_start != 0) {
-      slot.timing.RecordCpu(submit_start, xefg_stage_timing::Qpc());
+      slot.timing.RecordCpu(submit_start, submit_end);
     }
 #endif
     slot.depth_state = depth_state;
+    if (split_guides) {
+      // OnlyNow has recorded guide reads. Proxy Present still follows the
+      // final B copy on this queue, after all application color writes.
+      if (const auto base_wait = wait_for_base(); FAILED(base_wait)) {
+        return failed_submission(base_wait, XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE);
+      }
+      ID3D12CommandList* base_lists[]{slot.base_commands.Get()};
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const auto base_submit = (submit_start != 0 ? xefg_stage_timing::Qpc() : 0);
+#endif
+      queue_->ExecuteCommandLists(1, base_lists);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (base_submit != 0) {
+        TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGGuidePreprocess", TraceLoggingLevel(5),
+            TraceLoggingUInt64(frame.source_epoch, "SourceEpoch"),
+            TraceLoggingUInt64(frame.source_sequence, "SourceSequence"),
+            TraceLoggingUInt32(frame.present_id, "PresentId"), TraceLoggingBool(prepared.resources_tagged, "Tagged"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue_.Get()), "Queue"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame.guides_fence), "Fence"),
+            TraceLoggingUInt64(frame.guides_value, "FenceValue"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame.producer_fence), "BaseFence"),
+            TraceLoggingUInt64(frame.producer_value, "BaseFenceValue"),
+            TraceLoggingUInt64(submit_start, "SubmitQpc"), TraceLoggingUInt64(submit_end, "ReturnQpc"),
+            TraceLoggingUInt64(base_submit, "BaseSubmitQpc"), TraceLoggingUInt64(xefg_stage_timing::Qpc(), "BaseReturnQpc"));
+      }
+#endif
+    }
     prepared.completion_result = SignalSlot(index);
     if (FAILED(prepared.completion_result)) {
       reset_history_ = true;
@@ -1638,8 +1714,11 @@ class Window {
       if (FAILED(result)) return result;
     }
     if (const auto result = slot.ingress_allocator->Reset(); FAILED(result)) return result;
-    const std::array resources{&frame->base, &frame->motion, &frame->depth, &frame->hudless, &frame->ui};
+    const bool split_guides = frame->early_guides != nullptr;
+    const std::array resources{&frame->base, split_guides ? nullptr : &frame->motion,
+                               split_guides ? nullptr : &frame->depth, &frame->hudless, &frame->ui};
     for (size_t index = 0; index < resources.size(); ++index) {
+      if (resources[index] == nullptr) continue;
       const auto& input = *resources[index];
       if (input.texture == nullptr) continue;
       if (!SameDevice(input.texture)) return E_INVALIDARG;
@@ -1678,12 +1757,12 @@ class Window {
       }
       return result;
     };
-    for (const auto [fence, value] : std::array{std::pair{frame->producer_fence, frame->producer_value},
-                                               std::pair{frame->guides_fence, frame->guides_value}}) {
-      if (const auto result = wait_source(fence, value); FAILED(result)) return result;
+    if (const auto result = wait_source(frame->producer_fence, frame->producer_value); FAILED(result)) return result;
+    if (!split_guides) {
+      if (const auto result = wait_source(frame->guides_fence, frame->guides_value); FAILED(result)) return result;
     }
     for (const auto* input : resources) {
-      if (input->texture == nullptr) continue;
+      if (input == nullptr || input->texture == nullptr) continue;
       if (const auto result = wait_source(input->producer_fence, input->producer_value); FAILED(result)) return result;
     }
     const bool new_list = slot.ingress_commands == nullptr;
@@ -1695,6 +1774,7 @@ class Window {
     if (new_list) MarkCameraNeutralCommandsDx12(slot.ingress_commands.Get());
     auto* commands = slot.ingress_commands.Get();
     for (size_t index = 0; index < resources.size(); ++index) {
+      if (resources[index] == nullptr) continue;
       auto& input = *resources[index];
       if (input.texture == nullptr) continue;
       auto* image = slot.ingress_images[index].Get();
@@ -1720,8 +1800,20 @@ class Window {
     if (FAILED(signal)) return signal;
     frame->producer_fence = ingress_fence_.Get();
     frame->producer_value = ingress_submitted_;
-    frame->guides_fence = nullptr;
-    frame->guides_value = 0;
+    if (split_guides) {
+      const auto& guides = *frame->early_guides;
+      frame->motion.texture = guides.images[0].Get();
+      frame->motion.state = D3D12_RESOURCE_STATE_COMMON;
+      frame->motion.producer_fence = nullptr;
+      frame->motion.producer_value = 0;
+      frame->depth.texture = guides.images[1].Get();
+      frame->depth.state = D3D12_RESOURCE_STATE_COMMON;
+      frame->depth.producer_fence = nullptr;
+      frame->depth.producer_value = 0;
+    } else {
+      frame->guides_fence = nullptr;
+      frame->guides_value = 0;
+    }
     return S_OK;
   }
 

@@ -1361,12 +1361,15 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       stream.dlaa.output->preparation.Submit(native_queue);
     }
     temporal_backend::client::GuideSubmission::ReadPoint read_point;
+    const auto xefg_frames = xefg_interpolations.load(std::memory_order_relaxed);
+    const bool snapshot_for_xefg = virtual_view && early_guides && xefg_frames >= 2 && xefg_frames <= 3
+                                   && standalone_xefg_present_pacing.load(std::memory_order_relaxed);
     const bool submitted = stream.standalone_submission.Submit(native_queue, frame,
         {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
         nullptr, 0, nullptr, RequestedTemporalNvof(),
         (xefg && !virtual_view && !stream.temporal_media_source.associated ? &kStandaloneCameraShader : nullptr),
         (before_nr ? &edit : nullptr), RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, &read_point,
-        false, false, RequestedTemporalDepthPolicy());
+        false, false, RequestedTemporalDepthPolicy(), snapshot_for_xefg);
     if (submitted && before_nr && stream.dlaa.written
         && stream.standalone_guides.HasGuides(frame.source_generation, frame.source_sequence)) {
       stream.prepared_dlaa_amd_analysis = stream.standalone_guides.scene_edit_amd_analysis;
@@ -2170,6 +2173,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
         inputs->guides_value = estimated.value;
         inputs->depth.producer_fence = estimated.standalone_depth_fence.Get();
         inputs->depth.producer_value = estimated.standalone_depth_value;
+        inputs->early_guides = estimated.xefg_snapshot;
         inputs->estimate_reference_sequence = reference_sequence;
         if (shared_estimate) {
           inputs->shared_depth_policy = estimated.depth_policy;

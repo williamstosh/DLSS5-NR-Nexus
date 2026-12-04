@@ -11,13 +11,16 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <shared_mutex>
 
 #include "../../utils/directx.hpp"
 
 #include "output_framerate.hpp"
+#include "temporal/dev_xefg_stage_timing.hpp"
 #include "temporal/ffx_pacing_types.hpp"
+#include "temporal/standalone_xefg_guides.hpp"
 #include "temporal_backend_api.hpp"
 #include "temporal_dxgi.hpp"
 
@@ -478,6 +481,7 @@ struct Delivery {
   DepthBindingDx12 depth_binding = DepthBindingDx12::UNAVAILABLE;
   AmdAnalysisUse amd_analysis;
   AmdAnalysisUse scene_edit_amd_analysis;
+  std::shared_ptr<const standalone_xefg::EarlyGuides> xefg_snapshot;
 
   bool HasGuides(uint64_t generation, uint64_t sequence) const {
     return fence != nullptr && value != 0 && guides.source_generation == generation
@@ -539,6 +543,8 @@ struct GuideSubmission {
     uint64_t fence_value = 0, guide_value = 0, edit_value = 0;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> edit_allocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> edit_commands;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> xefg_snapshot_commands;
+    std::shared_ptr<standalone_xefg::EarlyGuides> xefg_snapshot;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> scene_motion_commands;
     std::shared_ptr<Dx12Context> scene_motion_source;
     OutputDx12 scene_motion;
@@ -680,6 +686,8 @@ struct GuideSubmission {
           || (slot->fence_value <= std::min(completed, signaled) && slot->SealDepth() && slot->DepthRetired()))) {
         slot->source.reset();
         slot->scene_motion_source.reset();
+        slot->xefg_snapshot_commands.Reset();
+        slot->xefg_snapshot.reset();
         slot->inputs = {};
         slot->input_fence.Reset();
         slot->pending_commit = {};
@@ -700,7 +708,7 @@ struct GuideSubmission {
               const Shader* camera = nullptr, const SceneEditDx12* edit = nullptr,
               AmdAnalysisSettings amd_settings = {}, const Shader* camera_depth_domain = nullptr,
               ReadPoint* read_point = nullptr, bool standalone_estimate = false, bool split_estimated_depth = false,
-              std::optional<DepthPolicy> depth_policy = std::nullopt) {
+              std::optional<DepthPolicy> depth_policy = std::nullopt, bool snapshot_for_xefg = false) {
     if (read_point != nullptr) *read_point = {};
     if (owner == nullptr || frame.color == nullptr || delivery == nullptr) return false;
     CollectRetired();
@@ -811,6 +819,20 @@ struct GuideSubmission {
     slot.ClearDepth();
     slot.guide_value = slot.edit_value = 0;
     slot.scene_motion_source.reset();
+    if (!snapshot_for_xefg) {
+      slot.xefg_snapshot_commands.Reset();
+      slot.xefg_snapshot.reset();
+    }
+    bool snapshot_available = snapshot_for_xefg && edit == nullptr && !confirmed_media && !body_only
+        && depth_policy.has_value() && frame.native_motion == nullptr && frame.native_depth == nullptr
+        && (slot.xefg_snapshot == nullptr || slot.xefg_snapshot.use_count() == 1);
+    if (snapshot_available && slot.xefg_snapshot == nullptr) {
+      try {
+        slot.xefg_snapshot = std::make_shared<standalone_xefg::EarlyGuides>();
+      } catch (const std::bad_alloc&) {
+        snapshot_available = false;
+      }
+    }
     if (FAILED(slot.allocator->Reset()) || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) return false;
     const auto desc = frame.color->GetDesc();
     const auto& current = delivery->context;
@@ -971,6 +993,93 @@ struct GuideSubmission {
         case DepthPolicy::INTERMITTENT: depth_binding = DepthBindingDx12::REPROJECTED_OR_PLANE; break;
       }
     }
+    std::shared_ptr<const standalone_xefg::EarlyGuides> xefg_snapshot;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    uint64_t xefg_snapshot_submit_qpc = 0;
+#endif
+    // The early turn precedes the color edit. Only seal a pair written on
+    // this queue, without extending its dependency to the depth lane or FG.
+    if (snapshot_available && adopted_policy.has_value() && !depth_ready && !slot.depth_done
+        && (motion_source == MotionSourceDx12::AMD_ESTIMATED || motion_source == MotionSourceDx12::NV_ESTIMATED)
+        && output.motion_ready && output.depth_ready && output.motion != nullptr && output.depth != nullptr
+        && frame.source_generation != 0 && frame.source_sequence != 0
+        && output.source_generation == frame.source_generation && output.source_sequence == frame.source_sequence
+        && output.width == desc.Width && output.height == desc.Height) {
+      const std::array originals{output.motion, output.depth};
+      const std::array formats{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16_FLOAT};
+      std::array descriptions{output.motion->GetDesc(), output.depth->GetDesc()};
+      const bool compatible = std::ranges::all_of(descriptions, [&](const auto& image) {
+        return image.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && image.Width == output.width
+            && image.Height == output.height && image.DepthOrArraySize == 1 && image.MipLevels == 1
+            && image.SampleDesc.Count == 1 && image.SampleDesc.Quality == 0;
+      });
+      if (compatible && descriptions[0].Format == formats[0] && descriptions[1].Format == formats[1]) {
+        auto& snapshot = *slot.xefg_snapshot;
+        constexpr auto read_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
+        bool images_ready = true;
+        for (size_t i = 0; i < descriptions.size(); ++i) {
+          auto& image = snapshot.images[i];
+          auto& shape = descriptions[i];
+          if (image != nullptr) {
+            const auto existing = image->GetDesc();
+            if (existing.Width == shape.Width && existing.Height == shape.Height && existing.Format == shape.Format) {
+              continue;
+            }
+          }
+          shape.Alignment = 0;
+          shape.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+          shape.Flags = D3D12_RESOURCE_FLAG_NONE;
+          if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &shape, D3D12_RESOURCE_STATE_COMMON,
+                                                     nullptr, IID_PPV_ARGS(image.ReleaseAndGetAddressOf())))) {
+            images_ready = false;
+            break;
+          }
+        }
+        if (images_ready) {
+          auto& commands = slot.xefg_snapshot_commands;
+          const auto opened = (commands != nullptr ? commands->Reset(slot.allocator.Get(), nullptr)
+              : device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(),
+                                          nullptr, IID_PPV_ARGS(&commands)));
+          if (SUCCEEDED(opened)) {
+            std::array<D3D12_RESOURCE_BARRIER, 4> barriers;
+            for (size_t i = 0; i < originals.size(); ++i) {
+              barriers[2 * i] = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                  .Transition = {originals[i], 0, read_state, D3D12_RESOURCE_STATE_COPY_SOURCE}};
+              barriers[2 * i + 1] = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                  .Transition = {snapshot.images[i].Get(), 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST}};
+            }
+            commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+            for (size_t i = 0; i < originals.size(); ++i) {
+              commands->CopyResource(snapshot.images[i].Get(), originals[i]);
+            }
+            for (auto& barrier : barriers) {
+              std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+            }
+            commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+            if (SUCCEEDED(commands->Close())) {
+              snapshot.originals = {originals[0], originals[1]};
+              snapshot.fence = fence;
+              snapshot.value = value;
+              snapshot.source_epoch = frame.source_generation;
+              snapshot.source_sequence = frame.source_sequence;
+#if defined(NR_NEXUS_DEV_CONTROL)
+              if (xefg_stage_timing::Enabled()) {
+                xefg_snapshot_submit_qpc = xefg_stage_timing::Qpc();
+              }
+#endif
+              ID3D12CommandList* copies[]{commands.Get()};
+              queue->ExecuteCommandLists(1, copies);
+              xefg_snapshot = slot.xefg_snapshot;
+            } else {
+              commands.Reset();
+            }
+          } else {
+            commands.Reset();
+          }
+        }
+      }
+    }
     // The model can enqueue after the guide list. Seal the actual SDK read
     // only now, using the ordered selection or the already recorded plane.
     const bool claimed_edit = edit != nullptr && (!depth_policy.has_value() || depth_binding != DepthBindingDx12::UNAVAILABLE)
@@ -1022,6 +1131,23 @@ struct GuideSubmission {
     delivery->scene_edit_amd_analysis = (slot.scene_motion_source != nullptr ? slot.scene_motion_amd_analysis : delivery->amd_analysis);
     delivery->fence = fence;
     delivery->value = submitted;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (xefg_snapshot_submit_qpc != 0 && xefg_snapshot != nullptr) {
+      TraceLoggingWrite(
+          xefg_stage_timing::Provider(), "StandaloneXeFGEarlyGuides", TraceLoggingLevel(5),
+          TraceLoggingUInt64(xefg_snapshot->source_epoch, "SourceEpoch"),
+          TraceLoggingUInt64(xefg_snapshot->source_sequence, "SourceSequence"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(xefg_snapshot->originals[0].Get()), "SourceMotion"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(xefg_snapshot->originals[1].Get()), "SourceDepth"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(xefg_snapshot->images[0].Get()), "Motion"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(xefg_snapshot->images[1].Get()), "Depth"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(xefg_snapshot->fence.Get()), "Fence"),
+          TraceLoggingUInt64(xefg_snapshot->value, "FenceValue"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue.Get()), "Queue"),
+          TraceLoggingUInt64(xefg_snapshot_submit_qpc, "SubmitQpc"));
+    }
+#endif
+    delivery->xefg_snapshot = std::move(xefg_snapshot);
     return true;
   }
 

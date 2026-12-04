@@ -1209,6 +1209,114 @@ inline int RunSnapshotDeadlineCase() {
   return 0;
 }
 
+inline int RunEarlyGuideOwnershipCase() {
+  struct GuideFixture : Fixture {
+    std::array<ID3D12Resource*, 2> tagged_guides{};
+  } fixture;
+  const auto check = [](bool passed, const char* message) {
+    if (!passed) std::printf("FAIL staged DX12 early guide ownership: %s\n", message);
+    return passed;
+  };
+
+  Fixture::active = &fixture;
+  constexpr DXGI_SWAP_CHAIN_DESC1 description{
+      .Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+      .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
+      .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+  constexpr D3D12_COMMAND_QUEUE_DESC queue_description{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+  if (!check(SUCCEEDED(fixture.InitializeFixture(description))
+                 && SUCCEEDED(fixture.graphics_device->CreateCommandQueue(&queue_description,
+                                                                          IID_PPV_ARGS(&fixture.generation_queue))),
+             "WARP application and SDK queues initialize")) return 1;
+  fixture.runtime->image_state = sdk::compatibility::State::ENABLED;
+  fixture.runtime->xefgSwapChainD3D12TagFrameResource = +[](xefg_swapchain_handle_t handle, ID3D12CommandList* commands,
+                                                          uint32_t, const xefg_swapchain_d3d12_resource_data_t* tag) {
+    auto& capture = static_cast<GuideFixture&>(*reinterpret_cast<cases::Mock*>(handle));
+    if (tag->type == XEFG_SWAPCHAIN_RES_MOTION_VECTOR || tag->type == XEFG_SWAPCHAIN_RES_DEPTH) {
+      if (commands == nullptr || tag->validity != XEFG_SWAPCHAIN_RV_ONLY_NOW) {
+        return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+      }
+      capture.tagged_guides[tag->type == XEFG_SWAPCHAIN_RES_MOTION_VECTOR ? 0 : 1] = tag->pResource;
+    }
+    return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  };
+
+  sdk::EarlyGuides guides{.originals = {fixture.motion_texture, fixture.depth_texture},
+                          .fence = fixture.application_progress, .value = 1, .source_epoch = 1};
+  const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+  // Half-resolution guides reach the SDK without dilation masking their texture identity.
+  for (size_t index = 0; index < guides.images.size(); ++index) {
+    auto shape = guides.originals[index]->GetDesc();
+    if (!check(SUCCEEDED(fixture.graphics_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &shape,
+                   D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&guides.images[index]))),
+               "the early pack supplies distinct private M/D textures")) return 1;
+  }
+  // Both values are available so a mismatched value tests identity without stalling the queue.
+  if (!check(SUCCEEDED(fixture.application_queue->Signal(guides.fence.Get(), guides.value + 1)),
+             "the application queue signals the guide input fence")) return 1;
+
+  sdk::Window window;
+  if (!check(window.Initialize({.runtime = fixture.runtime, .queue = fixture.generation_queue.Get(),
+                 .factory = fixture.factory.Get(), .window = reinterpret_cast<HWND>(&fixture), .description = description,
+                 .maximum_interpolations = 3, .settings = {.interpolations = 3}, .create_paced_output = &Fixture::CreatePhysical,
+                 .managed_handoff = true, .application_queue = fixture.application_queue.Get()}) == XEFG_SWAPCHAIN_RESULT_SUCCESS
+                 && window.StagedPresenter() != nullptr,
+             "the real Window uses the staged high-multiplier path")) return 1;
+
+  enum class GuideCase { MATCH, WRONG_SEQUENCE, WRONG_ORIGINAL, WRONG_VALUE };
+  constexpr std::array guide_cases{
+      std::pair{GuideCase::MATCH, "matching source and fence tag the two early images"},
+      std::pair{GuideCase::WRONG_SEQUENCE, "a different source tags the normal ingress copies"},
+      std::pair{GuideCase::WRONG_ORIGINAL, "a different original texture tags the normal ingress copies"},
+      std::pair{GuideCase::WRONG_VALUE, "a different guide fence value tags the normal ingress copies"}};
+  const auto release_gate = [&](ID3D12Fence* fence) { fence->Signal(static_cast<uint64_t>(guide_cases.size())); };
+  const std::unique_ptr<ID3D12Fence, decltype(release_gate)> gate_scope(fixture.block_old.Get(), release_gate);
+  ID3D12Fence* base_read_fence = nullptr;
+  uint64_t base_read_value = 0;
+  uint32_t sequence = 0;
+  for (const auto& [test_case, expected] : guide_cases) {
+    ++sequence;
+    auto early = std::make_shared<sdk::EarlyGuides>(guides);
+    early->source_sequence = sequence;
+    if (test_case == GuideCase::WRONG_SEQUENCE) ++early->source_sequence;
+    if (test_case == GuideCase::WRONG_ORIGINAL) early->originals[1] = guides.images[1];
+    if (test_case == GuideCase::WRONG_VALUE) ++early->value;
+    const sdk::Frame frame{.base = {.texture = fixture.backbuffers.back().Get(), .state = D3D12_RESOURCE_STATE_PRESENT},
+        .motion = {.texture = fixture.motion_texture.Get()}, .depth = {.texture = fixture.depth_texture.Get()},
+        .source_epoch = guides.source_epoch, .source_sequence = sequence, .color_version = sequence, .present_id = sequence,
+        .camera_valid = true, .do_not_wait = true, .guides_fence = guides.fence.Get(), .guides_value = guides.value,
+        .early_guides = early};
+
+    fixture.tagged_guides = {};
+    sdk::Receipt receipt;
+    if (!check(SUCCEEDED(fixture.generation_queue->Wait(fixture.block_old.Get(), sequence))
+                   && window.Prepare(frame, &receipt) == XEFG_SWAPCHAIN_RESULT_SUCCESS
+                   && receipt.prepare_result == S_OK && receipt.resources_tagged && receipt.interpolation_enabled,
+               "production Prepare reaches SDK resource tagging")) return 1;
+    for (size_t index = 0; index < fixture.tagged_guides.size(); ++index) {
+      auto* tagged = fixture.tagged_guides[index];
+      auto* original = guides.originals[index].Get();
+      if (!check(tagged != nullptr && tagged != original && tagged->GetDesc().Format == original->GetDesc().Format
+                     && (tagged == guides.images[index].Get()) == (test_case == GuideCase::MATCH), expected)) return 1;
+    }
+
+    if (!check(receipt.color_read_submitted && receipt.first_read_fence != nullptr
+                   && receipt.first_read_fence != guides.fence.Get()
+                   && (base_read_fence == nullptr || receipt.first_read_fence == base_read_fence)
+                   && receipt.first_read_value > base_read_value
+                   && Await([&] { return receipt.first_read_fence->GetCompletedValue() == receipt.first_read_value; }),
+               "B first-read stays on the ingress fence while the SDK queue is held")) return 1;
+    base_read_fence = receipt.first_read_fence;
+    base_read_value = receipt.first_read_value;
+    if (!check(SUCCEEDED(fixture.generation_queue->Signal(fixture.old_progress.Get(), sequence))
+                   && SUCCEEDED(fixture.block_old->Signal(sequence))
+                   && Await([&] { return fixture.old_progress->GetCompletedValue() == sequence; })
+                   && window.CancelPending() == XEFG_SWAPCHAIN_RESULT_SUCCESS,
+               "the tested slot retires before reuse")) return 1;
+  }
+  return 0;
+}
+
 inline int Run() {
   const int capacity = RunCase(false);
   const int pending_interpolation = RunCase(true);
@@ -1225,6 +1333,10 @@ inline int Run() {
   const int paced_3x = RunPacedReceptionCase(3, 2);
   const int paced_4x = RunPacedReceptionCase(4, 3);
   const int snapshot_deadline = RunSnapshotDeadlineCase();
+  const int early_guides = RunEarlyGuideOwnershipCase();
+  if (early_guides == 0) {
+    std::puts("PASS staged DX12 early guide ownership evidence=WARP+MOCK");
+  }
   if (snapshot_deadline == 0) {
     std::puts("PASS staged DX12 snapshot deadline evidence=WARP+MOCK");
   }
@@ -1243,6 +1355,6 @@ inline int Run() {
   }
   return (capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
           && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0
-          && paced_3x == 0 && paced_4x == 0 && snapshot_deadline == 0 ? 0 : 1);
+          && paced_3x == 0 && paced_4x == 0 && snapshot_deadline == 0 && early_guides == 0 ? 0 : 1);
 }
 }  // namespace standalone_xefg_handoff_cases
