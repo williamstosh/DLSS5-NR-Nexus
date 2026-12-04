@@ -89,7 +89,8 @@ struct DeviceCreation {
         return reinterpret_cast<const VkPhysicalDeviceVulkan14Features*>(node)->maintenance5 == VK_TRUE;
       }
       if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES) {
-        return reinterpret_cast<const VkPhysicalDeviceMaintenance5Features*>(node)->maintenance5 == VK_TRUE;
+        return reinterpret_cast<const VkPhysicalDeviceMaintenance5Features*>(node)->maintenance5 == VK_TRUE
+            && std::ranges::find(extensions, VK_KHR_MAINTENANCE_5_EXTENSION_NAME) != extensions.end();
       }
     }
     return false;
