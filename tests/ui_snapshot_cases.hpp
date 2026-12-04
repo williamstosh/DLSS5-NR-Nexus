@@ -47,6 +47,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                            .action = "frame-generation-f11", .language = language});
       scenarios.push_back({.id = "motion-estimator" + suffix, .action = "motion-estimator", .language = language,
                            .width = (language == 14 ? 665.f : 760.f), .font = 24.f});
+      scenarios.push_back({.id = "amd-flow-feedback" + suffix, .action = "amd-flow-feedback", .language = language,
+                           .width = 480.f});
     }
     scenarios.push_back({.id = "updates-available-en", .page = 3, .action = "updates-available",
                          .language = 1, .width = 450.f});
@@ -382,6 +384,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const bool fg_panel_snapshot = scenario.action == "frame-generation-restart";
     const bool fg_monitor_snapshot = scenario.action == "frame-generation-f11";
     const bool fg_motion_snapshot = scenario.action == "motion-estimator";
+    const bool amd_flow_snapshot = scenario.action == "amd-flow-feedback";
+    namespace temporal_client = renodx::addons::dlss5::temporal_backend::client;
+    std::shared_ptr<temporal_client::Module> saved_amd_flow_module;
     update::Snapshot update_evidence;
     if (updates_snapshot) {
       update_evidence.addon_directory = LR"(C:\Example Game\Addons)";
@@ -483,13 +488,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     constexpr std::array fg_settings{&runtime::kSetIndependentFg, &runtime::kSetIndependentDxgiBackend,
                                      &runtime::kSetMotionEstimator, &runtime::kSetNvofInputWidth,
                                      &runtime::kSetNvofAnalysisSize, &runtime::kSetNvofSourcePercent,
-                                     &runtime::kSetMissingDepthPolicy, &runtime::kSetTemporalGuideEstimation};
+                                     &runtime::kSetMissingDepthPolicy, &runtime::kSetTemporalGuideEstimation,
+                                     &runtime::kSetAmdFlowRefinement};
+    const size_t fg_setting_count = fg_settings.size() - (amd_flow_snapshot ? 0 : 1);
     const bool nvof_requested = fg_panel_snapshot && scenario.language == 1;
     const std::array requested_fg_settings{1.f, 0.f, (nvof_requested ? 1.f : 0.f), 960.f, 0.f, 50.f,
-                                          runtime::kSetMissingDepthPolicy.fallback, (fg_panel_snapshot ? 0.f : 1.f)};
+                                          runtime::kSetMissingDepthPolicy.fallback, (fg_panel_snapshot ? 0.f : 1.f), 0.f};
     std::array<float, fg_settings.size()> saved_fg_settings{};
     std::array<std::array<char, 32>, fg_settings.size()> saved_fg_ini{};
-    if (fg_panel_snapshot || fg_monitor_snapshot || fg_motion_snapshot) {
+    if (fg_panel_snapshot || fg_monitor_snapshot || fg_motion_snapshot || amd_flow_snapshot) {
       check(wait_for_fg_disk(), "wait for the prior snapshot's settings reader");
       {
         std::shared_lock lock(runtime::independent_fg_saved.mutex);
@@ -499,7 +506,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         saved_fg_disk_check_ns = runtime::independent_fg_saved.next_disk_check_ns.load();
         saved_fg_disk_observed = runtime::independent_fg_saved.initial_disk_observed;
       }
-      for (size_t index = 0; index < fg_settings.size(); ++index) {
+      for (size_t index = 0; index < fg_setting_count; ++index) {
         const auto* setting = fg_settings[index];
         saved_fg_settings[index] = setting->Get();
         auto& value = saved_fg_ini[index];
@@ -526,7 +533,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         stream.temporal_fg_ui = {.current_output = true, .owner = fg_panel::Owner::NEXUS_FSR,
                                  .availability = fg_panel::Availability::ATTACHED,
                                  .installed_engine = fg_panel::Engine::AMD_FSR, .enabled = true};
-        if (fg_motion_snapshot) {
+        if (fg_motion_snapshot || amd_flow_snapshot) {
           namespace temporal = renodx::addons::dlss5::temporal_backend;
           // The active grid requires a current guide receipt. No GPU work is submitted.
           struct MotionReceiptFence final : ID3D12Fence {
@@ -553,9 +560,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           delivery.fence.Attach(new MotionReceiptFence);
           delivery.value = 1;
           delivery.guides = {.result = temporal::Result::READY, .source_generation = 1, .source_sequence = 1, .motion_ready = true};
-          delivery.motion_source = temporal::MotionSourceDx12::NV_ESTIMATED;
-          delivery.nvof = {.result = temporal::Result::READY};
-          delivery.nvof_settings = {.supported_grids = 4 | 2 | 1, .initialized_grid = 4, .input = {960, 544}};
+          if (amd_flow_snapshot) {
+            delivery.motion_source = temporal::MotionSourceDx12::AMD_ESTIMATED;
+            delivery.amd_analysis = {.grid = {960, 544}, .x = 8, .y = 16, .width = 1904, .height = 1048};
+          } else {
+            delivery.motion_source = temporal::MotionSourceDx12::NV_ESTIMATED;
+            delivery.nvof = {.result = temporal::Result::READY};
+            delivery.nvof_settings = {.supported_grids = 4 | 2 | 1, .initialized_grid = 4, .input = {960, 544}};
+          }
         }
       }
       if (fg_monitor_snapshot) {
@@ -908,7 +920,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const bool long_page = scenario.action == "expanded" || scenario.action == "collapsed"
         || scenario.action == "pass-independent" || scenario.action == "pass-first" || scenario.action == "doc-default"
         || cross_stage || scenario.action == "gpu-pass-diagnostics" || scenario.action == "gpu-comparison"
-        || round_seven || edit_reuse_snapshot || fg_motion_snapshot || scenario.action == "adaptive-resolution"
+        || round_seven || edit_reuse_snapshot || fg_motion_snapshot || amd_flow_snapshot
+        || scenario.action == "adaptive-resolution"
         || (scenario.action.starts_with("r2-") && scenario.action != "r2-reset-confirm");
     if (scenario.action == "cross-stage-resolution" || same_stage_resolution) {
       check(items.contains(find("##pass_resolution_scale").id), "independent pass resolution slider is drawn");
@@ -999,7 +1012,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(fitted && settings->Scroll.y <= 1.f, "full-height snapshot did not settle without scrolling");
       check(settings->DC.CursorMaxPos.y <= settings->InnerRect.Max.y + 1.f, "snapshot bottom controls are clipped");
     };
-    if (long_page && !fg_motion_snapshot) {
+    if (long_page && !fg_motion_snapshot && !amd_flow_snapshot) {
       fit_settings_page();
       unsigned fold_count = 0;
       for (const auto& [id, item] : items) {
@@ -1366,6 +1379,132 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                             ImVec2(settings->InnerClipRect.Max.x, (std::max)(hints_label.rect.Max.y, hints.rect.Max.y)));
       interaction = "production Quality motion controls, actual estimator and size selection, isolated INI readback; "
                     "synthetic NVOF active grid";
+    } else if (amd_flow_snapshot) {
+      namespace temporal = renodx::addons::dlss5::temporal_backend;
+      using Refinement = temporal::AmdFlowRefinement;
+      using Fallback = temporal::AmdFlowFallback;
+      using WriteStatus = temporal::AmdFlowWriteStatus;
+      using Completion = temporal::AmdFlowCompletionState;
+      fit_settings_page();
+      choose_setting(settings, runtime::kSetAmdFlowRefinement, "High quality");
+      io.AddMousePosEvent(-100.f, -100.f);
+
+      constexpr uint64_t limited_product = 1, pending_product = 2;
+      auto module = std::make_shared<temporal::client::Module>();
+      module->query_amd_flow_completion = +[](uint64_t product_id, temporal::AmdFlowCompletionDx12*) noexcept {
+        return (product_id == pending_product ? Completion::PENDING : Completion::UNAVAILABLE);
+      };
+      module->query_amd_flow_local_completion = +[](uint64_t product_id, temporal::AmdFlowLocalCompletionV1Dx12* result) noexcept {
+        if (product_id == pending_product) return Completion::PENDING;
+        if (product_id != limited_product) return Completion::UNAVAILABLE;
+        *result = {.completion = {.actual = Refinement::HIGH, .write_status = WriteStatus::WRITTEN},
+                   .work = {.requested_taps = 190, .requested_revisits = 29,
+                            .local_flags = temporal::AmdFlowLocalWorkDx12::TAPS_LIMIT
+                                | temporal::AmdFlowLocalWorkDx12::REVISITS_LIMIT,
+                            .admitted_taps = 128, .admitted_revisits = 19, .executed_revisits = 11,
+                            .motion_writes = 1, .available = true}};
+        return Completion::COMPLETE;
+      };
+      {
+        std::unique_lock lock(temporal::client::modules.mutex);
+        saved_amd_flow_module = std::exchange(temporal::client::modules.current, std::move(module));
+      }
+      const auto stream_key = reinterpret_cast<const void*>(fg_runtime->output.swapchain);
+      const auto* size_reason = ui::Tr("Requested analysis grid unavailable");
+      const auto text_matches = [&](const auto& text, std::string_view value) {
+        return text.window == settings && text.text == value;
+      };
+      const auto shows_visible_row = [&](std::string_view value) {
+        return std::ranges::any_of(rendered_text, [&](const auto& text) {
+          return text_matches(text, value) && settings->InnerClipRect.Contains(text.rect);
+        });
+      };
+      const auto check_feedback = [&](temporal::AmdFlowReceiptDx12 receipt, const char* english, const char* chinese) {
+        {
+          renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+          auto& analysis = runtime::present_streams.at(stream_key).temporal_delivery.amd_analysis;
+          receipt.requested = Refinement::HIGH;
+          receipt.source_generation = receipt.source_sequence = 1;
+          receipt.grid = analysis.grid;
+          analysis.refinement = receipt;
+        }
+        fit_settings_page();
+        const char* expected = (scenario.language == 14 ? chinese : english);
+        for (const char* key : {"High quality active", "Standard refinement active", "Preparing high quality",
+                                "Pending confirmation"}) {
+          const auto count = std::ranges::count_if(rendered_text, [&](const auto& text) {
+            return text_matches(text, ui::Tr(key));
+          });
+          check(count == (std::string_view(key) == english ? 1 : 0), "show only the AMD receipt's actual status");
+        }
+        const auto status = std::ranges::find_if(rendered_text, [&](const auto& text) { return text_matches(text, expected); });
+        check(status != rendered_text.end() && settings->InnerClipRect.Contains(status->rect), expected);
+        const auto grid = std::ranges::find_if(rendered_text, [&](const auto& text) {
+          return text_matches(text, ui::Tr("AMD analysis grid"));
+        });
+        check(grid != rendered_text.end() && settings->InnerClipRect.Contains(grid->rect),
+              "the AMD analysis grid remains visible");
+        check(std::ranges::none_of(rendered_text, [&](const auto& text) {
+          return text_matches(text, "%u × %u (+%u, +%u)") || text_matches(text, size_reason);
+        }), "the Quality page keeps crop dimensions and the grid fallback reason out of its status rows");
+        for (const char* key : {"Active source area", "Local search limited", "Local contour refinement limited",
+                                "Local sampling limited", "Local revisits limited", "Local refinement details unconfirmed"}) {
+          check(std::ranges::none_of(rendered_text, [&](const auto& text) { return text_matches(text, ui::Tr(key)); }),
+                "the Quality page hides AMD crop details and local limits");
+        }
+        check(runtime::kSetAmdFlowRefinement.Get() == static_cast<float>(Refinement::HIGH)
+                  && runtime::ReadPresentRestoreRaw(runtime::kSetAmdFlowRefinement.key) == "1",
+              "AMD receipt changes preserve the selected and saved High quality setting");
+        motion_bounds = ImRect(ImVec2(settings->InnerClipRect.Min.x, grid->rect.Min.y),
+                              ImVec2(settings->InnerClipRect.Max.x, status->rect.Max.y));
+        return status->rect.GetCenter();
+      };
+      check_feedback({.actual = Refinement::STANDARD, .fallback = Fallback::WORK_BUDGET, .write_status = WriteStatus::WRITTEN},
+                     "Standard refinement active", "常规细化已生效");
+      check_feedback({.actual = Refinement::STANDARD, .fallback = Fallback::SHADERS_PREPARING,
+                      .write_status = WriteStatus::WRITTEN}, "Preparing high quality", "正在准备高质量");
+      check_feedback({.actual = Refinement::PENDING, .product_id = pending_product}, "Pending confirmation", "待确认");
+      const ImVec2 size_status = check_feedback({.actual = Refinement::HIGH, .fallback = Fallback::ANALYSIS_UNAVAILABLE,
+                                               .write_status = WriteStatus::WRITTEN, .product_id = limited_product},
+                                              "High quality active", "高质量已生效");
+      check(std::ranges::find(tooltip_text, size_reason) == tooltip_text.end(), "the grid fallback tooltip requires hover");
+      io.AddMousePosEvent(size_status.x, size_status.y);
+      for (int tick = 0; tick < 40; ++tick) frame();
+      check(std::ranges::find(tooltip_text, size_reason) != tooltip_text.end(), "hover explains the active AMD grid fallback");
+      io.AddMousePosEvent(-100.f, -100.f);
+
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& stream = runtime::present_streams.at(stream_key);
+        stream.temporal_fg_motion = {.source = temporal::MotionSourceDx12::AMD_ESTIMATED,
+                                     .observed_ns = runtime::SteadyNowNs(),
+                                     .configuration = runtime::configuration_generation.load(),
+                                     .amd_analysis = stream.temporal_delivery.amd_analysis};
+      }
+      frame();
+      const std::string consumer_row = std::string(ui::Tr("Independent frame generation")) + ": "
+          + ui::Tr("AMD FidelityFX") + " (" + ui::Tr("High quality active") + ")";
+      check(shows_visible_row(consumer_row), "the independent FG owner shows its consumed high-quality AMD motion");
+      check(std::ranges::none_of(rendered_text, [&](const auto& text) {
+        return text_matches(text, ui::Tr("AMD optical flow output")) || text_matches(text, ui::Tr("High quality active"));
+      }), "the FG consumer row replaces the standalone AMD output status");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        runtime::present_streams.at(stream_key).temporal_fg_motion = {};
+      }
+
+      runtime::ui_menu_page = static_cast<int>(fg_panel::Page::DIAGNOSTICS);
+      fit_settings_page();
+      check(shows_visible_row(size_reason), "Diagnostics lists the AMD analysis grid fallback reason");
+      check(shows_visible_row(std::string(ui::Tr("Guide samples reserved / requested")) + ": 128 / 190"),
+            "Diagnostics shows reserved and requested guide sample counts");
+      check(shows_visible_row(std::string(ui::Tr("Guide revisits executed / requested")) + ": 11 / 29"),
+            "Diagnostics shows executed and requested guide revisit counts");
+      runtime::ui_menu_page = scenario.page;
+      check_feedback({.actual = Refinement::HIGH, .write_status = WriteStatus::WRITTEN, .product_id = limited_product},
+                     "High quality active", "高质量已生效");
+      interaction = "production Quality page with High quality selected and synthetic AMD motion receipts; "
+                    "capture shows the confirmed High quality result of a locally limited receipt";
     } else if (fg_monitor_snapshot) {
       const auto* monitor = ImGui::FindWindowByName("###nr_runtime_monitor");
       const auto& inputs = runtime::monitor_snapshot.monitor;
@@ -2045,6 +2184,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       regions["fg_switch"] = {toggle.rect.Min.x, toggle.rect.Min.y, toggle.rect.Max.x, toggle.rect.Max.y};
     } else if (fg_motion_snapshot) {
       regions["motion_settings"] = {motion_bounds.Min.x, motion_bounds.Min.y, motion_bounds.Max.x, motion_bounds.Max.y};
+    } else if (amd_flow_snapshot) {
+      regions["amd_flow_feedback"] = {motion_bounds.Min.x, motion_bounds.Min.y, motion_bounds.Max.x, motion_bounds.Max.y};
     } else if (fg_monitor_snapshot) {
       const auto* monitor = ImGui::FindWindowByName("###nr_runtime_monitor");
       check(monitor != nullptr && monitor->Active, "passive F11 remains visible in the captured frame");
@@ -2178,6 +2319,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     } else if (fg_motion_snapshot) {
       entry["checks"]["motion_choice_order_and_ini"] = true;
       entry["checks"]["unclipped_motion_labels"] = true;
+    } else if (amd_flow_snapshot) {
+      entry["checks"]["amd_flow_quality_status"] = true;
+      entry["checks"]["amd_flow_consumer_and_diagnostics"] = true;
     } else if (fg_monitor_snapshot) {
       entry["checks"]["base_fps_without_display_claim"] = true;
       entry["checks"]["accepted_rate_pending"] = true;
@@ -2218,7 +2362,6 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     registry["captures"].push_back(entry);
     if (fg_monitor_snapshot && scenario.language == 1) {
       // Use the same production overlay fixture after capturing the AMD warm-up state.
-      namespace temporal_client = renodx::addons::dlss5::temporal_backend::client;
       static struct {
         IDXGISwapChain4* frontend = nullptr;
         HWND window = nullptr;
@@ -2324,13 +2467,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     hud_fixture = false;
     independent_hud_fixture = false;
     overlay_runtime_fixture = nullptr;
+    if (amd_flow_snapshot) {
+      std::unique_lock lock(temporal_client::modules.mutex);
+      temporal_client::modules.current = std::move(saved_amd_flow_module);
+    }
     if (fg_runtime) {
       check(wait_for_fg_disk(), "settle the settings reader before restoring snapshot inputs");
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
         runtime::present_streams.erase(reinterpret_cast<const void*>(fg_runtime->output.swapchain));
       }
-      for (size_t index = 0; index < fg_settings.size(); ++index) {
+      for (size_t index = 0; index < fg_setting_count; ++index) {
         const auto* setting = fg_settings[index];
         setting->Store(saved_fg_settings[index]);
         const auto& value = saved_fg_ini[index];

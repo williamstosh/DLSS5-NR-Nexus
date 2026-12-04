@@ -33984,7 +33984,24 @@ inline MotionEstimatorObservation ObserveMotionEstimator(reshade::api::effect_ru
 
 inline constexpr const char* kAmdFlowRefinementLabels[] = {"Standard refinement", "High quality"};
 
-inline void DrawAmdFlowReceipt(temporal_backend::AmdFlowReceiptDx12 flow) {
+inline const char* AmdFlowOutputLabel(const temporal_backend::AmdFlowReceiptDx12& flow) {
+  using temporal_backend::AmdFlowFallback;
+  using temporal_backend::AmdFlowRefinement;
+  using temporal_backend::AmdFlowWriteStatus;
+  if (flow.write_status == AmdFlowWriteStatus::SCENE_CHANGE) return "Scene change protection";
+  if (flow.write_status == AmdFlowWriteStatus::WARMING) return "Warming up AMD optical flow";
+  if (flow.write_status == AmdFlowWriteStatus::WRITTEN && flow.actual == AmdFlowRefinement::HIGH) {
+    return "High quality active";
+  }
+  if (flow.fallback == AmdFlowFallback::SHADERS_PREPARING) return "Preparing high quality";
+  if (flow.write_status == AmdFlowWriteStatus::WRITTEN && flow.actual == AmdFlowRefinement::STANDARD) {
+    return "Standard refinement active";
+  }
+  return flow.actual == AmdFlowRefinement::PENDING ? "Pending confirmation" : "Unconfirmed";
+}
+
+inline void DrawAmdFlowReceipt(temporal_backend::AmdFlowReceiptDx12 flow, const char* consumer = nullptr,
+                               bool diagnostics = false) {
   using temporal_backend::AmdFlowFallback;
   using temporal_backend::AmdFlowLocalWorkDx12;
   using temporal_backend::AmdFlowRefinement;
@@ -33992,21 +34009,16 @@ inline void DrawAmdFlowReceipt(temporal_backend::AmdFlowReceiptDx12 flow) {
   using temporal_backend::client::AmdFlowLocalObservation;
   AmdFlowLocalWorkDx12 work;
   const auto local = temporal_backend::client::RefreshAmdFlowReceipt(&flow, &work);
-  const char* status = "Motion write unconfirmed";
-  switch (flow.write_status) {
-    case AmdFlowWriteStatus::UNKNOWN: break;
-    case AmdFlowWriteStatus::WARMING: status = "Warming up AMD optical flow"; break;
-    case AmdFlowWriteStatus::SCENE_CHANGE: status = "Scene change protection"; break;
-    case AmdFlowWriteStatus::WRITTEN:
-      status = "Motion vectors written";
-      if (local == AmdFlowLocalObservation::CONFIRMED && work.motion_writes == 0) {
-        status = (work.confidence_only_writes != 0 ? "Only motion confidence was refined" : "This frame used the base result");
-      }
-      break;
+  const auto* status = ui::Tr(AmdFlowOutputLabel(flow));
+  if (consumer != nullptr) {
+    ImGui::TextWrapped("%s: %s (%s)", ui::Tr(consumer), ui::Tr("AMD FidelityFX"), status);
+  } else {
+    ImGui::TextWrapped("%s", status);
   }
   const char* fallback = nullptr;
   switch (flow.fallback) {
-    case AmdFlowFallback::NONE: break;
+    case AmdFlowFallback::NONE:
+    case AmdFlowFallback::SHADERS_PREPARING: break;
     case AmdFlowFallback::COMPANION_UNAVAILABLE: fallback = "Companion update required"; break;
     case AmdFlowFallback::UNSUPPORTED_GEOMETRY: fallback = "Analysis area unsupported for refinement"; break;
     case AmdFlowFallback::WORK_BUDGET: fallback = "Refinement work budget exceeded"; break;
@@ -34014,23 +34026,26 @@ inline void DrawAmdFlowReceipt(temporal_backend::AmdFlowReceiptDx12 flow) {
     case AmdFlowFallback::RESOURCES_UNAVAILABLE: fallback = "High-quality resources unavailable"; break;
     case AmdFlowFallback::ANALYSIS_UNAVAILABLE: fallback = "Requested analysis grid unavailable"; break;
     case AmdFlowFallback::SOURCE_CHANGED: fallback = "Source area or domain changed"; break;
-    case AmdFlowFallback::SHADERS_PREPARING: fallback = "Preparing high-quality shaders"; break;
   }
-  const bool actual_pending = flow.actual == AmdFlowRefinement::PENDING;
-  const bool actual_unconfirmed = flow.actual == AmdFlowRefinement::UNCONFIRMED;
-  const char* actual = (actual_pending ? "Pending confirmation"
-      : actual_unconfirmed ? "Unconfirmed" : kAmdFlowRefinementLabels[flow.actual == AmdFlowRefinement::HIGH]);
-  ImGui::TextWrapped("%s: %s / %s: %s", ui::Tr("Requested"),
-      ui::Tr(kAmdFlowRefinementLabels[flow.requested == AmdFlowRefinement::HIGH]),
-      ui::Tr(actual_pending || actual_unconfirmed || flow.write_status == AmdFlowWriteStatus::WRITTEN
-                 ? "Actual algorithm" : "Selected algorithm"),
-      ui::Tr(actual));
-  if (fallback != nullptr) {
-    ImGui::TextWrapped("%s · %s", ui::Tr(status), ui::Tr(fallback));
-  } else {
-    ImGui::TextWrapped("%s", ui::Tr(status));
+  if (!diagnostics) {
+    if (consumer != nullptr && flow.grid.width != 0) {
+      ui::ItemTooltip("%s: %u × %u%s%s", ui::Tr("AMD analysis grid"), flow.grid.width, flow.grid.height,
+                      fallback != nullptr ? "\n" : "", fallback != nullptr ? ui::Tr(fallback) : "");
+    } else if (fallback != nullptr) {
+      ui::ItemTooltip("%s", ui::Tr(fallback));
+    }
+    return;
   }
+  if (fallback != nullptr) ImGui::TextWrapped("%s", ui::Tr(fallback));
   if (local == AmdFlowLocalObservation::CONFIRMED && flow.write_status == AmdFlowWriteStatus::WRITTEN) {
+    if (work.motion_writes == 0) {
+      ImGui::TextWrapped("%s", ui::Tr(work.confidence_only_writes != 0
+          ? "Only motion confidence was refined" : "This frame used the base result"));
+    }
+    ImGui::TextWrapped("%s: %u / %u", ui::Tr("Guide samples reserved / requested"),
+                       work.admitted_taps, work.requested_taps);
+    ImGui::TextWrapped("%s: %u / %u", ui::Tr("Guide revisits executed / requested"),
+                       work.executed_revisits, work.requested_revisits);
     if (work.restart_admitted < work.restart_requests) {
       ImGui::TextWrapped("%s", ui::Tr("Local search limited"));
     }
@@ -34051,7 +34066,7 @@ inline void DrawAmdFlowReceipt(temporal_backend::AmdFlowReceiptDx12 flow) {
   }
 }
 
-inline void DrawMotionEstimatorObservation(const MotionEstimatorObservation& observation, bool nvof_selected) {
+inline bool DrawMotionEstimatorObservation(const MotionEstimatorObservation& observation, bool nvof_selected) {
   using temporal_backend::AmdFlowRefinement;
   using temporal_backend::MotionSourceDx12;
   const auto source_label = [](std::optional<MotionSourceDx12> motion) {
@@ -34063,12 +34078,13 @@ inline void DrawMotionEstimatorObservation(const MotionEstimatorObservation& obs
       default: return "Not used";
     }
   };
+  bool shown_amd_refinement = false;
   const auto draw_source = [&](const char* consumer, std::optional<MotionSourceDx12> motion,
                                const temporal_backend::AmdAnalysisUse& amd) {
     if (motion == MotionSourceDx12::AMD_ESTIMATED && amd.grid.width != 0
         && amd.refinement.requested == AmdFlowRefinement::HIGH) {
-      ImGui::TextWrapped("%s: %s · %u × %u", ui::Tr(consumer), ui::Tr(source_label(motion)), amd.grid.width, amd.grid.height);
-      DrawAmdFlowReceipt(amd.refinement);
+      DrawAmdFlowReceipt(amd.refinement, consumer);
+      shown_amd_refinement = true;
     } else {
       ImGui::TextWrapped("%s: %s", ui::Tr(consumer), ui::Tr(source_label(motion)));
     }
@@ -34087,9 +34103,9 @@ inline void DrawMotionEstimatorObservation(const MotionEstimatorObservation& obs
     draw_source("Independent frame generation", observation.fg_source, observation.fg_amd);
   }
   if (external_hq) {
-    ImGui::TextWrapped("%s", ui::Tr("External frame input submitted; consumption and display unconfirmed"));
-    ImGui::TextWrapped("%s · %u × %u", ui::Tr("AMD optical flow output"), external.grid.width, external.grid.height);
-    DrawAmdFlowReceipt(external.refinement);
+    // This receipt describes the submitted motion input for the external provider.
+    DrawAmdFlowReceipt(external.refinement, "External FFX input");
+    shown_amd_refinement = true;
   }
   if (dlaa && observation.dlaa_amd.grid.width != 0) {
     draw_source("DLAA (Estimated Motion)", MotionSourceDx12::AMD_ESTIMATED, observation.dlaa_amd);
@@ -34104,28 +34120,32 @@ inline void DrawMotionEstimatorObservation(const MotionEstimatorObservation& obs
         ? "Waiting for NVIDIA Optical Flow" : "NVIDIA Optical Flow unavailable");
     ui::ItemTooltip("%s\n%s", ui::Tr(fallback), observation.nvof_reason.c_str());
   }
+  return shown_amd_refinement;
 }
 
-inline void DrawAmdMotionAnalysis(const temporal_backend::AmdAnalysisUse& amd) {
+inline void DrawAmdMotionAnalysis(const temporal_backend::AmdAnalysisUse& amd, bool show_status = true,
+                                  bool diagnostics = false) {
   using temporal_backend::AmdFlowRefinement;
   const auto& flow = amd.refinement;
   const bool high_selected = motion_estimator.load(std::memory_order_relaxed) == 0
       && amd_flow_refinement.load(std::memory_order_relaxed) == static_cast<uint32_t>(AmdFlowRefinement::HIGH);
   if (amd.grid.width == 0) {
-    if (high_selected) {
-      ui::RowLabel("AMD optical flow output");
+    if (show_status && high_selected) {
+      ui::RowLabel("AMD optical flow output", nullptr, /*wrap_label=*/true);
       ImGui::TextUnformatted(ui::Tr("Unconfirmed"));
     }
     return;
   }
   ui::RowLabel("AMD analysis grid");
   ImGui::Text("%u × %u", amd.grid.width, amd.grid.height);
-  ui::RowLabel("Active source area");
-  ImGui::Text("%u × %u (+%u, +%u)", amd.width, amd.height, amd.x, amd.y);
-  if (flow.requested != AmdFlowRefinement::HIGH && !high_selected) return;
-  ui::RowLabel("AMD optical flow output");
+  if (diagnostics) {
+    ui::RowLabel("Active source area");
+    ImGui::Text("%u × %u (+%u, +%u)", amd.width, amd.height, amd.x, amd.y);
+  }
+  if (!show_status || (flow.requested != AmdFlowRefinement::HIGH && !high_selected)) return;
+  ui::RowLabel("AMD optical flow output", nullptr, /*wrap_label=*/true);
   ImGui::BeginGroup();
-  DrawAmdFlowReceipt(flow);
+  DrawAmdFlowReceipt(flow, nullptr, diagnostics);
   ImGui::EndGroup();
 }
 
@@ -34151,7 +34171,7 @@ inline void DrawGuideEstimationSettings(const ui::PanelText& text, reshade::api:
   DrawMissingDepthPolicy(runtime, text);
   const bool nvof_selected = motion_estimator.load(std::memory_order_relaxed) == 1u;
   const auto observation = ObserveMotionEstimator(runtime);
-  DrawMotionEstimatorObservation(observation, nvof_selected);
+  const bool shown_amd_refinement = DrawMotionEstimatorObservation(observation, nvof_selected);
   // Editable settings follow the player's choice, not a temporary runtime fallback.
   if (nvof_selected) {
     const auto& observed = observation.nvof;
@@ -34230,7 +34250,7 @@ inline void DrawGuideEstimationSettings(const ui::PanelText& text, reshade::api:
           "Share of the active source width and height used for motion analysis. Each axis is at least 64 pixels and aligned to 8. Drag to preview; release or confirm to apply.");
     }
   }
-  DrawAmdMotionAnalysis(observation.amd);
+  DrawAmdMotionAnalysis(observation.amd, /*show_status=*/!shown_amd_refinement);
   DrawTemporalParameterSaveStatus(std::span(independent_fg_saved.parameters).subspan<1, kMotionPersistenceCount>());
 }
 
@@ -36936,7 +36956,9 @@ inline DWORD WINAPI OpenLogFolderMain(void* module) {
 // the report buttons; the alpha44 counters stay one click down.
 inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runtime* runtime) {
   ui::SectionCaption(ui::text::kResources, nullptr, false);
-  if (TemporalGuideEstimationEnabled()) DrawAmdMotionAnalysis(ObserveMotionEstimator(runtime).amd);
+  if (TemporalGuideEstimationEnabled()) {
+    DrawAmdMotionAnalysis(ObserveMotionEstimator(runtime).amd, /*show_status=*/true, /*diagnostics=*/true);
+  }
   if (EffectiveIndependentFgEnabled()) {
     std::optional<temporal_backend::WindowResult> status;
     const auto* device = (runtime != nullptr ? runtime->get_device() : nullptr);
