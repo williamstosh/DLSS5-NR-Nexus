@@ -28,7 +28,7 @@ inline NativeDepthPassMetadata native_depth_pass;
 inline void BeginNativeDepthPass(VkCommandBuffer, const VkRenderPassBeginInfo&, VkRenderPass);
 inline void EndNativeDepthPass(VkCommandBuffer);
 template <typename Barrier>
-inline void ObserveNativeDepthImageBarriers(VkCommandBuffer, uint32_t, const Barrier*);
+inline void ObserveNativeDepthImageBarriers(VkCommandBuffer, uint32_t, const Barrier*, bool publish_layout = true);
 
 inline void ForgetNativeDepthDevice(VkDevice device) {
   std::unique_lock lock(native_depth_pass.mutex);
@@ -322,8 +322,9 @@ inline void VKAPI_CALL HookedNativeDepthSetEvent2(VkCommandBuffer cmd, VkEvent e
   const auto set = UnownedNativeEntry<PFN_vkCmdSetEvent2>(Khr ? "vkCmdSetEvent2KHR" : "vkCmdSetEvent2", Slot);
   if (set == nullptr) return;
   set(cmd, event, info);
-  // Synchronization2 may execute an image transition on the signal side.
-  ObserveNativeDepthImageBarriers(cmd, info->imageMemoryBarrierCount, info->pImageMemoryBarriers);
+  // Execution may begin on the signal side but the signal alone does not
+  // own the dependent access scope. Only invalidate here; wait can publish.
+  ObserveNativeDepthImageBarriers(cmd, info->imageMemoryBarrierCount, info->pImageMemoryBarriers, false);
 }
 
 inline void NativeBarrier2(const char* name, size_t slot, VkCommandBuffer commands, const VkDependencyInfo* info) {

@@ -1328,15 +1328,41 @@ inline void EndNativeDepthPass(VkCommandBuffer commands) {
   }
 }
 template <typename Barrier>
-inline void ObserveNativeDepthImageBarriers(VkCommandBuffer commands, uint32_t count, const Barrier* barriers) {
+inline void ObserveNativeDepthImageBarriers(VkCommandBuffer commands, uint32_t count,
+                                             const Barrier* barriers, bool publish_layout) {
   if (!count || !barriers) return;
   std::shared_lock lock(command_lists_mutex);
   const auto found = command_lists.find(commands);
   if (found == command_lists.end()) return;
-  auto* shadow = found->second.list->get_private_data<ComputeShadow>();
-  if (!shadow || !shadow->native_depth_pass.ended.image) return;
-  for (uint32_t i = 0; i < count && shadow->native_depth_pass.ended.image; ++i) {
-    shadow->native_depth_pass.ObserveImageBarrier(barriers[i]);
+  auto* shadow = Shadow(found->second.list);
+  if (!shadow) return;
+  const auto owner = NativeWsiDeviceFor(reinterpret_cast<VkDevice>(found->second.device->get_native()));
+  const bool complete = owner && owner->native_depth_layout_observed;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto& barrier = barriers[i];
+    if (barrier.oldLayout == barrier.newLayout &&
+        barrier.srcQueueFamilyIndex == barrier.dstQueueFamilyIndex) continue;
+    shadow->native_depth_pass.ObserveImageBarrier(barrier);
+    constexpr auto joint = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    if ((barrier.subresourceRange.aspectMask & joint) == 0) continue;
+    const uint64_t image = reinterpret_cast<uint64_t>(barrier.image);
+    const auto desc = found->second.device->get_resource_desc({image});
+    if (desc.type != reshade::api::resource_type::texture_2d ||
+        desc.texture.levels != 1 || desc.texture.depth_or_layers != 1 ||
+        (desc.texture.format != reshade::api::format::d24_unorm_s8_uint &&
+         desc.texture.format != reshade::api::format::r24g8_typeless)) continue;
+    const auto& range = barrier.subresourceRange;
+    const bool whole = range.baseMipLevel == 0 && range.baseArrayLayer == 0 &&
+        (range.levelCount == 1 || range.levelCount == VK_REMAINING_MIP_LEVELS) &&
+        (range.layerCount == 1 || range.layerCount == VK_REMAINING_ARRAY_LAYERS);
+    const auto proven = temporal_backend::vulkan::NativeLayoutProvenAspects(barrier);
+    if (!publish_layout || !complete || !whole || proven != joint) {
+      shadow->image_states.erase(image);
+      continue;
+    }
+    // The actual lower call establishes this even if the host's public
+    // barrier observer never saw the same command.
+    shadow->image_states[image] = {barrier.newLayout, proven};
   }
 }
 
