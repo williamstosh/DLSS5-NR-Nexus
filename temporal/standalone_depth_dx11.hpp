@@ -188,25 +188,25 @@ class StandaloneDepthDx11 {
   [[nodiscard]] Lease Capture(ID3D11Device* device11, ID3D11DeviceContext* context11,
                               ID3D12Device* device12, ID3D12CommandQueue* queue12,
                               ID3D11Texture2D* depth, uint64_t epoch, uint64_t sequence,
-                              ID3D11Texture2D* motion = nullptr) {
+                              ID3D11Texture2D* motion = nullptr, bool keep_motion_on_invalid_depth = false) {
     using Microsoft::WRL::ComPtr;
     if (device11 == nullptr || context11 == nullptr || device12 == nullptr || queue12 == nullptr
-        || (depth == nullptr && motion == nullptr) || (depth != nullptr && shader_.empty()) || epoch == 0 || sequence == 0
+        || (depth == nullptr && motion == nullptr) || epoch == 0 || sequence == 0
         || context11->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return {};
     PollRetired(context11);
 
     D3D11_TEXTURE2D_DESC desc{};
     if (depth != nullptr) {
       depth->GetDesc(&desc);
-      if (desc.SampleDesc.Count != 1 || desc.ArraySize != 1 || desc.MipLevels != 1) return {};
     }
-    const bool depth_stencil = (desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0;
-    DXGI_FORMAT stage_format;
-    DXGI_FORMAT srv_format;
+    bool invalid_depth = depth != nullptr && (shader_.empty() || desc.SampleDesc.Count != 1
+        || desc.ArraySize != 1 || desc.MipLevels != 1);
+    bool depth_stencil = (desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0;
+    DXGI_FORMAT stage_format = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT srv_format = DXGI_FORMAT_UNKNOWN;
     switch (desc.Format) {
       case DXGI_FORMAT_UNKNOWN:
-        if (depth != nullptr) return {};
-        stage_format = srv_format = DXGI_FORMAT_UNKNOWN;
+        invalid_depth |= depth != nullptr;
         break;
       case DXGI_FORMAT_D32_FLOAT:
       case DXGI_FORMAT_R32_TYPELESS:
@@ -231,10 +231,10 @@ class StandaloneDepthDx11 {
       case DXGI_FORMAT_R32_FLOAT:
       case DXGI_FORMAT_R16_FLOAT:
       case DXGI_FORMAT_R16_UNORM:
-        if (depth_stencil) return {};
+        invalid_depth |= depth_stencil;
         stage_format = srv_format = desc.Format;
         break;
-      default: return {};
+      default: invalid_depth = true; break;
     }
 
     const auto same_device = [this](IUnknown* left, IUnknown* right) {
@@ -250,6 +250,13 @@ class StandaloneDepthDx11 {
       ComPtr<ID3D11Device> depth_device;
       depth->GetDevice(&depth_device);
       if (!same_device(depth_device.Get(), device11)) return {};
+    }
+    if (invalid_depth) {
+      if (!keep_motion_on_invalid_depth || motion == nullptr) return {};
+      depth = nullptr;
+      desc = {};
+      depth_stencil = false;
+      stage_format = srv_format = DXGI_FORMAT_UNKNOWN;
     }
 
     std::shared_ptr<DepthSlotDx11>* reusable = nullptr;

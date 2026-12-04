@@ -243,7 +243,77 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
           (virtual_view ? nullptr : &kStandaloneCameraShader), nullptr, RequestedAmdAnalysisSettings(),
           &kStandaloneSdkDepthShader, nullptr, false, share_with_nr, RequestedTemporalDepthPolicy());
     };
+    const auto bind_motion = [&](ID3D12Resource* motion, const FeatureState& contract) {
+      if (motion == nullptr) return;
+      const auto extent = motion->GetDesc();
+      const auto color = captured.color->GetDesc();
+      const bool low_resolution = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+      const auto width = static_cast<float>(low_resolution ? contract.input_width : color.Width);
+      const auto height = static_cast<float>(low_resolution ? contract.input_height : color.Height);
+      if (width <= 0.f || height <= 0.f) return;
+      frame.native_motion = motion;
+      frame.motion_view_scale_x = width / static_cast<float>(extent.Width);
+      frame.motion_view_scale_y = height / static_cast<float>(extent.Height);
+      frame.motion_view_offset_x = static_cast<float>(contract.motion_x) / extent.Width;
+      frame.motion_view_offset_y = static_cast<float>(contract.motion_y) / extent.Height;
+      frame.motion_to_uv_x = contract.motion_scale_x / width;
+      frame.motion_to_uv_y = contract.motion_scale_y / height;
+      frame.motion_includes_jitter = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+    };
     if (virtual_view) {
+      // The completed game SR recording owns these two cloned inputs. Use
+      // its own geometry, not the camera observer's separate DSV viewport.
+      if (native_guides != nullptr && native_guides->contract.input_width != 0
+          && native_guides->contract.input_height != 0 && bridge.context_native != nullptr) {
+        auto* source_motion = native_guides->motion11;
+        auto* source_depth = native_guides->depth11;
+        if (source_motion != nullptr || source_depth != nullptr) {
+          if (stream.standalone_depth11 == nullptr) {
+            stream.standalone_depth11 = std::make_unique<temporal_backend::StandaloneDepthDx11>(
+                std::span{reinterpret_cast<const std::byte*>(__bridge_depth.data()), __bridge_depth.size()},
+                &renodx::utils::directx::SameNativeObject);
+          }
+          auto lease = stream.standalone_depth11->Capture(bridge.device11_base, bridge.context_native,
+              bridge.device12, captured.queue, source_depth, request.epoch, request.sequence, source_motion,
+              /*keep_motion_on_invalid_depth=*/true);
+          if (lease) {
+            const auto& contract = native_guides->contract;
+            bool submitted = false;
+            auto* motion = lease.Motion12();
+            const auto status = lease.SubmitRead([&](ID3D12Resource* depth) {
+              bind_motion(motion, contract);
+              if (depth != nullptr) {
+                const auto extent = depth->GetDesc();
+                frame.native_depth = depth;
+                frame.native_depth_inverted =
+                    (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
+                frame.depth_view_scale_x = static_cast<float>(contract.input_width) / extent.Width;
+                frame.depth_view_scale_y = static_cast<float>(contract.input_height) / extent.Height;
+                frame.depth_view_offset_x = static_cast<float>(contract.depth_x) / extent.Width;
+                frame.depth_view_offset_y = static_cast<float>(contract.depth_y) / extent.Height;
+              }
+              frame.native_jitter_known = contract.has_jitter;
+              if (frame.native_jitter_known) {
+                frame.native_jitter_u = contract.jitter_x / contract.input_width;
+                frame.native_jitter_v = contract.jitter_y / contract.input_height;
+              }
+              frame.reset |= contract.frame_reset != 0;
+              submitted = submit();
+            });
+            if (SUCCEEDED(status) && submitted) {
+              if (stream.standalone_guides.motion_source == temporal_backend::MotionSourceDx12::NATIVE) {
+                stream.standalone_guides.native_motion_source = native_guides->native_motion_source;
+              }
+              if (stream.standalone_guides.native_depth) {
+                stream.standalone_guides.native_depth_source = native_guides->native_depth_source;
+              }
+            } else if (FAILED(status)) {
+              stream.standalone_guides = {};
+            }
+            return;
+          }
+        }
+      }
       submit();
       return;
     }
@@ -294,21 +364,8 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
             frame.native_jitter_u = (*observed->jitter_ndc)[0] * .5f;
             frame.native_jitter_v = (*observed->jitter_ndc)[1] * -.5f;
           }
-          if (native_motion != nullptr && native_guides != nullptr) {
-            const auto motion = native_motion->GetDesc();
-            const auto& contract = native_guides->contract;
-            const bool low_resolution = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
-            const auto color = captured.color->GetDesc();
-            const float width = static_cast<float>(low_resolution ? contract.input_width : color.Width);
-            const float height = static_cast<float>(low_resolution ? contract.input_height : color.Height);
-            frame.native_motion = native_motion;
-            frame.motion_view_scale_x = width / static_cast<float>(motion.Width);
-            frame.motion_view_scale_y = height / motion.Height;
-            frame.motion_view_offset_x = static_cast<float>(contract.motion_x) / static_cast<float>(motion.Width);
-            frame.motion_view_offset_y = static_cast<float>(contract.motion_y) / motion.Height;
-            frame.motion_to_uv_x = contract.motion_scale_x / width;
-            frame.motion_to_uv_y = contract.motion_scale_y / height;
-            frame.motion_includes_jitter = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+          if (native_guides != nullptr) {
+            bind_motion(native_motion, native_guides->contract);
           }
           frame.reset |= native_guides != nullptr && native_guides->contract.frame_reset != 0;
           submitted = submit();

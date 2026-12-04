@@ -2885,7 +2885,8 @@ inline bool CapturePresentGuides11(
   const auto frontend = (require_owner ? standalone_xefg_frontend.load(std::memory_order_acquire) : 0);
   const bool standalone = frontend != 0 && independent_fg_enabled.load(std::memory_order_relaxed) != 0;
   const bool dlaa = !require_camera && native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
-  if (require_owner && ((!standalone && !dlaa) || sr_attempt.sequence == 0)) return false;
+  if (require_owner && ((!independent_fg_enabled.load(std::memory_order_relaxed) && !dlaa)
+                        || sr_attempt.sequence == 0)) return false;
   if (context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED) {
     static bool said = false;  // runtime_mutex
     if (!std::exchange(said, true)) {
@@ -2915,7 +2916,14 @@ inline bool CapturePresentGuides11(
       && source->second.source_generation == sr_attempt.generation && source->second.sr_sequence == sr_attempt.sequence;
   if (require_owner) {
     const auto owner = output_framerate::FindPresentColorOwnerForRoute(capture_output);
-    if (!owner || !identified_sr || (!dlaa && owner != output_framerate::MatchNativeSwapchain(frontend))) return false;
+    if (!owner || !identified_sr) return false;
+    if (require_camera) {
+      if (!standalone || owner != output_framerate::MatchNativeSwapchain(frontend)) return false;
+    } else if (!dlaa) {
+      const auto stream = present_streams.find(reinterpret_cast<const void*>(owner.swapchain));
+      if (stream == present_streams.end() || !stream->second.temporal_fg_owner
+          || stream->second.application_output != capture_output) return false;
+    }
   }
   D3D11_TEXTURE2D_DESC motion_desc = {};
   D3D11_TEXTURE2D_DESC depth_desc = {};

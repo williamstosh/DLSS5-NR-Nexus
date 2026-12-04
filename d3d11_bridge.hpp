@@ -2216,7 +2216,10 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           && present->early_dx11_guide_queue == bridge.queue && present->early_dx11_guide_color_space == color_space
           && candidate->context != nullptr
           && candidate->context->device == bridge.device12 && candidate->context->native != nullptr
-          && candidate->HasGuides(present->temporal_source_generation, present->temporal_source_sequence)) {
+          && candidate->HasGuides(present->temporal_source_generation, present->temporal_source_sequence)
+          && (!native_motion || candidate->motion_source == temporal_backend::MotionSourceDx12::NATIVE)
+          && (!native_depth || (candidate->native_depth && candidate->native_depth_source != 0
+                                && candidate->native_depth_source == present->temporal_native_depth_source))) {
         const auto color_desc = nr_twin->GetDesc();
         const bridge::ParameterView contract_view(parameters, twins);
         const auto contract = DeriveFeatureState(&contract_view);
@@ -3045,8 +3048,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
   }
   if (!enabled.load()) {
     if (!captured_camera_guides && (native_dlaa_enabled.load(std::memory_order_relaxed) != 0
-        || (standalone_xefg_frontend.load(std::memory_order_acquire) != 0
-            && independent_fg_enabled.load(std::memory_order_relaxed) != 0))
+        || independent_fg_enabled.load(std::memory_order_relaxed) != 0)
         && sr_attempt.sequence != 0) {
       const BridgeDeviceLock device_lock(context);
       if (device_lock.OwnsSection()) {

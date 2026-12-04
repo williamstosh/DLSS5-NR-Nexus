@@ -390,7 +390,7 @@ void FailedReadAndReuse(std::span<const std::byte> shader) {
   fixture.CheckDebug();
 }
 
-void MotionOnly() {
+void MotionOnly(std::span<const std::byte> shader) {
   Fixture fixture;
   const auto motion = fixture.Texture(DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE);
   StandaloneDepthDx11 motion_copy({});
@@ -407,6 +407,25 @@ void MotionOnly() {
     fixture.gpu.Submit();
   })), "motion-only shared write and read preserve both fence directions");
   Check(fixture.gpu.ReadTexture(motion_only_transfer) == motion_only_bytes, "motion-only read preserves the native input bytes");
+  StandaloneDepthDx11 candidate(shader);
+  const auto incompatible_depth = fixture.Texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE);
+  const auto capture_pair = [&](bool keep_motion) {
+    return candidate.Capture(fixture.device11.Get(), fixture.context11.Get(), fixture.gpu.device.Get(),
+                             fixture.gpu.queue.Get(), incompatible_depth.Get(), 1, 2, motion.Get(), keep_motion);
+  };
+  Check(!capture_pair(false), "legacy pair caller still rejects incompatible depth");
+  const auto next_bytes = FillMotion(fixture.context11.Get(), motion.Get(), 83);
+  auto next = capture_pair(true);
+  Check(next && next.Epoch() == 1 && next.Sequence() == 2 && next.Resource12() == nullptr && next.Motion12() != nullptr,
+        "incompatible depth leaves the current frame native motion independently available");
+  auto* const next_motion = next.Motion12();
+  const auto next_transfer = fixture.gpu.CreateTextureTransfer(next_motion);
+  Check(SUCCEEDED(next.SubmitRead([&](ID3D12Resource* depth) {
+    Check(depth == nullptr, "no substitute is labelled as native depth");
+    fixture.gpu.RecordTextureReadback(next_motion, next_transfer);
+    fixture.gpu.Submit();
+  })), "the native M-only reader remains correctly ordered");
+  Check(fixture.gpu.ReadTexture(next_transfer) == next_bytes, "the exact current native motion bytes survive");
   fixture.CheckDebug();
 }
 
@@ -522,7 +541,7 @@ int wmain(int argc, wchar_t** argv) {
     const std::span<const std::byte> shader{static_cast<const std::byte*>(blob->GetBufferPointer()), blob->GetBufferSize()};
     FormatsAndState(shader);
     FailedReadAndReuse(shader);
-    MotionOnly();
+    MotionOnly(shader);
     CloseWhileReading(shader, false);
     CloseWhileReading(shader, true);
     CloseWithUnfencedWrite(shader);
