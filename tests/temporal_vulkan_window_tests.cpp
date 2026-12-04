@@ -76,8 +76,10 @@ struct VulkanWindow {
     native.instance_proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr"));
     const char* extensions[]{VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
         VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME};
+    const bool khr_timeline = mode.starts_with(L"host-khr11");
     const VkApplicationInfo app{.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        .pApplicationName = "NR Nexus Vulkan window test", .apiVersion = VK_API_VERSION_1_2};
+        .pApplicationName = "NR Nexus Vulkan window test",
+        .apiVersion = (khr_timeline ? VK_API_VERSION_1_1 : VK_API_VERSION_1_2)};
     const VkInstanceCreateInfo instance{.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
         .enabledExtensionCount = 3, .ppEnabledExtensionNames = extensions};
     Require(Instance<PFN_vkCreateInstance>("vkCreateInstance")(&instance, nullptr, &native.instance), "create instance");
@@ -148,6 +150,12 @@ struct VulkanWindow {
     hdr = has(VK_EXT_HDR_METADATA_EXTENSION_NAME);
     const bool host = mode.starts_with(L"host");
     std::vector<std::string> required{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    if (khr_timeline) {
+      if (!has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) || !timeline.timelineSemaphore) {
+        throw std::runtime_error("Vulkan 1.1 device lacks KHR timeline semaphore support");
+      }
+      required.emplace_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+    }
     if (!host) {
       required.emplace_back(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
       required.emplace_back(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
@@ -169,7 +177,7 @@ struct VulkanWindow {
     const VkDeviceQueueCreateInfo queue{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = native.queue_family,
         .queueCount = 1, .pQueuePriorities = &priority};
     const void* feature_chain = &timeline;
-    if (host && mode != L"host-batch-retire") {
+    if (host && !khr_timeline && mode != L"host-batch-retire") {
       feature_chain = (id ? &id_features : nullptr);
     }
     const VkDeviceCreateInfo create{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = feature_chain,
@@ -179,6 +187,16 @@ struct VulkanWindow {
     prepared.ReservePresentationQueues(props, !host);
     if (!prepared.unavailable.empty()) throw std::runtime_error("required external/WSI extensions missing");
     Require(Instance<PFN_vkCreateDevice>("vkCreateDevice")(native.physical, &prepared.info, nullptr, &native.device), "device create");
+    if (khr_timeline) {
+      const bool core_wait = native.device_proc(native.device, "vkWaitSemaphores") != nullptr;
+      const bool core_count = native.device_proc(native.device, "vkGetSemaphoreCounterValue") != nullptr;
+      const bool khr_wait = native.device_proc(native.device, "vkWaitSemaphoresKHR") != nullptr;
+      const bool khr_count = native.device_proc(native.device, "vkGetSemaphoreCounterValueKHR") != nullptr;
+      std::printf("timeline_api=1.1 wait_core=%d count_core=%d wait_khr=%d count_khr=%d\n",
+          int(core_wait), int(core_count), int(khr_wait), int(khr_count));
+      std::fflush(stdout);
+      if (!khr_wait || !khr_count) throw std::runtime_error("Enabled Vulkan timeline KHR entry points are missing");
+    }
     const auto get_queue = Device<PFN_vkGetDeviceQueue>("vkGetDeviceQueue");
     get_queue(native.device, native.queue_family, 0, &native.game_queue);
     if (!host) {
