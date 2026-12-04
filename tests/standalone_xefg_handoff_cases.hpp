@@ -809,6 +809,19 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
                 && fixture.initialization.maxInterpolatedFrames == 2
                 && adapter::QueryDiagnostics(owner).settings.applied_interpolations == 2,
              "the same loaded runtime and physical chain resume with a fresh B at exact 3x capacity")) return 1;
+
+  fixture.requested = 3;
+  if (!check(present() == S_OK && owner->handoff->base_active && drain(11, 8)
+                && Await([&] { return owner->handoff->ready.load(); })
+                && fixture.initialization.maxInterpolatedFrames == 3,
+             "a 4x replacement is ready while the host still owns the physical writer")) return 1;
+  fixture.requested = 2;
+  if (!check(present() == S_OK && owner->handoff->base_active && drain(12, 9),
+             "a superseded 4x replacement cannot take the writer after the request returns to 3x")) return 1;
+  check(Await([&] { return owner->handoff->ready.load(); }) && present() == S_OK && drain(13, 10)
+            && !owner->handoff->base_active && fixture.creations == 1 && fixture.warmed_from_base
+            && adapter::QueryDiagnostics(owner).settings.applied_interpolations == 2,
+        "the latest 3x request is rebound to the original physical chain");
   return failures == 0 ? 0 : 1;
 }
 

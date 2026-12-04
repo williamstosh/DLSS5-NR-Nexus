@@ -465,7 +465,8 @@ inline bool SelectBase(void* context, const sdk::Settings& requested) noexcept {
   }
   if (handoff.ready.load(std::memory_order_acquire)) {
     if (handoff.worker.joinable()) handoff.worker.join();
-    if (handoff.result >= 0) {
+    const bool requested_count_matches = requested.interpolations == handoff.setup.settings.interpolations;
+    if (handoff.result >= 0 && requested_count_matches) {
       auto* presenter = handoff.replacement->StagedPresenter();
       if (!handoff.base->TryHandoffTo(presenter, handoff.base_outputs)) return true;
       owner.window = std::move(handoff.replacement);
@@ -476,9 +477,12 @@ inline bool SelectBase(void* context, const sdk::Settings& requested) noexcept {
       handoff.ready.store(false, std::memory_order_relaxed);
       return false;
     }
-    owner.diagnostics.retirement_result = handoff.result;
-    const bool released = handoff.result == XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE && handoff.replacement->ProxyRetired();
-    if (!released && requested.interpolations == handoff.setup.settings.interpolations) return true;
+    if (handoff.result < 0) {
+      owner.diagnostics.retirement_result = handoff.result;
+      const bool released = handoff.result == XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE
+          && handoff.replacement->ProxyRetired();
+      if (!released && requested_count_matches) return true;
+    }
     handoff.ready.store(false, std::memory_order_relaxed);
   }
   StartReplacementLocked(owner, requested, maximum_interpolations);
