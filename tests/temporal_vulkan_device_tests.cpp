@@ -15,6 +15,19 @@
 
 #include "../temporal/vk_device.hpp"
 #include "../temporal/vk_interop.hpp"
+#include "../temporal/vk_native_depth_layout.hpp"
+
+namespace {
+using renodx::addons::dlss5::temporal_backend::vulkan::D24S8Transfer;
+constexpr VkImageAspectFlags kDepth = VK_IMAGE_ASPECT_DEPTH_BIT;
+constexpr VkImageAspectFlags kJoint = kDepth | VK_IMAGE_ASPECT_STENCIL_BIT;
+static_assert(D24S8Transfer(kJoint, kJoint, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) == kDepth);
+static_assert(D24S8Transfer(kDepth, kJoint, VK_IMAGE_LAYOUT_GENERAL) == kDepth);
+static_assert(D24S8Transfer(kJoint, kDepth, VK_IMAGE_LAYOUT_GENERAL) == 0);
+static_assert(D24S8Transfer(VK_IMAGE_ASPECT_STENCIL_BIT, kJoint, VK_IMAGE_LAYOUT_GENERAL) == 0);
+static_assert(D24S8Transfer(kJoint, kJoint, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL) == 0);
+static_assert(D24S8Transfer(kJoint, kJoint, VK_IMAGE_LAYOUT_UNDEFINED) == 0);
+}  // namespace
 
 namespace temporal = renodx::addons::dlss5::temporal::vulkan;
 

@@ -46,6 +46,7 @@
 #include "temporal_vulkan_api.hpp"
 #include "temporal/vk_generator.hpp"
 #include "temporal/vk_present_extensions.hpp"
+#include "temporal/vk_native_depth_layout.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -1236,7 +1237,11 @@ struct __declspec(uuid("6a3f1e52-8c1d-4b7e-9f2a-5d0c3b4e7a91")) ComputeShadow {
   std::vector<Constants> constants;
   uint32_t constant_data[kPushDwords] = {};
   bool overflow = false;
-  std::unordered_map<uint64_t, VkImageLayout> image_states;
+  struct ImageState {
+    VkImageLayout layout;
+    VkImageAspectFlags aspects;
+  };
+  std::unordered_map<uint64_t, ImageState> image_states;
 };
 
 // Observe every Vulkan device before the first evaluate selects NR's owner,
@@ -1264,7 +1269,7 @@ inline void ObserveImageBarriers(VkCommandBuffer command_buffer, uint32_t count,
     const auto desc = found->second.device->get_resource_desc({image});
     if (desc.type == reshade::api::resource_type::texture_2d
         && desc.texture.levels == 1 && desc.texture.depth_or_layers == 1) {
-      shadow->image_states[image] = barriers[i].newLayout;
+      shadow->image_states[image] = {barriers[i].newLayout, barriers[i].subresourceRange.aspectMask};
     }
   }
 }
@@ -1457,7 +1462,7 @@ struct SampledInputScope {
     VkImageLayout state = kLayoutUndefined;
     if (const ComputeShadow* const shadow = cmd->get_private_data<ComputeShadow>()) {
       const auto found = shadow->image_states.find(image.handle);
-      if (found != shadow->image_states.end()) state = found->second;
+      if (found != shadow->image_states.end()) state = found->second.layout;
     }
     if (dispatch_barrier != nullptr && layout_observation_complete.load(std::memory_order_acquire)
         && (state == kLayoutGeneral || state == kLayoutReadOnlyOptimal)) {
