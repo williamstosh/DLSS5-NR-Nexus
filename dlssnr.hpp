@@ -5792,7 +5792,7 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
   if (!symbols.nr_ready && !symbols.nr_failed) {
     // Note (disassembly, 310.8.0): the runtime carries the NGX framework's
     // env/registry logging config (NGXCore LogLevel/LogPath, __NGX_LOG_LEVEL
-    // env) but its InitCommon/NGXInitLog are dead code 鈥?the legacy Init
+    // env) but its InitCommon/NGXInitLog are dead code — the legacy Init
     // export that reaches them is stubbed to FAIL_FeatureNotSupported and no
     // stored pointers reference them.  The runtime's internal log cannot be
     // enabled; behavioral probing and our own captures are the only ground
@@ -24213,7 +24213,7 @@ inline bool InstallQueueCompletionHooks(ID3D12CommandQueue* queue) {
   std::lock_guard<std::mutex> lock(queue_hook_mutex);
   if (queue_hook_installed) return true;
   // Called from the present handler, so present_generation is this
-  // thread鈥檚 own clock.
+  // thread’s own clock.
   if (present_generation < queue_hook_next_attempt_present) return false;
   void** vtable = *reinterpret_cast<void***>(queue);
   void* target = vtable[kQueueSlotExecuteCommandLists];
@@ -24225,7 +24225,7 @@ inline bool InstallQueueCompletionHooks(ID3D12CommandQueue* queue) {
   // Before any transaction is begun, so the injected failure needs no
   // abort.  It models the real shape: the Detours transaction is
   // process-wide and single-threaded, and this install runs on the
-  // present thread while the command-list install runs on the game鈥檚
+  // present thread while the command-list install runs on the game’s
   // recording thread - see vtable::TransactionMutex.
   if (TestQueueHookFailureBudget() != 0 && ConsumeTestQueueHookFailure()) {
     real_queue_execute_command_lists = nullptr;
@@ -33967,7 +33967,7 @@ inline void DrawMissingDepthPolicy(reshade::api::effect_runtime* runtime, const 
     }
   }
   if (active) {
-    ImGui::TextWrapped("%s 路 %s", ui::Tr("Current"), ui::Tr(kPolicies[static_cast<uint32_t>(*active)]));
+    ImGui::TextWrapped("%s · %s", ui::Tr("Current"), ui::Tr(kPolicies[static_cast<uint32_t>(*active)]));
     if (native) {
       ImGui::TextUnformatted(ui::Tr("Game depth"));
     } else if (plane) {
@@ -34117,7 +34117,7 @@ inline void DrawAmdFlowReceipt(temporal_backend::AmdFlowReceiptDx12 flow, const 
   }
   if (!diagnostics) {
     if (consumer != nullptr && flow.grid.width != 0) {
-      ui::ItemTooltip("%s: %u 脳 %u%s%s", ui::Tr("AMD analysis grid"), flow.grid.width, flow.grid.height,
+      ui::ItemTooltip("%s: %u × %u%s%s", ui::Tr("AMD analysis grid"), flow.grid.width, flow.grid.height,
                       fallback != nullptr ? "\n" : "", fallback != nullptr ? ui::Tr(fallback) : "");
     } else if (fallback != nullptr) {
       ui::ItemTooltip("%s", ui::Tr(fallback));
@@ -34225,10 +34225,10 @@ inline void DrawAmdMotionAnalysis(const temporal_backend::AmdAnalysisUse& amd, b
     return;
   }
   ui::RowLabel("AMD analysis grid");
-  ImGui::Text("%u 脳 %u", amd.grid.width, amd.grid.height);
+  ImGui::Text("%u × %u", amd.grid.width, amd.grid.height);
   if (diagnostics) {
     ui::RowLabel("Active source area");
-    ImGui::Text("%u 脳 %u (+%u, +%u)", amd.width, amd.height, amd.x, amd.y);
+    ImGui::Text("%u × %u (+%u, +%u)", amd.width, amd.height, amd.x, amd.y);
   }
   if (!show_status || (flow.requested != AmdFlowRefinement::HIGH && !high_selected)) return;
   ui::RowLabel("AMD optical flow output", nullptr, /*wrap_label=*/true);
@@ -34292,7 +34292,7 @@ inline void DrawGuideEstimationSettings(const ui::PanelText& text, reshade::api:
                  "Size of a motion-vector cell in analysis pixels. Smaller cells describe finer motion; they may cost more.",
                  /*wrap_label=*/true);
     constexpr uint32_t grid_choices[]{4, 2, 1};
-    constexpr const char* grid_labels[]{"4 脳 4", "2 脳 2", "1 脳 1"};
+    constexpr const char* grid_labels[]{"4 × 4", "2 × 2", "1 × 1"};
     const auto selected_grid = nvof_output_grid.load(std::memory_order_relaxed);
     const auto shown_grid = (selected_grid == 1 ? grid_labels[2] : selected_grid == 2 ? grid_labels[1] : grid_labels[0]);
     if (ImGui::BeginCombo("##nvof_output_grid", shown_grid)) {
@@ -34308,7 +34308,7 @@ inline void DrawGuideEstimationSettings(const ui::PanelText& text, reshade::api:
     }
     if (observation.produced_source == temporal_backend::MotionSourceDx12::NV_ESTIMATED && observed.initialized_grid != 0) {
       ui::RowLabel("NVOF active grid", nullptr, /*wrap_label=*/true);
-      ImGui::Text("%u 脳 %u; %u 脳 %u", observed.initialized_grid, observed.initialized_grid,
+      ImGui::Text("%u × %u; %u × %u", observed.initialized_grid, observed.initialized_grid,
                   observed.input.width, observed.input.height);
     }
     ToggleSetting(text, kSetNvofTemporalHints, "NVOF temporal hints",
