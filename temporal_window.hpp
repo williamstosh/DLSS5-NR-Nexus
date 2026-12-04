@@ -263,8 +263,9 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
     if (virtual_view) {
       // The completed game SR recording owns these two cloned inputs. Use
       // its own geometry, not the camera observer's separate DSV viewport.
-      if (native_guides != nullptr && native_guides->contract.input_width != 0
-          && native_guides->contract.input_height != 0 && bridge.context_native != nullptr) {
+      if (native_guides != nullptr && native_guides->dx11_full_sr_output
+          && native_guides->contract.input_width != 0 && native_guides->contract.input_height != 0
+          && bridge.context_native != nullptr) {
         auto* source_motion = native_guides->motion11;
         auto* source_depth = native_guides->depth11;
         if (source_motion != nullptr || source_depth != nullptr) {

@@ -328,18 +328,30 @@ class StandaloneDepthDx11 {
       const D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{
           .Format = srv_format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = {.MipLevels = 1}};
       if (FAILED(context11->QueryInterface(IID_PPV_ARGS(&next->context11)))) return {};
-      if (depth != nullptr
-          && (FAILED(device11->CreateComputeShader(shader_.data(), shader_.size(), nullptr, &next->shader11))
-              || FAILED(device11->CreateTexture2D(&stage_desc, nullptr, &next->stage))
-              || FAILED(device11->CreateShaderResourceView(next->stage.Get(), &srv_desc, &next->stage_srv)))) return {};
-
       const D3D11_TEXTURE2D_DESC shared_desc{
           .Width = desc.Width, .Height = desc.Height, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_R32_FLOAT,
           .SampleDesc = {.Count = 1}, .Usage = D3D11_USAGE_DEFAULT,
           .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
           .MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED};
-      if (depth != nullptr && (FAILED(open_shared_texture(shared_desc, &next->shared11, &next->shared12))
-          || FAILED(device11->CreateUnorderedAccessView(next->shared11.Get(), nullptr, &next->shared_uav)))) return {};
+      if (depth != nullptr
+          && (FAILED(device11->CreateComputeShader(shader_.data(), shader_.size(), nullptr, &next->shader11))
+              || FAILED(device11->CreateTexture2D(&stage_desc, nullptr, &next->stage))
+              || FAILED(device11->CreateShaderResourceView(next->stage.Get(), &srv_desc, &next->stage_srv))
+              || FAILED(open_shared_texture(shared_desc, &next->shared11, &next->shared12))
+              || FAILED(device11->CreateUnorderedAccessView(next->shared11.Get(), nullptr, &next->shared_uav)))) {
+        if (!keep_motion_on_invalid_depth || motion == nullptr) return {};
+        // No D11 commands or fence values were issued for the failed depth setup.
+        depth = nullptr;
+        next->width = next->height = 0;
+        next->stage_format = DXGI_FORMAT_UNKNOWN;
+        next->depth_stencil = false;
+        next->shader11.Reset();
+        next->stage.Reset();
+        next->stage_srv.Reset();
+        next->shared11.Reset();
+        next->shared12.Reset();
+        next->shared_uav.Reset();
+      }
 
       ComPtr<ID3D11Device5> device11_fence;
       HANDLE handle = nullptr;

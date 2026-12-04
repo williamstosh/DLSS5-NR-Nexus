@@ -468,6 +468,7 @@ struct PresentGuideSet {
   ID3D11Texture2D* depth11 = nullptr;
   bool d3d11 = false;
   bool standalone_only = false;
+  bool dx11_full_sr_output = false;
   // Canonical IUnknown identities of the original SR resources. Use the
   // camera's original resource interface for any texture access.
   uintptr_t native_motion_source = 0;
@@ -2226,6 +2227,7 @@ inline void StampPresentCapture(PresentGuideSet* set, const FeatureState& contra
   set->output_height = output_height;
   set->d3d11 = d3d11;
   set->standalone_only = standalone_only;
+  set->dx11_full_sr_output = false;
   set->native_motion_source = 0;
   set->native_depth_source = 0;
   set->sr_source = {};
@@ -2914,17 +2916,20 @@ inline bool CapturePresentGuides11(
   const bool identified_sr = sr_attempt.sequence != 0 && source != features.end()
       && EditReuseSourceConfirmed(handle, source->second)
       && source->second.source_generation == sr_attempt.generation && source->second.sr_sequence == sr_attempt.sequence;
+  const auto owner = output_framerate::FindPresentColorOwnerForRoute(capture_output);
+  const auto stream = (owner ? present_streams.find(reinterpret_cast<const void*>(owner.swapchain))
+                             : present_streams.end());
+  const bool fg_owner = identified_sr && stream != present_streams.end() && stream->second.temporal_fg_owner
+      && stream->second.application_output == capture_output;
   if (require_owner) {
-    const auto owner = output_framerate::FindPresentColorOwnerForRoute(capture_output);
     if (!owner || !identified_sr) return false;
     if (require_camera) {
       if (!standalone || owner != output_framerate::MatchNativeSwapchain(frontend)) return false;
-    } else if (!dlaa) {
-      const auto stream = present_streams.find(reinterpret_cast<const void*>(owner.swapchain));
-      if (stream == present_streams.end() || !stream->second.temporal_fg_owner
-          || stream->second.application_output != capture_output) return false;
+    } else if (!dlaa && !fg_owner) {
+      return false;
     }
   }
+  const bool independent_inputs = (standalone_only || fg_owner) && !require_camera;
   D3D11_TEXTURE2D_DESC motion_desc = {};
   D3D11_TEXTURE2D_DESC depth_desc = {};
   D3D11_TEXTURE2D_DESC output_desc = {};
@@ -2937,7 +2942,7 @@ inline bool CapturePresentGuides11(
   }
   for (const auto& [resource, desc] : {std::pair{&motion, &motion_desc}, std::pair{&depth, &depth_desc}}) {
     if (*resource != nullptr && (desc->ArraySize != 1 || desc->SampleDesc.Count != 1)) {
-      if (!standalone_only) return false;
+      if (!independent_inputs) return false;
       *resource = nullptr;
     }
   }
@@ -2947,6 +2952,31 @@ inline bool CapturePresentGuides11(
   FeatureState contract = DeriveFeatureState(&view);
   if (!CompletePresentContract(handle, color_desc.Width, color_desc.Height, &contract)) {
     return false;
+  }
+  bool full_sr_output = false;
+  if (identified_sr) {
+    const auto created = create_contracts.find(handle);
+    if (created != create_contracts.end() && created->second.source_generation == sr_attempt.generation) {
+      const auto& creation = created->second;
+      const bool output_subrect = (contract.has_output_subrects_switch ? contract.output_subrects_enabled
+                                                                     : creation.output_subrects_enabled);
+      full_sr_output = creation.declared_output_width == output_desc.Width
+          && creation.declared_output_height == output_desc.Height
+          && (!output_subrect || (contract.output_x == 0 && contract.output_y == 0));
+    }
+  }
+  if (fg_owner && full_sr_output) {
+    const bool low_res_motion = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+    const auto motion_width = (low_res_motion ? contract.input_width : output_desc.Width);
+    const auto motion_height = (low_res_motion ? contract.input_height : output_desc.Height);
+    if (motion != nullptr && !SubrectFits(contract.motion_x, contract.motion_y, motion_width, motion_height,
+                                         motion_desc.Width, motion_desc.Height)) {
+      motion = nullptr;
+    }
+    if (depth != nullptr && !SubrectFits(contract.depth_x, contract.depth_y, contract.input_width, contract.input_height,
+                                        depth_desc.Width, depth_desc.Height)) {
+      depth = nullptr;
+    }
   }
   const auto& receipt = sr_attempt.camera;
   const bool camera_matches = require_camera && receipt && receipt->constants && !receipt->pending_write
@@ -3006,14 +3036,18 @@ inline bool CapturePresentGuides11(
   if (motion == nullptr) ReleaseCom(target->motion11);
   if (depth == nullptr) ReleaseCom(target->depth11);
   const bool motion_cloned = motion == nullptr || ensure_clone(&target->motion11, motion_desc);
-  const bool depth_cloned = (motion_cloned || standalone_only)
+  const bool depth_cloned = (motion_cloned || independent_inputs)
       && (depth == nullptr || ensure_clone(&target->depth11, depth_desc));
-  if ((!standalone_only || require_camera) && (!motion_cloned || !depth_cloned)) {
+  if (!independent_inputs && (!motion_cloned || !depth_cloned)) {
     device->Release();
     return false;
   }
   if (!motion_cloned) motion = nullptr;
   if (!depth_cloned) depth = nullptr;
+  if (motion == nullptr && depth == nullptr && fg_owner && !require_camera) {
+    device->Release();
+    return false;
+  }
   target->device_identity = device_identity;
   target->source_handle = handle;
   device->Release();
@@ -3037,6 +3071,7 @@ inline bool CapturePresentGuides11(
     native->SetPredication(predicate.Get(), predicate_value);
   }
   StampPresentCapture(target, contract, output_desc.Width, output_desc.Height, true, standalone_only);
+  target->dx11_full_sr_output = full_sr_output;
   const bool unpredicated = predicate == nullptr || suspend_predication;
   if (identified_sr && unpredicated) {
     target->native_motion_source = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(motion));
@@ -7412,6 +7447,7 @@ inline void RunPresentPath(
       auto* context = reinterpret_cast<IUnknown*>(queue->get_native());
       const auto source = features.find(guides->source_handle);
       target.temporal_native_current = guides->output == output && guides->sr_sequence != 0
+          && (!stream.temporal_fg_owner || guides->dx11_full_sr_output)
           && guides->sr_source.resource == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(back11))
           && guides->sr_context == renodx::utils::directx::NativeIdentity(context)
           && guides->sr_configuration == configuration_generation.load(std::memory_order_relaxed)
