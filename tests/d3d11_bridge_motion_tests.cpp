@@ -1217,7 +1217,11 @@ int main(int argc, char** argv) {
 
         {
           // Keep the ordinary and SDK outputs distinct so the only shared owner is the exact NR Provider.
-          Gpu sdk_gpu(!warp, adaptive_output_width, adaptive_output_height);
+          // An independent Bridge factory owns a different instance from the default device.
+          Gpu sdk_gpu(!warp, adaptive_output_width, adaptive_output_height,
+                      +[](IUnknown*, D3D_FEATURE_LEVEL, REFIID iid, void** result) -> HRESULT {
+                        return native::bridge.device12->QueryInterface(iid, result);
+                      });
           Check(sdk_gpu.device.Get() == native::bridge.device12 && sdk_gpu.queue.Get() != native::bridge.queue,
               "Bridge and SDK have the same raw device and independent real queues");
           const auto sdk_swapchain = sdk_gpu.Swapchain(DXGI_FORMAT_R16G16B16A16_FLOAT);
