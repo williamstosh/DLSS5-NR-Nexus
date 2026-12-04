@@ -2929,7 +2929,7 @@ inline bool CapturePresentGuides11(
       return false;
     }
   }
-  const bool independent_inputs = (standalone_only || fg_owner) && !require_camera;
+  const bool independent_inputs = standalone_only || fg_owner || require_camera;
   D3D11_TEXTURE2D_DESC motion_desc = {};
   D3D11_TEXTURE2D_DESC depth_desc = {};
   D3D11_TEXTURE2D_DESC output_desc = {};
@@ -2982,7 +2982,7 @@ inline bool CapturePresentGuides11(
   const bool camera_matches = require_camera && receipt && receipt->constants && !receipt->pending_write
       && receipt->configuration == configuration_generation.load(std::memory_order_relaxed)
       && output == sr_attempt.output && motion != nullptr && motion == sr_attempt.motion
-      && depth == sr_attempt.depth
+      && (depth == nullptr || depth == sr_attempt.depth)
       && contract.has_jitter && receipt->constants->jitter_x == contract.jitter_x
       && receipt->constants->jitter_y == contract.jitter_y
       && GetInt(&view, NVSDK_NGX_Parameter_Reset, -1) == static_cast<int32_t>(receipt->constants->reset)
@@ -3038,7 +3038,7 @@ inline bool CapturePresentGuides11(
   const bool motion_cloned = motion == nullptr || ensure_clone(&target->motion11, motion_desc);
   const bool depth_cloned = (motion_cloned || independent_inputs)
       && (depth == nullptr || ensure_clone(&target->depth11, depth_desc));
-  if (!independent_inputs && (!motion_cloned || !depth_cloned)) {
+  if ((require_camera && !motion_cloned) || (!independent_inputs && (!motion_cloned || !depth_cloned))) {
     device->Release();
     return false;
   }

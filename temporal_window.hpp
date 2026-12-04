@@ -334,7 +334,8 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
       }
       auto* native_depth11 = (motion_only ? nullptr : reinterpret_cast<ID3D11Texture2D*>(observed->surface.depth_resource));
       auto guides = stream.standalone_depth11->Capture(bridge.device11_base, bridge.context_native,
-          bridge.device12, captured.queue, native_depth11, request.epoch, request.sequence, native_motion11);
+          bridge.device12, captured.queue, native_depth11, request.epoch, request.sequence, native_motion11,
+          /*keep_motion_on_invalid_depth=*/explicit_camera != nullptr);
       if (guides) {
         auto* native_motion = guides.Motion12();
         const auto native_depth_identity = StandaloneDepthIdentity(reinterpret_cast<uint64_t>(native_depth11));
@@ -371,10 +372,16 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
           frame.reset |= native_guides != nullptr && native_guides->contract.frame_reset != 0;
           submitted = submit();
         });
+        if (FAILED(result)) {
+          stream.standalone_guides = {};
+          return;
+        }
         if (submitted) {
-          stream.standalone_guides.native_depth_source = native_depth_identity;
-          stream.standalone_guides.native_depth_convention_known = native_depth11 != nullptr
-              && (native_depth_known || stream.standalone_camera.has_value());
+          if (stream.standalone_guides.native_depth) {
+            stream.standalone_guides.native_depth_source = native_depth_identity;
+            stream.standalone_guides.native_depth_convention_known =
+                native_depth_known || stream.standalone_camera.has_value();
+          }
           PublishStandaloneStreamlineCamera(stream, explicit_camera, stream.standalone_guides,
                                            native_guides, request.epoch, request.sequence);
         }
