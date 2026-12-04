@@ -37,6 +37,7 @@ enum class OldCallbacks {
   BASE_ACKNOWLEDGEMENT,
 };
 enum class PendingInterpolation { PRODUCER_FENCE, PHYSICAL_BACKPRESSURE };
+enum class ColdCapacity { EXACT, FORMAT_LIMIT, READBACK_LIMIT };
 constexpr UINT BASE_ACKNOWLEDGEMENT_INTERPOLATIONS = 2;
 
 template <typename Predicate>
@@ -93,7 +94,7 @@ struct Fixture : cases::Mock {
   MarkerCommands app_marker, display_marker, sdk_base_copy;
   std::vector<ComPtr<ID3D12Resource>> backbuffers;
   std::mutex output_mutex;
-  std::array<Output, 32> physical_outputs{};
+  std::array<Output, 40> physical_outputs{};
   struct {
     UINT attempts = 0;
     UINT flags = 0;
@@ -104,6 +105,7 @@ struct Fixture : cases::Mock {
   std::atomic_bool inject_old_wait{true};
   std::atomic_bool old_wait_enqueued{false};
   std::atomic_uint32_t presented{0}, creations{0}, initializations{0}, requested{1};
+  std::optional<UINT> readback_max_interpolations;
   UINT app_sources = 0, app_submissions = 0, accepted_app_submissions = 0;
   bool simulate_interpolation = false;
   bool warmed_from_base = false;
@@ -428,7 +430,15 @@ struct Fixture : cases::Mock {
     });
     sdk_proxy.Set(36, +[](Com* object) -> UINT { return Get(object).sdk_chain->GetCurrentBackBufferIndex(); });
     runtime->xefgSwapChainD3D12CreateContext = +[](ID3D12Device*, xefg_swapchain_handle_t* out) {
+      active->initialization = {};
       *out = reinterpret_cast<xefg_swapchain_handle_t>(static_cast<Mock*>(active));
+      return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    };
+    runtime->xefgSwapChainGetProperties = +[](xefg_swapchain_handle_t handle, xefg_swapchain_properties_t* out) {
+      const auto& fixture = *static_cast<Fixture*>(reinterpret_cast<Mock*>(handle));
+      const auto initialized = fixture.initialization.maxInterpolatedFrames;
+      out->maxSupportedInterpolations = (fixture.old_callbacks == OldCallbacks::CONFIGURED_GROUP && initialized != 0
+          ? initialized : fixture.max_supported_interpolations);
       return XEFG_SWAPCHAIN_RESULT_SUCCESS;
     };
     runtime->xellD3D12CreateContext = +[](ID3D12Device*, xell_context_handle_t* out) {
@@ -442,7 +452,9 @@ struct Fixture : cases::Mock {
           auto& fixture = *active;
           fixture.generation_queue = input_queue;
           fixture.initialization = *init;
-          fixture.sdk_interpolations = init->maxInterpolatedFrames;
+          fixture.initialization.maxInterpolatedFrames = std::min(init->maxInterpolatedFrames,
+              fixture.readback_max_interpolations.value_or(init->maxInterpolatedFrames));
+          fixture.sdk_interpolations = fixture.initialization.maxInterpolatedFrames;
           ++fixture.initializations;
           ComPtr<IDXGISwapChain1> chain;
           if (FAILED(factory->CreateSwapChainForHwnd(input_queue, hwnd, desc, fullscreen, nullptr, &chain))
@@ -527,7 +539,8 @@ struct Fixture : cases::Mock {
 
 inline int RunCase(bool simulate_interpolation, PresentStatus present_status = PresentStatus::NORMAL,
                    OldCallbacks old_callbacks = OldCallbacks::BASE, bool backpressure_old_base = false,
-                   PendingInterpolation pending = PendingInterpolation::PRODUCER_FENCE) {
+                   PendingInterpolation pending = PendingInterpolation::PRODUCER_FENCE,
+                   ColdCapacity cold_capacity = ColdCapacity::EXACT) {
   unsigned failures = 0;
   const auto check = [&](bool passed, const char* name) {
     std::printf("%s %s\n", passed ? "PASS" : "FAIL", name);
@@ -553,6 +566,13 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
     fixture.requested = 3;
   } else if (base_acknowledgement) {
     fixture.requested = BASE_ACKNOWLEDGEMENT_INTERPOLATIONS;
+  }
+  if (cold_capacity == ColdCapacity::FORMAT_LIMIT) {
+    fixture.requested = 5;
+    fixture.format_max_interpolations = 4;
+  } else if (cold_capacity == ColdCapacity::READBACK_LIMIT) {
+    fixture.requested = 4;
+    fixture.readback_max_interpolations = 3;
   }
   Fixture::active = &fixture;
   const DXGI_SWAP_CHAIN_DESC1 description{.Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -708,9 +728,9 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
       return failures == 0 ? 0 : 1;
     }
     if (configured_group) {
-      const auto physical = owner->window->RetainPhysicalOutput();
+      const auto physical = owner->handoff->setup.retained_output;
       if (!check(physical != nullptr && physical->Chain() == fixture.proxy.As<IDXGISwapChain4>(),
-                 "hot multiplier: the initial 2x uses the fixture's physical chain")) return 1;
+                 "multiplier: the initial presenter uses the fixture's physical chain")) return 1;
       UINT output_count = 0;
       const auto verify_group = [&](UINT interpolations, Output base) {
         const auto first = output_count;
@@ -731,9 +751,55 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
       };
       // A nonzero sync interval keeps deadline decisions out of this capacity
       // test while still taking the real SDK confirmation and staged copy path.
-      if (!check(present(1) == S_OK && fixture.warmed_from_base && verify_group(0, Output::BASE) && verify_stage(1),
-                 "hot multiplier: initial 2x warms on the original chain without snapshots")) return 1;
+      const auto reject_capacity = [&](UINT interpolations, UINT initialization_count) {
+        fixture.requested = interpolations;
+        if (present(1) != S_OK || !verify_group(0, Output::BASE)
+            || !Await([&] { return owner->handoff->ready.load(); })) return false;
+        if (present(1) != S_OK || !verify_group(0, Output::BASE)
+            || !adapter::SelectBase(owner, {.interpolations = interpolations})) return false;
+        const auto diagnostics = adapter::QueryDiagnostics(owner);
+        return owner->handoff->base_active && owner->window == nullptr && !owner->handoff->worker.joinable()
+            && fixture.initializations == initialization_count
+            && diagnostics.settings.requested.interpolations == interpolations
+            && diagnostics.settings.interpolation_state == sdk::SettingState::SDK_REJECTED
+            && diagnostics.settings.applied_interpolations == 0 && !diagnostics.settings.last_sdk_count_valid
+            && !diagnostics.submission.present_status_valid;
+      };
+      const auto initializations_before_refusal = fixture.initializations.load();
+      if (cold_capacity == ColdCapacity::READBACK_LIMIT) {
+        if (!check(reject_capacity(4, initializations_before_refusal),
+                   "cold capacity: a low readback starts in host B on the original chain")) return 1;
+      } else {
+        if (!check(present(1) == S_OK && fixture.warmed_from_base && verify_group(0, Output::BASE) && verify_stage(1),
+                   "multiplier: initial 2x warms on the original chain without snapshots")) return 1;
+        if (!check(present(1) == S_OK && verify_group(1, Output::NEW_SDK_BASE)
+                       && adapter::QueryDiagnostics(owner).settings.last_sdk_interpolations == 1,
+                   "multiplier: initial 2x sends one I and one B")) return 1;
+        if (cold_capacity == ColdCapacity::FORMAT_LIMIT) {
+          const auto fallback = adapter::QueryDiagnostics(owner).settings;
+          if (!check(fallback.requested.interpolations == 5 && fallback.initialized_max_interpolations == 1
+                         && fallback.interpolation_state == sdk::SettingState::UNSUPPORTED && fixture.initializations == 1,
+                     "cold capacity: an exact 6x request above the format limit starts a managed 2x fallback")) return 1;
+        } else {
+          fixture.format_max_interpolations = 4;
+          if (!check(reject_capacity(5, initializations_before_refusal),
+                     "hot capacity: 6x above the format limit keeps host B without building a mismatched receiver")) return 1;
+          fixture.format_max_interpolations.reset();
+          fixture.readback_max_interpolations = 3;
+          if (!check(reject_capacity(4, initializations_before_refusal + 1),
+                     "hot capacity: a lower successful 5x readback leaves host B active without a same-request rebuild")) return 1;
+        }
+      }
+      if (owner->handoff->base_active) {
+        const auto rejected_selection = owner->handoff->replacement->ReadSettings();
+        if (!check(rejected_selection.initialized_max_interpolations == 3 && rejected_selection.applied_interpolations == 3
+                       && rejected_selection.managed_receiver_interpolations == 4,
+                   "capacity refusal: the replacement retains its SDK selection separately from host B")) return 1;
+      }
+      fixture.format_max_interpolations.reset();
+      fixture.readback_max_interpolations.reset();
       for (const UINT interpolations : std::array{2u, 3u, 4u, 5u, 1u}) {
+        if (cold_capacity != ColdCapacity::EXACT && interpolations > 3) break;
         std::printf("hot multiplier: requesting %ux\n", interpolations + 1);
         const auto initializations = fixture.initializations.load();
         fixture.requested = interpolations;
@@ -758,7 +824,7 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
                        && !owner->handoff->base_active && fixture.warmed_from_base && verify_group(0, Output::BASE)
                        && fixture.initializations == initializations + 1 && verify_stage(interpolations),
                    "hot multiplier: the replacement warms with a new base and the exact snapshot capacity")) return 1;
-        if (interpolations >= 4) {
+        if (interpolations > 1) {
           const auto callbacks = fixture.synchronous_callbacks;
           const auto result = present(1);
           if (!check(result == S_OK && fixture.scheduled_interpolation
@@ -1718,6 +1784,10 @@ inline int Run() {
   const int staged_retry = RunCase(true, PresentStatus::NORMAL, OldCallbacks::STAGED_RETRY);
   const int base_acknowledgement = RunCase(true, PresentStatus::NORMAL, OldCallbacks::BASE_ACKNOWLEDGEMENT);
   const int hot_multiplier = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP);
+  const bool cold_capacity = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
+                                    PendingInterpolation::PRODUCER_FENCE, ColdCapacity::FORMAT_LIMIT) == 0
+      && RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
+                 PendingInterpolation::PRODUCER_FENCE, ColdCapacity::READBACK_LIMIT) == 0;
   const int paced_3x = RunPacedReceptionCase(3, 2);
   const int paced_4x = RunPacedReceptionCase(4, 3);
   const int snapshot_saturation_6x = RunPacedReceptionCase(6, 3);
@@ -1760,6 +1830,6 @@ inline int Run() {
   return (capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
           && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0
           && snapshot_saturation_6x == 0 && hot_multiplier == 0 && base_acknowledgement == 0 && paced_3x == 0 && paced_4x == 0
-          && snapshot_deadline == 0 && early_guides == 0 && dx11_copy_order ? 0 : 1);
+          && snapshot_deadline == 0 && early_guides == 0 && dx11_copy_order && cold_capacity ? 0 : 1);
 }
 }  // namespace standalone_xefg_handoff_cases

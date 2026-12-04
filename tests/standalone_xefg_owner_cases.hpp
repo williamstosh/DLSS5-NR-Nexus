@@ -801,13 +801,13 @@ void Run(Check check) {
             && rejected_attempt.capacity.has_value() && !rejected_attempt.rebind
             && rejected_attempt.capacity->requested_interpolations == 3 && rejected_attempt.capacity->device_max == 3u
             && rejected_attempt.capacity->format_query_result == XEFG_SWAPCHAIN_RESULT_SUCCESS
-            && rejected_attempt.capacity->format_max == 2u && rejected_attempt.capacity->submitted_max == 3u
+            && rejected_attempt.capacity->format_max == 2u && rejected_attempt.capacity->submitted_max == 2u
             && rejected_attempt.capacity->swap_chain_result == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT
             && rejected_attempt.result == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT
             && !rejected_attempt.capacity->readback_result && !rejected_attempt.capacity->initialized_max
             && !rejected_attempt.capacity->post_init_device_max && !rejected_attempt.capacity->applied_interpolations
             && rejected_capacity.fg_destroys == 1,
-        "the initial capacity observer distinguishes a successful format query from a rejected swap chain init");
+        "the initial capacity observer reports the format-capped request and a separately rejected swap chain init");
 
   Mock failed_readback;
   failed_readback.max_supported_interpolations = 3;

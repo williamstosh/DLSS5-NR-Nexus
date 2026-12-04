@@ -287,6 +287,17 @@ inline xefg_swapchain_result_t InitializeWindow(sdk::Window* window, const sdk::
   return retry;
 }
 
+inline bool ActivateHostBaseLocked(Owner& owner, bool pending_retry = false) noexcept {
+  auto& handoff = *owner.handoff;
+  if (!owner.window->TryHandoffTo(handoff.base.Get(), pending_retry ? &handoff.retry_base : nullptr)) return false;
+  handoff.base_active = true;
+  handoff.replacement = std::move(owner.window);
+  owner.diagnostics.settings = {.requested = owner.diagnostics.settings.requested};
+  owner.diagnostics.submission = {};
+  owner.status.enabled = false;
+  return true;
+}
+
 inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
                            void** context, IDXGISwapChain4** output,
                            std::optional<xefg_swapchain_result_t>* initialization = nullptr,
@@ -413,6 +424,20 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         if (info->fullscreen != nullptr) handoff.fullscreen = *info->fullscreen;
         setup.fullscreen = handoff.fullscreen ? &*handoff.fullscreen : nullptr;
         handoff.setup = std::move(setup);
+        const auto selection = owner->window->ReadSettings();
+        if (!selection.CanUseManagedReceiver()) {
+          // Initialization may report fewer frames after creating the physical
+          // chain. Preserve that chain and leave this request refused until it changes.
+          owner->diagnostics.settings.requested = selection.requested;
+          if (!ActivateHostBaseLocked(*owner)) {
+            result = XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+          } else {
+            handoff.result = XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+            handoff.ready.store(true, std::memory_order_release);
+            owner->diagnostics.settings.interpolation_state = sdk::SettingState::SDK_REJECTED;
+            owner->diagnostics.settings.interpolation_result = handoff.result;
+          }
+        }
       }
     }
     owner->diagnostics.initialization_result = result;
@@ -421,10 +446,12 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
       retire_failed_create();
       return WindowResult::FAILED;
     }
-    owner->diagnostics.settings = owner->window->ReadSettings();
-    owner->diagnostics.low_latency_enabled = owner->diagnostics.settings.xell_low_latency_configured;
-    const auto& properties = owner->window->Properties();
-    owner->status.gpu_memory_bytes = properties.tempBufferHeapSize + properties.tempTextureHeapSize + properties.constantBufferSize;
+    if (owner->window != nullptr) {
+      owner->diagnostics.settings = owner->window->ReadSettings();
+      owner->diagnostics.low_latency_enabled = owner->diagnostics.settings.xell_low_latency_configured;
+      const auto& properties = owner->window->Properties();
+      owner->status.gpu_memory_bytes = properties.tempBufferHeapSize + properties.tempTextureHeapSize + properties.constantBufferSize;
+    }
     // The returned application/frontend reference must precede the owner's
     // remaining proxy reference in destruction order.
     *output = (owner->handoff != nullptr ? static_cast<IDXGISwapChain4*>(owner->handoff->base.Get())
@@ -439,15 +466,6 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
     retire_failed_create();
     return WindowResult::FAILED;
   }
-}
-
-inline bool ActivateHostBaseLocked(Owner& owner, bool pending_retry = false) noexcept {
-  auto& handoff = *owner.handoff;
-  if (!owner.window->TryHandoffTo(handoff.base.Get(), pending_retry ? &handoff.retry_base : nullptr)) return false;
-  handoff.base_active = true;
-  handoff.replacement = std::move(owner.window);
-  owner.status.enabled = false;
-  return true;
 }
 
 inline void StartReplacementLocked(Owner& owner, const sdk::Settings& requested,
@@ -535,15 +553,22 @@ inline bool SelectBase(void* context, const sdk::Settings& requested) noexcept {
     if (handoff.worker.joinable()) handoff.worker.join();
     const bool requested_count_matches = requested.interpolations == handoff.setup.settings.interpolations;
     if (handoff.result >= 0 && requested_count_matches) {
+      const auto selection = handoff.replacement->ReadSettings();
       auto* presenter = handoff.replacement->StagedPresenter();
-      if (!handoff.base->TryHandoffTo(presenter, handoff.base_outputs)) return true;
-      owner.window = std::move(handoff.replacement);
-      owner.diagnostics.settings = owner.window->ReadSettings();
-      owner.next_present_id = 1;
-      handoff.base_active = false;
-      handoff.transition_read_fence.Reset();
-      handoff.ready.store(false, std::memory_order_relaxed);
-      return false;
+      if (presenter != nullptr && selection.requested.interpolations == requested.interpolations
+          && selection.CanUseManagedReceiver()) {
+        if (!handoff.base->TryHandoffTo(presenter, handoff.base_outputs)) return true;
+        owner.window = std::move(handoff.replacement);
+        owner.diagnostics.settings = selection;
+        owner.next_present_id = 1;
+        handoff.base_active = false;
+        handoff.transition_read_fence.Reset();
+        handoff.ready.store(false, std::memory_order_relaxed);
+        return false;
+      }
+      // A successfully initialized proxy may still have a different SDK selection
+      // from the fixed receiver. Remember the refusal while the host owns B.
+      handoff.result = XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
     }
     if (handoff.result < 0) {
       owner.diagnostics.retirement_result = handoff.result;
@@ -822,6 +847,8 @@ inline HRESULT BeginResizeChecked(void* context) noexcept {
     result = handoff.replacement->Close();
     handoff.ready.store(false, std::memory_order_relaxed);
     handoff.base_active = true;
+    owner.diagnostics.settings = {.requested = owner.diagnostics.settings.requested};
+    owner.diagnostics.submission = {};
     if (result >= 0) {
       auto& output = *handoff.setup.retained_output;
       if (!output.CanPresent(handoff.base.Get()) && !output.ChangeWriter(nullptr, handoff.base.Get())) {

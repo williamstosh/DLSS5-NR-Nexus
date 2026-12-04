@@ -201,12 +201,13 @@ enum class SettingState : uint8_t {
 
 struct SettingsStatus {
   Settings requested;
-  uint32_t device_max_interpolations = 0;
-  uint32_t initialized_max_interpolations = 0;
+  uint32_t device_max_interpolations = 0;  // Effective device limit for this format.
+  uint32_t initialized_max_interpolations = 0;  // Usable limit of the initialized context.
   uint32_t applied_interpolations = 0;  // Last accepted SDK selection.
   SettingState interpolation_state = SettingState::NOT_APPLIED;
   xefg_swapchain_result_t interpolation_result = XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
   bool interpolation_requires_recreate = false;
+  uint32_t managed_receiver_interpolations = 0;  // Fixed snapshot group size minus B; zero for borrowed slots.
   bool last_sdk_count_valid = false;
   uint32_t last_sdk_interpolations = 0;  // Frames sent to DXGI, not display events.
   uint32_t last_sdk_present_id = 0;
@@ -217,6 +218,13 @@ struct SettingsStatus {
   bool xell_limiter_available = false;
   SettingState xell_state = SettingState::NOT_APPLIED;
   xell_result_t xell_result = XELL_RESULT_ERROR_UNINITIALIZED;
+
+  bool CanUseManagedReceiver() const noexcept {
+    return applied_interpolations != 0 && applied_interpolations <= initialized_max_interpolations
+           && (managed_receiver_interpolations == 0 || applied_interpolations == managed_receiver_interpolations)
+           && (interpolation_state == SettingState::APPLIED
+               || (interpolation_state == SettingState::UNSUPPORTED && applied_interpolations == 1));
+  }
 };
 
 // On success all participating queues must remain idle through ApplySettings.
@@ -387,9 +395,9 @@ class SettingsControl {
  public:
   SettingsStatus status;
 
-  void SetBounds(uint32_t device_max, uint32_t initialized_max) {
-    status.device_max_interpolations = device_max;
-    status.initialized_max_interpolations = initialized_max;
+  void SetBounds(uint32_t device_format_max, uint32_t initialized_max, uint32_t post_init_max) {
+    status.device_max_interpolations = device_format_max;
+    status.initialized_max_interpolations = std::min({device_format_max, initialized_max, post_init_max});
     // The SDK starts with the initialized maximum. No current-count getter
     // exists; later changes are tracked by the setter and actual present status.
     status.applied_interpolations = initialized_max;
@@ -400,7 +408,8 @@ class SettingsControl {
     const bool same_request = status.requested.interpolations == count;
     status.requested.interpolations = count;
     if (status.interpolation_requires_recreate) return;
-    if (count == 0 || count > status.device_max_interpolations) {
+    if (count == 0 || count > status.device_max_interpolations
+        || (status.managed_receiver_interpolations != 0 && count != status.managed_receiver_interpolations)) {
       status.interpolation_state = SettingState::UNSUPPORTED;
       status.interpolation_result = XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
     } else if (count > status.initialized_max_interpolations) {
@@ -685,11 +694,21 @@ class Window {
         height, info.description.Format, &properties_);
     capacity.format_query_result = result;
     if (result < 0) return result;
-    capacity.format_max = properties_.maxSupportedInterpolations;
+    const auto format_max_interpolations = properties_.maxSupportedInterpolations;
+    capacity.format_max = format_max_interpolations;
+    const bool managed_multiframe = info.managed_handoff && runtime_->SupportsStagedMultiframe(info.settings.interpolations);
+    const bool exceeds_format = info.maximum_interpolations > format_max_interpolations;
+    const bool cold_format_fallback = exceeds_format && managed_multiframe && info.retained_output == nullptr;
+    if (format_max_interpolations == 0
+        || (exceeds_format && !cold_format_fallback)) {
+      return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+    }
+    initialization_.maxInterpolatedFrames = (cold_format_fallback ? 1u
+        : std::min(initialization_.maxInterpolatedFrames, format_max_interpolations));
     ComPtr<standalone_xefg_output::Factory> output_factory;
-    const bool staged_multiframe = info.managed_handoff && runtime_->SupportsStagedMultiframe(info.settings.interpolations);
+    const bool staged_multiframe = managed_multiframe && !cold_format_fallback;
     if (info.create_paced_output != nullptr
-        && (info.settings.interpolations == 1 || staged_multiframe || info.retained_output != nullptr)
+        && (info.settings.interpolations == 1 || managed_multiframe || info.retained_output != nullptr)
         && (info.fullscreen == nullptr || info.fullscreen->Windowed)) {
       try {
         physical_output_ = (info.retained_output != nullptr ? info.retained_output
@@ -766,20 +785,23 @@ class Window {
     }
     result = SetEnabledLocked(false);
     if (result < 0) return result;
-    settings_.SetBounds(device_max_interpolations, initialization_.maxInterpolatedFrames);
-    const auto usable_max = std::min(device_max_interpolations, initialization_.maxInterpolatedFrames);
+    const auto device_format_max = std::min(device_max_interpolations, format_max_interpolations);
+    settings_.SetBounds(device_format_max, initialization_.maxInterpolatedFrames, properties_.maxSupportedInterpolations);
+    const auto usable_max = settings_.status.initialized_max_interpolations;
     if (usable_max == 0) return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
     const auto count = info.settings.interpolations;
-    if (count == 0 || count > usable_max) {
-      // A saved setting from another device must not change today's default.
+    const auto receiver_interpolations = (staged_multiframe && StagedPresenter() != nullptr ? max_paced_interpolations_ : 0u);
+    if (receiver_interpolations == 0 && (count == 0 || count > usable_max)) {
+      // Only a direct or borrowed 2x receiver can use the safe SDK selection.
       settings_.ApplyInterpolation(*runtime_, context_, 1, true);
       if (settings_.status.interpolation_result < 0) return settings_.status.interpolation_result;
     }
+    settings_.status.managed_receiver_interpolations = receiver_interpolations;
     ApplySettingsLocked(info.settings);
+    capacity.applied_interpolations = settings_.status.applied_interpolations;
     if (settings_.status.interpolation_state == SettingState::SDK_REJECTED || settings_.status.interpolation_requires_recreate) {
       return settings_.status.interpolation_result;
     }
-    capacity.applied_interpolations = settings_.status.applied_interpolations;
     if (auto* presenter = StagedPresenter(); presenter != nullptr) {
       if (ingress_queue_ != nullptr) {
         expected_staged_outputs_ = presenter->BeginConfirmingOutputs();
