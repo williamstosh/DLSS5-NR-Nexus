@@ -1350,7 +1350,7 @@ inline void ObserveNativeDepthImageBarriers(VkCommandBuffer commands, uint32_t c
     if (desc.type != reshade::api::resource_type::texture_2d ||
         desc.texture.levels != 1 || desc.texture.depth_or_layers != 1 ||
         (desc.texture.format != reshade::api::format::d24_unorm_s8_uint &&
-         desc.texture.format != reshade::api::format::r24g8_typeless)) continue;
+         desc.texture.format != reshade::api::format::r24_g8_typeless)) continue;
     const auto& range = barrier.subresourceRange;
     const bool whole = range.baseMipLevel == 0 && range.baseArrayLayer == 0 &&
         (range.levelCount == 1 || range.levelCount == VK_REMAINING_MIP_LEVELS) &&
