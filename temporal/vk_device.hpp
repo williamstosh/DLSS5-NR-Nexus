@@ -26,6 +26,15 @@ inline VkLayerDeviceLink* NextDeviceLink(const VkDeviceCreateInfo& info) {
   return nullptr;
 }
 
+inline PFN_vkSetDeviceLoaderData DeviceLoaderDataCallback(const VkDeviceCreateInfo& info) {
+  for (auto* node = static_cast<const VkBaseInStructure*>(info.pNext); node != nullptr; node = node->pNext) {
+    if (node->sType != VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO) continue;
+    const auto* layer = reinterpret_cast<const VkLayerDeviceCreateInfo*>(node);
+    if (layer->function == VK_LOADER_DATA_CALLBACK) return layer->u.pfnSetDeviceLoaderData;
+  }
+  return nullptr;
+}
+
 enum class DlaaDeviceAvailability : uint8_t {
   NOT_REQUESTED,
   DISCOVERY_UNAVAILABLE,

@@ -613,6 +613,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   const auto* link = temporal::vulkan::NextDeviceLink(original);
   const auto instance_proc = (link != nullptr ? link->pfnNextGetInstanceProcAddr : nullptr);
   const auto device_proc = (link != nullptr ? link->pfnNextGetDeviceProcAddr : nullptr);
+  const auto set_loader_data = temporal::vulkan::DeviceLoaderDataCallback(original);
   const bool reserve = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
   bool timeline_available = false;
   std::vector<std::string> required{"VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32"};
@@ -790,12 +791,20 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
             .flags = queue.flags, .queueFamilyIndex = queue.queueFamilyIndex, .queueIndex = index};
         dispatch.get_queue2(*out, &queue_info, &native_queue);
       }
+      const bool present_queue = queue.queueFamilyIndex == creation.game_family && index == creation.present_index;
+      const bool acquire_queue = queue.queueFamilyIndex == creation.game_family && index == creation.acquire_index;
+      // These queues are obtained below vkGetDeviceQueue's public trampoline.
+      // Bind them to the real device dispatch before handing them to other layers.
+      if ((present_queue || acquire_queue) && native_queue != VK_NULL_HANDLE
+          && (set_loader_data == nullptr || set_loader_data(*out, native_queue) != VK_SUCCESS)) {
+        continue;
+      }
       if (native_queue != VK_NULL_HANDLE) {
         std::unique_lock lock(native_wsi_mutex);
         native_wsi_queues[native_queue] = owner;
         if (queue.queueFamilyIndex == creation.game_family && index == 0) dispatch.game_queue = native_queue;
-        if (queue.queueFamilyIndex == creation.game_family && index == creation.present_index) dispatch.present_queue = native_queue;
-        if (queue.queueFamilyIndex == creation.game_family && index == creation.acquire_index) dispatch.acquire_queue = native_queue;
+        if (present_queue) dispatch.present_queue = native_queue;
+        if (acquire_queue) dispatch.acquire_queue = native_queue;
       }
     }
   }
