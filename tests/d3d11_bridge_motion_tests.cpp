@@ -103,6 +103,8 @@ namespace native = renodx::addons::dlss5::internal;
 namespace params = renodx::addons::dlss5::bridge;
 std::vector<ComPtr<ID3D12Resource>> model_uploads;
 uint32_t model_calls = 0;
+uint32_t motion_init_calls = 0;
+uintptr_t motion_init_device = 0;
 std::vector<uint32_t> model_presets;
 struct MotionModel {
   uint32_t preset;
@@ -246,6 +248,17 @@ NVSDK_NGX_Result NVSDK_CONV BridgeNativeSrEvaluate(ID3D11DeviceContext* context,
   return result;
 }
 #endif
+NVSDK_NGX_Result NVSDK_CONV MotionInitModel(unsigned long long application_id, const wchar_t* data_path,
+    ID3D12Device* device, NVSDK_NGX_Version version, const NVSDK_NGX_Parameter*) {
+  if (application_id != native::kDirectApplicationId || data_path == nullptr || device == nullptr
+      || version != NVSDK_NGX_Version_API) {
+    return NVSDK_NGX_Result_Fail;
+  }
+  ++motion_init_calls;
+  motion_init_device = reinterpret_cast<uintptr_t>(device);
+  return NVSDK_NGX_Result_Success;
+}
+
 NVSDK_NGX_Result NVSDK_CONV MotionCreateModel(ID3D12GraphicsCommandList*, NVSDK_NGX_Feature,
     const NVSDK_NGX_Parameter* parameters, NVSDK_NGX_Handle** handle) {
   *handle = reinterpret_cast<NVSDK_NGX_Handle*>(new MotionModel{
@@ -535,6 +548,7 @@ int main(int argc, char** argv) {
     }
     if (!adaptive_native_snippet) {
       native::direct_api.module = GetModuleHandleW(nullptr);
+      native::direct_api.init = MotionInitModel;
       native::direct_api.create = MotionCreateModel;
       native::direct_api.evaluate = MotionEvaluateModel;
       native::direct_api.release = MotionReleaseModel;
@@ -4615,10 +4629,25 @@ int main(int argc, char** argv) {
       // Three watchdog trips intentionally make the production bridge lost for
       // the rest of this D3D11 session. The fixture starts a fresh bridge to
       // continue testing pending-delivery recovery; production does not.
+      auto* const previous_model_device = native::direct_device;
+      const auto init_before_recovery = motion_init_calls;
       native::ReleaseBridge();
       Check(native::EnsureBridgeUp(context.Get()) == native::kBridgeReady,
-          "fixture starts a fresh bridge after the watchdog burst");
+            "fixture starts a fresh bridge after the watchdog burst");
+      auto* const recovered_device = native::bridge.device12;
+      const bool device_changed = recovered_device != previous_model_device;
       mature(1, 0);
+      const auto expected_init_calls = init_before_recovery + static_cast<uint32_t>(device_changed);
+      Check(motion_init_calls == expected_init_calls, "only a different Bridge device reinitializes the model");
+      if (device_changed) {
+        Check(motion_init_device == reinterpret_cast<uintptr_t>(recovered_device),
+              "the model must initialize on the exact replacement Bridge device");
+      }
+      const auto recovered_frame = frame();
+      Check(model_calls == recovered_frame.calls_before + 1 && motion_init_calls == expected_init_calls,
+            "a subsequent frame reuses the recovered model without initialization");
+      std::printf("PASS Bridge Mock runtime recovery new_device=%u init_calls=%u steady_reuse=1\n",
+                  unsigned(device_changed), motion_init_calls - init_before_recovery);
       Check(native::bridge_pending_delivery_value == 0, "recovery clears pending delivery after real completion");
       std::printf("PASS failures Render/partial/SR/exception/generation/ring/watchdog/retire/recovery aliased=%u\n",
           unsigned(aliased));
