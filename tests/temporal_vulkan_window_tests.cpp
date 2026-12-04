@@ -25,6 +25,15 @@ namespace backend = renodx::addons::dlss5::temporal_backend;
 namespace vk = backend::vulkan;
 namespace device_selection = renodx::addons::dlss5::temporal::vulkan;
 
+// The host must reject even a non-null core GDPA result if the requested
+// instance API version isn't known. A real enabled KHR command remains legal.
+static_assert(!device_selection::AllowsHostTimelineEntry("vkWaitSemaphores", true));
+static_assert(!device_selection::AllowsHostTimelineEntry("vkGetSemaphoreCounterValue", false));
+static_assert(!device_selection::AllowsHostTimelineEntry("vkWaitSemaphoresKHR", false));
+static_assert(device_selection::AllowsHostTimelineEntry("vkWaitSemaphoresKHR", true));
+static_assert(device_selection::AllowsHostTimelineEntry("vkGetSemaphoreCounterValueKHR", true));
+static_assert(device_selection::AllowsHostTimelineEntry("vkQueueSubmit", false));
+
 void Require(VkResult result, const char* step) {
   if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
     throw std::runtime_error(std::string(step) + ": " + std::to_string(result));

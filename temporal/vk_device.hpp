@@ -33,6 +33,14 @@ enum class DlaaDeviceAvailability : uint8_t {
   READY,
 };
 
+// GDPA can return a core address above the application's requested version.
+// The original host's Vulkan instance version is not known here.
+constexpr bool AllowsHostTimelineEntry(std::string_view name, bool extension_enabled) {
+  if (name == "vkWaitSemaphores" || name == "vkGetSemaphoreCounterValue") return false;
+  if (name == "vkWaitSemaphoresKHR" || name == "vkGetSemaphoreCounterValueKHR") return extension_enabled;
+  return true;
+}
+
 struct DeviceCreation {
   VkDeviceCreateInfo info{};
   std::vector<std::string> extensions;

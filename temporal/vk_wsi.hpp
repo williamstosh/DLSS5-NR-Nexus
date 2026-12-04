@@ -66,9 +66,15 @@ inline VkResult VKAPI_CALL HookedNextCreateDevice(VkPhysicalDevice physical, con
   try {
     pending->native = std::make_unique<temporal::vulkan::DeviceCreation>(*info);
     auto& creation = *pending->native;
-    const bool reserve = pending->reserve && creation.UsePresentationTimeline(pending->timeline_available);
+    const bool can_enable_timeline = creation.ExposesExtension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
+        pending->available);
+    // ReShade can load us during instance creation, so the application's
+    // requested core version is not known for every instance. Reserve an
+    // independent WSI only with an explicitly enabled timeline extension.
+    const bool reserve = pending->reserve && can_enable_timeline
+        && creation.UsePresentationTimeline(pending->timeline_available);
     std::vector<std::string> required(pending->required.begin(), pending->required.end());
-    if (creation.additional_timeline.timelineSemaphore != VK_FALSE) {
+    if (reserve) {
       required.emplace_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
     }
     creation.AddExtensions(required, pending->available);
@@ -259,6 +265,12 @@ inline PFN_vkVoidFunction VKAPI_CALL NativeDeviceProc(VkDevice device, const cha
   const auto owner = NativeWsiDeviceFor(device);
   if (owner == nullptr || name == nullptr) return nullptr;
   const auto& dispatch = owner->dispatch;
+  if (std::string_view(name).starts_with("vkWaitSemaphores")
+      || std::string_view(name).starts_with("vkGetSemaphoreCounterValue")) {
+    const bool timeline_enabled = std::ranges::find(dispatch.enabled_extensions, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)
+        != dispatch.enabled_extensions.end();
+    if (!temporal::vulkan::AllowsHostTimelineEntry(name, timeline_enabled)) return nullptr;
+  }
   if (std::strcmp(name, "vkGetDeviceProcAddr") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&NativeDeviceProc);
   if (std::strcmp(name, "vkCreateSwapchainKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(dispatch.create_swapchain);
   if (std::strcmp(name, "vkDestroySwapchainKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(dispatch.destroy_swapchain);
