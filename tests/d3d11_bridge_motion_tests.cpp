@@ -518,6 +518,33 @@ int main(int argc, char** argv) {
     if (strict_debug) {
       Check(SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&adaptive_debug))), "Bridge requires D3D12 Debug Layer");
       adaptive_debug->EnableDebugLayer();
+
+      // The private factory does not inherit the global debug layer.
+      // Configure the actual factory that the Bridge will use, not a second device.
+      namespace directx = renodx::utils::directx;
+      Check(directx::Initialize(), "Bridge debug fixture initializes the DirectX loader");
+      static const auto get_interface = directx::pD3D12GetInterface;
+      if (get_interface != nullptr) {
+        directx::pD3D12GetInterface = +[](REFCLSID clsid, REFIID iid, void** output) -> HRESULT {
+          const auto result = get_interface(clsid, iid, output);
+          if (FAILED(result) || clsid != CLSID_D3D12DeviceFactory || iid != __uuidof(ID3D12DeviceFactory)) {
+            return result;
+          }
+          auto* factory = static_cast<ID3D12DeviceFactory*>(*output);
+          if (factory == nullptr) return E_UNEXPECTED;
+          ComPtr<ID3D12Debug> debug;
+          const auto configured = factory->GetConfigurationInterface(CLSID_D3D12Debug, IID_PPV_ARGS(&debug));
+          if (FAILED(configured) || debug == nullptr) {
+            std::fprintf(stderr, "Bridge private factory debug layer configuration failed: 0x%08X\n",
+                         unsigned(configured));
+            factory->Release();
+            *output = nullptr;
+            return E_FAIL;
+          }
+          debug->EnableDebugLayer();
+          return result;
+        };
+      }
     }
     ComPtr<IDXGIFactory4> factory;
     ComPtr<IDXGIAdapter1> adapter;
@@ -560,8 +587,14 @@ int main(int argc, char** argv) {
     ComPtr<ID3D11InfoQueue> adaptive_info11;
     ComPtr<ID3D12InfoQueue> adaptive_info12;
     if (strict_debug) {
-      Check(SUCCEEDED(device.As(&adaptive_info11))
-          && SUCCEEDED(native::bridge.device12->QueryInterface(IID_PPV_ARGS(&adaptive_info12))),
+      const auto info11_result = device.As(&adaptive_info11);
+      const auto info12_result = native::bridge.device12->QueryInterface(IID_PPV_ARGS(&adaptive_info12));
+      if (FAILED(info11_result) || FAILED(info12_result)) {
+        std::fprintf(stderr, "Bridge debug InfoQueue: D3D11=0x%08X D3D12=0x%08X\n",
+                     unsigned(info11_result), unsigned(info12_result));
+      }
+      Check(SUCCEEDED(info11_result) && adaptive_info11 != nullptr
+          && SUCCEEDED(info12_result) && adaptive_info12 != nullptr,
           "Bridge requires both real D3D11 and D3D12 InfoQueues");
       std::cout << (edit_reuse_production ? "BRIDGE_EDIT_REUSE_PRODUCTION"
           : ordinary_present_prequeue ? "BRIDGE_ORDINARY_PRESENT_PREQUEUE"
