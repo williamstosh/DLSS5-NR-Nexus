@@ -71,6 +71,8 @@ struct Frame {
 // outstanding. The owner serializes access and proves its completion boundary.
 struct Binding {
   ComPtr<ID3D12DescriptorHeap> shader_views, render_targets;
+  const ID3D12Device* prepared_owner = nullptr;
+  const ID3D12Resource* prepared_layer = nullptr;
   ComPtr<ID3D12Resource> destination, layer;
   ComPtr<ID3D12PipelineState> pipeline;
   ComPtr<ID3D12RootSignature> root;
@@ -232,7 +234,10 @@ float4 PS(float4 position : SV_Position) : SV_Target {
   // A slot owner can reserve the two fallible heap allocations before it
   // schedules interpolation. This does not certify the eventual SDK output
   // resource, occupy the recording, submit anything, or retire earlier use.
-  Status ReserveDescriptors(Binding* binding) {
+  Status PrepareOwnedFfxDescriptors(Binding* binding, const ID3D12Resource* owned_layer) {
+    if (owned_layer == nullptr) {
+      return {.result = Result::INVALID_INPUT, .hresult = E_INVALIDARG, .rejection = Rejection::ARGUMENTS};
+    }
     if (device_ == nullptr || binding == nullptr) {
       return {.result = Result::INVALID_INPUT, .hresult = E_INVALIDARG, .rejection = Rejection::ARGUMENTS};
     }
@@ -264,13 +269,20 @@ float4 PS(float4 position : SV_Position) : SV_Target {
       const auto hr = device_->CreateDescriptorHeap(&targets, IID_PPV_ARGS(&binding->render_targets));
       if (FAILED(hr)) return {.hresult = hr, .rejection = Rejection::RTV_HEAP};
     }
+    binding->prepared_owner = device_.Get();
+    binding->prepared_layer = owned_layer;
     return {.result = Result::READY, .hresult = S_OK};
   }
 
   // This is a presenter's private command recording. It must be outside an
   // active render pass, with predication disabled; rebind graphics state for
   // any subsequent work. Destination/layer resource states are restored.
-  Status RecordGenerated(const Frame& frame, Binding* binding) {
+  // FFX supplies its own callback list and destination on the registered
+  // window device. The layer and per-slot descriptors were created on that
+  // same device by the owner before admitting this source. Do not query
+  // resource/heap device identity again under the SDK presentation callback:
+  // host GetDevice can hold the ReShade adapter lock while entering D3D12.
+  Status RecordGeneratedForOwnedFfx(const Frame& frame, const void* callback_device, Binding* binding) {
     if (frame.layer == nullptr) return {.result = Result::UNCHANGED, .hresult = S_FALSE};
     if (device_ == nullptr || binding == nullptr || frame.commands == nullptr || frame.destination == nullptr
         || frame.destination == frame.layer || frame.commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
@@ -285,19 +297,9 @@ float4 PS(float4 position : SV_Position) : SV_Target {
     if ((frame.domain == BlendDomain::LINEAR_SRGB) != is_srgb(target_format_)) {
       return {.result = Result::INVALID_INPUT, .hresult = E_INVALIDARG, .rejection = Rejection::BLEND_DOMAIN};
     }
-    ComPtr<IUnknown> identity;
-    if (const auto hr = device_.As(&identity); FAILED(hr)) {
-      return {.hresult = hr, .rejection = Rejection::DEVICE_IDENTITY};
-    }
-    for (ID3D12DeviceChild* child : {static_cast<ID3D12DeviceChild*>(frame.commands),
-                                     static_cast<ID3D12DeviceChild*>(frame.destination),
-                                     static_cast<ID3D12DeviceChild*>(frame.layer)}) {
-      ComPtr<IUnknown> other;
-      const auto hr = child->GetDevice(IID_PPV_ARGS(&other));
-      if (FAILED(hr) || other.Get() != identity.Get()) {
-        return {.result = Result::INVALID_INPUT, .hresult = (FAILED(hr) ? hr : E_INVALIDARG),
-                .rejection = Rejection::DEVICE_IDENTITY};
-      }
+    if (callback_device != device_.Get() || binding->prepared_owner != device_.Get()
+        || binding->prepared_layer != frame.layer || binding->shader_views == nullptr || binding->render_targets == nullptr) {
+      return {.result = Result::INVALID_INPUT, .hresult = E_INVALIDARG, .rejection = Rejection::DEVICE_IDENTITY};
     }
     ComPtr<IUnknown> target_identity, layer_identity;
     if (FAILED(frame.destination->QueryInterface(IID_PPV_ARGS(&target_identity)))
@@ -332,7 +334,6 @@ float4 PS(float4 position : SV_Position) : SV_Target {
       return {.result = Result::UNSUPPORTED, .hresult = (FAILED(hr) ? hr : DXGI_ERROR_UNSUPPORTED),
               .rejection = Rejection::SHADER_LOAD};
     }
-    if (const auto reserve = ReserveDescriptors(binding); reserve.result != Result::READY) return reserve;
     const D3D12_SHADER_RESOURCE_VIEW_DESC view{
         .Format = layer_format, .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D, .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, .Texture2D = {.MipLevels = 1}};
     const D3D12_RENDER_TARGET_VIEW_DESC rtv{.Format = target_format_, .ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D};

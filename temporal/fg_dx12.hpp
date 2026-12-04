@@ -388,11 +388,11 @@ static ffxReturnCode_t Present(ffxCallbackDescFrameGenerationPresent* parameters
     if (slot != window->slots.end()) {
       if (parameters->isGeneratedFrame && slot->interpolation_gui != nullptr) {
         const auto& bounds = window->description;
-        const auto composited = window->gui_compositor.RecordGenerated(
+        const auto composited = window->gui_compositor.RecordGeneratedForOwnedFfx(
             {.commands = commands, .destination = destination, .destination_state = destination_state,
              .layer = slot->interpolation_gui->image.Get(),
              .destination_rect = {.width = bounds.Width, .height = bounds.Height}},
-            &slot->gui_binding);
+            parameters->device, &slot->gui_binding);
         if (composited.result == fg_ui_composition::Result::RECORDED) {
           // The SDK submits this private direct list immediately after the
           // callback. Its replacement-buffer fence owns slot reuse.
@@ -673,7 +673,8 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
       window->Wait();
     }
     if (separate_gui && !reset && window->warm_sources >= 6 && window->accepted_gui != nullptr
-        && window->gui_compositor.ReserveDescriptors(&slot.gui_binding).result != fg_ui_composition::Result::READY) {
+        && window->gui_compositor.PrepareOwnedFfxDescriptors(
+            &slot.gui_binding, window->accepted_gui->image.Get()).result != fg_ui_composition::Result::READY) {
       receipt->result = WindowResult::HOST_GUI_FAILED;
       return receipt->result;
     }
