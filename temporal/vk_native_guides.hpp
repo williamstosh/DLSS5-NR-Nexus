@@ -27,17 +27,24 @@ struct NativeGuides {
   bool jitter_known = false, motion_jittered = false, depth_inverted = false;
 };
 
+// D3D12 can report a different linear format for a depth plane. Its
+// footprint describes the copy, not the identity of the receiving texture.
+constexpr bool NativeGuideTransferMatches(const D3D12_SUBRESOURCE_FOOTPRINT& footprint,
+                                          DXGI_FORMAT resource_format, const NativeGuidePlane& plane) {
+  return footprint.Width == plane.extent.width && footprint.Height == plane.extent.height
+      && resource_format == plane.format && footprint.RowPitch == plane.row_bytes;
+}
+
 struct NativeGuideTransfer {
   std::unique_ptr<SharedBuffer> staging;
   Microsoft::WRL::ComPtr<ID3D12Resource> texture;
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+  DXGI_FORMAT resource_format = DXGI_FORMAT_UNKNOWN;
   bool initialized = false;
 
   bool Ensure(InteropDevice* device, const NativeGuidePlane& plane) {
     if (plane.buffer == VK_NULL_HANDLE) return false;
-    const auto& native = footprint.Footprint;
-    if (staging != nullptr && native.Width == plane.extent.width && native.Height == plane.extent.height
-        && native.Format == plane.format && native.RowPitch == plane.row_bytes) return true;
+    if (staging != nullptr && NativeGuideTransferMatches(footprint.Footprint, resource_format, plane)) return true;
     const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
     const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         .Width = plane.extent.width, .Height = plane.extent.height, .DepthOrArraySize = 1, .MipLevels = 1,
@@ -56,6 +63,7 @@ struct NativeGuideTransfer {
     }
     texture = std::move(image);
     footprint = layout;
+    resource_format = plane.format;
     initialized = false;
     return true;
   }

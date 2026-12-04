@@ -16,6 +16,7 @@
 #include "../temporal/vk_device.hpp"
 #include "../temporal/vk_interop.hpp"
 #include "../temporal/vk_native_depth_layout.hpp"
+#include "../temporal/vk_native_guides.hpp"
 
 namespace {
 using renodx::addons::dlss5::temporal_backend::vulkan::D24S8Transfer;
@@ -27,6 +28,13 @@ static_assert(D24S8Transfer(kJoint, kDepth, VK_IMAGE_LAYOUT_GENERAL) == 0);
 static_assert(D24S8Transfer(VK_IMAGE_ASPECT_STENCIL_BIT, kJoint, VK_IMAGE_LAYOUT_GENERAL) == 0);
 static_assert(D24S8Transfer(kJoint, kJoint, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL) == 0);
 static_assert(D24S8Transfer(kJoint, kJoint, VK_IMAGE_LAYOUT_UNDEFINED) == 0);
+using namespace renodx::addons::dlss5::temporal_backend::vulkan;
+constexpr D3D12_SUBRESOURCE_FOOTPRINT kD24Plane{DXGI_FORMAT_R32_TYPELESS, 7, 2, 1, 512};
+constexpr NativeGuidePlane kD24Input{.format = DXGI_FORMAT_R24G8_TYPELESS, .extent = {7, 2}, .row_bytes = 512};
+static_assert(NativeGuideTransferMatches(kD24Plane, DXGI_FORMAT_R24G8_TYPELESS, kD24Input));
+static_assert(!NativeGuideTransferMatches(kD24Plane, DXGI_FORMAT_R32_TYPELESS, kD24Input));
+constexpr NativeGuidePlane kWrongPitch{.format = DXGI_FORMAT_R24G8_TYPELESS, .extent = {7, 2}, .row_bytes = 256};
+static_assert(!NativeGuideTransferMatches(kD24Plane, DXGI_FORMAT_R24G8_TYPELESS, kWrongPitch));
 }  // namespace
 
 namespace temporal = renodx::addons::dlss5::temporal::vulkan;
