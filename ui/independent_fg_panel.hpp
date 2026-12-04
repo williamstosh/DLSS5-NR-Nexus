@@ -46,6 +46,7 @@ constexpr bool OwnsSetting(std::string_view key) {
   return key == "NRIndependentFG" || key == "NRIndependentFGBackend" || key == "NRPresentFrames"
       || key == "NRPresentFgSource" || key == "NRPresentBlockHudless"
       || key == "NRIndependentXeFGFrames" || key == "NRIndependentXeFGPresentPacing"
+      || key == "NRIndependentXeFGDx11CopyOrder"
       || key == "NRIndependentXeFGDisplayQueuePriority" || key == "NRIndependentXeLLOutputFps"
       || key == "NRIndependentFfxSafetyMarginMs" || key == "NRIndependentFfxVariance" || key == "NRIndependentFfxHybridSleep"
       || key == "NRIndependentFfxHybridSpin" || key == "NRIndependentFfxFenceEvent";

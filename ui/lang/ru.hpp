@@ -84,6 +84,8 @@ inline constexpr Translation kRu[] = {
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f мс / P95 %.1f мс (замеров: %u)"},
     {"No confirmed display intervals", "Нет подтверждённых интервалов показа"},
     {"If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game.", "Если кадры отображаются неравномерно или камера движется рывками, попробуйте включить или выключить этот параметр и перезапустить игру."},
+    {"DX11 copy ordering (experimental)", "Порядок копирования в DX11 (экспериментально)"},
+    {"Requires XeSS-FG 2x with experimental pacing on DX11 Bridge. Frame pacing and camera response can vary by game. Restart the game after changing this setting.", "Требуется XeSS-FG 2x с включённым экспериментальным режимом показа кадров через DX11 Bridge. Равномерность кадров и отклик камеры могут различаться в зависимости от игры. После изменения настройки перезапустите игру."},
     {"XeSS-FG display queue priority", "Приоритет очереди вывода XeSS-FG"},
     {"Normal priority", "Обычный приоритет"},
     {"High priority", "Высокий приоритет"},

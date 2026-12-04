@@ -84,6 +84,8 @@ inline constexpr Translation kIt[] = {
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f ms / P95 %.1f ms (%u campioni)"},
     {"No confirmed display intervals", "Nessun intervallo di visualizzazione confermato"},
     {"If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game.", "Se la cadenza dei fotogrammi è irregolare o la telecamera si muove a scatti, prova ad attivare o disattivare questa impostazione e riavvia il gioco."},
+    {"DX11 copy ordering (experimental)", "Ordine di copia DX11 (sperimentale)"},
+    {"Requires XeSS-FG 2x with experimental pacing on DX11 Bridge. Frame pacing and camera response can vary by game. Restart the game after changing this setting.", "Richiede XeSS-FG 2x con la cadenza di presentazione sperimentale attiva su DX11 Bridge. La regolarità dei fotogrammi e la risposta della telecamera possono variare in base al gioco. Riavvia il gioco dopo aver modificato questa impostazione."},
     {"XeSS-FG display queue priority", "Priorità della coda di presentazione di XeSS-FG"},
     {"Normal priority", "Priorità normale"},
     {"High priority", "Priorità alta"},

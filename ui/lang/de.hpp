@@ -84,6 +84,8 @@ inline constexpr Translation kDe[] = {
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f ms / P95 %.1f ms (%u Messwerte)"},
     {"No confirmed display intervals", "Keine bestätigten Anzeigeintervalle"},
     {"If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game.", "Wenn die Bildabstände ungleichmäßig sind oder Kamerabewegungen ruckeln, schalten Sie diese Einstellung probeweise ein oder aus und starten Sie das Spiel neu."},
+    {"DX11 copy ordering (experimental)", "DX11-Kopierreihenfolge (experimentell)"},
+    {"Requires XeSS-FG 2x with experimental pacing on DX11 Bridge. Frame pacing and camera response can vary by game. Restart the game after changing this setting.", "Erfordert XeSS-FG 2x mit aktiviertem experimentellem Ausgaberhythmus über DX11 Bridge. Bildabstände und Kamerareaktion können je nach Spiel variieren. Starten Sie das Spiel nach einer Änderung dieser Einstellung neu."},
     {"XeSS-FG display queue priority", "Priorität der XeSS-FG-Ausgabewarteschlange"},
     {"Normal priority", "Normale Priorität"},
     {"High priority", "Hohe Priorität"},

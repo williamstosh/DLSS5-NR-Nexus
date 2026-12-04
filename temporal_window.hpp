@@ -2375,7 +2375,7 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
 
 inline temporal_backend::WindowResult CreateStandaloneXeFG(
     const temporal_backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output,
-    bool managed_handoff) noexcept {
+    bool managed_handoff, temporal_backend::standalone_xefg_output::BridgeCopyOrder* dx11_copy_order = nullptr) noexcept {
   using namespace temporal_backend;
   if (window == nullptr || window->library_path == nullptr || window->description == nullptr
       || fg::xefg::OwnsStream()) return WindowResult::INVALID_INPUT;
@@ -2434,7 +2434,8 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
                  + " applied=" + value(capacity.applied_interpolations)
                  + " result=" + std::to_string(result));
            });
-         }};
+         },
+         .bridge_copy_order = (bind_application_latency != nullptr ? dx11_copy_order : nullptr)};
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.
     if (!fg::PinRuntimeCallback() || !fg::xefg::ReserveStandaloneImages(frame_generation_path.c_str(), latency_path.c_str())) {
@@ -2647,11 +2648,17 @@ inline HRESULT CreateIndependentDxgi(
                                                     },
                                                     .submitted = AfterIndependentWindowFrame<Dx11SourceFrame>,
                                                     .context = &temporal_callbacks_active}};
+      auto dx11_functions = functions;
+      if (use_xefg && standalone_xefg_dx11_copy_order.load(std::memory_order_relaxed)) {
+        dx11_functions.create = +[](const CreateWindowDx12* window, void** configured, IDXGISwapChain4** chain) noexcept {
+          return CreateStandaloneXeFG(window, configured, chain, false, &bridge.xefg_copy_order);
+        };
+      }
       if (use_xefg && module->create_configured_frontend_with_receipt11 != nullptr) {
-        result = module->create_configured_frontend_with_receipt11(&create, &functions, &PrepareIndependentDx11Frame,
+        result = module->create_configured_frontend_with_receipt11(&create, &dx11_functions, &PrepareIndependentDx11Frame,
                                                                    &owner, output);
       } else if (use_xefg) {
-        result = module->create_configured_frontend11(&create, &functions, &owner, output);
+        result = module->create_configured_frontend11(&create, &dx11_functions, &owner, output);
       } else {
         result = module->create_frontend11(&create, &owner, output);
       }

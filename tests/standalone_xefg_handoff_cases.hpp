@@ -96,6 +96,7 @@ struct Fixture : cases::Mock {
   } blocked_interpolation;
   DXGI_SWAP_CHAIN_DESC1 physical_desc{};
   backend::XeFGHandoffDx12 route;
+  std::optional<backend::XeFGDx11CopyOrderControl> copy_order_control;
   std::atomic_bool inject_old_wait{true};
   std::atomic_bool old_wait_enqueued{false};
   std::atomic_uint32_t presented{0}, creations{0}, initializations{0}, requested{1};
@@ -240,11 +241,24 @@ struct Fixture : cases::Mock {
       auto& fixture = Get(object);
       if (key == backend::XEFG_SELECT_BASE_DXGI && size == sizeof(fixture.route) && data != nullptr) {
         std::memcpy(&fixture.route, data, size);
+      } else if (key == backend::XEFG_DX11_COPY_ORDER_CONTROL) {
+        if (size == 0 && data == nullptr) {
+          fixture.copy_order_control.reset();
+        } else {
+          if (size != sizeof(backend::XeFGDx11CopyOrderControl) || data == nullptr) return E_INVALIDARG;
+          std::memcpy(&fixture.copy_order_control.emplace(), data, size);
+        }
       }
       return S_OK;
     });
     proxy.Set(5, +[](Com* object, REFGUID key, UINT* size, void* data) -> HRESULT {
-      auto& fixture = Get(object);
+      const auto& fixture = Get(object);
+      if (key == backend::XEFG_DX11_COPY_ORDER_CONTROL && fixture.copy_order_control.has_value()) {
+        if (size == nullptr || data == nullptr || *size < sizeof(*fixture.copy_order_control)) return E_INVALIDARG;
+        *size = sizeof(*fixture.copy_order_control);
+        std::memcpy(data, &*fixture.copy_order_control, *size);
+        return S_OK;
+      }
       if (key != backend::XEFG_SELECT_BASE_DXGI || fixture.route.select_base == nullptr) return DXGI_ERROR_NOT_FOUND;
       if (size == nullptr || data == nullptr || *size < sizeof(fixture.route)) return E_INVALIDARG;
       *size = sizeof(fixture.route);
@@ -1317,6 +1331,111 @@ inline int RunEarlyGuideOwnershipCase() {
   return 0;
 }
 
+enum class CopyOrderPreference { OFF, UNCLAIMED, ON };
+
+inline int RunDx11CopyOrderCase(CopyOrderPreference preference) {
+  namespace staged = backend::standalone_xefg_output;
+  constexpr UINT present_flags = DXGI_PRESENT_ALLOW_TEARING;
+  const auto check = [=](bool passed, const char* message) {
+    if (!passed) std::printf("FAIL DX11 copy ordering mode %u: %s\n", static_cast<unsigned>(preference), message);
+    return passed;
+  };
+  Fixture fixture;
+  fixture.simulate_interpolation = true;
+  Fixture::active = &fixture;
+  constexpr DXGI_SWAP_CHAIN_DESC1 description{
+      .Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+      .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
+      .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
+      .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING};
+  constexpr D3D12_COMMAND_QUEUE_DESC direct{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+  if (!check(SUCCEEDED(fixture.InitializeFixture(description))
+                 && SUCCEEDED(fixture.graphics_device->CreateCommandQueue(&direct, IID_PPV_ARGS(&fixture.generation_queue))),
+             "the Bridge and mock Intel writer own distinct WARP queues")) return 1;
+  fixture.runtime->xefgSwapChainD3D12InitFromSwapChainDesc =
+      +[](xefg_swapchain_handle_t, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1* desc,
+          const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, ID3D12CommandQueue* queue,
+          IDXGIFactory2* factory, const xefg_swapchain_d3d12_init_params_t* initialization) {
+        auto& mock = *Fixture::active;
+        if (queue != mock.application_queue.Get()) return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+        mock.initialization = *initialization;
+        ++mock.initializations;
+        ComPtr<IDXGISwapChain1> chain;
+        return (SUCCEEDED(factory->CreateSwapChainForHwnd(mock.generation_queue.Get(), hwnd, desc, fullscreen, nullptr, &chain))
+                && SUCCEEDED(chain.As(&mock.sdk_chain)))
+            ? XEFG_SWAPCHAIN_RESULT_SUCCESS : XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
+      };
+
+  auto* const source = fixture.application_queue.Get();
+  ComPtr<ID3D12Fence> hold_display;
+  if (!check(SUCCEEDED(fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&hold_display))),
+             "the physical display queue can be held independently of the producer")) return 1;
+  staged::BridgeCopyOrder order;
+  order.SetQueue(source);
+  sdk::Window window;
+  const auto release_gate = [&](ID3D12Fence* fence) {
+    fence->Signal(1);
+    hold_display->Signal(1);
+  };
+  const std::unique_ptr<ID3D12Fence, decltype(release_gate)> gate_scope(fixture.block_old.Get(), release_gate);
+  const auto initialized = window.Initialize({.runtime = fixture.runtime, .queue = source, .factory = fixture.factory.Get(),
+      .window = reinterpret_cast<HWND>(&fixture), .description = description, .maximum_interpolations = 1,
+      .settings = {.interpolations = 1}, .create_paced_output = &Fixture::CreatePhysical,
+      .bridge_copy_order = (preference == CopyOrderPreference::OFF ? nullptr : &order)});
+  if (!check(initialized == XEFG_SWAPCHAIN_RESULT_SUCCESS && window.StagedPresenter() != nullptr,
+             "the production unmanaged 2x Window uses the staged physical output in all modes")) return 1;
+  if (!check(fixture.copy_order_control.has_value() == (preference != CopyOrderPreference::OFF),
+             "only the requested path publishes a Bridge drain callback")) return 1;
+  if (preference == CopyOrderPreference::ON) {
+    const auto control = backend::TakeXeFGDx11CopyOrderControl(window.SwapChain());
+    if (!check(control.context != nullptr && control.before_drain != nullptr
+                   && backend::TakeXeFGDx11CopyOrderControl(window.SwapChain()).context == nullptr,
+               "the DX11 frontend claim enables ordering and consumes the callback once")) return 1;
+  }
+
+  const auto present = [&](uint32_t id, sdk::Receipt* receipt) {
+    const sdk::Frame frame{.base = {.texture = fixture.backbuffers.back().Get(), .state = D3D12_RESOURCE_STATE_PRESENT},
+        .motion = {.texture = fixture.motion_texture.Get()}, .depth = {.texture = fixture.depth_texture.Get()},
+        .source_epoch = 1, .source_sequence = id, .color_version = id, .present_id = id, .camera_valid = true};
+    return window.Prepare(frame, receipt) == XEFG_SWAPCHAIN_RESULT_SUCCESS && receipt->prepare_result == S_OK
+        && SUCCEEDED(source->Signal(fixture.old_progress.Get(), id))
+        && SUCCEEDED(fixture.generation_queue->Wait(fixture.old_progress.Get(), id))
+        && window.Present(0, present_flags, nullptr, receipt) == S_OK;
+  };
+  sdk::Receipt receipt;
+  if (!check(present(1, &receipt) && receipt.reset_history && Await([&] { return fixture.presented.load() == 1; })
+                 && SUCCEEDED(fixture.display_queue->Signal(fixture.display_progress.Get(), 1))
+                 && Await([&] { return fixture.display_progress->GetCompletedValue() == 1; })
+                 && SUCCEEDED(fixture.display_queue->Wait(hold_display.Get(), 1))
+                 && SUCCEEDED(fixture.display_queue->Signal(fixture.display_progress.Get(), 2)),
+             "the warmup retires before the physical queue is held")) return 1;
+  if (!check(present(2, &receipt) && receipt.GeneratedOutputWasQueued() && fixture.old_wait_enqueued
+                 && SUCCEEDED(source->Signal(fixture.application_progress.Get(), 1)),
+             "an eligible I is admitted while its writer is still held")) return 1;
+  const auto source_finished = [&] { return fixture.application_progress->GetCompletedValue() == 1; };
+  const bool expect_order = preference == CopyOrderPreference::ON;
+  if (!check(window.StagedPresenter()->HasCopyOrderWait() == expect_order
+                 && Await(source_finished, expect_order ? std::chrono::milliseconds(100) : std::chrono::seconds(4)) != expect_order,
+             "only a claimed On window prevents the next Bridge work from passing the held I")) return 1;
+  if (!check(fixture.AdmitTagged(Output::OLD_SDK_BASE, 0, present_flags) == S_OK, "the matching B has been accepted")) return 1;
+  if (preference == CopyOrderPreference::UNCLAIMED) {
+    // Old companions cannot claim the control. Stop must still drain queued I and B.
+    window.StagedPresenter()->StopReceivingOutputs();
+  }
+  if (!check(SUCCEEDED(fixture.generation_queue->Signal(fixture.old_progress.Get(), 3))
+                 && SUCCEEDED(fixture.block_old->Signal(1))
+                 && Await([&] { return fixture.old_progress->GetCompletedValue() == 3 && fixture.presented.load() >= 2; })
+                 && fixture.display_progress->GetCompletedValue() == 1
+                 && (!expect_order || !Await(source_finished, std::chrono::milliseconds(100))),
+             "producer retirement and submission to the mock physical chain do not release a held display copy")) return 1;
+  if (!check(SUCCEEDED(hold_display->Signal(1))
+                 && Await(source_finished) && Await([&] { return fixture.presented.load() == 3; })
+                 && fixture.physical_outputs[1] == Output::OLD_INTERPOLATION && fixture.physical_outputs[2] == Output::OLD_SDK_BASE,
+             "after the display queue is released, the Bridge advances and both accepted frames reach the physical chain")) return 1;
+  return check(window.Close() == XEFG_SWAPCHAIN_RESULT_SUCCESS && fixture.graphics_device->GetDeviceRemovedReason() == S_OK,
+               "both queues and the owner retire cleanly") ? 0 : 1;
+}
+
 inline int Run() {
   const int capacity = RunCase(false);
   const int pending_interpolation = RunCase(true);
@@ -1334,6 +1453,12 @@ inline int Run() {
   const int paced_4x = RunPacedReceptionCase(4, 3);
   const int snapshot_deadline = RunSnapshotDeadlineCase();
   const int early_guides = RunEarlyGuideOwnershipCase();
+  const bool dx11_copy_order = RunDx11CopyOrderCase(CopyOrderPreference::OFF) == 0
+      && RunDx11CopyOrderCase(CopyOrderPreference::UNCLAIMED) == 0
+      && RunDx11CopyOrderCase(CopyOrderPreference::ON) == 0;
+  if (dx11_copy_order) {
+    std::puts("PASS DX11 XeFG copy ordering Off, unclaimed, and On evidence=WARP+MOCK");
+  }
   if (early_guides == 0) {
     std::puts("PASS staged DX12 early guide ownership evidence=WARP+MOCK");
   }
@@ -1355,6 +1480,6 @@ inline int Run() {
   }
   return (capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
           && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0
-          && paced_3x == 0 && paced_4x == 0 && snapshot_deadline == 0 && early_guides == 0 ? 0 : 1);
+          && paced_3x == 0 && paced_4x == 0 && snapshot_deadline == 0 && early_guides == 0 && dx11_copy_order ? 0 : 1);
 }
 }  // namespace standalone_xefg_handoff_cases

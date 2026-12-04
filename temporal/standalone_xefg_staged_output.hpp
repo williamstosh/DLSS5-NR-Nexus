@@ -89,6 +89,11 @@ class StagedOutput {
       const auto signal = (admission_closed ? producer_->Signal(handoff_fence_.Get(), last_writer) : handoff_signal_error_);
       drain(producer_.Get(), handoff_fence_.Get(), last_writer, signal);
     }
+    // Cancellation may satisfy the order fence while either queue still
+    // retains a Wait or Signal on it. Keep it alive through both queue tails.
+    for (const auto* use : {&copy_order_ingress_use_, &copy_order_display_use_}) {
+      if (use->queue != nullptr) drain(use->queue.Get(), use->retired.Get(), use->value, use->signal_error);
+    }
     fence_.Reset();
     if (capacity_wait_ != nullptr) {
       CloseThreadpoolWait(capacity_wait_);
@@ -215,6 +220,31 @@ class StagedOutput {
   ID3D12Fence* Fence() const noexcept { return fence_.Get(); }
   ID3D12Fence* HandoffFence() const noexcept { return handoff_fence_.Get(); }
   uint64_t AllocationBytes() const noexcept { return allocation_bytes_.load(std::memory_order_relaxed); }
+
+  bool InitializeCopyOrder() noexcept {
+    return SUCCEEDED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&copy_order_ingress_use_.retired)))
+           && SUCCEEDED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&copy_order_display_use_.retired)))
+           && SUCCEEDED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&copy_order_fence_)));
+  }
+
+  ID3D12Fence* CopyOrderFence() const noexcept { return copy_order_fence_.Get(); }
+
+  // The order owner has serialized this seal with the final Wait and Signal.
+  void SealCopyOrder(ID3D12CommandQueue* ingress, bool display_signaled) noexcept {
+    if (ingress != nullptr) {
+      copy_order_ingress_use_.Seal(ingress);
+    }
+    if (display_signaled) {
+      SealCopyOrderDisplay();
+    }
+  }
+
+  void SealCopyOrderDisplay() noexcept { copy_order_display_use_.Seal(display_.Get()); }
+
+  bool CopyOrderDisplayUseRetired() const noexcept {
+    const auto& use = copy_order_display_use_;
+    return use.value == 0 || use.retired->GetCompletedValue() >= use.value;
+  }
 
   // The output worker must be idle before testing its most recent display copy.
   bool DisplayIdle() const noexcept {
@@ -398,7 +428,7 @@ class StagedOutput {
       source.ready_fence = handoff_fence_;
       source.ready_value = snapshot.write_retire;
     }
-    return BeginCopy(physical, index, transfer, output, writer, &source, index);
+    return BeginCopy(physical, index, transfer, output, writer, &source, index, snapshot_stopped_);
   }
 
   // A discarded item supplies zero. A submitted copy retains its recorded
@@ -415,17 +445,18 @@ class StagedOutput {
   // The sole output worker takes the slot from the FIFO. The caller drains
   // that FIFO and excludes the worker and admission during physical resize.
   HRESULT Begin(IDXGISwapChain4* physical, UINT slot, Transfer* transfer,
-                PhysicalOutput* output, const void* writer, const BaseFrame* base) noexcept {
-    return BeginCopy(physical, slot, transfer, output, writer, base, UINT_MAX);
+                PhysicalOutput* output, const void* writer, const BaseFrame* base,
+                HANDLE cancelled = nullptr) noexcept {
+    return BeginCopy(physical, slot, transfer, output, writer, base, UINT_MAX, cancelled);
   }
 
  private:
   HRESULT BeginCopy(IDXGISwapChain4* physical, UINT slot, Transfer* transfer,
-                    PhysicalOutput* output, const void* writer, const BaseFrame* base, UINT snapshot_index) noexcept {
+                    PhysicalOutput* output, const void* writer, const BaseFrame* base, UINT snapshot_index,
+                    HANDLE cancelled) noexcept {
     if (transfer == nullptr) return E_POINTER;
     if (output != nullptr && !output->CanPresent(writer)) return S_FALSE;
     const bool snapshot = snapshot_index != UINT_MAX;
-    const auto cancelled = (snapshot ? snapshot_stopped_ : nullptr);
     const auto end = copies_.begin() + copy_count_;
     auto copy = end;
     for (;;) {
@@ -460,7 +491,7 @@ class StagedOutput {
     // Producer waits stay outside this lock even when retirement is pending.
     auto submission = (output != nullptr ? output->LockSubmission() : std::unique_lock<std::shared_mutex>{});
     if (output != nullptr && !output->CanPresent(writer)) return S_FALSE;
-    if (snapshot && WaitForSingleObject(cancelled, 0) == WAIT_OBJECT_0) return S_FALSE;
+    if (cancelled != nullptr && WaitForSingleObject(cancelled, 0) == WAIT_OBJECT_0) return S_FALSE;
     const UINT destination_index = physical->GetCurrentBackBufferIndex();
     ComPtr<ID3D12Resource> destination;
     if (const auto hr = physical->GetBuffer(destination_index, IID_PPV_ARGS(&destination)); FAILED(hr)) return fail(hr);
@@ -851,6 +882,20 @@ class StagedOutput {
   ComPtr<ID3D12GraphicsCommandList> snapshot_commands_;
   ComPtr<ID3D12Fence> fence_;
   ComPtr<ID3D12Fence> handoff_fence_;
+  struct OrderQueueUse {
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12Fence> retired;
+    uint64_t value = 0;
+    HRESULT signal_error = S_OK;
+
+    void Seal(ID3D12CommandQueue* used) noexcept {
+      queue = used;
+      signal_error = queue->Signal(retired.Get(), ++value);
+    }
+  };
+  ComPtr<ID3D12Fence> copy_order_fence_;
+  OrderQueueUse copy_order_ingress_use_;
+  OrderQueueUse copy_order_display_use_;
   std::array<Buffer, DXGI_MAX_SWAP_CHAIN_BUFFERS> buffers_;
   std::array<Snapshot, SNAPSHOT_CAPACITY> snapshots_;
   std::array<Copy, DXGI_MAX_SWAP_CHAIN_BUFFERS + 1> copies_;

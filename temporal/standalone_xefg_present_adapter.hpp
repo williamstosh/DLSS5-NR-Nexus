@@ -70,6 +70,7 @@ struct Options {
   bool high_priority_display_queue = false;
   XeFGSelectBaseDx12 select_base = nullptr;
   ObserveInitialization observe_initialization = nullptr;
+  standalone_xefg_output::BridgeCopyOrder* bridge_copy_order = nullptr;
 };
 
 enum class InputState : uint32_t { BASE_ONLY, CAMERA_UNAVAILABLE, BASE_UNAVAILABLE, INITIALIZATION_MISMATCH, GUIDES_UNAVAILABLE, TAGGED, SDK_REJECTED, DEPTH_PAIR_UNAVAILABLE };
@@ -374,6 +375,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         .high_priority_display_queue = options.high_priority_display_queue,
         .managed_handoff = owner->handoff != nullptr,
         .application_queue = (owner->handoff != nullptr ? info->queue : nullptr),
+        .bridge_copy_order = options.bridge_copy_order,
     };
     auto result = InitializeWindow(owner->window.get(), setup, options.observe_initialization, options.context);
     if (result >= 0 && owner->handoff != nullptr) {

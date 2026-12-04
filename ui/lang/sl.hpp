@@ -84,6 +84,8 @@ inline constexpr Translation kSl[] = {
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f ms / P95 %.1f ms (št. vzorcev: %u)"},
     {"No confirmed display intervals", "Ni potrjenih razmikov med prikazanimi sličicami"},
     {"If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game.", "Če so razmiki med sličicami neenakomerni ali se kamera premika sunkovito, poskusite vklopiti ali izklopiti to nastavitev in znova zaženite igro."},
+    {"DX11 copy ordering (experimental)", "Vrstni red kopiranja v DX11 (poskusno)"},
+    {"Requires XeSS-FG 2x with experimental pacing on DX11 Bridge. Frame pacing and camera response can vary by game. Restart the game after changing this setting.", "Zahteva XeSS-FG 2x z vklopljeno poskusno časovno razporeditvijo sličic prek DX11 Bridge. Enakomernost prikaza sličic in odziv kamere se lahko razlikujeta glede na igro. Po spremembi te nastavitve znova zaženite igro."},
     {"XeSS-FG display queue priority", "Prednost prikazne čakalne vrste XeSS-FG"},
     {"Normal priority", "Običajna prednost"},
     {"High priority", "Visoka prednost"},

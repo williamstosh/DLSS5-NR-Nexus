@@ -84,6 +84,8 @@ inline constexpr Translation kTr[] = {
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f ms / P95 %.1f ms (%u örnek)"},
     {"No confirmed display intervals", "Doğrulanmış kare görüntüleme aralığı yok"},
     {"If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game.", "Kare aralıkları düzensizse veya kamera hareketi takılıyorsa bu ayarı açmayı ya da kapatmayı deneyin ve oyunu yeniden başlatın."},
+    {"DX11 copy ordering (experimental)", "DX11 kopyalama sırası (deneysel)"},
+    {"Requires XeSS-FG 2x with experimental pacing on DX11 Bridge. Frame pacing and camera response can vary by game. Restart the game after changing this setting.", "DX11 Bridge üzerinde deneysel kare zamanlaması etkin olan XeSS-FG 2x gerektirir. Kare zamanlaması ve kamera tepkisi oyuna göre değişebilir. Bu ayarı değiştirdikten sonra oyunu yeniden başlatın."},
     {"XeSS-FG display queue priority", "XeSS-FG görüntüleme kuyruğu önceliği"},
     {"Normal priority", "Normal öncelik"},
     {"High priority", "Yüksek öncelik"},

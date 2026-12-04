@@ -500,6 +500,21 @@ int main() {
             "an explicit Normal choice survives reload");
       load_theme_case((section + controls + "NRIndependentXeFGDisplayQueuePriority=2\n").c_str(), ui::ThemeId::CYBER_NEON);
       check(xefg_queue_priority.Get() == 0.f, "an invalid XeFG queue priority uses Normal");
+      const auto& copy_order = runtime::kSetXeFGDx11CopyOrder;
+      check(copy_order.Get() == 0.f && copy_order.fallback == 0.f,
+            "a missing DX11 copy ordering preference starts Off and resets to Off");
+      copy_order.Commit(1.f);
+      runtime::LoadConfiguration();
+      check(copy_order.Get() == 1.f && runtime::ReadPresentRestoreRaw(copy_order.key) == "1"
+                && xefg_pacing.Get() == 0.f && xefg_queue_priority.Get() == 0.f,
+            "the DX11 copy ordering preference persists independently of pacing and priority");
+      copy_order.Commit(0.f);
+      runtime::LoadConfiguration();
+      check(copy_order.Get() == 0.f && runtime::ReadPresentRestoreRaw(copy_order.key) == "0",
+            "an explicit DX11 copy ordering Off survives reload");
+      load_theme_case((section + controls + "NRIndependentXeFGDx11CopyOrder=2\n").c_str(), ui::ThemeId::CYBER_NEON);
+      check(copy_order.Get() == 0.f, "an invalid DX11 copy ordering preference uses Off");
+      std::puts("PASS production DX11 XeFG copy ordering preference");
       auto alternate = controls;
       alternate.replace(alternate.find("NRMotionEstimator=0"), sizeof("NRMotionEstimator=0") - 1, "NRMotionEstimator=1");
       alternate.replace(alternate.find("NRNativeDlaa=1"), sizeof("NRNativeDlaa=1") - 1, "NRNativeDlaa=0");

@@ -37,6 +37,25 @@ inline Microsoft::WRL::ComPtr<IDXGISwapChain2> TakeXeFGApplicationLatencyChain(I
   return retained;
 }
 
+inline constexpr GUID XEFG_DX11_COPY_ORDER_CONTROL{0xffce48b9, 0x64a5, 0x4be5, {0x8a, 0x39, 0x72, 0x47, 0xd6, 0x60, 0x66, 0xf0}};
+struct XeFGDx11CopyOrderControl {
+  // The frontend owns its Window until it has finished draining Bridge work.
+  void* context = nullptr;
+  void (*enable)(void*) noexcept = nullptr;
+  void (*before_drain)(void*) noexcept = nullptr;
+};
+
+inline XeFGDx11CopyOrderControl TakeXeFGDx11CopyOrderControl(IDXGISwapChain4* proxy) noexcept {
+  if (proxy == nullptr) return {};
+  XeFGDx11CopyOrderControl control;
+  UINT size = sizeof(control);
+  if (FAILED(proxy->GetPrivateData(XEFG_DX11_COPY_ORDER_CONTROL, &size, &control)) || size != sizeof(control)
+      || control.context == nullptr || control.enable == nullptr || control.before_drain == nullptr
+      || FAILED(proxy->SetPrivateData(XEFG_DX11_COPY_ORDER_CONTROL, 0, nullptr))) return {};
+  control.enable(control.context);
+  return control;
+}
+
 // A presenting owner can consume the closed B and the host UI layer directly.
 // Without this opt-in, the D3D11 frontend supplies a separate pre-GUI scene.
 inline constexpr GUID HOST_GUI_COMPLETE_BASE_DXGI{0x622bf73a, 0x3c56, 0x4fa1, {0xa4, 0x05, 0x9b, 0x32, 0x22, 0x77, 0x35, 0xf0}};

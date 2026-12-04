@@ -1178,12 +1178,31 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "the XeSS-FG pacing guidance is visible without a tooltip");
       const auto saved_pacing = runtime::kSetXeFGPresentPacing.Get();
       const char* priority_combo = "##independent_xefg_display_queue_priority";
+      const auto& copy_order = runtime::kSetXeFGDx11CopyOrder;
+      const auto copy_order_id = ImHashStr("##value", 0, ImHashStr(copy_order.key, 0, find(priority_combo).window->ID));
+      check(shows(ui::Tr("Requires XeSS-FG 2x with experimental pacing on DX11 Bridge. Frame pacing and camera response can vary by game. "
+                         "Restart the game after changing this setting."))
+                && items.at(copy_order_id).disabled == (saved_pacing == 0.f) && copy_order.Get() == 0.f,
+            "the copy ordering switch starts Off, requires pacing, and shows its scope without a tooltip");
       check(shows(ui::Tr("XeSS-FG display queue priority"))
                 && find(priority_combo).disabled == (saved_pacing == 0.f)
                 && runtime::kSetXeFGDisplayQueuePriority.Get() == 0.f,
             "the actual XeFG panel starts at Normal and gates the combo on async pacing");
       runtime::kSetXeFGPresentPacing.Commit(1.f);
       settle();
+      check(!items.at(copy_order_id).disabled, "copy ordering can be selected at 2x with experimental pacing");
+      click(items.at(copy_order_id));
+      check(copy_order.Get() == 1.f && runtime::ReadPresentRestoreRaw(copy_order.key) == "1",
+            "the copy ordering control saves On");
+      runtime::kSetXeFGInterpolations.Commit(2.f);
+      settle();
+      check(items.at(copy_order_id).disabled && copy_order.Get() == 1.f,
+            "3x keeps the saved copy ordering choice dormant");
+      runtime::kSetXeFGInterpolations.Commit(1.f);
+      settle();
+      click(items.at(copy_order_id));
+      check(copy_order.Get() == 0.f && runtime::ReadPresentRestoreRaw(copy_order.key) == "0",
+            "the copy ordering control saves Off again");
       click(find(priority_combo));
       click(find(ui::Tr("High priority")));
       check(runtime::kSetXeFGDisplayQueuePriority.Get() == 1.f
@@ -1211,7 +1230,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && runtime::kSetIndependentDxgiBackend.Get() == 1,
             "the actual external owner is rendered without changing the saved Intel engine");
       check(!shows(ui::Tr("Intel XeSS-FG generated frames")) && !shows(ui::Tr("XeLL output FPS limit"))
-                && !shows(ui::Tr("XeSS-FG display queue priority")) && !shows(ui::Tr("FG engine")),
+                && !items.contains(copy_order_id) && !shows(ui::Tr("XeSS-FG display queue priority"))
+                && !shows(ui::Tr("FG engine")),
             "external frame generation hides saved Intel controls and the independent engine summary");
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);

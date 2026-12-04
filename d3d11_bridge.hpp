@@ -178,6 +178,7 @@ struct Bridge {
   ID3D12Device* proxy12 = nullptr;
   ID3D12Device* device12 = nullptr;
   ID3D12CommandQueue* queue = nullptr;
+  temporal_backend::standalone_xefg_output::BridgeCopyOrder xefg_copy_order;
   BridgeSlot ring[kBridgeRing];
   // `in` orders the D3D11 inputs. `done` orders D3D11 consumption, reuse
   // and retirement. Only the D3D12 queue signals `done`. `out` is the CPU
@@ -1072,6 +1073,7 @@ inline void ReleaseBridgeObjects() {
     slot.value = 0;
   }
   bridge.fence_guide.Reset();
+  bridge.xefg_copy_order.SetQueue(nullptr);
   ReleaseCom(bridge.queue);
   ReleaseCom(bridge.fence_in11);
   ReleaseCom(bridge.fence_done11);
@@ -1441,6 +1443,7 @@ inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context, bool need_nr
   bridge_device11_identity.store(
       renodx::utils::directx::NativeIdentity(bridge.device11_base),
       std::memory_order_release);
+  bridge.xefg_copy_order.SetQueue(bridge.queue);
   bridge_device_live.store(true, std::memory_order_release);
   bridge_ever_live.store(true, std::memory_order_relaxed);
   bridge_adaptive_device_generation.fetch_add(1, std::memory_order_relaxed);

@@ -84,6 +84,8 @@ inline constexpr Translation kZhHant[] = {
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f ms / P95 %.1f ms（%u 筆樣本）"},
     {"No confirmed display intervals", "目前沒有已確認的影格顯示間隔"},
     {"If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game.", "如果影格顯示間隔不穩定，或轉動視角時出現卡頓，可試著開啟或關閉此設定，再重新啟動遊戲。"},
+    {"DX11 copy ordering (experimental)", "DX11 複製順序（實驗性）"},
+    {"Requires XeSS-FG 2x with experimental pacing on DX11 Bridge. Frame pacing and camera response can vary by game. Restart the game after changing this setting.", "需要在 DX11 Bridge 下使用 XeSS-FG 2x，並開啟實驗性顯示節奏。畫面顯示節奏和鏡頭操作的反應會因遊戲而異。變更此設定後請重新啟動遊戲。"},
     {"XeSS-FG display queue priority", "XeSS-FG 顯示佇列優先順序"},
     {"Normal priority", "一般"},
     {"High priority", "高"},

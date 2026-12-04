@@ -84,6 +84,8 @@ inline constexpr Translation kKo[] = {
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f ms / P95 %.1f ms (샘플 %u개)"},
     {"No confirmed display intervals", "확인된 프레임 표시 간격이 없습니다"},
     {"If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game.", "프레임 표시 간격이 고르지 않거나 카메라 움직임이 끊기면 이 설정을 켜거나 끈 뒤 게임을 다시 시작해 보세요."},
+    {"DX11 copy ordering (experimental)", "DX11 복사 순서(실험적)"},
+    {"Requires XeSS-FG 2x with experimental pacing on DX11 Bridge. Frame pacing and camera response can vary by game. Restart the game after changing this setting.", "DX11 Bridge에서 XeSS-FG 2x와 실험적 프레임 페이싱을 사용해야 합니다. 프레임 간격의 안정성과 카메라 반응은 게임마다 다를 수 있습니다. 이 설정을 변경한 후 게임을 다시 시작하세요."},
     {"XeSS-FG display queue priority", "XeSS-FG 표시 큐 우선순위"},
     {"Normal priority", "보통 우선순위"},
     {"High priority", "높은 우선순위"},

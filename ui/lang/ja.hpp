@@ -84,6 +84,8 @@ inline constexpr Translation kJa[] = {
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f ms / P95 %.1f ms（%u サンプル）"},
     {"No confirmed display intervals", "確認済みのフレーム表示間隔はありません"},
     {"If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game.", "フレームの表示間隔が不均一だったり、カメラを動かすとカクついたりする場合は、この設定をオンまたはオフに切り替えてからゲームを再起動してみてください。"},
+    {"DX11 copy ordering (experimental)", "DX11 のコピー順序（実験的）"},
+    {"Requires XeSS-FG 2x with experimental pacing on DX11 Bridge. Frame pacing and camera response can vary by game. Restart the game after changing this setting.", "DX11 Bridge で XeSS-FG 2x の実験的なフレームペーシングを有効にする必要があります。フレーム間隔の安定性やカメラ操作の反応はゲームによって異なります。この設定を変更したら、ゲームを再起動してください。"},
     {"XeSS-FG display queue priority", "XeSS-FG 表示キューの優先度"},
     {"Normal priority", "通常優先度"},
     {"High priority", "高優先度"},

@@ -84,6 +84,8 @@ inline constexpr Translation kTh[] = {
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f มิลลิวินาที / P95 %.1f มิลลิวินาที (%u ตัวอย่าง)"},
     {"No confirmed display intervals", "ยังไม่มีช่วงห่างระหว่างเฟรมที่ยืนยันได้"},
     {"If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game.", "หากช่วงห่างระหว่างเฟรมไม่สม่ำเสมอหรือภาพกระตุกขณะหมุนกล้อง ให้ลองเปิดหรือปิดการตั้งค่านี้แล้วเริ่มเกมใหม่"},
+    {"DX11 copy ordering (experimental)", "ลำดับการคัดลอกใน DX11 (ทดลอง)"},
+    {"Requires XeSS-FG 2x with experimental pacing on DX11 Bridge. Frame pacing and camera response can vary by game. Restart the game after changing this setting.", "ต้องใช้ XeSS-FG 2x โดยเปิดการจัดจังหวะแสดงเฟรมแบบทดลองบน DX11 Bridge ความสม่ำเสมอของเฟรมและการตอบสนองของกล้องอาจต่างกันไปตามเกม เริ่มเกมใหม่หลังเปลี่ยนการตั้งค่านี้"},
     {"XeSS-FG display queue priority", "ลำดับความสำคัญของคิวแสดงเฟรม XeSS-FG"},
     {"Normal priority", "ความสำคัญปกติ"},
     {"High priority", "ความสำคัญสูง"},

@@ -84,6 +84,8 @@ inline constexpr Translation kBg[] = {
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f мс / P95 %.1f мс (брой измервания: %u)"},
     {"No confirmed display intervals", "Няма потвърдени интервали между показаните кадри"},
     {"If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game.", "Ако кадрите се показват неравномерно или движението на камерата насича, опитайте да включите или изключите тази настройка и рестартирайте играта."},
+    {"DX11 copy ordering (experimental)", "Ред на копиране в DX11 (експериментално)"},
+    {"Requires XeSS-FG 2x with experimental pacing on DX11 Bridge. Frame pacing and camera response can vary by game. Restart the game after changing this setting.", "Изисква XeSS-FG 2x с включено експериментално управление на интервалите между кадрите в DX11 Bridge. Равномерността на кадрите и реакцията на камерата може да се различават според играта. Рестартирайте играта след промяна на настройката."},
     {"XeSS-FG display queue priority", "Приоритет на опашката за показване на XeSS-FG"},
     {"Normal priority", "Нормален приоритет"},
     {"High priority", "Висок приоритет"},

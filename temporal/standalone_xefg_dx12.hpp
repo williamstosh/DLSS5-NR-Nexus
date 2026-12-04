@@ -263,6 +263,7 @@ struct CreateInfo {
   std::shared_ptr<standalone_xefg_output::PhysicalOutput> retained_output;
   bool managed_handoff = false;
   ID3D12CommandQueue* application_queue = nullptr;
+  standalone_xefg_output::BridgeCopyOrder* bridge_copy_order = nullptr;
 };
 
 struct InitializationCapacity {
@@ -603,6 +604,7 @@ class Window {
       return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
     }
     retiring_ = false;
+    dx11_copy_order_enabled_ = false;
     capacity.image_state = info.runtime->image_state;
     expected_staged_outputs_ = 0;
     staged_outputs_indeterminate_ = false;
@@ -689,8 +691,8 @@ class Window {
         physical_output_ = (info.retained_output != nullptr ? info.retained_output
             : std::make_shared<standalone_xefg_output::PhysicalOutput>(info.managed_handoff));
         max_paced_interpolations_ = (staged_multiframe ? info.settings.interpolations : 1);
-        output_timing_ = std::make_shared<standalone_xefg_output::Timing>(queue_.Get(), physical_output_, true,
-                                                                       max_paced_interpolations_);
+        output_timing_ = std::make_shared<standalone_xefg_output::Timing>(
+            queue_.Get(), physical_output_, true, max_paced_interpolations_, info.bridge_copy_order);
         if (output_timing_->Available()) {
           output_factory.Attach(new (std::nothrow) standalone_xefg_output::Factory(
               info.window, info.factory, info.restrict_output, device_.Get(), info.create_paced_output,
@@ -774,8 +776,12 @@ class Window {
       return settings_.status.interpolation_result;
     }
     capacity.applied_interpolations = settings_.status.applied_interpolations;
-    if (auto* presenter = StagedPresenter(); ingress_queue_ != nullptr && presenter != nullptr) {
-      expected_staged_outputs_ = presenter->BeginConfirmingOutputs();
+    if (auto* presenter = StagedPresenter(); presenter != nullptr) {
+      if (ingress_queue_ != nullptr) {
+        expected_staged_outputs_ = presenter->BeginConfirmingOutputs();
+      } else if (info.bridge_copy_order != nullptr) {
+        PublishDx11CopyOrderControl();
+      }
     }
     return result;
   }
@@ -1353,7 +1359,8 @@ class Window {
                                     : swapchain_->Present1(interval, flags, parameters));
     }
     if (!prepared_ || resizing_) return DXGI_ERROR_INVALID_CALL;
-    auto* presenter = (ingress_queue_ != nullptr ? StagedPresenter() : nullptr);
+    auto* const output_presenter = StagedPresenter();
+    auto* presenter = (ingress_queue_ != nullptr ? output_presenter : nullptr);
     const bool staged_multiframe = presenter != nullptr && max_paced_interpolations_ > 1;
     const bool retrying = current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING;
     if (retrying) {
@@ -1430,6 +1437,8 @@ class Window {
     if (output_timing_ != nullptr) {
       output_timing_->BeginApplication(can_pace, current_.present_id);
     }
+    const bool order_generated_copy = dx11_copy_order_enabled_ && can_pace && !retrying && output_presenter != nullptr;
+    const auto admitted_before = (order_generated_copy ? output_presenter->AdmittedSequence() : 0);
     current_.present_result = (parameters == nullptr ? swapchain_->Present(interval, flags)
                                                      : swapchain_->Present1(interval, flags, parameters));
     if (output_timing_ != nullptr) {
@@ -1476,6 +1485,9 @@ class Window {
     current_.completion_result = SignalSlot(current_slot_);
     if (FAILED(current_.completion_result)) {
       current_.Record(XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+    } else if (order_generated_copy && current_.present_result == S_OK && generated_output && outputs == 2) {
+      // The Bridge queue has finished accepting the current source.
+      output_presenter->OrderCopyBeforeNextSource(queue_.Get(), current_.present_id, admitted_before);
     }
     if (current_.present_result == S_OK && current_.base_already_queued) {
       current_.color_read_submitted = true;
@@ -1621,7 +1633,7 @@ class Window {
     std::unique_lock lock(mutex_);
     retiring_ = true;
     if (output_timing_ != nullptr) output_timing_->Suspend();
-    if (auto* presenter = StagedPresenter(); ingress_queue_ != nullptr && presenter != nullptr) {
+    if (auto* presenter = StagedPresenter(); presenter != nullptr && (ingress_queue_ != nullptr || presenter->HasCopyOrderWait())) {
       presenter->StopReceivingOutputs();
     }
     prepared_ = false;
@@ -1912,6 +1924,9 @@ class Window {
     auto completed = fence_->GetCompletedValue();
     if (completed != UINT64_MAX && completed < value) {
       if (do_not_wait) return DXGI_ERROR_WAS_STILL_DRAWING;
+      if (auto* presenter = StagedPresenter(); dx11_copy_order_enabled_ && presenter != nullptr) {
+        presenter->BypassCopyOrderForDrain();
+      }
       const auto result = fence_->SetEventOnCompletion(value, event_);
       if (FAILED(result)) return result;
       const auto wait = WaitForSingleObject(event_, INFINITE);
@@ -1925,7 +1940,27 @@ class Window {
     return (completed >= value ? S_OK : E_FAIL);
   }
 
+  void PublishDx11CopyOrderControl() noexcept {
+    const XeFGDx11CopyOrderControl control{
+        .context = this,
+        .enable = +[](void* context) noexcept {
+          auto& self = *static_cast<Window*>(context);
+          std::unique_lock lock(self.mutex_);
+          self.dx11_copy_order_enabled_ = !self.retiring_;
+        },
+        .before_drain = +[](void* context) noexcept {
+          auto& self = *static_cast<Window*>(context);
+          std::unique_lock lock(self.mutex_);
+          if (auto* presenter = self.StagedPresenter(); presenter != nullptr) {
+            presenter->BypassCopyOrderForDrain();
+          }
+        },
+    };
+    static_cast<void>(swapchain_->SetPrivateData(XEFG_DX11_COPY_ORDER_CONTROL, sizeof(control), &control));
+  }
+
   mutable std::shared_mutex mutex_;
+  bool dx11_copy_order_enabled_ = false;
   std::shared_ptr<Runtime> runtime_;
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> queue_;

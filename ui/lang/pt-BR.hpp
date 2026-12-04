@@ -84,6 +84,8 @@ inline constexpr Translation kPtBr[] = {
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f ms / P95 %.1f ms (%u amostras)"},
     {"No confirmed display intervals", "Nenhum intervalo de exibição confirmado"},
     {"If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game.", "Se a cadência dos quadros estiver irregular ou o movimento da câmera apresentar engasgos, experimente ativar ou desativar esta opção e reinicie o jogo."},
+    {"DX11 copy ordering (experimental)", "Ordem de cópia no DX11 (experimental)"},
+    {"Requires XeSS-FG 2x with experimental pacing on DX11 Bridge. Frame pacing and camera response can vary by game. Restart the game after changing this setting.", "Requer XeSS-FG 2x com a cadência de apresentação experimental ativada no DX11 Bridge. A cadência dos quadros e a resposta da câmera podem variar de acordo com o jogo. Reinicie o jogo após alterar esta configuração."},
     {"XeSS-FG display queue priority", "Prioridade da fila de apresentação do XeSS-FG"},
     {"Normal priority", "Prioridade normal"},
     {"High priority", "Prioridade alta"},

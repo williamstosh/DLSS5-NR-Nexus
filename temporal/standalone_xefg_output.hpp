@@ -23,6 +23,7 @@
 
 #include "standalone_xefg_pacing_policy.hpp"
 #include "standalone_xefg_output_factory.hpp"
+#include "standalone_xefg_bridge_order.hpp"
 #include "standalone_xefg_staged_output.hpp"
 
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -61,8 +62,9 @@ class Timing : public std::enable_shared_from_this<Timing> {
   };
 
   explicit Timing(ID3D12CommandQueue* source_queue, std::shared_ptr<PhysicalOutput> physical = {},
-                  bool foreground_writer = true, UINT max_paced_interpolations = 1) noexcept
-      : physical_(std::move(physical)), foreground_writer_(foreground_writer),
+                  bool foreground_writer = true, UINT max_paced_interpolations = 1,
+                  BridgeCopyOrder* bridge_copy_order = nullptr) noexcept
+      : physical_(std::move(physical)), foreground_writer_(foreground_writer), bridge_copy_order_(bridge_copy_order),
         snapshot_group_size_(max_paced_interpolations > 1 ? max_paced_interpolations + 1 : 0),
         snapshot_count_(3 * snapshot_group_size_), source_queue_(source_queue) {
     LARGE_INTEGER frequency{};
@@ -113,6 +115,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
 
   const std::shared_ptr<PhysicalOutput> physical_;
   const bool foreground_writer_;
+  BridgeCopyOrder* const bridge_copy_order_;
   const UINT snapshot_group_size_;
   // Accept a whole source while the previous two can still own in-flight snapshots.
   const UINT snapshot_count_;
@@ -407,6 +410,13 @@ class SwapChain final : public IDXGISwapChain4 {
       wrapper->Release();
       return S_FALSE;
     }
+    if (timing->bridge_copy_order_ != nullptr && timing->snapshot_count_ == 0 && producer != display_queue
+        && timing->physical_ != nullptr) {
+      wrapper->copy_order_stopped_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+      if (wrapper->copy_order_stopped_ != nullptr && !wrapper->staged_.InitializeCopyOrder()) {
+        wrapper->copy_order_stopped_.reset();
+      }
+    }
     try {
       wrapper->worker_ = std::thread([wrapper] { wrapper->Run(); });
     } catch (...) {
@@ -450,6 +460,49 @@ class SwapChain final : public IDXGISwapChain4 {
   }
 
   uint64_t SubmittedSequence() const noexcept { return submitted_sequence_.load(std::memory_order_acquire); }
+
+  uint64_t AdmittedSequence() noexcept {
+    std::unique_lock lock(work_mutex_);
+    return sequence_;
+  }
+
+  bool HasCopyOrderWait() noexcept {
+    std::unique_lock lock(work_mutex_);
+    return copy_order_ingress_ != nullptr;
+  }
+
+  void BypassCopyOrderForDrain() noexcept {
+    std::unique_lock lock(work_mutex_);
+    if (copy_order_ingress_ == nullptr) return;
+    timing_->bridge_copy_order_->Bypass(staged_.CopyOrderFence());
+    ObserveCopyOrderBypassLocked();
+  }
+
+  void OrderCopyBeforeNextSource(ID3D12CommandQueue* source_queue, uint32_t source_id,
+                                 uint64_t before) noexcept {
+    if (copy_order_stopped_ == nullptr || source_queue == nullptr || source_queue == producer_.Get()
+        || source_queue == display_queue_.Get()) return;
+    std::unique_lock lock(work_mutex_);
+    auto* const fence = staged_.CopyOrderFence();
+    if (fence->GetCompletedValue() != copy_order_value_) return;
+    ObserveCopyOrderBypassLocked();
+    if (stopping_ || FAILED(Failure()) || !timing_->physical_->CanPresent(this)
+        || scoped_copy_source_ != source_id || scoped_copy_sequence_ <= before
+        || scoped_copy_sequence_ <= processed_copy_sequence_
+        || copy_order_sequence_ != 0
+        || !staged_.CopyOrderDisplayUseRetired()
+        || (copy_order_ingress_ != nullptr && copy_order_ingress_.Get() != source_queue)) return;
+
+    // This source has already queued its producer signal. The Bridge can
+    // release the dependency during its own shutdown.
+    const auto value = copy_order_value_ + 1;
+    if (timing_->bridge_copy_order_->QueueWait(source_queue, fence, value) != S_OK) return;
+    if (copy_order_ingress_ == nullptr) {
+      copy_order_ingress_ = source_queue;
+    }
+    copy_order_value_ = value;
+    copy_order_sequence_ = scoped_copy_sequence_;
+  }
   HRESULT Failure() const noexcept { return timing_->Failure(); }
 
   uint64_t BeginConfirmingOutputs() noexcept {
@@ -496,8 +549,7 @@ class SwapChain final : public IDXGISwapChain4 {
   void StopReceivingOutputs() noexcept {
     {
       std::unique_lock lock(work_mutex_);
-      stopping_ = true;
-      staged_.StopAdmission();
+      StopWorkerAdmissionLocked();
       timing_->Suspend();
     }
     work_changed_.notify_all();
@@ -527,8 +579,7 @@ class SwapChain final : public IDXGISwapChain4 {
         std::unique_lock next_work(next->work_mutex_);
         next->recovered_bases_.swap(*bases);
       }
-      stopping_ = true;
-      staged_.StopAdmission();
+      StopWorkerAdmissionLocked();
       timing_->Suspend();
     }
     work_changed_.notify_all();
@@ -777,13 +828,36 @@ class SwapChain final : public IDXGISwapChain4 {
             const std::shared_ptr<Timing>& timing, UINT flags) noexcept
       : physical_(physical), factory_(factory), producer_(producer), display_queue_(display_queue), timing_(timing), chain_flags_(flags) {}
 
+  void StopWorkerAdmissionLocked() noexcept {
+    if (stopping_) return;
+    stopping_ = true;
+    staged_.StopAdmission();
+    // A window without an established Bridge wait drains its accepted output
+    // in the usual way, including when an older companion never claimed it.
+    if (copy_order_ingress_ == nullptr) return;
+    SetEvent(copy_order_stopped_.get());
+    timing_->bridge_copy_order_->Detach(staged_.CopyOrderFence());
+    copy_order_sequence_ = 0;
+    staged_.SealCopyOrder(copy_order_ingress_.Get(), copy_order_display_signal_value_ != 0);
+  }
+
+  void ObserveCopyOrderBypassLocked() noexcept {
+    if (!timing_->bridge_copy_order_->WasBypassed(staged_.CopyOrderFence(), copy_order_value_)) return;
+    copy_order_sequence_ = 0;
+    if (copy_order_display_signal_value_ == copy_order_value_) {
+      // A GPU Signal of the cancelled value may still be in the display
+      // queue. Retire it before publishing a larger value on this fence.
+      staged_.SealCopyOrderDisplay();
+      copy_order_display_signal_value_ = 0;
+    }
+  }
+
   ~SwapChain() {
     if (!worker_.joinable()) return;
     timing_->BeginOutputChange();
     {
       std::unique_lock lock(work_mutex_);
-      stopping_ = true;
-      staged_.StopAdmission();
+      StopWorkerAdmissionLocked();
     }
     work_changed_.notify_all();
     worker_.join();
@@ -909,6 +983,11 @@ class SwapChain final : public IDXGISwapChain4 {
         } else {
           item.arrival = timing_->Assign(item.handoff, item.caller, !item.display_paced);
           at_wrap = !nonblocking && !staged_.Writable();
+          if (copy_order_stopped_ != nullptr && item.arrival.scoped_source
+              && item.arrival.slot.position == 0 && item.arrival.source_id != 0) {
+            scoped_copy_sequence_ = item.sequence;
+            scoped_copy_source_ = item.arrival.source_id;
+          }
         }
         if (at_wrap) {
           capacity_pressure_ = true;
@@ -1116,10 +1195,25 @@ class SwapChain final : public IDXGISwapChain4 {
           result = staged_.BeginSnapshot(physical_.Get(), *item.snapshot, &transfer, output, this);
         } else {
           result = staged_.Begin(physical_.Get(), item.slot, &transfer, output, this,
-                                 recovered.image != nullptr ? &recovered : nullptr);
+                                 recovered.image != nullptr ? &recovered : nullptr, copy_order_stopped_.get());
         }
       }
       [[maybe_unused]] const auto copy_end = OutputQpc();
+      if (item.sequence != 0 && copy_order_stopped_ != nullptr) {
+        std::unique_lock lock(work_mutex_);
+        processed_copy_sequence_ = item.sequence;
+        if (copy_order_sequence_ == item.sequence) {
+          copy_order_sequence_ = 0;
+          auto* const order = staged_.CopyOrderFence();
+          if (result == S_OK && transfer.fence_value != 0) {
+            if (timing_->bridge_copy_order_->QueueDisplaySignal(display_queue_.Get(), order, copy_order_value_) == S_OK) {
+              copy_order_display_signal_value_ = copy_order_value_;
+            }
+          } else {
+            timing_->bridge_copy_order_->Bypass(order);
+          }
+        }
+      }
       if (result == S_OK && !item.snapshot.has_value()) {
         std::unique_lock lock(work_mutex_);
         // The copy can free a virtual slot before the SDK returns its count.
@@ -1166,7 +1260,9 @@ class SwapChain final : public IDXGISwapChain4 {
         for (;;) {
           {
             auto submission = (output != nullptr ? output->LockSubmission() : std::unique_lock<std::shared_mutex>{});
-            if (output != nullptr && !output->CanPresent(this)) {
+            if ((output != nullptr && !output->CanPresent(this))
+                || (copy_order_stopped_ != nullptr
+                    && WaitForSingleObject(copy_order_stopped_.get(), 0) == WAIT_OBJECT_0)) {
               result = S_FALSE;
               break;
             }
@@ -1270,6 +1366,8 @@ class SwapChain final : public IDXGISwapChain4 {
   const ComPtr<ID3D12CommandQueue> display_queue_;
   const std::shared_ptr<Timing> timing_;
   StagedOutput staged_;
+  ComPtr<ID3D12CommandQueue> copy_order_ingress_;
+  std::unique_ptr<void, decltype(&CloseHandle)> copy_order_stopped_{nullptr, &CloseHandle};
   std::shared_mutex present_mutex_;
   std::mutex work_mutex_;
   std::condition_variable work_changed_;
@@ -1283,6 +1381,12 @@ class SwapChain final : public IDXGISwapChain4 {
   size_t confirmation_head_ = 0;
   size_t confirmation_count_ = 0;
   uint64_t sequence_ = 0;
+  uint64_t scoped_copy_sequence_ = 0;
+  uint32_t scoped_copy_source_ = 0;
+  uint64_t processed_copy_sequence_ = 0;
+  uint64_t copy_order_sequence_ = 0;
+  uint64_t copy_order_value_ = 0;
+  uint64_t copy_order_display_signal_value_ = 0;
   std::optional<uint64_t> confirmed_sequence_;
   std::atomic_uint64_t submitted_sequence_ = 0;
   std::atomic<ULONG> references_{1};

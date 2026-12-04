@@ -84,6 +84,8 @@ inline constexpr Translation kZhHans[] = {
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f ms / P95 %.1f ms（%u 个样本）"},
     {"No confirmed display intervals", "暂无已确认的实显间隔"},
     {"If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game.", "如果出屏间隔不稳定或转镜卡顿，可尝试开启或关闭此项，然后重启游戏。"},
+    {"DX11 copy ordering (experimental)", "DX11 拷贝排序（实验性）"},
+    {"Requires XeSS-FG 2x with experimental pacing on DX11 Bridge. Frame pacing and camera response can vary by game. Restart the game after changing this setting.", "需要在 DX11 Bridge 下使用 XeSS-FG 2x，并开启实验性送显节奏。帧节奏和转镜响应因游戏而异。更改此设置后请重启游戏。"},
     {"XeSS-FG display queue priority", "XeSS-FG 送显队列优先级"},
     {"Normal priority", "常规"},
     {"High priority", "高"},

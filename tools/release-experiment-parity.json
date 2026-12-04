@@ -298,6 +298,42 @@
       ]
     },
     {
+      "id": "temporal-intel-dx11-copy-order",
+      "state": "ready",
+      "intent": ["NRIndependentXeFGDx11CopyOrder"],
+      "commands": [],
+      "producer": "The ordinary loader defaults to Off. The DX11 Bridge factory passes a saved On preference to the standalone XeSS-FG 2x staged window.",
+      "consumer": "A confirmed, scoped interpolation may reserve one order fence for the next Bridge work after the current source has been submitted. The display queue signals after the interpolation copy is queued.",
+      "success": "A claimed On window orders the next Bridge work behind that copy. Retirement releases advisory ordering while retaining the fence through both queue tails.",
+      "refusal": "The DX11 frontend must claim the drain callback. Unscoped, base-only, unconfirmed or ineligible outputs cannot reserve the fence.",
+      "fallback": "Off, an unclaimed companion, and non-DX11 Bridge paths keep the existing presentation order.",
+      "sources": [
+        ["temporal_window.hpp", "standalone_xefg_dx11_copy_order.load(std::memory_order_relaxed)"],
+        ["temporal/dx11_frontend.hpp", "TakeXeFGDx11CopyOrderControl(physical.Get())"],
+        ["temporal/standalone_xefg_dx12.hpp", "output_presenter->OrderCopyBeforeNextSource("],
+        ["temporal/standalone_xefg_output.hpp", "void StopWorkerAdmissionLocked()"],
+        ["temporal/standalone_xefg_staged_output.hpp", "void SealCopyOrder("]
+      ],
+      "cases": [
+        {
+          "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^PASS DX11 XeFG copy ordering Off, unclaimed, and On evidence=WARP\\+MOCK$",
+          "scenarios": ["optional-bridge-copy-order"],
+          "expect": {
+            "optional-bridge-copy-order": "^PASS DX11 XeFG copy ordering Off, unclaimed, and On evidence=WARP\\+MOCK$"
+          }
+        },
+        {
+          "suite": "ui", "name": "monitor-session", "log": "monitor-session", "existingTrace": true,
+          "receipt": "^PASS production DX11 XeFG copy ordering preference$",
+          "scenarios": ["default-and-persisted-copy-order"],
+          "expect": {
+            "default-and-persisted-copy-order": "^PASS production DX11 XeFG copy ordering preference$"
+          }
+        }
+      ]
+    },
+    {
       "id": "temporal-guides",
       "state": "ready",
       "intent": ["NRIndependentFG"],

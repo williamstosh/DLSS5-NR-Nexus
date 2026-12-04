@@ -2203,6 +2203,7 @@ inline constexpr uint32_t kHookPoint = 0;
 inline constexpr uint32_t kPresentGuides = 0;
 inline constexpr uint32_t kMissingDepthPolicy = static_cast<uint32_t>(temporal_backend::DepthPolicy::INTERMITTENT);
 inline constexpr bool kStandaloneXeFGPresentPacing = false;
+inline constexpr bool kStandaloneXeFGDx11CopyOrder = false;
 inline constexpr bool kStandaloneXeFGHighPriorityDisplayQueue = false;
 // The Present hook point's encoding: 0 = Auto (the swapchain's colour space),
 // 1 = SDR sRGB, 2 = HDR10 (PQ, BT.2020), 3 = scRGB (linear, 80 nits = 1).
@@ -2521,18 +2522,19 @@ inline std::atomic_uint32_t present_guides = defaults::kPresentGuides;
 inline std::atomic_uint32_t independent_fg_enabled{0};
 inline std::atomic_uint32_t native_dlaa_enabled{0};
 inline std::atomic_uint32_t independent_dxgi_backend{0};
-// Sample the requested preference when creating a standalone XeFG swap chain.
+// These preferences are sampled when creating a standalone XeFG swap chain.
 inline std::atomic_bool standalone_xefg_present_pacing{defaults::kStandaloneXeFGPresentPacing};
+inline std::atomic_bool standalone_xefg_dx11_copy_order{defaults::kStandaloneXeFGDx11CopyOrder};
 inline std::atomic_bool standalone_xefg_high_priority_display_queue{defaults::kStandaloneXeFGHighPriorityDisplayQueue};
 inline constexpr char kMissingDepthPolicyKey[] = "NRMissingDepthPolicy";
-inline constexpr std::array<std::string_view, 26> independent_temporal_parameters{
+inline constexpr std::array<std::string_view, 27> independent_temporal_parameters{
     kMissingDepthPolicyKey,
     "NRNativeDlaa", "NRMotionEstimator", "NRAmdAnalysisDetail", "NRAmdAnalysisSize",
     "NRAmdAnalysisWidth", "NRAmdAnalysisPercent", "NRAmdFlowRefinement", "NRNvofPreset", "NRNvofOutputGrid",
     "NRNvofAnalysisWidth", "NRNvofTemporalHints", "NRNvofAnalysisSize", "NRNvofSourcePercent",
     "NRPresentGuides",
     "NRPresentFrames", "NRPresentFgSource", "NRIndependentXeFGFrames", "NRIndependentXeLLOutputFps",
-    presets::XEFG_PRESENT_PACING_KEY, presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY,
+    presets::XEFG_PRESENT_PACING_KEY, presets::XEFG_DX11_COPY_ORDER_KEY, presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY,
     "NRIndependentFfxSafetyMarginMs", "NRIndependentFfxVariance", "NRIndependentFfxHybridSleep",
     "NRIndependentFfxHybridSpin", "NRIndependentFfxFenceEvent"};
 inline constexpr size_t kMotionPersistenceCount = 14;
@@ -31398,7 +31400,8 @@ inline std::optional<double> ParseIndependentTemporalParameterValue(size_t index
   if (key == "NRNvofOutputGrid" && !temporal_backend::ValidNvofOutputGrid(number)) return {};
   if (key == "NRIndependentXeFGFrames"
       && (number == 0 || number > ui::independent_fg_panel::kMaxSavedXeFGInterpolations)) return {};
-  if ((key == presets::XEFG_PRESENT_PACING_KEY || key == presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY) && number > 1) return {};
+  if ((key == presets::XEFG_PRESENT_PACING_KEY || key == presets::XEFG_DX11_COPY_ORDER_KEY
+       || key == presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY) && number > 1) return {};
   return static_cast<double>(number);
 }
 
@@ -31809,6 +31812,9 @@ inline constexpr Setting kSetNvofPreset{
 inline constexpr Setting kSetXeFGInterpolations{"NRIndependentXeFGFrames", &xefg_interpolations, 1u, SettingEffect::kNone};
 inline constexpr Setting kSetXeFGPresentPacing{
     presets::XEFG_PRESENT_PACING_KEY, &standalone_xefg_present_pacing, defaults::kStandaloneXeFGPresentPacing, SettingEffect::kNone};
+inline constexpr Setting kSetXeFGDx11CopyOrder{
+    presets::XEFG_DX11_COPY_ORDER_KEY, &standalone_xefg_dx11_copy_order, defaults::kStandaloneXeFGDx11CopyOrder,
+    SettingEffect::kNone};
 inline constexpr Setting kSetXeFGDisplayQueuePriority{
     presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY, &standalone_xefg_high_priority_display_queue,
     defaults::kStandaloneXeFGHighPriorityDisplayQueue, SettingEffect::kNone};
@@ -32429,7 +32435,7 @@ inline constexpr const Setting* kHookPointSettings[] = {
 inline constexpr const Setting* kFrameGenerationSettings[] = {
     &kSetIndependentFg, &kSetIndependentDxgiBackend, &kSetPresentFrames,
     &kSetPresentFgSource, &kSetPresentBlockHudless,
-    &kSetXeFGInterpolations, &kSetXeFGPresentPacing, &kSetXeFGDisplayQueuePriority, &kSetXeLLOutputFps,
+    &kSetXeFGInterpolations, &kSetXeFGPresentPacing, &kSetXeFGDx11CopyOrder, &kSetXeFGDisplayQueuePriority, &kSetXeLLOutputFps,
     &kSetFfxSafetyMargin, &kSetFfxVariance, &kSetFfxHybridSleep, &kSetFfxHybridSpin, &kSetFfxFenceEvent,
 };
 inline constexpr const Setting* kPerformanceSettings[] = {
@@ -34366,10 +34372,17 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         "If unavailable, standard XeSS-FG presentation is used.");
     ImGui::TextWrapped("%s", ui::Tr(
         "If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game."));
+    const bool pacing_enabled = standalone_xefg_present_pacing.load(std::memory_order_relaxed);
+    ImGui::BeginDisabled(!pacing_enabled || chosen != 1);
+    ToggleSetting(text, kSetXeFGDx11CopyOrder, "DX11 copy ordering (experimental)", nullptr);
+    ImGui::EndDisabled();
+    ImGui::TextWrapped("%s", ui::Tr(
+        "Requires XeSS-FG 2x with experimental pacing on DX11 Bridge. Frame pacing and camera response can vary by game. "
+        "Restart the game after changing this setting."));
     const bool high_priority = standalone_xefg_high_priority_display_queue.load(std::memory_order_relaxed);
     ui::RowLabel("XeSS-FG display queue priority",
                  "High priority can smooth frame spacing in some games. Restart the game to apply.");
-    ImGui::BeginDisabled(!standalone_xefg_present_pacing.load(std::memory_order_relaxed));
+    ImGui::BeginDisabled(!pacing_enabled);
     if (ImGui::BeginCombo("##independent_xefg_display_queue_priority",
                           ui::Tr(high_priority ? "High priority" : "Normal priority"))) {
       if (ImGui::Selectable(ui::Tr("Normal priority"), !high_priority)) {
@@ -38240,6 +38253,7 @@ inline void LoadConfiguration() {
   auto saved_ffx_pacing = kDefaultFfxPacing;
   uint32_t saved_xefg_interpolations = 1, saved_xell_output_fps = 0;
   bool saved_xefg_present_pacing = defaults::kStandaloneXeFGPresentPacing;
+  bool saved_xefg_dx11_copy_order = defaults::kStandaloneXeFGDx11CopyOrder;
   bool saved_xefg_high_priority_display_queue = defaults::kStandaloneXeFGHighPriorityDisplayQueue;
   bool saved_nvof_temporal_hints = true;
   bool saved_debug_restore = false;
@@ -38392,6 +38406,7 @@ inline void LoadConfiguration() {
   read_temporal_setting(kSetNvofPreset, &saved_nvof_preset);
   read_temporal_setting(kSetXeFGInterpolations, &saved_xefg_interpolations);
   read_temporal_setting(kSetXeFGPresentPacing, &saved_xefg_present_pacing);
+  read_temporal_setting(kSetXeFGDx11CopyOrder, &saved_xefg_dx11_copy_order);
   read_temporal_setting(kSetXeFGDisplayQueuePriority, &saved_xefg_high_priority_display_queue);
   read_temporal_setting(kSetXeLLOutputFps, &saved_xell_output_fps);
   read_temporal_setting(kSetNvofOutputGrid, &saved_nvof_output_grid);
@@ -39299,6 +39314,7 @@ inline void LoadConfiguration() {
   xefg_interpolations = SanitizeEnumKey(saved_xefg_interpolations, 1u, 1u,
       ui::independent_fg_panel::kMaxSavedXeFGInterpolations, kSetXeFGInterpolations.key);
   standalone_xefg_present_pacing.store(saved_xefg_present_pacing, std::memory_order_relaxed);
+  standalone_xefg_dx11_copy_order.store(saved_xefg_dx11_copy_order, std::memory_order_relaxed);
   standalone_xefg_high_priority_display_queue.store(saved_xefg_high_priority_display_queue, std::memory_order_relaxed);
   xell_output_fps = std::min(saved_xell_output_fps, 1'000'000u);
   if (!saved_nvof_size_mode && nvof_input_width.load(std::memory_order_relaxed) != 960u) {
@@ -39745,8 +39761,16 @@ inline void OnDestroyDevice(reshade::api::device* device) {
 // A surviving D3D12 Present stream with an active output keeps its device
 // state. The destroyed swapchain's own recordings still retire locally.
 inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  auto* const device = (swapchain != nullptr ? swapchain->get_device() : nullptr);
+  std::optional<temporal_backend::standalone_xefg_output::BridgeCopyOrder::Drain> copy_order_drain;
   std::optional<BridgeDeviceLock> depth_section;
-  if (swapchain != nullptr && swapchain->get_device()->get_api() == reshade::api::device_api::d3d11) {
+  if (device != nullptr && device->get_api() == reshade::api::device_api::d3d11) {
+    const auto bridge_owner = bridge_device11_identity.load(std::memory_order_acquire);
+    if (bridge_owner != nullptr
+        && renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(device->get_native())) == bridge_owner) {
+      // Retiring this swapchain's guides can wait on the Bridge before Shutdown.
+      copy_order_drain.emplace(&bridge.xefg_copy_order);
+    }
     depth_section.emplace();
   }
   CancelLateBridgePresent(swapchain);
@@ -39797,7 +39821,6 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
   // initialized on it (no evaluate reached the runtime yet).
   const bool bridge_live = bridge_device_live.load(std::memory_order_acquire);
   if (direct_device == nullptr && !bridge_live) return;
-  reshade::api::device* device = swapchain->get_device();
   // P4 A2 (row 25 gap 2, plan 4.3): the D3D11 branch, AHEAD of the d3d12
   // gate below (which early-returns on a D3D11 device).  In a foreign
   // session the swapchain that dies is the game's D3D11 one; NR state was
@@ -39988,6 +40011,9 @@ inline bool Shutdown(bool proof_gated) {
   // caller: acquiring runtime_mutex later cannot make a queue-fence snapshot
   // taken while a callback still records cover that callback's later work.
   shutting_down.store(true, std::memory_order_seq_cst);
+  // An in-flight callback can itself be behind the advisory XeFG wait.
+  // Keep new waits out until this teardown attempt returns.
+  const temporal_backend::standalone_xefg_output::BridgeCopyOrder::Drain copy_order_drain(&bridge.xefg_copy_order);
 #if defined(NR_NEXUS_DEV_CONTROL)
   edit_fg_observation::Stop("teardown");
 #endif
