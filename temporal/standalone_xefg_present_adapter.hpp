@@ -525,13 +525,14 @@ inline bool SelectBase(void* context, const sdk::Settings& requested) noexcept {
       const auto& runtime = *handoff.setup.runtime;
       const bool changes_compatibility = handoff.reload_compatibility
           && sdk::compatibility::CapacityFor(requested.interpolations) != runtime.compatibility_capacity;
-      const bool changes_staged_count = requested.interpolations != current.applied_interpolations
+      const bool changes_receiver = requested.interpolations != current.applied_interpolations
           && requested.interpolations <= current.device_max_interpolations
-          && (runtime.SupportsStagedMultiframe(requested.interpolations)
-              || (requested.interpolations == 1 && runtime.SupportsStagedMultiframe(current.applied_interpolations)));
-      // Each managed high-rate context owns its staging capacity and output
-      // cardinality. Switch at the B boundary before applying a different rate.
-      if (changes_compatibility || changes_staged_count) {
+          && ((runtime.SupportsStagedMultiframe(requested.interpolations)
+               && requested.interpolations > current.managed_receiver_interpolations)
+              || (requested.interpolations == 1 && current.managed_receiver_interpolations != 0));
+      // Reuse the current receiver when its staging capacity and image can
+      // serve the new group. A change of resource mode needs the host handoff.
+      if (changes_compatibility || changes_receiver) {
         owner.diagnostics.settings = current;
         owner.diagnostics.settings.requested = requested;
         owner.diagnostics.settings.interpolation_state = sdk::SettingState::RECREATE_REQUIRED;

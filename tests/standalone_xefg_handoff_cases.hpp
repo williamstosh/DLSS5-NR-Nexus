@@ -540,7 +540,7 @@ struct Fixture : cases::Mock {
 inline int RunCase(bool simulate_interpolation, PresentStatus present_status = PresentStatus::NORMAL,
                    OldCallbacks old_callbacks = OldCallbacks::BASE, bool backpressure_old_base = false,
                    PendingInterpolation pending = PendingInterpolation::PRODUCER_FENCE,
-                   ColdCapacity cold_capacity = ColdCapacity::EXACT) {
+                   ColdCapacity cold_capacity = ColdCapacity::EXACT, bool verify_in_place_switch = false) {
   unsigned failures = 0;
   const auto check = [&](bool passed, const char* name) {
     std::printf("%s %s\n", passed ? "PASS" : "FAIL", name);
@@ -780,7 +780,7 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
           if (!check(fallback.requested.interpolations == 5 && fallback.initialized_max_interpolations == 1
                          && fallback.interpolation_state == sdk::SettingState::UNSUPPORTED && fixture.initializations == 1,
                      "cold capacity: an exact 6x request above the format limit starts a managed 2x fallback")) return 1;
-        } else {
+        } else if (!verify_in_place_switch) {
           fixture.format_max_interpolations = 4;
           if (!check(reject_capacity(5, initializations_before_refusal),
                      "hot capacity: 6x above the format limit keeps host B without building a mismatched receiver")) return 1;
@@ -838,6 +838,45 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
                         fixture.synchronous_callbacks - callbacks, interpolations + 1, fixture.status.framesPresented,
                         fixture.presented.load());
             return 1;
+          }
+        }
+        if (verify_in_place_switch && interpolations == 3) break;
+      }
+      if (verify_in_place_switch) {
+        auto* receiver = owner->window->StagedPresenter();
+        auto* sdk_chain = fixture.sdk_chain.Get();
+        const auto initializations = fixture.initializations.load();
+        const auto same_writer = [&] {
+          return !owner->handoff->base_active && owner->window != nullptr
+              && owner->window->StagedPresenter() == receiver && owner->window->RetainPhysicalOutput() == physical
+              && fixture.sdk_chain.Get() == sdk_chain && fixture.initializations == initializations && fixture.creations == 1;
+        };
+        auto setter_calls = fixture.interpolation_requests.size();
+        for (const UINT interpolations : std::array{2u, 3u}) {
+          std::printf("in-place multiplier: requesting %ux\n", interpolations + 1);
+          if (!check(receiver != nullptr && same_writer() && !receiver->HasUnsettledOutputRange()
+                         && !receiver->HasUnacceptedBase() && receiver->AdmittedSequence() == receiver->SubmittedSequence()
+                         && Await([&] { return receiver->HasWholeGroupCapacity(3 * 4); }),
+                     "in-place multiplier: the old group is confirmed and submitted on the 4x receiver")) return 1;
+
+          fixture.requested = interpolations;
+          ++setter_calls;
+          if (!check(present(1) == S_OK && same_writer() && fixture.interpolation_requests.size() == setter_calls
+                         && fixture.interpolation_requests.back() == interpolations && fixture.sdk_interpolations == interpolations,
+                     "in-place multiplier: the production settings path calls the SDK setter on the existing context")) return 1;
+          const auto selection = adapter::QueryDiagnostics(owner).settings;
+          if (!check(selection.interpolation_state == sdk::SettingState::APPLIED
+                         && selection.applied_interpolations == interpolations && selection.initialized_max_interpolations == 3
+                         && selection.managed_receiver_interpolations == 3 && fixture.warmed_from_base
+                         && !fixture.scheduled_interpolation && fixture.status.framesPresented == 1
+                         && verify_group(0, Output::BASE),
+                     "in-place multiplier: the new rate warms with one B and retains 4x capacity")) return 1;
+
+          for (UINT group = 0; group < 2; ++group) {
+            if (!check(present(1) == S_OK && same_writer() && fixture.interpolation_requests.size() == setter_calls
+                           && fixture.scheduled_interpolation && fixture.status.framesPresented == interpolations + 1
+                           && verify_group(interpolations, Output::NEW_SDK_BASE),
+                       "in-place multiplier: the same writer sends distinct I followed by its source B")) return 1;
           }
         }
       }
@@ -1784,6 +1823,8 @@ inline int Run() {
   const int staged_retry = RunCase(true, PresentStatus::NORMAL, OldCallbacks::STAGED_RETRY);
   const int base_acknowledgement = RunCase(true, PresentStatus::NORMAL, OldCallbacks::BASE_ACKNOWLEDGEMENT);
   const int hot_multiplier = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP);
+  const int in_place_multiplier = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
+                                         PendingInterpolation::PRODUCER_FENCE, ColdCapacity::EXACT, true);
   const bool cold_capacity = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
                                     PendingInterpolation::PRODUCER_FENCE, ColdCapacity::FORMAT_LIMIT) == 0
       && RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
@@ -1821,6 +1862,9 @@ inline int Run() {
   if (hot_multiplier == 0) {
     std::puts("PASS staged DX12 2x through 6x hot multiplier evidence=WARP+MOCK");
   }
+  if (in_place_multiplier == 0) {
+    std::puts("PASS staged DX12 in-place 4x to 3x and back evidence=WARP+MOCK");
+  }
   if (base_acknowledgement == 0) {
     std::puts("PASS staged DX12 per-base physical acknowledgement evidence=WARP+MOCK");
   }
@@ -1830,6 +1874,6 @@ inline int Run() {
   return (capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
           && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0
           && snapshot_saturation_6x == 0 && hot_multiplier == 0 && base_acknowledgement == 0 && paced_3x == 0 && paced_4x == 0
-          && snapshot_deadline == 0 && early_guides == 0 && dx11_copy_order && cold_capacity ? 0 : 1);
+          && in_place_multiplier == 0 && snapshot_deadline == 0 && early_guides == 0 && dx11_copy_order && cold_capacity ? 0 : 1);
 }
 }  // namespace standalone_xefg_handoff_cases

@@ -207,7 +207,7 @@ struct SettingsStatus {
   SettingState interpolation_state = SettingState::NOT_APPLIED;
   xefg_swapchain_result_t interpolation_result = XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
   bool interpolation_requires_recreate = false;
-  uint32_t managed_receiver_interpolations = 0;  // Fixed snapshot group size minus B; zero for borrowed slots.
+  uint32_t managed_receiver_interpolations = 0;  // Snapshot group capacity minus B; zero for borrowed slots.
   bool last_sdk_count_valid = false;
   uint32_t last_sdk_interpolations = 0;  // Frames sent to DXGI, not display events.
   uint32_t last_sdk_present_id = 0;
@@ -221,7 +221,8 @@ struct SettingsStatus {
 
   bool CanUseManagedReceiver() const noexcept {
     return applied_interpolations != 0 && applied_interpolations <= initialized_max_interpolations
-           && (managed_receiver_interpolations == 0 || applied_interpolations == managed_receiver_interpolations)
+           && (managed_receiver_interpolations == 0
+               || (applied_interpolations > 1 && applied_interpolations <= managed_receiver_interpolations))
            && (interpolation_state == SettingState::APPLIED
                || (interpolation_state == SettingState::UNSUPPORTED && applied_interpolations == 1));
   }
@@ -409,7 +410,8 @@ class SettingsControl {
     status.requested.interpolations = count;
     if (status.interpolation_requires_recreate) return;
     if (count == 0 || count > status.device_max_interpolations
-        || (status.managed_receiver_interpolations != 0 && count != status.managed_receiver_interpolations)) {
+        || (status.managed_receiver_interpolations != 0
+            && (count <= 1 || count > status.managed_receiver_interpolations))) {
       status.interpolation_state = SettingState::UNSUPPORTED;
       status.interpolation_result = XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
     } else if (count > status.initialized_max_interpolations) {
@@ -835,7 +837,7 @@ class Window {
     // The SDK may return before the last callback. Once a new source is due,
     // an incomplete previous range cannot be allowed to absorb its callbacks.
     return missed_base || presenter->HasUnsettledOutputRange()
-        || !presenter->HasWholeGroupCapacity(max_paced_interpolations_ + 1);
+        || !presenter->HasWholeGroupCapacity(settings_.status.applied_interpolations + 1);
   }
   bool TryHandoffTo(standalone_xefg_output::SwapChain* replacement,
                     standalone_xefg_output::BaseFrame* retry_base = nullptr) noexcept {
@@ -1453,7 +1455,7 @@ class Window {
     }
     const auto applied_interpolations = settings_.status.applied_interpolations;
     const bool eligible_count = (staged_multiframe
-        ? applied_interpolations == max_paced_interpolations_
+        ? applied_interpolations > 1 && applied_interpolations <= max_paced_interpolations_
             && settings_.status.interpolation_state == SettingState::APPLIED
         : applied_interpolations == 1);
     const bool can_pace = current_.interpolation_enabled && !current_.reset_history && eligible_count
@@ -1871,7 +1873,12 @@ class Window {
   void ApplySettingsLocked(const Settings& requested) {
     const auto applied = settings_.status.applied_interpolations;
     const bool between_frames = !prepared_ && !resizing_ && !retiring_;
-    settings_.ApplyInterpolation(*runtime_, context_, requested.interpolations, between_frames);
+    auto* const receiver = (settings_.status.managed_receiver_interpolations != 0 ? StagedPresenter() : nullptr);
+    // Prior callbacks must already own snapshots before their SDK count can
+    // change. Their copies and B acknowledgements remain ordered on this writer.
+    const bool between_output_groups = applied == requested.interpolations || receiver == nullptr
+        || !receiver->HasUnsettledOutputRange();
+    settings_.ApplyInterpolation(*runtime_, context_, requested.interpolations, between_frames && between_output_groups);
     settings_.ApplyXeLL(*runtime_, latency_, requested.xell_minimum_interval_us, between_frames,
                         quiesce_xell_gpu_, xell_context_);
     if (settings_.status.applied_interpolations != applied) {
