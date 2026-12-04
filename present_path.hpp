@@ -2442,11 +2442,16 @@ inline void RegisterPresentGuideRead(PresentGuideSet* capture, ID3D12GraphicsCom
   };
   if (FAILED(native_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&read->allocator)))
       || FAILED(native_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, read->allocator.Get(),
-          nullptr, IID_PPV_ARGS(&read->reader)))
-      || (read->motion_clone == nullptr && read->depth_clone == nullptr)
-      || (read->motion_clone != nullptr && !copy_guide(read->motion_clone.Get(), read->motion.GetAddressOf()))
-      || (read->depth_clone != nullptr && !copy_guide(read->depth_clone.Get(), read->depth.GetAddressOf()))
-      || FAILED(read->reader->Close())) return;
+          nullptr, IID_PPV_ARGS(&read->reader)))) return;
+  if (read->motion_clone != nullptr && !copy_guide(read->motion_clone.Get(), read->motion.GetAddressOf())) {
+    read->motion.Reset();
+    read->motion_clone.Reset();
+  }
+  if (read->depth_clone != nullptr && !copy_guide(read->depth_clone.Get(), read->depth.GetAddressOf())) {
+    read->depth.Reset();
+    read->depth_clone.Reset();
+  }
+  if ((read->motion == nullptr && read->depth == nullptr) || FAILED(read->reader->Close())) return;
   if (submission::RegisterGuideRead(*capture->sr_recording, read)) {
     capture->dx12_guide_read = std::move(read);
   }
@@ -4799,6 +4804,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       const auto& native_contract = guides->contract;
       auto* motion_guide = (slot->temporal_guide_read ? slot->temporal_guide_read->motion.Get() : guides->motion);
       auto* depth_guide = (slot->temporal_guide_read ? slot->temporal_guide_read->depth.Get() : guides->depth);
+      temporal_native_depth = depth_guide != nullptr && target.temporal_native_depth;
       if (motion_guide != nullptr) {
         const auto extent = motion_guide->GetDesc();
         const bool low_resolution = (native_contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
