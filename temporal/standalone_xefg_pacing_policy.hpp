@@ -1,6 +1,7 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -50,6 +51,13 @@ class PacingPolicy {
     last_source_entry_ = entry;
     source_stamps_[next_source_] = {.entry = entry, .step = step};
     next_source_ = (next_source_ + 1) % source_stamps_.size();
+  }
+
+  std::int64_t Period(std::int64_t entry) const noexcept {
+    for (const auto& stamp : source_stamps_) {
+      if (stamp.entry == entry) return stamp.step == 0 ? 0 : base_period_;
+    }
+    return 0;
   }
 
   // Only the caller inside the actual SDK Present supplies a scoped source.
@@ -211,6 +219,95 @@ class PacingPolicy {
   std::int64_t pending_target_ = 0;
   std::int64_t pending_step_ = 0;
   bool catch_up_ = false;
+};
+
+// The receive lane confirms each output range before the worker applies a
+// deadline. Slot numbering is I1..I(m-1), B. The worker owns this clock.
+class ConfirmedOutputPacing {
+ public:
+  struct Batch {
+    std::uint64_t first = 0;
+    std::uint64_t generation = 0;
+    std::uint32_t source_id = 0;
+    unsigned outputs = 0;
+    std::int64_t source_entry = 0;
+    std::int64_t period = 0;
+  };
+
+  struct Release {
+    std::int64_t target = 0;
+    std::int64_t expires = 0;
+    bool discard = false;
+  };
+
+  Release Schedule(const Batch& batch, unsigned position, std::int64_t now, bool paced, bool pressure) noexcept {
+    if (batch.outputs < 3 || position >= batch.outputs || batch.source_entry <= 0 || batch.period < batch.outputs
+        || batch.period > ((std::numeric_limits<std::int64_t>::max)() - batch.source_entry) / 3) {
+      return {.target = now};
+    }
+    const bool interpolation = position + 1 < batch.outputs;
+    const auto step = batch.period / batch.outputs;
+    const auto half_step = step / 2;
+    // This bound is relative to the actual source entry, so an old batch
+    // cannot extend the playout delay indefinitely during backpressure.
+    const auto latest_base = batch.source_entry + batch.period * 2 + step;
+    if (batch.first != first_) {
+      const auto gap = batch.source_entry - last_base_source_;
+      const bool continuous = last_base_source_ != 0 && batch.generation == last_base_generation_
+                              && gap >= batch.period / 2 && gap - batch.period <= batch.period / 2;
+      first_ = batch.first;
+      abandoned_ = false;
+      if (continuous) {
+        // Follow the source clock without adding each timer's overshoot to
+        // every later group. Use the actual Present only to enforce spacing.
+        const auto error = batch.source_entry + playout_delay_ - (last_base_target_ + batch.period);
+        anchor_ = last_base_target_ + std::clamp(error / 4, -half_step, half_step);
+      } else {
+        // The first ready I sets the playout delay after startup or a stall.
+        anchor_ = now - (step - half_step);
+        playout_delay_ = std::min(anchor_, latest_base - batch.period) + batch.period - batch.source_entry;
+      }
+      anchor_ = std::min(anchor_, latest_base - batch.period);
+    }
+    if (!paced || pressure) {
+      abandoned_ = true;
+      return {.target = now, .discard = interpolation && pressure};
+    }
+    if (abandoned_) return {.target = now, .discard = interpolation};
+    const auto ordinal = position + 1;
+    const auto phase = step * ordinal + (batch.period % batch.outputs) * ordinal / batch.outputs;
+    const auto target = anchor_ + phase;
+    const auto spacing = std::min(last_release_, now) + half_step;
+    const auto release = std::max({target, now, spacing});
+    if (!interpolation) return {.target = std::max(now, std::min(release, latest_base))};
+
+    const auto expires = target + half_step;
+    return {.target = release, .expires = expires, .discard = release > expires};
+  }
+
+  void Sent(const Batch& batch, unsigned position, std::int64_t entry, bool accepted) noexcept {
+    if (!accepted) return;
+    last_release_ = entry;
+    if (batch.outputs == 0) {
+      last_base_source_ = 0;
+    } else if (position + 1 == batch.outputs) {
+      last_base_target_ = anchor_ + batch.period;
+      const auto half_step = batch.period / batch.outputs / 2;
+      last_base_source_ = (batch.first == first_ && !abandoned_ && entry - last_base_target_ <= half_step
+          ? batch.source_entry : 0);
+      last_base_generation_ = batch.generation;
+    }
+  }
+
+ private:
+  std::uint64_t first_ = 0;
+  std::uint64_t last_base_generation_ = 0;
+  std::int64_t anchor_ = 0;
+  std::int64_t last_base_target_ = 0;
+  std::int64_t last_base_source_ = 0;
+  std::int64_t playout_delay_ = 0;
+  std::int64_t last_release_ = 0;
+  bool abandoned_ = false;
 };
 
 }  // namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_output

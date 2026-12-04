@@ -189,6 +189,51 @@ void Run(Check check) {
   check(policy.Schedule(stalled_first, 310, 412, true) == 412, "a source-sized stall goes out immediately");
   policy.OnSent(412, true, false);
   check(policy.Schedule(stalled_second, 310, 413, true) == 413, "a stalled source does not build up more delay");
+
+  using renodx::addons::dlss5::temporal_backend::standalone_xefg_output::ConfirmedOutputPacing;
+  ConfirmedOutputPacing three;
+  const ConfirmedOutputPacing::Batch triple{.first = 1, .generation = 1, .source_id = 10, .outputs = 3,
+                                           .source_entry = 1000, .period = 120};
+  const auto triple_first = three.Schedule(triple, 0, 1120, true, false);
+  check(triple_first.target == 1140 && triple_first.expires == 1160 && !triple_first.discard,
+        "3x anchors its first ready interpolation with half a slot of headroom");
+  three.Sent(triple, 0, 1140, true);
+  check(three.Schedule(triple, 1, 1142, true, false).target == 1180,
+        "3x targets its second confirmed interpolation one third of a base period later");
+  three.Sent(triple, 1, 1180, true);
+  check(three.Schedule(triple, 2, 1182, true, false).target == 1220,
+        "3x places the base at the end of the confirmed period");
+  three.Sent(triple, 2, 1226, true);
+  const ConfirmedOutputPacing::Batch next_triple{.first = 4, .generation = 1, .source_id = 11, .outputs = 3,
+                                                .source_entry = 1120, .period = 120};
+  check(three.Schedule(next_triple, 0, 1242, true, false).target == 1260,
+        "an accepted B that is a little late does not shift later slot targets");
+  check(three.Schedule(next_triple, 0, 1281, true, false).discard,
+        "an I that misses its slot is discarded before physical Present");
+  check(!three.Schedule(next_triple, 1, 1281, true, false).discard,
+        "a later phase can still meet its own deadline after an expired I");
+
+  ConfirmedOutputPacing four;
+  const ConfirmedOutputPacing::Batch quadruple{.first = 1, .generation = 2, .source_id = 20, .outputs = 4,
+                                              .source_entry = 2000, .period = 121};
+  check(four.Schedule(quadruple, 0, 2080, true, false).target == 2095, "4x starts on its first quarter slot");
+  four.Sent(quadruple, 0, 2095, true);
+  check(four.Schedule(quadruple, 1, 2096, true, false).target == 2125, "4x pays out its second confirmed phase");
+  four.Sent(quadruple, 1, 2125, true);
+  check(four.Schedule(quadruple, 2, 2126, true, false).target == 2155, "4x pays out its third confirmed phase");
+  check(four.Schedule(quadruple, 3, 2126, true, false).target == 2186, "4x preserves the whole-period base target");
+  check(four.Schedule(quadruple, 2, 2126, false, true).discard,
+        "receive capacity pressure cancels only a known interpolation");
+  const auto drained_base = four.Schedule(quadruple, 3, 2127, false, true);
+  check(!drained_base.discard && drained_base.target == 2127,
+        "backpressure releases the same group's base without a pacing hold");
+
+  ConfirmedOutputPacing old;
+  check(old.Schedule(triple, 0, 1300, true, false).discard, "an old source cannot extend its playout budget");
+  const auto old_base = old.Schedule(triple, 2, 1301, true, false);
+  check(!old_base.discard && old_base.target == 1301, "the old base remains eligible for immediate submission");
+  const auto unknown = old.Schedule({}, 0, 1302, true, true);
+  check(!unknown.discard && unknown.target == 1302, "an anonymous callback is never discarded as an I");
 }
 
 }  // namespace standalone_xefg_pacing_cases

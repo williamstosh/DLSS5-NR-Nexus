@@ -108,6 +108,7 @@ struct Handoff {
   sdk::CreateInfo setup;
   ComPtr<standalone_xefg_output::SwapChain> base;
   uint64_t base_outputs = 0;
+  standalone_xefg_output::BaseFrame retry_base;
   ComPtr<ID3D12Fence> transition_read_fence;
   std::unique_ptr<sdk::Window> replacement;
   std::thread worker;
@@ -207,6 +208,9 @@ inline HRESULT CancelPendingLocked(Owner* owner) {
   owner->deferred.reset();
   owner->prepare_failure.reset();
   owner->retry_flags.reset();
+  if (owner->handoff != nullptr) {
+    owner->handoff->retry_base = {};
+  }
   ++owner->next_present_id;
   owner->status.sdk_return_code = static_cast<uint32_t>(result);
   owner->status.enabled = false;
@@ -328,7 +332,10 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
       if (runtime == nullptr) return WindowResult::FAILED;
     }
     ComPtr<ID3D12CommandQueue> fg_queue;
-    if (options.select_base != nullptr && options.create_paced_output != nullptr && options.settings.interpolations == 1
+    const auto requested = options.settings.interpolations;
+    const bool staged_multiframe = runtime->SupportsStagedMultiframe(requested);
+    if (options.select_base != nullptr && options.create_paced_output != nullptr
+        && (requested == 1 || staged_multiframe)
         && (info->fullscreen == nullptr || info->fullscreen->Windowed)) {
       ComPtr<ID3D12Device> device;
       if (SUCCEEDED(info->queue->GetDevice(IID_PPV_ARGS(&device)))) {
@@ -338,6 +345,8 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         }
       }
     }
+    const auto maximum_interpolations = (owner->handoff != nullptr && staged_multiframe && options.maximum_interpolations == 0
+        ? requested : options.maximum_interpolations);
     sdk::CreateInfo setup{
         .runtime = runtime,
         .queue = (owner->handoff != nullptr ? fg_queue.Get() : info->queue),
@@ -346,7 +355,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         .description = *info->description,
         .fullscreen = info->fullscreen,
         .color_space = info->color_space,
-        .maximum_interpolations = options.maximum_interpolations,
+        .maximum_interpolations = maximum_interpolations,
         .inverted_depth = options.inverted_depth,
         .motion_in_ndc = options.motion_in_ndc,
         .motion_contains_jitter = options.motion_contains_jitter,
@@ -387,6 +396,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
           setup.queue = info->queue;
           setup.managed_handoff = false;
           setup.application_queue = nullptr;
+          setup.maximum_interpolations = options.maximum_interpolations;
           result = InitializeWindow(owner->window.get(), setup, options.observe_initialization, options.context);
         }
       } else {
@@ -423,9 +433,9 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
   }
 }
 
-inline bool ActivateHostBaseLocked(Owner& owner) noexcept {
+inline bool ActivateHostBaseLocked(Owner& owner, bool pending_retry = false) noexcept {
   auto& handoff = *owner.handoff;
-  if (!owner.window->TryHandoffTo(handoff.base.Get())) return false;
+  if (!owner.window->TryHandoffTo(handoff.base.Get(), pending_retry ? &handoff.retry_base : nullptr)) return false;
   handoff.base_active = true;
   handoff.replacement = std::move(owner.window);
   owner.status.enabled = false;
@@ -436,6 +446,11 @@ inline void StartReplacementLocked(Owner& owner, const sdk::Settings& requested,
                                    uint32_t maximum_interpolations = 0) noexcept {
   auto* handoff = owner.handoff.get();
   if (handoff->worker.joinable()) return;
+  const auto& runtime = *handoff->setup.runtime;
+  if (runtime.SupportsStagedMultiframe(requested.interpolations)
+      || (requested.interpolations == 1 && runtime.image_state == sdk::compatibility::State::ENABLED)) {
+    maximum_interpolations = requested.interpolations;
+  }
   handoff->setup.settings = requested;
   handoff->setup.maximum_interpolations = maximum_interpolations;
   try {
@@ -462,18 +477,33 @@ inline bool SelectBase(void* context, const sdk::Settings& requested) noexcept {
   std::unique_lock lock(owner.mutex);
   if (owner.handoff == nullptr) return false;
   auto& handoff = *owner.handoff;
+  if (handoff.retry_base.image != nullptr) return true;
   uint32_t maximum_interpolations = 0;
   if (!handoff.base_active) {
     if (owner.pending || owner.deferred.has_value() || owner.prepare_failure.has_value()) return false;
-    if (owner.next_present_id != 0 && !owner.window->NeedsBaseHandoff()) {
-      owner.diagnostics.settings = owner.window->ApplySettings(requested);
-      const auto& selection = owner.diagnostics.settings;
-      if (selection.interpolation_state == sdk::SettingState::SDK_REJECTED && requested.interpolations > 1) {
-        // The SDK rejected a valid in-context count. Build it as the initial
-        // count on a fresh context while the host keeps presenting B.
-        maximum_interpolations = requested.interpolations;
-      } else if (selection.interpolation_state != sdk::SettingState::RECREATE_REQUIRED) {
-        return false;
+    if (owner.next_present_id != 0 && !owner.window->NeedsBaseHandoff(true)) {
+      const auto current = owner.window->ReadSettings();
+      const auto& runtime = *handoff.setup.runtime;
+      const bool changes_staged_count = requested.interpolations != current.applied_interpolations
+          && requested.interpolations <= current.device_max_interpolations
+          && (runtime.SupportsStagedMultiframe(requested.interpolations)
+              || (requested.interpolations == 1 && runtime.SupportsStagedMultiframe(current.applied_interpolations)));
+      // Each managed high-rate context owns its staging capacity and output
+      // cardinality. Switch at the B boundary before applying a different rate.
+      if (changes_staged_count) {
+        owner.diagnostics.settings = current;
+        owner.diagnostics.settings.requested = requested;
+        owner.diagnostics.settings.interpolation_state = sdk::SettingState::RECREATE_REQUIRED;
+        owner.diagnostics.settings.interpolation_result = XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
+      } else {
+        owner.diagnostics.settings = owner.window->ApplySettings(requested);
+        const auto& selection = owner.diagnostics.settings;
+        if (selection.interpolation_state == sdk::SettingState::SDK_REJECTED && requested.interpolations > 1) {
+          // Rebuild at the count the SDK refused to select between frames.
+          maximum_interpolations = requested.interpolations;
+        } else if (selection.interpolation_state != sdk::SettingState::RECREATE_REQUIRED) {
+          return false;
+        }
       }
     }
     if (!ActivateHostBaseLocked(owner)) return false;
@@ -513,6 +543,10 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
   auto& owner = *static_cast<Owner*>(context);
   std::unique_lock lock(owner.mutex);
   if (owner.handoff != nullptr && owner.handoff->base_active) {
+    if (owner.handoff->retry_base.image != nullptr) {
+      *receipt = owner.receipt;
+      return WindowResult::REPEATED;
+    }
     owner.receipt = {.result = WindowResult::DISABLED, .backend_sequence = owner.next_sequence,
                      .source_epoch = frame->source_epoch, .source_sequence = frame->source_sequence,
                      .color_version = frame->color_version};
@@ -610,23 +644,52 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
   auto& owner = *static_cast<Owner*>(context);
   std::unique_lock lock(owner.mutex);
   try {
-    if (owner.handoff != nullptr && owner.handoff->base_active) {
+    const auto present_host_base = [&] {
       auto& handoff = *owner.handoff;
-      const auto result = handoff.base->Present(sync, flags);
-      if ((flags & DXGI_PRESENT_TEST) == 0) {
-        if (result == S_OK) {
-          ++handoff.base_outputs;
-          ++owner.status.accepted_app_presents;
-          owner.status.backend_sequence = owner.next_sequence++;
-          owner.status.last_source_epoch = owner.receipt.source_epoch;
-          owner.status.last_source_sequence = owner.receipt.source_sequence;
+      if ((flags & DXGI_PRESENT_TEST) != 0) return handoff.base->Present(sync, flags);
+      const bool retrying = handoff.retry_base.image != nullptr;
+      if (retrying && (sync != handoff.retry_base.interval || flags != handoff.retry_base.flags)) {
+        CancelPendingLocked(&owner);
+        if (receipt != nullptr) *receipt = {};
+        return DXGI_ERROR_INVALID_CALL;
+      }
+      const auto result = (retrying ? handoff.base->PresentRetainedBase(handoff.retry_base)
+                                    : handoff.base->Present(sync, flags));
+      if (result == S_OK) {
+        ++handoff.base_outputs;
+        ++owner.status.accepted_app_presents;
+        owner.status.backend_sequence = owner.next_sequence++;
+        owner.status.last_source_epoch = owner.receipt.source_epoch;
+        owner.status.last_source_sequence = owner.receipt.source_sequence;
+      }
+      owner.status.last_present_result = result;
+      if (receipt != nullptr) *receipt = owner.receipt;
+      if (result != DXGI_ERROR_WAS_STILL_DRAWING) {
+        if (retrying) {
+          handoff.retry_base = {};
+          owner.pending = false;
+          owner.retry_flags.reset();
+          ++owner.next_present_id;
         }
-        owner.status.last_present_result = result;
-        if (receipt != nullptr) *receipt = owner.receipt;
-        if (result != DXGI_ERROR_WAS_STILL_DRAWING) owner.receipt = {};
+        owner.receipt = {};
       }
       return result;
+    };
+    if (owner.handoff != nullptr && owner.handoff->base_active) {
+      return present_host_base();
     }
+    const auto take_pending_base = [&] {
+      if (owner.handoff == nullptr || !ActivateHostBaseLocked(owner, true)) return false;
+      auto& handoff = *owner.handoff;
+      handoff.retry_base.interval = sync;
+      handoff.retry_base.flags = flags;
+      handoff.transition_read_fence = owner.receipt.first_read_fence;
+      owner.receipt.result = WindowResult::WARMING;
+      owner.receipt.generation_scheduled = false;
+      owner.receipt.reset_to_scratch = false;
+      StartReplacementLocked(owner, handoff.replacement->ReadSettings().requested);
+      return true;
+    };
     if ((flags & DXGI_PRESENT_TEST) != 0) return owner.window->Present(sync, flags, nullptr, nullptr);
     if (owner.retry_flags.has_value() && (sync != owner.retry_interval || flags != *owner.retry_flags)) {
       const auto cancel = CancelPendingLocked(&owner);
@@ -652,9 +715,11 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       result = *owner.prepare_failure;
       owner.prepare_failure.reset();
     } else if (owner.pending) {
+      if (take_pending_base()) return present_host_base();
       sdk::Receipt native;
       result = owner.window->Present(sync, flags, nullptr, &native);
       TranslateReceipt(&owner, native);
+      if (native.recoverable_output_failure && take_pending_base()) return present_host_base();
       if (result == S_OK) {
         ++owner.status.accepted_app_presents;
         owner.status.backend_sequence = owner.next_sequence++;
@@ -702,11 +767,11 @@ inline void Disable(void* context) noexcept {
   if (context == nullptr) return;
   auto& owner = *static_cast<Owner*>(context);
   std::unique_lock lock(owner.mutex);
+  if (FAILED(CancelPendingLocked(&owner))) return;
   if (owner.window == nullptr) {
     owner.receipt = {};
     return;
   }
-  if (FAILED(CancelPendingLocked(&owner))) return;
   const auto result = owner.window->Disable();
   owner.status.sdk_return_code = static_cast<uint32_t>(result);
   owner.status.enabled = false;
@@ -725,6 +790,7 @@ inline HRESULT BeginResizeChecked(void* context) noexcept {
   xefg_swapchain_result_t result;
   if (owner.handoff != nullptr) {
     auto& handoff = *owner.handoff;
+    handoff.retry_base = {};
     if (handoff.worker.joinable()) handoff.worker.join();
     if (owner.window != nullptr) handoff.replacement = std::move(owner.window);
     result = handoff.replacement->Close();

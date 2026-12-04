@@ -89,6 +89,10 @@ struct Runtime {
   Runtime() = default;
   Runtime(const Runtime&) = delete;
   Runtime& operator=(const Runtime&) = delete;
+  bool SupportsStagedMultiframe(uint32_t count) const noexcept {
+    return image_state == compatibility::State::ENABLED && count > 1 && count <= compatibility::MAX_INTERPOLATIONS;
+  }
+
   ~Runtime() {
     activation_.Retire();
     if (compatibility::HasUnrestoredImage()) return;
@@ -350,6 +354,7 @@ struct Receipt {
   std::optional<xell_result_t> present_end_marker;
   bool reset_history = false;
   bool base_already_queued = false;
+  bool recoverable_output_failure = false;
 
   xefg_swapchain_result_t Record(xefg_swapchain_result_t result) {
     if ((sdk_result >= 0 && result < 0) || sdk_result == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
@@ -597,6 +602,7 @@ class Window {
     capacity.image_state = info.runtime->image_state;
     expected_staged_outputs_ = 0;
     staged_outputs_indeterminate_ = false;
+    max_paced_interpolations_ = 1;
     pending_bases_.clear();
     resizing_ = false;
     generation_available_ = true;
@@ -671,12 +677,16 @@ class Window {
     if (result < 0) return result;
     capacity.format_max = properties_.maxSupportedInterpolations;
     ComPtr<standalone_xefg_output::Factory> output_factory;
-    if (info.create_paced_output != nullptr && (info.settings.interpolations == 1 || info.retained_output != nullptr)
+    const bool staged_multiframe = info.managed_handoff && runtime_->SupportsStagedMultiframe(info.settings.interpolations);
+    if (info.create_paced_output != nullptr
+        && (info.settings.interpolations == 1 || staged_multiframe || info.retained_output != nullptr)
         && (info.fullscreen == nullptr || info.fullscreen->Windowed)) {
       try {
         physical_output_ = (info.retained_output != nullptr ? info.retained_output
             : std::make_shared<standalone_xefg_output::PhysicalOutput>(info.managed_handoff));
-        output_timing_ = std::make_shared<standalone_xefg_output::Timing>(queue_.Get(), physical_output_);
+        max_paced_interpolations_ = (staged_multiframe ? info.settings.interpolations : 1);
+        output_timing_ = std::make_shared<standalone_xefg_output::Timing>(queue_.Get(), physical_output_, true,
+                                                                       max_paced_interpolations_);
         if (output_timing_->Available()) {
           output_factory.Attach(new (std::nothrow) standalone_xefg_output::Factory(
               info.window, info.factory, info.restrict_output, device_.Get(), info.create_paced_output,
@@ -776,18 +786,42 @@ class Window {
   standalone_xefg_output::SwapChain* StagedPresenter() const noexcept {
     return (output_timing_ != nullptr ? output_timing_->presenter : nullptr);
   }
-  bool NeedsBaseHandoff() const noexcept {
+  bool NeedsBaseHandoff(bool advancing_source = false) const noexcept {
     std::shared_lock lock(mutex_);
-    return staged_outputs_indeterminate_;
+    if (staged_outputs_indeterminate_) return true;
+    if (!advancing_source || max_paced_interpolations_ == 1) return false;
+    auto* presenter = StagedPresenter();
+    if (presenter == nullptr) return false;
+    if (const auto failure = presenter->Failure(); FAILED(failure)) {
+      return SUCCEEDED(PhysicalDeviceFailure(failure));
+    }
+    // The SDK may return before the last callback. Once a new source is due,
+    // an incomplete previous range cannot be allowed to absorb its callbacks.
+    return presenter->HasUnsettledOutputRange()
+        || !presenter->HasWholeGroupCapacity(max_paced_interpolations_ + 1);
   }
-  bool TryHandoffTo(standalone_xefg_output::SwapChain* replacement) noexcept {
+  bool TryHandoffTo(standalone_xefg_output::SwapChain* replacement,
+                    standalone_xefg_output::BaseFrame* retry_base = nullptr) noexcept {
     std::unique_lock lock(mutex_);
     auto* presenter = StagedPresenter();
-    if (presenter == nullptr || prepared_) return false;
-    if (!pending_bases_.empty() && pending_bases_.back().delivery == standalone_xefg_output::BaseDelivery::PREPARING) {
-      pending_bases_.pop_back();
+    if (presenter == nullptr) return false;
+    using standalone_xefg_output::BaseDelivery;
+    const bool has_preparing_base = !pending_bases_.empty() && pending_bases_.back().delivery == BaseDelivery::PREPARING;
+    if (retry_base != nullptr) {
+      // A preparing B belongs to an unconfirmed range and cannot have reached DXGI.
+      const auto failure = presenter->Failure();
+      if (!prepared_ || !has_preparing_base || max_paced_interpolations_ == 1
+          || (current_.present_result != DXGI_ERROR_WAS_STILL_DRAWING && SUCCEEDED(failure))
+          || FAILED(PhysicalDeviceFailure(failure))) return false;
+    } else {
+      if (prepared_) return false;
+      if (has_preparing_base) {
+        pending_bases_.pop_back();
+      }
     }
-    return presenter->RetireTo(replacement, &pending_bases_);
+    if (!presenter->RetireTo(replacement, &pending_bases_, retry_base)) return false;
+    prepared_ = false;
+    return true;
   }
   bool ProxyRetired() const noexcept {
     std::shared_lock lock(mutex_);
@@ -1243,11 +1277,23 @@ class Window {
                                     : swapchain_->Present1(interval, flags, parameters));
     }
     if (!prepared_ || resizing_) return DXGI_ERROR_INVALID_CALL;
-    if (current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING
-        && (interval != retry_interval_ || flags != retry_flags_)) return DXGI_ERROR_INVALID_CALL;
     auto* presenter = (ingress_queue_ != nullptr ? StagedPresenter() : nullptr);
-    const bool unconfirmed_retry = current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING
-        && presenter != nullptr && presenter->HasUnconfirmedOutputs();
+    const bool staged_multiframe = presenter != nullptr && max_paced_interpolations_ > 1;
+    const bool retrying = current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING;
+    if (retrying) {
+      if (interval != retry_interval_ || flags != retry_flags_) return DXGI_ERROR_INVALID_CALL;
+      // Nothing confirmed on this attempt can identify callbacks from a
+      // second Present of the same source. Keep it pending for the host.
+      if (staged_multiframe) {
+        if (const auto removed = PhysicalDeviceFailure(presenter->Failure()); FAILED(removed)) {
+          current_.present_result = removed;
+          prepared_ = false;
+        }
+        if (receipt != nullptr) *receipt = current_;
+        return current_.present_result;
+      }
+    }
+    const bool unconfirmed_retry = retrying && presenter != nullptr && presenter->HasUnconfirmedOutputs();
     current_.present_status_valid = false;
     current_.sdk_present = {};
     current_.present_status_result.reset();
@@ -1255,6 +1301,14 @@ class Window {
     current_.present_end_marker.reset();
     if (output_timing_ != nullptr) {
       if (const auto failure = output_timing_->Failure(); FAILED(failure)) {
+        if (staged_multiframe && SUCCEEDED(PhysicalDeviceFailure(failure))) {
+          current_.recoverable_output_failure = true;
+          current_.present_result = DXGI_ERROR_WAS_STILL_DRAWING;
+          retry_interval_ = interval;
+          retry_flags_ = flags;
+          if (receipt != nullptr) *receipt = current_;
+          return current_.present_result;
+        }
         // This transaction has not entered the SDK. A prior accepted output
         // remains accepted even when the physical chain later fails.
         current_.present_result = failure;
@@ -1290,10 +1344,14 @@ class Window {
     if (current_.PresentIdBound()) {
       current_.present_start_marker = runtime_->xellAddMarkerData(latency_, current_.present_id, XELL_PRESENT_START);
     }
+    const auto applied_interpolations = settings_.status.applied_interpolations;
+    const bool eligible_count = (staged_multiframe
+        ? applied_interpolations == max_paced_interpolations_
+            && settings_.status.interpolation_state == SettingState::APPLIED
+        : applied_interpolations == 1);
+    const bool can_pace = current_.interpolation_enabled && !current_.reset_history && eligible_count
+        && interval == 0 && settings_.status.xell_minimum_interval_us == 0;
     if (output_timing_ != nullptr) {
-      const bool can_pace = (current_.interpolation_enabled && !current_.reset_history
-                             && settings_.status.applied_interpolations == 1 && interval == 0
-                             && settings_.status.xell_minimum_interval_us == 0);
       output_timing_->BeginApplication(can_pace, current_.present_id);
     }
     current_.present_result = (parameters == nullptr ? swapchain_->Present(interval, flags)
@@ -1303,6 +1361,18 @@ class Window {
     }
     if (current_.PresentIdBound()) {
       current_.present_end_marker = runtime_->xellAddMarkerData(latency_, current_.present_id, XELL_PRESENT_END);
+    }
+    if (staged_multiframe && FAILED(current_.present_result) && current_.present_result != DXGI_ERROR_WAS_STILL_DRAWING) {
+      const auto failure = presenter->Failure();
+      if ((FAILED(failure) || presenter->HasRejectedOutput()) && SUCCEEDED(PhysicalDeviceFailure(failure))
+          && SUCCEEDED(PhysicalDeviceFailure(current_.present_result))) {
+        current_.recoverable_output_failure = true;
+        current_.present_result = DXGI_ERROR_WAS_STILL_DRAWING;
+      }
+    }
+    if (staged_multiframe && current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING
+        && (flags & DXGI_PRESENT_DO_NOT_WAIT) == 0) {
+      current_.recoverable_output_failure = SUCCEEDED(PhysicalDeviceFailure(presenter->Failure()));
     }
     current_.present_status_result = runtime_->xefgSwapChainGetLastPresentStatus(context_, &current_.sdk_present);
     current_.Record(*current_.present_status_result);
@@ -1314,9 +1384,12 @@ class Window {
         sdk_enabled_ = current_.sdk_present.isFrameGenEnabled != 0;
       }
     }
+    const auto outputs = current_.sdk_present.framesPresented;
+    const bool generated_output = current_.GeneratedOutputWasQueued();
+    const bool full_staged_group = generated_output && outputs == applied_interpolations + 1;
     if (output_timing_ != nullptr) {
-      output_timing_->EndApplication(current_.present_result == S_OK && current_.GeneratedOutputWasQueued()
-                                     && current_.sdk_present.framesPresented == 2);
+      output_timing_->EndApplication(
+          staged_multiframe ? can_pace && full_staged_group : generated_output && outputs == 2);
     }
     if (current_.present_result != DXGI_ERROR_WAS_STILL_DRAWING
         && (current_.present_result != S_OK || !current_.present_status_valid || sdk_enabled_ != true)) {
@@ -1350,15 +1423,27 @@ class Window {
         auto& base = pending_bases_.back();
         base.interval = interval;
         base.flags = flags;
-        const auto outputs = current_.sdk_present.framesPresented;
-        if (!unconfirmed_retry && current_.present_status_valid && outputs != 0
-            && presenter->ConfirmOutputs(expected_staged_outputs_ + outputs)) {
-          expected_staged_outputs_ += outputs;
-          // In the locked staged 2× runtime, I precedes the matching B. The
-          // B callback can arrive after the proxy Present has returned.
+        const auto final_sequence = expected_staged_outputs_ + outputs;
+        bool confirmed = false;
+        if (!unconfirmed_retry && current_.present_status_valid && outputs != 0) {
+          if (staged_multiframe) {
+            // For the locked runtime a full group is I…B, including when the
+            // B callback arrives after the proxy Present. Keep its ingress B
+            // until the physical writer has accepted that final sequence.
+            if (outputs == 1 || full_staged_group) {
+              confirmed = presenter->ConfirmOutputs(final_sequence, outputs,
+                  (can_pace && full_staged_group ? current_.present_id : 0));
+            }
+          } else {
+            confirmed = presenter->ConfirmOutputs(final_sequence);
+          }
+        }
+        if (confirmed) {
+          expected_staged_outputs_ = final_sequence;
           const auto& version = runtime_->fg_version;
-          if (outputs == 1 || (outputs == 2 && version.major == 1 && version.minor == 3 && version.patch == 1)) {
-            base.output_sequence = expected_staged_outputs_;
+          if (staged_multiframe || outputs == 1
+              || (outputs == 2 && version.major == 1 && version.minor == 3 && version.patch == 1)) {
+            base.output_sequence = final_sequence;
             base.delivery = BaseDelivery::SDK;
           } else {
             pending_bases_.pop_back();
@@ -1511,6 +1596,18 @@ class Window {
   }
 
  private:
+  HRESULT PhysicalDeviceFailure(HRESULT result) const noexcept {
+    switch (result) {
+      case DXGI_ERROR_DEVICE_HUNG:
+      case DXGI_ERROR_DEVICE_REMOVED:
+      case DXGI_ERROR_DEVICE_RESET:
+      case DXGI_ERROR_DRIVER_INTERNAL_ERROR:
+        return result;
+      default:
+        return device_->GetDeviceRemovedReason();
+    }
+  }
+
   HRESULT SealIngress() noexcept {
     if (ingress_unfenced_ == nullptr) return S_OK;
     const auto next = ingress_submitted_ + 1;
@@ -1746,6 +1843,7 @@ class Window {
   Slot* ingress_unfenced_ = nullptr;
   uint64_t expected_staged_outputs_ = 0;
   std::deque<standalone_xefg_output::BaseFrame> pending_bases_;
+  UINT max_paced_interpolations_ = 1;
   bool staged_outputs_indeterminate_ = false;
   ComPtr<IDXGISwapChain4> swapchain_;
   std::shared_ptr<standalone_xefg_output::Timing> output_timing_;

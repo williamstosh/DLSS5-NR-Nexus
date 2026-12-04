@@ -221,7 +221,7 @@
           "temporal/standalone_xefg_present_adapter.hpp",
           "inputs.camera.jitter_pixels.value_or("
         ],
-        ["temporal/standalone_xefg_present_adapter.hpp", "owner.window->TryHandoffTo(handoff.base.Get())"],
+        ["temporal/standalone_xefg_present_adapter.hpp", "owner.window->TryHandoffTo(handoff.base.Get(),"],
         ["temporal_dxgi.hpp", "xefg_handoff.select_base(window_owner)"]
       ],
       "cases": [
@@ -261,19 +261,22 @@
       "intent": ["NRIndependentXeFGPresentPacing", "NRIndependentXeFGDisplayQueuePriority"],
       "commands": [],
       "producer": "The ordinary loader reads the saved Intel pacing and display queue priority preferences for the next standalone window creation.",
-      "consumer": "Compatible standalone XeSS-FG 2x DX11 and DX12 windows use a bounded SDK staging ring. Their application waitable and SDK capacity signals follow their respective physical chain and staging slots.",
-      "success": "SDK admission transfers the slot to a FIFO and orders its GPU handoff. An output batch shares a source clock. The worker overlaps the transfer with optional timing and submits one physical DXGI Present on the transfer queue. The staging slot becomes writable after copy retirement.",
-      "refusal": "A busy nonblocking request leaves the SDK slot untouched. Display-paced output and ring pressure bypass optional timing. A failed physical Present is recorded against its accepted output and a failed chain rejects new admissions.",
+      "consumer": "Compatible standalone XeSS-FG 2x DX11 and DX12 windows use a bounded SDK staging ring. Opt-in DX12 3x and 4x with the locked Intel runtime snapshot the accepted outputs independently of physical buffer count. The application waitable follows the physical chain.",
+      "success": "The staged worker waits for the counted SDK range and the real GPU handoff before a physical Present. Confirmed 3x and 4x groups use one cadence for each I and B. Snapshot reuse follows the producer write and physical copy retirement.",
+      "refusal": "The high-multiplier receiver refuses a full pool without waiting for the old producer. The worker can discard confirmed interpolations that miss their deadlines. The same-chain handoff preserves the base on a refused, unsettled or retrying source. The host accepts a retained retry only after physical Present succeeds.",
       "fallback": "Normal is the default. The optional High priority applies only to the isolated display queue. If the High path cannot attach, the factory retries Normal before the existing original-queue fallback. After publication the existing output interface can pass through without optional timing.",
       "sources": [
         ["temporal_window.hpp", "standalone_xefg_present_pacing.load(std::memory_order_relaxed)"],
         ["temporal_window.hpp", "standalone_xefg_high_priority_display_queue.load(std::memory_order_relaxed)"],
         ["temporal/standalone_xefg_output_factory.hpp", "HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd("],
         ["temporal/standalone_xefg_output.hpp", "HRESULT PresentOutput("],
+        ["temporal/standalone_xefg_output.hpp", "HRESULT PresentRetainedBase("],
         ["temporal/standalone_xefg_output.hpp", "void Run() noexcept"],
         ["temporal/standalone_xefg_staged_output.hpp", "HRESULT Admit("],
+        ["temporal/standalone_xefg_staged_output.hpp", "HRESULT AdmitSnapshot("],
         ["temporal/standalone_xefg_staged_output.hpp", "void RefreshCapacity() noexcept"],
         ["temporal/standalone_xefg_pacing_policy.hpp", "void ObserveSource("],
+        ["temporal/standalone_xefg_pacing_policy.hpp", "class ConfirmedOutputPacing"],
         ["temporal/display_cadence_dxgi.hpp", "RenewIntervals(HWND window, uint64_t generation)"],
         ["ui/runtime_monitor.hpp", "void DrawDisplayedFrameIntervals("]
       ],
@@ -281,8 +284,11 @@
         {
           "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^PASS standalone XeFG bounded output pacing policy$",
-          "scenarios": ["bounded-output-cadence"],
-          "expect": {"bounded-output-cadence": "^PASS standalone XeFG bounded output pacing policy$"}
+          "scenarios": ["bounded-output-cadence", "confirmed-multiplier-reception"],
+          "expect": {
+            "bounded-output-cadence": "^PASS standalone XeFG bounded output pacing policy$",
+            "confirmed-multiplier-reception": "^PASS staged DX12 3x and 4x paced reception evidence=WARP\\+MOCK$"
+          }
         }
       ]
     },

@@ -7,10 +7,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "standalone_xefg_owner_cases.hpp"
@@ -30,7 +32,7 @@ using Microsoft::WRL::ComPtr;
 enum class Output { BASE, OLD_INTERPOLATION, OLD_SDK_BASE, NEW_INTERPOLATION, NEW_SDK_BASE, UNEXPECTED };
 
 enum class PresentStatus { NORMAL, MISSING, ZERO };
-enum class OldCallbacks { BASE, INTERPOLATION_THEN_ASYNC_BASE, SYNCHRONOUS_FOUR };
+enum class OldCallbacks { BASE, INTERPOLATION_THEN_ASYNC_BASE, SYNCHRONOUS_FOUR, SATURATE_PACED_RING, STAGED_RETRY };
 enum class PendingInterpolation { PRODUCER_FENCE, PHYSICAL_BACKPRESSURE };
 
 template <typename Predicate>
@@ -114,6 +116,9 @@ struct Fixture : cases::Mock {
   HRESULT async_base_result = E_PENDING;
   unsigned attempts_before_status = 0;
   UINT synchronous_callbacks = 0;
+  UINT retry_sdk_presents = 0;
+  std::atomic_uint32_t physical_buffer_lookups{0};
+  std::vector<std::pair<UINT, UINT>> retained_present_arguments;
   std::atomic_uint32_t old_physical_attempts{0};
   std::atomic_bool teardown{false};
   void* owner = nullptr;
@@ -122,7 +127,7 @@ struct Fixture : cases::Mock {
 
   bool ReadSdkPixels() const {
     return injected_status != PresentStatus::NORMAL || backpressure_old_interpolation
-        || old_callbacks == OldCallbacks::SYNCHRONOUS_FOUR;
+        || old_callbacks == OldCallbacks::SYNCHRONOUS_FOUR || old_callbacks == OldCallbacks::SATURATE_PACED_RING;
   }
 
   ~Fixture() {
@@ -133,7 +138,7 @@ struct Fixture : cases::Mock {
     }
   }
 
-  HRESULT RecordPhysical(UINT flags, Output output) {
+  HRESULT RecordPhysical(UINT interval, UINT flags, Output output) {
     if ((flags & DXGI_PRESENT_TEST) != 0) return S_OK;
     std::lock_guard lock(output_mutex);
     const bool old_callback = (output == Output::OLD_INTERPOLATION || output == Output::OLD_SDK_BASE);
@@ -149,6 +154,10 @@ struct Fixture : cases::Mock {
       }
     }
     const auto index = presented.load();
+    if (old_callbacks == OldCallbacks::STAGED_RETRY && output == Output::BASE && index == 1) {
+      retained_present_arguments.emplace_back(interval, flags);
+      if (retained_present_arguments.size() == 1) return DXGI_ERROR_WAS_STILL_DRAWING;
+    }
     if (index >= physical_outputs.size()) return E_UNEXPECTED;
     if (simulate_interpolation && (output == Output::BASE || ReadSdkPixels())) {
       if (const auto result = display_marker.Begin(graphics_device.Get()); FAILED(result)) return result;
@@ -171,10 +180,11 @@ struct Fixture : cases::Mock {
     return S_OK;
   }
 
-  HRESULT AdmitTagged(Output output, UINT interval, UINT flags) const {
+  HRESULT AdmitTagged(Output output, UINT interval, UINT flags, IDXGISwapChain1* chain = nullptr) const {
     RECT tag{.left = static_cast<LONG>(output), .top = 0, .right = static_cast<LONG>(Output::UNEXPECTED), .bottom = 1};
     const DXGI_PRESENT_PARAMETERS parameters{.DirtyRectsCount = 1, .pDirtyRects = &tag};
-    return sdk_chain->Present1(interval, flags, &parameters);
+    auto* receiver = (chain == nullptr ? sdk_chain.Get() : chain);
+    return receiver->Present1(interval, flags, &parameters);
   }
 
   HRESULT AllocateBackbuffers() {
@@ -241,12 +251,14 @@ struct Fixture : cases::Mock {
       std::memcpy(data, &fixture.route, *size);
       return S_OK;
     });
-    proxy.Set(8, +[](Com* object, UINT, UINT flags) -> HRESULT {
-      return Get(object).RecordPhysical(flags, Output::BASE);
+    proxy.Set(8, +[](Com* object, UINT interval, UINT flags) -> HRESULT {
+      return Get(object).RecordPhysical(interval, flags, Output::BASE);
     });
     proxy.Set(9, +[](Com* object, UINT index, REFIID iid, void** out) -> HRESULT {
-      auto& buffers = Get(object).backbuffers;
+      auto& fixture = Get(object);
+      auto& buffers = fixture.backbuffers;
       if (index >= buffers.size()) return DXGI_ERROR_INVALID_CALL;
+      if (fixture.old_callbacks == OldCallbacks::STAGED_RETRY) ++fixture.physical_buffer_lookups;
       return buffers[index]->QueryInterface(iid, out);
     });
     proxy.Set(11, +[](Com*, BOOL* fullscreen, IDXGIOutput**) -> HRESULT {
@@ -266,7 +278,7 @@ struct Fixture : cases::Mock {
       *desc = Get(object).physical_desc;
       return S_OK;
     });
-    proxy.Set(22, +[](Com* object, UINT, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) -> HRESULT {
+    proxy.Set(22, +[](Com* object, UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) -> HRESULT {
       Output output = Output::UNEXPECTED;
       if (parameters != nullptr && parameters->DirtyRectsCount == 1) {
         const auto tag = parameters->pDirtyRects->left;
@@ -274,7 +286,7 @@ struct Fixture : cases::Mock {
           output = static_cast<Output>(tag);
         }
       }
-      return Get(object).RecordPhysical(flags, output);
+      return Get(object).RecordPhysical(interval, flags, output);
     });
     proxy.Set(36, +[](Com* object) -> UINT {
       const auto& fixture = Get(object);
@@ -287,11 +299,19 @@ struct Fixture : cases::Mock {
     }
     sdk_proxy.Set(8, +[](Com* object, UINT interval, UINT flags) -> HRESULT {
       auto& fixture = Get(object);
+      if (fixture.old_callbacks == OldCallbacks::STAGED_RETRY && fixture.initializations == 1 && fixture.app_sources == 2) {
+        if (++fixture.retry_sdk_presents != 1 || !fixture.enabled || fixture.wants_reset) return E_UNEXPECTED;
+        fixture.interpolation_admission = fixture.AdmitTagged(Output::OLD_INTERPOLATION, interval, 0);
+        fixture.old_proxy_result = (fixture.interpolation_admission == S_OK ? DXGI_ERROR_WAS_STILL_DRAWING
+                                                                            : fixture.interpolation_admission);
+        return fixture.old_proxy_result;
+      }
       if ((flags & DXGI_PRESENT_TEST) != 0 || !fixture.enabled || fixture.wants_reset) {
         return fixture.sdk_chain->Present(interval, flags);
       }
       const bool old_context = fixture.initializations == 1;
-      if (old_context && fixture.old_callbacks == OldCallbacks::SYNCHRONOUS_FOUR) {
+      if (old_context && (fixture.old_callbacks == OldCallbacks::SYNCHRONOUS_FOUR
+                          || fixture.old_callbacks == OldCallbacks::SATURATE_PACED_RING)) {
         for (const auto output : {Output::OLD_INTERPOLATION, Output::OLD_INTERPOLATION,
                                   Output::OLD_INTERPOLATION, Output::OLD_SDK_BASE}) {
           ComPtr<ID3D12Resource> target;
@@ -410,8 +430,10 @@ struct Fixture : cases::Mock {
         if (FAILED(result)) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
       }
       const bool interpolate = fixture.simulate_interpolation && fixture.enabled && !fixture.wants_reset;
-      const auto frames = (fixture.initializations == 1 && fixture.synchronous_callbacks != 0
-                               ? fixture.synchronous_callbacks : (interpolate ? 2u : 1u));
+      auto frames = (interpolate ? 2u : 1u);
+      if (fixture.initializations == 1 && fixture.synchronous_callbacks != 0) {
+        frames = (fixture.old_callbacks == OldCallbacks::SATURATE_PACED_RING ? 4u : fixture.synchronous_callbacks);
+      }
       fixture.status = {.framesPresented = frames,
                         .frameGenResult = XEFG_SWAPCHAIN_RESULT_SUCCESS, .isFrameGenEnabled = fixture.enabled};
       *out = fixture.status;
@@ -436,12 +458,13 @@ struct Fixture : cases::Mock {
     return adapter::SelectBase(context, {.interpolations = active->requested.load()});
   }
   static backend::WindowResult Create(const backend::CreateWindowDx12* info, void** owner, IDXGISwapChain4** chain) noexcept {
-    const adapter::Options options{.maximum_interpolations = 1,
+    const auto requested = active->requested.load();
+    const adapter::Options options{.maximum_interpolations = requested,
         .resolve = +[](const backend::WindowFrameDx12*, IDXGISwapChain4*, adapter::FrameInputs* inputs, void*) noexcept {
           inputs->camera.available = true;
           inputs->motion.state = D3D12_RESOURCE_STATE_COMMON;
           inputs->depth.state = D3D12_RESOURCE_STATE_COMMON;
-        }, .create_paced_output = &CreatePhysical, .select_base = &Select};
+        }, .settings = {.interpolations = requested}, .create_paced_output = &CreatePhysical, .select_base = &Select};
     const auto result = adapter::Create(info, options, owner, chain, nullptr, nullptr, active->runtime);
     active->owner = *owner;
     return result;
@@ -464,6 +487,12 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   fixture.old_callbacks = old_callbacks;
   fixture.backpressure_old_base = backpressure_old_base;
   fixture.backpressure_old_interpolation = (pending == PendingInterpolation::PHYSICAL_BACKPRESSURE);
+  const bool staged_retry = (old_callbacks == OldCallbacks::STAGED_RETRY);
+  const bool staged_4x = (staged_retry || old_callbacks == OldCallbacks::SATURATE_PACED_RING);
+  if (staged_4x) {
+    fixture.runtime->image_state = sdk::compatibility::State::ENABLED;
+    fixture.requested = 3;
+  }
   Fixture::active = &fixture;
   const DXGI_SWAP_CHAIN_DESC1 description{.Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
       .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
@@ -509,7 +538,7 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   };
   int gate_key = 0;
   std::unique_ptr<int, decltype(release_gate)> gate_scope(&gate_key, release_gate);
-  const auto present = [&]() -> HRESULT {
+  const auto present = [&](UINT interval = 0, UINT flags = 0) -> HRESULT {
     if (simulate_interpolation) {
       // A pixel survives the actual copies from the front end into the host
       // snapshot and back to the physical buffer, identifying the recovered B.
@@ -521,7 +550,7 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
                                fixture.marker_rtv->GetCPUDescriptorHandleForHeapStart(), fixture.app_sources + 1);
       if (const auto result = fixture.app_marker.Submit(fixture.application_queue.Get()); FAILED(result)) return result;
     }
-    return frontend->Present(0, 0);
+    return frontend->Present(interval, flags);
   };
   if (!check(create->initialized && fixture.creations == 1
             && fixture.generation_queue.Get() != fixture.application_queue.Get(), "production staged frontend owns separate queues")) return 1;
@@ -531,6 +560,133 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
       return SUCCEEDED(fixture.display_queue->Signal(fixture.display_progress.Get(), value))
           && Await([&] { return fixture.display_progress->GetCompletedValue() == value; });
     };
+    if (staged_4x) {
+      constexpr UINT group_size = 4;
+      constexpr UINT held_groups = 3;
+      constexpr UINT sources = held_groups + 2;  // Warmup, held groups, and the next source.
+      auto* receiver = owner->window->StagedPresenter();
+      if (!check(receiver != nullptr && owner->window->ReadSettings().applied_interpolations == group_size - 1,
+                 "staged 4x: the production owner selects independently paced output")) return 1;
+      if (!check(present() == S_OK && fixture.warmed_from_base
+                     && Await([&] { return fixture.presented.load() == 1; }) && drain_display(1)
+                     && SUCCEEDED(fixture.generation_queue->Signal(fixture.old_progress.Get(), 1))
+                     && Await([&] {
+                          return fixture.old_progress->GetCompletedValue() == 1
+                              && receiver->HasWholeGroupCapacity(held_groups * group_size);
+                        })
+                     && SUCCEEDED(fixture.generation_queue->Wait(fixture.block_old.Get(), 1)),
+                 "staged 4x: B1 is retired before the old producer gate closes")) return 1;
+
+      // A regression can block either API. Open the gate on timeout so the
+      // original thread and the fixture still retire their queued writes.
+      const auto returns_while_held = [&](auto call, HRESULT expected) {
+        std::atomic<HRESULT> result{E_PENDING};
+        std::jthread attempt([&] { result.store(call()); });
+        if (!Await([&] { return result.load() != E_PENDING; })) {
+          fixture.block_old->Signal(1);
+          return false;
+        }
+        return result.load() == expected && fixture.block_old->GetCompletedValue() == 0
+            && fixture.old_progress->GetCompletedValue() == 1;
+      };
+      const auto only_base_pixels = [&](UINT count) {
+        std::lock_guard lock(fixture.output_mutex);
+        if (fixture.presented.load() != count) return false;
+        const D3D12_RANGE read_range{0, count * Fixture::MARKER_STRIDE};
+        void* mapped = nullptr;
+        if (FAILED(fixture.readback_markers->Map(0, &read_range, &mapped))) return false;
+        const auto* markers = static_cast<const uint8_t*>(mapped);
+        bool ordered = true;
+        for (UINT index = 0; index < count; ++index) {
+          ordered &= fixture.physical_outputs[index] == Output::BASE && markers[index * Fixture::MARKER_STRIDE] == index + 1;
+        }
+        const D3D12_RANGE no_writes{0, 0};
+        fixture.readback_markers->Unmap(0, &no_writes);
+        return ordered;
+      };
+      const auto retire_old_producer = [&](UINT count) {
+        return SUCCEEDED(fixture.block_old->Signal(1))
+            && Await([&] { return owner->handoff->ready.load(std::memory_order_acquire); })
+            && fixture.old_progress->GetCompletedValue() == 2 && fixture.initializations == 2
+            && fixture.presented.load() == count && fixture.old_physical_attempts.load() == 0;
+      };
+      if (staged_retry) {
+        constexpr UINT interval = 1;
+        constexpr UINT flags = DXGI_PRESENT_DO_NOT_WAIT;
+        const auto application_index = frontend->GetCurrentBackBufferIndex();
+        const auto retry = [&] { return frontend->Present(interval, flags); };
+        const auto retained_is_pending = [&] {
+          const auto& base = owner->handoff->retry_base;
+          return owner->handoff->base_active && base.image != nullptr && base.source_sequence == 2
+              && base.interval == interval && base.flags == flags && owner->pending && owner->retry_flags == flags
+              && fixture.app_sources == 2 && fixture.accepted_app_submissions == 1 && fixture.presented.load() == 1
+              && frontend->GetCurrentBackBufferIndex() == application_index;
+        };
+        if (!check(returns_while_held([&] { return present(interval, flags); }, DXGI_ERROR_WAS_STILL_DRAWING)
+                       && fixture.old_proxy_result == DXGI_ERROR_WAS_STILL_DRAWING && fixture.interpolation_admission == S_OK
+                       && fixture.retry_sdk_presents == 1 && fixture.app_sources == 2 && fixture.accepted_app_submissions == 1
+                       && owner->pending && owner->retry_flags == flags && fixture.presented.load() == 1
+                       && frontend->GetCurrentBackBufferIndex() == application_index,
+                   "staged retry: the SDK returns WAS after accepting I, leaving the original application source pending")) return 1;
+        const auto lookups_before_retry = fixture.physical_buffer_lookups.load();
+        if (!check(owner->receipt.first_read_fence != nullptr && Await([&] {
+                     return owner->receipt.first_read_fence->GetCompletedValue() >= owner->receipt.first_read_value;
+                   }) && SUCCEEDED(fixture.generation_queue->Signal(fixture.old_progress.Get(), 2))
+                       && returns_while_held(retry, DXGI_ERROR_WAS_STILL_DRAWING) && retained_is_pending()
+                       && drain_display(2),
+                   "staged retry: the first host attempt keeps B pending while the display copy retires")) return 1;
+        // The copy may have finished during the first host attempt. Stop at
+        // the first actual physical WAS in either case.
+        if (!check((!fixture.retained_present_arguments.empty() || returns_while_held(retry, DXGI_ERROR_WAS_STILL_DRAWING))
+                       && retained_is_pending() && fixture.physical_buffer_lookups.load() == lookups_before_retry + 1
+                       && fixture.retained_present_arguments == std::vector{std::pair{interval, flags}},
+                   "staged retry: physical WAS retains the same base, flags, and application buffer for another attempt")) return 1;
+        HRESULT late_i = E_PENDING, late_b = E_PENDING;
+        {
+          // The held producer keeps the old receiver alive after it loses the writer.
+          std::jthread callback([&] {
+            late_i = fixture.AdmitTagged(Output::OLD_INTERPOLATION, interval, 0, receiver);
+            late_b = fixture.AdmitTagged(Output::OLD_SDK_BASE, interval, 0, receiver);
+          });
+        }
+        if (!check(late_i == DXGI_ERROR_INVALID_CALL && late_b == DXGI_ERROR_INVALID_CALL
+                       && fixture.old_physical_attempts.load() == 0
+                       && returns_while_held(retry, S_OK) && fixture.retry_sdk_presents == 1
+                       && fixture.app_sources == 2 && fixture.accepted_app_submissions == 2
+                       && owner->status.accepted_app_presents == 2 && owner->status.last_source_sequence == 2
+                       && !owner->pending && !owner->retry_flags.has_value() && owner->handoff->retry_base.image == nullptr
+                       && frontend->GetCurrentBackBufferIndex() == (application_index + 1) % description.BufferCount
+                       && fixture.retained_present_arguments == std::vector{std::pair{interval, flags}, std::pair{interval, flags}}
+                       && fixture.physical_buffer_lookups.load() == lookups_before_retry + 1
+                       && drain_display(3) && only_base_pixels(2) && fixture.creations == 1,
+                   "staged retry: delayed I and B are rejected and the original chain accepts B2 once on physical S_OK")) return 1;
+        return check(retire_old_producer(2), "staged retry: old retirement adds no physical output") ? 0 : 1;
+      }
+      for (UINT group = 1; group <= held_groups; ++group) {
+        if (!check(receiver->HasWholeGroupCapacity(group_size) && returns_while_held(present, S_OK)
+                       && fixture.synchronous_callbacks == group * group_size && !receiver->HasUnsettledOutputRange()
+                       && fixture.presented.load() == 1,
+                   "snapshot saturation: a full SDK group fits and confirms while the producer fence is held")) return 1;
+      }
+      if (!check(!receiver->HasWholeGroupCapacity(group_size) && !receiver->HasWholeGroupCapacity(1)
+                     && receiver->Failure() == S_OK
+                     && !receiver->HasUnsettledOutputRange() && owner->window->NeedsBaseHandoff(true),
+                 "snapshot saturation: three settled SDK groups fill the pool and the Window selects B")) return 1;
+      const auto saturated_slot = receiver->GetCurrentBackBufferIndex();
+      if (!check(SUCCEEDED(fixture.generation_queue->Signal(fixture.old_progress.Get(), 2))
+                     && returns_while_held([&] { return receiver->Present(0, 0); }, DXGI_ERROR_WAS_STILL_DRAWING)
+                     && receiver->Failure() == S_OK && receiver->GetCurrentBackBufferIndex() == saturated_slot,
+                 "snapshot saturation: the thirteenth callback with blocking flags returns WAS_STILL_DRAWING without accepting output")) return 1;
+      if (!check(returns_while_held(present, S_OK) && owner->handoff->base_active
+                     && fixture.synchronous_callbacks == held_groups * group_size
+                     && fixture.accepted_app_submissions == sources
+                     && Await([&] { return fixture.presented.load() >= sources; }) && drain_display(sources)
+                     && fixture.old_progress->GetCompletedValue() == 1 && fixture.creations == 1,
+                 "snapshot saturation: the next source bypasses the full FG lane and completes all B on the original chain")) return 1;
+      if (!check(only_base_pixels(sources), "snapshot saturation: exactly B1 through B5, once each and in order")) return 1;
+      return check(retire_old_producer(sources),
+                   "snapshot saturation: the old writer retires after fence release without presenting old I") ? 0 : 1;
+    }
     const bool confirmation_capacity = (old_callbacks == OldCallbacks::SYNCHRONOUS_FOUR);
     if (present_status != PresentStatus::NORMAL || confirmation_capacity) {
       if (confirmation_capacity) {
@@ -825,6 +981,156 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   return failures == 0 ? 0 : 1;
 }
 
+inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers) {
+  namespace staged = backend::standalone_xefg_output;
+  const auto check = [=](bool passed, const char* message) {
+    std::printf("%s paced %ux/%u buffers: %s\n", passed ? "PASS" : "FAIL", outputs, physical_buffers, message);
+    std::fflush(stdout);
+    return passed;
+  };
+  Fixture fixture;
+  fixture.simulate_interpolation = true;
+  fixture.backpressure_old_interpolation = true;
+  Fixture::active = &fixture;
+  const DXGI_SWAP_CHAIN_DESC1 description{.Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+      .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = physical_buffers,
+      .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+  if (!check(SUCCEEDED(fixture.InitializeFixture(description)), "WARP and the mock physical receiver initialize")) return 1;
+  constexpr D3D12_COMMAND_QUEUE_DESC queue_desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+  if (!check(SUCCEEDED(fixture.graphics_device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&fixture.generation_queue))),
+             "the SDK writer owns a separate producer queue")) return 1;
+  const auto physical = std::make_shared<staged::PhysicalOutput>(true);
+  const auto timing = std::make_shared<staged::Timing>(fixture.application_queue.Get(), physical, true, outputs - 1);
+  const auto window = reinterpret_cast<HWND>(&fixture);
+  ComPtr<staged::Factory> factory;
+  factory.Attach(new staged::Factory(window, fixture.factory.Get(), nullptr, fixture.graphics_device.Get(),
+                                    &Fixture::CreatePhysical, &staged::SwapChain::Wrap, timing, nullptr, false, physical));
+  ComPtr<IDXGISwapChain1> sdk_chain;
+  if (!check(factory->CreateSwapChainForHwnd(fixture.generation_queue.Get(), window, &description, nullptr, nullptr,
+                                           &sdk_chain) == S_OK
+                 && timing->presenter != nullptr && physical->Chain() == fixture.proxy.As<IDXGISwapChain4>(),
+             "the production stage wraps exactly one mock physical chain")) return 1;
+  auto* receiver = timing->presenter;
+  const auto stage = [&](staged::SwapChain* chain, ID3D12CommandQueue* producer, MarkerCommands* paint,
+                         Output output, UINT marker) -> HRESULT {
+    ComPtr<ID3D12Resource> target;
+    if (const auto result = chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&target));
+        FAILED(result)) return result;
+    if (const auto result = paint->Begin(fixture.graphics_device.Get()); FAILED(result)) return result;
+    paint->Paint(fixture.graphics_device.Get(), target.Get(), fixture.marker_rtv->GetCPUDescriptorHandleForHeapStart(), marker);
+    if (const auto result = paint->Submit(producer); FAILED(result)) return result;
+    return fixture.AdmitTagged(output, 0, 0, chain);
+  };
+  const auto drain_display = [&](UINT count) {
+    return Await([&] { return fixture.presented.load() >= count; })
+        && SUCCEEDED(fixture.display_queue->Signal(fixture.display_progress.Get(), count))
+        && Await([&] { return fixture.display_progress->GetCompletedValue() >= count; })
+        && fixture.presented.load() == count;
+  };
+  const auto output_is = [&](UINT index, Output output, UINT marker) {
+    std::lock_guard lock(fixture.output_mutex);
+    if (fixture.physical_outputs[index] != output) return false;
+    const SIZE_T offset = index * Fixture::MARKER_STRIDE;
+    const D3D12_RANGE read_range{offset, offset + 1};
+    void* mapped = nullptr;
+    if (FAILED(fixture.readback_markers->Map(0, &read_range, &mapped))) return false;
+    const auto actual = static_cast<const uint8_t*>(mapped)[offset];
+    const D3D12_RANGE no_writes{0, 0};
+    fixture.readback_markers->Unmap(0, &no_writes);
+    return actual == marker;
+  };
+
+  const auto first = receiver->BeginConfirmingOutputs();
+  timing->BeginApplication(true, 1);
+  for (UINT position = 0; position < outputs; ++position) {
+    const auto output = (position + 1 == outputs ? Output::NEW_SDK_BASE : Output::NEW_INTERPOLATION);
+    if (!check(stage(receiver, fixture.generation_queue.Get(), &fixture.sdk_base_copy, output, position + 1) == S_OK,
+               "SDK-style staged Present admits the next output before confirmation")) return 1;
+  }
+  timing->EndApplicationCall();
+  DXGI_SWAP_CHAIN_DESC1 actual{};
+  if (!check(SUCCEEDED(receiver->GetDesc1(&actual)) && actual.BufferCount == physical_buffers && fixture.creations == 1
+                 && receiver->GetCurrentBackBufferIndex() == outputs % physical_buffers
+                 && receiver->HasUnsettledOutputRange(),
+             "the full unsettled batch wraps the virtual buffers without expanding the physical chain")) return 1;
+  if (!check(SUCCEEDED(fixture.generation_queue->Signal(fixture.old_progress.Get(), 1))
+                 && Await([&] { return fixture.old_progress->GetCompletedValue() == 1; })
+                 && !Await([&] { return fixture.presented.load() != 0 || receiver->SubmittedSequence() != first; },
+                           std::chrono::milliseconds(50)),
+             "completed producer writes cannot advance the physical chain before confirmation")) return 1;
+  if (!check(receiver->ConfirmOutputs(first + outputs, outputs, 1) && !receiver->HasUnsettledOutputRange()
+                 && drain_display(outputs),
+             "confirmation releases the whole batch to the original receiver")) return 1;
+  for (UINT position = 0; position < outputs; ++position) {
+    const auto output = (position + 1 == outputs ? Output::NEW_SDK_BASE : Output::NEW_INTERPOLATION);
+    if (!check(output_is(position, output, position + 1), "I ordinals and B retain their pixels and submission order")) return 1;
+  }
+  if (outputs != 4) return 0;
+
+  ComPtr<IDXGISwapChain1> replacement;
+  std::atomic_bool retiring{false}, retired{false};
+  std::jthread retirement;
+  const auto release_gate = [&](int*) {
+    fixture.teardown.store(true);
+    fixture.block_old->Signal(1);
+  };
+  int gate_key = 0;
+  const std::unique_ptr<int, decltype(release_gate)> gate_scope(&gate_key, release_gate);
+  timing->BeginApplication(true, 2);
+  if (!check(stage(receiver, fixture.generation_queue.Get(), &fixture.sdk_base_copy, Output::OLD_INTERPOLATION, 10) == S_OK,
+             "the next group admits I while the simulated SDK still owes its tail")) return 1;
+  timing->EndApplicationCall();
+  if (!check(receiver->ConfirmOutputs(first + 2 * outputs, outputs, 2) && receiver->HasUnsettledOutputRange()
+                 && Await([&] {
+                      std::lock_guard lock(fixture.output_mutex);
+                      return fixture.blocked_interpolation.attempts != 0
+                          && (fixture.blocked_interpolation.flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
+                    }),
+             "confirmation records the missing tail and the physical receiver backpressures I")) return 1;
+  for (UINT position = 1; position < outputs; ++position) {
+    const auto output = (position + 1 == outputs ? Output::NEW_SDK_BASE : Output::OLD_INTERPOLATION);
+    if (!check(stage(receiver, fixture.generation_queue.Get(), &fixture.sdk_base_copy, output, 10 + position) == S_OK,
+               "the confirmed tail can arrive while the physical receiver backpressures I")) return 1;
+  }
+  timing->Suspend();
+  if (!check(!receiver->HasUnsettledOutputRange() && drain_display(outputs + 1)
+                 && output_is(outputs, Output::NEW_SDK_BASE, 10 + outputs - 1),
+             "invalidating cadence cancels the stale I retries and lets the same group's B through")) return 1;
+  const auto old_interpolation_attempts = [&] {
+    std::lock_guard lock(fixture.output_mutex);
+    return fixture.blocked_interpolation.attempts;
+  };
+  const auto attempts_before_handoff = old_interpolation_attempts();
+
+  const auto next_timing = std::make_shared<staged::Timing>(fixture.application_queue.Get(), physical, false);
+  if (!check(staged::SwapChain::Wrap(physical->Chain(), factory.Get(), fixture.application_queue.Get(),
+                                   physical->DisplayQueue(), next_timing.get(), &replacement) == S_OK,
+             "the successor attaches to the same physical output")) return 1;
+  if (!check(SUCCEEDED(fixture.generation_queue->Wait(fixture.block_old.Get(), 1))
+                 && stage(receiver, fixture.generation_queue.Get(), &fixture.sdk_base_copy, Output::OLD_INTERPOLATION, 20) == S_OK
+                 && SUCCEEDED(fixture.generation_queue->Signal(fixture.old_progress.Get(), 2)),
+             "an old unconfirmed snapshot owns a write behind the held producer fence")) return 1;
+  std::deque<staged::BaseFrame> pending_bases;
+  if (!check(receiver->RetireTo(next_timing->presenter, &pending_bases)
+                 && receiver->Present(0, 0) == DXGI_ERROR_INVALID_CALL,
+             "ownership moves and rejects further old submissions")) return 1;
+  retirement = std::jthread([chain = std::move(sdk_chain), &retiring, &retired]() mutable {
+    retiring.store(true);
+    chain.Reset();
+    retired.store(true);
+  });
+  if (!check(Await([&] { return retiring.load(); })
+                 && stage(next_timing->presenter, fixture.application_queue.Get(), &fixture.app_marker, Output::NEW_SDK_BASE, 21) == S_OK
+                 && drain_display(outputs + 2) && output_is(outputs + 1, Output::NEW_SDK_BASE, 21)
+                 && fixture.old_progress->GetCompletedValue() == 1 && fixture.creations == 1
+                 && !Await([&] { return retired.load(); }, std::chrono::milliseconds(50)),
+             "the next B reaches the original receiver before the old snapshot can retire")) return 1;
+  return check(SUCCEEDED(fixture.block_old->Signal(1)) && Await([&] { return retired.load(); })
+                   && fixture.old_progress->GetCompletedValue() == 2 && fixture.presented.load() == outputs + 2
+                   && old_interpolation_attempts() == attempts_before_handoff,
+               "old snapshot retirement completes after the producer fence without a late I") ? 0 : 1;
+}
+
 inline int Run() {
   const int capacity = RunCase(false);
   const int pending_interpolation = RunCase(true);
@@ -836,6 +1142,10 @@ inline int Run() {
   const int missing_pair = RunCase(true, PresentStatus::MISSING, OldCallbacks::INTERPOLATION_THEN_ASYNC_BASE);
   const int zero_pair = RunCase(true, PresentStatus::ZERO, OldCallbacks::INTERPOLATION_THEN_ASYNC_BASE);
   const int confirmation_capacity = RunCase(true, PresentStatus::NORMAL, OldCallbacks::SYNCHRONOUS_FOUR);
+  const int snapshot_saturation = RunCase(true, PresentStatus::NORMAL, OldCallbacks::SATURATE_PACED_RING);
+  const int staged_retry = RunCase(true, PresentStatus::NORMAL, OldCallbacks::STAGED_RETRY);
+  const int paced_3x = RunPacedReceptionCase(3, 2);
+  const int paced_4x = RunPacedReceptionCase(4, 3);
   const bool unresolved_status = (missing_base == 0 && zero_base == 0 && missing_pair == 0 && zero_pair == 0);
   if (unresolved_status) {
     std::puts("PASS staged DX12 unresolved status evidence=WARP+MOCK");
@@ -846,7 +1156,11 @@ inline int Run() {
   if (confirmation_capacity == 0) {
     std::puts("PASS staged DX12 confirmation capacity evidence=WARP+MOCK");
   }
+  if (paced_3x == 0 && paced_4x == 0) {
+    std::puts("PASS staged DX12 3x and 4x paced reception evidence=WARP+MOCK");
+  }
   return (capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
-          && unresolved_status && confirmation_capacity == 0 ? 0 : 1);
+          && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0
+          && paced_3x == 0 && paced_4x == 0 ? 0 : 1);
 }
 }  // namespace standalone_xefg_handoff_cases

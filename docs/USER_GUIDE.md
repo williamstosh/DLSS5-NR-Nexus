@@ -108,6 +108,8 @@ AMD FSR remains the default independent engine; it inserts at most one frame bet
 
 **XeSS-FG pacing (experimental)** uses a separate presenter to schedule frames when Nexus runs independent XeSS-FG at 2× in compatible DX11 and DX12 windows. It defaults to off in v0.8.1 and keeps saved choices, including On. In *The Bridge Curse: Road to Salvation*, enabling it increased long gaps between displayed frames in both DX11 and DX12 tests. If frame pacing is uneven or the camera stutters, try either setting under **Frame generation → XeSS-FG pacing (experimental)**, then restart the game. Other windows use standard XeSS-FG presentation.
 
+The development build extends this option to 3× and 4× in compatible DX12 windows. It can omit late interpolated frames to keep base frames moving. Display timing and input response at those multipliers are still under test.
+
 The development branch offers **XeSS-FG display queue priority** for independent XeSS-FG 2× with asynchronous presentation. **Normal priority** is the default. The choice is saved per game and takes effect after a restart. If High is unavailable, Nexus tries Normal. If it cannot use a separate display queue, it uses the original XeSS-FG queue. In tests, High made frame spacing more even in *The Bridge Curse: Road to Salvation* (DX11) and less even in *Stray*.
 
 The Intel engine needs compatible camera and motion inputs for the current game frame. When depth alone is missing, it follows the shared depth setting. The game continues to show its base frames if another required input is unavailable. Opening Home or F11 is supported only when the window can also supply the separate host interface layer. Game compatibility and HDR interface output are still being validated.
@@ -754,6 +756,8 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 默认独立引擎仍是 AMD FSR，每对相邻游戏帧最多插入一张。设备和窗口支持时，可在 **Intel XeSS-FG 生成帧数**选择插入多少张，默认为一张。**XeLL 输出帧率上限**限制基础帧和生成帧的合计，设为 0 不设限。只有窗口提供经确认可用的 XeLL 时点才可启用；灰色控件不代表已经限帧。不改游戏自带 FG 或 OptiScaler 的设置。
 
 **XeSS-FG 送显节奏（实验性）**由独立线程为兼容 DX11 和 DX12 窗口下的独立 XeSS-FG 2× 安排送显时点。v0.8.1 默认关闭，保留已保存的选择，包括开启。《女鬼桥：开魂路》的 DX11 和 DX12 测试中，开启后较长的出屏间隔进一步变长。如果帧节奏不稳定或转镜卡顿，可在**补帧 → XeSS-FG 送显节奏（实验性）**尝试开／关，然后重启游戏。其他窗口沿用标准 XeSS-FG 送显。
+
+开发版把此选项扩展到兼容 DX12 窗口的 3× 和 4×。插帧过期时可以跳过，基础帧继续送显。两档的显示节奏和输入响应仍在测试。
 
 开发分支已加入 **XeSS-FG 送显队列优先级**，用于启用异步送显的独立 XeSS-FG 2×。默认**常规**，按游戏保存，重启游戏后生效。高优先级不可用时尝试常规优先级，独立送显队列不可用时沿用 XeSS-FG 原队列。实测中，《女鬼桥：开魂路》（DX11）使用高优先级时帧间隔更均匀，《Stray》的间隔波动则增大。
 

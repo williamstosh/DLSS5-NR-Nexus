@@ -61,14 +61,17 @@ class Timing : public std::enable_shared_from_this<Timing> {
   };
 
   explicit Timing(ID3D12CommandQueue* source_queue, std::shared_ptr<PhysicalOutput> physical = {},
-                  bool foreground_writer = true) noexcept
-      : physical_(std::move(physical)), foreground_writer_(foreground_writer), source_queue_(source_queue) {
+                  bool foreground_writer = true, UINT max_paced_interpolations = 1) noexcept
+      : physical_(std::move(physical)), foreground_writer_(foreground_writer),
+        snapshot_group_size_(max_paced_interpolations > 1 ? max_paced_interpolations + 1 : 0),
+        snapshot_count_(3 * snapshot_group_size_), source_queue_(source_queue) {
     LARGE_INTEGER frequency{};
     QueryPerformanceFrequency(&frequency);
     frequency_ = frequency.QuadPart;
     cancel_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                   TIMER_MODIFY_STATE | SYNCHRONIZE);
+    if (snapshot_count_ != 0) return;
     ComPtr<ID3D12Device> device;
     if (source_queue_ == nullptr || FAILED(source_queue_->GetDevice(IID_PPV_ARGS(&device)))
         || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&source_fence_)))) return;
@@ -110,6 +113,9 @@ class Timing : public std::enable_shared_from_this<Timing> {
 
   const std::shared_ptr<PhysicalOutput> physical_;
   const bool foreground_writer_;
+  const UINT snapshot_group_size_;
+  // Accept a whole source while the previous two can still own in-flight snapshots.
+  const UINT snapshot_count_;
   SwapChain* presenter = nullptr;  // Borrowed while the corresponding SDK proxy is live.
 
   void BeginApplication(bool eligible, uint32_t source_id) noexcept {
@@ -125,7 +131,8 @@ class Timing : public std::enable_shared_from_this<Timing> {
     application_entry_ = OutputQpc();
     policy_.ObserveSource(application_entry_, true);
     auto& stamp = sources_[source_index_++ % sources_.size()];
-    stamp = {.entry = application_entry_, .source_id = source_id};
+    stamp = {.entry = application_entry_, .source_id = source_id, .generation = generation_,
+             .period = policy_.Period(application_entry_)};
     if (source_wait_ != nullptr && SUCCEEDED(source_queue_->Signal(source_fence_.Get(), next_source_signal_ + 1))) {
       stamp.fence = ++next_source_signal_;
       RefreshSources();
@@ -182,9 +189,38 @@ class Timing : public std::enable_shared_from_this<Timing> {
     }
   }
 
+  ConfirmedOutputPacing::Batch ConfirmedBatch(uint64_t first, UINT outputs, uint32_t source_id) noexcept {
+    std::shared_lock lock(mutex_);
+    for (const auto& stamp : sources_) {
+      if (source_id != 0 && stamp.source_id == source_id && stamp.generation == generation_) {
+        return {.first = first, .generation = generation_, .source_id = source_id, .outputs = outputs,
+                .source_entry = stamp.entry, .period = stamp.period};
+      }
+    }
+    return {.first = first, .generation = generation_, .outputs = outputs};
+  }
+
+  bool Cancelled() const noexcept { return WaitForSingleObject(cancel_, 0) != WAIT_TIMEOUT; }
+
+  bool IsCurrent(uint64_t generation) noexcept {
+    std::shared_lock lock(mutex_);
+    return generation == generation_;
+  }
+
+  std::shared_lock<std::shared_mutex> LockCurrentGeneration(uint64_t generation) noexcept {
+    std::shared_lock lock(mutex_);
+    if (generation != generation_) return {};
+    return lock;
+  }
+
   bool BeginRelease(const Arrival& arrival) noexcept {
+    if (arrival.slot.step <= 0) return false;
+    return BeginRelease(arrival.generation);
+  }
+
+  bool BeginRelease(uint64_t generation) noexcept {
     std::unique_lock lock(mutex_);
-    if (generation_ != arrival.generation || !eligible_ || output_changes_ != 0 || arrival.slot.step <= 0) return false;
+    if (generation_ != generation || !eligible_ || output_changes_ != 0) return false;
     ResetEvent(cancel_);
     return true;
   }
@@ -264,6 +300,8 @@ class Timing : public std::enable_shared_from_this<Timing> {
   struct Stamp {
     int64_t entry = 0;
     uint32_t source_id = 0;
+    uint64_t generation = 0;
+    int64_t period = 0;
     uint64_t fence = 0;
     int64_t ready = 0;
   };
@@ -352,7 +390,7 @@ class SwapChain final : public IDXGISwapChain4 {
     if (slot >= desc.BufferCount || FAILED(physical->GetBuffer(slot, IID_PPV_ARGS(&buffer)))) return S_FALSE;
     auto* wrapper = new (std::nothrow) SwapChain(physical, factory, producer, display_queue, timing, desc.Flags);
     if (wrapper == nullptr) return S_FALSE;
-    if (FAILED(wrapper->staged_.Initialize(producer, display_queue, physical, desc.BufferCount))) {
+    if (FAILED(wrapper->staged_.Initialize(producer, display_queue, physical, desc.BufferCount, timing->snapshot_count_))) {
       wrapper->Release();
       return S_FALSE;
     }
@@ -399,6 +437,7 @@ class SwapChain final : public IDXGISwapChain4 {
   }
 
   uint64_t SubmittedSequence() const noexcept { return submitted_sequence_.load(std::memory_order_acquire); }
+  HRESULT Failure() const noexcept { return timing_->Failure(); }
 
   uint64_t BeginConfirmingOutputs() noexcept {
     std::unique_lock lock(work_mutex_);
@@ -406,14 +445,34 @@ class SwapChain final : public IDXGISwapChain4 {
     return sequence_;
   }
 
-  bool ConfirmOutputs(uint64_t sequence) noexcept {
+  bool ConfirmOutputs(uint64_t sequence, UINT outputs = 0, uint32_t source_id = 0) noexcept {
     {
       std::unique_lock lock(work_mutex_);
-      if (discard_unconfirmed_) return false;
+      if (discard_unconfirmed_.load(std::memory_order_acquire) || !confirmed_sequence_.has_value()
+          || sequence < *confirmed_sequence_) return false;
+      if (timing_->snapshot_count_ != 0 && outputs != 0) {
+        if (outputs > timing_->snapshot_group_size_ || sequence - *confirmed_sequence_ != outputs || sequence_ > sequence
+            || confirmation_count_ == confirmations_.size()) return false;
+        const auto tail = (confirmation_head_ + confirmation_count_) % confirmations_.size();
+        confirmations_[tail] = timing_->ConfirmedBatch(*confirmed_sequence_ + 1, outputs, source_id);
+        ++confirmation_count_;
+      }
       confirmed_sequence_ = sequence;
     }
     work_changed_.notify_all();
     return true;
+  }
+
+  bool HasUnsettledOutputRange() noexcept {
+    std::unique_lock lock(work_mutex_);
+    return HasRejectedOutput() || (confirmed_sequence_.has_value() && sequence_ != *confirmed_sequence_);
+  }
+
+  bool HasRejectedOutput() const noexcept { return discard_unconfirmed_.load(std::memory_order_acquire); }
+
+  bool HasWholeGroupCapacity(UINT outputs) noexcept {
+    std::unique_lock lock(work_mutex_);
+    return !stopping_ && staged_.SnapshotWritable(outputs);
   }
 
   bool HasUnconfirmedOutputs() noexcept {
@@ -431,9 +490,10 @@ class SwapChain final : public IDXGISwapChain4 {
     work_changed_.notify_all();
   }
 
-  bool RetireTo(SwapChain* next, std::deque<BaseFrame>* bases) noexcept {
+  bool RetireTo(SwapChain* next, std::deque<BaseFrame>* bases, BaseFrame* retry = nullptr) noexcept {
     const auto& output = timing_->physical_;
     if (next == nullptr || output == nullptr || next->timing_->physical_ != output) return false;
+    if (retry != nullptr && (bases->empty() || bases->back().delivery != BaseDelivery::PREPARING)) return false;
     {
       std::unique_lock work(work_mutex_);
       // Only actual physical submissions are serialized across the boundary.
@@ -443,6 +503,12 @@ class SwapChain final : public IDXGISwapChain4 {
       while (!bases->empty() && bases->front().delivery == BaseDelivery::SDK
              && bases->front().output_sequence <= SubmittedSequence()) {
         bases->pop_front();
+      }
+      // The pending retry has no accepted output. Keep it with the caller;
+      // the worker inherits only bases from accepted application presents.
+      if (retry != nullptr) {
+        *retry = std::move(bases->back());
+        bases->pop_back();
       }
       {
         std::unique_lock next_work(next->work_mutex_);
@@ -455,6 +521,59 @@ class SwapChain final : public IDXGISwapChain4 {
     work_changed_.notify_all();
     next->work_changed_.notify_all();
     return true;
+  }
+
+  HRESULT PresentRetainedBase(const BaseFrame& base) noexcept {
+    const auto& output = timing_->physical_;
+    if (output == nullptr || !output->CanPresent(this)) return DXGI_ERROR_INVALID_CALL;
+    const bool nonblocking = (base.flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
+    std::unique_lock present(present_mutex_, std::defer_lock);
+    if (nonblocking) {
+      if (!present.try_lock()) return DXGI_ERROR_WAS_STILL_DRAWING;
+    } else {
+      present.lock();
+    }
+    {
+      std::unique_lock work(work_mutex_);
+      // Older, already accepted bases take precedence over this retry.
+      const auto idle = [this] { return stopping_ || (pending_ == 0 && recovered_bases_.empty() && !presenting_); };
+      if (nonblocking && !idle()) return DXGI_ERROR_WAS_STILL_DRAWING;
+      work_changed_.wait(work, idle);
+      if (stopping_) return DXGI_ERROR_INVALID_CALL;
+    }
+    if (const auto error = Failure(); FAILED(error)) return error;
+    const auto epoch = epoch_.load(std::memory_order_relaxed);
+    if (retained_copy_.source_fence != base.ready_fence || retained_copy_.source_value != base.ready_value
+        || retained_copy_.epoch != epoch || retained_copy_.destination != physical_->GetCurrentBackBufferIndex()) {
+      if (nonblocking) {
+        const auto completed = base.ready_fence->GetCompletedValue();
+        if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+        if (completed < base.ready_value || !staged_.DisplayIdle()) return DXGI_ERROR_WAS_STILL_DRAWING;
+      }
+      StagedOutput::Transfer transfer;
+      const auto copied = staged_.Begin(physical_.Get(), staged_.Current(), &transfer, output.get(), this, &base);
+      if (copied != S_OK) return copied;
+      retained_copy_ = {.source_fence = base.ready_fence, .source_value = base.ready_value, .epoch = epoch,
+                        .display_value = transfer.fence_value, .destination = transfer.destination_index};
+    }
+    if (nonblocking) {
+      const auto completed = staged_.Fence()->GetCompletedValue();
+      if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+      if (completed < retained_copy_.display_value) return DXGI_ERROR_WAS_STILL_DRAWING;
+    }
+    HRESULT result;
+    {
+      auto submission = output->LockSubmission();
+      if (!output->CanPresent(this)) return DXGI_ERROR_INVALID_CALL;
+      result = physical_->Present(base.interval, base.flags);
+    }
+    if (result != DXGI_ERROR_WAS_STILL_DRAWING) retained_copy_ = {};
+    if (result == S_OK) {
+      std::unique_lock work(work_mutex_);
+      staged_.AdvanceRetainedBase();
+      submitted_sequence_.store(++sequence_, std::memory_order_release);
+    }
+    return result;
   }
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** value) override {
@@ -651,6 +770,7 @@ class SwapChain final : public IDXGISwapChain4 {
     {
       std::unique_lock lock(work_mutex_);
       stopping_ = true;
+      staged_.StopAdmission();
     }
     work_changed_.notify_all();
     worker_.join();
@@ -664,6 +784,7 @@ class SwapChain final : public IDXGISwapChain4 {
   struct Output {
     Timing::Arrival arrival;
     std::vector<RECT> dirty_rects;
+    std::optional<UINT> snapshot;
     RECT scroll_rect{};
     POINT scroll_offset{};
     int64_t handoff = 0;
@@ -677,6 +798,16 @@ class SwapChain final : public IDXGISwapChain4 {
     bool parameters = false;
     bool scroll = false;
     bool display_paced = false;
+  };
+
+  // A retry can see the same backbuffer after physical backpressure. Reuse
+  // the already submitted copy so each poll does not restart GPU work.
+  struct RetainedCopy {
+    ComPtr<ID3D12Fence> source_fence;
+    uint64_t source_value = 0;
+    uint64_t epoch = 0;
+    uint64_t display_value = 0;
+    UINT destination = 0;
   };
 
   template <class Change>
@@ -729,9 +860,14 @@ class SwapChain final : public IDXGISwapChain4 {
       }
     }
 
+    const bool snapshot = timing_->snapshot_count_ != 0;
+    const auto refused = [this, snapshot]() noexcept {
+      if (snapshot) discard_unconfirmed_.store(true, std::memory_order_release);
+      return DXGI_ERROR_WAS_STILL_DRAWING;
+    };
     std::shared_lock lock(present_mutex_, std::defer_lock);
     if (nonblocking) {
-      if (!lock.try_lock()) return DXGI_ERROR_WAS_STILL_DRAWING;
+      if (!lock.try_lock()) return refused();
     } else {
       lock.lock();
     }
@@ -743,18 +879,24 @@ class SwapChain final : public IDXGISwapChain4 {
     for (;;) {
       std::unique_lock work(work_mutex_, std::defer_lock);
       if (nonblocking) {
-        if (!work.try_lock()) return DXGI_ERROR_WAS_STILL_DRAWING;
+        if (!work.try_lock()) return refused();
       } else {
         work.lock();
       }
       if (stopping_) return DXGI_ERROR_INVALID_CALL;
       uint64_t handoff_value = 0;
-      const auto admit = staged_.Admit(nonblocking, &item.slot, &handoff_value);
+      UINT snapshot_index = 0;
+      const auto admit = (snapshot ? staged_.AdmitSnapshot(nonblocking, &item.slot, &handoff_value, &snapshot_index)
+                                   : staged_.Admit(nonblocking, &item.slot, &handoff_value));
       if (admit == S_OK) {
         item.sequence = ++sequence_;
         item.epoch = epoch_.load(std::memory_order_relaxed);
-        item.arrival = timing_->Assign(item.handoff, item.caller, !item.display_paced);
-        at_wrap = !nonblocking && !staged_.Writable();
+        if (snapshot) {
+          item.snapshot = snapshot_index;
+        } else {
+          item.arrival = timing_->Assign(item.handoff, item.caller, !item.display_paced);
+          at_wrap = !nonblocking && !staged_.Writable();
+        }
         if (at_wrap) {
           capacity_pressure_ = true;
           timing_->Expedite();
@@ -770,6 +912,7 @@ class SwapChain final : public IDXGISwapChain4 {
               TraceLoggingUInt64(reinterpret_cast<uintptr_t>(staged_.HandoffFence()), "HandoffFence"),
               TraceLoggingUInt64(handoff_value, "HandoffFenceValue"),
               TraceLoggingUInt32(item.caller, "ThreadId"), TraceLoggingUInt32(item.slot, "Slot"),
+              TraceLoggingBool(snapshot, "HasSnapshot"), TraceLoggingUInt32(snapshot_index, "SnapshotSlot"),
               TraceLoggingUInt32(static_cast<uint32_t>(pending_ + 1 + (presenting_ ? 1 : 0)), "QueueDepth"),
               TraceLoggingUInt32(item.arrival.source_id, "TimingSourceId"),
               TraceLoggingUInt64(item.arrival.slot.batch, "TimingBatch"),
@@ -779,11 +922,10 @@ class SwapChain final : public IDXGISwapChain4 {
               TraceLoggingBool(at_wrap, "CapacityWait"));
         }
 #endif
-        // A queued item still owns a staging slot, so the FIFO cannot be
-        // larger than the virtual ring. The worker holds its head separately.
+        // Each queued item owns a receive slot. The worker holds its head separately.
         jobs_[(head_ + pending_) % jobs_.size()] = std::move(item);
         ++pending_;
-        if (confirmed_sequence_.has_value() && sequence_ > *confirmed_sequence_
+        if (!snapshot && confirmed_sequence_.has_value() && sequence_ > *confirmed_sequence_
             && sequence_ - *confirmed_sequence_ > staged_.BufferCount()) {
           // The SDK filled the ring before it could return the group count.
           // Let the worker release these slots and recover B from the host.
@@ -794,18 +936,28 @@ class SwapChain final : public IDXGISwapChain4 {
         break;
       }
       if (admit != DXGI_ERROR_WAS_STILL_DRAWING) return admit;
+      if (snapshot) {
+        // The game still owns its Present call. A full receiver may be
+        // waiting on old GPU work, so return and recover B on the host lane.
+        refused();
+        capacity_pressure_ = true;
+        timing_->Expedite();
+        work_changed_.notify_all();
+        return admit;
+      }
+      if (nonblocking && waiting_for_confirmation_ && sequence_ >= *confirmed_sequence_
+          && sequence_ - *confirmed_sequence_ >= staged_.BufferCount()) {
+        discard_unconfirmed_ = true;
+        work_changed_.notify_all();
+      }
       if (nonblocking) {
-        if (waiting_for_confirmation_ && sequence_ >= *confirmed_sequence_
-            && sequence_ - *confirmed_sequence_ >= staged_.BufferCount()) {
-          discard_unconfirmed_ = true;
-          work_changed_.notify_all();
-        }
         return admit;
       }
       capacity_pressure_ = true;
       timing_->Expedite();
       work.unlock();
-      if (const auto available = staged_.WaitWritable(true); FAILED(available)) return available;
+      const auto available = staged_.WaitWritable(true);
+      if (FAILED(available)) return available;
     }
     if (at_wrap) {
       // Acceptance has happened. Await only the next writable slot to keep
@@ -836,11 +988,13 @@ class SwapChain final : public IDXGISwapChain4 {
 #endif
     uint64_t last_batch = 0;
     uint64_t last_generation = 0;
+    ConfirmedOutputPacing confirmed_pacing;
     auto* output = timing_->physical_.get();
     const bool managed = output != nullptr && output->ManagedHandoff();
     for (;;) {
       Output item;
       BaseFrame recovered;
+      ConfirmedOutputPacing::Batch confirmed_batch;
       {
         std::unique_lock lock(work_mutex_);
         work_changed_.wait(lock, [this] { return pending_ != 0 || !recovered_bases_.empty() || stopping_; });
@@ -860,18 +1014,80 @@ class SwapChain final : public IDXGISwapChain4 {
         presenting_ = true;
       }
       auto result = timing_->Failure();
+      unsigned confirmed_position = 0;
+      if (item.snapshot.has_value() && SUCCEEDED(result)) {
+        std::unique_lock lock(work_mutex_);
+        const auto confirmed = [&] { return !confirmed_sequence_.has_value() || item.sequence <= *confirmed_sequence_; };
+        waiting_for_confirmation_ = !confirmed();
+        work_changed_.wait(lock, [&] { return stopping_ || confirmed() || discard_unconfirmed_; });
+        waiting_for_confirmation_ = false;
+        if (!confirmed() || stopping_) {
+          result = S_FALSE;
+        } else if (confirmation_count_ != 0) {
+          const auto& batch = confirmations_[confirmation_head_];
+          if (item.sequence >= batch.first && item.sequence - batch.first < batch.outputs) {
+            confirmed_batch = batch;
+            confirmed_position = static_cast<unsigned>(item.sequence - batch.first);
+            if (confirmed_position + 1 == batch.outputs) {
+              confirmation_head_ = (confirmation_head_ + 1) % confirmations_.size();
+              --confirmation_count_;
+            }
+          }
+        }
+      }
+      const bool high_multiplier = item.snapshot.has_value() && confirmed_batch.source_id != 0
+                                   && confirmed_batch.outputs >= 3;
+      const bool confirmed_interpolation = high_multiplier && confirmed_position + 1 < confirmed_batch.outputs;
+      bool pressure = false;
+      if (item.snapshot.has_value()) {
+        std::unique_lock lock(work_mutex_);
+        pressure = capacity_pressure_;
+      }
+      bool discard = confirmed_interpolation && (pressure || !timing_->IsCurrent(confirmed_batch.generation));
+      if (discard && result == S_OK) {
+        result = S_FALSE;
+      }
+      int64_t head = 0;
+      bool can_pace = false;
+      ConfirmedOutputPacing::Release high_plan;
+      Timing::ReleaseTime plan;
+      const auto expired = [&](int64_t when) noexcept {
+        return high_plan.discard || (can_pace && (timing_->Cancelled() || (high_plan.expires != 0 && when > high_plan.expires)));
+      };
+      if (item.snapshot.has_value()) {
+        if (result == S_OK) {
+          result = staged_.WaitForSnapshot(*item.snapshot);
+        }
+        if (result == S_OK) {
+          std::unique_lock lock(work_mutex_);
+          pressure = capacity_pressure_;
+          can_pace = high_multiplier && !stopping_ && !pressure && !item.display_paced
+                     && timing_->BeginRelease(confirmed_batch.generation);
+        }
+        head = OutputQpc();
+        high_plan = confirmed_pacing.Schedule(confirmed_batch, confirmed_position, head, can_pace, pressure);
+        plan = {.target = high_plan.target, .scheduled = can_pace};
+        if (result == S_OK && confirmed_interpolation
+            && (expired(head) || !timing_->IsCurrent(confirmed_batch.generation))) {
+          result = S_FALSE;
+          discard = true;
+        }
+      }
       StagedOutput::Transfer transfer;
       [[maybe_unused]] const auto copy_begin = OutputQpc();
-      if (SUCCEEDED(result)) {
+      if (result == S_OK) {
         // Use the current physical buffer while this worker owns it. The
         // copy can run during the cadence wait, and the physical Present is
         // ordered after the copy on the same DIRECT queue.
-        result = staged_.Begin(physical_.Get(), item.slot, &transfer, output, this,
-                               recovered.image != nullptr ? &recovered : nullptr);
+        if (item.snapshot.has_value()) {
+          result = staged_.BeginSnapshot(physical_.Get(), *item.snapshot, &transfer, output, this);
+        } else {
+          result = staged_.Begin(physical_.Get(), item.slot, &transfer, output, this,
+                                 recovered.image != nullptr ? &recovered : nullptr);
+        }
       }
       [[maybe_unused]] const auto copy_end = OutputQpc();
-      bool can_pace = false;
-      if (result == S_OK) {
+      if (result == S_OK && !item.snapshot.has_value()) {
         std::unique_lock lock(work_mutex_);
         // The copy can free a virtual slot before the SDK returns its count.
         // The worker must not hand an unconfirmed B to DXGI at that point.
@@ -885,14 +1101,16 @@ class SwapChain final : public IDXGISwapChain4 {
           result = S_FALSE;
         }
       }
-      if (can_pace && (last_batch != item.arrival.slot.batch || last_generation != item.arrival.generation)) {
-        timing_->AwaitSource(item.arrival);
-        last_batch = item.arrival.slot.batch;
-        last_generation = item.arrival.generation;
+      if (!item.snapshot.has_value()) {
+        if (can_pace && (last_batch != item.arrival.slot.batch || last_generation != item.arrival.generation)) {
+          timing_->AwaitSource(item.arrival);
+          last_batch = item.arrival.slot.batch;
+          last_generation = item.arrival.generation;
+        }
+        head = OutputQpc();
+        plan = timing_->Schedule(item.arrival, head, can_pace);
       }
-      const auto head = OutputQpc();
-      const auto plan = timing_->Schedule(item.arrival, head, can_pace);
-      const bool waiting_for_target = plan.target > OutputQpc();
+      const bool waiting_for_target = result == S_OK && plan.target > OutputQpc();
       [[maybe_unused]] const bool waited = waiting_for_target && timing_->WaitUntil(plan.target);
 #if defined(NR_NEXUS_DEV_CONTROL)
       const auto completed = (transfer.fence_value != 0 ? staged_.Fence()->GetCompletedValue() : 0);
@@ -918,7 +1136,16 @@ class SwapChain final : public IDXGISwapChain4 {
               result = S_FALSE;
               break;
             }
+            // Invalidation takes the exclusive timing lock. Keep the epoch
+            // stable through the nonblocking physical submission of this I.
+            auto generation = (confirmed_interpolation ? timing_->LockCurrentGeneration(confirmed_batch.generation)
+                                                       : std::shared_lock<std::shared_mutex>{});
             entry = OutputQpc();
+            if (confirmed_interpolation && (!generation.owns_lock() || expired(entry))) {
+              result = S_FALSE;
+              discard = true;
+              break;
+            }
             issued = true;
             result = (item.present1 ? physical_->Present1(item.interval, flags, item.parameters ? &damage : nullptr)
                                     : physical_->Present(item.interval, flags));
@@ -937,7 +1164,12 @@ class SwapChain final : public IDXGISwapChain4 {
         staged_.Fail(result);
         timing_->Fail(result);
       }
-      timing_->Sent(item.arrival, entry, result == S_OK, backpressured);
+      if (item.snapshot.has_value()) {
+        staged_.ReleaseSnapshot(*item.snapshot, transfer.fence_value);
+        confirmed_pacing.Sent(confirmed_batch, confirmed_position, entry, result == S_OK);
+      } else {
+        timing_->Sent(item.arrival, entry, result == S_OK, backpressured);
+      }
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (xefg_stage_timing::Enabled()) {
         TraceLoggingWrite(
@@ -949,6 +1181,15 @@ class SwapChain final : public IDXGISwapChain4 {
             TraceLoggingUInt64(item.sequence, "Sequence"), TraceLoggingUInt64(item.handoff, "HandoffQpc"),
             TraceLoggingUInt64(recovered.source_sequence, "RecoveredSourceSequence"),
             TraceLoggingUInt64(head, "HeadQpc"), TraceLoggingInt64(plan.target, "PlannedQpc"),
+            TraceLoggingUInt64(confirmed_batch.first, "ConfirmedBatchFirst"),
+            TraceLoggingUInt32(confirmed_batch.source_id, "ConfirmedSourceId"),
+            TraceLoggingUInt32(confirmed_batch.outputs, "ConfirmedOutputs"),
+            TraceLoggingUInt32(confirmed_position, "ConfirmedPosition"),
+            TraceLoggingInt64(confirmed_batch.source_entry, "SourceEntryQpc"),
+            TraceLoggingInt64(confirmed_batch.period, "SourcePeriodQpc"),
+            TraceLoggingBool(pressure, "ReceivePressure"),
+            TraceLoggingInt64(high_plan.expires, "ExpiryQpc"),
+            TraceLoggingBool(discard, "DiscardedInterpolation"),
             TraceLoggingUInt64(item.arrival.slot.batch, "TimingBatch"),
             TraceLoggingUInt64(item.arrival.generation, "TimingGeneration"),
             TraceLoggingUInt32(item.arrival.slot.position, "BatchPosition"),
@@ -960,7 +1201,8 @@ class SwapChain final : public IDXGISwapChain4 {
             TraceLoggingUInt32(item.arrival.application_thread, "ApplicationThreadId"),
             TraceLoggingBool(item.arrival.application_in_present, "ApplicationInPresent"),
             TraceLoggingBool(item.display_paced, "DisplayPaced"), TraceLoggingBool(waited, "Waited"),
-            TraceLoggingString(!issued && result == S_FALSE ? "retired" : item.display_paced ? "display-paced" : waited ? "timer"
+            TraceLoggingString(discard ? "expired-interpolation" : !issued && result == S_FALSE ? "retired"
+                               : item.display_paced ? "display-paced" : waited ? "timer"
                                : waiting_for_target ? "cancelled" : plan.scheduled ? "deadline-due" : "immediate", "Reason"),
             TraceLoggingBool(issued, "Issued"), TraceLoggingBool(result == S_OK, "Accepted"),
             TraceLoggingHResult(result, "Result"), TraceLoggingUInt64(plan.source_ready, "SourceReadyObservedQpc"),
@@ -978,7 +1220,8 @@ class SwapChain final : public IDXGISwapChain4 {
       {
         std::unique_lock lock(work_mutex_);
         presenting_ = false;
-        if (staged_.Writable()) {
+        const bool writable = (timing_->snapshot_count_ != 0 ? staged_.SnapshotWritable() : staged_.Writable());
+        if (writable) {
           capacity_pressure_ = false;
         }
       }
@@ -995,11 +1238,15 @@ class SwapChain final : public IDXGISwapChain4 {
   std::shared_mutex present_mutex_;
   std::mutex work_mutex_;
   std::condition_variable work_changed_;
+  RetainedCopy retained_copy_;  // Protected by the exclusive present lock.
   std::array<Output, DXGI_MAX_SWAP_CHAIN_BUFFERS> jobs_;
+  std::array<ConfirmedOutputPacing::Batch, DXGI_MAX_SWAP_CHAIN_BUFFERS> confirmations_{};
   std::deque<BaseFrame> recovered_bases_;
   std::thread worker_;
   size_t head_ = 0;
   size_t pending_ = 0;
+  size_t confirmation_head_ = 0;
+  size_t confirmation_count_ = 0;
   uint64_t sequence_ = 0;
   std::optional<uint64_t> confirmed_sequence_;
   std::atomic_uint64_t submitted_sequence_ = 0;
@@ -1010,7 +1257,7 @@ class SwapChain final : public IDXGISwapChain4 {
   bool presenting_ = false;
   bool capacity_pressure_ = false;
   bool waiting_for_confirmation_ = false;
-  bool discard_unconfirmed_ = false;
+  std::atomic_bool discard_unconfirmed_ = false;
   bool stopping_ = false;
 };
 }  // namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_output
