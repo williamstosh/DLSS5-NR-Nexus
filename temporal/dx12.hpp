@@ -202,7 +202,7 @@ struct AmdFlowWorkspace {
       return (status == E_OUTOFMEMORY ? AmdFlowFallback::RESOURCES_UNAVAILABLE : AmdFlowFallback::SHADER_UNAVAILABLE);
     }
     const auto guide_batches = (plan.guide_tiles + GUIDE_WORK_BATCH_TILES - 1) / GUIDE_WORK_BATCH_TILES;
-    const auto coarse_cells = plan.levels[0].windows;
+    const auto coarse_cells = plan.flow_cells;
     const uint64_t phase_bytes = can_revisit_thin ? GUIDE_PHASE_CELL_BYTES * coarse_cells.width * coarse_cells.height : 0u;
     const uint64_t guide_bytes = GUIDE_WORK_HEADER_BYTES + plan.guide_tiles * GUIDE_WORK_TILE_BYTES
                                  + guide_batches * GUIDE_WORK_BATCH_BYTES;
@@ -270,7 +270,7 @@ struct AmdFlowWorkspace {
     if (can_revisit_thin && has_native_depth) {
       // The same tile storage is free after the primary pass and seam writes.
       const uint32_t tile_groups = (tiles + 63u) / 64u;
-      const auto coarse = plan.levels[0].windows;
+      const auto coarse = plan.flow_cells;
       const uint32_t phase_groups = (coarse.width * coarse.height + 63u) / 64u;
       commands->ResourceBarrier(3, finish_order);
       commands->SetPipelineState(guide_retry_pipeline.Get());
@@ -1688,6 +1688,10 @@ struct Context {
       pass.warmed = constants.warmed;
       pass.width = (mode == 12 ? width : depth_width);
       pass.height = (mode == 12 ? height : depth_height);
+      const bool high_quality = (mode == 1 && active_amd_workspace != nullptr);
+      if (high_quality) {
+        pass.padding[0] = active_amd_workspace->plan.levels[0].step;
+      }
       const auto cpu_start = descriptors->GetCPUDescriptorHandleForHeapStart();
       const auto gpu_start = descriptors->GetGPUDescriptorHandleForHeapStart();
       const auto base = (input.slot * PASSES_PER_SOURCE + page) * DESCRIPTORS_PER_PASS;
@@ -1758,7 +1762,6 @@ struct Context {
         }
         device->CreateShaderResourceView(sources[index], &view, cpu(index));
       }
-      const bool high_quality = (mode == 1 && active_amd_workspace != nullptr);
       if (high_quality) {
         const D3D12_SHADER_RESOURCE_VIEW_DESC seed_view{.Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
             .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D, .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,

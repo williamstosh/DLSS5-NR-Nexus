@@ -7,7 +7,7 @@ cbuffer Settings : register(b0) {
   float4 motion_view;
   float2 motion_to_uv; uint has_native_motion, has_native_depth;
   float4 depth_view;
-  uint4 padding;  // Model sampling: first and last inclusive image texels.
+  uint4 padding;  // Model sample bounds, or HQ search step and guide scheduling constants.
   float4 source_visible;
 }
 Texture2D<float4> Current : register(t0);
@@ -363,8 +363,8 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
       const bool horizontal_band = HqBandHasEndpoints(CurrentSource, uv, float2(source_texel.x, 0.0), centers, current_center);
       const bool vertical_band = HqBandHasEndpoints(CurrentSource, uv, float2(0.0, source_texel.y), centers, current_center);
       const uint axes = uint(horizontal_band) + uint(vertical_band);
-      // A viable axis can use 40 color and depth taps. A rejected one only rereads its endpoints if another check revisits the pixel.
-      work.taps += 4u + 38u * axes;
+      // Reserve both endpoint pairs and the remaining bound for each viable axis.
+      work.taps += 4u + (has_native_depth != 0 ? 38u : 34u) * axes;
       work.revisit = axes != 0u;
     } else {
       float2 thin_motion;
@@ -404,12 +404,14 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
 
   // A partial final cell is centered in its actual coverage. Beyond the
   // first and last centers, only the in-bounds neighbors contribute.
-  const int2 grid = int2((uint2(analysis_width, analysis_height) + 7) / 8);
+  const uint seed_step = max(8u, padding.x);
+  const float half_seed_step = 0.5 * seed_step;
+  const int2 grid = int2((uint2(analysis_width, analysis_height) + seed_step - 1u) / seed_step);
   const float2 analysis_position = local_uv * analysis_size;
-  const float2 last_start = float2(grid - 1) * 8.0;
-  const float2 penultimate_center = last_start - 4.0;
-  const float2 seed_position = min(analysis_position, penultimate_center) / 8.0 - 0.5
-      + max(analysis_position - penultimate_center, 0.0) / (4.0 + 0.5 * (analysis_size - last_start));
+  const float2 last_start = float2(grid - 1) * seed_step;
+  const float2 penultimate_center = last_start - half_seed_step;
+  const float2 seed_position = min(analysis_position, penultimate_center) / seed_step - 0.5
+      + max(analysis_position - penultimate_center, 0.0) / (half_seed_step + 0.5 * (analysis_size - last_start));
   const int2 first = int2(floor(seed_position));
   const float2 fraction = frac(seed_position);
 
@@ -434,9 +436,9 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
     if (seed.z < 0.35) continue;
     const float2 motion = GuideStoredMotion(seed.xy * analysis_to_source_uv);
     if (all(motion == regular_motion)) continue;
-    const float2 seed_start = float2(cell) * 8.0;
+    const float2 seed_start = float2(cell) * seed_step;
     const float2 seed_uv = source_visible.zw
-        + (seed_start + 0.5 * min(8.0, analysis_size - seed_start)) * analysis_to_source_uv;
+        + (seed_start + 0.5 * min(float(seed_step), analysis_size - seed_start)) * analysis_to_source_uv;
     if (has_native_depth != 0) {
       if (planning) ++work.taps;
       if (!HqSameDepth(native_depth, seed_uv)) continue;
@@ -490,7 +492,7 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
 
   // A matching seed center can sit across a thin surface. Check out to half
   // a seed cell in both directions, as well as the near taps, before using it.
-  const float2 footprint = clamp(4.0 * analysis_to_source_uv, spacing, 16.0 * source_texel);
+  const float2 footprint = clamp(half_seed_step * analysis_to_source_uv, spacing, 16.0 * source_texel);
   [unroll] for (uint tap = 0; tap < 4; ++tap) {
     if (SurfaceColorPenalty(current_center, current_center + current_patch[tap]) > 0.065) return regular_motion;
     const float2 offset = (tap < 2 ? float2(footprint.x, 0.0) : float2(0.0, footprint.y))
@@ -506,7 +508,7 @@ float2 DensifyHqMotion(uint2 pixel, float2 uv, float2 local_uv, float2 regular_v
     const uint wide_checks = (wide_context && (best_rank != 1e10 || context_quality > 0.0) ? 1u : 0u)
         + (wide_context && distinct_alternative ? 1u : 0u);
     const uint reprojections = uint(wide_context && distinct_alternative) + uint(best_rank != 1e10);
-    work.taps += 16u * wide_checks + 3u * reprojections;
+    work.taps += (has_native_depth != 0 ? 16u : 12u) * wide_checks + 3u * reprojections;
     work.revisit = work.revisit || wide_checks != 0u || best_rank != 1e10;
     // Ambiguity alone keeps the motion and clamps confidence to 0.4.
     work.confidence_only = !work.revisit && ambiguous && best_error < kHqAmbiguousError;
@@ -904,13 +906,14 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
   float4 cell_old_sample = 0.0;
   float2 cell_old_gradient = 0.0;
   if (all(cell_old_uv >= 0.0) && all(cell_old_uv <= 1.0)) {
+    if (planning) work.taps += 3u;
     cell_old_sample = Previous.SampleLevel(LinearClamp, cell_old_uv, 0);
     cell_old_gradient = float2(Previous.SampleLevel(LinearClamp, cell_old_uv + float2(texel.x, 0), 0).a,
         Previous.SampleLevel(LinearClamp, cell_old_uv + float2(0, texel.y), 0).a) - cell_old_sample.a;
   }
 #endif
   int lowest_cell_offset = 3;
-#if defined(NR_NEXUS_AMD_FLOW_GUIDE_PLAN)
+#if defined(NR_NEXUS_AMD_FLOW_HQ)
   int exact_depth_offset = 3;
 #endif
   bool competing_flow = false;
@@ -930,12 +933,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
         lowest_cell_offset = offset;
       }
 #if defined(NR_NEXUS_AMD_FLOW_HQ)
-      if (planning) work.taps += 3u + uint(has_native_depth != 0);
-#if defined(NR_NEXUS_AMD_FLOW_GUIDE_PLAN)
       // The same displacement already scored at least as well at a closer zero-penalty match.
-      // Keep the replay charge because FINISH still evaluates these taps.
       if (matches_cell && offset >= exact_depth_offset) continue;
-#endif
+      if (planning) work.taps += 3u * uint(!matches_cell) + uint(has_native_depth != 0);
       float4 old_sample = cell_old_sample;
       float2 old_gradient = cell_old_gradient;
       [branch] if (!matches_cell) {
@@ -958,8 +958,10 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       const float candidate_depth = has_native_depth != 0
           ? NativeDepth.SampleLevel(LinearClamp, candidate_uv * depth_view.xy + depth_view.zw, 0) : native_depth;
       const float depth_difference = abs(native_depth - candidate_depth) / max(max(abs(native_depth), abs(candidate_depth)), 0.01);
-#if defined(NR_NEXUS_AMD_FLOW_GUIDE_PLAN)
-      if (has_native_depth != 0 && matches_cell && depth_difference == 0.0) exact_depth_offset = offset;
+#if defined(NR_NEXUS_AMD_FLOW_HQ)
+      if ((planning || finishing) && has_native_depth != 0 && matches_cell && depth_difference == 0.0) {
+        exact_depth_offset = offset;
+      }
 #endif
       const float exposure_match = clamp(current_luma / max(old_luma, 0.02), 0.5, 2.0);
       const float2 difference = abs(current_gradient - old_gradient * exposure_match);

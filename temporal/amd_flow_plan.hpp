@@ -17,6 +17,7 @@ struct AmdFlowPlan {
   };
   std::array<Level, 5> levels;
   uint32_t coarsest = 0;
+  AnalysisExtent flow_cells;
   uint64_t template_comparisons = 0;
   uint64_t base_template_comparisons = 0;
   uint64_t guide_pixels = 0;
@@ -57,30 +58,44 @@ constexpr AmdFlowPlan PlanAmdFlow(AnalysisExtent analysis, AnalysisExtent guide,
     const auto extent = divide(analysis, scale);
     if (extent.width < full_search_extent || extent.height < full_search_extent) break;
     plan.coarsest = index;
-    const auto window_step = std::max(8u, scale * 4u);
-    plan.levels[index] = {.extent = extent, .windows = divide(analysis, window_step), .step = window_step};
+    plan.levels[index].extent = extent;
   }
   if (plan.coarsest == 0) {
     plan.fallback = AmdFlowFallback::UNSUPPORTED_GEOMETRY;
     return plan;
   }
-  uint64_t restart_windows = 0;
-  for (uint32_t index = 0; index <= plan.coarsest; ++index) {
-    const auto& grid = plan.levels[index].windows;
-    const uint64_t windows = uint64_t{grid.width} * grid.height;
-    const bool coarse = index == plan.coarsest;
-    // Coarse: 17x17. Children: zero and eight parent candidates, then
-    // eight directions per peak in one pyramid round or three fine rounds.
-    const uint64_t candidates = (coarse ? 289 : index == 0 ? 57 : 25);
-    plan.base_template_comparisons += windows * candidates * 9;
-    if (!coarse) restart_windows += windows;
-  }
-  plan.template_comparisons = plan.base_template_comparisons + restart_windows * AMD_FLOW_RESTART_COMPARISONS;
   plan.guide_pixels = uint64_t{guide.width} * guide.height;
-  if (plan.base_template_comparisons > comparison_limit || plan.guide_pixels > max_guide_pixels) {
+  if (plan.guide_pixels > max_guide_pixels) {
     plan.fallback = AmdFlowFallback::WORK_BUDGET;
     return plan;
   }
+  plan.flow_cells = divide(analysis, 8u);
+  uint64_t restart_windows = 0;
+  // The analysis images and the SDK flow keep the requested grid. If the
+  // independent search alone cannot fit, spread its windows farther apart.
+  // Every remaining window still evaluates both peaks and the same offsets.
+  for (uint32_t minimum_step = 8u;; minimum_step += std::max(4u, (minimum_step / 16u) * 4u)) {
+    plan.base_template_comparisons = 0;
+    restart_windows = 0;
+    for (uint32_t index = 0; index <= plan.coarsest; ++index) {
+      auto& layer = plan.levels[index];
+      layer.step = std::max(minimum_step, 4u << index);
+      layer.windows = divide(analysis, layer.step);
+      const uint64_t windows = uint64_t{layer.windows.width} * layer.windows.height;
+      const bool coarse = index == plan.coarsest;
+      // Coarse: 17x17. Children: zero and eight parent candidates, then
+      // eight directions per peak in one pyramid round or three fine rounds.
+      const uint64_t candidates = (coarse ? 289 : index == 0 ? 57 : 25);
+      plan.base_template_comparisons += windows * candidates * 9;
+      if (!coarse) restart_windows += windows;
+    }
+    if (plan.base_template_comparisons <= comparison_limit) break;
+    if (minimum_step >= std::max(analysis.width, analysis.height)) {
+      plan.fallback = AmdFlowFallback::WORK_BUDGET;
+      return plan;
+    }
+  }
+  plan.template_comparisons = plan.base_template_comparisons + restart_windows * AMD_FLOW_RESTART_COMPARISONS;
   const uint64_t remaining = comparison_limit - plan.base_template_comparisons;
   plan.restart_limit = static_cast<uint32_t>(std::min(restart_windows, remaining / AMD_FLOW_RESTART_COMPARISONS));
   const auto guide_tiles = divide(guide, 8);

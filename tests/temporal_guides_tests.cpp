@@ -81,16 +81,40 @@ int main() {
           "the independent contour limit uses the actual guide area and reserves tiles for partial edges");
     constexpr auto mandatory_only = backend::dx12::PlanAmdFlow(custom, full, custom_plan.base_template_comparisons);
     check(mandatory_only.fallback == AmdFlowFallback::NONE && mandatory_only.restart_limit == 0
-              && backend::dx12::PlanAmdFlow(custom, full, custom_plan.base_template_comparisons - 1).fallback
-                     == AmdFlowFallback::WORK_BUDGET,
-          "zero restart capacity permits HQ when nobody requests work, and insufficient mandatory capacity falls back");
+              && mandatory_only.levels[0].step == 8,
+          "zero restart capacity still preserves the finest search grid when mandatory work fits");
+    constexpr auto grid_57 = backend::MotionAnalysisExtentAtScale(full.width, full.height, 57);
+    constexpr auto grid_65 = backend::MotionAnalysisExtentAtScale(full.width, full.height, 65);
+    constexpr auto grid_66 = backend::MotionAnalysisExtentAtScale(full.width, full.height, 66);
+    constexpr auto plan_57 = backend::dx12::PlanAmdFlow(grid_57, full);
+    constexpr auto plan_65 = backend::dx12::PlanAmdFlow(grid_65, full);
+    constexpr auto plan_66 = backend::dx12::PlanAmdFlow(grid_66, full);
+    constexpr auto full_plan = backend::dx12::PlanAmdFlow(full, full);
+    check(grid_57 == backend::AnalysisExtent{2192, 1232} && plan_57.levels[0].step == 8
+              && backend::dx12::FitsFixedAmdFlowBudget(plan_57),
+          "local guide limits below the search cutoff are independent of mandatory search and restart capacity");
+    check(grid_65 == backend::AnalysisExtent{2496, 1408} && grid_66 == backend::AnalysisExtent{2536, 1432}
+              && plan_65.fallback == AmdFlowFallback::NONE && plan_65.levels[0].step == 8
+              && plan_65.base_template_comparisons == 46'617'714 && plan_65.restart_limit == 19'198,
+          "the former 4K percentage boundary retains its native analysis and local restart allowance");
+    check(plan_66.fallback == AmdFlowFallback::NONE && plan_66.levels[0].step == 12
+              && plan_66.levels[0].extent == grid_66 && plan_66.levels[0].windows == backend::AnalysisExtent{212, 120}
+              && plan_66.base_template_comparisons == 25'197'390
+              && plan_66.flow_cells == backend::AnalysisExtent{317, 179}
+              && backend::dx12::FitsFixedAmdFlowBudget(plan_66),
+          "sparser independent windows admit 66 percent without changing analysis or the native flow cells");
+    check(full_plan.fallback == AmdFlowFallback::NONE && full_plan.levels[0].step == 16
+              && full_plan.levels[0].extent == full && full_plan.flow_cells == backend::AnalysisExtent{480, 270}
+              && full_plan.base_template_comparisons == 38'343'240 && backend::dx12::FitsFixedAmdFlowBudget(full_plan)
+              && full_plan.guide_revisit_limit == plan_65.guide_revisit_limit,
+          "4K original-source search stays inside the existing limits at the selected analysis and guide extent");
     constexpr auto small_plan = backend::dx12::PlanAmdFlow({64, 64}, {256, 128});
     check(small_plan.fallback == AmdFlowFallback::NONE && small_plan.coarsest == 1,
           "small grids use the deepest layer with usable search area");
-    check(backend::dx12::PlanAmdFlow(full, full).fallback == AmdFlowFallback::WORK_BUDGET
+    check(backend::dx12::PlanAmdFlow(full, full, 1).fallback == AmdFlowFallback::WORK_BUDGET
               && backend::dx12::PlanAmdFlow(standard, {4096, 2160}).fallback == AmdFlowFallback::WORK_BUDGET
               && backend::dx12::PlanAmdFlow({32, 32}, {256, 128}).fallback == AmdFlowFallback::UNSUPPORTED_GEOMETRY,
-          "enlarged analysis, full-size guide budget and unsupported geometry fail independently");
+          "insufficient budget for even one window, guide allocation ceiling and unsupported geometry fail independently");
     check(backend::dx12::SupportsAmdFlowCrop({1920, 1080}, full, {3808, 2142})
               && !backend::dx12::SupportsAmdFlowCrop(standard, full, {832, 2142})
               && !backend::dx12::SupportsAmdFlowCrop(standard, full, {3808, 512})
