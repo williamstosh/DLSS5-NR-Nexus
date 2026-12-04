@@ -249,12 +249,34 @@ inline bool TryDestroy(void* context) noexcept {
 
 inline xefg_swapchain_result_t InitializeWindow(sdk::Window* window, const sdk::CreateInfo& setup,
                                                ObserveInitialization observe, void* context) {
-  sdk::InitializationCapacity capacity;
-  const auto result = window->Initialize(setup, &capacity);
-  if (observe != nullptr) {
-    observe(capacity, result, setup.retained_output != nullptr, context);
+  const auto initialize = [&](const sdk::CreateInfo& configuration) {
+    sdk::InitializationCapacity capacity;
+    const auto result = window->Initialize(configuration, &capacity);
+    if (observe != nullptr) {
+      observe(capacity, result, configuration.retained_output != nullptr, context);
+    }
+    return result;
+  };
+  const auto result = initialize(setup);
+  const auto requested = setup.settings.interpolations;
+  if (result != XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT
+      || setup.maximum_interpolations != 0 || requested <= 1) return result;
+  const auto settings = window->ReadSettings();
+  if (settings.interpolation_state != sdk::SettingState::SDK_REJECTED
+      || settings.requested.interpolations != requested
+      || requested >= settings.initialized_max_interpolations) return result;
+
+  // A context can accept the device-wide maximum at initialization and still
+  // reject a smaller mode. Rebuild at that mode before exposing the proxy.
+  const auto closed = window->Close();
+  if (closed < 0) return closed;
+  auto exact = setup;
+  exact.maximum_interpolations = requested;
+  const auto retry = initialize(exact);
+  if (retry >= 0 && window->ReadSettings().applied_interpolations != requested) {
+    return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
   }
-  return result;
+  return retry;
 }
 
 inline WindowResult Create(const CreateWindowDx12* info, const Options& options,

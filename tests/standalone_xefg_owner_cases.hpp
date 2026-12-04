@@ -46,7 +46,7 @@ struct Mock {
     T* As() { return reinterpret_cast<T*>(this); }
   };
 
-  Com device{this}, queue{this}, proxy{this}, allocator{this}, list{this};
+  Com device{this}, queue{this}, factory{this}, proxy{this}, allocator{this}, list{this};
   Com backbuffer{this}, motion{this}, depth{this}, ui{this}, fence{this}, guide_fence{this};
   sdk::ComPtr<IUnknown> proxy_lifetime;
   IDXGISwapChain2* latency_chain = nullptr;
@@ -61,6 +61,7 @@ struct Mock {
   std::array<float, 2> tagged_jitter_pixels{};
   std::vector<xefg_swapchain_resource_type_t> tags;
   std::vector<xefg_swapchain_ui_composition_state_t> ui_states;
+  std::vector<uint32_t> initialized_interpolations;
   std::vector<uint32_t> interpolation_requests;
   uint32_t max_supported_interpolations = 1;
   std::optional<uint32_t> format_max_interpolations;
@@ -84,6 +85,7 @@ struct Mock {
   bool enabled = false;
   bool wants_reset = false;
   bool reject_interpolation = false;
+  bool fixed_interpolation_capacity = false;
   xefg_swapchain_result_t swap_chain_init_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   xefg_swapchain_result_t initialization_readback_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   xefg_swapchain_result_t query_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
@@ -253,7 +255,11 @@ struct Mock {
       return XELL_RESULT_SUCCESS;
     };
     runtime->xefgSwapChainD3D12CreateContext = +[](ID3D12Device* device, xefg_swapchain_handle_t* out) {
-      *out = reinterpret_cast<xefg_swapchain_handle_t>(reinterpret_cast<Com*>(device)->mock);
+      auto* mock = reinterpret_cast<Com*>(device)->mock;
+      if (mock->proxy.refs == 0) {
+        mock->proxy.refs = 1;
+      }
+      *out = reinterpret_cast<xefg_swapchain_handle_t>(mock);
       return XEFG_SWAPCHAIN_RESULT_SUCCESS;
     };
     runtime->xefgSwapChainSetLatencyReduction = +[](xefg_swapchain_handle_t, void*) {
@@ -278,6 +284,7 @@ struct Mock {
           auto& m = *reinterpret_cast<Mock*>(handle);
           m.initialization_factory = factory;
           m.initialization = *init;
+          m.initialized_interpolations.push_back(init->maxInterpolatedFrames);
           if (m.swap_chain_init_result < 0) return m.swap_chain_init_result;
           m.sdk_interpolations = init->maxInterpolatedFrames;
           return XEFG_SWAPCHAIN_RESULT_SUCCESS;
@@ -303,7 +310,10 @@ struct Mock {
     runtime->xefgSwapChainSetNumInterpolatedFrames = +[](xefg_swapchain_handle_t handle, uint32_t count) {
       auto& m = *reinterpret_cast<Mock*>(handle);
       m.interpolation_requests.push_back(count);
-      if (count == 0 || count > m.initialization.maxInterpolatedFrames) return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+      if (count == 0 || count > m.initialization.maxInterpolatedFrames
+          || (m.fixed_interpolation_capacity && count != m.initialization.maxInterpolatedFrames)) {
+        return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+      }
       m.sdk_interpolations = count;
       return XEFG_SWAPCHAIN_RESULT_SUCCESS;
     };
@@ -762,14 +772,14 @@ void Run(Check check) {
     std::optional<xefg_swapchain_result_t> result;
     bool rebind = false;
   };
-  const auto observe_initialization = [](Mock* fixture, InitializationObservation* observation) {
+  const auto observe_initialization = [](Mock* fixture, InitializationObservation* observation, uint32_t count = 3) {
     const DXGI_SWAP_CHAIN_DESC1 description{
         .Width = 20, .Height = 10, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .BufferCount = 1};
     const backend::CreateWindowDx12 input{
-        .queue = fixture->queue.As<ID3D12CommandQueue>(), .factory = fixture->proxy.As<IDXGIFactory2>(),
+        .queue = fixture->queue.As<ID3D12CommandQueue>(), .factory = fixture->factory.As<IDXGIFactory2>(),
         .window = reinterpret_cast<HWND>(fixture), .description = &description};
     const adapter::Options options{
-        .context = observation, .settings = {.interpolations = 3},
+        .context = observation, .settings = {.interpolations = count},
         .observe_initialization = +[](const sdk::InitializationCapacity& capacity, xefg_swapchain_result_t result,
                                        bool rebind, void* context) noexcept {
           *static_cast<InitializationObservation*>(context) = {.capacity = capacity, .result = result, .rebind = rebind};
@@ -800,13 +810,15 @@ void Run(Check check) {
         "the initial capacity observer distinguishes a successful format query from a rejected swap chain init");
 
   Mock failed_readback;
+  failed_readback.max_supported_interpolations = 3;
   failed_readback.initialization_readback_result = XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
   InitializationObservation readback_attempt;
-  check(observe_initialization(&failed_readback, &readback_attempt) == backend::WindowResult::FAILED
+  check(observe_initialization(&failed_readback, &readback_attempt, 2) == backend::WindowResult::FAILED
             && readback_attempt.capacity.has_value()
             && readback_attempt.capacity->swap_chain_result == XEFG_SWAPCHAIN_RESULT_SUCCESS
             && readback_attempt.capacity->readback_result == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT
-            && !readback_attempt.capacity->initialized_max && !readback_attempt.capacity->applied_interpolations,
+            && !readback_attempt.capacity->initialized_max && !readback_attempt.capacity->applied_interpolations
+            && failed_readback.initialized_interpolations == std::vector{3u},
         "a failed initialization readback has its own result and reports no initialized or applied count");
 
   Mock limited_capacity;
@@ -820,6 +832,18 @@ void Run(Check check) {
             && limited_attempt.capacity->initialized_max == 1u && limited_attempt.capacity->post_init_device_max == 1u
             && limited_attempt.capacity->applied_interpolations == 1u,
         "the initial capacity observer retains a requested 4x alongside the initialized and applied 2x");
+
+  Mock fixed_capacity;
+  fixed_capacity.max_supported_interpolations = 3;
+  fixed_capacity.fixed_interpolation_capacity = true;
+  InitializationObservation fixed_attempt;
+  check(observe_initialization(&fixed_capacity, &fixed_attempt, 2) == backend::WindowResult::READY
+            && fixed_attempt.capacity.has_value() && fixed_attempt.capacity->initialized_max == 2u
+            && fixed_attempt.capacity->applied_interpolations == 2u
+            && fixed_capacity.initialized_interpolations == std::vector{3u, 2u}
+            && fixed_capacity.interpolation_requests == std::vector{2u}
+            && fixed_capacity.fg_destroys == 2 && fixed_capacity.ll_destroys == 2,
+        "the same runtime starts 3x at exact capacity after its wider context refuses the 3x setter");
 
   Mock mfg;
   mfg.max_supported_interpolations = 3;
