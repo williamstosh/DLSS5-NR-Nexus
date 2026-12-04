@@ -15,6 +15,10 @@ struct NativeWsiDevice {
   std::atomic_bool sr_loader_ready{false};
   HMODULE sr_observed_since_creation = nullptr;
   bool sr_worker_available = false;
+  bool maintenance5_enabled = false;
+  bool native_depth_layout_observed = false;
+  std::once_flag core_timeline_validation;
+  bool core_timeline_proven = false;
   std::atomic_bool sr_retiring{false};
 };
 
@@ -50,6 +54,7 @@ struct PendingDeviceCreation {
   temporal::vulkan::DlaaDeviceAvailability dlaa = temporal::vulkan::DlaaDeviceAvailability::NOT_REQUESTED;
   bool reserve = false;
   bool timeline_available = false;
+  bool maintenance5_enabled = false;
   std::unique_ptr<temporal::vulkan::DeviceCreation> native;
 };
 inline thread_local PendingDeviceCreation* pending_device_creation = nullptr;
@@ -66,9 +71,16 @@ inline VkResult VKAPI_CALL HookedNextCreateDevice(VkPhysicalDevice physical, con
   try {
     pending->native = std::make_unique<temporal::vulkan::DeviceCreation>(*info);
     auto& creation = *pending->native;
-    const bool reserve = pending->reserve && creation.UsePresentationTimeline(pending->timeline_available);
+    const bool can_enable_timeline = creation.ExposesExtension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
+        pending->available);
+    // ReShade can load us during instance creation, so the application's
+    // requested version isn't always known. With maintenance5, the public
+    // loader later proves core command availability for this device.
+    pending->maintenance5_enabled = creation.UsesMaintenance5();
+    const bool reserve = pending->reserve && (can_enable_timeline || pending->maintenance5_enabled)
+        && creation.UsePresentationTimeline(pending->timeline_available);
     std::vector<std::string> required(pending->required.begin(), pending->required.end());
-    if (creation.additional_timeline.timelineSemaphore != VK_FALSE) {
+    if (reserve && can_enable_timeline) {
       required.emplace_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
     }
     creation.AddExtensions(required, pending->available);
@@ -240,10 +252,12 @@ inline std::shared_ptr<NativeWsiDevice> NativeWsiDeviceFor(VkQueue queue) {
   return (found != native_wsi_queues.end() ? found->second : nullptr);
 }
 
+inline void ForgetNativeDepthDevice(VkDevice device);
 inline void ReleaseNativeWsiDevice(VkDevice device, const std::shared_ptr<NativeWsiDevice>& owner) {
   std::unique_lock lock(native_wsi_mutex);
   std::erase_if(native_wsi_queues, [&](const auto& entry) { return entry.second == owner; });
   native_wsi_devices.erase(device);
+  ForgetNativeDepthDevice(device);
   if (!native_wsi_devices.empty()) return;
   // ReShade unloads its add-ons before calling the last native DestroyDevice.
   // Don't leave a cached driver entry jumping to an unloaded NR-only addon.
@@ -259,6 +273,26 @@ inline PFN_vkVoidFunction VKAPI_CALL NativeDeviceProc(VkDevice device, const cha
   const auto owner = NativeWsiDeviceFor(device);
   if (owner == nullptr || name == nullptr) return nullptr;
   const auto& dispatch = owner->dispatch;
+  if (std::string_view(name).starts_with("vkWaitSemaphores")
+      || std::string_view(name).starts_with("vkGetSemaphoreCounterValue")) {
+    const bool timeline_enabled = std::ranges::find(dispatch.enabled_extensions, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)
+        != dispatch.enabled_extensions.end();
+    // Keep the established KHR route. For a core-only device, require the
+    // public loader's true API-version check, not the raw lower GDPA result.
+    bool core_proven = false;
+    if (!timeline_enabled && owner->maintenance5_enabled
+        && !std::string_view(name).ends_with("KHR")) {
+      std::call_once(owner->core_timeline_validation, [&] {
+        const auto loader = GetModuleHandleW(L"vulkan-1.dll");
+        const auto gdpa = (loader != nullptr ? reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+            GetProcAddress(loader, "vkGetDeviceProcAddr")) : nullptr);
+        owner->core_timeline_proven = gdpa != nullptr && gdpa(device, "vkWaitSemaphores") != nullptr
+            && gdpa(device, "vkGetSemaphoreCounterValue") != nullptr;
+      });
+      core_proven = owner->core_timeline_proven;
+    }
+    if (!temporal::vulkan::AllowsHostTimelineEntry(name, timeline_enabled, core_proven)) return nullptr;
+  }
   if (std::strcmp(name, "vkGetDeviceProcAddr") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&NativeDeviceProc);
   if (std::strcmp(name, "vkCreateSwapchainKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(dispatch.create_swapchain);
   if (std::strcmp(name, "vkDestroySwapchainKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(dispatch.destroy_swapchain);
@@ -587,6 +621,18 @@ inline void* NativeWsiCallback(const char* name, size_t slot, std::index_sequenc
     const void* entries[]{reinterpret_cast<const void*>(&HookedNativeDestroyImageView<Slots>)...};
     return const_cast<void*>(entries[slot]);
   }
+  if (std::strcmp(name, "vkCmdEndRenderPass") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeEndDepthPass<Slots>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkCmdEndRenderPass2") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeEndDepthPass2<Slots,false>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkCmdEndRenderPass2KHR") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeEndDepthPass2<Slots,true>)...};
+    return const_cast<void*>(entries[slot]);
+  }
   if (std::strcmp(name, "vkCmdBeginRenderPass") == 0) {
     const void* entries[]{reinterpret_cast<const void*>(&HookedNativeCmdBeginRenderPass<Slots>)...};
     return const_cast<void*>(entries[slot]);
@@ -597,6 +643,26 @@ inline void* NativeWsiCallback(const char* name, size_t slot, std::index_sequenc
   }
   if (std::strcmp(name, "vkCmdBeginRenderPass2KHR") == 0) {
     const void* entries[]{reinterpret_cast<const void*>(&HookedNativeCmdBeginRenderPass2KHR<Slots>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkCmdSetEvent2") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeDepthSetEvent2<Slots, false>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkCmdSetEvent2KHR") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeDepthSetEvent2<Slots, true>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkCmdWaitEvents") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeDepthWaitEvents<Slots>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkCmdWaitEvents2") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeDepthWaitEvents2<Slots,false>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkCmdWaitEvents2KHR") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeDepthWaitEvents2<Slots,true>)...};
     return const_cast<void*>(entries[slot]);
   }
   if (std::strcmp(name, "vkCmdPipelineBarrier") == 0) {

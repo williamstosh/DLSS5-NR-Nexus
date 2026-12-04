@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdio>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -45,9 +46,10 @@ struct Mock {
     T* As() { return reinterpret_cast<T*>(this); }
   };
 
-  Com device{this}, queue{this}, proxy{this}, allocator{this}, list{this};
+  Com device{this}, queue{this}, factory{this}, proxy{this}, allocator{this}, list{this};
   Com backbuffer{this}, motion{this}, depth{this}, ui{this}, fence{this}, guide_fence{this};
   sdk::ComPtr<IUnknown> proxy_lifetime;
+  IDXGISwapChain2* latency_chain = nullptr;
   std::shared_ptr<sdk::Runtime> runtime = std::make_shared<sdk::Runtime>();
   std::vector<uint64_t> signals;
   std::vector<std::pair<ID3D12Fence*, uint64_t>> waits;
@@ -59,6 +61,14 @@ struct Mock {
   std::array<float, 2> tagged_jitter_pixels{};
   std::vector<xefg_swapchain_resource_type_t> tags;
   std::vector<xefg_swapchain_ui_composition_state_t> ui_states;
+  std::vector<uint32_t> initialized_interpolations;
+  std::vector<uint32_t> interpolation_requests;
+  uint32_t max_supported_interpolations = 1;
+  std::optional<uint32_t> format_max_interpolations;
+  uint32_t sdk_interpolations = 0;
+  std::optional<uint32_t> reported_frames;
+  std::optional<DXGI_FRAME_STATISTICS> display_statistics;
+  IDXGIFactory2* initialization_factory = nullptr;
   xefg_swapchain_d3d12_init_params_t initialization{};
   xefg_swapchain_present_status_t status{};
   xell_sleep_params_t sleep{};
@@ -75,6 +85,9 @@ struct Mock {
   bool enabled = false;
   bool wants_reset = false;
   bool reject_interpolation = false;
+  bool fixed_interpolation_capacity = false;
+  xefg_swapchain_result_t swap_chain_init_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  xefg_swapchain_result_t initialization_readback_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   xefg_swapchain_result_t query_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   xefg_swapchain_result_t end_resize_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   xefg_swapchain_result_t id_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
@@ -158,6 +171,10 @@ struct Mock {
       return refs;
     });
     proxy.Set(3, +[](Com* self, REFGUID key, UINT size, const void* data) -> HRESULT {
+      if (key == backend::XEFG_APPLICATION_LATENCY_CHAIN_DXGI && size == 0 && data == nullptr) {
+        self->mock->latency_chain = nullptr;
+        return S_OK;
+      }
       if (key != backend::FIXED_BUFFER_COUNT_DXGI || data == nullptr || size != sizeof(UINT)) return E_INVALIDARG;
       self->mock->fixed_buffer_count = *static_cast<const UINT*>(data);
       return S_OK;
@@ -170,6 +187,11 @@ struct Mock {
       return result;
     });
     proxy.Set(5, +[](Com* self, REFGUID key, UINT* size, void* data) -> HRESULT {
+      if (key == backend::XEFG_APPLICATION_LATENCY_CHAIN_DXGI && self->mock->latency_chain != nullptr) {
+        if (size == nullptr || data == nullptr || *size != sizeof(IDXGISwapChain2*)) return E_INVALIDARG;
+        *static_cast<IDXGISwapChain2**>(data) = self->mock->latency_chain;
+        return S_OK;
+      }
       if (key != backend::FIXED_BUFFER_COUNT_DXGI || self->mock->fixed_buffer_count == 0) return DXGI_ERROR_NOT_FOUND;
       if (size == nullptr || data == nullptr || *size != sizeof(UINT)) return E_INVALIDARG;
       *static_cast<UINT*>(data) = self->mock->fixed_buffer_count;
@@ -183,7 +205,8 @@ struct Mock {
         return S_OK;
       }
       ++m.present_calls;
-      m.status = {.framesPresented = (m.enabled && !m.wants_reset ? 2u : 1u),
+      m.status = {.framesPresented = (m.enabled && !m.wants_reset
+                                         ? m.reported_frames.value_or(1u + m.sdk_interpolations) : 1u),
                   .frameGenResult = (m.enabled && m.wants_reset ? XEFG_SWAPCHAIN_RESULT_WARNING_TOO_FEW_FRAMES
                                                              : XEFG_SWAPCHAIN_RESULT_SUCCESS),
                   .isFrameGenEnabled = m.enabled};
@@ -194,6 +217,12 @@ struct Mock {
     });
     proxy.Set(9, +[](Com* self, UINT, REFIID, void** out) -> HRESULT {
       return FAILED(self->mock->get_buffer) ? self->mock->get_buffer : self->mock->backbuffer.Give(out);
+    });
+    proxy.Set(16, +[](Com* self, DXGI_FRAME_STATISTICS* out) -> HRESULT {
+      const auto& statistics = self->mock->display_statistics;
+      if (!statistics.has_value()) return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
+      *out = *statistics;
+      return S_OK;
     });
     proxy.Set(18, +[](Com*, DXGI_SWAP_CHAIN_DESC1* out) -> HRESULT {
       *out = {.Width = 20, .Height = 10, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .BufferCount = 1};
@@ -226,31 +255,47 @@ struct Mock {
       return XELL_RESULT_SUCCESS;
     };
     runtime->xefgSwapChainD3D12CreateContext = +[](ID3D12Device* device, xefg_swapchain_handle_t* out) {
-      *out = reinterpret_cast<xefg_swapchain_handle_t>(reinterpret_cast<Com*>(device)->mock);
+      auto* mock = reinterpret_cast<Com*>(device)->mock;
+      if (mock->proxy.refs == 0) {
+        mock->proxy.refs = 1;
+      }
+      *out = reinterpret_cast<xefg_swapchain_handle_t>(mock);
       return XEFG_SWAPCHAIN_RESULT_SUCCESS;
     };
     runtime->xefgSwapChainSetLatencyReduction = +[](xefg_swapchain_handle_t, void*) {
       return XEFG_SWAPCHAIN_RESULT_SUCCESS;
     };
-    runtime->xefgSwapChainGetProperties = +[](xefg_swapchain_handle_t, xefg_swapchain_properties_t* out) {
-      out->maxSupportedInterpolations = 1;
+    runtime->xefgSwapChainGetProperties = +[](xefg_swapchain_handle_t handle, xefg_swapchain_properties_t* out) {
+      out->maxSupportedInterpolations = reinterpret_cast<Mock*>(handle)->max_supported_interpolations;
       return XEFG_SWAPCHAIN_RESULT_SUCCESS;
     };
     runtime->xefgSwapChainD3D12GetProperties =
         +[](xefg_swapchain_handle_t handle, const xefg_swapchain_d3d12_init_params_t*, uint32_t,
-            uint32_t, DXGI_FORMAT, xefg_swapchain_properties_t*) {
-          return reinterpret_cast<Mock*>(handle)->end_resize_result;
+            uint32_t, DXGI_FORMAT, xefg_swapchain_properties_t* out) {
+          const auto& m = *reinterpret_cast<Mock*>(handle);
+          if (m.end_resize_result >= 0) {
+            out->maxSupportedInterpolations = m.format_max_interpolations.value_or(m.max_supported_interpolations);
+          }
+          return m.end_resize_result;
         };
     runtime->xefgSwapChainD3D12InitFromSwapChainDesc =
         +[](xefg_swapchain_handle_t handle, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*,
-            ID3D12CommandQueue*, IDXGIFactory2*, const xefg_swapchain_d3d12_init_params_t* init) {
-          reinterpret_cast<Mock*>(handle)->initialization = *init;
+            ID3D12CommandQueue*, IDXGIFactory2* factory, const xefg_swapchain_d3d12_init_params_t* init) {
+          auto& m = *reinterpret_cast<Mock*>(handle);
+          m.initialization_factory = factory;
+          m.initialization = *init;
+          m.initialized_interpolations.push_back(init->maxInterpolatedFrames);
+          if (m.swap_chain_init_result < 0) return m.swap_chain_init_result;
+          m.sdk_interpolations = init->maxInterpolatedFrames;
           return XEFG_SWAPCHAIN_RESULT_SUCCESS;
         };
     runtime->xefgSwapChainD3D12GetInitializationParameters =
         +[](xefg_swapchain_handle_t handle, xefg_swapchain_d3d12_init_params_t* out) {
-          *out = reinterpret_cast<Mock*>(handle)->initialization;
-          return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+          const auto& m = *reinterpret_cast<Mock*>(handle);
+          if (m.initialization_readback_result >= 0) {
+            *out = m.initialization;
+          }
+          return m.initialization_readback_result;
         };
     runtime->xefgSwapChainD3D12GetSwapChainPtr = +[](xefg_swapchain_handle_t handle, REFIID, void** out) {
       reinterpret_cast<Mock*>(handle)->proxy.Give(out);
@@ -260,6 +305,16 @@ struct Mock {
       auto& m = *reinterpret_cast<Mock*>(handle);
       if (enabled == 0 && m.fail_disable) return XEFG_SWAPCHAIN_RESULT_ERROR_WRONG_CALL_ORDER;
       m.enabled = enabled != 0;
+      return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    };
+    runtime->xefgSwapChainSetNumInterpolatedFrames = +[](xefg_swapchain_handle_t handle, uint32_t count) {
+      auto& m = *reinterpret_cast<Mock*>(handle);
+      m.interpolation_requests.push_back(count);
+      if (count == 0 || count > m.initialization.maxInterpolatedFrames
+          || (m.fixed_interpolation_capacity && count != m.initialization.maxInterpolatedFrames)) {
+        return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+      }
+      m.sdk_interpolations = count;
       return XEFG_SWAPCHAIN_RESULT_SUCCESS;
     };
     runtime->xefgSwapChainD3D12TagFrameResource =
@@ -301,11 +356,12 @@ struct Mock {
     };
   }
 
-  xefg_swapchain_result_t Initialize(sdk::Window* window) {
+  xefg_swapchain_result_t Initialize(sdk::Window* window, const sdk::Settings& settings = {},
+                                   uint32_t maximum_interpolations = 0) {
     return window->Initialize({.runtime = runtime, .queue = queue.As<ID3D12CommandQueue>(),
         .factory = proxy.As<IDXGIFactory2>(), .window = reinterpret_cast<HWND>(this),
         .description = {.Width = 20, .Height = 10, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .BufferCount = 1},
-        .ui_mode = XEFG_SWAPCHAIN_UI_MODE_AUTO});
+        .maximum_interpolations = maximum_interpolations, .ui_mode = XEFG_SWAPCHAIN_UI_MODE_AUTO, .settings = settings});
   }
 
   backend::WindowFrameDx12 Frame(uint64_t sequence) {
@@ -332,14 +388,98 @@ struct Mock {
 };
 
 template <typename Check>
+void CheckPhysicalOutputRebinding(Check check) {
+  namespace staged = backend::standalone_xefg_output;
+  struct Fixture : Mock {
+    Com display{this}, physical{this}, stage{this};
+    sdk::ComPtr<IDXGIFactory2> stage_parent;
+    DXGI_SWAP_CHAIN_DESC1 physical_description{};
+    ID3D12CommandQueue* display_queue_seen = nullptr;
+    unsigned creates = 0;
+    unsigned wraps = 0;
+  };
+  auto fixture = std::make_shared<Fixture>();
+  fixture->device.Set(7, +[](Mock::Com*) -> UINT { return 1; });
+  fixture->device.Set(8, +[](Mock::Com* self, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void** out) -> HRESULT {
+    return static_cast<Fixture*>(self->mock)->display.Give(out);
+  });
+  fixture->display.Set(7, +[](Mock::Com* self, REFIID, void** out) -> HRESULT {
+    return self->mock->device.Give(out);
+  });
+  fixture->physical.Set(18, +[](Mock::Com* self, DXGI_SWAP_CHAIN_DESC1* out) -> HRESULT {
+    *out = static_cast<Fixture*>(self->mock)->physical_description;
+    return S_OK;
+  });
+  const auto create = +[](IDXGIFactory2*, IUnknown* queue, HWND, const DXGI_SWAP_CHAIN_DESC1* desc,
+                          const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1** out) noexcept -> HRESULT {
+    auto& fixture = *static_cast<Fixture*>(reinterpret_cast<Mock::Com*>(queue)->mock);
+    ++fixture.creates;
+    fixture.physical_description = *desc;
+    return fixture.physical.Give(reinterpret_cast<void**>(out));
+  };
+  const auto wrap = +[](IDXGISwapChain4*, IDXGIFactory2* parent, ID3D12CommandQueue*, ID3D12CommandQueue* display,
+                        void* context, IDXGISwapChain1** out) noexcept -> HRESULT {
+    auto& fixture = *static_cast<Fixture*>(context);
+    ++fixture.wraps;
+    fixture.stage_parent = parent;
+    fixture.display_queue_seen = display;
+    return fixture.stage.Give(reinterpret_cast<void**>(out));
+  };
+  const HWND hwnd = reinterpret_cast<HWND>(fixture.get());
+  const auto retained = std::make_shared<staged::PhysicalOutput>();
+  const DXGI_SWAP_CHAIN_DESC1 desc{.Width = 20, .Height = 10, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+      .SampleDesc = {1, 0}, .BufferCount = 2, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
+      .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+  const auto create_factory = [&] {
+    sdk::ComPtr<staged::Factory> factory;
+    factory.Attach(new staged::Factory(hwnd, fixture->proxy.As<IDXGIFactory2>(), nullptr,
+        fixture->device.As<ID3D12Device>(), create, wrap, fixture, nullptr, false, retained));
+    return factory;
+  };
+  const auto open = [&](staged::Factory* factory, const DXGI_SWAP_CHAIN_DESC1& description, IDXGISwapChain1** chain) {
+    return factory->CreateSwapChainForHwnd(fixture->queue.As<ID3D12CommandQueue>(), hwnd, &description, nullptr, nullptr, chain);
+  };
+  auto first = create_factory();
+  sdk::ComPtr<IDXGISwapChain1> stage;
+  check(open(first.Get(), desc, &stage) == S_OK && first->Attached()
+            && retained->Chain() == fixture->physical.As<IDXGISwapChain4>()
+            && fixture->display_queue_seen == fixture->display.As<ID3D12CommandQueue>(),
+        "the first presenter retains the real chain and the display queue used to create it");
+  first.Reset();
+  auto early = create_factory();
+  sdk::ComPtr<IDXGISwapChain1> other;
+  check(open(early.Get(), desc, &other) == DXGI_ERROR_INVALID_CALL && other == nullptr
+            && fixture->creates == 1 && fixture->wraps == 1,
+        "a second generation cannot wrap the chain while the first staging presenter holds its factory");
+  early.Reset();
+  stage.Reset();
+  fixture->stage_parent.Reset();
+  auto changed = create_factory();
+  auto changed_desc = desc;
+  ++changed_desc.Width;
+  check(open(changed.Get(), changed_desc, &other) == DXGI_ERROR_INVALID_CALL && other == nullptr
+            && fixture->creates == 1,
+        "a changed output description does not cause a second physical creation");
+  changed.Reset();
+  auto second = create_factory();
+  check(open(second.Get(), desc, &stage) == S_OK && second->Attached()
+            && retained->Chain() == fixture->physical.As<IDXGISwapChain4>() && fixture->creates == 1
+            && fixture->wraps == 2 && fixture->display_queue_seen == fixture->display.As<ID3D12CommandQueue>(),
+        "the new presenter binds the original physical chain on its original display queue after retirement");
+  stage.Reset();
+  fixture->stage_parent.Reset();
+}
+
+template <typename Check>
 void Run(Check check) {
+  CheckPhysicalOutputRebinding(check);
   Mock mock;
   auto owner = std::make_unique<adapter::Owner>();
   owner->options = {.resolve = &Mock::Resolve, .context = &mock};
-  const bool initialized = mock.Initialize(&owner->window) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  const bool initialized = mock.Initialize(owner->window.get()) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
   check(initialized, "XeFG mock owner initializes");
   if (!initialized) return;
-  auto* proxy = owner->window.SwapChain();
+  auto* proxy = owner->window->SwapChain();
   check(mock.fixed_buffer_count == 1 && backend::SupportsResizeBufferCount(proxy, 0)
             && backend::SupportsResizeBufferCount(proxy, 1) && !backend::SupportsResizeBufferCount(proxy, 2),
         "the Intel presenting owner preserves its actual buffer count across resize");
@@ -485,7 +625,20 @@ void Run(Check check) {
   check(adapter::EndResize(context, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) == backend::WindowResult::READY,
         "the base becomes available once the physical color space is restored");
 
-  sdk::ComPtr<IDXGISwapChain4> outstanding = owner->window.SwapChain();
+  Mock::Com physical{&mock};
+  physical.Set(32, +[](Mock::Com* self, UINT* latency) -> HRESULT {
+    if (self->refs == 0) return DXGI_ERROR_INVALID_CALL;
+    *latency = 2;
+    return S_OK;
+  });
+  sdk::ComPtr<IDXGISwapChain2> staged_owner;
+  staged_owner.Attach(physical.As<IDXGISwapChain2>());
+  mock.latency_chain = staged_owner.Get();
+  sdk::ComPtr<IDXGISwapChain4> outstanding = owner->window->SwapChain();
+  auto application_latency = backend::TakeXeFGApplicationLatencyChain(outstanding.Get());
+  check(application_latency.Get() == staged_owner.Get() && physical.refs == 2
+            && backend::TakeXeFGApplicationLatencyChain(outstanding.Get()) == nullptr,
+        "frontend takes one reference to the original physical latency target");
   const std::weak_ptr<sdk::Runtime> runtime = mock.runtime;
   mock.runtime.reset();
   owner.release();
@@ -497,6 +650,12 @@ void Run(Check check) {
   outstanding.Reset();
   check(adapter::TryDestroy(context) && mock.fg_destroys == 1 && mock.ll_destroys == 1 && runtime.expired(),
         "returning proxy refs permits remaining retirement without destroying FG twice");
+  staged_owner.Reset();
+  UINT latency = 0;
+  check(physical.refs == 1 && application_latency->GetMaximumFrameLatency(&latency) == S_OK && latency == 2,
+        "frontend can still control the original physical chain after the old owners retire");
+  application_latency.Reset();
+  check(physical.refs == 0, "frontend releases the last reference to the physical chain");
 
   Mock failed_init;
   void* retired = nullptr;
@@ -508,7 +667,7 @@ void Run(Check check) {
     }, .context = &retired};
   failed_init.color_space = DXGI_ERROR_INVALID_CALL;
   sdk::ComPtr<IDXGISwapChain4> initialization_reference = failed_init.proxy.As<IDXGISwapChain4>();
-  const auto failure = failed_init.Initialize(&initializing->window);
+  const auto failure = failed_init.Initialize(initializing->window.get());
   const auto failed_owner = initializing.release();
   check(failure == XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED && !adapter::TryDestroy(failed_owner)
             && retired == failed_owner && failed_init.ll_destroys == 0,
@@ -599,5 +758,222 @@ void Run(Check check) {
   composition.present = S_OK;
   check(occluded && accept_ui(17) && ui_receipt.ui_state_result == XEFG_SWAPCHAIN_RESULT_SUCCESS,
         "a nonaccepted Present reestablishes UI state on the next new preparation");
+
+  const auto prepare_base = [&](Mock* fixture, adapter::Owner* active_owner, uint64_t sequence) {
+    const auto source = fixture->Frame(sequence);
+    return adapter::Prepare(active_owner, &source, &receipt) == backend::WindowResult::READY;
+  };
+  const auto accept_base = [&](Mock* fixture, adapter::Owner* active_owner, uint64_t sequence) {
+    return prepare_base(fixture, active_owner, sequence) && adapter::Present(active_owner, 0, 0, &receipt) == S_OK;
+  };
+
+  struct InitializationObservation {
+    std::optional<sdk::InitializationCapacity> capacity;
+    std::optional<xefg_swapchain_result_t> result;
+    bool rebind = false;
+  };
+  const auto observe_initialization = [](Mock* fixture, InitializationObservation* observation, uint32_t count = 3) {
+    const DXGI_SWAP_CHAIN_DESC1 description{
+        .Width = 20, .Height = 10, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .BufferCount = 1};
+    const backend::CreateWindowDx12 input{
+        .queue = fixture->queue.As<ID3D12CommandQueue>(), .factory = fixture->factory.As<IDXGIFactory2>(),
+        .window = reinterpret_cast<HWND>(fixture), .description = &description};
+    const adapter::Options options{
+        .context = observation, .settings = {.interpolations = count},
+        .observe_initialization = +[](const sdk::InitializationCapacity& capacity, xefg_swapchain_result_t result,
+                                       bool rebind, void* context) noexcept {
+          *static_cast<InitializationObservation*>(context) = {.capacity = capacity, .result = result, .rebind = rebind};
+        }};
+    void* context = nullptr;
+    sdk::ComPtr<IDXGISwapChain4> output;
+    const auto result = adapter::Create(&input, options, &context, output.GetAddressOf(), nullptr, nullptr, fixture->runtime);
+    output.Reset();
+    adapter::TryDestroy(context);
+    return result;
+  };
+
+  Mock rejected_capacity;
+  rejected_capacity.max_supported_interpolations = 3;
+  rejected_capacity.format_max_interpolations = 2;
+  rejected_capacity.swap_chain_init_result = XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+  InitializationObservation rejected_attempt;
+  check(observe_initialization(&rejected_capacity, &rejected_attempt) == backend::WindowResult::FAILED
+            && rejected_attempt.capacity.has_value() && !rejected_attempt.rebind
+            && rejected_attempt.capacity->requested_interpolations == 3 && rejected_attempt.capacity->device_max == 3u
+            && rejected_attempt.capacity->format_query_result == XEFG_SWAPCHAIN_RESULT_SUCCESS
+            && rejected_attempt.capacity->format_max == 2u && rejected_attempt.capacity->submitted_max == 2u
+            && rejected_attempt.capacity->swap_chain_result == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT
+            && rejected_attempt.result == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT
+            && !rejected_attempt.capacity->readback_result && !rejected_attempt.capacity->initialized_max
+            && !rejected_attempt.capacity->post_init_device_max && !rejected_attempt.capacity->applied_interpolations
+            && rejected_capacity.fg_destroys == 1,
+        "the initial capacity observer reports the format-capped request and a separately rejected swap chain init");
+
+  Mock failed_readback;
+  failed_readback.max_supported_interpolations = 3;
+  failed_readback.initialization_readback_result = XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+  InitializationObservation readback_attempt;
+  check(observe_initialization(&failed_readback, &readback_attempt, 2) == backend::WindowResult::FAILED
+            && readback_attempt.capacity.has_value()
+            && readback_attempt.capacity->swap_chain_result == XEFG_SWAPCHAIN_RESULT_SUCCESS
+            && readback_attempt.capacity->readback_result == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT
+            && !readback_attempt.capacity->initialized_max && !readback_attempt.capacity->applied_interpolations
+            && failed_readback.initialized_interpolations == std::vector{3u},
+        "a failed initialization readback has its own result and reports no initialized or applied count");
+
+  Mock limited_capacity;
+  InitializationObservation limited_attempt;
+  check(observe_initialization(&limited_capacity, &limited_attempt) == backend::WindowResult::READY
+            && limited_attempt.capacity.has_value() && !limited_attempt.rebind
+            && limited_attempt.capacity->requested_interpolations == 3 && limited_attempt.capacity->device_max == 1u
+            && limited_attempt.capacity->format_max == 1u && limited_attempt.capacity->submitted_max == 1u
+            && limited_attempt.capacity->swap_chain_result == XEFG_SWAPCHAIN_RESULT_SUCCESS
+            && limited_attempt.capacity->readback_result == XEFG_SWAPCHAIN_RESULT_SUCCESS
+            && limited_attempt.capacity->initialized_max == 1u && limited_attempt.capacity->post_init_device_max == 1u
+            && limited_attempt.capacity->applied_interpolations == 1u,
+        "the initial capacity observer retains a requested 4x alongside the initialized and applied 2x");
+
+  Mock fixed_capacity;
+  fixed_capacity.max_supported_interpolations = 3;
+  fixed_capacity.fixed_interpolation_capacity = true;
+  InitializationObservation fixed_attempt;
+  check(observe_initialization(&fixed_capacity, &fixed_attempt, 2) == backend::WindowResult::READY
+            && fixed_attempt.capacity.has_value() && fixed_attempt.capacity->initialized_max == 2u
+            && fixed_attempt.capacity->applied_interpolations == 2u
+            && fixed_capacity.initialized_interpolations == std::vector{3u, 2u}
+            && fixed_capacity.interpolation_requests == std::vector{2u}
+            && fixed_capacity.fg_destroys == 2 && fixed_capacity.ll_destroys == 2,
+        "the same runtime starts 3x at exact capacity after its wider context refuses the 3x setter");
+
+  Mock mfg;
+  mfg.max_supported_interpolations = 3;
+  adapter::Owner mfg_owner;
+  mfg_owner.options = {.resolve = &Mock::Resolve, .context = &mfg};
+  const bool mfg_ready = mfg.Initialize(mfg_owner.window.get(), {.interpolations = 2}) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  check(mfg_ready, "a 3x request initializes on a device that supports three interpolations");
+  if (!mfg_ready) return;
+  const auto* direct_proxy = mfg_owner.window->SwapChain();
+  const auto initial_selection = adapter::QueryDiagnostics(&mfg_owner).settings;
+  check(direct_proxy == mfg.proxy.As<IDXGISwapChain4>() && mfg.initialization_factory == mfg.proxy.As<IDXGIFactory2>()
+            && initial_selection.device_max_interpolations == 3 && initial_selection.initialized_max_interpolations == 3
+            && initial_selection.requested.interpolations == 2 && initial_selection.applied_interpolations == 2
+            && initial_selection.interpolation_state == sdk::SettingState::APPLIED
+            && mfg.interpolation_requests == std::vector{2u},
+        "the direct XeFG proxy is initialized for three interpolations and receives two for 3x");
+
+  check(accept_base(&mfg, &mfg_owner, 1) && receipt.reset_to_scratch && !receipt.generation_scheduled
+            && accept_base(&mfg, &mfg_owner, 2) && receipt.generation_scheduled,
+        "3x primes with one base and allows generation on the following pair");
+  const auto three_x = adapter::QueryDiagnostics(&mfg_owner);
+  backend::WindowStatusDx12 mfg_status;
+  adapter::Query(&mfg_owner, &mfg_status);
+  check(three_x.submission.present_status_valid && three_x.submission.sdk_present.framesPresented == 3
+            && three_x.settings.last_sdk_count_valid && three_x.settings.last_sdk_interpolations == 2
+            && three_x.settings.last_sdk_present_id == 2 && three_x.sdk_frames_queued == 4
+            && mfg.bound_ids == std::vector{1u, 2u} && mfg.present_calls == 2 && mfg.status_calls == 2
+            && mfg_status.accepted_app_presents == 2 && mfg_status.generated_dispatches == 2,
+        "3x submits one proxy Present per base and attributes two SDK interpolations to the second ID");
+
+  check(prepare_base(&mfg, &mfg_owner, 3), "a 3x base is prepared before requesting 4x");
+  const auto waiting = adapter::ApplySettings(&mfg_owner, {.interpolations = 3});
+  check(waiting.interpolation_state == sdk::SettingState::WAITING && waiting.requested.interpolations == 3
+            && waiting.applied_interpolations == 2 && mfg.interpolation_requests == std::vector{2u}
+            && adapter::Present(&mfg_owner, 0, 0, &receipt) == S_OK && receipt.generation_scheduled
+            && adapter::QueryDiagnostics(&mfg_owner).settings.last_sdk_interpolations == 2,
+        "the pending 3x base completes at its applied count before the waiting 4x request reaches the SDK");
+  const auto four_x_selected = adapter::ApplySettings(&mfg_owner, {.interpolations = 3});
+  check(four_x_selected.interpolation_state == sdk::SettingState::APPLIED && four_x_selected.applied_interpolations == 3
+            && !four_x_selected.last_sdk_count_valid && mfg.interpolation_requests == std::vector{2u, 3u}
+            && mfg_owner.window->SwapChain() == direct_proxy,
+        "the inter-frame switch applies three interpolations on the same proxy and clears the prior SDK count");
+  check(accept_base(&mfg, &mfg_owner, 4) && receipt.reset_to_scratch && !receipt.generation_scheduled
+            && accept_base(&mfg, &mfg_owner, 5) && receipt.generation_scheduled,
+        "4x warms history after the switch and resumes generation on the following pair");
+  const auto four_x = adapter::QueryDiagnostics(&mfg_owner);
+  adapter::Query(&mfg_owner, &mfg_status);
+  check(four_x.submission.present_status_valid && four_x.submission.sdk_present.framesPresented == 4
+            && four_x.settings.last_sdk_count_valid && four_x.settings.last_sdk_interpolations == 3
+            && four_x.settings.last_sdk_present_id == 5 && four_x.sdk_frames_queued == 12
+            && mfg.present_calls == 5 && mfg.status_calls == 5
+            && mfg_status.accepted_app_presents == 5 && mfg_status.generated_dispatches == 7
+            && !mfg_status.display_statistics_valid,
+        "4x accounts for three SDK interpolations on one proxy Present while DXGI display statistics are unavailable");
+
+  mfg.reported_frames = 3;
+  mfg.display_statistics = DXGI_FRAME_STATISTICS{.PresentCount = 19};
+  const bool partial = accept_base(&mfg, &mfg_owner, 6);
+  const auto partial_report = adapter::QueryDiagnostics(&mfg_owner);
+  adapter::Query(&mfg_owner, &mfg_status);
+  check(partial && partial_report.settings.requested.interpolations == 3
+            && partial_report.settings.applied_interpolations == 3 && partial_report.settings.last_sdk_count_valid
+            && partial_report.settings.last_sdk_interpolations == 2 && partial_report.sdk_frames_queued == 15
+            && mfg_status.generated_dispatches == 9 && mfg_status.display_statistics_valid
+            && mfg_status.display_statistics.PresentCount == 19,
+        "a partial SDK report stays separate from both the requested 4x count and the independent DXGI statistic");
+
+  mfg.reported_frames.reset();
+  const auto three_x_selected = adapter::ApplySettings(&mfg_owner, {.interpolations = 2});
+  check(three_x_selected.interpolation_state == sdk::SettingState::APPLIED && three_x_selected.applied_interpolations == 2
+            && mfg.interpolation_requests == std::vector{2u, 3u, 2u} && mfg_owner.window->SwapChain() == direct_proxy
+            && accept_base(&mfg, &mfg_owner, 7) && receipt.reset_to_scratch && !receipt.generation_scheduled
+            && accept_base(&mfg, &mfg_owner, 8) && receipt.generation_scheduled
+            && adapter::QueryDiagnostics(&mfg_owner).settings.last_sdk_interpolations == 2,
+        "switching back to 3x restores two reported interpolations after warming the same proxy");
+
+  Mock limited;
+  adapter::Owner limited_owner;
+  limited_owner.options = {.resolve = &Mock::Resolve, .context = &limited};
+  const bool limited_ready = limited.Initialize(limited_owner.window.get(), {.interpolations = 3}) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  check(limited_ready, "a saved 4x request can initialize on a device limited to 2x");
+  if (!limited_ready) return;
+  const auto fallback = adapter::QueryDiagnostics(&limited_owner).settings;
+  check(fallback.device_max_interpolations == 1 && fallback.initialized_max_interpolations == 1
+            && fallback.requested.interpolations == 3 && fallback.applied_interpolations == 1
+            && fallback.interpolation_state == sdk::SettingState::UNSUPPORTED,
+        "the limited device preserves the unsupported 4x request and applies 2x");
+  const auto unsupported = adapter::ApplySettings(&limited_owner, {.interpolations = 2});
+  check(unsupported.interpolation_state == sdk::SettingState::UNSUPPORTED && unsupported.requested.interpolations == 2
+            && unsupported.applied_interpolations == 1 && limited.interpolation_requests.empty()
+            && accept_base(&limited, &limited_owner, 1) && receipt.reset_to_scratch && !receipt.generation_scheduled
+            && accept_base(&limited, &limited_owner, 2) && receipt.generation_scheduled
+            && adapter::QueryDiagnostics(&limited_owner).settings.last_sdk_interpolations == 1,
+        "a live unsupported 3x request leaves the limited proxy reporting one interpolation on a steady 2x pair");
+
+  Mock smaller_context;
+  smaller_context.max_supported_interpolations = 3;
+  adapter::Owner active_owner;
+  active_owner.options = {.resolve = &Mock::Resolve, .context = &smaller_context};
+  const bool active_ready = smaller_context.Initialize(active_owner.window.get(), {}, 1) == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  check(active_ready, "a live context can have less capacity than its device");
+  if (!active_ready) return;
+  check(accept_base(&smaller_context, &active_owner, 1) && accept_base(&smaller_context, &active_owner, 2)
+            && receipt.generation_scheduled && prepare_base(&smaller_context, &active_owner, 3),
+        "2x is generating before the request and already has a prepared base");
+  const auto needs_new = adapter::ApplySettings(&active_owner, {.interpolations = 2});
+  check(needs_new.interpolation_state == sdk::SettingState::RECREATE_REQUIRED
+            && needs_new.applied_interpolations == 1 && smaller_context.interpolation_requests.empty()
+            && adapter::Present(&active_owner, 0, 0, &receipt) == S_OK && receipt.generation_scheduled,
+        "the source prepared before the capacity request can finish at its original count");
+
+  const auto previous_tags = smaller_context.tags.size();
+  const auto submit_warming = [&](uint64_t sequence) {
+    const auto source = smaller_context.Frame(sequence);
+    const auto prepared = adapter::Prepare(&active_owner, &source, &receipt);
+    const auto presented = adapter::Present(&active_owner, 0, 0, &receipt);
+    return prepared == backend::WindowResult::WARMING && presented == S_OK && !receipt.generation_scheduled;
+  };
+  const bool three_x_base = submit_warming(4);
+  const auto needs_larger = adapter::ApplySettings(&active_owner, {.interpolations = 3});
+  const bool four_x_base = submit_warming(5);
+  check(three_x_base && four_x_base && needs_larger.interpolation_state == sdk::SettingState::RECREATE_REQUIRED
+            && smaller_context.tags.size() == previous_tags && !smaller_context.enabled
+            && smaller_context.present_calls == 5 && smaller_context.fg_destroys == 0,
+        "sources after a 3x or 4x rebuild request submit one base each without tagging old FG");
+  const auto use_current = adapter::ApplySettings(&active_owner, {});
+  check(use_current.interpolation_state == sdk::SettingState::APPLIED
+            && accept_base(&smaller_context, &active_owner, 6) && receipt.reset_to_scratch && !receipt.generation_scheduled
+            && accept_base(&smaller_context, &active_owner, 7) && receipt.generation_scheduled
+            && smaller_context.present_calls == 7,
+        "returning within the current context capacity warms from a fresh base before generating");
 }
 }  // namespace standalone_xefg_owner_cases

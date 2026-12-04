@@ -188,25 +188,25 @@ class StandaloneDepthDx11 {
   [[nodiscard]] Lease Capture(ID3D11Device* device11, ID3D11DeviceContext* context11,
                               ID3D12Device* device12, ID3D12CommandQueue* queue12,
                               ID3D11Texture2D* depth, uint64_t epoch, uint64_t sequence,
-                              ID3D11Texture2D* motion = nullptr) {
+                              ID3D11Texture2D* motion = nullptr, bool keep_motion_on_invalid_depth = false) {
     using Microsoft::WRL::ComPtr;
     if (device11 == nullptr || context11 == nullptr || device12 == nullptr || queue12 == nullptr
-        || (depth == nullptr && motion == nullptr) || (depth != nullptr && shader_.empty()) || epoch == 0 || sequence == 0
+        || (depth == nullptr && motion == nullptr) || epoch == 0 || sequence == 0
         || context11->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return {};
     PollRetired(context11);
 
     D3D11_TEXTURE2D_DESC desc{};
     if (depth != nullptr) {
       depth->GetDesc(&desc);
-      if (desc.SampleDesc.Count != 1 || desc.ArraySize != 1 || desc.MipLevels != 1) return {};
     }
-    const bool depth_stencil = (desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0;
-    DXGI_FORMAT stage_format;
-    DXGI_FORMAT srv_format;
+    bool invalid_depth = depth != nullptr && (shader_.empty() || desc.SampleDesc.Count != 1
+        || desc.ArraySize != 1 || desc.MipLevels != 1);
+    bool depth_stencil = (desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0;
+    DXGI_FORMAT stage_format = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT srv_format = DXGI_FORMAT_UNKNOWN;
     switch (desc.Format) {
       case DXGI_FORMAT_UNKNOWN:
-        if (depth != nullptr) return {};
-        stage_format = srv_format = DXGI_FORMAT_UNKNOWN;
+        invalid_depth |= depth != nullptr;
         break;
       case DXGI_FORMAT_D32_FLOAT:
       case DXGI_FORMAT_R32_TYPELESS:
@@ -231,10 +231,10 @@ class StandaloneDepthDx11 {
       case DXGI_FORMAT_R32_FLOAT:
       case DXGI_FORMAT_R16_FLOAT:
       case DXGI_FORMAT_R16_UNORM:
-        if (depth_stencil) return {};
+        invalid_depth |= depth_stencil;
         stage_format = srv_format = desc.Format;
         break;
-      default: return {};
+      default: invalid_depth = true; break;
     }
 
     const auto same_device = [this](IUnknown* left, IUnknown* right) {
@@ -250,6 +250,13 @@ class StandaloneDepthDx11 {
       ComPtr<ID3D11Device> depth_device;
       depth->GetDevice(&depth_device);
       if (!same_device(depth_device.Get(), device11)) return {};
+    }
+    if (invalid_depth) {
+      if (!keep_motion_on_invalid_depth || motion == nullptr) return {};
+      depth = nullptr;
+      desc = {};
+      depth_stencil = false;
+      stage_format = srv_format = DXGI_FORMAT_UNKNOWN;
     }
 
     std::shared_ptr<DepthSlotDx11>* reusable = nullptr;
@@ -321,18 +328,30 @@ class StandaloneDepthDx11 {
       const D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{
           .Format = srv_format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = {.MipLevels = 1}};
       if (FAILED(context11->QueryInterface(IID_PPV_ARGS(&next->context11)))) return {};
-      if (depth != nullptr
-          && (FAILED(device11->CreateComputeShader(shader_.data(), shader_.size(), nullptr, &next->shader11))
-              || FAILED(device11->CreateTexture2D(&stage_desc, nullptr, &next->stage))
-              || FAILED(device11->CreateShaderResourceView(next->stage.Get(), &srv_desc, &next->stage_srv)))) return {};
-
       const D3D11_TEXTURE2D_DESC shared_desc{
           .Width = desc.Width, .Height = desc.Height, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_R32_FLOAT,
           .SampleDesc = {.Count = 1}, .Usage = D3D11_USAGE_DEFAULT,
           .BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE,
           .MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED};
-      if (depth != nullptr && (FAILED(open_shared_texture(shared_desc, &next->shared11, &next->shared12))
-          || FAILED(device11->CreateUnorderedAccessView(next->shared11.Get(), nullptr, &next->shared_uav)))) return {};
+      if (depth != nullptr
+          && (FAILED(device11->CreateComputeShader(shader_.data(), shader_.size(), nullptr, &next->shader11))
+              || FAILED(device11->CreateTexture2D(&stage_desc, nullptr, &next->stage))
+              || FAILED(device11->CreateShaderResourceView(next->stage.Get(), &srv_desc, &next->stage_srv))
+              || FAILED(open_shared_texture(shared_desc, &next->shared11, &next->shared12))
+              || FAILED(device11->CreateUnorderedAccessView(next->shared11.Get(), nullptr, &next->shared_uav)))) {
+        if (!keep_motion_on_invalid_depth || motion == nullptr) return {};
+        // No D11 commands or fence values were issued for the failed depth setup.
+        depth = nullptr;
+        next->width = next->height = 0;
+        next->stage_format = DXGI_FORMAT_UNKNOWN;
+        next->depth_stencil = false;
+        next->shader11.Reset();
+        next->stage.Reset();
+        next->stage_srv.Reset();
+        next->shared11.Reset();
+        next->shared12.Reset();
+        next->shared_uav.Reset();
+      }
 
       ComPtr<ID3D11Device5> device11_fence;
       HANDLE handle = nullptr;

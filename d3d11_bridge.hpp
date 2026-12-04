@@ -178,6 +178,7 @@ struct Bridge {
   ID3D12Device* proxy12 = nullptr;
   ID3D12Device* device12 = nullptr;
   ID3D12CommandQueue* queue = nullptr;
+  temporal_backend::standalone_xefg_output::BridgeCopyOrder xefg_copy_order;
   BridgeSlot ring[kBridgeRing];
   // `in` orders the D3D11 inputs. `done` orders D3D11 consumption, reuse
   // and retirement. Only the D3D12 queue signals `done`. `out` is the CPU
@@ -1072,6 +1073,7 @@ inline void ReleaseBridgeObjects() {
     slot.value = 0;
   }
   bridge.fence_guide.Reset();
+  bridge.xefg_copy_order.SetQueue(nullptr);
   ReleaseCom(bridge.queue);
   ReleaseCom(bridge.fence_in11);
   ReleaseCom(bridge.fence_done11);
@@ -1168,6 +1170,51 @@ inline void STDMETHODCALLTYPE HookedBridgeCopyRegion(ID3D11DeviceContext* contex
   }
 }
 
+inline HRESULT CreatePrivateBridgeDevice(IDXGIAdapter* adapter, ID3D12Device** device,
+                                         bool* independent) {
+  using namespace renodx::utils::directx;
+  *independent = false;
+
+  if (pD3D12GetInterface != nullptr) {
+    // Public CLSID_D3D12DeviceFactory from d3d12.h; no separate D3D12Core.
+    constexpr GUID kDeviceFactory{0x114863bf, 0xc386, 0x4aee, {0xb3, 0x9d, 0x8f, 0x0b, 0xbb, 0x06, 0x29, 0x55}};
+    ID3D12DeviceFactory* factory = nullptr;
+    HRESULT hr = pD3D12GetInterface(kDeviceFactory, IID_PPV_ARGS(&factory));
+    if (SUCCEEDED(hr)) {
+      if (factory == nullptr) return E_UNEXPECTED;
+      hr = factory->SetFlags(D3D12_DEVICE_FACTORY_FLAG_DISALLOW_STORING_NEW_DEVICE_AS_SINGLETON);
+      if (SUCCEEDED(hr)) {
+        hr = factory->CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(device));
+        if (hr == DXGI_ERROR_UNSUPPORTED || hr == E_INVALIDARG) {
+          hr = factory->CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device));
+        }
+        factory->Release();
+        if (SUCCEEDED(hr)) {
+          *independent = true;
+          return hr;
+        }
+        // With these flags this means the driver cannot create independent devices.
+        if (hr != DXGI_ERROR_UNSUPPORTED && hr != DXGI_ERROR_ALREADY_EXISTS) return hr;
+      } else {
+        factory->Release();
+        if (hr != E_NOTIMPL && hr != DXGI_ERROR_UNSUPPORTED) return hr;
+      }
+    } else if (hr != E_NOINTERFACE && hr != CLASS_E_CLASSNOTAVAILABLE
+               && hr != E_NOTIMPL && hr != DXGI_ERROR_UNSUPPORTED) {
+      return hr;
+    }
+  }
+
+  // Older runtimes or drivers keep the previous bridge path.
+  bridge_creating_device = true;
+  HRESULT hr = pD3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(device));
+  if (FAILED(hr)) {
+    hr = pD3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device));
+  }
+  bridge_creating_device = false;
+  return hr;
+}
+
 // Called from the game's D3D11 evaluate, outside every lock: the bring-up
 // loads DLLs (d3d12.dll, the NR runtime) and takes the Detours transaction.
 // One thread brings the bridge up; any other evaluate meanwhile declines.
@@ -1200,6 +1247,7 @@ inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context, bool need_nr
   }
   HRESULT hr = S_OK;
   IDXGIAdapter* adapter = nullptr;
+  bool independent_device = false;
   const char* step = [&]() -> const char* {
     ID3D11DeviceContext* native = context;
     renodx::utils::directx::NativeFromReShadeProxy(&native);
@@ -1226,15 +1274,8 @@ inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context, bool need_nr
       return "d3d12.dll";
     }
     ID3D12Device* created = nullptr;
-    bridge_creating_device = true;
-    hr = renodx::utils::directx::pD3D12CreateDevice(
-        adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&created));
-    if (FAILED(hr)) {
-      hr = renodx::utils::directx::pD3D12CreateDevice(
-          adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&created));
-    }
-    bridge_creating_device = false;
-    if (FAILED(hr) || created == nullptr) return "D3D12CreateDevice";
+    hr = CreatePrivateBridgeDevice(adapter, &created, &independent_device);
+    if (FAILED(hr) || created == nullptr) return "private D3D12 device creation";
     bridge.proxy12 = created;
     bridge.device12 = created;
     renodx::utils::directx::NativeFromReShadeProxy(&bridge.device12);
@@ -1402,6 +1443,7 @@ inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context, bool need_nr
   bridge_device11_identity.store(
       renodx::utils::directx::NativeIdentity(bridge.device11_base),
       std::memory_order_release);
+  bridge.xefg_copy_order.SetQueue(bridge.queue);
   bridge_device_live.store(true, std::memory_order_release);
   bridge_ever_live.store(true, std::memory_order_relaxed);
   bridge_adaptive_device_generation.fetch_add(1, std::memory_order_relaxed);
@@ -1409,6 +1451,7 @@ inline NrDeclineReason EnsureBridgeUp(ID3D11DeviceContext* context, bool need_nr
   Log(reshade::log::level::info,
       "D3D11 bridge up: a private Direct3D 12 device on "
           + NarrowPath(adapter_desc.Description)
+          + (independent_device ? " (independent factory)" : " (legacy device creation)")
           + ", a " + std::to_string(kBridgeRing)
           + "-deep submission ring, a 500 ms watchdog, depth conversion "
           + (depth_conversion ? "available" : "UNAVAILABLE (depth-stencil"
@@ -2155,7 +2198,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       ID3D12Resource* twins[bridge::kResourceKeyCount] = {
           set->color12, set->output12, set->motion12, set->depth12, set->exposure12};
       using temporal_backend::DepthPolicy;
-      const bool estimate_nr = present != nullptr && present->guide_mode == 0;
+      const bool estimation = TemporalGuideEstimationEnabled();
+      const bool estimate_nr = estimation && present != nullptr && present->guide_mode == 0;
       const bool shared_policy_source = present != nullptr && present->temporal_source_generation != 0
           && present->temporal_source_sequence != 0 && present->temporal_media_ticket.sample == 0;
       const std::optional<DepthPolicy> depth_policy = (shared_policy_source
@@ -2165,18 +2209,22 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       const bool native_depth = native_current && present->temporal_native_depth;
       const bool needs_motion = estimate_nr && !native_motion;
       const bool needs_depth = !native_depth && (estimate_nr
-          || (present != nullptr && present->guide_mode == 1 && native_motion && present->temporal_native_current));
+          || (estimation && present != nullptr && present->guide_mode == 1 && native_motion
+              && present->temporal_native_current));
       const auto color_space = (present != nullptr && present->hdr_color_space == reshade::api::color_space::hdr10_pq
           ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
           : present != nullptr && present->hdr_color_space == reshade::api::color_space::scrgb
               ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
       bool guides_recorded = false;
       if (const auto* candidate = (present != nullptr ? present->early_dx11_guides : nullptr);
-          candidate != nullptr && (present->reusable_dx11_neutral_guides || candidate->depth_policy.has_value())
+          estimation && candidate != nullptr && (present->reusable_dx11_neutral_guides || candidate->depth_policy.has_value())
           && present->early_dx11_guide_queue == bridge.queue && present->early_dx11_guide_color_space == color_space
           && candidate->context != nullptr
           && candidate->context->device == bridge.device12 && candidate->context->native != nullptr
-          && candidate->HasGuides(present->temporal_source_generation, present->temporal_source_sequence)) {
+          && candidate->HasGuides(present->temporal_source_generation, present->temporal_source_sequence)
+          && (!native_motion || candidate->motion_source == temporal_backend::MotionSourceDx12::NATIVE)
+          && (!native_depth || (candidate->native_depth && candidate->native_depth_source != 0
+                                && candidate->native_depth_source == present->temporal_native_depth_source))) {
         const auto color_desc = nr_twin->GetDesc();
         const bridge::ParameterView contract_view(parameters, twins);
         const auto contract = DeriveFeatureState(&contract_view);
@@ -2199,7 +2247,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           recorded_depth_policy = candidate->depth_policy;
         }
       }
-      if (early_guides == nullptr && present != nullptr && present->temporal_source_generation != 0
+      if (estimation && early_guides == nullptr && present != nullptr && present->temporal_source_generation != 0
           && present->temporal_source_sequence != 0
           && (present->temporal_fg_consumer || needs_motion || needs_depth)) {
         const auto color = nr_twin->GetDesc();
@@ -3004,9 +3052,8 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     return result;
   }
   if (!enabled.load()) {
-    if (!captured_camera_guides && (native_dlaa_enabled.load(std::memory_order_relaxed) != 0
-        || (standalone_xefg_frontend.load(std::memory_order_acquire) != 0
-            && independent_fg_enabled.load(std::memory_order_relaxed) != 0))
+    if (!captured_camera_guides && (EffectiveNativeDlaaEnabled()
+        || EffectiveIndependentFgEnabled())
         && sr_attempt.sequence != 0) {
       const BridgeDeviceLock device_lock(context);
       if (device_lock.OwnsSection()) {

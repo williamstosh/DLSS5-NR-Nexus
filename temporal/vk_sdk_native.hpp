@@ -92,10 +92,20 @@ inline void Unregister(VkDevice device) {
   std::erase_if(registry.queues, [&](const auto& entry) { return entry.second.device == device; });
   registry.devices.erase(device);
 }
-inline PFN_vkVoidFunction Resolve(VkDevice device, const char* name) {
+// Vulkan 1.1 devices can expose the timeline commands only through the
+// enabled KHR extension, even when the physical device supports Vulkan 1.2.
+inline PFN_vkVoidFunction ResolvePromoted(VkDevice device, PFN_vkGetDeviceProcAddr proc,
+    const char* core_name, const char* extension_name) {
+  if (proc == nullptr) return nullptr;
+  const auto core = proc(device, core_name);
+  return (core != nullptr || extension_name == nullptr ? core : proc(device, extension_name));
+}
+
+inline PFN_vkVoidFunction Resolve(VkDevice device, const char* name, const char* extension_name = nullptr) {
   std::shared_lock lock(registry.mutex);
   const auto found = registry.devices.find(device);
-  return found != registry.devices.end() ? found->second.device_proc(device, name) : nullptr;
+  if (found == registry.devices.end()) return nullptr;
+  return ResolvePromoted(device, found->second.device_proc, name, extension_name);
 }
 inline PFN_vkVoidFunction Resolve(VkPhysicalDevice physical, const char* name) {
   std::shared_lock lock(registry.mutex);
@@ -378,10 +388,22 @@ NEXUS_SDK_NATIVE(vkGetImageMemoryRequirements)
 NEXUS_SDK_NATIVE(vkGetPhysicalDeviceMemoryProperties)
 NEXUS_SDK_NATIVE(vkGetPhysicalDeviceQueueFamilyProperties)
 NEXUS_SDK_NATIVE(vkGetPhysicalDeviceSurfaceSupportKHR)
-NEXUS_SDK_NATIVE(vkGetSemaphoreCounterValue)
 NEXUS_SDK_NATIVE(vkGetSwapchainImagesKHR)
 NEXUS_SDK_NATIVE(vkResetCommandBuffer)
 NEXUS_SDK_NATIVE(vkResetCommandPool)
 NEXUS_SDK_NATIVE(vkUpdateDescriptorSets)
-NEXUS_SDK_NATIVE(vkWaitSemaphores)
 #undef NEXUS_SDK_NATIVE
+
+inline VkResult vkGetSemaphoreCounterValue(VkDevice device, VkSemaphore semaphore, uint64_t* value) {
+  namespace sdk = renodx::addons::dlss5::temporal_backend::vulkan::sdk;
+  const auto query = reinterpret_cast<PFN_vkGetSemaphoreCounterValue>(
+      sdk::Resolve(device, "vkGetSemaphoreCounterValue", "vkGetSemaphoreCounterValueKHR"));
+  return (query != nullptr ? query(device, semaphore, value) : VK_ERROR_EXTENSION_NOT_PRESENT);
+}
+
+inline VkResult vkWaitSemaphores(VkDevice device, const VkSemaphoreWaitInfo* info, uint64_t timeout) {
+  namespace sdk = renodx::addons::dlss5::temporal_backend::vulkan::sdk;
+  const auto wait = reinterpret_cast<PFN_vkWaitSemaphores>(
+      sdk::Resolve(device, "vkWaitSemaphores", "vkWaitSemaphoresKHR"));
+  return (wait != nullptr ? wait(device, info, timeout) : VK_ERROR_EXTENSION_NOT_PRESENT);
+}

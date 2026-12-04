@@ -16,6 +16,8 @@ namespace renodx::addons::dlss5::presets {
 
 inline constexpr char ADAPTIVE_RESOURCE_STRATEGY_KEY[] = "NRAdaptiveResourceStrategy";
 inline constexpr char XEFG_PRESENT_PACING_KEY[] = "NRIndependentXeFGPresentPacing";
+inline constexpr char XEFG_DX11_COPY_ORDER_KEY[] = "NRIndependentXeFGDx11CopyOrder";
+inline constexpr char XEFG_DISPLAY_QUEUE_PRIORITY_KEY[] = "NRIndependentXeFGDisplayQueuePriority";
 
 struct FieldRule {
   const char* key;
@@ -134,20 +136,21 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NRHookPoint", .label = "Hook point", .group = "Hook", .minimum = 0, .maximum = 2, .category = FieldRule::QUALITY},
       {.key = "NRIndependentFG", .label = "Independent frame generation", .group = "Hook", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRIndependentFGBackend", .label = "Independent FG engine", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
+      {.key = "NRTemporalGuideEstimation", .label = "Optical flow and depth estimation", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::EXCLUDED},
       {.key = "NRNativeDlaa", .label = "DLAA (Estimated Motion)", .group = "Quality", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
       {.key = "NRMotionEstimator", .label = "Motion estimator", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
-      {.key = "NRMissingDepthPolicy", .label = "When native depth is missing", .group = "Motion estimation", .minimum = 0, .maximum = 2, .category = FieldRule::QUALITY},
+      {.key = "NRMissingDepthPolicy", .label = "Depth estimator", .group = "Motion estimation", .minimum = 0, .maximum = 2, .category = FieldRule::QUALITY},
       {.key = "NRAmdFlowRefinement", .label = "AMD flow refinement", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
       {.key = "NRAmdAnalysisDetail", .label = "AMD analysis detail", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
       {.key = "NRAmdAnalysisSize", .label = "AMD analysis size", .group = "Motion estimation", .minimum = 0, .maximum = 4, .category = FieldRule::QUALITY},
       {.key = "NRAmdAnalysisWidth", .label = "AMD analysis width", .group = "Motion estimation", .minimum = 0, .maximum = 16384, .category = FieldRule::QUALITY},
       {.key = "NRAmdAnalysisPercent", .label = "AMD source scale", .group = "Motion estimation", .minimum = 1, .maximum = 100, .category = FieldRule::QUALITY},
-      {.key = "NRNvofPreset", .label = "NVIDIA Optical Flow preset", .group = "Motion estimation", .minimum = 0, .maximum = 2, .category = FieldRule::QUALITY},
-      {.key = "NRNvofAnalysisSize", .label = "NVIDIA Optical Flow analysis size", .group = "Motion estimation", .minimum = 0, .maximum = 4, .category = FieldRule::QUALITY},
-      {.key = "NRNvofAnalysisWidth", .label = "NVIDIA Optical Flow input width", .group = "Motion estimation", .minimum = 64, .maximum = 16384, .category = FieldRule::QUALITY},
-      {.key = "NRNvofSourcePercent", .label = "NVIDIA Optical Flow source scale", .group = "Motion estimation", .minimum = 1, .maximum = 100, .category = FieldRule::QUALITY},
-      {.key = "NRNvofOutputGrid", .label = "NVIDIA Optical Flow output grid", .group = "Motion estimation", .minimum = 1, .maximum = 4, .category = FieldRule::COMPATIBILITY},
-      {.key = "NRNvofTemporalHints", .label = "NVIDIA Optical Flow temporal hints", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
+      {.key = "NRNvofPreset", .label = "NVOF preset", .group = "Motion estimation", .minimum = 0, .maximum = 2, .category = FieldRule::QUALITY},
+      {.key = "NRNvofAnalysisSize", .label = "NVOF analysis size", .group = "Motion estimation", .minimum = 0, .maximum = 4, .category = FieldRule::QUALITY},
+      {.key = "NRNvofAnalysisWidth", .label = "NVOF input width", .group = "Motion estimation", .minimum = 64, .maximum = 16384, .category = FieldRule::QUALITY},
+      {.key = "NRNvofSourcePercent", .label = "NVOF source scale", .group = "Motion estimation", .minimum = 1, .maximum = 100, .category = FieldRule::QUALITY},
+      {.key = "NRNvofOutputGrid", .label = "NVOF output grid", .group = "Motion estimation", .minimum = 1, .maximum = 4, .category = FieldRule::COMPATIBILITY},
+      {.key = "NRNvofTemporalHints", .label = "NVOF temporal hints", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRIndependentFfxSafetyMarginMs", .label = "Pacing safety margin (ms)", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRIndependentFfxVariance", .label = "Pacing variance factor", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRIndependentFfxHybridSleep", .label = "Allow hybrid sleep", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
@@ -155,6 +158,8 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NRIndependentFfxFenceEvent", .label = "Use fence event waits", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRIndependentXeFGFrames", .label = "Intel XeSS-FG generated frames", .group = "Frame generation", .minimum = 1, .maximum = ui::independent_fg_panel::kMaxSavedXeFGInterpolations, .category = FieldRule::COMPATIBILITY},
       {.key = XEFG_PRESENT_PACING_KEY, .label = "XeSS-FG pacing (experimental)", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
+      {.key = XEFG_DX11_COPY_ORDER_KEY, .label = "DX11 copy ordering (experimental)", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
+      {.key = XEFG_DISPLAY_QUEUE_PRIORITY_KEY, .label = "XeSS-FG display queue priority", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRIndependentXeLLOutputFps", .label = "XeLL output FPS limit", .group = "Frame generation", .minimum = 0, .maximum = 1000000, .category = FieldRule::COMPATIBILITY},
       {.key = "NRPresentGuides", .label = "Depth and motion", .group = "Hook", .minimum = 0, .maximum = 2, .category = FieldRule::COMPATIBILITY},
       {.key = "NRPresentEncoding", .label = "Frame encoding", .group = "HDR", .minimum = 0, .maximum = 3, .category = FieldRule::COMPATIBILITY},

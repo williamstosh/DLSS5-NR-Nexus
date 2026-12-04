@@ -89,9 +89,14 @@ inline void ObservedTextUnformatted(const char* begin, const char* end = nullptr
 inline void ObservedText(const char* fmt, ...) {
   va_list args;
   va_start(args, fmt);
+  va_list copy;
+  va_copy(copy, args);
+  char text[4096];
+  std::vsnprintf(text, sizeof(text), fmt, copy);
+  va_end(copy);
   TextV(fmt, args);
   va_end(args);
-  rendered_text.push_back({.text = fmt, .rect = ImRect(GetItemRectMin(), GetItemRectMax()), .window = GetCurrentWindow()});
+  rendered_text.push_back({.text = text, .rect = ImRect(GetItemRectMin(), GetItemRectMax()), .window = GetCurrentWindow()});
 }
 inline void ObservedTextDisabled(const char* fmt, ...) {
   va_list args;
@@ -230,8 +235,9 @@ struct Item {
 std::map<ImGuiID, Item> items;
 std::map<std::string, ImRect> snapshot_regions;
 
-void ImGuiTestEngineHook_ItemAdd(ImGuiContext* context, ImGuiID id, const ImRect& rect, const ImGuiLastItemData*) {
-  items[id] = {.id = id, .rect = rect, .disabled = (context->CurrentItemFlags & ImGuiItemFlags_Disabled) != 0, .window = context->CurrentWindow};
+void ImGuiTestEngineHook_ItemAdd(ImGuiContext* context, ImGuiID id, const ImRect& rect, const ImGuiLastItemData* last_item) {
+  const auto flags = (last_item != nullptr ? last_item->ItemFlags : context->CurrentItemFlags);
+  items[id] = {.id = id, .rect = rect, .disabled = (flags & ImGuiItemFlags_Disabled) != 0, .window = context->CurrentWindow};
   if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC_CAPTURES") != nullptr) {
     const auto* window = context->CurrentWindow;
     for (int index = 1; window != nullptr && index < window->IDStack.Size; ++index) {
@@ -450,8 +456,49 @@ int main() {
     // assertions cover what is forwarded, not whether a vendor adopted it.
     {
       namespace temporal = renodx::addons::dlss5::temporal_backend;
+      const auto& engine = runtime::kSetIndependentDxgiBackend;
+      const auto& motion = runtime::kSetMotionEstimator;
+      const auto& amd_detail = runtime::kSetAmdAnalysisDetail;
+      const auto& amd_size = runtime::kSetAmdAnalysisSize;
+      const auto& nvof_preset = runtime::kSetNvofPreset;
+      const auto check_defaults = [&] {
+        const auto nvof = runtime::RequestedTemporalNvof();
+        check(engine.Get() == 1.f && engine.fallback == 1.f && motion.Get() == 1.f && motion.fallback == 1.f,
+              "missing backend preferences select XeSS-FG and NVIDIA Optical Flow for startup and reset");
+        check(amd_detail.Get() == 1.f && amd_detail.fallback == 1.f && amd_size.Get() == 2.f && amd_size.fallback == 2.f
+                  && nvof_preset.Get() == 0.f && nvof_preset.fallback == 0.f,
+              "missing tuning selects AMD Fine and Original and NVOF Quality");
+        check(nvof.shader.data != nullptr && nvof.quality == temporal::NvofQuality::QUALITY
+                  && runtime::RequestedAmdAnalysisSettings() == temporal::AmdAnalysisSettings{},
+              "the default NVOF request keeps the existing compatible AMD fallback");
+        check(runtime::kSetIndependentFg.Get() == 0.f && runtime::kSetXeFGPresentPacing.Get() == 0.f
+                  && runtime::kSetXeFGDx11CopyOrder.Get() == 0.f,
+              "backend preferences leave independent frame generation, pacing and copy ordering Off by default");
+        check(runtime::kSetXeFGInterpolations.Get() == 1.f && runtime::kSetXeFGInterpolations.fallback == 1.f
+                  && runtime::RequestedStandaloneXeFGSettings().interpolations == 1u,
+              "a missing XeFG multiplier preference starts at 2x for both the picker and the frontend");
+        check(!runtime::TemporalGuideEstimationEnabled(), "a missing master setting starts estimation Off");
+      };
+      load_theme_case(nullptr, ui::ThemeId::CYBER_NEON);
+      check_defaults();
+      load_theme_case((section + "UiTheme=cyber_neon\n").c_str(), ui::ThemeId::CYBER_NEON);
+      check_defaults();
+      load_theme_case((section + "UiTheme=cyber_neon\nNRMotionEstimator=0\n").c_str(), ui::ThemeId::CYBER_NEON);
+      const auto default_amd = runtime::RequestedAmdAnalysisSettings();
+      check(runtime::RequestedTemporalNvof().shader.data == nullptr
+                && default_amd.quality == temporal::AmdAnalysisQuality::FINE
+                && default_amd.size == temporal::AmdAnalysisSize::ORIGINAL_SOURCE,
+            "explicit AMD uses its Fine and Original defaults when only the estimator was saved");
+      const auto old_choices = section + "UiTheme=cyber_neon\nNRIndependentFGBackend=0\nNRMotionEstimator=0\n"
+          "NRAmdAnalysisDetail=0\nNRAmdAnalysisSize=0\nNRNvofPreset=1\n";
+      load_theme_case(old_choices.c_str(), ui::ThemeId::CYBER_NEON);
+      const auto saved_amd = runtime::RequestedAmdAnalysisSettings();
+      check(engine.Get() == 0.f && motion.Get() == 0.f && nvof_preset.Get() == 1.f
+                && saved_amd.quality == temporal::AmdAnalysisQuality::STANDARD && saved_amd.size == temporal::AmdAnalysisSize::PRESET,
+            "older explicit FSR, AMD Standard and Preset, and NVOF Balanced selections survive an upgrade");
+      std::puts("PASS production FG and motion defaults and saved preferences");
       const std::string controls =
-          "UiTheme=cyber_neon\nNRNativeDlaa=1\nNRMotionEstimator=0\n"
+          "UiTheme=cyber_neon\nNRNativeDlaa=1\nNRIndependentFG=1\nNRMotionEstimator=0\n"
           "NRAmdAnalysisDetail=1\nNRAmdAnalysisSize=3\nNRAmdAnalysisWidth=1280\nNRAmdAnalysisPercent=70\nNRAmdFlowRefinement=1\n"
           "NRNvofPreset=2\nNRNvofOutputGrid=2\nNRNvofAnalysisWidth=1280\nNRNvofTemporalHints=0\n"
           "NRNvofAnalysisSize=4\nNRNvofSourcePercent=60\n"
@@ -459,7 +506,25 @@ int main() {
           "NRIndependentFfxHybridSpin=7\nNRIndependentFfxFenceEvent=1\n"
           "NRIndependentFGBackend=1\nNRIndependentXeFGFrames=3\nNRIndependentXeLLOutputFps=125\n";
       load_theme_case((section + controls).c_str(), ui::ThemeId::CYBER_NEON);
-      check(runtime::kSetNativeDlaa.Get() == 1, "production loader enables estimated-motion DLAA");
+      check(runtime::kSetNativeDlaa.Get() == 1.f && runtime::kSetIndependentFg.Get() == 1.f
+                && !runtime::EffectiveNativeDlaaEnabled() && !runtime::EffectiveIndependentFgEnabled(),
+            "an older INI preserves DLAA and FG requests without enabling their runtime paths");
+      const auto& master = runtime::kSetTemporalGuideEstimation;
+      const auto* master_rule = renodx::addons::dlss5::presets::FindRule(master.key);
+      check(master_rule != nullptr && !runtime::preset_ui::InScope(*master_rule, renodx::addons::dlss5::presets::Scope::FULL, 1),
+            "the master remains local when applying even a full preset");
+      master.Commit(1.f);
+      runtime::LoadConfiguration();
+      check(runtime::TemporalGuideEstimationEnabled() && runtime::EffectiveNativeDlaaEnabled()
+                && runtime::EffectiveIndependentFgEnabled() && runtime::ReadPresentRestoreRaw(master.key) == "1",
+            "explicit master On persists and restores the saved requests");
+      master.Commit(0.f);
+      runtime::LoadConfiguration();
+      check(!runtime::TemporalGuideEstimationEnabled() && !runtime::EffectiveIndependentFgEnabled()
+                && !runtime::EffectiveNativeDlaaEnabled() && runtime::ReadPresentRestoreRaw(master.key) == "0"
+                && runtime::kSetNativeDlaa.Get() == 1.f && runtime::kSetIndependentFg.Get() == 1.f,
+            "explicit master Off persists without overwriting either request");
+      std::puts("PASS production guide estimation master configuration and effective requests");
       check(runtime::RequestedFfxPacing() == temporal::ffx_pacing::Settings{
           .safety_margin_ms = 0.25f, .variance_factor = 0.5f, .hybrid_sleep = true,
           .hybrid_spin_units = 7, .fence_event_wait = true},
@@ -472,6 +537,28 @@ int main() {
       const auto intel = runtime::RequestedStandaloneXeFGSettings();
       check(runtime::kSetIndependentDxgiBackend.Get() == 1 && intel.interpolations == 3 && intel.xell_minimum_interval_us == 8000,
             "Intel request selects the DXGI engine and maps saved frame count and XeLL FPS");
+      const auto& multiplier = runtime::kSetXeFGInterpolations;
+      for (const uint32_t count : {1u, 5u}) {
+        multiplier.Commit(static_cast<float>(count));
+        check(multiplier.Get() == static_cast<float>(count)
+                  && runtime::ReadPresentRestoreRaw(multiplier.key) == std::to_string(count)
+                  && runtime::RequestedStandaloneXeFGSettings().interpolations == count,
+              "committing the 2x or 6x multiplier saves it and immediately changes the frontend request");
+        multiplier.Store(count == 1u ? 5.f : 1.f);
+        runtime::LoadConfiguration();
+        check(multiplier.Get() == static_cast<float>(count)
+                  && runtime::RequestedStandaloneXeFGSettings().interpolations == count,
+              "the production loader restores the saved 2x or 6x setting");
+      }
+      for (const char* invalid : {"0", "6"}) {
+        check(WritePrivateProfileStringA(runtime::kConfigSection, multiplier.key, invalid, ".\\ReShade.ini") != FALSE,
+              "write an out-of-range interpolation count to the isolated INI");
+        multiplier.Store(5.f);
+        runtime::LoadConfiguration();
+        check(multiplier.Get() == 1.f && runtime::RequestedStandaloneXeFGSettings().interpolations == 1u,
+              "an out-of-range interpolation count reloads as the 2x default");
+      }
+      std::puts("PASS production XeFG multiplier live preference");
       const auto& xefg_pacing = runtime::kSetXeFGPresentPacing;
       check(xefg_pacing.Get() == 0.f && xefg_pacing.fallback == 0.f,
             "a missing XeFG pacing preference starts Off and the control resets to Off");
@@ -485,6 +572,36 @@ int main() {
             "the XeFG pacing control commits and saves Off");
       runtime::LoadConfiguration();
       check(xefg_pacing.Get() == 0.f, "an explicit XeFG pacing Off survives the production loader");
+      const auto& xefg_queue_priority = runtime::kSetXeFGDisplayQueuePriority;
+      check(xefg_queue_priority.Get() == 0.f && xefg_queue_priority.fallback == 0.f,
+            "a missing XeFG output priority starts Normal");
+      xefg_queue_priority.Commit(1.f);
+      check(runtime::ReadPresentRestoreRaw(xefg_queue_priority.key) == "1",
+            "the XeFG display queue saves High");
+      runtime::LoadConfiguration();
+      check(xefg_queue_priority.Get() == 1.f && xefg_pacing.Get() == 0.f,
+            "High survives reload without enabling experimental XeFG pacing");
+      xefg_queue_priority.Commit(0.f);
+      runtime::LoadConfiguration();
+      check(xefg_queue_priority.Get() == 0.f && runtime::ReadPresentRestoreRaw(xefg_queue_priority.key) == "0",
+            "an explicit Normal choice survives reload");
+      load_theme_case((section + controls + "NRIndependentXeFGDisplayQueuePriority=2\n").c_str(), ui::ThemeId::CYBER_NEON);
+      check(xefg_queue_priority.Get() == 0.f, "an invalid XeFG queue priority uses Normal");
+      const auto& copy_order = runtime::kSetXeFGDx11CopyOrder;
+      check(copy_order.Get() == 0.f && copy_order.fallback == 0.f,
+            "a missing DX11 copy ordering preference starts Off and resets to Off");
+      copy_order.Commit(1.f);
+      runtime::LoadConfiguration();
+      check(copy_order.Get() == 1.f && runtime::ReadPresentRestoreRaw(copy_order.key) == "1"
+                && xefg_pacing.Get() == 0.f && xefg_queue_priority.Get() == 0.f,
+            "the DX11 copy ordering preference persists independently of pacing and priority");
+      copy_order.Commit(0.f);
+      runtime::LoadConfiguration();
+      check(copy_order.Get() == 0.f && runtime::ReadPresentRestoreRaw(copy_order.key) == "0",
+            "an explicit DX11 copy ordering Off survives reload");
+      load_theme_case((section + controls + "NRIndependentXeFGDx11CopyOrder=2\n").c_str(), ui::ThemeId::CYBER_NEON);
+      check(copy_order.Get() == 0.f, "an invalid DX11 copy ordering preference uses Off");
+      std::puts("PASS production DX11 XeFG copy ordering preference");
       auto alternate = controls;
       alternate.replace(alternate.find("NRMotionEstimator=0"), sizeof("NRMotionEstimator=0") - 1, "NRMotionEstimator=1");
       alternate.replace(alternate.find("NRNativeDlaa=1"), sizeof("NRNativeDlaa=1") - 1, "NRNativeDlaa=0");

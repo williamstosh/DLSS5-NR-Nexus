@@ -26,12 +26,28 @@ inline VkLayerDeviceLink* NextDeviceLink(const VkDeviceCreateInfo& info) {
   return nullptr;
 }
 
+inline PFN_vkSetDeviceLoaderData DeviceLoaderDataCallback(const VkDeviceCreateInfo& info) {
+  for (auto* node = static_cast<const VkBaseInStructure*>(info.pNext); node != nullptr; node = node->pNext) {
+    if (node->sType != VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO) continue;
+    const auto* layer = reinterpret_cast<const VkLayerDeviceCreateInfo*>(node);
+    if (layer->function == VK_LOADER_DATA_CALLBACK) return layer->u.pfnSetDeviceLoaderData;
+  }
+  return nullptr;
+}
+
 enum class DlaaDeviceAvailability : uint8_t {
   NOT_REQUESTED,
   DISCOVERY_UNAVAILABLE,
   UNAVAILABLE,
   READY,
 };
+
+// Without maintenance5, GDPA can return an unusable newer core address.
+constexpr bool AllowsHostTimelineEntry(std::string_view name, bool extension_enabled, bool core_proven = false) {
+  if (name == "vkWaitSemaphores" || name == "vkGetSemaphoreCounterValue") return core_proven;
+  if (name == "vkWaitSemaphoresKHR" || name == "vkGetSemaphoreCounterValueKHR") return extension_enabled;
+  return true;
+}
 
 struct DeviceCreation {
   VkDeviceCreateInfo info{};
@@ -65,6 +81,19 @@ struct DeviceCreation {
     return std::ranges::any_of(available, [&](const auto& value) {
       return std::string_view(value.extensionName) == name;
     }) || std::ranges::any_of(extensions, [&](const auto& enabled) { return enabled == name; });
+  }
+
+  bool UsesMaintenance5() const {
+    for (auto* node = static_cast<const VkBaseInStructure*>(info.pNext); node != nullptr; node = node->pNext) {
+      if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES) {
+        return reinterpret_cast<const VkPhysicalDeviceVulkan14Features*>(node)->maintenance5 == VK_TRUE;
+      }
+      if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES) {
+        return reinterpret_cast<const VkPhysicalDeviceMaintenance5Features*>(node)->maintenance5 == VK_TRUE
+            && std::ranges::find(extensions, VK_KHR_MAINTENANCE_5_EXTENSION_NAME) != extensions.end();
+      }
+    }
+    return false;
   }
 
   bool StorageWritesWithoutFormat() const {

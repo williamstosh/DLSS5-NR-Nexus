@@ -189,6 +189,109 @@ void Run(Check check) {
   check(policy.Schedule(stalled_first, 310, 412, true) == 412, "a source-sized stall goes out immediately");
   policy.OnSent(412, true, false);
   check(policy.Schedule(stalled_second, 310, 413, true) == 413, "a stalled source does not build up more delay");
+
+  using renodx::addons::dlss5::temporal_backend::standalone_xefg_output::ConfirmedOutputPacing;
+  ConfirmedOutputPacing three;
+  const ConfirmedOutputPacing::Batch triple{.first = 1, .generation = 1, .source_id = 10, .outputs = 3,
+                                           .source_entry = 1000, .period = 120};
+  const auto triple_first = three.Schedule(triple, 0, 1120, true, false);
+  check(triple_first.target == 1140 && triple_first.expires == 1160 && !triple_first.discard,
+        "3x anchors its first ready interpolation with half a slot of headroom");
+  three.Sent(triple, 0, 1140, true);
+  check(three.Schedule(triple, 1, 1142, true, false).target == 1180,
+        "3x targets its second confirmed interpolation one third of a base period later");
+  three.Sent(triple, 1, 1180, true);
+  check(three.Schedule(triple, 2, 1182, true, false).target == 1220,
+        "3x places the base at the end of the confirmed period");
+  three.Sent(triple, 2, 1226, true);
+  const ConfirmedOutputPacing::Batch next_triple{.first = 4, .generation = 1, .source_id = 11, .outputs = 3,
+                                                .source_entry = 1120, .period = 120};
+  check(three.Schedule(next_triple, 0, 1242, true, false).target == 1260,
+        "an accepted B that is a little late does not shift later slot targets");
+  check(three.Schedule(next_triple, 0, 1281, true, false).discard,
+        "an I that misses its slot is discarded before physical Present");
+  check(!three.Schedule(next_triple, 1, 1281, true, false).discard,
+        "a later phase can still meet its own deadline after an expired I");
+
+  ConfirmedOutputPacing four;
+  const ConfirmedOutputPacing::Batch quadruple{.first = 1, .generation = 2, .source_id = 20, .outputs = 4,
+                                              .source_entry = 2000, .period = 121};
+  check(four.Schedule(quadruple, 0, 2080, true, false).target == 2095, "4x starts on its first quarter slot");
+  four.Sent(quadruple, 0, 2095, true);
+  check(four.Schedule(quadruple, 1, 2096, true, false).target == 2125, "4x pays out its second confirmed phase");
+  four.Sent(quadruple, 1, 2125, true);
+  check(four.Schedule(quadruple, 2, 2126, true, false).target == 2155, "4x pays out its third confirmed phase");
+  check(four.Schedule(quadruple, 3, 2126, true, false).target == 2186, "4x preserves the whole-period base target");
+  check(four.Schedule(quadruple, 2, 2126, false, true).discard,
+        "receive capacity pressure cancels only a known interpolation");
+  const auto drained_base = four.Schedule(quadruple, 3, 2127, false, true);
+  check(!drained_base.discard && drained_base.target == 2127,
+        "backpressure releases the same group's base without a pacing hold");
+
+  ConfirmedOutputPacing waiting;
+  check(waiting.Schedule(quadruple, 0, 2010, true, false, false).expires == 2227
+            && waiting.Schedule(quadruple, 0, 2080, true, false).target == 2095,
+        "the startup wait respects the source budget and lets the ready fence establish the first clock");
+  waiting.Sent(quadruple, 0, 2095, true);
+  const auto midpoint = waiting.Schedule(quadruple, 1, 2145, true, false);
+  check(!midpoint.discard && midpoint.target == 2145 && midpoint.expires == 2155,
+        "a ready midpoint can use room before the later slot and original base target");
+  waiting.Sent(quadruple, 1, 2145, true);
+  check(waiting.Schedule(quadruple, 2, 2172, true, false, false).discard
+            && waiting.Schedule(quadruple, 3, 2172, true, false).target == 2186,
+        "the late interpolation cannot consume the reserved room before B");
+  waiting.Sent(quadruple, 3, 2215, true);
+  const ConfirmedOutputPacing::Batch after_late_base{.first = 5, .generation = 2, .source_id = 21, .outputs = 4,
+                                                     .source_entry = 2121, .period = 121};
+  const auto following = waiting.Schedule(after_late_base, 1, 2216, true, false, false);
+  check(following.target == 2246 && following.expires == 2276,
+        "the next source keeps the planned clock after a late real B submission");
+
+  ConfirmedOutputPacing old;
+  check(old.Schedule(triple, 0, 1300, true, false).discard, "an old source cannot extend its playout budget");
+  const auto old_base = old.Schedule(triple, 2, 1301, true, false);
+  check(!old_base.discard && old_base.target == 1301, "the old base remains eligible for immediate submission");
+  const auto unknown = old.Schedule({}, 0, 1302, true, true);
+  check(!unknown.discard && unknown.target == 1302, "an anonymous callback is never discarded as an I");
+
+  using renodx::addons::dlss5::temporal_backend::standalone_xefg_output::WaitForPacingTarget;
+  constexpr std::int64_t frequency = 10'000'000;
+  constexpr std::int64_t target = 1'010'000;
+  constexpr std::int64_t expires = target + 1500;
+  std::int64_t now = target - 10000;
+  std::int64_t alarm = 0;
+  const auto clock = [&] { return now; };
+  const auto oversleep = [&](std::int64_t wake) {
+    alarm = wake;
+    now = wake + 3500;
+    return true;
+  };
+  const auto pause = [&] {
+    now += 50;
+    return true;
+  };
+  check(WaitForPacingTarget(target, expires, frequency, clock, oversleep, pause)
+            && alarm == target - 5000 && now == target && now <= expires,
+        "a late timer wake can still issue an on-time interpolation without moving its target or deadline");
+
+  now = target - 10000;
+  check(WaitForPacingTarget(target, 0, frequency, clock, oversleep, pause)
+            && alarm == target && now == target + 3500,
+        "a base or legacy output still arms its existing target");
+  now = target - 10000;
+  check(WaitForPacingTarget(target, target + 7000, frequency, clock, oversleep, pause)
+            && alarm == target && now == target + 3500,
+        "an interpolation with ample slack still waits only on the timer");
+
+  now = target - 3500;
+  alarm = 0;
+  check(!WaitForPacingTarget(target, expires, frequency, clock, oversleep, [] { return false; })
+            && alarm == 0 && now == target - 3500,
+        "cancellation during the short active wait releases the worker");
+  now = target - 10000;
+  check(!WaitForPacingTarget(target, expires, frequency, clock, [](std::int64_t) { return false; }, pause)
+            && now == target - 10000,
+        "a cancelled timer wait never enters the active wait");
 }
 
 }  // namespace standalone_xefg_pacing_cases

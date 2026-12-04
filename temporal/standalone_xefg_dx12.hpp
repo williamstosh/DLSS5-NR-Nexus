@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -28,6 +29,8 @@
 #include "dev_xefg_stage_timing.hpp"
 #endif
 #include "standalone_xefg_camera.hpp"
+#include "standalone_xefg_compatibility.hpp"
+#include "standalone_xefg_guides.hpp"
 #include "standalone_xefg_output.hpp"
 #include "standalone_xefg_output_factory.hpp"
 
@@ -56,6 +59,8 @@ struct Runtime {
   void* owner_context = nullptr;
   xefg_swapchain_version_t fg_version{};
   xell_version_t ll_version{};
+  compatibility::State image_state = compatibility::State::STOCK;
+  uint32_t compatibility_capacity = 0;  // Requested image profile. image_state records admission.
 #define NR_XEFG_FUNCTION(name) decltype(&name) name = nullptr
   NR_XEFG_FUNCTION(xefgSwapChainD3D12CreateContext);
   NR_XEFG_FUNCTION(xefgSwapChainD3D12GetProperties);
@@ -86,19 +91,33 @@ struct Runtime {
   Runtime() = default;
   Runtime(const Runtime&) = delete;
   Runtime& operator=(const Runtime&) = delete;
+  bool SupportsStagedMultiframe(uint32_t count) const noexcept {
+    return image_state == compatibility::State::ENABLED && count > 1 && count <= compatibility_capacity;
+  }
+
   ~Runtime() {
+    activation_.Retire();
+    if (compatibility::HasUnrestoredImage()) return;
     if (release != nullptr) release(frame_generation, low_latency, owner_context);
     if (frame_generation != nullptr) FreeLibrary(frame_generation);
     if (low_latency != nullptr) FreeLibrary(low_latency);
   }
 
-  static std::shared_ptr<Runtime> Load(const RuntimePaths& paths) {
-    if (!paths.frame_generation.is_absolute() || !paths.low_latency.is_absolute()) return {};
+  static std::shared_ptr<Runtime> Load(const RuntimePaths& paths, uint32_t compatibility_capacity = 0) {
+    if (compatibility::HasUnrestoredImage() || !paths.frame_generation.is_absolute() || !paths.low_latency.is_absolute()) return {};
     const auto fg_path = paths.frame_generation.lexically_normal().make_preferred();
     const auto ll_path = paths.low_latency.lexically_normal().make_preferred();
     if (paths.admit != nullptr
         && !paths.admit(fg_path.c_str(), ll_path.c_str(), nullptr, nullptr, paths.context)) return {};
     auto runtime = std::make_shared<Runtime>();
+    runtime->compatibility_capacity = compatibility_capacity;
+    const auto fg_name = fg_path.filename();
+    const auto ll_name = ll_path.filename();
+    // The host reservation excludes Nexus's external SDK scanner. A module
+    // already mapped before this owner loaded it can also have foreign users.
+    const bool reserved = compatibility_capacity != 0 && paths.admit != nullptr;
+    const bool preloaded = reserved && (GetModuleHandleW(fg_name.c_str()) != nullptr
+                                        || GetModuleHandleW(ll_name.c_str()) != nullptr);
     runtime->release = paths.release;
     runtime->owner_context = paths.context;
     runtime->low_latency = LoadLibraryExW(ll_path.c_str(), nullptr,
@@ -109,8 +128,18 @@ struct Runtime {
     if (paths.admit != nullptr
         && !paths.admit(fg_path.c_str(), ll_path.c_str(),
                        runtime->frame_generation, runtime->low_latency, paths.context)) return {};
+    const auto resolve_export = [](HMODULE image, const char* name) -> FARPROC {
+      const auto address = GetProcAddress(image, name);
+      if (address == nullptr) return nullptr;
+      HMODULE owner = nullptr;
+      // An export may resolve through a forwarder to an image the backend did not bind.
+      if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              reinterpret_cast<LPCWSTR>(address), &owner)
+          || owner != image) return nullptr;
+      return address;
+    };
 #define NR_XEFG_BIND(name, module) \
-    runtime->name = reinterpret_cast<decltype(runtime->name)>(GetProcAddress(runtime->module, #name)); \
+    runtime->name = reinterpret_cast<decltype(runtime->name)>(resolve_export(runtime->module, #name)); \
     if (runtime->name == nullptr) return {}
     NR_XEFG_BIND(xefgSwapChainD3D12CreateContext, frame_generation);
     NR_XEFG_BIND(xefgSwapChainD3D12GetProperties, frame_generation);
@@ -137,10 +166,23 @@ struct Runtime {
     NR_XEFG_BIND(xellAddMarkerData, low_latency);
     NR_XEFG_BIND(xellDestroyContext, low_latency);
 #undef NR_XEFG_BIND
+    if (reserved) {
+      if (preloaded || GetModuleHandleW(fg_name.c_str()) != runtime->frame_generation
+          || GetModuleHandleW(ll_name.c_str()) != runtime->low_latency) {
+        runtime->image_state = compatibility::State::PRELOADED;
+      } else {
+        runtime->image_state = runtime->activation_.Install(runtime->frame_generation, runtime->low_latency, fg_path,
+                                                           ll_path, compatibility_capacity);
+        if (runtime->image_state == compatibility::State::UNRESTORED) return {};
+      }
+    }
     if (runtime->xefgSwapChainGetVersion(&runtime->fg_version) < 0
         || runtime->xellGetVersion(&runtime->ll_version) != XELL_RESULT_SUCCESS) return {};
     return runtime;
   }
+
+ private:
+  compatibility::Activation activation_;
 };
 
 struct Settings {
@@ -159,12 +201,13 @@ enum class SettingState : uint8_t {
 
 struct SettingsStatus {
   Settings requested;
-  uint32_t device_max_interpolations = 0;
-  uint32_t initialized_max_interpolations = 0;
+  uint32_t device_max_interpolations = 0;  // Effective device limit for this format.
+  uint32_t initialized_max_interpolations = 0;  // Usable limit of the initialized context.
   uint32_t applied_interpolations = 0;  // Last accepted SDK selection.
   SettingState interpolation_state = SettingState::NOT_APPLIED;
   xefg_swapchain_result_t interpolation_result = XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
   bool interpolation_requires_recreate = false;
+  uint32_t managed_receiver_interpolations = 0;  // Snapshot group capacity minus B; zero for borrowed slots.
   bool last_sdk_count_valid = false;
   uint32_t last_sdk_interpolations = 0;  // Frames sent to DXGI, not display events.
   uint32_t last_sdk_present_id = 0;
@@ -175,6 +218,14 @@ struct SettingsStatus {
   bool xell_limiter_available = false;
   SettingState xell_state = SettingState::NOT_APPLIED;
   xell_result_t xell_result = XELL_RESULT_ERROR_UNINITIALIZED;
+
+  bool CanUseManagedReceiver() const noexcept {
+    return applied_interpolations != 0 && applied_interpolations <= initialized_max_interpolations
+           && (managed_receiver_interpolations == 0
+               || (applied_interpolations > 1 && applied_interpolations <= managed_receiver_interpolations))
+           && (interpolation_state == SettingState::APPLIED
+               || (interpolation_state == SettingState::UNSUPPORTED && applied_interpolations == 1));
+  }
 };
 
 // On success all participating queues must remain idle through ApplySettings.
@@ -220,6 +271,26 @@ struct CreateInfo {
   std::span<const std::byte> device_depth_shader;
   standalone_xefg_output::CreatePhysical create_paced_output = nullptr;
   IDXGIOutput* restrict_output = nullptr;
+  bool high_priority_display_queue = false;
+  bool pace_output = true;
+  std::shared_ptr<standalone_xefg_output::PhysicalOutput> retained_output;
+  bool managed_handoff = false;
+  ID3D12CommandQueue* application_queue = nullptr;
+  standalone_xefg_output::BridgeCopyOrder* bridge_copy_order = nullptr;
+};
+
+struct InitializationCapacity {
+  uint32_t requested_interpolations = 0;
+  compatibility::State image_state = compatibility::State::STOCK;
+  std::optional<uint32_t> device_max;
+  std::optional<xefg_swapchain_result_t> format_query_result;
+  std::optional<uint32_t> format_max;
+  std::optional<uint32_t> submitted_max;
+  std::optional<xefg_swapchain_result_t> swap_chain_result;
+  std::optional<xefg_swapchain_result_t> readback_result;
+  std::optional<uint32_t> initialized_max;
+  std::optional<uint32_t> post_init_device_max;
+  std::optional<uint32_t> applied_interpolations;
 };
 
 struct Resource {
@@ -267,6 +338,7 @@ struct Frame {
   uint64_t guides_value = 0;
   std::optional<DepthPolicy> shared_depth_policy;
   std::optional<float> relative_depth_device_scale;
+  std::shared_ptr<const EarlyGuides> early_guides;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t estimate_reference_sequence = 0;
 #endif
@@ -298,6 +370,7 @@ struct Receipt {
   std::optional<xell_result_t> present_end_marker;
   bool reset_history = false;
   bool base_already_queued = false;
+  bool recoverable_output_failure = false;
 
   xefg_swapchain_result_t Record(xefg_swapchain_result_t result) {
     if ((sdk_result >= 0 && result < 0) || sdk_result == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
@@ -323,9 +396,9 @@ class SettingsControl {
  public:
   SettingsStatus status;
 
-  void SetBounds(uint32_t device_max, uint32_t initialized_max) {
-    status.device_max_interpolations = device_max;
-    status.initialized_max_interpolations = initialized_max;
+  void SetBounds(uint32_t device_format_max, uint32_t initialized_max, uint32_t post_init_max) {
+    status.device_max_interpolations = device_format_max;
+    status.initialized_max_interpolations = std::min({device_format_max, initialized_max, post_init_max});
     // The SDK starts with the initialized maximum. No current-count getter
     // exists; later changes are tracked by the setter and actual present status.
     status.applied_interpolations = initialized_max;
@@ -336,7 +409,9 @@ class SettingsControl {
     const bool same_request = status.requested.interpolations == count;
     status.requested.interpolations = count;
     if (status.interpolation_requires_recreate) return;
-    if (count == 0 || count > status.device_max_interpolations) {
+    if (count == 0 || count > status.device_max_interpolations
+        || (status.managed_receiver_interpolations != 0
+            && (count <= 1 || count > status.managed_receiver_interpolations))) {
       status.interpolation_state = SettingState::UNSUPPORTED;
       status.interpolation_result = XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
     } else if (count > status.initialized_max_interpolations) {
@@ -442,15 +517,23 @@ class SettingsControl {
   }
 
   bool InterpolationUsable() const {
-    return !status.interpolation_requires_recreate && status.xell_low_latency_configured;
+    // The current proxy can still carry B while the requested capacity needs
+    // a new FG context. Keep new sources out of its interpolation history.
+    return status.interpolation_state != SettingState::RECREATE_REQUIRED && status.xell_low_latency_configured;
   }
 };
 
 struct Slot {
   ComPtr<ID3D12CommandAllocator> allocator;
   ComPtr<ID3D12GraphicsCommandList> commands;
+  ComPtr<ID3D12GraphicsCommandList> base_commands;
+  ComPtr<ID3D12CommandAllocator> ingress_allocator;
+  ComPtr<ID3D12GraphicsCommandList> ingress_commands;
+  std::array<ComPtr<ID3D12Resource>, 5> ingress_images;
+  uint64_t ingress_value = 0;
   std::vector<ComPtr<ID3D12Resource>> inputs;
   std::vector<std::pair<ComPtr<ID3D12Fence>, uint64_t>> producer_fences;
+  std::shared_ptr<const EarlyGuides> early_guides;
   ComPtr<ID3D12Resource> calibrated_depth;
   camera::D3D12DeviceDepth::Slot depth_descriptors;
   camera::D3D12DeviceDepth::Slot motion_descriptors;
@@ -525,13 +608,23 @@ class Window {
   Window& operator=(const Window&) = delete;
   ~Window() { Close(); }
 
-  xefg_swapchain_result_t Initialize(const CreateInfo& info) {
+  xefg_swapchain_result_t Initialize(const CreateInfo& info, InitializationCapacity* report = nullptr) {
     std::unique_lock lock(mutex_);
+    InitializationCapacity unused;
+    auto& capacity = (report != nullptr ? *report : unused);
+    capacity = {.requested_interpolations = info.settings.interpolations};
     if (runtime_ != nullptr || info.runtime == nullptr || info.queue == nullptr
-        || info.factory == nullptr || info.window == nullptr || info.description.BufferCount == 0) {
+        || info.factory == nullptr || info.window == nullptr || info.description.BufferCount == 0
+        || (info.retained_output != nullptr && info.retained_output->Chain() == nullptr)) {
       return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
     }
     retiring_ = false;
+    dx11_copy_order_enabled_ = false;
+    capacity.image_state = info.runtime->image_state;
+    expected_staged_outputs_ = 0;
+    staged_outputs_indeterminate_ = false;
+    max_paced_interpolations_ = 1;
+    pending_bases_.clear();
     resizing_ = false;
     generation_available_ = true;
     reset_history_ = true;
@@ -548,6 +641,11 @@ class Window {
     settings_ = {};
     queue_ = info.queue;
     if (FAILED(queue_->GetDevice(IID_PPV_ARGS(&device_)))) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
+    ingress_queue_ = info.application_queue;
+    if (ingress_queue_ != nullptr &&
+        FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ingress_fence_)))) {
+      return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
+    }
     device_identity_ = info.device_identity;
     queue_device_identity_ = CanonicalDeviceIdentity(device_.Get(), device_identity_);
     if (queue_device_identity_ == nullptr) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
@@ -574,19 +672,29 @@ class Window {
     result = runtime_->xefgSwapChainGetProperties(context_, &properties_);
     if (result < 0) return result;
     const auto device_max_interpolations = properties_.maxSupportedInterpolations;
+    capacity.device_max = device_max_interpolations;
+    const bool managed_multiframe = info.managed_handoff && runtime_->SupportsStagedMultiframe(info.settings.interpolations);
+    const bool cold_managed_multiframe = managed_multiframe && info.retained_output == nullptr;
+    const bool exceeds_device = info.maximum_interpolations > device_max_interpolations;
+    if (device_max_interpolations == 0) return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+    if (exceeds_device && !cold_managed_multiframe) {
+      return (managed_multiframe ? XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED : XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT);
+    }
     uint32_t flags = 0;
     if (info.inverted_depth) flags |= XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH;
     if (info.motion_in_ndc) flags |= XEFG_SWAPCHAIN_INIT_FLAG_USE_NDC_VELOCITY;
     if (info.motion_contains_jitter) flags |= XEFG_SWAPCHAIN_INIT_FLAG_JITTERED_MV;
     if (!info.premultiplied_ui) flags |= XEFG_SWAPCHAIN_INIT_FLAG_UITEXTURE_NOT_PREMUL_ALPHA;
-    initialization_ = {.initFlags = flags,
-                       .maxInterpolatedFrames = (info.maximum_interpolations == 0
-                           ? properties_.maxSupportedInterpolations : info.maximum_interpolations),
-                       .uiMode = info.ui_mode};
-    if (initialization_.maxInterpolatedFrames == 0
-        || initialization_.maxInterpolatedFrames > properties_.maxSupportedInterpolations) {
-      return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+    auto query_interpolations = info.maximum_interpolations;
+    if (exceeds_device) {
+      // Query the borrowed receiver's viable fallback when the exact mode is already refused.
+      query_interpolations = 1;
+    } else if (query_interpolations == 0) {
+      query_interpolations = device_max_interpolations;
     }
+    initialization_ = {.initFlags = flags,
+                       .maxInterpolatedFrames = query_interpolations,
+                       .uiMode = info.ui_mode};
     RECT client{};
     if ((info.description.Width == 0 || info.description.Height == 0) && !GetClientRect(info.window, &client)) {
       return XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
@@ -595,27 +703,53 @@ class Window {
     const auto height = info.description.Height != 0 ? info.description.Height : static_cast<UINT>(std::max<LONG>(0, client.bottom - client.top));
     result = runtime_->xefgSwapChainD3D12GetProperties(context_, &initialization_, width,
         height, info.description.Format, &properties_);
+    capacity.format_query_result = result;
     if (result < 0) return result;
+    const auto format_max_interpolations = properties_.maxSupportedInterpolations;
+    capacity.format_max = format_max_interpolations;
+    const bool exceeds_format = info.maximum_interpolations > format_max_interpolations;
+    if (format_max_interpolations == 0 || (exceeds_format && !cold_managed_multiframe)) {
+      return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+    }
+    const bool cold_capacity_fallback = cold_managed_multiframe && (exceeds_device || exceeds_format);
+    initialization_.maxInterpolatedFrames = (cold_capacity_fallback ? 1u
+        : std::min(initialization_.maxInterpolatedFrames, format_max_interpolations));
     ComPtr<standalone_xefg_output::Factory> output_factory;
-    if (info.create_paced_output != nullptr && info.settings.interpolations == 1
+    const bool staged_multiframe = managed_multiframe && !cold_capacity_fallback;
+    if (info.create_paced_output != nullptr
+        && (info.settings.interpolations == 1 || managed_multiframe || info.retained_output != nullptr)
         && (info.fullscreen == nullptr || info.fullscreen->Windowed)) {
       try {
-        output_timing_ = std::make_shared<standalone_xefg_output::Timing>(queue_.Get());
+        physical_output_ = (info.retained_output != nullptr ? info.retained_output
+            : std::make_shared<standalone_xefg_output::PhysicalOutput>(info.managed_handoff));
+        max_paced_interpolations_ = (staged_multiframe ? info.settings.interpolations : 1);
+        output_timing_ = std::make_shared<standalone_xefg_output::Timing>(
+            queue_.Get(), physical_output_, true, max_paced_interpolations_, info.bridge_copy_order, info.pace_output);
         if (output_timing_->Available()) {
           output_factory.Attach(new (std::nothrow) standalone_xefg_output::Factory(
               info.window, info.factory, info.restrict_output, device_.Get(), info.create_paced_output,
-              &standalone_xefg_output::SwapChain::Wrap, output_timing_, info.device_identity));
+              &standalone_xefg_output::SwapChain::Wrap, output_timing_, info.device_identity,
+              info.high_priority_display_queue, physical_output_));
         }
       } catch (const std::bad_alloc&) {
         output_timing_.reset();
       }
     }
+    if (info.retained_output != nullptr && output_factory == nullptr) {
+      return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+    }
     auto* factory = (output_factory != nullptr ? static_cast<IDXGIFactory2*>(output_factory.Get()) : info.factory);
+    capacity.submitted_max = initialization_.maxInterpolatedFrames;
     result = runtime_->xefgSwapChainD3D12InitFromSwapChainDesc(context_, info.window, &info.description,
         info.fullscreen, queue_.Get(), factory, &initialization_);
+    capacity.swap_chain_result = result;
     if (output_factory != nullptr) output_factory->FinishInitialization();
     if (output_factory == nullptr || !output_factory->Attached()) {
       output_timing_.reset();
+      physical_output_.reset();
+      if (info.retained_output != nullptr && result >= 0) {
+        return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+      }
     }
     if (result < 0) return result;
     result = runtime_->xefgSwapChainD3D12GetSwapChainPtr(context_, IID_PPV_ARGS(&swapchain_));
@@ -639,9 +773,12 @@ class Window {
       return XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
     }
     result = runtime_->xefgSwapChainD3D12GetInitializationParameters(context_, &initialization_);
+    capacity.readback_result = result;
     if (result < 0) return result;
+    capacity.initialized_max = initialization_.maxInterpolatedFrames;
     result = runtime_->xefgSwapChainGetProperties(context_, &properties_);
     if (result < 0) return result;
+    capacity.post_init_device_max = properties_.maxSupportedInterpolations;
     UINT color_support = 0;
     if (FAILED(swapchain_->CheckColorSpaceSupport(info.color_space, &color_support))
         || (color_support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) == 0
@@ -657,18 +794,29 @@ class Window {
     }
     result = SetEnabledLocked(false);
     if (result < 0) return result;
-    settings_.SetBounds(device_max_interpolations, initialization_.maxInterpolatedFrames);
-    const auto usable_max = std::min(device_max_interpolations, initialization_.maxInterpolatedFrames);
+    const auto device_format_max = std::min(device_max_interpolations, format_max_interpolations);
+    settings_.SetBounds(device_format_max, initialization_.maxInterpolatedFrames, properties_.maxSupportedInterpolations);
+    const auto usable_max = settings_.status.initialized_max_interpolations;
     if (usable_max == 0) return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
     const auto count = info.settings.interpolations;
-    if (count == 0 || count > usable_max) {
-      // A saved setting from another device must not change today's default.
+    const auto receiver_interpolations = (staged_multiframe && StagedPresenter() != nullptr ? max_paced_interpolations_ : 0u);
+    if (receiver_interpolations == 0 && (count == 0 || count > usable_max)) {
+      // Only a direct or borrowed 2x receiver can use the safe SDK selection.
       settings_.ApplyInterpolation(*runtime_, context_, 1, true);
       if (settings_.status.interpolation_result < 0) return settings_.status.interpolation_result;
     }
+    settings_.status.managed_receiver_interpolations = receiver_interpolations;
     ApplySettingsLocked(info.settings);
+    capacity.applied_interpolations = settings_.status.applied_interpolations;
     if (settings_.status.interpolation_state == SettingState::SDK_REJECTED || settings_.status.interpolation_requires_recreate) {
       return settings_.status.interpolation_result;
+    }
+    if (auto* presenter = StagedPresenter(); presenter != nullptr) {
+      if (ingress_queue_ != nullptr) {
+        expected_staged_outputs_ = presenter->BeginConfirmingOutputs();
+      } else if (info.bridge_copy_order != nullptr) {
+        PublishDx11CopyOrderControl();
+      }
     }
     return result;
   }
@@ -676,8 +824,55 @@ class Window {
   // Borrow only. The application/frontend must release its own acquired proxy
   // references and backbuffers before Close, as required by the Intel context.
   IDXGISwapChain4* SwapChain() const { return swapchain_.Get(); }
-  IDXGISwapChain4* ApplicationLatencyChain() const noexcept {
-    return (output_timing_ != nullptr ? output_timing_->ApplicationLatencyChain() : nullptr);
+  std::shared_ptr<standalone_xefg_output::PhysicalOutput> RetainPhysicalOutput() const noexcept {
+    std::shared_lock lock(mutex_);
+    return physical_output_;
+  }
+  standalone_xefg_output::SwapChain* StagedPresenter() const noexcept {
+    return (output_timing_ != nullptr ? output_timing_->presenter : nullptr);
+  }
+  bool NeedsBaseHandoff(bool advancing_source = false, uint32_t wait_for_tail_at_interpolations = 0) const noexcept {
+    std::shared_lock lock(mutex_);
+    if (staged_outputs_indeterminate_) return true;
+    auto* presenter = StagedPresenter();
+    if (presenter == nullptr) return false;
+    const bool missed_base = presenter->HasUnacceptedBase();
+    if (!missed_base && (!advancing_source || max_paced_interpolations_ == 1)) return false;
+    const bool wait_for_confirmed_tail = wait_for_tail_at_interpolations != 0
+        && wait_for_tail_at_interpolations == settings_.status.applied_interpolations;
+    const bool requires_handoff = missed_base
+        || !presenter->ReadyForNextStagedSource(settings_.status.applied_interpolations + 1, wait_for_confirmed_tail);
+    if (const auto failure = presenter->Failure(); FAILED(failure)) {
+      return SUCCEEDED(PhysicalDeviceFailure(failure));
+    }
+    return requires_handoff;
+  }
+  bool TryHandoffTo(standalone_xefg_output::SwapChain* replacement,
+                    standalone_xefg_output::BaseFrame* retry_base = nullptr) noexcept {
+    std::unique_lock lock(mutex_);
+    auto* presenter = StagedPresenter();
+    if (presenter == nullptr) return false;
+    using standalone_xefg_output::BaseDelivery;
+    const bool has_preparing_base = !pending_bases_.empty() && pending_bases_.back().delivery == BaseDelivery::PREPARING;
+    if (retry_base != nullptr) {
+      // A preparing B belongs to an unconfirmed range and cannot have reached DXGI.
+      const auto failure = presenter->Failure();
+      if (!prepared_ || !has_preparing_base || max_paced_interpolations_ == 1
+          || (current_.present_result != DXGI_ERROR_WAS_STILL_DRAWING && SUCCEEDED(failure))
+          || FAILED(PhysicalDeviceFailure(failure))) return false;
+    } else {
+      if (prepared_) return false;
+      if (has_preparing_base) {
+        pending_bases_.pop_back();
+      }
+    }
+    if (!presenter->RetireTo(replacement, &pending_bases_, retry_base)) return false;
+    prepared_ = false;
+    return true;
+  }
+  bool ProxyRetired() const noexcept {
+    std::shared_lock lock(mutex_);
+    return proxy_retirement_pending_ && proxy_released_ != nullptr && proxy_released_->load(std::memory_order_acquire);
   }
   xefg_swapchain_handle_t Context() const { return context_; }
   xell_context_handle_t LatencyContext() const { return latency_; }
@@ -718,8 +913,9 @@ class Window {
     return settings_.status;
   }
 
-  xefg_swapchain_result_t Prepare(const Frame& frame, Receipt* receipt) {
+  xefg_swapchain_result_t Prepare(const Frame& source_frame, Receipt* receipt) {
     std::unique_lock lock(mutex_);
+    Frame frame = source_frame;
     Receipt prepared{.present_id = frame.present_id, .source_epoch = frame.source_epoch,
                      .source_sequence = frame.source_sequence, .color_version = frame.color_version};
     const auto finish = [&](HRESULT hr, xefg_swapchain_result_t result) {
@@ -729,8 +925,15 @@ class Window {
       return prepared.sdk_result;
     };
     if (context_ == nullptr || swapchain_ == nullptr || frame.base.texture == nullptr
-        || frame.present_id == 0 || prepared_ || resizing_ || retiring_) {
+        || frame.present_id == 0 || prepared_ || resizing_ || retiring_ || staged_outputs_indeterminate_) {
       return finish(DXGI_ERROR_INVALID_CALL, XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT);
+    }
+    auto* presenter = (ingress_queue_ != nullptr ? StagedPresenter() : nullptr);
+    if (presenter != nullptr) {
+      if (!pending_bases_.empty() && pending_bases_.back().delivery == standalone_xefg_output::BaseDelivery::PREPARING) {
+        pending_bases_.pop_back();
+      }
+      std::erase_if(pending_bases_, [](const auto& base) { return base.PhysicallyAccepted(); });
     }
     const UINT index = swapchain_->GetCurrentBackBufferIndex();
     if (index >= slots_.size()) return finish(E_FAIL, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
@@ -750,6 +953,20 @@ class Window {
       return finish(wait, (wait == DXGI_ERROR_WAS_STILL_DRAWING ? XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS
                                                                : XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE));
     }
+    if (ingress_queue_ != nullptr) {
+      if (const auto signal = SealIngress(); FAILED(signal)) {
+        return finish(signal, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+      }
+      const auto completed = ingress_fence_->GetCompletedValue();
+      if (completed == UINT64_MAX) return finish(DXGI_ERROR_DEVICE_REMOVED, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+      if (completed < slot.ingress_value) {
+        if (frame.do_not_wait) {
+          return finish(DXGI_ERROR_WAS_STILL_DRAWING, XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS);
+        }
+        const auto result = ingress_fence_->SetEventOnCompletion(slot.ingress_value, nullptr);
+        if (FAILED(result)) return finish(result, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+      }
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     slot.guide_sample.Collect(queue_.Get(), fence_.Get());
 #endif
@@ -767,6 +984,24 @@ class Window {
     }
     slot.inputs.clear();
     slot.producer_fences.clear();
+    const auto& early = frame.early_guides;
+    const auto applied = settings_.status.applied_interpolations;
+    const bool split_guides = presenter != nullptr && max_paced_interpolations_ > 1 && applied >= 2
+                              && applied <= compatibility::MAX_INTERPOLATIONS
+        && early != nullptr && frame.enabled && generation_available_ && frame.camera_valid && settings_.InterpolationUsable()
+        && frame.hudless.texture == nullptr && frame.ui.texture == nullptr
+        && early->source_epoch == frame.source_epoch && early->source_sequence == frame.source_sequence
+        && early->fence != nullptr && early->value != 0
+        && early->fence.Get() == frame.guides_fence && early->value == frame.guides_value
+        && early->originals[0].Get() == frame.motion.texture && early->originals[1].Get() == frame.depth.texture
+        && SameDevice(early->images[0].Get()) && SameDevice(early->images[1].Get());
+    if (!split_guides) frame.early_guides.reset();
+    slot.early_guides = frame.early_guides;
+    if (ingress_queue_ != nullptr) {
+      if (const auto result = SnapshotInputs(slot, &frame); FAILED(result)) {
+        return finish(result, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+      }
+    }
     if (const auto reset = slot.allocator->Reset(); FAILED(reset)) {
       return finish(reset, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
     }
@@ -782,9 +1017,10 @@ class Window {
     if (create_list) {
       MarkCameraNeutralCommandsDx12(slot.commands.Get());
     }
+    const auto fg_waits_begin = slot.producer_fences.size();
     const auto wait_for_producer = [&](ID3D12Fence* fence, uint64_t value) {
       if (fence == nullptr || value == 0) return (fence == nullptr && value == 0 ? S_OK : E_INVALIDARG);
-      if (std::any_of(slot.producer_fences.begin(), slot.producer_fences.end(), [&](const auto& wait) {
+      if (std::any_of(slot.producer_fences.begin() + fg_waits_begin, slot.producer_fences.end(), [&](const auto& wait) {
             return wait.first.Get() == fence && wait.second >= value;
           })) return S_OK;
       const auto result = queue_->Wait(fence, value);
@@ -793,30 +1029,42 @@ class Window {
       }
       return result;
     };
-    auto producer_wait = wait_for_producer(frame.producer_fence, frame.producer_value);
-    if (SUCCEEDED(producer_wait)) {
-      producer_wait = wait_for_producer(frame.base.producer_fence, frame.base.producer_value);
-    }
-    if (FAILED(producer_wait)) {
-      if (FAILED(slot.commands->Close())) {
-        slot.commands.Reset();
+    const auto wait_for_base = [&]() {
+      const auto result = wait_for_producer(frame.producer_fence, frame.producer_value);
+      if (FAILED(result)) return result;
+      return wait_for_producer(frame.base.producer_fence, frame.base.producer_value);
+    };
+    const auto record_base = [&](ID3D12GraphicsCommandList* commands) {
+      if (frame.base.texture != target.Get()) {
+        // The ingress base is read-only on the FG and display queues. Let both
+        // promote it from COMMON without publishing an exclusive transition.
+        if (ingress_queue_ == nullptr) {
+          Transition(commands, frame.base.texture, frame.base.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        }
+        Transition(commands, target.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+        commands->CopyResource(target.Get(), frame.base.texture);
+        Transition(commands, target.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+        if (ingress_queue_ == nullptr) {
+          Transition(commands, frame.base.texture, D3D12_RESOURCE_STATE_COPY_SOURCE, frame.base.state);
+        }
+      } else {
+        Transition(commands, target.Get(), frame.base.state, D3D12_RESOURCE_STATE_PRESENT);
       }
-      if (!slot.producer_fences.empty()) {
-        prepared.completion_result = SignalSlot(index);
+    };
+    if (!split_guides) {
+      if (const auto producer_wait = wait_for_base(); FAILED(producer_wait)) {
+        if (FAILED(slot.commands->Close())) {
+          slot.commands.Reset();
+        }
+        if (!slot.producer_fences.empty()) {
+          prepared.completion_result = SignalSlot(index);
+        }
+        return finish(producer_wait, XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE);
       }
-      return finish(producer_wait, XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE);
+      record_base(slot.commands.Get());
     }
     slot.inputs.emplace_back(target);
     slot.inputs.emplace_back(frame.base.texture);
-    if (frame.base.texture != target.Get()) {
-      Transition(slot.commands.Get(), frame.base.texture, frame.base.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-      Transition(slot.commands.Get(), target.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
-      slot.commands->CopyResource(target.Get(), frame.base.texture);
-      Transition(slot.commands.Get(), target.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-      Transition(slot.commands.Get(), frame.base.texture, D3D12_RESOURCE_STATE_COPY_SOURCE, frame.base.state);
-    } else {
-      Transition(slot.commands.Get(), target.Get(), frame.base.state, D3D12_RESOURCE_STATE_PRESENT);
-    }
     bool finite_constants = true;
     for (float value : frame.constants.viewMatrix) finite_constants &= std::isfinite(value);
     for (float value : frame.constants.projectionMatrix) finite_constants &= std::isfinite(value);
@@ -979,7 +1227,8 @@ class Window {
       for (const auto& [resource, type] : std::array{
                std::pair{static_cast<const Resource*>(&sdk_motion), XEFG_SWAPCHAIN_RES_MOTION_VECTOR},
                std::pair{static_cast<const Resource*>(&sdk_depth), XEFG_SWAPCHAIN_RES_DEPTH},
-               std::pair{&frame.hudless, XEFG_SWAPCHAIN_RES_HUDLESS_COLOR}, std::pair{&frame.ui, XEFG_SWAPCHAIN_RES_UI}}) {
+               std::pair{static_cast<const Resource*>(&frame.hudless), XEFG_SWAPCHAIN_RES_HUDLESS_COLOR},
+               std::pair{static_cast<const Resource*>(&frame.ui), XEFG_SWAPCHAIN_RES_UI}}) {
         if (result < 0) break;
         if (resource->texture == nullptr) continue;
         result = tag({.type = type, .validity = XEFG_SWAPCHAIN_RV_ONLY_NOW, .resourceBase = resource->offset,
@@ -1014,30 +1263,83 @@ class Window {
       prepared.resources_tagged = result >= 0;
     }
     prepared.interpolation_enabled = interpolate && result >= 0;
-    if (observe_base_ != nullptr) {
-      observe_base_(slot.commands.Get(), target.Get(), D3D12_RESOURCE_STATE_PRESENT,
-                    frame.source_epoch, frame.source_sequence, frame.color_version, observer_context_);
-    }
-    if (const auto close = slot.commands->Close(); FAILED(close)) {
-      slot.commands.Reset();
+    const auto observe = [&](ID3D12GraphicsCommandList* commands) {
+      if (observe_base_ != nullptr) {
+        observe_base_(commands, target.Get(), D3D12_RESOURCE_STATE_PRESENT,
+                      frame.source_epoch, frame.source_sequence, frame.color_version, observer_context_);
+      }
+    };
+    const auto failed_submission = [&](HRESULT error, xefg_swapchain_result_t status) {
       reset_history_ = true;
       prepared.Record(SetEnabledLocked(false, &prepared.disable_result));
       if (!slot.producer_fences.empty()) {
         prepared.completion_result = SignalSlot(index);
       }
-      return finish(close, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+      return finish(error, status);
+    };
+    if (!split_guides) observe(slot.commands.Get());
+    if (const auto close = slot.commands->Close(); FAILED(close)) {
+      slot.commands.Reset();
+      return failed_submission(close, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+    }
+    if (split_guides) {
+      const bool new_base_list = slot.base_commands == nullptr;
+      const auto open_base = (new_base_list
+          ? device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
+                                       IID_PPV_ARGS(&slot.base_commands))
+          : slot.base_commands->Reset(slot.allocator.Get(), nullptr));
+      if (FAILED(open_base)) {
+        slot.base_commands.Reset();
+        return failed_submission(open_base, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+      }
+      if (new_base_list) MarkCameraNeutralCommandsDx12(slot.base_commands.Get());
+      record_base(slot.base_commands.Get());
+      observe(slot.base_commands.Get());
+      if (const auto close_base = slot.base_commands->Close(); FAILED(close_base)) {
+        slot.base_commands.Reset();
+        return failed_submission(close_base, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+      }
     }
     ID3D12CommandList* lists[]{slot.commands.Get()};
 #if defined(NR_NEXUS_DEV_CONTROL)
-    const auto submit_start = timing_this_list ? xefg_stage_timing::Qpc() : 0;
+    const auto submit_start = (timing_this_list || (split_guides && xefg_stage_timing::Enabled())
+                                ? xefg_stage_timing::Qpc() : 0);
 #endif
     queue_->ExecuteCommandLists(1, lists);
 #if defined(NR_NEXUS_DEV_CONTROL)
+    const auto submit_end = (submit_start != 0 ? xefg_stage_timing::Qpc() : 0);
     if (prepared.resources_tagged && submit_start != 0) {
-      slot.timing.RecordCpu(submit_start, xefg_stage_timing::Qpc());
+      slot.timing.RecordCpu(submit_start, submit_end);
     }
 #endif
     slot.depth_state = depth_state;
+    if (split_guides) {
+      // OnlyNow has recorded guide reads. Proxy Present still follows the
+      // final B copy on this queue, after all application color writes.
+      if (const auto base_wait = wait_for_base(); FAILED(base_wait)) {
+        return failed_submission(base_wait, XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE);
+      }
+      ID3D12CommandList* base_lists[]{slot.base_commands.Get()};
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const auto base_submit = (submit_start != 0 ? xefg_stage_timing::Qpc() : 0);
+#endif
+      queue_->ExecuteCommandLists(1, base_lists);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (base_submit != 0) {
+        TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGGuidePreprocess", TraceLoggingLevel(5),
+            TraceLoggingUInt64(frame.source_epoch, "SourceEpoch"),
+            TraceLoggingUInt64(frame.source_sequence, "SourceSequence"),
+            TraceLoggingUInt32(frame.present_id, "PresentId"), TraceLoggingBool(prepared.resources_tagged, "Tagged"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue_.Get()), "Queue"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame.guides_fence), "Fence"),
+            TraceLoggingUInt64(frame.guides_value, "FenceValue"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame.producer_fence), "BaseFence"),
+            TraceLoggingUInt64(frame.producer_value, "BaseFenceValue"),
+            TraceLoggingUInt64(submit_start, "SubmitQpc"), TraceLoggingUInt64(submit_end, "ReturnQpc"),
+            TraceLoggingUInt64(base_submit, "BaseSubmitQpc"), TraceLoggingUInt64(xefg_stage_timing::Qpc(), "BaseReturnQpc"));
+      }
+#endif
+    }
     prepared.completion_result = SignalSlot(index);
     if (FAILED(prepared.completion_result)) {
       reset_history_ = true;
@@ -1061,8 +1363,8 @@ class Window {
       slot.guide_sample.Submitted(slot.fence_value);
     }
 #endif
-    prepared.first_read_fence = fence_.Get();
-    prepared.first_read_value = slot.fence_value;
+    prepared.first_read_fence = (ingress_queue_ != nullptr ? ingress_fence_.Get() : fence_.Get());
+    prepared.first_read_value = (ingress_queue_ != nullptr ? slot.ingress_value : slot.fence_value);
     prepared.base_already_queued = frame.base.texture == target.Get();
     prepared.color_read_submitted = !prepared.base_already_queued;
     if (!prepared.interpolation_enabled) {
@@ -1072,6 +1374,10 @@ class Window {
       }
     }
     if (result < 0) return finish(E_FAIL, result);
+    if (presenter != nullptr) {
+      pending_bases_.push_back({.image = slot.ingress_images.front(), .ready_fence = ingress_fence_,
+          .ready_value = slot.ingress_value, .source_sequence = frame.source_sequence});
+    }
     current_ = prepared;
     current_slot_ = index;
     current_history_ = history;
@@ -1087,8 +1393,24 @@ class Window {
                                     : swapchain_->Present1(interval, flags, parameters));
     }
     if (!prepared_ || resizing_) return DXGI_ERROR_INVALID_CALL;
-    if (current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING
-        && (interval != retry_interval_ || flags != retry_flags_)) return DXGI_ERROR_INVALID_CALL;
+    auto* const output_presenter = StagedPresenter();
+    auto* presenter = (ingress_queue_ != nullptr ? output_presenter : nullptr);
+    const bool staged_multiframe = presenter != nullptr && max_paced_interpolations_ > 1;
+    const bool retrying = current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING;
+    if (retrying) {
+      if (interval != retry_interval_ || flags != retry_flags_) return DXGI_ERROR_INVALID_CALL;
+      // Nothing confirmed on this attempt can identify callbacks from a
+      // second Present of the same source. Keep it pending for the host.
+      if (staged_multiframe) {
+        if (const auto removed = PhysicalDeviceFailure(presenter->Failure()); FAILED(removed)) {
+          current_.present_result = removed;
+          prepared_ = false;
+        }
+        if (receipt != nullptr) *receipt = current_;
+        return current_.present_result;
+      }
+    }
+    const bool unconfirmed_retry = retrying && presenter != nullptr && presenter->HasUnconfirmedOutputs();
     current_.present_status_valid = false;
     current_.sdk_present = {};
     current_.present_status_result.reset();
@@ -1096,6 +1418,14 @@ class Window {
     current_.present_end_marker.reset();
     if (output_timing_ != nullptr) {
       if (const auto failure = output_timing_->Failure(); FAILED(failure)) {
+        if (staged_multiframe && SUCCEEDED(PhysicalDeviceFailure(failure))) {
+          current_.recoverable_output_failure = true;
+          current_.present_result = DXGI_ERROR_WAS_STILL_DRAWING;
+          retry_interval_ = interval;
+          retry_flags_ = flags;
+          if (receipt != nullptr) *receipt = current_;
+          return current_.present_result;
+        }
         // This transaction has not entered the SDK. A prior accepted output
         // remains accepted even when the physical chain later fails.
         current_.present_result = failure;
@@ -1131,12 +1461,18 @@ class Window {
     if (current_.PresentIdBound()) {
       current_.present_start_marker = runtime_->xellAddMarkerData(latency_, current_.present_id, XELL_PRESENT_START);
     }
+    const auto applied_interpolations = settings_.status.applied_interpolations;
+    const bool eligible_count = (staged_multiframe
+        ? applied_interpolations > 1 && applied_interpolations <= max_paced_interpolations_
+            && settings_.status.interpolation_state == SettingState::APPLIED
+        : applied_interpolations == 1);
+    const bool can_pace = current_.interpolation_enabled && !current_.reset_history && eligible_count
+        && interval == 0 && settings_.status.xell_minimum_interval_us == 0;
     if (output_timing_ != nullptr) {
-      const bool can_pace = (current_.interpolation_enabled && !current_.reset_history
-                             && settings_.status.applied_interpolations == 1 && interval == 0
-                             && settings_.status.xell_minimum_interval_us == 0);
       output_timing_->BeginApplication(can_pace, current_.present_id);
     }
+    const bool order_generated_copy = dx11_copy_order_enabled_ && can_pace && !retrying && output_presenter != nullptr;
+    const auto admitted_before = (order_generated_copy ? output_presenter->AdmittedSequence() : 0);
     current_.present_result = (parameters == nullptr ? swapchain_->Present(interval, flags)
                                                      : swapchain_->Present1(interval, flags, parameters));
     if (output_timing_ != nullptr) {
@@ -1144,6 +1480,18 @@ class Window {
     }
     if (current_.PresentIdBound()) {
       current_.present_end_marker = runtime_->xellAddMarkerData(latency_, current_.present_id, XELL_PRESENT_END);
+    }
+    if (staged_multiframe && FAILED(current_.present_result) && current_.present_result != DXGI_ERROR_WAS_STILL_DRAWING) {
+      const auto failure = presenter->Failure();
+      if ((FAILED(failure) || presenter->HasRejectedOutput()) && SUCCEEDED(PhysicalDeviceFailure(failure))
+          && SUCCEEDED(PhysicalDeviceFailure(current_.present_result))) {
+        current_.recoverable_output_failure = true;
+        current_.present_result = DXGI_ERROR_WAS_STILL_DRAWING;
+      }
+    }
+    if (staged_multiframe && current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING
+        && (flags & DXGI_PRESENT_DO_NOT_WAIT) == 0) {
+      current_.recoverable_output_failure = SUCCEEDED(PhysicalDeviceFailure(presenter->Failure()));
     }
     current_.present_status_result = runtime_->xefgSwapChainGetLastPresentStatus(context_, &current_.sdk_present);
     current_.Record(*current_.present_status_result);
@@ -1155,9 +1503,12 @@ class Window {
         sdk_enabled_ = current_.sdk_present.isFrameGenEnabled != 0;
       }
     }
+    const auto outputs = current_.sdk_present.framesPresented;
+    const bool generated_output = current_.GeneratedOutputWasQueued();
+    const bool full_staged_group = generated_output && outputs == applied_interpolations + 1;
     if (output_timing_ != nullptr) {
-      output_timing_->EndApplication(current_.present_result == S_OK && current_.GeneratedOutputWasQueued()
-                                     && current_.sdk_present.framesPresented == 2);
+      output_timing_->EndApplication(
+          staged_multiframe ? can_pace && full_staged_group : generated_output && outputs == 2);
     }
     if (current_.present_result != DXGI_ERROR_WAS_STILL_DRAWING
         && (current_.present_result != S_OK || !current_.present_status_valid || sdk_enabled_ != true)) {
@@ -1168,6 +1519,9 @@ class Window {
     current_.completion_result = SignalSlot(current_slot_);
     if (FAILED(current_.completion_result)) {
       current_.Record(XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
+    } else if (order_generated_copy && current_.present_result == S_OK && generated_output && outputs == 2) {
+      // The Bridge queue has finished accepting the current source.
+      output_presenter->OrderCopyBeforeNextSource(queue_.Get(), current_.present_id, admitted_before);
     }
     if (current_.present_result == S_OK && current_.base_already_queued) {
       current_.color_read_submitted = true;
@@ -1185,6 +1539,49 @@ class Window {
       reset_history_ = true;
     }
     settings_.ReadPresent(current_);
+    using standalone_xefg_output::BaseDelivery;
+    if (!pending_bases_.empty() && pending_bases_.back().delivery == BaseDelivery::PREPARING) {
+      if (current_.present_result == S_OK) {
+        auto& base = pending_bases_.back();
+        base.interval = interval;
+        base.flags = flags;
+        const auto final_sequence = expected_staged_outputs_ + outputs;
+        const auto& version = runtime_->fg_version;
+        const bool known_final_base = staged_multiframe || outputs == 1
+            || (outputs == 2 && version.major == 1 && version.minor == 3 && version.patch == 1);
+        bool confirmed = false;
+        if (!unconfirmed_retry && current_.present_status_valid && outputs != 0) {
+          if (staged_multiframe) {
+            // For the locked runtime a full group is I…B, including when the
+            // B callback arrives after the proxy Present. Keep its ingress B
+            // until the physical writer has accepted that final sequence.
+            if (outputs == 1 || full_staged_group) {
+              confirmed = presenter->ConfirmOutputs(final_sequence, outputs,
+                  (can_pace && full_staged_group ? current_.present_id : 0), &base);
+            }
+          } else {
+            confirmed = presenter->ConfirmOutputs(final_sequence, 0, 0, known_final_base ? &base : nullptr);
+          }
+        }
+        if (confirmed) {
+          expected_staged_outputs_ = final_sequence;
+          if (known_final_base) {
+            base.delivery = BaseDelivery::SDK;
+          } else {
+            pending_bases_.pop_back();
+          }
+        } else {
+          // None of this source's staged outputs could have reached DXGI.
+          // Its accepted B belongs to the host even if the SDK calls back later.
+          base.delivery = BaseDelivery::HOST;
+          staged_outputs_indeterminate_ = true;
+          current_.reset_history = true;
+        }
+      } else if (current_.present_result != DXGI_ERROR_WAS_STILL_DRAWING) {
+        pending_bases_.pop_back();
+        staged_outputs_indeterminate_ = presenter->HasUnconfirmedOutputs();
+      }
+    }
     prepared_ = current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING;
     retry_interval_ = interval;
     retry_flags_ = flags;
@@ -1196,6 +1593,9 @@ class Window {
     std::unique_lock lock(mutex_);
     if (context_ == nullptr || retiring_) return XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
     if (!prepared_) return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    if (ingress_queue_ != nullptr && current_.present_result == DXGI_ERROR_WAS_STILL_DRAWING) {
+      staged_outputs_indeterminate_ = true;
+    }
     prepared_ = false;
     reset_history_ = true;
     settings_.ClearPresent();
@@ -1267,12 +1667,16 @@ class Window {
     std::unique_lock lock(mutex_);
     retiring_ = true;
     if (output_timing_ != nullptr) output_timing_->Suspend();
+    if (auto* presenter = StagedPresenter(); presenter != nullptr && (ingress_queue_ != nullptr || presenter->HasCopyOrderWait())) {
+      presenter->StopReceivingOutputs();
+    }
     prepared_ = false;
     const auto drain = Drain();
     if (FAILED(drain) && SUCCEEDED(device_->GetDeviceRemovedReason())) {
       return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
     }
     slots_.clear();
+    pending_bases_.clear();
     unfenced_slot_.reset();
     swapchain_.Reset();
     if (context_ != nullptr) {
@@ -1297,6 +1701,9 @@ class Window {
       latency_ = nullptr;
     }
     fence_.Reset();
+    ingress_fence_.Reset();
+    ingress_queue_.Reset();
+    ingress_submitted_ = 0;
     queue_.Reset();
     device_.Reset();
     queue_device_identity_ = nullptr;
@@ -1305,11 +1712,157 @@ class Window {
     event_ = nullptr;
     proxy_released_.reset();
     output_timing_.reset();
+    physical_output_.reset();
     runtime_.reset();
     return XEFG_SWAPCHAIN_RESULT_SUCCESS;
   }
 
  private:
+  HRESULT PhysicalDeviceFailure(HRESULT result) const noexcept {
+    switch (result) {
+      case DXGI_ERROR_DEVICE_HUNG:
+      case DXGI_ERROR_DEVICE_REMOVED:
+      case DXGI_ERROR_DEVICE_RESET:
+      case DXGI_ERROR_DRIVER_INTERNAL_ERROR:
+        return result;
+      default:
+        return device_->GetDeviceRemovedReason();
+    }
+  }
+
+  HRESULT SealIngress() noexcept {
+    if (ingress_unfenced_ == nullptr) return S_OK;
+    const auto next = ingress_submitted_ + 1;
+    const auto result = ingress_queue_->Signal(ingress_fence_.Get(), next);
+    if (SUCCEEDED(result)) {
+      ingress_submitted_ = next;
+      ingress_unfenced_->ingress_value = next;
+      ingress_unfenced_ = nullptr;
+    }
+    return result;
+  }
+
+  // Snapshot on the application's queue. The old FG queue owns only these
+  // copies, so its retirement cannot extend the application's color/guide reads.
+  HRESULT SnapshotInputs(Slot& slot, Frame* frame) noexcept {
+    if (const auto result = SealIngress(); FAILED(result)) return result;
+    if (!frame->enabled || !settings_.InterpolationUsable()) {
+      frame->motion = {};
+      frame->depth = {};
+      frame->hudless = {};
+      frame->ui = {};
+      frame->guides_fence = nullptr;
+      frame->guides_value = 0;
+    }
+    if (slot.ingress_allocator == nullptr) {
+      const auto result = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                           IID_PPV_ARGS(&slot.ingress_allocator));
+      if (FAILED(result)) return result;
+    }
+    if (const auto result = slot.ingress_allocator->Reset(); FAILED(result)) return result;
+    const bool split_guides = frame->early_guides != nullptr;
+    const std::array resources{&frame->base, split_guides ? nullptr : &frame->motion,
+                               split_guides ? nullptr : &frame->depth, &frame->hudless, &frame->ui};
+    for (size_t index = 0; index < resources.size(); ++index) {
+      if (resources[index] == nullptr) continue;
+      const auto& input = *resources[index];
+      if (input.texture == nullptr) continue;
+      if (!SameDevice(input.texture)) return E_INVALIDARG;
+      auto desc = input.texture->GetDesc();
+      auto& image = slot.ingress_images[index];
+      if (index == 0) {
+        desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        if (image != nullptr && std::any_of(pending_bases_.begin(), pending_bases_.end(), [&](const auto& base) {
+              return base.image == image;
+            })) {
+          image.Reset();
+        }
+      }
+      if (image != nullptr) {
+        const auto old = image->GetDesc();
+        if (old.Dimension != desc.Dimension || old.Width != desc.Width || old.Height != desc.Height
+            || old.DepthOrArraySize != desc.DepthOrArraySize || old.MipLevels != desc.MipLevels
+            || old.Format != desc.Format || old.SampleDesc.Count != desc.SampleDesc.Count
+            || old.SampleDesc.Quality != desc.SampleDesc.Quality || old.Layout != desc.Layout || old.Flags != desc.Flags) {
+          image.Reset();
+        }
+      }
+      if (image == nullptr) {
+        const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+        const auto result = device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&image));
+        if (FAILED(result)) return result;
+      }
+    }
+    const auto wait_source = [&](ID3D12Fence* fence, uint64_t value) noexcept {
+      if (fence == nullptr || value == 0) return (fence == nullptr && value == 0 ? S_OK : E_INVALIDARG);
+      const auto result = ingress_queue_->Wait(fence, value);
+      if (SUCCEEDED(result)) {
+        slot.producer_fences.emplace_back(ComPtr<ID3D12Fence>{fence}, value);
+        ingress_unfenced_ = &slot;
+      }
+      return result;
+    };
+    if (const auto result = wait_source(frame->producer_fence, frame->producer_value); FAILED(result)) return result;
+    if (!split_guides) {
+      if (const auto result = wait_source(frame->guides_fence, frame->guides_value); FAILED(result)) return result;
+    }
+    for (const auto* input : resources) {
+      if (input == nullptr || input->texture == nullptr) continue;
+      if (const auto result = wait_source(input->producer_fence, input->producer_value); FAILED(result)) return result;
+    }
+    const bool new_list = slot.ingress_commands == nullptr;
+    const auto open = (new_list
+        ? device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.ingress_allocator.Get(), nullptr,
+                                     IID_PPV_ARGS(&slot.ingress_commands))
+        : slot.ingress_commands->Reset(slot.ingress_allocator.Get(), nullptr));
+    if (FAILED(open)) return open;
+    if (new_list) MarkCameraNeutralCommandsDx12(slot.ingress_commands.Get());
+    auto* commands = slot.ingress_commands.Get();
+    for (size_t index = 0; index < resources.size(); ++index) {
+      if (resources[index] == nullptr) continue;
+      auto& input = *resources[index];
+      if (input.texture == nullptr) continue;
+      auto* image = slot.ingress_images[index].Get();
+      slot.inputs.emplace_back(input.texture);
+      Transition(commands, input.texture, input.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      Transition(commands, image, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+      commands->CopyResource(image, input.texture);
+      Transition(commands, image, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+      Transition(commands, input.texture, D3D12_RESOURCE_STATE_COPY_SOURCE, input.state);
+      input.texture = image;
+      input.state = D3D12_RESOURCE_STATE_COMMON;
+      input.producer_fence = nullptr;
+      input.producer_value = 0;
+    }
+    if (const auto result = commands->Close(); FAILED(result)) {
+      slot.ingress_commands.Reset();
+      return result;
+    }
+    ID3D12CommandList* work[]{commands};
+    ingress_queue_->ExecuteCommandLists(1, work);
+    ingress_unfenced_ = &slot;
+    const auto signal = SealIngress();
+    if (FAILED(signal)) return signal;
+    frame->producer_fence = ingress_fence_.Get();
+    frame->producer_value = ingress_submitted_;
+    if (split_guides) {
+      const auto& guides = *frame->early_guides;
+      frame->motion.texture = guides.images[0].Get();
+      frame->motion.state = D3D12_RESOURCE_STATE_COMMON;
+      frame->motion.producer_fence = nullptr;
+      frame->motion.producer_value = 0;
+      frame->depth.texture = guides.images[1].Get();
+      frame->depth.state = D3D12_RESOURCE_STATE_COMMON;
+      frame->depth.producer_fence = nullptr;
+      frame->depth.producer_value = 0;
+    } else {
+      frame->guides_fence = nullptr;
+      frame->guides_value = 0;
+    }
+    return S_OK;
+  }
+
   xefg_swapchain_result_t SetEnabledLocked(bool enable, std::optional<xefg_swapchain_result_t>* call = nullptr) {
     if (!enable && output_timing_ != nullptr) output_timing_->Suspend();
     if (sdk_enabled_ == enable) return XEFG_SWAPCHAIN_RESULT_SUCCESS;
@@ -1328,7 +1881,12 @@ class Window {
   void ApplySettingsLocked(const Settings& requested) {
     const auto applied = settings_.status.applied_interpolations;
     const bool between_frames = !prepared_ && !resizing_ && !retiring_;
-    settings_.ApplyInterpolation(*runtime_, context_, requested.interpolations, between_frames);
+    auto* const receiver = (settings_.status.managed_receiver_interpolations != 0 ? StagedPresenter() : nullptr);
+    // Prior callbacks must already own snapshots before their SDK count can
+    // change. Their copies and B acknowledgements remain ordered on this writer.
+    const bool between_output_groups = applied == requested.interpolations || receiver == nullptr
+        || !receiver->HasUnsettledOutputRange();
+    settings_.ApplyInterpolation(*runtime_, context_, requested.interpolations, between_frames && between_output_groups);
     settings_.ApplyXeLL(*runtime_, latency_, requested.xell_minimum_interval_us, between_frames,
                         quiesce_xell_gpu_, xell_context_);
     if (settings_.status.applied_interpolations != applied) {
@@ -1353,8 +1911,8 @@ class Window {
       std::vector<Slot> slots(count);
       for (auto& slot : slots) {
         // Reserve all retained references before any command list can be open.
-        slot.inputs.reserve(10);
-        slot.producer_fences.reserve(7);
+        slot.inputs.reserve(16);
+        slot.producer_fences.reserve(10);
         const auto result = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator));
         if (FAILED(result)) return result;
       }
@@ -1378,6 +1936,13 @@ class Window {
   }
 
   HRESULT Drain() {
+    if (ingress_queue_ != nullptr) {
+      if (const auto signal = SealIngress(); FAILED(signal)) return signal;
+      if (ingress_submitted_ != 0 && ingress_fence_->GetCompletedValue() < ingress_submitted_) {
+        const auto result = ingress_fence_->SetEventOnCompletion(ingress_submitted_, nullptr);
+        if (FAILED(result)) return result;
+      }
+    }
     if (unfenced_slot_.has_value()) {
       const auto signal = SignalSlot(*unfenced_slot_);
       if (FAILED(signal)) return signal;
@@ -1398,6 +1963,9 @@ class Window {
     auto completed = fence_->GetCompletedValue();
     if (completed != UINT64_MAX && completed < value) {
       if (do_not_wait) return DXGI_ERROR_WAS_STILL_DRAWING;
+      if (auto* presenter = StagedPresenter(); dx11_copy_order_enabled_ && presenter != nullptr) {
+        presenter->BypassCopyOrderForDrain();
+      }
       const auto result = fence_->SetEventOnCompletion(value, event_);
       if (FAILED(result)) return result;
       const auto wait = WaitForSingleObject(event_, INFINITE);
@@ -1411,12 +1979,41 @@ class Window {
     return (completed >= value ? S_OK : E_FAIL);
   }
 
+  void PublishDx11CopyOrderControl() noexcept {
+    const XeFGDx11CopyOrderControl control{
+        .context = this,
+        .enable = +[](void* context) noexcept {
+          auto& self = *static_cast<Window*>(context);
+          std::unique_lock lock(self.mutex_);
+          self.dx11_copy_order_enabled_ = !self.retiring_;
+        },
+        .before_drain = +[](void* context) noexcept {
+          auto& self = *static_cast<Window*>(context);
+          std::unique_lock lock(self.mutex_);
+          if (auto* presenter = self.StagedPresenter(); presenter != nullptr) {
+            presenter->BypassCopyOrderForDrain();
+          }
+        },
+    };
+    static_cast<void>(swapchain_->SetPrivateData(XEFG_DX11_COPY_ORDER_CONTROL, sizeof(control), &control));
+  }
+
   mutable std::shared_mutex mutex_;
+  bool dx11_copy_order_enabled_ = false;
   std::shared_ptr<Runtime> runtime_;
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> queue_;
+  ComPtr<ID3D12CommandQueue> ingress_queue_;
+  ComPtr<ID3D12Fence> ingress_fence_;
+  uint64_t ingress_submitted_ = 0;
+  Slot* ingress_unfenced_ = nullptr;
+  uint64_t expected_staged_outputs_ = 0;
+  std::deque<standalone_xefg_output::BaseFrame> pending_bases_;
+  UINT max_paced_interpolations_ = 1;
+  bool staged_outputs_indeterminate_ = false;
   ComPtr<IDXGISwapChain4> swapchain_;
   std::shared_ptr<standalone_xefg_output::Timing> output_timing_;
+  std::shared_ptr<standalone_xefg_output::PhysicalOutput> physical_output_;
   std::shared_ptr<std::atomic_bool> proxy_released_;
   ComPtr<ID3D12Fence> fence_;
   HANDLE event_ = nullptr;

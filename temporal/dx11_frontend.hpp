@@ -481,7 +481,8 @@ class Frontend final : public IDXGISwapChain4 {
   WindowFunctionsDx12 window_functions;
   void* window_owner = nullptr;
   ComPtr<IDXGISwapChain4> physical;
-  IDXGISwapChain2* application_latency_chain = nullptr;
+  ComPtr<IDXGISwapChain2> application_latency_chain;
+  XeFGDx11CopyOrderControl copy_order;
   std::optional<FrameLatencyBridge> frame_latency_bridge;
   VisibleDisplayCadence display_cadence;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -609,6 +610,7 @@ class Frontend final : public IDXGISwapChain4 {
                                      && size == sizeof(version) && version == HOST_GUI_READS_END_IN_PREPARE_DXGI_VERSION;
     }
     application_latency_chain = TakeXeFGApplicationLatencyChain(physical.Get());
+    copy_order = TakeXeFGDx11CopyOrderControl(physical.Get());
     if (application_latency_chain == nullptr && (description.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0) {
       // Standalone XeFG records its fixed proxy buffer count when it creates the physical owner.
       UINT fixed_count = 0, size = sizeof(fixed_count);
@@ -695,6 +697,7 @@ class Frontend final : public IDXGISwapChain4 {
   }
 
   HRESULT WaitForCopies() {
+    if (copy_order.before_drain != nullptr) copy_order.before_drain(copy_order.context);
     if (context11 != nullptr) context11->Flush();
     if (completed12 == nullptr || completed12->GetCompletedValue() == UINT64_MAX) return S_OK;
     const auto result = SealReads();
@@ -988,6 +991,7 @@ class Frontend final : public IDXGISwapChain4 {
     // this primary reference is dropped, until the matching owner is drained.
     physical.Reset();
     if (window_owner != nullptr) window_functions.destroy(window_owner);
+    application_latency_chain.Reset();
     application_buffers.clear();
     sdr_storage.Reset();
   }
@@ -1355,6 +1359,7 @@ class Frontend final : public IDXGISwapChain4 {
           timing->copy_wait_begin_qpc = xefg_stage_timing::Qpc();
         }
 #endif
+        if (copy_order.before_drain != nullptr) copy_order.before_drain(copy_order.context);
         const auto result = completed12->SetEventOnCompletion(previous_copy, nullptr);
 #if defined(NR_NEXUS_DEV_CONTROL)
         if (timing != nullptr) {

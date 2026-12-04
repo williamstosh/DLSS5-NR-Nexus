@@ -240,6 +240,11 @@ inline const SdkApi API{
       if (!input->game_queue || !input->present_queue || !input->acquire_queue || info->imageArrayLayers != 1
           || info->minImageCount > FFX_FRAME_INTERPOLATION_SWAP_CHAIN_MAX_BUFFER_COUNT
           || (info->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) != 0) return VK_ERROR_FEATURE_NOT_PRESENT;
+      if (ResolvePromoted(input->device, input->device_proc, "vkWaitSemaphores", "vkWaitSemaphoresKHR") == nullptr
+          || ResolvePromoted(input->device, input->device_proc,
+              "vkGetSemaphoreCounterValue", "vkGetSemaphoreCounterValueKHR") == nullptr) {
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+      }
       const auto support = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(
           input->instance_proc(input->instance, "vkGetPhysicalDeviceSurfaceSupportKHR"));
       const auto capabilities = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(

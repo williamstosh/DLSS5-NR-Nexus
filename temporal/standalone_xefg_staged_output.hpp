@@ -9,18 +9,47 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <climits>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <utility>
 
+#include "standalone_xefg_output_factory.hpp"
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "dev_xefg_stage_timing.hpp"
+#endif
+
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_output {
 using Microsoft::WRL::ComPtr;
+
+enum class BaseDelivery { PREPARING, SDK, HOST };
+
+struct BaseFrame {
+  ComPtr<ID3D12Resource> image;
+  ComPtr<ID3D12Fence> ready_fence;
+  uint64_t ready_value = 0;
+  uint64_t source_sequence = 0;
+  std::shared_ptr<std::atomic_bool> physical_acceptance;
+  BaseDelivery delivery = BaseDelivery::PREPARING;
+  UINT interval = 0;
+  UINT flags = 0;
+
+  bool PhysicallyAccepted() const noexcept {
+    return physical_acceptance != nullptr && physical_acceptance->load(std::memory_order_acquire);
+  }
+};
 
 // The SDK writes the virtual ring on its producer queue. The output worker
 // selects and fills the physical backbuffer on the display queue.
 class StagedOutput {
  public:
+  // Up to three in-flight groups, each with five interpolations and one base.
+  static constexpr UINT SNAPSHOT_CAPACITY = 18;
+
   struct Transfer {
     uint64_t fence_value = 0;
     uint32_t slot = 0;
@@ -33,13 +62,20 @@ class StagedOutput {
   StagedOutput(const StagedOutput&) = delete;
   StagedOutput& operator=(const StagedOutput&) = delete;
   ~StagedOutput() {
+    bool admission_closed = false;
     if (capacity_wait_ != nullptr) {
       {
         std::unique_lock lock(mutex_);
-        stopping_ = true;
+        admission_closed = stopping_;
       }
+      StopAdmission();
       SetThreadpoolWait(capacity_wait_, nullptr, nullptr);
       WaitForThreadpoolWaitCallbacks(capacity_wait_, TRUE);
+    }
+    if (snapshot_wait_ != nullptr) {
+      SetThreadpoolWait(snapshot_wait_, nullptr, nullptr);
+      WaitForThreadpoolWaitCallbacks(snapshot_wait_, TRUE);
+      CloseThreadpoolWait(snapshot_wait_);
     }
     const auto drain = [this](ID3D12CommandQueue* queue, ID3D12Fence* fence, uint64_t value, HRESULT signal_error) {
       if (value == 0) return;
@@ -54,16 +90,30 @@ class StagedOutput {
     };
     // The proxy has joined the worker, but a failed output may still own GPU work.
     drain(display_.Get(), fence_.Get(), submitted_, signal_error_);
-    // A handoff without a copy still protects the SDK's last write. A failed
-    // admission signal may also have followed a write to the current slot.
-    const auto last_writer = handoff_submitted_ + (FAILED(handoff_signal_error_) ? 1 : 0);
-    drain(producer_.Get(), handoff_fence_.Get(), last_writer, handoff_signal_error_);
+    if (producer_ != nullptr) {
+      // An SDK callback can have written its slot before its Present gets
+      // rejected by retirement. Seal the producer after the proxy is released.
+      const auto last_writer = handoff_submitted_ + ((admission_closed || FAILED(handoff_signal_error_)) ? 1 : 0);
+      const auto signal = (admission_closed ? producer_->Signal(handoff_fence_.Get(), last_writer) : handoff_signal_error_);
+      drain(producer_.Get(), handoff_fence_.Get(), last_writer, signal);
+    }
+    // Cancellation may satisfy the order fence while either queue still
+    // retains a Wait or Signal on it. Keep it alive through both queue tails.
+    for (const auto* use : {&copy_order_ingress_use_, &copy_order_display_use_}) {
+      if (use->queue != nullptr) drain(use->queue.Get(), use->retired.Get(), use->value, use->signal_error);
+    }
     fence_.Reset();
     if (capacity_wait_ != nullptr) {
       CloseThreadpoolWait(capacity_wait_);
     }
     if (notify_ != nullptr) {
       CloseHandle(notify_);
+    }
+    if (snapshot_notify_ != nullptr) {
+      CloseHandle(snapshot_notify_);
+    }
+    if (snapshot_stopped_ != nullptr) {
+      CloseHandle(snapshot_stopped_);
     }
     if (copy_ready_ != nullptr) {
       CloseHandle(copy_ready_);
@@ -76,14 +126,20 @@ class StagedOutput {
     }
   }
 
-  HRESULT Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* display, IDXGISwapChain4* chain, UINT count) noexcept {
+  HRESULT Initialize(ID3D12CommandQueue* producer, ID3D12CommandQueue* display, IDXGISwapChain4* chain,
+                     UINT count, UINT snapshot_count = 0) noexcept {
     if (producer == nullptr || display == nullptr) return E_INVALIDARG;
     if (count < 2 || count > buffers_.size()) return DXGI_ERROR_UNSUPPORTED;
+    if (snapshot_count != 0 && (snapshot_count < 4 || snapshot_count > snapshots_.size())) {
+      return DXGI_ERROR_UNSUPPORTED;
+    }
     if (const auto hr = display->GetDevice(IID_PPV_ARGS(&device_)); FAILED(hr)) return hr;
     if (producer != display) {
       ComPtr<ID3D12Device> producer_device;
       if (const auto hr = producer->GetDevice(IID_PPV_ARGS(&producer_device)); FAILED(hr)) return hr;
       if (producer_device.Get() != device_.Get()) return DXGI_ERROR_UNSUPPORTED;
+    }
+    if (producer != display || snapshot_count != 0) {
       if (const auto hr = device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&handoff_fence_)); FAILED(hr)) return hr;
       producer_ = producer;
     }
@@ -94,7 +150,7 @@ class StagedOutput {
     const auto description = physical->GetDesc();
     if (const auto hr = MakeTextures(description, count, &buffers_); FAILED(hr)) return hr;
     buffer_count_ = count;
-    allocation_bytes_ = device_->GetResourceAllocationInfo(0, 1, &description).SizeInBytes * count;
+    allocation_bytes_ = device_->GetResourceAllocationInfo(0, 1, &description).SizeInBytes * (count + snapshot_count);
     // In addition to the actual backbuffers, allow one recording in front of
     // the real Present that will apply DXGI's own submission backpressure.
     if (const auto hr = MakeAllocators(count + 1); FAILED(hr)) return hr;
@@ -104,6 +160,31 @@ class StagedOutput {
                                                   IID_PPV_ARGS(&commands_)); FAILED(hr)) return hr;
     if (const auto hr = commands_->Close(); FAILED(hr)) return hr;
     if (const auto hr = device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)); FAILED(hr)) return hr;
+    if (snapshot_count != 0) {
+      if (const auto hr = MakeTextures(description, snapshot_count, &snapshots_, D3D12_RESOURCE_STATE_COMMON);
+          FAILED(hr)) return hr;
+      for (UINT index = 0; index < snapshot_count; ++index) {
+        if (const auto hr = device_->CreateCommandAllocator(
+                D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&snapshots_[index].allocator)); FAILED(hr)) return hr;
+      }
+      if (const auto hr = device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                    snapshots_[0].allocator.Get(), nullptr,
+                                                    IID_PPV_ARGS(&snapshot_commands_)); FAILED(hr)) return hr;
+      if (const auto hr = snapshot_commands_->Close(); FAILED(hr)) return hr;
+      snapshot_count_ = snapshot_count;
+      snapshot_stopped_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      if (snapshot_stopped_ == nullptr) return HRESULT_FROM_WIN32(GetLastError());
+      snapshot_notify_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+      if (snapshot_notify_ == nullptr) return HRESULT_FROM_WIN32(GetLastError());
+      snapshot_wait_ = CreateThreadpoolWait(
+          +[](PTP_CALLBACK_INSTANCE, void* owner, PTP_WAIT, TP_WAIT_RESULT) {
+            auto& output = *static_cast<StagedOutput*>(owner);
+            std::unique_lock lock(output.mutex_);
+            output.snapshot_notification_value_ = 0;
+            output.RefreshCapacity();
+          }, this, nullptr);
+      if (snapshot_wait_ == nullptr) return HRESULT_FROM_WIN32(GetLastError());
+    }
     capacity_ = CreateEventW(nullptr, TRUE, TRUE, nullptr);
     if (capacity_ == nullptr) return HRESULT_FROM_WIN32(GetLastError());
     notify_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -116,7 +197,7 @@ class StagedOutput {
         +[](PTP_CALLBACK_INSTANCE, void* owner, PTP_WAIT, TP_WAIT_RESULT) {
           auto& output = *static_cast<StagedOutput*>(owner);
           std::unique_lock lock(output.mutex_);
-          output.notification_pending_ = false;
+          output.notification_value_ = 0;
           output.RefreshCapacity();
         }, this, nullptr);
     if (capacity_wait_ == nullptr) return HRESULT_FROM_WIN32(GetLastError());
@@ -148,6 +229,37 @@ class StagedOutput {
   ID3D12Fence* HandoffFence() const noexcept { return handoff_fence_.Get(); }
   uint64_t AllocationBytes() const noexcept { return allocation_bytes_.load(std::memory_order_relaxed); }
 
+  bool InitializeCopyOrder() noexcept {
+    return SUCCEEDED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&copy_order_ingress_use_.retired)))
+           && SUCCEEDED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&copy_order_display_use_.retired)))
+           && SUCCEEDED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&copy_order_fence_)));
+  }
+
+  ID3D12Fence* CopyOrderFence() const noexcept { return copy_order_fence_.Get(); }
+
+  // The order owner has serialized this seal with the final Wait and Signal.
+  void SealCopyOrder(ID3D12CommandQueue* ingress, bool display_signaled) noexcept {
+    if (ingress != nullptr) {
+      copy_order_ingress_use_.Seal(ingress);
+    }
+    if (display_signaled) {
+      SealCopyOrderDisplay();
+    }
+  }
+
+  void SealCopyOrderDisplay() noexcept { copy_order_display_use_.Seal(display_.Get()); }
+
+  bool CopyOrderDisplayUseRetired() const noexcept {
+    const auto& use = copy_order_display_use_;
+    return use.value == 0 || use.retired->GetCompletedValue() >= use.value;
+  }
+
+  // The output worker must be idle before testing its most recent display copy.
+  bool DisplayIdle() const noexcept {
+    const auto completed = fence_->GetCompletedValue();
+    return completed != UINT64_MAX && completed >= submitted_;
+  }
+
   HRESULT SetMaximumLatency(UINT value) noexcept {
     if (value == 0 || value > DXGI_MAX_SWAP_CHAIN_BUFFERS) return DXGI_ERROR_INVALID_CALL;
     std::unique_lock lock(mutex_);
@@ -168,13 +280,34 @@ class StagedOutput {
   bool Writable() noexcept {
     std::unique_lock lock(mutex_);
     uint64_t completed = 0;
-    return SUCCEEDED(ReadCompleted(&completed)) && SlotWritable(current_, completed);
+    return !stopping_ && SUCCEEDED(ReadCompleted(&completed)) && SlotWritable(current_, completed);
+  }
+
+  UINT BufferCount() const noexcept {
+    std::shared_lock lock(mutex_);
+    return buffer_count_;
+  }
+
+  void AdvanceRetainedBase() noexcept {
+    std::unique_lock lock(mutex_);
+    current_ = (current_ + 1) % buffer_count_;
+    RefreshCapacity();
+  }
+
+  void StopAdmission() noexcept {
+    std::unique_lock lock(mutex_);
+    stopping_ = true;
+    SetEvent(capacity_);
+    if (snapshot_stopped_ != nullptr) {
+      SetEvent(snapshot_stopped_);
+    }
   }
 
   HRESULT WaitWritable(bool for_admission = false) noexcept {
     for (;;) {
       {
         std::unique_lock lock(mutex_);
+        if (stopping_) return DXGI_ERROR_INVALID_CALL;
         uint64_t completed = 0;
         if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
         if (SlotWritable(current_, completed) && (!for_admission || HasAdmissionRoom(completed))) return S_OK;
@@ -194,6 +327,7 @@ class StagedOutput {
     } else {
       lock.lock();
     }
+    if (stopping_) return DXGI_ERROR_INVALID_CALL;
     uint64_t completed = 0;
     if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
     const auto successor = (current_ + 1) % buffer_count_;
@@ -223,10 +357,114 @@ class StagedOutput {
     return S_OK;
   }
 
+  // Intel submits its write before entering Present and uses the same queue
+  // for its next slot. The snapshot read is already ahead of that next write
+  // when admission returns, including when the virtual ring wraps.
+  HRESULT AdmitSnapshot(bool nonblocking, UINT* virtual_slot, uint64_t* handoff_value, UINT* snapshot_index) noexcept {
+    if (virtual_slot == nullptr || handoff_value == nullptr || snapshot_index == nullptr) return E_POINTER;
+    std::unique_lock lock(mutex_, std::defer_lock);
+    if (nonblocking) {
+      if (!lock.try_lock()) return DXGI_ERROR_WAS_STILL_DRAWING;
+    } else {
+      lock.lock();
+    }
+    if (stopping_ || snapshot_count_ == 0) return DXGI_ERROR_INVALID_CALL;
+    const auto room = SnapshotCapacity();
+    if (FAILED(failure_)) return failure_;
+    if (room.index == snapshot_count_) return DXGI_ERROR_WAS_STILL_DRAWING;
+
+    auto& snapshot = snapshots_[room.index];
+    if (const auto hr = snapshot.allocator->Reset(); FAILED(hr)) return LatchFailure(hr);
+    if (const auto hr = snapshot_commands_->Reset(snapshot.allocator.Get(), nullptr); FAILED(hr)) return LatchFailure(hr);
+    auto* source = buffers_[current_].image.Get();
+    std::array<D3D12_RESOURCE_BARRIER, 2> barriers{
+        D3D12_RESOURCE_BARRIER{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                               .Transition = {source, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE}},
+        D3D12_RESOURCE_BARRIER{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                               .Transition = {snapshot.image.Get(), 0, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_COPY_DEST}},
+    };
+    snapshot_commands_->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+    snapshot_commands_->CopyResource(snapshot.image.Get(), source);
+    for (auto& barrier : barriers) {
+      std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    }
+    snapshot_commands_->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+    if (const auto hr = snapshot_commands_->Close(); FAILED(hr)) return LatchFailure(hr);
+    ID3D12CommandList* work[]{snapshot_commands_.Get()};
+    producer_->ExecuteCommandLists(1, work);
+    snapshot.write_retire = ++handoff_submitted_;
+    if (const auto hr = producer_->Signal(handoff_fence_.Get(), snapshot.write_retire); FAILED(hr)) {
+      handoff_signal_error_ = hr;
+      return LatchFailure(hr);
+    }
+
+    snapshot.pending = true;
+    *virtual_slot = current_;
+    *handoff_value = snapshot.write_retire;
+    *snapshot_index = room.index;
+    current_ = (current_ + 1) % buffer_count_;
+    RefreshCapacity();
+    return S_OK;
+  }
+
+  bool SnapshotWritable(UINT needed = 1) noexcept {
+    std::unique_lock lock(mutex_);
+    return !stopping_ && needed != 0 && needed <= snapshot_count_ && SnapshotCapacity(needed).available >= needed;
+  }
+
+  HRESULT WaitForSnapshot(UINT index, HANDLE deadline = nullptr) noexcept {
+    uint64_t ready = 0;
+    {
+      std::shared_lock lock(mutex_);
+      if (index >= snapshot_count_ || !snapshots_[index].pending) return DXGI_ERROR_INVALID_CALL;
+      ready = snapshots_[index].write_retire;
+    }
+    return WaitForFence(handoff_fence_.Get(), ready, snapshot_stopped_, deadline);
+  }
+
+  // The worker owns the slot until ReleaseSnapshot, even on cancellation.
+  // Admission must publish the index before its FIFO hands it to the worker.
+  HRESULT BeginSnapshot(IDXGISwapChain4* physical, UINT index, Transfer* transfer,
+                        PhysicalOutput* output, const void* writer) noexcept {
+    BaseFrame source;
+    {
+      std::unique_lock lock(mutex_);
+      if (index >= snapshot_count_ || !snapshots_[index].pending) return DXGI_ERROR_INVALID_CALL;
+      const auto& snapshot = snapshots_[index];
+      source.image = snapshot.image;
+      source.ready_fence = handoff_fence_;
+      source.ready_value = snapshot.write_retire;
+    }
+    return BeginCopy(physical, index, transfer, output, writer, &source, index, snapshot_stopped_);
+  }
+
+  // A discarded item supplies zero. A submitted copy retains its recorded
+  // read retirement even if returning that copy to the caller failed.
+  void ReleaseSnapshot(UINT index, uint64_t display_fence_value) noexcept {
+    std::unique_lock lock(mutex_);
+    if (index >= snapshot_count_ || !snapshots_[index].pending) return;
+    auto& snapshot = snapshots_[index];
+    snapshot.read_retire = (std::max)(snapshot.read_retire, display_fence_value);
+    snapshot.pending = false;
+    RefreshCapacity();
+  }
+
   // The sole output worker takes the slot from the FIFO. The caller drains
   // that FIFO and excludes the worker and admission during physical resize.
-  HRESULT Begin(IDXGISwapChain4* physical, UINT slot, Transfer* transfer) noexcept {
+  HRESULT Begin(IDXGISwapChain4* physical, UINT slot, Transfer* transfer,
+                PhysicalOutput* output, const void* writer, const BaseFrame* base,
+                HANDLE cancelled = nullptr) noexcept {
+    return BeginCopy(physical, slot, transfer, output, writer, base, UINT_MAX, cancelled);
+  }
+
+ private:
+  HRESULT BeginCopy(IDXGISwapChain4* physical, UINT slot, Transfer* transfer,
+                    PhysicalOutput* output, const void* writer, const BaseFrame* base, UINT snapshot_index,
+                    HANDLE cancelled) noexcept {
     if (transfer == nullptr) return E_POINTER;
+    if (output != nullptr && !output->CanPresent(writer)) return S_FALSE;
+    const bool snapshot = snapshot_index != UINT_MAX;
     const auto end = copies_.begin() + copy_count_;
     auto copy = end;
     for (;;) {
@@ -234,54 +472,98 @@ class StagedOutput {
       {
         std::unique_lock lock(mutex_);
         if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
-        if (slot >= buffer_count_ || !buffers_[slot].pending) return DXGI_ERROR_INVALID_CALL;
+        if (base == nullptr && (slot >= buffer_count_ || !buffers_[slot].pending)) return DXGI_ERROR_INVALID_CALL;
       }
       copy = std::find_if(copies_.begin(), end, [completed](const auto& item) { return item.retire <= completed; });
       if (copy != end) break;
       const auto oldest = std::min_element(copies_.begin(), end, [](const auto& a, const auto& b) {
         return a.retire < b.retire;
       });
-      if (const auto hr = WaitForCopy(oldest->retire); FAILED(hr)) return hr;
+      if (const auto hr = WaitForCopy(oldest->retire, cancelled); hr != S_OK) return hr;
     }
 
     const auto fail = [this](HRESULT error) {
       Fail(error);
       return error;
     };
-    auto& source = buffers_[slot];
+    auto* source = (base != nullptr ? nullptr : &buffers_[slot]);
+    auto* image = (base != nullptr ? base->image.Get() : source->image.Get());
+    auto* ready_fence = (base != nullptr ? base->ready_fence.Get() : handoff_fence_.Get());
+    const auto ready_value = (base != nullptr ? base->ready_value : source->handoff);
+    if (ready_value != 0) {
+      // Submit to the physical queue once this producer is ready. Waiting here
+      // keeps an unresolved handoff out of the display scheduler.
+      if (const auto hr = WaitForFence(ready_fence, ready_value, cancelled); hr != S_OK) return hr;
+    }
+    // Check ownership while serialized with the other physical writers.
+    // Producer waits stay outside this lock even when retirement is pending.
+    auto submission = (output != nullptr ? output->LockSubmission() : std::unique_lock<std::shared_mutex>{});
+    if (output != nullptr && !output->CanPresent(writer)) return S_FALSE;
+    if (cancelled != nullptr && WaitForSingleObject(cancelled, 0) == WAIT_OBJECT_0) return S_FALSE;
     const UINT destination_index = physical->GetCurrentBackBufferIndex();
     ComPtr<ID3D12Resource> destination;
     if (const auto hr = physical->GetBuffer(destination_index, IID_PPV_ARGS(&destination)); FAILED(hr)) return fail(hr);
     if (const auto hr = copy->allocator->Reset(); FAILED(hr)) return fail(hr);
     if (const auto hr = commands_->Reset(copy->allocator.Get(), nullptr); FAILED(hr)) return fail(hr);
 
-    // The producer handoff includes any SDK waits ahead of the final write.
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto copy_value = submitted_ + 1;
+    copy->timing.Start(device_.Get(), display_.Get(),
+                       {.group = xefg_stage_timing::OUTPUT_COPY_GROUP, .sequence = copy_value}, 4);
+    copy->timing.Mark(commands_.Get(), 0);
+#endif
+    // The snapshot uses implicit read promotion so display and FG can read it concurrently.
+    const UINT barrier_count = (base != nullptr ? 1u : 2u);
     std::array<D3D12_RESOURCE_BARRIER, 2> barriers{
         D3D12_RESOURCE_BARRIER{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                              .Transition = {source.image.Get(), 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE}},
-        D3D12_RESOURCE_BARRIER{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                               .Transition = {destination.Get(), 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST}},
+        D3D12_RESOURCE_BARRIER{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                              .Transition = {image, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE}},
     };
-    commands_->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-    commands_->CopyResource(destination.Get(), source.image.Get());
+    commands_->ResourceBarrier(barrier_count, barriers.data());
+#if defined(NR_NEXUS_DEV_CONTROL)
+    copy->timing.Mark(commands_.Get(), 1);
+#endif
+    commands_->CopyResource(destination.Get(), image);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    copy->timing.Mark(commands_.Get(), 2);
+#endif
     for (auto& barrier : barriers) {
       std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
     }
-    commands_->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+    commands_->ResourceBarrier(barrier_count, barriers.data());
+#if defined(NR_NEXUS_DEV_CONTROL)
+    copy->timing.Mark(commands_.Get(), 3);
+    copy->timing.Resolve(commands_.Get());
+#endif
     if (const auto hr = commands_->Close(); FAILED(hr)) return fail(hr);
 
-    if (source.handoff != 0) {
-      if (const auto hr = display_->Wait(handoff_fence_.Get(), source.handoff); FAILED(hr)) return fail(hr);
-    }
+    copy->snapshot = (base != nullptr ? base->image : nullptr);
     copy->destination = std::move(destination);
     ID3D12CommandList* work[]{commands_.Get()};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto submit_before = (copy->timing.Active() ? xefg_stage_timing::Qpc() : 0);
+#endif
     display_->ExecuteCommandLists(1, work);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (submit_before != 0) {
+      copy->timing.RecordCpu(submit_before, xefg_stage_timing::Qpc());
+    }
+#endif
     copy->retire = ++submitted_;
     const auto hr = display_->Signal(fence_.Get(), submitted_);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    copy->timing.Submitted(fence_.Get(), submitted_, 0, copy_value);
+#endif
     {
       std::unique_lock lock(mutex_);
-      source.retire = copy->retire;
-      source.pending = false;
+      if (source != nullptr) {
+        source->retire = copy->retire;
+        source->pending = false;
+      }
+      if (snapshot) {
+        snapshots_[snapshot_index].read_retire = copy->retire;
+      }
       if (FAILED(hr)) {
         signal_error_ = hr;
         return LatchFailure(hr);
@@ -290,33 +572,16 @@ class StagedOutput {
       if (FAILED(failure_)) return failure_;
     }
     *transfer = {.fence_value = copy->retire, .slot = slot, .destination_index = destination_index,
-                 .source = source.image.Get(), .destination = copy->destination.Get()};
+                 .source = image, .destination = copy->destination.Get()};
     return S_OK;
   }
 
-  // The worker owns the copy event. A terminal failure can cancel its wait,
-  // while the staged resources still belong to this object until retirement.
-  HRESULT WaitForCopy(uint64_t value) noexcept {
+ public:
+  // The worker owns the copy event. Resources still belong to this object
+  // until retirement when a terminal failure cancels its wait.
+  HRESULT WaitForCopy(uint64_t value, HANDLE cancelled = nullptr) noexcept {
     if (value > submitted_) return DXGI_ERROR_INVALID_CALL;
-    uint64_t completed = 0;
-    {
-      std::unique_lock lock(mutex_);
-      if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
-      if (completed >= value) return S_OK;
-    }
-
-    if (const auto hr = fence_->SetEventOnCompletion(value, copy_ready_); FAILED(hr)) {
-      Fail(hr);
-    } else {
-      const HANDLE events[]{copy_ready_, failed_};
-      if (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_FAILED) {
-        Fail(HRESULT_FROM_WIN32(GetLastError()));
-      }
-    }
-    std::unique_lock lock(mutex_);
-    if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
-    if (completed >= value) return S_OK;
-    return LatchFailure(E_UNEXPECTED);
+    return WaitForFence(fence_.Get(), value, cancelled);
   }
 
   void Fail(HRESULT error) noexcept {
@@ -350,6 +615,10 @@ class StagedOutput {
       if (std::any_of(buffers_.begin(), end, [](const auto& buffer) { return buffer.pending; })) {
         return DXGI_ERROR_INVALID_CALL;
       }
+      const auto snapshot_end = snapshots_.begin() + snapshot_count_;
+      if (std::any_of(snapshots_.begin(), snapshot_end, [](const auto& snapshot) { return snapshot.pending; })) {
+        return DXGI_ERROR_INVALID_CALL;
+      }
       description = buffers_[0].image->GetDesc();
     }
     description.Width = width;
@@ -360,6 +629,14 @@ class StagedOutput {
     std::array<Buffer, DXGI_MAX_SWAP_CHAIN_BUFFERS> next;
     if (const auto hr = MakeAllocators(next_count + 1); FAILED(hr)) return hr;
     if (const auto hr = MakeTextures(description, next_count, &next); FAILED(hr)) return hr;
+    std::array<Snapshot, SNAPSHOT_CAPACITY> next_snapshots;
+    if (snapshot_count_ != 0) {
+      if (const auto hr = MakeTextures(description, snapshot_count_, &next_snapshots, D3D12_RESOURCE_STATE_COMMON);
+          FAILED(hr)) return hr;
+      if (const auto hr = WaitForFence(handoff_fence_.Get(), handoff_submitted_, snapshot_stopped_); hr != S_OK) {
+        return (hr == S_FALSE ? DXGI_ERROR_INVALID_CALL : hr);
+      }
+    }
     if (completed < submitted_) {
       if (const auto hr = fence_->SetEventOnCompletion(submitted_, nullptr); FAILED(hr)) {
         return hr;
@@ -370,13 +647,18 @@ class StagedOutput {
       if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
     }
     for (auto& copy : copies_) {
+      copy.snapshot.Reset();
       copy.destination.Reset();
     }
     const auto result = resize();
     if (SUCCEEDED(result)) {
-      const auto allocation = device_->GetResourceAllocationInfo(0, 1, &description).SizeInBytes * next_count;
+      const auto allocation = device_->GetResourceAllocationInfo(0, 1, &description).SizeInBytes
+                              * (next_count + snapshot_count_);
       std::unique_lock lock(mutex_);
       buffers_ = std::move(next);
+      for (UINT index = 0; index < snapshot_count_; ++index) {
+        snapshots_[index].image = std::move(next_snapshots[index].image);
+      }
       buffer_count_ = next_count;
       copy_count_ = next_count + 1;
       current_ = 0;
@@ -393,10 +675,29 @@ class StagedOutput {
     uint64_t handoff = 0;
     bool pending = false;
   };
+  struct Snapshot {
+    ComPtr<ID3D12Resource> image;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    uint64_t write_retire = 0;
+    uint64_t read_retire = 0;
+    bool pending = false;
+  };
+
+  struct SnapshotRoom {
+    UINT index;
+    UINT available = 0;
+    uint64_t next_write = UINT64_MAX;
+    uint64_t next_read = UINT64_MAX;
+  };
+
   struct Copy {
     ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12Resource> snapshot;
     ComPtr<ID3D12Resource> destination;
     uint64_t retire = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    xefg_stage_timing::Sample timing;
+#endif
   };
 
   HRESULT MakeAllocators(UINT count) noexcept {
@@ -409,27 +710,63 @@ class StagedOutput {
     return S_OK;
   }
 
-  HRESULT MakeTextures(const D3D12_RESOURCE_DESC& description, UINT count,
-                       std::array<Buffer, DXGI_MAX_SWAP_CHAIN_BUFFERS>* buffers) noexcept {
+  template <class Slot, std::size_t Count>
+  HRESULT MakeTextures(const D3D12_RESOURCE_DESC& description, UINT count, std::array<Slot, Count>* slots,
+                       D3D12_RESOURCE_STATES initial_state = D3D12_RESOURCE_STATE_PRESENT) noexcept {
     const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
     for (UINT index = 0; index < count; ++index) {
       const auto result = device_->CreateCommittedResource(
-          &heap, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_PRESENT,
-          nullptr, IID_PPV_ARGS(&(*buffers)[index].image));
+          &heap, D3D12_HEAP_FLAG_NONE, &description, initial_state, nullptr, IID_PPV_ARGS(&(*slots)[index].image));
       if (FAILED(result)) return result;
     }
     return S_OK;
   }
 
   // State lock held. UINT64_MAX signals device removal, not a usable slot.
-  HRESULT ReadCompleted(uint64_t* completed) noexcept {
+  HRESULT ReadCompleted(uint64_t* completed, ID3D12Fence* fence = nullptr) noexcept {
     if (FAILED(failure_)) return failure_;
-    *completed = fence_->GetCompletedValue();
+    if (fence == nullptr) {
+      fence = fence_.Get();
+    }
+    *completed = fence->GetCompletedValue();
     if (*completed == UINT64_MAX) {
       const auto removed = device_->GetDeviceRemovedReason();
       return LatchFailure(FAILED(removed) ? removed : DXGI_ERROR_DEVICE_REMOVED);
     }
     return S_OK;
+  }
+
+  // The worker (or an exclusive resize) owns copy_ready_. A notification
+  // left by a cancelled wait can wake a later wait before its own fence.
+  HRESULT WaitForFence(ID3D12Fence* fence, uint64_t value, HANDLE cancelled, HANDLE deadline = nullptr) noexcept {
+    const HANDLE events[]{failed_, copy_ready_, cancelled, deadline};
+    const auto event_count = (deadline != nullptr ? 4u : (cancelled != nullptr ? 3u : 2u));
+    bool registered = false;
+    for (;;) {
+      {
+        std::unique_lock lock(mutex_);
+        uint64_t completed = 0;
+        if (const auto hr = ReadCompleted(&completed, fence); FAILED(hr)) return hr;
+        // Closing admission can still drain accepted frames when the owner
+        // has not signaled cancellation.
+        if (cancelled != nullptr && stopping_ && WaitForSingleObject(cancelled, 0) == WAIT_OBJECT_0) return S_FALSE;
+        if (completed >= value) return S_OK;
+      }
+      if (!registered) {
+        if (const auto hr = fence->SetEventOnCompletion(value, copy_ready_); FAILED(hr)) {
+          std::unique_lock lock(mutex_);
+          return LatchFailure(hr);
+        }
+        registered = true;
+      }
+      const auto outcome = WaitForMultipleObjects(event_count, events, FALSE, INFINITE);
+      if (outcome == WAIT_OBJECT_0 + 3) return S_FALSE;
+      if (outcome == WAIT_FAILED) {
+        const auto hr = HRESULT_FROM_WIN32(GetLastError());
+        std::unique_lock lock(mutex_);
+        return LatchFailure(hr);
+      }
+    }
   }
 
   HRESULT LatchFailure(HRESULT error) noexcept {
@@ -455,8 +792,63 @@ class StagedOutput {
     return occupied < maximum_latency_;
   }
 
+  // State lock held. A queued snapshot owns its image until the worker
+  // releases it, even when the producer write has already retired.
+  SnapshotRoom SnapshotCapacity(UINT needed = 1) noexcept {
+    SnapshotRoom room{.index = snapshot_count_};
+    uint64_t read_completed = 0;
+    uint64_t write_completed = 0;
+    if (FAILED(ReadCompleted(&read_completed)) || FAILED(ReadCompleted(&write_completed, handoff_fence_.Get()))) {
+      return room;
+    }
+    for (UINT index = 0; index < snapshot_count_; ++index) {
+      const auto& snapshot = snapshots_[index];
+      if (snapshot.pending) continue;
+      if (snapshot.write_retire > write_completed) {
+        room.next_write = (std::min)(room.next_write, snapshot.write_retire);
+      } else if (snapshot.read_retire > read_completed) {
+        room.next_read = (std::min)(room.next_read, snapshot.read_retire);
+      } else {
+        if (room.available == 0) room.index = index;
+        if (++room.available == needed) break;
+      }
+    }
+    return room;
+  }
+
   void RefreshCapacity() noexcept {
     if (stopping_) return;
+    const auto arm = [this](ID3D12Fence* fence, uint64_t value, PTP_WAIT wait, HANDLE event, uint64_t* pending) {
+      if (value == UINT64_MAX || (*pending != 0 && *pending <= value)) return;
+      SetThreadpoolWait(wait, event, nullptr);
+      const auto hr = fence->SetEventOnCompletion(value, event);
+      if (FAILED(hr)) {
+        LatchFailure(hr);
+        return;
+      }
+      *pending = value;
+    };
+    if (snapshot_count_ != 0) {
+      // The receiver's waitable tracks snapshots. The physical chain applies
+      // its own maximum frame latency to actual physical submissions.
+      auto room = SnapshotCapacity();
+      if (FAILED(failure_)) return;
+      if (room.index != snapshot_count_) {
+        SetEvent(capacity_);
+        return;
+      }
+      ResetEvent(capacity_);
+      room = SnapshotCapacity();
+      if (FAILED(failure_)) return;
+      if (room.index != snapshot_count_) {
+        SetEvent(capacity_);
+        return;
+      }
+      // A cancelled write can retire independently of an older display read.
+      arm(handoff_fence_.Get(), room.next_write, snapshot_wait_, snapshot_notify_, &snapshot_notification_value_);
+      arm(fence_.Get(), room.next_read, capacity_wait_, notify_, &notification_value_);
+      return;
+    }
     uint64_t completed = 0;
     if (FAILED(ReadCompleted(&completed))) return;
     if (SlotWritable(current_, completed) && HasAdmissionRoom(completed)) {
@@ -471,7 +863,7 @@ class StagedOutput {
       SetEvent(capacity_);
       return;
     }
-    if (buffers_[current_].pending || notification_pending_) return;
+    if (buffers_[current_].pending || notification_value_ != 0) return;
 
     uint64_t next_retirement = buffers_[current_].retire;
     if (next_retirement <= completed) {
@@ -485,12 +877,7 @@ class StagedOutput {
       if (next_retirement == UINT64_MAX) return;
     }
 
-    SetThreadpoolWait(capacity_wait_, notify_, nullptr);
-    const auto registered = fence_->SetEventOnCompletion(next_retirement, notify_);
-    notification_pending_ = SUCCEEDED(registered);
-    if (!notification_pending_) {
-      LatchFailure(registered);
-    }
+    arm(fence_.Get(), next_retirement, capacity_wait_, notify_, &notification_value_);
     // The callback rechecks the current slot before restoring the signal.
   }
 
@@ -499,23 +886,44 @@ class StagedOutput {
   ComPtr<ID3D12CommandQueue> display_;
   ComPtr<ID3D12CommandQueue> producer_;
   ComPtr<ID3D12GraphicsCommandList> commands_;
+  ComPtr<ID3D12GraphicsCommandList> snapshot_commands_;
   ComPtr<ID3D12Fence> fence_;
   ComPtr<ID3D12Fence> handoff_fence_;
+  struct OrderQueueUse {
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12Fence> retired;
+    uint64_t value = 0;
+    HRESULT signal_error = S_OK;
+
+    void Seal(ID3D12CommandQueue* used) noexcept {
+      queue = used;
+      signal_error = queue->Signal(retired.Get(), ++value);
+    }
+  };
+  ComPtr<ID3D12Fence> copy_order_fence_;
+  OrderQueueUse copy_order_ingress_use_;
+  OrderQueueUse copy_order_display_use_;
   std::array<Buffer, DXGI_MAX_SWAP_CHAIN_BUFFERS> buffers_;
+  std::array<Snapshot, SNAPSHOT_CAPACITY> snapshots_;
   std::array<Copy, DXGI_MAX_SWAP_CHAIN_BUFFERS + 1> copies_;
   HANDLE capacity_ = nullptr;
   HANDLE notify_ = nullptr;
   HANDLE copy_ready_ = nullptr;
   HANDLE failed_ = nullptr;
+  HANDLE snapshot_notify_ = nullptr;
+  HANDLE snapshot_stopped_ = nullptr;
   PTP_WAIT capacity_wait_ = nullptr;
+  PTP_WAIT snapshot_wait_ = nullptr;
   UINT current_ = 0;
   UINT buffer_count_ = 0;
   UINT copy_count_ = 0;
+  UINT snapshot_count_ = 0;
   UINT maximum_latency_ = 0;
   uint64_t submitted_ = 0;
   uint64_t handoff_submitted_ = 0;
   std::atomic_uint64_t allocation_bytes_ = 0;
-  bool notification_pending_ = false;
+  uint64_t notification_value_ = 0;
+  uint64_t snapshot_notification_value_ = 0;
   bool stopping_ = false;
   HRESULT failure_ = S_OK;
   HRESULT signal_error_ = S_OK;

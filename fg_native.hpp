@@ -395,7 +395,7 @@ inline void Retire() noexcept {
       InvalidateOrdinaryPresentAttemptsLocked();
     } else if (!enabled.load(std::memory_order_relaxed)
                || (!PresentHookServes() && !experimental_present_chain.load(std::memory_order_relaxed))) {
-      InvalidateOrdinaryPresentAttemptsLocked(0, native_dlaa_enabled.load(std::memory_order_relaxed) != 0);
+      InvalidateOrdinaryPresentAttemptsLocked(0, EffectiveNativeDlaaEnabled());
     }
     if (!HasResources() && present_retired.empty()) return;
     RetireServiceStreamsLocked();

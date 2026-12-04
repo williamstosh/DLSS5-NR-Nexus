@@ -390,7 +390,7 @@ void FailedReadAndReuse(std::span<const std::byte> shader) {
   fixture.CheckDebug();
 }
 
-void MotionOnly() {
+void MotionOnly(std::span<const std::byte> shader) {
   Fixture fixture;
   const auto motion = fixture.Texture(DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE);
   StandaloneDepthDx11 motion_copy({});
@@ -407,6 +407,50 @@ void MotionOnly() {
     fixture.gpu.Submit();
   })), "motion-only shared write and read preserve both fence directions");
   Check(fixture.gpu.ReadTexture(motion_only_transfer) == motion_only_bytes, "motion-only read preserves the native input bytes");
+  StandaloneDepthDx11 candidate(shader);
+  const auto incompatible_depth = fixture.Texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE);
+  const auto capture_pair = [&](bool keep_motion) {
+    return candidate.Capture(fixture.device11.Get(), fixture.context11.Get(), fixture.gpu.device.Get(),
+                             fixture.gpu.queue.Get(), incompatible_depth.Get(), 1, 2, motion.Get(), keep_motion);
+  };
+  Check(!capture_pair(false), "legacy pair caller still rejects incompatible depth");
+  const auto next_bytes = FillMotion(fixture.context11.Get(), motion.Get(), 83);
+  auto next = capture_pair(true);
+  Check(next && next.Epoch() == 1 && next.Sequence() == 2 && next.Resource12() == nullptr && next.Motion12() != nullptr,
+        "incompatible depth leaves the current frame native motion independently available");
+  auto* const next_motion = next.Motion12();
+  const auto next_transfer = fixture.gpu.CreateTextureTransfer(next_motion);
+  Check(SUCCEEDED(next.SubmitRead([&](ID3D12Resource* depth) {
+    Check(depth == nullptr, "no substitute is labelled as native depth");
+    fixture.gpu.RecordTextureReadback(next_motion, next_transfer);
+    fixture.gpu.Submit();
+  })), "the native M-only reader remains correctly ordered");
+  Check(fixture.gpu.ReadTexture(next_transfer) == next_bytes, "the exact current native motion bytes survive");
+  fixture.CheckDebug();
+
+  // The D input's metadata is valid; fail only the private depth shader creation.
+  const std::array invalid_shader{std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}};
+  StandaloneDepthDx11 failed_conversion(invalid_shader);
+  const auto depth = fixture.Texture(DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE);
+  const auto capture_after_shader_failure = [&](bool keep_motion) {
+    return failed_conversion.Capture(fixture.device11.Get(), fixture.context11.Get(), fixture.gpu.device.Get(),
+                                    fixture.gpu.queue.Get(), depth.Get(), 1, 3, motion.Get(), keep_motion);
+  };
+  Check(!capture_after_shader_failure(false), "legacy pair still rejects a depth conversion setup failure");
+  const auto after_failure_bytes = FillMotion(fixture.context11.Get(), motion.Get(), 127);
+  auto preserved = capture_after_shader_failure(true);
+  Check(preserved && preserved.Resource12() == nullptr && preserved.Motion12() != nullptr
+        && preserved.Sequence() == 3, "private depth setup failure does not drop current native M");
+  // Clear the expected invalid shader validation errors before the actual GPU reader.
+  fixture.info11->ClearStoredMessages();
+  auto* const kept_motion = preserved.Motion12();
+  const auto kept_transfer = fixture.gpu.CreateTextureTransfer(kept_motion);
+  Check(SUCCEEDED(preserved.SubmitRead([&](ID3D12Resource* absent_depth) {
+    Check(absent_depth == nullptr, "failed conversion publishes no native depth");
+    fixture.gpu.RecordTextureReadback(kept_motion, kept_transfer);
+    fixture.gpu.Submit();
+  })), "the preserved motion twin retains normal ordering");
+  Check(fixture.gpu.ReadTexture(kept_transfer) == after_failure_bytes, "real M bytes survive private D setup failure");
   fixture.CheckDebug();
 }
 
@@ -522,7 +566,7 @@ int wmain(int argc, wchar_t** argv) {
     const std::span<const std::byte> shader{static_cast<const std::byte*>(blob->GetBufferPointer()), blob->GetBufferSize()};
     FormatsAndState(shader);
     FailedReadAndReuse(shader);
-    MotionOnly();
+    MotionOnly(shader);
     CloseWhileReading(shader, false);
     CloseWhileReading(shader, true);
     CloseWithUnfencedWrite(shader);

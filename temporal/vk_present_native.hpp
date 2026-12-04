@@ -7,10 +7,10 @@ inline uint32_t RecordNativePresentGuides(
     const FeatureState& feature, uint32_t create_flags) {
   using namespace reshade::api;
   const auto policy = present_guides.load(std::memory_order_relaxed);
-  const bool fg = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  const bool fg = EffectiveIndependentFgEnabled();
   const bool nr = enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent
       && policy != kPresentGuidesNever && temporal_vulkan_present_ready.load(std::memory_order_relaxed);
-  const bool dlaa = native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
+  const bool dlaa = EffectiveNativeDlaaEnabled();
   if (!fg && !nr && !dlaa) return 0;
 
   auto* block = const_cast<NVSDK_NGX_Parameter*>(parameters);
@@ -100,11 +100,21 @@ inline uint32_t RecordNativePresentGuides(
     const reshade::api::resource image{reinterpret_cast<uint64_t>(input->Image)};
     const auto usage = api->get_resource_desc(image).usage;
     if ((usage & resource_usage::copy_source) == 0) return vulkan_backend::NativeGuidePlane{};
-    const auto state = shadow->image_states.find(image.handle);
-    if (state == shadow->image_states.end() || state->second == VK_IMAGE_LAYOUT_UNDEFINED
-        || state->second == VK_IMAGE_LAYOUT_PREINITIALIZED) return vulkan_backend::NativeGuidePlane{};
+    std::optional<ComputeShadow::ImageState> state;
+    if (const auto explicit_state=shadow->image_states.find(image.handle); explicit_state!=shadow->image_states.end()) {
+      state = explicit_state->second;
+    } else if (index==1 && input->Format==VK_FORMAT_D24_UNORM_S8_UINT) {
+      const auto& final = shadow->native_depth_pass.ended;
+      if (final.image == input->Image) {
+        state = ComputeShadow::ImageState{final.state.layout, final.state.aspects};
+      }
+    }
+    if (!state || state->layout==VK_IMAGE_LAYOUT_UNDEFINED || state->layout==VK_IMAGE_LAYOUT_PREINITIALIZED)
+      return vulkan_backend::NativeGuidePlane{};
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     uint32_t bytes = 0;
+    VkImageAspectFlags copy_aspects = subresource.aspectMask;
+    uint32_t pitch_alignment = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
     if (index == 0 && subresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
       switch (input->Format) {
         case VK_FORMAT_R16G16_SFLOAT: format = DXGI_FORMAT_R16G16_FLOAT; bytes = 4; break;
@@ -112,6 +122,14 @@ inline uint32_t RecordNativePresentGuides(
         case VK_FORMAT_R16G16_SNORM: format = DXGI_FORMAT_R16G16_SNORM; bytes = 4; break;
         default: break;
       }
+    } else if (index == 1 && input->Format == VK_FORMAT_D24_UNORM_S8_UINT) {
+      const auto packed = vulkan_backend::D24S8Transfer(
+          subresource.aspectMask, state->aspects, state->layout);
+      if (!packed) return vulkan_backend::NativeGuidePlane{};
+      copy_aspects = packed;
+      format = DXGI_FORMAT_R24G8_TYPELESS;
+      bytes = 4;
+      pitch_alignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
     } else if (index == 1 && subresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT) {
       switch (input->Format) {
         case VK_FORMAT_D32_SFLOAT: format = DXGI_FORMAT_R32_FLOAT; bytes = 4; break;
@@ -126,8 +144,12 @@ inline uint32_t RecordNativePresentGuides(
         default: break;
       }
     }
-    if (bytes == 0 || width > (UINT32_MAX - 255u) / bytes) return vulkan_backend::NativeGuidePlane{};
-    const uint32_t pitch = (width * bytes + 255u) & ~255u;
+    if (bytes == 0 || width > (UINT32_MAX - (pitch_alignment - 1u)) / bytes) return vulkan_backend::NativeGuidePlane{};
+    const uint32_t pitch = (width * bytes + (pitch_alignment - 1u)) & ~(pitch_alignment - 1u);
+    auto transition_range = subresource;
+    if (format == DXGI_FORMAT_R24G8_TYPELESS) {
+      transition_range.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
     const uint64_t required = uint64_t{pitch} * height;
     auto& memory = record.buffers[index];
     if (memory.handle == 0 || record.capacity[index] < required) {
@@ -143,9 +165,9 @@ inline uint32_t RecordNativePresentGuides(
     const auto buffer = reinterpret_cast<VkBuffer>(memory.handle);
     VkImageMemoryBarrier transition{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-        .oldLayout = state->second, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .oldLayout = state->layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = input->Image, .subresourceRange = subresource};
+        .image = input->Image, .subresourceRange = transition_range};
     const VkBufferMemoryBarrier writable{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -153,7 +175,7 @@ inline uint32_t RecordNativePresentGuides(
     barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
         0, nullptr, 1, &writable, 1, &transition);
     const VkBufferImageCopy region{.bufferRowLength = pitch / bytes, .bufferImageHeight = height,
-        .imageSubresource = {.aspectMask = subresource.aspectMask, .mipLevel = subresource.baseMipLevel,
+        .imageSubresource = {.aspectMask = copy_aspects, .mipLevel = subresource.baseMipLevel,
             .baseArrayLayer = subresource.baseArrayLayer, .layerCount = 1},
         .imageOffset = {static_cast<int32_t>(x), static_cast<int32_t>(y), 0},
         .imageExtent = {width, height, 1}};

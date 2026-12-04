@@ -46,6 +46,8 @@
 #include "temporal_vulkan_api.hpp"
 #include "temporal/vk_generator.hpp"
 #include "temporal/vk_present_extensions.hpp"
+#include "temporal/vk_native_depth_layout.hpp"
+#include "temporal/vk_native_render_pass_depth.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -515,7 +517,7 @@ inline void VKAPI_CALL HookedDlaaLoaderDestroyInstance(VkInstance instance, cons
 
 inline VkResult VKAPI_CALL HookedDlaaLoaderCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
                                                       const VkAllocationCallbacks* allocator, VkDevice* output) {
-  if (!dlaa_loader_hooks_installed.load(std::memory_order_acquire) || native_dlaa_enabled.load(std::memory_order_relaxed) == 0
+  if (!dlaa_loader_hooks_installed.load(std::memory_order_acquire) || !EffectiveNativeDlaaEnabled()
       || !hooks_enabled.load(std::memory_order_relaxed) || info == nullptr || physical == VK_NULL_HANDLE) {
     return real_loader_create_device(physical, info, allocator, output);
   }
@@ -569,7 +571,8 @@ inline const detour_guard::Hook kDlaaLoaderHooks[] = {
      reinterpret_cast<void*>(&HookedDlaaLoaderDestroyInstance), &dlaa_loader_records[4]},
 };
 
-inline void* InstallNativeWsiEntry(const char* name, void* entry) {
+inline void* InstallNativeWsiEntry(const char* name, void* entry, bool* observed = nullptr) {
+  if (observed != nullptr) *observed = false;
   if (entry == nullptr) return nullptr;
   std::unique_lock lock(native_wsi_mutex);
   const auto found = std::ranges::find_if(native_wsi_hooks, [&](const auto& current) {
@@ -578,6 +581,15 @@ inline void* InstallNativeWsiEntry(const char* name, void* entry) {
   if (found != native_wsi_hooks.end()) {
     // Core/KHR aliases with identical function bodies share one trampoline.
     // The driver may also return a common implementation for both spellings.
+    if (observed != nullptr) {
+      const std::string_view requested(name);
+      const std::string_view installed((*found)->name);
+      const auto family = [](std::string_view symbol) {
+        if (symbol.ends_with("KHR")) symbol.remove_suffix(3);
+        return symbol;
+      };
+      *observed = family(requested) == family(installed);
+    }
     return (*found)->original;
   }
   const size_t slot = static_cast<size_t>(std::ranges::count_if(native_wsi_hooks, [name](const auto& entry) {
@@ -595,6 +607,7 @@ inline void* InstallNativeWsiEntry(const char* name, void* entry) {
   if (detour_guard::AttachAll(std::span{&request, 1}, &failed) != 1) return entry;
   entry = current->original;
   native_wsi_hooks.push_back(std::move(current));
+  if (observed != nullptr) *observed = true;
   return entry;
 }
 
@@ -613,7 +626,8 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   const auto* link = temporal::vulkan::NextDeviceLink(original);
   const auto instance_proc = (link != nullptr ? link->pfnNextGetInstanceProcAddr : nullptr);
   const auto device_proc = (link != nullptr ? link->pfnNextGetDeviceProcAddr : nullptr);
-  const bool reserve = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  const auto set_loader_data = temporal::vulkan::DeviceLoaderDataCallback(original);
+  const bool reserve = EffectiveIndependentFgEnabled();
   bool timeline_available = false;
   std::vector<std::string> required{"VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32"};
   std::vector<VkExtensionProperties> available;
@@ -621,7 +635,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   std::span<const std::string> dlaa_extensions;
   auto* const application_creation = dlaa_application_creation;
   using Dlaa = temporal::vulkan::DlaaDeviceAvailability;
-  auto dlaa = (hooks_enabled.load(std::memory_order_relaxed) && native_dlaa_enabled.load(std::memory_order_relaxed) != 0
+  auto dlaa = (hooks_enabled.load(std::memory_order_relaxed) && EffectiveNativeDlaaEnabled()
       ? Dlaa::DISCOVERY_UNAVAILABLE : Dlaa::NOT_REQUESTED);
   if (instance_proc != nullptr && instance != VK_NULL_HANDLE) {
     const auto enumerate = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
@@ -725,6 +739,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   owner->dispatch.present_index = creation.present_index;
   owner->dispatch.acquire_index = creation.acquire_index;
   owner->dispatch.enabled_extensions = creation.extensions;
+  owner->maintenance5_enabled = pending.native != nullptr && pending.maintenance5_enabled;
   owner->dispatch.missing_nr_extensions = creation.unavailable;
   owner->dispatch.dlaa = (pending.native == nullptr && pending.dlaa == Dlaa::READY
       ? Dlaa::DISCOVERY_UNAVAILABLE : pending.dlaa);
@@ -768,11 +783,24 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
       "vkCmdBeginRenderPass",
       "vkCmdBeginRenderPass2",
       "vkCmdBeginRenderPass2KHR",
-      "vkCmdPipelineBarrier",
-      "vkCmdPipelineBarrier2",
-      "vkCmdPipelineBarrier2KHR"}) {
+      "vkCmdEndRenderPass",
+      "vkCmdEndRenderPass2",
+      "vkCmdEndRenderPass2KHR"}) {
       owner->other.emplace(name, reinterpret_cast<PFN_vkVoidFunction>(hook(name)));
     }
+    // RenderPass inference needs the lower layer that actually forwards
+    // later layouts, even when the separate public observer was not installed.
+    bool complete = true;
+    for (const char* name : {"vkCmdPipelineBarrier", "vkCmdPipelineBarrier2", "vkCmdPipelineBarrier2KHR",
+                             "vkCmdSetEvent2", "vkCmdSetEvent2KHR",
+                             "vkCmdWaitEvents", "vkCmdWaitEvents2", "vkCmdWaitEvents2KHR"}) {
+      const auto entry = reinterpret_cast<void*>(device_proc(*out, name));
+      bool observed = false;
+      owner->other.emplace(name, reinterpret_cast<PFN_vkVoidFunction>(InstallNativeWsiEntry(name, entry, &observed)));
+      const bool required = std::string_view(name) == "vkCmdPipelineBarrier" || std::string_view(name) == "vkCmdWaitEvents";
+      if ((!entry && required) || (entry && !observed)) complete = false;
+    }
+    owner->native_depth_layout_observed = complete;
   }
   {
     std::unique_lock lock(native_wsi_mutex);
@@ -790,12 +818,20 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
             .flags = queue.flags, .queueFamilyIndex = queue.queueFamilyIndex, .queueIndex = index};
         dispatch.get_queue2(*out, &queue_info, &native_queue);
       }
+      const bool present_queue = queue.queueFamilyIndex == creation.game_family && index == creation.present_index;
+      const bool acquire_queue = queue.queueFamilyIndex == creation.game_family && index == creation.acquire_index;
+      // These queues are obtained below vkGetDeviceQueue's public trampoline.
+      // Bind them to the real device dispatch before handing them to other layers.
+      if ((present_queue || acquire_queue) && native_queue != VK_NULL_HANDLE
+          && (set_loader_data == nullptr || set_loader_data(*out, native_queue) != VK_SUCCESS)) {
+        continue;
+      }
       if (native_queue != VK_NULL_HANDLE) {
         std::unique_lock lock(native_wsi_mutex);
         native_wsi_queues[native_queue] = owner;
         if (queue.queueFamilyIndex == creation.game_family && index == 0) dispatch.game_queue = native_queue;
-        if (queue.queueFamilyIndex == creation.game_family && index == creation.present_index) dispatch.present_queue = native_queue;
-        if (queue.queueFamilyIndex == creation.game_family && index == creation.acquire_index) dispatch.acquire_queue = native_queue;
+        if (present_queue) dispatch.present_queue = native_queue;
+        if (acquire_queue) dispatch.acquire_queue = native_queue;
       }
     }
   }
@@ -1226,7 +1262,12 @@ struct __declspec(uuid("6a3f1e52-8c1d-4b7e-9f2a-5d0c3b4e7a91")) ComputeShadow {
   std::vector<Constants> constants;
   uint32_t constant_data[kPushDwords] = {};
   bool overflow = false;
-  std::unordered_map<uint64_t, VkImageLayout> image_states;
+  struct ImageState {
+    VkImageLayout layout;
+    VkImageAspectFlags aspects;
+  };
+  std::unordered_map<uint64_t, ImageState> image_states;
+  temporal_backend::vulkan::NativeDepthPassState native_depth_pass;
 };
 
 // Observe every Vulkan device before the first evaluate selects NR's owner,
@@ -1235,6 +1276,94 @@ inline ComputeShadow* Shadow(reshade::api::command_list* cmd_list) {
   if (cmd_list->get_device()->get_api() != reshade::api::device_api::vulkan) return nullptr;
   ComputeShadow* const shadow = cmd_list->get_private_data<ComputeShadow>();
   return shadow != nullptr ? shadow : cmd_list->create_private_data<ComputeShadow>();
+}
+
+
+inline void BeginNativeDepthPass(VkCommandBuffer commands, const VkRenderPassBeginInfo& info,
+                                        VkRenderPass original) try {
+  std::shared_lock lists(command_lists_mutex);
+  const auto found=command_lists.find(commands);
+  if(found==command_lists.end()) return;
+  if(auto* sh=Shadow(found->second.list)) {
+    sh->native_depth_pass.Reset();
+    const auto dev=reinterpret_cast<VkDevice>(found->second.device->get_native());
+    const auto owner = NativeWsiDeviceFor(dev);
+    if (!owner || !owner->native_depth_layout_observed) return;
+    std::shared_lock meta(native_depth_pass.mutex);
+    const auto pass=native_depth_pass.passes.find({dev,original});
+    if(pass==native_depth_pass.passes.end()) return;
+    std::span<const VkImageView> attachments;
+    if(auto fb=native_depth_pass.buffers.find({dev,info.framebuffer});fb!=native_depth_pass.buffers.end()) {
+      attachments=fb->second;
+    } else {
+      for(auto* next=static_cast<const VkBaseInStructure*>(info.pNext);next;next=next->pNext) {
+        if(next->sType!=VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO) continue;
+        const auto* images=reinterpret_cast<const VkRenderPassAttachmentBeginInfo*>(next);
+        if (images->pAttachments) attachments={images->pAttachments,images->attachmentCount};
+        break;
+      }
+    }
+    for (const auto& a:pass->second) {
+      if(a.index>=attachments.size()) continue;
+      const auto view=native_depth_pass.views.find({dev,attachments[a.index]});
+      if(view==native_depth_pass.views.end()) continue;
+      const auto& v=view->second;
+      const auto address=reinterpret_cast<uint64_t>(v.image);
+      sh->image_states.erase(address);
+      const auto desc=found->second.device->get_resource_desc({address});
+      const auto final=temporal_backend::vulkan::NativeDepthAttachmentFinal(a.format,v.format,a.final_layout,v.range,
+          a.separate_stencil,desc.type==reshade::api::resource_type::texture_2d &&
+                             desc.texture.levels==1 && desc.texture.depth_or_layers==1);
+      sh->native_depth_pass.Begin(v.image, final);
+    }
+  }
+} catch (...) {
+}
+inline void EndNativeDepthPass(VkCommandBuffer commands) {
+  std::shared_lock lock(command_lists_mutex);
+  const auto found=command_lists.find(commands);
+  if(found==command_lists.end()) return;
+  if(auto* sh=found->second.list->get_private_data<ComputeShadow>()) {
+    sh->native_depth_pass.End();
+  }
+}
+template <typename Barrier>
+inline void ObserveNativeDepthImageBarriers(VkCommandBuffer commands, uint32_t count,
+                                             const Barrier* barriers, bool publish_layout) {
+  if (!count || !barriers) return;
+  std::shared_lock lock(command_lists_mutex);
+  const auto found = command_lists.find(commands);
+  if (found == command_lists.end()) return;
+  auto* shadow = Shadow(found->second.list);
+  if (!shadow) return;
+  const auto owner = NativeWsiDeviceFor(reinterpret_cast<VkDevice>(found->second.device->get_native()));
+  const bool complete = owner && owner->native_depth_layout_observed;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto& barrier = barriers[i];
+    if (barrier.oldLayout == barrier.newLayout &&
+        barrier.srcQueueFamilyIndex == barrier.dstQueueFamilyIndex) continue;
+    shadow->native_depth_pass.ObserveImageBarrier(barrier);
+    constexpr auto joint = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    if ((barrier.subresourceRange.aspectMask & joint) == 0) continue;
+    const uint64_t image = reinterpret_cast<uint64_t>(barrier.image);
+    const auto desc = found->second.device->get_resource_desc({image});
+    if (desc.type != reshade::api::resource_type::texture_2d ||
+        desc.texture.levels != 1 || desc.texture.depth_or_layers != 1 ||
+        (desc.texture.format != reshade::api::format::d24_unorm_s8_uint &&
+         desc.texture.format != reshade::api::format::r24_g8_typeless)) continue;
+    const auto& range = barrier.subresourceRange;
+    const bool whole = range.baseMipLevel == 0 && range.baseArrayLayer == 0 &&
+        (range.levelCount == 1 || range.levelCount == VK_REMAINING_MIP_LEVELS) &&
+        (range.layerCount == 1 || range.layerCount == VK_REMAINING_ARRAY_LAYERS);
+    const auto proven = temporal_backend::vulkan::NativeLayoutProvenAspects(barrier);
+    if (!publish_layout || !complete || !whole || proven != joint) {
+      shadow->image_states.erase(image);
+      continue;
+    }
+    // The actual lower call establishes this even if the host's public
+    // barrier observer never saw the same command.
+    shadow->image_states[image] = {barrier.newLayout, proven};
+  }
 }
 
 // ReShade collapses unknown native layouts (including READ_ONLY_OPTIMAL)
@@ -1250,11 +1379,22 @@ inline void ObserveImageBarriers(VkCommandBuffer command_buffer, uint32_t count,
   ComputeShadow* const shadow = Shadow(found->second.list);
   if (shadow == nullptr) return;
   for (uint32_t i = 0; i < count; ++i) {
-    const uint64_t image = reinterpret_cast<uint64_t>(barriers[i].image);
+    const auto& barrier = barriers[i];
+    if (temporal_backend::vulkan::NativeLayoutEvidenceIgnored(barrier)) continue;
+    const uint64_t image = reinterpret_cast<uint64_t>(barrier.image);
+    const bool same_layout = barrier.oldLayout == barrier.newLayout &&
+        barrier.srcQueueFamilyIndex == barrier.dstQueueFamilyIndex;
+    if (same_layout && shadow->native_depth_pass.ended.image == barrier.image) continue;
+    shadow->native_depth_pass.ObserveImageBarrier(barrier);
     const auto desc = found->second.device->get_resource_desc({image});
     if (desc.type == reshade::api::resource_type::texture_2d
         && desc.texture.levels == 1 && desc.texture.depth_or_layers == 1) {
-      shadow->image_states[image] = barriers[i].newLayout;
+      const auto proven_aspects = temporal_backend::vulkan::NativeLayoutProvenAspects(barrier);
+      auto& state = shadow->image_states[image];
+      if (proven_aspects || state.layout != barrier.newLayout
+          || barrier.srcQueueFamilyIndex != barrier.dstQueueFamilyIndex) {
+        state = {barrier.newLayout, proven_aspects};
+      }
     }
   }
 }
@@ -1406,6 +1546,7 @@ inline void OnExecuteSecondaryImageStates(reshade::api::command_list* cmd_list,
                                            reshade::api::command_list* secondary) {
   ComputeShadow* const primary = Shadow(cmd_list);
   if (primary == nullptr) return;
+  primary->native_depth_pass.ended = {};
   const ComputeShadow* const recorded = secondary->get_private_data<ComputeShadow>();
   if (recorded == nullptr) return;
   for (const auto& [image, state] : recorded->image_states) primary->image_states[image] = state;
@@ -1424,6 +1565,9 @@ inline void OnBeginTrackedRenderPass(
     const reshade::api::render_pass_render_target_desc*,
     const reshade::api::render_pass_depth_stencil_desc*) {
   OnEndTrackedRenderPass(cmd_list);
+  if (auto* shadow=cmd_list->get_private_data<ComputeShadow>()) {
+    shadow->native_depth_pass.Reset();
+  }
 }
 
 // ReShade's sampled descriptors declare SHADER_READ_ONLY_OPTIMAL. A
@@ -1447,7 +1591,7 @@ struct SampledInputScope {
     VkImageLayout state = kLayoutUndefined;
     if (const ComputeShadow* const shadow = cmd->get_private_data<ComputeShadow>()) {
       const auto found = shadow->image_states.find(image.handle);
-      if (found != shadow->image_states.end()) state = found->second;
+      if (found != shadow->image_states.end()) state = found->second.layout;
     }
     if (dispatch_barrier != nullptr && layout_observation_complete.load(std::memory_order_acquire)
         && (state == kLayoutGeneral || state == kLayoutReadOnlyOptimal)) {
@@ -1990,6 +2134,7 @@ inline void OnResetCommandList(reshade::api::command_list* cmd_list) {
     shadow->constants.clear();
     shadow->overflow = false;
     shadow->image_states.clear();
+    shadow->native_depth_pass.Reset();
   }
   std::unique_lock lock(command_lists_mutex);
   command_lists[reinterpret_cast<VkCommandBuffer>(cmd_list->get_native())] = {
@@ -4060,7 +4205,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
     return result;
   }
   const bool nr_requested = enabled.load(std::memory_order_relaxed);
-  if (!nr_requested && independent_fg_enabled.load(std::memory_order_relaxed) == 0) {
+  if (!nr_requested && !EffectiveIndependentFgEnabled()) {
     nr_off_seen_ns.store(SteadyNowNs(), std::memory_order_relaxed);
     CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
     return result;
@@ -4147,7 +4292,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
       bool present_owns_nr = false;
       const auto guide_policy = present_guides.load(std::memory_order_relaxed);
       if (evaluating_device != VK_NULL_HANDLE && (guide_policy == kPresentGuidesOptional || guide_policy == kPresentGuidesNever
-          || (guide_policy == kPresentGuidesRequired && captured == 3))) {
+          || (guide_policy == kPresentGuidesRequired && (captured & 1u) != 0))) {
         std::shared_lock lock(present_windows.mutex);
         present_owns_nr = std::ranges::any_of(present_windows.windows, [&](const auto& entry) {
           const auto& [identity, window] = entry;

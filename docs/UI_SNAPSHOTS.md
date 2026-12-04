@@ -31,6 +31,10 @@ Quick 使用 Cyber Neon／简体中文，包含实际页面的“展开全部／
 
 补帧页的 Quick 场景为 `frame-generation-en` 和 `frame-generation-zh`；被动 F11 场景为 `frame-generation-f11-en` 和 `frame-generation-f11-zh`。夹具通过生产控件修改保存选择、往返页面及改回，并用独立 HUD 回调验证无实显回执时不估填输出。运行状态是隔离的合成输入，不是游戏实显。
 
+`motion-estimator-en` 和 `motion-estimator-zh` 在画质页操作实际运动估算控件，核对选项顺序与保存值，以及 NVOF 各设置的完整标签。
+
+`amd-flow-feedback-en` 和 `amd-flow-feedback-zh` 在 480 像素宽的画质页选中高质量，通过合成回执核对高质量已生效、回退后的常规已生效、正在准备高质量和待确认四种状态。独立补帧领用高质量运动时，画质页在领用行显示档位，分析尺寸回退原因通过悬停查看。诊断页直接显示回退原因、采样预留量和重访执行量及各自的申请量。两张快照均保留高质量已生效的画质页画面，并标记分析网格和状态区域。
+
 在线更新的 Quick 场景为 `updates-checking`、`updates-available`、`updates-error`、`updates-downloading` 和 `updates-complete`。英文另有 `updates-available-en`（窄宽度）与 `updates-complete-en`。场景将合成快照交给生产更新面板。文档模式复用完成状态，按面板实际边界裁剪 `updates.webp` 与 `updates-zh.webp`。
 
 完整页面保持真实宽度、字体及间距，按实际内容增高虚拟视口，稳定后要求内容区无未捕获滚动范围且底部在界内，不拉伸、不拼接。下拉、Tooltip、模态窗及滚动检查使用独立真实视口。原生文件选择器、Unicode 编辑窗口及 IME 候选不属于 ImGui DrawData，沿用原有专项测试；离屏预览只展示其 ImGui 入口。

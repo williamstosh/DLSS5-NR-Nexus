@@ -103,6 +103,8 @@ namespace native = renodx::addons::dlss5::internal;
 namespace params = renodx::addons::dlss5::bridge;
 std::vector<ComPtr<ID3D12Resource>> model_uploads;
 uint32_t model_calls = 0;
+uint32_t motion_init_calls = 0;
+uintptr_t motion_init_device = 0;
 std::vector<uint32_t> model_presets;
 struct MotionModel {
   uint32_t preset;
@@ -246,6 +248,17 @@ NVSDK_NGX_Result NVSDK_CONV BridgeNativeSrEvaluate(ID3D11DeviceContext* context,
   return result;
 }
 #endif
+NVSDK_NGX_Result NVSDK_CONV MotionInitModel(unsigned long long application_id, const wchar_t* data_path,
+    ID3D12Device* device, NVSDK_NGX_Version version, const NVSDK_NGX_Parameter*) {
+  if (application_id != native::kDirectApplicationId || data_path == nullptr || device == nullptr
+      || version != NVSDK_NGX_Version_API) {
+    return NVSDK_NGX_Result_Fail;
+  }
+  ++motion_init_calls;
+  motion_init_device = reinterpret_cast<uintptr_t>(device);
+  return NVSDK_NGX_Result_Success;
+}
+
 NVSDK_NGX_Result NVSDK_CONV MotionCreateModel(ID3D12GraphicsCommandList*, NVSDK_NGX_Feature,
     const NVSDK_NGX_Parameter* parameters, NVSDK_NGX_Handle** handle) {
   *handle = reinterpret_cast<NVSDK_NGX_Handle*>(new MotionModel{
@@ -505,6 +518,33 @@ int main(int argc, char** argv) {
     if (strict_debug) {
       Check(SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&adaptive_debug))), "Bridge requires D3D12 Debug Layer");
       adaptive_debug->EnableDebugLayer();
+
+      // The private factory does not inherit the global debug layer.
+      // Configure the actual factory that the Bridge will use, not a second device.
+      namespace directx = renodx::utils::directx;
+      Check(directx::Initialize(), "Bridge debug fixture initializes the DirectX loader");
+      static const auto get_interface = directx::pD3D12GetInterface;
+      if (get_interface != nullptr) {
+        directx::pD3D12GetInterface = +[](REFCLSID clsid, REFIID iid, void** output) -> HRESULT {
+          const auto result = get_interface(clsid, iid, output);
+          if (FAILED(result) || clsid != CLSID_D3D12DeviceFactory || iid != __uuidof(ID3D12DeviceFactory)) {
+            return result;
+          }
+          auto* factory = static_cast<ID3D12DeviceFactory*>(*output);
+          if (factory == nullptr) return E_UNEXPECTED;
+          ComPtr<ID3D12Debug> debug;
+          const auto configured = factory->GetConfigurationInterface(CLSID_D3D12Debug, IID_PPV_ARGS(&debug));
+          if (FAILED(configured) || debug == nullptr) {
+            std::fprintf(stderr, "Bridge private factory debug layer configuration failed: 0x%08X\n",
+                         unsigned(configured));
+            factory->Release();
+            *output = nullptr;
+            return E_FAIL;
+          }
+          debug->EnableDebugLayer();
+          return result;
+        };
+      }
     }
     ComPtr<IDXGIFactory4> factory;
     ComPtr<IDXGIAdapter1> adapter;
@@ -535,6 +575,7 @@ int main(int argc, char** argv) {
     }
     if (!adaptive_native_snippet) {
       native::direct_api.module = GetModuleHandleW(nullptr);
+      native::direct_api.init = MotionInitModel;
       native::direct_api.create = MotionCreateModel;
       native::direct_api.evaluate = MotionEvaluateModel;
       native::direct_api.release = MotionReleaseModel;
@@ -546,8 +587,14 @@ int main(int argc, char** argv) {
     ComPtr<ID3D11InfoQueue> adaptive_info11;
     ComPtr<ID3D12InfoQueue> adaptive_info12;
     if (strict_debug) {
-      Check(SUCCEEDED(device.As(&adaptive_info11))
-          && SUCCEEDED(native::bridge.device12->QueryInterface(IID_PPV_ARGS(&adaptive_info12))),
+      const auto info11_result = device.As(&adaptive_info11);
+      const auto info12_result = native::bridge.device12->QueryInterface(IID_PPV_ARGS(&adaptive_info12));
+      if (FAILED(info11_result) || FAILED(info12_result)) {
+        std::fprintf(stderr, "Bridge debug InfoQueue: D3D11=0x%08X D3D12=0x%08X\n",
+                     unsigned(info11_result), unsigned(info12_result));
+      }
+      Check(SUCCEEDED(info11_result) && adaptive_info11 != nullptr
+          && SUCCEEDED(info12_result) && adaptive_info12 != nullptr,
           "Bridge requires both real D3D11 and D3D12 InfoQueues");
       std::cout << (edit_reuse_production ? "BRIDGE_EDIT_REUSE_PRODUCTION"
           : ordinary_present_prequeue ? "BRIDGE_ORDINARY_PRESENT_PREQUEUE"
@@ -1170,7 +1217,11 @@ int main(int argc, char** argv) {
 
         {
           // Keep the ordinary and SDK outputs distinct so the only shared owner is the exact NR Provider.
-          Gpu sdk_gpu(!warp, adaptive_output_width, adaptive_output_height);
+          // An independent Bridge factory owns a different instance from the default device.
+          Gpu sdk_gpu(!warp, adaptive_output_width, adaptive_output_height,
+                      +[](IUnknown*, D3D_FEATURE_LEVEL, REFIID iid, void** result) -> HRESULT {
+                        return native::bridge.device12->QueryInterface(iid, result);
+                      });
           Check(sdk_gpu.device.Get() == native::bridge.device12 && sdk_gpu.queue.Get() != native::bridge.queue,
               "Bridge and SDK have the same raw device and independent real queues");
           const auto sdk_swapchain = sdk_gpu.Swapchain(DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -4615,10 +4666,35 @@ int main(int argc, char** argv) {
       // Three watchdog trips intentionally make the production bridge lost for
       // the rest of this D3D11 session. The fixture starts a fresh bridge to
       // continue testing pending-delivery recovery; production does not.
+      auto* const previous_model_device = native::direct_device;
+      const auto init_before_recovery = motion_init_calls;
+      auto* const previous_queue = native::bridge.queue;
+      const auto queue_tracked = [&] {
+        const std::shared_lock lock(renodx::addons::dlss5::queue_completion_mutex);
+        return renodx::addons::dlss5::queue_completions.contains(previous_queue);
+      };
+      Check(queue_tracked(), "Bridge replacement has an actual tracked private queue");
+      // Production Shutdown retires completion tracking before ReleaseBridge.
+      // This fixture restarts only its Bridge queue, not unrelated owners.
+      renodx::addons::dlss5::ForgetQueueCompletion(previous_queue);
       native::ReleaseBridge();
+      Check(!queue_tracked(), "released Bridge identity no longer selects a GPU timer queue");
       Check(native::EnsureBridgeUp(context.Get()) == native::kBridgeReady,
-          "fixture starts a fresh bridge after the watchdog burst");
+            "fixture starts a fresh bridge after the watchdog burst");
+      auto* const recovered_device = native::bridge.device12;
+      const bool device_changed = recovered_device != previous_model_device;
       mature(1, 0);
+      const auto expected_init_calls = init_before_recovery + static_cast<uint32_t>(device_changed);
+      Check(motion_init_calls == expected_init_calls, "only a different Bridge device reinitializes the model");
+      if (device_changed) {
+        Check(motion_init_device == reinterpret_cast<uintptr_t>(recovered_device),
+              "the model must initialize on the exact replacement Bridge device");
+      }
+      const auto recovered_frame = frame();
+      Check(model_calls == recovered_frame.calls_before + 1 && motion_init_calls == expected_init_calls,
+            "a subsequent frame reuses the recovered model without initialization");
+      std::printf("PASS Bridge Mock runtime recovery new_device=%u init_calls=%u steady_reuse=1\n",
+                  unsigned(device_changed), motion_init_calls - init_before_recovery);
       Check(native::bridge_pending_delivery_value == 0, "recovery clears pending delivery after real completion");
       std::printf("PASS failures Render/partial/SR/exception/generation/ring/watchdog/retire/recovery aliased=%u\n",
           unsigned(aliased));
