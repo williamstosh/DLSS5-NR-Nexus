@@ -509,21 +509,24 @@ inline int reset_buttons_drawn = 0;
 // panel's width under it, a little apart from the row above.  Call right
 // before a control whose own label is hidden ("##id"); the next item's width
 // is the control column.  Both texts are English; the row draws them in the
-// panel's language.
-inline void RowLabel(const char* label, const char* tooltip = nullptr) {
+// panel's language. Labels that opt into wrapping also stack if they exceed
+// the label column.
+inline void RowLabel(const char* label, const char* tooltip = nullptr, bool wrap_label = false) {
   label = Tr(label);
   tooltip = Tr(tooltip);
   const ImGuiStyle& style = ImGui::GetStyle();
   const float avail = ImGui::GetContentRegionAvail().x;
   const float font = ImGui::GetFontSize();
-  const bool stacked = avail < font * tokens::kStackEm;
-  const float column =
-      stacked ? 0.f : (std::min)(font * tokens::kLabelEm, avail * tokens::kLabelShare);
+  const float label_column = (std::min)(font * tokens::kLabelEm, avail * tokens::kLabelShare);
+  const float label_width = ImGui::CalcTextSize(label).x;
+  const bool stacked = avail < font * tokens::kStackEm
+                       || (wrap_label && label_width > label_column - style.ItemSpacing.x);
+  const float column = (stacked ? 0.f : label_column);
   if (stacked) ImGui::Dummy(ImVec2(0.f, 0.f));
   const ImVec2 at = ImGui::GetCursorScreenPos();
   row_slot_x = at.x + avail - ImGui::GetFrameHeight();
   const float fit = stacked ? avail : column - style.ItemSpacing.x;
-  const bool clipped = ImGui::CalcTextSize(label).x > fit;
+  const bool clipped = !wrap_label && label_width > fit;
   if (!stacked) ImGui::AlignTextToFramePadding();
   // A stacked row without a label ("Custom" under Resolution) draws no
   // empty line; a side-by-side one keeps its label cell for SameLine.
@@ -531,7 +534,11 @@ inline void RowLabel(const char* label, const char* tooltip = nullptr) {
     {
       StyleScope secondary;
       secondary.Color(ImGuiCol_Text, CurrentTheme().text_secondary);
-      ImGui::TextUnformatted(Ellipsize(label, fit).c_str());
+      if (wrap_label) {
+        ImGui::TextWrapped("%s", label);
+      } else {
+        ImGui::TextUnformatted(Ellipsize(label, fit).c_str());
+      }
     }
     if (clipped && tooltip != nullptr) {
       ItemTooltip("%s\n%s", label, tooltip);

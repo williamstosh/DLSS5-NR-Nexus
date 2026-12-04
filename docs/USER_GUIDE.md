@@ -104,9 +104,11 @@ Choose a location for your goal: **Upscaled**, after game DLSS output, is useful
 
 Use **Frame generation** as its own tab. It separates saved settings from the engine actually attached to this window. Changing the attached engine, or enabling frame generation for a window that was created without it, requires a game restart. The warning stays on the relevant control until the setting is reverted or the new window adopts it. If a game or OptiScaler already owns presentation, **Provide inputs to external FG** controls only Nexus’s contribution on a supported route. **External frame input submitted** confirms the handoff, while the external generator’s use of the input and actual display remain unconfirmed.
 
-AMD FSR remains the default independent engine; it inserts at most one frame between adjacent game frames. Where the Intel device and window support it, **Intel XeSS-FG generated frames** sets the number to insert, with one by default. **XeLL output FPS limit** counts game and generated frames together, and zero adds no limit. It is available only when the window exposes a verified timing point for XeLL; a disabled control is not an active limiter. These settings do not change the game's built-in FG or OptiScaler settings.
+In v0.8.1, **AMD FSR** is the default independent engine. The development build lists **Intel XeSS-FG** first and selects it by default on supported DX11 Bridge and DX12 windows when no engine choice is saved. Vulkan uses AMD FSR. Independent frame generation starts off in both versions. In the development build, click **Independent frame generation** to toggle it. The button uses the same style as the Quality tab's NR toggle. **F6** still toggles NR.
 
-**XeSS-FG pacing (experimental)** uses a separate presenter to schedule frames when Nexus runs independent XeSS-FG at 2× in compatible DX11 and DX12 windows. It defaults to off in v0.8.1 and keeps saved choices, including On. In *The Bridge Curse: Road to Salvation*, enabling it increased long gaps between displayed frames in both DX11 and DX12 tests. If frame pacing is uneven or the camera stutters, try either setting under **Frame generation → XeSS-FG pacing (experimental)**, then restart the game. Other windows use standard XeSS-FG presentation.
+AMD FSR inserts at most one frame between adjacent game frames. Where the Intel device and window support it, **Intel XeSS-FG generated frames** sets the number to insert, with one by default. **XeLL output FPS limit** counts game and generated frames together, and zero adds no limit. It is available only when the window exposes a verified timing point for XeLL. A disabled control indicates that the limiter is inactive. These settings apply to Nexus independent FG.
+
+**XeSS-FG pacing (experimental)** uses a separate presenter to schedule frames when Nexus runs independent XeSS-FG at 2× in compatible DX11 and DX12 windows. It defaults to off in v0.8.1 and in the development build. Saved choices are retained. In *The Bridge Curse: Road to Salvation*, enabling it increased long gaps between displayed frames in both DX11 and DX12 tests. If frame pacing is uneven or the camera stutters, try either setting under **Frame generation → XeSS-FG pacing (experimental)**, then restart the game. Other windows use standard XeSS-FG presentation.
 
 The development build extends this option to 3× and 4× in compatible DX12 windows. It can omit late interpolated frames to keep base frames moving. Display timing and input response at those multipliers are still under test.
 
@@ -327,7 +329,7 @@ Compatible Pre-FG enhances game frames before FG. When it succeeds, it takes pre
 
 The add-on reports locations available through the actual input path. Standalone Streamline fallback runs after DLSS; Render requires a native pre-SR entry. Ray Reconstruction retains compatible Upscaled processing.
 
-| Control | Default / options or range | Use |
+| Control in v0.8.1 | Default / options or range | Use |
 | --- | --- | --- |
 | Independent frame generation | **Off** / On | In compatible DX11 Bridge, DX12 and Vulkan windows, Nexus can insert an intermediate frame without game FG, even with NR off. Turn it on and restart the game. An existing FG provider stays in control. Interpolation can add input lag. |
 | DLAA (Estimated Motion) | **Off** / On | Runs NVIDIA DLAA at the current output size using Nexus optical flow, including with NR and independent FG off. Requires the DLSS Super Resolution runtime. Use it in games without temporal upscaling or DLAA. |
@@ -337,13 +339,17 @@ The add-on reports locations available through the actual input path. Standalone
 | When native depth is missing | Fixed plane / DA2 every frame / **Intermittent DA2 + reprojection** | Present NR, Nexus independent FG and DLAA (Estimated Motion) share this setting. Valid game depth takes priority. Fixed plane gives the whole active area one depth. DA2 every frame estimates depth for each frame that needs it. Intermittent DA2 refreshes periodically and uses motion to carry depth forward. Configurations without this setting use Intermittent. |
 | NVIDIA Optical Flow analysis size | **Compatible (960 pixels)** / Half source / Original source / Custom source scale / Fixed width | The default limits analysis to the compatible 960-pixel width. Half and Original use the active source area. Set a custom percentage with the slider and release or confirm to apply; use Fixed width to enter a pixel cap. The actual size may be adjusted in both axes to fit the device’s limits while keeping the aspect ratio. Check the current grid and analysis dimensions in Motion settings. The Quality / **Balanced** / Performance preset, output grid (**4 × 4** by default) and temporal hints (**on** by default) can be adjusted independently; only supported grid sizes apply. |
 | AMD analysis detail | **Standard** / Fine | Standard keeps the original motion-analysis grid (960 × 544 for full 4K). Fine uses a larger grid there (1280 × 720) and may take more GPU time. Finer analysis does not guarantee better motion in every scene. This changes only estimated AMD motion, not output or NR resolution. Diagnostics shows the actual grid and active source area after AMD motion has been submitted. |
-| AMD analysis size / width | **Use preset** / Half source / Original source / Custom source scale / Fixed width | The default preserves Standard/Fine. Half and Original analyze the active source area at half or original dimensions, aligned to 8 pixels. The custom percentage slider previews locally and applies once released or confirmed; each axis is at least 64 pixels. Fixed width accepts 64–16384 pixels, or 0 for the selected preset; the source is never deliberately enlarged. These are Nexus sampling policies, not AMD SDK quality modes. A failed custom allocation falls back to the compatible Standard grid. Motion settings and Diagnostics report the actual grid and source crop after real AMD motion delivery. Changing size rebuilds only the estimator when safe; output and NR resolution stay unchanged. |
+| AMD analysis size / width | **Use preset** / Half source / Original source / Custom source scale / Fixed width | Use preset follows the selected Standard or Fine grid. Half and Original analyze the active source area at half or original dimensions, aligned to 8 pixels. The custom percentage slider previews locally and applies once released or confirmed; each axis is at least 64 pixels. Fixed width accepts 64–16384 pixels, or 0 for the selected preset; the source is never deliberately enlarged. These are Nexus sampling policies, not AMD SDK quality modes. A failed custom allocation falls back to the compatible Standard grid. Motion settings and Diagnostics report the actual grid and source crop after real AMD motion delivery. Changing size rebuilds only the estimator when safe; output and NR resolution stay unchanged. |
 | AMD flow refinement | **Standard refinement** / High quality | With **AMD FidelityFX** selected, choose **High quality** to search for more motion matches at the same analysis size. It may take more GPU time. Frames use **Standard refinement** at the same size while high-quality shaders are being prepared or when the enhanced search cannot start. Once the search starts, the frame keeps verified refinements in eligible areas and the base result everywhere else. Old presets and custom slots restore **Standard refinement** if they lack this setting. **AMD optical flow output** shows the request, actual result, and any confirmed local limits. **Motion vectors** reports the source used by NR, independent FG and DLAA when confirmed. It also shows the refinement submitted to external FFX when high quality was requested. |
 | Keep the HUD | **On** | Uses model UI correction for the presented frame. If HUD elements still change, compare Upscaled instead. |
 | Frame encoding | **Auto** / SDR / HDR10 / scRGB | Auto uses swapchain colour-space evidence. Override only for incorrect declarations. |
 | HDR paper white | **0**, **0–1000 nits** | Zero follows a loaded, tone-mapping RenoDX HDR mod's game brightness, otherwise Windows SDR content brightness. A positive value overrides it. |
 | FG frame processing policy (Generated frames / Present Frames) | **Every frame (Every present, `NRPresentFrames=0`)** / Game frames (Game frames only, `NRPresentFrames=1`) | Every frame retains compatibility by enhancing each output that reaches ordinary Present. Game frames skips repeats when the captured input has not changed. Without identification evidence, permitted neutral depth/motion can still lead to per-present processing. Change game or third-party FG in its own settings, or see [Nexus independent FG](#en-estimated-guides-and-fg). |
 | Frame generation detection | **Auto** / Stable timing / Legacy timing | Auto uses the declared multiplier when available, otherwise stable cadence. Stable timing ignores declarations. Legacy timing is a compatibility fallback. |
+
+In the development build, **Motion estimator** lists **NVIDIA Optical Flow** first and selects it by default for features that need estimated motion. The default **NVOF preset** is **Quality**. For AMD, the defaults are **Fine** analysis detail and **Original source** analysis size. Saved selections and device compatibility rules still apply. In Motion settings, look for the shorter **NVOF** labels on the analysis size, source scale, input width, output grid, temporal hints and preset controls.
+
+The development build labels the shared depth setting **Depth estimator**. It still offers the three modes above and defaults to **Intermittent DA2 + reprojection**.
 
 When depth is the only missing input, these features keep processing with a fixed plane over the whole active area until complete depth is available. This also applies if the model fails to load, inference fails, or an estimate has incomplete coverage. The fallback leaves your saved depth choice in place. Both DA2 modes use the same bundled `nexus-temporal/depth-anything-v2-small-nexus.onnx` model.
 
@@ -755,9 +761,11 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 使用独立**补帧**页签，分开显示已保存的设置与当前窗口实际接入的引擎。更换引擎，或窗口创建时未装配补帧而现在开启，需要重启游戏。对应控件会持续提示，改回当前值或新窗口采用设置后才撤下。若游戏或 OptiScaler 已经负责出画，**向外部补帧提供输入**只控制 Nexus 在可用路径上的供帧。**已向外部补帧提交输入**表示 Nexus 已经提交，外部补帧方是否使用、生成画面是否实际显示仍未确认。
 
-默认独立引擎仍是 AMD FSR，每对相邻游戏帧最多插入一张。设备和窗口支持时，可在 **Intel XeSS-FG 生成帧数**选择插入多少张，默认为一张。**XeLL 输出帧率上限**限制基础帧和生成帧的合计，设为 0 不设限。只有窗口提供经确认可用的 XeLL 时点才可启用；灰色控件不代表已经限帧。不改游戏自带 FG 或 OptiScaler 的设置。
+v0.8.1 的默认独立引擎是 **AMD FSR**。开发版把 **Intel XeSS-FG** 放在首位，兼容的 DX11 Bridge 和 DX12 窗口没有已保存的引擎设置时默认选用它。Vulkan 使用 AMD FSR。两个版本的独立补帧均默认关闭。开发版点击**独立帧生成**按钮即可切换，样式与画质页的 NR 按钮相同。**F6** 仍用于切换 NR。
 
-**XeSS-FG 送显节奏（实验性）**由独立线程为兼容 DX11 和 DX12 窗口下的独立 XeSS-FG 2× 安排送显时点。v0.8.1 默认关闭，保留已保存的选择，包括开启。《女鬼桥：开魂路》的 DX11 和 DX12 测试中，开启后较长的出屏间隔进一步变长。如果帧节奏不稳定或转镜卡顿，可在**补帧 → XeSS-FG 送显节奏（实验性）**尝试开／关，然后重启游戏。其他窗口沿用标准 XeSS-FG 送显。
+AMD FSR 在每对相邻游戏帧之间最多插入一张。设备和窗口支持时，可在 **Intel XeSS-FG 生成帧数**选择插入多少张，默认为一张。**XeLL 输出帧率上限**限制基础帧和生成帧的合计，设为 0 不设限。只有窗口提供经确认可用的 XeLL 时点才可启用。控件变灰时限帧未生效。这些设置用于 Nexus 独立补帧。
+
+**XeSS-FG 送显节奏（实验性）**由独立线程为兼容 DX11 和 DX12 窗口下的独立 XeSS-FG 2× 安排送显时点。v0.8.1 和开发版均默认关闭，保留已保存的选择。《女鬼桥：开魂路》的 DX11 和 DX12 测试中，开启后较长的出屏间隔进一步变长。如果帧节奏不稳定或转镜卡顿，可在**补帧 → XeSS-FG 送显节奏（实验性）**尝试开／关，然后重启游戏。其他窗口沿用标准 XeSS-FG 送显。
 
 开发版把此选项扩展到兼容 DX12 窗口的 3× 和 4×。插帧过期时可以跳过，基础帧继续送显。两档的显示节奏和输入响应仍在测试。
 
@@ -978,7 +986,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 插件按实际入口提示可用位置：独立 Streamline 回退在 DLSS 输出后运行，Render 需要原生 SR 前置入口；Ray Reconstruction 继续采用兼容的 Upscaled 处理。
 
-| 控件 | 默认／选项或范围 | 用途 |
+| v0.8.1 控件 | 默认／选项或范围 | 用途 |
 | --- | --- | --- |
 | 独立帧生成 | **关** / 开 | 在兼容的 DX11 Bridge、DX12 和 Vulkan 窗口，Nexus 可以自行插入一张中间帧，关闭 NR 也能使用。开启后重启游戏。已有帧生成插件或游戏自身的 FG 时，仍由它们负责出画。插帧可能增加操作延迟。 |
 | DLAA（估算运动） | **关** / 开 | 在当前输出尺寸运行 NVIDIA DLAA，使用 Nexus 光流。关闭 NR 和独立补帧时也可单独使用。需要 DLSS Super Resolution 运行时。适合未使用时域超分或 DLAA 的游戏。 |
@@ -988,13 +996,17 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | 缺少原生深度时 | 固定平面／每帧 DA2／**间歇 DA2＋重投影** | Present NR、Nexus 独立补帧和 DLAA（估算运动）共用此设置。有效的游戏深度优先。固定平面为整个有效区提供同一深度。每帧 DA2 为每张需要估深的帧重新估算。间歇 DA2 定期刷新，其余帧用运动将深度传到当前画面。配置缺少此项时使用间歇档。 |
 | NVIDIA Optical Flow 分析尺寸 | **兼容（960 像素）**／源画面一半／源画面原尺寸／自定义源比例／固定宽度 | 默认为兼容的 960 像素分析宽度上限。一半和原尺寸按源画面有效区域计算；自定义比例在松开滑块或确认后应用，也可在固定宽度中直接输入像素上限。实际尺寸可能按宽高一起缩放以符合设备限制并保留画面比例。在运动设置查看当前网格和分析尺寸。精度／**均衡**／性能档位、输出网格（默认 **4 × 4**）及默认开启的时序提示可分别调整；只有设备支持的网格可生效。 |
 | AMD 分析精细度 | **标准**／精细 | 标准沿用原运动分析网格（完整 4K 为 960 × 544）；精细使用更大的网格（完整 4K 为 1280 × 720），可能增加 GPU 用时，并不保证每个场景的估算都更准确。只改变 AMD 估算的运动矢量，不改变输出或 NR 分辨率。实际提交 AMD 估算后，诊断页显示网格和源画面有效范围。 |
-| AMD 分析尺寸／宽度 | **使用预设**／源画面一半／源画面原尺寸／自定义源比例／固定宽度 | 默认沿用标准／精细档。按源比例时，以有效源区域的宽高一半或原尺寸分析并对齐到 8 像素；自定义百分比滑块仅在松开或确认时应用，每轴至少 64 像素；固定宽度可输入 64–16384，0 沿用所选预设，不主动放大源图。这些是 Nexus 的取样策略，不是 AMD SDK 的质量开关。所选网格分配失败时回退兼容的标准网格；实际交付 AMD 运动后，运动设置及诊断显示本局网格和源裁切。只在资源安全时重建估算器，不改变输出或 NR 分辨率。 |
+| AMD 分析尺寸／宽度 | **使用预设**／源画面一半／源画面原尺寸／自定义源比例／固定宽度 | 「使用预设」沿用所选的标准或精细网格。按源比例时，以有效源区域的宽高一半或原尺寸分析并对齐到 8 像素；自定义百分比滑块仅在松开或确认时应用，每轴至少 64 像素；固定宽度可输入 64–16384，0 沿用所选预设，不主动放大源图。这些是 Nexus 的取样策略，不是 AMD SDK 的质量开关。所选网格分配失败时回退兼容的标准网格；实际交付 AMD 运动后，运动设置及诊断显示本局网格和源裁切。只在资源安全时重建估算器，不改变输出或 NR 分辨率。 |
 | AMD 光流细化 | **常规**／高质量 | 选择 **AMD FidelityFX** 后，可设为**高质量**，在相同分析尺寸下搜索更多运动匹配，可能增加 GPU 用时。高质量着色器正在准备或无法开始高质量搜索时，该帧在同一分析尺寸使用**常规**细化。搜索开始后，有充分匹配依据的位置保留细化，其余位置沿用基础结果。旧预设和自定义槽缺少此项时恢复**常规**。**AMD 光流输出**显示请求、实际结果和已确认的局部限制。**运动矢量**分别显示 NR、独立帧生成和 DLAA 已确认的运动来源。请求高质量时，也会显示已提交给外部 FFX 的细化档。 |
 | 保留 HUD | **开** | 请求模型修正已经包含 HUD 的呈现帧，HUD 仍有变化时可改用 Upscaled。 |
 | 帧编码 | **Auto**／SDR／HDR10／scRGB | Auto 根据交换链色彩空间证据判断，只有错误声明时才覆盖。 |
 | HDR 纸白 | **0**，**0–1000 nits** | 0 跟随已加载且进行色调映射的 RenoDX HDR Mod 的游戏亮度，否则用 Windows SDR 内容亮度；正数覆盖。 |
 | FG 帧处理策略（Generated frames／Present Frames） | **每帧（Every present，`NRPresentFrames=0`）**／游戏帧（Game frames only，`NRPresentFrames=1`） | 每帧保留逐呈现兼容，增强入口实际收到的每次输出。游戏帧在捕获输入未更新时跳过重复处理；缺少识别线索且允许中性深度／运动时，仍可能逐呈现。游戏或第三方补帧仍在原处设置；Nexus 独立补帧见[开启方法](#zh-estimated-guides-and-fg)。 |
 | 帧生成检测 | **Auto**；Stable timing／稳定时序；Legacy timing／旧版时序 | Auto 优先读取声明倍率，缺失则稳定时序估计；稳定时序忽略声明；旧版时序用于兼容。 |
+
+开发版的**运动估算器**把**NVIDIA光流**放在**AMD光流**之前，需要估算运动的功能默认选用 NVIDIA光流。**NVIDIA光流档位**默认**画质**。AMD 分析精细度默认**精细**，分析尺寸默认**源画面原尺寸**。已保存的选择与设备兼容规则继续有效。运动设置中的分析尺寸、源画面比例、分析宽度、输出网格、时序提示和档位均以「NVIDIA光流」开头。
+
+开发版将共用深度设置命名为**深度估算器**，仍提供上表三档，默认**间歇 DA2＋重投影**。
 
 只缺深度时，相应功能会用覆盖整个有效区的固定平面继续处理，直到能取得完整深度。模型加载失败、推理失败或估深覆盖不全也适用这一规则。临时兜底期间保留已保存的深度档位。两个 DA2 档共用随包的 `nexus-temporal/depth-anything-v2-small-nexus.onnx`。
 

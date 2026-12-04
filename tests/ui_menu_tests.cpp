@@ -473,13 +473,13 @@ int main() {
       check_defaults();
       load_theme_case((section + "UiTheme=cyber_neon\n").c_str(), ui::ThemeId::CYBER_NEON);
       check_defaults();
-      load_theme_case((section + "NRMotionEstimator=0\n").c_str(), ui::ThemeId::CYBER_NEON);
+      load_theme_case((section + "UiTheme=cyber_neon\nNRMotionEstimator=0\n").c_str(), ui::ThemeId::CYBER_NEON);
       const auto default_amd = runtime::RequestedAmdAnalysisSettings();
       check(runtime::RequestedTemporalNvof().shader.data == nullptr
                 && default_amd.quality == temporal::AmdAnalysisQuality::FINE
                 && default_amd.size == temporal::AmdAnalysisSize::ORIGINAL_SOURCE,
             "explicit AMD uses its Fine and Original defaults when only the estimator was saved");
-      const auto old_choices = section + "NRIndependentFGBackend=0\nNRMotionEstimator=0\n"
+      const auto old_choices = section + "UiTheme=cyber_neon\nNRIndependentFGBackend=0\nNRMotionEstimator=0\n"
           "NRAmdAnalysisDetail=0\nNRAmdAnalysisSize=0\nNRNvofPreset=1\n";
       load_theme_case(old_choices.c_str(), ui::ThemeId::CYBER_NEON);
       const auto saved_amd = runtime::RequestedAmdAnalysisSettings();

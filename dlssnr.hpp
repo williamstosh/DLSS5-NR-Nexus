@@ -33019,7 +33019,7 @@ inline void SliderSetting(const ui::PanelText& text, const Setting& setting,
 inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
                           const char* label, std::span<const char* const> items,
                           const char* tooltip, std::span<const char* const> option_tips = {},
-                          std::span<const uint32_t> stored_values = {}) {
+                          std::span<const uint32_t> stored_values = {}, bool wrap_label = false) {
   ImGui::PushID(setting.key);
   int index = static_cast<int>(setting.Get());
   const int count = static_cast<int>(items.size());
@@ -33046,7 +33046,7 @@ inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
   }
   const char* control_id = (IsStageSetting(setting) ? "##stage_value" : "##value");
   if (text.modern) {
-    ui::RowLabel(label, tooltip);
+    ui::RowLabel(label, tooltip, wrap_label);
     const int clicked = ui::Segmented(control_id, items.data(), count, index, nullptr,
                                       tips.data(), disabled.data());
     changed = clicked >= 0 && clicked != index;
@@ -33085,12 +33085,12 @@ inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
 // An on/off setting: a checkbox in the classic layout, a switch in the
 // modern one.
 inline void ToggleSetting(const ui::PanelText& text, const Setting& setting,
-                          const char* label, const char* tooltip) {
+                          const char* label, const char* tooltip, bool wrap_label = false) {
   ImGui::PushID(setting.key);
   bool value = setting.Get() != 0.f;
   bool changed = false;
   if (text.modern) {
-    ui::RowLabel(label, tooltip);
+    ui::RowLabel(label, tooltip, wrap_label);
     changed = ui::Switch("##value", &value);
   } else {
     changed = ui::Checkbox(label, &value);
@@ -33744,12 +33744,12 @@ inline void SettleTemporalSlider(bool force) {
 
 inline void DeferredTemporalSliderSetting(const ui::PanelText& text, const Setting& setting,
                                           const char* label, float minimum, float maximum,
-                                          const char* format, const char* tooltip) {
+                                          const char* format, const char* tooltip, bool wrap_label = false) {
   ImGui::PushID(setting.key);
   float value = (temporal_slider_edit.setting == &setting ? temporal_slider_edit.preview : setting.Get());
   bool changed = false;
   if (text.modern) {
-    ui::RowLabel(label, tooltip);
+    ui::RowLabel(label, tooltip, wrap_label);
     changed = ui::Slider("##value", &value, minimum, maximum, format, tooltip);
   } else {
     changed = ImGui::SliderFloat(ui::ControlLabel(label).c_str(), &value, minimum, maximum, format);
@@ -33813,7 +33813,7 @@ inline void DrawMissingDepthPolicy(reshade::api::effect_runtime* runtime, const 
   constexpr const char* kPolicies[] = {"Fixed plane", "DA2 every frame", "Intermittent DA2 + reprojection"};
   const bool writable = kSetMissingDepthPolicy.CanWrite();
   ImGui::BeginDisabled(!writable);
-  ChoiceSetting(text, kSetMissingDepthPolicy, "When native depth is missing", kPolicies,
+  ChoiceSetting(text, kSetMissingDepthPolicy, "Depth estimator", kPolicies,
       "Choose how Neural Rendering, DLAA (Estimated Motion), and independent frame generation fill in missing game depth. DA2 is Depth Anything V2.");
   ImGui::EndDisabled();
   if (writable) {
@@ -34118,10 +34118,11 @@ inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_
     ImGui::SetScrollHereY(0.f);
     ui_open_motion_settings = false;
   }
-  constexpr const char* kMotionEstimators[] = {"AMD FidelityFX", "NVIDIA Optical Flow"};
+  constexpr const char* kMotionEstimators[] = {"NVIDIA Optical Flow", "AMD FidelityFX"};
+  constexpr uint32_t kMotionEstimatorValues[] = {1u, 0u};
   constexpr const char* kNvofPresets[] = {"Quality", "Balanced", "Performance"};
   ChoiceSetting(text, kSetMotionEstimator, "Motion estimator", kMotionEstimators,
-      "Choose the motion estimator for frames without usable game motion.");
+      "Choose the motion estimator for frames without usable game motion.", {}, kMotionEstimatorValues);
   DrawMissingDepthPolicy(runtime, text);
   const bool nvof_selected = motion_estimator.load(std::memory_order_relaxed) == 1u;
   const auto observation = ObserveMotionEstimator(runtime);
@@ -34129,30 +34130,34 @@ inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_
   // Editable settings follow the player's choice, not a temporary runtime fallback.
   if (nvof_selected) {
     const auto& observed = observation.nvof;
-    ChoiceSetting(text, kSetNvofPreset, "NVIDIA Optical Flow preset", kNvofPresets,
-        "Choose NVIDIA Optical Flow quality and speed.");
+    ChoiceSetting(text, kSetNvofPreset, "NVOF preset", kNvofPresets,
+        "Choose NVOF quality and speed.", {}, {}, /*wrap_label=*/true);
     const auto width_min = std::max(64u, observed.minimum.width);
     const auto width_max = (observed.maximum.width >= width_min ? observed.maximum.width
                                    : uint32_t{D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION});
     using Size = temporal_backend::NvofAnalysisSize;
     constexpr const char* kSizes[] = {"Compatible (960 pixels)", "Half source", "Original source", "Custom source scale", "Fixed width"};
-    ChoiceSetting(text, kSetNvofAnalysisSize, "NVIDIA Optical Flow analysis size", kSizes,
-        "Choose the motion-analysis sampling size, not the output size. Half and original use the active source area; sizes align to 8 pixels.");
+    ChoiceSetting(text, kSetNvofAnalysisSize, "NVOF analysis size", kSizes,
+        "Choose the motion-analysis sampling size, not the output size. Half and original use the active source area; sizes align to 8 pixels.",
+        {}, {}, /*wrap_label=*/true);
     const auto sizing = static_cast<Size>(nvof_analysis_size.load(std::memory_order_relaxed));
     if (sizing == Size::FIXED_WIDTH) {
-      ui::RowLabel("NVIDIA Optical Flow input width",
-                   "Maximum horizontal pixels analyzed. The source aspect ratio is preserved. Press Enter to apply.");
+      ui::RowLabel("NVOF input width",
+                   "Maximum horizontal pixels analyzed. The source aspect ratio is preserved. Press Enter to apply.",
+                   /*wrap_label=*/true);
       EditTemporalIntegerSetting("##nvof_input_width", kSetNvofInputWidth,
                                  static_cast<int>(width_min), static_cast<int>(width_max));
     } else if (sizing == Size::SOURCE_SCALE) {
       const auto source_minimum = std::min(observation.amd.width, observation.amd.height);
       const float minimum = (source_minimum != 0
           ? std::min(100.f, std::ceil(6400.f / static_cast<float>(source_minimum))) : 1.f);
-      DeferredTemporalSliderSetting(text, kSetNvofSourcePercent, "NVIDIA Optical Flow source scale", minimum, 100.f, "%.0f%%",
-          "Share of the active source width and height used for motion analysis. Each axis is at least 64 pixels and aligned to 8. Drag to preview; release or confirm to apply.");
+      DeferredTemporalSliderSetting(text, kSetNvofSourcePercent, "NVOF source scale", minimum, 100.f, "%.0f%%",
+          "Share of the active source width and height used for motion analysis. Each axis is at least 64 pixels and aligned to 8. Drag to preview; release or confirm to apply.",
+          /*wrap_label=*/true);
     }
-    ui::RowLabel("NVIDIA Optical Flow output grid",
-                 "Size of a motion-vector cell in analysis pixels. Smaller cells describe finer motion; they may cost more.");
+    ui::RowLabel("NVOF output grid",
+                 "Size of a motion-vector cell in analysis pixels. Smaller cells describe finer motion; they may cost more.",
+                 /*wrap_label=*/true);
     constexpr uint32_t grid_choices[]{4, 2, 1};
     constexpr const char* grid_labels[]{"4 × 4", "2 × 2", "1 × 1"};
     const auto selected_grid = nvof_output_grid.load(std::memory_order_relaxed);
@@ -34169,12 +34174,12 @@ inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_
       ImGui::TextWrapped("%s", ui::Tr("The selected output grid is not supported on this device."));
     }
     if (observation.produced_source == temporal_backend::MotionSourceDx12::NV_ESTIMATED && observed.initialized_grid != 0) {
-      ui::RowLabel("NVIDIA Optical Flow active grid");
+      ui::RowLabel("NVOF active grid", nullptr, /*wrap_label=*/true);
       ImGui::Text("%u × %u; %u × %u", observed.initialized_grid, observed.initialized_grid,
                   observed.input.width, observed.input.height);
     }
-    ToggleSetting(text, kSetNvofTemporalHints, "NVIDIA Optical Flow temporal hints",
-        "Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.");
+    ToggleSetting(text, kSetNvofTemporalHints, "NVOF temporal hints",
+        "Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", /*wrap_label=*/true);
   } else {
     ChoiceSetting(text, kSetAmdFlowRefinement, "AMD flow refinement", kAmdFlowRefinementLabels,
         "High quality searches for additional motion matches at the chosen analysis size and can use more GPU time.");
@@ -34243,7 +34248,6 @@ inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_
 
 inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, const ui::PanelText& text) {
   namespace panel = ui::independent_fg_panel;
-  constexpr const char* kFgToggleValues[]{"Off", "On"};
   const auto now = SteadyNowNs();
   ObserveIndependentFgConfigurationFile(now);
   panel::Settings settings;
@@ -34327,15 +34331,17 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     settings.xefg_single_color.creation_locked = true;
   }
   const bool external = panel::IsExternalOwner(actual.owner);
-  ChoiceSetting(text, kSetIndependentFg, external
-      ? "Provide inputs to external FG" : "Independent frame generation", kFgToggleValues,
+  ToggleSetting(text, kSetIndependentFg, external
+      ? "Provide inputs to external FG" : "Independent frame generation",
       "Generate an intermediate frame between application frames using estimated motion and depth. "
       "Works independently of Neural Rendering. Restart the game after enabling it for the first time.");
   if ((runtime == nullptr || runtime->get_device()->get_api() != reshade::api::device_api::vulkan)
       && !external) {
-    constexpr const char* kIndependentFgEngines[] = {"AMD FSR", "Intel XeSS-FG"};
+    constexpr const char* kIndependentFgEngines[] = {"Intel XeSS-FG", "AMD FSR"};
+    constexpr uint32_t kIndependentFgEngineValues[] = {
+        static_cast<uint32_t>(panel::Engine::INTEL_XEFG), static_cast<uint32_t>(panel::Engine::AMD_FSR)};
     ChoiceSetting(text, kSetIndependentDxgiBackend, "Independent FG engine", kIndependentFgEngines,
-        "The change takes effect after restarting the game.");
+        "The change takes effect after restarting the game.", {}, kIndependentFgEngineValues);
   }
   DrawMissingDepthPolicy(runtime, text);
   settings.enabled.requested = independent_fg_enabled.load(std::memory_order_relaxed);
