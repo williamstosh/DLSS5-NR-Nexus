@@ -789,6 +789,26 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
             && present() == S_OK && !owner->handoff->base_active && fixture.initializations == 3
             && fixture.creations == 1,
         "an actual ResizeBuffers updates the staged target and restores FG on the same physical object");
+
+  const auto drain = [&](uint32_t outputs, uint64_t fence_value) {
+    return Await([&] { return fixture.presented.load() == outputs; })
+        && SUCCEEDED(fixture.display_queue->Signal(fixture.display_progress.Get(), fence_value))
+        && Await([&] { return fixture.display_progress->GetCompletedValue() == fence_value; });
+  };
+  fixture.requested = 3;
+  if (!check(drain(7, 4) && present() == S_OK && drain(8, 5) && !owner->handoff->base_active
+                && adapter::QueryDiagnostics(owner).settings.applied_interpolations == 3,
+             "the active context reaches 4x before asking for a smaller fixed-capacity mode")) return 1;
+  fixture.fixed_interpolation_capacity = true;
+  fixture.requested = 2;
+  if (!check(present() == S_OK && owner->handoff->base_active && drain(9, 6),
+             "an in-range 3x setter refusal leaves the next B on the original physical chain")) return 1;
+  if (!check(Await([&] { return owner->handoff->ready.load(); }) && present() == S_OK && drain(10, 7)
+                && !owner->handoff->base_active && fixture.initializations == 4 && fixture.creations == 1
+                && fixture.warmed_from_base && owner->handoff->setup.runtime == fixture.runtime
+                && fixture.initialization.maxInterpolatedFrames == 2
+                && adapter::QueryDiagnostics(owner).settings.applied_interpolations == 2,
+             "the same loaded runtime and physical chain resume with a fresh B at exact 3x capacity")) return 1;
   return failures == 0 ? 0 : 1;
 }
 

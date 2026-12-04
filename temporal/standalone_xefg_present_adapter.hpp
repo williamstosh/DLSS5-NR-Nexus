@@ -417,11 +417,12 @@ inline bool ActivateHostBaseLocked(Owner& owner) noexcept {
   return true;
 }
 
-inline void StartReplacementLocked(Owner& owner, const sdk::Settings& requested) noexcept {
+inline void StartReplacementLocked(Owner& owner, const sdk::Settings& requested,
+                                   uint32_t maximum_interpolations = 0) noexcept {
   auto* handoff = owner.handoff.get();
   if (handoff->worker.joinable()) return;
   handoff->setup.settings = requested;
-  handoff->setup.maximum_interpolations = 0;
+  handoff->setup.maximum_interpolations = maximum_interpolations;
   try {
     handoff->worker = std::thread([handoff, observe = owner.options.observe_initialization,
                                   context = owner.options.context] {
@@ -446,11 +447,19 @@ inline bool SelectBase(void* context, const sdk::Settings& requested) noexcept {
   std::unique_lock lock(owner.mutex);
   if (owner.handoff == nullptr) return false;
   auto& handoff = *owner.handoff;
+  uint32_t maximum_interpolations = 0;
   if (!handoff.base_active) {
     if (owner.pending || owner.deferred.has_value() || owner.prepare_failure.has_value()) return false;
     if (owner.next_present_id != 0 && !owner.window->NeedsBaseHandoff()) {
       owner.diagnostics.settings = owner.window->ApplySettings(requested);
-      if (owner.diagnostics.settings.interpolation_state != sdk::SettingState::RECREATE_REQUIRED) return false;
+      const auto& selection = owner.diagnostics.settings;
+      if (selection.interpolation_state == sdk::SettingState::SDK_REJECTED && requested.interpolations > 1) {
+        // The SDK rejected a valid in-context count. Build it as the initial
+        // count on a fresh context while the host keeps presenting B.
+        maximum_interpolations = requested.interpolations;
+      } else if (selection.interpolation_state != sdk::SettingState::RECREATE_REQUIRED) {
+        return false;
+      }
     }
     if (!ActivateHostBaseLocked(owner)) return false;
   }
@@ -472,7 +481,7 @@ inline bool SelectBase(void* context, const sdk::Settings& requested) noexcept {
     if (!released && requested.interpolations == handoff.setup.settings.interpolations) return true;
     handoff.ready.store(false, std::memory_order_relaxed);
   }
-  StartReplacementLocked(owner, requested);
+  StartReplacementLocked(owner, requested, maximum_interpolations);
   return true;
 }
 
