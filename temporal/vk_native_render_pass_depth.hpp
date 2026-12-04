@@ -18,6 +18,14 @@ struct NativeDepthPassState {
   constexpr void Invalidate(VkImage image) {
     if (ended.image == image) ended = {};
   }
+  template <typename Barrier>
+  constexpr void ObserveImageBarrier(const Barrier& barrier) {
+    if (barrier.oldLayout != barrier.newLayout ||
+        barrier.srcQueueFamilyIndex != barrier.dstQueueFamilyIndex) {
+      Invalidate(barrier.image);
+    }
+  }
+
   constexpr void Begin(VkImage image, NativeDepthAttachmentEnd state) {
     if (image && state) open = {image, state};
   }

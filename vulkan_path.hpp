@@ -571,7 +571,8 @@ inline const detour_guard::Hook kDlaaLoaderHooks[] = {
      reinterpret_cast<void*>(&HookedDlaaLoaderDestroyInstance), &dlaa_loader_records[4]},
 };
 
-inline void* InstallNativeWsiEntry(const char* name, void* entry) {
+inline void* InstallNativeWsiEntry(const char* name, void* entry, bool* observed = nullptr) {
+  if (observed != nullptr) *observed = false;
   if (entry == nullptr) return nullptr;
   std::unique_lock lock(native_wsi_mutex);
   const auto found = std::ranges::find_if(native_wsi_hooks, [&](const auto& current) {
@@ -580,6 +581,15 @@ inline void* InstallNativeWsiEntry(const char* name, void* entry) {
   if (found != native_wsi_hooks.end()) {
     // Core/KHR aliases with identical function bodies share one trampoline.
     // The driver may also return a common implementation for both spellings.
+    if (observed != nullptr) {
+      const std::string_view requested(name);
+      const std::string_view installed((*found)->name);
+      const auto family = [](std::string_view symbol) {
+        if (symbol.ends_with("KHR")) symbol.remove_suffix(3);
+        return symbol;
+      };
+      *observed = family(requested) == family(installed);
+    }
     return (*found)->original;
   }
   const size_t slot = static_cast<size_t>(std::ranges::count_if(native_wsi_hooks, [name](const auto& entry) {
@@ -597,6 +607,7 @@ inline void* InstallNativeWsiEntry(const char* name, void* entry) {
   if (detour_guard::AttachAll(std::span{&request, 1}, &failed) != 1) return entry;
   entry = current->original;
   native_wsi_hooks.push_back(std::move(current));
+  if (observed != nullptr) *observed = true;
   return entry;
 }
 
@@ -774,12 +785,21 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
       "vkCmdBeginRenderPass2KHR",
       "vkCmdEndRenderPass",
       "vkCmdEndRenderPass2",
-      "vkCmdEndRenderPass2KHR",
-      "vkCmdPipelineBarrier",
-      "vkCmdPipelineBarrier2",
-      "vkCmdPipelineBarrier2KHR"}) {
+      "vkCmdEndRenderPass2KHR"}) {
       owner->other.emplace(name, reinterpret_cast<PFN_vkVoidFunction>(hook(name)));
     }
+    // RenderPass inference needs the lower layer that actually forwards
+    // later layouts, even when the separate public observer was not installed.
+    bool complete = true;
+    for (const char* name : {"vkCmdPipelineBarrier", "vkCmdPipelineBarrier2", "vkCmdPipelineBarrier2KHR",
+                             "vkCmdWaitEvents", "vkCmdWaitEvents2", "vkCmdWaitEvents2KHR"}) {
+      const auto entry = reinterpret_cast<void*>(device_proc(*out, name));
+      bool observed = false;
+      owner->other.emplace(name, reinterpret_cast<PFN_vkVoidFunction>(InstallNativeWsiEntry(name, entry, &observed)));
+      const bool required = std::string_view(name) == "vkCmdPipelineBarrier" || std::string_view(name) == "vkCmdWaitEvents";
+      if ((!entry && required) || (entry && !observed)) complete = false;
+    }
+    owner->native_depth_layout_observed = complete;
   }
   {
     std::unique_lock lock(native_wsi_mutex);
@@ -1266,6 +1286,8 @@ inline void BeginNativeDepthPass(VkCommandBuffer commands, const VkRenderPassBeg
   if(auto* sh=Shadow(found->second.list)) {
     sh->native_depth_pass.Reset();
     const auto dev=reinterpret_cast<VkDevice>(found->second.device->get_native());
+    const auto owner = NativeWsiDeviceFor(dev);
+    if (!owner || !owner->native_depth_layout_observed) return;
     std::shared_lock meta(native_depth_pass.mutex);
     const auto pass=native_depth_pass.passes.find({dev,original});
     if(pass==native_depth_pass.passes.end()) return;
@@ -1304,6 +1326,19 @@ inline void EndNativeDepthPass(VkCommandBuffer commands) {
     sh->native_depth_pass.End();
   }
 }
+template <typename Barrier>
+inline void ObserveNativeDepthImageBarriers(VkCommandBuffer commands, uint32_t count, const Barrier* barriers) {
+  if (!count || !barriers) return;
+  std::shared_lock lock(command_lists_mutex);
+  const auto found = command_lists.find(commands);
+  if (found == command_lists.end()) return;
+  auto* shadow = found->second.list->get_private_data<ComputeShadow>();
+  if (!shadow || !shadow->native_depth_pass.ended.image) return;
+  for (uint32_t i = 0; i < count && shadow->native_depth_pass.ended.image; ++i) {
+    shadow->native_depth_pass.ObserveImageBarrier(barriers[i]);
+  }
+}
+
 // ReShade collapses unknown native layouts (including READ_ONLY_OPTIMAL)
 // to `general`. Observe native barriers instead so GENERAL is evidence,
 // not a lossy enum conversion. Single-subresource images keep exact state;
@@ -1320,7 +1355,10 @@ inline void ObserveImageBarriers(VkCommandBuffer command_buffer, uint32_t count,
     const auto& barrier = barriers[i];
     if (temporal_backend::vulkan::NativeLayoutEvidenceIgnored(barrier)) continue;
     const uint64_t image = reinterpret_cast<uint64_t>(barrier.image);
-    shadow->native_depth_pass.Invalidate(barrier.image);
+    const bool same_layout = barrier.oldLayout == barrier.newLayout &&
+        barrier.srcQueueFamilyIndex == barrier.dstQueueFamilyIndex;
+    if (same_layout && shadow->native_depth_pass.ended.image == barrier.image) continue;
+    shadow->native_depth_pass.ObserveImageBarrier(barrier);
     const auto desc = found->second.device->get_resource_desc({image});
     if (desc.type == reshade::api::resource_type::texture_2d
         && desc.texture.levels == 1 && desc.texture.depth_or_layers == 1) {

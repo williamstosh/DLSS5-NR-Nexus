@@ -54,6 +54,33 @@ static_assert(!NativeDepthAttachmentFinal(kNativeD24, kNativeD24, kNativeFinal, 
 static_assert(!NativeDepthAttachmentFinal(kNativeD24, kNativeD24, VK_IMAGE_LAYOUT_UNDEFINED, kNativeD24Range, false, true));
 static_assert(!NativeDepthAttachmentFinal(kNativeD24, kNativeD24, kNativeFinal, kNativeWrongMip, false, true));
 static_assert(!NativeDepthAttachmentFinal(kNativeD24, VK_FORMAT_D32_SFLOAT, kNativeFinal, kNativeD24Range, false, true));
+void CheckNativeDepthBarrierLifetime() {
+  NativeDepthPassState state;
+  const auto image = reinterpret_cast<VkImage>(uintptr_t{1});
+  const auto original = NativeDepthAttachmentFinal(kNativeD24, kNativeD24, kNativeFinal, kNativeD24Range, false, true);
+  auto begin = [&] {
+    state.Reset();
+    state.Begin(image, original);
+    if (state.ended.image) throw std::runtime_error("Native depth published before End");
+    state.End();
+    if (state.ended.image != image) throw std::runtime_error("Native End did not publish existing depth");
+  };
+  auto legacy = kLegacySame;
+  legacy.image = image;
+  auto sync2 = kMemoryOnly;
+  sync2.image = image;
+  begin();
+  state.ObserveImageBarrier(legacy);
+  state.ObserveImageBarrier(sync2);
+  if (state.ended.image != image) throw std::runtime_error("No-op erased the native depth proof");
+  legacy.dstQueueFamilyIndex = 0;
+  state.ObserveImageBarrier(legacy);
+  if (state.ended.image) throw std::runtime_error("Ownership transfer retained stale native depth");
+  begin();
+  sync2.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  state.ObserveImageBarrier(sync2);
+  if (state.ended.image) throw std::runtime_error("Transition retained stale native depth");
+}
 constexpr D3D12_SUBRESOURCE_FOOTPRINT kD24Plane{DXGI_FORMAT_R32_TYPELESS, 7, 2, 1, 512};
 constexpr NativeGuidePlane kD24Input{.format = DXGI_FORMAT_R24G8_TYPELESS, .extent = {7, 2}, .row_bytes = 512};
 static_assert(NativeGuideTransferMatches(kD24Plane, DXGI_FORMAT_R24G8_TYPELESS, kD24Input));
@@ -69,6 +96,7 @@ int wmain(int argument_count, wchar_t** arguments) {
     if (!condition) throw std::runtime_error(message);
   };
   try {
+    CheckNativeDepthBarrierLifetime();
     HMODULE loader = LoadLibraryW(L"vulkan-1.dll");
     require(loader != nullptr, "Vulkan loader unavailable");
     const auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr"));

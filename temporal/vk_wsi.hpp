@@ -16,6 +16,7 @@ struct NativeWsiDevice {
   HMODULE sr_observed_since_creation = nullptr;
   bool sr_worker_available = false;
   bool maintenance5_enabled = false;
+  bool native_depth_layout_observed = false;
   std::once_flag core_timeline_validation;
   bool core_timeline_proven = false;
   std::atomic_bool sr_retiring{false};
@@ -642,6 +643,18 @@ inline void* NativeWsiCallback(const char* name, size_t slot, std::index_sequenc
   }
   if (std::strcmp(name, "vkCmdBeginRenderPass2KHR") == 0) {
     const void* entries[]{reinterpret_cast<const void*>(&HookedNativeCmdBeginRenderPass2KHR<Slots>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkCmdWaitEvents") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeDepthWaitEvents<Slots>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkCmdWaitEvents2") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeDepthWaitEvents2<Slots,false>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkCmdWaitEvents2KHR") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeDepthWaitEvents2<Slots,true>)...};
     return const_cast<void*>(entries[slot]);
   }
   if (std::strcmp(name, "vkCmdPipelineBarrier") == 0) {

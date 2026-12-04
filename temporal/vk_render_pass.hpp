@@ -27,6 +27,9 @@ struct NativeDepthPassMetadata {
 inline NativeDepthPassMetadata native_depth_pass;
 inline void BeginNativeDepthPass(VkCommandBuffer, const VkRenderPassBeginInfo&, VkRenderPass);
 inline void EndNativeDepthPass(VkCommandBuffer);
+template <typename Barrier>
+inline void ObserveNativeDepthImageBarriers(VkCommandBuffer, uint32_t, const Barrier*);
+
 inline void ForgetNativeDepthDevice(VkDevice device) {
   std::unique_lock lock(native_depth_pass.mutex);
   const auto same=[&](const auto& entry) {return entry.first.first==device;};
@@ -309,8 +312,9 @@ inline void VKAPI_CALL HookedNativeCmdPipelineBarrier(VkCommandBuffer commands, 
   const auto original = UnownedNativeEntry<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier", Slot);
   if (original == nullptr) return;
   const auto translated = TranslatePresentLayouts(images, image);
-  original(commands, src, dst, flags, memories, memory, buffers, buffer, images,
-      translated.empty() ? image : translated.data());
+  const auto* actual = translated.empty() ? image : translated.data();
+  original(commands, src, dst, flags, memories, memory, buffers, buffer, images, actual);
+  ObserveNativeDepthImageBarriers(commands, images, actual);
 }
 
 inline void NativeBarrier2(const char* name, size_t slot, VkCommandBuffer commands, const VkDependencyInfo* info) {
@@ -322,6 +326,7 @@ inline void NativeBarrier2(const char* name, size_t slot, VkCommandBuffer comman
     actual.pImageMemoryBarriers = translated.data();
   }
   original(commands, &actual);
+  ObserveNativeDepthImageBarriers(commands, actual.imageMemoryBarrierCount, actual.pImageMemoryBarriers);
 }
 template <size_t Slot>
 inline void VKAPI_CALL HookedNativeCmdPipelineBarrier2(VkCommandBuffer commands, const VkDependencyInfo* info) {
@@ -330,4 +335,24 @@ inline void VKAPI_CALL HookedNativeCmdPipelineBarrier2(VkCommandBuffer commands,
 template <size_t Slot>
 inline void VKAPI_CALL HookedNativeCmdPipelineBarrier2KHR(VkCommandBuffer commands, const VkDependencyInfo* info) {
   NativeBarrier2("vkCmdPipelineBarrier2KHR", Slot, commands, info);
+}
+
+template <size_t Slot>
+inline void VKAPI_CALL HookedNativeDepthWaitEvents(VkCommandBuffer cmd, uint32_t count, const VkEvent* events,
+    VkPipelineStageFlags src, VkPipelineStageFlags dst, uint32_t memories, const VkMemoryBarrier* memory,
+    uint32_t buffers, const VkBufferMemoryBarrier* buffer, uint32_t images, const VkImageMemoryBarrier* image) {
+  const auto wait = UnownedNativeEntry<PFN_vkCmdWaitEvents>("vkCmdWaitEvents", Slot);
+  if (!wait) return;
+  wait(cmd, count, events, src, dst, memories, memory, buffers, buffer, images, image);
+  ObserveNativeDepthImageBarriers(cmd, images, image);
+}
+template <size_t Slot, bool Khr>
+inline void VKAPI_CALL HookedNativeDepthWaitEvents2(VkCommandBuffer cmd, uint32_t count,
+    const VkEvent* events, const VkDependencyInfo* info) {
+  const auto wait=UnownedNativeEntry<PFN_vkCmdWaitEvents2>(Khr ? "vkCmdWaitEvents2KHR" : "vkCmdWaitEvents2", Slot);
+  if (!wait) return;
+  wait(cmd, count, events, info);
+  for (uint32_t i=0; i<count; ++i) {
+    ObserveNativeDepthImageBarriers(cmd, info[i].imageMemoryBarrierCount, info[i].pImageMemoryBarriers);
+  }
 }
