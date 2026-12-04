@@ -29,6 +29,7 @@
 #include <include/reshade.hpp>
 
 #include "detour_guard.hpp"
+#include "../../utils/directx.hpp"
 #include "temporal_dxgi.hpp"
 
 namespace renodx::addons::dlss5::host_gui_dx12 {
@@ -43,6 +44,7 @@ struct Frame {
   Draw draw;
   ID3D12Resource* clean_fx = nullptr;
   ID3D12Resource* layer = nullptr;
+  ID3D12Resource* working_layer = nullptr;
   ID3D12Fence* producer_fence = nullptr;
   ID3D12Fence* reader_fence = nullptr;
   uint64_t value = 0;
@@ -66,6 +68,8 @@ struct Callbacks {
 
 namespace internal {
 using Microsoft::WRL::ComPtr;
+using renodx::utils::directx::NativeFromReShadeProxy;
+using renodx::utils::directx::SameNativeObject;
 
 inline constexpr GUID PRECISION_GUI_PSO{0xbd07c263, 0x9c25, 0x4d73, {0xb9, 0x3a, 0x62, 0x9a, 0xaf, 0xc0, 0x7e, 0x47}};
 inline constexpr DXGI_FORMAT HDR_LAYER_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -422,7 +426,7 @@ struct Attempt {
   ComPtr<ID3D12PipelineState> PrecisionPipeline(ID3D12GraphicsCommandList* list) const noexcept {
     ComPtr<ID3D12PipelineState> precision;
     UINT bytes = sizeof(ID3D12PipelineState*);
-    if (pipeline_list != list || bound_pipeline == nullptr
+    if ((pipeline_list != list && !SameNativeObject(pipeline_list, list)) || bound_pipeline == nullptr
         || FAILED(bound_pipeline->GetPrivateData(PRECISION_GUI_PSO, &bytes, precision.GetAddressOf()))
         || bytes != sizeof(ID3D12PipelineState*)) return {};
     return precision;
@@ -466,31 +470,41 @@ static void Begin(const ImDrawList* list, const ImDrawCmd* command) noexcept try
   auto* api_queue = runtime->get_command_queue();
   if (api_queue == nullptr) return;
   auto* queue = reinterpret_cast<ID3D12CommandQueue*>(api_queue->get_native());
+  NativeFromReShadeProxy(&queue);
   const auto buffer_index = attempt.draw.frontend->GetCurrentBackBufferIndex();
   const auto buffer_result = attempt.draw.frontend->GetBuffer(buffer_index, IID_PPV_ARGS(&attempt.base));
   attempt.draw.queue = queue;
   attempt.draw.buffer_index = buffer_index;
   attempt.draw.complete_base = attempt.base.Get();
   attempt.ticket = attempt.callbacks.observe(attempt.draw, attempt.callbacks.context);
-  if (attempt.ticket == 0 || !attempt.admission || FAILED(buffer_result) || queue == nullptr
-      || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+  if (attempt.ticket == 0) return;
+  if (!attempt.admission) return;
+  if (FAILED(buffer_result) || queue == nullptr || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT)
+    return;
 
   // ReShade resolves to an intermediate for MSAA and X8 formats. The accepted
   // formats all use the actual DXGI buffer and a non-sRGB GUI RTV in 6.8.
   auto* api_commands = api_queue->get_immediate_command_list();
-  if (api_commands == nullptr || runtime->get_current_back_buffer().handle
-                                 != reinterpret_cast<uint64_t>(attempt.base.Get())) return;
+  const auto runtime_buffer = reinterpret_cast<ID3D12Resource*>(runtime->get_current_back_buffer().handle);
+  if (api_commands == nullptr || (runtime_buffer != attempt.base.Get()
+                                  && !SameNativeObject(runtime_buffer, attempt.base.Get())))
+    return;
   auto* commands = reinterpret_cast<ID3D12GraphicsCommandList*>(api_commands->get_native());
+  NativeFromReShadeProxy(&commands);
   if (commands == nullptr || commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
   const auto description = attempt.base->GetDesc();
   if (GuiFormat(description) == DXGI_FORMAT_UNKNOWN) return;
   auto precision_pipeline = attempt.PrecisionPipeline(commands);
-  if (precision_pipeline == nullptr) return;
+  if (precision_pipeline == nullptr) {
+    if (attempt.bound_pipeline == nullptr) return;
+    return;
+  }
   ComPtr<ID3D12Device> device, list_device, image_device;
   if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device)))
       || FAILED(commands->GetDevice(IID_PPV_ARGS(&list_device)))
       || FAILED(attempt.base->GetDevice(IID_PPV_ARGS(&image_device)))
-      || device != list_device || device != image_device
+      || (device != list_device && !SameNativeObject(device.Get(), list_device.Get()))
+      || (device != image_device && !SameNativeObject(device.Get(), image_device.Get()))
       || FAILED(device->GetDeviceRemovedReason())) return;
 
   // ImGui::Render has now added the software cursor. Moving the empty tail
@@ -609,8 +623,10 @@ inline bool UninstallPipelineCapture() noexcept {
 
 // Forward the actual native bind through the existing SetPipelineState hook.
 inline void ObservePipelineBound(ID3D12GraphicsCommandList* commands, ID3D12PipelineState* pipeline) noexcept {
+  using namespace internal;
   auto& attempt = internal::attempt;
-  if (commands != nullptr && commands == attempt.pipeline_list && attempt.slot == nullptr) {
+  if (commands != nullptr && attempt.pipeline_list != nullptr && attempt.slot == nullptr
+      && (commands == attempt.pipeline_list || SameNativeObject(commands, attempt.pipeline_list))) {
     attempt.bound_pipeline = pipeline;
   }
 }
@@ -658,6 +674,7 @@ inline void Overlay(reshade::api::effect_runtime* runtime, const Callbacks& call
       auto* list = (queue != nullptr ? queue->get_immediate_command_list() : nullptr);
       if (list != nullptr) {
         attempt.pipeline_list = reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native());
+        NativeFromReShadeProxy(&attempt.pipeline_list);
       }
     }
     foreground->AddCallback(&End, runtime);
@@ -682,16 +699,25 @@ inline void AfterPresent(reshade::api::effect_runtime* runtime) noexcept {
 // A submitted recording still owns its GPU resources when its frame is rejected.
 inline void OnSubmitted(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists,
                         bool publish_allowed = true) noexcept {
+  using namespace internal;
   auto& attempt = internal::attempt;
-  if (attempt.slot == nullptr || attempt.draw.queue != queue || count == 0 || lists == nullptr
-      || std::find(lists, lists + count, static_cast<ID3D12CommandList*>(attempt.commands.Get())) == lists + count) return;
+  if (attempt.slot == nullptr || count == 0 || lists == nullptr
+      || (attempt.draw.queue != queue && !SameNativeObject(attempt.draw.queue, queue))) return;
+  const auto active_list = static_cast<ID3D12CommandList*>(attempt.commands.Get());
+  if (std::none_of(lists, lists + count, [active_list](auto* submitted) {
+        return submitted == active_list || SameNativeObject(submitted, active_list);
+      })) return;
   const auto frame = std::exchange(attempt, {});
   auto* slot = frame.slot;
   if (!slot->SignalProducer(queue)) return;
+  if (!publish_allowed || !frame.recording_complete) {
+    return;
+  }
   if (publish_allowed && frame.recording_complete && frame.ticket != 0
       && frame.callbacks.publish(frame.ticket, {.draw = frame.draw,
                                                 .clean_fx = slot->clean_fx.Get(),
                                                 .layer = slot->layer.Get(),
+                                                 .working_layer = slot->working_layer.Get(),
                                                 .producer_fence = slot->producer.Get(),
                                                 .reader_fence = slot->reader.Get(),
                                                 .value = slot->value}, frame.callbacks.context)) {
