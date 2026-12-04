@@ -469,6 +469,7 @@ struct PresentGuideSet {
   bool d3d11 = false;
   bool standalone_only = false;
   bool dx11_full_sr_output = false;
+  bool dx12_full_sr_output = false;
   // Canonical IUnknown identities of the original SR resources. Use the
   // camera's original resource interface for any texture access.
   uintptr_t native_motion_source = 0;
@@ -2228,6 +2229,7 @@ inline void StampPresentCapture(PresentGuideSet* set, const FeatureState& contra
   set->d3d11 = d3d11;
   set->standalone_only = standalone_only;
   set->dx11_full_sr_output = false;
+  set->dx12_full_sr_output = false;
   set->native_motion_source = 0;
   set->native_depth_source = 0;
   set->sr_source = {};
@@ -2567,10 +2569,11 @@ inline void CapturePresentGuides(
   const D3D12_RESOURCE_DESC motion_desc = (motion != nullptr ? motion->GetDesc() : D3D12_RESOURCE_DESC{});
   const D3D12_RESOURCE_DESC depth_desc = (depth != nullptr ? depth->GetDesc() : D3D12_RESOURCE_DESC{});
   const D3D12_RESOURCE_DESC output_desc = output->GetDesc();
+  const bool independent_inputs = (standalone_only || owner_stream != nullptr) && !mixed_predecessor;
   for (const auto& [resource, desc] : {std::pair{&motion, &motion_desc}, std::pair{&depth, &depth_desc}}) {
     if (*resource != nullptr && (desc->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
                                 || desc->DepthOrArraySize != 1 || desc->SampleDesc.Count != 1)) {
-      if (!standalone_only) return;
+      if (!independent_inputs) return;
       *resource = nullptr;
     }
   }
@@ -2584,17 +2587,39 @@ inline void CapturePresentGuides(
                                color_desc.Height, &contract)) {
     return;
   }
-  if (copy_owner != nullptr && ((motion == nullptr && depth == nullptr) || output == motion || output == depth
-      || output_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || output_desc.MipLevels != 1
-      || output_desc.DepthOrArraySize != 1 || output_desc.SampleDesc.Count != 1
-      || (output_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0
-      || contract.output_subrects_enabled || contract.output_x != 0 || contract.output_y != 0
-      || contract.declared_output_width != output_desc.Width || contract.declared_output_height != output_desc.Height)) {
-    copy_owner = nullptr;
-    if (!nr_enabled && !capture_output) return;
+  bool full_sr_output = false;
+  if (identified_sr) {
+    const auto created = create_contracts.find(handle);
+    if (created != create_contracts.end() && created->second.source_generation == source->second.source_generation) {
+      const auto& creation = created->second;
+      const bool output_subrect = (contract.has_output_subrects_switch ? contract.output_subrects_enabled
+                                                                     : creation.output_subrects_enabled);
+      full_sr_output = creation.declared_output_width == output_desc.Width
+          && creation.declared_output_height == output_desc.Height
+          && (!output_subrect || (contract.output_x == 0 && contract.output_y == 0));
+    }
   }
-  const auto direct_owner = (owner && output_framerate::MatchPresentColorOwner(capture_output, output_resource) == owner
+  if (owner_stream != nullptr && full_sr_output) {
+    const bool low_res_motion = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+    const auto motion_width = (low_res_motion ? contract.input_width : static_cast<uint32_t>(output_desc.Width));
+    const auto motion_height = (low_res_motion ? contract.input_height : output_desc.Height);
+    if (motion != nullptr && !SubrectFits(contract.motion_x, contract.motion_y, motion_width, motion_height, motion_desc)) {
+      motion = nullptr;
+    }
+    if (depth != nullptr && !SubrectFits(contract.depth_x, contract.depth_y, contract.input_width, contract.input_height, depth_desc)) {
+      depth = nullptr;
+    }
+  }
+  if (copy_owner != nullptr && (!full_sr_output || (motion == nullptr && depth == nullptr)
+      || output == motion || output == depth || output_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+      || output_desc.MipLevels != 1 || output_desc.DepthOrArraySize != 1 || output_desc.SampleDesc.Count != 1
+      || (output_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0)) {
+    copy_owner = nullptr;
+  }
+  const auto direct_owner = (full_sr_output && owner && output != motion && output != depth
+      && output_framerate::MatchPresentColorOwner(capture_output, output_resource) == owner
       ? owner : output_framerate::OutputIdentity{});
+  if (standalone_only && !direct_owner && copy_owner == nullptr && !dlaa_admitted) return;
   bool exact_guide_states = true;
   if (const auto* states = streamline_output_context.guide_states;
       states != nullptr && (direct_owner || copy_owner != nullptr)) {
@@ -2611,8 +2636,13 @@ inline void CapturePresentGuides(
     }
     constexpr auto shader_read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
         | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    exact_guide_states = (motion == nullptr || (motion_read && (*motion_read & shader_read) != 0))
-        && (depth == nullptr || (depth_read && (*depth_read & shader_read) != 0));
+    const bool motion_ordered = motion == nullptr || (motion_read && (*motion_read & shader_read) != 0);
+    const bool depth_ordered = depth == nullptr || (depth_read && (*depth_read & shader_read) != 0);
+    if (independent_inputs) {
+      if (!motion_ordered) motion = nullptr;
+      if (!depth_ordered) depth = nullptr;
+    }
+    exact_guide_states = independent_inputs || (motion_ordered && depth_ordered);
     if (!exact_guide_states && standalone_only) return;
     if (exact_guide_states) {
       motion_state = motion_read.value_or(motion_state);
@@ -2709,14 +2739,18 @@ inline void CapturePresentGuides(
   if (depth == nullptr) RetirePresentResource(&target->depth);
   const bool motion_cloned = motion == nullptr
       || ensure_clone(&target->motion, motion_desc, L"" NR_NEXUS_NAME " present motion capture");
-  const bool depth_cloned = (motion_cloned || standalone_only)
+  const bool depth_cloned = (motion_cloned || independent_inputs)
       && (depth == nullptr || ensure_clone(&target->depth, depth_desc, L"" NR_NEXUS_NAME " present depth capture"));
-  if (!standalone_only && (!motion_cloned || !depth_cloned)) {
+  if (!independent_inputs && (!motion_cloned || !depth_cloned)) {
     device->Release();
     return;
   }
   if (!motion_cloned) motion = nullptr;
   if (!depth_cloned) depth = nullptr;
+  if (independent_inputs && motion == nullptr && depth == nullptr) {
+    device->Release();
+    return;
+  }
   target->device_identity = device_identity;
   target->source_handle = handle;
   device->Release();
@@ -2752,6 +2786,7 @@ inline void CapturePresentGuides(
   }
   StampPresentCapture(target, contract, static_cast<uint32_t>(output_desc.Width),
                       output_desc.Height, false, standalone_only);
+  target->dx12_full_sr_output = full_sr_output;
   target->dx12_guide_read_required = direct_owner || copy_owner != nullptr;
   target->mixed_predecessor = mixed_predecessor;
   target->output = capture_output;
@@ -7470,8 +7505,8 @@ inline void RunPresentPath(
           && source->second.sr_sequence == guides->sr_sequence;
     } else {
       renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
-      target.temporal_native_current = guides == identified.guides
-          || guides == SelectStandaloneNativeGuides(stream, back, native_queue, false);
+      target.temporal_native_current = (!stream.temporal_fg_owner || guides->dx12_full_sr_output)
+          && (guides == identified.guides || guides == SelectStandaloneNativeGuides(stream, back, native_queue, false));
     }
   }
   const bool required_guides_ready = (comparing_clean_frame ? native_motion_present && native_depth_present

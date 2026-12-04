@@ -146,6 +146,7 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
     if (d3d11) {
       if (candidate.sr_context != queue) continue;
     } else {
+      if (stream.temporal_fg_owner && !candidate.dx12_full_sr_output) continue;
       if (candidate.dx12_guide_read_required && !MatchesStandaloneDx12GuideRead(candidate, stream, queue, color)) continue;
       const auto [fence, value] = StandaloneDx12GuideSubmission(candidate);
       if (value == 0) continue;
@@ -1614,12 +1615,22 @@ inline bool PrepareIndependentWindow(
   if (stream.temporal_source_pending || !temporal_guides::Known(pair.current)) return false;
   const auto sequence = pair.current.source.sequence;
   const bool standalone_xefg = reinterpret_cast<uintptr_t>(chain) == standalone_xefg_frontend.load(std::memory_order_acquire);
+  const auto matches = [&](const auto* source) {
+    return source != nullptr && stream.standalone_source.Matches(reinterpret_cast<uintptr_t>(source->application),
+        reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(source->application_color)),
+        source->buffer_generation, source->application_attempt, stream.temporal_epoch, sequence);
+  };
+  const auto& private_guides = stream.standalone_dx12_guides;
+  if (source_frame != nullptr && private_guides.read != nullptr
+      && private_guides.frame == temporal_backend::standalone_xefg_camera::FrameId{stream.temporal_epoch, sequence}) {
+    const auto capture = std::ranges::find(present_guide_sets, private_guides.read->capture_serial, &PresentGuideSet::serial);
+    if (!matches(source_frame) || capture == std::end(present_guide_sets) || capture->dx12_guide_read != private_guides.read
+        || source_frame->producer_fence == nullptr || source_frame->producer_value == 0
+        || source_frame->producer_fence->GetCompletedValue() == UINT64_MAX
+        || !MatchesStandaloneDx12GuideRead(*capture, stream, private_guides.read->present_queue.Get(), source_frame->application_color)
+        || StandaloneDx12GuideSubmission(*capture).second == 0) return false;
+  }
   if (standalone_xefg) {
-    const auto matches = [&](const auto* source) {
-      return source != nullptr && stream.standalone_source.Matches(reinterpret_cast<uintptr_t>(source->application),
-          reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(source->application_color)),
-          source->buffer_generation, source->application_attempt, stream.temporal_epoch, sequence);
-    };
     if (bridge_frame != nullptr ? !matches(bridge_frame) : !matches(source_frame)) return false;
     if (bridge_frame != nullptr && frame->complete_base != nullptr
         && frame->producer_fence == bridge_frame->producer_fence
@@ -1628,16 +1639,6 @@ inline bool PrepareIndependentWindow(
       // base copy on the DIRECT queue used to initialize this XeFG owner.
       frame->producer_fence = nullptr;
       frame->producer_value = 0;
-    }
-    const auto& private_guides = stream.standalone_dx12_guides;
-    if (source_frame != nullptr && private_guides.read != nullptr
-        && private_guides.frame == temporal_backend::standalone_xefg_camera::FrameId{stream.temporal_epoch, sequence}) {
-      const auto capture = std::ranges::find(present_guide_sets, private_guides.read->capture_serial, &PresentGuideSet::serial);
-      if (capture == std::end(present_guide_sets) || capture->dx12_guide_read != private_guides.read
-          || source_frame->producer_fence == nullptr || source_frame->producer_value == 0
-          || source_frame->producer_fence->GetCompletedValue() == UINT64_MAX
-          || !MatchesStandaloneDx12GuideRead(*capture, stream, private_guides.read->present_queue.Get(), source_frame->application_color)
-          || StandaloneDx12GuideSubmission(*capture).second == 0) return false;
     }
     const auto& camera = stream.standalone_explicit_camera;
     if (source_frame != nullptr && camera.dx12_capture_serial != 0
