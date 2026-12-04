@@ -253,6 +253,45 @@ void Run(Check check) {
   check(!old_base.discard && old_base.target == 1301, "the old base remains eligible for immediate submission");
   const auto unknown = old.Schedule({}, 0, 1302, true, true);
   check(!unknown.discard && unknown.target == 1302, "an anonymous callback is never discarded as an I");
+
+  using renodx::addons::dlss5::temporal_backend::standalone_xefg_output::WaitForPacingTarget;
+  constexpr std::int64_t frequency = 10'000'000;
+  constexpr std::int64_t target = 1'010'000;
+  constexpr std::int64_t expires = target + 1500;
+  std::int64_t now = target - 10000;
+  std::int64_t alarm = 0;
+  const auto clock = [&] { return now; };
+  const auto oversleep = [&](std::int64_t wake) {
+    alarm = wake;
+    now = wake + 3500;
+    return true;
+  };
+  const auto pause = [&] {
+    now += 50;
+    return true;
+  };
+  check(WaitForPacingTarget(target, expires, frequency, clock, oversleep, pause)
+            && alarm == target - 5000 && now == target && now <= expires,
+        "a late timer wake can still issue an on-time interpolation without moving its target or deadline");
+
+  now = target - 10000;
+  check(WaitForPacingTarget(target, 0, frequency, clock, oversleep, pause)
+            && alarm == target && now == target + 3500,
+        "a base or legacy output still arms its existing target");
+  now = target - 10000;
+  check(WaitForPacingTarget(target, target + 7000, frequency, clock, oversleep, pause)
+            && alarm == target && now == target + 3500,
+        "an interpolation with ample slack still waits only on the timer");
+
+  now = target - 3500;
+  alarm = 0;
+  check(!WaitForPacingTarget(target, expires, frequency, clock, oversleep, [] { return false; })
+            && alarm == 0 && now == target - 3500,
+        "cancellation during the short active wait releases the worker");
+  now = target - 10000;
+  check(!WaitForPacingTarget(target, expires, frequency, clock, [](std::int64_t) { return false; }, pause)
+            && now == target - 10000,
+        "a cancelled timer wait never enters the active wait");
 }
 
 }  // namespace standalone_xefg_pacing_cases

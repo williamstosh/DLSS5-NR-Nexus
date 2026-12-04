@@ -279,11 +279,19 @@ class Timing : public std::enable_shared_from_this<Timing> {
     return SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE) ? timer_ : nullptr;
   }
 
-  bool WaitUntil(int64_t target) const noexcept {
-    const auto deadline = ArmDeadline(target);
-    if (deadline == nullptr) return target <= OutputQpc();
-    const HANDLE events[] = {cancel_, deadline};
-    return WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1;
+  bool WaitUntil(int64_t target, int64_t expires = 0) const noexcept {
+    return WaitForPacingTarget(target, expires, frequency_, OutputQpc,
+        [this](int64_t wake) {
+          const auto timer = ArmDeadline(wake);
+          if (timer == nullptr) return wake <= OutputQpc();
+          const HANDLE events[] = {cancel_, timer};
+          return WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1;
+        },
+        [this] {
+          if (Cancelled()) return false;
+          YieldProcessor();
+          return true;
+        });
   }
 
   void Sent(const Arrival& arrival, int64_t entry, bool accepted, bool backpressured) noexcept {
@@ -1136,7 +1144,8 @@ class SwapChain final : public IDXGISwapChain4 {
         plan = timing_->Schedule(item.arrival, head, can_pace);
       }
       const bool waiting_for_target = result == S_OK && plan.target > OutputQpc();
-      [[maybe_unused]] const bool waited = waiting_for_target && timing_->WaitUntil(plan.target);
+      [[maybe_unused]] const bool waited = waiting_for_target
+          && timing_->WaitUntil(plan.target, confirmed_interpolation ? high_plan.expires : 0);
 #if defined(NR_NEXUS_DEV_CONTROL)
       const auto completed = (transfer.fence_value != 0 ? staged_.Fence()->GetCompletedValue() : 0);
       const auto ready = (completed != 0 && completed != UINT64_MAX && transfer.fence_value <= completed ? OutputQpc() : 0);

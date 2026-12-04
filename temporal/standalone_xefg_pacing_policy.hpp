@@ -9,6 +9,26 @@
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_output {
 
+template <typename Clock, typename Wait, typename Pause>
+bool WaitForPacingTarget(std::int64_t target, std::int64_t expires, std::int64_t frequency,
+                         Clock clock, Wait wait, Pause pause) noexcept {
+  // When the scheduled slot has less than half a millisecond of slack,
+  // waking the worker at the target can use up the entire admission window.
+  const auto precision_tail = frequency / 2000;
+  if (expires == 0 || expires < target || expires - target >= precision_tail) {
+    return wait(target);
+  }
+
+  const auto early_wake = target - precision_tail;
+  if (clock() < early_wake && !wait(early_wake)) return false;
+  // Keep the active wait bounded if the timer wakes early.
+  if (target - clock() > precision_tail) return wait(target);
+  while (clock() < target) {
+    if (!pause()) return false;
+  }
+  return true;
+}
+
 class PacingPolicy {
  public:
   struct Slot {

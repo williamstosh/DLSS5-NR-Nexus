@@ -262,7 +262,7 @@
       "commands": [],
       "producer": "The ordinary loader reads the saved Intel pacing and display queue priority preferences for the next standalone window creation.",
       "consumer": "Compatible standalone XeSS-FG 2x DX11 and DX12 windows use a bounded SDK staging ring. Opt-in DX12 3x and 4x with the locked Intel runtime snapshot the accepted outputs independently of physical buffer count. The application waitable follows the physical chain.",
-      "success": "Matching early 3x and 4x guide snapshots can be prepared and tagged ahead of the final base dependency. The staged worker waits for the counted SDK range and the real GPU handoff before a physical Present. Confirmed groups use one cadence for each I and B. An interpolation's wait uses its slot deadline. A later interpolation can use available time while preserving the planned B target and spacing for the remaining outputs. Snapshot reuse follows the corresponding producer and reader retirements.",
+      "success": "Matching early 3x and 4x guide snapshots can be prepared and tagged ahead of the final base dependency. The staged worker waits for the counted SDK range and the real GPU handoff before a physical Present. Confirmed groups use one cadence for each I and B. An interpolation's wait uses its slot deadline. A narrowly timed interpolation can wake early for a bounded active wait through the same target. A later interpolation can use available time while preserving the planned B target and spacing for the remaining outputs. Snapshot reuse follows the corresponding producer and reader retirements.",
       "refusal": "The high-multiplier receiver refuses a full pool without waiting for the old producer. The worker can discard confirmed interpolations that miss their deadlines. The same-chain handoff preserves the base on a refused, unsettled or retrying source. The host accepts a retained retry only after physical Present succeeds.",
       "fallback": "Normal is the default. The optional High priority applies only to the isolated display queue. If the High path cannot attach, the factory retries Normal before the existing original-queue fallback. After publication the existing output interface can pass through without optional timing.",
       "sources": [
@@ -279,6 +279,7 @@
         ["temporal/standalone_xefg_staged_output.hpp", "void RefreshCapacity() noexcept"],
         ["temporal/standalone_xefg_pacing_policy.hpp", "void ObserveSource("],
         ["temporal/standalone_xefg_pacing_policy.hpp", "class ConfirmedOutputPacing"],
+        ["temporal/standalone_xefg_pacing_policy.hpp", "bool WaitForPacingTarget("],
         ["temporal/display_cadence_dxgi.hpp", "RenewIntervals(HWND window, uint64_t generation)"],
         ["ui/runtime_monitor.hpp", "void DrawDisplayedFrameIntervals("]
       ],
