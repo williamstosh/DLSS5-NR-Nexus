@@ -2161,27 +2161,43 @@ inline bool CompletePresentContract(const NVSDK_NGX_Handle* handle,
 // the next present still has it; through v8.0.2 a game two captures ahead
 // could overwrite it, and the present fell to neutral guides and back, a
 // history reset each way (FH6: 62 neutral presents).  Null, counted in
-// present_capture_busy, while every set is read.
-inline PresentGuideSet* NextPresentCaptureSet() {
-  const uint64_t done = present_ring.fence != nullptr
-      ? present_ring.fence->GetCompletedValue() : UINT64_MAX;
+// present_capture_busy, while every eligible set is read.
+inline PresentGuideSet* NextPresentCaptureSet(bool ordinary_dx12_nr = false) {
   const PresentGuideSet* last_read = nullptr;
   for (const PresentGuideSet& set : present_guide_sets) {
     if (set.read_value != 0 && (last_read == nullptr || set.read_value > last_read->read_value)) {
       last_read = &set;
     }
   }
-  PresentGuideSet* target = nullptr;
-  for (PresentGuideSet& set : present_guide_sets) {
-    std::erase_if(set.standalone_readers, [](const auto& read) {
-      return read.first->GetCompletedValue() >= read.second;
-    });
-    if (!set.standalone_readers.empty()) continue;
-    if (&set == last_read || (done != UINT64_MAX && set.read_value > done)
-        || (!set.d3d11 && !submission::ResourceReleasable(set.marker))) continue;
-    if (target == nullptr || set.serial < target->serial) target = &set;
+  const auto available = [&](std::span<PresentGuideSet> sets) {
+    const auto completed = (present_ring.fence != nullptr ? present_ring.fence->GetCompletedValue() : UINT64_MAX);
+    PresentGuideSet* oldest = nullptr;
+    for (PresentGuideSet& set : sets) {
+      std::erase_if(set.standalone_readers, [](const auto& read) {
+        return read.first->GetCompletedValue() >= read.second;
+      });
+      if (!set.standalone_readers.empty() || &set == last_read || set.read_value > completed
+          || (!set.d3d11 && !submission::ResourceReleasable(set.marker))) continue;
+      if (oldest == nullptr || set.serial < oldest->serial) {
+        oldest = &set;
+      }
+    }
+    return oldest;
+  };
+  const auto regular = std::span{present_guide_sets}.first<kRegularPresentGuideSets>();
+  auto* target = available(regular);
+  if (target == nullptr && ordinary_dx12_nr) {
+    // Reset may have sealed a borrowed recording since the last Present
+    // retirement pass. Publish its proof before considering more storage.
+    PruneCompletedSubmissionUses();
+    target = available(regular);
+    if (target == nullptr) {
+      target = available(std::span{present_guide_sets}.subspan<kRegularPresentGuideSets>());
+    }
   }
-  if (target == nullptr) present_capture_busy.fetch_add(1, std::memory_order_relaxed);
+  if (target == nullptr) {
+    present_capture_busy.fetch_add(1, std::memory_order_relaxed);
+  }
   return target;
 }
 
@@ -2687,7 +2703,9 @@ inline void CapturePresentGuides(
           .configuration = configuration_generation.load(std::memory_order_relaxed)};
     }
   }
-  PresentGuideSet* const target = NextPresentCaptureSet();
+  const bool ordinary_dx12_nr = identified_sr && nr_output_pass && nr_admitted && !observe_standalone
+      && !dlaa_admitted && !screenshot::WantsFinalPresent() && hook_point.load(std::memory_order_relaxed) == kHookPresent;
+  PresentGuideSet* const target = NextPresentCaptureSet(ordinary_dx12_nr);
   if (target == nullptr) return;
   ID3D12Device* device = nullptr;
   if (FAILED(command_list->GetDevice(IID_PPV_ARGS(&device))) || device == nullptr) return;

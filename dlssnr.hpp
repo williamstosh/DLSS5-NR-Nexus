@@ -2122,8 +2122,10 @@ inline std::atomic_uint64_t ngx_entry_release[kMaxNgxSlots];
 inline std::atomic_uint64_t device_create_list_entries{0};
 inline std::atomic_uint64_t queue_submit_entries{0};
 inline std::atomic_bool present_base_capture_active = false;
-// Guide slots keep the current capture, the next capture and copies still in use.
-inline constexpr uint32_t kPresentGuideSets = 4;
+// The ordinary DX12 NR producer can use additional slots when the regular
+// slots still belong to submitted readers or replayable game recordings.
+inline constexpr uint32_t kRegularPresentGuideSets = 4;
+inline constexpr uint32_t kPresentGuideSets = 2 * kRegularPresentGuideSets;
 inline std::atomic<ID3D12GraphicsCommandList*> present_source_lists[kPresentGuideSets]{};
 
 // Only the actual queue for the live ordinary Present ring is observed.

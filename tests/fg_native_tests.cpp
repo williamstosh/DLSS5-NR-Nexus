@@ -4972,6 +4972,34 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       gpu.uploads.clear();
     };
     submit();
+    if (r3_warp) {
+      const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+      std::array<uint64_t, native::kPresentGuideSets> markers{};
+      const auto hold = [&](size_t index) {
+        auto& set = native::present_guide_sets[index];
+        Check(set.serial == 0 && set.marker == nullptr, "capture pool starts empty");
+        set.marker = &markers[index];
+        submission::TrackUse(gpu.list.Get(), set.marker, submission::UseKind::kIndependentGuide);
+      };
+      for (size_t index = 0; index < native::kRegularPresentGuideSets; ++index) {
+        hold(index);
+      }
+      auto* const first_reserve = &native::present_guide_sets[native::kRegularPresentGuideSets];
+      Check(native::NextPresentCaptureSet() == nullptr && native::NextPresentCaptureSet(true) == first_reserve,
+            "only ordinary DX12 NR can use spare slots while the regular producer is replayable");
+      for (size_t index = native::kRegularPresentGuideSets; index < markers.size(); ++index) {
+        hold(index);
+      }
+      Check(native::NextPresentCaptureSet(true) == nullptr, "capture pool stays bounded while all recordings retain their slots");
+      Check(SUCCEEDED(gpu.list->Close()) && SUCCEEDED(gpu.list->Reset(gpu.allocator.Get(), nullptr)),
+            "discard the unsubmitted borrowed recording before reuse");
+      Check(native::NextPresentCaptureSet(true) == std::begin(native::present_guide_sets),
+            "ordinary DX12 reclaims retired regular slots before using its reserve");
+      for (auto& set : native::present_guide_sets) {
+        set.marker = nullptr;
+      }
+      std::cout << "PASS ordinary DX12 capture reserve protects replayable slots and reclaims retired regular slots\n";
+    }
     const UINT width = native_ngx ? 960u : 8u;
     const UINT height = native_ngx ? 540u : 8u;
     const DXGI_FORMAT color_format = native_ngx
