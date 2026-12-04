@@ -89,9 +89,14 @@ inline void ObservedTextUnformatted(const char* begin, const char* end = nullptr
 inline void ObservedText(const char* fmt, ...) {
   va_list args;
   va_start(args, fmt);
+  va_list copy;
+  va_copy(copy, args);
+  char text[4096];
+  std::vsnprintf(text, sizeof(text), fmt, copy);
+  va_end(copy);
   TextV(fmt, args);
   va_end(args);
-  rendered_text.push_back({.text = fmt, .rect = ImRect(GetItemRectMin(), GetItemRectMax()), .window = GetCurrentWindow()});
+  rendered_text.push_back({.text = text, .rect = ImRect(GetItemRectMin(), GetItemRectMax()), .window = GetCurrentWindow()});
 }
 inline void ObservedTextDisabled(const char* fmt, ...) {
   va_list args;
@@ -230,8 +235,9 @@ struct Item {
 std::map<ImGuiID, Item> items;
 std::map<std::string, ImRect> snapshot_regions;
 
-void ImGuiTestEngineHook_ItemAdd(ImGuiContext* context, ImGuiID id, const ImRect& rect, const ImGuiLastItemData*) {
-  items[id] = {.id = id, .rect = rect, .disabled = (context->CurrentItemFlags & ImGuiItemFlags_Disabled) != 0, .window = context->CurrentWindow};
+void ImGuiTestEngineHook_ItemAdd(ImGuiContext* context, ImGuiID id, const ImRect& rect, const ImGuiLastItemData* last_item) {
+  const auto flags = (last_item != nullptr ? last_item->ItemFlags : context->CurrentItemFlags);
+  items[id] = {.id = id, .rect = rect, .disabled = (flags & ImGuiItemFlags_Disabled) != 0, .window = context->CurrentWindow};
   if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC_CAPTURES") != nullptr) {
     const auto* window = context->CurrentWindow;
     for (int index = 1; window != nullptr && index < window->IDStack.Size; ++index) {
@@ -468,6 +474,9 @@ int main() {
         check(runtime::kSetIndependentFg.Get() == 0.f && runtime::kSetXeFGPresentPacing.Get() == 0.f
                   && runtime::kSetXeFGDx11CopyOrder.Get() == 0.f,
               "backend preferences leave independent frame generation, pacing and copy ordering Off by default");
+        check(runtime::kSetXeFGInterpolations.Get() == 1.f && runtime::kSetXeFGInterpolations.fallback == 1.f
+                  && runtime::RequestedStandaloneXeFGSettings().interpolations == 1u,
+              "a missing XeFG multiplier preference starts at 2x for both the picker and the frontend");
         check(!runtime::TemporalGuideEstimationEnabled(), "a missing master setting starts estimation Off");
       };
       load_theme_case(nullptr, ui::ThemeId::CYBER_NEON);
@@ -528,6 +537,28 @@ int main() {
       const auto intel = runtime::RequestedStandaloneXeFGSettings();
       check(runtime::kSetIndependentDxgiBackend.Get() == 1 && intel.interpolations == 3 && intel.xell_minimum_interval_us == 8000,
             "Intel request selects the DXGI engine and maps saved frame count and XeLL FPS");
+      const auto& multiplier = runtime::kSetXeFGInterpolations;
+      for (const uint32_t count : {1u, 5u}) {
+        multiplier.Commit(static_cast<float>(count));
+        check(multiplier.Get() == static_cast<float>(count)
+                  && runtime::ReadPresentRestoreRaw(multiplier.key) == std::to_string(count)
+                  && runtime::RequestedStandaloneXeFGSettings().interpolations == count,
+              "committing the 2x or 6x multiplier saves it and immediately changes the frontend request");
+        multiplier.Store(count == 1u ? 5.f : 1.f);
+        runtime::LoadConfiguration();
+        check(multiplier.Get() == static_cast<float>(count)
+                  && runtime::RequestedStandaloneXeFGSettings().interpolations == count,
+              "the production loader restores the saved 2x or 6x setting");
+      }
+      for (const char* invalid : {"0", "6"}) {
+        check(WritePrivateProfileStringA(runtime::kConfigSection, multiplier.key, invalid, ".\\ReShade.ini") != FALSE,
+              "write an out-of-range interpolation count to the isolated INI");
+        multiplier.Store(5.f);
+        runtime::LoadConfiguration();
+        check(multiplier.Get() == 1.f && runtime::RequestedStandaloneXeFGSettings().interpolations == 1u,
+              "an out-of-range interpolation count reloads as the 2x default");
+      }
+      std::puts("PASS production XeFG multiplier live preference");
       const auto& xefg_pacing = runtime::kSetXeFGPresentPacing;
       check(xefg_pacing.Get() == 0.f && xefg_pacing.fallback == 0.f,
             "a missing XeFG pacing preference starts Off and the control resets to Off");

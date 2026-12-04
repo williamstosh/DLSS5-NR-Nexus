@@ -63,10 +63,10 @@ class Timing : public std::enable_shared_from_this<Timing> {
 
   explicit Timing(ID3D12CommandQueue* source_queue, std::shared_ptr<PhysicalOutput> physical = {},
                   bool foreground_writer = true, UINT max_paced_interpolations = 1,
-                  BridgeCopyOrder* bridge_copy_order = nullptr) noexcept
+                  BridgeCopyOrder* bridge_copy_order = nullptr, bool pace_output = true) noexcept
       : physical_(std::move(physical)), foreground_writer_(foreground_writer), bridge_copy_order_(bridge_copy_order),
         snapshot_group_size_(max_paced_interpolations > 1 ? max_paced_interpolations + 1 : 0),
-        snapshot_count_(3 * snapshot_group_size_), source_queue_(source_queue) {
+        snapshot_count_(3 * snapshot_group_size_), pace_output_(pace_output), source_queue_(source_queue) {
     LARGE_INTEGER frequency{};
     QueryPerformanceFrequency(&frequency);
     frequency_ = frequency.QuadPart;
@@ -176,7 +176,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
     // A callback on the thread inside the Intel proxy call can use that
     // source's stamp. Other callbacks keep the burst's existing clock.
     const auto scope = (application_in_present_ && caller == application_thread_ ? application_entry_ : 0);
-    const auto slot = (paced && eligible_ && output_changes_ == 0 ? policy_.Assign(now, scope) : PacingPolicy::Slot{});
+    const auto slot = (pace_output_ && paced && eligible_ && output_changes_ == 0 ? policy_.Assign(now, scope) : PacingPolicy::Slot{});
     const auto* stamp = FindSource(slot.source_entry);
     const auto source_id = (stamp != nullptr ? stamp->source_id : 0u);
     return {.slot = slot, .generation = generation_, .source_id = source_id,
@@ -222,6 +222,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
   }
 
   bool BeginRelease(uint64_t generation) noexcept {
+    if (!pace_output_) return false;
     std::unique_lock lock(mutex_);
     if (generation_ != generation || !eligible_ || output_changes_ != 0) return false;
     ResetEvent(cancel_);
@@ -361,6 +362,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
 
   std::shared_mutex mutex_;
   PacingPolicy policy_;
+  const bool pace_output_;
   const ComPtr<ID3D12CommandQueue> source_queue_;
   ComPtr<ID3D12Fence> source_fence_;
   std::array<Stamp, 16> sources_{};
@@ -455,7 +457,9 @@ class SwapChain final : public IDXGISwapChain4 {
     if (!present.owns_lock()) return false;
     std::unique_lock work(work_mutex_, std::try_to_lock);
     if (!work.owns_lock() || pending_ != 0 || !recovered_bases_.empty() || presenting_
-        || sequence_ != expected_outputs || !staged_.DisplayIdle()) return false;
+        || sequence_ != expected_outputs) return false;
+    // Submitted copies remain ordered on the retained display queue, and
+    // each receiver keeps its own storage alive through its copy fence.
     return timing_->physical_->ChangeWriter(this, next);
   }
 
@@ -1372,7 +1376,7 @@ class SwapChain final : public IDXGISwapChain4 {
   std::mutex work_mutex_;
   std::condition_variable work_changed_;
   RetainedCopy retained_copy_;  // Protected by the exclusive present lock.
-  std::array<Output, DXGI_MAX_SWAP_CHAIN_BUFFERS> jobs_;
+  std::array<Output, std::max<UINT>(DXGI_MAX_SWAP_CHAIN_BUFFERS, StagedOutput::SNAPSHOT_CAPACITY)> jobs_;
   std::array<ConfirmedOutputPacing::Batch, DXGI_MAX_SWAP_CHAIN_BUFFERS> confirmations_{};
   std::deque<BaseFrame> recovered_bases_;
   std::thread worker_;

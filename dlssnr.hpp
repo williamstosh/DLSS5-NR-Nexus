@@ -31833,7 +31833,8 @@ inline constexpr Setting kSetAmdFlowRefinement{
     "NRAmdFlowRefinement", &amd_flow_refinement, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetNvofPreset{
     "NRNvofPreset", &nvof_preset, defaults::kNvofPreset, SettingEffect::kNone};
-inline constexpr Setting kSetXeFGInterpolations{"NRIndependentXeFGFrames", &xefg_interpolations, 1u, SettingEffect::kNone};
+inline constexpr Setting kSetXeFGInterpolations{
+    "NRIndependentXeFGFrames", &xefg_interpolations, 1u, SettingEffect::kNone};
 inline constexpr Setting kSetXeFGPresentPacing{
     presets::XEFG_PRESENT_PACING_KEY, &standalone_xefg_present_pacing, defaults::kStandaloneXeFGPresentPacing, SettingEffect::kNone};
 inline constexpr Setting kSetXeFGDx11CopyOrder{
@@ -34406,31 +34407,29 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;
   const auto status = panel::Project(settings, actual);
   if (!external && !vulkan_output && (actual.owner == panel::Owner::NEXUS_XEFG || settings.engine.requested == 1u)) {
-    const auto maximum = (intel ? std::min(intel->settings.device_max_interpolations, panel::kMaxSavedXeFGInterpolations) : 0u);
-    const auto chosen = xefg_interpolations.load(std::memory_order_relaxed);
-    ui::RowLabel("Intel XeSS-FG generated frames", "Select how many frames to add between two game frames.");
-    char selected[24];
-    std::snprintf(selected, sizeof(selected), "%ux", chosen + 1u);
-    ImGui::BeginDisabled(maximum == 0);
-    if (ImGui::BeginCombo("##independent_xefg_multiplier", selected)) {
-      for (uint32_t n = 1; n <= maximum; ++n) {
-        char label[24];
-        std::snprintf(label, sizeof(label), "%ux", n + 1u);
-        if (ImGui::Selectable(label, n == chosen)) kSetXeFGInterpolations.Commit(static_cast<float>(n));
+    auto chosen = xefg_interpolations.load(std::memory_order_relaxed);
+    ui::RowLabel("Intel XeSS-FG multiplier");
+    const auto selected = std::to_string(chosen + 1u) + "x";
+    if (ImGui::BeginCombo("##independent_xefg_multiplier", selected.c_str())) {
+      for (uint32_t count = 1; count <= panel::kMaxSavedXeFGInterpolations; ++count) {
+        const auto label = std::to_string(count + 1u) + "x";
+        if (ImGui::Selectable(label.c_str(), count == chosen)) {
+          kSetXeFGInterpolations.Commit(static_cast<float>(count));
+          chosen = xefg_interpolations.load(std::memory_order_relaxed);
+        }
       }
       ImGui::EndCombo();
     }
-    ImGui::EndDisabled();
-    if (intel) {
+    if (intel && actual.owner == panel::Owner::NEXUS_XEFG) {
       using IntelSetting = temporal_backend::standalone_xefg::SettingState;
       const auto& observed = intel->settings;
-      if (observed.applied_interpolations != 0) {
-        ImGui::Text("%s: %ux", ui::Tr("This window"), observed.applied_interpolations + 1u);
-      }
-      if (observed.interpolation_state == IntelSetting::RECREATE_REQUIRED) {
-        ImGui::TextWrapped("%s: %s", ui::Tr("Restart required"), ui::Tr("Intel XeSS-FG generated frames"));
+      if (observed.requested.interpolations != chosen || observed.interpolation_state == IntelSetting::WAITING) {
+        ImGui::TextWrapped("%s", ui::Tr("Pending confirmation"));
       } else if (observed.interpolation_state == IntelSetting::UNSUPPORTED) {
         ImGui::TextWrapped("%s", ui::Tr("The selected multiplier is unsupported on this device."));
+      } else if (observed.interpolation_state == IntelSetting::SDK_REJECTED
+                 || observed.interpolation_state == IntelSetting::RECREATE_REQUIRED) {
+        ImGui::TextWrapped("%s", ui::Tr("The selected multiplier could not be applied."));
       }
       if (observed.last_sdk_count_valid) {
         ImGui::Text("%s: %u", ui::Tr("Generated frames reported by SDK"), observed.last_sdk_interpolations);

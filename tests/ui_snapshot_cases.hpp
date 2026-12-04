@@ -496,6 +496,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                           runtime::kSetMissingDepthPolicy.fallback, (fg_panel_snapshot ? 0.f : 1.f), 0.f};
     std::array<float, fg_settings.size()> saved_fg_settings{};
     std::array<std::array<char, 32>, fg_settings.size()> saved_fg_ini{};
+    std::optional<std::string> saved_xefg_multiplier_ini;
+    float saved_xefg_multiplier = 1.f;
     if (fg_panel_snapshot || fg_monitor_snapshot || fg_motion_snapshot || amd_flow_snapshot) {
       check(wait_for_fg_disk(), "wait for the prior snapshot's settings reader");
       {
@@ -1075,6 +1077,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     };
     ImGuiID fg_switch_id = 0;
     ImRect motion_bounds;
+    constexpr char xefg_multiplier_combo[] = "##independent_xefg_multiplier";
     if (fg_panel_snapshot) {
       const auto& shows = shows_temporal_text;
       const auto select_page = [&](fg_panel::Page page) {
@@ -1202,10 +1205,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       choose_engine(fg_panel::Engine::INTEL_XEFG);
       check(shows(restart_line) && shows(ui::Tr("Unmeasured")), "pending engine keeps real output rate unmeasured");
       fit_settings_page();
-      check(shows(ui::Tr("Intel XeSS-FG generated frames")) && shows(ui::Tr("XeLL output FPS limit")) && shows(ui::Tr("FG engine")),
+      const auto multiplier_combo = find(xefg_multiplier_combo);
+      check(!multiplier_combo.disabled && shows(ui::Tr("XeLL output FPS limit")) && shows(ui::Tr("FG engine")),
             "a saved Intel engine exposes its controls when Nexus owns frame generation");
       check(shows(ui::Tr("If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game.")),
             "the XeSS-FG pacing guidance is visible without a tooltip");
+      const auto& multiplier = runtime::kSetXeFGInterpolations;
+      saved_xefg_multiplier = multiplier.Get();
+      saved_xefg_multiplier_ini = runtime::ReadPresentRestoreRaw(multiplier.key);
+      multiplier.Store(multiplier.fallback);
+      settle();
       const auto saved_pacing = runtime::kSetXeFGPresentPacing.Get();
       const char* priority_combo = "##independent_xefg_display_queue_priority";
       const auto& copy_order = runtime::kSetXeFGDx11CopyOrder;
@@ -1224,11 +1233,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       click(items.at(copy_order_id));
       check(copy_order.Get() == 1.f && runtime::ReadPresentRestoreRaw(copy_order.key) == "1",
             "the copy ordering control saves On");
-      runtime::kSetXeFGInterpolations.Commit(2.f);
+      multiplier.Commit(2.f);
       settle();
       check(items.at(copy_order_id).disabled && copy_order.Get() == 1.f,
             "3x keeps the saved copy ordering choice dormant");
-      runtime::kSetXeFGInterpolations.Commit(1.f);
+      multiplier.Commit(1.f);
       settle();
       click(items.at(copy_order_id));
       check(copy_order.Get() == 0.f && runtime::ReadPresentRestoreRaw(copy_order.key) == "0",
@@ -1259,19 +1268,55 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && shows(ui::Tr("Provide inputs to external FG"))
                 && runtime::kSetIndependentDxgiBackend.Get() == 1,
             "the actual external owner is rendered without changing the saved Intel engine");
-      check(!shows(ui::Tr("Intel XeSS-FG generated frames")) && !shows(ui::Tr("XeLL output FPS limit"))
+      check(!items.contains(multiplier_combo.id) && !shows(ui::Tr("XeLL output FPS limit"))
                 && !items.contains(copy_order_id) && !shows(ui::Tr("XeSS-FG display queue priority"))
                 && !shows(ui::Tr("FG engine")),
             "external frame generation hides saved Intel controls and the independent engine summary");
       toggle_fg(false);
       toggle_fg(true);
+      namespace xefg = renodx::addons::dlss5::temporal_backend::standalone_xefg;
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
-        runtime::present_streams.at(window).temporal_fg_ui = previous;
+        auto& stream = runtime::present_streams.at(window);
+        stream.temporal_fg_ui = previous;
+        stream.temporal_fg_ui.owner = fg_panel::Owner::NEXUS_XEFG;
+        stream.temporal_fg_ui.installed_engine = fg_panel::Engine::INTEL_XEFG;
+        stream.temporal_xefg_ui.emplace();
+        stream.temporal_xefg_ui->settings = {.requested = {.interpolations = 1},
+                                            .device_max_interpolations = 1, .initialized_max_interpolations = 1,
+                                            .applied_interpolations = 1, .interpolation_state = xefg::SettingState::APPLIED,
+                                            .last_sdk_count_valid = true, .last_sdk_interpolations = 1};
       }
-      settle();
       fit_settings_page();
-      interaction = "production OnOverlay, actual ImGui navigation, FG switch and engine selection, isolated INI readback; "
+      check(multiplier.Get() == 1.f && runtime::RequestedStandaloneXeFGSettings().interpolations == 1u,
+            "the live multiplier starts at 2x in the fixture");
+      check(shows(std::string(ui::Tr("Generated frames reported by SDK")) + ": 1"),
+            "the matching Intel receipt still displays its SDK diagnostic");
+      const auto current_prefix = std::string(ui::Tr("This window")) + ": ";
+      for (const uint32_t count : {3u, 4u, 5u, 1u, 2u}) {
+        click(find(xefg_multiplier_combo));
+        const auto label = std::to_string(count + 1u) + "x";
+        const auto option = find(label);
+        check(option.label == label && (option.window->Flags & ImGuiWindowFlags_Popup) != 0 && !option.disabled,
+              "the live multiplier popup enables every choice with a 2x Intel receipt");
+        click(option);
+        check(multiplier.Get() == static_cast<float>(count)
+                  && runtime::ReadPresentRestoreRaw(multiplier.key) == std::to_string(count)
+                  && runtime::RequestedStandaloneXeFGSettings().interpolations == count,
+              "clicking a multiplier saves the interpolation count and updates the frontend request immediately");
+        check(!shows(ui::Tr("Restart required")) && !shows(current_prefix + "2x")
+                  && !shows(current_prefix + ui::Tr("Unconfirmed")),
+              "the live multiplier has no restart warning or separate current multiplier row");
+      }
+      check(shows(ui::Tr("Pending confirmation")), "the old 2x receipt leaves the selected 3x multiplier pending");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& stream = runtime::present_streams.at(window);
+        stream.temporal_fg_ui = previous;
+        stream.temporal_xefg_ui.reset();
+      }
+      fit_settings_page();
+      interaction = "production OnOverlay, ImGui navigation, FG switch, engine and live multiplier, isolated INI readback; "
                     "synthetic AMD-owned DX12 window, no generation or display evidence";
     } else if (fg_motion_snapshot) {
       using Size = renodx::addons::dlss5::temporal_backend::NvofAnalysisSize;
@@ -2182,6 +2227,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto& toggle = items.at(fg_switch_id);
       check(toggle.window->InnerClipRect.Contains(toggle.rect), "the production FG switch is visible in the capture");
       regions["fg_switch"] = {toggle.rect.Min.x, toggle.rect.Min.y, toggle.rect.Max.x, toggle.rect.Max.y};
+      const auto combo = find(xefg_multiplier_combo);
+      const auto label = std::ranges::find_if(rendered_text, [&](const auto& text) {
+        return text.window == combo.window && text.text == ui::Tr("Intel XeSS-FG multiplier");
+      });
+      check(label != rendered_text.end(), "the capture shows the live multiplier label");
+      auto bounds = combo.rect;
+      bounds.Add(label->rect);
+      check(combo.window->InnerClipRect.Contains(bounds), "the live multiplier control fits in the capture");
+      regions["xefg_multiplier"] = {bounds.Min.x, bounds.Min.y, bounds.Max.x, bounds.Max.y};
+      std::printf("PASS production XeFG multiplier live clicks scenario=%s\n", scenario.id.c_str());
     } else if (fg_motion_snapshot) {
       regions["motion_settings"] = {motion_bounds.Min.x, motion_bounds.Min.y, motion_bounds.Max.x, motion_bounds.Max.y};
     } else if (amd_flow_snapshot) {
@@ -2314,8 +2369,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     if (fg_panel_snapshot) {
       entry["checks"]["real_ui_save_and_revert"] = true;
       entry["checks"]["restart_survives_navigation"] = true;
+      entry["checks"]["xefg_multiplier_live_clicks_and_ini"] = true;
       entry["frame_generation"] = {{"synthetic", true}, {"saved_engine", "Intel XeSS-FG"},
-                                     {"current_engine", "AMD FSR"}, {"observed_display", false}};
+                                     {"current_engine", "AMD FSR"}, {"xefg_multiplier", 3}, {"observed_display", false}};
     } else if (fg_motion_snapshot) {
       entry["checks"]["motion_choice_order_and_ini"] = true;
       entry["checks"]["unclipped_motion_labels"] = true;
@@ -2476,6 +2532,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
         runtime::present_streams.erase(reinterpret_cast<const void*>(fg_runtime->output.swapchain));
+      }
+      if (fg_panel_snapshot) {
+        const auto& multiplier = runtime::kSetXeFGInterpolations;
+        multiplier.Store(saved_xefg_multiplier);
+        check(WritePrivateProfileStringA(runtime::kConfigSection, multiplier.key,
+                  saved_xefg_multiplier_ini ? saved_xefg_multiplier_ini->c_str() : nullptr, ".\\ReShade.ini") != FALSE,
+              "restored the original multiplier preference in the isolated INI");
       }
       for (size_t index = 0; index < fg_setting_count; ++index) {
         const auto* setting = fg_settings[index];

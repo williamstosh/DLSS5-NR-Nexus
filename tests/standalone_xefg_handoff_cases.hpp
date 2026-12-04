@@ -32,7 +32,9 @@ using Microsoft::WRL::ComPtr;
 enum class Output { BASE, OLD_INTERPOLATION, OLD_SDK_BASE, NEW_INTERPOLATION, NEW_SDK_BASE, UNEXPECTED };
 
 enum class PresentStatus { NORMAL, MISSING, ZERO };
-enum class OldCallbacks { BASE, INTERPOLATION_THEN_ASYNC_BASE, SYNCHRONOUS_FOUR, SATURATE_PACED_RING, STAGED_RETRY };
+enum class OldCallbacks {
+  BASE, INTERPOLATION_THEN_ASYNC_BASE, SYNCHRONOUS_FOUR, SATURATE_PACED_RING, STAGED_RETRY, CONFIGURED_GROUP,
+};
 enum class PendingInterpolation { PRODUCER_FENCE, PHYSICAL_BACKPRESSURE };
 
 template <typename Predicate>
@@ -89,7 +91,7 @@ struct Fixture : cases::Mock {
   MarkerCommands app_marker, display_marker, sdk_base_copy;
   std::vector<ComPtr<ID3D12Resource>> backbuffers;
   std::mutex output_mutex;
-  std::array<Output, 16> physical_outputs{};
+  std::array<Output, 32> physical_outputs{};
   struct {
     UINT attempts = 0;
     UINT flags = 0;
@@ -128,7 +130,8 @@ struct Fixture : cases::Mock {
 
   bool ReadSdkPixels() const {
     return injected_status != PresentStatus::NORMAL || backpressure_old_interpolation
-        || old_callbacks == OldCallbacks::SYNCHRONOUS_FOUR || old_callbacks == OldCallbacks::SATURATE_PACED_RING;
+        || old_callbacks == OldCallbacks::SYNCHRONOUS_FOUR || old_callbacks == OldCallbacks::SATURATE_PACED_RING
+        || old_callbacks == OldCallbacks::CONFIGURED_GROUP;
   }
 
   ~Fixture() {
@@ -205,7 +208,7 @@ struct Fixture : cases::Mock {
     physical_desc = description;
     backbuffers.resize(description.BufferCount);
     runtime->fg_version = {1, 3, 1, 0};
-    max_supported_interpolations = 3;
+    max_supported_interpolations = (old_callbacks == OldCallbacks::CONFIGURED_GROUP ? 5 : 3);
     ComPtr<IDXGIAdapter> warp;
     const D3D12_COMMAND_QUEUE_DESC queue_description{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
     HRESULT result = S_OK;
@@ -324,20 +327,26 @@ struct Fixture : cases::Mock {
         return fixture.sdk_chain->Present(interval, flags);
       }
       const bool old_context = fixture.initializations == 1;
-      if (old_context && (fixture.old_callbacks == OldCallbacks::SYNCHRONOUS_FOUR
-                          || fixture.old_callbacks == OldCallbacks::SATURATE_PACED_RING)) {
-        for (const auto output : {Output::OLD_INTERPOLATION, Output::OLD_INTERPOLATION,
-                                  Output::OLD_INTERPOLATION, Output::OLD_SDK_BASE}) {
+      const bool configured_group = fixture.old_callbacks == OldCallbacks::CONFIGURED_GROUP;
+      if (configured_group || (old_context && (fixture.old_callbacks == OldCallbacks::SYNCHRONOUS_FOUR
+                                             || fixture.old_callbacks == OldCallbacks::SATURATE_PACED_RING))) {
+        const UINT interpolations = (configured_group ? fixture.sdk_interpolations : 3);
+        const auto interpolation = (configured_group ? Output::NEW_INTERPOLATION : Output::OLD_INTERPOLATION);
+        const auto base = (configured_group ? Output::NEW_SDK_BASE : Output::OLD_SDK_BASE);
+        for (UINT position = 0; position <= interpolations; ++position) {
           ComPtr<ID3D12Resource> target;
           if (const auto result = fixture.sdk_chain->GetBuffer(fixture.sdk_chain->GetCurrentBackBufferIndex(),
                                                                IID_PPV_ARGS(&target));
               FAILED(result)) return result;
           if (const auto result = fixture.sdk_base_copy.Begin(fixture.graphics_device.Get()); FAILED(result)) return result;
-          const auto marker = (output == Output::OLD_SDK_BASE ? fixture.app_sources : INTERPOLATION_MARKER);
+          const bool is_base = position == interpolations;
+          const auto marker = (is_base ? fixture.app_sources : INTERPOLATION_MARKER + (configured_group ? position : 0));
           fixture.sdk_base_copy.Paint(fixture.graphics_device.Get(), target.Get(),
                                       fixture.marker_rtv->GetCPUDescriptorHandleForHeapStart(), marker);
           if (const auto result = fixture.sdk_base_copy.Submit(fixture.generation_queue.Get()); FAILED(result)) return result;
-          if (const auto result = fixture.AdmitTagged(output, interval, flags); result != S_OK) return result;
+          if (const auto result = fixture.AdmitTagged(is_base ? base : interpolation, interval, flags); result != S_OK) {
+            return result;
+          }
           ++fixture.synchronous_callbacks;
         }
         fixture.old_proxy_result = S_OK;
@@ -405,6 +414,7 @@ struct Fixture : cases::Mock {
           auto& fixture = *active;
           fixture.generation_queue = input_queue;
           fixture.initialization = *init;
+          fixture.sdk_interpolations = init->maxInterpolatedFrames;
           ++fixture.initializations;
           ComPtr<IDXGISwapChain1> chain;
           if (FAILED(factory->CreateSwapChainForHwnd(input_queue, hwnd, desc, fullscreen, nullptr, &chain))
@@ -445,7 +455,9 @@ struct Fixture : cases::Mock {
       }
       const bool interpolate = fixture.simulate_interpolation && fixture.enabled && !fixture.wants_reset;
       auto frames = (interpolate ? 2u : 1u);
-      if (fixture.initializations == 1 && fixture.synchronous_callbacks != 0) {
+      if (fixture.old_callbacks == OldCallbacks::CONFIGURED_GROUP) {
+        frames = (interpolate ? fixture.sdk_interpolations + 1 : 1);
+      } else if (fixture.initializations == 1 && fixture.synchronous_callbacks != 0) {
         frames = (fixture.old_callbacks == OldCallbacks::SATURATE_PACED_RING ? 4u : fixture.synchronous_callbacks);
       }
       fixture.status = {.framesPresented = frames,
@@ -503,8 +515,12 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   fixture.backpressure_old_interpolation = (pending == PendingInterpolation::PHYSICAL_BACKPRESSURE);
   const bool staged_retry = (old_callbacks == OldCallbacks::STAGED_RETRY);
   const bool staged_4x = (staged_retry || old_callbacks == OldCallbacks::SATURATE_PACED_RING);
-  if (staged_4x) {
+  const bool configured_group = (old_callbacks == OldCallbacks::CONFIGURED_GROUP);
+  if (staged_4x || configured_group) {
     fixture.runtime->image_state = sdk::compatibility::State::ENABLED;
+    fixture.runtime->compatibility_capacity = 5;
+  }
+  if (staged_4x) {
     fixture.requested = 3;
   }
   Fixture::active = &fixture;
@@ -574,6 +590,102 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
       return SUCCEEDED(fixture.display_queue->Signal(fixture.display_progress.Get(), value))
           && Await([&] { return fixture.display_progress->GetCompletedValue() == value; });
     };
+    const auto verify_markers = [&](UINT first, UINT interpolations, UINT base_marker, Output base, Output interpolation) {
+      std::lock_guard lock(fixture.output_mutex);
+      const D3D12_RANGE read_range{first * Fixture::MARKER_STRIDE,
+                                  (first + interpolations + 1) * Fixture::MARKER_STRIDE};
+      void* mapped = nullptr;
+      if (FAILED(fixture.readback_markers->Map(0, &read_range, &mapped))) return false;
+      const auto* markers = static_cast<const uint8_t*>(mapped);
+      bool ordered = true;
+      for (UINT position = 0; position <= interpolations; ++position) {
+        const UINT index = first + position;
+        const auto expected_output = (position == interpolations ? base : interpolation);
+        const auto expected_marker = (position == interpolations ? base_marker : Fixture::INTERPOLATION_MARKER + position);
+        const auto actual_output = fixture.physical_outputs[index];
+        const auto actual_marker = markers[index * Fixture::MARKER_STRIDE];
+        if (actual_output != expected_output || actual_marker != expected_marker) {
+          std::printf("output %u: expected kind=%u pixel=%u, got kind=%u pixel=%u\n", index,
+                      static_cast<unsigned>(expected_output), expected_marker, static_cast<unsigned>(actual_output),
+                      static_cast<unsigned>(actual_marker));
+          ordered = false;
+        }
+      }
+      const D3D12_RANGE no_writes{0, 0};
+      fixture.readback_markers->Unmap(0, &no_writes);
+      return ordered;
+    };
+    if (configured_group) {
+      const auto physical = owner->window->RetainPhysicalOutput();
+      if (!check(physical != nullptr && physical->Chain() == fixture.proxy.As<IDXGISwapChain4>(),
+                 "hot multiplier: the initial 2x uses the fixture's physical chain")) return 1;
+      UINT output_count = 0;
+      const auto verify_group = [&](UINT interpolations, Output base) {
+        const auto first = output_count;
+        output_count += interpolations + 1;
+        if (!Await([&] { return fixture.presented.load() == output_count; }) || !drain_display(output_count)) return false;
+        return fixture.presented.load() == output_count
+            && verify_markers(first, interpolations, fixture.app_sources, base, Output::NEW_INTERPOLATION);
+      };
+      const auto verify_stage = [&](UINT interpolations) {
+        auto* receiver = owner->window->StagedPresenter();
+        DXGI_SWAP_CHAIN_DESC1 actual{};
+        const UINT snapshots = (interpolations > 1 ? 3 * (interpolations + 1) : 0);
+        return receiver != nullptr && owner->window->RetainPhysicalOutput() == physical
+            && SUCCEEDED(physical->Chain()->GetDesc1(&actual)) && actual.BufferCount == description.BufferCount
+            && fixture.creations == 1 && adapter::QueryDiagnostics(owner).settings.applied_interpolations == interpolations
+            && (snapshots == 0 || Await([&] { return receiver->HasWholeGroupCapacity(snapshots); }))
+            && !receiver->HasWholeGroupCapacity(snapshots + 1);
+      };
+      // A nonzero sync interval keeps deadline decisions out of this capacity
+      // test while still taking the real SDK confirmation and staged copy path.
+      if (!check(present(1) == S_OK && fixture.warmed_from_base && verify_group(0, Output::BASE) && verify_stage(1),
+                 "hot multiplier: initial 2x warms on the original chain without snapshots")) return 1;
+      for (const UINT interpolations : std::array{2u, 3u, 4u, 5u, 1u}) {
+        std::printf("hot multiplier: requesting %ux\n", interpolations + 1);
+        const auto initializations = fixture.initializations.load();
+        fixture.requested = interpolations;
+        if (interpolations == 2) {
+          if (!check(SUCCEEDED(fixture.display_queue->Wait(fixture.block_old.Get(), 1)) && present(1) == S_OK
+                         && Await([&] { return fixture.presented.load() == output_count + 1; }),
+                     "hot multiplier: the physical chain accepts the transition B before its display copy retires")) return 1;
+          if (!check(Await([&] {
+                        return owner->handoff->ready.load()
+                            && !adapter::SelectBase(owner, {.interpolations = interpolations});
+                      }) && !owner->handoff->base_active && fixture.block_old->GetCompletedValue() == 0,
+                     "hot multiplier: handback uses an accepted B boundary with the previous display fence still held")) return 1;
+          if (!check(SUCCEEDED(fixture.block_old->Signal(1)) && verify_group(0, Output::BASE),
+                     "hot multiplier: the original queue keeps that B in order after handback")) return 1;
+        } else {
+          if (!check(present(1) == S_OK && owner->handoff->base_active && verify_group(0, Output::BASE),
+                     "hot multiplier: the host delivers the transition base once on the original chain")) return 1;
+          if (!check(Await([&] { return owner->handoff->ready.load(); }),
+                     "hot multiplier: replacement becomes ready off the application queue")) return 1;
+        }
+        if (!check(present(1) == S_OK
+                       && !owner->handoff->base_active && fixture.warmed_from_base && verify_group(0, Output::BASE)
+                       && fixture.initializations == initializations + 1 && verify_stage(interpolations),
+                   "hot multiplier: the replacement warms with a new base and the exact snapshot capacity")) return 1;
+        if (interpolations >= 4) {
+          const auto callbacks = fixture.synchronous_callbacks;
+          const auto result = present(1);
+          if (!check(result == S_OK && fixture.scheduled_interpolation
+                         && fixture.synchronous_callbacks == callbacks + interpolations + 1
+                         && fixture.status.framesPresented == interpolations + 1
+                         && verify_group(interpolations, Output::NEW_SDK_BASE),
+                     "hot multiplier: physical receiver records each distinct mock Intel I followed by its B")) {
+            std::printf("hot %ux receipt: Present=0x%08lx scheduled=%u mock_count=%u callbacks=%u/%u "
+                        "sdk_frames=%u physical=%u\n", interpolations + 1, static_cast<unsigned long>(result),
+                        fixture.scheduled_interpolation ? 1u : 0u, fixture.sdk_interpolations,
+                        fixture.synchronous_callbacks - callbacks, interpolations + 1, fixture.status.framesPresented,
+                        fixture.presented.load());
+            return 1;
+          }
+        }
+      }
+      return check(fixture.accepted_app_submissions == fixture.app_sources,
+                   "hot multiplier: all application sources are accepted once") ? 0 : 1;
+    }
     if (staged_4x) {
       constexpr UINT group_size = 4;
       constexpr UINT held_groups = 3;
@@ -1055,6 +1167,68 @@ inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers) {
   };
 
   const auto first = receiver->BeginConfirmingOutputs();
+  if (outputs == 6) {
+    const UINT queued = 3 * outputs;
+    const auto release_producer = [](ID3D12Fence* fence) { fence->Signal(1); };
+    const std::unique_ptr<ID3D12Fence, decltype(release_producer)> producer_gate(fixture.block_old.Get(), release_producer);
+    if (!check(receiver->HasWholeGroupCapacity(queued)
+                   && SUCCEEDED(fixture.generation_queue->Wait(producer_gate.get(), 1)),
+               "the full snapshot pool is available before holding the producer")) return 1;
+    std::atomic<HRESULT> admission{E_PENDING};
+    {
+      std::jthread write([&] {
+        for (UINT index = 0; index < queued; ++index) {
+          const bool base = (index + 1) % outputs == 0;
+          const auto output = (base ? Output::NEW_SDK_BASE : Output::NEW_INTERPOLATION);
+          if (const auto result = stage(receiver, fixture.generation_queue.Get(), &fixture.sdk_base_copy,
+                                        output, index + 1);
+              result != S_OK) {
+            admission.store(result);
+            return;
+          }
+          // A source ID of zero keeps the oldest snapshot waiting on its
+          // producer fence, leaving at least 17 jobs queued behind it.
+          if (base && !receiver->ConfirmOutputs(first + index + 1, outputs)) {
+            admission.store(E_UNEXPECTED);
+            return;
+          }
+        }
+        admission.store(receiver->Present(0, 0));
+      });
+      if (!check(Await([&] { return admission.load() != E_PENDING; }),
+                 "all admissions return while the producer is held")) {
+        release_producer(producer_gate.get());
+        return 1;
+      }
+    }
+    if (!check(admission.load() == DXGI_ERROR_WAS_STILL_DRAWING && producer_gate->GetCompletedValue() == 0
+                   && receiver->AdmittedSequence() == first + queued && receiver->SubmittedSequence() == first
+                   && fixture.presented.load() == 0 && !receiver->HasWholeGroupCapacity(1),
+               "18 snapshots are queued and the 19th callback returns busy")) {
+      std::printf("6x admission receipt: result=0x%08lx admitted=%llu/%u physical=%u\n",
+                  static_cast<unsigned long>(admission.load()),
+                  static_cast<unsigned long long>(receiver->AdmittedSequence() - first), queued, fixture.presented.load());
+      return 1;
+    }
+    if (!check(SUCCEEDED(producer_gate->Signal(1)) && drain_display(queued)
+                   && Await([&] { return receiver->SubmittedSequence() == first + queued; })
+                   && receiver->Failure() == S_OK && fixture.creations == 1,
+               "all 18 queued outputs drain to the original physical chain")) {
+      std::printf("6x drain receipt: physical=%u/%u submitted=%llu failure=0x%08lx\n", fixture.presented.load(), queued,
+                  static_cast<unsigned long long>(receiver->SubmittedSequence() - first),
+                  static_cast<unsigned long>(receiver->Failure()));
+      return 1;
+    }
+    bool ordered = true;
+    for (UINT index = 0; index < queued; ++index) {
+      const auto output = ((index + 1) % outputs == 0 ? Output::NEW_SDK_BASE : Output::NEW_INTERPOLATION);
+      if (!output_is(index, output, index + 1)) {
+        std::printf("6x FIFO mismatch at physical output %u of %u\n", index + 1, queued);
+        ordered = false;
+      }
+    }
+    return check(ordered, "queued I and B retain their pixels and FIFO order") ? 0 : 1;
+  }
   timing->BeginApplication(true, 1);
   for (UINT position = 0; position < outputs; ++position) {
     const auto output = (position + 1 == outputs ? Output::NEW_SDK_BASE : Output::NEW_INTERPOLATION);
@@ -1243,6 +1417,7 @@ inline int RunEarlyGuideOwnershipCase() {
                                                                           IID_PPV_ARGS(&fixture.generation_queue))),
              "WARP application and SDK queues initialize")) return 1;
   fixture.runtime->image_state = sdk::compatibility::State::ENABLED;
+  fixture.runtime->compatibility_capacity = 5;
   fixture.runtime->xefgSwapChainD3D12TagFrameResource = +[](xefg_swapchain_handle_t handle, ID3D12CommandList* commands,
                                                           uint32_t, const xefg_swapchain_d3d12_resource_data_t* tag) {
     auto& capture = static_cast<GuideFixture&>(*reinterpret_cast<cases::Mock*>(handle));
@@ -1449,8 +1624,10 @@ inline int Run() {
   const int confirmation_capacity = RunCase(true, PresentStatus::NORMAL, OldCallbacks::SYNCHRONOUS_FOUR);
   const int snapshot_saturation = RunCase(true, PresentStatus::NORMAL, OldCallbacks::SATURATE_PACED_RING);
   const int staged_retry = RunCase(true, PresentStatus::NORMAL, OldCallbacks::STAGED_RETRY);
+  const int hot_multiplier = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP);
   const int paced_3x = RunPacedReceptionCase(3, 2);
   const int paced_4x = RunPacedReceptionCase(4, 3);
+  const int snapshot_saturation_6x = RunPacedReceptionCase(6, 3);
   const int snapshot_deadline = RunSnapshotDeadlineCase();
   const int early_guides = RunEarlyGuideOwnershipCase();
   const bool dx11_copy_order = RunDx11CopyOrderCase(CopyOrderPreference::OFF) == 0
@@ -1478,8 +1655,15 @@ inline int Run() {
   if (paced_3x == 0 && paced_4x == 0) {
     std::puts("PASS staged DX12 3x and 4x paced reception evidence=WARP+MOCK");
   }
+  if (hot_multiplier == 0) {
+    std::puts("PASS staged DX12 2x through 6x hot multiplier evidence=WARP+MOCK");
+  }
+  if (snapshot_saturation_6x == 0) {
+    std::puts("PASS staged DX12 6x snapshot FIFO saturation evidence=WARP+MOCK");
+  }
   return (capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
           && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0
-          && paced_3x == 0 && paced_4x == 0 && snapshot_deadline == 0 && early_guides == 0 && dx11_copy_order ? 0 : 1);
+          && snapshot_saturation_6x == 0 && hot_multiplier == 0 && paced_3x == 0 && paced_4x == 0
+          && snapshot_deadline == 0 && early_guides == 0 && dx11_copy_order ? 0 : 1);
 }
 }  // namespace standalone_xefg_handoff_cases

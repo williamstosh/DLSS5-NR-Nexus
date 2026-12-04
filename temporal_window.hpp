@@ -1365,7 +1365,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     }
     temporal_backend::client::GuideSubmission::ReadPoint read_point;
     const auto xefg_frames = xefg_interpolations.load(std::memory_order_relaxed);
-    const bool snapshot_for_xefg = virtual_view && early_guides && xefg_frames >= 2 && xefg_frames <= 3
+    const bool snapshot_for_xefg = virtual_view && early_guides && xefg_frames >= 2
+                                   && xefg_frames <= temporal_backend::standalone_xefg::compatibility::MAX_INTERPOLATIONS
                                    && standalone_xefg_present_pacing.load(std::memory_order_relaxed);
     const bool submitted = stream.standalone_submission.Submit(native_queue, frame,
         {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
@@ -2393,7 +2394,8 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
       return factory->CreateSwapChainForHwnd(queue, hwnd, desc, fullscreen, restrict_output, chain);
     };
     temporal_dxgi::BindXeFGApplicationLatencyFn bind_application_latency = nullptr;
-    if (standalone_xefg_present_pacing.load(std::memory_order_relaxed)) {
+    const bool pace_output = standalone_xefg_present_pacing.load(std::memory_order_relaxed);
+    if (pace_output || managed_handoff) {
       // A downlevel companion forwards the Intel proxy's waitable to the game.
       std::shared_lock lock(client::modules.mutex);
       if (const auto& module = client::modules.current; module != nullptr) {
@@ -2414,7 +2416,8 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
                                  kStandaloneSdkDepthShader.size},
          .create_paced_output = (bind_application_latency != nullptr ? create_paced_output : nullptr),
          .restrict_output = temporal_dxgi::internal_restrict_output,
-         .high_priority_display_queue = standalone_xefg_high_priority_display_queue.load(std::memory_order_relaxed),
+         .high_priority_display_queue = pace_output && standalone_xefg_high_priority_display_queue.load(std::memory_order_relaxed),
+         .pace_output = pace_output,
          .select_base = (managed_handoff ? +[](void* context) noexcept {
            return standalone_xefg_present::SelectBase(context, RequestedStandaloneXeFGSettings());
           } : nullptr),

@@ -42,6 +42,9 @@ struct BaseFrame {
 // selects and fills the physical backbuffer on the display queue.
 class StagedOutput {
  public:
+  // Up to three in-flight groups, each with five interpolations and one base.
+  static constexpr UINT SNAPSHOT_CAPACITY = 18;
+
   struct Transfer {
     uint64_t fence_value = 0;
     uint32_t slot = 0;
@@ -661,9 +664,6 @@ class StagedOutput {
   }
 
  private:
-  // The next 4x group can arrive while the worker is still releasing the current one.
-  static constexpr UINT SNAPSHOT_CAPACITY = 12;
-
   struct Buffer {
     ComPtr<ID3D12Resource> image;
     uint64_t retire = 0;

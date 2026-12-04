@@ -4842,21 +4842,31 @@ inline void Poll(bool force_discovery = true) {
       || needed > loaded.size() * sizeof(HMODULE)) return;
   loaded.resize(needed / sizeof(HMODULE));
   bool retry = false;
+  const auto reserved = [](HMODULE image, const wchar_t* path) noexcept {
+    const auto& standalone = internal::standalone_images;
+    return standalone.frame_generation_image == image
+        || (!standalone.frame_generation.empty() && _wcsicmp(standalone.frame_generation.c_str(), path) == 0);
+  };
   for (HMODULE borrowed : loaded) {
     wchar_t path[32768] = {};
     if (GetModuleFileNameW(borrowed, path, static_cast<DWORD>(std::size(path))) == 0) continue;
     const wchar_t* name = std::wcsrchr(path, L'\\');
     name = name == nullptr ? path : name + 1;
     if (_wcsicmp(name, L"libxess_fg.dll") != 0 && _wcsicmp(name, L"libxess_fg_dx12.dll") != 0) continue;
+    {
+      std::shared_lock install(internal::install_mutex, std::try_to_lock);
+      if (!install.owns_lock()) return;
+      // A scanner reference must not pin a reserved stock image across an
+      // independent XeFG mode change. Drop this lock before loader calls.
+      if (reserved(borrowed, path)) continue;
+    }
     HMODULE module = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
             reinterpret_cast<LPCWSTR>(borrowed), &module)) continue;
     const std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> module_reference(module, FreeLibrary);
     std::unique_lock install(internal::install_mutex, std::try_to_lock);
     if (!install.owns_lock()) return;
-    const auto& standalone = internal::standalone_images;
-    if (standalone.frame_generation_image == module
-        || (!standalone.frame_generation.empty() && _wcsicmp(standalone.frame_generation.c_str(), path) == 0)) continue;
+    if (reserved(module, path)) continue;
     for (size_t index = 0; index < internal::modules.size(); ++index) {
       auto& slot = internal::modules[index];
       if (slot.installed) {

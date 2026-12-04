@@ -107,11 +107,11 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 Compatible DX11 Bridge and DX12 windows default to **Intel XeSS-FG** when no engine choice is saved. Vulkan uses **AMD FSR**. Independent frame generation starts off. When estimation is off, the button is grey and displays “Enable optical flow and depth estimation to use independent frame generation.” Enable [Optical flow and depth estimation](#en-present) to use it. The button matches the NR toggle on the Quality tab; **F6** still toggles NR.
 
-AMD FSR inserts at most one frame between adjacent game frames. Where the Intel device and window support it, **Intel XeSS-FG generated frames** sets the number to insert, with one by default. **XeLL output FPS limit** counts game and generated frames together, and zero adds no limit. It is available only when the window exposes a verified timing point for XeLL. A disabled control indicates that the limiter is inactive. These settings apply to Nexus independent FG.
+AMD FSR inserts at most one frame between adjacent game frames. **XeLL output FPS limit** counts game and generated frames together, and zero adds no limit. It is available only when the window exposes a verified timing point for XeLL. A disabled control indicates that the limiter is inactive. These settings apply to Nexus independent FG.
 
 **XeSS-FG pacing (experimental)** uses a separate presenter to schedule frames in compatible DX11 and DX12 windows. It defaults to off and keeps saved choices. For 2×, if frame pacing feels worse in a game, try the other setting and restart. Other windows use standard XeSS-FG presentation.
 
-On compatible NVIDIA/DX12 setups, 3× and 4× independent XeSS-FG are experimental. The window and loaded Intel runtime must report the corresponding capacity. Use the multiplier selector if it offers those options; defaults remain at 2×. Restart if requested and check **This window** for the active value. High-multiplier pacing is still experimental and can omit late generated frames to keep base frames moving. It is not available through the DX11 Bridge or Vulkan.
+In the v0.9.0 candidate, **Intel XeSS-FG multiplier** offers 2× through 6×, with 2× as the default. Compatible windowed NVIDIA DX12 games can change multiplier while running. The selection is saved and the menu reports a device or runtime refusal. Higher rates are experimental. The game can briefly show only its base frames while XeSS-FG changes multiplier.
 
 **DX11 copy ordering (experimental)** is a separate switch, off by default. It changes when generated frames are copied for display. It applies with experimental pacing on DX11 Bridge at independent XeSS-FG 2×, VSync off, and the XeLL output FPS limit at 0. It can remove a long copy wait; pacing and camera response vary by game. Restart after changing it.
 
@@ -768,11 +768,11 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 没有保存引擎选择时，兼容 DX11 Bridge 和 DX12 窗口默认使用 **Intel XeSS-FG**；Vulkan 使用 **AMD FSR**。独立补帧默认关闭。关闭估算时，按钮变灰并提示「需开启光流和深度估算开关」。开启[光流和深度估算](#zh-present)后才可使用。按钮样式和画质页 NR 开关一致；**F6** 仍用于切换 NR。
 
-AMD FSR 在每对相邻游戏帧之间最多插入一张。设备和窗口支持时，可在 **Intel XeSS-FG 生成帧数**选择插入多少张，默认为一张。**XeLL 输出帧率上限**限制基础帧和生成帧的合计，设为 0 不设限。只有窗口提供经确认可用的 XeLL 时点才可启用。控件变灰时限帧未生效。这些设置用于 Nexus 独立补帧。
+AMD FSR 在每对相邻游戏帧之间最多插入一张。**XeLL 输出帧率上限**限制基础帧和生成帧的合计，设为 0 不设限。只有窗口提供经确认可用的 XeLL 时点才可启用。控件变灰时限帧未生效。这些设置用于 Nexus 独立补帧。
 
 **XeSS-FG 送显节奏（实验性）**通过独立呈现器为兼容 DX11 和 DX12 窗口排帧。默认关闭，保留已保存的选择。个别游戏在 2× 下节奏变差时，可切换这项设置后重启；其他窗口沿用原有送显。
 
-在兼容的 NVIDIA／DX12 环境中，3× 和 4× 独立 XeSS-FG 为实验功能，取决于当前窗口和已加载 Intel runtime 报告的容量。倍率选择器有提供时再尝试；默认仍为 2×。如提示需重启，重启后到**本局**核对实际倍率。高倍率排帧也仍属实验，可能省略晚到的插帧以保持基础帧继续输出；DX11 Bridge 或 Vulkan 不使用这条路径。
+在 v0.9.0 候选版中，**Intel XeSS-FG 倍率**可选 2× 至 6×，默认 2×。兼容的 NVIDIA DX12 窗口模式可在游戏运行时换档。选择会保存，设备或运行时拒绝时菜单会提示。高倍率仍为实验功能。XeSS-FG 换档期间可能短暂只显示游戏基础帧。
 
 **DX11 拷贝排序（实验性）**有独立开关，默认关闭。对启用实验性送显的 DX11 Bridge 独立 XeSS-FG 2×，在关闭游戏垂直同步、XeLL 输出帧率上限为 0 时，它会调整拷贝排队时机，可减少部分游戏的复制长等待。帧节奏和转镜手感因游戏而异，修改后重启。
 

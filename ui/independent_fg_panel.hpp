@@ -53,9 +53,8 @@ constexpr bool OwnsSetting(std::string_view key) {
 }
 
 enum class Engine : uint8_t { AMD_FSR, INTEL_XEFG };
-// The pinned XeSS 3 runtime has up to three generated frames. A saved
-// preference can exceed a particular device; the live SDK cap stays separate.
-inline constexpr uint32_t kMaxSavedXeFGInterpolations = 3;
+// The selector stores inserted frames. The device and SDK decide what can run.
+inline constexpr uint32_t kMaxSavedXeFGInterpolations = 5;
 enum class Owner : uint8_t { UNKNOWN, NONE, NEXUS_UNKNOWN, NEXUS_FSR, NEXUS_XEFG, OPTI_XEFG, GAME, EXTERNAL_XEFG };
 constexpr bool IsExternalOwner(Owner owner) {
   return owner == Owner::OPTI_XEFG || owner == Owner::GAME || owner == Owner::EXTERNAL_XEFG;

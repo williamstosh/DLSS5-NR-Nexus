@@ -68,6 +68,7 @@ struct Options {
   standalone_xefg_output::CreatePhysical create_paced_output = nullptr;
   IDXGIOutput* restrict_output = nullptr;
   bool high_priority_display_queue = false;
+  bool pace_output = true;
   XeFGSelectBaseDx12 select_base = nullptr;
   ObserveInitialization observe_initialization = nullptr;
   standalone_xefg_output::BridgeCopyOrder* bridge_copy_order = nullptr;
@@ -116,6 +117,7 @@ struct Handoff {
   std::thread worker;
   std::atomic_bool ready{false};
   xefg_swapchain_result_t result = XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
+  bool reload_compatibility = false;
   bool base_active = false;
 };
 
@@ -316,34 +318,35 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
     owner->observer_context = info->observer_context;
     ComPtr<IDXGIFactory2> factory;
     if (FAILED(info->factory->QueryInterface(IID_PPV_ARGS(&factory)))) return WindowResult::INVALID_INPUT;
+    const auto requested = options.settings.interpolations;
+    const auto compatibility_capacity = sdk::compatibility::CapacityFor(requested);
+    const bool can_handoff = options.select_base != nullptr && options.create_paced_output != nullptr
+                             && (info->fullscreen == nullptr || info->fullscreen->Windowed);
+    bool nvidia_hardware = false;
     if (runtime == nullptr) {
-      bool enable_high_multiplier = false;
-      const auto requested = options.settings.interpolations;
-      if (requested > 1 && requested <= sdk::compatibility::MAX_INTERPOLATIONS) {
+      if (can_handoff || compatibility_capacity != 0) {
         ComPtr<ID3D12Device> device;
         ComPtr<IDXGIFactory4> factory4;
         ComPtr<IDXGIAdapter1> adapter;
         DXGI_ADAPTER_DESC1 description{};
-        enable_high_multiplier = SUCCEEDED(info->queue->GetDevice(IID_PPV_ARGS(&device)))
+        nvidia_hardware = SUCCEEDED(info->queue->GetDevice(IID_PPV_ARGS(&device)))
             && SUCCEEDED(factory.As(&factory4))
             && SUCCEEDED(factory4->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter)))
             && SUCCEEDED(adapter->GetDesc1(&description)) && description.VendorId == 0x10de
             && (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0;
       }
-      runtime = sdk::Runtime::Load(options.paths, enable_high_multiplier);
+      runtime = sdk::Runtime::Load(options.paths, nvidia_hardware ? compatibility_capacity : 0u);
       if (runtime == nullptr) return WindowResult::FAILED;
     }
     ComPtr<ID3D12CommandQueue> fg_queue;
-    const auto requested = options.settings.interpolations;
     const bool staged_multiframe = runtime->SupportsStagedMultiframe(requested);
-    if (options.select_base != nullptr && options.create_paced_output != nullptr
-        && (requested == 1 || staged_multiframe)
-        && (info->fullscreen == nullptr || info->fullscreen->Windowed)) {
+    if (can_handoff && (options.pace_output || nvidia_hardware) && (requested == 1 || staged_multiframe)) {
       ComPtr<ID3D12Device> device;
       if (SUCCEEDED(info->queue->GetDevice(IID_PPV_ARGS(&device)))) {
         const D3D12_COMMAND_QUEUE_DESC description{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
         if (SUCCEEDED(device->CreateCommandQueue(&description, IID_PPV_ARGS(&fg_queue)))) {
           owner->handoff = std::make_unique<Handoff>();
+          owner->handoff->reload_compatibility = nvidia_hardware;
         }
       }
     }
@@ -370,9 +373,10 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         .xell_context = options.context,
         .device_identity = options.device_identity,
         .device_depth_shader = options.device_depth_shader,
-        .create_paced_output = options.create_paced_output,
+        .create_paced_output = (options.pace_output || owner->handoff != nullptr ? options.create_paced_output : nullptr),
         .restrict_output = options.restrict_output,
         .high_priority_display_queue = options.high_priority_display_queue,
+        .pace_output = options.pace_output,
         .managed_handoff = owner->handoff != nullptr,
         .application_queue = (owner->handoff != nullptr ? info->queue : nullptr),
         .bridge_copy_order = options.bridge_copy_order,
@@ -400,6 +404,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
           setup.managed_handoff = false;
           setup.application_queue = nullptr;
           setup.maximum_interpolations = options.maximum_interpolations;
+          if (!options.pace_output) setup.create_paced_output = nullptr;
           result = InitializeWindow(owner->window.get(), setup, options.observe_initialization, options.context);
         }
       } else {
@@ -449,21 +454,34 @@ inline void StartReplacementLocked(Owner& owner, const sdk::Settings& requested,
                                    uint32_t maximum_interpolations = 0) noexcept {
   auto* handoff = owner.handoff.get();
   if (handoff->worker.joinable()) return;
-  const auto& runtime = *handoff->setup.runtime;
-  if (runtime.SupportsStagedMultiframe(requested.interpolations)
-      || (requested.interpolations == 1 && runtime.image_state == sdk::compatibility::State::ENABLED)) {
-    maximum_interpolations = requested.interpolations;
-  }
   handoff->setup.settings = requested;
-  handoff->setup.maximum_interpolations = maximum_interpolations;
+  owner.diagnostics.settings.requested = requested;
+  owner.diagnostics.settings.interpolation_state = sdk::SettingState::WAITING;
   try {
-    handoff->worker = std::thread([handoff, observe = owner.options.observe_initialization,
-                                  context = owner.options.context] {
+    handoff->worker = std::thread([handoff, options = &owner.options, maximum_interpolations] {
       try {
         handoff->result = handoff->replacement->Close();
         if (handoff->result >= 0) {
+          auto& setup = handoff->setup;
+          auto& runtime = setup.runtime;
+          const auto count = setup.settings.interpolations;
+          const auto capacity = sdk::compatibility::CapacityFor(count);
+          if (handoff->reload_compatibility && (runtime == nullptr || runtime->compatibility_capacity != capacity)) {
+            // Close has retired the old SDK and XeLL users. Keep the host's
+            // image reservation and run the regular first-load admission again.
+            runtime.reset();
+            runtime = sdk::Runtime::Load(options->paths, capacity);
+          }
           handoff->replacement = std::make_unique<sdk::Window>();
-          handoff->result = InitializeWindow(handoff->replacement.get(), handoff->setup, observe, context);
+          if (runtime == nullptr) {
+            handoff->result = XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
+          } else {
+            const bool exact_count = runtime->SupportsStagedMultiframe(count)
+                                     || (count == 1 && runtime->image_state == sdk::compatibility::State::ENABLED);
+            setup.maximum_interpolations = (exact_count ? count : maximum_interpolations);
+            handoff->result = InitializeWindow(handoff->replacement.get(), setup,
+                                               options->observe_initialization, options->context);
+          }
         }
       } catch (...) {
         handoff->result = XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
@@ -487,13 +505,15 @@ inline bool SelectBase(void* context, const sdk::Settings& requested) noexcept {
     if (owner.next_present_id != 0 && !owner.window->NeedsBaseHandoff(true)) {
       const auto current = owner.window->ReadSettings();
       const auto& runtime = *handoff.setup.runtime;
+      const bool changes_compatibility = handoff.reload_compatibility
+          && sdk::compatibility::CapacityFor(requested.interpolations) != runtime.compatibility_capacity;
       const bool changes_staged_count = requested.interpolations != current.applied_interpolations
           && requested.interpolations <= current.device_max_interpolations
           && (runtime.SupportsStagedMultiframe(requested.interpolations)
               || (requested.interpolations == 1 && runtime.SupportsStagedMultiframe(current.applied_interpolations)));
       // Each managed high-rate context owns its staging capacity and output
       // cardinality. Switch at the B boundary before applying a different rate.
-      if (changes_staged_count) {
+      if (changes_compatibility || changes_staged_count) {
         owner.diagnostics.settings = current;
         owner.diagnostics.settings.requested = requested;
         owner.diagnostics.settings.interpolation_state = sdk::SettingState::RECREATE_REQUIRED;
@@ -527,6 +547,8 @@ inline bool SelectBase(void* context, const sdk::Settings& requested) noexcept {
     }
     if (handoff.result < 0) {
       owner.diagnostics.retirement_result = handoff.result;
+      owner.diagnostics.settings.interpolation_state = sdk::SettingState::SDK_REJECTED;
+      owner.diagnostics.settings.interpolation_result = handoff.result;
       const bool released = handoff.result == XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE
           && handoff.replacement->ProxyRetired();
       if (!released && requested_count_matches) return true;

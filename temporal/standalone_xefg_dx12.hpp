@@ -60,6 +60,7 @@ struct Runtime {
   xefg_swapchain_version_t fg_version{};
   xell_version_t ll_version{};
   compatibility::State image_state = compatibility::State::STOCK;
+  uint32_t compatibility_capacity = 0;  // Requested image profile. image_state records admission.
 #define NR_XEFG_FUNCTION(name) decltype(&name) name = nullptr
   NR_XEFG_FUNCTION(xefgSwapChainD3D12CreateContext);
   NR_XEFG_FUNCTION(xefgSwapChainD3D12GetProperties);
@@ -91,7 +92,7 @@ struct Runtime {
   Runtime(const Runtime&) = delete;
   Runtime& operator=(const Runtime&) = delete;
   bool SupportsStagedMultiframe(uint32_t count) const noexcept {
-    return image_state == compatibility::State::ENABLED && count > 1 && count <= compatibility::MAX_INTERPOLATIONS;
+    return image_state == compatibility::State::ENABLED && count > 1 && count <= compatibility_capacity;
   }
 
   ~Runtime() {
@@ -102,18 +103,19 @@ struct Runtime {
     if (low_latency != nullptr) FreeLibrary(low_latency);
   }
 
-  static std::shared_ptr<Runtime> Load(const RuntimePaths& paths, bool enable_high_multiplier = false) {
+  static std::shared_ptr<Runtime> Load(const RuntimePaths& paths, uint32_t compatibility_capacity = 0) {
     if (compatibility::HasUnrestoredImage() || !paths.frame_generation.is_absolute() || !paths.low_latency.is_absolute()) return {};
     const auto fg_path = paths.frame_generation.lexically_normal().make_preferred();
     const auto ll_path = paths.low_latency.lexically_normal().make_preferred();
     if (paths.admit != nullptr
         && !paths.admit(fg_path.c_str(), ll_path.c_str(), nullptr, nullptr, paths.context)) return {};
     auto runtime = std::make_shared<Runtime>();
+    runtime->compatibility_capacity = compatibility_capacity;
     const auto fg_name = fg_path.filename();
     const auto ll_name = ll_path.filename();
     // The host reservation excludes Nexus's external SDK scanner. A module
     // already mapped before this owner loaded it can also have foreign users.
-    const bool reserved = enable_high_multiplier && paths.admit != nullptr;
+    const bool reserved = compatibility_capacity != 0 && paths.admit != nullptr;
     const bool preloaded = reserved && (GetModuleHandleW(fg_name.c_str()) != nullptr
                                         || GetModuleHandleW(ll_name.c_str()) != nullptr);
     runtime->release = paths.release;
@@ -169,7 +171,8 @@ struct Runtime {
           || GetModuleHandleW(ll_name.c_str()) != runtime->low_latency) {
         runtime->image_state = compatibility::State::PRELOADED;
       } else {
-        runtime->image_state = runtime->activation_.Install(runtime->frame_generation, runtime->low_latency, fg_path, ll_path);
+        runtime->image_state = runtime->activation_.Install(runtime->frame_generation, runtime->low_latency, fg_path,
+                                                           ll_path, compatibility_capacity);
         if (runtime->image_state == compatibility::State::UNRESTORED) return {};
       }
     }
@@ -260,6 +263,7 @@ struct CreateInfo {
   standalone_xefg_output::CreatePhysical create_paced_output = nullptr;
   IDXGIOutput* restrict_output = nullptr;
   bool high_priority_display_queue = false;
+  bool pace_output = true;
   std::shared_ptr<standalone_xefg_output::PhysicalOutput> retained_output;
   bool managed_handoff = false;
   ID3D12CommandQueue* application_queue = nullptr;
@@ -692,7 +696,7 @@ class Window {
             : std::make_shared<standalone_xefg_output::PhysicalOutput>(info.managed_handoff));
         max_paced_interpolations_ = (staged_multiframe ? info.settings.interpolations : 1);
         output_timing_ = std::make_shared<standalone_xefg_output::Timing>(
-            queue_.Get(), physical_output_, true, max_paced_interpolations_, info.bridge_copy_order);
+            queue_.Get(), physical_output_, true, max_paced_interpolations_, info.bridge_copy_order, info.pace_output);
         if (output_timing_->Available()) {
           output_factory.Attach(new (std::nothrow) standalone_xefg_output::Factory(
               info.window, info.factory, info.restrict_output, device_.Get(), info.create_paced_output,
@@ -953,7 +957,8 @@ class Window {
     slot.producer_fences.clear();
     const auto& early = frame.early_guides;
     const auto applied = settings_.status.applied_interpolations;
-    const bool split_guides = presenter != nullptr && max_paced_interpolations_ > 1 && applied >= 2 && applied <= 3
+    const bool split_guides = presenter != nullptr && max_paced_interpolations_ > 1 && applied >= 2
+                              && applied <= compatibility::MAX_INTERPOLATIONS
         && early != nullptr && frame.enabled && generation_available_ && frame.camera_valid && settings_.InterpolationUsable()
         && frame.hudless.texture == nullptr && frame.ui.texture == nullptr
         && early->source_epoch == frame.source_epoch && early->source_sequence == frame.source_sequence
