@@ -2062,6 +2062,10 @@ inline bool StandaloneXeFGWindowRetiring(HWND window) {
          != standalone_xefg_retirements.end();
 }
 
+inline void ReleaseRestoredStandaloneXeFGImages() noexcept {
+  if (!temporal_backend::standalone_xefg::compatibility::HasUnrestoredImage()) fg::xefg::ReleaseStandaloneImages();
+}
+
 inline bool RetryStandaloneXeFGRetirements() {
   std::vector<void*> retiring;
   {
@@ -2087,7 +2091,7 @@ inline bool RetryStandaloneXeFGRetirements() {
       }
     }
     if (finished) {
-      fg::xefg::ReleaseStandaloneImages();
+      ReleaseRestoredStandaloneXeFGImages();
     }
   }
   std::shared_lock lock(standalone_xefg_retirement_mutex);
@@ -2414,6 +2418,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
              const auto level = (result < 0 ? reshade::log::level::warning : reshade::log::level::info);
              Log(level, std::string(replacing ? "Independent XeFG replacement context" : "Independent XeFG initial context")
                  + " capacity (interpolated frames): requested=" + std::to_string(capacity.requested_interpolations)
+                 + " images=" + std::string(standalone_xefg::compatibility::StateName(capacity.image_state))
                  + " device_max=" + value(capacity.device_max)
                  + " format_result=" + value(capacity.format_query_result)
                  + " format_max=" + value(capacity.format_max)
@@ -2451,7 +2456,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
       (*output)->SetPrivateData(HOST_GUI_COMPLETE_BASE_DXGI, sizeof(HOST_GUI_COMPLETE_BASE_DXGI_VERSION),
                                 &HOST_GUI_COMPLETE_BASE_DXGI_VERSION);
     } else {
-      if (!retirement_deferred) fg::xefg::ReleaseStandaloneImages();
+      if (!retirement_deferred) ReleaseRestoredStandaloneXeFGImages();
       GuardHook([&] {
         if (FAILED(latency_result)) {
           Log(reshade::log::level::warning, "Independent XeFG application latency binding failed: " + std::to_string(latency_result));
@@ -2499,7 +2504,7 @@ inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneXeFGWindowFunc
       // Failed retirement leaves the known SDK owner and its exact images
       // alive, without attempting to re-use that image for an external context.
       if (temporal_backend::standalone_xefg_present::TryDestroy(context)) {
-        fg::xefg::ReleaseStandaloneImages();
+        ReleaseRestoredStandaloneXeFGImages();
       }
     },
     .present = +[](void* context, UINT sync, UINT flags, temporal_backend::WindowReceiptDx12* receipt) noexcept {

@@ -1,5 +1,7 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #include <iostream>
+#include <array>
+#include <cstdint>
 #include <string_view>
 
 #include "standalone_xefg_owner_cases.hpp"
@@ -20,6 +22,16 @@ int main() {
       std::cerr << "FAIL standalone XeFG: " << message << '\n';
     }
   };
+  namespace compatibility = renodx::addons::dlss5::temporal_backend::standalone_xefg::compatibility;
+  const auto compatibility_begin = failures;
+  constexpr std::array<uint8_t, 3> bytes{'a', 'b', 'c'};
+  check(compatibility::MatchesHash(bytes, "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"),
+        "the compatibility fingerprint matches known SHA-256 bytes");
+  check(!compatibility::MatchesHash(bytes, compatibility::XEFG_IMAGE.sha256),
+        "a different file cannot satisfy the locked XeFG fingerprint");
+  if (failures == compatibility_begin) {
+    std::cout << "PASS standalone XeFG locked image fingerprints evidence=CPU\n";
+  }
   standalone_xefg_owner_cases::Run(check);
   const auto pacing_begin = failures;
   standalone_xefg_pacing_cases::Run(check);

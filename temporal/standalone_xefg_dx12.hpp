@@ -29,6 +29,7 @@
 #include "dev_xefg_stage_timing.hpp"
 #endif
 #include "standalone_xefg_camera.hpp"
+#include "standalone_xefg_compatibility.hpp"
 #include "standalone_xefg_output.hpp"
 #include "standalone_xefg_output_factory.hpp"
 
@@ -57,6 +58,7 @@ struct Runtime {
   void* owner_context = nullptr;
   xefg_swapchain_version_t fg_version{};
   xell_version_t ll_version{};
+  compatibility::State image_state = compatibility::State::STOCK;
 #define NR_XEFG_FUNCTION(name) decltype(&name) name = nullptr
   NR_XEFG_FUNCTION(xefgSwapChainD3D12CreateContext);
   NR_XEFG_FUNCTION(xefgSwapChainD3D12GetProperties);
@@ -88,18 +90,27 @@ struct Runtime {
   Runtime(const Runtime&) = delete;
   Runtime& operator=(const Runtime&) = delete;
   ~Runtime() {
+    activation_.Retire();
+    if (compatibility::HasUnrestoredImage()) return;
     if (release != nullptr) release(frame_generation, low_latency, owner_context);
     if (frame_generation != nullptr) FreeLibrary(frame_generation);
     if (low_latency != nullptr) FreeLibrary(low_latency);
   }
 
-  static std::shared_ptr<Runtime> Load(const RuntimePaths& paths) {
-    if (!paths.frame_generation.is_absolute() || !paths.low_latency.is_absolute()) return {};
+  static std::shared_ptr<Runtime> Load(const RuntimePaths& paths, bool enable_high_multiplier = false) {
+    if (compatibility::HasUnrestoredImage() || !paths.frame_generation.is_absolute() || !paths.low_latency.is_absolute()) return {};
     const auto fg_path = paths.frame_generation.lexically_normal().make_preferred();
     const auto ll_path = paths.low_latency.lexically_normal().make_preferred();
     if (paths.admit != nullptr
         && !paths.admit(fg_path.c_str(), ll_path.c_str(), nullptr, nullptr, paths.context)) return {};
     auto runtime = std::make_shared<Runtime>();
+    const auto fg_name = fg_path.filename();
+    const auto ll_name = ll_path.filename();
+    // The host reservation excludes Nexus's external SDK scanner. A module
+    // already mapped before this owner loaded it can also have foreign users.
+    const bool reserved = enable_high_multiplier && paths.admit != nullptr;
+    const bool preloaded = reserved && (GetModuleHandleW(fg_name.c_str()) != nullptr
+                                        || GetModuleHandleW(ll_name.c_str()) != nullptr);
     runtime->release = paths.release;
     runtime->owner_context = paths.context;
     runtime->low_latency = LoadLibraryExW(ll_path.c_str(), nullptr,
@@ -148,10 +159,22 @@ struct Runtime {
     NR_XEFG_BIND(xellAddMarkerData, low_latency);
     NR_XEFG_BIND(xellDestroyContext, low_latency);
 #undef NR_XEFG_BIND
+    if (reserved) {
+      if (preloaded || GetModuleHandleW(fg_name.c_str()) != runtime->frame_generation
+          || GetModuleHandleW(ll_name.c_str()) != runtime->low_latency) {
+        runtime->image_state = compatibility::State::PRELOADED;
+      } else {
+        runtime->image_state = runtime->activation_.Install(runtime->frame_generation, runtime->low_latency, fg_path, ll_path);
+        if (runtime->image_state == compatibility::State::UNRESTORED) return {};
+      }
+    }
     if (runtime->xefgSwapChainGetVersion(&runtime->fg_version) < 0
         || runtime->xellGetVersion(&runtime->ll_version) != XELL_RESULT_SUCCESS) return {};
     return runtime;
   }
+
+ private:
+  compatibility::Activation activation_;
 };
 
 struct Settings {
@@ -239,6 +262,7 @@ struct CreateInfo {
 
 struct InitializationCapacity {
   uint32_t requested_interpolations = 0;
+  compatibility::State image_state = compatibility::State::STOCK;
   std::optional<uint32_t> device_max;
   std::optional<xefg_swapchain_result_t> format_query_result;
   std::optional<uint32_t> format_max;
@@ -570,6 +594,7 @@ class Window {
       return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
     }
     retiring_ = false;
+    capacity.image_state = info.runtime->image_state;
     expected_staged_outputs_ = 0;
     staged_outputs_indeterminate_ = false;
     pending_bases_.clear();

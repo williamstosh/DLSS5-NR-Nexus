@@ -308,10 +308,25 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
     owner->options = options;
     owner->observer = info->observer;
     owner->observer_context = info->observer_context;
-    if (runtime == nullptr) runtime = sdk::Runtime::Load(options.paths);
-    if (runtime == nullptr) return WindowResult::FAILED;
     ComPtr<IDXGIFactory2> factory;
     if (FAILED(info->factory->QueryInterface(IID_PPV_ARGS(&factory)))) return WindowResult::INVALID_INPUT;
+    if (runtime == nullptr) {
+      bool enable_high_multiplier = false;
+      const auto requested = options.settings.interpolations;
+      if (requested > 1 && requested <= sdk::compatibility::MAX_INTERPOLATIONS) {
+        ComPtr<ID3D12Device> device;
+        ComPtr<IDXGIFactory4> factory4;
+        ComPtr<IDXGIAdapter1> adapter;
+        DXGI_ADAPTER_DESC1 description{};
+        enable_high_multiplier = SUCCEEDED(info->queue->GetDevice(IID_PPV_ARGS(&device)))
+            && SUCCEEDED(factory.As(&factory4))
+            && SUCCEEDED(factory4->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter)))
+            && SUCCEEDED(adapter->GetDesc1(&description)) && description.VendorId == 0x10de
+            && (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0;
+      }
+      runtime = sdk::Runtime::Load(options.paths, enable_high_multiplier);
+      if (runtime == nullptr) return WindowResult::FAILED;
+    }
     ComPtr<ID3D12CommandQueue> fg_queue;
     if (options.select_base != nullptr && options.create_paced_output != nullptr && options.settings.interpolations == 1
         && (info->fullscreen == nullptr || info->fullscreen->Windowed)) {
