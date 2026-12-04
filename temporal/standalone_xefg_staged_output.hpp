@@ -742,7 +742,9 @@ class StagedOutput {
         std::unique_lock lock(mutex_);
         uint64_t completed = 0;
         if (const auto hr = ReadCompleted(&completed, fence); FAILED(hr)) return hr;
-        if (cancelled != nullptr && stopping_) return S_FALSE;
+        // Closing admission can still drain accepted frames when the owner
+        // has not signaled cancellation.
+        if (cancelled != nullptr && stopping_ && WaitForSingleObject(cancelled, 0) == WAIT_OBJECT_0) return S_FALSE;
         if (completed >= value) return S_OK;
       }
       if (!registered) {
