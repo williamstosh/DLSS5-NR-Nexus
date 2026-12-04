@@ -5,6 +5,24 @@
 
 namespace renodx::addons::dlss5::temporal_backend::vulkan {
 
+// Synchronization2 can legally specify arbitrary identical layout fields for
+// a memory-only dependency. Such a barrier cannot establish an image layout.
+constexpr bool NativeLayoutEvidenceIgnored(const VkImageMemoryBarrier2& barrier) {
+  return barrier.srcQueueFamilyIndex == barrier.dstQueueFamilyIndex && barrier.oldLayout == barrier.newLayout;
+}
+constexpr bool NativeLayoutEvidenceIgnored(const VkImageMemoryBarrier&) {
+  return false;
+}
+
+// The legacy command has the same exception when synchronization2 is enabled.
+// Without tracking that feature here, do not establish the combined-aspect
+// depth layout from any identical layout pair or a queue ownership transfer.
+template <typename ImageBarrier>
+constexpr VkImageAspectFlags NativeLayoutProvenAspects(const ImageBarrier& barrier) {
+  return barrier.srcQueueFamilyIndex == barrier.dstQueueFamilyIndex && barrier.oldLayout != barrier.newLayout
+      ? barrier.subresourceRange.aspectMask : 0;
+}
+
 // The buffer copy reads only the depth plane (X8_D24), but layout changes
 // cover both aspects. A single-aspect transition is not evidence that the
 // other plane can safely be transitioned from the same layout.

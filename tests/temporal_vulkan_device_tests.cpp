@@ -29,6 +29,18 @@ static_assert(D24S8Transfer(VK_IMAGE_ASPECT_STENCIL_BIT, kJoint, VK_IMAGE_LAYOUT
 static_assert(D24S8Transfer(kJoint, kJoint, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL) == 0);
 static_assert(D24S8Transfer(kJoint, kJoint, VK_IMAGE_LAYOUT_UNDEFINED) == 0);
 using namespace renodx::addons::dlss5::temporal_backend::vulkan;
+constexpr VkImageMemoryBarrier2 kMemoryOnly{.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+    .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .subresourceRange = {.aspectMask = kJoint}};
+static_assert(NativeLayoutEvidenceIgnored(kMemoryOnly) && NativeLayoutProvenAspects(kMemoryOnly) == 0);
+constexpr VkImageMemoryBarrier2 kLayoutChange{.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+    .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .subresourceRange = {.aspectMask = kJoint}};
+static_assert(!NativeLayoutEvidenceIgnored(kLayoutChange) && NativeLayoutProvenAspects(kLayoutChange) == kJoint);
+constexpr VkImageMemoryBarrier kLegacySame{.oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+    .subresourceRange = {.aspectMask = kJoint}};
+static_assert(!NativeLayoutEvidenceIgnored(kLegacySame) && NativeLayoutProvenAspects(kLegacySame) == 0);
 constexpr D3D12_SUBRESOURCE_FOOTPRINT kD24Plane{DXGI_FORMAT_R32_TYPELESS, 7, 2, 1, 512};
 constexpr NativeGuidePlane kD24Input{.format = DXGI_FORMAT_R24G8_TYPELESS, .extent = {7, 2}, .row_bytes = 512};
 static_assert(NativeGuideTransferMatches(kD24Plane, DXGI_FORMAT_R24G8_TYPELESS, kD24Input));

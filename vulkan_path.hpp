@@ -1265,11 +1265,18 @@ inline void ObserveImageBarriers(VkCommandBuffer command_buffer, uint32_t count,
   ComputeShadow* const shadow = Shadow(found->second.list);
   if (shadow == nullptr) return;
   for (uint32_t i = 0; i < count; ++i) {
-    const uint64_t image = reinterpret_cast<uint64_t>(barriers[i].image);
+    const auto& barrier = barriers[i];
+    if (temporal_backend::vulkan::NativeLayoutEvidenceIgnored(barrier)) continue;
+    const uint64_t image = reinterpret_cast<uint64_t>(barrier.image);
     const auto desc = found->second.device->get_resource_desc({image});
     if (desc.type == reshade::api::resource_type::texture_2d
         && desc.texture.levels == 1 && desc.texture.depth_or_layers == 1) {
-      shadow->image_states[image] = {barriers[i].newLayout, barriers[i].subresourceRange.aspectMask};
+      const auto proven_aspects = temporal_backend::vulkan::NativeLayoutProvenAspects(barrier);
+      auto& state = shadow->image_states[image];
+      if (proven_aspects || state.layout != barrier.newLayout
+          || barrier.srcQueueFamilyIndex != barrier.dstQueueFamilyIndex) {
+        state = {barrier.newLayout, proven_aspects};
+      }
     }
   }
 }
