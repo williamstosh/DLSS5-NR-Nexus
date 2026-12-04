@@ -803,15 +803,16 @@ class Window {
   bool NeedsBaseHandoff(bool advancing_source = false) const noexcept {
     std::shared_lock lock(mutex_);
     if (staged_outputs_indeterminate_) return true;
-    if (!advancing_source || max_paced_interpolations_ == 1) return false;
     auto* presenter = StagedPresenter();
     if (presenter == nullptr) return false;
+    const bool missed_base = presenter->HasUnacceptedBase();
+    if (!missed_base && (!advancing_source || max_paced_interpolations_ == 1)) return false;
     if (const auto failure = presenter->Failure(); FAILED(failure)) {
       return SUCCEEDED(PhysicalDeviceFailure(failure));
     }
     // The SDK may return before the last callback. Once a new source is due,
     // an incomplete previous range cannot be allowed to absorb its callbacks.
-    return presenter->HasUnsettledOutputRange()
+    return missed_base || presenter->HasUnsettledOutputRange()
         || !presenter->HasWholeGroupCapacity(max_paced_interpolations_ + 1);
   }
   bool TryHandoffTo(standalone_xefg_output::SwapChain* replacement,
@@ -900,11 +901,7 @@ class Window {
       if (!pending_bases_.empty() && pending_bases_.back().delivery == standalone_xefg_output::BaseDelivery::PREPARING) {
         pending_bases_.pop_back();
       }
-      const auto submitted = presenter->SubmittedSequence();
-      while (!pending_bases_.empty() && pending_bases_.front().delivery == standalone_xefg_output::BaseDelivery::SDK
-             && pending_bases_.front().output_sequence <= submitted) {
-        pending_bases_.pop_front();
-      }
+      std::erase_if(pending_bases_, [](const auto& base) { return base.PhysicallyAccepted(); });
     }
     const UINT index = swapchain_->GetCurrentBackBufferIndex();
     if (index >= slots_.size()) return finish(E_FAIL, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
@@ -1517,6 +1514,9 @@ class Window {
         base.interval = interval;
         base.flags = flags;
         const auto final_sequence = expected_staged_outputs_ + outputs;
+        const auto& version = runtime_->fg_version;
+        const bool known_final_base = staged_multiframe || outputs == 1
+            || (outputs == 2 && version.major == 1 && version.minor == 3 && version.patch == 1);
         bool confirmed = false;
         if (!unconfirmed_retry && current_.present_status_valid && outputs != 0) {
           if (staged_multiframe) {
@@ -1525,18 +1525,15 @@ class Window {
             // until the physical writer has accepted that final sequence.
             if (outputs == 1 || full_staged_group) {
               confirmed = presenter->ConfirmOutputs(final_sequence, outputs,
-                  (can_pace && full_staged_group ? current_.present_id : 0));
+                  (can_pace && full_staged_group ? current_.present_id : 0), &base);
             }
           } else {
-            confirmed = presenter->ConfirmOutputs(final_sequence);
+            confirmed = presenter->ConfirmOutputs(final_sequence, 0, 0, known_final_base ? &base : nullptr);
           }
         }
         if (confirmed) {
           expected_staged_outputs_ = final_sequence;
-          const auto& version = runtime_->fg_version;
-          if (staged_multiframe || outputs == 1
-              || (outputs == 2 && version.major == 1 && version.minor == 3 && version.patch == 1)) {
-            base.output_sequence = final_sequence;
+          if (known_final_base) {
             base.delivery = BaseDelivery::SDK;
           } else {
             pending_bases_.pop_back();

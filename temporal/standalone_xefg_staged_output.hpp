@@ -12,6 +12,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <utility>
@@ -32,10 +33,14 @@ struct BaseFrame {
   ComPtr<ID3D12Fence> ready_fence;
   uint64_t ready_value = 0;
   uint64_t source_sequence = 0;
-  uint64_t output_sequence = 0;
+  std::shared_ptr<std::atomic_bool> physical_acceptance;
   BaseDelivery delivery = BaseDelivery::PREPARING;
   UINT interval = 0;
   UINT flags = 0;
+
+  bool PhysicallyAccepted() const noexcept {
+    return physical_acceptance != nullptr && physical_acceptance->load(std::memory_order_acquire);
+  }
 };
 
 // The SDK writes the virtual ring on its producer queue. The output worker

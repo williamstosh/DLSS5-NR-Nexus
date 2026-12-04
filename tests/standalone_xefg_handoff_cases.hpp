@@ -34,8 +34,10 @@ enum class Output { BASE, OLD_INTERPOLATION, OLD_SDK_BASE, NEW_INTERPOLATION, NE
 enum class PresentStatus { NORMAL, MISSING, ZERO };
 enum class OldCallbacks {
   BASE, INTERPOLATION_THEN_ASYNC_BASE, SYNCHRONOUS_FOUR, SATURATE_PACED_RING, STAGED_RETRY, CONFIGURED_GROUP,
+  BASE_ACKNOWLEDGEMENT,
 };
 enum class PendingInterpolation { PRODUCER_FENCE, PHYSICAL_BACKPRESSURE };
+constexpr UINT BASE_ACKNOWLEDGEMENT_INTERPOLATIONS = 2;
 
 template <typename Predicate>
 bool Await(Predicate test, std::chrono::milliseconds timeout = std::chrono::seconds(4)) {
@@ -112,6 +114,10 @@ struct Fixture : cases::Mock {
   OldCallbacks old_callbacks = OldCallbacks::BASE;
   bool backpressure_old_base = false;
   bool backpressure_old_interpolation = false;
+  bool old_base_occluded = false;  // Protected by output_mutex.
+  std::atomic_bool release_old_base_result{false};
+  std::atomic_bool recovered_base_occluded{false};
+  std::atomic_bool host_base_occluded{false};
   bool fault_injected = false;
   bool producer_ready_before_status = false;
   bool observed_enabled_status = false;
@@ -128,10 +134,14 @@ struct Fixture : cases::Mock {
 
   static Fixture& Get(Com* object) { return *static_cast<Fixture*>(object->mock); }
 
+  bool UsesConfiguredCallbacks() const {
+    return old_callbacks == OldCallbacks::CONFIGURED_GROUP || old_callbacks == OldCallbacks::BASE_ACKNOWLEDGEMENT;
+  }
+
   bool ReadSdkPixels() const {
     return injected_status != PresentStatus::NORMAL || backpressure_old_interpolation
         || old_callbacks == OldCallbacks::SYNCHRONOUS_FOUR || old_callbacks == OldCallbacks::SATURATE_PACED_RING
-        || old_callbacks == OldCallbacks::CONFIGURED_GROUP;
+        || UsesConfiguredCallbacks();
   }
 
   ~Fixture() {
@@ -157,7 +167,19 @@ struct Fixture : cases::Mock {
         return DXGI_ERROR_WAS_STILL_DRAWING;
       }
     }
+    if (old_callbacks == OldCallbacks::BASE_ACKNOWLEDGEMENT && output == Output::OLD_SDK_BASE && !old_base_occluded) {
+      old_base_occluded = true;
+      ++old_physical_attempts;
+      // Hold this mock receipt until the next old-generation group is queued.
+      if (!Await([&] { return release_old_base_result.load() || teardown.load(); })) return E_UNEXPECTED;
+      return DXGI_STATUS_OCCLUDED;
+    }
+    if (old_callbacks == OldCallbacks::BASE_ACKNOWLEDGEMENT && output == Output::BASE && old_base_occluded
+        && !recovered_base_occluded.exchange(true)) return DXGI_STATUS_OCCLUDED;
     const auto index = presented.load();
+    if (old_callbacks == OldCallbacks::BASE_ACKNOWLEDGEMENT && output == Output::BASE
+        && index == BASE_ACKNOWLEDGEMENT_INTERPOLATIONS + 3
+        && !host_base_occluded.exchange(true)) return DXGI_STATUS_OCCLUDED;
     if (old_callbacks == OldCallbacks::STAGED_RETRY && output == Output::BASE && index == 1) {
       retained_present_arguments.emplace_back(interval, flags);
       if (retained_present_arguments.size() == 1) return DXGI_ERROR_WAS_STILL_DRAWING;
@@ -327,12 +349,13 @@ struct Fixture : cases::Mock {
         return fixture.sdk_chain->Present(interval, flags);
       }
       const bool old_context = fixture.initializations == 1;
-      const bool configured_group = fixture.old_callbacks == OldCallbacks::CONFIGURED_GROUP;
-      if (configured_group || (old_context && (fixture.old_callbacks == OldCallbacks::SYNCHRONOUS_FOUR
-                                             || fixture.old_callbacks == OldCallbacks::SATURATE_PACED_RING))) {
-        const UINT interpolations = (configured_group ? fixture.sdk_interpolations : 3);
-        const auto interpolation = (configured_group ? Output::NEW_INTERPOLATION : Output::OLD_INTERPOLATION);
-        const auto base = (configured_group ? Output::NEW_SDK_BASE : Output::OLD_SDK_BASE);
+      const bool configured_callbacks = fixture.UsesConfiguredCallbacks();
+      if (configured_callbacks || (old_context && (fixture.old_callbacks == OldCallbacks::SYNCHRONOUS_FOUR
+                                                  || fixture.old_callbacks == OldCallbacks::SATURATE_PACED_RING))) {
+        const UINT interpolations = (configured_callbacks ? fixture.sdk_interpolations : 3);
+        const bool tag_old = (old_context && fixture.old_callbacks != OldCallbacks::CONFIGURED_GROUP);
+        const auto interpolation = (tag_old ? Output::OLD_INTERPOLATION : Output::NEW_INTERPOLATION);
+        const auto base = (tag_old ? Output::OLD_SDK_BASE : Output::NEW_SDK_BASE);
         for (UINT position = 0; position <= interpolations; ++position) {
           ComPtr<ID3D12Resource> target;
           if (const auto result = fixture.sdk_chain->GetBuffer(fixture.sdk_chain->GetCurrentBackBufferIndex(),
@@ -340,7 +363,7 @@ struct Fixture : cases::Mock {
               FAILED(result)) return result;
           if (const auto result = fixture.sdk_base_copy.Begin(fixture.graphics_device.Get()); FAILED(result)) return result;
           const bool is_base = position == interpolations;
-          const auto marker = (is_base ? fixture.app_sources : INTERPOLATION_MARKER + (configured_group ? position : 0));
+          const auto marker = (is_base ? fixture.app_sources : INTERPOLATION_MARKER + (configured_callbacks ? position : 0));
           fixture.sdk_base_copy.Paint(fixture.graphics_device.Get(), target.Get(),
                                       fixture.marker_rtv->GetCPUDescriptorHandleForHeapStart(), marker);
           if (const auto result = fixture.sdk_base_copy.Submit(fixture.generation_queue.Get()); FAILED(result)) return result;
@@ -348,6 +371,11 @@ struct Fixture : cases::Mock {
             return result;
           }
           ++fixture.synchronous_callbacks;
+        }
+        if (old_context && fixture.old_callbacks == OldCallbacks::BASE_ACKNOWLEDGEMENT && fixture.app_sources == 3) {
+          // Hold retirement after all snapshots were submitted, before Window signals its completion fence.
+          if (const auto result = fixture.generation_queue->Wait(fixture.block_old.Get(), 1); FAILED(result)) return result;
+          if (const auto result = fixture.generation_queue->Signal(fixture.old_progress.Get(), 1); FAILED(result)) return result;
         }
         fixture.old_proxy_result = S_OK;
         return S_OK;
@@ -455,7 +483,7 @@ struct Fixture : cases::Mock {
       }
       const bool interpolate = fixture.simulate_interpolation && fixture.enabled && !fixture.wants_reset;
       auto frames = (interpolate ? 2u : 1u);
-      if (fixture.old_callbacks == OldCallbacks::CONFIGURED_GROUP) {
+      if (fixture.UsesConfiguredCallbacks()) {
         frames = (interpolate ? fixture.sdk_interpolations + 1 : 1);
       } else if (fixture.initializations == 1 && fixture.synchronous_callbacks != 0) {
         frames = (fixture.old_callbacks == OldCallbacks::SATURATE_PACED_RING ? 4u : fixture.synchronous_callbacks);
@@ -516,12 +544,15 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   const bool staged_retry = (old_callbacks == OldCallbacks::STAGED_RETRY);
   const bool staged_4x = (staged_retry || old_callbacks == OldCallbacks::SATURATE_PACED_RING);
   const bool configured_group = (old_callbacks == OldCallbacks::CONFIGURED_GROUP);
-  if (staged_4x || configured_group) {
+  const bool base_acknowledgement = (old_callbacks == OldCallbacks::BASE_ACKNOWLEDGEMENT);
+  if (staged_4x || fixture.UsesConfiguredCallbacks()) {
     fixture.runtime->image_state = sdk::compatibility::State::ENABLED;
     fixture.runtime->compatibility_capacity = 5;
   }
   if (staged_4x) {
     fixture.requested = 3;
+  } else if (base_acknowledgement) {
+    fixture.requested = BASE_ACKNOWLEDGEMENT_INTERPOLATIONS;
   }
   Fixture::active = &fixture;
   const DXGI_SWAP_CHAIN_DESC1 description{.Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -615,6 +646,67 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
       fixture.readback_markers->Unmap(0, &no_writes);
       return ordered;
     };
+    if (base_acknowledgement) {
+      // A nonzero interval isolates physical acceptance from the software deadlines.
+      constexpr UINT interval = 1;
+      constexpr UINT interpolations = BASE_ACKNOWLEDGEMENT_INTERPOLATIONS;
+      constexpr UINT accepted_before_rollover = 1 + interpolations;  // B1, I2s.
+      constexpr UINT accepted_through_host = accepted_before_rollover + 3;  // B2, B3, B4.
+      const auto physical = owner->window->RetainPhysicalOutput();
+      const auto received = [&](UINT count) { return Await([&] { return fixture.presented.load() >= count; }); };
+      if (!check(physical != nullptr && present(interval) == S_OK && fixture.warmed_from_base && received(1)
+                     && drain_display(1) && verify_markers(0, 0, 1, Output::BASE, Output::UNEXPECTED),
+                 "per-base acknowledgement: B1 warms on the physical chain")) return 1;
+      if (!check(present(interval) == S_OK && fixture.scheduled_interpolation
+                     && fixture.synchronous_callbacks == interpolations + 1
+                     && Await([&] { return fixture.old_physical_attempts.load() == interpolations + 1; })
+                     && fixture.presented.load() == accepted_before_rollover,
+                 "per-base acknowledgement: the old SDK accepts B2 while its scripted physical result is held")) return 1;
+
+      // Confirm a later SDK range while B2 is still being submitted. B3 and its
+      // interpolations must not overtake B2 after the injected nonacceptance.
+      if (!check(present(interval) == S_OK && owner->next_present_id == 4 && fixture.scheduled_interpolation
+                     && fixture.synchronous_callbacks == 2 * (interpolations + 1),
+                 "per-base acknowledgement: the second old range is confirmed before the B2 result arrives")) return 1;
+      fixture.release_old_base_result.store(true);
+      auto* old_stage = owner->window->StagedPresenter();
+      if (!check(Await([&] { return old_stage->HasWholeGroupCapacity(3 * (interpolations + 1)); })
+                     && fixture.presented.load() == accepted_before_rollover,
+                 "per-base acknowledgement: the scripted nonacceptance of B2 prevents I3 and B3 from passing it")) {
+        std::printf("physical acceptances after the first two groups: expected=%u actual=%u\n",
+                    accepted_before_rollover, fixture.presented.load());
+        return 1;
+      }
+
+      auto* old_receiver = fixture.sdk_chain.Get();
+      if (!check(present(interval) == S_OK && owner->handoff->base_active && fixture.old_progress->GetCompletedValue() == 0
+                     && fixture.AdmitTagged(Output::OLD_INTERPOLATION, interval, 0, old_receiver) == DXGI_ERROR_INVALID_CALL
+                     && received(accepted_through_host),
+                 "per-base acknowledgement: ownership moves to host B while old retirement is held and late I is rejected")) return 1;
+      if (!check(SUCCEEDED(fixture.block_old->Signal(1)) && Await([&] {
+                     return owner->handoff->ready.load(std::memory_order_acquire)
+                         && !adapter::SelectBase(owner, {.interpolations = interpolations});
+                   }) && !owner->handoff->base_active && fixture.initializations == 2 && fixture.creations == 1
+                     && owner->window->RetainPhysicalOutput() == physical,
+                 "per-base acknowledgement: the replacement takes back the same physical chain")) return 1;
+
+      const auto before_warmup = fixture.presented.load();
+      if (!check(before_warmup == accepted_through_host && drain_display(4) && fixture.recovered_base_occluded.load()
+                     && fixture.host_base_occluded.load()
+                     && verify_markers(accepted_before_rollover, 0, 2, Output::BASE, Output::UNEXPECTED)
+                     && verify_markers(accepted_before_rollover + 1, 0, 3, Output::BASE, Output::UNEXPECTED)
+                     && verify_markers(accepted_before_rollover + 2, 0, 4, Output::BASE, Output::UNEXPECTED),
+                 "per-base acknowledgement: host retries both B2 and B4 and submits B2, B3 and B4 once in source order")) return 1;
+      if (!check(present(interval) == S_OK && fixture.warmed_from_base && received(before_warmup + 1)
+                     && drain_display(5) && verify_markers(before_warmup, 0, 5, Output::BASE, Output::UNEXPECTED),
+                 "per-base acknowledgement: the replacement warms with B5")) return 1;
+      const auto after_new_group = before_warmup + 2 + interpolations;
+      check(present(interval) == S_OK && fixture.scheduled_interpolation && received(after_new_group)
+                && drain_display(6) && fixture.presented.load() == after_new_group && fixture.accepted_app_submissions == 6
+                && verify_markers(before_warmup + 1, interpolations, 6, Output::NEW_SDK_BASE, Output::NEW_INTERPOLATION),
+            "per-base acknowledgement: the replacement delivers its own I and B");
+      return failures == 0 ? 0 : 1;
+    }
     if (configured_group) {
       const auto physical = owner->window->RetainPhysicalOutput();
       if (!check(physical != nullptr && physical->Chain() == fixture.proxy.As<IDXGISwapChain4>(),
@@ -1624,6 +1716,7 @@ inline int Run() {
   const int confirmation_capacity = RunCase(true, PresentStatus::NORMAL, OldCallbacks::SYNCHRONOUS_FOUR);
   const int snapshot_saturation = RunCase(true, PresentStatus::NORMAL, OldCallbacks::SATURATE_PACED_RING);
   const int staged_retry = RunCase(true, PresentStatus::NORMAL, OldCallbacks::STAGED_RETRY);
+  const int base_acknowledgement = RunCase(true, PresentStatus::NORMAL, OldCallbacks::BASE_ACKNOWLEDGEMENT);
   const int hot_multiplier = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP);
   const int paced_3x = RunPacedReceptionCase(3, 2);
   const int paced_4x = RunPacedReceptionCase(4, 3);
@@ -1658,12 +1751,15 @@ inline int Run() {
   if (hot_multiplier == 0) {
     std::puts("PASS staged DX12 2x through 6x hot multiplier evidence=WARP+MOCK");
   }
+  if (base_acknowledgement == 0) {
+    std::puts("PASS staged DX12 per-base physical acknowledgement evidence=WARP+MOCK");
+  }
   if (snapshot_saturation_6x == 0) {
     std::puts("PASS staged DX12 6x snapshot FIFO saturation evidence=WARP+MOCK");
   }
   return (capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
           && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0
-          && snapshot_saturation_6x == 0 && hot_multiplier == 0 && paced_3x == 0 && paced_4x == 0
+          && snapshot_saturation_6x == 0 && hot_multiplier == 0 && base_acknowledgement == 0 && paced_3x == 0 && paced_4x == 0
           && snapshot_deadline == 0 && early_guides == 0 && dx11_copy_order ? 0 : 1);
 }
 }  // namespace standalone_xefg_handoff_cases

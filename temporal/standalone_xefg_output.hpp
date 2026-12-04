@@ -457,7 +457,7 @@ class SwapChain final : public IDXGISwapChain4 {
     if (!present.owns_lock()) return false;
     std::unique_lock work(work_mutex_, std::try_to_lock);
     if (!work.owns_lock() || pending_ != 0 || !recovered_bases_.empty() || presenting_
-        || sequence_ != expected_outputs) return false;
+        || sequence_ != expected_outputs || FAILED(Failure())) return false;
     // Submitted copies remain ordered on the retained display queue, and
     // each receiver keeps its own storage alive through its copy fence.
     return timing_->physical_->ChangeWriter(this, next);
@@ -515,14 +515,28 @@ class SwapChain final : public IDXGISwapChain4 {
     return sequence_;
   }
 
-  bool ConfirmOutputs(uint64_t sequence, UINT outputs = 0, uint32_t source_id = 0) noexcept {
+  bool ConfirmOutputs(uint64_t sequence, UINT outputs = 0, uint32_t source_id = 0,
+                      BaseFrame* final_base = nullptr) noexcept {
     {
       std::unique_lock lock(work_mutex_);
       if (discard_unconfirmed_.load(std::memory_order_acquire) || !confirmed_sequence_.has_value()
           || sequence < *confirmed_sequence_) return false;
-      if (timing_->snapshot_count_ != 0 && outputs != 0) {
+      const bool snapshot_batch = timing_->snapshot_count_ != 0 && outputs != 0;
+      if (snapshot_batch) {
         if (outputs > timing_->snapshot_group_size_ || sequence - *confirmed_sequence_ != outputs || sequence_ > sequence
             || confirmation_count_ == confirmations_.size()) return false;
+      }
+      if (final_base != nullptr) {
+        if (sequence == *confirmed_sequence_) return false;
+        try {
+          auto accepted = std::make_shared<std::atomic_bool>(false);
+          confirmed_bases_.push_back({sequence, accepted});
+          final_base->physical_acceptance = std::move(accepted);
+        } catch (const std::bad_alloc&) {
+          return false;
+        }
+      }
+      if (snapshot_batch) {
         const auto tail = (confirmation_head_ + confirmation_count_) % confirmations_.size();
         confirmations_[tail] = timing_->ConfirmedBatch(*confirmed_sequence_ + 1, outputs, source_id);
         ++confirmation_count_;
@@ -539,6 +553,8 @@ class SwapChain final : public IDXGISwapChain4 {
   }
 
   bool HasRejectedOutput() const noexcept { return discard_unconfirmed_.load(std::memory_order_acquire); }
+
+  bool HasUnacceptedBase() const noexcept { return missed_base_.load(std::memory_order_acquire); }
 
   bool HasWholeGroupCapacity(UINT outputs) noexcept {
     std::unique_lock lock(work_mutex_);
@@ -569,10 +585,7 @@ class SwapChain final : public IDXGISwapChain4 {
       // The old worker and its staged resources can retire on their own queues.
       auto submission = output->LockSubmission();
       if (!output->ChangeWriter(this, next)) return false;
-      while (!bases->empty() && bases->front().delivery == BaseDelivery::SDK
-             && bases->front().output_sequence <= SubmittedSequence()) {
-        bases->pop_front();
-      }
+      std::erase_if(*bases, [](const BaseFrame& base) { return base.PhysicallyAccepted(); });
       // The pending retry has no accepted output. Keep it with the caller;
       // the worker inherits only bases from accepted application presents.
       if (retry != nullptr) {
@@ -891,6 +904,20 @@ class SwapChain final : public IDXGISwapChain4 {
     bool display_paced = false;
   };
 
+  struct BaseOutputReceipt {
+    uint64_t sequence;
+    std::shared_ptr<std::atomic_bool> accepted;
+  };
+
+  std::shared_ptr<std::atomic_bool> TakeBaseReceiptLocked(uint64_t sequence) noexcept {
+    while (!confirmed_bases_.empty() && confirmed_bases_.front().sequence <= sequence) {
+      auto receipt = std::move(confirmed_bases_.front());
+      confirmed_bases_.pop_front();
+      if (receipt.sequence == sequence) return std::move(receipt.accepted);
+    }
+    return {};
+  }
+
   // A retry can see the same backbuffer after physical backpressure. Reuse
   // the already submitted copy so each poll does not restart GPU work.
   struct RetainedCopy {
@@ -1087,10 +1114,12 @@ class SwapChain final : public IDXGISwapChain4 {
     ConfirmedOutputPacing confirmed_pacing;
     auto* output = timing_->physical_.get();
     const bool managed = output != nullptr && output->ManagedHandoff();
+    const bool host_base_lane = managed && !timing_->foreground_writer_;
     for (;;) {
       Output item;
       BaseFrame recovered;
       ConfirmedOutputPacing::Batch confirmed_batch;
+      std::shared_ptr<std::atomic_bool> base_acceptance;
       {
         std::unique_lock lock(work_mutex_);
         work_changed_.wait(lock, [this] { return pending_ != 0 || !recovered_bases_.empty() || stopping_; });
@@ -1110,8 +1139,9 @@ class SwapChain final : public IDXGISwapChain4 {
         presenting_ = true;
       }
       auto result = timing_->Failure();
+      if (result == S_OK && item.snapshot.has_value() && HasUnacceptedBase()) result = S_FALSE;
       unsigned confirmed_position = 0;
-      if (item.snapshot.has_value() && SUCCEEDED(result)) {
+      if (item.snapshot.has_value() && result == S_OK) {
         std::unique_lock lock(work_mutex_);
         const auto confirmed = [&] { return !confirmed_sequence_.has_value() || item.sequence <= *confirmed_sequence_; };
         waiting_for_confirmation_ = !confirmed();
@@ -1119,14 +1149,17 @@ class SwapChain final : public IDXGISwapChain4 {
         waiting_for_confirmation_ = false;
         if (!confirmed() || stopping_) {
           result = S_FALSE;
-        } else if (confirmation_count_ != 0) {
-          const auto& batch = confirmations_[confirmation_head_];
-          if (item.sequence >= batch.first && item.sequence - batch.first < batch.outputs) {
-            confirmed_batch = batch;
-            confirmed_position = static_cast<unsigned>(item.sequence - batch.first);
-            if (confirmed_position + 1 == batch.outputs) {
-              confirmation_head_ = (confirmation_head_ + 1) % confirmations_.size();
-              --confirmation_count_;
+        } else {
+          base_acceptance = TakeBaseReceiptLocked(item.sequence);
+          if (confirmation_count_ != 0) {
+            const auto& batch = confirmations_[confirmation_head_];
+            if (item.sequence >= batch.first && item.sequence - batch.first < batch.outputs) {
+              confirmed_batch = batch;
+              confirmed_position = static_cast<unsigned>(item.sequence - batch.first);
+              if (confirmed_position + 1 == batch.outputs) {
+                confirmation_head_ = (confirmation_head_ + 1) % confirmations_.size();
+                --confirmation_count_;
+              }
             }
           }
         }
@@ -1226,7 +1259,8 @@ class SwapChain final : public IDXGISwapChain4 {
         waiting_for_confirmation_ = !confirmed();
         work_changed_.wait(lock, [&] { return stopping_ || confirmed() || discard_unconfirmed_; });
         waiting_for_confirmation_ = false;
-        if (confirmed()) {
+        if (confirmed() && !HasUnacceptedBase()) {
+          base_acceptance = TakeBaseReceiptLocked(item.sequence);
           can_pace = !stopping_ && !capacity_pressure_ && !item.display_paced && timing_->BeginRelease(item.arrival);
         } else {
           result = S_FALSE;
@@ -1251,6 +1285,7 @@ class SwapChain final : public IDXGISwapChain4 {
       auto entry = OutputQpc();
       bool issued = false;
       bool backpressured = false;
+      bool rejected_host_base = false;
       if (result == S_OK) {
         const DXGI_PRESENT_PARAMETERS damage{
             .DirtyRectsCount = static_cast<UINT>(item.dirty_rects.size()),
@@ -1261,7 +1296,9 @@ class SwapChain final : public IDXGISwapChain4 {
         // Retry actual DXGI backpressure here, outside the ownership lock.
         // Closing an old lane must be able to cancel its unaccepted Present.
         const UINT flags = physical_flags | (managed ? DXGI_PRESENT_DO_NOT_WAIT : 0u);
+        bool retried_status = false;
         for (;;) {
+          bool retry_status = false;
           {
             auto submission = (output != nullptr ? output->LockSubmission() : std::unique_lock<std::shared_mutex>{});
             if ((output != nullptr && !output->CanPresent(this))
@@ -1285,18 +1322,38 @@ class SwapChain final : public IDXGISwapChain4 {
                                     : physical_->Present(item.interval, flags));
             if (result == S_OK && item.sequence != 0) {
               submitted_sequence_.store(item.sequence, std::memory_order_release);
+              if (base_acceptance != nullptr) base_acceptance->store(true, std::memory_order_release);
+            }
+            if (host_base_lane && result != S_OK && SUCCEEDED(result)) {
+              // A status without an accepted flip can be retried on the same
+              // buffer. An unexpected repeated status ends this writer before
+              // it can deliver a younger B or hand back an incomplete range.
+              retry_status = !retried_status && physical_->GetCurrentBackBufferIndex() == transfer.destination_index;
+              rejected_host_base = !retry_status;
             }
           }
-          if (result != DXGI_ERROR_WAS_STILL_DRAWING) break;
-          backpressured = true;
-          if (!managed) break;
-          Sleep(1);
+          if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
+            backpressured = true;
+            if (!managed) break;
+            Sleep(1);
+          } else if (retry_status) {
+            retried_status = true;
+            Sleep(1);
+          } else {
+            break;
+          }
         }
       }
       [[maybe_unused]] const auto returned = OutputQpc();
-      if (FAILED(result)) {
-        staged_.Fail(result);
-        timing_->Fail(result);
+      if (base_acceptance != nullptr && result != S_OK) {
+        // A later I or B must not overtake this source. RetireTo can recover
+        // the unaccepted B from its ingress image on the original chain.
+        missed_base_.store(true, std::memory_order_release);
+      }
+      const auto failure = (rejected_host_base ? E_UNEXPECTED : result);
+      if (FAILED(failure)) {
+        staged_.Fail(failure);
+        timing_->Fail(failure);
       }
       if (item.snapshot.has_value()) {
         staged_.ReleaseSnapshot(*item.snapshot, transfer.fence_value);
@@ -1378,6 +1435,7 @@ class SwapChain final : public IDXGISwapChain4 {
   RetainedCopy retained_copy_;  // Protected by the exclusive present lock.
   std::array<Output, std::max<UINT>(DXGI_MAX_SWAP_CHAIN_BUFFERS, StagedOutput::SNAPSHOT_CAPACITY)> jobs_;
   std::array<ConfirmedOutputPacing::Batch, DXGI_MAX_SWAP_CHAIN_BUFFERS> confirmations_{};
+  std::deque<BaseOutputReceipt> confirmed_bases_;
   std::deque<BaseFrame> recovered_bases_;
   std::thread worker_;
   size_t head_ = 0;
@@ -1393,6 +1451,7 @@ class SwapChain final : public IDXGISwapChain4 {
   uint64_t copy_order_display_signal_value_ = 0;
   std::optional<uint64_t> confirmed_sequence_;
   std::atomic_uint64_t submitted_sequence_ = 0;
+  std::atomic_bool missed_base_ = false;
   std::atomic<ULONG> references_{1};
   std::atomic_uint64_t epoch_{1};
   UINT chain_flags_ = 0;
