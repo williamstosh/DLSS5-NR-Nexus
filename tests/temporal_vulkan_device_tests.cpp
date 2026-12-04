@@ -16,6 +16,7 @@
 #include "../temporal/vk_device.hpp"
 #include "../temporal/vk_interop.hpp"
 #include "../temporal/vk_native_depth_layout.hpp"
+#include "../temporal/vk_native_render_pass_depth.hpp"
 #include "../temporal/vk_native_guides.hpp"
 
 namespace {
@@ -41,6 +42,18 @@ constexpr VkImageMemoryBarrier kLegacySame{.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
     .subresourceRange = {.aspectMask = kJoint}};
 static_assert(!NativeLayoutEvidenceIgnored(kLegacySame) && NativeLayoutProvenAspects(kLegacySame) == 0);
+constexpr VkImageSubresourceRange kNativeD24Range{kJoint, 0, 1, 0, 1};
+constexpr VkImageSubresourceRange kNativeDepthOnly{kDepth, 0, 1, 0, 1};
+constexpr VkImageSubresourceRange kNativeWrongMip{kJoint, 1, 1, 0, 1};
+constexpr auto kNativeD24 = VK_FORMAT_D24_UNORM_S8_UINT;
+constexpr auto kNativeFinal = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+static_assert(NativeDepthAttachmentFinal(kNativeD24, kNativeD24, kNativeFinal, kNativeD24Range, false, true).layout == kNativeFinal);
+static_assert(!NativeDepthAttachmentFinal(kNativeD24, kNativeD24, kNativeFinal, kNativeDepthOnly, false, true));
+static_assert(!NativeDepthAttachmentFinal(kNativeD24, kNativeD24, kNativeFinal, kNativeD24Range, true, true));
+static_assert(!NativeDepthAttachmentFinal(kNativeD24, kNativeD24, kNativeFinal, kNativeD24Range, false, false));
+static_assert(!NativeDepthAttachmentFinal(kNativeD24, kNativeD24, VK_IMAGE_LAYOUT_UNDEFINED, kNativeD24Range, false, true));
+static_assert(!NativeDepthAttachmentFinal(kNativeD24, kNativeD24, kNativeFinal, kNativeWrongMip, false, true));
+static_assert(!NativeDepthAttachmentFinal(kNativeD24, VK_FORMAT_D32_SFLOAT, kNativeFinal, kNativeD24Range, false, true));
 constexpr D3D12_SUBRESOURCE_FOOTPRINT kD24Plane{DXGI_FORMAT_R32_TYPELESS, 7, 2, 1, 512};
 constexpr NativeGuidePlane kD24Input{.format = DXGI_FORMAT_R24G8_TYPELESS, .extent = {7, 2}, .row_bytes = 512};
 static_assert(NativeGuideTransferMatches(kD24Plane, DXGI_FORMAT_R24G8_TYPELESS, kD24Input));

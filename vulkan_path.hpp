@@ -47,6 +47,7 @@
 #include "temporal/vk_generator.hpp"
 #include "temporal/vk_present_extensions.hpp"
 #include "temporal/vk_native_depth_layout.hpp"
+#include "temporal/vk_native_render_pass_depth.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -771,6 +772,9 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
       "vkCmdBeginRenderPass",
       "vkCmdBeginRenderPass2",
       "vkCmdBeginRenderPass2KHR",
+      "vkCmdEndRenderPass",
+      "vkCmdEndRenderPass2",
+      "vkCmdEndRenderPass2KHR",
       "vkCmdPipelineBarrier",
       "vkCmdPipelineBarrier2",
       "vkCmdPipelineBarrier2KHR"}) {
@@ -1242,6 +1246,7 @@ struct __declspec(uuid("6a3f1e52-8c1d-4b7e-9f2a-5d0c3b4e7a91")) ComputeShadow {
     VkImageAspectFlags aspects;
   };
   std::unordered_map<uint64_t, ImageState> image_states;
+  temporal_backend::vulkan::NativeDepthPassState native_depth_pass;
 };
 
 // Observe every Vulkan device before the first evaluate selects NR's owner,
@@ -1252,6 +1257,53 @@ inline ComputeShadow* Shadow(reshade::api::command_list* cmd_list) {
   return shadow != nullptr ? shadow : cmd_list->create_private_data<ComputeShadow>();
 }
 
+
+inline void BeginNativeDepthPass(VkCommandBuffer commands, const VkRenderPassBeginInfo& info,
+                                        VkRenderPass original) try {
+  std::shared_lock lists(command_lists_mutex);
+  const auto found=command_lists.find(commands);
+  if(found==command_lists.end()) return;
+  if(auto* sh=Shadow(found->second.list)) {
+    sh->native_depth_pass.Reset();
+    const auto dev=reinterpret_cast<VkDevice>(found->second.device->get_native());
+    std::shared_lock meta(native_depth_pass.mutex);
+    const auto pass=native_depth_pass.passes.find({dev,original});
+    if(pass==native_depth_pass.passes.end()) return;
+    std::span<const VkImageView> attachments;
+    if(auto fb=native_depth_pass.buffers.find({dev,info.framebuffer});fb!=native_depth_pass.buffers.end()) {
+      attachments=fb->second;
+    } else {
+      for(auto* next=static_cast<const VkBaseInStructure*>(info.pNext);next;next=next->pNext) {
+        if(next->sType!=VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO) continue;
+        const auto* images=reinterpret_cast<const VkRenderPassAttachmentBeginInfo*>(next);
+        if (images->pAttachments) attachments={images->pAttachments,images->attachmentCount};
+        break;
+      }
+    }
+    for (const auto& a:pass->second) {
+      if(a.index>=attachments.size()) continue;
+      const auto view=native_depth_pass.views.find({dev,attachments[a.index]});
+      if(view==native_depth_pass.views.end()) continue;
+      const auto& v=view->second;
+      const auto address=reinterpret_cast<uint64_t>(v.image);
+      sh->image_states.erase(address);
+      const auto desc=found->second.device->get_resource_desc({address});
+      const auto final=temporal_backend::vulkan::NativeDepthAttachmentFinal(a.format,v.format,a.final_layout,v.range,
+          a.separate_stencil,desc.type==reshade::api::resource_type::texture_2d &&
+                             desc.texture.levels==1 && desc.texture.depth_or_layers==1);
+      sh->native_depth_pass.Begin(v.image, final);
+    }
+  }
+} catch (...) {
+}
+inline void EndNativeDepthPass(VkCommandBuffer commands) {
+  std::shared_lock lock(command_lists_mutex);
+  const auto found=command_lists.find(commands);
+  if(found==command_lists.end()) return;
+  if(auto* sh=found->second.list->get_private_data<ComputeShadow>()) {
+    sh->native_depth_pass.End();
+  }
+}
 // ReShade collapses unknown native layouts (including READ_ONLY_OPTIMAL)
 // to `general`. Observe native barriers instead so GENERAL is evidence,
 // not a lossy enum conversion. Single-subresource images keep exact state;
@@ -1268,6 +1320,7 @@ inline void ObserveImageBarriers(VkCommandBuffer command_buffer, uint32_t count,
     const auto& barrier = barriers[i];
     if (temporal_backend::vulkan::NativeLayoutEvidenceIgnored(barrier)) continue;
     const uint64_t image = reinterpret_cast<uint64_t>(barrier.image);
+    shadow->native_depth_pass.Invalidate(barrier.image);
     const auto desc = found->second.device->get_resource_desc({image});
     if (desc.type == reshade::api::resource_type::texture_2d
         && desc.texture.levels == 1 && desc.texture.depth_or_layers == 1) {
@@ -1428,6 +1481,7 @@ inline void OnExecuteSecondaryImageStates(reshade::api::command_list* cmd_list,
                                            reshade::api::command_list* secondary) {
   ComputeShadow* const primary = Shadow(cmd_list);
   if (primary == nullptr) return;
+  primary->native_depth_pass.ended = {};
   const ComputeShadow* const recorded = secondary->get_private_data<ComputeShadow>();
   if (recorded == nullptr) return;
   for (const auto& [image, state] : recorded->image_states) primary->image_states[image] = state;
@@ -1446,6 +1500,9 @@ inline void OnBeginTrackedRenderPass(
     const reshade::api::render_pass_render_target_desc*,
     const reshade::api::render_pass_depth_stencil_desc*) {
   OnEndTrackedRenderPass(cmd_list);
+  if (auto* shadow=cmd_list->get_private_data<ComputeShadow>()) {
+    shadow->native_depth_pass.Reset();
+  }
 }
 
 // ReShade's sampled descriptors declare SHADER_READ_ONLY_OPTIMAL. A
@@ -2012,6 +2069,7 @@ inline void OnResetCommandList(reshade::api::command_list* cmd_list) {
     shadow->constants.clear();
     shadow->overflow = false;
     shadow->image_states.clear();
+    shadow->native_depth_pass.Reset();
   }
   std::unique_lock lock(command_lists_mutex);
   command_lists[reinterpret_cast<VkCommandBuffer>(cmd_list->get_native())] = {

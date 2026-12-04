@@ -100,9 +100,17 @@ inline uint32_t RecordNativePresentGuides(
     const reshade::api::resource image{reinterpret_cast<uint64_t>(input->Image)};
     const auto usage = api->get_resource_desc(image).usage;
     if ((usage & resource_usage::copy_source) == 0) return vulkan_backend::NativeGuidePlane{};
-    const auto state = shadow->image_states.find(image.handle);
-    if (state == shadow->image_states.end() || state->second.layout == VK_IMAGE_LAYOUT_UNDEFINED
-        || state->second.layout == VK_IMAGE_LAYOUT_PREINITIALIZED) return vulkan_backend::NativeGuidePlane{};
+    std::optional<ComputeShadow::ImageState> state;
+    if (const auto explicit_state=shadow->image_states.find(image.handle); explicit_state!=shadow->image_states.end()) {
+      state = explicit_state->second;
+    } else if (index==1 && input->Format==VK_FORMAT_D24_UNORM_S8_UINT) {
+      const auto& final = shadow->native_depth_pass.ended;
+      if (final.image == input->Image) {
+        state = ComputeShadow::ImageState{final.state.layout, final.state.aspects};
+      }
+    }
+    if (!state || state->layout==VK_IMAGE_LAYOUT_UNDEFINED || state->layout==VK_IMAGE_LAYOUT_PREINITIALIZED)
+      return vulkan_backend::NativeGuidePlane{};
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     uint32_t bytes = 0;
     VkImageAspectFlags copy_aspects = subresource.aspectMask;
@@ -116,7 +124,7 @@ inline uint32_t RecordNativePresentGuides(
       }
     } else if (index == 1 && input->Format == VK_FORMAT_D24_UNORM_S8_UINT) {
       const auto packed = vulkan_backend::D24S8Transfer(
-          subresource.aspectMask, state->second.aspects, state->second.layout);
+          subresource.aspectMask, state->aspects, state->layout);
       if (!packed) return vulkan_backend::NativeGuidePlane{};
       copy_aspects = packed;
       format = DXGI_FORMAT_R24G8_TYPELESS;
@@ -157,7 +165,7 @@ inline uint32_t RecordNativePresentGuides(
     const auto buffer = reinterpret_cast<VkBuffer>(memory.handle);
     VkImageMemoryBarrier transition{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-        .oldLayout = state->second.layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .oldLayout = state->layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = input->Image, .subresourceRange = transition_range};
     const VkBufferMemoryBarrier writable{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,

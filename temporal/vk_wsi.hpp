@@ -251,10 +251,12 @@ inline std::shared_ptr<NativeWsiDevice> NativeWsiDeviceFor(VkQueue queue) {
   return (found != native_wsi_queues.end() ? found->second : nullptr);
 }
 
+inline void ForgetNativeDepthDevice(VkDevice device);
 inline void ReleaseNativeWsiDevice(VkDevice device, const std::shared_ptr<NativeWsiDevice>& owner) {
   std::unique_lock lock(native_wsi_mutex);
   std::erase_if(native_wsi_queues, [&](const auto& entry) { return entry.second == owner; });
   native_wsi_devices.erase(device);
+  ForgetNativeDepthDevice(device);
   if (!native_wsi_devices.empty()) return;
   // ReShade unloads its add-ons before calling the last native DestroyDevice.
   // Don't leave a cached driver entry jumping to an unloaded NR-only addon.
@@ -616,6 +618,18 @@ inline void* NativeWsiCallback(const char* name, size_t slot, std::index_sequenc
   }
   if (std::strcmp(name, "vkDestroyImageView") == 0) {
     const void* entries[]{reinterpret_cast<const void*>(&HookedNativeDestroyImageView<Slots>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkCmdEndRenderPass") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeEndDepthPass<Slots>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkCmdEndRenderPass2") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeEndDepthPass2<Slots,false>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkCmdEndRenderPass2KHR") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeEndDepthPass2<Slots,true>)...};
     return const_cast<void*>(entries[slot]);
   }
   if (std::strcmp(name, "vkCmdBeginRenderPass") == 0) {
