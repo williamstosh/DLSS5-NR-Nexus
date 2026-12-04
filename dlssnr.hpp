@@ -25063,8 +25063,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
   if (!enabled.load()) {
     if (source_scope.owner && handle != nullptr && parameters != nullptr
         && (native_dlaa_enabled.load(std::memory_order_relaxed) != 0
-            || (standalone_xefg_frontend.load(std::memory_order_acquire) != 0
-                && independent_fg_enabled.load(std::memory_order_relaxed) != 0))) {
+            || independent_fg_enabled.load(std::memory_order_relaxed) != 0)) {
       RuntimeLock lock(runtime_mutex);
       if (CreatedSrHandle(handle)) {
         evaluate_chain.ngx_owned = true;
@@ -25431,8 +25430,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
   if (!enabled.load()) {
     if (source_scope.owner && handle != nullptr && parameters != nullptr
         && (native_dlaa_enabled.load(std::memory_order_relaxed) != 0
-            || (standalone_xefg_frontend.load(std::memory_order_acquire) != 0
-                && independent_fg_enabled.load(std::memory_order_relaxed) != 0))) {
+            || independent_fg_enabled.load(std::memory_order_relaxed) != 0)) {
       RuntimeLock lock(runtime_mutex);
       if (CreatedSrHandle(handle)) {
         evaluate_chain.ngx_owned = true;

@@ -501,11 +501,12 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
   bool capture_pre_effects = false;
   bool camera_hooks_ready = api != reshade::api::device_api::d3d12;
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> dx12_guide_queue;
-  if (api == reshade::api::device_api::d3d12 && own_window && requested && installed_engine == 1) {
+  if (api == reshade::api::device_api::d3d12 && own_window && requested) {
     auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
     renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
-    camera_hooks_ready = InstallQueueCompletionHooks(native_queue);
-    if (camera_hooks_ready && application_identity.buffer_generation != 0 && TracksNativeGuideQueue(native_queue)) {
+      const bool guide_hooks_ready = InstallQueueCompletionHooks(native_queue);
+      camera_hooks_ready = installed_engine == 1 && guide_hooks_ready;
+    if (guide_hooks_ready && application_identity.buffer_generation != 0 && TracksNativeGuideQueue(native_queue)) {
       dx12_guide_queue = native_queue;
     }
   }

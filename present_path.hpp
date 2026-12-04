@@ -2360,7 +2360,6 @@ inline void ObserveStandaloneSceneWrite(ID3D12GraphicsCommandList* list, ID3D12R
                                          const PresentGuideSet* exact_producer = nullptr) {
   if (destination == nullptr || SuppressCommandStateObservation()
       || independent_fg_enabled.load(std::memory_order_relaxed) == 0
-      || standalone_xefg_frontend.load(std::memory_order_acquire) == 0
       || temporal_backend::IsCameraNeutralCommandsDx12(list)) return;
   const auto resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(destination));
   if (resource == 0) return;
@@ -2370,8 +2369,11 @@ inline void ObserveStandaloneSceneWrite(ID3D12GraphicsCommandList* list, ID3D12R
   if (!HoldingRuntimeLock()) {
     lock.emplace(runtime_mutex);
   }
-  const auto frontend = standalone_xefg_frontend.load(std::memory_order_acquire);
-  if (output != output_framerate::MatchNativeSwapchain(frontend)) return;
+  const auto owner = output_framerate::MatchPresentColorOwner(output, resource);
+  if (!owner) return;
+  const auto stream = present_streams.find(reinterpret_cast<const void*>(owner.swapchain));
+  if (stream == present_streams.end() || !stream->second.temporal_fg_owner
+      || stream->second.application_output != output || stream->second.standalone_dx12_queue == nullptr) return;
   const auto generation = AdaptiveResourceGeneration(destination);
   auto recording = submission::ObserveRecording(list);
   if (generation == 0 || recording == nullptr) return;
@@ -2387,9 +2389,6 @@ inline void ObserveStandaloneSceneWrite(ID3D12GraphicsCommandList* list, ID3D12R
   };
   submission::TrackUse(list, observed.recording.get());
   enroll(&standalone_scene_writes);
-  const auto stream = std::ranges::find_if(present_streams, [frontend](const auto& entry) {
-    return entry.second.temporal_frontend == frontend;
-  });
   for (auto& capture : present_guide_sets) {
     const auto& copy = capture.native_copy_tail;
     const auto scene_resource = (copy.copied ? copy.destination : capture.sr_source.resource);
@@ -2397,7 +2396,7 @@ inline void ObserveStandaloneSceneWrite(ID3D12GraphicsCommandList* list, ID3D12R
     if (!capture.observes_scene_writes || capture.d3d11 || capture.sr_recording == nullptr
         || &capture == exact_producer || capture.output != output || scene_resource != resource
         || scene_generation != generation
-        || (stream != present_streams.end() && capture.captured_ns <= stream->second.standalone_source_begin_ns)) continue;
+        || capture.captured_ns <= stream->second.standalone_source_begin_ns) continue;
     std::erase_if(capture.scene_writes, [](const auto& write) {
       return write.recording->closed.load() && !write.recording->submitted.load();
     });
@@ -2442,7 +2441,8 @@ inline void RegisterPresentGuideRead(PresentGuideSet* capture, ID3D12GraphicsCom
   if (FAILED(native_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&read->allocator)))
       || FAILED(native_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, read->allocator.Get(),
           nullptr, IID_PPV_ARGS(&read->reader)))
-      || !copy_guide(read->motion_clone.Get(), read->motion.GetAddressOf())
+      || (read->motion_clone == nullptr && read->depth_clone == nullptr)
+      || (read->motion_clone != nullptr && !copy_guide(read->motion_clone.Get(), read->motion.GetAddressOf()))
       || (read->depth_clone != nullptr && !copy_guide(read->depth_clone.Get(), read->depth.GetAddressOf()))
       || FAILED(read->reader->Close())) return;
   if (submission::RegisterGuideRead(*capture->sr_recording, read)) {
@@ -2470,23 +2470,38 @@ inline void CapturePresentGuides(
   const bool dlaa_admitted = identified_sr && native_dlaa_enabled.load(std::memory_order_relaxed) != 0
       && capture_output && output_framerate::FindPresentColorOwnerForRoute(capture_output)
       && queue_tracking_active.load(std::memory_order_relaxed) && command_list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT;
-  const auto frontend = standalone_xefg_frontend.load(std::memory_order_acquire);
-  const bool observe_standalone = identified_sr && frontend != 0 && independent_fg_enabled.load(std::memory_order_relaxed) != 0
+  const bool observe_standalone = identified_sr && independent_fg_enabled.load(std::memory_order_relaxed) != 0
       && queue_tracking_active.load(std::memory_order_relaxed)
       && command_list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT;
-  const auto owner = (observe_standalone ? output_framerate::MatchNativeSwapchain(frontend)
-                                         : output_framerate::OutputIdentity{});
+  output_framerate::OutputIdentity owner;
+  const PresentStream* owner_stream = nullptr;
+  if (observe_standalone) {
+    const auto device = reinterpret_cast<uintptr_t>(source->second.source_device12_identity.Get());
+    for (const auto& [_, stream] : present_streams) {
+      if (!stream.temporal_fg_owner || stream.temporal_frontend == 0 || stream.standalone_dx12_queue == nullptr
+          || stream.standalone_dx12_buffer_generation == 0 || stream.application_output.device != device
+          || (capture_output && capture_output != stream.application_output)) continue;
+      const auto candidate = output_framerate::FindPresentColorOwnerForRoute(stream.application_output);
+      if (!candidate) continue;
+      if (owner_stream != nullptr) {
+        owner = {};
+        owner_stream = nullptr;
+        break;
+      }
+      owner = candidate;
+      owner_stream = &stream;
+    }
+  }
+  const auto frontend = (owner_stream != nullptr ? owner_stream->temporal_frontend : 0);
   const PresentStream* copy_owner = nullptr;
-  if (owner && output_resource != 0 && source->second.source_feature == kFeatureDlss
+  if (owner_stream != nullptr && output_resource != 0 && source->second.source_feature == kFeatureDlss
       && (!nr_enabled || hook_point.load(std::memory_order_relaxed) == kHookPresent)) {
-    const auto stream = present_streams.find(reinterpret_cast<const void*>(owner.swapchain));
     bool ambiguous = false;
     const auto direct_output = output_framerate::FindPresentOwner(0, output_resource, &ambiguous);
-    if (!direct_output && !ambiguous && stream != present_streams.end() && stream->second.temporal_fg_owner
-        && stream->second.temporal_frontend == frontend && stream->second.standalone_dx12_queue != nullptr
-        && stream->second.standalone_dx12_buffer_generation != 0
-        && (!capture_output || capture_output == stream->second.application_output)) {
-      copy_owner = &stream->second;
+    // This is only a candidate. The actual full resource copy and terminal
+    // barriers must establish the destination before a read may be sealed.
+    if (!direct_output && !ambiguous) {
+      copy_owner = owner_stream;
     }
   }
   bool standalone_admitted = false;
@@ -2569,7 +2584,7 @@ inline void CapturePresentGuides(
                                color_desc.Height, &contract)) {
     return;
   }
-  if (copy_owner != nullptr && (motion == nullptr || output == motion || output == depth
+  if (copy_owner != nullptr && ((motion == nullptr && depth == nullptr) || output == motion || output == depth
       || output_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || output_desc.MipLevels != 1
       || output_desc.DepthOrArraySize != 1 || output_desc.SampleDesc.Count != 1
       || (output_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0
@@ -2707,7 +2722,8 @@ inline void CapturePresentGuides(
   device->Release();
   auto* native_list = command_list;
   const bool unpredicated_clones = [&] {
-    if (!exact_guide_states || (!direct_owner && copy_owner == nullptr) || motion == nullptr) return false;
+    if (!exact_guide_states || (!direct_owner && copy_owner == nullptr)
+        || (motion == nullptr && depth == nullptr)) return false;
     renodx::utils::directx::NativeFromReShadeProxy(&native_list);
     return InstallCommandListStateHooks(native_list) && InstallNativeCmdReset(native_list)
         && InstallPresentSourceHooks(native_list) && PresentSourceUnpredicated(native_list);
@@ -2750,8 +2766,7 @@ inline void CapturePresentGuides(
     target->sr_configuration = configuration_generation.load(std::memory_order_relaxed);
     target->sr_recording = submission::ObserveRecording(command_list);
     if (target->sr_recording != nullptr && !target->mixed_predecessor
-        && (dlaa_admitted || (independent_fg_enabled.load(std::memory_order_relaxed) != 0
-                             && standalone_xefg_frontend.load(std::memory_order_acquire) != 0))) {
+        && (dlaa_admitted || owner_stream != nullptr)) {
       target->observes_scene_writes = InstallMixedPresentCopyHooks(command_list) && InstallPresentSourceHooks(command_list);
       if (target->observes_scene_writes) {
         submission::TrackUse(command_list, target->sr_recording.get());
@@ -5454,8 +5469,7 @@ inline void ObservePresentSourceCopy(ID3D12GraphicsCommandList* list, ID3D12Reso
                                      ID3D12Resource* destination, bool full, bool native_whole = false) {
   if (source == nullptr || destination == nullptr || SuppressCommandStateObservation()) return;
   const bool observe_base = ObservesPresentBaseFrames() || ObservesAdaptiveSourceDelivery();
-  if (!observe_base && (independent_fg_enabled.load(std::memory_order_relaxed) == 0
-                        || standalone_xefg_frontend.load(std::memory_order_acquire) == 0)) return;
+  if (!observe_base && independent_fg_enabled.load(std::memory_order_relaxed) == 0) return;
   const auto input = renodx::utils::directx::NativeIdentity(source);
   const auto output = renodx::utils::directx::NativeIdentity(destination);
   if (input == nullptr || output == nullptr || input == output) return;
