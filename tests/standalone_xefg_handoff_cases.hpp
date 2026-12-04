@@ -95,8 +95,8 @@ struct Fixture : cases::Mock {
   MarkerCommands app_marker, display_marker, sdk_base_copy;
   std::vector<ComPtr<ID3D12Resource>> backbuffers;
   std::mutex output_mutex;
-  std::array<Output, 40> physical_outputs{};
-  std::array<std::pair<UINT, UINT>, 40> physical_arguments{};
+  std::array<Output, 48> physical_outputs{};
+  std::array<std::pair<UINT, UINT>, 48> physical_arguments{};
   struct {
     UINT attempts = 0;
     UINT flags = 0;
@@ -114,6 +114,9 @@ struct Fixture : cases::Mock {
   bool warmed_from_base = false;
   bool scheduled_interpolation = false;
   bool delayed_sdk_base = false;
+  bool defer_next_borrowed_base = false;
+  bool hold_borrowed_retirement = false;
+  UINT borrowed_base_source = 0;
   HRESULT interpolation_admission = E_PENDING;
   PresentStatus injected_status = PresentStatus::NORMAL;
   OldCallbacks old_callbacks = OldCallbacks::BASE;
@@ -375,25 +378,44 @@ struct Fixture : cases::Mock {
         const bool tag_old = (old_context && fixture.old_callbacks != OldCallbacks::CONFIGURED_GROUP);
         const auto interpolation = (tag_old ? Output::OLD_INTERPOLATION : Output::NEW_INTERPOLATION);
         const auto base = (tag_old ? Output::OLD_SDK_BASE : Output::NEW_SDK_BASE);
-         const bool defer_tail = old_context && fixture.old_callbacks == OldCallbacks::CONFIRMED_ASYNC_TAIL
-             && fixture.app_sources == 2;
-         if (defer_tail) {
-           const auto result = fixture.generation_queue->Wait(fixture.block_old.Get(), 1);
-           if (FAILED(result)) return result;
-         }
-         const auto first_slot = fixture.sdk_chain->GetCurrentBackBufferIndex();
-        for (UINT position = 0; position <= interpolations; ++position) {
+        const auto paint = [&](UINT slot, UINT marker) -> HRESULT {
           ComPtr<ID3D12Resource> target;
-           const auto slot = defer_tail ? (first_slot + position) % static_cast<UINT>(fixture.backbuffers.size())
-                                        : fixture.sdk_chain->GetCurrentBackBufferIndex();
-           if (const auto result = fixture.sdk_chain->GetBuffer(slot, IID_PPV_ARGS(&target)); FAILED(result)) return result;
+          if (const auto result = fixture.sdk_chain->GetBuffer(slot, IID_PPV_ARGS(&target)); FAILED(result)) return result;
           if (const auto result = fixture.sdk_base_copy.Begin(fixture.graphics_device.Get()); FAILED(result)) return result;
-          const bool is_base = position == interpolations;
-          const auto marker = (is_base ? fixture.app_sources : INTERPOLATION_MARKER + (configured_callbacks ? position : 0));
           fixture.sdk_base_copy.Paint(fixture.graphics_device.Get(), target.Get(),
                                       fixture.marker_rtv->GetCPUDescriptorHandleForHeapStart(), marker);
-          if (const auto result = fixture.sdk_base_copy.Submit(fixture.generation_queue.Get()); FAILED(result)) return result;
-           if (defer_tail && position != 0) continue;
+          return fixture.sdk_base_copy.Submit(fixture.generation_queue.Get());
+        };
+        if (fixture.borrowed_base_source != 0) {
+          const auto source = std::exchange(fixture.borrowed_base_source, 0);
+          if (const auto result = paint(fixture.sdk_chain->GetCurrentBackBufferIndex(), source); FAILED(result)) return result;
+          // The preceding pair's B can arrive on the SDK worker during this Present.
+          std::jthread late_base([&] { fixture.async_base_result = fixture.AdmitTagged(base, interval, flags); });
+          late_base.join();
+          if (fixture.async_base_result != S_OK) return fixture.async_base_result;
+        }
+        const bool defer_tail = old_context && fixture.old_callbacks == OldCallbacks::CONFIRMED_ASYNC_TAIL
+            && fixture.app_sources == 2;
+        if (defer_tail) {
+          const auto result = fixture.generation_queue->Wait(fixture.block_old.Get(), 1);
+          if (FAILED(result)) return result;
+        }
+        const auto first_slot = fixture.sdk_chain->GetCurrentBackBufferIndex();
+        for (UINT position = 0; position <= interpolations; ++position) {
+          const bool is_base = position == interpolations;
+          if (is_base && interpolations == 1 && std::exchange(fixture.defer_next_borrowed_base, false)) {
+            fixture.borrowed_base_source = fixture.app_sources;
+            if (fixture.hold_borrowed_retirement) {
+              const auto result = fixture.generation_queue->Wait(fixture.block_old.Get(), 2);
+              if (FAILED(result)) return result;
+            }
+            continue;
+          }
+          const auto slot = (defer_tail ? (first_slot + position) % static_cast<UINT>(fixture.backbuffers.size())
+                                       : fixture.sdk_chain->GetCurrentBackBufferIndex());
+          const auto marker = (is_base ? fixture.app_sources : INTERPOLATION_MARKER + (configured_callbacks ? position : 0));
+          if (const auto result = paint(slot, marker); FAILED(result)) return result;
+          if (defer_tail && position != 0) continue;
           if (const auto result = fixture.AdmitTagged(is_base ? base : interpolation, interval, flags); result != S_OK) {
             return result;
           }
@@ -654,7 +676,7 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   // Release the injected queue gate even on a failing assertion.
   const auto release_gate = [&](int*) {
     fixture.teardown.store(true);
-    fixture.block_old->Signal(1);
+    fixture.block_old->Signal(2);
   };
   int gate_key = 0;
   std::unique_ptr<int, decltype(release_gate)> gate_scope(&gate_key, release_gate);
@@ -975,6 +997,46 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
           }
         }
         if (verify_in_place_switch && interpolations == 3) break;
+      }
+      if (cold_capacity == ColdCapacity::EXACT && !verify_in_place_switch) {
+        auto borrowed_receiver = fixture.sdk_chain;
+        const auto initializations = fixture.initializations.load();
+        fixture.defer_next_borrowed_base = true;
+        if (!check(present(1) == S_OK && fixture.scheduled_interpolation && fixture.borrowed_base_source == fixture.app_sources
+                       && adapter::QueryDiagnostics(owner).settings.last_sdk_interpolations == 1
+                       && Await([&] { return fixture.presented.load() == output_count + 1; }),
+                   "return to 2x: the first borrowed I reaches the chain with its B callback still pending")) return 1;
+        const auto late_source = fixture.app_sources;
+        fixture.defer_next_borrowed_base = true;
+        fixture.hold_borrowed_retirement = true;
+        if (!check(present(1) == S_OK && fixture.async_base_result == S_OK && fixture.scheduled_interpolation
+                       && fixture.borrowed_base_source == fixture.app_sources && !owner->handoff->base_active
+                       && fixture.initializations == initializations && fixture.sdk_chain.Get() == borrowed_receiver.Get()
+                       && Await([&] { return fixture.presented.load() == output_count + 3; }) && drain_display(output_count + 3)
+                       && verify_markers(output_count, 1, late_source, Output::NEW_SDK_BASE, Output::NEW_INTERPOLATION)
+                       && verify_markers(output_count + 2, 0, Fixture::INTERPOLATION_MARKER,
+                                         Output::NEW_INTERPOLATION, Output::UNEXPECTED),
+                   "return to 2x: an async borrowed B can arrive in the next source before its I without a rebuild")) return 1;
+        output_count += 3;
+        const auto retiring_source = fixture.app_sources;
+        fixture.requested = 2;
+        if (!check(present(1) == S_OK && owner->handoff->base_active
+                       && fixture.block_old->GetCompletedValue() == 1
+                       && fixture.AdmitTagged(Output::NEW_SDK_BASE, 1, 0, borrowed_receiver.Get()) == DXGI_ERROR_INVALID_CALL
+                       && Await([&] { return fixture.presented.load() == output_count + 2; }) && drain_display(output_count + 2)
+                       && verify_markers(output_count, 0, retiring_source, Output::BASE, Output::UNEXPECTED)
+                       && verify_markers(output_count + 1, 0, fixture.app_sources, Output::BASE, Output::UNEXPECTED),
+                   "exit 2x: host sends pending B, then the next source, on the original chain while FG retirement is held")) return 1;
+        output_count += 2;
+        fixture.borrowed_base_source = 0;
+        borrowed_receiver.Reset();
+        if (!check(SUCCEEDED(fixture.block_old->Signal(2)), "exit 2x: release the old producer for retirement")) return 1;
+        if (!check(Await([&] {
+                       return owner->handoff->ready.load() && !adapter::SelectBase(owner, {.interpolations = 2});
+                     }) && !owner->handoff->base_active && present(1) == S_OK && verify_stage(2)
+                       && fixture.warmed_from_base && verify_group(0, Output::BASE) && present(1) == S_OK
+                       && fixture.scheduled_interpolation && verify_group(2, Output::NEW_SDK_BASE),
+                   "exit 2x: the same physical chain warms and resumes a complete 3x group")) return 1;
       }
       if (verify_in_place_switch) {
         auto* receiver = owner->window->StagedPresenter();
