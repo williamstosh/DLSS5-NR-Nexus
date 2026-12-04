@@ -33,6 +33,9 @@ static_assert(!device_selection::AllowsHostTimelineEntry("vkWaitSemaphoresKHR", 
 static_assert(device_selection::AllowsHostTimelineEntry("vkWaitSemaphoresKHR", true));
 static_assert(device_selection::AllowsHostTimelineEntry("vkGetSemaphoreCounterValueKHR", true));
 static_assert(device_selection::AllowsHostTimelineEntry("vkQueueSubmit", false));
+static_assert(device_selection::AllowsHostTimelineEntry("vkWaitSemaphores", false, true));
+static_assert(device_selection::AllowsHostTimelineEntry("vkGetSemaphoreCounterValue", false, true));
+static_assert(!device_selection::AllowsHostTimelineEntry("vkWaitSemaphoresKHR", false, true));
 
 void Require(VkResult result, const char* step) {
   if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {

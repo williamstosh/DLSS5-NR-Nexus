@@ -726,6 +726,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   owner->dispatch.present_index = creation.present_index;
   owner->dispatch.acquire_index = creation.acquire_index;
   owner->dispatch.enabled_extensions = creation.extensions;
+  owner->maintenance5_enabled = pending.native != nullptr && pending.maintenance5_enabled;
   owner->dispatch.missing_nr_extensions = creation.unavailable;
   owner->dispatch.dlaa = (pending.native == nullptr && pending.dlaa == Dlaa::READY
       ? Dlaa::DISCOVERY_UNAVAILABLE : pending.dlaa);

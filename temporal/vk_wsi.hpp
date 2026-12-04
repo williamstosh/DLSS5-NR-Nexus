@@ -15,6 +15,9 @@ struct NativeWsiDevice {
   std::atomic_bool sr_loader_ready{false};
   HMODULE sr_observed_since_creation = nullptr;
   bool sr_worker_available = false;
+  bool maintenance5_enabled = false;
+  std::once_flag core_timeline_validation;
+  bool core_timeline_proven = false;
   std::atomic_bool sr_retiring{false};
 };
 
@@ -50,6 +53,7 @@ struct PendingDeviceCreation {
   temporal::vulkan::DlaaDeviceAvailability dlaa = temporal::vulkan::DlaaDeviceAvailability::NOT_REQUESTED;
   bool reserve = false;
   bool timeline_available = false;
+  bool maintenance5_enabled = false;
   std::unique_ptr<temporal::vulkan::DeviceCreation> native;
 };
 inline thread_local PendingDeviceCreation* pending_device_creation = nullptr;
@@ -69,12 +73,13 @@ inline VkResult VKAPI_CALL HookedNextCreateDevice(VkPhysicalDevice physical, con
     const bool can_enable_timeline = creation.ExposesExtension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
         pending->available);
     // ReShade can load us during instance creation, so the application's
-    // requested core version is not known for every instance. Reserve an
-    // independent WSI only with an explicitly enabled timeline extension.
-    const bool reserve = pending->reserve && can_enable_timeline
+    // requested version isn't always known. With maintenance5, the public
+    // loader later proves core command availability for this device.
+    pending->maintenance5_enabled = creation.UsesMaintenance5();
+    const bool reserve = pending->reserve && (can_enable_timeline || pending->maintenance5_enabled)
         && creation.UsePresentationTimeline(pending->timeline_available);
     std::vector<std::string> required(pending->required.begin(), pending->required.end());
-    if (reserve) {
+    if (reserve && can_enable_timeline) {
       required.emplace_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
     }
     creation.AddExtensions(required, pending->available);
@@ -269,7 +274,21 @@ inline PFN_vkVoidFunction VKAPI_CALL NativeDeviceProc(VkDevice device, const cha
       || std::string_view(name).starts_with("vkGetSemaphoreCounterValue")) {
     const bool timeline_enabled = std::ranges::find(dispatch.enabled_extensions, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)
         != dispatch.enabled_extensions.end();
-    if (!temporal::vulkan::AllowsHostTimelineEntry(name, timeline_enabled)) return nullptr;
+    // Keep the established KHR route. For a core-only device, require the
+    // public loader's true API-version check, not the raw lower GDPA result.
+    bool core_proven = false;
+    if (!timeline_enabled && owner->maintenance5_enabled
+        && !std::string_view(name).ends_with("KHR")) {
+      std::call_once(owner->core_timeline_validation, [&] {
+        const auto loader = GetModuleHandleW(L"vulkan-1.dll");
+        const auto gdpa = (loader != nullptr ? reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+            GetProcAddress(loader, "vkGetDeviceProcAddr")) : nullptr);
+        owner->core_timeline_proven = gdpa != nullptr && gdpa(device, "vkWaitSemaphores") != nullptr
+            && gdpa(device, "vkGetSemaphoreCounterValue") != nullptr;
+      });
+      core_proven = owner->core_timeline_proven;
+    }
+    if (!temporal::vulkan::AllowsHostTimelineEntry(name, timeline_enabled, core_proven)) return nullptr;
   }
   if (std::strcmp(name, "vkGetDeviceProcAddr") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&NativeDeviceProc);
   if (std::strcmp(name, "vkCreateSwapchainKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(dispatch.create_swapchain);

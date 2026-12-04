@@ -42,10 +42,9 @@ enum class DlaaDeviceAvailability : uint8_t {
   READY,
 };
 
-// GDPA can return a core address above the application's requested version.
-// The original host's Vulkan instance version is not known here.
-constexpr bool AllowsHostTimelineEntry(std::string_view name, bool extension_enabled) {
-  if (name == "vkWaitSemaphores" || name == "vkGetSemaphoreCounterValue") return false;
+// Without maintenance5, GDPA can return an unusable newer core address.
+constexpr bool AllowsHostTimelineEntry(std::string_view name, bool extension_enabled, bool core_proven = false) {
+  if (name == "vkWaitSemaphores" || name == "vkGetSemaphoreCounterValue") return core_proven;
   if (name == "vkWaitSemaphoresKHR" || name == "vkGetSemaphoreCounterValueKHR") return extension_enabled;
   return true;
 }
@@ -82,6 +81,18 @@ struct DeviceCreation {
     return std::ranges::any_of(available, [&](const auto& value) {
       return std::string_view(value.extensionName) == name;
     }) || std::ranges::any_of(extensions, [&](const auto& enabled) { return enabled == name; });
+  }
+
+  bool UsesMaintenance5() const {
+    for (auto* node = static_cast<const VkBaseInStructure*>(info.pNext); node != nullptr; node = node->pNext) {
+      if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES) {
+        return reinterpret_cast<const VkPhysicalDeviceVulkan14Features*>(node)->maintenance5 == VK_TRUE;
+      }
+      if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES) {
+        return reinterpret_cast<const VkPhysicalDeviceMaintenance5Features*>(node)->maintenance5 == VK_TRUE;
+      }
+    }
+    return false;
   }
 
   bool StorageWritesWithoutFormat() const {
