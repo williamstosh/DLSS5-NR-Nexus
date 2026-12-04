@@ -39946,6 +39946,14 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
       if (!resize && stream->second.standalone_depth11 != nullptr) {
         stream->second.standalone_depth11->Retire(depth_section && depth_section->OwnsSection() ? bridge.context_native : nullptr);
       }
+      if (resize && device != nullptr && device->get_api() == reshade::api::device_api::d3d12) {
+        // The host announces Resize before the application-buffer check. Return
+        // our completed source colors here, even if no next Present arrives.
+        auto& state = stream->second;
+        state.standalone_submission.ReleaseCompletedSourceColors(state.standalone_guides);
+        state.temporal_nr_submission.ReleaseCompletedSourceColors(state.temporal_nr_guides);
+        state.temporal_body_submission.ReleaseCompletedSourceColors(state.temporal_body_delivery);
+      }
       if (auto& dlaa = stream->second.dlaa; dlaa.output != nullptr) {
         stream->second.standalone_submission.WaitForRetirement();
         dlaa.output->edit.Collect();

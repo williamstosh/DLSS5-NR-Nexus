@@ -50,6 +50,7 @@ struct Module {
   StageNvofWithAnalysisDx12Fn stage_nvof_analysis = nullptr;
   StageNvofWithDeviceIdentityDx12Fn stage_nvof_with_identity = nullptr;
   DiscardNvofDx12Fn discard_nvof = nullptr;
+  void (*release_completed_nvof_sources)(void*) noexcept = nullptr;
   StageMediaDx12Fn stage_media = nullptr;
   RecordMediaDx12Fn record_media = nullptr;
   RetireMediaDx12Fn retire_media = nullptr;
@@ -184,6 +185,8 @@ inline void Load() {
   candidate->stage_nvof_with_identity = reinterpret_cast<StageNvofWithDeviceIdentityDx12Fn>(
       symbol("NexusTemporalStageNvofWithDeviceIdentityDx12"));
   candidate->discard_nvof = reinterpret_cast<DiscardNvofDx12Fn>(symbol("NexusTemporalDiscardNvofDx12"));
+  candidate->release_completed_nvof_sources = reinterpret_cast<decltype(candidate->release_completed_nvof_sources)>(
+      symbol("NexusTemporalReleaseCompletedNvofSourcesDx12"));
   candidate->stage_media = reinterpret_cast<StageMediaDx12Fn>(symbol("NexusTemporalStageMediaDx12"));
   candidate->record_media = reinterpret_cast<RecordMediaDx12Fn>(symbol("NexusTemporalRecordMediaDx12"));
   candidate->retire_media = reinterpret_cast<RetireMediaDx12Fn>(symbol("NexusTemporalRetireMediaDx12"));
@@ -677,6 +680,30 @@ struct GuideSubmission {
     for (const auto& slot : slots) {
       if (slot != nullptr && slot->SealDepth() && !slot->DepthRetired()) {
         slot->depth_done.fence->SetEventOnCompletion(slot->depth_done.value, nullptr);
+      }
+    }
+  }
+
+  void ReleaseCompletedSourceColors(const Delivery& delivery) noexcept {
+    const auto completed = (fence != nullptr ? fence->GetCompletedValue() : UINT64_MAX);
+    const auto release_uploads = [](const std::shared_ptr<Dx12Context>& source) noexcept {
+      if (source != nullptr && source->native != nullptr && source->module != nullptr
+          && source->module->release_completed_nvof_sources != nullptr) {
+        source->module->release_completed_nvof_sources(source->native);
+      }
+    };
+    release_uploads(delivery.context);
+    release_uploads(scene_motion_context);
+    for (auto& slot : slots) {
+      if (slot == nullptr) continue;
+      release_uploads(slot->source);
+      release_uploads(slot->scene_motion_source);
+      if (completed != UINT64_MAX && slot->fence_value != 0 && slot->fence_value <= std::min(completed, signaled)
+          && (!slot->depth_done || (!slot->depth_unfenced && [&]() noexcept {
+                const auto depth_completed = slot->depth_done.fence->GetCompletedValue();
+                return depth_completed != UINT64_MAX && depth_completed >= slot->depth_done.value;
+              }()))) {
+        slot->inputs[0].Reset();
       }
     }
   }

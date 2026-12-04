@@ -149,6 +149,14 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalStageNvofTunedDx12
   return NexusTemporalStageNvofWithAnalysisDx12(context, stage, tuning, nullptr, outcome, settings);
 }
 
+extern "C" __declspec(dllexport) void NexusTemporalReleaseCompletedNvofSourcesDx12(void* context) noexcept {
+  if (context == nullptr) return;
+  auto* owner = static_cast<backend::dx12::Context*>(context);
+  if (owner->nvof_motion != nullptr) {
+    owner->nvof_motion->ReleaseCompletedSources();
+  }
+}
+
 extern "C" __declspec(dllexport) void NexusTemporalDiscardNvofDx12(
     void* context, const backend::FrameDx12* frame) noexcept {
   if (context == nullptr || frame == nullptr || frame->slot >= backend::RING_SIZE) return;
