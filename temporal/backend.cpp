@@ -23,8 +23,7 @@ extern "C" __declspec(dllexport) bool NexusTemporalPublishHostGuiFrontendDx12(
   return renodx::addons::dlss5::temporal_dxgi::PublishHostGuiDx12(observation, frame);
 }
 
-extern "C" __declspec(dllexport) backend::Result NexusTemporalCreateDx12(
-    const backend::CreateDx12* info, void** context) noexcept {
+static backend::Result CreateGuidesDx12(const backend::CreateDx12* info, void** context, bool native_only) noexcept {
   if (info == nullptr || context == nullptr || info->abi_version != backend::ABI_VERSION
       || info->device == nullptr || info->width == 0 || info->height == 0
       || info->analysis_width == 0 || info->analysis_height == 0
@@ -32,10 +31,20 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalCreateDx12(
   *context = nullptr;
   try {
     auto result = std::make_unique<backend::dx12::Context>();
-    if (!result->Initialize(*info)) return backend::Result::FAILED;
+    if (!result->Initialize(*info, native_only)) return backend::Result::FAILED;
     *context = result.release();
     return backend::Result::READY;
   } catch (...) { return backend::Result::FAILED; }
+}
+
+extern "C" __declspec(dllexport) backend::Result NexusTemporalCreateDx12(
+    const backend::CreateDx12* info, void** context) noexcept {
+  return CreateGuidesDx12(info, context, false);
+}
+
+extern "C" __declspec(dllexport) backend::Result NexusTemporalCreateNativeGuidesDx12(
+    const backend::CreateDx12* info, void** context) noexcept {
+  return CreateGuidesDx12(info, context, true);
 }
 
 extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordDx12(
@@ -46,19 +55,33 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordDx12(
   catch (...) { return backend::Result::FAILED; }
 }
 
-extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordWithMotionSourceDx12(
+static backend::Result RecordGuidesWithMotionSourceDx12(
     void* context, const backend::FrameDx12* input, backend::OutputDx12* output,
-    backend::MotionSourceDx12* origin) noexcept {
+    backend::MotionSourceDx12* origin, backend::dx12::Context::GuideWork guide_work) noexcept {
   if (output != nullptr) *output = {};
   if (origin != nullptr) *origin = backend::MotionSourceDx12::UNAVAILABLE;
   if (context == nullptr || input == nullptr || output == nullptr || origin == nullptr) {
     return backend::Result::INVALID_INPUT;
   }
   try {
-    return static_cast<backend::dx12::Context*>(context)->Record(*input, output, nullptr, origin);
+    return static_cast<backend::dx12::Context*>(context)->Record(
+        *input, output, nullptr, origin, backend::AmdFlowRefinement::STANDARD, nullptr,
+        false, nullptr, std::nullopt, false, guide_work);
   } catch (...) {
     return backend::Result::FAILED;
   }
+}
+
+extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordWithMotionSourceDx12(
+    void* context, const backend::FrameDx12* input, backend::OutputDx12* output,
+    backend::MotionSourceDx12* origin) noexcept {
+  return RecordGuidesWithMotionSourceDx12(context, input, output, origin, backend::dx12::Context::GuideWork::ESTIMATION_ALLOWED);
+}
+
+extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordNativeGuidesDx12(
+    void* context, const backend::FrameDx12* input, backend::OutputDx12* output,
+    backend::MotionSourceDx12* origin) noexcept {
+  return RecordGuidesWithMotionSourceDx12(context, input, output, origin, backend::dx12::Context::GuideWork::NATIVE_ONLY);
 }
 
 extern "C" __declspec(dllexport) void NexusTemporalEnableStandaloneEstimateDx12(

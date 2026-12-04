@@ -12,6 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kIt[] = {
+    {"Optical flow and depth estimation", "Flusso ottico e stima della profondità"},
+    {"Enable optical flow and depth estimation to use independent frame generation.", "Attiva il flusso ottico e la stima della profondità per usare la generazione indipendente dei fotogrammi."},
+    {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "Attiva il flusso ottico e la stima della profondità di Nexus per i fotogrammi in cui mancano dati di movimento o profondità utilizzabili forniti dal gioco."},
     {"Depth estimator", "Stimatore di profondità"},
     {"Game depth", "Profondità del gioco"},
     {"Fixed plane", "Piano fisso"},

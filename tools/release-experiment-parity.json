@@ -143,6 +143,7 @@
       "id": "temporal-dlaa-ffx-settings",
       "state": "ready",
       "intent": [
+        "NRTemporalGuideEstimation",
         "NRNativeDlaa",
         "NRIndependentFfxFenceEvent",
         "NRIndependentFfxHybridSleep",
@@ -151,11 +152,11 @@
         "NRIndependentFfxVariance"
       ],
       "commands": [],
-      "producer": "The production INI and preset keys select estimated-motion DLAA and save the FSR pacing request.",
-      "consumer": "The transient output color owner reads DLAA intent. The selected FSR frontend receives the requested pacing fields independently of the settings UI.",
-      "success": "The paired software test observes the DLAA setting and all five FSR request values.",
+      "producer": "The main INI stores the estimation master independently of presets. The production settings preserve the estimated-motion DLAA and FSR pacing requests.",
+      "consumer": "DXGI and Vulkan use effective estimation requests. The selected FSR frontend receives its requested pacing fields independently of the settings UI.",
+      "success": "The paired software test observes the master switch, dormant and effective DLAA and independent FG requests, and all five FSR pacing values.",
       "refusal": "Turning DLAA off removes its request. An unavailable setter or non-FSR owner is not proof of pacing acceptance.",
-      "fallback": "The existing owner and stock behavior remain, with no claim of vendor application based on a request.",
+      "fallback": "With estimation Off, qualified native guides and the existing neutral fallbacks remain available to NR. Game-owned rendering and frame generation retain their input ownership.",
       "sources": [
         [
           "dlssnr.hpp",
@@ -163,8 +164,11 @@
         ],
         [
           "temporal_window.hpp",
-          "const bool dlaa_requested = native_dlaa_enabled.load"
+          "const bool dlaa_requested = EffectiveNativeDlaaEnabled()"
         ],
+        ["present_path.hpp", "const bool use_estimator = estimation &&"],
+        ["d3d11_bridge.hpp", "if (estimation && early_guides == nullptr"],
+        ["temporal/vk_estimator.hpp", "api.record_native_guides(context"],
         [
           "temporal_window.hpp",
           "module->apply_ffx_pacing_dxgi(chain, generation, &settings, &receipt);"
@@ -178,10 +182,23 @@
           "existingTrace": true,
           "receipt": "^PASS production DLAA and FSR pacing request mapping$",
           "scenarios": [
-            "dlaa-and-pacing-requests"
+            "dlaa-and-pacing-requests",
+            "guide-estimation-master"
           ],
           "expect": {
-            "dlaa-and-pacing-requests": "^(?<trace>PASS production DLAA and FSR pacing request mapping)$"
+            "dlaa-and-pacing-requests": "^(?<trace>PASS production DLAA and FSR pacing request mapping)$",
+            "guide-estimation-master": "^(?<trace>PASS production guide estimation master configuration and effective requests)$"
+          }
+        },
+        {
+          "suite": "fg-native",
+          "name": "present-guide-models",
+          "log": "present-guide-models",
+          "existingTrace": true,
+          "receipt": "^PASS ordinary Present master Off retains native and neutral bindings and records NR; On admits estimation$",
+          "scenarios": ["guide-estimation-master-present"],
+          "expect": {
+            "guide-estimation-master-present": "^(?<trace>PASS ordinary Present master Off retains native and neutral bindings and records NR; On admits estimation)$"
           }
         }
       ]

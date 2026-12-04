@@ -12,6 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kBg[] = {
+    {"Optical flow and depth estimation", "Оптичен поток и оценка на дълбочината"},
+    {"Enable optical flow and depth estimation to use independent frame generation.", "Включете оптичния поток и оценката на дълбочината, за да използвате независимо генериране на кадри."},
+    {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "Включва оптичния поток и оценката на дълбочината на Nexus за кадри без използваеми данни от играта за движение или дълбочина."},
     {"Depth estimator", "Оценител на дълбочина"},
     {"Game depth", "Дълбочина от играта"},
     {"Fixed plane", "Фиксирана равнина"},

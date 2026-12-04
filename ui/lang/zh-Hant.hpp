@@ -12,6 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kZhHant[] = {
+    {"Optical flow and depth estimation", "光流與深度估算"},
+    {"Enable optical flow and depth estimation to use independent frame generation.", "需開啟光流與深度估算開關"},
+    {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "遊戲未提供可用的動作或深度資料時，啟用 Nexus 光流與深度估算。"},
     {"Depth estimator", "深度估算器"},
     {"Game depth", "遊戲深度"},
     {"Fixed plane", "固定平面"},

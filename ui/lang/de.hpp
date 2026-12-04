@@ -12,6 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kDe[] = {
+    {"Optical flow and depth estimation", "Optischer Fluss und Tiefenschätzung"},
+    {"Enable optical flow and depth estimation to use independent frame generation.", "Aktiviere den optischen Fluss und die Tiefenschätzung, um die unabhängige Frame-Generierung zu verwenden."},
+    {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "Aktiviert den optischen Fluss und die Tiefenschätzung von Nexus für Frames ohne nutzbare Bewegungs- oder Tiefendaten des Spiels."},
     {"Depth estimator", "Tiefenschätzung"},
     {"Game depth", "Spieltiefe"},
     {"Fixed plane", "Feste Ebene"},

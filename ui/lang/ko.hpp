@@ -12,6 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kKo[] = {
+    {"Optical flow and depth estimation", "광학 흐름 및 깊이 추정"},
+    {"Enable optical flow and depth estimation to use independent frame generation.", "독립 프레임 생성을 사용하려면 광학 흐름 및 깊이 추정을 켜세요."},
+    {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "게임에서 사용할 수 있는 모션 또는 깊이 데이터가 없는 프레임에 Nexus 광학 흐름 및 깊이 추정을 사용합니다."},
     {"Depth estimator", "깊이 추정기"},
     {"Game depth", "게임 깊이"},
     {"Fixed plane", "고정 평면"},

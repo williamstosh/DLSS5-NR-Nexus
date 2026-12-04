@@ -12,6 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kJa[] = {
+    {"Optical flow and depth estimation", "オプティカルフローと深度推定"},
+    {"Enable optical flow and depth estimation to use independent frame generation.", "独立フレーム生成を使うには、オプティカルフローと深度推定を有効にしてください。"},
+    {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "ゲームから利用可能なモーションや深度データが得られないフレームに、Nexus のオプティカルフローと深度推定を使用します。"},
     {"Depth estimator", "深度推定器"},
     {"Game depth", "ゲームの深度"},
     {"Fixed plane", "固定平面"},

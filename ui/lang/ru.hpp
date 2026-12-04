@@ -12,6 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kRu[] = {
+    {"Optical flow and depth estimation", "Оптический поток и оценка глубины"},
+    {"Enable optical flow and depth estimation to use independent frame generation.", "Включите оптический поток и оценку глубины, чтобы использовать независимую генерацию кадров."},
+    {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "Включает оптический поток и оценку глубины Nexus для кадров без пригодных данных о движении или глубине из игры."},
     {"Depth estimator", "Оценка глубины"},
     {"Game depth", "Глубина из игры"},
     {"Fixed plane", "Фиксированная плоскость"},

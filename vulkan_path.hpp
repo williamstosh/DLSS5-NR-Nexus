@@ -517,7 +517,7 @@ inline void VKAPI_CALL HookedDlaaLoaderDestroyInstance(VkInstance instance, cons
 
 inline VkResult VKAPI_CALL HookedDlaaLoaderCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
                                                       const VkAllocationCallbacks* allocator, VkDevice* output) {
-  if (!dlaa_loader_hooks_installed.load(std::memory_order_acquire) || native_dlaa_enabled.load(std::memory_order_relaxed) == 0
+  if (!dlaa_loader_hooks_installed.load(std::memory_order_acquire) || !EffectiveNativeDlaaEnabled()
       || !hooks_enabled.load(std::memory_order_relaxed) || info == nullptr || physical == VK_NULL_HANDLE) {
     return real_loader_create_device(physical, info, allocator, output);
   }
@@ -627,7 +627,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   const auto instance_proc = (link != nullptr ? link->pfnNextGetInstanceProcAddr : nullptr);
   const auto device_proc = (link != nullptr ? link->pfnNextGetDeviceProcAddr : nullptr);
   const auto set_loader_data = temporal::vulkan::DeviceLoaderDataCallback(original);
-  const bool reserve = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  const bool reserve = EffectiveIndependentFgEnabled();
   bool timeline_available = false;
   std::vector<std::string> required{"VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32"};
   std::vector<VkExtensionProperties> available;
@@ -635,7 +635,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   std::span<const std::string> dlaa_extensions;
   auto* const application_creation = dlaa_application_creation;
   using Dlaa = temporal::vulkan::DlaaDeviceAvailability;
-  auto dlaa = (hooks_enabled.load(std::memory_order_relaxed) && native_dlaa_enabled.load(std::memory_order_relaxed) != 0
+  auto dlaa = (hooks_enabled.load(std::memory_order_relaxed) && EffectiveNativeDlaaEnabled()
       ? Dlaa::DISCOVERY_UNAVAILABLE : Dlaa::NOT_REQUESTED);
   if (instance_proc != nullptr && instance != VK_NULL_HANDLE) {
     const auto enumerate = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
@@ -4205,7 +4205,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
     return result;
   }
   const bool nr_requested = enabled.load(std::memory_order_relaxed);
-  if (!nr_requested && independent_fg_enabled.load(std::memory_order_relaxed) == 0) {
+  if (!nr_requested && !EffectiveIndependentFgEnabled()) {
     nr_off_seen_ns.store(SteadyNowNs(), std::memory_order_relaxed);
     CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
     return result;
@@ -4292,7 +4292,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
       bool present_owns_nr = false;
       const auto guide_policy = present_guides.load(std::memory_order_relaxed);
       if (evaluating_device != VK_NULL_HANDLE && (guide_policy == kPresentGuidesOptional || guide_policy == kPresentGuidesNever
-          || (guide_policy == kPresentGuidesRequired && captured == 3))) {
+          || (guide_policy == kPresentGuidesRequired && (captured & 1u) != 0))) {
         std::shared_lock lock(present_windows.mutex);
         present_owns_nr = std::ranges::any_of(present_windows.windows, [&](const auto& entry) {
           const auto& [identity, window] = entry;

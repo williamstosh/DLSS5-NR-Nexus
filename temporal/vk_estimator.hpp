@@ -25,6 +25,8 @@ struct EstimatorApi {
   RecordAmdFlowDx12Fn record_amd_flow = nullptr;
   RecordSharedGuidesDx12Fn record_shared_guides = nullptr;  // Resolved depth export.
   EnqueueStandaloneEstimateDx12Fn enqueue_standalone_estimate = nullptr;
+  CreateDx12Fn create_native_guides = nullptr;
+  RecordWithMotionSourceDx12Fn record_native_guides = nullptr;
 };
 
 // For resolved depth, the model entries describe the candidate given to the GPU selector.
@@ -73,7 +75,9 @@ struct Estimator {
   EstimatorApi api;
   void* context = nullptr;
   CreateDx12 create_info;
-  AnalysisExtent requested_analysis, attempted_analysis;
+  AnalysisExtent requested_analysis;
+  std::optional<AnalysisExtent> attempted_analysis;
+  bool context_can_estimate = false;
   struct RetiredContext {
     void* native = nullptr;
     uint64_t value = 0;
@@ -126,11 +130,14 @@ struct Estimator {
   Estimator(const Device& native, const EstimatorApi& functions, VkQueue game_queue,
       VkExtent2D size, VkFormat format, Shader shader, const wchar_t* assets,
       std::unique_ptr<InteropDevice> prepared_device = nullptr, InteropDevice::UnwrapDevice unwrap = nullptr,
-      AmdAnalysisSettings settings = {}, AnalysisExtent active = {})
+      AmdAnalysisSettings settings = {}, AnalysisExtent active = {}, bool allow_estimation = true)
       : device(prepared_device != nullptr ? std::move(*prepared_device) : InteropDevice(native, unwrap)),
         api(functions), extent(size), source_format(format), graphics_queue(game_queue), queue_family(native.queue_family) {
+    const auto create = (allow_estimation ? api.create : api.create_native_guides);
     if (extent.width == 0 || extent.height == 0 || api.create == nullptr || api.record == nullptr
-        || api.commit == nullptr || api.destroy == nullptr || graphics_queue == VK_NULL_HANDLE || queue_family == UINT32_MAX) {
+        || api.commit == nullptr || api.destroy == nullptr || create == nullptr
+        || (!allow_estimation && api.record_native_guides == nullptr)
+        || graphics_queue == VK_NULL_HANDLE || queue_family == UINT32_MAX) {
       throw std::runtime_error("Invalid Vulkan estimator producer or backend contract");
     }
     switch (source_format) {
@@ -201,11 +208,14 @@ struct Estimator {
     }
     event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (event == nullptr) throw std::runtime_error("Vulkan estimator completion event failed");
-    requested_analysis = attempted_analysis = AmdAnalysisExtent(extent.width, extent.height, settings, active);
+    requested_analysis = AmdAnalysisExtent(extent.width, extent.height, settings, active);
+    if (allow_estimation) {
+      attempted_analysis = requested_analysis;
+    }
     create_info = {.device = device.dx12.Get(), .width = extent.width, .height = extent.height,
         .analysis_width = requested_analysis.width, .analysis_height = requested_analysis.height,
         .format = dx12_format, .guides_shader = shader, .asset_directory = assets, .normalize_native_depth = true};
-    if (api.create(&create_info, &context) != Result::READY) {
+    if (create(&create_info, &context) != Result::READY && allow_estimation) {
       const auto standard = AmdAnalysisExtent(extent.width, extent.height);
       if (standard != requested_analysis) {
         create_info.analysis_width = standard.width;
@@ -214,6 +224,7 @@ struct Estimator {
       }
     }
     if (context == nullptr) throw std::runtime_error("Vulkan shared AMD estimator unavailable");
+    context_can_estimate = allow_estimation;
     } catch (...) { Retire(); throw; }
   }
   Estimator(const Estimator&) = delete;
@@ -264,7 +275,9 @@ struct Estimator {
     if (next == attempted_analysis || retired.native != nullptr) return false;
     attempted_analysis = next;
     const AnalysisExtent in_use{.width = create_info.analysis_width, .height = create_info.analysis_height};
-    if (next == in_use) return false;
+    // A warm context adapts native fields during OFF and resumes here in place.
+    // Only a cold native-only context or a different grid needs a replacement.
+    if (context_can_estimate && next == in_use) return false;
 
     auto requested = create_info;
     requested.analysis_width = next.width;
@@ -272,7 +285,7 @@ struct Estimator {
     void* replacement = nullptr;
     if (api.create(&requested, &replacement) != Result::READY || replacement == nullptr) {
       const auto standard = AmdAnalysisExtent(extent.width, extent.height);
-      if (in_use == standard) return false;
+      if ((context_can_estimate && in_use == standard) || next == standard) return false;
       requested.analysis_width = standard.width;
       requested.analysis_height = standard.height;
       if (api.create(&requested, &replacement) != Result::READY || replacement == nullptr) return false;
@@ -287,6 +300,7 @@ struct Estimator {
     next_value = retirement;
     retired = {.native = context, .value = retirement};
     context = replacement;
+    context_can_estimate = true;
     RetireDlaaMotion();
     create_info = requested;
     return true;
@@ -341,7 +355,8 @@ struct Estimator {
       EnsureConfidenceTarget ensure_confidence = nullptr, void* confidence_owner = nullptr,
       const NvofOptionDx12& nvof = {}, EnsureConfidenceTarget ensure_dlaa_motion = nullptr,
       AmdFlowRefinement refinement = AmdFlowRefinement::STANDARD,
-      std::optional<DepthPolicy> shared_depth_policy = std::nullopt, bool want_depth = true) {
+      std::optional<DepthPolicy> shared_depth_policy = std::nullopt, bool want_depth = true, bool estimation_requested = true) {
+    const bool allow_estimation = estimation_requested && context_can_estimate;
     const auto depth_policy = shared_depth_policy.value_or(DepthPolicy::INTERMITTENT);
     EstimateReceipt receipt{.depth = {.policy = depth_policy,
         .unavailable_reason = (want_depth ? "vulkan_guide_submission_unavailable" : nullptr)}};
@@ -351,6 +366,10 @@ struct Estimator {
     if (failed || source.color == VK_NULL_HANDLE || source.extent.width != extent.width || source.extent.height != extent.height
         || (import_guides && (targets.motion == VK_NULL_HANDLE || targets.depth == VK_NULL_HANDLE)) || source.source_sequence == 0
         || source.source_epoch == 0) return receipt;
+    if (!allow_estimation && api.record_native_guides == nullptr) {
+      receipt.depth.unavailable_reason = (want_depth ? "vulkan_native_guide_export_unavailable" : nullptr);
+      return receipt;
+    }
     const uint32_t slot_index = static_cast<uint32_t>(source.source_sequence % RING_SIZE);
     auto& slot = slots[slot_index];
     // Saturation makes this estimate unavailable, not the base presentation.
@@ -382,8 +401,9 @@ struct Estimator {
     const bool native_motion = native != nullptr && copy_buffer != nullptr
         && (!native->motion_jittered || native->jitter_known) && slot.native_motion.Ensure(&device, native->motion);
     const bool native_depth = native != nullptr && copy_buffer != nullptr && slot.native_depth.Ensure(&device, native->depth);
+    if (!allow_estimation && !native_motion && !native_depth) return receipt;
     Guides dlaa_target;
-    if (native_motion && import_guides && ensure_dlaa_motion != nullptr
+    if (allow_estimation && native_motion && import_guides && ensure_dlaa_motion != nullptr
         && (api.record_amd_flow != nullptr || api.record_motion_source != nullptr)
         && retired_dlaa.native == nullptr) {
       ensure_dlaa_motion(confidence_owner, &dlaa_target);
@@ -405,8 +425,8 @@ struct Estimator {
     }
     const bool split_motion = dlaa_target.motion != VK_NULL_HANDLE && dlaa_motion_buffer != nullptr
         && dlaa_context != nullptr;
-    bool stage_nvof = nvof && (!native_motion || split_motion);
-    if (nvof && native_motion && !split_motion) {
+    bool stage_nvof = allow_estimation && nvof && (!native_motion || split_motion);
+    if (allow_estimation && nvof && native_motion && !split_motion) {
       receipt.nvof = {.result = Result::UNSUPPORTED, .reason = "native_motion_preferred"};
     }
     if (stage_nvof && ((api.stage_nvof == nullptr && api.stage_nvof_tuned == nullptr) || api.discard_nvof == nullptr)) {
@@ -430,9 +450,11 @@ struct Estimator {
     }
     const bool missing_depth = want_depth && !native_depth;
     const bool shared_depth = shared_depth_policy.has_value() && api.record_shared_guides != nullptr;
-    const bool record_depth = missing_depth && (shared_depth || !shared_depth_policy.has_value());
+    const bool record_depth = allow_estimation && missing_depth && (shared_depth || !shared_depth_policy.has_value());
     const char* depth_unavailable = (want_depth ? "vulkan_depth_unavailable" : nullptr);
-    if (missing_depth && !record_depth) {
+    if (!allow_estimation && missing_depth) {
+      depth_unavailable = (estimation_requested ? "vulkan_depth_estimator_unavailable" : "vulkan_depth_estimation_disabled");
+    } else if (missing_depth && !record_depth) {
       depth_unavailable = "vulkan_shared_depth_export_unavailable";
     }
     const bool current_depth = record_depth && depth_policy == DepthPolicy::EVERY_FRAME;
@@ -628,7 +650,11 @@ struct Estimator {
       return result;
     };
     AmdFlowReceiptDx12 main_amd_flow;
-    const auto result = record_guides(context, input, &receipt.dx12, &receipt.motion_source, &main_amd_flow);
+    // Native-only recording retains the companion's format adaptation. Its
+    // estimating exports can otherwise start AMD OF when only depth is present.
+    const auto result = (allow_estimation
+        ? record_guides(context, input, &receipt.dx12, &receipt.motion_source, &main_amd_flow)
+        : api.record_native_guides(context, &input, &receipt.dx12, &receipt.motion_source));
     if (result != Result::READY && result != Result::WARMING) { slot.commands->Close(); return receipt; }
     const bool current_guides = receipt.dx12.source_generation == source.source_epoch
         && receipt.dx12.source_sequence == source.source_sequence

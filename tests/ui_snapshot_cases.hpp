@@ -483,10 +483,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     constexpr std::array fg_settings{&runtime::kSetIndependentFg, &runtime::kSetIndependentDxgiBackend,
                                      &runtime::kSetMotionEstimator, &runtime::kSetNvofInputWidth,
                                      &runtime::kSetNvofAnalysisSize, &runtime::kSetNvofSourcePercent,
-                                     &runtime::kSetMissingDepthPolicy};
+                                     &runtime::kSetMissingDepthPolicy, &runtime::kSetTemporalGuideEstimation};
     const bool nvof_requested = fg_panel_snapshot && scenario.language == 1;
     const std::array requested_fg_settings{1.f, 0.f, (nvof_requested ? 1.f : 0.f), 960.f, 0.f, 50.f,
-                                          runtime::kSetMissingDepthPolicy.fallback};
+                                          runtime::kSetMissingDepthPolicy.fallback, (fg_panel_snapshot ? 0.f : 1.f)};
     std::array<float, fg_settings.size()> saved_fg_settings{};
     std::array<std::array<char, 32>, fg_settings.size()> saved_fg_ini{};
     if (fg_panel_snapshot || fg_monitor_snapshot || fg_motion_snapshot) {
@@ -1121,6 +1121,18 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       if (scenario.language == 14) {
         check(std::string_view(ui::Tr("Frame generation")) == "补帧", "the FG page uses its Simplified Chinese translation");
       }
+      const auto* fg_window = find("open_fg_diagnostics").window;
+      const auto toggle_id = [&](const runtime::Setting& setting) {
+        return ImHashStr("##value", 0, ImHashStr(setting.key, 0, fg_window->ID));
+      };
+      check(items.at(toggle_id(runtime::kSetIndependentFg)).disabled
+                && !shows(ui::Tr("Depth estimator"))
+                && shows(ui::Tr("Enable optical flow and depth estimation to use independent frame generation.")),
+            "master Off shows the persistent dependency notice and disables the FG switch");
+      click(items.at(toggle_id(runtime::kSetTemporalGuideEstimation)));
+      settle();
+      check(runtime::EffectiveIndependentFgEnabled() && !items.at(toggle_id(runtime::kSetIndependentFg)).disabled,
+            "enabling the master restores the dormant independent FG request");
       check(shows(engine_line("AMD FSR")) && !shows(restart_line), "the installed engine matches the initial saved engine");
       toggle_fg(false);
       check(shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::STOPPING))),

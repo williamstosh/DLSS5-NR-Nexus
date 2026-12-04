@@ -173,6 +173,76 @@ int wmain(int argc, wchar_t** argv) try {
       }
     }
     std::cout << "PASS WARP resolved depth on model warmup and fixed depth, with legacy missing depth unchanged\n";
+
+    const auto create_native = reinterpret_cast<backend::CreateDx12Fn>(
+        GetProcAddress(module.get(), "NexusTemporalCreateNativeGuidesDx12"));
+    const auto record_native = reinterpret_cast<backend::RecordWithMotionSourceDx12Fn>(
+        GetProcAddress(module.get(), "NexusTemporalRecordNativeGuidesDx12"));
+    Check(create_native && record_native, "require native-only companion exports");
+    auto native_info = create_info;
+    native_info.normalize_native_depth = true;
+    void* native_raw = nullptr;
+    Check(create_native(&native_info, &native_raw) == backend::Result::READY && native_raw != nullptr,
+          "create native guide adaptation context");
+    const std::unique_ptr<void, backend::DestroyDx12Fn> native_context(native_raw, destroy);
+    auto native_motion = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_STATE_COPY_DEST);
+    auto native_depth = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_COPY_DEST);
+    const std::vector<std::array<float, 2>> native_vectors(WIDTH * HEIGHT, std::array{0.5f, -0.5f});
+    const std::vector<float> native_depth_values(WIDTH * HEIGHT, 0.25f);
+    auto motion_upload = gpu.CreateTextureTransfer(native_motion.Get());
+    auto depth_upload = gpu.CreateTextureTransfer(native_depth.Get());
+    gpu.UploadTexture(native_motion.Get(), motion_upload, reinterpret_cast<const uint8_t*>(native_vectors.data()),
+                      native_vectors.size() * sizeof(native_vectors.front()), WIDTH * sizeof(native_vectors.front()));
+    gpu.UploadTexture(native_depth.Get(), depth_upload, reinterpret_cast<const uint8_t*>(native_depth_values.data()),
+                      native_depth_values.size() * sizeof(float), WIDTH * sizeof(float));
+    gpu.Transition(native_motion.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    gpu.Transition(native_depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    gpu.Submit();
+
+    backend::FrameDx12 native_frame{.commands = gpu.list.Get(), .color = color.Get(), .source_generation = 2,
+        .motion_to_uv_x = 0.5f, .native_depth_inverted = false, .want_estimated_depth = true};
+    for (const auto [has_motion, has_depth] : {std::pair{false, true}, std::pair{true, false}, std::pair{true, true}}) {
+      ++native_frame.source_sequence;
+      native_frame.native_motion = (has_motion ? native_motion.Get() : nullptr);
+      native_frame.native_depth = (has_depth ? native_depth.Get() : nullptr);
+      backend::OutputDx12 delivered;
+      backend::MotionSourceDx12 origin;
+      const auto result = record_native(native_context.get(), &native_frame, &delivered, &origin);
+      Check(result == (has_motion ? backend::Result::READY : backend::Result::WARMING)
+                && delivered.dispatched_sources == 0,
+            "native recording adapts available inputs without estimator dispatch");
+      Check(delivered.motion_ready == has_motion && (delivered.motion != nullptr) == has_motion
+                && origin == (has_motion ? backend::MotionSourceDx12::NATIVE : backend::MotionSourceDx12::UNAVAILABLE),
+            "native-only motion preserves provenance or remains unavailable");
+      Check(delivered.depth_ready == has_depth && (delivered.depth != nullptr) == has_depth,
+            "native-only depth remains independently available");
+
+      const auto read = [&](ID3D12Resource* field, DXGI_FORMAT format) {
+        Check(field->GetDesc().Format == format, "native guide has the required output format");
+        auto transfer = gpu.CreateTextureTransfer(field);
+        gpu.Transition(field, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.RecordTextureReadback(field, transfer);
+        gpu.Transition(field, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        return transfer;
+      };
+      const auto adapted_motion = (has_motion ? std::optional{read(delivered.motion, DXGI_FORMAT_R16G16_FLOAT)} : std::nullopt);
+      const auto adapted_depth = (has_depth ? std::optional{read(delivered.depth, DXGI_FORMAT_R16_FLOAT)} : std::nullopt);
+      gpu.Submit();
+      if (adapted_motion) {
+        const auto pixels = gpu.ReadTexture(*adapted_motion);
+        for (size_t i = 0; i < pixels.size(); i += 4) {
+          Check(pixels[i] == 0 && pixels[i + 1] == 0x34 && pixels[i + 2] == 0 && pixels[i + 3] == 0xb8,
+                "ordered motion read sees scaled half-float UV displacement");
+        }
+      }
+      if (adapted_depth) {
+        const auto pixels = gpu.ReadTexture(*adapted_depth);
+        for (size_t i = 0; i < pixels.size(); i += 2) {
+          Check(pixels[i] == 0 && pixels[i + 1] == 0x3a, "ordered depth read sees inverted half-float native depth");
+        }
+      }
+    }
+    std::cout << "PASS WARP native-only capture adaptation for D only, M only and both\n";
   }
   d3d12_test::Gpu gpu;
   Probe observation{.outputs = {gpu.Texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COPY_DEST),

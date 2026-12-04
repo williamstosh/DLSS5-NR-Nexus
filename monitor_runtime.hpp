@@ -478,8 +478,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   std::optional<vk::PresentDlaaReceipt> vulkan_dlaa;
   output_framerate::OutputIdentity headline_output;
   uint64_t headline_generation = 0;
-  const bool fg_requested = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
-  const bool dlaa_requested = need_monitor && native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
+  const bool fg_requested = EffectiveIndependentFgEnabled();
+  const bool dlaa_requested = need_monitor && EffectiveNativeDlaaEnabled();
   if (!output || cadence.independent_rates.output != output) {
     cadence.independent_rates = {};
     cadence.independent_frontend = 0;
@@ -778,7 +778,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   const auto inputs = ProjectSelectedCardInputs(session_inputs, present_group.count != 0,
       (all_groups_executed || present_group.count != 0 ? first_execution : nullptr), delivery, output_rate, xefg);
   const auto& verdict = inputs.verdict;
-  const bool independent_requested = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  const bool independent_requested = EffectiveIndependentFgEnabled();
   const auto independent_fg = (independent_requested ? ReadIndependentDxgiStatus(output, now) : std::nullopt);
   auto card = ui::ComputeStatusCard(inputs);
   if (!xefg && present_group.count != 0 && current_execution(static_cast<size_t>(stage_plan::Stage::PRESENT)) != nullptr

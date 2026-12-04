@@ -2526,6 +2526,19 @@ inline constexpr PreSrSelection nr_before_upscale{};
 inline std::atomic_uint32_t present_guides = defaults::kPresentGuides;
 inline std::atomic_uint32_t independent_fg_enabled{0};
 inline std::atomic_uint32_t native_dlaa_enabled{0};
+inline std::atomic_bool temporal_guide_estimation_enabled{false};
+
+inline bool TemporalGuideEstimationEnabled() {
+  return temporal_guide_estimation_enabled.load(std::memory_order_relaxed);
+}
+
+inline bool EffectiveIndependentFgEnabled() {
+  return TemporalGuideEstimationEnabled() && independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+}
+
+inline bool EffectiveNativeDlaaEnabled() {
+  return TemporalGuideEstimationEnabled() && native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
+}
 inline std::atomic_uint32_t independent_dxgi_backend{defaults::kIndependentDxgiBackend};
 // These preferences are sampled when creating a standalone XeFG swap chain.
 inline std::atomic_bool standalone_xefg_present_pacing{defaults::kStandaloneXeFGPresentPacing};
@@ -21712,7 +21725,7 @@ struct StandaloneSrObservation {
 };
 
 inline StandaloneSrObservation BeginStandaloneSrObservation(bool source_owner) {
-  if (!source_owner || independent_fg_enabled.load(std::memory_order_relaxed) == 0) return {};
+  if (!source_owner || !EffectiveIndependentFgEnabled()) return {};
   return {.owner = output_framerate::MatchNativeSwapchain(standalone_xefg_frontend.load(std::memory_order_acquire)),
           .configuration = configuration_generation.load(std::memory_order_relaxed)};
 }
@@ -25069,8 +25082,8 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
   ObserveReleasedD3D12Source(command_list, handle);
   if (!enabled.load()) {
     if (source_scope.owner && handle != nullptr && parameters != nullptr
-        && (native_dlaa_enabled.load(std::memory_order_relaxed) != 0
-            || independent_fg_enabled.load(std::memory_order_relaxed) != 0)) {
+        && (EffectiveNativeDlaaEnabled()
+            || EffectiveIndependentFgEnabled())) {
       RuntimeLock lock(runtime_mutex);
       if (CreatedSrHandle(handle)) {
         evaluate_chain.ngx_owned = true;
@@ -25436,8 +25449,8 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
   ObserveReleasedD3D12Source(command_list, handle);
   if (!enabled.load()) {
     if (source_scope.owner && handle != nullptr && parameters != nullptr
-        && (native_dlaa_enabled.load(std::memory_order_relaxed) != 0
-            || independent_fg_enabled.load(std::memory_order_relaxed) != 0)) {
+        && (EffectiveNativeDlaaEnabled()
+            || EffectiveIndependentFgEnabled())) {
       RuntimeLock lock(runtime_mutex);
       if (CreatedSrHandle(handle)) {
         evaluate_chain.ngx_owned = true;
@@ -26381,7 +26394,7 @@ inline void InstallHooks() {
       CloseHandle(snap);
     }
   }
-  if (opti_ffx_seen && independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+  if (opti_ffx_seen && EffectiveIndependentFgEnabled()) {
     std::shared_ptr<temporal_backend::client::Module> module;
     {
       std::shared_lock lock(temporal_backend::client::modules.mutex);
@@ -26494,7 +26507,7 @@ inline sl::Result HookedStreamlineSetConstants(
   if (!callback_scope || inside_game_evaluate_wrapper || InsideDirectCall()
       || vulkan_device_seen.load(std::memory_order_relaxed)
       || standalone_xefg_frontend.load(std::memory_order_acquire) == 0
-      || independent_fg_enabled.load(std::memory_order_relaxed) == 0) {
+      || !EffectiveIndependentFgEnabled()) {
     return real_streamline_set_constants(values, frame, viewport);
   }
   const uint32_t index = static_cast<uint32_t>(frame);
@@ -26646,7 +26659,7 @@ inline sl::Result HookedStreamlineEvaluate(
   const sl::Result result = [&] {
     auto& context = streamline_output_context;
     if (feature != sl::kFeatureDLSS || standalone_xefg_frontend.load(std::memory_order_acquire) == 0
-        || independent_fg_enabled.load(std::memory_order_relaxed) == 0) return forward();
+        || !EffectiveIndependentFgEnabled()) return forward();
     uint64_t camera_write_revision = 0;
     if (context.viewport) {
       RuntimeLock lock(runtime_mutex);
@@ -27455,7 +27468,7 @@ inline void OnInitDevice(reshade::api::device* device) {
   if (device != nullptr && !bridge_creating_device && hooks_enabled.load(std::memory_order_relaxed)) {
     temporal_backend::client::Load();
     if (device->get_api() == reshade::api::device_api::d3d12
-        && independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+        && EffectiveIndependentFgEnabled()) {
       GuardHook([&] {
         auto* native = reinterpret_cast<ID3D12Device*>(device->get_native());
         renodx::utils::directx::NativeFromReShadeProxy(&native);
@@ -27473,7 +27486,7 @@ inline void OnInitDevice(reshade::api::device* device) {
     temporal_media::mf::Install([]() noexcept {
       return temporal_callbacks_active.load(std::memory_order_acquire)
              && hooks_enabled.load(std::memory_order_relaxed)
-             && (independent_fg_enabled.load(std::memory_order_relaxed) != 0
+             && (EffectiveIndependentFgEnabled()
                  || (enabled.load(std::memory_order_relaxed)
                      && hook_point.load(std::memory_order_relaxed) == kHookPresent));
     });
@@ -27493,7 +27506,8 @@ inline void OnInitDevice(reshade::api::device* device) {
         temporal_media::mf::InstallEarlyMedia([]() noexcept {
           return temporal_callbacks_active.load(std::memory_order_acquire)
                  && hooks_enabled.load(std::memory_order_relaxed)
-                 && (independent_fg_enabled.load(std::memory_order_relaxed) != 0
+                 && TemporalGuideEstimationEnabled()
+                 && (EffectiveIndependentFgEnabled()
                      || (enabled.load(std::memory_order_relaxed)
                          && hook_point.load(std::memory_order_relaxed) == kHookPresent
                          && present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional));
@@ -29872,7 +29886,7 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
       line << " queued_outputs=" << facts.sdk_frames_queued << " not_displayed_measurement=1]";
     }
   }
-  if (native_dlaa_enabled.load(std::memory_order_relaxed) != 0) {
+  if (EffectiveNativeDlaaEnabled()) {
     const auto current = std::ranges::max_element(present_streams, {},
         [](const auto& entry) { return entry.second.dlaa.owner_attempt; });
     if (current == present_streams.end() || current->second.dlaa.owner_attempt == 0) {
@@ -30747,9 +30761,9 @@ inline void ServiceDisabledNr() {
   if (!ReleasePresentPath()) return;
   if (fg_service::HasResources()) return;
   decltype(features) standalone_sources;
-  if (native_dlaa_enabled.load(std::memory_order_relaxed) != 0
+  if (EffectiveNativeDlaaEnabled()
       || (standalone_xefg_frontend.load(std::memory_order_acquire) != 0
-          && independent_fg_enabled.load(std::memory_order_relaxed) != 0)) {
+          && EffectiveIndependentFgEnabled())) {
     // The game still owns these SR handles. Keep their clock and Create
     // contract so an independent reader can capture the next successful source.
     for (const auto& [handle, feature] : features) {
@@ -30800,7 +30814,7 @@ inline void OnPresent(
   if (!observe_dx11_temporal) {
     GuardHook([&] {
       ObserveTemporalApplication(queue, swapchain);
-      if (independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+      if (EffectiveIndependentFgEnabled()) {
         RecordStandaloneD3DSource(queue, swapchain, StandaloneSourceTurn::EARLY_GUIDES);
       }
     });
@@ -31083,7 +31097,7 @@ inline void OnPresent(
   // before RunPresentPath's turn reads unlocked_in_flight, so a game call
   // either saw it armed and locked, or is counted and drained.
   ngx_serial::armed.store(PresentHookServes() || experimental_present_chain.load()
-                          || native_dlaa_enabled.load(std::memory_order_relaxed) != 0);
+                          || EffectiveNativeDlaaEnabled());
   bool after_producers = false;
   if (observe_dx11_temporal && swapchain != nullptr && temporal_device == swapchain->get_device()
       && dx11_present_color_registered.load(std::memory_order_acquire)
@@ -31117,7 +31131,7 @@ inline void OnPresent(
       std::optional<fg::xefg::ScopedSourceTemporalColor> temporal_color;
       if (queue != nullptr && swapchain != nullptr && queue->get_device() != nullptr
           && queue->get_device()->get_api() == reshade::api::device_api::d3d12
-          && independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+          && EffectiveIndependentFgEnabled()) {
         const auto color = swapchain->get_current_back_buffer();
         const auto output = output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), color.handle);
         temporal_color.emplace(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()), output);
@@ -31798,6 +31812,8 @@ inline constexpr Setting kSetIndependentFg{
     "NRIndependentFG", &independent_fg_enabled, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetIndependentDxgiBackend{
     "NRIndependentFGBackend", &independent_dxgi_backend, defaults::kIndependentDxgiBackend, SettingEffect::kNone};
+inline constexpr Setting kSetTemporalGuideEstimation{
+    "NRTemporalGuideEstimation", &temporal_guide_estimation_enabled, false, SettingEffect::kNone};
 inline constexpr Setting kSetNativeDlaa{"NRNativeDlaa", &native_dlaa_enabled, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetMotionEstimator{
     "NRMotionEstimator", &motion_estimator, defaults::kMotionEstimator, SettingEffect::kNone};
@@ -32434,7 +32450,8 @@ inline constexpr const Setting* kLookResultSettings[] = {
 // the link reset a control drawn outside it.
 inline constexpr const Setting* kHookPointSettings[] = {
     &kSetHookPoint, &kSetPresentGuides, &kSetPresentEncoding,
-    &kSetNativeDlaa, &kSetMotionEstimator, &kSetMissingDepthPolicy, &kSetAmdAnalysisDetail, &kSetAmdAnalysisSize,
+    &kSetTemporalGuideEstimation, &kSetNativeDlaa, &kSetMotionEstimator, &kSetMissingDepthPolicy,
+    &kSetAmdAnalysisDetail, &kSetAmdAnalysisSize,
     &kSetAmdAnalysisWidth, &kSetAmdAnalysisPercent, &kSetAmdFlowRefinement, &kSetNvofPreset,
     &kSetNvofOutputGrid, &kSetNvofInputWidth, &kSetNvofTemporalHints, &kSetNvofAnalysisSize, &kSetNvofSourcePercent,
     &kSetPresentWhite, &kSetPresentUiCorrection, &kSetPresentSdrRestorePolicy};
@@ -34055,8 +34072,8 @@ inline void DrawMotionEstimatorObservation(const MotionEstimatorObservation& obs
     }
   };
   const bool nr = enabled.load(std::memory_order_relaxed);
-  const bool independent = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
-  const bool dlaa = native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
+  const bool independent = EffectiveIndependentFgEnabled();
+  const bool dlaa = EffectiveNativeDlaaEnabled();
   const auto& external = observation.external_ffx_amd;
   const bool external_hq = external.grid.width != 0 && external.refinement.requested == AmdFlowRefinement::HIGH;
   ui::RowLabel("Motion vectors");
@@ -34110,7 +34127,12 @@ inline void DrawAmdMotionAnalysis(const temporal_backend::AmdAnalysisUse& amd) {
   ImGui::EndGroup();
 }
 
-inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_runtime* runtime) {
+inline void DrawTemporalGuideEstimationToggle(const ui::PanelText& text) {
+  ToggleSetting(text, kSetTemporalGuideEstimation, "Optical flow and depth estimation",
+      "Enable Nexus optical flow and depth estimation for frames without usable game guides.");
+}
+
+inline void DrawGuideEstimationSettings(const ui::PanelText& text, reshade::api::effect_runtime* runtime) {
   constexpr const char* kFgToggleValues[] = {"Off", "On"};
   ChoiceSetting(text, kSetNativeDlaa, "DLAA (Estimated Motion)", kFgToggleValues,
       "Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.");
@@ -34207,6 +34229,11 @@ inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_
   }
   DrawAmdMotionAnalysis(observation.amd);
   DrawTemporalParameterSaveStatus(std::span(independent_fg_saved.parameters).subspan<1, kMotionPersistenceCount>());
+}
+
+inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_runtime* runtime) {
+  DrawTemporalGuideEstimationToggle(text);
+  if (TemporalGuideEstimationEnabled()) DrawGuideEstimationSettings(text, runtime);
   if (hook_point.load() == kHookPresent) {
     if (text.modern) {
       if (ui_open_present_settings) {
@@ -34331,10 +34358,17 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     settings.xefg_single_color.creation_locked = true;
   }
   const bool external = panel::IsExternalOwner(actual.owner);
+  DrawTemporalGuideEstimationToggle(text);
+  const bool estimation = TemporalGuideEstimationEnabled();
+  ImGui::BeginDisabled(!estimation);
   ToggleSetting(text, kSetIndependentFg, external
       ? "Provide inputs to external FG" : "Independent frame generation",
       "Generate an intermediate frame between application frames using estimated motion and depth. "
       "Works independently of Neural Rendering. Restart the game after enabling it for the first time.");
+  ImGui::EndDisabled();
+  if (!estimation) {
+    ImGui::TextWrapped("%s", text.Tr("Enable optical flow and depth estimation to use independent frame generation."));
+  }
   if ((runtime == nullptr || runtime->get_device()->get_api() != reshade::api::device_api::vulkan)
       && !external) {
     constexpr const char* kIndependentFgEngines[] = {"Intel XeSS-FG", "AMD FSR"};
@@ -34343,8 +34377,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ChoiceSetting(text, kSetIndependentDxgiBackend, "Independent FG engine", kIndependentFgEngines,
         "The change takes effect after restarting the game.", {}, kIndependentFgEngineValues);
   }
-  DrawMissingDepthPolicy(runtime, text);
-  settings.enabled.requested = independent_fg_enabled.load(std::memory_order_relaxed);
+  if (estimation) DrawMissingDepthPolicy(runtime, text);
+  settings.enabled.requested = EffectiveIndependentFgEnabled() ? 1u : 0u;
   settings.engine.requested = independent_dxgi_backend.load(std::memory_order_relaxed);
   settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;
   const auto status = panel::Project(settings, actual);
@@ -34526,7 +34560,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     rate_detail(panel::RateBasis::SUBMITTED, submitted_fps);
   }
   rate_detail(panel::RateBasis::DISPLAYED, displayed_fps);
-  if (ui::ActionButton(ui::Tr("Motion estimation settings"), "open_motion_settings")) {
+  if (estimation && ui::ActionButton(ui::Tr("Motion estimation settings"), "open_motion_settings")) {
     ui_menu_page = static_cast<int>(panel::Page::QUALITY);
     ui_open_motion_settings = true;
   }
@@ -36899,8 +36933,8 @@ inline DWORD WINAPI OpenLogFolderMain(void* module) {
 // the report buttons; the alpha44 counters stay one click down.
 inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runtime* runtime) {
   ui::SectionCaption(ui::text::kResources, nullptr, false);
-  DrawAmdMotionAnalysis(ObserveMotionEstimator(runtime).amd);
-  if (independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+  if (TemporalGuideEstimationEnabled()) DrawAmdMotionAnalysis(ObserveMotionEstimator(runtime).amd);
+  if (EffectiveIndependentFgEnabled()) {
     std::optional<temporal_backend::WindowResult> status;
     const auto* device = (runtime != nullptr ? runtime->get_device() : nullptr);
     if (device != nullptr && device->get_api() == reshade::api::device_api::vulkan
@@ -38392,6 +38426,8 @@ inline void LoadConfiguration() {
   configuration::Get(nullptr, kConfigSection, "NRHookPoint", saved_hook_point);
   configuration::Get(
       nullptr, kConfigSection, "NRPresentGuides", saved_present_guides);
+  bool saved_guide_estimation = false;
+  configuration::Get(nullptr, kConfigSection, kSetTemporalGuideEstimation.key, saved_guide_estimation);
   configuration::Get(nullptr, kConfigSection, "NRIndependentFG", saved_independent_fg);
   configuration::Get(nullptr, kConfigSection, kSetIndependentDxgiBackend.key, saved_independent_dxgi_backend);
   // The host's typed getter accepts a numeric prefix, such as "2" in
@@ -39298,6 +39334,7 @@ inline void LoadConfiguration() {
       saved_hook_point, defaults::kHookPoint, 0u, 2u, "NRHookPoint");
   present_guides = SanitizeEnumKey(
       saved_present_guides, defaults::kPresentGuides, 0u, 2u, "NRPresentGuides");
+  temporal_guide_estimation_enabled.store(saved_guide_estimation);
   independent_fg_enabled = SanitizeEnumKey(saved_independent_fg, 0u, 0u, 1u, "NRIndependentFG");
   independent_dxgi_backend = SanitizeEnumKey(saved_independent_dxgi_backend, defaults::kIndependentDxgiBackend,
                                             0u, 1u, kSetIndependentDxgiBackend.key);
@@ -40318,7 +40355,7 @@ inline void RegisterReShadeCallbacks() {
         internal::GuardHook([&] {
           internal::InstallMixedPresentCopyHooks(native);
           if (internal::standalone_xefg_frontend.load(std::memory_order_acquire) != 0
-              && internal::independent_fg_enabled.load(std::memory_order_relaxed) != 0) {
+              && internal::EffectiveIndependentFgEnabled()) {
             internal::InstallPresentSourceHooks(native);
           }
         });

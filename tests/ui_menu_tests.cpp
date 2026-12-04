@@ -468,6 +468,7 @@ int main() {
         check(runtime::kSetIndependentFg.Get() == 0.f && runtime::kSetXeFGPresentPacing.Get() == 0.f
                   && runtime::kSetXeFGDx11CopyOrder.Get() == 0.f,
               "backend preferences leave independent frame generation, pacing and copy ordering Off by default");
+        check(!runtime::TemporalGuideEstimationEnabled(), "a missing master setting starts estimation Off");
       };
       load_theme_case(nullptr, ui::ThemeId::CYBER_NEON);
       check_defaults();
@@ -488,7 +489,7 @@ int main() {
             "older explicit FSR, AMD Standard and Preset, and NVOF Balanced selections survive an upgrade");
       std::puts("PASS production FG and motion defaults and saved preferences");
       const std::string controls =
-          "UiTheme=cyber_neon\nNRNativeDlaa=1\nNRMotionEstimator=0\n"
+          "UiTheme=cyber_neon\nNRNativeDlaa=1\nNRIndependentFG=1\nNRMotionEstimator=0\n"
           "NRAmdAnalysisDetail=1\nNRAmdAnalysisSize=3\nNRAmdAnalysisWidth=1280\nNRAmdAnalysisPercent=70\nNRAmdFlowRefinement=1\n"
           "NRNvofPreset=2\nNRNvofOutputGrid=2\nNRNvofAnalysisWidth=1280\nNRNvofTemporalHints=0\n"
           "NRNvofAnalysisSize=4\nNRNvofSourcePercent=60\n"
@@ -496,7 +497,25 @@ int main() {
           "NRIndependentFfxHybridSpin=7\nNRIndependentFfxFenceEvent=1\n"
           "NRIndependentFGBackend=1\nNRIndependentXeFGFrames=3\nNRIndependentXeLLOutputFps=125\n";
       load_theme_case((section + controls).c_str(), ui::ThemeId::CYBER_NEON);
-      check(runtime::kSetNativeDlaa.Get() == 1, "production loader enables estimated-motion DLAA");
+      check(runtime::kSetNativeDlaa.Get() == 1.f && runtime::kSetIndependentFg.Get() == 1.f
+                && !runtime::EffectiveNativeDlaaEnabled() && !runtime::EffectiveIndependentFgEnabled(),
+            "an older INI preserves DLAA and FG requests without enabling their runtime paths");
+      const auto& master = runtime::kSetTemporalGuideEstimation;
+      const auto* master_rule = renodx::addons::dlss5::presets::FindRule(master.key);
+      check(master_rule != nullptr && !runtime::preset_ui::InScope(*master_rule, renodx::addons::dlss5::presets::Scope::FULL, 1),
+            "the master remains local when applying even a full preset");
+      master.Commit(1.f);
+      runtime::LoadConfiguration();
+      check(runtime::TemporalGuideEstimationEnabled() && runtime::EffectiveNativeDlaaEnabled()
+                && runtime::EffectiveIndependentFgEnabled() && runtime::ReadPresentRestoreRaw(master.key) == "1",
+            "explicit master On persists and restores the saved requests");
+      master.Commit(0.f);
+      runtime::LoadConfiguration();
+      check(!runtime::TemporalGuideEstimationEnabled() && !runtime::EffectiveIndependentFgEnabled()
+                && !runtime::EffectiveNativeDlaaEnabled() && runtime::ReadPresentRestoreRaw(master.key) == "0"
+                && runtime::kSetNativeDlaa.Get() == 1.f && runtime::kSetIndependentFg.Get() == 1.f,
+            "explicit master Off persists without overwriting either request");
+      std::puts("PASS production guide estimation master configuration and effective requests");
       check(runtime::RequestedFfxPacing() == temporal::ffx_pacing::Settings{
           .safety_margin_ms = 0.25f, .variance_factor = 0.5f, .hybrid_sleep = true,
           .hybrid_spin_units = 7, .fence_event_wait = true},

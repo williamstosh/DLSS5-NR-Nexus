@@ -70,6 +70,8 @@ struct Module {
   ReadCameraSamplesDx12Fn read_camera_samples = nullptr;
   DiscardCameraDx12Fn discard_camera = nullptr;
   DestroyDx12Fn destroy = nullptr;
+  CreateDx12Fn create_native_guides = nullptr;
+  RecordWithMotionSourceDx12Fn record_native_guides = nullptr;
   temporal_dxgi::WindowFunctions window;
   bool (*accepted_output_dxgi)(IDXGISwapChain4*, HWND, uint64_t, bool, double*) noexcept = nullptr;
   double (*read_displayed_sample_dxgi)(IDXGISwapChain4*, HWND, uint64_t, int64_t*) noexcept = nullptr;
@@ -162,6 +164,8 @@ inline void Load() {
   candidate->discard_camera = reinterpret_cast<DiscardCameraDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalDiscardCameraDx12"));
   candidate->destroy = reinterpret_cast<DestroyDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalDestroyDx12"));
   const auto symbol = [&](const char* name) { return GetProcAddress(candidate->image, name); };
+  candidate->create_native_guides = reinterpret_cast<CreateDx12Fn>(symbol("NexusTemporalCreateNativeGuidesDx12"));
+  candidate->record_native_guides = reinterpret_cast<RecordWithMotionSourceDx12Fn>(symbol("NexusTemporalRecordNativeGuidesDx12"));
   candidate->enable_standalone_estimate = reinterpret_cast<EnableStandaloneEstimateDx12Fn>(
       symbol("NexusTemporalEnableStandaloneEstimateDx12"));
   candidate->enqueue_standalone_estimate = reinterpret_cast<EnqueueStandaloneEstimateDx12Fn>(

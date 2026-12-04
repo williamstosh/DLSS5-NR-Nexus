@@ -7,10 +7,10 @@ inline uint32_t RecordNativePresentGuides(
     const FeatureState& feature, uint32_t create_flags) {
   using namespace reshade::api;
   const auto policy = present_guides.load(std::memory_order_relaxed);
-  const bool fg = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  const bool fg = EffectiveIndependentFgEnabled();
   const bool nr = enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent
       && policy != kPresentGuidesNever && temporal_vulkan_present_ready.load(std::memory_order_relaxed);
-  const bool dlaa = native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
+  const bool dlaa = EffectiveNativeDlaaEnabled();
   if (!fg && !nr && !dlaa) return 0;
 
   auto* block = const_cast<NVSDK_NGX_Parameter*>(parameters);

@@ -905,7 +905,7 @@ inline fg::xefg::OrdinaryPresentAttempt BeginOrdinaryPresentAttempt(
   const auto api = swapchain->get_device()->get_api();
   const bool d3d12 = api == reshade::api::device_api::d3d12;
   const bool dlaa_dx11 = api == reshade::api::device_api::d3d11
-      && native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
+      && EffectiveNativeDlaaEnabled();
   if (!d3d12 && !dlaa_dx11 && (api != reshade::api::device_api::d3d11
       || !enabled.load(std::memory_order_relaxed) || !PresentHookServes())) return {};
   const auto backbuffer = swapchain->get_current_back_buffer();
@@ -2000,7 +2000,7 @@ inline void ObserveStandaloneSrActivity(const StandaloneSrObservation& observati
                                          output_framerate::OutputIdentity source_owner, bool d3d11) {
   const auto& owner = observation.owner;
   if (observation.returned_ns == 0 || device == nullptr || owner.device != reinterpret_cast<uintptr_t>(device)
-      || (source_owner && source_owner != owner) || independent_fg_enabled.load(std::memory_order_relaxed) == 0
+      || (source_owner && source_owner != owner) || !EffectiveIndependentFgEnabled()
       || observation.configuration != configuration_generation.load(std::memory_order_relaxed)
       || owner != output_framerate::MatchNativeSwapchain(standalone_xefg_frontend.load(std::memory_order_acquire))) return;
   auto& stream = present_streams[reinterpret_cast<const void*>(owner.swapchain)];
@@ -2361,7 +2361,7 @@ inline bool InstallMixedPresentCopyHooks(ID3D12GraphicsCommandList* list, bool u
 inline void ObserveStandaloneSceneWrite(ID3D12GraphicsCommandList* list, ID3D12Resource* destination,
                                          const PresentGuideSet* exact_producer = nullptr) {
   if (destination == nullptr || SuppressCommandStateObservation()
-      || independent_fg_enabled.load(std::memory_order_relaxed) == 0
+      || !EffectiveIndependentFgEnabled()
       || temporal_backend::IsCameraNeutralCommandsDx12(list)) return;
   const auto resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(destination));
   if (resource == 0) return;
@@ -2474,10 +2474,10 @@ inline void CapturePresentGuides(
   const bool identified_sr = successful_dlss_sr && !mixed_predecessor && source != features.end()
       && EditReuseSourceConfirmed(handle, source->second) && source->second.sr_sequence != 0;
   auto capture_output = ResolvePresentSourceOutput(handle, output);
-  const bool dlaa_admitted = identified_sr && native_dlaa_enabled.load(std::memory_order_relaxed) != 0
+  const bool dlaa_admitted = identified_sr && EffectiveNativeDlaaEnabled()
       && capture_output && output_framerate::FindPresentColorOwnerForRoute(capture_output)
       && queue_tracking_active.load(std::memory_order_relaxed) && command_list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT;
-  const bool observe_standalone = identified_sr && independent_fg_enabled.load(std::memory_order_relaxed) != 0
+  const bool observe_standalone = identified_sr && EffectiveIndependentFgEnabled()
       && queue_tracking_active.load(std::memory_order_relaxed)
       && command_list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT;
   output_framerate::OutputIdentity owner;
@@ -2575,10 +2575,11 @@ inline void CapturePresentGuides(
   const D3D12_RESOURCE_DESC depth_desc = (depth != nullptr ? depth->GetDesc() : D3D12_RESOURCE_DESC{});
   const D3D12_RESOURCE_DESC output_desc = output->GetDesc();
   const bool independent_inputs = (standalone_only || owner_stream != nullptr) && !mixed_predecessor;
+  const bool allow_partial_guides = independent_inputs || (!mixed_predecessor && !TemporalGuideEstimationEnabled());
   for (const auto& [resource, desc] : {std::pair{&motion, &motion_desc}, std::pair{&depth, &depth_desc}}) {
     if (*resource != nullptr && (desc->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
                                 || desc->DepthOrArraySize != 1 || desc->SampleDesc.Count != 1)) {
-      if (!independent_inputs) return;
+      if (!allow_partial_guides) return;
       *resource = nullptr;
     }
   }
@@ -2744,15 +2745,15 @@ inline void CapturePresentGuides(
   if (depth == nullptr) RetirePresentResource(&target->depth);
   const bool motion_cloned = motion == nullptr
       || ensure_clone(&target->motion, motion_desc, L"" NR_NEXUS_NAME " present motion capture");
-  const bool depth_cloned = (motion_cloned || independent_inputs)
+  const bool depth_cloned = (motion_cloned || allow_partial_guides)
       && (depth == nullptr || ensure_clone(&target->depth, depth_desc, L"" NR_NEXUS_NAME " present depth capture"));
-  if (!independent_inputs && (!motion_cloned || !depth_cloned)) {
+  if (!allow_partial_guides && (!motion_cloned || !depth_cloned)) {
     device->Release();
     return;
   }
   if (!motion_cloned) motion = nullptr;
   if (!depth_cloned) depth = nullptr;
-  if (independent_inputs && motion == nullptr && depth == nullptr) {
+  if (allow_partial_guides && motion == nullptr && depth == nullptr) {
     device->Release();
     return;
   }
@@ -2940,9 +2941,9 @@ inline bool CapturePresentGuides11(
   const bool standalone_only = !nr_wants_guides;
   const bool require_owner = standalone_only || require_camera;
   const auto frontend = (require_owner ? standalone_xefg_frontend.load(std::memory_order_acquire) : 0);
-  const bool standalone = frontend != 0 && independent_fg_enabled.load(std::memory_order_relaxed) != 0;
-  const bool dlaa = !require_camera && native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
-  if (require_owner && ((!independent_fg_enabled.load(std::memory_order_relaxed) && !dlaa)
+  const bool standalone = frontend != 0 && EffectiveIndependentFgEnabled();
+  const bool dlaa = !require_camera && EffectiveNativeDlaaEnabled();
+  if (require_owner && ((!EffectiveIndependentFgEnabled() && !dlaa)
                         || sr_attempt.sequence == 0)) return false;
   if (context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED) {
     static bool said = false;  // runtime_mutex
@@ -2984,7 +2985,7 @@ inline bool CapturePresentGuides11(
       return false;
     }
   }
-  const bool independent_inputs = standalone_only || fg_owner || require_camera;
+  const bool allow_partial_guides = standalone_only || fg_owner || require_camera || !TemporalGuideEstimationEnabled();
   D3D11_TEXTURE2D_DESC motion_desc = {};
   D3D11_TEXTURE2D_DESC depth_desc = {};
   D3D11_TEXTURE2D_DESC output_desc = {};
@@ -2997,7 +2998,7 @@ inline bool CapturePresentGuides11(
   }
   for (const auto& [resource, desc] : {std::pair{&motion, &motion_desc}, std::pair{&depth, &depth_desc}}) {
     if (*resource != nullptr && (desc->ArraySize != 1 || desc->SampleDesc.Count != 1)) {
-      if (!independent_inputs) return false;
+      if (!allow_partial_guides) return false;
       *resource = nullptr;
     }
   }
@@ -3091,15 +3092,15 @@ inline bool CapturePresentGuides11(
   if (motion == nullptr) ReleaseCom(target->motion11);
   if (depth == nullptr) ReleaseCom(target->depth11);
   const bool motion_cloned = motion == nullptr || ensure_clone(&target->motion11, motion_desc);
-  const bool depth_cloned = (motion_cloned || independent_inputs)
+  const bool depth_cloned = (motion_cloned || allow_partial_guides)
       && (depth == nullptr || ensure_clone(&target->depth11, depth_desc));
-  if ((require_camera && !motion_cloned) || (!independent_inputs && (!motion_cloned || !depth_cloned))) {
+  if ((require_camera && !motion_cloned) || (!allow_partial_guides && (!motion_cloned || !depth_cloned))) {
     device->Release();
     return false;
   }
   if (!motion_cloned) motion = nullptr;
   if (!depth_cloned) depth = nullptr;
-  if (motion == nullptr && depth == nullptr && fg_owner && !require_camera) {
+  if (motion == nullptr && depth == nullptr && !require_camera && (fg_owner || nr_wants_guides)) {
     device->Release();
     return false;
   }
@@ -4733,7 +4734,8 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   using temporal_backend::DepthPolicy;
   target.temporal_native_motion = guides != nullptr && guides->motion != nullptr;
   target.temporal_native_depth = guides != nullptr && guides->depth != nullptr;
-  const bool estimate_nr = target.guide_mode == kPresentGuidesOptional;
+  const bool estimation = TemporalGuideEstimationEnabled();
+  const bool estimate_nr = estimation && target.guide_mode == kPresentGuidesOptional;
   const bool shared_policy_source = target.temporal_source_generation != 0
       && target.temporal_source_sequence != 0 && target.temporal_media_ticket.sample == 0;
   const std::optional<DepthPolicy> depth_policy = (shared_policy_source
@@ -4742,7 +4744,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       || (shared_policy_source && !target.temporal_native_current));
   const bool needs_depth = (estimate_nr && (!target.temporal_native_depth
       || (shared_policy_source && !target.temporal_native_current)))
-      || (target.guide_mode == kPresentGuidesRequired && target.temporal_native_motion
+      || (estimation && target.guide_mode == kPresentGuidesRequired && target.temporal_native_motion
           && target.temporal_native_current && !target.temporal_native_depth);
   const uint64_t source_generation = (target.temporal_source_generation != 0
       ? target.temporal_source_generation : stream.application_output.generation);
@@ -4757,13 +4759,14 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       && early_source.source_epoch == source_generation && early_source.source_sequence == source_sequence
       && stream.application_output == target.adaptive_output;
   const bool legacy_shared = !shared_source.depth_policy.has_value()
-      && native_dlaa_enabled.load(std::memory_order_relaxed) != 0
+      && EffectiveNativeDlaaEnabled()
       && shared_source.guides.width == guide_configuration.input_width
       && shared_source.guides.height == guide_configuration.input_height
       && (guides == nullptr || (guides->motion == nullptr && guides->depth == nullptr));
-  const bool shared_estimate = (legacy_shared || (shared_source.depth_policy.has_value()
+  const bool use_estimator = estimation && (needs_motion || needs_depth || target.temporal_fg_consumer);
+  const bool shared_estimate = use_estimator && (legacy_shared || (shared_source.depth_policy.has_value()
           && (early_source_matches || dlaa_source_matches)))
-      && (needs_motion || needs_depth || target.temporal_fg_consumer) && !mixed
+      && !mixed
       && target.domain == present_restore_scope::Domain::FINAL_PRESENT
       && stream.standalone_submission.queue.Get() == native_queue
       && shared_source.context != nullptr && shared_source.HasGuides(source_generation, source_sequence);
@@ -4773,7 +4776,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   temporal_backend::AmdAnalysisUse amd_analysis;
   const temporal_backend::client::Delivery* guide_delivery = (shared_estimate ? &shared_source : nullptr);
   std::optional<DepthPolicy> recorded_depth_policy;
-  if (!shared_estimate && (needs_motion || needs_depth || target.temporal_fg_consumer)
+  if (!shared_estimate && use_estimator
       && !mixed && target.domain == present_restore_scope::Domain::FINAL_PRESENT
       && stream.fg_multiplier == 1 && stream.application_output == target.adaptive_output
       && source_sequence != 0 && backbuffer != nullptr
@@ -5510,7 +5513,7 @@ inline void ObservePresentSourceCopy(ID3D12GraphicsCommandList* list, ID3D12Reso
                                      ID3D12Resource* destination, bool full, bool native_whole = false) {
   if (source == nullptr || destination == nullptr || SuppressCommandStateObservation()) return;
   const bool observe_base = ObservesPresentBaseFrames() || ObservesAdaptiveSourceDelivery();
-  if (!observe_base && independent_fg_enabled.load(std::memory_order_relaxed) == 0) return;
+  if (!observe_base && !EffectiveIndependentFgEnabled()) return;
   const auto input = renodx::utils::directx::NativeIdentity(source);
   const auto output = renodx::utils::directx::NativeIdentity(destination);
   if (input == nullptr || output == nullptr || input == output) return;
@@ -7716,7 +7719,7 @@ inline void RunPresentPath(
     target.temporal_reset = !temporal_pair.continuous || (new_frame && contract.frame_reset != 0);
     stream.temporal_game_reset |= target.temporal_reset;
     target.temporal_fg_consumer = (stream.temporal_fg_owner || stream.temporal_provider_consumer)
-        && independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+        && EffectiveIndependentFgEnabled();
     target.temporal_xefg_camera = target.temporal_fg_consumer && stream.temporal_frontend != 0
         && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire)
         && !stream.temporal_media_source.associated;

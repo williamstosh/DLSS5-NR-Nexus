@@ -216,7 +216,8 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
     }
     auto& stream = entry->second;
     const auto& pair = stream.temporal_source.pair;
-    if (!stream.temporal_fg_owner || stream.temporal_frontend != reinterpret_cast<uintptr_t>(captured.frontend)
+    if (!EffectiveIndependentFgEnabled() || !stream.temporal_fg_owner
+        || stream.temporal_frontend != reinterpret_cast<uintptr_t>(captured.frontend)
         || stream.temporal_epoch != request.epoch || pair.current.source.sequence != request.sequence
         || !stream.temporal_source_new || stream.temporal_source_pending || stream.temporal_media_source.associated
         || stream.temporal_delivery.edited || stream.temporal_delivery.HasGuides(request.epoch, request.sequence)
@@ -415,9 +416,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
   const auto output = output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), color.handle);
   if (!output) return;
   if (module != nullptr && api == reshade::api::device_api::d3d12
+      && TemporalGuideEstimationEnabled()
       && !temporal_resource_device_installed.load(std::memory_order_acquire)
-      && (independent_fg_enabled.load(std::memory_order_relaxed) != 0
-          || native_dlaa_enabled.load(std::memory_order_relaxed) != 0
+      && (EffectiveIndependentFgEnabled()
+          || EffectiveNativeDlaaEnabled()
           || (enabled.load(std::memory_order_relaxed)
               && present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional))) {
     auto* resource = reinterpret_cast<ID3D12Resource*>(color.handle);
@@ -444,7 +446,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     }
   }
   auto* frontend = reinterpret_cast<IDXGISwapChain4*>(swapchain->get_native());
-  const bool requested = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  const bool requested = EffectiveIndependentFgEnabled();
   const auto owns = (module == nullptr ? nullptr
       : api == reshade::api::device_api::d3d12 ? module->owns_frontend12 : module->owns_frontend11);
   const bool own_window = owns != nullptr && owns(frontend);
@@ -476,7 +478,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
   const auto provider_backbuffer = (provider_feed ? reinterpret_cast<uintptr_t>(
       renodx::utils::directx::NativeIdentity(reinterpret_cast<ID3D12Resource*>(color.handle))) : 0);
   const bool provider_consumer = api == reshade::api::device_api::d3d12
-                                 && independent_fg_enabled.load(std::memory_order_relaxed) != 0
+                                 && EffectiveIndependentFgEnabled()
                                  && provider_feed && provider_application_registration;
   uint32_t width = 0, height = 0;
   if (api == reshade::api::device_api::d3d12) {
@@ -661,7 +663,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     }
     const bool nr_present = enabled.load(std::memory_order_relaxed)
                             && hook_point.load(std::memory_order_relaxed) == kHookPresent;
-    const bool dlaa_consumer = native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
+    const bool dlaa_consumer = EffectiveNativeDlaaEnabled();
     if (!dlaa_consumer && stream.dlaa.output != nullptr) stream.dlaa.Retire();
     if (!stream.temporal_fg_owner && !stream.temporal_provider_consumer && !dlaa_consumer) {
       stream.standalone_submission.RetireCompleted(&stream.standalone_guides);
@@ -699,7 +701,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         stream.standalone_camera_token = 0;
         stream.standalone_camera_frames = {};
         stream.standalone_depth_sources = {};
-        if (api == reshade::api::device_api::d3d12 && body_delivery.guides.body_readback == nullptr) {
+        if (TemporalGuideEstimationEnabled() && api == reshade::api::device_api::d3d12
+            && body_delivery.guides.body_readback == nullptr) {
           auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
           renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
           const auto color_space = (space == reshade::api::color_space::hdr10_pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
@@ -918,7 +921,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                           && api == reshade::api::device_api::d3d11
                           && !stream.temporal_delivery.HasGuides(stream.temporal_epoch, sequence);
     if (capture_pre_effects && full_dx11_pre_effects_event && !stream.temporal_source_pending
-        && !stream.temporal_media_source.associated && native_dlaa_enabled.load(std::memory_order_relaxed) == 0
+        && !stream.temporal_media_source.associated && !EffectiveNativeDlaaEnabled()
         && !stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence)) {
       const auto* device = renodx::utils::directx::NativeIdentity(
           reinterpret_cast<IUnknown*>(queue->get_device()->get_native()));
@@ -965,7 +968,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
 
 inline void OnHostGuiOverlay(reshade::api::effect_runtime* runtime) {
   if (runtime == nullptr || !temporal_callbacks_active.load(std::memory_order_acquire)
-      || shutting_down.load(std::memory_order_acquire) || independent_fg_enabled.load(std::memory_order_relaxed) == 0
+      || shutting_down.load(std::memory_order_acquire) || !EffectiveIndependentFgEnabled()
       || runtime->get_device() == nullptr) return;
   auto* frontend = reinterpret_cast<IDXGISwapChain4*>(runtime->get_native());
   std::shared_ptr<temporal_backend::client::Module> module;
@@ -1055,8 +1058,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   const bool before_nr = turn == StandaloneSourceTurn::BEFORE_NR;
   const bool early_guides = turn == StandaloneSourceTurn::EARLY_GUIDES;
   if (api != reshade::api::device_api::d3d12 && (!bridged || !before_nr)) return;
-  const bool dlaa_requested = native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
-  const bool fg_requested = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  const bool dlaa_requested = EffectiveNativeDlaaEnabled();
+  const bool fg_requested = EffectiveIndependentFgEnabled();
   if (early_guides && dlaa_requested) return;
   if ((before_nr && (!dlaa_requested || !hooks_enabled.load(std::memory_order_relaxed)))
       || (!before_nr && !fg_requested)) return;
@@ -1604,7 +1607,7 @@ inline bool PrepareIndependentWindow(
     IDXGISwapChain4* chain, const temporal_backend::Dx11SourceFrame* bridge_frame, temporal_backend::WindowFrameDx12* frame,
     const temporal_dxgi::Dx12SourceFrame* source_frame = nullptr,
     temporal_backend::Dx11PrepareReceipt* prepare_receipt = nullptr) {
-  if (!temporal_callbacks_active.load(std::memory_order_acquire) || independent_fg_enabled.load(std::memory_order_relaxed) == 0) {
+  if (!temporal_callbacks_active.load(std::memory_order_acquire) || !EffectiveIndependentFgEnabled()) {
     return false;
   }
   RuntimeLock lock(runtime_mutex);
@@ -1793,7 +1796,7 @@ inline bool SubmitOptiTemporalFrame(const fg::xefg::SourceTemporalAccess& access
     });
     return false;
   };
-  if (independent_fg_enabled.load(std::memory_order_relaxed) == 0 || access.native_guides) return retire();
+  if (!EffectiveIndependentFgEnabled() || access.native_guides) return retire();
   if (parameters != nullptr
       && (parameters->DirtyRectsCount != 0 || parameters->pScrollRect != nullptr || parameters->pScrollOffset != nullptr)) {
     // The existing owner must close a partial image before it can be used
@@ -2554,7 +2557,7 @@ inline HRESULT CreateIndependentDxgi(
       RetryStandaloneXeFGRetirements();
       if (StandaloneXeFGWindowRetiring(request->window)) return DXGI_ERROR_INVALID_CALL;
     }
-    if (independent_fg_enabled.load(std::memory_order_relaxed) == 0) return decline(Startup::NOT_REQUESTED);
+    if (!EffectiveIndependentFgEnabled()) return decline(Startup::NOT_REQUESTED);
     // An upstream FG provider can reach the native factory through ReShade's
     // trampoline. Its own creation must not acquire a second presenting owner.
     // A provider DLL merely loaded in the process does not claim this call.

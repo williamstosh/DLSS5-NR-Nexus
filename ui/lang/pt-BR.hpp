@@ -12,6 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kPtBr[] = {
+    {"Optical flow and depth estimation", "Fluxo óptico e estimativa de profundidade"},
+    {"Enable optical flow and depth estimation to use independent frame generation.", "Ative o fluxo óptico e a estimativa de profundidade para usar a geração independente de quadros."},
+    {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "Ativa o fluxo óptico e a estimativa de profundidade do Nexus em quadros sem dados utilizáveis de movimento ou profundidade do jogo."},
     {"Depth estimator", "Estimador de profundidade"},
     {"Game depth", "Profundidade do jogo"},
     {"Fixed plane", "Plano fixo"},

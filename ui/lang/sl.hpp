@@ -12,6 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kSl[] = {
+    {"Optical flow and depth estimation", "Optični tok in ocenjevanje globine"},
+    {"Enable optical flow and depth estimation to use independent frame generation.", "Za neodvisno ustvarjanje sličic vklopite optični tok in ocenjevanje globine."},
+    {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "Vklopi optični tok in ocenjevanje globine v Nexusu za sličice brez uporabnih podatkov o gibanju ali globini iz igre."},
     {"Depth estimator", "Ocenjevalnik globine"},
     {"Game depth", "Globina iz igre"},
     {"Fixed plane", "Fiksna ravnina"},

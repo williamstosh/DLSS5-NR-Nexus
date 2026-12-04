@@ -12,6 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kTr[] = {
+    {"Optical flow and depth estimation", "Optik akış ve derinlik tahmini"},
+    {"Enable optical flow and depth estimation to use independent frame generation.", "Bağımsız kare üretimini kullanmak için optik akışı ve derinlik tahminini etkinleştirin."},
+    {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "Oyundan alınan hareket veya derinlik verileri kullanılamayan kareler için Nexus optik akışını ve derinlik tahminini etkinleştirir."},
     {"Depth estimator", "Derinlik tahmincisi"},
     {"Game depth", "Oyun derinliği"},
     {"Fixed plane", "Sabit düzlem"},

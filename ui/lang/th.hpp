@@ -12,6 +12,9 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kTh[] = {
+    {"Optical flow and depth estimation", "โฟลว์เชิงแสงและการประมาณความลึก"},
+    {"Enable optical flow and depth estimation to use independent frame generation.", "เปิดโฟลว์เชิงแสงและการประมาณความลึกเพื่อใช้การสร้างเฟรมแบบอิสระ"},
+    {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "เปิดใช้โฟลว์เชิงแสงและการประมาณความลึกของ Nexus สำหรับเฟรมที่ไม่มีข้อมูลการเคลื่อนไหวหรือความลึกจากเกมที่ใช้งานได้"},
     {"Depth estimator", "ตัวประมาณความลึก"},
     {"Game depth", "ความลึกจากเกม"},
     {"Fixed plane", "ระนาบคงที่"},

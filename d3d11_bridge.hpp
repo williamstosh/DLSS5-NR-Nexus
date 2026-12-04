@@ -2198,7 +2198,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       ID3D12Resource* twins[bridge::kResourceKeyCount] = {
           set->color12, set->output12, set->motion12, set->depth12, set->exposure12};
       using temporal_backend::DepthPolicy;
-      const bool estimate_nr = present != nullptr && present->guide_mode == 0;
+      const bool estimation = TemporalGuideEstimationEnabled();
+      const bool estimate_nr = estimation && present != nullptr && present->guide_mode == 0;
       const bool shared_policy_source = present != nullptr && present->temporal_source_generation != 0
           && present->temporal_source_sequence != 0 && present->temporal_media_ticket.sample == 0;
       const std::optional<DepthPolicy> depth_policy = (shared_policy_source
@@ -2208,14 +2209,15 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       const bool native_depth = native_current && present->temporal_native_depth;
       const bool needs_motion = estimate_nr && !native_motion;
       const bool needs_depth = !native_depth && (estimate_nr
-          || (present != nullptr && present->guide_mode == 1 && native_motion && present->temporal_native_current));
+          || (estimation && present != nullptr && present->guide_mode == 1 && native_motion
+              && present->temporal_native_current));
       const auto color_space = (present != nullptr && present->hdr_color_space == reshade::api::color_space::hdr10_pq
           ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
           : present != nullptr && present->hdr_color_space == reshade::api::color_space::scrgb
               ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
       bool guides_recorded = false;
       if (const auto* candidate = (present != nullptr ? present->early_dx11_guides : nullptr);
-          candidate != nullptr && (present->reusable_dx11_neutral_guides || candidate->depth_policy.has_value())
+          estimation && candidate != nullptr && (present->reusable_dx11_neutral_guides || candidate->depth_policy.has_value())
           && present->early_dx11_guide_queue == bridge.queue && present->early_dx11_guide_color_space == color_space
           && candidate->context != nullptr
           && candidate->context->device == bridge.device12 && candidate->context->native != nullptr
@@ -2245,7 +2247,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           recorded_depth_policy = candidate->depth_policy;
         }
       }
-      if (early_guides == nullptr && present != nullptr && present->temporal_source_generation != 0
+      if (estimation && early_guides == nullptr && present != nullptr && present->temporal_source_generation != 0
           && present->temporal_source_sequence != 0
           && (present->temporal_fg_consumer || needs_motion || needs_depth)) {
         const auto color = nr_twin->GetDesc();
@@ -3050,8 +3052,8 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     return result;
   }
   if (!enabled.load()) {
-    if (!captured_camera_guides && (native_dlaa_enabled.load(std::memory_order_relaxed) != 0
-        || independent_fg_enabled.load(std::memory_order_relaxed) != 0)
+    if (!captured_camera_guides && (EffectiveNativeDlaaEnabled()
+        || EffectiveIndependentFgEnabled())
         && sr_attempt.sequence != 0) {
       const BridgeDeviceLock device_lock(context);
       if (device_lock.OwnsSection()) {

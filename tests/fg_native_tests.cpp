@@ -5119,6 +5119,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
     }
     if (temporal_guides) {
       namespace addon = renodx::addons::dlss5;
+      native::temporal_guide_estimation_enabled.store(true);
       addon::temporal_backend::client::Load();
       {
         std::shared_lock lock(addon::temporal_backend::client::modules.mutex);
@@ -6177,6 +6178,61 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           expect_pixels(value);
         }
       }
+    }
+    if (r3_warp) {
+      Check(native::EnsurePresentRing(gpu.device.Get()), "estimation master uses the actual Present ring");
+      auto ordinary = target;
+      ordinary.guide_mode = native::kPresentGuidesOptional;
+      owner.application_sequence = 1;
+      auto& ring = native::present_ring;
+      auto native_motion = gpu.Texture(8, 8, DXGI_FORMAT_R16G16_FLOAT);
+      auto native_depth = gpu.Texture(8, 8, DXGI_FORMAT_R32_FLOAT);
+      for (const auto& guide : {native_motion, native_depth}) {
+        gpu.Write(guide.Get(), 0);
+        gpu.Transition(guide.Get(), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE);
+      }
+      submit();
+      const auto evaluate = [&](bool estimation_enabled, native::PresentGuideSet* capture) {
+        native::temporal_guide_estimation_enabled.store(estimation_enabled);
+        ++owner.application_sequence;
+        auto* slot = &ring.slots[(ring.submitted + 1) % native::kPresentRing];
+        wait_present_fence(ring.fence, slot->value);
+        auto* motion = capture != nullptr && capture->motion != nullptr ? capture->motion : guides[2].Get();
+        auto* depth = capture != nullptr && capture->depth != nullptr ? capture->depth : guides[3].Get();
+        auto& block = native::FillPresentBlock(&owner, color.Get(), motion, depth, contracts[1], 8, 8, 1.f, 0, true);
+        const auto calls = model_calls;
+        {
+          const renodx::addons::dlss5::ngx_serial::PresentTurn turn;
+          Check(turn.owns(), "estimation master fixture owns the NGX turn");
+          const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+          Check(native::SubmitPresentGroup(gpu.queue.Get(), nullptr, slot, owner, block, capture, ordinary, true, {}),
+                "Optional NR continues through ordinary Present");
+        }
+        wait_present_fence(ring.fence, slot->value);
+        Check(model_calls > calls, "NR records a model evaluation with the selected inputs");
+        Check((slot->temporal != nullptr) == estimation_enabled, "only master On admits this source to the estimator");
+        if (!estimation_enabled) {
+          Check(slot->temporal_output.source_sequence == 0
+                    && native::GetD3D12Resource(&block, NVSDK_NGX_Parameter_MotionVectors) == motion
+                    && native::GetD3D12Resource(&block, NVSDK_NGX_Parameter_Depth) == depth,
+                "master Off preserves individual native and neutral guide bindings without a synthetic delivery");
+        }
+      };
+      native::PresentGuideSet capture;
+      capture.motion = native_motion.Get();
+      evaluate(false, &capture);
+      capture.motion = nullptr;
+      capture.depth = native_depth.Get();
+      evaluate(false, &capture);
+      capture.motion = native_motion.Get();
+      evaluate(false, &capture);
+      evaluate(false, nullptr);
+      evaluate(true, nullptr);
+      native::temporal_guide_estimation_enabled.store(false);
+      // The capture's resource pointers above borrow the fixture's textures.
+      capture.motion = nullptr;
+      capture.depth = nullptr;
+      std::cout << "PASS ordinary Present master Off retains native and neutral bindings and records NR; On admits estimation\n";
     }
     // Leave both models referenced by a real, unsubmitted list at retirement.
     record(false, 0);
