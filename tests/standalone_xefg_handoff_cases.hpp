@@ -34,8 +34,9 @@ enum class Output { BASE, OLD_INTERPOLATION, OLD_SDK_BASE, NEW_INTERPOLATION, NE
 enum class PresentStatus { NORMAL, MISSING, ZERO };
 enum class OldCallbacks {
   BASE, INTERPOLATION_THEN_ASYNC_BASE, SYNCHRONOUS_FOUR, SATURATE_PACED_RING, STAGED_RETRY, CONFIGURED_GROUP,
-  BASE_ACKNOWLEDGEMENT,
+  BASE_ACKNOWLEDGEMENT, CONFIRMED_ASYNC_TAIL,
 };
+enum class TailDelivery { SHORT, MISSING, NONBLOCKING, ACTIVE_SWITCH };
 enum class PendingInterpolation { PRODUCER_FENCE, PHYSICAL_BACKPRESSURE };
 enum class ColdCapacity { EXACT, FORMAT_LIMIT, READBACK_LIMIT };
 constexpr UINT BASE_ACKNOWLEDGEMENT_INTERPOLATIONS = 2;
@@ -95,12 +96,14 @@ struct Fixture : cases::Mock {
   std::vector<ComPtr<ID3D12Resource>> backbuffers;
   std::mutex output_mutex;
   std::array<Output, 40> physical_outputs{};
+  std::array<std::pair<UINT, UINT>, 40> physical_arguments{};
   struct {
     UINT attempts = 0;
     UINT flags = 0;
   } blocked_interpolation;
   DXGI_SWAP_CHAIN_DESC1 physical_desc{};
   backend::XeFGHandoffDx12 route;
+  backend::XeFGSelectBaseWithFlagsDx12 select_with_flags = nullptr;
   std::optional<backend::XeFGDx11CopyOrderControl> copy_order_control;
   std::atomic_bool inject_old_wait{true};
   std::atomic_bool old_wait_enqueued{false};
@@ -128,6 +131,10 @@ struct Fixture : cases::Mock {
   unsigned attempts_before_status = 0;
   UINT synchronous_callbacks = 0;
   UINT retry_sdk_presents = 0;
+  std::atomic_bool watch_tail_boundary{false};
+  std::atomic_bool tail_boundary_entered{false};
+  std::chrono::steady_clock::duration tail_boundary_time{};
+  UINT tail_boundary_flags = 0;
   std::atomic_uint32_t physical_buffer_lookups{0};
   std::vector<std::pair<UINT, UINT>> retained_present_arguments;
   std::atomic_uint32_t old_physical_attempts{0};
@@ -137,7 +144,8 @@ struct Fixture : cases::Mock {
   static Fixture& Get(Com* object) { return *static_cast<Fixture*>(object->mock); }
 
   bool UsesConfiguredCallbacks() const {
-    return old_callbacks == OldCallbacks::CONFIGURED_GROUP || old_callbacks == OldCallbacks::BASE_ACKNOWLEDGEMENT;
+    return old_callbacks == OldCallbacks::CONFIGURED_GROUP || old_callbacks == OldCallbacks::BASE_ACKNOWLEDGEMENT
+        || old_callbacks == OldCallbacks::CONFIRMED_ASYNC_TAIL;
   }
 
   bool ReadSdkPixels() const {
@@ -201,6 +209,7 @@ struct Fixture : cases::Mock {
       if (const auto result = display_marker.Submit(display_queue.Get()); FAILED(result)) return result;
     }
     physical_outputs[index] = output;
+    physical_arguments[index] = {interval, flags};
     ++presented;
     if (old_callback) {
       ++old_physical_attempts;
@@ -268,6 +277,8 @@ struct Fixture : cases::Mock {
       auto& fixture = Get(object);
       if (key == backend::XEFG_SELECT_BASE_DXGI && size == sizeof(fixture.route) && data != nullptr) {
         std::memcpy(&fixture.route, data, size);
+      } else if (key == backend::XEFG_SELECT_BASE_WITH_FLAGS_DXGI && size == sizeof(fixture.select_with_flags) && data != nullptr) {
+        std::memcpy(&fixture.select_with_flags, data, size);
       } else if (key == backend::XEFG_DX11_COPY_ORDER_CONTROL) {
         if (size == 0 && data == nullptr) {
           fixture.copy_order_control.reset();
@@ -280,6 +291,12 @@ struct Fixture : cases::Mock {
     });
     proxy.Set(5, +[](Com* object, REFGUID key, UINT* size, void* data) -> HRESULT {
       const auto& fixture = Get(object);
+      if (key == backend::XEFG_SELECT_BASE_WITH_FLAGS_DXGI && fixture.select_with_flags != nullptr) {
+        if (size == nullptr || data == nullptr || *size < sizeof(fixture.select_with_flags)) return E_INVALIDARG;
+        *size = sizeof(fixture.select_with_flags);
+        std::memcpy(data, &fixture.select_with_flags, *size);
+        return S_OK;
+      }
       if (key == backend::XEFG_DX11_COPY_ORDER_CONTROL && fixture.copy_order_control.has_value()) {
         if (size == nullptr || data == nullptr || *size < sizeof(*fixture.copy_order_control)) return E_INVALIDARG;
         *size = sizeof(*fixture.copy_order_control);
@@ -358,17 +375,25 @@ struct Fixture : cases::Mock {
         const bool tag_old = (old_context && fixture.old_callbacks != OldCallbacks::CONFIGURED_GROUP);
         const auto interpolation = (tag_old ? Output::OLD_INTERPOLATION : Output::NEW_INTERPOLATION);
         const auto base = (tag_old ? Output::OLD_SDK_BASE : Output::NEW_SDK_BASE);
+         const bool defer_tail = old_context && fixture.old_callbacks == OldCallbacks::CONFIRMED_ASYNC_TAIL
+             && fixture.app_sources == 2;
+         if (defer_tail) {
+           const auto result = fixture.generation_queue->Wait(fixture.block_old.Get(), 1);
+           if (FAILED(result)) return result;
+         }
+         const auto first_slot = fixture.sdk_chain->GetCurrentBackBufferIndex();
         for (UINT position = 0; position <= interpolations; ++position) {
           ComPtr<ID3D12Resource> target;
-          if (const auto result = fixture.sdk_chain->GetBuffer(fixture.sdk_chain->GetCurrentBackBufferIndex(),
-                                                               IID_PPV_ARGS(&target));
-              FAILED(result)) return result;
+           const auto slot = defer_tail ? (first_slot + position) % static_cast<UINT>(fixture.backbuffers.size())
+                                        : fixture.sdk_chain->GetCurrentBackBufferIndex();
+           if (const auto result = fixture.sdk_chain->GetBuffer(slot, IID_PPV_ARGS(&target)); FAILED(result)) return result;
           if (const auto result = fixture.sdk_base_copy.Begin(fixture.graphics_device.Get()); FAILED(result)) return result;
           const bool is_base = position == interpolations;
           const auto marker = (is_base ? fixture.app_sources : INTERPOLATION_MARKER + (configured_callbacks ? position : 0));
           fixture.sdk_base_copy.Paint(fixture.graphics_device.Get(), target.Get(),
                                       fixture.marker_rtv->GetCPUDescriptorHandleForHeapStart(), marker);
           if (const auto result = fixture.sdk_base_copy.Submit(fixture.generation_queue.Get()); FAILED(result)) return result;
+           if (defer_tail && position != 0) continue;
           if (const auto result = fixture.AdmitTagged(is_base ? base : interpolation, interval, flags); result != S_OK) {
             return result;
           }
@@ -523,6 +548,17 @@ struct Fixture : cases::Mock {
   static bool Select(void* context) noexcept {
     return adapter::SelectBase(context, {.interpolations = active->requested.load()});
   }
+  static bool SelectWithFlags(void* context, UINT flags) noexcept {
+    auto& fixture = *active;
+    const sdk::Settings requested{.interpolations = fixture.requested.load()};
+    if (!fixture.watch_tail_boundary.exchange(false)) return adapter::SelectBase(context, requested, flags);
+    const auto entry = std::chrono::steady_clock::now();
+    fixture.tail_boundary_flags = flags;
+    fixture.tail_boundary_entered.store(true);
+    const bool host = adapter::SelectBase(context, requested, flags);
+    fixture.tail_boundary_time = std::chrono::steady_clock::now() - entry;
+    return host;
+  }
   static backend::WindowResult Create(const backend::CreateWindowDx12* info, void** owner, IDXGISwapChain4** chain) noexcept {
     const auto requested = active->requested.load();
     const adapter::Options options{.maximum_interpolations = requested,
@@ -530,7 +566,8 @@ struct Fixture : cases::Mock {
           inputs->camera.available = true;
           inputs->motion.state = D3D12_RESOURCE_STATE_COMMON;
           inputs->depth.state = D3D12_RESOURCE_STATE_COMMON;
-        }, .settings = {.interpolations = requested}, .create_paced_output = &CreatePhysical, .select_base = &Select};
+         }, .settings = {.interpolations = requested}, .create_paced_output = &CreatePhysical,
+         .select_base = &Select, .select_base_with_flags = &SelectWithFlags};
     const auto result = adapter::Create(info, options, owner, chain, nullptr, nullptr, active->runtime);
     active->owner = *owner;
     return result;
@@ -540,7 +577,8 @@ struct Fixture : cases::Mock {
 inline int RunCase(bool simulate_interpolation, PresentStatus present_status = PresentStatus::NORMAL,
                    OldCallbacks old_callbacks = OldCallbacks::BASE, bool backpressure_old_base = false,
                    PendingInterpolation pending = PendingInterpolation::PRODUCER_FENCE,
-                   ColdCapacity cold_capacity = ColdCapacity::EXACT, bool verify_in_place_switch = false) {
+                   ColdCapacity cold_capacity = ColdCapacity::EXACT, bool verify_in_place_switch = false,
+                   TailDelivery tail = TailDelivery::SHORT) {
   unsigned failures = 0;
   const auto check = [&](bool passed, const char* name) {
     std::printf("%s %s\n", passed ? "PASS" : "FAIL", name);
@@ -558,13 +596,14 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   const bool staged_4x = (staged_retry || old_callbacks == OldCallbacks::SATURATE_PACED_RING);
   const bool configured_group = (old_callbacks == OldCallbacks::CONFIGURED_GROUP);
   const bool base_acknowledgement = (old_callbacks == OldCallbacks::BASE_ACKNOWLEDGEMENT);
+  const bool confirmed_tail = (old_callbacks == OldCallbacks::CONFIRMED_ASYNC_TAIL);
   if (staged_4x || fixture.UsesConfiguredCallbacks()) {
     fixture.runtime->image_state = sdk::compatibility::State::ENABLED;
     fixture.runtime->compatibility_capacity = 5;
   }
   if (staged_4x) {
     fixture.requested = 3;
-  } else if (base_acknowledgement) {
+  } else if (base_acknowledgement || confirmed_tail) {
     fixture.requested = BASE_ACKNOWLEDGEMENT_INTERPOLATIONS;
   }
   if (cold_capacity == ColdCapacity::FORMAT_LIMIT) {
@@ -577,7 +616,7 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   Fixture::active = &fixture;
   const DXGI_SWAP_CHAIN_DESC1 description{.Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
       .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
-      .BufferCount = (fixture.backpressure_old_interpolation ? 2u : 3u),
+       .BufferCount = (confirmed_tail ? 4u : fixture.backpressure_old_interpolation ? 2u : 3u),
       .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
   if (!check(SUCCEEDED(fixture.InitializeFixture(description)), "WARP queues and physical receiver initialize")) return 1;
   constexpr backend::WindowFunctionsDx12 functions{.create = &Fixture::Create,
@@ -666,6 +705,101 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
       fixture.readback_markers->Unmap(0, &no_writes);
       return ordered;
     };
+    if (confirmed_tail) {
+      constexpr UINT interval = 1;
+      constexpr UINT outputs = 3;
+      constexpr UINT source_flags = DXGI_PRESENT_RESTRICT_TO_OUTPUT;
+      const auto physical = owner->window->RetainPhysicalOutput();
+      const auto received = [&](UINT count) { return Await([&] { return fixture.presented.load() >= count; }); };
+      if (!check(physical != nullptr && present(interval) == S_OK && fixture.warmed_from_base && received(1)
+                     && drain_display(1) && verify_markers(0, 0, 1, Output::BASE, Output::UNEXPECTED),
+                 "confirmed tail: B1 warms on the physical chain")) return 1;
+      auto* receiver = owner->window->StagedPresenter();
+      if (!check(present(interval, source_flags) == S_OK && fixture.scheduled_interpolation
+                     && fixture.synchronous_callbacks == 1 && receiver->HasUnsettledOutputRange()
+                     && receiver->HasWholeGroupCapacity(outputs),
+                 "confirmed tail: source 2 returns SDK S_OK and 3 outputs with only I1 admitted")) return 1;
+
+      auto* old_chain = fixture.sdk_chain.Get();
+      std::array<HRESULT, 2> callbacks{E_PENDING, E_PENDING};
+      std::atomic_bool ready{false};
+      std::jthread deliver;
+      if (tail == TailDelivery::SHORT) {
+        deliver = std::jthread([&](std::stop_token stop) {
+          ready.store(true);
+          while (!fixture.tail_boundary_entered.load()) {
+            if (stop.stop_requested()) return;
+          }
+          const auto due = std::chrono::steady_clock::now() + std::chrono::microseconds(180);
+          while (std::chrono::steady_clock::now() < due) {}
+          callbacks[0] = fixture.AdmitTagged(Output::OLD_INTERPOLATION, interval, source_flags, old_chain);
+          callbacks[1] = fixture.AdmitTagged(Output::OLD_SDK_BASE, interval, source_flags, old_chain);
+        });
+        if (!Await([&] { return ready.load(); })) return 1;
+      }
+      if (tail == TailDelivery::ACTIVE_SWITCH) fixture.requested = 3;
+      fixture.watch_tail_boundary = true;
+      const UINT flags = source_flags | (tail == TailDelivery::NONBLOCKING ? DXGI_PRESENT_DO_NOT_WAIT : 0);
+      std::atomic<HRESULT> attempted{E_PENDING};
+      std::jthread attempt([&] { attempted.store(present(interval, flags)); });
+      const bool returned_while_held = Await([&] { return attempted.load() != E_PENDING; });
+      if (!returned_while_held) fixture.block_old->Signal(1);
+      attempt.join();
+      if (deliver.joinable()) {
+        deliver.request_stop();
+        deliver.join();
+      }
+      auto result = attempted.load();
+      const auto boundary_us = std::chrono::duration_cast<std::chrono::microseconds>(fixture.tail_boundary_time).count();
+      std::printf("confirmed tail: mode=%d boundary_us=%lld host=%d callbacks=%08lX/%08lX result=%08lX\n",
+                  static_cast<int>(tail), static_cast<long long>(boundary_us), owner->handoff->base_active,
+                  static_cast<unsigned long>(callbacks[0]), static_cast<unsigned long>(callbacks[1]),
+                  static_cast<unsigned long>(result));
+      if (!check(returned_while_held && fixture.tail_boundary_flags == flags,
+                 "confirmed tail: the application passes its exact flags and returns while the old producer is held")) return 1;
+      const auto preserves_present_arguments = [&](UINT first, UINT count) {
+        for (UINT index = first; index < first + count; ++index) {
+          if (fixture.physical_arguments[index] != std::pair{interval, source_flags | DXGI_PRESENT_DO_NOT_WAIT}) return false;
+        }
+        return true;
+      };
+      if (tail == TailDelivery::SHORT) {
+        if (!check(result == S_OK && !owner->handoff->base_active && fixture.initializations == 1
+                       && callbacks == std::array<HRESULT, 2>{S_OK, S_OK} && !receiver->HasUnsettledOutputRange()
+                       && fixture.synchronous_callbacks == 4 && fixture.presented.load() == 1,
+                   "short confirmed tail settles before source 3 enters the same SDK context, without waiting for GPU")) return 1;
+        check(SUCCEEDED(fixture.block_old->Signal(1)) && received(1 + 2 * outputs) && drain_display(2)
+                  && fixture.accepted_app_submissions == 3 && fixture.presented.load() == 1 + 2 * outputs
+                  && verify_markers(1, 2, 2, Output::OLD_SDK_BASE, Output::OLD_INTERPOLATION)
+                  && verify_markers(4, 2, 3, Output::OLD_SDK_BASE, Output::OLD_INTERPOLATION)
+                  && preserves_present_arguments(1, 2 * outputs),
+              "short tail: both complete groups preserve I order and B2/B3 reach the chain exactly once");
+        return failures == 0 ? 0 : 1;
+      }
+
+      const auto old_callback = fixture.AdmitTagged(Output::OLD_INTERPOLATION, interval, source_flags, old_chain);
+      if (!check(owner->handoff->base_active && owner->handoff->setup.retained_output == physical
+                     && fixture.synchronous_callbacks == 1 && old_callback == DXGI_ERROR_INVALID_CALL
+                     && (tail != TailDelivery::MISSING || boundary_us >= 1000),
+                 tail == TailDelivery::MISSING
+                     ? "missing confirmed tail: bounded wait gives up, preserves the same physical writer and rejects late old I"
+                     : tail == TailDelivery::NONBLOCKING ? "DO_NOT_WAIT skips the confirmed tail wait"
+                                                        : "an explicit multiplier change skips the confirmed tail wait")) return 1;
+      if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
+        if (!Await([&] {
+              result = frontend->Present(interval, flags);
+              return result != DXGI_ERROR_WAS_STILL_DRAWING;
+            })) return 1;
+      }
+      if (!check(result == S_OK && received(3) && drain_display(2) && fixture.accepted_app_submissions == 3
+                     && fixture.presented.load() == 3
+                     && verify_markers(1, 0, 2, Output::BASE, Output::UNEXPECTED)
+                     && verify_markers(2, 0, 3, Output::BASE, Output::UNEXPECTED)
+                     && preserves_present_arguments(1, 2),
+                 "host receives B2 and B3 exactly once and in order while the old producer fence is held")) return 1;
+      check(SUCCEEDED(fixture.block_old->Signal(1)), "confirmed tail: old producer can retire");
+      return failures == 0 ? 0 : 1;
+    }
     if (base_acknowledgement) {
       // A nonzero interval isolates physical acceptance from the software deadlines.
       constexpr UINT interval = 1;
@@ -1825,6 +1959,14 @@ inline int Run() {
   const int hot_multiplier = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP);
   const int in_place_multiplier = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
                                          PendingInterpolation::PRODUCER_FENCE, ColdCapacity::EXACT, true);
+  const auto confirmed_tail = [](TailDelivery tail) {
+    return RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIRMED_ASYNC_TAIL, false,
+                   PendingInterpolation::PRODUCER_FENCE, ColdCapacity::EXACT, false, tail) == 0;
+  };
+  const bool short_tail = confirmed_tail(TailDelivery::SHORT);
+  const bool missing_tail = confirmed_tail(TailDelivery::MISSING);
+  const bool nonblocking_tail = confirmed_tail(TailDelivery::NONBLOCKING);
+  const bool active_switch_with_tail = confirmed_tail(TailDelivery::ACTIVE_SWITCH);
   const bool cold_capacity = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
                                     PendingInterpolation::PRODUCER_FENCE, ColdCapacity::FORMAT_LIMIT) == 0
       && RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
@@ -1874,6 +2016,7 @@ inline int Run() {
   return (capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
           && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0
           && snapshot_saturation_6x == 0 && hot_multiplier == 0 && base_acknowledgement == 0 && paced_3x == 0 && paced_4x == 0
-          && in_place_multiplier == 0 && snapshot_deadline == 0 && early_guides == 0 && dx11_copy_order && cold_capacity ? 0 : 1);
+          && in_place_multiplier == 0 && snapshot_deadline == 0 && early_guides == 0 && dx11_copy_order && cold_capacity
+          && short_tail && missing_tail && nonblocking_tail && active_switch_with_tail ? 0 : 1);
 }
 }  // namespace standalone_xefg_handoff_cases

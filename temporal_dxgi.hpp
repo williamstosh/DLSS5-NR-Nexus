@@ -332,6 +332,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   ComPtr<IDXGISwapChain4> swapchain;
   ComPtr<IDXGISwapChain2> application_latency_chain;
   backend::XeFGHandoffDx12 xefg_handoff;
+  backend::XeFGSelectBaseWithFlagsDx12 xefg_select_base_with_flags = nullptr;
   UINT application_waitable_flag = 0;
   backend::VisibleDisplayCadence display_cadence;
   void* window_owner = nullptr;
@@ -388,6 +389,14 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       if (FAILED(swapchain->GetPrivateData(backend::XEFG_SELECT_BASE_DXGI, &route_size, &xefg_handoff))
           || route_size != sizeof(xefg_handoff)) {
         xefg_handoff = {};
+      }
+      if (xefg_handoff.select_base != nullptr) {
+        UINT select_size = sizeof(xefg_select_base_with_flags);
+        if (FAILED(swapchain->GetPrivateData(backend::XEFG_SELECT_BASE_WITH_FLAGS_DXGI, &select_size,
+                                            &xefg_select_base_with_flags))
+            || select_size != sizeof(xefg_select_base_with_flags)) {
+          xefg_select_base_with_flags = nullptr;
+        }
       }
       application_waitable_flag = info.window.description->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
       if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) || !ResetStorage()) return;
@@ -813,7 +822,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       if (const auto result = SealCopy(); FAILED(result)) return result;
       // On a live FG replacement, base frames use an independent set of
       // colors and allocators. Old FG read fences stay with the old slots.
-      const bool host_base = xefg_handoff.select_base != nullptr && xefg_handoff.select_base(window_owner);
+      const bool host_base = (xefg_select_base_with_flags != nullptr ? xefg_select_base_with_flags(window_owner, flags)
+                              : xefg_handoff.select_base != nullptr && xefg_handoff.select_base(window_owner));
       const UINT first_slot = host_base ? fg_slot_count : 0;
       if (next_slot < first_slot || next_slot >= first_slot + fg_slot_count) {
         next_slot = first_slot;

@@ -412,6 +412,11 @@ class SwapChain final : public IDXGISwapChain4 {
       wrapper->Release();
       return S_FALSE;
     }
+    if (timing->snapshot_count_ != 0 && timing->physical_ != nullptr && timing->physical_->ManagedHandoff()) {
+      wrapper->tail_arrived_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+      wrapper->tail_deadline_.reset(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                         TIMER_MODIFY_STATE | SYNCHRONIZE));
+    }
     if (timing->bridge_copy_order_ != nullptr && timing->snapshot_count_ == 0 && producer != display_queue
         && timing->physical_ != nullptr) {
       wrapper->copy_order_stopped_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
@@ -550,6 +555,34 @@ class SwapChain final : public IDXGISwapChain4 {
   bool HasUnsettledOutputRange() noexcept {
     std::unique_lock lock(work_mutex_);
     return HasRejectedOutput() || (confirmed_sequence_.has_value() && sequence_ != *confirmed_sequence_);
+  }
+
+  bool ReadyForNextStagedSource(UINT outputs, bool wait_for_confirmed_tail) noexcept {
+    std::unique_lock lock(work_mutex_);
+    const auto usable = [this] {
+      return !stopping_ && SUCCEEDED(Failure()) && !HasRejectedOutput() && !HasUnacceptedBase();
+    };
+    if (!usable() || !confirmed_sequence_.has_value() || !staged_.SnapshotWritable(outputs)) return false;
+    const auto confirmed = *confirmed_sequence_;
+    if (sequence_ == confirmed) return true;
+    if (!wait_for_confirmed_tail || sequence_ > confirmed || tail_arrived_ == nullptr || tail_deadline_ == nullptr) return false;
+    // The previous SDK receipt already owns this range. Give its callbacks a
+    // short chance to enqueue the tail. A normal Windows wait timeout can
+    // round a millisecond up to a scheduler tick.
+    LARGE_INTEGER due{.QuadPart = -10'000};  // Relative 1 ms in 100 ns units.
+    if (!ResetEvent(tail_arrived_.get())
+        || !SetWaitableTimer(tail_deadline_.get(), &due, 0, nullptr, nullptr, FALSE)) return false;
+    const HANDLE wake[]{tail_deadline_.get(), tail_arrived_.get()};
+    waiting_for_confirmed_tail_ = true;
+    while (sequence_ < confirmed && usable()) {
+      lock.unlock();
+      const auto result = WaitForMultipleObjects(static_cast<DWORD>(std::size(wake)), wake, FALSE, INFINITE);
+      lock.lock();
+      if (result != WAIT_OBJECT_0 + 1) break;
+    }
+    waiting_for_confirmed_tail_ = false;
+    CancelWaitableTimer(tail_deadline_.get());
+    return usable() && sequence_ == confirmed && staged_.SnapshotWritable(outputs);
   }
 
   bool HasRejectedOutput() const noexcept { return discard_unconfirmed_.load(std::memory_order_acquire); }
@@ -1048,6 +1081,9 @@ class SwapChain final : public IDXGISwapChain4 {
         // Each queued item owns a receive slot. The worker holds its head separately.
         jobs_[(head_ + pending_) % jobs_.size()] = std::move(item);
         ++pending_;
+        if (waiting_for_confirmed_tail_) {
+          SetEvent(tail_arrived_.get());
+        }
         if (!snapshot && confirmed_sequence_.has_value() && sequence_ > *confirmed_sequence_
             && sequence_ - *confirmed_sequence_ > staged_.BufferCount()) {
           // The SDK filled the ring before it could return the group count.
@@ -1429,6 +1465,8 @@ class SwapChain final : public IDXGISwapChain4 {
   StagedOutput staged_;
   ComPtr<ID3D12CommandQueue> copy_order_ingress_;
   std::unique_ptr<void, decltype(&CloseHandle)> copy_order_stopped_{nullptr, &CloseHandle};
+  std::unique_ptr<void, decltype(&CloseHandle)> tail_arrived_{nullptr, &CloseHandle};
+  std::unique_ptr<void, decltype(&CloseHandle)> tail_deadline_{nullptr, &CloseHandle};
   std::shared_mutex present_mutex_;
   std::mutex work_mutex_;
   std::condition_variable work_changed_;
@@ -1459,6 +1497,7 @@ class SwapChain final : public IDXGISwapChain4 {
   bool presenting_ = false;
   bool capacity_pressure_ = false;
   bool waiting_for_confirmation_ = false;
+  bool waiting_for_confirmed_tail_ = false;
   std::atomic_bool discard_unconfirmed_ = false;
   bool stopping_ = false;
 };

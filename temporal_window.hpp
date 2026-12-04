@@ -2426,6 +2426,9 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
          .select_base = (managed_handoff ? +[](void* context) noexcept {
            return standalone_xefg_present::SelectBase(context, RequestedStandaloneXeFGSettings());
           } : nullptr),
+         .select_base_with_flags = (managed_handoff ? +[](void* context, UINT flags) noexcept {
+           return standalone_xefg_present::SelectBase(context, RequestedStandaloneXeFGSettings(), flags);
+          } : nullptr),
          .observe_initialization = +[](const standalone_xefg::InitializationCapacity& capacity,
                                         xefg_swapchain_result_t result, bool replacing, void*) noexcept {
            GuardHook([&] {

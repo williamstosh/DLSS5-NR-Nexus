@@ -70,6 +70,7 @@ struct Options {
   bool high_priority_display_queue = false;
   bool pace_output = true;
   XeFGSelectBaseDx12 select_base = nullptr;
+  XeFGSelectBaseWithFlagsDx12 select_base_with_flags = nullptr;
   ObserveInitialization observe_initialization = nullptr;
   standalone_xefg_output::BridgeCopyOrder* bridge_copy_order = nullptr;
 };
@@ -406,6 +407,11 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         }
       }
       const XeFGHandoffDx12 routes{.select_base = options.select_base, .output_control = &OutputControl};
+      if (handoff.base != nullptr && options.select_base_with_flags != nullptr) {
+        // The original route stays available for an older frontend.
+        handoff.base->SetPrivateData(XEFG_SELECT_BASE_WITH_FLAGS_DXGI, sizeof(options.select_base_with_flags),
+                                     &options.select_base_with_flags);
+      }
       if (handoff.base == nullptr || FAILED(handoff.base->SetPrivateData(XEFG_SELECT_BASE_DXGI, sizeof(routes), &routes))) {
         setup.retained_output.reset();
         result = owner->window->Close();
@@ -511,7 +517,7 @@ inline void StartReplacementLocked(Owner& owner, const sdk::Settings& requested,
   }
 }
 
-inline bool SelectBase(void* context, const sdk::Settings& requested) noexcept {
+inline bool SelectBase(void* context, const sdk::Settings& requested, UINT flags = DXGI_PRESENT_DO_NOT_WAIT) noexcept {
   auto& owner = *static_cast<Owner*>(context);
   std::unique_lock lock(owner.mutex);
   if (owner.handoff == nullptr) return false;
@@ -520,7 +526,8 @@ inline bool SelectBase(void* context, const sdk::Settings& requested) noexcept {
   uint32_t maximum_interpolations = 0;
   if (!handoff.base_active) {
     if (owner.pending || owner.deferred.has_value() || owner.prepare_failure.has_value()) return false;
-    if (owner.next_present_id != 0 && !owner.window->NeedsBaseHandoff(true)) {
+    const auto wait_for_tail_at_interpolations = ((flags & DXGI_PRESENT_DO_NOT_WAIT) == 0 ? requested.interpolations : 0);
+    if (owner.next_present_id != 0 && !owner.window->NeedsBaseHandoff(true, wait_for_tail_at_interpolations)) {
       const auto current = owner.window->ReadSettings();
       const auto& runtime = *handoff.setup.runtime;
       const bool changes_compatibility = handoff.reload_compatibility

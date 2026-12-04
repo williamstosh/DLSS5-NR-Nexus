@@ -824,20 +824,21 @@ class Window {
   standalone_xefg_output::SwapChain* StagedPresenter() const noexcept {
     return (output_timing_ != nullptr ? output_timing_->presenter : nullptr);
   }
-  bool NeedsBaseHandoff(bool advancing_source = false) const noexcept {
+  bool NeedsBaseHandoff(bool advancing_source = false, uint32_t wait_for_tail_at_interpolations = 0) const noexcept {
     std::shared_lock lock(mutex_);
     if (staged_outputs_indeterminate_) return true;
     auto* presenter = StagedPresenter();
     if (presenter == nullptr) return false;
     const bool missed_base = presenter->HasUnacceptedBase();
     if (!missed_base && (!advancing_source || max_paced_interpolations_ == 1)) return false;
+    const bool wait_for_confirmed_tail = wait_for_tail_at_interpolations != 0
+        && wait_for_tail_at_interpolations == settings_.status.applied_interpolations;
+    const bool requires_handoff = missed_base
+        || !presenter->ReadyForNextStagedSource(settings_.status.applied_interpolations + 1, wait_for_confirmed_tail);
     if (const auto failure = presenter->Failure(); FAILED(failure)) {
       return SUCCEEDED(PhysicalDeviceFailure(failure));
     }
-    // The SDK may return before the last callback. Once a new source is due,
-    // an incomplete previous range cannot be allowed to absorb its callbacks.
-    return missed_base || presenter->HasUnsettledOutputRange()
-        || !presenter->HasWholeGroupCapacity(settings_.status.applied_interpolations + 1);
+    return requires_handoff;
   }
   bool TryHandoffTo(standalone_xefg_output::SwapChain* replacement,
                     standalone_xefg_output::BaseFrame* retry_base = nullptr) noexcept {
