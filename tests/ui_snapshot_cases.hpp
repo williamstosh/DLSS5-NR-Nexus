@@ -1126,6 +1126,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         return ImHashStr("##value", 0, ImHashStr(setting.key, 0, fg_window->ID));
       };
       check(items.at(toggle_id(runtime::kSetIndependentFg)).disabled
+                && shows(ui::Tr("Optical flow and depth estimation"))
                 && !shows(ui::Tr("Depth estimator"))
                 && shows(ui::Tr("Enable optical flow and depth estimation to use independent frame generation.")),
             "master Off shows the persistent dependency notice and disables the FG switch");

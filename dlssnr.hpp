@@ -34129,7 +34129,8 @@ inline void DrawAmdMotionAnalysis(const temporal_backend::AmdAnalysisUse& amd) {
 
 inline void DrawTemporalGuideEstimationToggle(const ui::PanelText& text) {
   ToggleSetting(text, kSetTemporalGuideEstimation, "Optical flow and depth estimation",
-      "Enable Nexus optical flow and depth estimation for frames without usable game guides.");
+      "Enable Nexus optical flow and depth estimation for frames without usable game guides.",
+      /*wrap_label=*/true);
 }
 
 inline void DrawGuideEstimationSettings(const ui::PanelText& text, reshade::api::effect_runtime* runtime) {
