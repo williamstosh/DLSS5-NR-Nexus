@@ -673,19 +673,28 @@ class Window {
     if (result < 0) return result;
     const auto device_max_interpolations = properties_.maxSupportedInterpolations;
     capacity.device_max = device_max_interpolations;
+    const bool managed_multiframe = info.managed_handoff && runtime_->SupportsStagedMultiframe(info.settings.interpolations);
+    const bool cold_managed_multiframe = managed_multiframe && info.retained_output == nullptr;
+    const bool exceeds_device = info.maximum_interpolations > device_max_interpolations;
+    if (device_max_interpolations == 0) return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+    if (exceeds_device && !cold_managed_multiframe) {
+      return (managed_multiframe ? XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED : XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT);
+    }
     uint32_t flags = 0;
     if (info.inverted_depth) flags |= XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH;
     if (info.motion_in_ndc) flags |= XEFG_SWAPCHAIN_INIT_FLAG_USE_NDC_VELOCITY;
     if (info.motion_contains_jitter) flags |= XEFG_SWAPCHAIN_INIT_FLAG_JITTERED_MV;
     if (!info.premultiplied_ui) flags |= XEFG_SWAPCHAIN_INIT_FLAG_UITEXTURE_NOT_PREMUL_ALPHA;
-    initialization_ = {.initFlags = flags,
-                       .maxInterpolatedFrames = (info.maximum_interpolations == 0
-                           ? properties_.maxSupportedInterpolations : info.maximum_interpolations),
-                       .uiMode = info.ui_mode};
-    if (initialization_.maxInterpolatedFrames == 0
-        || initialization_.maxInterpolatedFrames > properties_.maxSupportedInterpolations) {
-      return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+    auto query_interpolations = info.maximum_interpolations;
+    if (exceeds_device) {
+      // Query the borrowed receiver's viable fallback when the exact mode is already refused.
+      query_interpolations = 1;
+    } else if (query_interpolations == 0) {
+      query_interpolations = device_max_interpolations;
     }
+    initialization_ = {.initFlags = flags,
+                       .maxInterpolatedFrames = query_interpolations,
+                       .uiMode = info.ui_mode};
     RECT client{};
     if ((info.description.Width == 0 || info.description.Height == 0) && !GetClientRect(info.window, &client)) {
       return XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
@@ -698,17 +707,15 @@ class Window {
     if (result < 0) return result;
     const auto format_max_interpolations = properties_.maxSupportedInterpolations;
     capacity.format_max = format_max_interpolations;
-    const bool managed_multiframe = info.managed_handoff && runtime_->SupportsStagedMultiframe(info.settings.interpolations);
     const bool exceeds_format = info.maximum_interpolations > format_max_interpolations;
-    const bool cold_format_fallback = exceeds_format && managed_multiframe && info.retained_output == nullptr;
-    if (format_max_interpolations == 0
-        || (exceeds_format && !cold_format_fallback)) {
+    if (format_max_interpolations == 0 || (exceeds_format && !cold_managed_multiframe)) {
       return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
     }
-    initialization_.maxInterpolatedFrames = (cold_format_fallback ? 1u
+    const bool cold_capacity_fallback = cold_managed_multiframe && (exceeds_device || exceeds_format);
+    initialization_.maxInterpolatedFrames = (cold_capacity_fallback ? 1u
         : std::min(initialization_.maxInterpolatedFrames, format_max_interpolations));
     ComPtr<standalone_xefg_output::Factory> output_factory;
-    const bool staged_multiframe = managed_multiframe && !cold_format_fallback;
+    const bool staged_multiframe = managed_multiframe && !cold_capacity_fallback;
     if (info.create_paced_output != nullptr
         && (info.settings.interpolations == 1 || managed_multiframe || info.retained_output != nullptr)
         && (info.fullscreen == nullptr || info.fullscreen->Windowed)) {

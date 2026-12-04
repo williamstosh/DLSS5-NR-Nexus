@@ -38,7 +38,7 @@ enum class OldCallbacks {
 };
 enum class TailDelivery { SHORT, MISSING, NONBLOCKING, ACTIVE_SWITCH };
 enum class PendingInterpolation { PRODUCER_FENCE, PHYSICAL_BACKPRESSURE };
-enum class ColdCapacity { EXACT, FORMAT_LIMIT, READBACK_LIMIT };
+enum class ColdCapacity { EXACT, DEVICE_LIMIT, FORMAT_LIMIT, READBACK_LIMIT };
 constexpr UINT BASE_ACKNOWLEDGEMENT_INTERPOLATIONS = 2;
 
 template <typename Predicate>
@@ -628,7 +628,9 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   } else if (base_acknowledgement || confirmed_tail) {
     fixture.requested = BASE_ACKNOWLEDGEMENT_INTERPOLATIONS;
   }
-  if (cold_capacity == ColdCapacity::FORMAT_LIMIT) {
+  if (cold_capacity == ColdCapacity::DEVICE_LIMIT) {
+    fixture.requested = 5;
+  } else if (cold_capacity == ColdCapacity::FORMAT_LIMIT) {
     fixture.requested = 5;
     fixture.format_max_interpolations = 4;
   } else if (cold_capacity == ColdCapacity::READBACK_LIMIT) {
@@ -641,6 +643,9 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
        .BufferCount = (confirmed_tail ? 4u : fixture.backpressure_old_interpolation ? 2u : 3u),
       .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
   if (!check(SUCCEEDED(fixture.InitializeFixture(description)), "WARP queues and physical receiver initialize")) return 1;
+  if (cold_capacity == ColdCapacity::DEVICE_LIMIT) {
+    fixture.max_supported_interpolations = 4;
+  }
   constexpr backend::WindowFunctionsDx12 functions{.create = &Fixture::Create,
       .prepare = +[](void* owner, const backend::WindowFrameDx12* frame, backend::WindowReceiptDx12* receipt) noexcept {
         return adapter::Prepare(owner, frame, receipt);
@@ -931,7 +936,19 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
         if (!check(present(1) == S_OK && verify_group(1, Output::NEW_SDK_BASE)
                        && adapter::QueryDiagnostics(owner).settings.last_sdk_interpolations == 1,
                    "multiplier: initial 2x sends one I and one B")) return 1;
-        if (cold_capacity == ColdCapacity::FORMAT_LIMIT) {
+        if (cold_capacity == ColdCapacity::DEVICE_LIMIT) {
+          const auto fallback = adapter::QueryDiagnostics(owner).settings;
+          if (!check(fallback.requested.interpolations == 5 && fallback.device_max_interpolations == 4
+                         && fallback.initialized_max_interpolations == 1 && fixture.initializations == 1
+                         && fallback.interpolation_state == sdk::SettingState::UNSUPPORTED,
+                     "cold capacity: a 6x request over the device limit preserves managed 2x on the original chain")) return 1;
+          fixture.max_supported_interpolations = 3;
+          if (!check(reject_capacity(4, initializations_before_refusal)
+                         && adapter::QueryDiagnostics(owner).settings.interpolation_result
+                                == XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED,
+                     "hot capacity: 5x over the device limit is refused with no same-request rebuild while host B continues")) return 1;
+          fixture.max_supported_interpolations = 5;
+        } else if (cold_capacity == ColdCapacity::FORMAT_LIMIT) {
           const auto fallback = adapter::QueryDiagnostics(owner).settings;
           if (!check(fallback.requested.interpolations == 5 && fallback.initialized_max_interpolations == 1
                          && fallback.interpolation_state == sdk::SettingState::UNSUPPORTED && fixture.initializations == 1,
@@ -946,7 +963,7 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
                      "hot capacity: a lower successful 5x readback leaves host B active without a same-request rebuild")) return 1;
         }
       }
-      if (owner->handoff->base_active) {
+      if (owner->handoff->base_active && cold_capacity != ColdCapacity::DEVICE_LIMIT) {
         const auto rejected_selection = owner->handoff->replacement->ReadSettings();
         if (!check(rejected_selection.initialized_max_interpolations == 3 && rejected_selection.applied_interpolations == 3
                        && rejected_selection.managed_receiver_interpolations == 4,
@@ -2030,6 +2047,8 @@ inline int Run() {
   const bool nonblocking_tail = confirmed_tail(TailDelivery::NONBLOCKING);
   const bool active_switch_with_tail = confirmed_tail(TailDelivery::ACTIVE_SWITCH);
   const bool cold_capacity = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
+                                    PendingInterpolation::PRODUCER_FENCE, ColdCapacity::DEVICE_LIMIT) == 0
+      && RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
                                     PendingInterpolation::PRODUCER_FENCE, ColdCapacity::FORMAT_LIMIT) == 0
       && RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
                  PendingInterpolation::PRODUCER_FENCE, ColdCapacity::READBACK_LIMIT) == 0;
