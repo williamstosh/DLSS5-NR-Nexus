@@ -375,14 +375,14 @@ class StagedOutput {
     return !stopping_ && needed != 0 && needed <= snapshot_count_ && SnapshotCapacity(needed).available >= needed;
   }
 
-  HRESULT WaitForSnapshot(UINT index) noexcept {
+  HRESULT WaitForSnapshot(UINT index, HANDLE deadline = nullptr) noexcept {
     uint64_t ready = 0;
     {
       std::shared_lock lock(mutex_);
       if (index >= snapshot_count_ || !snapshots_[index].pending) return DXGI_ERROR_INVALID_CALL;
       ready = snapshots_[index].write_retire;
     }
-    return WaitForFence(handoff_fence_.Get(), ready, snapshot_stopped_);
+    return WaitForFence(handoff_fence_.Get(), ready, snapshot_stopped_, deadline);
   }
 
   // The worker owns the slot until ReleaseSnapshot, even on cancellation.
@@ -702,9 +702,9 @@ class StagedOutput {
 
   // The worker (or an exclusive resize) owns copy_ready_. A notification
   // left by a cancelled wait can wake a later wait before its own fence.
-  HRESULT WaitForFence(ID3D12Fence* fence, uint64_t value, HANDLE cancelled) noexcept {
-    const HANDLE events[]{failed_, copy_ready_, cancelled};
-    const auto event_count = (cancelled != nullptr ? 3u : 2u);
+  HRESULT WaitForFence(ID3D12Fence* fence, uint64_t value, HANDLE cancelled, HANDLE deadline = nullptr) noexcept {
+    const HANDLE events[]{failed_, copy_ready_, cancelled, deadline};
+    const auto event_count = (deadline != nullptr ? 4u : (cancelled != nullptr ? 3u : 2u));
     bool registered = false;
     for (;;) {
       {
@@ -721,7 +721,9 @@ class StagedOutput {
         }
         registered = true;
       }
-      if (WaitForMultipleObjects(event_count, events, FALSE, INFINITE) == WAIT_FAILED) {
+      const auto outcome = WaitForMultipleObjects(event_count, events, FALSE, INFINITE);
+      if (outcome == WAIT_OBJECT_0 + 3) return S_FALSE;
+      if (outcome == WAIT_FAILED) {
         const auto hr = HRESULT_FROM_WIN32(GetLastError());
         std::unique_lock lock(mutex_);
         return LatchFailure(hr);

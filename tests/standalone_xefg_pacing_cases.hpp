@@ -228,6 +228,25 @@ void Run(Check check) {
   check(!drained_base.discard && drained_base.target == 2127,
         "backpressure releases the same group's base without a pacing hold");
 
+  ConfirmedOutputPacing waiting;
+  check(waiting.Schedule(quadruple, 0, 2010, true, false, false).expires == 2227
+            && waiting.Schedule(quadruple, 0, 2080, true, false).target == 2095,
+        "the startup wait respects the source budget and lets the ready fence establish the first clock");
+  waiting.Sent(quadruple, 0, 2095, true);
+  const auto midpoint = waiting.Schedule(quadruple, 1, 2145, true, false);
+  check(!midpoint.discard && midpoint.target == 2145 && midpoint.expires == 2155,
+        "a ready midpoint can use room before the later slot and original base target");
+  waiting.Sent(quadruple, 1, 2145, true);
+  check(waiting.Schedule(quadruple, 2, 2172, true, false, false).discard
+            && waiting.Schedule(quadruple, 3, 2172, true, false).target == 2186,
+        "the late interpolation cannot consume the reserved room before B");
+  waiting.Sent(quadruple, 3, 2215, true);
+  const ConfirmedOutputPacing::Batch after_late_base{.first = 5, .generation = 2, .source_id = 21, .outputs = 4,
+                                                     .source_entry = 2121, .period = 121};
+  const auto following = waiting.Schedule(after_late_base, 1, 2216, true, false, false);
+  check(following.target == 2246 && following.expires == 2276,
+        "the next source keeps the planned clock after a late real B submission");
+
   ConfirmedOutputPacing old;
   check(old.Schedule(triple, 0, 1300, true, false).discard, "an old source cannot extend its playout budget");
   const auto old_base = old.Schedule(triple, 2, 1301, true, false);

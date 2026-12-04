@@ -270,14 +270,19 @@ class Timing : public std::enable_shared_from_this<Timing> {
 
   void Expedite() const noexcept { SetEvent(cancel_); }
 
-  // Only the physical presenter waits for a release time.
-  bool WaitUntil(int64_t target) const noexcept {
+  // Only the physical presenter arms this timer.
+  HANDLE ArmDeadline(int64_t target) const noexcept {
     const auto remaining = target - OutputQpc();
-    if (remaining <= 0) return true;
+    if (remaining <= 0) return nullptr;
     const auto ticks_100ns = static_cast<double>(remaining) * 10'000'000.0 / static_cast<double>(frequency_);
     LARGE_INTEGER due{.QuadPart = -static_cast<int64_t>(std::ceil(ticks_100ns))};
-    if (!SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) return false;
-    const HANDLE events[] = {cancel_, timer_};
+    return SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE) ? timer_ : nullptr;
+  }
+
+  bool WaitUntil(int64_t target) const noexcept {
+    const auto deadline = ArmDeadline(target);
+    if (deadline == nullptr) return target <= OutputQpc();
+    const HANDLE events[] = {cancel_, deadline};
     return WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1;
   }
 
@@ -1051,21 +1056,41 @@ class SwapChain final : public IDXGISwapChain4 {
       bool can_pace = false;
       ConfirmedOutputPacing::Release high_plan;
       Timing::ReleaseTime plan;
+      [[maybe_unused]] int64_t snapshot_wait_begin = 0;
       const auto expired = [&](int64_t when) noexcept {
         return high_plan.discard || (can_pace && (timing_->Cancelled() || (high_plan.expires != 0 && when > high_plan.expires)));
       };
       if (item.snapshot.has_value()) {
-        if (result == S_OK) {
-          result = staged_.WaitForSnapshot(*item.snapshot);
-        }
         if (result == S_OK) {
           std::unique_lock lock(work_mutex_);
           pressure = capacity_pressure_;
           can_pace = high_multiplier && !stopping_ && !pressure && !item.display_paced
                      && timing_->BeginRelease(confirmed_batch.generation);
         }
+        snapshot_wait_begin = OutputQpc();
+        HANDLE deadline = nullptr;
+        if (result == S_OK && can_pace && confirmed_interpolation) {
+          high_plan = confirmed_pacing.Schedule(
+              confirmed_batch, confirmed_position, snapshot_wait_begin, true, false, false);
+          if (high_plan.expires != 0) {
+            deadline = timing_->ArmDeadline(high_plan.expires);
+            if (high_plan.discard || deadline == nullptr) {
+              result = S_FALSE;
+              discard = true;
+            }
+          }
+        }
+        if (result == S_OK) {
+          result = staged_.WaitForSnapshot(*item.snapshot, deadline);
+          discard = confirmed_interpolation && result == S_FALSE;
+        }
         head = OutputQpc();
-        high_plan = confirmed_pacing.Schedule(confirmed_batch, confirmed_position, head, can_pace, pressure);
+        if (result == S_OK) {
+          std::unique_lock lock(work_mutex_);
+          pressure = capacity_pressure_;
+          can_pace = can_pace && !stopping_ && !pressure && !timing_->Cancelled();
+          high_plan = confirmed_pacing.Schedule(confirmed_batch, confirmed_position, head, can_pace, pressure);
+        }
         plan = {.target = high_plan.target, .scheduled = can_pace};
         if (result == S_OK && confirmed_interpolation
             && (expired(head) || !timing_->IsCurrent(confirmed_batch.generation))) {
@@ -1187,6 +1212,7 @@ class SwapChain final : public IDXGISwapChain4 {
             TraceLoggingUInt32(confirmed_position, "ConfirmedPosition"),
             TraceLoggingInt64(confirmed_batch.source_entry, "SourceEntryQpc"),
             TraceLoggingInt64(confirmed_batch.period, "SourcePeriodQpc"),
+            TraceLoggingInt64(snapshot_wait_begin, "SnapshotWaitBeginQpc"),
             TraceLoggingBool(pressure, "ReceivePressure"),
             TraceLoggingInt64(high_plan.expires, "ExpiryQpc"),
             TraceLoggingBool(discard, "DiscardedInterpolation"),

@@ -240,7 +240,8 @@ class ConfirmedOutputPacing {
     bool discard = false;
   };
 
-  Release Schedule(const Batch& batch, unsigned position, std::int64_t now, bool paced, bool pressure) noexcept {
+  Release Schedule(const Batch& batch, unsigned position, std::int64_t now, bool paced, bool pressure,
+                   bool producer_ready = true) noexcept {
     if (batch.outputs < 3 || position >= batch.outputs || batch.source_entry <= 0 || batch.period < batch.outputs
         || batch.period > ((std::numeric_limits<std::int64_t>::max)() - batch.source_entry) / 3) {
       return {.target = now};
@@ -248,6 +249,8 @@ class ConfirmedOutputPacing {
     const bool interpolation = position + 1 < batch.outputs;
     const auto step = batch.period / batch.outputs;
     const auto half_step = step / 2;
+    const auto ordinal = position + 1;
+    const auto remaining_spacing = (batch.outputs - ordinal) * half_step;
     // This bound is relative to the actual source entry, so an old batch
     // cannot extend the playout delay indefinitely during backpressure.
     const auto latest_base = batch.source_entry + batch.period * 2 + step;
@@ -255,6 +258,11 @@ class ConfirmedOutputPacing {
       const auto gap = batch.source_entry - last_base_source_;
       const bool continuous = last_base_source_ != 0 && batch.generation == last_base_generation_
                               && gap >= batch.period / 2 && gap - batch.period <= batch.period / 2;
+      if (!continuous && paced && !pressure && !producer_ready && interpolation) {
+        // The first fence can establish the clock, subject to the source's
+        // latency budget even when no previous B supplied an anchor.
+        return {.target = now, .expires = latest_base - remaining_spacing};
+      }
       first_ = batch.first;
       abandoned_ = false;
       if (continuous) {
@@ -262,10 +270,14 @@ class ConfirmedOutputPacing {
         // every later group. Use the actual Present only to enforce spacing.
         const auto error = batch.source_entry + playout_delay_ - (last_base_target_ + batch.period);
         anchor_ = last_base_target_ + std::clamp(error / 4, -half_step, half_step);
-      } else {
+      } else if (interpolation) {
         // The first ready I sets the playout delay after startup or a stall.
         anchor_ = now - (step - half_step);
         playout_delay_ = std::min(anchor_, latest_base - batch.period) + batch.period - batch.source_entry;
+      } else {
+        // This group reached B without establishing a timed I.
+        abandoned_ = true;
+        return {.target = now};
       }
       anchor_ = std::min(anchor_, latest_base - batch.period);
     }
@@ -274,14 +286,16 @@ class ConfirmedOutputPacing {
       return {.target = now, .discard = interpolation && pressure};
     }
     if (abandoned_) return {.target = now, .discard = interpolation};
-    const auto ordinal = position + 1;
     const auto phase = step * ordinal + (batch.period % batch.outputs) * ordinal / batch.outputs;
     const auto target = anchor_ + phase;
     const auto spacing = std::min(last_release_, now) + half_step;
     const auto release = std::max({target, now, spacing});
     if (!interpolation) return {.target = std::max(now, std::min(release, latest_base))};
 
-    const auto expires = target + half_step;
+    // After the opening slot, spend the available room before B. Keep
+    // half a slot for each later output and keep the existing B target.
+    const auto expires = (position == 0 ? target + half_step
+        : std::min(target + step, anchor_ + batch.period - remaining_spacing));
     return {.target = release, .expires = expires, .discard = release > expires};
   }
 
@@ -292,9 +306,9 @@ class ConfirmedOutputPacing {
       last_base_source_ = 0;
     } else if (position + 1 == batch.outputs) {
       last_base_target_ = anchor_ + batch.period;
-      const auto half_step = batch.period / batch.outputs / 2;
-      last_base_source_ = (batch.first == first_ && !abandoned_ && entry - last_base_target_ <= half_step
-          ? batch.source_entry : 0);
+      // A late handoff within a continuous source stream must not carry
+      // its accumulated queue time into the following group's clock.
+      last_base_source_ = (batch.first == first_ && !abandoned_ ? batch.source_entry : 0);
       last_base_generation_ = batch.generation;
     }
   }

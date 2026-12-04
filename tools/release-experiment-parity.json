@@ -262,7 +262,7 @@
       "commands": [],
       "producer": "The ordinary loader reads the saved Intel pacing and display queue priority preferences for the next standalone window creation.",
       "consumer": "Compatible standalone XeSS-FG 2x DX11 and DX12 windows use a bounded SDK staging ring. Opt-in DX12 3x and 4x with the locked Intel runtime snapshot the accepted outputs independently of physical buffer count. The application waitable follows the physical chain.",
-      "success": "The staged worker waits for the counted SDK range and the real GPU handoff before a physical Present. Confirmed 3x and 4x groups use one cadence for each I and B. Snapshot reuse follows the producer write and physical copy retirement.",
+      "success": "The staged worker waits for the counted SDK range and the real GPU handoff before a physical Present. Confirmed 3x and 4x groups use one cadence for each I and B. An interpolation's wait uses its slot deadline. A later interpolation can use available time while preserving the planned B target and spacing for the remaining outputs. Snapshot reuse follows the producer write and physical copy retirement.",
       "refusal": "The high-multiplier receiver refuses a full pool without waiting for the old producer. The worker can discard confirmed interpolations that miss their deadlines. The same-chain handoff preserves the base on a refused, unsettled or retrying source. The host accepts a retained retry only after physical Present succeeds.",
       "fallback": "Normal is the default. The optional High priority applies only to the isolated display queue. If the High path cannot attach, the factory retries Normal before the existing original-queue fallback. After publication the existing output interface can pass through without optional timing.",
       "sources": [
@@ -284,10 +284,11 @@
         {
           "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^PASS standalone XeFG bounded output pacing policy$",
-          "scenarios": ["bounded-output-cadence", "confirmed-multiplier-reception"],
+          "scenarios": ["bounded-output-cadence", "confirmed-multiplier-reception", "snapshot-deadline"],
           "expect": {
             "bounded-output-cadence": "^PASS standalone XeFG bounded output pacing policy$",
-            "confirmed-multiplier-reception": "^PASS staged DX12 3x and 4x paced reception evidence=WARP\\+MOCK$"
+            "confirmed-multiplier-reception": "^PASS staged DX12 3x and 4x paced reception evidence=WARP\\+MOCK$",
+            "snapshot-deadline": "^PASS staged DX12 snapshot deadline evidence=WARP\\+MOCK$"
           }
         }
       ]

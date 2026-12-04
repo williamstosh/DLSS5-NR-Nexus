@@ -1131,6 +1131,84 @@ inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers) {
                "old snapshot retirement completes after the producer fence without a late I") ? 0 : 1;
 }
 
+inline int RunSnapshotDeadlineCase() {
+  namespace staged = backend::standalone_xefg_output;
+  const auto check = [](bool passed, const char* message) {
+    std::printf("%s snapshot deadline: %s\n", passed ? "PASS" : "FAIL", message);
+    std::fflush(stdout);
+    return passed;
+  };
+
+  Fixture fixture;
+  constexpr DXGI_SWAP_CHAIN_DESC1 description{
+      .Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+      .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2,
+      .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+  constexpr D3D12_COMMAND_QUEUE_DESC queue_description{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+  constexpr UINT snapshot_count = 4;
+  staged::StagedOutput output;
+  if (!check(SUCCEEDED(fixture.InitializeFixture(description))
+                 && SUCCEEDED(fixture.graphics_device->CreateCommandQueue(&queue_description, IID_PPV_ARGS(&fixture.display_queue)))
+                 && SUCCEEDED(output.Initialize(fixture.application_queue.Get(), fixture.display_queue.Get(),
+                                                fixture.proxy.As<IDXGISwapChain4>(), description.BufferCount, snapshot_count)),
+             "WARP queues, mock receiver, and production snapshot pool initialize")) return 1;
+  const std::unique_ptr<void, decltype(&CloseHandle)> deadline(CreateEventW(nullptr, TRUE, TRUE, nullptr), &CloseHandle);
+  const auto release_gates = [&](int*) { fixture.block_old->Signal(2); };
+  int gate_key = 0;
+  const std::unique_ptr<int, decltype(release_gates)> gate_scope(&gate_key, release_gates);
+  const auto wait_with_deadline = [&](UINT snapshot, HRESULT expected) {
+    std::atomic<HRESULT> result{E_PENDING};
+    std::jthread wait([&] { result.store(output.WaitForSnapshot(snapshot, deadline.get())); });
+    if (!Await([&] { return result.load() != E_PENDING; })) {
+      fixture.block_old->Signal(2);
+      return false;
+    }
+    return result.load() == expected;
+  };
+
+  UINT virtual_slot = 0, old_snapshot = 0;
+  uint64_t old_ready = 0;
+  if (!check(deadline != nullptr && SUCCEEDED(fixture.application_queue->Wait(fixture.block_old.Get(), 1))
+                 && output.AdmitSnapshot(false, &virtual_slot, &old_ready, &old_snapshot) == S_OK
+                 && SUCCEEDED(fixture.application_queue->Wait(fixture.block_old.Get(), 2))
+                 && wait_with_deadline(old_snapshot, S_FALSE)
+                 && output.HandoffFence()->GetCompletedValue() < old_ready,
+             "a preset deadline returns S_FALSE while the actual old producer fence is held")) return 1;
+
+  output.ReleaseSnapshot(old_snapshot, 0);
+  std::array<UINT, snapshot_count - 1> newer_snapshots{};
+  uint64_t newer_ready = 0;
+  for (auto& snapshot : newer_snapshots) {
+    if (!check(output.AdmitSnapshot(false, &virtual_slot, &newer_ready, &snapshot) == S_OK && snapshot != old_snapshot,
+               "a new admission uses another slot while the released old snapshot is still being written")) return 1;
+  }
+  UINT reused_snapshot = 0;
+  uint64_t reused_ready = 0;
+  if (!check(!output.SnapshotWritable()
+                 && output.AdmitSnapshot(false, &virtual_slot, &reused_ready, &reused_snapshot) == DXGI_ERROR_WAS_STILL_DRAWING
+                 && output.HandoffFence()->GetCompletedValue() < old_ready,
+             "pressure cannot reclaim the released slot before its producer fence")) return 1;
+
+  if (!check(SUCCEEDED(fixture.block_old->Signal(1))
+                 && Await([&] { return output.HandoffFence()->GetCompletedValue() == old_ready; })
+                 && output.AdmitSnapshot(false, &virtual_slot, &reused_ready, &reused_snapshot) == S_OK
+                 && reused_snapshot == old_snapshot && reused_ready > newer_ready
+                 && wait_with_deadline(reused_snapshot, S_FALSE)
+                 && output.HandoffFence()->GetCompletedValue() == old_ready,
+             "the retired slot is reusable and its old fence cannot make the new write ready")) return 1;
+
+  if (!check(ResetEvent(deadline.get()) != FALSE && SUCCEEDED(fixture.block_old->Signal(2))
+                 && Await([&] { return output.HandoffFence()->GetCompletedValue() == reused_ready; })
+                 && wait_with_deadline(newer_snapshots.front(), S_OK)
+                 && output.WaitForSnapshot(reused_snapshot) == S_OK,
+             "the producer can complete before the deadline and the default wait still reports readiness")) return 1;
+  for (const auto snapshot : newer_snapshots) {
+    output.ReleaseSnapshot(snapshot, 0);
+  }
+  output.ReleaseSnapshot(reused_snapshot, 0);
+  return 0;
+}
+
 inline int Run() {
   const int capacity = RunCase(false);
   const int pending_interpolation = RunCase(true);
@@ -1146,6 +1224,10 @@ inline int Run() {
   const int staged_retry = RunCase(true, PresentStatus::NORMAL, OldCallbacks::STAGED_RETRY);
   const int paced_3x = RunPacedReceptionCase(3, 2);
   const int paced_4x = RunPacedReceptionCase(4, 3);
+  const int snapshot_deadline = RunSnapshotDeadlineCase();
+  if (snapshot_deadline == 0) {
+    std::puts("PASS staged DX12 snapshot deadline evidence=WARP+MOCK");
+  }
   const bool unresolved_status = (missing_base == 0 && zero_base == 0 && missing_pair == 0 && zero_pair == 0);
   if (unresolved_status) {
     std::puts("PASS staged DX12 unresolved status evidence=WARP+MOCK");
@@ -1161,6 +1243,6 @@ inline int Run() {
   }
   return (capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
           && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0
-          && paced_3x == 0 && paced_4x == 0 ? 0 : 1);
+          && paced_3x == 0 && paced_4x == 0 && snapshot_deadline == 0 ? 0 : 1);
 }
 }  // namespace standalone_xefg_handoff_cases
