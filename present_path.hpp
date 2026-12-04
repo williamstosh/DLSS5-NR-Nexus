@@ -4788,12 +4788,12 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         .visible_x = target.temporal_visible.x, .visible_y = target.temporal_visible.y,
         .visible_width = target.temporal_visible.width, .visible_height = target.temporal_visible.height};
     const bool native_guides_match = guides != nullptr && (shared_policy_source ? target.temporal_native_current
-        : (!target.temporal_xefg_camera || guides == SelectStandaloneNativeGuides(stream, backbuffer, native_queue, false)));
+        : (!target.temporal_xefg_camera || guides == SelectStandaloneNativeGuides(stream, backbuffer, native_queue, false)))
+        && (!guides->dx12_guide_read_required
+            || guides == SelectStandaloneNativeGuides(stream, backbuffer, native_queue, false));
     temporal_native_depth = native_guides_match && target.temporal_native_depth;
-    if (target.temporal_xefg_camera) {
-      if (native_guides_match) {
-        slot->temporal_guide_read = guides->dx12_guide_read;
-      }
+    if (native_guides_match) {
+      slot->temporal_guide_read = guides->dx12_guide_read;
     }
     if (native_guides_match) {
       const auto& native_contract = guides->contract;
