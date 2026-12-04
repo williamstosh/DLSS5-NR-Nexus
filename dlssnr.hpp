@@ -5792,7 +5792,7 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
   if (!symbols.nr_ready && !symbols.nr_failed) {
     // Note (disassembly, 310.8.0): the runtime carries the NGX framework's
     // env/registry logging config (NGXCore LogLevel/LogPath, __NGX_LOG_LEVEL
-    // env) but its InitCommon/NGXInitLog are dead code — the legacy Init
+    // env) but its InitCommon/NGXInitLog are dead code 鈥?the legacy Init
     // export that reaches them is stubbed to FAIL_FeatureNotSupported and no
     // stored pointers reference them.  The runtime's internal log cannot be
     // enabled; behavioral probing and our own captures are the only ground
@@ -24213,7 +24213,7 @@ inline bool InstallQueueCompletionHooks(ID3D12CommandQueue* queue) {
   std::lock_guard<std::mutex> lock(queue_hook_mutex);
   if (queue_hook_installed) return true;
   // Called from the present handler, so present_generation is this
-  // thread’s own clock.
+  // thread鈥檚 own clock.
   if (present_generation < queue_hook_next_attempt_present) return false;
   void** vtable = *reinterpret_cast<void***>(queue);
   void* target = vtable[kQueueSlotExecuteCommandLists];
@@ -24225,7 +24225,7 @@ inline bool InstallQueueCompletionHooks(ID3D12CommandQueue* queue) {
   // Before any transaction is begun, so the injected failure needs no
   // abort.  It models the real shape: the Detours transaction is
   // process-wide and single-threaded, and this install runs on the
-  // present thread while the command-list install runs on the game’s
+  // present thread while the command-list install runs on the game鈥檚
   // recording thread - see vtable::TransactionMutex.
   if (TestQueueHookFailureBudget() != 0 && ConsumeTestQueueHookFailure()) {
     real_queue_execute_command_lists = nullptr;
@@ -30787,7 +30787,102 @@ inline void ServiceDisabledNr() {
   ngx_serial::retirement_armed.store(false, std::memory_order_release);
 }
 
+inline void RunHostPresentColor(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, bool fg_fallback) {
+  std::optional<fg::xefg::ScopedSourceTemporalColor> temporal_color;
+  if (queue != nullptr && swapchain != nullptr && queue->get_device() != nullptr
+      && queue->get_device()->get_api() == reshade::api::device_api::d3d12
+      && EffectiveIndependentFgEnabled()) {
+    const auto color = swapchain->get_current_back_buffer();
+    const auto output = output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), color.handle);
+    temporal_color.emplace(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()), output);
+  }
+  RecordStandaloneD3DSource(queue, swapchain, StandaloneSourceTurn::BEFORE_NR);
+  RunPresentPath(queue, swapchain, fg_fallback);
+  RecordStandaloneD3DSource(queue, swapchain);
+}
+
+struct Dx12HostColorTurn {
+  reshade::api::command_queue* queue;
+  reshade::api::swapchain* swapchain;
+  reshade::api::effect_runtime* runtime;
+  fg::xefg::OrdinaryPresentAttempt attempt;
+  uint64_t runtime_generation;
+  uint64_t native_swapchain;
+  reshade::api::resource backbuffer;
+  uint32_t index;
+  bool auto_fallback;
+};
+inline thread_local std::vector<Dx12HostColorTurn> dx12_host_color_turns;
+
+inline void CancelDx12HostColor(reshade::api::swapchain* swapchain) {
+  std::erase_if(dx12_host_color_turns, [swapchain](const auto& turn) { return turn.swapchain == swapchain; });
+}
+
+inline bool DeferDx12HostColor(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, bool auto_fallback) {
+  if (queue == nullptr || swapchain == nullptr || queue->get_device() == nullptr
+      || queue->get_device()->get_api() != reshade::api::device_api::d3d12
+      || swapchain->get_back_buffer_count() == 0) return false;
+  const auto attempt = CurrentOrdinaryPresentAttempt(swapchain);
+  if (!attempt) return false;
+  const auto native = swapchain->get_native();
+  const auto color = swapchain->get_current_back_buffer();
+  const auto output = output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), color.handle);
+  if (!output || OtherFgOwnsTemporalOutput(output)) return false;
+  std::shared_ptr<temporal_backend::client::Module> module;
+  {
+    std::shared_lock lock(temporal_backend::client::modules.mutex);
+    module = temporal_backend::client::modules.current;
+  }
+  auto* frontend = reinterpret_cast<IDXGISwapChain4*>(native);
+  if (frontend == nullptr || module == nullptr || module->owns_frontend12 == nullptr
+      || !module->owns_frontend12(frontend)) return false;
+  DXGI_SWAP_CHAIN_DESC1 desc = {};
+  HWND window = nullptr;
+  if (FAILED(frontend->GetHwnd(&window)) || window == nullptr || window != swapchain->get_hwnd()
+      || FAILED(frontend->GetDesc1(&desc)) || desc.SampleDesc.Count != 1) return false;
+  // A stock effect runtime uses a separate scene target for X8 formats and
+  // copies it back after the overlay. Keep those chains on the previous path.
+  if (desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+      || desc.Format == DXGI_FORMAT_B8G8R8X8_TYPELESS) return false;
+  const auto index = swapchain->get_current_back_buffer_index();
+  std::scoped_lock lock(overlay_listener_mutex);
+  for (auto* runtime : live_effect_runtimes) {
+    if (runtime->get_hwnd() != window || runtime->get_native() != native || runtime->get_command_queue() != queue
+        || runtime->get_current_back_buffer_index() != index || runtime->get_current_back_buffer() != color) continue;
+    const auto generation = effect_runtime_generations.find(runtime);
+    if (generation == effect_runtime_generations.end()) continue;
+    dx12_host_color_turns.push_back({queue, swapchain, runtime, attempt, generation->second, native, color, index, auto_fallback});
+    return true;
+  }
+  return false;
+}
+
+inline void OnHostOverlayWithPresentColor(reshade::api::effect_runtime* runtime) {
+  GuardHook([&] {
+    if (runtime == nullptr || shutting_down.load(std::memory_order_acquire)) return;
+    const auto found = std::find_if(dx12_host_color_turns.rbegin(), dx12_host_color_turns.rend(),
+        [runtime](const auto& turn) { return turn.runtime == runtime; });
+    if (found == dx12_host_color_turns.rend()) return;
+    const auto turn = *found;
+    dx12_host_color_turns.erase(std::next(found).base());
+    {
+      std::scoped_lock lock(overlay_listener_mutex);
+      const auto generation = effect_runtime_generations.find(runtime);
+      if (generation == effect_runtime_generations.end() || generation->second != turn.runtime_generation) return;
+    }
+    if (CurrentOrdinaryPresentAttempt(turn.swapchain) != turn.attempt
+        || runtime->get_native() != turn.native_swapchain || runtime->get_command_queue() != turn.queue
+        || runtime->get_current_back_buffer_index() != turn.index
+        || runtime->get_current_back_buffer() != turn.backbuffer) return;
+    // Scene producers are done, but the clean base and ImGui have not been
+    // recorded. NR must write the same application buffer at this boundary.
+    RunHostPresentColor(turn.queue, turn.swapchain, turn.auto_fallback);
+  });
+  OnHostGuiOverlay(runtime);
+}
+
 inline void OnFinishPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain) {
+  CancelDx12HostColor(swapchain);
   CancelLateBridgePresent(swapchain);
   const auto found = std::find_if(ordinary_present_event_attempts.rbegin(), ordinary_present_event_attempts.rend(),
       [&](const auto& attempt) { return attempt.owner == reinterpret_cast<uintptr_t>(swapchain); });
@@ -30806,6 +30901,7 @@ inline void OnPresent(
     const reshade::api::rect* dirty_rects) {
   if (shutting_down.load(std::memory_order_acquire)) return;
   CancelLateBridgePresent(swapchain);
+  CancelDx12HostColor(swapchain);
   GuardHook([&] {
     BeginOrdinaryPresentAttempt(queue, swapchain, source, destination, dirty_rect_count, dirty_rects);
   });
@@ -31122,6 +31218,9 @@ inline void OnPresent(
       after_producers = true;
     });
   }
+  if (!after_producers && !observe_dx11_temporal && source == nullptr && destination == nullptr && dirty_rect_count == 0) {
+    GuardHook([&] { after_producers = DeferDx12HostColor(queue, swapchain, fg_fallback); });
+  }
   if (!after_producers) {
     if (observe_dx11_temporal) {
       GuardHook([&] {
@@ -31129,19 +31228,7 @@ inline void OnPresent(
                                    IsFullDx11PreEffectsEvent(source, destination, dirty_rect_count));
       });
     }
-    GuardHook([&] {
-      std::optional<fg::xefg::ScopedSourceTemporalColor> temporal_color;
-      if (queue != nullptr && swapchain != nullptr && queue->get_device() != nullptr
-          && queue->get_device()->get_api() == reshade::api::device_api::d3d12
-          && EffectiveIndependentFgEnabled()) {
-        const auto color = swapchain->get_current_back_buffer();
-        const auto output = output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), color.handle);
-        temporal_color.emplace(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()), output);
-      }
-      RecordStandaloneD3DSource(queue, swapchain, StandaloneSourceTurn::BEFORE_NR);
-      RunPresentPath(queue, swapchain, fg_fallback);
-      RecordStandaloneD3DSource(queue, swapchain);
-    });
+    GuardHook([&] { RunHostPresentColor(queue, swapchain, fg_fallback); });
   }
   {
     std::scoped_lock lock(overlay_listener_mutex);
@@ -33880,7 +33967,7 @@ inline void DrawMissingDepthPolicy(reshade::api::effect_runtime* runtime, const 
     }
   }
   if (active) {
-    ImGui::TextWrapped("%s · %s", ui::Tr("Current"), ui::Tr(kPolicies[static_cast<uint32_t>(*active)]));
+    ImGui::TextWrapped("%s 路 %s", ui::Tr("Current"), ui::Tr(kPolicies[static_cast<uint32_t>(*active)]));
     if (native) {
       ImGui::TextUnformatted(ui::Tr("Game depth"));
     } else if (plane) {
@@ -34030,7 +34117,7 @@ inline void DrawAmdFlowReceipt(temporal_backend::AmdFlowReceiptDx12 flow, const 
   }
   if (!diagnostics) {
     if (consumer != nullptr && flow.grid.width != 0) {
-      ui::ItemTooltip("%s: %u × %u%s%s", ui::Tr("AMD analysis grid"), flow.grid.width, flow.grid.height,
+      ui::ItemTooltip("%s: %u 脳 %u%s%s", ui::Tr("AMD analysis grid"), flow.grid.width, flow.grid.height,
                       fallback != nullptr ? "\n" : "", fallback != nullptr ? ui::Tr(fallback) : "");
     } else if (fallback != nullptr) {
       ui::ItemTooltip("%s", ui::Tr(fallback));
@@ -34138,10 +34225,10 @@ inline void DrawAmdMotionAnalysis(const temporal_backend::AmdAnalysisUse& amd, b
     return;
   }
   ui::RowLabel("AMD analysis grid");
-  ImGui::Text("%u × %u", amd.grid.width, amd.grid.height);
+  ImGui::Text("%u 脳 %u", amd.grid.width, amd.grid.height);
   if (diagnostics) {
     ui::RowLabel("Active source area");
-    ImGui::Text("%u × %u (+%u, +%u)", amd.width, amd.height, amd.x, amd.y);
+    ImGui::Text("%u 脳 %u (+%u, +%u)", amd.width, amd.height, amd.x, amd.y);
   }
   if (!show_status || (flow.requested != AmdFlowRefinement::HIGH && !high_selected)) return;
   ui::RowLabel("AMD optical flow output", nullptr, /*wrap_label=*/true);
@@ -34205,7 +34292,7 @@ inline void DrawGuideEstimationSettings(const ui::PanelText& text, reshade::api:
                  "Size of a motion-vector cell in analysis pixels. Smaller cells describe finer motion; they may cost more.",
                  /*wrap_label=*/true);
     constexpr uint32_t grid_choices[]{4, 2, 1};
-    constexpr const char* grid_labels[]{"4 × 4", "2 × 2", "1 × 1"};
+    constexpr const char* grid_labels[]{"4 脳 4", "2 脳 2", "1 脳 1"};
     const auto selected_grid = nvof_output_grid.load(std::memory_order_relaxed);
     const auto shown_grid = (selected_grid == 1 ? grid_labels[2] : selected_grid == 2 ? grid_labels[1] : grid_labels[0]);
     if (ImGui::BeginCombo("##nvof_output_grid", shown_grid)) {
@@ -34221,7 +34308,7 @@ inline void DrawGuideEstimationSettings(const ui::PanelText& text, reshade::api:
     }
     if (observation.produced_source == temporal_backend::MotionSourceDx12::NV_ESTIMATED && observed.initialized_grid != 0) {
       ui::RowLabel("NVOF active grid", nullptr, /*wrap_label=*/true);
-      ImGui::Text("%u × %u; %u × %u", observed.initialized_grid, observed.initialized_grid,
+      ImGui::Text("%u 脳 %u; %u 脳 %u", observed.initialized_grid, observed.initialized_grid,
                   observed.input.width, observed.input.height);
     }
     ToggleSetting(text, kSetNvofTemporalHints, "NVOF temporal hints",
@@ -40412,7 +40499,7 @@ inline void RegisterReShadeCallbacks() {
   reshade::register_event<reshade::addon_event::reshade_present>(internal::OnProfilePresent);
   // The callback checks the actual owning window. A saved engine switch
   // must not remove the current window's layer before it is replaced.
-  reshade::register_event<reshade::addon_event::reshade_overlay>(internal::OnHostGuiOverlay);
+  reshade::register_event<reshade::addon_event::reshade_overlay>(internal::OnHostOverlayWithPresentColor);
   reshade::register_event<reshade::addon_event::reshade_present>(host_gui_dx11::AfterPresent);
   reshade::register_event<reshade::addon_event::reshade_present>(host_gui_dx12::AfterPresent);
   reshade::register_event<reshade::addon_event::reshade_open_overlay>(internal::OnReshadeOpenOverlay);
