@@ -4631,7 +4631,17 @@ int main(int argc, char** argv) {
       // continue testing pending-delivery recovery; production does not.
       auto* const previous_model_device = native::direct_device;
       const auto init_before_recovery = motion_init_calls;
+      auto* const previous_queue = native::bridge.queue;
+      const auto queue_tracked = [&] {
+        const std::shared_lock lock(renodx::addons::dlss5::queue_completion_mutex);
+        return renodx::addons::dlss5::queue_completions.contains(previous_queue);
+      };
+      Check(queue_tracked(), "Bridge replacement has an actual tracked private queue");
+      // Production Shutdown retires completion tracking before ReleaseBridge.
+      // This fixture restarts only its Bridge queue, not unrelated owners.
+      renodx::addons::dlss5::ForgetQueueCompletion(previous_queue);
       native::ReleaseBridge();
+      Check(!queue_tracked(), "released Bridge identity no longer selects a GPU timer queue");
       Check(native::EnsureBridgeUp(context.Get()) == native::kBridgeReady,
             "fixture starts a fresh bridge after the watchdog burst");
       auto* const recovered_device = native::bridge.device12;
