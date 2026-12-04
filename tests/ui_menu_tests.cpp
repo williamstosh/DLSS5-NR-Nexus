@@ -450,6 +450,43 @@ int main() {
     // assertions cover what is forwarded, not whether a vendor adopted it.
     {
       namespace temporal = renodx::addons::dlss5::temporal_backend;
+      const auto& engine = runtime::kSetIndependentDxgiBackend;
+      const auto& motion = runtime::kSetMotionEstimator;
+      const auto& amd_detail = runtime::kSetAmdAnalysisDetail;
+      const auto& amd_size = runtime::kSetAmdAnalysisSize;
+      const auto& nvof_preset = runtime::kSetNvofPreset;
+      const auto check_defaults = [&] {
+        const auto nvof = runtime::RequestedTemporalNvof();
+        check(engine.Get() == 1.f && engine.fallback == 1.f && motion.Get() == 1.f && motion.fallback == 1.f,
+              "missing backend preferences select XeSS-FG and NVIDIA Optical Flow for startup and reset");
+        check(amd_detail.Get() == 1.f && amd_detail.fallback == 1.f && amd_size.Get() == 2.f && amd_size.fallback == 2.f
+                  && nvof_preset.Get() == 0.f && nvof_preset.fallback == 0.f,
+              "missing tuning selects AMD Fine and Original and NVOF Quality");
+        check(nvof.shader.data != nullptr && nvof.quality == temporal::NvofQuality::QUALITY
+                  && runtime::RequestedAmdAnalysisSettings() == temporal::AmdAnalysisSettings{},
+              "the default NVOF request keeps the existing compatible AMD fallback");
+        check(runtime::kSetIndependentFg.Get() == 0.f && runtime::kSetXeFGPresentPacing.Get() == 0.f
+                  && runtime::kSetXeFGDx11CopyOrder.Get() == 0.f,
+              "backend preferences leave independent frame generation, pacing and copy ordering Off by default");
+      };
+      load_theme_case(nullptr, ui::ThemeId::CYBER_NEON);
+      check_defaults();
+      load_theme_case((section + "UiTheme=cyber_neon\n").c_str(), ui::ThemeId::CYBER_NEON);
+      check_defaults();
+      load_theme_case((section + "NRMotionEstimator=0\n").c_str(), ui::ThemeId::CYBER_NEON);
+      const auto default_amd = runtime::RequestedAmdAnalysisSettings();
+      check(runtime::RequestedTemporalNvof().shader.data == nullptr
+                && default_amd.quality == temporal::AmdAnalysisQuality::FINE
+                && default_amd.size == temporal::AmdAnalysisSize::ORIGINAL_SOURCE,
+            "explicit AMD uses its Fine and Original defaults when only the estimator was saved");
+      const auto old_choices = section + "NRIndependentFGBackend=0\nNRMotionEstimator=0\n"
+          "NRAmdAnalysisDetail=0\nNRAmdAnalysisSize=0\nNRNvofPreset=1\n";
+      load_theme_case(old_choices.c_str(), ui::ThemeId::CYBER_NEON);
+      const auto saved_amd = runtime::RequestedAmdAnalysisSettings();
+      check(engine.Get() == 0.f && motion.Get() == 0.f && nvof_preset.Get() == 1.f
+                && saved_amd.quality == temporal::AmdAnalysisQuality::STANDARD && saved_amd.size == temporal::AmdAnalysisSize::PRESET,
+            "older explicit FSR, AMD Standard and Preset, and NVOF Balanced selections survive an upgrade");
+      std::puts("PASS production FG and motion defaults and saved preferences");
       const std::string controls =
           "UiTheme=cyber_neon\nNRNativeDlaa=1\nNRMotionEstimator=0\n"
           "NRAmdAnalysisDetail=1\nNRAmdAnalysisSize=3\nNRAmdAnalysisWidth=1280\nNRAmdAnalysisPercent=70\nNRAmdFlowRefinement=1\n"

@@ -2202,6 +2202,11 @@ inline constexpr uint32_t kHookPoint = 0;
 // capture, no NR), 2 = Never (neutral guides always).
 inline constexpr uint32_t kPresentGuides = 0;
 inline constexpr uint32_t kMissingDepthPolicy = static_cast<uint32_t>(temporal_backend::DepthPolicy::INTERMITTENT);
+inline constexpr uint32_t kIndependentDxgiBackend = static_cast<uint32_t>(ui::independent_fg_panel::Engine::INTEL_XEFG);
+inline constexpr uint32_t kMotionEstimator = 1u;  // NVIDIA Optical Flow
+inline constexpr uint32_t kAmdAnalysisDetail = static_cast<uint32_t>(temporal_backend::AmdAnalysisQuality::FINE);
+inline constexpr uint32_t kAmdAnalysisSize = static_cast<uint32_t>(temporal_backend::AmdAnalysisSize::ORIGINAL_SOURCE);
+inline constexpr uint32_t kNvofPreset = static_cast<uint32_t>(temporal_backend::NvofQuality::QUALITY);
 inline constexpr bool kStandaloneXeFGPresentPacing = false;
 inline constexpr bool kStandaloneXeFGDx11CopyOrder = false;
 inline constexpr bool kStandaloneXeFGHighPriorityDisplayQueue = false;
@@ -2521,7 +2526,7 @@ inline constexpr PreSrSelection nr_before_upscale{};
 inline std::atomic_uint32_t present_guides = defaults::kPresentGuides;
 inline std::atomic_uint32_t independent_fg_enabled{0};
 inline std::atomic_uint32_t native_dlaa_enabled{0};
-inline std::atomic_uint32_t independent_dxgi_backend{0};
+inline std::atomic_uint32_t independent_dxgi_backend{defaults::kIndependentDxgiBackend};
 // These preferences are sampled when creating a standalone XeFG swap chain.
 inline std::atomic_bool standalone_xefg_present_pacing{defaults::kStandaloneXeFGPresentPacing};
 inline std::atomic_bool standalone_xefg_dx11_copy_order{defaults::kStandaloneXeFGDx11CopyOrder};
@@ -2561,14 +2566,14 @@ inline const temporal_backend::Shader kStandaloneCameraShader{
     .data = __standalone_xefg_camera.data(), .size = __standalone_xefg_camera.size()};
 inline const temporal_backend::Shader kStandaloneSdkDepthShader{
     .data = __standalone_xefg_sdk_depth.data(), .size = __standalone_xefg_sdk_depth.size()};
-inline std::atomic_uint32_t motion_estimator{0};  // AMD FidelityFX; the portable default
+inline std::atomic_uint32_t motion_estimator{defaults::kMotionEstimator};
 inline std::atomic_uint32_t missing_depth_policy{defaults::kMissingDepthPolicy};
-inline std::atomic_uint32_t amd_analysis_detail{0};
-inline std::atomic_uint32_t amd_analysis_size{0};
+inline std::atomic_uint32_t amd_analysis_detail{defaults::kAmdAnalysisDetail};
+inline std::atomic_uint32_t amd_analysis_size{defaults::kAmdAnalysisSize};
 inline std::atomic_uint32_t amd_analysis_width{0};
 inline std::atomic_uint32_t amd_analysis_percent{50};
 inline std::atomic_uint32_t amd_flow_refinement{0};
-inline std::atomic_uint32_t nvof_preset{static_cast<uint32_t>(temporal_backend::NvofQuality::BALANCED)};
+inline std::atomic_uint32_t nvof_preset{defaults::kNvofPreset};
 inline std::atomic_uint32_t xefg_interpolations{1};
 inline std::atomic_uint32_t xell_output_fps{0};
 inline std::atomic_uint32_t nvof_output_grid{4};
@@ -31792,15 +31797,16 @@ inline constexpr Setting kSetPresentGuides{
 inline constexpr Setting kSetIndependentFg{
     "NRIndependentFG", &independent_fg_enabled, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetIndependentDxgiBackend{
-    "NRIndependentFGBackend", &independent_dxgi_backend, 0u, SettingEffect::kNone};
+    "NRIndependentFGBackend", &independent_dxgi_backend, defaults::kIndependentDxgiBackend, SettingEffect::kNone};
 inline constexpr Setting kSetNativeDlaa{"NRNativeDlaa", &native_dlaa_enabled, 0u, SettingEffect::kNone};
-inline constexpr Setting kSetMotionEstimator{"NRMotionEstimator", &motion_estimator, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetMotionEstimator{
+    "NRMotionEstimator", &motion_estimator, defaults::kMotionEstimator, SettingEffect::kNone};
 inline constexpr Setting kSetMissingDepthPolicy{
     kMissingDepthPolicyKey, &missing_depth_policy, defaults::kMissingDepthPolicy, SettingEffect::kNone};
 inline constexpr Setting kSetAmdAnalysisDetail{
-    "NRAmdAnalysisDetail", &amd_analysis_detail, 0u, SettingEffect::kNone};
+    "NRAmdAnalysisDetail", &amd_analysis_detail, defaults::kAmdAnalysisDetail, SettingEffect::kNone};
 inline constexpr Setting kSetAmdAnalysisSize{
-    "NRAmdAnalysisSize", &amd_analysis_size, 0u, SettingEffect::kNone};
+    "NRAmdAnalysisSize", &amd_analysis_size, defaults::kAmdAnalysisSize, SettingEffect::kNone};
 inline constexpr Setting kSetAmdAnalysisWidth{
     "NRAmdAnalysisWidth", &amd_analysis_width, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetAmdAnalysisPercent{
@@ -31808,7 +31814,7 @@ inline constexpr Setting kSetAmdAnalysisPercent{
 inline constexpr Setting kSetAmdFlowRefinement{
     "NRAmdFlowRefinement", &amd_flow_refinement, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetNvofPreset{
-    "NRNvofPreset", &nvof_preset, static_cast<uint32_t>(temporal_backend::NvofQuality::BALANCED), SettingEffect::kNone};
+    "NRNvofPreset", &nvof_preset, defaults::kNvofPreset, SettingEffect::kNone};
 inline constexpr Setting kSetXeFGInterpolations{"NRIndependentXeFGFrames", &xefg_interpolations, 1u, SettingEffect::kNone};
 inline constexpr Setting kSetXeFGPresentPacing{
     presets::XEFG_PRESENT_PACING_KEY, &standalone_xefg_present_pacing, defaults::kStandaloneXeFGPresentPacing, SettingEffect::kNone};
@@ -38241,13 +38247,14 @@ inline void LoadConfiguration() {
   bool saved_pre_upscale = defaults::kPreSr;
   uint32_t saved_present_guides = defaults::kPresentGuides;
   uint32_t saved_independent_fg = 0;
-  uint32_t saved_independent_dxgi_backend = 0;
+  uint32_t saved_independent_dxgi_backend = defaults::kIndependentDxgiBackend;
   uint32_t saved_native_dlaa = 0;
-  uint32_t saved_motion_estimator = 0;
-  uint32_t saved_amd_analysis_detail = 0;
-  uint32_t saved_amd_analysis_size = 0, saved_amd_analysis_width = 0, saved_amd_analysis_percent = 50;
+  uint32_t saved_motion_estimator = defaults::kMotionEstimator;
+  uint32_t saved_amd_analysis_detail = defaults::kAmdAnalysisDetail;
+  uint32_t saved_amd_analysis_size = defaults::kAmdAnalysisSize;
+  uint32_t saved_amd_analysis_width = 0, saved_amd_analysis_percent = 50;
   uint32_t saved_amd_flow_refinement = 0;
-  uint32_t saved_nvof_preset = static_cast<uint32_t>(temporal_backend::NvofQuality::BALANCED);
+  uint32_t saved_nvof_preset = defaults::kNvofPreset;
   uint32_t saved_nvof_output_grid = 4, saved_nvof_input_width = 960;
   uint32_t saved_nvof_analysis_size = 0, saved_nvof_source_percent = 50;
   auto saved_ffx_pacing = kDefaultFfxPacing;
@@ -39286,9 +39293,10 @@ inline void LoadConfiguration() {
   present_guides = SanitizeEnumKey(
       saved_present_guides, defaults::kPresentGuides, 0u, 2u, "NRPresentGuides");
   independent_fg_enabled = SanitizeEnumKey(saved_independent_fg, 0u, 0u, 1u, "NRIndependentFG");
-  independent_dxgi_backend = SanitizeEnumKey(saved_independent_dxgi_backend, 0u, 0u, 1u, kSetIndependentDxgiBackend.key);
+  independent_dxgi_backend = SanitizeEnumKey(saved_independent_dxgi_backend, defaults::kIndependentDxgiBackend,
+                                            0u, 1u, kSetIndependentDxgiBackend.key);
   native_dlaa_enabled = SanitizeEnumKey(saved_native_dlaa, 0u, 0u, 1u, kSetNativeDlaa.key);
-  motion_estimator = SanitizeEnumKey(saved_motion_estimator, 0u, 0u, 1u, kSetMotionEstimator.key);
+  motion_estimator = SanitizeEnumKey(saved_motion_estimator, defaults::kMotionEstimator, 0u, 1u, kSetMotionEstimator.key);
   uint32_t saved_depth_policy = defaults::kMissingDepthPolicy;
   if (const auto raw = ReadPresentRestoreRaw(kSetMissingDepthPolicy.key)) {
     const auto parsed = ParseIndependentTemporalParameterValue(0, *raw);
@@ -39299,14 +39307,13 @@ inline void LoadConfiguration() {
     }
   }
   missing_depth_policy.store(saved_depth_policy, std::memory_order_relaxed);
-  amd_analysis_detail = SanitizeEnumKey(saved_amd_analysis_detail, 0u, 0u, 1u, kSetAmdAnalysisDetail.key);
-  amd_analysis_size = SanitizeEnumKey(saved_amd_analysis_size, 0u, 0u, 4u, kSetAmdAnalysisSize.key);
+  amd_analysis_detail = SanitizeEnumKey(saved_amd_analysis_detail, defaults::kAmdAnalysisDetail, 0u, 1u, kSetAmdAnalysisDetail.key);
+  amd_analysis_size = SanitizeEnumKey(saved_amd_analysis_size, defaults::kAmdAnalysisSize, 0u, 4u, kSetAmdAnalysisSize.key);
   amd_analysis_width = (temporal_backend::ValidFixedAnalysisWidth(saved_amd_analysis_width, true)
                             ? saved_amd_analysis_width : 0u);
   amd_analysis_percent = std::clamp(saved_amd_analysis_percent, 1u, 100u);
   amd_flow_refinement = saved_amd_flow_refinement;
-  nvof_preset = SanitizeEnumKey(saved_nvof_preset, static_cast<uint32_t>(temporal_backend::NvofQuality::BALANCED),
-                                 0u, 2u, kSetNvofPreset.key);
+  nvof_preset = SanitizeEnumKey(saved_nvof_preset, defaults::kNvofPreset, 0u, 2u, kSetNvofPreset.key);
   nvof_output_grid = (temporal_backend::ValidNvofOutputGrid(saved_nvof_output_grid) ? saved_nvof_output_grid : 4u);
   nvof_input_width = SanitizeEnumKey(saved_nvof_input_width, 960u, temporal_backend::MIN_MOTION_ANALYSIS_EXTENT,
                                      temporal_backend::MAX_MOTION_ANALYSIS_EXTENT, kSetNvofInputWidth.key);
