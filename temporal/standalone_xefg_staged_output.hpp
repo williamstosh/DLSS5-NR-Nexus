@@ -426,7 +426,6 @@ class StagedOutput {
     if (output != nullptr && !output->CanPresent(writer)) return S_FALSE;
     const bool snapshot = snapshot_index != UINT_MAX;
     const auto cancelled = (snapshot ? snapshot_stopped_ : nullptr);
-    const bool wait_on_cpu = snapshot || (output != nullptr && output->ManagedHandoff());
     const auto end = copies_.begin() + copy_count_;
     auto copy = end;
     for (;;) {
@@ -452,9 +451,9 @@ class StagedOutput {
     auto* image = (base != nullptr ? base->image.Get() : source->image.Get());
     auto* ready_fence = (base != nullptr ? base->ready_fence.Get() : handoff_fence_.Get());
     const auto ready_value = (base != nullptr ? base->ready_value : source->handoff);
-    if (wait_on_cpu && ready_value != 0) {
-      // An admitted producer may still be running. Never put its wait on
-      // the physical display queue, which has to survive FG retirement.
+    if (ready_value != 0) {
+      // Submit to the physical queue once this producer is ready. Waiting here
+      // keeps an unresolved handoff out of the display scheduler.
       if (const auto hr = WaitForFence(ready_fence, ready_value, cancelled); hr != S_OK) return hr;
     }
     // Check ownership while serialized with the other physical writers.
@@ -500,9 +499,6 @@ class StagedOutput {
 #endif
     if (const auto hr = commands_->Close(); FAILED(hr)) return fail(hr);
 
-    if (ready_value != 0 && !wait_on_cpu) {
-      if (const auto hr = display_->Wait(ready_fence, ready_value); FAILED(hr)) return fail(hr);
-    }
     copy->snapshot = (base != nullptr ? base->image : nullptr);
     copy->destination = std::move(destination);
     ID3D12CommandList* work[]{commands_.Get()};
