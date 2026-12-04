@@ -2339,7 +2339,26 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
          .high_priority_display_queue = standalone_xefg_high_priority_display_queue.load(std::memory_order_relaxed),
          .select_base = (managed_handoff ? +[](void* context) noexcept {
            return standalone_xefg_present::SelectBase(context, RequestedStandaloneXeFGSettings());
-         } : nullptr)};
+          } : nullptr),
+         .observe_initialization = +[](const standalone_xefg::InitializationCapacity& capacity,
+                                        xefg_swapchain_result_t result, bool replacing, void*) noexcept {
+           GuardHook([&] {
+             const auto value = [](const auto& field) { return field ? std::to_string(*field) : "unavailable"; };
+             const auto level = (result < 0 ? reshade::log::level::warning : reshade::log::level::info);
+             Log(level, std::string(replacing ? "Independent XeFG replacement context" : "Independent XeFG initial context")
+                 + " capacity (interpolated frames): requested=" + std::to_string(capacity.requested_interpolations)
+                 + " device_max=" + value(capacity.device_max)
+                 + " format_result=" + value(capacity.format_query_result)
+                 + " format_max=" + value(capacity.format_max)
+                 + " submitted_max=" + value(capacity.submitted_max)
+                 + " swap_chain_result=" + value(capacity.swap_chain_result)
+                 + " readback_result=" + value(capacity.readback_result)
+                 + " initialized_max=" + value(capacity.initialized_max)
+                 + " post_init_device_max=" + value(capacity.post_init_device_max)
+                 + " applied=" + value(capacity.applied_interpolations)
+                 + " result=" + std::to_string(result));
+           });
+         }};
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.
     if (!fg::PinRuntimeCallback() || !fg::xefg::ReserveStandaloneImages(frame_generation_path.c_str(), latency_path.c_str())) {

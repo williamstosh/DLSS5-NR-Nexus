@@ -46,6 +46,8 @@ struct FrameInputs {
 };
 using ResolveInputs = void (*)(const WindowFrameDx12*, IDXGISwapChain4*, FrameInputs*, void*) noexcept;
 using RetirementFailure = void (*)(void*, xefg_swapchain_result_t, void*) noexcept;
+using ObserveInitialization = void (*)(const sdk::InitializationCapacity&, xefg_swapchain_result_t, bool replacing,
+                                       void*) noexcept;
 
 struct Options {
   sdk::RuntimePaths paths;
@@ -66,6 +68,7 @@ struct Options {
   IDXGIOutput* restrict_output = nullptr;
   bool high_priority_display_queue = false;
   XeFGSelectBaseDx12 select_base = nullptr;
+  ObserveInitialization observe_initialization = nullptr;
 };
 
 enum class InputState : uint32_t { BASE_ONLY, CAMERA_UNAVAILABLE, BASE_UNAVAILABLE, INITIALIZATION_MISMATCH, GUIDES_UNAVAILABLE, TAGGED, SDK_REJECTED, DEPTH_PAIR_UNAVAILABLE };
@@ -244,6 +247,16 @@ inline bool TryDestroy(void* context) noexcept {
   return true;
 }
 
+inline xefg_swapchain_result_t InitializeWindow(sdk::Window* window, const sdk::CreateInfo& setup,
+                                               ObserveInitialization observe, void* context) {
+  sdk::InitializationCapacity capacity;
+  const auto result = window->Initialize(setup, &capacity);
+  if (observe != nullptr) {
+    observe(capacity, result, setup.retained_output != nullptr, context);
+  }
+  return result;
+}
+
 inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
                            void** context, IDXGISwapChain4** output,
                            std::optional<xefg_swapchain_result_t>* initialization = nullptr,
@@ -315,7 +328,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         .managed_handoff = owner->handoff != nullptr,
         .application_queue = (owner->handoff != nullptr ? info->queue : nullptr),
     };
-    auto result = owner->window->Initialize(setup);
+    auto result = InitializeWindow(owner->window.get(), setup, options.observe_initialization, options.context);
     if (result >= 0 && owner->handoff != nullptr) {
       auto& handoff = *owner->handoff;
       setup.retained_output = owner->window->RetainPhysicalOutput();
@@ -337,7 +350,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
           setup.queue = info->queue;
           setup.managed_handoff = false;
           setup.application_queue = nullptr;
-          result = owner->window->Initialize(setup);
+          result = InitializeWindow(owner->window.get(), setup, options.observe_initialization, options.context);
         }
       } else {
         handoff.factory = factory;
@@ -382,17 +395,19 @@ inline bool ActivateHostBaseLocked(Owner& owner) noexcept {
   return true;
 }
 
-inline void StartReplacementLocked(Handoff* handoff, const sdk::Settings& requested) noexcept {
+inline void StartReplacementLocked(Owner& owner, const sdk::Settings& requested) noexcept {
+  auto* handoff = owner.handoff.get();
   if (handoff->worker.joinable()) return;
   handoff->setup.settings = requested;
   handoff->setup.maximum_interpolations = 0;
   try {
-    handoff->worker = std::thread([handoff] {
+    handoff->worker = std::thread([handoff, observe = owner.options.observe_initialization,
+                                  context = owner.options.context] {
       try {
         handoff->result = handoff->replacement->Close();
         if (handoff->result >= 0) {
           handoff->replacement = std::make_unique<sdk::Window>();
-          handoff->result = handoff->replacement->Initialize(handoff->setup);
+          handoff->result = InitializeWindow(handoff->replacement.get(), handoff->setup, observe, context);
         }
       } catch (...) {
         handoff->result = XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
@@ -435,7 +450,7 @@ inline bool SelectBase(void* context, const sdk::Settings& requested) noexcept {
     if (!released && requested.interpolations == handoff.setup.settings.interpolations) return true;
     handoff.ready.store(false, std::memory_order_relaxed);
   }
-  StartReplacementLocked(&handoff, requested);
+  StartReplacementLocked(owner, requested);
   return true;
 }
 
@@ -623,7 +638,7 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       owner.handoff->transition_read_fence = owner.receipt.first_read_fence;
       if (ActivateHostBaseLocked(owner)) {
         owner.receipt.result = WindowResult::WARMING;
-        StartReplacementLocked(owner.handoff.get(), requested);
+        StartReplacementLocked(owner, requested);
       }
     }
     if (receipt != nullptr) *receipt = owner.receipt;

@@ -237,6 +237,19 @@ struct CreateInfo {
   ID3D12CommandQueue* application_queue = nullptr;
 };
 
+struct InitializationCapacity {
+  uint32_t requested_interpolations = 0;
+  std::optional<uint32_t> device_max;
+  std::optional<xefg_swapchain_result_t> format_query_result;
+  std::optional<uint32_t> format_max;
+  std::optional<uint32_t> submitted_max;
+  std::optional<xefg_swapchain_result_t> swap_chain_result;
+  std::optional<xefg_swapchain_result_t> readback_result;
+  std::optional<uint32_t> initialized_max;
+  std::optional<uint32_t> post_init_device_max;
+  std::optional<uint32_t> applied_interpolations;
+};
+
 struct Resource {
   ID3D12Resource* texture = nullptr;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
@@ -546,8 +559,11 @@ class Window {
   Window& operator=(const Window&) = delete;
   ~Window() { Close(); }
 
-  xefg_swapchain_result_t Initialize(const CreateInfo& info) {
+  xefg_swapchain_result_t Initialize(const CreateInfo& info, InitializationCapacity* report = nullptr) {
     std::unique_lock lock(mutex_);
+    InitializationCapacity unused;
+    auto& capacity = (report != nullptr ? *report : unused);
+    capacity = {.requested_interpolations = info.settings.interpolations};
     if (runtime_ != nullptr || info.runtime == nullptr || info.queue == nullptr
         || info.factory == nullptr || info.window == nullptr || info.description.BufferCount == 0
         || (info.retained_output != nullptr && info.retained_output->Chain() == nullptr)) {
@@ -604,6 +620,7 @@ class Window {
     result = runtime_->xefgSwapChainGetProperties(context_, &properties_);
     if (result < 0) return result;
     const auto device_max_interpolations = properties_.maxSupportedInterpolations;
+    capacity.device_max = device_max_interpolations;
     uint32_t flags = 0;
     if (info.inverted_depth) flags |= XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH;
     if (info.motion_in_ndc) flags |= XEFG_SWAPCHAIN_INIT_FLAG_USE_NDC_VELOCITY;
@@ -625,7 +642,9 @@ class Window {
     const auto height = info.description.Height != 0 ? info.description.Height : static_cast<UINT>(std::max<LONG>(0, client.bottom - client.top));
     result = runtime_->xefgSwapChainD3D12GetProperties(context_, &initialization_, width,
         height, info.description.Format, &properties_);
+    capacity.format_query_result = result;
     if (result < 0) return result;
+    capacity.format_max = properties_.maxSupportedInterpolations;
     ComPtr<standalone_xefg_output::Factory> output_factory;
     if (info.create_paced_output != nullptr && (info.settings.interpolations == 1 || info.retained_output != nullptr)
         && (info.fullscreen == nullptr || info.fullscreen->Windowed)) {
@@ -647,8 +666,10 @@ class Window {
       return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
     }
     auto* factory = (output_factory != nullptr ? static_cast<IDXGIFactory2*>(output_factory.Get()) : info.factory);
+    capacity.submitted_max = initialization_.maxInterpolatedFrames;
     result = runtime_->xefgSwapChainD3D12InitFromSwapChainDesc(context_, info.window, &info.description,
         info.fullscreen, queue_.Get(), factory, &initialization_);
+    capacity.swap_chain_result = result;
     if (output_factory != nullptr) output_factory->FinishInitialization();
     if (output_factory == nullptr || !output_factory->Attached()) {
       output_timing_.reset();
@@ -679,9 +700,12 @@ class Window {
       return XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
     }
     result = runtime_->xefgSwapChainD3D12GetInitializationParameters(context_, &initialization_);
+    capacity.readback_result = result;
     if (result < 0) return result;
+    capacity.initialized_max = initialization_.maxInterpolatedFrames;
     result = runtime_->xefgSwapChainGetProperties(context_, &properties_);
     if (result < 0) return result;
+    capacity.post_init_device_max = properties_.maxSupportedInterpolations;
     UINT color_support = 0;
     if (FAILED(swapchain_->CheckColorSpaceSupport(info.color_space, &color_support))
         || (color_support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) == 0
@@ -710,6 +734,7 @@ class Window {
     if (settings_.status.interpolation_state == SettingState::SDK_REJECTED || settings_.status.interpolation_requires_recreate) {
       return settings_.status.interpolation_result;
     }
+    capacity.applied_interpolations = settings_.status.applied_interpolations;
     if (auto* presenter = StagedPresenter(); ingress_queue_ != nullptr && presenter != nullptr) {
       expected_staged_outputs_ = presenter->BeginConfirmingOutputs();
     }

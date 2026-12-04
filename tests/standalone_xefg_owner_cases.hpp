@@ -63,6 +63,7 @@ struct Mock {
   std::vector<xefg_swapchain_ui_composition_state_t> ui_states;
   std::vector<uint32_t> interpolation_requests;
   uint32_t max_supported_interpolations = 1;
+  std::optional<uint32_t> format_max_interpolations;
   uint32_t sdk_interpolations = 0;
   std::optional<uint32_t> reported_frames;
   std::optional<DXGI_FRAME_STATISTICS> display_statistics;
@@ -83,6 +84,8 @@ struct Mock {
   bool enabled = false;
   bool wants_reset = false;
   bool reject_interpolation = false;
+  xefg_swapchain_result_t swap_chain_init_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  xefg_swapchain_result_t initialization_readback_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   xefg_swapchain_result_t query_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   xefg_swapchain_result_t end_resize_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   xefg_swapchain_result_t id_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
@@ -262,8 +265,12 @@ struct Mock {
     };
     runtime->xefgSwapChainD3D12GetProperties =
         +[](xefg_swapchain_handle_t handle, const xefg_swapchain_d3d12_init_params_t*, uint32_t,
-            uint32_t, DXGI_FORMAT, xefg_swapchain_properties_t*) {
-          return reinterpret_cast<Mock*>(handle)->end_resize_result;
+            uint32_t, DXGI_FORMAT, xefg_swapchain_properties_t* out) {
+          const auto& m = *reinterpret_cast<Mock*>(handle);
+          if (m.end_resize_result >= 0) {
+            out->maxSupportedInterpolations = m.format_max_interpolations.value_or(m.max_supported_interpolations);
+          }
+          return m.end_resize_result;
         };
     runtime->xefgSwapChainD3D12InitFromSwapChainDesc =
         +[](xefg_swapchain_handle_t handle, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*,
@@ -271,13 +278,17 @@ struct Mock {
           auto& m = *reinterpret_cast<Mock*>(handle);
           m.initialization_factory = factory;
           m.initialization = *init;
+          if (m.swap_chain_init_result < 0) return m.swap_chain_init_result;
           m.sdk_interpolations = init->maxInterpolatedFrames;
           return XEFG_SWAPCHAIN_RESULT_SUCCESS;
         };
     runtime->xefgSwapChainD3D12GetInitializationParameters =
         +[](xefg_swapchain_handle_t handle, xefg_swapchain_d3d12_init_params_t* out) {
-          *out = reinterpret_cast<Mock*>(handle)->initialization;
-          return XEFG_SWAPCHAIN_RESULT_SUCCESS;
+          const auto& m = *reinterpret_cast<Mock*>(handle);
+          if (m.initialization_readback_result >= 0) {
+            *out = m.initialization;
+          }
+          return m.initialization_readback_result;
         };
     runtime->xefgSwapChainD3D12GetSwapChainPtr = +[](xefg_swapchain_handle_t handle, REFIID, void** out) {
       reinterpret_cast<Mock*>(handle)->proxy.Give(out);
@@ -745,6 +756,70 @@ void Run(Check check) {
   const auto accept_base = [&](Mock* fixture, adapter::Owner* active_owner, uint64_t sequence) {
     return prepare_base(fixture, active_owner, sequence) && adapter::Present(active_owner, 0, 0, &receipt) == S_OK;
   };
+
+  struct InitializationObservation {
+    std::optional<sdk::InitializationCapacity> capacity;
+    std::optional<xefg_swapchain_result_t> result;
+    bool rebind = false;
+  };
+  const auto observe_initialization = [](Mock* fixture, InitializationObservation* observation) {
+    const DXGI_SWAP_CHAIN_DESC1 description{
+        .Width = 20, .Height = 10, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .BufferCount = 1};
+    const backend::CreateWindowDx12 input{
+        .queue = fixture->queue.As<ID3D12CommandQueue>(), .factory = fixture->proxy.As<IDXGIFactory2>(),
+        .window = reinterpret_cast<HWND>(fixture), .description = &description};
+    const adapter::Options options{
+        .context = observation, .settings = {.interpolations = 3},
+        .observe_initialization = +[](const sdk::InitializationCapacity& capacity, xefg_swapchain_result_t result,
+                                       bool rebind, void* context) noexcept {
+          *static_cast<InitializationObservation*>(context) = {.capacity = capacity, .result = result, .rebind = rebind};
+        }};
+    void* context = nullptr;
+    sdk::ComPtr<IDXGISwapChain4> output;
+    const auto result = adapter::Create(&input, options, &context, output.GetAddressOf(), nullptr, nullptr, fixture->runtime);
+    output.Reset();
+    adapter::TryDestroy(context);
+    return result;
+  };
+
+  Mock rejected_capacity;
+  rejected_capacity.max_supported_interpolations = 3;
+  rejected_capacity.format_max_interpolations = 2;
+  rejected_capacity.swap_chain_init_result = XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+  InitializationObservation rejected_attempt;
+  check(observe_initialization(&rejected_capacity, &rejected_attempt) == backend::WindowResult::FAILED
+            && rejected_attempt.capacity.has_value() && !rejected_attempt.rebind
+            && rejected_attempt.capacity->requested_interpolations == 3 && rejected_attempt.capacity->device_max == 3u
+            && rejected_attempt.capacity->format_query_result == XEFG_SWAPCHAIN_RESULT_SUCCESS
+            && rejected_attempt.capacity->format_max == 2u && rejected_attempt.capacity->submitted_max == 3u
+            && rejected_attempt.capacity->swap_chain_result == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT
+            && rejected_attempt.result == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT
+            && !rejected_attempt.capacity->readback_result && !rejected_attempt.capacity->initialized_max
+            && !rejected_attempt.capacity->post_init_device_max && !rejected_attempt.capacity->applied_interpolations
+            && rejected_capacity.fg_destroys == 1,
+        "the initial capacity observer distinguishes a successful format query from a rejected swap chain init");
+
+  Mock failed_readback;
+  failed_readback.initialization_readback_result = XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
+  InitializationObservation readback_attempt;
+  check(observe_initialization(&failed_readback, &readback_attempt) == backend::WindowResult::FAILED
+            && readback_attempt.capacity.has_value()
+            && readback_attempt.capacity->swap_chain_result == XEFG_SWAPCHAIN_RESULT_SUCCESS
+            && readback_attempt.capacity->readback_result == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT
+            && !readback_attempt.capacity->initialized_max && !readback_attempt.capacity->applied_interpolations,
+        "a failed initialization readback has its own result and reports no initialized or applied count");
+
+  Mock limited_capacity;
+  InitializationObservation limited_attempt;
+  check(observe_initialization(&limited_capacity, &limited_attempt) == backend::WindowResult::READY
+            && limited_attempt.capacity.has_value() && !limited_attempt.rebind
+            && limited_attempt.capacity->requested_interpolations == 3 && limited_attempt.capacity->device_max == 1u
+            && limited_attempt.capacity->format_max == 1u && limited_attempt.capacity->submitted_max == 1u
+            && limited_attempt.capacity->swap_chain_result == XEFG_SWAPCHAIN_RESULT_SUCCESS
+            && limited_attempt.capacity->readback_result == XEFG_SWAPCHAIN_RESULT_SUCCESS
+            && limited_attempt.capacity->initialized_max == 1u && limited_attempt.capacity->post_init_device_max == 1u
+            && limited_attempt.capacity->applied_interpolations == 1u,
+        "the initial capacity observer retains a requested 4x alongside the initialized and applied 2x");
 
   Mock mfg;
   mfg.max_supported_interpolations = 3;
