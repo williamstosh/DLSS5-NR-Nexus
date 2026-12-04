@@ -574,7 +574,11 @@ class FrontendDx12 final : public IDXGISwapChain4 {
           && texture.Height == description.Height && texture.Format == format
           && texture.SampleDesc.Count == 1 && texture.DepthOrArraySize == 1 && texture.MipLevels == 1;
     };
-    if (!matches(frame.clean_fx, application_format) || !matches(frame.layer, description.Format)) return false;
+    auto layer_format = description.Format;
+#ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
+    if (functions.prepare == &NexusTemporalPrepareWindowDx12) layer_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+#endif
+    if (!matches(frame.clean_fx, application_format) || !matches(frame.layer, layer_format)) return false;
     host_gui_capture = {.clean_fx = frame.clean_fx, .layer = frame.layer,
         .producer = frame.producer_fence, .reader = frame.reader_fence, .value = frame.value, .ticket = ticket};
     return true;

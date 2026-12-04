@@ -1003,10 +1003,15 @@ inline void OnHostGuiOverlay(reshade::api::effect_runtime* runtime) {
          },
          .publish = +[](uint64_t observation, const host_gui_dx12::Frame& frame, void* context) noexcept {
            auto* owner = static_cast<temporal_backend::client::Module*>(context);
+           uint32_t engine = UINT32_MAX;
+           UINT size = sizeof(engine);
+           const bool high_precision = SUCCEEDED(frame.draw.frontend->GetPrivateData(kIndependentFrontendEngine, &size, &engine))
+                                       && size == sizeof(engine) && engine == 0;
            const temporal_backend::HostGuiFrameDx12 source{
                .draw = {.frontend = frame.draw.frontend, .queue = frame.draw.queue,
                         .complete_base = frame.draw.complete_base, .buffer_index = frame.draw.buffer_index},
-               .clean_fx = frame.clean_fx, .layer = frame.layer, .producer_fence = frame.producer_fence,
+               .clean_fx = frame.clean_fx, .layer = high_precision ? frame.working_layer : frame.layer,
+               .producer_fence = frame.producer_fence,
                .reader_fence = frame.reader_fence, .value = frame.value};
            return owner->publish_host_gui12(observation, &source);
          }, .context = module.get(), .lifetime = module}, queue_tracking_active.load(std::memory_order_acquire));
