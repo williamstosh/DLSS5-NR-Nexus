@@ -645,6 +645,14 @@ inline void* NativeWsiCallback(const char* name, size_t slot, std::index_sequenc
     const void* entries[]{reinterpret_cast<const void*>(&HookedNativeCmdBeginRenderPass2KHR<Slots>)...};
     return const_cast<void*>(entries[slot]);
   }
+  if (std::strcmp(name, "vkCmdSetEvent2") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeDepthSetEvent2<Slots, false>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkCmdSetEvent2KHR") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeDepthSetEvent2<Slots, true>)...};
+    return const_cast<void*>(entries[slot]);
+  }
   if (std::strcmp(name, "vkCmdWaitEvents") == 0) {
     const void* entries[]{reinterpret_cast<const void*>(&HookedNativeDepthWaitEvents<Slots>)...};
     return const_cast<void*>(entries[slot]);

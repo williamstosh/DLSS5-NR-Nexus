@@ -317,6 +317,15 @@ inline void VKAPI_CALL HookedNativeCmdPipelineBarrier(VkCommandBuffer commands, 
   ObserveNativeDepthImageBarriers(commands, images, actual);
 }
 
+template <size_t Slot, bool Khr>
+inline void VKAPI_CALL HookedNativeDepthSetEvent2(VkCommandBuffer cmd, VkEvent event, const VkDependencyInfo* info) {
+  const auto set = UnownedNativeEntry<PFN_vkCmdSetEvent2>(Khr ? "vkCmdSetEvent2KHR" : "vkCmdSetEvent2", Slot);
+  if (set == nullptr) return;
+  set(cmd, event, info);
+  // Synchronization2 may execute an image transition on the signal side.
+  ObserveNativeDepthImageBarriers(cmd, info->imageMemoryBarrierCount, info->pImageMemoryBarriers);
+}
+
 inline void NativeBarrier2(const char* name, size_t slot, VkCommandBuffer commands, const VkDependencyInfo* info) {
   const auto original = UnownedNativeEntry<PFN_vkCmdPipelineBarrier2>(name, slot);
   if (original == nullptr) return;

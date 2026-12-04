@@ -792,6 +792,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
     // later layouts, even when the separate public observer was not installed.
     bool complete = true;
     for (const char* name : {"vkCmdPipelineBarrier", "vkCmdPipelineBarrier2", "vkCmdPipelineBarrier2KHR",
+                             "vkCmdSetEvent2", "vkCmdSetEvent2KHR",
                              "vkCmdWaitEvents", "vkCmdWaitEvents2", "vkCmdWaitEvents2KHR"}) {
       const auto entry = reinterpret_cast<void*>(device_proc(*out, name));
       bool observed = false;
