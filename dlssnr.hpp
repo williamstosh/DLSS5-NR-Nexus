@@ -27716,8 +27716,9 @@ inline void OnInitSwapchain(reshade::api::swapchain* swapchain, bool /*resize*/)
   d3d12_swapchain_seen.store(true, std::memory_order_relaxed);
   fg::xefg::RegisterD3D12SourceSwapchain(
       reinterpret_cast<uintptr_t>(swapchain), reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()));
-  if (dx11_source.load(std::memory_order_relaxed) != kDx11SourceOff) return;
+  // A game can create its SR feature between swapchain creation and its first Present.
   InstallHooks();
+  if (dx11_source.load(std::memory_order_relaxed) != kDx11SourceOff) return;
   if (dx11_source_off_device_deferred.exchange(false, std::memory_order_acq_rel)) {
     Log(reshade::log::level::info,
         "DX11Source=off: a Direct3D 12 swapchain appeared, so this is served"
@@ -40235,7 +40236,7 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
 // in this set: they patch D3D12 runtime code that outlives any device, game
 // threads call them throughout a teardown, and they stay installed across
 // device rebuilds and come off in DetachLite only.
-inline void UnhookInstalledDetours() {
+inline void UnhookInstalledDetours(bool keep_d3d12_source_hooks = false) {
   UnhookNgx11Detours();
   vk::Unhook();
   // detour_guard takes each detour off only where it still heads its target,
@@ -40247,7 +40248,7 @@ inline void UnhookInstalledDetours() {
     }
     streamline_hooks_installed.store(false, std::memory_order_relaxed);
   }
-  if (ngx_any_hooked.load(std::memory_order_relaxed)) {
+  if (!keep_d3d12_source_hooks && ngx_any_hooked.load(std::memory_order_relaxed)) {
     for (int s = 0; s < kMaxNgxSlots; ++s) {
       if (ngx_slot_used[s]) ReleaseNgxSlot(kNgx12Slots, s);
     }
@@ -40476,9 +40477,11 @@ inline bool Shutdown(bool proof_gated) {
       shutting_down.store(false, std::memory_order_release);
       return false;
     }
-    // This is the actual end of the addon's local binding, after proof-gated
-    // teardown has committed; an early unsuccessful teardown kept it live.
-    UnhookInstalledDetours();
+    // Ending an output does not end the game's NGX feature lifetime. Keep
+    // the mapped D3D12 observers so Create/Release between chains do not
+    // disappear until the next Present. The callback drain still guards
+    // all NR work, and full device/add-on teardown still removes the hooks.
+    UnhookInstalledDetours(/*keep_d3d12_source_hooks=*/proof_gated);
     // The queue detour stays installed; tracking is off while the state it
     // proves is released here, and re-arms at the end of this function.
     queue_tracking_active.store(false, std::memory_order_release);
@@ -40594,9 +40597,9 @@ inline bool Shutdown(bool proof_gated) {
       queue_tracking_active.store(true, std::memory_order_release);
     }
   }
-  // A device-rebuild shutdown re-arms lazily (hooks reinstall on the next
-  // present, the signed runtime reloads on the next evaluate); the process
-  // itself is ended only by DetachLite, which never releases addon state.
+  // The signed runtime re-arms on demand. A full device shutdown reinstalls
+  // hooks when the next device or swapchain is observed; an output-only
+  // retirement kept the D3D12 source observers in place.
   shutting_down.store(false, std::memory_order_release);
   lastgasp::Phase("shutdown:end", false);
   return true;
