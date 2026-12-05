@@ -3927,11 +3927,13 @@ inline void RestoreNativePreFg(ID3D12GraphicsCommandList* list,
       const auto now = SteadyNowNs();
       const auto& ticket = bindings->worker_evaluation;
       const auto* owner = reinterpret_cast<const PresentStream*>(context);
-      const auto worker_backbuffer = (ticket.entered_sdk_present && owner != nullptr && owner->output == ticket.output
+      // Read the physical cursor on the actual output worker in either SDK
+      // phase. The application thread's snapshot belongs to its own turn.
+      const auto worker_backbuffer = (ticket.output && owner != nullptr && owner->output == ticket.output
           ? fg::native_options::internal::CurrentNativeBackbuffer(
                 static_cast<IUnknown*>(const_cast<void*>(owner->native_output_identity))) : 0);
       const bool accepted = output_framerate::AcceptNativeWorkerEvaluation(ticket, reinterpret_cast<uintptr_t>(handle),
-                                                                         now, worker_backbuffer);
+          bindings->serial, worker_backbuffer, now);
       if (accepted && !proved_consumption && backbuffer_replaced && stream.cached->base_frame_group.complete
           && stream.native_configuration == configuration_generation.load() && context != 0
           && stream.cached->color[0] != nullptr) {
@@ -3946,7 +3948,7 @@ inline void RestoreNativePreFg(ID3D12GraphicsCommandList* list,
               .delivery = {.output = ticket.output, .configuration = stream.native_configuration,
                   .reset_epoch = stream.native_display_epoch,
                   .frame = {.kind = present_frame_policy::SourceKind::SDK_SCOPE, .source = ticket.output.swapchain,
-                      .generation = ticket.binding, .sequence = ticket.call, .output_epoch = ticket.output.generation,
+                      .generation = ticket.binding, .sequence = bindings->serial, .output_epoch = ticket.output.generation,
                       .pass_begin = group.begin, .pass_count = group.count, .roles = stream.cached->base_frame_group.ready_roles},
                   .accepted_ns = now, .consumer = MonitorConsumer::NATIVE_FG},
               .recording = bindings->recording, .marker = stream.cached->color[0]};

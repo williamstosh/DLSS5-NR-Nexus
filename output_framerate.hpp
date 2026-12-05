@@ -550,7 +550,6 @@ struct NativePresentRoute {
   int64_t decided_ns = 0;
   uint64_t binding = 0;
   uint64_t call = 0;
-  uintptr_t first_backbuffer = 0;
   uint32_t sdk_thread = 0;
 };
 
@@ -584,7 +583,7 @@ struct NativeBinding {
   int64_t fixed_since_ns = 0;
   uint32_t declared_multiplier = 0;
   uint64_t present_call = 0;
-  uint64_t worker_call = 0;
+  uint64_t worker_source_serial = 0;
   uint32_t sdk_in_flight = 0;
   NativePresentRequest present_request;
   NativePresentRoute present_route;
@@ -936,43 +935,44 @@ inline NativeWorkerEvaluation BeginNativeWorkerEvaluation(const OutputIdentity& 
   const auto& native = output->native;
   const auto* options = internal::Options(native);
   if (options != nullptr && options->mode == 0) return {};
-  const auto& request = native.present_request;
-  if (request.call != 0 && request.call == native.present_call && request.call != native.worker_call
-      && request.thread != 0 && request.thread != worker_thread && internal::Fresh(request.entered_ns, now_ns)) {
+  if (native.sdk_in_flight != 0) {
+    const auto& request = native.present_request;
+    if (native.sdk_in_flight != 1 || request.call == 0 || request.call != native.present_call
+        || request.thread == 0 || request.thread == worker_thread
+        || !internal::Fresh(request.entered_ns, now_ns)) return {};
     return {.output = identity, .binding = native.generation, .call = request.call,
         .thread = worker_thread, .generated = generated, .entered_sdk_present = true};
   }
   const auto& route = native.present_route;
-  if (route.binding != native.generation || route.call != native.present_call || route.call == native.worker_call
+  if (route.binding != native.generation || route.call == 0
       || route.sdk_thread == 0 || route.sdk_thread == worker_thread
       || !internal::Fresh(route.decided_ns, now_ns)) return {};
   return {.output = identity, .binding = route.binding, .call = route.call, .thread = worker_thread, .generated = generated};
 }
 
-inline bool AcceptNativeWorkerEvaluation(const NativeWorkerEvaluation& evaluation, uintptr_t feature, int64_t now_ns,
-                                         uintptr_t worker_backbuffer = 0) {
-  if (!evaluation.output || feature == 0) return false;
+inline bool AcceptNativeWorkerEvaluation(const NativeWorkerEvaluation& evaluation, uintptr_t feature,
+    uint64_t source_serial, uintptr_t worker_backbuffer, int64_t now_ns) {
+  if (!evaluation.output || feature == 0 || source_serial == 0) return false;
   std::unique_lock lock(internal::state.mutex);
   auto* output = internal::FindOutput(evaluation.output);
   if (output == nullptr) return false;
   auto& native = output->native;
-  if (evaluation.binding != native.generation || evaluation.call == 0
-      || evaluation.call != native.present_call || evaluation.call == native.worker_call) return false;
+  if (evaluation.binding != native.generation || evaluation.call == 0 || native.sdk_in_flight > 1
+      || source_serial <= native.worker_source_serial || !internal::OwnsBackBuffer(*output, worker_backbuffer)) return false;
   const auto& route = native.present_route;
   const auto& request = native.present_request;
-  const bool still_entered = evaluation.entered_sdk_present && evaluation.call == request.call
-      && request.thread != evaluation.thread && internal::Fresh(request.entered_ns, now_ns);
+  const bool still_entered = evaluation.entered_sdk_present && native.sdk_in_flight == 1
+      && evaluation.call == request.call && request.thread != 0 && request.thread != evaluation.thread
+      && internal::Fresh(request.entered_ns, now_ns);
   const bool now_handled = evaluation.binding == route.binding && evaluation.call == route.call
       && route.sdk_thread != evaluation.thread && internal::Fresh(route.decided_ns, now_ns);
   if (!still_entered && !now_handled) return false;
-  // The SDK application's cursor can be ahead of its running output worker.
-  const auto first = (evaluation.entered_sdk_present ? worker_backbuffer : route.first_backbuffer);
-  if (!internal::OwnsBackBuffer(*output, first)) return false;
-  native.worker_call = evaluation.call;
+  // An SDK Present describes routing, not the number of rendered inputs.
+  // Only a new successful NR producer can open another physical batch.
+  native.worker_source_serial = source_serial;
   native.worker_batch = {.decided_ns = now_ns, .binding = evaluation.binding,
-      .first_backbuffer = first, .feature = feature, .thread = evaluation.thread,
+      .first_backbuffer = worker_backbuffer, .feature = feature, .thread = evaluation.thread,
       .remaining = evaluation.generated + 1};
-  native.present_route = {};
   native.worker_declaration = {.feature = feature, .accepted_ns = now_ns, .multiplier = native.worker_batch.remaining};
   return true;
 }
@@ -1551,10 +1551,9 @@ inline void ObserveNativePresent(const OutputIdentity& identity, bool success, i
     native.present_request = {};
     native.present_route = {};
     if (success && handled && (options == nullptr || options->mode != 0)) {
-      if (!ambiguous && native.worker_call != handoff.call && handoff.sdk_thread != 0
-          && internal::OwnsBackBuffer(*output, handoff.first_backbuffer)) {
-        native.present_route = {.decided_ns = now_ns, .binding = *entered_binding, .call = handoff.call,
-            .first_backbuffer = handoff.first_backbuffer, .sdk_thread = handoff.sdk_thread};
+      if (!ambiguous && handoff.sdk_thread != 0 && internal::OwnsBackBuffer(*output, handoff.first_backbuffer)) {
+        native.present_route = {.decided_ns = now_ns, .binding = *entered_binding,
+            .call = handoff.call, .sdk_thread = handoff.sdk_thread};
       }
     } else {
       native.worker_batch = {};

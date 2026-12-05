@@ -970,13 +970,15 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
     namespace rate = addon::output_framerate;
     const auto now = r::SteadyNowNs();
     constexpr uintptr_t feature = 0xFCA00;
+    uint64_t worker_source = 0;
     const auto declare = [&] {
       const auto call = rate::BeginNativeOutputPresent(output_b);
       rate::ObserveNativePresent(output_b, true, now, true, call.binding, std::nullopt,
           {.call = call.serial, .first_backbuffer = buffer_b[0], .sdk_thread = 11});
       const auto evaluation = rate::BeginNativeWorkerEvaluation(output_b, 0xFC802, 12, 2, now);
       check(evaluation.call == call.serial && evaluation.output == output_b, "the output owns the native worker declaration");
-      rate::AcceptNativeWorkerEvaluation(evaluation, feature, now);
+      check(rate::AcceptNativeWorkerEvaluation(evaluation, feature, ++worker_source, buffer_b[0], now),
+            "a distinct source earns the scoped worker declaration");
     };
     declare();
     const auto scoped = rate::Read(output_b, now);

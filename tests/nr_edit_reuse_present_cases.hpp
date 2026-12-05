@@ -794,7 +794,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       rate::ObserveNativePresent(selected, true, now, true, start.binding, std::nullopt,
           {.call = start.serial, .first_backbuffer = native_buffer, .sdk_thread = writer + 1});
       const auto evaluated = rate::BeginNativeWorkerEvaluation(selected, native_swapchain, writer, 3, now);
-      Check(rate::AcceptNativeWorkerEvaluation(evaluated, key + 1, now),
+      Check(rate::AcceptNativeWorkerEvaluation(evaluated, key + 1, 1, native_buffer, now),
             "a handled SDK batch has accepted real worker ownership under the fixture");
       const auto next = rate::BeginNativeOutputPresent(selected);
       const auto worker_attempt = native::BeginOrdinaryPresentAttempt(&output.queue, &output);
@@ -821,7 +821,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       Check(!rate::ConsumeNativeWorkerPresent(selected, native_swapchain, native_buffer, writer, rate::NowNs()),
             "the fifth callback and an unevaluated next route have no worker ownership");
       const auto newer_eval = rate::BeginNativeWorkerEvaluation(selected, native_swapchain, writer, 2, rate::NowNs());
-      Check(rate::AcceptNativeWorkerEvaluation(newer_eval, key + 1, rate::NowNs()),
+      Check(rate::AcceptNativeWorkerEvaluation(newer_eval, key + 1, 2, native_buffer, rate::NowNs()),
             "the next route acquires ownership only after a matching successful evaluation");
       Check(static_cast<bool>(native::BeginOrdinaryPresentAttempt(&output.queue, &output))
                 && native::ResolveDx12HostColorTurn(&output.queue, &output, false)
