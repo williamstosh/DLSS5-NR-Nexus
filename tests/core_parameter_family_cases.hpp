@@ -33,6 +33,8 @@ struct Calls {
   uint32_t wrong_family = 0;
   uint32_t next_model = 0;
   NVSDK_NGX_Result core_result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
+  NVSDK_NGX_Result signed_result = NVSDK_NGX_Result_Success;
+  bool core_throws = false;
   ID3D12QueryHeap* query = nullptr;
   std::map<const NVSDK_NGX_Parameter*, uint32_t> parameters;
   std::map<const NVSDK_NGX_Handle*, uint32_t> models;
@@ -72,11 +74,17 @@ NVSDK_NGX_Result NVSDK_CONV Create(ID3D12GraphicsCommandList* list, NVSDK_NGX_Fe
     ++active->wrong_family;
   }
   Check(matched, "each Create sees only its own newly allocated parameter family");
-  list->EndQuery(active->query, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+  if (list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+    list->EndQuery(active->query, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+  }
   *output = nullptr;
   if constexpr (Family == 0) {
+    if (active->core_throws) {
+      throw std::runtime_error("test Core exception");
+    }
     return active->core_result;
   }
+  if (NVSDK_NGX_FAILED(active->signed_result)) return active->signed_result;
   *output = reinterpret_cast<NVSDK_NGX_Handle*>(new uint32_t{++active->next_model});
   active->models.emplace(*output, Family);
   return NVSDK_NGX_Result_Success;
@@ -167,6 +175,10 @@ inline int Run() {
     save(&nr::direct_api);
     save(&nr::direct_load_state);
     save(&nr::direct_runtime_failed);
+    save(&nr::original_nr_face_verified);
+    save(&nr::original_nr_init_generation);
+    save(&nr::nr_signed_create_routes);
+    save(&nr::nr_signed_create_route_next);
     save(&nr::parameter_runtime_ready);
     save(&nr::parameter_runtime_via_core);
     save(&nr::core_allocate_parameters);
@@ -321,6 +333,102 @@ inline int Run() {
     Check(calls.parameters.empty() && calls.models.empty() && nr::retired_nr_features.empty()
               && calls.init == 0 && calls.shutdown == 0 && calls.wrong_family == 0,
           "all mock objects retired without Init/Shutdown, family mismatch or retained leftovers");
+    // The same SDK binding and model survive an output/feature recreation.
+    // A previous failed Core recording itself grants no authority.
+    nr::control_mask_use_core_context = false;
+    nr::direct_api.borrowed_core_context = false;
+    nr::original_nr_init_generation = 41;
+    nr::original_nr_face_verified = false;
+    symbols.original_nr_exports = true;
+    symbols.nr_image_generation = 713;
+    symbols.allocate = Allocate<1>;
+    symbols.destroy = Destroy<1>;
+    symbols.create = Create<1>;
+    symbols.evaluate = Evaluate<1>;
+    symbols.release = Release<1>;
+    nr::direct_api.original_image_generation = symbols.nr_image_generation;
+    Check(nr::CurrentOriginalNrApi(), "the two test families use an exact original signed API binding");
+
+    nr::FeatureState training;
+    const auto new_core = calls.created[0];
+    const auto new_signed = calls.created[1];
+    Check(!ensure(&training) && training.slots[0].signed_create_proof.has_value()
+              && calls.created[0] == new_core + 1 && calls.created[1] == new_signed,
+          "an actual Core unable-to-initialize return records only a pending hint");
+    complete(true);
+    drain();
+    Check(ensure(&training) && calls.created[1] == new_signed + 1
+              && std::ranges::all_of(nr::nr_signed_create_routes, [](const auto& key) { return key.init_generation == 0; }),
+          "signed Create alone does not teach subsequently rebuilt slots");
+    complete(true);
+    Check(with_runtime([&] {
+      auto& slot = training.slots[0];
+      const auto result = slot.evaluate_feature(gpu.list.Get(), slot.handle, slot.parameters, nullptr);
+      nr::ObserveOriginalNrEvaluation(gpu.list.Get(), &slot, slot.evaluate_feature, result);
+      return NVSDK_NGX_SUCCEED(result);
+    }), "the original signed family actually accepts Evaluate");
+    complete(true);
+    with_runtime([&] { nr::ReleaseNrSlot(training, 0, true); });
+    drain();
+
+    nr::FeatureState rebuilt;
+    Check(ensure(&rebuilt) && calls.created[0] == new_core + 1 && calls.created[1] == new_signed + 2
+              && !rebuilt.slots[0].via_core && rebuilt.slots[0].destroy_parameters == Destroy<1>,
+          "new output/model slot starts with the proved signed family without a failing Core recording");
+    complete(true);
+    with_runtime([&] { nr::ReleaseNrSlot(rebuilt, 0, true); });
+    drain();
+
+    nr::FeatureState changed_contract;
+    changed_contract.create_flags = NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
+    Check(!ensure(&changed_contract) && calls.created[0] == new_core + 2 && calls.created[1] == new_signed + 2,
+          "a changed model create contract retains ordinary Core admission");
+    complete(true);
+    drain();
+    nr::FeatureState changed_binding;
+    ++nr::original_nr_init_generation;
+    Check(!ensure(&changed_binding) && calls.created[0] == new_core + 3 && calls.created[1] == new_signed + 2,
+          "a new actual original initialization does not borrow the previous binding's preference");
+    --nr::original_nr_init_generation;
+    complete(true);
+    drain();
+
+    ComPtr<ID3D12CommandAllocator> compute_allocator;
+    ComPtr<ID3D12GraphicsCommandList> compute_list;
+    Check(SUCCEEDED(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&compute_allocator)))
+              && SUCCEEDED(gpu.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, compute_allocator.Get(),
+                                                       nullptr, IID_PPV_ARGS(&compute_list))),
+          "real alternate list type on the same WARP device");
+    nr::FeatureState changed_list;
+    Check(with_runtime([&] {
+      return !nr::EnsureNrFeature(compute_list.Get(), changed_list, 0, resources, 8, 8, 8, 8);
+    }) && calls.created[0] == new_core + 4 && calls.created[1] == new_signed + 2,
+          "a distinct SDK list type does not inherit the direct-list signed preference");
+    Check(SUCCEEDED(compute_list->Close()) && SUCCEEDED(compute_allocator->Reset())
+              && SUCCEEDED(compute_list->Reset(compute_allocator.Get(), nullptr)),
+          "discard the test compute recording without submitting it");
+    nr::PruneCompletedSubmissionUses();
+    drain();
+
+    nr::FeatureState refused_signed;
+    calls.signed_result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
+    Check(!ensure(&refused_signed) && calls.created[0] == new_core + 4 && calls.created[1] == new_signed + 3
+              && !refused_signed.slots[0].direct_fallback && refused_signed.slots[0].fallback_recording != nullptr,
+          "a remembered signed route may really fail and return its exact retirement receipt");
+    Check(!ensure(&refused_signed) && calls.created[0] == new_core + 4,
+          "replacement did not try Core while the failed signed recording could still run");
+    complete(true);
+    drain();
+    calls.signed_result = NVSDK_NGX_Result_Success;
+    calls.core_throws = true;
+    Check(!ensure(&refused_signed) && calls.created[0] == new_core + 5 && !refused_signed.slots[0].signed_create_proof,
+          "the old choice is revoked and a thrown Core call supplies no learnable vendor result");
+    complete(true);
+    drain();
+    calls.core_throws = false;
+    Check(calls.parameters.empty() && calls.models.empty() && nr::retired_nr_features.empty() && calls.wrong_family == 0,
+          "all new positive and negative recordings retire on their exact allocator families");
+
     const nlohmann::json receipt{{"evidence", "MOCK+WARP"},
                                  {"runtime_state", "test-injected mock state, not original NR context evidence"},
                                  {"core_allocations", calls.allocated[0]},
@@ -338,12 +446,17 @@ inline int Run() {
                                  {"signed_evaluate_gpu_timestamp", evaluate_timestamp},
                                  {"oom_no_fallback", true},
                                  {"oom_memory_failure_flag", oom_memory_flag},
-                                 {"borrowed_core_no_fallback", true}};
+                                 {"borrowed_core_no_fallback", true},
+                                 {"same_original_binding_rebuild_without_repeat_core_failure", true},
+                                 {"changed_create_contract_or_init_is_not_inherited", true},
+                                 {"changed_native_warp_list_type_is_not_inherited", true},
+                                 {"failed_learned_signed_preserves_retirement_before_core_retry", true},
+                                 {"throw_does_not_teach_route", true}};
     std::ofstream output("core-parameter-family.json");
     output << receipt.dump(2) << '\n';
     Check(!output.fail(), "write Core parameter-family regression receipt");
     std::cout << "PASS Core-to-signed failure retirement, exact new-recording retry, captured function families, "
-                 "OOM and borrowed-Core no-fallback; evidence=MOCK+WARP\n";
+                 "OOM/borrowed boundaries and exact evaluated family retained across recreation; evidence=MOCK+WARP\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "FAIL Core parameter-family regression: " << error.what() << '\n';

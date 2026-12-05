@@ -332,6 +332,20 @@ struct DirectApi {
   uint64_t original_image_generation = 0;
 };
 
+// A successful fallback teaches only this model contract on the current
+// original runtime binding, not a policy for other Core contexts or passes.
+struct NrSignedCreateKey {
+  uint64_t image_generation = 0;
+  uint64_t init_generation = 0;
+  DirectCreateFn core_create = nullptr;
+  D3D12_COMMAND_LIST_TYPE list_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+  std::array<uint32_t, 4> extent{};
+  uint32_t flags = 0;
+  uint32_t preset = 0;
+  bool hdr = false;
+  bool operator==(const NrSignedCreateKey&) const = default;
+};
+
 enum class DirectLoadState : uint8_t {
   Unknown,
   Ready,
@@ -405,6 +419,7 @@ struct NrFeatureSlot {
   DirectReleaseFn release_feature = nullptr;
   bool via_core = false;
   bool direct_fallback = false;
+  std::optional<NrSignedCreateKey> signed_create_proof;
   const void* fallback_parameters = nullptr;
   std::shared_ptr<submission::RecordingStatus> fallback_recording;
   bool control_mask_bound = false;
@@ -1574,6 +1589,8 @@ inline bool original_nr_face_verified = false;  // Guarded by runtime_mutex.
 // Distinguishes local original-runtime Init lifetimes even if its image and
 // recording face survive. Guarded by runtime_mutex.
 inline uint64_t original_nr_init_generation = 0;
+inline std::array<NrSignedCreateKey, 8> nr_signed_create_routes{};
+inline uint32_t nr_signed_create_route_next = 0;
 // The same device with ReShade's wrapper peeled off, for IDENTITY only.
 // NGX keeps the wrapper (it is evaluated with the game's wrapped command
 // list and the pair has to match - unwrapping just the device is an
@@ -5458,14 +5475,30 @@ inline void ObserveOriginalNrContextFailure(bool via_core, NVSDK_NGX_Result resu
   }
 }
 
-inline void ObserveOriginalNrEvaluation(ID3D12GraphicsCommandList* list, bool via_core,
+inline void ObserveOriginalNrEvaluation(ID3D12GraphicsCommandList* list, NrFeatureSlot* slot,
                                         DirectEvaluateFn evaluate, NVSDK_NGX_Result result) {
-  ObserveOriginalNrContextFailure(via_core, result);
-  if (via_core || original_nr_face_verified || NVSDK_NGX_FAILED(result) || evaluate != direct_api.evaluate
-      || direct_runtime_failed || !CurrentOriginalNrApi()) return;
-  Microsoft::WRL::ComPtr<ID3D12Device> recording_device;
-  if (SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&recording_device))) && recording_device.Get() == direct_device) {
-    original_nr_face_verified = true;
+  ObserveOriginalNrContextFailure(slot->via_core, result);
+  if (slot->via_core || evaluate != direct_api.evaluate) return;
+  if (!original_nr_face_verified && NVSDK_NGX_SUCCEED(result)
+      && !direct_runtime_failed && CurrentOriginalNrApi()) {
+    Microsoft::WRL::ComPtr<ID3D12Device> recording_device;
+    if (SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&recording_device))) && recording_device.Get() == direct_device) {
+      original_nr_face_verified = true;
+    }
+  }
+  if (!slot->signed_create_proof) return;
+  if (const auto proof = std::exchange(slot->signed_create_proof, std::nullopt);
+      proof && proof->init_generation == original_nr_init_generation
+      && proof->image_generation == direct_api.original_image_generation
+      && proof->core_create == core_create_feature && CurrentOriginalNrApi()) {
+    const auto learned = std::ranges::find(nr_signed_create_routes, *proof);
+    if (NVSDK_NGX_SUCCEED(result) && !direct_runtime_failed && original_nr_face_verified) {
+      if (learned == nr_signed_create_routes.end()) {
+        nr_signed_create_routes[nr_signed_create_route_next++ % nr_signed_create_routes.size()] = *proof;
+      }
+    } else if (learned != nr_signed_create_routes.end()) {
+      *learned = {};
+    }
   }
 }
 
@@ -6668,6 +6701,7 @@ inline void ReleaseNrSlot(
     uint32_t slot_index,
     bool retire = false) {
   NrFeatureSlot& slot = state.slots[slot_index];
+  slot.signed_create_proof.reset();
   if (slot.handle == nullptr && slot.parameters == nullptr && slot.edit_reuse == nullptr) {
     slot.control_mask_bound = false;
     slot.jitter_bound = false;
@@ -9823,36 +9857,6 @@ inline bool EnsureNrFeature(
   if (slot.failed || !EnsureDirectRuntime(command_list)) return false;
   slot.memory_failure = false;
 
-  if (slot.parameters == nullptr) {
-#if defined(NR_NEXUS_TEST_NATIVE_NGX) && defined(NR_NEXUS_TEST_COLD_CPU_TRACE)
-    ColdCpuTraceScope allocation_trace("SDK.CoreAllocateParameters");
-#endif
-    const bool runtime_allocator = direct_api.allocate != nullptr && direct_api.destroy != nullptr;
-    const auto allocate = slot.direct_fallback || original_signed_runtime
-                              ? (runtime_allocator ? direct_api.allocate : bridge::AllocateOwnedParameters)
-                              : core_allocate_parameters;
-    slot.destroy_parameters = slot.direct_fallback || original_signed_runtime
-                                  ? (runtime_allocator ? direct_api.destroy : bridge::DestroyOwnedParameters)
-                                  : core_destroy_parameters;
-    const NVSDK_NGX_Result allocate_result = allocate(&slot.parameters);
-#if defined(NR_NEXUS_TEST_NATIVE_NGX) && defined(NR_NEXUS_TEST_COLD_CPU_TRACE)
-    allocation_trace.End();
-#endif
-    last_result = static_cast<uint32_t>(allocate_result);
-    if (NVSDK_NGX_FAILED(allocate_result) || slot.parameters == nullptr) {
-      slot.failed = true;
-      slot.memory_failure = allocate_result == NVSDK_NGX_Result_FAIL_OutOfGPUMemory;
-      if (slot.memory_failure) {
-        ObserveAdaptiveAllocationFailure(E_OUTOFMEMORY);
-      } else if (AdaptivePreparationActive()) {
-        active_adaptive_frame->session->Fail(active_adaptive_frame->generation);
-      }
-      slot.failed_ns = SteadyNowNs();
-      Log(reshade::log::level::error, "DLSS-NR AllocateParameters failed");
-      return false;
-    }
-  }
-  NVSDK_NGX_Parameter* parameters = slot.parameters;
   const uint32_t logical_pass = state.pass_offset + slot_index;
   const uint32_t requested = (logical_pass == 0 || pass_preset[logical_pass - 1].load() == 0
                                  ? preset.load() : pass_preset[logical_pass - 1].load());
@@ -9873,6 +9877,57 @@ inline bool EnsureNrFeature(
       create_input_height = create_output_height = capacity.height;
     }
   }
+  const bool may_use_core = !original_signed_runtime && parameter_runtime_via_core.load()
+                            && core_create_feature != nullptr;
+  std::optional<NrSignedCreateKey> create_key;
+  if (may_use_core && original_nr_init_generation != 0 && CurrentOriginalNrApi()) {
+    create_key = NrSignedCreateKey{.image_generation = direct_api.original_image_generation,
+        .init_generation = original_nr_init_generation, .core_create = core_create_feature,
+        .list_type = command_list->GetType(),
+        .extent = {create_input_width, create_input_height, create_output_width, create_output_height},
+        .flags = NrCreateFlags(state.create_flags, resources.hdr_mode != 0), .preset = slot.nr_preset,
+        .hdr = resources.hdr_mode != 0};
+  }
+  if (slot.signed_create_proof != create_key) {
+    slot.signed_create_proof.reset();
+  }
+  auto learned = (create_key ? std::ranges::find(nr_signed_create_routes, *create_key)
+                             : nr_signed_create_routes.end());
+  const bool use_learned_signed = !slot.direct_fallback && slot.parameters == nullptr
+                                  && learned != nr_signed_create_routes.end();
+  if (slot.parameters == nullptr) {
+#if defined(NR_NEXUS_TEST_NATIVE_NGX) && defined(NR_NEXUS_TEST_COLD_CPU_TRACE)
+    ColdCpuTraceScope allocation_trace("SDK.CoreAllocateParameters");
+#endif
+    const bool runtime_allocator = direct_api.allocate != nullptr && direct_api.destroy != nullptr;
+    const auto allocate = slot.direct_fallback || original_signed_runtime || use_learned_signed
+                              ? (runtime_allocator ? direct_api.allocate : bridge::AllocateOwnedParameters)
+                              : core_allocate_parameters;
+    slot.destroy_parameters = slot.direct_fallback || original_signed_runtime || use_learned_signed
+                                  ? (runtime_allocator ? direct_api.destroy : bridge::DestroyOwnedParameters)
+                                  : core_destroy_parameters;
+    const NVSDK_NGX_Result allocate_result = allocate(&slot.parameters);
+#if defined(NR_NEXUS_TEST_NATIVE_NGX) && defined(NR_NEXUS_TEST_COLD_CPU_TRACE)
+    allocation_trace.End();
+#endif
+    last_result = static_cast<uint32_t>(allocate_result);
+    if (NVSDK_NGX_FAILED(allocate_result) || slot.parameters == nullptr) {
+      if (use_learned_signed) {
+        *learned = {};
+      }
+      slot.failed = true;
+      slot.memory_failure = allocate_result == NVSDK_NGX_Result_FAIL_OutOfGPUMemory;
+      if (slot.memory_failure) {
+        ObserveAdaptiveAllocationFailure(E_OUTOFMEMORY);
+      } else if (AdaptivePreparationActive()) {
+        active_adaptive_frame->session->Fail(active_adaptive_frame->generation);
+      }
+      slot.failed_ns = SteadyNowNs();
+      Log(reshade::log::level::error, "DLSS-NR AllocateParameters failed");
+      return false;
+    }
+  }
+  NVSDK_NGX_Parameter* parameters = slot.parameters;
   SetNrCreateParameters(parameters, create_input_width, create_input_height, create_output_width,
                         create_output_height, state.create_flags, resources.hdr_mode != 0, slot.nr_preset);
   // v8.5.0-rc8: the create's shape before it runs.  Endfield rc4/rc5 died in
@@ -9890,9 +9945,9 @@ inline bool EnsureNrFeature(
   submission::TrackUse(command_list, &direct_api, submission::UseKind::kProvider);
   submission::TrackUse(command_list, slot.parameters, submission::UseKind::kProvider);
   const auto create_recording = submission::ObserveRecording(command_list);
-  const bool try_core = !original_signed_runtime && !slot.direct_fallback && parameter_runtime_via_core.load()
-                        && core_create_feature != nullptr;
+  const bool try_core = may_use_core && !slot.direct_fallback && !use_learned_signed;
   const auto create_started_ns = SteadyNowNs();
+  bool core_returned = false;
   NVSDK_NGX_Result result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
   {
     DirectCallScope ngx_direct_call;
@@ -9906,6 +9961,7 @@ inline bool EnsureNrFeature(
             kFeatureDlssNr,
             parameters,
             &slot.handle);
+        core_returned = true;
         slot.via_core = NVSDK_NGX_SUCCEED(result) && slot.handle != nullptr;
       }
       if (result == NVSDK_NGX_Result_FAIL_OutOfGPUMemory) {
@@ -9955,20 +10011,29 @@ inline bool EnsureNrFeature(
   }
   ObserveOriginalNrContextFailure(try_core, result);
   last_result = static_cast<uint32_t>(result);
-  if (try_core && !slot.via_core && !direct_api.borrowed_core_context && !slot.memory_failure) {
-    // Failed Core Create may still have recorded commands. Keep its parameter
-    // family alive, then retry the signed family on a different legal recording.
+  const bool failed_create = NVSDK_NGX_FAILED(result) || slot.handle == nullptr;
+  const bool fall_back_to_signed = try_core && !slot.via_core && !direct_api.borrowed_core_context
+                                   && !slot.memory_failure;
+  if (use_learned_signed && failed_create) {
+    *learned = {};
+  }
+  if (fall_back_to_signed || (use_learned_signed && failed_create && !slot.memory_failure)) {
+    // A failed Create may still record commands. Retire its own parameter
+    // family, and only try the other family on a different legal recording.
     const auto* failed_parameters = slot.parameters;
     slot.tracked_since_create = queue_tracking_active.load(std::memory_order_relaxed);
-    slot.via_core = true;
+    slot.via_core = fall_back_to_signed;
     ReleaseNrSlot(state, slot_index, true);
-    slot.direct_fallback = true;
+    slot.direct_fallback = fall_back_to_signed;
+    if (core_returned && fall_back_to_signed && result == NVSDK_NGX_Result_FAIL_UnableToInitializeFeature) {
+      slot.signed_create_proof = create_key;
+    }
     slot.fallback_parameters = failed_parameters;
     slot.fallback_recording = create_recording;
     slot.preparation_recording = create_recording;
     return false;
   }
-  if (NVSDK_NGX_FAILED(result) || slot.handle == nullptr) {
+  if (failed_create) {
     slot.failed = true;
     slot.failed_ns = SteadyNowNs();
     if (!slot.memory_failure && AdaptivePreparationActive()) {
@@ -9999,6 +10064,9 @@ inline bool EnsureNrFeature(
     }
     Log(reshade::log::level::error, message.str());
     return false;
+  }
+  if (use_learned_signed) {
+    slot.signed_create_proof = create_key;
   }
   RefreshActiveFeatureCount();
   ++nr_features_created;
@@ -17976,19 +18044,20 @@ inline bool RecordInline(
       }
       {
         DirectCallScope ngx_direct_call;
+        const auto evaluate = feature.slots[pass].evaluate_feature != nullptr
+                                  ? feature.slots[pass].evaluate_feature
+                                  : (feature.slots[pass].via_core ? core_evaluate_feature : direct_api.evaluate);
         try {
-          const auto evaluate = feature.slots[pass].evaluate_feature != nullptr
-                                    ? feature.slots[pass].evaluate_feature
-                                    : (feature.slots[pass].via_core ? core_evaluate_feature : direct_api.evaluate);
           nr_result = evaluate(command_list, feature.slots[pass].handle, feature.slots[pass].parameters, nullptr);
           nr_returned = true;
-          ObserveOriginalNrEvaluation(command_list, feature.slots[pass].via_core, evaluate, nr_result);
+          ObserveOriginalNrEvaluation(command_list, &feature.slots[pass], evaluate, nr_result);
         } catch (...) {
           // The shared failure path below retains the game DLSS output,
           // releases the handle, and arms the correct retry policy; the
           // exception only substitutes the result code.
           Log(reshade::log::level::error, "feature 18 evaluate raised an exception");
           nr_result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
+          ObserveOriginalNrEvaluation(command_list, &feature.slots[pass], evaluate, nr_result);
         }
       }
       if (edit.composed_motion) {
@@ -20662,16 +20731,17 @@ inline bool RecordInlinePreSR(
       bool nr_returned = false;
       {
         DirectCallScope ngx_direct_call;
+        const auto evaluate = feature.slots[pass].evaluate_feature != nullptr
+                                  ? feature.slots[pass].evaluate_feature
+                                  : (feature.slots[pass].via_core ? core_evaluate_feature : direct_api.evaluate);
         try {
-          const auto evaluate = feature.slots[pass].evaluate_feature != nullptr
-                                    ? feature.slots[pass].evaluate_feature
-                                    : (feature.slots[pass].via_core ? core_evaluate_feature : direct_api.evaluate);
           nr_result = evaluate(command_list, feature.slots[pass].handle, feature.slots[pass].parameters, nullptr);
           nr_returned = true;
-          ObserveOriginalNrEvaluation(command_list, feature.slots[pass].via_core, evaluate, nr_result);
+          ObserveOriginalNrEvaluation(command_list, &feature.slots[pass], evaluate, nr_result);
         } catch (...) {
           Log(reshade::log::level::error, "pre-SR feature 18 evaluate raised an exception");
           nr_result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
+          ObserveOriginalNrEvaluation(command_list, &feature.slots[pass], evaluate, nr_result);
         }
       }
       if (!same_stage_stack && edit.composed_motion) {
