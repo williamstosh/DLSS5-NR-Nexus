@@ -203,9 +203,9 @@ std::vector<uint8_t> FillMotion(ID3D11DeviceContext* context, ID3D11Texture2D* t
   return bytes;
 }
 
-void FormatsAndState(std::span<const std::byte> shader) {
+void FormatsAndState(std::span<const std::byte> shader, std::span<const std::byte> motion_shader) {
   Fixture fixture;
-  StandaloneDepthDx11 depth_copy(shader);
+  StandaloneDepthDx11 depth_copy(shader, nullptr, motion_shader);
   auto* context = fixture.context11.Get();
   const auto app_srv_texture = fixture.Texture(DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE);
   const auto app_uav_texture = fixture.Texture(DXGI_FORMAT_R32_FLOAT, D3D11_BIND_UNORDERED_ACCESS);
@@ -260,8 +260,13 @@ void FormatsAndState(std::span<const std::byte> shader) {
     if (input.motion == DXGI_FORMAT_UNKNOWN || input.motion == DXGI_FORMAT_R8G8B8A8_UNORM) {
       Check(motion12 == nullptr, "depth-only for absent or unsupported motion format");
     }
+    const bool motion_expanded = motion12 != nullptr && input.motion == DXGI_FORMAT_R32G32_FLOAT
+        && motion12->GetDesc().Format == DXGI_FORMAT_R32G32B32A32_FLOAT;
+    if (input.motion == DXGI_FORMAT_R32G32_FLOAT) {
+      Check(motion12 != nullptr, "native RG32 motion retains an actual DX12 twin");
+    }
     if (motion12 != nullptr) {
-      Check(motion12->GetDesc().Format == input.motion, "shared motion preserves native DXGI format");
+      Check(motion12->GetDesc().Format == input.motion || motion_expanded, "shared motion preserves native format or float XY");
     }
 
     ComPtr<ID3D11ComputeShader> current_shader;
@@ -299,10 +304,18 @@ void FormatsAndState(std::span<const std::byte> shader) {
     Check(SUCCEEDED(read) && !lease, "one-shot read and completion signal");
     CheckDepth(&fixture, transfer, input.value);
     if (motion12 != nullptr) {
-      Check(fixture.gpu.ReadTexture(motion_transfer) == motion_bytes, "paired motion readback matches its exact source bytes");
+      if (motion_expanded) {
+        std::vector<uint8_t> expanded(motion_bytes.size() * 2, 0);
+        for (size_t i = 0; i < motion_bytes.size(); i += 8) {
+          std::memcpy(expanded.data() + i * 2, motion_bytes.data() + i, 8);
+        }
+        Check(fixture.gpu.ReadTexture(motion_transfer) == expanded, "RGBA32 twin preserves the exact original float XY");
+      } else {
+        Check(fixture.gpu.ReadTexture(motion_transfer) == motion_bytes, "paired motion readback matches its exact source bytes");
+      }
     }
     if (input.motion != DXGI_FORMAT_UNKNOWN) {
-      std::cout << "WARP motion format " << input.motion << (motion12 != nullptr ? " copied\n" : " depth-only\n");
+      std::cout << "WARP motion format " << input.motion << (motion_expanded ? " expanded exact XY\n" : motion12 != nullptr ? " copied\n" : " depth-only\n");
     }
     BOOL predicate_result = TRUE;
     Check(context->GetData(predicate.Get(), &predicate_result, sizeof(predicate_result), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK
@@ -556,7 +569,7 @@ void CloseWithUnfencedWrite(std::span<const std::byte> shader) {
 
 int wmain(int argc, wchar_t** argv) {
   try {
-    Check(argc == 2, "usage: standalone_depth_dx11_tests.exe <bridge_depth.cs_5_0.hlsl>");
+    Check(argc == 3, "usage: standalone_depth_dx11_tests.exe <depth-shader> <motion-shader>");
     ComPtr<ID3D12Debug> debug;
     Check(SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))), "D3D12 Debug Layer");
     debug->EnableDebugLayer();
@@ -564,7 +577,12 @@ int wmain(int argc, wchar_t** argv) {
     Check(SUCCEEDED(D3DCompileFromFile(argv[1], nullptr, nullptr, "main", "cs_5_0", 0, 0, &blob, nullptr)),
           "compile existing bridge depth shader");
     const std::span<const std::byte> shader{static_cast<const std::byte*>(blob->GetBufferPointer()), blob->GetBufferSize()};
-    FormatsAndState(shader);
+    ComPtr<ID3DBlob> motion_blob;
+    Check(SUCCEEDED(D3DCompileFromFile(argv[2], nullptr, nullptr, "main", "cs_5_0", 0, 0, &motion_blob, nullptr)),
+          "compile existing bridge motion shader");
+    const std::span<const std::byte> motion_shader{
+        static_cast<const std::byte*>(motion_blob->GetBufferPointer()), motion_blob->GetBufferSize()};
+    FormatsAndState(shader, motion_shader);
     FailedReadAndReuse(shader);
     MotionOnly(shader);
     CloseWhileReading(shader, false);
