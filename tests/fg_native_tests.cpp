@@ -7264,7 +7264,9 @@ int RunNativePresentDecisionTest() {
         std::thread worker([&] {
           const auto thread = GetCurrentThreadId();
           const auto ticket = rate::BeginNativeWorkerEvaluation(output, canonical, thread, 3, rate::NowNs());
+          const auto actual_cursor = options::internal::CurrentNativeBackbuffer(swapchain.Get());
           evaluated = ticket.entered_sdk_present && ticket.call == request.present_call && ticket.output == output
+              && actual_cursor == request.sdk_back_buffer
               && !rate::ConsumeNativeWorkerPresent(output, canonical, worker_buffer, thread, rate::NowNs())
               && !rate::AcceptNativeWorkerEvaluation(ticket, feature, rate::NowNs(), other_key)
               && rate::AcceptNativeWorkerEvaluation(ticket, feature, rate::NowNs(), worker_buffer);
@@ -7289,6 +7291,34 @@ int RunNativePresentDecisionTest() {
         if (SUCCEEDED(disposition)) {
           Check(native::TakeNativePassthrough(identity, nullptr), "real FORWARD still grants ordinary presentation");
         }
+      }
+
+      // Returns can be out of entry order. Ambiguity cannot be cleared by
+      // the most recent handler while an earlier SDK request is still live.
+      {
+        const auto begin = [&](uint32_t thread) { return rate::BeginNativeOutputPresent(output, thread, rate::NowNs()); };
+        const auto resolve = [&](const auto& call, uint32_t thread) {
+          rate::ObserveNativePresent(output, true, rate::NowNs(), true, call.binding, std::nullopt,
+              {.call = call.serial, .first_backbuffer = buffers[0], .sdk_thread = thread, .registered_scope = true});
+        };
+        const auto elect = [&] {
+          return rate::BeginNativeWorkerEvaluation(output, canonical, simulated_worker, 3, rate::NowNs());
+        };
+        const auto first = begin(sdk_tid);
+        const auto second = begin(sdk_tid + 1);
+        Check(!elect().output, "two concurrent SDK requests cannot select a worker");
+        resolve(second, sdk_tid + 1);
+        Check(!elect().output, "a newer HANDLED cannot revive a contender while the first SDK request is active");
+        const auto third = begin(sdk_tid + 1);
+        resolve(first, sdk_tid);
+        Check(!elect().output, "remaining overlap keeps the newest request ambiguous");
+        resolve(third, sdk_tid + 1);
+        Check(!elect().output, "later settlement cannot make its preceding overlap unambiguous");
+        const auto fresh = begin(sdk_tid);
+        const auto ticket = elect();
+        Check(ticket.entered_sdk_present && ticket.call == fresh.serial,
+              "a fresh serial is available after overlapping requests all return");
+        resolve(fresh, sdk_tid);
       }
 
       constexpr uint32_t viewport = 79;

@@ -585,6 +585,7 @@ struct NativeBinding {
   uint32_t declared_multiplier = 0;
   uint64_t present_call = 0;
   uint64_t worker_call = 0;
+  uint32_t sdk_in_flight = 0;
   NativePresentRequest present_request;
   NativePresentRoute present_route;
   NativeWorkerBatch worker_batch;
@@ -1230,6 +1231,7 @@ struct NativePresentHandoff {
   uint64_t call = 0;
   uintptr_t first_backbuffer = 0;
   uint32_t sdk_thread = 0;
+  bool registered_scope = false;
 };
 
 inline NativePresentCall BeginNativeOutputPresent(const OutputIdentity& identity,
@@ -1240,10 +1242,12 @@ inline NativePresentCall BeginNativeOutputPresent(const OutputIdentity& identity
   if (output == nullptr) return {};
   auto& native = output->native;
   const auto serial = ++native.present_call;
-  const bool ambiguous = native.present_request.call != 0 && internal::Fresh(native.present_request.entered_ns, now_ns);
-  native.present_request = (sdk_thread != 0 && now_ns > 0
-      ? internal::NativePresentRequest{.entered_ns = now_ns, .call = serial, .thread = (ambiguous ? 0u : sdk_thread)}
-      : internal::NativePresentRequest{});
+  if (sdk_thread != 0 && now_ns > 0) {
+    const bool ambiguous = ++native.sdk_in_flight != 1;
+    native.present_request = {.entered_ns = now_ns, .call = serial, .thread = (ambiguous ? 0u : sdk_thread)};
+  } else {
+    native.present_request = {};
+  }
   return {.binding = native.generation, .serial = serial};
 }
 
@@ -1529,11 +1533,17 @@ inline void ObserveNativePresent(const OutputIdentity& identity, bool success, i
   auto& native = output->native;
   if (entered_binding.has_value() && native.generation != *entered_binding) return;
   const auto* options = internal::Options(native);
+  const bool ambiguous = handoff.registered_scope
+      && (native.sdk_in_flight > 1
+          || (native.present_request.call == handoff.call && native.present_request.thread == 0));
+  if (handoff.registered_scope && native.sdk_in_flight != 0) {
+    --native.sdk_in_flight;
+  }
   if (entered_binding && handoff.call != 0 && handoff.call == native.present_call) {
     native.present_request = {};
     native.present_route = {};
     if (success && handled && (options == nullptr || options->mode != 0)) {
-      if (native.worker_call != handoff.call && handoff.sdk_thread != 0
+      if (!ambiguous && native.worker_call != handoff.call && handoff.sdk_thread != 0
           && internal::OwnsBackBuffer(*output, handoff.first_backbuffer)) {
         native.present_route = {.decided_ns = now_ns, .binding = *entered_binding, .call = handoff.call,
             .first_backbuffer = handoff.first_backbuffer, .sdk_thread = handoff.sdk_thread};

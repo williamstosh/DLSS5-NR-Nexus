@@ -170,7 +170,8 @@ struct PresentDecisionScope {
     if (output_identity && !stopped.load(std::memory_order_acquire)) {
       output_framerate::ObserveNativePresent(output_identity, result == S_OK, NowNs(),
           skip, binding_generation, application_frame,
-          {.call = present_call, .first_backbuffer = sdk_back_buffer, .sdk_thread = GetCurrentThreadId()});
+          {.call = present_call, .first_backbuffer = sdk_back_buffer, .sdk_thread = GetCurrentThreadId(),
+           .registered_scope = present_call != 0});
     }
     if (callback != nullptr) {
       const auto* outer = std::exchange(publishing, this);
