@@ -364,6 +364,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
     auto* native_motion11 = (native_guides != nullptr && (!ordered || native_guides->dx11_ordered_motion)
         ? native_guides->motion11 : nullptr);
     const bool motion_only = explicit_camera && native_motion11 != nullptr
+        && (native_guides->depth11 == nullptr || (ordered && !native_guides->dx11_ordered_depth));
     const bool current_depth_view = observed && observed->frame
         == temporal_backend::standalone_xefg_camera::FrameId{request.epoch, request.sequence}
         && observed->surface.depth_resource != 0;
