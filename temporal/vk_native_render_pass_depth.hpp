@@ -15,6 +15,9 @@ struct NativeDepthPassState {
   Image open{}, ended{};
 
   constexpr void Reset() { open = {}; ended = {}; }
+  // ReShade begin also reports subpass changes and can run inside the
+  // forwarded native begin. It does not own an open native pass.
+  constexpr void ObservePublicBegin() { ended = {}; }
   constexpr void Invalidate(VkImage image) {
     if (ended.image == image) ended = {};
   }

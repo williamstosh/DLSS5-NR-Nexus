@@ -1566,7 +1566,7 @@ inline void OnBeginTrackedRenderPass(
     const reshade::api::render_pass_depth_stencil_desc*) {
   OnEndTrackedRenderPass(cmd_list);
   if (auto* shadow=cmd_list->get_private_data<ComputeShadow>()) {
-    shadow->native_depth_pass.Reset();
+    shadow->native_depth_pass.ObservePublicBegin();
   }
 }
 
