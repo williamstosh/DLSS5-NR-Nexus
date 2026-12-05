@@ -7321,6 +7321,29 @@ int RunNativePresentDecisionTest() {
         resolve(fresh, sdk_tid);
       }
 
+      constexpr uint32_t cold_viewport = 78;
+      const auto unbound = rate::BeginNativeOutputPresent(independent, sdk_tid, rate::NowNs());
+      rate::BindNativeOutput(independent, cold_viewport);
+      Check(!rate::BeginNativeWorkerEvaluation(independent, other_key, simulated_worker, 3, rate::NowNs()).output,
+            "first viewport binding cannot inherit the previous generation's in-flight callback");
+      rate::ObserveNativeOptions(cold_viewport, 1, 1, 4);
+      const auto cold = rate::BeginNativeOutputPresent(independent, sdk_tid, rate::NowNs());
+      rate::ObserveNativePresent(independent, true, rate::NowNs(), true, unbound.binding, std::nullopt,
+          {.call = unbound.serial, .first_backbuffer = buffers[0], .sdk_thread = sdk_tid, .registered_scope = true});
+      Check(rate::BeginNativeWorkerEvaluation(independent, other_key, simulated_worker, 3, rate::NowNs()).call == cold.serial,
+            "a newly bound SDK callback is not made ambiguous by the first binding's outstanding request");
+      rate::ObserveNativeOptions(cold_viewport, 1, 0, 1);
+      rate::ObserveNativeOptions(cold_viewport, 1, 1, 4);
+      const auto renewed = rate::BeginNativeOutputPresent(independent, sdk_tid, rate::NowNs());
+      rate::ObserveNativePresent(independent, true, rate::NowNs(), true, cold.binding, std::nullopt,
+          {.call = cold.serial, .first_backbuffer = buffers[0], .sdk_thread = sdk_tid, .registered_scope = true});
+      const auto new_ticket = rate::BeginNativeWorkerEvaluation(independent, other_key, simulated_worker, 3, rate::NowNs());
+      Check(cold.binding != renewed.binding && new_ticket.entered_sdk_present && new_ticket.call == renewed.serial,
+            "late SDK results from an unrouted pre-Off binding do not make a renewed output perpetually ambiguous");
+      rate::ObserveNativePresent(independent, true, rate::NowNs(), false, renewed.binding, std::nullopt,
+          {.call = renewed.serial, .first_backbuffer = buffers[0], .sdk_thread = sdk_tid, .registered_scope = true});
+      rate::ReleaseNativeViewport(cold_viewport);
+
       constexpr uint32_t viewport = 79;
       rate::BindNativeOutput(output, viewport);
       rate::ObserveNativeOptions(viewport, 1, 1, 4);

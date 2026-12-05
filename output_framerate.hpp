@@ -704,6 +704,14 @@ inline void ResetNativeBinding(Output* output) {
   output->native = {.generation = ++state.generation};
 }
 
+inline void AdvanceNativeBindingGeneration(NativeBinding* native) {
+  // Older SDK scopes finish against a retired binding; they must not
+  // supply a pending request or remain charged to its replacement.
+  native->present_request = {};
+  native->sdk_in_flight = 0;
+  native->generation = ++state.generation;
+}
+
 inline void BindNativeFeature(Output* output, uintptr_t feature) {
   if (feature == 0 || output->native.feature == feature) return;
   auto& native = output->native;
@@ -1091,7 +1099,7 @@ inline void BindNativeOutput(const OutputIdentity& identity, uint32_t viewport,
       internal::ResetNativeBinding(output);
     }
     output->native.viewport = viewport;
-    output->native.generation = ++internal::state.generation;
+    internal::AdvanceNativeBindingGeneration(&output->native);
     options.output = identity;
   }
   output->native.tagged_source = tagged_source;
@@ -1143,7 +1151,7 @@ inline bool BindNativeViewportIfCompatible(Output& output, uint32_t viewport) {
   if (options.output != identity && FindOutput(options.output) != nullptr) return false;
   if (output.native.viewport == viewport) return true;
   output.native.viewport = viewport;
-  output.native.generation = ++state.generation;
+  AdvanceNativeBindingGeneration(&output.native);
   options.output = identity;
   return true;
 }
@@ -1415,7 +1423,7 @@ inline void ObserveNativeOptions(uint32_t viewport, uint64_t version, uint32_t m
     output->stream.Reset();
     native = {.viewport = viewport, .generation = ++internal::state.generation};
   } else if (mode == 0) {
-    native.generation = ++internal::state.generation;
+    internal::AdvanceNativeBindingGeneration(&native);
   } else if (output->stream.snapshot.source == Source::NATIVE_FIXED) {
     output->stream.Reset(Reason::kUNKNOWN_FG);
   }
