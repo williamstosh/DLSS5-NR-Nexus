@@ -7167,9 +7167,8 @@ int RunNativePresentDecisionTest() {
         const auto now_ns = rate::NowNs();
         std::thread worker([&] {
           const auto thread = GetCurrentThreadId();
-          if (generated != 0) {
-            rate::ObserveNativeWorkerEvaluation(output, canonical, feature, thread, generated, now_ns);
-          }
+          const auto evaluation = rate::BeginNativeWorkerEvaluation(output, canonical, thread, generated, now_ns);
+          rate::AcceptNativeWorkerEvaluation(evaluation, feature, now_ns);
           std::thread unrelated([&] {
             result.wrong_thread = rate::ConsumeNativeWorkerPresent(output, canonical, buffers[0], GetCurrentThreadId(), now_ns);
           });
@@ -7186,7 +7185,7 @@ int RunNativePresentDecisionTest() {
             }
           }
           if (generated != 0) {
-            rate::ObserveNativeWorkerEvaluation(output, canonical, feature, thread, generated, now_ns);
+            rate::AcceptNativeWorkerEvaluation(evaluation, feature, now_ns);
             result.exhausted_stays_retired = !rate::ConsumeNativeWorkerPresent(output, canonical, buffers[0], thread, now_ns);
           }
         });
@@ -7228,6 +7227,16 @@ int RunNativePresentDecisionTest() {
       rate::ObserveNativePresent(output, true, rate::NowNs(), true, older.binding, {},
           {.call = older.serial, .first_backbuffer = buffers[0], .sdk_thread = sdk_tid});
       Check(run_worker(3).yielded == 0, "a late older SDK completion cannot revive a newer FORWARD");
+
+      sdk_result = S_OK;
+      Check(present() == S_OK, "native SDK has pending output for the first evaluation");
+      constexpr auto simulated_worker = std::numeric_limits<uint32_t>::max();
+      const auto first_eval = rate::BeginNativeWorkerEvaluation(output, canonical, simulated_worker, 3, rate::NowNs());
+      Check(first_eval.output == output && present() == S_OK, "a newer batch replaces the first during the old evaluation");
+      rate::AcceptNativeWorkerEvaluation(first_eval, feature, rate::NowNs());
+      Check(!rate::ConsumeNativeWorkerPresent(output, canonical, buffers[0], simulated_worker, rate::NowNs())
+                && run_worker(3).yielded == 4,
+            "even a reused first backbuffer cannot let an earlier evaluation claim the current SDK batch");
 
       constexpr uint32_t viewport = 79;
       rate::BindNativeOutput(output, viewport);

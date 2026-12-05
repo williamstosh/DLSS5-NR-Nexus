@@ -21696,6 +21696,7 @@ struct NativePreFgBindings {
   uint64_t serial = 0;
   uint64_t decision = 0;
   bool redelivery = false;
+  output_framerate::NativeWorkerEvaluation worker_evaluation;
 };
 
 // Wrappers precede the present helpers they invoke; this dependency requires a declaration.

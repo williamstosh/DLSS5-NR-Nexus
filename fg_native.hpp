@@ -3033,6 +3033,15 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
   }
   uint32_t no_game = 0;
   const bool has_no_game = GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames, &no_game);
+  output_framerate::NativeWorkerEvaluation worker_evaluation;
+  if (handle != nullptr && bindings != nullptr && has_no_game && no_game == 0
+      && !fg::native_options::InSdkPresent() && fg::native_options::ObservesPresentDecisions()) {
+    uint32_t generated = 0;
+    if (GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, &generated)) {
+      worker_evaluation = output_framerate::BeginNativeWorkerEvaluation(owner->output,
+          reinterpret_cast<uintptr_t>(owner->native_output_identity), GetCurrentThreadId(), generated, SteadyNowNs());
+    }
+  }
   if (proved_output && handle != nullptr && no_game == 0) {
     owner->native_fg_handle = handle;
   }
@@ -3790,6 +3799,7 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     bindings->serial = stream.native_serial;
     bindings->decision = sdk_decision;
     bindings->redelivery = repeated_frame;
+    bindings->worker_evaluation = worker_evaluation;
   }
   envelope.MarkInjectionCommandsRecorded();
   if (hudless != nullptr && hudless != backbuffer) {
@@ -3902,15 +3912,9 @@ inline void RestoreNativePreFg(ID3D12GraphicsCommandList* list,
   }
   if (succeeded && restored && (borrowed || backbuffer_replaced) && stream.cached != nullptr) {
     if (handle != nullptr && wrapper_call && current_display && borrowed && bindings->recording != nullptr
-        && matched_replacement && !redelivery && !fg::native_options::InSdkPresent() && fg::native_options::ObservesPresentDecisions()) {
-      uint32_t generated = 0;
-      if (GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, &generated)
-          && GetUInt(parameters, NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames) == 0) {
-        const auto* owner = reinterpret_cast<const PresentStream*>(context);
-        output_framerate::ObserveNativeWorkerEvaluation(owner->output,
-            reinterpret_cast<uintptr_t>(owner->native_output_identity), reinterpret_cast<uintptr_t>(handle),
-            GetCurrentThreadId(), generated, SteadyNowNs());
-      }
+        && matched_replacement && !redelivery && bindings->worker_evaluation.thread == GetCurrentThreadId()) {
+      output_framerate::AcceptNativeWorkerEvaluation(
+          bindings->worker_evaluation, reinterpret_cast<uintptr_t>(handle), SteadyNowNs());
     }
     if (borrowed && !proved_consumption && !redelivery && current_display) {
       const auto* marker = stream.cached->color[0];
