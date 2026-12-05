@@ -12,9 +12,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <type_traits>
 #include <utility>
 
 #include <sl_dlss_g.h>
@@ -451,17 +453,41 @@ inline void Stop() noexcept {
   }
 }
 
+// Hold the live module while checking its gateway and installing the hooks.
+inline HMODULE ReferenceOptionsImage(const void* options) noexcept {
+  HMODULE module = nullptr;
+  if (options == nullptr
+      || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                            reinterpret_cast<LPCWSTR>(options), &module)) return nullptr;
+  return module;
+}
+
 // Call outside DllMain and without the host's runtime lock: discovery takes
 // the loader lock, and AttachAll owns the existing Detours transaction lock.
-inline void Poll() {
+// Only a real Present supplies the active Streamline feature lookup.
+inline void Poll(void* (*active_options_lookup)() noexcept = nullptr) {
   if (internal::stopped.load(std::memory_order_acquire)
       || internal::options_changed.load(std::memory_order_acquire) == nullptr) return;
+  // The borrowed reference can be released only after dropping state.mutex.
+  std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> active_image(nullptr, FreeLibrary);
   std::unique_lock lock(internal::state.mutex, std::try_to_lock);
   if (!lock.owns_lock() || (internal::state.installed && internal::reflex_marker.installed)
       || internal::stopped.load(std::memory_order_acquire)) return;
 
   HMODULE plugin = nullptr;
-  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"sl.dlss_g.dll", &plugin)) return;
+  const void* active_options = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"sl.dlss_g.dll", &plugin)) {
+    if (active_options_lookup == nullptr || internal::state.installed) return;
+    // Driver-distributed Streamline features need not have the packaged DLL
+    // basename. Ask for the active DLSS-G function instead of scanning modules
+    // or holding our state lock across a call into the Streamline host.
+    lock.unlock();
+    active_options = active_options_lookup();
+    active_image.reset(ReferenceOptionsImage(active_options));
+    plugin = active_image.get();
+    if (plugin == nullptr || !lock.try_lock() || internal::state.installed
+        || internal::stopped.load(std::memory_order_acquire)) return;
+  }
   const auto image_size = detour_guard::ImageIdentity(plugin) & 0xFFFFFFFFu;
   if (image_size == 0) return;
   using Gateway = void* (*)(const char*);
@@ -514,8 +540,13 @@ inline void Poll() {
   }
   if (internal::state.installed) return;
   void* const target = resolve(gateway, "slDLSSGSetOptions");
-  if (target == nullptr
+  if (target == nullptr || (active_options != nullptr && target != active_options)
       || reinterpret_cast<uintptr_t>(target) - reinterpret_cast<uintptr_t>(plugin) >= image_size) return;
+  if (active_image != nullptr) {
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCWSTR>(target), &pinned) || pinned != plugin) return;
+  }
 
   if (internal::stopped.load(std::memory_order_acquire)) return;
 

@@ -7043,6 +7043,15 @@ int RunNativePresentDecisionTest() {
   try {
     namespace options = renodx::addons::dlss5::fg::native_options;
     using Phase = options::PresentPhase;
+    const auto feature = reinterpret_cast<const void*>(+[] {});
+    const auto image = options::ReferenceOptionsImage(feature);
+    Check(image == GetModuleHandleW(nullptr),
+          "a function's loaded image is resolved without needing the packaged SDK filename");
+    if (image != nullptr) FreeLibrary(image);
+    int not_an_image = 0;
+    Check(options::ReferenceOptionsImage(&not_an_image) == nullptr
+              && options::ReferenceOptionsImage(nullptr) == nullptr,
+          "null and non-image feature addresses cannot identify an SDK module");
     Gpu gpu;
     HWND window = CreateWindowExW(0, L"STATIC", L"NR WARP routing", WS_OVERLAPPED,
         0, 0, 8, 8, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);

@@ -30991,7 +30991,13 @@ inline void OnPresent(
   // "did the addon get ticked", not "did it get far".
   fg::xefg::Poll(false);
   presents_observed.fetch_add(1, std::memory_order_relaxed);
-  fg::native_options::Poll();
+  fg::native_options::Poll(+[]() noexcept -> void* {
+    const auto interposer = GetModuleHandleW(L"sl.interposer.dll");
+    const auto lookup = interposer == nullptr ? nullptr : reinterpret_cast<PFun_slGetFeatureFunction*>(
+        GetProcAddress(interposer, "slGetFeatureFunction"));
+    return lookup != nullptr
+        ? StreamlineFeatureLookupSeh(lookup, sl::kFeatureDLSS_G, "slDLSSGSetOptions") : nullptr;
+  });
   // The foreign-session discriminator (P4 A1): the presenting queue's device
   // API.  Two relaxed loads and two stores on the present thread; the sticky
   // flags are what keep every foreign-path install out of D3D12 sessions.
