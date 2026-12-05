@@ -5771,7 +5771,8 @@ inline void* StreamlineFeatureLookupSeh(PFun_slGetFeatureFunction* lookup,
 // once for the requirements' GPU identity (see ReadNrRuntimeRequirements);
 // null leaves that identity "unknown", which every consumer treats as no
 // verdict.
-inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = false) {
+inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = false,
+                                  bool wait_for_prime = true) {
 #if defined(NR_NEXUS_TEST_NATIVE_NGX) && defined(NR_NEXUS_TEST_COLD_CPU_TRACE)
   const ColdCpuTraceScope cold_trace("PrimeNgxLoaderSymbols");
 #endif
@@ -5786,7 +5787,12 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
     ngx_loader_prime_inversions.fetch_add(1, std::memory_order_relaxed);
     return;
   }
-  std::scoped_lock prime(ngx_loader_prime_mutex);
+  std::unique_lock prime(ngx_loader_prime_mutex, std::defer_lock);
+  if (wait_for_prime) {
+    prime.lock();
+  } else if (!prime.try_lock()) {
+    return;
+  }
   NgxLoaderSymbols& symbols = ngx_loader_staging;
 
   if (!symbols.nr_ready && !symbols.nr_failed) {
@@ -27437,9 +27443,10 @@ inline void PreloadNrRuntime(ID3D12Device* device) {
   // LoadLibraryW under the mutex, which is the inversion this release
   // removes.  The loader half now runs first with NO lock held and
   // publishes atomically; LoadDirectApi keeps the mutex and only adopts it.
-  const DirectLoadState load_state_before = direct_load_state;
   PrimeNgxLoaderSymbols(device);
-  RuntimeLock lock(runtime_mutex);
+  RuntimeTryLock lock(runtime_mutex);
+  if (!lock.owns_lock()) return;
+  const DirectLoadState load_state_before = direct_load_state;
   if (LoadDirectApi()) {
     if (load_state_before != DirectLoadState::Ready) {
       Log(reshade::log::level::info, "signed NR runtime (nvngx_dlssnr.dll) pre-loaded at device init");
@@ -27455,7 +27462,24 @@ inline void PreloadNrRuntime(ID3D12Device* device) {
 // D3D12 swapchain runs it (OnInitSwapchain).
 inline std::atomic_bool dx11_source_off_device_deferred{false};
 
+// ReShade calls init_device while holding its D3D12 adapter mutex. A
+// concurrent NR SDK call can hold runtime_mutex and request that host mutex.
+// Preserve birth-time hooks, but retire runtime state only on a later Present.
+inline std::atomic_bool d3d12_device_maintenance_pending{false};
+
+inline void ServiceD3D12DeviceMaintenance() {
+  if (!d3d12_device_maintenance_pending.load(std::memory_order_acquire) || HoldingRuntimeLock()) return;
+  RuntimeTryLock lock(runtime_mutex);
+  if (!lock.owns_lock()
+      || !fg::xefg::SetSdkDetoursEnabled(xefg_sdk_detours_enabled.load(std::memory_order_relaxed), /*wait=*/false)
+      || !d3d12_device_maintenance_pending.exchange(false, std::memory_order_acq_rel)) return;
+  fg::xefg::ReconcileNrService();
+  screenshot::ConsumeDeferredDeviceAbort();
+}
+
 inline void OnInitDevice(reshade::api::device* device) {
+  const bool d3d12_device =
+      device != nullptr && device->get_api() == reshade::api::device_api::d3d12;
   if (device != nullptr && !bridge_creating_device
       && !dx11_present_color_registered.load(std::memory_order_acquire)) {
     std::scoped_lock lock(dx11_present_color_registration_mutex);
@@ -27528,13 +27552,13 @@ inline void OnInitDevice(reshade::api::device* device) {
     vulkan_device_seen.store(true, std::memory_order_relaxed);
     vk::OnInitDevice(device);
   }
-  fg::xefg::Configure(fg_service::Service, fg_service::PrepareCapture, fg_service::Retire,
-      fg_service::Requested, present_block_hudless.load(std::memory_order_relaxed),
-      xefg_sdk_detours_enabled.load(std::memory_order_relaxed), fg_service::PrepareRuntime);
-  fg::xefg::Poll();
+  if (fg::xefg::Configure(fg_service::Service, fg_service::PrepareCapture, fg_service::Retire,
+          fg_service::Requested, present_block_hudless.load(std::memory_order_relaxed),
+          xefg_sdk_detours_enabled.load(std::memory_order_relaxed), fg_service::PrepareRuntime,
+          /*reconcile_now=*/!d3d12_device)) {
+    fg::xefg::Poll(/*force_discovery=*/true, /*reap_retired=*/!d3d12_device);
+  }
   InstallHooks();
-  const bool d3d12_device =
-      device != nullptr && device->get_api() == reshade::api::device_api::d3d12;
   // A-6: under DX11Source=off a D3D12 device is not yet a D3D12 game - a
   // third-party tool in a D3D11 game creates one too - so its half waits
   // for a D3D12 swapchain.
@@ -27564,12 +27588,17 @@ inline void OnInitDevice(reshade::api::device* device) {
     ServeD3D12Device(device);
   }
   InstallStreamlineHooks();
-  if (d3d12_device && !defer_d3d12) {
-    PreloadNrRuntime(reinterpret_cast<ID3D12Device*>(device->get_native()));
+  if (d3d12_device) {
+    if (!defer_d3d12 && hooks_enabled.load(std::memory_order_relaxed)) {
+      // Keep discovery outside a detoured evaluate. The first runtime user
+      // adopts the published symbols without waiting here for runtime_mutex.
+      PrimeNgxLoaderSymbols(reinterpret_cast<ID3D12Device*>(device->get_native()),
+                            /*prepare_native=*/false, /*wait_for_prime=*/false);
+    }
+    screenshot::DeferDeviceAbort();
+    d3d12_device_maintenance_pending.store(true, std::memory_order_release);
+    return;
   }
-  // A new device means any in-flight capture's readback buffers belong to
-  // the old device. Abort it - the screenshot worker releases the buffers
-  // after the settle window, or immediately on shutdown.
   RuntimeLock lock(runtime_mutex);
   screenshot::AbortPending();
 }
@@ -30907,6 +30936,7 @@ inline void OnPresent(
     uint32_t dirty_rect_count,
     const reshade::api::rect* dirty_rects) {
   if (shutting_down.load(std::memory_order_acquire)) return;
+  ServiceD3D12DeviceMaintenance();
   CancelLateBridgePresent(swapchain);
   CancelDx12HostColor(swapchain);
   GuardHook([&] {

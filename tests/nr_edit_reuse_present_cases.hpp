@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -374,6 +375,62 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     Check(window != nullptr, "Present x2 hidden test window");
     const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> window_owner(window, &DestroyWindow);
     Swapchain output(gpu, window, size, native_ngx ? native_height : size);
+    {
+      // Preserve the real callback lock order: the host owns its adapter lock
+      // and the other thread owns runtime_mutex while entering the same host lock.
+      const bool hooks = native::hooks_enabled.exchange(false);
+      const bool previous_sdk_setting = native::xefg_sdk_detours_enabled.load();
+      const bool previous_sdk_state = addon::fg::xefg::internal::sdk_detours_enabled.load();
+      native::xefg_sdk_detours_enabled.store(!previous_sdk_state);
+      std::timed_mutex adapter_mutex;
+      std::unique_lock host(adapter_mutex);
+      std::atomic_bool runtime_held{false};
+      bool sdk_passed = false;
+      std::jthread sdk([&] {
+        addon::RuntimeLock runtime_lock(native::runtime_mutex);
+        std::unique_lock sdk_state(addon::fg::xefg::internal::state.mutex);
+        runtime_held.store(true, std::memory_order_release);
+        runtime_held.notify_one();
+        sdk_passed = adapter_mutex.try_lock_for(std::chrono::seconds(3));
+        if (sdk_passed) adapter_mutex.unlock();
+      });
+      runtime_held.wait(false, std::memory_order_acquire);
+      auto& capture_armed = addon::screenshot::internal::capture_requested;
+      capture_armed.store(true);
+      native::OnInitDevice(&output.device);
+      native::ServiceD3D12DeviceMaintenance();  // Also refuse a busy Present.
+      const bool deferred = native::d3d12_device_maintenance_pending.load() && capture_armed.load();
+      host.unlock();
+      sdk.join();
+      native::hooks_enabled.store(hooks);
+      Check(sdk_passed && deferred,
+            "D3D12 init returns without waiting for NR; the host lock lets its SDK caller progress");
+      native::ServiceD3D12DeviceMaintenance();
+      Check(!native::d3d12_device_maintenance_pending.load() && !capture_armed.load()
+                && addon::fg::xefg::internal::sdk_detours_enabled.load() == !previous_sdk_state,
+            "the safe owner applies the deferred SDK setting, retires work and invalidates the old capture");
+      native::xefg_sdk_detours_enabled.store(previous_sdk_setting);
+      addon::fg::xefg::SetSdkDetoursEnabled(previous_sdk_state, /*wait=*/true);
+      native::hooks_enabled.store(false);
+      native::OnInitDevice(&output.device);
+      native::hooks_enabled.store(hooks);
+      Check(addon::screenshot::RequestCapture(),
+            "a new screenshot can arm after device init without waiting for the first Present");
+      native::ServiceD3D12DeviceMaintenance();
+      Check(!native::d3d12_device_maintenance_pending.load() && capture_armed.load(),
+            "deferred retirement does not cancel a screenshot armed after the device event");
+      addon::screenshot::Disarm();
+
+      Check(addon::screenshot::RequestCapture(), "arm a screenshot before a later D3D12 device event");
+      native::hooks_enabled.store(false);
+      native::OnInitDevice(&output.device);
+      native::hooks_enabled.store(hooks);
+      Check(!addon::screenshot::PrepareCapture(gpu.device.Get(),
+                output.buffers.at(output.get_current_back_buffer_index()).Get(),
+                0, 0, 1, 1, FORMAT, 0, 1) && !capture_armed.load(),
+            "an Evaluate arriving before Present cannot claim the old device's screenshot");
+      native::ServiceD3D12DeviceMaintenance();
+    }
     const auto back = [&] { return output.buffers.at(output.get_current_back_buffer_index()).Get(); };
     const auto finish = [&] {
       Check(SUCCEEDED(gpu.queue->Signal(gpu.fence.Get(), ++gpu.serial)), "Present x2 test fence signal");

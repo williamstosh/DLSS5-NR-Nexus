@@ -4016,25 +4016,37 @@ inline EnabledContextMetadata QueryEnabledContext() {
 }
 #endif
 
-inline void Configure(Service service, PrepareCapture capture, Retire retire, bool (*requested)() noexcept,
+inline bool SetSdkDetoursEnabled(bool enabled, bool wait) {
+  if (internal::sdk_detours_enabled.load(std::memory_order_acquire) == enabled) return true;
+  std::unique_lock lock(internal::state.mutex, std::defer_lock);
+  if (wait) {
+    lock.lock();
+  } else if (!lock.try_lock()) {
+    return false;
+  }
+  internal::sdk_detours_enabled.store(enabled, std::memory_order_release);
+  return true;
+}
+
+inline bool Configure(Service service, PrepareCapture capture, Retire retire, bool (*requested)() noexcept,
                       bool block_optional_hudless = false, bool enable_sdk_detours = true,
-                      PrepareRuntime prepare_runtime = nullptr) {
+                      PrepareRuntime prepare_runtime = nullptr, bool reconcile_now = true) {
   static std::atomic_bool disabled_logged{false};
   if (!enable_sdk_detours && !disabled_logged.exchange(true, std::memory_order_relaxed)) {
     internal::LogDiagnostic(
         "DLSS5 XeFG SDK detours disabled: no SDK/proxy interception; resource/UI contract trace unavailable");
   }
   internal::block_optional_hudless.store(block_optional_hudless, std::memory_order_release);
-  {
-    std::unique_lock lock(internal::state.mutex);
-    internal::sdk_detours_enabled.store(enable_sdk_detours, std::memory_order_release);
-  }
+  const bool configured = SetSdkDetoursEnabled(enable_sdk_detours, /*wait=*/reconcile_now);
   internal::service.store(service, std::memory_order_release);
   internal::prepare_capture.store(capture, std::memory_order_release);
   internal::retire.store(retire, std::memory_order_release);
   internal::prepare_runtime.store(prepare_runtime, std::memory_order_release);
   internal::requested.store(requested, std::memory_order_release);
-  ReconcileNrService();
+  if (reconcile_now) {
+    ReconcileNrService();
+  }
+  return configured;
 }
 
 inline void ConfigureBridgeSource(BridgeSourceObserver observer) noexcept {
@@ -4816,22 +4828,28 @@ inline bool OwnsStandaloneImage(HMODULE image) noexcept {
   const auto& owned = internal::standalone_images;
   return image == owned.frame_generation_image || image == owned.latency_image;
 }
-inline void Poll(bool force_discovery = true) {
+inline void Poll(bool force_discovery = true, bool reap_retired = true) {
   if (internal::stopped.load(std::memory_order_acquire)) return;
   if (!internal::sdk_detours_enabled.load(std::memory_order_acquire)) return;
-  {
-    std::unique_lock lock(internal::state.mutex);
-    std::erase_if(internal::state.retired_contexts, [](const auto& context) {
-      if (!context->present_colors.empty()) return false;
-      for (const auto& surface : context->surfaces) {
-        if (!submission::ResourceReleasable(surface->texture.Get())) return false;
-        if (surface->consumer_fence != nullptr
-            && surface->consumer_fence->GetCompletedValue() < surface->consumer_value) return false;
-      }
-      // Destroy succeeded: Intel requires the caller to finish tag recordings
-      // before that boundary. Remaining plugin recordings still gate release.
-      return true;
-    });
+  if (reap_retired) {
+    // A Context may release ReShade device/queue wrappers. Never take the
+    // host's adapter lock while holding the SDK state lock.
+    std::vector<std::shared_ptr<internal::Context>> expired;
+    {
+      std::unique_lock lock(internal::state.mutex);
+      std::erase_if(internal::state.retired_contexts, [&](const auto& context) {
+        if (!context->present_colors.empty()) return false;
+        for (const auto& surface : context->surfaces) {
+          if (!submission::ResourceReleasable(surface->texture.Get())) return false;
+          if (surface->consumer_fence != nullptr
+              && surface->consumer_fence->GetCompletedValue() < surface->consumer_value) return false;
+        }
+        // Destroy succeeded: Intel requires the caller to finish tag recordings
+        // before that boundary. Remaining plugin recordings still gate release.
+        expired.push_back(context);
+        return true;
+      });
+    }
   }
   HMODULE first = nullptr;
   DWORD needed = 0;
