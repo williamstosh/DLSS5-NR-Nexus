@@ -30991,12 +30991,21 @@ inline void OnPresent(
   // "did the addon get ticked", not "did it get far".
   fg::xefg::Poll(false);
   presents_observed.fetch_add(1, std::memory_order_relaxed);
-  fg::native_options::Poll(+[]() noexcept -> void* {
-    const auto interposer = GetModuleHandleW(L"sl.interposer.dll");
-    const auto lookup = interposer == nullptr ? nullptr : reinterpret_cast<PFun_slGetFeatureFunction*>(
-        GetProcAddress(interposer, "slGetFeatureFunction"));
-    return lookup != nullptr
-        ? StreamlineFeatureLookupSeh(lookup, sl::kFeatureDLSS_G, "slDLSSGSetOptions") : nullptr;
+  fg::native_options::Poll(+[]() noexcept -> fg::native_options::ActiveOptions {
+    // A title can ship Streamline for super resolution alone. Looking up a
+    // missing feature logs an SDK error; wait for a named plugin or actual
+    // native FG evidence before asking the host about it.
+    if (native_fg_last_submission_ns.load(std::memory_order_relaxed) == 0
+        && present_fg_flips.load(std::memory_order_relaxed) == 0 && GetModuleHandleW(L"sl.dlss_g.dll") == nullptr) {
+      return {.has_lookup = true};
+    }
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(0, L"sl.interposer.dll", &module)) return {};
+    const std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> interposer(module, FreeLibrary);
+    const auto lookup = reinterpret_cast<PFun_slGetFeatureFunction*>(
+        GetProcAddress(interposer.get(), "slGetFeatureFunction"));
+    return {.has_lookup = (lookup != nullptr),
+            .function = StreamlineFeatureLookupSeh(lookup, sl::kFeatureDLSS_G, "slDLSSGSetOptions")};
   });
   // The foreign-session discriminator (P4 A1): the presenting queue's device
   // API.  Two relaxed loads and two stores on the present thread; the sticky

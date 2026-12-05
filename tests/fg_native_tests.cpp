@@ -7044,14 +7044,18 @@ int RunNativePresentDecisionTest() {
     namespace options = renodx::addons::dlss5::fg::native_options;
     using Phase = options::PresentPhase;
     const auto feature = reinterpret_cast<const void*>(+[] {});
-    const auto image = options::ReferenceOptionsImage(feature);
+    const auto image = options::ReferenceOptionsImage({.has_lookup = true, .function = feature}, L"kernel32.dll");
     Check(image == GetModuleHandleW(nullptr),
-          "a function's loaded image is resolved without needing the packaged SDK filename");
+          "the active feature wins even if a different legacy name is already loaded");
     if (image != nullptr) FreeLibrary(image);
+    const auto legacy = options::ReferenceOptionsImage({}, L"kernel32.dll");
+    Check(legacy != nullptr && legacy == GetModuleHandleW(L"kernel32.dll"),
+          "the conventional module remains a fallback if the active SDK lookup is unavailable");
+    if (legacy != nullptr) FreeLibrary(legacy);
     int not_an_image = 0;
-    Check(options::ReferenceOptionsImage(&not_an_image) == nullptr
-              && options::ReferenceOptionsImage(nullptr) == nullptr,
-          "null and non-image feature addresses cannot identify an SDK module");
+    Check(options::ReferenceOptionsImage({.has_lookup = true, .function = &not_an_image}, L"kernel32.dll") == nullptr
+              && options::ReferenceOptionsImage({.has_lookup = true}, L"kernel32.dll") == nullptr,
+          "an initializing SDK and an invalid active address do not select a legacy image");
     Gpu gpu;
     HWND window = CreateWindowExW(0, L"STATIC", L"NR WARP routing", WS_OVERLAPPED,
         0, 0, 8, 8, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
