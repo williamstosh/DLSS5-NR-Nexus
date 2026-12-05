@@ -3926,7 +3926,12 @@ inline void RestoreNativePreFg(ID3D12GraphicsCommandList* list,
         && matched_replacement && !redelivery && bindings->worker_evaluation.thread == GetCurrentThreadId()) {
       const auto now = SteadyNowNs();
       const auto& ticket = bindings->worker_evaluation;
-      const bool accepted = output_framerate::AcceptNativeWorkerEvaluation(ticket, reinterpret_cast<uintptr_t>(handle), now);
+      const auto* owner = reinterpret_cast<const PresentStream*>(context);
+      const auto worker_backbuffer = (ticket.entered_sdk_present && owner != nullptr && owner->output == ticket.output
+          ? fg::native_options::internal::CurrentNativeBackbuffer(
+                static_cast<IUnknown*>(const_cast<void*>(owner->native_output_identity))) : 0);
+      const bool accepted = output_framerate::AcceptNativeWorkerEvaluation(ticket, reinterpret_cast<uintptr_t>(handle),
+                                                                         now, worker_backbuffer);
       if (accepted && !proved_consumption && backbuffer_replaced && stream.cached->base_frame_group.complete
           && stream.native_configuration == configuration_generation.load() && context != 0
           && stream.cached->color[0] != nullptr) {

@@ -7251,6 +7251,46 @@ int RunNativePresentDecisionTest() {
                 && run_worker(3).yielded == 4,
             "even a reused first backbuffer cannot let an earlier evaluation claim the current SDK batch");
 
+      // The SDK may present generated output before the application's
+      // slHookPresent returns. The active SDK request alone is not a receipt.
+      {
+        const options::internal::PresentDecisionScope request(swapchain.Get(), 0);
+        const auto worker_buffer = (request.sdk_back_buffer == buffers[0] ? buffers[1] : buffers[0]);
+        Check(worker_buffer != request.sdk_back_buffer
+                  && request.sdk_back_buffer == options::internal::CurrentNativeBackbuffer(swapchain.Get()),
+              "the application cursor is observed on the actual WARP chain");
+        bool evaluated = false;
+        uint32_t owned = 0;
+        std::thread worker([&] {
+          const auto thread = GetCurrentThreadId();
+          const auto ticket = rate::BeginNativeWorkerEvaluation(output, canonical, thread, 3, rate::NowNs());
+          evaluated = ticket.entered_sdk_present && ticket.call == request.present_call && ticket.output == output
+              && !rate::ConsumeNativeWorkerPresent(output, canonical, worker_buffer, thread, rate::NowNs())
+              && !rate::AcceptNativeWorkerEvaluation(ticket, feature, rate::NowNs(), other_key)
+              && rate::AcceptNativeWorkerEvaluation(ticket, feature, rate::NowNs(), worker_buffer);
+          for (uint32_t i = 0; i < 5; ++i) {
+            if (rate::ConsumeNativeWorkerPresent(output, canonical, worker_buffer, thread, rate::NowNs())) ++owned;
+          }
+        });
+        worker.join();
+        request.Publish(S_OK, true);
+        Check(evaluated && owned == 4 && run_worker(3).yielded == 0,
+              "an in-scope successful evaluation admits the exact worker cursor, limits the batch, and cannot be reissued");
+      }
+      for (const HRESULT disposition : {S_OK, E_FAIL}) {
+        const options::internal::PresentDecisionScope request(swapchain.Get(), 0);
+        const auto candidate = rate::BeginNativeWorkerEvaluation(output, canonical, simulated_worker, 3, rate::NowNs());
+        Check(candidate.entered_sdk_present && candidate.call == request.present_call,
+              "an in-scope callback has a correlation candidate before true resolution");
+        request.Publish(disposition, false);
+        Check(!rate::AcceptNativeWorkerEvaluation(candidate, feature, rate::NowNs(), request.sdk_back_buffer)
+                  && !rate::ConsumeNativeWorkerPresent(output, canonical, request.sdk_back_buffer, simulated_worker, rate::NowNs()),
+              "real FORWARD and failed results retire the pending candidate without claiming raw output");
+        if (SUCCEEDED(disposition)) {
+          Check(native::TakeNativePassthrough(identity, nullptr), "real FORWARD still grants ordinary presentation");
+        }
+      }
+
       constexpr uint32_t viewport = 79;
       rate::BindNativeOutput(output, viewport);
       rate::ObserveNativeOptions(viewport, 1, 1, 4);

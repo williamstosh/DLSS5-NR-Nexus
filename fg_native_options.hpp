@@ -107,6 +107,15 @@ static const detour_guard::Hook REFLEX_MARKER_HOOK[] = {{
     .detour = reinterpret_cast<void*>(&HookedReflexMarker), .record = &reflex_marker.record,
 }};
 
+inline uintptr_t CurrentNativeBackbuffer(IUnknown* chain) {
+  if (chain == nullptr) return 0;
+  Microsoft::WRL::ComPtr<IDXGISwapChain3> swapchain;
+  Microsoft::WRL::ComPtr<IUnknown> backbuffer;
+  if (FAILED(chain->QueryInterface(IID_PPV_ARGS(&swapchain)))
+      || FAILED(swapchain->GetBuffer(swapchain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&backbuffer)))) return 0;
+  return reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(backbuffer.Get()));
+}
+
 struct PresentDecisionScope {
   static inline thread_local const PresentDecisionScope* active = nullptr;
   static inline thread_local const PresentDecisionScope* publishing = nullptr;
@@ -133,7 +142,7 @@ struct PresentDecisionScope {
     const bool outermost = present_depth++ == 0;
     if (outermost && observing) {
       output_identity = output_framerate::MatchNativeSwapchain(native_swapchain);
-      const auto call = output_framerate::BeginNativeOutputPresent(output_identity);
+      const auto call = output_framerate::BeginNativeOutputPresent(output_identity, GetCurrentThreadId(), NowNs());
       binding_generation = call.binding;
       present_call = call.serial;
     }
@@ -141,16 +150,11 @@ struct PresentDecisionScope {
     if (outermost && observing) {
       if (output_identity) {
         const bool has_tags = output_framerate::HasNativeApplicationTags(output_identity);
-        Microsoft::WRL::ComPtr<IDXGISwapChain3> swapchain3;
-        Microsoft::WRL::ComPtr<IUnknown> back_buffer;
-        if (SUCCEEDED(swapchain->QueryInterface(IID_PPV_ARGS(&swapchain3)))
-            && SUCCEEDED(swapchain3->GetBuffer(swapchain3->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back_buffer)))) {
-          sdk_back_buffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(back_buffer.Get()));
-          if (has_tags) {
-            application_back_buffer = sdk_back_buffer;
-            application_frame = output_framerate::TakeNativeApplicationFrame(output_identity, binding_generation,
-                application_back_buffer, NowNs(), &application_tags_conflicting);
-          }
+        sdk_back_buffer = CurrentNativeBackbuffer(swapchain);
+        if (has_tags && sdk_back_buffer != 0) {
+          application_back_buffer = sdk_back_buffer;
+          application_frame = output_framerate::TakeNativeApplicationFrame(output_identity, binding_generation,
+              application_back_buffer, NowNs(), &application_tags_conflicting);
         }
       }
       callback = present_observed.load(std::memory_order_acquire);
