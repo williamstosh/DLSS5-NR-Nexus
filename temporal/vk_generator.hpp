@@ -32,6 +32,10 @@ struct Generated {
   WindowResult status = WindowResult::FAILED;
   int64_t media_middle_due_qpc = 0;
   bool media_identified = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bool native_motion = false;
+  bool native_depth = false;
+#endif
 };
 
 struct Generator {
@@ -247,7 +251,12 @@ struct Generator {
     if (FAILED(estimator->queue->Signal(output_available->dx12.Get(), value))) return pending;
     proposed_value = slot.value = value;
     pending = {.backend_sequence = sequence, .ready_value = value, .status = result,
-        .media_middle_due_qpc = source.media_middle_due_qpc, .media_identified = source.media_identified};
+        .media_middle_due_qpc = source.media_middle_due_qpc, .media_identified = source.media_identified
+#if defined(NR_NEXUS_DEV_CONTROL)
+        , .native_motion = guides.native_motion && frame.motion == guides.dx12.motion,
+        .native_depth = frame.depth != nullptr && guides.depth.source == DepthSource::NATIVE && frame.depth == guides.dx12.depth
+#endif
+    };
     return pending;
   }
 

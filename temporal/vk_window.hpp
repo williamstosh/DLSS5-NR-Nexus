@@ -1341,6 +1341,21 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
     if (window->generator != nullptr) {
       generated = window->generator->Record(source, receipt, ++window->color_version, prepared.frame_ms,
           prepared.nr_edited, finalized_after_estimate);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (generated.status == WindowResult::READY || generated.status == WindowResult::WARMING) {
+        static std::atomic_uint32_t budget{256};
+        uint32_t remaining = budget.load(std::memory_order_relaxed);
+        if (remaining != 0 && budget.compare_exchange_strong(remaining, remaining - 1, std::memory_order_relaxed)) {
+          try {
+            Log(reshade::log::level::info, std::string("NexusVkFgAccepted epoch=") + std::to_string(source.source_epoch)
+                + " seq=" + std::to_string(source.source_sequence)
+                + " native_motion=" + std::to_string(generated.native_motion)
+                + " native_depth=" + std::to_string(generated.native_depth)
+                + " ready=" + std::to_string(generated.status == WindowResult::READY));
+          } catch (...) {}
+        }
+      }
+#endif
     }
   }
   if (waits_consumed) {
