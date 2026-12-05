@@ -561,6 +561,7 @@ struct GuideSubmission {
     std::shared_ptr<Dx12Context> source;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 3> inputs;
     Microsoft::WRL::ComPtr<ID3D12Fence> input_fence;
+    Microsoft::WRL::ComPtr<ID3D12Fence> submitted_camera_fence;
     SubmittedDx12 pending_commit;
     uint64_t fence_value = 0, guide_value = 0, edit_value = 0;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> edit_allocator;
@@ -732,6 +733,7 @@ struct GuideSubmission {
           || (slot->fence_value <= std::min(completed, signaled) && slot->SealDepth() && slot->DepthRetired()))) {
         slot->source.reset();
         slot->scene_motion_source.reset();
+        slot->submitted_camera_fence.Reset();
         slot->xefg_snapshot_commands.Reset();
         slot->xefg_snapshot.reset();
         slot->inputs = {};
@@ -1016,7 +1018,8 @@ struct GuideSubmission {
         && SUCCEEDED(queue->Signal(camera_fence.Get(), value))) {
       // The gather/readback is in the guide list. This earlier point does not
       // release any guide, edit, or input resources; those use the full tail.
-      const SubmittedDx12 receipt{.fence = camera_fence.Get(), .value = value,
+      slot.submitted_camera_fence = camera_fence;
+      const SubmittedDx12 receipt{.fence = slot.submitted_camera_fence.Get(), .value = value,
           .source_generation = frame.source_generation, .source_sequence = frame.source_sequence, .slot = frame.slot};
       commit_camera(slot.source->native, &receipt);
     }
