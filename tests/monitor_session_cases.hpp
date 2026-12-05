@@ -47,6 +47,8 @@ __declspec(noinline) void RunLegacyNativeMonitorDeliveryCases(const Check& check
   const auto now = r::SteadyNowNs();
   const int color = 1;
   auto recording = std::make_shared<addon::submission::RecordingStatus>();
+  recording->list = 0xFCB11;
+  recording->generation = 7;
   const r::present_frame_policy::Frame base{
       .kind = r::present_frame_policy::SourceKind::SDK_SCOPE,
       .source = output.swapchain, .generation = output.generation, .sequence = 9, .output_epoch = output.generation,
@@ -84,6 +86,42 @@ __declspec(noinline) void RunLegacyNativeMonitorDeliveryCases(const Check& check
   check(completed.consumer == r::MonitorConsumer::NATIVE_FG && card.tone == addon::ui::CardTone::kGood
         && read(other, now).consumer == r::MonitorConsumer::NONE,
         "an actually submitted worker colour is active on the same output without a viewport binding");
+  namespace tracker = addon::submission;
+  constexpr uintptr_t next_recording = 0xFCB12;
+  {
+    const std::lock_guard lock(tracker::tracker_mutex);
+    auto& later = tracker::tracked_lists[next_recording].generations[1];
+    later.uses.push_back(&color);
+    ++tracker::live_uses[&color];
+  }
+  check(read(output, now).consumer == r::MonitorConsumer::NATIVE_FG,
+        "a later recording borrowing the same scratch color does not conceal the exact completed native submission");
+  done(2, true);
+  check(read(output, now).consumer == r::MonitorConsumer::NONE,
+        "actual replay of the exact native recording still rejects the monitor receipt");
+  done(1, true);
+  {
+    const std::lock_guard lock(tracker::tracker_mutex);
+    auto& pending = tracker::tracked_lists[recording->list].generations[recording->generation];
+    pending.uses.push_back(&color);
+    pending.status = recording;
+    pending.unreserved_submissions = 1;
+  }
+  check(read(output, now).consumer == r::MonitorConsumer::NONE,
+        "an exact recording with unresolved execution is never credited by another receipt");
+  {
+    const std::lock_guard lock(tracker::tracker_mutex);
+    tracker::tracked_lists.erase(recording->list);
+    tracker::tracked_lists.erase(next_recording);
+    tracker::live_uses.erase(&color);
+  }
+  ++owner.native_options_revision;
+  check(read(output, now).consumer == r::MonitorConsumer::NONE,
+        "the native worker monitor does not reuse output options from an earlier revision");
+  sample.output_options_revision = owner.native_options_revision;
+  stream.native_options_generation = owner.native_options_revision + 8;
+  check(read(output, now).consumer == r::MonitorConsumer::NATIVE_FG,
+        "a matched worker receipt uses the output revision even when legacy recording used a global option counter");
   rate::BindNativeFeatureOutput(output, feature);
   const auto binding = rate::CurrentNativeBindingGeneration(output);
   check(binding.has_value() && binding != unbound && read(output, now).consumer == r::MonitorConsumer::NONE,

@@ -64,6 +64,7 @@ enum class NativeInputObservation { NONE, WATCHING, OVERWRITTEN };
 struct NativeWorkerMonitorColor {
   MonitorDelivery delivery;
   uint64_t binding_generation = 0;
+  uint64_t output_options_revision = 0;
   std::shared_ptr<submission::RecordingStatus> recording;
   const void* marker = nullptr;
 };
@@ -3956,6 +3957,7 @@ inline void RestoreNativePreFg(ID3D12GraphicsCommandList* list,
               // explicit viewport binding. Zero is meaningful for retirement,
               // not a substitute for its known output generation.
               .binding_generation = ticket.binding,
+              .output_options_revision = owner.native_options_revision,
               .recording = bindings->recording, .marker = stream.cached->color[0]};
         }
       }

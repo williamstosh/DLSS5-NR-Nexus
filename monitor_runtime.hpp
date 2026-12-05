@@ -348,6 +348,26 @@ inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::Outpu
     const auto completed = fence->GetCompletedValue();
     return completed != UINT64_MAX && completed >= value;
   };
+  const auto completed_native_recording = [&](const fg_service::NativeWorkerMonitorColor& sample) {
+    const auto& recording = *sample.recording;
+    std::lock_guard lock(submission::tracker_mutex);
+    if (const auto list = submission::tracked_lists.find(recording.list); list != submission::tracked_lists.end()) {
+      if (const auto found = list->second.generations.find(recording.generation);
+          found != list->second.generations.end()) {
+        const auto& generation = found->second;
+        if (generation.status.get() != &recording || generation.unreserved_submissions != 0
+            || generation.submissions.size() != 1
+            || std::ranges::find(generation.uses, sample.marker) == generation.uses.end()) return false;
+        const auto& submission = generation.submissions.front();
+        return submission.healthy_native_forward && submission.CanSupplyContents()
+            && fence_done(submission.fence.fence, submission.value);
+      }
+    }
+    // A later recording can legitimately reuse this scratch texture. Read
+    // the submitted generation's retained receipt, not other uses of its address.
+    return recording.completed_healthy && recording.completed_native_forward && recording.completed_submission_count == 1
+        && std::ranges::find(recording.completed_uses, sample.marker) != recording.completed_uses.end();
+  };
   MonitorDelivery result;
   if (output.view == 0 && output_framerate::NativeMode(output).value_or(0) == 0) {
     const auto owner = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
@@ -367,9 +387,9 @@ inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::Outpu
     if (key.first) {
       const auto owner = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
       if (owner == present_streams.end() || owner->second.output != output || output.view != 0
-          || key.second != reinterpret_cast<uintptr_t>(&owner->second) || output_framerate::NativeMode(output) == 0
-          || stream.native_options_generation != owner->second.native_options_revision) continue;
+          || key.second != reinterpret_cast<uintptr_t>(&owner->second) || output_framerate::NativeMode(output) == 0) continue;
       if (!paired || receipt.consumer != MonitorConsumer::NATIVE_FG
+          || stream.native_options_generation != owner->second.native_options_revision
           || stream.native_pending_parameters != nullptr || stream.native_pair_discarded || stream.native_pair_replayed
           || !fence_done(stream.native_pair_completion.fence, stream.native_pair_completion_value)) {
         receipt = {};
@@ -379,16 +399,13 @@ inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::Outpu
           const auto& delivered = sample.delivery;
           const auto& submitted = delivered.frame;
           if (sample.recording == nullptr || sample.marker == nullptr || sample.binding_generation != *binding
+              || sample.output_options_revision != owner->second.native_options_revision
               || submitted.generation != output.generation
               || submitted.pass_begin != group.begin || submitted.pass_count != group.count
               || now - delivered.accepted_ns > kNativeFgDisplayContinuityNs
               || !CurrentMonitorDelivery(delivered, output, configuration, reset_epoch, submitted, now)
               || delivered.accepted_ns <= receipt.accepted_ns) continue;
-          std::vector<std::pair<FenceRef, uint64_t>> submissions;
-          const auto proof = submission::UseSubmissionTokens(sample.marker, &submissions, sample.recording.get(), true);
-          if (proof == submission::UseSubmission::kRetiredOnce
-              || (proof == submission::UseSubmission::kTokens && submissions.size() == 1
-                  && fence_done(submissions.front().first.fence, submissions.front().second))) {
+          if (completed_native_recording(sample)) {
             receipt = delivered;
           }
         }
