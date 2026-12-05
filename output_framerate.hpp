@@ -548,7 +548,12 @@ namespace internal {
 struct NativePresentRoute {
   int64_t decided_ns = 0;
   uint64_t binding = 0;
-  uint32_t handled_thread = 0;
+  uint64_t call = 0;
+  uintptr_t first_backbuffer = 0;
+  uintptr_t feature = 0;
+  uint32_t sdk_thread = 0;
+  uint32_t worker_thread = 0;
+  uint32_t remaining = 0;
 };
 
 struct NativeBinding {
@@ -559,6 +564,7 @@ struct NativeBinding {
   int64_t evaluation_ns = 0;
   int64_t fixed_since_ns = 0;
   uint32_t declared_multiplier = 0;
+  uint64_t present_call = 0;
   NativePresentRoute present_route;
   int64_t application_ns = 0;
   std::optional<NativeApplicationFrame> application_frame;
@@ -870,18 +876,47 @@ inline OutputIdentity MatchNativeSwapchain(uintptr_t native_swapchain) {
   return match;
 }
 
-// The SDK can return HANDLED on its application thread and present the batch
-// on a different thread through the same registered physical swapchain.
-inline bool NativeWorkerOwnsPresent(const OutputIdentity& identity, uintptr_t native_swapchain,
-    uint32_t present_thread, int64_t now_ns) {
+// The SDK may return HANDLED before the worker evaluates native FG. The
+// handled application call alone does not identify the thread or batch.
+inline void ObserveNativeWorkerEvaluation(const OutputIdentity& identity, uintptr_t native_swapchain,
+    uintptr_t feature, uint32_t worker_thread, uint32_t generated, int64_t now_ns) {
+  if (!identity || identity.view != 0 || native_swapchain == 0 || feature == 0
+      || worker_thread == 0 || generated == 0 || generated >= 8) return;
+  std::unique_lock lock(internal::state.mutex);
+  auto* output = internal::FindOutput(identity);
+  if (output == nullptr || output->native_swapchain != native_swapchain) return;
+  auto& native = output->native;
+  auto& route = native.present_route;
+  if (route.binding != native.generation || route.call != native.present_call
+      || route.sdk_thread == 0 || route.sdk_thread == worker_thread || route.worker_thread != 0
+      || !internal::Fresh(route.decided_ns, now_ns)) return;
+  route.feature = feature;
+  route.worker_thread = worker_thread;
+  route.remaining = generated + 1;
+}
+
+inline bool ConsumeNativeWorkerPresent(const OutputIdentity& identity, uintptr_t native_swapchain,
+    uintptr_t backbuffer, uint32_t present_thread, int64_t now_ns) {
   if (!identity || identity.view != 0 || native_swapchain == 0 || present_thread == 0) return false;
-  std::shared_lock lock(internal::state.mutex);
-  const auto* output = internal::FindOutput(identity);
-  if (output == nullptr || output->native_swapchain != native_swapchain) return false;
-  const auto& route = output->native.present_route;
-  return route.binding == output->native.generation
-      && route.handled_thread != 0 && route.handled_thread != present_thread
-      && internal::Fresh(route.decided_ns, now_ns);
+  std::unique_lock lock(internal::state.mutex);
+  auto* output = internal::FindOutput(identity);
+  if (output == nullptr || output->native_swapchain != native_swapchain
+      || !internal::OwnsBackBuffer(*output, backbuffer)) return false;
+  auto& native = output->native;
+  auto& route = native.present_route;
+  if (route.binding != native.generation || route.call != native.present_call
+      || route.worker_thread != present_thread || route.remaining == 0
+      || !internal::Fresh(route.decided_ns, now_ns)) return false;
+  if (route.first_backbuffer != 0) {
+    if (route.first_backbuffer != backbuffer) {
+      // Never let a later rotation of the ring masquerade as this batch.
+      route.remaining = 0;
+      return false;
+    }
+    route.first_backbuffer = 0;
+  }
+  --route.remaining;
+  return true;
 }
 
 inline void RegisterPresentOutput(uintptr_t swapchain, uintptr_t device, uintptr_t native_swapchain,
@@ -1110,12 +1145,24 @@ inline bool BindNativeLegacySourceOutput(const SourceIdentity& source, const Nat
   return true;
 }
 
-inline uint64_t BeginNativeOutputPresent(const OutputIdentity& identity) {
-  if (!identity) return 0;
-  std::shared_lock lock(internal::state.mutex);
+struct NativePresentCall {
+  uint64_t binding = 0;
+  uint64_t serial = 0;
+};
+
+struct NativePresentHandoff {
+  uint64_t call = 0;
+  uintptr_t first_backbuffer = 0;
+  uint32_t sdk_thread = 0;
+};
+
+inline NativePresentCall BeginNativeOutputPresent(const OutputIdentity& identity) {
+  if (!identity || identity.view != 0) return {};
+  std::unique_lock lock(internal::state.mutex);
   auto* output = internal::FindOutput(identity);
-  if (output == nullptr) return 0;
-  return output->native.generation;
+  if (output == nullptr) return {};
+  auto& native = output->native;
+  return {.binding = native.generation, .serial = ++native.present_call};
 }
 
 inline void WithdrawNativeApplicationTag(uint32_t viewport, uint32_t frame) {
@@ -1246,6 +1293,9 @@ inline void ReleaseNativeFeature(uintptr_t feature) {
   if (feature == 0) return;
   std::unique_lock lock(internal::state.mutex);
   for (auto& [key, output] : internal::state.present) {
+    if (output.native.present_route.feature == feature) {
+      output.native.present_route = {};
+    }
     if (output.native.feature != feature) continue;
     output.stream.Reset();
     output.native = {.viewport = output.native.viewport, .generation = ++internal::state.generation};
@@ -1267,6 +1317,8 @@ inline void ObserveNativeOptions(uint32_t viewport, uint64_t version, uint32_t m
   if (output == nullptr) return;
   auto& native = output->native;
   native.fixed_since_ns = 0;
+  ++native.present_call;
+  native.present_route = {};
   if (mode == 0 && native.routed) {
     output->stream.Reset();
     native = {.viewport = viewport, .generation = ++internal::state.generation};
@@ -1380,16 +1432,21 @@ inline void ObserveNativeState(const NativeStateQuery& query, bool success, uint
 inline void ObserveNativePresent(const OutputIdentity& identity, bool success, int64_t now_ns, bool handled = false,
                                  std::optional<uint64_t> entered_binding = std::nullopt,
                                  std::optional<NativeApplicationFrame> application_frame = std::nullopt,
-                                 uint32_t sdk_thread = 0) {
+                                 NativePresentHandoff handoff = {}) {
   if (!identity) return;
   std::unique_lock lock(internal::state.mutex);
   auto* output = internal::FindOutput(identity);
   if (output == nullptr || identity.view != 0) return;
   auto& native = output->native;
   if (entered_binding.has_value() && native.generation != *entered_binding) return;
-  if (entered_binding && sdk_thread != 0 && now_ns >= native.present_route.decided_ns) {
-    native.present_route = {.decided_ns = now_ns, .binding = *entered_binding,
-        .handled_thread = (success && handled ? sdk_thread : 0)};
+  const auto* options = internal::Options(native);
+  if (entered_binding && handoff.call != 0 && handoff.call == native.present_call) {
+    native.present_route = {};
+    if (success && handled && (options == nullptr || options->mode != 0)
+        && handoff.sdk_thread != 0 && internal::OwnsBackBuffer(*output, handoff.first_backbuffer)) {
+      native.present_route = {.decided_ns = now_ns, .binding = *entered_binding, .call = handoff.call,
+          .first_backbuffer = handoff.first_backbuffer, .sdk_thread = handoff.sdk_thread};
+    }
   }
   if (!success || now_ns <= 0 || (native.application_ns != 0 && now_ns < native.application_ns)) {
     ++native.coverage;
@@ -1398,7 +1455,6 @@ inline void ObserveNativePresent(const OutputIdentity& identity, bool success, i
     output->stream.Reset(Reason::kFAILED);
     return;
   }
-  const auto* options = internal::Options(native);
   if (handled && options != nullptr && options->mode != 0 && !native.routed) {
     native.routed = true;
     output->stream.Reset(Reason::kUNKNOWN_FG);

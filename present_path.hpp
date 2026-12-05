@@ -7267,8 +7267,8 @@ inline void RunPresentPath(
     } else {
       // A physical callback on the SDK's output worker has no thread-local
       // ticket. Do not treat the already routed batch as new game frames.
-      sdk_worker_owns_output = output_framerate::NativeWorkerOwnsPresent(output,
-          reinterpret_cast<uintptr_t>(identity), GetCurrentThreadId(), now_ns);
+      sdk_worker_owns_output = output_framerate::ConsumeNativeWorkerPresent(output,
+          reinterpret_cast<uintptr_t>(identity), backbuffer_identity, GetCurrentThreadId(), SteadyNowNs());
     }
   }
   if (!native_passthrough && YieldPresentToNativeFg(stream, sdk_worker_owns_output)) {

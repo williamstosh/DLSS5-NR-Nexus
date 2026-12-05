@@ -3901,6 +3901,17 @@ inline void RestoreNativePreFg(ID3D12GraphicsCommandList* list,
                                    bindings->serial, succeeded && restored, rollback_recorded);
   }
   if (succeeded && restored && (borrowed || backbuffer_replaced) && stream.cached != nullptr) {
+    if (handle != nullptr && wrapper_call && current_display && borrowed && bindings->recording != nullptr
+        && matched_replacement && !redelivery && !fg::native_options::InSdkPresent() && fg::native_options::ObservesPresentDecisions()) {
+      uint32_t generated = 0;
+      if (GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, &generated)
+          && GetUInt(parameters, NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames) == 0) {
+        const auto* owner = reinterpret_cast<const PresentStream*>(context);
+        output_framerate::ObserveNativeWorkerEvaluation(owner->output,
+            reinterpret_cast<uintptr_t>(owner->native_output_identity), reinterpret_cast<uintptr_t>(handle),
+            GetCurrentThreadId(), generated, SteadyNowNs());
+      }
+    }
     if (borrowed && !proved_consumption && !redelivery && current_display) {
       const auto* marker = stream.cached->color[0];
       native_fg_marker.store(marker, std::memory_order_release);

@@ -7142,27 +7142,56 @@ int RunNativePresentDecisionTest() {
       const auto local_key = reinterpret_cast<uintptr_t>(window);
       const auto other_key = reinterpret_cast<uintptr_t>(&other_output);
       const auto device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(gpu.device.Get()));
-      ComPtr<ID3D12Resource> buffer;
-      Check(SUCCEEDED(swapchain->GetBuffer(0, IID_PPV_ARGS(&buffer))), "physical output has a real backbuffer");
-      const std::array buffers{reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(buffer.Get()))};
+      std::array<ComPtr<ID3D12Resource>, 2> backbuffers;
+      std::array<uintptr_t, 2> buffers{};
+      for (uint32_t index = 0; index < buffers.size(); ++index) {
+        Check(SUCCEEDED(swapchain->GetBuffer(index, IID_PPV_ARGS(&backbuffers[index]))), "physical output backbuffer");
+        buffers[index] = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(backbuffers[index].Get()));
+      }
       rate::RegisterPresentOutput(local_key, device, canonical, buffers);
       rate::RegisterPresentOutput(other_key, device, other_key, buffers);
       const auto output = rate::MatchNativeSwapchain(canonical);
       const auto independent = rate::MatchNativeSwapchain(other_key);
       Check(output && independent, "native worker and independent outputs are registered");
 
-      const auto worker_yields = [&](const rate::OutputIdentity& physical, uintptr_t physical_swapchain, int64_t now_ns) {
-        std::array<bool, 4> yields{};
+      constexpr uintptr_t feature = 0xA40;
+      struct WorkerPresents {
+        uint32_t yielded = 0;
+        bool wrong_thread = false;
+        bool wrong_endpoint = false;
+        bool unrelated_output = false;
+        bool exhausted_stays_retired = false;
+      };
+      const auto run_worker = [&](uint32_t generated, bool wrong_first = false, int64_t advance_ns = 0) {
+        WorkerPresents result;
+        const auto now_ns = rate::NowNs();
         std::thread worker([&] {
+          const auto thread = GetCurrentThreadId();
+          if (generated != 0) {
+            rate::ObserveNativeWorkerEvaluation(output, canonical, feature, thread, generated, now_ns);
+          }
+          std::thread unrelated([&] {
+            result.wrong_thread = rate::ConsumeNativeWorkerPresent(output, canonical, buffers[0], GetCurrentThreadId(), now_ns);
+          });
+          unrelated.join();
+          result.wrong_endpoint = rate::ConsumeNativeWorkerPresent(output, other_key, buffers[0], thread, now_ns);
+          result.unrelated_output = rate::ConsumeNativeWorkerPresent(independent, other_key, buffers[0], thread, now_ns);
           native::PresentStream stream;
-          stream.output = physical;
-          for (auto& yielded : yields) {
-            const bool owns = rate::NativeWorkerOwnsPresent(physical, physical_swapchain, GetCurrentThreadId(), now_ns);
-            yielded = native::YieldPresentToNativeFg(stream, owns);
+          stream.output = output;
+          for (uint32_t i = 0; i < 5; ++i) {
+            const auto backbuffer = buffers[(i + (wrong_first ? 1 : 0)) % buffers.size()];
+            const bool owns = rate::ConsumeNativeWorkerPresent(output, canonical, backbuffer, thread, now_ns + advance_ns);
+            if (native::YieldPresentToNativeFg(stream, owns)) {
+              ++result.yielded;
+            }
+          }
+          if (generated != 0) {
+            rate::ObserveNativeWorkerEvaluation(output, canonical, feature, thread, generated, now_ns);
+            result.exhausted_stays_retired = !rate::ConsumeNativeWorkerPresent(output, canonical, buffers[0], thread, now_ns);
           }
         });
         worker.join();
-        return static_cast<uint32_t>(std::ranges::count(yields, true));
+        return result;
       };
       const auto present = [&] {
         bool skip = false;
@@ -7171,37 +7200,52 @@ int RunNativePresentDecisionTest() {
 
       sdk_result = S_OK;
       handled = true;
-      Check(present() == S_OK, "native SDK accepts asynchronous output");
-      const auto after = rate::NowNs();
-      Check(worker_yields(output, canonical, after) == 4
-                && !rate::NativeWorkerOwnsPresent(output, canonical, GetCurrentThreadId(), after),
-            "one handled application Present protects all four worker Presents without lending its local ticket");
-      Check(worker_yields(independent, other_key, after) == 0 && worker_yields(output, other_key, after) == 0
-                && worker_yields(output, canonical, after + rate::Stream::STALE_NS + 1) == 0,
-            "foreign output, mismatched endpoint and stale ownership keep ordinary NR");
+      Check(present() == S_OK && run_worker(0).yielded == 0,
+            "a handled SDK call cannot alone suppress arbitrary worker Presents");
+      const auto batch = run_worker(3);
+      Check(batch.yielded == 4 && !batch.wrong_thread && !batch.wrong_endpoint && !batch.unrelated_output
+                && batch.exhausted_stays_retired,
+            "the native FG worker yields exactly its declared four Presents; the fifth and other producers do not yield");
+      Check(present() == S_OK && run_worker(3, true).yielded == 0,
+            "the first worker Present must match the SDK's captured backbuffer before rotation");
+      Check(present() == S_OK && run_worker(3, false, rate::Stream::STALE_NS + 1).yielded == 0,
+            "a stale receipt cannot authorize an output batch");
 
       handled = false;
-      Check(present() == S_OK && worker_yields(output, canonical, rate::NowNs()) == 0
-                && native::TakeNativePassthrough(identity, nullptr),
-            "SDK_FORWARD clears cross-thread ownership and keeps its exact raw ticket");
+      Check(present() == S_OK && run_worker(3).yielded == 0 && native::TakeNativePassthrough(identity, nullptr),
+            "SDK_FORWARD clears route admission and keeps its exact raw ticket");
       handled = true;
       Check(present() == S_OK, "native SDK can reacquire routing");
       sdk_result = E_FAIL;
-      Check(present() == E_FAIL && worker_yields(output, canonical, rate::NowNs()) == 0,
-            "a failed SDK decision revokes previous routing");
+      Check(present() == E_FAIL && run_worker(3).yielded == 0,
+            "a failed SDK decision revokes the earlier pending route");
+
+      const auto older = rate::BeginNativeOutputPresent(output);
+      const auto newer = rate::BeginNativeOutputPresent(output);
+      const auto sdk_tid = GetCurrentThreadId();
+      rate::ObserveNativePresent(output, true, rate::NowNs(), false, newer.binding, {},
+          {.call = newer.serial, .first_backbuffer = buffers[0], .sdk_thread = sdk_tid});
+      rate::ObserveNativePresent(output, true, rate::NowNs(), true, older.binding, {},
+          {.call = older.serial, .first_backbuffer = buffers[0], .sdk_thread = sdk_tid});
+      Check(run_worker(3).yielded == 0, "a late older SDK completion cannot revive a newer FORWARD");
 
       constexpr uint32_t viewport = 79;
       rate::BindNativeOutput(output, viewport);
       rate::ObserveNativeOptions(viewport, 1, 1, 4);
       sdk_result = S_OK;
-      Check(present() == S_OK && worker_yields(output, canonical, rate::NowNs()) == 4,
-            "a registered native binding can own subsequent worker Presents");
+      Check(present() == S_OK && run_worker(3).yielded == 4,
+            "native option binding does not prevent a new accepted worker batch");
+      Check(present() == S_OK, "a newer application batch is pending");
+      rate::ObserveNativeOptions(viewport, 1, 1, 3);
+      Check(run_worker(3).yielded == 0, "a mode or multiplier change withdraws the earlier admission");
+      Check(present() == S_OK && run_worker(2).yielded == 3,
+            "the next native Evaluate supplies the active batch length, not the old setting");
       rate::ObserveNativeOptions(viewport, 1, 0, 1);
-      Check(worker_yields(output, canonical, rate::NowNs()) == 0,
-            "explicit Off retires the earlier binding's ownership");
+      Check(present() == S_OK && run_worker(3).yielded == 0, "explicit Off does not admit additional worker batches");
       rate::RegisterPresentOutput(local_key, device, canonical, buffers);
-      Check(worker_yields(output, canonical, rate::NowNs()) == 0
-                && worker_yields(rate::MatchNativeSwapchain(canonical), canonical, rate::NowNs()) == 0,
+      Check(run_worker(3).yielded == 0
+                && !rate::ConsumeNativeWorkerPresent(rate::MatchNativeSwapchain(canonical), canonical, buffers[0],
+                    GetCurrentThreadId(), rate::NowNs()),
             "swapchain re-registration cannot reuse a previous owner's SDK receipt");
       rate::ReleaseNativeViewport(viewport);
       rate::DestroyPresentOutput(local_key);
