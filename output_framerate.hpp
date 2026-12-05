@@ -957,10 +957,11 @@ inline bool AcceptNativeWorkerEvaluation(const NativeWorkerEvaluation& evaluatio
   auto* output = internal::FindOutput(evaluation.output);
   if (output == nullptr) return false;
   auto& native = output->native;
-  if (evaluation.binding != native.generation || evaluation.call == 0 || native.sdk_in_flight > 1
+  const auto& request = native.present_request;
+  const bool ambiguous = native.sdk_in_flight != 0 && (native.sdk_in_flight != 1 || request.thread == 0);
+  if (evaluation.binding != native.generation || evaluation.call == 0 || ambiguous
       || source_serial <= native.worker_source_serial || !internal::OwnsBackBuffer(*output, worker_backbuffer)) return false;
   const auto& route = native.present_route;
-  const auto& request = native.present_request;
   const bool still_entered = evaluation.entered_sdk_present && native.sdk_in_flight == 1
       && evaluation.call == request.call && request.thread != 0 && request.thread != evaluation.thread
       && internal::Fresh(request.entered_ns, now_ns);

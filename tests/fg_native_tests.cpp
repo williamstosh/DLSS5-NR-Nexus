@@ -7351,6 +7351,17 @@ int RunNativePresentDecisionTest() {
         Check(ticket.entered_sdk_present && ticket.call == fresh.serial,
               "a fresh serial is available after overlapping requests all return");
         resolve(fresh, sdk_tid);
+
+        const auto prior = elect();
+        const auto first_overlapping = begin(sdk_tid);
+        const auto later_overlapping = begin(sdk_tid + 1);
+        rate::ObserveNativePresent(output, true, rate::NowNs(), false, first_overlapping.binding, std::nullopt,
+            {.call = first_overlapping.serial, .first_backbuffer = buffers[0], .sdk_thread = sdk_tid,
+             .registered_scope = true});
+        Check(prior.output == output
+                  && !rate::AcceptNativeWorkerEvaluation(prior, feature, ++worker_source, buffers[0], rate::NowNs()),
+              "an older settled worker cannot settle inside the still ambiguous later SDK request");
+        resolve(later_overlapping, sdk_tid + 1);
       }
 
       constexpr uint32_t cold_viewport = 78;
