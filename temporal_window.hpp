@@ -218,6 +218,18 @@ inline bool CanEstimateStandaloneFrame(const PresentStream& stream, const void* 
   });
 }
 
+inline void RememberOrderedDx11GuideSource(PresentStream& stream, const PresentGuideSet* capture,
+                                          uint64_t epoch, uint64_t sequence) {
+  const auto& delivery = stream.standalone_guides;
+  if (capture == nullptr || !capture->dx11_ordered_sr_output || !delivery.HasGuides(epoch, sequence)) return;
+  if ((capture->dx11_ordered_motion && delivery.guides.motion_ready
+       && delivery.motion_source == temporal_backend::MotionSourceDx12::NATIVE)
+      || (capture->dx11_ordered_depth && delivery.guides.depth_ready && delivery.native_depth
+          && delivery.native_depth_source != 0 && delivery.native_depth_source == capture->native_depth_source)) {
+    stream.dx11_ordered_sr_primary = capture->sr_source;
+  }
+}
+
 inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSource& captured, void* raw) noexcept {
   const auto& request = *static_cast<const PreEffectsXeFGDx11Attempt*>(raw);
   GuardHook([&] {
@@ -337,17 +349,13 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
               submitted = submit();
             });
             if (SUCCEEDED(status) && submitted) {
-              if (native_guides->dx11_ordered_sr_output
-                  && (stream.standalone_guides.motion_source == temporal_backend::MotionSourceDx12::NATIVE
-                      || stream.standalone_guides.native_depth)) {
-                stream.dx11_ordered_sr_primary = native_guides->sr_source;
-              }
               if (stream.standalone_guides.motion_source == temporal_backend::MotionSourceDx12::NATIVE) {
                 stream.standalone_guides.native_motion_source = native_guides->native_motion_source;
               }
               if (stream.standalone_guides.native_depth) {
                 stream.standalone_guides.native_depth_source = native_guides->native_depth_source;
               }
+              RememberOrderedDx11GuideSource(stream, native_guides, request.epoch, request.sequence);
             } else if (FAILED(status)) {
               stream.standalone_guides = {};
             }
@@ -426,6 +434,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
             stream.standalone_guides.native_depth_convention_known =
                 native_depth_known || stream.standalone_camera.has_value();
           }
+          RememberOrderedDx11GuideSource(stream, native_guides, request.epoch, request.sequence);
           PublishStandaloneStreamlineCamera(stream, explicit_camera, stream.standalone_guides,
                                            native_guides, request.epoch, request.sequence);
         }
