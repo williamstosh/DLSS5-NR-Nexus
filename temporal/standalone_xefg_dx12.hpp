@@ -706,6 +706,7 @@ class Window {
     capacity.format_query_result = result;
     if (result < 0) return result;
     const auto format_max_interpolations = properties_.maxSupportedInterpolations;
+    const auto device_format_max = std::min(device_max_interpolations, format_max_interpolations);
     capacity.format_max = format_max_interpolations;
     const bool exceeds_format = info.maximum_interpolations > format_max_interpolations;
     if (format_max_interpolations == 0 || (exceeds_format && !cold_managed_multiframe)) {
@@ -723,6 +724,12 @@ class Window {
         physical_output_ = (info.retained_output != nullptr ? info.retained_output
             : std::make_shared<standalone_xefg_output::PhysicalOutput>(info.managed_handoff));
         max_paced_interpolations_ = (staged_multiframe ? info.settings.interpolations : 1);
+        // A staged receiver can serve any supported count in the loaded profile.
+        // The SDK's initialization readback still limits in-place settings.
+        if (const auto profile_capacity = compatibility::CapacityFor(info.settings.interpolations);
+            staged_multiframe && runtime_->compatibility_capacity == profile_capacity) {
+          max_paced_interpolations_ = std::max(max_paced_interpolations_, std::min(device_format_max, profile_capacity));
+        }
         output_timing_ = std::make_shared<standalone_xefg_output::Timing>(
             queue_.Get(), physical_output_, true, max_paced_interpolations_, info.bridge_copy_order, info.pace_output);
         if (output_timing_->Available()) {
@@ -794,7 +801,6 @@ class Window {
     }
     result = SetEnabledLocked(false);
     if (result < 0) return result;
-    const auto device_format_max = std::min(device_max_interpolations, format_max_interpolations);
     settings_.SetBounds(device_format_max, initialization_.maxInterpolatedFrames, properties_.maxSupportedInterpolations);
     const auto usable_max = settings_.status.initialized_max_interpolations;
     if (usable_max == 0) return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;

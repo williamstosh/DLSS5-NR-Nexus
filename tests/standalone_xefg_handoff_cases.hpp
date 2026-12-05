@@ -38,7 +38,7 @@ enum class OldCallbacks {
 };
 enum class TailDelivery { SHORT, MISSING, NONBLOCKING, ACTIVE_SWITCH };
 enum class PendingInterpolation { PRODUCER_FENCE, PHYSICAL_BACKPRESSURE };
-enum class ColdCapacity { EXACT, DEVICE_LIMIT, FORMAT_LIMIT, READBACK_LIMIT };
+enum class ColdCapacity { EXACT, DEVICE_LIMIT, FORMAT_LIMIT, READBACK_LIMIT, SHARED_PROFILE };
 constexpr UINT BASE_ACKNOWLEDGEMENT_INTERPOLATIONS = 2;
 
 template <typename Predicate>
@@ -109,7 +109,9 @@ struct Fixture : cases::Mock {
   std::atomic_bool old_wait_enqueued{false};
   std::atomic_uint32_t presented{0}, creations{0}, initializations{0}, requested{1};
   std::optional<UINT> readback_max_interpolations;
+  std::atomic_uint32_t context_creations{0};
   UINT app_sources = 0, app_submissions = 0, accepted_app_submissions = 0;
+  bool unpaced_staged_receiver = false;
   bool simulate_interpolation = false;
   bool warmed_from_base = false;
   bool scheduled_interpolation = false;
@@ -145,6 +147,10 @@ struct Fixture : cases::Mock {
   void* owner = nullptr;
 
   static Fixture& Get(Com* object) { return *static_cast<Fixture*>(object->mock); }
+
+  UINT InterpolationMarker(UINT source, UINT position) const {
+    return (unpaced_staged_receiver ? 128 + 4 * source + position : INTERPOLATION_MARKER + position);
+  }
 
   bool UsesConfiguredCallbacks() const {
     return old_callbacks == OldCallbacks::CONFIGURED_GROUP || old_callbacks == OldCallbacks::BASE_ACKNOWLEDGEMENT
@@ -413,7 +419,8 @@ struct Fixture : cases::Mock {
           }
           const auto slot = (defer_tail ? (first_slot + position) % static_cast<UINT>(fixture.backbuffers.size())
                                        : fixture.sdk_chain->GetCurrentBackBufferIndex());
-          const auto marker = (is_base ? fixture.app_sources : INTERPOLATION_MARKER + (configured_callbacks ? position : 0));
+          const auto phase = (configured_callbacks ? position : 0);
+          const auto marker = (is_base ? fixture.app_sources : fixture.InterpolationMarker(fixture.app_sources, phase));
           if (const auto result = paint(slot, marker); FAILED(result)) return result;
           if (defer_tail && position != 0) continue;
           if (const auto result = fixture.AdmitTagged(is_base ? base : interpolation, interval, flags); result != S_OK) {
@@ -477,6 +484,7 @@ struct Fixture : cases::Mock {
     });
     sdk_proxy.Set(36, +[](Com* object) -> UINT { return Get(object).sdk_chain->GetCurrentBackBufferIndex(); });
     runtime->xefgSwapChainD3D12CreateContext = +[](ID3D12Device*, xefg_swapchain_handle_t* out) {
+      ++active->context_creations;
       active->initialization = {};
       *out = reinterpret_cast<xefg_swapchain_handle_t>(static_cast<Mock*>(active));
       return XEFG_SWAPCHAIN_RESULT_SUCCESS;
@@ -499,8 +507,11 @@ struct Fixture : cases::Mock {
           auto& fixture = *active;
           fixture.generation_queue = input_queue;
           fixture.initialization = *init;
-          fixture.initialization.maxInterpolatedFrames = std::min(init->maxInterpolatedFrames,
-              fixture.readback_max_interpolations.value_or(init->maxInterpolatedFrames));
+          fixture.initialized_interpolations.push_back(init->maxInterpolatedFrames);
+          const auto readback = fixture.readback_max_interpolations.value_or(init->maxInterpolatedFrames);
+          // The shared profile can make SDK readback exceed the submitted frame count.
+          fixture.initialization.maxInterpolatedFrames = (fixture.unpaced_staged_receiver
+              ? readback : std::min(init->maxInterpolatedFrames, readback));
           fixture.sdk_interpolations = fixture.initialization.maxInterpolatedFrames;
           ++fixture.initializations;
           ComPtr<IDXGISwapChain1> chain;
@@ -589,7 +600,54 @@ struct Fixture : cases::Mock {
           inputs->motion.state = D3D12_RESOURCE_STATE_COMMON;
           inputs->depth.state = D3D12_RESOURCE_STATE_COMMON;
          }, .settings = {.interpolations = requested}, .create_paced_output = &CreatePhysical,
-         .select_base = &Select, .select_base_with_flags = &SelectWithFlags};
+         .pace_output = !active->unpaced_staged_receiver, .select_base = &Select, .select_base_with_flags = &SelectWithFlags};
+    if (active->unpaced_staged_receiver) {
+      // Injecting a mock runtime bypasses NVIDIA detection in adapter::Create.
+      // Start at the resulting managed configuration and keep its real frontend routes.
+      namespace staged = renodx::addons::dlss5::temporal_backend::standalone_xefg_output;
+      auto managed = std::make_unique<adapter::Owner>();
+      managed->options = options;
+      managed->handoff = std::make_unique<adapter::Handoff>();
+      auto& handoff = *managed->handoff;
+      handoff.factory = active->factory;
+      handoff.reload_compatibility = true;
+      constexpr D3D12_COMMAND_QUEUE_DESC fg_queue_desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+      if (FAILED(active->graphics_device->CreateCommandQueue(&fg_queue_desc, IID_PPV_ARGS(&handoff.fg_queue)))) {
+        return backend::WindowResult::FAILED;
+      }
+      handoff.setup = {.runtime = active->runtime, .queue = handoff.fg_queue.Get(),
+                       .factory = handoff.factory.Get(), .window = info->window, .description = *info->description,
+                       .color_space = info->color_space, .maximum_interpolations = requested,
+                       .inverted_depth = options.inverted_depth, .ui_mode = options.ui_mode,
+                       .observe_base = &adapter::ObserveBase, .observer_context = managed.get(),
+                       .settings = options.settings, .create_paced_output = &CreatePhysical,
+                       .pace_output = options.pace_output, .managed_handoff = true, .application_queue = info->queue};
+      if (adapter::InitializeWindow(managed->window.get(), handoff.setup, nullptr, nullptr) < 0) {
+        return backend::WindowResult::FAILED;
+      }
+      handoff.setup.retained_output = managed->window->RetainPhysicalOutput();
+      const auto& physical = handoff.setup.retained_output;
+      if (physical == nullptr) return backend::WindowResult::FAILED;
+
+      const auto timing = std::make_shared<staged::Timing>(info->queue, physical, false);
+      ComPtr<IDXGISwapChain1> base;
+      if (staged::SwapChain::Wrap(physical->Chain(), handoff.factory.Get(), info->queue,
+                                physical->DisplayQueue(), timing.get(), &base) != S_OK) {
+        return backend::WindowResult::FAILED;
+      }
+      handoff.base = static_cast<staged::SwapChain*>(base.Get());
+      const backend::XeFGHandoffDx12 routes{.select_base = options.select_base, .output_control = &adapter::OutputControl};
+      if (FAILED(base->SetPrivateData(backend::XEFG_SELECT_BASE_DXGI, sizeof(routes), &routes))
+          || FAILED(base->SetPrivateData(backend::XEFG_SELECT_BASE_WITH_FLAGS_DXGI,
+                                        sizeof(options.select_base_with_flags), &options.select_base_with_flags))) {
+        return backend::WindowResult::FAILED;
+      }
+      *chain = handoff.base.Get();
+      (*chain)->AddRef();
+      *owner = active->owner = managed.release();
+      return backend::WindowResult::READY;
+    }
+
     const auto result = adapter::Create(info, options, owner, chain, nullptr, nullptr, active->runtime);
     active->owner = *owner;
     return result;
@@ -628,7 +686,13 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   } else if (base_acknowledgement || confirmed_tail) {
     fixture.requested = BASE_ACKNOWLEDGEMENT_INTERPOLATIONS;
   }
-  if (cold_capacity == ColdCapacity::DEVICE_LIMIT) {
+  if (cold_capacity == ColdCapacity::SHARED_PROFILE) {
+    fixture.unpaced_staged_receiver = true;
+    fixture.requested = 2;
+    fixture.runtime->compatibility_capacity = 3;
+    fixture.format_max_interpolations = 3;
+    fixture.readback_max_interpolations = 3;
+  } else if (cold_capacity == ColdCapacity::DEVICE_LIMIT) {
     fixture.requested = 5;
   } else if (cold_capacity == ColdCapacity::FORMAT_LIMIT) {
     fixture.requested = 5;
@@ -643,7 +707,9 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
        .BufferCount = (confirmed_tail ? 4u : fixture.backpressure_old_interpolation ? 2u : 3u),
       .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
   if (!check(SUCCEEDED(fixture.InitializeFixture(description)), "WARP queues and physical receiver initialize")) return 1;
-  if (cold_capacity == ColdCapacity::DEVICE_LIMIT) {
+  if (cold_capacity == ColdCapacity::SHARED_PROFILE) {
+    fixture.max_supported_interpolations = 3;
+  } else if (cold_capacity == ColdCapacity::DEVICE_LIMIT) {
     fixture.max_supported_interpolations = 4;
   }
   constexpr backend::WindowFunctionsDx12 functions{.create = &Fixture::Create,
@@ -718,7 +784,8 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
       for (UINT position = 0; position <= interpolations; ++position) {
         const UINT index = first + position;
         const auto expected_output = (position == interpolations ? base : interpolation);
-        const auto expected_marker = (position == interpolations ? base_marker : Fixture::INTERPOLATION_MARKER + position);
+        const auto expected_marker = (position == interpolations
+            ? base_marker : fixture.InterpolationMarker(base_marker, position));
         const auto actual_output = fixture.physical_outputs[index];
         const auto actual_marker = markers[index * Fixture::MARKER_STRIDE];
         if (actual_output != expected_output || actual_marker != expected_marker) {
@@ -910,6 +977,60 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
             && (snapshots == 0 || Await([&] { return receiver->HasWholeGroupCapacity(snapshots); }))
             && !receiver->HasWholeGroupCapacity(snapshots + 1);
       };
+      if (cold_capacity == ColdCapacity::SHARED_PROFILE) {
+        constexpr UINT receiver_capacity = 3;
+        constexpr UINT snapshots = 3 * (receiver_capacity + 1);
+        auto* receiver = owner->window->StagedPresenter();
+        auto* sdk_chain = fixture.sdk_chain.Get();
+        const auto same_writer = [&] {
+          return !owner->handoff->base_active && owner->window != nullptr
+              && owner->window->StagedPresenter() == receiver && owner->window->RetainPhysicalOutput() == physical
+              && fixture.sdk_chain.Get() == sdk_chain && fixture.context_creations == 1
+              && fixture.initializations == 1 && fixture.creations == 1;
+        };
+        const auto cold = owner->window->ReadSettings();
+        if (!check(fixture.initialized_interpolations == std::vector{2u}
+                       && fixture.initialization.maxInterpolatedFrames == receiver_capacity
+                       && cold.initialized_max_interpolations == receiver_capacity && cold.requested.interpolations == 2
+                       && cold.applied_interpolations == 2 && fixture.sdk_interpolations == 2
+                       && fixture.interpolation_requests == std::vector{2u},
+                   "shared capacity: init submits two I, SDK reports three, and the cold setter selects two")) return 1;
+        if (!check(receiver != nullptr && same_writer() && cold.managed_receiver_interpolations == receiver_capacity,
+                   "shared capacity: cold 3x reserves receiver space for three I")) {
+          std::printf("shared capacity: cold receiver=%u, expected=%u\n",
+                      cold.managed_receiver_interpolations, receiver_capacity);
+          return 1;
+        }
+        if (!check(cold.device_max_interpolations == receiver_capacity
+                       && receiver->HasWholeGroupCapacity(snapshots) && !receiver->HasWholeGroupCapacity(snapshots + 1),
+                   "shared capacity: the SDK and receiver both hold a complete 4x group")) return 1;
+
+        for (const UINT interpolations : std::array{2u, 3u, 2u}) {
+          if (!check(Await([&] { return receiver->HasWholeGroupCapacity(snapshots); }),
+                     "shared capacity: the prior source groups release their snapshots before the next setting")) return 1;
+          fixture.requested = interpolations;
+          if (!check(present(1) == S_OK && same_writer() && fixture.warmed_from_base
+                         && !fixture.scheduled_interpolation && fixture.status.framesPresented == 1
+                         && verify_group(0, Output::BASE),
+                     "shared capacity: each setting warms with exactly one source B on the original chain")) return 1;
+          const auto settings = adapter::QueryDiagnostics(owner).settings;
+          if (!check(settings.interpolation_state == sdk::SettingState::APPLIED
+                         && settings.requested.interpolations == interpolations
+                         && settings.applied_interpolations == interpolations && fixture.sdk_interpolations == interpolations
+                         && settings.managed_receiver_interpolations == receiver_capacity,
+                     "shared capacity: the requested count applies on the existing SDK context")) return 1;
+          for (UINT group = 0; group < 2; ++group) {
+            if (!check(present(1) == S_OK && same_writer() && fixture.scheduled_interpolation
+                           && fixture.status.framesPresented == interpolations + 1
+                           && verify_group(interpolations, Output::NEW_SDK_BASE),
+                       "shared capacity: each source delivers its own marked I and B in order")) return 1;
+          }
+        }
+        return check(fixture.interpolation_requests == std::vector{2u, 3u, 2u}
+                         && fixture.app_sources == 9 && fixture.app_submissions == 9
+                         && fixture.accepted_app_submissions == 9 && output_count == 23 && fixture.presented.load() == output_count,
+                     "shared capacity: one context receives the three selections and every source B once") ? 0 : 1;
+      }
       // A nonzero sync interval keeps deadline decisions out of this capacity
       // test while still taking the real SDK confirmation and staged copy path.
       const auto reject_capacity = [&](UINT interpolations, UINT initialization_count) {
@@ -2038,6 +2159,8 @@ inline int Run() {
   const int hot_multiplier = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP);
   const int in_place_multiplier = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
                                          PendingInterpolation::PRODUCER_FENCE, ColdCapacity::EXACT, true);
+  const int shared_cold_capacity = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
+                                          PendingInterpolation::PRODUCER_FENCE, ColdCapacity::SHARED_PROFILE);
   const auto confirmed_tail = [](TailDelivery tail) {
     return RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIRMED_ASYNC_TAIL, false,
                    PendingInterpolation::PRODUCER_FENCE, ColdCapacity::EXACT, false, tail) == 0;
@@ -2088,6 +2211,9 @@ inline int Run() {
   if (in_place_multiplier == 0) {
     std::puts("PASS staged DX12 in-place 4x to 3x and back evidence=WARP+MOCK");
   }
+  if (shared_cold_capacity == 0) {
+    std::puts("PASS staged DX12 unpaced shared capacity 3x to 4x and back evidence=WARP+MOCK");
+  }
   if (base_acknowledgement == 0) {
     std::puts("PASS staged DX12 per-base physical acknowledgement evidence=WARP+MOCK");
   }
@@ -2097,7 +2223,8 @@ inline int Run() {
   return (capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
           && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0
           && snapshot_saturation_6x == 0 && hot_multiplier == 0 && base_acknowledgement == 0 && paced_3x == 0 && paced_4x == 0
-          && in_place_multiplier == 0 && snapshot_deadline == 0 && early_guides == 0 && dx11_copy_order && cold_capacity
+          && in_place_multiplier == 0 && shared_cold_capacity == 0 && snapshot_deadline == 0
+          && early_guides == 0 && dx11_copy_order && cold_capacity
           && short_tail && missing_tail && nonblocking_tail && active_switch_with_tail ? 0 : 1);
 }
 }  // namespace standalone_xefg_handoff_cases
