@@ -4,8 +4,10 @@
 #include <windows.h>
 #include <include/reshade.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 
 #include <ffx_api/ffx_framegeneration.h>
@@ -28,6 +30,22 @@ void DestroyVendor(void*) noexcept { ++vendor_destroys; }
 uint32_t ConfigureStock(void**, const opti::internal::Header*) {
   ++native_stock_calls;
   return pending_stock != nullptr && pending_stock->effect_revoked.load() ? 0u : 23u;
+}
+
+struct PrepareForwarding {
+  void** context = nullptr;
+  const opti::internal::Header* description = nullptr;
+  std::array<unsigned char, sizeof(ffxDispatchDescFrameGenerationPrepare)> bytes{};
+  uint32_t calls = 0;
+  uint32_t result = 0;
+} prepare_forwarding;
+
+uint32_t DispatchStock(void** context, const opti::internal::Header* description) {
+  ++prepare_forwarding.calls;
+  prepare_forwarding.context = context;
+  prepare_forwarding.description = description;
+  std::memcpy(prepare_forwarding.bytes.data(), description, prepare_forwarding.bytes.size());
+  return prepare_forwarding.result;
 }
 
 uint32_t QueryInput(void**, opti::internal::Header* header) {
@@ -209,6 +227,55 @@ int wmain(int count, wchar_t** arguments) {
   pending_stock = nullptr;
   stock.reset();
   if (native_stock_calls != 1 || local_releases != 1 || vendor_destroys != 0) return 40;
+  opti::internal::state.real[3] = reinterpret_cast<void*>(&DispatchStock);
+  const auto [effect_entry, inserted] = opti::internal::observed_effects.try_emplace(
+      handle, opti::internal::EffectBinding{.lifetime = 7,
+                                           .device = window_a.device,
+                                           .swapchain = window_a.swapchain,
+                                           .configured_frame = 52,
+                                           .last_prepare = 50});
+  auto& effect = effect_entry->second;
+  if (!inserted) return 55;
+  char native_depth = 0, native_motion = 0;
+  const auto forward_prepare = [&](uint64_t frame_id, bool has_motion, uint32_t result) {
+    const ffxDispatchDescFrameGenerationPrepare prepare{
+        .header = {.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE},
+        .frameID = frame_id,
+        .renderSize = {640, 360},
+        .motionVectorScale = {640.f, 360.f},
+        .frameTimeDelta = 16.67f,
+        .depth = {.resource = &native_depth},
+        .motionVectors = {.resource = (has_motion ? &native_motion : nullptr)}};
+    decltype(prepare_forwarding.bytes) original;
+    std::memcpy(original.data(), &prepare, original.size());
+    prepare_forwarding = {.result = result};
+    const auto* description = reinterpret_cast<const opti::internal::Header*>(&prepare.header);
+    return opti::internal::ObserveDispatch(&handle, description) == result
+           && prepare_forwarding.calls == 1 && prepare_forwarding.context == &handle
+           && prepare_forwarding.description == description
+           && prepare_forwarding.bytes == original
+           && std::memcmp(original.data(), &prepare, sizeof(prepare)) == 0;
+  };
+  // A late native Prepare is still forwarded, but must not spend the current
+  // Configure ticket or make missing guides a request for Nexus data.
+  if (!forward_prepare(51, false, 23) || effect.configured_frame != 52
+      || effect.last_prepare != 50 || opti::Ready(stock_ready)) return 48;
+  if (!forward_prepare(52, true, 0) || effect.configured_frame || effect.last_prepare != 52) return 49;
+  if (!forward_prepare(52, false, 0) || effect.configured_frame || effect.last_prepare != 52) return 50;
+
+  effect.configured_frame = 53;
+  if (!forward_prepare(54, true, 0) || effect.configured_frame || effect.last_prepare != 54) return 51;
+  effect.configured_frame = 54;
+  if (effect.BeginPrepare(54) != 0 || effect.configured_frame) return 52;
+
+  // The stock zero-ID reset still clears the ticket and allows a new sequence.
+  effect.configured_frame = 55;
+  if (!forward_prepare(0, false, 0) || effect.configured_frame || effect.last_prepare != 0) return 53;
+  effect.configured_frame = 1;
+  if (effect.BeginPrepare(1) != window_a.swapchain || effect.BeginPrepare(1) != 0) return 56;
+  opti::internal::observed_effects.erase(handle);
+  if (opti::internal::state.owner != nullptr || vendor_destroys != 0 || local_releases != 1) return 54;
+
   static struct FenceMock final : ID3D12Fence {
     uint64_t completed = 2;
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
@@ -302,6 +369,6 @@ int wmain(int count, wchar_t** arguments) {
 #else
   constexpr uint32_t dev = 0;
 #endif
-  std::cout << "PASS temporal opti ffx evidence=CPU+MOCK cases=42 dev=" << dev << '\n';
+  std::cout << "PASS temporal opti ffx evidence=CPU+MOCK cases=51 dev=" << dev << '\n';
   return 0;
 }
