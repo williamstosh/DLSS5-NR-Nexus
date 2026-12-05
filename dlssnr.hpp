@@ -34727,8 +34727,7 @@ inline void DrawSectionHookPoint(const ui::PanelText& text, reshade::api::effect
       "  Render: on the game's image before DLSS upscales it, against the"
       " game's own depth and motion (Ray Reconstruction keeps Upscaled: its"
       " input is still noisy).  Present: on the finished frame the game"
-      " presents, after its own post-processing and HUD, before ReShade's"
-      " effects.",
+      " presents, after its own post-processing and HUD.",
       ui::text::kHookTips, kHookValues);
   const auto plan = RequestedStagePlan();
   if (!plan.valid || plan.requested[0] != plan.effective[0]) {
