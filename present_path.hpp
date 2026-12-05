@@ -7840,6 +7840,7 @@ inline void RunPresentPath(
   target.temporal_native_depth = guides != nullptr && native_depth_present;
   target.temporal_native_depth_source = (guides != nullptr ? guides->native_depth_source : 0);
   std::shared_ptr<const StreamlineCameraFrame> dx11_camera;
+  uintptr_t dx11_camera_motion = 0, dx11_camera_depth = 0;
   if (d3d11 && target.temporal_xefg_camera && target.temporal_native_motion) {
     const auto* actual_guides = SelectStandaloneNativeGuides(stream, back11,
         renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(queue->get_native())), true);
@@ -7857,6 +7858,8 @@ inline void RunPresentPath(
           && created->second.declared_output_height == back_height) {
         target.temporal_native_jitter_uv =
             std::array{contract.jitter_x / contract.input_width, contract.jitter_y / contract.input_height};
+        dx11_camera_motion = actual_guides->native_motion_source;
+        dx11_camera_depth = actual_guides->native_depth_source;
         dx11_camera = StandaloneStreamlineCamera11(stream, actual_guides);
       }
     }
@@ -7980,6 +7983,11 @@ inline void RunPresentPath(
 #endif
     if (target.temporal_delivery != nullptr) {
       target.temporal_delivery->edited = written_color.pass_count != 0;
+      if (target.temporal_native_current && target.temporal_native_motion && target.temporal_native_depth
+          && target.temporal_native_jitter_uv) {
+        target.temporal_delivery->StampDx11NativePair(serial, dx11_camera_motion, dx11_camera_depth,
+            target.temporal_source_generation, target.temporal_source_sequence);
+      }
       PublishStandaloneStreamlineCamera(stream, dx11_camera, *target.temporal_delivery, guides,
                                        target.temporal_source_generation, target.temporal_source_sequence);
     }

@@ -476,6 +476,7 @@ struct Delivery {
   bool native_depth = false;
   bool native_depth_inverted = true;
   bool native_depth_convention_known = false;
+  uint64_t dx11_native_pair_capture = 0;
   uintptr_t native_motion_source = 0;
   uintptr_t native_depth_source = 0;
   bool reset = false;
@@ -495,6 +496,17 @@ struct Delivery {
   bool HasGuides(uint64_t generation, uint64_t sequence) const {
     return fence != nullptr && value != 0 && guides.source_generation == generation
            && guides.source_sequence == sequence;
+  }
+
+  bool StampDx11NativePair(uint64_t capture, uintptr_t motion, uintptr_t depth,
+                           uint64_t generation, uint64_t sequence) {
+    if (capture == 0 || motion == 0 || depth == 0 || !HasGuides(generation, sequence)
+        || motion_source != MotionSourceDx12::NATIVE || !native_depth || !native_depth_convention_known
+        || native_depth_source != depth || !guides.motion_ready || !guides.depth_ready
+        || guides.motion == nullptr || guides.depth == nullptr) return false;
+    dx11_native_pair_capture = capture;
+    native_motion_source = motion;
+    return true;
   }
 
   DepthCoverage ReadDepthCoverage() const {

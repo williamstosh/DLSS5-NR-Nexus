@@ -387,14 +387,26 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
             std::span{reinterpret_cast<const std::byte*>(__bridge_motion.data()), __bridge_motion.size()});
       }
       auto* native_depth11 = (motion_only ? nullptr : reinterpret_cast<ID3D11Texture2D*>(observed->surface.depth_resource));
+      const auto native_depth_identity = StandaloneDepthIdentity(reinterpret_cast<uint64_t>(native_depth11));
+      const bool native_depth_known = native_depth11 != nullptr && native_guides != nullptr
+          && (!ordered || native_guides->dx11_ordered_depth) && native_guides->native_depth_source == native_depth_identity;
+      // Compare the frozen SR copies, not two reads of a live DSV that can
+      // name the same texture before and after another draw changes it.
+      const bool same_native_pair = native_depth_known && native_guides->dx11_full_sr_output
+          && native_motion11 != nullptr && native_guides->depth11 != nullptr
+          && native_guides->native_motion_source != 0
+          && native_guides->contract.has_jitter
+          && std::isfinite(native_guides->contract.jitter_x) && std::isfinite(native_guides->contract.jitter_y)
+          && observed->surface.viewport == temporal_backend::standalone_camera_source::Viewport{
+                 static_cast<float>(native_guides->contract.depth_x), static_cast<float>(native_guides->contract.depth_y),
+                 static_cast<float>(native_guides->contract.input_width),
+                 static_cast<float>(native_guides->contract.input_height), 0.f, 1.f};
       auto guides = stream.standalone_depth11->Capture(bridge.device11_base, bridge.context_native,
-          bridge.device12, captured.queue, native_depth11, request.epoch, request.sequence, native_motion11,
+          bridge.device12, captured.queue, same_native_pair ? native_guides->depth11 : native_depth11,
+          request.epoch, request.sequence, native_motion11,
           /*keep_motion_on_invalid_depth=*/explicit_camera != nullptr);
       if (guides) {
         auto* native_motion = guides.Motion12();
-        const auto native_depth_identity = StandaloneDepthIdentity(reinterpret_cast<uint64_t>(native_depth11));
-        const bool native_depth_known = native_depth11 != nullptr && native_guides != nullptr
-            && (!ordered || native_guides->dx11_ordered_depth) && native_guides->native_depth_source == native_depth_identity;
         const auto result = guides.SubmitRead([&](ID3D12Resource* resource) {
           if (resource != nullptr) {
             frame.native_depth = resource;
@@ -410,7 +422,11 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
             frame.depth_view_offset_x = viewport.x / static_cast<float>(extent.Width);
             frame.depth_view_offset_y = viewport.y / static_cast<float>(extent.Height);
           }
-          if (explicit_camera && native_guides->contract.input_width != 0 && native_guides->contract.input_height != 0) {
+          if (same_native_pair) {
+            frame.native_jitter_known = true;
+            frame.native_jitter_u = native_guides->contract.jitter_x / native_guides->contract.input_width;
+            frame.native_jitter_v = native_guides->contract.jitter_y / native_guides->contract.input_height;
+          } else if (explicit_camera && native_guides->contract.input_width != 0 && native_guides->contract.input_height != 0) {
             frame.native_jitter_known = true;
             frame.native_jitter_u = explicit_camera->constants->jitter_x / native_guides->contract.input_width;
             frame.native_jitter_v = explicit_camera->constants->jitter_y / native_guides->contract.input_height;
@@ -435,6 +451,10 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
             stream.standalone_guides.native_depth_source = native_depth_identity;
             stream.standalone_guides.native_depth_convention_known =
                 native_depth_known || stream.standalone_camera.has_value();
+          }
+          if (same_native_pair) {
+            stream.standalone_guides.StampDx11NativePair(native_guides->serial,
+                native_guides->native_motion_source, native_depth_identity, request.epoch, request.sequence);
           }
           RememberOrderedDx11GuideSource(stream, native_guides, request.epoch, request.sequence);
           PublishStandaloneStreamlineCamera(stream, explicit_camera, stream.standalone_guides,
@@ -1760,7 +1780,11 @@ inline bool PrepareIndependentWindow(
       && early_delivery.HasGuides(stream.temporal_epoch, sequence)
       && (early_delivery.motion_source == temporal_backend::MotionSourceDx12::NATIVE || early_delivery.native_depth)
       && delivery->motion_source != temporal_backend::MotionSourceDx12::NATIVE && !delivery->native_depth;
-  const bool equivalent_early_native = standalone_xefg && early_source_matches
+  const auto& explicit_delivery = stream.standalone_explicit_camera;
+  const bool explicit_late_camera = explicit_delivery.camera && explicit_delivery.camera->confirmed
+      && explicit_delivery.frame == temporal_backend::standalone_xefg_camera::FrameId{stream.temporal_epoch, sequence}
+      && explicit_delivery.fence == delivery->fence.Get() && explicit_delivery.value == delivery->value;
+  const bool equivalent_early_native = standalone_xefg && early_source_matches && !explicit_late_camera
       && early_delivery.HasGuides(stream.temporal_epoch, sequence)
       && delivery->HasGuides(stream.temporal_epoch, sequence)
       && early_delivery.motion_source == temporal_backend::MotionSourceDx12::NATIVE
@@ -1768,6 +1792,8 @@ inline bool PrepareIndependentWindow(
       && early_delivery.native_depth && delivery->native_depth
       && early_delivery.native_depth_convention_known && delivery->native_depth_convention_known
       && early_delivery.native_depth_inverted == delivery->native_depth_inverted
+      && early_delivery.dx11_native_pair_capture != 0
+      && early_delivery.dx11_native_pair_capture == delivery->dx11_native_pair_capture
       && early_delivery.native_motion_source != 0
       && early_delivery.native_motion_source == delivery->native_motion_source
       && early_delivery.native_depth_source != 0
