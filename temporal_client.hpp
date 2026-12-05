@@ -62,6 +62,7 @@ struct Module {
   QueryAmdFlowCompletionDx12Fn query_amd_flow_completion = nullptr;
   QueryAmdFlowLocalCompletionV1Dx12Fn query_amd_flow_local_completion = nullptr;
   CommitDx12Fn commit = nullptr;
+  CommitDx12Fn commit_camera = nullptr;
   EnableCameraDx12Fn enable_camera = nullptr;
   EnableCameraWithDeviceIdentityDx12Fn enable_camera_with_device_identity = nullptr;
   EnableCameraWithDepthDomainDx12Fn enable_camera_with_depth_domain = nullptr;
@@ -179,6 +180,7 @@ inline void Load() {
   candidate->read_camera_with_device_depth = reinterpret_cast<ReadCameraWithDeviceDepthDx12Fn>(
       symbol("NexusTemporalReadCameraWithDeviceDepthDx12"));
   candidate->read_camera_samples = reinterpret_cast<ReadCameraSamplesDx12Fn>(symbol("NexusTemporalReadCameraSamplesDx12"));
+  candidate->commit_camera = reinterpret_cast<CommitDx12Fn>(symbol("NexusTemporalCommitCameraDx12"));
   candidate->stage_nvof = reinterpret_cast<StageNvofDx12Fn>(symbol("NexusTemporalStageNvofDx12"));
   candidate->stage_nvof_tuned = reinterpret_cast<StageNvofTunedDx12Fn>(symbol("NexusTemporalStageNvofTunedDx12"));
   candidate->stage_nvof_analysis = reinterpret_cast<StageNvofWithAnalysisDx12Fn>(symbol("NexusTemporalStageNvofWithAnalysisDx12"));
@@ -539,6 +541,7 @@ struct GuideSubmission {
   Microsoft::WRL::ComPtr<ID3D12Fence> fence;
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> depth_queue;
   Microsoft::WRL::ComPtr<ID3D12Fence> packed_depth_fence;
+  Microsoft::WRL::ComPtr<ID3D12Fence> camera_fence;
   bool tried_depth_queue = false;
   struct Slot {
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
@@ -739,7 +742,8 @@ struct GuideSubmission {
               const Shader* camera = nullptr, const SceneEditDx12* edit = nullptr,
               AmdAnalysisSettings amd_settings = {}, const Shader* camera_depth_domain = nullptr,
               ReadPoint* read_point = nullptr, bool standalone_estimate = false, bool split_estimated_depth = false,
-              std::optional<DepthPolicy> depth_policy = std::nullopt, bool snapshot_for_xefg = false) {
+              std::optional<DepthPolicy> depth_policy = std::nullopt, bool snapshot_for_xefg = false,
+              bool early_camera_completion = false) {
     if (read_point != nullptr) *read_point = {};
     if (owner == nullptr || frame.color == nullptr || delivery == nullptr) return false;
     CollectRetired();
@@ -755,6 +759,7 @@ struct GuideSubmission {
       fence.Reset();
       depth_queue.Reset();
       packed_depth_fence.Reset();
+      camera_fence.Reset();
       tried_depth_queue = false;
       queue.Reset();
       device.Reset();
@@ -988,7 +993,21 @@ struct GuideSubmission {
       }
     }
     ID3D12CommandList* lists[]{slot.commands.Get()};
+    const auto commit_camera = slot.source->module->commit_camera;
+    if (early_camera_completion && !body_only && camera != nullptr && commit_camera != nullptr
+        && frame.native_motion != nullptr && frame.native_depth != nullptr && camera_fence == nullptr) {
+      device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&camera_fence));
+    }
     queue->ExecuteCommandLists(1, lists);
+    if (early_camera_completion && !body_only && camera != nullptr && commit_camera != nullptr
+        && frame.native_motion != nullptr && frame.native_depth != nullptr && camera_fence != nullptr
+        && SUCCEEDED(queue->Signal(camera_fence.Get(), value))) {
+      // The gather/readback is in the guide list. This earlier point does not
+      // release any guide, edit, or input resources; those use the full tail.
+      const SubmittedDx12 receipt{.fence = camera_fence.Get(), .value = value,
+          .source_generation = frame.source_generation, .source_sequence = frame.source_sequence, .slot = frame.slot};
+      commit_camera(slot.source->native, &receipt);
+    }
     if (slot.scene_motion_source != nullptr) {
       ID3D12CommandList* motion_lists[]{slot.scene_motion_commands.Get()};
       queue->ExecuteCommandLists(1, motion_lists);
@@ -1253,6 +1272,7 @@ struct GuideSubmission {
     fence.Swap(other.fence);
     depth_queue.Swap(other.depth_queue);
     packed_depth_fence.Swap(other.packed_depth_fence);
+    camera_fence.Swap(other.camera_fence);
     std::swap(tried_depth_queue, other.tried_depth_queue);
     slots.swap(other.slots);
     scene_motion_context.swap(other.scene_motion_context);

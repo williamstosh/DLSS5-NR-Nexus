@@ -373,6 +373,13 @@ extern "C" __declspec(dllexport) void NexusTemporalDiscardCameraDx12(void* conte
   if (context == nullptr || frame == nullptr) return;
   static_cast<backend::dx12::Context*>(context)->DiscardCamera(*frame);
 }
+extern "C" __declspec(dllexport) void NexusTemporalCommitCameraDx12(
+    void* context, const backend::SubmittedDx12* submitted) noexcept {
+  if (context == nullptr || submitted == nullptr || submitted->fence == nullptr || submitted->value == 0) return;
+  try { static_cast<backend::dx12::Context*>(context)->CommitCamera(*submitted, true); }
+  catch (...) {}
+}
+
 extern "C" __declspec(dllexport) void NexusTemporalCommitDx12(
     void* context, const renodx::addons::dlss5::temporal_backend::SubmittedDx12* submitted) noexcept {
   using namespace renodx::addons::dlss5::temporal_backend;

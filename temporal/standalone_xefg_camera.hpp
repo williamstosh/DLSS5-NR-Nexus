@@ -1234,6 +1234,12 @@ class D3D12Gather {
     return true;
   }
 
+  bool HasSubmission(uint32_t index, FrameId current) const {
+    if (index >= SLOT_COUNT || current.sequence == 0) return false;
+    const auto& slot = slots_[index];
+    return SampleFrameId(slot.current) == current && !slot.consumed && slot.fence != nullptr;
+  }
+
   // A null output retires an obsolete, completed slot without mapping it.
   Readback Read(uint32_t index, FrameId expected, SampleBatch* output) {
     if (index >= SLOT_COUNT) return Readback::NOT_RECORDED;

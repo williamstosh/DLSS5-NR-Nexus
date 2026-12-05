@@ -287,7 +287,8 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
           {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
           captured.producer_fence, captured.producer_value, nullptr, RequestedTemporalNvof(),
           (virtual_view ? nullptr : &kStandaloneCameraShader), nullptr, RequestedAmdAnalysisSettings(),
-          &kStandaloneSdkDepthShader, nullptr, false, share_with_nr, RequestedTemporalDepthPolicy());
+          &kStandaloneSdkDepthShader, nullptr, false, share_with_nr, RequestedTemporalDepthPolicy(),
+          /*snapshot_for_xefg=*/false, /*early_camera_completion=*/!virtual_view);
     };
     const auto bind_motion = [&](ID3D12Resource* motion, const FeatureState& contract) {
       if (motion == nullptr) return;
@@ -1759,7 +1760,26 @@ inline bool PrepareIndependentWindow(
       && early_delivery.HasGuides(stream.temporal_epoch, sequence)
       && (early_delivery.motion_source == temporal_backend::MotionSourceDx12::NATIVE || early_delivery.native_depth)
       && delivery->motion_source != temporal_backend::MotionSourceDx12::NATIVE && !delivery->native_depth;
-  if (prefer_early_native || !delivery->HasGuides(stream.temporal_epoch, sequence)
+  const bool equivalent_early_native = standalone_xefg && early_source_matches
+      && early_delivery.HasGuides(stream.temporal_epoch, sequence)
+      && delivery->HasGuides(stream.temporal_epoch, sequence)
+      && early_delivery.motion_source == temporal_backend::MotionSourceDx12::NATIVE
+      && delivery->motion_source == temporal_backend::MotionSourceDx12::NATIVE
+      && early_delivery.native_depth && delivery->native_depth
+      && early_delivery.native_depth_convention_known && delivery->native_depth_convention_known
+      && early_delivery.native_depth_inverted == delivery->native_depth_inverted
+      && early_delivery.native_motion_source != 0
+      && early_delivery.native_motion_source == delivery->native_motion_source
+      && early_delivery.native_depth_source != 0
+      && early_delivery.native_depth_source == delivery->native_depth_source
+      && early_delivery.guides.motion != nullptr && early_delivery.guides.motion_ready
+      && early_delivery.guides.depth != nullptr && early_delivery.guides.depth_ready
+      && early_delivery.guides.width == delivery->guides.width
+      && early_delivery.guides.height == delivery->guides.height
+      && early_delivery.reset == delivery->reset;
+  // NR retains its own delivery. XeFG must not replace an exact earlier
+  // native pair with the later equivalent just before its camera read.
+  if (prefer_early_native || equivalent_early_native || !delivery->HasGuides(stream.temporal_epoch, sequence)
       || (standalone_xefg && stream.standalone_guides.standalone_estimate_requested
           && stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence))) {
     delivery = &stream.standalone_guides;

@@ -1153,6 +1153,19 @@ struct Context {
       camera_samples[i] = {};
     }
   }
+  void CommitCamera(const SubmittedDx12& submitted, bool early = false) {
+    if (camera_gather == nullptr) return;
+    const auto i = submitted.slot % camera::D3D12Gather::SLOT_COUNT;
+    const camera::FrameId actual{submitted.source_generation, submitted.source_sequence};
+    if (camera_samples[i].frame != actual) return;
+    const bool bound = camera_gather->Submitted(i, actual, submitted.fence, submitted.value);
+    if (!early && (bound || camera_gather->HasSubmission(i, actual)) && actual.sequence > 1
+        && !camera_samples[i].contains_estimated_depth) {
+      // A completed predecessor may contribute calibration, never its pose.
+      RecoverCameraPredecessor({actual.epoch, actual.sequence - 1}, camera_samples[i], true);
+    }
+  }
+
   void Commit(const SubmittedDx12& submitted) {
     const camera::FrameId frame_id{submitted.source_generation, submitted.source_sequence};
     if (amd_workspace != nullptr && amd_workspace->recording == frame_id) {
@@ -1171,18 +1184,7 @@ struct Context {
           submitted.fence, submitted.value, submitted.source_generation, submitted.source_sequence);
     }
 #endif
-    if (camera_gather != nullptr) {
-      const auto i = submitted.slot % camera::D3D12Gather::SLOT_COUNT;
-      const camera::FrameId actual{submitted.source_generation, submitted.source_sequence};
-      if (camera_samples[i].frame == actual
-          && camera_gather->Submitted(i, actual, submitted.fence, submitted.value) && actual.sequence > 1
-          && !camera_samples[i].contains_estimated_depth) {
-        // GPU work for this frame is already queued. If the immediately
-        // preceding camera missed its presentation cutoff, retain its
-        // confirmed calibration without publishing the old pose to XeFG.
-        RecoverCameraPredecessor({actual.epoch, actual.sequence - 1}, camera_samples[i], true);
-      }
-    }
+    CommitCamera(submitted);
     if (nvof_motion != nullptr) {
       nvof_motion->Commit(submitted);
     }
