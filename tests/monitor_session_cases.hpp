@@ -803,6 +803,27 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
   });
   check(output_a && output_b && output_a != output_b, "same-device windows have distinct output identities");
   {
+    auto& timer = timers::internal::current;
+    auto& segment = timers::internal::segments[0];
+    preserve(timer);
+    preserve(segment.comparison);
+    preserve(segment.guide_serial);
+    timer = {};
+    timer.active = true;
+    segment.comparison = {.stage = static_cast<uint32_t>(addon::stage_plan::Stage::PRESENT)};
+    const r::AdaptiveFrameScope fixed_resolution(nullptr);
+    const r::FeatureState feature;
+    const r::PresentTarget target{.adaptive_output = output_b};
+    r::BindComparisonContext(feature, feature, 0, 16, 16, DXGI_FORMAT_R10G10B10A2_UNORM, {}, &target);
+    check(segment.comparison.identity.display_output_generation == output_b.generation,
+          "Present timing follows its proven output without an adaptive session");
+    const r::PresentTarget unbound;
+    r::BindComparisonContext(feature, feature, 0, 16, 16, DXGI_FORMAT_R10G10B10A2_UNORM, {}, &unbound);
+    check(segment.comparison.identity.display_output_generation == 0,
+          "a new unbound timing recording does not inherit the selected output");
+    timer.active = false;
+  }
+  {
     const auto now = r::SteadyNowNs();
     const auto configuration = r::configuration_generation.load();
     const auto reset = r::history_reset_epoch.load();

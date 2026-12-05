@@ -12760,15 +12760,22 @@ inline void BindComparisonContext(const FeatureState& feature, const FeatureStat
   auto& sample = segment.comparison;
   auto& identity = sample.identity;
   identity.source_generation = (present != nullptr ? present->diagnostic_source_generation : feature.source_generation);
+  // Present already proved which output owns this recording, even when
+  // adaptive resolution has no session. The monitor must not guess the owner
+  // of a completed duration from unrelated or more recent frames.
+  if (present != nullptr) identity.display_output_generation = present->adaptive_output.generation;
   if (active_adaptive_frame != nullptr && active_adaptive_frame->session != nullptr
       && active_adaptive_frame->session->status.display_stage == sample.stage) {
     const auto& display_status = active_adaptive_frame->session->status;
-    const bool has_source = identity.source_generation != 0;
-    identity.display_output_generation = display_status.display_output_generation;
-    if (identity.source_generation == 0) identity.source_generation = display_status.display_source_generation;
-    if (auto* scope = TouchAdaptiveCompletionScope(sample.stage,
-            {identity.display_output_generation, identity.source_generation}, static_cast<int64_t>(sample.recorded_ns))) {
-      scope->has_source |= has_source;
+    if (identity.display_output_generation == 0
+        || identity.display_output_generation == display_status.display_output_generation) {
+      const bool has_source = identity.source_generation != 0;
+      identity.display_output_generation = display_status.display_output_generation;
+      if (identity.source_generation == 0) identity.source_generation = display_status.display_source_generation;
+      if (auto* scope = TouchAdaptiveCompletionScope(sample.stage,
+              {identity.display_output_generation, identity.source_generation}, static_cast<int64_t>(sample.recorded_ns))) {
+        scope->has_source |= has_source;
+      }
     }
   }
   identity.source_feature = (present != nullptr ? present->diagnostic_source_feature : feature.source_feature);
