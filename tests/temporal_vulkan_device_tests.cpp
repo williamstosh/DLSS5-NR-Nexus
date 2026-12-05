@@ -58,6 +58,24 @@ void CheckNativeDepthBarrierLifetime() {
   NativeDepthPassState state;
   const auto image = reinterpret_cast<VkImage>(uintptr_t{1});
   const auto original = NativeDepthAttachmentFinal(kNativeD24, kNativeD24, kNativeFinal, kNativeD24Range, false, true);
+  for (const bool public_first : {false, true}) {
+    state.Reset();
+    if (public_first) state.ObservePublicBegin();
+    state.Begin(image, original);
+    if (!public_first) state.ObservePublicBegin();
+    state.ObservePublicBegin();  // NextSubpass is another public begin.
+    if (state.ended.image) throw std::runtime_error("Public begin published native depth");
+    state.End();
+    if (state.ended.image != image) throw std::runtime_error("Public begin erased an open native pass");
+    state.ObservePublicBegin();
+    state.End();
+    if (state.ended.image) throw std::runtime_error("Public-only pass retained old native depth");
+  }
+  state.Begin(image, original);
+  state.Reset();  // Command list re-recorded before matching End.
+  state.End();
+  if (state.ended.image) throw std::runtime_error("New recording published an old native pass");
+
   auto begin = [&] {
     state.Reset();
     state.Begin(image, original);

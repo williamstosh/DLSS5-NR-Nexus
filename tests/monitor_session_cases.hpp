@@ -25,6 +25,131 @@
 #include <vector>
 
 template <typename Check>
+__declspec(noinline) void RunLegacyNativeMonitorDeliveryCases(const Check& check,
+    const renodx::addons::dlss5::output_framerate::OutputIdentity& output,
+    const renodx::addons::dlss5::output_framerate::OutputIdentity& other) {
+  namespace addon = renodx::addons::dlss5;
+  namespace r = addon::internal;
+  namespace rate = addon::output_framerate;
+  const addon::stage_plan::Group group{.stage = addon::stage_plan::Stage::PRESENT, .count = 2};
+  const auto* key = reinterpret_cast<const void*>(output.swapchain);
+  auto& owner = r::present_streams[key];
+  owner.output = output;
+  const uintptr_t feature = output.swapchain + 0x600;
+  auto& stream = r::fg_service::streams[{true, reinterpret_cast<uintptr_t>(&owner)}];
+  const auto unbound = rate::CurrentNativeBindingGeneration(output);
+  auto old_output = output;
+  ++old_output.generation;
+  check(unbound == 0 && output.generation != 0 && !rate::CurrentNativeBindingGeneration(old_output),
+        "a live unbound worker is distinct from an unavailable physical output");
+  const auto config = r::configuration_generation.load();
+  const auto epoch = r::history_reset_epoch.load();
+  const auto now = r::SteadyNowNs();
+  const int color = 1;
+  auto recording = std::make_shared<addon::submission::RecordingStatus>();
+  recording->list = 0xFCB11;
+  recording->generation = 7;
+  const r::present_frame_policy::Frame base{
+      .kind = r::present_frame_policy::SourceKind::SDK_SCOPE,
+      .source = output.swapchain, .generation = output.generation, .sequence = 9, .output_epoch = output.generation,
+      .pass_count = group.count, .roles = 1};
+  auto& sample = stream.native_worker_monitor_colors[0];
+  sample = {.delivery = {.output = output, .configuration = config, .reset_epoch = epoch,
+                  .frame = base, .accepted_ns = now, .consumer = r::MonitorConsumer::NATIVE_FG},
+            .binding_generation = unbound.value_or(0), .recording = recording, .marker = &color};
+  const auto read = [&](const rate::OutputIdentity& selected, int64_t at) {
+    const addon::RuntimeLock lock(r::runtime_mutex);
+    return r::ReadSelectedMonitorDelivery(selected, group, at);
+  };
+  const auto done = [&](unsigned count, bool native_forward) {
+    const std::lock_guard lock(addon::submission::tracker_mutex);
+    recording->completed_healthy = true;
+    recording->completed_native_forward = native_forward;
+    recording->completed_submission_count = count;
+    recording->completed_uses = {&color};
+  };
+  check(read(output, now).consumer == r::MonitorConsumer::NONE,
+        "accepted legacy native routing is not a GPU submission");
+  done(1, false);
+  check(read(output, now).consumer == r::MonitorConsumer::NONE,
+        "a receipt without a healthy native queue forward cannot turn the monitor green");
+  done(2, true);
+  check(read(output, now).consumer == r::MonitorConsumer::NONE,
+        "a replayed legacy native recording does not certify the application frame");
+  done(1, true);
+  sample.delivery.frame.pass_count = 1;
+  check(read(output, now).consumer == r::MonitorConsumer::NONE,
+        "a single pass does not masquerade as the configured native double pass");
+  sample.delivery.frame.pass_count = group.count;
+  const auto completed = read(output, now);
+  const auto card = addon::ui::ComputeStatusCard(r::ProjectSelectedCardInputs({}, true, nullptr, completed));
+  check(completed.consumer == r::MonitorConsumer::NATIVE_FG && card.tone == addon::ui::CardTone::kGood
+        && read(other, now).consumer == r::MonitorConsumer::NONE,
+        "an actually submitted worker colour is active on the same output without a viewport binding");
+  namespace tracker = addon::submission;
+  constexpr uintptr_t next_recording = 0xFCB12;
+  {
+    const std::lock_guard lock(tracker::tracker_mutex);
+    auto& later = tracker::tracked_lists[next_recording].generations[1];
+    later.uses.push_back(&color);
+    ++tracker::live_uses[&color];
+  }
+  check(read(output, now).consumer == r::MonitorConsumer::NATIVE_FG,
+        "a later recording borrowing the same scratch color does not conceal the exact completed native submission");
+  done(2, true);
+  check(read(output, now).consumer == r::MonitorConsumer::NONE,
+        "actual replay of the exact native recording still rejects the monitor receipt");
+  done(1, true);
+  {
+    const std::lock_guard lock(tracker::tracker_mutex);
+    auto& pending = tracker::tracked_lists[recording->list].generations[recording->generation];
+    pending.uses.push_back(&color);
+    pending.status = recording;
+    pending.unreserved_submissions = 1;
+  }
+  check(read(output, now).consumer == r::MonitorConsumer::NONE,
+        "an exact recording with unresolved execution is never credited by another receipt");
+  {
+    const std::lock_guard lock(tracker::tracker_mutex);
+    tracker::tracked_lists.erase(recording->list);
+    tracker::tracked_lists.erase(next_recording);
+    tracker::live_uses.erase(&color);
+  }
+  ++owner.native_options_revision;
+  check(read(output, now).consumer == r::MonitorConsumer::NONE,
+        "the native worker monitor does not reuse output options from an earlier revision");
+  sample.output_options_revision = owner.native_options_revision;
+  stream.native_options_generation = owner.native_options_revision + 8;
+  check(read(output, now).consumer == r::MonitorConsumer::NATIVE_FG,
+        "a matched worker receipt uses the output revision even when legacy recording used a global option counter");
+  rate::BindNativeFeatureOutput(output, feature);
+  const auto binding = rate::CurrentNativeBindingGeneration(output);
+  check(binding.has_value() && binding != unbound && read(output, now).consumer == r::MonitorConsumer::NONE,
+        "binding a native feature invalidates the previous unbound monitor receipt");
+  sample.binding_generation = binding.value_or(0);
+  check(read(output, now).consumer == r::MonitorConsumer::NATIVE_FG,
+        "new binding keeps the same proven output frame identity");
+  stream.native_worker_monitor_colors[1] = sample;
+  stream.native_worker_monitor_colors[1].recording = std::make_shared<addon::submission::RecordingStatus>();
+  stream.native_worker_monitor_colors[1].delivery.accepted_ns += 1;
+  check(read(output, now + 1).accepted_ns == now,
+        "pending next native recording does not erase the already proven colour");
+  r::configuration_generation.store(config + 1);
+  check(read(output, now + 1).consumer == r::MonitorConsumer::NONE, "legacy native colour is scoped to NR settings");
+  r::configuration_generation.store(config);
+  r::history_reset_epoch.store(epoch + 1);
+  check(read(output, now + 1).consumer == r::MonitorConsumer::NONE, "legacy native colour is scoped to the reset epoch");
+  r::history_reset_epoch.store(epoch);
+  check(read(output, now + r::kNativeFgDisplayContinuityNs + 2).consumer == r::MonitorConsumer::NONE,
+        "old native colour cannot keep the monitor active when submissions stop");
+  rate::ReleaseNativeFeature(feature);
+  check(read(output, now + 1).consumer == r::MonitorConsumer::NONE,
+        "a retired native binding invalidates its completed colour even on the same output");
+  r::fg_service::streams.erase({true, reinterpret_cast<uintptr_t>(&owner)});
+  r::present_streams.erase(key);
+}
+
+template <typename Check>
 __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
     const renodx::addons::dlss5::output_framerate::OutputIdentity& output_a,
     const renodx::addons::dlss5::output_framerate::OutputIdentity& output_b) {
@@ -161,7 +286,7 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
         "application-only cadence is titled Game FPS and is not multiplied");
   cadence.FormatRate(estimate, {.source = frame::Source::PRESENT, .interval_ms = 1000.f / 45.f, .valid = true});
   check(cadence.text == "45" && r::MonitorSdkOutputEstimate(estimate) == 89.,
-        "a provider estimate is separate from actual game cadence");
+        "an unscoped SDK estimate does not replace actual game cadence");
   cadence.FormatRate({.available = true, .source = rate::Source::PRESENT, .fps = 45.}, {}, 92.);
   check(cadence.text == "92" && std::string_view(cadence.fps_label) == "Game FPS"
         && std::string_view(cadence.fps_tip) == "Displayed output FPS",
@@ -202,6 +327,39 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
         "stale SDK rates and configured multipliers cannot be reported as estimates");
 
   constexpr int64_t start = 1'000'000'000, tick = 100'000'000;
+  const frame::Sample base_rate{.source = frame::Source::PRESENT, .interval_ms = 40.f, .valid = true};
+  const auto external = rate::RegisterXeFGOutput(0xFCB01, output_a.device, 0xFCB02, output_a.swapchain);
+  rate::ObserveXeFGOutputLink(external, output_a.swapchain, output_a.swapchain);
+  rate::ObserveXeFGMetadata(external, 6, 2);
+  uint64_t serial = 0;
+  int64_t current = start;
+  const auto accepted = [&](uint32_t count, bool off = false) {
+    for (size_t i = 0; i != 61; ++i) {
+      rate::ObserveXeFG(external, ++serial, current += 40'000'000, true, true, count, true, off);
+    }
+  };
+  const auto read_foreign = [&](const auto& output) {
+    return rate::Read(rate::ResolveRegisteredPresentOutput(output), current);
+  };
+  accepted(4);
+  const auto foreign = read_foreign(output_a);
+  cadence.FormatHeadlineRate(foreign, base_rate, {}, false, {}, 0, current);
+  check(foreign.output == external && foreign.requested_multiplier == 2 && cadence.text == "100"
+            && std::string_view(cadence.fps_tip) == rate::SourceText(rate::Source::XEFG_STATUS),
+        "selected foreign XeFG headline counts four SDK-reported frames at 25 Hz, not the requested 2x");
+  cadence.FormatHeadlineRate(read_foreign(output_b), base_rate, {}, false, {}, 0, current);
+  check(cadence.text == "25", "another output does not borrow foreign XeFG submissions");
+  rate::ObserveXeFG(external, ++serial, current += 40'000'000, true, false, 0, true, false);
+  cadence.FormatHeadlineRate(read_foreign(output_a), base_rate, {}, false, {}, 0, current);
+  check(cadence.text == "25", "a failed SDK status withdraws the foreign headline measurement");
+  accepted(0);
+  cadence.FormatHeadlineRate(read_foreign(output_a), base_rate, {}, false, {}, 0, current);
+  check(cadence.text == "0", "an accepted foreign SDK window can genuinely produce zero frames");
+  accepted(4, true);
+  cadence.FormatHeadlineRate(read_foreign(output_a), base_rate, {}, false, {}, 0, current);
+  check(cadence.text == "25", "FG disabled does not label base cadence as active foreign XeFG");
+  rate::ReleaseXeFGOutput(external);
+
   rate::PresenterCadence physical;
   for (int64_t i = 0; i <= 3; ++i) {
     physical.submitted.Observe(100 + 2 * i, start + i * tick, false);
@@ -803,6 +961,27 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
   });
   check(output_a && output_b && output_a != output_b, "same-device windows have distinct output identities");
   {
+    auto& timer = timers::internal::current;
+    auto& segment = timers::internal::segments[0];
+    preserve(timer);
+    preserve(segment.comparison);
+    preserve(segment.guide_serial);
+    timer = {};
+    timer.active = true;
+    segment.comparison = {.stage = static_cast<uint32_t>(addon::stage_plan::Stage::PRESENT)};
+    const r::AdaptiveFrameScope fixed_resolution(nullptr);
+    const r::FeatureState feature{};
+    const r::PresentTarget target{.adaptive_output = output_b};
+    r::BindComparisonContext(feature, feature, 0, 16, 16, DXGI_FORMAT_R10G10B10A2_UNORM, {}, &target);
+    check(segment.comparison.identity.display_output_generation == output_b.generation,
+          "Present timing follows its proven output without an adaptive session");
+    const r::PresentTarget unbound{};
+    r::BindComparisonContext(feature, feature, 0, 16, 16, DXGI_FORMAT_R10G10B10A2_UNORM, {}, &unbound);
+    check(segment.comparison.identity.display_output_generation == 0,
+          "a new unbound timing recording does not inherit the selected output");
+    timer.active = false;
+  }
+  {
     const auto now = r::SteadyNowNs();
     const auto configuration = r::configuration_generation.load();
     const auto reset = r::history_reset_epoch.load();
@@ -862,9 +1041,54 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
           "consumer cannot cross source or age");
   }
   RunOrdinaryMonitorDeliveryCases(check, output_a, output_b);
+  RunLegacyNativeMonitorDeliveryCases(check, output_a, output_b);
   r::monitor_cadence.owner = r::monitor_runtime.load();
   r::monitor_cadence.output = output_b;
   r::monitor_cadence.epoch = r::monitor_history_epoch.load();
+
+  {
+    namespace rate = addon::output_framerate;
+    const auto now = r::SteadyNowNs();
+    constexpr uintptr_t feature = 0xFCA00;
+    uint64_t worker_source = 0;
+    const auto declare = [&] {
+      const auto call = rate::BeginNativeOutputPresent(output_b);
+      rate::ObserveNativePresent(output_b, true, now, true, call.binding, std::nullopt,
+          {.call = call.serial, .first_backbuffer = buffer_b[0], .sdk_thread = 11});
+      const auto evaluation = rate::BeginNativeWorkerEvaluation(output_b, 0xFC802, 12, 2, now);
+      check(evaluation.call == call.serial && evaluation.output == output_b, "the output owns the native worker declaration");
+      check(rate::AcceptNativeWorkerEvaluation(evaluation, feature, ++worker_source, buffer_b[0], now),
+            "a distinct source earns the scoped worker declaration");
+    };
+    declare();
+    const auto scoped = rate::Read(output_b, now);
+    check(scoped.declared_multiplier == 3 && !scoped.available && scoped.observed_multiplier == 0.,
+          "actual Native SDK acceptance contributes only scoped declared UI status, not measured frames or FPS");
+    check(rate::Read(output_a, now).declared_multiplier == 0
+              && rate::Read(output_b, now + rate::Stream::STALE_NS + 1).declared_multiplier == 0,
+          "the declaration is neither global nor indefinite");
+    const auto summary = refresh_while_locked();
+    check(summary.summary.fg == "3x" && summary.summary.fg_tip.find("Declared 3x") != std::string::npos
+              && summary.monitor.summary.fg == summary.summary.fg,
+          "the selected live native declaration survives a busy NR runtime without a fabricated FPS");
+    rate::ReleaseNativeFeature(feature);
+    check(refresh_while_locked().summary.fg != "3x", "releasing the matching feature removes the compact declaration");
+    declare();
+    const auto forwarded = rate::BeginNativeOutputPresent(output_b);
+    rate::ObserveNativePresent(output_b, true, now, false, forwarded.binding, std::nullopt, {.call = forwarded.serial});
+    check(refresh_while_locked().summary.fg != "3x", "the same output forwarding raw clears the prior worker declaration");
+    constexpr uint32_t viewport = 59;
+    rate::BindNativeOutput(output_b, viewport);
+    rate::ObserveNativeOptions(viewport, 1, 1, 4, output_b);
+    declare();
+    check(refresh_while_locked().summary.fg == "3x", "a current SDK declaration has priority over an unconfirmed 4x request");
+    rate::ObserveNativeOptions(viewport, 1, 3, 4, output_b);
+    declare();
+    check(refresh_while_locked().summary.fg == "Dynamic", "variable multiplier is not labeled as a static worker count");
+    rate::ObserveNativeOptions(viewport, 1, 0, 0, output_b);
+    check(refresh_while_locked().summary.fg == "Not enabled", "a scoped Native Off decision clears and replaces the prior label");
+    rate::ReleaseNativeViewport(viewport);
+  }
 
   // Synthetic published metadata, never a model invocation or measured GPU cost.
   static thread_local addon::gpu_comparison::Identity identity;

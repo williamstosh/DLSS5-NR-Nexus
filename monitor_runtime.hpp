@@ -90,6 +90,9 @@ struct MonitorCadence {
                   std::optional<double> displayed = {}, bool independent = false) {
     text.clear();
     fps_tip = ui::frame_metrics::SourceTip(ui::frame_metrics::Source::NONE);
+    const bool xefg_reported = output.available && output.output.view != 0 && !output.fg_off
+        && output.source == output_framerate::Source::XEFG_STATUS
+        && std::isfinite(output.fps) && output.fps >= 0.;
     double fps = 0.;
     if (independent) {
       fps_tip = "Submitted FPS";
@@ -98,6 +101,11 @@ struct MonitorCadence {
     } else if (displayed && std::isfinite(*displayed) && *displayed > 0.) {
       fps = *displayed;
       fps_tip = "Displayed output FPS";
+    } else if (xefg_reported) {
+      // The scoped proxy's successful SDK counts include base and generated
+      // frames. This is neither a requested multiplier nor a scanout rate.
+      fps = output.fps;
+      fps_tip = output_framerate::SourceText(output.source);
     } else if (HasGameBaseRate(output)) {
       fps = output.fps;
       fps_tip = output_framerate::SourceText(output.source);
@@ -105,7 +113,7 @@ struct MonitorCadence {
       fps = frame_sample.Fps();
       fps_tip = ui::frame_metrics::SourceTip(frame_sample.source);
     }
-    if (std::isfinite(fps) && (fps > 0. || (independent && fps == 0.))) {
+    if (std::isfinite(fps) && (fps > 0. || ((independent || xefg_reported) && fps == 0.))) {
       char value[32];
       std::snprintf(value, sizeof(value), "%.0f", fps);
       text = value;
@@ -340,6 +348,26 @@ inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::Outpu
     const auto completed = fence->GetCompletedValue();
     return completed != UINT64_MAX && completed >= value;
   };
+  const auto completed_native_recording = [&](const fg_service::NativeWorkerMonitorColor& sample) {
+    const auto& recording = *sample.recording;
+    std::lock_guard lock(submission::tracker_mutex);
+    if (const auto list = submission::tracked_lists.find(recording.list); list != submission::tracked_lists.end()) {
+      if (const auto found = list->second.generations.find(recording.generation);
+          found != list->second.generations.end()) {
+        const auto& generation = found->second;
+        if (generation.status.get() != &recording || generation.unreserved_submissions != 0
+            || generation.submissions.size() != 1
+            || std::ranges::find(generation.uses, sample.marker) == generation.uses.end()) return false;
+        const auto& submission = generation.submissions.front();
+        return submission.healthy_native_forward && submission.CanSupplyContents()
+            && fence_done(submission.fence.fence, submission.value);
+      }
+    }
+    // A later recording can legitimately reuse this scratch texture. Read
+    // the submitted generation's retained receipt, not other uses of its address.
+    return recording.completed_healthy && recording.completed_native_forward && recording.completed_submission_count == 1
+        && std::ranges::find(recording.completed_uses, sample.marker) != recording.completed_uses.end();
+  };
   MonitorDelivery result;
   if (output.view == 0 && output_framerate::NativeMode(output).value_or(0) == 0) {
     const auto owner = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
@@ -352,19 +380,39 @@ inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::Outpu
     }
   }
   for (const auto& [key, stream] : fg_service::streams) {
-    const auto& receipt = stream.monitor_delivery;
+    auto receipt = stream.monitor_delivery;
     const auto& frame = stream.base_frame_clock.frame;
-    if (!stream.base_frame_clock.complete || frame.pass_begin != group.begin || frame.pass_count != group.count
-        || !CurrentMonitorDelivery(receipt, output, configuration, reset_epoch, frame, now)) continue;
+    const bool paired = stream.base_frame_clock.complete && frame.pass_begin == group.begin && frame.pass_count == group.count
+        && CurrentMonitorDelivery(receipt, output, configuration, reset_epoch, frame, now);
     if (key.first) {
       const auto owner = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
-      if (owner == present_streams.end() || owner->second.output != output
-          || receipt.consumer != MonitorConsumer::NATIVE_FG || output.view != 0 || output_framerate::NativeMode(output) == 0
+      if (owner == present_streams.end() || owner->second.output != output || output.view != 0
+          || key.second != reinterpret_cast<uintptr_t>(&owner->second) || output_framerate::NativeMode(output) == 0) continue;
+      if (!paired || receipt.consumer != MonitorConsumer::NATIVE_FG
           || stream.native_options_generation != owner->second.native_options_revision
           || stream.native_pending_parameters != nullptr || stream.native_pair_discarded || stream.native_pair_replayed
-          || !fence_done(stream.native_pair_completion.fence, stream.native_pair_completion_value)) continue;
+          || !fence_done(stream.native_pair_completion.fence, stream.native_pair_completion_value)) {
+        receipt = {};
+        const auto binding = output_framerate::CurrentNativeBindingGeneration(output);
+        if (!binding.has_value()) continue;
+        for (const auto& sample : stream.native_worker_monitor_colors) {
+          const auto& delivered = sample.delivery;
+          const auto& submitted = delivered.frame;
+          if (sample.recording == nullptr || sample.marker == nullptr || sample.binding_generation != *binding
+              || sample.output_options_revision != owner->second.native_options_revision
+              || submitted.generation != output.generation
+              || submitted.pass_begin != group.begin || submitted.pass_count != group.count
+              || now - delivered.accepted_ns > kNativeFgDisplayContinuityNs
+              || !CurrentMonitorDelivery(delivered, output, configuration, reset_epoch, submitted, now)
+              || delivered.accepted_ns <= receipt.accepted_ns) continue;
+          if (completed_native_recording(sample)) {
+            receipt = delivered;
+          }
+        }
+        if (receipt.consumer == MonitorConsumer::NONE) continue;
+      }
     } else {
-      if (receipt.consumer != MonitorConsumer::XE_FG || output.view == 0 || stream.service_stopped
+      if (!paired || receipt.consumer != MonitorConsumer::XE_FG || output.view == 0 || stream.service_stopped
           || stream.awaiting_xefg_delivery || stream.application_frame != frame.sequence
           || !fg::xefg::ServiceContextCurrent(key.second, stream.epoch) || !fg::xefg::Enabled(output)
           || !std::ranges::any_of(stream.slots, [&](const auto& slot) {
@@ -565,6 +613,47 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     cached.card.frame_ms = cached.monitor.card.frame_ms = (frame_current ? frame.interval_ms : 0.f);
     cached.monitor.output_rates = output_rates;
   };
+  const auto summarize_fg = [&](ui::StatusSummaryFields* summary,
+                                const std::optional<temporal_backend::WindowResult>& independent_fg) {
+    summary->fg = "—";
+    char multiplier[96]{};
+    char multiplier_detail[96]{};
+    const bool independent = output_rates.independent_attached;
+    const bool native_off = !independent && (output_rate.fg_off || output_rate.native_mode == 0u);
+    const double observed_multiplier = (independent ? output_rates.accepted_multiplier : output_rate.observed_multiplier);
+    if (native_off || (independent && independent_fg == temporal_backend::WindowResult::DISABLED)) {
+      summary->fg = ui::Tr("Not enabled");
+    } else if (observed_multiplier > 0.) {
+      std::snprintf(multiplier_detail, sizeof(multiplier_detail), ui::Tr("Observed ~%.1fx"), observed_multiplier);
+      const double rounded = std::round(observed_multiplier);
+      if (std::abs(observed_multiplier - rounded) < .05) {
+        std::snprintf(multiplier, sizeof(multiplier), "%.0fx", rounded);
+      } else {
+        std::snprintf(multiplier, sizeof(multiplier), "%.1fx", observed_multiplier);
+      }
+    } else if (output_rate.dynamic && !independent) {
+      summary->fg = ui::Tr("Dynamic");
+    } else if (!independent && output_rate.declared_multiplier > 1) {
+      std::snprintf(multiplier, sizeof(multiplier), "%ux", output_rate.declared_multiplier);
+      std::snprintf(multiplier_detail, sizeof(multiplier_detail), ui::Tr("Declared %ux"), output_rate.declared_multiplier);
+    } else if (!independent && output_rate.requested_multiplier > 1) {
+      std::snprintf(multiplier, sizeof(multiplier), "%ux", output_rate.requested_multiplier);
+      std::snprintf(multiplier_detail, sizeof(multiplier_detail), ui::Tr("Requested %ux"), output_rate.requested_multiplier);
+    }
+    if (multiplier[0] != 0) summary->fg = multiplier;
+    summary->fg_tip = ui::Tr(independent ? "Submitted FPS" : output_framerate::SourceText(output_rate.source));
+    if (multiplier_detail[0] != 0) summary->fg_tip += std::string("\n") + multiplier_detail;
+    if (independent && multiplier[0] == 0) {
+      if (independent_fg != temporal_backend::WindowResult::DISABLED) {
+        summary->fg = ui::Tr("Pending confirmation");
+      }
+      summary->fg_tip = ui::Tr(independent_fg && *independent_fg != temporal_backend::WindowResult::READY
+          ? IndependentFgStatusText(*independent_fg) : "FG output rate is unknown");
+    } else if (!independent && fg_requested && !native_off && !output_rate.dynamic && multiplier[0] == 0) {
+      summary->fg = ui::Tr("Pending confirmation");
+      summary->fg_tip = std::string(ui::Tr("Independent frame generation")) + "\n" + ui::Tr("FG output rate is unknown");
+    }
+  };
   refresh_cadence();
   const auto key = MonitorSnapshotKey(output);
   const auto xefg = (observed_xefg != nullptr ? *observed_xefg : ReadSelectedXefgStatus());
@@ -606,6 +695,12 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
 #endif
   RuntimeTryLock lock(runtime_mutex);
   if (!lock.owns_lock()) {
+    if (!output_rates.independent_attached) {
+      // Scoped SDK status is available even while NR owns the runtime lock.
+      summarize_fg(&cached.summary, std::nullopt);
+      cached.monitor.summary.fg = cached.summary.fg;
+      cached.monitor.summary.fg_tip = cached.summary.fg_tip;
+    }
     if (edit_reuse_changed) {
       cached.monitor.current_conclusion.clear();
       cached.monitor.edit_reuse_effective.clear();
@@ -778,8 +873,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   const auto inputs = ProjectSelectedCardInputs(session_inputs, present_group.count != 0,
       (all_groups_executed || present_group.count != 0 ? first_execution : nullptr), delivery, output_rate, xefg);
   const auto& verdict = inputs.verdict;
-  const bool independent_requested = EffectiveIndependentFgEnabled();
-  const auto independent_fg = (independent_requested ? ReadIndependentDxgiStatus(output, now) : std::nullopt);
+  const auto independent_fg = (fg_requested ? ReadIndependentDxgiStatus(output, now) : std::nullopt);
   auto card = ui::ComputeStatusCard(inputs);
   if (!xefg && present_group.count != 0 && current_execution(static_cast<size_t>(stage_plan::Stage::PRESENT)) != nullptr
       && delivery.consumer == MonitorConsumer::NONE && inputs.verdict.state == NrState::kNotEngaged) {
@@ -816,49 +910,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   summary.fps_label = monitor_cadence.fps_label;
   summary.fps_tip = monitor_cadence.fps_tip;
   summary.stage = execution;
-  summary.fg = "—";
-  char multiplier[96]{};
-  char multiplier_detail[96]{};
-  const bool independent = output_rates.independent_attached;
-  const double observed_multiplier = (independent ? output_rates.accepted_multiplier : output_rate.observed_multiplier);
-  if ((!independent && output_rate.fg_off)
-      || (independent && independent_fg == temporal_backend::WindowResult::DISABLED)) {
-    summary.fg = ui::Tr("Not enabled");
-  } else if (observed_multiplier > 0.) {
-    std::snprintf(multiplier_detail, sizeof(multiplier_detail), ui::Tr("Observed ~%.1fx"), observed_multiplier);
-    const double rounded = std::round(observed_multiplier);
-    if (std::abs(observed_multiplier - rounded) < .05) {
-      std::snprintf(multiplier, sizeof(multiplier), "%.0fx", rounded);
-    } else {
-      std::snprintf(multiplier, sizeof(multiplier), "%.1fx", observed_multiplier);
-    }
-  } else if (independent || output_rate.dynamic) {
-    summary.fg = "—";
-  } else if (output_rate.requested_multiplier > 1) {
-    std::snprintf(multiplier, sizeof(multiplier), "%ux", output_rate.requested_multiplier);
-    std::snprintf(multiplier_detail, sizeof(multiplier_detail), ui::Tr("Requested %ux"), output_rate.requested_multiplier);
-  } else if (output_rate.declared_multiplier > 1) {
-    std::snprintf(multiplier, sizeof(multiplier), "%ux", output_rate.declared_multiplier);
-    std::snprintf(multiplier_detail, sizeof(multiplier_detail), ui::Tr("Declared %ux"), output_rate.declared_multiplier);
-  }
-  if (multiplier[0] != 0) {
-    summary.fg = multiplier;
-  }
-  summary.fg_tip = ui::Tr(independent ? "Submitted FPS" : output_framerate::SourceText(output_rate.source));
-  if (multiplier_detail[0] != 0) {
-    summary.fg_tip += std::string("\n") + multiplier_detail;
-  }
-  if (independent && multiplier[0] == 0) {
-    if (independent_fg != temporal_backend::WindowResult::DISABLED) {
-      summary.fg = ui::Tr("Pending confirmation");
-    }
-    summary.fg_tip = ui::Tr(independent_fg && *independent_fg != temporal_backend::WindowResult::READY
-        ? IndependentFgStatusText(*independent_fg) : "FG output rate is unknown");
-  } else if (!independent && independent_requested && !output_rate.fg_off
-      && !output_rate.dynamic && multiplier[0] == 0) {
-    summary.fg = ui::Tr("Pending confirmation");
-    summary.fg_tip = std::string(ui::Tr("Independent frame generation")) + "\n" + ui::Tr("FG output rate is unknown");
-  }
+  summarize_fg(&summary, independent_fg);
   summary.gpu_reference = gpu_total.reference;
   if (gpu_total.reference) {
     summary.gpu_tip = "Reference sum of recent stage GPU times, including each stage's shared work once. Not same-frame or FG end-to-end latency.";

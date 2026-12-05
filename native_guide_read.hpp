@@ -9,9 +9,19 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <utility>
 
 namespace renodx::addons::dlss5::native_guide_queue {
+
+// Owned by one live frontend/buffer generation regardless of FG backend.
+// An Execute must not consult the Intel-specific global frontend.
+struct GuideFrontend {
+  GuideFrontend(uintptr_t value, uint64_t buffer_generation) : frontend(value), generation(buffer_generation) {}
+  const uintptr_t frontend;
+  const uint64_t generation;
+  std::atomic_bool current{true};
+};
 
 // The producer recording holds this packet until the post-forward tail proves
 // that all its commands, including an already-forwarded reader, can retire.
@@ -33,6 +43,13 @@ struct GuideReadPacket {
   // covers the reader as well as the producer.
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> producer_queue;
   std::atomic_bool forwarded_with_receipt{false};
+  std::weak_ptr<GuideFrontend> frontend_owner;
+
+  bool HasCurrentFrontend() const noexcept {
+    const auto owner = frontend_owner.lock();
+    return owner != nullptr && owner->current.load(std::memory_order_acquire)
+        && frontend == owner->frontend && buffer_generation == owner->generation;
+  }
 };
 
 }  // namespace renodx::addons::dlss5::native_guide_queue

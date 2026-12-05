@@ -29,7 +29,10 @@ class StandaloneDepthDx11 {
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader11;
     Microsoft::WRL::ComPtr<ID3D11Fence> ready11;
     Microsoft::WRL::ComPtr<ID3D12Fence> ready12, done12;
-    Texture11 source, stage, shared11, motion_source, motion11;
+    Texture11 source, stage, shared11, motion_source, motion11, motion_stage;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> motion_shader;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion_srv;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> motion_uav;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> stage_srv;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> shared_uav;
     Microsoft::WRL::ComPtr<ID3D12Resource> shared12, motion12;
@@ -156,8 +159,9 @@ class StandaloneDepthDx11 {
   // The embedded bytecode outlives this owner. The source callback serializes Capture,
   // Lease operations and teardown, and supplies the native interfaces under the context lock.
   // same_device resolves public GetDevice faces to their actual device in a proxy host.
-  explicit StandaloneDepthDx11(std::span<const std::byte> shader, SameDevice same_device = nullptr)
-      : shader_(shader), same_device_(same_device) {}
+  explicit StandaloneDepthDx11(std::span<const std::byte> shader, SameDevice same_device = nullptr,
+                              std::span<const std::byte> motion_shader = {})
+      : shader_(shader), motion_shader_(motion_shader), same_device_(same_device) {}
   StandaloneDepthDx11(const StandaloneDepthDx11&) = delete;
   StandaloneDepthDx11& operator=(const StandaloneDepthDx11&) = delete;
   ~StandaloneDepthDx11() { Retire(); }
@@ -379,6 +383,9 @@ class StandaloneDepthDx11 {
           slot->motion_desc = {};
           slot->motion11.Reset();
           slot->motion12.Reset();
+          slot->motion_stage.Reset();
+          slot->motion_srv.Reset();
+          slot->motion_uav.Reset();
           D3D11_FEATURE_DATA_FORMAT_SUPPORT2 support{.InFormat = motion_desc.Format};
           const auto unsupported = [](HRESULT result) {
             return result == DXGI_ERROR_UNSUPPORTED || result == E_INVALIDARG || result == DXGI_ERROR_INVALID_CALL;
@@ -412,6 +419,41 @@ class StandaloneDepthDx11 {
               if (!unsupported(result)) break;
             }
           }
+          // Match the ordinary D3D11 bridge: when RG32 cannot be shared,
+          // expand the channel count without changing either vector component.
+          if (slot->motion12 == nullptr && unsupported(result)
+              && motion_desc.Format == DXGI_FORMAT_R32G32_FLOAT && !motion_shader_.empty()) {
+            D3D11_TEXTURE2D_DESC stage_desc{
+                .Width = motion_desc.Width, .Height = motion_desc.Height, .MipLevels = 1, .ArraySize = 1,
+                .Format = motion_desc.Format, .SampleDesc = {.Count = 1}, .Usage = D3D11_USAGE_DEFAULT,
+                .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+            auto shared_desc = stage_desc;
+            shared_desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            shared_desc.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+            shared_desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+            Texture11 stage, shared11;
+            ComPtr<ID3D11ShaderResourceView> srv;
+            ComPtr<ID3D11UnorderedAccessView> uav;
+            ComPtr<ID3D12Resource> shared12;
+            if (slot->motion_shader == nullptr) {
+              result = device11->CreateComputeShader(motion_shader_.data(), motion_shader_.size(),
+                                                     nullptr, &slot->motion_shader);
+            } else {
+              result = S_OK;
+            }
+            if (SUCCEEDED(result)) result = device11->CreateTexture2D(&stage_desc, nullptr, &stage);
+            if (SUCCEEDED(result)) result = device11->CreateShaderResourceView(stage.Get(), nullptr, &srv);
+            if (SUCCEEDED(result)) result = open_shared_texture(shared_desc, &shared11, &shared12);
+            if (SUCCEEDED(result) && shared12->GetDesc().Format != shared_desc.Format) result = DXGI_ERROR_UNSUPPORTED;
+            if (SUCCEEDED(result)) result = device11->CreateUnorderedAccessView(shared11.Get(), nullptr, &uav);
+            if (SUCCEEDED(result)) {
+              slot->motion_stage = std::move(stage);
+              slot->motion_srv = std::move(srv);
+              slot->motion_uav = std::move(uav);
+              slot->motion11 = std::move(shared11);
+              slot->motion12 = std::move(shared12);
+            }
+          }
           // Remember an unsupported shape so it doesn't try to allocate a twin again every frame.
           if (SUCCEEDED(result) || unsupported(result)) {
             slot->motion_desc = motion_desc;
@@ -433,12 +475,15 @@ class StandaloneDepthDx11 {
       context11->SetPredication(nullptr, FALSE);
     }
     if (slot->motion_source != nullptr) {
-      context11->CopyResource(slot->motion11.Get(), slot->motion_source.Get());
+      context11->CopyResource(slot->motion_stage != nullptr ? slot->motion_stage.Get() : slot->motion11.Get(),
+                              slot->motion_source.Get());
     }
     if (depth != nullptr) {
       // The private textures cannot alias application bindings. The copy
       // also works when the source DSV is still bound for output.
       context11->CopySubresourceRegion(slot->stage.Get(), 0, 0, 0, 0, depth, 0, nullptr);
+    }
+    if (depth != nullptr || (slot->motion_source != nullptr && slot->motion_stage != nullptr)) {
       ComPtr<ID3D11ComputeShader> saved_shader;
       ComPtr<ID3D11ShaderResourceView> saved_srv;
       ComPtr<ID3D11UnorderedAccessView> saved_uav;
@@ -447,10 +492,20 @@ class StandaloneDepthDx11 {
       context11->CSGetShader(&saved_shader, instances.data(), &instance_count);
       context11->CSGetShaderResources(0, 1, &saved_srv);
       context11->CSGetUnorderedAccessViews(0, 1, &saved_uav);
-      context11->CSSetShader(slot->shader11.Get(), nullptr, 0);
-      context11->CSSetShaderResources(0, 1, slot->stage_srv.GetAddressOf());
-      context11->CSSetUnorderedAccessViews(0, 1, slot->shared_uav.GetAddressOf(), nullptr);
-      context11->Dispatch((desc.Width + 7) / 8, (desc.Height + 7) / 8, 1);
+      const auto convert = [&](ID3D11ComputeShader* shader, ID3D11ShaderResourceView* srv,
+                               ID3D11UnorderedAccessView* uav, UINT width, UINT height) {
+        context11->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+        context11->CSSetShaderResources(0, 1, &srv);
+        context11->CSSetShader(shader, nullptr, 0);
+        context11->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+      };
+      if (slot->motion_source != nullptr && slot->motion_stage != nullptr) {
+        convert(slot->motion_shader.Get(), slot->motion_srv.Get(), slot->motion_uav.Get(),
+                slot->motion_desc.Width, slot->motion_desc.Height);
+      }
+      if (depth != nullptr) {
+        convert(slot->shader11.Get(), slot->stage_srv.Get(), slot->shared_uav.Get(), desc.Width, desc.Height);
+      }
       constexpr UINT KEEP_COUNTER = static_cast<UINT>(-1);
       context11->CSSetUnorderedAccessViews(0, 1, saved_uav.GetAddressOf(), &KEEP_COUNTER);
       context11->CSSetShaderResources(0, 1, saved_srv.GetAddressOf());
@@ -471,7 +526,7 @@ class StandaloneDepthDx11 {
  private:
   inline static std::shared_mutex retired_mutex_;
   inline static std::shared_ptr<DepthSlotDx11> retired_slots_;
-  std::span<const std::byte> shader_;
+  std::span<const std::byte> shader_, motion_shader_;
   SameDevice same_device_;
   std::array<std::shared_ptr<DepthSlotDx11>, 3> slots_;
 };

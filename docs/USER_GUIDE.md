@@ -4,7 +4,7 @@
 
 ## English
 
-This guide covers **v0.9.0**. Start with installation, profiles and picture comparisons, then combine up to four NR passes, independent sizes and result edits as needed. **Experimental** marks trial paths with special conditions. **Not supported yet** marks unavailable combinations. [v0.9.0 downloads and release details](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.9.0)
+This guide covers **v0.9.1**. Start with installation, profiles and picture comparisons, then combine up to four NR passes, independent sizes and result edits as needed. **Experimental** marks trial paths with special conditions. **Not supported yet** marks unavailable combinations. [v0.9.1 downloads and release details](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.9.1)
 
 Images are reviewed offscreen previews with example states and numbers. See each feature's text for supported paths and usage.
 
@@ -21,11 +21,11 @@ Images are reviewed offscreen previews with example states and numbers. See each
 <a id="en-install"></a>
 ### Install, upgrade and uninstall
 
-Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu). The v0.9.0 ZIP includes source-built ReShade 6.8.0 with full Add-on support for x64, the Nexus add-on, the `nexus-temporal/` dependencies and the DLSS SR file for Nexus DLAA. The full Add-on build and injection can trigger anti-cheat. Use them only in single-player environments that permit modifications.
+Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu). The v0.9.1 ZIP includes source-built ReShade 6.8.0 with full Add-on support for x64, the Nexus add-on, the `nexus-temporal/` dependencies and the DLSS SR file for Nexus DLAA. The full Add-on build and injection can trigger anti-cheat. Use them only in single-player environments that permit modifications.
 
 #### Install ReShade and NR Nexus
 
-1. Close the game, back up existing add-ons, ReShade settings and DLLs, and download the [v0.9.0 Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.9.0). Find the actual game EXE; it may be under `Binaries/Win64`.
+1. Close the game, back up existing add-ons, ReShade settings and DLLs, and download the [v0.9.1 Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.9.1). Find the actual game EXE; it may be under `Binaries/Win64`.
 2. For a fresh **DX11 or DX12** setup, put the bundled **`dxgi.dll`** beside that EXE if no proxy is present. Keep its name. Retain existing proxy, ReShade or OptiScaler setups and check full Add-on support compatible with API 18. Avoid loading ReShade twice. For **Vulkan**, keep the compatible setup or select Vulkan in the [official full Add-on installer](https://reshade.me/). Renaming the bundled DLL does not configure the layer.
 3. Copy `renodx-dlss5.addon64` and the entire `nexus-temporal/` folder into the active ReShade Add-on directory. Follow `AddonPath` if set; otherwise use the actual EXE directory. Keep the bundled licenses.
 4. **For Neural Rendering:** If you do not have a compatible NR runtime, download [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v0.8.1/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip) separately. Keep the name `nvngx_dlssnr.dll` and put it beside the add-on or game EXE. The main ZIP does not include this community runtime for RTX 20–50 series.
@@ -96,7 +96,7 @@ Compare off/on with **Neural Rendering/F6**. **Auto** is the base model default 
 
 The F6 toggle and six quick profiles stay at the top, followed by three always-visible sections. **Core quality** orders model, strength, working resolution/scale and upsampling, with current Pass 1 size evidence. **Processing & compatibility** contains **Hook point** (processing location), depth/motion and HUD options for Present, and collapsed low-frequency HDR options. The [Frame generation tab](#en-frame-generation) groups FG controls. **Appearance & result** keeps common model styling controls visible, with the four advanced result groups available to expand as needed.
 
-Choose a location for your goal: **Upscaled**, after game DLSS output, is useful for initial look comparisons. **Render** runs before DLSS upscaling to compare smaller inputs; **Present** processes the finished game frame before ReShade effects. With Ray Reconstruction, Render uses the compatible Upscaled route. Present defaults to Keep the HUD; compare UI correction or Upscaled if HUD elements still change.
+Choose a location for your goal: **Upscaled**, after game DLSS output, is useful for initial look comparisons. **Render** runs before DLSS upscaling to compare smaller inputs; **Present** processes the finished game frame at presentation. With Ray Reconstruction, Render uses the compatible Upscaled route. Present defaults to Keep the HUD; compare UI correction or Upscaled if HUD elements still change.
 
 **Style, Local tone, Model structure and Character/skin** shape generation; **Adjust NR's look** shapes its result. Use both together. See [parameter reference](#en-parameters) for defaults.
 
@@ -111,7 +111,7 @@ AMD FSR inserts at most one frame between adjacent game frames. **XeLL output FP
 
 **XeSS-FG pacing (experimental)** uses a separate presenter to schedule frames in compatible DX11 and DX12 windows. It defaults to off and keeps saved choices. For 2×, if frame pacing feels worse in a game, try the other setting and restart. Other windows use standard XeSS-FG presentation.
 
-In the v0.9.0 candidate, **Intel XeSS-FG multiplier** offers 2× through 6×, with 2× as the default. Compatible windowed NVIDIA DX12 games can change multiplier while running. The selection is saved and the menu reports a device or runtime refusal. Higher rates are experimental. The game can briefly show only its base frames while XeSS-FG changes multiplier.
+**Intel XeSS-FG multiplier** offers 2× through 6×, with 2× as the default. Compatible windowed NVIDIA DX12 games can change multiplier while running. The selection is saved and the menu reports a device or runtime refusal. Higher rates are experimental. The game can briefly show only its base frames while XeSS-FG changes multiplier.
 
 **DX11 copy ordering (experimental)** is a separate switch, off by default. It changes when generated frames are copied for display. It applies with experimental pacing on DX11 Bridge at independent XeSS-FG 2×, VSync off, and the XeLL output FPS limit at 0. It can remove a long copy wait; pacing and camera response vary by game. Restart after changing it.
 
@@ -121,7 +121,7 @@ The Intel engine needs compatible camera and motion inputs for the current game 
 
 **AMD FSR frame pacing** tunes the timing of Nexus’s own FSR output. Vulkan provides **Pacing safety margin** (default **0.1 ms**, range 0–1) and **Pacing variance factor** (default **0.1**, range 0–1). DX11 and DX12 also offer **Allow hybrid sleep** (off), **Hybrid spin** (2 timer units, range 0–10, used with hybrid sleep) and **Use fence event waits** (off). While FSR is running, changes wait until it stops. Turn it off and on, or restart the game if required for the window, then check **Applied to this window**.
 
-The **F11** monitor keeps one **Game FPS** readout. When Nexus independent frame generation owns the window, it shows the rate of base and generated frames accepted by that presentation chain. It does not measure the screen refresh rate. It shows a dash while waiting for an accepted-rate sample and 0 when the presentation chain is still readable but accepts no frames. Other routes keep the existing FPS display.
+The **F11** monitor keeps one **Game FPS** readout. When Nexus independent frame generation owns the window, it shows the rate of base and generated frames accepted by that presentation chain. Third-party XeFG, such as OptiScaler's, uses the actual base and generated frame counts reported by Intel for the current output when available. Neither number measures screen refresh. The Nexus-owned path shows a dash while waiting for the first accepted-rate sample and 0 when it can measure zero accepted frames; other routes without a current third-party XeFG reading show the game's base rate when available.
 
 With Nexus independent XeSS-FG active, **F11** and **Frame generation** also show **Displayed frame intervals**. The P50 and P95 reflect recent adjacent frames whose display timestamps Windows confirmed. Both base and generated frames contribute to the sample count. The reading is available while the relevant panel is open and enough display feedback is available.
 
@@ -216,7 +216,7 @@ Read NR status, reasons, dimensions, GPU cost and reporting here. Address status
 - It accepts no gameplay mouse/keyboard input. Press **Home** to open ReShade, then move, resize or lock position/size. Dragging saves a custom position.
 - **Compact/Details** show NR state, GPU cost, FPS and FG status; Details adds pass costs and issues. Changing the view or trends fits content once. Manual resizing retains your size preference; **Fit to content** recalculates it on demand. The pass chain shows stage, configured model and actual size. Either view can show optional **Trends** for the last **10/30/60 seconds**; select FPS, frame interval (ms), NR GPU or individual pass GPU curves.
 - Changing hook point, pass count, model or working ratio starts a new trend segment while retaining earlier valid history. Gaps remain empty and old GPU samples are never presented as current for the new configuration.
-- The top summary and FPS curve prefer a matching **output-FPS** counter or estimate when it can include generated frames. Otherwise they use the current runtime's **Present callback cadence**, then **ImGui update cadence**. **Game FPS** in F11 uses the accepted rate when Nexus owns frame generation; otherwise it reflects the game's pre-FG cadence. Check FG status separately. Hover for the current source; source changes restart the corresponding curve. Frame-interval curves retain actual callback intervals. GPU curves use raw completed timing samples, grouped into **50 ms** buckets that preserve peaks and leave missing data empty.
+- The **Game FPS** number in F11 includes generated frames when Nexus owns the output or a current third-party XeFG count is available. Hover to see its source. The FPS trend still uses game **Present** cadence, not the SDK total. Frame-interval curves use actual callback intervals with ImGui cadence as a fallback. GPU curves use completed timing samples in **50 ms** buckets that preserve peaks and leave missing data empty.
 - Under **Advanced → Runtime monitor**, set **background opacity from 0–100%, default 80%**. Only backgrounds fade; text and graphs stay clear. The monitor's **Position** menu shares nine anchors, custom placement, Fit to content and reset with Advanced; Advanced also offers horizontal/vertical offsets in UI pixels. Dragging switches back to a custom position.
 
 Across stages, NR GPU shows a **reference sum** only when every stage group has recent valid samples with matching configuration, device, source, display conditions and queue. Each stage group's total span is counted once, including its shared work. This describes recent cost rather than same-frame end-to-end latency. Otherwise, read individual pass data; missing measurements and passes that did not run are shown separately.
@@ -324,7 +324,7 @@ New defaults initialize missing values and migrate the exact old `0.7 / 0.9` def
 | --- | --- |
 | **Render** | NR processes the game colour before DLSS upscales it, using game depth and motion at render resolution. Can reduce cost. With Ray Reconstruction, NR stays on the compatible Upscaled path because the pre-RR input is still noisy. |
 | **Upscaled** (default) | NR processes the game's DLSS output, before later game processing and HUD. Requires usable intercepted DLSS resources. |
-| **Present** | Requests processing of the finished presented frame, after game post-processing and HUD, before ReShade effects and overlay. A compatible Pre-FG route can instead serve NR before FG. Check the observed route in Diagnostics. |
+| **Present** | Requests processing of the finished presented frame, after game post-processing and HUD. On compatible DX12 swapchains, NR runs after the host's scene effects and before the overlay. A compatible Pre-FG route can instead serve NR before FG. Check the observed route in Diagnostics. |
 
 Compatible Pre-FG enhances game frames before FG. When it succeeds, it takes precedence over the ordinary Present frame policy.
 
@@ -493,7 +493,7 @@ Passes 2–4 retain model strength (1, 0–2), HDR transfer (1, 0–1) and Color
 
 Use **F11** for monitor visibility and **F8** for mode cycling. F9/F10 are independent and off by default. Resolve conflicts with games, ReShade, Steam and other add-ons.
 
-Final presentation captures the same frame before/after Present NR without ReShade effects/overlay, then restores location; **mixed-stage chains do not yet support it**. Model buffers show the last evaluated pass before result edits, game tone mapping and UI, useful for model inspection. Compare motion by moving in gameplay.
+Final presentation captures the same frame before and after Present NR, without the ReShade overlay, then restores location; **mixed-stage chains do not yet support it**. Model buffers show the last evaluated pass before result edits, game tone mapping and UI, useful for model inspection. Compare motion by moving in gameplay.
 
 <a id="en-status"></a>
 ### Troubleshooting and recovery
@@ -665,7 +665,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 ## 简体中文
 
-本指南对应 **v0.9.0**。从安装、选方案和比较画面开始，再按需组合最多四层 NR、独立尺寸和结果编辑。**实验性**表示有特殊条件的试用路径，**暂不支持**表示不可用组合。[v0.9.0 下载及版本说明](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.9.0)
+本指南对应 **v0.9.1**。从安装、选方案和比较画面开始，再按需组合最多四层 NR、独立尺寸和结果编辑。**实验性**表示有特殊条件的试用路径，**暂不支持**表示不可用组合。[v0.9.1 下载及版本说明](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.9.1)
 
 配图来自已审核的开发界面离屏预览，状态和数字为界面示例；各功能的安装包支持范围见正文。
 
@@ -682,11 +682,11 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 <a id="zh-install"></a>
 ### 安装、升级与卸载
 
-需要 Windows x64。请核对[显卡与驱动要求](../README.md#zh-gpu)。v0.9.0 安装包包含从源码构建的 x64 ReShade 6.8.0 完整 Add-on 版、Nexus 插件、`nexus-temporal/` 依赖及 Nexus DLAA 所用的 DLSS SR DLL。完整 Add-on 和注入可能触发反作弊，仅用于允许修改的单机环境。
+需要 Windows x64。请核对[显卡与驱动要求](../README.md#zh-gpu)。v0.9.1 安装包包含从源码构建的 x64 ReShade 6.8.0 完整 Add-on 版、Nexus 插件、`nexus-temporal/` 依赖及 Nexus DLAA 所用的 DLSS SR DLL。完整 Add-on 和注入可能触发反作弊，仅用于允许修改的单机环境。
 
 #### 安装 ReShade 和 NR Nexus
 
-1. 关闭游戏，备份已有插件、ReShade 配置和 DLL。下载 [v0.9.0 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.9.0)，找到游戏实际运行的 EXE，可能在 `Binaries/Win64` 等子目录。
+1. 关闭游戏，备份已有插件、ReShade 配置和 DLL。下载 [v0.9.1 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.9.1)，找到游戏实际运行的 EXE，可能在 `Binaries/Win64` 等子目录。
 2. **DX11 或 DX12** 首次安装、且没有图形代理时，将包内 **`dxgi.dll`** 放在实际 EXE 旁，保留文件名。已有代理、ReShade 或 OptiScaler 则保留原装法，核对兼容 API 18 的完整 Add-on 支持和实际路径，避免重复加载。**Vulkan** 沿用兼容安装，或用[官方完整 Add-on 安装程序](https://reshade.me/)选择 Vulkan；不能改名套用包内 DLL。
 3. 将 `renodx-dlss5.addon64` 和整个 `nexus-temporal/` 放到 ReShade 实际加载的 Add-on 目录。已配置 `AddonPath` 时用该路径，否则用实际 EXE 目录。保留随包许可文件。
 4. **用于神经渲染：** 没有兼容 NR runtime 时，另行下载 [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v0.8.1/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip)。将 `nvngx_dlssnr.dll` 保留原名放到插件旁或游戏 EXE 旁。主包不含此面向 RTX 20–50 系列的社区 runtime。
@@ -757,7 +757,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 顶部保留 F6 开关与六个快速方案，画质页分为三个常开区：**核心画质**按模型、强度、工作分辨率／比例与上采样排列，并显示第 1 层当前尺寸证据；**处理与兼容性**包含**介入点（Hook point，即处理位置）**，Present 下显示深度／运动与 HUD 选项，低频 HDR 选项折叠，FG 控件归[补帧](#zh-frame-generation)页；**外观与结果**常显模型风格等常用控件，结果的四个高级分组继续按需展开。
 
-按用途选择位置：**Upscaled** 在游戏 DLSS 输出后处理，适合先比较 NR 外观。**Render** 在 DLSS 放大前处理，可比较较小输入的成本；**Present** 处理游戏完成后、ReShade 效果前的画面。Ray Reconstruction 开启时，Render 使用兼容的 Upscaled 路径。Present 默认保留 HUD，仍受影响时可比较 UI 修正或改用 Upscaled。
+按用途选择位置：**Upscaled** 在游戏 DLSS 输出后处理，适合先比较 NR 外观。**Render** 在 DLSS 放大前处理，可比较较小输入的成本；**Present** 在送显阶段处理游戏已完成的画面。Ray Reconstruction 开启时，Render 使用兼容的 Upscaled 路径。Present 默认保留 HUD，仍受影响时可比较 UI 修正或改用 Upscaled。
 
 **风格、局部色调、模型结构、人物／皮肤**决定模型生成的外观；**调整 NR 的外观**塑造它生成的结果，两组控件可配合使用。各项默认值见[参数参考](#zh-parameters)。
 
@@ -772,7 +772,7 @@ AMD FSR 在每对相邻游戏帧之间最多插入一张。**XeLL 输出帧率�
 
 **XeSS-FG 送显节奏（实验性）**通过独立呈现器为兼容 DX11 和 DX12 窗口排帧。默认关闭，保留已保存的选择。个别游戏在 2× 下节奏变差时，可切换这项设置后重启；其他窗口沿用原有送显。
 
-在 v0.9.0 候选版中，**Intel XeSS-FG 倍率**可选 2× 至 6×，默认 2×。兼容的 NVIDIA DX12 窗口模式可在游戏运行时换档。选择会保存，设备或运行时拒绝时菜单会提示。高倍率仍为实验功能。XeSS-FG 换档期间可能短暂只显示游戏基础帧。
+**Intel XeSS-FG 倍率**可选 2× 至 6×，默认 2×。兼容的 NVIDIA DX12 窗口模式可在游戏运行时换档。选择会保存，设备或运行时拒绝时菜单会提示。高倍率仍为实验功能。XeSS-FG 换档期间可能短暂只显示游戏基础帧。
 
 **DX11 拷贝排序（实验性）**有独立开关，默认关闭。对启用实验性送显的 DX11 Bridge 独立 XeSS-FG 2×，在关闭游戏垂直同步、XeLL 输出帧率上限为 0 时，它会调整拷贝排队时机，可减少部分游戏的复制长等待。帧节奏和转镜手感因游戏而异，修改后重启。
 
@@ -782,7 +782,7 @@ Intel 引擎需要与当前游戏帧匹配的相机和运动输入。仅缺深�
 
 **AMD FSR 帧节奏**调节 Nexus 自有 FSR 的出画时机。Vulkan 可调**帧节奏预留时间**（默认 **0.1 毫秒**，可调 0–1）和**帧节奏波动系数**（默认 **0.1**，可调 0–1）。DX11 和 DX12 另可调**允许混合休眠**（默认关）、**混合忙等**（默认 2 个计时器单位，可调 0–10，启用混合休眠后生效）、**通过栅栏事件等待**（默认关）。FSR 运行中修改，待它停止后应用。关闭再开启，或按窗口要求重启游戏，然后查看是否**已应用于当前窗口**。
 
-**F11** 只有一个**游戏帧率**读数。Nexus 独立补帧接管窗口时，显示该呈现链实际接受的基础帧和插帧速率，不是屏幕实显帧率。等待取数时显示横线；呈现链仍可取数但没有接受新帧时显示 0。其他路径的帧率显示不变。
+**F11** 只有一个**游戏帧率**读数。Nexus 独立补帧接管窗口时，显示该呈现链实际接受的基础帧和插帧速率。使用 OptiScaler 等第三方 XeFG 时，有当前窗口的数据就显示 Intel SDK 实际报告的基础帧和插帧总速率。两者都不是屏幕实显帧率。Nexus 接管时，等待取数显示横线，测得未接受新帧时显示 0；其他路径没有有效的第三方 XeFG 读数时，仍显示可取得的游戏基础帧率。
 
 Nexus 独立 XeSS-FG 生效时，**F11** 和**补帧**页还会显示**实显帧间隔**。P50 和 P95 来自最近有 Windows 出屏时间反馈的相邻帧，样本包含基础帧和生成帧。打开相应面板且取得有效反馈时才显示读数。
 
@@ -876,7 +876,7 @@ DX11／DX12 支持跨 Render／Upscaled 阶段独立尺寸，以及同一 Render
 - **F8** 默认循环精简、详细、精简＋趋势、详细＋趋势四种模式；可改绑或取消。F8 与宿主快捷键冲突时会提示，不会屏蔽游戏或 Steam 输入。
 - 游戏中不接收鼠标或键盘输入；按 **Home** 打开 ReShade 主菜单后可拖动、缩放、锁定位置与尺寸。拖动后记忆自定义位置。
 - **精简／详细（Compact／Details）**显示 NR 状态、GPU 开销、帧率和 FG 状态；详细视图增加逐层开销与异常。切换视图或趋势时自动适应一次，手动缩放后保留尺寸偏好；也可主动点击**适应内容**。逐层链显示渲染、超分后、呈现等位置、模型配置和实际尺寸。两种视图均可选开**趋势（Trends）**，查看最近 **10／30／60 秒**，并选择帧率、帧间隔（ms）、NR GPU 或各 Pass GPU 曲线。
-- 顶部摘要和帧率曲线优先使用当前窗口可计入生成帧的**输出 FPS** 计数或估算。暂不可用时使用当前运行时的 **Present 回调节奏**，再回退到 **ImGui 更新节奏**。Nexus 独立补帧接管时，F11 的**游戏帧率**使用出画链实际接受的基础帧和插帧速率；其他路径仍显示补帧前的游戏帧节奏。补帧状态单独查看。悬停数值可查看当前来源，切换来源时重新开始相应曲线。帧间隔曲线保留实际回调间隔；GPU 曲线使用已完成的原始计时样本，以 **50 ms** 分桶并保留峰值，缺测时留空。
+- Nexus 接管输出、或当前窗口取得有效的第三方 XeFG 计数时，F11 的**游戏帧率**数值包含插帧；悬停可看来源。帧率趋势仍用游戏 **Present** 的节奏，不使用 SDK 总数。帧间隔曲线保留实际回调间隔，缺少时可回退到 ImGui 节奏；GPU 曲线使用已完成的计时样本，以 **50 ms** 分桶并保留峰值，缺测时留空。
 - 切换介入点、Pass 数量、模型或工作比例时，趋势会记录新的配置代次并保留前一段有效历史；无效区间显示为空缺，不把旧 GPU 样本当作当前配置。
 - **高级 → 运行时监视器**可设置 **0–100% 背景不透明度，默认 80%**；仅背景变淡，文字和曲线保持清晰。监视器内的**位置**菜单与高级页共用九宫格、自定义、适应内容和重置操作；高级页还可用水平／垂直偏移微调（UI 像素）。拖动会切回自定义位置。
 
@@ -985,7 +985,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | --- | --- |
 | **Render** | 在 DLSS 放大之前处理游戏颜色，使用渲染尺寸的深度和运动矢量，可能降低成本。使用 Ray Reconstruction 时，因重建前输入仍有噪声，保持兼容的 Upscaled 路径。 |
 | **Upscaled**（默认） | 在游戏 DLSS 输出之后、后续游戏处理与 HUD 之前运行。依赖可用的被截获 DLSS 资源。 |
-| **Present** | 请求处理游戏后处理与 HUD 完成后的呈现帧，位于 ReShade 效果与覆盖层之前。兼容的 Pre-FG 路径可改为在帧生成前服务 NR；实际路径看诊断。 |
+| **Present** | 请求处理游戏后处理与 HUD 完成后的呈现帧。在兼容的 DX12 交换链上，NR 在宿主场景特效之后、覆盖层之前运行。兼容的 Pre-FG 路径可改为在帧生成前服务 NR；实际路径看诊断。 |
 
 兼容的 Pre-FG 先增强游戏帧再交给 FG，成功时优先于普通 Present 的帧处理策略。
 
@@ -1154,7 +1154,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 另有 **F11** 监视器显示／隐藏键和 **F8** 模式循环键。F9／F10 独立且默认关闭。游戏、ReShade、Steam 和其他插件的重键需自行调整。
 
-最终呈现捕获同一帧 Present NR 前后画面，不含 ReShade 效果／覆盖层，之后恢复处理位置；**跨阶段链暂不支持**。模型缓冲是最后求值层在结果编辑、游戏色调映射和 UI 前的输入／输出，适合排查模型；动态效果还需实际移动视角比较。
+最终呈现捕获同一帧 Present NR 前后的画面，不含 ReShade 覆盖层，之后恢复处理位置；**跨阶段链暂不支持**。模型缓冲是最后求值层在结果编辑、游戏色调映射和 UI 前的输入／输出，适合排查模型；动态效果还需实际移动视角比较。
 
 <a id="zh-status"></a>
 ### 常见问题与恢复

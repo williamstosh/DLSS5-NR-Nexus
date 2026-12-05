@@ -1268,6 +1268,14 @@ struct __declspec(uuid("6a3f1e52-8c1d-4b7e-9f2a-5d0c3b4e7a91")) ComputeShadow {
   };
   std::unordered_map<uint64_t, ImageState> image_states;
   temporal_backend::vulkan::NativeDepthPassState native_depth_pass;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  struct DepthPassDiagnostics {
+    uint32_t native_begins = 0;
+    uint32_t nested_public_begins = 0;
+    uint32_t preserved_public_begins = 0;
+    uint32_t native_ends = 0;
+  } depth_pass_diagnostics;
+#endif
 };
 
 // Observe every Vulkan device before the first evaluate selects NR's owner,
@@ -1315,6 +1323,9 @@ inline void BeginNativeDepthPass(VkCommandBuffer commands, const VkRenderPassBeg
           a.separate_stencil,desc.type==reshade::api::resource_type::texture_2d &&
                              desc.texture.levels==1 && desc.texture.depth_or_layers==1);
       sh->native_depth_pass.Begin(v.image, final);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      sh->depth_pass_diagnostics.native_begins += bool(final);
+#endif
     }
   }
 } catch (...) {
@@ -1324,6 +1335,9 @@ inline void EndNativeDepthPass(VkCommandBuffer commands) {
   const auto found=command_lists.find(commands);
   if(found==command_lists.end()) return;
   if(auto* sh=found->second.list->get_private_data<ComputeShadow>()) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    sh->depth_pass_diagnostics.native_ends += sh->native_depth_pass.open.image != VK_NULL_HANDLE;
+#endif
     sh->native_depth_pass.End();
   }
 }
@@ -1566,7 +1580,15 @@ inline void OnBeginTrackedRenderPass(
     const reshade::api::render_pass_depth_stencil_desc*) {
   OnEndTrackedRenderPass(cmd_list);
   if (auto* shadow=cmd_list->get_private_data<ComputeShadow>()) {
-    shadow->native_depth_pass.Reset();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto open = shadow->native_depth_pass.open.image;
+#endif
+    shadow->native_depth_pass.ObservePublicBegin();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    shadow->depth_pass_diagnostics.nested_public_begins += open != VK_NULL_HANDLE;
+    shadow->depth_pass_diagnostics.preserved_public_begins +=
+        open != VK_NULL_HANDLE && open == shadow->native_depth_pass.open.image;
+#endif
   }
 }
 
@@ -2125,6 +2147,9 @@ inline void OnResetCommandList(reshade::api::command_list* cmd_list) {
   // ReShade notifies before vkBeginCommandBuffer. Clear binding state here,
   // but end the old use lifetime only after the native operation succeeds.
   if (ComputeShadow* const shadow = cmd_list->get_private_data<ComputeShadow>()) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    shadow->depth_pass_diagnostics = {};
+#endif
     shadow->pipeline = {};
     for (auto& set : shadow->sets) {
       set.order = 0;

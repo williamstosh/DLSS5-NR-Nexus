@@ -2313,6 +2313,13 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                   bridge.fence_in12, value, nullptr, nvof,
                   present->temporal_xefg_camera ? &kStandaloneCameraShader : nullptr,
                   nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, true, depth_policy)) {
+            if (native_depth && source_frame.native_depth == set->depth12
+                && present->temporal_native_depth_source != 0
+                && set->temporal_nr_guides.native_depth && set->temporal_nr_guides.guides.depth_ready) {
+              // The recorded input is a converted DX12 twin of this verified
+              // SR capture. Keep the original depth identity for comparison.
+              set->temporal_nr_guides.native_depth_source = present->temporal_native_depth_source;
+            }
             early_guides = &set->temporal_nr_guides;
             if (present->temporal_delivery != nullptr) *present->temporal_delivery = *early_guides;
             slot.temporal = early_guides->context;

@@ -111,6 +111,17 @@ struct NvofMotionStage {
   uint32_t SupportedGridMask() const { return optical_flow.capabilities.SupportedGridMask(); }
   uint32_t ActiveGrid() const { return active_grid; }
 
+  void ReleaseCompletedSources() noexcept {
+    if (upload_fence == nullptr) return;
+    const auto completed = upload_fence->GetCompletedValue();
+    if (completed == UINT64_MAX) return;
+    for (auto& upload : conversions) {
+      if (upload.value != 0 && completed >= upload.value) {
+        upload.source.Reset();
+      }
+    }
+  }
+
   bool Idle() const {
     if (upload_fence == nullptr) return true;
     const auto done = upload_fence->GetCompletedValue();
@@ -178,7 +189,6 @@ struct NvofMotionStage {
         || FAILED(upload.commands->Reset(upload.allocator.Get(), nullptr))) return product.result;
     auto* commands = upload.commands.Get();
     auto* const luma = optical_flow.inputs[next_input].texture.Get();
-    upload.source = frame.color;
     // Reuse the ordinary estimator snapshot; the main estimator must not
     // repeat this copy. The source need not support an SRV (e.g. DXGI B).
     constexpr auto sr = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -193,6 +203,8 @@ struct NvofMotionStage {
     Transition(commands, luma, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
     if (FAILED(commands->Close()) || (stage.source_fence != nullptr
         && FAILED(queue->Wait(stage.source_fence, stage.source_value)))) return product.result;
+    // Retain the source only after all pre-submit failure points have passed.
+    upload.source = frame.color;
     ID3D12CommandList* lists[]{commands};
     queue->ExecuteCommandLists(1, lists);
     *capture_state = sr;

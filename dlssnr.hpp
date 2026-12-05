@@ -332,6 +332,20 @@ struct DirectApi {
   uint64_t original_image_generation = 0;
 };
 
+// A successful fallback teaches only this model contract on the current
+// original runtime binding, not a policy for other Core contexts or passes.
+struct NrSignedCreateKey {
+  uint64_t image_generation = 0;
+  uint64_t init_generation = 0;
+  DirectCreateFn core_create = nullptr;
+  D3D12_COMMAND_LIST_TYPE list_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+  std::array<uint32_t, 4> extent{};
+  uint32_t flags = 0;
+  uint32_t preset = 0;
+  bool hdr = false;
+  bool operator==(const NrSignedCreateKey&) const = default;
+};
+
 enum class DirectLoadState : uint8_t {
   Unknown,
   Ready,
@@ -405,6 +419,7 @@ struct NrFeatureSlot {
   DirectReleaseFn release_feature = nullptr;
   bool via_core = false;
   bool direct_fallback = false;
+  std::optional<NrSignedCreateKey> signed_create_proof;
   const void* fallback_parameters = nullptr;
   std::shared_ptr<submission::RecordingStatus> fallback_recording;
   bool control_mask_bound = false;
@@ -1574,6 +1589,8 @@ inline bool original_nr_face_verified = false;  // Guarded by runtime_mutex.
 // Distinguishes local original-runtime Init lifetimes even if its image and
 // recording face survive. Guarded by runtime_mutex.
 inline uint64_t original_nr_init_generation = 0;
+inline std::array<NrSignedCreateKey, 8> nr_signed_create_routes{};
+inline uint32_t nr_signed_create_route_next = 0;
 // The same device with ReShade's wrapper peeled off, for IDENTITY only.
 // NGX keeps the wrapper (it is evaluated with the game's wrapped command
 // list and the pair has to match - unwrapping just the device is an
@@ -5458,14 +5475,30 @@ inline void ObserveOriginalNrContextFailure(bool via_core, NVSDK_NGX_Result resu
   }
 }
 
-inline void ObserveOriginalNrEvaluation(ID3D12GraphicsCommandList* list, bool via_core,
+inline void ObserveOriginalNrEvaluation(ID3D12GraphicsCommandList* list, NrFeatureSlot* slot,
                                         DirectEvaluateFn evaluate, NVSDK_NGX_Result result) {
-  ObserveOriginalNrContextFailure(via_core, result);
-  if (via_core || original_nr_face_verified || NVSDK_NGX_FAILED(result) || evaluate != direct_api.evaluate
-      || direct_runtime_failed || !CurrentOriginalNrApi()) return;
-  Microsoft::WRL::ComPtr<ID3D12Device> recording_device;
-  if (SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&recording_device))) && recording_device.Get() == direct_device) {
-    original_nr_face_verified = true;
+  ObserveOriginalNrContextFailure(slot->via_core, result);
+  if (slot->via_core || evaluate != direct_api.evaluate) return;
+  if (!original_nr_face_verified && NVSDK_NGX_SUCCEED(result)
+      && !direct_runtime_failed && CurrentOriginalNrApi()) {
+    Microsoft::WRL::ComPtr<ID3D12Device> recording_device;
+    if (SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&recording_device))) && recording_device.Get() == direct_device) {
+      original_nr_face_verified = true;
+    }
+  }
+  if (!slot->signed_create_proof) return;
+  if (const auto proof = std::exchange(slot->signed_create_proof, std::nullopt);
+      proof && proof->init_generation == original_nr_init_generation
+      && proof->image_generation == direct_api.original_image_generation
+      && proof->core_create == core_create_feature && CurrentOriginalNrApi()) {
+    const auto learned = std::ranges::find(nr_signed_create_routes, *proof);
+    if (NVSDK_NGX_SUCCEED(result) && !direct_runtime_failed && original_nr_face_verified) {
+      if (learned == nr_signed_create_routes.end()) {
+        nr_signed_create_routes[nr_signed_create_route_next++ % nr_signed_create_routes.size()] = *proof;
+      }
+    } else if (learned != nr_signed_create_routes.end()) {
+      *learned = {};
+    }
   }
 }
 
@@ -5771,7 +5804,8 @@ inline void* StreamlineFeatureLookupSeh(PFun_slGetFeatureFunction* lookup,
 // once for the requirements' GPU identity (see ReadNrRuntimeRequirements);
 // null leaves that identity "unknown", which every consumer treats as no
 // verdict.
-inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = false) {
+inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = false,
+                                  bool wait_for_prime = true) {
 #if defined(NR_NEXUS_TEST_NATIVE_NGX) && defined(NR_NEXUS_TEST_COLD_CPU_TRACE)
   const ColdCpuTraceScope cold_trace("PrimeNgxLoaderSymbols");
 #endif
@@ -5786,7 +5820,12 @@ inline void PrimeNgxLoaderSymbols(ID3D12Device* device, bool prepare_native = fa
     ngx_loader_prime_inversions.fetch_add(1, std::memory_order_relaxed);
     return;
   }
-  std::scoped_lock prime(ngx_loader_prime_mutex);
+  std::unique_lock prime(ngx_loader_prime_mutex, std::defer_lock);
+  if (wait_for_prime) {
+    prime.lock();
+  } else if (!prime.try_lock()) {
+    return;
+  }
   NgxLoaderSymbols& symbols = ngx_loader_staging;
 
   if (!symbols.nr_ready && !symbols.nr_failed) {
@@ -6662,6 +6701,7 @@ inline void ReleaseNrSlot(
     uint32_t slot_index,
     bool retire = false) {
   NrFeatureSlot& slot = state.slots[slot_index];
+  slot.signed_create_proof.reset();
   if (slot.handle == nullptr && slot.parameters == nullptr && slot.edit_reuse == nullptr) {
     slot.control_mask_bound = false;
     slot.jitter_bound = false;
@@ -7326,10 +7366,11 @@ inline bool EnsureDirectRuntime(ID3D12GraphicsCommandList* command_list,
         return false;
       }
     }
-    // Provider adoption and recording are serialized by the NGX turn and
-    // runtime_mutex. Scope this exception to a real Provider change on the
-    // same device. Other teardown paths still require every recording.
-    bool scoped_proof = same_device && !same_instance
+    // Device and provider replacement retire NR resources, not the borrowed
+    // guide capture's owner. Even across devices, only the inventory below
+    // and completely classified independent captures may narrow the proof.
+    // The same provider's interface-only switch still uses the full proof.
+    bool scoped_proof = (!same_device || !same_instance)
         && queue_tracking_active.load(std::memory_order_acquire);
     std::vector<const void*> teardown_objects;
     if (scoped_proof) {
@@ -9817,36 +9858,6 @@ inline bool EnsureNrFeature(
   if (slot.failed || !EnsureDirectRuntime(command_list)) return false;
   slot.memory_failure = false;
 
-  if (slot.parameters == nullptr) {
-#if defined(NR_NEXUS_TEST_NATIVE_NGX) && defined(NR_NEXUS_TEST_COLD_CPU_TRACE)
-    ColdCpuTraceScope allocation_trace("SDK.CoreAllocateParameters");
-#endif
-    const bool runtime_allocator = direct_api.allocate != nullptr && direct_api.destroy != nullptr;
-    const auto allocate = slot.direct_fallback || original_signed_runtime
-                              ? (runtime_allocator ? direct_api.allocate : bridge::AllocateOwnedParameters)
-                              : core_allocate_parameters;
-    slot.destroy_parameters = slot.direct_fallback || original_signed_runtime
-                                  ? (runtime_allocator ? direct_api.destroy : bridge::DestroyOwnedParameters)
-                                  : core_destroy_parameters;
-    const NVSDK_NGX_Result allocate_result = allocate(&slot.parameters);
-#if defined(NR_NEXUS_TEST_NATIVE_NGX) && defined(NR_NEXUS_TEST_COLD_CPU_TRACE)
-    allocation_trace.End();
-#endif
-    last_result = static_cast<uint32_t>(allocate_result);
-    if (NVSDK_NGX_FAILED(allocate_result) || slot.parameters == nullptr) {
-      slot.failed = true;
-      slot.memory_failure = allocate_result == NVSDK_NGX_Result_FAIL_OutOfGPUMemory;
-      if (slot.memory_failure) {
-        ObserveAdaptiveAllocationFailure(E_OUTOFMEMORY);
-      } else if (AdaptivePreparationActive()) {
-        active_adaptive_frame->session->Fail(active_adaptive_frame->generation);
-      }
-      slot.failed_ns = SteadyNowNs();
-      Log(reshade::log::level::error, "DLSS-NR AllocateParameters failed");
-      return false;
-    }
-  }
-  NVSDK_NGX_Parameter* parameters = slot.parameters;
   const uint32_t logical_pass = state.pass_offset + slot_index;
   const uint32_t requested = (logical_pass == 0 || pass_preset[logical_pass - 1].load() == 0
                                  ? preset.load() : pass_preset[logical_pass - 1].load());
@@ -9867,6 +9878,57 @@ inline bool EnsureNrFeature(
       create_input_height = create_output_height = capacity.height;
     }
   }
+  const bool may_use_core = !original_signed_runtime && parameter_runtime_via_core.load()
+                            && core_create_feature != nullptr;
+  std::optional<NrSignedCreateKey> create_key;
+  if (may_use_core && original_nr_init_generation != 0 && CurrentOriginalNrApi()) {
+    create_key = NrSignedCreateKey{.image_generation = direct_api.original_image_generation,
+        .init_generation = original_nr_init_generation, .core_create = core_create_feature,
+        .list_type = command_list->GetType(),
+        .extent = {create_input_width, create_input_height, create_output_width, create_output_height},
+        .flags = NrCreateFlags(state.create_flags, resources.hdr_mode != 0), .preset = slot.nr_preset,
+        .hdr = resources.hdr_mode != 0};
+  }
+  if (slot.signed_create_proof != create_key) {
+    slot.signed_create_proof.reset();
+  }
+  auto learned = (create_key ? std::ranges::find(nr_signed_create_routes, *create_key)
+                             : nr_signed_create_routes.end());
+  const bool use_learned_signed = !slot.direct_fallback && slot.parameters == nullptr
+                                  && learned != nr_signed_create_routes.end();
+  if (slot.parameters == nullptr) {
+#if defined(NR_NEXUS_TEST_NATIVE_NGX) && defined(NR_NEXUS_TEST_COLD_CPU_TRACE)
+    ColdCpuTraceScope allocation_trace("SDK.CoreAllocateParameters");
+#endif
+    const bool runtime_allocator = direct_api.allocate != nullptr && direct_api.destroy != nullptr;
+    const auto allocate = slot.direct_fallback || original_signed_runtime || use_learned_signed
+                              ? (runtime_allocator ? direct_api.allocate : bridge::AllocateOwnedParameters)
+                              : core_allocate_parameters;
+    slot.destroy_parameters = slot.direct_fallback || original_signed_runtime || use_learned_signed
+                                  ? (runtime_allocator ? direct_api.destroy : bridge::DestroyOwnedParameters)
+                                  : core_destroy_parameters;
+    const NVSDK_NGX_Result allocate_result = allocate(&slot.parameters);
+#if defined(NR_NEXUS_TEST_NATIVE_NGX) && defined(NR_NEXUS_TEST_COLD_CPU_TRACE)
+    allocation_trace.End();
+#endif
+    last_result = static_cast<uint32_t>(allocate_result);
+    if (NVSDK_NGX_FAILED(allocate_result) || slot.parameters == nullptr) {
+      if (use_learned_signed) {
+        *learned = {};
+      }
+      slot.failed = true;
+      slot.memory_failure = allocate_result == NVSDK_NGX_Result_FAIL_OutOfGPUMemory;
+      if (slot.memory_failure) {
+        ObserveAdaptiveAllocationFailure(E_OUTOFMEMORY);
+      } else if (AdaptivePreparationActive()) {
+        active_adaptive_frame->session->Fail(active_adaptive_frame->generation);
+      }
+      slot.failed_ns = SteadyNowNs();
+      Log(reshade::log::level::error, "DLSS-NR AllocateParameters failed");
+      return false;
+    }
+  }
+  NVSDK_NGX_Parameter* parameters = slot.parameters;
   SetNrCreateParameters(parameters, create_input_width, create_input_height, create_output_width,
                         create_output_height, state.create_flags, resources.hdr_mode != 0, slot.nr_preset);
   // v8.5.0-rc8: the create's shape before it runs.  Endfield rc4/rc5 died in
@@ -9884,9 +9946,9 @@ inline bool EnsureNrFeature(
   submission::TrackUse(command_list, &direct_api, submission::UseKind::kProvider);
   submission::TrackUse(command_list, slot.parameters, submission::UseKind::kProvider);
   const auto create_recording = submission::ObserveRecording(command_list);
-  const bool try_core = !original_signed_runtime && !slot.direct_fallback && parameter_runtime_via_core.load()
-                        && core_create_feature != nullptr;
+  const bool try_core = may_use_core && !slot.direct_fallback && !use_learned_signed;
   const auto create_started_ns = SteadyNowNs();
+  bool core_returned = false;
   NVSDK_NGX_Result result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
   {
     DirectCallScope ngx_direct_call;
@@ -9900,6 +9962,7 @@ inline bool EnsureNrFeature(
             kFeatureDlssNr,
             parameters,
             &slot.handle);
+        core_returned = true;
         slot.via_core = NVSDK_NGX_SUCCEED(result) && slot.handle != nullptr;
       }
       if (result == NVSDK_NGX_Result_FAIL_OutOfGPUMemory) {
@@ -9949,20 +10012,29 @@ inline bool EnsureNrFeature(
   }
   ObserveOriginalNrContextFailure(try_core, result);
   last_result = static_cast<uint32_t>(result);
-  if (try_core && !slot.via_core && !direct_api.borrowed_core_context && !slot.memory_failure) {
-    // Failed Core Create may still have recorded commands. Keep its parameter
-    // family alive, then retry the signed family on a different legal recording.
+  const bool failed_create = NVSDK_NGX_FAILED(result) || slot.handle == nullptr;
+  const bool fall_back_to_signed = try_core && !slot.via_core && !direct_api.borrowed_core_context
+                                   && !slot.memory_failure;
+  if (use_learned_signed && failed_create) {
+    *learned = {};
+  }
+  if (fall_back_to_signed || (use_learned_signed && failed_create && !slot.memory_failure)) {
+    // A failed Create may still record commands. Retire its own parameter
+    // family, and only try the other family on a different legal recording.
     const auto* failed_parameters = slot.parameters;
     slot.tracked_since_create = queue_tracking_active.load(std::memory_order_relaxed);
-    slot.via_core = true;
+    slot.via_core = fall_back_to_signed;
     ReleaseNrSlot(state, slot_index, true);
-    slot.direct_fallback = true;
+    slot.direct_fallback = fall_back_to_signed;
+    if (core_returned && fall_back_to_signed && result == NVSDK_NGX_Result_FAIL_UnableToInitializeFeature) {
+      slot.signed_create_proof = create_key;
+    }
     slot.fallback_parameters = failed_parameters;
     slot.fallback_recording = create_recording;
     slot.preparation_recording = create_recording;
     return false;
   }
-  if (NVSDK_NGX_FAILED(result) || slot.handle == nullptr) {
+  if (failed_create) {
     slot.failed = true;
     slot.failed_ns = SteadyNowNs();
     if (!slot.memory_failure && AdaptivePreparationActive()) {
@@ -9993,6 +10065,9 @@ inline bool EnsureNrFeature(
     }
     Log(reshade::log::level::error, message.str());
     return false;
+  }
+  if (use_learned_signed) {
+    slot.signed_create_proof = create_key;
   }
   RefreshActiveFeatureCount();
   ++nr_features_created;
@@ -12754,15 +12829,22 @@ inline void BindComparisonContext(const FeatureState& feature, const FeatureStat
   auto& sample = segment.comparison;
   auto& identity = sample.identity;
   identity.source_generation = (present != nullptr ? present->diagnostic_source_generation : feature.source_generation);
+  // Present already proved which output owns this recording, even when
+  // adaptive resolution has no session. The monitor must not guess the owner
+  // of a completed duration from unrelated or more recent frames.
+  if (present != nullptr) identity.display_output_generation = present->adaptive_output.generation;
   if (active_adaptive_frame != nullptr && active_adaptive_frame->session != nullptr
       && active_adaptive_frame->session->status.display_stage == sample.stage) {
     const auto& display_status = active_adaptive_frame->session->status;
-    const bool has_source = identity.source_generation != 0;
-    identity.display_output_generation = display_status.display_output_generation;
-    if (identity.source_generation == 0) identity.source_generation = display_status.display_source_generation;
-    if (auto* scope = TouchAdaptiveCompletionScope(sample.stage,
-            {identity.display_output_generation, identity.source_generation}, static_cast<int64_t>(sample.recorded_ns))) {
-      scope->has_source |= has_source;
+    if (identity.display_output_generation == 0
+        || identity.display_output_generation == display_status.display_output_generation) {
+      const bool has_source = identity.source_generation != 0;
+      identity.display_output_generation = display_status.display_output_generation;
+      if (identity.source_generation == 0) identity.source_generation = display_status.display_source_generation;
+      if (auto* scope = TouchAdaptiveCompletionScope(sample.stage,
+              {identity.display_output_generation, identity.source_generation}, static_cast<int64_t>(sample.recorded_ns))) {
+        scope->has_source |= has_source;
+      }
     }
   }
   identity.source_feature = (present != nullptr ? present->diagnostic_source_feature : feature.source_feature);
@@ -17963,19 +18045,20 @@ inline bool RecordInline(
       }
       {
         DirectCallScope ngx_direct_call;
+        const auto evaluate = feature.slots[pass].evaluate_feature != nullptr
+                                  ? feature.slots[pass].evaluate_feature
+                                  : (feature.slots[pass].via_core ? core_evaluate_feature : direct_api.evaluate);
         try {
-          const auto evaluate = feature.slots[pass].evaluate_feature != nullptr
-                                    ? feature.slots[pass].evaluate_feature
-                                    : (feature.slots[pass].via_core ? core_evaluate_feature : direct_api.evaluate);
           nr_result = evaluate(command_list, feature.slots[pass].handle, feature.slots[pass].parameters, nullptr);
           nr_returned = true;
-          ObserveOriginalNrEvaluation(command_list, feature.slots[pass].via_core, evaluate, nr_result);
+          ObserveOriginalNrEvaluation(command_list, &feature.slots[pass], evaluate, nr_result);
         } catch (...) {
           // The shared failure path below retains the game DLSS output,
           // releases the handle, and arms the correct retry policy; the
           // exception only substitutes the result code.
           Log(reshade::log::level::error, "feature 18 evaluate raised an exception");
           nr_result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
+          ObserveOriginalNrEvaluation(command_list, &feature.slots[pass], evaluate, nr_result);
         }
       }
       if (edit.composed_motion) {
@@ -20649,16 +20732,17 @@ inline bool RecordInlinePreSR(
       bool nr_returned = false;
       {
         DirectCallScope ngx_direct_call;
+        const auto evaluate = feature.slots[pass].evaluate_feature != nullptr
+                                  ? feature.slots[pass].evaluate_feature
+                                  : (feature.slots[pass].via_core ? core_evaluate_feature : direct_api.evaluate);
         try {
-          const auto evaluate = feature.slots[pass].evaluate_feature != nullptr
-                                    ? feature.slots[pass].evaluate_feature
-                                    : (feature.slots[pass].via_core ? core_evaluate_feature : direct_api.evaluate);
           nr_result = evaluate(command_list, feature.slots[pass].handle, feature.slots[pass].parameters, nullptr);
           nr_returned = true;
-          ObserveOriginalNrEvaluation(command_list, feature.slots[pass].via_core, evaluate, nr_result);
+          ObserveOriginalNrEvaluation(command_list, &feature.slots[pass], evaluate, nr_result);
         } catch (...) {
           Log(reshade::log::level::error, "pre-SR feature 18 evaluate raised an exception");
           nr_result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
+          ObserveOriginalNrEvaluation(command_list, &feature.slots[pass], evaluate, nr_result);
         }
       }
       if (!same_stage_stack && edit.composed_motion) {
@@ -21696,6 +21780,7 @@ struct NativePreFgBindings {
   uint64_t serial = 0;
   uint64_t decision = 0;
   bool redelivery = false;
+  output_framerate::NativeWorkerEvaluation worker_evaluation;
 };
 
 // Wrappers precede the present helpers they invoke; this dependency requires a declaration.
@@ -23924,13 +24009,12 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
               return;
             }
             std::shared_ptr<native_guide_queue::GuideReadPacket> packet;
-            const auto frontend = standalone_xefg_frontend.load(std::memory_order_acquire);
             const auto configuration = configuration_generation.load(std::memory_order_relaxed);
             for (const auto& pending : pending_submissions) {
               if (pending.guide_read == nullptr) continue;
               auto* producer = pending.guide_read->producer;
               if (producer == nullptr || std::count(actual_lists, actual_lists + actual_count, producer) != 1
-                  || !submission::CanForwardGuideRead(pending, actual, producer, frontend, configuration)) continue;
+                  || !submission::CanForwardGuideRead(pending, actual, producer, configuration)) continue;
               if (packet != nullptr) {
                 forward(actual, actual_count, actual_lists);
                 return;
@@ -27437,9 +27521,10 @@ inline void PreloadNrRuntime(ID3D12Device* device) {
   // LoadLibraryW under the mutex, which is the inversion this release
   // removes.  The loader half now runs first with NO lock held and
   // publishes atomically; LoadDirectApi keeps the mutex and only adopts it.
-  const DirectLoadState load_state_before = direct_load_state;
   PrimeNgxLoaderSymbols(device);
-  RuntimeLock lock(runtime_mutex);
+  RuntimeTryLock lock(runtime_mutex);
+  if (!lock.owns_lock()) return;
+  const DirectLoadState load_state_before = direct_load_state;
   if (LoadDirectApi()) {
     if (load_state_before != DirectLoadState::Ready) {
       Log(reshade::log::level::info, "signed NR runtime (nvngx_dlssnr.dll) pre-loaded at device init");
@@ -27455,7 +27540,24 @@ inline void PreloadNrRuntime(ID3D12Device* device) {
 // D3D12 swapchain runs it (OnInitSwapchain).
 inline std::atomic_bool dx11_source_off_device_deferred{false};
 
+// ReShade calls init_device while holding its D3D12 adapter mutex. A
+// concurrent NR SDK call can hold runtime_mutex and request that host mutex.
+// Preserve birth-time hooks, but retire runtime state only on a later Present.
+inline std::atomic_bool d3d12_device_maintenance_pending{false};
+
+inline void ServiceD3D12DeviceMaintenance() {
+  if (!d3d12_device_maintenance_pending.load(std::memory_order_acquire) || HoldingRuntimeLock()) return;
+  RuntimeTryLock lock(runtime_mutex);
+  if (!lock.owns_lock()
+      || !fg::xefg::SetSdkDetoursEnabled(xefg_sdk_detours_enabled.load(std::memory_order_relaxed), /*wait=*/false)
+      || !d3d12_device_maintenance_pending.exchange(false, std::memory_order_acq_rel)) return;
+  fg::xefg::ReconcileNrService();
+  screenshot::ConsumeDeferredDeviceAbort();
+}
+
 inline void OnInitDevice(reshade::api::device* device) {
+  const bool d3d12_device =
+      device != nullptr && device->get_api() == reshade::api::device_api::d3d12;
   if (device != nullptr && !bridge_creating_device
       && !dx11_present_color_registered.load(std::memory_order_acquire)) {
     std::scoped_lock lock(dx11_present_color_registration_mutex);
@@ -27528,13 +27630,13 @@ inline void OnInitDevice(reshade::api::device* device) {
     vulkan_device_seen.store(true, std::memory_order_relaxed);
     vk::OnInitDevice(device);
   }
-  fg::xefg::Configure(fg_service::Service, fg_service::PrepareCapture, fg_service::Retire,
-      fg_service::Requested, present_block_hudless.load(std::memory_order_relaxed),
-      xefg_sdk_detours_enabled.load(std::memory_order_relaxed), fg_service::PrepareRuntime);
-  fg::xefg::Poll();
+  if (fg::xefg::Configure(fg_service::Service, fg_service::PrepareCapture, fg_service::Retire,
+          fg_service::Requested, present_block_hudless.load(std::memory_order_relaxed),
+          xefg_sdk_detours_enabled.load(std::memory_order_relaxed), fg_service::PrepareRuntime,
+          /*reconcile_now=*/!d3d12_device)) {
+    fg::xefg::Poll(/*force_discovery=*/true, /*reap_retired=*/!d3d12_device);
+  }
   InstallHooks();
-  const bool d3d12_device =
-      device != nullptr && device->get_api() == reshade::api::device_api::d3d12;
   // A-6: under DX11Source=off a D3D12 device is not yet a D3D12 game - a
   // third-party tool in a D3D11 game creates one too - so its half waits
   // for a D3D12 swapchain.
@@ -27564,12 +27666,17 @@ inline void OnInitDevice(reshade::api::device* device) {
     ServeD3D12Device(device);
   }
   InstallStreamlineHooks();
-  if (d3d12_device && !defer_d3d12) {
-    PreloadNrRuntime(reinterpret_cast<ID3D12Device*>(device->get_native()));
+  if (d3d12_device) {
+    if (!defer_d3d12 && hooks_enabled.load(std::memory_order_relaxed)) {
+      // Keep discovery outside a detoured evaluate. The first runtime user
+      // adopts the published symbols without waiting here for runtime_mutex.
+      PrimeNgxLoaderSymbols(reinterpret_cast<ID3D12Device*>(device->get_native()),
+                            /*prepare_native=*/false, /*wait_for_prime=*/false);
+    }
+    screenshot::DeferDeviceAbort();
+    d3d12_device_maintenance_pending.store(true, std::memory_order_release);
+    return;
   }
-  // A new device means any in-flight capture's readback buffers belong to
-  // the old device. Abort it - the screenshot worker releases the buffers
-  // after the settle window, or immediately on shutdown.
   RuntimeLock lock(runtime_mutex);
   screenshot::AbortPending();
 }
@@ -30818,7 +30925,9 @@ inline void CancelDx12HostColor(reshade::api::swapchain* swapchain) {
   std::erase_if(dx12_host_color_turns, [swapchain](const auto& turn) { return turn.swapchain == swapchain; });
 }
 
-inline bool DeferDx12HostColor(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, bool auto_fallback) {
+// True means this exact callback already belongs to native FG, or its
+// ordinary colour will run later at the matching host overlay.
+inline bool ResolveDx12HostColorTurn(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, bool auto_fallback) {
   if (queue == nullptr || swapchain == nullptr || queue->get_device() == nullptr
       || queue->get_device()->get_api() != reshade::api::device_api::d3d12
       || swapchain->get_back_buffer_count() == 0) return false;
@@ -30827,19 +30936,49 @@ inline bool DeferDx12HostColor(reshade::api::command_queue* queue, reshade::api:
   const auto native = swapchain->get_native();
   const auto color = swapchain->get_current_back_buffer();
   const auto output = output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), color.handle);
-  if (!output || OtherFgOwnsTemporalOutput(output)) return false;
-  std::shared_ptr<temporal_backend::client::Module> module;
-  {
-    std::shared_lock lock(temporal_backend::client::modules.mutex);
-    module = temporal_backend::client::modules.current;
+  if (!output || native == 0) return false;
+  auto* const object = reinterpret_cast<IUnknown*>(native);
+  if (enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent
+      && fg::native_options::ObservesPresentDecisions() && StreamlineBaseIdentity(object) == nullptr) {
+    const auto endpoint = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(object));
+    const auto buffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
+        reinterpret_cast<IUnknown*>(color.handle)));
+    // Claim the actual callback before host effects. A later SDK outcome
+    // must not reinterpret an already accepted worker's pre-overlay turn.
+    if (output_framerate::ConsumeNativeWorkerPresent(output, endpoint, buffer, GetCurrentThreadId(), SteadyNowNs())) {
+      RuntimeLock lock(runtime_mutex);
+      const auto owner = present_streams.find(swapchain);
+      if (owner != present_streams.end() && owner->second.output == output) {
+        InvalidatePresentBaseFrames(&owner->second);
+      }
+      if (screenshot::WantsFinalPresent()) {
+        screenshot::internal::requires_passthrough_frame.store(true, std::memory_order_release);
+        RejectNativeFgFinalComparison();
+      }
+      present_frames_seen.fetch_add(1, std::memory_order_relaxed);
+      CountNrDecline(NrDeclineReason::kPresentPreFg);
+      return true;
+    }
   }
-  auto* frontend = reinterpret_cast<IDXGISwapChain4*>(native);
-  if (frontend == nullptr || module == nullptr || module->owns_frontend12 == nullptr
-      || !module->owns_frontend12(frontend)) return false;
+  if (OtherFgOwnsTemporalOutput(output)) return false;
+  Microsoft::WRL::ComPtr<IDXGISwapChain1> chain;
+  if (FAILED(reinterpret_cast<IUnknown*>(native)->QueryInterface(IID_PPV_ARGS(&chain)))) return false;
+  // An ordinary DX12 Present can have host or add-on producers even without
+  // Nexus frame generation. On a matching direct-color runtime, give them
+  // the same pre-overlay handoff as a Nexus frontend.
+  if (!enabled.load(std::memory_order_relaxed) || (!PresentHookServes(false) && !auto_fallback)) {
+    std::shared_ptr<temporal_backend::client::Module> module;
+    {
+      std::shared_lock lock(temporal_backend::client::modules.mutex);
+      module = temporal_backend::client::modules.current;
+    }
+    if (module == nullptr || module->owns_frontend12 == nullptr
+        || !module->owns_frontend12(reinterpret_cast<IDXGISwapChain4*>(native))) return false;
+  }
   DXGI_SWAP_CHAIN_DESC1 desc = {};
   HWND window = nullptr;
-  if (FAILED(frontend->GetHwnd(&window)) || window == nullptr || window != swapchain->get_hwnd()
-      || FAILED(frontend->GetDesc1(&desc)) || desc.SampleDesc.Count != 1) return false;
+  if (FAILED(chain->GetHwnd(&window)) || window == nullptr || window != swapchain->get_hwnd()
+      || FAILED(chain->GetDesc1(&desc)) || desc.SampleDesc.Count != 1) return false;
   // A stock effect runtime uses a separate scene target for X8 formats and
   // copies it back after the overlay. Keep those chains on the previous path.
   if (desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
@@ -30900,6 +31039,7 @@ inline void OnPresent(
     uint32_t dirty_rect_count,
     const reshade::api::rect* dirty_rects) {
   if (shutting_down.load(std::memory_order_acquire)) return;
+  ServiceD3D12DeviceMaintenance();
   CancelLateBridgePresent(swapchain);
   CancelDx12HostColor(swapchain);
   GuardHook([&] {
@@ -30954,7 +31094,22 @@ inline void OnPresent(
   // "did the addon get ticked", not "did it get far".
   fg::xefg::Poll(false);
   presents_observed.fetch_add(1, std::memory_order_relaxed);
-  fg::native_options::Poll();
+  fg::native_options::Poll(+[]() noexcept -> fg::native_options::ActiveOptions {
+    // A title can ship Streamline for super resolution alone. Looking up a
+    // missing feature logs an SDK error; wait for a named plugin or actual
+    // native FG evidence before asking the host about it.
+    if (native_fg_last_submission_ns.load(std::memory_order_relaxed) == 0
+        && present_fg_flips.load(std::memory_order_relaxed) == 0 && GetModuleHandleW(L"sl.dlss_g.dll") == nullptr) {
+      return {.has_lookup = true};
+    }
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(0, L"sl.interposer.dll", &module)) return {};
+    const std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> interposer(module, FreeLibrary);
+    const auto lookup = reinterpret_cast<PFun_slGetFeatureFunction*>(
+        GetProcAddress(interposer.get(), "slGetFeatureFunction"));
+    return {.has_lookup = (lookup != nullptr),
+            .function = StreamlineFeatureLookupSeh(lookup, sl::kFeatureDLSS_G, "slDLSSGSetOptions")};
+  });
   // The foreign-session discriminator (P4 A1): the presenting queue's device
   // API.  Two relaxed loads and two stores on the present thread; the sticky
   // flags are what keep every foreign-path install out of D3D12 sessions.
@@ -31219,7 +31374,7 @@ inline void OnPresent(
     });
   }
   if (!after_producers && !observe_dx11_temporal && source == nullptr && destination == nullptr && dirty_rect_count == 0) {
-    GuardHook([&] { after_producers = DeferDx12HostColor(queue, swapchain, fg_fallback); });
+    GuardHook([&] { after_producers = ResolveDx12HostColorTurn(queue, swapchain, fg_fallback); });
   }
   if (!after_producers) {
     if (observe_dx11_temporal) {
@@ -34720,8 +34875,7 @@ inline void DrawSectionHookPoint(const ui::PanelText& text, reshade::api::effect
       "  Render: on the game's image before DLSS upscales it, against the"
       " game's own depth and motion (Ray Reconstruction keeps Upscaled: its"
       " input is still noisy).  Present: on the finished frame the game"
-      " presents, after its own post-processing and HUD, before ReShade's"
-      " effects.",
+      " presents, after its own post-processing and HUD.",
       ui::text::kHookTips, kHookValues);
   const auto plan = RequestedStagePlan();
   if (!plan.valid || plan.requested[0] != plan.effective[0]) {
@@ -39945,6 +40099,14 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
     if (auto stream = present_streams.find(swapchain); stream != present_streams.end()) {
       if (!resize && stream->second.standalone_depth11 != nullptr) {
         stream->second.standalone_depth11->Retire(depth_section && depth_section->OwnsSection() ? bridge.context_native : nullptr);
+      }
+      if (resize && device != nullptr && device->get_api() == reshade::api::device_api::d3d12) {
+        // The host announces Resize before the application-buffer check. Return
+        // our completed source colors here, even if no next Present arrives.
+        auto& state = stream->second;
+        state.standalone_submission.ReleaseCompletedSourceColors(state.standalone_guides);
+        state.temporal_nr_submission.ReleaseCompletedSourceColors(state.temporal_nr_guides);
+        state.temporal_body_submission.ReleaseCompletedSourceColors(state.temporal_body_delivery);
       }
       if (auto& dlaa = stream->second.dlaa; dlaa.output != nullptr) {
         stream->second.standalone_submission.WaitForRetirement();

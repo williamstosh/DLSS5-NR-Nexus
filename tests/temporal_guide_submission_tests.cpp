@@ -15,7 +15,9 @@
 #include <utility>
 #include <vector>
 
+#include <native_guide_read.hpp>
 #include <temporal_client.hpp>
+#include <temporal/nvof_stage.hpp>
 
 #include "d3d12_test_gpu.hpp"
 
@@ -78,9 +80,92 @@ void Wait(const GuideSubmission::ReadPoint& point) {
   CloseHandle(event);
   Check(waited == WAIT_OBJECT_0 && point.fence->GetCompletedValue() != UINT64_MAX, "healthy queue retirement");
 }
+void CheckCompletedSourceRetirement() {
+  d3d12_test::Gpu gpu;
+  auto done_color = gpu.Texture(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM);
+  auto pending_color = gpu.Texture(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM);
+  auto depth_color = gpu.Texture(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM);
+  auto protected_motion = gpu.Texture(32, 32, DXGI_FORMAT_R16G16_FLOAT);
+  ComPtr<ID3D12Fence> direct, compute, upload;
+  Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&direct)))
+        && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&compute)))
+        && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&upload))), "real fence setup");
+  backend::dx12::NvofMotionStage nvof;
+  nvof.upload_fence = upload;
+  nvof.conversions[0].source = done_color;
+  nvof.conversions[0].value = 1;
+  nvof.conversions[1].source = pending_color;
+  nvof.conversions[1].value = 2;
+  auto context = std::make_shared<backend::client::Dx12Context>(gpu.device.Get(),32,32,
+      DXGI_FORMAT_R8G8B8A8_UNORM,backend::Shader{});
+  context->module=std::make_shared<backend::client::Module>();
+  context->module->destroy=+[](void*) noexcept {};
+  context->module->release_completed_nvof_sources=+[](void* pointer) noexcept {
+    static_cast<backend::dx12::NvofMotionStage*>(pointer)->ReleaseCompletedSources();
+  };
+  context->native=&nvof;
+  backend::client::Delivery delivery;
+  delivery.context=context;
+  GuideSubmission submission;
+  submission.device=gpu.device;
+  submission.queue=gpu.queue;
+  submission.fence=direct;
+  submission.submitted=submission.signaled=2;
+  for (unsigned i=0;i<3;++i) submission.slots[i]=std::make_unique<GuideSubmission::Slot>();
+  auto& submitted=*submission.slots[0];
+  auto& pending=*submission.slots[1];
+  auto& split=*submission.slots[2];
+  submitted.inputs[0]=done_color;
+  submitted.inputs[1]=protected_motion;
+  submitted.fence_value=1;
+  pending.inputs[0]=pending_color;
+  pending.fence_value=2;
+  split.inputs[0]=depth_color;
+  split.fence_value=1;
+  split.depth_done={.fence=compute,.value=1};
+  Check(SUCCEEDED(direct->Signal(1)) && SUCCEEDED(upload->Signal(1)),"complete only first DIRECT and upload dependency");
+  submission.ReleaseCompletedSourceColors(delivery);
+  Check(submitted.inputs[0]==nullptr && nvof.conversions[0].source==nullptr,
+       "without DLAA, release completed guide and upload source");
+  Check(pending.inputs[0]!=nullptr && nvof.conversions[1].source!=nullptr
+        && split.inputs[0]!=nullptr && submitted.inputs[1]==protected_motion && delivery.context==context,
+        "unfinished DIRECT, upload, split-depth or non-colour owner stays intact");
+  ComPtr<ID3D12Fence> removed_depth;
+  Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&removed_depth)))
+        && SUCCEEDED(removed_depth->Signal(UINT64_MAX))
+        && removed_depth->GetCompletedValue()==UINT64_MAX, "represent the documented fence removal sentinel");
+  split.depth_done={.fence=removed_depth,.value=1};
+  submission.ReleaseCompletedSourceColors(delivery);
+  const bool retained_through_removed_fence = split.inputs[0]!=nullptr;
+  split.depth_done={.fence=compute,.value=1};
+  if (!retained_through_removed_fence) split.inputs[0]=depth_color;
+  Check(SUCCEEDED(direct->Signal(2)) && SUCCEEDED(upload->Signal(2)) && SUCCEEDED(compute->Signal(1)),
+       "complete the remaining actual fence versions");
+  submission.ReleaseCompletedSourceColors(delivery);
+  Check(retained_through_removed_fence, "depth removal sentinel cannot authorize source color release");
+  Check(pending.inputs[0]==nullptr && split.inputs[0]==nullptr && nvof.conversions[1].source==nullptr
+        && submitted.inputs[1]==protected_motion,"release only after real fence completion");
+  std::cout << "Resize reference retirement passed: actual DIRECT / split and NVOF fences; no DLAA; non-colour preserved\n";
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) try {
+  using namespace renodx::addons::dlss5::native_guide_queue;
+  GuideReadPacket frontend_packet;
+  frontend_packet.frontend = 7;
+  frontend_packet.buffer_generation = 3;
+  Check(!frontend_packet.HasCurrentFrontend(), "unregistered guide frontend cannot publish a reader");
+  auto frontend_lease = std::make_shared<GuideFrontend>(7, 3);
+  frontend_packet.frontend_owner = frontend_lease;
+  Check(frontend_packet.HasCurrentFrontend(), "guide submission accepts the current independent frontend generation");
+  frontend_packet.buffer_generation = 2;
+  Check(!frontend_packet.HasCurrentFrontend(), "old packet does not belong to the current buffer generation");
+  frontend_packet.buffer_generation = 3;
+  frontend_lease->current.store(false);
+  Check(!frontend_packet.HasCurrentFrontend(), "frontend retired while a packet still exists");
+  frontend_lease = std::make_shared<GuideFrontend>(7, 3);
+  Check(!frontend_packet.HasCurrentFrontend(), "recycled handle and generation cannot revive an old packet");
   if (argc != 1 && (argc != 4 || std::wstring_view(argv[1]) != L"--resolved-depth")) {
     std::cerr << "usage: temporal_guide_submission_tests [--resolved-depth <companion.dll> <guides.cso>]\n";
     return 2;
@@ -94,6 +179,7 @@ int wmain(int argc, wchar_t** argv) try {
   if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
     debug->EnableDebugLayer();
   }
+  if (argc == 1) CheckCompletedSourceRetirement();
   if (argc == 4) {
     d3d12_test::Gpu gpu;
     std::ifstream shader_file(std::filesystem::path(argv[3]), std::ios::binary);

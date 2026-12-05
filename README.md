@@ -44,7 +44,7 @@ The Witcher 3 — Velen · Crookback Bog
 <a id="en-features"></a>
 ### What makes Nexus different
 
-This page describes the features in v0.9.0. See the guide for compatibility conditions on specific combinations.
+This page describes the features in v0.9.1. See the guide for compatibility conditions on specific combinations.
 
 | Feature | What you can use it for |
 | --- | --- |
@@ -75,11 +75,11 @@ The interface offers **15 languages and seven themes**, with automatic ReShade l
 <a id="en-install"></a>
 ### Download, install and use
 
-**[Download v0.9.0 (Windows x64 ZIP)](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.9.0)** · **[View latest stable release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)**
+**[Download v0.9.1 (Windows x64 ZIP)](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.9.1)** · **[View latest stable release](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)**
 
 Choose the Windows x64 installation ZIP under **Assets** on the release page.
 
-**Requirements.** Use Windows x64. The v0.9.0 ZIP includes `dxgi.dll`, an x64 full Add-on build of ReShade 6.8.0 from upstream source, and `nvngx_dlss.dll` (NVIDIA DLSS SR) for Nexus DLAA. The `nexus-temporal/` folder includes the FidelityFX, Intel XeSS-FG/XeLL and shared depth dependencies.
+**Requirements.** Use Windows x64. The v0.9.1 ZIP includes `dxgi.dll`, an x64 full Add-on build of ReShade 6.8.0 from upstream source, and `nvngx_dlss.dll` (NVIDIA DLSS SR) for Nexus DLAA. The `nexus-temporal/` folder includes the FidelityFX, Intel XeSS-FG/XeLL and shared depth dependencies.
 
 1. Close the game and find its actual EXE, which may be in a subfolder such as `Binaries/Win64`. Back up the existing installation and settings.
 2. For a fresh **DX11 or DX12** installation with no conflicting proxy, place the bundled **`dxgi.dll`** beside the actual game EXE. Keep its filename as supplied. If you already use ReShade or OptiScaler, or there is already a `dxgi.dll` there, keep those files and use your existing setup. For **Vulkan**, use the supported ReShade installation for that API. Renaming `dxgi.dll` does not install the Vulkan layer. [ReShade setup and naming](docs/USER_GUIDE.md#en-install)
@@ -306,7 +306,7 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 <a id="zh-features"></a>
 ### 核心特色
 
-本页介绍 v0.9.0 的功能。特殊组合的兼容性条件见指南。
+本页介绍 v0.9.1 的功能。特殊组合的兼容性条件见指南。
 
 | 能力 | 玩家用途 |
 | --- | --- |
@@ -337,11 +337,11 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 <a id="zh-install"></a>
 ### 下载、安装与使用
 
-**[下载 v0.9.0（Windows x64 ZIP）](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.9.0)** · **[查看最新正式版](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)**
+**[下载 v0.9.1（Windows x64 ZIP）](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.9.1)** · **[查看最新正式版](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)**
 
 在版本页面的 **Assets** 列表选择 Windows x64 安装 ZIP。
 
-**运行条件。** 需要 Windows x64。v0.9.0 安装包的 `dxgi.dll` 是从上游源码构建的 x64 ReShade 6.8.0 完整 Add-on 版。包内的 `nvngx_dlss.dll`（NVIDIA DLSS SR）供 Nexus DLAA 使用。`nexus-temporal/` 内有 FidelityFX、Intel XeSS-FG／XeLL 和共用深度估算依赖。
+**运行条件。** 需要 Windows x64。v0.9.1 安装包的 `dxgi.dll` 是从上游源码构建的 x64 ReShade 6.8.0 完整 Add-on 版。包内的 `nvngx_dlss.dll`（NVIDIA DLSS SR）供 Nexus DLAA 使用。`nexus-temporal/` 内有 FidelityFX、Intel XeSS-FG／XeLL 和共用深度估算依赖。
 
 1. 关闭游戏，找到实际游戏 EXE，可能在 `Binaries/Win64` 等子目录。备份已有安装及设置。
 2. **DX11 或 DX12** 首次安装且没有代理 DLL 冲突时，将包内 **`dxgi.dll`** 放在实际游戏 EXE 旁，保留原文件名。已使用 ReShade 或 OptiScaler，或该位置已有同名 DLL 时，请保留原文件及原有装法。**Vulkan** 请沿用适用于该 API 的 ReShade 安装方式，改 `dxgi.dll` 文件名无法安装 Vulkan 层。[ReShade 安装及命名](docs/USER_GUIDE.md#zh-install)

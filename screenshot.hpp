@@ -3367,6 +3367,65 @@ inline bool HasPending() {
   return internal::has_pending.load(std::memory_order_acquire);
 }
 
+namespace internal {
+inline std::atomic_bool device_abort_deferred{false};
+
+inline void CancelHdrSequenceLocked() {
+  while (sequence.active && sequence.attempted < sequence.frames.size()) {
+    sequence.frames[sequence.attempted++] = {.generation = sequence.next_generation++, .outcome = SequenceOutcome::CANCELLED};
+  }
+  sequence.active = false;
+  capture_requested.store(false);
+  if (pending && pending->hdr_plan) pending->aborted = true;
+  for (auto& capture : hdr_in_flight) capture.aborted = true;
+  QueueSequenceManifest();
+}
+
+inline void AbortPendingLocked() {
+  CancelHdrSequenceLocked();
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (requested_fg_consumer) {
+    requested_fg_consumer.reset();
+    configured_hdr_plan.reset();
+    fg_consumer_status.status = "cancelled";
+    fg_consumer_status.reason = "capture_aborted_before_claim";
+    stage_busy.store(false);
+  }
+  if (pending && pending->fg_consumer) {
+    pending->service_sealed = true;
+    pending->fg_consumer->reason = "capture_aborted";
+  }
+  if (requested_inline_restore) {
+    requested_inline_restore.reset();
+    inline_restore_status.status = "failed";
+    inline_restore_status.reason = "capture_aborted_before_claim";
+    inline_restore_active.store(false);
+    stage_busy.store(false);
+  }
+#endif
+  if (pending.has_value()) pending->aborted = true;
+  capture_requested.store(false, std::memory_order_release);
+}
+
+// The host device event cannot wait for screenshot state. Consume it under
+// this lock before a later request can arm, so the old event cannot cancel it.
+inline bool ApplyDeferredDeviceAbortLocked() {
+  if (!device_abort_deferred.exchange(false, std::memory_order_acq_rel)) return false;
+  AbortPendingLocked();
+  return true;
+}
+}  // namespace internal
+
+inline void DeferDeviceAbort() noexcept {
+  internal::device_abort_deferred.store(true, std::memory_order_release);
+}
+
+inline void ConsumeDeferredDeviceAbort() {
+  if (!internal::device_abort_deferred.load(std::memory_order_acquire)) return;
+  std::scoped_lock lock(internal::state_mutex);
+  internal::ApplyDeferredDeviceAbortLocked();
+}
+
 #if defined(NR_NEXUS_DEV_CONTROL)
 inline InlineRestoreStatus GetInlineRestoreStatus() {
   std::scoped_lock lock(internal::state_mutex);
@@ -3402,6 +3461,7 @@ inline bool RequestInlineRestoreRoi(const std::filesystem::path& output_director
                || (value >= '0' && value <= '9') || value == '-' || value == '_';
          })) return reject("invalid_output_directory");
   std::scoped_lock lock(internal::state_mutex);
+  internal::ApplyDeferredDeviceAbortLocked();
   if (internal::shutdown_requested.load()) return reject("shutting_down");
   if (internal::inline_restore_active.load() || internal::capture_requested.load()
       || internal::pending || internal::stage_busy.load() || internal::worker_busy.load()
@@ -3520,6 +3580,7 @@ inline bool ConfigureHdrCapture(const HdrCapturePlan& plan) {
   if (plan.roi.width == 0 || plan.roi.height == 0
       || plan.roi.x > UINT32_MAX - plan.roi.width || plan.roi.y > UINT32_MAX - plan.roi.height) return false;
   std::scoped_lock lock(internal::state_mutex);
+  internal::ApplyDeferredDeviceAbortLocked();
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (internal::inline_restore_active.load()) return false;
 #endif
@@ -3562,6 +3623,7 @@ inline bool StartHdrSequence(const HdrCapturePlan& plan, uint64_t first_generati
   frozen.sequence = true;
   if (!ConfigureHdrCapture(frozen)) return false;
   std::scoped_lock lock(internal::state_mutex);
+  internal::ApplyDeferredDeviceAbortLocked();
   if (!internal::worker_started.exchange(true)) {
     try {
       std::thread(internal::WorkerLoop).detach();
@@ -3592,15 +3654,7 @@ inline SequenceStatus GetHdrSequenceStatus() {
 
 inline void CancelHdrSequence() {
   std::scoped_lock lock(internal::state_mutex);
-  auto& sequence = internal::sequence;
-  while (sequence.active && sequence.attempted < sequence.frames.size()) {
-    sequence.frames[sequence.attempted++] = {.generation = sequence.next_generation++, .outcome = SequenceOutcome::CANCELLED};
-  }
-  sequence.active = false;
-  internal::capture_requested.store(false);
-  if (internal::pending && internal::pending->hdr_plan) internal::pending->aborted = true;
-  for (auto& capture : internal::hdr_in_flight) capture.aborted = true;
-  internal::QueueSequenceManifest();
+  internal::CancelHdrSequenceLocked();
 }
 
 // Called with the stable effective options snapshot after SetPendingDiagnosticMeta.
@@ -3665,6 +3719,7 @@ inline void Disarm() {
 // waiting for its GPU completion window.
 inline bool RequestCapture() {
   std::scoped_lock lock(internal::state_mutex);
+  internal::ApplyDeferredDeviceAbortLocked();
   if (internal::capture_requested.load(std::memory_order_acquire)
       || internal::pending.has_value()) {
     return false;
@@ -3711,6 +3766,7 @@ inline bool RequestPreFgService(const HdrCapturePlan& plan) {
   if (plan.sequence || plan.roi.width == 0 || plan.roi.height == 0
       || plan.roi.x > UINT32_MAX - plan.roi.width || plan.roi.y > UINT32_MAX - plan.roi.height) return false;
   std::scoped_lock lock(internal::state_mutex);
+  internal::ApplyDeferredDeviceAbortLocked();
   if (internal::capture_requested.load() || internal::pending || internal::sequence.active
       || internal::stage_busy.load() || !internal::hdr_in_flight.empty()
       || internal::aggregate_bytes.load() != 0 || internal::outstanding_jobs.load() != 0
@@ -3864,6 +3920,7 @@ inline bool PrepareCapture(
   if (width == 0 || height == 0) return false;
 
   std::scoped_lock lock(internal::state_mutex);
+  if (internal::ApplyDeferredDeviceAbortLocked()) return false;
   const bool prefg = internal::requested_kind.load() == RequestKind::PRE_FG_SERVICE;
   const bool fg_consumer =
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -4915,6 +4972,7 @@ inline bool RequestFgConsumerCapture(const std::filesystem::path& directory, con
          }) || roi.width == 0 || roi.height == 0 || roi.width > 256 || roi.height > 192
       || roi.x > UINT32_MAX - roi.width || roi.y > UINT32_MAX - roi.height) return reject("invalid_consumer_roi_request");
   std::scoped_lock lock(internal::state_mutex);
+  internal::ApplyDeferredDeviceAbortLocked();
   if (internal::capture_requested.load() || internal::pending || internal::stage_busy.load()
       || internal::inline_restore_active.load() || internal::worker_busy.load() || internal::sequence.active
       || !internal::hdr_in_flight.empty() || internal::aggregate_bytes.load() != 0
@@ -5199,6 +5257,7 @@ inline bool RequestXefgCapture(const std::filesystem::path& directory, const std
            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
          })) return false;
   std::scoped_lock lock(internal::state_mutex);
+  internal::ApplyDeferredDeviceAbortLocked();
   if (internal::capture_requested.load() || internal::pending || internal::stage_busy.load()
       || internal::worker_busy.load() || !internal::hdr_in_flight.empty() || internal::sequence.active
       || internal::outstanding_jobs.load() != 0 || internal::retained_sets.load() != 0) return false;
@@ -5485,30 +5544,9 @@ inline uint64_t BeginBridgeModelStages(
 // failure, new device). The buffers are released by the worker after the
 // settle window.
 inline void AbortPending() {
-  CancelHdrSequence();
   std::scoped_lock lock(internal::state_mutex);
-#if defined(NR_NEXUS_DEV_CONTROL)
-  if (internal::requested_fg_consumer) {
-    internal::requested_fg_consumer.reset();
-    internal::configured_hdr_plan.reset();
-    internal::fg_consumer_status.status = "cancelled";
-    internal::fg_consumer_status.reason = "capture_aborted_before_claim";
-    internal::stage_busy.store(false);
-  }
-  if (internal::pending && internal::pending->fg_consumer) {
-    internal::pending->service_sealed = true;
-    internal::pending->fg_consumer->reason = "capture_aborted";
-  }
-  if (internal::requested_inline_restore) {
-    internal::requested_inline_restore.reset();
-    internal::inline_restore_status.status = "failed";
-    internal::inline_restore_status.reason = "capture_aborted_before_claim";
-    internal::inline_restore_active.store(false);
-    internal::stage_busy.store(false);
-  }
-#endif
-  if (internal::pending.has_value()) internal::pending->aborted = true;
-  internal::capture_requested.store(false, std::memory_order_release);
+  internal::device_abort_deferred.exchange(false, std::memory_order_acq_rel);
+  internal::AbortPendingLocked();
 }
 
 // Called once per present with the new generation, and whether the queue
@@ -5516,6 +5554,7 @@ inline void AbortPending() {
 // Fast path when idle is a few atomic loads. Settled captures are moved to the
 // worker; all heavy work happens off this thread.
 inline void OnPresent(uint64_t generation, bool exact_proofs) noexcept {
+  ConsumeDeferredDeviceAbort();
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
   struct XefgGateCleanup {
     ~XefgGateCleanup() { internal::ReleaseXefgGateIfDrained(); }

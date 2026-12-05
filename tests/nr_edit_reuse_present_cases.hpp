@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -25,6 +26,10 @@
 
 #include <utils/hash.hpp>
 #include <unicode_input.hpp>
+
+#define NR_NEXUS_TEST_OUTPUT_RUNTIME_ONLY
+#include "adaptive_ui_cases.hpp"
+#undef NR_NEXUS_TEST_OUTPUT_RUNTIME_ONLY
 
 extern "C" __declspec(dllexport) bool ReShadeGetConfigValue(
     void*, reshade::api::effect_runtime*, const char* section, const char* key, char* value, size_t* size) {
@@ -370,6 +375,62 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     Check(window != nullptr, "Present x2 hidden test window");
     const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> window_owner(window, &DestroyWindow);
     Swapchain output(gpu, window, size, native_ngx ? native_height : size);
+    {
+      // Preserve the real callback lock order: the host owns its adapter lock
+      // and the other thread owns runtime_mutex while entering the same host lock.
+      const bool hooks = native::hooks_enabled.exchange(false);
+      const bool previous_sdk_setting = native::xefg_sdk_detours_enabled.load();
+      const bool previous_sdk_state = addon::fg::xefg::internal::sdk_detours_enabled.load();
+      native::xefg_sdk_detours_enabled.store(!previous_sdk_state);
+      std::timed_mutex adapter_mutex;
+      std::unique_lock host(adapter_mutex);
+      std::atomic_bool runtime_held{false};
+      bool sdk_passed = false;
+      std::jthread sdk([&] {
+        addon::RuntimeLock runtime_lock(native::runtime_mutex);
+        std::unique_lock sdk_state(addon::fg::xefg::internal::state.mutex);
+        runtime_held.store(true, std::memory_order_release);
+        runtime_held.notify_one();
+        sdk_passed = adapter_mutex.try_lock_for(std::chrono::seconds(3));
+        if (sdk_passed) adapter_mutex.unlock();
+      });
+      runtime_held.wait(false, std::memory_order_acquire);
+      auto& capture_armed = addon::screenshot::internal::capture_requested;
+      capture_armed.store(true);
+      native::OnInitDevice(&output.device);
+      native::ServiceD3D12DeviceMaintenance();  // Also refuse a busy Present.
+      const bool deferred = native::d3d12_device_maintenance_pending.load() && capture_armed.load();
+      host.unlock();
+      sdk.join();
+      native::hooks_enabled.store(hooks);
+      Check(sdk_passed && deferred,
+            "D3D12 init returns without waiting for NR; the host lock lets its SDK caller progress");
+      native::ServiceD3D12DeviceMaintenance();
+      Check(!native::d3d12_device_maintenance_pending.load() && !capture_armed.load()
+                && addon::fg::xefg::internal::sdk_detours_enabled.load() == !previous_sdk_state,
+            "the safe owner applies the deferred SDK setting, retires work and invalidates the old capture");
+      native::xefg_sdk_detours_enabled.store(previous_sdk_setting);
+      addon::fg::xefg::SetSdkDetoursEnabled(previous_sdk_state, /*wait=*/true);
+      native::hooks_enabled.store(false);
+      native::OnInitDevice(&output.device);
+      native::hooks_enabled.store(hooks);
+      Check(addon::screenshot::RequestCapture(),
+            "a new screenshot can arm after device init without waiting for the first Present");
+      native::ServiceD3D12DeviceMaintenance();
+      Check(!native::d3d12_device_maintenance_pending.load() && capture_armed.load(),
+            "deferred retirement does not cancel a screenshot armed after the device event");
+      addon::screenshot::Disarm();
+
+      Check(addon::screenshot::RequestCapture(), "arm a screenshot before a later D3D12 device event");
+      native::hooks_enabled.store(false);
+      native::OnInitDevice(&output.device);
+      native::hooks_enabled.store(hooks);
+      Check(!addon::screenshot::PrepareCapture(gpu.device.Get(),
+                output.buffers.at(output.get_current_back_buffer_index()).Get(),
+                0, 0, 1, 1, FORMAT, 0, 1) && !capture_armed.load(),
+            "an Evaluate arriving before Present cannot claim the old device's screenshot");
+      native::ServiceD3D12DeviceMaintenance();
+    }
     const auto back = [&] { return output.buffers.at(output.get_current_back_buffer_index()).Get(); };
     const auto finish = [&] {
       Check(SUCCEEDED(gpu.queue->Signal(gpu.fence.Get(), ++gpu.serial)), "Present x2 test fence signal");
@@ -682,6 +743,115 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     };
 
     event();  // Register the real swapchain inventory before the game's first producer.
+    {
+      OutputRuntimeFixture host(false);
+      const auto key = reinterpret_cast<uintptr_t>(&output);
+      addon::output_framerate::RegisterPresentOutput(key,
+          reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(gpu.device.Get())),
+          reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output.swapchain.Get())),
+          output.BackbufferIdentities());
+      Check(static_cast<bool>(addon::output_framerate::MatchPresentOutput(key, output.get_current_back_buffer().handle)),
+            "the WARP host fixture runs the same output registration as ReShade");
+      host.bound_native = output.get_native();
+      host.bound_queue = &output.queue;
+      host.window = output.window;
+      host.buffers = {output.get_back_buffer(0), output.get_back_buffer(1)};
+      host.current_buffer = output.get_current_back_buffer_index();
+      native::live_effect_runtimes.push_back(&host);
+      native::effect_runtime_generations.emplace(&host, 1);
+      const auto attempt = native::BeginOrdinaryPresentAttempt(&output.queue, &output);
+      Check(static_cast<bool>(attempt), "native DX12 swapchain has a real ordinary Present attempt");
+      host.current_buffer ^= 1;
+      Check(!native::ResolveDx12HostColorTurn(&output.queue, &output, false),
+            "unmatched host backbuffer cannot take the ordinary color turn");
+      host.current_buffer ^= 1;
+      host.bound_queue = nullptr;
+      Check(!native::ResolveDx12HostColorTurn(&output.queue, &output, false),
+            "unmatched host queue cannot take the ordinary color turn");
+      host.bound_queue = &output.queue;
+      native::enabled = false;
+      Check(!native::ResolveDx12HostColorTurn(&output.queue, &output, false),
+            "ordinary NR disabled does not change a native host's Present route");
+      native::enabled = true;
+      Check(native::ResolveDx12HostColorTurn(&output.queue, &output, false),
+            "real native DX12 swapchain defers to its exact pre-overlay host without an independent FG frontend");
+      Check(native::dx12_host_color_turns.size() == 1
+                && native::dx12_host_color_turns.back().attempt == attempt
+                && native::dx12_host_color_turns.back().backbuffer == output.get_current_back_buffer(),
+            "ordinary native host retains precisely the current output color attempt");
+      native::CancelDx12HostColor(&output);
+      native::OnFinishPresent(&output.queue, &output);
+
+      namespace rate = addon::output_framerate;
+      const bool observations = addon::fg::native_options::internal::decisions_ready.exchange(true);
+      const auto native_swapchain = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output.swapchain.Get()));
+      const auto native_buffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
+          reinterpret_cast<IUnknown*>(output.get_current_back_buffer().handle)));
+      const auto selected = rate::MatchNativeSwapchain(native_swapchain);
+      const auto start = rate::BeginNativeOutputPresent(selected);
+      const auto writer = GetCurrentThreadId();
+      const auto now = rate::NowNs();
+      rate::ObserveNativePresent(selected, true, now, true, start.binding, std::nullopt,
+          {.call = start.serial, .first_backbuffer = native_buffer, .sdk_thread = writer + 1});
+      const auto evaluated = rate::BeginNativeWorkerEvaluation(selected, native_swapchain, writer, 3, now);
+      Check(rate::AcceptNativeWorkerEvaluation(evaluated, key + 1, 1, native_buffer, now),
+            "a handled SDK batch has accepted real worker ownership under the fixture");
+      const auto next = rate::BeginNativeOutputPresent(selected);
+      const auto worker_attempt = native::BeginOrdinaryPresentAttempt(&output.queue, &output);
+      Check(static_cast<bool>(worker_attempt), "physical worker enters a real ordinary host attempt");
+      const auto index = static_cast<size_t>(addon::NrDeclineReason::kPresentPreFg);
+      const auto skips = addon::nr_decline_counts[index].load();
+      const auto worker_callbacks = native::present_frames_seen.load();
+      Check(native::ResolveDx12HostColorTurn(&output.queue, &output, false)
+                && native::dx12_host_color_turns.empty() && addon::nr_decline_counts[index].load() == skips + 1
+                && native::present_frames_seen.load() == worker_callbacks + 1,
+            "a new pending application request before the first physical callback leaves accepted worker ownership intact");
+      rate::ObserveNativePresent(selected, true, rate::NowNs(), true, next.binding, std::nullopt,
+          {.call = next.serial, .first_backbuffer = native_buffer, .sdk_thread = writer + 1});
+      native::OnHostOverlayWithPresentColor(&host);
+      Check(native::dx12_host_color_turns.empty() && addon::nr_decline_counts[index].load() == skips + 1
+                && native::present_frames_seen.load() == worker_callbacks + 1,
+            "the next HANDLED decision cannot reopen the already claimed worker callback");
+      native::OnFinishPresent(&output.queue, &output);
+
+      for (uint32_t i = 0; i < 3; ++i) {
+        Check(rate::ConsumeNativeWorkerPresent(selected, native_swapchain, native_buffer, writer, rate::NowNs()),
+              "the accepted tail stays with its worker while a newer route waits for actual evaluation");
+      }
+      Check(!rate::ConsumeNativeWorkerPresent(selected, native_swapchain, native_buffer, writer, rate::NowNs()),
+            "the fifth callback and an unevaluated next route have no worker ownership");
+      const auto newer_eval = rate::BeginNativeWorkerEvaluation(selected, native_swapchain, writer, 2, rate::NowNs());
+      Check(rate::AcceptNativeWorkerEvaluation(newer_eval, key + 1, 2, native_buffer, rate::NowNs()),
+            "the next route acquires ownership only after a matching successful evaluation");
+      Check(static_cast<bool>(native::BeginOrdinaryPresentAttempt(&output.queue, &output))
+                && native::ResolveDx12HostColorTurn(&output.queue, &output, false)
+                && native::dx12_host_color_turns.empty() && addon::nr_decline_counts[index].load() == skips + 2,
+            "the later worker's first callback is also claimed before its overlay");
+      const auto forward = rate::BeginNativeOutputPresent(selected);
+      rate::ObserveNativePresent(selected, true, rate::NowNs(), false, forward.binding, std::nullopt,
+          {.call = forward.serial, .first_backbuffer = native_buffer, .sdk_thread = writer + 1});
+      native::OnHostOverlayWithPresentColor(&host);
+      Check(native::dx12_host_color_turns.empty() && addon::nr_decline_counts[index].load() == skips + 2,
+            "an actual SDK FORWARD cannot reinterpret the already claimed physical callback");
+      native::OnFinishPresent(&output.queue, &output);
+
+      const auto forward_attempt = native::BeginOrdinaryPresentAttempt(&output.queue, &output);
+      const auto ordinary_callbacks = native::present_frames_seen.load();
+      Check(static_cast<bool>(forward_attempt) && native::ResolveDx12HostColorTurn(&output.queue, &output, false)
+                && native::dx12_host_color_turns.size() == 1
+                && native::dx12_host_color_turns.back().attempt == forward_attempt
+                && addon::nr_decline_counts[index].load() == skips + 2,
+            "a later SDK FORWARD still receives exactly one ordinary host colour attempt");
+      native::OnHostOverlayWithPresentColor(&host);
+      Check(native::dx12_host_color_turns.empty() && addon::nr_decline_counts[index].load() == skips + 2
+                && native::present_frames_seen.load() == ordinary_callbacks + 1,
+            "the late callback runs ordinary Present exactly once for FORWARD");
+      addon::fg::native_options::internal::decisions_ready.store(observations);
+      native::OnFinishPresent(&output.queue, &output);
+      native::effect_runtime_generations.erase(&host);
+      native::live_effect_runtimes.pop_back();
+      addon::output_framerate::DestroyPresentOutput(key);
+    }
     create_source();
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
     if (runtime != nullptr) {

@@ -1143,7 +1143,8 @@ class Frontend final : public IDXGISwapChain4 {
               && color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
              || (physical_description.Format == DXGI_FORMAT_R10G10B10A2_UNORM
                  && color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
-             || (physical_description.Format == DXGI_FORMAT_R8G8B8A8_UNORM
+             || ((physical_description.Format == DXGI_FORMAT_R8G8B8A8_UNORM
+                  || physical_description.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
                  && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))) return false;
     host_gui_attempt = 0;
     D3D11_TEXTURE2D_DESC info{};
@@ -1578,6 +1579,7 @@ class Frontend final : public IDXGISwapChain4 {
             TraceLoggingUInt64(input.source_sequence, "SourceSequence"),
             TraceLoggingUInt64(input.color_version, "ColorVersion"),
             TraceLoggingUInt64(reinterpret_cast<uintptr_t>(input.motion), "Motion"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(input.depth), "Depth"),
             TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue12.Get()), "Queue"),
             TraceLoggingUInt64(reinterpret_cast<uintptr_t>(pending_receipt.first_read_fence), "ReadFence"),
             TraceLoggingUInt64(pending_receipt.first_read_value, "ReadValue"),

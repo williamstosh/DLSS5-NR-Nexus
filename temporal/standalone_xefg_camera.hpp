@@ -1234,13 +1234,24 @@ class D3D12Gather {
     return true;
   }
 
+  bool HasSubmission(uint32_t index, FrameId current) const {
+    if (index >= SLOT_COUNT || current.sequence == 0) return false;
+    const auto& slot = slots_[index];
+    return SampleFrameId(slot.current) == current && !slot.consumed && slot.fence != nullptr;
+  }
+
   // A null output retires an obsolete, completed slot without mapping it.
-  Readback Read(uint32_t index, FrameId expected, SampleBatch* output) {
+  struct ReadPoint {
+    ID3D12Fence* fence = nullptr;
+    uint64_t value = 0, completed = 0;
+  };
+  Readback Read(uint32_t index, FrameId expected, SampleBatch* output, ReadPoint* point = nullptr) {
+    if (point != nullptr) *point = {};
     if (index >= SLOT_COUNT) return Readback::NOT_RECORDED;
     auto& slot = slots_[index];
     if (slot.current.sequence == 0 || slot.consumed) return Readback::NOT_RECORDED;
     if (SampleFrameId(slot.current) != expected) return Readback::WRONG_FRAME;
-    auto state = Completion(slot);
+    auto state = Completion(slot, point);
     if (state == Readback::PENDING) return state;
     if (state == Readback::READY && output != nullptr) {
       if (CopyTracks(slot, output->tracks.data())) {
@@ -1301,10 +1312,11 @@ class D3D12Gather {
     bool consumed = false;
   };
 
-  static Readback Completion(const Slot& slot) {
+  static Readback Completion(const Slot& slot, ReadPoint* point = nullptr) {
     if (slot.consumed) return Readback::READY;
     if (slot.fence == nullptr) return Readback::PENDING;
     const auto completed = slot.fence->GetCompletedValue();
+    if (point != nullptr) *point = {slot.fence.Get(), slot.value, completed};
     if (completed == std::numeric_limits<uint64_t>::max()) return Readback::FAILED;
     return (completed >= slot.value ? Readback::READY : Readback::PENDING);
   }

@@ -615,7 +615,7 @@ foreach ($item in $Suite) {
             Invoke-TestProcess $exe $directory 'test' @($providerFixture)
         } elseif ($item -eq 'standalone-depth-dx11') {
             $depthShader = Join-Path $SourceRoot 'shaders/bridge_depth.cs_5_0.hlsl'
-            Invoke-TestProcess $exe $directory 'test' @($depthShader)
+            Invoke-TestProcess $exe $directory 'test' @($depthShader, (Join-Path $SourceRoot 'shaders/bridge_motion.cs_5_0.hlsl'))
         } elseif ($item -eq 'host-gui-dx12' -and $HostGuiShaderDirectory) {
             Invoke-TestProcess $exe $directory 'test' @($HostGuiShaderDirectory)
         } else {

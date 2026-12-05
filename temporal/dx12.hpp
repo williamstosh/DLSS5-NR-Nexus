@@ -1063,7 +1063,21 @@ struct Context {
       auto& sample = camera_samples[i];
       if (sample.frame != expected) continue;
       camera::SampleBatch batch;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      camera::D3D12Gather::ReadPoint point;
+      const bool trace_camera = xefg_stage_timing::Enabled();
+      const auto state = camera_gather->Read(i, expected, &batch, trace_camera ? &point : nullptr);
+      if (trace_camera) {
+        TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGCameraReadPoint", TraceLoggingLevel(5),
+            TraceLoggingUInt64(epoch, "Epoch"), TraceLoggingUInt64(source_sequence, "Sequence"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Producer"), TraceLoggingUInt32(i, "Slot"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(point.fence), "Fence"),
+            TraceLoggingUInt64(point.value, "ExpectedValue"), TraceLoggingUInt64(point.completed, "CompletedValue"),
+            TraceLoggingUInt32(static_cast<uint32_t>(state), "Readback"));
+      }
+#else
       const auto state = camera_gather->Read(i, expected, &batch);
+#endif
       if (state == camera::Readback::PENDING) {
         if (sample.contains_estimated_depth) return finish(Stage::ESTIMATED_DEPTH_NOT_CURRENT_VIEW);
         sample.missed_cutoff = true;
@@ -1153,6 +1167,28 @@ struct Context {
       camera_samples[i] = {};
     }
   }
+  void CommitCamera(const SubmittedDx12& submitted, bool early = false) {
+    if (camera_gather == nullptr) return;
+    const auto i = submitted.slot % camera::D3D12Gather::SLOT_COUNT;
+    const camera::FrameId actual{submitted.source_generation, submitted.source_sequence};
+    if (camera_samples[i].frame != actual) return;
+    const bool bound = camera_gather->Submitted(i, actual, submitted.fence, submitted.value);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (bound && xefg_stage_timing::Enabled()) {
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGCameraSubmitted", TraceLoggingLevel(5),
+          TraceLoggingUInt64(actual.epoch, "Epoch"), TraceLoggingUInt64(actual.sequence, "Sequence"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Producer"), TraceLoggingUInt32(i, "Slot"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(submitted.fence), "Fence"),
+          TraceLoggingUInt64(submitted.value, "ExpectedValue"), TraceLoggingBool(early, "Early"));
+    }
+#endif
+    if (!early && (bound || camera_gather->HasSubmission(i, actual)) && actual.sequence > 1
+        && !camera_samples[i].contains_estimated_depth) {
+      // A completed predecessor may contribute calibration, never its pose.
+      RecoverCameraPredecessor({actual.epoch, actual.sequence - 1}, camera_samples[i], true);
+    }
+  }
+
   void Commit(const SubmittedDx12& submitted) {
     const camera::FrameId frame_id{submitted.source_generation, submitted.source_sequence};
     if (amd_workspace != nullptr && amd_workspace->recording == frame_id) {
@@ -1171,18 +1207,7 @@ struct Context {
           submitted.fence, submitted.value, submitted.source_generation, submitted.source_sequence);
     }
 #endif
-    if (camera_gather != nullptr) {
-      const auto i = submitted.slot % camera::D3D12Gather::SLOT_COUNT;
-      const camera::FrameId actual{submitted.source_generation, submitted.source_sequence};
-      if (camera_samples[i].frame == actual
-          && camera_gather->Submitted(i, actual, submitted.fence, submitted.value) && actual.sequence > 1
-          && !camera_samples[i].contains_estimated_depth) {
-        // GPU work for this frame is already queued. If the immediately
-        // preceding camera missed its presentation cutoff, retain its
-        // confirmed calibration without publishing the old pose to XeFG.
-        RecoverCameraPredecessor({actual.epoch, actual.sequence - 1}, camera_samples[i], true);
-      }
-    }
+    CommitCamera(submitted);
     if (nvof_motion != nullptr) {
       nvof_motion->Commit(submitted);
     }

@@ -105,7 +105,8 @@ inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const
   const auto& source = stream.standalone_source;
   const auto& tail = capture.native_copy_tail;
   const auto application_buffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(application_color));
-  const bool reader_matches = read != nullptr && read->forwarded_with_receipt.load(std::memory_order_acquire)
+  const bool reader_matches = read != nullptr && read->HasCurrentFrontend()
+      && read->forwarded_with_receipt.load(std::memory_order_acquire)
       && read->capture_serial == capture.serial && capture.output == stream.application_output
       && read->configuration == configuration_generation.load(std::memory_order_relaxed)
       && read->frontend == stream.temporal_frontend && read->frontend == source.frontend
@@ -132,19 +133,42 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
       || color == nullptr || queue == nullptr) return nullptr;
   const auto resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color));
   PresentGuideSet* selected = nullptr;
+  PresentGuideSet* ordered = nullptr;
+  bool ordered_ambiguous = false;
   for (auto& candidate : present_guide_sets) {
+    const bool ordered_candidate = d3d11 && !dlaa_source && candidate.dx11_ordered_sr_output;
     const auto copied_scene = (!d3d11 && candidate.native_copy_tail.sealed
         ? candidate.native_copy_tail.destination : 0);
     if (candidate.serial == 0 || candidate.d3d11 != d3d11
-        || candidate.output != stream.application_output || (candidate.sr_source.resource != resource && copied_scene != resource)
+        || (ordered_candidate ? candidate.dx11_ordered_sr_output : candidate.output) != stream.application_output
+        || (!ordered_candidate && candidate.sr_source.resource != resource && copied_scene != resource)
         || candidate.sr_configuration != configuration_generation.load(std::memory_order_relaxed)
         || candidate.captured_ns <= stream.standalone_source_begin_ns || candidate.captured_ns > stream.application_time_ns
         || candidate.sr_sequence == 0) continue;
     const auto source = features.find(candidate.source_handle);
     if (source == features.end() || source->second.source_generation != candidate.sr_source.generation
-        || source->second.sr_sequence != candidate.sr_sequence) continue;
+        || (!ordered_candidate && source->second.sr_sequence != candidate.sr_sequence)) continue;
     if (d3d11) {
       if (candidate.sr_context != queue) continue;
+      if (ordered_candidate) {
+        if (stream.temporal_media_source.associated || stream.temporal_game_reset
+            || candidate.output_width != stream.temporal_source.pair.current.region.width
+            || candidate.output_height != stream.temporal_source.pair.current.region.height
+            || stream.temporal_source.pair.current.region.x != 0 || stream.temporal_source.pair.current.region.y != 0
+            || (!candidate.dx11_ordered_motion && !candidate.dx11_ordered_depth)) continue;
+        const auto& primary = stream.dx11_ordered_sr_primary;
+        if (primary.handle != 0 && (primary.handle != candidate.sr_source.handle
+            || primary.generation != candidate.sr_source.generation)) {
+          ordered_ambiguous = true;
+          continue;
+        }
+        if (ordered != nullptr && ordered->source_handle != candidate.source_handle) {
+          ordered_ambiguous = true;
+          continue;
+        }
+        if (ordered == nullptr || candidate.sr_sequence > ordered->sr_sequence) ordered = &candidate;
+        continue;
+      }
     } else {
       if (stream.temporal_fg_owner && !candidate.dx12_full_sr_output) continue;
       if (candidate.dx12_guide_read_required && !MatchesStandaloneDx12GuideRead(candidate, stream, queue, color)) continue;
@@ -159,7 +183,14 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
     if (selected != nullptr) return nullptr;
     selected = &candidate;
   }
-  return selected;
+  if (selected != nullptr || ordered == nullptr || ordered_ambiguous) return selected;
+  const auto device = stream.application_output.device;
+  const auto live = std::ranges::count_if(present_streams, [device](const auto& item) {
+    return item.second.application_output.device == device && item.second.temporal_fg_owner;
+  });
+  // The previous Present closes the interval, so an independent snapshot
+  // cannot be offered to a later source. The direct proof remains preferred.
+  return live == 1 ? ordered : nullptr;
 }
 
 inline bool CanEstimateStandaloneFrame(const PresentStream& stream, const void* device, bool d3d11) {
@@ -180,12 +211,24 @@ inline bool CanEstimateStandaloneFrame(const PresentStream& stream, const void* 
   return std::ranges::none_of(present_guide_sets, [&](const PresentGuideSet& capture) {
     // A game SR execution can be known even when its offscreen output cannot
     // be associated with S. Leave that source on the native investigation path.
-    return capture.serial != 0 && capture.d3d11 == d3d11 && capture.device_identity == device
+    return capture.serial != 0 && !capture.dx11_ordered_sr_output && capture.d3d11 == d3d11 && capture.device_identity == device
         && (!capture.output || capture.output == stream.application_output)
         && capture.sr_sequence != 0 && capture.captured_ns > stream.standalone_source_begin_ns
         && capture.captured_ns <= stream.application_time_ns
         && capture.sr_configuration == configuration;
   });
+}
+
+inline void RememberOrderedDx11GuideSource(PresentStream& stream, const PresentGuideSet* capture,
+                                          uint64_t epoch, uint64_t sequence) {
+  const auto& delivery = stream.standalone_guides;
+  if (capture == nullptr || !capture->dx11_ordered_sr_output || !delivery.HasGuides(epoch, sequence)) return;
+  if ((capture->dx11_ordered_motion && delivery.guides.motion_ready
+       && delivery.motion_source == temporal_backend::MotionSourceDx12::NATIVE)
+      || (capture->dx11_ordered_depth && delivery.guides.depth_ready && delivery.native_depth
+          && delivery.native_depth_source != 0 && delivery.native_depth_source == capture->native_depth_source)) {
+    stream.dx11_ordered_sr_primary = capture->sr_source;
+  }
 }
 
 inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSource& captured, void* raw) noexcept {
@@ -224,6 +267,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         || stream.standalone_guides.HasGuides(request.epoch, request.sequence)) return;
     auto* native_guides = SelectStandaloneNativeGuides(stream, captured.application_color,
         renodx::utils::directx::NativeIdentity(bridge.context_native), true);
+    if (native_guides != nullptr && native_guides->dx11_ordered_sr_output) share_with_nr = false;
     const bool xefg = standalone_xefg_frontend.load(std::memory_order_acquire) == stream.temporal_frontend;
     const bool virtual_view = !xefg || (native_guides == nullptr
         && CanEstimateStandaloneFrame(stream, renodx::utils::directx::NativeIdentity(bridge.device11_base), true));
@@ -243,7 +287,8 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
           {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
           captured.producer_fence, captured.producer_value, nullptr, RequestedTemporalNvof(),
           (virtual_view ? nullptr : &kStandaloneCameraShader), nullptr, RequestedAmdAnalysisSettings(),
-          &kStandaloneSdkDepthShader, nullptr, false, share_with_nr, RequestedTemporalDepthPolicy());
+          &kStandaloneSdkDepthShader, nullptr, false, share_with_nr, RequestedTemporalDepthPolicy(),
+          /*snapshot_for_xefg=*/false, /*early_camera_completion=*/!virtual_view);
     };
     const auto bind_motion = [&](ID3D12Resource* motion, const FeatureState& contract) {
       if (motion == nullptr) return;
@@ -268,13 +313,15 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
       if (native_guides != nullptr && native_guides->dx11_full_sr_output
           && native_guides->contract.input_width != 0 && native_guides->contract.input_height != 0
           && bridge.context_native != nullptr) {
-        auto* source_motion = native_guides->motion11;
-        auto* source_depth = native_guides->depth11;
+        const bool ordered = static_cast<bool>(native_guides->dx11_ordered_sr_output);
+        auto* source_motion = (!ordered || native_guides->dx11_ordered_motion) ? native_guides->motion11 : nullptr;
+        auto* source_depth = (!ordered || native_guides->dx11_ordered_depth) ? native_guides->depth11 : nullptr;
         if (source_motion != nullptr || source_depth != nullptr) {
           if (stream.standalone_depth11 == nullptr) {
             stream.standalone_depth11 = std::make_unique<temporal_backend::StandaloneDepthDx11>(
                 std::span{reinterpret_cast<const std::byte*>(__bridge_depth.data()), __bridge_depth.size()},
-                &renodx::utils::directx::SameNativeObject);
+                &renodx::utils::directx::SameNativeObject,
+                std::span{reinterpret_cast<const std::byte*>(__bridge_motion.data()), __bridge_motion.size()});
           }
           auto lease = stream.standalone_depth11->Capture(bridge.device11_base, bridge.context_native,
               bridge.device12, captured.queue, source_depth, request.epoch, request.sequence, source_motion,
@@ -310,6 +357,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
               if (stream.standalone_guides.native_depth) {
                 stream.standalone_guides.native_depth_source = native_guides->native_depth_source;
               }
+              RememberOrderedDx11GuideSource(stream, native_guides, request.epoch, request.sequence);
             } else if (FAILED(status)) {
               stream.standalone_guides = {};
             }
@@ -323,8 +371,11 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
     bool submitted = false;
     const auto& observed = stream.standalone_camera_frames[request.sequence % stream.standalone_camera_frames.size()];
     const auto explicit_camera = StandaloneStreamlineCamera11(stream, native_guides);
-    auto* native_motion11 = (native_guides != nullptr ? native_guides->motion11 : nullptr);
-    const bool motion_only = explicit_camera && native_motion11 != nullptr && native_guides->depth11 == nullptr;
+    const bool ordered = native_guides != nullptr && native_guides->dx11_ordered_sr_output;
+    auto* native_motion11 = (native_guides != nullptr && (!ordered || native_guides->dx11_ordered_motion)
+        ? native_guides->motion11 : nullptr);
+    const bool motion_only = explicit_camera && native_motion11 != nullptr
+        && (native_guides->depth11 == nullptr || (ordered && !native_guides->dx11_ordered_depth));
     const bool current_depth_view = observed && observed->frame
         == temporal_backend::standalone_xefg_camera::FrameId{request.epoch, request.sequence}
         && observed->surface.depth_resource != 0;
@@ -332,17 +383,30 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
       if (stream.standalone_depth11 == nullptr) {
         stream.standalone_depth11 = std::make_unique<temporal_backend::StandaloneDepthDx11>(
             std::span{reinterpret_cast<const std::byte*>(__bridge_depth.data()), __bridge_depth.size()},
-            &renodx::utils::directx::SameNativeObject);
+            &renodx::utils::directx::SameNativeObject,
+            std::span{reinterpret_cast<const std::byte*>(__bridge_motion.data()), __bridge_motion.size()});
       }
       auto* native_depth11 = (motion_only ? nullptr : reinterpret_cast<ID3D11Texture2D*>(observed->surface.depth_resource));
+      const auto native_depth_identity = StandaloneDepthIdentity(reinterpret_cast<uint64_t>(native_depth11));
+      const bool native_depth_known = native_depth11 != nullptr && native_guides != nullptr
+          && (!ordered || native_guides->dx11_ordered_depth) && native_guides->native_depth_source == native_depth_identity;
+      // Compare the frozen SR copies, not two reads of a live DSV that can
+      // name the same texture before and after another draw changes it.
+      const bool same_native_pair = native_depth_known && native_guides->dx11_full_sr_output
+          && native_motion11 != nullptr && native_guides->depth11 != nullptr
+          && native_guides->native_motion_source != 0
+          && native_guides->contract.has_jitter
+          && std::isfinite(native_guides->contract.jitter_x) && std::isfinite(native_guides->contract.jitter_y)
+          && observed->surface.viewport == temporal_backend::standalone_camera_source::Viewport{
+                 static_cast<float>(native_guides->contract.depth_x), static_cast<float>(native_guides->contract.depth_y),
+                 static_cast<float>(native_guides->contract.input_width),
+                 static_cast<float>(native_guides->contract.input_height), 0.f, 1.f};
       auto guides = stream.standalone_depth11->Capture(bridge.device11_base, bridge.context_native,
-          bridge.device12, captured.queue, native_depth11, request.epoch, request.sequence, native_motion11,
+          bridge.device12, captured.queue, same_native_pair ? native_guides->depth11 : native_depth11,
+          request.epoch, request.sequence, native_motion11,
           /*keep_motion_on_invalid_depth=*/explicit_camera != nullptr);
       if (guides) {
         auto* native_motion = guides.Motion12();
-        const auto native_depth_identity = StandaloneDepthIdentity(reinterpret_cast<uint64_t>(native_depth11));
-        const bool native_depth_known = native_depth11 != nullptr && native_guides != nullptr
-            && native_guides->native_depth_source == native_depth_identity;
         const auto result = guides.SubmitRead([&](ID3D12Resource* resource) {
           if (resource != nullptr) {
             frame.native_depth = resource;
@@ -358,7 +422,11 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
             frame.depth_view_offset_x = viewport.x / static_cast<float>(extent.Width);
             frame.depth_view_offset_y = viewport.y / static_cast<float>(extent.Height);
           }
-          if (explicit_camera && native_guides->contract.input_width != 0 && native_guides->contract.input_height != 0) {
+          if (same_native_pair) {
+            frame.native_jitter_known = true;
+            frame.native_jitter_u = native_guides->contract.jitter_x / native_guides->contract.input_width;
+            frame.native_jitter_v = native_guides->contract.jitter_y / native_guides->contract.input_height;
+          } else if (explicit_camera && native_guides->contract.input_width != 0 && native_guides->contract.input_height != 0) {
             frame.native_jitter_known = true;
             frame.native_jitter_u = explicit_camera->constants->jitter_x / native_guides->contract.input_width;
             frame.native_jitter_v = explicit_camera->constants->jitter_y / native_guides->contract.input_height;
@@ -384,6 +452,11 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
             stream.standalone_guides.native_depth_convention_known =
                 native_depth_known || stream.standalone_camera.has_value();
           }
+          if (same_native_pair) {
+            stream.standalone_guides.StampDx11NativePair(native_guides->serial,
+                native_guides->native_motion_source, native_depth_identity, request.epoch, request.sequence);
+          }
+          RememberOrderedDx11GuideSource(stream, native_guides, request.epoch, request.sequence);
           PublishStandaloneStreamlineCamera(stream, explicit_camera, stream.standalone_guides,
                                            native_guides, request.epoch, request.sequence);
         }
@@ -518,6 +591,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     RuntimeLock lock(runtime_mutex);
     auto& stream = present_streams[swapchain];
     if (stream.application_output != output) {
+      stream.RetireDx12GuideFrontend();
       ForgetStandaloneCameraSource(stream.standalone_camera_source);
       stream.standalone_camera_source = {};
       stream.standalone_camera_token = 0;
@@ -525,6 +599,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.standalone_depth_sources = {};
       stream.standalone_camera_samples_sequence = 0;
       stream.standalone_camera_samples_epoch = 0;
+      stream.dx11_ordered_sr_primary = {};
       stream.application_output = output;
       stream.application_sequence = 0;
       stream.application_time_ns = 0;
@@ -611,11 +686,22 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.temporal_fg_owner = requested && own_window && !foreign;
     stream.temporal_provider_consumer = provider_consumer;
     stream.temporal_frontend = (stream.temporal_fg_owner ? reinterpret_cast<uintptr_t>(frontend) : 0);
+    auto& guide_frontend = stream.standalone_dx12_guide_frontend;
+    const bool guide_owner = stream.temporal_fg_owner && dx12_guide_queue != nullptr;
+    if (guide_frontend != nullptr && (!guide_owner || guide_frontend->frontend != stream.temporal_frontend
+        || guide_frontend->generation != application_identity.buffer_generation
+        || stream.standalone_dx12_queue != dx12_guide_queue)) {
+      stream.RetireDx12GuideFrontend();
+    }
     stream.standalone_dx12_queue.Reset();
     stream.standalone_dx12_buffer_generation = 0;
-    if (stream.temporal_fg_owner && dx12_guide_queue != nullptr) {
+    if (guide_owner) {
       stream.standalone_dx12_queue = std::move(dx12_guide_queue);
       stream.standalone_dx12_buffer_generation = application_identity.buffer_generation;
+      if (guide_frontend == nullptr) {
+        guide_frontend = std::make_shared<native_guide_queue::GuideFrontend>(
+            stream.temporal_frontend, stream.standalone_dx12_buffer_generation);
+      }
     }
     if (!stream.temporal_fg_owner && stream.standalone_camera_token != 0) {
       ForgetStandaloneCameraSource(stream.standalone_camera_source);
@@ -732,6 +818,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.temporal_source_new = observed == temporal_guides::Observation::NEW_FRAME;
     if (stream.temporal_source_new && !stream.temporal_source.pair.continuous) {
       ++stream.temporal_epoch;
+      stream.dx11_ordered_sr_primary = {};
     }
     if (api == reshade::api::device_api::d3d11) {
       const bool nr_guides = nr_present && present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional;
@@ -820,20 +907,22 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                              -2.f * native_guides->contract.jitter_y / native_guides->contract.input_height};
         }
         native_jitter_known = jitter && std::ranges::all_of(*jitter, [](float value) { return std::isfinite(value); });
-        if (native_guides != nullptr) native_depth_source = native_guides->native_depth_source;
+        if (native_guides != nullptr && (!native_guides->dx11_ordered_sr_output || native_guides->dx11_ordered_depth)) {
+          native_depth_source = native_guides->native_depth_source;
+        }
         camera_source::FrameTarget target{.source = camera_queue, .frame = {stream.temporal_epoch, sequence},
              .viewport = {static_cast<float>(region.x), static_cast<float>(region.y),
                           static_cast<float>(region.width), static_cast<float>(region.height), 0.f, 1.f},
              .jitter_ndc = jitter};
         bool matching_native_view = true;
-        if (native_guides != nullptr && native_guides->native_depth_source != 0) {
+        if (native_guides != nullptr && native_depth_source != 0) {
           const auto& contract = native_guides->contract;
           target.viewport = {static_cast<float>(contract.depth_x), static_cast<float>(contract.depth_y),
                              static_cast<float>(contract.input_width), static_cast<float>(contract.input_height), 0.f, 1.f};
           const camera_source::Surface* surface = nullptr;
           for (const auto& candidate : observed_views) {
             if (candidate.viewport != target.viewport
-                || StandaloneDepthIdentity(candidate.depth_resource) != native_guides->native_depth_source) continue;
+                || StandaloneDepthIdentity(candidate.depth_resource) != native_depth_source) continue;
             if (surface != nullptr && *surface != candidate) { surface = nullptr; break; }
             surface = &candidate;
           }
@@ -932,15 +1021,20 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         // Native guides retain priority. If this device has any native
         // capture, leave selection and estimation with the usual Bridge path.
         share_with_nr = device != nullptr && std::ranges::none_of(present_guide_sets, [device](const auto& guides) {
-          return guides.d3d11 && guides.device_identity == device
+          return guides.d3d11 && (!guides.dx11_ordered_sr_output || !guides.standalone_only) && guides.device_identity == device
                  && (guides.motion11 != nullptr || guides.depth11 != nullptr);
         });
       }
       const auto application_color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
           reinterpret_cast<IUnknown*>(color.handle)));
       const bool xefg = stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire);
+      auto* ordered_native = (nr_present && bridge.context_native != nullptr
+          ? SelectStandaloneNativeGuides(stream, reinterpret_cast<IUnknown*>(color.handle),
+              renodx::utils::directx::NativeIdentity(bridge.context_native), true) : nullptr);
+      if (ordered_native != nullptr && !ordered_native->dx11_ordered_sr_output) ordered_native = nullptr;
+      if (ordered_native != nullptr) share_with_nr = false;
       if (application_color != 0
-          && (!nr_present || share_with_nr || (xefg && CanEstimateStandaloneFrame(stream, device, true)))) {
+          && (!nr_present || share_with_nr || ordered_native != nullptr || (xefg && CanEstimateStandaloneFrame(stream, device, true)))) {
         early_xefg = {.logical = swapchain, .output = output, .application_color = application_color,
                       .epoch = stream.temporal_epoch, .sequence = sequence, .share_with_nr = share_with_nr};
       }
@@ -1444,7 +1538,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     if (stream.standalone_depth11 == nullptr) {
       stream.standalone_depth11 = std::make_unique<temporal_backend::StandaloneDepthDx11>(
           std::span{reinterpret_cast<const std::byte*>(__bridge_depth.data()), __bridge_depth.size()},
-          &renodx::utils::directx::SameNativeObject);
+          &renodx::utils::directx::SameNativeObject,
+          std::span{reinterpret_cast<const std::byte*>(__bridge_motion.data()), __bridge_motion.size()});
     }
     auto native = stream.standalone_depth11->Capture(bridge.device11_base, dx11, bridge.device12, bridge.queue,
         captured->depth11, frame.source_generation, frame.source_sequence, captured->motion11);
@@ -1680,7 +1775,37 @@ inline bool PrepareIndependentWindow(
     early_source_matches = true;
   }
   auto* delivery = &stream.temporal_delivery;
-  if (!delivery->HasGuides(stream.temporal_epoch, sequence)
+  const auto& early_delivery = stream.standalone_guides;
+  const bool prefer_early_native = early_source_matches
+      && early_delivery.HasGuides(stream.temporal_epoch, sequence)
+      && (early_delivery.motion_source == temporal_backend::MotionSourceDx12::NATIVE || early_delivery.native_depth)
+      && delivery->motion_source != temporal_backend::MotionSourceDx12::NATIVE && !delivery->native_depth;
+  const auto& explicit_delivery = stream.standalone_explicit_camera;
+  const bool explicit_late_camera = explicit_delivery.camera && explicit_delivery.camera->confirmed
+      && explicit_delivery.frame == temporal_backend::standalone_xefg_camera::FrameId{stream.temporal_epoch, sequence}
+      && explicit_delivery.fence == delivery->fence.Get() && explicit_delivery.value == delivery->value;
+  const bool equivalent_early_native = standalone_xefg && early_source_matches && !explicit_late_camera
+      && early_delivery.HasGuides(stream.temporal_epoch, sequence)
+      && delivery->HasGuides(stream.temporal_epoch, sequence)
+      && early_delivery.motion_source == temporal_backend::MotionSourceDx12::NATIVE
+      && delivery->motion_source == temporal_backend::MotionSourceDx12::NATIVE
+      && early_delivery.native_depth && delivery->native_depth
+      && early_delivery.native_depth_convention_known && delivery->native_depth_convention_known
+      && early_delivery.native_depth_inverted == delivery->native_depth_inverted
+      && early_delivery.dx11_native_pair_capture != 0
+      && early_delivery.dx11_native_pair_capture == delivery->dx11_native_pair_capture
+      && early_delivery.native_motion_source != 0
+      && early_delivery.native_motion_source == delivery->native_motion_source
+      && early_delivery.native_depth_source != 0
+      && early_delivery.native_depth_source == delivery->native_depth_source
+      && early_delivery.guides.motion != nullptr && early_delivery.guides.motion_ready
+      && early_delivery.guides.depth != nullptr && early_delivery.guides.depth_ready
+      && early_delivery.guides.width == delivery->guides.width
+      && early_delivery.guides.height == delivery->guides.height
+      && early_delivery.reset == delivery->reset;
+  // NR retains its own delivery. XeFG must not replace an exact earlier
+  // native pair with the later equivalent just before its camera read.
+  if (prefer_early_native || equivalent_early_native || !delivery->HasGuides(stream.temporal_epoch, sequence)
       || (standalone_xefg && stream.standalone_guides.standalone_estimate_requested
           && stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence))) {
     delivery = &stream.standalone_guides;
@@ -1734,6 +1859,35 @@ inline bool PrepareIndependentWindow(
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = temporal_backend::xefg_stage_timing;
+  if (standalone_xefg && prepared && frame->enabled && (bridge_frame != nullptr || source_frame != nullptr)
+      && delivery->HasGuides(stream.temporal_epoch, sequence) && trace::Enabled()) {
+    const bool native_motion = frame->motion != nullptr && frame->motion == delivery->guides.motion
+        && delivery->motion_source == temporal_backend::MotionSourceDx12::NATIVE;
+    const bool native_depth = frame->depth != nullptr && frame->depth == delivery->guides.depth && delivery->native_depth;
+    TraceLoggingWrite(trace::Provider(), "StandaloneXeFGGuideSource", TraceLoggingLevel(5),
+        TraceLoggingUInt64(stream.temporal_epoch, "Epoch"), TraceLoggingUInt64(sequence, "Sequence"),
+        TraceLoggingUInt64(frame->color_version, "ColorVersion"), TraceLoggingBool(bridge_frame != nullptr, "DX11Bridge"),
+        TraceLoggingBool(native_motion, "NativeMotion"), TraceLoggingBool(native_depth, "NativeDepth"),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame->motion), "InputMotion"),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame->depth), "InputDepth"),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(delivery->fence.Get()), "GuideFence"),
+        TraceLoggingUInt64(delivery->value, "GuideFenceValue"));
+  }
+  if (standalone_xefg && source_frame != nullptr && trace::Enabled()) {
+    const bool motion_bound = prepared && frame->enabled && frame->motion != nullptr
+        && (frame->motion == delivery->guides.motion || frame->motion == delivery->standalone_estimate.motion);
+    TraceLoggingWrite(trace::Provider(), "StandaloneXeFGDx12Source", TraceLoggingLevel(5),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame->application), "Frontend"),
+        TraceLoggingUInt64(source_frame->buffer_generation, "BufferGeneration"),
+        TraceLoggingUInt64(source_frame->application_attempt, "ApplicationAttempt"),
+        TraceLoggingUInt64(stream.temporal_epoch, "Epoch"), TraceLoggingUInt64(sequence, "Sequence"),
+        TraceLoggingUInt64(frame->color_version, "ColorVersion"),
+        TraceLoggingUInt64(stream.standalone_source.application_color, "ApplicationColor"),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame->motion), "InputMotion"),
+        TraceLoggingUInt32(motion_bound ? static_cast<uint32_t>(delivery->motion_source) : 0, "MotionSource"),
+        TraceLoggingUInt64(motion_bound ? reinterpret_cast<uintptr_t>(delivery->fence.Get()) : 0, "GuideFence"),
+        TraceLoggingUInt64(motion_bound ? delivery->value : 0, "GuideFenceValue"));
+  }
   if (bridge_frame != nullptr && !standalone_xefg && stream.application_output && trace::Enabled()) {
     const auto& receipt = delivery->amd_analysis.refinement;
     const bool current = delivery->HasGuides(stream.temporal_epoch, sequence) && delivery->context != nullptr;
@@ -1756,6 +1910,11 @@ inline bool PrepareIndependentWindow(
         TraceLoggingUInt64(bridge_frame->application_attempt, "Attempt"),
         TraceLoggingUInt64(frame->color_version, "ColorVersion"),
         TraceLoggingUInt64(bound_motion ? reinterpret_cast<uintptr_t>(frame->motion) : 0, "Motion"),
+        TraceLoggingUInt64(current && prepared && frame->enabled && frame->depth == delivery->guides.depth
+            ? reinterpret_cast<uintptr_t>(frame->depth) : 0, "Depth"),
+        TraceLoggingBool(current && prepared && frame->enabled && frame->depth != nullptr
+            && frame->depth == delivery->guides.depth
+            && delivery->depth_binding == temporal_backend::client::DepthBindingDx12::NATIVE, "NativeDepth"),
         TraceLoggingUInt64(current ? reinterpret_cast<uintptr_t>(guide_queue) : 0, "Queue"),
         TraceLoggingUInt64(current ? reinterpret_cast<uintptr_t>(delivery->fence.Get()) : 0, "GuideFence"),
         TraceLoggingUInt64(current ? delivery->value : 0, "GuideValue"),
@@ -2029,6 +2188,25 @@ inline void AfterIndependentWindowFrame(
   const bool matched = SUCCEEDED(source->application->GetPrivateData(kIndependentFrontendEngine, &size, &engine))
       && size == sizeof(engine) && engine <= 1u
       && SUCCEEDED(source->application->GetHwnd(&window)) && window != nullptr;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if constexpr (std::is_same_v<Source, temporal_dxgi::Dx12SourceFrame>) {
+    namespace trace = temporal_backend::xefg_stage_timing;
+    if (matched && engine == 1u && trace::Enabled()) {
+      TraceLoggingWrite(trace::Provider(), "StandaloneXeFGDx12ApplicationPresent", TraceLoggingLevel(5),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source->application), "Frontend"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(window), "Window"),
+          TraceLoggingUInt64(source->buffer_generation, "BufferGeneration"),
+          TraceLoggingUInt64(source->application_attempt, "ApplicationAttempt"),
+          TraceLoggingUInt64(receipt->source_epoch, "Epoch"), TraceLoggingUInt64(receipt->source_sequence, "Sequence"),
+          TraceLoggingUInt64(receipt->color_version, "ColorVersion"),
+          TraceLoggingUInt64(receipt->backend_sequence, "BackendSequence"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source->producer_fence), "BaseFence"),
+          TraceLoggingUInt64(source->producer_value, "BaseFenceValue"),
+          TraceLoggingInt32(result, "Result"),
+          TraceLoggingUInt32(static_cast<uint32_t>(receipt->result), "WindowResult"));
+    }
+  }
+#endif
   if (matched && result == S_OK && GetForegroundWindow() == window) {
     // Preserve the separate observed multiplier and accepted-role telemetry.
     UINT id = 0;

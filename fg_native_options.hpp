@@ -12,9 +12,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <type_traits>
 #include <utility>
 
 #include <sl_dlss_g.h>
@@ -105,6 +107,15 @@ static const detour_guard::Hook REFLEX_MARKER_HOOK[] = {{
     .detour = reinterpret_cast<void*>(&HookedReflexMarker), .record = &reflex_marker.record,
 }};
 
+inline uintptr_t CurrentNativeBackbuffer(IUnknown* chain) {
+  if (chain == nullptr) return 0;
+  Microsoft::WRL::ComPtr<IDXGISwapChain3> swapchain;
+  Microsoft::WRL::ComPtr<IUnknown> backbuffer;
+  if (FAILED(chain->QueryInterface(IID_PPV_ARGS(&swapchain)))
+      || FAILED(swapchain->GetBuffer(swapchain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&backbuffer)))) return 0;
+  return reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(backbuffer.Get()));
+}
+
 struct PresentDecisionScope {
   static inline thread_local const PresentDecisionScope* active = nullptr;
   static inline thread_local const PresentDecisionScope* publishing = nullptr;
@@ -115,6 +126,7 @@ struct PresentDecisionScope {
   output_framerate::OutputIdentity output_identity;
   uintptr_t native_swapchain = 0;
   uint64_t binding_generation = 0;
+  uint64_t present_call = 0;
   uintptr_t sdk_back_buffer = 0;
   uintptr_t application_back_buffer = 0;
   bool application_tags_conflicting = false;
@@ -130,23 +142,19 @@ struct PresentDecisionScope {
     const bool outermost = present_depth++ == 0;
     if (outermost && observing) {
       output_identity = output_framerate::MatchNativeSwapchain(native_swapchain);
-      binding_generation = output_framerate::BeginNativeOutputPresent(output_identity);
+      const auto call = output_framerate::BeginNativeOutputPresent(output_identity, GetCurrentThreadId(), NowNs());
+      binding_generation = call.binding;
+      present_call = call.serial;
     }
     frame_scope.emplace(native_swapchain, observing && (!outermost || output_identity), NowNs());
     if (outermost && observing) {
-      const bool has_tags = output_framerate::HasNativeApplicationTags(output_identity);
-      const bool has_marker = output_identity && frame_source::CurrentFrame(native_swapchain, NowNs()).available;
-      if (has_tags || has_marker) {
-        Microsoft::WRL::ComPtr<IDXGISwapChain3> swapchain3;
-        Microsoft::WRL::ComPtr<IUnknown> back_buffer;
-        if (SUCCEEDED(swapchain->QueryInterface(IID_PPV_ARGS(&swapchain3)))
-            && SUCCEEDED(swapchain3->GetBuffer(swapchain3->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back_buffer)))) {
-          sdk_back_buffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(back_buffer.Get()));
-          if (has_tags) {
-            application_back_buffer = sdk_back_buffer;
-            application_frame = output_framerate::TakeNativeApplicationFrame(output_identity, binding_generation,
-                application_back_buffer, NowNs(), &application_tags_conflicting);
-          }
+      if (output_identity) {
+        const bool has_tags = output_framerate::HasNativeApplicationTags(output_identity);
+        sdk_back_buffer = CurrentNativeBackbuffer(swapchain);
+        if (has_tags && sdk_back_buffer != 0) {
+          application_back_buffer = sdk_back_buffer;
+          application_frame = output_framerate::TakeNativeApplicationFrame(output_identity, binding_generation,
+              application_back_buffer, NowNs(), &application_tags_conflicting);
         }
       }
       callback = present_observed.load(std::memory_order_acquire);
@@ -161,7 +169,9 @@ struct PresentDecisionScope {
     active = previous;
     if (output_identity && !stopped.load(std::memory_order_acquire)) {
       output_framerate::ObserveNativePresent(output_identity, result == S_OK, NowNs(),
-          skip, binding_generation, application_frame);
+          skip, binding_generation, application_frame,
+          {.call = present_call, .first_backbuffer = sdk_back_buffer, .sdk_thread = GetCurrentThreadId(),
+           .registered_scope = present_call != 0});
     }
     if (callback != nullptr) {
       const auto* outer = std::exchange(publishing, this);
@@ -448,23 +458,47 @@ inline void Stop() noexcept {
   }
 }
 
+struct ActiveOptions {
+  // A live SDK whose feature is still initializing is not a legacy SDK.
+  bool has_lookup = false;
+  const void* function = nullptr;
+};
+
+// Hold the chosen image while checking its gateway and installing the hooks.
+inline HMODULE ReferenceOptionsImage(ActiveOptions active, const wchar_t* legacy_name) noexcept {
+  HMODULE module = nullptr;
+  if (active.has_lookup) {
+    return active.function != nullptr
+        && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                             reinterpret_cast<LPCWSTR>(active.function), &module) ? module : nullptr;
+  }
+  return GetModuleHandleExW(0, legacy_name, &module) ? module : nullptr;
+}
+
 // Call outside DllMain and without the host's runtime lock: discovery takes
 // the loader lock, and AttachAll owns the existing Detours transaction lock.
-inline void Poll() {
+// Only a real Present can choose a DLSS-G image after Streamline initialization.
+// The separately identified Reflex marker may already be visible at device birth.
+inline void Poll(ActiveOptions (*active_options_lookup)() noexcept = nullptr) {
   if (internal::stopped.load(std::memory_order_acquire)
       || internal::options_changed.load(std::memory_order_acquire) == nullptr) return;
+  // The borrowed reference can be released only after dropping state.mutex.
+  std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> active_image(nullptr, FreeLibrary);
   std::unique_lock lock(internal::state.mutex, std::try_to_lock);
   if (!lock.owns_lock() || (internal::state.installed && internal::reflex_marker.installed)
       || internal::stopped.load(std::memory_order_acquire)) return;
 
-  HMODULE plugin = nullptr;
-  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"sl.dlss_g.dll", &plugin)) return;
-  const auto image_size = detour_guard::ImageIdentity(plugin) & 0xFFFFFFFFu;
-  if (image_size == 0) return;
+  ActiveOptions active;
+  if (!internal::state.installed && active_options_lookup != nullptr) {
+    // The packaged image can coexist with a driver-selected OTA module. The
+    // Streamline host identifies the image and must be called outside our lock.
+    lock.unlock();
+    active = active_options_lookup();
+    active_image.reset(ReferenceOptionsImage(active, L"sl.dlss_g.dll"));
+    if (!lock.try_lock() || internal::stopped.load(std::memory_order_acquire)) return;
+  }
+  const HMODULE plugin = active_image.get();
   using Gateway = void* (*)(const char*);
-  const auto gateway = reinterpret_cast<Gateway>(GetProcAddress(plugin, "slGetPluginFunction"));
-  if (gateway == nullptr
-      || reinterpret_cast<uintptr_t>(gateway) - reinterpret_cast<uintptr_t>(plugin) >= image_size) return;
 
   // Keep SEH in a scope without C++ objects requiring unwinding (MSVC C2712).
   const auto resolve = [](Gateway entry, const char* name) -> void* {
@@ -481,7 +515,9 @@ inline void Poll() {
       --lastgasp::expected_fault_depth;
     }
   };
-  if (!internal::reflex_marker.installed) {
+  if (!internal::reflex_marker.installed
+      && (internal::state.installed || plugin != nullptr
+          || (active_options_lookup == nullptr && GetModuleHandleW(L"sl.dlss_g.dll") != nullptr))) {
     HMODULE reflex = nullptr;
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"sl.reflex.dll", &reflex)) {
       const auto reflex_size = detour_guard::ImageIdentity(reflex) & 0xFFFFFFFFu;
@@ -509,19 +545,26 @@ inline void Poll() {
       }
     }
   }
-  if (internal::state.installed) return;
+  if (internal::state.installed || plugin == nullptr) return;
+  const auto image_size = detour_guard::ImageIdentity(plugin) & 0xFFFFFFFFu;
+  if (image_size == 0) return;
+  const auto gateway = reinterpret_cast<Gateway>(GetProcAddress(plugin, "slGetPluginFunction"));
+  if (gateway == nullptr
+      || reinterpret_cast<uintptr_t>(gateway) - reinterpret_cast<uintptr_t>(plugin) >= image_size) return;
   void* const target = resolve(gateway, "slDLSSGSetOptions");
-  if (target == nullptr
+  if (target == nullptr || (active.has_lookup && target != active.function)
       || reinterpret_cast<uintptr_t>(target) - reinterpret_cast<uintptr_t>(plugin) >= image_size) return;
+  HMODULE pinned = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                          reinterpret_cast<LPCWSTR>(target), &pinned) || pinned != plugin) return;
 
   if (internal::stopped.load(std::memory_order_acquire)) return;
 
   internal::state.real = reinterpret_cast<PFun_slDLSSGSetOptions*>(target);
   void* const get_state = resolve(gateway, "slDLSSGGetState");
-  if (get_state != nullptr
-      && reinterpret_cast<uintptr_t>(get_state) - reinterpret_cast<uintptr_t>(plugin) < image_size) {
-    internal::state.get_state = reinterpret_cast<PFun_slDLSSGGetState*>(get_state);
-  }
+  internal::state.get_state = (get_state != nullptr
+      && reinterpret_cast<uintptr_t>(get_state) - reinterpret_cast<uintptr_t>(plugin) < image_size
+          ? reinterpret_cast<PFun_slDLSSGGetState*>(get_state) : nullptr);
   void* const present = resolve(gateway, "slHookPresent");
   void* const present1 = resolve(gateway, "slHookPresent1");
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -535,10 +578,8 @@ inline void Poll() {
   const bool has_decisions = present != nullptr && present1 != nullptr
       && reinterpret_cast<uintptr_t>(present) - reinterpret_cast<uintptr_t>(plugin) < image_size
       && reinterpret_cast<uintptr_t>(present1) - reinterpret_cast<uintptr_t>(plugin) < image_size;
-  if (has_decisions) {
-    internal::state.present = reinterpret_cast<internal::Present>(present);
-    internal::state.present1 = reinterpret_cast<internal::Present1>(present1);
-  }
+  internal::state.present = has_decisions ? reinterpret_cast<internal::Present>(present) : nullptr;
+  internal::state.present1 = has_decisions ? reinterpret_cast<internal::Present1>(present1) : nullptr;
   const detour_guard::Hook hooks[] = {{
       .name = "slDLSSGSetOptions",
       .real = reinterpret_cast<void**>(&internal::state.real),

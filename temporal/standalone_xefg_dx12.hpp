@@ -706,6 +706,7 @@ class Window {
     capacity.format_query_result = result;
     if (result < 0) return result;
     const auto format_max_interpolations = properties_.maxSupportedInterpolations;
+    const auto device_format_max = std::min(device_max_interpolations, format_max_interpolations);
     capacity.format_max = format_max_interpolations;
     const bool exceeds_format = info.maximum_interpolations > format_max_interpolations;
     if (format_max_interpolations == 0 || (exceeds_format && !cold_managed_multiframe)) {
@@ -723,6 +724,12 @@ class Window {
         physical_output_ = (info.retained_output != nullptr ? info.retained_output
             : std::make_shared<standalone_xefg_output::PhysicalOutput>(info.managed_handoff));
         max_paced_interpolations_ = (staged_multiframe ? info.settings.interpolations : 1);
+        // A staged receiver can serve any supported count in the loaded profile.
+        // The SDK's initialization readback still limits in-place settings.
+        if (const auto profile_capacity = compatibility::CapacityFor(info.settings.interpolations);
+            staged_multiframe && runtime_->compatibility_capacity == profile_capacity) {
+          max_paced_interpolations_ = std::max(max_paced_interpolations_, std::min(device_format_max, profile_capacity));
+        }
         output_timing_ = std::make_shared<standalone_xefg_output::Timing>(
             queue_.Get(), physical_output_, true, max_paced_interpolations_, info.bridge_copy_order, info.pace_output);
         if (output_timing_->Available()) {
@@ -794,7 +801,6 @@ class Window {
     }
     result = SetEnabledLocked(false);
     if (result < 0) return result;
-    const auto device_format_max = std::min(device_max_interpolations, format_max_interpolations);
     settings_.SetBounds(device_format_max, initialization_.maxInterpolatedFrames, properties_.maxSupportedInterpolations);
     const auto usable_max = settings_.status.initialized_max_interpolations;
     if (usable_max == 0) return XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT;
@@ -1350,12 +1356,34 @@ class Window {
     if (timing_this_list) {
       slot.timing.Submitted(fence_.Get(), slot.fence_value, frame.source_epoch, frame.source_sequence);
     }
+    if (prepared.resources_tagged && xefg_stage_timing::Enabled()) {
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGGuideAccepted", TraceLoggingLevel(5),
+          TraceLoggingUInt64(frame.source_epoch, "Epoch"), TraceLoggingUInt64(frame.source_sequence, "Sequence"),
+          TraceLoggingUInt64(frame.color_version, "ColorVersion"), TraceLoggingUInt32(frame.present_id, "PresentId"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(context_), "Context"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.motion.texture), "InputMotion"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.depth.texture), "InputDepth"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(sdk_motion.texture), "TaggedMotion"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(sdk_depth.texture), "TaggedDepth"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.guides_fence), "GuideFence"),
+          TraceLoggingUInt64(source_frame.guides_value, "GuideFenceValue"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(fence_.Get()), "Fence"),
+          TraceLoggingUInt64(slot.fence_value, "FenceValue"));
+    }
     if (prepared.resources_tagged && frame.shared_depth_policy && xefg_stage_timing::Enabled()) {
+      // Ingress can replace the textures and move their waits to its own fence.
       TraceLoggingWrite(xefg_stage_timing::Provider(), "SharedDepthXeFGTag", TraceLoggingLevel(5),
           TraceLoggingUInt64(frame.source_epoch, "Epoch"), TraceLoggingUInt64(frame.source_sequence, "Sequence"),
           TraceLoggingUInt64(frame.color_version, "ColorVersion"), TraceLoggingUInt32(frame.present_id, "PresentId"),
           TraceLoggingUInt32(static_cast<uint32_t>(*frame.shared_depth_policy), "DepthPolicy"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(context_), "Context"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.motion.texture), "InputMotion"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(sdk_motion.texture), "TaggedMotion"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(sdk_depth.texture), "TaggedDepth"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.guides_fence), "GuideFence"),
+          TraceLoggingUInt64(source_frame.guides_value, "GuideFenceValue"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.producer_fence), "BaseFence"),
+          TraceLoggingUInt64(source_frame.producer_value, "BaseFenceValue"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(fence_.Get()), "Fence"), TraceLoggingUInt64(slot.fence_value, "FenceValue"),
           TraceLoggingBool(prepared.reset_history, "Reset"));
     }

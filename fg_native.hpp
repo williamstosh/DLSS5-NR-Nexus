@@ -61,10 +61,21 @@ struct NativeInputBinding {
 
 enum class NativeInputObservation { NONE, WATCHING, OVERWRITTEN };
 
+struct NativeWorkerMonitorColor {
+  MonitorDelivery delivery;
+  uint64_t binding_generation = 0;
+  uint64_t output_options_revision = 0;
+  std::shared_ptr<submission::RecordingStatus> recording;
+  const void* marker = nullptr;
+};
+
 struct Stream {
   present_frame_policy::Clock base_frame_clock;
   MonitorDelivery monitor_delivery;
   MonitorDelivery pending_monitor_delivery;
+  // The previous accepted colour remains readable while the next recording is in flight.
+  std::array<NativeWorkerMonitorColor, 3> native_worker_monitor_colors;
+  uint32_t native_worker_monitor_next = 0;
   std::shared_ptr<adaptive_resolution::Session> adaptive_session;
   adaptive_resolution::Frame adaptive_frame;
   AdaptiveDelivery pending_xefg_delivery;
@@ -180,6 +191,7 @@ inline void ObserveNativeInputCopy(ID3D12Resource* destination) {
 
 inline void ResetNativeFrame(Stream* stream) {
   SetNativeInputObservation(stream, NativeInputObservation::NONE);
+  stream->native_worker_monitor_colors = {};
   stream->base_frame_clock.complete = false;
   stream->cached = nullptr;
   stream->native_pair_producer_marker = nullptr;
@@ -242,6 +254,7 @@ inline bool PrepareCapture(ID3D12GraphicsCommandList* list) noexcept {
 // history. Rebuild the feature and workset, including their GPU state ledger.
 inline void Invalidate(Stream* stream) {
   SetNativeInputObservation(stream, NativeInputObservation::NONE);
+  stream->native_worker_monitor_colors = {};
   stream->base_frame_clock.complete = false;
   stream->adaptive_role_unavailable = false;
   stream->native_edit_history = false;
@@ -3033,6 +3046,15 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
   }
   uint32_t no_game = 0;
   const bool has_no_game = GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames, &no_game);
+  output_framerate::NativeWorkerEvaluation worker_evaluation;
+  if (handle != nullptr && bindings != nullptr && has_no_game && no_game == 0
+      && !fg::native_options::InSdkPresent() && fg::native_options::ObservesPresentDecisions()) {
+    uint32_t generated = 0;
+    if (GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, &generated)) {
+      worker_evaluation = output_framerate::BeginNativeWorkerEvaluation(owner->output,
+          reinterpret_cast<uintptr_t>(owner->native_output_identity), GetCurrentThreadId(), generated, SteadyNowNs());
+    }
+  }
   if (proved_output && handle != nullptr && no_game == 0) {
     owner->native_fg_handle = handle;
   }
@@ -3790,6 +3812,7 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     bindings->serial = stream.native_serial;
     bindings->decision = sdk_decision;
     bindings->redelivery = repeated_frame;
+    bindings->worker_evaluation = worker_evaluation;
   }
   envelope.MarkInjectionCommandsRecorded();
   if (hudless != nullptr && hudless != backbuffer) {
@@ -3901,6 +3924,44 @@ inline void RestoreNativePreFg(ID3D12GraphicsCommandList* list,
                                    bindings->serial, succeeded && restored, rollback_recorded);
   }
   if (succeeded && restored && (borrowed || backbuffer_replaced) && stream.cached != nullptr) {
+    if (handle != nullptr && wrapper_call && current_display && borrowed && bindings->recording != nullptr
+        && matched_replacement && !redelivery && bindings->worker_evaluation.thread == GetCurrentThreadId()) {
+      const auto now = SteadyNowNs();
+      const auto& ticket = bindings->worker_evaluation;
+      const auto* owner = reinterpret_cast<const PresentStream*>(context);
+      // Read the physical cursor on the actual output worker in either SDK
+      // phase. The application thread's snapshot belongs to its own turn.
+      const auto worker_backbuffer = (ticket.output && owner != nullptr && owner->output == ticket.output
+          ? fg::native_options::internal::CurrentNativeBackbuffer(
+                static_cast<IUnknown*>(const_cast<void*>(owner->native_output_identity))) : 0);
+      const bool accepted = output_framerate::AcceptNativeWorkerEvaluation(ticket, reinterpret_cast<uintptr_t>(handle),
+          bindings->serial, worker_backbuffer, now);
+      if (accepted && !proved_consumption && backbuffer_replaced && stream.cached->base_frame_group.complete
+          && stream.native_configuration == configuration_generation.load() && context != 0
+          && stream.cached->color[0] != nullptr) {
+        const auto& owner = *reinterpret_cast<const PresentStream*>(context);
+        const auto group = RequestedStagePlan().At(stage_plan::Stage::PRESENT);
+        if (owner.output == ticket.output && group.count != 0) {
+          // Legacy colour is already accepted by the same native SDK worker.
+          // Publish no green state until the matching GPU recording completes.
+          auto& sample = stream.native_worker_monitor_colors[stream.native_worker_monitor_next];
+          stream.native_worker_monitor_next = (stream.native_worker_monitor_next + 1) % stream.native_worker_monitor_colors.size();
+          sample = {
+              .delivery = {.output = ticket.output, .configuration = stream.native_configuration,
+                  .reset_epoch = stream.native_display_epoch,
+                  .frame = {.kind = present_frame_policy::SourceKind::SDK_SCOPE, .source = ticket.output.swapchain,
+                      .generation = ticket.output.generation, .sequence = bindings->serial, .output_epoch = ticket.output.generation,
+                      .pass_begin = group.begin, .pass_count = group.count, .roles = stream.cached->base_frame_group.ready_roles},
+                  .accepted_ns = now, .consumer = MonitorConsumer::NATIVE_FG},
+              // A committed worker can own a physical output without an
+              // explicit viewport binding. Zero is meaningful for retirement,
+              // not a substitute for its known output generation.
+              .binding_generation = ticket.binding,
+              .output_options_revision = owner.native_options_revision,
+              .recording = bindings->recording, .marker = stream.cached->color[0]};
+        }
+      }
+    }
     if (borrowed && !proved_consumption && !redelivery && current_display) {
       const auto* marker = stream.cached->color[0];
       native_fg_marker.store(marker, std::memory_order_release);

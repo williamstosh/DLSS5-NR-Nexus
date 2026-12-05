@@ -195,12 +195,18 @@ static void Begin(const ImDrawList* list, const ImDrawCmd* command) noexcept {
         || reinterpret_cast<uintptr_t>(scene.Get()) != attempt.runtime->get_current_back_buffer().handle) return;
     D3D11_TEXTURE2D_DESC size{};
     scene->GetDesc(&size);
+    // The frontend defaults to SDR; require the host to report it independently
+    // before treating a dual-use RGB10 buffer as SDR.
+    if (target.Format == DXGI_FORMAT_R10G10B10A2_UNORM
+        && color_space == reshade::api::color_space::srgb
+        && attempt.color_space != reshade::api::color_space::srgb) return;
     const bool known_domain = (target.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
                                && color_space == reshade::api::color_space::scrgb)
                               || (target.Format == DXGI_FORMAT_R10G10B10A2_UNORM
                                   && color_space == reshade::api::color_space::hdr10_pq)
                               || ((target.Format == DXGI_FORMAT_R8G8B8A8_UNORM
-                                   || target.Format == DXGI_FORMAT_B8G8R8A8_UNORM)
+                                   || target.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+                                   || target.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
                                   && color_space == reshade::api::color_space::srgb);
     if (!known_domain || size.Format != target.Format || size.ArraySize != 1
         || size.MipLevels != 1 || size.SampleDesc.Count != 1) return;

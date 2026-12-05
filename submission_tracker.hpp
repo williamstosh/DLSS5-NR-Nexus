@@ -533,10 +533,10 @@ inline bool RegisterGuideRead(const RecordingStatus& status, const std::shared_p
 
 // The reader is appended to the real ordinary batch on this producer queue.
 inline bool CanForwardGuideRead(const PendingSubmission& pending, ID3D12CommandQueue* queue, ID3D12CommandList* list,
-                                uintptr_t frontend, uint64_t configuration) {
+                                uint64_t configuration) {
   const auto& read = pending.guide_read;
   if (read == nullptr || read->producer != list || read->reader == nullptr || read->reader.Get() == list
-      || read->present_queue == nullptr || read->device == nullptr || read->frontend != frontend
+      || read->present_queue == nullptr || read->device == nullptr || !read->HasCurrentFrontend()
       || read->configuration != configuration || queue == nullptr) return false;
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT

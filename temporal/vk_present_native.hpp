@@ -38,6 +38,32 @@ inline uint32_t RecordNativePresentGuides(
   const auto* shadow = list->get_private_data<ComputeShadow>();
   if (shadow == nullptr) return 0;
   const auto native = reinterpret_cast<VkDevice>(api->get_native());
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto diagnose_depth = [&](bool has_owner) {
+    const auto* input = get_resource(NVSDK_NGX_Parameter_Depth);
+    if (!input || input->Format != VK_FORMAT_D24_UNORM_S8_UINT) return;
+    const auto& events = shadow->depth_pass_diagnostics;
+    const auto tracked = shadow->image_states.find(reinterpret_cast<uint64_t>(input->Image));
+    const bool exact_end = shadow->native_depth_pass.ended.image == input->Image;
+    const bool explicit_layout = tracked != shadow->image_states.end();
+    const bool informative = exact_end || explicit_layout || events.nested_public_begins != 0;
+    static std::array<std::atomic_int64_t, 4> next_observation{};
+    auto& next = next_observation[(has_owner ? 2 : 0) + (informative ? 1 : 0)];
+    const auto now = SteadyNowNs();
+    auto earliest = next.load(std::memory_order_relaxed);
+    if (now < earliest || !next.compare_exchange_strong(earliest, now + 2'000'000'000, std::memory_order_relaxed)) return;
+    try {
+      Log(reshade::log::level::info, std::string("NexusVkDepthRoot owner=")
+          + (has_owner ? "window" : "offscreen_or_unavailable")
+          + " begins=" + std::to_string(events.native_begins)
+          + " public_inside=" + std::to_string(events.nested_public_begins)
+          + " public_preserved=" + std::to_string(events.preserved_public_begins)
+          + " ends=" + std::to_string(events.native_ends)
+          + " exact_end=" + std::to_string(exact_end)
+          + " explicit=" + std::to_string(explicit_layout));
+    } catch (...) {}
+  };
+#endif
   std::shared_ptr<PresentWindow> owner;
   PresentSlot* slot = nullptr;
   {
@@ -52,8 +78,12 @@ inline uint32_t RecordNativePresentGuides(
       break;
     }
   }
-  if (owner == nullptr || owner->device.game_queue == VK_NULL_HANDLE
-      || !((nr && owner->nr_capable) || (fg && owner->proxy != nullptr) || (dlaa && owner->dlaa_color))) return 0;
+  const bool has_owner = owner != nullptr && owner->device.game_queue != VK_NULL_HANDLE
+      && ((nr && owner->nr_capable) || (fg && owner->proxy != nullptr) || (dlaa && owner->dlaa_color));
+#if defined(NR_NEXUS_DEV_CONTROL)
+  diagnose_depth(has_owner);
+#endif
+  if (!has_owner) return 0;
   std::shared_lock calls(owner->calls);
   if (!owner->accepting) return 0;
   // The native write must cover the same actual output. The exact image
