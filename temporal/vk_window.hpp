@@ -1343,9 +1343,11 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
           prepared.nr_edited, finalized_after_estimate);
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (generated.status == temporal_backend::WindowResult::READY || generated.status == temporal_backend::WindowResult::WARMING) {
-        static std::atomic_uint32_t budget{256};
-        uint32_t remaining = budget.load(std::memory_order_relaxed);
-        if (remaining != 0 && budget.compare_exchange_strong(remaining, remaining - 1, std::memory_order_relaxed)) {
+        static std::array<std::atomic_int64_t, 4> next_observation{};
+        auto& next = next_observation[(generated.native_motion ? 2 : 0) + (generated.native_depth ? 1 : 0)];
+        const auto now = SteadyNowNs();
+        auto earliest = next.load(std::memory_order_relaxed);
+        if (now >= earliest && next.compare_exchange_strong(earliest, now + 2'000'000'000, std::memory_order_relaxed)) {
           try {
             Log(reshade::log::level::info, std::string("NexusVkFgAccepted epoch=") + std::to_string(source.source_epoch)
                 + " seq=" + std::to_string(source.source_sequence)
