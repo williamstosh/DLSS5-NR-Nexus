@@ -3978,9 +3978,9 @@ inline void ObservePresentFrameGeneration(const NVSDK_NGX_Parameter* parameters)
 
 // The final-Present observation is not another NR opportunity when native
 // FG already owns the application image. It still needs a funnel terminal.
-inline bool YieldPresentToNativeFg(const PresentStream& stream) {
+inline bool YieldPresentToNativeFg(const PresentStream& stream, bool sdk_worker_owns_output = false) {
   if (hook_point.load(std::memory_order_relaxed) != kHookPresent) return false;
-  if (!NativeOwnsPresentOutput(stream.output, stream.native_fg_handle)) return false;
+  if (!sdk_worker_owns_output && !NativeOwnsPresentOutput(stream.output, stream.native_fg_handle)) return false;
   CountNrDecline(NrDeclineReason::kPresentPreFg);
   return true;
 }
@@ -7196,6 +7196,7 @@ inline void RunPresentPath(
     return;
   }
   bool native_passthrough = false;
+  bool sdk_worker_owns_output = false;
   if (!d3d11 && fg::native_options::ObservesPresentDecisions()) {
     auto* const object = reinterpret_cast<IUnknown*>(swapchain->get_native());
     const void* const identity = renodx::utils::directx::NativeIdentity(object);
@@ -7263,9 +7264,14 @@ inline void RunPresentPath(
       // Waiting for a routing decision does not change the produced BB or
       // its source and submission receipts.
       return;
+    } else {
+      // A physical callback on the SDK's output worker has no thread-local
+      // ticket. Do not treat the already routed batch as new game frames.
+      sdk_worker_owns_output = output_framerate::NativeWorkerOwnsPresent(output,
+          reinterpret_cast<uintptr_t>(identity), GetCurrentThreadId(), now_ns);
     }
   }
-  if (!native_passthrough && YieldPresentToNativeFg(stream)) {
+  if (!native_passthrough && YieldPresentToNativeFg(stream, sdk_worker_owns_output)) {
     InvalidatePresentBaseFrames(&stream);
     return;
   }

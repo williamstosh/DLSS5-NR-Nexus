@@ -545,6 +545,12 @@ struct Stream {
 };
 
 namespace internal {
+struct NativePresentRoute {
+  int64_t decided_ns = 0;
+  uint64_t binding = 0;
+  uint32_t handled_thread = 0;
+};
+
 struct NativeBinding {
   std::optional<uint32_t> viewport;
   uint64_t generation = 0;
@@ -553,6 +559,7 @@ struct NativeBinding {
   int64_t evaluation_ns = 0;
   int64_t fixed_since_ns = 0;
   uint32_t declared_multiplier = 0;
+  NativePresentRoute present_route;
   int64_t application_ns = 0;
   std::optional<NativeApplicationFrame> application_frame;
   uint64_t applications = 0;
@@ -861,6 +868,20 @@ inline OutputIdentity MatchNativeSwapchain(uintptr_t native_swapchain) {
     match = candidate.identity;
   }
   return match;
+}
+
+// The SDK can return HANDLED on its application thread and present the batch
+// on a different thread through the same registered physical swapchain.
+inline bool NativeWorkerOwnsPresent(const OutputIdentity& identity, uintptr_t native_swapchain,
+    uint32_t present_thread, int64_t now_ns) {
+  if (!identity || identity.view != 0 || native_swapchain == 0 || present_thread == 0) return false;
+  std::shared_lock lock(internal::state.mutex);
+  const auto* output = internal::FindOutput(identity);
+  if (output == nullptr || output->native_swapchain != native_swapchain) return false;
+  const auto& route = output->native.present_route;
+  return route.binding == output->native.generation
+      && route.handled_thread != 0 && route.handled_thread != present_thread
+      && internal::Fresh(route.decided_ns, now_ns);
 }
 
 inline void RegisterPresentOutput(uintptr_t swapchain, uintptr_t device, uintptr_t native_swapchain,
@@ -1358,13 +1379,18 @@ inline void ObserveNativeState(const NativeStateQuery& query, bool success, uint
 
 inline void ObserveNativePresent(const OutputIdentity& identity, bool success, int64_t now_ns, bool handled = false,
                                  std::optional<uint64_t> entered_binding = std::nullopt,
-                                 std::optional<NativeApplicationFrame> application_frame = std::nullopt) {
+                                 std::optional<NativeApplicationFrame> application_frame = std::nullopt,
+                                 uint32_t sdk_thread = 0) {
   if (!identity) return;
   std::unique_lock lock(internal::state.mutex);
   auto* output = internal::FindOutput(identity);
   if (output == nullptr || identity.view != 0) return;
   auto& native = output->native;
   if (entered_binding.has_value() && native.generation != *entered_binding) return;
+  if (entered_binding && sdk_thread != 0 && now_ns >= native.present_route.decided_ns) {
+    native.present_route = {.decided_ns = now_ns, .binding = *entered_binding,
+        .handled_thread = (success && handled ? sdk_thread : 0)};
+  }
   if (!success || now_ns <= 0 || (native.application_ns != 0 && now_ns < native.application_ns)) {
     ++native.coverage;
     native.application_ns = native.state_ns = 0;
