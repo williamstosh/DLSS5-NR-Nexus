@@ -306,7 +306,8 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
           if (stream.standalone_depth11 == nullptr) {
             stream.standalone_depth11 = std::make_unique<temporal_backend::StandaloneDepthDx11>(
                 std::span{reinterpret_cast<const std::byte*>(__bridge_depth.data()), __bridge_depth.size()},
-                &renodx::utils::directx::SameNativeObject);
+                &renodx::utils::directx::SameNativeObject,
+                std::span{reinterpret_cast<const std::byte*>(__bridge_motion.data()), __bridge_motion.size()});
           }
           auto lease = stream.standalone_depth11->Capture(bridge.device11_base, bridge.context_native,
               bridge.device12, captured.queue, source_depth, request.epoch, request.sequence, source_motion,
@@ -372,7 +373,8 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
       if (stream.standalone_depth11 == nullptr) {
         stream.standalone_depth11 = std::make_unique<temporal_backend::StandaloneDepthDx11>(
             std::span{reinterpret_cast<const std::byte*>(__bridge_depth.data()), __bridge_depth.size()},
-            &renodx::utils::directx::SameNativeObject);
+            &renodx::utils::directx::SameNativeObject,
+            std::span{reinterpret_cast<const std::byte*>(__bridge_motion.data()), __bridge_motion.size()});
       }
       auto* native_depth11 = (motion_only ? nullptr : reinterpret_cast<ID3D11Texture2D*>(observed->surface.depth_resource));
       auto guides = stream.standalone_depth11->Capture(bridge.device11_base, bridge.context_native,
@@ -1493,7 +1495,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     if (stream.standalone_depth11 == nullptr) {
       stream.standalone_depth11 = std::make_unique<temporal_backend::StandaloneDepthDx11>(
           std::span{reinterpret_cast<const std::byte*>(__bridge_depth.data()), __bridge_depth.size()},
-          &renodx::utils::directx::SameNativeObject);
+          &renodx::utils::directx::SameNativeObject,
+          std::span{reinterpret_cast<const std::byte*>(__bridge_motion.data()), __bridge_motion.size()});
     }
     auto native = stream.standalone_depth11->Capture(bridge.device11_base, dx11, bridge.device12, bridge.queue,
         captured->depth11, frame.source_generation, frame.source_sequence, captured->motion11);
