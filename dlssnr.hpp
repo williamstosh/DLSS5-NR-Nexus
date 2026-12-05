@@ -30828,18 +30828,25 @@ inline bool DeferDx12HostColor(reshade::api::command_queue* queue, reshade::api:
   const auto color = swapchain->get_current_back_buffer();
   const auto output = output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), color.handle);
   if (!output || OtherFgOwnsTemporalOutput(output)) return false;
-  std::shared_ptr<temporal_backend::client::Module> module;
-  {
-    std::shared_lock lock(temporal_backend::client::modules.mutex);
-    module = temporal_backend::client::modules.current;
+  if (native == 0) return false;
+  Microsoft::WRL::ComPtr<IDXGISwapChain1> chain;
+  if (FAILED(reinterpret_cast<IUnknown*>(native)->QueryInterface(IID_PPV_ARGS(&chain)))) return false;
+  // An ordinary DX12 Present can have host or add-on producers even without
+  // Nexus frame generation. On a matching direct-color runtime, give them
+  // the same pre-overlay handoff as a Nexus frontend.
+  if (!enabled.load(std::memory_order_relaxed) || (!PresentHookServes(false) && !auto_fallback)) {
+    std::shared_ptr<temporal_backend::client::Module> module;
+    {
+      std::shared_lock lock(temporal_backend::client::modules.mutex);
+      module = temporal_backend::client::modules.current;
+    }
+    if (module == nullptr || module->owns_frontend12 == nullptr
+        || !module->owns_frontend12(reinterpret_cast<IDXGISwapChain4*>(native))) return false;
   }
-  auto* frontend = reinterpret_cast<IDXGISwapChain4*>(native);
-  if (frontend == nullptr || module == nullptr || module->owns_frontend12 == nullptr
-      || !module->owns_frontend12(frontend)) return false;
   DXGI_SWAP_CHAIN_DESC1 desc = {};
   HWND window = nullptr;
-  if (FAILED(frontend->GetHwnd(&window)) || window == nullptr || window != swapchain->get_hwnd()
-      || FAILED(frontend->GetDesc1(&desc)) || desc.SampleDesc.Count != 1) return false;
+  if (FAILED(chain->GetHwnd(&window)) || window == nullptr || window != swapchain->get_hwnd()
+      || FAILED(chain->GetDesc1(&desc)) || desc.SampleDesc.Count != 1) return false;
   // A stock effect runtime uses a separate scene target for X8 formats and
   // copies it back after the overlay. Keep those chains on the previous path.
   if (desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB

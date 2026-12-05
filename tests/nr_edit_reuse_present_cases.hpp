@@ -26,6 +26,10 @@
 #include <utils/hash.hpp>
 #include <unicode_input.hpp>
 
+#define NR_NEXUS_TEST_OUTPUT_RUNTIME_ONLY
+#include "adaptive_ui_cases.hpp"
+#undef NR_NEXUS_TEST_OUTPUT_RUNTIME_ONLY
+
 extern "C" __declspec(dllexport) bool ReShadeGetConfigValue(
     void*, reshade::api::effect_runtime*, const char* section, const char* key, char* value, size_t* size) {
   if (present_fixture_ini.empty()) return false;
@@ -682,6 +686,48 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     };
 
     event();  // Register the real swapchain inventory before the game's first producer.
+    {
+      OutputRuntimeFixture host(false);
+      const auto key = reinterpret_cast<uintptr_t>(&output);
+      addon::output_framerate::RegisterPresentOutput(key,
+          reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(gpu.device.Get())),
+          reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output.swapchain.Get())),
+          output.BackbufferIdentities());
+      Check(static_cast<bool>(addon::output_framerate::MatchPresentOutput(key, output.get_current_back_buffer().handle)),
+            "the WARP host fixture runs the same output registration as ReShade");
+      host.bound_native = output.get_native();
+      host.bound_queue = &output.queue;
+      host.window = output.window;
+      host.buffers = {output.get_back_buffer(0), output.get_back_buffer(1)};
+      host.current_buffer = output.get_current_back_buffer_index();
+      native::live_effect_runtimes.push_back(&host);
+      native::effect_runtime_generations.emplace(&host, 1);
+      const auto attempt = native::BeginOrdinaryPresentAttempt(&output.queue, &output);
+      Check(static_cast<bool>(attempt), "native DX12 swapchain has a real ordinary Present attempt");
+      host.current_buffer ^= 1;
+      Check(!native::DeferDx12HostColor(&output.queue, &output, false),
+            "unmatched host backbuffer cannot take the ordinary color turn");
+      host.current_buffer ^= 1;
+      host.bound_queue = nullptr;
+      Check(!native::DeferDx12HostColor(&output.queue, &output, false),
+            "unmatched host queue cannot take the ordinary color turn");
+      host.bound_queue = &output.queue;
+      native::enabled = false;
+      Check(!native::DeferDx12HostColor(&output.queue, &output, false),
+            "ordinary NR disabled does not change a native host's Present route");
+      native::enabled = true;
+      Check(native::DeferDx12HostColor(&output.queue, &output, false),
+            "real native DX12 swapchain defers to its exact pre-overlay host without an independent FG frontend");
+      Check(native::dx12_host_color_turns.size() == 1
+                && native::dx12_host_color_turns.back().attempt == attempt
+                && native::dx12_host_color_turns.back().backbuffer == output.get_current_back_buffer(),
+            "ordinary native host retains precisely the current output color attempt");
+      native::CancelDx12HostColor(&output);
+      native::OnFinishPresent(&output.queue, &output);
+      native::effect_runtime_generations.erase(&host);
+      native::live_effect_runtimes.pop_back();
+      addon::output_framerate::DestroyPresentOutput(key);
+    }
     create_source();
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
     if (runtime != nullptr) {

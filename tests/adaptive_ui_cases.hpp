@@ -67,6 +67,8 @@ struct OutputRuntimeFixture final : reshade::api::effect_runtime {
   std::array<reshade::api::resource, 2> buffers{{{0xADA100}, {0xADA200}}};
   HWND window = nullptr;
   uint32_t current_buffer = 0;
+  uint64_t bound_native = 0;
+  reshade::api::command_queue* bound_queue = nullptr;
   fixture_rate::OutputIdentity output;
   reshade::api::effect_runtime* saved_owner = fixture_runtime::monitor_runtime.load();
   std::unique_ptr<fixture_runtime::MonitorCadence> saved_cadence;
@@ -111,7 +113,7 @@ struct OutputRuntimeFixture final : reshade::api::effect_runtime {
     saved_xefg.swap(fixture_rate::internal::state.xefg);
     saved_options.swap(fixture_rate::internal::state.native_options);
   }
-  uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(this); }
+  uint64_t get_native() const override { return (bound_native != 0 ? bound_native : reinterpret_cast<uintptr_t>(this)); }
   void get_private_data(const uint8_t guid[16], uint64_t *data) const override { throw std::logic_error("unsupported output fixture operation"); }
   void set_private_data(const uint8_t guid[16], const uint64_t data) override { throw std::logic_error("unsupported output fixture operation"); }
   reshade::api::device *get_device() override { return &device; }
@@ -121,7 +123,7 @@ struct OutputRuntimeFixture final : reshade::api::effect_runtime {
     return (has_output ? static_cast<uint32_t>(buffers.size()) : 0);
   }
   uint32_t get_current_back_buffer_index() const override { return current_buffer; }
-  reshade::api::command_queue *get_command_queue() override { return nullptr; }
+  reshade::api::command_queue *get_command_queue() override { return bound_queue; }
   void render_effects(reshade::api::command_list *cmd_list, reshade::api::resource_view rtv, reshade::api::resource_view rtv_srgb) override { throw std::logic_error("unsupported output fixture operation"); }
   bool capture_screenshot(void *pixels) override { throw std::logic_error("unsupported output fixture operation"); }
   void get_screenshot_width_and_height(uint32_t *out_width, uint32_t *out_height) const override { throw std::logic_error("unsupported output fixture operation"); }
