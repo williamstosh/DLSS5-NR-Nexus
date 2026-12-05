@@ -352,19 +352,40 @@ inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::Outpu
     }
   }
   for (const auto& [key, stream] : fg_service::streams) {
-    const auto& receipt = stream.monitor_delivery;
+    auto receipt = stream.monitor_delivery;
     const auto& frame = stream.base_frame_clock.frame;
-    if (!stream.base_frame_clock.complete || frame.pass_begin != group.begin || frame.pass_count != group.count
-        || !CurrentMonitorDelivery(receipt, output, configuration, reset_epoch, frame, now)) continue;
+    const bool paired = stream.base_frame_clock.complete && frame.pass_begin == group.begin && frame.pass_count == group.count
+        && CurrentMonitorDelivery(receipt, output, configuration, reset_epoch, frame, now);
     if (key.first) {
       const auto owner = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
-      if (owner == present_streams.end() || owner->second.output != output
-          || receipt.consumer != MonitorConsumer::NATIVE_FG || output.view != 0 || output_framerate::NativeMode(output) == 0
-          || stream.native_options_generation != owner->second.native_options_revision
+      if (owner == present_streams.end() || owner->second.output != output || output.view != 0
+          || key.second != reinterpret_cast<uintptr_t>(&owner->second) || output_framerate::NativeMode(output) == 0
+          || stream.native_options_generation != owner->second.native_options_revision) continue;
+      if (!paired || receipt.consumer != MonitorConsumer::NATIVE_FG
           || stream.native_pending_parameters != nullptr || stream.native_pair_discarded || stream.native_pair_replayed
-          || !fence_done(stream.native_pair_completion.fence, stream.native_pair_completion_value)) continue;
+          || !fence_done(stream.native_pair_completion.fence, stream.native_pair_completion_value)) {
+        receipt = {};
+        const auto binding = output_framerate::NativeBindingGeneration(output);
+        for (const auto& sample : stream.native_worker_monitor_colors) {
+          const auto& delivered = sample.delivery;
+          const auto& submitted = delivered.frame;
+          if (sample.recording == nullptr || sample.marker == nullptr || submitted.generation != binding
+              || submitted.pass_begin != group.begin || submitted.pass_count != group.count
+              || now - delivered.accepted_ns > kNativeFgDisplayContinuityNs
+              || !CurrentMonitorDelivery(delivered, output, configuration, reset_epoch, submitted, now)
+              || delivered.accepted_ns <= receipt.accepted_ns) continue;
+          std::vector<std::pair<FenceRef, uint64_t>> submissions;
+          const auto proof = submission::UseSubmissionTokens(sample.marker, &submissions, sample.recording.get(), true);
+          if (proof == submission::UseSubmission::kRetiredOnce
+              || (proof == submission::UseSubmission::kTokens && submissions.size() == 1
+                  && fence_done(submissions.front().first.fence, submissions.front().second))) {
+            receipt = delivered;
+          }
+        }
+        if (receipt.consumer == MonitorConsumer::NONE) continue;
+      }
     } else {
-      if (receipt.consumer != MonitorConsumer::XE_FG || output.view == 0 || stream.service_stopped
+      if (!paired || receipt.consumer != MonitorConsumer::XE_FG || output.view == 0 || stream.service_stopped
           || stream.awaiting_xefg_delivery || stream.application_frame != frame.sequence
           || !fg::xefg::ServiceContextCurrent(key.second, stream.epoch) || !fg::xefg::Enabled(output)
           || !std::ranges::any_of(stream.slots, [&](const auto& slot) {

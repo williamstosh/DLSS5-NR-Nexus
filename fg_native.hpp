@@ -61,10 +61,19 @@ struct NativeInputBinding {
 
 enum class NativeInputObservation { NONE, WATCHING, OVERWRITTEN };
 
+struct NativeWorkerMonitorColor {
+  MonitorDelivery delivery;
+  std::shared_ptr<submission::RecordingStatus> recording;
+  const void* marker = nullptr;
+};
+
 struct Stream {
   present_frame_policy::Clock base_frame_clock;
   MonitorDelivery monitor_delivery;
   MonitorDelivery pending_monitor_delivery;
+  // The previous accepted colour remains readable while the next recording is in flight.
+  std::array<NativeWorkerMonitorColor, 3> native_worker_monitor_colors;
+  uint32_t native_worker_monitor_next = 0;
   std::shared_ptr<adaptive_resolution::Session> adaptive_session;
   adaptive_resolution::Frame adaptive_frame;
   AdaptiveDelivery pending_xefg_delivery;
@@ -180,6 +189,7 @@ inline void ObserveNativeInputCopy(ID3D12Resource* destination) {
 
 inline void ResetNativeFrame(Stream* stream) {
   SetNativeInputObservation(stream, NativeInputObservation::NONE);
+  stream->native_worker_monitor_colors = {};
   stream->base_frame_clock.complete = false;
   stream->cached = nullptr;
   stream->native_pair_producer_marker = nullptr;
@@ -242,6 +252,7 @@ inline bool PrepareCapture(ID3D12GraphicsCommandList* list) noexcept {
 // history. Rebuild the feature and workset, including their GPU state ledger.
 inline void Invalidate(Stream* stream) {
   SetNativeInputObservation(stream, NativeInputObservation::NONE);
+  stream->native_worker_monitor_colors = {};
   stream->base_frame_clock.complete = false;
   stream->adaptive_role_unavailable = false;
   stream->native_edit_history = false;
@@ -3913,8 +3924,29 @@ inline void RestoreNativePreFg(ID3D12GraphicsCommandList* list,
   if (succeeded && restored && (borrowed || backbuffer_replaced) && stream.cached != nullptr) {
     if (handle != nullptr && wrapper_call && current_display && borrowed && bindings->recording != nullptr
         && matched_replacement && !redelivery && bindings->worker_evaluation.thread == GetCurrentThreadId()) {
-      output_framerate::AcceptNativeWorkerEvaluation(
-          bindings->worker_evaluation, reinterpret_cast<uintptr_t>(handle), SteadyNowNs());
+      const auto now = SteadyNowNs();
+      const auto& ticket = bindings->worker_evaluation;
+      const bool accepted = output_framerate::AcceptNativeWorkerEvaluation(ticket, reinterpret_cast<uintptr_t>(handle), now);
+      if (accepted && !proved_consumption && backbuffer_replaced && stream.cached->base_frame_group.complete
+          && stream.native_configuration == configuration_generation.load() && context != 0
+          && stream.cached->color[0] != nullptr) {
+        const auto& owner = *reinterpret_cast<const PresentStream*>(context);
+        const auto group = RequestedStagePlan().At(stage_plan::Stage::PRESENT);
+        if (owner.output == ticket.output && group.count != 0) {
+          // Legacy colour is already accepted by the same native SDK worker.
+          // Publish no green state until the matching GPU recording completes.
+          auto& sample = stream.native_worker_monitor_colors[stream.native_worker_monitor_next];
+          stream.native_worker_monitor_next = (stream.native_worker_monitor_next + 1) % stream.native_worker_monitor_colors.size();
+          sample = {
+              .delivery = {.output = ticket.output, .configuration = stream.native_configuration,
+                  .reset_epoch = stream.native_display_epoch,
+                  .frame = {.kind = present_frame_policy::SourceKind::SDK_SCOPE, .source = ticket.output.swapchain,
+                      .generation = ticket.binding, .sequence = ticket.call, .output_epoch = ticket.output.generation,
+                      .pass_begin = group.begin, .pass_count = group.count, .roles = stream.cached->base_frame_group.ready_roles},
+                  .accepted_ns = now, .consumer = MonitorConsumer::NATIVE_FG},
+              .recording = bindings->recording, .marker = stream.cached->color[0]};
+        }
+      }
     }
     if (borrowed && !proved_consumption && !redelivery && current_display) {
       const auto* marker = stream.cached->color[0];

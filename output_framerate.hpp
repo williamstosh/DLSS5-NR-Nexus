@@ -916,20 +916,21 @@ inline NativeWorkerEvaluation BeginNativeWorkerEvaluation(const OutputIdentity& 
   return {.output = identity, .binding = route.binding, .call = route.call, .thread = worker_thread, .generated = generated};
 }
 
-inline void AcceptNativeWorkerEvaluation(const NativeWorkerEvaluation& evaluation, uintptr_t feature, int64_t now_ns) {
-  if (!evaluation.output || feature == 0) return;
+inline bool AcceptNativeWorkerEvaluation(const NativeWorkerEvaluation& evaluation, uintptr_t feature, int64_t now_ns) {
+  if (!evaluation.output || feature == 0) return false;
   std::unique_lock lock(internal::state.mutex);
   auto* output = internal::FindOutput(evaluation.output);
-  if (output == nullptr) return;
+  if (output == nullptr) return false;
   auto& native = output->native;
   auto& route = native.present_route;
   if (evaluation.binding != native.generation || evaluation.binding != route.binding
       || evaluation.call != native.present_call || evaluation.call != route.call
-      || route.worker_thread != 0 || !internal::Fresh(route.decided_ns, now_ns)) return;
+      || route.worker_thread != 0 || !internal::Fresh(route.decided_ns, now_ns)) return false;
   route.feature = feature;
   route.worker_thread = evaluation.thread;
   route.remaining = evaluation.generated + 1;
   native.worker_declaration = {.feature = feature, .accepted_ns = now_ns, .multiplier = route.remaining};
+  return true;
 }
 
 inline bool ConsumeNativeWorkerPresent(const OutputIdentity& identity, uintptr_t native_swapchain,

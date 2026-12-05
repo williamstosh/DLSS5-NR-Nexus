@@ -25,6 +25,84 @@
 #include <vector>
 
 template <typename Check>
+__declspec(noinline) void RunLegacyNativeMonitorDeliveryCases(const Check& check,
+    const renodx::addons::dlss5::output_framerate::OutputIdentity& output,
+    const renodx::addons::dlss5::output_framerate::OutputIdentity& other) {
+  namespace addon = renodx::addons::dlss5;
+  namespace r = addon::internal;
+  namespace rate = addon::output_framerate;
+  const addon::stage_plan::Group group{.stage = addon::stage_plan::Stage::PRESENT, .count = 2};
+  const auto* key = reinterpret_cast<const void*>(output.swapchain);
+  auto& owner = r::present_streams[key];
+  owner.output = output;
+  const uintptr_t feature = output.swapchain + 0x600;
+  rate::BindNativeFeatureOutput(output, feature);
+  auto& stream = r::fg_service::streams[{true, reinterpret_cast<uintptr_t>(&owner)}];
+  const auto binding = rate::NativeBindingGeneration(output);
+  check(binding != 0, "native monitor fixture has the real output binding identity");
+  const auto config = r::configuration_generation.load();
+  const auto epoch = r::history_reset_epoch.load();
+  const auto now = r::SteadyNowNs();
+  const int color = 1;
+  auto recording = std::make_shared<addon::submission::RecordingStatus>();
+  const r::present_frame_policy::Frame base{
+      .kind = r::present_frame_policy::SourceKind::SDK_SCOPE,
+      .source = output.swapchain, .generation = binding, .sequence = 9, .output_epoch = output.generation,
+      .pass_count = group.count, .roles = 1};
+  auto& sample = stream.native_worker_monitor_colors[0];
+  sample = {.delivery = {.output = output, .configuration = config, .reset_epoch = epoch,
+                  .frame = base, .accepted_ns = now, .consumer = r::MonitorConsumer::NATIVE_FG},
+            .recording = recording, .marker = &color};
+  const auto read = [&](const rate::OutputIdentity& selected, int64_t at) {
+    const addon::RuntimeLock lock(r::runtime_mutex);
+    return r::ReadSelectedMonitorDelivery(selected, group, at);
+  };
+  const auto done = [&](unsigned count, bool native_forward) {
+    const std::lock_guard lock(addon::submission::tracker_mutex);
+    recording->completed_healthy = true;
+    recording->completed_native_forward = native_forward;
+    recording->completed_submission_count = count;
+    recording->completed_uses = {&color};
+  };
+  check(read(output, now).consumer == r::MonitorConsumer::NONE,
+        "accepted legacy native routing is not a GPU submission");
+  done(1, false);
+  check(read(output, now).consumer == r::MonitorConsumer::NONE,
+        "a receipt without a healthy native queue forward cannot turn the monitor green");
+  done(2, true);
+  check(read(output, now).consumer == r::MonitorConsumer::NONE,
+        "a replayed legacy native recording does not certify the application frame");
+  done(1, true);
+  sample.delivery.frame.pass_count = 1;
+  check(read(output, now).consumer == r::MonitorConsumer::NONE,
+        "a single pass does not masquerade as the configured native double pass");
+  sample.delivery.frame.pass_count = group.count;
+  const auto completed = read(output, now);
+  const auto card = addon::ui::ComputeStatusCard(r::ProjectSelectedCardInputs({}, true, nullptr, completed));
+  check(completed.consumer == r::MonitorConsumer::NATIVE_FG && card.tone == addon::ui::CardTone::kGood
+        && read(other, now).consumer == r::MonitorConsumer::NONE,
+        "only the same output with a complete accepted and submitted native colour is active");
+  stream.native_worker_monitor_colors[1] = sample;
+  stream.native_worker_monitor_colors[1].recording = std::make_shared<addon::submission::RecordingStatus>();
+  stream.native_worker_monitor_colors[1].delivery.accepted_ns += 1;
+  check(read(output, now + 1).accepted_ns == now,
+        "pending next native recording does not erase the already proven colour");
+  r::configuration_generation.store(config + 1);
+  check(read(output, now + 1).consumer == r::MonitorConsumer::NONE, "legacy native colour is scoped to NR settings");
+  r::configuration_generation.store(config);
+  r::history_reset_epoch.store(epoch + 1);
+  check(read(output, now + 1).consumer == r::MonitorConsumer::NONE, "legacy native colour is scoped to the reset epoch");
+  r::history_reset_epoch.store(epoch);
+  check(read(output, now + r::kNativeFgDisplayContinuityNs + 2).consumer == r::MonitorConsumer::NONE,
+        "old native colour cannot keep the monitor active when submissions stop");
+  rate::ReleaseNativeFeature(feature);
+  check(read(output, now + 1).consumer == r::MonitorConsumer::NONE,
+        "a retired native binding invalidates its completed colour even on the same output");
+  r::fg_service::streams.erase({true, reinterpret_cast<uintptr_t>(&owner)});
+  r::present_streams.erase(key);
+}
+
+template <typename Check>
 __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
     const renodx::addons::dlss5::output_framerate::OutputIdentity& output_a,
     const renodx::addons::dlss5::output_framerate::OutputIdentity& output_b) {
@@ -883,6 +961,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
           "consumer cannot cross source or age");
   }
   RunOrdinaryMonitorDeliveryCases(check, output_a, output_b);
+  RunLegacyNativeMonitorDeliveryCases(check, output_a, output_b);
   r::monitor_cadence.owner = r::monitor_runtime.load();
   r::monitor_cadence.output = output_b;
   r::monitor_cadence.epoch = r::monitor_history_epoch.load();
