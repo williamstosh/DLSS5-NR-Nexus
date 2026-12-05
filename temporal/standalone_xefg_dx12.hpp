@@ -1356,6 +1356,20 @@ class Window {
     if (timing_this_list) {
       slot.timing.Submitted(fence_.Get(), slot.fence_value, frame.source_epoch, frame.source_sequence);
     }
+    if (prepared.resources_tagged && xefg_stage_timing::Enabled()) {
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGGuideAccepted", TraceLoggingLevel(5),
+          TraceLoggingUInt64(frame.source_epoch, "Epoch"), TraceLoggingUInt64(frame.source_sequence, "Sequence"),
+          TraceLoggingUInt64(frame.color_version, "ColorVersion"), TraceLoggingUInt32(frame.present_id, "PresentId"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(context_), "Context"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.motion.texture), "InputMotion"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.depth.texture), "InputDepth"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(sdk_motion.texture), "TaggedMotion"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(sdk_depth.texture), "TaggedDepth"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame.guides_fence), "GuideFence"),
+          TraceLoggingUInt64(source_frame.guides_value, "GuideFenceValue"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(fence_.Get()), "Fence"),
+          TraceLoggingUInt64(slot.fence_value, "FenceValue"));
+    }
     if (prepared.resources_tagged && frame.shared_depth_policy && xefg_stage_timing::Enabled()) {
       // Ingress can replace the textures and move their waits to its own fence.
       TraceLoggingWrite(xefg_stage_timing::Provider(), "SharedDepthXeFGTag", TraceLoggingLevel(5),

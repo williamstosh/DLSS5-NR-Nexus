@@ -1800,6 +1800,20 @@ inline bool PrepareIndependentWindow(
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = temporal_backend::xefg_stage_timing;
+  if (standalone_xefg && prepared && frame->enabled && (bridge_frame != nullptr || source_frame != nullptr)
+      && delivery->HasGuides(stream.temporal_epoch, sequence) && trace::Enabled()) {
+    const bool native_motion = frame->motion != nullptr && frame->motion == delivery->guides.motion
+        && delivery->motion_source == temporal_backend::MotionSourceDx12::NATIVE;
+    const bool native_depth = frame->depth != nullptr && frame->depth == delivery->guides.depth && delivery->native_depth;
+    TraceLoggingWrite(trace::Provider(), "StandaloneXeFGGuideSource", TraceLoggingLevel(5),
+        TraceLoggingUInt64(stream.temporal_epoch, "Epoch"), TraceLoggingUInt64(sequence, "Sequence"),
+        TraceLoggingUInt64(frame->color_version, "ColorVersion"), TraceLoggingBool(bridge_frame != nullptr, "DX11Bridge"),
+        TraceLoggingBool(native_motion, "NativeMotion"), TraceLoggingBool(native_depth, "NativeDepth"),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame->motion), "InputMotion"),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame->depth), "InputDepth"),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(delivery->fence.Get()), "GuideFence"),
+        TraceLoggingUInt64(delivery->value, "GuideFenceValue"));
+  }
   if (standalone_xefg && source_frame != nullptr && trace::Enabled()) {
     const bool motion_bound = prepared && frame->enabled && frame->motion != nullptr
         && (frame->motion == delivery->guides.motion || frame->motion == delivery->standalone_estimate.motion);
