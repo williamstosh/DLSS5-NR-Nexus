@@ -1578,6 +1578,7 @@ class Frontend final : public IDXGISwapChain4 {
             TraceLoggingUInt64(input.source_sequence, "SourceSequence"),
             TraceLoggingUInt64(input.color_version, "ColorVersion"),
             TraceLoggingUInt64(reinterpret_cast<uintptr_t>(input.motion), "Motion"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(input.depth), "Depth"),
             TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue12.Get()), "Queue"),
             TraceLoggingUInt64(reinterpret_cast<uintptr_t>(pending_receipt.first_read_fence), "ReadFence"),
             TraceLoggingUInt64(pending_receipt.first_read_value, "ReadValue"),

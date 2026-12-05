@@ -469,6 +469,9 @@ struct PresentGuideSet {
   bool d3d11 = false;
   bool standalone_only = false;
   bool dx11_full_sr_output = false;
+  output_framerate::OutputIdentity dx11_ordered_sr_output;
+  bool dx11_ordered_motion = false;
+  bool dx11_ordered_depth = false;
   bool dx12_full_sr_output = false;
   // Canonical IUnknown identities of the original SR resources. Use the
   // camera's original resource interface for any texture access.
@@ -631,6 +634,7 @@ struct PresentStream {
   };
   std::deque<StandaloneSrActivity> standalone_sr_activity;
   int64_t standalone_source_begin_ns = 0;
+  output_framerate::SourceIdentity dx11_ordered_sr_primary;
   std::optional<temporal_backend::standalone_camera_source::Snapshot> standalone_camera;
   struct ExplicitCameraDelivery {
     std::shared_ptr<const StreamlineCameraFrame> camera;
@@ -2245,6 +2249,9 @@ inline void StampPresentCapture(PresentGuideSet* set, const FeatureState& contra
   set->d3d11 = d3d11;
   set->standalone_only = standalone_only;
   set->dx11_full_sr_output = false;
+  set->dx11_ordered_sr_output = {};
+  set->dx11_ordered_motion = false;
+  set->dx11_ordered_depth = false;
   set->dx12_full_sr_output = false;
   set->native_motion_source = 0;
   set->native_depth_source = 0;
@@ -2985,11 +2992,33 @@ inline bool CapturePresentGuides11(
   ID3D11Texture2D* const output = texture(NVSDK_NGX_Parameter_Output);
   if ((!standalone_only && motion == nullptr && depth == nullptr) || output == nullptr) return false;
   const auto output_resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output));
-  const auto capture_output = output_framerate::FindPresentOutput(0, output_resource);
+  auto capture_output = output_framerate::FindPresentOutput(0, output_resource);
   const auto source = features.find(handle);
   const bool identified_sr = sr_attempt.sequence != 0 && source != features.end()
       && EditReuseSourceConfirmed(handle, source->second)
       && source->second.source_generation == sr_attempt.generation && source->second.sr_sequence == sr_attempt.sequence;
+  bool ordered_output = false;
+  if (!capture_output && identified_sr && !require_camera && EffectiveIndependentFgEnabled()) {
+    const auto device = reinterpret_cast<uintptr_t>(source->second.source_device11_identity.Get());
+    bool ambiguous = false;
+    const auto direct_owner = output_framerate::FindPresentOwner(0, output_resource, &ambiguous);
+    if (device != 0 && !direct_owner && !ambiguous) {
+      // Candidate only: no direct color identity is granted to this SR texture.
+      const auto live = std::ranges::count_if(present_streams, [device](const auto& item) {
+        return item.second.application_output.device == device && item.second.temporal_fg_owner;
+      });
+      if (live == 1) {
+        const auto match = std::ranges::find_if(present_streams, [device](const auto& item) {
+          return item.second.application_output.device == device && item.second.temporal_fg_owner;
+        });
+        const auto output = match->second.application_output;
+        if (output_framerate::FindPresentColorOwnerForRoute(output)) {
+          capture_output = output;
+          ordered_output = true;
+        }
+      }
+    }
+  }
   const auto owner = output_framerate::FindPresentColorOwnerForRoute(capture_output);
   const auto stream = (owner ? present_streams.find(reinterpret_cast<const void*>(owner.swapchain))
                              : present_streams.end());
@@ -3039,17 +3068,24 @@ inline bool CapturePresentGuides11(
           && (!output_subrect || (contract.output_x == 0 && contract.output_y == 0));
     }
   }
+  if (ordered_output && !full_sr_output) {
+    if (require_owner) return false;
+    ordered_output = false;
+    capture_output = {};
+  }
+  bool ordered_motion = false;
+  bool ordered_depth = false;
   if (fg_owner && full_sr_output) {
     const bool low_res_motion = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
     const auto motion_width = (low_res_motion ? contract.input_width : output_desc.Width);
     const auto motion_height = (low_res_motion ? contract.input_height : output_desc.Height);
-    if (motion != nullptr && !SubrectFits(contract.motion_x, contract.motion_y, motion_width, motion_height,
-                                         motion_desc.Width, motion_desc.Height)) {
-      motion = nullptr;
-    }
-    if (depth != nullptr && !SubrectFits(contract.depth_x, contract.depth_y, contract.input_width, contract.input_height,
-                                        depth_desc.Width, depth_desc.Height)) {
-      depth = nullptr;
+    ordered_motion = motion != nullptr && SubrectFits(contract.motion_x, contract.motion_y, motion_width, motion_height,
+                                                       motion_desc.Width, motion_desc.Height);
+    ordered_depth = depth != nullptr && SubrectFits(contract.depth_x, contract.depth_y, contract.input_width, contract.input_height,
+                                                    depth_desc.Width, depth_desc.Height);
+    if (!ordered_output || standalone_only) {
+      if (!ordered_motion) motion = nullptr;
+      if (!ordered_depth) depth = nullptr;
     }
   }
   const auto& receipt = sr_attempt.camera;
@@ -3132,6 +3168,11 @@ inline bool CapturePresentGuides11(
   }
   const bool suspend_predication = standalone_only && predicate != nullptr;
   if (require_camera && predicate != nullptr && !suspend_predication) return false;
+  if (ordered_output && predicate != nullptr) {
+    if (require_owner) return false;
+    ordered_output = false;
+    capture_output = {};
+  }
   if (suspend_predication) {
     native->SetPredication(nullptr, FALSE);
   }
@@ -3146,16 +3187,21 @@ inline bool CapturePresentGuides11(
   }
   StampPresentCapture(target, contract, output_desc.Width, output_desc.Height, true, standalone_only);
   target->dx11_full_sr_output = full_sr_output;
+  if (ordered_output && full_sr_output) {
+    target->dx11_ordered_sr_output = capture_output;
+    target->dx11_ordered_motion = ordered_motion && motion != nullptr;
+    target->dx11_ordered_depth = ordered_depth && depth != nullptr;
+  }
   const bool unpredicated = predicate == nullptr || suspend_predication;
   if (identified_sr && unpredicated) {
     target->native_motion_source = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(motion));
     target->native_depth_source = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(depth));
   }
   if (capture_output && identified_sr && unpredicated && source->second.source_device11_identity.Get() == device_identity) {
-    target->output = capture_output;
+    if (!ordered_output) target->output = capture_output;
     target->sr_source = {.handle = reinterpret_cast<uintptr_t>(handle), .generation = sr_attempt.generation,
         .device = reinterpret_cast<uintptr_t>(device_identity), .resource = output_resource,
-        .resource_generation = capture_output.generation};
+        .resource_generation = (ordered_output ? 0 : capture_output.generation)};
     target->sr_sequence = sr_attempt.sequence;
     target->sr_configuration = configuration_generation.load(std::memory_order_relaxed);
     target->sr_context = renodx::utils::directx::NativeIdentity(native);
