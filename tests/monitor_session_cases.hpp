@@ -812,12 +812,12 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
     timer.active = true;
     segment.comparison = {.stage = static_cast<uint32_t>(addon::stage_plan::Stage::PRESENT)};
     const r::AdaptiveFrameScope fixed_resolution(nullptr);
-    const r::FeatureState feature;
+    const r::FeatureState feature{};
     const r::PresentTarget target{.adaptive_output = output_b};
     r::BindComparisonContext(feature, feature, 0, 16, 16, DXGI_FORMAT_R10G10B10A2_UNORM, {}, &target);
     check(segment.comparison.identity.display_output_generation == output_b.generation,
           "Present timing follows its proven output without an adaptive session");
-    const r::PresentTarget unbound;
+    const r::PresentTarget unbound{};
     r::BindComparisonContext(feature, feature, 0, 16, 16, DXGI_FORMAT_R10G10B10A2_UNORM, {}, &unbound);
     check(segment.comparison.identity.display_output_generation == 0,
           "a new unbound timing recording does not inherit the selected output");
@@ -886,6 +886,48 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
   r::monitor_cadence.owner = r::monitor_runtime.load();
   r::monitor_cadence.output = output_b;
   r::monitor_cadence.epoch = r::monitor_history_epoch.load();
+
+  {
+    namespace rate = addon::output_framerate;
+    const auto now = r::SteadyNowNs();
+    constexpr uintptr_t feature = 0xFCA00;
+    const auto declare = [&] {
+      const auto call = rate::BeginNativeOutputPresent(output_b);
+      rate::ObserveNativePresent(output_b, true, now, true, call.binding, std::nullopt,
+          {.call = call.serial, .first_backbuffer = buffer_b[0], .sdk_thread = 11});
+      const auto evaluation = rate::BeginNativeWorkerEvaluation(output_b, 0xFC802, 12, 2, now);
+      check(evaluation.call == call.serial && evaluation.output == output_b, "the output owns the native worker declaration");
+      rate::AcceptNativeWorkerEvaluation(evaluation, feature, now);
+    };
+    declare();
+    const auto scoped = rate::Read(output_b, now);
+    check(scoped.declared_multiplier == 3 && !scoped.available && scoped.observed_multiplier == 0.,
+          "actual Native SDK acceptance contributes only scoped declared UI status, not measured frames or FPS");
+    check(rate::Read(output_a, now).declared_multiplier == 0
+              && rate::Read(output_b, now + rate::Stream::STALE_NS + 1).declared_multiplier == 0,
+          "the declaration is neither global nor indefinite");
+    const auto summary = refresh_while_locked();
+    check(summary.summary.fg == "3x" && summary.summary.fg_tip.find("Declared 3x") != std::string::npos
+              && summary.monitor.summary.fg == summary.summary.fg,
+          "the selected live native declaration survives a busy NR runtime without a fabricated FPS");
+    rate::ReleaseNativeFeature(feature);
+    check(refresh_while_locked().summary.fg != "3x", "releasing the matching feature removes the compact declaration");
+    declare();
+    const auto forwarded = rate::BeginNativeOutputPresent(output_b);
+    rate::ObserveNativePresent(output_b, true, now, false, forwarded.binding, std::nullopt, {.call = forwarded.serial});
+    check(refresh_while_locked().summary.fg != "3x", "the same output forwarding raw clears the prior worker declaration");
+    constexpr uint32_t viewport = 59;
+    rate::BindNativeOutput(output_b, viewport);
+    rate::ObserveNativeOptions(viewport, 1, 1, 4, output_b);
+    declare();
+    check(refresh_while_locked().summary.fg == "3x", "a current SDK declaration has priority over an unconfirmed 4x request");
+    rate::ObserveNativeOptions(viewport, 1, 3, 4, output_b);
+    declare();
+    check(refresh_while_locked().summary.fg == "Dynamic", "variable multiplier is not labeled as a static worker count");
+    rate::ObserveNativeOptions(viewport, 1, 0, 0, output_b);
+    check(refresh_while_locked().summary.fg == "Not enabled", "a scoped Native Off decision clears and replaces the prior label");
+    rate::ReleaseNativeViewport(viewport);
+  }
 
   // Synthetic published metadata, never a model invocation or measured GPU cost.
   static thread_local addon::gpu_comparison::Identity identity;

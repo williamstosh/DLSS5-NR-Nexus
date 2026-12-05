@@ -565,6 +565,47 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     cached.card.frame_ms = cached.monitor.card.frame_ms = (frame_current ? frame.interval_ms : 0.f);
     cached.monitor.output_rates = output_rates;
   };
+  const auto summarize_fg = [&](ui::StatusSummaryFields* summary,
+                                const std::optional<temporal_backend::WindowResult>& independent_fg) {
+    summary->fg = "—";
+    char multiplier[96]{};
+    char multiplier_detail[96]{};
+    const bool independent = output_rates.independent_attached;
+    const bool native_off = !independent && (output_rate.fg_off || output_rate.native_mode == 0u);
+    const double observed_multiplier = (independent ? output_rates.accepted_multiplier : output_rate.observed_multiplier);
+    if (native_off || (independent && independent_fg == temporal_backend::WindowResult::DISABLED)) {
+      summary->fg = ui::Tr("Not enabled");
+    } else if (observed_multiplier > 0.) {
+      std::snprintf(multiplier_detail, sizeof(multiplier_detail), ui::Tr("Observed ~%.1fx"), observed_multiplier);
+      const double rounded = std::round(observed_multiplier);
+      if (std::abs(observed_multiplier - rounded) < .05) {
+        std::snprintf(multiplier, sizeof(multiplier), "%.0fx", rounded);
+      } else {
+        std::snprintf(multiplier, sizeof(multiplier), "%.1fx", observed_multiplier);
+      }
+    } else if (output_rate.dynamic && !independent) {
+      summary->fg = ui::Tr("Dynamic");
+    } else if (!independent && output_rate.declared_multiplier > 1) {
+      std::snprintf(multiplier, sizeof(multiplier), "%ux", output_rate.declared_multiplier);
+      std::snprintf(multiplier_detail, sizeof(multiplier_detail), ui::Tr("Declared %ux"), output_rate.declared_multiplier);
+    } else if (!independent && output_rate.requested_multiplier > 1) {
+      std::snprintf(multiplier, sizeof(multiplier), "%ux", output_rate.requested_multiplier);
+      std::snprintf(multiplier_detail, sizeof(multiplier_detail), ui::Tr("Requested %ux"), output_rate.requested_multiplier);
+    }
+    if (multiplier[0] != 0) summary->fg = multiplier;
+    summary->fg_tip = ui::Tr(independent ? "Submitted FPS" : output_framerate::SourceText(output_rate.source));
+    if (multiplier_detail[0] != 0) summary->fg_tip += std::string("\n") + multiplier_detail;
+    if (independent && multiplier[0] == 0) {
+      if (independent_fg != temporal_backend::WindowResult::DISABLED) {
+        summary->fg = ui::Tr("Pending confirmation");
+      }
+      summary->fg_tip = ui::Tr(independent_fg && *independent_fg != temporal_backend::WindowResult::READY
+          ? IndependentFgStatusText(*independent_fg) : "FG output rate is unknown");
+    } else if (!independent && fg_requested && !native_off && !output_rate.dynamic && multiplier[0] == 0) {
+      summary->fg = ui::Tr("Pending confirmation");
+      summary->fg_tip = std::string(ui::Tr("Independent frame generation")) + "\n" + ui::Tr("FG output rate is unknown");
+    }
+  };
   refresh_cadence();
   const auto key = MonitorSnapshotKey(output);
   const auto xefg = (observed_xefg != nullptr ? *observed_xefg : ReadSelectedXefgStatus());
@@ -606,6 +647,12 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
 #endif
   RuntimeTryLock lock(runtime_mutex);
   if (!lock.owns_lock()) {
+    if (!output_rates.independent_attached) {
+      // Scoped SDK status is available even while NR owns the runtime lock.
+      summarize_fg(&cached.summary, std::nullopt);
+      cached.monitor.summary.fg = cached.summary.fg;
+      cached.monitor.summary.fg_tip = cached.summary.fg_tip;
+    }
     if (edit_reuse_changed) {
       cached.monitor.current_conclusion.clear();
       cached.monitor.edit_reuse_effective.clear();
@@ -778,8 +825,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   const auto inputs = ProjectSelectedCardInputs(session_inputs, present_group.count != 0,
       (all_groups_executed || present_group.count != 0 ? first_execution : nullptr), delivery, output_rate, xefg);
   const auto& verdict = inputs.verdict;
-  const bool independent_requested = EffectiveIndependentFgEnabled();
-  const auto independent_fg = (independent_requested ? ReadIndependentDxgiStatus(output, now) : std::nullopt);
+  const auto independent_fg = (fg_requested ? ReadIndependentDxgiStatus(output, now) : std::nullopt);
   auto card = ui::ComputeStatusCard(inputs);
   if (!xefg && present_group.count != 0 && current_execution(static_cast<size_t>(stage_plan::Stage::PRESENT)) != nullptr
       && delivery.consumer == MonitorConsumer::NONE && inputs.verdict.state == NrState::kNotEngaged) {
@@ -816,49 +862,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   summary.fps_label = monitor_cadence.fps_label;
   summary.fps_tip = monitor_cadence.fps_tip;
   summary.stage = execution;
-  summary.fg = "—";
-  char multiplier[96]{};
-  char multiplier_detail[96]{};
-  const bool independent = output_rates.independent_attached;
-  const double observed_multiplier = (independent ? output_rates.accepted_multiplier : output_rate.observed_multiplier);
-  if ((!independent && output_rate.fg_off)
-      || (independent && independent_fg == temporal_backend::WindowResult::DISABLED)) {
-    summary.fg = ui::Tr("Not enabled");
-  } else if (observed_multiplier > 0.) {
-    std::snprintf(multiplier_detail, sizeof(multiplier_detail), ui::Tr("Observed ~%.1fx"), observed_multiplier);
-    const double rounded = std::round(observed_multiplier);
-    if (std::abs(observed_multiplier - rounded) < .05) {
-      std::snprintf(multiplier, sizeof(multiplier), "%.0fx", rounded);
-    } else {
-      std::snprintf(multiplier, sizeof(multiplier), "%.1fx", observed_multiplier);
-    }
-  } else if (independent || output_rate.dynamic) {
-    summary.fg = "—";
-  } else if (output_rate.requested_multiplier > 1) {
-    std::snprintf(multiplier, sizeof(multiplier), "%ux", output_rate.requested_multiplier);
-    std::snprintf(multiplier_detail, sizeof(multiplier_detail), ui::Tr("Requested %ux"), output_rate.requested_multiplier);
-  } else if (output_rate.declared_multiplier > 1) {
-    std::snprintf(multiplier, sizeof(multiplier), "%ux", output_rate.declared_multiplier);
-    std::snprintf(multiplier_detail, sizeof(multiplier_detail), ui::Tr("Declared %ux"), output_rate.declared_multiplier);
-  }
-  if (multiplier[0] != 0) {
-    summary.fg = multiplier;
-  }
-  summary.fg_tip = ui::Tr(independent ? "Submitted FPS" : output_framerate::SourceText(output_rate.source));
-  if (multiplier_detail[0] != 0) {
-    summary.fg_tip += std::string("\n") + multiplier_detail;
-  }
-  if (independent && multiplier[0] == 0) {
-    if (independent_fg != temporal_backend::WindowResult::DISABLED) {
-      summary.fg = ui::Tr("Pending confirmation");
-    }
-    summary.fg_tip = ui::Tr(independent_fg && *independent_fg != temporal_backend::WindowResult::READY
-        ? IndependentFgStatusText(*independent_fg) : "FG output rate is unknown");
-  } else if (!independent && independent_requested && !output_rate.fg_off
-      && !output_rate.dynamic && multiplier[0] == 0) {
-    summary.fg = ui::Tr("Pending confirmation");
-    summary.fg_tip = std::string(ui::Tr("Independent frame generation")) + "\n" + ui::Tr("FG output rate is unknown");
-  }
+  summarize_fg(&summary, independent_fg);
   summary.gpu_reference = gpu_total.reference;
   if (gpu_total.reference) {
     summary.gpu_tip = "Reference sum of recent stage GPU times, including each stage's shared work once. Not same-frame or FG end-to-end latency.";

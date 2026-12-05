@@ -374,6 +374,7 @@ struct Snapshot {
   std::array<double, 2> split_fps{};
   double rate_multiplier = 0.;
   bool rate_comparable = true;
+  std::optional<uint32_t> native_mode;
 };
 
 #if defined(NR_NEXUS_TEST_NATIVE_SDK_CLOCK)
@@ -556,6 +557,12 @@ struct NativePresentRoute {
   uint32_t remaining = 0;
 };
 
+struct NativeWorkerDeclaration {
+  uintptr_t feature = 0;
+  int64_t accepted_ns = 0;
+  uint32_t multiplier = 0;
+};
+
 struct NativeBinding {
   std::optional<uint32_t> viewport;
   uint64_t generation = 0;
@@ -566,6 +573,7 @@ struct NativeBinding {
   uint32_t declared_multiplier = 0;
   uint64_t present_call = 0;
   NativePresentRoute present_route;
+  NativeWorkerDeclaration worker_declaration;
   int64_t application_ns = 0;
   std::optional<NativeApplicationFrame> application_frame;
   uint64_t applications = 0;
@@ -697,6 +705,7 @@ inline Snapshot ReadOutput(const Output& output, int64_t now_ns) {
   }
   const auto& native = output.native;
   const auto* options = Options(native);
+  if (options != nullptr) snapshot.native_mode = options->mode;
   const auto fixed_multiplier = FixedMultiplier(native, options, now_ns);
   const bool fixed_for_window = fixed_multiplier != 0 && native.fixed_since_ns <= snapshot.window_begin_ns;
   if (snapshot.source == Source::NATIVE_FIXED && !fixed_for_window) {
@@ -723,6 +732,12 @@ inline Snapshot ReadOutput(const Output& output, int64_t now_ns) {
   }
   if (Fresh(native.evaluation_ns, now_ns)) {
     snapshot.declared_multiplier = native.declared_multiplier;
+  }
+  if (snapshot.declared_multiplier < 2 && (options == nullptr || options->mode != 0)
+      && Fresh(native.worker_declaration.accepted_ns, now_ns)) {
+    // The matched worker Evaluate declared a multiplier; it is not a count
+    // or a measurement of display frames.
+    snapshot.declared_multiplier = native.worker_declaration.multiplier;
   }
   return snapshot;
 }
@@ -914,6 +929,7 @@ inline void AcceptNativeWorkerEvaluation(const NativeWorkerEvaluation& evaluatio
   route.feature = feature;
   route.worker_thread = evaluation.thread;
   route.remaining = evaluation.generated + 1;
+  native.worker_declaration = {.feature = feature, .accepted_ns = now_ns, .multiplier = route.remaining};
 }
 
 inline bool ConsumeNativeWorkerPresent(const OutputIdentity& identity, uintptr_t native_swapchain,
@@ -932,6 +948,7 @@ inline bool ConsumeNativeWorkerPresent(const OutputIdentity& identity, uintptr_t
     if (route.first_backbuffer != backbuffer) {
       // Never let a later rotation of the ring masquerade as this batch.
       route.remaining = 0;
+      native.worker_declaration = {};
       return false;
     }
     route.first_backbuffer = 0;
@@ -1317,6 +1334,9 @@ inline void ReleaseNativeFeature(uintptr_t feature) {
     if (output.native.present_route.feature == feature) {
       output.native.present_route = {};
     }
+    if (output.native.worker_declaration.feature == feature) {
+      output.native.worker_declaration = {};
+    }
     if (output.native.feature != feature) continue;
     output.stream.Reset();
     output.native = {.viewport = output.native.viewport, .generation = ++internal::state.generation};
@@ -1340,6 +1360,7 @@ inline void ObserveNativeOptions(uint32_t viewport, uint64_t version, uint32_t m
   native.fixed_since_ns = 0;
   ++native.present_call;
   native.present_route = {};
+  native.worker_declaration = {};
   if (mode == 0 && native.routed) {
     output->stream.Reset();
     native = {.viewport = viewport, .generation = ++internal::state.generation};
@@ -1378,6 +1399,7 @@ inline void ObserveNativeEvaluation(const OutputIdentity& identity, uint32_t mul
   if (!success || now_ns < native.evaluation_ns) {
     native.evaluation_ns = native.fixed_since_ns = native.state_ns = 0;
     native.declared_multiplier = 0;
+    if (native.worker_declaration.feature == feature) native.worker_declaration = {};
     output->stream.Reset(Reason::kFAILED);
     return;
   }
@@ -1467,6 +1489,8 @@ inline void ObserveNativePresent(const OutputIdentity& identity, bool success, i
         && handoff.sdk_thread != 0 && internal::OwnsBackBuffer(*output, handoff.first_backbuffer)) {
       native.present_route = {.decided_ns = now_ns, .binding = *entered_binding, .call = handoff.call,
           .first_backbuffer = handoff.first_backbuffer, .sdk_thread = handoff.sdk_thread};
+    } else {
+      native.worker_declaration = {};
     }
   }
   if (!success || now_ns <= 0 || (native.application_ns != 0 && now_ns < native.application_ns)) {
