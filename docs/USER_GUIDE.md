@@ -121,7 +121,7 @@ The Intel engine needs compatible camera and motion inputs for the current game 
 
 **AMD FSR frame pacing** tunes the timing of Nexus’s own FSR output. Vulkan provides **Pacing safety margin** (default **0.1 ms**, range 0–1) and **Pacing variance factor** (default **0.1**, range 0–1). DX11 and DX12 also offer **Allow hybrid sleep** (off), **Hybrid spin** (2 timer units, range 0–10, used with hybrid sleep) and **Use fence event waits** (off). While FSR is running, changes wait until it stops. Turn it off and on, or restart the game if required for the window, then check **Applied to this window**.
 
-The **F11** monitor keeps one **Game FPS** readout. When Nexus independent frame generation owns the window, it shows the rate of base and generated frames accepted by that presentation chain. It does not measure the screen refresh rate. It shows a dash while waiting for an accepted-rate sample and 0 when the presentation chain is still readable but accepts no frames. Other routes keep the existing FPS display.
+The **F11** monitor keeps one **Game FPS** readout. When Nexus independent frame generation owns the window, it shows the rate of base and generated frames accepted by that presentation chain. Third-party XeFG, such as OptiScaler's, uses the actual base and generated frame counts reported by Intel for the current output when available. Neither number measures screen refresh. The Nexus-owned path shows a dash while waiting for the first accepted-rate sample and 0 when it can measure zero accepted frames; other routes without a current third-party XeFG reading show the game's base rate when available.
 
 With Nexus independent XeSS-FG active, **F11** and **Frame generation** also show **Displayed frame intervals**. The P50 and P95 reflect recent adjacent frames whose display timestamps Windows confirmed. Both base and generated frames contribute to the sample count. The reading is available while the relevant panel is open and enough display feedback is available.
 
@@ -216,7 +216,7 @@ Read NR status, reasons, dimensions, GPU cost and reporting here. Address status
 - It accepts no gameplay mouse/keyboard input. Press **Home** to open ReShade, then move, resize or lock position/size. Dragging saves a custom position.
 - **Compact/Details** show NR state, GPU cost, FPS and FG status; Details adds pass costs and issues. Changing the view or trends fits content once. Manual resizing retains your size preference; **Fit to content** recalculates it on demand. The pass chain shows stage, configured model and actual size. Either view can show optional **Trends** for the last **10/30/60 seconds**; select FPS, frame interval (ms), NR GPU or individual pass GPU curves.
 - Changing hook point, pass count, model or working ratio starts a new trend segment while retaining earlier valid history. Gaps remain empty and old GPU samples are never presented as current for the new configuration.
-- The top summary and FPS curve prefer a matching **output-FPS** counter or estimate when it can include generated frames. Otherwise they use the current runtime's **Present callback cadence**, then **ImGui update cadence**. **Game FPS** in F11 uses the accepted rate when Nexus owns frame generation; otherwise it reflects the game's pre-FG cadence. Check FG status separately. Hover for the current source; source changes restart the corresponding curve. Frame-interval curves retain actual callback intervals. GPU curves use raw completed timing samples, grouped into **50 ms** buckets that preserve peaks and leave missing data empty.
+- The **Game FPS** number in F11 includes generated frames when Nexus owns the output or a current third-party XeFG count is available. Hover to see its source. The FPS trend still uses game **Present** cadence, not the SDK total. Frame-interval curves use actual callback intervals with ImGui cadence as a fallback. GPU curves use completed timing samples in **50 ms** buckets that preserve peaks and leave missing data empty.
 - Under **Advanced → Runtime monitor**, set **background opacity from 0–100%, default 80%**. Only backgrounds fade; text and graphs stay clear. The monitor's **Position** menu shares nine anchors, custom placement, Fit to content and reset with Advanced; Advanced also offers horizontal/vertical offsets in UI pixels. Dragging switches back to a custom position.
 
 Across stages, NR GPU shows a **reference sum** only when every stage group has recent valid samples with matching configuration, device, source, display conditions and queue. Each stage group's total span is counted once, including its shared work. This describes recent cost rather than same-frame end-to-end latency. Otherwise, read individual pass data; missing measurements and passes that did not run are shown separately.
@@ -782,7 +782,7 @@ Intel 引擎需要与当前游戏帧匹配的相机和运动输入。仅缺深�
 
 **AMD FSR 帧节奏**调节 Nexus 自有 FSR 的出画时机。Vulkan 可调**帧节奏预留时间**（默认 **0.1 毫秒**，可调 0–1）和**帧节奏波动系数**（默认 **0.1**，可调 0–1）。DX11 和 DX12 另可调**允许混合休眠**（默认关）、**混合忙等**（默认 2 个计时器单位，可调 0–10，启用混合休眠后生效）、**通过栅栏事件等待**（默认关）。FSR 运行中修改，待它停止后应用。关闭再开启，或按窗口要求重启游戏，然后查看是否**已应用于当前窗口**。
 
-**F11** 只有一个**游戏帧率**读数。Nexus 独立补帧接管窗口时，显示该呈现链实际接受的基础帧和插帧速率，不是屏幕实显帧率。等待取数时显示横线；呈现链仍可取数但没有接受新帧时显示 0。其他路径的帧率显示不变。
+**F11** 只有一个**游戏帧率**读数。Nexus 独立补帧接管窗口时，显示该呈现链实际接受的基础帧和插帧速率。使用 OptiScaler 等第三方 XeFG 时，有当前窗口的数据就显示 Intel SDK 实际报告的基础帧和插帧总速率。两者都不是屏幕实显帧率。Nexus 接管时，等待取数显示横线，测得未接受新帧时显示 0；其他路径没有有效的第三方 XeFG 读数时，仍显示可取得的游戏基础帧率。
 
 Nexus 独立 XeSS-FG 生效时，**F11** 和**补帧**页还会显示**实显帧间隔**。P50 和 P95 来自最近有 Windows 出屏时间反馈的相邻帧，样本包含基础帧和生成帧。打开相应面板且取得有效反馈时才显示读数。
 
@@ -876,7 +876,7 @@ DX11／DX12 支持跨 Render／Upscaled 阶段独立尺寸，以及同一 Render
 - **F8** 默认循环精简、详细、精简＋趋势、详细＋趋势四种模式；可改绑或取消。F8 与宿主快捷键冲突时会提示，不会屏蔽游戏或 Steam 输入。
 - 游戏中不接收鼠标或键盘输入；按 **Home** 打开 ReShade 主菜单后可拖动、缩放、锁定位置与尺寸。拖动后记忆自定义位置。
 - **精简／详细（Compact／Details）**显示 NR 状态、GPU 开销、帧率和 FG 状态；详细视图增加逐层开销与异常。切换视图或趋势时自动适应一次，手动缩放后保留尺寸偏好；也可主动点击**适应内容**。逐层链显示渲染、超分后、呈现等位置、模型配置和实际尺寸。两种视图均可选开**趋势（Trends）**，查看最近 **10／30／60 秒**，并选择帧率、帧间隔（ms）、NR GPU 或各 Pass GPU 曲线。
-- 顶部摘要和帧率曲线优先使用当前窗口可计入生成帧的**输出 FPS** 计数或估算。暂不可用时使用当前运行时的 **Present 回调节奏**，再回退到 **ImGui 更新节奏**。Nexus 独立补帧接管时，F11 的**游戏帧率**使用出画链实际接受的基础帧和插帧速率；其他路径仍显示补帧前的游戏帧节奏。补帧状态单独查看。悬停数值可查看当前来源，切换来源时重新开始相应曲线。帧间隔曲线保留实际回调间隔；GPU 曲线使用已完成的原始计时样本，以 **50 ms** 分桶并保留峰值，缺测时留空。
+- Nexus 接管输出、或当前窗口取得有效的第三方 XeFG 计数时，F11 的**游戏帧率**数值包含插帧；悬停可看来源。帧率趋势仍用游戏 **Present** 的节奏，不使用 SDK 总数。帧间隔曲线保留实际回调间隔，缺少时可回退到 ImGui 节奏；GPU 曲线使用已完成的计时样本，以 **50 ms** 分桶并保留峰值，缺测时留空。
 - 切换介入点、Pass 数量、模型或工作比例时，趋势会记录新的配置代次并保留前一段有效历史；无效区间显示为空缺，不把旧 GPU 样本当作当前配置。
 - **高级 → 运行时监视器**可设置 **0–100% 背景不透明度，默认 80%**；仅背景变淡，文字和曲线保持清晰。监视器内的**位置**菜单与高级页共用九宫格、自定义、适应内容和重置操作；高级页还可用水平／垂直偏移微调（UI 像素）。拖动会切回自定义位置。
 

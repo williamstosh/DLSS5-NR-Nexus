@@ -248,7 +248,7 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
         "application-only cadence is titled Game FPS and is not multiplied");
   cadence.FormatRate(estimate, {.source = frame::Source::PRESENT, .interval_ms = 1000.f / 45.f, .valid = true});
   check(cadence.text == "45" && r::MonitorSdkOutputEstimate(estimate) == 89.,
-        "a provider estimate is separate from actual game cadence");
+        "an unscoped SDK estimate does not replace actual game cadence");
   cadence.FormatRate({.available = true, .source = rate::Source::PRESENT, .fps = 45.}, {}, 92.);
   check(cadence.text == "92" && std::string_view(cadence.fps_label) == "Game FPS"
         && std::string_view(cadence.fps_tip) == "Displayed output FPS",
@@ -289,6 +289,39 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
         "stale SDK rates and configured multipliers cannot be reported as estimates");
 
   constexpr int64_t start = 1'000'000'000, tick = 100'000'000;
+  const frame::Sample base_rate{.source = frame::Source::PRESENT, .interval_ms = 40.f, .valid = true};
+  const auto external = rate::RegisterXeFGOutput(0xFCB01, output_a.device, 0xFCB02, output_a.swapchain);
+  rate::ObserveXeFGOutputLink(external, output_a.swapchain, output_a.swapchain);
+  rate::ObserveXeFGMetadata(external, 6, 2);
+  uint64_t serial = 0;
+  int64_t current = start;
+  const auto accepted = [&](uint32_t count, bool off = false) {
+    for (size_t i = 0; i != 61; ++i) {
+      rate::ObserveXeFG(external, ++serial, current += 40'000'000, true, true, count, true, off);
+    }
+  };
+  const auto read_foreign = [&](const auto& output) {
+    return rate::Read(rate::ResolveRegisteredPresentOutput(output), current);
+  };
+  accepted(4);
+  const auto foreign = read_foreign(output_a);
+  cadence.FormatHeadlineRate(foreign, base_rate, {}, false, {}, 0, current);
+  check(foreign.output == external && foreign.requested_multiplier == 2 && cadence.text == "100"
+            && std::string_view(cadence.fps_tip) == rate::SourceText(rate::Source::XEFG_STATUS),
+        "selected foreign XeFG headline counts four SDK-reported frames at 25 Hz, not the requested 2x");
+  cadence.FormatHeadlineRate(read_foreign(output_b), base_rate, {}, false, {}, 0, current);
+  check(cadence.text == "25", "another output does not borrow foreign XeFG submissions");
+  rate::ObserveXeFG(external, ++serial, current += 40'000'000, true, false, 0, true, false);
+  cadence.FormatHeadlineRate(read_foreign(output_a), base_rate, {}, false, {}, 0, current);
+  check(cadence.text == "25", "a failed SDK status withdraws the foreign headline measurement");
+  accepted(0);
+  cadence.FormatHeadlineRate(read_foreign(output_a), base_rate, {}, false, {}, 0, current);
+  check(cadence.text == "0", "an accepted foreign SDK window can genuinely produce zero frames");
+  accepted(4, true);
+  cadence.FormatHeadlineRate(read_foreign(output_a), base_rate, {}, false, {}, 0, current);
+  check(cadence.text == "25", "FG disabled does not label base cadence as active foreign XeFG");
+  rate::ReleaseXeFGOutput(external);
+
   rate::PresenterCadence physical;
   for (int64_t i = 0; i <= 3; ++i) {
     physical.submitted.Observe(100 + 2 * i, start + i * tick, false);

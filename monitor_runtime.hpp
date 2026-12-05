@@ -90,6 +90,9 @@ struct MonitorCadence {
                   std::optional<double> displayed = {}, bool independent = false) {
     text.clear();
     fps_tip = ui::frame_metrics::SourceTip(ui::frame_metrics::Source::NONE);
+    const bool xefg_reported = output.available && output.output.view != 0 && !output.fg_off
+        && output.source == output_framerate::Source::XEFG_STATUS
+        && std::isfinite(output.fps) && output.fps >= 0.;
     double fps = 0.;
     if (independent) {
       fps_tip = "Submitted FPS";
@@ -98,6 +101,11 @@ struct MonitorCadence {
     } else if (displayed && std::isfinite(*displayed) && *displayed > 0.) {
       fps = *displayed;
       fps_tip = "Displayed output FPS";
+    } else if (xefg_reported) {
+      // The scoped proxy's successful SDK counts include base and generated
+      // frames. This is neither a requested multiplier nor a scanout rate.
+      fps = output.fps;
+      fps_tip = output_framerate::SourceText(output.source);
     } else if (HasGameBaseRate(output)) {
       fps = output.fps;
       fps_tip = output_framerate::SourceText(output.source);
@@ -105,7 +113,7 @@ struct MonitorCadence {
       fps = frame_sample.Fps();
       fps_tip = ui::frame_metrics::SourceTip(frame_sample.source);
     }
-    if (std::isfinite(fps) && (fps > 0. || (independent && fps == 0.))) {
+    if (std::isfinite(fps) && (fps > 0. || ((independent || xefg_reported) && fps == 0.))) {
       char value[32];
       std::snprintf(value, sizeof(value), "%.0f", fps);
       text = value;
