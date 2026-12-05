@@ -551,9 +551,15 @@ struct NativePresentRoute {
   uint64_t binding = 0;
   uint64_t call = 0;
   uintptr_t first_backbuffer = 0;
-  uintptr_t feature = 0;
   uint32_t sdk_thread = 0;
-  uint32_t worker_thread = 0;
+};
+
+struct NativeWorkerBatch {
+  int64_t decided_ns = 0;
+  uint64_t binding = 0;
+  uintptr_t first_backbuffer = 0;
+  uintptr_t feature = 0;
+  uint32_t thread = 0;
   uint32_t remaining = 0;
 };
 
@@ -573,6 +579,7 @@ struct NativeBinding {
   uint32_t declared_multiplier = 0;
   uint64_t present_call = 0;
   NativePresentRoute present_route;
+  NativeWorkerBatch worker_batch;
   NativeWorkerDeclaration worker_declaration;
   int64_t application_ns = 0;
   std::optional<NativeApplicationFrame> application_frame;
@@ -911,7 +918,7 @@ inline NativeWorkerEvaluation BeginNativeWorkerEvaluation(const OutputIdentity& 
   const auto& native = output->native;
   const auto& route = native.present_route;
   if (route.binding != native.generation || route.call != native.present_call
-      || route.sdk_thread == 0 || route.sdk_thread == worker_thread || route.worker_thread != 0
+      || route.sdk_thread == 0 || route.sdk_thread == worker_thread
       || !internal::Fresh(route.decided_ns, now_ns)) return {};
   return {.output = identity, .binding = route.binding, .call = route.call, .thread = worker_thread, .generated = generated};
 }
@@ -925,11 +932,12 @@ inline bool AcceptNativeWorkerEvaluation(const NativeWorkerEvaluation& evaluatio
   auto& route = native.present_route;
   if (evaluation.binding != native.generation || evaluation.binding != route.binding
       || evaluation.call != native.present_call || evaluation.call != route.call
-      || route.worker_thread != 0 || !internal::Fresh(route.decided_ns, now_ns)) return false;
-  route.feature = feature;
-  route.worker_thread = evaluation.thread;
-  route.remaining = evaluation.generated + 1;
-  native.worker_declaration = {.feature = feature, .accepted_ns = now_ns, .multiplier = route.remaining};
+      || !internal::Fresh(route.decided_ns, now_ns)) return false;
+  native.worker_batch = {.decided_ns = route.decided_ns, .binding = route.binding,
+      .first_backbuffer = route.first_backbuffer, .feature = feature, .thread = evaluation.thread,
+      .remaining = evaluation.generated + 1};
+  native.present_route = {};
+  native.worker_declaration = {.feature = feature, .accepted_ns = now_ns, .multiplier = native.worker_batch.remaining};
   return true;
 }
 
@@ -941,20 +949,22 @@ inline bool ConsumeNativeWorkerPresent(const OutputIdentity& identity, uintptr_t
   if (output == nullptr || output->native_swapchain != native_swapchain
       || !internal::OwnsBackBuffer(*output, backbuffer)) return false;
   auto& native = output->native;
-  auto& route = native.present_route;
-  if (route.binding != native.generation || route.call != native.present_call
-      || route.worker_thread != present_thread || route.remaining == 0
-      || !internal::Fresh(route.decided_ns, now_ns)) return false;
-  if (route.first_backbuffer != 0) {
-    if (route.first_backbuffer != backbuffer) {
+  auto& batch = native.worker_batch;
+  // An application request doesn't withdraw work the SDK already accepted.
+  // Only a conflicting decision, a new accepted evaluation, or owner
+  // invalidation can replace this bounded worker batch.
+  if (batch.binding != native.generation || batch.thread != present_thread || batch.remaining == 0
+      || !internal::Fresh(batch.decided_ns, now_ns)) return false;
+  if (batch.first_backbuffer != 0) {
+    if (batch.first_backbuffer != backbuffer) {
       // Never let a later rotation of the ring masquerade as this batch.
-      route.remaining = 0;
+      batch = {};
       native.worker_declaration = {};
       return false;
     }
-    route.first_backbuffer = 0;
+    batch.first_backbuffer = 0;
   }
-  --route.remaining;
+  --batch.remaining;
   return true;
 }
 
@@ -1332,8 +1342,8 @@ inline void ReleaseNativeFeature(uintptr_t feature) {
   if (feature == 0) return;
   std::unique_lock lock(internal::state.mutex);
   for (auto& [key, output] : internal::state.present) {
-    if (output.native.present_route.feature == feature) {
-      output.native.present_route = {};
+    if (output.native.worker_batch.feature == feature) {
+      output.native.worker_batch = {};
     }
     if (output.native.worker_declaration.feature == feature) {
       output.native.worker_declaration = {};
@@ -1361,6 +1371,7 @@ inline void ObserveNativeOptions(uint32_t viewport, uint64_t version, uint32_t m
   native.fixed_since_ns = 0;
   ++native.present_call;
   native.present_route = {};
+  native.worker_batch = {};
   native.worker_declaration = {};
   if (mode == 0 && native.routed) {
     output->stream.Reset();
@@ -1491,6 +1502,7 @@ inline void ObserveNativePresent(const OutputIdentity& identity, bool success, i
       native.present_route = {.decided_ns = now_ns, .binding = *entered_binding, .call = handoff.call,
           .first_backbuffer = handoff.first_backbuffer, .sdk_thread = handoff.sdk_thread};
     } else {
+      native.worker_batch = {};
       native.worker_declaration = {};
     }
   }

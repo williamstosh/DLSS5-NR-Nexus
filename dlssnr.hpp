@@ -30854,7 +30854,9 @@ inline void CancelDx12HostColor(reshade::api::swapchain* swapchain) {
   std::erase_if(dx12_host_color_turns, [swapchain](const auto& turn) { return turn.swapchain == swapchain; });
 }
 
-inline bool DeferDx12HostColor(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, bool auto_fallback) {
+// True means this exact callback already belongs to native FG, or its
+// ordinary colour will run later at the matching host overlay.
+inline bool ResolveDx12HostColorTurn(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, bool auto_fallback) {
   if (queue == nullptr || swapchain == nullptr || queue->get_device() == nullptr
       || queue->get_device()->get_api() != reshade::api::device_api::d3d12
       || swapchain->get_back_buffer_count() == 0) return false;
@@ -30863,8 +30865,31 @@ inline bool DeferDx12HostColor(reshade::api::command_queue* queue, reshade::api:
   const auto native = swapchain->get_native();
   const auto color = swapchain->get_current_back_buffer();
   const auto output = output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), color.handle);
-  if (!output || OtherFgOwnsTemporalOutput(output)) return false;
-  if (native == 0) return false;
+  if (!output || native == 0) return false;
+  auto* const object = reinterpret_cast<IUnknown*>(native);
+  if (enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent
+      && fg::native_options::ObservesPresentDecisions() && StreamlineBaseIdentity(object) == nullptr) {
+    const auto endpoint = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(object));
+    const auto buffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
+        reinterpret_cast<IUnknown*>(color.handle)));
+    // Claim the actual callback before host effects. A later SDK outcome
+    // must not reinterpret an already accepted worker's pre-overlay turn.
+    if (output_framerate::ConsumeNativeWorkerPresent(output, endpoint, buffer, GetCurrentThreadId(), SteadyNowNs())) {
+      RuntimeLock lock(runtime_mutex);
+      const auto owner = present_streams.find(swapchain);
+      if (owner != present_streams.end() && owner->second.output == output) {
+        InvalidatePresentBaseFrames(&owner->second);
+      }
+      if (screenshot::WantsFinalPresent()) {
+        screenshot::internal::requires_passthrough_frame.store(true, std::memory_order_release);
+        RejectNativeFgFinalComparison();
+      }
+      present_frames_seen.fetch_add(1, std::memory_order_relaxed);
+      CountNrDecline(NrDeclineReason::kPresentPreFg);
+      return true;
+    }
+  }
+  if (OtherFgOwnsTemporalOutput(output)) return false;
   Microsoft::WRL::ComPtr<IDXGISwapChain1> chain;
   if (FAILED(reinterpret_cast<IUnknown*>(native)->QueryInterface(IID_PPV_ARGS(&chain)))) return false;
   // An ordinary DX12 Present can have host or add-on producers even without
@@ -31278,7 +31303,7 @@ inline void OnPresent(
     });
   }
   if (!after_producers && !observe_dx11_temporal && source == nullptr && destination == nullptr && dirty_rect_count == 0) {
-    GuardHook([&] { after_producers = DeferDx12HostColor(queue, swapchain, fg_fallback); });
+    GuardHook([&] { after_producers = ResolveDx12HostColorTurn(queue, swapchain, fg_fallback); });
   }
   if (!after_producers) {
     if (observe_dx11_temporal) {

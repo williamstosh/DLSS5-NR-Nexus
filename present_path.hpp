@@ -6605,6 +6605,12 @@ enum class OrdinaryPresentColorTurn : uint8_t {
   SDK_FORWARD,
 };
 
+inline void RejectNativeFgFinalComparison() {
+  screenshot::FailRequest("unproven_baseline",
+                          "exact comparison unavailable with this frame-generation route;"
+                          " disable frame generation for F5");
+}
+
 inline void RunPresentPath(
     reshade::api::command_queue* queue, reshade::api::swapchain* swapchain,
     bool auto_fallback = false, OrdinaryPresentColorTurn color_turn = OrdinaryPresentColorTurn::PRESENT,
@@ -7127,9 +7133,7 @@ inline void RunPresentPath(
       // A completed game-frame guide copy does not identify DLSS-G's
       // currently presented frame. It may still contain earlier inline NR.
       // Never call that image NR_OFF or guess at a number of drain frames.
-      screenshot::FailRequest("unproven_baseline",
-                              "exact comparison unavailable with this frame-generation route;"
-                              " disable frame generation for F5");
+      RejectNativeFgFinalComparison();
       if (hook_point.load(std::memory_order_relaxed) != kHookPresent) {
         CountNrDecline(NrDeclineReason::kScreenshotWait);
         return;
