@@ -1791,6 +1791,21 @@ inline bool PrepareIndependentWindow(
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = temporal_backend::xefg_stage_timing;
+  if (standalone_xefg && source_frame != nullptr && trace::Enabled()) {
+    const bool motion_bound = prepared && frame->enabled && frame->motion != nullptr
+        && (frame->motion == delivery->guides.motion || frame->motion == delivery->standalone_estimate.motion);
+    TraceLoggingWrite(trace::Provider(), "StandaloneXeFGDx12Source", TraceLoggingLevel(5),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source_frame->application), "Frontend"),
+        TraceLoggingUInt64(source_frame->buffer_generation, "BufferGeneration"),
+        TraceLoggingUInt64(source_frame->application_attempt, "ApplicationAttempt"),
+        TraceLoggingUInt64(stream.temporal_epoch, "Epoch"), TraceLoggingUInt64(sequence, "Sequence"),
+        TraceLoggingUInt64(frame->color_version, "ColorVersion"),
+        TraceLoggingUInt64(stream.standalone_source.application_color, "ApplicationColor"),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame->motion), "InputMotion"),
+        TraceLoggingUInt32(motion_bound ? static_cast<uint32_t>(delivery->motion_source) : 0, "MotionSource"),
+        TraceLoggingUInt64(motion_bound ? reinterpret_cast<uintptr_t>(delivery->fence.Get()) : 0, "GuideFence"),
+        TraceLoggingUInt64(motion_bound ? delivery->value : 0, "GuideFenceValue"));
+  }
   if (bridge_frame != nullptr && !standalone_xefg && stream.application_output && trace::Enabled()) {
     const auto& receipt = delivery->amd_analysis.refinement;
     const bool current = delivery->HasGuides(stream.temporal_epoch, sequence) && delivery->context != nullptr;
@@ -2091,6 +2106,25 @@ inline void AfterIndependentWindowFrame(
   const bool matched = SUCCEEDED(source->application->GetPrivateData(kIndependentFrontendEngine, &size, &engine))
       && size == sizeof(engine) && engine <= 1u
       && SUCCEEDED(source->application->GetHwnd(&window)) && window != nullptr;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if constexpr (std::is_same_v<Source, temporal_dxgi::Dx12SourceFrame>) {
+    namespace trace = temporal_backend::xefg_stage_timing;
+    if (matched && engine == 1u && trace::Enabled()) {
+      TraceLoggingWrite(trace::Provider(), "StandaloneXeFGDx12ApplicationPresent", TraceLoggingLevel(5),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source->application), "Frontend"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(window), "Window"),
+          TraceLoggingUInt64(source->buffer_generation, "BufferGeneration"),
+          TraceLoggingUInt64(source->application_attempt, "ApplicationAttempt"),
+          TraceLoggingUInt64(receipt->source_epoch, "Epoch"), TraceLoggingUInt64(receipt->source_sequence, "Sequence"),
+          TraceLoggingUInt64(receipt->color_version, "ColorVersion"),
+          TraceLoggingUInt64(receipt->backend_sequence, "BackendSequence"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source->producer_fence), "BaseFence"),
+          TraceLoggingUInt64(source->producer_value, "BaseFenceValue"),
+          TraceLoggingInt32(result, "Result"),
+          TraceLoggingUInt32(static_cast<uint32_t>(receipt->result), "WindowResult"));
+    }
+  }
+#endif
   if (matched && result == S_OK && GetForegroundWindow() == window) {
     // Preserve the separate observed multiplier and accepted-role telemetry.
     UINT id = 0;

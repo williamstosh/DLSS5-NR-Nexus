@@ -1361,7 +1361,14 @@ class Window {
           TraceLoggingUInt64(frame.source_epoch, "Epoch"), TraceLoggingUInt64(frame.source_sequence, "Sequence"),
           TraceLoggingUInt64(frame.color_version, "ColorVersion"), TraceLoggingUInt32(frame.present_id, "PresentId"),
           TraceLoggingUInt32(static_cast<uint32_t>(*frame.shared_depth_policy), "DepthPolicy"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(context_), "Context"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame.motion.texture), "InputMotion"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(sdk_motion.texture), "TaggedMotion"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(sdk_depth.texture), "TaggedDepth"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame.guides_fence), "GuideFence"),
+          TraceLoggingUInt64(frame.guides_value, "GuideFenceValue"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(frame.producer_fence), "BaseFence"),
+          TraceLoggingUInt64(frame.producer_value, "BaseFenceValue"),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(fence_.Get()), "Fence"), TraceLoggingUInt64(slot.fence_value, "FenceValue"),
           TraceLoggingBool(prepared.reset_history, "Reset"));
     }

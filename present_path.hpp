@@ -5251,6 +5251,30 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       || history_reset_counts[static_cast<size_t>(HistoryResetSource::kGameReset)].load() != game_resets_before);
   PublishOrdinaryPresentColour(write_access, &stream, frame_ordered, backbuffer, target, recording,
                                 submission_fact, reset_observed, color_order, slot->list, handle);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  namespace trace = temporal_backend::xefg_stage_timing;
+  if (target.temporal_xefg_camera && observed_application_source && trace::Enabled()) {
+    TraceLoggingWrite(trace::Provider(), "StandaloneXeFGDx12NrWrite", TraceLoggingLevel(5),
+        TraceLoggingUInt64(stream.temporal_frontend, "Frontend"),
+        TraceLoggingUInt64(target.temporal_source_generation, "Epoch"),
+        TraceLoggingUInt64(target.temporal_source_sequence, "Sequence"),
+        TraceLoggingUInt64(backbuffer_identity, "ApplicationColor"),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(motion), "NrMotion"),
+        TraceLoggingUInt32(static_cast<uint32_t>(written_color.motion_source.value_or(
+            temporal_backend::MotionSourceDx12::UNAVAILABLE)), "NrMotionSource"),
+        TraceLoggingUInt64(submission_fact.queue, "Queue"),
+        TraceLoggingUInt64(submission_fact.fence, "Fence"),
+        TraceLoggingUInt64(submission_fact.fence_value, "FenceValue"),
+        TraceLoggingUInt64(submission_fact.completed_value, "CompletedValue"),
+        TraceLoggingUInt32(written_color.pass_begin, "PassBegin"),
+        TraceLoggingUInt32(written_color.pass_count, "PassCount"),
+        TraceLoggingUInt32(recording.model_pass_mask, "ModelPassMask"),
+        TraceLoggingUInt32(recording.model_evaluate_mask, "ModelEvaluateMask"),
+        TraceLoggingBool(frame_ordered, "FrameOrdered"), TraceLoggingBool(signaled, "Signaled"),
+        TraceLoggingBool(recording.output_ready, "FinalColorRecorded"),
+        TraceLoggingBool(recording.group_complete, "GroupComplete"));
+  }
+#endif
   if (track_warm_color && WarmPresentColorEligible(target) && signaled && recording.output_ready
       && recording.group_complete && recording.model_pass_mask == 3u && recording.model_evaluate_mask == 3u) {
     const auto footprint = backbuffer->GetDesc();
