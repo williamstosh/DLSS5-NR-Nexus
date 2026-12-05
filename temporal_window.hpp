@@ -360,8 +360,10 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
     bool submitted = false;
     const auto& observed = stream.standalone_camera_frames[request.sequence % stream.standalone_camera_frames.size()];
     const auto explicit_camera = StandaloneStreamlineCamera11(stream, native_guides);
-    auto* native_motion11 = (native_guides != nullptr ? native_guides->motion11 : nullptr);
-    const bool motion_only = explicit_camera && native_motion11 != nullptr && native_guides->depth11 == nullptr;
+    const bool ordered = native_guides != nullptr && native_guides->dx11_ordered_sr_output;
+    auto* native_motion11 = (native_guides != nullptr && (!ordered || native_guides->dx11_ordered_motion)
+        ? native_guides->motion11 : nullptr);
+    const bool motion_only = explicit_camera && native_motion11 != nullptr
     const bool current_depth_view = observed && observed->frame
         == temporal_backend::standalone_xefg_camera::FrameId{request.epoch, request.sequence}
         && observed->surface.depth_resource != 0;
@@ -379,7 +381,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         auto* native_motion = guides.Motion12();
         const auto native_depth_identity = StandaloneDepthIdentity(reinterpret_cast<uint64_t>(native_depth11));
         const bool native_depth_known = native_depth11 != nullptr && native_guides != nullptr
-            && native_guides->native_depth_source == native_depth_identity;
+            && (!ordered || native_guides->dx11_ordered_depth) && native_guides->native_depth_source == native_depth_identity;
         const auto result = guides.SubmitRead([&](ID3D12Resource* resource) {
           if (resource != nullptr) {
             frame.native_depth = resource;
@@ -859,20 +861,22 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                              -2.f * native_guides->contract.jitter_y / native_guides->contract.input_height};
         }
         native_jitter_known = jitter && std::ranges::all_of(*jitter, [](float value) { return std::isfinite(value); });
-        if (native_guides != nullptr) native_depth_source = native_guides->native_depth_source;
+        if (native_guides != nullptr && (!native_guides->dx11_ordered_sr_output || native_guides->dx11_ordered_depth)) {
+          native_depth_source = native_guides->native_depth_source;
+        }
         camera_source::FrameTarget target{.source = camera_queue, .frame = {stream.temporal_epoch, sequence},
              .viewport = {static_cast<float>(region.x), static_cast<float>(region.y),
                           static_cast<float>(region.width), static_cast<float>(region.height), 0.f, 1.f},
              .jitter_ndc = jitter};
         bool matching_native_view = true;
-        if (native_guides != nullptr && native_guides->native_depth_source != 0) {
+        if (native_guides != nullptr && native_depth_source != 0) {
           const auto& contract = native_guides->contract;
           target.viewport = {static_cast<float>(contract.depth_x), static_cast<float>(contract.depth_y),
                              static_cast<float>(contract.input_width), static_cast<float>(contract.input_height), 0.f, 1.f};
           const camera_source::Surface* surface = nullptr;
           for (const auto& candidate : observed_views) {
             if (candidate.viewport != target.viewport
-                || StandaloneDepthIdentity(candidate.depth_resource) != native_guides->native_depth_source) continue;
+                || StandaloneDepthIdentity(candidate.depth_resource) != native_depth_source) continue;
             if (surface != nullptr && *surface != candidate) { surface = nullptr; break; }
             surface = &candidate;
           }
