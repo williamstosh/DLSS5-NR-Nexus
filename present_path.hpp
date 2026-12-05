@@ -612,6 +612,12 @@ struct PresentStream {
   temporal_backend::StandaloneSourceFrame standalone_source;
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> standalone_dx12_queue;
   uint64_t standalone_dx12_buffer_generation = 0;
+  std::shared_ptr<native_guide_queue::GuideFrontend> standalone_dx12_guide_frontend;
+  void RetireDx12GuideFrontend() {
+    if (standalone_dx12_guide_frontend == nullptr) return;
+    standalone_dx12_guide_frontend->current.store(false, std::memory_order_release);
+    standalone_dx12_guide_frontend.reset();
+  }
   struct Dx12GuideDelivery {
     temporal_backend::standalone_xefg_camera::FrameId frame;
     std::shared_ptr<const native_guide_queue::GuideReadPacket> read;
@@ -1783,6 +1789,7 @@ inline void RetirePresentStream(const void* swapchain, bool keep_source_observat
   const auto it = present_streams.find(swapchain);
   if (it == present_streams.end()) return;
   PresentStream& stream = it->second;
+  stream.RetireDx12GuideFrontend();
   stream.temporal.reset();
   OnNativePresentStreamRetired(&stream);
   for (const bool neutral : {false, true}) {
@@ -2434,7 +2441,8 @@ inline void RegisterPresentGuideRead(PresentGuideSet* capture, ID3D12GraphicsCom
   auto* queue = stream.standalone_dx12_queue.Get();
   const auto buffer_generation = stream.standalone_dx12_buffer_generation;
   Microsoft::WRL::ComPtr<ID3D12Device> reader_device;
-  if (queue == nullptr || buffer_generation == 0 || FAILED(queue->GetDevice(IID_PPV_ARGS(&reader_device)))
+  if (stream.standalone_dx12_guide_frontend == nullptr || queue == nullptr || buffer_generation == 0
+      || FAILED(queue->GetDevice(IID_PPV_ARGS(&reader_device)))
       || renodx::utils::directx::NativeIdentity(reader_device.Get()) != capture->device_identity) return;
   auto* native_device = reader_device.Get();
   renodx::utils::directx::NativeFromReShadeProxy(&native_device);
@@ -2446,6 +2454,7 @@ inline void RegisterPresentGuideRead(PresentGuideSet* capture, ID3D12GraphicsCom
   read->depth_clone = capture->depth;
   read->recording = {capture->sr_recording->list, capture->sr_recording->generation};
   read->frontend = stream.temporal_frontend;
+  read->frontend_owner = stream.standalone_dx12_guide_frontend;
   read->application_buffer = application_buffer;
   read->buffer_generation = buffer_generation;
   read->capture_serial = capture->serial;

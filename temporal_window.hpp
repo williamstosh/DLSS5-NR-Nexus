@@ -105,7 +105,8 @@ inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const
   const auto& source = stream.standalone_source;
   const auto& tail = capture.native_copy_tail;
   const auto application_buffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(application_color));
-  const bool reader_matches = read != nullptr && read->forwarded_with_receipt.load(std::memory_order_acquire)
+  const bool reader_matches = read != nullptr && read->HasCurrentFrontend()
+      && read->forwarded_with_receipt.load(std::memory_order_acquire)
       && read->capture_serial == capture.serial && capture.output == stream.application_output
       && read->configuration == configuration_generation.load(std::memory_order_relaxed)
       && read->frontend == stream.temporal_frontend && read->frontend == source.frontend
@@ -569,6 +570,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     RuntimeLock lock(runtime_mutex);
     auto& stream = present_streams[swapchain];
     if (stream.application_output != output) {
+      stream.RetireDx12GuideFrontend();
       ForgetStandaloneCameraSource(stream.standalone_camera_source);
       stream.standalone_camera_source = {};
       stream.standalone_camera_token = 0;
@@ -663,11 +665,22 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.temporal_fg_owner = requested && own_window && !foreign;
     stream.temporal_provider_consumer = provider_consumer;
     stream.temporal_frontend = (stream.temporal_fg_owner ? reinterpret_cast<uintptr_t>(frontend) : 0);
+    auto& guide_frontend = stream.standalone_dx12_guide_frontend;
+    const bool guide_owner = stream.temporal_fg_owner && dx12_guide_queue != nullptr;
+    if (guide_frontend != nullptr && (!guide_owner || guide_frontend->frontend != stream.temporal_frontend
+        || guide_frontend->generation != application_identity.buffer_generation
+        || stream.standalone_dx12_queue != dx12_guide_queue)) {
+      stream.RetireDx12GuideFrontend();
+    }
     stream.standalone_dx12_queue.Reset();
     stream.standalone_dx12_buffer_generation = 0;
-    if (stream.temporal_fg_owner && dx12_guide_queue != nullptr) {
+    if (guide_owner) {
       stream.standalone_dx12_queue = std::move(dx12_guide_queue);
       stream.standalone_dx12_buffer_generation = application_identity.buffer_generation;
+      if (guide_frontend == nullptr) {
+        guide_frontend = std::make_shared<native_guide_queue::GuideFrontend>(
+            stream.temporal_frontend, stream.standalone_dx12_buffer_generation);
+      }
     }
     if (!stream.temporal_fg_owner && stream.standalone_camera_token != 0) {
       ForgetStandaloneCameraSource(stream.standalone_camera_source);

@@ -23924,13 +23924,12 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
               return;
             }
             std::shared_ptr<native_guide_queue::GuideReadPacket> packet;
-            const auto frontend = standalone_xefg_frontend.load(std::memory_order_acquire);
             const auto configuration = configuration_generation.load(std::memory_order_relaxed);
             for (const auto& pending : pending_submissions) {
               if (pending.guide_read == nullptr) continue;
               auto* producer = pending.guide_read->producer;
               if (producer == nullptr || std::count(actual_lists, actual_lists + actual_count, producer) != 1
-                  || !submission::CanForwardGuideRead(pending, actual, producer, frontend, configuration)) continue;
+                  || !submission::CanForwardGuideRead(pending, actual, producer, configuration)) continue;
               if (packet != nullptr) {
                 forward(actual, actual_count, actual_lists);
                 return;

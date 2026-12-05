@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include <native_guide_read.hpp>
 #include <temporal_client.hpp>
 #include <temporal/nvof_stage.hpp>
 
@@ -150,6 +151,21 @@ void CheckCompletedSourceRetirement() {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) try {
+  using namespace renodx::addons::dlss5::native_guide_queue;
+  GuideReadPacket frontend_packet;
+  frontend_packet.frontend = 7;
+  frontend_packet.buffer_generation = 3;
+  Check(!frontend_packet.HasCurrentFrontend(), "unregistered guide frontend cannot publish a reader");
+  auto frontend_lease = std::make_shared<GuideFrontend>(7, 3);
+  frontend_packet.frontend_owner = frontend_lease;
+  Check(frontend_packet.HasCurrentFrontend(), "guide submission accepts the current independent frontend generation");
+  frontend_packet.buffer_generation = 2;
+  Check(!frontend_packet.HasCurrentFrontend(), "old packet does not belong to the current buffer generation");
+  frontend_packet.buffer_generation = 3;
+  frontend_lease->current.store(false);
+  Check(!frontend_packet.HasCurrentFrontend(), "frontend retired while a packet still exists");
+  frontend_lease = std::make_shared<GuideFrontend>(7, 3);
+  Check(!frontend_packet.HasCurrentFrontend(), "recycled handle and generation cannot revive an old packet");
   if (argc != 1 && (argc != 4 || std::wstring_view(argv[1]) != L"--resolved-depth")) {
     std::cerr << "usage: temporal_guide_submission_tests [--resolved-depth <companion.dll> <guides.cso>]\n";
     return 2;
