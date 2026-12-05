@@ -63,6 +63,7 @@ enum class NativeInputObservation { NONE, WATCHING, OVERWRITTEN };
 
 struct NativeWorkerMonitorColor {
   MonitorDelivery delivery;
+  uint64_t binding_generation = 0;
   std::shared_ptr<submission::RecordingStatus> recording;
   const void* marker = nullptr;
 };
@@ -3948,9 +3949,13 @@ inline void RestoreNativePreFg(ID3D12GraphicsCommandList* list,
               .delivery = {.output = ticket.output, .configuration = stream.native_configuration,
                   .reset_epoch = stream.native_display_epoch,
                   .frame = {.kind = present_frame_policy::SourceKind::SDK_SCOPE, .source = ticket.output.swapchain,
-                      .generation = ticket.binding, .sequence = bindings->serial, .output_epoch = ticket.output.generation,
+                      .generation = ticket.output.generation, .sequence = bindings->serial, .output_epoch = ticket.output.generation,
                       .pass_begin = group.begin, .pass_count = group.count, .roles = stream.cached->base_frame_group.ready_roles},
                   .accepted_ns = now, .consumer = MonitorConsumer::NATIVE_FG},
+              // A committed worker can own a physical output without an
+              // explicit viewport binding. Zero is meaningful for retirement,
+              // not a substitute for its known output generation.
+              .binding_generation = ticket.binding,
               .recording = bindings->recording, .marker = stream.cached->color[0]};
         }
       }

@@ -36,10 +36,12 @@ __declspec(noinline) void RunLegacyNativeMonitorDeliveryCases(const Check& check
   auto& owner = r::present_streams[key];
   owner.output = output;
   const uintptr_t feature = output.swapchain + 0x600;
-  rate::BindNativeFeatureOutput(output, feature);
   auto& stream = r::fg_service::streams[{true, reinterpret_cast<uintptr_t>(&owner)}];
-  const auto binding = rate::NativeBindingGeneration(output);
-  check(binding != 0, "native monitor fixture has the real output binding identity");
+  const auto unbound = rate::CurrentNativeBindingGeneration(output);
+  auto old_output = output;
+  ++old_output.generation;
+  check(unbound == 0 && output.generation != 0 && !rate::CurrentNativeBindingGeneration(old_output),
+        "a live unbound worker is distinct from an unavailable physical output");
   const auto config = r::configuration_generation.load();
   const auto epoch = r::history_reset_epoch.load();
   const auto now = r::SteadyNowNs();
@@ -47,12 +49,12 @@ __declspec(noinline) void RunLegacyNativeMonitorDeliveryCases(const Check& check
   auto recording = std::make_shared<addon::submission::RecordingStatus>();
   const r::present_frame_policy::Frame base{
       .kind = r::present_frame_policy::SourceKind::SDK_SCOPE,
-      .source = output.swapchain, .generation = binding, .sequence = 9, .output_epoch = output.generation,
+      .source = output.swapchain, .generation = output.generation, .sequence = 9, .output_epoch = output.generation,
       .pass_count = group.count, .roles = 1};
   auto& sample = stream.native_worker_monitor_colors[0];
   sample = {.delivery = {.output = output, .configuration = config, .reset_epoch = epoch,
                   .frame = base, .accepted_ns = now, .consumer = r::MonitorConsumer::NATIVE_FG},
-            .recording = recording, .marker = &color};
+            .binding_generation = unbound.value_or(0), .recording = recording, .marker = &color};
   const auto read = [&](const rate::OutputIdentity& selected, int64_t at) {
     const addon::RuntimeLock lock(r::runtime_mutex);
     return r::ReadSelectedMonitorDelivery(selected, group, at);
@@ -81,7 +83,14 @@ __declspec(noinline) void RunLegacyNativeMonitorDeliveryCases(const Check& check
   const auto card = addon::ui::ComputeStatusCard(r::ProjectSelectedCardInputs({}, true, nullptr, completed));
   check(completed.consumer == r::MonitorConsumer::NATIVE_FG && card.tone == addon::ui::CardTone::kGood
         && read(other, now).consumer == r::MonitorConsumer::NONE,
-        "only the same output with a complete accepted and submitted native colour is active");
+        "an actually submitted worker colour is active on the same output without a viewport binding");
+  rate::BindNativeFeatureOutput(output, feature);
+  const auto binding = rate::CurrentNativeBindingGeneration(output);
+  check(binding.has_value() && binding != unbound && read(output, now).consumer == r::MonitorConsumer::NONE,
+        "binding a native feature invalidates the previous unbound monitor receipt");
+  sample.binding_generation = binding.value_or(0);
+  check(read(output, now).consumer == r::MonitorConsumer::NATIVE_FG,
+        "new binding keeps the same proven output frame identity");
   stream.native_worker_monitor_colors[1] = sample;
   stream.native_worker_monitor_colors[1].recording = std::make_shared<addon::submission::RecordingStatus>();
   stream.native_worker_monitor_colors[1].delivery.accepted_ns += 1;

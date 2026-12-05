@@ -365,11 +365,13 @@ inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::Outpu
           || stream.native_pending_parameters != nullptr || stream.native_pair_discarded || stream.native_pair_replayed
           || !fence_done(stream.native_pair_completion.fence, stream.native_pair_completion_value)) {
         receipt = {};
-        const auto binding = output_framerate::NativeBindingGeneration(output);
+        const auto binding = output_framerate::CurrentNativeBindingGeneration(output);
+        if (!binding.has_value()) continue;
         for (const auto& sample : stream.native_worker_monitor_colors) {
           const auto& delivered = sample.delivery;
           const auto& submitted = delivered.frame;
-          if (sample.recording == nullptr || sample.marker == nullptr || submitted.generation != binding
+          if (sample.recording == nullptr || sample.marker == nullptr || sample.binding_generation != *binding
+              || submitted.generation != output.generation
               || submitted.pass_begin != group.begin || submitted.pass_count != group.count
               || now - delivered.accepted_ns > kNativeFgDisplayContinuityNs
               || !CurrentMonitorDelivery(delivered, output, configuration, reset_epoch, submitted, now)

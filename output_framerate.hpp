@@ -1303,6 +1303,16 @@ inline uint64_t NativeBindingGeneration(const OutputIdentity& identity) {
   return (output != nullptr ? output->native.generation : 0);
 }
 
+inline std::optional<uint64_t> CurrentNativeBindingGeneration(const OutputIdentity& identity) {
+  std::shared_lock lock(internal::state.mutex);
+  const auto* output = internal::FindOutput(identity);
+  if (output == nullptr || (identity.view == 0 && internal::ResolvePresentOutput(*output) != identity)) {
+    return std::nullopt;
+  }
+  // A registered, unbound output has binding zero. An erased output has no binding.
+  return output->native.generation;
+}
+
 inline bool HasNativeApplicationTags(const OutputIdentity& identity) {
   std::shared_lock lock(internal::state.mutex);
   const auto* output = internal::FindOutput(identity);
