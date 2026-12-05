@@ -748,6 +748,57 @@ void RunBorrowedCore(Gpu& gpu, bool hardware, bool second_adapter) {
     symbols.native_ready = true;
     symbols.native_failed = false;
     fail_private_init = fail_private_create = false;
+    if (hardware && second_adapter) {
+      namespace tracking = renodx::addons::dlss5::submission;
+      configure_runtime();
+      Gpu sdk(false);
+      Check(!renodx::utils::directx::SameNativeObject(gpu.device.Get(), sdk.device.Get()),
+            "device handoff spans genuinely distinct D3D12 devices");
+      Check(addon::InstallQueueCompletionHooks(gpu.queue.Get())
+          && addon::InstallQueueCompletionHooks(sdk.queue.Get())
+          && addon::InstallCommandListStateHooks(sdk.list.Get())
+          && addon::EnsureDirectRuntime(gpu.list.Get()),
+            "ordinary runtime on the original device before the SDK handoff");
+      const auto legacy_api = addon::direct_api.module;
+      auto guide = sdk.Buffer(64, D3D12_HEAP_TYPE_DEFAULT);
+      auto guide_upload = sdk.Buffer(64, D3D12_HEAP_TYPE_UPLOAD);
+      auto guide_readback = sdk.Buffer(64, D3D12_HEAP_TYPE_READBACK);
+      void* mapped = nullptr;
+      const D3D12_RANGE no_read{0, 0};
+      const D3D12_RANGE four_bytes{0, sizeof(uint32_t)};
+      constexpr uint32_t guide_value = 0x1462eab7;
+      Check(SUCCEEDED(guide_upload->Map(0, &no_read, &mapped)), "initialize SDK guide contents");
+      std::memcpy(mapped, &guide_value, sizeof(guide_value));
+      guide_upload->Unmap(0, &four_bytes);
+      sdk.list->CopyBufferRegion(guide.Get(), 0, guide_upload.Get(), 0, sizeof(guide_value));
+      sdk.Transition(guide.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      sdk.list->CopyBufferRegion(guide_readback.Get(), 0, guide.Get(), 0, sizeof(guide_value));
+      tracking::SetRecordingOwner(sdk.list.Get(), tracking::RecordingOwner::kBorrowedGame);
+      tracking::TrackUse(sdk.list.Get(), guide.Get(), tracking::UseKind::kIndependentGuide);
+      tracking::SetRecordingOwner(gpu.list.Get(), tracking::RecordingOwner::kBorrowedGame);
+      tracking::TrackUse(gpu.list.Get(), &addon::direct_api, tracking::UseKind::kProvider);
+      Check(!addon::EnsureDirectRuntime(sdk.list.Get(), &decline)
+          && decline == renodx::addons::dlss5::NrDeclineReason::kRuntimeSwitchPending
+          && addon::direct_device == gpu.device.Get() && !tracking::ResourceReleasable(guide.Get()),
+            "an actual old Provider use still prevents a cross-device handoff");
+      gpu.Submit();
+      Check(tracking::RecordedWorkState() == tracking::RecordedWork::kPending
+          && addon::EnsureDirectRuntime(sdk.list.Get(), &decline)
+          && addon::direct_device == sdk.device.Get() && addon::direct_api.module == legacy_api
+          && !addon::direct_api.private_instance && !tracking::ResourceReleasable(guide.Get()),
+            "independent SDK guide recording does not block a different device using the same NR provider");
+      sdk.Submit();
+      uint32_t copied = 0;
+      Check(tracking::ResourceReleasable(guide.Get())
+          && SUCCEEDED(guide_readback->Map(0, &four_bytes, &mapped)),
+            "the external recording retains and retires its guides normally after the runtime switch");
+      std::memcpy(&copied, mapped, sizeof(copied));
+      guide_readback->Unmap(0, &no_read);
+      Check(copied == guide_value, "replacement of NR does not change live independent guide contents");
+      addon::direct_api.module = nullptr;
+      Check(addon::Shutdown(false), "finish the isolated two-device provider test");
+      std::cout << "PASS same NR provider across genuine D3D12 devices; external guide completes; old provider blocks\n";
+    }
     runtime_initializations = runtime_shutdowns = 0;
     addon::stack_passes = 1;
     addon::hook_point = addon::kHookUpscaled;

@@ -7366,10 +7366,11 @@ inline bool EnsureDirectRuntime(ID3D12GraphicsCommandList* command_list,
         return false;
       }
     }
-    // Provider adoption and recording are serialized by the NGX turn and
-    // runtime_mutex. Scope this exception to a real Provider change on the
-    // same device. Other teardown paths still require every recording.
-    bool scoped_proof = same_device && !same_instance
+    // Device and provider replacement retire NR resources, not the borrowed
+    // guide capture's owner. Even across devices, only the inventory below
+    // and completely classified independent captures may narrow the proof.
+    // The same provider's interface-only switch still uses the full proof.
+    bool scoped_proof = (!same_device || !same_instance)
         && queue_tracking_active.load(std::memory_order_acquire);
     std::vector<const void*> teardown_objects;
     if (scoped_proof) {
