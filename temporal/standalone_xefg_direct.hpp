@@ -24,6 +24,7 @@
 #include <thread>
 #include <utility>
 
+#include "../temporal_xefg_pacing_api.hpp"
 #include "standalone_xefg_compatibility.hpp"
 #include "standalone_xefg_direct_gate_pacing.hpp"
 #include "standalone_xefg_direct_meter.hpp"
@@ -405,6 +406,19 @@ class Controller {
     return reinterpret_cast<uintptr_t>(presenter) == context_.presenter;
   }
 
+  // The window applies settings between application sources on this output.
+  void SetPacingMode(PacingMode mode, uint32_t interpolations) noexcept {
+    std::unique_lock lock(mutex_);
+    if (pacing_selection_.Select(mode, interpolations)) {
+      ResetLocked();
+    }
+  }
+
+  std::optional<PacingAttempt> StrictPacingBlock() const noexcept {
+    std::shared_lock lock(mutex_);
+    return pacing_selection_.StrictBlock();
+  }
+
   void SetEligible(bool eligible) noexcept {
     std::unique_lock lock(mutex_);
     if (eligible && !retired_) {
@@ -423,13 +437,20 @@ class Controller {
 
   // An empty receipt leaves the output's most recent confirmed batch intact.
   // A receipt survives a later proxy error if the actual first I was submitted.
-  std::optional<BatchPacingOwner> EndApplicationSource(HRESULT result) noexcept {
+  std::optional<BatchPacingOwner> EndApplicationSource(HRESULT result, PacingAttempt* attempt = nullptr) noexcept {
     std::unique_lock lock(mutex_);
+    if (attempt != nullptr) {
+      *attempt = PacingAttempt::NOT_ATTEMPTED;
+    }
     if (application_source_.thread != GetCurrentThreadId()) return std::nullopt;
     if (result != S_OK || !application_source_.claimed) {
       source_handoffs_.Invalidate();
     }
-    return std::exchange(application_source_, {}).owner;
+    const auto source = std::exchange(application_source_, {});
+    if (attempt != nullptr) {
+      *attempt = source.attempt;
+    }
+    return source.owner;
   }
 
   void Reset() noexcept {
@@ -466,17 +487,26 @@ class Controller {
     using namespace internal;
     std::unique_lock lock(mutex_);
     if ((call.flags & DXGI_PRESENT_TEST) != 0 || retired_) return {};
-    if (!Live(reinterpret_cast<uintptr_t>(call.presenter))) {
+    const auto site = call.return_address - image_;
+    const auto reject_unverified_first = [&] {
+      if (call.generated && site == FIRST_RETURN) {
+        pacing_selection_.RecordAttempt(PacingAttempt::DRIVER_UNAVAILABLE);
+        if (application_source_.thread == GetCurrentThreadId() && !application_source_.claimed) {
+          application_source_.attempt = pacing_selection_.StrictBlock().value_or(PacingAttempt::NOT_ATTEMPTED);
+        }
+      }
       RejectLocked();
+    };
+    if (!Live(reinterpret_cast<uintptr_t>(call.presenter))) {
+      reject_unverified_first();
       return {};
     }
-    const auto site = call.return_address - image_;
     const bool is_base = !call.generated && site == BASE_RETURN;
     if (site == FIRST_RETURN && call.generated) {
       uintptr_t resources = 0;
       const auto generated = FirstCount(call, &resources);
       if (generated == 0 || batch_) {
-        RejectLocked();
+        reject_unverified_first();
         return {};
       }
       batch_ = Batch{.id = ++batch_serial_, .frame = call.frame, .resources = resources,
@@ -488,7 +518,11 @@ class Controller {
       if (claimed) {
         application_source_.claimed = true;
       }
-      if (claimed && eligible_) {
+      const auto admission = pacing_selection_.Admission(generated);
+      const auto strict_block = pacing_selection_.StrictBlock();
+      const bool try_driver = admission == PacingAdmission::TRY_DRIVER
+          || (admission == PacingAdmission::REQUIRE_DRIVER && !strict_block);
+      if (claimed && eligible_ && try_driver) {
         source = source_handoffs_.Observe({
             .generation = generation_, .epoch = application_source_.epoch, .sequence = application_source_.sequence,
             .sdk_present_id = application_source_.sdk_present_id, .sdk_native_frame = call.frame,
@@ -496,10 +530,20 @@ class Controller {
       } else {
         source_handoffs_.Invalidate();
       }
-      try {
-        batch_->pacing.gate = TryMeter(arrival, source);
-      } catch (...) {
-        ReturnToSdk();
+      if (try_driver) {
+        Metering metering;
+        try {
+          metering = TryMeter(arrival, source);
+        } catch (...) {
+          ReturnToSdk();
+        }
+        batch_->pacing.gate = metering.gate;
+        pacing_selection_.RecordAttempt(metering.attempt);
+        if (claimed) {
+          application_source_.attempt = metering.attempt;
+        }
+      } else if (claimed && admission == PacingAdmission::REQUIRE_DRIVER && strict_block) {
+        application_source_.attempt = *strict_block;
       }
       batch_->pacing.reset_pending = reset_failed_;
       return {.generation = generation_, .batch = batch_->id, .role = Role::FIRST};
@@ -533,6 +577,9 @@ class Controller {
       const auto owner = batch_->pacing.OnFirstPresent(result == S_OK);
       if (owner && application_source_.claimed && application_source_.thread == GetCurrentThreadId()) {
         application_source_.owner = owner;
+        if (*owner == PacingOwner::NVIDIA_DRIVER) {
+          application_source_.attempt = PacingAttempt::DRIVER_CONFIRMED;
+        }
       }
     }
     if (result != S_OK) {
@@ -595,6 +642,12 @@ class Controller {
     DWORD thread = 0;
     bool claimed = false;
     std::optional<BatchPacingOwner> owner;
+    PacingAttempt attempt = PacingAttempt::NOT_ATTEMPTED;
+  };
+
+  struct Metering {
+    uint64_t gate = 0;
+    PacingAttempt attempt = PacingAttempt::DRIVER_UNAVAILABLE;
   };
 
   bool Live(uintptr_t presenter) const noexcept {
@@ -653,30 +706,35 @@ class Controller {
     return static_cast<uint32_t>(count);
   }
 
-  uint64_t TryMeter(int64_t arrival, const SourceHandoff& source) {
+  Metering TryMeter(int64_t arrival, const SourceHandoff& source) {
     using internal::Frequency;
     DXGI_SWAP_CHAIN_DESC1 description{};
-    const bool can_meter = eligible_ && batch_->count > 2 && batch_->sync == 0
+    const bool can_meter = batch_->count > 2 && batch_->sync == 0
         && (batch_->flags & ~UINT{DXGI_PRESENT_ALLOW_TEARING}) == 0
         && SUCCEEDED(chain_->GetDesc1(&description)) && description.BufferCount >= 2;
     const auto frequency = Frequency();
     const auto sample = arrival - last_first_;
-    if (!can_meter || frequency <= 0 || last_first_ == 0 || last_count_ != batch_->count
-        || batch_->frame <= last_frame_ || sample < frequency / 250 || sample > frequency / 4) {
+    if (!can_meter || frequency <= 0) {
       ClearClock();
       ResetDriver();
-      return 0;
+      return {};
+    }
+    if (!eligible_ || last_first_ == 0 || last_count_ != batch_->count || batch_->frame <= last_frame_
+        || sample < frequency / 250 || sample > frequency / 4) {
+      ClearClock();
+      ResetDriver();
+      return {.attempt = PacingAttempt::WARMUP};
     }
     if (!last_gate_pending_ || arrival - last_return_ >= frequency / 500) {
       period_ = (period_ == 0 ? sample : period_ + (sample - period_) / 4);
     }
     if (period_ <= 0 || !gate_.CanAdmit()) {
       ReturnToSdk();
-      return 0;
+      return {};
     }
     if (reset_failed_) {
       ResetDriver();
-      if (reset_failed_) return 0;
+      if (reset_failed_) return {.attempt = PacingAttempt::DRIVER_REJECTED};
     }
     auto batch_ticks = period_;
     if (const auto interval_ns = gate_.Interval(); interval_ns > 0) {
@@ -686,15 +744,18 @@ class Controller {
       }
     }
     const auto period_ms = static_cast<float>(1000.0 * batch_ticks / frequency);
-    if (!driver_.Configure(queue_.Get(), chain_.Get(), luid_, batch_->count, period_ms).accepted) {
+    const auto configured = driver_.Configure(queue_.Get(), chain_.Get(), luid_, batch_->count, period_ms);
+    if (!configured.accepted) {
       ReturnToSdk();
-      return 0;
+      return {.attempt = (configured.called || reset_failed_
+          ? PacingAttempt::DRIVER_REJECTED : PacingAttempt::DRIVER_UNAVAILABLE)};
     }
     const auto value = gate_.Arm(generation_, arrival, batch_ticks, description.BufferCount, batch_->count, source);
     if (value == 0) {
       ReturnToSdk();
+      return {};
     }
-    return value;
+    return {.gate = value, .attempt = PacingAttempt::DRIVER_NOT_CONFIRMED};
   }
 
   void ClearClock() noexcept {
@@ -753,6 +814,7 @@ class Controller {
   int64_t last_return_ = 0;
   int64_t period_ = 0;
   uint32_t last_count_ = 0;
+  PacingSelection pacing_selection_;
   bool bound_ = false;  // Immutable once published.
   bool eligible_ = false;
   bool retired_ = false;

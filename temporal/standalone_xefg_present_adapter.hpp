@@ -380,7 +380,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         if (SUCCEEDED(device->CreateCommandQueue(&description, IID_PPV_ARGS(&fg_queue)))) {
           owner->handoff = std::make_unique<Handoff>();
           owner->handoff->reload_compatibility = nvidia_hardware;
-          if (nvidia_hardware && options.pace_output && options.bridge_copy_order == nullptr
+          if (nvidia_hardware && options.bridge_copy_order == nullptr
               && options.native_application_queue != nullptr) {
             auto* native_queue = options.native_application_queue(info->queue);
             if (native_queue != nullptr && native_queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {

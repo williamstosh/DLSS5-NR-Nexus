@@ -1474,8 +1474,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     const auto xefg_frames = ui::independent_fg_panel::NormalizeSavedXeFGInterpolationCount(
         xefg_interpolations.load(std::memory_order_relaxed));
     const bool snapshot_for_xefg = virtual_view && early_guides && xefg_frames >= 2
-                                   && xefg_frames <= temporal_backend::standalone_xefg::compatibility::MAX_INTERPOLATIONS
-                                   && standalone_xefg_present_pacing.load(std::memory_order_relaxed);
+                                   && xefg_frames <= temporal_backend::standalone_xefg::compatibility::MAX_INTERPOLATIONS;
     const bool submitted = stream.standalone_submission.Submit(native_queue, frame,
         {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
         nullptr, 0, nullptr, RequestedTemporalNvof(),
@@ -2548,10 +2547,12 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
   }
 }
 inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettings() noexcept {
+  using temporal_backend::standalone_xefg::PacingMode;
   const auto output_fps = xell_output_fps.load(std::memory_order_relaxed);
   return {.interpolations = ui::independent_fg_panel::NormalizeSavedXeFGInterpolationCount(
               xefg_interpolations.load(std::memory_order_relaxed)),
-          .xell_minimum_interval_us = (output_fps == 0 ? 0u : std::max(1u, 1'000'000u / output_fps))};
+          .xell_minimum_interval_us = (output_fps == 0 ? 0u : std::max(1u, 1'000'000u / output_fps)),
+          .pacing_mode = static_cast<PacingMode>(standalone_xefg_high_multiplier_pacing.load(std::memory_order_relaxed))};
 }
 
 inline void RememberStandaloneXeFGSettings(void* context) noexcept {
@@ -2597,7 +2598,8 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     };
     temporal_dxgi::BindXeFGApplicationLatencyFn bind_application_latency = nullptr;
     const bool pace_output = standalone_xefg_present_pacing.load(std::memory_order_relaxed);
-    if (pace_output || managed_handoff) {
+    const auto settings = RequestedStandaloneXeFGSettings();
+    if (pace_output || managed_handoff || settings.interpolations > 1) {
       // A downlevel companion forwards the Intel proxy's waitable to the game.
       std::shared_lock lock(client::modules.mutex);
       if (const auto& module = client::modules.current; module != nullptr) {
@@ -2610,7 +2612,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
                   .admit = &fg::xefg::AdmitStandaloneImages},
          .resolve = &ResolveStandaloneXeFGInputs, .retirement_failure = &RetainStandaloneXeFGRetirement,
          .context = window->window,
-         .settings = RequestedStandaloneXeFGSettings(),
+         .settings = settings,
          .device_identity = +[](IUnknown* device) noexcept -> const void* {
            return renodx::utils::directx::NativeIdentity(device);
          },

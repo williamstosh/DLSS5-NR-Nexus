@@ -1,0 +1,71 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <cstdint>
+#include <optional>
+
+namespace renodx::addons::dlss5::temporal_backend::standalone_xefg {
+
+enum class PacingMode : uint8_t { DRIVER_PREFERRED = 0, INTEL_SDK = 1, NVIDIA_DRIVER = 2 };
+
+enum class PacingAdmission : uint8_t { NEXUS, INTEL_SDK, TRY_DRIVER, REQUIRE_DRIVER };
+
+enum class PacingAttempt : uint8_t {
+  NOT_ATTEMPTED,
+  WARMUP,
+  DRIVER_UNAVAILABLE,
+  DRIVER_REJECTED,
+  DRIVER_NOT_CONFIRMED,
+  DRIVER_CONFIRMED,
+};
+
+constexpr PacingAdmission ResolvePacingAdmission(PacingMode mode, uint32_t interpolations) noexcept {
+  if (interpolations <= 1) return PacingAdmission::NEXUS;
+  switch (mode) {
+    case PacingMode::DRIVER_PREFERRED: return PacingAdmission::TRY_DRIVER;
+    case PacingMode::INTEL_SDK: return PacingAdmission::INTEL_SDK;
+    case PacingMode::NVIDIA_DRIVER: return PacingAdmission::REQUIRE_DRIVER;
+  }
+  return PacingAdmission::INTEL_SDK;
+}
+
+constexpr std::optional<PacingAttempt> StrictPacingSourceBlock(
+    PacingMode mode, uint32_t interpolations, bool driver_path_available,
+    std::optional<PacingAttempt> driver_block = {}) noexcept {
+  if (ResolvePacingAdmission(mode, interpolations) != PacingAdmission::REQUIRE_DRIVER) return std::nullopt;
+  if (!driver_path_available) return PacingAttempt::DRIVER_UNAVAILABLE;
+  return driver_block;
+}
+
+class PacingSelection {
+ public:
+  bool Select(PacingMode mode, uint32_t interpolations) noexcept {
+    if (mode_ == mode && interpolations_ == interpolations) return false;
+    mode_ = mode;
+    interpolations_ = interpolations;
+    strict_block_.reset();
+    return true;
+  }
+
+  PacingAdmission Admission(uint32_t interpolations) const noexcept {
+    return ResolvePacingAdmission(mode_, interpolations);
+  }
+
+  void RecordAttempt(PacingAttempt attempt) noexcept {
+    if (Admission(interpolations_) != PacingAdmission::REQUIRE_DRIVER || strict_block_) return;
+    if (attempt == PacingAttempt::DRIVER_REJECTED || attempt == PacingAttempt::DRIVER_UNAVAILABLE) {
+      // The active SDK batch still owns every native submission, including B.
+      // This refusal is consumed when admitting a subsequent source.
+      strict_block_ = attempt;
+    }
+  }
+
+  std::optional<PacingAttempt> StrictBlock() const noexcept { return strict_block_; }
+
+ private:
+  PacingMode mode_ = PacingMode::DRIVER_PREFERRED;
+  uint32_t interpolations_ = 1;
+  std::optional<PacingAttempt> strict_block_;
+};
+
+}  // namespace renodx::addons::dlss5::temporal_backend::standalone_xefg

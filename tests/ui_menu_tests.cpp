@@ -597,6 +597,31 @@ int main() {
             "the XeFG pacing control commits and saves Off");
       runtime::LoadConfiguration();
       check(xefg_pacing.Get() == 0.f, "an explicit XeFG pacing Off survives the production loader");
+      const auto& high_pacing = runtime::kSetXeFGHighMultiplierPacing;
+      const auto* high_pacing_rule = renodx::addons::dlss5::presets::FindRule(high_pacing.key);
+      check(high_pacing.Get() == 0.f && high_pacing.fallback == 0.f
+                && ui::independent_fg_panel::OwnsSetting(high_pacing.key) && high_pacing_rule != nullptr
+                && high_pacing_rule->minimum == 0 && high_pacing_rule->maximum == 2,
+            "the high-multiplier default is driver preferred and is owned by the FG profile section");
+      for (unsigned choice : {1u, 2u, 0u}) {
+        high_pacing.Commit(static_cast<float>(choice));
+        runtime::LoadConfiguration();
+        check(high_pacing.Get() == static_cast<float>(choice)
+                  && runtime::RequestedStandaloneXeFGSettings().pacing_mode == static_cast<temporal::standalone_xefg::PacingMode>(choice)
+                  && runtime::ReadPresentRestoreRaw(high_pacing.key) == std::to_string(choice) && xefg_pacing.Get() == 0.f,
+              "each high-multiplier choice survives reload and reaches the host request independently of the old 2x switch");
+      }
+      high_pacing.Commit(1.5f);
+      high_pacing.Commit(3.f);
+      check(high_pacing.Get() == 0.f && runtime::ReadPresentRestoreRaw(high_pacing.key) == "0",
+            "non-enum pacing values do not change the live or persisted preference");
+      for (const char* invalid : {"3", "-1", "1.5"}) {
+        check(WritePrivateProfileStringA(runtime::kConfigSection, high_pacing.key, invalid, ".\\ReShade.ini") != FALSE,
+              "write an out-of-domain high-multiplier preference to the test INI");
+        runtime::LoadConfiguration();
+        check(high_pacing.Get() == 0.f, "an invalid high-multiplier value loads driver preferred");
+      }
+      high_pacing.Commit(high_pacing.fallback);
       const auto& xefg_queue_priority = runtime::kSetXeFGDisplayQueuePriority;
       check(xefg_queue_priority.Get() == 0.f && xefg_queue_priority.fallback == 0.f,
             "a missing XeFG output priority starts Normal");

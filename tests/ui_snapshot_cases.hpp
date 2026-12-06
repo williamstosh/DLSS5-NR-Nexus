@@ -497,7 +497,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     std::array<float, fg_settings.size()> saved_fg_settings{};
     std::array<std::array<char, 32>, fg_settings.size()> saved_fg_ini{};
     std::optional<std::string> saved_xefg_multiplier_ini;
+    std::optional<std::string> saved_xefg_high_multiplier_pacing_ini;
     float saved_xefg_multiplier = 1.f;
+    float saved_xefg_high_multiplier_pacing = 0.f;
     if (fg_panel_snapshot || fg_monitor_snapshot || fg_motion_snapshot || amd_flow_snapshot) {
       check(wait_for_fg_disk(), "wait for the prior snapshot's settings reader");
       {
@@ -1220,11 +1222,44 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(shows(ui::Tr("If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game.")),
             "the XeSS-FG pacing guidance is visible without a tooltip");
       const auto& multiplier = runtime::kSetXeFGInterpolations;
+      const auto& high_multiplier_pacing = runtime::kSetXeFGHighMultiplierPacing;
       saved_xefg_multiplier = multiplier.Get();
       saved_xefg_multiplier_ini = runtime::ReadPresentRestoreRaw(multiplier.key);
+      saved_xefg_high_multiplier_pacing = high_multiplier_pacing.Get();
+      saved_xefg_high_multiplier_pacing_ini = runtime::ReadPresentRestoreRaw(high_multiplier_pacing.key);
       multiplier.Store(multiplier.fallback);
       settle();
       const auto saved_pacing = runtime::kSetXeFGPresentPacing.Get();
+      const auto pacing_scope = ImHashStr(high_multiplier_pacing.key, 0, fg_window->ID);
+      const auto pacing_value = ImHashStr("##value", 0, pacing_scope);
+      const auto explicit_driver = ImHashStr(ui::Tr("NVIDIA driver"), 0, pacing_value);
+      check(shows(ui::Tr("Frame pacing")) && shows(ui::Tr("Current pacing")) && shows(ui::Tr("Nexus pacing"))
+                && !items.contains(pacing_value) && !items.contains(explicit_driver),
+            "2x presents a read-only Nexus mode and a separate actual pacing row");
+      runtime::kSetXeFGPresentPacing.Commit(0.f);
+      multiplier.Commit(2.f);
+      settle();
+      choose_setting(find("open_fg_diagnostics").window, high_multiplier_pacing, "Intel SDK");
+      check(high_multiplier_pacing.Get() == 1.f && runtime::ReadPresentRestoreRaw(high_multiplier_pacing.key) == "1",
+            "3x can select Intel SDK with the legacy 2x switch Off");
+      choose_setting(find("open_fg_diagnostics").window, high_multiplier_pacing, "NVIDIA driver");
+      check(high_multiplier_pacing.Get() == 2.f && runtime::ReadPresentRestoreRaw(high_multiplier_pacing.key) == "2"
+                && !items.contains(toggle_id(runtime::kSetXeFGPresentPacing)),
+            "3x saves the strict NVIDIA driver choice without rendering the legacy 2x switch");
+      multiplier.Commit(1.f);
+      settle();
+      check(!items.contains(pacing_value) && !items.contains(explicit_driver) && high_multiplier_pacing.Get() == 2.f,
+            "returning to 2x leaves the stored high-multiplier choice dormant");
+      multiplier.Commit(2.f);
+      settle();
+      check(high_multiplier_pacing.Get() == 2.f && runtime::ReadPresentRestoreRaw(high_multiplier_pacing.key) == "2",
+            "returning to 3x retains the strict NVIDIA driver choice");
+      choose_setting(find("open_fg_diagnostics").window, high_multiplier_pacing, "Prefer NVIDIA driver");
+      check(high_multiplier_pacing.Get() == 0.f && runtime::ReadPresentRestoreRaw(high_multiplier_pacing.key) == "0",
+            "the default high-multiplier choice is available and persists");
+      multiplier.Commit(1.f);
+      runtime::kSetXeFGPresentPacing.Commit(saved_pacing);
+      settle();
       const char* priority_combo = "##independent_xefg_display_queue_priority";
       const auto& copy_order = runtime::kSetXeFGDx11CopyOrder;
       const auto copy_order_id = ImHashStr("##value", 0, ImHashStr(copy_order.key, 0, find(priority_combo).window->ID));
@@ -1325,6 +1360,31 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "the live multiplier has no restart warning or separate current multiplier row");
       }
       check(shows(ui::Tr("Pending confirmation")), "the old 2x receipt leaves the selected 3x multiplier pending");
+      const auto* base_only = ui::Tr("The selected pacing provider is unavailable. Only base frames are displayed.");
+      const auto set_pacing_receipt = [&](uint32_t interpolations, xefg::PacingMode mode, xefg::SettingState state) {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& receipt = *runtime::present_streams.at(window).temporal_xefg_ui;
+        receipt.settings.requested = {.interpolations = interpolations, .pacing_mode = mode};
+        receipt.settings.applied_interpolations = interpolations;
+        receipt.settings.interpolation_state = state;
+        receipt.settings.pacing_unavailable = (state == xefg::SettingState::APPLIED);
+        receipt.pacing_owner = renodx::addons::dlss5::temporal_backend::PacingOwner::NEXUS;
+      };
+      high_multiplier_pacing.Store(2.f);
+      set_pacing_receipt(3u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::APPLIED);
+      settle();
+      check(!shows(base_only) && !shows(ui::Tr("Nexus pacing")), "a stale pacing receipt for another multiplier stays pending");
+      set_pacing_receipt(2u, xefg::PacingMode::INTEL_SDK, xefg::SettingState::APPLIED);
+      settle();
+      check(!shows(base_only) && !shows(ui::Tr("Nexus pacing")), "a stale pacing receipt for another choice stays pending");
+      set_pacing_receipt(2u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::APPLIED);
+      settle();
+      check(shows(base_only) && !shows(ui::Tr("Nexus pacing")), "a matching base-only receipt replaces a previous pacing owner");
+      set_pacing_receipt(2u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::RECREATE_REQUIRED);
+      settle();
+      check(shows(ui::Tr("Frame generation needs to be rebuilt for this window.")) && !shows(base_only),
+            "a matching rebuild-required receipt reports the window rebuild separately");
+      high_multiplier_pacing.Store(0.f);
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
         auto& stream = runtime::present_streams.at(window);
@@ -2716,10 +2776,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       if (fg_panel_snapshot) {
         const auto& multiplier = runtime::kSetXeFGInterpolations;
+        const auto& high_multiplier_pacing = runtime::kSetXeFGHighMultiplierPacing;
         multiplier.Store(saved_xefg_multiplier);
         check(WritePrivateProfileStringA(runtime::kConfigSection, multiplier.key,
                   saved_xefg_multiplier_ini ? saved_xefg_multiplier_ini->c_str() : nullptr, ".\\ReShade.ini") != FALSE,
               "restored the original multiplier preference in the isolated INI");
+        high_multiplier_pacing.Store(saved_xefg_high_multiplier_pacing);
+        check(WritePrivateProfileStringA(runtime::kConfigSection, high_multiplier_pacing.key,
+                  saved_xefg_high_multiplier_pacing_ini ? saved_xefg_high_multiplier_pacing_ini->c_str() : nullptr,
+                  ".\\ReShade.ini") != FALSE, "restored the original high-multiplier pacing preference in the isolated INI");
       }
       for (size_t index = 0; index < fg_setting_count; ++index) {
         const auto* setting = fg_settings[index];

@@ -8,10 +8,62 @@
 #include <temporal/standalone_xefg_direct_gate_pacing.hpp>
 
 namespace standalone_xefg_direct_cases {
+namespace sdk = renodx::addons::dlss5::temporal_backend::standalone_xefg;
 namespace direct = renodx::addons::dlss5::temporal_backend::standalone_xefg::sdk_direct;
 
 template <typename Check>
+void RunPacingSelection(const Check& check) {
+  using sdk::PacingAdmission;
+  using sdk::PacingAttempt;
+  using sdk::PacingMode;
+  using direct::BatchPacingOwner;
+  sdk::PacingSelection selected;
+  check(selected.Admission(1) == PacingAdmission::NEXUS && selected.Admission(2) == PacingAdmission::TRY_DRIVER,
+        "the default uses Nexus at 2x and prefers the driver at 3x");
+  selected.Select(PacingMode::DRIVER_PREFERRED, 3);
+  selected.RecordAttempt(PacingAttempt::DRIVER_REJECTED);
+  check(!selected.StrictBlock(), "automatic pacing leaves later Intel SDK batches available after driver refusal");
+  selected.Select(PacingMode::INTEL_SDK, 3);
+  check(selected.Admission(3) == PacingAdmission::INTEL_SDK && selected.Admission(1) == PacingAdmission::NEXUS,
+        "Intel SDK selection does not attempt the driver and leaves the independent 2x path with Nexus");
+
+  selected.Select(PacingMode::NVIDIA_DRIVER, 3);
+  const auto next_source = [&](bool driver_path_available = true) {
+    return sdk::StrictPacingSourceBlock(PacingMode::NVIDIA_DRIVER, 3, driver_path_available, selected.StrictBlock());
+  };
+  check(selected.Admission(3) == PacingAdmission::REQUIRE_DRIVER && !next_source(),
+        "strict NVIDIA admits initial high-multiplier sources to the real driver attempt");
+  selected.RecordAttempt(PacingAttempt::WARMUP);
+  check(!next_source(), "warmup leaves the next strict source eligible to establish cadence");
+  selected.RecordAttempt(PacingAttempt::DRIVER_NOT_CONFIRMED);
+  direct::BatchPacing admitted{.gate = 7};
+  check(!admitted.CanSkipSdkPace()
+            && admitted.OnFirstPresent(true) == BatchPacingOwner::NVIDIA_DRIVER && admitted.CanSkipSdkPace()
+            && !next_source(),
+        "strict NVIDIA can confirm when the accepted driver gate's first I actually submits");
+
+  direct::BatchPacing started;
+  selected.RecordAttempt(PacingAttempt::DRIVER_REJECTED);
+  check(started.OnFirstPresent(true) == BatchPacingOwner::INTEL_SDK && !started.CanSkipSdkPace(),
+        "the already-started rejected batch retains Intel submission and pacing");
+  check(next_source() == PacingAttempt::DRIVER_REJECTED && !selected.Select(PacingMode::NVIDIA_DRIVER, 3)
+            && next_source() == PacingAttempt::DRIVER_REJECTED,
+        "subsequent strict admissions stay blocked until the selection changes");
+  check(next_source(false) == PacingAttempt::DRIVER_UNAVAILABLE
+            && !sdk::StrictPacingSourceBlock(PacingMode::NVIDIA_DRIVER, 1, false, selected.StrictBlock()),
+        "missing driver output blocks strict high-multiplier I and leaves 2x unaffected");
+
+  selected.Select(PacingMode::NVIDIA_DRIVER, 2);
+  check(!selected.StrictBlock() && !next_source(), "changing multiplier allows a new strict attempt");
+  selected.RecordAttempt(PacingAttempt::DRIVER_REJECTED);
+  selected.Select(PacingMode::INTEL_SDK, 2);
+  selected.Select(PacingMode::NVIDIA_DRIVER, 2);
+  check(!selected.StrictBlock() && !next_source(), "switching away and back allows a new strict attempt");
+}
+
+template <typename Check>
 void RunFirstPresentOwnership(const Check& check) {
+  RunPacingSelection(check);
   using direct::BatchPacingOwner;
   direct::BatchPacing metered{.gate = 7};
   check(!metered.CanSkipSdkPace(), "a queued gate alone cannot skip Intel Pace");
@@ -37,6 +89,7 @@ void RunFirstPresentOwnership(const Check& check) {
     unsigned base = 0;
     unsigned pace = 0;
     bool arguments_correct = true;
+    bool reject_generated = true;
   } calls;
   const auto old_present = std::exchange(direct::internal::original_present,
       +[](void* presenter, UINT interval, UINT flags, uint64_t frame, const DXGI_PRESENT_PARAMETERS* parameters,
@@ -46,8 +99,11 @@ void RunFirstPresentOwnership(const Check& check) {
             && images == nullptr && GetLastError() == ERROR_SUCCESS;
         if (generated) {
           ++calls->first;
-          SetLastError(ERROR_RETRY);
-          return DXGI_ERROR_WAS_STILL_DRAWING;
+          if (calls->reject_generated) {
+            SetLastError(ERROR_RETRY);
+            return DXGI_ERROR_WAS_STILL_DRAWING;
+          }
+          return S_OK;
         }
         ++calls->base;
         return S_OK;
@@ -66,11 +122,36 @@ void RunFirstPresentOwnership(const Check& check) {
   const bool pace_result = direct::internal::HookPace(&calls, &calls, 1, nullptr, 1);
   SetLastError(ERROR_SUCCESS);
   const auto base_result = direct::internal::HookPresent(&calls, 1, 0, 12, &parameters, nullptr, false);
-  direct::internal::original_pace = old_pace;
-  direct::internal::original_present = old_present;
   check(first_result == DXGI_ERROR_WAS_STILL_DRAWING && first_error == ERROR_RETRY && pace_result && base_result == S_OK
             && calls.first == 1 && calls.pace == 1 && calls.base == 1 && calls.arguments_correct,
         "unowned hooks forward failed I, Intel Pace and B to the original entries exactly once");
+
+  sdk::PacingSelection strict;
+  strict.Select(sdk::PacingMode::NVIDIA_DRIVER, 3);
+  calls.reject_generated = false;
+  const auto present_source = [&](bool refuse_driver) {
+    const bool admitted = !sdk::StrictPacingSourceBlock(sdk::PacingMode::NVIDIA_DRIVER, 3, true, strict.StrictBlock());
+    bool submitted = true;
+    for (unsigned position = 0; admitted && position < 3; ++position) {
+      if (position == 0 && refuse_driver) {
+        strict.RecordAttempt(sdk::PacingAttempt::DRIVER_REJECTED);
+      }
+      SetLastError(ERROR_SUCCESS);
+      submitted &= direct::internal::HookPresent(&calls, 1, 0, 12, &parameters, nullptr, true) == S_OK;
+    }
+    SetLastError(ERROR_SUCCESS);
+    return direct::internal::HookPresent(&calls, 1, 0, 12, &parameters, nullptr, false) == S_OK && submitted;
+  };
+  check(present_source(true) && calls.first == 4 && calls.base == 2,
+        "the source admitted before refusal forwards all three I and one B to the SDK");
+  check(present_source(false) && present_source(false) && calls.first == 4 && calls.base == 4,
+        "two sources after a strict refusal forward one base each and no generated submits");
+  strict.Select(sdk::PacingMode::INTEL_SDK, 3);
+  strict.Select(sdk::PacingMode::NVIDIA_DRIVER, 3);
+  check(present_source(false) && calls.first == 7 && calls.base == 5 && calls.arguments_correct,
+        "reselecting the driver admits the next full source group");
+  direct::internal::original_pace = old_pace;
+  direct::internal::original_present = old_present;
 }
 
 template <typename Check>

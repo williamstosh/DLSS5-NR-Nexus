@@ -109,11 +109,15 @@ Compatible DX11 Bridge and DX12 windows default to **Intel XeSS-FG** when no eng
 
 AMD FSR inserts at most one frame between adjacent game frames. **XeLL output FPS limit** counts game and generated frames together, and zero adds no limit. It is available only when the window exposes a verified timing point for XeLL. A disabled control indicates that the limiter is inactive. These settings apply to Nexus independent FG.
 
-**XeSS-FG pacing (experimental)** defaults to off and keeps your saved choice. At 2× it uses the existing asynchronous presenter in compatible DX11 and DX12 windows. The unreleased version can also use NVIDIA driver pacing at higher multipliers in compatible windowed DX12 games. Intel XeSS-FG still generates and presents the frames. When the game requests a nonzero sync interval or the driver declines a batch, the Intel SDK can pace that batch. Restart the game after changing the pacing setting.
+In the unreleased version, **Frame pacing** controls who schedules Intel XeSS-FG output. At 2×, Nexus handles the frame queue. The separate experimental 2× timing switch keeps its saved value and applies after restarting the game.
 
-**Intel XeSS-FG multiplier** offers 2× through 6×, with 2× as the default. Compatible windowed NVIDIA DX12 games can change multiplier while running. The selection is saved and the menu reports a device or runtime refusal. Higher rates are experimental. The game can briefly show only its base frames while XeSS-FG changes multiplier.
+At 3× or 4× in a compatible NVIDIA DX12 window, **Prefer NVIDIA driver** tries driver pacing first. The Intel SDK can pace a batch the driver declines. If the SDK cannot resume direct presentation after a multiplier change, Nexus can receive and present its generated frames. Choose **Intel SDK** or **NVIDIA driver** to require that particular pacing path. If it is unavailable, the game continues with base frames. **Current pacing** shows who handled the latest confirmed interpolation on this output. Returning to 2× preserves your higher-multiplier preference.
 
-In the unreleased version, the **F11** frame-generation line shows **NVIDIA driver**, **Intel SDK** or **Nexus pacing** for the latest confirmed interpolation submission on the current output. **Pending confirmation** means the monitor is waiting for a submission it can attribute. Switching multipliers or rebuilding the output clears the previous label.
+In the unreleased version, **Intel XeSS-FG multiplier** offers 2× (default), 3× and 4×. Compatible windowed NVIDIA DX12 games can switch between them while running. The game may briefly show only its base frames during the switch. 5× and 6× are disabled because the generated frames have not consistently matched the required timing between base frames.
+
+For frame generation, set the maximum frame rate in your graphics driver or RTSS to **3–4 FPS below your display’s refresh rate**. For a 120 Hz display, that is 116–117 FPS.
+
+In **F11**, the FG cell shows the observed multiplier with the pacing owner beneath it. **Pending confirmation** means the monitor is waiting for a submission it can attribute. Switching multipliers or rebuilding the output clears the previous owner.
 
 **DX11 copy ordering (experimental)** is a separate switch, off by default. It changes when generated frames are copied for display. It applies with experimental pacing on DX11 Bridge at independent XeSS-FG 2×, VSync off, and the XeLL output FPS limit at 0. It can remove a long copy wait; pacing and camera response vary by game. Restart after changing it.
 
@@ -772,11 +776,15 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 AMD FSR 在每对相邻游戏帧之间最多插入一张。**XeLL 输出帧率上限**限制基础帧和生成帧的合计，设为 0 不设限。只有窗口提供经确认可用的 XeLL 时点才可启用。控件变灰时限帧未生效。这些设置用于 Nexus 独立补帧。
 
-**XeSS-FG 送显节奏（实验性）**默认关闭，保留已保存的选择。2× 在兼容的 DX11 和 DX12 窗口沿用原有异步呈现器。未发布版本在兼容的 NVIDIA DX12 窗口游戏中使用高倍率时，还可让 NVIDIA 驱动排帧，由 Intel XeSS-FG 生成并逐张呈现。游戏请求非零同步间隔或驱动拒绝某一批时，Intel SDK 可接回该批排帧。更改送显节奏设置后需重启游戏。
+未发布版本的**帧队列方案**用于选择谁为 Intel XeSS-FG 排帧。2× 由 Nexus 排帧。独立的 2× 实验性择时开关保留原有设置，修改后重启游戏生效。
 
-**Intel XeSS-FG 倍率**可选 2× 至 6×，默认 2×。兼容的 NVIDIA DX12 窗口模式可在游戏运行时换档。选择会保存，设备或运行时拒绝时菜单会提示。高倍率仍为实验功能。XeSS-FG 换档期间可能短暂只显示游戏基础帧。
+在兼容的 NVIDIA DX12 窗口下，3× 和 4× 默认采用 **NVIDIA 驱动优先**。驱动拒绝某一批时，Intel SDK 可接手排帧。切换倍率后，如果 SDK 无法恢复直接送显，Nexus 可接收并呈现 SDK 生成的帧。单选 **Intel SDK** 或 **NVIDIA 驱动** 会指定该排帧方；所选路径不可用时，游戏继续显示基础帧。下方的**当前排帧方**显示最近一批实际提交插帧的归属。切回 2× 会保留高倍率偏好。
 
-未发布版本的 **F11** 在补帧状态同行显示当前输出最近一次已确认插帧提交的排帧方，可显示**NVIDIA 驱动**、**Intel SDK**或**Nexus 排帧**。**待确认**表示还没有可归属的成功提交。切换倍率或重建输出时，旧标签会清除。
+未发布版本的 **Intel XeSS-FG 倍率**可选 2×（默认）、3× 和 4×。兼容的 NVIDIA DX12 游戏可在窗口模式下运行时换档，切换期间可能短暂只显示基础帧。5× 和 6× 暂时置灰，这两档生成的画面还不能稳定对应两张基础帧之间的各个时间点。
+
+使用补帧时，建议在显卡驱动或 RTSS 中将最高帧率设为**比显示器刷新率低 3–4 FPS**。例如，120 Hz 显示器可设为 116–117 FPS。
+
+**F11** 的补帧栏上方显示观测到的倍率，下方显示排帧方。**待确认**表示还没有可归属的插帧提交。切换倍率或重建输出后，监视器会清除旧归属。
 
 **DX11 拷贝排序（实验性）**有独立开关，默认关闭。对启用实验性送显的 DX11 Bridge 独立 XeSS-FG 2×，在关闭游戏垂直同步、XeLL 输出帧率上限为 0 时，它会调整拷贝排队时机，可减少部分游戏的复制长等待。帧节奏和转镜手感因游戏而异，修改后重启。
 

@@ -131,6 +131,7 @@
 #include "present_frame_policy.hpp"
 #include "temporal_client.hpp"
 #include "temporal_depth_policy.hpp"
+#include "temporal_xefg_pacing_api.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "temporal/dev_xefg_stage_timing.hpp"
 #endif
@@ -2227,6 +2228,8 @@ inline constexpr uint32_t kAmdAnalysisDetail = static_cast<uint32_t>(temporal_ba
 inline constexpr uint32_t kAmdAnalysisSize = static_cast<uint32_t>(temporal_backend::AmdAnalysisSize::ORIGINAL_SOURCE);
 inline constexpr uint32_t kNvofPreset = static_cast<uint32_t>(temporal_backend::NvofQuality::QUALITY);
 inline constexpr bool kStandaloneXeFGPresentPacing = false;
+inline constexpr uint32_t kStandaloneXeFGHighMultiplierPacing =
+    static_cast<uint32_t>(temporal_backend::standalone_xefg::PacingMode::DRIVER_PREFERRED);
 inline constexpr bool kStandaloneXeFGDx11CopyOrder = false;
 inline constexpr bool kStandaloneXeFGHighPriorityDisplayQueue = false;
 // The Present hook point's encoding: 0 = Auto (the swapchain's colour space),
@@ -2563,8 +2566,9 @@ inline std::atomic_uint32_t independent_dxgi_backend{defaults::kIndependentDxgiB
 inline std::atomic_bool standalone_xefg_present_pacing{defaults::kStandaloneXeFGPresentPacing};
 inline std::atomic_bool standalone_xefg_dx11_copy_order{defaults::kStandaloneXeFGDx11CopyOrder};
 inline std::atomic_bool standalone_xefg_high_priority_display_queue{defaults::kStandaloneXeFGHighPriorityDisplayQueue};
+inline std::atomic_uint32_t standalone_xefg_high_multiplier_pacing{defaults::kStandaloneXeFGHighMultiplierPacing};
 inline constexpr char kMissingDepthPolicyKey[] = "NRMissingDepthPolicy";
-inline constexpr std::array<std::string_view, 27> independent_temporal_parameters{
+inline constexpr std::array<std::string_view, 28> independent_temporal_parameters{
     kMissingDepthPolicyKey,
     "NRNativeDlaa", "NRMotionEstimator", "NRAmdAnalysisDetail", "NRAmdAnalysisSize",
     "NRAmdAnalysisWidth", "NRAmdAnalysisPercent", "NRAmdFlowRefinement", "NRNvofPreset", "NRNvofOutputGrid",
@@ -2572,6 +2576,7 @@ inline constexpr std::array<std::string_view, 27> independent_temporal_parameter
     "NRPresentGuides",
     "NRPresentFrames", "NRPresentFgSource", "NRIndependentXeFGFrames", "NRIndependentXeLLOutputFps",
     presets::XEFG_PRESENT_PACING_KEY, presets::XEFG_DX11_COPY_ORDER_KEY, presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY,
+    presets::XEFG_HIGH_MULTIPLIER_PACING_KEY,
     "NRIndependentFfxSafetyMarginMs", "NRIndependentFfxVariance", "NRIndependentFfxHybridSleep",
     "NRIndependentFfxHybridSpin", "NRIndependentFfxFenceEvent"};
 inline constexpr size_t kMotionPersistenceCount = 14;
@@ -31668,6 +31673,8 @@ inline std::optional<double> ParseIndependentTemporalParameterValue(size_t index
       && (number == 0 || number > ui::independent_fg_panel::kMaxSavedXeFGInterpolations)) return {};
   if ((key == presets::XEFG_PRESENT_PACING_KEY || key == presets::XEFG_DX11_COPY_ORDER_KEY
        || key == presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY) && number > 1) return {};
+  if (key == presets::XEFG_HIGH_MULTIPLIER_PACING_KEY
+      && number > static_cast<uint32_t>(temporal_backend::standalone_xefg::PacingMode::NVIDIA_DRIVER)) return {};
   return static_cast<double>(number);
 }
 
@@ -31994,6 +32001,10 @@ struct Setting {
   }
 
   bool AcceptsValue(float value) const noexcept {
+    if (u == &standalone_xefg_high_multiplier_pacing) {
+      return value >= 0.f && value <= static_cast<float>(temporal_backend::standalone_xefg::PacingMode::NVIDIA_DRIVER)
+             && std::floor(value) == value;
+    }
     return u != &xefg_interpolations || ui::independent_fg_panel::IsSelectableXeFGInterpolationCount(value);
   }
 
@@ -32087,6 +32098,9 @@ inline constexpr Setting kSetXeFGInterpolations{
     "NRIndependentXeFGFrames", &xefg_interpolations, 1u, SettingEffect::kNone};
 inline constexpr Setting kSetXeFGPresentPacing{
     presets::XEFG_PRESENT_PACING_KEY, &standalone_xefg_present_pacing, defaults::kStandaloneXeFGPresentPacing, SettingEffect::kNone};
+inline constexpr Setting kSetXeFGHighMultiplierPacing{
+    presets::XEFG_HIGH_MULTIPLIER_PACING_KEY, &standalone_xefg_high_multiplier_pacing,
+    defaults::kStandaloneXeFGHighMultiplierPacing, SettingEffect::kNone};
 inline constexpr Setting kSetXeFGDx11CopyOrder{
     presets::XEFG_DX11_COPY_ORDER_KEY, &standalone_xefg_dx11_copy_order, defaults::kStandaloneXeFGDx11CopyOrder,
     SettingEffect::kNone};
@@ -32712,6 +32726,7 @@ inline constexpr const Setting* kFrameGenerationSettings[] = {
     &kSetIndependentFg, &kSetIndependentDxgiBackend, &kSetPresentFrames,
     &kSetPresentFgSource, &kSetPresentBlockHudless,
     &kSetXeFGInterpolations, &kSetXeFGPresentPacing, &kSetXeFGDx11CopyOrder, &kSetXeFGDisplayQueuePriority, &kSetXeLLOutputFps,
+    &kSetXeFGHighMultiplierPacing,
     &kSetFfxSafetyMargin, &kSetFfxVariance, &kSetFfxHybridSleep, &kSetFfxHybridSpin, &kSetFfxFenceEvent,
 };
 inline constexpr const Setting* kPerformanceSettings[] = {
@@ -34680,18 +34695,46 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         ImGui::TextWrapped("%s", ui::Tr("Pending confirmation"));
       } else if (observed.interpolation_state == IntelSetting::UNSUPPORTED) {
         ImGui::TextWrapped("%s", ui::Tr("The selected multiplier is unsupported on this device."));
-      } else if (observed.interpolation_state == IntelSetting::SDK_REJECTED
-                 || observed.interpolation_state == IntelSetting::RECREATE_REQUIRED) {
+      } else if (observed.interpolation_state == IntelSetting::SDK_REJECTED) {
         ImGui::TextWrapped("%s", ui::Tr("The selected multiplier could not be applied."));
       }
       if (observed.last_sdk_count_valid) {
         ImGui::Text("%s: %u", ui::Tr("Generated frames reported by SDK"), observed.last_sdk_interpolations);
       }
     }
-    ToggleSetting(text, kSetXeFGPresentPacing, "XeSS-FG pacing (experimental)",
-        "Schedules standalone XeSS-FG output in compatible windows. Restart the game after changing this setting.");
-    ImGui::TextWrapped("%s", ui::Tr(
-        "If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game."));
+    using temporal_backend::standalone_xefg::PacingMode;
+    constexpr const char* kPacingModes[] = {"Prefer NVIDIA driver", "Intel SDK", "NVIDIA driver"};
+    constexpr uint32_t kPacingModeValues[] = {
+        static_cast<uint32_t>(PacingMode::DRIVER_PREFERRED),
+        static_cast<uint32_t>(PacingMode::INTEL_SDK),
+        static_cast<uint32_t>(PacingMode::NVIDIA_DRIVER)};
+    if (chosen == 1) {
+      ui::RowLabel("Frame pacing");
+      ImGui::TextUnformatted(ui::Tr("Nexus pacing"));
+    } else {
+      ChoiceSetting(text, kSetXeFGHighMultiplierPacing, "Frame pacing", kPacingModes, nullptr, {}, kPacingModeValues);
+    }
+    ui::RowLabel("Current pacing");
+    const char* current_pacing = ui::XeFGPacingOwnerLabel(temporal_backend::PacingOwner::UNCONFIRMED);
+    const auto pacing_mode = static_cast<PacingMode>(standalone_xefg_high_multiplier_pacing.load(std::memory_order_relaxed));
+    if (intel && actual.owner == panel::Owner::NEXUS_XEFG && intel->settings.requested.interpolations == chosen
+        && (chosen == 1 || intel->settings.requested.pacing_mode == pacing_mode)) {
+      const auto& observed = intel->settings;
+      if (observed.interpolation_state == temporal_backend::standalone_xefg::SettingState::RECREATE_REQUIRED) {
+        current_pacing = "Frame generation needs to be rebuilt for this window.";
+      } else if (chosen > 1 && observed.pacing_unavailable) {
+        current_pacing = "The selected pacing provider is unavailable. Only base frames are displayed.";
+      } else if (observed.applied_interpolations == chosen) {
+        current_pacing = ui::XeFGPacingOwnerLabel(intel->pacing_owner);
+      }
+    }
+    ImGui::TextWrapped("%s", ui::Tr(current_pacing));
+    if (chosen == 1) {
+      ToggleSetting(text, kSetXeFGPresentPacing, "XeSS-FG 2x pacing (experimental)",
+          "Schedules standalone XeSS-FG output in compatible windows. Restart the game after changing this setting.");
+      ImGui::TextWrapped("%s", ui::Tr(
+          "If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game."));
+    }
     const bool pacing_enabled = standalone_xefg_present_pacing.load(std::memory_order_relaxed);
     ImGui::BeginDisabled(!pacing_enabled || chosen != 1);
     ToggleSetting(text, kSetXeFGDx11CopyOrder, "DX11 copy ordering (experimental)", nullptr);
@@ -38575,6 +38618,7 @@ inline void LoadConfiguration() {
   auto saved_ffx_pacing = kDefaultFfxPacing;
   uint32_t saved_xefg_interpolations = 1, saved_xell_output_fps = 0;
   bool saved_xefg_present_pacing = defaults::kStandaloneXeFGPresentPacing;
+  uint32_t saved_xefg_high_multiplier_pacing = defaults::kStandaloneXeFGHighMultiplierPacing;
   bool saved_xefg_dx11_copy_order = defaults::kStandaloneXeFGDx11CopyOrder;
   bool saved_xefg_high_priority_display_queue = defaults::kStandaloneXeFGHighPriorityDisplayQueue;
   bool saved_nvof_temporal_hints = true;
@@ -38730,6 +38774,7 @@ inline void LoadConfiguration() {
   read_temporal_setting(kSetNvofPreset, &saved_nvof_preset);
   read_temporal_setting(kSetXeFGInterpolations, &saved_xefg_interpolations);
   read_temporal_setting(kSetXeFGPresentPacing, &saved_xefg_present_pacing);
+  read_temporal_setting(kSetXeFGHighMultiplierPacing, &saved_xefg_high_multiplier_pacing);
   read_temporal_setting(kSetXeFGDx11CopyOrder, &saved_xefg_dx11_copy_order);
   read_temporal_setting(kSetXeFGDisplayQueuePriority, &saved_xefg_high_priority_display_queue);
   read_temporal_setting(kSetXeLLOutputFps, &saved_xell_output_fps);
@@ -39638,6 +39683,7 @@ inline void LoadConfiguration() {
   nvof_temporal_hints = saved_nvof_temporal_hints;
   xefg_interpolations = ui::independent_fg_panel::NormalizeSavedXeFGInterpolationCount(saved_xefg_interpolations);
   standalone_xefg_present_pacing.store(saved_xefg_present_pacing, std::memory_order_relaxed);
+  standalone_xefg_high_multiplier_pacing.store(saved_xefg_high_multiplier_pacing, std::memory_order_relaxed);
   standalone_xefg_dx11_copy_order.store(saved_xefg_dx11_copy_order, std::memory_order_relaxed);
   standalone_xefg_high_priority_display_queue.store(saved_xefg_high_priority_display_queue, std::memory_order_relaxed);
   xell_output_fps = std::min(saved_xell_output_fps, 1'000'000u);

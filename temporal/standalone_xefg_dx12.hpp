@@ -26,6 +26,7 @@
 
 #include "../temporal_depth_policy.hpp"
 #include "../temporal_fg_api.hpp"
+#include "../temporal_xefg_pacing_api.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "dev_xefg_stage_timing.hpp"
 #endif
@@ -198,6 +199,7 @@ struct Runtime {
 struct Settings {
   uint32_t interpolations = 1;
   uint32_t xell_minimum_interval_us = 0;
+  PacingMode pacing_mode = PacingMode::DRIVER_PREFERRED;
 };
 
 enum class SettingState : uint8_t {
@@ -228,6 +230,7 @@ struct SettingsStatus {
   bool xell_limiter_available = false;
   SettingState xell_state = SettingState::NOT_APPLIED;
   xell_result_t xell_result = XELL_RESULT_ERROR_UNINITIALIZED;
+  bool pacing_unavailable = false;
 
   bool CanUseManagedReceiver() const noexcept {
     return applied_interpolations != 0 && applied_interpolations <= initialized_max_interpolations
@@ -864,6 +867,7 @@ class Window {
         return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
       }
       if (!BindNativeController(info.window)) return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+      direct_controller_->SetPacingMode(info.settings.pacing_mode, settings_.status.applied_interpolations);
       native_window_ = info.window;
     }
     if (auto* presenter = StagedPresenter(); presenter != nullptr) {
@@ -973,8 +977,9 @@ class Window {
   xefg_swapchain_result_t SetInterpolationCount(uint32_t count) {
     std::unique_lock lock(mutex_);
     if (context_ == nullptr || retiring_) return XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
-    ApplySettingsLocked({.interpolations = count,
-                         .xell_minimum_interval_us = settings_.status.requested.xell_minimum_interval_us});
+    auto requested = settings_.status.requested;
+    requested.interpolations = count;
+    ApplySettingsLocked(requested);
     return settings_.status.interpolation_result;
   }
 
@@ -1002,6 +1007,16 @@ class Window {
     std::unique_lock lock(mutex_);
     Frame frame = source_frame;
     if (native_retiring_) frame.enabled = false;
+    const auto& selection = settings_.status;
+    const auto admission = ResolvePacingAdmission(selection.requested.pacing_mode, selection.applied_interpolations);
+    // An SDK batch that has already started keeps its writer through B.
+    // Enforce an explicit queue choice before enabling the next source.
+    const auto driver_block = (admission == PacingAdmission::REQUIRE_DRIVER && direct_controller_ != nullptr
+        ? direct_controller_->StrictPacingBlock() : std::nullopt);
+    settings_.status.pacing_unavailable = StrictPacingSourceBlock(selection.requested.pacing_mode,
+        selection.applied_interpolations, direct_controller_ != nullptr, driver_block).has_value()
+        || (admission == PacingAdmission::INTEL_SDK && StagedPresenter() != nullptr);
+    if (settings_.status.pacing_unavailable) frame.enabled = false;
     Receipt prepared{.present_id = frame.present_id, .source_epoch = frame.source_epoch,
                      .source_sequence = frame.source_sequence, .color_version = frame.color_version};
     const auto finish = [&](HRESULT hr, xefg_swapchain_result_t result) {
@@ -2080,6 +2095,11 @@ class Window {
   void ApplySettingsLocked(const Settings& requested) {
     const auto applied = settings_.status.applied_interpolations;
     const bool between_frames = !prepared_ && !resizing_ && !retiring_;
+    if (between_frames && settings_.status.requested.pacing_mode != requested.pacing_mode) {
+      settings_.status.requested.pacing_mode = requested.pacing_mode;
+      settings_.status.pacing_unavailable = false;
+      direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
+    }
     if (UsesNativeOutput() && between_frames && settings_.status.requested.interpolations != requested.interpolations) {
       direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
       if (direct_controller_ != nullptr) direct_controller_->SetEligible(false);
@@ -2090,6 +2110,9 @@ class Window {
     const bool between_output_groups = applied == requested.interpolations || receiver == nullptr
         || !receiver->HasUnsettledOutputRange();
     settings_.ApplyInterpolation(*runtime_, context_, requested.interpolations, between_frames && between_output_groups);
+    if (between_frames && direct_controller_ != nullptr) {
+      direct_controller_->SetPacingMode(requested.pacing_mode, settings_.status.applied_interpolations);
+    }
     settings_.ApplyXeLL(*runtime_, latency_, requested.xell_minimum_interval_us, between_frames,
                         quiesce_xell_gpu_, xell_context_);
     if (settings_.status.applied_interpolations != applied) {

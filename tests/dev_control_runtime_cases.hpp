@@ -522,6 +522,31 @@
             && runtime::history_reset_epoch.load() == history,
         "round-tripping the FG request preserves the NR history");
   }
+  {
+    const auto& count = runtime::kSetXeFGInterpolations;
+    const auto& pacing = runtime::kSetXeFGHighMultiplierPacing;
+    const auto saved_count = static_cast<uint32_t>(count.Get());
+    const auto saved_pacing = static_cast<uint32_t>(pacing.Get());
+    for (uint32_t requested : {2u, 1u, 3u}) {
+      const auto reply = set(count.key, requested);
+      check(reply["ok"] && reply["state"]["settings"][count.key] == requested
+                && !reply["state"]["settings"].contains(pacing.key)
+                && runtime::RequestedStandaloneXeFGSettings().interpolations == requested,
+            "the XeFG live command uses the player's multiplier setting");
+    }
+    check(set(count.key, 4u)["reason"] == "invalid_value" && set(count.key, 5u)["reason"] == "invalid_value"
+              && count.Get() == 3.f,
+          "disabled XeFG multipliers cannot be selected through DEV");
+    for (uint32_t mode : {2u, 1u, 0u}) {
+      const auto reply = set(pacing.key, mode);
+      check(reply["ok"] && reply["state"]["settings"][pacing.key] == mode
+                && !reply["state"]["settings"].contains(count.key) && pacing.Get() == mode,
+            "the live queue command commits the same preference as the FG page");
+    }
+    check(set(pacing.key, 3u)["reason"] == "invalid_value" && set(pacing.key, saved_pacing)["ok"]
+              && set(count.key, saved_count)["ok"],
+          "invalid queue preferences leave settings recoverable");
+  }
   check(set("NRHookPoint", 3)["reason"] == "invalid_value", "invalid hook is rejected before mutation");
   check(set("NeuralUplift", 1)["reason"] == "invalid_value", "booleans require JSON booleans");
   check(set("NRPasses", 0)["reason"] == "invalid_value", "zero pass count is rejected");
@@ -958,6 +983,31 @@
         "maximum gateway counters, the complete existing trace and its original receipt fit the unchanged pipe limit");
     std::printf("Native gateway summary bytes=%zu; full status plus receipt bytes=%zu\n",
         native_evaluate.dump().size(), maximum.dump().size());
+    for (const auto* setting : {&runtime::kSetXeFGInterpolations, &runtime::kSetXeFGHighMultiplierPacing}) {
+      const auto value = runtime::preset_ui::ReadSetting(setting->key);
+      const Json set_request{{"id", std::string("maximum-status-") + setting->key},
+          {"op", "set"}, {"key", setting->key}, {"value", value}};
+      const auto receipt = control::Execute(set_request);
+      const auto status = control::Execute({{"id", "maximum-xefg-status"}, {"op", "status"}, {"query_id", set_request["id"]}});
+      const auto& settings = status["state"]["settings"];
+      const auto& observation = status["state"]["edit_reuse"]["fg_observation"];
+      const auto event_size = observation["events"].size();
+      const auto bytes = status.dump().size();
+      std::printf("Maximum status plus %s receipt bytes=%zu; events=%zu\n", setting->key, bytes, event_size);
+      check(receipt["ok"] && receipt["state"]["settings"][setting->key] == value && status["receipt"] == receipt
+                && !settings.contains(runtime::kSetXeFGInterpolations.key)
+                && !settings.contains(runtime::kSetXeFGHighMultiplierPacing.key)
+                && observation["event_count"] == 64
+                && (event_size == serialized_events
+                    || (event_size == 0 && observation.value("events_in_status_without_receipt", false)))
+                && bytes < renodx::addons::dlss5::dev_control_pipe::internal::MAX_FRAME_BYTES,
+            "a maximum status query fits with the requested XeFG setting and identifies any separate trace");
+    }
+    const auto plain = control::Execute({{"id", "maximum-xefg-plain"}, {"op", "status"}});
+    check(plain["receipt"].is_null()
+              && plain["state"]["edit_reuse"]["fg_observation"]["events"].size() == serialized_events
+              && plain.dump().size() < renodx::addons::dlss5::dev_control_pipe::internal::MAX_FRAME_BYTES,
+          "plain status still returns the complete trace after XeFG receipt queries");
     const auto saved_marker = runtime::fg_output_marker_window;
     runtime::fg_output_marker_window = {.binding = {.source = UINTPTR_MAX, .source_generation = UINT64_MAX,
         .provider = UINT64_MAX, .context = UINTPTR_MAX, .environment_generation = UINT64_MAX},
