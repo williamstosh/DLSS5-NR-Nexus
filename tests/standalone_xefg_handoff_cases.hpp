@@ -119,6 +119,7 @@ struct Fixture : cases::Mock {
   std::atomic_bool inject_old_wait{true};
   std::atomic_bool old_wait_enqueued{false};
   std::atomic_uint32_t presented{0}, creations{0}, initializations{0}, requested{1};
+  sdk::PacingMode requested_pacing = sdk::PacingMode::DRIVER_PREFERRED;
   std::optional<UINT> readback_max_interpolations;
   std::atomic_uint32_t context_creations{0};
   unsigned native_queue_requests = 0;
@@ -631,11 +632,11 @@ struct Fixture : cases::Mock {
     return fixture.proxy.Give(reinterpret_cast<void**>(out));
   }
   static bool Select(void* context) noexcept {
-    return adapter::SelectBase(context, {.interpolations = active->requested.load()});
+    return adapter::SelectBase(context, {.interpolations = active->requested.load(), .pacing_mode = active->requested_pacing});
   }
   static bool SelectWithFlags(void* context, UINT flags) noexcept {
     auto& fixture = *active;
-    const sdk::Settings requested{.interpolations = fixture.requested.load()};
+    const sdk::Settings requested{.interpolations = fixture.requested.load(), .pacing_mode = fixture.requested_pacing};
     if (!fixture.watch_tail_boundary.exchange(false)) return adapter::SelectBase(context, requested, flags);
     const auto entry = std::chrono::steady_clock::now();
     fixture.tail_boundary_flags = flags;
@@ -651,7 +652,7 @@ struct Fixture : cases::Mock {
           inputs->camera.available = true;
           inputs->motion.state = D3D12_RESOURCE_STATE_COMMON;
           inputs->depth.state = D3D12_RESOURCE_STATE_COMMON;
-         }, .settings = {.interpolations = requested},
+         }, .settings = {.interpolations = requested, .pacing_mode = active->requested_pacing},
          .native_application_queue = +[](ID3D12CommandQueue* queue) noexcept {
            ++active->native_queue_requests;
            return queue;

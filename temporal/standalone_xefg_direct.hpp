@@ -368,10 +368,11 @@ class Controller {
  public:
   explicit Controller(uintptr_t image) noexcept : image_(image) {}
 
-  bool Bind(void* handle, HWND window, IDXGISwapChain4* factory_chain, ID3D12CommandQueue* factory_queue) {
+  bool Bind(void* handle, HWND window, IDXGISwapChain4* factory_chain, ID3D12CommandQueue* factory_queue,
+            IDXGISwapChain4* relay_receiver = nullptr, ID3D12CommandQueue* display_queue = nullptr) {
     using internal::Read;
     if (handle == nullptr || window == nullptr || factory_chain == nullptr || factory_queue == nullptr
-        || context_.handle != 0) return false;
+        || (relay_receiver == nullptr) != (display_queue == nullptr) || context_.handle != 0) return false;
     context_.handle = reinterpret_cast<uintptr_t>(handle);
     uintptr_t table = 0;
     uintptr_t getter = 0;
@@ -382,15 +383,24 @@ class Controller {
         || !Read(context_.chain + 0x30, &context_.native) || !Read(context_.chain + 0x28, &context_.queue)
         || !Read(context_.presenter, &context_.device) || !Live(context_.presenter)) return false;
 
+    auto* const sdk_chain = (relay_receiver == nullptr ? factory_chain : relay_receiver);
     if (!internal::SameComObject(reinterpret_cast<ID3D12CommandQueue*>(context_.queue), factory_queue)
-        || !internal::SameComObject(reinterpret_cast<IDXGISwapChain1*>(context_.native), factory_chain)
+        || !internal::SameComObject(reinterpret_cast<IDXGISwapChain1*>(context_.native), sdk_chain)
         || factory_queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT
         || FAILED(factory_queue->GetDevice(IID_PPV_ARGS(&device_)))
         || !internal::SameComObject(reinterpret_cast<ID3D12Device*>(context_.device), device_.Get())) return false;
+    if (relay_receiver != nullptr) {
+      ComPtr<ID3D12Device> display_device;
+      if (internal::SameComObject(relay_receiver, factory_chain) || internal::SameComObject(display_queue, factory_queue)
+          || display_queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT
+          || FAILED(display_queue->GetDevice(IID_PPV_ARGS(&display_device)))
+          || !internal::SameComObject(display_device.Get(), device_.Get())) return false;
+    }
     HWND actual = nullptr;
     if (FAILED(factory_chain->GetHwnd(&actual)) || actual != window) return false;
     chain_ = factory_chain;
-    queue_ = factory_queue;
+    queue_ = (display_queue == nullptr ? factory_queue : display_queue);
+    relay_receiver_ = relay_receiver;
     luid_ = device_->GetAdapterLuid();
     if (!gate_.Initialize(device_.Get(), queue_.Get())) return false;
     bound_ = true;
@@ -406,12 +416,19 @@ class Controller {
     return reinterpret_cast<uintptr_t>(presenter) == context_.presenter;
   }
 
+  const IDXGISwapChain4* RelayReceiver() const noexcept { return relay_receiver_; }
+
+  PacingOwner ReadRelayOwner() const noexcept {
+    std::shared_lock lock(mutex_);
+    return relay_owner_;
+  }
+
   // The window applies settings between application sources on this output.
-  void SetPacingMode(PacingMode mode, uint32_t interpolations) noexcept {
+  bool SetPacingMode(PacingMode mode, uint32_t interpolations) noexcept {
     std::unique_lock lock(mutex_);
-    if (pacing_selection_.Select(mode, interpolations)) {
-      ResetLocked();
-    }
+    if (!pacing_selection_.Select(mode, interpolations)) return false;
+    ResetLocked();
+    return true;
   }
 
   std::optional<PacingAttempt> StrictPacingBlock() const noexcept {
@@ -471,6 +488,7 @@ class Controller {
         retired_ = true;
         eligible_ = false;
         application_source_ = {};
+        relay_owner_ = PacingOwner::UNCONFIRMED;
         ClearClock();
         batch_.reset();
       }
@@ -531,16 +549,10 @@ class Controller {
         source_handoffs_.Invalidate();
       }
       if (try_driver) {
-        Metering metering;
-        try {
-          metering = TryMeter(arrival, source);
-        } catch (...) {
-          ReturnToSdk();
-        }
-        batch_->pacing.gate = metering.gate;
-        pacing_selection_.RecordAttempt(metering.attempt);
-        if (claimed) {
-          application_source_.attempt = metering.attempt;
+        if (relay_receiver_ != nullptr) {
+          batch_->relay_meter = source;
+        } else {
+          MeterFirst(source, claimed, call.sync, call.flags);
         }
       } else if (claimed && admission == PacingAdmission::REQUIRE_DRIVER && strict_block) {
         application_source_.attempt = *strict_block;
@@ -568,6 +580,20 @@ class Controller {
     return {};
   }
 
+  void BeforeRelayPresent(const internal::Submission& submitted, UINT sync, UINT flags) noexcept {
+    if (submitted.role != internal::Role::FIRST) return;
+    std::unique_lock lock(mutex_);
+    if (!batch_ || submitted.generation != generation_ || submitted.batch != batch_->id) return;
+    if (const auto source = std::exchange(batch_->relay_meter, std::nullopt); source.has_value()) {
+      const bool claimed = application_source_.claimed && application_source_.thread == GetCurrentThreadId();
+      MeterFirst(*source, claimed, sync, flags);
+    } else if (reset_failed_) {
+      // Retry a refused mode-change reset before the first SDK-paced flip.
+      ResetDriver();
+    }
+    batch_->pacing.reset_pending = reset_failed_;
+  }
+
   void After(const internal::Submission& submitted, int64_t returned, HRESULT result) noexcept {
     using internal::Role;
     if (submitted.role == Role::UNKNOWN) return;
@@ -575,6 +601,9 @@ class Controller {
     if (!batch_ || submitted.generation != generation_ || submitted.batch != batch_->id) return;
     if (submitted.role == Role::FIRST) {
       const auto owner = batch_->pacing.OnFirstPresent(result == S_OK);
+      if (owner && relay_receiver_ != nullptr) {
+        relay_owner_ = *owner;
+      }
       if (owner && application_source_.claimed && application_source_.thread == GetCurrentThreadId()) {
         application_source_.owner = owner;
         if (*owner == PacingOwner::NVIDIA_DRIVER) {
@@ -633,6 +662,7 @@ class Controller {
     int64_t first_qpc;
     uint32_t next = 1;
     BatchPacing pacing{};
+    std::optional<SourceHandoff> relay_meter;
   };
 
   struct ApplicationSource {
@@ -706,11 +736,24 @@ class Controller {
     return static_cast<uint32_t>(count);
   }
 
-  Metering TryMeter(int64_t arrival, const SourceHandoff& source) {
+  void MeterFirst(const SourceHandoff& source, bool claimed, UINT sync, UINT flags) noexcept {
+    Metering metering;
+    try {
+      metering = TryMeter(batch_->first_qpc, source, sync, flags);
+    } catch (...) {
+      ReturnToSdk();
+    }
+    batch_->pacing.gate = metering.gate;
+    pacing_selection_.RecordAttempt(metering.attempt);
+    if (claimed) {
+      application_source_.attempt = metering.attempt;
+    }
+  }
+
+  Metering TryMeter(int64_t arrival, const SourceHandoff& source, UINT sync, UINT flags) {
     using internal::Frequency;
     DXGI_SWAP_CHAIN_DESC1 description{};
-    const bool can_meter = batch_->count > 2 && batch_->sync == 0
-        && (batch_->flags & ~UINT{DXGI_PRESENT_ALLOW_TEARING}) == 0
+    const bool can_meter = batch_->count > 2 && sync == 0 && (flags & ~UINT{DXGI_PRESENT_ALLOW_TEARING}) == 0
         && SUCCEEDED(chain_->GetDesc1(&description)) && description.BufferCount >= 2;
     const auto frequency = Frequency();
     const auto sample = arrival - last_first_;
@@ -791,6 +834,7 @@ class Controller {
   void ResetLocked() noexcept {
     RejectLocked();
     application_source_ = {};
+    relay_owner_ = PacingOwner::UNCONFIRMED;
     eligible_ = false;
     ++generation_;
   }
@@ -798,6 +842,7 @@ class Controller {
   mutable std::shared_mutex mutex_;
   const uintptr_t image_;
   Context context_;
+  const IDXGISwapChain4* relay_receiver_ = nullptr;  // Borrowed from the Window through controller retirement.
   ComPtr<IDXGISwapChain4> chain_;
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> queue_;
@@ -815,6 +860,7 @@ class Controller {
   int64_t period_ = 0;
   uint32_t last_count_ = 0;
   PacingSelection pacing_selection_;
+  PacingOwner relay_owner_ = PacingOwner::UNCONFIRMED;
   bool bound_ = false;  // Immutable once published.
   bool eligible_ = false;
   bool retired_ = false;
@@ -835,6 +881,19 @@ inline NativePace original_pace = nullptr;
 // A failed drain must keep the published owner alive even at process exit.
 inline auto& current_controller = *new std::atomic<std::shared_ptr<Controller>>{};
 
+struct RelayPresentScope {
+  RelayPresentScope(Controller* owner, Submission submission) noexcept
+      : owner(owner), submission(submission), previous(std::exchange(active, this)) {}
+
+  ~RelayPresentScope() { active = previous; }
+
+  static inline thread_local RelayPresentScope* active = nullptr;
+  Controller* const owner;
+  const Submission submission;
+  RelayPresentScope* const previous;
+  bool submitted_to_dxgi = false;
+};
+
 __declspec(noinline) inline HRESULT HookPresent(void* presenter, UINT sync, UINT flags, uint64_t frame,
                                                 const DXGI_PRESENT_PARAMETERS* parameters,
                                                 ID3D12Resource* const* resource, bool generated) {
@@ -853,11 +912,14 @@ __declspec(noinline) inline HRESULT HookPresent(void* presenter, UINT sync, UINT
       owner->Reset();
     }
   }
+  auto* const relay_owner = (owned && owner->RelayReceiver() != nullptr ? owner.get() : nullptr);
+  RelayPresentScope relay_scope(relay_owner, submitted);
   SetLastError(incoming_error);
   const auto result = original_present(presenter, sync, flags, frame, parameters, resource, generated);
   const auto outgoing_error = GetLastError();
-  if (submitted.role != Role::UNKNOWN) {
-    owner->After(submitted, Qpc(), result);
+  if (submitted.role != Role::UNKNOWN && !relay_scope.submitted_to_dxgi) {
+    // A relay callback can return without copying or reaching physical DXGI.
+    owner->After(submitted, Qpc(), relay_owner == nullptr ? result : E_UNEXPECTED);
   }
   SetLastError(outgoing_error);
   return result;
@@ -905,6 +967,23 @@ inline bool VerifySites(HMODULE image) noexcept {
 }
 
 }  // namespace internal
+
+template <typename Present>
+HRESULT PresentRelay(IDXGISwapChain4* receiver, UINT sync, UINT flags, Present&& present) noexcept {
+  auto* const scope = internal::RelayPresentScope::active;
+  if (scope == nullptr || scope->owner == nullptr || scope->submitted_to_dxgi
+      || scope->submission.role == internal::Role::UNKNOWN || scope->owner->RelayReceiver() != receiver) return present();
+
+  scope->submitted_to_dxgi = true;
+  const auto incoming_error = GetLastError();
+  scope->owner->BeforeRelayPresent(scope->submission, sync, flags);
+  SetLastError(incoming_error);
+  const auto result = present();
+  const auto outgoing_error = GetLastError();
+  scope->owner->After(scope->submission, Qpc(), result);
+  SetLastError(outgoing_error);
+  return result;
+}
 
 // Call on the loader's exclusively admitted, compatibility-verified image
 // before creating its first context. Detach after the context and proxy exit.

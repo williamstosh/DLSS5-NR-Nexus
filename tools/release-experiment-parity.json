@@ -317,9 +317,10 @@
         {
           "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^PASS standalone XeFG bounded output pacing policy$",
-          "scenarios": ["bounded-output-cadence", "confirmed-multiplier-reception", "snapshot-deadline", "early-guide-ownership", "sdk-native-first-submit", "first-gate-readiness", "sdk-native-writer", "sdk-native-admission", "sdk-native-gate-retire", "legacy-pair-pacing-attribution", "sdk-native-frontend-resize", "hot-profile-return", "sdk-native-queue-relay", "full-size-guides-after-retry"],
+          "scenarios": ["bounded-output-cadence", "confirmed-multiplier-reception", "snapshot-deadline", "early-guide-ownership", "sdk-native-first-submit", "first-gate-readiness", "sdk-native-writer", "sdk-native-admission", "sdk-native-gate-retire", "legacy-pair-pacing-attribution", "sdk-native-frontend-resize", "hot-profile-return", "sdk-native-queue-relay", "full-size-guides-after-retry", "five-state-hot-selection"],
           "expect": {
             "bounded-output-cadence": "^PASS standalone XeFG bounded output pacing policy$",
+            "five-state-hot-selection": "^PASS standalone XeFG five-state directed selections \\(20\\) evidence=WARP\\+MOCK$",
             "confirmed-multiplier-reception": "^PASS staged DX12 3x and 4x paced reception evidence=WARP\\+MOCK$",
             "snapshot-deadline": "^PASS staged DX12 snapshot deadline evidence=WARP\\+MOCK$",
             "early-guide-ownership": "^PASS staged DX12 early guide ownership evidence=WARP\\+MOCK$",

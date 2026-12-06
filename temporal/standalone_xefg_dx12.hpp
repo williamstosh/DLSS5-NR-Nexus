@@ -231,6 +231,7 @@ struct SettingsStatus {
   SettingState xell_state = SettingState::NOT_APPLIED;
   xell_result_t xell_result = XELL_RESULT_ERROR_UNINITIALIZED;
   bool pacing_unavailable = false;
+  PacingAttempt pacing_attempt = PacingAttempt::NOT_ATTEMPTED;
 
   bool CanUseManagedReceiver() const noexcept {
     return applied_interpolations != 0 && applied_interpolations <= initialized_max_interpolations
@@ -930,10 +931,7 @@ class Window {
       if (settings_.status.applied_interpolations != info.settings.interpolations) {
         return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
       }
-      if (RelayPresenter() == nullptr) {
-        if (!BindNativeController(info.window)) return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
-        direct_controller_->SetPacingMode(info.settings.pacing_mode, settings_.status.applied_interpolations);
-      }
+      if (!BindNativeController(info.window) && RelayPresenter() == nullptr) return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
       native_window_ = info.window;
     }
     if (auto* presenter = StagedPresenter(); presenter != nullptr) {
@@ -1001,11 +999,10 @@ class Window {
       relay_outputs_.ResetOwner();
       if (auto* relay = RelayPresenter(); relay != nullptr) {
         const auto submitted = relay->SubmittedSequence();
-        if (!retiring_) {
-          if (relay_outputs_.HasPendingOutput(submitted)) return false;
-          if (relay_outputs_.MatchesCompleteOutput(submitted)) {
-            return relay->TryHandoffToWriter(replacement, *physical_output_, submitted);
-          }
+        if (!retiring_ && relay_outputs_.HasPendingOutput(submitted)) return false;
+        if (direct_controller_ != nullptr && !direct_controller_->TryQuiesce()) return false;
+        if (!retiring_ && relay_outputs_.MatchesCompleteOutput(submitted)) {
+          return relay->TryHandoffToWriter(replacement, *physical_output_, submitted);
         }
         // No exact output count. Keep accepting old callbacks until Intel
         // releases the proxy. Only that lifetime boundary can end this lease.
@@ -1084,7 +1081,9 @@ class Window {
 
   PacingOwner ReadPacingOwner() const noexcept {
     std::shared_lock lock(mutex_);
+    if (retiring_ || native_retiring_) return PacingOwner::UNCONFIRMED;
     if (const auto* relay = RelayPresenter(); relay != nullptr) {
+      if (direct_controller_ != nullptr) return direct_controller_->ReadRelayOwner();
       return relay_outputs_.ReadOwner(relay->SubmittedSequence());
     }
     if (UsesNativeOutput()) return direct_pacing_owner_;
@@ -1097,15 +1096,22 @@ class Window {
     Frame frame = source_frame;
     if (native_retiring_) frame.enabled = false;
     const auto& selection = settings_.status;
-    const auto admission = ResolvePacingAdmission(selection.requested.pacing_mode, selection.applied_interpolations);
-    // An SDK batch that has already started keeps its writer through B.
-    // Enforce an explicit queue choice before enabling the next source.
+    const auto admission = ResolvePacingAdmission(selection.requested.pacing_mode, selection.requested.interpolations);
+    // An already-started SDK batch keeps its writer through B. This
+    // admission applies only to the next source before enabling generation.
     const auto driver_block = (admission == PacingAdmission::REQUIRE_DRIVER && direct_controller_ != nullptr
         ? direct_controller_->StrictPacingBlock() : std::nullopt);
-    settings_.status.pacing_unavailable = StrictPacingSourceBlock(selection.requested.pacing_mode,
-        selection.applied_interpolations, direct_controller_ != nullptr, driver_block).has_value()
+    const auto refusal = StrictPacingSourceBlock(selection.requested.pacing_mode, selection.requested.interpolations,
+        direct_controller_ != nullptr && selection.xell_minimum_interval_us == 0, driver_block);
+    const bool was_unavailable = settings_.status.pacing_unavailable;
+    settings_.status.pacing_unavailable = refusal.has_value()
         || (admission == PacingAdmission::INTEL_SDK && StagedPresenter() != nullptr);
-    if (settings_.status.pacing_unavailable) frame.enabled = false;
+    if (settings_.status.pacing_unavailable) {
+      settings_.status.pacing_attempt = refusal.value_or(PacingAttempt::NOT_ATTEMPTED);
+      frame.enabled = false;
+    } else if (was_unavailable) {
+      settings_.status.pacing_attempt = PacingAttempt::NOT_ATTEMPTED;
+    }
     Receipt prepared{.present_id = frame.present_id, .source_epoch = frame.source_epoch,
                      .source_sequence = frame.source_sequence, .color_version = frame.color_version};
     const auto finish = [&](HRESULT hr, xefg_swapchain_result_t result) {
@@ -1702,8 +1708,13 @@ class Window {
     current_.present_result = (parameters == nullptr ? swapchain_->Present(interval, flags)
                                                      : swapchain_->Present1(interval, flags, parameters));
     if (direct_controller_ != nullptr) {
-      if (const auto owner = direct_controller_->EndApplicationSource(current_.present_result); owner.has_value()) {
+      PacingAttempt attempt = PacingAttempt::NOT_ATTEMPTED;
+      if (const auto owner = direct_controller_->EndApplicationSource(current_.present_result, &attempt); owner.has_value()) {
         direct_pacing_owner_ = *owner;
+      }
+      if (attempt != PacingAttempt::NOT_ATTEMPTED) {
+        settings_.status.pacing_attempt = attempt;
+        settings_.status.pacing_unavailable = direct_controller_->StrictPacingBlock().has_value();
       }
     }
     if (output_timing_ != nullptr) {
@@ -1948,13 +1959,15 @@ class Window {
       presenter->StopReceivingOutputs();
     }
     prepared_ = false;
-    if (UsesNativeOutput() && RelayPresenter() == nullptr) {
+    if (UsesNativeOutput()) {
       direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
       if (direct_controller_ != nullptr && !direct_controller_->Quiesce()) {
         return XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
       }
-      auto submission = physical_output_->LockSubmission();
-      physical_output_->ChangeWriter(this, nullptr);
+      if (RelayPresenter() == nullptr) {
+        auto submission = physical_output_->LockSubmission();
+        physical_output_->ChangeWriter(this, nullptr);
+      }
     }
     const auto drain = Drain();
     if (FAILED(drain) && SUCCEEDED(device_->GetDeviceRemovedReason())) {
@@ -2024,9 +2037,14 @@ class Window {
   bool BindNativeController(HWND window) noexcept {
     try {
       auto controller = std::make_shared<sdk_direct::Controller>(reinterpret_cast<uintptr_t>(runtime_->frame_generation));
-      if (!controller->Bind(context_, window, physical_output_->Chain(), direct_factory_->NativeProducer())
+      auto* const relay = RelayPresenter();
+      auto* const display = (relay == nullptr ? nullptr : physical_output_->DisplayQueue());
+      if (!controller->Bind(context_, window, physical_output_->Chain(), direct_factory_->NativeProducer(), relay, display)
           || !sdk_direct::Publish(controller)) return false;
+      controller->SetPacingMode(settings_.status.requested.pacing_mode, settings_.status.requested.interpolations);
       direct_controller_ = std::move(controller);
+      settings_.status.pacing_unavailable = false;
+      settings_.status.pacing_attempt = PacingAttempt::NOT_ATTEMPTED;
       return true;
     } catch (const std::bad_alloc&) {
       return false;
@@ -2207,23 +2225,22 @@ class Window {
         || settings_.status.requested.pacing_mode != requested.pacing_mode)) {
       relay_outputs_.ResetOwner();
     }
-    if (between_frames && settings_.status.requested.pacing_mode != requested.pacing_mode) {
-      settings_.status.requested.pacing_mode = requested.pacing_mode;
-      settings_.status.pacing_unavailable = false;
-      direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
-    }
-    if (UsesNativeOutput() && between_frames && settings_.status.requested.interpolations != requested.interpolations) {
-      direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
-      if (direct_controller_ != nullptr) direct_controller_->SetEligible(false);
-    }
+    const bool mode_changed = settings_.status.requested.pacing_mode != requested.pacing_mode;
     auto* const receiver = (settings_.status.managed_receiver_interpolations != 0 ? StagedPresenter() : nullptr);
     // Prior callbacks must already own snapshots before their SDK count can
     // change. Their copies and B acknowledgements remain ordered on this writer.
     const bool between_output_groups = applied == requested.interpolations || receiver == nullptr
         || !receiver->HasUnsettledOutputRange();
     settings_.ApplyInterpolation(*runtime_, context_, requested.interpolations, between_frames && between_output_groups);
-    if (between_frames && direct_controller_ != nullptr) {
-      direct_controller_->SetPacingMode(requested.pacing_mode, settings_.status.applied_interpolations);
+    if (between_frames) {
+      settings_.status.requested.pacing_mode = requested.pacing_mode;
+      const bool controller_changed = direct_controller_ != nullptr
+          && direct_controller_->SetPacingMode(requested.pacing_mode, settings_.status.applied_interpolations);
+      if (mode_changed || controller_changed || settings_.status.applied_interpolations != applied) {
+        settings_.status.pacing_unavailable = false;
+        settings_.status.pacing_attempt = PacingAttempt::NOT_ATTEMPTED;
+        direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
+      }
     }
     settings_.ApplyXeLL(*runtime_, latency_, requested.xell_minimum_interval_us, between_frames,
                         quiesce_xell_gpu_, xell_context_);

@@ -10,6 +10,7 @@
 #include "standalone_xefg_direct_cases.hpp"
 #include "standalone_xefg_relay_lifetime_cases.hpp"
 #include "standalone_xefg_sdk_relay_cases.hpp"
+#include "standalone_xefg_selection_cases.hpp"
 
 int main() {
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -56,6 +57,9 @@ int main() {
   standalone_xefg_sdk_relay_cases::Run(check);
   if (failures == relay_begin) {
     std::cout << "PASS SDK queue relay retains one writer and forwards DXGI results evidence=WARP+MOCK\n";
+  }
+  if (standalone_xefg_selection_cases::Run(check)) {
+    std::cout << "PASS standalone XeFG five-state directed selections (20) evidence=WARP+MOCK\n";
   }
   const bool handoff = standalone_xefg_handoff_cases::Run() == 0;
   check(handoff, "staged DX12 FG handoff under a held old fence");

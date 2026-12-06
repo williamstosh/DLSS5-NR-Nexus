@@ -314,6 +314,7 @@ inline bool ActivateHostBaseLocked(Owner& owner, bool pending_retry = false) noe
   auto& handoff = *owner.handoff;
   if (!owner.window->TryHandoffTo(handoff.base.Get(), pending_retry ? &handoff.retry_base : nullptr)) return false;
   handoff.base_active = true;
+  handoff.native_resize = false;
   handoff.replacement = std::move(owner.window);
   owner.diagnostics.settings = {.requested = owner.diagnostics.settings.requested};
   owner.diagnostics.submission = {};
@@ -589,8 +590,10 @@ inline bool SelectBase(void* context, const sdk::Settings& requested, UINT flags
       const bool changes_compatibility = handoff.reload_compatibility
           && requested.interpolations != current.requested.interpolations
           && NeedsCompatibilityReload(&runtime, requested.interpolations);
+      const bool changes_route_request = requested.interpolations != current.requested.interpolations
+          || requested.pacing_mode != current.requested.pacing_mode;
       const bool changes_native_output = native_output ? requested.interpolations <= 1
-          : requested.interpolations != current.requested.interpolations && handoff.native_application_queue != nullptr
+          : changes_route_request && handoff.native_application_queue != nullptr
               && runtime.SupportsStagedMultiframe(requested.interpolations);
       const bool changes_receiver = !native_output && requested.interpolations != current.applied_interpolations
           && requested.interpolations <= current.device_max_interpolations
@@ -621,7 +624,9 @@ inline bool SelectBase(void* context, const sdk::Settings& requested, UINT flags
     if (handoff.worker.joinable()) handoff.worker.join();
     const bool requested_count_matches = requested.interpolations == handoff.setup.settings.interpolations;
     if (handoff.result >= 0 && requested_count_matches) {
-      const auto selection = handoff.replacement->ReadSettings();
+      // A preference can change while the replacement builds the same count.
+      // Apply it before that window gains the physical writer.
+      const auto selection = handoff.replacement->ApplySettings(requested);
       if ((handoff.replacement->UsesNativeOutput() || handoff.replacement->StagedPresenter() != nullptr)
           && selection.requested.interpolations == requested.interpolations
           && selection.applied_interpolations == requested.interpolations
@@ -643,9 +648,14 @@ inline bool SelectBase(void* context, const sdk::Settings& requested, UINT flags
       owner.diagnostics.retirement_result = handoff.result;
       owner.diagnostics.settings.interpolation_state = sdk::SettingState::SDK_REJECTED;
       owner.diagnostics.settings.interpolation_result = handoff.result;
-      const bool released = handoff.result == XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE
-          && handoff.replacement->ProxyRetired();
-      if (!released && requested_count_matches) return true;
+      const bool same_request = requested_count_matches
+          && requested.pacing_mode == handoff.setup.settings.pacing_mode
+          && requested.xell_minimum_interval_us == handoff.setup.settings.xell_minimum_interval_us;
+      if (handoff.result == XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE) {
+        if (!handoff.replacement->ProxyRetired()) return true;
+      } else if (same_request && handoff.result != XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS) {
+        return true;
+      }
     }
     handoff.ready.store(false, std::memory_order_relaxed);
   }
@@ -1004,8 +1014,8 @@ inline WindowResult EndResize(void* context, DXGI_COLOR_SPACE_TYPE color_space) 
   if (native_resize) {
     auto& handoff = *owner.handoff;
     handoff.setup.color_space = color_space;
+    if (result < 0 && !ActivateHostBaseLocked(owner)) return WindowResult::WARMING;
     handoff.native_resize = false;
-    if (result < 0 && !ActivateHostBaseLocked(owner)) return WindowResult::FAILED;
     return WindowResult::READY;
   }
   return result >= 0 ? WindowResult::READY : WindowResult::WARMING;

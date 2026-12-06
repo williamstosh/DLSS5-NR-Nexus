@@ -1,15 +1,19 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <chrono>
 #include <cstdint>
+#include <memory>
 #include <utility>
 
 #include <temporal/standalone_xefg_direct.hpp>
 #include <temporal/standalone_xefg_direct_gate_pacing.hpp>
+#include <temporal/standalone_xefg_present_adapter.hpp>
 
 namespace standalone_xefg_direct_cases {
 namespace sdk = renodx::addons::dlss5::temporal_backend::standalone_xefg;
 namespace direct = renodx::addons::dlss5::temporal_backend::standalone_xefg::sdk_direct;
+namespace adapter = renodx::addons::dlss5::temporal_backend::standalone_xefg_present;
 
 template <typename Check>
 void RunPacingSelection(const Check& check) {
@@ -48,7 +52,7 @@ void RunPacingSelection(const Check& check) {
         "the already-started rejected batch retains Intel submission and pacing");
   check(next_source() == PacingAttempt::DRIVER_REJECTED && !selected.Select(PacingMode::NVIDIA_DRIVER, 3)
             && next_source() == PacingAttempt::DRIVER_REJECTED,
-        "subsequent strict admissions stay blocked until the selection changes");
+        "subsequent strict admissions stay base-only during the retry delay");
   check(next_source(false) == PacingAttempt::DRIVER_UNAVAILABLE
             && !sdk::StrictPacingSourceBlock(PacingMode::NVIDIA_DRIVER, 1, false, selected.StrictBlock()),
         "missing driver output blocks strict high-multiplier I and leaves 2x unaffected");
@@ -59,6 +63,50 @@ void RunPacingSelection(const Check& check) {
   selected.Select(PacingMode::INTEL_SDK, 2);
   selected.Select(PacingMode::NVIDIA_DRIVER, 2);
   check(!selected.StrictBlock() && !next_source(), "switching away and back allows a new strict attempt");
+
+  sdk::PacingSelection recovery;
+  const sdk::PacingSelection::Clock::time_point start{};
+  const auto retry_at = start + std::chrono::seconds(2);
+  recovery.Select(PacingMode::NVIDIA_DRIVER, 2, start);
+  recovery.RecordAttempt(PacingAttempt::DRIVER_UNAVAILABLE, start);
+  check(!recovery.Select(PacingMode::NVIDIA_DRIVER, 2, retry_at - std::chrono::milliseconds(1))
+            && recovery.StrictBlock() == PacingAttempt::DRIVER_UNAVAILABLE,
+        "strict cold-start failure keeps following sources base-only until the retry boundary");
+  check(!recovery.Select(PacingMode::NVIDIA_DRIVER, 2, retry_at) && !recovery.StrictBlock(),
+        "the same strict selection can retry without resetting the current SDK batch");
+  recovery.RecordAttempt(PacingAttempt::WARMUP, retry_at);
+  check(!recovery.StrictBlock(), "warming the new strict attempt leaves the next source eligible");
+  recovery.RecordAttempt(PacingAttempt::DRIVER_REJECTED, retry_at);
+  check(recovery.StrictBlock() == PacingAttempt::DRIVER_REJECTED
+            && recovery.Select(PacingMode::NVIDIA_DRIVER, 3, retry_at) && !recovery.StrictBlock(),
+        "a refused retry stays base-only until another probe or an effective count change");
+
+  adapter::Owner managed;
+  managed.window.reset();
+  managed.handoff = std::make_unique<adapter::Handoff>();
+  auto& handoff = *managed.handoff;
+  handoff.base_active = true;
+  handoff.replacement = std::make_unique<sdk::Window>();
+  handoff.setup.settings = {.interpolations = 2, .pacing_mode = PacingMode::NVIDIA_DRIVER};
+  handoff.result = XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+  handoff.ready.store(true);
+  const bool kept_base = adapter::SelectBase(&managed, handoff.setup.settings);
+  check(kept_base && !handoff.worker.joinable(), "a rejected replacement is not rebuilt each source for the same request");
+
+  const sdk::Settings intel{.interpolations = 2, .pacing_mode = PacingMode::INTEL_SDK};
+  const bool kept_base_on_change = adapter::SelectBase(&managed, intel);
+  const bool retried_policy = handoff.worker.joinable();
+  if (retried_policy) handoff.worker.join();
+  check(kept_base_on_change && retried_policy && handoff.setup.settings.pacing_mode == PacingMode::INTEL_SDK,
+        "a policy-only change can retry replacement while the host retains B");
+
+  handoff.result = XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
+  handoff.ready.store(true);
+  const bool kept_base_while_busy = adapter::SelectBase(&managed, intel);
+  const bool retried_busy = handoff.worker.joinable();
+  if (retried_busy) handoff.worker.join();
+  check(kept_base_while_busy && retried_busy,
+        "transient retirement or initialization can retry on the next source without a setting change");
 }
 
 template <typename Check>

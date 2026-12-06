@@ -1,6 +1,7 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 
@@ -39,8 +40,17 @@ constexpr std::optional<PacingAttempt> StrictPacingSourceBlock(
 
 class PacingSelection {
  public:
-  bool Select(PacingMode mode, uint32_t interpolations) noexcept {
-    if (mode_ == mode && interpolations_ == interpolations) return false;
+  using Clock = std::chrono::steady_clock;
+
+  bool Select(PacingMode mode, uint32_t interpolations, Clock::time_point now = Clock::now()) noexcept {
+    if (mode_ == mode && interpolations_ == interpolations) {
+      // The application selects at the next source boundary. Rearming a
+      // probe must leave the SDK's already-started batch intact.
+      if (strict_block_ && now >= retry_at_) {
+        strict_block_.reset();
+      }
+      return false;
+    }
     mode_ = mode;
     interpolations_ = interpolations;
     strict_block_.reset();
@@ -51,12 +61,13 @@ class PacingSelection {
     return ResolvePacingAdmission(mode_, interpolations);
   }
 
-  void RecordAttempt(PacingAttempt attempt) noexcept {
+  void RecordAttempt(PacingAttempt attempt, Clock::time_point now = Clock::now()) noexcept {
     if (Admission(interpolations_) != PacingAdmission::REQUIRE_DRIVER || strict_block_) return;
     if (attempt == PacingAttempt::DRIVER_REJECTED || attempt == PacingAttempt::DRIVER_UNAVAILABLE) {
       // The active SDK batch still owns every native submission, including B.
       // This refusal is consumed when admitting a subsequent source.
       strict_block_ = attempt;
+      retry_at_ = now + std::chrono::seconds(2);
     }
   }
 
@@ -66,6 +77,7 @@ class PacingSelection {
   PacingMode mode_ = PacingMode::DRIVER_PREFERRED;
   uint32_t interpolations_ = 1;
   std::optional<PacingAttempt> strict_block_;
+  Clock::time_point retry_at_{};
 };
 
 }  // namespace renodx::addons::dlss5::temporal_backend::standalone_xefg

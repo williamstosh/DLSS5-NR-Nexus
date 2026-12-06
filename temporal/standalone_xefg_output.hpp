@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "../temporal_fg_api.hpp"
+#include "standalone_xefg_direct.hpp"
 #include "standalone_xefg_pacing_policy.hpp"
 #include "standalone_xefg_output_factory.hpp"
 #include "standalone_xefg_bridge_order.hpp"
@@ -1203,7 +1204,9 @@ class SwapChain final : public IDXGISwapChain4 {
       if (const auto error = timing_->Failure(); FAILED(error)) return error;
       const auto copied = staged_.CopyForSdkRelay(physical_.Get(), output, writer, nonblocking);
       if (copied != S_OK) return copied == S_FALSE ? DXGI_ERROR_INVALID_CALL : copied;
-      const auto result = (is_present1 ? physical_->Present1(interval, flags, parameters) : physical_->Present(interval, flags));
+      const auto result = standalone_xefg::sdk_direct::PresentRelay(this, interval, flags, [&] {
+        return (is_present1 ? physical_->Present1(interval, flags, parameters) : physical_->Present(interval, flags));
+      });
       if (result == S_OK) {
         staged_.AdvanceRetainedBase();
         submitted_sequence_.fetch_add(1, std::memory_order_release);
