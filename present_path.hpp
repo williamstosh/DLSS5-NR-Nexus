@@ -674,6 +674,7 @@ struct PresentStream {
   uintptr_t temporal_frontend = 0;
   std::optional<temporal_backend::WindowResult> temporal_fg_status;
   int64_t temporal_fg_status_ns = 0;
+  uint64_t temporal_fg_pacing_reset = 0;
   MonitorDelivery ordinary_monitor_delivery;
   temporal_backend::AmdAnalysisUse ordinary_nr_amd_analysis;
   temporal_backend::AmdAnalysisUse prepared_dlaa_amd_analysis;

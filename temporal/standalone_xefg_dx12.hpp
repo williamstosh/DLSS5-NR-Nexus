@@ -650,6 +650,7 @@ class Window {
     quiesce_xell_gpu_ = info.quiesce_xell_gpu;
     xell_context_ = info.xell_context;
     settings_ = {};
+    direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
     queue_ = info.queue;
     if (FAILED(queue_->GetDevice(IID_PPV_ARGS(&device_)))) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
     ingress_queue_ = info.application_queue;
@@ -921,6 +922,7 @@ class Window {
     if (UsesNativeOutput()) {
       if (prepared_ || retry_base != nullptr) return false;
       native_retiring_ = true;
+      direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
       // The old SDK still owns B while its metering fences retire. Poll at
       // the next source boundary instead of waiting in the game Present.
       if (!direct_controller_->TryQuiesce()) return false;
@@ -988,6 +990,13 @@ class Window {
   SettingsStatus ReadSettings() const {
     std::shared_lock lock(mutex_);
     return settings_.status;
+  }
+
+  PacingOwner ReadPacingOwner() const noexcept {
+    std::shared_lock lock(mutex_);
+    if (UsesNativeOutput()) return direct_pacing_owner_;
+    if (auto* presenter = StagedPresenter(); presenter != nullptr) return presenter->ReadPacingOwner();
+    return PacingOwner::UNCONFIRMED;
   }
 
   xefg_swapchain_result_t Prepare(const Frame& source_frame, Receipt* receipt) {
@@ -1590,7 +1599,9 @@ class Window {
     current_.present_result = (parameters == nullptr ? swapchain_->Present(interval, flags)
                                                      : swapchain_->Present1(interval, flags, parameters));
     if (UsesNativeOutput()) {
-      direct_controller_->EndApplicationSource(current_.present_result);
+      if (const auto owner = direct_controller_->EndApplicationSource(current_.present_result); owner.has_value()) {
+        direct_pacing_owner_ = *owner;
+      }
     }
     if (output_timing_ != nullptr) {
       output_timing_->EndApplicationCall();
@@ -1677,7 +1688,8 @@ class Window {
                   (can_pace && full_staged_group ? current_.present_id : 0), &base);
             }
           } else {
-            confirmed = presenter->ConfirmOutputs(final_sequence, 0, 0, known_final_base ? &base : nullptr);
+            const UINT legacy_pair = known_final_base && generated_output && outputs == 2 ? 2u : 0u;
+            confirmed = presenter->ConfirmOutputs(final_sequence, legacy_pair, 0, known_final_base ? &base : nullptr);
           }
         }
         if (confirmed) {
@@ -1789,6 +1801,7 @@ class Window {
     }
     prepared_ = false;
     if (UsesNativeOutput()) {
+      direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
       if (!direct_controller_->Quiesce()) return XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
       auto submission = physical_output_->LockSubmission();
       physical_output_->ChangeWriter(this, nullptr);
@@ -1993,6 +2006,7 @@ class Window {
   xefg_swapchain_result_t SetEnabledLocked(bool enable, std::optional<xefg_swapchain_result_t>* call = nullptr) {
     if (!enable && output_timing_ != nullptr) output_timing_->Suspend();
     if (!enable && UsesNativeOutput()) {
+      direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
       direct_controller_->SetEligible(false);
     }
     if (sdk_enabled_ == enable) return XEFG_SWAPCHAIN_RESULT_SUCCESS;
@@ -2012,6 +2026,7 @@ class Window {
     const auto applied = settings_.status.applied_interpolations;
     const bool between_frames = !prepared_ && !resizing_ && !retiring_;
     if (UsesNativeOutput() && between_frames && settings_.status.requested.interpolations != requested.interpolations) {
+      direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
       direct_controller_->SetEligible(false);
     }
     auto* const receiver = (settings_.status.managed_receiver_interpolations != 0 ? StagedPresenter() : nullptr);
@@ -2150,6 +2165,7 @@ class Window {
   std::shared_ptr<standalone_xefg_output::PhysicalOutput> physical_output_;
   ComPtr<standalone_xefg_output::Factory> direct_factory_;
   std::shared_ptr<sdk_direct::Controller> direct_controller_;
+  PacingOwner direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
   std::shared_ptr<std::atomic_bool> proxy_released_;
   ComPtr<ID3D12Fence> fence_;
   HANDLE event_ = nullptr;

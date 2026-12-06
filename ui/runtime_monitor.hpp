@@ -86,6 +86,7 @@ struct MonitorInputs {
   std::int64_t now_ns = 0;
   StatusSummaryFields summary;
   MonitorOutputRates output_rates;
+  const char* fg_pacing_label = nullptr;
   const MonitorHistory* history = nullptr;
   std::string gpu_notice;
   std::string dlaa;
@@ -453,15 +454,27 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
     ImGui::PopStyleColor();
     const float font = ImGui::GetFontSize();
     const float metric_available = ImGui::GetContentRegionAvail().x;
-    const int metric_columns = SummaryMetricColumns(inputs.summary, metric_available);
+    const char* fg_value = inputs.summary.fg.c_str();
+    char fg_with_pacing[160]{};
+    if (inputs.fg_pacing_label != nullptr) {
+      const char* pacing = Tr(inputs.fg_pacing_label);
+      if (inputs.summary.fg.empty() || inputs.summary.fg == pacing) {
+        fg_value = pacing;
+      } else {
+        std::snprintf(fg_with_pacing, sizeof(fg_with_pacing), "%s · %s", fg_value, pacing);
+        fg_value = fg_with_pacing;
+      }
+    }
+    const int metric_columns = SummaryMetricColumns(inputs.summary, metric_available, false,
+        (inputs.fg_pacing_label != nullptr ? fg_value : nullptr));
     if (ImGui::BeginTable("monitor_dashboard", metric_columns, ImGuiTableFlags_SizingStretchSame)) {
-      const auto metric = [](const char* label, const std::string& value, const char* tip) {
+      const auto metric = [](const char* label, const char* value, const char* tip) {
         ImGui::TableNextColumn();
         DrawSummaryMetric(label, value, tip, ImGui::GetContentRegionAvail().x);
       };
-      metric(inputs.summary.fps_label, inputs.summary.fps, inputs.summary.fps_tip);
-      metric("NR GPU", inputs.summary.gpu, inputs.summary.gpu_tip);
-      metric("FG", inputs.summary.fg, inputs.summary.fg_tip.c_str());
+      metric(inputs.summary.fps_label, inputs.summary.fps.c_str(), inputs.summary.fps_tip);
+      metric("NR GPU", inputs.summary.gpu.c_str(), inputs.summary.gpu_tip);
+      metric("FG", fg_value, inputs.summary.fg_tip.c_str());
       ImGui::EndTable();
     }
     if (inputs.output_rates.displayed_intervals) {

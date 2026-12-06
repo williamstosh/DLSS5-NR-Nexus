@@ -113,6 +113,8 @@ AMD FSR inserts at most one frame between adjacent game frames. **XeLL output FP
 
 **Intel XeSS-FG multiplier** offers 2× through 6×, with 2× as the default. Compatible windowed NVIDIA DX12 games can change multiplier while running. The selection is saved and the menu reports a device or runtime refusal. Higher rates are experimental. The game can briefly show only its base frames while XeSS-FG changes multiplier.
 
+In the unreleased version, the **F11** frame-generation line shows **NVIDIA driver**, **Intel SDK** or **Nexus pacing** for the latest confirmed interpolation submission on the current output. **Pending confirmation** means the monitor is waiting for a submission it can attribute. Switching multipliers or rebuilding the output clears the previous label.
+
 **DX11 copy ordering (experimental)** is a separate switch, off by default. It changes when generated frames are copied for display. It applies with experimental pacing on DX11 Bridge at independent XeSS-FG 2×, VSync off, and the XeLL output FPS limit at 0. It can remove a long copy wait; pacing and camera response vary by game. Restart after changing it.
 
 **XeSS-FG display queue priority** applies to independent XeSS-FG 2× with asynchronous presentation. **Normal priority** is the default. The choice is saved per game and applies after restart. If High is unavailable, Nexus tries Normal. Without a separate display queue, it uses the original XeSS-FG queue. High improved interval consistency in *The Bridge Curse: Road to Salvation* (DX11) and worsened it in *Stray* in testing.
@@ -773,6 +775,8 @@ AMD FSR 在每对相邻游戏帧之间最多插入一张。**XeLL 输出帧率�
 **XeSS-FG 送显节奏（实验性）**默认关闭，保留已保存的选择。2× 在兼容的 DX11 和 DX12 窗口沿用原有异步呈现器。未发布版本在兼容的 NVIDIA DX12 窗口游戏中使用高倍率时，还可让 NVIDIA 驱动排帧，由 Intel XeSS-FG 生成并逐张呈现。游戏请求非零同步间隔或驱动拒绝某一批时，Intel SDK 可接回该批排帧。更改送显节奏设置后需重启游戏。
 
 **Intel XeSS-FG 倍率**可选 2× 至 6×，默认 2×。兼容的 NVIDIA DX12 窗口模式可在游戏运行时换档。选择会保存，设备或运行时拒绝时菜单会提示。高倍率仍为实验功能。XeSS-FG 换档期间可能短暂只显示游戏基础帧。
+
+未发布版本的 **F11** 在补帧状态同行显示当前输出最近一次已确认插帧提交的排帧方，可显示**NVIDIA 驱动**、**Intel SDK**或**Nexus 排帧**。**待确认**表示还没有可归属的成功提交。切换倍率或重建输出时，旧标签会清除。
 
 **DX11 拷贝排序（实验性）**有独立开关，默认关闭。对启用实验性送显的 DX11 Bridge 独立 XeSS-FG 2×，在关闭游戏垂直同步、XeLL 输出帧率上限为 0 时，它会调整拷贝排队时机，可减少部分游戏的复制长等待。帧节奏和转镜手感因游戏而异，修改后重启。
 

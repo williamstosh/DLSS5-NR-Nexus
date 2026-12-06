@@ -74,12 +74,28 @@ struct MonitorCadence {
   output_framerate::MonitorPresenterSample independent_rates;
   uintptr_t independent_frontend = 0;
   bool independent_xefg = false;
+  struct PacingSample {
+    uintptr_t frontend = 0;
+    uint64_t generation = 0;
+    uint64_t reset = 0;
+    int64_t sampled_ns = 0;
+    temporal_backend::PacingOwner owner = temporal_backend::PacingOwner::UNCONFIRMED;
+  } pacing;
   output_framerate::OutputIdentity headline_output;
   uint64_t headline_generation = 0;
   int64_t headline_sampled_ns = 0;
   std::optional<double> headline_rate;
   const char* fps_label = "Game FPS";
   const char* fps_tip = ui::frame_metrics::SourceTip(ui::frame_metrics::Source::NONE);
+
+  void SamplePacingOwner(uintptr_t frontend, uint64_t generation, uint64_t reset,
+                         temporal_backend::PacingOwner observed, int64_t now) {
+    if (pacing.frontend != frontend || pacing.generation != generation || pacing.reset != reset
+        || observed == temporal_backend::PacingOwner::UNCONFIRMED
+        || now < pacing.sampled_ns || now - pacing.sampled_ns >= kIndependentHeadlineRefreshNs) {
+      pacing = {frontend, generation, reset, now, observed};
+    }
+  }
 
   static bool HasGameBaseRate(const output_framerate::Snapshot& output) {
     return output.available && output.source == output_framerate::Source::PRESENT
@@ -532,6 +548,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     cadence.independent_rates = {};
     cadence.independent_frontend = 0;
     cadence.independent_xefg = false;
+    cadence.pacing = {};
   }
   if (owner != nullptr) {
     const auto* device = owner->get_device();
@@ -555,6 +572,12 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
             cadence.independent_rates = {.output = output, .cadence = stream->second.temporal_fg_cadence, .read_ns = now};
             cadence.independent_frontend = stream->second.temporal_registered_frontend;
             cadence.independent_xefg = stream->second.temporal_fg_ui.owner == ui::independent_fg_panel::Owner::NEXUS_XEFG;
+            if (need_monitor && fg_requested && cadence.independent_xefg && cadence.independent_frontend != 0) {
+              const auto& facts = stream->second.temporal_xefg_ui;
+              cadence.SamplePacingOwner(cadence.independent_frontend, stream->second.temporal_fg_cadence.application_generation,
+                  stream->second.temporal_fg_pacing_reset,
+                  facts ? facts->pacing_owner : temporal_backend::PacingOwner::UNCONFIRMED, now);
+            }
           } else {
             cadence.independent_rates = {};
             cadence.independent_frontend = 0;
@@ -593,6 +616,18 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       }
     }
   }
+  if (!need_monitor || !fg_requested || !cadence.independent_xefg || cadence.independent_frontend == 0) {
+    cadence.pacing = {};
+  }
+  const char* pacing_label = nullptr;
+  if (cadence.pacing.frontend != 0) {
+    switch (cadence.pacing.owner) {
+      case temporal_backend::PacingOwner::NVIDIA_DRIVER: pacing_label = "NVIDIA driver"; break;
+      case temporal_backend::PacingOwner::INTEL_SDK: pacing_label = "Intel SDK"; break;
+      case temporal_backend::PacingOwner::NEXUS: pacing_label = "Nexus pacing"; break;
+      case temporal_backend::PacingOwner::UNCONFIRMED: pacing_label = "Pending confirmation"; break;
+    }
+  }
   monitor_cadence.FormatHeadlineRate(output_rate, cached.frame, output_rates.accepted_output_fps,
       output_rates.accepted_output_owner, headline_output, headline_generation, now);
   if (!frame_current && monitor_history.active && monitor_requested.load()) {
@@ -612,6 +647,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     cached.summary.fps_tip = cached.monitor.summary.fps_tip = monitor_cadence.fps_tip;
     cached.card.frame_ms = cached.monitor.card.frame_ms = (frame_current ? frame.interval_ms : 0.f);
     cached.monitor.output_rates = output_rates;
+    cached.monitor.fg_pacing_label = pacing_label;
   };
   const auto summarize_fg = [&](ui::StatusSummaryFields* summary,
                                 const std::optional<temporal_backend::WindowResult>& independent_fg) {
@@ -926,7 +962,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   }
   summary.resolution = ui::Tr("Pending confirmation");
   summary.resolution_tip = ui::Tr("No current completed sample");
-  ui::MonitorInputs monitor{.card = card, .now_ns = now, .output_rates = output_rates};
+  ui::MonitorInputs monitor{.card = card, .now_ns = now, .output_rates = output_rates, .fg_pacing_label = pacing_label};
   monitor.summary = summary;
   if (dlaa_requested) {
     const auto selected = std::ranges::find_if(present_streams, [&](const auto& entry) {

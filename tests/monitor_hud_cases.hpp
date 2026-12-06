@@ -187,6 +187,18 @@ void RunMonitorHudCases(const Check& check) {
   check(output.find("Open the menu to edit the monitor.") == std::string::npos
             && output.find("F11") == std::string::npos && output.find("Home") == std::string::npos,
         "passive HUD contains no persistent edit instructions");
+  inputs.summary.fg = "4x";
+  for (const int language : {0, ui::kLanguageCount - 2}) {
+    ui::SelectLanguage(language);
+    for (const char* label : {"NVIDIA driver", "Intel SDK", "Nexus pacing", "Pending confirmation"}) {
+      inputs.fg_pacing_label = label;
+      frame();
+      check(output.find(std::string("4x · ") + ui::Tr(label)) != std::string::npos,
+            "F11 renders the translated pacing owner with FG status on the same line");
+    }
+  }
+  ui::SelectLanguage(0);
+  inputs.fg_pacing_label = nullptr;
   inputs.summary.fps.clear();
   inputs.summary.fg.clear();
   frame();

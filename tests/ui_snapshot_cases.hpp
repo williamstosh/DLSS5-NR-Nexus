@@ -535,6 +535,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         stream.temporal_fg_ui = {.current_output = true, .owner = fg_panel::Owner::NEXUS_FSR,
                                  .availability = fg_panel::Availability::ATTACHED,
                                  .installed_engine = fg_panel::Engine::AMD_FSR, .enabled = true};
+        if (fg_monitor_snapshot) {
+          namespace backend = renodx::addons::dlss5::temporal_backend;
+          stream.temporal_fg_ui.owner = fg_panel::Owner::NEXUS_XEFG;
+          stream.temporal_fg_ui.installed_engine = fg_panel::Engine::INTEL_XEFG;
+          stream.temporal_xefg_ui.emplace().pacing_owner = backend::PacingOwner::NVIDIA_DRIVER;
+        }
         if (fg_motion_snapshot || amd_flow_snapshot) {
           namespace temporal = renodx::addons::dlss5::temporal_backend;
           // The active grid requires a current guide receipt. No GPU work is submitted.
@@ -1567,7 +1573,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && summary.fg == ui::Tr("Pending confirmation")
                 && summary.fg_tip.find(ui::Tr("Waiting for first valid frame")) != std::string::npos,
             "the actual F11 monitor leaves the independent accepted rate pending during warm-up");
-      for (const char* expected : {ui::Tr("Game FPS"), "—", ui::Tr("Pending confirmation")}) {
+      const auto fg_text = std::string(ui::Tr("Pending confirmation")) + " · " + ui::Tr("NVIDIA driver");
+      for (const auto& expected : std::array{std::string(ui::Tr("Game FPS")), std::string("—"), fg_text}) {
         check(std::ranges::any_of(rendered_text, [&](const auto& text) {
           return text.window == monitor && text.text == expected;
         }), "F11 renders the Game FPS label, unmeasured rate and warming status");
@@ -1576,8 +1583,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         return text.window == monitor && (text.text == "45" || text.text == "90" || text.text == ui::Tr("Displayed output FPS")
             || text.text.starts_with(ui::Tr("Submitted FPS")) || text.text == ui::Tr("Motion vectors"));
       }), "F11 keeps application cadence, unmeasured output and menu-only details out of the accepted rate readout");
-      interaction = "production passive OnHudOverlay with synthetic 45 FPS application cadence and an independent "
-                    "owner with no accepted or displayed rate sample";
+      interaction = "production passive OnHudOverlay with synthetic 45 FPS application cadence and an Intel "
+                    "window with a submitted pacing owner and no accepted or displayed rate sample";
     }
     if (updates_snapshot) {
       interaction = "production update panel; synthetic update state without network or file actions";
@@ -2417,7 +2424,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     check(static_cast<bool>(output), "snapshot mesh metadata write failed");
     registry["captures"].push_back(entry);
     if (fg_monitor_snapshot && scenario.language == 1) {
-      // Use the same production overlay fixture after capturing the AMD warm-up state.
+      // Use the same production overlay fixture after capturing the rate warm-up state.
       static struct {
         IDXGISwapChain4* frontend = nullptr;
         HWND window = nullptr;
@@ -2455,6 +2462,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       const auto owner_key = reinterpret_cast<const void*>(fg_runtime->output.swapchain);
       fg_panel::Runtime saved_owner;
+      namespace backend = renodx::addons::dlss5::temporal_backend;
+      std::optional<backend::standalone_xefg_present::Diagnostics> saved_diagnostics;
       uint64_t saved_generation = 0;
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
@@ -2463,6 +2472,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         saved_generation = std::exchange(stream.temporal_fg_cadence.application_generation, generation);
         stream.temporal_fg_ui.owner = fg_panel::Owner::NEXUS_XEFG;
         stream.temporal_fg_ui.installed_engine = fg_panel::Engine::INTEL_XEFG;
+        saved_diagnostics = std::exchange(stream.temporal_xefg_ui,
+            backend::standalone_xefg_present::Diagnostics{.pacing_owner = backend::PacingOwner::NVIDIA_DRIVER});
       }
       const auto saved_page = runtime::ui_menu_page;
       const auto saved_window = std::exchange(fg_runtime->window, window);
@@ -2495,6 +2506,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && intervals->p50_ms == 5. && intervals->p95_ms == 17. && calls.mismatches == 0,
             "passive F11 renews and reads intervals for the exact attached frontend, window and generation");
       check_accepted();
+      const auto* pacing_label = runtime::monitor_snapshot.monitor.fg_pacing_label;
+      check(pacing_label != nullptr && std::string_view(pacing_label) == "NVIDIA driver",
+            "F11 projects the current Intel window's submitted pacing owner");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        runtime::present_streams.at(owner_key).temporal_xefg_ui->pacing_owner = backend::PacingOwner::UNCONFIRMED;
+      }
+      settle();
+      pacing_label = runtime::monitor_snapshot.monitor.fg_pacing_label;
+      check(pacing_label != nullptr && std::string_view(pacing_label) == "Pending confirmation",
+            "a reset removes the old driver label on the next F11 draw");
 
       runtime::monitor_requested = saved_monitor_requested;
       independent_hud_fixture = saved_hud_fixture;
@@ -2507,6 +2529,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         auto& stream = runtime::present_streams.at(owner_key);
         stream.temporal_fg_ui = saved_owner;
         stream.temporal_fg_cadence.application_generation = saved_generation;
+        stream.temporal_xefg_ui = std::move(saved_diagnostics);
       }
       {
         std::unique_lock lock(temporal_client::modules.mutex);

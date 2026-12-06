@@ -1882,7 +1882,11 @@ inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers) {
   };
   Fixture fixture;
   fixture.simulate_interpolation = true;
-  fixture.backpressure_old_interpolation = true;
+  const bool legacy_pair = outputs == 2;
+  fixture.backpressure_old_interpolation = !legacy_pair;
+  if (legacy_pair) {
+    fixture.old_callbacks = OldCallbacks::CONFIGURED_GROUP;
+  }
   Fixture::active = &fixture;
   const DXGI_SWAP_CHAIN_DESC1 description{.Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
       .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = physical_buffers,
@@ -1904,14 +1908,14 @@ inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers) {
              "the production stage wraps exactly one mock physical chain")) return 1;
   auto* receiver = timing->presenter;
   const auto stage = [&](staged::SwapChain* chain, ID3D12CommandQueue* producer, MarkerCommands* paint,
-                         Output output, UINT marker) -> HRESULT {
+                         Output output, UINT marker, UINT interval = 0) -> HRESULT {
     ComPtr<ID3D12Resource> target;
     if (const auto result = chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&target));
         FAILED(result)) return result;
     if (const auto result = paint->Begin(fixture.graphics_device.Get()); FAILED(result)) return result;
     paint->Paint(fixture.graphics_device.Get(), target.Get(), fixture.marker_rtv->GetCPUDescriptorHandleForHeapStart(), marker);
     if (const auto result = paint->Submit(producer); FAILED(result)) return result;
-    return fixture.AdmitTagged(output, 0, 0, chain);
+    return fixture.AdmitTagged(output, interval, 0, chain);
   };
   const auto drain_display = [&](UINT count) {
     return Await([&] { return fixture.presented.load() >= count; })
@@ -1933,6 +1937,33 @@ inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers) {
   };
 
   const auto first = receiver->BeginConfirmingOutputs();
+  if (legacy_pair) {
+    timing->BeginApplication(true, 7);
+    timing->EndApplicationCall();
+    timing->EndApplication(true);
+    const auto source = timing->ConfirmedBatch(first + 1, outputs, 7);
+    const auto receipt = timing->ConfirmedBatch(first + 1, outputs, 0);
+    if (!check(source.batch.source_id == 7 && receipt.batch.outputs == 2 && receipt.batch.source_id == 0
+                   && receipt.batch.period == 0 && receipt.batch.source_entry == 0,
+               "the legacy count records the pair without substituting a source clock")) return 1;
+    // Seed the previous group's evidence so this test detects if the worker
+    // fails to consume the new pair. VSync passthrough needs no elapsed-time assertion.
+    timing->RecordPacingOwner(receipt.pacing_epoch, backend::PacingOwner::NEXUS);
+    if (!check(receiver->ReadPacingOwner() == backend::PacingOwner::NEXUS
+                   && stage(receiver, fixture.generation_queue.Get(), &fixture.sdk_base_copy,
+                            Output::NEW_INTERPOLATION, 17, 1) == S_OK
+                   && stage(receiver, fixture.generation_queue.Get(), &fixture.sdk_base_copy,
+                            Output::NEW_SDK_BASE, 29, 1) == S_OK
+                   && receiver->HasUnsettledOutputRange() && fixture.presented.load() == 0,
+               "borrowed I and B are admitted without physically presenting an unconfirmed pair")) return 1;
+    staged::BaseFrame base;
+    return check(receiver->ConfirmOutputs(first + 2, 2, 0, &base) && drain_display(2)
+                     && Await([&] { return base.PhysicallyAccepted()
+                         && receiver->ReadPacingOwner() == backend::PacingOwner::UNCONFIRMED; })
+                     && output_is(0, Output::NEW_INTERPOLATION, 17) && output_is(1, Output::NEW_SDK_BASE, 29)
+                     && fixture.physical_arguments[0].first == 1 && fixture.physical_arguments[1].first == 1,
+                 "the same confirmed pair copies both outputs and clears the old pacing owner without a new hold") ? 0 : 1;
+  }
   if (outputs == 6) {
     const UINT queued = 3 * outputs;
     const auto release_producer = [](ID3D12Fence* fence) { fence->Signal(1); };
@@ -2413,6 +2444,7 @@ inline int Run() {
                                     PendingInterpolation::PRODUCER_FENCE, ColdCapacity::FORMAT_LIMIT) == 0
       && RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
                  PendingInterpolation::PRODUCER_FENCE, ColdCapacity::READBACK_LIMIT) == 0;
+  const int legacy_pair = RunPacedReceptionCase(2, 3);
   const int paced_3x = RunPacedReceptionCase(3, 2);
   const int paced_4x = RunPacedReceptionCase(4, 3);
   const int snapshot_saturation_6x = RunPacedReceptionCase(6, 3);
@@ -2446,6 +2478,9 @@ inline int Run() {
   if (physical_backpressure == 0) {
     std::puts("PASS staged DX12 physical backpressure evidence=WARP+MOCK");
   }
+  if (legacy_pair == 0) {
+    std::puts("PASS legacy XeFG 2x confirmed pair preserves copied outputs and clears stale pacing evidence=WARP+MOCK");
+  }
   if (confirmation_capacity == 0) {
     std::puts("PASS staged DX12 confirmation capacity evidence=WARP+MOCK");
   }
@@ -2470,7 +2505,7 @@ inline int Run() {
   }
   return (gate_retirement == 0 && native_admission == 0 && native_factory == 0
           && capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
-          && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0
+          && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0 && legacy_pair == 0
           && snapshot_saturation_6x == 0 && hot_multiplier == 0 && base_acknowledgement == 0 && paced_3x == 0 && paced_4x == 0
           && in_place_multiplier == 0 && shared_cold_capacity == 0 && snapshot_deadline == 0
           && early_guides == 0 && dx11_copy_order && cold_capacity

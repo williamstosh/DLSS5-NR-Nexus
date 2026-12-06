@@ -82,6 +82,7 @@ struct Diagnostics {
   sdk::Receipt submission;
   uint64_t sdk_frames_queued = 0;
   bool low_latency_enabled = false;  // Configured SDK state, not measured effect.
+  PacingOwner pacing_owner = PacingOwner::UNCONFIRMED;
   sdk::SettingsStatus settings;
   xefg_swapchain_result_t initialization_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
   xefg_swapchain_result_t retirement_result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
@@ -952,6 +953,7 @@ inline Diagnostics QueryDiagnostics(void* context) noexcept {
   auto diagnostics = owner.diagnostics;
   if (owner.window != nullptr) {
     diagnostics.settings = owner.window->ReadSettings();
+    diagnostics.pacing_owner = owner.window->ReadPacingOwner();
   }
   diagnostics.low_latency_enabled = diagnostics.settings.xell_low_latency_configured;
   return diagnostics;

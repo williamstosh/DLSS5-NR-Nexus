@@ -268,11 +268,13 @@
           "receipt": "^PASS production Intel FG and XeLL request mapping$",
           "scenarios": [
             "intel-engine-and-xell-requests",
-            "intel-multiplier-live-preference"
+            "intel-multiplier-live-preference",
+            "submitted-interpolation-pacing-owner"
           ],
           "expect": {
             "intel-engine-and-xell-requests": "^(?<trace>PASS production Intel FG and XeLL request mapping)$",
-            "intel-multiplier-live-preference": "^(?<trace>PASS production XeFG multiplier live preference)$"
+            "intel-multiplier-live-preference": "^(?<trace>PASS production XeFG multiplier live preference)$",
+            "submitted-interpolation-pacing-owner": "^(?<trace>PASS F11 pacing attribution 250ms generation-reset fg-off output-scope paced-vs-passthrough)$"
           }
         }
       ]
@@ -312,7 +314,7 @@
         {
           "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^PASS standalone XeFG bounded output pacing policy$",
-          "scenarios": ["bounded-output-cadence", "confirmed-multiplier-reception", "snapshot-deadline", "early-guide-ownership", "sdk-native-first-submit", "first-gate-readiness", "sdk-native-writer", "sdk-native-admission", "sdk-native-gate-retire"],
+          "scenarios": ["bounded-output-cadence", "confirmed-multiplier-reception", "snapshot-deadline", "early-guide-ownership", "sdk-native-first-submit", "first-gate-readiness", "sdk-native-writer", "sdk-native-admission", "sdk-native-gate-retire", "legacy-pair-pacing-attribution"],
           "expect": {
             "bounded-output-cadence": "^PASS standalone XeFG bounded output pacing policy$",
             "confirmed-multiplier-reception": "^PASS staged DX12 3x and 4x paced reception evidence=WARP\\+MOCK$",
@@ -322,7 +324,8 @@
             "first-gate-readiness": "^PASS SDK direct first-I readiness feedback and generation isolation evidence=CPU$",
             "sdk-native-writer": "^PASS SDK direct single physical chain across host handoff evidence=WARP\\+MOCK$",
             "sdk-native-admission": "^PASS SDK direct production initialization admission and staged fallback evidence=WARP\\+MOCK$",
-            "sdk-native-gate-retire": "^PASS SDK direct gate retirement waits for physical queue fence evidence=WARP$"
+            "sdk-native-gate-retire": "^PASS SDK direct gate retirement waits for physical queue fence evidence=WARP$",
+            "legacy-pair-pacing-attribution": "^PASS legacy XeFG 2x confirmed pair preserves copied outputs and clears stale pacing evidence=WARP\\+MOCK$"
           }
         }
       ]

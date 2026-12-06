@@ -607,6 +607,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.temporal_source.Reset();
       stream.temporal_fg_status.reset();
       stream.temporal_fg_status_ns = 0;
+      ++stream.temporal_fg_pacing_reset;
       stream.temporal_fg_ui = {};
       stream.temporal_fg_cadence = {};
       stream.temporal_external_input_ns = 0;
@@ -682,7 +683,14 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       actual.enabled.reset();
       if (!foreign && !requested && actual.attach_requires_restart) actual.enabled = false;
     }
-    stream.temporal_registered_frontend = (own_window ? reinterpret_cast<uintptr_t>(frontend) : 0);
+    const auto registered_frontend = (own_window ? reinterpret_cast<uintptr_t>(frontend) : 0);
+    if (registered_frontend != stream.temporal_registered_frontend || !requested || foreign) {
+      if (stream.temporal_xefg_ui && stream.temporal_xefg_ui->pacing_owner != temporal_backend::PacingOwner::UNCONFIRMED) {
+        stream.temporal_xefg_ui->pacing_owner = temporal_backend::PacingOwner::UNCONFIRMED;
+        ++stream.temporal_fg_pacing_reset;
+      }
+    }
+    stream.temporal_registered_frontend = registered_frontend;
     stream.temporal_fg_owner = requested && own_window && !foreign;
     stream.temporal_provider_consumer = provider_consumer;
     stream.temporal_frontend = (stream.temporal_fg_owner ? reinterpret_cast<uintptr_t>(frontend) : 0);
@@ -2548,7 +2556,7 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
   GuardHook([&] {
     const auto frontend = standalone_xefg_frontend.load(std::memory_order_acquire);
     if (frontend == 0) return;
-    const auto facts = temporal_backend::standalone_xefg_present::QueryDiagnostics(context);
+    auto facts = temporal_backend::standalone_xefg_present::QueryDiagnostics(context);
     RuntimeLock lock(runtime_mutex);
     if (standalone_xefg_frontend.load(std::memory_order_acquire) != frontend) return;
     // Pausing interpolation does not detach this window's Intel presenter.
@@ -2556,7 +2564,16 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
       return item.second.temporal_registered_frontend == frontend
              && item.second.temporal_fg_ui.installed_engine == ui::independent_fg_panel::Engine::INTEL_XEFG;
     });
-    if (current != present_streams.end()) current->second.temporal_xefg_ui = facts;
+    if (current != present_streams.end()) {
+      auto& stream = current->second;
+      using temporal_backend::PacingOwner;
+      if (!stream.temporal_fg_owner) facts.pacing_owner = PacingOwner::UNCONFIRMED;
+      if (facts.pacing_owner == PacingOwner::UNCONFIRMED && stream.temporal_xefg_ui
+          && stream.temporal_xefg_ui->pacing_owner != PacingOwner::UNCONFIRMED) {
+        ++stream.temporal_fg_pacing_reset;
+      }
+      stream.temporal_xefg_ui = facts;
+    }
   });
 }
 
@@ -2694,12 +2711,18 @@ inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneXeFGWindowFunc
       }
       return result;
     },
-    .disable = &temporal_backend::standalone_xefg_present::Disable,
+    .disable = +[](void* context) noexcept {
+      temporal_backend::standalone_xefg_present::Disable(context);
+      RememberStandaloneXeFGSettings(context);
+    },
     .observe_present = +[](void* context, HRESULT result) noexcept {
       temporal_backend::standalone_xefg_present::ObservePresent(context, result);
       RememberStandaloneXeFGSettings(context);
     },
-    .begin_resize = &temporal_backend::standalone_xefg_present::BeginResize,
+    .begin_resize = +[](void* context) noexcept {
+      temporal_backend::standalone_xefg_present::BeginResize(context);
+      RememberStandaloneXeFGSettings(context);
+    },
     .end_resize = &temporal_backend::standalone_xefg_present::EndResize,
     .query = &temporal_backend::standalone_xefg_present::Query,
     .destroy = +[](void* context) noexcept {

@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "../temporal_fg_api.hpp"
 #include "standalone_xefg_pacing_policy.hpp"
 #include "standalone_xefg_output_factory.hpp"
 #include "standalone_xefg_bridge_order.hpp"
@@ -38,6 +39,32 @@ inline int64_t OutputQpc() noexcept {
   QueryPerformanceCounter(&point);
   return point.QuadPart;
 }
+
+struct PacingAttribution {
+  uint64_t first = 0;
+  bool interpolation_submitted = false;
+  bool release_wait_completed = false;
+  std::optional<PacingOwner> published;
+
+  std::optional<PacingOwner> Observe(const ConfirmedOutputPacing::Batch& batch, uint64_t sequence,
+                                    bool waited, HRESULT result) noexcept {
+    if (result != S_OK || batch.outputs < 2 || sequence < batch.first || sequence - batch.first >= batch.outputs) {
+      return std::nullopt;
+    }
+    if (first != batch.first) {
+      *this = {.first = batch.first};
+    }
+    interpolation_submitted |= sequence - batch.first < batch.outputs - 1;
+    release_wait_completed |= waited;
+    if (!interpolation_submitted) return std::nullopt;
+    // Legacy 2× can hold the B rather than I. Credit the wait only when the
+    // same confirmed group also submitted an interpolation successfully.
+    const auto owner = (release_wait_completed ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED);
+    if (published == owner) return std::nullopt;
+    published = owner;
+    return owner;
+  }
+};
 
 class SwapChain;
 
@@ -59,6 +86,11 @@ class Timing : public std::enable_shared_from_this<Timing> {
     int64_t source_ready = 0;
     int64_t batch_base = 0;
     bool scheduled = false;
+  };
+
+  struct ConfirmedOutput {
+    ConfirmedOutputPacing::Batch batch;
+    uint64_t pacing_epoch = 0;
   };
 
   explicit Timing(ID3D12CommandQueue* source_queue, std::shared_ptr<PhysicalOutput> physical = {},
@@ -157,12 +189,15 @@ class Timing : public std::enable_shared_from_this<Timing> {
 
   void Suspend() noexcept {
     std::unique_lock lock(mutex_);
+    // Retired groups can still drain in order, but cannot renew the label.
+    ResetPacingEvidence();
     ResetSchedule();
   }
 
   void BeginOutputChange() noexcept {
     std::unique_lock lock(mutex_);
     ++output_changes_;
+    ResetPacingEvidence();
     ResetSchedule();
   }
 
@@ -192,15 +227,16 @@ class Timing : public std::enable_shared_from_this<Timing> {
     }
   }
 
-  ConfirmedOutputPacing::Batch ConfirmedBatch(uint64_t first, UINT outputs, uint32_t source_id) noexcept {
+  ConfirmedOutput ConfirmedBatch(uint64_t first, UINT outputs, uint32_t source_id) noexcept {
     std::shared_lock lock(mutex_);
+    const auto pacing_epoch = pacing_evidence_.load(std::memory_order_relaxed) & ~PACING_CONFIRMED;
     for (const auto& stamp : sources_) {
       if (source_id != 0 && stamp.source_id == source_id && stamp.generation == generation_) {
-        return {.first = first, .generation = generation_, .source_id = source_id, .outputs = outputs,
-                .source_entry = stamp.entry, .period = stamp.period};
+        return {.batch = {.first = first, .generation = generation_, .source_id = source_id, .outputs = outputs,
+                          .source_entry = stamp.entry, .period = stamp.period}, .pacing_epoch = pacing_epoch};
       }
     }
-    return {.first = first, .generation = generation_, .outputs = outputs};
+    return {.batch = {.first = first, .generation = generation_, .outputs = outputs}, .pacing_epoch = pacing_epoch};
   }
 
   bool Cancelled() const noexcept { return WaitForSingleObject(cancel_, 0) != WAIT_TIMEOUT; }
@@ -305,6 +341,20 @@ class Timing : public std::enable_shared_from_this<Timing> {
     }
   }
 
+  void RecordPacingOwner(uint64_t pacing_epoch, PacingOwner owner) noexcept {
+    auto evidence = pacing_evidence_.load(std::memory_order_relaxed);
+    if ((evidence & ~PACING_CONFIRMED) != pacing_epoch) return;
+    const auto next = (owner == PacingOwner::NEXUS ? pacing_epoch | PACING_CONFIRMED : pacing_epoch);
+    if (evidence != next) {
+      pacing_evidence_.compare_exchange_strong(evidence, next, std::memory_order_relaxed);
+    }
+  }
+
+  PacingOwner ReadPacingOwner() const noexcept {
+    return ((pacing_evidence_.load(std::memory_order_relaxed) & PACING_CONFIRMED) != 0
+            ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED);
+  }
+
   HRESULT Failure() const noexcept { return failure_.load(std::memory_order_acquire); }
 
   void Fail(HRESULT error) noexcept {
@@ -314,6 +364,16 @@ class Timing : public std::enable_shared_from_this<Timing> {
   }
 
  private:
+  // The low bit records a confirmed Nexus-paced group. The generation in
+  // the remaining bits keeps late worker completions from republishing it.
+  static constexpr uint64_t PACING_CONFIRMED = 1;
+
+  void ResetPacingEvidence() noexcept {
+    // All resets hold mutex_ exclusively. The worker only changes the low bit.
+    const auto epoch = pacing_evidence_.load(std::memory_order_relaxed) & ~PACING_CONFIRMED;
+    pacing_evidence_.store(epoch + 2, std::memory_order_relaxed);
+  }
+
   struct Stamp {
     int64_t entry = 0;
     uint32_t source_id = 0;
@@ -379,6 +439,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
   DWORD application_thread_ = 0;
   unsigned output_changes_ = 0;
   std::atomic<HRESULT> failure_{S_OK};
+  std::atomic_uint64_t pacing_evidence_{0};
   bool eligible_ = false;
   bool application_in_present_ = false;
   bool armed_source_ = false;
@@ -518,6 +579,7 @@ class SwapChain final : public IDXGISwapChain4 {
     copy_order_sequence_ = scoped_copy_sequence_;
   }
   HRESULT Failure() const noexcept { return timing_->Failure(); }
+  PacingOwner ReadPacingOwner() const noexcept { return timing_->ReadPacingOwner(); }
 
   uint64_t BeginConfirmingOutputs() noexcept {
     std::unique_lock lock(work_mutex_);
@@ -546,7 +608,11 @@ class SwapChain final : public IDXGISwapChain4 {
           return false;
         }
       }
-      if (snapshot_batch) {
+      // Legacy 2× can carry the same proven I…B range without changing its
+      // copy/schedule path. The caller only supplies the count for a known set.
+      const bool legacy_pair = !snapshot_batch && outputs == 2 && final_base != nullptr
+          && sequence - *confirmed_sequence_ == outputs && confirmation_count_ < confirmations_.size();
+      if (snapshot_batch || legacy_pair) {
         const auto tail = (confirmation_head_ + confirmation_count_) % confirmations_.size();
         confirmations_[tail] = timing_->ConfirmedBatch(*confirmed_sequence_ + 1, outputs, source_id);
         ++confirmation_count_;
@@ -956,6 +1022,18 @@ class SwapChain final : public IDXGISwapChain4 {
     return {};
   }
 
+  Timing::ConfirmedOutput TakeConfirmationLocked(uint64_t sequence) noexcept {
+    if (confirmation_count_ == 0) return {};
+    const auto confirmation = confirmations_[confirmation_head_];
+    const auto& batch = confirmation.batch;
+    if (sequence < batch.first || sequence - batch.first >= batch.outputs) return {};
+    if (sequence - batch.first + 1 == batch.outputs) {
+      confirmation_head_ = (confirmation_head_ + 1) % confirmations_.size();
+      --confirmation_count_;
+    }
+    return confirmation;
+  }
+
   // A retry can see the same backbuffer after physical backpressure. Reuse
   // the already submitted copy so each poll does not restart GPU work.
   struct RetainedCopy {
@@ -1153,13 +1231,15 @@ class SwapChain final : public IDXGISwapChain4 {
     uint64_t last_batch = 0;
     uint64_t last_generation = 0;
     ConfirmedOutputPacing confirmed_pacing;
+    PacingAttribution pacing_attribution;
     auto* output = timing_->physical_.get();
     const bool managed = output != nullptr && output->ManagedHandoff();
     const bool host_base_lane = managed && !timing_->foreground_writer_;
     for (;;) {
       Output item;
       BaseFrame recovered;
-      ConfirmedOutputPacing::Batch confirmed_batch;
+      Timing::ConfirmedOutput confirmation;
+      const auto& confirmed_batch = confirmation.batch;
       std::shared_ptr<std::atomic_bool> base_acceptance;
       {
         std::unique_lock lock(work_mutex_);
@@ -1192,17 +1272,8 @@ class SwapChain final : public IDXGISwapChain4 {
           result = S_FALSE;
         } else {
           base_acceptance = TakeBaseReceiptLocked(item.sequence);
-          if (confirmation_count_ != 0) {
-            const auto& batch = confirmations_[confirmation_head_];
-            if (item.sequence >= batch.first && item.sequence - batch.first < batch.outputs) {
-              confirmed_batch = batch;
-              confirmed_position = static_cast<unsigned>(item.sequence - batch.first);
-              if (confirmed_position + 1 == batch.outputs) {
-                confirmation_head_ = (confirmation_head_ + 1) % confirmations_.size();
-                --confirmation_count_;
-              }
-            }
-          }
+          confirmation = TakeConfirmationLocked(item.sequence);
+          if (confirmed_batch.outputs != 0) confirmed_position = static_cast<unsigned>(item.sequence - confirmed_batch.first);
         }
       }
       const bool high_multiplier = item.snapshot.has_value() && confirmed_batch.source_id != 0
@@ -1302,6 +1373,7 @@ class SwapChain final : public IDXGISwapChain4 {
         waiting_for_confirmation_ = false;
         if (confirmed() && !HasUnacceptedBase()) {
           base_acceptance = TakeBaseReceiptLocked(item.sequence);
+          confirmation = TakeConfirmationLocked(item.sequence);
           can_pace = !stopping_ && !capacity_pressure_ && !item.display_paced && timing_->BeginRelease(item.arrival);
         } else {
           result = S_FALSE;
@@ -1317,7 +1389,7 @@ class SwapChain final : public IDXGISwapChain4 {
         plan = timing_->Schedule(item.arrival, head, can_pace);
       }
       const bool waiting_for_target = result == S_OK && plan.target > OutputQpc();
-      [[maybe_unused]] const bool waited = waiting_for_target
+      const bool waited = waiting_for_target
           && timing_->WaitUntil(plan.target, confirmed_interpolation ? high_plan.expires : 0);
 #if defined(NR_NEXUS_DEV_CONTROL)
       const auto completed = (transfer.fence_value != 0 ? staged_.Fence()->GetCompletedValue() : 0);
@@ -1386,6 +1458,10 @@ class SwapChain final : public IDXGISwapChain4 {
         }
       }
       [[maybe_unused]] const auto returned = OutputQpc();
+      if (const auto owner = pacing_attribution.Observe(confirmed_batch, item.sequence,
+              waited && entry >= plan.target, result); owner.has_value()) {
+        timing_->RecordPacingOwner(confirmation.pacing_epoch, *owner);
+      }
       if (base_acceptance != nullptr && result != S_OK) {
         // A later I or B must not overtake this source. RetireTo can recover
         // the unaccepted B from its ingress image on the original chain.
@@ -1477,7 +1553,7 @@ class SwapChain final : public IDXGISwapChain4 {
   std::condition_variable work_changed_;
   RetainedCopy retained_copy_;  // Protected by the exclusive present lock.
   std::array<Output, std::max<UINT>(DXGI_MAX_SWAP_CHAIN_BUFFERS, StagedOutput::SNAPSHOT_CAPACITY)> jobs_;
-  std::array<ConfirmedOutputPacing::Batch, DXGI_MAX_SWAP_CHAIN_BUFFERS> confirmations_{};
+  std::array<Timing::ConfirmedOutput, DXGI_MAX_SWAP_CHAIN_BUFFERS> confirmations_{};
   std::deque<BaseOutputReceipt> confirmed_bases_;
   std::deque<BaseFrame> recovered_bases_;
   std::thread worker_;
