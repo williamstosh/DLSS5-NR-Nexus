@@ -262,6 +262,29 @@
   check(!runtime::pass_follow[0].load() && runtime::kLookResult[1].halo.Get() == .7f
             && runtime::kLookResult[1].accumulation_mode.Get() == 2.f,
         "r7 result inheritance preserves independent appearance and stored result values");
+  const auto saved_stage = runtime::pass_stage[0].exchange(2u);  // Upscaled.
+  const auto inherited_plan = runtime::RequestedStagePlan();
+  check(inherited_plan.valid && inherited_plan.effective[1] == renodx::addons::dlss5::stage_plan::Stage::UPSCALED,
+        "inherited temporal permission is tested on a post-upscaling pass");
+  const auto saved_classic = runtime::ui_classic_layout.load();
+  const float saved_pass1_pre_sr = runtime::kLookResult[0].accumulation_pre_sr.Get();
+  const float saved_pass2_pre_sr = runtime::kLookResult[1].accumulation_pre_sr.Get();
+  for (const bool classic : {false, true}) {
+    runtime::ui_classic_layout = classic;
+    for (const bool inherited_pre_sr : {false, true}) {
+      runtime::kLookResult[0].accumulation_pre_sr.Store(inherited_pre_sr ? 1.f : 0.f);
+      runtime::kLookResult[1].accumulation_pre_sr.Store(inherited_pre_sr ? 0.f : 1.f);
+      frame(); frame();
+      check(has_text(inherited_pre_sr ? "Also before upscaling: On" : "Also before upscaling: Off")
+                && !has_text(inherited_pre_sr ? "Also before upscaling: Off" : "Also before upscaling: On"),
+            "both layouts show Pass 1's inherited pre-upscaling permission, not the stored independent value");
+    }
+  }
+  runtime::ui_classic_layout = saved_classic;
+  runtime::kLookResult[0].accumulation_pre_sr.Store(saved_pass1_pre_sr);
+  runtime::kLookResult[1].accumulation_pre_sr.Store(saved_pass2_pre_sr);
+  runtime::pass_stage[0] = saved_stage;
+  frame(); frame();
   reveal_result();
   click(switch_for_label(ui::text::kInheritResult));
   click(find("expand_all"));

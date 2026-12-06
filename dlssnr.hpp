@@ -36002,6 +36002,8 @@ inline void DrawSectionStackingResolution(const ui::PanelText& text) {
         const char* const modes[] = {"Off", "Optical flow accumulation", "Optical flow accumulation+"};
         ImGui::Text("%s: %s · %.0f ms", text.Tr("NR temporal stabilization"),
             text.Tr(modes[static_cast<uint32_t>(inherited.accumulation)]), inherited.accumulation_ms);
+        ImGui::TextWrapped("%s: %s", text.Tr("Also before upscaling"),
+            text.Tr(kLookResult[0].accumulation_pre_sr.Get() != 0.f ? "On" : "Off"));
         DrawLookAccumulationStatus(text, pass);
       } else {
         DrawSectionLookResult(text, pass, false);
