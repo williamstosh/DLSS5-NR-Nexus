@@ -538,25 +538,50 @@ int main() {
       check(runtime::kSetIndependentDxgiBackend.Get() == 1 && intel.interpolations == 3 && intel.xell_minimum_interval_us == 8000,
             "Intel request selects the DXGI engine and maps saved frame count and XeLL FPS");
       const auto& multiplier = runtime::kSetXeFGInterpolations;
-      for (const uint32_t count : {1u, 5u}) {
+      const auto* multiplier_rule = renodx::addons::dlss5::presets::FindRule(multiplier.key);
+      check(multiplier_rule != nullptr, "the independent XeFG count has a preset and command rule");
+      for (const uint32_t count : {1u, 2u, 3u}) {
         multiplier.Commit(static_cast<float>(count));
         check(multiplier.Get() == static_cast<float>(count)
                   && runtime::ReadPresentRestoreRaw(multiplier.key) == std::to_string(count)
-                  && runtime::RequestedStandaloneXeFGSettings().interpolations == count,
-              "committing the 2x or 6x multiplier saves it and immediately changes the frontend request");
-        multiplier.Store(count == 1u ? 5.f : 1.f);
+                  && runtime::RequestedStandaloneXeFGSettings().interpolations == count
+                  && multiplier_rule != nullptr && runtime::preset_ui::ValidateValue(*multiplier_rule, count),
+              "committing an available 2x through 4x multiplier saves and forwards its exact count");
+        multiplier.Store(count == 1u ? 3.f : 1.f);
         runtime::LoadConfiguration();
         check(multiplier.Get() == static_cast<float>(count)
                   && runtime::RequestedStandaloneXeFGSettings().interpolations == count,
-              "the production loader restores the saved 2x or 6x setting");
+              "the production loader restores each available multiplier");
       }
-      for (const char* invalid : {"0", "6"}) {
+      for (const char* legacy : {"4", "5"}) {
+        check(WritePrivateProfileStringA(runtime::kConfigSection, multiplier.key, legacy, ".\\ReShade.ini") != FALSE,
+              "write an old 5x or 6x choice to the isolated INI");
+        runtime::LoadConfiguration();
+        check(multiplier.Get() == 3.f && runtime::RequestedStandaloneXeFGSettings().interpolations == 3u
+                  && runtime::ReadPresentRestoreRaw(multiplier.key) == std::string_view(legacy),
+              "old 5x and 6x values load as effective 4x without rewriting the saved preference");
+        const auto blocked = static_cast<uint32_t>(*legacy - '0');
+        multiplier.Store(static_cast<float>(blocked));
+        multiplier.Commit(static_cast<float>(blocked));
+        check(multiplier.Get() == 3.f && runtime::RequestedStandaloneXeFGSettings().interpolations == 3u
+                  && runtime::ReadPresentRestoreRaw(multiplier.key) == std::string_view(legacy)
+                  && multiplier_rule != nullptr && !runtime::preset_ui::ValidateValue(*multiplier_rule, blocked),
+              "reject a new disabled count without changing the live request or the legacy INI");
+      }
+      multiplier.Commit(2.f);
+      multiplier.Commit(4.f);
+      multiplier.Commit(5.f);
+      multiplier.Commit(2.5f);
+      check(multiplier.Get() == 2.f && runtime::RequestedStandaloneXeFGSettings().interpolations == 2u
+                && runtime::ReadPresentRestoreRaw(multiplier.key) == "2",
+            "a deliberate valid change replaces the legacy value while new 5x, 6x and fractional choices are ignored");
+      for (const char* invalid : {"0", "6", "2.5"}) {
         check(WritePrivateProfileStringA(runtime::kConfigSection, multiplier.key, invalid, ".\\ReShade.ini") != FALSE,
-              "write an out-of-range interpolation count to the isolated INI");
-        multiplier.Store(5.f);
+              "write a malformed or out-of-range interpolation count to the isolated INI");
+        multiplier.Store(3.f);
         runtime::LoadConfiguration();
         check(multiplier.Get() == 1.f && runtime::RequestedStandaloneXeFGSettings().interpolations == 1u,
-              "an out-of-range interpolation count reloads as the 2x default");
+              "an invalid interpolation count reloads as the 2x default");
       }
       std::puts("PASS production XeFG multiplier live preference");
       const auto& xefg_pacing = runtime::kSetXeFGPresentPacing;

@@ -1299,12 +1299,19 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(shows(std::string(ui::Tr("Generated frames reported by SDK")) + ": 1"),
             "the matching Intel receipt still displays its SDK diagnostic");
       const auto current_prefix = std::string(ui::Tr("This window")) + ": ";
-      for (const uint32_t count : {3u, 4u, 5u, 1u, 2u}) {
+      click(find(xefg_multiplier_combo));
+      for (const char* label : {"5x", "6x"}) {
+        const auto option = find(label);
+        check(option.disabled && (option.window->Flags & ImGuiWindowFlags_Popup) != 0,
+              "the independent Intel multiplier shows unsupported high choices as disabled");
+      }
+      click(find("2x"));
+      for (const uint32_t count : {3u, 1u, 2u}) {
         click(find(xefg_multiplier_combo));
         const auto label = std::to_string(count + 1u) + "x";
         const auto option = find(label);
         check(option.label == label && (option.window->Flags & ImGuiWindowFlags_Popup) != 0 && !option.disabled,
-              "the live multiplier popup enables every choice with a 2x Intel receipt");
+              "the live multiplier popup enables 2x through 4x with a 2x Intel receipt");
         click(option);
         check(multiplier.Get() == static_cast<float>(count)
                   && runtime::ReadPresentRestoreRaw(multiplier.key) == std::to_string(count)

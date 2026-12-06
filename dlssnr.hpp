@@ -31662,6 +31662,8 @@ inline std::optional<double> ParseIndependentTemporalParameterValue(size_t index
   if (key == "NRAmdFlowRefinement" && number > static_cast<uint32_t>(temporal_backend::AmdFlowRefinement::HIGH)) return {};
   if (key == kMissingDepthPolicyKey && number > static_cast<uint32_t>(temporal_backend::DepthPolicy::INTERMITTENT)) return {};
   if (key == "NRNvofOutputGrid" && !temporal_backend::ValidNvofOutputGrid(number)) return {};
+  // Disk observation also reads historical preferences, before the loader
+  // maps them to the currently available independent XeFG range.
   if (key == "NRIndependentXeFGFrames"
       && (number == 0 || number > ui::independent_fg_panel::kMaxSavedXeFGInterpolations)) return {};
   if ((key == presets::XEFG_PRESENT_PACING_KEY || key == presets::XEFG_DX11_COPY_ORDER_KEY
@@ -31896,6 +31898,7 @@ struct Setting {
   }
   // The value alone; the committing control owns persistence and side effects.
   void Store(float value) const {
+    if (!AcceptsValue(value)) return;
     std::unique_lock config_lock(present_restore_configuration.mutex);
     if (u == &present_sdr_restore_policy) {
       if (!present_sdr_restore_config_writable.load(std::memory_order_relaxed)) return;
@@ -31952,7 +31955,7 @@ struct Setting {
   }
   // A player's change: the value, its config write and its restart.
   void Commit(float value) const {
-    if (!CanWrite()) return;
+    if (!CanWrite() || !AcceptsValue(value)) return;
     if (u == &present_sdr_restore_policy
         && !present_sdr_restore_config_writable.load(std::memory_order_relaxed)) return;
     const bool model_selection = IsModelSelection();
@@ -31988,6 +31991,10 @@ struct Setting {
     if (!model_steering || steering_changed) {
       fg::xefg::ReconcileNrService();
     }
+  }
+
+  bool AcceptsValue(float value) const noexcept {
+    return u != &xefg_interpolations || ui::independent_fg_panel::IsSelectableXeFGInterpolationCount(value);
   }
 
   bool CanWrite() const {
@@ -34656,7 +34663,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     if (ImGui::BeginCombo("##independent_xefg_multiplier", selected.c_str())) {
       for (uint32_t count = 1; count <= panel::kMaxSavedXeFGInterpolations; ++count) {
         const auto label = std::to_string(count + 1u) + "x";
-        if (ImGui::Selectable(label.c_str(), count == chosen)) {
+        const auto flags = (panel::IsSelectableXeFGInterpolationCount(count) ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_Disabled);
+        if (ImGui::Selectable(label.c_str(), count == chosen, flags)) {
           kSetXeFGInterpolations.Commit(static_cast<float>(count));
           chosen = xefg_interpolations.load(std::memory_order_relaxed);
         }
@@ -39626,8 +39634,7 @@ inline void LoadConfiguration() {
   nvof_input_width = SanitizeEnumKey(saved_nvof_input_width, 960u, temporal_backend::MIN_MOTION_ANALYSIS_EXTENT,
                                      temporal_backend::MAX_MOTION_ANALYSIS_EXTENT, kSetNvofInputWidth.key);
   nvof_temporal_hints = saved_nvof_temporal_hints;
-  xefg_interpolations = SanitizeEnumKey(saved_xefg_interpolations, 1u, 1u,
-      ui::independent_fg_panel::kMaxSavedXeFGInterpolations, kSetXeFGInterpolations.key);
+  xefg_interpolations = ui::independent_fg_panel::NormalizeSavedXeFGInterpolationCount(saved_xefg_interpolations);
   standalone_xefg_present_pacing.store(saved_xefg_present_pacing, std::memory_order_relaxed);
   standalone_xefg_dx11_copy_order.store(saved_xefg_dx11_copy_order, std::memory_order_relaxed);
   standalone_xefg_high_priority_display_queue.store(saved_xefg_high_priority_display_queue, std::memory_order_relaxed);
