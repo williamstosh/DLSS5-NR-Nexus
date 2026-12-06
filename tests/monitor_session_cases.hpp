@@ -284,7 +284,8 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
     r::ObserveNrEvaluation(stage_id, nullptr, feature, reset_slot, group.begin,
         NVSDK_NGX_Result_FAIL_UnableToInitializeFeature, plan, &target);
     check(!select(neutral, output_a, r::SteadyNowNs()), "a real failure invalidates already completed ordinary execution evidence");
-    check(select(make_proof(), output_a, r::SteadyNowNs()), "the next completed group can recover from a failure");
+    const auto recovered = make_proof();
+    check(select(recovered, output_a, r::SteadyNowNs()), "the next completed group can recover from a failure");
     const auto obsolete = make_proof();
     r::ObserveLocalHistoryReset(stage_id, 0, r::kResetDimensions);
     check(!select(obsolete, output_a, r::SteadyNowNs()), "actual model geometry recreation invalidates prior execution evidence");
