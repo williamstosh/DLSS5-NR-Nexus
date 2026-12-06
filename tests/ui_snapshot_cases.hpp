@@ -2429,6 +2429,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         IDXGISwapChain4* frontend = nullptr;
         HWND window = nullptr;
         uint64_t generation = 0;
+        fixture_rate::AcceptedOutputRate physical_rate;
+        UINT physical_ordinal = 0;
+        int64_t sampled_ns = 0;
         unsigned intervals = 0, accepted = 0, mismatches = 0;
       } calls;
       constexpr uint64_t generation = 7;
@@ -2443,7 +2446,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           ++calls.mismatches;
           return false;
         }
-        *rate = 73.;
+        const auto sampled_rate = calls.physical_rate.Read(calls.sampled_ns);
+        if (!sampled_rate.has_value()) return false;
+        *rate = *sampled_rate;
         return true;
       };
       module->read_display_intervals_dxgi = +[](IDXGISwapChain4* frontend, HWND hwnd, uint64_t current,
@@ -2479,24 +2484,79 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto saved_window = std::exchange(fg_runtime->window, window);
       const auto saved_monitor_state = runtime::ui_runtime_monitor_state;
       const auto* saved_monitor_view = runtime::ui_monitor_view;
+      const auto saved_fg_status = runtime::present_streams.at(owner_key).temporal_fg_status;
+      const auto saved_fg_status_ns = runtime::present_streams.at(owner_key).temporal_fg_status_ns;
       const bool saved_monitor_requested = runtime::monitor_requested.exchange(false);
       const bool saved_hud_fixture = std::exchange(independent_hud_fixture, false);
-      const auto check_accepted = [&] {
+      const auto publish_batch = [&](uint64_t source, UINT interpolations, bool have_sample = true) {
+        if (have_sample) {
+          // Model the physical counter advancing on each accepted I and B.
+          for (UINT index = 0; index <= interpolations; ++index) ++calls.physical_ordinal;
+          calls.sampled_ns += 100'000'000;
+          calls.physical_rate.Observe(calls.physical_ordinal, calls.sampled_ns);
+        }
+        {
+          renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+          auto& stream = runtime::present_streams.at(owner_key);
+          stream.temporal_epoch = calls.generation;
+          stream.temporal_source.pair.current.source.sequence = source;
+        }
+        const backend::WindowReceiptDx12 receipt{
+            .result = interpolations != 0 ? backend::WindowResult::READY : backend::WindowResult::WARMING,
+            .source_epoch = calls.generation, .source_sequence = source,
+            .first_color_read_submitted = true, .generation_scheduled = interpolations != 0};
+        bool attached = false;
+        runtime::PublishIndependentWindowFrame(reinterpret_cast<uintptr_t>(calls.frontend), calls.generation,
+            receipt, S_OK, have_sample ? std::optional<uint64_t>(calls.physical_ordinal) : std::nullopt,
+            0., -1, 0, &attached);
+        check(attached, "the physical count follows the registered application's real submitted callback");
+      };
+      const auto publish_groups = [&](UINT interpolations) {
+        const auto start = std::chrono::steady_clock::now();
+        for (uint64_t source = 1; source <= 7; ++source) {
+          std::this_thread::sleep_until(start + std::chrono::milliseconds(100 * (source - 1)));
+          publish_batch(source, interpolations);
+        }
+      };
+      const auto check_accepted = [&](double expected) {
         const auto& monitor = runtime::monitor_snapshot.monitor;
-        check(std::exchange(calls.accepted, 0u) > 0 && monitor.output_rates.accepted_output_fps == 73.
-                  && monitor.summary.fps == "73" && std::string_view(monitor.summary.fps_tip) == "Submitted FPS",
+        check(std::exchange(calls.accepted, 0u) > 0 && monitor.output_rates.accepted_output_fps.has_value()
+                  && std::abs(*monitor.output_rates.accepted_output_fps - expected) < 0.001
+                  && monitor.summary.fps == std::to_string(std::lround(expected))
+                  && std::string_view(monitor.summary.fps_tip) == "Submitted FPS",
               "visible UI routes keep the independent accepted FPS on its existing submission source");
       };
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        runtime::present_streams.at(owner_key).temporal_xefg_ui->pacing_owner = backend::PacingOwner::UNCONFIRMED;
+      }
+      publish_batch(1, 0, false);
+      independent_hud_fixture = true;
+      runtime::monitor_requested = true;
+      settle();
+      {
+        const auto& monitor = runtime::monitor_snapshot.monitor;
+        const auto doubled = std::string(ui::Tr("Pending confirmation")) + " · " + ui::Tr("Pending confirmation");
+        check(monitor.output_rates.accepted_output_owner && monitor.summary.fps.empty()
+                  && monitor.summary.fg == ui::Tr("Pending confirmation")
+                  && monitor.fg_pacing_label != nullptr && std::string_view(monitor.fg_pacing_label) == "Pending confirmation"
+                  && std::ranges::none_of(rendered_text, [&](const auto& item) { return item.text == doubled; }),
+              "empty independent evidence has no headline and the identical pending labels draw once");
+      }
+      independent_hud_fixture = false;
+      runtime::monitor_requested = false;
+      calls.intervals = 0;
+      publish_groups(0);
       for (const auto page : {fg_panel::Page::QUALITY, fg_panel::Page::MULTIPASS}) {
         runtime::ui_menu_page = static_cast<int>(page);
         settle();
         check(calls.intervals == 0, "Home Quality and Multi-Pass do not renew display intervals with F11 hidden");
-        check_accepted();
+        check_accepted(10.);
       }
       runtime::ui_menu_page = static_cast<int>(fg_panel::Page::FRAME_GENERATION);
       settle();
       check(std::exchange(calls.intervals, 0u) > 0, "Home Frame generation renews display intervals with F11 hidden");
-      check_accepted();
+      check_accepted(10.);
 
       independent_hud_fixture = true;
       runtime::monitor_requested = true;
@@ -2505,7 +2565,36 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(calls.intervals > 0 && intervals && intervals->samples == 12
                 && intervals->p50_ms == 5. && intervals->p95_ms == 17. && calls.mismatches == 0,
             "passive F11 renews and reads intervals for the exact attached frontend, window and generation");
-      check_accepted();
+      check_accepted(10.);
+      check(runtime::monitor_snapshot.monitor.summary.fg == ui::Tr("Pending confirmation"),
+            "an independently accepted base proves a rate but no FG multiplier");
+
+      const auto routed = fixture_rate::RegisterXeFGOutput(0xF11201, fg_runtime->output.device, 0xF11202,
+          fg_runtime->output.swapchain);
+      check(routed && routed.swapchain != fg_runtime->output.swapchain && runtime::MatchRuntimeOutput(&*fg_runtime) == routed,
+            "the same registered application buffer can resolve to a separate SDK view");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        auto& stream = runtime::present_streams.at(owner_key);
+        stream.application_output = routed;
+      }
+      ++calls.generation;
+      calls.physical_rate = {};
+      publish_batch(1, 0, false);
+      settle();
+      check(runtime::monitor_snapshot.monitor.output_rates.accepted_output_owner
+                && runtime::monitor_snapshot.monitor.summary.fps.empty()
+                && runtime::monitor_snapshot.monitor.summary.fg == ui::Tr("Pending confirmation"),
+            "the SDK view retains independent ownership through a generation change and drops the old rates");
+      publish_groups(2);
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        runtime::present_streams.at(owner_key).temporal_xefg_ui->pacing_owner = backend::PacingOwner::NVIDIA_DRIVER;
+      }
+      settle();
+      check_accepted(30.);
+      check(runtime::monitor_snapshot.monitor.summary.fg == "3x",
+            "two physical I submissions and one B reach the production F11 multiplier");
       const auto* pacing_label = runtime::monitor_snapshot.monitor.fg_pacing_label;
       check(pacing_label != nullptr && std::string_view(pacing_label) == "NVIDIA driver",
             "F11 projects the current Intel window's submitted pacing owner");
@@ -2517,6 +2606,62 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       pacing_label = runtime::monitor_snapshot.monitor.fg_pacing_label;
       check(pacing_label != nullptr && std::string_view(pacing_label) == "Pending confirmation",
             "a reset removes the old driver label on the next F11 draw");
+
+      ++calls.generation;
+      calls.physical_rate = {};
+      publish_batch(1, 0, false);
+      settle();
+      check(runtime::monitor_snapshot.monitor.summary.fps.empty()
+                && runtime::monitor_snapshot.monitor.summary.fg == ui::Tr("Pending confirmation"),
+            "the same output view cannot keep the prior buffer generation's headline or multiplier");
+      publish_groups(3);
+      settle();
+      check_accepted(40.);
+      check(runtime::monitor_snapshot.monitor.summary.fg == "4x",
+            "three physical I submissions and one B reach the production F11 multiplier");
+
+      constexpr uintptr_t other_window = 0xF11203;
+      constexpr uintptr_t other_native = 0xF11204;
+      const std::array<uintptr_t, 1> primary_buffer{fg_runtime->buffers[0].handle};
+      constexpr std::array<uintptr_t, 1> unrelated_buffer{0xF11205};
+      fixture_rate::RegisterPresentOutput(other_window, routed.device, fg_runtime->output.swapchain, unrelated_buffer);
+      check(!fixture_rate::FindPresentColorOwnerForRoute(routed)
+                && runtime::MatchRuntimePresentOwner(&*fg_runtime).owner == fg_runtime->output,
+            "two registrations can resolve to one SDK view while the current HUD backbuffer identifies just one");
+      settle();
+      check_accepted(40.);
+      fixture_rate::RegisterPresentOutput(other_window, routed.device, fg_runtime->output.swapchain, primary_buffer);
+      settle();
+      check(!runtime::monitor_snapshot.monitor.output_rates.accepted_output_owner,
+            "an ambiguous HUD backbuffer cannot borrow the last independent output sampler");
+      // Unlink the secondary registration so its teardown leaves the primary SDK view in place.
+      fixture_rate::RegisterPresentOutput(other_window, routed.device, other_native, unrelated_buffer);
+      fixture_rate::DestroyPresentOutput(other_window);
+      settle();
+      check_accepted(40.);
+
+      const auto replacement_view = fixture_rate::RegisterXeFGOutput(routed.swapchain, routed.device, routed.view,
+          fg_runtime->output.swapchain);
+      settle();
+      check(replacement_view != routed && !runtime::monitor_snapshot.monitor.output_rates.accepted_output_owner,
+            "reusing an SDK view address cannot read results from its retired generation");
+      fixture_rate::ReleaseXeFGOutput(replacement_view);
+      const std::array<uintptr_t, 1> other_buffer{fg_runtime->buffers[1].handle};
+      fixture_rate::RegisterPresentOutput(fg_runtime->output.swapchain, fg_runtime->output.device,
+          fg_runtime->output.swapchain, primary_buffer);
+      fixture_rate::RegisterPresentOutput(other_window, fg_runtime->output.device, other_native, other_buffer);
+      settle();
+      check(!runtime::monitor_snapshot.monitor.output_rates.accepted_output_owner,
+            "the new application registration cannot read the retired SDK view's counts");
+      fg_runtime->current_buffer = 1;
+      settle();
+      check(!runtime::monitor_snapshot.monitor.output_rates.accepted_output_owner
+                && runtime::monitor_snapshot.monitor.summary.fg == ui::Tr("Pending confirmation")
+                && runtime::monitor_snapshot.monitor.fg_pacing_label == nullptr && calls.mismatches == 0,
+            "a same-device window cannot borrow an independent rate or pacing label");
+      fg_runtime->current_buffer = 0;
+      fixture_rate::DestroyPresentOutput(other_window);
+      std::puts("PASS F11 independent output counts and application/SDK identity");
 
       runtime::monitor_requested = saved_monitor_requested;
       independent_hud_fixture = saved_hud_fixture;
@@ -2530,6 +2675,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         stream.temporal_fg_ui = saved_owner;
         stream.temporal_fg_cadence.application_generation = saved_generation;
         stream.temporal_xefg_ui = std::move(saved_diagnostics);
+        stream.temporal_fg_status = saved_fg_status;
+        stream.temporal_fg_status_ns = saved_fg_status_ns;
       }
       {
         std::unique_lock lock(temporal_client::modules.mutex);
