@@ -105,7 +105,7 @@ inline constexpr Translation kPtBr[] = {
     {"Current pacing", "Cadência atual"},
     {"Frame generation needs to be rebuilt for this window.", "É necessário recriar a geração de quadros para esta janela."},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "O modo de cadência de quadros selecionado está indisponível. Apenas os quadros base são exibidos."},
-    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "Recomendamos limitar a taxa de quadros no driver de vídeo ou no RTSS a 3–4 FPS abaixo da taxa de atualização da tela."},
+    {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "Para obter a melhor experiência, limite a taxa de quadros no driver de vídeo ou no RTSS a 3–4 FPS abaixo da taxa de atualização da tela e ative a sincronização vertical."},
     {"XeLL output FPS limit", "Limite de FPS de saída do XeLL"},
     {"Caps base and generated frames together. Zero adds no cap.", "Limita a soma de quadros base e gerados. Zero não impõe limite."},
     {"This window has no confirmed XeLL timing point for an output limit.", "Esta janela não tem um ponto de sincronização XeLL confirmado para limitar a saída."},

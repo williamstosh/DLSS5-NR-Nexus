@@ -105,7 +105,7 @@ inline constexpr Translation kEs[] = {
     {"Current pacing", "Ritmo activo"},
     {"Frame generation needs to be rebuilt for this window.", "Es necesario reinicializar la generación de fotogramas para esta ventana."},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "La opción seleccionada de ritmo de fotogramas no está disponible. Solo se muestran los fotogramas base."},
-    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "Recomendamos fijar el límite de FPS en el controlador gráfico o en RTSS a 3–4 FPS por debajo de la frecuencia de actualización de tu pantalla."},
+    {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "Para disfrutar de la mejor experiencia, fija el límite de FPS en el controlador gráfico o en RTSS a 3–4 FPS por debajo de la frecuencia de actualización de tu pantalla y activa la sincronización vertical."},
     {"XeLL output FPS limit", "Límite de FPS de salida de XeLL"},
     {"Caps base and generated frames together. Zero adds no cap.", "Limita la suma de fotogramas base y generados. Cero no aplica límite."},
     {"This window has no confirmed XeLL timing point for an output limit.", "Esta ventana no tiene un punto temporal de XeLL confirmado para limitar la salida."},

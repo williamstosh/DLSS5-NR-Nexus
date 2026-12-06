@@ -105,7 +105,7 @@ inline constexpr Translation kBg[] = {
     {"Current pacing", "Текущ каданс"},
     {"Frame generation needs to be rebuilt for this window.", "Генерирането на кадри за този прозорец трябва да се инициализира отново."},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "Избраният механизъм за каданс е недостъпен. Показват се само базовите кадри."},
-    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "Препоръчваме да зададете лимит на кадрите в графичния драйвер или в RTSS с 3–4 FPS под честотата на опресняване на дисплея."},
+    {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "За най-добро изживяване задайте в графичния драйвер или в RTSS лимит на кадрите с 3–4 FPS под честотата на опресняване на дисплея и включете вертикалната синхронизация."},
     {"XeLL output FPS limit", "Лимит на изходния FPS от XeLL"},
     {"Caps base and generated frames together. Zero adds no cap.", "Ограничава общата честота на основните и генерираните кадри. Нула означава без лимит."},
     {"This window has no confirmed XeLL timing point for an output limit.", "Този прозорец няма потвърдена точка на синхронизация с XeLL за изходния лимит."},

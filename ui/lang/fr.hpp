@@ -105,7 +105,7 @@ inline constexpr Translation kFr[] = {
     {"Current pacing", "Cadence actuelle"},
     {"Frame generation needs to be rebuilt for this window.", "La génération d’images doit être recréée pour cette fenêtre."},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "Le mécanisme de cadencement sélectionné est indisponible. Seules les images de base sont affichées."},
-    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "Nous recommandons de régler la limite d’images par seconde dans le pilote graphique ou dans RTSS à 3–4 FPS sous la fréquence de rafraîchissement de votre écran."},
+    {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "Pour une expérience optimale, réglez la limite d’images par seconde dans le pilote graphique ou dans RTSS à 3–4 FPS sous la fréquence de rafraîchissement de votre écran et activez la synchronisation verticale."},
     {"XeLL output FPS limit", "Limite d'IPS de sortie XeLL"},
     {"Caps base and generated frames together. Zero adds no cap.", "Limite le total des images de base et générées. 0 ne fixe aucune limite."},
     {"This window has no confirmed XeLL timing point for an output limit.", "Aucun point de synchronisation XeLL confirmé ne permet de limiter cette fenêtre."},

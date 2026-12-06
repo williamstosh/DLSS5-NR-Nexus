@@ -107,7 +107,7 @@ inline constexpr Translation kZhHant[] = {
     {"Current pacing", "目前排幀方"},
     {"Frame generation needs to be rebuilt for this window.", "目前視窗的影格生成需要重建。"},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "選擇的排幀方無法使用，僅顯示基礎影格。"},
-    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "建議在顯示卡驅動程式或 RTSS 中，將影格率上限設為比顯示器更新率低 3–4 FPS。"},
+    {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "建議在顯示卡驅動程式或 RTSS 中將影格率上限設為比顯示器更新率低 3–4 FPS，並開啟垂直同步，以獲得最佳體驗。"},
     {"XeLL output FPS limit", "XeLL 輸出影格率上限"},
     {"Caps base and generated frames together. Zero adds no cap.", "合計限制基礎影格與生成影格，設為 0 則不限。"},
     {"This window has no confirmed XeLL timing point for an output limit.", "這個視窗沒有經確認可用來限制影格率的 XeLL 時點。"},

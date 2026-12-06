@@ -105,7 +105,7 @@ inline constexpr Translation kDe[] = {
     {"Current pacing", "Aktive Bildtaktung"},
     {"Frame generation needs to be rebuilt for this window.", "Die Frame-Generierung für dieses Fenster muss neu aufgebaut werden."},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "Die gewählte Bildtaktung ist nicht verfügbar. Es werden nur Basisframes angezeigt."},
-    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "Wir empfehlen, das FPS-Limit im Grafiktreiber oder in RTSS auf 3–4 FPS unter der Bildwiederholrate des Monitors einzustellen."},
+    {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "Für das beste Spielerlebnis empfehlen wir, das FPS-Limit im Grafiktreiber oder in RTSS auf 3–4 FPS unter der Bildwiederholrate des Monitors einzustellen und VSync zu aktivieren."},
     {"XeLL output FPS limit", "XeLL-Ausgabe-FPS-Limit"},
     {"Caps base and generated frames together. Zero adds no cap.", "Begrenzt Basisframes und erzeugte Frames zusammen. 0 bedeutet kein Limit."},
     {"This window has no confirmed XeLL timing point for an output limit.", "Für dieses Fenster ist kein XeLL-Zeitpunkt zur Ausgabebegrenzung bestätigt."},

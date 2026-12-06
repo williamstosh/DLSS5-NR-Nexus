@@ -1089,7 +1089,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     if (fg_panel_snapshot) {
       const auto& shows = shows_temporal_text;
       const auto* cap_guidance = ui::Tr(
-          "We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.");
+          "For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.");
       const auto select_page = [&](fg_panel::Page page) {
         const bool dropdown = std::ranges::any_of(items, [](const auto& item) { return item.second.label == "##nr_pages"; });
         if (dropdown) click(find("##nr_pages"));
@@ -1146,6 +1146,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       settle();
       if (scenario.language == 14) {
         check(std::string_view(ui::Tr("Frame generation")) == "补帧", "the FG page uses its Simplified Chinese translation");
+        check(std::string_view(cap_guidance)
+                  == "建议在显卡驱动或 RTSS 中将帧率上限设为比显示器刷新率低 3–4 FPS，并开启垂直同步，以获得最佳体验",
+              "the always-visible FG guidance uses the exact Simplified Chinese wording");
       }
       const auto* fg_window = find("open_fg_diagnostics").window;
       const auto toggle_id = [&](const runtime::Setting& setting) {
@@ -1164,7 +1167,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(shows(engine_line("AMD FSR")) && !shows(restart_line), "the installed engine matches the initial saved engine");
       toggle_fg(false);
       check(shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::STOPPING))) && shows(cap_guidance),
-            "the attached AMD window reports stopping and keeps the frame cap tip when FG is Off");
+            "the attached AMD window reports stopping and keeps the frame cap and VSync tip when FG is Off");
       toggle_fg(true);
       check(shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::PREPARING))),
             "the attached window reports its existing preparing state when the request is turned On");

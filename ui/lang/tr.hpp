@@ -105,7 +105,7 @@ inline constexpr Translation kTr[] = {
     {"Current pacing", "Geçerli kare zamanlaması"},
     {"Frame generation needs to be rebuilt for this window.", "Bu pencere için kare oluşturma bileşeninin yeniden kurulması gerekiyor."},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "Seçilen kare zamanlama sağlayıcısı kullanılamıyor. Yalnızca temel kareler gösteriliyor."},
-    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "Grafik sürücüsünde veya RTSS'de FPS sınırını ekranın yenileme hızının 3–4 FPS altına ayarlamanızı öneririz."},
+    {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "En iyi deneyim için grafik sürücüsünde veya RTSS'de FPS sınırını ekranın yenileme hızının 3–4 FPS altına ayarlayın ve dikey senkronizasyonu etkinleştirin."},
     {"XeLL output FPS limit", "XeLL çıktı FPS sınırı"},
     {"Caps base and generated frames together. Zero adds no cap.", "Temel ve üretilen karelerin toplamını sınırlar. Sıfır sınır koymaz."},
     {"This window has no confirmed XeLL timing point for an output limit.", "Bu pencerenin çıktı sınırı için doğrulanmış bir XeLL zamanlama noktası yok."},

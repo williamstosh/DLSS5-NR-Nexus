@@ -105,7 +105,7 @@ inline constexpr Translation kIt[] = {
     {"Current pacing", "Cadenza attuale"},
     {"Frame generation needs to be rebuilt for this window.", "Per questa finestra occorre ricreare la generazione dei fotogrammi."},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "Il sistema di gestione della cadenza selezionato non è disponibile. Vengono mostrati solo i fotogrammi base."},
-    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "Consigliamo di impostare il limite di FPS nel driver grafico o in RTSS a 3–4 FPS al di sotto della frequenza di aggiornamento dello schermo."},
+    {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "Per un’esperienza ottimale, imposta il limite di FPS nel driver grafico o in RTSS a 3–4 FPS al di sotto della frequenza di aggiornamento dello schermo e attiva la sincronizzazione verticale."},
     {"XeLL output FPS limit", "Limite FPS in uscita XeLL"},
     {"Caps base and generated frames together. Zero adds no cap.", "Limita insieme i fotogrammi di base e quelli generati. Zero non impone limiti."},
     {"This window has no confirmed XeLL timing point for an output limit.", "Questa finestra non ha un punto temporale XeLL confermato per il limite di uscita."},

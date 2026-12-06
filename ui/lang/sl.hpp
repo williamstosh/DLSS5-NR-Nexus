@@ -105,7 +105,7 @@ inline constexpr Translation kSl[] = {
     {"Current pacing", "Trenutna razporeditev sličic"},
     {"Frame generation needs to be rebuilt for this window.", "Ustvarjanje sličic je treba za to okno znova vzpostaviti."},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "Izbrani način časovne razporeditve sličic ni na voljo. Prikazane so samo osnovne sličice."},
-    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "Priporočamo, da v grafičnem gonilniku ali RTSS nastavite omejitev hitrosti sličic na 3–4 FPS pod frekvenco osveževanja zaslona."},
+    {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "Za najboljšo izkušnjo v grafičnem gonilniku ali RTSS nastavite omejitev hitrosti sličic na 3–4 FPS pod frekvenco osveževanja zaslona in vklopite navpično sinhronizacijo."},
     {"XeLL output FPS limit", "Omejitev izhodnih FPS XeLL"},
     {"Caps base and generated frames together. Zero adds no cap.", "Omeji seštevek osnovnih in ustvarjenih sličic. Nič pomeni brez omejitve."},
     {"This window has no confirmed XeLL timing point for an output limit.", "To okno nima potrjene časovne točke XeLL za omejitev izhoda."},

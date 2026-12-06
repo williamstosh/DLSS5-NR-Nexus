@@ -105,7 +105,7 @@ inline constexpr Translation kJa[] = {
     {"Current pacing", "現在のペーシング"},
     {"Frame generation needs to be rebuilt for this window.", "このウィンドウのフレーム生成を再構築する必要があります。"},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "選択したフレームペーシングは利用できません。ベースフレームのみ表示します。"},
-    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "グラフィックスドライバーまたは RTSS で、フレームレートの上限をディスプレイのリフレッシュレートより 3～4 FPS 低く設定することをおすすめします。"},
+    {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "快適にプレイするには、グラフィックスドライバーまたは RTSS でフレームレートの上限をディスプレイのリフレッシュレートより 3～4 FPS 低く設定し、垂直同期を有効にすることをおすすめします。"},
     {"XeLL output FPS limit", "XeLL 出力 FPS 上限"},
     {"Caps base and generated frames together. Zero adds no cap.", "元フレームと生成フレームの合計を制限します。0 は無制限です。"},
     {"This window has no confirmed XeLL timing point for an output limit.", "このウィンドウでは、出力を制限できる XeLL のタイミングを確認できません。"},

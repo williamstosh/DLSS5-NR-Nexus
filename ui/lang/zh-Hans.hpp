@@ -107,7 +107,7 @@ inline constexpr Translation kZhHans[] = {
     {"Current pacing", "当前排帧方"},
     {"Frame generation needs to be rebuilt for this window.", "当前窗口的补帧需要重建。"},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "选择的排帧方不可用，仅显示基础帧。"},
-    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "建议在显卡驱动或 RTSS 中将最高帧率设为比显示器刷新率低 3–4 FPS。"},
+    {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "建议在显卡驱动或 RTSS 中将帧率上限设为比显示器刷新率低 3–4 FPS，并开启垂直同步，以获得最佳体验"},
     {"XeLL output FPS limit", "XeLL 输出帧率上限"},
     {"Caps base and generated frames together. Zero adds no cap.", "合计限制基础帧与生成帧。设为 0 则不限。"},
     {"This window has no confirmed XeLL timing point for an output limit.", "当前窗口没有已确认可用于限帧的 XeLL 时点。"},

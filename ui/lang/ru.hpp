@@ -105,7 +105,7 @@ inline constexpr Translation kRu[] = {
     {"Current pacing", "Текущий ритм вывода кадров"},
     {"Frame generation needs to be rebuilt for this window.", "Для этого окна нужно заново инициализировать генерацию кадров."},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "Выбранный механизм управления ритмом вывода кадров недоступен. Отображаются только базовые кадры."},
-    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "Рекомендуем установить в графическом драйвере или RTSS лимит кадров на 3–4 FPS ниже частоты обновления экрана."},
+    {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "Для комфортной игры установите в графическом драйвере или RTSS ограничение частоты кадров на 3–4 FPS ниже частоты обновления экрана и включите вертикальную синхронизацию."},
     {"XeLL output FPS limit", "Лимит выходных FPS XeLL"},
     {"Caps base and generated frames together. Zero adds no cap.", "Ограничивает суммарную частоту базовых и сгенерированных кадров. Ноль отключает лимит."},
     {"This window has no confirmed XeLL timing point for an output limit.", "Для этого окна нет подтверждённого момента XeLL для ограничения частоты вывода."},

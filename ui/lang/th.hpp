@@ -105,7 +105,7 @@ inline constexpr Translation kTh[] = {
     {"Current pacing", "การจัดจังหวะเฟรมปัจจุบัน"},
     {"Frame generation needs to be rebuilt for this window.", "ต้องเริ่มต้นระบบสร้างเฟรมใหม่สำหรับหน้าต่างนี้"},
     {"The selected pacing provider is unavailable. Only base frames are displayed.", "ไม่สามารถใช้ตัวจัดจังหวะเฟรมที่เลือกได้ แสดงเฉพาะเฟรมพื้นฐาน"},
-    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "แนะนำให้ตั้งขีดจำกัดอัตราเฟรมในไดรเวอร์กราฟิกหรือ RTSS ให้ต่ำกว่าอัตรารีเฟรชของจอแสดงผล 3–4 FPS"},
+    {"For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync.", "เพื่อประสบการณ์ที่ดีที่สุด แนะนำให้ตั้งขีดจำกัดอัตราเฟรมในไดรเวอร์กราฟิกหรือ RTSS ให้ต่ำกว่าอัตรารีเฟรชของจอแสดงผล 3–4 FPS และเปิดการซิงค์แนวตั้ง"},
     {"XeLL output FPS limit", "ขีดจำกัด FPS เอาต์พุตของ XeLL"},
     {"Caps base and generated frames together. Zero adds no cap.", "จำกัดจำนวนเฟรมพื้นฐานและเฟรมที่สร้างรวมกัน ตั้งเป็น 0 เพื่อไม่จำกัด"},
     {"This window has no confirmed XeLL timing point for an output limit.", "หน้าต่างนี้ไม่มีจังหวะ XeLL ที่ยืนยันแล้วสำหรับจำกัดเอาต์พุต"},

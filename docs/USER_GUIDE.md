@@ -115,7 +115,7 @@ At 3× or 4× in a compatible NVIDIA DX12 window, **Prefer NVIDIA driver** tries
 
 In the unreleased version, **Intel XeSS-FG multiplier** offers 2× (default), 3× and 4×. Compatible windowed NVIDIA DX12 games can switch between them while running. The game may briefly show only its base frames during the switch. 5× and 6× are disabled because the generated frames have not consistently matched the required timing between base frames.
 
-For frame generation, set the maximum frame rate in your graphics driver or RTSS to **3–4 FPS below your display’s refresh rate**. For a 120 Hz display, that is 116–117 FPS.
+For the best frame generation experience, set the frame rate limit in your graphics driver or RTSS to **3–4 FPS below your display’s refresh rate** and **enable VSync**. For a 120 Hz display, that is 116–117 FPS. If you select **NVIDIA driver** pacing explicitly, you can enable VSync in the NVIDIA driver and leave VSync off in the game.
 
 In **F11**, the FG cell shows the observed multiplier with the pacing owner beneath it. **Pending confirmation** means the monitor is waiting for a submission it can attribute. Switching multipliers or rebuilding the output clears the previous owner.
 
@@ -782,7 +782,7 @@ AMD FSR 在每对相邻游戏帧之间最多插入一张。**XeLL 输出帧率�
 
 未发布版本的 **Intel XeSS-FG 倍率**可选 2×（默认）、3× 和 4×。兼容的 NVIDIA DX12 游戏可在窗口模式下运行时换档，切换期间可能短暂只显示基础帧。5× 和 6× 暂时置灰，这两档生成的画面还不能稳定对应两张基础帧之间的各个时间点。
 
-使用补帧时，建议在显卡驱动或 RTSS 中将最高帧率设为**比显示器刷新率低 3–4 FPS**。例如，120 Hz 显示器可设为 116–117 FPS。
+使用补帧时，建议在显卡驱动或 RTSS 中将帧率上限设为**比显示器刷新率低 3–4 FPS**，并**开启垂直同步**，以获得最佳体验。例如，120 Hz 显示器可设为 116–117 FPS。如果明确选择 **NVIDIA 驱动**排帧，可在 NVIDIA 显卡驱动中开启垂直同步，并保持游戏内垂直同步关闭。
 
 **F11** 的补帧栏上方显示观测到的倍率，下方显示排帧方。**待确认**表示还没有可归属的插帧提交。切换倍率或重建输出后，监视器会清除旧归属。
 
