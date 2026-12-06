@@ -85,7 +85,7 @@ inline constexpr Translation kZhHans[] = {
     {"NVOF temporal hints", "NVIDIA光流时序提示"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "相邻源帧复用估算提示，切镜或断帧后仍会重置。"},
     {"XeSS-FG pacing (experimental)", "XeSS-FG 送显节奏（实验性）"},
-    {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "尝试让兼容窗口模式下独立 XeSS-FG 2x 的画面显示间隔更均匀。重启游戏后应用。不可用时沿用标准 XeSS-FG 送显。"},
+    {"Schedules standalone XeSS-FG output in compatible windows. Restart the game after changing this setting.", "在兼容窗口中调节独立 XeSS-FG 的出帧时机。更改此设置后请重启游戏。"},
     {"Displayed frame intervals", "实显帧间隔"},
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f ms / P95 %.1f ms（%u 个样本）"},
     {"No confirmed display intervals", "暂无已确认的实显间隔"},

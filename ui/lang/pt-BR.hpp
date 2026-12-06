@@ -83,7 +83,7 @@ inline constexpr Translation kPtBr[] = {
     {"NVOF temporal hints", "Dicas temporais do NVOF"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "Reutiliza dicas em quadros de origem adjacentes. Elas são redefinidas após um corte ou uma lacuna."},
     {"XeSS-FG pacing (experimental)", "Cadência de apresentação do XeSS-FG (experimental)"},
-    {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "Tenta regularizar os intervalos entre quadros com XeSS-FG independente a 2x em janelas compatíveis. Reinicie o jogo para aplicar. Se o modo estiver indisponível, será usada a apresentação padrão do XeSS-FG."},
+    {"Schedules standalone XeSS-FG output in compatible windows. Restart the game after changing this setting.", "Ajusta o momento de apresentação dos quadros do XeSS-FG independente em janelas compatíveis. Reinicie o jogo após alterar esta opção."},
     {"Displayed frame intervals", "Intervalos entre quadros exibidos"},
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f ms / P95 %.1f ms (%u amostras)"},
     {"No confirmed display intervals", "Nenhum intervalo de exibição confirmado"},

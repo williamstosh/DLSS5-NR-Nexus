@@ -2595,6 +2595,10 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
          .device_identity = +[](IUnknown* device) noexcept -> const void* {
            return renodx::utils::directx::NativeIdentity(device);
          },
+         .native_application_queue = +[](ID3D12CommandQueue* queue) noexcept {
+           renodx::utils::directx::NativeFromReShadeProxy(&queue);
+           return queue;
+         },
          .device_depth_shader = {static_cast<const std::byte*>(kStandaloneSdkDepthShader.data),
                                  kStandaloneSdkDepthShader.size},
          .create_paced_output = (bind_application_latency != nullptr ? create_paced_output : nullptr),

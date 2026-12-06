@@ -83,7 +83,7 @@ inline constexpr Translation kSl[] = {
     {"NVOF temporal hints", "Časovni namigi NVOF"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "Namigi se ponovno uporabijo med sosednjimi izvornimi sličicami. Po rezu ali preskoku se ponastavijo."},
     {"XeSS-FG pacing (experimental)", "Časovna razporeditev sličic XeSS-FG (poskusno)"},
-    {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "Poskuša izenačiti razmike med prikazanimi sličicami pri samostojnem XeSS-FG 2x v združljivem okenskem načinu. Za uveljavitev znova zaženite igro. Če možnost ni na voljo, se uporabi standardni prikaz XeSS-FG."},
+    {"Schedules standalone XeSS-FG output in compatible windows. Restart the game after changing this setting.", "Uravnava čas prikaza sličic samostojnega XeSS-FG v združljivih oknih. Po spremembi nastavitve znova zaženite igro."},
     {"Displayed frame intervals", "Razmiki med prikazanimi sličicami"},
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f ms / P95 %.1f ms (št. vzorcev: %u)"},
     {"No confirmed display intervals", "Ni potrjenih razmikov med prikazanimi sličicami"},

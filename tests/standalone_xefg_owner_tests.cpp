@@ -7,6 +7,7 @@
 #include "standalone_xefg_owner_cases.hpp"
 #include "standalone_xefg_pacing_cases.hpp"
 #include "standalone_xefg_handoff_cases.hpp"
+#include "standalone_xefg_direct_cases.hpp"
 
 int main() {
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -37,6 +38,16 @@ int main() {
   standalone_xefg_pacing_cases::Run(check);
   if (failures == pacing_begin) {
     std::cout << "PASS standalone XeFG bounded output pacing policy\n";
+  }
+  const auto first_present_begin = failures;
+  standalone_xefg_direct_cases::RunFirstPresentOwnership(check);
+  if (failures == first_present_begin) {
+    std::cout << "PASS SDK direct first-I submit ownership and Intel fallback evidence=CPU+MOCK\n";
+  }
+  const auto first_gate_begin = failures;
+  standalone_xefg_direct_cases::RunFirstGateFeedback(check);
+  if (failures == first_gate_begin) {
+    std::cout << "PASS SDK direct first-I readiness feedback and generation isolation evidence=CPU\n";
   }
   const bool handoff = standalone_xefg_handoff_cases::Run() == 0;
   check(handoff, "staged DX12 FG handoff under a held old fence");

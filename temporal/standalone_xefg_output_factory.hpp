@@ -78,7 +78,7 @@ class Factory final : public IDXGIFactory7 {
   Factory(HWND window, IDXGIFactory2* original_factory, IDXGIOutput* bound_output, ID3D12Device* expected_device,
           CreatePhysical create_physical, WrapOutput wrap_output, std::shared_ptr<void> wrap_context,
           DeviceIdentity identify = nullptr, bool high_priority_display_queue = false,
-          std::shared_ptr<PhysicalOutput> physical_output = {}) noexcept
+          std::shared_ptr<PhysicalOutput> physical_output = {}, bool sdk_native = false) noexcept
       : window_(window),
         original_(original_factory),
         bound_output_(bound_output),
@@ -88,7 +88,8 @@ class Factory final : public IDXGIFactory7 {
         wrap_context_(std::move(wrap_context)),
         identify_(identify),
         high_priority_display_queue_(high_priority_display_queue),
-        physical_output_(std::move(physical_output)) {
+        physical_output_(std::move(physical_output)),
+        sdk_native_(sdk_native) {
     original_.As(&factory3_);
     original_.As(&factory4_);
     original_.As(&factory5_);
@@ -97,7 +98,8 @@ class Factory final : public IDXGIFactory7 {
   }
 
   [[nodiscard]] bool Attached() const noexcept {
-    return creation_.load() == Creation::VIRTUAL_PUBLISHED;
+    const auto creation = creation_.load();
+    return creation == Creation::VIRTUAL_PUBLISHED || creation == Creation::NATIVE_PUBLISHED;
   }
   void FinishInitialization() noexcept {
     auto available = Creation::AVAILABLE;
@@ -185,7 +187,7 @@ class Factory final : public IDXGIFactory7 {
     Microsoft::WRL::ComPtr<ID3D12Device> producer_device;
     D3D12_COMMAND_QUEUE_DESC producer_description{};
     bool can_wrap = false;
-    if (wrap_output_ != nullptr && expected_device_ != nullptr
+    if ((wrap_output_ != nullptr || sdk_native_) && expected_device_ != nullptr
         && SUCCEEDED(device_or_queue->QueryInterface(IID_PPV_ARGS(&producer)))
         && producer != nullptr && SUCCEEDED(producer->GetDevice(IID_PPV_ARGS(&producer_device)))
         && producer_device != nullptr && SameObject(expected_device_.Get(), producer_device.Get(), identify_)
@@ -252,12 +254,49 @@ class Factory final : public IDXGIFactory7 {
         creation_.store(Creation::CLOSED);
         return DXGI_ERROR_INVALID_CALL;
       }
+      if (sdk_native_) {
+        // Returning an existing DXGI target cannot change its queue. Intel
+        // must be able to use the actual queue supplied at physical creation.
+        if (!SameObject(producer.Get(), physical_output_->queue_.Get())) {
+          creation_.store(Creation::CLOSED);
+          return DXGI_ERROR_UNSUPPORTED;
+        }
+        const auto result = physical_output_->chain_->QueryInterface(IID_PPV_ARGS(output));
+        creation_.store(SUCCEEDED(result) ? Creation::NATIVE_PUBLISHED : Creation::CLOSED);
+        return result;
+      }
       const auto result = try_wrap(physical_output_->chain_.Get(), physical_output_->queue_.Get(), false);
       if (result != S_OK) {
         creation_.store(Creation::CLOSED);
         return (FAILED(result) ? result : DXGI_ERROR_UNSUPPORTED);
       }
       return S_OK;
+    }
+    if (sdk_native_) {
+      if (!can_try_display || physical_output_ == nullptr) {
+        creation_.store(Creation::CLOSED);
+        return DXGI_ERROR_UNSUPPORTED;
+      }
+      Microsoft::WRL::ComPtr<IDXGISwapChain1> native;
+      const auto result = create_physical_(original_.Get(), device_or_queue, window, description, fullscreen,
+                                           physical_output, native.GetAddressOf());
+      creation_.store(Creation::CLOSED);
+      if (FAILED(result)) return result;
+      Microsoft::WRL::ComPtr<IDXGISwapChain4> native4;
+      DXGI_SWAP_CHAIN_DESC1 actual{};
+      HWND actual_window = nullptr;
+      if (native == nullptr || FAILED(native.As(&native4)) || FAILED(native4->GetHwnd(&actual_window))
+          || actual_window != window || FAILED(native4->GetDesc1(&actual))) return DXGI_ERROR_UNSUPPORTED;
+
+      physical_output_->chain_ = std::move(native4);
+      physical_output_->queue_ = producer;
+      physical_output_->restriction_ = physical_output;
+      physical_output_->window_ = window;
+      physical_output_->request_ = *description;
+      physical_output_->description_ = actual;
+      *output = native.Detach();
+      creation_.store(Creation::NATIVE_PUBLISHED);
+      return result;
     }
     if (can_try_display) {
       D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY high_priority{
@@ -371,7 +410,7 @@ class Factory final : public IDXGIFactory7 {
   }
 
  private:
-  enum class Creation { AVAILABLE, CREATING, PHYSICAL_CLAIMED, VIRTUAL_PUBLISHED, CLOSED };
+  enum class Creation { AVAILABLE, CREATING, PHYSICAL_CLAIMED, VIRTUAL_PUBLISHED, NATIVE_PUBLISHED, CLOSED };
 
   ~Factory() {
     // The staging swapchain retains its factory through worker shutdown and
@@ -420,6 +459,7 @@ class Factory final : public IDXGIFactory7 {
   const DeviceIdentity identify_;
   const bool high_priority_display_queue_;
   const std::shared_ptr<PhysicalOutput> physical_output_;
+  const bool sdk_native_;
   bool owns_physical_output_ = false;
 };
 

@@ -457,7 +457,12 @@ class SwapChain final : public IDXGISwapChain4 {
   }
 
   bool TryHandoffTo(SwapChain* next, uint64_t expected_outputs) noexcept {
-    if (next == nullptr || timing_->physical_ == nullptr || next->timing_->physical_ != timing_->physical_) return false;
+    if (next == nullptr || next->timing_->physical_ == nullptr) return false;
+    return TryHandoffToWriter(next, *next->timing_->physical_, expected_outputs);
+  }
+
+  bool TryHandoffToWriter(const void* next, PhysicalOutput& output, uint64_t expected_outputs) noexcept {
+    if (next == nullptr || timing_->physical_.get() != &output) return false;
     std::unique_lock present(present_mutex_, std::try_to_lock);
     if (!present.owns_lock()) return false;
     std::unique_lock work(work_mutex_, std::try_to_lock);
@@ -465,7 +470,7 @@ class SwapChain final : public IDXGISwapChain4 {
         || sequence_ != expected_outputs || FAILED(Failure())) return false;
     // Submitted copies remain ordered on the retained display queue, and
     // each receiver keeps its own storage alive through its copy fence.
-    return timing_->physical_->ChangeWriter(this, next);
+    return output.ChangeWriter(this, next);
   }
 
   uint64_t SubmittedSequence() const noexcept { return submitted_sequence_.load(std::memory_order_acquire); }

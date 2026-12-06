@@ -83,7 +83,7 @@ inline constexpr Translation kBg[] = {
     {"NVOF temporal hints", "Времеви подсказки за NVOF"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "Подсказките се използват между съседни изходни кадри. Нулират се след смяна на сцена или прекъсване."},
     {"XeSS-FG pacing (experimental)", "Интервали между кадрите на XeSS-FG (експериментално)"},
-    {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "Опитва да изравни интервалите между кадрите при съвместим самостоятелен XeSS-FG 2x в прозорец. Рестартирайте играта, за да приложите настройката. Ако режимът не е наличен, се използва стандартното представяне на XeSS-FG."},
+    {"Schedules standalone XeSS-FG output in compatible windows. Restart the game after changing this setting.", "Управлява момента на показване на кадрите от самостоятелния XeSS-FG в съвместими прозорци. След промяна рестартирайте играта."},
     {"Displayed frame intervals", "Интервали между показаните кадри"},
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f мс / P95 %.1f мс (брой измервания: %u)"},
     {"No confirmed display intervals", "Няма потвърдени интервали между показаните кадри"},

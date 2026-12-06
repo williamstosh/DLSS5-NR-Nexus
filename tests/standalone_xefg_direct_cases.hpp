@@ -1,0 +1,119 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <cstdint>
+#include <utility>
+
+#include <temporal/standalone_xefg_direct.hpp>
+#include <temporal/standalone_xefg_direct_gate_pacing.hpp>
+
+namespace standalone_xefg_direct_cases {
+namespace direct = renodx::addons::dlss5::temporal_backend::standalone_xefg::sdk_direct;
+
+template <typename Check>
+void RunFirstPresentOwnership(const Check& check) {
+  using direct::BatchPacingOwner;
+  direct::BatchPacing metered{.gate = 7};
+  check(!metered.CanSkipSdkPace(), "a queued gate alone cannot skip Intel Pace");
+  check(metered.OnFirstPresent(true) == BatchPacingOwner::NVIDIA_DRIVER && metered.CanSkipSdkPace(),
+        "accepted first I and its gate transfer pacing to NVIDIA");
+
+  direct::BatchPacing rejected{.gate = 8};
+  check(!rejected.OnFirstPresent(false).has_value() && !rejected.CanSkipSdkPace(),
+        "a rejected first I publishes no pacing owner and leaves Intel Pace enabled");
+  direct::BatchPacing sdk_fallback;
+  check(sdk_fallback.OnFirstPresent(true) == BatchPacingOwner::INTEL_SDK && !sdk_fallback.CanSkipSdkPace(),
+        "an accepted first I without a gate stays with the Intel SDK");
+  direct::BatchPacing resetting{.gate = 9, .reset_pending = true};
+  check(resetting.OnFirstPresent(true) == BatchPacingOwner::UNCONFIRMED && !resetting.CanSkipSdkPace(),
+        "a pending driver reset cannot publish NVIDIA ownership or bypass SDK pacing");
+
+  const bool no_controller = !direct::internal::current_controller.load();
+  check(no_controller, "the hook fixture starts without an SDK owner");
+  if (!no_controller) return;
+
+  struct OriginalCalls {
+    unsigned first = 0;
+    unsigned base = 0;
+    unsigned pace = 0;
+    bool arguments_correct = true;
+  } calls;
+  const auto old_present = std::exchange(direct::internal::original_present,
+      +[](void* presenter, UINT interval, UINT flags, uint64_t frame, const DXGI_PRESENT_PARAMETERS* parameters,
+          ID3D12Resource* const* images, bool generated) -> HRESULT {
+        auto* calls = static_cast<OriginalCalls*>(presenter);
+        calls->arguments_correct &= interval == 1 && flags == 0 && frame == 12 && parameters != nullptr
+            && images == nullptr && GetLastError() == ERROR_SUCCESS;
+        if (generated) {
+          ++calls->first;
+          SetLastError(ERROR_RETRY);
+          return DXGI_ERROR_WAS_STILL_DRAWING;
+        }
+        ++calls->base;
+        return S_OK;
+      });
+  const auto old_pace = std::exchange(direct::internal::original_pace,
+      +[](void* presenter, const void* bundle, uint8_t first_fence, const void* summary, uint32_t index) {
+        auto* calls = static_cast<OriginalCalls*>(presenter);
+        ++calls->pace;
+        calls->arguments_correct &= bundle == presenter && first_fence == 1 && summary == nullptr && index == 1;
+        return true;
+      });
+  const DXGI_PRESENT_PARAMETERS parameters{};
+  SetLastError(ERROR_SUCCESS);
+  const auto first_result = direct::internal::HookPresent(&calls, 1, 0, 12, &parameters, nullptr, true);
+  const auto first_error = GetLastError();
+  const bool pace_result = direct::internal::HookPace(&calls, &calls, 1, nullptr, 1);
+  SetLastError(ERROR_SUCCESS);
+  const auto base_result = direct::internal::HookPresent(&calls, 1, 0, 12, &parameters, nullptr, false);
+  direct::internal::original_pace = old_pace;
+  direct::internal::original_present = old_present;
+  check(first_result == DXGI_ERROR_WAS_STILL_DRAWING && first_error == ERROR_RETRY && pace_result && base_result == S_OK
+            && calls.first == 1 && calls.pace == 1 && calls.base == 1 && calls.arguments_correct,
+        "unowned hooks forward failed I, Intel Pace and B to the original entries exactly once");
+}
+
+template <typename Check>
+void RunFirstGateFeedback(const Check& check) {
+  constexpr int64_t MS = 1'000'000;
+  direct::FirstGateClock clock;
+  const direct::SourceHandoff first_source{.generation = 1, .epoch = 7, .sequence = 50, .sdk_present_id = 80,
+      .sdk_native_frame = 200, .outputs = 4, .handoff_ns = 100 * MS, .continuity = 1};
+  auto first = clock.Begin(1, 1, 8, 4, first_source.handoff_ns, 101 * MS, 24 * MS, first_source);
+  check(first.signal_ns == 107 * MS && !first.PollBeforeOpen(102 * MS, false),
+        "the initial first-I gate has a bounded wait while the producer is not ready");
+  check(first.PollBeforeOpen(103 * MS, true)
+            && first.PollAfterOpen(103 * MS, 103 * MS, true, false, false, false)
+                == direct::ReadyFeedback::BEFORE_OPEN
+            && clock.FinishFeedback(first, direct::ReadyFeedback::BEFORE_OPEN, 103 * MS, 103 * MS),
+        "ready first I opens early and supplies a matched feedback observation");
+
+  const direct::SourceHandoff next_source{.generation = 1, .epoch = 7, .sequence = 51, .sdk_present_id = 81,
+      .sdk_native_frame = 201, .outputs = 4, .handoff_ns = 124 * MS, .continuity = 1};
+  auto late = clock.Begin(1, 2, 8, 4, next_source.handoff_ns, 125 * MS, 24 * MS, next_source);
+  const auto early_open = late.signal_ns;
+  check(late.source_period_ns == 24 * MS && late.PollBeforeOpen(early_open, false)
+            && late.PollAfterOpen(early_open, early_open, false, false, false, false)
+                == direct::ReadyFeedback::WAITING,
+        "opening a gate is not proof of I readiness and does not train the next period by itself");
+  const auto late_ready = early_open + 3 * MS;
+  const auto late_observation = late.PollAfterOpen(late_ready, early_open, true, false, false, false);
+  check(late_observation == direct::ReadyFeedback::AFTER_OPEN
+            && clock.FinishFeedback(late, late_observation, late_ready, early_open),
+        "late readiness is learned only from the actual matching first-I observation");
+
+  const auto retired = clock.Begin(1, 3, 8, 4, 148 * MS, 149 * MS, 24 * MS, {});
+  const auto replacement = clock.Begin(2, 3, 8, 3, 170 * MS, 171 * MS, 24 * MS, {});
+  check(!clock.FinishFeedback(retired, direct::ReadyFeedback::AFTER_OPEN, 174 * MS, 173 * MS)
+            && clock.Current(replacement) && replacement.source_period_ns == 0 && replacement.slot_ns == 0,
+        "stale feedback with the same gate value cannot carry the old 4x timing into a new 3x generation");
+
+  const auto expired = replacement.PollAfterOpen(replacement.signal_ns + direct::FirstGatePlan::POST_READY_LIMIT_NS,
+                                                  replacement.signal_ns, false, false, false, false);
+  check(expired == direct::ReadyFeedback::TIMEOUT
+            && !clock.FinishFeedback(replacement, expired, 0, replacement.signal_ns)
+            && !clock.Current(replacement) && clock.Interval() == 0 && clock.NextSlot() == 0,
+        "missing first-I readiness expires and leaves no abandoned timing debt");
+}
+
+}  // namespace standalone_xefg_direct_cases

@@ -83,7 +83,7 @@ inline constexpr Translation kEs[] = {
     {"NVOF temporal hints", "Pistas temporales de NVOF"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "Reutiliza las pistas entre fotogramas de origen adyacentes. Se reinician tras un corte o una interrupción."},
     {"XeSS-FG pacing (experimental)", "Ritmo de presentación de XeSS-FG (experimental)"},
-    {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "Intenta igualar los intervalos entre fotogramas con XeSS-FG independiente a 2x en ventanas compatibles. Reinicia el juego para aplicar el ajuste. Si no está disponible, se usa la presentación estándar de XeSS-FG."},
+    {"Schedules standalone XeSS-FG output in compatible windows. Restart the game after changing this setting.", "Ajusta cuándo se presentan los fotogramas de XeSS-FG independiente en ventanas compatibles. Reinicia el juego después de cambiar esta opción."},
     {"Displayed frame intervals", "Intervalos entre fotogramas mostrados"},
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f ms / P95 %.1f ms (%u muestras)"},
     {"No confirmed display intervals", "No hay intervalos de visualización confirmados"},

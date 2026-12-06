@@ -1,6 +1,7 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -110,6 +111,7 @@ struct Fixture : cases::Mock {
   std::atomic_uint32_t presented{0}, creations{0}, initializations{0}, requested{1};
   std::optional<UINT> readback_max_interpolations;
   std::atomic_uint32_t context_creations{0};
+  unsigned native_queue_requests = 0;
   UINT app_sources = 0, app_submissions = 0, accepted_app_submissions = 0;
   bool unpaced_staged_receiver = false;
   bool simulate_interpolation = false;
@@ -599,7 +601,11 @@ struct Fixture : cases::Mock {
           inputs->camera.available = true;
           inputs->motion.state = D3D12_RESOURCE_STATE_COMMON;
           inputs->depth.state = D3D12_RESOURCE_STATE_COMMON;
-         }, .settings = {.interpolations = requested}, .create_paced_output = &CreatePhysical,
+         }, .settings = {.interpolations = requested},
+         .native_application_queue = +[](ID3D12CommandQueue* queue) noexcept {
+           ++active->native_queue_requests;
+           return queue;
+         }, .create_paced_output = &CreatePhysical,
          .pace_output = !active->unpaced_staged_receiver, .select_base = &Select, .select_base_with_flags = &SelectWithFlags};
     if (active->unpaced_staged_receiver) {
       // Injecting a mock runtime bypasses NVIDIA detection in adapter::Create.
@@ -1054,9 +1060,16 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
       } else {
         if (!check(present(1) == S_OK && fixture.warmed_from_base && verify_group(0, Output::BASE) && verify_stage(1),
                    "multiplier: initial 2x warms on the original chain without snapshots")) return 1;
-        if (!check(present(1) == S_OK && verify_group(1, Output::NEW_SDK_BASE)
-                       && adapter::QueryDiagnostics(owner).settings.last_sdk_interpolations == 1,
-                   "multiplier: initial 2x sends one I and one B")) return 1;
+        const auto sources_before_test = fixture.app_sources;
+        const auto submissions_before_test = fixture.app_submissions;
+        if (!check(frontend->Present(0, DXGI_PRESENT_TEST) == S_OK && fixture.app_sources == sources_before_test
+                       && fixture.app_submissions == submissions_before_test && fixture.presented.load() == output_count,
+                   "legacy 2x: Present TEST leaves the source and physical output counters unchanged")) return 1;
+        if (!check(present(1) == S_OK && verify_group(1, Output::NEW_SDK_BASE) && verify_stage(1)
+                       && adapter::QueryDiagnostics(owner).settings.last_sdk_interpolations == 1
+                       && fixture.context_creations == 1 && fixture.accepted_app_submissions == sources_before_test + 1
+                       && fixture.native_queue_requests == 0 && !owner->window->UsesNativeOutput(),
+                   "legacy 2x: one application Present sends one I and one B without a rebuild")) return 1;
         if (cold_capacity == ColdCapacity::DEVICE_LIMIT) {
           const auto fallback = adapter::QueryDiagnostics(owner).settings;
           if (!check(fallback.requested.interpolations == 5 && fallback.device_max_interpolations == 4
@@ -1638,6 +1651,228 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   return failures == 0 ? 0 : 1;
 }
 
+inline int RunFirstGateRetirementCase() {
+  namespace direct = sdk::sdk_direct;
+  const DXGI_SWAP_CHAIN_DESC1 description{
+      .Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
+      .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
+      .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD};
+  Fixture fixture;
+  Fixture::active = &fixture;
+  if (FAILED(fixture.InitializeFixture(description))) {
+    std::puts("FAIL SDK direct gate retirement: initialize WARP");
+    return 1;
+  }
+  direct::internal::Gate gate;
+  if (!gate.Initialize(fixture.graphics_device.Get(), fixture.application_queue.Get())
+      || FAILED(fixture.application_queue->Wait(fixture.block_old.Get(), 1))) {
+    std::puts("FAIL SDK direct gate retirement: establish the held queue dependency");
+    return 1;
+  }
+  const auto unblock = [](ID3D12Fence* fence) { fence->Signal(1); };
+  const std::unique_ptr<ID3D12Fence, decltype(unblock)> unblock_on_failure(fixture.block_old.Get(), unblock);
+  const auto ticket = gate.Arm(1, direct::Qpc(), 0, 3, 4, {});
+  if (ticket == 0 || !gate.HasOutstandingPass(ticket)) {
+    std::puts("FAIL SDK direct gate retirement: materialize a gate on the held physical queue");
+    return 1;
+  }
+  gate.Flush();
+  if (gate.Retire() || gate.CanAdmit() || !gate.HasOutstandingPass(ticket)) {
+    std::puts("FAIL SDK direct gate retirement: cancellation cannot return the writer before the GPU pass retires");
+    return 1;
+  }
+  if (FAILED(fixture.block_old->Signal(1)) || !Await([&] { return gate.Retire(); }) || gate.HasOutstandingPass(ticket)) {
+    std::puts("FAIL SDK direct gate retirement: release the source and retire the last gate reference");
+    return 1;
+  }
+  if (gate.Arm(2, direct::Qpc(), 0, 3, 3, {}) != 0) {
+    std::puts("FAIL SDK direct gate retirement: the retired gate accepted a new generation");
+    return 1;
+  }
+  return 0;
+}
+
+inline int RunNativeInitializationAdmissionCase() {
+  struct Case {
+    UINT interpolations;
+    bool native_attempt;
+  };
+  constexpr std::array cases{
+      Case{.interpolations = 1, .native_attempt = false},
+      Case{.interpolations = 2, .native_attempt = true},
+      Case{.interpolations = 3, .native_attempt = true},
+  };
+  const DXGI_SWAP_CHAIN_DESC1 description{
+      .Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
+      .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
+      .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+  constexpr D3D12_COMMAND_QUEUE_DESC direct_queue{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+  for (const auto& arm : cases) {
+    Fixture fixture;
+    Fixture::active = &fixture;
+    if (FAILED(fixture.InitializeFixture(description))
+        || FAILED(fixture.graphics_device->CreateCommandQueue(&direct_queue, IID_PPV_ARGS(&fixture.generation_queue)))) {
+      std::puts("FAIL SDK direct initialization admission: initialize WARP");
+      return 1;
+    }
+    fixture.runtime->image_state = sdk::compatibility::State::ENABLED;
+    fixture.runtime->compatibility_capacity = 3;
+    struct Attempts {
+      std::array<xefg_swapchain_result_t, 2> results{};
+      size_t count = 0;
+    } attempts;
+    const sdk::CreateInfo setup{
+        .runtime = fixture.runtime, .queue = fixture.generation_queue.Get(), .factory = fixture.factory.Get(),
+        .window = reinterpret_cast<HWND>(&fixture), .description = description,
+        .maximum_interpolations = arm.interpolations, .settings = {.interpolations = arm.interpolations},
+        .create_paced_output = &Fixture::CreatePhysical, .managed_handoff = true,
+        .application_queue = fixture.application_queue.Get()};
+    sdk::Window window;
+    const auto result = adapter::InitializeWindow(&window, setup,
+        +[](const sdk::InitializationCapacity&, xefg_swapchain_result_t outcome, bool, void* context) noexcept {
+          auto* observed = static_cast<Attempts*>(context);
+          if (observed->count < observed->results.size()) {
+            observed->results[observed->count] = outcome;
+          }
+          ++observed->count;
+        }, &attempts, fixture.application_queue.Get());
+    const bool accepted = result == XEFG_SWAPCHAIN_RESULT_SUCCESS && !window.UsesNativeOutput()
+        && fixture.creations == 1 && fixture.context_creations == 1 && fixture.initializations == 1
+        && !fixture.runtime->direct_attached && window.ReadSettings().applied_interpolations == arm.interpolations;
+    const auto closed = window.Close();
+    const bool expected_attempts = (arm.native_attempt
+        ? attempts.count == 2 && attempts.results[0] == XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED
+            && attempts.results[1] == XEFG_SWAPCHAIN_RESULT_SUCCESS
+        : attempts.count == 1 && attempts.results[0] == XEFG_SWAPCHAIN_RESULT_SUCCESS);
+    if (!accepted || !expected_attempts || closed != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+      std::printf("FAIL SDK direct initialization admission: %ux attempts=%zu result=%d close=%d\n",
+                  arm.interpolations + 1, attempts.count, result, closed);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+inline int RunNativeFactoryOwnershipCase() {
+  namespace staged = backend::standalone_xefg_output;
+  const auto check = [](bool passed, const char* message) {
+    if (!passed) {
+      std::printf("FAIL SDK direct physical factory: %s\n", message);
+    }
+    return passed;
+  };
+  Fixture fixture;
+  Fixture::active = &fixture;
+  const DXGI_SWAP_CHAIN_DESC1 description{
+      .Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
+      .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
+      .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+  if (!check(SUCCEEDED(fixture.InitializeFixture(description)), "initialize WARP and the mock physical receiver")) return 1;
+  fixture.proxy.Set(20, +[](cases::Mock::Com* object, HWND* result) -> HRESULT {
+    *result = reinterpret_cast<HWND>(&Fixture::Get(object));
+    return S_OK;
+  });
+  constexpr D3D12_COMMAND_QUEUE_DESC direct_queue{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+  if (!check(SUCCEEDED(fixture.graphics_device->CreateCommandQueue(&direct_queue, IID_PPV_ARGS(&fixture.generation_queue))),
+             "initialize an alternate queue on the same device")) return 1;
+  const auto physical = std::make_shared<staged::PhysicalOutput>(true);
+  const auto window = reinterpret_cast<HWND>(&fixture);
+  const auto wraps = std::make_shared<unsigned>(0);
+  const auto open_factory = [&](bool sdk_native) {
+    ComPtr<staged::Factory> factory;
+    factory.Attach(new staged::Factory(window, fixture.factory.Get(), nullptr, fixture.graphics_device.Get(),
+        &Fixture::CreatePhysical,
+        +[](IDXGISwapChain4*, IDXGIFactory2*, ID3D12CommandQueue*, ID3D12CommandQueue*, void* context,
+            IDXGISwapChain1**) noexcept -> HRESULT {
+          ++*static_cast<unsigned*>(context);
+          return E_UNEXPECTED;
+        }, wraps, nullptr, false, physical, sdk_native));
+    return factory;
+  };
+  const auto open_chain = [&](staged::Factory* factory, ID3D12CommandQueue* queue,
+                              const DXGI_SWAP_CHAIN_DESC1& desc, IDXGISwapChain1** out) {
+    return factory->CreateSwapChainForHwnd(queue, window, &desc, nullptr, nullptr, out);
+  };
+
+  auto old_factory = open_factory(true);
+  ComPtr<IDXGISwapChain1> sdk_chain;
+  if (!check(open_chain(old_factory.Get(), fixture.application_queue.Get(), description, &sdk_chain) == S_OK
+                 && old_factory->Attached() && sdk_chain.Get() == fixture.proxy.As<IDXGISwapChain1>()
+                 && physical->DisplayQueue() == fixture.application_queue.Get() && fixture.creations == 1 && *wraps == 0,
+             "publish one original physical chain to the SDK without a staged wrapper")) return 1;
+  auto competing_stage = open_factory(false);
+  ComPtr<IDXGISwapChain1> competing_chain;
+  if (!check(open_chain(competing_stage.Get(), fixture.application_queue.Get(), description, &competing_chain)
+                     == DXGI_ERROR_INVALID_CALL
+                 && competing_chain == nullptr && fixture.creations == 1 && *wraps == 0,
+             "reject a second physical claimant while the SDK factory owns the chain")) return 1;
+  competing_stage.Reset();
+
+  const int old_sdk_writer = 0;
+  if (!check(physical->ChangeWriter(nullptr, &old_sdk_writer)
+                 && fixture.AdmitTagged(Output::OLD_INTERPOLATION, 0, 0, sdk_chain.Get()) == S_OK
+                 && fixture.AdmitTagged(Output::OLD_INTERPOLATION, 0, 0, sdk_chain.Get()) == S_OK
+                 && fixture.AdmitTagged(Output::OLD_SDK_BASE, 0, 0, sdk_chain.Get()) == S_OK && fixture.presented == 3,
+             "one 3x mock SDK group reaches the physical receiver once")) return 1;
+  if (!check(physical->ChangeWriter(&old_sdk_writer, nullptr), "release the retired SDK writer")) return 1;
+  sdk_chain.Reset();
+  old_factory.Reset();
+
+  auto* original_chain = physical->Chain();
+  DXGI_SWAP_CHAIN_DESC1 resized{};
+  if (!check(original_chain->ResizeBuffers(0, 40, 40, DXGI_FORMAT_UNKNOWN, description.Flags) == S_OK
+                 && physical->RefreshDescription(&resized) == S_OK && resized.Width == 40 && resized.Height == 40,
+             "refresh the original chain description after retirement and resize")) return 1;
+  const auto timing = std::make_shared<staged::Timing>(fixture.application_queue.Get(), physical, false);
+  ComPtr<IDXGISwapChain1> base;
+  if (!check(staged::SwapChain::Wrap(original_chain, fixture.factory.Get(), fixture.application_queue.Get(),
+                                    physical->DisplayQueue(), timing.get(), &base) == S_OK,
+             "bind the host base receiver to the retained physical chain")) return 1;
+  auto* const base_writer = static_cast<staged::SwapChain*>(base.Get());
+  const int sdk_replacement_writer = 0;
+  if (!check(physical->ChangeWriter(nullptr, base_writer)
+                 && !base_writer->TryHandoffToWriter(&sdk_replacement_writer, *physical, 1)
+                 && physical->CanPresent(base_writer) && base->Present(1, 0) == S_OK
+                 && Await([&] { return fixture.presented.load() == 4 && base_writer->SubmittedSequence() == 1; }),
+             "handoff waits for one host transition B accepted on the original chain")) return 1;
+
+  auto wrong_queue_factory = open_factory(true);
+  if (!check(open_chain(wrong_queue_factory.Get(), fixture.generation_queue.Get(), resized, &competing_chain)
+                     == DXGI_ERROR_UNSUPPORTED
+                 && competing_chain == nullptr && !wrong_queue_factory->Attached() && physical->CanPresent(base_writer)
+                 && fixture.creations == 1 && *wraps == 0,
+             "a replacement on another queue cannot borrow the retained physical chain")) return 1;
+  wrong_queue_factory.Reset();
+  auto stale_description_factory = open_factory(true);
+  if (!check(open_chain(stale_description_factory.Get(), physical->DisplayQueue(), description, &competing_chain)
+                     == DXGI_ERROR_INVALID_CALL
+                 && competing_chain == nullptr && !stale_description_factory->Attached()
+                 && physical->CanPresent(base_writer) && fixture.creations == 1 && *wraps == 0,
+             "a replacement cannot reuse the pre-resize description")) return 1;
+  stale_description_factory.Reset();
+  auto replacement_factory = open_factory(true);
+  if (!check(open_chain(replacement_factory.Get(), physical->DisplayQueue(), resized, &sdk_chain) == S_OK
+                 && replacement_factory->Attached() && sdk_chain.Get() == static_cast<IDXGISwapChain1*>(original_chain)
+                 && physical->CanPresent(base_writer) && fixture.creations == 1 && *wraps == 0,
+             "the replacement SDK receives the original chain on its bound queue without taking the host writer")) return 1;
+  if (!check(Await([&] { return base_writer->TryHandoffToWriter(&sdk_replacement_writer, *physical, 1); })
+                 && base->Present(1, 0) == DXGI_ERROR_INVALID_CALL && physical->CanPresent(&sdk_replacement_writer)
+                 && physical->Chain() == original_chain && physical->DisplayQueue() == fixture.application_queue.Get()
+                 && fixture.creations == 1 && *wraps == 0,
+             "ownership returns to the mock SDK only at the accepted B boundary")) return 1;
+  for (unsigned index = 0; index < 3; ++index) {
+    if (!check(fixture.AdmitTagged(Output::NEW_INTERPOLATION, 1, 0, sdk_chain.Get()) == S_OK,
+               "the replacement SDK submits each generated output once")) return 1;
+  }
+  constexpr std::array expected{
+      Output::OLD_INTERPOLATION, Output::OLD_INTERPOLATION, Output::OLD_SDK_BASE, Output::BASE,
+      Output::NEW_INTERPOLATION, Output::NEW_INTERPOLATION, Output::NEW_INTERPOLATION, Output::NEW_SDK_BASE};
+  return check(fixture.AdmitTagged(Output::NEW_SDK_BASE, 1, 0, sdk_chain.Get()) == S_OK
+                   && fixture.presented == expected.size() && fixture.creations == 1
+                   && std::equal(expected.begin(), expected.end(), fixture.physical_outputs.begin()),
+               "the physical receiver sees each old, transition and new base once") ? 0 : 1;
+}
+
 inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers) {
   namespace staged = backend::standalone_xefg_output;
   const auto check = [=](bool passed, const char* message) {
@@ -2143,6 +2378,9 @@ inline int RunDx11CopyOrderCase(CopyOrderPreference preference) {
 }
 
 inline int Run() {
+  const int gate_retirement = RunFirstGateRetirementCase();
+  const int native_admission = RunNativeInitializationAdmissionCase();
+  const int native_factory = RunNativeFactoryOwnershipCase();
   const int capacity = RunCase(false);
   const int pending_interpolation = RunCase(true);
   const int physical_backpressure =
@@ -2186,6 +2424,15 @@ inline int Run() {
   if (dx11_copy_order) {
     std::puts("PASS DX11 XeFG copy ordering Off, unclaimed, and On evidence=WARP+MOCK");
   }
+  if (native_factory == 0) {
+    std::puts("PASS SDK direct single physical chain across host handoff evidence=WARP+MOCK");
+  }
+  if (native_admission == 0) {
+    std::puts("PASS SDK direct production initialization admission and staged fallback evidence=WARP+MOCK");
+  }
+  if (gate_retirement == 0) {
+    std::puts("PASS SDK direct gate retirement waits for physical queue fence evidence=WARP");
+  }
   if (early_guides == 0) {
     std::puts("PASS staged DX12 early guide ownership evidence=WARP+MOCK");
   }
@@ -2207,6 +2454,7 @@ inline int Run() {
   }
   if (hot_multiplier == 0) {
     std::puts("PASS staged DX12 2x through 6x hot multiplier evidence=WARP+MOCK");
+    std::puts("PASS legacy XeFG 2x retains one physical writer across hot selection evidence=WARP+MOCK");
   }
   if (in_place_multiplier == 0) {
     std::puts("PASS staged DX12 in-place 4x to 3x and back evidence=WARP+MOCK");
@@ -2220,7 +2468,8 @@ inline int Run() {
   if (snapshot_saturation_6x == 0) {
     std::puts("PASS staged DX12 6x snapshot FIFO saturation evidence=WARP+MOCK");
   }
-  return (capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
+  return (gate_retirement == 0 && native_admission == 0 && native_factory == 0
+          && capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
           && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0
           && snapshot_saturation_6x == 0 && hot_multiplier == 0 && base_acknowledgement == 0 && paced_3x == 0 && paced_4x == 0
           && in_place_multiplier == 0 && shared_cold_capacity == 0 && snapshot_deadline == 0

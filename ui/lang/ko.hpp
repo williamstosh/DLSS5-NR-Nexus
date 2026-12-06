@@ -83,7 +83,7 @@ inline constexpr Translation kKo[] = {
     {"NVOF temporal hints", "NVOF 시간 힌트"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "인접한 원본 프레임 간에 힌트를 재사용합니다. 장면 전환 또는 프레임 간격이 생기면 초기화됩니다."},
     {"XeSS-FG pacing (experimental)", "XeSS-FG 프레임 페이싱(실험적)"},
-    {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "호환되는 창 모드의 독립형 XeSS-FG 2x에서 프레임 표시 간격을 고르게 조정합니다. 적용하려면 게임을 다시 시작하세요. 사용할 수 없으면 표준 XeSS-FG 표시 방식을 사용합니다."},
+    {"Schedules standalone XeSS-FG output in compatible windows. Restart the game after changing this setting.", "호환되는 창에서 독립형 XeSS-FG의 프레임 표시 시점을 조절합니다. 설정을 변경한 후 게임을 다시 시작하세요."},
     {"Displayed frame intervals", "실제로 표시된 프레임 간격"},
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f ms / P95 %.1f ms (샘플 %u개)"},
     {"No confirmed display intervals", "확인된 프레임 표시 간격이 없습니다"},

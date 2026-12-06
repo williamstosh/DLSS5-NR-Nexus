@@ -83,7 +83,7 @@ inline constexpr Translation kTr[] = {
     {"NVOF temporal hints", "NVOF zamansal ipuçları"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "Ardışık kaynak kareler arasında ipuçlarını yeniden kullanır. Sahne kesilince veya kare atlanınca ipuçları sıfırlanır."},
     {"XeSS-FG pacing (experimental)", "XeSS-FG kare zamanlaması (deneysel)"},
-    {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "Uyumlu pencere modunda bağımsız XeSS-FG 2x kullanılırken kare aralıklarını eşitlemeye çalışır. Uygulamak için oyunu yeniden başlatın. Bu mod kullanılamazsa standart XeSS-FG sunumu kullanılır."},
+    {"Schedules standalone XeSS-FG output in compatible windows. Restart the game after changing this setting.", "Uyumlu pencerelerde bağımsız XeSS-FG karelerinin gösterim zamanını ayarlar. Bu ayarı değiştirdikten sonra oyunu yeniden başlatın."},
     {"Displayed frame intervals", "Görüntülenen kareler arasındaki süre"},
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f ms / P95 %.1f ms (%u örnek)"},
     {"No confirmed display intervals", "Doğrulanmış kare görüntüleme aralığı yok"},

@@ -34679,8 +34679,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       }
     }
     ToggleSetting(text, kSetXeFGPresentPacing, "XeSS-FG pacing (experimental)",
-        "Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. "
-        "If unavailable, standard XeSS-FG presentation is used.");
+        "Schedules standalone XeSS-FG output in compatible windows. Restart the game after changing this setting.");
     ImGui::TextWrapped("%s", ui::Tr(
         "If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game."));
     const bool pacing_enabled = standalone_xefg_present_pacing.load(std::memory_order_relaxed);

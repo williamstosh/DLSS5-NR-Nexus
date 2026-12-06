@@ -83,7 +83,7 @@ inline constexpr Translation kJa[] = {
     {"NVOF temporal hints", "NVOF 時系列ヒント"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "連続する元フレーム間でヒントを再利用します。カットや途切れの後はリセットされます。"},
     {"XeSS-FG pacing (experimental)", "XeSS-FG のフレームペーシング（実験的）"},
-    {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "対応するウィンドウモードの独立 XeSS-FG 2x で、フレームの表示間隔を均等に近づけます。適用するにはゲームを再起動してください。利用できない場合は、標準の XeSS-FG 表示を使用します。"},
+    {"Schedules standalone XeSS-FG output in compatible windows. Restart the game after changing this setting.", "対応するウィンドウで、独立 XeSS-FG のフレーム表示タイミングを調整します。設定変更後はゲームを再起動してください。"},
     {"Displayed frame intervals", "実際に表示されたフレームの間隔"},
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f ms / P95 %.1f ms（%u サンプル）"},
     {"No confirmed display intervals", "確認済みのフレーム表示間隔はありません"},

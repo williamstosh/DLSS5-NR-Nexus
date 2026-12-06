@@ -83,7 +83,7 @@ inline constexpr Translation kRu[] = {
     {"NVOF temporal hints", "Временные подсказки NVOF"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "Повторно использует подсказки между соседними исходными кадрами. При смене сцены или пропуске они сбрасываются."},
     {"XeSS-FG pacing (experimental)", "Равномерность показа кадров XeSS-FG (экспериментально)"},
-    {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "Пытается выровнять интервалы между кадрами при автономном XeSS-FG 2x в совместимом оконном режиме. Для применения перезапустите игру. Если режим недоступен, используется стандартный вывод XeSS-FG."},
+    {"Schedules standalone XeSS-FG output in compatible windows. Restart the game after changing this setting.", "Регулирует время вывода кадров независимой XeSS-FG в совместимых окнах. После изменения настройки перезапустите игру."},
     {"Displayed frame intervals", "Интервалы между показанными кадрами"},
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f мс / P95 %.1f мс (замеров: %u)"},
     {"No confirmed display intervals", "Нет подтверждённых интервалов показа"},

@@ -83,7 +83,7 @@ inline constexpr Translation kTh[] = {
     {"NVOF temporal hints", "คำใบ้ข้ามเฟรม NVOF"},
     {"Reuse hints between adjacent source frames. Hints are still reset after a cut or gap.", "นำข้อมูลบอกใบ้กลับมาใช้ระหว่างเฟรมต้นทางที่ติดกัน และรีเซ็ตเมื่อเปลี่ยนฉากหรือเฟรมขาดช่วง"},
     {"XeSS-FG pacing (experimental)", "การจัดจังหวะแสดงเฟรม XeSS-FG (ทดลอง)"},
-    {"Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. If unavailable, standard XeSS-FG presentation is used.", "พยายามให้ช่วงห่างระหว่างเฟรมสม่ำเสมอขึ้นเมื่อใช้ XeSS-FG แบบอิสระ 2x ในโหมดหน้าต่างที่รองรับ เริ่มเกมใหม่เพื่อใช้การตั้งค่า หากใช้ไม่ได้ ระบบจะใช้การแสดงผลมาตรฐานของ XeSS-FG"},
+    {"Schedules standalone XeSS-FG output in compatible windows. Restart the game after changing this setting.", "ปรับจังหวะการแสดงเฟรมของ XeSS-FG แบบอิสระในหน้าต่างที่รองรับ หลังเปลี่ยนการตั้งค่านี้ให้เริ่มเกมใหม่"},
     {"Displayed frame intervals", "ช่วงห่างระหว่างเฟรมที่แสดงจริง"},
     {"P50 %.1f ms / P95 %.1f ms (%u samples)", "P50 %.1f มิลลิวินาที / P95 %.1f มิลลิวินาที (%u ตัวอย่าง)"},
     {"No confirmed display intervals", "ยังไม่มีช่วงห่างระหว่างเฟรมที่ยืนยันได้"},
