@@ -16,7 +16,7 @@
 template <typename Check>
 void RunNoticePositionCases(const Check& check) {
   namespace ui = renodx::addons::dlss5::ui;
-  const auto near = [](float a, float b) { return std::abs(a - b) < .001f; };
+  const auto approximately_equal = [](float a, float b) { return std::abs(a - b) < .001f; };
   for (const ImVec2 display : {ImVec2(1920.f, 1080.f), ImVec2(3840.f, 2160.f), ImVec2(320.f, 180.f)}) {
     for (const ImVec2 size : {ImVec2(260.f, 46.f), ImVec2(600.f, 80.f)}) {
       for (float x : {0.f, 1.f, 25.f, 33.3f, 50.f, 73.f, 100.f}) {
@@ -24,14 +24,14 @@ void RunNoticePositionCases(const Check& check) {
           const ui::NoticePosition legacy{.legacy_percent = ImVec2(x, y)};
           const auto pivot = ui::NoticePivot(legacy);
           const auto lo = ui::NoticeTopLeft(legacy, display, size, 8.f, 1.f);
-          check(near(pivot.x, x / 100.f) && near(pivot.y, y / 100.f),
+          check(approximately_equal(pivot.x, x / 100.f) && approximately_equal(pivot.y, y / 100.f),
               "legacy percentages retain their original pivot");
-          check(near(lo.x, 8.f + (display.x - 16.f - size.x) * (x / 100.f))
-                  && near(lo.y, 8.f + (display.y - 16.f - size.y) * (y / 100.f)),
+          check(approximately_equal(lo.x, 8.f + (display.x - 16.f - size.x) * (x / 100.f))
+                  && approximately_equal(lo.y, 8.f + (display.y - 16.f - size.y) * (y / 100.f)),
               "legacy operation-notice top-left remains unchanged, including oversized notices");
           const auto window_anchor = ui::NoticeTopLeft(legacy, display, ImVec2(), 8.f, 1.f);
-          check(near(window_anchor.x - size.x * pivot.x, lo.x)
-                  && near(window_anchor.y - size.y * pivot.y, lo.y),
+          check(approximately_equal(window_anchor.x - size.x * pivot.x, lo.x)
+                  && approximately_equal(window_anchor.y - size.y * pivot.y, lo.y),
               "legacy auto-sized HUD and foreground notices use equivalent placement");
         }
       }
@@ -45,8 +45,8 @@ void RunNoticePositionCases(const Check& check) {
           check(lo.x >= 8.f && lo.y >= 8.f && lo.x + size.x <= display.x - 8.f
                   && lo.y + size.y <= display.y - 8.f, "nine anchors and scaled offsets remain on screen");
           if (offset.x == 0.f && offset.y == 0.f) {
-            check(near(lo.x, 8.f + (display.x - 16.f - size.x) * static_cast<float>(anchor % 3) * .5f)
-                    && near(lo.y, 8.f + (display.y - 16.f - size.y) * static_cast<float>(anchor / 3) * .5f),
+            check(approximately_equal(lo.x, 8.f + (display.x - 16.f - size.x) * static_cast<float>(anchor % 3) * .5f)
+                    && approximately_equal(lo.y, 8.f + (display.y - 16.f - size.y) * static_cast<float>(anchor / 3) * .5f),
                 "grid anchors run left-to-right and top-to-bottom");
           }
         }
@@ -60,10 +60,10 @@ void RunNoticePositionCases(const Check& check) {
           && normalized.legacy_percent.y == 100.f && normalized.offset.x == 0.f
           && normalized.offset.y == -16384.f, "invalid stored placement is normalized without selecting a new anchor");
   const auto reset = ui::NoticeTopLeft({.anchor = 1}, ImVec2(1920.f, 1080.f), ImVec2(200.f, 60.f), 8.f, 1.f);
-  check(near(reset.x, 860.f) && near(reset.y, 8.f), "reset restores top-center with zero offsets");
+  check(approximately_equal(reset.x, 860.f) && approximately_equal(reset.y, 8.f), "reset restores top-center with zero offsets");
   const auto shifted = ui::NoticeTopLeft({.anchor = 4, .offset = ImVec2(12.f, -8.f)},
       ImVec2(1920.f, 1080.f), ImVec2(200.f, 60.f), 8.f, 2.f);
-  check(near(shifted.x, 884.f) && near(shifted.y, 494.f), "offsets use unscaled UI pixels in both axes");
+  check(approximately_equal(shifted.x, 884.f) && approximately_equal(shifted.y, 494.f), "offsets use unscaled UI pixels in both axes");
 
   auto& io = ImGui::GetIO();
   const auto display_before = io.DisplaySize;
