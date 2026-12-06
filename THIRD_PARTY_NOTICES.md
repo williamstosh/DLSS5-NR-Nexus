@@ -272,3 +272,38 @@ MIT copyright and permission notice are preserved in that source file.
 Nexus loads the installed driver's nvofapi64.dll from Windows System32
 only when selected. No NVIDIA Optical Flow SDK binary, model, or driver
 is included in the source distribution or add-on package.
+
+### Optional NVIDIA NVAPI flip metering
+
+`temporal/driver_nvapi_input.hpp` adapts the flip metering V2 ABI, status
+values, and three interface IDs from NVIDIA's MIT-licensed public NVAPI
+headers at commit `51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e`:
+[`nvapi.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/nvapi.h),
+[`nvapi_lite_common.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/nvapi_lite_common.h),
+and [`nvapi_interface.h`](https://github.com/NVIDIA/nvapi/blob/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e/nvapi_interface.h).
+Nexus supplies the Windows loader and the physical swap chain adapter.
+The loader uses `nvapi64.dll` from the installed NVIDIA driver in Windows
+System32. Neither the SDK static library nor the driver DLL is bundled.
+
+```text
+SPDX-FileCopyrightText: Copyright (c) 2019-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: MIT
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
