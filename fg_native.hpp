@@ -1865,34 +1865,29 @@ inline fg::Result Service(const fg::FrameInput& input) noexcept {
         face_source = "SDK queue GetDevice";
       }
     }
-    if (device == nullptr && needs_recording_face) {
-      // The shared runtime can create ReShade heaps even when the SDK hands us
-      // a native queue or tag list. Keep the live output's host recording
-      // interface independent of eligibility to share the whole backbuffer.
-      if (managed_color && ordinary != present_streams.end()
-          && ordinary->second.ordinary_observed_face_owner == physical_owner) {
-        auto* const observed_face = ordinary->second.ordinary_observed_face.Get();
-        auto* native_face = observed_face;
-        if (renodx::utils::directx::NativeFromReShadeProxy(&native_face)) {
-          device = observed_face;
-          face_source = "same output ordinary host object";
-        }
-      }
-      if (device == nullptr && input.swapchain != nullptr
-          && SUCCEEDED(input.swapchain->GetDevice(IID_PPV_ARGS(host_face.ReleaseAndGetAddressOf())))) {
-        auto* native_face = host_face.Get();
-        if (renodx::utils::directx::NativeFromReShadeProxy(&native_face)) {
-          device = host_face.Get();
-          face_source = "current swapchain host object";
-        }
+    if (device == nullptr && managed_color && ordinary != present_streams.end()
+        && ordinary->second.ordinary_observed_face_owner == physical_owner) {
+      auto* const observed_face = ordinary->second.ordinary_observed_face.Get();
+      auto* native_face = observed_face;
+      if (renodx::utils::directx::NativeFromReShadeProxy(&native_face)) {
+        device = observed_face;
+        face_source = "same output ordinary host object";
       }
     }
     if (device == nullptr && !known_proxy_output && input.native_tag_recording_device == submit_device.Get()
         && (direct_device == nullptr || direct_device == submit_device.Get())) {
-      // A native SDK tag cannot replace the host face of an observed ReShade
-      // output whose GetDevice temporarily exposed only the underlying device.
+      // When there is no observed host face, a real native tag list is
+      // stronger evidence than the interface returned by bare DXGI GetDevice.
       device = submit_device.Get();
       face_source = "current SDK native tag list";
+    }
+    if (device == nullptr && needs_recording_face && input.swapchain != nullptr
+        && SUCCEEDED(input.swapchain->GetDevice(IID_PPV_ARGS(host_face.ReleaseAndGetAddressOf())))) {
+      auto* native_face = host_face.Get();
+      if (renodx::utils::directx::NativeFromReShadeProxy(&native_face)) {
+        device = host_face.Get();
+        face_source = "current swapchain host object";
+      }
     }
     if (device == nullptr && needs_recording_face) {
       // A bare queue's GetDevice proves submission ownership, not the cold
