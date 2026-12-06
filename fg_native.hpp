@@ -1831,7 +1831,7 @@ inline fg::Result Service(const fg::FrameInput& input) noexcept {
           reinterpret_cast<uintptr_t>(backbuffer_identity));
     }
     const bool managed_color = physical_owner && fg::xefg::ServiceWriteCurrent(input);
-    const bool shared_color_configured = managed_color && WarmPresentColorConfigured();
+
     const auto ordinary = present_streams.find(reinterpret_cast<const void*>(physical_owner.swapchain));
     if (device == nullptr && managed_color && ordinary != present_streams.end()) {
       auto& proof = ordinary->second.ordinary_recording_face;
@@ -1850,6 +1850,9 @@ inline fg::Result Service(const fg::FrameInput& input) noexcept {
         proof = {};
       }
     }
+    auto* native_swapchain = input.swapchain;
+    const bool known_proxy_output = device == nullptr && renodx::utils::directx::NativeFromReShadeProxy(&native_swapchain);
+    const bool needs_recording_face = managed_color || known_proxy_output;
     Microsoft::WRL::ComPtr<ID3D12Device> host_face;
     if (device == nullptr && input.queue != queue) {
       if (FAILED(input.queue->GetDevice(IID_PPV_ARGS(&host_face)))) {
@@ -1857,21 +1860,17 @@ inline fg::Result Service(const fg::FrameInput& input) noexcept {
         return fg::Result::NOT_SERVED;
       }
       auto* native_face = host_face.Get();
-      if (!shared_color_configured || renodx::utils::directx::NativeFromReShadeProxy(&native_face)) {
+      if (!needs_recording_face || renodx::utils::directx::NativeFromReShadeProxy(&native_face)) {
         device = host_face.Get();
         face_source = "SDK queue GetDevice";
       }
     }
-    if (device == nullptr && input.native_tag_recording_device == submit_device.Get()
-        && (direct_device == nullptr || direct_device == submit_device.Get())) {
-      device = submit_device.Get();
-      face_source = "current SDK native tag list";
-    }
-    if (device == nullptr && shared_color_configured) {
-      // The live proxy can expose its ReShade device even when SDK init and
-      // this frame's tags only exposed native objects. A bare DXGI device or
-      // backbuffer GetDevice only proves native ownership.
-      if (ordinary != present_streams.end() && ordinary->second.ordinary_observed_face_owner == physical_owner) {
+    if (device == nullptr && needs_recording_face) {
+      // The shared runtime can create ReShade heaps even when the SDK hands us
+      // a native queue or tag list. Keep the live output's host recording
+      // interface independent of eligibility to share the whole backbuffer.
+      if (managed_color && ordinary != present_streams.end()
+          && ordinary->second.ordinary_observed_face_owner == physical_owner) {
         auto* const observed_face = ordinary->second.ordinary_observed_face.Get();
         auto* native_face = observed_face;
         if (renodx::utils::directx::NativeFromReShadeProxy(&native_face)) {
@@ -1887,10 +1886,19 @@ inline fg::Result Service(const fg::FrameInput& input) noexcept {
           face_source = "current swapchain host object";
         }
       }
-      if (device == nullptr) {
-        observe("original_runtime_recording_face_pending");
-        return fg::Result::PENDING;
-      }
+    }
+    if (device == nullptr && !known_proxy_output && input.native_tag_recording_device == submit_device.Get()
+        && (direct_device == nullptr || direct_device == submit_device.Get())) {
+      // A native SDK tag cannot replace the host face of an observed ReShade
+      // output whose GetDevice temporarily exposed only the underlying device.
+      device = submit_device.Get();
+      face_source = "current SDK native tag list";
+    }
+    if (device == nullptr && needs_recording_face) {
+      // A bare queue's GetDevice proves submission ownership, not the cold
+      // NGX recording ABI. Let the current frame pass through until proven.
+      observe("original_runtime_recording_face_pending");
+      return fg::Result::PENDING;
     }
     if (device == nullptr) {
       device = submit_device.Get();

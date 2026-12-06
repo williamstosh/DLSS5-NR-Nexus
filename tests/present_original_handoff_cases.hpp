@@ -122,12 +122,12 @@ static void STDMETHODCALLTYPE ObserveSetHeaps(ID3D12GraphicsCommandList* list, U
 
 inline int Run(const char* project_id_path, const char* variant) {
   try {
-    constexpr size_t passes = 2;
     std::string_view case_name;
     if (variant != nullptr) {
       case_name = variant;
       Check(case_name == "hot" || case_name == "cold" || case_name == "cold-recording-face"
                 || case_name == "cold-native-sdk-tag" || case_name == "cold-unbound-sr-layout"
+                || case_name == "cold-single-pass-host-face"
                 || case_name == "core-live" || case_name == "core-idle",
             "unknown present-original-handoff variant");
     } else {
@@ -142,8 +142,11 @@ inline int Run(const char* project_id_path, const char* variant) {
     }
     const bool cold_epoch = case_name == "cold";
     const bool cold_unbound_layout = case_name == "cold-unbound-sr-layout";
-    const bool cold_recording_face = case_name == "cold-recording-face" || cold_unbound_layout;
+    const bool cold_single_pass_host = case_name == "cold-single-pass-host-face";
+    const bool cold_recording_face = case_name == "cold-recording-face" || cold_unbound_layout || cold_single_pass_host;
     const bool cold_native_sdk_tag = case_name == "cold-native-sdk-tag";
+    const bool native_sdk_tags = cold_native_sdk_tag || cold_single_pass_host;
+    const uint32_t passes = (cold_single_pass_host ? 1u : 2u);
     const bool cold_face_start = cold_recording_face || cold_native_sdk_tag;
     const UINT width = cold_face_start ? 3840 : 960;
     const UINT height = cold_face_start ? 2160 : 540;
@@ -497,7 +500,7 @@ inline int Run(const char* project_id_path, const char* variant) {
         {
           // Supply the genuine native command list at the SDK boundary for this variant.
           funnel_accounting_tests::Restore sdk_recording;
-          if (cold_native_sdk_tag) {
+          if (native_sdk_tags) {
             sdk_recording.Value(std::addressof(gpu.list));
             gpu.list = native_list;
           }
@@ -509,8 +512,8 @@ inline int Run(const char* project_id_path, const char* variant) {
           for (const auto index : {1u, 2u}) {
             const auto& guide = tagged_frame.resources[index];
             Check(!tagged_frame.rejected && guide.resource != nullptr
-                      && guide.recording_device.Get() == (cold_native_sdk_tag ? nullptr : expected_recording_face)
-                      && guide.native_recording_device.Get() == (cold_native_sdk_tag ? expected_recording_face : nullptr)
+                      && guide.recording_device.Get() == (native_sdk_tags ? nullptr : expected_recording_face)
+                      && guide.native_recording_device.Get() == (native_sdk_tags ? native_device.Get() : nullptr)
                       && guide.data.size.x == session.extent_width && guide.data.size.y == session.extent_height,
                   "the current SDK tag retains its declared extent and exact command-list device");
           }
@@ -541,6 +544,10 @@ inline int Run(const char* project_id_path, const char* variant) {
         changed += consumed[index] != seed || consumed[index + 1] != seed || consumed[index + 2] != seed;
       }
       return changed;
+    };
+    const auto expect_unedited = [&](uint8_t seed) {
+      return consumed.size() == static_cast<size_t>(width) * height * 4
+          && std::ranges::all_of(consumed, [=](uint8_t channel) { return channel == seed; });
     };
     const auto both_reset = [&] {
       return model_resets.size() >= 2 && model_resets.back() == 1 && model_resets[model_resets.size() - 2] == 1;
@@ -801,6 +808,48 @@ inline int Run(const char* project_id_path, const char* variant) {
       mature_present("first On without a new SDK ID", 113, true, false, false, true, false, false, false, true);
       mature_present("first real-guide recovery", 127, false, true, false, true, false, false, false, true);
       mature_present("game Reset with real guides", 131, true, true, true, true, false, false, false, true);
+    } else if (cold_single_pass_host) {
+      native::d3d12_swapchain_seen = true;
+      auto* output_base = session.proxy.Get();
+      Check(renodx::utils::directx::NativeFromReShadeProxy(&output_base) && output_base != session.proxy.Get(),
+            "the actual output itself identifies a live ReShade swapchain");
+      Check(!native::WarmPresentColorConfigured() && session.context->device.Get() == native_device.Get()
+                && session.context->proxy_recording_device == nullptr
+                && native::BoundOriginalNrRecordingFace(native_device.Get()) == nullptr,
+            "single Pass starts cold on a native SDK queue, with no warm handoff or bound runtime face");
+      Check(Hooks::Enable(session.handle, 1) == 0, "activate the external SDK consumer for this output");
+      prepare_seed(47);
+      const DXGI_PRESENT_PARAMETERS full_present{};
+      {
+        renodx::utils::vtable::Slot<SwapchainGetDeviceFn> host_observation{.object = session.proxy.Get(), .index = 7,
+            .original = &real_swapchain_get_device, .replacement = &UnavailableSwapchainHostFace};
+        renodx::utils::vtable::Install(&host_observation);
+        const auto restore_host = [](auto* slot) {
+          swapchain_without_host_face = nullptr;
+          native_swapchain_face = nullptr;
+          renodx::utils::vtable::Uninstall(slot);
+        };
+        const std::unique_ptr<decltype(host_observation), decltype(restore_host)> restore(&host_observation, restore_host);
+        swapchain_without_host_face = session.proxy.Get();
+        native_swapchain_face = native_device.Get();
+        Check(adapter::ProxyHooks<0>::Present1(session.proxy.Get(), 0, 0, &full_present) == S_OK
+                  && xefg::CurrentResult() == fg::Result::PENDING && real_inits == 0 && real_creates == 0
+                  && consumer_reads == 1 && expect_unedited(47),
+              "a bare native device query cannot select the cold shared-runtime recording interface");
+        Check(!run_xefg(51) && xefg::CurrentResult() == fg::Result::PENDING && real_inits == 0 && real_creates == 0
+                  && consumer_reads == 2 && expect_unedited(51),
+              "a native tag does not replace the recording face of a known ReShade output");
+      }
+      const auto first_delivered = run_xefg(53);
+      Check(real_inits == 1 && real_creates == 1 && exact_create_lists == 1 && consumer_reads == 3
+                && native::direct_device == gpu.device.Get() && stream_contract()
+                && (first_delivered || xefg::CurrentResult() == fg::Result::PREPARED),
+            "same-output ReShade host wins over the native tag and actually creates one NR feature");
+      Check(run_xefg(59) && edited(59) > 0 && real_creates == 1 && consumer_reads == 4,
+            "the same one-Pass model subsequently writes the actual current output before the SDK reads it");
+      receipt["single_pass_cold_host"] = {{"untagged_kept_original", true}, {"untimely_native_tag_kept_original", true},
+          {"creates_on_recovered_proxy_face", exact_create_lists}, {"bad_native_heap_bindings", nr_bad_heap_bindings},
+          {"current_output_read", true}};
     } else if (cold_face_start) {
       ComPtr<ID3D12Device> ordinary_color_face;
       Check(session.context->device.Get() == native_device.Get() && session.context->proxy_recording_device == nullptr
@@ -825,10 +874,7 @@ inline int Run(const char* project_id_path, const char* variant) {
               "the selected output HUD reflects the settled cold-start result");
       };
       const auto ordinary_writes = native::present_ring.submitted;
-      const auto expect_unedited = [&](uint8_t seed) {
-        return consumed.size() == static_cast<size_t>(width) * height * 4
-            && std::ranges::all_of(consumed, [=](uint8_t channel) { return channel == seed; });
-      };
+
       unavailable_face_queries = 0;
       if (cold_recording_face) {
         renodx::addons::dlss5::RegisterReShadeCallbacks();
