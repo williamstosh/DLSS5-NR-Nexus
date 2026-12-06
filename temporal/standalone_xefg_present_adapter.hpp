@@ -320,6 +320,13 @@ inline bool ActivateHostBaseLocked(Owner& owner, bool pending_retry = false) noe
   return true;
 }
 
+inline constexpr uint32_t InitialCompatibilityCapacity(uint32_t requested, bool nvidia_hardware, bool can_handoff) noexcept {
+  if (!nvidia_hardware) return 0;
+  // A managed 2x start can use the shared 3x/4x profile on the first load,
+  // independently of its legacy one-interpolation context.
+  return sdk::compatibility::CapacityFor(can_handoff && requested == 1 ? 2u : requested);
+}
+
 inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
                            void** context, IDXGISwapChain4** output,
                            std::optional<xefg_swapchain_result_t>* initialization = nullptr,
@@ -352,12 +359,11 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
     ComPtr<IDXGIFactory2> factory;
     if (FAILED(info->factory->QueryInterface(IID_PPV_ARGS(&factory)))) return WindowResult::INVALID_INPUT;
     const auto requested = options.settings.interpolations;
-    const auto compatibility_capacity = sdk::compatibility::CapacityFor(requested);
     const bool can_handoff = options.select_base != nullptr && options.create_paced_output != nullptr
                              && (info->fullscreen == nullptr || info->fullscreen->Windowed);
     bool nvidia_hardware = false;
     if (runtime == nullptr) {
-      if (can_handoff || compatibility_capacity != 0) {
+      if (can_handoff || sdk::compatibility::CapacityFor(requested) != 0) {
         ComPtr<ID3D12Device> device;
         ComPtr<IDXGIFactory4> factory4;
         ComPtr<IDXGIAdapter1> adapter;
@@ -368,7 +374,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
             && SUCCEEDED(adapter->GetDesc1(&description)) && description.VendorId == 0x10de
             && (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0;
       }
-      runtime = sdk::Runtime::Load(options.paths, nvidia_hardware ? compatibility_capacity : 0u);
+      runtime = sdk::Runtime::Load(options.paths, InitialCompatibilityCapacity(requested, nvidia_hardware, can_handoff));
       if (runtime == nullptr) return WindowResult::FAILED;
     }
     ComPtr<ID3D12CommandQueue> fg_queue;
@@ -390,8 +396,10 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         }
       }
     }
-    const auto maximum_interpolations = (owner->handoff != nullptr && staged_multiframe && options.maximum_interpolations == 0
-        ? requested : options.maximum_interpolations);
+    const auto initial_maximum = (can_handoff && requested == 1 && runtime->compatibility_capacity != 0
+        ? 1u : options.maximum_interpolations);
+    const auto maximum_interpolations = (owner->handoff != nullptr && staged_multiframe && initial_maximum == 0
+        ? requested : initial_maximum);
     sdk::CreateInfo setup{
         .runtime = runtime,
         .queue = (owner->handoff != nullptr ? fg_queue.Get() : info->queue),
@@ -458,7 +466,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
           setup.queue = info->queue;
           setup.managed_handoff = false;
           setup.application_queue = nullptr;
-          setup.maximum_interpolations = options.maximum_interpolations;
+          setup.maximum_interpolations = initial_maximum;
           if (!options.pace_output) setup.create_paced_output = nullptr;
           result = InitializeWindow(owner->window.get(), setup, options.observe_initialization, options.context);
         }

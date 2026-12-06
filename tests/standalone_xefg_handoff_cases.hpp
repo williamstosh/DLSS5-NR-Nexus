@@ -39,8 +39,16 @@ enum class OldCallbacks {
 };
 enum class TailDelivery { SHORT, MISSING, NONBLOCKING, ACTIVE_SWITCH };
 enum class PendingInterpolation { PRODUCER_FENCE, PHYSICAL_BACKPRESSURE };
-enum class ColdCapacity { EXACT, DEVICE_LIMIT, FORMAT_LIMIT, READBACK_LIMIT, SHARED_PROFILE, HOT_PROFILE_RETURN };
+enum class ColdCapacity {
+  EXACT, DEVICE_LIMIT, FORMAT_LIMIT, READBACK_LIMIT, SHARED_PROFILE, HOT_PROFILE_RETURN, LEGACY_PROFILE_FIRST,
+};
 constexpr UINT BASE_ACKNOWLEDGEMENT_INTERPOLATIONS = 2;
+
+static_assert(adapter::InitialCompatibilityCapacity(1, true, true) == 3);
+static_assert(adapter::InitialCompatibilityCapacity(1, true, false) == 0);
+static_assert(adapter::InitialCompatibilityCapacity(1, false, true) == 0);
+static_assert(adapter::InitialCompatibilityCapacity(2, true, false) == 3);
+static_assert(adapter::InitialCompatibilityCapacity(5, true, true) == 5);
 
 template <typename Predicate>
 bool Await(Predicate test, std::chrono::milliseconds timeout = std::chrono::seconds(4)) {
@@ -126,6 +134,7 @@ struct Fixture : cases::Mock {
   DXGI_COLOR_SPACE_TYPE physical_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   HRESULT next_color_space_result = S_OK;
   bool unpaced_staged_receiver = false;
+  bool use_default_initial_capacity = false;
   bool simulate_interpolation = false;
   bool warmed_from_base = false;
   bool scheduled_interpolation = false;
@@ -637,7 +646,7 @@ struct Fixture : cases::Mock {
   }
   static backend::WindowResult Create(const backend::CreateWindowDx12* info, void** owner, IDXGISwapChain4** chain) noexcept {
     const auto requested = active->requested.load();
-    const adapter::Options options{.maximum_interpolations = requested,
+    const adapter::Options options{.maximum_interpolations = (active->use_default_initial_capacity ? 0u : requested),
         .resolve = +[](const backend::WindowFrameDx12*, IDXGISwapChain4*, adapter::FrameInputs* inputs, void*) noexcept {
           inputs->camera.available = true;
           inputs->motion.state = D3D12_RESOURCE_STATE_COMMON;
@@ -726,6 +735,7 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   const bool staged_retry = (old_callbacks == OldCallbacks::STAGED_RETRY);
   const bool staged_4x = (staged_retry || old_callbacks == OldCallbacks::SATURATE_PACED_RING);
   const bool configured_group = (old_callbacks == OldCallbacks::CONFIGURED_GROUP);
+  const bool legacy_profile_first = (cold_capacity == ColdCapacity::LEGACY_PROFILE_FIRST);
   const bool base_acknowledgement = (old_callbacks == OldCallbacks::BASE_ACKNOWLEDGEMENT);
   const bool confirmed_tail = (old_callbacks == OldCallbacks::CONFIRMED_ASYNC_TAIL);
   if (staged_4x || fixture.UsesConfiguredCallbacks()) {
@@ -746,6 +756,9 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   } else if (cold_capacity == ColdCapacity::HOT_PROFILE_RETURN) {
     fixture.requested = 3;
     fixture.runtime->compatibility_capacity = 3;
+  } else if (legacy_profile_first) {
+    fixture.use_default_initial_capacity = true;
+    fixture.runtime->compatibility_capacity = adapter::InitialCompatibilityCapacity(1, true, true);
   } else if (cold_capacity == ColdCapacity::DEVICE_LIMIT) {
     fixture.requested = 5;
   } else if (cold_capacity == ColdCapacity::FORMAT_LIMIT) {
@@ -761,7 +774,7 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
        .BufferCount = (confirmed_tail ? 4u : fixture.backpressure_old_interpolation ? 2u : 3u),
       .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
   if (!check(SUCCEEDED(fixture.InitializeFixture(description)), "WARP queues and physical receiver initialize")) return 1;
-  if (cold_capacity == ColdCapacity::SHARED_PROFILE) {
+  if (cold_capacity == ColdCapacity::SHARED_PROFILE || legacy_profile_first) {
     fixture.max_supported_interpolations = 3;
   } else if (cold_capacity == ColdCapacity::DEVICE_LIMIT) {
     fixture.max_supported_interpolations = 4;
@@ -822,9 +835,9 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   if (!check(create->initialized && fixture.creations == 1
             && fixture.generation_queue.Get() != fixture.application_queue.Get(), "production staged frontend owns separate queues")) return 1;
   auto* owner = static_cast<adapter::Owner*>(fixture.owner);
-  if (cold_capacity == ColdCapacity::HOT_PROFILE_RETURN) {
+  if (cold_capacity == ColdCapacity::HOT_PROFILE_RETURN || legacy_profile_first) {
     // The injected runtime bypasses NVIDIA detection during Create. Run the
-    // real replacement policy with the capability already admitted at 4x.
+    // real replacement policy with the admitted shared profile.
     owner->handoff->reload_compatibility = true;
   }
   if (simulate_interpolation) {
@@ -1026,34 +1039,42 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
         return fixture.presented.load() == output_count
             && verify_markers(first, interpolations, fixture.app_sources, base, Output::NEW_INTERPOLATION);
       };
-      const auto verify_stage = [&](UINT interpolations) {
+      const auto verify_stage = [&](UINT interpolations, UINT receiver_capacity = 0) {
         auto* receiver = owner->window->StagedPresenter();
         DXGI_SWAP_CHAIN_DESC1 actual{};
-        const UINT snapshots = (interpolations > 1 ? 3 * (interpolations + 1) : 0);
+        const UINT capacity = (receiver_capacity != 0 ? receiver_capacity : interpolations);
+        const UINT snapshots = (capacity > 1 ? 3 * (capacity + 1) : 0);
         return receiver != nullptr && owner->window->RetainPhysicalOutput() == physical
             && SUCCEEDED(physical->Chain()->GetDesc1(&actual)) && actual.BufferCount == description.BufferCount
             && fixture.creations == 1 && adapter::QueryDiagnostics(owner).settings.applied_interpolations == interpolations
             && (snapshots == 0 || Await([&] { return receiver->HasWholeGroupCapacity(snapshots); }))
             && !receiver->HasWholeGroupCapacity(snapshots + 1);
       };
-      if (cold_capacity == ColdCapacity::HOT_PROFILE_RETURN) {
-        if (!check(present(1) == S_OK && fixture.warmed_from_base && verify_group(0, Output::BASE)
-                       && verify_stage(3) && present(1) == S_OK && verify_group(3, Output::NEW_SDK_BASE),
-                   "hot profile: the original chain starts with a complete 4x group")) return 1;
-        for (const auto interpolations : {1u, 3u}) {
+      if (cold_capacity == ColdCapacity::HOT_PROFILE_RETURN || legacy_profile_first) {
+        const auto initial = (legacy_profile_first ? 1u : 3u);
+        if (!check(fixture.initialized_interpolations == std::vector{initial}
+                       && fixture.initialization.maxInterpolatedFrames == initial
+                       && present(1) == S_OK && fixture.warmed_from_base && verify_group(0, Output::BASE)
+                       && verify_stage(initial) && present(1) == S_OK && verify_group(initial, Output::NEW_SDK_BASE),
+                   legacy_profile_first ? "cold legacy 2x: the original chain starts with one SDK interpolation"
+                                        : "hot profile: the original chain starts with a complete 4x group")) return 1;
+        const auto switches = (legacy_profile_first ? std::array{2u, 1u} : std::array{1u, 3u});
+        for (const auto interpolations : switches) {
           fixture.requested = interpolations;
           if (!check(present(1) == S_OK && owner->handoff->base_active && physical->CanPresent(owner->handoff->base.Get())
                          && verify_group(0, Output::BASE) && Await([&] { return owner->handoff->ready.load(); }),
                      "hot profile: the host owns the transition B while the replacement initializes")) return 1;
           if (!check(present(1) == S_OK && !owner->handoff->base_active && fixture.warmed_from_base
                          && owner->handoff->setup.runtime == fixture.runtime
-                         && fixture.initialization.maxInterpolatedFrames == interpolations && verify_stage(interpolations)
+                         && fixture.initialization.maxInterpolatedFrames == interpolations
+                         && verify_stage(interpolations, legacy_profile_first && interpolations == 2 ? 3u : 0u)
                          && verify_group(0, Output::BASE) && present(1) == S_OK
                          && verify_group(interpolations, Output::NEW_SDK_BASE),
                      "hot profile: the admitted runtime returns the writer at the exact count, with all I and B")) return 1;
         }
         return check(fixture.creations == 1 && fixture.initializations == 3 && fixture.accepted_app_submissions == 8,
-                     "hot profile: the 4x to legacy 2x to 4x round trip accepts every application source once") ? 0 : 1;
+                     legacy_profile_first ? "cold legacy 2x: the 2x to 3x to 2x round trip accepts every application source once"
+                                          : "hot profile: the 4x to legacy 2x to 4x round trip accepts every application source once") ? 0 : 1;
       }
       if (cold_capacity == ColdCapacity::SHARED_PROFILE) {
         constexpr UINT receiver_capacity = 3;
@@ -2870,6 +2891,8 @@ inline int Run() {
                                           PendingInterpolation::PRODUCER_FENCE, ColdCapacity::SHARED_PROFILE);
   const int hot_profile_return = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
                                         PendingInterpolation::PRODUCER_FENCE, ColdCapacity::HOT_PROFILE_RETURN);
+  const int legacy_profile_first = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
+                                           PendingInterpolation::PRODUCER_FENCE, ColdCapacity::LEGACY_PROFILE_FIRST);
   const auto confirmed_tail = [](TailDelivery tail) {
     return RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIRMED_ASYNC_TAIL, false,
                    PendingInterpolation::PRODUCER_FENCE, ColdCapacity::EXACT, false, tail) == 0;
@@ -2945,6 +2968,9 @@ inline int Run() {
   if (shared_cold_capacity == 0) {
     std::puts("PASS staged DX12 unpaced shared capacity 3x to 4x and back evidence=WARP+MOCK");
   }
+  if (legacy_profile_first == 0) {
+    std::puts("PASS cold legacy 2x uses one SDK interpolation and hot switches on one shared runtime and chain evidence=WARP+MOCK");
+  }
   if (base_acknowledgement == 0) {
     std::puts("PASS staged DX12 per-base physical acknowledgement evidence=WARP+MOCK");
   }
@@ -2955,7 +2981,8 @@ inline int Run() {
           && capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
           && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0 && legacy_pair == 0
           && snapshot_saturation_6x == 0 && hot_multiplier == 0 && base_acknowledgement == 0 && paced_3x == 0 && paced_4x == 0
-          && in_place_multiplier == 0 && shared_cold_capacity == 0 && hot_profile_return == 0 && snapshot_deadline == 0
+          && in_place_multiplier == 0 && shared_cold_capacity == 0 && hot_profile_return == 0 && legacy_profile_first == 0
+          && snapshot_deadline == 0
           && early_guides == 0 && dx11_copy_order && cold_capacity
           && short_tail && missing_tail && nonblocking_tail && active_switch_with_tail ? 0 : 1);
 }
