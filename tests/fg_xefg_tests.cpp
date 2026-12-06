@@ -361,7 +361,9 @@ struct Session {
   bool sdk_closed = false;
   explicit Session(Gpu* value, int32_t ui_mode = 0, uint32_t init_flags = 17,
                    DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM,
-                   ID3D12CommandQueue* sdk_queue_without_application = nullptr) : gpu(value), proxy(value->Swapchain(format)) {
+                   ID3D12CommandQueue* sdk_queue_without_application = nullptr,
+                   IDXGISwapChain3* sdk_output = nullptr)
+      : gpu(value), proxy(sdk_output != nullptr ? ComPtr<IDXGISwapChain3>(sdk_output) : value->Swapchain(format)) {
     const bool has_application = sdk_queue_without_application == nullptr;
     xefg::abi::Init init{.application_swapchain = (has_application ? proxy.Get() : nullptr),
         .flags = init_flags, .max_interpolated = 1, .ui_mode = ui_mode};

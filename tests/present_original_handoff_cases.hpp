@@ -315,14 +315,38 @@ inline int Run(const char* project_id_path, const char* variant) {
       Check(create_factory != nullptr && SUCCEEDED(create_factory(IID_PPV_ARGS(gpu.factory.ReleaseAndGetAddressOf()))),
             "cold recording uses the real ReShade DXGI factory for its wrapped output");
     }
-    Session session(&gpu, 0, 1, DXGI_FORMAT_R8G8B8A8_UNORM, (core_first || cold_face_start) ? queue : nullptr);
+    ComPtr<IDXGISwapChain3> application_output, native_sdk_output;
+    HMODULE sdk_method_owner = host;
+    bool legacy_output_wrapped = false;
+    if (cold_native_sdk_tag) {
+      // The wrapped application output is not evidence that the SDK presents on that same interface.
+      application_output = gpu.Swapchain();
+      auto* native_output = application_output.Get();
+      legacy_output_wrapped = renodx::utils::directx::NativeFromReShadeProxy(&native_output);
+      Check(SUCCEEDED(native_output->QueryInterface(IID_PPV_ARGS(&native_sdk_output))),
+            "the substitute returns the real native interface to the SDK consumer");
+      auto* base = native_sdk_output.Get();
+      ComPtr<ID3D12Device> output_device;
+      auto** procedures = *reinterpret_cast<void***>(native_sdk_output.Get());
+      Check(!renodx::utils::directx::NativeFromReShadeProxy(&base)
+                && SUCCEEDED(native_sdk_output->GetDevice(IID_PPV_ARGS(&output_device)))
+                && output_device.Get() == native_device.Get()
+                && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(procedures[8]), &sdk_method_owner)
+                && sdk_method_owner != host && sdk_method_owner == GetModuleHandleW(L"dxgi.dll"),
+            "a native SDK tag is tested with the bare output device and the actual DXGI implementation");
+      std::cout << "COLD_SDK_OUTPUT original_fixture_wrapped=" << legacy_output_wrapped
+                << " original=" << application_output.Get() << " sdk_native=" << native_sdk_output.Get()
+                << " device=" << output_device.Get() << " method_module=" << sdk_method_owner << std::endl;
+    }
+    Session session(&gpu, 0, 1, DXGI_FORMAT_R8G8B8A8_UNORM, (core_first || cold_face_start) ? queue : nullptr,
+                    native_sdk_output.Get());
     real_addon.reset();
     Check(!omit_optional_hudless || (session.context->omit_optional_hudless && session.context->init.ui_mode == adapter::kUiModeAuto),
           "production SDK initialization latches the single-backbuffer AUTO policy");
     if (!cold_epoch) {
-      // The SDK substitute returns the real ReShade proxy through the public boundary.
-      // Its host supplies the actual Present methods and their device identity.
-      adapter::modules[0].module = host;
+      // Exercise the real public handoff with methods owned by the substitute's actual output implementation.
+      adapter::modules[0].module = sdk_method_owner;
       adapter::modules[0].real[2] = reinterpret_cast<void*>(&FakeReceiptGetSwapchain);
       receipt_proxy = session.proxy.Get();
       ComPtr<IDXGISwapChain3> returned_proxy;
@@ -913,21 +937,21 @@ inline int Run(const char* project_id_path, const char* variant) {
       Check(Hooks::Enable(session.handle, 1) == 0 && session.context->enabled && !session.context->fresh_id,
             "the game enables the actual SDK before publishing any Present ID or tags");
       const DXGI_PRESENT_PARAMETERS full_present{};
-      {
+      if (cold_recording_face) {
         renodx::utils::vtable::Slot<SwapchainGetDeviceFn> host_observation{.object = session.proxy.Get(), .index = 7,
             .original = &real_swapchain_get_device, .replacement = &UnavailableSwapchainHostFace};
         renodx::utils::vtable::Install(&host_observation);
         const auto restore_host = [](auto* slot) {
           swapchain_without_host_face = nullptr;
-          native_swapchain_face = nullptr;
           renodx::utils::vtable::Uninstall(slot);
         };
         const std::unique_ptr<decltype(host_observation), decltype(restore_host)> restore(&host_observation, restore_host);
         swapchain_without_host_face = session.proxy.Get();
-        // Model the 6A7E boundary: DXGI reports only the real native device.
-        native_swapchain_face = (cold_native_sdk_tag ? native_device.Get() : nullptr);
         Check(adapter::ProxyHooks<0>::Present1(session.proxy.Get(), 0, 0, &full_present) == S_OK,
-              "the original consumer runs before a recording face can be established");
+              "the original consumer runs before the wrapped recording face is available");
+      } else {
+        Check(adapter::ProxyHooks<0>::Present1(session.proxy.Get(), 0, 0, &full_present) == S_OK,
+              "untagged Present forwards without substituting GetDevice on the native output");
       }
       const auto untagged_result = xefg::CurrentResult();
       const auto untagged_call = session.context->present_serial;
@@ -1080,6 +1104,8 @@ inline int Run(const char* project_id_path, const char* variant) {
             {"first_tagged_prepared_only", first_tagged_prepared},
             {"first_tagged_current_read", true}, {"recovery_same_pair", true}, {"recovery_first_read_edited_pixels", recovered_pixels}};
         cold_receipt["first_tagged_creates_on_native_face"] = exact_create_lists;
+        cold_receipt["legacy_output_wrapped"] = legacy_output_wrapped;
+        cold_receipt["sdk_consumes_bare_dxgi_output"] = true;
         cold_receipt["ordinary_callbacks"] = ordinary_callbacks;
       }
     } else if (cold_epoch) {
