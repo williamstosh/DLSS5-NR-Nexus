@@ -131,6 +131,7 @@
 #include "present_frame_policy.hpp"
 #include "temporal_client.hpp"
 #include "temporal_depth_policy.hpp"
+#include "temporal_xefg_pacing_api.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "temporal/dev_xefg_stage_timing.hpp"
 #endif
@@ -2227,6 +2228,8 @@ inline constexpr uint32_t kAmdAnalysisDetail = static_cast<uint32_t>(temporal_ba
 inline constexpr uint32_t kAmdAnalysisSize = static_cast<uint32_t>(temporal_backend::AmdAnalysisSize::ORIGINAL_SOURCE);
 inline constexpr uint32_t kNvofPreset = static_cast<uint32_t>(temporal_backend::NvofQuality::QUALITY);
 inline constexpr bool kStandaloneXeFGPresentPacing = false;
+inline constexpr uint32_t kStandaloneXeFGHighMultiplierPacing =
+    static_cast<uint32_t>(temporal_backend::standalone_xefg::PacingMode::DRIVER_PREFERRED);
 inline constexpr bool kStandaloneXeFGDx11CopyOrder = false;
 inline constexpr bool kStandaloneXeFGHighPriorityDisplayQueue = false;
 // The Present hook point's encoding: 0 = Auto (the swapchain's colour space),
@@ -2563,8 +2566,9 @@ inline std::atomic_uint32_t independent_dxgi_backend{defaults::kIndependentDxgiB
 inline std::atomic_bool standalone_xefg_present_pacing{defaults::kStandaloneXeFGPresentPacing};
 inline std::atomic_bool standalone_xefg_dx11_copy_order{defaults::kStandaloneXeFGDx11CopyOrder};
 inline std::atomic_bool standalone_xefg_high_priority_display_queue{defaults::kStandaloneXeFGHighPriorityDisplayQueue};
+inline std::atomic_uint32_t standalone_xefg_high_multiplier_pacing{defaults::kStandaloneXeFGHighMultiplierPacing};
 inline constexpr char kMissingDepthPolicyKey[] = "NRMissingDepthPolicy";
-inline constexpr std::array<std::string_view, 27> independent_temporal_parameters{
+inline constexpr std::array<std::string_view, 28> independent_temporal_parameters{
     kMissingDepthPolicyKey,
     "NRNativeDlaa", "NRMotionEstimator", "NRAmdAnalysisDetail", "NRAmdAnalysisSize",
     "NRAmdAnalysisWidth", "NRAmdAnalysisPercent", "NRAmdFlowRefinement", "NRNvofPreset", "NRNvofOutputGrid",
@@ -2572,6 +2576,7 @@ inline constexpr std::array<std::string_view, 27> independent_temporal_parameter
     "NRPresentGuides",
     "NRPresentFrames", "NRPresentFgSource", "NRIndependentXeFGFrames", "NRIndependentXeLLOutputFps",
     presets::XEFG_PRESENT_PACING_KEY, presets::XEFG_DX11_COPY_ORDER_KEY, presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY,
+    presets::XEFG_HIGH_MULTIPLIER_PACING_KEY,
     "NRIndependentFfxSafetyMarginMs", "NRIndependentFfxVariance", "NRIndependentFfxHybridSleep",
     "NRIndependentFfxHybridSpin", "NRIndependentFfxFenceEvent"};
 inline constexpr size_t kMotionPersistenceCount = 14;
@@ -27716,8 +27721,9 @@ inline void OnInitSwapchain(reshade::api::swapchain* swapchain, bool /*resize*/)
   d3d12_swapchain_seen.store(true, std::memory_order_relaxed);
   fg::xefg::RegisterD3D12SourceSwapchain(
       reinterpret_cast<uintptr_t>(swapchain), reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()));
-  if (dx11_source.load(std::memory_order_relaxed) != kDx11SourceOff) return;
+  // A game can create its SR feature between swapchain creation and its first Present.
   InstallHooks();
+  if (dx11_source.load(std::memory_order_relaxed) != kDx11SourceOff) return;
   if (dx11_source_off_device_deferred.exchange(false, std::memory_order_acq_rel)) {
     Log(reshade::log::level::info,
         "DX11Source=off: a Direct3D 12 swapchain appeared, so this is served"
@@ -31661,10 +31667,14 @@ inline std::optional<double> ParseIndependentTemporalParameterValue(size_t index
   if (key == "NRAmdFlowRefinement" && number > static_cast<uint32_t>(temporal_backend::AmdFlowRefinement::HIGH)) return {};
   if (key == kMissingDepthPolicyKey && number > static_cast<uint32_t>(temporal_backend::DepthPolicy::INTERMITTENT)) return {};
   if (key == "NRNvofOutputGrid" && !temporal_backend::ValidNvofOutputGrid(number)) return {};
+  // Disk observation also reads historical preferences, before the loader
+  // maps them to the currently available independent XeFG range.
   if (key == "NRIndependentXeFGFrames"
       && (number == 0 || number > ui::independent_fg_panel::kMaxSavedXeFGInterpolations)) return {};
   if ((key == presets::XEFG_PRESENT_PACING_KEY || key == presets::XEFG_DX11_COPY_ORDER_KEY
        || key == presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY) && number > 1) return {};
+  if (key == presets::XEFG_HIGH_MULTIPLIER_PACING_KEY
+      && number > static_cast<uint32_t>(temporal_backend::standalone_xefg::PacingMode::NVIDIA_DRIVER)) return {};
   return static_cast<double>(number);
 }
 
@@ -31895,6 +31905,7 @@ struct Setting {
   }
   // The value alone; the committing control owns persistence and side effects.
   void Store(float value) const {
+    if (!AcceptsValue(value)) return;
     std::unique_lock config_lock(present_restore_configuration.mutex);
     if (u == &present_sdr_restore_policy) {
       if (!present_sdr_restore_config_writable.load(std::memory_order_relaxed)) return;
@@ -31951,7 +31962,7 @@ struct Setting {
   }
   // A player's change: the value, its config write and its restart.
   void Commit(float value) const {
-    if (!CanWrite()) return;
+    if (!CanWrite() || !AcceptsValue(value)) return;
     if (u == &present_sdr_restore_policy
         && !present_sdr_restore_config_writable.load(std::memory_order_relaxed)) return;
     const bool model_selection = IsModelSelection();
@@ -31987,6 +31998,14 @@ struct Setting {
     if (!model_steering || steering_changed) {
       fg::xefg::ReconcileNrService();
     }
+  }
+
+  bool AcceptsValue(float value) const noexcept {
+    if (u == &standalone_xefg_high_multiplier_pacing) {
+      return value >= 0.f && value <= static_cast<float>(temporal_backend::standalone_xefg::PacingMode::NVIDIA_DRIVER)
+             && std::floor(value) == value;
+    }
+    return u != &xefg_interpolations || ui::independent_fg_panel::IsSelectableXeFGInterpolationCount(value);
   }
 
   bool CanWrite() const {
@@ -32079,6 +32098,9 @@ inline constexpr Setting kSetXeFGInterpolations{
     "NRIndependentXeFGFrames", &xefg_interpolations, 1u, SettingEffect::kNone};
 inline constexpr Setting kSetXeFGPresentPacing{
     presets::XEFG_PRESENT_PACING_KEY, &standalone_xefg_present_pacing, defaults::kStandaloneXeFGPresentPacing, SettingEffect::kNone};
+inline constexpr Setting kSetXeFGHighMultiplierPacing{
+    presets::XEFG_HIGH_MULTIPLIER_PACING_KEY, &standalone_xefg_high_multiplier_pacing,
+    defaults::kStandaloneXeFGHighMultiplierPacing, SettingEffect::kNone};
 inline constexpr Setting kSetXeFGDx11CopyOrder{
     presets::XEFG_DX11_COPY_ORDER_KEY, &standalone_xefg_dx11_copy_order, defaults::kStandaloneXeFGDx11CopyOrder,
     SettingEffect::kNone};
@@ -32704,6 +32726,7 @@ inline constexpr const Setting* kFrameGenerationSettings[] = {
     &kSetIndependentFg, &kSetIndependentDxgiBackend, &kSetPresentFrames,
     &kSetPresentFgSource, &kSetPresentBlockHudless,
     &kSetXeFGInterpolations, &kSetXeFGPresentPacing, &kSetXeFGDx11CopyOrder, &kSetXeFGDisplayQueuePriority, &kSetXeLLOutputFps,
+    &kSetXeFGHighMultiplierPacing,
     &kSetFfxSafetyMargin, &kSetFfxVariance, &kSetFfxHybridSleep, &kSetFfxHybridSpin, &kSetFfxFenceEvent,
 };
 inline constexpr const Setting* kPerformanceSettings[] = {
@@ -34541,6 +34564,8 @@ inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_
 
 inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, const ui::PanelText& text) {
   namespace panel = ui::independent_fg_panel;
+  ImGui::TextWrapped("%s", text.Tr(
+      "For the best experience, set the frame rate limit in your graphics driver or RTSS to 3–4 FPS below your display refresh rate and enable VSync."));
   const auto now = SteadyNowNs();
   ObserveIndependentFgConfigurationFile(now);
   panel::Settings settings;
@@ -34655,7 +34680,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     if (ImGui::BeginCombo("##independent_xefg_multiplier", selected.c_str())) {
       for (uint32_t count = 1; count <= panel::kMaxSavedXeFGInterpolations; ++count) {
         const auto label = std::to_string(count + 1u) + "x";
-        if (ImGui::Selectable(label.c_str(), count == chosen)) {
+        const auto flags = (panel::IsSelectableXeFGInterpolationCount(count) ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_Disabled);
+        if (ImGui::Selectable(label.c_str(), count == chosen, flags)) {
           kSetXeFGInterpolations.Commit(static_cast<float>(count));
           chosen = xefg_interpolations.load(std::memory_order_relaxed);
         }
@@ -34669,19 +34695,46 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
         ImGui::TextWrapped("%s", ui::Tr("Pending confirmation"));
       } else if (observed.interpolation_state == IntelSetting::UNSUPPORTED) {
         ImGui::TextWrapped("%s", ui::Tr("The selected multiplier is unsupported on this device."));
-      } else if (observed.interpolation_state == IntelSetting::SDK_REJECTED
-                 || observed.interpolation_state == IntelSetting::RECREATE_REQUIRED) {
+      } else if (observed.interpolation_state == IntelSetting::SDK_REJECTED) {
         ImGui::TextWrapped("%s", ui::Tr("The selected multiplier could not be applied."));
       }
       if (observed.last_sdk_count_valid) {
         ImGui::Text("%s: %u", ui::Tr("Generated frames reported by SDK"), observed.last_sdk_interpolations);
       }
     }
-    ToggleSetting(text, kSetXeFGPresentPacing, "XeSS-FG pacing (experimental)",
-        "Tries to even out frame spacing in compatible windowed 2x standalone XeSS-FG. Restart the game to apply. "
-        "If unavailable, standard XeSS-FG presentation is used.");
-    ImGui::TextWrapped("%s", ui::Tr(
-        "If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game."));
+    using temporal_backend::standalone_xefg::PacingMode;
+    constexpr const char* kPacingModes[] = {"Prefer NVIDIA driver", "Intel SDK", "NVIDIA driver"};
+    constexpr uint32_t kPacingModeValues[] = {
+        static_cast<uint32_t>(PacingMode::DRIVER_PREFERRED),
+        static_cast<uint32_t>(PacingMode::INTEL_SDK),
+        static_cast<uint32_t>(PacingMode::NVIDIA_DRIVER)};
+    if (chosen == 1) {
+      ui::RowLabel("Frame pacing");
+      ImGui::TextUnformatted(ui::Tr("Nexus pacing"));
+    } else {
+      ChoiceSetting(text, kSetXeFGHighMultiplierPacing, "Frame pacing", kPacingModes, nullptr, {}, kPacingModeValues);
+    }
+    ui::RowLabel("Current pacing");
+    const char* current_pacing = ui::XeFGPacingOwnerLabel(temporal_backend::PacingOwner::UNCONFIRMED);
+    const auto pacing_mode = static_cast<PacingMode>(standalone_xefg_high_multiplier_pacing.load(std::memory_order_relaxed));
+    if (intel && actual.owner == panel::Owner::NEXUS_XEFG && intel->settings.requested.interpolations == chosen
+        && (chosen == 1 || intel->settings.requested.pacing_mode == pacing_mode)) {
+      const auto& observed = intel->settings;
+      if (observed.interpolation_state == temporal_backend::standalone_xefg::SettingState::RECREATE_REQUIRED) {
+        current_pacing = "Frame generation needs to be rebuilt for this window.";
+      } else if (chosen > 1 && observed.pacing_unavailable) {
+        current_pacing = "The selected pacing provider is unavailable. Only base frames are displayed.";
+      } else if (observed.applied_interpolations == chosen) {
+        current_pacing = ui::XeFGPacingOwnerLabel(intel->pacing_owner);
+      }
+    }
+    ImGui::TextWrapped("%s", ui::Tr(current_pacing));
+    if (chosen == 1) {
+      ToggleSetting(text, kSetXeFGPresentPacing, "XeSS-FG 2x pacing (experimental)",
+          "Schedules standalone XeSS-FG output in compatible windows. Restart the game after changing this setting.");
+      ImGui::TextWrapped("%s", ui::Tr(
+          "If frame pacing is uneven or camera movement stutters, try switching this setting on or off and restarting the game."));
+    }
     const bool pacing_enabled = standalone_xefg_present_pacing.load(std::memory_order_relaxed);
     ImGui::BeginDisabled(!pacing_enabled || chosen != 1);
     ToggleSetting(text, kSetXeFGDx11CopyOrder, "DX11 copy ordering (experimental)", nullptr);
@@ -38565,6 +38618,7 @@ inline void LoadConfiguration() {
   auto saved_ffx_pacing = kDefaultFfxPacing;
   uint32_t saved_xefg_interpolations = 1, saved_xell_output_fps = 0;
   bool saved_xefg_present_pacing = defaults::kStandaloneXeFGPresentPacing;
+  uint32_t saved_xefg_high_multiplier_pacing = defaults::kStandaloneXeFGHighMultiplierPacing;
   bool saved_xefg_dx11_copy_order = defaults::kStandaloneXeFGDx11CopyOrder;
   bool saved_xefg_high_priority_display_queue = defaults::kStandaloneXeFGHighPriorityDisplayQueue;
   bool saved_nvof_temporal_hints = true;
@@ -38720,6 +38774,7 @@ inline void LoadConfiguration() {
   read_temporal_setting(kSetNvofPreset, &saved_nvof_preset);
   read_temporal_setting(kSetXeFGInterpolations, &saved_xefg_interpolations);
   read_temporal_setting(kSetXeFGPresentPacing, &saved_xefg_present_pacing);
+  read_temporal_setting(kSetXeFGHighMultiplierPacing, &saved_xefg_high_multiplier_pacing);
   read_temporal_setting(kSetXeFGDx11CopyOrder, &saved_xefg_dx11_copy_order);
   read_temporal_setting(kSetXeFGDisplayQueuePriority, &saved_xefg_high_priority_display_queue);
   read_temporal_setting(kSetXeLLOutputFps, &saved_xell_output_fps);
@@ -39626,9 +39681,9 @@ inline void LoadConfiguration() {
   nvof_input_width = SanitizeEnumKey(saved_nvof_input_width, 960u, temporal_backend::MIN_MOTION_ANALYSIS_EXTENT,
                                      temporal_backend::MAX_MOTION_ANALYSIS_EXTENT, kSetNvofInputWidth.key);
   nvof_temporal_hints = saved_nvof_temporal_hints;
-  xefg_interpolations = SanitizeEnumKey(saved_xefg_interpolations, 1u, 1u,
-      ui::independent_fg_panel::kMaxSavedXeFGInterpolations, kSetXeFGInterpolations.key);
+  xefg_interpolations = ui::independent_fg_panel::NormalizeSavedXeFGInterpolationCount(saved_xefg_interpolations);
   standalone_xefg_present_pacing.store(saved_xefg_present_pacing, std::memory_order_relaxed);
+  standalone_xefg_high_multiplier_pacing.store(saved_xefg_high_multiplier_pacing, std::memory_order_relaxed);
   standalone_xefg_dx11_copy_order.store(saved_xefg_dx11_copy_order, std::memory_order_relaxed);
   standalone_xefg_high_priority_display_queue.store(saved_xefg_high_priority_display_queue, std::memory_order_relaxed);
   xell_output_fps = std::min(saved_xell_output_fps, 1'000'000u);
@@ -40235,7 +40290,7 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
 // in this set: they patch D3D12 runtime code that outlives any device, game
 // threads call them throughout a teardown, and they stay installed across
 // device rebuilds and come off in DetachLite only.
-inline void UnhookInstalledDetours() {
+inline void UnhookInstalledDetours(bool keep_d3d12_source_hooks = false) {
   UnhookNgx11Detours();
   vk::Unhook();
   // detour_guard takes each detour off only where it still heads its target,
@@ -40247,7 +40302,7 @@ inline void UnhookInstalledDetours() {
     }
     streamline_hooks_installed.store(false, std::memory_order_relaxed);
   }
-  if (ngx_any_hooked.load(std::memory_order_relaxed)) {
+  if (!keep_d3d12_source_hooks && ngx_any_hooked.load(std::memory_order_relaxed)) {
     for (int s = 0; s < kMaxNgxSlots; ++s) {
       if (ngx_slot_used[s]) ReleaseNgxSlot(kNgx12Slots, s);
     }
@@ -40476,9 +40531,11 @@ inline bool Shutdown(bool proof_gated) {
       shutting_down.store(false, std::memory_order_release);
       return false;
     }
-    // This is the actual end of the addon's local binding, after proof-gated
-    // teardown has committed; an early unsuccessful teardown kept it live.
-    UnhookInstalledDetours();
+    // Ending an output does not end the game's NGX feature lifetime. Keep
+    // the mapped D3D12 observers so Create/Release between chains do not
+    // disappear until the next Present. The callback drain still guards
+    // all NR work, and full device/add-on teardown still removes the hooks.
+    UnhookInstalledDetours(/*keep_d3d12_source_hooks=*/proof_gated);
     // The queue detour stays installed; tracking is off while the state it
     // proves is released here, and re-arms at the end of this function.
     queue_tracking_active.store(false, std::memory_order_release);
@@ -40594,9 +40651,9 @@ inline bool Shutdown(bool proof_gated) {
       queue_tracking_active.store(true, std::memory_order_release);
     }
   }
-  // A device-rebuild shutdown re-arms lazily (hooks reinstall on the next
-  // present, the signed runtime reloads on the next evaluate); the process
-  // itself is ended only by DetachLite, which never releases addon state.
+  // The signed runtime re-arms on demand. A full device shutdown reinstalls
+  // hooks when the next device or swapchain is observed; an output-only
+  // retirement kept the D3D12 source observers in place.
   shutting_down.store(false, std::memory_order_release);
   lastgasp::Phase("shutdown:end", false);
   return true;

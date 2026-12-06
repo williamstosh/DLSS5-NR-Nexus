@@ -54,6 +54,7 @@ inline thread_local MonitorHistoryRuntime monitor_history;
 struct MonitorCadence {
   const reshade::api::effect_runtime* owner = nullptr;
   output_framerate::OutputIdentity output;
+  output_framerate::OutputIdentity output_registration;
   int frame = -1;
   uint64_t epoch = 0;
   unsigned samples = 0;
@@ -72,14 +73,39 @@ struct MonitorCadence {
   uint64_t fps_output_generation = 0;
   uint64_t fps_output_serial = 0;
   output_framerate::MonitorPresenterSample independent_rates;
+  output_framerate::OutputIdentity independent_registration;
   uintptr_t independent_frontend = 0;
   bool independent_xefg = false;
+  struct PacingSample {
+    uintptr_t frontend = 0;
+    uint64_t generation = 0;
+    uint64_t reset = 0;
+    int64_t sampled_ns = 0;
+    temporal_backend::PacingOwner owner = temporal_backend::PacingOwner::UNCONFIRMED;
+  } pacing;
   output_framerate::OutputIdentity headline_output;
   uint64_t headline_generation = 0;
   int64_t headline_sampled_ns = 0;
   std::optional<double> headline_rate;
   const char* fps_label = "Game FPS";
   const char* fps_tip = ui::frame_metrics::SourceTip(ui::frame_metrics::Source::NONE);
+
+  void ClearIndependentOutput() {
+    independent_rates = {};
+    independent_registration = {};
+    independent_frontend = 0;
+    independent_xefg = false;
+    pacing = {};
+  }
+
+  void SamplePacingOwner(uintptr_t frontend, uint64_t generation, uint64_t reset,
+                         temporal_backend::PacingOwner observed, int64_t now) {
+    if (pacing.frontend != frontend || pacing.generation != generation || pacing.reset != reset
+        || observed == temporal_backend::PacingOwner::UNCONFIRMED
+        || now < pacing.sampled_ns || now - pacing.sampled_ns >= kIndependentHeadlineRefreshNs) {
+      pacing = {frontend, generation, reset, now, observed};
+    }
+  }
 
   static bool HasGameBaseRate(const output_framerate::Snapshot& output) {
     return output.available && output.source == output_framerate::Source::PRESENT
@@ -153,7 +179,10 @@ inline void UpdateMonitorCadence(reshade::api::effect_runtime* runtime) {
     cadence = {.owner = runtime, .epoch = epoch, .first_ns = now};
   }
   if (runtime == nullptr || cadence.frame == ImGui::GetFrameCount()) return;
-  cadence.output = MatchRuntimeOutput(runtime);
+  // Keep the registration proved by this exact HUD backbuffer alongside
+  // the resolved rate view, which can have a different SDK identity.
+  cadence.output_registration = MatchRuntimePresentOwner(runtime).owner;
+  cadence.output = output_framerate::ResolveRegisteredPresentOutput(cadence.output_registration);
   cadence.frame = ImGui::GetFrameCount();
   cadence.last_ns = now;
   ++cadence.samples;
@@ -528,10 +557,10 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   uint64_t headline_generation = 0;
   const bool fg_requested = EffectiveIndependentFgEnabled();
   const bool dlaa_requested = need_monitor && EffectiveNativeDlaaEnabled();
-  if (!output || cadence.independent_rates.output != output) {
-    cadence.independent_rates = {};
-    cadence.independent_frontend = 0;
-    cadence.independent_xefg = false;
+  const auto independent_registration = (output.view == 0 ? output : cadence.output_registration);
+  if (!output || !independent_registration || cadence.independent_registration != independent_registration
+      || cadence.independent_rates.output != output) {
+    cadence.ClearIndependentOutput();
   }
   if (owner != nullptr) {
     const auto* device = owner->get_device();
@@ -546,19 +575,24 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       output_rates.accepted_output_fps = observation.accepted_output_fps;
       headline_output = observation.accepted_output_identity;
       if (dlaa_requested) vulkan_dlaa = observation.dlaa;
-    } else if (output) {
+    } else if (independent_registration) {
       {
         RuntimeTryLock lock(runtime_mutex);
         if (lock.owns_lock()) {
-          const auto stream = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
+          const auto stream = present_streams.find(reinterpret_cast<const void*>(independent_registration.swapchain));
           if (stream != present_streams.end() && stream->second.application_output == output && stream->second.temporal_fg_owner) {
             cadence.independent_rates = {.output = output, .cadence = stream->second.temporal_fg_cadence, .read_ns = now};
+            cadence.independent_registration = independent_registration;
             cadence.independent_frontend = stream->second.temporal_registered_frontend;
             cadence.independent_xefg = stream->second.temporal_fg_ui.owner == ui::independent_fg_panel::Owner::NEXUS_XEFG;
+            if (need_monitor && fg_requested && cadence.independent_xefg && cadence.independent_frontend != 0) {
+              const auto& facts = stream->second.temporal_xefg_ui;
+              cadence.SamplePacingOwner(cadence.independent_frontend, stream->second.temporal_fg_cadence.application_generation,
+                  stream->second.temporal_fg_pacing_reset,
+                  facts ? facts->pacing_owner : temporal_backend::PacingOwner::UNCONFIRMED, now);
+            }
           } else {
-            cadence.independent_rates = {};
-            cadence.independent_frontend = 0;
-            cadence.independent_xefg = false;
+            cadence.ClearIndependentOutput();
           }
         }
       }
@@ -593,6 +627,13 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       }
     }
   }
+  if (!need_monitor || !fg_requested || !cadence.independent_xefg || cadence.independent_frontend == 0) {
+    cadence.pacing = {};
+  }
+  std::optional<temporal_backend::PacingOwner> pacing_owner;
+  if (cadence.pacing.frontend != 0) {
+    pacing_owner = cadence.pacing.owner;
+  }
   monitor_cadence.FormatHeadlineRate(output_rate, cached.frame, output_rates.accepted_output_fps,
       output_rates.accepted_output_owner, headline_output, headline_generation, now);
   if (!frame_current && monitor_history.active && monitor_requested.load()) {
@@ -612,6 +653,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     cached.summary.fps_tip = cached.monitor.summary.fps_tip = monitor_cadence.fps_tip;
     cached.card.frame_ms = cached.monitor.card.frame_ms = (frame_current ? frame.interval_ms : 0.f);
     cached.monitor.output_rates = output_rates;
+    cached.monitor.fg_pacing_owner = pacing_owner;
   };
   const auto summarize_fg = [&](ui::StatusSummaryFields* summary,
                                 const std::optional<temporal_backend::WindowResult>& independent_fg) {
@@ -926,7 +968,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   }
   summary.resolution = ui::Tr("Pending confirmation");
   summary.resolution_tip = ui::Tr("No current completed sample");
-  ui::MonitorInputs monitor{.card = card, .now_ns = now, .output_rates = output_rates};
+  ui::MonitorInputs monitor{.card = card, .now_ns = now, .output_rates = output_rates, .fg_pacing_owner = pacing_owner};
   monitor.summary = summary;
   if (dlaa_requested) {
     const auto selected = std::ranges::find_if(present_streams, [&](const auto& entry) {

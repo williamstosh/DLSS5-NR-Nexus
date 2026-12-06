@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -319,6 +320,63 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
   check(cadence.text == "84", "a different output cannot reuse the previous number");
   cadence.FormatHeadlineRate(game_base, {}, {}, false, {}, 0, t + 255'000'000);
   check(cadence.text == "45", "giving up independent ownership restores the unchanged base path");
+  using PacingOwner = backend::PacingOwner;
+  cadence.SamplePacingOwner(10, 1, 0, PacingOwner::NVIDIA_DRIVER, t);
+  cadence.SamplePacingOwner(10, 1, 0, PacingOwner::INTEL_SDK, t + 249'999'999);
+  check(cadence.pacing.owner == PacingOwner::NVIDIA_DRIVER, "F11 keeps pacing attribution stable for 250 ms");
+  cadence.SamplePacingOwner(10, 1, 0, PacingOwner::INTEL_SDK, t + 250'000'000);
+  check(cadence.pacing.owner == PacingOwner::INTEL_SDK, "F11 reads the latest successful fallback at its refresh");
+  cadence.SamplePacingOwner(10, 1, 1, PacingOwner::UNCONFIRMED, t + 251'000'000);
+  check(cadence.pacing.owner == PacingOwner::UNCONFIRMED, "hot switch clears the previous pacing owner immediately");
+  cadence.SamplePacingOwner(10, 1, 2, PacingOwner::NEXUS, t + 252'000'000);
+  check(cadence.pacing.owner == PacingOwner::NEXUS, "a reset followed by a submission between two HUD reads is visible");
+  cadence.SamplePacingOwner(10, 2, 2, PacingOwner::UNCONFIRMED, t + 253'000'000);
+  check(cadence.pacing.owner == PacingOwner::UNCONFIRMED, "a rebuilt buffer generation has its own pacing owner");
+  cadence.SamplePacingOwner(30, 1, 0, PacingOwner::NVIDIA_DRIVER, t + 254'000'000);
+  check(cadence.pacing.frontend == 30 && cadence.pacing.owner == PacingOwner::NVIDIA_DRIVER,
+        "F11 uses the newly selected frontend's report");
+  namespace worker = backend::standalone_xefg_output;
+  worker::PacingAttribution attribution;
+  const auto managed_output = std::make_shared<worker::PhysicalOutput>(true);
+  worker::Timing legacy_receiver(nullptr, managed_output, true, 1, nullptr, false);
+  worker::Timing passthrough(nullptr, std::make_shared<worker::PhysicalOutput>(false));
+  worker::Timing staged_receiver(nullptr, managed_output, true, 3);
+  worker::Timing host_base(nullptr, managed_output, false);
+  const auto pair = legacy_receiver.ConfirmedBatch(11, 2, 0, true);
+  check(pair.nexus_legacy_pair && !passthrough.ConfirmedBatch(11, 2, 0, true).nexus_legacy_pair
+        && !staged_receiver.ConfirmedBatch(11, 2, 0, true).nexus_legacy_pair
+        && !host_base.ConfirmedBatch(11, 2, 0, true).nexus_legacy_pair,
+        "the managed legacy writer with its timer off is distinct from SDK passthrough, a short staged group and host B");
+  const auto owner = attribution.Observe(pair.batch, 11, pair.nexus_legacy_pair, false, S_OK);
+  check(owner == PacingOwner::NEXUS
+        && !attribution.Observe(pair.batch, 12, pair.nexus_legacy_pair, false, S_OK),
+        "the first accepted I in an independently managed 2x pair proves Nexus even when both releases are immediate");
+  if (owner) {
+    legacy_receiver.RecordPacingOwner(pair.pacing_epoch, *owner);
+  }
+  check(legacy_receiver.ReadPacingOwner() == PacingOwner::NEXUS, "an accepted pair publishes to the receiver");
+  legacy_receiver.BeginOutputChange();
+  if (owner) {
+    legacy_receiver.RecordPacingOwner(pair.pacing_epoch, *owner);
+  }
+  legacy_receiver.EndOutputChange();
+  check(legacy_receiver.ReadPacingOwner() == PacingOwner::UNCONFIRMED,
+        "an invalidated output's late worker publication cannot restore the old owner");
+  const auto forwarded_pair = passthrough.ConfirmedBatch(13, 2, 0, true);
+  check(attribution.Observe(forwarded_pair.batch, 13, forwarded_pair.nexus_legacy_pair, false, S_OK)
+            == PacingOwner::UNCONFIRMED
+        && !attribution.Observe(forwarded_pair.batch, 14, forwarded_pair.nexus_legacy_pair, false, S_OK),
+        "an accepted SDK passthrough pair supplies no evidence of Nexus pacing");
+  const auto next_pair = legacy_receiver.ConfirmedBatch(15, 2, 0, true);
+  check(!attribution.Observe(next_pair.batch, 15, next_pair.nexus_legacy_pair, false, DXGI_ERROR_WAS_STILL_DRAWING)
+        && !attribution.Observe(next_pair.batch, 16, next_pair.nexus_legacy_pair, true, S_OK)
+        && !attribution.Observe({.first = 17, .outputs = 1}, 17, false, true, S_OK),
+        "a rejected I, a base-only range or an isolated B cannot publish Nexus");
+  const worker::ConfirmedOutputPacing::Batch paced_group{.first = 18, .outputs = 4};
+  check(attribution.Observe(paced_group, 18, false, true, S_OK) == PacingOwner::NEXUS
+        && !attribution.Observe(paced_group, 19, false, false, S_OK)
+        && attribution.Observe({.first = 22, .outputs = 4}, 22, false, false, S_OK) == PacingOwner::UNCONFIRMED,
+        "actual I pacing proves its group and the next passthrough cannot borrow it");
   cadence.FormatRate(estimate, {.source = frame::Source::IMGUI, .interval_ms = 8.f, .valid = true});
   check(cadence.text.empty() && std::string_view(cadence.fps_label) == "Game FPS",
         "SDK and UI cadence cannot stand in for unavailable base FPS");
@@ -1045,6 +1103,55 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
   r::monitor_cadence.owner = r::monitor_runtime.load();
   r::monitor_cadence.output = output_b;
   r::monitor_cadence.epoch = r::monitor_history_epoch.load();
+
+  {
+    namespace backend = addon::temporal_backend;
+    const auto saved_cadence = r::monitor_cadence;
+    const auto saved_snapshot = r::monitor_snapshot;
+    const auto saved_fg = r::independent_fg_enabled.exchange(1);
+    const auto saved_guides = r::temporal_guide_estimation_enabled.exchange(true);
+    const auto key = reinterpret_cast<const void*>(output_a.swapchain);
+    {
+      const addon::RuntimeLock lock(r::runtime_mutex);
+      const auto [entry, inserted] = r::present_streams.try_emplace(key);
+      check(inserted, "pacing fixture owns the independent output");
+      auto& stream = entry->second;
+      stream.application_output = output_a;
+      stream.temporal_fg_owner = true;
+      stream.temporal_registered_frontend = output_a.swapchain;
+      stream.temporal_fg_ui.owner = ui::independent_fg_panel::Owner::NEXUS_XEFG;
+      stream.temporal_xefg_ui.emplace().pacing_owner = backend::PacingOwner::NVIDIA_DRIVER;
+    }
+    r::monitor_cadence.output = output_a;
+    const auto active_owner = r::RefreshMonitorSnapshot(true).monitor.fg_pacing_owner;
+    r::monitor_cadence.output = output_b;
+    const auto other_owner = r::RefreshMonitorSnapshot(true).monitor.fg_pacing_owner;
+    r::monitor_cadence.output = output_a;
+    const auto restored_owner = r::RefreshMonitorSnapshot(true).monitor.fg_pacing_owner;
+    {
+      const addon::RuntimeLock lock(r::runtime_mutex);
+      r::present_streams.at(key).temporal_fg_ui.owner = ui::independent_fg_panel::Owner::EXTERNAL_XEFG;
+    }
+    const auto external_owner = r::RefreshMonitorSnapshot(true).monitor.fg_pacing_owner;
+    {
+      const addon::RuntimeLock lock(r::runtime_mutex);
+      r::present_streams.at(key).temporal_fg_ui.owner = ui::independent_fg_panel::Owner::NEXUS_XEFG;
+    }
+    r::independent_fg_enabled.store(0);
+    const auto stopped_owner = r::RefreshMonitorSnapshot(true).monitor.fg_pacing_owner;
+    {
+      const addon::RuntimeLock lock(r::runtime_mutex);
+      r::present_streams.erase(key);
+    }
+    r::independent_fg_enabled.store(saved_fg);
+    r::temporal_guide_estimation_enabled.store(saved_guides);
+    r::monitor_cadence = saved_cadence;
+    r::monitor_snapshot = saved_snapshot;
+    check(active_owner == backend::PacingOwner::NVIDIA_DRIVER && !other_owner
+          && restored_owner == backend::PacingOwner::NVIDIA_DRIVER && !external_owner && !stopped_owner,
+          "live F11 drops attribution on another output, external FG ownership and FG shutdown");
+    std::puts("PASS F11 pacing attribution 250ms generation-reset fg-off output-scope paced-vs-passthrough");
+  }
 
   {
     namespace rate = addon::output_framerate;

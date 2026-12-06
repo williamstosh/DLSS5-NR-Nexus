@@ -106,6 +106,8 @@ enum class WindowResult : uint32_t { READY,
                                      MEDIA_BASE_ONLY,
                                      HOST_GUI_FAILED };
 
+enum class PacingOwner : uint8_t { UNCONFIRMED, NVIDIA_DRIVER, INTEL_SDK, NEXUS };
+
 struct WindowObservationDx12 {
   ID3D12GraphicsCommandList* commands = nullptr;
   ID3D12Resource* color = nullptr;

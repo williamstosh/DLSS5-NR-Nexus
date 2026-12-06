@@ -13,7 +13,7 @@ inline Json last_receipt;
 inline bool Allowed(std::string_view key) {
   constexpr std::string_view base[] = {
       "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
-      kSetMissingDepthPolicy.key, kSetAmdFlowRefinement.key,
+      kSetMissingDepthPolicy.key, kSetAmdFlowRefinement.key, kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
       "NRAdaptiveEnabled", "NRAdaptiveTargetFPS", "NRAdaptiveMinScale", "NRAdaptiveLevelCount", "NRAdaptiveLimitedResidency",
       presets::ADAPTIVE_RESOURCE_STRATEGY_KEY,
       "NRControlMaskEnabled",
@@ -28,6 +28,11 @@ inline bool Allowed(std::string_view key) {
       "ControlMaskDepthNear", "ControlMaskDepthFar", "ControlMaskMotionEnabled",
       "ControlMaskMotionStart", "ControlMaskMotionEnd"};
   return std::find(std::begin(suffixes), std::end(suffixes), key.substr(7)) != std::end(suffixes);
+}
+
+inline bool IsReceiptOnlySetting(std::string_view key) noexcept {
+  return key == kSetMissingDepthPolicy.key || key == kSetAmdFlowRefinement.key
+      || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key;
 }
 
 inline Json Identity() {
@@ -63,7 +68,7 @@ inline Json Snapshot() {
   Json settings = Json::object();
   for (const auto& group : kSettingSections) {
     for (const auto* setting : group) {
-      if (setting != &kSetMissingDepthPolicy && setting != &kSetAmdFlowRefinement && Allowed(setting->key)) {
+      if (Allowed(setting->key) && !IsReceiptOnlySetting(setting->key)) {
         settings[setting->key] = preset_ui::ReadSetting(setting->key);
       }
     }
@@ -830,10 +835,9 @@ inline Json Execute(const Json& request) {
     } else {
       response["state"] = Snapshot();
       if (response["state"].value("available", false)) {
-        if (*operation == "set" && request.contains("key")) {
-          const auto& requested_key = request["key"];
-          if (requested_key == kSetMissingDepthPolicy.key || requested_key == kSetAmdFlowRefinement.key) {
-            const auto& key = requested_key.get_ref<const std::string&>();
+        if (*operation == "set" && request.contains("key") && request["key"].is_string()) {
+          const auto& key = request["key"].get_ref<const std::string&>();
+          if (IsReceiptOnlySetting(key)) {
             response["state"]["settings"][key] = preset_ui::ReadSetting(key);
           }
         }
@@ -1302,6 +1306,11 @@ inline Json Execute(const Json& request) {
     applied = resolution_edit::Confirm();
     error = resolution_edit::error;
     resolution_edit::Cancel();
+  } else if (setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing) {
+    if (!unchanged) {
+      setting->Commit(value.get<float>());
+    }
+    applied = preset_ui::ReadSetting(key) == value;
   } else {
     applied = preset_ui::Apply({.metadata = Json::object(), .scope = presets::Scope::FULL, .settings = changes},
         key == "NRDisableRelease" || setting == &kSetIndependentFg, false, &error);

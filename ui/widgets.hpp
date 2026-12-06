@@ -240,10 +240,10 @@ struct StatusSummaryFields {
   bool gpu_reference = false;
 };
 
-inline void DrawSummaryMetric(const char* label, const std::string& value, const char* tip, float width) {
+inline void DrawSummaryMetric(const char* label, const char* value, const char* tip, float width) {
   const float left = ImGui::GetCursorPosX();
   const char* title = Tr(label);
-  const char* value_text = (value.empty() ? "—" : value.c_str());
+  const char* value_text = (*value == '\0' ? "—" : value);
   ImGui::BeginGroup();
   ImGui::PushTextWrapPos(left + width);
   ImGui::SetCursorPosX(left + (width - ImGui::CalcTextSize(title, nullptr, false, width).x) * .5f);
@@ -255,15 +255,17 @@ inline void DrawSummaryMetric(const char* label, const std::string& value, const
   ItemTooltip("%s\n%s", Tr(label), tip != nullptr ? Tr(tip) : "");
 }
 
-inline int SummaryMetricColumns(const StatusSummaryFields& fields, float available, bool include_resolution = false) {
+inline int SummaryMetricColumns(const StatusSummaryFields& fields, float available, bool include_resolution = false,
+                                const char* fg_value = nullptr) {
   const char* labels[] = {fields.fps_label, "NR GPU", "FG", "NR resolution"};
-  const std::string* values[] = {&fields.fps, &fields.gpu, &fields.fg, &fields.resolution_ratio};
+  const char* values[] = {fields.fps.c_str(), fields.gpu.c_str(), (fg_value != nullptr ? fg_value : fields.fg.c_str()),
+                          fields.resolution_ratio.c_str()};
   float widest = 0.f;
   float total = 0.f;
   const int count = (include_resolution ? 4 : 3);
   for (int index = 0; index < count; ++index) {
     const float width = (std::max)(ImGui::CalcTextSize(Tr(labels[index])).x,
-        ImGui::CalcTextSize(values[index]->empty() ? "—" : values[index]->c_str()).x);
+        ImGui::CalcTextSize(*values[index] == '\0' ? "—" : values[index]).x);
     widest = (std::max)(widest, width);
     total += width;
   }
@@ -273,7 +275,9 @@ inline int SummaryMetricColumns(const StatusSummaryFields& fields, float availab
     return (available >= widest * 2.f + gap ? 2 : 1);
   }
   const float spacing = ImGui::GetStyle().ItemSpacing.x * 2.f + ImGui::GetStyle().CellPadding.x * 6.f;
-  return (available >= widest * 3.f + spacing ? 3 : 2);
+  if (available >= widest * 3.f + spacing) return 3;
+  if (fg_value != nullptr && available < widest * 2.f + spacing) return 1;
+  return 2;
 }
 
 // Only the compact child participates in settings layout. The caller opens
@@ -361,7 +365,7 @@ inline bool DrawStatusSummary(const StatusCard& card, unsigned warning_count, co
         if (index != 0) metric_y += row_heights[index / columns - 1];
       }
       ImGui::SetCursorPos(ImVec2(metric_x, metric_y));
-      DrawSummaryMetric(names[index], *values[index], tips[index], widths[index]);
+      DrawSummaryMetric(names[index], values[index]->c_str(), tips[index], widths[index]);
       metric_x += widths[index] + gap;
     }
   }

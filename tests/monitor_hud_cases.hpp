@@ -187,6 +187,38 @@ void RunMonitorHudCases(const Check& check) {
   check(output.find("Open the menu to edit the monitor.") == std::string::npos
             && output.find("F11") == std::string::npos && output.find("Home") == std::string::npos,
         "passive HUD contains no persistent edit instructions");
+  inputs.summary.fg = "4x";
+  using renodx::addons::dlss5::temporal_backend::PacingOwner;
+  for (const int language : {0, ui::kLanguageCount - 2}) {
+    ui::SelectLanguage(language);
+    inputs.fg_pacing_owner.reset();
+    frame();
+    const auto dashboard = window->GetID("monitor_dashboard");
+    const auto* metric_table = context.Tables.GetByKey(dashboard);
+    const auto columns = (metric_table != nullptr ? metric_table->ColumnsCount : 0);
+    const float width = window->Size.x;
+    for (const auto owner : {PacingOwner::NVIDIA_DRIVER, PacingOwner::INTEL_SDK, PacingOwner::NEXUS, PacingOwner::UNCONFIRMED}) {
+      inputs.fg_pacing_owner = owner;
+      frame();
+      const auto multiplier = output.find("4x");
+      const auto label = output.find(ui::Tr(ui::XeFGPacingOwnerLabel(owner)), multiplier);
+      check(multiplier != std::string::npos && label != std::string::npos && output.find('\n', multiplier) < label,
+            "F11 renders the translated pacing owner below the multiplier");
+      metric_table = context.Tables.GetByKey(dashboard);
+      check(metric_table != nullptr && metric_table->ColumnsCount == columns && window->Size.x == width,
+            "the pacing owner does not change the dashboard column count or width");
+    }
+    inputs.summary.fg = ui::Tr("Pending confirmation");
+    inputs.fg_pacing_owner.reset();
+    frame();
+    const auto pending_only = output;
+    inputs.fg_pacing_owner = PacingOwner::UNCONFIRMED;
+    frame();
+    check(output == pending_only, "identical pending multiplier and owner render only once");
+    inputs.summary.fg = "4x";
+  }
+  ui::SelectLanguage(0);
+  inputs.fg_pacing_owner.reset();
   inputs.summary.fps.clear();
   inputs.summary.fg.clear();
   frame();

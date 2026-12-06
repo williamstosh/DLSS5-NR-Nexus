@@ -458,24 +458,49 @@ class StagedOutput {
     return BeginCopy(physical, slot, transfer, output, writer, base, UINT_MAX, cancelled);
   }
 
+  // The relay serializes the copy and physical Present under its own writer
+  // lock. The virtual index is committed separately after DXGI accepts it.
+  HRESULT CopyForSdkRelay(IDXGISwapChain4* physical, PhysicalOutput* output, const void* writer,
+                          bool nonblocking) noexcept {
+    Transfer transfer;
+    return BeginCopy(physical, Current(), &transfer, output, writer, nullptr, UINT_MAX, nullptr,
+                     nonblocking ? CopyMode::RELAY_NONBLOCKING : CopyMode::RELAY_BLOCKING);
+  }
+
  private:
+  enum class CopyMode { QUEUED, RELAY_BLOCKING, RELAY_NONBLOCKING };
+
   HRESULT BeginCopy(IDXGISwapChain4* physical, UINT slot, Transfer* transfer,
                     PhysicalOutput* output, const void* writer, const BaseFrame* base, UINT snapshot_index,
-                    HANDLE cancelled) noexcept {
+                     HANDLE cancelled, CopyMode mode = CopyMode::QUEUED) noexcept {
     if (transfer == nullptr) return E_POINTER;
     if (output != nullptr && !output->CanPresent(writer)) return S_FALSE;
     const bool snapshot = snapshot_index != UINT_MAX;
+    const bool relay = mode != CopyMode::QUEUED;
     const auto end = copies_.begin() + copy_count_;
     auto copy = end;
     for (;;) {
       uint64_t completed = 0;
+      bool relay_room = true;
       {
         std::unique_lock lock(mutex_);
         if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
-        if (base == nullptr && (slot >= buffer_count_ || !buffers_[slot].pending)) return DXGI_ERROR_INVALID_CALL;
+        if (base == nullptr && (slot >= buffer_count_ || (!relay && !buffers_[slot].pending))) {
+          return DXGI_ERROR_INVALID_CALL;
+        }
+        if (relay) {
+          if (stopping_) return DXGI_ERROR_INVALID_CALL;
+          relay_room = SlotWritable(slot, completed) && HasAdmissionRoom(completed);
+        }
+      }
+      if (!relay_room) {
+        if (mode == CopyMode::RELAY_NONBLOCKING) return DXGI_ERROR_WAS_STILL_DRAWING;
+        if (const auto hr = WaitWritable(true); hr != S_OK) return hr;
+        continue;
       }
       copy = std::find_if(copies_.begin(), end, [completed](const auto& item) { return item.retire <= completed; });
       if (copy != end) break;
+      if (mode == CopyMode::RELAY_NONBLOCKING) return DXGI_ERROR_WAS_STILL_DRAWING;
       const auto oldest = std::min_element(copies_.begin(), end, [](const auto& a, const auto& b) {
         return a.retire < b.retire;
       });
@@ -490,14 +515,14 @@ class StagedOutput {
     auto* image = (base != nullptr ? base->image.Get() : source->image.Get());
     auto* ready_fence = (base != nullptr ? base->ready_fence.Get() : handoff_fence_.Get());
     const auto ready_value = (base != nullptr ? base->ready_value : source->handoff);
-    if (ready_value != 0) {
+    if (ready_value != 0 && !relay) {
       // Submit to the physical queue once this producer is ready. Waiting here
       // keeps an unresolved handoff out of the display scheduler.
       if (const auto hr = WaitForFence(ready_fence, ready_value, cancelled); hr != S_OK) return hr;
     }
     // Check ownership while serialized with the other physical writers.
     // Producer waits stay outside this lock even when retirement is pending.
-    auto submission = (output != nullptr ? output->LockSubmission() : std::unique_lock<std::shared_mutex>{});
+    auto submission = (output != nullptr && !relay ? output->LockSubmission() : std::unique_lock<std::shared_mutex>{});
     if (output != nullptr && !output->CanPresent(writer)) return S_FALSE;
     if (cancelled != nullptr && WaitForSingleObject(cancelled, 0) == WAIT_OBJECT_0) return S_FALSE;
     const UINT destination_index = physical->GetCurrentBackBufferIndex();
@@ -538,6 +563,18 @@ class StagedOutput {
 #endif
     if (const auto hr = commands_->Close(); FAILED(hr)) return fail(hr);
 
+    if (relay && producer_ != nullptr) {
+      // The SDK completed submission of its writes before this callback. Keep
+      // the dependency on the queues so DO_NOT_WAIT never waits for GPU work.
+      const auto ready = handoff_submitted_ + 1;
+      if (const auto hr = producer_->Signal(handoff_fence_.Get(), ready); FAILED(hr)) {
+        std::unique_lock lock(mutex_);
+        handoff_signal_error_ = hr;
+        return LatchFailure(hr);
+      }
+      handoff_submitted_ = ready;
+      if (const auto hr = display_->Wait(handoff_fence_.Get(), ready); FAILED(hr)) return fail(hr);
+    }
     copy->snapshot = (base != nullptr ? base->image : nullptr);
     copy->destination = std::move(destination);
     ID3D12CommandList* work[]{commands_.Get()};
@@ -552,6 +589,9 @@ class StagedOutput {
 #endif
     copy->retire = ++submitted_;
     const auto hr = display_->Signal(fence_.Get(), submitted_);
+    // A refused Present leaves this same slot writable by the SDK again.
+    // Both a retry and the next image must follow the outstanding read.
+    const auto producer_wait = (SUCCEEDED(hr) && relay && producer_ != nullptr ? producer_->Wait(fence_.Get(), copy->retire) : S_OK);
 #if defined(NR_NEXUS_DEV_CONTROL)
     copy->timing.Submitted(fence_.Get(), submitted_, 0, copy_value);
 #endif
@@ -568,6 +608,7 @@ class StagedOutput {
         signal_error_ = hr;
         return LatchFailure(hr);
       }
+      if (FAILED(producer_wait)) return LatchFailure(producer_wait);
       RefreshCapacity();
       if (FAILED(failure_)) return failure_;
     }

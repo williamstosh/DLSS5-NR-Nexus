@@ -138,6 +138,9 @@ struct EffectBinding {
   std::optional<uint64_t> last_prepare;
 
   uintptr_t BeginPrepare(uint64_t frame_id) noexcept {
+    // A delayed Prepare for an older slot must not consume the next Configure.
+    // Stock uses zero to reset its frame IDs rather than select an older slot.
+    if (configured_frame && frame_id != 0 && frame_id < *configured_frame) return 0;
     const auto configured = std::exchange(configured_frame, std::nullopt);
     const bool repeated = (last_prepare == frame_id);
     last_prepare = frame_id;

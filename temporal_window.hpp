@@ -607,6 +607,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.temporal_source.Reset();
       stream.temporal_fg_status.reset();
       stream.temporal_fg_status_ns = 0;
+      ++stream.temporal_fg_pacing_reset;
       stream.temporal_fg_ui = {};
       stream.temporal_fg_cadence = {};
       stream.temporal_external_input_ns = 0;
@@ -682,7 +683,14 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       actual.enabled.reset();
       if (!foreign && !requested && actual.attach_requires_restart) actual.enabled = false;
     }
-    stream.temporal_registered_frontend = (own_window ? reinterpret_cast<uintptr_t>(frontend) : 0);
+    const auto registered_frontend = (own_window ? reinterpret_cast<uintptr_t>(frontend) : 0);
+    if (registered_frontend != stream.temporal_registered_frontend || !requested || foreign) {
+      if (stream.temporal_xefg_ui && stream.temporal_xefg_ui->pacing_owner != temporal_backend::PacingOwner::UNCONFIRMED) {
+        stream.temporal_xefg_ui->pacing_owner = temporal_backend::PacingOwner::UNCONFIRMED;
+        ++stream.temporal_fg_pacing_reset;
+      }
+    }
+    stream.temporal_registered_frontend = registered_frontend;
     stream.temporal_fg_owner = requested && own_window && !foreign;
     stream.temporal_provider_consumer = provider_consumer;
     stream.temporal_frontend = (stream.temporal_fg_owner ? reinterpret_cast<uintptr_t>(frontend) : 0);
@@ -1463,10 +1471,10 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       stream.dlaa.output->preparation.Submit(native_queue);
     }
     temporal_backend::client::GuideSubmission::ReadPoint read_point;
-    const auto xefg_frames = xefg_interpolations.load(std::memory_order_relaxed);
+    const auto xefg_frames = ui::independent_fg_panel::NormalizeSavedXeFGInterpolationCount(
+        xefg_interpolations.load(std::memory_order_relaxed));
     const bool snapshot_for_xefg = virtual_view && early_guides && xefg_frames >= 2
-                                   && xefg_frames <= temporal_backend::standalone_xefg::compatibility::MAX_INTERPOLATIONS
-                                   && standalone_xefg_present_pacing.load(std::memory_order_relaxed);
+                                   && xefg_frames <= temporal_backend::standalone_xefg::compatibility::MAX_INTERPOLATIONS;
     const bool submitted = stream.standalone_submission.Submit(native_queue, frame,
         {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
         nullptr, 0, nullptr, RequestedTemporalNvof(),
@@ -2539,16 +2547,19 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
   }
 }
 inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettings() noexcept {
+  using temporal_backend::standalone_xefg::PacingMode;
   const auto output_fps = xell_output_fps.load(std::memory_order_relaxed);
-  return {.interpolations = xefg_interpolations.load(std::memory_order_relaxed),
-          .xell_minimum_interval_us = (output_fps == 0 ? 0u : std::max(1u, 1'000'000u / output_fps))};
+  return {.interpolations = ui::independent_fg_panel::NormalizeSavedXeFGInterpolationCount(
+              xefg_interpolations.load(std::memory_order_relaxed)),
+          .xell_minimum_interval_us = (output_fps == 0 ? 0u : std::max(1u, 1'000'000u / output_fps)),
+          .pacing_mode = static_cast<PacingMode>(standalone_xefg_high_multiplier_pacing.load(std::memory_order_relaxed))};
 }
 
 inline void RememberStandaloneXeFGSettings(void* context) noexcept {
   GuardHook([&] {
     const auto frontend = standalone_xefg_frontend.load(std::memory_order_acquire);
     if (frontend == 0) return;
-    const auto facts = temporal_backend::standalone_xefg_present::QueryDiagnostics(context);
+    auto facts = temporal_backend::standalone_xefg_present::QueryDiagnostics(context);
     RuntimeLock lock(runtime_mutex);
     if (standalone_xefg_frontend.load(std::memory_order_acquire) != frontend) return;
     // Pausing interpolation does not detach this window's Intel presenter.
@@ -2556,7 +2567,16 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
       return item.second.temporal_registered_frontend == frontend
              && item.second.temporal_fg_ui.installed_engine == ui::independent_fg_panel::Engine::INTEL_XEFG;
     });
-    if (current != present_streams.end()) current->second.temporal_xefg_ui = facts;
+    if (current != present_streams.end()) {
+      auto& stream = current->second;
+      using temporal_backend::PacingOwner;
+      if (!stream.temporal_fg_owner) facts.pacing_owner = PacingOwner::UNCONFIRMED;
+      if (facts.pacing_owner == PacingOwner::UNCONFIRMED && stream.temporal_xefg_ui
+          && stream.temporal_xefg_ui->pacing_owner != PacingOwner::UNCONFIRMED) {
+        ++stream.temporal_fg_pacing_reset;
+      }
+      stream.temporal_xefg_ui = facts;
+    }
   });
 }
 
@@ -2578,7 +2598,8 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     };
     temporal_dxgi::BindXeFGApplicationLatencyFn bind_application_latency = nullptr;
     const bool pace_output = standalone_xefg_present_pacing.load(std::memory_order_relaxed);
-    if (pace_output || managed_handoff) {
+    const auto settings = RequestedStandaloneXeFGSettings();
+    if (pace_output || managed_handoff || settings.interpolations > 1) {
       // A downlevel companion forwards the Intel proxy's waitable to the game.
       std::shared_lock lock(client::modules.mutex);
       if (const auto& module = client::modules.current; module != nullptr) {
@@ -2591,9 +2612,13 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
                   .admit = &fg::xefg::AdmitStandaloneImages},
          .resolve = &ResolveStandaloneXeFGInputs, .retirement_failure = &RetainStandaloneXeFGRetirement,
          .context = window->window,
-         .settings = RequestedStandaloneXeFGSettings(),
+         .settings = settings,
          .device_identity = +[](IUnknown* device) noexcept -> const void* {
            return renodx::utils::directx::NativeIdentity(device);
+         },
+         .native_application_queue = +[](ID3D12CommandQueue* queue) noexcept {
+           renodx::utils::directx::NativeFromReShadeProxy(&queue);
+           return queue;
          },
          .device_depth_shader = {static_cast<const std::byte*>(kStandaloneSdkDepthShader.data),
                                  kStandaloneSdkDepthShader.size},
@@ -2624,10 +2649,27 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
                  + " initialized_max=" + value(capacity.initialized_max)
                  + " post_init_device_max=" + value(capacity.post_init_device_max)
                  + " applied=" + value(capacity.applied_interpolations)
-                 + " result=" + std::to_string(result));
+                 + " result=" + std::to_string(result)
+                 + " sdk_direct=" + (capacity.sdk_direct ? "1" : "0")
+                 + " sdk_queue_relay=" + (capacity.sdk_queue_relay ? "1" : "0")
+                 + (replacing ? std::string(" retained_factory=") + capacity.retained_factory.stage
+                          + " retained_factory_hr=" + value(capacity.retained_factory.factory_hr)
+                          + " retained_transport_hr=" + value(capacity.retained_factory.transport_hr)
+                      : ""));
            });
          },
-         .bridge_copy_order = (bind_application_latency != nullptr ? dx11_copy_order : nullptr)};
+         .bridge_copy_order = (bind_application_latency != nullptr ? dx11_copy_order : nullptr),
+         .resize_buffers = {
+             .begin = +[](void* context) noexcept {
+               const auto result = standalone_xefg_present::BeginResizeChecked(context, true);
+               RememberStandaloneXeFGSettings(context);
+               return result;
+             },
+             .resize = &standalone_xefg_present::ResizeBuffers,
+          },
+          .output_change = {
+              .set_color_space = &standalone_xefg_present::SetColorSpace,
+         }};
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.
     if (!fg::PinRuntimeCallback() || !fg::xefg::ReserveStandaloneImages(frame_generation_path.c_str(), latency_path.c_str())) {
@@ -2690,12 +2732,18 @@ inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneXeFGWindowFunc
       }
       return result;
     },
-    .disable = &temporal_backend::standalone_xefg_present::Disable,
+    .disable = +[](void* context) noexcept {
+      temporal_backend::standalone_xefg_present::Disable(context);
+      RememberStandaloneXeFGSettings(context);
+    },
     .observe_present = +[](void* context, HRESULT result) noexcept {
       temporal_backend::standalone_xefg_present::ObservePresent(context, result);
       RememberStandaloneXeFGSettings(context);
     },
-    .begin_resize = &temporal_backend::standalone_xefg_present::BeginResize,
+    .begin_resize = +[](void* context) noexcept {
+      temporal_backend::standalone_xefg_present::BeginResize(context);
+      RememberStandaloneXeFGSettings(context);
+    },
     .end_resize = &temporal_backend::standalone_xefg_present::EndResize,
     .query = &temporal_backend::standalone_xefg_present::Query,
     .destroy = +[](void* context) noexcept {

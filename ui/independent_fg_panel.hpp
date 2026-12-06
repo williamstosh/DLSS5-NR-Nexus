@@ -46,6 +46,7 @@ constexpr bool OwnsSetting(std::string_view key) {
   return key == "NRIndependentFG" || key == "NRIndependentFGBackend" || key == "NRPresentFrames"
       || key == "NRPresentFgSource" || key == "NRPresentBlockHudless"
       || key == "NRIndependentXeFGFrames" || key == "NRIndependentXeFGPresentPacing"
+      || key == "NRIndependentXeFGHighMultiplierPacing"
       || key == "NRIndependentXeFGDx11CopyOrder"
       || key == "NRIndependentXeFGDisplayQueuePriority" || key == "NRIndependentXeLLOutputFps"
       || key == "NRIndependentFfxSafetyMarginMs" || key == "NRIndependentFfxVariance" || key == "NRIndependentFfxHybridSleep"
@@ -53,8 +54,21 @@ constexpr bool OwnsSetting(std::string_view key) {
 }
 
 enum class Engine : uint8_t { AMD_FSR, INTEL_XEFG };
-// The selector stores inserted frames. The device and SDK decide what can run.
+// Counts are inserted frames. Keep the displayed choices and legacy file range
+// separate from the counts offered for new independent XeFG requests.
 inline constexpr uint32_t kMaxSavedXeFGInterpolations = 5;
+inline constexpr uint32_t kMaxSelectableXeFGInterpolations = 3;
+
+constexpr bool IsSelectableXeFGInterpolationCount(double count) noexcept {
+  return count >= 1 && count <= kMaxSelectableXeFGInterpolations
+      && static_cast<uint32_t>(count) == count;
+}
+
+constexpr uint32_t NormalizeSavedXeFGInterpolationCount(uint32_t count) noexcept {
+  if (count == 0 || count > kMaxSavedXeFGInterpolations) return 1;
+  return (count > kMaxSelectableXeFGInterpolations ? kMaxSelectableXeFGInterpolations : count);
+}
+
 enum class Owner : uint8_t { UNKNOWN, NONE, NEXUS_UNKNOWN, NEXUS_FSR, NEXUS_XEFG, OPTI_XEFG, GAME, EXTERNAL_XEFG };
 constexpr bool IsExternalOwner(Owner owner) {
   return owner == Owner::OPTI_XEFG || owner == Owner::GAME || owner == Owner::EXTERNAL_XEFG;
