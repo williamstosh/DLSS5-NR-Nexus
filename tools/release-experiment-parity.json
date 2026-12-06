@@ -314,7 +314,7 @@
         {
           "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^PASS standalone XeFG bounded output pacing policy$",
-          "scenarios": ["bounded-output-cadence", "confirmed-multiplier-reception", "snapshot-deadline", "early-guide-ownership", "sdk-native-first-submit", "first-gate-readiness", "sdk-native-writer", "sdk-native-admission", "sdk-native-gate-retire", "legacy-pair-pacing-attribution"],
+          "scenarios": ["bounded-output-cadence", "confirmed-multiplier-reception", "snapshot-deadline", "early-guide-ownership", "sdk-native-first-submit", "first-gate-readiness", "sdk-native-writer", "sdk-native-admission", "sdk-native-gate-retire", "legacy-pair-pacing-attribution", "sdk-native-frontend-resize"],
           "expect": {
             "bounded-output-cadence": "^PASS standalone XeFG bounded output pacing policy$",
             "confirmed-multiplier-reception": "^PASS staged DX12 3x and 4x paced reception evidence=WARP\\+MOCK$",
@@ -325,7 +325,8 @@
             "sdk-native-writer": "^PASS SDK direct single physical chain across host handoff evidence=WARP\\+MOCK$",
             "sdk-native-admission": "^PASS SDK direct production initialization admission and staged fallback evidence=WARP\\+MOCK$",
             "sdk-native-gate-retire": "^PASS SDK direct gate retirement waits for physical queue fence evidence=WARP$",
-            "legacy-pair-pacing-attribution": "^PASS legacy XeFG 2x confirmed pair preserves copied outputs and clears stale pacing evidence=WARP\\+MOCK$"
+            "legacy-pair-pacing-attribution": "^PASS legacy XeFG 2x confirmed pair preserves copied outputs and clears stale pacing evidence=WARP\\+MOCK$",
+            "sdk-native-frontend-resize": "^PASS SDK direct frontend resize retains one writer and separates B-only from 3I\\+B receipts evidence=WARP\\+MOCK$"
           }
         }
       ]

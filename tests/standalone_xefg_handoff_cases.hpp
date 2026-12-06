@@ -104,6 +104,7 @@ struct Fixture : cases::Mock {
   } blocked_interpolation;
   DXGI_SWAP_CHAIN_DESC1 physical_desc{};
   backend::XeFGHandoffDx12 route;
+  backend::standalone_xefg_output::ResizeBuffersRouteDx12 resize_route;
   backend::XeFGSelectBaseWithFlagsDx12 select_with_flags = nullptr;
   std::optional<backend::XeFGDx11CopyOrderControl> copy_order_control;
   std::atomic_bool inject_old_wait{true};
@@ -113,6 +114,13 @@ struct Fixture : cases::Mock {
   std::atomic_uint32_t context_creations{0};
   unsigned native_queue_requests = 0;
   UINT app_sources = 0, app_submissions = 0, accepted_app_submissions = 0;
+  struct ResizeCall {
+    UINT count = 0, width = 0, height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    UINT flags = 0;
+  } physical_resize, sdk_resize;
+  unsigned physical_resizes = 0, sdk_resizes = 0;
+  HRESULT next_sdk_resize = S_OK;
   bool unpaced_staged_receiver = false;
   bool simulate_interpolation = false;
   bool warmed_from_base = false;
@@ -288,6 +296,9 @@ struct Fixture : cases::Mock {
       auto& fixture = Get(object);
       if (key == backend::XEFG_SELECT_BASE_DXGI && size == sizeof(fixture.route) && data != nullptr) {
         std::memcpy(&fixture.route, data, size);
+      } else if (key == backend::standalone_xefg_output::RESIZE_BUFFERS_ROUTE_DXGI
+                 && size == sizeof(fixture.resize_route) && data != nullptr) {
+        std::memcpy(&fixture.resize_route, data, size);
       } else if (key == backend::XEFG_SELECT_BASE_WITH_FLAGS_DXGI && size == sizeof(fixture.select_with_flags) && data != nullptr) {
         std::memcpy(&fixture.select_with_flags, data, size);
       } else if (key == backend::XEFG_DX11_COPY_ORDER_CONTROL) {
@@ -302,6 +313,12 @@ struct Fixture : cases::Mock {
     });
     proxy.Set(5, +[](Com* object, REFGUID key, UINT* size, void* data) -> HRESULT {
       const auto& fixture = Get(object);
+      if (key == backend::standalone_xefg_output::RESIZE_BUFFERS_ROUTE_DXGI && fixture.resize_route.resize != nullptr) {
+        if (size == nullptr || data == nullptr || *size < sizeof(fixture.resize_route)) return E_INVALIDARG;
+        *size = sizeof(fixture.resize_route);
+        std::memcpy(data, &fixture.resize_route, *size);
+        return S_OK;
+      }
       if (key == backend::XEFG_SELECT_BASE_WITH_FLAGS_DXGI && fixture.select_with_flags != nullptr) {
         if (size == nullptr || data == nullptr || *size < sizeof(fixture.select_with_flags)) return E_INVALIDARG;
         *size = sizeof(fixture.select_with_flags);
@@ -336,6 +353,8 @@ struct Fixture : cases::Mock {
     });
     proxy.Set(13, +[](Com* object, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) -> HRESULT {
       auto& fixture = Get(object);
+      ++fixture.physical_resizes;
+      fixture.physical_resize = {.count = count, .width = width, .height = height, .format = format, .flags = flags};
       if (count != 0 && count != fixture.backbuffers.size()) return DXGI_ERROR_INVALID_CALL;
       fixture.physical_desc.Width = width;
       fixture.physical_desc.Height = height;
@@ -484,6 +503,14 @@ struct Fixture : cases::Mock {
     sdk_proxy.Set(9, +[](Com* object, UINT index, REFIID iid, void** out) -> HRESULT {
       return Get(object).sdk_chain->GetBuffer(index, iid, out);
     });
+    sdk_proxy.Set(13, +[](Com* object, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) -> HRESULT {
+      auto& fixture = Get(object);
+      ++fixture.sdk_resizes;
+      fixture.sdk_resize = {.count = count, .width = width, .height = height, .format = format, .flags = flags};
+      const auto result = std::exchange(fixture.next_sdk_resize, S_OK);
+      if (result != S_OK) return result;
+      return fixture.sdk_chain->ResizeBuffers(count, width, height, format, flags);
+    });
     sdk_proxy.Set(36, +[](Com* object) -> UINT { return Get(object).sdk_chain->GetCurrentBackBufferIndex(); });
     runtime->xefgSwapChainD3D12CreateContext = +[](ID3D12Device*, xefg_swapchain_handle_t* out) {
       ++active->context_creations;
@@ -605,8 +632,12 @@ struct Fixture : cases::Mock {
          .native_application_queue = +[](ID3D12CommandQueue* queue) noexcept {
            ++active->native_queue_requests;
            return queue;
-         }, .create_paced_output = &CreatePhysical,
-         .pace_output = !active->unpaced_staged_receiver, .select_base = &Select, .select_base_with_flags = &SelectWithFlags};
+          }, .create_paced_output = &CreatePhysical,
+          .pace_output = !active->unpaced_staged_receiver, .select_base = &Select, .select_base_with_flags = &SelectWithFlags,
+          .resize_buffers = {
+              .begin = +[](void* owner) noexcept { return adapter::BeginResizeChecked(owner, true); },
+              .resize = &adapter::ResizeBuffers,
+          }};
     if (active->unpaced_staged_receiver) {
       // Injecting a mock runtime bypasses NVIDIA detection in adapter::Create.
       // Start at the resulting managed configuration and keep its real frontend routes.
@@ -1607,13 +1638,16 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   check(Await([&] { return fixture.presented.load() == 5; }) && fixture.app_sources == 5
             && fixture.tags.size() == 6 && fixture.warmed_from_base,
         "the new FG generation warms from a new B without replaying application history");
+  const auto physical = owner->window->RetainPhysicalOutput();
   check(frontend->ResizeBuffers(0, 40, 40, DXGI_FORMAT_UNKNOWN, description.Flags) == S_OK
+            && fixture.physical_resizes == 1 && fixture.sdk_resizes == 0
+            && fixture.physical_resize.width == 40 && fixture.physical_resize.height == 40
             && owner->handoff->base_active && present() == S_OK
             && Await([&] { return fixture.presented.load() == 6 && owner->handoff->ready.load(); })
             && SUCCEEDED(fixture.display_queue->Signal(fixture.display_progress.Get(), 3))
             && Await([&] { return fixture.display_progress->GetCompletedValue() == 3; })
             && present() == S_OK && !owner->handoff->base_active && fixture.initializations == 3
-            && fixture.creations == 1,
+            && fixture.creations == 1 && owner->window->RetainPhysicalOutput() == physical,
         "an actual ResizeBuffers updates the staged target and restores FG on the same physical object");
 
   const auto drain = [&](uint32_t outputs, uint64_t fence_value) {
@@ -1812,28 +1846,259 @@ inline int RunNativeFactoryOwnershipCase() {
   if (!check(physical->ChangeWriter(nullptr, &old_sdk_writer)
                  && fixture.AdmitTagged(Output::OLD_INTERPOLATION, 0, 0, sdk_chain.Get()) == S_OK
                  && fixture.AdmitTagged(Output::OLD_INTERPOLATION, 0, 0, sdk_chain.Get()) == S_OK
-                 && fixture.AdmitTagged(Output::OLD_SDK_BASE, 0, 0, sdk_chain.Get()) == S_OK && fixture.presented == 3,
-             "one 3x mock SDK group reaches the physical receiver once")) return 1;
-  if (!check(physical->ChangeWriter(&old_sdk_writer, nullptr), "release the retired SDK writer")) return 1;
-  sdk_chain.Reset();
-  old_factory.Reset();
+                 && fixture.AdmitTagged(Output::OLD_INTERPOLATION, 0, 0, sdk_chain.Get()) == S_OK
+                 && fixture.AdmitTagged(Output::OLD_SDK_BASE, 0, 0, sdk_chain.Get()) == S_OK && fixture.presented == 4,
+              "one 4x mock SDK group reaches the physical receiver once")) return 1;
 
   auto* original_chain = physical->Chain();
-  DXGI_SWAP_CHAIN_DESC1 resized{};
-  if (!check(original_chain->ResizeBuffers(0, 40, 40, DXGI_FORMAT_UNKNOWN, description.Flags) == S_OK
-                 && physical->RefreshDescription(&resized) == S_OK && resized.Width == 40 && resized.Height == 40,
-             "refresh the original chain description after retirement and resize")) return 1;
   const auto timing = std::make_shared<staged::Timing>(fixture.application_queue.Get(), physical, false);
   ComPtr<IDXGISwapChain1> base;
   if (!check(staged::SwapChain::Wrap(original_chain, fixture.factory.Get(), fixture.application_queue.Get(),
                                     physical->DisplayQueue(), timing.get(), &base) == S_OK,
              "bind the host base receiver to the retained physical chain")) return 1;
   auto* const base_writer = static_cast<staged::SwapChain*>(base.Get());
+  fixture.sdk_chain = original_chain;
+  struct BoundSdk {
+    Fixture& fixture;
+    staged::PhysicalOutput& physical;
+    staged::SwapChain* host;
+    const void* writer;
+    unsigned begins = 0, ends = 0, legacy_begins = 0;
+    uint64_t source = 0;
+    bool seeded = false;
+    HRESULT next_begin_result = S_OK, next_present_result = S_OK;
+    backend::ApplicationFrameIdentityDxgi submitted_source{};
+    std::array<backend::WindowReceiptDx12, 5> accepted{};
+    size_t accepted_count = 0;
+  } bound{fixture, *physical, base_writer, &old_sdk_writer};
+
+  // The test supplies the bound SDK without running Controller::Bind or
+  // sdk_direct::Unpublish. Resize and ownership use the production frontend and wrapper.
+  const dxgi::CreateFrontendDx12 settings{
+      .window = {.queue = fixture.application_queue.Get(), .factory = fixture.factory.Get(), .window = window,
+                 .description = &description, .observer_context = &bound},
+      .functions = {
+          .create = +[](const backend::CreateWindowDx12* info, void** owner, IDXGISwapChain4** output) noexcept {
+            auto* state = static_cast<BoundSdk*>(info->observer_context);
+            const backend::XeFGHandoffDx12 handoff{
+                .select_base = +[](void*) noexcept { return false; }};
+            const staged::ResizeBuffersRouteDx12 route{
+                .begin = +[](void* context) noexcept {
+                  auto& sdk = *static_cast<BoundSdk*>(context);
+                  ++sdk.begins;
+                  if (const auto result = std::exchange(sdk.next_begin_result, S_OK); FAILED(result)) return result;
+                  sdk.seeded = false;
+                  return sdk.physical.CanPresent(sdk.writer) ? S_OK : DXGI_ERROR_INVALID_CALL;
+                },
+                .resize = +[](void* context, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) noexcept {
+                  auto& sdk = *static_cast<BoundSdk*>(context);
+                  return sdk.host->ResizeForSdk(sdk.fixture.sdk_proxy.As<IDXGISwapChain4>(), sdk.writer,
+                                                count, width, height, format, flags);
+                }};
+            if (FAILED(state->host->SetPrivateData(backend::XEFG_SELECT_BASE_DXGI, sizeof(handoff), &handoff))
+                || FAILED(state->host->SetPrivateData(staged::RESIZE_BUFFERS_ROUTE_DXGI, sizeof(route), &route))) {
+              return backend::WindowResult::FAILED;
+            }
+            *owner = state;
+            *output = state->host;
+            (*output)->AddRef();
+            return backend::WindowResult::READY;
+          },
+          .prepare = +[](void* context, const backend::WindowFrameDx12* frame, backend::WindowReceiptDx12* receipt) noexcept {
+            auto& sdk = *static_cast<BoundSdk*>(context);
+            *receipt = {.result = backend::WindowResult::READY,
+                        .source_epoch = frame->source_epoch, .source_sequence = frame->source_sequence,
+                        .reset_to_scratch = !sdk.seeded};
+            return receipt->result;
+          },
+          .disable = +[](void*) noexcept {},
+          .observe_present = +[](void*, HRESULT) noexcept {},
+          .begin_resize = +[](void* context) noexcept { ++static_cast<BoundSdk*>(context)->legacy_begins; },
+          .end_resize = +[](void* context, DXGI_COLOR_SPACE_TYPE) noexcept {
+            auto& sdk = *static_cast<BoundSdk*>(context);
+            ++sdk.ends;
+            DXGI_SWAP_CHAIN_DESC1 actual{};
+            return SUCCEEDED(sdk.physical.RefreshDescription(&actual, sdk.writer))
+                && SUCCEEDED(sdk.host->RefreshSdkStorage(sdk.writer, actual))
+                ? backend::WindowResult::READY : backend::WindowResult::FAILED;
+          },
+          .query = +[](void*, backend::WindowStatusDx12* status) noexcept { *status = {}; },
+          .destroy = +[](void*) noexcept {},
+          .present = +[](void* context, UINT interval, UINT flags, backend::WindowReceiptDx12* receipt) noexcept {
+            auto& sdk = *static_cast<BoundSdk*>(context);
+            if (!sdk.physical.CanPresent(sdk.writer)) return DXGI_ERROR_INVALID_CALL;
+            if (const auto result = std::exchange(sdk.next_present_result, S_OK); FAILED(result)) return result;
+            if (sdk.seeded) {
+              for (unsigned index = 0; index < 3; ++index) {
+                const auto result = sdk.fixture.AdmitTagged(Output::OLD_INTERPOLATION, interval, flags);
+                if (result != S_OK) return result;
+              }
+            }
+            const auto result = sdk.fixture.AdmitTagged(Output::OLD_SDK_BASE, interval, flags);
+            if (result == S_OK) {
+              receipt->generation_scheduled = sdk.seeded;
+              sdk.seeded = true;
+            }
+            return result;
+          }},
+      .callbacks = {
+          .prepare = +[](const dxgi::Dx12SourceFrame* source, backend::WindowFrameDx12* frame, void* context) noexcept {
+            auto& sdk = *static_cast<BoundSdk*>(context);
+            frame->enabled = true;
+            frame->source_epoch = source->buffer_generation;
+            frame->source_sequence = ++sdk.source;
+            return true;
+          },
+          .submitted = +[](const dxgi::Dx12SourceFrame* source, const backend::WindowReceiptDx12* receipt,
+                           HRESULT result, void* context) noexcept {
+            auto& sdk = *static_cast<BoundSdk*>(context);
+            sdk.submitted_source = {source->buffer_generation, source->application_attempt};
+            if (result == S_OK) {
+              if (sdk.accepted_count < sdk.accepted.size()) sdk.accepted[sdk.accepted_count] = *receipt;
+              ++sdk.accepted_count;
+            }
+          },
+          .context = &bound}};
+  {
+    dxgi::FrontendDx12 frontend(settings);
+    if (!check(frontend.initialized, "initialize the application frontend on the bound SDK chain")) return 1;
+    const auto buffer_width = [&] {
+      ComPtr<ID3D12Resource> image;
+      return SUCCEEDED(frontend.GetBuffer(0, IID_PPV_ARGS(&image))) ? image->GetDesc().Width : 0;
+    };
+    const auto source_identity = [&] {
+      backend::ApplicationFrameIdentityDxgi identity{};
+      UINT size = sizeof(identity);
+      return frontend.GetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, &size, &identity) == S_OK
+          ? identity : backend::ApplicationFrameIdentityDxgi{};
+    };
+    const auto resize = [&](UINT extent, DXGI_FORMAT format, const char* message) {
+      const auto previous_generation = source_identity().buffer_generation;
+      const auto previous_sdk_resizes = fixture.sdk_resizes;
+      const auto previous_physical_resizes = fixture.physical_resizes;
+      const auto previous_begins = bound.begins;
+      const auto previous_ends = bound.ends;
+      const auto matches = [&](const Fixture::ResizeCall& call) {
+        return call.count == description.BufferCount && call.width == extent && call.height == extent
+            && call.format == description.Format && call.flags == description.Flags;
+      };
+      return check(frontend.ResizeBuffers(description.BufferCount, extent, extent, format, description.Flags) == S_OK
+                       && bound.begins == previous_begins + 1 && bound.ends == previous_ends + 1 && bound.legacy_begins == 0
+                       && fixture.sdk_resizes == previous_sdk_resizes + 1 && fixture.physical_resizes == previous_physical_resizes + 1
+                       && matches(fixture.sdk_resize) && matches(fixture.physical_resize)
+                       && old_factory->Attached() && physical->CanPresent(&old_sdk_writer)
+                       && physical->Chain() == original_chain && physical->DisplayQueue() == fixture.application_queue.Get()
+                       && fixture.creations == 1 && buffer_width() == extent
+                       && previous_generation != 0 && source_identity().buffer_generation == previous_generation + 1,
+                   message);
+    };
+    constexpr std::array sdk_group{
+        Output::OLD_INTERPOLATION, Output::OLD_INTERPOLATION, Output::OLD_INTERPOLATION, Output::OLD_SDK_BASE};
+    const auto retry_present_after_declined_resize = [&] {
+      const auto identity = source_identity();
+      const auto accepted = bound.accepted_count;
+      const auto outputs = fixture.presented.load();
+      constexpr UINT flags = DXGI_PRESENT_DO_NOT_WAIT;
+      bound.next_present_result = DXGI_ERROR_WAS_STILL_DRAWING;
+      if (!check(frontend.Present(0, flags) == DXGI_ERROR_WAS_STILL_DRAWING
+                     && bound.next_present_result == S_OK && bound.submitted_source == identity && source_identity() == identity
+                     && bound.accepted_count == accepted && fixture.presented == outputs,
+                 "a nonblocking Present leaves one prepared source pending")) return false;
+      const auto pending_source = bound.source;
+      const auto begins = bound.begins;
+      const auto ends = bound.ends;
+      const auto sdk_resizes = fixture.sdk_resizes;
+      const auto physical_resizes = fixture.physical_resizes;
+      bound.next_begin_result = DXGI_ERROR_WAS_STILL_DRAWING;
+      if (!check(frontend.ResizeBuffers(description.BufferCount, 40, 40, description.Format, description.Flags)
+                     == DXGI_ERROR_WAS_STILL_DRAWING
+                     && bound.begins == begins + 1 && bound.ends == ends && bound.legacy_begins == 0
+                     && fixture.sdk_resizes == sdk_resizes && fixture.physical_resizes == physical_resizes
+                     && source_identity() == identity && bound.source == pending_source,
+                 "a busy begin leaves the pending source intact and skips both resize calls")) return false;
+      const backend::ApplicationFrameIdentityDxgi next_identity{identity.buffer_generation, identity.application_attempt + 1};
+      return check(frontend.Present(0, flags) == S_OK
+                       && bound.begins == begins + 1 && bound.ends == ends && bound.legacy_begins == 0
+                       && fixture.sdk_resizes == sdk_resizes && fixture.physical_resizes == physical_resizes
+                       && bound.source == pending_source && bound.submitted_source == identity && source_identity() == next_identity
+                       && bound.accepted_count == accepted + 1 && bound.accepted[accepted].source_sequence == pending_source
+                       && fixture.presented == outputs + sdk_group.size()
+                       && fixture.physical_arguments[outputs] == std::pair{0u, flags}
+                       && fixture.physical_arguments[outputs + sdk_group.size() - 1] == std::pair{0u, flags},
+                   "the next nonblocking Present advances the same pending source without retrying resize");
+    };
+    const auto present_resized_group = [&](bool decline_resize_with_source_pending) {
+      const auto receipt_index = bound.accepted_count;
+      const auto output_index = fixture.presented.load();
+      const auto epoch = source_identity().buffer_generation;
+      const auto& seed = bound.accepted[receipt_index];
+      const auto& group = bound.accepted[receipt_index + 1];
+      if (!check(frontend.Present(0, 0) == S_OK && bound.accepted_count == receipt_index + 1
+                     && seed.reset_to_scratch && !seed.generation_scheduled && seed.source_epoch == epoch
+                     && fixture.presented == output_index + 1 && fixture.physical_outputs[output_index] == Output::OLD_SDK_BASE,
+                 "the resized source seeds with one B and one receipt")) return false;
+      const bool submitted = decline_resize_with_source_pending
+          ? retry_present_after_declined_resize() : frontend.Present(0, 0) == S_OK;
+      return check(submitted && bound.accepted_count == receipt_index + 2
+                       && !group.reset_to_scratch && group.generation_scheduled && group.source_epoch == epoch
+                       && group.source_sequence == seed.source_sequence + 1
+                       && fixture.presented == output_index + 1 + sdk_group.size()
+                       && std::equal(sdk_group.begin(), sdk_group.end(), fixture.physical_outputs.begin() + output_index + 1),
+                   "the next source reports one receipt and submits exactly 3I+B through the retained SDK");
+    };
+    const UINT nodes[]{1, 1, 1};
+    IUnknown* const queues[]{fixture.application_queue.Get(), fixture.generation_queue.Get(), fixture.application_queue.Get()};
+    if (!check(frontend.ResizeBuffers1(3, 40, 40, DXGI_FORMAT_UNKNOWN, description.Flags, nodes, queues)
+                   == DXGI_ERROR_UNSUPPORTED && bound.begins == 0 && bound.legacy_begins == 0,
+               "explicit queue migration does not enter the SDK resize route")) return 1;
+    if (!check(base_writer->ResizeBuffers(3, 40, 40, DXGI_FORMAT_UNKNOWN, description.Flags) == DXGI_ERROR_INVALID_CALL
+                   && base_writer->ResizeForSdk(fixture.sdk_proxy.As<IDXGISwapChain4>(), &fixture, 3, 40, 40,
+                                                 DXGI_FORMAT_UNKNOWN, description.Flags) == DXGI_ERROR_INVALID_CALL
+                   && base->Present(0, 0) == DXGI_ERROR_INVALID_CALL
+                   && fixture.sdk_resizes == 0 && fixture.physical_resizes == 0,
+               "the inactive host writer cannot resize or present the SDK's physical chain")) return 1;
+
+    constexpr GUID previous_buffer_tag{0x5db54afe, 0x1487, 0x4f60, {0xa9, 0x76, 0x75, 0x9a, 0xe1, 0x5c, 0x08, 0x31}};
+    constexpr UINT marker = 1;
+    if (!check(fixture.backbuffers.front()->SetPrivateData(previous_buffer_tag, sizeof(marker), &marker) == S_OK,
+               "mark the cold physical buffer before the same-description resize")) return 1;
+    if (!resize(description.Width, description.Format,
+                "same-description application resize reaches the SDK proxy and original chain exactly once")) return 1;
+    UINT marker_size = sizeof(marker), previous_marker = 0;
+    const auto& new_buffer = fixture.backbuffers.front();
+    const auto actual = new_buffer->GetDesc();
+    if (!check(actual.Width == description.Width && actual.Height == description.Height && actual.Format == description.Format
+                   && new_buffer->GetPrivateData(previous_buffer_tag, &marker_size, &previous_marker) == DXGI_ERROR_NOT_FOUND,
+               "same-description resize replaces the physical buffer at the original size and format")) return 1;
+    if (!present_resized_group(true)) return 1;
+
+    const auto previous_generation = source_identity().buffer_generation;
+    fixture.next_sdk_resize = DXGI_ERROR_INVALID_CALL;
+    if (!check(frontend.ResizeBuffers(3, 40, 40, DXGI_FORMAT_UNKNOWN, description.Flags) == DXGI_ERROR_INVALID_CALL
+                   && bound.begins == 3 && bound.ends == 2 && bound.legacy_begins == 0
+                   && fixture.sdk_resizes == 2 && fixture.physical_resizes == 1 && fixture.physical_desc.Width == 32
+                   && buffer_width() == 32 && source_identity().buffer_generation == previous_generation
+                   && physical->CanPresent(&old_sdk_writer) && old_factory->Attached(),
+               "propagate a failed SDK resize and recover the old storage without a bypass")) return 1;
+    if (!check(frontend.Present(0, 0) == S_OK && bound.accepted_count == 3
+                   && bound.accepted[2].reset_to_scratch && !bound.accepted[2].generation_scheduled
+                   && bound.accepted[2].source_epoch == previous_generation
+                   && fixture.presented == 10 && fixture.physical_outputs[9] == Output::OLD_SDK_BASE,
+               "after a failed resize only the recovered SDK writer submits the seed B")) return 1;
+    if (!resize(40, DXGI_FORMAT_UNKNOWN, "changed-size resize also reaches the SDK proxy and original chain once")) return 1;
+    if (!present_resized_group(false)) return 1;
+  }
+  if (!check(physical->ChangeWriter(&old_sdk_writer, nullptr), "release the retired SDK writer")) return 1;
+  sdk_chain.Reset();
+  old_factory.Reset();
+  DXGI_SWAP_CHAIN_DESC1 resized{};
+  if (!check(physical->RefreshDescription(&resized) == S_OK && resized.Width == 40 && resized.Height == 40,
+              "refresh the original chain description after retirement and resize")) return 1;
   const int sdk_replacement_writer = 0;
   if (!check(physical->ChangeWriter(nullptr, base_writer)
                  && !base_writer->TryHandoffToWriter(&sdk_replacement_writer, *physical, 1)
                  && physical->CanPresent(base_writer) && base->Present(1, 0) == S_OK
-                 && Await([&] { return fixture.presented.load() == 4 && base_writer->SubmittedSequence() == 1; }),
+                 && Await([&] { return fixture.presented.load() == 16 && base_writer->SubmittedSequence() == 1; }),
              "handoff waits for one host transition B accepted on the original chain")) return 1;
 
   auto wrong_queue_factory = open_factory(true);
@@ -1865,7 +2130,11 @@ inline int RunNativeFactoryOwnershipCase() {
                "the replacement SDK submits each generated output once")) return 1;
   }
   constexpr std::array expected{
-      Output::OLD_INTERPOLATION, Output::OLD_INTERPOLATION, Output::OLD_SDK_BASE, Output::BASE,
+      Output::OLD_INTERPOLATION, Output::OLD_INTERPOLATION, Output::OLD_INTERPOLATION, Output::OLD_SDK_BASE,
+      Output::OLD_SDK_BASE, Output::OLD_INTERPOLATION, Output::OLD_INTERPOLATION, Output::OLD_INTERPOLATION, Output::OLD_SDK_BASE,
+      Output::OLD_SDK_BASE,
+      Output::OLD_SDK_BASE, Output::OLD_INTERPOLATION, Output::OLD_INTERPOLATION, Output::OLD_INTERPOLATION, Output::OLD_SDK_BASE,
+      Output::BASE,
       Output::NEW_INTERPOLATION, Output::NEW_INTERPOLATION, Output::NEW_INTERPOLATION, Output::NEW_SDK_BASE};
   return check(fixture.AdmitTagged(Output::NEW_SDK_BASE, 1, 0, sdk_chain.Get()) == S_OK
                    && fixture.presented == expected.size() && fixture.creations == 1
@@ -2458,6 +2727,9 @@ inline int Run() {
   }
   if (native_factory == 0) {
     std::puts("PASS SDK direct single physical chain across host handoff evidence=WARP+MOCK");
+    std::puts("PASS SDK direct frontend resize retains one writer and separates B-only from 3I+B receipts evidence=WARP+MOCK");
+    std::puts("PASS SDK direct same-description resize replaces buffers and submits each B and I once evidence=WARP+MOCK");
+    std::puts("PASS SDK direct busy resize begin preserves the pending DO_NOT_WAIT source evidence=WARP+MOCK");
   }
   if (native_admission == 0) {
     std::puts("PASS SDK direct production initialization admission and staged fallback evidence=WARP+MOCK");

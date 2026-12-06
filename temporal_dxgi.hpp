@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "temporal_fg_api.hpp"
+#include "temporal/standalone_xefg_output_factory.hpp"
 
 #if defined(NR_NEXUS_TEMPORAL_DXGI_EXPORTS) || defined(NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT)
 #include "temporal/display_cadence_dxgi.hpp"
@@ -333,6 +334,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   ComPtr<IDXGISwapChain2> application_latency_chain;
   backend::XeFGHandoffDx12 xefg_handoff;
   backend::XeFGSelectBaseWithFlagsDx12 xefg_select_base_with_flags = nullptr;
+  backend::standalone_xefg_output::ResizeBuffersRouteDx12 xefg_resize_buffers;
   UINT application_waitable_flag = 0;
   backend::VisibleDisplayCadence display_cadence;
   void* window_owner = nullptr;
@@ -354,6 +356,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   UINT pending_sync = 0, pending_flags = 0;
   bool counted = false, pending = false;
   bool begin_resize_failed = false, end_resize_pending = false, exclusive = false;
+  bool buffer_resize_pending = false;
   Dx12SourceFrame pending_source;
   backend::WindowReceiptDx12 pending_receipt;
   DXGI_PRESENT_PARAMETERS pending_parameters{};
@@ -391,6 +394,13 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         xefg_handoff = {};
       }
       if (xefg_handoff.select_base != nullptr) {
+        UINT resize_size = sizeof(xefg_resize_buffers);
+        if (FAILED(swapchain->GetPrivateData(backend::standalone_xefg_output::RESIZE_BUFFERS_ROUTE_DXGI,
+                                            &resize_size, &xefg_resize_buffers))
+            || resize_size != sizeof(xefg_resize_buffers) || xefg_resize_buffers.begin == nullptr
+            || xefg_resize_buffers.resize == nullptr) {
+          xefg_resize_buffers = {};
+        }
         UINT select_size = sizeof(xefg_select_base_with_flags);
         if (FAILED(swapchain->GetPrivateData(backend::XEFG_SELECT_BASE_WITH_FLAGS_DXGI, &select_size,
                                             &xefg_select_base_with_flags))
@@ -607,13 +617,22 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     pending_receipt = {};
   }
 
-  HRESULT BeginWindowChange() noexcept {
+  HRESULT BeginWindowChange(bool resize_buffers = false) noexcept {
     const auto result = Drain();
     if (FAILED(result)) return result;
     if (const auto removed = device->GetDeviceRemovedReason(); FAILED(removed)) return removed;
     unfenced_application.Reset();
     unfenced_physical.Reset();
-    functions.begin_resize(window_owner);
+    HRESULT backend_begin = S_OK;
+    if (resize_buffers && xefg_resize_buffers.begin != nullptr) {
+      backend_begin = xefg_resize_buffers.begin(window_owner);
+      // The XeFG route can decline before changing the source or its storage.
+      // Present must continue on that layout even if the application never retries Resize.
+      if (backend_begin == DXGI_ERROR_WAS_STILL_DRAWING) return backend_begin;
+    } else {
+      functions.begin_resize(window_owner);
+    }
+    buffer_resize_pending = resize_buffers;
     backend::WindowStatusDx12 status{};
     functions.query(window_owner, &status);
     ClearPending();
@@ -628,14 +647,15 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         }
       }
     }
-    begin_resize_failed = FAILED(static_cast<HRESULT>(status.sdk_return_code)) || FAILED(gui_drain);
+    begin_resize_failed = FAILED(backend_begin) || FAILED(static_cast<HRESULT>(status.sdk_return_code)) || FAILED(gui_drain);
     end_resize_pending = true;
+    if (FAILED(backend_begin)) return backend_begin;
     return (FAILED(gui_drain) ? gui_drain : begin_resize_failed ? E_FAIL : S_OK);
   }
 
   HRESULT RecoverWindow() noexcept {
     if (begin_resize_failed) {
-      const auto result = BeginWindowChange();
+      const auto result = BeginWindowChange(buffer_resize_pending);
       if (FAILED(result)) return result;
     }
     if (end_resize_pending) {
@@ -1125,9 +1145,12 @@ class FrontendDx12 final : public IDXGISwapChain4 {
                                     + (buffer == unfenced_application ? 1u : 0u);
       if (external_references > owned_references) return DXGI_ERROR_INVALID_CALL;
     }
-    if (const auto result = BeginWindowChange(); FAILED(result)) return result;
+    if (const auto result = BeginWindowChange(true); FAILED(result)) return result;
     const auto requested_format = (format != DXGI_FORMAT_UNKNOWN ? format : application_format);
-    const auto result = swapchain->ResizeBuffers(count, width, height, PresentationFormat(requested_format), flags);
+    const auto physical_format = PresentationFormat(requested_format);
+    const auto result = (xefg_resize_buffers.resize != nullptr
+        ? xefg_resize_buffers.resize(window_owner, count, width, height, physical_format, flags)
+        : swapchain->ResizeBuffers(count, width, height, physical_format, flags));
     if (SUCCEEDED(result)) {
       {
         std::unique_lock identity_lock(identity_mutex);

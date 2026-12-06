@@ -23,6 +23,12 @@ using WrapOutput = HRESULT (*)(IDXGISwapChain4*, IDXGIFactory2* virtual_parent, 
                                ID3D12CommandQueue* display, void* context, IDXGISwapChain1**) noexcept;
 using DeviceIdentity = const void* (*)(IUnknown*) noexcept;
 
+struct ResizeBuffersRouteDx12 {
+  HRESULT (*begin)(void*) noexcept = nullptr;
+  HRESULT (*resize)(void*, UINT, UINT, UINT, DXGI_FORMAT, UINT) noexcept = nullptr;
+};
+inline constexpr GUID RESIZE_BUFFERS_ROUTE_DXGI{0x59e2d261, 0x867b, 0x48ea, {0x92, 0x9b, 0x10, 0x48, 0x3e, 0xef, 0x28, 0xfa}};
+
 class PhysicalOutput {
  public:
   explicit PhysicalOutput(bool managed_handoff = false) noexcept : managed_handoff_(managed_handoff) {}
@@ -43,8 +49,9 @@ class PhysicalOutput {
     return std::unique_lock(submission_mutex_);
   }
 
-  HRESULT RefreshDescription(DXGI_SWAP_CHAIN_DESC1* description) noexcept {
-    if (presenter_attached_.load(std::memory_order_acquire)) return DXGI_ERROR_INVALID_CALL;
+  HRESULT RefreshDescription(DXGI_SWAP_CHAIN_DESC1* description, const void* sdk_writer = nullptr) noexcept {
+    if (presenter_attached_.load(std::memory_order_acquire)
+        && (sdk_writer == nullptr || !CanPresent(sdk_writer))) return DXGI_ERROR_INVALID_CALL;
     const auto result = chain_->GetDesc1(description);
     if (SUCCEEDED(result)) {
       request_ = *description;

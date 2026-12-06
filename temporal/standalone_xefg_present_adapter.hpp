@@ -74,6 +74,7 @@ struct Options {
   XeFGSelectBaseWithFlagsDx12 select_base_with_flags = nullptr;
   ObserveInitialization observe_initialization = nullptr;
   standalone_xefg_output::BridgeCopyOrder* bridge_copy_order = nullptr;
+  standalone_xefg_output::ResizeBuffersRouteDx12 resize_buffers;
 };
 
 enum class InputState : uint32_t { BASE_ONLY, CAMERA_UNAVAILABLE, BASE_UNAVAILABLE, INITIALIZATION_MISMATCH, GUIDES_UNAVAILABLE, TAGGED, SDK_REJECTED, DEPTH_PAIR_UNAVAILABLE };
@@ -123,6 +124,7 @@ struct Handoff {
   xefg_swapchain_result_t result = XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
   bool reload_compatibility = false;
   bool base_active = false;
+  bool native_resize = false;
 };
 
 struct Owner {
@@ -435,6 +437,10 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         // The original route stays available for an older frontend.
         handoff.base->SetPrivateData(XEFG_SELECT_BASE_WITH_FLAGS_DXGI, sizeof(options.select_base_with_flags),
                                      &options.select_base_with_flags);
+      }
+      if (handoff.base != nullptr && options.resize_buffers.begin != nullptr && options.resize_buffers.resize != nullptr) {
+        handoff.base->SetPrivateData(standalone_xefg_output::RESIZE_BUFFERS_ROUTE_DXGI,
+                                     sizeof(options.resize_buffers), &options.resize_buffers);
       }
       if (handoff.base == nullptr || FAILED(handoff.base->SetPrivateData(XEFG_SELECT_BASE_DXGI, sizeof(routes), &routes))
           || (owner->window->UsesNativeOutput() && !owner->window->TakeOutputFrom(nullptr, 0))) {
@@ -871,7 +877,7 @@ inline void ObservePresent(void* context, HRESULT result) noexcept {
   std::unique_lock lock(owner.mutex);
   owner.status.last_present_result = result;
 }
-inline HRESULT BeginResizeChecked(void* context) noexcept {
+inline HRESULT BeginResizeChecked(void* context, bool preserve_native = false) noexcept {
   if (context == nullptr) return E_INVALIDARG;
   auto& owner = *static_cast<Owner*>(context);
   std::unique_lock lock(owner.mutex);
@@ -879,21 +885,34 @@ inline HRESULT BeginResizeChecked(void* context) noexcept {
   xefg_swapchain_result_t result;
   if (owner.handoff != nullptr) {
     auto& handoff = *owner.handoff;
-    handoff.retry_base = {};
-    if (handoff.worker.joinable()) handoff.worker.join();
-    if (owner.window != nullptr) handoff.replacement = std::move(owner.window);
-    result = handoff.replacement->Close();
-    handoff.ready.store(false, std::memory_order_relaxed);
-    handoff.base_active = true;
-    owner.diagnostics.settings = {.requested = owner.diagnostics.settings.requested};
-    owner.diagnostics.submission = {};
-    if (result >= 0) {
-      auto& output = *handoff.setup.retained_output;
-      if (!output.CanPresent(handoff.base.Get()) && !output.ChangeWriter(nullptr, handoff.base.Get())) {
-        result = XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
+    const bool native_resize = preserve_native && owner.window != nullptr && owner.window->UsesNativeOutput();
+    if (native_resize) {
+      result = owner.window->BeginResize(&failure);
+      if (failure == DXGI_ERROR_WAS_STILL_DRAWING) {
+        if (result == XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS) {
+          owner.diagnostics.resize_begin_result = result;
+          return failure;
+        }
+        failure = E_FAIL;
       }
+    } else {
+      handoff.retry_base = {};
+      if (handoff.worker.joinable()) handoff.worker.join();
+      if (owner.window != nullptr) handoff.replacement = std::move(owner.window);
+      result = handoff.replacement->Close();
+      handoff.ready.store(false, std::memory_order_relaxed);
+      handoff.base_active = true;
+      owner.diagnostics.settings = {.requested = owner.diagnostics.settings.requested};
+      owner.diagnostics.submission = {};
+      if (result >= 0) {
+        auto& output = *handoff.setup.retained_output;
+        if (!output.CanPresent(handoff.base.Get()) && !output.ChangeWriter(nullptr, handoff.base.Get())) {
+          result = XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
+        }
+      }
+      if (result < 0) failure = E_FAIL;
     }
-    if (result < 0) failure = E_FAIL;
+    handoff.native_resize = native_resize;
   } else {
     result = owner.window->BeginResize(&failure);
   }
@@ -909,6 +928,15 @@ inline HRESULT BeginResizeChecked(void* context) noexcept {
   owner.retry_flags.reset();
   return failure;
 }
+inline HRESULT ResizeBuffers(void* context, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) noexcept {
+  if (context == nullptr) return E_INVALIDARG;
+  auto& owner = *static_cast<Owner*>(context);
+  std::unique_lock lock(owner.mutex);
+  if (owner.handoff == nullptr) return E_NOINTERFACE;
+  auto& handoff = *owner.handoff;
+  if (handoff.native_resize) return owner.window->ResizeNativeBuffers(handoff.base.Get(), count, width, height, format, flags);
+  return handoff.base->ResizeBuffers(count, width, height, format, flags);
+}
 inline void BeginResize(void* context) noexcept {
   BeginResizeChecked(context);
 }
@@ -923,11 +951,27 @@ inline WindowResult EndResize(void* context, DXGI_COLOR_SPACE_TYPE color_space) 
     setup.color_space = color_space;
     return WindowResult::READY;
   }
+  const bool native_resize = owner.handoff != nullptr && owner.handoff->native_resize;
+  if (native_resize) {
+    auto& handoff = *owner.handoff;
+    auto& setup = handoff.setup;
+    if (FAILED(setup.retained_output->RefreshDescription(&setup.description, owner.window.get()))
+        || FAILED(handoff.base->RefreshSdkStorage(owner.window.get(), setup.description))) {
+      return WindowResult::FAILED;
+    }
+  }
   bool base_ready = false;
   const auto result = owner.window->EndResize(color_space, base_ready);
   owner.diagnostics.resize_end_result = result;
   owner.status.sdk_return_code = static_cast<uint32_t>(result);
   if (!base_ready) return WindowResult::FAILED;
+  if (native_resize) {
+    auto& handoff = *owner.handoff;
+    handoff.setup.color_space = color_space;
+    handoff.native_resize = false;
+    if (result < 0 && !ActivateHostBaseLocked(owner)) return WindowResult::FAILED;
+    return WindowResult::READY;
+  }
   return result >= 0 ? WindowResult::READY : WindowResult::WARMING;
 }
 inline void Query(void* context, WindowStatusDx12* status) noexcept {

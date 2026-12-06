@@ -20,6 +20,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <span>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -861,11 +862,8 @@ class Window {
       if (settings_.status.applied_interpolations != info.settings.interpolations) {
         return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
       }
-      auto controller = std::make_shared<sdk_direct::Controller>(
-          reinterpret_cast<uintptr_t>(runtime_->frame_generation));
-      if (!controller->Bind(context_, info.window, physical_output_->Chain(), physical_output_->DisplayQueue())
-          || !sdk_direct::Publish(controller)) return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
-      direct_controller_ = std::move(controller);
+      if (!BindNativeController(info.window)) return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+      native_window_ = info.window;
     }
     if (auto* presenter = StagedPresenter(); presenter != nullptr) {
       if (ingress_queue_ != nullptr) {
@@ -887,7 +885,7 @@ class Window {
   standalone_xefg_output::SwapChain* StagedPresenter() const noexcept {
     return (output_timing_ != nullptr ? output_timing_->presenter : nullptr);
   }
-  bool UsesNativeOutput() const noexcept { return direct_controller_ != nullptr; }
+  bool UsesNativeOutput() const noexcept { return native_window_ != nullptr; }
   IDXGISwapChain4* OutputControl() const noexcept {
     return (UsesNativeOutput() ? physical_output_->Chain() : StagedPresenter());
   }
@@ -925,7 +923,7 @@ class Window {
       direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
       // The old SDK still owns B while its metering fences retire. Poll at
       // the next source boundary instead of waiting in the game Present.
-      if (!direct_controller_->TryQuiesce()) return false;
+      if (direct_controller_ != nullptr && !direct_controller_->TryQuiesce()) return false;
       auto submission = physical_output_->LockSubmission();
       return physical_output_->ChangeWriter(this, replacement);
     }
@@ -1588,7 +1586,7 @@ class Window {
     }
     const bool order_generated_copy = dx11_copy_order_enabled_ && can_pace && !retrying && output_presenter != nullptr;
     const auto admitted_before = (order_generated_copy ? output_presenter->AdmittedSequence() : 0);
-    if (UsesNativeOutput()) {
+    if (direct_controller_ != nullptr) {
       const bool bound_source = current_.PresentIdBound();
       direct_controller_->SetEligible(current_.interpolation_enabled && !current_.reset_history && current_.resources_tagged
           && bound_source && applied_interpolations > 1 && interval == 0 && settings_.status.xell_minimum_interval_us == 0);
@@ -1598,7 +1596,7 @@ class Window {
     }
     current_.present_result = (parameters == nullptr ? swapchain_->Present(interval, flags)
                                                      : swapchain_->Present1(interval, flags, parameters));
-    if (UsesNativeOutput()) {
+    if (direct_controller_ != nullptr) {
       if (const auto owner = direct_controller_->EndApplicationSource(current_.present_result); owner.has_value()) {
         direct_pacing_owner_ = *owner;
       }
@@ -1737,6 +1735,16 @@ class Window {
     std::unique_lock lock(mutex_);
     if (failure != nullptr) *failure = DXGI_ERROR_INVALID_CALL;
     if (context_ == nullptr || retiring_) return XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
+    if (direct_controller_ != nullptr) {
+      direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
+      if (!sdk_direct::Unpublish(direct_controller_)) {
+        // Keep the unchanged SDK proxy, source and slots usable by Present.
+        // The retiring controller forwards those calls to the original SDK.
+        if (failure != nullptr) *failure = DXGI_ERROR_WAS_STILL_DRAWING;
+        return XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
+      }
+      direct_controller_.reset();
+    }
     prepared_ = false;
     reset_history_ = true;
     settings_.ClearPresent();
@@ -1754,6 +1762,14 @@ class Window {
     resizing_ = true;
     if (failure != nullptr) *failure = S_OK;
     return result;
+  }
+
+  HRESULT ResizeNativeBuffers(standalone_xefg_output::SwapChain* host, UINT count, UINT width, UINT height,
+                              DXGI_FORMAT format, UINT flags) noexcept {
+    std::unique_lock lock(mutex_);
+    if (!resizing_ || !UsesNativeOutput() || retiring_ || host == nullptr
+        || !SupportsResizeBufferCount(swapchain_.Get(), count)) return DXGI_ERROR_INVALID_CALL;
+    return host->ResizeForSdk(swapchain_.Get(), this, count, width, height, format, flags);
   }
 
   xefg_swapchain_result_t EndResize(DXGI_COLOR_SPACE_TYPE color_space, bool& base_ready) {
@@ -1774,10 +1790,16 @@ class Window {
     const auto result = runtime_->xefgSwapChainD3D12GetProperties(context_, nullptr, 0, 0, DXGI_FORMAT_UNKNOWN, &properties_);
     // A valid buffer layout and color space still allow B if the SDK's
     // optional interpolation configuration cannot be queried after Resize.
-    generation_available_ = result >= 0;
-    resizing_ = false;
     base_ready = SUCCEEDED(device_->GetDeviceRemovedReason());
     if (!base_ready) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
+    generation_available_ = result >= 0;
+    if (resizing_ && UsesNativeOutput()) {
+      physical_output_->color_space.store(color_space, std::memory_order_release);
+      native_retiring_ = !generation_available_ || !BindNativeController(native_window_);
+      generation_available_ = !native_retiring_;
+    }
+    resizing_ = false;
+    if (native_retiring_) return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
     return result;
   }
 
@@ -1802,7 +1824,9 @@ class Window {
     prepared_ = false;
     if (UsesNativeOutput()) {
       direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
-      if (!direct_controller_->Quiesce()) return XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
+      if (direct_controller_ != nullptr && !direct_controller_->Quiesce()) {
+        return XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
+      }
       auto submission = physical_output_->LockSubmission();
       physical_output_->ChangeWriter(this, nullptr);
     }
@@ -1847,10 +1871,11 @@ class Window {
     event_ = nullptr;
     proxy_released_.reset();
     output_timing_.reset();
-    if (UsesNativeOutput()) {
+    if (direct_controller_ != nullptr) {
       if (!sdk_direct::Unpublish(direct_controller_)) return XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
       direct_controller_.reset();
     }
+    native_window_ = nullptr;
     direct_factory_.Reset();
     physical_output_.reset();
     runtime_.reset();
@@ -1858,6 +1883,20 @@ class Window {
   }
 
  private:
+  bool BindNativeController(HWND window) noexcept {
+    try {
+      auto controller = std::make_shared<sdk_direct::Controller>(reinterpret_cast<uintptr_t>(runtime_->frame_generation));
+      if (!controller->Bind(context_, window, physical_output_->Chain(), physical_output_->DisplayQueue())
+          || !sdk_direct::Publish(controller)) return false;
+      direct_controller_ = std::move(controller);
+      return true;
+    } catch (const std::bad_alloc&) {
+      return false;
+    } catch (const std::system_error&) {
+      return false;
+    }
+  }
+
   HRESULT PhysicalDeviceFailure(HRESULT result) const noexcept {
     switch (result) {
       case DXGI_ERROR_DEVICE_HUNG:
@@ -2007,7 +2046,7 @@ class Window {
     if (!enable && output_timing_ != nullptr) output_timing_->Suspend();
     if (!enable && UsesNativeOutput()) {
       direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
-      direct_controller_->SetEligible(false);
+      if (direct_controller_ != nullptr) direct_controller_->SetEligible(false);
     }
     if (sdk_enabled_ == enable) return XEFG_SWAPCHAIN_RESULT_SUCCESS;
     // Keep UI-state proof within the current enabled cadence of this context.
@@ -2027,7 +2066,7 @@ class Window {
     const bool between_frames = !prepared_ && !resizing_ && !retiring_;
     if (UsesNativeOutput() && between_frames && settings_.status.requested.interpolations != requested.interpolations) {
       direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
-      direct_controller_->SetEligible(false);
+      if (direct_controller_ != nullptr) direct_controller_->SetEligible(false);
     }
     auto* const receiver = (settings_.status.managed_receiver_interpolations != 0 ? StagedPresenter() : nullptr);
     // Prior callbacks must already own snapshots before their SDK count can
@@ -2165,6 +2204,7 @@ class Window {
   std::shared_ptr<standalone_xefg_output::PhysicalOutput> physical_output_;
   ComPtr<standalone_xefg_output::Factory> direct_factory_;
   std::shared_ptr<sdk_direct::Controller> direct_controller_;
+  HWND native_window_ = nullptr;
   PacingOwner direct_pacing_owner_ = PacingOwner::UNCONFIRMED;
   std::shared_ptr<std::atomic_bool> proxy_released_;
   ComPtr<ID3D12Fence> fence_;

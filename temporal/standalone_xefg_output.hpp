@@ -836,6 +836,37 @@ class SwapChain final : public IDXGISwapChain4 {
   }
   HRESULT STDMETHODCALLTYPE GetHwnd(HWND* window) override { return physical_->GetHwnd(window); }
   HRESULT STDMETHODCALLTYPE GetCoreWindow(REFIID iid, void** value) override { return physical_->GetCoreWindow(iid, value); }
+  HRESULT ResizeForSdk(IDXGISwapChain4* sdk_proxy, const void* writer, UINT count, UINT width, UINT height,
+                       DXGI_FORMAT format, UINT flags) noexcept {
+    if (sdk_proxy == nullptr || writer == nullptr || writer == this || timing_->physical_ == nullptr) {
+      return DXGI_ERROR_INVALID_CALL;
+    }
+    return ChangeOutput([&] {
+      // Release the inactive host lane's copy destinations before the SDK
+      // resizes its physical target. ResizeBuffers commits host storage only on success.
+      retained_copy_ = {};
+      return staged_.ResizeBuffers(physical_.Get(), 0, width, height, format, [&] {
+        return sdk_proxy->ResizeBuffers(count, width, height, format, flags);
+      });
+    }, writer);
+  }
+  HRESULT RefreshSdkStorage(const void* writer, const DXGI_SWAP_CHAIN_DESC1& actual) noexcept {
+    return ChangeOutput([&] {
+      ComPtr<ID3D12Resource> image;
+      if (const auto result = staged_.GetBuffer(0, IID_PPV_ARGS(&image)); FAILED(result)) return result;
+      const auto allocated = image->GetDesc();
+      if (staged_.BufferCount() != actual.BufferCount || allocated.Width != actual.Width
+          || allocated.Height != actual.Height || allocated.Format != actual.Format) {
+        // The SDK can resolve the requested size differently. Match the host
+        // textures to the observed physical layout without another DXGI resize.
+        const auto result = staged_.ResizeBuffers(physical_.Get(), actual.BufferCount, actual.Width, actual.Height,
+                                                   actual.Format, [] { return S_OK; });
+        if (FAILED(result)) return result;
+      }
+      chain_flags_ = actual.Flags;
+      return S_OK;
+    }, writer);
+  }
   HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) override {
     flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     return ChangeOutput([&] {
@@ -1045,11 +1076,12 @@ class SwapChain final : public IDXGISwapChain4 {
   };
 
   template <class Change>
-  HRESULT ChangeOutput(const Change& change) noexcept {
+  HRESULT ChangeOutput(const Change& change, const void* writer = nullptr) noexcept {
     timing_->BeginOutputChange();
     std::unique_lock lock(present_mutex_);
     const auto& output = timing_->physical_;
-    if (output != nullptr && !output->CanPresent(this)) {
+    const auto* expected_writer = (writer != nullptr ? writer : this);
+    if (output != nullptr && !output->CanPresent(expected_writer)) {
       timing_->EndOutputChange();
       return DXGI_ERROR_INVALID_CALL;
     }
@@ -1058,7 +1090,7 @@ class SwapChain final : public IDXGISwapChain4 {
       work_changed_.wait(work, [this] { return stopping_ || (pending_ == 0 && recovered_bases_.empty() && !presenting_); });
     }
     auto submission = (output != nullptr ? output->LockSubmission() : std::unique_lock<std::shared_mutex>{});
-    if (output != nullptr && !output->CanPresent(this)) {
+    if (output != nullptr && !output->CanPresent(expected_writer)) {
       timing_->EndOutputChange();
       return DXGI_ERROR_INVALID_CALL;
     }

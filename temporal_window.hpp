@@ -2648,7 +2648,15 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
                  + " result=" + std::to_string(result));
            });
          },
-         .bridge_copy_order = (bind_application_latency != nullptr ? dx11_copy_order : nullptr)};
+         .bridge_copy_order = (bind_application_latency != nullptr ? dx11_copy_order : nullptr),
+         .resize_buffers = {
+             .begin = +[](void* context) noexcept {
+               const auto result = standalone_xefg_present::BeginResizeChecked(context, true);
+               RememberStandaloneXeFGSettings(context);
+               return result;
+             },
+             .resize = &standalone_xefg_present::ResizeBuffers,
+         }};
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.
     if (!fg::PinRuntimeCallback() || !fg::xefg::ReserveStandaloneImages(frame_generation_path.c_str(), latency_path.c_str())) {
