@@ -22,8 +22,11 @@
 #include <d3d12.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
+
+#include "look_accumulation.hpp"
 
 namespace renodx::addons::dlss5::look {
 
@@ -31,13 +34,14 @@ namespace renodx::addons::dlss5::look {
 constexpr uint32_t kFlagBands = 1u << 0;
 constexpr uint32_t kFlagTemporal = 1u << 1;
 constexpr uint32_t kFlagMotion = 1u << 2;
-constexpr uint32_t kFlagTemporalDetail = 1u << 3;
+constexpr uint32_t kFlagAccumulationPlus = 1u << 3;
 constexpr uint32_t kFlagTransport = 1u << 4;
 constexpr uint32_t kFlagRefLinear = 1u << 5;
 constexpr uint32_t kFlagHistoryValid = 1u << 6;
-constexpr uint32_t kFlagRangeConfidence = 1u << 7;
+constexpr uint32_t kFlagActualMask = 1u << 7;
 constexpr uint32_t kFlagEstimatedConfidence = 1u << 8;
-constexpr uint32_t kFlagSourceDetailHistory = 1u << 9;
+constexpr uint32_t kFlagTransportOnly = 1u << 9;
+constexpr uint32_t kFlagSpatialNeutral = 1u << 10;
 
 // Root parameters.
 enum : uint32_t {
@@ -48,7 +52,9 @@ enum : uint32_t {
   kRootHistoryOut = 4,  // u9: root UAV
   kRootMotion = 5,      // t4: one motion-vector view
   kRootGuideConfidence = 6,  // t6: matching confidence for this estimated source
-  kRootParameterCount = 7,
+  kRootActualMask = 7,      // t7: the mask bound to this layer
+  kRootReuseValidity = 8,  // u12: valid pixels for the current original-selection path
+  kRootParameterCount,
   kRootAnchorDepth = kRootParameterCount,  // t5: source depth
   kRootAnchor,                            // u11: raw anchor buffer
   kRootAnchorConstants,                   // b1: guide raster and jitter
@@ -79,10 +85,6 @@ constexpr uint32_t kTraceWords = kTraceBins + 4;
 constexpr float kTraceLow = -4.f;
 constexpr float kTraceStep = 1.f / 16.f;
 constexpr uint32_t kTraceBlock = 32;
-constexpr uint32_t kHistoryBytesPerPixel = 12;
-// dt above this breaks the history (a stall, a loading screen, a pause).
-constexpr float kHistoryMaxGapSeconds = 0.25f;
-
 // cbuffer LookConstants, dword for dword.
 struct Constants {
   uint32_t size[2];
@@ -105,7 +107,7 @@ struct Constants {
   float detail;
   float halo;
   uint32_t radius;
-  float alpha;
+  float alpha;          // Compose history weight, based on accepted observations
   float motion_scale[2];
   uint32_t motion_base[2];
   uint32_t motion_grid[2];
@@ -140,13 +142,8 @@ struct Settings {
   // max-polarity guard never opens.  0 = off, the image bit-identical.
   float halo_bright = 0.f;
   float detail_radius = 1.f;  // percent of the NR height
-  uint32_t stabilize = 0;     // 0 off, 1 static, 2 motion-compensated
-  float stabilize_ms = 60.f;
-  bool stabilize_detail = false;
-  // Detail stability (rc11, NRDetailStability): a per-frame blend weight
-  // instead of stabilize_ms, on the WHOLE edit without the band split.  0 =
-  // the player's Stabilize above.  Never set by the Look controls.
-  float stabilize_alpha = 0.f;
+  AccumulationMode accumulation = AccumulationMode::OFF;
+  float accumulation_ms = kAccumulationDefaultMs;
   uint32_t upsample = 0;      // kUpsample* below
 };
 
@@ -173,16 +170,9 @@ inline bool GainsNeutral(const Settings& s) {
       && s.detail == 1.f && s.halo <= 0.f && s.halo_bright <= 0.f;
 }
 
-// The player's Stabilize filters the bands; Detail stability filters the
-// whole edit, so it needs them only for a band gain of its own.
+// Bands are only needed by the current-frame spatial operators.
 inline bool BandsWanted(const Settings& s) {
-  return s.tone != 1.f || s.detail != 1.f || s.halo > 0.f || s.halo_bright > 0.f
-      || (s.stabilize != 0 && s.stabilize_alpha <= 0.f);
-}
-
-// The whole-edit filter does not need the mid-band half of history.
-inline bool SourceDetailHistory(const Settings& s) {
-  return s.stabilize != 0 && s.stabilize_alpha > 0.f && !BandsWanted(s);
+  return s.tone != 1.f || s.detail != 1.f || s.halo > 0.f || s.halo_bright > 0.f;
 }
 
 // Edge-aware transport only exists where NR runs below the output: at 1:1
@@ -203,7 +193,7 @@ inline bool TransportWanted(
 // Neutral means NOT dispatched: with every gain the identity and no temporal
 // or transport work the resolve reads N itself, bit for bit (gate 3b).
 inline bool Dispatched(const Settings& s, bool transport) {
-  return !GainsNeutral(s) || s.stabilize != 0 || transport;
+  return !GainsNeutral(s) || s.accumulation != AccumulationMode::OFF || transport;
 }
 
 // Per-frame inputs the settings cannot know.
@@ -214,13 +204,25 @@ struct Frame {
   uint32_t full_height = 0;
   bool reference_linear = false;  // HDR worksets reference linear surfaces
   bool transport = false;
-  float frame_seconds = 1.f / 60.f;
-  bool history_valid = false;
-  bool motion = false;
   bool estimated_confidence = false;
-  float motion_scale[2] = {0.f, 0.f};  // MV texel -> NR pixels
-  uint32_t motion_base[2] = {0, 0};
-  uint32_t motion_grid[2] = {1, 1};
+};
+
+// Temporal behavior reference: Magpie experimental e2c7dee6dd11173ebaa05617328a3425cc1ce4f1.
+// The signed per-pass NR edit, resource layout, motion mapping and delivery
+// are implemented here against Nexus's own model and color contracts.
+struct AccumulationDispatch {
+  AccumulationMode mode = AccumulationMode::OFF;
+  uint32_t read_version = 0;
+  uint32_t write_version = 0;
+  float weight = 0.f;
+  float reference_white = 1.f;
+  bool sampled_mask = false;
+  bool transport_only = false;
+  float motion_scale[2] = {};
+  uint32_t motion_base[2] = {};
+  uint32_t motion_grid[2] = {1u, 1u};
+  float motion_sample_bias[2] = {};
+  float motion_displacement_bias[2] = {};
 };
 
 inline uint32_t BandRadius(const Settings& s, uint32_t nr_height) {
@@ -236,17 +238,11 @@ inline Constants MakeConstants(const Settings& s, const Frame& f) {
   c.nr_size[1] = f.nr_height;
   c.full_size[0] = f.full_width;
   c.full_size[1] = f.full_height;
-  const bool temporal = s.stabilize != 0;
   c.flags = (BandsWanted(s) ? kFlagBands : 0u)
-      | (temporal ? kFlagTemporal : 0u)
-      | (temporal && s.stabilize == 2u && f.motion ? kFlagMotion : 0u)
-      | (temporal && s.stabilize_detail ? kFlagTemporalDetail : 0u)
+      | (GainsNeutral(s) ? kFlagSpatialNeutral : 0u)
       | (f.transport ? kFlagTransport : 0u)
       | (f.reference_linear ? kFlagRefLinear : 0u)
-      | (temporal && f.history_valid ? kFlagHistoryValid : 0u)
-      | (temporal && s.stabilize_alpha > 0.f ? kFlagRangeConfidence : 0u)
-      | (f.estimated_confidence ? kFlagEstimatedConfidence : 0u)
-      | (SourceDetailHistory(s) ? kFlagSourceDetailHistory : 0u);
+      | (f.estimated_confidence ? kFlagEstimatedConfidence : 0u);
   c.strength = s.strength;
   c.brighten = s.brighten;
   c.darken = s.darken;
@@ -270,21 +266,34 @@ inline Constants MakeConstants(const Settings& s, const Frame& f) {
   // 81/69/52).  Clamped because the dilation loop is O(4R) per axis.
   c.min_radius = std::min(c.radius * 4u, 48u);
   c.mid_radius = std::min(c.radius * 6u, 64u);
-  // Framerate-independent exponential blend: the same time constant gives
-  // the same response in milliseconds at 30 and at 120 fps.  Detail
-  // stability blends per frame instead: NR re-decides its edit once per
-  // evaluate, so the frame, not the millisecond, is the unit its flicker
-  // averages over (and the CPU record clock cannot skew it).
-  c.alpha = s.stabilize_alpha > 0.f
-      ? s.stabilize_alpha
-      : 1.f - std::exp(-f.frame_seconds / std::max(s.stabilize_ms * 1e-3f, 1e-3f));
-  c.motion_scale[0] = f.motion_scale[0];
-  c.motion_scale[1] = f.motion_scale[1];
-  c.motion_base[0] = f.motion_base[0];
-  c.motion_base[1] = f.motion_base[1];
-  c.motion_grid[0] = std::max(f.motion_grid[0], 1u);
-  c.motion_grid[1] = std::max(f.motion_grid[1], 1u);
   c.gf_eps = 0.01f;
+  return c;
+}
+
+// The existing push/root block is shared with the band, transport and trace
+// kernels. Compose has its own grid (nr_size) and doesn't use band radii or
+// regularization, so these words carry motion offsets and history ownership.
+inline Constants MakeComposeConstants(Constants c, AccumulationDispatch a = {}) {
+  c.size[0] = std::bit_cast<uint32_t>(a.motion_sample_bias[0]);
+  c.size[1] = std::bit_cast<uint32_t>(a.motion_sample_bias[1]);
+  c.mode = std::bit_cast<uint32_t>(a.motion_displacement_bias[0]);
+  c.padding = std::bit_cast<uint32_t>(a.motion_displacement_bias[1]);
+  c.radius = a.write_version;
+  c.min_radius = a.read_version;
+  c.alpha = a.weight;
+  c.gf_eps = a.reference_white;
+  for (uint32_t axis = 0; axis < 2; ++axis) {
+    c.motion_scale[axis] = a.motion_scale[axis];
+    c.motion_base[axis] = a.motion_base[axis];
+    c.motion_grid[axis] = a.motion_grid[axis];
+  }
+  if (a.mode != AccumulationMode::OFF && a.write_version != 0u) {
+    c.flags |= kFlagTemporal | kFlagMotion;
+    if (a.read_version != 0u) c.flags |= kFlagHistoryValid;
+    if (a.mode == AccumulationMode::OPTICAL_FLOW_PLUS) c.flags |= kFlagAccumulationPlus;
+    if (a.sampled_mask) c.flags |= kFlagActualMask;
+    if (a.transport_only) c.flags |= kFlagTransportOnly;
+  }
   return c;
 }
 
@@ -295,7 +304,7 @@ inline HRESULT SerializeRootSignature(
     ID3DBlob** blob,
     ID3DBlob** errors,
     bool capture_anchor = false) {
-  D3D12_DESCRIPTOR_RANGE ranges[5]{};
+  D3D12_DESCRIPTOR_RANGE ranges[6]{};
   ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
   ranges[0].NumDescriptors = 4;
   ranges[0].BaseShaderRegister = 0;
@@ -325,6 +334,11 @@ inline HRESULT SerializeRootSignature(
   ranges[3] = {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 1, .BaseShaderRegister = 6};
   parameters[kRootGuideConfidence].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
   parameters[kRootGuideConfidence].DescriptorTable = {1, &ranges[3]};
+  ranges[5] = {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 1, .BaseShaderRegister = 7};
+  parameters[kRootActualMask].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  parameters[kRootActualMask].DescriptorTable = {1, &ranges[5]};
+  parameters[kRootReuseValidity].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+  parameters[kRootReuseValidity].Descriptor.ShaderRegister = 12;
   if (capture_anchor) {
     ranges[4] = {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 1, .BaseShaderRegister = 5};
     parameters[kRootAnchorDepth].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -376,6 +390,8 @@ struct Bindings {
   D3D12_GPU_VIRTUAL_ADDRESS history_in = 0;
   D3D12_GPU_VIRTUAL_ADDRESS history_out = 0;
   D3D12_GPU_DESCRIPTOR_HANDLE estimated_confidence{};
+  D3D12_GPU_DESCRIPTOR_HANDLE actual_mask{};
+  D3D12_GPU_VIRTUAL_ADDRESS reuse_validity = 0;
 };
 
 inline void Bind(
@@ -396,6 +412,10 @@ inline void Bind(
   list->SetComputeRootDescriptorTable(kRootMotion, bindings.motion);
   list->SetComputeRootDescriptorTable(kRootGuideConfidence,
       bindings.estimated_confidence.ptr != 0 ? bindings.estimated_confidence : bindings.codec_set);
+  list->SetComputeRootDescriptorTable(kRootActualMask,
+      bindings.actual_mask.ptr != 0 ? bindings.actual_mask : bindings.codec_set);
+  list->SetComputeRootUnorderedAccessView(kRootReuseValidity,
+      bindings.reuse_validity != 0 ? bindings.reuse_validity : bindings.history_in);
   if (capture != nullptr) {
     list->SetComputeRootDescriptorTable(kRootAnchorDepth, capture->depth);
     list->SetComputeRootUnorderedAccessView(kRootAnchor, capture->anchor);
@@ -416,7 +436,8 @@ inline void UavBarrierAll(ID3D12GraphicsCommandList* list) {
 // N' in kUavOutput (UAV state; the caller transitions it for the resolve).
 inline void RecordCompose(
     ID3D12GraphicsCommandList* list, const Pipeline& pipeline,
-    const Bindings& bindings, Constants constants, const AnchorCapture* capture = nullptr) {
+    const Bindings& bindings, Constants constants, const AnchorCapture* capture = nullptr,
+    AccumulationDispatch accumulation = {}) {
   if ((constants.flags & kFlagBands) != 0u) {
     Constants band = constants;
     band.size[0] = (constants.nr_size[0] + 1) / 2;
@@ -428,12 +449,10 @@ inline void RecordCompose(
       UavBarrierAll(list);
     }
   }
-  constants.mode = 0;
-  constants.size[0] = constants.nr_size[0];
-  constants.size[1] = constants.nr_size[1];
+  const Constants compose = MakeComposeConstants(constants, accumulation);
   Bind(list, pipeline, capture != nullptr ? pipeline.compose_anchor : pipeline.compose,
-       bindings, bindings.codec_set, constants, capture);
-  list->Dispatch((constants.size[0] + 15) / 16, (constants.size[1] + 15) / 16, 1);
+       bindings, bindings.codec_set, compose, capture);
+  list->Dispatch((constants.nr_size[0] + 15) / 16, (constants.nr_size[1] + 15) / 16, 1);
   UavBarrierAll(list);
 }
 

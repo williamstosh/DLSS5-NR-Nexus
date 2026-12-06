@@ -466,6 +466,49 @@
       ]
     },
     {
+      "id": "nr-edit-accumulation",
+      "state": "ready",
+      "intent": [
+        "NREditAccumulationMode", "NREditAccumulationMs", "NREditAccumulationPreSR",
+        "NRPass2EditAccumulationMode", "NRPass2EditAccumulationMs", "NRPass2EditAccumulationPreSR",
+        "NRPass3EditAccumulationMode", "NRPass3EditAccumulationMs", "NRPass3EditAccumulationPreSR",
+        "NRPass4EditAccumulationMode", "NRPass4EditAccumulationMs", "NRPass4EditAccumulationPreSR"
+      ],
+      "commands": [],
+      "producer": "The normal and DEV paths resolve the same Pass settings, base-frame identity and usable motion.",
+      "consumer": "Compose records candidate history per executed Pass and color role. The color owner accepts the complete ordered group.",
+      "success": "A real base frame records an observation; x2 reuse can carry existing history without recording a new observation. Compatible full-resolution groups retain their x2 cadence in both builds.",
+      "refusal": "A repeated, stale or generated frame cannot commit an observation. Missing motion, discarded recordings or rejected color delivery cannot publish candidate history.",
+      "fallback": "Unmatched pixels use the current spatial edit. x2 keeps its legal low-resolution or group-terminal cadence with accumulation paused.",
+      "sources": [
+        ["look_accumulation_timeline.hpp", "struct AccumulationTimeline {"],
+        ["look_accumulation_delivery.hpp", "struct ColorDelivery {"],
+        ["dlssnr.hpp", "inline void DescribeLookSource("],
+        ["dlssnr.hpp", "const auto map = look::MapAccumulationMotion(motion_input);"],
+        ["dlssnr.hpp", "inline void StageBorrowedLookDelivery("],
+        ["d3d11_bridge.hpp", "bridge_recording.look_delivery->Resolve(delivered && completed"],
+        ["vulkan_path.hpp", "look_proof->expected = look_queue;"],
+        ["temporal/vk_window.hpp", "prepared.look_delivery->Resolve(complete_base &&"],
+        ["present_path.hpp", "recording.look_delivery->Resolve(signaled && frame_ordered"],
+        ["fg_native.hpp", "std::exchange(stream.pending_xefg_look, {})"],
+        ["shaders/look_compose.cs_5_1.hlsl", "PatchMatch MatchTemporalPatch("],
+        ["preset_runtime.hpp", "look::MigrateAccumulationSettings("]
+      ],
+      "cases": [
+        {
+          "suite": "fg-native",
+          "name": "nr-edit-reuse-contracts-public",
+          "log": "nr-edit-reuse-contracts-public",
+          "receipt": "^PASS case=nr-edit-reuse-contracts-public evidence=WARP\\+MOCK dev={dev}$",
+          "existingTrace": true,
+          "scenarios": ["full-resolution-x2-cadence"],
+          "expect": {
+            "full-resolution-x2-cadence": "^PASS two-Pass Upscaled owner-free SetOptions Off/On/Off: model_calls=2/0/2/0/2, stable history, nonzero RGB, exact alpha; evidence=WARP\\+MOCK$"
+          }
+        }
+      ]
+    },
+    {
       "id": "d3d12-look-motion-ring",
       "state": "ready",
       "intent": [],
@@ -474,7 +517,7 @@
       "consumer": "The descriptor ring checks the slot's recorded readers before reuse, and the existing retirement path preserves displaced textures for their remaining users.",
       "success": "A completed Look recording releases its slot even when a game command list can still replay a reference to the old texture. The texture is released when its final recording ends.",
       "refusal": "Slots with in-flight or replayable descriptor readers stay occupied, and real binding failures still contribute to the missing-motion count.",
-      "fallback": "When no slot can be reused, detail stabilization continues with its existing no-motion fallback.",
+      "fallback": "When no slot can be reused, the current spatial NR result remains available without advancing accumulation history.",
       "sources": [
         ["dlssnr.hpp", "inline void ReleaseLookMotionView("],
         ["dlssnr.hpp", "submission::TrackUse(command_list, &(*res.look_motion_slots)[ring]);"]
@@ -1018,9 +1061,9 @@
     }
   ],
   "legacySettings": {
-    "settings": { "count": 259, "sha256": "2188F4D3F239D9C3BDF2ECB47C59A3D3900133445F831DB34215AF24E10E7C03" },
-    "presets": { "count": 283, "sha256": "4ACC3F4E7FAB3CB35E2122C66668C9AFB293C0A6DD52E0B8183422A7FF206FA1" },
-    "ini": { "count": 170, "sha256": "B334112E310AE66299BE73D5E8C34CC01B9987B043F3C9ECF10ED7F90EE39DC3" }
+    "settings": { "count": 243, "sha256": "13AB0E2F04BD42373B62620E952E6EDA041A4EE4AC13E36C8CDF76F1DB50ADDA" },
+    "presets": { "count": 267, "sha256": "658A9EC770D3AA7BFE6363071F9DCE97C6A51242603005DD888EBA7F40031F68" },
+    "ini": { "count": 166, "sha256": "E976A04C0D674732F8B4C8333CBF251D33F2570786685E268CE4C904E9C48F85" }
   },
   "nonGameplaySettings": {
     "AutoCheck": { "catalogs": ["ini"], "purpose": "Startup release checks in the independent RenoDX.DLSS5.Update section." },

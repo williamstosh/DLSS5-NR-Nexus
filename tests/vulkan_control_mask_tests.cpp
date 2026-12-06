@@ -13,6 +13,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -229,6 +230,7 @@ void RunNativeNgx(const wchar_t* project_id_path) {
     Check(addon::get_module_filename_iat == nullptr,
           "public SDK test starts without a caller identity IAT bridge");
     addon::addon_module = GetModuleHandleW(nullptr);
+    CheckBorrowedVulkanQueueContract();
     addon::hooks_enabled = false;
     Begin(context);
     addon::vk::OnResetCommandList(&command_list);
@@ -265,7 +267,7 @@ void RunNativeNgx(const wchar_t* project_id_path) {
     addon::transfer_strength = 1.f;
     addon::color_strength = 1.f;
     addon::look_mode = false;
-    addon::detail_stability = 1;
+    addon::look_accumulation_mode = 0;
     addon::PrimeNgxLoaderSymbols(nullptr);
     const auto& provider = addon::NgxLoaderView();
     Check(provider.nr_ready && !provider.nr_failed
@@ -1090,7 +1092,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix) {
   addon::workset_free_policy = 0;
   addon::control_mask_enabled = false;
   addon::look_mode = false;
-  addon::detail_stability = 1;
+  addon::look_accumulation_mode = 0;
   addon::vk::extension_state = 1;
   addon::vk::runtime = {
       .create = CreateRecoveryFeature, .evaluate = EvaluateRecoveryFeature,
@@ -1487,11 +1489,54 @@ void RunEvaluateRecovery(bool hdr_zero_prefix) {
   std::cout << "PASS NATIVE_GPU+MOCK: Vulkan wrapper configuration facts and inherited Upscaled grid\n";
   std::cout << "PASS NATIVE_GPU+MOCK: Vulkan Evaluate failure recovery and unsubmitted discard\n";
 }
+void CheckBorrowedVulkanQueueContract() {
+  using renodx::addons::dlss5::temporal::vulkan::BorrowedPrimaryQueues;
+  const std::array families{VkQueueFamilyProperties{.queueFlags = VK_QUEUE_COMPUTE_BIT, .queueCount = 2}};
+  const auto queue = vk_test::NativeHandle<VkQueue>(0x7101);
+  const auto other_queue = vk_test::NativeHandle<VkQueue>(0x7102);
+  const auto pool = vk_test::NativeHandle<VkCommandPool>(0x7103);
+  const std::array commands{vk_test::NativeHandle<VkCommandBuffer>(0x7104)};
+  const std::array secondary{vk_test::NativeHandle<VkCommandBuffer>(0x7105)};
+  const VkCommandPoolCreateInfo pool_info{.queueFamilyIndex = 0};
+  VkCommandBufferAllocateInfo allocation{.commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY};
+  for (const uint32_t count : {1u, 2u}) {
+    BorrowedPrimaryQueues queues;
+    const std::array effective_declaration{VkDeviceQueueCreateInfo{.queueFamilyIndex = 0, .queueCount = count}};
+    queues.Capture(families, effective_declaration);
+    queues.ObservePool(pool, pool_info);
+    allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    queues.ObserveAllocation(allocation, commands);
+    allocation.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+    queues.ObserveAllocation(allocation, secondary);
+    queues.ObserveQueue(0, 1, 0, other_queue);
+    Check(queues.Queue(commands[0]) == VK_NULL_HANDLE, "first visible queue was mistaken for the only queue");
+    queues.ObserveQueue(0, 0, 0, queue);
+    Check(queues.Queue(secondary[0]) == VK_NULL_HANDLE, "secondary command buffer admitted as a primary");
+    Check(queues.Queue(commands[0]) == (count == 1 ? queue : VK_NULL_HANDLE),
+          "the actual device queue census was ignored");
+    if (count != 1) continue;
+    addon::vk::GuideSubmissions submissions;
+    auto receipt = std::make_shared<addon::vk::GuideSubmitProof>();
+    receipt->expected = queues.Queue(commands[0]);
+    submissions.Register(commands[0], receipt);
+    submissions.Submitted(other_queue, commands[0]);
+    Check(receipt->latest.load() == 0, "wrong physical queue published a Vulkan recording");
+    submissions.Submitted(queue, commands[0]);
+    Check(receipt->latest.load() != 0, "same physical queue did not publish");
+    queues.ResetPool(pool, [&](VkCommandBuffer buffer) { submissions.Retire(buffer); });
+    Check(receipt->recording_ended.load() && queues.Queue(commands[0]) == queue,
+          "pool reset must end the recording, not free the command buffer");
+    queues.DestroyPool(pool, [&](VkCommandBuffer buffer) { submissions.Retire(buffer); });
+    Check(queues.Queue(commands[0]) == VK_NULL_HANDLE, "destroyed pool remained a Vulkan queue witness");
+  }
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
   try {
     addon::addon_module = GetModuleHandleW(nullptr);
+    CheckBorrowedVulkanQueueContract();
     if (argc == 2 && std::wstring(argv[1]) == L"--evaluate-recovery") {
       RunEvaluateRecovery(false);
     } else if (argc == 2 && std::wstring(argv[1]) == L"--evaluate-recovery-hdr") {

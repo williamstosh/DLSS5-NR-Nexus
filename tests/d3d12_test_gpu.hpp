@@ -246,14 +246,19 @@ struct Gpu {
     Transition(resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
     uploads.push_back(upload);
   }
-  void Submit() {
+  enum class SubmissionOwner : uint8_t { FIXTURE, NATIVE_HOOK };
+
+  void Submit(SubmissionOwner owner = SubmissionOwner::FIXTURE, void (*after_completion)() = nullptr) {
     Check(SUCCEEDED(list->Close()), "close");
     ID3D12CommandList* lists[]{list.Get()};
-    const auto pending = submission::BeginSubmission(1, lists);
+    // A hooked queue reserves its own exact receipt. Recording a second fixture
+    // receipt obscures which native execution supplied borrowed output.
+    const auto pending = (owner == SubmissionOwner::FIXTURE ? submission::BeginSubmission(1, lists)
+                                                              : std::vector<submission::PendingSubmission>{});
     queue->ExecuteCommandLists(1, lists);
     submission_pending = true;
     Check(SUCCEEDED(queue->Signal(fence.Get(), ++serial)), "submit signal");
-    submission::CompleteSubmission(pending, fence.Get(), serial);
+    if (owner == SubmissionOwner::FIXTURE) submission::CompleteSubmission(pending, fence.Get(), serial);
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     Check(event != nullptr, "completion event");
     const auto hr = fence->SetEventOnCompletion(serial, event);
@@ -261,9 +266,10 @@ struct Gpu {
     CloseHandle(event);
     Check(wait == WAIT_OBJECT_0, "bounded GPU completion");
     submission_pending = false;
+    if (after_completion != nullptr) after_completion();
     Check(SUCCEEDED(allocator->Reset()), "allocator reset");
     Check(SUCCEEDED(list->Reset(allocator.Get(), nullptr)), "list reset");
-    submission::OnCommandListReset(list.Get());
+    if (owner == SubmissionOwner::FIXTURE) submission::OnCommandListReset(list.Get());
     submission::PruneCompletedGenerations();
     uploads.clear();
     retained_resources.clear();

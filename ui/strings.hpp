@@ -195,16 +195,10 @@ inline constexpr const char* kFgPolicyTips[] = {kFgEveryTip, kFgGameTip};
 inline constexpr const char* kFgDetectionTips[] = {kFgDetectAutoTip, kFgDetectStableTip, kFgDetectLegacyTip};
 
 inline constexpr const char* kOptionOff = "Disable this processing; keep saved parameter values.";
-inline constexpr const char* kDetailAuto = "Apply detail stability on the compatible post-upscale path, even with result adjustment off.";
-inline constexpr const char* kDetailAlways = "Request detail stability before or after upscaling. Resource and compatibility checks still apply.";
-inline constexpr const char* kStabilizeStill = "Average the NR edit over time with less following of motion. Requires result adjustment.";
-inline constexpr const char* kStabilizeMotion = "Average the NR edit while following game motion vectors. Requires result adjustment and usable motion.";
 inline constexpr const char* kUpsampleAuto = "Choose the existing automatic edge-aware edit reconstruction. Independent of result adjustment.";
 inline constexpr const char* kUpsampleEdge = "Reconstruct the NR edit using edges and full-resolution detail.";
 inline constexpr const char* kUpsampleClassic = "Use the NR lower-resolution pixels directly; they may appear blocky.";
 inline constexpr const char* kUpsampleArea = "Average input pixels before NR, then reconstruct the edit using edges. Can change the model output and resets NR history.";
-inline constexpr const char* kDetailStabilityTips[] = {kDetailAuto, kOptionOff, kDetailAlways};
-inline constexpr const char* kStabilizeTips[] = {kOptionOff, kStabilizeStill, kStabilizeMotion};
 inline constexpr const char* kUpsampleTips[] = {kUpsampleAuto, kUpsampleEdge, kUpsampleClassic, kUpsampleArea};
 inline constexpr const char* kCadenceObservation = "Present cadence: %.2f (observation only; not an FG verdict)";
 inline constexpr const char* kPassCountTip = "Runs %u NR passes in total, including Pass 1.";
@@ -309,11 +303,11 @@ inline constexpr const char* kResourceNote = "Observed this session; the selecte
 inline constexpr const char* kSharedResult =
     "Result settings apply to Pass 1 and every pass inheriting them. Customize other passes in Multi-Pass.";
 inline constexpr const char* kInheritResult =
-    "Inherit Pass 1 result settings";
+    "Use Pass 1 look & stability";
 inline constexpr const char* kInheritResultTip =
-    "Result shaping and stability only. Model choice and model styling have separate inheritance. Stored custom values are preserved.";
+    "Inherit result adjustments and temporal stabilization. Model settings are inherited separately. Saved custom values are kept.";
 inline constexpr const char* kInheritedResult =
-    "Uses Pass 1 result settings. Turn inheritance off to edit this pass.";
+    "Using Pass 1's result and temporal settings. Turn inheritance off to edit this pass.";
 inline constexpr const char* kFgNoMultiplier =
     "No active frame generation multiplier is confirmed. Additional passes still increase NR GPU work.";
 inline constexpr const char* kFgUnknown =
@@ -361,7 +355,7 @@ inline constexpr const char* kResultDetail =
 inline constexpr const char* kResultTemporal =
     "Temporal stability";
 inline constexpr const char* kTemporalIndependent =
-    "Detail stability can work while result adjustment is off. The Stabilize controls below require result adjustment to be on.";
+    "Works even when Adjust NR's look is off. Uses the motion already available for this frame.";
 inline constexpr const char* kModelAutoTip =
     "Automatically follows runtime compatibility rules. The identified DLSS NR 310.9.16 selects B; other versions keep their compatible default.";
 inline constexpr const char* kModelATip =

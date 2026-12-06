@@ -45,6 +45,37 @@ try {
     $log = Join-Path $OutputDirectory 'warp.log'
     & $exe $shader *> $log
     if ($LASTEXITCODE -ne 0) { throw "Look accumulation execution failed: $log" }
+
+    # Dispatch the actual Compose and x2 final-selector shaders on WARP.
+    $composeSource = Join-Path $PSScriptRoot 'look_compose_tests.cpp'
+    $composeShader = Join-Path $root 'shaders/look_compose.cs_5_1.hlsl'
+    $selectorShader = Join-Path $root 'shaders/edit_reuse.cs_5_1.hlsl'
+    $composeExe = Join-Path $OutputDirectory 'look_compose_tests.exe'
+    $composeObject = Join-Path $OutputDirectory 'look_compose_tests.obj'
+    $composeDependencies = Join-Path $OutputDirectory 'compose-dependencies.json'
+    foreach ($p in @($composeSource, $composeShader, $selectorShader, (Join-Path $root 'shaders/look_common.hlsli'),
+            (Join-Path $root 'shaders/codec_math.hlsli'), (Join-Path $root 'shaders/vk_binding.hlsli'))) {
+        $hashes[$p] = (Get-FileHash -LiteralPath $p).Hash
+    }
+    $composeArguments = $arguments | ForEach-Object {
+        if ($_ -ceq $source) { $composeSource }
+        elseif ($_ -ceq "/Fo$object") { "/Fo$composeObject" }
+        elseif ($_ -ceq "/Fe$exe") { "/Fe$composeExe" }
+        elseif ($_ -ceq $dependencies) { $composeDependencies }
+        else { $_ }
+    }
+    Register-TestCompilerOutput $OutputDirectory -ObjectPath $composeObject -ExecutablePath $composeExe
+    $composeArguments | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'compose-arguments.json') -Encoding utf8
+    & cl.exe @composeArguments *> (Join-Path $OutputDirectory 'compile-compose.log')
+    if ($LASTEXITCODE -ne 0) { throw "Look Compose fixture compilation failed: $OutputDirectory/compile-compose.log" }
+    foreach ($p in (Get-Content -LiteralPath $composeDependencies -Raw | ConvertFrom-Json).Data.Includes) {
+        if (-not $hashes.Contains($p)) { $hashes[$p] = (Get-FileHash -LiteralPath $p).Hash }
+    }
+    $composeLog = Join-Path $OutputDirectory 'compose-warp.log'
+    Register-TestFixtureExecutable $OutputDirectory $composeExe
+    & $composeExe $composeShader $selectorShader *> $composeLog
+    if ($LASTEXITCODE -ne 0) { throw "Look Compose execution failed: $composeLog" }
+
     foreach ($p in $hashes.Keys) {
         if ((Get-FileHash -LiteralPath $p).Hash -cne $hashes[$p]) { throw "Input changed during verification: $p" }
     }
@@ -57,6 +88,8 @@ try {
         shaderSha256=$hashes[$shader]
         sharedShaderSha256=$hashes[(Join-Path $root 'shaders/look_accumulation.hlsli')]
         logSha256=(Get-FileHash -LiteralPath $log).Hash
+        composeExecutableSha256=(Get-FileHash -LiteralPath $composeExe).Hash
+        composeLogSha256=(Get-FileHash -LiteralPath $composeLog).Hash
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'result.json') -Encoding utf8
     $outcome = 'Passed'
     Write-Host "Look accumulation verified: $OutputDirectory"

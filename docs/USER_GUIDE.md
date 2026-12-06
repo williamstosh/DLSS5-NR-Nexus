@@ -142,7 +142,7 @@ Input → Pass 1 model + result edits → Pass 2 model + result edits → … �
 
 Click a node to edit it. Pass 1 shares Quality settings. Passes 2–4 can inherit the main model, while look and result settings independently inherit Pass 1, rather than the previous pass. Working resolution can inherit the base resolution; only Stage's **Same as previous** follows the previous pass. Use the same model with different looks, or different models with shared result edits. More passes add GPU work and accumulate colour/halo changes; start with two.
 
-The Multi-Pass page separates the **Execution chain** overview from a prominent **Editing Pass N** heading, with **Run settings**, **Appearance & inheritance** and result groups. Nodes show the configured stage, resolved model and working-resolution scale. Actual working dimensions appear beside each pass's controls, or show Pending confirmation when current data is unavailable. **Expand all / Collapse all** affects advanced groups on the page or current pass; common settings stay visible, and each pass retains its own disclosure choices. Detail stability can work independently while result adjustment is off. Hover over **Temporal stability**, or expand the group, for the full rules.
+The Multi-Pass page separates the **Execution chain** overview from a prominent **Editing Pass N** heading, with **Run settings**, **Appearance & inheritance** and result groups. Nodes show the configured stage, resolved model and working-resolution scale. Actual working dimensions appear beside each pass's controls, or show Pending confirmation when current data is unavailable. **Expand all / Collapse all** affects advanced groups on the page or current pass; common settings stay visible, and each pass retains its own disclosure choices. Expand **Temporal stability** to adjust how NR smooths its changes, even while result adjustment is off.
 
 <a id="en-two-pass-example"></a>
 ##### Example: Natural base plus Cinematic second pass
@@ -428,7 +428,7 @@ Upsampling is shared, reconstructing NR below output size. Inspect detail and st
 
 ![Result editor](images/ui/results.webp)
 
-*Basic adjustments, limits, detail/halos and temporal stability.*
+*Basic adjustments, limits and detail/halo controls. The screenshot shows the earlier stability controls.*
 
 | Group / control | Default | Range | Meaning |
 | --- | --- | --- | --- |
@@ -447,14 +447,17 @@ Upsampling is shared, reconstructing NR below output size. Inspect detail and st
 
 To reduce NR's effect in dark areas, enable **Adjust NR's look**, start with **Shadows at 0.5**, and leave Midtones and Highlights at 1. Lower Shadows toward 0 as needed. It reduces both brightness and colour changes in that range; very dark areas can retain model changes even at 0, so this does not fully disable NR there. The model still runs as usual.
 
-| Temporal control | Default / range or options | Dependency and use |
-| --- | --- | --- |
-| Detail stability | **Auto (recommended)** / Off / Always | Independent of Adjust NR's look. Auto filters on the compatible post-upscale path with usable game motion. Auto skips detail stability when NR uses estimated optical flow instead of game motion. Always still requests it, including before upscaling. Resources and compatibility checks still apply. Helps crawling or boiling fine detail. |
-| Stabilize | **Off** / Static / Motion | Requires Adjust NR's look. Averages broad changes over time; Static suits still views, Motion needs usable game motion vectors to follow motion. Can delay lighting changes. When active it replaces the automatic detail-stability filter. |
-| Stabilize time | **60 ms**, **10–250 ms** | Enabled only with Stabilize active. Longer is steadier and slower to respond. |
-| Stabilize detail | **Off** | Enabled only with Stabilize active; also smooths the small-scale change. |
+Expand **Temporal stability** in the result editor. It smooths the changes made by NR, even when **Adjust NR's look** is off. Older builds show separate **Detail stability** and **Stabilize** controls instead.
 
-Turning result edits off keeps values; **Detail stability and shared upsampling remain independently active**. Check both when viewing unfiltered output.
+| Temporal control | Default / options | Use |
+| --- | --- | --- |
+| NR temporal stabilization | Fresh installs: **Optical flow accumulation**; also **Off** and **Optical flow accumulation+** | Start with the regular mode for flicker in moving fine detail. Try **+** to keep consistent changes while reducing the influence of weak, short-lived changes. Compare how the modes respond to moving objects and lighting. |
+| Response time | **80 ms** on fresh installs; **10–250 ms** | Higher values keep the changes steadier but react more slowly to new lighting. |
+| Also before upscaling | **Off** on fresh installs | By default, stabilization applies to compatible Upscaled and Present paths. Turn this on to use it at Render too. |
+
+NR uses the game's motion for the current frame when available, or reuses AMD or NVIDIA optical flow already prepared for that frame. When the status reads **No motion for this frame**, NR uses the current result. **Building history** is normal after a cut or a change to the processing setup. An active motion source does not mean every pixel matched; newly revealed or unmatched areas use the current result.
+
+Upgrading converts saved settings to the new controls without selecting **+** automatically. The old **Static** mode now follows usable motion and uses the current result when motion is missing. Partial presets that lack enough information keep the current mode; the preview shows why.
 
 #### Inheritance and history
 
@@ -465,7 +468,7 @@ Turning result edits off keeps values; **Detail stability and shared upsampling 
 | NR model: Inherit Main Model / A / B | **Inherit Main Model** | The main model selection, including Auto resolution and fallback. Independent of the other inheritance switches. |
 | Use Pass 1 mask settings | **On** | Uses Pass 1's mask mode, blend mode, RGB and depth thresholds by default. Turn it off to tune these values for this pass. |
 | Same as pass 1 | **On** | Model steering only: Style, Local tone, Model structure, Character / skin, Character mask, UI correction. It does not inherit model choice, model strength, HDR transfer, Color or result settings. Independent skin remains a chain-wide setting. |
-| Inherit Pass 1 result settings | **On** | Result enable, strength, all shaping/limit/detail/halo settings, Stabilize settings and Detail stability. Turn off to edit this pass's own result controls. Shared upsampling remains shared. |
+| Use Pass 1 look & stability | **On** | Inherits result adjustments and temporal settings from Pass 1. Turn it off to edit this pass's stored values. Stabilization follows the stage where this pass actually runs. Upsampling remains shared. |
 
 Passes 2–4 retain model strength (1, 0–2), HDR transfer (1, 0–1) and Color strength (1, 0–1), even with look inheritance. HDR controls depend on source; Independent skin is shared. Chained history defaults on; off resets extra passes every frame and can flicker, for diagnosis only.
 
@@ -546,11 +549,11 @@ Under the working-resolution controls in **Quality → Core quality**, enable **
 
 Under **Processing & compatibility → Hook point**, choose Upscaled (after SR) or Render (before SR) for eligible single-pass and same-hook multi-pass D3D12 configurations. Reuse follows the actual model request, which may be A, B or Auto resolving to a supported model. With Render, the game's SR still runs on every base frame. Ray Reconstruction uses the compatible Upscaled path.
 
-Reuse requires NR Runtime 310.9.16.0, writable HDR color for the current frame, matching depth and motion vectors, and both jitter offsets. Each offset may be up to half a render pixel. Motion vectors must exclude jitter. Multi-pass x2 with temporal filtering requires every pass to run at the hook point's full resolution. If any pass uses a smaller working resolution, the group runs every frame with its original settings. Eligible groups with mixed working resolutions and spatial-only Look can still reuse. Single-pass Upscaled can also reuse at a lower resolution with standard bilinear upsampling. It runs every frame when it needs lower-resolution Look transport. Mixed hook points and bound Region masks also run every frame. Adaptive resolution keeps its usual preparation and tier changes.
+Reuse requires NR Runtime 310.9.16.0, writable HDR color for the current frame, matching depth and motion vectors, and both jitter offsets. Each offset may be up to half a render pixel. Motion vectors must exclude jitter. Compatible full-resolution passes at the same hook point can use temporal stabilization while keeping the x2 refresh interval. When a lower working size or a group that can reuse only its final result still meets the x2 requirements, x2 takes priority and pauses accumulation for that group or tier. Single-pass Upscaled can reuse at a lower resolution with standard bilinear upsampling and neutral spatial shaping. It runs every frame when it needs lower-resolution Look transport. Mixed hook points and bound Region masks also run every frame. Adaptive resolution keeps its usual preparation and tier changes.
 
 The same reuse rules cover eligible DX11 post-SR outputs, including third-party D3D12 outputs and shared native DX11 Bridge outputs. The native Bridge copies back after GPU processing completes. Missing jitter retains regular per-frame NR; incomplete delivery keeps the game image, with a refresh on recovery.
 
-Enable **Adaptive resolution** and **x2** together to request the combination. Compatible upper sizes can keep reusing, and a real level change starts with a refresh. Lower-tier reuse in native D3D12 Upscaled requires a ready working size, one model B pass, full-frame FP16, bilinear upsampling, no active Look filtering, and FG-off evidence for the same output. If FPS data goes stale, a valid active lower size keeps its size and reuse cadence while automatic sizing waits for fresh samples. Lower tiers can fall back to per-frame processing when reuse conditions are missing. Native Bridge adaptive lower tiers use per-frame NR.
+Enable **Adaptive resolution** and **x2** together to request the combination. Compatible upper sizes can keep reusing, and a real level change starts with a refresh. Lower-tier reuse in native D3D12 Upscaled requires a ready working size, one model B pass, full-frame FP16, bilinear upsampling, neutral spatial result adjustments, and FG-off evidence for the same output. If FPS data goes stale, a valid active lower size keeps its size and reuse cadence while automatic sizing waits for fresh samples. Lower tiers can fall back to per-frame processing when reuse conditions are missing. Native Bridge adaptive lower tiers use per-frame NR.
 
 Native DLSS FG **Pre-FG Present x2** uses the same switch. Select Present and enable Pre-FG processing. Paths that identify the game frame, receive all required inputs, and use a compatible upper working size can refresh and reuse edits. Later MFG outputs for that frame can use a complete, still-valid result, including one produced by per-frame NR. Missing input evidence keeps the existing Pre-FG fallback. The Witcher 3 still has blocked early color handoff and late content-version paths. Ordinary Present keeps its default Every present policy. Dynamic quality and subjective smoothness in these combinations still need in-game review.
 
@@ -656,7 +659,7 @@ P0 Present diagnostics reproduces specific defects. Normally retain **SDR restor
 | Present SDR restore | **Off (recommended)** for new/migrated normal configurations; Legacy (inherit), Legacy Auto, Legacy Every block, Legacy Smooth | SDR Present only, when its policy is active and writable. Explicit diagnostic selections can be retained. Off avoids legacy block subtraction that can produce dark bands/text boxes. |
 | Present HDR pedestal | **Off (recommended)**; Legacy, Legacy Smooth | Only when the HDR policy and domain are active; observe the reason/read-only status. |
 | Bypass HDR pedestal | **Off**, session only | Bypasses application while retaining measurement/history; not saved. |
-| Bypass SDR restore / Bypass host look | **Off** | Isolate restoration or host shaping/detail stability. Host-look bypass retains model input sampling. |
+| Bypass SDR restore / Bypass host look | **Off** | Isolate restoration or host result adjustments and temporal stabilization. Host-look bypass retains model input sampling. |
 | Present model UI | **Inherit**; Force off, Force on | Overrides final model UI flag in Present passes; changes reset history. |
 | Present diagnostic guides | **Inherit**; Require real, Neutral | Require real declines without matching guides. |
 | Capture stage planes | **Off** | Extra same-frame diagnostic data per capture, including raw float planes. |
@@ -809,7 +812,7 @@ Nexus 独立 XeSS-FG 生效时，**F11** 和**补帧**页还会显示**实显帧
 
 点击节点选择要编辑的层。第 1 层与画质页共用设置；第 2–4 层的模型可继承主模型，外观和结果则分别独立选择继承第 1 层，均不是继承上一层。工作分辨率可继承基础分辨率；只有 Stage 的“与上一层相同”跟随上一 Pass。可以同模型不同外观，也可以不同模型共享结果编辑。增加层数会增加 GPU 工作并叠加颜色和光晕变化，建议从两层开始。
 
-叠层页分为**执行链**总览和醒目的**正在编辑 Pass N**，编辑区按**运行设置、外观与继承、结果**分组。节点显示配置阶段、解析模型和工作分辨率比例；各层实际工作尺寸紧邻参数，没有当前有效数据时显示“待确认”。**全部展开／全部收起**作用于本页或当前 Pass 的高级分组，常用设置始终可见；切换 Pass 会保留各层的折叠选择。细节稳定可在结果调整关闭时独立生效，完整规则可悬停**时域稳定**折叠头或展开该组查看。
+叠层页分为**执行链**总览和醒目的**正在编辑 Pass N**，编辑区按**运行设置、外观与继承、结果**分组。节点显示配置阶段、解析模型和工作分辨率比例；各层实际工作尺寸紧邻参数，没有当前有效数据时显示“待确认”。**全部展开／全部收起**作用于本页或当前 Pass 的高级分组，常用设置始终可见；切换 Pass 会保留各层的折叠选择。展开**时域稳定**即可调整 NR 改变量的平滑方式，关闭结果调整时也可使用。
 
 <a id="zh-two-pass-example"></a>
 ##### 实例：自然底层＋电影感第二层
@@ -1095,7 +1098,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 ![结果编辑器](images/ui/results-zh.webp)
 
-*基础调整、限制、细节与光晕、时域稳定。*
+*基础调整、限制、细节与光晕。图中的稳定控件为旧版界面。*
 
 | 分组／控件 | 默认 | 范围 | 含义 |
 | --- | --- | --- | --- |
@@ -1114,14 +1117,17 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 想减少暗部的 NR 效果，可开启**调整 NR 的外观**，先将**阴影设为 0.5**，中间调与高光保持 1，再按画面需要降至 0。阴影参数同时缩减该区域的亮暗和颜色变化；极暗处仍可能保留模型变化，设为 0 也不等于在暗部完全关闭 NR。模型仍照常运行。
 
-| 时序控件 | 默认／范围或选项 | 依赖与用途 |
-| --- | --- | --- |
-| 细节稳定（Detail stability） | **Auto／自动（推荐）**；Off／关；Always／始终 | 独立于结果调整。Auto 在兼容的放大后路径有可用游戏运动矢量时过滤。如果 NR 实际使用光流估算替代游戏运动矢量，Auto 不启用细节稳定；Always 仍可显式启用，包括在放大前。仍受资源与兼容检查限制，用于细节爬动、沸腾。 |
-| 稳定（Stabilize） | **Off**；Static／静态；Motion／运动 | 要求结果调整开启。时序平均宽广变化，静态适合静止视角，运动需要可用游戏运动矢量来跟随运动；可能延迟照明变化。开启后替代自动细节稳定过滤。 |
-| 稳定时间 | **60 ms**，**10–250 ms** | 仅稳定模式启用时可调；越长越稳，响应越慢。 |
-| 稳定细节 | **关** | 仅稳定模式启用时可调，也平滑小尺度变化。 |
+在结果编辑区展开**时域稳定**。它平滑的是 NR 带来的变化，关闭**调整 NR 的外观**后仍可使用。旧版界面会分别显示**细节稳定**和**稳定**。
 
-关闭结果调整会保留值；**细节稳定和共享上采样仍独立生效**，查看未过滤输出时也要检查它们。
+| 时域控件 | 默认／选项 | 用途 |
+| --- | --- | --- |
+| NR 时域稳定 | 全新安装默认**光流累积**，也可选择**关**或**光流累积+** | 转镜时细节闪烁可先试普通模式。**累积+**倾向于保留持续的变化，降低短暂、微弱变化的影响。可按移动物体和光照变化的表现对比两种模式。 |
+| 响应时间 | 全新安装为 **80 ms**；**10–250 ms** | 越长越稳，但响应新光照也越慢。 |
+| 也用于超分前 | 全新安装默认**关** | 默认用于兼容的超分后和 Present 路径；开启后，Render 阶段也可使用。 |
+
+NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准备好的 AMD 或 NVIDIA 光流。显示**无本帧运动**时使用当前帧结果。切镜或改动处理设置后，短暂显示**建立历史**属于正常现象。状态显示的是运动来源；新显露和无法可靠匹配的区域仍用当前帧结果。
+
+升级会将旧设置转换为新控件，不会自动选用**累积+**。旧版**静态**模式现在也会跟随可用运动；缺少运动时使用当前帧结果。部分旧预设如果缺少判断模式所需的信息，保留当前模式，并在预览中说明原因。
 
 #### 逐层继承与历史
 
@@ -1132,7 +1138,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | NR 模型：继承主模型／A／B | **继承主模型** | 主模型选择，包括自动解析与回退；与另外两种继承独立。 |
 | 遮罩设置继承（Use Pass 1 mask settings） | **开** | 默认使用 Pass 1 的遮罩模式、混合模式、RGB 和深度阈值。关闭后可为此 Pass 分别设置这些值。 |
 | 继承第 1 层外观（Same as pass 1） | **开** | 仅模型风格参数：风格、局部色调、模型结构、人物／皮肤、人物遮罩、UI 修正。不继承模型选择、模型强度、HDR 传递、Color 或结果。独立皮肤仍是全链设置。 |
-| 继承第 1 层结果设置 | **开** | 结果开关、强度、基础／限制／细节／光晕、稳定设置与细节稳定。关闭后可编辑本层结果；上采样仍全链共用。 |
+| 继承 Pass 1 的结果与时域设置 | **开** | 继承 Pass 1 的结果调整和时域设置。关闭后可编辑本层保存的独立值。时域稳定按本层实际执行的阶段应用；上采样仍全链共用。 |
 
 即使继承外观，第 2–4 层仍有各自模型强度（1，0–2）、HDR 传递（1，0–1）、Color 强度（1，0–1）；HDR 项受来源限制，独立皮肤全链共用。链式历史默认开；关闭让额外层每帧重置，可能闪烁，仅供诊断。
 
@@ -1213,11 +1219,11 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 在**处理与兼容性 → 介入点**选择**超分后（Upscaled）**或**渲染（Render）**，可对符合条件的单层及同介入点多层组合启用 x2。模型按实际请求判断，可用 A、B 或解析为受支持模型的 Auto。Render 仍在每个基础帧运行原有 SR，Ray Reconstruction 走兼容的 Upscaled 路径。
 
-复用需要 NR Runtime 310.9.16.0、可写的当帧 HDR 颜色和匹配的深度、运动矢量及两轴 jitter 偏移。每轴偏移最大半个渲染像素，运动矢量须排除 jitter。多层使用时域滤波时，各层须使用当前介入点的完整分辨率。任一层使用更小的工作尺寸时，整组按原设置逐帧处理。仅空间 Look 的异尺寸组可在满足复用条件时使用 x2。单层 Upscaled 在较低工作尺寸且只需普通双线性缩放时也可复用，需要低格 Look 传输时则逐帧处理。跨介入点或实际绑定区域遮罩时继续逐帧处理，自适应分辨率准备与切档沿用原处理流程。
+复用需要 NR Runtime 310.9.16.0、可写的当帧 HDR 颜色和匹配的深度、运动矢量及两轴 jitter 偏移。每轴偏移最大半个渲染像素，运动矢量须排除 jitter。同介入点的全尺寸 Pass 在兼容组合下可同时使用时域稳定和 x2。较低工作尺寸或只能复用整组最后结果的组合，若仍符合 x2 条件，则优先隔帧复用，整组或本档暂停累积。低分辨率的单层 Upscaled 使用普通双线性缩放、且空间结果调整为中性时也可复用；需要低格 Look 传输时则逐帧处理。跨介入点或实际绑定区域遮罩时继续逐帧处理，自适应分辨率准备与切档沿用原处理流程。
 
 符合上述条件的 DX11 SR 后输出也适用同一复用规则，包括第三方提供的 D3D12 输出，以及原生 DX11 Bridge 的共享输出。原生 Bridge 完成 GPU 处理后才向游戏回拷；缺少 jitter 时按原设置逐帧处理，交付未完成时保留游戏原画，恢复后先刷新。
 
-同开**自适应分辨率**和 **x2** 即请求组合。合格的上限尺寸可继续复用，实际换档后先刷新。原生 DX12 超分后的低档复用需要可用的已备档、单层模型 B、全幅 FP16、双线性缩放、无实际 Look 滤波以及同一输出的 FG 关闭凭据。FPS 暂时缺测时，已合法生效的低档保留尺寸和复用节奏，自动调档等待新样本。组合条件不齐时，低档可按原路径逐帧处理。原生 Bridge 的自适应低档按逐帧处理。
+同开**自适应分辨率**和 **x2** 即请求组合。合格的上限尺寸可继续复用，实际换档后先刷新。原生 DX12 超分后的低档复用需要可用的已备档、单层模型 B、全幅 FP16、双线性缩放、空间结果调整为中性，以及同一输出的 FG 关闭凭据。FPS 暂时缺测时，已合法生效的低档保留尺寸和复用节奏，自动调档等待新样本。组合条件不齐时，低档可按原路径逐帧处理。原生 Bridge 的自适应低档按逐帧处理。
 
 原生 DLSS FG 的 **Pre-FG Present x2** 也使用同一开关。选择 Present 并启用 Pre-FG 处理后，可在帧身份可靠、游戏提供完整输入、实际使用兼容上限尺寸的路径刷新／复用。同帧后续 MFG 可以沿用仍有效的完整结果，包括逐帧生成的结果。缺少可靠输入时沿用普通 Pre-FG 退路。《巫师 3》的早侧颜色交接及晚侧整组内容版本仍有阻塞。普通 Present 保留默认「每帧」。这些组合的动态画质和主观流畅度留待人工验收。
 
@@ -1323,7 +1329,7 @@ P0 Present diagnostics 用于复现具体缺陷。日常保留 **SDR 恢复 Off�
 | Present SDR 恢复 | 新配置／正常迁移为 **Off（推荐）**；Legacy（继承）、Legacy Auto、Legacy Every block、Legacy Smooth | 仅策略有效且可写的 SDR Present；已有显式诊断选择可保留。Off 避免旧逐块扣除引起暗带／文本框。 |
 | Present HDR 底值 | **Off（推荐）**；Legacy、Legacy Smooth | 仅 HDR 策略及域有效时，查看原因和只读状态。 |
 | 绕过 HDR 底值 | **关**，仅会话 | 保留测量与历史，只跳过应用，不保存。 |
-| 绕过 SDR 恢复／宿主外观 | **关** | 分离恢复或宿主重塑／细节稳定问题，绕过宿主外观仍保留模型输入采样。 |
+| 绕过 SDR 恢复／宿主外观 | **关** | 单独排查恢复、宿主结果调整或时域稳定。绕过宿主外观仍保留模型输入采样。 |
 | Present 模型 UI | **Inherit／继承**；强制关／开 | 覆盖 Present 各层最终模型 UI 标志，改动重置历史。 |
 | Present 诊断引导 | **Inherit／继承**；要求真实／中性 | 要求真实时，缺少匹配资源即拒绝。 |
 | 捕获阶段平面 | **关** | 截图额外保存同帧诊断数据，含原始浮点平面。 |

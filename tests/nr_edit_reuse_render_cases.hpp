@@ -181,7 +181,7 @@ int Run() {
     native::feed_mode = 1;
     native::norm_governor = 0;
     native::look_mode = false;
-    native::detail_stability = 1;
+    native::look_accumulation_mode = 0;
     native::control_mask_enabled = false;
     native::use_auto_mask = false;
     native::cost_meter_enabled = false;
@@ -369,6 +369,12 @@ int Run() {
       Check(wait == WAIT_OBJECT_0 && completed_fence != UINT64_MAX && completed_fence >= gpu.serial,
             "Render wrapper recording completes on the GPU fence");
       native::ResolveAdaptiveBorrowedDeliveries();
+      native::PollBorrowedLookDeliveries();
+      auto& owner = native::features.at(handle);
+      for (auto& slot : owner.slots) slot.look_history.state.Poll();
+      if (owner.render_session != nullptr) {
+        for (auto& slot : owner.render_session->slots) slot.look_history.state.Poll();
+      }
       Check(SUCCEEDED(gpu.allocator->Reset()) && SUCCEEDED(gpu.list->Reset(gpu.allocator.Get(), nullptr)),
             "close Render wrapper submission generation against replay");
       native::DrainRetiredResources(true);
@@ -438,7 +444,7 @@ int Run() {
     const FrameInput shifted{.jitter_x = .5f, .split_motion = true};
     const auto render_anchor = native::features.at(handle).slots[0].edit_reuse;
     const auto look_stabilized = native::look_stability_passes.load();
-    native::detail_stability = 0;
+    native::look_accumulation_mode = 1;
     native::nr_follow_input_res = true;
     native::nr_resolution_scale = .75f;
     native::native_fg_declaration = native::NativeFgDeclaration::kOn;
@@ -672,7 +678,7 @@ int Run() {
     native::pass_color_strength[0] = 1.f;
     native::pass_resolution_mode[0] = 2;
     native::pass_resolution_scale[0] = .75f;
-    native::detail_stability = 1;
+    native::look_accumulation_mode = 0;
     native::direct_api.evaluate = same_stage_resolution_cases::Evaluate;
     auto& render_calls = same_stage_resolution_cases::evaluations;
     same_stage_resolution_cases::stamps = {0x3900, 0x3b00};
@@ -727,8 +733,8 @@ int Run() {
             "Render refresh uses each logical Pass's Feature, model request, size, strength and Reset");
     }
     Check(render_slots[0].edit_reuse == group_anchor && group_anchor->valid && group_anchor->width == RENDER_SIZE
-              && render_slots[1].edit_reuse == nullptr && !render_slots[0].look_history.valid
-              && !render_slots[1].look_history.valid,
+              && render_slots[1].edit_reuse == nullptr && (render_slots[0].look_history.state.timeline.published == 0)
+              && (render_slots[1].look_history.state.timeline.published == 0),
           "a spatial Render group has one terminal-color anchor at the full stage size");
     const auto group_generation = group_anchor->anchor_generation;
     std::cout << "OBS Render terminal generations before=" << generation_before_refresh
@@ -822,10 +828,11 @@ int Run() {
           "ordinary Render retry cannot reuse the failed group anchor");
 
     native::pass_resolution_mode[0] = 0;
-    native::detail_stability = 2;
+    native::look_accumulation_mode = 1;
+    native::look_accumulation_pre_sr = true;
     auto& tail_look = native::pass_look_result[0];
     tail_look.follow = false;
-    tail_look.detail_stability = 1;
+    tail_look.accumulation_mode = 0;
     constexpr std::array<uint32_t, 2> full_sizes{RENDER_SIZE, RENDER_SIZE};
     constexpr std::array<uint64_t, 4> cadence{2, 0, 2, 0};
     std::array<std::vector<uint8_t>, cadence.size()> full_reference;
@@ -833,7 +840,7 @@ int Run() {
       native::RecreateFeatures();
       warm_pair(&full_sizes);
       std::array<uint64_t, 2> generations{};
-      uint32_t look_written = render_slots[0].look_history.written;
+      uint32_t look_written = render_slots[0].look_history.state.timeline.written;
       for (uint32_t sample = 0; sample < cadence.size(); ++sample) {
         if (change_dormant_pass && sample == 1) {
           native::pass_transfer_strength[1] = 0.f;
@@ -841,7 +848,8 @@ int Run() {
           native::pass_resolution_mode[1] = 2;
           native::pass_resolution_scale[1] = .75f;
           native::pass_look_result[1].follow = false;
-          native::pass_look_result[1].detail_stability = 2;
+          native::pass_look_result[1].accumulation_mode = 1;
+          native::pass_look_result[1].accumulation_pre_sr = true;
         }
         const auto stabilized = native::look_stability_passes.load();
         auto result = render_frame("full-grid head Look", {.reset = (sample == 0 ? 1 : 0), .alpha_phase = sample},
@@ -870,11 +878,16 @@ int Run() {
           }
         }
         const auto& history = render_slots[0].look_history;
-        Check(render_slots[0].edit_reuse != render_slots[1].edit_reuse && history.valid && history.written != look_written
-                  && !render_slots[1].look_history.valid && render_slots[1].look_history.buffers[0] == nullptr
+        std::cout << "OBS Render head Look epoch=" << history.state.timeline.epoch
+                  << " observed=" << history.state.timeline.observation.source.sequence
+                  << " transported=" << history.state.timeline.spatial.source.sequence
+                  << " published=" << history.state.timeline.published
+                  << " last_model_reset=" << render_slots[0].model_reset << '\n';
+        Check(render_slots[0].edit_reuse != render_slots[1].edit_reuse && (history.state.timeline.published != 0) && history.state.timeline.written != look_written
+                  && (render_slots[1].look_history.state.timeline.published == 0) && render_slots[1].look_history.buffers[0] == nullptr
                   && native::look_stability_passes.load() == stabilized + 1 && render_slots[2].handle == nullptr,
               "only the enabled Render head Look advances, including on a zero-model frame");
-        look_written = history.written;
+        look_written = history.state.timeline.written;
         if (change_dormant_pass) {
           Check(result.sr_rgba == full_reference[sample], "dormant Pass 3 settings preserve every SR output byte");
         } else {
@@ -896,19 +909,22 @@ int Run() {
 
     {
       native::RecreateFeatures();
-      tail_look.detail_stability = 2;
+      tail_look.accumulation_mode = 1;
+      tail_look.accumulation_pre_sr = true;
       warm_pair(&full_sizes);
       render_frame("both-temporal-refresh", {.reset = 1}, 2, true);
       const std::array anchors{render_slots[0].edit_reuse, render_slots[1].edit_reuse};
       std::array<uint64_t, 2> generations{};
       std::array<uint32_t, 2> look_written{};
+      std::array<uint64_t, 2> look_observed{};
       for (size_t pass = 0; pass < anchors.size(); ++pass) {
         const auto& slot = render_slots[pass];
         Check(render_calls[pass].handle == slot.handle && anchors[pass] != nullptr
-                  && anchors[pass]->valid && slot.look_history.valid,
+                  && anchors[pass]->valid && (slot.look_history.state.timeline.published != 0),
               "each temporal Render layer owns its edit anchor and Look history");
         generations[pass] = anchors[pass]->anchor_generation;
-        look_written[pass] = slot.look_history.written;
+        look_written[pass] = slot.look_history.state.timeline.written;
+        look_observed[pass] = slot.look_history.state.timeline.observation.source.sequence;
       }
       const auto stabilized = native::look_stability_passes.load();
       render_frame("both-temporal-reuse", {}, 0, true);
@@ -916,37 +932,37 @@ int Run() {
         const auto& slot = render_slots[pass];
         Check(slot.edit_reuse == anchors[pass] && anchors[pass]->anchor_generation == generations[pass]
                   && anchors[pass]->valid && anchors[pass]->reused
-                  && slot.look_history.valid && slot.look_history.written != look_written[pass],
-              "temporal Render reuse advances each Look history with its own retained edit anchor");
+                  && slot.look_history.state.timeline.published != 0
+                  && slot.look_history.state.timeline.written != look_written[pass]
+                  && slot.look_history.state.timeline.observation.source.sequence == look_observed[pass]
+                  && slot.look_history.state.timeline.spatial.source.sequence == look_observed[pass] + 1,
+              "temporal Render reuse transports each history and preserves its own edit anchor and observation clock");
         std::cout << "OBS Render both-temporal pass=" << pass + 1 << " anchor_generation="
                   << generations[pass] << '/' << anchors[pass]->anchor_generation
-                  << " history_written=" << look_written[pass] << '/' << slot.look_history.written << '\n';
+                  << " history_written=" << look_written[pass] << '/' << slot.look_history.state.timeline.written << '\n';
       }
       Check(native::look_stability_passes.load() == stabilized + 2,
             "zero-model Render reuse executes both enabled temporal Look histories");
       std::cout << "PASS Render both-temporal Look reuse: model_calls=2/0, "
                    "both anchor generations unchanged, both Look histories advanced; evidence=WARP+MOCK\n";
-      tail_look.detail_stability = 1;
+      tail_look.accumulation_mode = 0;
     }
 
     native::look_upsample = addon::look::kUpsampleClassic;
     native::pass_resolution_mode[0] = 2;
     const std::array split_sizes{pass_sizes, std::array<uint32_t, 2>{12, RENDER_SIZE}};
-    constexpr std::array<std::array<uint16_t, 2>, 3> split_stamps{{
-        {0x3900, 0x3b00}, {0x3a00, 0x3b00}, {0x3a00, 0x38c0}}};
-    struct SplitFrame {
-      std::array<std::vector<uint8_t>, 2> inputs;
-      std::vector<uint8_t> sr_rgba;
-    };
+    constexpr std::array<std::array<uint16_t, 2>, 4> split_stamps{{
+        {0x3900, 0x3b00}, {0x3a00, 0x3b00}, {0x3a00, 0x38c0}, {0x3a00, 0x38c0}}};
+    native::look_accumulation_pre_sr = true;
+    tail_look.accumulation_pre_sr = true;
     for (size_t temporal_pass = 0; temporal_pass < split_sizes.size(); ++temporal_pass) {
       const auto& sizes = split_sizes[temporal_pass];
       native::nr_resolution_scale = static_cast<float>(sizes[0]) / RENDER_SIZE;
       native::pass_resolution_scale[0] = static_cast<float>(sizes[1]) / RENDER_SIZE;
       std::cout << "OBS Render split grids=" << sizes[0] << '/' << sizes[1]
                 << " temporal_pass=" << temporal_pass + 1 << '\n';
-      native::detail_stability = (temporal_pass == 0 ? 2u : 1u);
-      tail_look.detail_stability = (temporal_pass == 1 ? 2u : 1u);
-      std::array<SplitFrame, split_stamps.size()> reference;
+      native::look_accumulation_mode = (temporal_pass == 0 ? 1u : 0u);
+      tail_look.accumulation_mode = (temporal_pass == 1 ? 1u : 0u);
       for (const bool x2 : {false, true}) {
         native::RecreateFeatures();
         native::edit_reuse_enabled = x2;
@@ -954,40 +970,50 @@ int Run() {
         warm_pair(&sizes);
         const auto refreshes = native::edit_reuse_refreshes.load();
         const auto reuses = native::edit_reuse_reuses.load();
-        uint32_t look_written = render_slots[temporal_pass].look_history.written;
+        const auto& history = render_slots[temporal_pass].look_history;
+        uint64_t observed = history.state.timeline.observation.source.sequence;
         for (uint32_t sample = 0; sample < split_stamps.size(); ++sample) {
           same_stage_resolution_cases::stamps = split_stamps[sample];
-          auto result = render_frame("split temporal", {.reset = (sample == 0 ? 1 : 0), .alpha_phase = sample}, 2, true);
-          Check(result.model_calls_before_sr == 2, "split Render gives original SR both layers on every frame");
-          for (size_t pass = 0; pass < sizes.size(); ++pass) {
-            const auto& call = render_calls[pass];
-            Check(call.handle == render_slots[pass].handle && call.preset == pass + 1
-                      && call.input.width == sizes[pass] && call.input.height == sizes[pass]
-                      && call.output.width == sizes[pass] && call.output.height == sizes[pass],
-                  "split Render evaluates A then B on their resolved working grids");
+          const bool refresh = !x2 || (sample % 2 == 0);
+          const auto result = render_frame("mixed grids", {.reset = (sample == 0 ? 1 : 0), .alpha_phase = sample},
+                                           refresh ? 2u : 0u, true);
+          Check(result.model_calls_before_sr == (refresh ? 2u : 0u) && !result.sr_rgba.empty(),
+                "split Render always supplies the complete current edit to the actual SR consumer");
+          if (refresh) {
+            for (size_t pass = 0; pass < sizes.size(); ++pass) {
+              const auto& call = render_calls[pass];
+              Check(call.handle == render_slots[pass].handle && call.preset == pass + 1
+                        && call.input.width == sizes[pass] && call.input.height == sizes[pass]
+                        && call.output.width == sizes[pass] && call.output.height == sizes[pass],
+                    "split Render evaluates A then B on their resolved working grids");
+            }
           }
-          const auto& history = render_slots[temporal_pass].look_history;
-          Check(history.valid && history.width == sizes[temporal_pass] && history.height == sizes[temporal_pass]
-                    && history.written != look_written && render_slots[1 - temporal_pass].look_history.buffers[0] == nullptr
-                    && render_slots[0].edit_reuse == nullptr && render_slots[1].edit_reuse == nullptr
-                    && native::edit_reuse_refreshes.load() == refreshes && native::edit_reuse_reuses.load() == reuses,
-                "split Render advances only the selected Look history without publishing an anchor");
-          look_written = history.written;
-          std::array inputs{render_calls[0].input.Pixels(), render_calls[1].input.Pixels()};
           if (x2) {
+            const auto& terminal = render_slots[0].edit_reuse;
             const auto& delivery = native::features.at(handle).edit_reuse_monitor[0];
-            Check(delivery.delivery == native::EditReuseDelivery::PER_FRAME && delivery.reason == native::EditReuseBlock::GEOMETRY,
-                  "split Render reports a geometry fallback with original per-frame delivery");
-            Check(inputs == reference[sample].inputs && result.sr_rgba == reference[sample].sr_rgba,
-                  "split Render x2 fallback matches both model inputs and full SR RGBA with x2 off");
+            Check(terminal != nullptr && terminal->valid && terminal->reused == !refresh
+                      && terminal->width == RENDER_SIZE && terminal->height == RENDER_SIZE
+                      && render_slots[1].edit_reuse == nullptr
+                      && native::edit_reuse_refreshes.load() == refreshes + sample / 2 + 1
+                      && native::edit_reuse_reuses.load() == reuses + (sample + 1) / 2,
+                  "split Render maintains one full-stage terminal cache with actual zero-Evaluate reuse");
+            Check((refresh || delivery.delivery == native::EditReuseDelivery::REUSED)
+                      && history.state.timeline.published == 0 && history.buffers[0] == nullptr
+                      && render_slots[1 - temporal_pass].look_history.buffers[0] == nullptr,
+                  "split Render suspends accumulation throughout both halves of the x2 cycle");
           } else {
-            reference[sample] = {.inputs = std::move(inputs), .sr_rgba = std::move(result.sr_rgba)};
+            Check(history.state.timeline.published != 0
+                      && history.width == sizes[temporal_pass] && history.height == sizes[temporal_pass]
+                      && history.state.timeline.observation.source.sequence == observed + 1
+                      && render_slots[1 - temporal_pass].look_history.buffers[0] == nullptr,
+                  "without x2 split Render observes every real selected Look on its working grid");
+            observed = history.state.timeline.observation.source.sequence;
           }
         }
       }
-      std::cout << "PASS Render split temporal Look x2 fallback: grids=" << sizes[0] << '/' << sizes[1]
+      std::cout << "PASS Render mixed grids: grids=" << sizes[0] << '/' << sizes[1]
                 << " temporal_pass=" << temporal_pass + 1
-                << ", both model inputs and full SR RGBA match x2 off; evidence=WARP+MOCK\n";
+                << ", terminal cadence=2/0/2/0, accumulation suspended; evidence=WARP+MOCK\n";
     }
 
     native::RecreateFeatures();
@@ -995,7 +1021,7 @@ int Run() {
     native::pass_resolution_mode[0] = 0;
     native::look_upsample = addon::look::kUpsampleAuto;
     native::pass_stage[0] = 2;
-    native::detail_stability = 1;
+    native::look_accumulation_mode = 0;
     tail_look.follow = true;
     same_stage_resolution_cases::stamps = split_stamps[0];
     native::gpu_timers_enabled = false;
@@ -1020,6 +1046,37 @@ int Run() {
               && render_calls[1].input.height == mixed_upscaled_grid.height,
           "x2 leaves the original mixed-stage working grids in effect");
     Check(native::edit_reuse_reuses.load() == mixed_reuses, "mixed-stage frames keep their per-frame cadence");
+
+    // Use the same real borrowed recording, SR surrogate, and final colour
+    // consumer as the mixed contrast above. Only the Render edit changes.
+    native::edit_reuse_enabled = false;
+    native::kLookResult[0].mode.Store(1.f);
+    native::kLookResult[0].strength.Store(.55f);
+    tail_look.follow = false;
+    tail_look.mode = false;
+    tail_look.accumulation_mode = 1;
+    warm_pair();
+    render_frame("mixed accumulating", {}, 2, true);
+    auto& post_slot = native::features.at(handle).slots[0];
+    const auto& post_history = post_slot.look_history.state.timeline;
+    const auto old_edit = post_history.layout.edit_definition;
+    const auto old_epoch = post_history.epoch;
+    const auto old_observation = post_history.observation.source.sequence;
+    const auto post_handle = post_slot.handle;
+    Check(post_history.published != 0 && old_observation != 0,
+          "the complete Render-to-SR-to-Upscaled recording publishes real downstream edit history");
+    render_frame("mixed stable edit definition", {}, 2, true);
+    Check(post_history.epoch == old_epoch && post_history.layout.edit_definition == old_edit
+              && post_history.observation.source.sequence == old_observation + 1,
+          "steady mixed stages keep their complete edit definition");
+    native::kLookResult[0].strength.Store(.75f);
+    render_frame("mixed changed predecessor edit", {}, 2, true);
+    Check(post_history.epoch > old_epoch && post_history.layout.edit_definition != old_edit
+              && post_history.published != 0 && post_history.observation.source.sequence == old_observation + 2
+              && post_slot.handle == post_handle && render_calls[1].reset == 0,
+          "a changed Render edit seeds downstream Look without changing its model or reusing an old observation");
+    std::cout << "PASS mixed Look upstream edit identity: downstream reseed without model Reset\n";
+
     std::cout << "PASS two-Pass Render x2 evidence=WARP+MOCK cadence=2/0/2/0, working grids=16x16/12x12, "
                  "terminal GPU pixels, temporal layer history, tail and original SR failure recovery\n";
 

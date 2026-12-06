@@ -29,7 +29,7 @@
   runtime::nr_follow_input_res = false;
   runtime::nr_resolution_scale = .67f;
   runtime::look_mode = false;
-  runtime::kLookResult[0].detail_stability.Store(0.f);
+  runtime::kLookResult[0].accumulation_mode.Store(1.f);
   panel_height = 900.f;
   font_size = 18.f;
   for (unsigned pass = 0; pass < 3; ++pass) {
@@ -230,7 +230,7 @@
 
   runtime::kModelSteering[1].local_tone.Store(.625f);
   runtime::kLookResult[1].halo.Store(.7f);
-  runtime::kLookResult[1].detail_stability.Store(2.f);
+  runtime::kLookResult[1].accumulation_mode.Store(2.f);
   frame();
   click(switch_for_label("Same as pass 1"));
   check(runtime::pass_follow[0].load() && !has_text("Local tone") && has_text(ui::text::kStyleFollows),
@@ -257,10 +257,10 @@
   reveal_result();
   click(switch_for_label(ui::text::kInheritResult));
   check(runtime::pass_look_result[0].follow.load() && has_text(ui::text::kInheritedResult)
-            && !has_text("Adjust NR's look") && !has_text("Detail stability"),
+            && !has_text("Adjust NR's look") && !has_text("Response time"),
         "r7 result inheritance shows its own Pass 1 summary and hides independent result controls");
   check(!runtime::pass_follow[0].load() && runtime::kLookResult[1].halo.Get() == .7f
-            && runtime::kLookResult[1].detail_stability.Get() == 2.f,
+            && runtime::kLookResult[1].accumulation_mode.Get() == 2.f,
         "r7 result inheritance preserves independent appearance and stored result values");
   reveal_result();
   click(switch_for_label(ui::text::kInheritResult));
@@ -268,25 +268,26 @@
   ImGui::SetScrollY(settings_window(), settings_window()->ScrollMax.y);
   frame(); frame();
   check(!runtime::pass_look_result[0].follow.load() && !runtime::pass_look_result[0].mode.load()
-            && has_text("Detail stability"),
-        "r7 detail stability remains inspectable while result adjustment is off");
-  check(!find("Always").disabled, "r7 independent detail stability remains editable with result shaping off");
+            && has_text("NR temporal stabilization"),
+        "temporal stability remains inspectable while result adjustment is off");
+  check(!find("Optical flow accumulation+").disabled,
+        "independent temporal stability remains editable with result shaping off");
   const auto generation = runtime::configuration_generation.load();
-  click(find("Always"));
-  check(runtime::kLookResult[1].detail_stability.Get() == 2.f && runtime::kLookResult[0].detail_stability.Get() != 2.f,
-        "r7 result stability choice belongs to the selected independent pass");
+  click(find("Optical flow accumulation+"));
+  check(runtime::kLookResult[1].accumulation_mode.Get() == 2.f && runtime::kLookResult[0].accumulation_mode.Get() != 2.f,
+        "the temporal stability choice belongs to the selected independent pass");
   Item stability_off;
   for (const auto& [id, item] : items) {
-    if (item.label == "Off" && std::abs(item.rect.Min.y - find("Always").rect.Min.y) < 1.f) {
+    if (item.label == "Off" && std::abs(item.rect.Min.y - find("Optical flow accumulation+").rect.Min.y) < 1.f) {
       stability_off = item;
       break;
     }
   }
-  check(stability_off.id != 0, "r7 stability Off is resolved in its own row instead of the Stabilize row");
+  check(stability_off.id != 0, "Off belongs to the single temporal stability row");
   click(stability_off);
-  check(runtime::kLookResult[1].detail_stability.Get() == 1.f
+  check(runtime::kLookResult[1].accumulation_mode.Get() == 0.f
             && runtime::configuration_generation.load() == generation && !runtime::pass_look_result[0].mode.load(),
-        "r7 independent detail stability does not enable result shaping or recreate the NR configuration");
+        "independent temporal stability changes neither spatial Look nor the NR configuration generation");
 
   runtime::stack_passes = 2;
   runtime::ui_selected_pass = 0;

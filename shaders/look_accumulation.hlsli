@@ -21,6 +21,11 @@ float3 CompressTemporalGuide(float3 source, float reference_white) {
   return relative / (1.0 + abs(relative));
 }
 
+uint AccumulationTileAddress(uint2 extent, uint2 tile, uint stride) {
+  const uint columns = (extent.x + 15u) / 16u;
+  return extent.x * extent.y * stride + 4u * (tile.y * columns + tile.x);
+}
+
 // Keep the signed matching guide and transport's nonnegative mean separate,
 // even though both can consume the same texel load.
 void AddTemporalFootprintTap(float3 texel, float tap_weight, inout float3 signed_sum,

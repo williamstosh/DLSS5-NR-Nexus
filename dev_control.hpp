@@ -16,6 +16,7 @@ inline bool Allowed(std::string_view key) {
       kSetMissingDepthPolicy.key, kSetAmdFlowRefinement.key, kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
       "NRAdaptiveEnabled", "NRAdaptiveTargetFPS", "NRAdaptiveMinScale", "NRAdaptiveLevelCount", "NRAdaptiveLimitedResidency",
       presets::ADAPTIVE_RESOURCE_STRATEGY_KEY,
+      kSetLookAccumulationMode.key, kSetLookAccumulationMs.key, kSetLookAccumulationPreSR.key,
       "NRControlMaskEnabled",
       "NRControlMaskMode", "NRControlMaskBlendMode", "NRControlMaskRed", "NRControlMaskGreen",
       "NRControlMaskBlue", "NRControlMaskDepthNear", "NRControlMaskDepthFar",
@@ -26,13 +27,20 @@ inline bool Allowed(std::string_view key) {
       "Stage", "ResolutionMode", "ResolutionScale", "ControlMaskFollowPass1", "ControlMaskMode",
       "ControlMaskBlendMode", "ControlMaskRed", "ControlMaskGreen", "ControlMaskBlue",
       "ControlMaskDepthNear", "ControlMaskDepthFar", "ControlMaskMotionEnabled",
-      "ControlMaskMotionStart", "ControlMaskMotionEnd"};
+      "ControlMaskMotionStart", "ControlMaskMotionEnd",
+      "LookFollowPass1", "EditAccumulationMode", "EditAccumulationMs", "EditAccumulationPreSR"};
   return std::find(std::begin(suffixes), std::end(suffixes), key.substr(7)) != std::end(suffixes);
 }
 
 inline bool IsReceiptOnlySetting(std::string_view key) noexcept {
-  return key == kSetMissingDepthPolicy.key || key == kSetAmdFlowRefinement.key
-      || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key;
+  if (key == kSetMissingDepthPolicy.key || key == kSetAmdFlowRefinement.key
+      || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key) return true;
+  // A mode switch reports its applied value without expanding every FG
+  // trace status and its cached receipt with all four passes' settings.
+  if (key.starts_with("NRPass") && key.size() > 7 && key.substr(7) == "LookFollowPass1") return true;
+  return std::ranges::any_of(look::kAccumulationKeys, [key](const auto& fields) {
+    return key == fields.mode || key == fields.time || key == fields.pre_sr;
+  });
 }
 
 inline Json Identity() {
@@ -108,7 +116,8 @@ inline Json Snapshot() {
       for (const auto& pass : latest->passes) {
         if (pass.id >= kMaxNrPasses || pass.state != gpu_timers::SampleState::VALID) continue;
         completed_passes.push_back({{"pass", pass.id + 1}, {"width", pass.width}, {"height", pass.height},
-            {"model_request", pass.model}, {"internal_model", nullptr}});
+            {"model_request", pass.model}, {"internal_model", nullptr},
+            {"look_us", pass.look_measured ? Json(pass.look_us) : Json(nullptr)}, {"resolve_us", pass.resolve_us}});
       }
       completion = {{"current", true}, {"sequence", latest->sequence}, {"recorded_ns", latest->recorded_ns},
           {"completed_ns", latest->measured_ns}, {"width", latest->width}, {"height", latest->height},

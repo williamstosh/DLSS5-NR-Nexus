@@ -31,6 +31,7 @@ struct Slot {
   present_frame_policy::Frame base_frame;
   present_frame_policy::GroupResult base_frame_group;
   AdaptiveDelivery adaptive_delivery;
+  std::array<std::shared_ptr<look::ColorDelivery>, 2> look_deliveries;
   std::pair<uint64_t, uint64_t> adaptive_recording{};
   ID3D12CommandAllocator* allocator = nullptr;
   ID3D12GraphicsCommandList* list = nullptr;
@@ -91,6 +92,7 @@ struct Stream {
   std::shared_ptr<adaptive_resolution::Session> adaptive_session;
   adaptive_resolution::Frame adaptive_frame;
   AdaptiveDelivery pending_xefg_delivery;
+  std::array<std::shared_ptr<look::ColorDelivery>, 2> pending_xefg_look;
   output_framerate::OutputIdentity xefg_delivery_output;
   bool awaiting_xefg_delivery = false;
   output_framerate::OutputIdentity warm_color_owner;
@@ -271,6 +273,7 @@ inline void Invalidate(Stream* stream) {
   stream->base_frame_clock.complete = false;
   stream->adaptive_role_unavailable = false;
   stream->native_edit_history = false;
+  if (stream->cached != nullptr) stream->cached->look_deliveries = {};
   stream->cached = nullptr;
   stream->native_pair_producer_marker = nullptr;
   stream->native_pair_recording_status.reset();
@@ -654,6 +657,7 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
   *output_ready = false;
   *recordings = {};
   slot->adaptive_delivery = {};
+  slot->look_deliveries = {};
   slot->adaptive_recording = {};
   slot->color_inputs_prepared = false;
   slot->pipeline_pending = false;
@@ -1161,6 +1165,15 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
     role.parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, warm_neutral ? 0.f : input.jitter_y);
     PresentTarget target = base;
     target.base_frame = base_frame;
+    target.guide_mode = guide_mode;
+    target.look_native_motion = use_app_motion && !warm_neutral && input.motion == motion;
+    if (target.look_native_motion) {
+      target.temporal_native_jitter_uv = (input.position_jitter_known
+          ? std::optional{std::array{input.jitter_x / static_cast<float>(input.guide_width),
+                                   input.jitter_y / static_cast<float>(input.guide_height)}}
+          : std::nullopt);
+      target.look_native_jitter_unknown = !input.position_jitter_known;
+    }
     target.synthetic_depth_inverted = synthetic_depth_inverted;
     if (native_depth_plane) {
       target.depth_matches_color = false;
@@ -1666,6 +1679,11 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
   *output_ready = true;
   slot->base_frame = base_frame;
   slot->base_frame_group = group_result;
+  if (group_result.complete) {
+    for (uint32_t i = 0; i < recordings->size(); ++i) {
+      if ((model_roles & (1u << i)) != 0) slot->look_deliveries[i] = (*recordings)[i].look_delivery;
+    }
+  }
   return fg::Result::PREPARED;
 }
 
@@ -1705,6 +1723,10 @@ inline void OnXeFGPresentDelivery(const fg::FrameInput& input, bool succeeded) n
     const auto delivery = std::exchange(stream.pending_xefg_delivery, {});
     auto monitor_delivery = std::exchange(stream.pending_monitor_delivery, {});
     const auto monitor_fence_value = std::exchange(stream.pending_monitor_fence_value, 0);
+    for (const auto& claim : std::exchange(stream.pending_xefg_look, {})) {
+      if (claim != nullptr) claim->Resolve(succeeded && monitor_fence_value != 0
+          && monitor_delivery.output == input.output && stream.base_frame_clock.complete);
+    }
     if (succeeded && monitor_fence_value != 0 && monitor_delivery.output == input.output && stream.base_frame_clock.complete
         && monitor_delivery.frame.sequence == input.application_frame) {
       const auto& prior = stream.monitor_delivery;
@@ -1995,6 +2017,7 @@ inline fg::Result Service(const fg::FrameInput& input) noexcept {
     stream.application_frame = input.application_frame;
     ResolveAdaptiveDelivery(stream.pending_xefg_delivery, false);
     stream.pending_xefg_delivery = {};
+    stream.pending_xefg_look = {};
     stream.awaiting_xefg_delivery = false;
     stream.result = fg::Result::NOT_SERVED;
     const uint64_t completed = stream.fence->GetCompletedValue();
@@ -2484,6 +2507,7 @@ inline fg::Result Service(const fg::FrameInput& input) noexcept {
         InvalidateWarmPresentColor(shared.owner);
       }
       ResolveAdaptiveDelivery(slot->adaptive_delivery, false);
+      slot->look_deliveries = {};
       slot->quarantined = true;
       if (slot->adaptive_delivery.frame.enabled) {
         stream.base_frame_clock.complete = false;
@@ -2499,6 +2523,7 @@ inline fg::Result Service(const fg::FrameInput& input) noexcept {
     stream.result = fg::Result::SUBMITTED;
     remember_shared();
     stream.pending_xefg_delivery = std::exchange(slot->adaptive_delivery, {});
+    stream.pending_xefg_look = std::exchange(slot->look_deliveries, {});
     present_frame_policy::Publish(&stream.base_frame_clock, slot->base_frame, true, slot->base_frame_group.complete);
     stream.pending_monitor_delivery = {.output = input.output, .configuration = configuration_generation.load(),
         .reset_epoch = history_reset_epoch.load(), .frame = slot->base_frame, .consumer = MonitorConsumer::XE_FG};
@@ -3711,6 +3736,7 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     input.reset = GetUInt(parameters, NVSDK_NGX_DLSSG_Parameter_Reset) != 0;
     input.jitter_x = (has_jitter_x ? jitter_x : 0.f);
     input.jitter_y = (has_jitter_y ? jitter_y : 0.f);
+    input.position_jitter_known = has_jitter_x && has_jitter_y;
     input.application_frame = ++stream.application_frame;
     diagnostic.reason = "private_surfaces_unavailable";
     if (!fg_service::PrepareSurfaces(&stream, slot, input, coupled_ui, ui_recomposition)) return nullptr;
@@ -3739,6 +3765,25 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     if (native_edit_source) {
       target.base_frame = native_base_frame;
     }
+    // x2's one-pass/coupling/motion-raster restrictions do not define the
+    // separate accumulation history. Use the same actual native frame
+    // sources, without changing cache or playback eligibility.
+    const auto look_settings = LookSettingsSnapshots(true);
+    const bool look_frame_proved = index == 1 && native_frame.available && no_game == 0 && !public_off
+        && pair_plan.At(stage_plan::Stage::PRESENT).count != 0 && finite_motion_parameters
+        && source_feature != created_feature_ids.end() && source_feature->second == NVSDK_NGX_Feature_FrameGeneration
+        && (nr_native_guides || native_depth_fallback)
+        && (!native_tag_frame || (claimed_tag_epoch != 0 && tagged_frame.epoch == claimed_tag_epoch
+            && tagged_frame.frame == tag_input_frame.frame && tagged_frame.generation == tag_input_frame.generation))
+        && std::ranges::any_of(look_settings, [](const look::Settings& settings) {
+          return settings.accumulation != look::AccumulationMode::OFF;
+        });
+    if (look_frame_proved) {
+      target.look_native_fg_frame = native_base_frame;
+      target.look_native_fg_frame.source = reinterpret_cast<uintptr_t>(owner->native_output_identity);
+      target.look_native_fg_frame.sequence = static_cast<uint64_t>(native_frame.frame) + 1;
+      target.look_native_fg_frame.reuse_edits = false;
+    }
     const auto result = fg_service::Record(&stream, slot, list, input, target,
                                           &output_ready, &recordings, parameters, ui_recomposition);
     diagnostic.recordings = recordings;
@@ -3748,16 +3793,19 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     if (!slot->pipeline_pending) {
       envelope.MarkInjectionCommandsRecorded();
     }
-    if (native_edit_source) {
+    if (native_edit_source || look_frame_proved) {
       const auto current_frame = (native_tag_frame
           ? native_tag_source::CurrentFrame(hudless, list, native_frame.epoch, &tagged_roles)
           : fg::native_options::CurrentPresentFrame(owner->native_output_identity, backbuffer));
       if (!current_frame.available || current_frame.epoch != native_frame.epoch
           || current_frame.generation != native_frame.generation || current_frame.frame != native_frame.frame
           || (native_tag_frame && output_framerate::NativeViewportOutput(current_frame.viewport) != tagged_output)) {
-        fg_service::Invalidate(&stream);
-        diagnostic.reason = "native_frame_changed_during_record";
-        return nullptr;
+        slot->look_deliveries = {};
+        if (native_edit_source) {
+          fg_service::Invalidate(&stream);
+          diagnostic.reason = "native_frame_changed_during_record";
+          return nullptr;
+        }
       }
     }
     if (protect_recording && (configuration != configuration_generation.load()
@@ -4042,6 +4090,17 @@ inline void RestoreNativePreFg(ID3D12GraphicsCommandList* list,
             .owner = owner, .route_id = owner->native_route_id,
             .backbuffer = stream.source_backbuffer, .marker = stream.cached->color[0], .serial = stream.native_serial,
             .guides_unavailable = native_sdk_present_input.guides_unavailable};
+      }
+    }
+  }
+  if (matched_replacement && !redelivery && stream.cached != nullptr) {
+    for (auto& claim : std::exchange(stream.cached->look_deliveries, {})) {
+      if (claim != nullptr && succeeded && restored && current_display && same_decision
+          && stream.cached->base_frame_group.complete
+          && (!proved_consumption || stream.base_frame_clock.complete)
+          && stream.native_configuration == configuration_generation.load()) {
+        const auto recording = borrowed ? bindings->recording : (list != nullptr ? submission::ObserveRecording(list) : nullptr);
+        StageBorrowedLookDelivery(recording, std::move(claim));
       }
     }
   }

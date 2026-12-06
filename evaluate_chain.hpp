@@ -52,6 +52,7 @@ struct StageSourceState {
   bool resolutions_frozen = false;
   bool render_attempted = false;
   bool render_complete = false;
+  uint64_t render_look_definition = 0;  // Actual upstream edit of this source call.
   bool present_predecessor_attempted = false;
   uint32_t game_wrappers = 0;
   // Mirrors share marks only within one real source call. Streamline may

@@ -1260,6 +1260,24 @@
             && !control::Snapshot()["edit_reuse"].contains("fg_consumer_capture"),
         "marker requests do not persist settings or enlarge the ordinary status body");
   }
+  {
+    const auto before = control::Snapshot();
+    const auto expected = runtime::preset_ui::ReadSetting("NREditAccumulationMode");
+    check(expected.is_number() && !before["settings"].contains("NREditAccumulationMode")
+            && control::Allowed("NRPass2EditAccumulationMode")
+            && control::Allowed("NRPass4LookFollowPass1") && !control::Allowed("NRLookStabilize"),
+        "DEV permits active accumulation settings through the production setting registry only");
+    for (const int mode : {0, 1, 2}) {
+      const auto receipt = set("NREditAccumulationMode", mode);
+      check(receipt["ok"] && receipt["state"]["settings"]["NREditAccumulationMode"] == mode
+              && static_cast<int>(runtime::LookSettingsSnapshot(true, false, 0, false).accumulation) == mode,
+          "DEV can apply each accumulation mode to the actual UI setting without Home");
+    }
+    check(!set("NREditAccumulationMode", 3)["ok"].get<bool>()
+            && runtime::preset_ui::ReadSetting("NREditAccumulationMode") == 2,
+        "out-of-range accumulation modes are rejected without changing production state");
+    check(set("NREditAccumulationMode", expected)["ok"], "restore the prior accumulation choice");
+  }
   Json receipt{{"scope", "CPU production configuration and status adapters with synthetic ReShade cache; no GPU, NGX or game"},
       {"checks", checks}, {"configuration_writes", configuration_writes}, {"final", control::Snapshot()}};
   std::ofstream("dev-control-runtime.json") << receipt.dump(2);

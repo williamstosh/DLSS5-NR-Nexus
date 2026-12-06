@@ -69,42 +69,26 @@ int main() {
       addon::RuntimeLock lock(native::runtime_mutex);
       native::queue_tracking_active = true;
       native::look_mode = false;
-      native::detail_stability = 0u;
+      using Mode = addon::look::AccumulationMode;
+      native::look_accumulation_mode = 1;
+      native::look_accumulation_pre_sr = false;
       native::pass_look_result[0].follow = true;
-      using Motion = addon::temporal_backend::MotionSourceDx12;
-      const auto snapshot = [](Motion source) {
-        return native::LookSettingsSnapshots(native::LookAutoDetailStability(source));
-      };
-      for (const auto source : {Motion::AMD_ESTIMATED, Motion::NV_ESTIMATED}) {
-        const auto estimated = snapshot(source);
-        Check(estimated[0].stabilize == 0 && estimated[1].stabilize == 0,
-              "estimated flow does not enable Auto detail stability for inherited passes");
-        native::detail_stability = 2;
-        Check(snapshot(source)[0].stabilize_detail, "Always still filters with estimated motion");
-        native::detail_stability = 1;
-        Check(snapshot(source)[0].stabilize == 0, "Off still disables automatic detail stability");
-        native::look_mode = true;
-        native::look_stabilize = 1;
-        native::look_stabilize_detail = true;
-        const auto manual = snapshot(source);
-        Check(manual[0].stabilize == 1 && manual[0].stabilize_detail && manual[0].stabilize_alpha == 0.f,
-              "manual Stabilize remains independent of the optical-flow default");
-        native::look_mode = false;
-        native::look_stabilize = 0;
-        native::look_stabilize_detail = false;
-        native::detail_stability = 0;
-      }
-      native::pass_look_result[0].follow = false;
-      native::pass_look_result[0].detail_stability = 2;
-      Check(snapshot(Motion::AMD_ESTIMATED)[1].stabilize_detail, "a pass can explicitly override Auto");
-      native::pass_look_result[0].follow = true;
-      native::pass_look_result[0].detail_stability = 0;
-      native::LookChain chain{.settings = snapshot(Motion::NATIVE)};
-      chain.wanted = native::LookSurfacesWanted(gpu.device.Get(), chain.settings[0], 8, 8, 8, 8);
-      Check(chain.wanted != 0 && chain.settings[0].stabilize == 2 && chain.settings[1].stabilize == 2,
-            "auto detail stability requests inherited Motion");
+      Check(native::LookSettingsSnapshots(false)[0].accumulation == Mode::OFF,
+            "Render does not inherit a post-SR opt-in");
+      auto& second = native::pass_look_result[0];
+      second.follow = false;
+      second.accumulation_mode = 2;
+      second.accumulation_pre_sr = true;
+      Check(native::LookSettingsSnapshots(false)[1].accumulation == Mode::OPTICAL_FLOW_PLUS,
+            "an independent pass can opt into Render without enabling spatial Look");
+      second.follow = true;
+      auto settings = native::LookSettingsSnapshots(true);
+      const auto wanted = native::LookSurfacesWanted(gpu.device.Get(), settings[0], 8, 8, 8, 8);
+      Check(wanted != 0 && settings[0].accumulation == Mode::OPTICAL_FLOW
+                && settings[1].accumulation == Mode::OPTICAL_FLOW,
+            "post-SR temporal processing requests the production Motion bindings with spatial Look off");
       auto* res = native::EnsureWorkset(gpu.device.Get(), nullptr, target.Get(), 8, 8, 8, 8,
-                                       DXGI_FORMAT_R8G8B8A8_UNORM, 0, 2, chain.wanted);
+                                       DXGI_FORMAT_R8G8B8A8_UNORM, 0, 2, wanted);
       Check(res != nullptr, "Look workset");
       submission::SetRecordingOwner(gpu.list.Get(), submission::RecordingOwner::kXeFg);
       native::TrackWorksetRecording(gpu.list.Get(), *res);
@@ -112,13 +96,26 @@ int main() {
       native::Transition(gpu.list.Get(), res->nr_output, res->nr_output_state, srv_state);
       native::Transition(gpu.list.Get(), res->original, res->original_state, srv_state);
       native::Transition(gpu.list.Get(), res->decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, srv_state);
-      std::array<native::NrFeatureSlot, 2> passes;
-      uint64_t sequence = 0;
+      // Each call keeps its own rejected candidate because this fixture tests
+      // real command-list motion leases, not acceptance by a colour consumer.
+      std::array<native::NrFeatureSlot, size + 3> passes;
+      native::FeatureState owner;
+      owner.source_generation = 1;
+      const auto* handle = reinterpret_cast<const NVSDK_NGX_Handle*>(&owner);
       const auto run = [&](uint32_t pass, uint32_t index) {
+        auto& slot = passes[owner.sr_sequence++];
         const native::EvaluationContract frame{
-            .motion = motion[index].Get(), .motion_width = 8, .motion_height = 8};
-        Check(native::RunLookStage(gpu.list.Get(), gpu.device.Get(), *res, passes[pass], pass, chain, frame,
-                                   ++sequence).shaped, "Look compose recorded");
+            .source_handle = handle, .motion = motion[index].Get(),
+            .input_width = 8, .input_height = 8, .motion_width = 8, .motion_height = 8, .has_jitter = true};
+        native::LookChain chain{.settings = settings, .wanted = wanted};
+        native::DescribeLookSource(&chain, &owner, gpu.device.Get(), handle, frame,
+            addon::stage_plan::Stage::UPSCALED, nullptr, nullptr, {0, 0, 8, 8}, 0, {}, false);
+        Check(native::PrepareLookOrder(&chain, &owner, gpu.device.Get(), gpu.list.Get(), true),
+              "fixture supplies an ordered native guide on its owned command list");
+        Check(native::RunLookStage(gpu.list.Get(), gpu.device.Get(), *res, slot, pass, chain, frame, 1).shaped,
+              "Look compose recorded");
+        Check(slot.look_history.state.timeline.published == 0,
+              "Compose does not publish when the fixture has no colour consumer");
       };
       for (uint32_t i = 0; i < size; ++i) run(0, i);
       auto* keys = res->look_motion_slots.get();
@@ -148,9 +145,9 @@ int main() {
       Check(SUCCEEDED(gpu.allocator->Reset()) && SUCCEEDED(gpu.list->Reset(gpu.allocator.Get(), nullptr)), "Look reset");
       submission::OnCommandListReset(gpu.list.Get());
 
-      native::look_mode = true;
-      native::look_stabilize = 2u;
-      chain.settings = native::LookSettingsSnapshots(false);
+      native::look_accumulation_mode = 2;
+      settings = native::LookSettingsSnapshots(true);
+      submission::SetRecordingOwner(gpu.list.Get(), submission::RecordingOwner::kXeFg);
       native::TrackWorksetRecording(gpu.list.Get(), *res);
       run(0, size);
       Check(res->motion_views[0] == motion[size].Get() && native::look_motion_ring_recycled.load() == 1

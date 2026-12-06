@@ -22,6 +22,7 @@
 #include "profile_templates.hpp"
 
 namespace {
+namespace look = renodx::addons::dlss5::look;
 namespace profiles = renodx::addons::dlss5::profiles;
 namespace presets = renodx::addons::dlss5::presets;
 namespace fs = std::filesystem;
@@ -35,9 +36,15 @@ void Check(bool condition, std::string_view message) {
 }
 
 bool Validate(std::string_view key, const Json& value) {
+  for (const auto& keys : look::kAccumulationKeys) {
+    if (key == keys.mode) return value.is_number_integer() && value >= 0 && value <= 2;
+    if (key == keys.time) return value.is_number() && value >= 10 && value <= 250;
+    if (key == keys.pre_sr || key == keys.result) return value.is_boolean();
+  }
   if (key == presets::ADAPTIVE_RESOURCE_STRATEGY_KEY) return value.is_number_integer() && value >= 0 && value <= 3;
   for (unsigned pass = 2; pass <= 4; ++pass) {
     const auto prefix = "NRPass" + std::to_string(pass);
+    if (key == prefix + "LookFollowPass1") return value.is_boolean();
     if (key == prefix + "ResolutionMode") return value.is_number_integer() && value >= 0 && value <= 2;
     if (key == prefix + "ResolutionScale") return value.is_number() && value >= 0.33f && value <= 1;
   }
@@ -84,6 +91,132 @@ void BadDocument(const fs::path& path, std::string_view text, const profiles::St
   Check(!profiles::Read(path, Validate, &output, &error), "Invalid manifest rejected on read");
   Check(!error.empty() && profiles::internal::Encode(output) == original, "Read failure preserves output");
   Reject(path, state, "Invalid existing manifest cannot be overwritten");
+}
+
+
+void CheckEditAccumulationMigration(const fs::path& root, const Json& current_defaults) {
+  const auto validate_legacy = [](std::string_view key, const Json& value) {
+    return Validate(key, value) || look::ValidateRetiredAccumulationKey(key, value);
+  };
+  Check(validate_legacy("NRLookStabilize", 1.0), "The old integer-typed JSON field accepted integral floating-point values");
+  Check(!validate_legacy("NRLookStabilize", 1.5) && !validate_legacy("NRLookStabilizeDetail", 1)
+            && !validate_legacy("NRLookStabilizeMs", 251.0),
+        "Legacy reads still reject fractional enums, numeric bools and out-of-range time");
+
+  auto defaults = current_defaults;
+  for (std::size_t pass = 0; pass < look::kAccumulationKeys.size(); ++pass) {
+    const auto& keys = look::kAccumulationKeys[pass];
+    defaults[keys.result] = false;
+    defaults[keys.mode] = 1u;
+    defaults[keys.time] = 80.f;
+    defaults[keys.pre_sr] = false;
+    for (const auto* key : {keys.mode, keys.time, keys.pre_sr}) {
+      const auto* rule = presets::FindRule(key);
+      Check(rule != nullptr && rule->pass == pass + 1
+                && rule->category == (pass == 0 ? presets::FieldRule::QUALITY : presets::FieldRule::MULTIPASS),
+            "New registrations retain the respective primary/dormant Pass scope");
+    }
+    for (const auto* old_key : {keys.old_manual, keys.old_time, keys.old_manual_detail, keys.old_detail}) {
+      Check(presets::FindRule(old_key) == nullptr, "Retired settings are read-only, outside the current allowlist");
+    }
+  }
+
+  auto empty = profiles::EmptyState("fresh-storage");
+  Check(!profiles::MigrateEditAccumulation(&empty, defaults, Validate)
+            && empty.slots[1].snapshot.empty() && empty.slots[1].overrides.empty()
+            && profiles::Resolve(1, empty.slots[1], defaults, Validate).at("NREditAccumulationMs") == 80.f,
+        "Unused first-install recipe keeps the current default without causing a write");
+
+  auto old = profiles::EmptyState("legacy-temporal-owner");
+  old.slots[0].template_version = 3;
+  old.slots[0].snapshot = {{"NRLookMode", false}, {"NRLookStabilize", 2u}, {"NRDetailStability", 0u},
+                           {"NRPass4LookMode", true}, {"NRPass4LookStabilize", 0u}, {"NRPass4DetailStability", 0u}};
+  old.slots[0].overrides = {
+      {"NRDetailStability", 1.0}, {"NRIntensity", .55}, {"NRPass4DetailStability", 1u}, {"NRPass4LookFollowPass1", true},
+      {"NRPass2LookMode", true}, {"NRPass2LookStabilize", 2u}, {"NRPass2LookStabilizeMs", 144.f},
+      {"NRPass2DetailStability", 1u}, {"NRPass3EditAccumulationMode", 2u}, {"NRPass3EditAccumulationMs", 70.f},
+      {"NRPass3EditAccumulationPreSR", false}};
+  old.slots[1].template_version = 2;
+  old.slots[1].overrides = {{"NRIntensity", .71}};  // sparse pre-feature recipe
+  old.slots[3].template_version = 3;
+  old.slots[3].populated = true;
+  old.slots[3].name = "Kept custom snapshot";
+  old.slots[3].snapshot = {{"NRLookMode", true}, {"NRLookStabilize", 1u}, {"NRLookStabilizeMs", 116.f},
+      {"NRLookStabilizeDetail", false}, {"NRDetailStability", 1u}, {"NRPass3LookMode", false},
+      {"NRPass3LookStabilize", 2u}, {"NRPass3DetailStability", 1u}, {"NRPass3LookFollowPass1", true}};
+  old.slots[3].overrides = {{"NRPass3LookStabilizeDetail", false}};
+  old.selected = "custom_slot_1";
+  old.last_applied = old.slots[3].snapshot;
+  old.last_applied["NRPass4DetailStability"] = 2u;  // what ran need not match a saved slot
+  old.last_applied["NRPass4EditAccumulationPreSR"] = false;
+
+  std::string error;
+  const auto path = root / L"old-temporal-slots.json";
+  Check(profiles::Write(path, &old, 0, validate_legacy, &error), error);
+  const auto original = Bytes(path);
+  profiles::State loaded;
+  Check(!profiles::Read(path, Validate, &loaded, &error), "Strict current profile reader does not accept retired keys");
+  Check(profiles::Read(path, validate_legacy, &loaded, &error)
+            && profiles::internal::Encode(loaded) == profiles::internal::Encode(old),
+        "All six slots, historical overrides and last_applied validate using the old field types");
+  Check(profiles::MigrateEditAccumulation(&loaded, defaults, Validate) && Bytes(path) == original,
+        "Reading and interpreting old intent does not rewrite the source file");
+  const auto resolved = profiles::Resolve(0, loaded.slots[0], defaults, Validate);
+  Check(resolved["NREditAccumulationMode"] == 0u && resolved["NREditAccumulationPreSR"] == false
+            && loaded.slots[0].overrides["NREditAccumulationMode"] == 0u,
+        "Official legacy Off wins over its default and a dormant manual Motion");
+  Check(resolved["NRPass2EditAccumulationMode"] == 1u && resolved["NRPass2EditAccumulationMs"] == 144.f
+            && resolved["NRPass2EditAccumulationPreSR"] == true && resolved["NRIntensity"] == .55,
+        "Official active manual overrode legacy Detail Off and preserves unrelated override");
+  Check(resolved["NRPass3EditAccumulationMode"] == 2u && resolved["NRPass3EditAccumulationMs"] == 70.f
+            && resolved["NRPass3EditAccumulationPreSR"] == false,
+        "Explicit new fields survive in a mixed old recipe");
+  Check(resolved["NRPass4EditAccumulationMode"] == 0u && resolved["NRPass4LookFollowPass1"] == true
+            && loaded.slots[0].snapshot == resolved,
+        "Dormant Pass 4 temporal choice survives inheritance and full template recomputation");
+  Check(loaded.slots[1].snapshot["NREditAccumulationMs"] == 103.f
+            && loaded.slots[1].overrides["NREditAccumulationMs"] == 103.f,
+        "A previously used sparse official template inherits the old Auto response");
+  Check(loaded.slots[3].snapshot["NREditAccumulationMode"] == 1u
+            && loaded.slots[3].snapshot["NREditAccumulationMs"] == 116.f
+            && loaded.slots[3].snapshot["NREditAccumulationPreSR"] == true
+            && loaded.slots[3].snapshot["NRPass3EditAccumulationMode"] == 0u,
+        "Old custom snapshot keeps new manual semantics and explicit dormant Off");
+  Check(loaded.selected == old.selected && loaded.last_applied["NRPass4EditAccumulationMode"] == 1u
+            && loaded.last_applied["NRPass4EditAccumulationPreSR"] == false
+            && loaded.last_applied["NRPass4EditAccumulationMs"] == 103.f
+            && !loaded.slots[3].snapshot.contains("NRPass4EditAccumulationMode"),
+        "Last applied is migrated independently, keeping explicit false and the selected ID");
+  auto illegal = loaded;
+  illegal.slots[0].snapshot["NRDetailStability"] = 0u;
+  Check(!profiles::Write(path, &illegal, loaded.revision, Validate, &error, validate_legacy) && Bytes(path) == original,
+        "The old read allowlist must not allow retired keys on a new write");
+  Check(!profiles::Write(path, &loaded, loaded.revision, Validate, &error) && Bytes(path) == original,
+        "Revision validation must explicitly recognize the legacy source");
+  Check(profiles::Write(path, &loaded, loaded.revision, Validate, &error, validate_legacy), error);
+  profiles::State reread;
+  Check(profiles::Read(path, Validate, &reread, &error)
+            && profiles::internal::Encode(loaded) == profiles::internal::Encode(reread),
+        "Only current keys are written and the selected association survives the real store round trip");
+  Check(!profiles::MigrateEditAccumulation(&reread, defaults, Validate)
+            && profiles::internal::Encode(loaded) == profiles::internal::Encode(reread),
+        "Reopening the migrated state is idempotent");
+
+  const auto shared_path = root / L"temporal-partial.nrnexus.json";
+  const presets::Document shared{.scope = presets::Scope::FULL, .settings = {
+      {"NRLookStabilizeMs", 126.f}, {"NRPass2LookStabilizeDetail", true},
+      {"NRPass3LookStabilize", 2u}, {"NRPass3LookStabilizeMs", 100.f},
+      {"NRPass4LookMode", false}, {"NRPass4DetailStability", 1u},
+      {"NRPass4EditAccumulationMode", 2u}, {"NRPass4EditAccumulationPreSR", false}}};
+  Check(presets::WriteFile(shared_path, shared, false, &error), error);
+  presets::Document imported;
+  Check(presets::ReadFile(shared_path, &imported, &error), error);
+  const auto bytes = Bytes(shared_path);
+  const auto unresolved = look::MigrateAccumulationSettings(&imported.settings, look::accumulation_migration::Input::PARTIAL);
+  Check(imported.settings == Json{{"NREditAccumulationMs", 126.f}, {"NRPass3EditAccumulationMs", 100.f},
+           {"NRPass4LookMode", false}, {"NRPass4EditAccumulationMode", 2u}, {"NRPass4EditAccumulationPreSR", false}}
+            && !unresolved[0] && !unresolved[1] && unresolved[2] && !unresolved[3] && Bytes(shared_path) == bytes,
+        "Partial preset converts explicit time, keeps ambiguous mode, ignores the old detail checkbox and retains new priorities");
 }
 
 }  // namespace
@@ -183,6 +316,7 @@ int wmain(int argc, wchar_t** argv) {
       defaults[prefix + "ResolutionMode"] = 0u;
       defaults[prefix + "ResolutionScale"] = 1.f;
     }
+    CheckEditAccumulationMigration(root, defaults);
     const auto defaults_before = defaults;
     auto nondefault_styles = defaults;
     nondefault_styles["NRStyle"] = 1u;
@@ -233,7 +367,7 @@ int wmain(int argc, wchar_t** argv) {
     override_slot.overrides.erase("NRIntensity");
     Check(profiles::Resolve(0, override_slot, updated_defaults, Validate)["NRIntensity"] == 0.6, "Missing override inherits new default");
     Check(profiles::Resolve(4, state.slots[4], updated_defaults, Validate) == state.slots[4].snapshot, "Custom snapshot remains independent");
-    Check(profiles::TEMPLATE_VERSION == 3 && profiles::DEVELOPMENT_CANDIDATE, "Independent candidate template version");
+    Check(profiles::TEMPLATE_VERSION == 4 && profiles::DEVELOPMENT_CANDIDATE, "Independent candidate template version");
     auto old_max = state.slots[2];
     old_max.template_version = 1;
     old_max.snapshot = {{"NRHookPoint", 2u}, {"NRPass2Preset", 2u}};

@@ -179,7 +179,7 @@ int Run() {
     native::feed_mode = 1;
     native::norm_governor = 0;
     native::look_mode = false;
-    native::detail_stability = 1;
+    native::look_accumulation_mode = 0;
     native::control_mask_enabled = false;
     native::use_auto_mask = false;
     native::cost_meter_enabled = false;
@@ -518,7 +518,7 @@ int Run() {
             const auto& anchor = slot.edit_reuse;
             const auto& delivered = stream.edit_reuse_monitor[0];
             Check(sdk_rgba == observed.pixels && observed.result == fg::Result::SUBMITTED && anchor != nullptr
-                      && anchor->valid && slot.nr_preset == 2 && !slot.look_history.valid
+                      && anchor->valid && slot.nr_preset == 2 && slot.look_history.state.timeline.published == 0
                       && !native::features.contains(stream.roles[1].Handle()),
                   "XeFG SDK sees the actual single edited BB on the PRESENT stage with Look disabled");
             Check(clock.claims == claims_prefix + index + 1 && clock.outputs == outputs_prefix + index + 1

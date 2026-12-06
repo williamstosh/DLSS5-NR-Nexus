@@ -245,7 +245,8 @@ inline bool Read(const std::filesystem::path& path, const Validator& validator, 
 }
 
 inline bool Write(const std::filesystem::path& path, State* state, std::uint64_t expected_revision,
-                  const Validator& validator, std::string* error = nullptr) {
+                  const Validator& validator, std::string* error = nullptr,
+                  const Validator& previous_validator = {}) {
   if (state == nullptr) return internal::Fail(error, "Missing profiles state.");
   try {
     if (!presets::internal::IsComponent(path.filename().native())) return internal::Fail(error, "Unsafe profiles filename.");
@@ -276,7 +277,9 @@ inline bool Write(const std::filesystem::path& path, State* state, std::uint64_t
       State current;
       if (!presets::internal::ReadTextFile(path, &existing_manifest, error)
           || !presets::ParseJson(existing_manifest, &current_manifest, error)
-          || !internal::Decode(current_manifest, validator, &current, error)) return false;
+          || !internal::Decode(current_manifest, previous_validator ? previous_validator : validator, &current, error)) {
+        return false;
+      }
       if (current.revision != expected_revision) return internal::Fail(error, "Profiles revision conflict; reload before saving.");
       if (current.owner != state->owner) return internal::Fail(error, "Profiles owner mismatch.");
     } else {

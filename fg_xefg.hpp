@@ -2529,6 +2529,8 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
     present.input.motion_scale_y = frame.constants.motion_scale_y;
     present.input.jitter_x = frame.constants.jitter_x;
     present.input.jitter_y = frame.constants.jitter_y;
+    present.input.position_jitter_known = frame.has_constants && std::isfinite(frame.constants.jitter_x)
+        && std::isfinite(frame.constants.jitter_y);
     present.input.frame_time_ms = frame.constants.frame_time_ms;
     present.input.reset = frame.constants.reset != 0;
   }

@@ -172,7 +172,7 @@ int Run(bool resolution_only = false, bool hardware = false, bool mixed_pair_onl
     native::nr_resolution_scale.store(1.f);
     native::codec_mode.store(0);
     native::look_mode.store(false);
-    native::detail_stability.store(1);
+    native::look_accumulation_mode.store(0);
     native::chained_temporal_history.store(true);
     native::transfer_strength.store(1.f);
     native::color_strength.store(1.f);
@@ -633,7 +633,6 @@ int Run(bool resolution_only = false, bool hardware = false, bool mixed_pair_onl
       native::local_tone_strength.store(0.125f);
       native::look_mode.store(true);
       native::look_strength.store(0.5f);
-      native::look_stabilize.store(0);
       native::transfer_strength.store(0.25f);
       native::color_strength.store(0.25f);
       for (uint32_t pass = 1; pass < 4; ++pass) {
@@ -646,8 +645,7 @@ int Run(bool resolution_only = false, bool hardware = false, bool mixed_pair_onl
         native::pass_look_result[pass - 1].follow.store(false);
         native::pass_look_result[pass - 1].mode.store(true);
         native::pass_look_result[pass - 1].strength.store(0.5f + 0.125f * pass);
-        native::pass_look_result[pass - 1].stabilize.store(0);
-        native::pass_look_result[pass - 1].detail_stability.store(1);
+        native::pass_look_result[pass - 1].accumulation_mode.store(0);
         native::pass_transfer_strength[pass - 1].store(0.25f * (pass + 1));
         native::pass_color_strength[pass - 1].store(0.25f * (pass + 1));
       }

@@ -94,7 +94,7 @@ int Run() {
     native::feed_mode = 1;
     native::norm_governor = 0;
     native::look_mode = false;
-    native::detail_stability = 1;
+    native::look_accumulation_mode = 0;
     native::control_mask_enabled = false;
     native::use_auto_mask = false;
     native::cost_meter_enabled = false;

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "codec_math.hlsli"
+#include "look_accumulation.hlsli"
 
 Texture2D<float4> Proxy : register(t0);
 Texture2D<float4> Neural : register(t1);
@@ -14,6 +15,10 @@ RWByteAddressBuffer Anchor : register(u1);
 RWByteAddressBuffer PreviousMotion : register(u2);  // float2 render-pixel displacement
 RWByteAddressBuffer Validity : register(u3);        // uint 0 invalid, 1 valid
 RWTexture2D<float2> ComposedMotion : register(u4);
+RWByteAddressBuffer History0 : register(u5);
+RWByteAddressBuffer History1 : register(u6);
+RWByteAddressBuffer History2 : register(u7);
+RWByteAddressBuffer History3 : register(u8);
 
 cbuffer ReuseConstants : register(b0) {
   uint2 Size;
@@ -26,6 +31,10 @@ cbuffer ReuseConstants : register(b0) {
   uint2 OutputSize;
   float2 AnchorRasterDelta;
   uint ColorDomain;
+  uint HistoryVersion0;
+  uint HistoryVersion1;
+  uint HistoryVersion2;
+  uint HistoryVersion3;
 };
 
 // Matches edit_reuse::ColorDomain.
@@ -34,6 +43,15 @@ static const uint kLayerProxy = 2u;
 static const float kEditFloor = 1.0 / 1024.0;
 static const float kReferenceFullConfidence = exp2(-0.125);  // max channel difference, in stops
 static const float kReferenceZeroConfidence = exp2(-0.375);
+
+void InvalidateAccumulationPixel(RWByteAddressBuffer history, uint expected, uint2 pixel) {
+  const uint owner_address = AccumulationTileAddress(Size, pixel / 16u, 12u);
+  [branch] if (expected == 0u) return;
+  if (history.Load(owner_address) == expected) {
+    uint old;
+    history.InterlockedAnd((pixel.y * Size.x + pixel.x) * 12u + 8u, ~kTemporalEditValid, old);
+  }
+}
 
 [numthreads(8, 8, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID) {
@@ -83,7 +101,17 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         valid = valid && Validity.Load((uint(taps[tap].y) * Size.x + uint(taps[tap].x)) * 4u) != 0u;
       }
     }
-    if (!valid) Target[pixel] = Original.Load(int3(pixel, 0));
+    if (!valid) {
+      Target[pixel] = Original.Load(int3(pixel, 0));
+      // Each existing layer selection can force the group to original. Clear
+      // the same pixel in every candidate, so a later refresh cannot restore
+      // an edit that the group actually declined. Old list replays own no
+      // bytes in a newer candidate.
+      InvalidateAccumulationPixel(History0, HistoryVersion0, pixel);
+      InvalidateAccumulationPixel(History1, HistoryVersion1, pixel);
+      InvalidateAccumulationPixel(History2, HistoryVersion2, pixel);
+      InvalidateAccumulationPixel(History3, HistoryVersion3, pixel);
+    }
     return;
   }
   // APPLY reads current Motion. It does not consume PreviousMotion until the next frame.

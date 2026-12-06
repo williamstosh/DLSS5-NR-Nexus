@@ -20,10 +20,10 @@ int main() {
   uint32_t cases = 0;
   uint32_t failures = 0;
   const auto check = [&](std::string_view name, std::span<const policy::Layer> layers, uint32_t encoding,
-                         Anchors anchors, Block reason = Block::NONE) {
+                         Anchors anchors, Block reason = Block::NONE, bool suspended = false) {
     ++cases;
     const auto decision = policy::DecideGroup(layers, encoding);
-    if (decision.anchors != anchors || decision.reason != reason) {
+    if (decision.anchors != anchors || decision.reason != reason || decision.suspend_accumulation != suspended) {
       ++failures;
       std::cerr << "FAIL edit reuse policy: " << name << '\n';
     }
@@ -39,8 +39,8 @@ int main() {
     check("one full temporal layer", std::span{layers}.first(2), 1, Anchors::PER_LAYER);
     for (uint32_t smaller_pass = 0; smaller_pass < 2; ++smaller_pass) {
       layers[smaller_pass].working_width = 12;
-      check("temporal Look and smaller grid anywhere in group", std::span{layers}.first(2), 1,
-            Anchors::NONE, Block::GEOMETRY);
+      check("mixed grid retains terminal reuse and suspends accumulation for the group", std::span{layers}.first(2), 1,
+            Anchors::TERMINAL, Block::NONE, true);
       layers[smaller_pass].working_width = 16;
     }
   }
@@ -48,7 +48,8 @@ int main() {
   layers[0].temporal_look = layers[1].temporal_look = true;
   check("both temporal layers", std::span{layers}.first(2), 1, Anchors::PER_LAYER);
   layers[1].working_height = 12;
-  check("height alone invalidates temporal group", std::span{layers}.first(2), 1, Anchors::NONE, Block::GEOMETRY);
+  check("a smaller height alone selects terminal reuse with accumulation suspended",
+        std::span{layers}.first(2), 1, Anchors::TERMINAL, Block::NONE, true);
   layers.fill(full_layer);
   layers[0].transfer_strength = 0.f;
   layers[1].color_strength = 0.f;

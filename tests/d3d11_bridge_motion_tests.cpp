@@ -658,7 +658,7 @@ int main(int argc, char** argv) {
     native::transfer_strength.store(1.f);
     native::color_strength.store(1.f);
     native::debug_bypass_host_look.store(true);
-    native::detail_stability.store(1);
+    native::look_accumulation_mode.store(0);
     native::look_mode.store(false);
     const auto make_texture = [&](UINT width, UINT height, DXGI_FORMAT format, UINT bind,
                                   const void* data, UINT pitch) {
@@ -1647,6 +1647,8 @@ int main(int argc, char** argv) {
       native::ngx_loader_staging.core_ready = true;
       native::PublishNgxLoaderSymbols();
       if (edit_reuse_production) {
+        native::look_accumulation_mode.store(1);
+        native::look_accumulation_pre_sr.store(false);
         native::feed_mode.store(1);
         native::norm_governor.store(0);
         native::use_auto_mask.store(false);
@@ -1861,6 +1863,7 @@ int main(int argc, char** argv) {
           uint64_t anchor_base = 0;
           std::vector<unsigned char> refresh_pixels;
           bool monitor_deliveries_match = true;
+          uint64_t observed_edit = 0;
           parameters.Set(NVSDK_NGX_Parameter_Reset, 1);
           for (uint32_t index = 0; index < 4; ++index) {
             if (index == 1) native::d3d12_swapchain_seen.store(true);
@@ -1882,7 +1885,17 @@ int main(int argc, char** argv) {
             const auto input_signals_before = native::bridge_signals.load();
             const auto pixels = expect_frame(refresh ? 1u : 0u, index == 0 ? 1 : 0);
             parameters.Set(NVSDK_NGX_Parameter_Reset, 0);
-            const auto& feature = native::features.at(handle);
+            auto& feature = native::features.at(handle);
+            auto& history = feature.slots[0].look_history.state;
+            history.Poll();
+            if (refresh) observed_edit = feature.sr_sequence;
+            const auto& observed = history.timeline;
+            Check(observed.published != 0 && observed.spatial.source.sequence == feature.sr_sequence
+                      && observed.observation.source.sequence == observed_edit
+                      && history.accepted_motion == renodx::addons::dlss5::look::AccumulationMotion::NATIVE,
+                "after actual D3D11 copy-back, refresh observes and reuse only transports the native-motion edit history");
+            std::cout << "OBS Bridge DLSS NR Look spatial=" << observed.spatial.source.sequence
+                      << " refresh=" << observed.observation.source.sequence << " publish=" << observed.published << '\n';
             const auto& anchor = feature.slots[0].edit_reuse;
             Check(anchor != nullptr && anchor->valid && anchor->source_sequence == feature.sr_sequence
                       && anchor->anchor_generation == previous_anchor + (refresh ? 1 : 0) && anchor->reused == !refresh,
@@ -4058,7 +4071,7 @@ int main(int argc, char** argv) {
           Check(!history_slot.pending_reset && history_slot.pending_reset_reasons == 0,
               "ordinary after has no pending reset before the busy gate");
           // Look is bypassed here; its valid bit is a CPU recovery sentinel.
-          history_slot.look_history.valid = true;
+          history_slot.look_history.state.timeline.published = 1;
           auto& busy_slot = native::bridge.ring[(native::bridge_submitted_value.load() + 1) % native::kBridgeRing];
           const auto old_value = busy_slot.value;
           busy_slot.value = native::bridge_submitted_value.load() + native::kBridgeRing;
@@ -4071,7 +4084,7 @@ int main(int argc, char** argv) {
           Check(!delivered_reset && model_calls == calls_before_busy,
               "the only source Reset frame is rejected before model evaluation when the ring is busy");
           Check(history_slot.pending_reset && (history_slot.pending_reset_reasons & native::kResetRecovery) != 0
-                    && !history_slot.look_history.valid,
+                    && history_slot.look_history.state.timeline.published == 0,
               "ordinary after refusal preserves a recovery reset and invalidates the Look history sentinel");
           Check(after_frame_reset() == 1 && (history_slot.model_reset_reasons & native::kResetRecovery) != 0,
               "the next source Reset=0 frame resets the model after the rejected Reset=1 frame");

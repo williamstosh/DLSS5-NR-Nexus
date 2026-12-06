@@ -11,6 +11,7 @@ struct DlaaLoaderContext {
 struct NativeWsiDevice {
   temporal::vulkan::DeviceDispatch dispatch;
   std::unordered_map<std::string_view, PFN_vkVoidFunction> other;
+  temporal::vulkan::BorrowedPrimaryQueues borrowed_primary;  // native_wsi_mutex
   DlaaLoaderContext sr_loader;
   std::atomic_bool sr_loader_ready{false};
   HMODULE sr_observed_since_creation = nullptr;
@@ -56,6 +57,7 @@ struct PendingDeviceCreation {
   bool timeline_available = false;
   bool maintenance5_enabled = false;
   std::unique_ptr<temporal::vulkan::DeviceCreation> native;
+  VkDevice native_device = VK_NULL_HANDLE;
 };
 inline thread_local PendingDeviceCreation* pending_device_creation = nullptr;
 
@@ -102,7 +104,11 @@ inline VkResult VKAPI_CALL HookedNextCreateDevice(VkPhysicalDevice physical, con
     pending->native.reset();
     return create(physical, info, allocator, output);
   }
-  return create(physical, &pending->native->info, allocator, output);
+  const auto result = create(physical, &pending->native->info, allocator, output);
+  if (result == VK_SUCCESS && output != nullptr) {
+    pending->native_device = *output;
+  }
+  return result;
 }
 
 struct TemporalVulkanServices {
@@ -154,6 +160,7 @@ inline std::vector<Barrier> TranslatePresentLayouts(uint32_t count, const Barrie
 
 struct PresentSubmitProof {
   VkCommandBuffer commands = VK_NULL_HANDLE;
+  VkQueue queue = VK_NULL_HANDLE;
   bool accepted = false;
 };
 inline thread_local PresentSubmitProof* present_submit_proof = nullptr;
@@ -224,7 +231,7 @@ struct GuideSubmissions {
     }
   }
   void Submitted(VkQueue queue, VkCommandBuffer command) {
-    if (present_submit_proof != nullptr && present_submit_proof->commands == command) {
+    if (present_submit_proof != nullptr && present_submit_proof->commands == command && (present_submit_proof->queue == VK_NULL_HANDLE || present_submit_proof->queue == queue)) {
       present_submit_proof->accepted = true;
     }
     if (pending.load(std::memory_order_acquire) == 0) return;
@@ -250,6 +257,102 @@ inline std::shared_ptr<NativeWsiDevice> NativeWsiDeviceFor(VkQueue queue) {
   std::shared_lock lock(native_wsi_mutex);
   const auto found = native_wsi_queues.find(queue);
   return (found != native_wsi_queues.end() ? found->second : nullptr);
+}
+
+// This identifies the only legal queue of a borrowed primary buffer's pool
+// family. It is not a submission receipt and does not replace a GPU barrier.
+inline VkQueue BorrowedPrimaryQueue(VkDevice device, VkCommandBuffer commands) {
+  std::shared_lock lock(native_wsi_mutex);
+  const auto owner = native_wsi_devices.find(device);
+  return (owner == native_wsi_devices.end() ? VK_NULL_HANDLE : owner->second->borrowed_primary.Queue(commands));
+}
+
+template <typename Function>
+inline Function CommandPoolEntry(const std::shared_ptr<NativeWsiDevice>& owner, const char* name, size_t slot) {
+  if (owner != nullptr) {
+    const auto entry = owner->other.find(name);
+    if (entry != owner->other.end()) return reinterpret_cast<Function>(entry->second);
+  }
+  return UnownedNativeEntry<Function>(name, slot);
+}
+
+inline void EndBorrowedPrimaryRecording(VkCommandBuffer commands) {
+  guide_submissions.Retire(commands);
+}
+
+template <size_t Slot>
+inline VkResult VKAPI_CALL HookedNativeCreateCommandPool(VkDevice device,
+    const VkCommandPoolCreateInfo* info, const VkAllocationCallbacks* allocator, VkCommandPool* pool) {
+  const auto owner = NativeWsiDeviceFor(device);
+  const auto create = CommandPoolEntry<PFN_vkCreateCommandPool>(owner, "vkCreateCommandPool", Slot);
+  if (create == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+  const auto result = create(device, info, allocator, pool);
+  if (result == VK_SUCCESS && owner != nullptr && info != nullptr && pool != nullptr) {
+    GuardHook([&] {
+      std::unique_lock lock(native_wsi_mutex);
+      owner->borrowed_primary.ObservePool(*pool, *info);
+    });
+  }
+  return result;
+}
+
+template <size_t Slot>
+inline VkResult VKAPI_CALL HookedNativeAllocateCommandBuffers(VkDevice device,
+    const VkCommandBufferAllocateInfo* info, VkCommandBuffer* commands) {
+  const auto owner = NativeWsiDeviceFor(device);
+  const auto allocate = CommandPoolEntry<PFN_vkAllocateCommandBuffers>(owner, "vkAllocateCommandBuffers", Slot);
+  if (allocate == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+  const auto result = allocate(device, info, commands);
+  if (result == VK_SUCCESS && owner != nullptr && info != nullptr && commands != nullptr) {
+    GuardHook([&] {
+      std::unique_lock lock(native_wsi_mutex);
+      owner->borrowed_primary.ObserveAllocation(*info, {commands, info->commandBufferCount});
+    });
+  }
+  return result;
+}
+
+template <size_t Slot>
+inline VkResult VKAPI_CALL HookedNativeResetCommandPool(VkDevice device, VkCommandPool pool,
+    VkCommandPoolResetFlags flags) {
+  const auto owner = NativeWsiDeviceFor(device);
+  const auto reset = CommandPoolEntry<PFN_vkResetCommandPool>(owner, "vkResetCommandPool", Slot);
+  if (reset == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+  const auto result = reset(device, pool, flags);
+  if (result == VK_SUCCESS && owner != nullptr) {
+    std::shared_lock lock(native_wsi_mutex);
+    owner->borrowed_primary.ResetPool(pool, EndBorrowedPrimaryRecording);
+  }
+  return result;
+}
+
+template <size_t Slot>
+inline void VKAPI_CALL HookedNativeFreeCommandBuffers(VkDevice device, VkCommandPool pool, uint32_t count,
+    const VkCommandBuffer* commands) {
+  const auto owner = NativeWsiDeviceFor(device);
+  const auto free = CommandPoolEntry<PFN_vkFreeCommandBuffers>(owner, "vkFreeCommandBuffers", Slot);
+  if (free == nullptr) return;
+  // Legal frees already require non-pending buffers. Remove the old
+  // recording before the driver can recycle its handle on another thread.
+  if (owner != nullptr && commands != nullptr) {
+    std::unique_lock lock(native_wsi_mutex);
+    owner->borrowed_primary.Free(pool, {commands, count}, EndBorrowedPrimaryRecording);
+  }
+  free(device, pool, count, commands);
+}
+
+template <size_t Slot>
+inline void VKAPI_CALL HookedNativeDestroyCommandPool(VkDevice device, VkCommandPool pool,
+    const VkAllocationCallbacks* allocator) {
+  const auto owner = NativeWsiDeviceFor(device);
+  const auto destroy = CommandPoolEntry<PFN_vkDestroyCommandPool>(owner, "vkDestroyCommandPool", Slot);
+  if (destroy == nullptr) return;
+  // Destroy implicitly frees the pool's non-pending buffers.
+  if (owner != nullptr && pool != VK_NULL_HANDLE) {
+    std::unique_lock lock(native_wsi_mutex);
+    owner->borrowed_primary.DestroyPool(pool, EndBorrowedPrimaryRecording);
+  }
+  destroy(device, pool, allocator);
 }
 
 inline void ForgetNativeDepthDevice(VkDevice device);
@@ -487,6 +590,7 @@ inline void VKAPI_CALL HookedNativeGetQueue(VkDevice device, uint32_t family, ui
   if (queue != nullptr && *queue != VK_NULL_HANDLE) {
     std::unique_lock lock(native_wsi_mutex);
     native_wsi_queues[*queue] = owner;
+    owner->borrowed_primary.ObserveQueue(family, index, 0, *queue);
   }
 }
 
@@ -505,6 +609,7 @@ inline void VKAPI_CALL HookedNativeGetQueue2(VkDevice device, const VkDeviceQueu
   if (queue != nullptr && *queue != VK_NULL_HANDLE) {
     std::unique_lock lock(native_wsi_mutex);
     native_wsi_queues[*queue] = owner;
+    owner->borrowed_primary.ObserveQueue(info->queueFamilyIndex, info->queueIndex, info->flags, *queue);
   }
 }
 
@@ -587,6 +692,26 @@ inline void* NativeWsiCallback(const char* name, size_t slot, std::index_sequenc
   }
   if (std::strcmp(name, "vkDestroyDevice") == 0) {
     const void* entries[]{reinterpret_cast<const void*>(&HookedNativeDestroyDevice<Slots>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkCreateCommandPool") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeCreateCommandPool<Slots>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkAllocateCommandBuffers") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeAllocateCommandBuffers<Slots>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkResetCommandPool") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeResetCommandPool<Slots>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkFreeCommandBuffers") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeFreeCommandBuffers<Slots>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkDestroyCommandPool") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeDestroyCommandPool<Slots>)...};
     return const_cast<void*>(entries[slot]);
   }
   if (std::strcmp(name, "vkCreateRenderPass") == 0) {

@@ -149,7 +149,7 @@ enum class Signal : std::uint8_t {
   kMotionChecked,      // DLSS evaluates whose motion vectors were looked for
   kMotionMissing,      // ... and were absent
   kMotionMisfit,       // after-path evaluates whose motion window overruns
-  kLookStabilized,     // Look passes with Stabilize on
+  kLookStabilized,     // NR passes that used an ordered temporal history
   kLookMotionWanted,   // ... set to Motion
   kLookMotionMissing,  // ... that ran without motion vectors
   kLookRestarts,       // Look history restarts
@@ -360,14 +360,11 @@ inline constexpr Row kRows[] = {
         .exit_s = 10,
         .tone = Tone::kWarn,
         .actor = Actor::kMod,
-        .title = "The motion stabilizer is running without motion vectors",
-        .body = "Stabilize is set to Motion, but on these frames it had no"
-                " motion vectors to follow, so it held edges in place while"
-                " the scene moved: moving edges can smear or shimmer.",
-        .fix = "Set Stabilize to Static in the Look section; it does not need"
-               " motion vectors.",
+        .title = "NR temporal stability is waiting for usable motion",
+        .body = "These frames used current-frame NR edits because matching motion was unavailable.",
+        .fix = "Use game motion or enable optical flow estimation where supported.",
         .fix2 = kModDefectFix,
-        .measure = "%.0f%% of stabilized frames ran without motion vectors",
+        .measure = "%.0f%% of NR passes used current-frame edits without temporal history",
         .measure_scale = 100,
     },
     {

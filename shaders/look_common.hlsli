@@ -82,14 +82,23 @@ PUSH_CONSTANTS(LookConstants) {
 static const uint kFlagBands = 1u << 0;
 static const uint kFlagTemporal = 1u << 1;
 static const uint kFlagMotion = 1u << 2;
-static const uint kFlagTemporalDetail = 1u << 3;
+static const uint kFlagAccumulationPlus = 1u << 3;
 static const uint kFlagTransport = 1u << 4;
 static const uint kFlagRefLinear = 1u << 5;
 static const uint kFlagHistoryValid = 1u << 6;
-static const uint kFlagRangeConfidence = 1u << 7;
+static const uint kFlagActualMask = 1u << 7;
 static const uint kFlagEstimatedConfidence = 1u << 8;
-static const uint kFlagSourceDetailHistory = 1u << 9;
+static const uint kFlagTransportOnly = 1u << 9;
+static const uint kFlagSpatialNeutral = 1u << 10;
 
+#ifdef NR_LOOK_COMPOSE
+#define MotionSampleBias asfloat(Size)
+#define MotionHistoryBias float2(asfloat(Mode), asfloat(Padding))
+#define HdrGuideWhite GfEps
+#define HistoryWeight Alpha
+#define HistoryWriteVersion Radius
+#define HistoryReadVersion MinRadius
+#endif
 static const float kRatioFloor = 1.0 / 1024.0;  // v6_resolve's N/P floor
 static const float3 kW = float3(0.212639, 0.715169, 0.072192);
 static const float kLog2Grey = -2.4739312;      // log2(0.18)
@@ -115,13 +124,12 @@ struct Edit {
   float t;    // floor trust
 };
 
-Edit ReadEdit(int2 pixel) {
+Edit DecodeEdit(float3 p, float3 n) {
   Edit x;
-  const float3 p = SrgbDecode(Proxy.Load(int3(pixel, 0)).rgb);
 #if defined(NR_EDIT_REUSE_CAPTURE)
   x.p = p;
 #endif
-  x.n = SrgbDecode(Neural.Load(int3(pixel, 0)).rgb);
+  x.n = n;
   x.lp = log2(max(p, kRatioFloor));
   x.e = log2(max(x.n, kRatioFloor)) - x.lp;
   x.a = dot(kW, x.e);
@@ -131,6 +139,9 @@ Edit ReadEdit(int2 pixel) {
   return x;
 }
 
+Edit ReadEdit(int2 pixel) {
+  return DecodeEdit(SrgbDecode(Proxy.Load(int3(pixel, 0)).rgb), SrgbDecode(Neural.Load(int3(pixel, 0)).rgb));
+}
 // Radial and tangential parts of the colour edit in the input's own
 // log-opponent direction o; s fades the split out near grey.
 void ColourSplit(float3 c, float3 lp, out float3 c_r, out float3 c_t, out float s) {
@@ -262,11 +273,4 @@ BandSplit BandCoefficients(int2 pixel) {
   s.peak = extrema.x;
   s.trough = -extrema.y;
   return s;
-}
-
-// History texel: (a_B, a_D, c.r, c.b), the input's I, and (v8) the mid
-// band a_M, as halves in three words - a_M rides the spare high half of the
-// input word, so the texel stays 12 bytes; c.g follows from dot(w, c) = 0.
-uint HistoryAddress(uint2 pixel) {
-  return (pixel.y * NrSize.x + pixel.x) * 12u;
 }

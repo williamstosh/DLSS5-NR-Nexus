@@ -676,7 +676,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       if (scenario.action == "r7-results") {
         runtime::kLookResult[scenario.selected_pass].halo.Store(.7f);
-        runtime::kLookResult[scenario.selected_pass].detail_stability.Store(2.f);
+        runtime::kLookResult[scenario.selected_pass].accumulation_mode.Store(2.f);
       }
     }
     if (scenario.action.starts_with("a-")) {
@@ -741,7 +741,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       runtime::nr_follow_input_res = false;
       runtime::nr_resolution_scale = 1.f;
       runtime::look_mode = false;
-      runtime::detail_stability = 1;
+      runtime::look_accumulation_mode = 0;
       runtime::control_mask_enabled = false;
       runtime::nr_adaptive_enabled = false;
       runtime::edit_reuse_enabled = false;

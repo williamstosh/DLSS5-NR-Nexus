@@ -33,7 +33,9 @@ uint64_t ApiHandle(T value) {
 
 class VulkanContext {
  public:
-  VulkanContext() { Initialize(); }
+  explicit VulkanContext(bool require_formatless_storage_read = false) {
+    Initialize(require_formatless_storage_read);
+  }
   VulkanContext(const VulkanContext&) = delete;
   VulkanContext& operator=(const VulkanContext&) = delete;
   ~VulkanContext() { Shutdown(); }
@@ -74,7 +76,7 @@ class VulkanContext {
   PFN_vkGetInstanceProcAddr get_instance_proc = nullptr;
   PFN_vkGetDeviceProcAddr get_device_proc = nullptr;
 
-  void Initialize() {
+  void Initialize(bool require_formatless_storage_read) {
     loader = LoadLibraryW(L"vulkan-1.dll");
     if (loader == nullptr) throw std::runtime_error("vulkan-1.dll unavailable");
     get_instance_proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
@@ -159,6 +161,12 @@ class VulkanContext {
       throw std::runtime_error("shaderStorageImageWriteWithoutFormat unavailable");
     }
     enabled_features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+    if (require_formatless_storage_read) {
+      if (supported.shaderStorageImageReadWithoutFormat != VK_TRUE) {
+        throw std::runtime_error("shaderStorageImageReadWithoutFormat unavailable");
+      }
+      enabled_features.shaderStorageImageReadWithoutFormat = VK_TRUE;
+    }
     const float priority = 1.f;
     VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     queue_info.queueFamilyIndex = queue_family;

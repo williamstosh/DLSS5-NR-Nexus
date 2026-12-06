@@ -5071,6 +5071,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     recording_target.nr_motion_source = MotionSource::UNAVAILABLE;  // The default is the neutral guide.
     if (motion != nullptr && guides != nullptr && motion == guides->motion) {
       recording_target.nr_motion_source = MotionSource::NATIVE;
+      recording_target.look_native_motion = identified_frame && !target.warm_neutral_guides;
     } else if (motion != nullptr && slot->temporal_output.motion_ready && motion == slot->temporal_output.motion) {
       recording_target.nr_motion_source = (used_motion_source != MotionSource::UNAVAILABLE
           ? std::optional{used_motion_source} : std::nullopt);
@@ -5303,6 +5304,10 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   handoff_capture.Submitted(native_queue, present_ring.fence, slot->value, signaled);
 #endif
   fg::xefg::ObserveOrdinaryPresentSubmission(write_access, submission_fact);
+  if (recording.look_delivery != nullptr) {
+    recording.look_delivery->Resolve(signaled && frame_ordered
+        && recording.output_ready && recording.group_complete);
+  }
   if (target.adaptive_output && signaled && (!identified_frame || frame_ordered)
       && recording.adaptive_delivery.complete && recording.output_ready && recording.group_complete) {
     ResolveAdaptiveDelivery(recording.adaptive_delivery, true);

@@ -23,6 +23,10 @@ namespace renodx::addons::dlss5::control_mask_execution {
 using Microsoft::WRL::ComPtr;
 using Forward = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 
+// A guarded consumer has a GPU one-write stamp for each history tile.
+// ControlMask's recurrent state keeps its existing stricter replay contract.
+enum class Replay { INVALIDATE, GUARDED };
+
 enum class ForwardKind { kOrdinaryBatch, kControlMaskBatch };
 
 enum class BeginResult {
@@ -58,6 +62,7 @@ struct Stream {
   uint64_t tail = 0;
   uint64_t next_signal = 0;
   bool poisoned = false;
+  Replay replay = Replay::INVALIDATE;
   bool history_invalidated = false;
   std::shared_ptr<submission::RecordingStatus> recording;
   bool recording_submitted = false;
@@ -109,9 +114,10 @@ inline uint64_t StrictIdentity(ID3D12CommandList* list, bool create) {
 }
 }  // namespace internal
 
-inline std::shared_ptr<Stream> CreateStream(ID3D12Device* device) {
+inline std::shared_ptr<Stream> CreateStream(ID3D12Device* device, Replay replay = Replay::INVALIDATE) {
   if (device == nullptr) return nullptr;
   auto stream = std::make_shared<Stream>();
+  stream->replay = replay;
   stream->device_identity = renodx::utils::directx::NativeIdentity(device);
   if (stream->device_identity == nullptr
       || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&stream->fence)))) return nullptr;
@@ -235,7 +241,7 @@ inline ExecutionResult ExecuteOrderedWithKind(ID3D12CommandQueue* queue, UINT co
     bool healthy = true;
     for (auto& binding : recording->bindings) {
       auto& stream = *binding.stream;
-      if (stream.recording != recording->status) {
+      if (stream.recording != recording->status && stream.replay == Replay::INVALIDATE) {
         ++result.recording_order_deviations;
         stream.history_invalidated = true;
       }

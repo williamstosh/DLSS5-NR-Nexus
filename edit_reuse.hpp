@@ -12,11 +12,13 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include <embed/shaders.h>
 
 #include "../../utils/directx.hpp"
+#include "edit_reuse_pipeline.hpp"
 #include "submission_tracker.hpp"
 
 namespace renodx::addons::dlss5::edit_reuse {
@@ -118,32 +120,23 @@ struct State {
 // texture tuple has five immutable phase slices. Inactive views are typed null
 // so one PSO's static resource declarations never bind conflicting SRV/UAV
 // states. A full in-flight heap ring declines reuse.
+struct AccumulationWrite {
+  ID3D12Resource* buffer = nullptr;
+  uint32_t version = 0;
+};
+
 inline bool Record(ID3D12Device* device, ID3D12GraphicsCommandList* list,
-                   State* state, const Inputs& inputs, Phase phase) {
+                   State* state, const Inputs& inputs, Phase phase,
+                   std::span<const AccumulationWrite> selection_history = {}) {
   if (device == nullptr || list == nullptr || state == nullptr
       || inputs.width == 0 || inputs.height == 0 || inputs.motion_width == 0 || inputs.motion_height == 0) return false;
   const uint32_t output_width = (inputs.output_width != 0 ? inputs.output_width : inputs.width);
   const uint32_t output_height = (inputs.output_height != 0 ? inputs.output_height : inputs.height);
+  if (!selection_history.empty() && (phase != Phase::SELECT_ORIGINAL
+      || inputs.width != output_width || inputs.height != output_height || selection_history.size() > 4u)) return false;
   if (state->root == nullptr) {
-    D3D12_DESCRIPTOR_RANGE ranges[3]{};
-    ranges[0] = {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = 5};
-    ranges[1] = {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV, .NumDescriptors = 1};
-    ranges[2] = {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV, .NumDescriptors = 1, .BaseShaderRegister = 4};
-    D3D12_ROOT_PARAMETER parameters[7]{};
-    for (uint32_t table = 0; table < 3; ++table) {
-      parameters[table].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-      parameters[table].DescriptorTable = {1, &ranges[table]};
-    }
-    for (uint32_t buffer = 0; buffer < 3; ++buffer) {
-      parameters[3 + buffer].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-      parameters[3 + buffer].Descriptor.ShaderRegister = 1 + buffer;
-    }
-    parameters[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    parameters[6].Constants = {0, 0, 17};
-    const D3D12_ROOT_SIGNATURE_DESC desc{.NumParameters = 7, .pParameters = parameters};
     Microsoft::WRL::ComPtr<ID3DBlob> serialized, errors;
-    if (FAILED(renodx::utils::directx::pD3D12SerializeRootSignature(
-            &desc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors))
+    if (FAILED(SerializeRootSignature(renodx::utils::directx::pD3D12SerializeRootSignature, &serialized, &errors))
         || FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
             IID_PPV_ARGS(&state->root)))) return false;
     const D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline_desc{
@@ -280,7 +273,7 @@ inline bool Record(ID3D12Device* device, ID3D12GraphicsCommandList* list,
   list->SetComputeRootUnorderedAccessView(3, state->anchor->GetGPUVirtualAddress());
   list->SetComputeRootUnorderedAccessView(4, state->previous_motion->GetGPUVirtualAddress());
   list->SetComputeRootUnorderedAccessView(5, state->validity->GetGPUVirtualAddress());
-  const std::array<uint32_t, 17> constants{inputs.width, inputs.height, inputs.motion_width, inputs.motion_height,
+  std::array<uint32_t, 21> constants{inputs.width, inputs.height, inputs.motion_width, inputs.motion_height,
       std::bit_cast<uint32_t>(inputs.motion_scale_x), std::bit_cast<uint32_t>(inputs.motion_scale_y),
       static_cast<uint32_t>(phase), inputs.color_uses_guide_raster ? 1u : 0u,
       std::bit_cast<uint32_t>(inputs.raster_offset_x), std::bit_cast<uint32_t>(inputs.raster_offset_y),
@@ -288,6 +281,15 @@ inline bool Record(ID3D12Device* device, ID3D12GraphicsCommandList* list,
       output_width, output_height,
       std::bit_cast<uint32_t>(inputs.anchor_raster_delta_x), std::bit_cast<uint32_t>(inputs.anchor_raster_delta_y),
       static_cast<uint32_t>(inputs.color_domain)};
+  for (uint32_t pass = 0; pass < 4; ++pass) {
+    auto* buffer = state->validity.Get();  // Unused root descriptors still need a valid binding.
+    if (pass < selection_history.size() && selection_history[pass].version != 0 && selection_history[pass].buffer != nullptr) {
+      buffer = selection_history[pass].buffer;
+      submission::TrackUse(list, buffer);
+      constants[17 + pass] = selection_history[pass].version;
+    }
+    list->SetComputeRootUnorderedAccessView(7 + pass, buffer->GetGPUVirtualAddress());
+  }
   list->SetComputeRoot32BitConstants(6, static_cast<UINT>(constants.size()), constants.data(), 0);
   const bool motion_phase = phase == Phase::MOTION || phase == Phase::SNAPSHOT_MOTION;
   const uint32_t dispatch_width = motion_phase ? inputs.motion_width

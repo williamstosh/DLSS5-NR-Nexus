@@ -303,7 +303,7 @@ int Run(ID3D11DeviceContext* context, const TextureFactory& texture) {
     Check(Read11(frame.Get(), stride) == source, "failed tail preserves original alias pixels");
     for (uint32_t pass = 0; pass < 2; ++pass) {
       const auto& slot = native::features.at(handle).slots[pass];
-      Check(slot.pending_reset && (slot.pending_reset_reasons & native::kResetRecovery) && !slot.look_history.valid,
+      Check(slot.pending_reset && (slot.pending_reset_reasons & native::kResetRecovery) && slot.look_history.state.timeline.published == 0,
           "failed Present pair marks both model slots Recovery and invalidates Look history");
     }
     // Recovery must recreate both slots after a partially recorded pair.

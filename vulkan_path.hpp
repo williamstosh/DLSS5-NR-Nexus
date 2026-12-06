@@ -42,6 +42,7 @@
 #include <vulkan/vk_layer.h>
 #include "../../utils/directx.hpp"
 #include "temporal/vk_device.hpp"
+#include "temporal/vk_borrowed_primary.hpp"
 #include "temporal/vk_completion.hpp"
 #include "temporal_vulkan_api.hpp"
 #include "temporal/vk_generator.hpp"
@@ -216,6 +217,7 @@ enum Surface : uint32_t {
   kBandMaxA,
   kBandMaxB,
   kLookScratch,
+  kLookTagScratch,
   kControlMask,
   kControlMaskDepthRange,
   kSurfaceCount,
@@ -248,17 +250,26 @@ inline uint64_t next_workset_use = 1;
 struct LookHistoryImage {
   reshade::api::resource image = {};
   reshade::api::resource_view view = {};
+  reshade::api::resource tags = {};
+  reshade::api::resource_view tag_view = {};
 };
+struct GuideSubmitProof;
+using LookUses = std::vector<std::shared_ptr<GuideSubmitProof>>;
+
 struct RetiredLookHistory {
   LookHistoryImage buffers[2];
-  uint64_t use_id = 0;
+  LookUses uses;
 };
 struct RetiredNrHandle {
   NVSDK_NGX_Handle* handle = nullptr;
   NVSDK_NGX_Parameter* parameters = nullptr;
   uint64_t use_id = 0;
 };
-using LookHistoryVk = BasicLookHistory<LookHistoryImage>;
+struct LookHistoryVk : BasicLookHistory<LookHistoryImage> {
+  VkQueue queue = VK_NULL_HANDLE;
+  std::shared_ptr<GuideSubmitProof> initializer;
+  LookUses uses;
+};
 
 // The game's Vulkan NGX features: feature id and create flags per handle,
 // and for a DLSS/DLSSD feature the NR state that rides its evaluates.
@@ -281,7 +292,8 @@ struct Feature {
   // wait until every command buffer that recorded them is reset or freed.
   LookHistoryVk look_history[kMaxNrPasses];
   std::vector<RetiredLookHistory> retired_history;
-  uint64_t look_history_use[kMaxNrPasses] = {};
+  std::shared_ptr<GuideSubmitProof> look_submit;
+  std::shared_ptr<look::ColorDelivery> look_delivery;
   // The stream's v6 state, as D3D12 keeps it per game feature: `ngx` carries
   // the feed decision (SelectFeed) and the governor's NormStream (ngx.norm);
   // `commit` is the stream's committed divisor texel, shared by all of its
@@ -770,6 +782,25 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   dispatch.get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(hook("vkGetDeviceQueue"));
   dispatch.get_queue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(hook("vkGetDeviceQueue2"));
   dispatch.destroy_device = reinterpret_cast<PFN_vkDestroyDevice>(hook("vkDestroyDevice"));
+  if (pending.native_device == *out) {
+    GuardHook([&] {
+      for (auto* node = static_cast<const VkBaseInStructure*>(creation.info.pNext); node != nullptr; node = node->pNext) {
+        if (node->sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO
+            && reinterpret_cast<const VkDeviceGroupDeviceCreateInfo*>(node)->physicalDeviceCount > 1) return;
+      }
+      bool complete = true;
+      for (const char* name : {"vkCreateCommandPool", "vkAllocateCommandBuffers", "vkResetCommandPool",
+                              "vkFreeCommandBuffers", "vkDestroyCommandPool"}) {
+        bool observed = false;
+        const auto entry = reinterpret_cast<void*>(device_proc(*out, name));
+        owner->other.emplace(name, reinterpret_cast<PFN_vkVoidFunction>(InstallNativeWsiEntry(name, entry, &observed)));
+        complete &= observed;
+      }
+      if (complete) {
+        owner->borrowed_primary.Capture(families, creation.queues);
+      }
+    });
+  }
   if (creation.present_index != UINT32_MAX) {
     for (const char* name : {
       "vkCreateRenderPass",
@@ -829,6 +860,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
       if (native_queue != VK_NULL_HANDLE) {
         std::unique_lock lock(native_wsi_mutex);
         native_wsi_queues[native_queue] = owner;
+        owner->borrowed_primary.ObserveQueue(queue.queueFamilyIndex, index, queue.flags, native_queue);
         if (queue.queueFamilyIndex == creation.game_family && index == 0) dispatch.game_queue = native_queue;
         if (present_queue) dispatch.present_queue = native_queue;
         if (acquire_queue) dispatch.acquire_queue = native_queue;
@@ -1843,6 +1875,24 @@ inline void DestroyLookHistoryImage(reshade::api::device* device,
     device->destroy_resource_view(image.view);
   if (image.image.handle != 0)
     device->destroy_resource(image.image);
+  if (image.tag_view.handle != 0)
+    device->destroy_resource_view(image.tag_view);
+  if (image.tags.handle != 0)
+    device->destroy_resource(image.tags);
+}
+
+inline bool HasRecordedLookUse(const LookUses& uses) {
+  return std::ranges::any_of(uses, [](const auto& use) {
+    return !use->recording_ended.load(std::memory_order_acquire);
+  });
+}
+
+inline void RetireLookHistory(Feature* feature, uint32_t pass) {
+  auto& history = feature->look_history[pass];
+  if (history.buffers[0].image.handle != 0) {
+    feature->retired_history.push_back({{history.buffers[0], history.buffers[1]}, std::move(history.uses)});
+  }
+  history = {};
 }
 
 // Keep the retired handle and its parameter block together until its last
@@ -1862,6 +1912,23 @@ inline void RetireNrHandle(Feature* feature, uint32_t pass) {
 // Caller holds runtime_mutex. A reset/freed command buffer cannot replay its
 // old recording, regardless of whether it executed. Until then even a
 // completed submission is still a live use.
+inline void DrainRetiredLookHistory(Feature* feature) {
+  if (workset_free_policy.load(std::memory_order_relaxed) != 0) return;
+  auto* device = feature->device;
+
+  for (auto it = feature->retired_history.begin();
+       it != feature->retired_history.end();) {
+    if (HasRecordedLookUse(it->uses)) {
+      ++it;
+      continue;
+    }
+    for (const LookHistoryImage& half : it->buffers) {
+      DestroyLookHistoryImage(device, half);
+    }
+    it = feature->retired_history.erase(it);
+  }
+}
+
 inline void DrainRetiredFeature(Feature* feature) {
   // Keep is the same retained-resource comparison on Vulkan as on D3D12:
   // completed recordings permit reuse, but frees wait for feature teardown.
@@ -1877,17 +1944,7 @@ inline void DrainRetiredFeature(Feature* feature) {
     DestroyWorkset(device, *it);
     it = feature->retired_worksets.erase(it);
   }
-  for (auto it = feature->retired_history.begin();
-       it != feature->retired_history.end();) {
-    if (!RecordedUseComplete(it->use_id)) {
-      ++it;
-      continue;
-    }
-    for (const LookHistoryImage& half : it->buffers) {
-      DestroyLookHistoryImage(device, half);
-    }
-    it = feature->retired_history.erase(it);
-  }
+  DrainRetiredLookHistory(feature);
   for (auto it = feature->retired_nr.begin();
        it != feature->retired_nr.end();) {
     if (!RecordedUseComplete(it->use_id)) {
@@ -1933,8 +1990,6 @@ inline void FreeFeatureNr(Feature* feature, bool release_nr = true) {
     }
   }
   feature->retired_history.clear();
-  for (uint64_t& id : feature->look_history_use)
-    id = 0;
   if (feature->commit_view.handle != 0)
     device->destroy_resource_view(feature->commit_view);
   if (feature->commit.handle != 0)
@@ -1973,12 +2028,10 @@ inline void DrainReleasedFeatures() {
                        live)
            || std::any_of(feature.retired_worksets.begin(),
                           feature.retired_worksets.end(), live)
-           || std::any_of(feature.retired_history.begin(),
-                          feature.retired_history.end(), live)
+           || std::ranges::any_of(feature.retired_history, [](const auto& history) { return HasRecordedLookUse(history.uses); })
            || std::any_of(feature.retired_nr.begin(), feature.retired_nr.end(),
                           live)
-           || std::any_of(std::begin(feature.look_history_use),
-                          std::end(feature.look_history_use), live_id)
+           || std::ranges::any_of(feature.look_history, [](const auto& history) { return HasRecordedLookUse(history.uses); })
            || std::any_of(std::begin(feature.nr_use), std::end(feature.nr_use),
                           live_id);
   };
@@ -2275,11 +2328,12 @@ inline bool EnsureCodec(reshade::api::device* device) {
       {12, 0, 0, 1, shader_stage::all_compute, 1, descriptor_type::shader_storage_buffer},
       {13, 0, 0, 1, shader_stage::all_compute, 1, descriptor_type::texture_unordered_access_view},
       {14, 0, 0, 2, shader_stage::all_compute, 1, descriptor_type::texture_unordered_access_view},
-      {16, 0, 0, 1, shader_stage::all_compute, 1, descriptor_type::texture_shader_resource_view},
+      {16, 0, 0, 2, shader_stage::all_compute, 1, descriptor_type::texture_shader_resource_view},
+      {18, 0, 0, 2, shader_stage::all_compute, 1, descriptor_type::texture_unordered_access_view},
   };
   pipeline_layout_param look_params[2];
   look_params[0].type = pipeline_layout_param_type::push_descriptors_with_ranges;
-  look_params[0].descriptor_table = {6, look_ranges};
+  look_params[0].descriptor_table = {static_cast<uint32_t>(std::size(look_ranges)), look_ranges};
   look_params[1] = constant_range{0, 0, 0, sizeof(look::Constants) / 4, shader_stage::all_compute};
   shader_desc band_shader = {__vk_look_band.data(), __vk_look_band.size(), "main"};
   shader_desc compose_shader = {__vk_look_compose.data(), __vk_look_compose.size(), "main"};
@@ -2546,6 +2600,11 @@ struct PresentGuideEvidence {
   Depth depth = Depth::UNAVAILABLE;
   ControlMaskDepthFrame depth_frame;
   ControlMaskDepthFrame accepted_depth_frame;
+  temporal_guides::Frame look_source;
+  VkQueue look_queue = VK_NULL_HANDLE;
+  VkImage look_motion = VK_NULL_HANDLE;
+  look::AccumulationMotion look_origin = look::AccumulationMotion::NONE;
+  std::shared_ptr<look::ColorDelivery>* look_delivery = nullptr;
 };
 
 inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
@@ -2556,6 +2615,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                                  PresentGuideEvidence present_guides = {},
                                  std::optional<temporal_backend::MotionSourceDx12> nr_motion_source = std::nullopt,
                                  bool* evaluated_model = nullptr) {
+  static_cast<void>(nr_motion_source);
   if (evaluated_model != nullptr) {
     *evaluated_model = false;
   }
@@ -2941,6 +3001,10 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         image_width = image_height = 1;
         image_format = format::r32g32b32a32_uint;
         break;
+      case kLookTagScratch:
+        image_width = image_height = 1;
+        image_format = format::r32_uint;
+        break;
       case kControlMask:
         image_format = format::r8g8b8a8_unorm;
         break;
@@ -3032,12 +3096,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   }
   workset->last_used = next_workset_use++;
   TrackRecordedUse(cmd, workset->use_id);
-  // The look stage (look_stage.hpp), as the D3D12 after path runs it: the
-  // same snapshot (Detail stability Auto engages here), and N' shaped only
-  // when a gain is off identity or a temporal filter runs.  NR runs 1:1 on
-  // Vulkan, so the transport never does.  Surfaces the look cannot have
-  // leave it off for the frame; NR runs on.
-  const auto result_settings = LookSettingsSnapshots(LookAutoDetailStability(nr_motion_source));
+  // Vulkan uses the shared edit Compose on its existing full-size grid.
+  const auto result_settings = LookSettingsSnapshots(true);
   if (edit_trace_enabled.load()) {
     static std::atomic_bool logged{false};
     if (!logged.exchange(true)) {
@@ -3054,7 +3114,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         && look::Dispatched(result_settings[pass], false) && ensure(kLookOutput)
         && (!result_bands[pass]
             || (ensure(kBandA) && ensure(kBandB) && ensure(kBandMaxA) && ensure(kBandMaxB)))
-        && ensure(kLookScratch);
+        && ensure(kLookScratch) && ensure(kLookTagScratch);
   }
 
   // 1. The DLSS output into `original`.  Every scratch image carries its
@@ -3336,6 +3396,63 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       && motion_info.SubresourceRange.layerCount == 1
       && motion_width != 0 && motion_height != 0 && !motion_window.outside
       && std::isfinite(mask_motion_scale_x) && std::isfinite(mask_motion_scale_y);
+  const bool temporal_look_requested = std::ranges::any_of(std::span{result_settings}.first(passes),
+      [](const look::Settings& settings) { return settings.accumulation != look::AccumulationMode::OFF; });
+  const VkQueue look_queue = (!temporal_look_requested ? VK_NULL_HANDLE
+      : input.vulkan_present_route ? present_guides.look_queue : BorrowedPrimaryQueue(device, command_buffer));
+  if (feature.look_submit != nullptr) {
+    const bool submitted = feature.look_submit->latest.load(std::memory_order_acquire) != 0;
+    if (submitted || feature.look_submit->recording_ended.load(std::memory_order_acquire)) {
+      feature.look_delivery->Resolve(submitted);
+      feature.look_delivery.reset();
+      feature.look_submit.reset();
+    }
+  }
+  temporal_guides::Frame look_source = present_guides.look_source;
+  look::AccumulationMotion look_origin = look::AccumulationMotion::NONE;
+  std::optional<std::array<float, 2>> look_jitter;
+  if (temporal_look_requested) {
+    if (input.vulkan_present_route) {
+      if (motion_info.Image == present_guides.look_motion) look_origin = present_guides.look_origin;
+      // vk_estimator has already converted imported native/ST optical flow to
+      // unjittered full-source UV, including the per-source native jitter term.
+      look_jitter = std::array{0.f, 0.f};
+    } else {
+      const auto id = reinterpret_cast<uintptr_t>(handle);
+      const auto generation = feature.ngx.source_generation;
+      look_source = {.output = {.swapchain = id, .device = reinterpret_cast<uintptr_t>(device), .generation = generation},
+          .source = {.kind = present_frame_policy::SourceKind::SR, .source = id,
+              .generation = generation, .sequence = feature.ngx.sr_sequence, .output_epoch = generation},
+          .time = {.ticks = SteadyNowNs(), .clock = id},
+          .region = {.x = output_x, .y = output_y, .width = width, .height = height}};
+      look_origin = look::AccumulationMotion::NATIVE;
+      float x = 0.f, y = 0.f;
+      if (render_width != 0 && render_height != 0
+          && GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_Jitter_Offset_X, x)
+          && GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_Jitter_Offset_Y, y)) {
+        look_jitter = std::array{x / static_cast<float>(render_width), y / static_cast<float>(render_height)};
+      }
+    }
+  }
+  look_source.encoding = (hdr_mode == 0 ? temporal_guides::Encoding::SDR
+                        : hdr_mode == 2 ? temporal_guides::Encoding::PQ : temporal_guides::Encoding::SCRGB);
+  look_source.discontinuity |= frame_reset != 0;
+  const bool fresh_look_source = feature.ngx.look_source.Observe(look_source) == temporal_guides::Observation::NEW_FRAME;
+  if (fresh_look_source) {
+    feature.ngx.look_previous_jitter = feature.ngx.look_current_jitter;
+    feature.ngx.look_current_jitter = look_jitter;
+  }
+  std::shared_ptr<look::ColorDelivery> look_delivery;
+  std::shared_ptr<GuideSubmitProof> look_proof;
+  if (fresh_look_source && look_queue != VK_NULL_HANDLE && feature.look_submit == nullptr) {
+    look_delivery = std::make_shared<look::ColorDelivery>();
+    look_delivery->frame = look_source;
+    look_delivery->configuration = configuration_generation.load(std::memory_order_relaxed);
+    look_delivery->recorded_ns = SteadyNowNs();
+    look_proof = std::make_shared<GuideSubmitProof>();
+    look_proof->expected = look_queue;
+    guide_submissions.Register(command_buffer, look_proof);
+  }
   bool depth_range_recorded = false;
   const auto dispatch_control_mask = [&](const ControlMaskParameters& mask_parameters) {
     const bool depth_rule = mask_parameters.mode == kControlMaskDepthFar;
@@ -3414,6 +3531,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   float final_color = 0.f;
   bool any_look_shaped = false;
   uint32_t recorded_passes = 0;
+  uint64_t look_definition = 14695981039346656037ull;
   for (uint32_t pass = 0; pass < passes; ++pass) {
     const look::Settings& look_settings = result_settings[pass];
     const bool look_shape = result_shapes[pass];
@@ -3542,7 +3660,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       RestoreComputeState(cmd);
       LatchNrStackFailure(feature.slots, pass);
       RetireNrHandle(&feature, pass);
-      feature.look_history[pass].valid = false;
+      feature.look_history[pass].state.Invalidate();
       static std::atomic_bool logged{false};
       if (!logged.exchange(true)) {
         char text[160];
@@ -3558,156 +3676,183 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     ++recorded_passes;
     slot.fail_count = 0;
 
-    // 4. The look stage on this pass's N (RunLookStage's shaping half; the
-    // NREditTrace is D3D12-only): the bands, the temporal filter on the
-    // pass's history, every gain into look_output (N'), which the resolve
-    // then reads in N's place.
+    // The colour group, not Compose, decides whether the candidate is published.
     resource_view neural_view = views[kNeural];
     LookHistoryVk& history = feature.look_history[pass];
-    if (history.buffers[0].image.handle != 0
-        && (history.width != width || history.height != height)) {
-      // Preserve a pair until every command buffer that recorded it is reset.
-      feature.retired_history.push_back(
-          {{history.buffers[0], history.buffers[1]},
-           feature.look_history_use[pass]});
-      history = {};
-      feature.look_history_use[pass] = 0;
+    history.state.Poll();
+    std::erase_if(history.uses, [](const auto& use) { return use->recording_ended.load(std::memory_order_acquire); });
+    const bool mask_bound = pass_control_mask_eligible;
+    look_definition = LookEditDefinition(look_definition, look_settings, slot,
+        mask_bound ? ControlMaskIdentity(mask_parameters) : 0u, final_transfer, final_color, width, height);
+    const bool resized = history.width != width || history.height != height || history.mask != mask_bound;
+    const bool reowned = (look_queue != VK_NULL_HANDLE && history.queue != look_queue)
+        || (look_source.output && history.physical_output != look_source.output);
+    const bool initializer_ended = history.initializer != nullptr
+        && history.initializer->recording_ended.load(std::memory_order_acquire);
+    if (history.initializer != nullptr && initializer_ended) {
+      if (history.initializer->latest.load(std::memory_order_acquire) == 0) RetireLookHistory(&feature, pass);
+      else history.initializer.reset();
     }
-    bool temporal = look_shape && look_settings.stabilize != 0;
-    if (!temporal) history.valid = false;
+    if (look_settings.accumulation == look::AccumulationMode::OFF
+        || (history.buffers[0].image.handle != 0 && (resized || reowned || history.state.timeline.NeedsNewPhysicalHistory()))) {
+      RetireLookHistory(&feature, pass);
+    }
+    if (fresh_look_source && look_source.discontinuity) history.state.Invalidate();
     if (look_shape) {
       any_look_shaped = true;
-      const int64_t now_ns = SteadyNowNs();
-      look::Frame look_frame{
-          .nr_width = width,
-          .nr_height = height,
-          .full_width = width,
-          .full_height = height,
-          .reference_linear = hdr_mode != 0,
-          .estimated_confidence = visibility.handle != 0,
-      };
-      if (temporal && history.buffers[0].image.handle == 0) {
+      const look::Frame look_frame{.nr_width = width, .nr_height = height,
+          .full_width = width, .full_height = height, .reference_linear = hdr_mode != 0,
+          .estimated_confidence = visibility.handle != 0};
+      const bool accumulation_enabled = look_settings.accumulation != look::AccumulationMode::OFF;
+      std::optional<SampledInputScope> sampled_motion;
+      std::optional<look::AccumulationMotionMap> mapping;
+      if (accumulation_enabled && look_delivery != nullptr) {
+        look_delivery->statuses[group.begin + pass] = (history.initializer == nullptr
+            ? look::Status::MISSING : look::Status::BUILDING);
+      }
+      if (accumulation_enabled && look_delivery != nullptr && history.initializer == nullptr
+          && look_origin != look::AccumulationMotion::NONE && control_mask_motion_usable) {
+        const auto& rect = look_source.region;
+        const bool imported = input.vulkan_present_route;
+        const auto raster = (imported ? look::MotionRaster::UNJITTERED : look::MotionRaster::JITTERED);
+        const auto displacement = (!imported && (feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0
+            ? look::MotionRaster::JITTERED : look::MotionRaster::UNJITTERED);
+        mapping = look::MapAccumulationMotion({.origin = look_origin,
+            .units = imported ? look::MotionDisplacement::FULL_SOURCE_UV : look::MotionDisplacement::GRID_PIXELS,
+            .sample_raster = raster, .displacement_raster = displacement,
+            .sampled_region = (imported ? rect : temporal_guides::Rect{motion_x, motion_y, motion_width, motion_height}),
+            .visible_source = rect, .texture_size = {motion_info.Width, motion_info.Height},
+            .full_source_size = {resource_width, resource_height}, .work_size = {width, height},
+            .velocity_scale = (imported ? std::array{1.f, 1.f}
+                : std::array{motion_scale_x * motion_scale_x_multiplier.load(), motion_scale_y * motion_scale_y_multiplier.load()}),
+            .current_jitter = feature.ngx.look_current_jitter, .previous_jitter = feature.ngx.look_previous_jitter});
+        // Known no previous jitter is allowed to seed, but cannot read history.
+        if (!mapping && !imported && feature.ngx.look_current_jitter.has_value()
+            && !feature.ngx.look_previous_jitter.has_value()) {
+          const auto seed = feature.ngx.look_current_jitter;
+          mapping = look::MapAccumulationMotion({.origin = look_origin, .sample_raster = raster,
+              .displacement_raster = displacement, .sampled_region = {motion_x, motion_y, motion_width, motion_height},
+              .visible_source = rect, .texture_size = {motion_info.Width, motion_info.Height},
+              .full_source_size = {resource_width, resource_height}, .work_size = {width, height},
+              .velocity_scale = {motion_scale_x * motion_scale_x_multiplier.load(),
+                  motion_scale_y * motion_scale_y_multiplier.load()}, .current_jitter = seed, .previous_jitter = seed});
+        }
+        if (mapping && !imported) {
+          sampled_motion.emplace(cmd, motion);
+          if (sampled_motion->original == kLayoutUndefined) mapping.reset();
+        }
+      }
+      if (mapping && history.buffers[0].image.handle == 0) {
+        const auto make = [&](uint32_t w, uint32_t h, format fmt, resource_usage usage,
+                              resource* image, resource_view* view) {
+          return api_device->create_resource(resource_desc(w, h, 1, 1, fmt, 1, memory_heap::gpu_only, usage),
+                     nullptr, resource_usage::undefined, image)
+              && api_device->create_resource_view(*image, resource_usage::unordered_access, resource_view_desc(fmt), view);
+        };
         bool allocated = true;
-        for (LookHistoryImage& half : history.buffers) {
+        for (auto& half : history.buffers) {
           allocated = allocated
-                   && api_device->create_resource(
-                          resource_desc(width, height, 1, 1, format::r32g32b32a32_uint, 1,
-                                        memory_heap::gpu_only, resource_usage::unordered_access),
-                          nullptr, resource_usage::undefined, &half.image)
-                   && api_device->create_resource_view(
-                          half.image, resource_usage::undefined,
-                          resource_view_desc(format::r32g32b32a32_uint), &half.view);
+              && make(width, height, format::r32g32b32a32_uint, resource_usage::unordered_access, &half.image, &half.view)
+              && make((width + 15u) / 16u, (height + 15u) / 16u, format::r32_uint,
+                         resource_usage::unordered_access | resource_usage::copy_dest, &half.tags, &half.tag_view);
         }
         if (allocated) {
           history.width = width;
           history.height = height;
-          feature.look_history_use[pass] = next_use_id++;
-          TrackRecordedUse(cmd, feature.look_history_use[pass]);
-          for (const LookHistoryImage& half : history.buffers) {
+          history.mask = mask_bound;
+          history.physical_output = look_source.output;
+          history.queue = look_queue;
+          history.uses.push_back(look_proof);
+          // This command buffer owns the initial layout transition and zero.
+          // No later recording can write these halves until that old buffer
+          // is reset/freed. Its replay would otherwise discard newer pixels.
+          history.initializer = look_proof;
+          for (const auto& half : history.buffers) {
             barrier(half.image, resource_usage::undefined, resource_usage::unordered_access);
+            barrier(half.tags, resource_usage::undefined, resource_usage::general);
+            const uint32_t zero[4]{};
+            cmd->clear_unordered_access_view_uint(half.tag_view, zero);
+            barrier(half.tags, resource_usage::general, resource_usage::unordered_access);
           }
         } else {
-          // No history this frame: shape without the temporal filter and
-          // try again next frame.
-          for (LookHistoryImage& half : history.buffers) {
+          for (auto& half : history.buffers) {
             DestroyLookHistoryImage(api_device, half);
             half = {};
           }
-          temporal = false;
+          mapping.reset();
         }
       }
-      const bool whole_edit = look_settings.stabilize_alpha > 0.f;
-      // Unused history and motion bind something valid of the declared
-      // kind, never read: the scratch texel and the copied output.
-      resource_view history_views[2] = {views[kLookScratch], views[kLookScratch]};
+      const float white = (workset->units.absolute && workset->units.unit_nits > 0.f
+          ? diffuse_white_nits.load(std::memory_order_relaxed) / workset->units.unit_nits : 1.f);
+      std::optional<look::AccumulationCandidate> candidate;
+      if (mapping) {
+        const look::AccumulationLayout layout{.edit_definition = look_definition, .width = width, .height = height,
+            .pass = pass, .stage = static_cast<uint32_t>(group.stage), .reference_white = white,
+            .mode = look_settings.accumulation, .mask = mask_bound};
+        candidate = history.state.timeline.Prepare(layout, feature.ngx.look_source.pair,
+            look::AccumulationOperation::OBSERVE, look_origin, look_settings.accumulation_ms);
+      }
       resource_view motion_view = views[kOriginal];
+      resource_view history_views[]{views[kLookScratch], views[kLookScratch]};
+      resource_view tags[]{views[kLookTagScratch], views[kLookTagScratch]};
+      look::AccumulationDispatch accumulation;
+      if (candidate) {
+        look_delivery->statuses[group.begin + pass] = look::CandidateStatus(*candidate);
+        if (history.initializer != look_proof) history.uses.push_back(look_proof);
+        const auto& write_half = history.buffers[candidate->write_half];
+        const auto& read_half = history.buffers[candidate->write_half ^ 1u];
+        history_views[0] = write_half.view;
+        history_views[1] = read_half.view;
+        tags[0] = write_half.tag_view;
+        tags[1] = read_half.tag_view;
+        motion_view = {reinterpret_cast<uint64_t>(motion_info.ImageView)};
+        accumulation = {.mode = look_settings.accumulation, .read_version = candidate->read_version,
+            .write_version = candidate->write_version, .weight = candidate->history_weight,
+            .reference_white = white, .sampled_mask = mask_bound,
+            .motion_scale = {mapping->scale[0], mapping->scale[1]}, .motion_base = {mapping->base[0], mapping->base[1]},
+            .motion_grid = {mapping->grid[0], mapping->grid[1]}, .motion_sample_bias = {mapping->sample_bias[0], mapping->sample_bias[1]},
+            .motion_displacement_bias = {mapping->displacement_bias[0], mapping->displacement_bias[1]}};
+        history.state.pending = look::PendingAccumulation{*candidate, look_delivery->receipt};
+      }
       transition(kLookScratch, resource_usage::unordered_access);
-      if (temporal) {
-        TrackRecordedUse(cmd, feature.look_history_use[pass]);
-        PlanLookHistory(history, slot.model_reset, whole_edit,
-                        look::SourceDetailHistory(look_settings), now_ns, &look_frame);
-        history_views[0] = history.buffers[history.written ^ 1u].view;  // u9 HistoryOut
-        history_views[1] = history.buffers[history.written].view;       // u10 HistoryIn
-        if (look_settings.stabilize == 2u) {
-          // DLSS motion vectors (Programming Guide 3.6), scaled to the NR
-          // grid as RunLookStage does. SampledInputScope makes a known
-          // GENERAL input readable and restores it around the dispatch.
-          look_frame.motion = motion_width != 0 && motion_height != 0;
-          if (look_frame.motion) {
-            look_frame.motion_scale[0] = motion_scale_x * motion_scale_x_multiplier.load()
-                * static_cast<float>(width) / static_cast<float>(motion_width);
-            look_frame.motion_scale[1] = motion_scale_y * motion_scale_y_multiplier.load()
-                * static_cast<float>(height) / static_cast<float>(motion_height);
-            look_frame.motion_base[0] = motion_x;
-            look_frame.motion_base[1] = motion_y;
-            look_frame.motion_grid[0] = motion_width;
-            look_frame.motion_grid[1] = motion_height;
-            motion_view = {reinterpret_cast<uint64_t>(motion->Resource.ImageViewInfo.ImageView)};
-          }
-        }
-        // Orders this frame's history read after the previous frame's write.
-        global_barrier();
-      }
-      CountLookStabilize(look_settings, look_frame.motion);
-      // The filter flag follows `temporal`, not the setting (v7.0.0-rc9).
-      look::Settings shaping = look_settings;
-      if (!temporal) shaping.stabilize = 0;
-      look::Constants look_constants = look::MakeConstants(shaping, look_frame);
+      transition(kLookTagScratch, resource_usage::unordered_access);
       transition(kLookOutput, resource_usage::unordered_access);
+      if (mask_bound && candidate) transition(kControlMask, resource_usage::shader_resource);
       if (look_bands) {
-        for (const Surface band : {kBandA, kBandB, kBandMaxA, kBandMaxB}) {
-          transition(band, resource_usage::unordered_access);
-        }
+        for (const Surface band : {kBandA, kBandB, kBandMaxA, kBandMaxB}) transition(band, resource_usage::unordered_access);
       }
-      // Without the bands the compose's never-read band bindings name N'.
-      const resource_view look_sampled[5] = {views[ref], views[kProxy], views[kNeural],
-                                             views[ref], motion_view};
-      const resource_view look_visibility = (visibility.handle != 0 ? visibility : views[kOriginal]);
-      const resource_view look_storage[5] = {
-          views[kLookOutput], views[look_bands ? kBandA : kLookOutput],
+      const resource_view look_sampled[]{views[ref], views[kProxy], views[kNeural], views[ref], motion_view};
+      const resource_view extra_sampled[]{visibility.handle != 0 ? visibility : views[kOriginal],
+          mask_bound && candidate ? views[kControlMask] : views[kOriginal]};
+      const resource_view look_storage[]{views[kLookOutput], views[look_bands ? kBandA : kLookOutput],
           views[look_bands ? kBandB : kLookOutput], views[look_bands ? kBandMaxA : kLookOutput],
           views[look_bands ? kBandMaxB : kLookOutput]};
-      const auto look_dispatch = [&](reshade::api::pipeline program, uint32_t x, uint32_t y) {
+      const auto look_dispatch = [&](reshade::api::pipeline program, const look::Constants& values, uint32_t x, uint32_t y) {
+        const auto sampled = descriptor_type::texture_shader_resource_view;
+        const auto storage = descriptor_type::texture_unordered_access_view;
         cmd->bind_pipeline(pipeline_stage::all_compute, program);
-        cmd->push_descriptors(
-            shader_stage::all_compute, look_layout, 0,
-            {{}, 0, 0, 5, descriptor_type::texture_shader_resource_view, look_sampled});
-        cmd->push_descriptors(
-            shader_stage::all_compute, look_layout, 0,
-            {{}, 16, 0, 1, descriptor_type::texture_shader_resource_view, &look_visibility});
-        cmd->push_descriptors(
-            shader_stage::all_compute, look_layout, 0,
-            {{}, 5, 0, 5, descriptor_type::texture_unordered_access_view, look_storage});
-        cmd->push_descriptors(
-            shader_stage::all_compute, look_layout, 0,
-            {{}, 14, 0, 2, descriptor_type::texture_unordered_access_view, history_views});
-        cmd->push_constants(shader_stage::all_compute, look_layout, 1, 0,
-                            sizeof(look::Constants) / 4, &look_constants);
-        if (look_frame.motion) {
-          const SampledInputScope sampled_motion(cmd, motion);
-          cmd->dispatch(x, y, 1);
-        } else {
-          cmd->dispatch(x, y, 1);
-        }
+        cmd->push_descriptors(shader_stage::all_compute, look_layout, 0, {{}, 0, 0, 5, sampled, look_sampled});
+        cmd->push_descriptors(shader_stage::all_compute, look_layout, 0, {{}, 16, 0, 2, sampled, extra_sampled});
+        cmd->push_descriptors(shader_stage::all_compute, look_layout, 0, {{}, 5, 0, 5, storage, look_storage});
+        cmd->push_descriptors(shader_stage::all_compute, look_layout, 0, {{}, 14, 0, 2, storage, history_views});
+        cmd->push_descriptors(shader_stage::all_compute, look_layout, 0, {{}, 18, 0, 2, storage, tags});
+        cmd->push_constants(shader_stage::all_compute, look_layout, 1, 0, sizeof(look::Constants) / 4, &values);
+        cmd->dispatch(x, y, 1);
         global_barrier();
       };
-      // RecordCompose's order: five band modes at half size, then the compose.
-      if ((look_constants.flags & look::kFlagBands) != 0u) {
-        look::Constants compose_constants = look_constants;
-        look_constants.size[0] = (width + 1) / 2;
-        look_constants.size[1] = (height + 1) / 2;
-        for (uint32_t mode = 0; mode < 5; ++mode) {
-          look_constants.mode = mode;
-          look_dispatch(look_band, (look_constants.size[0] + 7) / 8,
-                        (look_constants.size[1] + 7) / 8);
+      if (look_bands) {
+        auto band = look::MakeConstants(look_settings, look_frame);
+        band.size[0] = (width + 1u) / 2u;
+        band.size[1] = (height + 1u) / 2u;
+        for (uint32_t mode = 0; mode < 5u; ++mode) {
+          band.mode = mode;
+          look_dispatch(look_band, band, (band.size[0] + 7u) / 8u, (band.size[1] + 7u) / 8u);
         }
-        look_constants = compose_constants;
       }
-      look_constants.mode = 0;
-      look_dispatch(look_compose, groups_x, groups_y);
+      global_barrier();
+      look_dispatch(look_compose, look::MakeComposeConstants(look::MakeConstants(look_settings, look_frame), accumulation),
+          (width + 15u) / 16u, (height + 15u) / 16u);
       transition(kLookOutput, resource_usage::shader_resource);
-      FinishLookPass(&history, temporal, whole_edit, now_ns, look_constants, workset->id, pass,
-                     width, height);
       neural_view = views[kLookOutput];
     }
 
@@ -3776,6 +3921,14 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     configuration_facts.geometry = geometry;
     configuration_facts.group = group;
     configuration_facts.recorded_passes = recorded_passes;
+  }
+  if (recorded_passes == stack && look_delivery != nullptr) {
+    if (present_guides.look_delivery != nullptr) {
+      *present_guides.look_delivery = std::move(look_delivery);
+    } else {
+      feature.look_submit = std::move(look_proof);
+      feature.look_delivery = std::move(look_delivery);
+    }
   }
   if (evaluated_model != nullptr) {
     *evaluated_model = (recorded_passes != 0);
@@ -4287,6 +4440,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluate(
       return result;
     }
     ray_reconstruction = feature->second.id == kFeatureDlssd;
+    ++feature->second.ngx.sr_sequence;
     native_create_flags = feature->second.create_flags;
     native_contract.declared_output_width = feature->second.ngx.declared_output_width;
     native_contract.declared_output_height = feature->second.ngx.declared_output_height;

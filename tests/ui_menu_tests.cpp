@@ -2178,7 +2178,7 @@ int main() {
     check(has_text(ui::text::kResultStrength), "disabled result parameters cannot be inspected");
     check(!runtime::look_mode.load(), "inspecting result groups enabled result shaping");
     click(find(ui::text::kResultTemporal));
-    check(has_text("Detail stability"), "independent detail stability is missing while look is off");
+    check(has_text("NR temporal stabilization"), "independent detail stability is missing while look is off");
     runtime::look_mode = true;
     frame();
     check(has_text(ui::text::kResultStrength), "enabling result shaping lost its parameters");

@@ -219,6 +219,7 @@ struct Difference {
   bool apply = false;
   std::optional<ScopeSnapshot> scope_before;
   std::string capability_reason;
+  bool supplied = false;  // Includes fields translated from legacy keys.
 };
 
 // Page ownership follows the stored field, not every place that edits it.
@@ -287,6 +288,8 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
   RuntimeLock lock(runtime_mutex);
   std::vector<Difference> differences;
   Json settings = document.settings;
+  const auto keep_legacy_mode = look::MigrateAccumulationSettings(
+      &settings, look::accumulation_migration::Input::PARTIAL);
   for (uint32_t pass = 0; pass < kMaxNrPasses; ++pass) {
     const char* start_key = (pass == 0 ? kSetControlMaskMotionStart.key : kSetPassControlMaskMotionStart[pass - 1].key);
     const char* end_key = (pass == 0 ? kSetControlMaskMotionEnd.key : kSetPassControlMaskMotionEnd[pass - 1].key);
@@ -311,14 +314,14 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
     }
   }
   unsigned passes = stack_passes.load();
-  if (const auto selected = document.settings.find("NRPasses"); selected != document.settings.end()) {
+  if (const auto selected = settings.find("NRPasses"); selected != settings.end()) {
     if (const auto* rule = presets::FindRule("NRPasses"); rule != nullptr && ValidateValue(*rule, *selected)) {
       passes = selected->get<unsigned>();
     }
   }
   for (const auto& [key, value] : settings.items()) {
     const auto* rule = presets::FindRule(key);
-    Difference row{.key = key, .before = ReadSetting(key), .after = value, .rule = rule};
+    Difference row{.key = key, .before = ReadSetting(key), .after = value, .rule = rule, .supplied = true};
     bool inherited_scope = false;
     if (key == "NRPresentRestoreScope") {
       std::shared_lock config_lock(present_restore_configuration.mutex);
@@ -350,14 +353,23 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
     differences.push_back(std::move(row));
   }
   for (const auto& rule : presets::FieldRules()) {
-    if (rule.category == presets::FieldRule::Category::EXCLUDED || document.settings.contains(rule.key)) {
+    if (rule.category == presets::FieldRule::Category::EXCLUDED || settings.contains(rule.key)) {
       continue;
     }
     const Json current = ReadSetting(rule.key);
     if (current.is_null()) {
       continue;
     }
-    differences.push_back({.key = rule.key, .before = current, .after = current, .rule = &rule, .status = "Kept (not in preset)"});
+    const char* status = "Kept (not in preset)";
+    if (rule.pass > 0 && rule.pass <= keep_legacy_mode.size() && keep_legacy_mode[rule.pass - 1]
+        && InScope(rule, document.scope, passes)) {
+      const auto& keys = look::kAccumulationKeys[rule.pass - 1];
+      const std::string_view key(rule.key);
+      if (key == keys.mode || key == keys.pre_sr) {
+        status = "Kept (incomplete legacy stability settings)";
+      }
+    }
+    differences.push_back({.key = rule.key, .before = current, .after = current, .rule = &rule, .status = status});
   }
   if (!builtin_reset) {
     Json candidate = Json::object();
@@ -663,6 +675,7 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
   }
   policy_lock.unlock();
   config_lock.unlock();
+  if (effect >= SettingEffect::kAccumulation) ReconcileLookAccumulationSettingsLocked();
   if (model_requests_changed || effect == SettingEffect::kRecreate
       || (enabled.load() && std::any_of(changes.begin(), changes.end(), [](const auto& row) { return row.key == "NeuralUplift"; }))) {
     RecreateFeaturesLocked();
@@ -671,7 +684,7 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
   } else if (effect == SettingEffect::kHostHistory) {
     for (auto& [handle, state] : features) {
       for (auto& slot : state.slots) {
-        slot.look_history.valid = false;
+        slot.look_history.state.Invalidate();
       }
     }
   }
@@ -1101,7 +1114,7 @@ inline std::vector<Difference> SlotPreview(int index) {
     if (!profile_ui::Managed(row.key))
       continue;
     row.before = baseline.value(row.key, Json(nullptr));
-    if (!preview.settings.contains(row.key)) {
+    if (!row.supplied) {
       row.after = row.before;
     } else if (std::string_view(row.status) == "Will change" ||
                std::string_view(row.status) == "Unchanged") {

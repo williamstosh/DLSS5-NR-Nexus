@@ -410,7 +410,8 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
     const vulkan_backend::Source& source, vulkan_backend::Guides guides, const stage_plan::Plan& plan,
     bool native_motion, vulkan_backend::DepthSource produced_depth, bool use_depth_plane, bool before_effects,
     temporal_backend::MotionSourceDx12 estimated_source,
-    const temporal_backend::AmdAnalysisUse& amd_analysis) {
+    const temporal_backend::AmdAnalysisUse& amd_analysis, bool guides_submitted,
+    std::shared_ptr<look::ColorDelivery>* output_look_delivery) {
   using namespace reshade::api;
   auto* command = queue->get_immediate_command_list();
   if (command == nullptr) return false;
@@ -526,10 +527,23 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
         .reset = reset};
   }
   bool evaluated_model = false;
+  std::shared_ptr<look::ColorDelivery> look_delivery;
+  auto look_source = window->timeline.pair.current;
+  look_source.discontinuity |= reset;
+  auto look_origin = look::AccumulationMotion::NONE;
+  if (guides_submitted && matching_source && guides.motion_ready && guides.motion != VK_NULL_HANDLE
+      && guides.motion_view != VK_NULL_HANDLE && look_source.source.sequence == source.source_sequence) {
+    using MotionSource = temporal_backend::MotionSourceDx12;
+    if (native_motion) look_origin = look::AccumulationMotion::NATIVE;
+    else if (estimated_source == MotionSource::AMD_ESTIMATED) look_origin = look::AccumulationMotion::AMD;
+    else if (estimated_source == MotionSource::NV_ESTIMATED) look_origin = look::AccumulationMotion::NVIDIA;
+  }
   const auto result = ProcessNr(buffer, window->nr_key, &parameters, capability, command, {
       .visibility = (estimated_visibility ? resource_view{reinterpret_cast<uint64_t>(guides.confidence_view)} : resource_view{}),
       .width = guides.extent.width, .height = guides.extent.height, .depth = mask_depth,
-      .depth_frame = mask_depth_frame, .accepted_depth_frame = window->control_mask_depth_frame},
+      .depth_frame = mask_depth_frame, .accepted_depth_frame = window->control_mask_depth_frame,
+      .look_source = look_source, .look_queue = source.queue, .look_motion = guides.motion,
+      .look_origin = look_origin, .look_delivery = &look_delivery},
       ((guide_mask & 1u) != 0 ? std::optional{estimated_source} : std::nullopt), &evaluated_model);
   if (result == NrDeclineReason::kCount) {
     const resource_usage write_back[]{resource_usage::copy_dest, resource_usage::copy_source};
@@ -554,11 +568,12 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
       }
     }
   }
-  PresentSubmitProof proof{.commands = buffer};
+  PresentSubmitProof proof{.commands = buffer, .queue = source.queue};
   auto* previous = std::exchange(present_submit_proof, &proof);
   queue->flush_immediate_command_list();
   present_submit_proof = previous;
   if (result == NrDeclineReason::kCount && proof.accepted) {
+    if (output_look_delivery != nullptr) *output_look_delivery = std::move(look_delivery);
     ++window->nr_submitted;
     window->native_motion_read += evaluated_model && (guide_mask & 4u) != 0;
     window->native_depth_read += evaluated_model && (guide_mask & 8u) != 0;
@@ -791,6 +806,7 @@ inline void CollectDisabledVulkanDlaa(PresentWindow* window, VkQueue queue) {
 }
 
 struct PreparedPresent {
+  std::shared_ptr<look::ColorDelivery> look_delivery;
   vulkan_backend::Source source;
   vulkan_backend::EstimateReceipt guides;
   VkResult status = VK_SUCCESS;
@@ -1087,7 +1103,8 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
         GuardHook([&] {
           edited = RecordPresentNr(window, host_queue, source, nr_guides ? receipt.guides : vulkan_backend::Guides{},
                                     plan, nr_guides && receipt.native_motion, receipt.depth.source, optional_guides || require_native,
-                                    before_effects, receipt.motion_source, receipt.amd_analysis);
+                                    before_effects, receipt.motion_source, receipt.amd_analysis,
+                                    nr_guides && receipt.guides_submitted, &prepared.look_delivery);
         });
       }
       prepared.source = source;
@@ -1183,6 +1200,12 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
   const std::unique_ptr<int, decltype(restore_scope)> reset(&active, restore_scope);
   const auto result = real(queue, &effective);
   for (const auto& item : scoped.targets) {
+    if (item.frame.look_delivery != nullptr) {
+      const bool batch_accepted = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
+      const auto status = (batch_accepted && original->pResults != nullptr ? original->pResults[item.present_index] : result);
+      item.frame.look_delivery->Resolve(item.acquire == item.owner->images[item.index].acquire_id
+          && (status == VK_SUCCESS || status == VK_SUBOPTIMAL_KHR));
+    }
     if (!item.frame.dlaa.has_value()) continue;
     auto& owner = *item.owner;
     const auto& write = *item.frame.dlaa;
@@ -1306,6 +1329,14 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   auto generated = vulkan_backend::Generated{};
   const auto& source = prepared.source;
   const auto& receipt = prepared.guides;
+  const auto accept_look = [&](VkResult result, bool complete_base = true) {
+    if (prepared.look_delivery != nullptr) {
+      const bool batch_accepted = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
+      const auto accepted = (batch_accepted && request.pResults != nullptr ? request.pResults[0] : result);
+      prepared.look_delivery->Resolve(complete_base && (accepted == VK_SUCCESS || accepted == VK_SUBOPTIMAL_KHR));
+    }
+    return result;
+  };
   const bool finalized_after_estimate = upstream != nullptr;
   if (fg && prepared.fg_requested && receipt.completion_value != 0 && receipt.dx12.motion_ready) {
     // The source copy ran before ReShade. FG's first color read must instead
@@ -1456,7 +1487,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
         window->last_driver_interpolation_ns = 0;
       }
     }
-    return result;
+    return accept_look(result, counts.base != 0);
   }
   const auto present = reinterpret_cast<PFN_vkQueuePresentKHR>(window->device.device_proc(window->device.device, "vkQueuePresentKHR"));
   const auto producer_waits = std::span(request.pWaitSemaphores, request.waitSemaphoreCount);
@@ -1464,7 +1495,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
     return dependency == slot.gate || dependency == slot.delivered || dependency == slot.host_gate
         || (host_present_scope != nullptr && dependency == host_present_scope->gate);
   };
-  if (!std::ranges::any_of(producer_waits, owns)) return present(native_queue, &request);
+  if (!std::ranges::any_of(producer_waits, owns)) return accept_look(present(native_queue, &request));
   std::vector<VkSemaphore> plugin_waits, foreign_waits;
   for (const auto dependency : producer_waits) {
     if (owns(dependency)) {
@@ -1482,7 +1513,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   if (consumed != VK_SUCCESS) return consumed;
   request.waitSemaphoreCount = static_cast<uint32_t>(foreign_waits.size());
   request.pWaitSemaphores = foreign_waits.data();
-  return present(native_queue, &request);
+  return accept_look(present(native_queue, &request));
 }
 
 inline VkResult AcquireTemporalImage(PresentWindow* window, uint64_t timeout, VkSemaphore semaphore,

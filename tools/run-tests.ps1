@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx')]
+    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -58,6 +58,7 @@ $sources = [ordered]@{
     'control-mask'='control_mask_contract_tests'
     'control-mask-execution'='control_mask_execution_tests'
     'vulkan-control-mask'='vulkan_control_mask_tests'
+    'vulkan-look-accumulation'='vulkan_look_accumulation_tests'
     'fg-xefg'='fg_xefg_tests'; 'fg-native'='fg_native_tests'
     'look-motion-ring'='look_motion_ring_tests'
     lifecycle='fg_lifecycle_tests'; 'bridge-motion'='d3d11_bridge_motion_tests'
@@ -79,7 +80,9 @@ $sources = [ordered]@{
 $executionPolicySuites = @('edit-reuse-policy','present-frame-policy','capability-policy')
 $dependencyCheckedSuites = $executionPolicySuites + @('adaptive-resolution')
 $macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','temporal-media','temporal-opti-ffx')
-if ($Suite -contains 'all') { $Suite = @($sources.Keys) }
+if ($Suite -contains 'all') {
+    $Suite = @($sources.Keys | Where-Object { $_ -ne 'vulkan-look-accumulation' -or $Suite -contains $_ })
+}
 if ($DevControlMode -ne 'Auto') {
     if (-not @($Suite | Where-Object { $_ -in $macroSuites }).Count) {
         throw '-DevControlMode Off/On requires a suite with explicit ordinary/DEV support, including temporal-guides, standalone-camera or standalone-xefg.'
@@ -157,11 +160,14 @@ if (@($Suite | Where-Object { $_ -in $productionHeaderSuites }).Count -gt 0) {
         [IO.Path]::GetFileName($_) -ieq 'nvsdk_ngx_s.lib'
     } | Select-Object -First 1
     if (-not $productionNgx) { throw 'Use the current Release build project containing the production NGX link input.' }
+}
+$vulkanGpuSuites = @('vulkan-control-mask','vulkan-look-accumulation')
+if (@($Suite | Where-Object { $_ -in $productionHeaderSuites -or $_ -in $vulkanGpuSuites }).Count -gt 0) {
     if (-not $PSBoundParameters.ContainsKey('VulkanIncludeDirectory') -and -not $env:VULKAN_SDK) {
         $VulkanIncludeDirectory = & (Join-Path $PSScriptRoot 'setup-vulkan-headers.ps1')
     }
     if (-not $VulkanIncludeDirectory -or -not (Test-Path -LiteralPath (Join-Path $VulkanIncludeDirectory 'vulkan/vulkan.h'))) {
-        throw '-Suite vulkan-control-mask requires -VulkanIncludeDirectory or VULKAN_SDK.'
+        throw 'Vulkan fixtures require -VulkanIncludeDirectory or VULKAN_SDK.'
     }
     $VulkanIncludeDirectory = [IO.Path]::GetFullPath($VulkanIncludeDirectory)
 }
@@ -236,10 +242,14 @@ foreach ($item in $Suite) {
         $arguments = $common + @('/X', '/Y-', "/I$SourceRoot", "/I$msvcInclude", "/I$ucrtInclude")
         if (-not $explicitMode) { $arguments += '/UNR_NEXUS_DEV_CONTROL' }
     }
-    if ($item -in @('control-mask-execution','vulkan-control-mask')) {
+    if ($item -eq 'control-mask-execution' -or $item -in $vulkanGpuSuites) {
         $arguments += "/I$HostRoot/external/reshade/include"
     }
     $link = $libraries
+    if ($item -eq 'vulkan-look-accumulation') {
+        $arguments += "/I$ShaderIncludeDirectory"
+        $link = @('d3d12.lib','dxgi.lib')
+    }
     if ($item -in @('standalone-depth-dx11','host-gui-dx12','temporal-submission')) {
         $link += @('d3dcompiler.lib','user32.lib')
     }
@@ -369,9 +379,9 @@ foreach ($item in $Suite) {
         @{path=$_; sha256=(Get-FileHash -LiteralPath $_).Hash}
     })
     $hashes | ConvertTo-Json | Set-Content -LiteralPath "$directory/inputs.json" -Encoding utf8
-    $skipVulkanRun = -not $BuildOnly -and $SoftwareOnly -and $item -eq 'vulkan-control-mask'
+    $skipVulkanRun = -not $BuildOnly -and $SoftwareOnly -and $item -in $vulkanGpuSuites
     if ($skipVulkanRun) {
-        Write-Host 'vulkan-control-mask compiled; execution skipped under -SoftwareOnly because it requires a native Vulkan GPU and loader.'
+        Write-Host "$item compiled; execution skipped under -SoftwareOnly because it requires a native Vulkan GPU and loader."
     }
     if (-not $BuildOnly -and -not $skipVulkanRun) {
         if ($item -eq 'bridge-motion') {
@@ -683,6 +693,12 @@ foreach ($item in $Suite) {
         $result['providerFixture'] = @{ name = [IO.Path]::GetFileName($providerFixture); sha256 = $providerFixtureHash }
     }
     if ($skipVulkanRun) { $result.skip_reason = 'software_only_native_gpu_required' }
+    if ($item -eq 'vulkan-look-accumulation' -and $result.run -eq 'passed') {
+        $receipt = @(Get-Content -LiteralPath (Join-Path $directory 'test.stdout.log') |
+            Where-Object { $_ -cmatch '^PASS vulkan look accumulation evidence=NATIVE_GPU: [1-9][0-9]* fence-proved Vulkan submissions;' })
+        if ($receipt.Count -ne 1) { throw "Missing or ambiguous native Vulkan receipt: $directory/test.stdout.log" }
+        $result.evidence = 'NATIVE_GPU'
+    }
     $result | ConvertTo-Json -Depth 9 | Set-Content -LiteralPath "$directory/result.json" -Encoding utf8
     if (-not $BuildOnly) { Complete-TestOutput $directory }
 }

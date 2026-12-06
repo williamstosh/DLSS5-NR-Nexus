@@ -148,7 +148,7 @@ inline int Run() {
     native::codec_mode = 2;
     native::feed_mode = 0;
     native::look_mode = false;
-    native::detail_stability = 0;
+    native::look_accumulation_mode = 1;
     native::chained_temporal_history = true;
     native::transfer_strength = 1.f;
     native::color_strength = 1.f;
@@ -560,7 +560,7 @@ inline int Run() {
     native::nr_resolution_scale = 0.67f;
     native::look_mode = true;
     native::look_strength = 0.f;
-    native::detail_stability = 1;
+    native::look_accumulation_mode = 0;
     native::direct_api.evaluate = +[](ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* model,
         const NVSDK_NGX_Parameter* values, PFN_NVSDK_NGX_ProgressCallback callback) -> NVSDK_NGX_Result {
       const auto result = EvaluateModel(list, model, values, callback);
@@ -729,7 +729,7 @@ inline int Run() {
     native::nr_resolution_scale = 1.f;
     native::look_mode = false;
     native::look_strength = 1.f;
-    native::detail_stability = 0;
+    native::look_accumulation_mode = 1;
     shot::stage_planes_enabled = false;
     shot::source_mode = 0;
     native::ForgetSourceHandleLocked(small_handle);

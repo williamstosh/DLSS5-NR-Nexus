@@ -67,12 +67,11 @@ inline void Run(Gpu& gpu, Session& session, ID3D12Resource* back,
   restore.Atomic(&native::stack_passes);
   restore.Atomic(&native::dedupe_mode);
   restore.Atomic(&native::look_mode);
-  restore.Atomic(&native::detail_stability);
+  restore.Atomic(&native::look_accumulation_mode);
   native::stack_passes = 1;
   native::dedupe_mode = addon::kDedupePerEvaluate;
   native::look_mode = false;
-  native::detail_stability = 1;
-
+  native::look_accumulation_mode = 0;
   bool real_sr = false;
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
   real_sr = native_ngx && std::filesystem::is_regular_file(native::AddonDirectory() / L"nvngx_dlss.dll");

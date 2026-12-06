@@ -115,7 +115,16 @@ int Run() {
     std::cout << "Edit reuse D3D12 debug layer=" << (info != nullptr ? "available" : "unavailable") << std::endl;
     const auto submit_commands = [&](const char* phase) {
       try {
-        gpu.Submit();
+        gpu.Submit(Gpu::SubmissionOwner::NATIVE_HOOK, +[] {
+          native::PollBorrowedLookDeliveries();
+          const auto poll = [](auto& owner) {
+            for (auto& slot : owner.slots) slot.look_history.state.Poll();
+          };
+          for (auto& [_, owner] : native::features) {
+            poll(owner);
+            if (owner.render_session != nullptr) poll(*owner.render_session);
+          }
+        });
       } catch (...) {
         std::cerr << "Edit reuse submission failed: " << phase << " completed=" << gpu.serial << '\n';
         throw;
@@ -667,7 +676,7 @@ int Run() {
     native::feed_mode = 1;
     native::norm_governor = 0;
     native::look_mode = false;
-    native::detail_stability = 1;
+    native::look_accumulation_mode = 0;
     native::control_mask_enabled = false;
     native::use_auto_mask = false;
     native::cost_meter_enabled = false;
@@ -1456,7 +1465,7 @@ int Run() {
       native::direct_runtime_requirements.file_version = "310.8.0.0";
       native::direct_runtime_requirements.dual_models = false;
       native::preset = 1;
-      native::detail_stability = 0;
+      native::look_accumulation_mode = 1;
       native::use_auto_mask = true;
       native::control_mask_enabled = true;
       native::style = 2;
@@ -1477,11 +1486,13 @@ int Run() {
       };
       Check(frame(1) == 0, "A keeps the existing feature maturation frame");
       const auto stabilized = native::look_stability_passes.load();
-      Check(frame(1) == 1 && slot.model_reset && slot.look_history.valid && slot.look_history.whole_edit,
+      Check(frame(1) == 1 && slot.model_reset && (slot.look_history.state.timeline.published != 0) && slot.look_history.state.timeline.layout.mode == addon::look::AccumulationMode::OPTICAL_FLOW,
             "Upscaled Auto runs whole-edit Look on the real A model refresh and honors Reset");
-      const auto restarts = native::look_history_restarts.load();
+      const auto& look = slot.look_history.state.timeline;
+      const auto refresh_epoch = look.epoch;
+      const auto refresh_observation = look.observation.source.sequence;
       const auto motion_missing = native::look_motion_missing_passes.load();
-      const auto refresh_history = slot.look_history.written;
+      const auto refresh_history = slot.look_history.state.timeline.written;
       const auto before_a_reuses = native::edit_reuse_reuses.load();
       const auto before_a_fallbacks = native::edit_reuse_fallbacks.load();
       std::vector<uint16_t> moving(16 * 16 * 2, 0);
@@ -1496,11 +1507,16 @@ int Run() {
       Check(frame(0) == 0 && native::mixed_present_fg_seen.load() && native::edit_reuse_reuses.load() == before_a_reuses + 1
                 && native::edit_reuse_fallbacks.load() == before_a_fallbacks,
             "legacy A reuses on fixed Upscaled despite a declined Region Mask request and an old FG observation");
-      Check(slot.look_history.valid && slot.look_history.written != refresh_history
+      std::cout << "OBS Upscaled A Look refresh/reuse epoch=" << refresh_epoch << '/' << look.epoch
+                << " observation=" << refresh_observation << '/' << look.observation.source.sequence
+                << " transported=" << look.spatial.source.sequence << " published=" << look.published
+                << " last_model_reset=" << slot.model_reset << '\n';
+      Check(look.published != 0 && look.written != refresh_history
                 && native::look_stability_passes.load() == stabilized + 2
-                && native::look_history_restarts.load() == restarts
+                && look.epoch == refresh_epoch && look.observation.source.sequence == refresh_observation
+                && look.spatial.source.sequence == refresh_observation + 1
                 && native::look_motion_missing_passes.load() == motion_missing,
-            "A reuse advances Look with motion and without replaying the previous model Reset");
+            "A reuse moves history with adjacent motion but does not observe a new NR sample");
       auto reused_final = stage_execution_cases::Capture(gpu, output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       submit_commands("A with active Look output readback");
       const auto pixels = reused_final.Pixels();
@@ -1513,8 +1529,9 @@ int Run() {
                      - DirectX::PackedVector::XMConvertHalfToFloat(source_values[interior])) > .05f,
             "a valid interior pixel retains a visible edit through the active Look path");
       Check(frame(0) == 1 && model_resets.back() == 0 && native::look_stability_passes.load() == stabilized + 3
-                && native::look_history_restarts.load() == restarts,
-            "next A refresh keeps adjacent-motion Look history while the model advances across the reused frame");
+                && look.epoch == refresh_epoch && look.observation.source.sequence == refresh_observation + 2
+                && look.spatial.source.sequence == look.observation.source.sequence,
+            "next refresh observes across the reused frame while keeping adjacent-motion Look history");
       Check(slot.edit_reuse != nullptr && model_motion == slot.edit_reuse->composed_motion.Get(),
             "only the model consumes the combined two-frame motion on the next refresh");
       bool look_used_adjacent_motion = false;
@@ -1527,14 +1544,15 @@ int Run() {
         }
       }
       Check(look_used_adjacent_motion, "Look has a current source motion binding");
-      Check(frame(1) == 1 && model_resets.back() == 1 && native::look_history_restarts.load() == restarts + 1,
-            "a current source Reset restarts Look and forces a model refresh");
+      Check(frame(1) == 1 && model_resets.back() == 1 && look.epoch > refresh_epoch
+                && look.observation.source.sequence == refresh_observation + 3,
+            "a current source Reset reseeds Look and forces a model refresh");
 
       model_parameter_observer = {};
       edit_model_behavior = NeutralModel;
       native::direct_runtime_requirements = saved_runtime;
       native::preset = 2;
-      native::detail_stability = 1;
+      native::look_accumulation_mode = 0;
       native::use_auto_mask = false;
       native::control_mask_enabled = false;
       native::style = saved_style;
@@ -1557,12 +1575,12 @@ int Run() {
       restore.Value(&present_fixture_ini);
       restore.Value(&model_parameter_observer);
       restore.Value(&edit_model_behavior);
-      restore.Atomic(&native::detail_stability);
+      restore.Atomic(&native::look_accumulation_mode);
       restore.Atomic(&native::control_mask_enabled);
       restore.Atomic(&native::control_mask_red);
       restore.Atomic(&native::monitor_requested);
       present_fixture_ini = std::filesystem::current_path() / "x2-request-history.ini";
-      native::detail_stability = 2;
+      native::look_accumulation_mode = 1;
       native::control_mask_red = 0.5f;
       native::monitor_requested = true;
       edit_model_behavior = ConstantModel;
@@ -1588,19 +1606,22 @@ int Run() {
         }
         return calls;
       };
-      for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 8 && !masked_slot.look_history.valid; ++attempt) {
+      for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 8 && (masked_slot.look_history.state.timeline.published == 0); ++attempt) {
         evaluate(masked, true);
       }
-      Check(masked_slot.look_history.valid && evaluate(owner, false) == 1 && editing_slot.look_history.valid
+      Check((masked_slot.look_history.state.timeline.published != 0) && evaluate(owner, false) == 1 && (editing_slot.look_history.state.timeline.published != 0)
                 && editing_slot.edit_reuse == nullptr,
             "both sources have continuous Look before requesting x2");
       const auto reset_epoch = native::history_reset_epoch.load();
       const auto restore_epoch = native::present_restore_configuration.epoch;
-      const auto look_restarts = native::look_history_restarts.load();
+      const auto& masked_look = masked_slot.look_history.state.timeline;
+      const auto& editing_look = editing_slot.look_history.state.timeline;
+      const auto masked_epoch = masked_look.epoch;
+      const auto editing_epoch = editing_look.epoch;
       const auto check_masked_continuity = [&] {
-        const auto written = masked_slot.look_history.written;
+        const auto observed = masked_look.observation.source.sequence;
         Check(evaluate(masked, true) == 1 && model_resets.back() == 0 && masked_slot.edit_reuse == nullptr
-                  && masked_slot.look_history.written != written && native::look_history_restarts.load() == look_restarts,
+                  && masked_look.observation.source.sequence == observed + 1 && masked_look.epoch == masked_epoch,
               "the actual Mask keeps the source per-frame and Look advances through x2 request changes");
       };
       native::kSetEditReuse.Commit(1.f);
@@ -1610,16 +1631,19 @@ int Run() {
                 && masked_feature.edit_reuse_monitor[0].reason == native::EditReuseBlock::MASK,
             "the production monitor attributes per-frame delivery to the actual Mask");
       Check(evaluate(owner, false) == 1 && model_resets.back() == 0 && editing_slot.edit_reuse != nullptr
-                && editing_slot.edit_reuse->valid && native::look_history_restarts.load() == look_restarts,
+                && editing_slot.edit_reuse->valid && editing_look.epoch == editing_epoch,
             "enabling x2 seeds an anchor from a real Evaluate with continuous model and Look history");
       const auto old_anchor = editing_slot.edit_reuse;
       native::kSetEditReuse.Commit(0.f);
       native::kSetEditReuse.Commit(1.f);
-      const auto look_before_reuse = editing_slot.look_history.written;
+      const auto look_before_reuse = editing_look.written;
+      const auto observed_before_reuse = editing_look.observation.source.sequence;
       const auto reuse_count = native::edit_reuse_reuses.load();
       Check(evaluate(owner, false) == 0 && native::edit_reuse_reuses.load() == reuse_count + 1
                 && editing_slot.edit_reuse == old_anchor && editing_slot.edit_reuse->reused
-                && editing_slot.look_history.written != look_before_reuse
+                && editing_look.written != look_before_reuse
+                && editing_look.observation.source.sequence == observed_before_reuse
+                && editing_look.spatial.source.sequence == observed_before_reuse + 1
                 && editing_feature.edit_reuse_monitor[0].sequence == editing_feature.sr_sequence
                 && editing_feature.edit_reuse_monitor[0].delivery == native::EditReuseDelivery::REUSED,
             "request round-trip between source frames preserves the anchor and the adjacent reuse advances Look");
@@ -1631,11 +1655,11 @@ int Run() {
                 && native::present_restore_configuration.epoch == restore_epoch,
             "the real preset transaction turns off the request without publishing either epoch");
       check_masked_continuity();
-      const auto look_before_recovery = editing_slot.look_history.written;
+      const auto look_before_recovery = editing_look.written;
       Check(evaluate(owner, false) == 1 && model_resets.back() == 1 && model_motion == wrapper_motion.Get()
                 && editing_slot.model_reset_reasons == native::kResetEditReuseGap && editing_slot.edit_reuse == nullptr
-                && editing_slot.look_history.written != look_before_recovery
-                && native::look_history_restarts.load() == look_restarts,
+                && editing_look.written != look_before_recovery && editing_look.epoch == editing_epoch
+                && editing_look.observation.source.sequence == observed_before_reuse + 2,
             "without a composed guide the skipped source gives its next real model a local Reset and keeps adjacent Look");
       Check(evaluate(owner, false) == 1 && model_resets.back() == 0,
             "the actual local recovery is consumed exactly once");
@@ -1646,7 +1670,7 @@ int Run() {
       check_masked_continuity();
       Check(evaluate(owner, false) == 1 && model_resets.back() == 0 && editing_slot.edit_reuse != nullptr
                 && editing_slot.edit_reuse != old_anchor && editing_slot.edit_reuse->valid
-                && native::look_history_restarts.load() == look_restarts,
+                && editing_look.epoch == editing_epoch && masked_look.epoch == masked_epoch,
             "Undo seeds a new x2 anchor without resetting either continuous history");
 
       native::RequestHistoryReset();
@@ -1658,8 +1682,8 @@ int Run() {
                 && editing_slot.acknowledged_reset_epoch == reset_epoch,
             "the masked source acknowledges explicit Reset only on its own real Evaluate");
       Check(evaluate(owner, false) == 1 && model_resets.back() == 1 && editing_slot.acknowledged_reset_epoch == explicit_epoch
-                && native::look_history_restarts.load() == look_restarts + 2 && evaluate(owner, false) == 0
-                && editing_slot.acknowledged_reset_epoch == explicit_epoch,
+                && editing_look.epoch > editing_epoch && masked_look.epoch > masked_epoch
+                && evaluate(owner, false) == 0 && editing_slot.acknowledged_reset_epoch == explicit_epoch,
             "explicit Reset forces a refresh and restarts Look while subsequent reuse acknowledges nothing new");
       native::ForgetSourceHandleLocked(masked);
       native::DrainRetiredResources(true);
@@ -1866,11 +1890,37 @@ int Run() {
       Check(frame(0) == 1 && slot.edit_reuse == nullptr && native::edit_reuse_reuses.load() == low_reuses + 1,
             "actual low-grid Look transport continues to evaluate every frame");
       native::look_upsample = addon::look::kUpsampleClassic;
-      native::detail_stability = 0;
-      Check(frame(0) == 1 && slot.edit_reuse == nullptr && native::edit_reuse_reuses.load() == low_reuses + 1,
-            "actual low-grid temporal Look continues to evaluate every frame");
+      native::look_accumulation_mode = 1;
+      const auto classic_reuses = native::edit_reuse_reuses.load();
+      const auto classic_stabilized = native::look_stability_passes.load();
+      upload(wrapper_depth.Get(), std::vector<float>(16 * 16, .5f), NATIVE_INPUT_STATE, NATIVE_INPUT_STATE, 16 * 4);
+      submit_commands("Classic-low x2 seed depth");
+      for (uint32_t index = 0; index < 4; ++index) {
+        const bool refresh = index % 2 == 0;
+        if (index == 1) {
+          upload(wrapper_depth.Get(), revealed, NATIVE_INPUT_STATE, NATIVE_INPUT_STATE, 16 * 4);
+          submit_commands("Classic-low x2 revealed depth");
+        }
+        Check(frame(0) == (refresh ? 1u : 0u) && slot.edit_reuse != nullptr
+                  && slot.edit_reuse->valid && slot.edit_reuse->reused == !refresh
+                  && native::edit_reuse_reuses.load() == classic_reuses + (index + 1) / 2,
+              "eligible Classic-low with accumulation enabled keeps the actual 1/0/1/0 x2 cadence");
+        Check(slot.look_history.state.timeline.published == 0 && slot.look_history.buffers[0] == nullptr
+                  && native::look_stability_passes.load() == classic_stabilized,
+              "Classic-low x2 excludes accumulation throughout refresh and reuse");
+        if (index == 1) {
+          const auto final = stage_execution_cases::Capture(gpu, output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+          submit_commands("Classic-low x2 original selector readback");
+          const auto selected = final.Pixels();
+          constexpr size_t reveal_sample = (8 * 16 + 15) * 4;
+          Check(std::memcmp(selected.data() + reveal_sample * sizeof(uint16_t),
+                            source_values.data() + reveal_sample, 4 * sizeof(uint16_t)) == 0,
+                "Classic-low x2 still selects exact current RGBA at a disocclusion with accumulation suspended");
+        }
+      }
+      std::cout << "PASS Upscaled Classic-low accumulation suspended: calls=1/0/1/0, exact reveal RGBA\n";
 
-      native::detail_stability = 1;
+      native::look_accumulation_mode = 0;
       native::look_upsample = saved_upsample;
       native::nr_resolution_scale = 1.f;
       ++native::nr_resolution_commit_epochs[0];
@@ -2222,7 +2272,7 @@ int Run() {
       native::kSetFollowInputRes.Store(1.f);
       native::kSetLookMode.Store(1.f);
       const auto look_settings = native::LookSettingsSnapshot(true, false, 0, false);
-      Check(addon::look::GainsNeutral(look_settings) && look_settings.stabilize == 0,
+      Check(addon::look::GainsNeutral(look_settings) && look_settings.accumulation == addon::look::AccumulationMode::OFF,
             "the alternate Look setting requests an identity operation");
       Check(source_frame(sr, 0, false, false) == 0 && edited(next_finish())
                 && feature.adaptive_session->status.applied == effective_grid,
@@ -2266,7 +2316,8 @@ int Run() {
       const auto reuse_sequence = feature.sr_sequence;
       const auto anchor_sequence = anchor->source_sequence;
       const auto model = slot.handle;
-      const auto look_sequence = slot.look_reuse_sequence;
+      const auto look_sequence = slot.look_history.state.timeline.spatial.source.sequence;
+      const auto look_publication = slot.look_history.state.timeline.published;
       const auto monitor_now = native::SteadyNowNs();
       const auto recording = submission::ObserveRecording(gpu.list.Get());
       const auto& deliveries = native::adaptive_borrowed_deliveries;
@@ -2309,7 +2360,9 @@ int Run() {
             && session.status.applied == applied_grid && session.applied_generation == applied_generation
             && session.applied_ns == applied_ns && session.delivered_edit_sequence == confirmed_sequence
             && session.delivered_edit_reuse && model_calls == calls_before_replay && slot.handle == model
-            && slot.look_reuse_sequence == look_sequence && native::successful_evaluations.load() == evaluations_before_replay
+            && slot.look_history.state.timeline.spatial.source.sequence == look_sequence
+            && slot.look_history.state.timeline.published == look_publication
+            && native::successful_evaluations.load() == evaluations_before_replay
             && native::edit_reuse_refreshes.load() == refreshes_before_replay
             && native::edit_reuse_reuses.load() == reuses_before_replay && slot.edit_reuse == anchor
             && anchor->valid && anchor->reused && anchor->source_sequence == anchor_sequence
@@ -3186,8 +3239,8 @@ int Run() {
     native::pass_color_strength[0] = 1.f;
     native::pass_look_result[0].follow = false;
     native::pass_look_result[0].mode = false;
-    native::pass_look_result[0].detail_stability = 0;
-    native::detail_stability = 0;
+    native::pass_look_result[0].accumulation_mode = 1;
+    native::look_accumulation_mode = 1;
     native::direct_api.create = stage_execution_cases::Create;
     edit_model_behavior = same_stage_resolution_cases::Evaluate;
     auto& pair_calls = same_stage_resolution_cases::evaluations;
@@ -3228,27 +3281,31 @@ int Run() {
     Check(std::abs(read_red(second_layer_input, center) - read_red(first_layer_input, center)) > .025f,
           "Pass 2 Evaluate reads edited current-frame color from Pass 1");
     std::array<uint32_t, 2> look_written{};
+    std::array<uint64_t, 2> look_epochs{};
+    std::array<uint64_t, 2> look_observations{};
     std::array<uint64_t, 2> anchor_generations{};
     for (size_t pass = 0; pass < 2; ++pass) {
       const auto& call = pair_calls[pass];
       const auto& slot = pair_slots[pass];
       std::cout << "OBS Upscaled multipass pass=" << pass + 1 << " model=" << call.preset
                 << " size=" << call.input.width << 'x' << call.input.height << " intensity=" << call.intensity
-                << " reset=" << call.reset << " look=" << slot.look_history.valid
+                << " reset=" << call.reset << " look=" << (slot.look_history.state.timeline.published != 0)
                 << " anchor=" << (slot.edit_reuse != nullptr && slot.edit_reuse->valid) << '\n';
       Check(call.handle == slot.handle && call.preset == pass + 1 && call.intensity == (pass == 0 ? .5f : .75f)
                 && call.input.width == 16 && call.input.height == 16 && call.reset == 1,
             "Upscaled refresh sends each Pass's real model, working size, strength and Reset");
-      Check(slot.look_history.valid && slot.look_history.buffers[0] != nullptr && slot.edit_reuse != nullptr
+      Check((slot.look_history.state.timeline.published != 0) && slot.look_history.buffers[0] != nullptr && slot.edit_reuse != nullptr
                 && slot.edit_reuse->valid,
             "each temporal layer owns a Look history and a pre-Look anchor");
-      look_written[pass] = slot.look_history.written;
+      const auto& history = slot.look_history.state.timeline;
+      look_written[pass] = history.written;
+      look_epochs[pass] = history.epoch;
+      look_observations[pass] = history.observation.source.sequence;
       anchor_generations[pass] = slot.edit_reuse->anchor_generation;
     }
     Check(pair_slots[0].look_history.buffers[0] != pair_slots[1].look_history.buffers[0]
               && pair_slots[0].edit_reuse != pair_slots[1].edit_reuse,
           "two temporal layers never share Look buffers or the edit anchor");
-    const auto look_restarts = native::look_history_restarts.load();
     const auto group_reuses = native::edit_reuse_reuses.load();
     auto current_source = source_values;
     for (size_t channel = 0; channel < 3; ++channel) {
@@ -3274,11 +3331,14 @@ int Run() {
     }
     for (size_t pass = 0; pass < 2; ++pass) {
       const auto& slot = pair_slots[pass];
-      Check(slot.look_history.valid && slot.look_history.written != look_written[pass] && slot.edit_reuse != nullptr
-                && slot.edit_reuse->anchor_generation == anchor_generations[pass],
-            "reuse advances each Look history without moving either model anchor");
+      const auto& history = slot.look_history.state.timeline;
+      Check(history.published != 0 && history.written != look_written[pass]
+                && history.epoch == look_epochs[pass] && history.observation.source.sequence == look_observations[pass]
+                && history.spatial.source.sequence == look_observations[pass] + 1
+                && slot.edit_reuse != nullptr && slot.edit_reuse->anchor_generation == anchor_generations[pass],
+            "reuse moves each Look history without a new observation or a changed model anchor");
     }
-    Check(native::look_history_restarts.load() == look_restarts && native::edit_reuse_reuses.load() == group_reuses + 1,
+    Check(native::edit_reuse_reuses.load() == group_reuses + 1,
           "the whole group reuses once without consuming either model's old Reset");
     const auto& pair_work = native::worksets.at(native::WorksetKey{owner, output.Get()});
     const auto reused_layer_input = stage_execution_cases::Capture(gpu, pair_work.proxy, pair_work.proxy_state);
@@ -3319,12 +3379,13 @@ int Run() {
         Check(feature.source_generation == source_generation && native::history_reset_epoch.load() == reset_epoch
                   && native::nr_features_created == models && native::worksets_created == worksets
                   && native::worksets.at(workset_key).proxy == workset_proxy
-                  && native::look_history_restarts.load() == look_restarts
                   && native::edit_reuse_reuses.load() == reuses_before_options + (index + 2) / 2
                   && native::edit_reuse_fallbacks.load() == fallbacks_before_options,
               "owner-free Options preserve the two-Pass source, workset and history without fallback");
         for (size_t pass = 0; pass < anchors.size(); ++pass) {
           const auto& slot = pair_slots[pass];
+          Check(slot.look_history.state.timeline.epoch == look_epochs[pass],
+                "an owner-free Options call does not reset either Look history");
           const auto anchor_bytes = read_buffer(anchors[pass]->anchor.Get());
           if (refresh) {
             Check(pair_calls[pass].handle == model_handles[pass] && pair_calls[pass].reset == 0,
@@ -3350,10 +3411,12 @@ int Run() {
     }
     pair_slots[1].pending_reset = true;
     pair_slots[1].pending_reset_reasons = native::kResetRecovery;
-    const auto restarts_before_tail_reset = native::look_history_restarts.load();
+    const auto head_before_tail_reset = pair_slots[0].look_history.state.timeline.epoch;
+    const auto tail_before_tail_reset = pair_slots[1].look_history.state.timeline.epoch;
     pair_frame("tail-reset", 0, 2);
     Check(pair_calls[0].reset == 0 && pair_calls[1].reset == 1
-              && native::look_history_restarts.load() == restarts_before_tail_reset + 1,
+              && pair_slots[0].look_history.state.timeline.epoch == head_before_tail_reset
+              && pair_slots[1].look_history.state.timeline.epoch > tail_before_tail_reset,
           "an invalid tail anchor refreshes the group and restarts only the tail's model and Look history");
 
     // Both directions matter: the neutral layer can run before or after
@@ -3408,9 +3471,10 @@ int Run() {
     Check(std::memcmp(tail_failure.data(), current_source.data(), tail_failure.size()) == 0,
           "a model failure after an edited first Pass leaves the entire current SR output byte-exact");
     Check(std::ranges::none_of(std::span{pair_slots}.first(2), [](const auto& slot) {
-            return slot.edit_reuse != nullptr && slot.edit_reuse->valid;
+            return (slot.edit_reuse != nullptr && slot.edit_reuse->valid)
+                || slot.look_history.state.timeline.published != 0;
           }),
-          "neither temporal layer publishes a valid cache when the tail fails");
+          "neither temporal layer publishes its anchor or Look history when the tail fails");
     const auto reuses_after_failure = native::edit_reuse_reuses.load();
     pair_calls.clear();
     const auto retry_calls = frame(0);
@@ -3435,8 +3499,8 @@ int Run() {
         Check(false, "Upscaled A-to-B group matures");
       };
 
-      native::detail_stability = 2;
-      tail_look.detail_stability = 1;
+      native::look_accumulation_mode = 1;
+      tail_look.accumulation_mode = 0;
       constexpr std::array<uint64_t, 4> cadence{2, 0, 2, 0};
       std::array<std::vector<uint8_t>, cadence.size()> full_reference;
       for (const bool change_dormant_pass : {false, true}) {
@@ -3445,7 +3509,7 @@ int Run() {
         const auto& slots = feature.slots;
         std::array<std::shared_ptr<reuse::State>, 2> anchors;
         std::array<uint64_t, 2> generations{};
-        uint32_t previous_history = slots[0].look_history.written;
+        uint32_t previous_history = slots[0].look_history.state.timeline.written;
         for (size_t sample = 0; sample < cadence.size(); ++sample) {
           if (change_dormant_pass && sample == 1) {
             native::pass_transfer_strength[1] = 0.f;
@@ -3453,7 +3517,7 @@ int Run() {
             native::pass_resolution_mode[1] = 2;
             native::pass_resolution_scale[1] = .75f;
             native::pass_look_result[1].follow = false;
-            native::pass_look_result[1].detail_stability = 2;
+            native::pass_look_result[1].accumulation_mode = 1;
           }
           const auto stabilized = native::look_stability_passes.load();
           auto pixels = pair_frame("full-grid head Look", sample == 0 ? 1 : 0, cadence[sample]);
@@ -3479,11 +3543,11 @@ int Run() {
             }
           }
           const auto& history = slots[0].look_history;
-          Check(anchors[0] != anchors[1] && history.valid && history.written != previous_history
-                    && !slots[1].look_history.valid && slots[1].look_history.buffers[0] == nullptr
+          Check(anchors[0] != anchors[1] && (history.state.timeline.published != 0) && history.state.timeline.written != previous_history
+                    && (slots[1].look_history.state.timeline.published == 0) && slots[1].look_history.buffers[0] == nullptr
                     && native::look_stability_passes.load() == stabilized + 1 && slots[2].handle == nullptr,
                 "only the enabled head Look advances, including on a zero-model frame");
-          previous_history = history.written;
+          previous_history = history.state.timeline.written;
           if (change_dormant_pass) {
             Check(pixels == full_reference[sample], "dormant Pass 3 settings preserve every Upscaled output byte");
           } else {
@@ -3509,8 +3573,8 @@ int Run() {
           SplitCase{.sizes = {16, 12}, .temporal_pass = 1},
       };
       constexpr size_t tail_center = 6 * 12 + 6;
-      constexpr std::array<std::array<uint16_t, 2>, 3> split_stamps{{
-          {0x3900, 0x3b00}, {0x3a00, 0x3b00}, {0x3a00, 0x38c0}}};
+      constexpr std::array<std::array<uint16_t, 2>, 4> split_stamps{{
+          {0x3900, 0x3b00}, {0x3a00, 0x3b00}, {0x3a00, 0x38c0}, {0x3a00, 0x38c0}}};
       native::look_upsample = addon::look::kUpsampleClassic;
       native::pass_resolution_mode[0] = 2;
       for (const auto& [sizes, temporal_pass] : split_cases) {
@@ -3518,8 +3582,8 @@ int Run() {
         native::pass_resolution_scale[0] = static_cast<float>(sizes[1]) / 16.f;
         std::cout << "OBS Upscaled split grids=" << sizes[0] << '/' << sizes[1]
                   << " temporal_pass=" << temporal_pass + 1 << '\n';
-        native::detail_stability = (temporal_pass == 0 ? 2u : 1u);
-        tail_look.detail_stability = (temporal_pass == 1 ? 2u : 1u);
+        native::look_accumulation_mode = (temporal_pass == 0 ? 1u : 0u);
+        tail_look.accumulation_mode = (temporal_pass == 1 ? 1u : 0u);
         std::array<SplitFrame, split_stamps.size()> reference;
         for (const bool x2 : {false, true}) {
           same_stage_resolution_cases::stamps = split_stamps[0];
@@ -3531,34 +3595,46 @@ int Run() {
           const auto& slots = native::features.at(owner).slots;
           const auto reuses = native::edit_reuse_reuses.load();
           const auto refreshes = native::edit_reuse_refreshes.load();
-          uint32_t previous_history = slots[temporal_pass].look_history.written;
+          const auto& history = slots[temporal_pass].look_history;
+          uint64_t observed = history.state.timeline.observation.source.sequence;
           for (size_t sample = 0; sample < split_stamps.size(); ++sample) {
             same_stage_resolution_cases::stamps = split_stamps[sample];
-            auto final_output = pair_frame("split temporal", sample == 0 ? 1 : 0, 2);
-            for (size_t pass = 0; pass < sizes.size(); ++pass) {
-              const auto& call = pair_calls[pass];
-              Check(call.handle == slots[pass].handle && call.preset == pass + 1
-                        && call.input.width == sizes[pass] && call.input.height == sizes[pass]
-                        && call.output.width == sizes[pass] && call.output.height == sizes[pass],
-                    "split Upscaled Evaluate binds each model's actual input and output extent");
+            const bool refresh = !x2 || (sample % 2 == 0);
+            const auto final_output = pair_frame("mixed grids", sample == 0 ? 1 : 0, refresh ? 2u : 0u);
+            if (refresh) {
+              for (size_t pass = 0; pass < sizes.size(); ++pass) {
+                const auto& call = pair_calls[pass];
+                Check(call.handle == slots[pass].handle && call.preset == pass + 1
+                          && call.input.width == sizes[pass] && call.input.height == sizes[pass]
+                          && call.output.width == sizes[pass] && call.output.height == sizes[pass],
+                      "split Upscaled Evaluate binds each model's actual input and output extent");
+              }
             }
-            const auto& history = slots[temporal_pass].look_history;
-            Check(slots[1 - temporal_pass].look_history.buffers[0] == nullptr && history.valid
-                      && history.width == sizes[temporal_pass] && history.height == sizes[temporal_pass]
-                      && history.written != previous_history,
-                  "split Upscaled advances the selected Look history on its working grid");
-            previous_history = history.written;
-            std::array inputs{pair_calls[0].input.Pixels(), pair_calls[1].input.Pixels()};
             Check(final_output.size() == 16 * 16 * 8, "split Upscaled writes the full-resolution SR output");
-            if (x2) {
-              Check(inputs == reference[sample].inputs && final_output == reference[sample].final_output,
-                    "split Upscaled x2 fallback matches both model inputs and final RGBA with x2 off");
-            } else {
-              reference[sample] = {.inputs = std::move(inputs), .final_output = std::move(final_output)};
+            for (size_t pixel = 0; pixel < current_source.size() / 4; ++pixel) {
+              Check(std::memcmp(final_output.data() + pixel * 8 + 6, &current_source[pixel * 4 + 3], 2) == 0,
+                    "split Upscaled always preserves current SR alpha");
             }
-            Check(native::edit_reuse_reuses.load() == reuses && native::edit_reuse_refreshes.load() == refreshes
-                      && slots[0].edit_reuse == nullptr && slots[1].edit_reuse == nullptr,
-                  "split temporal Upscaled publishes neither reuse nor a refresh anchor");
+            if (x2) {
+              const auto& terminal = slots[0].edit_reuse;
+              Check(terminal != nullptr && terminal->valid && terminal->reused == !refresh
+                        && terminal->width == 16 && terminal->height == 16 && slots[1].edit_reuse == nullptr
+                        && native::edit_reuse_refreshes.load() == refreshes + sample / 2 + 1
+                        && native::edit_reuse_reuses.load() == reuses + (sample + 1) / 2,
+                    "split Upscaled retains one full-stage terminal cache and alternates actual refresh and reuse");
+              Check(history.state.timeline.published == 0 && history.buffers[0] == nullptr
+                        && slots[1 - temporal_pass].look_history.buffers[0] == nullptr,
+                    "terminal mode suspends all accumulation on both refresh and reuse");
+            } else {
+              Check(slots[1 - temporal_pass].look_history.buffers[0] == nullptr
+                        && history.state.timeline.published != 0
+                        && history.width == sizes[temporal_pass] && history.height == sizes[temporal_pass]
+                        && history.state.timeline.observation.source.sequence == observed + 1,
+                    "without x2 the selected Look observes each model on its working grid");
+              observed = history.state.timeline.observation.source.sequence;
+              reference[sample] = {.inputs = {pair_calls[0].input.Pixels(), pair_calls[1].input.Pixels()},
+                                   .final_output = final_output};
+            }
           }
         }
         if (sizes[0] == 16 && temporal_pass == 1) {
@@ -3570,15 +3646,14 @@ int Run() {
                                 - read_red(reference[1].final_output, center)) > .025f,
                 "changing only the tail model changes the actual final writeback");
         }
-        std::cout << "PASS Upscaled split temporal Look x2 fallback: grids=" << sizes[0] << '/' << sizes[1]
+        std::cout << "PASS Upscaled mixed grids: grids=" << sizes[0] << '/' << sizes[1]
                   << " temporal_pass=" << temporal_pass + 1
-                  << ", both model inputs and final RGBA match x2 off; evidence=WARP+MOCK\n";
+                  << ", terminal cadence=2/0/2/0, accumulation suspended; evidence=WARP+MOCK\n";
       }
       // A spatial-only tail can use the terminal cache. Its own Look must
       // invalidate that cache even when the parent has no Look surfaces.
-      tail_look.detail_stability = 1;
+      tail_look.accumulation_mode = 0;
       tail_look.mode = true;
-      tail_look.stabilize = 0;
       tail_look.strength = .5f;
       same_stage_resolution_cases::stamps = split_stamps[0];
       const auto reuses = native::edit_reuse_reuses.load();

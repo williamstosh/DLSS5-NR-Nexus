@@ -561,7 +561,7 @@ void RunBorrowedCore(Gpu& gpu, bool hardware, bool second_adapter) {
     addon::look_mode = false;
     addon::intensity = .5f;
     addon::transfer_strength = addon::color_strength = 1.f;
-    addon::detail_stability = 0;
+    addon::look_accumulation_mode = 1;
     addon::control_mask_enabled = false;
     addon::dedupe_mode = renodx::addons::dlss5::kDedupePerEvaluate;
     const auto texture = [&](DXGI_FORMAT format, bool output) {
@@ -877,7 +877,7 @@ void RunInline(Gpu& gpu, bool hardware, bool safety) {
   addon::nr_resolution_scale = 1.f;
   addon::feed_mode = 0;
   addon::look_mode = false;
-  addon::detail_stability = 1;
+  addon::look_accumulation_mode = 0;
   addon::transfer_strength = 1.f;
   addon::color_strength = 1.f;
   addon::intensity = .5f;
@@ -4005,7 +4005,7 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
       // the preceding sequence's cut-aware normalization/Look history.
       addon::feed_mode = 1u;
       addon::norm_governor = 0u;
-      addon::detail_stability = (sequence_test || jitter_test ? 1u : 0u);  // 0 Auto, 1 Off.
+      addon::look_accumulation_mode = (sequence_test || jitter_test ? 0u : 1u);  // These costs isolate x2 from accumulation.
       addon::control_mask_mode = addon::kControlMaskRgb;
       addon::control_mask_motion_enabled = false;
       addon::control_mask_motion_start = 2.f;
@@ -5197,8 +5197,7 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     }
     if (sequence_test && !cache_cost && !render_cache_test) {
       const auto history_look = addon::LookSettingsSnapshot(true);
-      Check(addon::detail_stability.load() == 1u && history_look.stabilize == 0u
-                && !history_look.stabilize_detail && history_look.stabilize_alpha == 0.f,
+      Check(addon::look_accumulation_mode.load() == 0u && history_look.accumulation == addon::look::AccumulationMode::OFF,
             "history fixture disables temporal Look in the effective after-path snapshot");
       const char* requested_condition = std::getenv(cache_test
           ? "NR_NEXUS_TEST_NR_CACHE_CONDITION" : "NR_NEXUS_TEST_NR_HISTORY_CONDITION");
@@ -5254,9 +5253,12 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
           {"composition", "d(t,t-2,x)=d(t,t-1,x)+d(t-1,t-2,x+d(t,t-1,x)); outside previous grid uses zero second step and valid bit1=0"},
           {"validity", "bit0: single-step same surface/in bounds; bit1: both steps valid"},
           {"feed_mode", addon::feed_mode.load()}, {"norm_governor", addon::norm_governor.load()},
-          {"detail_stability", addon::detail_stability.load()}, {"timestamp_frequency_hz", queries.frequency_hz},
-          {"look_snapshot", {{"stabilize", history_look.stabilize}, {"stabilize_detail", history_look.stabilize_detail},
-              {"stabilize_alpha", history_look.stabilize_alpha}}},
+          // Preserve the frozen analysis schema's baseline marker, not a live settings key.
+          {"detail_stability", history_look.accumulation == addon::look::AccumulationMode::OFF ? 1 : 0},
+          {"timestamp_frequency_hz", queries.frequency_hz},
+          {"edit_accumulation", static_cast<uint32_t>(history_look.accumulation)},
+          {"look_snapshot", {{"accumulation", static_cast<uint32_t>(history_look.accumulation)},
+              {"response_ms", history_look.accumulation_ms}}},
           {"timing_scope", (cache_test
               ? (xefg_cache_test
                   ? "SR/model Evaluate and whole NR chain after real SR snapshot through Record, staging and private writeback; diagnostic readbacks excluded"
@@ -5993,8 +5995,7 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
       const auto condition = cache_cost_report.at("condition").get<std::string>();
       const auto look = addon::LookSettingsSnapshot(true);
       Check(!addon::nr_adaptive_enabled.load() && !addon::look_mode.load() && !addon::control_mask_enabled.load()
-                && addon::detail_stability.load() == 1u && look.stabilize == 0u
-                && !look.stabilize_detail && look.stabilize_alpha == 0.f,
+                && addon::look_accumulation_mode.load() == 0u && look.accumulation == addon::look::AccumulationMode::OFF,
             "cache cost disables adaptive resolution, ControlMask and temporal Look");
       constexpr uint32_t total_frames = cache_cost_warmup_frames + cache_cost_sample_frames;
       constexpr UINT intervals_per_frame = 3;
@@ -8741,7 +8742,9 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
           {"prefix_host_sr_evaluates", prefix_host_evaluates}, {"prefix_nr_evaluates", prefix_nr_evaluates},
           {"motion_scale", {-2, 1}}, {"motion_base", {0, 0}}, {"jitter", {0, 0}},
           {"feed_mode", addon::feed_mode.load()}, {"norm_governor", addon::norm_governor.load()},
-          {"detail_stability", addon::detail_stability.load()},
+          // Historical report readers require the disabled baseline marker.
+          {"detail_stability", addon::look_accumulation_mode.load() == 0u ? 1 : 0},
+          {"edit_accumulation", addon::look_accumulation_mode.load()},
           {"threshold_units", "NR input pixels per frame"}, {"frames", nlohmann::json::array()}};
       ComPtr<IDXGIAdapter1> native_adapter;
       Check(SUCCEEDED(gpu.factory->EnumAdapterByLuid(gpu.device->GetAdapterLuid(), IID_PPV_ARGS(&native_adapter))),

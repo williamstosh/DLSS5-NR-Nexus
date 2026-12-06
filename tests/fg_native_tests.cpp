@@ -1090,11 +1090,15 @@ int main(int argc, char** argv) {
       feature.worksets.back().images[0] = {11};
       feature.worksets.back().views[0] = {21};
       feature.worksets.back().use_id = use_id;
-      feature.look_history_use[0] = second_use_id;
+      auto& history = feature.look_history[0];
+      history.buffers[0] = {.image = {31}, .view = {41}, .tags = {32}, .tag_view = {42}};
+      history.buffers[1] = {.image = {33}, .view = {43}, .tags = {34}, .tag_view = {44}};
+      auto look_recording = std::make_shared<native::vk::GuideSubmitProof>();
+      history.uses.push_back(look_recording);
       native::vk::OnResetCommandList(&first_list);
       native::vk::OnResetCommandList(&second_list);
       native::vk::TrackRecordedUse(&first_list, use_id);
-      native::vk::TrackRecordedUse(&second_list, second_use_id);
+      native::vk::guide_submissions.Register(reinterpret_cast<VkCommandBuffer>(second_list.identity), look_recording);
       source_result = NVSDK_NGX_Result_FAIL_InvalidParameter;
       Check(native::vk::HookedRelease<0>(
                 const_cast<NVSDK_NGX_Handle*>(source))
@@ -1131,14 +1135,18 @@ int main(int argc, char** argv) {
                 reinterpret_cast<VkCommandBuffer>(first_list.identity),
                 nullptr)
                     == reset_result
-                && native::vk::RecordedUseComplete(use_id) && !native::vk::RecordedUseComplete(second_use_id) && native::vk::released_features.size() == 1 && model_releases == 0,
+                && native::vk::RecordedUseComplete(use_id) && !look_recording->recording_ended.load()
+                && native::vk::released_features.size() == 1 && model_releases == 0 && device.destroyed_images == 0,
             "successful native Begin closes only its own old lifetime");
       Check(native::vk::HookedResetCommandBuffer(
                 reinterpret_cast<VkCommandBuffer>(second_list.identity), 0)
                     == reset_result
-                && native::vk::RecordedUseComplete(second_use_id) && native::vk::released_features.empty() && !native::vk::released_features_pending.load() && model_releases == 1 && device.destroyed_images == 1 && device.destroyed_views == 1 && native::vk::features.at(source).id == native::kFeatureDlssd,
-            "the final successful native reset retires the old source without "
-            "another source callback or touching its replacement");
+                && look_recording->recording_ended.load() && native::vk::released_features.empty()
+                && !native::vk::released_features_pending.load() && model_releases == 1
+                && device.destroyed_images == 5 && device.destroyed_views == 5
+                && native::vk::features.at(source).id == native::kFeatureDlssd,
+            "the final successful native reset retires both Look payload and tag halves "
+            "without another source callback or touching its replacement");
       native::vk::ForgetCommandList(&first_list);
       native::vk::ForgetCommandList(&second_list);
       native::vk::features.erase(source);
