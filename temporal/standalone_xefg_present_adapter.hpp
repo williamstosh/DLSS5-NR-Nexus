@@ -75,6 +75,7 @@ struct Options {
   ObserveInitialization observe_initialization = nullptr;
   standalone_xefg_output::BridgeCopyOrder* bridge_copy_order = nullptr;
   standalone_xefg_output::ResizeBuffersRouteDx12 resize_buffers;
+  standalone_xefg_output::OutputChangeRouteDx12 output_change;
 };
 
 enum class InputState : uint32_t { BASE_ONLY, CAMERA_UNAVAILABLE, BASE_UNAVAILABLE, INITIALIZATION_MISMATCH, GUIDES_UNAVAILABLE, TAGGED, SDK_REJECTED, DEPTH_PAIR_UNAVAILABLE };
@@ -441,6 +442,10 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
       if (handoff.base != nullptr && options.resize_buffers.begin != nullptr && options.resize_buffers.resize != nullptr) {
         handoff.base->SetPrivateData(standalone_xefg_output::RESIZE_BUFFERS_ROUTE_DXGI,
                                      sizeof(options.resize_buffers), &options.resize_buffers);
+      }
+      if (handoff.base != nullptr && options.output_change.set_color_space != nullptr) {
+        handoff.base->SetPrivateData(standalone_xefg_output::OUTPUT_CHANGE_ROUTE_DXGI,
+                                     sizeof(options.output_change), &options.output_change);
       }
       if (handoff.base == nullptr || FAILED(handoff.base->SetPrivateData(XEFG_SELECT_BASE_DXGI, sizeof(routes), &routes))
           || (owner->window->UsesNativeOutput() && !owner->window->TakeOutputFrom(nullptr, 0))) {
@@ -936,6 +941,12 @@ inline HRESULT ResizeBuffers(void* context, UINT count, UINT width, UINT height,
   auto& handoff = *owner.handoff;
   if (handoff.native_resize) return owner.window->ResizeNativeBuffers(handoff.base.Get(), count, width, height, format, flags);
   return handoff.base->ResizeBuffers(count, width, height, format, flags);
+}
+inline HRESULT SetColorSpace(void* context, DXGI_COLOR_SPACE_TYPE space) noexcept {
+  auto& owner = *static_cast<Owner*>(context);
+  std::unique_lock lock(owner.mutex);
+  if (owner.window != nullptr && owner.window->UsesNativeOutput()) return owner.window->SetNativeColorSpace(space);
+  return owner.handoff->base->SetColorSpace1(space);
 }
 inline void BeginResize(void* context) noexcept {
   BeginResizeChecked(context);

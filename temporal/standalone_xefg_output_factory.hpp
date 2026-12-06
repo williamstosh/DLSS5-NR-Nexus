@@ -29,6 +29,11 @@ struct ResizeBuffersRouteDx12 {
 };
 inline constexpr GUID RESIZE_BUFFERS_ROUTE_DXGI{0x59e2d261, 0x867b, 0x48ea, {0x92, 0x9b, 0x10, 0x48, 0x3e, 0xef, 0x28, 0xfa}};
 
+struct OutputChangeRouteDx12 {
+  HRESULT (*set_color_space)(void*, DXGI_COLOR_SPACE_TYPE) noexcept = nullptr;
+};
+inline constexpr GUID OUTPUT_CHANGE_ROUTE_DXGI{0x991c1593, 0x0638, 0x496b, {0x89, 0xb4, 0x50, 0x76, 0xea, 0x1e, 0x95, 0xaf}};
+
 class PhysicalOutput {
  public:
   explicit PhysicalOutput(bool managed_handoff = false) noexcept : managed_handoff_(managed_handoff) {}
@@ -47,6 +52,15 @@ class PhysicalOutput {
   std::unique_lock<std::shared_mutex> LockSubmission() noexcept {
     if (!managed_handoff_) return {};
     return std::unique_lock(submission_mutex_);
+  }
+
+  HRESULT SetColorSpaceForWriter(IDXGISwapChain4* sdk_proxy, const void* writer,
+                                 DXGI_COLOR_SPACE_TYPE space) noexcept {
+    auto submission = LockSubmission();
+    if (sdk_proxy == nullptr || writer == nullptr || !CanPresent(writer)) return DXGI_ERROR_INVALID_CALL;
+    const auto result = sdk_proxy->SetColorSpace1(space);
+    if (SUCCEEDED(result)) color_space.store(space, std::memory_order_release);
+    return result;
   }
 
   HRESULT RefreshDescription(DXGI_SWAP_CHAIN_DESC1* description, const void* sdk_writer = nullptr) noexcept {

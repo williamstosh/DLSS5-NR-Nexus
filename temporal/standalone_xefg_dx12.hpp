@@ -292,6 +292,7 @@ struct CreateInfo {
 
 struct InitializationCapacity {
   uint32_t requested_interpolations = 0;
+  bool sdk_direct = false;
   compatibility::State image_state = compatibility::State::STOCK;
   std::optional<uint32_t> device_max;
   std::optional<xefg_swapchain_result_t> format_query_result;
@@ -623,7 +624,7 @@ class Window {
     std::unique_lock lock(mutex_);
     InitializationCapacity unused;
     auto& capacity = (report != nullptr ? *report : unused);
-    capacity = {.requested_interpolations = info.settings.interpolations};
+    capacity = {.requested_interpolations = info.settings.interpolations, .sdk_direct = info.sdk_native};
     if (runtime_ != nullptr || info.runtime == nullptr || info.queue == nullptr
         || info.factory == nullptr || info.window == nullptr || info.description.BufferCount == 0
         || (info.retained_output != nullptr && info.retained_output->Chain() == nullptr)) {
@@ -1760,6 +1761,7 @@ class Window {
     }
     slots_.clear();
     resizing_ = true;
+    resize_color_requested_ = false;
     if (failure != nullptr) *failure = S_OK;
     return result;
   }
@@ -1772,6 +1774,13 @@ class Window {
     return host->ResizeForSdk(swapchain_.Get(), this, count, width, height, format, flags);
   }
 
+  HRESULT SetNativeColorSpace(DXGI_COLOR_SPACE_TYPE space) noexcept {
+    std::unique_lock lock(mutex_);
+    if (!UsesNativeOutput() || retiring_ || native_retiring_) return DXGI_ERROR_INVALID_CALL;
+    resize_color_requested_ = resizing_;
+    return physical_output_->SetColorSpaceForWriter(swapchain_.Get(), this, space);
+  }
+
   xefg_swapchain_result_t EndResize(DXGI_COLOR_SPACE_TYPE color_space, bool& base_ready) {
     std::unique_lock lock(mutex_);
     base_ready = false;
@@ -1782,9 +1791,12 @@ class Window {
       DXGI_SWAP_CHAIN_DESC1 description{};
       UINT support = 0;
       if (FAILED(swapchain_->GetDesc1(&description))) return XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
-      if (FAILED(swapchain_->CheckColorSpaceSupport(color_space, &support))
-          || (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) == 0
-          || FAILED(swapchain_->SetColorSpace1(color_space))) return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+      // ResizeBuffers may reset the DXGI color space. A color-only operation
+      // already called the SDK proxy and retains the prior color on failure.
+      if (!resize_color_requested_
+          && (FAILED(swapchain_->CheckColorSpaceSupport(color_space, &support))
+              || (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) == 0
+              || FAILED(swapchain_->SetColorSpace1(color_space)))) return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
       if (FAILED(CreateSlots(description.BufferCount))) return XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE;
     }
     const auto result = runtime_->xefgSwapChainD3D12GetProperties(context_, nullptr, 0, 0, DXGI_FORMAT_UNKNOWN, &properties_);
@@ -2220,6 +2232,7 @@ class Window {
   std::optional<xefg_swapchain_ui_composition_state_t> sdk_ui_state_;
   bool prepared_ = false;
   bool resizing_ = false;
+  bool resize_color_requested_ = false;
   bool retiring_ = false;
   bool proxy_retirement_pending_ = false;
   bool generation_available_ = true;

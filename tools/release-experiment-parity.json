@@ -326,7 +326,8 @@
             "sdk-native-admission": "^PASS SDK direct production initialization admission and staged fallback evidence=WARP\\+MOCK$",
             "sdk-native-gate-retire": "^PASS SDK direct gate retirement waits for physical queue fence evidence=WARP$",
             "legacy-pair-pacing-attribution": "^PASS legacy XeFG 2x confirmed pair preserves copied outputs and clears stale pacing evidence=WARP\\+MOCK$",
-            "sdk-native-frontend-resize": "^PASS SDK direct frontend resize retains one writer and separates B-only from 3I\\+B receipts evidence=WARP\\+MOCK$"
+            "sdk-native-frontend-resize": "^PASS SDK direct frontend resize retains one writer and separates B-only from 3I\\+B receipts evidence=WARP\\+MOCK$",
+            "sdk-native-color-resize": "^PASS SDK direct SDR to HDR10 and repeated PQ preserve the SDK writer through same-description resize evidence=WARP\\+MOCK$"
           }
         }
       ]

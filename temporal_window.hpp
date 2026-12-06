@@ -2645,7 +2645,8 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
                  + " initialized_max=" + value(capacity.initialized_max)
                  + " post_init_device_max=" + value(capacity.post_init_device_max)
                  + " applied=" + value(capacity.applied_interpolations)
-                 + " result=" + std::to_string(result));
+                 + " result=" + std::to_string(result)
+                 + " sdk_direct=" + (capacity.sdk_direct ? "1" : "0"));
            });
          },
          .bridge_copy_order = (bind_application_latency != nullptr ? dx11_copy_order : nullptr),
@@ -2656,6 +2657,9 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
                return result;
              },
              .resize = &standalone_xefg_present::ResizeBuffers,
+          },
+          .output_change = {
+              .set_color_space = &standalone_xefg_present::SetColorSpace,
          }};
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.

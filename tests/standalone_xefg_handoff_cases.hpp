@@ -105,6 +105,7 @@ struct Fixture : cases::Mock {
   DXGI_SWAP_CHAIN_DESC1 physical_desc{};
   backend::XeFGHandoffDx12 route;
   backend::standalone_xefg_output::ResizeBuffersRouteDx12 resize_route;
+  backend::standalone_xefg_output::OutputChangeRouteDx12 output_change_route;
   backend::XeFGSelectBaseWithFlagsDx12 select_with_flags = nullptr;
   std::optional<backend::XeFGDx11CopyOrderControl> copy_order_control;
   std::atomic_bool inject_old_wait{true};
@@ -121,6 +122,9 @@ struct Fixture : cases::Mock {
   } physical_resize, sdk_resize;
   unsigned physical_resizes = 0, sdk_resizes = 0;
   HRESULT next_sdk_resize = S_OK;
+  unsigned physical_color_space_calls = 0, sdk_color_space_calls = 0;
+  DXGI_COLOR_SPACE_TYPE physical_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  HRESULT next_color_space_result = S_OK;
   bool unpaced_staged_receiver = false;
   bool simulate_interpolation = false;
   bool warmed_from_base = false;
@@ -299,6 +303,9 @@ struct Fixture : cases::Mock {
       } else if (key == backend::standalone_xefg_output::RESIZE_BUFFERS_ROUTE_DXGI
                  && size == sizeof(fixture.resize_route) && data != nullptr) {
         std::memcpy(&fixture.resize_route, data, size);
+      } else if (key == backend::standalone_xefg_output::OUTPUT_CHANGE_ROUTE_DXGI
+                 && size == sizeof(fixture.output_change_route) && data != nullptr) {
+        std::memcpy(&fixture.output_change_route, data, size);
       } else if (key == backend::XEFG_SELECT_BASE_WITH_FLAGS_DXGI && size == sizeof(fixture.select_with_flags) && data != nullptr) {
         std::memcpy(&fixture.select_with_flags, data, size);
       } else if (key == backend::XEFG_DX11_COPY_ORDER_CONTROL) {
@@ -317,6 +324,12 @@ struct Fixture : cases::Mock {
         if (size == nullptr || data == nullptr || *size < sizeof(fixture.resize_route)) return E_INVALIDARG;
         *size = sizeof(fixture.resize_route);
         std::memcpy(data, &fixture.resize_route, *size);
+        return S_OK;
+      }
+      if (key == backend::standalone_xefg_output::OUTPUT_CHANGE_ROUTE_DXGI && fixture.output_change_route.set_color_space != nullptr) {
+        if (size == nullptr || data == nullptr || *size < sizeof(fixture.output_change_route)) return E_INVALIDARG;
+        *size = sizeof(fixture.output_change_route);
+        std::memcpy(data, &fixture.output_change_route, *size);
         return S_OK;
       }
       if (key == backend::XEFG_SELECT_BASE_WITH_FLAGS_DXGI && fixture.select_with_flags != nullptr) {
@@ -1798,13 +1811,25 @@ inline int RunNativeFactoryOwnershipCase() {
   Fixture fixture;
   Fixture::active = &fixture;
   const DXGI_SWAP_CHAIN_DESC1 description{
-      .Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
+      .Width = 32, .Height = 32, .Format = DXGI_FORMAT_R10G10B10A2_UNORM, .SampleDesc = {1, 0},
       .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
       .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
   if (!check(SUCCEEDED(fixture.InitializeFixture(description)), "initialize WARP and the mock physical receiver")) return 1;
   fixture.proxy.Set(20, +[](cases::Mock::Com* object, HWND* result) -> HRESULT {
     *result = reinterpret_cast<HWND>(&Fixture::Get(object));
     return S_OK;
+  });
+  fixture.proxy.Set(38, +[](cases::Mock::Com* object, DXGI_COLOR_SPACE_TYPE space) -> HRESULT {
+    auto& state = Fixture::Get(object);
+    ++state.physical_color_space_calls;
+    if (const auto result = std::exchange(state.next_color_space_result, S_OK); FAILED(result)) return result;
+    state.physical_color_space = space;
+    return S_OK;
+  });
+  fixture.sdk_proxy.Set(38, +[](cases::Mock::Com* object, DXGI_COLOR_SPACE_TYPE space) -> HRESULT {
+    auto& state = Fixture::Get(object);
+    ++state.sdk_color_space_calls;
+    return state.sdk_chain->SetColorSpace1(space);
   });
   constexpr D3D12_COMMAND_QUEUE_DESC direct_queue{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
   if (!check(SUCCEEDED(fixture.graphics_device->CreateCommandQueue(&direct_queue, IID_PPV_ARGS(&fixture.generation_queue))),
@@ -1866,8 +1891,10 @@ inline int RunNativeFactoryOwnershipCase() {
     unsigned begins = 0, ends = 0, legacy_begins = 0;
     uint64_t source = 0;
     bool seeded = false;
+    bool route_color_to_sdk = true;
     HRESULT next_begin_result = S_OK, next_present_result = S_OK;
     backend::ApplicationFrameIdentityDxgi submitted_source{};
+    DXGI_COLOR_SPACE_TYPE prepared_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     std::array<backend::WindowReceiptDx12, 5> accepted{};
     size_t accepted_count = 0;
   } bound{fixture, *physical, base_writer, &old_sdk_writer};
@@ -1895,8 +1922,14 @@ inline int RunNativeFactoryOwnershipCase() {
                   return sdk.host->ResizeForSdk(sdk.fixture.sdk_proxy.As<IDXGISwapChain4>(), sdk.writer,
                                                 count, width, height, format, flags);
                 }};
+            const staged::OutputChangeRouteDx12 output_change{
+                .set_color_space = state->route_color_to_sdk ? +[](void* context, DXGI_COLOR_SPACE_TYPE space) noexcept {
+                  auto& sdk = *static_cast<BoundSdk*>(context);
+                  return sdk.physical.SetColorSpaceForWriter(sdk.fixture.sdk_proxy.As<IDXGISwapChain4>(), sdk.writer, space);
+                } : nullptr};
             if (FAILED(state->host->SetPrivateData(backend::XEFG_SELECT_BASE_DXGI, sizeof(handoff), &handoff))
-                || FAILED(state->host->SetPrivateData(staged::RESIZE_BUFFERS_ROUTE_DXGI, sizeof(route), &route))) {
+                || FAILED(state->host->SetPrivateData(staged::RESIZE_BUFFERS_ROUTE_DXGI, sizeof(route), &route))
+                || FAILED(state->host->SetPrivateData(staged::OUTPUT_CHANGE_ROUTE_DXGI, sizeof(output_change), &output_change))) {
               return backend::WindowResult::FAILED;
             }
             *owner = state;
@@ -1906,6 +1939,7 @@ inline int RunNativeFactoryOwnershipCase() {
           },
           .prepare = +[](void* context, const backend::WindowFrameDx12* frame, backend::WindowReceiptDx12* receipt) noexcept {
             auto& sdk = *static_cast<BoundSdk*>(context);
+            sdk.prepared_color_space = frame->color_space;
             *receipt = {.result = backend::WindowResult::READY,
                         .source_epoch = frame->source_epoch, .source_sequence = frame->source_sequence,
                         .reset_to_scratch = !sdk.seeded};
@@ -1913,13 +1947,21 @@ inline int RunNativeFactoryOwnershipCase() {
           },
           .disable = +[](void*) noexcept {},
           .observe_present = +[](void*, HRESULT) noexcept {},
-          .begin_resize = +[](void* context) noexcept { ++static_cast<BoundSdk*>(context)->legacy_begins; },
-          .end_resize = +[](void* context, DXGI_COLOR_SPACE_TYPE) noexcept {
+          .begin_resize = +[](void* context) noexcept {
+            auto& sdk = *static_cast<BoundSdk*>(context);
+            ++sdk.legacy_begins;
+            if (!sdk.route_color_to_sdk) {
+              auto submission = sdk.physical.LockSubmission();
+              sdk.physical.ChangeWriter(sdk.writer, sdk.host);
+            }
+          },
+          .end_resize = +[](void* context, DXGI_COLOR_SPACE_TYPE space) noexcept {
             auto& sdk = *static_cast<BoundSdk*>(context);
             ++sdk.ends;
             DXGI_SWAP_CHAIN_DESC1 actual{};
-            return SUCCEEDED(sdk.physical.RefreshDescription(&actual, sdk.writer))
-                && SUCCEEDED(sdk.host->RefreshSdkStorage(sdk.writer, actual))
+            const auto* writer = sdk.route_color_to_sdk ? sdk.writer : static_cast<const void*>(sdk.host);
+            return sdk.fixture.physical_color_space == space && SUCCEEDED(sdk.physical.RefreshDescription(&actual, writer))
+                && SUCCEEDED(sdk.host->RefreshSdkStorage(writer, actual))
                 ? backend::WindowResult::READY : backend::WindowResult::FAILED;
           },
           .query = +[](void*, backend::WindowStatusDx12* status) noexcept { *status = {}; },
@@ -1972,6 +2014,11 @@ inline int RunNativeFactoryOwnershipCase() {
       return frontend.GetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, &size, &identity) == S_OK
           ? identity : backend::ApplicationFrameIdentityDxgi{};
     };
+    const auto sdk_owns_original_chain = [&] {
+      return old_factory->Attached() && physical->CanPresent(&old_sdk_writer)
+          && physical->Chain() == original_chain && physical->DisplayQueue() == fixture.application_queue.Get()
+          && fixture.creations == 1;
+    };
     const auto resize = [&](UINT extent, DXGI_FORMAT format, const char* message) {
       const auto previous_generation = source_identity().buffer_generation;
       const auto previous_sdk_resizes = fixture.sdk_resizes;
@@ -1986,9 +2033,7 @@ inline int RunNativeFactoryOwnershipCase() {
                        && bound.begins == previous_begins + 1 && bound.ends == previous_ends + 1 && bound.legacy_begins == 0
                        && fixture.sdk_resizes == previous_sdk_resizes + 1 && fixture.physical_resizes == previous_physical_resizes + 1
                        && matches(fixture.sdk_resize) && matches(fixture.physical_resize)
-                       && old_factory->Attached() && physical->CanPresent(&old_sdk_writer)
-                       && physical->Chain() == original_chain && physical->DisplayQueue() == fixture.application_queue.Get()
-                       && fixture.creations == 1 && buffer_width() == extent
+                       && sdk_owns_original_chain() && buffer_width() == extent
                        && previous_generation != 0 && source_identity().buffer_generation == previous_generation + 1,
                    message);
     };
@@ -2058,6 +2103,31 @@ inline int RunNativeFactoryOwnershipCase() {
                    && fixture.sdk_resizes == 0 && fixture.physical_resizes == 0,
                "the inactive host writer cannot resize or present the SDK's physical chain")) return 1;
 
+    constexpr auto sdr = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    constexpr auto pq = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    const auto sdr_identity = source_identity();
+    const auto sdr_outputs = fixture.presented.load();
+    if (!check(settings.window.color_space == sdr && fixture.physical_color_space == sdr
+                   && physical->color_space.load() == sdr && sdr_identity.buffer_generation != 0,
+               "the 10-bit application starts on the SDK chain with default SDR")) return 1;
+    if (!check(frontend.SetColorSpace1(pq) == S_OK && fixture.sdk_color_space_calls == 1
+                   && fixture.physical_color_space_calls == 1 && fixture.physical_color_space == pq
+                   && physical->color_space.load() == pq && sdk_owns_original_chain()
+                   && source_identity().buffer_generation == sdr_identity.buffer_generation + 1
+                   && bound.begins == 1 && bound.ends == 1 && bound.legacy_begins == 0
+                   && fixture.sdk_resizes == 0 && fixture.physical_resizes == 0 && fixture.presented == sdr_outputs,
+               "SDR to PQ commits one SDK and physical color change while retaining the SDK writer")) return 1;
+    const auto pq_identity = source_identity();
+    const auto pq_begins = bound.begins;
+    const auto pq_ends = bound.ends;
+    if (!check(frontend.SetColorSpace1(pq) == S_OK && fixture.sdk_color_space_calls == 2
+                   && fixture.physical_color_space_calls == 2 && fixture.physical_color_space == pq
+                   && physical->color_space.load() == pq && sdk_owns_original_chain()
+                   && source_identity() == pq_identity && bound.begins == pq_begins && bound.ends == pq_ends
+                   && fixture.sdk_resizes == 0 && fixture.physical_resizes == 0 && fixture.presented == sdr_outputs
+                   && bound.legacy_begins == 0,
+               "repeating PQ reaches the SDK and physical chain once without advancing the source generation")) return 1;
+
     constexpr GUID previous_buffer_tag{0x5db54afe, 0x1487, 0x4f60, {0xa9, 0x76, 0x75, 0x9a, 0xe1, 0x5c, 0x08, 0x31}};
     constexpr UINT marker = 1;
     if (!check(fixture.backbuffers.front()->SetPrivateData(previous_buffer_tag, sizeof(marker), &marker) == S_OK,
@@ -2071,18 +2141,32 @@ inline int RunNativeFactoryOwnershipCase() {
                    && new_buffer->GetPrivateData(previous_buffer_tag, &marker_size, &previous_marker) == DXGI_ERROR_NOT_FOUND,
                "same-description resize replaces the physical buffer at the original size and format")) return 1;
     if (!present_resized_group(true)) return 1;
+    if (!check(bound.prepared_color_space == pq && fixture.physical_color_space == pq
+                   && physical->color_space.load() == pq && sdk_owns_original_chain(),
+               "after same-description resize the source keeps PQ and the SDK still owns both B and I")) return 1;
+
+    const auto hdr_identity = source_identity();
+    const auto hdr_outputs = fixture.presented.load();
+    fixture.next_color_space_result = DXGI_ERROR_INVALID_CALL;
+    if (!check(frontend.SetColorSpace1(sdr) == DXGI_ERROR_INVALID_CALL && fixture.sdk_color_space_calls == 3
+                   && fixture.physical_color_space_calls == 3 && fixture.physical_color_space == pq
+                   && physical->color_space.load() == pq && sdk_owns_original_chain()
+                   && source_identity() == hdr_identity && fixture.presented == hdr_outputs && bound.legacy_begins == 0,
+               "a rejected color change retains PQ, the SDK writer and the source generation")) return 1;
 
     const auto previous_generation = source_identity().buffer_generation;
+    const auto previous_begins = bound.begins;
+    const auto previous_ends = bound.ends;
     fixture.next_sdk_resize = DXGI_ERROR_INVALID_CALL;
     if (!check(frontend.ResizeBuffers(3, 40, 40, DXGI_FORMAT_UNKNOWN, description.Flags) == DXGI_ERROR_INVALID_CALL
-                   && bound.begins == 3 && bound.ends == 2 && bound.legacy_begins == 0
+                   && bound.begins == previous_begins + 1 && bound.ends == previous_ends + 1 && bound.legacy_begins == 0
                    && fixture.sdk_resizes == 2 && fixture.physical_resizes == 1 && fixture.physical_desc.Width == 32
                    && buffer_width() == 32 && source_identity().buffer_generation == previous_generation
                    && physical->CanPresent(&old_sdk_writer) && old_factory->Attached(),
                "propagate a failed SDK resize and recover the old storage without a bypass")) return 1;
     if (!check(frontend.Present(0, 0) == S_OK && bound.accepted_count == 3
                    && bound.accepted[2].reset_to_scratch && !bound.accepted[2].generation_scheduled
-                   && bound.accepted[2].source_epoch == previous_generation
+                   && bound.accepted[2].source_epoch == previous_generation && bound.prepared_color_space == pq
                    && fixture.presented == 10 && fixture.physical_outputs[9] == Output::OLD_SDK_BASE,
                "after a failed resize only the recovered SDK writer submits the seed B")) return 1;
     if (!resize(40, DXGI_FORMAT_UNKNOWN, "changed-size resize also reaches the SDK proxy and original chain once")) return 1;
@@ -2136,10 +2220,27 @@ inline int RunNativeFactoryOwnershipCase() {
       Output::OLD_SDK_BASE, Output::OLD_INTERPOLATION, Output::OLD_INTERPOLATION, Output::OLD_INTERPOLATION, Output::OLD_SDK_BASE,
       Output::BASE,
       Output::NEW_INTERPOLATION, Output::NEW_INTERPOLATION, Output::NEW_INTERPOLATION, Output::NEW_SDK_BASE};
-  return check(fixture.AdmitTagged(Output::NEW_SDK_BASE, 1, 0, sdk_chain.Get()) == S_OK
-                   && fixture.presented == expected.size() && fixture.creations == 1
-                   && std::equal(expected.begin(), expected.end(), fixture.physical_outputs.begin()),
-               "the physical receiver sees each old, transition and new base once") ? 0 : 1;
+  if (!check(fixture.AdmitTagged(Output::NEW_SDK_BASE, 1, 0, sdk_chain.Get()) == S_OK
+                 && fixture.presented == expected.size() && fixture.creations == 1
+                 && std::equal(expected.begin(), expected.end(), fixture.physical_outputs.begin()),
+             "the physical receiver sees each old, transition and new base once")) return 1;
+
+  bound.writer = &sdk_replacement_writer;
+  bound.route_color_to_sdk = false;
+  constexpr auto sdr = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  constexpr auto pq = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+  if (!check(physical->SetColorSpaceForWriter(fixture.sdk_proxy.As<IDXGISwapChain4>(), bound.writer, sdr) == S_OK,
+             "reset the retained chain to SDR for the legacy color route comparison")) return 1;
+  const auto sdk_color_calls = fixture.sdk_color_space_calls;
+  const auto physical_color_calls = fixture.physical_color_space_calls;
+  const auto legacy_begins = bound.legacy_begins;
+  dxgi::FrontendDx12 legacy_frontend(settings);
+  return check(legacy_frontend.initialized && legacy_frontend.SetColorSpace1(pq) == S_OK
+                   && bound.legacy_begins == legacy_begins + 1 && fixture.sdk_color_space_calls == sdk_color_calls
+                   && fixture.physical_color_space_calls == physical_color_calls + 1 && fixture.physical_color_space == pq
+                   && physical->CanPresent(base_writer) && !physical->CanPresent(&sdk_replacement_writer)
+                   && physical->Chain() == original_chain && fixture.creations == 1,
+               "without the native color route, SDR to PQ succeeds only after relinquishing the SDK writer") ? 0 : 1;
 }
 
 inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers) {
@@ -2730,6 +2831,7 @@ inline int Run() {
     std::puts("PASS SDK direct frontend resize retains one writer and separates B-only from 3I+B receipts evidence=WARP+MOCK");
     std::puts("PASS SDK direct same-description resize replaces buffers and submits each B and I once evidence=WARP+MOCK");
     std::puts("PASS SDK direct busy resize begin preserves the pending DO_NOT_WAIT source evidence=WARP+MOCK");
+    std::puts("PASS SDK direct SDR to HDR10 and repeated PQ preserve the SDK writer through same-description resize evidence=WARP+MOCK");
   }
   if (native_admission == 0) {
     std::puts("PASS SDK direct production initialization admission and staged fallback evidence=WARP+MOCK");
