@@ -99,6 +99,7 @@ inline constexpr Translation kRu[] = {
     {"The selected multiplier could not be applied.", "Не удалось применить выбранный множитель."},
     {"The selected multiplier is unsupported on this device.", "Устройство не поддерживает выбранный множитель."},
     {"Generated frames reported by SDK", "Число сгенерированных кадров по данным SDK"},
+    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "Рекомендуем установить в графическом драйвере или RTSS лимит кадров на 3–4 FPS ниже частоты обновления экрана."},
     {"XeLL output FPS limit", "Лимит выходных FPS XeLL"},
     {"Caps base and generated frames together. Zero adds no cap.", "Ограничивает суммарную частоту базовых и сгенерированных кадров. Ноль отключает лимит."},
     {"This window has no confirmed XeLL timing point for an output limit.", "Для этого окна нет подтверждённого момента XeLL для ограничения частоты вывода."},

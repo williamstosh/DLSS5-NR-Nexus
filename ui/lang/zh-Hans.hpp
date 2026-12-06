@@ -101,6 +101,7 @@ inline constexpr Translation kZhHans[] = {
     {"The selected multiplier could not be applied.", "无法应用所选倍率。"},
     {"The selected multiplier is unsupported on this device.", "当前设备不支持所选倍率。"},
     {"Generated frames reported by SDK", "SDK 报告的生成帧数"},
+    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "建议在显卡驱动或 RTSS 中将最高帧率设为比显示器刷新率低 3–4 FPS。"},
     {"XeLL output FPS limit", "XeLL 输出帧率上限"},
     {"Caps base and generated frames together. Zero adds no cap.", "合计限制基础帧与生成帧。设为 0 则不限。"},
     {"This window has no confirmed XeLL timing point for an output limit.", "当前窗口没有已确认可用于限帧的 XeLL 时点。"},

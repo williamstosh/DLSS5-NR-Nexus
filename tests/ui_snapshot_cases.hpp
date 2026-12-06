@@ -1086,6 +1086,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     constexpr char xefg_multiplier_combo[] = "##independent_xefg_multiplier";
     if (fg_panel_snapshot) {
       const auto& shows = shows_temporal_text;
+      const auto* cap_guidance = ui::Tr(
+          "We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.");
       const auto select_page = [&](fg_panel::Page page) {
         const bool dropdown = std::ranges::any_of(items, [](const auto& item) { return item.second.label == "##nr_pages"; });
         if (dropdown) click(find("##nr_pages"));
@@ -1150,6 +1152,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(items.at(toggle_id(runtime::kSetIndependentFg)).disabled
                 && shows(ui::Tr("Optical flow and depth estimation"))
                 && !shows(ui::Tr("Depth estimator"))
+                && shows(cap_guidance)
                 && shows(ui::Tr("Enable optical flow and depth estimation to use independent frame generation.")),
             "master Off shows the persistent dependency notice and disables the FG switch");
       click(items.at(toggle_id(runtime::kSetTemporalGuideEstimation)));
@@ -1158,8 +1161,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "enabling the master restores the dormant independent FG request");
       check(shows(engine_line("AMD FSR")) && !shows(restart_line), "the installed engine matches the initial saved engine");
       toggle_fg(false);
-      check(shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::STOPPING))),
-            "the attached window reports its existing stopping state when the request is turned Off");
+      check(shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::STOPPING))) && shows(cap_guidance),
+            "the attached AMD window reports stopping and keeps the frame cap tip when FG is Off");
       toggle_fg(true);
       check(shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::PREPARING))),
             "the attached window reports its existing preparing state when the request is turned On");

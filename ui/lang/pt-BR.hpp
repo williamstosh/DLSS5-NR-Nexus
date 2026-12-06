@@ -99,6 +99,7 @@ inline constexpr Translation kPtBr[] = {
     {"The selected multiplier could not be applied.", "Não foi possível aplicar o multiplicador selecionado."},
     {"The selected multiplier is unsupported on this device.", "Este dispositivo não aceita o multiplicador selecionado."},
     {"Generated frames reported by SDK", "Quadros gerados informados pelo SDK"},
+    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "Recomendamos limitar a taxa de quadros no driver de vídeo ou no RTSS a 3–4 FPS abaixo da taxa de atualização da tela."},
     {"XeLL output FPS limit", "Limite de FPS de saída do XeLL"},
     {"Caps base and generated frames together. Zero adds no cap.", "Limita a soma de quadros base e gerados. Zero não impõe limite."},
     {"This window has no confirmed XeLL timing point for an output limit.", "Esta janela não tem um ponto de sincronização XeLL confirmado para limitar a saída."},

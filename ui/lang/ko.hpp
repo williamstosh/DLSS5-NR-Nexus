@@ -99,6 +99,7 @@ inline constexpr Translation kKo[] = {
     {"The selected multiplier could not be applied.", "선택한 배율을 적용할 수 없었습니다."},
     {"The selected multiplier is unsupported on this device.", "이 장치는 선택한 배율을 지원하지 않습니다."},
     {"Generated frames reported by SDK", "SDK가 보고한 생성 프레임 수"},
+    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "그래픽 드라이버 또는 RTSS에서 최대 프레임 속도를 디스플레이 주사율보다 3~4 FPS 낮게 설정하는 것을 권장합니다."},
     {"XeLL output FPS limit", "XeLL 출력 FPS 제한"},
     {"Caps base and generated frames together. Zero adds no cap.", "기본 프레임과 생성 프레임의 합을 제한합니다. 0은 제한 없음입니다."},
     {"This window has no confirmed XeLL timing point for an output limit.", "이 창에는 출력 제한에 사용할 수 있는 검증된 XeLL 시점이 없습니다."},

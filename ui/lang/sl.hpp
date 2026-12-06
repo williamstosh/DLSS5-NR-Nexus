@@ -99,6 +99,7 @@ inline constexpr Translation kSl[] = {
     {"The selected multiplier could not be applied.", "Izbranega množilnika ni bilo mogoče uporabiti."},
     {"The selected multiplier is unsupported on this device.", "Naprava ne podpira izbranega množilnika."},
     {"Generated frames reported by SDK", "Ustvarjene sličice po podatku SDK"},
+    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "Priporočamo, da v grafičnem gonilniku ali RTSS nastavite omejitev hitrosti sličic na 3–4 FPS pod frekvenco osveževanja zaslona."},
     {"XeLL output FPS limit", "Omejitev izhodnih FPS XeLL"},
     {"Caps base and generated frames together. Zero adds no cap.", "Omeji seštevek osnovnih in ustvarjenih sličic. Nič pomeni brez omejitve."},
     {"This window has no confirmed XeLL timing point for an output limit.", "To okno nima potrjene časovne točke XeLL za omejitev izhoda."},

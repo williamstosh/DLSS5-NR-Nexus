@@ -99,6 +99,7 @@ inline constexpr Translation kTr[] = {
     {"The selected multiplier could not be applied.", "Seçilen çarpan uygulanamadı."},
     {"The selected multiplier is unsupported on this device.", "Bu aygıt seçilen çarpanı desteklemiyor."},
     {"Generated frames reported by SDK", "SDK'nın bildirdiği üretilen kare sayısı"},
+    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "Grafik sürücüsünde veya RTSS'de FPS sınırını ekranın yenileme hızının 3–4 FPS altına ayarlamanızı öneririz."},
     {"XeLL output FPS limit", "XeLL çıktı FPS sınırı"},
     {"Caps base and generated frames together. Zero adds no cap.", "Temel ve üretilen karelerin toplamını sınırlar. Sıfır sınır koymaz."},
     {"This window has no confirmed XeLL timing point for an output limit.", "Bu pencerenin çıktı sınırı için doğrulanmış bir XeLL zamanlama noktası yok."},

@@ -99,6 +99,7 @@ inline constexpr Translation kTh[] = {
     {"The selected multiplier could not be applied.", "ไม่สามารถใช้ตัวคูณที่เลือกได้"},
     {"The selected multiplier is unsupported on this device.", "อุปกรณ์นี้ไม่รองรับตัวคูณที่เลือก"},
     {"Generated frames reported by SDK", "จำนวนเฟรมที่สร้างตามรายงานของ SDK"},
+    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "แนะนำให้ตั้งขีดจำกัดอัตราเฟรมในไดรเวอร์กราฟิกหรือ RTSS ให้ต่ำกว่าอัตรารีเฟรชของจอแสดงผล 3–4 FPS"},
     {"XeLL output FPS limit", "ขีดจำกัด FPS เอาต์พุตของ XeLL"},
     {"Caps base and generated frames together. Zero adds no cap.", "จำกัดจำนวนเฟรมพื้นฐานและเฟรมที่สร้างรวมกัน ตั้งเป็น 0 เพื่อไม่จำกัด"},
     {"This window has no confirmed XeLL timing point for an output limit.", "หน้าต่างนี้ไม่มีจังหวะ XeLL ที่ยืนยันแล้วสำหรับจำกัดเอาต์พุต"},

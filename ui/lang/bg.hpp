@@ -99,6 +99,7 @@ inline constexpr Translation kBg[] = {
     {"The selected multiplier could not be applied.", "Избраният множител не можа да бъде приложен."},
     {"The selected multiplier is unsupported on this device.", "Устройството не поддържа избрания множител."},
     {"Generated frames reported by SDK", "Генерирани кадри, отчетени от SDK"},
+    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "Препоръчваме да зададете лимит на кадрите в графичния драйвер или в RTSS с 3–4 FPS под честотата на опресняване на дисплея."},
     {"XeLL output FPS limit", "Лимит на изходния FPS от XeLL"},
     {"Caps base and generated frames together. Zero adds no cap.", "Ограничава общата честота на основните и генерираните кадри. Нула означава без лимит."},
     {"This window has no confirmed XeLL timing point for an output limit.", "Този прозорец няма потвърдена точка на синхронизация с XeLL за изходния лимит."},

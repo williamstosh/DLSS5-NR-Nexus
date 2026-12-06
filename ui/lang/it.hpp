@@ -99,6 +99,7 @@ inline constexpr Translation kIt[] = {
     {"The selected multiplier could not be applied.", "Impossibile applicare il moltiplicatore selezionato."},
     {"The selected multiplier is unsupported on this device.", "Questo dispositivo non supporta il moltiplicatore selezionato."},
     {"Generated frames reported by SDK", "Fotogrammi generati segnalati dall'SDK"},
+    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "Consigliamo di impostare il limite di FPS nel driver grafico o in RTSS a 3–4 FPS al di sotto della frequenza di aggiornamento dello schermo."},
     {"XeLL output FPS limit", "Limite FPS in uscita XeLL"},
     {"Caps base and generated frames together. Zero adds no cap.", "Limita insieme i fotogrammi di base e quelli generati. Zero non impone limiti."},
     {"This window has no confirmed XeLL timing point for an output limit.", "Questa finestra non ha un punto temporale XeLL confermato per il limite di uscita."},

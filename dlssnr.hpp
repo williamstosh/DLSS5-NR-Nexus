@@ -34549,6 +34549,8 @@ inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_
 
 inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, const ui::PanelText& text) {
   namespace panel = ui::independent_fg_panel;
+  ImGui::TextWrapped("%s", text.Tr(
+      "We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate."));
   const auto now = SteadyNowNs();
   ObserveIndependentFgConfigurationFile(now);
   panel::Settings settings;

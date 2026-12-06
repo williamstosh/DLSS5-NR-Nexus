@@ -99,6 +99,7 @@ inline constexpr Translation kFr[] = {
     {"The selected multiplier could not be applied.", "Impossible d'appliquer le multiplicateur sélectionné."},
     {"The selected multiplier is unsupported on this device.", "Cet appareil ne prend pas en charge le multiplicateur choisi."},
     {"Generated frames reported by SDK", "Images générées signalées par le SDK"},
+    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "Nous recommandons de régler la limite d’images par seconde dans le pilote graphique ou dans RTSS à 3–4 FPS sous la fréquence de rafraîchissement de votre écran."},
     {"XeLL output FPS limit", "Limite d'IPS de sortie XeLL"},
     {"Caps base and generated frames together. Zero adds no cap.", "Limite le total des images de base et générées. 0 ne fixe aucune limite."},
     {"This window has no confirmed XeLL timing point for an output limit.", "Aucun point de synchronisation XeLL confirmé ne permet de limiter cette fenêtre."},

@@ -99,6 +99,7 @@ inline constexpr Translation kDe[] = {
     {"The selected multiplier could not be applied.", "Der gewählte Multiplikator konnte nicht angewendet werden."},
     {"The selected multiplier is unsupported on this device.", "Dieses Gerät unterstützt den gewählten Multiplikator nicht."},
     {"Generated frames reported by SDK", "Vom SDK gemeldete erzeugte Frames"},
+    {"We recommend setting the maximum frame rate in your graphics driver or RTSS to 3–4 FPS below your display refresh rate.", "Wir empfehlen, das FPS-Limit im Grafiktreiber oder in RTSS auf 3–4 FPS unter der Bildwiederholrate des Monitors einzustellen."},
     {"XeLL output FPS limit", "XeLL-Ausgabe-FPS-Limit"},
     {"Caps base and generated frames together. Zero adds no cap.", "Begrenzt Basisframes und erzeugte Frames zusammen. 0 bedeutet kein Limit."},
     {"This window has no confirmed XeLL timing point for an output limit.", "Für dieses Fenster ist kein XeLL-Zeitpunkt zur Ausgabebegrenzung bestätigt."},
