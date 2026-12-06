@@ -11,6 +11,9 @@
 #include <vector>
 
 #include "driver_nvapi_input.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "dev_xefg_stage_timing.hpp"
+#endif
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg::sdk_direct {
 
@@ -117,6 +120,14 @@ class DriverMeter {
     receipt.status = api_->SetFlipConfig(queue, target.source, &config);
     receipt.feedback = config.flipConfigFeedbackMask;
     receipt.accepted = (receipt.status == nvapi::OK && receipt.feedback == nvapi::FLIP_CONFIG_FEEDBACK_OK);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (xefg_stage_timing::Enabled()) {
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGDriverMeter", TraceLoggingLevel(5),
+                        TraceLoggingPointer(queue, "Queue"), TraceLoggingUInt32(outputs, "Outputs"),
+                        TraceLoggingInt32(receipt.status, "Status"), TraceLoggingUInt32(receipt.feedback, "Feedback"),
+                        TraceLoggingUInt32(target.source, "DisplaySource"));
+    }
+#endif
     return receipt;
   }
 
