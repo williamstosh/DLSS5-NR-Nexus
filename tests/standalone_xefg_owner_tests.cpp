@@ -8,6 +8,8 @@
 #include "standalone_xefg_pacing_cases.hpp"
 #include "standalone_xefg_handoff_cases.hpp"
 #include "standalone_xefg_direct_cases.hpp"
+#include "standalone_xefg_relay_lifetime_cases.hpp"
+#include "standalone_xefg_sdk_relay_cases.hpp"
 
 int main() {
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -34,6 +36,7 @@ int main() {
     std::cout << "PASS standalone XeFG locked image fingerprints evidence=CPU\n";
   }
   standalone_xefg_owner_cases::Run(check);
+  standalone_xefg_relay_lifetime_cases::Run(check);
   const auto pacing_begin = failures;
   standalone_xefg_pacing_cases::Run(check);
   if (failures == pacing_begin) {
@@ -48,6 +51,11 @@ int main() {
   standalone_xefg_direct_cases::RunFirstGateFeedback(check);
   if (failures == first_gate_begin) {
     std::cout << "PASS SDK direct first-I readiness feedback and generation isolation evidence=CPU\n";
+  }
+  const auto relay_begin = failures;
+  standalone_xefg_sdk_relay_cases::Run(check);
+  if (failures == relay_begin) {
+    std::cout << "PASS SDK queue relay retains one writer and forwards DXGI results evidence=WARP+MOCK\n";
   }
   const bool handoff = standalone_xefg_handoff_cases::Run() == 0;
   check(handoff, "staged DX12 FG handoff under a held old fence");

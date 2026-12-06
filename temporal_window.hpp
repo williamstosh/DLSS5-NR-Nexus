@@ -2650,7 +2650,12 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
                  + " post_init_device_max=" + value(capacity.post_init_device_max)
                  + " applied=" + value(capacity.applied_interpolations)
                  + " result=" + std::to_string(result)
-                 + " sdk_direct=" + (capacity.sdk_direct ? "1" : "0"));
+                 + " sdk_direct=" + (capacity.sdk_direct ? "1" : "0")
+                 + " sdk_queue_relay=" + (capacity.sdk_queue_relay ? "1" : "0")
+                 + (replacing ? std::string(" retained_factory=") + capacity.retained_factory.stage
+                          + " retained_factory_hr=" + value(capacity.retained_factory.factory_hr)
+                          + " retained_transport_hr=" + value(capacity.retained_factory.transport_hr)
+                      : ""));
            });
          },
          .bridge_copy_order = (bind_application_latency != nullptr ? dx11_copy_order : nullptr),

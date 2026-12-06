@@ -277,9 +277,10 @@ inline xefg_swapchain_result_t InitializeWindow(sdk::Window* window, const sdk::
   if (native_application_queue != nullptr && setup.runtime != nullptr && setup.runtime->SupportsStagedMultiframe(requested)) {
     auto native = setup;
     native.sdk_native = true;
-    // A retained DXGI chain keeps its creation queue. Input copies still use
-    // setup.application_queue and the ingress fence before SDK tagging.
-    native.queue = (setup.retained_output != nullptr ? setup.retained_output->DisplayQueue() : native_application_queue);
+    // Intel can queue a wait for a future output here. The retained factory
+    // must still be able to submit its physical copy on the creation queue
+    // while this application queue is waiting for that output.
+    native.queue = native_application_queue;
     native.maximum_interpolations = requested;
     const auto result = initialize(native);
     if (result >= 0) return result;
@@ -908,8 +909,13 @@ inline HRESULT BeginResizeChecked(void* context, bool preserve_native = false) n
   HRESULT failure = S_OK;
   xefg_swapchain_result_t result;
   if (owner.handoff != nullptr) {
+    // The checked DXGI route can leave the live layout and writer in place.
+    if (preserve_native && owner.window != nullptr && owner.window->HasPendingRelayOutput()) {
+      owner.diagnostics.resize_begin_result = XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
+      return DXGI_ERROR_WAS_STILL_DRAWING;
+    }
     auto& handoff = *owner.handoff;
-    const bool native_resize = preserve_native && owner.window != nullptr && owner.window->UsesNativeOutput();
+    const bool native_resize = preserve_native && owner.window != nullptr && owner.window->CanResizeNativeInPlace();
     if (native_resize) {
       result = owner.window->BeginResize(&failure);
       if (failure == DXGI_ERROR_WAS_STILL_DRAWING) {

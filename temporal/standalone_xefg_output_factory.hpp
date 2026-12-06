@@ -12,6 +12,7 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <utility>
 
@@ -91,6 +92,12 @@ class PhysicalOutput {
   DXGI_SWAP_CHAIN_DESC1 description_{};
 };
 
+struct RetainedFactoryResult {
+  const char* stage = "not-entered";
+  std::optional<HRESULT> factory_hr;
+  std::optional<HRESULT> transport_hr;
+};
+
 class Factory final : public IDXGIFactory7 {
  public:
   // original_factory is the non-null native factory used by the physical callback.
@@ -99,7 +106,8 @@ class Factory final : public IDXGIFactory7 {
   Factory(HWND window, IDXGIFactory2* original_factory, IDXGIOutput* bound_output, ID3D12Device* expected_device,
           CreatePhysical create_physical, WrapOutput wrap_output, std::shared_ptr<void> wrap_context,
           DeviceIdentity identify = nullptr, bool high_priority_display_queue = false,
-          std::shared_ptr<PhysicalOutput> physical_output = {}, bool sdk_native = false) noexcept
+          std::shared_ptr<PhysicalOutput> physical_output = {}, bool sdk_native = false,
+          bool allow_sdk_queue_relay = false) noexcept
       : window_(window),
         original_(original_factory),
         bound_output_(bound_output),
@@ -110,7 +118,8 @@ class Factory final : public IDXGIFactory7 {
         identify_(identify),
         high_priority_display_queue_(high_priority_display_queue),
         physical_output_(std::move(physical_output)),
-        sdk_native_(sdk_native) {
+        sdk_native_(sdk_native), allow_sdk_queue_relay_(allow_sdk_queue_relay),
+        retaining_output_(physical_output_ != nullptr && physical_output_->Chain() != nullptr) {
     original_.As(&factory3_);
     original_.As(&factory4_);
     original_.As(&factory5_);
@@ -122,6 +131,8 @@ class Factory final : public IDXGIFactory7 {
     const auto creation = creation_.load();
     return creation == Creation::VIRTUAL_PUBLISHED || creation == Creation::NATIVE_PUBLISHED;
   }
+  ID3D12CommandQueue* NativeProducer() const noexcept { return native_producer_.Get(); }
+  RetainedFactoryResult ReadRetainedResult() const noexcept { return retained_result_.load(std::memory_order_relaxed); }
   void FinishInitialization() noexcept {
     auto available = Creation::AVAILABLE;
     creation_.compare_exchange_strong(available, Creation::CLOSED);
@@ -186,21 +197,30 @@ class Factory final : public IDXGIFactory7 {
                                                    const DXGI_SWAP_CHAIN_DESC1* description,
                                                    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen,
                                                    IDXGIOutput* restrict_output, IDXGISwapChain1** output) override {
-    if (output == nullptr) return DXGI_ERROR_INVALID_CALL;
+    const auto finish = [&](const char* stage, HRESULT hr, std::optional<HRESULT> transport_hr = {}) noexcept {
+      if (retaining_output_) {
+        retained_result_.store({.stage = stage, .factory_hr = hr, .transport_hr = transport_hr},
+                               std::memory_order_relaxed);
+      }
+      return hr;
+    };
+    if (output == nullptr) return finish("invalid-arguments", DXGI_ERROR_INVALID_CALL);
     *output = nullptr;
     if (window == nullptr || window != window_ || device_or_queue == nullptr || description == nullptr
-        || create_physical_ == nullptr) return DXGI_ERROR_INVALID_CALL;
+        || create_physical_ == nullptr) return finish("invalid-arguments", DXGI_ERROR_INVALID_CALL);
 
     auto available = Creation::AVAILABLE;
     // Reserve before invoking either callback, which can reenter this factory or
     // dispatch to another thread. Keep the claim across the unpublished candidate and fallback.
-    if (!creation_.compare_exchange_strong(available, Creation::CREATING)) return DXGI_ERROR_INVALID_CALL;
+    if (!creation_.compare_exchange_strong(available, Creation::CREATING)) {
+      return finish("factory-claim", DXGI_ERROR_INVALID_CALL);
+    }
 
     auto* physical_output = (restrict_output != nullptr ? restrict_output : bound_output_.Get());
     if (physical_output_ != nullptr && !owns_physical_output_) {
       if (physical_output_->presenter_attached_.exchange(true, std::memory_order_acq_rel)) {
         creation_.store(Creation::CLOSED);
-        return DXGI_ERROR_INVALID_CALL;
+        return finish("physical-claim", DXGI_ERROR_INVALID_CALL);
       }
       owns_physical_output_ = true;
     }
@@ -273,25 +293,37 @@ class Factory final : public IDXGIFactory7 {
           || FAILED(physical_output_->queue_->GetDevice(IID_PPV_ARGS(&display_device)))
           || !SameObject(producer_device.Get(), display_device.Get(), identify_)) {
         creation_.store(Creation::CLOSED);
-        return DXGI_ERROR_INVALID_CALL;
+        return finish("description-or-device", DXGI_ERROR_INVALID_CALL);
       }
       if (sdk_native_) {
         // Returning an existing DXGI target cannot change its queue. Intel
         // must be able to use the actual queue supplied at physical creation.
-        if (!SameObject(producer.Get(), physical_output_->queue_.Get())) {
+        if (!SameObject(producer.Get(), physical_output_->queue_.Get(), identify_)) {
+          // Intel created a new producer for this context. Keep the HWND's
+          // original display queue and return a synchronous transport, if supplied.
+          if (allow_sdk_queue_relay_ && wrap_output_ != nullptr) {
+            const auto result = try_wrap(physical_output_->chain_.Get(), physical_output_->queue_.Get(), false);
+            if (result == S_OK) {
+              native_producer_ = producer;
+              return finish("sync-relay", S_OK, result);
+            }
+            creation_.store(Creation::CLOSED);
+            return finish("sync-relay", DXGI_ERROR_UNSUPPORTED, result);
+          }
           creation_.store(Creation::CLOSED);
-          return DXGI_ERROR_UNSUPPORTED;
+          return finish("different-queue", DXGI_ERROR_UNSUPPORTED);
         }
         const auto result = physical_output_->chain_->QueryInterface(IID_PPV_ARGS(output));
+        if (SUCCEEDED(result)) native_producer_ = producer;
         creation_.store(SUCCEEDED(result) ? Creation::NATIVE_PUBLISHED : Creation::CLOSED);
-        return result;
+        return finish("direct-return", result);
       }
       const auto result = try_wrap(physical_output_->chain_.Get(), physical_output_->queue_.Get(), false);
       if (result != S_OK) {
         creation_.store(Creation::CLOSED);
-        return (FAILED(result) ? result : DXGI_ERROR_UNSUPPORTED);
+        return finish("staged-wrap", FAILED(result) ? result : DXGI_ERROR_UNSUPPORTED, result);
       }
-      return S_OK;
+      return finish("staged-wrap", S_OK, result);
     }
     if (sdk_native_) {
       if (!can_try_display || physical_output_ == nullptr) {
@@ -311,6 +343,7 @@ class Factory final : public IDXGIFactory7 {
 
       physical_output_->chain_ = std::move(native4);
       physical_output_->queue_ = producer;
+      native_producer_ = producer;
       physical_output_->restriction_ = physical_output;
       physical_output_->window_ = window;
       physical_output_->request_ = *description;
@@ -481,6 +514,10 @@ class Factory final : public IDXGIFactory7 {
   const bool high_priority_display_queue_;
   const std::shared_ptr<PhysicalOutput> physical_output_;
   const bool sdk_native_;
+  const bool allow_sdk_queue_relay_;
+  const bool retaining_output_;
+  std::atomic<RetainedFactoryResult> retained_result_{};
+  Microsoft::WRL::ComPtr<ID3D12CommandQueue> native_producer_;
   bool owns_physical_output_ = false;
 };
 

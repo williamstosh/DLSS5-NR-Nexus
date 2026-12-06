@@ -92,12 +92,22 @@ class Timing : public std::enable_shared_from_this<Timing> {
     bool nexus_legacy_pair = false;
   };
 
+  struct SdkRelaySetupFailure {
+    const char* method = nullptr;
+    HRESULT result = S_OK;
+    UINT value = 0;
+  };
+
   explicit Timing(ID3D12CommandQueue* source_queue, std::shared_ptr<PhysicalOutput> physical = {},
                   bool foreground_writer = true, UINT max_paced_interpolations = 1,
-                  BridgeCopyOrder* bridge_copy_order = nullptr, bool pace_output = true) noexcept
+                  BridgeCopyOrder* bridge_copy_order = nullptr, bool pace_output = true,
+                  const void* sdk_relay_writer = nullptr) noexcept
       : physical_(std::move(physical)), foreground_writer_(foreground_writer), bridge_copy_order_(bridge_copy_order),
-        snapshot_group_size_(max_paced_interpolations > 1 ? max_paced_interpolations + 1 : 0),
-        snapshot_count_(3 * snapshot_group_size_), pace_output_(pace_output), source_queue_(source_queue) {
+        sdk_relay_writer_(sdk_relay_writer),
+        snapshot_group_size_(sdk_relay_writer == nullptr && max_paced_interpolations > 1 ? max_paced_interpolations + 1 : 0),
+        snapshot_count_(3 * snapshot_group_size_), pace_output_(pace_output && sdk_relay_writer == nullptr),
+        source_queue_(source_queue) {
+    if (sdk_relay_writer_ != nullptr) return;
     LARGE_INTEGER frequency{};
     QueryPerformanceFrequency(&frequency);
     frequency_ = frequency.QuadPart;
@@ -141,12 +151,26 @@ class Timing : public std::enable_shared_from_this<Timing> {
   }
 
   bool Available() const noexcept {
+    if (sdk_relay_writer_ != nullptr) return physical_ != nullptr && physical_->ManagedHandoff() && bridge_copy_order_ == nullptr;
     return frequency_ > 0 && cancel_ != nullptr && timer_ != nullptr;
+  }
+
+  std::optional<SdkRelaySetupFailure> ReadSdkRelaySetupFailure() noexcept {
+    std::shared_lock lock(mutex_);
+    return sdk_relay_setup_failure_;
+  }
+
+  void RecordSdkRelaySetupFailure(SdkRelaySetupFailure failure) noexcept {
+    std::unique_lock lock(mutex_);
+    if (!sdk_relay_setup_failure_.has_value()) {
+      sdk_relay_setup_failure_ = failure;
+    }
   }
 
   const std::shared_ptr<PhysicalOutput> physical_;
   const bool foreground_writer_;
   BridgeCopyOrder* const bridge_copy_order_;
+  const void* const sdk_relay_writer_;
   const UINT snapshot_group_size_;
   // Accept a whole source while the previous two can still own in-flight snapshots.
   const UINT snapshot_count_;
@@ -231,7 +255,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
     const auto pacing_epoch = pacing_evidence_.load(std::memory_order_relaxed) & ~PACING_CONFIRMED;
     // The managed legacy receiver owns physical release even when the optional
     // timer is off. The SDK-only path has no managed writer or confirmed range.
-    const bool nexus_legacy_pair = legacy_pair && snapshot_count_ == 0 && foreground_writer_
+    const bool nexus_legacy_pair = legacy_pair && sdk_relay_writer_ == nullptr && snapshot_count_ == 0 && foreground_writer_
         && physical_ != nullptr && physical_->ManagedHandoff();
     for (const auto& stamp : sources_) {
       if (source_id != 0 && stamp.source_id == source_id && stamp.generation == generation_) {
@@ -313,7 +337,11 @@ class Timing : public std::enable_shared_from_this<Timing> {
     return {.target = target, .source_ready = gpu_ready, .batch_base = policy_.BatchBase(), .scheduled = true};
   }
 
-  void Expedite() const noexcept { SetEvent(cancel_); }
+  void Expedite() const noexcept {
+    if (cancel_ != nullptr) {
+      SetEvent(cancel_);
+    }
+  }
 
   // Only the physical presenter arms this timer.
   HANDLE ArmDeadline(int64_t target) const noexcept {
@@ -426,6 +454,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
   }
 
   std::shared_mutex mutex_;
+  std::optional<SdkRelaySetupFailure> sdk_relay_setup_failure_;
   PacingPolicy policy_;
   const bool pace_output_;
   const ComPtr<ID3D12CommandQueue> source_queue_;
@@ -490,14 +519,19 @@ class SwapChain final : public IDXGISwapChain4 {
         wrapper->copy_order_stopped_.reset();
       }
     }
-    try {
-      wrapper->worker_ = std::thread([wrapper] { wrapper->Run(); });
-    } catch (...) {
-      wrapper->Release();
-      return S_FALSE;
+    if (timing->sdk_relay_writer_ == nullptr) {
+      try {
+        wrapper->worker_ = std::thread([wrapper] { wrapper->Run(); });
+      } catch (...) {
+        wrapper->Release();
+        return S_FALSE;
+      }
     }
     if (timing->physical_ != nullptr && timing->foreground_writer_) {
-      timing->physical_->ChangeWriter(nullptr, wrapper);
+      if (!timing->physical_->ChangeWriter(nullptr, wrapper->WriterIdentity()) && timing->sdk_relay_writer_ != nullptr) {
+        wrapper->Release();
+        return S_FALSE;
+      }
     }
     timing->presenter = wrapper;
     *output = wrapper;
@@ -524,7 +558,7 @@ class SwapChain final : public IDXGISwapChain4 {
 
   bool TryHandoffTo(SwapChain* next, uint64_t expected_outputs) noexcept {
     if (next == nullptr || next->timing_->physical_ == nullptr) return false;
-    return TryHandoffToWriter(next, *next->timing_->physical_, expected_outputs);
+    return TryHandoffToWriter(next->WriterIdentity(), *next->timing_->physical_, expected_outputs);
   }
 
   bool TryHandoffToWriter(const void* next, PhysicalOutput& output, uint64_t expected_outputs) noexcept {
@@ -533,15 +567,18 @@ class SwapChain final : public IDXGISwapChain4 {
     if (!present.owns_lock()) return false;
     std::unique_lock work(work_mutex_, std::try_to_lock);
     if (!work.owns_lock() || pending_ != 0 || !recovered_bases_.empty() || presenting_
-        || sequence_ != expected_outputs || FAILED(Failure())) return false;
+        || FAILED(Failure())) return false;
+    const auto received = (timing_->sdk_relay_writer_ != nullptr ? SubmittedSequence() : sequence_);
+    if (received != expected_outputs) return false;
     // Submitted copies remain ordered on the retained display queue, and
     // each receiver keeps its own storage alive through its copy fence.
-    return output.ChangeWriter(this, next);
+    return output.ChangeWriter(WriterIdentity(), next);
   }
 
   uint64_t SubmittedSequence() const noexcept { return submitted_sequence_.load(std::memory_order_acquire); }
 
   uint64_t AdmittedSequence() noexcept {
+    if (timing_->sdk_relay_writer_ != nullptr) return SubmittedSequence();
     std::unique_lock lock(work_mutex_);
     return sequence_;
   }
@@ -676,6 +713,10 @@ class SwapChain final : public IDXGISwapChain4 {
   }
 
   void StopReceivingOutputs() noexcept {
+    std::unique_lock present(present_mutex_, std::defer_lock);
+    if (timing_->sdk_relay_writer_ != nullptr) {
+      present.lock();
+    }
     {
       std::unique_lock lock(work_mutex_);
       StopWorkerAdmissionLocked();
@@ -688,12 +729,17 @@ class SwapChain final : public IDXGISwapChain4 {
     const auto& output = timing_->physical_;
     if (next == nullptr || output == nullptr || next->timing_->physical_ != output) return false;
     if (retry != nullptr && (bases->empty() || bases->back().delivery != BaseDelivery::PREPARING)) return false;
+    std::unique_lock present(present_mutex_, std::defer_lock);
+    // A relay must finish the current callback before handing off. The SDK
+    // owner verifies the closing B because the relay sees untyped DXGI calls.
+    if (timing_->sdk_relay_writer_ != nullptr && (retry != nullptr || !bases->empty() || !present.try_lock())) return false;
+    if (next->timing_->sdk_relay_writer_ != nullptr && (!bases->empty() || retry != nullptr)) return false;
     {
       std::unique_lock work(work_mutex_);
       // Only actual physical submissions are serialized across the boundary.
       // The old worker and its staged resources can retire on their own queues.
       auto submission = output->LockSubmission();
-      if (!output->ChangeWriter(this, next)) return false;
+      if (!output->ChangeWriter(WriterIdentity(), next->WriterIdentity())) return false;
       std::erase_if(*bases, [](const BaseFrame& base) { return base.PhysicallyAccepted(); });
       // The pending retry has no accepted output. Keep it with the caller;
       // the worker inherits only bases from accepted application presents.
@@ -939,10 +985,25 @@ class SwapChain final : public IDXGISwapChain4 {
     return ChangeOutput([&] { return physical_->SetSourceSize(width, height); });
   }
   HRESULT STDMETHODCALLTYPE GetSourceSize(UINT* width, UINT* height) override { return physical_->GetSourceSize(width, height); }
-  HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT value) override { return staged_.SetMaximumLatency(value); }
-  HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT* value) override { return staged_.GetMaximumLatency(value); }
+  HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT value) override {
+    // This is the SDK's virtual ring. Its own latency limit is valid even
+    // before the host hands off the physical writer.
+    const auto result = staged_.SetMaximumLatency(value);
+    RecordSdkRelaySetupFailure("SetMaximumFrameLatency", result, value);
+    return result;
+  }
+  HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT* value) override {
+    const auto result = staged_.GetMaximumLatency(value);
+    RecordSdkRelaySetupFailure("GetMaximumFrameLatency", result);
+    return result;
+  }
   HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override {
     const auto handle = staged_.DuplicateCapacity();
+    if (handle == nullptr && timing_->sdk_relay_writer_ != nullptr) {
+      const auto error = GetLastError();
+      RecordSdkRelaySetupFailure("GetFrameLatencyWaitableObject", error != ERROR_SUCCESS ? HRESULT_FROM_WIN32(error) : E_FAIL);
+      SetLastError(error);
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (xefg_stage_timing::Enabled()) {
       TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGOutputCapacity", TraceLoggingLevel(5),
@@ -965,7 +1026,7 @@ class SwapChain final : public IDXGISwapChain4 {
   }
   HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE space) override {
     const auto& output = timing_->physical_;
-    if (output != nullptr && !output->CanPresent(this)) {
+    if (output != nullptr && !output->CanPresent(WriterIdentity())) {
       return (output->color_space.load(std::memory_order_acquire) == space ? S_OK : DXGI_ERROR_INVALID_CALL);
     }
     return ChangeOutput([&] {
@@ -981,6 +1042,16 @@ class SwapChain final : public IDXGISwapChain4 {
   }
 
  private:
+  void RecordSdkRelaySetupFailure(const char* method, HRESULT result, UINT value = 0) noexcept {
+    if (FAILED(result) && timing_->sdk_relay_writer_ != nullptr && SubmittedSequence() == 0) {
+      timing_->RecordSdkRelaySetupFailure({.method = method, .result = result, .value = value});
+    }
+  }
+
+  const void* WriterIdentity() const noexcept {
+    return (timing_->sdk_relay_writer_ != nullptr ? timing_->sdk_relay_writer_ : this);
+  }
+
   SwapChain(IDXGISwapChain4* physical, IDXGIFactory2* factory, ID3D12CommandQueue* producer, ID3D12CommandQueue* display_queue,
             const std::shared_ptr<Timing>& timing, UINT flags) noexcept
       : physical_(physical), factory_(factory), producer_(producer), display_queue_(display_queue), timing_(timing), chain_flags_(flags) {}
@@ -1010,16 +1081,18 @@ class SwapChain final : public IDXGISwapChain4 {
   }
 
   ~SwapChain() {
-    if (!worker_.joinable()) return;
+    if (!worker_.joinable() && timing_->presenter != this) return;
     timing_->BeginOutputChange();
     {
       std::unique_lock lock(work_mutex_);
       StopWorkerAdmissionLocked();
     }
     work_changed_.notify_all();
-    worker_.join();
+    if (worker_.joinable()) {
+      worker_.join();
+    }
     if (timing_->physical_ != nullptr) {
-      timing_->physical_->ChangeWriter(this, nullptr);
+      timing_->physical_->ChangeWriter(WriterIdentity(), nullptr);
     }
     timing_->presenter = nullptr;
     timing_->EndOutputChange();
@@ -1085,7 +1158,7 @@ class SwapChain final : public IDXGISwapChain4 {
     timing_->BeginOutputChange();
     std::unique_lock lock(present_mutex_);
     const auto& output = timing_->physical_;
-    const auto* expected_writer = (writer != nullptr ? writer : this);
+    const auto* expected_writer = (writer != nullptr ? writer : WriterIdentity());
     if (output != nullptr && !output->CanPresent(expected_writer)) {
       timing_->EndOutputChange();
       return DXGI_ERROR_INVALID_CALL;
@@ -1094,7 +1167,10 @@ class SwapChain final : public IDXGISwapChain4 {
       std::unique_lock work(work_mutex_);
       work_changed_.wait(work, [this] { return stopping_ || (pending_ == 0 && recovered_bases_.empty() && !presenting_); });
     }
-    auto submission = (output != nullptr ? output->LockSubmission() : std::unique_lock<std::shared_mutex>{});
+    // The SDK can call a relay method while the outer host already holds the
+    // physical lock. The relay's present lock and writer identity serialize it.
+    auto submission = (output != nullptr && timing_->sdk_relay_writer_ == nullptr
+        ? output->LockSubmission() : std::unique_lock<std::shared_mutex>{});
     if (output != nullptr && !output->CanPresent(expected_writer)) {
       timing_->EndOutputChange();
       return DXGI_ERROR_INVALID_CALL;
@@ -1112,11 +1188,31 @@ class SwapChain final : public IDXGISwapChain4 {
       return (is_present1 ? physical_->Present1(interval, flags, parameters) : physical_->Present(interval, flags));
     }
     const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
+    if (parameters != nullptr && ((parameters->DirtyRectsCount != 0 && parameters->pDirtyRects == nullptr)
+        || (parameters->pScrollRect == nullptr) != (parameters->pScrollOffset == nullptr))) return E_INVALIDARG;
+    if (timing_->sdk_relay_writer_ != nullptr) {
+      std::unique_lock present(present_mutex_, std::defer_lock);
+      if (nonblocking) {
+        if (!present.try_lock()) return DXGI_ERROR_WAS_STILL_DRAWING;
+      } else {
+        present.lock();
+      }
+      auto* const output = timing_->physical_.get();
+      const auto* const writer = WriterIdentity();
+      if (!output->CanPresent(writer) || stopping_) return DXGI_ERROR_INVALID_CALL;
+      if (const auto error = timing_->Failure(); FAILED(error)) return error;
+      const auto copied = staged_.CopyForSdkRelay(physical_.Get(), output, writer, nonblocking);
+      if (copied != S_OK) return copied == S_FALSE ? DXGI_ERROR_INVALID_CALL : copied;
+      const auto result = (is_present1 ? physical_->Present1(interval, flags, parameters) : physical_->Present(interval, flags));
+      if (result == S_OK) {
+        staged_.AdvanceRetainedBase();
+        submitted_sequence_.fetch_add(1, std::memory_order_release);
+      }
+      return result;
+    }
     Output item{.handoff = OutputQpc(), .caller = GetCurrentThreadId(), .interval = interval,
                 .flags = flags, .present1 = is_present1, .parameters = parameters != nullptr};
     if (parameters != nullptr) {
-      if ((parameters->DirtyRectsCount != 0 && parameters->pDirtyRects == nullptr)
-          || ((parameters->pScrollRect == nullptr) != (parameters->pScrollOffset == nullptr))) return E_INVALIDARG;
       if (parameters->DirtyRectsCount != 0) {
         try {
           item.dirty_rects.assign(parameters->pDirtyRects, parameters->pDirtyRects + parameters->DirtyRectsCount);
