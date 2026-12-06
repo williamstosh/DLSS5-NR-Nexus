@@ -398,6 +398,7 @@ inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::Outpu
         && std::ranges::find(recording.completed_uses, sample.marker) != recording.completed_uses.end();
   };
   MonitorDelivery result;
+  const auto xefg_status = (output.view != 0 ? fg::xefg::ReadStatus(output) : std::nullopt);
   if (output.view == 0 && output_framerate::NativeMode(output).value_or(0) == 0) {
     const auto owner = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
     if (owner != present_streams.end()) {
@@ -441,14 +442,29 @@ inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::Outpu
         if (receipt.consumer == MonitorConsumer::NONE) continue;
       }
     } else {
-      if (!paired || receipt.consumer != MonitorConsumer::XE_FG || output.view == 0 || stream.service_stopped
-          || stream.awaiting_xefg_delivery || stream.application_frame != frame.sequence
-          || !fg::xefg::ServiceContextCurrent(key.second, stream.epoch) || !fg::xefg::Enabled(output)
-          || !std::ranges::any_of(stream.slots, [&](const auto& slot) {
-               return !slot.quarantined && slot.base_frame_group.complete
-                   && present_frame_policy::SameSource(frame, slot.base_frame) && frame.sequence == slot.base_frame.sequence
-                   && fence_done(stream.fence, slot.fence_value);
-             })) continue;
+      if (!xefg_status || !xefg_status->owned || xefg_status->output != output || xefg_status->epoch != stream.epoch
+          || stream.service_stopped || stream.service_exit_pending || stream.fence == nullptr
+          || !fg::xefg::ServiceContextCurrent(key.second, stream.epoch)) continue;
+      const auto outcome = xefg_status->DisplayOutcome();
+      if (outcome != fg::Result::SUBMITTED
+          && !(xefg_status->recording && xefg_status->continuing_submission)) continue;
+      const auto completed = stream.fence->GetCompletedValue();
+      if (completed == UINT64_MAX) continue;
+      receipt = {};
+      for (const auto& sample : stream.xefg_monitor_colors) {
+        const auto& accepted = sample.delivery;
+        const auto& submitted = accepted.frame;
+        const auto& pending = stream.pending_monitor_delivery.frame;
+        if ((stream.awaiting_xefg_delivery && present_frame_policy::Known(pending)
+                 && !present_frame_policy::SameSource(pending, submitted))
+            || sample.fence_value == 0 || completed < sample.fence_value
+            || accepted.consumer != MonitorConsumer::XE_FG || submitted.source != key.second
+            || submitted.generation != stream.epoch || submitted.pass_begin != group.begin || submitted.pass_count != group.count
+            || !CurrentMonitorDelivery(accepted, output, configuration, reset_epoch, submitted, now)
+            || submitted.sequence <= receipt.frame.sequence) continue;
+        receipt = accepted;
+      }
+      if (receipt.consumer == MonitorConsumer::NONE) continue;
     }
     if (result.consumer != MonitorConsumer::NONE) return {};
     result = receipt;

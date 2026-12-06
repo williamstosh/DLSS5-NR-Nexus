@@ -1405,6 +1405,14 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
       std::cout << "PASS xefg-selected-hud first_refusal=1 unrelated_present=1 same_generation_recovery=1" << std::endl;
     }
 
+    const auto selected_delivery = [&] {
+      const addon::RuntimeLock lock(native::runtime_mutex);
+      return native::ReadSelectedMonitorDelivery(output_of(session),
+          native::RequestedStagePlan().At(addon::stage_plan::Stage::PRESENT), native::SteadyNowNs());
+    };
+    const auto completed_before = selected_delivery();
+    Check(completed_before.consumer == native::MonitorConsumer::XE_FG,
+          "a real SDK return and completed private GPU fence prove the earlier source");
     produce(back.Get(), scene_a, -1, false);
     const auto attempt = call_ordinary(&route);
     const auto calls = model_calls;
@@ -1417,6 +1425,12 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
       const auto recording = xefg::ReadStatus(late.input.output);
       Check(recording && recording->recording && recording->continuing_submission,
             "next real recording has continuity from same-generation delivered color");
+      const auto previous = selected_delivery();
+      Check(previous.consumer == native::MonitorConsumer::XE_FG
+                && previous.frame.sequence == completed_before.frame.sequence
+                && previous.frame.sequence < late.input.application_frame
+                && ui::ComputeStatusCard(native::CollectCardInputs(recording)).tone == ui::CardTone::kGood,
+            "the next real private recording does not hide completed accepted colour or report its own pending frame");
       funnel_accounting_tests::Restore monitor_restore;
       monitor_restore.Value(&native::monitor_snapshot);
       native::InvalidateMonitorDisplay(recording);
@@ -2077,6 +2091,54 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
   const auto& last_evaluate = native::stage_telemetry[static_cast<size_t>(addon::stage_plan::Stage::PRESENT)].last_evaluate;
   Check(last_evaluate.reset_sent && (last_evaluate.reset_reasons & native::kResetGame) != 0,
         "the first legal application frame applies the actual Game Reset retained across both pending Presents");
+
+  {
+    const auto delivered = [&] {
+      const addon::RuntimeLock lock(native::runtime_mutex);
+      return native::ReadSelectedMonitorDelivery(output_of(session),
+          native::RequestedStagePlan().At(addon::stage_plan::Stage::PRESENT), native::SteadyNowNs());
+    };
+    const auto earlier = delivered();
+    Check(earlier.consumer == native::MonitorConsumer::XE_FG, "the current source has real completed delivery");
+    produce(back.Get(), scene_a, -1, false);
+    RECT partial_color{0, 0, size / 2, size};
+    const DXGI_PRESENT_PARAMETERS partial_parameters{.DirtyRectsCount = 1, .pDirtyRects = &partial_color};
+    const auto old_calls = model_calls;
+    Check(adapter::ProxyHooks<0>::Present1(session.proxy.Get(), 0, 0, &partial_parameters) == S_OK,
+          "the unedited partial application source still presents");
+    const auto refused = xefg::ReadStatus(earlier.output);
+    Check(refused && refused->DisplayOutcome() == fg::Result::NOT_SERVED && model_calls == old_calls
+              && session.context->application_frame == earlier.frame.sequence + 1
+              && output_of(session) == earlier.output && native::history_reset_epoch.load() == earlier.reset_epoch,
+          "the intervening fresh source is really refused without changing the output or history epoch");
+
+    produce(back.Get(), scene_a, 1, false);
+    ComPtr<ID3D12Fence> gate;
+    Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))),
+          "create a completion gate without changing the NR consumer");
+    const auto release_gate = [](ID3D12Fence* fence) { fence->Signal(1); };
+    std::unique_ptr<ID3D12Fence, decltype(release_gate)> unblock(gate.Get(), release_gate);
+    funnel_accounting_tests::Restore restore_consumer;
+    restore_consumer.Value(&nr_edit_reuse_xefg_cases::consume_sdk_present);
+    nr_edit_reuse_xefg_cases::consume_sdk_present = {};
+    Check(SUCCEEDED(gpu.queue->Wait(gate.Get(), 1)), "hold the new accepted colour fence in flight");
+    sdk_present(&session, 1, false);
+    const auto& context_stream = native::fg_service::streams.at({false, reinterpret_cast<uintptr_t>(session.handle)});
+    const auto pending = context_stream.submitted;
+    Check(session.context->application_frame == earlier.frame.sequence + 2
+              && context_stream.monitor_delivery.frame.sequence == session.context->application_frame
+              && session.context->last_handoff_write.service_result == fg::Result::SUBMITTED
+              && pending != 0 && context_stream.fence->GetCompletedValue() < pending,
+          "the SDK really accepts the next source while its colour is not yet GPU complete");
+    Check(delivered().consumer == native::MonitorConsumer::NONE,
+          "an accepted unfinished source cannot revive completed colour across a clean refusal");
+    unblock.reset();
+    wait_fence(context_stream.fence, pending);
+    const auto resumed = delivered();
+    Check(resumed.consumer == native::MonitorConsumer::XE_FG && resumed.frame.sequence == earlier.frame.sequence + 2,
+          "completion of the newly accepted source, not the older one, recovers monitor evidence");
+    std::cout << "PASS xefg-monitor-continuity evidence=WARP+MOCK next_recording=1 gap_refusal=1 gpu_incomplete=1 recovered=1\n";
+  }
 
   auto unsignaled = record_writer(stale_a.Get(), 3);
   fail_first_tracker_signal([&] { execute_and_wait(gpu.queue.Get(), unsignaled); });

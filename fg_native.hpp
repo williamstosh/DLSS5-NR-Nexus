@@ -25,6 +25,8 @@ inline bool NativeParameterBorrowsResource(const ID3D12Resource* resource) {
 
 namespace fg_service {
 
+inline constexpr size_t kInitialServiceSlots = 3;
+
 struct Slot {
   present_frame_policy::Frame base_frame;
   present_frame_policy::GroupResult base_frame_group;
@@ -69,10 +71,20 @@ struct NativeWorkerMonitorColor {
   const void* marker = nullptr;
 };
 
+struct XefgMonitorColor {
+  MonitorDelivery delivery;
+  uint64_t fence_value = 0;
+};
+
 struct Stream {
   present_frame_policy::Clock base_frame_clock;
   MonitorDelivery monitor_delivery;
   MonitorDelivery pending_monitor_delivery;
+  uint64_t pending_monitor_fence_value = 0;
+  // One completed colour plus the private queue's possible outstanding writes.
+  // A finished GPU slot can be reset before the monitor observes its receipt.
+  std::array<XefgMonitorColor, kInitialServiceSlots + 1> xefg_monitor_colors;
+  size_t xefg_monitor_next = 0;
   // The previous accepted colour remains readable while the next recording is in flight.
   std::array<NativeWorkerMonitorColor, 3> native_worker_monitor_colors;
   uint32_t native_worker_monitor_next = 0;
@@ -136,7 +148,7 @@ struct Stream {
   // Native inputs live as long as the game's replayable list generations,
   // which need not fit the private XeFG queue's three-slot ring. Appending
   // must preserve cached MFG slot addresses.
-  std::deque<Slot> slots{3};
+  std::deque<Slot> slots{kInitialServiceSlots};
   Slot* cached = nullptr;
   ID3D12Resource* source_backbuffer = nullptr;  // identities only
   ID3D12Resource* source_hudless = nullptr;
@@ -254,6 +266,7 @@ inline bool PrepareCapture(ID3D12GraphicsCommandList* list) noexcept {
 // history. Rebuild the feature and workset, including their GPU state ledger.
 inline void Invalidate(Stream* stream) {
   SetNativeInputObservation(stream, NativeInputObservation::NONE);
+  stream->xefg_monitor_colors = {};
   stream->native_worker_monitor_colors = {};
   stream->base_frame_clock.complete = false;
   stream->adaptive_role_unavailable = false;
@@ -329,6 +342,7 @@ inline void CloseServiceRecordings(Stream* stream) {
     }
   }
   stream->service_stopped = true;
+  stream->xefg_monitor_colors = {};
   stream->base_frame_clock.complete = false;
 }
 
@@ -1690,11 +1704,25 @@ inline void OnXeFGPresentDelivery(const fg::FrameInput& input, bool succeeded) n
     }
     const auto delivery = std::exchange(stream.pending_xefg_delivery, {});
     auto monitor_delivery = std::exchange(stream.pending_monitor_delivery, {});
-    if (succeeded && monitor_delivery.output == input.output && stream.base_frame_clock.complete
+    const auto monitor_fence_value = std::exchange(stream.pending_monitor_fence_value, 0);
+    if (succeeded && monitor_fence_value != 0 && monitor_delivery.output == input.output && stream.base_frame_clock.complete
         && monitor_delivery.frame.sequence == input.application_frame) {
+      const auto& prior = stream.monitor_delivery;
+      if (prior.output != monitor_delivery.output || prior.configuration != monitor_delivery.configuration
+          || prior.reset_epoch != monitor_delivery.reset_epoch
+          || !present_frame_policy::SameSource(prior.frame, monitor_delivery.frame)
+          || prior.frame.sequence + 1 != input.application_frame) {
+        // A clean refusal never called us. The next accepted source must not
+        // resurrect colour from before that real gap while its fence is pending.
+        stream.monitor_delivery = {};
+        stream.xefg_monitor_colors = {};
+      }
       AcceptMonitorDelivery(&stream.monitor_delivery, monitor_delivery, SteadyNowNs());
+      stream.xefg_monitor_colors[stream.xefg_monitor_next] = {stream.monitor_delivery, monitor_fence_value};
+      stream.xefg_monitor_next = (stream.xefg_monitor_next + 1) % stream.xefg_monitor_colors.size();
     } else {
       stream.monitor_delivery = {};
+      stream.xefg_monitor_colors = {};
     }
     ResolveAdaptiveDelivery(delivery, succeeded);
     if (succeeded) {
@@ -2474,6 +2502,7 @@ inline fg::Result Service(const fg::FrameInput& input) noexcept {
     present_frame_policy::Publish(&stream.base_frame_clock, slot->base_frame, true, slot->base_frame_group.complete);
     stream.pending_monitor_delivery = {.output = input.output, .configuration = configuration_generation.load(),
         .reset_epoch = history_reset_epoch.load(), .frame = slot->base_frame, .consumer = MonitorConsumer::XE_FG};
+    stream.pending_monitor_fence_value = slot->fence_value;
     if (recordings[0].edit_monitor_delivery != EditReuseDelivery::NONE && nr_input.hudless == nullptr) {
       const auto surface = renodx::utils::directx::NativeIdentity(input.backbuffer);
       StoreEditReuseMonitorFrame(&stream.edit_reuse_monitor, {
