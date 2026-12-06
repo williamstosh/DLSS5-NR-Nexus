@@ -3328,16 +3328,19 @@ inline bridge::OwnedParameters& FillPresentBlock(
     PresentStream* stream, void* frame, void* motion, void* depth,
     const FeatureState& contract, uint32_t width, uint32_t height,
     float motion_share, int reset, bool neutral_model = false,
-    const NVSDK_NGX_Handle* guide_source = nullptr, const NVSDK_NGX_Handle* shared_model = nullptr) {
+    const NVSDK_NGX_Handle* guide_source = nullptr, const NVSDK_NGX_Handle* shared_model = nullptr,
+    bool ordinary_optional_guides = false) {
   const uint64_t source_generation = (guide_source != nullptr ? contract.source_generation : 0);
   if (stream->history_guide_source != guide_source
       || stream->history_guide_generation != source_generation) {
     // Present shares a model across captures. Equal dimensions and flags do
     // not make two source features (or a recreated handle) share History.
+    const bool availability_changed = (stream->history_guide_source == nullptr) != (guide_source == nullptr);
     stream->history_guide_source = guide_source;
     stream->history_guide_generation = source_generation;
     ResetPresentStreamHistory(stream, kResetSourceChange);
-    ObserveLocalHistoryReset(stage_plan::Stage::PRESENT, source_generation, kResetSourceChange);
+    ObserveLocalHistoryReset(stage_plan::Stage::PRESENT, source_generation, kResetSourceChange,
+        ordinary_optional_guides && availability_changed);
   }
   bridge::OwnedParameters& block = stream->parameters;
   block.Reset();
@@ -7810,13 +7813,15 @@ inline void RunPresentPath(
   const float motion_share = guides != nullptr && present_frames.load() == 0
       ? 1.f / static_cast<float>(stream.fg_multiplier)
       : 1.f;
+  target.ordinary_optional_guides = guides_mode == kPresentGuidesOptional && target.ordinary_attempt && output
+      && target.domain == present_restore_scope::Domain::FINAL_PRESENT;
   // The game's Reset rides the first present of its frame only.
   bridge::OwnedParameters& block = FillPresentBlock(
       &stream, d3d11 ? static_cast<void*>(back11) : back,
       d3d11 ? static_cast<void*>(motion11) : motion,
       d3d11 ? static_cast<void*>(depth11) : depth, contract, back_width, back_height,
       motion_share, new_frame ? contract.frame_reset : 0, neutral_model,
-      guides != nullptr ? guides->source_handle : nullptr);
+      guides != nullptr ? guides->source_handle : nullptr, nullptr, target.ordinary_optional_guides);
   target.workset_key = reinterpret_cast<const ID3D12Resource*>(&stream);
   const auto& temporal_pair = stream.temporal_source.pair;
   if (present_temporal_source) {

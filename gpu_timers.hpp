@@ -168,6 +168,7 @@ struct Segment {
   bool expired = false;
   uint64_t guide_serial = 0;
   uint32_t color_role = 0;  // 0: ordinary chain, 1: FG backbuffer, 2: FG HUDLess.
+  uint64_t ordinary_present_reset_epoch = 0;
   gpu_comparison::Sample comparison;
   uint64_t diagnostic_token = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -206,6 +207,7 @@ struct Stats {
   // an old completed sample merely because stage/model/dimensions are equal.
   gpu_comparison::Identity identity;
   int64_t recorded_ns = 0;
+  uint64_t ordinary_present_reset_epoch = 0;
   uint32_t service_total_us = 0;
   uint32_t staging_us = 0;
   uint32_t writeback_us = 0;
@@ -560,6 +562,7 @@ inline bool Publish(const Segment& s, bool log, const void* queue) {
   next.measured_ns = (s.completed_ns != 0 ? s.completed_ns : NowNs());
   next.identity = s.comparison.identity;
   next.recorded_ns = static_cast<int64_t>(s.comparison.recorded_ns);
+  next.ordinary_present_reset_epoch = s.ordinary_present_reset_epoch;
   next.queue = queue;
   next.samples = 1;
   const bool complete = s.group_edit_reused || (s.pass_count != 0 && s.pass_count <= kTimerMaxPasses
@@ -798,6 +801,7 @@ inline bool Begin(
   s.expired = false;
   s.guide_serial = 0;
   s.color_role = 0;
+  s.ordinary_present_reset_epoch = 0;
   s.passes = {};
   s.comparison = {};
   s.diagnostic_token = 0;
@@ -1035,7 +1039,8 @@ inline void Poll(bool exact_proofs, bool log) {
           Stats next{.width = s.width, .height = s.height, .valid = true, .group_edit_reused = s.group_edit_reused, .passes = s.passes,
                      .state = SampleState::VALID, .sequence = s.sequence, .measured_ns = s.completed_ns,
                      .identity = s.comparison.identity,
-                     .recorded_ns = static_cast<int64_t>(s.comparison.recorded_ns)};
+                     .recorded_ns = static_cast<int64_t>(s.comparison.recorded_ns),
+                     .ordinary_present_reset_epoch = s.ordinary_present_reset_epoch};
           std::memcpy(next.path, s.path, sizeof(next.path));
           for (uint32_t pass = 0; pass < s.pass_count; ++pass) {
             next.passes[pass].state = SampleState::VALID;

@@ -1341,6 +1341,7 @@ struct PresentTarget {
   uint64_t diagnostic_source_generation = 0;
   NVSDK_NGX_Feature diagnostic_source_feature = NVSDK_NGX_Feature_Reserved_Unknown;
   uint32_t guide_mode = 0;
+  bool ordinary_optional_guides = false;
   uint64_t temporal_source_generation = 0, temporal_source_sequence = 0;
   int64_t temporal_source_time_ns = 0;
   temporal_guides::Rect temporal_visible;
@@ -12766,6 +12767,7 @@ struct StageTelemetry {
   std::array<uint32_t, kMaxNrPasses> resolved_requests{};
   uint64_t accepted = 0;
   uint64_t reset_accepted = 0;
+  uint64_t ordinary_execution_invalid_through = 0;
   NrEvaluationDiagnostic last_evaluate;
   LocalResetDiagnostic last_reset_request;
   int64_t diagnostic_logged_ns = 0;
@@ -12833,6 +12835,9 @@ inline void BindComparisonContext(const FeatureState& feature, const FeatureStat
   }
   auto& sample = segment.comparison;
   auto& identity = sample.identity;
+  segment.ordinary_present_reset_epoch = (present != nullptr && present->ordinary_optional_guides && present->adaptive_output
+      && present->domain == present_restore_scope::Domain::FINAL_PRESENT
+      ? history_reset_epoch.load(std::memory_order_relaxed) : 0);
   identity.source_generation = (present != nullptr ? present->diagnostic_source_generation : feature.source_generation);
   // Present already proved which output owns this recording, even when
   // adaptive resolution has no session. The monitor must not guess the owner
@@ -12898,11 +12903,16 @@ inline std::string HistoryResetReasonsText(uint32_t reasons) {
   return (text.empty() ? "none" : text);
 }
 
-inline void ObserveLocalHistoryReset(stage_plan::Stage stage, uint64_t source_generation, uint32_t reasons) {
+inline void ObserveLocalHistoryReset(stage_plan::Stage stage, uint64_t source_generation, uint32_t reasons,
+    bool ordinary_optional_guide_changed = false) {
   InvalidateAdaptiveCompletion(stage, source_generation);
   comparison_stable_after_ns[static_cast<size_t>(stage)] = SteadyNowNs() + gpu_comparison::STABILITY_NS;
   ++comparison_stable_epochs[static_cast<size_t>(stage)];
-  stage_telemetry[static_cast<size_t>(stage)].last_reset_request = {
+  auto& telemetry = stage_telemetry[static_cast<size_t>(stage)];
+  if (stage == stage_plan::Stage::PRESENT && !ordinary_optional_guide_changed) {
+    telemetry.ordinary_execution_invalid_through = gpu_timers::internal::next_sequence;
+  }
+  telemetry.last_reset_request = {
       .sequence = ++source_diagnostic_sequence, .source_generation = source_generation, .reasons = reasons};
 }
 
@@ -12911,8 +12921,9 @@ inline void ObserveNrEvaluation(stage_plan::Stage stage, const NVSDK_NGX_Handle*
     NVSDK_NGX_Result result, const stage_plan::Plan& plan, const PresentTarget* present = nullptr,
     bool api_returned = true) {
   auto& stats = stage_telemetry[static_cast<size_t>(stage)];
+  const bool succeeded = api_returned && NVSDK_NGX_SUCCEED(result);
   if (active_adaptive_frame != nullptr && active_adaptive_frame->enabled
-      && active_adaptive_frame->session != nullptr && (!api_returned || !NVSDK_NGX_SUCCEED(result))) {
+      && active_adaptive_frame->session != nullptr && !succeeded) {
     if (slot.memory_failure && AdaptivePreparationActive()) {
       ObserveAdaptiveAllocationFailure(E_OUTOFMEMORY);
     } else {
@@ -12920,7 +12931,24 @@ inline void ObserveNrEvaluation(stage_plan::Stage stage, const NVSDK_NGX_Handle*
     }
     PublishAdaptiveStatus(active_adaptive_frame->session->status);
   }
-  if (slot.model_reset || !api_returned || !NVSDK_NGX_SUCCEED(result)) {
+  if (slot.model_reset || !succeeded) {
+    // A successful ordinary Optional guide reset restarts temporal history,
+    // not the recording's execution proof. Actual failures still revoke it.
+    if (stage == stage_plan::Stage::PRESENT) {
+      const bool guide_reset = present != nullptr && present->ordinary_optional_guides
+          && slot.model_reset_reasons == kResetSourceChange;
+      if (!succeeded || !guide_reset) {
+        auto invalid_through = gpu_timers::internal::next_sequence;
+        if (succeeded && gpu_timers::internal::current.active) {
+          const auto& segment = gpu_timers::internal::segments[gpu_timers::internal::current.idx];
+          if (segment.ordinary_present_reset_epoch != 0 && segment.sequence != 0) {
+            // A healthy complete recording after a hard reset can replace the old proof.
+            invalid_through = segment.sequence - 1;
+          }
+        }
+        stats.ordinary_execution_invalid_through = (std::max)(stats.ordinary_execution_invalid_through, invalid_through);
+      }
+    }
     InvalidateAdaptiveCompletion(stage,
         (present != nullptr ? present->diagnostic_source_generation : feature.source_generation));
     if (active_adaptive_frame != nullptr && active_adaptive_frame->enabled && !active_adaptive_frame->preparing
@@ -28804,13 +28832,16 @@ inline bool FreshGpuSample(const gpu_timers::Stats& sample, int64_t now_ns) {
       && now_ns - sample.measured_ns <= gpu_timers::internal::kSampleAgeNs;
 }
 
+enum class GpuSampleUse { STABLE, ORDINARY_EXECUTION };
+
 inline bool CurrentGpuSample(const gpu_timers::Stats& sample, int64_t now_ns,
-                             const gpu_comparison::Identity* current_identity = nullptr) {
+                             const gpu_comparison::Identity* current_identity = nullptr,
+                             GpuSampleUse use = GpuSampleUse::STABLE) {
   if (!FreshGpuSample(sample, now_ns) || gpu_timers::comparison_settings == nullptr) return false;
   const auto stage = gpu_timers::StageIndex(sample.path);
   if (sample.identity.source_generation != 0) {
     const auto& observed = stage_telemetry[stage].last_evaluate;
-    if (sample.identity.stable_epoch != comparison_stable_epochs[stage]
+    if ((use == GpuSampleUse::STABLE && sample.identity.stable_epoch != comparison_stable_epochs[stage])
         || observed.source_released
         || (observed.source_generation != 0 && observed.source_generation != sample.identity.source_generation)) return false;
   }
@@ -28843,8 +28874,15 @@ inline bool CurrentCompletedGroup(const gpu_timers::Stats& sample, const stage_p
     if (const auto it = scopes.find(*adaptive_scope);
         it != scopes.end() && sample.sequence <= it->second.invalid_through_sequence) return false;
   } else {
-    if (!CurrentGpuSample(sample, now_ns, identity) || sample.identity.stable_epoch != comparison_stable_epochs[stage]) return false;
-    const auto& observed = stage_telemetry[stage].last_evaluate;
+    const auto& telemetry = stage_telemetry[stage];
+    const bool scoped_ordinary = group.stage == stage_plan::Stage::PRESENT
+        && sample.ordinary_present_reset_epoch != 0 && sample.identity.display_output_generation != 0;
+    if (scoped_ordinary && (sample.ordinary_present_reset_epoch != history_reset_epoch.load(std::memory_order_relaxed)
+        || sample.sequence <= telemetry.ordinary_execution_invalid_through)) return false;
+    if (!CurrentGpuSample(sample, now_ns, identity,
+            scoped_ordinary ? GpuSampleUse::ORDINARY_EXECUTION : GpuSampleUse::STABLE)
+        || (!scoped_ordinary && sample.identity.stable_epoch != comparison_stable_epochs[stage])) return false;
+    const auto& observed = telemetry.last_evaluate;
     if (observed.observed_ns >= sample.recorded_ns
         && (!observed.api_returned || NVSDK_NGX_FAILED(observed.result))) return false;
   }
