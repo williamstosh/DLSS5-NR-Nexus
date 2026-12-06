@@ -1700,7 +1700,7 @@ class Window {
     if (direct_controller_ != nullptr) {
       const bool bound_source = current_.PresentIdBound();
       direct_controller_->SetEligible(current_.interpolation_enabled && !current_.reset_history && current_.resources_tagged
-          && bound_source && applied_interpolations > 1 && interval == 0 && settings_.status.xell_minimum_interval_us == 0);
+          && bound_source && applied_interpolations > 1 && settings_.status.xell_minimum_interval_us == 0);
       if (bound_source) {
         direct_controller_->BeginApplicationSource(current_.source_epoch, current_.source_sequence, current_.present_id);
       }

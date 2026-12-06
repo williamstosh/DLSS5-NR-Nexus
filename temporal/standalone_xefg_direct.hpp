@@ -753,7 +753,7 @@ class Controller {
   Metering TryMeter(int64_t arrival, const SourceHandoff& source, UINT sync, UINT flags) {
     using internal::Frequency;
     DXGI_SWAP_CHAIN_DESC1 description{};
-    const bool can_meter = batch_->count > 2 && sync == 0 && (flags & ~UINT{DXGI_PRESENT_ALLOW_TEARING}) == 0
+    const bool can_meter = batch_->count > 2 && DriverMeter::SupportsPresent(sync, flags)
         && SUCCEEDED(chain_->GetDesc1(&description)) && description.BufferCount >= 2;
     const auto frequency = Frequency();
     const auto sample = arrival - last_first_;

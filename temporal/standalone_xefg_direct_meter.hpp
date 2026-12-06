@@ -19,6 +19,11 @@ namespace renodx::addons::dlss5::temporal_backend::standalone_xefg::sdk_direct {
 
 class DriverMeter {
  public:
+  static constexpr bool SupportsPresent(UINT interval, UINT flags) noexcept {
+    if (flags == 0) return interval <= 4;
+    return interval == 0 && flags == DXGI_PRESENT_ALLOW_TEARING;
+  }
+
   struct Target {
     LUID adapter{};
     UINT source = 0;

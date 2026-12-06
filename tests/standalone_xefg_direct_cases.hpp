@@ -112,6 +112,14 @@ void RunPacingSelection(const Check& check) {
 template <typename Check>
 void RunFirstPresentOwnership(const Check& check) {
   RunPacingSelection(check);
+  for (UINT interval = 0; interval <= 4; ++interval) {
+    check(direct::DriverMeter::SupportsPresent(interval, 0)
+              && direct::DriverMeter::SupportsPresent(interval, DXGI_PRESENT_ALLOW_TEARING) == (interval == 0)
+              && !direct::DriverMeter::SupportsPresent(interval, DXGI_PRESENT_TEST)
+              && !direct::DriverMeter::SupportsPresent(interval, DXGI_PRESENT_DO_NOT_WAIT),
+          "driver metering accepts the original DXGI sync interval and ordinary flip flags");
+  }
+  check(!direct::DriverMeter::SupportsPresent(5, 0), "invalid DXGI sync interval cannot start driver metering");
   using direct::BatchPacingOwner;
   direct::BatchPacing metered{.gate = 7};
   check(!metered.CanSkipSdkPace(), "a queued gate alone cannot skip Intel Pace");
