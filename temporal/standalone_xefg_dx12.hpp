@@ -1849,6 +1849,10 @@ class Window {
     slots_.clear();
     pending_bases_.clear();
     unfenced_slot_.reset();
+    // InitializeWindow can retry on this same Window after a direct-output
+    // refusal. The depth/dilation pipeline belongs to the retired device.
+    depth_rebase_ = {};
+    depth_rebase_available_ = false;
     swapchain_.Reset();
     if (context_ != nullptr) {
       const auto result = runtime_->xefgSwapChainDestroy(context_);

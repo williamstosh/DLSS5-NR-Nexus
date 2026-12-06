@@ -277,7 +277,9 @@ inline xefg_swapchain_result_t InitializeWindow(sdk::Window* window, const sdk::
   if (native_application_queue != nullptr && setup.runtime != nullptr && setup.runtime->SupportsStagedMultiframe(requested)) {
     auto native = setup;
     native.sdk_native = true;
-    native.queue = native_application_queue;
+    // A retained DXGI chain keeps its creation queue. Input copies still use
+    // setup.application_queue and the ingress fence before SDK tagging.
+    native.queue = (setup.retained_output != nullptr ? setup.retained_output->DisplayQueue() : native_application_queue);
     native.maximum_interpolations = requested;
     const auto result = initialize(native);
     if (result >= 0) return result;
@@ -510,6 +512,13 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
   }
 }
 
+inline bool NeedsCompatibilityReload(const sdk::Runtime* runtime, uint32_t count) noexcept {
+  // The legacy 2x receiver uses a one-interpolation context even when the
+  // window already owns an admitted multiframe image. Keep that admission
+  // across the 2x visit so a later high mode can use it again.
+  return runtime == nullptr || (sdk::compatibility::CapacityFor(count) != 0 && !runtime->SupportsStagedMultiframe(count));
+}
+
 inline void StartReplacementLocked(Owner& owner, const sdk::Settings& requested,
                                    uint32_t maximum_interpolations = 0) noexcept {
   auto* handoff = owner.handoff.get();
@@ -526,7 +535,7 @@ inline void StartReplacementLocked(Owner& owner, const sdk::Settings& requested,
           auto& runtime = setup.runtime;
           const auto count = setup.settings.interpolations;
           const auto capacity = sdk::compatibility::CapacityFor(count);
-          if (handoff->reload_compatibility && (runtime == nullptr || runtime->compatibility_capacity != capacity)) {
+          if (handoff->reload_compatibility && NeedsCompatibilityReload(runtime.get(), count)) {
             // Close has retired the old SDK and XeLL users. Keep the host's
             // image reservation and run the regular first-load admission again.
             runtime.reset();
@@ -569,7 +578,8 @@ inline bool SelectBase(void* context, const sdk::Settings& requested, UINT flags
       const auto& runtime = *handoff.setup.runtime;
       const bool native_output = owner.window->UsesNativeOutput();
       const bool changes_compatibility = handoff.reload_compatibility
-          && sdk::compatibility::CapacityFor(requested.interpolations) != runtime.compatibility_capacity;
+          && requested.interpolations != current.requested.interpolations
+          && NeedsCompatibilityReload(&runtime, requested.interpolations);
       const bool changes_native_output = native_output ? requested.interpolations <= 1
           : requested.interpolations != current.requested.interpolations && handoff.native_application_queue != nullptr
               && runtime.SupportsStagedMultiframe(requested.interpolations);
@@ -605,6 +615,7 @@ inline bool SelectBase(void* context, const sdk::Settings& requested, UINT flags
       const auto selection = handoff.replacement->ReadSettings();
       if ((handoff.replacement->UsesNativeOutput() || handoff.replacement->StagedPresenter() != nullptr)
           && selection.requested.interpolations == requested.interpolations
+          && selection.applied_interpolations == requested.interpolations
           && selection.CanUseManagedReceiver()) {
         if (!handoff.replacement->TakeOutputFrom(handoff.base.Get(), handoff.base_outputs)) return true;
         owner.window = std::move(handoff.replacement);

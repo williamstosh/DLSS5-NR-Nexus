@@ -39,7 +39,7 @@ enum class OldCallbacks {
 };
 enum class TailDelivery { SHORT, MISSING, NONBLOCKING, ACTIVE_SWITCH };
 enum class PendingInterpolation { PRODUCER_FENCE, PHYSICAL_BACKPRESSURE };
-enum class ColdCapacity { EXACT, DEVICE_LIMIT, FORMAT_LIMIT, READBACK_LIMIT, SHARED_PROFILE };
+enum class ColdCapacity { EXACT, DEVICE_LIMIT, FORMAT_LIMIT, READBACK_LIMIT, SHARED_PROFILE, HOT_PROFILE_RETURN };
 constexpr UINT BASE_ACKNOWLEDGEMENT_INTERPOLATIONS = 2;
 
 template <typename Predicate>
@@ -260,7 +260,7 @@ struct Fixture : cases::Mock {
     return S_OK;
   }
 
-  HRESULT InitializeFixture(const DXGI_SWAP_CHAIN_DESC1& description) {
+  HRESULT InitializeFixture(const DXGI_SWAP_CHAIN_DESC1& description, bool full_size_guides = false) {
     physical_desc = description;
     backbuffers.resize(description.BufferCount);
     runtime->fg_version = {1, 3, 1, 0};
@@ -279,7 +279,8 @@ struct Fixture : cases::Mock {
         || FAILED(result = AllocateBackbuffers())) return result;
     const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC guide{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        .Width = description.Width / 2, .Height = description.Height / 2, .DepthOrArraySize = 1, .MipLevels = 1,
+        .Width = full_size_guides ? description.Width : description.Width / 2,
+        .Height = full_size_guides ? description.Height : description.Height / 2, .DepthOrArraySize = 1, .MipLevels = 1,
         .Format = DXGI_FORMAT_R16G16_FLOAT, .SampleDesc = description.SampleDesc};
     if (FAILED(result = graphics_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &guide,
             D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&motion_texture)))) return result;
@@ -742,6 +743,9 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
     fixture.runtime->compatibility_capacity = 3;
     fixture.format_max_interpolations = 3;
     fixture.readback_max_interpolations = 3;
+  } else if (cold_capacity == ColdCapacity::HOT_PROFILE_RETURN) {
+    fixture.requested = 3;
+    fixture.runtime->compatibility_capacity = 3;
   } else if (cold_capacity == ColdCapacity::DEVICE_LIMIT) {
     fixture.requested = 5;
   } else if (cold_capacity == ColdCapacity::FORMAT_LIMIT) {
@@ -818,6 +822,11 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   if (!check(create->initialized && fixture.creations == 1
             && fixture.generation_queue.Get() != fixture.application_queue.Get(), "production staged frontend owns separate queues")) return 1;
   auto* owner = static_cast<adapter::Owner*>(fixture.owner);
+  if (cold_capacity == ColdCapacity::HOT_PROFILE_RETURN) {
+    // The injected runtime bypasses NVIDIA detection during Create. Run the
+    // real replacement policy with the capability already admitted at 4x.
+    owner->handoff->reload_compatibility = true;
+  }
   if (simulate_interpolation) {
     const auto drain_display = [&](uint64_t value) {
       return SUCCEEDED(fixture.display_queue->Signal(fixture.display_progress.Get(), value))
@@ -1027,6 +1036,25 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
             && (snapshots == 0 || Await([&] { return receiver->HasWholeGroupCapacity(snapshots); }))
             && !receiver->HasWholeGroupCapacity(snapshots + 1);
       };
+      if (cold_capacity == ColdCapacity::HOT_PROFILE_RETURN) {
+        if (!check(present(1) == S_OK && fixture.warmed_from_base && verify_group(0, Output::BASE)
+                       && verify_stage(3) && present(1) == S_OK && verify_group(3, Output::NEW_SDK_BASE),
+                   "hot profile: the original chain starts with a complete 4x group")) return 1;
+        for (const auto interpolations : {1u, 3u}) {
+          fixture.requested = interpolations;
+          if (!check(present(1) == S_OK && owner->handoff->base_active && physical->CanPresent(owner->handoff->base.Get())
+                         && verify_group(0, Output::BASE) && Await([&] { return owner->handoff->ready.load(); }),
+                     "hot profile: the host owns the transition B while the replacement initializes")) return 1;
+          if (!check(present(1) == S_OK && !owner->handoff->base_active && fixture.warmed_from_base
+                         && owner->handoff->setup.runtime == fixture.runtime
+                         && fixture.initialization.maxInterpolatedFrames == interpolations && verify_stage(interpolations)
+                         && verify_group(0, Output::BASE) && present(1) == S_OK
+                         && verify_group(interpolations, Output::NEW_SDK_BASE),
+                     "hot profile: the admitted runtime returns the writer at the exact count, with all I and B")) return 1;
+        }
+        return check(fixture.creations == 1 && fixture.initializations == 3 && fixture.accepted_app_submissions == 8,
+                     "hot profile: the 4x to legacy 2x to 4x round trip accepts every application source once") ? 0 : 1;
+      }
       if (cold_capacity == ColdCapacity::SHARED_PROFILE) {
         constexpr UINT receiver_capacity = 3;
         constexpr UINT snapshots = 3 * (receiver_capacity + 1);
@@ -1740,6 +1768,17 @@ inline int RunFirstGateRetirementCase() {
 }
 
 inline int RunNativeInitializationAdmissionCase() {
+  // Exercise a real WARP pipeline and full-resolution guide tags on retry.
+  // Pixel accuracy of the production dilation shader has its own fixture.
+  constexpr char shader_source[] =
+      "RWTexture2D<float2> outputMotion : register(u2);"
+      "[numthreads(8,8,1)] void main(uint3 p : SV_DispatchThreadID) { outputMotion[p.xy] = 0; }";
+  ComPtr<ID3DBlob> depth_shader;
+  if (FAILED(D3DCompile(shader_source, sizeof(shader_source) - 1, nullptr, nullptr, nullptr,
+                        "main", "cs_5_0", 0, 0, &depth_shader, nullptr))) {
+    std::puts("FAIL SDK direct initialization admission: compile the source guide shader");
+    return 1;
+  }
   struct Case {
     UINT interpolations;
     bool native_attempt;
@@ -1756,8 +1795,10 @@ inline int RunNativeInitializationAdmissionCase() {
   constexpr D3D12_COMMAND_QUEUE_DESC direct_queue{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
   for (const auto& arm : cases) {
     Fixture fixture;
+    fixture.simulate_interpolation = arm.native_attempt;
+    fixture.old_callbacks = OldCallbacks::CONFIGURED_GROUP;
     Fixture::active = &fixture;
-    if (FAILED(fixture.InitializeFixture(description))
+    if (FAILED(fixture.InitializeFixture(description, true))
         || FAILED(fixture.graphics_device->CreateCommandQueue(&direct_queue, IID_PPV_ARGS(&fixture.generation_queue)))) {
       std::puts("FAIL SDK direct initialization admission: initialize WARP");
       return 1;
@@ -1772,6 +1813,7 @@ inline int RunNativeInitializationAdmissionCase() {
         .runtime = fixture.runtime, .queue = fixture.generation_queue.Get(), .factory = fixture.factory.Get(),
         .window = reinterpret_cast<HWND>(&fixture), .description = description,
         .maximum_interpolations = arm.interpolations, .settings = {.interpolations = arm.interpolations},
+        .device_depth_shader = {static_cast<const std::byte*>(depth_shader->GetBufferPointer()), depth_shader->GetBufferSize()},
         .create_paced_output = &Fixture::CreatePhysical, .managed_handoff = true,
         .application_queue = fixture.application_queue.Get()};
     sdk::Window window;
@@ -1786,14 +1828,33 @@ inline int RunNativeInitializationAdmissionCase() {
     const bool accepted = result == XEFG_SWAPCHAIN_RESULT_SUCCESS && !window.UsesNativeOutput()
         && fixture.creations == 1 && fixture.context_creations == 1 && fixture.initializations == 1
         && !fixture.runtime->direct_attached && window.ReadSettings().applied_interpolations == arm.interpolations;
+    sdk::Receipt receipt;
+    sdk::Frame frame{.base = {.texture = fixture.backbuffers.back().Get()},
+        .motion = {.texture = fixture.motion_texture.Get()}, .depth = {.texture = fixture.depth_texture.Get()},
+        .source_epoch = 1, .source_sequence = 1, .color_version = 1, .present_id = 1, .camera_valid = true};
+    const bool full_size_tagged = accepted && window.Prepare(frame, &receipt) >= 0
+        && receipt.interpolation_enabled && receipt.resources_tagged;
+    bool group_submitted = full_size_tagged;
+    if (full_size_tagged && arm.native_attempt) {
+      const bool seeded = window.Present(0, 0, nullptr, &receipt) == S_OK
+          && Await([&] { return fixture.presented.load() == 1; });
+      frame.source_sequence = frame.color_version = frame.present_id = 2;
+      fixture.app_sources = 2;
+      group_submitted = seeded && window.Prepare(frame, &receipt) >= 0 && window.Present(0, 0, nullptr, &receipt) == S_OK
+          && receipt.GeneratedOutputWasQueued() && receipt.sdk_present.framesPresented == arm.interpolations + 1
+          && Await([&] { return fixture.presented.load() == arm.interpolations + 2; })
+          && std::all_of(fixture.physical_outputs.begin() + 1, fixture.physical_outputs.begin() + 1 + arm.interpolations,
+                         [](Output output) { return output == Output::NEW_INTERPOLATION; })
+          && fixture.physical_outputs[1 + arm.interpolations] == Output::NEW_SDK_BASE;
+    }
     const auto closed = window.Close();
     const bool expected_attempts = (arm.native_attempt
         ? attempts.count == 2 && attempts.results[0] == XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED
             && attempts.results[1] == XEFG_SWAPCHAIN_RESULT_SUCCESS
         : attempts.count == 1 && attempts.results[0] == XEFG_SWAPCHAIN_RESULT_SUCCESS);
-    if (!accepted || !expected_attempts || closed != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
-      std::printf("FAIL SDK direct initialization admission: %ux attempts=%zu result=%d close=%d\n",
-                  arm.interpolations + 1, attempts.count, result, closed);
+    if (!group_submitted || !expected_attempts || closed != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+      std::printf("FAIL SDK direct initialization admission: %ux attempts=%zu result=%d tagged=%d outputs=%u close=%d\n",
+                  arm.interpolations + 1, attempts.count, result, full_size_tagged, fixture.presented.load(), closed);
       return 1;
     }
   }
@@ -1855,10 +1916,10 @@ inline int RunNativeFactoryOwnershipCase() {
 
   auto old_factory = open_factory(true);
   ComPtr<IDXGISwapChain1> sdk_chain;
-  if (!check(open_chain(old_factory.Get(), fixture.application_queue.Get(), description, &sdk_chain) == S_OK
+  if (!check(open_chain(old_factory.Get(), fixture.generation_queue.Get(), description, &sdk_chain) == S_OK
                  && old_factory->Attached() && sdk_chain.Get() == fixture.proxy.As<IDXGISwapChain1>()
-                 && physical->DisplayQueue() == fixture.application_queue.Get() && fixture.creations == 1 && *wraps == 0,
-             "publish one original physical chain to the SDK without a staged wrapper")) return 1;
+                 && physical->DisplayQueue() == fixture.generation_queue.Get() && fixture.creations == 1 && *wraps == 0,
+             "publish one physical chain on a queue separate from application ingress")) return 1;
   auto competing_stage = open_factory(false);
   ComPtr<IDXGISwapChain1> competing_chain;
   if (!check(open_chain(competing_stage.Get(), fixture.application_queue.Get(), description, &competing_chain)
@@ -2016,7 +2077,7 @@ inline int RunNativeFactoryOwnershipCase() {
     };
     const auto sdk_owns_original_chain = [&] {
       return old_factory->Attached() && physical->CanPresent(&old_sdk_writer)
-          && physical->Chain() == original_chain && physical->DisplayQueue() == fixture.application_queue.Get()
+          && physical->Chain() == original_chain && physical->DisplayQueue() == fixture.generation_queue.Get()
           && fixture.creations == 1;
     };
     const auto resize = [&](UINT extent, DXGI_FORMAT format, const char* message) {
@@ -2186,11 +2247,11 @@ inline int RunNativeFactoryOwnershipCase() {
              "handoff waits for one host transition B accepted on the original chain")) return 1;
 
   auto wrong_queue_factory = open_factory(true);
-  if (!check(open_chain(wrong_queue_factory.Get(), fixture.generation_queue.Get(), resized, &competing_chain)
+  if (!check(open_chain(wrong_queue_factory.Get(), fixture.application_queue.Get(), resized, &competing_chain)
                      == DXGI_ERROR_UNSUPPORTED
                  && competing_chain == nullptr && !wrong_queue_factory->Attached() && physical->CanPresent(base_writer)
                  && fixture.creations == 1 && *wraps == 0,
-             "a replacement on another queue cannot borrow the retained physical chain")) return 1;
+             "the application ingress queue cannot replace the retained chain's physical queue")) return 1;
   wrong_queue_factory.Reset();
   auto stale_description_factory = open_factory(true);
   if (!check(open_chain(stale_description_factory.Get(), physical->DisplayQueue(), description, &competing_chain)
@@ -2206,7 +2267,7 @@ inline int RunNativeFactoryOwnershipCase() {
              "the replacement SDK receives the original chain on its bound queue without taking the host writer")) return 1;
   if (!check(Await([&] { return base_writer->TryHandoffToWriter(&sdk_replacement_writer, *physical, 1); })
                  && base->Present(1, 0) == DXGI_ERROR_INVALID_CALL && physical->CanPresent(&sdk_replacement_writer)
-                 && physical->Chain() == original_chain && physical->DisplayQueue() == fixture.application_queue.Get()
+                 && physical->Chain() == original_chain && physical->DisplayQueue() == fixture.generation_queue.Get()
                  && fixture.creations == 1 && *wraps == 0,
              "ownership returns to the mock SDK only at the accepted B boundary")) return 1;
   for (unsigned index = 0; index < 3; ++index) {
@@ -2807,6 +2868,8 @@ inline int Run() {
                                          PendingInterpolation::PRODUCER_FENCE, ColdCapacity::EXACT, true);
   const int shared_cold_capacity = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
                                           PendingInterpolation::PRODUCER_FENCE, ColdCapacity::SHARED_PROFILE);
+  const int hot_profile_return = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
+                                        PendingInterpolation::PRODUCER_FENCE, ColdCapacity::HOT_PROFILE_RETURN);
   const auto confirmed_tail = [](TailDelivery tail) {
     return RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIRMED_ASYNC_TAIL, false,
                    PendingInterpolation::PRODUCER_FENCE, ColdCapacity::EXACT, false, tail) == 0;
@@ -2844,6 +2907,7 @@ inline int Run() {
   }
   if (native_admission == 0) {
     std::puts("PASS SDK direct production initialization admission and staged fallback evidence=WARP+MOCK");
+    std::puts("PASS SDK direct retry tags full-resolution guides and submits 3x and 4x staged groups evidence=WARP+MOCK");
   }
   if (gate_retirement == 0) {
     std::puts("PASS SDK direct gate retirement waits for physical queue fence evidence=WARP");
@@ -2891,7 +2955,7 @@ inline int Run() {
           && capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
           && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0 && legacy_pair == 0
           && snapshot_saturation_6x == 0 && hot_multiplier == 0 && base_acknowledgement == 0 && paced_3x == 0 && paced_4x == 0
-          && in_place_multiplier == 0 && shared_cold_capacity == 0 && snapshot_deadline == 0
+          && in_place_multiplier == 0 && shared_cold_capacity == 0 && hot_profile_return == 0 && snapshot_deadline == 0
           && early_guides == 0 && dx11_copy_order && cold_capacity
           && short_tail && missing_tail && nonblocking_tail && active_switch_with_tail ? 0 : 1);
 }
