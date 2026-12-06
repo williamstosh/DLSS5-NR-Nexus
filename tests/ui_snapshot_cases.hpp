@@ -1580,12 +1580,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && summary.fg == ui::Tr("Pending confirmation")
                 && summary.fg_tip.find(ui::Tr("Waiting for first valid frame")) != std::string::npos,
             "the actual F11 monitor leaves the independent accepted rate pending during warm-up");
-      const auto fg_text = std::string(ui::Tr("Pending confirmation")) + " · " + ui::Tr("NVIDIA driver");
-      for (const auto& expected : std::array{std::string(ui::Tr("Game FPS")), std::string("—"), fg_text}) {
+      for (const auto& expected : {ui::Tr("Game FPS"), "—", ui::Tr("Pending confirmation"), ui::Tr("NVIDIA driver")}) {
         check(std::ranges::any_of(rendered_text, [&](const auto& text) {
           return text.window == monitor && text.text == expected;
         }), "F11 renders the Game FPS label, unmeasured rate and warming status");
       }
+      const auto pacing = std::ranges::find_if(rendered_text, [&](const auto& text) {
+        return text.window == monitor && text.text == ui::Tr("NVIDIA driver");
+      });
+      check(pacing != rendered_text.end() && std::ranges::any_of(rendered_text, [&](const auto& text) {
+        return text.window == monitor && text.text == summary.fg && text.rect.Min.y < pacing->rect.Min.y;
+      }), "F11 renders the pacing owner below the FG status");
       check(std::ranges::none_of(rendered_text, [&](const auto& text) {
         return text.window == monitor && (text.text == "45" || text.text == "90" || text.text == ui::Tr("Displayed output FPS")
             || text.text.starts_with(ui::Tr("Submitted FPS")) || text.text == ui::Tr("Motion vectors"));
@@ -2543,12 +2548,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       settle();
       {
         const auto& monitor = runtime::monitor_snapshot.monitor;
-        const auto doubled = std::string(ui::Tr("Pending confirmation")) + " · " + ui::Tr("Pending confirmation");
         check(monitor.output_rates.accepted_output_owner && monitor.summary.fps.empty()
                   && monitor.summary.fg == ui::Tr("Pending confirmation")
-                  && monitor.fg_pacing_label != nullptr && std::string_view(monitor.fg_pacing_label) == "Pending confirmation"
-                  && std::ranges::none_of(rendered_text, [&](const auto& item) { return item.text == doubled; }),
-              "empty independent evidence has no headline and the identical pending labels draw once");
+                  && monitor.fg_pacing_owner == backend::PacingOwner::UNCONFIRMED,
+              "empty independent evidence has no headline and projects unconfirmed pacing");
       }
       independent_hud_fixture = false;
       runtime::monitor_requested = false;
@@ -2602,16 +2605,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check_accepted(30.);
       check(runtime::monitor_snapshot.monitor.summary.fg == "3x",
             "two physical I submissions and one B reach the production F11 multiplier");
-      const auto* pacing_label = runtime::monitor_snapshot.monitor.fg_pacing_label;
-      check(pacing_label != nullptr && std::string_view(pacing_label) == "NVIDIA driver",
+      check(runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::NVIDIA_DRIVER,
             "F11 projects the current Intel window's submitted pacing owner");
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
         runtime::present_streams.at(owner_key).temporal_xefg_ui->pacing_owner = backend::PacingOwner::UNCONFIRMED;
       }
       settle();
-      pacing_label = runtime::monitor_snapshot.monitor.fg_pacing_label;
-      check(pacing_label != nullptr && std::string_view(pacing_label) == "Pending confirmation",
+      check(runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::UNCONFIRMED,
             "a reset removes the old driver label on the next F11 draw");
 
       ++calls.generation;
@@ -2664,7 +2665,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       settle();
       check(!runtime::monitor_snapshot.monitor.output_rates.accepted_output_owner
                 && runtime::monitor_snapshot.monitor.summary.fg == ui::Tr("Pending confirmation")
-                && runtime::monitor_snapshot.monitor.fg_pacing_label == nullptr && calls.mismatches == 0,
+                && !runtime::monitor_snapshot.monitor.fg_pacing_owner && calls.mismatches == 0,
             "a same-device window cannot borrow an independent rate or pacing label");
       fg_runtime->current_buffer = 0;
       fixture_rate::DestroyPresentOutput(other_window);

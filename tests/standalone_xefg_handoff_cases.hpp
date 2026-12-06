@@ -2243,7 +2243,7 @@ inline int RunNativeFactoryOwnershipCase() {
                "without the native color route, SDR to PQ succeeds only after relinquishing the SDK writer") ? 0 : 1;
 }
 
-inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers) {
+inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers, bool pace_output = true) {
   namespace staged = backend::standalone_xefg_output;
   const auto check = [=](bool passed, const char* message) {
     std::printf("%s paced %ux/%u buffers: %s\n", passed ? "PASS" : "FAIL", outputs, physical_buffers, message);
@@ -2266,7 +2266,8 @@ inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers) {
   if (!check(SUCCEEDED(fixture.graphics_device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&fixture.generation_queue))),
              "the SDK writer owns a separate producer queue")) return 1;
   const auto physical = std::make_shared<staged::PhysicalOutput>(true);
-  const auto timing = std::make_shared<staged::Timing>(fixture.application_queue.Get(), physical, true, outputs - 1);
+  const auto timing = std::make_shared<staged::Timing>(fixture.application_queue.Get(), physical, true,
+                                                       outputs - 1, nullptr, pace_output);
   const auto window = reinterpret_cast<HWND>(&fixture);
   ComPtr<staged::Factory> factory;
   factory.Attach(new staged::Factory(window, fixture.factory.Get(), nullptr, fixture.graphics_device.Get(),
@@ -2312,27 +2313,33 @@ inline int RunPacedReceptionCase(UINT outputs, UINT physical_buffers) {
     timing->EndApplicationCall();
     timing->EndApplication(true);
     const auto source = timing->ConfirmedBatch(first + 1, outputs, 7);
-    const auto receipt = timing->ConfirmedBatch(first + 1, outputs, 0);
+    const auto receipt = timing->ConfirmedBatch(first + 1, outputs, 0, true);
     if (!check(source.batch.source_id == 7 && receipt.batch.outputs == 2 && receipt.batch.source_id == 0
-                   && receipt.batch.period == 0 && receipt.batch.source_entry == 0,
+                   && receipt.batch.period == 0 && receipt.batch.source_entry == 0
+                   && receipt.nexus_legacy_pair,
                "the legacy count records the pair without substituting a source clock")) return 1;
-    // Seed the previous group's evidence so this test detects if the worker
-    // fails to consume the new pair. VSync passthrough needs no elapsed-time assertion.
-    timing->RecordPacingOwner(receipt.pacing_epoch, backend::PacingOwner::NEXUS);
-    if (!check(receiver->ReadPacingOwner() == backend::PacingOwner::NEXUS
-                   && stage(receiver, fixture.generation_queue.Get(), &fixture.sdk_base_copy,
+    if (!check(stage(receiver, fixture.generation_queue.Get(), &fixture.sdk_base_copy,
                             Output::NEW_INTERPOLATION, 17, 1) == S_OK
-                   && stage(receiver, fixture.generation_queue.Get(), &fixture.sdk_base_copy,
-                            Output::NEW_SDK_BASE, 29, 1) == S_OK
-                   && receiver->HasUnsettledOutputRange() && fixture.presented.load() == 0,
-               "borrowed I and B are admitted without physically presenting an unconfirmed pair")) return 1;
+                   && receiver->HasUnsettledOutputRange() && fixture.presented.load() == 0
+                   && receiver->ReadPacingOwner() == backend::PacingOwner::UNCONFIRMED,
+               "the borrowed I is admitted without physically presenting an unconfirmed pair")) return 1;
     staged::BaseFrame base;
-    return check(receiver->ConfirmOutputs(first + 2, 2, 0, &base) && drain_display(2)
+    if (!check(receiver->ConfirmOutputs(first + 2, 2, 0, &base)
+                   && Await([&] { return fixture.presented.load() == 1
+                         && receiver->ReadPacingOwner() == backend::PacingOwner::NEXUS; })
+                   && !base.PhysicallyAccepted(),
+               "the confirmed I publishes Nexus on physical acceptance before B arrives")) return 1;
+    if (!check(stage(receiver, fixture.generation_queue.Get(), &fixture.sdk_base_copy,
+                            Output::NEW_SDK_BASE, 29, 1) == S_OK && drain_display(2)
                      && Await([&] { return base.PhysicallyAccepted()
-                         && receiver->ReadPacingOwner() == backend::PacingOwner::UNCONFIRMED; })
+                         && receiver->ReadPacingOwner() == backend::PacingOwner::NEXUS; })
                      && output_is(0, Output::NEW_INTERPOLATION, 17) && output_is(1, Output::NEW_SDK_BASE, 29)
                      && fixture.physical_arguments[0].first == 1 && fixture.physical_arguments[1].first == 1,
-                 "the same confirmed pair copies both outputs and clears the old pacing owner without a new hold") ? 0 : 1;
+                 "managed physical I/B acceptance reports Nexus even with no timer hold")) return 1;
+    timing->Suspend();
+    timing->RecordPacingOwner(receipt.pacing_epoch, backend::PacingOwner::NEXUS);
+    return check(receiver->ReadPacingOwner() == backend::PacingOwner::UNCONFIRMED,
+                 "an invalidated confirmation cannot republish the retired pair's owner") ? 0 : 1;
   }
   if (outputs == 6) {
     const UINT queued = 3 * outputs;
@@ -2814,7 +2821,9 @@ inline int Run() {
                                     PendingInterpolation::PRODUCER_FENCE, ColdCapacity::FORMAT_LIMIT) == 0
       && RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
                  PendingInterpolation::PRODUCER_FENCE, ColdCapacity::READBACK_LIMIT) == 0;
-  const int legacy_pair = RunPacedReceptionCase(2, 3);
+  const int legacy_with_timer = RunPacedReceptionCase(2, 3);
+  const int legacy_without_timer = RunPacedReceptionCase(2, 3, false);
+  const int legacy_pair = legacy_with_timer | legacy_without_timer;
   const int paced_3x = RunPacedReceptionCase(3, 2);
   const int paced_4x = RunPacedReceptionCase(4, 3);
   const int snapshot_saturation_6x = RunPacedReceptionCase(6, 3);
@@ -2854,6 +2863,7 @@ inline int Run() {
   }
   if (legacy_pair == 0) {
     std::puts("PASS legacy XeFG 2x confirmed pair preserves copied outputs and clears stale pacing evidence=WARP+MOCK");
+    std::puts("PASS legacy XeFG 2x managed physical I/B attribution with timer on and off evidence=WARP+MOCK");
   }
   if (confirmation_capacity == 0) {
     std::puts("PASS staged DX12 confirmation capacity evidence=WARP+MOCK");

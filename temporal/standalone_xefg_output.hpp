@@ -47,7 +47,7 @@ struct PacingAttribution {
   std::optional<PacingOwner> published;
 
   std::optional<PacingOwner> Observe(const ConfirmedOutputPacing::Batch& batch, uint64_t sequence,
-                                    bool waited, HRESULT result) noexcept {
+                                    bool nexus_legacy_pair, bool waited, HRESULT result) noexcept {
     if (result != S_OK || batch.outputs < 2 || sequence < batch.first || sequence - batch.first >= batch.outputs) {
       return std::nullopt;
     }
@@ -57,9 +57,7 @@ struct PacingAttribution {
     interpolation_submitted |= sequence - batch.first < batch.outputs - 1;
     release_wait_completed |= waited;
     if (!interpolation_submitted) return std::nullopt;
-    // Legacy 2× can hold the B rather than I. Credit the wait only when the
-    // same confirmed group also submitted an interpolation successfully.
-    const auto owner = (release_wait_completed ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED);
+    const auto owner = (nexus_legacy_pair || release_wait_completed ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED);
     if (published == owner) return std::nullopt;
     published = owner;
     return owner;
@@ -91,6 +89,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
   struct ConfirmedOutput {
     ConfirmedOutputPacing::Batch batch;
     uint64_t pacing_epoch = 0;
+    bool nexus_legacy_pair = false;
   };
 
   explicit Timing(ID3D12CommandQueue* source_queue, std::shared_ptr<PhysicalOutput> physical = {},
@@ -227,16 +226,22 @@ class Timing : public std::enable_shared_from_this<Timing> {
     }
   }
 
-  ConfirmedOutput ConfirmedBatch(uint64_t first, UINT outputs, uint32_t source_id) noexcept {
+  ConfirmedOutput ConfirmedBatch(uint64_t first, UINT outputs, uint32_t source_id, bool legacy_pair = false) noexcept {
     std::shared_lock lock(mutex_);
     const auto pacing_epoch = pacing_evidence_.load(std::memory_order_relaxed) & ~PACING_CONFIRMED;
+    // The managed legacy receiver owns physical release even when the optional
+    // timer is off. The SDK-only path has no managed writer or confirmed range.
+    const bool nexus_legacy_pair = legacy_pair && snapshot_count_ == 0 && foreground_writer_
+        && physical_ != nullptr && physical_->ManagedHandoff();
     for (const auto& stamp : sources_) {
       if (source_id != 0 && stamp.source_id == source_id && stamp.generation == generation_) {
         return {.batch = {.first = first, .generation = generation_, .source_id = source_id, .outputs = outputs,
-                          .source_entry = stamp.entry, .period = stamp.period}, .pacing_epoch = pacing_epoch};
+                          .source_entry = stamp.entry, .period = stamp.period},
+                .pacing_epoch = pacing_epoch, .nexus_legacy_pair = nexus_legacy_pair};
       }
     }
-    return {.batch = {.first = first, .generation = generation_, .outputs = outputs}, .pacing_epoch = pacing_epoch};
+    return {.batch = {.first = first, .generation = generation_, .outputs = outputs},
+            .pacing_epoch = pacing_epoch, .nexus_legacy_pair = nexus_legacy_pair};
   }
 
   bool Cancelled() const noexcept { return WaitForSingleObject(cancel_, 0) != WAIT_TIMEOUT; }
@@ -614,7 +619,7 @@ class SwapChain final : public IDXGISwapChain4 {
           && sequence - *confirmed_sequence_ == outputs && confirmation_count_ < confirmations_.size();
       if (snapshot_batch || legacy_pair) {
         const auto tail = (confirmation_head_ + confirmation_count_) % confirmations_.size();
-        confirmations_[tail] = timing_->ConfirmedBatch(*confirmed_sequence_ + 1, outputs, source_id);
+        confirmations_[tail] = timing_->ConfirmedBatch(*confirmed_sequence_ + 1, outputs, source_id, legacy_pair);
         ++confirmation_count_;
       }
       confirmed_sequence_ = sequence;
@@ -1490,8 +1495,8 @@ class SwapChain final : public IDXGISwapChain4 {
         }
       }
       [[maybe_unused]] const auto returned = OutputQpc();
-      if (const auto owner = pacing_attribution.Observe(confirmed_batch, item.sequence,
-              waited && entry >= plan.target, result); owner.has_value()) {
+      if (const auto owner = pacing_attribution.Observe(confirmed_batch, item.sequence, confirmation.nexus_legacy_pair,
+              plan.scheduled && waited && entry >= plan.target, result); owner.has_value()) {
         timing_->RecordPacingOwner(confirmation.pacing_epoch, *owner);
       }
       if (base_acceptance != nullptr && result != S_OK) {
