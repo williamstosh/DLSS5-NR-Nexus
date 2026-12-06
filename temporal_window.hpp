@@ -2550,7 +2550,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
 inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettings() noexcept {
   const auto output_fps = xell_output_fps.load(std::memory_order_relaxed);
   return {.interpolations = ui::independent_fg_panel::NormalizeSavedXeFGInterpolationCount(
-              xefg_interpolations.load(std::memory_order_relaxed))};
+              xefg_interpolations.load(std::memory_order_relaxed)),
           .xell_minimum_interval_us = (output_fps == 0 ? 0u : std::max(1u, 1'000'000u / output_fps))};
 }
 
