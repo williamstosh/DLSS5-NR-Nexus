@@ -5197,7 +5197,7 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     }
     if (sequence_test && !cache_cost && !render_cache_test) {
       const auto history_look = addon::LookSettingsSnapshot(true);
-      Check(addon::look_accumulation_mode.load() == 0u && history_look.accumulation == addon::look::AccumulationMode::OFF,
+      Check(addon::look_accumulation_mode.load() == 0u && history_look.accumulation == renodx::addons::dlss5::look::AccumulationMode::OFF,
             "history fixture disables temporal Look in the effective after-path snapshot");
       const char* requested_condition = std::getenv(cache_test
           ? "NR_NEXUS_TEST_NR_CACHE_CONDITION" : "NR_NEXUS_TEST_NR_HISTORY_CONDITION");
@@ -5254,7 +5254,7 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
           {"validity", "bit0: single-step same surface/in bounds; bit1: both steps valid"},
           {"feed_mode", addon::feed_mode.load()}, {"norm_governor", addon::norm_governor.load()},
           // Preserve the frozen analysis schema's baseline marker, not a live settings key.
-          {"detail_stability", history_look.accumulation == addon::look::AccumulationMode::OFF ? 1 : 0},
+          {"detail_stability", history_look.accumulation == renodx::addons::dlss5::look::AccumulationMode::OFF ? 1 : 0},
           {"timestamp_frequency_hz", queries.frequency_hz},
           {"edit_accumulation", static_cast<uint32_t>(history_look.accumulation)},
           {"look_snapshot", {{"accumulation", static_cast<uint32_t>(history_look.accumulation)},
@@ -5995,7 +5995,7 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
       const auto condition = cache_cost_report.at("condition").get<std::string>();
       const auto look = addon::LookSettingsSnapshot(true);
       Check(!addon::nr_adaptive_enabled.load() && !addon::look_mode.load() && !addon::control_mask_enabled.load()
-                && addon::look_accumulation_mode.load() == 0u && look.accumulation == addon::look::AccumulationMode::OFF,
+                && addon::look_accumulation_mode.load() == 0u && look.accumulation == renodx::addons::dlss5::look::AccumulationMode::OFF,
             "cache cost disables adaptive resolution, ControlMask and temporal Look");
       constexpr uint32_t total_frames = cache_cost_warmup_frames + cache_cost_sample_frames;
       constexpr UINT intervals_per_frame = 3;
