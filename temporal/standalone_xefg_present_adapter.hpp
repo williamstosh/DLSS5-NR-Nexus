@@ -724,7 +724,21 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
           && selection.requested.interpolations == requested.interpolations
           && selection.applied_interpolations == requested.interpolations
           && selection.CanUseManagedReceiver()) {
-        if (!handoff.replacement->TakeOutputFrom(handoff.base.Get(), handoff.base_outputs)) return true;
+        auto* const replacement = handoff.replacement.get();
+        auto* const output = handoff.base.Get();
+        const auto accepted_bases = handoff.base_outputs;
+        if (!replacement->TakeOutputFrom(output, accepted_bases)) {
+          if (!handoff.setup.managed_dx11_bridge || (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0 || output == nullptr) return true;
+          const auto base = handoff.base;
+          lock.unlock();
+          const auto drained = base->WaitForHostBaseHandoff(accepted_bases);
+          lock.lock();
+          if (!drained || !handoff.base_active || !handoff.ready.load(std::memory_order_acquire)
+              || handoff.base != base || handoff.base_outputs != accepted_bases || handoff.replacement.get() != replacement) {
+            return handoff.base_active;
+          }
+          if (!replacement->TakeOutputFrom(base.Get(), accepted_bases)) return true;
+        }
         owner.window = std::move(handoff.replacement);
         owner.diagnostics.settings = selection;
         owner.next_present_id = 1;
@@ -877,15 +891,16 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
         return DXGI_ERROR_INVALID_CALL;
       }
       HRESULT result;
+      const bool accepted_retry = retrying && handoff.retry_base.PhysicallyAccepted();
       if (retrying) {
         // The SDK can return WAS_STILL_DRAWING after a synchronous relay
         // already got S_OK for this B. This retry only owes the app receipt.
-        result = (handoff.retry_base.PhysicallyAccepted() ? S_OK : handoff.base->PresentRetainedBase(handoff.retry_base));
+        result = (accepted_retry ? S_OK : handoff.base->PresentRetainedBase(handoff.retry_base));
       } else {
         result = handoff.base->Present(sync, flags);
       }
       if (result == S_OK) {
-        ++handoff.base_outputs;
+        if (!accepted_retry) ++handoff.base_outputs;  // An already presented B only owes the app receipt.
         ++owner.status.accepted_app_presents;
         owner.status.backend_sequence = owner.next_sequence++;
         owner.status.last_source_epoch = owner.receipt.source_epoch;

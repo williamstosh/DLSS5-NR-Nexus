@@ -8,6 +8,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -632,6 +633,20 @@ class SwapChain final : public IDXGISwapChain4 {
       return output.ChangeWriter(this, next);
     }
     return output.ChangeWriter(WriterIdentity(), next);
+  }
+
+  bool WaitForHostBaseHandoff(uint64_t expected_outputs) {
+    if (timing_->physical_ == nullptr || !timing_->physical_->ManagedHandoff() || timing_->foreground_writer_
+        || timing_->sdk_relay_writer_ != nullptr) return false;
+    std::unique_lock work(work_mutex_);
+    const auto finished = [this] { return pending_ == 0 && recovered_bases_.empty() && !presenting_; };
+    // Only this host's already admitted B can be in flight. The blocking
+    // caller has not admitted its next B, and no FG retirement lock is held.
+    const auto settled = work_changed_.wait_for(work, std::chrono::milliseconds(50), [&] {
+      return finished() || stopping_ || FAILED(Failure()) || sequence_ != expected_outputs;
+    });
+    return settled && !stopping_ && SUCCEEDED(Failure()) && finished() && sequence_ == expected_outputs
+        && SubmittedSequence() == expected_outputs;
   }
 
   uint64_t SubmittedSequence() const noexcept { return submitted_sequence_.load(std::memory_order_acquire); }

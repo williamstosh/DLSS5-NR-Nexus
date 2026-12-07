@@ -1,10 +1,11 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <windows.h>
+
 #include <detours.h>
 #include <xell/xell_d3d12.h>
 #include <xess_fg/xefg_swapchain_d3d12.h>
-#include <windows.h>
 #include <wrl/client.h>
 
 #include <algorithm>

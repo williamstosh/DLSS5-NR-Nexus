@@ -2275,11 +2275,26 @@ inline int RunNativeFactoryOwnershipCase() {
   if (!check(physical->RefreshDescription(&resized) == S_OK && resized.Width == 40 && resized.Height == 40,
               "refresh the original chain description after retirement and resize")) return 1;
   const int sdk_replacement_writer = 0;
+  ComPtr<ID3D12Fence> hold_host_base;
   if (!check(physical->ChangeWriter(nullptr, base_writer)
-                 && !base_writer->TryHandoffToWriter(&sdk_replacement_writer, *physical, 1)
-                 && physical->CanPresent(base_writer) && base->Present(1, 0) == S_OK
-                 && Await([&] { return fixture.presented.load() == 16 && base_writer->SubmittedSequence() == 1; }),
-             "handoff waits for one host transition B accepted on the original chain")) return 1;
+                 && fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&hold_host_base)) == S_OK
+                 && physical->DisplayQueue()->Wait(hold_host_base.Get(), 1) == S_OK,
+             "hold the display queue for the next host transition B")) return 1;
+  const bool host_queued = base->Present(1, 0) == S_OK;
+  const bool held = !base_writer->TryHandoffToWriter(&sdk_replacement_writer, *physical, 1)
+      && physical->CanPresent(base_writer) && base_writer->SubmittedSequence() == 0;
+  std::atomic_bool waiting_for_host{false};
+  bool host_drained = false;
+  std::thread wait_for_host([&] {
+    waiting_for_host.store(true, std::memory_order_release);
+    host_drained = base_writer->WaitForHostBaseHandoff(1);
+  });
+  const bool waiter_started = Await([&] { return waiting_for_host.load(std::memory_order_acquire); });
+  const auto released = hold_host_base->Signal(1);
+  wait_for_host.join();
+  if (!check(host_queued && held && waiter_started && released == S_OK && host_drained
+                 && fixture.presented.load() == 16 && base_writer->SubmittedSequence() == 1,
+             "handoff finishes the previously admitted host B while the host still owns the original chain")) return 1;
 
   auto wrong_queue_factory = open_factory(true);
   if (!check(open_chain(wrong_queue_factory.Get(), fixture.application_queue.Get(), resized, &competing_chain)
