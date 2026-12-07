@@ -2447,7 +2447,7 @@ inline constexpr Translation kIt[] = {
     {"The working size does not shrink with this layout.", "Questo layout non riduce ulteriormente la dimensione di lavoro."},
     {"Complete NR stage GPU time", "Tempo GPU dell’intera fase NR"},
     {"Foveated NR (experimental)", "NR foveato (sperimentale)"},
-    {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible single-pass DX12 Upscaled path with native motion and depth. Otherwise, NR uses the regular layout.", "Campiona il centro più densamente entro la risoluzione di lavoro scelta. Richiede l’upscaling classico e DX12 compatibile con un passaggio dopo l’upscaling e dati nativi di movimento e profondità. Negli altri casi, NR usa la disposizione standard."},
+    {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible DX12 After SR path with native motion and depth. Otherwise, NR uses the regular layout.", "Campiona il centro più densamente entro la risoluzione di lavoro scelta. Richiede l’upscaling classico e un percorso DX12 compatibile dopo l’upscaling, con dati nativi di movimento e profondità. Negli altri casi, NR usa la disposizione standard."},
     {"Adaptive resolution", "Risoluzione adattiva"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Regola la risoluzione di lavoro NR verso gli FPS di uscita desiderati, inclusi i fotogrammi generati. Le risoluzioni manuali sono i limiti superiori. Non richiede programmi aggiuntivi."},
     {"Target output FPS", "FPS di uscita desiderati"},

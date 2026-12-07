@@ -2447,7 +2447,7 @@ inline constexpr Translation kTh[] = {
     {"The working size does not shrink with this layout.", "เลย์เอาต์นี้ไม่ลดขนาดการทำงานลงอีก"},
     {"Complete NR stage GPU time", "เวลา GPU ของขั้นตอน NR ทั้งหมด"},
     {"Foveated NR (experimental)", "NR เน้นกลางภาพ (ทดลอง)"},
-    {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible single-pass DX12 Upscaled path with native motion and depth. Otherwise, NR uses the regular layout.", "เพิ่มความหนาแน่นของการสุ่มตัวอย่างตรงกลางภายในความละเอียดที่เลือก ต้องใช้อัปแซมปลิงแบบคลาสสิกและ DX12 ที่รองรับการประมวลผลหนึ่งรอบหลังอัปสเกล พร้อมข้อมูลการเคลื่อนไหวกับความลึกจากเกม หากไม่ตรงเงื่อนไข NR จะใช้รูปแบบปกติ"},
+    {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible DX12 After SR path with native motion and depth. Otherwise, NR uses the regular layout.", "เพิ่มความหนาแน่นของการสุ่มตัวอย่างตรงกลางภายในความละเอียดที่เลือก ต้องใช้อัปแซมปลิงแบบคลาสสิกและเส้นทาง DX12 หลังอัปสเกลที่รองรับข้อมูลการเคลื่อนไหวและความลึกจากเกม หากไม่ตรงเงื่อนไข NR จะใช้รูปแบบปกติ"},
     {"Adaptive resolution", "ความละเอียดแบบปรับอัตโนมัติ"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "ปรับความละเอียดการทำงานของ NR เพื่อเข้าใกล้ FPS เอาต์พุตเป้าหมาย รวมเฟรมที่สร้างขึ้น โดยใช้ความละเอียดที่ตั้งเองเป็นเพดาน ไม่ต้องใช้โปรแกรมเพิ่มเติม"},
     {"Target output FPS", "FPS เอาต์พุตเป้าหมาย"},

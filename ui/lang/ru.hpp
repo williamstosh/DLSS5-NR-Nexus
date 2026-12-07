@@ -2447,7 +2447,7 @@ inline constexpr Translation kRu[] = {
     {"The working size does not shrink with this layout.", "Эта разметка не уменьшает рабочее разрешение."},
     {"Complete NR stage GPU time", "Время GPU для всего этапа NR"},
     {"Foveated NR (experimental)", "Фовеальный NR (экспериментальный)"},
-    {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible single-pass DX12 Upscaled path with native motion and depth. Otherwise, NR uses the regular layout.", "Повышает плотность выборки в центре при выбранном рабочем разрешении. Требуются классическое масштабирование и совместимый DX12 с одним проходом после масштабирования и нативными данными движения и глубины. В остальных случаях NR использует обычную схему."},
+    {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible DX12 After SR path with native motion and depth. Otherwise, NR uses the regular layout.", "Повышает плотность выборки в центре при выбранном рабочем разрешении. Требуются классическое масштабирование и совместимый режим DX12 после масштабирования с нативными данными движения и глубины. В остальных случаях NR использует обычную схему."},
     {"Adaptive resolution", "Адаптивное разрешение"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Подстраивает рабочее разрешение NR под целевой выходной FPS с учётом сгенерированных кадров. Ручные разрешения задают верхние пределы. Дополнительные программы не нужны."},
     {"Target output FPS", "Целевой выходной FPS"},

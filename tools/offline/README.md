@@ -732,7 +732,7 @@ Feature18 Create／Evaluate 并发安全；结束后恢复环境变量。
 
 ## 空间分区 NR 的离线验证
 
-`-Suite foveated-nr -SoftwareOnly` 验证紧凑布局的坐标、采样及 GPU 写回。`-Suite fg-native -NativeCase foveated-stage-resolution -SoftwareOnly` 另用 WARP 和模型替身走实际 DX12 超分后单 Pass，核对相同全局分辨率开／关时真正送给模型的尺寸、连续历史，以及紧凑模型创建被拒后的常规回退。另以自适应上档／下档／上档的实际完成回执验证两层可以同时作用：外层保留 64×43／43×29／64×43，真正求值为 45×30／30×20／45×30。夹具显式请求各档，真实游戏的 FPS 控档触发和帧时间是单独证据。同入口的 `-NativeCase foveated-stage-hdr-relative` 验证相对线性 FP16 V6 的实际紧凑输入、原 alpha、Feed v2 的常规回退，以及强制暗部补偿进入最终写回。两项均为 WARP 加模型替身。
+`-Suite foveated-nr -SoftwareOnly` 验证紧凑布局的坐标、采样及 GPU 写回。`-Suite fg-native -NativeCase foveated-stage-resolution -SoftwareOnly` 另用 WARP 和模型替身走实际 DX12 超分后单 Pass，核对相同全局分辨率开／关时真正送给模型的尺寸、连续历史，以及紧凑模型创建被拒后的常规回退。SDR 同阶段双 Pass 另核两个独立模型和历史、共享一份紧凑引导、前一编辑实际到达后一层、后层拒绝时当帧完整原色及后续常规回退，并保留异工作尺寸的常规链。另以自适应上档／下档／上档的实际完成回执验证两层可以同时作用：外层保留 64×43／43×29／64×43，真正求值为 45×30／30×20／45×30。夹具显式请求各档，真实游戏的 FPS 控档触发和帧时间是单独证据。同入口的 `-NativeCase foveated-stage-hdr-relative` 验证相对线性 FP16 V6 的实际紧凑输入、原 alpha、Feed v2 的常规回退，以及强制暗部补偿进入最终写回。两项均为 WARP 加模型替身。
 
 `-Suite fg-native -NativeCase foveated-nr-host-cost-native` 用真实 Feature 18 测量固定 67% 工作分辨率时，空间布局叠加后的 GPU 开销。提供 `-NativeNgxProjectIdPath`、`-NativeNgxSdkLibraryDirectory`、`-NativeNgxRuntimePath` 和 `-NativeNgxSrRuntimePath`；按原工具约定引用只读 SDK／Runtime。该用例采用确定性合成 SR 结果、原生导引和生产 NR 路径，检查每臂实际采用的尺寸、GPU 完成和历史发布。
 

@@ -2447,7 +2447,7 @@ inline constexpr Translation kSl[] = {
     {"The working size does not shrink with this layout.", "Ta postavitev ne zmanjša delovne velikosti."},
     {"Complete NR stage GPU time", "Čas GPU za celotno stopnjo NR"},
     {"Foveated NR (experimental)", "Fovealni NR (poskusno)"},
-    {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible single-pass DX12 Upscaled path with native motion and depth. Otherwise, NR uses the regular layout.", "Poveča gostoto vzorčenja v sredini pri izbrani delovni ločljivosti. Zahteva klasično povečavo, združljiv DX12 z enim prehodom po povečavi ter izvorne podatke o gibanju in globini. Sicer NR uporablja običajno razporeditev."},
+    {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible DX12 After SR path with native motion and depth. Otherwise, NR uses the regular layout.", "Poveča gostoto vzorčenja v sredini pri izbrani delovni ločljivosti. Zahteva klasično povečavo in združljivo pot DX12 po povečavi z izvornimi podatki o gibanju in globini. Sicer NR uporablja običajno razporeditev."},
     {"Adaptive resolution", "Prilagodljiva ločljivost"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Prilagaja delovno ločljivost NR ciljnemu izhodnemu FPS, vključno z ustvarjenimi sličicami. Ročne ločljivosti določajo zgornje meje. Dodatni program ni potreben."},
     {"Target output FPS", "Ciljni izhodni FPS"},

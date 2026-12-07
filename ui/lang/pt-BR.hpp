@@ -2447,7 +2447,7 @@ inline constexpr Translation kPtBr[] = {
     {"The working size does not shrink with this layout.", "Este layout não reduz mais o tamanho de trabalho."},
     {"Complete NR stage GPU time", "Tempo de GPU de toda a etapa de NR"},
     {"Foveated NR (experimental)", "NR foveado (experimental)"},
-    {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible single-pass DX12 Upscaled path with native motion and depth. Otherwise, NR uses the regular layout.", "Aumenta a densidade de amostragem no centro dentro da resolução de trabalho escolhida. Requer escalonamento clássico e DX12 compatível com uma passagem após o escalonamento, com dados nativos de movimento e profundidade. Nos outros casos, o NR usa a distribuição padrão."},
+    {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible DX12 After SR path with native motion and depth. Otherwise, NR uses the regular layout.", "Aumenta a densidade de amostragem no centro dentro da resolução de trabalho escolhida. Requer escalonamento clássico e um caminho DX12 compatível após o escalonamento, com dados nativos de movimento e profundidade. Nos outros casos, o NR usa a distribuição padrão."},
     {"Adaptive resolution", "Resolução adaptativa"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Ajusta a resolução de trabalho do NR para o FPS de saída desejado, incluindo quadros gerados. As resoluções manuais são os limites superiores. Não requer programas adicionais."},
     {"Target output FPS", "FPS de saída desejado"},

@@ -90,6 +90,10 @@ using ConstantsFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, U
 inline ConstantsFn real_constants = nullptr;
 inline bool observe_constants = false;
 inline uint32_t bound_spatial_v6_axes = 0;
+inline bool inspect_spatial_pair = false;
+inline bool refuse_spatial_pair_tail = false;
+inline uint32_t recorded_pair_guides = 0;
+inline uint32_t observed_spatial_pair_tail_refusals = 0;
 
 void STDMETHODCALLTYPE ObserveConstants(ID3D12GraphicsCommandList* list, UINT index, UINT count,
                                         const void* data, UINT offset) {
@@ -106,6 +110,15 @@ void STDMETHODCALLTYPE ObserveConstants(ID3D12GraphicsCommandList* list, UINT in
       std::array<float, 24> words;
       std::memcpy(words.data(), data, sizeof(words));
       evaluations.back().result_strengths.emplace_back(words[11], words[12]);
+    }
+  }
+  if (observe_constants && inspect_spatial_pair && list == model_gpu->list.Get() && index == 0
+      && count == sizeof(addon::foveated_nr::GuideConstants) / sizeof(uint32_t) && offset == 0) {
+    addon::foveated_nr::GuideConstants arguments;
+    std::memcpy(&arguments, data, sizeof(arguments));
+    if (arguments.work_size == std::array{45u, 30u}
+        && arguments.depth_view[2] == 8u && arguments.motion_view[2] == 8u) {
+      ++recorded_pair_guides;
     }
   }
   real_constants(list, index, count, data, offset);
@@ -160,6 +173,12 @@ NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandList* list, const NVSD
     sample.actual_depth = native::GetD3D12Resource(parameters, "DLSSNR.Depth");
     sample.actual_scale = native::GetFloat(parameters, "DLSSNR.MVecScaleX");
   }
+  const bool compact_pair = inspect_spatial_pair && evaluations.back().input.width == 45u
+      && evaluations.back().input.height == 30u && evaluations.back().actual_scale == 1.f;
+  if (compact_pair && refuse_spatial_pair_tail && evaluations.size() == 2u) {
+    ++observed_spatial_pair_tail_refusals;
+    return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
+  }
   const auto result = EvaluateModel(list, handle, parameters, callback);
   if (NVSDK_NGX_FAILED(result)) return result;
   auto* output = native::GetD3D12Resource(parameters, "DLSSNR.Output");
@@ -169,11 +188,13 @@ NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandList* list, const NVSD
             && input_desc.Format == output_desc.Format, "identity model has an equal-size encoded input/output contract");
   // Keep the stand-in's call/reset accounting while supplying a distinguishable edit for the dark comparison.
   model_gpu->Transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-  if (substitute_hdr_shadow_lift) {
-    Check(output_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT, "shadow lift substitute uses FP16 proxy data");
+  const bool pair_first_edit = (compact_pair && evaluations.size() == 1u);
+  if (substitute_hdr_shadow_lift || pair_first_edit) {
+    Check(output_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT, "fixture edit substitute uses FP16 proxy data");
     using HalfPixel = std::array<uint16_t, 4>;
-    const std::vector<HalfPixel> lift(output_desc.Width * output_desc.Height,
-        HalfPixel{0x3B33u, 0x3B33u, 0x3B33u, 0x3800u});
+    const HalfPixel pixel = (pair_first_edit ? HalfPixel{0x3A00u, 0x3626u, 0x37C8u, 0x3C00u}
+                                            : HalfPixel{0x3B33u, 0x3B33u, 0x3B33u, 0x3800u});
+    const std::vector<HalfPixel> lift(output_desc.Width * output_desc.Height, pixel);
     auto transfer = model_gpu->CreateTextureTransfer(output);
     model_gpu->UploadTexture(output, transfer, reinterpret_cast<const uint8_t*>(lift.data()),
         lift.size() * sizeof(HalfPixel), output_desc.Width * sizeof(HalfPixel));
@@ -602,6 +623,144 @@ int RunFoveatedStage(bool relative_v6 = false) {
           "active lower tier applies additional Foveated savings and returns to the original compact upper tier");
       native::nr_adaptive_enabled.store(false);
       native::nr_adaptive_selected_levels.store(0);
+    }
+    if (!relative_v6) {
+      const auto* pair_source = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0x1FE53});
+      native::RegisterCreatedFeatureLocked(pair_source, native::kFeatureDlss, &parameters);
+      native::stack_passes.store(2);
+      native::pass_stage[0].store(0);
+      native::pass_preset[0].store(1);
+      native::pass_look_result[0].follow.store(true);
+      native::pass_resolution_mode[0].store(0);
+      const ConstantsObserver observe_guides(gpu);
+      inspect_spatial_pair = true;
+      constexpr auto GLOBAL = addon::adaptive_resolution::Size{GLOBAL_W, GLOBAL_H};
+      constexpr auto SMALL = addon::adaptive_resolution::Size{WIDTH / 2, HEIGHT / 2};
+      enum class PairPhase { ORDINARY, COMPACT, REFUSE_TAIL, FALLBACK, INDEPENDENT };
+      using addon::gpu_timers::SpatialLayout;
+      for (auto phase : {PairPhase::ORDINARY, PairPhase::COMPACT, PairPhase::REFUSE_TAIL,
+                        PairPhase::FALLBACK, PairPhase::INDEPENDENT}) {
+        const bool split = phase == PairPhase::INDEPENDENT;
+        const bool spatial = phase == PairPhase::COMPACT || phase == PairPhase::REFUSE_TAIL;
+        const bool should_refuse = phase == PairPhase::REFUSE_TAIL;
+        native::nr_foveated_enabled.store(phase != PairPhase::ORDINARY);
+        native::pass_resolution_mode[0].store(split ? 2u : 0u);
+        native::pass_resolution_scale[0].store(split ? .5f : 1.f);
+        refuse_spatial_pair_tail = should_refuse;
+        const auto layout = (spatial ? SpatialLayout::CENTER : split ? SpatialLayout::PATH
+            : phase == PairPhase::FALLBACK ? SpatialLayout::RETRY : SpatialLayout::NOT_REQUESTED);
+        const std::array expected{(spatial ? compact : GLOBAL), (spatial ? compact : split ? SMALL : GLOBAL)};
+        std::array<const NVSDK_NGX_Handle*, 2> previous_handles{};
+        std::array<uint64_t, 2> previous_writes{};
+        uint32_t completed = 0;
+        for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 20; ++attempt) {
+          evaluations.clear();
+          auto& feature = native::features.at(pair_source);
+          ++feature.sr_sequence;
+          ++native::present_generation;
+          const auto old_timer = addon::gpu_timers::completed_stats[1].sequence;
+          const auto old_guides = recorded_pair_guides;
+          const auto old_refusals = observed_spatial_pair_tail_refusals;
+          fill(output.Get(), OUTPUT_READY, PIXEL);
+          {
+            const addon::EvaluateChainScope outer;
+            native::ProcessInline(gpu.list.Get(), pair_source, &parameters,
+                nullptr, nullptr, nullptr, false
+#if defined(NR_NEXUS_DEV_CONTROL)
+                , false
+#endif
+                , nullptr, true);
+          }
+          const auto delivered = Capture(gpu, output.Get(), OUTPUT_READY);
+          gpu.Submit(Gpu::SubmissionOwner::NATIVE_HOOK, native::PollBorrowedLookDeliveries,
+                     native::PruneCompletedSubmissionUses);
+          native::DrainRetiredResources(true);
+          addon::gpu_timers::Poll(true, false);
+          const auto& done = addon::gpu_timers::completed_stats[1];
+          if (should_refuse) {
+            const auto pixels = delivered.Pixels();
+            Check(evaluations.size() == 2 && recorded_pair_guides - old_guides == 1
+                      && observed_spatial_pair_tail_refusals == old_refusals + 1
+                      && native::SpatialRetryMatches(feature, compact.width, compact.height)
+                      && !feature.slots[1].failed && !feature.slots[1].memory_failure,
+                  "a real recorded second compact invocation is rejected with a geometry-specific retry");
+            for (size_t i = 0; i < pixels.size(); i += sizeof(PIXEL)) {
+              Check(std::memcmp(pixels.data() + i, &PIXEL, sizeof(PIXEL)) == 0,
+                    "a failed tail keeps the complete original source instead of publishing the partial compact edit");
+            }
+            ++completed;
+            break;
+          }
+          if (evaluations.size() != 2 || !done.valid || done.sequence == old_timer
+              || done.passes[0].spatial.layout != layout
+              || evaluations[0].input.width != expected[0].width
+              || evaluations[1].input.width != expected[1].width) {
+            continue;
+          }
+          Check(evaluations[0].handle != evaluations[1].handle
+                    && recorded_pair_guides - old_guides == (spatial ? 1u : 0u),
+                "same-grid spatial group packs guides once and uses distinct model features");
+          Check(evaluations[0].actual_motion == evaluations[1].actual_motion
+                    && evaluations[0].actual_depth == evaluations[1].actual_depth,
+                "both compact passes bind the same immutable guides");
+          for (uint32_t pass = 0; pass < 2; ++pass) {
+            const auto& evaluated = evaluations[pass];
+            const auto& measured = done.passes[pass];
+            auto& slot = feature.slots[pass];
+            auto& history = slot.look_history;
+            history.state.Poll();
+            const auto completed_history = history.state.timeline.published;
+            Check(evaluated.input.height == expected[pass].height
+                      && evaluated.output.width == expected[pass].width && evaluated.output.height == expected[pass].height
+                      && measured.state == addon::gpu_timers::SampleState::VALID
+                      && measured.width == expected[pass].width && measured.height == expected[pass].height
+                      && (!spatial || (measured.spatial.layout == SpatialLayout::CENTER
+                                      && measured.spatial.global_width == GLOBAL.width
+                                      && measured.spatial.global_height == GLOBAL.height)),
+                  "each pass has its own actual completion with the physical size and marked global cap");
+            Check(evaluated.actual_motion != nullptr && evaluated.actual_depth != nullptr
+                      && (evaluated.actual_motion != motion.Get()) == spatial
+                      && (evaluated.actual_depth != depth.Get()) == spatial
+                      && evaluated.actual_scale == (spatial ? 1.f : 2.f)
+                      && slot.spatial_model == spatial,
+                  "both passes consume their qualifying native or compact guide contract");
+            Check(history.width == expected[pass].width && history.height == expected[pass].height
+                      && completed_history > previous_writes[pass],
+                  "both model features publish separate usable temporal histories");
+            if (completed != 0u) {
+              Check(evaluated.handle == previous_handles[pass] && evaluated.reset == 0,
+                    "settled pair retains both model features and histories");
+            }
+            previous_handles[pass] = evaluated.handle;
+            previous_writes[pass] = completed_history;
+          }
+          const auto prior = evaluations[0].input.Pixels();
+          const auto next = evaluations[1].input.Pixels();
+          std::vector<float> first_input(expected[0].width * 4), second_input(expected[1].width * 4);
+          Check(addon::screenshot::internal::DecodeDiagnosticRow(prior.data(), expected[0].width,
+                    evaluations[0].input.format, first_input.data())
+                && addon::screenshot::internal::DecodeDiagnosticRow(next.data(), expected[1].width,
+                    evaluations[1].input.format, second_input.data()), "read both actual model input taps");
+          if (spatial) {
+            Check(second_input[0] > first_input[0] + .12f,
+                  "Pass 2 really consumes the spatial edit written by Pass 1, not the original input");
+          }
+          const auto pixels = delivered.Pixels();
+          for (size_t i = 0; i < pixels.size(); i += sizeof(PIXEL)) {
+            Check(pixels[i + 3u] == (PIXEL >> 24u) && (!spatial || pixels[i] > (PIXEL & 255u) + 24u),
+                  "the final full-size group color contains the first pass edit with original alpha");
+          }
+          if (++completed == 2u) break;
+        }
+        std::cout << "foveated pair phase=" << static_cast<uint32_t>(phase)
+                  << " layout=" << static_cast<uint32_t>(layout) << " completions=" << completed
+                  << " histories=" << previous_writes[0] << ',' << previous_writes[1] << '\n';
+        Check(completed == (should_refuse ? 1u : 2u), "selected pair path reaches its directed completion");
+      }
+      inspect_spatial_pair = false;
+      refuse_spatial_pair_tail = false;
+      native::pass_resolution_mode[0].store(0);
+      native::stack_passes.store(1);
     }
     inspect_spatial_guides = false;
     capture_model_output = false;

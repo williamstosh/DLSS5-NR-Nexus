@@ -15557,7 +15557,11 @@ inline void ResolveAdaptiveDelivery(const AdaptiveDelivery& delivery, bool deliv
   }
   auto expected = frame.sizes;
   if (delivery.spatial_global) {
-    expected[0] = FoveatedWorkSize(frame.sizes[0]);
+    for (size_t pass = 0; pass < expected.size(); ++pass) {
+      if ((*delivery.spatial_global)[pass].width != 0u) {
+        expected[pass] = FoveatedWorkSize(frame.sizes[pass]);
+      }
+    }
   }
   const bool model_size_matches = delivery.actual == expected;
   const bool original_tier_matches = (!delivery.spatial_global || *delivery.spatial_global == frame.sizes);
@@ -16678,7 +16682,8 @@ inline bool RecordInline(
   }
   const bool spatial_route = spatial_requested
       && present == nullptr && bridge_source == nullptr && !prepare_models_only
-      && execution_stage == stage_plan::Stage::UPSCALED && group.begin == 0 && requested_stack == 1
+      && execution_stage == stage_plan::Stage::UPSCALED && group.begin == 0
+      && (requested_stack == 1 || (requested_stack == 2 && hdr_mode == 0))
       && !plan.mixed && (hdr_mode == 0 || spatial_v6) && !control_mask_requested && !look_mode.load()
       // Alternative full-output transports sample a uniform grid. Keep the
       // user's selected transport until it can consume spatial coordinates.
@@ -17188,36 +17193,6 @@ inline bool RecordInline(
   const bool dims_committed =
       CommitNrResolution(feature, nr_input_width, nr_input_height, group.begin);
   const adaptive_resolution::Sizes::value_type global_size{.width = nr_input_width, .height = nr_input_height};
-  const auto spatial_size = FoveatedWorkSize(global_size);
-  const bool spatial_smaller = spatial_size.width != 0 && spatial_size.height != 0
-      && (spatial_size.width < global_size.width || spatial_size.height < global_size.height);
-  if (spatial_jitter_uv.has_value()) {
-    spatial_layout = (!spatial_smaller ? gpu_timers::SpatialLayout::SIZE
-        : SpatialRetryBlocked(feature, spatial_size.width, spatial_size.height)
-            ? gpu_timers::SpatialLayout::RETRY : gpu_timers::SpatialLayout::CENTER);
-  }
-  const bool spatial_active = spatial_layout == gpu_timers::SpatialLayout::CENTER;
-  std::optional<uint32_t> spatial_create_flags;
-  if (spatial_active) {
-    nr_input_width = spatial_size.width;
-    nr_input_height = spatial_size.height;
-    spatial_guides.work_size = {nr_input_width, nr_input_height};
-    spatial_create_flags = feature.create_flags & ~(NVSDK_NGX_DLSS_Feature_Flags_MVJittered
-        | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes);
-  }
-  const bool edit_reuse_committed_geometry = (nr_input_width == width && nr_input_height == height)
-      || (edit_reuse_fixed_bilinear && nr_input_width != 0 && nr_input_height != 0
-          && nr_input_width <= width && nr_input_height <= height);
-  if (edit_reuse_route_eligible && !edit_reuse_adaptive_route && !edit_reuse_committed_geometry) {
-    edit_reuse_route_eligible = false;
-    edit_monitor.reason = EditReuseBlock::GEOMETRY;
-    ++edit_reuse_fallbacks;
-    if (same_stage_stack) {
-      RetireStackEditReuse(feature.slots, edit_reuse_sequence);
-    } else {
-      RetireEditReuse(&feature.slots[0], edit_reuse_sequence);
-    }
-  }
   std::array<uint32_t, kMaxNrPasses> pass_widths{}, pass_heights{};
   bool second_dims_committed = false;
   for (uint32_t pass = 0; pass < requested_stack; ++pass) {
@@ -17240,6 +17215,52 @@ inline bool RecordInline(
       contract.input_width = pass_widths[pass];
       contract.input_height = pass_heights[pass];
     }
+  }
+  const auto spatial_size = FoveatedWorkSize(global_size);
+  const bool spatial_smaller = spatial_size.width != 0 && spatial_size.height != 0
+      && (spatial_size.width < global_size.width || spatial_size.height < global_size.height);
+  if (spatial_jitter_uv.has_value()) {
+    bool common_grid = true;
+    for (uint32_t pass = 1; pass < requested_stack; ++pass) {
+      common_grid &= pass_widths[pass] == global_size.width && pass_heights[pass] == global_size.height;
+    }
+    // A group shares its guide mapping only while every pass consumes the same work grid.
+    if (!common_grid) {
+      spatial_layout = gpu_timers::SpatialLayout::PATH;
+    } else {
+      spatial_layout = (!spatial_smaller ? gpu_timers::SpatialLayout::SIZE
+          : SpatialRetryBlocked(feature, spatial_size.width, spatial_size.height)
+              ? gpu_timers::SpatialLayout::RETRY : gpu_timers::SpatialLayout::CENTER);
+    }
+  }
+  const bool spatial_active = spatial_layout == gpu_timers::SpatialLayout::CENTER;
+  std::optional<uint32_t> spatial_create_flags;
+  if (spatial_active) {
+    nr_input_width = spatial_size.width;
+    nr_input_height = spatial_size.height;
+    for (uint32_t pass = 0; pass < requested_stack; ++pass) {
+      pass_widths[pass] = nr_input_width;
+      pass_heights[pass] = nr_input_height;
+    }
+    spatial_guides.work_size = {nr_input_width, nr_input_height};
+    spatial_create_flags = feature.create_flags & ~(NVSDK_NGX_DLSS_Feature_Flags_MVJittered
+        | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes);
+  }
+  const bool edit_reuse_committed_geometry = (nr_input_width == width && nr_input_height == height)
+      || (edit_reuse_fixed_bilinear && nr_input_width != 0 && nr_input_height != 0
+          && nr_input_width <= width && nr_input_height <= height);
+  if (edit_reuse_route_eligible && !edit_reuse_adaptive_route && !edit_reuse_committed_geometry) {
+    edit_reuse_route_eligible = false;
+    edit_monitor.reason = EditReuseBlock::GEOMETRY;
+    ++edit_reuse_fallbacks;
+    if (same_stage_stack) {
+      RetireStackEditReuse(feature.slots, edit_reuse_sequence);
+    } else {
+      RetireEditReuse(&feature.slots[0], edit_reuse_sequence);
+    }
+  }
+  for (uint32_t pass = 0; pass < requested_stack; ++pass) {
+    auto& observed = stage_stats.pass_resolutions[group.begin + pass];
     observed.effective_width = pass_widths[pass];
     observed.effective_height = pass_heights[pass];
   }
@@ -17250,8 +17271,10 @@ inline bool RecordInline(
       adaptive_recording->delivery.actual[group.begin + pass] = {.width = pass_widths[pass], .height = pass_heights[pass]};
     }
     if (spatial_active) {
-      adaptive_recording->delivery.spatial_global.emplace();
-      (*adaptive_recording->delivery.spatial_global)[0] = global_size;
+      auto& original_tier = adaptive_recording->delivery.spatial_global.emplace();
+      for (uint32_t pass = 0; pass < requested_stack; ++pass) {
+        original_tier[group.begin + pass] = global_size;
+      }
     }
   }
   LogNrWorkingResolutionReduced(width, height, nr_input_width, nr_input_height);
@@ -18131,6 +18154,7 @@ inline bool RecordInline(
   // v6 audit issue 23: `executed` alone cannot distinguish a frame that ran
   // the model from a rule-3 bypass frame whose passes only copied through.
   bool model_evaluated = false;
+  bool spatial_guides_recorded = false;
   bool edit_reused = false;
   bool edit_reuse_delivery_failed = false;
   bool edit_write_revoked = false;
@@ -18392,7 +18416,7 @@ inline bool RecordInline(
     }
 #endif
     if (timers_active) {
-      const auto spatial = (group.begin == 0 && pass == 0 && spatial_requested
+      const auto spatial = (group.begin == 0 && spatial_requested && (pass == 0 || spatial_active)
           ? gpu_timers::SpatialWork{.layout = spatial_layout,
                 .global_width = global_size.width, .global_height = global_size.height}
           : gpu_timers::SpatialWork{});
@@ -18538,7 +18562,16 @@ inline bool RecordInline(
       EvaluationContract model_frame = frame;
       if (spatial_active) {
         auto& resources = *res.spatial_guides;
-        resources.Record(command_list, codec_pipeline.spatial_guide_pipeline, *spatial_binding, spatial_guides);
+        if (!spatial_guides_recorded) {
+          resources.Record(command_list, codec_pipeline.spatial_guide_pipeline, *spatial_binding, spatial_guides);
+          spatial_guides_recorded = true;
+          // Each same-grid pass uses the same read-only compact guides on this recording.
+          if (look_chain.origin == look::AccumulationMotion::NATIVE && look_chain.motion_resource == frame.motion) {
+            look_chain.motion_resource = resources.motion.Get();
+            look_chain.current_jitter = std::array{0.f, 0.f};
+            look_chain.previous_jitter = std::array{0.f, 0.f};
+          }
+        }
         model_frame.motion = resources.motion.Get();
         model_frame.depth = resources.depth.Get();
         model_frame.motion_x = model_frame.motion_y = model_frame.depth_x = model_frame.depth_y = 0;
@@ -18794,13 +18827,6 @@ inline bool RecordInline(
     const EvaluationContract* accumulation_frame = &one_step_look_frame;
     if (spatial_active) {
       accumulation_frame = &spatial_look_frame;
-      // Preserve the current colour timeline and any queue refusal. Only its
-      // motion raster is replaced, by the matching output of this command list.
-      if (look_chain.origin == look::AccumulationMotion::NATIVE && look_chain.motion_resource == frame.motion) {
-        look_chain.motion_resource = spatial_look_frame.motion;
-        look_chain.current_jitter = std::array{0.f, 0.f};
-        look_chain.previous_jitter = std::array{0.f, 0.f};
-      }
     }
     if (!edit.reused || !edit_reuse_adaptive_route || !look_chain.suspended) {
       look_edit_definition = LookEditDefinition(look_edit_definition, look_chain.settings[pass], feature.slots[pass],
@@ -35805,7 +35831,7 @@ inline void DrawResolutionControls(const ui::PanelText& text) {
   }
   ToggleSetting(text, kSetFoveatedEnabled, "Foveated NR (experimental)",
       "Sample the center more densely within the selected working resolution. "
-      "Requires Classic upsampling and a compatible single-pass DX12 Upscaled path with native motion and depth. "
+      "Requires Classic upsampling and a compatible DX12 After SR path with native motion and depth. "
       "Otherwise, NR uses the regular layout.");
   ToggleSetting(text, kSetAdaptiveEnabled, "Adaptive resolution",
       "Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.");
