@@ -13,6 +13,7 @@
 #include <iostream>
 #include <vector>
 
+#include "../foveated_nr_dx12.hpp"
 #include "foveated_nr_gpu.hpp"
 
 namespace {
@@ -451,7 +452,7 @@ void CheckSdrCodec(Gpu& gpu, const std::filesystem::path& reference_shader) {
 void CheckGuideRemap(Gpu& gpu, const std::filesystem::path& reference_shader) {
   constexpr UINT W = 17, H = 13, MOTION_W = 27, MOTION_H = 19, DEPTH_W = 31, DEPTH_H = 16;
   constexpr DXGI_FORMAT D = DXGI_FORMAT_R32_FLOAT, M = DXGI_FORMAT_R16G16_FLOAT;
-  const GuideConstants layout_pack{
+  const layout::GuideConstants layout_pack{
       .work_size = {W, H}, .motion_to_source_uv = {-.033f, .038f},
       .depth_view = {7, 5, 17, 8}, .motion_view = {2, 1, 19, 13},
       .depth_sample_bias_uv = {.036f, -.065f}, .motion_sample_bias_uv = {-.096f, .112f},
@@ -473,16 +474,27 @@ void CheckGuideRemap(Gpu& gpu, const std::filesystem::path& reference_shader) {
   }
   auto native_depth = gpu.Texture(DEPTH_W, DEPTH_H, D), native_motion = gpu.Texture(MOTION_W, MOTION_H, M);
   const auto depth_upload = Upload(gpu, native_depth, depth), motion_upload = Upload(gpu, native_motion, motion);
-  auto out_depth = MakeUav(gpu, W, H, D), out_motion = MakeUav(gpu, W, H, M);
-  Binding bind{.inputs = {native_depth, native_motion}, .outputs = {out_depth, out_motion}};
-  bind.Create(gpu);
-  Pipeline shader(gpu, reference_shader, Pipeline::Program::GuideRemap);
-  shader.Record(gpu, bind, layout_pack, false, W, H, 16u);
-  auto depth_copy = gpu.CreateTextureTransfer(out_depth.Get()), motion_copy = gpu.CreateTextureTransfer(out_motion.Get());
-  gpu.Transition(out_depth.Get(), UAV, D3D12_RESOURCE_STATE_COPY_SOURCE);
-  gpu.Transition(out_motion.Get(), UAV, D3D12_RESOURCE_STATE_COPY_SOURCE);
-  gpu.RecordTextureReadback(out_depth.Get(), depth_copy);
-  gpu.RecordTextureReadback(out_motion.Get(), motion_copy);
+  ComPtr<ID3DBlob> shader, warnings;
+  const auto guide_file = reference_shader.parent_path() / "foveated_nr_guides.cs_5_1.hlsl";
+  const auto compiled = D3DCompileFromFile(guide_file.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+      "main", "cs_5_1", D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &warnings);
+  if (warnings) { std::cerr << static_cast<const char*>(warnings->GetBufferPointer()) << '\n'; }
+  Check(SUCCEEDED(compiled), "foveated production guide shader");
+  layout::GuidePipeline pipeline;
+  Check(pipeline.Ensure(gpu.device.Get(), {shader->GetBufferPointer(), shader->GetBufferSize()}, D3D12SerializeRootSignature),
+        "foveated production guide pipeline");
+  layout::GuideWorkset workset;
+  Check(workset.EnsureTextures(gpu.device.Get(), layout_pack.work_size), "foveated guide workset textures");
+  const auto* views = workset.Bind(gpu.device.Get(), native_depth.Get(), D, native_motion.Get(), M);
+  Check(views != nullptr, "foveated native depth and motion views");
+  workset.Record(gpu.list.Get(), pipeline, *views, layout_pack);
+  Check(views == workset.Bind(gpu.device.Get(), native_depth.Get(), D, native_motion.Get(), M),
+        "same live guides reuse their immutable descriptors");
+  auto depth_copy = gpu.CreateTextureTransfer(workset.depth.Get()), motion_copy = gpu.CreateTextureTransfer(workset.motion.Get());
+  gpu.Transition(workset.depth.Get(), READ, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  gpu.Transition(workset.motion.Get(), READ, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  gpu.RecordTextureReadback(workset.depth.Get(), depth_copy);
+  gpu.RecordTextureReadback(workset.motion.Get(), motion_copy);
   gpu.Submit();
   const auto actual_depth = gpu.ReadTexture(depth_copy), actual_motion = gpu.ReadTexture(motion_copy);
   const auto sample_index = [](float u, float v, const std::array<UINT, 4>& box, UINT pitch) {
