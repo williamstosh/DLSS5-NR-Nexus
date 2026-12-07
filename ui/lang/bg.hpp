@@ -2439,6 +2439,8 @@ inline constexpr Translation kBg[] = {
     {"Forwarded to the DLSS NR runtime as ControlMask blend mode (0-3). The selected runtime defines each value.", "Подават се към DLSS NR като режим за смесване на ControlMask (0–3). Значението на всяка стойност се определя от изпълнението."},
     {"RGB values range from 0 to 1. Solid RGB, black rectangle and Depth-far use them; Depth-far changes red only.", "RGB стойностите са от 0 до 1. Едноцветният RGB, черният правоъгълник и далечната дълбочина ги използват; последният променя само червения канал."},
     {"Normalized game depth from 0 to 1. Near must remain lower than Far.", "Нормализирана дълбочина в играта от 0 до 1. Близката стойност трябва да е по-малка от далечната."},
+    {"Foveated NR (experimental)", "Фовеално NR (експериментално)"},
+    {"Sample the center more densely within the selected working resolution. For compatible single-pass DX12 SDR after upscaling with native motion and depth.", "Сгъстява семплите в центъра в рамките на избраната работна резолюция. За съвместимо DX12 в SDR с един проход след увеличаване на резолюцията и оригинални данни за движение и дълбочина."},
     {"Adaptive resolution", "Адаптивна резолюция"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Настройва работната резолюция на NR към целевия изходен FPS, включително генерираните кадри. Ръчните резолюции са горни граници. Не е нужна допълнителна програма."},
     {"Target output FPS", "Целеви изходен FPS"},

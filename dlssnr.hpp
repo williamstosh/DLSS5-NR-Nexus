@@ -35739,6 +35739,9 @@ inline void DrawResolutionControls(const ui::PanelText& text) {
       }
     }
   }
+  ToggleSetting(text, kSetFoveatedEnabled, "Foveated NR (experimental)",
+      "Sample the center more densely within the selected working resolution. "
+      "For compatible single-pass DX12 SDR after upscaling with native motion and depth.");
   ToggleSetting(text, kSetAdaptiveEnabled, "Adaptive resolution",
       "Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.");
   if (nr_adaptive_enabled.load()) {

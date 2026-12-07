@@ -2439,6 +2439,8 @@ inline constexpr Translation kSl[] = {
     {"Forwarded to the DLSS NR runtime as ControlMask blend mode (0-3). The selected runtime defines each value.", "DLSS NR prejme vrednost kot način mešanja ControlMask (0–3). Pomen posamezne vrednosti določa izvajalno okolje."},
     {"RGB values range from 0 to 1. Solid RGB, black rectangle and Depth-far use them; Depth-far changes red only.", "Vrednosti RGB so od 0 do 1. Uporabljajo jih enobarvni RGB, črni pravokotnik in daljna globina; zadnja spremeni samo rdečo."},
     {"Normalized game depth from 0 to 1. Near must remain lower than Far.", "Normalizirana globina igre od 0 do 1. Bližnja mora biti manjša od daljne."},
+    {"Foveated NR (experimental)", "Fovealni NR (poskusno)"},
+    {"Sample the center more densely within the selected working resolution. For compatible single-pass DX12 SDR after upscaling with native motion and depth.", "Poveča gostoto vzorčenja v sredini pri izbrani delovni ločljivosti. Za združljiv DX12 SDR z enim prehodom po povečavi ločljivosti ter izvornimi podatki o gibanju in globini."},
     {"Adaptive resolution", "Prilagodljiva ločljivost"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Prilagaja delovno ločljivost NR ciljnemu izhodnemu FPS, vključno z ustvarjenimi sličicami. Ročne ločljivosti določajo zgornje meje. Dodatni program ni potreben."},
     {"Target output FPS", "Ciljni izhodni FPS"},

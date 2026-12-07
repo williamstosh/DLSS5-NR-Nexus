@@ -2439,6 +2439,8 @@ inline constexpr Translation kFr[] = {
     {"Forwarded to the DLSS NR runtime as ControlMask blend mode (0-3). The selected runtime defines each value.", "Transmis à DLSS NR comme mode de fusion ControlMask (0–3). Le runtime définit chaque valeur."},
     {"RGB values range from 0 to 1. Solid RGB, black rectangle and Depth-far use them; Depth-far changes red only.", "Les valeurs RGB vont de 0 à 1. RGB uniforme, rectangle noir et profondeur lointaine les utilisent ; cette dernière ne modifie que le rouge."},
     {"Normalized game depth from 0 to 1. Near must remain lower than Far.", "Profondeur normalisée du jeu de 0 à 1. Proche doit rester inférieur à lointaine."},
+    {"Foveated NR (experimental)", "NR fovéal (expérimental)"},
+    {"Sample the center more densely within the selected working resolution. For compatible single-pass DX12 SDR after upscaling with native motion and depth.", "Échantillonne le centre plus finement dans la résolution de travail choisie. Pour DX12 SDR compatible en une passe après mise à l’échelle, avec mouvements et profondeur natifs."},
     {"Adaptive resolution", "Résolution adaptative"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Ajuste la résolution de travail NR pour atteindre les FPS de sortie visés, images générées comprises. Les résolutions manuelles servent de limites supérieures. Aucun programme supplémentaire requis."},
     {"Target output FPS", "FPS de sortie visés"},

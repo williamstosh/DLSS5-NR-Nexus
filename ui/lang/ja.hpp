@@ -2439,6 +2439,8 @@ inline constexpr Translation kJa[] = {
     {"Forwarded to the DLSS NR runtime as ControlMask blend mode (0-3). The selected runtime defines each value.", "DLSS NRへControlMaskブレンドモード（0～3）として渡します。各値の意味はランタイムが定義します。"},
     {"RGB values range from 0 to 1. Solid RGB, black rectangle and Depth-far use them; Depth-far changes red only.", "RGB値は0～1です。単色RGB、黒い矩形、遠距離深度で使用し、遠距離深度は赤だけを変更します。"},
     {"Normalized game depth from 0 to 1. Near must remain lower than Far.", "ゲームの正規化深度は0～1です。近距離の値は遠距離より小さくしてください。"},
+    {"Foveated NR (experimental)", "フォビエート NR（実験的）"},
+    {"Sample the center more densely within the selected working resolution. For compatible single-pass DX12 SDR after upscaling with native motion and depth.", "選択した作業解像度の範囲内で画面中央をより密にサンプリングします。ネイティブのモーションと深度を使用し、アップスケーリング後に 1 パスで処理する対応 DX12 SDR 環境向けです。"},
     {"Adaptive resolution", "適応解像度"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "生成フレームを含む目標出力 FPS に向けて NR の処理解像度を調整します。手動解像度が上限です。追加プログラムは不要です。"},
     {"Target output FPS", "目標出力 FPS"},

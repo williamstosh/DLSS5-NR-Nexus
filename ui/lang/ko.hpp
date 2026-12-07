@@ -2439,6 +2439,8 @@ inline constexpr Translation kKo[] = {
     {"Forwarded to the DLSS NR runtime as ControlMask blend mode (0-3). The selected runtime defines each value.", "DLSS NR에 ControlMask 블렌드 모드(0–3)로 전달됩니다. 각 값의 의미는 런타임이 정합니다."},
     {"RGB values range from 0 to 1. Solid RGB, black rectangle and Depth-far use them; Depth-far changes red only.", "RGB 값 범위는 0–1입니다. 단색 RGB, 검은 사각형, 원거리 깊이가 사용하며 원거리 깊이는 빨간색만 변경합니다."},
     {"Normalized game depth from 0 to 1. Near must remain lower than Far.", "게임의 정규화 깊이는 0–1입니다. 가까운 값은 먼 값보다 작아야 합니다."},
+    {"Foveated NR (experimental)", "중앙 집중형 NR(실험적)"},
+    {"Sample the center more densely within the selected working resolution. For compatible single-pass DX12 SDR after upscaling with native motion and depth.", "선택한 작업 해상도 내에서 화면 중앙을 더 촘촘히 샘플링합니다. 네이티브 모션과 깊이를 사용하고 업스케일링 후 한 번 처리하는 호환 DX12 SDR 환경에 적용됩니다."},
     {"Adaptive resolution", "적응형 해상도"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "생성된 프레임을 포함한 목표 출력 FPS에 맞춰 NR 작업 해상도를 조정합니다. 수동 해상도가 상한입니다. 추가 프로그램은 필요하지 않습니다."},
     {"Target output FPS", "목표 출력 FPS"},

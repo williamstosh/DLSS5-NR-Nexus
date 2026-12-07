@@ -2450,6 +2450,8 @@ inline constexpr Translation kZhHans[] = {
     {"Forwarded to the DLSS NR runtime as ControlMask blend mode (0-3). The selected runtime defines each value.", "作为 ControlMask 混合模式（0–3）传给 DLSS NR；每个值的含义由运行时定义。"},
     {"RGB values range from 0 to 1. Solid RGB, black rectangle and Depth-far use them; Depth-far changes red only.", "RGB 值范围为 0–1。纯色 RGB、黑色矩形和远景深度模式会使用这些值；远景深度只改变红色通道。"},
     {"Normalized game depth from 0 to 1. Near must remain lower than Far.", "游戏归一化深度范围为 0–1，近景阈值必须小于远景阈值。"},
+    {"Foveated NR (experimental)", "空间分区 NR（实验性）"},
+    {"Sample the center more densely within the selected working resolution. For compatible single-pass DX12 SDR after upscaling with native motion and depth.", "在所选工作分辨率下，给画面中心分配更密的采样。适用于带原生运动矢量和深度的兼容 DX12 SDR 超分后单 Pass。"},
     {"Adaptive resolution", "自适应分辨率"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "自动调整 NR 工作分辨率，尽量达到包含生成帧的目标输出帧率。手动分辨率作为上限，无需额外程序。"},
     {"Target output FPS", "目标输出帧率"},

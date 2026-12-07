@@ -2439,6 +2439,8 @@ inline constexpr Translation kTr[] = {
     {"Forwarded to the DLSS NR runtime as ControlMask blend mode (0-3). The selected runtime defines each value.", "DLSS NR’ye ControlMask karıştırma modu (0–3) olarak iletilir. Her değerin anlamını çalışma zamanı belirler."},
     {"RGB values range from 0 to 1. Solid RGB, black rectangle and Depth-far use them; Depth-far changes red only.", "RGB değerleri 0–1 aralığındadır. Düz RGB, siyah dikdörtgen ve uzak derinlik bunları kullanır; uzak derinlik yalnızca kırmızıyı değiştirir."},
     {"Normalized game depth from 0 to 1. Near must remain lower than Far.", "Oyunun normalleştirilmiş derinliği 0–1 aralığındadır. Yakın değeri uzak değerden küçük olmalıdır."},
+    {"Foveated NR (experimental)", "Merkez odaklı NR (deneysel)"},
+    {"Sample the center more densely within the selected working resolution. For compatible single-pass DX12 SDR after upscaling with native motion and depth.", "Seçilen çalışma çözünürlüğü içinde merkezi daha yoğun örnekler. Uyumlu DX12 SDR’de yükseltme sonrası tek geçiş ve yerel hareket ile derinlik verileri için geçerlidir."},
     {"Adaptive resolution", "Uyarlanabilir çözünürlük"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Üretilen kareler dahil hedef çıkış FPS değerine ulaşmak için NR çalışma çözünürlüğünü ayarlar. Elle seçilen çözünürlükler üst sınırdır. Ek program gerekmez."},
     {"Target output FPS", "Hedef çıkış FPS"},

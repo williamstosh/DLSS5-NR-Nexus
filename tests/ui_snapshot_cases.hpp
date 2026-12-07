@@ -945,6 +945,26 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(items.contains(find("##adaptive_minimum").id), "adaptive minimum control is drawn when enabled");
       check(runtime::nr_adaptive_target_fps.load() == 120.f && runtime::nr_adaptive_min_scale.load() == .67f,
             "drawing adaptive controls preserves the target and relative minimum");
+      const auto& windows = ImGui::GetCurrentContext()->Windows;
+      const auto quality_window = std::find_if(windows.begin(), windows.end(), [](const ImGuiWindow* window) {
+        return window->Active && std::strstr(window->Name, "/##nr_settings_") != nullptr;
+      });
+      check(quality_window != windows.end(), "foveated control uses the production quality settings child");
+      const auto table_scope = ImHashStr("##quality_columns", 0, (*quality_window)->ID);
+      const auto foveated_scope = ImHashStr(runtime::kSetFoveatedEnabled.key, 0, table_scope);
+      const auto foveated_switch = ImHashStr("##value", 0, foveated_scope);
+      check(items.contains(foveated_switch), "foveated request switch is drawn alongside adaptive resolution");
+      const auto original = profile::Snapshot();
+      check(!runtime::nr_foveated_enabled.load(), "foveated request starts off");
+      click(items.at(foveated_switch));
+      bool persisted_foveated = false;
+      reshade::get_config_value(nullptr, runtime::kConfigSection, runtime::kSetFoveatedEnabled.key, persisted_foveated);
+      check(runtime::nr_foveated_enabled.load() && persisted_foveated && profile::Snapshot() == original,
+            "enabling foveated NR preserves the global resolution and adaptive profile");
+      click(items.at(foveated_switch));
+      reshade::get_config_value(nullptr, runtime::kConfigSection, runtime::kSetFoveatedEnabled.key, persisted_foveated);
+      check(!runtime::nr_foveated_enabled.load() && !persisted_foveated && profile::Snapshot() == original,
+            "disabling foveated NR restores the previous profile");
       click(find("##adaptive_levels"));
       click(find("2###adaptive_level_2"));
       check(runtime::nr_adaptive_selected_levels.load() == 2,
