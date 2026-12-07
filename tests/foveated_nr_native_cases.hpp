@@ -36,36 +36,47 @@ constexpr uint32_t FLAGS = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLS
 constexpr uint8_t HDR_PROXY = 1;
 constexpr UINT WARMUP = 4, FRAMES = 24;
 
-struct FrameMarks {
-  static constexpr UINT COUNT = 5;
+struct GpuMarks {
+  UINT capacity;
   ComPtr<ID3D12QueryHeap> heap;
   ComPtr<ID3D12Resource> buffer;
   uint64_t frequency;
 
-  explicit FrameMarks(Gpu& gpu) : buffer(gpu.Buffer(COUNT * sizeof(uint64_t), D3D12_HEAP_TYPE_READBACK)),
+  GpuMarks(Gpu& gpu, UINT marks) : capacity(marks), buffer(gpu.Buffer(capacity * sizeof(uint64_t), D3D12_HEAP_TYPE_READBACK)),
                                   frequency(d3d12_test::TimestampFrequency(gpu.queue.Get())) {
-    const D3D12_QUERY_HEAP_DESC desc{.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP, .Count = COUNT};
+    const D3D12_QUERY_HEAP_DESC desc{.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP, .Count = capacity};
     Check(SUCCEEDED(gpu.device->CreateQueryHeap(&desc, IID_PPV_ARGS(&heap))), "foveated timestamp heap");
   }
 
-  void Mark(Gpu& gpu, UINT index) const { gpu.list->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index); }
-  void Resolve(Gpu& gpu) const {
+  void Mark(Gpu& gpu, UINT index) const {
+    Check(index < capacity, "foveated timestamp index");
+    gpu.list->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index);
+  }
+  void Resolve(Gpu& gpu, UINT count) const {
+    Check(count <= capacity, "foveated timestamp count");
     gpu.Retain(heap.Get());
     gpu.Retain(buffer.Get());
-    gpu.list->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, COUNT, buffer.Get(), 0);
+    gpu.list->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, count, buffer.Get(), 0);
   }
 
-  Json Read() const {
-    std::array<uint64_t, COUNT> ticks{};
+  std::vector<uint64_t> Read(UINT count) const {
+    std::vector<uint64_t> ticks(count);
     uint64_t* mapped = nullptr;
-    const D3D12_RANGE read{0, sizeof(ticks)}, written{0, 0};
+    const D3D12_RANGE read{0, sizeof(uint64_t) * count}, written{0, 0};
     Check(SUCCEEDED(buffer->Map(0, &read, reinterpret_cast<void**>(&mapped))), "foveated timestamp readback");
-    std::memcpy(ticks.data(), mapped, sizeof(ticks));
+    std::memcpy(ticks.data(), mapped, read.End);
     buffer->Unmap(0, &written);
     Check(ticks[0] != 0 && std::is_sorted(ticks.begin(), ticks.end()), "foveated queue timestamps are ordered");
-    const auto ms = [&](size_t a, size_t b) { return (ticks[b] - ticks[a]) * 1000.0 / frequency; };
-    return {{"ticks", ticks}, {"frequency_hz", frequency}, {"pack_and_guides_ms", ms(0, 1)},
-        {"evaluate_ms", ms(1, 2)}, {"resolve_ms", ms(2, 3)}, {"writeback_ms", ms(3, 4)}, {"total_ms", ms(0, 4)}};
+    return ticks;
+  }
+
+  double Ms(const std::vector<uint64_t>& ticks, size_t a, size_t b) const { return (ticks[b] - ticks[a]) * 1000.0 / frequency; }
+
+  Json FourArmRead() const {
+    const auto ticks = Read(5);
+    return {{"ticks", ticks}, {"frequency_hz", frequency}, {"pack_and_guides_ms", Ms(ticks, 0, 1)},
+        {"evaluate_ms", Ms(ticks, 1, 2)}, {"resolve_ms", Ms(ticks, 2, 3)}, {"writeback_ms", Ms(ticks, 3, 4)},
+        {"total_ms", Ms(ticks, 0, 4)}};
   }
 };
 
@@ -120,9 +131,9 @@ struct Source {
       readback(gpu.CreateTextureTransfer(target.Get())), colors(static_cast<size_t>(w) * h), depths(colors.size()),
       vectors(colors.size()) {}
 
-  void Prepare(Gpu& gpu, UINT frame, bool jitter) {
-    now = Pose(frame, jitter);
-    prev = Pose(frame == 0 ? 0 : frame - 1, jitter);
+  void Prepare(Gpu& gpu, UINT frame, bool jitter, bool stationary = false) {
+    now = stationary ? Trajectory{} : Pose(frame, jitter);
+    prev = stationary ? Trajectory{} : Pose(frame == 0 ? 0 : frame - 1, jitter);
     new_scene = frame == 0 || now.cut != prev.cut;
     const Motion foreground{XMConvertFloatToHalf(prev.object[0] - now.object[0]), XMConvertFloatToHalf(prev.object[1] - now.object[1])};
     const Motion background{XMConvertFloatToHalf(prev.camera[0] - now.camera[0]), XMConvertFloatToHalf(prev.camera[1] - now.camera[1])};
@@ -160,18 +171,19 @@ struct Arm {
   ComPtr<ID3D12Resource> proxy, neural, depth, motion, final;
   Binding pack{}, resolve{};
 
-  void Create(Gpu& gpu, Source& source) {
+  void Create(Gpu& gpu, Source& source, const ComPtr<ID3D12Resource>& composition = {},
+              const ComPtr<ID3D12Resource>& underlay = {}) {
     auto& slot = feature.slots[0];
     const auto w = parameters.work_size[0], h = parameters.work_size[1];
     proxy = MakeUav(gpu, w, h, RGBA);
     neural = MakeUav(gpu, w, h, RGBA);
     depth = MakeUav(gpu, w, h, DEPTH);
     motion = MakeUav(gpu, w, h, MOTION);
-    final = MakeUav(gpu, source.width, source.height, RGBA);
+    final = (composition != nullptr ? composition : MakeUav(gpu, source.width, source.height, RGBA));
     pack.inputs = {source.color, source.depth, source.motion};
     pack.outputs = {proxy, depth, motion};
     pack.Create(gpu);
-    resolve.inputs = {source.color, nullptr, nullptr, proxy, neural};
+    resolve.inputs = {source.color, nullptr, nullptr, proxy, neural, underlay};
     resolve.outputs = {final};
     resolve.Create(gpu);
     {
@@ -208,11 +220,11 @@ struct Arm {
     }
   }
 
-  NVSDK_NGX_Result Record(Gpu& gpu, Pipeline& pipeline, const Source& source, const FrameMarks& marks) {
+  NVSDK_NGX_Result RecordLayer(Gpu& gpu, Pipeline& pipeline, const Source& source, const GpuMarks& marks, UINT mark) {
     for (size_t i = 0; i < 2; ++i) {
       parameters.temporal_jitter_delta[i] = (source.now.jitter[i] - source.prev.jitter[i]) * parameters.motion_to_uv[i];
     }
-    marks.Mark(gpu, 0);
+    marks.Mark(gpu, mark);
     pipeline.Dispatch(gpu, pack, parameters, false);
     for (const auto& resource : {proxy, depth, motion}) gpu.Transition(resource.Get(), UAV, READ);
     auto& slot = feature.slots[0];
@@ -227,21 +239,26 @@ struct Arm {
       const renodx::addons::dlss5::DirectCallScope direct;
       addon::SetEvaluationParameters(feature, slot, 0, addon::history_reset_epoch.load(), resources, input, w, h, w, h);
       submission::TrackUse(gpu.list.Get(), slot.handle);
-      marks.Mark(gpu, 1);
+      marks.Mark(gpu, mark + 1);
       const auto evaluated = addon::core_evaluate_feature(gpu.list.Get(), slot.handle, slot.parameters, nullptr);
-      marks.Mark(gpu, 2);
+      marks.Mark(gpu, mark + 2);
       return evaluated;
     }();
     gpu.Transition(neural.Get(), UAV, READ);
     pipeline.Dispatch(gpu, resolve, parameters, true);
-    marks.Mark(gpu, 3);
+    for (const auto& resource : {proxy, depth, motion, neural}) gpu.Transition(resource.Get(), READ, UAV);
+    marks.Mark(gpu, mark + 3);
+    return result;
+  }
+
+  NVSDK_NGX_Result Record(Gpu& gpu, Pipeline& pipeline, const Source& source, const GpuMarks& marks) {
+    const auto result = RecordLayer(gpu, pipeline, source, marks, 0);
     gpu.Transition(final.Get(), UAV, COPY_OUT);
     gpu.Retain(source.target.Get());
     gpu.list->CopyResource(source.target.Get(), final.Get());
     gpu.Transition(final.Get(), COPY_OUT, UAV);
-    for (const auto& resource : {proxy, depth, motion, neural}) gpu.Transition(resource.Get(), READ, UAV);
     marks.Mark(gpu, 4);
-    marks.Resolve(gpu);
+    marks.Resolve(gpu, 5);
     return result;
   }
 };
@@ -360,7 +377,7 @@ inline int Run(const char* project_id_path, const char* shader_path) {
         .work_size = {W, H}, .motion_to_uv = {1.0f / W, 1.0f / H}, .now_x = uniform, .now_y = uniform, .prev_x = uniform, .prev_y = uniform};
     Source source(gpu, W, H);
     Pipeline pipeline(gpu, std::filesystem::path(shader_path));
-    FrameMarks marks(gpu);
+    GpuMarks marks(gpu, 5);
     std::array<Arm, 5> arms{{{"full", base}, {"full_aa", base}, {"uniform", base}, {"nonuniform", base}, {"crop_feather", base}}};
     for (const auto i : {2u, 3u, 4u}) arms[i].parameters.work_size = {1344, 756};
     auto& warped = arms[3].parameters;
@@ -400,7 +417,7 @@ inline int Run(const char* project_id_path, const char* shader_path) {
             const auto submit_start = addon::SteadyNowNs();
             Submit(gpu);
             const bool accepted = NVSDK_NGX_SUCCEED(result);
-            auto entry = marks.Read();
+            auto entry = marks.FourArmRead();
             entry.update({{"order", order}, {"requested", 1}, {"emitted", 1}, {"accepted", accepted ? 1 : 0},
                 {"completed", accepted ? 1 : 0}, {"api_result", static_cast<uint32_t>(result)},
                 {"fence", gpu.serial}, {"cpu_submit_to_fence_ms", (addon::SteadyNowNs() - submit_start) / 1e6},
