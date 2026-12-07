@@ -81,6 +81,9 @@ inline std::vector<Evaluation> evaluations;
 inline std::map<const NVSDK_NGX_Handle*, uint32_t> presets;
 inline bool capture_model_output = false;
 inline bool inspect_spatial_guides = false;
+inline uint32_t refused_spatial_create_width = 0;
+inline uint32_t refused_spatial_create_height = 0;
+inline uint32_t observed_spatial_create_refusals = 0;
 using ConstantsFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, const void*, UINT);
 inline ConstantsFn real_constants = nullptr;
 inline bool observe_constants = false;
@@ -122,6 +125,13 @@ struct ConstantsObserver {
 
 NVSDK_NGX_Result NVSDK_CONV Create(ID3D12GraphicsCommandList* list, NVSDK_NGX_Feature feature,
                                  const NVSDK_NGX_Parameter* parameters, NVSDK_NGX_Handle** handle) {
+  if (feature == native::kFeatureDlssNr && refused_spatial_create_width != 0
+      && native::GetUInt(parameters, NVSDK_NGX_Parameter_Width) == refused_spatial_create_width
+      && native::GetUInt(parameters, NVSDK_NGX_Parameter_Height) == refused_spatial_create_height) {
+    ++observed_spatial_create_refusals;
+    *handle = nullptr;
+    return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
+  }
   const auto result = CreateModel(list, feature, parameters, handle);
   if (NVSDK_NGX_SUCCEED(result)) {
     presets[*handle] = native::GetUInt(parameters, "DLSSNR.Hint.Render.Preset");
@@ -286,10 +296,14 @@ int RunFoveatedStage() {
         "fixed 67% cap leaves enough physical room for the spatial mapping");
     capture_model_output = true;
     inspect_spatial_guides = true;
-    std::array<bool, 3> published_history{};
+    std::array<bool, 4> published_history{};
     uint32_t phase = 0;
-    for (const bool spatial : {false, true, false}) {
-      native::nr_foveated_enabled.store(spatial);
+    for (const bool requested_spatial : {false, true, false, true}) {
+      const bool refusing_create = phase == 3;
+      const bool spatial = requested_spatial && !refusing_create;
+      refused_spatial_create_width = (refusing_create ? compact.width : 0u);
+      refused_spatial_create_height = (refusing_create ? compact.height : 0u);
+      native::nr_foveated_enabled.store(requested_spatial);
       const uint32_t w = (spatial ? compact.width : GLOBAL_W);
       const uint32_t h = (spatial ? compact.height : GLOBAL_H);
       bool observed = false, reset = false, accumulated = false;
@@ -383,6 +397,14 @@ int RunFoveatedStage() {
     Check(published_history[0], "ordinary layout publishes matching default optical-flow history");
     Check(published_history[1], "the default temporal stage uses the compact guide and publishes compact history");
     Check(published_history[2], "the restored ordinary layout publishes matching default optical-flow history");
+    const auto& fallback_owner = native::features.at(source_handle);
+    Check(published_history[3] && observed_spatial_create_refusals == 1
+        && native::nr_foveated_enabled.load()
+        && native::SpatialRetryMatches(fallback_owner, compact.width, compact.height)
+        && !native::SpatialRetryMatches(fallback_owner, compact.width + 1u, compact.height)
+        && !fallback_owner.slots[0].failed && !fallback_owner.slots[0].memory_failure,
+        "compact Create refusal retries only its geometry; ordinary history and user's request survive");
+    refused_spatial_create_width = refused_spatial_create_height = 0u;
     inspect_spatial_guides = false;
     capture_model_output = false;
     evaluations.clear();
@@ -400,7 +422,7 @@ int RunFoveatedStage() {
     }
     std::cout << "foveated-stage-resolution NGX boundary: global=" << GLOBAL_W << 'x' << GLOBAL_H
               << " spatial=" << compact.width << 'x' << compact.height << '\n';
-    std::cout << "PASS foveated-stage-resolution WARP+MOCK cap=64x43 compact-guides=yes restore=64x43 default-accumulation=on\n";
+    std::cout << "PASS foveated-stage-resolution WARP+MOCK cap=64x43 compact-guides=yes restore=64x43 default-accumulation=on rejection-fallback=uniform\n";
     return 0;
   } catch (const std::exception& error) {
     inspect_spatial_guides = false;

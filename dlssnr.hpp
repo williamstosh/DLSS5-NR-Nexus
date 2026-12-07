@@ -565,7 +565,12 @@ struct FeatureState {
     std::shared_ptr<submission::RecordingStatus> recording;
   };
   SpatialJitterReceipt spatial_jitter;
-  std::optional<uint64_t> spatial_allocation_failure_generation;
+  struct SpatialRetry {
+    uint64_t configuration;
+    uint32_t width, height, failures;
+    int64_t failed_ns;
+  };
+  std::optional<SpatialRetry> spatial_retry;
   std::optional<std::array<float, 2>> look_current_jitter;
   std::optional<std::array<float, 2>> look_previous_jitter;
   uint64_t source_generation = 0;
@@ -4193,8 +4198,15 @@ inline bool AdaptivePreparationActive() {
               && !active_adaptive_frame->session->TargetReady()));
 }
 
+inline thread_local bool allocating_optional_spatial_workset = false;
+
 inline void ObserveAdaptiveAllocationFailure(HRESULT result) {
   if (!AdaptivePreparationActive()) return;
+  // A compact layout can decline without invalidating the ordinary tier.
+  // Preserve real shared pressure or device loss even during that attempt.
+  if (allocating_optional_spatial_workset && result != E_OUTOFMEMORY
+      && result != DXGI_ERROR_DEVICE_REMOVED && result != DXGI_ERROR_DEVICE_RESET
+      && result != DXGI_ERROR_DEVICE_HUNG && result != DXGI_ERROR_DRIVER_INTERNAL_ERROR) return;
   auto& session = *active_adaptive_frame->session;
   if (result == E_OUTOFMEMORY) {
     session.UpdatePreparation(active_adaptive_frame->preparation_epoch, 0,
@@ -9849,6 +9861,25 @@ inline void SetNrCreateParameters(NVSDK_NGX_Parameter* parameters, uint32_t inpu
   NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_VisibilityNodeMask, 1);
 }
 
+inline bool SpatialRetryMatches(const FeatureState& state, uint32_t width, uint32_t height) {
+  return state.spatial_retry && state.spatial_retry->configuration == configuration_generation.load()
+      && state.spatial_retry->width == width && state.spatial_retry->height == height;
+}
+
+inline bool SpatialRetryBlocked(const FeatureState& state, uint32_t width, uint32_t height) {
+  if (!SpatialRetryMatches(state, width, height)) return false;
+  const auto& retry = *state.spatial_retry;
+  return SteadyNowNs() - retry.failed_ns < std::min(
+      kFeatureRetryFirstNs << (retry.failures - 1u), kFeatureRetryMaxNs);
+}
+
+inline void DelaySpatialRetry(FeatureState& state, uint32_t width, uint32_t height) {
+  const uint32_t failures = (SpatialRetryMatches(state, width, height)
+      ? std::min(state.spatial_retry->failures + 1u, 6u) : 1u);
+  state.spatial_retry = FeatureState::SpatialRetry{
+      configuration_generation.load(), width, height, failures, SteadyNowNs()};
+}
+
 inline bool EnsureNrFeature(
     ID3D12GraphicsCommandList* command_list,
     FeatureState& state,
@@ -9993,7 +10024,7 @@ inline bool EnsureNrFeature(
       }
       if (result == NVSDK_NGX_Result_FAIL_OutOfGPUMemory) {
         slot.memory_failure = true;
-        ObserveAdaptiveAllocationFailure(E_OUTOFMEMORY);
+        if (!spatial_create_flags) ObserveAdaptiveAllocationFailure(E_OUTOFMEMORY);
       }
       if (!try_core && !direct_api.borrowed_core_context && !slot.memory_failure) {
         slot.handle = nullptr;
@@ -10009,7 +10040,7 @@ inline bool EnsureNrFeature(
       Log(reshade::log::level::error,
           "feature 18 create raised std::bad_alloc; allocation failed inside NGX Create (not a confirmed GPU-memory measurement)");
       slot.memory_failure = true;
-      ObserveAdaptiveAllocationFailure(E_OUTOFMEMORY);
+      if (!spatial_create_flags) ObserveAdaptiveAllocationFailure(E_OUTOFMEMORY);
       slot.via_core = false;
       slot.handle = nullptr;
       result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
@@ -10034,7 +10065,7 @@ inline bool EnsureNrFeature(
   }
   if (result == NVSDK_NGX_Result_FAIL_OutOfGPUMemory) {
     slot.memory_failure = true;
-    ObserveAdaptiveAllocationFailure(E_OUTOFMEMORY);
+    if (!spatial_create_flags) ObserveAdaptiveAllocationFailure(E_OUTOFMEMORY);
   }
   ObserveOriginalNrContextFailure(try_core, result);
   last_result = static_cast<uint32_t>(result);
@@ -10061,18 +10092,22 @@ inline bool EnsureNrFeature(
     return false;
   }
   if (failed_create) {
-    slot.failed = true;
-    slot.failed_ns = SteadyNowNs();
-    if (!slot.memory_failure && AdaptivePreparationActive()) {
-      active_adaptive_frame->session->Fail(active_adaptive_frame->generation);
+    const bool memory_failure = slot.memory_failure;
+    if (spatial_create_flags) {
+      DelaySpatialRetry(state, create_input_width, create_input_height);
+    } else {
+      slot.failed = true;
+      slot.failed_ns = SteadyNowNs();
+      if (!memory_failure && AdaptivePreparationActive()) {
+        active_adaptive_frame->session->Fail(active_adaptive_frame->generation);
+      }
     }
     slot.handle = nullptr;
     if (slot.parameters != nullptr) {
-      const bool memory_failure = slot.memory_failure;
       slot.tracked_since_create = queue_tracking_active.load(std::memory_order_relaxed);
       ReleaseNrSlot(state, slot_index, true);
-      slot.memory_failure = memory_failure;
     }
+    slot.memory_failure = !spatial_create_flags && memory_failure;
     slot.control_mask_bound = false;
     slot.jitter_bound = false;
     std::ostringstream message;
@@ -10080,9 +10115,9 @@ inline bool EnsureNrFeature(
             << static_cast<uint32_t>(result)
             << (slot_index != 0 ? " (stack pass)" : "");
     // The first failure carries the advice; a retry loop would repeat it.
-    if (slot.memory_failure) {
+    if (memory_failure) {
       message << "; memory allocation failed";
-      if (AdaptivePreparationActive()) {
+      if (!spatial_create_flags && AdaptivePreparationActive()) {
         message << "; adaptive preparation is paused and its unused resources retire safely";
       }
     } else if (!logged_nr_create_advice) {
@@ -13107,7 +13142,7 @@ inline void ObserveNrEvaluation(stage_plan::Stage stage, const NVSDK_NGX_Handle*
   auto& stats = stage_telemetry[static_cast<size_t>(stage)];
   const bool succeeded = api_returned && NVSDK_NGX_SUCCEED(result);
   if (active_adaptive_frame != nullptr && active_adaptive_frame->enabled
-      && active_adaptive_frame->session != nullptr && !succeeded) {
+      && active_adaptive_frame->session != nullptr && !succeeded && !slot.spatial_model) {
     if (slot.memory_failure && AdaptivePreparationActive()) {
       ObserveAdaptiveAllocationFailure(E_OUTOFMEMORY);
     } else {
@@ -16601,8 +16636,7 @@ inline bool RecordInline(
       // user's selected transport until it can consume spatial coordinates.
       && look_upsample.load() == look::kUpsampleClassic
       && !edit_reuse_enabled.load() && motion != nullptr && depth != nullptr
-      && feature.source_generation != 0 && feature.sr_sequence != 0
-      && feature.spatial_allocation_failure_generation != configuration_generation.load();
+      && feature.source_generation != 0 && feature.sr_sequence != 0;
   bool spatial_history_ready = false;
   if (spatial_route && (spatial_jitter_uv = LookJitter(current))) {
     const auto readable_2d = [](const D3D12_RESOURCE_DESC& resource) {
@@ -17102,7 +17136,8 @@ inline bool RecordInline(
   const adaptive_resolution::Sizes::value_type global_size{.width = nr_input_width, .height = nr_input_height};
   const auto spatial_size = FoveatedWorkSize(global_size);
   const bool spatial_active = spatial_jitter_uv.has_value() && spatial_size.width != 0 && spatial_size.height != 0
-      && (spatial_size.width < global_size.width || spatial_size.height < global_size.height);
+      && (spatial_size.width < global_size.width || spatial_size.height < global_size.height)
+      && !SpatialRetryBlocked(feature, spatial_size.width, spatial_size.height);
   std::optional<uint32_t> spatial_create_flags;
   if (spatial_active) {
     nr_input_width = spatial_size.width;
@@ -17386,24 +17421,20 @@ inline bool RecordInline(
     }
   }
   const char* workset_rejection = nullptr;
-  FinalResources* workset = codec_ok && control_mask_pipeline_ok
-                                ? EnsureWorkset(
-                                      device,
-                                      handle,
-                                      present != nullptr ? present->workset_key : output,
-                                      nr_input_width,
-                                      nr_input_height,
-                                      width,
-                                      height,
-                                      output_desc.Format,
-                                      hdr_mode,
-                                      requested_stack,
-                                      split_working_sizes ? pass_look_wanted[0] : look_chain.wanted,
-                                      false,
-                                      present != nullptr ? &present->units : nullptr,
-                                      nullptr,
-                                      control_mask_eligible, &workset_rejection)
-                                : nullptr;
+  FinalResources* workset = [&]() -> FinalResources* {
+    if (!codec_ok || !control_mask_pipeline_ok) return nullptr;
+    struct OptionalSpatialWorksetAllocation {
+      bool previous;
+      explicit OptionalSpatialWorksetAllocation(bool spatial)
+          : previous(std::exchange(allocating_optional_spatial_workset,
+                spatial || allocating_optional_spatial_workset)) {}
+      ~OptionalSpatialWorksetAllocation() { allocating_optional_spatial_workset = previous; }
+    } allocation(spatial_active);
+    return EnsureWorkset(device, handle, present != nullptr ? present->workset_key : output,
+        nr_input_width, nr_input_height, width, height, output_desc.Format, hdr_mode, requested_stack,
+        split_working_sizes ? pass_look_wanted[0] : look_chain.wanted, false,
+        present != nullptr ? &present->units : nullptr, nullptr, control_mask_eligible, &workset_rejection);
+  }();
   // The NR features themselves are ensured per stack pass inside the chain
   // below; this gate covers the codec pipeline and the scratch surfaces only.
   FinalResources* second_workset = nullptr;
@@ -17492,7 +17523,7 @@ inline bool RecordInline(
       spatial_binding = resources.Bind(device, depth, spatial_depth_format, motion, spatial_motion_format);
     }
     if (spatial_binding == nullptr) {
-      feature.spatial_allocation_failure_generation = configuration_generation.load();
+      DelaySpatialRetry(feature, nr_input_width, nr_input_height);
       device->Release();
       return false;
     }
@@ -17590,12 +17621,18 @@ inline bool RecordInline(
         feature.slots[slot].pending_reset_reasons |= kResetRecovery;
       }
     }
-    // EnsureWorkset's failure sites log their own reason and descriptor.
+    // A pool/retirement refusal is distinct from the compact workset's
+    // compatibility or resource-setup failure. Preserve the normal policy
+    // for the former; keep the ordinary slot eligible for the latter.
+    if (spatial_active && codec_ok && control_mask_pipeline_ok && workset_rejection == nullptr) {
+      DelaySpatialRetry(feature, nr_input_width, nr_input_height);
+    } else {
+      auto& failed_slot = feature.slots[split_working_sizes && workset != nullptr ? 1 : 0];
+      failed_slot.failed = true;
+      failed_slot.failed_ns = SteadyNowNs();
+    }
     CountNrDecline(NrDeclineReason::kWorksetSetupFailed);
     device->Release();
-    auto& failed_slot = feature.slots[split_working_sizes && workset != nullptr ? 1 : 0];
-    failed_slot.failed = true;
-    failed_slot.failed_ns = SteadyNowNs();
     return false;
   }
   FinalResources& res = *workset;
@@ -18585,6 +18622,7 @@ inline bool RecordInline(
       ObserveNrEvaluation(execution_stage, handle, feature, feature.slots[pass], group.begin + pass, nr_result, plan, present, nr_returned);
       last_result = static_cast<uint32_t>(nr_result);
       if (NVSDK_NGX_FAILED(nr_result)) {
+        if (spatial_active) DelaySpatialRetry(feature, nr_input_width, nr_input_height);
         stack_failure = nr_result;
         failed_pass = pass;
         break;
@@ -19507,7 +19545,9 @@ inline bool RecordInline(
         failed_resources.nr_output_state,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     failed_resources.nr_output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    LatchNrStackFailure(feature.slots, failed_pass);
+    if (!spatial_active || !SpatialRetryBlocked(feature, nr_input_width, nr_input_height)) {
+      LatchNrStackFailure(feature.slots, failed_pass);
+    }
     ReleaseNrSlot(feature, failed_pass, true);
     LogNrStackFailure(stack_failure, failed_pass, requested_stack, false);
     // Do not abort the capture here: a failed evaluate (e.g. an intermediate
@@ -19529,6 +19569,7 @@ inline bool RecordInline(
   }
   stage_scope.complete = executed + 1 == static_cast<int32_t>(requested_stack);
   if (spatial_active && stage_scope.complete && model_evaluated && !adaptive.preparing) {
+    if (SpatialRetryMatches(feature, nr_input_width, nr_input_height)) feature.spatial_retry.reset();
     feature.spatial_jitter = {.source_generation = feature.source_generation, .source_sequence = feature.sr_sequence,
         .jitter_uv = *spatial_jitter_uv, .recording = submission::ObserveRecording(command_list)};
   }
