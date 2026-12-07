@@ -161,7 +161,7 @@ inline Json RoiMeasure(const Source& source, const RoiTrial& trial, const std::v
                        const std::vector<uint8_t>& result, const std::vector<float>& previous_error,
                        const std::vector<float>& previous_depth, std::vector<float>& next_error, bool preserve_exterior = true) {
   next_error.resize(source.colors.size());
-  std::array<RegionError, 6> regions{};
+  std::array<RegionError, 7> regions{};
   size_t crop_edits = 0;
   for (UINT y = 0; y < source.height; ++y) {
     for (UINT x = 0; x < source.width; ++x) {
@@ -195,7 +195,7 @@ inline Json RoiMeasure(const Source& source, const RoiTrial& trial, const std::v
         }
       };
       add(regions[0]);
-      if (owner == trial.overlays.end()) continue;
+      if (owner == trial.overlays.end()) { add(regions[6]); continue; }
       const auto& box = (*owner)->parameters.resolve_box;
       const auto boundary = std::min({x - box[0], y - box[1], box[0] + box[2] - 1 - x, box[1] + box[3] - 1 - y});
       add(regions[1]);
@@ -205,7 +205,7 @@ inline Json RoiMeasure(const Source& source, const RoiTrial& trial, const std::v
   Check(crop_edits == 0, "ROI-only exterior preserves the original frame");
   return {{"full", regions[0].Finish()}, {"core", regions[1].Finish()}, {"ring_0_3", regions[2].Finish()},
       {"ring_4_15", regions[3].Finish()}, {"ring_16_31", regions[4].Finish()}, {"interior_32_plus", regions[5].Finish()},
-      {"exterior_edited_pixels_without_base", crop_edits}};
+      {"periphery", regions[6].Finish()}, {"exterior_edited_pixels_without_base", crop_edits}};
 }
 
 inline int RunRoi(const char* project_id_path, const char* shader_path) {

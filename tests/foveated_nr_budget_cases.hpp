@@ -232,4 +232,128 @@ inline int RunBudget(const char* project_id_path, const char* shader_path) {
     return 1;
   }
 }
+
+inline int RunPairedBudget(const char* project_id_path, const char* shader_path) {
+  constexpr UINT W = 1920, H = 1080, FRAMES_PER_REPLAY = 12, ARM_COUNT = 6, MARKS_PER_ARM = 6;
+  const auto uniform = layout::MakeAxis(.5f, .2f, .1f, 1.f);
+  const Constants full{.color_view = {0, 0, W, H}, .depth_view = {0, 0, W, H}, .motion_view = {0, 0, W, H},
+      .work_size = {W, H}, .motion_to_uv = {1.f / W, 1.f / H}, .now_x = uniform, .now_y = uniform, .prev_x = uniform, .prev_y = uniform};
+  const Rect core{916, 380, 320, 152};
+  Json report{{"schema", "nr-nexus-foveated-budget-paired/1"}, {"status", "Running"},
+      {"scope", "synthetic FP16 DX12 single color, real NGX Feature 18, Model B request, fixed ROI geometry, Mask off"},
+      {"timing", "each frame has one shared submission and fence; start immediate before each arm's pack or base copy; end after delivery copy; no readbacks in the measured batch"},
+      {"readback", "collect own full result textures only after all six delivery timestamps"},
+      {"core", core}, {"halo", 32}, {"warmup", WARMUP}, {"replays", Json::array()}};
+  const auto save = [&] {
+    std::ofstream file("foveated-nr-budget-paired-native.json", std::ios::binary | std::ios::trunc);
+    file << report.dump(2) << '\n';
+    file.close();
+    Check(!file.fail(), "paired foveated budget receipt saved");
+  };
+  try {
+    Gpu gpu(true, W, H);
+    nr_edit_reuse_present_native_cases::Runtime runtime(gpu, project_id_path);
+    report["nr_runtime"] = {{"version", addon::direct_runtime_requirements.file_version}, {"sha256", addon::direct_runtime_sha256}};
+    ComPtr<IDXGIAdapter3> adapter;
+    Check(SUCCEEDED(gpu.factory->EnumAdapterByLuid(gpu.device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))), "paired budget native adapter");
+    DXGI_ADAPTER_DESC desc{};
+    LARGE_INTEGER driver{};
+    Check(SUCCEEDED(adapter->GetDesc(&desc)) && SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &driver)), "paired budget driver identity");
+    report["adapter"] = {{"device", std::filesystem::path(desc.Description).string()}, {"driver_raw", driver.QuadPart}};
+    addon::stack_passes = 1;
+    addon::control_mask_enabled = false;
+    addon::look_mode = false;
+    addon::use_auto_mask = false;
+    Source source(gpu, W, H);
+    Pipeline pipeline(gpu, std::filesystem::path(shader_path));
+    GpuMarks marks(gpu, ARM_COUNT * MARKS_PER_ARM);
+    std::array<Arm, ARM_COUNT - 1> uniform_arms{{{"full", full}, {"full_aa", full}, {"uniform_383", full},
+                                                {"uniform_512", full}, {"uniform_768", full}}};
+    uniform_arms[2].parameters.work_size = {383, 215};
+    uniform_arms[3].parameters.work_size = {512, 288};
+    uniform_arms[4].parameters.work_size = {768, 432};
+    RoiTrial roi{"roi", {core}, 32};
+    try {
+      for (auto& arm : uniform_arms) arm.Create(gpu, source);
+      roi.Create(gpu, source, full);
+      auto& roi_arm = *roi.overlays.front();
+      const std::array<Arm*, ARM_COUNT> arms{&uniform_arms[0], &uniform_arms[1], &uniform_arms[2], &uniform_arms[3], &uniform_arms[4], &roi_arm};
+      std::array<d3d12_test::TextureTransfer, ARM_COUNT> transfers;
+      for (UINT i = 0; i < ARM_COUNT; ++i) transfers[i] = gpu.CreateTextureTransfer(arms[i]->final.Get());
+      for (UINT replay = 0; replay < 4; ++replay) {
+        const bool variant = replay % 2 != 0;
+        report["replays"].push_back({{"index", replay}, {"input", variant ? "mixed_frequencies" : "original_harmonic_texture"}, {"frames", Json::array()}});
+        auto& replay_row = report["replays"].back();
+        std::array<std::vector<float>, ARM_COUNT> previous_errors;
+        std::vector<float> previous_depth;
+        for (UINT f = 0; f < FRAMES_PER_REPLAY; ++f) {
+          source.Prepare(gpu, f, false, false, variant);
+          std::array<NVSDK_NGX_Result, ARM_COUNT> accepted{};
+          std::array<UINT, ARM_COUNT> starts{};
+          for (UINT order = 0; order < ARM_COUNT; ++order) {
+            const UINT i = (order + f + 3 * replay) % ARM_COUNT, start = order * MARKS_PER_ARM;
+            starts[i] = start;
+            auto& arm = *arms[i];
+            marks.Mark(gpu, start);
+            if (i == ARM_COUNT - 1) CopySurface(gpu, source.color.Get(), READ, roi.composition.Get(), UAV);
+            accepted[i] = arm.RecordLayer(gpu, pipeline, source, marks, start + 1);
+            CopySurface(gpu, arm.final.Get(), UAV, source.target.Get(), COPY_IN);
+            marks.Mark(gpu, start + 5);
+          }
+          marks.Resolve(gpu, ARM_COUNT * MARKS_PER_ARM);
+          for (UINT i = 0; i < ARM_COUNT; ++i) {
+            gpu.Transition(arms[i]->final.Get(), UAV, COPY_OUT);
+            gpu.RecordTextureReadback(arms[i]->final.Get(), transfers[i]);
+            gpu.Transition(arms[i]->final.Get(), COPY_OUT, UAV);
+          }
+          Submit(gpu);
+          const auto ticks = marks.Read(ARM_COUNT * MARKS_PER_ARM);
+          const auto reference = gpu.ReadTexture(transfers[0]);
+          Json frame{{"frame", f}, {"warmup", f < WARMUP}, {"completed_fence", gpu.serial}, {"ticks", ticks},
+                     {"frequency_hz", marks.frequency}, {"arms", Json::object()}};
+          for (UINT i = 0; i < ARM_COUNT; ++i) {
+            const auto& arm = *arms[i];
+            Check(NVSDK_NGX_SUCCEED(accepted[i]), "budget paired layer accepted in real NGX");
+            std::vector<float> next_error;
+            auto quality = RoiMeasure(source, roi, reference, (i == 0 ? reference : gpu.ReadTexture(transfers[i])),
+                                      previous_errors[i], previous_depth, next_error, i == ARM_COUNT - 1);
+            previous_errors[i] = std::move(next_error);
+            const auto roi_index = starts[i];
+            frame["arms"][i == ARM_COUNT - 1 ? "roi" : arm.name] = {{"order", roi_index / MARKS_PER_ARM},
+                {"work_size", arm.parameters.work_size}, {"api_result", static_cast<uint32_t>(accepted[i])},
+                {"actual_invocations_completed", 1}, {"gpu_ms", marks.Ms(ticks, roi_index, roi_index + 5)},
+                {"evaluate_ms", marks.Ms(ticks, roi_index + 2, roi_index + 3)}, {"quality", std::move(quality)}};
+          }
+          previous_depth = source.depths;
+          replay_row["frames"].push_back(std::move(frame));
+        }
+        save();
+      }
+      for (auto& arm : uniform_arms) arm.Release();
+      roi.Release();
+      runtime.Shutdown();
+    } catch (...) {
+      if (!gpu.submission_pending && SUCCEEDED(gpu.device->GetDeviceRemovedReason())) {
+        gpu.list->Close();
+        submission::OnCommandListReset(gpu.list.Get());
+        submission::PruneCompletedGenerations();
+        for (auto& arm : uniform_arms) arm.Release();
+        roi.Release();
+        if (runtime.sr_parameters != nullptr) runtime.Shutdown();
+      }
+      throw;
+    }
+    report["status"] = "Measured";
+    report["clean_gpu_and_sdk_release"] = true;
+    save();
+    std::cout << "PASS foveated ROI budget same-batch comparison, 4 replays / 2 fixed trajectories of scene texture\n";
+    return 0;
+  } catch (const std::exception& error) {
+    report["status"] = "Failed";
+    report["failure"] = error.what();
+    save();
+    std::cerr << "FAIL foveated paired budget " << error.what() << '\n';
+    return 1;
+  }
+}
 }  // namespace foveated_nr_native_cases

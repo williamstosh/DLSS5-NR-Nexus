@@ -131,7 +131,7 @@ struct Source {
       readback(gpu.CreateTextureTransfer(target.Get())), colors(static_cast<size_t>(w) * h), depths(colors.size()),
       vectors(colors.size()) {}
 
-  void Prepare(Gpu& gpu, UINT frame, bool jitter, bool stationary = false) {
+  void Prepare(Gpu& gpu, UINT frame, bool jitter, bool stationary = false, bool mixed_frequencies = false) {
     now = stationary ? Trajectory{} : Pose(frame, jitter);
     prev = stationary ? Trajectory{} : Pose(frame == 0 ? 0 : frame - 1, jitter);
     new_scene = frame == 0 || now.cut != prev.cut;
@@ -144,9 +144,13 @@ struct Source {
         const float ox = (x + now.jitter[0] - now.object[0]) / width - .43f;
         const float oy = (y + now.jitter[1] - now.object[1]) / height - .42f;
         const bool front = ox * ox + oy * oy * .68f < .012f;
-        const float lines = .5f + .5f * std::cos(u * 1062.f + v * 321.f);
-        const float low = .5f + .5f * std::cos(u * 39.f) * std::cos(v * 47.f);
-        const float detail = (front ? .5f + .5f * std::sin(ox * 713.f) * std::cos(oy * 192.f) : lines);
+        const float lines = mixed_frequencies ? .5f + .25f * std::sin(u * 476.f + v * 178.f) + .25f * std::cos(u * 1301.f - v * 405.f)
+                                              : .5f + .5f * std::cos(u * 1062.f + v * 321.f);
+        const float low = mixed_frequencies ? .5f + .5f * std::cos(u * 32.f + v * 15.f) * std::sin(v * 41.f)
+                                            : .5f + .5f * std::cos(u * 39.f) * std::cos(v * 47.f);
+        const float detail = (front ? (mixed_frequencies ? .5f + .25f * std::cos(ox * 1026.f + oy * 203.f) + .25f * std::sin(oy * 553.f)
+                                                          : .5f + .5f * std::sin(ox * 713.f) * std::cos(oy * 192.f))
+                                    : lines);
         const float energy = (front ? .20f : .10f) + .26f * low + .17f * detail;
         const size_t i = static_cast<size_t>(y) * width + x;
         colors[i] = {XMConvertFloatToHalf(energy * now.exposure * (now.cut ? .50f : 1.f)),
