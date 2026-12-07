@@ -6,11 +6,11 @@
       "intent": [],
       "globalIntent": ["NRFoveatedEnabled"],
       "commands": [],
-      "producer": "Native DX12 After SR can select a spatial layout inside the current global NR cap. SDR supports a single pass or a same-size serial pair. Relative FP16 V6 Display Feed v1 uses one pass.",
+      "producer": "Native DX12 After SR can select a spatial layout inside the current global NR cap. SDR supports a single pass or a same-size serial pair. Relative FP16, absolute 80-nit scRGB and packed HDR10 PQ use one pass with V6 Display Feed v1.",
       "consumer": "Production supplies compact physical color, motion and depth. A compatible SDR pair shares the compact guides but owns two model histories, and Pass 2 consumes the full-color result of Pass 1.",
       "success": "Both builds preserve the 67 percent requested cap, feed smaller matching GPU resources and record their default Optical Flow NR history in the compact geometry. Completed receipts retain the cap, physical grid, layout or regular fallback and GPU service time.",
       "refusal": "A change of layout resets the model history before the new layout becomes steady.",
-      "fallback": "Different SDR pass sizes use the regular layout. If a compact Create or tail Evaluate fails, that frame preserves the original scene and subsequent eligible processing resumes with the configured ordinary sizes and native guides.",
+      "fallback": "Different SDR pass sizes and absolute HDR with Auto or Feed v2 use the regular layout. If a compact Create or tail Evaluate fails, that frame preserves the original scene and subsequent eligible processing resumes with the configured ordinary sizes and native guides.",
       "sources": [
         ["dlssnr.hpp", "inline adaptive_resolution::Sizes::value_type FoveatedWorkSize("],
         ["dlssnr.hpp", "model_frame.spatial_motion_in_model_pixels = true;"],
@@ -42,6 +42,28 @@
           "scenarios": ["native-upscaled-spatial-v6-relative"],
           "expect": {
             "native-upscaled-spatial-v6-relative": "^(?<trace>PASS foveated-stage-hdr-relative WARP\\+MOCK FP16-V6 compact-guides=yes alpha-exact=yes feed2=uniform forced-pedestal=delivered)$"
+          }
+        },
+        {
+          "suite": "fg-native",
+          "name": "foveated-stage-hdr-scrgb",
+          "log": "foveated-stage-hdr-scrgb",
+          "existingTrace": true,
+          "receipt": "^PASS foveated-stage-hdr-absolute WARP\\+MOCK encoding=scRGB compact-guides=yes alpha-exact=yes auto=uniform feed2=uniform$",
+          "scenarios": ["native-upscaled-spatial-v6-scrgb"],
+          "expect": {
+            "native-upscaled-spatial-v6-scrgb": "^(?<trace>PASS foveated-stage-hdr-absolute WARP\\+MOCK encoding=scRGB compact-guides=yes alpha-exact=yes auto=uniform feed2=uniform)$"
+          }
+        },
+        {
+          "suite": "fg-native",
+          "name": "foveated-stage-hdr-hdr10",
+          "log": "foveated-stage-hdr-hdr10",
+          "existingTrace": true,
+          "receipt": "^PASS foveated-stage-hdr-absolute WARP\\+MOCK encoding=PQ10 compact-guides=yes alpha-exact=yes auto=uniform feed2=uniform$",
+          "scenarios": ["native-upscaled-spatial-v6-hdr10"],
+          "expect": {
+            "native-upscaled-spatial-v6-hdr10": "^(?<trace>PASS foveated-stage-hdr-absolute WARP\\+MOCK encoding=PQ10 compact-guides=yes alpha-exact=yes auto=uniform feed2=uniform)$"
           }
         }
       ]

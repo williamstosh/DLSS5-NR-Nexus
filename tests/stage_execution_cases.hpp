@@ -214,7 +214,14 @@ NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandList* list, const NVSD
 }
 
 
-int RunFoveatedStage(bool relative_v6 = false) {
+enum class FoveatedTestColor { SDR, RELATIVE_V6, SCRGB_V6, PQ_V6 };
+int RunFoveatedStage(FoveatedTestColor color = FoveatedTestColor::SDR) {
+  const bool relative_v6 = color == FoveatedTestColor::RELATIVE_V6;
+  const bool scrgb = color == FoveatedTestColor::SCRGB_V6;
+  const bool pq = color == FoveatedTestColor::PQ_V6;
+  const bool absolute_v6 = scrgb || pq;
+  const bool hdr = relative_v6 || absolute_v6;
+  const bool fp16 = relative_v6 || scrgb;
   try {
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
     ComPtr<ID3D12Debug> debug;
@@ -234,9 +241,8 @@ int RunFoveatedStage(bool relative_v6 = false) {
     native::gpu_timers_enabled.store(true);
     native::edit_reuse_enabled.store(false);
     native::control_mask_enabled.store(false);
-    native::codec_mode.store(relative_v6 ? 2u : 0u);
-    if (relative_v6) {
-      native::linear_unit_nits.store(0.f);
+    if (hdr) {
+      native::linear_unit_nits.store(scrgb ? 80.f : 0.f);
       native::source_encoding.store(0u);
       native::display_pedestal.store(0u);
     }
@@ -266,7 +272,8 @@ int RunFoveatedStage(bool relative_v6 = false) {
     gpu.Submit(Gpu::SubmissionOwner::NATIVE_HOOK);
 
     constexpr uint32_t WIDTH = 96, HEIGHT = 64, GUIDE = 8;
-    const auto COLOR = (relative_v6 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM);
+    const auto COLOR = (fp16 ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                             : pq ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM);
     constexpr auto READY = NATIVE_INPUT_STATE;
     constexpr auto OUTPUT_READY = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     const auto texture = [&](UINT width, UINT height, DXGI_FORMAT format, D3D12_RESOURCE_STATES ready) {
@@ -307,12 +314,13 @@ int RunFoveatedStage(bool relative_v6 = false) {
     auto depth = texture(GUIDE, GUIDE, DXGI_FORMAT_R32_FLOAT, READY);
     auto motion = texture(GUIDE, GUIDE, DXGI_FORMAT_R16G16_FLOAT, READY);
     constexpr uint32_t PIXEL = 0x9A7C6248u;
+    constexpr uint32_t PQ_PIXEL = (2u << 30u) | (570u << 20u) | (500u << 10u) | 420u;
     constexpr std::array<uint16_t, 4> LINEAR_PIXEL{0xB000u, 0x3800u, 0x4000u, 0x3800u};
     constexpr std::array<uint16_t, 4> RELATIVE_DARK_PIXEL{0x1819u, 0x1819u, 0x1819u, 0x3355u};
-    if (relative_v6) {
+    if (fp16) {
       fill(source.Get(), READY, LINEAR_PIXEL);
     } else {
-      fill(source.Get(), READY, PIXEL);
+      fill(source.Get(), READY, pq ? PQ_PIXEL : PIXEL);
     }
     fill(depth.Get(), READY, 0x3F000000u);
     fill(motion.Get(), READY, 0u);
@@ -331,7 +339,7 @@ int RunFoveatedStage(bool relative_v6 = false) {
     parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, GUIDE);
     parameters.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
         static_cast<uint32_t>(NVSDK_NGX_DLSS_Feature_Flags_MVLowRes
-            | (relative_v6 ? NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure : 0)));
+            | (hdr ? NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure : 0)));
     parameters.Set(NVSDK_NGX_Parameter_MV_Scale_X, 2.f);
     parameters.Set(NVSDK_NGX_Parameter_MV_Scale_Y, 2.f);
     parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, 0.f);
@@ -347,22 +355,28 @@ int RunFoveatedStage(bool relative_v6 = false) {
     capture_model_output = true;
     inspect_spatial_guides = true;
     std::unique_ptr<ConstantsObserver> constants_observer;
-    if (relative_v6) {
+    if (hdr) {
       constants_observer = std::make_unique<ConstantsObserver>(gpu);
     }
-    enum class Phase : uint32_t { UNIFORM, SPATIAL, LIFT, PEDESTAL, RESTORE, CREATE_REFUSAL, FEED_V2 };
-    std::array<bool, 7> published_history{};
+    enum class Phase : uint32_t { UNIFORM, SPATIAL, LIFT, PEDESTAL, RESTORE, CREATE_REFUSAL, FEED_V2, ABS_AUTO_BASE, ABS_AUTO };
+    std::array<bool, 9> published_history{};
+    std::vector<uint8_t> absolute_auto_reference;
     uint16_t lowest_unrestored_dark = UINT16_MAX;
     uint16_t highest_restored_dark = 0u;
     for (const auto phase : {Phase::UNIFORM, Phase::SPATIAL, Phase::LIFT, Phase::PEDESTAL,
-             Phase::RESTORE, Phase::CREATE_REFUSAL, Phase::FEED_V2}) {
+             Phase::RESTORE, Phase::CREATE_REFUSAL, Phase::FEED_V2, Phase::ABS_AUTO_BASE, Phase::ABS_AUTO}) {
       const bool compare_dark = phase == Phase::LIFT || phase == Phase::PEDESTAL;
       const bool force_pedestal = phase == Phase::PEDESTAL;
       const bool refusing_feed = phase == Phase::FEED_V2;
-      if ((compare_dark || refusing_feed) && !relative_v6) continue;
+      const bool absolute_auto = phase == Phase::ABS_AUTO;
+      const bool absolute_auto_base = phase == Phase::ABS_AUTO_BASE;
+      const bool absolute_auto_codec = absolute_auto || absolute_auto_base;
+      if ((compare_dark && !relative_v6) || (refusing_feed && !hdr) || (absolute_auto_codec && !absolute_v6)) continue;
       const bool refusing_create = phase == Phase::CREATE_REFUSAL;
-      const bool requested_spatial = phase != Phase::UNIFORM && phase != Phase::RESTORE;
-      const bool spatial = requested_spatial && !refusing_create && !refusing_feed;
+      if (absolute_v6 && (refusing_create || phase == Phase::RESTORE)) continue;
+      const bool requested_spatial = phase != Phase::UNIFORM && phase != Phase::RESTORE && !absolute_auto_base;
+      const bool spatial = requested_spatial && !refusing_create && !refusing_feed && !absolute_auto;
+      native::codec_mode.store(absolute_v6 && !absolute_auto_codec ? 3u : hdr ? 2u : 0u);
       substitute_hdr_shadow_lift = compare_dark;
       if (relative_v6) {
         native::display_pedestal.store(force_pedestal ? 1u : 0u);
@@ -383,10 +397,10 @@ int RunFoveatedStage(bool relative_v6 = false) {
         if (auto feature = native::features.find(source_handle); feature != native::features.end()) {
           ++feature->second.sr_sequence;
         }
-        if (relative_v6) {
+        if (fp16) {
           fill(output.Get(), OUTPUT_READY, (compare_dark ? RELATIVE_DARK_PIXEL : LINEAR_PIXEL));
         } else {
-          fill(output.Get(), OUTPUT_READY, PIXEL);
+          fill(output.Get(), OUTPUT_READY, pq ? PQ_PIXEL : PIXEL);
         }
         const auto previous_v6_axes = bound_spatial_v6_axes;
         {
@@ -426,7 +440,7 @@ int RunFoveatedStage(bool relative_v6 = false) {
         using addon::gpu_timers::SpatialLayout;
         const auto expected_layout = (spatial ? SpatialLayout::CENTER
             : refusing_create ? SpatialLayout::RETRY
-            : refusing_feed ? SpatialLayout::PATH : SpatialLayout::NOT_REQUESTED);
+            : refusing_feed || absolute_auto ? SpatialLayout::PATH : SpatialLayout::NOT_REQUESTED);
         std::cout << "foveated completed receipt state=" << static_cast<unsigned>(measured.state)
                   << " seq=" << completed_before << ':' << measured.sequence
                   << " fallback=" << static_cast<unsigned>(first_pass.spatial.layout)
@@ -473,11 +487,30 @@ int RunFoveatedStage(bool relative_v6 = false) {
               && eval.actual_scale == 2.f && !slot.spatial_model, "ordinary route retains original guides and scale");
         }
         const auto pixels = final.Pixels();
-        if (relative_v6) {
+        if (hdr) {
           const auto axes_binds = bound_spatial_v6_axes - previous_v6_axes;
-          Check(slot.nr_hdr_mode == 1 && final.format == COLOR && final.pixel_bytes == 8
-                    && axes_binds == (spatial ? (force_pedestal ? 3u : 2u) : 0u),
-                "relative V6 binds the active HDR pack, resolve and optional unshaped reduction roots");
+          Check(slot.nr_hdr_mode == (pq ? 2u : 1u) && final.format == COLOR && final.pixel_bytes == (fp16 ? 8u : 4u)
+                    && axes_binds == (spatial ? (force_pedestal || absolute_v6 ? 3u : 2u) : 0u),
+                "the real HDR encoding selects its pack, resolve and appropriate unshaped reduction");
+        }
+        if (absolute_auto_codec) {
+          if (absolute_auto_base && absolute_auto_reference.empty()) {
+            absolute_auto_reference = pixels;
+          }
+          Check(pixels == absolute_auto_reference,
+                "absolute HDR Auto request uses the exact normal output of that same existing codec");
+          for (size_t p = 0; p < pixels.size(); p += final.pixel_bytes) {
+            if (fp16) {
+              uint16_t alpha;
+              std::memcpy(&alpha, pixels.data() + p + 3u * sizeof(uint16_t), sizeof(alpha));
+              Check(alpha == LINEAR_PIXEL[3], "ordinary FP16 preserves source alpha");
+            } else {
+              uint32_t pixel;
+              std::memcpy(&pixel, pixels.data() + p, sizeof(pixel));
+              Check((pixel >> 30u) == (PQ_PIXEL >> 30u), "ordinary PQ preserves source alpha");
+            }
+          }
+        } else if (fp16) {
           for (size_t p = 0; p < pixels.size(); p += sizeof(LINEAR_PIXEL)) {
             std::array<uint16_t, 4> observed;
             std::memcpy(observed.data(), pixels.data() + p, sizeof(observed));
@@ -497,8 +530,19 @@ int RunFoveatedStage(bool relative_v6 = false) {
               for (size_t channel = 0; channel < observed.size(); ++channel) {
                 const int tolerance = (channel == 3 ? 0 : 4);
                 Check(std::abs(static_cast<int>(observed[channel]) - static_cast<int>(LINEAR_PIXEL[channel])) <= tolerance,
-                      "relative FP16 identity reaches the final surface, including negative light, highlights and exact alpha");
+                      "FP16 identity reaches the final surface, including negative light, highlights and exact alpha");
               }
+            }
+          }
+        } else if (pq) {
+          for (size_t p = 0; p < pixels.size(); p += 4) {
+            uint32_t observed;
+            std::memcpy(&observed, pixels.data() + p, sizeof(observed));
+            Check((observed >> 30u) == (PQ_PIXEL >> 30u), "the HDR10 final copy preserves original alpha");
+            for (uint32_t channel = 0; channel < 3; ++channel) {
+              const int expected = static_cast<int>((PQ_PIXEL >> (channel * 10u)) & 1023u);
+              const int received = static_cast<int>((observed >> (channel * 10u)) & 1023u);
+              Check(std::abs(received - expected) <= 2, "HDR10 neutral inputs keep their PQ codes within two steps");
             }
           }
         } else {
@@ -517,14 +561,19 @@ int RunFoveatedStage(bool relative_v6 = false) {
         }
         if (eval.reset == 0) ++steady;
       }
-      Check(observed && (refusing_feed || compare_dark || reset) && steady == 2,
+      Check(observed && (refusing_feed || absolute_auto_codec || compare_dark || reset) && steady == 2,
             "each layout reaches a stable matching model after its reset when required");
       published_history[static_cast<uint32_t>(phase)] = accumulated;
     }
     const auto published = [&](Phase phase) { return published_history[static_cast<uint32_t>(phase)]; };
     Check(published(Phase::UNIFORM), "ordinary layout publishes matching default optical-flow history");
     Check(published(Phase::SPATIAL), "the default temporal stage uses the compact guide and publishes compact history");
-    Check(published(Phase::RESTORE), "the restored ordinary layout publishes matching default optical-flow history");
+    if (absolute_v6) {
+      Check(published(Phase::ABS_AUTO_BASE) && published(Phase::ABS_AUTO) && published(Phase::FEED_V2),
+            "Auto for absolute HDR or Feed v2 keeps the ordinary geometry and its own history");
+    } else {
+      Check(published(Phase::RESTORE), "the restored ordinary layout publishes matching default optical-flow history");
+    }
     if (relative_v6) {
       Check(published(Phase::FEED_V2), "the Feed v2 case keeps valid ordinary history");
       std::cout << "foveated relative V6 shadow; source-half=" << RELATIVE_DARK_PIXEL[0]
@@ -535,14 +584,16 @@ int RunFoveatedStage(bool relative_v6 = false) {
             "real unshaped reduction darkens the same lifted final output without dropping compact history");
     }
     const auto& fallback_owner = native::features.at(source_handle);
-    Check(published(Phase::CREATE_REFUSAL) && observed_spatial_create_refusals == 1
-        && native::nr_foveated_enabled.load()
-        && native::SpatialRetryMatches(fallback_owner, compact.width, compact.height)
-        && !native::SpatialRetryMatches(fallback_owner, compact.width + 1u, compact.height)
-        && !fallback_owner.slots[0].failed && !fallback_owner.slots[0].memory_failure,
-        "compact Create refusal retries only its geometry; ordinary history and user's request survive");
+    if (!absolute_v6) {
+      Check(published(Phase::CREATE_REFUSAL) && observed_spatial_create_refusals == 1
+          && native::nr_foveated_enabled.load()
+          && native::SpatialRetryMatches(fallback_owner, compact.width, compact.height)
+          && !native::SpatialRetryMatches(fallback_owner, compact.width + 1u, compact.height)
+          && !fallback_owner.slots[0].failed && !fallback_owner.slots[0].memory_failure,
+          "compact Create refusal retries only its geometry; ordinary history and user's request survive");
+    }
     refused_spatial_create_width = refused_spatial_create_height = 0u;
-    if (!relative_v6) {
+    if (!hdr) {
       const auto* adaptive_source = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0x1FE52});
       native::RegisterCreatedFeatureLocked(adaptive_source, native::kFeatureDlss, &parameters);
       native::nr_adaptive_enabled.store(true);
@@ -624,7 +675,7 @@ int RunFoveatedStage(bool relative_v6 = false) {
       native::nr_adaptive_enabled.store(false);
       native::nr_adaptive_selected_levels.store(0);
     }
-    if (!relative_v6) {
+    if (!hdr) {
       const auto* pair_source = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0x1FE53});
       native::RegisterCreatedFeatureLocked(pair_source, native::kFeatureDlss, &parameters);
       native::stack_passes.store(2);
@@ -781,6 +832,9 @@ int RunFoveatedStage(bool relative_v6 = false) {
               << " spatial=" << compact.width << 'x' << compact.height << '\n';
     if (relative_v6) {
       std::cout << "PASS foveated-stage-hdr-relative WARP+MOCK FP16-V6 compact-guides=yes alpha-exact=yes feed2=uniform forced-pedestal=delivered\n";
+    } else if (absolute_v6) {
+      std::cout << "PASS foveated-stage-hdr-absolute WARP+MOCK encoding=" << (pq ? "PQ10" : "scRGB")
+                << " compact-guides=yes alpha-exact=yes auto=uniform feed2=uniform\n";
     } else {
       std::cout << "PASS foveated-stage-resolution WARP+MOCK cap=64x43 compact-guides=yes restore=64x43 default-accumulation=on rejection-fallback=uniform\n";
     }

@@ -16671,13 +16671,19 @@ inline bool RecordInline(
   const bool spatial_requested = nr_foveated_enabled.load(std::memory_order_relaxed);
   const uint32_t frame_feed_mode = feed_mode.load(std::memory_order_relaxed);
   bool spatial_v6 = false;
-  if (spatial_requested && hdr_mode == 1 && output_format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-    const auto units = InterpretSourceUnits(hdr_mode);
-    const uint32_t mode = codec_mode.load(std::memory_order_relaxed);
-    // The relative scene-linear Display contract uses one consistent exposure.
-    // Feed v2 can supply a different final Commit and retains uniform sampling.
-    spatial_v6 = units.encoding == codec::Encoding::Linear && !units.absolute
-        && (mode == 2u || mode == 3u)
+  if (spatial_requested && hdr_mode != 0) {
+    const struct {
+      uint8_t hdr_mode;
+      codec::SourceUnits units;
+    } source{hdr_mode, InterpretSourceUnits(hdr_mode)};
+    const auto& units = source.units;
+    const bool supported_linear = hdr_mode == 1 && output_format == DXGI_FORMAT_R16G16B16A16_FLOAT
+        && units.encoding == codec::Encoding::Linear && (!units.absolute || units.unit_nits == 80.f);
+    const bool supported_pq = hdr_mode == 2 && output_format == DXGI_FORMAT_R10G10B10A2_UNORM
+        && units.encoding == codec::Encoding::Pq && units.absolute;
+    // Spatial V6 uses the Display resolve; absolute sources don't select it in Auto.
+    // Feed v2 can use a different final divisor, and keeps the ordinary path.
+    spatial_v6 = (supported_linear || supported_pq) && FrameDisplayCodec(source, codec_mode.load(std::memory_order_relaxed))
         && (frame_feed_mode == 1u || (frame_feed_mode == 0u && exposure == nullptr));
   }
   const bool spatial_route = spatial_requested
