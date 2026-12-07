@@ -19,17 +19,20 @@
 #include <memory>
 #include <new>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "../temporal/dx11_frontend.hpp"
 #include "../temporal/fg_dx12.hpp"
+#include "../temporal/standalone_xefg_output_factory.hpp"
 
 using Microsoft::WRL::ComPtr;
 namespace backend = renodx::addons::dlss5::temporal_backend;
@@ -325,6 +328,71 @@ static backend::WindowResult EndDx11Resize(void* owner, DXGI_COLOR_SPACE_TYPE co
   return NexusTemporalEndWindowResizeDx12(owner, color_space);
 }
 
+class Dx11CapacityChain final : public DriverSwapchain {
+ public:
+  Dx11CapacityChain(IDXGISwapChain4* chain, Dx11FrontendFaults* faults = nullptr)
+      : DriverSwapchain(chain, nullptr, faults) {}
+
+  // A real swapchain backs resource access and Resize. This semaphore makes
+  // delivery of its capacity notifications independent of desktop scheduling.
+  std::unique_ptr<void, decltype(&CloseHandle)> capacity{CreateSemaphoreW(nullptr, 0, 16, nullptr), &CloseHandle};
+  std::optional<UINT> virtual_limit;
+  UINT pending = 0;
+  UINT waitable_calls = 0;
+
+  HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT* limit) override {
+    if (!virtual_limit) return DriverSwapchain::GetMaximumFrameLatency(limit);
+    if (limit == nullptr) return E_INVALIDARG;
+    *limit = *virtual_limit;
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT limit) override {
+    if (!virtual_limit) return DriverSwapchain::SetMaximumFrameLatency(limit);
+    if (limit == 0) return DXGI_ERROR_INVALID_CALL;
+    virtual_limit = limit;
+    return S_OK;
+  }
+
+  HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override {
+    ++waitable_calls;
+    HANDLE duplicate = nullptr;
+    DuplicateHandle(GetCurrentProcess(), capacity.get(), GetCurrentProcess(), &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    return duplicate;
+  }
+
+  HRESULT STDMETHODCALLTYPE Present(UINT, UINT flags) override {
+    if ((flags & DXGI_PRESENT_TEST) != 0) return S_OK;
+    ++pending;
+    return S_OK;
+  }
+
+  bool Retire() {
+    if (pending == 0) return false;
+    --pending;
+    return ReleaseSemaphore(capacity.get(), 1, nullptr) != FALSE;
+  }
+};
+
+struct ManagedDx11Peer {
+  ComPtr<Dx11CapacityChain> physical, receiver;
+  Dx11FrontendFaults receiver_access;
+  bool host_base = false;
+  UINT selects = 0, legacy_selects = 0, selected_flags = 0;
+  UINT resize_begins = 0, resizes = 0, legacy_resize_begins = 0;
+  UINT prepared = 0, presents = 0, test_calls = 0, disables = 0;
+  HRESULT next_resize = S_OK;
+  HRESULT next_present = S_OK;
+  backend::WindowFrameDx12 input{};
+  ID3D12CommandQueue* read_queue = nullptr;
+  ID3D12GraphicsCommandList* read_commands = nullptr;
+  ID3D12Fence* read_completed = nullptr;
+  ID3D12Fence* producer_observed = nullptr;
+  ID3D12Fence* read_gate = nullptr;
+  Observations* samples = nullptr;
+  UINT read_attempt = 0;
+};
+
 int wmain(int count, wchar_t** arguments) {
   if (count != 2) return 2;
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -472,14 +540,24 @@ int wmain(int count, wchar_t** arguments) {
                 << " actual_dispatches=" << owner.status.prepared_sources << " missed_pairs=" << owner.status.media_generation_misses << '\n';
       return 0;
     }
+    const auto gui_mode = std::wstring_view(arguments[1]);
+    const bool managed_latency = gui_mode == L"--dx11-managed-latency";
+    const bool managed_first_read = gui_mode == L"--dx11-managed-first-read";
+    const bool managed_dx11 = managed_latency || managed_first_read;
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
     ComPtr<IDXGIFactory6> factory;
     require(SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))), "DXGI unavailable");
     ComPtr<IDXGIAdapter1> adapter;
-    require(SUCCEEDED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter))), "Native adapter missing");
+    if (managed_dx11) {
+      require(SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))), "WARP adapter missing");
+    } else {
+      require(SUCCEEDED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter))), "Native adapter missing");
+    }
     DXGI_ADAPTER_DESC1 adapter_description{};
     adapter->GetDesc1(&adapter_description);
+    require(!managed_dx11 || (adapter_description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0,
+            "Managed DX11 software fixture requires a software adapter");
     std::wcout << L"Adapter=" << adapter_description.Description << L'\n';
     ComPtr<ID3D12Device> device;
     require(SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))), "Device creation failed");
@@ -491,7 +569,338 @@ int wmain(int count, wchar_t** arguments) {
     const auto instance = GetModuleHandleW(nullptr);
     const WNDCLASSW window_class{.lpfnWndProc = DefWindowProcW, .hInstance = instance, .lpszClassName = L"NexusTemporalNativeWindow"};
     RegisterClassW(&window_class);
-    const auto gui_mode = std::wstring_view(arguments[1]);
+    if (managed_dx11) {
+      constexpr UINT width = 64, height = 96;
+      constexpr auto waitable_flag = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+      const backend::WindowFunctionsDx12 functions{
+          .create = +[](const backend::CreateWindowDx12* info, void** owner, IDXGISwapChain4** output) noexcept {
+            auto& peer = *static_cast<ManagedDx11Peer*>(info->observer_context);
+            ComPtr<IDXGIFactory2> factory;
+            ComPtr<IDXGISwapChain1> chain;
+            ComPtr<IDXGISwapChain4> native;
+            if (FAILED(info->factory->QueryInterface(IID_PPV_ARGS(&factory)))
+                || FAILED(factory->CreateSwapChainForHwnd(info->queue, info->window, info->description, nullptr, nullptr, &chain))
+                || FAILED(chain.As(&native))) return backend::WindowResult::FAILED;
+            peer.physical.Attach(new (std::nothrow) Dx11CapacityChain(native.Get()));
+            peer.receiver.Attach(new (std::nothrow) Dx11CapacityChain(native.Get(), &peer.receiver_access));
+            if (peer.physical == nullptr || peer.receiver == nullptr
+                || peer.physical->capacity == nullptr || peer.receiver->capacity == nullptr) return backend::WindowResult::FAILED;
+            peer.receiver->virtual_limit = info->description->BufferCount;
+            IDXGISwapChain2* latency_chain = peer.physical.Get();
+            const backend::XeFGHandoffDx12 handoff{
+                .select_base = +[](void* owner) noexcept {
+                  auto& peer = *static_cast<ManagedDx11Peer*>(owner);
+                  ++peer.legacy_selects;
+                  return peer.host_base;
+                },
+                .output_control = +[](void* owner) noexcept -> IDXGISwapChain4* {
+                  return static_cast<ManagedDx11Peer*>(owner)->physical.Get();
+                }};
+            const backend::XeFGSelectBaseWithFlagsDx12 select = +[](void* owner, UINT flags) noexcept {
+              auto& peer = *static_cast<ManagedDx11Peer*>(owner);
+              ++peer.selects;
+              peer.selected_flags = flags;
+              return peer.host_base;
+            };
+            const backend::standalone_xefg_output::ResizeBuffersRouteDx12 resize{
+                .begin = +[](void* owner) noexcept {
+                  ++static_cast<ManagedDx11Peer*>(owner)->resize_begins;
+                  return S_OK;
+                },
+                .resize = +[](void* owner, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) noexcept {
+                  auto& peer = *static_cast<ManagedDx11Peer*>(owner);
+                  ++peer.resizes;
+                  const auto result = std::exchange(peer.next_resize, S_OK);
+                  if (result != S_OK) return result;
+                  return peer.physical->ResizeBuffers(count, width, height, format, flags);
+                }};
+            if (FAILED(peer.receiver->SetPrivateData(backend::XEFG_APPLICATION_LATENCY_CHAIN_DXGI,
+                                                      sizeof(latency_chain), &latency_chain))
+                || FAILED(peer.receiver->SetPrivateData(backend::XEFG_SELECT_BASE_DXGI, sizeof(handoff), &handoff))
+                || FAILED(peer.receiver->SetPrivateData(backend::XEFG_SELECT_BASE_WITH_FLAGS_DXGI, sizeof(select), &select))
+                || FAILED(peer.receiver->SetPrivateData(backend::standalone_xefg_output::RESIZE_BUFFERS_ROUTE_DXGI,
+                                                       sizeof(resize), &resize))) return backend::WindowResult::FAILED;
+            *owner = &peer;
+            *output = peer.receiver.Get();
+            (*output)->AddRef();
+            return backend::WindowResult::READY;
+          },
+          .prepare = +[](void* owner, const backend::WindowFrameDx12* frame, backend::WindowReceiptDx12* receipt) noexcept {
+            auto& peer = *static_cast<ManagedDx11Peer*>(owner);
+            ++peer.prepared;
+            peer.input = *frame;
+            *receipt = {.result = backend::WindowResult::READY, .source_epoch = frame->source_epoch,
+                        .source_sequence = frame->source_sequence, .color_version = frame->color_version};
+            return receipt->result;
+          },
+          .disable = +[](void* owner) noexcept { ++static_cast<ManagedDx11Peer*>(owner)->disables; },
+          .observe_present = +[](void*, HRESULT) noexcept {},
+          .begin_resize = +[](void* owner) noexcept { ++static_cast<ManagedDx11Peer*>(owner)->legacy_resize_begins; },
+          .end_resize = +[](void*, DXGI_COLOR_SPACE_TYPE) noexcept { return backend::WindowResult::READY; },
+          .query = +[](void*, backend::WindowStatusDx12* status) noexcept { *status = {}; },
+          .destroy = +[](void*) noexcept {},
+          .present = +[](void* owner, UINT sync, UINT flags, backend::WindowReceiptDx12* receipt) noexcept {
+            auto& peer = *static_cast<ManagedDx11Peer*>(owner);
+            if ((flags & DXGI_PRESENT_TEST) != 0) {
+              ++peer.test_calls;
+              return S_OK;
+            }
+            ++peer.presents;
+            const auto result = std::exchange(peer.next_present, S_OK);
+            if (result != S_OK) return result;
+            if (peer.read_queue != nullptr && peer.input.source_sequence == peer.read_attempt) {
+              const auto& frame = peer.input;
+              if (frame.complete_base == nullptr || frame.producer_fence == nullptr || frame.producer_value == 0
+                  || FAILED(peer.read_queue->Wait(frame.producer_fence, frame.producer_value))
+                  || FAILED(peer.read_queue->Signal(peer.producer_observed, 1))
+                  || FAILED(peer.read_queue->Wait(peer.read_gate, 1))) return E_FAIL;
+              const backend::WindowObservationDx12 observation{
+                  .commands = peer.read_commands, .color = frame.complete_base, .color_state = frame.color_state};
+              Observe(&observation, peer.samples);
+              if (FAILED(peer.read_commands->Close())) return E_FAIL;
+              ID3D12CommandList* reads[]{peer.read_commands};
+              peer.read_queue->ExecuteCommandLists(1, reads);
+              if (FAILED(peer.read_queue->Signal(peer.read_completed, 1))) return E_FAIL;
+              receipt->first_color_read_submitted = true;
+              receipt->first_read_fence = peer.read_completed;
+              receipt->first_read_value = 1;
+            }
+            return peer.physical->Present(sync, flags);
+          }};
+
+      ComPtr<ID3D11Device> device11;
+      ComPtr<ID3D11DeviceContext> context11;
+      require(SUCCEEDED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
+                                          nullptr, 0, D3D11_SDK_VERSION, &device11, nullptr, &context11)), "WARP D3D11 device");
+      const auto run = [&](UINT flags) {
+        ManagedDx11Peer peer;
+        const auto destroy_window = [](HWND window) { DestroyWindow(window); };
+        const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(destroy_window)> hidden(
+            CreateWindowExW(WS_EX_NOACTIVATE, window_class.lpszClassName, L"DX11 managed frontend fixture",
+                            WS_POPUP, 0, 0, width, height, nullptr, nullptr, instance, nullptr), destroy_window);
+        require(hidden != nullptr, "Managed DX11 hidden test window");
+        const DXGI_SWAP_CHAIN_DESC1 description{.Width = width, .Height = height, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+            .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2,
+            .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            .AlphaMode = DXGI_ALPHA_MODE_IGNORE, .Flags = flags};
+        const backend::CreateFrontendDx11 create{
+            .application_device = device11.Get(), .application_context = context11.Get(), .bridge_device = device.Get(),
+            .window = {.queue = queue.Get(), .factory = factory.Get(), .window = hidden.get(), .description = &description,
+                       .library_path = L"", .observer_context = &peer},
+            .callbacks = {.prepare = +[](const backend::Dx11SourceFrame*, backend::WindowFrameDx12* frame, void*) noexcept {
+              frame->enabled = true;
+              return true;
+            }}};
+        ComPtr<IDXGISwapChain4> frontend;
+        void* owner = nullptr;
+        require(NexusTemporalCreateConfiguredFrontendDx11(&create, &functions, &owner, &frontend)
+                    == backend::WindowResult::READY, "Managed DX11 frontend creation");
+        const auto render = [&](const std::array<float, 4>& color) {
+          ComPtr<ID3D11Texture2D> buffer;
+          ComPtr<ID3D11RenderTargetView> view;
+          require(SUCCEEDED(frontend->GetBuffer(0, IID_PPV_ARGS(&buffer)))
+                      && SUCCEEDED(device11->CreateRenderTargetView(buffer.Get(), nullptr, &view)), "Managed DX11 application buffer");
+          context11->ClearRenderTargetView(view.Get(), color.data());
+        };
+
+        if (managed_latency) {
+          if (flags == 0) {
+            UINT limit = 0;
+            require(frontend->GetFrameLatencyWaitableObject() == nullptr
+                        && frontend->GetMaximumFrameLatency(&limit) == DXGI_ERROR_INVALID_CALL
+                        && frontend->SetMaximumFrameLatency(2) == DXGI_ERROR_INVALID_CALL
+                        && peer.physical->waitable_calls == 0 && peer.receiver->waitable_calls == 0,
+                    "Application without the waitable flag must not consume or change latency");
+            return;
+          }
+          UINT limit = 0;
+          require(frontend->SetMaximumFrameLatency(2) == S_OK && frontend->GetMaximumFrameLatency(&limit) == S_OK && limit == 2,
+                  "Application latency limit must be set and read on the physical chain");
+          require(frontend->SetMaximumFrameLatency(0) == DXGI_ERROR_INVALID_CALL
+                      && frontend->GetMaximumFrameLatency(&limit) == S_OK && limit == 2,
+                  "Rejected application latency setting must preserve the last physical limit");
+          UINT virtual_limit = 0;
+          require(peer.receiver->SetMaximumFrameLatency(1) == S_OK
+                      && peer.receiver->GetMaximumFrameLatency(&virtual_limit) == S_OK && virtual_limit == 1
+                      && frontend->GetMaximumFrameLatency(&limit) == S_OK && limit == 2,
+                  "An SDK receiver may change its virtual limit without changing the application's physical limit");
+          const std::unique_ptr<void, decltype(&CloseHandle)> cached(frontend->GetFrameLatencyWaitableObject(), &CloseHandle);
+          require(cached != nullptr && peer.physical->waitable_calls == 1 && peer.receiver->waitable_calls == 0,
+                  "Game must cache the original physical waitable object");
+          require(ReleaseSemaphore(peer.physical->capacity.get(), 2, nullptr) != FALSE, "Initial physical capacity");
+          for (UINT frame = 0; frame < 2; ++frame) {
+            require(WaitForSingleObject(cached.get(), 0) == WAIT_OBJECT_0, "Consume the initial physical capacity");
+            render({1.f, 0.f, 0.f, 1.f});
+            require(frontend->Present(0, 0) == S_OK, "Initial managed B accepted");
+          }
+          require(peer.physical->pending == 2 && WaitForSingleObject(cached.get(), 0) == WAIT_TIMEOUT,
+                  "No application quota remains while the physical queue is full");
+          require(ReleaseSemaphore(peer.receiver->capacity.get(), 1, nullptr) != FALSE
+                      && WaitForSingleObject(cached.get(), 0) == WAIT_TIMEOUT
+                      && WaitForSingleObject(peer.receiver->capacity.get(), 0) == WAIT_OBJECT_0,
+                  "Old virtual slot retirement must neither wake nor consume the original application object");
+          const auto retire_one = [&] {
+            require(peer.physical->Retire() && WaitForSingleObject(cached.get(), 200) == WAIT_OBJECT_0
+                        && WaitForSingleObject(cached.get(), 0) == WAIT_TIMEOUT,
+                    "One physically retired frame must wake the original handle exactly once");
+          };
+          peer.host_base = true;
+          require(frontend->Present(0, DXGI_PRESENT_TEST) == S_OK && peer.test_calls == 1 && peer.selects == 2,
+                  "TEST must not consume a managed source or change writer selection");
+          retire_one();
+          render({0.f, 1.f, 0.f, 1.f});
+          require(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == S_OK && !peer.input.enabled
+                      && peer.selected_flags == DXGI_PRESENT_DO_NOT_WAIT && peer.legacy_selects == 0,
+                  "The flags-aware selector must deliver a host B without generation");
+          retire_one();
+          peer.host_base = false;
+          render({0.f, 0.f, 1.f, 1.f});
+          require(frontend->Present(0, 0) == S_OK && peer.input.enabled, "A replacement FG writer accepts B on the same physical chain");
+          retire_one();
+          retire_one();
+          peer.next_resize = DXGI_ERROR_INVALID_CALL;
+          require(frontend->ResizeBuffers(0, width + 8, height + 8, DXGI_FORMAT_UNKNOWN, flags) == DXGI_ERROR_INVALID_CALL,
+                  "Failed managed Resize must report the physical result");
+          require(WaitForSingleObject(cached.get(), 0) == WAIT_TIMEOUT
+                      && frontend->GetMaximumFrameLatency(&limit) == S_OK && limit == 2,
+                  "Failed Resize must neither replace the latency owner nor create capacity");
+          require(frontend->ResizeBuffers(0, width + 8, height + 8, DXGI_FORMAT_UNKNOWN, flags) == S_OK
+                      && peer.resize_begins == 2 && peer.resizes == 2 && peer.legacy_resize_begins == 0,
+                  "Actual Resize must use the managed routing on the same physical chain");
+          DXGI_SWAP_CHAIN_DESC1 resized{};
+          require(peer.physical->GetDesc1(&resized) == S_OK && resized.Width == width + 8 && resized.Height == height + 8,
+                  "The retained DXGI swapchain must have resized");
+          require(frontend->GetMaximumFrameLatency(&limit) == S_OK && limit == 2, "Resize must preserve physical latency limit");
+          require(ReleaseSemaphore(peer.physical->capacity.get(), 1, nullptr) != FALSE
+                      && WaitForSingleObject(cached.get(), 200) == WAIT_OBJECT_0,
+                  "The initial application handle must still take physical capacity after Resize");
+          render({0.f, 1.f, 1.f, 1.f});
+          require(frontend->Present(0, 0) == S_OK && peer.physical->pending == 1, "B after actual Resize must be accepted");
+          retire_one();
+          require(peer.physical->waitable_calls == 1 && peer.receiver->waitable_calls == 0,
+                  "Neither the frontend nor the game may fetch another waitable during handoff or Resize");
+          std::cout << "DX11_MANAGED_LATENCY cached=1 virtual_release=1 physical_retirements=5 resized_present=1 resize_rejected=1\n";
+          return;
+        }
+
+        ComPtr<ID3D12CommandQueue> reader;
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> commands;
+        ComPtr<ID3D12Fence> reader_gate, read_done, bridge_done, producer_hold, producer_observed;
+        require(SUCCEEDED(device->CreateCommandQueue(&queue_description, IID_PPV_ARGS(&reader)))
+                    && SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))
+                    && SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+                                                           IID_PPV_ARGS(&commands)))
+                    && SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&reader_gate)))
+                    && SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&read_done)))
+                    && SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&bridge_done)))
+                    && SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&producer_observed)))
+                    && SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&producer_hold))),
+                "Independent DIRECT reader and controlled first-read fence");
+        HANDLE shared_producer = nullptr;
+        require(SUCCEEDED(device->CreateSharedHandle(producer_hold.Get(), nullptr, GENERIC_ALL, nullptr, &shared_producer)),
+                "D3D11 producer hold must be shared with D3D12");
+        const std::unique_ptr<void, decltype(&CloseHandle)> shared_producer_handle(shared_producer, &CloseHandle);
+        ComPtr<ID3D11Device5> fence_device11;
+        ComPtr<ID3D11DeviceContext4> fence_context11;
+        ComPtr<ID3D11Fence> producer_hold11;
+        require(SUCCEEDED(device11.As(&fence_device11)) && SUCCEEDED(context11.As(&fence_context11))
+                    && SUCCEEDED(fence_device11->OpenSharedFence(shared_producer_handle.get(), IID_PPV_ARGS(&producer_hold11))),
+                "The actual D3D11 producer queue must accept a test hold");
+        const std::unique_ptr<void, decltype(&CloseHandle)> read_event(CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle);
+        const std::unique_ptr<void, decltype(&CloseHandle)> bridge_event(CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle);
+        const std::unique_ptr<void, decltype(&CloseHandle)> producer_event(CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle);
+        require(read_event != nullptr && bridge_event != nullptr && producer_event != nullptr, "Managed DX11 queue events");
+        Observations samples;
+        samples.frames.resize(1);
+        auto& sample = samples.frames.front();
+        constexpr UINT pitch = (width * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
+        sample.footprint = {.Footprint = {.Format = description.Format, .Width = width, .Height = 1, .Depth = 1, .RowPitch = pitch}};
+        const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_READBACK};
+        const D3D12_RESOURCE_DESC bytes{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = pitch, .Height = 1,
+            .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        require(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bytes,
+                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&sample.pixels))), "Managed DX11 first-read readback");
+        peer.read_queue = reader.Get();
+        peer.read_commands = commands.Get();
+        peer.read_completed = read_done.Get();
+        peer.producer_observed = producer_observed.Get();
+        peer.read_gate = reader_gate.Get();
+        peer.samples = &samples;
+        peer.read_attempt = 1;
+        const auto release_reader = [&](ID3D12Fence* gate) {
+          producer_hold->Signal(1);
+          gate->Signal(1);
+          if (samples.count > 0 && SUCCEEDED(read_done->SetEventOnCompletion(1, read_event.get()))) {
+            WaitForSingleObject(read_event.get(), 4000);
+          }
+          frontend.Reset();
+        };
+        const std::unique_ptr<ID3D12Fence, decltype(release_reader)> unblock(reader_gate.Get(), release_reader);
+
+        peer.next_present = DXGI_ERROR_WAS_STILL_DRAWING;
+        require(SUCCEEDED(fence_context11->Wait(producer_hold11.Get(), 1)), "Hold the actual D3D11 write before first source");
+        render({1.f, 0.f, 0.f, 1.f});
+        require(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING
+                    && peer.prepared == 1 && peer.selects == 1 && peer.receiver_access.get_buffer_calls == 0,
+                "FG route must prepare the closed source without fetching a host backbuffer");
+        const auto first_image = peer.input.complete_base;
+        require(first_image != nullptr && peer.input.final_color == first_image
+                    && peer.input.color_state == D3D12_RESOURCE_STATE_COMMON
+                    && peer.input.producer_fence != nullptr && peer.input.producer_value != 0,
+                "Closed source must carry its producer dependency to the other queue");
+        require(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == S_OK && peer.prepared == 1
+                    && peer.selects == 1 && peer.input.source_sequence == 1 && samples.count == 1 && read_done->GetCompletedValue() == 0,
+                "Same-source Present retry must issue its deferred read once and preserve the pending borrow");
+        require(SUCCEEDED(producer_observed->SetEventOnCompletion(1, producer_event.get()))
+                    && WaitForSingleObject(producer_event.get(), 75) == WAIT_TIMEOUT
+                    && peer.input.producer_fence->GetCompletedValue() < peer.input.producer_value,
+                "The other queue cannot reach the first read while the actual D3D11 producer is held");
+        require(SUCCEEDED(producer_hold->Signal(1)) && WaitForSingleObject(producer_event.get(), 4000) == WAIT_OBJECT_0
+                    && read_done->GetCompletedValue() == 0,
+                "Releasing the producer must allow the independent reader to reach its own hold");
+
+        render({0.f, 1.f, 0.f, 1.f});
+        require(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == S_OK && peer.input.complete_base != first_image,
+                "The next source may use a different slot while the previous first read is held");
+        require(SUCCEEDED(queue->Signal(bridge_done.Get(), 1))
+                    && SUCCEEDED(bridge_done->SetEventOnCompletion(1, bridge_event.get()))
+                    && WaitForSingleObject(bridge_event.get(), 4000) == WAIT_OBJECT_0,
+                "Unrelated bridge progress must not depend on the old first read");
+
+        render({0.f, 0.f, 1.f, 1.f});
+        const auto third = frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+        require(third == S_OK || third == DXGI_ERROR_WAS_STILL_DRAWING, "A borrowed slot must be queued safely or return busy");
+        if (third == S_OK) {
+          require(peer.input.complete_base == first_image && peer.input.producer_fence != nullptr
+                      && peer.input.producer_value != 0 && peer.input.producer_fence->GetCompletedValue() < peer.input.producer_value,
+                  "Reuse of the first slot must remain behind its last reader");
+        }
+        require(SUCCEEDED(reader_gate->Signal(1)) && SUCCEEDED(read_done->SetEventOnCompletion(1, read_event.get()))
+                    && WaitForSingleObject(read_event.get(), 4000) == WAIT_OBJECT_0, "Deferred first read must retire after release");
+        const D3D12_RANGE read_range{0, 4}, written{};
+        void* pixel = nullptr;
+        require(sample.pixels->Map(0, &read_range, &pixel) == S_OK, "First source readback map");
+        const auto original_pixel = *static_cast<const std::array<uint8_t, 4>*>(pixel);
+        sample.pixels->Unmap(0, &written);
+        require(original_pixel == std::array<uint8_t, 4>{255, 0, 0, 255}, "Late reader must see the original red B");
+        if (third == DXGI_ERROR_WAS_STILL_DRAWING) {
+          require(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == S_OK,
+                  "Held slot must become reusable when the actual first read retires");
+        }
+        require(peer.read_completed->GetCompletedValue() == 1 && peer.physical->pending == 3 && peer.input.source_sequence == 3,
+                "All three source frames must be admitted once and in sequence");
+        std::cout << "DX11_MANAGED_FIRST_READ deferred_retry=1 held_producer=1 held_cross_queue_read=1 original_pixel=ff0000ff accepted=3\n";
+      };
+      if (managed_latency) {
+        run(waitable_flag);
+        run(0);
+        std::cout << "DX11_MANAGED_LATENCY_NO_FLAG PASS\n";
+        return 0;
+      }
+      run(0);
+      return 0;
+    }
     const bool complete_base_with_ui = gui_mode == L"--dx11-hdr-gui-base-ui" || gui_mode == L"--dx11-bgra-gui-base-ui";
     if (complete_base_with_ui || gui_mode == L"--dx11-hdr-gui-pack" || gui_mode == L"--dx11-bgra-gui-pack") {
       constexpr UINT width = 64, height = 96;
