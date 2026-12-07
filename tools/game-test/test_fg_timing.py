@@ -90,6 +90,33 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(result["interval_end_enabled"], [1])
         self.assertNotIn("all_complete_intervals_enabled", result)
 
+    def test_display_window_requires_present_and_display_in_same_phase(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory(prefix="fg-timing-display-", dir=root / "tmp") as name:
+            path = Path(name) / "display.csv"
+            path.write_text(
+                "ProcessID,QPCTime,SwapChainAddress,Dropped,msUntilDisplayed,msInPresentAPI,PresentMode\n"
+                "12,900000,0x1,0,20,0.1,Independent Flip\n"
+                "12,1000000,0x1,0,5,0.1,Independent Flip\n"
+                "12,1050000,0x1,0,10,0.1,Independent Flip\n"
+                "12,1100000,0x1,0,5,0.1,Independent Flip\n"
+                "12,1200000,0x1,1,10,0.1,Independent Flip\n"
+                "12,1300000,0x1,0,21,0.1,Independent Flip\n"
+                "12,1400000,0x1,0,10,0.1,Independent Flip\n"
+                "12,1100000,0x2,0,5,0.1,Composed Flip\n"
+                "99,1100000,0x1,0,7,0.1,Independent Flip\n", encoding="utf-8")
+            first = dict(start=dict(ns=100_000_000), end=dict(ns=150_000_000))
+            result = timing.display_metrics(path, first, 10_000_000, 12)
+            self.assertEqual(result["0x1"]["present_events"], 6)
+            self.assertEqual(result["0x1"]["displayed_events_outside_phase"], 2)
+            self.assertEqual(result["0x1"]["displayed_event_timestamps"], 2)
+            self.assertEqual(result["0x1"]["displayed_event_interval_ms"]["p99"], 10)
+            self.assertEqual(result["0x2"]["displayed_events_outside_phase"], 0)
+            self.assertEqual(result["0x2"]["displayed_event_timestamps"], 1)
+            self.assertIsNone(result["0x2"]["displayed_event_fps"])
+            later = dict(start=dict(ns=150_000_000), end=dict(ns=200_000_000))
+            self.assertEqual(timing.display_metrics(path, later, 10_000_000, 12), {})
+
     def test_documented_status_receipt_runs_through_cli_and_checks_pid(self):
         root = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory(prefix="fg-timing-", dir=root / "tmp") as name:

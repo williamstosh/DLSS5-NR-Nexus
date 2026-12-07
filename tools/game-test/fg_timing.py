@@ -285,25 +285,43 @@ def sdk_metrics(phase):
 
 
 def display_metrics(path, phase, frequency, pid):
+    window_start = phase["start"]["ns"] * frequency
+    window_end = phase["end"]["ns"] * frequency
+
+    def in_window(qpc):
+        return window_start <= qpc * 1_000_000_000 < window_end
+
     groups = defaultdict(list)
     with Path(path).open(encoding="utf-8-sig", newline="") as stream:
         for row in csv.DictReader(stream):
             if int(row["ProcessID"]) != pid:
                 continue
             qpc = int(row["QPCTime"])
-            if not (phase["start"]["ns"] * frequency <= qpc * 1_000_000_000 < phase["end"]["ns"] * frequency):
-                continue
-            groups[row["SwapChainAddress"]].append(row)
+            if in_window(qpc):
+                groups[row["SwapChainAddress"]].append((qpc, row))
     result = {}
     for swapchain, rows in groups.items():
-        displayed = sorted({int(row["QPCTime"]) + round(float(row["msUntilDisplayed"]) * frequency / 1000)
-                            for row in rows if row["Dropped"] == "0" and float(row["msUntilDisplayed"]) > 0})
+        # A queued frame from one layout may reach the display after the next
+        # starts. Keep only events whose present and display share the window.
+        displayed = set()
+        outside_phase = 0
+        for qpc, row in rows:
+            until_display_ms = float(row["msUntilDisplayed"])
+            if row["Dropped"] != "0" or not until_display_ms > 0:
+                continue
+            display_qpc = qpc + round(until_display_ms * frequency / 1000)
+            if in_window(display_qpc):
+                displayed.add(display_qpc)
+            else:
+                outside_phase += 1
+        displayed = sorted(displayed)
         intervals = [(b - a) * 1000 / frequency for a, b in zip(displayed, displayed[1:])]
         result[swapchain] = dict(present_events=len(rows), displayed_event_timestamps=len(displayed),
-            present_api_ms=describe([float(row["msInPresentAPI"]) for row in rows]),
+            displayed_events_outside_phase=outside_phase,
+            present_api_ms=describe([float(row["msInPresentAPI"]) for _, row in rows]),
             displayed_event_interval_ms=describe(intervals),
             displayed_event_fps=(1000 / mean(intervals) if intervals else None),
-            modes=sorted({row["PresentMode"] for row in rows}), generated_frame_identity="unknown")
+            modes=sorted({row["PresentMode"] for _, row in rows}), generated_frame_identity="unknown")
     return result
 
 

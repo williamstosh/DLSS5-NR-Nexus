@@ -171,7 +171,7 @@ native颜色记录包含Backbuffer、HUDLess、UI及UIAlpha的身份。XeFG区�
 这些CPU观察不包含GPU完成或像素交接结论，首个SR帧之前的Tag前缀也未覆盖。源／FG环境代次变化会停止观察；缺少返回或未读到颜色角色时保留缺口，不根据临近时刻关联来源。
 离线关联使用 `python tools/game-test/fg_timing.py --trace trace.json --observation observation.json --output timing.json`。
 `observation.json` 保存 `Client.fg_execution_observation('status')` 的完整 JSON 回执，包含 `state.pid` 和 `state.edit_reuse.fg_observation`。工具核对进程身份后关联提交；溢出、缺字段和无法唯一关联的结果保留为未知。SDK 区间末次启用状态与完整区间的状态覆盖分别记录，缺状态样本时不估算整窗 SDK 帧率或倍率。
-`--cadence cadence.json` 接收同一 PID 的分窗记录：`phases` 每项包含 `name`、`start.ns`、`end.ns` 和 `sdk_intervals` 原日志行；相邻成功 SR 的 GPU 成本另由 `--benchmark` 读取。配合 `--service present-service.json` 时，分窗文件还须保留 `service_export.name`（原始 `control-mask-<pid>-<stamp>-<capture>.json` 文件名）及 `service_export.sha256`，工具先核对来源与内容再统计私有服务。与分窗文件同目录的 `<name>-display.csv` 可提供 PresentMon 显示事件；这些事件不标识逐张生成帧或物理扫描。
+`--cadence cadence.json` 接收同一 PID 的分窗记录：`phases` 每项包含 `name`、`start.ns`、`end.ns` 和 `sdk_intervals` 原日志行；相邻成功 SR 的 GPU 成本另由 `--benchmark` 读取。配合 `--service present-service.json` 时，分窗文件还须保留 `service_export.name`（原始 `control-mask-<pid>-<stamp>-<capture>.json` 文件名）及 `service_export.sha256`，工具先核对来源与内容再统计私有服务。与分窗文件同目录的 `<name>-display.csv` 可提供 PresentMon 显示事件；工具按同一 PID 及各交换链分组，显示间隔只使用 Present 与重建 displayed 时间都落在同一 QPC 窗的事件；`displayed_events_outside_phase` 单列排除的跨阶段事件。显示事件不标识逐张生成帧或物理扫描。
 开始计时前先核对目标阶段的实际 NR 接受计数持续增长；x2 窗还须有实际刷新和复用增量。设置已应用的窗口可能仍在等待运行时切换，只有 SR 旁路的样本不纳入该阶段的 NR 性能对照。跨阶段对照先停止并导出前一份 benchmark；每份最多 16 个阶段标记（含初始 `unmarked`），转镜与静止窗口分批保存。
 原受保护 `run-fg-acceptance.ps1` 入口的 `-XeFgGpuCapture` 可配合单 Pass A、Upscaled／Present 和 `-CaptureScript` 采集同场对照；四个 GPU 诊断键由安装事务备份并恢复。已安装 XeFGUnlock 时，`-XeFgExtensionLogging` 只打开该扩展的日志，配置也纳入同一事务，保留原倍率和节奏设置。记录启用配置与实际分支回执时仍须分开判断。
 
