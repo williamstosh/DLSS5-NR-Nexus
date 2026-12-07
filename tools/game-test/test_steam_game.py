@@ -62,6 +62,17 @@ class SteamLaunchTests(unittest.TestCase):
                              dict(pid=42, created=101, path=exe, hwnd=0, termination_authorized=True))
 
 
+    def test_steam_uri_must_prove_request_ownership_before_live_launch(self):
+        with (
+            patch.object(sys, "argv", ["steam_game", "--game", "bridge-curse-dx12"]),
+            patch.object(steam_game, "verify_write_scope") as verify,
+            patch("sys.stderr"),
+            self.assertRaises(SystemExit) as blocked,
+        ):
+            steam_game.main()
+        self.assertEqual(blocked.exception.code, 2)
+        verify.assert_not_called()
+
     def test_expired_launch_still_checks_for_late_owned_child(self):
         with project_temporary_directory() as temporary:
             out = Path(temporary)

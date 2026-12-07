@@ -363,6 +363,8 @@ def main():
         parser.error("Controller options are only used in the Dead City scene")
     if args.controller_path and args.input_mode == "keyboard":
         parser.error("--controller-path requires controller or auto input")
+    if not args.preflight and PROFILES[args.game].get("steam_uri"):
+        parser.error("Steam URI entry is preflight-only until launch-request ownership can be verified")
     verify_write_scope(args.output_root)
     context = normal_process.require_normal_context()
     if args.preflight:
