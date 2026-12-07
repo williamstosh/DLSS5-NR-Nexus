@@ -117,8 +117,8 @@ void CheckGpu(Gpu& gpu, Pipeline& pipe, const Constants& c) {
   if (!static_motion) {
     for (UINT y = 0; y < guide_height; ++y) {
       for (UINT x = 0; x < guide_width; ++x) {
-        vectors[y * guide_width + x] = {XMConvertFloatToHalf(x < 13 ? -3.f : 2.f),
-                                        XMConvertFloatToHalf(y < 9 ? 1.5f : -2.5f)};
+        vectors[y * guide_width + x] = {XMConvertFloatToHalf(.25f * x - 3.5f),
+                                        XMConvertFloatToHalf(2.25f - .25f * y)};
       }
     }
   }
@@ -174,7 +174,7 @@ void CheckGpu(Gpu& gpu, Pipeline& pipe, const Constants& c) {
   const auto result_bytes = gpu.ReadTexture(result_copy);
   const auto proxy_bytes = gpu.ReadTexture(proxy_copy);
   const auto edited_bytes = gpu.ReadTexture(edited_copy);
-  uint32_t outside_history = 0;
+  uint32_t outside_history = 0, distinguishes_guide_views = 0;
   for (UINT y = 0; y < work_height; ++y) {
     for (UINT x = 0; x < work_width; ++x) {
       const size_t i = static_cast<size_t>(y) * work_width + x;
@@ -197,6 +197,12 @@ void CheckGpu(Gpu& gpu, Pipeline& pipe, const Constants& c) {
       const float actual_py = py + XMConvertHalfToFloat(actual[1]) / work_height;
       Check(std::abs(actual_px - previous_x) < 0.0003f && std::abs(actual_py - previous_y) < 0.0003f,
             "sampled current and previous positions match analytic motion endpoints");
+      const auto wrong = vectors[gy * guide_width + gx];
+      const float wrong_x = layout::MapToWork(u + XMConvertHalfToFloat(wrong[0]) * c.motion_to_uv[0]
+          + c.temporal_jitter_delta[0], c.prev_x);
+      const float wrong_y = layout::MapToWork(v + XMConvertHalfToFloat(wrong[1]) * c.motion_to_uv[1]
+          + c.temporal_jitter_delta[1], c.prev_y);
+      distinguishes_guide_views += std::abs(actual_px - wrong_x) >= .0003f || std::abs(actual_py - wrong_y) >= .0003f;
       if (previous_x < -0.001f || previous_x > 1.001f || previous_y < -0.001f || previous_y > 1.001f) {
         Check(actual_px < 0.0f || actual_px > 1.0f || actual_py < 0.0f || actual_py > 1.0f,
               "invalid previous endpoints not clamped into visible history");
@@ -242,9 +248,11 @@ void CheckGpu(Gpu& gpu, Pipeline& pipe, const Constants& c) {
     }
   }
   Check(edited_pixels > width && (c.feather_uv[0] == 0.f || feather_pixels > 0), "non-trivial edit and feather are exercised");
+  Check(static_motion || distinguishes_guide_views > work_width * work_height / 2,
+        "negative control rejects substituting the depth view for the motion view");
   std::cout << "PASS warp round_trip pixels=" << work_width * work_height
             << " out_of_bounds=" << outside_history << " visible_edit=" << edited_pixels
-            << " feather_pixels=" << feather_pixels << '\n';
+            << " feather_pixels=" << feather_pixels << " wrong_motion_view_rejected=" << distinguishes_guide_views << '\n';
 }
 }  // namespace
 
