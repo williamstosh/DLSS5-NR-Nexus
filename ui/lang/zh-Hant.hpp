@@ -2441,7 +2441,7 @@ inline constexpr Translation kZhHant[] = {
     {"RGB values range from 0 to 1. Solid RGB, black rectangle and Depth-far use them; Depth-far changes red only.", "RGB 值範圍為 0–1。純色 RGB、黑色矩形和遠景深度模式會使用這些值；遠景深度只改變紅色通道。"},
     {"Normalized game depth from 0 to 1. Near must remain lower than Far.", "遊戲正規化深度範圍為 0–1，近景閾值必須小於遠景閾值。"},
     {"Foveated NR (experimental)", "空間分區 NR（實驗性）"},
-    {"Sample the center more densely within the selected working resolution. For compatible single-pass DX12 SDR after upscaling with native motion and depth.", "在所選工作解析度下，給畫面中心分配更密的取樣。適用於有原生動作向量與深度的相容 DX12 SDR 超解析後單 Pass。"},
+    {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible single-pass DX12 SDR Upscaled path with native motion and depth. Otherwise, NR uses the regular layout.", "在所選工作解析度下，給畫面中心分配更密的取樣。上採樣需選「經典」，並使用有原生動作向量與深度的 DX12 SDR 超解析後單 Pass。不符條件時，沿用一般配置。"},
     {"Adaptive resolution", "自適應解析度"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "自動調整 NR 工作解析度，盡量達到包含生成影格的目標輸出影格率。手動解析度作為上限，無需額外程式。"},
     {"Target output FPS", "目標輸出影格率"},

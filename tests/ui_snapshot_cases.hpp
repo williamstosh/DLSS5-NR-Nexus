@@ -954,13 +954,22 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto foveated_scope = ImHashStr(runtime::kSetFoveatedEnabled.key, 0, table_scope);
       const auto foveated_switch = ImHashStr("##value", 0, foveated_scope);
       check(items.contains(foveated_switch), "foveated request switch is drawn alongside adaptive resolution");
+      const auto foveated_pos = items.at(foveated_switch).rect.GetCenter();
+      io.AddMousePosEvent(foveated_pos.x, foveated_pos.y);
+      for (int tick = 0; tick < 40; ++tick) frame();
+      check(std::ranges::any_of(tooltip_text, [&](const std::string& line) {
+        return line.find(ui::Tr("Classic")) != std::string::npos
+            && line.find(scenario.language == 14 ? "常规布局" : "regular layout") != std::string::npos;
+      }), "hover names the Classic requirement and the regular-layout fallback");
+      const auto original_upsample = runtime::look_upsample.load();
       const auto original = profile::Snapshot();
       check(!runtime::nr_foveated_enabled.load(), "foveated request starts off");
       click(items.at(foveated_switch));
       bool persisted_foveated = false;
       reshade::get_config_value(nullptr, runtime::kConfigSection, runtime::kSetFoveatedEnabled.key, persisted_foveated);
-      check(runtime::nr_foveated_enabled.load() && persisted_foveated && profile::Snapshot() == original,
-            "enabling foveated NR preserves the global resolution and adaptive profile");
+      check(runtime::nr_foveated_enabled.load() && persisted_foveated && profile::Snapshot() == original
+                && runtime::look_upsample.load() == original_upsample,
+            "enabling foveated NR preserves upsampling, global resolution and adaptive profile");
       click(items.at(foveated_switch));
       reshade::get_config_value(nullptr, runtime::kConfigSection, runtime::kSetFoveatedEnabled.key, persisted_foveated);
       check(!runtime::nr_foveated_enabled.load() && !persisted_foveated && profile::Snapshot() == original,

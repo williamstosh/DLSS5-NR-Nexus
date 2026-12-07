@@ -2440,7 +2440,7 @@ inline constexpr Translation kTh[] = {
     {"RGB values range from 0 to 1. Solid RGB, black rectangle and Depth-far use them; Depth-far changes red only.", "ค่า RGB อยู่ระหว่าง 0 ถึง 1 โหมด RGB สีเดียว สี่เหลี่ยมสีดำ และระยะชัดลึกไกลใช้ค่านี้ โดยโหมดระยะชัดลึกไกลเปลี่ยนเฉพาะสีแดง"},
     {"Normalized game depth from 0 to 1. Near must remain lower than Far.", "ค่าความลึกของเกมที่ปรับมาตรฐานแล้วอยู่ระหว่าง 0 ถึง 1 ค่าใกล้ต้องน้อยกว่าค่าไกล"},
     {"Foveated NR (experimental)", "NR เน้นกลางภาพ (ทดลอง)"},
-    {"Sample the center more densely within the selected working resolution. For compatible single-pass DX12 SDR after upscaling with native motion and depth.", "เพิ่มความหนาแน่นของการสุ่มตัวอย่างตรงกลางภายในความละเอียดที่เลือก ใช้กับ DX12 SDR ที่รองรับการประมวลผลหนึ่งรอบหลังอัปสเกล และมีข้อมูลการเคลื่อนไหวกับความลึกจากเกม"},
+    {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible single-pass DX12 SDR Upscaled path with native motion and depth. Otherwise, NR uses the regular layout.", "เพิ่มความหนาแน่นของการสุ่มตัวอย่างตรงกลางภายในความละเอียดที่เลือก ต้องใช้อัปแซมปลิงแบบคลาสสิกและ DX12 SDR ที่รองรับการประมวลผลหนึ่งรอบหลังอัปสเกล พร้อมข้อมูลการเคลื่อนไหวกับความลึกจากเกม หากไม่ตรงเงื่อนไข NR จะใช้รูปแบบปกติ"},
     {"Adaptive resolution", "ความละเอียดแบบปรับอัตโนมัติ"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "ปรับความละเอียดการทำงานของ NR เพื่อเข้าใกล้ FPS เอาต์พุตเป้าหมาย รวมเฟรมที่สร้างขึ้น โดยใช้ความละเอียดที่ตั้งเองเป็นเพดาน ไม่ต้องใช้โปรแกรมเพิ่มเติม"},
     {"Target output FPS", "FPS เอาต์พุตเป้าหมาย"},
