@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx')]
+    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -59,6 +59,7 @@ $sources = [ordered]@{
     'control-mask-execution'='control_mask_execution_tests'
     'vulkan-control-mask'='vulkan_control_mask_tests'
     'vulkan-look-accumulation'='vulkan_look_accumulation_tests'
+    'foveated-nr'='foveated_nr_tests'
     'fg-xefg'='fg_xefg_tests'; 'fg-native'='fg_native_tests'
     'look-motion-ring'='look_motion_ring_tests'
     lifecycle='fg_lifecycle_tests'; 'bridge-motion'='d3d11_bridge_motion_tests'
@@ -246,6 +247,7 @@ foreach ($item in $Suite) {
         $arguments += "/I$HostRoot/external/reshade/include"
     }
     $link = $libraries
+    if ($item -eq 'foveated-nr') { $link = @('d3d12.lib','dxgi.lib','d3dcompiler.lib') }
     if ($item -eq 'vulkan-look-accumulation') {
         $arguments += "/I$ShaderIncludeDirectory"
         $link = @('d3d12.lib','dxgi.lib')
@@ -321,6 +323,9 @@ foreach ($item in $Suite) {
     if ($explicitMode) { $executableHash = (Get-FileHash -LiteralPath $exe).Hash }
     $dependencyFile = Join-Path $directory 'dependencies.json'
     $inputPaths = @((Join-Path $testRoot "$name.cpp"), $PSCommandPath)
+    if ($item -eq 'foveated-nr') {
+        $inputPaths += @('shaders/foveated_nr_probe.hlsl','shaders/foveated_nr_math.hlsli') | ForEach-Object { Join-Path $SourceRoot $_ }
+    }
     if ($item -eq 'host-gui-dx12' -and $HostGuiShaderDirectory) {
         $HostGuiShaderDirectory = (Resolve-Path -LiteralPath $HostGuiShaderDirectory).Path
         $inputPaths += @('imgui_vs_4_0.cso','imgui_ps_4_0.cso') | ForEach-Object {
@@ -623,6 +628,8 @@ foreach ($item in $Suite) {
             Invoke-TestProcess $exe $directory 'test' @('--cpu')
         } elseif ($item -eq 'temporal-opti-ffx') {
             Invoke-TestProcess $exe $directory 'test' @($providerFixture)
+        } elseif ($item -eq 'foveated-nr') {
+            Invoke-TestProcess $exe $directory 'geometry-warp' @(('"' + (Join-Path $SourceRoot 'shaders/foveated_nr_probe.hlsl') + '"'))
         } elseif ($item -eq 'standalone-depth-dx11') {
             $depthShader = Join-Path $SourceRoot 'shaders/bridge_depth.cs_5_0.hlsl'
             Invoke-TestProcess $exe $directory 'test' @($depthShader, (Join-Path $SourceRoot 'shaders/bridge_motion.cs_5_0.hlsl'))

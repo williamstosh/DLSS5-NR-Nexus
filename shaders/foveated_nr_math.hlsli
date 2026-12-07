@@ -1,0 +1,95 @@
+#ifndef NR_NEXUS_FOVEATED_NR_MATH_HLSLI
+#define NR_NEXUS_FOVEATED_NR_MATH_HLSLI
+
+#ifdef __cplusplus
+#include <cmath>
+namespace renodx::addons::dlss5::foveated_nr {
+using std::abs;
+using std::sqrt;
+#define NR_FOVEATED_INLINE inline
+#else
+#define NR_FOVEATED_INLINE
+#endif
+
+// The normalized source interval is mapped to [0, 1] on the work surface.
+// Density is continuous at both shoulders; the inverse needs only one sqrt.
+struct FoveatedAxis {
+  float focus;
+  float core_half;
+  float shoulder;
+  float outer_density;
+  float support_begin;
+  float support_end;
+  float weighted_begin;
+  float weighted_extent;
+};
+
+NR_FOVEATED_INLINE float IntegrateDensity(float offset, FoveatedAxis axis) {
+  const float radius = abs(offset);
+  const float shoulder_end = axis.core_half + axis.shoulder;
+  const float drop = 1.0f - axis.outer_density;
+  float integral;
+  if (radius <= axis.core_half) {
+    integral = radius;
+  } else if (radius < shoulder_end) {
+    const float t = radius - axis.core_half;
+    integral = axis.core_half + t * (1.0f - 0.5f * drop * t / axis.shoulder);
+  } else {
+    integral = axis.core_half + axis.shoulder * (1.0f - 0.5f * drop)
+        + (radius - shoulder_end) * axis.outer_density;
+  }
+  return offset < 0.0f ? -integral : integral;
+}
+
+NR_FOVEATED_INLINE float MapToWork(float source, FoveatedAxis axis) {
+  float work = (source - axis.support_begin) / (axis.support_end - axis.support_begin);
+  if (axis.outer_density != 1.0f) {
+    work = (IntegrateDensity(source - axis.focus, axis) - axis.weighted_begin) / axis.weighted_extent;
+  }
+  return work;
+}
+
+NR_FOVEATED_INLINE float MapToSource(float work, FoveatedAxis axis) {
+  float source = axis.support_begin + work * (axis.support_end - axis.support_begin);
+  if (axis.outer_density != 1.0f) {
+    const float integral = axis.weighted_begin + work * axis.weighted_extent;
+    const float radius = abs(integral);
+    const float drop = 1.0f - axis.outer_density;
+    const float shoulder_integral = axis.core_half + axis.shoulder * (1.0f - 0.5f * drop);
+    float offset;
+    if (radius <= axis.core_half) {
+      offset = radius;
+    } else if (radius < shoulder_integral) {
+      const float d = radius - axis.core_half;
+      // Rationalized root avoids cancellation near the inner edge.
+      offset = axis.core_half + 2.0f * d / (1.0f + sqrt(1.0f - 2.0f * drop * d / axis.shoulder));
+    } else {
+      offset = axis.core_half + axis.shoulder + (radius - shoulder_integral) / axis.outer_density;
+    }
+    source = axis.focus + (integral < 0.0f ? -offset : offset);
+  }
+  return source;
+}
+
+#ifdef __cplusplus
+inline FoveatedAxis MakeAxis(float focus, float core_half, float shoulder, float outer_density,
+                             float support_begin = 0.0f, float support_end = 1.0f) {
+  FoveatedAxis axis{
+      .focus = focus,
+      .core_half = core_half,
+      .shoulder = shoulder,
+      .outer_density = outer_density,
+      .support_begin = support_begin,
+      .support_end = support_end,
+      .weighted_begin = 0.0f,
+      .weighted_extent = 0.0f,
+  };
+  axis.weighted_begin = IntegrateDensity(support_begin - focus, axis);
+  axis.weighted_extent = IntegrateDensity(support_end - focus, axis) - axis.weighted_begin;
+  return axis;
+}
+}  // namespace renodx::addons::dlss5::foveated_nr
+#endif
+
+#undef NR_FOVEATED_INLINE
+#endif
