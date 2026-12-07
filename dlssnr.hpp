@@ -19037,14 +19037,14 @@ inline bool RecordInline(
   }
   EndEditReuseGroupMotion(command_list, &edit_group);
 
-  // Write back the LAST EXECUTED pass's result: the full stack on a normal
-  // frame, or the already-matured partial stack when the loop above broke on
-  // a freshly created slot (frame-ahead maturation).  With executed == -1
-  // (pass 0 itself was just created) nothing ran and NO write-back happens:
-  // the game output still holds the game's own DLSS result, which is the
-  // correct flicker-free behavior for this frame.  A failed pass also keeps
-  // the write-back off - the failure path below retains the game output.
-  if (executed >= 0 && !NVSDK_NGX_FAILED(stack_failure) && !adaptive.preparing && !edit_reuse_delivery_failed) {
+  // The compact layout belongs to the whole pass group. A later model can
+  // still be warming on its own recording; keeping that work does not give
+  // the earlier layers ownership of the game color. Ordinary stacks retain
+  // their existing partial writeback during frame-ahead maturation.
+  const bool spatial_group_incomplete = spatial_active && executed + 1 != static_cast<int32_t>(requested_stack);
+  const bool write_stack = executed >= 0 && !spatial_group_incomplete && !NVSDK_NGX_FAILED(stack_failure)
+      && !adaptive.preparing && !edit_reuse_delivery_failed;
+  if (write_stack) {
     const auto copy_output = [&](ID3D12Resource* source, uint32_t x = 0, uint32_t y = 0) {
       submission::TrackUse(command_list, output, submission::UseKind::kOutputColor,
           {.resource = renodx::utils::directx::NativeIdentity(output), .subresource = 0,
@@ -19577,7 +19577,7 @@ inline bool RecordInline(
   if (same_stage_stack && group_anchor_ready && !edit_reused) {
     ++edit_reuse_refreshes;
   }
-  if (edit_reuse_delivery_failed && timers_active) {
+  if ((edit_reuse_delivery_failed || spatial_group_incomplete) && timers_active) {
     gpu_timers::MarkBypassed();
   }
 
@@ -19589,20 +19589,19 @@ inline bool RecordInline(
   if (capture_this_eval || capture_service_role) {
     SetPresentCaptureMeta(path_name, res, *present, look_chain.wanted, requested_stack,
                           frame_divisor, v6_pedestal_cap, v6_dark_gate, feature, look_chain.settings, frame,
-                          executed, executed >= 0 && !NVSDK_NGX_FAILED(stack_failure));
+                          executed, write_stack);
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (benchmark_frame != nullptr) {
     using sr_benchmark::Delivery;
-    benchmark_frame->nr_writeback_recorded = executed >= 0 && !NVSDK_NGX_FAILED(stack_failure)
-        && !adaptive.preparing && !edit_reuse_delivery_failed;
+    benchmark_frame->nr_writeback_recorded = write_stack;
     if (edit_write_revoked) {
       benchmark_frame->fallback_reason = "adaptive_write_permission_lost";
     } else if (edit_reuse_delivery_failed || benchmark_frame->original_selection_failed) {
       benchmark_frame->fallback_reason = (benchmark_frame->original_selection_failed ? "select_original_failed" : "reuse_apply_failed");
     } else if (NVSDK_NGX_FAILED(stack_failure)) {
       benchmark_frame->fallback_reason = "nr_evaluate_failed";
-    } else if (executed < 0 || adaptive.preparing) {
+    } else if (executed < 0 || spatial_group_incomplete || adaptive.preparing) {
       benchmark_frame->fallback_reason = "nr_prepare_or_passthrough";
     } else if (executed + 1 != static_cast<int32_t>(requested_stack)) {
       benchmark_frame->delivery = Delivery::kPartial;
@@ -19707,8 +19706,9 @@ inline bool RecordInline(
         .recording = submission::ObserveRecording(command_list),
         .delivery = (spatial_owned_delivery ? look_chain.delivery->receipt : nullptr)};
   }
-  if (executed < 0) {
-    // Fresh-slot maturation: NR did not run, the image passed through.
+  if (executed < 0 || spatial_group_incomplete) {
+    // A warming compact group can record private work, but the game color
+    // passed through. The caller still submits model preparation.
     publish_edit_monitor(EditReuseDelivery::ORIGINAL, EditReuseBlock::HISTORY);
     CountNrDecline(NrDeclineReason::kSlotWarmupMaturation);
     return true;

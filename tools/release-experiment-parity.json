@@ -94,6 +94,17 @@
           "expect": {
             "bridge-upscaled-spatial-delivery": "^(?<trace>PASS foveated-bridge-upscaled WARP\\+MOCK cap=64x43 model=45x30 handback=accepted missing-jitter=uniform)$"
           }
+        },
+        {
+          "suite": "bridge-motion",
+          "name": "foveated-upscaled-sdr-dual",
+          "log": "warp-foveated-upscaled-sdr-dual",
+          "existingTrace": true,
+          "receipt": "^PASS foveated-bridge-upscaled-sdr-dual WARP\\+MOCK cap=64x43 model=45x30 passes=2 handback=accepted missing-jitter=uniform$",
+          "scenarios": ["bridge-upscaled-sdr-dual-delivery"],
+          "expect": {
+            "bridge-upscaled-sdr-dual-delivery": "^(?<trace>PASS foveated-bridge-upscaled-sdr-dual WARP\\+MOCK cap=64x43 model=45x30 passes=2 handback=accepted missing-jitter=uniform)$"
+          }
         }
       ]
     },
