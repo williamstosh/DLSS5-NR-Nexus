@@ -1305,7 +1305,7 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
   addon::vk::native_wsi_queues.erase(context.queue);
 }
 
-void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false) {
+void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool foveated_monitor = false) {
   using namespace reshade::api;
   using renodx::addons::dlss5::NrDeclineReason;
   using renodx::addons::dlss5::RuntimeLock;
@@ -1546,6 +1546,13 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false) {
       get_families(context.physical, &family_count, nullptr);
       std::vector<VkQueueFamilyProperties> families(family_count);
       get_families(context.physical, &family_count, families.data());
+      queue_owner->dispatch.instance = context.instance;
+      queue_owner->dispatch.physical = context.physical;
+      queue_owner->dispatch.device = context.device;
+      queue_owner->dispatch.instance_proc = context.InstanceProc<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
+      queue_owner->dispatch.device_proc = context.InstanceProc<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
+      queue_owner->dispatch.game_queue = context.queue;
+      queue_owner->dispatch.queue_family = context.queue_family;
       const std::array queues{VkDeviceQueueCreateInfo{
           .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = context.queue_family,
           .queueCount = 1}};
@@ -1559,7 +1566,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false) {
       Check(addon::vk::BorrowedPrimaryQueue(context.device, submit_buffer) == context.queue, "own actual Vulkan fixture queue");
 
       addon::vk::real_barrier = context.DeviceProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
-      const auto frame = [&](bool spatial, bool one_time, float jitter_x) {
+      const auto frame = [&](bool spatial, bool one_time, float jitter_x, bool observe = false) {
         addon::nr_foveated_enabled = spatial;
         parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, jitter_x);
         begin_frame(one_time);
@@ -1581,9 +1588,28 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false) {
         addon::vk::HookedBarrier(context.command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, barriers.data());
         record_frame(&command_list, nullptr, true);
+        auto& timing = addon::vk::spatial_monitor;
+        if (observe) {
+          Check(timing.recording != nullptr && timing.pending.valid && timing.recording->latest.load() == 0,
+                "Vulkan F11 fixture recorded a sample before submitting");
+          timing.Poll(addon::SteadyNowNs());
+          Check(!timing.completed.valid, "recording alone did not publish Vulkan F11");
+        }
         SubmitAndWait(context);
         // The fixture owns the actual queue and reports only a proven submission.
         addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+        if (observe) {
+          Check(timing.recording->latest.load() != 0 && !timing.recording->recording_ended.load(),
+                "Vulkan F11 fixture accepted a real submit but did not retire the recording");
+          timing.Poll(addon::SteadyNowNs());
+          Check(!timing.completed.valid, "accepted and GPU-finished submit cannot publish before Vulkan recording retirement");
+          vk_test::Require(addon::vk::HookedResetCommandBuffer(context.command_buffer, 0),
+                           "retire measured Vulkan F11 recording");
+          Check(timing.recording->recording_ended.load(), "actual native Vulkan reset retired the measured recording");
+          timing.Poll(addon::SteadyNowNs());
+          Check(timing.recording == nullptr && timing.completed.valid && !timing.pending.valid,
+                "Vulkan F11 published its completed recording exactly once");
+        }
       };
       const auto compact = addon::FoveatedWorkSize({width, height});
       Check(compact.width < width && compact.height < height, "fixture can distinguish compact dimensions");
@@ -1625,6 +1651,35 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false) {
       verify(false, 1);
       frame(true, true, 0.25f);
       Check(mock.evaluates.empty() && unchanged_output(), "compact Vulkan create does not edit the warmup frame");
+      if (foveated_monitor) {
+        addon::monitor_requested = true;
+        frame(true, true, -0.25f, true);
+        verify(true, 1);
+        const auto& completed = addon::vk::spatial_monitor.completed;
+        const auto& pass = completed.passes[0];
+        const auto expected_layout = renodx::addons::dlss5::gpu_timers::SpatialLayout::CENTER;
+        Check(pass.spatial.layout == expected_layout && pass.spatial.global_width == width
+                  && pass.spatial.global_height == height && pass.width == mock.last_grid.width
+                  && pass.height == mock.last_grid.height
+                  && completed.identity.source_generation == feature.ngx.source_generation
+                  && completed.measured_ns >= completed.recorded_ns,
+              "Vulkan F11 exposes the completed compact model grid, unchanged global cap and actual source");
+        const bool timestamps = families.at(context.queue_family).timestampValidBits != 0;
+        if (timestamps) {
+          Check(completed.samples == 1 && completed.total_us > 0 && completed.eval_us <= completed.total_us
+                    && completed.eval_us == pass.eval_us && completed.total_us == pass.total_us,
+                "Vulkan F11 delivers real Evaluate and Total measurements on a timestamp-capable queue");
+        } else {
+          Check(completed.samples == 0 && completed.total_us == 0 && completed.eval_us == 0,
+                "Vulkan F11 retains completion without timings on a timestamp-incapable queue");
+        }
+        std::cout << "Vulkan F11: cap=" << width << 'x' << height << " model=" << pass.width << 'x' << pass.height
+                  << " timestamp_bits=" << families.at(context.queue_family).timestampValidBits
+                  << " eval_us=" << completed.eval_us << " total_us=" << completed.total_us << '\n';
+        cleanup();
+        std::cout << "PASS NATIVE_GPU+MOCK: Vulkan F11 spatial receipt submit=pending reset=confirmed physical-model=yes\n";
+        return;
+      }
       frame(true, true, -0.25f);
       verify(true, 1);
       frame(true, true, 0.25f);
@@ -1958,6 +2013,8 @@ int wmain(int argc, wchar_t** argv) {
       RunEvaluateRecovery(true);
     } else if (argc == 2 && std::wstring_view(argv[1]) == L"--foveated-upscaled") {
       RunEvaluateRecovery(false, true);
+    } else if (argc == 2 && std::wstring_view(argv[1]) == L"--foveated-upscaled-monitor") {
+      RunEvaluateRecovery(false, true, true);
     } else if (argc == 3 && std::wstring_view(argv[1]) == L"--present-guide-return-failure") {
       RunPresentGuideReturnFailure(argv[2]);
     } else if (argc > 1 && std::wstring(argv[1]) == L"--native-ngx") {

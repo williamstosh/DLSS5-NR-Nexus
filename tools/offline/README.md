@@ -253,6 +253,7 @@ identical=true，避免不可移植的 JSON Infinity。比较工具只测给定�
 `-Suite bridge-motion -BridgeCase sr` 核对 D3D11 RG16 直拷／RG32 转换后，经生产入口得到的运动 R/G/B/A；
 这些链路使用真实 GPU，NR 为 MOCK。`vulkan-control-mask` 核对 Vulkan Shader 的运动采样与深度重叠；
 `-Suite vulkan-control-mask -VulkanCase foveated-upscaled` 定向核对实际提交的小网格、辅图、原尺寸写回和可重放录制回退。
+`-Suite vulkan-control-mask -VulkanCase foveated-upscaled-monitor` 核对 F11 只在真实 Vulkan 提交并退役后发布实际模型尺寸和 GPU 时间；时间戳不受支持的队列仍只发布已交付的尺寸。
 `-VulkanNativeNgx` 另通过公开 SDK ProjectID provider 验证生产参数解析、非零偏移与 scale、
 深度重叠、OFF→ON→OFF、重放和 reset。两种原生入口都显式提供已有 SDK、ProjectID 与 Runtime，
 不回退到 snippet 身份桥；公开 provider 的失败须按实际 API 结果报告。
@@ -737,9 +738,9 @@ Feature18 Create／Evaluate 并发安全；结束后恢复环境变量。
 
 `-Suite bridge-motion -BridgeCase foveated-upscaled -SoftwareOnly` 验证 DX11 桥接超分后在两侧 WARP 设备上的同一来源：只有真实 D3D11 消费者收到紧凑结果才可发布布局与前帧证明。保留源 alpha；当当前 jitter 缺少一轴时实际送模回到常规网格，补全后重建紧凑历史。
 
-`-Suite fg-native -NativeCase foveated-nr-host-cost-native` 用真实 Feature 18 测量固定 67% 工作分辨率时，空间布局叠加后的 GPU 开销。提供 `-NativeNgxProjectIdPath`、`-NativeNgxSdkLibraryDirectory`、`-NativeNgxRuntimePath` 和 `-NativeNgxSrRuntimePath`；按原工具约定引用只读 SDK／Runtime。该用例采用确定性合成 SR 结果、原生导引和生产 NR 路径，检查每臂实际采用的尺寸、GPU 完成和历史发布。
 `-Suite fg-native -NativeCase foveated-native-prefg,foveated-xefg-prefg,present-stage-resolution -SoftwareOnly` 核对补帧消费者实际收到空间 NR 编辑的完整 SDR 画面，保留原 alpha 和原生引导域。原生 DLSS-G 核对同一基础帧的后续生成阶段不会再跑 NR；独立补帧核对真实生产 fence、帧身份和 GPU 模拟消费者的首读像素。SDK 与模型计算为替身。
 
+`-Suite fg-native -NativeCase foveated-nr-host-cost-native` 用真实 Feature 18 测量固定 67% 工作分辨率时，空间布局叠加后的 GPU 开销。提供 `-NativeNgxProjectIdPath`、`-NativeNgxSdkLibraryDirectory`、`-NativeNgxRuntimePath` 和 `-NativeNgxSrRuntimePath`；按原工具约定引用只读 SDK／Runtime。该用例采用确定性合成 SR 结果、原生导引和生产 NR 路径，检查每臂实际采用的尺寸、GPU 完成和历史发布。
 
 `-NativeCase foveated-nr-host-cost-v6-relative-native` 沿用同一套运行时和三臂计时方法，改用真实相对线性 FP16 V6／Feed v1 输入；另核对换用紧凑布局后的实际 HDR 模型合同、非恒等 RGB 写回和逐像素原 alpha。两项原生用例按输出目录分别保存同名 JSON。
 
