@@ -2,8 +2,11 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <thread>
@@ -130,6 +133,8 @@ struct Handoff {
   std::thread worker;
   std::atomic_bool ready{false};
   std::atomic<ReplacementPhase> replacement_phase{ReplacementPhase::COMPLETE};
+  std::mutex replacement_completion_mutex;
+  std::condition_variable replacement_completed;
   bool waiting_for_resize = false;
   xefg_swapchain_result_t result = XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
   bool reload_compatibility = false;
@@ -691,9 +696,12 @@ inline void StartReplacementLocked(Owner& owner, const sdk::Settings& requested,
       } catch (...) {
         handoff->result = XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
       }
-      handoff->ready.store(true, std::memory_order_release);
-      handoff->replacement_phase.store(ReplacementPhase::COMPLETE, std::memory_order_release);
-      handoff->replacement_phase.notify_all();
+      {
+        std::lock_guard completion(handoff->replacement_completion_mutex);
+        handoff->ready.store(true, std::memory_order_release);
+        handoff->replacement_phase.store(ReplacementPhase::COMPLETE, std::memory_order_release);
+      }
+      handoff->replacement_completed.notify_all();
     });
   } catch (...) {
     // B keeps the writer. A subsequent source can retry starting the worker.
@@ -1127,14 +1135,22 @@ inline HRESULT BeginResizeChecked(void* context, bool preserve_native = false,
           || handoff.replacement_phase.load(std::memory_order_acquire) != ReplacementPhase::INITIALIZING
           || !base->CanResizeHostBaseNow()) return busy();
 
-      // The candidate owns its factory and proxy during initialization.
-      // Exclude adoption while waiting, but release the owner lock for callbacks.
+      // The candidate owns its factory and proxy during initialization. Give
+      // setup a short window to finish without holding the owner lock.
+      constexpr auto initialization_budget = std::chrono::milliseconds(250);
+      const auto deadline = std::chrono::steady_clock::now() + initialization_budget;
       handoff.waiting_for_resize = true;
       lock.unlock();
-      handoff.replacement_phase.wait(ReplacementPhase::INITIALIZING, std::memory_order_acquire);
+      bool completed = false;
+      {
+        std::unique_lock completion(handoff.replacement_completion_mutex);
+        completed = handoff.replacement_completed.wait_until(completion, deadline, [&] {
+          return handoff.replacement_phase.load(std::memory_order_acquire) == ReplacementPhase::COMPLETE;
+        });
+      }
       lock.lock();
       handoff.waiting_for_resize = false;
-      if (!handoff.ready.load(std::memory_order_acquire) || !handoff.base_active || owner.window != nullptr
+      if (!completed || !handoff.ready.load(std::memory_order_acquire) || !handoff.base_active || owner.window != nullptr
           || handoff.base.Get() != base || !output->CanPresent(base) || !base->CanResizeHostBaseNow()) return busy();
     }
     // The checked DXGI route can leave the live layout and writer in place.

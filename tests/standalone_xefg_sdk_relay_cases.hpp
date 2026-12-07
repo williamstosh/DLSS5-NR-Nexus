@@ -342,7 +342,7 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
 }
 
 template <typename Check>
-void RunResizeDuringReplacementInitialization(const Check& check, bool fail_physical = false) {
+void RunResizeDuringReplacementInitialization(const Check& check, bool fail_physical = false, bool timeout_case = false) {
   namespace adapter = handoff::adapter;
   namespace backend = handoff::backend;
   using Mock = handoff::cases::Mock;
@@ -483,6 +483,108 @@ void RunResizeDuringReplacementInitialization(const Check& check, bool fail_phys
                    && old.fg_destroys == 1 && old.ll_destroys == 1 && !transition.ready.load()
                    && physical->CanPresent(timing->presenter),
                "old Close finished and only the real retained replacement initialization is still active")) return;
+
+  if (timeout_case) {
+    const auto previous_app_presents = owner.status.accepted_app_presents;
+    UINT initial_presents = 0;
+    UINT accepted_presents = 0;
+    if (!require(native_chain->GetLastPresentCount(&initial_presents) == S_OK
+                     && native_chain->Present(0, 0) == S_OK
+                     && native_chain->GetLastPresentCount(&accepted_presents) == S_OK
+                     && accepted_presents == initial_presents + 1,
+                 "native DXGI accepts a B before the outer application acknowledgement")) return;
+    // The previous SDK's application call returned busy after this physical B.
+    constexpr uint64_t epoch = 7;
+    constexpr uint64_t pending_source = 8;
+    const auto acceptance = std::make_shared<std::atomic_bool>(true);
+    transition.retry_base = {.source_sequence = pending_source, .physical_acceptance = acceptance, .color_version = 1};
+    owner.pending = true;
+    owner.retry_flags = 0;
+    owner.receipt = {.source_epoch = epoch, .source_sequence = pending_source, .color_version = 1};
+
+    std::atomic<HRESULT> timed_result{E_PENDING};
+    std::atomic<int64_t> elapsed_ms{0};
+    std::jthread resize([&] {
+      const auto start = std::chrono::steady_clock::now();
+      timed_result.store(begin());
+      elapsed_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+    });
+    const auto returned = WaitForSingleObject(resize.native_handle(), 1200);
+    const auto release_init = [&] {
+      observation.release.store(true);
+      observation.release.notify_all();
+    };
+    std::printf("resize-with-init-held wait=%#010lx begin=%#010lx elapsed=%lldms\n",
+                static_cast<unsigned long>(returned), static_cast<unsigned long>(timed_result.load()),
+                static_cast<long long>(elapsed_ms.load()));
+    if (!require(returned == WAIT_OBJECT_0 && timed_result == DXGI_ERROR_WAS_STILL_DRAWING
+                     && elapsed_ms >= 180 && !observation.release.load() && !transition.ready.load(),
+                 "explicit Resize times out itself while replacement initialization remains parked")) {
+      release_init();
+      if (WaitForSingleObject(resize.native_handle(), 4000) != WAIT_OBJECT_0) {
+        std::fflush(stderr);
+        TerminateProcess(GetCurrentProcess(), 3);
+      }
+      resize.join();
+      return;
+    }
+    resize.join();
+
+    DXGI_SWAP_CHAIN_DESC1 unchanged{};
+    check(native_chain->GetDesc1(&unchanged) == S_OK && unchanged.Width == description.Width
+              && unchanged.Height == description.Height && physical->Chain() == native_chain
+              && physical->CanPresent(timing->presenter) && transition.base_active && !transition.waiting_for_resize
+              && owner.pending && owner.retry_flags == 0 && owner.receipt.source_epoch == epoch
+              && owner.receipt.source_sequence == pending_source && transition.retry_base.physical_acceptance == acceptance,
+          "timeout preserves the old native layout and host writer, and leaves the exact B acknowledgement pending");
+
+    backend::WindowReceiptDx12 ack{};
+    const auto acknowledgement = adapter::Present(&owner, 0, 0, &ack);
+    UINT after_ack = 0;
+    const auto ack_count_status = native_chain->GetLastPresentCount(&after_ack);
+    std::printf("ack=%#010lx source=%llu native=%u/%u app=%llu(+%llu)\n",
+                static_cast<unsigned long>(acknowledgement), static_cast<unsigned long long>(ack.source_sequence),
+                accepted_presents, after_ack, static_cast<unsigned long long>(owner.status.accepted_app_presents),
+                static_cast<unsigned long long>(owner.status.accepted_app_presents - previous_app_presents));
+    check(acknowledgement == S_OK && ack.source_epoch == epoch && ack.source_sequence == pending_source
+              && ack_count_status == S_OK && after_ack == accepted_presents
+              && !owner.pending && transition.base_outputs == 0 && owner.status.accepted_app_presents == previous_app_presents + 1,
+          "retry acknowledges the accepted B exactly once without another native Present");
+
+    const backend::WindowFrameDx12 next{.source_epoch = epoch, .source_sequence = pending_source + 1, .color_version = 1};
+    backend::WindowReceiptDx12 fresh{};
+    const auto prepared = adapter::Prepare(&owner, &next, &fresh);
+    const auto write = adapter::Present(&owner, 0, 0, &fresh);
+    UINT last = 0;
+    const bool native_wrote_next = handoff::Await([&] {
+      return native_chain->GetLastPresentCount(&last) == S_OK && last == accepted_presents + 1;
+    });
+    std::printf("next=%#010lx source=%llu native=%u/%u app=%llu(+%llu)\n",
+                static_cast<unsigned long>(write), static_cast<unsigned long long>(fresh.source_sequence),
+                accepted_presents, last, static_cast<unsigned long long>(owner.status.accepted_app_presents),
+                static_cast<unsigned long long>(owner.status.accepted_app_presents - previous_app_presents));
+    check(prepared == backend::WindowResult::DISABLED && write == S_OK && native_wrote_next
+              && fresh.source_sequence == next.source_sequence && transition.base_outputs == 1
+              && owner.status.accepted_app_presents == previous_app_presents + 2 && !observation.reentered.load(),
+          "the following source reaches the same native chain before the initializer is released");
+
+    release_init();
+    if (!require(handoff::Await([&] { return observation.reentered.load() && transition.ready.load(); }),
+                 "the parked SDK callback and replacement worker finish after late release")) return;
+    if (!require(handoff::Await([&] { return timing->presenter->CanResizeHostBaseNow(); }),
+                 "the host's next output drains on the same native chain")) return;
+    const auto retry = begin();
+    const auto native = retry == S_OK
+        ? adapter::ResizeBuffers(&owner, description.BufferCount, 40, 40, description.Format, description.Flags) : retry;
+    const auto end = SUCCEEDED(native)
+        ? adapter::EndResize(&owner, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) : backend::WindowResult::FAILED;
+    DXGI_SWAP_CHAIN_DESC1 resized{};
+    check(retry == S_OK && native == S_OK && end == backend::WindowResult::READY
+              && native_chain->GetDesc1(&resized) == S_OK && resized.Width == 40 && resized.Height == 40
+              && physical->Chain() == native_chain && physical->CanPresent(timing->presenter),
+          "late completion lets a new explicit Resize change the same real native chain and retain the host writer");
+    return;
+  }
 
   check(adapter::BeginResizeChecked(&owner, true) == DXGI_ERROR_WAS_STILL_DRAWING,
         "automatic resize retains the worker-busy result");
@@ -666,6 +768,7 @@ void Run(const Check& check) {
   RunOwnedSources(check, true, S_OK);
   RunResizeDuringReplacementInitialization(check);
   RunResizeDuringReplacementInitialization(check, true);
+  RunResizeDuringReplacementInitialization(check, false, true);
   Fixture fixture;
   handoff::Fixture::active = &fixture;
   const DXGI_SWAP_CHAIN_DESC1 description{
