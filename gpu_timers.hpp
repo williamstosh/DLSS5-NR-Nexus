@@ -128,6 +128,16 @@ inline const char* StateText(SampleState state) {
   return "Not measured";
 }
 
+enum class SpatialLayout : uint8_t { NOT_REQUESTED, CENTER, PATH, GUIDES, RESOURCE, SIZE, RETRY };
+
+struct SpatialWork {
+  SpatialLayout layout = SpatialLayout::NOT_REQUESTED;
+  uint32_t global_width = 0;
+  uint32_t global_height = 0;
+
+  bool operator==(const SpatialWork&) const = default;
+};
+
 struct PassStats {
   uint32_t id = UINT32_MAX;  // Global pass id; timestamp slots are group-local.
   uint32_t model = 0;  // Resolved NGX creation request, not internal network proof.
@@ -143,6 +153,7 @@ struct PassStats {
   bool look_measured = false;
   SampleState state = SampleState::NOT_EXECUTED;
   bool edit_reused = false;
+  SpatialWork spatial;
 };
 
 struct Segment {
@@ -633,7 +644,7 @@ inline bool Publish(const Segment& s, bool log, const void* queue) {
     const auto& b = next.passes[pass];
     same_contract = a.id == b.id && a.model == b.model && a.width == b.width && a.height == b.height
         && a.output_width == b.output_width && a.output_height == b.output_height
-        && a.state == b.state && a.look_measured == b.look_measured;
+        && a.state == b.state && a.look_measured == b.look_measured && a.spatial == b.spatial;
   }
   for (uint32_t i = 0; i < window.count && same_contract; ++i) {
     same_contract = next.measured_ns >= window.samples[i].measured_ns
@@ -838,11 +849,11 @@ inline bool Begin(
 }
 
 inline void SetPass(uint32_t pass, uint32_t id, uint32_t model, uint32_t width,
-                    uint32_t height, uint32_t output_width, uint32_t output_height) {
+                    uint32_t height, uint32_t output_width, uint32_t output_height, SpatialWork spatial = {}) {
   if (!internal::current.active || pass >= kTimerMaxPasses) return;
   internal::segments[internal::current.idx].passes[pass] = PassStats{
       .id = id, .model = model, .width = width, .height = height,
-      .output_width = output_width, .output_height = output_height};
+      .output_width = output_width, .output_height = output_height, .spatial = spatial};
 }
 
 inline void Mark(ID3D12GraphicsCommandList* command_list, uint32_t slot) {

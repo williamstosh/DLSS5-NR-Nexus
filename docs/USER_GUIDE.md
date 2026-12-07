@@ -379,6 +379,8 @@ Every frame remains the default. When a usable Render/Upscaled or Pre-FG entry e
 
 Scale applies to width and height; 50% is about one quarter of the pixels. Render uses the available render region, Upscaled the DLSS output region and Present the presented frame. Follow input disables the slider while retaining its value. Read current actual size in settings and history in Diagnostics.
 
+**Foveated NR (experimental)**, in development builds after v0.9.2, uses more of the selected working resolution in the center and less at the edges. It can run with either a fixed scale or Adaptive resolution. It currently requires Classic upsampling, native DX12 with a single Upscaled pass in SDR, and native motion and depth. Otherwise, NR uses its regular layout. The F11 detail view shows the completed layout next to the actual model size.
+
 <a id="en-adaptive-resolution"></a>
 
 **Adaptive resolution**: Enable it in Core quality, then set **Target output FPS** and **Minimum relative scale**. Defaults are **60 FPS / 67%**, with ranges of **30–360 FPS / 33–100%**. The target includes generated frames. Each pass's manual resolution is its upper limit, and the minimum is relative to that limit. For example, a 2560×1440 upper limit at 67% gives approximately 1715×965, subject to existing stage limits. Drag the slider or enter an exact target, such as **116**, in the number box. While automatic sizing is on, working resolution and scale show read-only actual values; hover for the saved manual upper limit. Turning it off restores manual editing.
@@ -1050,6 +1052,8 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | Follow input／跟随输入 | 有效 Guide 与参考尺寸逐轴取较小值 | 缺少有效 Guide 时使用先前保存的比例；选择跟随不会改写该比例，也不会更改游戏 DLSS 模式。 |
 
 比例作用于宽高，50% 约四分之一像素。Render 基准为可用渲染区域，Upscaled 为 DLSS 输出区域，Present 为呈现帧。跟随输入时禁用比例滑条，保留其保存值。设置区显示已确认的实际尺寸，历史在诊断页。
+
+**空间分区 NR（实验性）**见于 v0.9.2 之后的开发版。它在所选工作分辨率内让中心采样更密、外围更疏，可与固定比例或自适应分辨率同时使用。目前需选择「经典」上采样，并使用带原生运动和深度的原生 DX12 SDR 超分后单 Pass。条件不符时，NR 沿用常规布局。F11 详细视图可在实际送模尺寸旁看到已完成帧所用的布局。
 
 <a id="zh-adaptive-resolution"></a>
 

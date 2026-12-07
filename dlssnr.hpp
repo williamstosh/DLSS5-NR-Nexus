@@ -16628,7 +16628,8 @@ inline bool RecordInline(
   foveated_nr::GuideConstants spatial_guides{};
   DXGI_FORMAT spatial_motion_format = DXGI_FORMAT_UNKNOWN;
   DXGI_FORMAT spatial_depth_format = DXGI_FORMAT_UNKNOWN;
-  const bool spatial_route = nr_foveated_enabled.load(std::memory_order_relaxed)
+  const bool spatial_requested = nr_foveated_enabled.load(std::memory_order_relaxed);
+  const bool spatial_route = spatial_requested
       && present == nullptr && bridge_source == nullptr && !prepare_models_only
       && execution_stage == stage_plan::Stage::UPSCALED && group.begin == 0 && requested_stack == 1
       && !plan.mixed && hdr_mode == 0 && !control_mask_requested && !look_mode.load()
@@ -16637,6 +16638,9 @@ inline bool RecordInline(
       && look_upsample.load() == look::kUpsampleClassic
       && !edit_reuse_enabled.load() && motion != nullptr && depth != nullptr
       && feature.source_generation != 0 && feature.sr_sequence != 0;
+  auto spatial_layout = (spatial_requested
+      ? (spatial_route ? gpu_timers::SpatialLayout::GUIDES : gpu_timers::SpatialLayout::PATH)
+      : gpu_timers::SpatialLayout::NOT_REQUESTED);
   bool spatial_history_ready = false;
   if (spatial_route && (spatial_jitter_uv = LookJitter(current))) {
     const auto readable_2d = [](const D3D12_RESOURCE_DESC& resource) {
@@ -16676,7 +16680,10 @@ inline bool RecordInline(
                              current.motion_scale_y * motion_scale_y_multiplier.load()},
           .current_jitter = spatial_jitter_uv,
           .previous_jitter = (spatial_history_ready ? std::optional(prior.jitter_uv) : spatial_jitter_uv)});
-      if (!mapping || !EnsureFoveatedSdrPipeline(device)) {
+      if (!mapping) {
+        spatial_jitter_uv.reset();
+      } else if (!EnsureFoveatedSdrPipeline(device)) {
+        spatial_layout = gpu_timers::SpatialLayout::RESOURCE;
         spatial_jitter_uv.reset();
       } else {
         spatial_guides = {
@@ -17135,9 +17142,14 @@ inline bool RecordInline(
       CommitNrResolution(feature, nr_input_width, nr_input_height, group.begin);
   const adaptive_resolution::Sizes::value_type global_size{.width = nr_input_width, .height = nr_input_height};
   const auto spatial_size = FoveatedWorkSize(global_size);
-  const bool spatial_active = spatial_jitter_uv.has_value() && spatial_size.width != 0 && spatial_size.height != 0
-      && (spatial_size.width < global_size.width || spatial_size.height < global_size.height)
-      && !SpatialRetryBlocked(feature, spatial_size.width, spatial_size.height);
+  const bool spatial_smaller = spatial_size.width != 0 && spatial_size.height != 0
+      && (spatial_size.width < global_size.width || spatial_size.height < global_size.height);
+  if (spatial_jitter_uv.has_value()) {
+    spatial_layout = (!spatial_smaller ? gpu_timers::SpatialLayout::SIZE
+        : SpatialRetryBlocked(feature, spatial_size.width, spatial_size.height)
+            ? gpu_timers::SpatialLayout::RETRY : gpu_timers::SpatialLayout::CENTER);
+  }
+  const bool spatial_active = spatial_layout == gpu_timers::SpatialLayout::CENTER;
   std::optional<uint32_t> spatial_create_flags;
   if (spatial_active) {
     nr_input_width = spatial_size.width;
@@ -18333,8 +18345,12 @@ inline bool RecordInline(
     }
 #endif
     if (timers_active) {
+      const auto spatial = (group.begin == 0 && pass == 0 && spatial_requested
+          ? gpu_timers::SpatialWork{.layout = spatial_layout,
+                .global_width = global_size.width, .global_height = global_size.height}
+          : gpu_timers::SpatialWork{});
       gpu_timers::SetPass(pass, group.begin + pass, feature.slots[pass].nr_preset,
-                          nr_input_width, nr_input_height, feature_out_width, feature_out_height);
+                         nr_input_width, nr_input_height, feature_out_width, feature_out_height, spatial);
       gpu_timers::Mark(
           command_list, gpu_timers::PassEncodeStart(pass));
     }
@@ -37612,7 +37628,7 @@ inline ReportDiagnosticsSnapshot CopyReportDiagnostics(const output_framerate::O
         const auto& b = proof.passes[pass];
         timed_current &= a.id == b.id && a.model == b.model && a.width == b.width && a.height == b.height
                          && a.output_width == b.output_width && a.output_height == b.output_height
-                         && a.state == b.state && a.look_measured == b.look_measured;
+                         && a.state == b.state && a.look_measured == b.look_measured && a.spatial == b.spatial;
       }
     }
     if (timed_current) {

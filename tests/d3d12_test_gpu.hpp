@@ -248,7 +248,8 @@ struct Gpu {
   }
   enum class SubmissionOwner : uint8_t { FIXTURE, NATIVE_HOOK };
 
-  void Submit(SubmissionOwner owner = SubmissionOwner::FIXTURE, void (*after_completion)() = nullptr) {
+  void Submit(SubmissionOwner owner = SubmissionOwner::FIXTURE, void (*after_completion)() = nullptr,
+              void (*prune_completed)() = nullptr) {
     Check(SUCCEEDED(list->Close()), "close");
     ID3D12CommandList* lists[]{list.Get()};
     // A hooked queue reserves its own exact receipt. Recording a second fixture
@@ -270,7 +271,11 @@ struct Gpu {
     Check(SUCCEEDED(allocator->Reset()), "allocator reset");
     Check(SUCCEEDED(list->Reset(allocator.Get(), nullptr)), "list reset");
     if (owner == SubmissionOwner::FIXTURE) submission::OnCommandListReset(list.Get());
-    submission::PruneCompletedGenerations();
+    if (prune_completed != nullptr) {
+      prune_completed();
+    } else {
+      submission::PruneCompletedGenerations();
+    }
     uploads.clear();
     retained_resources.clear();
   }

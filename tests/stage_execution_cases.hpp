@@ -194,6 +194,7 @@ int RunFoveatedStage() {
     native::nr_follow_input_res.store(false);
     native::nr_resolution_scale.store(.67f);
     native::nr_adaptive_enabled.store(false);
+    native::gpu_timers_enabled.store(true);
     native::edit_reuse_enabled.store(false);
     native::control_mask_enabled.store(false);
     native::codec_mode.store(0u);  // Known SDR transport in the matching stage fixture.
@@ -310,6 +311,7 @@ int RunFoveatedStage() {
       uint32_t steady = 0;
       for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 18 && steady < 2; ++attempt) {
         evaluations.clear();
+        const auto completed_before = addon::gpu_timers::completed_stats[1].sequence;
         // This fixture stands in for the SDK's per-frame SR evaluate, while
         // ProcessInline still owns all real NR decisions and recording.
         if (auto feature = native::features.find(source_handle); feature != native::features.end()) {
@@ -333,8 +335,12 @@ int RunFoveatedStage() {
         const auto staged_look = native::pending_look_deliveries.size();
         // Only the production D3D12 hooks can issue a native-forward receipt.
         // Poll it after the real queue fence, while this recording still owns it.
-        gpu.Submit(Gpu::SubmissionOwner::NATIVE_HOOK, native::PollBorrowedLookDeliveries);
+        gpu.Submit(Gpu::SubmissionOwner::NATIVE_HOOK, native::PollBorrowedLookDeliveries,
+                   native::PruneCompletedSubmissionUses);
         native::DrainRetiredResources(true);
+        // Match the host tick: GC preserves the closed native submission
+        // before the timer consumes it; display averaging is asynchronous.
+        addon::gpu_timers::Poll(true, false);
         if (evaluations.empty()) continue;
         Check(evaluations.size() == 1, "foveated stage sends one model call per source");
         const auto& eval = evaluations.front();
@@ -344,6 +350,24 @@ int RunFoveatedStage() {
         Check(applied.requested_work_width == GLOBAL_W && applied.requested_work_height == GLOBAL_H
             && applied.work_width == w && applied.work_height == h,
               "selected global cap and applied physical dimensions remain distinct");
+        const auto& measured = addon::gpu_timers::completed_stats[1];
+        const auto& first_pass = measured.passes[0];
+        using addon::gpu_timers::SpatialLayout;
+        const auto expected_layout = (spatial ? SpatialLayout::CENTER
+            : refusing_create ? SpatialLayout::RETRY : SpatialLayout::NOT_REQUESTED);
+        std::cout << "foveated completed receipt state=" << static_cast<unsigned>(measured.state)
+                  << " seq=" << completed_before << ':' << measured.sequence
+                  << " fallback=" << static_cast<unsigned>(first_pass.spatial.layout)
+                  << " display_state=" << static_cast<unsigned>(addon::gpu_timers::stage_stats[1].state) << '\n';
+        Check(measured.valid && measured.sequence > completed_before && measured.total_us >= first_pass.total_us
+            && first_pass.state == addon::gpu_timers::SampleState::VALID && first_pass.width == w && first_pass.height == h
+            && first_pass.spatial.layout == expected_layout
+            && first_pass.spatial.global_width == (requested_spatial ? GLOBAL_W : 0u)
+            && first_pass.spatial.global_height == (requested_spatial ? GLOBAL_H : 0u),
+              "same completed NR GPU receipt carries the fixed cap, actual work grid and regular recovery reason");
+        std::cout << "foveated GPU receipt layout=" << static_cast<unsigned>(expected_layout)
+                  << " cap=" << first_pass.spatial.global_width << 'x' << first_pass.spatial.global_height
+                  << " actual=" << w << 'x' << h << " total-us=" << measured.total_us << '\n';
         auto& feature = native::features.at(source_handle);
         auto& slot = feature.slots[0];
         auto& history = slot.look_history;

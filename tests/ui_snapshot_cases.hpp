@@ -103,6 +103,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                              .monitor_detailed = count >= 3, .monitor_trends = count == 2});
       }
     }
+    scenarios.push_back({.id = "foveated-monitor-en", .action = "r5-monitor-foveated-center", .language = 1,
+                         .width = 2100.f, .monitor_passes = 1, .monitor_width = 520.f, .monitor_detailed = true});
+    scenarios.push_back({.id = "foveated-monitor-zh", .action = "r5-monitor-foveated-retry", .language = 14,
+                         .width = 2100.f, .monitor_passes = 1, .monitor_width = 520.f, .monitor_detailed = true});
     for (float opacity : {0.f, 1.f}) {
       scenarios.push_back({.id = opacity == 0.f ? "r5-monitor-opacity0" : "r5-monitor-opacity100",
                            .action = "r5-monitor", .width = 2100.f, .monitor_passes = 2,
@@ -842,6 +846,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 .execution_proof = "Synthetic completed submission", .requested_model = model,
                 .created_model_request = model, .requested_size = "67%",
                 .actual_size = "2560x1440", .gpu_cost = "1.2 ms", .gpu_state = ui::MonitorGpuState::CURRENT};
+      }
+      if (scenario.action.starts_with("r5-monitor-foveated-")) {
+        const bool centered = scenario.action == "r5-monitor-foveated-center";
+        runtime::hook_point = runtime::kHookUpscaled;
+        runtime::nr_foveated_enabled = true;
+        runtime::look_upsample = renodx::addons::dlss5::look::kUpsampleClassic;
+        runtime::look_mode = false;
+        auto& pass = window_evidence.passes.front();
+        pass.requested_stage = pass.effective_stage = ui::StageDisplayName(renodx::addons::dlss5::stage_plan::Stage::UPSCALED);
+        pass.execution_confirmed = true;
+        pass.spatial_layout = ui::Tr(centered ? "Center-prioritized layout" : "Regular layout");
+        pass.spatial_layout += (centered ? "  |  1.403 ms" : "  |  1.632 ms");
+        pass.spatial_reason = (centered ? "" : ui::Tr("The compact NR model is temporarily unavailable."));
+        pass.actual_size = (centered ? "1199 x 664 (47%)" : "1715 x 965 (67%)");
       }
       window_evidence.gpu_scope = "Synthetic completed submission; not a performance measurement";
       window_evidence.current_limit = "Synthetic window evidence only; no game or GPU inference";

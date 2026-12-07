@@ -804,7 +804,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
         timing_current[stage] &= timed.id == completed.id && timed.model == completed.model
             && timed.width == completed.width && timed.height == completed.height
             && timed.output_width == completed.output_width && timed.output_height == completed.output_height
-            && timed.state == completed.state && timed.look_measured == completed.look_measured;
+            && timed.state == completed.state && timed.look_measured == completed.look_measured
+            && timed.spatial == completed.spatial;
       }
     }
     completion_fallback[stage] = !timing_current[stage] && !proof_current[stage]
@@ -864,7 +865,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
         const auto& a = previous.passes[pass];
         const auto& b = event.passes[pass];
         same_contract = a.id == b.id && a.model == b.model && a.width == b.width && a.height == b.height
-            && a.output_width == b.output_width && a.output_height == b.output_height && a.look_measured == b.look_measured;
+            && a.output_width == b.output_width && a.output_height == b.output_height
+            && a.look_measured == b.look_measured && a.spatial == b.spatial;
       }
       if (current && !same_contract) {
         history.values.BeginSegment();
@@ -1164,6 +1166,10 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
         row.saved_manual_limit = row.requested_size;
         row.requested_size = ui::Tr("Pending confirmation");
       }
+      const bool show_spatial = pass == 0 && nr_foveated_enabled.load(std::memory_order_relaxed);
+      if (show_spatial) {
+        row.spatial_layout = ui::Tr("Pending confirmation");
+      }
       row.execution_proof = row.actual_model_proof = ui::Tr("Pending confirmation");
       row.actual_size = ui::Tr("No current completed sample");
       const auto& timing = timings[stage];
@@ -1176,10 +1182,12 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       if (adaptive_sizing) {
         completed = adaptive_completions[stage];
       }
+      const gpu_timers::PassStats* observed_pass = nullptr;
       if (completed != nullptr) {
         for (const auto& sample : completed->passes) {
           if (sample.id != pass || sample.state != gpu_timers::SampleState::VALID
               || sample.width == 0 || sample.height == 0) continue;
+          observed_pass = &sample;
           row.created_model_request = nr_model::PresetName(sample.model);
           row.model_adjustment_reason = ui::Tr(ModelRequestAdjustmentReason(models[pass], sample.model));
           row.execution_proof = ui::Tr("GPU complete: single submission");
@@ -1207,7 +1215,26 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
                   + std::to_string(completed->height);
             }
             if (adaptive_sizing) {
+              // The adaptive controller owns the uniform cap; NR consumes the
+              // compact grid. These are distinct measurements of this receipt.
+              if (sample.spatial.global_width != 0) {
+                std::snprintf(ratio, sizeof(ratio), "%.0f%%",
+                             100.f * static_cast<float>(sample.spatial.global_width) / completed->width);
+              }
               row.requested_size = ratio;
+            }
+          }
+          if (show_spatial && sample.spatial.layout != gpu_timers::SpatialLayout::NOT_REQUESTED) {
+            using gpu_timers::SpatialLayout;
+            const auto layout = sample.spatial.layout;
+            row.spatial_layout = ui::Tr(layout == SpatialLayout::CENTER ? "Center-prioritized layout" : "Regular layout");
+            switch (layout) {
+              case SpatialLayout::PATH: row.spatial_reason = ui::Tr("The current NR path or settings require the regular layout."); break;
+              case SpatialLayout::GUIDES: row.spatial_reason = ui::Tr("This frame lacks usable motion, depth or sampling position."); break;
+              case SpatialLayout::RESOURCE:
+              case SpatialLayout::RETRY: row.spatial_reason = ui::Tr("The compact NR model is temporarily unavailable."); break;
+              case SpatialLayout::SIZE: row.spatial_reason = ui::Tr("The working size does not shrink with this layout."); break;
+              default: break;
             }
           }
           if (pass == 0) {
@@ -1222,6 +1249,18 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
               || sample.output_width == 0 || sample.output_height == 0) continue;
           char cost[64];
           std::snprintf(cost, sizeof(cost), "%.3f ms", sample.total_us / 1000.f);
+          if (show_spatial && observed_pass != nullptr
+              && observed_pass->spatial.layout != gpu_timers::SpatialLayout::NOT_REQUESTED
+              && observed_pass->spatial == sample.spatial
+              && observed_pass->width == sample.width && observed_pass->height == sample.height) {
+            char stage_cost[32];
+            std::snprintf(stage_cost, sizeof(stage_cost), "%.3f ms", timing.total_us / 1000.f);
+            row.spatial_layout += std::string("  |  ") + stage_cost;
+            if (!row.spatial_reason.empty()) {
+              row.spatial_reason += '\n';
+            }
+            row.spatial_reason += std::string(ui::Tr("Complete NR stage GPU time")) + ": " + stage_cost;
+          }
           row.gpu_cost = cost;
           row.gpu_state = ui::MonitorGpuState::CURRENT;
         }
