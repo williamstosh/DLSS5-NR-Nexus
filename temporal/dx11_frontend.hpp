@@ -1929,7 +1929,13 @@ class Frontend final : public IDXGISwapChain4 {
       if (const auto observed = physical->GetDesc1(&live_output); FAILED(observed)) return observed;
       output.BufferCount = live_output.BufferCount;
     }
-    if (!SupportsResizeBufferCount(physical.Get(), output.BufferCount)) return DXGI_ERROR_INVALID_CALL;
+    // A managed resize that keeps the live ring is validated by its current
+    // writer. The private count can describe a retired SDK proxy's ring.
+    const bool preserves_managed_ring = begin_explicit_resize_dx11 != nullptr && resize_route.begin != nullptr
+                                        && requested.BufferCount == description.BufferCount;
+    if (!preserves_managed_ring && !SupportsResizeBufferCount(physical.Get(), output.BufferCount)) {
+      return DXGI_ERROR_INVALID_CALL;
+    }
     output.Flags = requested.Flags & ~DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE;
     output.Format = requested.Format;
     if (output.Format == DXGI_FORMAT_B8G8R8A8_UNORM || output.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB

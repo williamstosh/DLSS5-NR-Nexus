@@ -790,26 +790,47 @@ int wmain(int count, wchar_t** arguments) {
           require(frontend->GetDesc1(&application) == S_OK && peer.physical->GetDesc1(&native) == S_OK
                       && application.BufferCount == 2 && native.BufferCount == 3 && native.Format == description.Format,
                   "Cold application descriptor reports two buffers while actual DXGI has three");
-          const auto resize_and_read = [&](UINT requested, UINT expected_logical, UINT expected_physical, UINT extent) {
+          // The older SDK proxy advertised two fixed buffers on this chain.
+          // Read the marker through exactly the receiver the frontend holds.
+          constexpr UINT fixed = 2;
+          UINT observed_fixed = 0;
+          UINT observed_size = sizeof(observed_fixed);
+          require(peer.physical->SetPrivateData(backend::FIXED_BUFFER_COUNT_DXGI, sizeof(fixed), &fixed) == S_OK
+                      && peer.receiver->GetPrivateData(backend::FIXED_BUFFER_COUNT_DXGI, &observed_size, &observed_fixed) == S_OK
+                      && observed_size == sizeof(observed_fixed) && observed_fixed == fixed,
+                  "The frontend's receiver sees the retired SDK fixed-count marker");
+
+          const auto resize_and_read = [&](UINT requested, UINT expected_logical, UINT expected_physical, UINT extent,
+                                           HRESULT expected_result, bool forwarded, bool marker) {
             const auto calls = peer.resizes;
             const auto begin_calls = peer.explicit_resize_begins;
+            peer.native_resize_count = 0;
             const auto result = frontend->ResizeBuffers(requested, extent, height, DXGI_FORMAT_UNKNOWN, flags);
             const auto app_result = frontend->GetDesc1(&application);
             const auto native_result = peer.physical->GetDesc1(&native);
-            std::cout << "DX11_RESIZE_BUFFER_COUNT requested=" << requested << " forwarded=" << peer.native_resize_count
-                      << " native=" << native.BufferCount << " logical=" << application.BufferCount
-                      << " hr=" << std::hex << result << std::dec << " width=" << native.Width << '\n';
-            return result == S_OK && peer.explicit_resize_begins == begin_calls + 1 && peer.resizes == calls + 1
-                && peer.native_resize_count == expected_physical
+            std::cout << "DX11_RESIZE_FIXED_COUNT marker=" << marker << " requested=" << requested
+                      << " begins=" << peer.explicit_resize_begins - begin_calls << " physical_calls=" << peer.resizes - calls
+                      << " forwarded=" << peer.native_resize_count << " native=" << native.BufferCount
+                      << " logical=" << application.BufferCount << " hr=" << std::hex << result << std::dec
+                      << " width=" << native.Width << '\n';
+            return result == expected_result && peer.explicit_resize_begins == begin_calls + (forwarded ? 1u : 0u)
+                && peer.resizes == calls + (forwarded ? 1u : 0u) && peer.native_resize_count == (forwarded ? expected_physical : 0)
                 && app_result == S_OK && application.BufferCount == expected_logical && application.Width == extent
                 && native_result == S_OK && native.BufferCount == expected_physical && native.Width == extent
                 && native.Format == description.Format;
           };
-          const bool same_count = resize_and_read(2, 2, 3, width);
-          const bool zero_count = resize_and_read(0, 2, 3, width + 8);
-          const bool explicit_change = resize_and_read(4, 4, 4, width + 8);
-          require(same_count && zero_count && explicit_change,
-                  "Repeat and zero preserve the real three-buffer ring and logical two; a real count change still applies");
+          const bool same_count = resize_and_read(2, 2, 3, width, S_OK, true, true);
+          const bool zero_count = resize_and_read(0, 2, 3, width, S_OK, true, true);
+          const bool protected_change = resize_and_read(4, 2, 3, width, DXGI_ERROR_INVALID_CALL, false, true);
+          observed_size = sizeof(observed_fixed);
+          require(peer.physical->SetPrivateData(backend::FIXED_BUFFER_COUNT_DXGI, 0, nullptr) == S_OK
+                      && peer.receiver->GetPrivateData(backend::FIXED_BUFFER_COUNT_DXGI, &observed_size, &observed_fixed)
+                             == DXGI_ERROR_NOT_FOUND,
+                  "Clear the stale marker without replacing the original native DXGI chain");
+          const bool explicit_change = resize_and_read(4, 4, 4, width + 8, S_OK, true, false);
+          require(same_count && zero_count, "Repeat and zero use the checked writer and keep the real three-buffer ring");
+          require(protected_change, "An explicit changed count still obeys the SDK fixed-count guard before any native call");
+          require(explicit_change, "After removing the marker the checked writer can change the actual count to four");
           return;
         }
 
