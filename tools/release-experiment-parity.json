@@ -57,8 +57,8 @@
         },
         {
           "suite": "fg-native",
-          "name": "foveated-stage-hdr-hdr10",
-          "log": "foveated-stage-hdr-hdr10",
+          "name": "foveated-stage-hdr10",
+          "log": "foveated-stage-hdr10",
           "existingTrace": true,
           "receipt": "^PASS foveated-stage-hdr-absolute WARP\\+MOCK encoding=PQ10 compact-guides=yes alpha-exact=yes auto=uniform feed2=uniform$",
           "scenarios": ["native-upscaled-spatial-v6-hdr10"],
