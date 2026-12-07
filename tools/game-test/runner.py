@@ -185,6 +185,8 @@ def update_preferences_fixture(cfg, receipt_path, *, preflight=False):
                 original_sha256=original_hash, initial_sha256=initial_hash)
 
 def protected_game_files(cfg):
+    if cfg.get('steam_scene'):
+        return [Path(path) for path in cfg['lock_files']]
     profile = Path(cfg['profile'])
     protected = [p for p in (profile / cfg['save_dir']).iterdir() if p.is_file()]
     protected += list(profile.glob('*.settings*'))
@@ -1462,7 +1464,11 @@ def focused_menu(image, obs, labels):
 
 def worker(out):
     cfg = json.loads((out / 'target.json').read_text(encoding='utf-8'))
-    session = Session(cfg, out)
+    if cfg.get('steam_scene'):
+        from steam_game import SteamSession
+        session = SteamSession(cfg, out)
+    else:
+        session = Session(cfg, out)
     try:
         session.launch()
         getattr(session, cfg['scenario'])()
@@ -1657,8 +1663,11 @@ def run_attempt(cfg, out):
     source = out / 'source'
     source.mkdir()
     sources = []
-    for name in ('runner.py', 'desktop.py', 'guard.py', 'normal_process.py', 'crash_evidence.py', 'hang_evidence.py',
-                 'temporary_mod.py', 'witcher_debug.py'):
+    worker_sources = ('runner.py', 'desktop.py', 'guard.py', 'normal_process.py', 'crash_evidence.py',
+                      'hang_evidence.py', 'temporary_mod.py', 'witcher_debug.py')
+    if cfg.get('steam_scene'):
+        worker_sources += ('steam_game.py', 'stray_scene.py')
+    for name in worker_sources:
         shutil.copyfile(HERE / name, source / name)
         sources.append(dict(name=name, sha256=sha(source / name)))
     bridge_source = HERE / 'mods' / 'modNRNexusTestBridge'
@@ -1843,6 +1852,13 @@ def run_attempt(cfg, out):
                     ownership = out / 'owned-process.json'
                     if ownership.exists():
                         owned = json.loads(ownership.read_text(encoding='utf-8'))
+                    if cfg.get('steam_scene') and not owned:
+                        from steam_game import recover_launch
+                        try:
+                            owned = recover_launch(cfg, out, owned)
+                        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+                            final['startup_attribution_error'] = str(error)
+                            problem = problem or 'startup_attribution_failed'
                     startup_deadline = pending_startup_deadline(out, owned)
                     if hang_capture_reason and owned:
                         try:

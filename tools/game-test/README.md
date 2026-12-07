@@ -1,4 +1,46 @@
-# 巫师3本地测试入口
+# 本地实机测试入口
+
+## 按游戏选择入口
+
+- **巫师3 Steam／DX12**：继续使用下文的 `tools/run-game-test.ps1` 或 `tools/run-fg-acceptance.ps1`。
+  支持精确存档、脚本桥进场、指定时段自动采集和受保护退出。
+- **Stray Steam／DX11**：使用 [run-steam-game.ps1](run-steam-game.ps1)。它将原先成功的
+  Steam 直发启动参数和死城视觉导航迁入同一套保护／采集流程。`window` 验证本次实际启动、
+  前台窗口和模块绑定，不操作菜单；`dead-city` 用本地参考图确认主界面、存档卡、继续、
+  实际游戏画面，再放行采集。任何一次只操作确认属于本轮的游戏。
+- 新场景优先扩展现有入口、参数或独立采集脚本。游戏导航优先采用已经验证的虚拟手柄，
+  保留证明更可靠的专用入口（例如巫师3脚本桥）。Nexus 业务设置走 DEV 命令；
+  菜单导航输入和 Nexus 配置操作是两件事。
+
+### Stray 示例
+
+在仓库根目录运行。通常保持当前 Steam 会话，关闭正在游玩的 Stray；无需打开 Steam 属性、
+预先改启动选项或直接启动游戏 EXE。先跑无启动的预检，确认实际 Steam 库、游戏路径、
+候选哈希和采集脚本。
+
+```powershell
+./tools/game-test/run-steam-game.ps1 -Game stray -Scene window -Preflight
+./tools/game-test/run-steam-game.ps1 -Game stray -Scene dead-city
+```
+
+- 参考图默认读取私有 `.local/game-test/stray-reference/`，也可传 `-ReferenceDirectory`。
+  放同一布局下已确认的 `start-game.png`、`slot.png`、`continue.png`、`gameplay.png`；
+  `dead-city` 对应玩家本地的死城 Slot 1。换语言、布局或存档后需要对应参考图；
+  验识失败时停止导航，不靠盲按重试。项目不分发游戏截图或存档。
+- `-CandidateDirectory` 可选，核对该候选与游戏实际安装的 add-on／候选自带 companion
+  一致；省略时记录当前安装。包路径与游戏中已映射的模块路径分开取证。
+- `-LaunchArgument @('-novsync')` 按本次测量条件可选；默认沿用当前设置。
+  `-OutputRoot` 只接受本项目 D 盘 `tmp/` 下的输出路径。
+- `-CaptureScript <path> -CaptureSeconds <10..360>` 自动启动同一受保护采集壳；
+  脚本得到本轮目录，读取 `target.json`、`owned-process.json` 和 `capture-ready.json`，
+  持续核对同一 PID、FILETIME、实际前台。采集成功时写同一 PID 的
+  `capture-complete.json`（`completed: true`）并以 0 退出；两个条件同时满足才确认完成。
+  功能是否执行、真实上屏、帧率／帧节奏均以实际采集和所选指标为准。
+- Stray 旧正例可用逐状态图像匹配后发一次 Enter，并有进场、采集、正常退出和恢复回执。
+  独立虚拟手柄准备版只有离线测试回执，当前默认保留更成熟的自动菜单路径。
+  迁移本身的预检／软件回归与已有实机分别记录。
+
+## 巫师3测试入口
 
 本入口支持 Steam／巫师3 DX12。自动启动先用 OCR 确认片头／标题主菜单，再通过游戏脚本桥精确加载存档及正常退出；runner 在受保护会话中临时部署本仓库的 source-only bridge Mod，使用 -net -debugscripts 与本机 loopback 调试端口通信。现有存档／配置保护、进程归属、崩溃检查、恢复流程继续复用。它不是通用游戏驱动，不包含悟空无人选档。
 
