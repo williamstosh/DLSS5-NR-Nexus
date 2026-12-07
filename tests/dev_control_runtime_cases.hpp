@@ -537,13 +537,13 @@
     check(set(count.key, 4u)["reason"] == "invalid_value" && set(count.key, 5u)["reason"] == "invalid_value"
               && count.Get() == 3.f,
           "disabled XeFG multipliers cannot be selected through DEV");
-    for (uint32_t mode : {2u, 1u, 0u}) {
+    for (uint32_t mode : {2u, 3u, 1u, 0u}) {
       const auto reply = set(pacing.key, mode);
       check(reply["ok"] && reply["state"]["settings"][pacing.key] == mode
                 && !reply["state"]["settings"].contains(count.key) && pacing.Get() == mode,
             "the live queue command commits the same preference as the FG page");
     }
-    check(set(pacing.key, 3u)["reason"] == "invalid_value" && set(pacing.key, saved_pacing)["ok"]
+    check(set(pacing.key, 4u)["reason"] == "invalid_value" && set(pacing.key, saved_pacing)["ok"]
               && set(count.key, saved_count)["ok"],
           "invalid queue preferences leave settings recoverable");
   }

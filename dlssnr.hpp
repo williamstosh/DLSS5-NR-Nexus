@@ -32037,7 +32037,7 @@ inline std::optional<double> ParseIndependentTemporalParameterValue(size_t index
   if ((key == presets::XEFG_PRESENT_PACING_KEY || key == presets::XEFG_DX11_COPY_ORDER_KEY
        || key == presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY) && number > 1) return {};
   if (key == presets::XEFG_HIGH_MULTIPLIER_PACING_KEY
-      && number > static_cast<uint32_t>(temporal_backend::standalone_xefg::PacingMode::NVIDIA_DRIVER)) return {};
+      && number > static_cast<uint32_t>(temporal_backend::standalone_xefg::PacingMode::NEXUS_SOFTWARE)) return {};
   return static_cast<double>(number);
 }
 
@@ -32365,7 +32365,7 @@ struct Setting {
 
   bool AcceptsValue(float value) const noexcept {
     if (u == &standalone_xefg_high_multiplier_pacing) {
-      return value >= 0.f && value <= static_cast<float>(temporal_backend::standalone_xefg::PacingMode::NVIDIA_DRIVER)
+      return value >= 0.f && value <= static_cast<float>(temporal_backend::standalone_xefg::PacingMode::NEXUS_SOFTWARE)
              && std::floor(value) == value;
     }
     return u != &xefg_interpolations || ui::independent_fg_panel::IsSelectableXeFGInterpolationCount(value);
@@ -35047,11 +35047,12 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       }
     }
     using temporal_backend::standalone_xefg::PacingMode;
-    constexpr const char* kPacingModes[] = {"Prefer NVIDIA driver", "Intel SDK", "NVIDIA driver"};
+    constexpr const char* kPacingModes[] = {"Prefer NVIDIA driver", "Intel SDK", "NVIDIA driver", "Nexus pacing"};
     constexpr uint32_t kPacingModeValues[] = {
         static_cast<uint32_t>(PacingMode::DRIVER_PREFERRED),
         static_cast<uint32_t>(PacingMode::INTEL_SDK),
-        static_cast<uint32_t>(PacingMode::NVIDIA_DRIVER)};
+        static_cast<uint32_t>(PacingMode::NVIDIA_DRIVER),
+        static_cast<uint32_t>(PacingMode::NEXUS_SOFTWARE)};
     if (chosen == 1) {
       ui::RowLabel("Frame pacing");
       ImGui::TextUnformatted(ui::Tr("Nexus pacing"));

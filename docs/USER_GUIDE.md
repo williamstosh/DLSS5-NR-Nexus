@@ -113,6 +113,8 @@ AMD FSR inserts at most one frame between adjacent game frames. **XeLL output FP
 
 At 3× or 4× in a compatible NVIDIA DX12 window, **Prefer NVIDIA driver** tries driver pacing first. The Intel SDK can pace a batch the driver declines. If the SDK cannot resume direct presentation after a multiplier change, Nexus can receive and present its generated frames. Choose **Intel SDK** or **NVIDIA driver** to require that particular pacing path. If it is unavailable, the game continues with base frames. **Current pacing** shows who handled the latest confirmed interpolation on this output. Returning to 2× preserves your higher-multiplier preference.
 
+**Development builds after v0.9.2** also offer **Nexus pacing** at 3× and 4×. Intel generates the interpolated frames, and Nexus schedules each one and the following game frame individually.
+
 **Intel XeSS-FG multiplier** offers 2× (default), 3× and 4×. Compatible windowed NVIDIA DX12 games can switch between them while running. The game may briefly show only its base frames during the switch. 5× and 6× are disabled because the generated frames have not consistently matched the required timing between base frames.
 
 For the best frame generation experience, set the frame rate limit in your graphics driver or RTSS to **3–4 FPS below your display’s refresh rate** and **enable VSync**. For a 120 Hz display, that is 116–117 FPS. Selecting **Prefer NVIDIA driver** or **NVIDIA driver** also allows driver pacing with in-game VSync on. F11 shows which provider handled the latest confirmed interpolation.
@@ -782,6 +784,8 @@ AMD FSR 在每对相邻游戏帧之间最多插入一张。**XeLL 输出帧率�
 **帧队列方案**用于选择谁为 Intel XeSS-FG 排帧。2× 由 Nexus 排帧。独立的 2× 实验性择时开关保留原有设置，修改后重启游戏生效。
 
 在兼容的 NVIDIA DX12 窗口下，3× 和 4× 默认采用 **NVIDIA 驱动优先**。驱动拒绝某一批时，Intel SDK 可接手排帧。切换倍率后，如果 SDK 无法恢复直接送显，Nexus 可接收并呈现 SDK 生成的帧。单选 **Intel SDK** 或 **NVIDIA 驱动** 会指定该排帧方；所选路径不可用时，游戏继续显示基础帧。下方的**当前排帧方**显示最近一批实际提交插帧的归属。切回 2× 会保留高倍率偏好。
+
+**v0.9.2 之后的开发版**在 3× 和 4× 下还可选择 **Nexus 排帧**。Intel 负责生成插帧，Nexus 为每张插帧和随后的游戏基础帧逐张安排送显。
 
  **Intel XeSS-FG 倍率**可选 2×（默认）、3× 和 4×。兼容的 NVIDIA DX12 游戏可在窗口模式下运行时换档，切换期间可能短暂只显示基础帧。5× 和 6× 暂时置灰，这两档生成的画面还不能稳定对应两张基础帧之间的各个时间点。
 

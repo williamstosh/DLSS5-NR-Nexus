@@ -56,6 +56,9 @@ class StagedOutput {
     uint32_t destination_index = 0;
     const void* source = nullptr;
     const void* destination = nullptr;
+    uint64_t allocator_dependency = 0;
+    int64_t allocator_wait_begin = 0;
+    int64_t allocator_wait_end = 0;
   };
 
   StagedOutput() = default;
@@ -426,7 +429,7 @@ class StagedOutput {
   // The worker owns the slot until ReleaseSnapshot, even on cancellation.
   // Admission must publish the index before its FIFO hands it to the worker.
   HRESULT BeginSnapshot(IDXGISwapChain4* physical, UINT index, Transfer* transfer,
-                        PhysicalOutput* output, const void* writer) noexcept {
+                        PhysicalOutput* output, const void* writer, HANDLE deadline = nullptr) noexcept {
     BaseFrame source;
     {
       std::unique_lock lock(mutex_);
@@ -436,7 +439,7 @@ class StagedOutput {
       source.ready_fence = handoff_fence_;
       source.ready_value = snapshot.write_retire;
     }
-    return BeginCopy(physical, index, transfer, output, writer, &source, index, snapshot_stopped_);
+    return BeginCopy(physical, index, transfer, output, writer, &source, index, snapshot_stopped_, CopyMode::QUEUED, deadline);
   }
 
   // A discarded item supplies zero. A submitted copy retains its recorded
@@ -472,7 +475,7 @@ class StagedOutput {
 
   HRESULT BeginCopy(IDXGISwapChain4* physical, UINT slot, Transfer* transfer,
                     PhysicalOutput* output, const void* writer, const BaseFrame* base, UINT snapshot_index,
-                     HANDLE cancelled, CopyMode mode = CopyMode::QUEUED) noexcept {
+                     HANDLE cancelled, CopyMode mode = CopyMode::QUEUED, HANDLE deadline = nullptr) noexcept {
     if (transfer == nullptr) return E_POINTER;
     if (output != nullptr && !output->CanPresent(writer)) return S_FALSE;
     const bool snapshot = snapshot_index != UINT_MAX;
@@ -504,7 +507,18 @@ class StagedOutput {
       const auto oldest = std::min_element(copies_.begin(), end, [](const auto& a, const auto& b) {
         return a.retire < b.retire;
       });
-      if (const auto hr = WaitForCopy(oldest->retire, cancelled); hr != S_OK) return hr;
+      if (deadline != nullptr) {
+        LARGE_INTEGER start{}, end{};
+        QueryPerformanceCounter(&start);
+        const auto hr = WaitForFence(fence_.Get(), oldest->retire, cancelled, deadline);
+        QueryPerformanceCounter(&end);
+        transfer->allocator_dependency = hr == S_OK ? oldest->retire : 0;
+        transfer->allocator_wait_begin = start.QuadPart;
+        transfer->allocator_wait_end = end.QuadPart;
+        if (hr != S_OK) return hr;
+      } else if (const auto hr = WaitForCopy(oldest->retire, cancelled); hr != S_OK) {
+        return hr;
+      }
     }
 
     const auto fail = [this](HRESULT error) {
@@ -518,7 +532,7 @@ class StagedOutput {
     if (ready_value != 0 && !relay) {
       // Submit to the physical queue once this producer is ready. Waiting here
       // keeps an unresolved handoff out of the display scheduler.
-      if (const auto hr = WaitForFence(ready_fence, ready_value, cancelled); hr != S_OK) return hr;
+      if (const auto hr = WaitForFence(ready_fence, ready_value, cancelled, deadline); hr != S_OK) return hr;
     }
     // Check ownership while serialized with the other physical writers.
     // Producer waits stay outside this lock even when retirement is pending.
@@ -613,13 +627,18 @@ class StagedOutput {
       if (FAILED(failure_)) return failure_;
     }
     *transfer = {.fence_value = copy->retire, .slot = slot, .destination_index = destination_index,
-                 .source = image, .destination = copy->destination.Get()};
+                 .source = image, .destination = copy->destination.Get(), .allocator_dependency = transfer->allocator_dependency,
+                 .allocator_wait_begin = transfer->allocator_wait_begin, .allocator_wait_end = transfer->allocator_wait_end};
     return S_OK;
   }
 
  public:
   // The worker owns the copy event. Resources still belong to this object
   // until retirement when a terminal failure cancels its wait.
+  HRESULT WaitForSoftwareCopy(uint64_t value, HANDLE deadline) noexcept {
+    return WaitForFence(fence_.Get(), value, snapshot_stopped_, deadline);
+  }
+
   HRESULT WaitForCopy(uint64_t value, HANDLE cancelled = nullptr) noexcept {
     if (value > submitted_) return DXGI_ERROR_INVALID_CALL;
     return WaitForFence(fence_.Get(), value, cancelled);

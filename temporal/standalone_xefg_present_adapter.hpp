@@ -267,14 +267,15 @@ inline xefg_swapchain_result_t InitializeWindow(sdk::Window* window, const sdk::
                                                ID3D12CommandQueue* native_application_queue = nullptr) {
   const auto initialize = [&](const sdk::CreateInfo& configuration) {
     sdk::InitializationCapacity capacity;
-    const auto result = window->Initialize(configuration, &capacity);
+    const auto result = window->Initialize(configuration, &capacity, native_application_queue);
     if (observe != nullptr) {
       observe(capacity, result, configuration.retained_output != nullptr, context);
     }
     return result;
   };
   const auto requested = setup.settings.interpolations;
-  if (native_application_queue != nullptr && setup.runtime != nullptr && setup.runtime->SupportsStagedMultiframe(requested)) {
+  if (!sdk::RequestsNexusSoftwarePacing(setup.settings.pacing_mode, requested)
+      && native_application_queue != nullptr && setup.runtime != nullptr && setup.runtime->SupportsStagedMultiframe(requested)) {
     auto native = setup;
     native.sdk_native = true;
     // Intel can queue a wait for a future output here. The retained factory
@@ -361,6 +362,9 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
     ComPtr<IDXGIFactory2> factory;
     if (FAILED(info->factory->QueryInterface(IID_PPV_ARGS(&factory)))) return WindowResult::INVALID_INPUT;
     const auto requested = options.settings.interpolations;
+    if (sdk::ResolvePacingAdmission(options.settings.pacing_mode, requested) == sdk::PacingAdmission::UNSUPPORTED) {
+      return WindowResult::INVALID_INPUT;
+    }
     const bool can_handoff = options.select_base != nullptr && options.create_paced_output != nullptr
                              && (info->fullscreen == nullptr || info->fullscreen->Windowed);
     bool nvidia_hardware = false;
@@ -380,15 +384,16 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
       if (runtime == nullptr) return WindowResult::FAILED;
     }
     ComPtr<ID3D12CommandQueue> fg_queue;
-    const bool staged_multiframe = runtime->SupportsStagedMultiframe(requested);
-    if (can_handoff && (options.pace_output || nvidia_hardware) && (requested == 1 || staged_multiframe)) {
+    const bool software_pacing = sdk::RequestsNexusSoftwarePacing(options.settings.pacing_mode, requested);
+    const bool staged_multiframe = runtime->SupportsStagedMultiframe(requested) || software_pacing;
+    if (can_handoff && (options.pace_output || nvidia_hardware || software_pacing) && (requested == 1 || staged_multiframe)) {
       ComPtr<ID3D12Device> device;
       if (SUCCEEDED(info->queue->GetDevice(IID_PPV_ARGS(&device)))) {
         const D3D12_COMMAND_QUEUE_DESC description{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
         if (SUCCEEDED(device->CreateCommandQueue(&description, IID_PPV_ARGS(&fg_queue)))) {
           owner->handoff = std::make_unique<Handoff>();
           owner->handoff->reload_compatibility = nvidia_hardware;
-          if (nvidia_hardware && options.bridge_copy_order == nullptr
+          if ((nvidia_hardware || software_pacing) && options.bridge_copy_order == nullptr
               && options.native_application_queue != nullptr) {
             auto* native_queue = options.native_application_queue(info->queue);
             if (native_queue != nullptr && native_queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
@@ -555,7 +560,8 @@ inline void StartReplacementLocked(Owner& owner, const sdk::Settings& requested,
           if (runtime == nullptr) {
             handoff->result = XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
           } else {
-            const bool exact_count = runtime->SupportsStagedMultiframe(count)
+            const bool exact_count = sdk::RequestsNexusSoftwarePacing(setup.settings.pacing_mode, count)
+                                     || runtime->SupportsStagedMultiframe(count)
                                      || (count == 1 && runtime->image_state == sdk::compatibility::State::ENABLED);
             setup.maximum_interpolations = (exact_count ? count : maximum_interpolations);
             handoff->result = InitializeWindow(handoff->replacement.get(), setup,
@@ -579,9 +585,13 @@ inline bool SelectBase(void* context, const sdk::Settings& requested, UINT flags
   if (owner.handoff == nullptr) return false;
   auto& handoff = *owner.handoff;
   if (handoff.retry_base.image != nullptr) return true;
+  if (sdk::ResolvePacingAdmission(requested.pacing_mode, requested.interpolations) == sdk::PacingAdmission::UNSUPPORTED) {
+    return handoff.base_active;
+  }
   uint32_t maximum_interpolations = 0;
   if (!handoff.base_active) {
     if (owner.pending || owner.deferred.has_value() || owner.prepare_failure.has_value()) return false;
+    owner.diagnostics.settings.requested = requested;
     const auto wait_for_tail_at_interpolations = ((flags & DXGI_PRESENT_DO_NOT_WAIT) == 0 ? requested.interpolations : 0);
     if (owner.next_present_id != 0 && !owner.window->NeedsBaseHandoff(true, wait_for_tail_at_interpolations)) {
       const auto current = owner.window->ReadSettings();
@@ -592,17 +602,19 @@ inline bool SelectBase(void* context, const sdk::Settings& requested, UINT flags
           && NeedsCompatibilityReload(&runtime, requested.interpolations);
       const bool changes_route_request = requested.interpolations != current.requested.interpolations
           || requested.pacing_mode != current.requested.pacing_mode;
+      const bool software_pacing = sdk::RequestsNexusSoftwarePacing(requested.pacing_mode, requested.interpolations);
+      const bool changes_software_output = changes_route_request && (software_pacing != owner.window->UsesNexusSoftwareOutput());
       const bool changes_native_output = native_output ? requested.interpolations <= 1
-          : changes_route_request && handoff.native_application_queue != nullptr
+          : changes_route_request && !software_pacing && handoff.native_application_queue != nullptr
               && runtime.SupportsStagedMultiframe(requested.interpolations);
       const bool changes_receiver = !native_output && requested.interpolations != current.applied_interpolations
           && requested.interpolations <= current.device_max_interpolations
-          && ((runtime.SupportsStagedMultiframe(requested.interpolations)
+          && (((software_pacing || runtime.SupportsStagedMultiframe(requested.interpolations))
                && requested.interpolations > current.managed_receiver_interpolations)
               || (requested.interpolations == 1 && current.managed_receiver_interpolations != 0));
       // Reuse the current receiver when its staging capacity and image can
       // serve the new group. A change of resource mode needs the host handoff.
-      if (changes_compatibility || changes_receiver || changes_native_output) {
+      if (changes_compatibility || changes_receiver || changes_native_output || changes_software_output) {
         owner.diagnostics.settings = current;
         owner.diagnostics.settings.requested = requested;
         owner.diagnostics.settings.interpolation_state = sdk::SettingState::RECREATE_REQUIRED;
@@ -623,11 +635,15 @@ inline bool SelectBase(void* context, const sdk::Settings& requested, UINT flags
   if (handoff.ready.load(std::memory_order_acquire)) {
     if (handoff.worker.joinable()) handoff.worker.join();
     const bool requested_count_matches = requested.interpolations == handoff.setup.settings.interpolations;
-    if (handoff.result >= 0 && requested_count_matches) {
-      // A preference can change while the replacement builds the same count.
-      // Apply it before that window gains the physical writer.
+    const bool software_pacing = sdk::RequestsNexusSoftwarePacing(requested.pacing_mode, requested.interpolations);
+    const bool same_receiver_request = requested_count_matches
+        && software_pacing == sdk::RequestsNexusSoftwarePacing(handoff.setup.settings.pacing_mode, requested.interpolations);
+    if (handoff.result >= 0 && same_receiver_request) {
+      // Direct policies share a receiver. A software policy change during
+      // initialization needs a different receiver before B can yield its writer.
       const auto selection = handoff.replacement->ApplySettings(requested);
       if ((handoff.replacement->UsesNativeOutput() || handoff.replacement->StagedPresenter() != nullptr)
+          && software_pacing == handoff.replacement->UsesNexusSoftwareOutput()
           && selection.requested.interpolations == requested.interpolations
           && selection.applied_interpolations == requested.interpolations
           && selection.CanUseManagedReceiver()) {
@@ -878,7 +894,7 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       ++owner.next_present_id;
     }
     if (result == S_OK && owner.handoff != nullptr && !owner.window->UsesNativeOutput() && owner.window->NeedsBaseHandoff()) {
-      const auto requested = owner.window->ReadSettings().requested;
+      const auto requested = owner.diagnostics.settings.requested;
       // The returning receipt can still be read after the old Window closes.
       owner.handoff->transition_read_fence = owner.receipt.first_read_fence;
       if (ActivateHostBaseLocked(owner)) {
