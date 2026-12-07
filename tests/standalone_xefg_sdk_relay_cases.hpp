@@ -342,7 +342,7 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
 }
 
 template <typename Check>
-void RunResizeDuringReplacementInitialization(const Check& check, bool fail_physical = false, bool timeout_case = false) {
+void RunResizeDuringReplacementInitialization(const Check& check, bool fail_physical = false, bool timeout_case = false, bool queued_base_case = false) {
   namespace adapter = handoff::adapter;
   namespace backend = handoff::backend;
   using Mock = handoff::cases::Mock;
@@ -483,6 +483,74 @@ void RunResizeDuringReplacementInitialization(const Check& check, bool fail_phys
                    && old.fg_destroys == 1 && old.ll_destroys == 1 && !transition.ready.load()
                    && physical->CanPresent(timing->presenter),
                "old Close finished and only the real retained replacement initialization is still active")) return;
+
+  if (queued_base_case) {
+    // Hold only physical submission, leaving the production host worker and
+    // the SDK initializer independent. The real B must be admitted first.
+    auto hold_physical = physical->LockSubmission();
+    UINT before = 0;
+    UINT held = 0;
+    const backend::WindowFrameDx12 frame{.source_epoch = 2, .source_sequence = 2, .color_version = 1};
+    backend::WindowReceiptDx12 base_receipt{};
+    if (!require(native_chain->GetLastPresentCount(&before) == S_OK
+                     && adapter::Prepare(&owner, &frame, &base_receipt) == backend::WindowResult::DISABLED
+                     && adapter::Present(&owner, 0, 0, &base_receipt) == S_OK
+                     && base_receipt.source_sequence == frame.source_sequence && transition.base_outputs == 1
+                     && !transition.HasBaseRetry() && !timing->presenter->CanResizeHostBaseNow()
+                     && native_chain->GetLastPresentCount(&held) == S_OK && held == before,
+                 "the confirmed host B is admitted and cannot yet reach real DXGI")) return;
+
+    std::atomic<HRESULT> begun{E_PENDING};
+    HRESULT resized = E_PENDING;
+    backend::WindowResult ended = backend::WindowResult::FAILED;
+    std::jthread resize([&] {
+      begun.store(begin());
+      if (FAILED(begun.load())) return;
+      resized = adapter::ResizeBuffers(&owner, description.BufferCount, 40, 40, description.Format, description.Flags);
+      ended = adapter::EndResize(&owner, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    });
+    bool waited = false;
+    const bool decided = handoff::Await([&] {
+      std::unique_lock lock(owner.mutex, std::try_to_lock);
+      if (!lock.owns_lock()) return false;
+      waited = transition.waiting_for_resize;
+      return waited || begun.load() != E_PENDING;
+    }, std::chrono::milliseconds(160));
+    const auto before_release = begun.load();
+    hold_physical.unlock();
+
+    UINT accepted = 0;
+    const bool base_drained = handoff::Await([&] {
+      return native_chain->GetLastPresentCount(&accepted) == S_OK && accepted == before + 1
+          && timing->presenter->CanResizeHostBaseNow();
+    }, std::chrono::milliseconds(160));
+    const bool init_still_held = !transition.ready.load() && !observation.reentered.load();
+    const bool resize_still_waited = begun.load() == E_PENDING;
+    observation.release.store(true);
+    observation.release.notify_all();
+    if (WaitForSingleObject(resize.native_handle(), 4000) != WAIT_OBJECT_0) {
+      std::fprintf(stderr, "replacement or native Resize did not return after release\n");
+      std::fflush(stderr);
+      TerminateProcess(GetCurrentProcess(), 3);
+    }
+    resize.join();
+
+    DXGI_SWAP_CHAIN_DESC1 actual{};
+    const auto read = native_chain->GetDesc1(&actual);
+    std::printf("host B queued: waited=%d early=%#010lx native_count=%u->%u ready_before_init_release=%d "
+                "resize_still_waited=%d begin=%#010lx physical=%#010lx end=%d size=%ux%u\n",
+                waited, static_cast<unsigned long>(before_release), before, accepted, base_drained, resize_still_waited,
+                static_cast<unsigned long>(begun.load()), static_cast<unsigned long>(resized), static_cast<int>(ended),
+                actual.Width, actual.Height);
+    check(base_drained && init_still_held && transition.base_outputs == 1,
+          "the one confirmed B is physically accepted on the original chain before SDK initialization completes");
+    check(decided && waited && before_release == E_PENDING && resize_still_waited && begun == S_OK && resized == S_OK
+              && ended == backend::WindowResult::READY && read == S_OK && actual.Width == 40 && actual.Height == 40
+              && observation.reentered && physical->Chain() == native_chain && physical->CanPresent(timing->presenter),
+          "explicit Resize waits across pending host B, then resizes the same native DXGI chain after B and initialization");
+    return;
+  }
+
 
   if (timeout_case) {
     const auto previous_app_presents = owner.status.accepted_app_presents;
@@ -769,6 +837,7 @@ void Run(const Check& check) {
   RunResizeDuringReplacementInitialization(check);
   RunResizeDuringReplacementInitialization(check, true);
   RunResizeDuringReplacementInitialization(check, false, true);
+  RunResizeDuringReplacementInitialization(check, false, false, true);
   Fixture fixture;
   handoff::Fixture::active = &fixture;
   const DXGI_SWAP_CHAIN_DESC1 description{

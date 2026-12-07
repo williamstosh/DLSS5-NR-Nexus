@@ -1148,11 +1148,13 @@ inline HRESULT BeginResizeChecked(void* context, bool preserve_native = false,
           || base == nullptr || output == nullptr || !output->CanPresent(base) || handoff.waiting_for_resize
           || handoff.worker.get_id() == std::this_thread::get_id()
           || (handoff.HasBaseRetry() && !handoff.retry_base.PhysicallyAccepted())
-          || handoff.replacement_phase.load(std::memory_order_acquire) != ReplacementPhase::INITIALIZING
-          || !base->CanResizeHostBaseNow()) return busy("replacement-busy");
+          || handoff.replacement_phase.load(std::memory_order_acquire) != ReplacementPhase::INITIALIZING) {
+        return busy("replacement-busy");
+      }
 
       // The candidate owns its factory and proxy during initialization. Give
-      // setup a short window to finish without holding the owner lock.
+      // setup a short window to finish without holding the owner lock. The
+      // host can finish any B it already admitted while we wait.
       constexpr auto initialization_budget = std::chrono::milliseconds(250);
       const auto deadline = std::chrono::steady_clock::now() + initialization_budget;
       handoff.waiting_for_resize = true;
