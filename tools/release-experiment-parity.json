@@ -1,6 +1,34 @@
 {
   "rows": [
     {
+      "id": "native-upscaled-foveated-stage",
+      "state": "ready",
+      "intent": ["NRFoveatedEnabled"],
+      "commands": [],
+      "producer": "Native DX12 single-pass SDR Upscaled can select a spatial layout inside the current global NR cap.",
+      "consumer": "Production input preparation and the Feature 18 call use the compact physical color, motion and depth; the SDR resolve returns the full scene.",
+      "success": "Both builds preserve the 67 percent requested cap, feed smaller matching GPU resources and record their default Optical Flow NR history in the compact geometry.",
+      "refusal": "A change of layout resets the model history before the new layout becomes steady.",
+      "fallback": "Disabling spatial mode restores the exact ordinary dimensions and native motion/depth input.",
+      "sources": [
+        ["dlssnr.hpp", "inline adaptive_resolution::Sizes::value_type FoveatedWorkSize("],
+        ["dlssnr.hpp", "model_frame.spatial_motion_in_model_pixels = true;"]
+      ],
+      "cases": [
+        {
+          "suite": "fg-native",
+          "name": "foveated-stage-resolution",
+          "log": "foveated-stage-resolution",
+          "existingTrace": true,
+          "receipt": "^PASS foveated-stage-resolution WARP\\+MOCK cap=64x43 compact-guides=yes restore=64x43 default-accumulation=on$",
+          "scenarios": ["native-upscaled-spatial-mode"],
+          "expect": {
+            "native-upscaled-spatial-mode": "^(?<trace>PASS foveated-stage-resolution WARP\\+MOCK cap=64x43 compact-guides=yes restore=64x43 default-accumulation=on)$"
+          }
+        }
+      ]
+    },
+    {
       "id": "shared-depth-policy",
       "state": "ready",
       "intent": ["NRMissingDepthPolicy"],

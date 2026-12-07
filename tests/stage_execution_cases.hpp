@@ -73,10 +73,14 @@ struct Evaluation {
   float tone = 0.f;
   std::vector<float> look_strengths;
   std::vector<std::pair<float, float>> result_strengths;
+  ID3D12Resource* actual_motion = nullptr;
+  ID3D12Resource* actual_depth = nullptr;
+  float actual_scale = 0.f;
 };
 inline std::vector<Evaluation> evaluations;
 inline std::map<const NVSDK_NGX_Handle*, uint32_t> presets;
 inline bool capture_model_output = false;
+inline bool inspect_spatial_guides = false;
 using ConstantsFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, const void*, UINT);
 inline ConstantsFn real_constants = nullptr;
 inline bool observe_constants = false;
@@ -134,6 +138,12 @@ NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandList* list, const NVSD
       .intensity = native::GetFloat(parameters, "DLSSNR.Intensity"),
       .style = native::GetUInt(parameters, "DLSSNR.Style"),
       .tone = native::GetFloat(parameters, "DLSSNR.LocalToneStrength")});
+  if (inspect_spatial_guides) {
+    auto& sample = evaluations.back();
+    sample.actual_motion = native::GetD3D12Resource(parameters, "DLSSNR.MVec");
+    sample.actual_depth = native::GetD3D12Resource(parameters, "DLSSNR.Depth");
+    sample.actual_scale = native::GetFloat(parameters, "DLSSNR.MVecScaleX");
+  }
   const auto result = EvaluateModel(list, handle, parameters, callback);
   if (NVSDK_NGX_FAILED(result)) return result;
   auto* output = native::GetD3D12Resource(parameters, "DLSSNR.Output");
@@ -154,6 +164,250 @@ NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandList* list, const NVSD
     evaluations.back().output = Capture(*model_gpu, output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   }
   return result;
+}
+
+
+int RunFoveatedStage() {
+  try {
+    reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
+    ComPtr<ID3D12Debug> debug;
+    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
+    Gpu gpu(false);
+    model_gpu = &gpu;
+    ComPtr<ID3D12InfoQueue> info;
+    gpu.device.As(&info);
+    native::enabled.store(true);
+    native::hooks_enabled.store(true);
+    native::dedupe_mode.store(addon::kDedupePerEvaluate);
+    native::hook_point.store(native::kHookUpscaled);
+    native::stack_passes.store(1);
+    native::nr_follow_input_res.store(false);
+    native::nr_resolution_scale.store(.67f);
+    native::nr_adaptive_enabled.store(false);
+    native::edit_reuse_enabled.store(false);
+    native::control_mask_enabled.store(false);
+    native::codec_mode.store(0u);  // Known SDR transport in the matching stage fixture.
+    native::look_mode.store(false);
+    native::look_upsample.store(addon::look::kUpsampleClassic);
+    native::look_accumulation_mode.store(static_cast<uint32_t>(addon::look::AccumulationMode::OPTICAL_FLOW));
+    native::chained_temporal_history.store(true);
+    native::preset.store(2);
+    native::motion_scale_x_multiplier.store(1.f);
+    native::motion_scale_y_multiplier.store(1.f);
+    native::transfer_strength.store(1.f);
+    native::color_strength.store(1.f);
+    native::direct_api.module = GetModuleHandleW(nullptr);
+    native::direct_api.create = Create;
+    native::direct_api.evaluate = Evaluate;
+    native::direct_api.release = ReleaseModel;
+    native::direct_load_state = native::DirectLoadState::Ready;
+    native::direct_device = gpu.device.Get();
+    native::direct_device->AddRef();
+    native::direct_device_native = gpu.device.Get();
+    native::direct_runtime_requirements.dual_models = true;
+    native::parameter_runtime_ready = true;
+    native::core_allocate_parameters = addon::bridge::AllocateOwnedParameters;
+    native::core_destroy_parameters = addon::bridge::DestroyOwnedParameters;
+    Check(native::InstallQueueCompletionHooks(gpu.queue.Get()), "foveated stage queue completion hooks");
+    Check(native::InstallCommandListStateHooks(gpu.list.Get()), "foveated stage command-list state hooks");
+    gpu.Submit(Gpu::SubmissionOwner::NATIVE_HOOK);
+
+    constexpr uint32_t WIDTH = 96, HEIGHT = 64, GUIDE = 8;
+    constexpr auto COLOR = DXGI_FORMAT_R8G8B8A8_UNORM;
+    constexpr auto READY = NATIVE_INPUT_STATE;
+    constexpr auto OUTPUT_READY = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    const auto texture = [&](UINT width, UINT height, DXGI_FORMAT format, D3D12_RESOURCE_STATES ready) {
+      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+      const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+          .Width = width, .Height = height, .DepthOrArraySize = 1, .MipLevels = 1,
+          .Format = format, .SampleDesc = {1, 0}, .Flags = (ready == OUTPUT_READY
+              ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE)};
+      ComPtr<ID3D12Resource> result;
+      Check(SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+          ready, nullptr, IID_PPV_ARGS(&result))), "foveated stage texture");
+      return result;
+    };
+    const auto fill = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES ready, uint32_t pixel) {
+      const auto desc = resource->GetDesc();
+      D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+      uint64_t bytes = 0;
+      gpu.device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
+      auto upload = gpu.Buffer(bytes, D3D12_HEAP_TYPE_UPLOAD);
+      uint8_t* mapped = nullptr;
+      Check(SUCCEEDED(upload->Map(0, nullptr, reinterpret_cast<void**>(&mapped))), "foveated stage upload map");
+      for (uint32_t row = 0; row < desc.Height; ++row) {
+        for (uint32_t col = 0; col < desc.Width; ++col) {
+          std::memcpy(mapped + footprint.Offset + row * footprint.Footprint.RowPitch + col * sizeof(pixel), &pixel, sizeof(pixel));
+        }
+      }
+      upload->Unmap(0, nullptr);
+      gpu.Transition(resource, ready, D3D12_RESOURCE_STATE_COPY_DEST);
+      const D3D12_TEXTURE_COPY_LOCATION src{.pResource = upload.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+          .PlacedFootprint = footprint};
+      const D3D12_TEXTURE_COPY_LOCATION dst{.pResource = resource, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+      gpu.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+      gpu.Transition(resource, D3D12_RESOURCE_STATE_COPY_DEST, ready);
+      gpu.uploads.push_back(upload);
+    };
+    auto source = texture(GUIDE, GUIDE, COLOR, READY);
+    auto output = texture(WIDTH, HEIGHT, COLOR, OUTPUT_READY);
+    auto depth = texture(GUIDE, GUIDE, DXGI_FORMAT_R32_FLOAT, READY);
+    auto motion = texture(GUIDE, GUIDE, DXGI_FORMAT_R16G16_FLOAT, READY);
+    constexpr uint32_t PIXEL = 0x9A7C6248u;
+    fill(source.Get(), READY, PIXEL);
+    fill(depth.Get(), READY, 0x3F000000u);
+    fill(motion.Get(), READY, 0u);
+    gpu.Submit(Gpu::SubmissionOwner::NATIVE_HOOK);
+
+    addon::bridge::OwnedParameters parameters;
+    parameters.Set(NVSDK_NGX_Parameter_Color, source.Get());
+    parameters.Set(NVSDK_NGX_Parameter_Output, output.Get());
+    parameters.Set(NVSDK_NGX_Parameter_Depth, depth.Get());
+    parameters.Set(NVSDK_NGX_Parameter_MotionVectors, motion.Get());
+    parameters.Set(NVSDK_NGX_Parameter_Width, GUIDE);
+    parameters.Set(NVSDK_NGX_Parameter_Height, GUIDE);
+    parameters.Set(NVSDK_NGX_Parameter_OutWidth, WIDTH);
+    parameters.Set(NVSDK_NGX_Parameter_OutHeight, HEIGHT);
+    parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, GUIDE);
+    parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, GUIDE);
+    parameters.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
+        static_cast<uint32_t>(NVSDK_NGX_DLSS_Feature_Flags_MVLowRes));
+    parameters.Set(NVSDK_NGX_Parameter_MV_Scale_X, 2.f);
+    parameters.Set(NVSDK_NGX_Parameter_MV_Scale_Y, 2.f);
+    parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, 0.f);
+    parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, 0.f);
+    parameters.Set(NVSDK_NGX_Parameter_Reset, 0u);
+    const auto* source_handle = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0x1FE51});
+    native::RegisterCreatedFeatureLocked(source_handle, native::kFeatureDlss, &parameters);
+    constexpr uint32_t GLOBAL_W = 64, GLOBAL_H = 43;
+    const auto compact = native::FoveatedWorkSize({.width = GLOBAL_W, .height = GLOBAL_H});
+    Check(compact.width != 0 && compact.height != 0
+        && compact.width < GLOBAL_W && compact.height < GLOBAL_H,
+        "fixed 67% cap leaves enough physical room for the spatial mapping");
+    capture_model_output = true;
+    inspect_spatial_guides = true;
+    std::array<bool, 3> published_history{};
+    uint32_t phase = 0;
+    for (const bool spatial : {false, true, false}) {
+      native::nr_foveated_enabled.store(spatial);
+      const uint32_t w = (spatial ? compact.width : GLOBAL_W);
+      const uint32_t h = (spatial ? compact.height : GLOBAL_H);
+      bool observed = false, reset = false, accumulated = false;
+      uint32_t steady = 0;
+      for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 18 && steady < 2; ++attempt) {
+        evaluations.clear();
+        // This fixture stands in for the SDK's per-frame SR evaluate, while
+        // ProcessInline still owns all real NR decisions and recording.
+        if (auto feature = native::features.find(source_handle); feature != native::features.end()) {
+          ++feature->second.sr_sequence;
+        }
+        fill(output.Get(), OUTPUT_READY, PIXEL);
+        {
+          const addon::EvaluateChainScope outer;
+          // The GPU upload above is this fixture's successful SR substitute.
+          // Carry the same success flag as the native SR intercept, so
+          // ProcessInline attaches its existing delivery to this recording.
+          constexpr bool sr_succeeded = true;
+          native::ProcessInline(gpu.list.Get(), source_handle, &parameters,
+              nullptr, nullptr, nullptr, false
+#if defined(NR_NEXUS_DEV_CONTROL)
+              , false
+#endif
+              , nullptr, sr_succeeded);
+        }
+        const auto final = Capture(gpu, output.Get(), OUTPUT_READY);
+        const auto staged_look = native::pending_look_deliveries.size();
+        // Only the production D3D12 hooks can issue a native-forward receipt.
+        // Poll it after the real queue fence, while this recording still owns it.
+        gpu.Submit(Gpu::SubmissionOwner::NATIVE_HOOK, native::PollBorrowedLookDeliveries);
+        native::DrainRetiredResources(true);
+        if (evaluations.empty()) continue;
+        Check(evaluations.size() == 1, "foveated stage sends one model call per source");
+        const auto& eval = evaluations.front();
+        Check(eval.input.width == w && eval.input.height == h && eval.output.width == w && eval.output.height == h,
+              "real host creates/evaluates the compact or ordinary model dimensions");
+        const auto& applied = native::stage_telemetry[1];
+        Check(applied.requested_work_width == GLOBAL_W && applied.requested_work_height == GLOBAL_H
+            && applied.work_width == w && applied.work_height == h,
+              "selected global cap and applied physical dimensions remain distinct");
+        auto& feature = native::features.at(source_handle);
+        auto& slot = feature.slots[0];
+        auto& history = slot.look_history;
+        const auto published_before = history.state.timeline.published;
+        const bool pending_before = static_cast<bool>(history.state.pending);
+        history.state.Poll();
+        const auto published_after = history.state.timeline.published;
+        std::cout << "foveated look history phase=" << phase << " spatial=" << spatial
+                  << " source=" << feature.sr_sequence
+                  << " current=" << feature.look_source.pair.current.source.sequence
+                  << " order_owner=" << static_cast<bool>(feature.look_order)
+                  << " queue_hook=" << native::queue_tracking_active.load()
+                  << " delivery=" << staged_look << ':' << native::pending_look_deliveries.size()
+                  << " reset=" << eval.reset << " dims=" << history.width << 'x' << history.height
+                  << " pending=" << pending_before << " published="
+                  << published_before << ':' << published_after
+                  << " shaped=" << native::look_shaped_passes.load()
+                  << " writes=" << native::look_stability_passes.load()
+                  << " missing=" << native::look_motion_missing_passes.load() << '\n';
+        accumulated |= history.width == w && history.height == h && published_after != 0;
+        if (spatial) {
+          Check(eval.actual_motion != nullptr && eval.actual_depth != nullptr
+              && eval.actual_motion != motion.Get() && eval.actual_depth != depth.Get()
+              && eval.actual_motion->GetDesc().Width == w && eval.actual_motion->GetDesc().Height == h
+              && eval.actual_depth->GetDesc().Width == w && eval.actual_depth->GetDesc().Height == h
+              && eval.actual_scale == 1.f && slot.spatial_model,
+              "NGX receives matching physical depth/motion, no double-scaled motion");
+
+        } else {
+          Check(eval.actual_motion == motion.Get() && eval.actual_depth == depth.Get()
+              && eval.actual_scale == 2.f && !slot.spatial_model, "ordinary route retains original guides and scale");
+        }
+        const auto pixels = final.Pixels();
+        for (size_t p = 0; p < pixels.size(); p += 4) {
+          for (uint32_t channel = 0; channel < 4; ++channel) {
+            const int expected = static_cast<int>((PIXEL >> (channel * 8)) & 255u);
+            const int tolerance = (channel == 3 ? 0 : 2);
+            Check(std::abs(static_cast<int>(pixels[p + channel]) - expected) <= tolerance,
+                  "identity stand-in delivers complete original scene and exact alpha");
+          }
+        }
+        if (!observed) {
+          reset = eval.reset == 1;
+          observed = true;
+        }
+        if (eval.reset == 0) ++steady;
+      }
+      Check(observed && reset && steady == 2, "each layout reaches a stable matching model after its reset");
+      published_history[phase++] = accumulated;
+    }
+    Check(published_history[0], "ordinary layout publishes matching default optical-flow history");
+    Check(published_history[1], "the default temporal stage uses the compact guide and publishes compact history");
+    Check(published_history[2], "the restored ordinary layout publishes matching default optical-flow history");
+    inspect_spatial_guides = false;
+    capture_model_output = false;
+    evaluations.clear();
+    native::nr_foveated_enabled.store(false);
+    if (info != nullptr) {
+      for (uint64_t index = 0; index < info->GetNumStoredMessages(); ++index) {
+        size_t bytes = 0;
+        info->GetMessage(index, nullptr, &bytes);
+        std::vector<uint8_t> storage(bytes);
+        auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+        Check(SUCCEEDED(info->GetMessage(index, message, &bytes)), "foveated stage debug message");
+        Check(message->Severity != D3D12_MESSAGE_SEVERITY_ERROR
+                  && message->Severity != D3D12_MESSAGE_SEVERITY_CORRUPTION, message->pDescription);
+      }
+    }
+    std::cout << "foveated-stage-resolution NGX boundary: global=" << GLOBAL_W << 'x' << GLOBAL_H
+              << " spatial=" << compact.width << 'x' << compact.height << '\n';
+    std::cout << "PASS foveated-stage-resolution WARP+MOCK cap=64x43 compact-guides=yes restore=64x43 default-accumulation=on\n";
+    return 0;
+  } catch (const std::exception& error) {
+    inspect_spatial_guides = false;
+    capture_model_output = false;
+    std::cerr << "FAIL foveated-stage-resolution: " << error.what() << '\n';
+    return 1;
+  }
 }
 
 int Run(bool resolution_only = false, bool hardware = false, bool mixed_pair_only = false) {

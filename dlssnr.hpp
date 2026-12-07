@@ -93,6 +93,7 @@
 #include "bridge_params.hpp"
 #include "cmd_slots.hpp"
 #include "codec_gain.hpp"
+#include "foveated_nr_dx12.hpp"
 #include "declines.hpp"
 #include "diagnostic_policy.hpp"
 #include "detour_guard.hpp"
@@ -414,6 +415,7 @@ struct NrFeatureSlot {
   const void* fallback_parameters = nullptr;
   std::shared_ptr<submission::RecordingStatus> fallback_recording;
   bool control_mask_bound = false;
+  bool spatial_model = false;
   bool jitter_bound = false;
   std::optional<DepthReadLayout> depth_read_layout;
   uint8_t nr_hdr_mode = 0;  // hdr_mode the NR feature was created with
@@ -557,6 +559,13 @@ struct FeatureState {
   std::shared_ptr<control_mask_execution::Stream> control_mask_stream;
   std::shared_ptr<control_mask_execution::Stream> look_order;
   temporal_guides::Sequence look_source;
+  struct SpatialJitterReceipt {
+    uint64_t source_generation = 0, source_sequence = 0;
+    std::array<float, 2> jitter_uv{};
+    std::shared_ptr<submission::RecordingStatus> recording;
+  };
+  SpatialJitterReceipt spatial_jitter;
+  std::optional<uint64_t> spatial_allocation_failure_generation;
   std::optional<std::array<float, 2>> look_current_jitter;
   std::optional<std::array<float, 2>> look_previous_jitter;
   uint64_t source_generation = 0;
@@ -877,6 +886,10 @@ struct CodecPipeline {
   // The NR look stage: its own root signature (look::SerializeRootSignature)
   // and programs, created on first use (EnsureLookPipeline).
   look::Pipeline look;
+  ID3D12PipelineState* foveated_sdr_encode = nullptr;
+  ID3D12PipelineState* foveated_sdr_decode = nullptr;
+  ID3D12PipelineState* foveated_sdr_reduce_unshaped = nullptr;
+  foveated_nr::GuidePipeline spatial_guide_pipeline;
   // Cold adaptive activation prepares the existing device cache one PSO per
   // source opportunity. Disabling automatic sizing cannot turn remaining
   // preparation back into a synchronous batch.
@@ -1018,6 +1031,7 @@ struct FinalResources {
   const NVSDK_NGX_Handle* owner = nullptr;
   uint32_t adaptive_slot = 0;
   std::shared_ptr<uint8_t> adaptive_recording_token;
+  std::unique_ptr<foveated_nr::GuideWorkset> spatial_guides;
   // Optional second-pass working surfaces. Full-stage images are held by COM
   // references; this owned child has its own immutable descriptor heap.
   FinalResources* resolution_tail = nullptr;
@@ -1249,6 +1263,7 @@ struct EvaluationContract {
   bool ui_correction = false;
   uint32_t diagnostic_model_ui = 0;
   std::optional<bool> synthetic_depth_inverted;
+  bool spatial_motion_in_model_pixels = false;
 
   uint32_t DepthWidth() const { return (depth_width != 0 ? depth_width : input_width); }
   uint32_t DepthHeight() const { return (depth_height != 0 ? depth_height : input_height); }
@@ -3443,6 +3458,7 @@ inline std::atomic_bool chained_temporal_history = defaults::kChainedHistory;
 inline std::atomic_bool nr_follow_input_res = defaults::kFollowInputRes;
 inline std::atomic<float> nr_resolution_scale = defaults::kResolutionScale;
 inline std::atomic_bool nr_adaptive_enabled{false};
+inline std::atomic_bool nr_foveated_enabled{false};
 inline std::atomic<float> nr_adaptive_target_fps{60.f};
 inline std::atomic<float> nr_adaptive_min_scale{0.67f};
 inline std::atomic_uint32_t nr_adaptive_selected_levels{0};
@@ -6317,6 +6333,7 @@ inline const std::vector<const void*>& CollectWorksetGpuObjects(const FinalResou
           res.look_trace_histogram, res.look_trace_blocks}) {
       if (look_object != nullptr) objects.push_back(look_object);
     }
+    if (res.spatial_guides != nullptr) objects.push_back(res.spatial_guides.get());
     if (res.proxy != nullptr) objects.push_back(res.proxy);
     if (res.nr_output != nullptr) objects.push_back(res.nr_output);
     if (res.control_mask != nullptr) objects.push_back(res.control_mask);
@@ -7092,6 +7109,9 @@ inline void VisitCodecObjects(CodecPipeline* codec, auto visit) {
   visit(codec->commit_exposure);
   visit(codec->pedestal_reduce);
   visit(codec->resolve_v6);
+  visit(codec->foveated_sdr_encode);
+  visit(codec->foveated_sdr_decode);
+  visit(codec->foveated_sdr_reduce_unshaped);
   visit(codec->encode_v6);
   visit(codec->linearize);
   visit(codec->root_signature);
@@ -7896,7 +7916,9 @@ inline bool EnsureCodecRootSignature(ID3D12Device* device) {
   // layer checks a shader's declared cbuffer size against exactly this.  The
   // legacy shaders declare 80 B and never read past dword 19; dwords 24..27
   // are the v6-only style highlight guard plus alignment pad.
-  root_parameters[2].Constants.Num32BitValues = 28;
+  // The opt-in SDR variant appends two contiguous, eight-dword axes after
+  // the legacy 20-dword layout; ordinary SDR and HDR bind the existing maps.
+  root_parameters[2].Constants.Num32BitValues = 36;
   root_parameters[2].Constants.ShaderRegister = 0;
   root_parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
   root_parameters[3].DescriptorTable.NumDescriptorRanges = 1;
@@ -8074,6 +8096,19 @@ inline bool EnsureControlMaskPipeline(ID3D12Device* device) {
       && CreateCodecPipelineState(
           device, __control_mask, &codec_pipeline.control_mask,
           L"" NR_NEXUS_NAME " ControlMask generator", "ControlMask generator");
+}
+
+inline bool EnsureFoveatedSdrPipeline(ID3D12Device* device) {
+  return EnsureCodecRootSignature(device)
+      && CreateCodecPipelineState(device, __foveated_nr_sdr_encode, &codec_pipeline.foveated_sdr_encode,
+          L"" NR_NEXUS_NAME " spatial SDR encode", "spatial SDR encode")
+      && CreateCodecPipelineState(device, __foveated_nr_sdr_decode, &codec_pipeline.foveated_sdr_decode,
+          L"" NR_NEXUS_NAME " spatial SDR decode", "spatial SDR decode")
+      && CreateCodecPipelineState(device, __foveated_nr_sdr_reduce_unshaped, &codec_pipeline.foveated_sdr_reduce_unshaped,
+          L"" NR_NEXUS_NAME " spatial SDR unshaped measurement", "spatial SDR unshaped measurement")
+      && codec_pipeline.spatial_guide_pipeline.Ensure(device,
+          {std::data(__foveated_nr_guides), std::size(__foveated_nr_guides)},
+          renodx::utils::directx::pD3D12SerializeRootSignature);
 }
 
 inline bool EnsureLegacyCodecPipeline(ID3D12Device* device) {
@@ -9823,10 +9858,12 @@ inline bool EnsureNrFeature(
     uint32_t input_height,
     uint32_t output_width,
     uint32_t output_height,
-    bool original_signed_runtime = false) {
+    bool original_signed_runtime = false,
+    std::optional<uint32_t> spatial_create_flags = std::nullopt) {
 #if defined(NR_NEXUS_TEST_NATIVE_NGX) && defined(NR_NEXUS_TEST_COLD_CPU_TRACE)
   const ColdCpuTraceScope cold_trace("EnsureNrFeature");
 #endif
+  const uint32_t nr_create_flags = spatial_create_flags.value_or(state.create_flags);
   NrFeatureSlot& slot = state.slots[slot_index];
   if (slot.handle != nullptr) {
     if (control_mask_use_core_context.load() || direct_api.borrowed_core_context) {
@@ -9858,7 +9895,7 @@ inline bool EnsureNrFeature(
   }
   uint32_t create_input_width = input_width, create_input_height = input_height;
   uint32_t create_output_width = output_width, create_output_height = output_height;
-  if (active_adaptive_frame != nullptr && active_adaptive_frame->upper_capacity
+  if (!spatial_create_flags && active_adaptive_frame != nullptr && active_adaptive_frame->upper_capacity
       && active_adaptive_frame->preparing && logical_pass == 0 && slot.nr_preset == 2) {
     const auto capacity = active_adaptive_frame->upper[logical_pass];
     if (capacity.width >= input_width && capacity.height >= input_height
@@ -9875,7 +9912,7 @@ inline bool EnsureNrFeature(
         .init_generation = original_nr_init_generation, .core_create = core_create_feature,
         .list_type = command_list->GetType(),
         .extent = {create_input_width, create_input_height, create_output_width, create_output_height},
-        .flags = NrCreateFlags(state.create_flags, resources.hdr_mode != 0), .preset = slot.nr_preset,
+        .flags = NrCreateFlags(nr_create_flags, resources.hdr_mode != 0), .preset = slot.nr_preset,
         .hdr = resources.hdr_mode != 0};
   }
   if (slot.signed_create_proof != create_key) {
@@ -9919,7 +9956,7 @@ inline bool EnsureNrFeature(
   }
   NVSDK_NGX_Parameter* parameters = slot.parameters;
   SetNrCreateParameters(parameters, create_input_width, create_input_height, create_output_width,
-                        create_output_height, state.create_flags, resources.hdr_mode != 0, slot.nr_preset);
+                        create_output_height, nr_create_flags, resources.hdr_mode != 0, slot.nr_preset);
   // v8.5.0-rc8: the create's shape before it runs.  Endfield rc4/rc5 died in
   // a bridge create that never returned (a C++ throw 2.5 s in, no outcome
   // line); the crash line says inside=nr-create, and this line says which.
@@ -9927,7 +9964,7 @@ inline bool EnsureNrFeature(
   snprintf(starting, sizeof(starting),
            "feature 18 create starting: NR input %ux%u -> output %ux%u, flags 0x%x, %s%s",
            create_input_width, create_input_height, create_output_width, create_output_height,
-           static_cast<unsigned>(state.create_flags), resources.hdr_mode != 0 ? "HDR" : "SDR",
+           static_cast<unsigned>(nr_create_flags), resources.hdr_mode != 0 ? "HDR" : "SDR",
            slot_index != 0 ? " (stack pass)" : "");
   Log(reshade::log::level::info, starting);
 
@@ -10076,7 +10113,8 @@ inline bool EnsureNrFeature(
       queue_tracking_active.load(std::memory_order_relaxed);
   slot.configuration_generation = configuration_generation.load();
   slot.nr_hdr_mode = resources.hdr_mode;
-  slot.nr_create_flags = NrCreateFlags(state.create_flags, resources.hdr_mode != 0);
+  slot.spatial_model = spatial_create_flags.has_value();
+  slot.nr_create_flags = NrCreateFlags(nr_create_flags, resources.hdr_mode != 0);
   slot.create_input_width = create_input_width;
   slot.create_input_height = create_input_height;
   slot.create_output_width = create_output_width;
@@ -10222,11 +10260,11 @@ inline void SetEvaluationParameters(
   NVSDK_NGX_Parameter_SetF(
       parameters,
       "DLSSNR.MVecScaleX",
-      frame.motion_scale_x * motion_scale_x_multiplier.load());
+      (frame.spatial_motion_in_model_pixels ? 1.f : frame.motion_scale_x * motion_scale_x_multiplier.load()));
   NVSDK_NGX_Parameter_SetF(
       parameters,
       "DLSSNR.MVecScaleY",
-      frame.motion_scale_y * motion_scale_y_multiplier.load());
+      (frame.spatial_motion_in_model_pixels ? 1.f : frame.motion_scale_y * motion_scale_y_multiplier.load()));
   // Parameter blocks persist across frames, and NGX cannot erase one key.
   // Leave never-supplied jitter unset, but neutralize a previous pair once
   // when the complete source pair disappears, including a partial pair.
@@ -11742,6 +11780,7 @@ inline void RunBlackLevelRestore(
 #if defined(NR_NEXUS_DEV_CONTROL)
     , uint64_t inline_restore_serial = 0
 #endif
+    , const std::array<foveated_nr::FoveatedAxis, 2>* spatial_axes = nullptr
 ) {
   if (codec_mode.load() == 0 || resources.hdr_mode != 0) return;
   if (codec_pipeline.block_mean_reduce == nullptr
@@ -11761,12 +11800,13 @@ inline void RunBlackLevelRestore(
   // The unshaped reduce resolves this pass's codec set (P and the unshaped N
   // at the NR resolution) exactly as the decode does; the classic one reads
   // neither extent.
+  auto* unshaped_reduce = (spatial_axes != nullptr ? codec_pipeline.foveated_sdr_reduce_unshaped
+                                                   : codec_pipeline.block_mean_reduce_unshaped);
+  const bool use_unshaped = measure_unshaped && unshaped_reduce != nullptr;
   BindCodec(
       command_list,
       resources,
-      measure_unshaped && codec_pipeline.block_mean_reduce_unshaped != nullptr
-          ? codec_pipeline.block_mean_reduce_unshaped
-          : codec_pipeline.block_mean_reduce,
+      (use_unshaped ? unshaped_reduce : codec_pipeline.block_mean_reduce),
       srv_table_start,
       write_uav_index,
       width,
@@ -11783,6 +11823,9 @@ inline void RunBlackLevelRestore(
       diffuse_white,
       pass_transfer,
       pass_color);
+  if (use_unshaped && spatial_axes != nullptr) {
+    command_list->SetComputeRoot32BitConstants(2, 16, spatial_axes->data(), 20);
+  }
   // One 32x32 block per 16x16-thread group (kReduceMain): the block grid IS
   // the dispatch. The historical /16 shape launched 16x fewer groups than
   // the grid, leaving all but a corner of the block-mean texture at zero -
@@ -12270,9 +12313,12 @@ inline LookRoute RunLookStage(
         .texture_size = extent,
         .full_source_size = game_raster ? std::array{res.width, res.height} : chain.motion_source_size,
         .work_size = {res.input_width, res.input_height},
-        .velocity_scale = game_raster ? std::array{chain.motion_scale[0] * motion_scale_x_multiplier.load(),
-                                                  chain.motion_scale[1] * motion_scale_y_multiplier.load()}
-                                      : std::array{1.f, 1.f},
+        // A compact spatial guide already includes the game's scale and the
+        // user's velocity multiplier. Its displacement is in model pixels.
+        .velocity_scale = (game_raster && !frame.spatial_motion_in_model_pixels
+            ? std::array{chain.motion_scale[0] * motion_scale_x_multiplier.load(),
+                         chain.motion_scale[1] * motion_scale_y_multiplier.load()}
+            : std::array{1.f, 1.f}),
         .current_jitter = chain.current_jitter,
         .previous_jitter = chain.previous_jitter,
     };
@@ -15387,6 +15433,7 @@ __declspec(noinline) inline void SetPresentCaptureMeta(
 struct AdaptiveDelivery {
   adaptive_resolution::Frame frame;
   adaptive_resolution::Sizes actual{};
+  std::optional<adaptive_resolution::Sizes> spatial_global;
   const NVSDK_NGX_Handle* source = nullptr;
   uint64_t source_generation = 0;
   uint64_t source_sequence = 0;
@@ -15399,6 +15446,15 @@ struct AdaptiveDelivery {
   DXGI_FORMAT borrowed_edit_format = DXGI_FORMAT_UNKNOWN;
   uint32_t borrowed_edit_encoding = 0;
 };
+
+inline const std::array<foveated_nr::FoveatedAxis, 2> kFoveatedWorkAxes{
+    foveated_nr::MakeAxis(.56f, .15f, .11f, .49f),
+    foveated_nr::MakeAxis(.43f, .12f, .11f, .52f)};
+
+inline adaptive_resolution::Sizes::value_type FoveatedWorkSize(adaptive_resolution::Sizes::value_type global) {
+  return {.width = foveated_nr::CompactExtent(global.width, kFoveatedWorkAxes[0]),
+          .height = foveated_nr::CompactExtent(global.height, kFoveatedWorkAxes[1])};
+}
 
 inline void ObserveEditReuse(edit_reuse::State* cache, DXGI_FORMAT color_format, uint8_t hdr_mode, uint32_t encoding);
 
@@ -15428,14 +15484,23 @@ inline void ResolveAdaptiveDelivery(const AdaptiveDelivery& delivery, bool deliv
       }
     }
   }
-  if (delivered && delivery.complete && delivery.actual == frame.sizes) {
+  auto expected = frame.sizes;
+  if (delivery.spatial_global) {
+    expected[0] = FoveatedWorkSize(frame.sizes[0]);
+  }
+  const bool model_size_matches = delivery.actual == expected;
+  const bool original_tier_matches = (!delivery.spatial_global || *delivery.spatial_global == frame.sizes);
+  if (delivered && delivery.complete && model_size_matches && original_tier_matches) {
     if (frame.delivery != nullptr) {
       *frame.delivery = adaptive_resolution::DeliveryReceipt::DELIVERED;
     }
     const int64_t now = SteadyNowNs();
-    const bool same_grid = session.applied_ns != 0 && session.status.applied == delivery.actual;
-    session.Applied(frame.generation, delivery.actual, now);
-    if (delivery.upscaled_edit_cadence.has_value() && session.status.applied == delivery.actual) {
+    // The outer controller applies the chosen uniform tier, while 'actual'
+    // and stage telemetry retain the physical NR dimensions used by NGX.
+    const auto& delivered_tier = (delivery.spatial_global ? *delivery.spatial_global : delivery.actual);
+    const bool same_grid = session.applied_ns != 0 && session.status.applied == delivered_tier;
+    session.Applied(frame.generation, delivered_tier, now);
+    if (delivery.upscaled_edit_cadence.has_value() && session.status.applied == delivered_tier) {
       session.ConfirmEditCadence(delivery.source_sequence, *delivery.upscaled_edit_cadence, same_grid, now);
     }
   } else if (frame.comparison_generation == session.comparison_generation) {
@@ -16523,6 +16588,75 @@ inline bool RecordInline(
       && nr_model::SupportsControlMask(direct_runtime_requirements.file_version);
   const bool control_mask_requested = control_mask_enabled.load(std::memory_order_relaxed);
   const bool control_mask_eligible = control_mask_requested && control_mask_route_eligible;
+  std::optional<std::array<float, 2>> spatial_jitter_uv;
+  std::optional<MotionWindow> spatial_source_motion;
+  foveated_nr::GuideConstants spatial_guides{};
+  DXGI_FORMAT spatial_motion_format = DXGI_FORMAT_UNKNOWN;
+  DXGI_FORMAT spatial_depth_format = DXGI_FORMAT_UNKNOWN;
+  const bool spatial_route = nr_foveated_enabled.load(std::memory_order_relaxed)
+      && present == nullptr && bridge_source == nullptr && !prepare_models_only
+      && execution_stage == stage_plan::Stage::UPSCALED && group.begin == 0 && requested_stack == 1
+      && !plan.mixed && hdr_mode == 0 && !control_mask_requested && !look_mode.load()
+      // Alternative full-output transports sample a uniform grid. Keep the
+      // user's selected transport until it can consume spatial coordinates.
+      && look_upsample.load() == look::kUpsampleClassic
+      && !edit_reuse_enabled.load() && motion != nullptr && depth != nullptr
+      && feature.source_generation != 0 && feature.sr_sequence != 0
+      && feature.spatial_allocation_failure_generation != configuration_generation.load();
+  bool spatial_history_ready = false;
+  if (spatial_route && (spatial_jitter_uv = LookJitter(current))) {
+    const auto readable_2d = [](const D3D12_RESOURCE_DESC& resource) {
+      return resource.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && resource.Width <= UINT32_MAX
+          && resource.DepthOrArraySize == 1 && resource.SampleDesc.Count == 1
+          && (resource.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0;
+    };
+    const auto& motion_window = spatial_source_motion.emplace(ResolveMotionWindow(feature.create_flags, current.motion_x, current.motion_y,
+        current.input_width, current.input_height, width, height, motion_desc.Width, motion_desc.Height));
+    spatial_motion_format = ConcreteResourceFormat(motion_desc.Format);
+    spatial_depth_format = ControlMaskDepthViewFormat(depth_desc.Format);
+    const bool format_ok = (spatial_motion_format == DXGI_FORMAT_R16G16_FLOAT || spatial_motion_format == DXGI_FORMAT_R32G32_FLOAT
+        || spatial_motion_format == DXGI_FORMAT_R16G16B16A16_FLOAT || spatial_motion_format == DXGI_FORMAT_R32G32B32A32_FLOAT)
+        && spatial_depth_format != DXGI_FORMAT_UNKNOWN;
+    if (!readable_2d(motion_desc) || !readable_2d(depth_desc) || !format_ok || motion_window.outside
+        || !SubrectFits(current.depth_x, current.depth_y, current.input_width, current.input_height, depth_desc)) {
+      spatial_jitter_uv.reset();
+    } else {
+      const auto& prior = feature.spatial_jitter;
+      spatial_history_ready = prior.source_generation == feature.source_generation
+          && prior.source_sequence != 0 && prior.source_sequence + 1 == feature.sr_sequence
+          && prior.recording != nullptr && (prior.recording->submitted.load()
+              || submission::RecordingIdentity(command_list) == std::pair{prior.recording->list, prior.recording->generation});
+      const bool jitter_in_motion = (feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+      const auto mapping = look::MapAccumulationMotion({
+          .origin = look::AccumulationMotion::NATIVE,
+          .units = look::MotionDisplacement::GRID_PIXELS,
+          .sample_raster = look::MotionRaster::JITTERED,
+          .displacement_raster = (jitter_in_motion ? look::MotionRaster::JITTERED : look::MotionRaster::UNJITTERED),
+          .color_raster = look::MotionRaster::UNJITTERED,
+          .sampled_region = {current.motion_x, current.motion_y, motion_window.width, motion_window.height},
+          .visible_source = {0, 0, width, height},
+          .texture_size = {static_cast<uint32_t>(motion_desc.Width), motion_desc.Height},
+          .full_source_size = {width, height},
+          .work_size = {1u, 1u},
+          .velocity_scale = {current.motion_scale_x * motion_scale_x_multiplier.load(),
+                             current.motion_scale_y * motion_scale_y_multiplier.load()},
+          .current_jitter = spatial_jitter_uv,
+          .previous_jitter = (spatial_history_ready ? std::optional(prior.jitter_uv) : spatial_jitter_uv)});
+      if (!mapping || !EnsureFoveatedSdrPipeline(device)) {
+        spatial_jitter_uv.reset();
+      } else {
+        spatial_guides = {
+            .motion_to_source_uv = mapping->scale,
+            .depth_view = {current.depth_x, current.depth_y, current.input_width, current.input_height},
+            .motion_view = {mapping->base[0], mapping->base[1], mapping->grid[0], mapping->grid[1]},
+            .depth_sample_bias_uv = *spatial_jitter_uv,
+            .motion_sample_bias_uv = {mapping->sample_bias[0] / static_cast<float>(mapping->grid[0]),
+                                      mapping->sample_bias[1] / static_cast<float>(mapping->grid[1])},
+            .history_displacement_bias_uv = mapping->displacement_bias,
+            .x = kFoveatedWorkAxes[0], .y = kFoveatedWorkAxes[1]};
+      }
+    }
+  }
 
   // NR working resolution (v5).  Shared controls with the pre-SR path; the
   // reference here is the DLSS output resolution.  The NR feature always
@@ -16601,7 +16735,7 @@ inline bool RecordInline(
   // bilinear single-model B path. Equivalent Look and size requests share it.
   const bool lower_reuse_shape = requested_stack == 1 && edit_reuse_model_request == 2u
       && bilinear_edit && edit_reuse_inputs_eligible(false, false);
-  const bool potential_fixed_reuse = nr_adaptive_enabled.load() && fixed_inline_source && no_fg_owner()
+  const bool potential_fixed_reuse = !spatial_jitter_uv && nr_adaptive_enabled.load() && fixed_inline_source && no_fg_owner()
       && edit_reuse_inputs_eligible(false, edit_reuse_stack_shape);
   const AdaptiveEditCadence edit_cadence{
       .upper = potential_fixed_reuse,
@@ -16965,6 +17099,18 @@ inline bool RecordInline(
       prepare_models_only ? &feature : nullptr, restore_preparation_debounce);
   const bool dims_committed =
       CommitNrResolution(feature, nr_input_width, nr_input_height, group.begin);
+  const adaptive_resolution::Sizes::value_type global_size{.width = nr_input_width, .height = nr_input_height};
+  const auto spatial_size = FoveatedWorkSize(global_size);
+  const bool spatial_active = spatial_jitter_uv.has_value() && spatial_size.width != 0 && spatial_size.height != 0
+      && (spatial_size.width < global_size.width || spatial_size.height < global_size.height);
+  std::optional<uint32_t> spatial_create_flags;
+  if (spatial_active) {
+    nr_input_width = spatial_size.width;
+    nr_input_height = spatial_size.height;
+    spatial_guides.work_size = {nr_input_width, nr_input_height};
+    spatial_create_flags = feature.create_flags & ~(NVSDK_NGX_DLSS_Feature_Flags_MVJittered
+        | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes);
+  }
   const bool edit_reuse_committed_geometry = (nr_input_width == width && nr_input_height == height)
       || (edit_reuse_fixed_bilinear && nr_input_width != 0 && nr_input_height != 0
           && nr_input_width <= width && nr_input_height <= height);
@@ -17009,6 +17155,10 @@ inline bool RecordInline(
     for (uint32_t pass = 0; pass < requested_stack; ++pass) {
       adaptive_recording->delivery.actual[group.begin + pass] = {.width = pass_widths[pass], .height = pass_heights[pass]};
     }
+    if (spatial_active) {
+      adaptive_recording->delivery.spatial_global.emplace();
+      (*adaptive_recording->delivery.spatial_global)[0] = global_size;
+    }
   }
   LogNrWorkingResolutionReduced(width, height, nr_input_width, nr_input_height);
   // The runtime maps motion vectors from the provided MVec grid to its own
@@ -17023,8 +17173,8 @@ inline bool RecordInline(
   const bool hdr_changed = feature.slots[0].handle != nullptr
       && feature.slots[0].nr_hdr_mode != hdr_mode;
   const bool create_flags_changed = std::ranges::any_of(feature.slots,
-      [flags = NrCreateFlags(feature.create_flags, hdr_mode != 0)](const NrFeatureSlot& slot) {
-        return slot.handle != nullptr && slot.nr_create_flags != flags;
+      [flags = NrCreateFlags(spatial_create_flags.value_or(feature.create_flags), hdr_mode != 0), spatial_active](const NrFeatureSlot& slot) {
+        return slot.handle != nullptr && (slot.nr_create_flags != flags || slot.spatial_model != spatial_active);
       });
   if (dimensions_changed || second_dims_committed || configuration_changed || hdr_changed || create_flags_changed) {
     ++stage_stats.rebuilds;
@@ -17064,8 +17214,8 @@ inline bool RecordInline(
         feature.slots[second_dims_committed && !dimensions_changed ? 1 : 0].pending_reset_reasons);
   }
 
-  feature.input_width = nr_input_width;
-  feature.input_height = nr_input_height;
+  feature.input_width = global_size.width;
+  feature.input_height = global_size.height;
   feature.output_width = width;
   feature.output_height = height;
   feature.motion_x = current.motion_x;
@@ -17332,6 +17482,22 @@ inline bool RecordInline(
     present_hdr_pedestal_active.store(false, std::memory_order_relaxed);
     present_hdr_pedestal_reason.store(present_hdr_pedestal::Reason::NON_V6, std::memory_order_relaxed);
   }
+  const foveated_nr::GuideWorkset::Binding* spatial_binding = nullptr;
+  if (spatial_active && setup_ok) {
+    if (workset->spatial_guides == nullptr) {
+      workset->spatial_guides = std::make_unique<foveated_nr::GuideWorkset>();
+    }
+    auto& resources = *workset->spatial_guides;
+    if (resources.EnsureTextures(device, spatial_guides.work_size)) {
+      spatial_binding = resources.Bind(device, depth, spatial_depth_format, motion, spatial_motion_format);
+    }
+    if (spatial_binding == nullptr) {
+      feature.spatial_allocation_failure_generation = configuration_generation.load();
+      device->Release();
+      return false;
+    }
+  }
+  const std::array spatial_axes{spatial_guides.x, spatial_guides.y};
   // Exact submission-use proof (issue 01): this evaluate's recordings on the
   // game's list can reference the workset's GPU objects.
   if (setup_ok) {
@@ -17612,8 +17778,9 @@ inline bool RecordInline(
   // The display grid of the after path is the DLSS output rect.
   const MotionWindow motion_window = (temporal_motion_bound
       ? MotionWindow{.width = static_cast<uint32_t>(motion_desc.Width), .height = motion_desc.Height}
+      : (spatial_source_motion ? *spatial_source_motion
       : ResolveMotionWindow(frame.create_flags, frame.motion_x, frame.motion_y, frame.input_width,
-                           frame.input_height, width, height, motion_desc.Width, motion_desc.Height));
+                           frame.input_height, width, height, motion_desc.Width, motion_desc.Height)));
   frame.motion_width = motion_window.width;
   frame.motion_height = motion_window.height;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -18033,7 +18200,7 @@ inline bool RecordInline(
               nr_input_height,
               feature_out_width,
               feature_out_height,
-              present != nullptr && present->original_signed_runtime);
+              present != nullptr && present->original_signed_runtime, spatial_create_flags);
       if (created && recording != nullptr) {
         recording->model_created_mask |= 1u << pass;
       }
@@ -18090,7 +18257,7 @@ inline bool RecordInline(
       BindCodec(
           command_list,
           res,
-          codec_pipeline.encode,
+          (spatial_active ? codec_pipeline.foveated_sdr_encode : codec_pipeline.encode),
           srv_table_start,
           kDescriptorProxyUav,
           nr_input_width,
@@ -18107,7 +18274,10 @@ inline bool RecordInline(
           frame_diffuse_white,
           pass_transfer,
           pass_color);
-      if (look_chain.settings[pass].upsample == look::kUpsampleAreaInput
+      if (spatial_active) {
+        command_list->SetComputeRoot32BitConstants(2, 16, spatial_axes.data(), 20);
+      }
+      if (!spatial_active && look_chain.settings[pass].upsample == look::kUpsampleAreaInput
           && (look_chain.wanted & res.look_surfaces & kLookSurfaceTransport) != 0) {
         command_list->SetComputeRoot32BitConstants(2, 1, &kAreaEncode, 16);
       }
@@ -18165,6 +18335,7 @@ inline bool RecordInline(
     res.nr_output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     const bool layer_edit_reuse = edit_group.valid && !edit_group.terminal;
     const bool single_edit_reuse = edit_reuse_route_eligible && !same_stage_stack;
+    EvaluationContract spatial_look_frame;
     if (timers_active && !single_edit_reuse && !layer_edit_reuse) {
       // Preserve the per-frame evaluation span, including ControlMask work.
       gpu_timers::Mark(command_list, gpu_timers::PassEvalStart(pass));
@@ -18265,9 +18436,27 @@ inline bool RecordInline(
             mask_uses_estimated_depth ? &present->control_mask_depth_frame : nullptr);
       }
       EvaluationContract model_frame = frame;
-      if (edit.composed_motion) {
+      if (spatial_active) {
+        auto& resources = *res.spatial_guides;
+        resources.Record(command_list, codec_pipeline.spatial_guide_pipeline, *spatial_binding, spatial_guides);
+        model_frame.motion = resources.motion.Get();
+        model_frame.depth = resources.depth.Get();
+        model_frame.motion_x = model_frame.motion_y = model_frame.depth_x = model_frame.depth_y = 0;
+        model_frame.motion_width = model_frame.depth_width = nr_input_width;
+        model_frame.motion_height = model_frame.depth_height = nr_input_height;
+        model_frame.create_flags = *spatial_create_flags;
+        model_frame.spatial_motion_in_model_pixels = true;
+        model_frame.jitter_x = model_frame.jitter_y = 0.f;
+        model_frame.has_jitter = true;
+        if (!spatial_history_ready) {
+          model_frame.frame_reset = 1;
+          feature.slots[pass].look_history.state.Invalidate();
+        }
+        spatial_look_frame = model_frame;
+      }
+      if (!spatial_active && edit.composed_motion) {
         model_frame.motion = edit.cache->composed_motion.Get();
-      } else if (edit_group.layers[0].composed_motion) {
+      } else if (!spatial_active && edit_group.layers[0].composed_motion) {
         model_frame.motion = edit_group.layers[0].cache->composed_motion.Get();
       }
       SetEvaluationParameters(
@@ -18501,11 +18690,22 @@ inline bool RecordInline(
     LookRoute route{srv_table_start, nr_input_width, nr_input_height, nr_input_width, nr_input_height};
     const uint32_t pass_confidence_slot = (&res == workset
         ? estimated_confidence_slot : prepare_estimated_confidence(&res));
+    const EvaluationContract* accumulation_frame = &one_step_look_frame;
+    if (spatial_active) {
+      accumulation_frame = &spatial_look_frame;
+      // Preserve the current colour timeline and any queue refusal. Only its
+      // motion raster is replaced, by the matching output of this command list.
+      if (look_chain.origin == look::AccumulationMotion::NATIVE && look_chain.motion_resource == frame.motion) {
+        look_chain.motion_resource = spatial_look_frame.motion;
+        look_chain.current_jitter = std::array{0.f, 0.f};
+        look_chain.previous_jitter = std::array{0.f, 0.f};
+      }
+    }
     if (!edit.reused || !edit_reuse_adaptive_route || !look_chain.suspended) {
       look_edit_definition = LookEditDefinition(look_edit_definition, look_chain.settings[pass], feature.slots[pass],
           bound_look_mask, pass_transfer, pass_color, res.input_width, res.input_height);
       route = RunLookStage(
-          command_list, device, res, feature.slots[pass], pass, look_chain, one_step_look_frame, look_edit_definition, group.begin, edit.reused
+          command_list, device, res, feature.slots[pass], pass, look_chain, *accumulation_frame, look_edit_definition, group.begin, edit.reused
 #if defined(NR_NEXUS_DEV_CONTROL)
           , bridge_model_serial
 #endif
@@ -18582,7 +18782,7 @@ inline bool RecordInline(
       BindCodec(
           command_list,
           res,
-          codec_pipeline.decode,
+          (spatial_active ? codec_pipeline.foveated_sdr_decode : codec_pipeline.decode),
           route.srv_set,
           write_uav_index,
           width,
@@ -18600,6 +18800,9 @@ inline bool RecordInline(
           pass_transfer,
           pass_color,
           (restore_sdr ? kEstimatedConfidenceRingSize : sdr_confidence_slot));
+      if (spatial_active) {
+        command_list->SetComputeRoot32BitConstants(2, 16, spatial_axes.data(), 20);
+      }
     }
     command_list->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
     UavBarrier(command_list, write_surface);
@@ -18641,6 +18844,7 @@ inline bool RecordInline(
 #if defined(NR_NEXUS_DEV_CONTROL)
           , inline_restore_serial
 #endif
+          , (spatial_active ? &spatial_axes : nullptr)
       );
     }
     capture_stage("post_restore", write_surface, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -19324,6 +19528,10 @@ inline bool RecordInline(
     return true;
   }
   stage_scope.complete = executed + 1 == static_cast<int32_t>(requested_stack);
+  if (spatial_active && stage_scope.complete && model_evaluated && !adaptive.preparing) {
+    feature.spatial_jitter = {.source_generation = feature.source_generation, .source_sequence = feature.sr_sequence,
+        .jitter_uv = *spatial_jitter_uv, .recording = submission::ObserveRecording(command_list)};
+  }
   if (executed < 0) {
     // Fresh-slot maturation: NR did not run, the image passed through.
     publish_edit_monitor(EditReuseDelivery::ORIGINAL, EditReuseBlock::HISTORY);
@@ -32573,6 +32781,8 @@ inline constexpr Setting kSetFollowInputRes{
 inline constexpr Setting kSetResolutionScale{
     "NRResolutionScale", &nr_resolution_scale, defaults::kResolutionScale,
     SettingEffect::kNone};
+inline constexpr Setting kSetFoveatedEnabled{
+    "NRFoveatedEnabled", &nr_foveated_enabled, false, SettingEffect::kRecreate};
 inline constexpr Setting kSetAdaptiveEnabled{
     "NRAdaptiveEnabled", &nr_adaptive_enabled, false, SettingEffect::kNone};
 inline constexpr Setting kSetAdaptiveTargetFps{
@@ -33077,7 +33287,7 @@ inline constexpr const Setting* kFrameGenerationSettings[] = {
     &kSetFfxSafetyMargin, &kSetFfxVariance, &kSetFfxHybridSleep, &kSetFfxHybridSpin, &kSetFfxFenceEvent,
 };
 inline constexpr const Setting* kPerformanceSettings[] = {
-    &kSetFollowInputRes, &kSetResolutionScale, &kSetLookUpsample,
+    &kSetFollowInputRes, &kSetResolutionScale, &kSetLookUpsample, &kSetFoveatedEnabled,
     &kSetAdaptiveEnabled, &kSetAdaptiveTargetFps, &kSetAdaptiveMinScale, &kSetAdaptiveLevelCount,
     &kSetAdaptiveLimitedResidency, &kSetAdaptiveResourceStrategy, &kSetEditReuse};
 inline constexpr const Setting* kStackingSettings[] = {
@@ -39055,6 +39265,7 @@ inline void LoadConfiguration() {
   bool saved_follow_input = defaults::kFollowInputRes;
   float saved_res_scale = defaults::kResolutionScale;
   bool saved_adaptive_enabled = false;
+  bool saved_foveated_enabled = false;
   float saved_adaptive_target_fps = 60.f;
   float saved_adaptive_min_scale = 0.67f;
   uint32_t saved_adaptive_selected_levels = 0u;
@@ -39411,6 +39622,7 @@ inline void LoadConfiguration() {
   configuration::Get(
       nullptr, kConfigSection, "NRResolutionScale", saved_res_scale);
   configuration::Get(nullptr, kConfigSection, "NRAdaptiveEnabled", saved_adaptive_enabled);
+  configuration::Get(nullptr, kConfigSection, "NRFoveatedEnabled", saved_foveated_enabled);
   configuration::Get(nullptr, kConfigSection, "NRAdaptiveTargetFPS", saved_adaptive_target_fps);
   configuration::Get(nullptr, kConfigSection, "NRAdaptiveMinScale", saved_adaptive_min_scale);
   configuration::Get(nullptr, kConfigSection, "NRAdaptiveLevelCount", saved_adaptive_selected_levels);
@@ -39905,6 +40117,7 @@ inline void LoadConfiguration() {
       saved_res_scale, defaults::kResolutionScale, 0.33f, 1.f,
       "NRResolutionScale");
   nr_adaptive_enabled = saved_adaptive_enabled;
+  nr_foveated_enabled = saved_foveated_enabled;
   nr_adaptive_target_fps = SanitizeFloatKey(saved_adaptive_target_fps, 60.f, 30.f, 360.f,
       "NRAdaptiveTargetFPS");
   nr_adaptive_min_scale = SanitizeFloatKey(saved_adaptive_min_scale, 0.67f, 0.33f, 1.f,

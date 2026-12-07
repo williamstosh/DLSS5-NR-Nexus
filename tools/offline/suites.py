@@ -41,6 +41,7 @@ NATIVE_CASE_EVIDENCE = {
     "same-stage-model-pair": ("NATIVE_GPU", "MOCK"),
     "same-stage-mixed-pair": ("WARP", "MOCK"),
     "stage-resolution": ("WARP", "MOCK"),
+    "foveated-stage-resolution": ("WARP", "MOCK"),
     "stage-resolution-hardware": ("NATIVE_GPU", "MOCK"),
     "render-stage-resolution": ("WARP", "MOCK"),
     "render-stage-resolution-hardware": ("NATIVE_GPU", "MOCK"),
