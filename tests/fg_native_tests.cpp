@@ -841,7 +841,7 @@ namespace foveated_nr_native_cases {
 inline int Run(const char* project_id_path, const char* shader_path);
 inline int RunRoi(const char* project_id_path, const char* shader_path);
 inline int RunBudget(const char* project_id_path, const char* shader_path);
-inline int RunPairedBudget(const char* project_id_path, const char* shader_path);
+inline int RunPairedBudget(const char* project_id_path, const char* shader_path, bool compose_global);
 }
 #endif
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
@@ -936,7 +936,10 @@ int main(int argc, char** argv) {
     return foveated_nr_native_cases::RunBudget(argv[2], argv[3]);
   }
   if (argc == 4 && std::strcmp(argv[1], "--foveated-nr-budget-paired-native") == 0) {
-    return foveated_nr_native_cases::RunPairedBudget(argv[2], argv[3]);
+    return foveated_nr_native_cases::RunPairedBudget(argv[2], argv[3], false);
+  }
+  if (argc == 4 && std::strcmp(argv[1], "--foveated-nr-global-coexist-native") == 0) {
+    return foveated_nr_native_cases::RunPairedBudget(argv[2], argv[3], true);
   }
 #endif
   if (argc == 3 && std::strcmp(argv[1], "--adaptive-resource-strategy-native") == 0) {

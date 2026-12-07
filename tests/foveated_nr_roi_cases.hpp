@@ -43,6 +43,7 @@ struct RoiTrial {
   bool low_layer = false;
   bool moves = false;
   bool reset_moving = false;
+  std::array<UINT, 2> global_work{};
   std::unique_ptr<Arm> base;
   std::vector<std::unique_ptr<Arm>> overlays;
   ComPtr<ID3D12Resource> composition;
@@ -57,20 +58,22 @@ struct RoiTrial {
       write[0] += shift;
       Rect read = Halo(write, halo, source.width, source.height);
       auto& c = overlays[i]->parameters;
-      if (!initial) {
-        Check(read[2] == c.work_size[0] && read[3] == c.work_size[1], "moving ROI preserves its physical extent");
-        c.prev_x = c.now_x;
-        c.prev_y = c.now_y;
-      }
-      c.work_size = {read[2], read[3]};
-      c.now_x = layout::MakeAxis(.5f, .2f, .1f, 1.f, static_cast<float>(read[0]) / source.width,
+      const auto now_x = layout::MakeAxis(.5f, .2f, .1f, 1.f, static_cast<float>(read[0]) / source.width,
                                 static_cast<float>(read[0] + read[2]) / source.width);
-      c.now_y = layout::MakeAxis(.5f, .2f, .1f, 1.f, static_cast<float>(read[1]) / source.height,
+      const auto now_y = layout::MakeAxis(.5f, .2f, .1f, 1.f, static_cast<float>(read[1]) / source.height,
                                 static_cast<float>(read[1] + read[3]) / source.height);
-      if (initial) {
-        c.prev_x = c.now_x;
-        c.prev_y = c.now_y;
+      const std::array<UINT, 2> resolved_extent{
+          (global_work[0] != 0 ? layout::CompactExtent(global_work[0], now_x) : read[2]),
+          (global_work[1] != 0 ? layout::CompactExtent(global_work[1], now_y) : read[3]),
+      };
+      if (!initial) {
+        Check(resolved_extent == c.work_size, "moving ROI preserves its physical extent");
       }
+      c.prev_x = (initial ? now_x : c.now_x);
+      c.prev_y = (initial ? now_y : c.now_y);
+      c.now_x = now_x;
+      c.now_y = now_y;
+      c.work_size = resolved_extent;
       if (reset_moving && (c.prev_x.support_begin != c.now_x.support_begin || c.prev_y.support_begin != c.now_y.support_begin)) {
         overlays[i]->feature.slots[0].pending_reset = true;
         overlays[i]->feature.slots[0].pending_reset_reasons = addon::kResetSourceChange;
