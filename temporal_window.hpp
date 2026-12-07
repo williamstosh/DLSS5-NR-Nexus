@@ -2614,7 +2614,20 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     }
     const standalone_xefg_present::Options options{
         .paths = {.frame_generation = frame_generation_path, .low_latency = latency_path,
-                  .admit = &fg::xefg::AdmitStandaloneImages},
+                  .admit = &fg::xefg::AdmitStandaloneImages,
+                  .report_failure = +[](const char* stage, int32_t status, HMODULE fg_image, HMODULE ll_image) noexcept {
+                    GuardHook([&] {
+                      const auto module_path = [](HMODULE image) {
+                        if (image == nullptr) return std::string("unmapped");
+                        std::vector<wchar_t> file(32768);
+                        const auto size = GetModuleFileNameW(image, file.data(), static_cast<DWORD>(file.size()));
+                        return size != 0 && size < file.size() ? std::filesystem::path(file.data()).string() : std::string("unavailable");
+                      };
+                      Log(reshade::log::level::warning, std::string("Independent XeFG runtime load ") + stage
+                          + " status=" + std::to_string(status) + " XeFG=" + module_path(fg_image)
+                          + " XeLL=" + module_path(ll_image));
+                    });
+                  }},
          .resolve = &ResolveStandaloneXeFGInputs, .retirement_failure = &RetainStandaloneXeFGRetirement,
          .context = window->window,
          .settings = settings,

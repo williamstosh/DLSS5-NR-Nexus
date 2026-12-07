@@ -53,6 +53,7 @@ struct RuntimePaths {
   AdmitModules admit = nullptr;
   ReleaseModules release = nullptr;
   void* context = nullptr;
+  void (*report_failure)(const char* stage, int32_t status, HMODULE fg, HMODULE ll) noexcept = nullptr;
 };
 
 struct Runtime {
@@ -115,11 +116,17 @@ struct Runtime {
   }
 
   static std::shared_ptr<Runtime> Load(const RuntimePaths& paths, uint32_t compatibility_capacity = 0) {
-    if (compatibility::HasUnrestoredImage() || !paths.frame_generation.is_absolute() || !paths.low_latency.is_absolute()) return {};
+    const auto fail = [&](const char* stage, int32_t status = 0, HMODULE fg = nullptr,
+                          HMODULE ll = nullptr) -> std::shared_ptr<Runtime> {
+      if (paths.report_failure != nullptr) paths.report_failure(stage, status, fg, ll);
+      return {};
+    };
+    if (compatibility::HasUnrestoredImage()) return fail("unrestored-image");
+    if (!paths.frame_generation.is_absolute() || !paths.low_latency.is_absolute()) return fail("relative-path");
     const auto fg_path = paths.frame_generation.lexically_normal().make_preferred();
     const auto ll_path = paths.low_latency.lexically_normal().make_preferred();
     if (paths.admit != nullptr
-        && !paths.admit(fg_path.c_str(), ll_path.c_str(), nullptr, nullptr, paths.context)) return {};
+        && !paths.admit(fg_path.c_str(), ll_path.c_str(), nullptr, nullptr, paths.context)) return fail("path-reservation");
     auto runtime = std::make_shared<Runtime>();
     runtime->compatibility_capacity = compatibility_capacity;
     const auto fg_name = fg_path.filename();
@@ -133,12 +140,17 @@ struct Runtime {
     runtime->owner_context = paths.context;
     runtime->low_latency = LoadLibraryExW(ll_path.c_str(), nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (runtime->low_latency == nullptr) return fail("load-xell", HRESULT_FROM_WIN32(GetLastError()));
     runtime->frame_generation = LoadLibraryExW(fg_path.c_str(), nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (runtime->low_latency == nullptr || runtime->frame_generation == nullptr) return {};
+    if (runtime->frame_generation == nullptr) {
+      return fail("load-xefg", HRESULT_FROM_WIN32(GetLastError()), nullptr, runtime->low_latency);
+    }
     if (paths.admit != nullptr
         && !paths.admit(fg_path.c_str(), ll_path.c_str(),
-                       runtime->frame_generation, runtime->low_latency, paths.context)) return {};
+                       runtime->frame_generation, runtime->low_latency, paths.context)) {
+      return fail("loaded-image-ownership", 0, runtime->frame_generation, runtime->low_latency);
+    }
     const auto resolve_export = [](HMODULE image, const char* name) -> FARPROC {
       const auto address = GetProcAddress(image, name);
       if (address == nullptr) return nullptr;
@@ -151,7 +163,7 @@ struct Runtime {
     };
 #define NR_XEFG_BIND(name, module) \
     runtime->name = reinterpret_cast<decltype(runtime->name)>(resolve_export(runtime->module, #name)); \
-    if (runtime->name == nullptr) return {}
+    if (runtime->name == nullptr) return fail(#name, 0, runtime->frame_generation, runtime->low_latency)
     NR_XEFG_BIND(xefgSwapChainD3D12CreateContext, frame_generation);
     NR_XEFG_BIND(xefgSwapChainD3D12GetProperties, frame_generation);
     NR_XEFG_BIND(xefgSwapChainD3D12InitFromSwapChainDesc, frame_generation);
@@ -184,11 +196,15 @@ struct Runtime {
       } else {
         runtime->image_state = runtime->activation_.Install(runtime->frame_generation, runtime->low_latency, fg_path,
                                                            ll_path, compatibility_capacity);
-        if (runtime->image_state == compatibility::State::UNRESTORED) return {};
+        if (runtime->image_state == compatibility::State::UNRESTORED) {
+          return fail("compatibility-image-unrestored", 0, runtime->frame_generation, runtime->low_latency);
+        }
       }
     }
-    if (runtime->xefgSwapChainGetVersion(&runtime->fg_version) < 0
-        || runtime->xellGetVersion(&runtime->ll_version) != XELL_RESULT_SUCCESS) return {};
+    const auto fg_version_result = runtime->xefgSwapChainGetVersion(&runtime->fg_version);
+    if (fg_version_result < 0) return fail("xefg-version", fg_version_result, runtime->frame_generation, runtime->low_latency);
+    const auto ll_version_result = runtime->xellGetVersion(&runtime->ll_version);
+    if (ll_version_result != XELL_RESULT_SUCCESS) return fail("xell-version", ll_version_result, runtime->frame_generation, runtime->low_latency);
     return runtime;
   }
 
