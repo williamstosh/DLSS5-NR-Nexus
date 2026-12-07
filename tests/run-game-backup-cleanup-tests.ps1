@@ -5,7 +5,8 @@ $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot '../tools/run-fg-acceptance.ps1'), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw $parseErrors[0] }
-foreach ($name in @('Remove-FgAcceptanceBinaryBackups','Get-FgAcceptanceRuntimePlan')) {
+foreach ($name in @('Remove-FgAcceptanceBinaryBackups','Get-FgAcceptanceRuntimePlan',
+                    'Get-FgAcceptanceCompanionPlan','Set-FgAcceptanceCompanionFixture')) {
     $definition = $ast.Find({param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     }, $true)
@@ -103,6 +104,63 @@ try {
     . $installRuntime
     Assert-BackupTest ((Get-FileHash $installedRuntime).Hash -eq $taskRuntimePlan.sha256) 'Changed runtime was not installed'
 
+    $bundle = Join-Path $root 'companion-fixture/bundle'
+    $oldGame = Join-Path $root 'companion-fixture/installed'
+    foreach ($dir in @($bundle, $oldGame)) {
+        [void][IO.Directory]::CreateDirectory((Join-Path $dir 'nexus-temporal'))
+    }
+    $entry = Join-Path $bundle 'renodx-dlss5.addon64'
+    $candidate = Join-Path $bundle 'nexus-temporal/nexus-temporal.dll'
+    $original = Join-Path $oldGame 'nexus-temporal/nexus-temporal.dll'
+    [IO.File]::WriteAllText($candidate, 'synthetic fixture candidate')
+    [IO.File]::WriteAllText($original, 'synthetic fixture original')
+    $expect = @{sha256=(Get-FileHash -LiteralPath $candidate).Hash}
+    Assert-BackupTest ($null -eq (Get-FgAcceptanceCompanionPlan $null $entry $oldGame $true)) 'Omitted companion changed the original deployment'
+    $invalid = $false
+    try { $null = Get-FgAcceptanceCompanionPlan $expect $entry $oldGame $false } catch { $invalid = $true }
+    Assert-BackupTest $invalid 'Companion installation was accepted without verified restore mode'
+    $invalid = $false
+    try { $null = Get-FgAcceptanceCompanionPlan @{sha256=('0' * 64)} $entry $oldGame $true } catch { $invalid = $true }
+    Assert-BackupTest $invalid 'Incorrect companion hash was accepted'
+    $plan = Get-FgAcceptanceCompanionPlan $expect $entry $oldGame $true
+    Assert-BackupTest (-not $plan.reused -and $plan.original_sha256 -eq (Get-FileHash -LiteralPath $original).Hash) 'Changed companion was not accounted for'
+    [IO.File]::WriteAllText($original, 'synthetic external companion change')
+    $invalid = $false
+    try { Set-FgAcceptanceCompanionFixture $plan } catch { $invalid = $true }
+    Assert-BackupTest ($invalid -and [IO.File]::ReadAllText($original) -eq 'synthetic external companion change') 'The fixture replaced a changed original'
+    [IO.File]::WriteAllText($original, 'synthetic fixture original')
+    Set-FgAcceptanceCompanionFixture $plan
+    Assert-BackupTest ((Get-FileHash -LiteralPath $original).Hash -eq $expect.sha256) 'The actual companion installed differs from the verified candidate'
+    $exact = Get-FgAcceptanceCompanionPlan $expect $entry $oldGame $true
+    $timestamp = [DateTime]::UtcNow.AddDays(-2)
+    [IO.File]::SetLastWriteTimeUtc($original, $timestamp)
+    Set-FgAcceptanceCompanionFixture $exact
+    Assert-BackupTest ($exact.reused -and [IO.File]::GetLastWriteTimeUtc($original) -eq $timestamp) 'Identical companion was unexpectedly replaced'
+
+    $restore = $ast.Find({param($node)
+        $node -is [Management.Automation.Language.IfStatementAst] -and
+        $node.Extent.Text.StartsWith('if ($taskChanged -and $taskRunning.Count -eq 0)')
+    }, $true)
+    if (-not $restore) { throw 'Missing protected file restore boundary' }
+    $restoreFiles = [scriptblock]::Create($restore.Extent.Text)
+    $saved = Join-Path $root 'fixture-ground-truth.dll'
+    [IO.File]::WriteAllText($saved, 'synthetic fixture original')
+    $taskOriginal = @(@{path=$original; backup=$saved; sha256=$plan.original_sha256})
+    $taskCompanionPlan = $plan
+    $taskChanged = $true
+    $taskRunning = @()
+    $taskUpdatePreferences = $null
+    $RestoreInstallation = $true
+    $taskReceipt = [ordered]@{isolated_addons=@(); restored=$false}
+    . $restoreFiles
+    Assert-BackupTest ($taskReceipt.restored -and (Get-FileHash -LiteralPath $original).Hash -eq $plan.original_sha256) 'Protected exit did not restore the verified original companion'
+    [IO.File]::WriteAllText($original, 'synthetic different file after game')
+    $taskReceipt = [ordered]@{isolated_addons=@(); restored=$false}
+    . $restoreFiles
+    Assert-BackupTest (-not $taskReceipt.restored -and $taskReceipt.restore_pending -and
+        [IO.File]::ReadAllText($original) -eq 'synthetic different file after game' -and
+        (Test-Path -LiteralPath $saved)) 'Recovery overwrote a companion change that was outside the test'
+
     $taskRun = New-BackupFixture 'failed-test-restored'
     $taskReceiptPath = Join-Path $taskRun 'receipt.json'
     $receiptHash = (Get-FileHash $taskReceiptPath).Hash
@@ -187,5 +245,8 @@ try {
     $env:NR_NEXUS_TEST_KEEP_RAW = $savedRaw
     $env:NR_NEXUS_TEST_BUDGET_BYTES = $savedBudget
     Remove-Item Function:Get-Process
-    if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse }
+    if (Test-Path -LiteralPath $root) {
+        Assert-TestArtifactPath $root
+        Remove-Item -LiteralPath $root -Recurse
+    }
 }

@@ -163,6 +163,38 @@ function Get-FgAcceptanceRuntimePlan {
         reused=($requestedHash -eq $installedHash)
     }
 }
+function Get-FgAcceptanceCompanionPlan {
+    param($Expected, [string]$CandidatePath, [string]$GameDirectory, [bool]$CanRestore)
+    if ($null -eq $Expected) { return $null }
+    if (-not $CanRestore) { throw 'A temporal companion fixture requires a protected game run with -RestoreInstallation.' }
+    $relative = 'nexus-temporal/nexus-temporal.dll'
+    $source = Join-Path (Split-Path -LiteralPath $CandidatePath) $relative
+    $installed = Join-Path $GameDirectory $relative
+    if ($Expected.sha256 -notmatch '^[A-Fa-f0-9]{64}$') { throw 'The candidate temporal companion needs its SHA-256.' }
+    foreach ($path in @($source, $installed)) {
+        $file = Get-Item -LiteralPath $path
+        $directory = Get-Item -LiteralPath $file.DirectoryName
+        if ($file.PSIsContainer -or $file.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) -or
+                $directory.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw 'Invalid temporal companion file or directory.' }
+    }
+    $plan = Get-FgAcceptanceRuntimePlan $source $installed
+    if ($plan.sha256 -ne $Expected.sha256) { throw 'Frozen candidate temporal companion hash mismatch.' }
+    return $plan
+}
+
+function Set-FgAcceptanceCompanionFixture {
+    param($Plan)
+    if ($null -eq $Plan -or $Plan.reused) { return }
+    if ((Get-FileHash -LiteralPath $Plan.requested_path).Hash -ne $Plan.sha256 -or
+            (Get-FileHash -LiteralPath $Plan.installed_path).Hash -ne $Plan.original_sha256) {
+        throw 'Temporal companion changed before protected installation.'
+    }
+    Copy-Item -LiteralPath $Plan.requested_path -Destination $Plan.installed_path
+    if ((Get-FileHash -LiteralPath $Plan.installed_path).Hash -ne $Plan.sha256) {
+        throw 'Installed temporal companion hash mismatch.'
+    }
+}
+
 function Remove-FgAcceptanceBinaryBackups {
     param([Parameter(Mandatory)][string]$ReceiptPath, [switch]$CurrentRun, [switch]$LegacyProcessesStopped)
     # Load test-support.ps1 before calling this function independently. A legacy
@@ -559,6 +591,9 @@ $taskDll = Join-Path $taskGame 'renodx-dlss5.addon64'
 $taskConfig = Join-Path $taskGame 'ReShade.ini'
 $taskGameConfig = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'The Witcher 3/dx12user.settings'
 $taskBackupFiles = @($taskDll, $taskConfig)
+$taskCompanionPlan = Get-FgAcceptanceCompanionPlan $taskManifest.candidate_temporal_companion $taskCandidate.path $taskGame (
+    $RestoreInstallation -and -not $InstallOnly -and -not $AddonAbsentControl)
+if ($taskCompanionPlan -and -not $taskCompanionPlan.reused) { $taskBackupFiles += $taskCompanionPlan.installed_path }
 $taskExtensionConfig = $null
 if ($XeFgExtensionLogging) {
     $taskExtensionConfig = Join-Path $taskGame 'OptiScaler/plugins/XeFGUnlock.ini'
@@ -645,6 +680,7 @@ $taskReceipt = [ordered]@{
     requested_telemetry_seconds=$TelemetrySeconds
     nr_model_test=@{runtime=$NrRuntimePath; main=$NrPreset; pass2=$NrPass2Preset; passes=$NrPasses}
     nr_runtime_test=$taskRuntimePlan
+    temporal_companion_test=$taskCompanionPlan
     nr_stage_test=@{hook=$NrHookPoint; pass2=$NrPass2Stage; pass3=$NrPass3Stage; pass4=$NrPass4Stage}
     nr_edit_reuse_test=$(if ($NrEditReuse -ge 0) { Get-NrEditReuseSettings $NrEditReuse } else { $null })
     control_mask_case=$ControlMaskCase
@@ -696,7 +732,12 @@ if ($taskUpdatePreferences) {
 }
 $taskChanged = $false
 try {
+    if ($taskCompanionPlan -and -not $taskCompanionPlan.reused -and
+            (Get-FileHash -LiteralPath $taskCompanionPlan.installed_path).Hash -ne $taskCompanionPlan.original_sha256) {
+        throw 'Game companion changed since the protected backup was taken.'
+    }
     $taskChanged = $true
+    Set-FgAcceptanceCompanionFixture $taskCompanionPlan
     if ($taskExtensionConfig) {
         $taskExtensionText = [IO.File]::ReadAllText($taskExtensionConfig)
         [IO.File]::WriteAllText($taskExtensionConfig, (Set-XeFgExtensionLogging $taskExtensionText), [Text.UTF8Encoding]::new($false))
@@ -945,7 +986,17 @@ try {
                 $taskReceipt.test_exit_code = 1
             }
         }
+        $taskCompanionConflict = $false
         foreach ($taskFile in $taskOriginal) {
+            if ($taskCompanionPlan -and $taskFile.path -eq $taskCompanionPlan.installed_path) {
+                $actual = if (Test-Path -LiteralPath $taskFile.path -PathType Leaf) {
+                    (Get-FileHash -LiteralPath $taskFile.path).Hash
+                } else { $null }
+                if ($actual -notin @($taskCompanionPlan.sha256, $taskFile.sha256)) {
+                    $taskCompanionConflict = $true
+                    continue
+                }
+            }
             if ($taskUpdatePreferences -and $taskFile.path -eq $taskConfig) {
                 Restore-FgAcceptanceConfigFixture $taskFile
             } else {
@@ -960,8 +1011,12 @@ try {
             Move-Item -LiteralPath $taskAddon.disabled_path -Destination $taskAddon.path
             if ((Get-FileHash -LiteralPath $taskAddon.path).Hash -ne $taskAddon.sha256) { throw 'Add-on restoration mismatch' }
         }
-        $taskReceipt.restored = $true
-        $taskReceipt.test_changes_restored = $true
+        $taskReceipt.restored = -not $taskCompanionConflict
+        $taskReceipt.test_changes_restored = -not $taskCompanionConflict
+        if ($taskCompanionConflict) {
+            $taskReceipt.restore_pending = 'Temporal companion changed outside the test; preserve its original backup and current file.'
+            $taskReceipt.test_exit_code = 1
+        }
         # The user wants each new project build left installed. Restore all
         # temporary test settings first, then retain only the DLL and its
         # selected Present input policy. External references still restore.
