@@ -16,11 +16,17 @@ import desktop
 import normal_process
 import runner
 import stray_scene
+import ffxv_scene
 import steam_tracking
 import virtual_controller
 
 
 PROFILES = {
+    "ffxv": {
+        "app_id": "637650", "install_dir": "FINAL FANTASY XV", "exe": "ffxv_s.exe",
+        "direct_steam_environment": True,
+        "scenes": ("window", "hammerhead-05"),
+    },
     "bridge-curse-dx12": {
         "app_id": "1611430", "install_dir": "TheBridgeCurse",
         "exe": "TBC/Binaries/Win64/TBC-Win64-Shipping.exe",
@@ -117,6 +123,10 @@ def recover_launch(cfg, out, existing):
     if existing or not (out / "startup-pending.json").is_file():
         return existing
     launch = json.loads((out / "startup-pending.json").read_text(encoding="utf-8"))
+    if launch.get("direct_child"):
+        # We cannot reconstruct the original launch handle after an interruption
+        # before the owned-process receipt. The parent keeps its protection.
+        return None
     while True:
         owner = find_owned(cfg, launch)
         if owner:
@@ -129,9 +139,55 @@ def recover_launch(cfg, out, existing):
 
 
 class SteamSession(runner.Session):
+    def launch_direct_steam_game(self):
+        self.launch_started = time.monotonic()
+        deadline = self.launch_started + self.cfg["startup_timeout"]
+        # Match the verified FFXV route: the already running Steam client,
+        # the installed game EXE, and only a child-local Steam app environment.
+        expected_steam = Path(self.cfg["steam"])
+        steam = [row for row in runner.process_inventory(expected_steam)
+                 if row.get("ExecutablePath") and Path(row["ExecutablePath"]) == expected_steam]
+        if len(steam) != 1:
+            raise RuntimeError("FFXV requires its exact already running Steam client")
+        executable = Path(self.cfg["executable"])
+        argv = [str(executable)]
+        runner.dump(self.out / "startup-pending.json", dict(time=runner.stamp(), command=argv,
+                    deadline=deadline, direct_child=True))
+        env = os.environ | dict(SteamAppId=self.cfg["app_id"], SteamGameId=self.cfg["app_id"])
+        self.steam_game_child = subprocess.Popen(argv, cwd=executable.parent, env=env,
+                                                creationflags=subprocess.CREATE_NO_WINDOW)
+        pid = self.steam_game_child.pid
+        actual = desktop.process_path(pid)
+        identity = desktop.process_metrics(pid)
+        if not actual or Path(actual) != executable or not identity:
+            raise RuntimeError("The directly launched PID was not the actual FFXV executable")
+        self.window = dict(pid=pid, created=identity["created"], path=str(executable), hwnd=0,
+                           termination_authorized=True)
+        if not desktop.same_process(self.window):
+            self.window = None
+            raise RuntimeError("FFXV process identity changed before binding")
+        runner.dump(self.out / "owned-process.json", self.window)
+        self.event("steam_direct_child_bound", **self.window)
+        while time.monotonic() < deadline and self.steam_game_child.poll() is None:
+            matches = [window for window in bound_windows(self.window)
+                       if window["title"].upper().startswith("FINAL FANTASY XV")]
+            if len(matches) > 1:
+                raise RuntimeError("Multiple FF XV render windows for this process")
+            if matches and desktop.window_alive(matches[0]):
+                self.window = self.window | matches[0]
+                runner.dump(self.out / "owned-process.json", self.window)
+                self.status["startup"] = "steam_direct_child_and_window_confirmed"
+                self.event("window", **self.window)
+                return
+            time.sleep(.4)
+        raise TimeoutError("The owned FF XV process did not open its verified window")
+
     def launch(self):
         if runner.process_inventory(self.cfg["executable"]):
             raise RuntimeError("Target already running before Steam request")
+        if self.cfg.get("direct_steam_environment"):
+            self.launch_direct_steam_game()
+            return
         deadline = time.monotonic() + self.cfg["startup_timeout"]
         if self.cfg.get("steam_uri"):
             argv = [self.cfg["steam"], self.cfg["steam_uri"]]
@@ -187,8 +243,31 @@ class SteamSession(runner.Session):
             time.sleep(.35)
         raise TimeoutError("Expected add-on never mapped into this process")
 
+    def ffxv_05(self):
+        save = Path(self.cfg["save_path"])
+        graphics = Path(self.cfg["graphics_path"])
+        helper = Path(self.cfg["controller_path"])
+        for path, digest in ((save, self.cfg["save_sha256"]), (graphics, self.cfg["graphics_sha256"]),
+                             (helper, virtual_controller.VERIFIED_SHA256)):
+            if runner.sha(path) != digest:
+                raise RuntimeError("Qualified FF XV input changed after preflight: " + path.name)
+        references = ffxv_scene.load_references(self.cfg["reference_dir"])
+        controller = virtual_controller.BoundController(self.window, helper, self.out)
+        try:
+            # Match the observed runner's 170-second run and 12-second exit reserve
+            # for scene entry. An explicitly requested collector has its own budget.
+            ffxv_scene.navigate(self.window, self.out, references, controller,
+                                self.launch_started + 158, self.event, self.verify_module)
+        finally:
+            controller.close()
+        self.status["save_load"] = "ffxv_slot_05_hammerhead_confirmed"
+        runner.dump(self.out / "scene.json", dict(time=runner.stamp(), scene="hammerhead-05",
+                    slot=5, saved_file_sha256=self.cfg["save_sha256"], identity=self.window))
+
     def smoke(self):
         self.activate()
+        if self.cfg["steam_scene"] == "hammerhead-05":
+            self.ffxv_05()
         if self.cfg["steam_scene"] == "dead-city":
             if runner.sha(Path(self.cfg["save_path"])) != self.cfg["save_sha256"]:
                 raise RuntimeError("Stray Slot 1 changed after preflight")
@@ -265,6 +344,29 @@ def input_profile(args):
                 reference_dir=str(controller_refs.resolve(strict=True)))
 
 
+def configure_ffxv(cfg, args):
+    if args.launch_arg:
+        raise ValueError("The verified FF XV direct launch uses its installed EXE without extra arguments")
+    cfg.update(direct_steam_environment=True, startup_timeout=54,
+               run_timeout=170 + args.capture_seconds)
+    if args.scene != "hammerhead-05":
+        return
+    if args.input_mode == "keyboard":
+        raise ValueError("The verified FF XV Slot 05 route uses the qualified virtual controller")
+    local = runner.ROOT / ".local/game-test"
+    reference_dir = (args.reference_dir or local / "ffxv-reference").resolve(strict=True)
+    helper = (args.controller_path or local / "xinput-readback.exe").resolve(strict=True)
+    if helper.drive.upper() != "D:" or runner.sha(helper) != virtual_controller.VERIFIED_SHA256:
+        raise ValueError("Use the qualified local D: XInput helper")
+    ffxv_scene.load_references(reference_dir)
+    docs = Path(os.environ["USERPROFILE"]) / "Documents/My Games/FINAL FANTASY XV/Steam"
+    save, graphics = ffxv_scene.resolve_05(reference_dir, docs, runner.sha)
+    cfg.update(reference_dir=str(reference_dir), controller_path=str(helper),
+               navigation_input="controller", save_path=str(save), save_sha256=runner.sha(save),
+               graphics_path=str(graphics), graphics_sha256=runner.sha(graphics))
+    cfg["lock_files"].extend(str(path) for path in (save, graphics, helper))
+
+
 def resolve_target(args):
     profile = PROFILES[args.game]
     if args.scene not in profile["scenes"]:
@@ -320,6 +422,8 @@ def resolve_target(args):
         if stray_scene.saved_zone(save) != stray_scene.DEAD_CITY:
             raise ValueError("Stray Slot 1 does not point to the supported Dead City scene")
         cfg.update(save_path=str(save), save_sha256=runner.sha(save))
+    if profile.get("direct_steam_environment"):
+        configure_ffxv(cfg, args)
     if args.capture_script:
         script = runner.capture_script_path(args.capture_script)
         cfg.update(capture_script=str(script), capture_script_sha256=runner.sha(script))
@@ -359,8 +463,8 @@ def main():
     if bool(args.capture_script) != bool(args.capture_seconds) or not (
             args.capture_seconds == 0 or 10 <= args.capture_seconds <= 360):
         parser.error("Provide --capture-script and --capture-seconds (10-360) together")
-    if args.scene != "dead-city" and (args.input_mode != "auto" or args.controller_path):
-        parser.error("Controller options are only used in the Dead City scene")
+    if args.scene not in ("dead-city", "hammerhead-05") and (args.input_mode != "auto" or args.controller_path):
+        parser.error("Controller options require the Stray Dead City or FF XV Hammerhead scene")
     if args.controller_path and args.input_mode == "keyboard":
         parser.error("--controller-path requires controller or auto input")
     if not args.preflight and PROFILES[args.game].get("steam_uri"):
