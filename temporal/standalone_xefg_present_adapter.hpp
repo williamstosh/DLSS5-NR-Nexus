@@ -263,7 +263,7 @@ inline RetirementScope ClassifyExternalReadyRetirement(const Owner& owner, HWND 
   return RetirementScope::WINDOW;
 }
 
-inline bool TryDestroy(void* context) noexcept {
+inline bool TryDestroy(void* context, bool background_retry = false) noexcept {
   if (context == nullptr) return true;
   auto* owner = static_cast<Owner*>(context);
   std::unique_lock lock(owner->mutex);
@@ -276,11 +276,17 @@ inline bool TryDestroy(void* context) noexcept {
   // handoff. Keep the owner registered for retry while that work is pending.
   auto result = XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
   if (!retiring_dx11) {
-    if (has_worker) handoff->worker.join();
-    if (owner->window == nullptr && handoff != nullptr) {
-      owner->window = std::move(handoff->replacement);
+    if (background_retry && has_worker && handoff->result == XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE) {
+      // The proxy's private-data notification runs inside SDK Release. An
+      // asynchronous worker must not unload that image while Release unwinds.
+      result = XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE;
+    } else {
+      if (has_worker) handoff->worker.join();
+      if (owner->window == nullptr && handoff != nullptr) {
+        owner->window = std::move(handoff->replacement);
+      }
+      result = (owner->window != nullptr ? owner->window->Close() : XEFG_SWAPCHAIN_RESULT_SUCCESS);
     }
-    result = (owner->window != nullptr ? owner->window->Close() : XEFG_SWAPCHAIN_RESULT_SUCCESS);
   }
   if (result < 0) {
     owner->diagnostics.retirement_result = result;

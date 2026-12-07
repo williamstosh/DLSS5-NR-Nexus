@@ -1065,9 +1065,9 @@ class Frontend final : public IDXGISwapChain4 {
     }
     // The SDK's extra context reference keeps its object/code alive after
     // this primary reference is dropped, until the matching owner is drained.
+    application_latency_chain.Reset();
     physical.Reset();
     if (window_owner != nullptr) window_functions.destroy(window_owner);
-    application_latency_chain.Reset();
     application_buffers.clear();
     sdr_storage.Reset();
   }

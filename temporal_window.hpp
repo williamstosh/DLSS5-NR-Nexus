@@ -2246,17 +2246,46 @@ struct StandaloneXeFGRetirement {
   HWND window = nullptr;
   temporal_backend::standalone_xefg_present::RetirementScope scope;
   bool checking = false;
+  bool automatic = false;
 };
 static std::vector<StandaloneXeFGRetirement> standalone_xefg_retirements;
+static PTP_TIMER standalone_xefg_retirement_timer = nullptr;
+static bool standalone_xefg_retirement_armed = false;
 
-inline void RetainStandaloneXeFGRetirement(void* owner, xefg_swapchain_result_t, void* window) noexcept {
-  std::unique_lock lock(standalone_xefg_retirement_mutex);
-  if (std::ranges::find(standalone_xefg_retirements, owner, &StandaloneXeFGRetirement::owner)
-      == standalone_xefg_retirements.end()) {
-    const auto* candidate = static_cast<const temporal_backend::standalone_xefg_present::Owner*>(owner);
-    standalone_xefg_retirements.push_back({.owner = owner, .window = static_cast<HWND>(window),
-                                          .scope = candidate->retirement_scope});
+inline bool RetryStandaloneXeFGRetirements(bool automatic_only = false);
+inline void CALLBACK PollStandaloneXeFGRetirements(PTP_CALLBACK_INSTANCE, void*, PTP_TIMER) noexcept;
+
+// A replacement worker can finish after the game stops calling this window.
+// Poll only DX11 operations in progress. A proxy lifetime notification may run
+// from inside the final SDK Release, so it is not an async image-unload signal.
+inline void ArmStandaloneXeFGRetirementLocked() noexcept {
+  if (standalone_xefg_retirement_armed
+      || !std::ranges::any_of(standalone_xefg_retirements, &StandaloneXeFGRetirement::automatic)) return;
+  if (standalone_xefg_retirement_timer == nullptr) {
+    if (!fg::PinRuntimeCallback()) return;
+    standalone_xefg_retirement_timer = CreateThreadpoolTimer(&PollStandaloneXeFGRetirements, nullptr, nullptr);
+    if (standalone_xefg_retirement_timer == nullptr) return;
   }
+  constexpr int64_t delay = -25 * 10'000;  // Relative, in 100 ns units.
+  const auto ticks = static_cast<uint64_t>(delay);
+  FILETIME due{static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
+  standalone_xefg_retirement_armed = true;
+  SetThreadpoolTimer(standalone_xefg_retirement_timer, &due, 0, 0);
+}
+
+inline void RetainStandaloneXeFGRetirement(void* owner, xefg_swapchain_result_t result, void* window) noexcept {
+  const auto* candidate = static_cast<const temporal_backend::standalone_xefg_present::Owner*>(owner);
+  const bool automatic = candidate->handoff != nullptr && candidate->handoff->setup.managed_dx11_bridge
+      && result == XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
+  std::unique_lock lock(standalone_xefg_retirement_mutex);
+  const auto entry = std::ranges::find(standalone_xefg_retirements, owner, &StandaloneXeFGRetirement::owner);
+  if (entry == standalone_xefg_retirements.end()) {
+    standalone_xefg_retirements.push_back({.owner = owner, .window = static_cast<HWND>(window),
+                                          .scope = candidate->retirement_scope, .automatic = automatic});
+  } else {
+    entry->automatic = automatic;
+  }
+  ArmStandaloneXeFGRetirementLocked();
 }
 
 inline auto PendingStandaloneXeFGWindowRetirement(HWND window) {
@@ -2275,13 +2304,13 @@ inline void ReleaseRestoredStandaloneXeFGImages() noexcept {
   if (!temporal_backend::standalone_xefg::compatibility::HasUnrestoredImage()) fg::xefg::ReleaseStandaloneImages();
 }
 
-inline bool RetryStandaloneXeFGRetirements() {
+inline bool RetryStandaloneXeFGRetirements(bool automatic_only) {
   std::vector<void*> retiring;
   {
     std::unique_lock lock(standalone_xefg_retirement_mutex);
     retiring.reserve(standalone_xefg_retirements.size());
     for (auto& entry : standalone_xefg_retirements) {
-      if (entry.checking) continue;
+      if (entry.checking || (automatic_only && !entry.automatic)) continue;
       entry.checking = true;
       retiring.push_back(entry.owner);
     }
@@ -2289,7 +2318,10 @@ inline bool RetryStandaloneXeFGRetirements() {
   for (auto* owner : retiring) {
     // Leave the HWND reserved while TryDestroy checks the real proxy. It can
     // call the retention callback, so check it outside the registry lock.
-    const bool finished = temporal_backend::standalone_xefg_present::TryDestroy(owner);
+    const bool finished = temporal_backend::standalone_xefg_present::TryDestroy(owner, automatic_only);
+    if (finished) {
+      ReleaseRestoredStandaloneXeFGImages();
+    }
     {
       std::unique_lock lock(standalone_xefg_retirement_mutex);
       const auto entry = std::ranges::find(standalone_xefg_retirements, owner, &StandaloneXeFGRetirement::owner);
@@ -2299,12 +2331,31 @@ inline bool RetryStandaloneXeFGRetirements() {
         entry->checking = false;
       }
     }
-    if (finished) {
-      ReleaseRestoredStandaloneXeFGImages();
-    }
   }
   std::shared_lock lock(standalone_xefg_retirement_mutex);
   return standalone_xefg_retirements.empty();
+}
+
+inline void CALLBACK PollStandaloneXeFGRetirements(PTP_CALLBACK_INSTANCE, void*, PTP_TIMER) noexcept {
+  try {
+    RetryStandaloneXeFGRetirements(true);
+  } catch (...) {
+    // Factory recovery can still retry a registered owner after an allocation failure.
+  }
+  std::unique_lock lock(standalone_xefg_retirement_mutex);
+  standalone_xefg_retirement_armed = false;
+  ArmStandaloneXeFGRetirementLocked();
+}
+
+inline auto RecheckStandaloneXeFGWindowRetirement(HWND window) {
+  using Scope = temporal_backend::standalone_xefg_present::RetirementScope;
+  const auto pending = PendingStandaloneXeFGWindowRetirement(window);
+  if (pending == Scope::NONE) return pending;
+  RetryStandaloneXeFGRetirements();
+  const auto remaining = PendingStandaloneXeFGWindowRetirement(window);
+  // The call already encountered an external refusal. Even if that SDK-only
+  // retirement just finished, keep this creation with the original factory.
+  return (remaining == Scope::NONE && pending == Scope::SDK_ONLY ? pending : remaining);
 }
 
 inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12* frame, IDXGISwapChain4*,
@@ -2845,15 +2896,7 @@ inline HRESULT CreateIndependentDxgi(
     return route;
   };
   try {
-    const auto pending = PendingStandaloneXeFGWindowRetirement(request->window);
-    if (pending != RetirementScope::NONE) {
-      RetryStandaloneXeFGRetirements();
-      auto remaining = PendingStandaloneXeFGWindowRetirement(request->window);
-      // This app call already encountered an external refusal. Even if the
-      // SDK-only disposal just finished, it must not start a new private flip.
-      if (remaining == RetirementScope::NONE && pending == RetirementScope::SDK_ONLY) remaining = pending;
-      if (const auto route = route_retirement(remaining); route != S_OK) return route;
-    }
+    if (const auto route = route_retirement(RecheckStandaloneXeFGWindowRetirement(request->window)); route != S_OK) return route;
     if (!EffectiveIndependentFgEnabled()) return decline(Startup::NOT_REQUESTED);
     // An upstream FG provider can reach the native factory through ReShade's
     // trampoline. Its own creation must not acquire a second presenting owner.
