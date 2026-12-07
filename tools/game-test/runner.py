@@ -1666,7 +1666,7 @@ def run_attempt(cfg, out):
     worker_sources = ('runner.py', 'desktop.py', 'guard.py', 'normal_process.py', 'crash_evidence.py',
                       'hang_evidence.py', 'temporary_mod.py', 'witcher_debug.py')
     if cfg.get('steam_scene'):
-        worker_sources += ('steam_game.py', 'stray_scene.py', 'virtual_controller.py')
+        worker_sources += ('steam_game.py', 'stray_scene.py', 'virtual_controller.py', 'steam_tracking.py')
     for name in worker_sources:
         shutil.copyfile(HERE / name, source / name)
         sources.append(dict(name=name, sha256=sha(source / name)))

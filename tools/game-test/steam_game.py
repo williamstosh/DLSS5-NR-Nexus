@@ -16,10 +16,18 @@ import desktop
 import normal_process
 import runner
 import stray_scene
+import steam_tracking
 import virtual_controller
 
 
 PROFILES = {
+    "bridge-curse-dx12": {
+        "app_id": "1611430", "install_dir": "TheBridgeCurse",
+        "exe": "TBC/Binaries/Win64/TBC-Win64-Shipping.exe",
+        "save_dir": "TBC/Saved/SaveGames", "save_glob": "*.sav",
+        "steam_uri": "steam://launch/1611430/option2", "required_argument": "-dx12",
+        "scenes": ("window",),
+    },
     "stray": {
         "app_id": "1332010", "install_dir": "Stray",
         "exe": "Hk_project/Binaries/Win64/Stray-Win64-Shipping.exe",
@@ -70,18 +78,26 @@ def find_owned(cfg, launch):
     """The launch nonce, real Windows creation time and executable identify the child."""
     exe = Path(cfg["executable"])
     candidates = []
+    nonce = launch.get("nonce")
+    required_argument = nonce or launch["required_argument"]
     for row in runner.process_inventory(exe):
         if (not row.get("ExecutablePath") or Path(row["ExecutablePath"]) != exe
-                or not has_flag(row.get("CommandLine"), launch["nonce"])):
+                or not has_flag((row.get("CommandLine") or "").casefold(), required_argument.casefold())):
             continue
         pid = row["ProcessId"]
         leaf, identity = runner.steam_launch_parent(pid)
         if (not leaf or not identity or identity["created"] < launch["after"]
                 or not leaf.get("ExecutablePath") or Path(leaf["ExecutablePath"]) != exe
-                or not has_flag(leaf.get("CommandLine"), launch["nonce"])):
+                or not has_flag((leaf.get("CommandLine") or "").casefold(), required_argument.casefold())):
             continue
         owner = dict(pid=pid, created=identity["created"], path=str(exe), hwnd=0,
                      termination_authorized=True)
+        if not nonce:
+            record = steam_tracking.new_tracking_record(launch["steam_log"], cfg["app_id"], pid,
+                                                        required_argument)
+            if record is None:
+                continue
+            owner["steam_tracking_record"] = record
         if desktop.same_process(owner):
             candidates.append(owner)
     if len(candidates) > 1:
@@ -116,11 +132,17 @@ class SteamSession(runner.Session):
     def launch(self):
         if runner.process_inventory(self.cfg["executable"]):
             raise RuntimeError("Target already running before Steam request")
-        flag = "-NRNexusGameplayDiag=" + secrets.token_hex(12)
-        argv = [self.cfg["steam"], "-applaunch", self.cfg["app_id"], flag, *self.cfg["steam_args"]]
         deadline = time.monotonic() + self.cfg["startup_timeout"]
-        launch = dict(time=runner.stamp(), command=argv, deadline=deadline, nonce=flag,
-                      after=time.time_ns() // 100 + FILETIME_EPOCH)
+        if self.cfg.get("steam_uri"):
+            argv = [self.cfg["steam"], self.cfg["steam_uri"]]
+            proof = dict(steam_log=steam_tracking.log_start(self.cfg["steam"]),
+                         required_argument=self.cfg["required_argument"])
+        else:
+            flag = "-NRNexusGameplayDiag=" + secrets.token_hex(12)
+            argv = [self.cfg["steam"], "-applaunch", self.cfg["app_id"], flag, *self.cfg["steam_args"]]
+            proof = dict(nonce=flag)
+        launch = dict(time=runner.stamp(), command=argv, deadline=deadline,
+                      after=time.time_ns() // 100 + FILETIME_EPOCH, **proof)
         runner.dump(self.out / "startup-pending.json", launch)
         subprocess.Popen(argv, cwd=self.out, creationflags=subprocess.CREATE_NO_WINDOW)
         while time.monotonic() < deadline:
@@ -128,7 +150,7 @@ class SteamSession(runner.Session):
                 self.window = find_owned(self.cfg, launch)
                 if self.window is not None:
                     runner.dump(self.out / "owned-process.json", self.window)
-                    self.event("steam_nonce_bound", **self.window)
+                    self.event("steam_launch_bound", **self.window)
             if self.window is not None:
                 if not desktop.same_process(self.window):
                     raise RuntimeError("Owned game exited before its first usable window")
@@ -138,7 +160,8 @@ class SteamSession(runner.Session):
                 if windows:
                     self.window.update(windows[0])
                     runner.dump(self.out / "owned-process.json", self.window)
-                    self.status["startup"] = "steam_nonce_and_window_confirmed"
+                    self.status["startup"] = ("steam_app_tracking_and_window_confirmed" if self.cfg.get("steam_uri")
+                                              else "steam_nonce_and_window_confirmed")
                     self.event("window", **self.window)
                     return
             time.sleep(.35)
@@ -255,7 +278,8 @@ def resolve_target(args):
     protected = [str(path) for path in sorted(binary.glob("*.ini"))]
     savedir = (Path(os.environ["LOCALAPPDATA"]) / profile["save_dir"]
                if profile.get("save_dir") else None)
-    saves = sorted(savedir.glob("*/Slots/Slot_*/Data.sav")) if savedir is not None and savedir.is_dir() else []
+    save_glob = profile.get("save_glob", "*/Slots/Slot_*/Data.sav")
+    saves = sorted(savedir.glob(save_glob)) if savedir is not None and savedir.is_dir() else []
     protected += [str(path) for path in saves]
     expected = {}
     for relative in MODULES:
@@ -279,6 +303,11 @@ def resolve_target(args):
                candidate_dir=str(args.candidate_dir.resolve()) if args.candidate_dir else None,
                startup_timeout=65, load_timeout=70, capture_hold_seconds=args.capture_seconds,
                run_timeout=175 + args.capture_seconds)
+    if profile.get("steam_uri"):
+        if args.launch_arg:
+            raise ValueError("This Steam launch option is fixed; app arguments are not added to its URI")
+        cfg.update(steam_uri=profile["steam_uri"], required_argument=profile["required_argument"])
+        cfg["steam_tracking_log"] = steam_tracking.log_start(cfg["steam"])["path"]
     if args.scene == "dead-city":
         cfg.update(input_profile(args))
         if cfg.get("controller_path"):
