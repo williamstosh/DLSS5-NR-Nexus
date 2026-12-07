@@ -306,8 +306,10 @@ def display_metrics(path, phase, frequency, pid):
         displayed = set()
         outside_phase = 0
         for qpc, row in rows:
+            if row["Dropped"] != "0":
+                continue
             until_display_ms = float(row["msUntilDisplayed"])
-            if row["Dropped"] != "0" or not until_display_ms > 0:
+            if not until_display_ms > 0:
                 continue
             display_qpc = qpc + round(until_display_ms * frequency / 1000)
             if in_window(display_qpc):

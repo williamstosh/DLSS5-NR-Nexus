@@ -100,7 +100,7 @@ class TimingTests(unittest.TestCase):
                 "12,1000000,0x1,0,5,0.1,Independent Flip\n"
                 "12,1050000,0x1,0,10,0.1,Independent Flip\n"
                 "12,1100000,0x1,0,5,0.1,Independent Flip\n"
-                "12,1200000,0x1,1,10,0.1,Independent Flip\n"
+                "12,1200000,0x1,1,,0.1,Independent Flip\n"
                 "12,1300000,0x1,0,21,0.1,Independent Flip\n"
                 "12,1400000,0x1,0,10,0.1,Independent Flip\n"
                 "12,1100000,0x2,0,5,0.1,Composed Flip\n"
