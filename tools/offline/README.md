@@ -730,6 +730,14 @@ Feature18 Create／Evaluate 并发安全；结束后恢复环境变量。
 将该开关设为 `2` 时，两种缩小请求改为给同一最大 Feature 绑定真正的小纹理，
 其余五阶段、参考输入和测量方法不变，用于单独核对物理资源布局的兼容性。
 
+## 空间分区 NR 的离线验证
+
+`-Suite foveated-nr -SoftwareOnly` 验证紧凑布局的坐标、采样及 GPU 写回。`-Suite fg-native -NativeCase foveated-stage-resolution -SoftwareOnly` 另用 WARP 和模型替身走实际 DX12 超分后单 Pass，核对相同全局分辨率开／关时真正送给模型的尺寸、连续历史，以及紧凑模型创建被拒后的常规回退。
+
+`-Suite fg-native -NativeCase foveated-nr-host-cost-native` 用真实 Feature 18 测量固定 67% 工作分辨率时，空间布局叠加后的 GPU 开销。提供 `-NativeNgxProjectIdPath`、`-NativeNgxSdkLibraryDirectory`、`-NativeNgxRuntimePath` 和 `-NativeNgxSrRuntimePath`；按原工具约定引用只读 SDK／Runtime。该用例采用确定性合成 SR 结果、原生导引和生产 NR 路径，检查每臂实际采用的尺寸、GPU 完成和历史发布。
+
+`foveated-nr-host-cost-native.json` 记录普通 A、同设置复测 A′ 及空间 B 每帧的执行顺序、GPU 时钟与各阶段时间。总 GPU 时间从源色可用后计至写回，模型时间只围绕第 18 类 Feature 的 Evaluate。单进程内交错回放用于配平；推断误差需用独立进程的配对汇总与同口径 A/A 波动比较。该工具不采游戏帧率、实显时序或主观画质。
+
 ## 自动回归与证据保存
 
 GitHub 分支／PR 的 `CI required` 只做源码版本和实际差分格式检查，不构建或上传测试产物。完整本地发布预检仍使用 `run-release-preflight.ps1 -Mode Software`。既有核心 CPU／WARP 与普通／DEV 对照由本地验证承担，复用相同源码和输入的已有合格结果。
