@@ -1692,6 +1692,8 @@ inline constexpr Translation kRu[] = {
      "Временная стабильность"},
     {"Works even when Adjust NR's look is off. Uses the motion already available for this frame.",
      "Работает и при отключённой настройке вида NR. Использует уже доступные данные движения для этого кадра."},
+    {"Use regular accumulation with game motion; turn it off with estimated optical flow.",
+     "Включает обычное накопление с движением от игры и отключает его при оценочном оптическом потоке."},
     {"NR temporal stabilization",
      "Временная стабилизация NR"},
     {"Optical flow accumulation",

@@ -1674,18 +1674,22 @@ int main(int argc, char** argv) {
     if (test_case == "new" || test_case == "empty-section") {
       const auto after_sr = runtime::LookSettingsSnapshots(true);
       const auto before_sr = runtime::LookSettingsSnapshots(false);
-      Check(after_sr[0].accumulation == AccumulationMode::OPTICAL_FLOW
-                && after_sr[0].accumulation_ms == 80.f && before_sr[0].accumulation == AccumulationMode::OFF,
-            "new installations start at 80 ms after SR, even with result shaping disabled");
+      Check(runtime::kLookResult[0].accumulation_mode.Get() == static_cast<float>(AccumulationMode::AUTO)
+                && after_sr[0].accumulation == AccumulationMode::OPTICAL_FLOW && after_sr[0].accumulation_ms == 80.f
+                && before_sr[0].accumulation == AccumulationMode::OFF
+                && runtime::LookSettingsSnapshots(true, false, 0, true)[0].accumulation == AccumulationMode::OFF,
+            "first-install Auto uses 80 ms with game motion and is off with a bound optical-flow estimate");
     }
     if (test_case.starts_with("accumulation-")) {
       const auto check = [&] {
         const auto after_sr = runtime::LookSettingsSnapshots(true);
         const auto before_sr = runtime::LookSettingsSnapshots(false);
         if (test_case == "accumulation-existing-empty") {
-          Check(after_sr[0].accumulation == AccumulationMode::OPTICAL_FLOW && after_sr[0].accumulation_ms == 103.f
-                    && before_sr[0].accumulation == AccumulationMode::OFF,
-                "v8 installs without a saved Look tuple retain legacy Auto instead of the fresh 80 ms default");
+          Check(runtime::kLookResult[0].accumulation_mode.Get() == static_cast<float>(AccumulationMode::AUTO)
+                    && after_sr[0].accumulation == AccumulationMode::OPTICAL_FLOW && after_sr[0].accumulation_ms == 103.f
+                    && before_sr[0].accumulation == AccumulationMode::OFF
+                    && runtime::LookSettingsSnapshots(true, false, 0, true)[0].accumulation == AccumulationMode::OFF,
+                "v8 installs without a Look tuple retain legacy Auto intent and its 103 ms response");
         } else if (test_case == "accumulation-only-legacy") {
           Check(after_sr[0].accumulation == AccumulationMode::OFF,
                 "a retired key alone is existing-install evidence and preserves the opt-out");

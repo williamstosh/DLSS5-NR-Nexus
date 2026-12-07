@@ -1692,6 +1692,8 @@ inline constexpr Translation kEs[] = {
      "Estabilidad temporal"},
     {"Works even when Adjust NR's look is off. Uses the motion already available for this frame.",
      "Funciona aunque el ajuste de aspecto de NR esté desactivado. Usa el movimiento ya disponible para este fotograma."},
+    {"Use regular accumulation with game motion; turn it off with estimated optical flow.",
+     "Usa la acumulación normal con el movimiento del juego y la desactiva con flujo óptico estimado."},
     {"NR temporal stabilization",
      "Estabilización temporal de NR"},
     {"Optical flow accumulation",

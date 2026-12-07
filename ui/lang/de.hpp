@@ -1692,6 +1692,8 @@ inline constexpr Translation kDe[] = {
      "Zeitliche Stabilität"},
     {"Works even when Adjust NR's look is off. Uses the motion already available for this frame.",
      "Funktioniert auch ohne NR-Aussehensanpassung und nutzt die für dieses Bild bereits vorhandenen Bewegungsdaten."},
+    {"Use regular accumulation with game motion; turn it off with estimated optical flow.",
+     "Nutzt die normale Akkumulation bei Spielbewegung und schaltet sie bei geschätztem optischem Fluss aus."},
     {"NR temporal stabilization",
      "Zeitliche NR-Stabilisierung"},
     {"Optical flow accumulation",

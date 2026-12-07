@@ -2517,7 +2517,7 @@ inline constexpr bool kCostMeter = true;
 // so the resolve reads the model's output bit for bit.
 inline constexpr bool kLookMode = false;
 inline constexpr look::Settings kLook{};
-inline constexpr uint32_t kAccumulationMode = static_cast<uint32_t>(look::AccumulationMode::OPTICAL_FLOW);
+inline constexpr uint32_t kAccumulationMode = static_cast<uint32_t>(look::AccumulationMode::AUTO);
 inline constexpr bool kEditReuse = false;
 // NREditTrace: observe-only statistics of the model's edit, off.
 inline constexpr bool kEditTrace = false;
@@ -3903,6 +3903,11 @@ inline SkinSteering SentSkinSteering(float structure, float skin, bool auto_mask
   if (!auto_mask || !skin_independent.load()) return {structure, skin};
   return {(std::min)(structure, 1.f), skin < 0.f ? 1.f : skin};
 }
+inline bool UsesEstimatedLookMotion(std::optional<temporal_backend::MotionSourceDx12> bound_motion) {
+  using Motion = temporal_backend::MotionSourceDx12;
+  return bound_motion == Motion::AMD_ESTIMATED || bound_motion == Motion::NV_ESTIMATED;
+}
+
 // The look values one chain shapes with, read once so every pass of a frame
 // sees the same ones while the overlay may be changing them.  With Shape
 // result off every gain is the identity, and Upsampling still applies: it
@@ -3912,7 +3917,7 @@ inline SkinSteering SentSkinSteering(float structure, float skin, bool auto_mask
 // Temporal stabilization is independent of the spatial gain switch. Resolve
 // each pass's inherited settings in its actual pre/post-upscaling stage.
 inline look::Settings LookSettingsSnapshot(bool post_sr, bool bypass = false, uint32_t pass = 0,
-                                           bool observe_input_mode = true) {
+                                           bool observe_input_mode = true, bool estimated_motion_bound = false) {
   look::Settings settings{.upsample = look_upsample.load()};
   // Upsampling modes 0-2 differ only after the model; the area input (3)
   // changes what the model is fed, so only crossing that boundary restarts
@@ -3952,8 +3957,9 @@ inline look::Settings LookSettingsSnapshot(bool post_sr, bool bypass = false, ui
   const bool before_allowed = independent ? pass_look_result[pass - 1].accumulation_pre_sr.load()
                                           : look_accumulation_pre_sr.load();
   if (post_sr || before_allowed) {
-    settings.accumulation = static_cast<look::AccumulationMode>(
+    const auto choice = static_cast<look::AccumulationMode>(
         independent ? pass_look_result[pass - 1].accumulation_mode.load() : look_accumulation_mode.load());
+    settings.accumulation = look::ResolveAccumulationMode(choice, estimated_motion_bound);
   }
   settings.accumulation_ms = independent ? pass_look_result[pass - 1].accumulation_ms.load() : look_accumulation_ms.load();
   return settings;
@@ -3961,13 +3967,13 @@ inline look::Settings LookSettingsSnapshot(bool post_sr, bool bypass = false, ui
 // The default path reads the shared controls once, then copies the immutable
 // snapshot. Independent settings are sampled before any pass is recorded.
 inline std::array<look::Settings, kMaxNrPasses> LookSettingsSnapshots(
-    bool post_sr, bool bypass = false, uint32_t pass_offset = 0) {
+    bool post_sr, bool bypass = false, uint32_t pass_offset = 0, bool estimated_motion_bound = false) {
   std::array<look::Settings, kMaxNrPasses> settings;
-  settings[0] = LookSettingsSnapshot(post_sr, bypass);
+  settings[0] = LookSettingsSnapshot(post_sr, bypass, 0, true, estimated_motion_bound);
   for (uint32_t pass = 1; pass < kMaxNrPasses; ++pass) {
     settings[pass] = pass_look_result[pass - 1].follow.load()
                          ? settings[0]
-                         : LookSettingsSnapshot(post_sr, bypass, pass);
+                         : LookSettingsSnapshot(post_sr, bypass, pass, true, estimated_motion_bound);
     // Working resolution and transport remain common to the entire chain.
     settings[pass].upsample = settings[0].upsample;
   }
@@ -17478,7 +17484,8 @@ inline bool RecordInline(
   // which motion the model actually consumes, not the configured estimator.
   LookChain look_chain{
       .settings = (fixed_edit_look.has_value() ? *fixed_edit_look : LookSettingsSnapshots(
-          true, present != nullptr && present->diagnostic.bypass_host_look, group.begin)),
+          true, present != nullptr && present->diagnostic.bypass_host_look, group.begin,
+          present != nullptr && UsesEstimatedLookMotion(present->nr_motion_source))),
       .motion_scale = {current.motion_scale_x, current.motion_scale_y},
   };
   if (edit_reuse_low_grid) look_chain.settings[0] = *inline_look;
@@ -34450,6 +34457,12 @@ inline void DrawSectionModelStyling(const ui::PanelText& text) {
 // stability Off, the stage is absent and the image is bit-identical to a
 // build without it.  Detail stability sits above the switch: it runs with
 // the switch off, and ordinary accumulation runs after upscaling by default.
+inline constexpr const char* kLookAccumulationModes[] = {
+    "Off", "Optical flow accumulation", "Optical flow accumulation+", "Auto"};
+inline constexpr const char* kLookAccumulationTips[] = {
+    "Off", "Optical flow accumulation", "Optical flow accumulation+",
+    "Use regular accumulation with game motion; turn it off with estimated optical flow."};
+
 inline void DrawLookAccumulationStatus(const ui::PanelText& text, uint32_t pass) {
   const auto status = look::ReadAcceptedStatus(pass, configuration_generation.load(std::memory_order_relaxed), SteadyNowNs());
   const char* label = nullptr;
@@ -34579,9 +34592,9 @@ inline void DrawSectionLookResult(const ui::PanelText& text, uint32_t pass = 0, 
   if (temporal_open) {
     ImGui::TextWrapped("%s", text.Tr(ui::text::kTemporalIndependent));
     ImGui::BeginDisabled(look_unavailable.load());
-    constexpr const char* modes[] = {"Off", "Optical flow accumulation", "Optical flow accumulation+"};
-    ChoiceSetting(text, controls.accumulation_mode, "NR temporal stabilization", modes,
-        "Smooths the changes made by NR using frame-matched motion. Areas without a trusted match use this frame's result.");
+    ChoiceSetting(text, controls.accumulation_mode, "NR temporal stabilization", kLookAccumulationModes,
+        "Smooths the changes made by NR using frame-matched motion. Areas without a trusted match use this frame's result.",
+        kLookAccumulationTips);
     ImGui::BeginDisabled(controls.accumulation_mode.Get() == 0.f);
     SliderSetting(text, controls.accumulation_ms, "Response time", look::kAccumulationMinMs, look::kAccumulationMaxMs,
                   "%.0f ms", "Longer response times keep changes steadier and follow new lighting more slowly.");
@@ -36398,12 +36411,13 @@ inline void DrawSectionStackingResolution(const ui::PanelText& text) {
         ImGui::TextWrapped("%s", text.Tr(ui::text::kInheritedResult));
         const auto inherited_plan = RequestedStagePlan();
         const bool pre_sr = inherited_plan.valid && inherited_plan.effective[pass] == stage_plan::Stage::RENDER;
-        const auto inherited = LookSettingsSnapshot(!pre_sr, false, 0, false);
-        const char* const modes[] = {"Off", "Optical flow accumulation", "Optical flow accumulation+"};
+        const auto& parent_controls = kLookResult[0];
+        const bool before_upscaling = parent_controls.accumulation_pre_sr.Get() != 0.f;
+        const auto mode = (pre_sr && !before_upscaling ? look::AccumulationMode::OFF
+            : static_cast<look::AccumulationMode>(look_accumulation_mode.load()));
         ImGui::Text("%s: %s · %.0f ms", text.Tr("NR temporal stabilization"),
-            text.Tr(modes[static_cast<uint32_t>(inherited.accumulation)]), inherited.accumulation_ms);
-        ImGui::TextWrapped("%s: %s", text.Tr("Also before upscaling"),
-            text.Tr(kLookResult[0].accumulation_pre_sr.Get() != 0.f ? "On" : "Off"));
+            text.Tr(kLookAccumulationModes[static_cast<uint32_t>(mode)]), parent_controls.accumulation_ms.Get());
+        ImGui::TextWrapped("%s: %s", text.Tr("Also before upscaling"), text.Tr(before_upscaling ? "On" : "Off"));
         DrawLookAccumulationStatus(text, pass);
       } else {
         DrawSectionLookResult(text, pass, false);
@@ -40397,7 +40411,7 @@ inline void LoadConfiguration() {
     configuration::Get(nullptr, kConfigSection, keys.time, response_ms);
     configuration::Get(nullptr, kConfigSection, keys.pre_sr, pre_sr);
     result.accumulation_mode.Store(static_cast<float>(SanitizeEnumKey(
-        mode, static_cast<uint32_t>(parsed.mode), 0u, 2u, keys.mode)));
+        mode, static_cast<uint32_t>(parsed.mode), 0u, static_cast<uint32_t>(look::AccumulationMode::AUTO), keys.mode)));
     result.accumulation_ms.Store(SanitizeFloatKey(
         response_ms, parsed.response_ms, look::kAccumulationMinMs, look::kAccumulationMaxMs, keys.time));
     result.accumulation_pre_sr.Store(pre_sr ? 1.f : 0.f);

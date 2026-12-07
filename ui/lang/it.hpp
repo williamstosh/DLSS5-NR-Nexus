@@ -1692,6 +1692,8 @@ inline constexpr Translation kIt[] = {
      "Stabilità temporale"},
     {"Works even when Adjust NR's look is off. Uses the motion already available for this frame.",
      "Funziona anche con la regolazione dell’aspetto di NR disattivata. Usa il movimento già disponibile per questo fotogramma."},
+    {"Use regular accumulation with game motion; turn it off with estimated optical flow.",
+     "Usa l’accumulo normale con il movimento del gioco e lo disattiva con il flusso ottico stimato."},
     {"NR temporal stabilization",
      "Stabilizzazione temporale di NR"},
     {"Optical flow accumulation",

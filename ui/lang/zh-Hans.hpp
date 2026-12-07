@@ -1699,6 +1699,8 @@ inline constexpr Translation kZhHans[] = {
      "时域稳定"},
     {"Works even when Adjust NR's look is off. Uses the motion already available for this frame.",
      "关闭「调整 NR 的外观」时也能使用。复用本帧已有的运动数据。"},
+    {"Use regular accumulation with game motion; turn it off with estimated optical flow.",
+     "使用游戏运动矢量时采用普通累积，使用估算光流时关闭。"},
     {"NR temporal stabilization",
      "NR 时域稳定"},
     {"Optical flow accumulation",

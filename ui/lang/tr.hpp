@@ -1692,6 +1692,8 @@ inline constexpr Translation kTr[] = {
      "Zamansal kararlılık"},
     {"Works even when Adjust NR's look is off. Uses the motion already available for this frame.",
      "NR görünüm ayarı kapalıyken de çalışır. Bu karede hâlihazırda bulunan hareket verilerini kullanır."},
+    {"Use regular accumulation with game motion; turn it off with estimated optical flow.",
+     "Oyun hareketiyle normal birikimi kullanır, tahmini optik akışta kapatır."},
     {"NR temporal stabilization",
      "NR zamansal kararlılığı"},
     {"Optical flow accumulation",

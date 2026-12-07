@@ -1692,6 +1692,8 @@ inline constexpr Translation kBg[] = {
      "Времева стабилност"},
     {"Works even when Adjust NR's look is off. Uses the motion already available for this frame.",
      "Работи и при изключена настройка на изгледа на NR. Използва вече наличното движение за този кадър."},
+    {"Use regular accumulation with game motion; turn it off with estimated optical flow.",
+     "Използва обикновено натрупване с движение от играта; изключва го при оценен оптичен поток."},
     {"NR temporal stabilization",
      "Времева стабилизация на NR"},
     {"Optical flow accumulation",

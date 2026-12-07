@@ -15,7 +15,13 @@ enum class AccumulationMode : uint32_t {
   OFF = 0,
   OPTICAL_FLOW = 1,
   OPTICAL_FLOW_PLUS = 2,
+  AUTO = 3,  // Persisted choice; resolved before recording any Look work.
 };
+
+constexpr AccumulationMode ResolveAccumulationMode(AccumulationMode choice, bool estimated_motion_bound) {
+  if (choice != AccumulationMode::AUTO) return choice;
+  return estimated_motion_bound ? AccumulationMode::OFF : AccumulationMode::OPTICAL_FLOW;
+}
 
 constexpr float kAccumulationDefaultMs = 80.f;
 constexpr float kAccumulationMinMs = 10.f;

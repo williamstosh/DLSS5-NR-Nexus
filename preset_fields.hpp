@@ -82,7 +82,7 @@ inline const std::vector<FieldRule>& FieldRules() {
     {.key = "NRPass" #PASS "LookHalo", .label = "Halo suppression", .group = "Result", .minimum = 0, .maximum = 1, .category = FieldRule::MULTIPASS, .pass = PASS}, \
     {.key = "NRPass" #PASS "LookHaloBrightSide", .label = "Halo next to dark objects", .group = "Result", .minimum = 0, .maximum = 1, .category = FieldRule::MULTIPASS, .pass = PASS}, \
     {.key = "NRPass" #PASS "LookDetailRadius", .label = "Detail radius", .group = "Result", .minimum = 0.25, .maximum = 4, .category = FieldRule::MULTIPASS, .pass = PASS}, \
-    {.key = "NRPass" #PASS "EditAccumulationMode", .label = "NR temporal stabilization", .group = "Result", .minimum = 0, .maximum = 2, .category = FieldRule::MULTIPASS, .pass = PASS}, \
+    {.key = "NRPass" #PASS "EditAccumulationMode", .label = "NR temporal stabilization", .group = "Result", .minimum = 0, .maximum = 3, .category = FieldRule::MULTIPASS, .pass = PASS}, \
     {.key = "NRPass" #PASS "EditAccumulationMs", .label = "Response time", .group = "Result", .minimum = 10, .maximum = 250, .category = FieldRule::MULTIPASS, .pass = PASS}, \
     {.key = "NRPass" #PASS "EditAccumulationPreSR", .label = "Also before upscaling", .group = "Result", .minimum = 0, .maximum = 1, .category = FieldRule::MULTIPASS, .pass = PASS}
 
@@ -124,7 +124,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NRLookHalo", .label = "Halo suppression", .group = "Result", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY, .pass = 1},
       {.key = "NRLookHaloBrightSide", .label = "Halo next to dark objects", .group = "Result", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY, .pass = 1},
       {.key = "NRLookDetailRadius", .label = "Detail radius", .group = "Result", .minimum = 0.25, .maximum = 4, .category = FieldRule::QUALITY, .pass = 1},
-      {.key = "NREditAccumulationMode", .label = "NR temporal stabilization", .group = "Result", .minimum = 0, .maximum = 2, .category = FieldRule::QUALITY, .pass = 1},
+      {.key = "NREditAccumulationMode", .label = "NR temporal stabilization", .group = "Result", .minimum = 0, .maximum = 3, .category = FieldRule::QUALITY, .pass = 1},
       {.key = "NREditAccumulationMs", .label = "Response time", .group = "Result", .minimum = 10, .maximum = 250, .category = FieldRule::QUALITY, .pass = 1},
       {.key = "NREditAccumulationPreSR", .label = "Also before upscaling", .group = "Result", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY, .pass = 1},
       {.key = "NRPasses", .label = "Pass Count", .group = "Multi-Pass", .minimum = 1, .maximum = 4, .category = FieldRule::MULTIPASS},

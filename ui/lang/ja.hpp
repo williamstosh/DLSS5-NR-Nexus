@@ -1692,6 +1692,8 @@ inline constexpr Translation kJa[] = {
      "時間的安定性"},
     {"Works even when Adjust NR's look is off. Uses the motion already available for this frame.",
      "NR の外観調整がオフでも動作します。このフレームですでに使える動きの情報を利用します。"},
+    {"Use regular accumulation with game motion; turn it off with estimated optical flow.",
+     "ゲームのモーションでは通常の蓄積を使用し、推定オプティカルフローではオフにします。"},
     {"NR temporal stabilization",
      "NR の時間方向の安定化"},
     {"Optical flow accumulation",

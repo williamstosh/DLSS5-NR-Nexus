@@ -1269,14 +1269,15 @@
             && control::Allowed("NRPass2EditAccumulationMode")
             && control::Allowed("NRPass4LookFollowPass1") && !control::Allowed("NRLookStabilize"),
         "DEV permits active accumulation settings through the production setting registry only");
-    for (const int mode : {0, 1, 2}) {
+    for (const int mode : {0, 1, 2, 3}) {
       const auto receipt = set("NREditAccumulationMode", mode);
       check(receipt["ok"] && receipt["state"]["settings"]["NREditAccumulationMode"] == mode
-              && static_cast<int>(runtime::LookSettingsSnapshot(true, false, 0, false).accumulation) == mode,
-          "DEV can apply each accumulation mode to the actual UI setting without Home");
+              && static_cast<int>(runtime::LookSettingsSnapshot(true, false, 0, false).accumulation) == (mode == 3 ? 1 : mode)
+              && static_cast<int>(runtime::LookSettingsSnapshot(true, false, 0, false, true).accumulation) == (mode == 3 ? 0 : mode),
+          "DEV stores explicit modes and Auto without confusing them with per-frame effective modes");
     }
-    check(!set("NREditAccumulationMode", 3)["ok"].get<bool>()
-            && runtime::preset_ui::ReadSetting("NREditAccumulationMode") == 2,
+    check(!set("NREditAccumulationMode", 4)["ok"].get<bool>()
+            && runtime::preset_ui::ReadSetting("NREditAccumulationMode") == 3,
         "out-of-range accumulation modes are rejected without changing production state");
     check(set("NREditAccumulationMode", expected)["ok"], "restore the prior accumulation choice");
   }

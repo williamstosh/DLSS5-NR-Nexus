@@ -1692,6 +1692,8 @@ inline constexpr Translation kFr[] = {
      "Stabilité temporelle"},
     {"Works even when Adjust NR's look is off. Uses the motion already available for this frame.",
      "Fonctionne même si l’ajustement de l’apparence de NR est désactivé. Utilise le mouvement déjà disponible pour cette image."},
+    {"Use regular accumulation with game motion; turn it off with estimated optical flow.",
+     "Utilise l’accumulation normale avec le mouvement du jeu et la désactive avec un flux optique estimé."},
     {"NR temporal stabilization",
      "Stabilisation temporelle de NR"},
     {"Optical flow accumulation",

@@ -2729,7 +2729,6 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                                  PresentGuideEvidence present_guides = {},
                                  std::optional<temporal_backend::MotionSourceDx12> nr_motion_source = std::nullopt,
                                  bool* evaluated_model = nullptr) {
-  static_cast<void>(nr_motion_source);
   if (evaluated_model != nullptr) {
     *evaluated_model = false;
   }
@@ -3382,7 +3381,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     guide_submissions.Register(command_buffer, workset->spatial_use);
   }
   // Edit Compose runs in the same raster as the model, before full-frame resolve.
-  const auto result_settings = LookSettingsSnapshots(true);
+  const auto result_settings = LookSettingsSnapshots(true, false, 0, UsesEstimatedLookMotion(nr_motion_source));
   if (edit_trace_enabled.load()) {
     static std::atomic_bool logged{false};
     if (!logged.exchange(true)) {

@@ -18,7 +18,7 @@
 namespace renodx::addons::dlss5::look {
 
 struct AccumulationSettings {
-  AccumulationMode mode = AccumulationMode::OPTICAL_FLOW;
+  AccumulationMode mode = AccumulationMode::AUTO;
   float response_ms = kAccumulationDefaultMs;
   bool pre_sr = false;
 };
@@ -41,7 +41,8 @@ inline AccumulationSettings MigrateLegacyAccumulation(LegacyAccumulation old) {
     return {AccumulationMode::OPTICAL_FLOW, time, true};
   }
   if (old.detail == LegacyDetail::OFF) return {AccumulationMode::OFF, kAccumulationDefaultMs, false};
-  return {AccumulationMode::OPTICAL_FLOW, kLegacyAutoResponseMs, old.detail == LegacyDetail::ALWAYS};
+  if (old.detail == LegacyDetail::ALWAYS) return {AccumulationMode::OPTICAL_FLOW, kLegacyAutoResponseMs, true};
+  return {AccumulationMode::AUTO, kLegacyAutoResponseMs, false};
 }
 
 struct AccumulationKeys {

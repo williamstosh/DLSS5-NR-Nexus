@@ -1692,6 +1692,8 @@ inline constexpr Translation kPtBr[] = {
      "Estabilidade temporal"},
     {"Works even when Adjust NR's look is off. Uses the motion already available for this frame.",
      "Funciona mesmo com o ajuste da aparência de NR desativado. Usa os dados de movimento já disponíveis para este quadro."},
+    {"Use regular accumulation with game motion; turn it off with estimated optical flow.",
+     "Usa a acumulação normal com o movimento do jogo e a desativa com fluxo óptico estimado."},
     {"NR temporal stabilization",
      "Estabilização temporal de NR"},
     {"Optical flow accumulation",

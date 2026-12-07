@@ -1692,6 +1692,8 @@ inline constexpr Translation kTh[] = {
      "ความเสถียรตามเวลา"},
     {"Works even when Adjust NR's look is off. Uses the motion already available for this frame.",
      "ทำงานได้แม้ปิดการปรับรูปลักษณ์ NR โดยใช้ข้อมูลการเคลื่อนไหวที่เฟรมนี้มีอยู่แล้ว"},
+    {"Use regular accumulation with game motion; turn it off with estimated optical flow.",
+     "ใช้การสะสมปกติกับการเคลื่อนไหวจากเกม และปิดเมื่อใช้โฟลว์เชิงแสงแบบประมาณค่า"},
     {"NR temporal stabilization",
      "การลดความผันผวนของ NR ระหว่างเฟรม"},
     {"Optical flow accumulation",

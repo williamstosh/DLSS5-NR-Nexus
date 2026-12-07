@@ -37,7 +37,7 @@ void Check(bool condition, std::string_view message) {
 
 bool Validate(std::string_view key, const Json& value) {
   for (const auto& keys : look::kAccumulationKeys) {
-    if (key == keys.mode) return value.is_number_integer() && value >= 0 && value <= 2;
+    if (key == keys.mode) return value.is_number_integer() && value >= 0 && value <= 3;
     if (key == keys.time) return value.is_number() && value >= 10 && value <= 250;
     if (key == keys.pre_sr || key == keys.result) return value.is_boolean();
   }
@@ -107,7 +107,7 @@ void CheckEditAccumulationMigration(const fs::path& root, const Json& current_de
   for (std::size_t pass = 0; pass < look::kAccumulationKeys.size(); ++pass) {
     const auto& keys = look::kAccumulationKeys[pass];
     defaults[keys.result] = false;
-    defaults[keys.mode] = 1u;
+    defaults[keys.mode] = static_cast<uint32_t>(look::AccumulationMode::AUTO);
     defaults[keys.time] = 80.f;
     defaults[keys.pre_sr] = false;
     for (const auto* key : {keys.mode, keys.time, keys.pre_sr}) {
@@ -174,9 +174,11 @@ void CheckEditAccumulationMigration(const fs::path& root, const Json& current_de
   Check(resolved["NRPass4EditAccumulationMode"] == 0u && resolved["NRPass4LookFollowPass1"] == true
             && loaded.slots[0].snapshot == resolved,
         "Dormant Pass 4 temporal choice survives inheritance and full template recomputation");
-  Check(loaded.slots[1].snapshot["NREditAccumulationMs"] == 103.f
+  Check(loaded.slots[1].snapshot["NREditAccumulationMode"] == 3u
+            && !loaded.slots[1].overrides.contains("NREditAccumulationMode")
+            && loaded.slots[1].snapshot["NREditAccumulationMs"] == 103.f
             && loaded.slots[1].overrides["NREditAccumulationMs"] == 103.f,
-        "A previously used sparse official template inherits the old Auto response");
+        "A previously used sparse official template keeps old Auto intent and its response");
   Check(loaded.slots[3].snapshot["NREditAccumulationMode"] == 1u
             && loaded.slots[3].snapshot["NREditAccumulationMs"] == 116.f
             && loaded.slots[3].snapshot["NREditAccumulationPreSR"] == true

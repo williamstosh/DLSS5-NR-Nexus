@@ -1692,6 +1692,8 @@ inline constexpr Translation kSl[] = {
      "Časovna stabilnost"},
     {"Works even when Adjust NR's look is off. Uses the motion already available for this frame.",
      "Deluje tudi, ko je nastavitev videza NR izklopljena. Uporablja že razpoložljive podatke o gibanju za to sličico."},
+    {"Use regular accumulation with game motion; turn it off with estimated optical flow.",
+     "Uporabi običajno akumulacijo z gibanjem iz igre, pri ocenjenem optičnem toku pa jo izklopi."},
     {"NR temporal stabilization",
      "Časovna stabilizacija NR"},
     {"Optical flow accumulation",
