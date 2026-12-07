@@ -1,5 +1,7 @@
 # 本地实机测试入口
 
+入口的旧实机、当前验证状态和用时口径见 [实机证据与选型](EVIDENCE.md)。
+
 ## 按游戏选择入口
 
 - **巫师3 Steam／DX12**：继续使用下文的 `tools/run-game-test.ps1` 或 `tools/run-fg-acceptance.ps1`。
