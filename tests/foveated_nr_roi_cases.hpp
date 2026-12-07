@@ -159,7 +159,7 @@ struct RoiTrial {
 
 inline Json RoiMeasure(const Source& source, const RoiTrial& trial, const std::vector<uint8_t>& full,
                        const std::vector<uint8_t>& result, const std::vector<float>& previous_error,
-                       const std::vector<float>& previous_depth, std::vector<float>& next_error) {
+                       const std::vector<float>& previous_depth, std::vector<float>& next_error, bool preserve_exterior = true) {
   next_error.resize(source.colors.size());
   std::array<RegionError, 6> regions{};
   size_t crop_edits = 0;
@@ -173,7 +173,7 @@ inline Json RoiMeasure(const Source& source, const RoiTrial& trial, const std::v
       const auto owner = std::find_if(trial.overlays.begin(), trial.overlays.end(), [&](const auto& layer) {
         return Inside(layer->parameters.resolve_box, x, y);
       });
-      if (!trial.base && owner == trial.overlays.end()) crop_edits += actual != source.colors[index];
+      if (preserve_exterior && !trial.base && owner == trial.overlays.end()) crop_edits += actual != source.colors[index];
       if ((x % 4 != 0) || (y % 4 != 0)) continue;
       const int px = static_cast<int>(x) + static_cast<int>(XMConvertHalfToFloat(source.vectors[index][0]));
       const int py = static_cast<int>(y) + static_cast<int>(XMConvertHalfToFloat(source.vectors[index][1]));

@@ -840,6 +840,7 @@ namespace core_parameter_family_cases { int Run(); }
 namespace foveated_nr_native_cases {
 inline int Run(const char* project_id_path, const char* shader_path);
 inline int RunRoi(const char* project_id_path, const char* shader_path);
+inline int RunBudget(const char* project_id_path, const char* shader_path);
 }
 #endif
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
@@ -929,6 +930,9 @@ int main(int argc, char** argv) {
   }
   if (argc == 4 && std::strcmp(argv[1], "--foveated-nr-roi-native") == 0) {
     return foveated_nr_native_cases::RunRoi(argv[2], argv[3]);
+  }
+  if (argc == 4 && std::strcmp(argv[1], "--foveated-nr-budget-native") == 0) {
+    return foveated_nr_native_cases::RunBudget(argv[2], argv[3]);
   }
 #endif
   if (argc == 3 && std::strcmp(argv[1], "--adaptive-resource-strategy-native") == 0) {
@@ -4866,7 +4870,7 @@ void ResizeNativeTestOutput(Gpu& gpu, IDXGISwapChain3* output, ID3D12Resource* o
 #include "present_original_handoff_cases.hpp"
 #include "adaptive_resource_strategy_cases.hpp"
 #if defined(NR_NEXUS_TEST_FOVEATED_NR_NATIVE)
-#include "foveated_nr_roi_cases.hpp"
+#include "foveated_nr_budget_cases.hpp"
 #endif
 // addon.cpp's local alias would collide with the Vulkan stubs' nr namespace in this translation unit.
 #define nr nr_output_registration_addon
