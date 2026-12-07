@@ -1710,9 +1710,16 @@ class Frontend final : public IDXGISwapChain4 {
       }
 #endif
       pending_callback_revision = callback_revision;
+      const bool gui_reads_sealed = host_gui_reads_end_in_prepare && pending_receipt.first_read_fence != nullptr
+                                   && pending_receipt.first_read_value != 0;
       if (managed) {
         pending_scene_read = destination == nullptr;
-        pending_gui_read = queued_gui_read;
+        pending_gui_read = queued_gui_read && !gui_reads_sealed;
+        if (queued_gui_read && gui_reads_sealed) {
+          // Prepare queued the last GUI read on queue12. Signal the shared
+          // bridge fence so the next D3D11 write can wait on the GPU.
+          unfenced_gui = true;
+        }
         RememberManagedReader();
       } else {
         unfenced_gui = queued_gui_read;
@@ -1737,8 +1744,6 @@ class Frontend final : public IDXGISwapChain4 {
       pending_flags = flags;
       pending_buffer_index = buffer_index;
       if (!managed) {
-        const bool gui_reads_sealed = host_gui_reads_end_in_prepare && pending_receipt.first_read_fence != nullptr
-                                     && pending_receipt.first_read_value != 0;
         pending_gui_read = queued_gui_read && window_functions.prepare != &NexusTemporalPrepareWindowDx12 && !gui_reads_sealed;
       }
       pending = true;

@@ -378,6 +378,7 @@ struct ManagedDx11Peer {
   ComPtr<Dx11CapacityChain> physical, receiver;
   Dx11FrontendFaults receiver_access;
   bool request_host_base = false, host_base = false;
+  bool read_gui_in_prepare = false, gui_reader_on_bridge = false;
   UINT selects = 0, legacy_selects = 0, selected_flags = 0;
   UINT resize_begins = 0, resizes = 0, legacy_resize_begins = 0;
   UINT prepared = 0, presents = 0, host_presents = 0, test_calls = 0, disables = 0;
@@ -391,6 +392,23 @@ struct ManagedDx11Peer {
   ID3D12Fence* read_gate = nullptr;
   Observations* samples = nullptr;
   UINT read_attempt = 0;
+
+  HRESULT SubmitFirstRead(ID3D12Resource* image, D3D12_RESOURCE_STATES state,
+                          backend::WindowReceiptDx12* receipt) noexcept {
+    if (image == nullptr || input.producer_fence == nullptr || input.producer_value == 0
+        || FAILED(read_queue->Wait(input.producer_fence, input.producer_value))
+        || FAILED(read_queue->Signal(producer_observed, 1)) || FAILED(read_queue->Wait(read_gate, 1))) return E_FAIL;
+    const backend::WindowObservationDx12 observation{.commands = read_commands, .color = image, .color_state = state};
+    Observe(&observation, samples);
+    if (FAILED(read_commands->Close())) return E_FAIL;
+    ID3D12CommandList* reads[]{read_commands};
+    read_queue->ExecuteCommandLists(1, reads);
+    if (FAILED(read_queue->Signal(read_completed, 1))) return E_FAIL;
+    receipt->first_color_read_submitted = true;
+    receipt->first_read_fence = read_completed;
+    receipt->first_read_value = 1;
+    return S_OK;
+  }
 };
 
 int wmain(int count, wchar_t** arguments) {
@@ -543,7 +561,8 @@ int wmain(int count, wchar_t** arguments) {
     const auto gui_mode = std::wstring_view(arguments[1]);
     const bool managed_latency = gui_mode == L"--dx11-managed-latency";
     const bool managed_first_read = gui_mode == L"--dx11-managed-first-read";
-    const bool managed_dx11 = managed_latency || managed_first_read;
+    const bool managed_gui_reader = gui_mode == L"--dx11-managed-gui-reader";
+    const bool managed_dx11 = managed_latency || managed_first_read || managed_gui_reader;
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
     ComPtr<IDXGIFactory6> factory;
@@ -621,6 +640,14 @@ int wmain(int count, wchar_t** arguments) {
                 || FAILED(peer.receiver->SetPrivateData(backend::XEFG_SELECT_BASE_WITH_FLAGS_DXGI, sizeof(select), &select))
                 || FAILED(peer.receiver->SetPrivateData(backend::standalone_xefg_output::RESIZE_BUFFERS_ROUTE_DXGI,
                                                        sizeof(resize), &resize))) return backend::WindowResult::FAILED;
+            if (peer.read_gui_in_prepare && FAILED(peer.receiver->SetPrivateData(backend::HOST_GUI_COMPLETE_BASE_DXGI,
+                    sizeof(backend::HOST_GUI_COMPLETE_BASE_DXGI_VERSION), &backend::HOST_GUI_COMPLETE_BASE_DXGI_VERSION))) {
+              return backend::WindowResult::FAILED;
+            }
+            if (peer.gui_reader_on_bridge && FAILED(peer.receiver->SetPrivateData(backend::HOST_GUI_READS_END_IN_PREPARE_DXGI,
+                    sizeof(backend::HOST_GUI_READS_END_IN_PREPARE_DXGI_VERSION), &backend::HOST_GUI_READS_END_IN_PREPARE_DXGI_VERSION))) {
+              return backend::WindowResult::FAILED;
+            }
             *owner = &peer;
             *output = peer.receiver.Get();
             (*output)->AddRef();
@@ -632,6 +659,11 @@ int wmain(int count, wchar_t** arguments) {
             peer.input = *frame;
             *receipt = {.result = backend::WindowResult::READY, .source_epoch = frame->source_epoch,
                         .source_sequence = frame->source_sequence, .color_version = frame->color_version};
+            if (peer.read_gui_in_prepare && frame->source_sequence == peer.read_attempt
+                && (!frame->enabled || frame->final_color != frame->complete_base
+                    || FAILED(peer.SubmitFirstRead(frame->ui, D3D12_RESOURCE_STATE_COMMON, receipt)))) {
+              receipt->result = backend::WindowResult::FAILED;
+            }
             return receipt->result;
           },
           .disable = +[](void* owner) noexcept { ++static_cast<ManagedDx11Peer*>(owner)->disables; },
@@ -650,22 +682,9 @@ int wmain(int count, wchar_t** arguments) {
             const auto result = std::exchange(peer.next_present, S_OK);
             if (result != S_OK) return result;
             if (peer.host_base) ++peer.host_presents;
-            if (peer.read_queue != nullptr && peer.input.source_sequence == peer.read_attempt) {
+            if (!peer.read_gui_in_prepare && peer.read_queue != nullptr && peer.input.source_sequence == peer.read_attempt) {
               const auto& frame = peer.input;
-              if (frame.complete_base == nullptr || frame.producer_fence == nullptr || frame.producer_value == 0
-                  || FAILED(peer.read_queue->Wait(frame.producer_fence, frame.producer_value))
-                  || FAILED(peer.read_queue->Signal(peer.producer_observed, 1))
-                  || FAILED(peer.read_queue->Wait(peer.read_gate, 1))) return E_FAIL;
-              const backend::WindowObservationDx12 observation{
-                  .commands = peer.read_commands, .color = frame.complete_base, .color_state = frame.color_state};
-              Observe(&observation, peer.samples);
-              if (FAILED(peer.read_commands->Close())) return E_FAIL;
-              ID3D12CommandList* reads[]{peer.read_commands};
-              peer.read_queue->ExecuteCommandLists(1, reads);
-              if (FAILED(peer.read_queue->Signal(peer.read_completed, 1))) return E_FAIL;
-              receipt->first_color_read_submitted = true;
-              receipt->first_read_fence = peer.read_completed;
-              receipt->first_read_value = 1;
+              if (const auto read = peer.SubmitFirstRead(frame.complete_base, frame.color_state, receipt); FAILED(read)) return read;
             }
             return peer.physical->Present(sync, flags);
           }};
@@ -674,8 +693,10 @@ int wmain(int count, wchar_t** arguments) {
       ComPtr<ID3D11DeviceContext> context11;
       require(SUCCEEDED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
                                           nullptr, 0, D3D11_SDK_VERSION, &device11, nullptr, &context11)), "WARP D3D11 device");
-      const auto run = [&](UINT flags) {
+      const auto run = [&](UINT flags, bool gui_reader_on_bridge = false) {
         ManagedDx11Peer peer;
+        peer.read_gui_in_prepare = managed_gui_reader;
+        peer.gui_reader_on_bridge = gui_reader_on_bridge;
         const auto destroy_window = [](HWND window) { DestroyWindow(window); };
         const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(destroy_window)> hidden(
             CreateWindowExW(WS_EX_NOACTIVATE, window_class.lpszClassName, L"DX11 managed frontend fixture",
@@ -814,31 +835,113 @@ int wmain(int count, wchar_t** arguments) {
         const std::unique_ptr<void, decltype(&CloseHandle)> producer_event(CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle);
         require(read_event != nullptr && bridge_event != nullptr && producer_event != nullptr, "Managed DX11 queue events");
         Observations samples;
-        samples.frames.resize(1);
-        auto& sample = samples.frames.front();
+        samples.frames.resize(managed_gui_reader ? 2 : 1);
         constexpr UINT pitch = (width * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
-        sample.footprint = {.Footprint = {.Format = description.Format, .Width = width, .Height = 1, .Depth = 1, .RowPitch = pitch}};
         const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_READBACK};
         const D3D12_RESOURCE_DESC bytes{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = pitch, .Height = 1,
             .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
-        require(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bytes,
-                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&sample.pixels))), "Managed DX11 first-read readback");
-        peer.read_queue = reader.Get();
+        for (auto& sample : samples.frames) {
+          sample.footprint = {.Footprint = {.Format = description.Format, .Width = width, .Height = 1, .Depth = 1, .RowPitch = pitch}};
+          require(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bytes,
+                      D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&sample.pixels))), "Managed DX11 first-read readback");
+        }
+        const auto read_pixel = [&](size_t index) {
+          const D3D12_RANGE read_range{0, 4}, written{};
+          const auto& sample = samples.frames[index];
+          void* pixel = nullptr;
+          require(sample.pixels->Map(0, &read_range, &pixel) == S_OK, "Managed DX11 first-read map");
+          const auto value = *static_cast<const std::array<uint8_t, 4>*>(pixel);
+          sample.pixels->Unmap(0, &written);
+          return value;
+        };
+        peer.read_queue = (gui_reader_on_bridge ? queue.Get() : reader.Get());
         peer.read_commands = commands.Get();
         peer.read_completed = read_done.Get();
         peer.producer_observed = producer_observed.Get();
         peer.read_gate = reader_gate.Get();
         peer.samples = &samples;
         peer.read_attempt = 1;
+        uint64_t final_read = 1;
         const auto release_reader = [&](ID3D12Fence* gate) {
-          producer_hold->Signal(1);
+          if (!managed_gui_reader) producer_hold->Signal(1);
           gate->Signal(1);
-          if (samples.count > 0 && SUCCEEDED(read_done->SetEventOnCompletion(1, read_event.get()))) {
+          if (samples.count > 0 && SUCCEEDED(read_done->SetEventOnCompletion(final_read, read_event.get()))) {
             WaitForSingleObject(read_event.get(), 4000);
           }
           frontend.Reset();
         };
         const std::unique_ptr<ID3D12Fence, decltype(release_reader)> unblock(reader_gate.Get(), release_reader);
+
+        if (managed_gui_reader) {
+          const D3D11_TEXTURE2D_DESC layer_description{.Width = width, .Height = height, .MipLevels = 1, .ArraySize = 1,
+              .Format = DXGI_FORMAT_R16G16B16A16_FLOAT, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT,
+              .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE};
+          ComPtr<ID3D11Texture2D> layer;
+          ComPtr<ID3D11RenderTargetView> layer_view;
+          require(SUCCEEDED(device11->CreateTexture2D(&layer_description, nullptr, &layer))
+                      && SUCCEEDED(device11->CreateRenderTargetView(layer.Get(), nullptr, &layer_view)),
+                  "Managed DX11 FP16 GUI layer");
+          const auto capture_layer = [&] {
+            ComPtr<ID3D11Texture2D> scene;
+            require(SUCCEEDED(frontend->GetBuffer(0, IID_PPV_ARGS(&scene)))
+                        && NexusTemporalObserveHostGuiFrontendDx11(frontend.Get(), nullptr),
+                    "Managed DX11 must observe the GUI attempt");
+            return NexusTemporalCaptureHostGuiFrontendDx11(frontend.Get(), scene.Get(), layer.Get());
+          };
+          constexpr float red[]{1.f, 0.f, 0.f, 1.f}, green[]{0.f, 1.f, 0.f, 1.f};
+          context11->ClearRenderTargetView(layer_view.Get(), red);
+          require(capture_layer() && frontend->Present(0, 0) == S_OK && peer.prepared == 1
+                      && peer.input.source_sequence == 1 && peer.input.ui != nullptr && samples.count == 1,
+                  "First GUI source must submit a real layer read in Prepare");
+          auto* const first_layer = peer.input.ui;
+          require(SUCCEEDED(producer_observed->SetEventOnCompletion(1, producer_event.get()))
+                      && WaitForSingleObject(producer_event.get(), 4000) == WAIT_OBJECT_0 && read_done->GetCompletedValue() == 0,
+                  "The first GUI layer is ready while its reader is held");
+
+          context11->ClearRenderTargetView(layer_view.Get(), green);
+          const bool captured = capture_layer();
+          if (gui_reader_on_bridge) {
+            require(captured, "Second GUI capture must queue behind the bridge reader without a CPU fence rejection");
+            require(SUCCEEDED(fence_context11->Signal(producer_hold11.Get(), 1)), "Mark the second GUI write on D3D11");
+            context11->Flush();
+            require(SUCCEEDED(producer_hold->SetEventOnCompletion(1, producer_event.get()))
+                        && WaitForSingleObject(producer_event.get(), 75) == WAIT_TIMEOUT && read_done->GetCompletedValue() == 0,
+                    "The second GUI write must stay behind the held reader");
+          } else {
+            require(!captured, "An undeclared cross-queue GUI reader must still reject reuse while held");
+          }
+          require(SUCCEEDED(reader_gate->Signal(1)) && SUCCEEDED(read_done->SetEventOnCompletion(1, read_event.get()))
+                      && WaitForSingleObject(read_event.get(), 4000) == WAIT_OBJECT_0, "The held GUI reader must retire");
+          if (gui_reader_on_bridge) {
+            require(WaitForSingleObject(producer_event.get(), 4000) == WAIT_OBJECT_0,
+                    "The queued second GUI write must complete after reader retirement");
+          } else {
+            require(capture_layer(), "Cross-queue capture must recover after its reader retires");
+          }
+          require(frontend->Present(0, 0) == S_OK && peer.prepared == 2 && peer.input.source_sequence == 2
+                      && peer.input.ui == first_layer && peer.physical->pending == 2,
+                  "The second GUI source must reuse the same packed layer and present once");
+          require(SUCCEEDED(allocator->Reset()) && SUCCEEDED(commands->Reset(allocator.Get(), nullptr))
+                      && SUCCEEDED(queue->Wait(peer.input.producer_fence, peer.input.producer_value)),
+                  "Read the second GUI layer after its producer");
+          const backend::WindowObservationDx12 second_ui{.commands = commands.Get(), .color = first_layer,
+              .color_state = D3D12_RESOURCE_STATE_COMMON};
+          Observe(&second_ui, &samples);
+          require(SUCCEEDED(commands->Close()), "Close the second GUI layer read");
+          ID3D12CommandList* lists[]{commands.Get()};
+          queue->ExecuteCommandLists(1, lists);
+          require(SUCCEEDED(queue->Signal(read_done.Get(), 2)), "Signal the second GUI layer read");
+          final_read = 2;
+          require(SUCCEEDED(read_done->SetEventOnCompletion(final_read, read_event.get()))
+                      && WaitForSingleObject(read_event.get(), 4000) == WAIT_OBJECT_0 && samples.count == 2,
+                  "Both GUI layer readbacks must complete");
+          require(read_pixel(0) == std::array<uint8_t, 4>{255, 0, 0, 255}
+                      && read_pixel(1) == std::array<uint8_t, 4>{0, 255, 0, 255},
+                  "The old GPU read must see red before the same packed layer is overwritten with green");
+          std::cout << "DX11_MANAGED_GUI_READER bridge_reader=" << gui_reader_on_bridge
+                    << " second_capture_while_held=" << captured << " red_then_green=1 accepted=2\n";
+          return;
+        }
 
         peer.next_present = DXGI_ERROR_WAS_STILL_DRAWING;
         require(SUCCEEDED(fence_context11->Wait(producer_hold11.Get(), 1)), "Hold the actual D3D11 write before first source");
@@ -885,12 +988,7 @@ int wmain(int count, wchar_t** arguments) {
         }
         require(SUCCEEDED(reader_gate->Signal(1)) && SUCCEEDED(read_done->SetEventOnCompletion(1, read_event.get()))
                     && WaitForSingleObject(read_event.get(), 4000) == WAIT_OBJECT_0, "Deferred first read must retire after release");
-        const D3D12_RANGE read_range{0, 4}, written{};
-        void* pixel = nullptr;
-        require(sample.pixels->Map(0, &read_range, &pixel) == S_OK, "First source readback map");
-        const auto original_pixel = *static_cast<const std::array<uint8_t, 4>*>(pixel);
-        sample.pixels->Unmap(0, &written);
-        require(original_pixel == std::array<uint8_t, 4>{255, 0, 0, 255}, "Late reader must see the original red B");
+        require(read_pixel(0) == std::array<uint8_t, 4>{255, 0, 0, 255}, "Late reader must see the original red B");
         if (third == DXGI_ERROR_WAS_STILL_DRAWING) {
           require(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == S_OK,
                   "Held slot must become reusable when the actual first read retires");
@@ -906,6 +1004,7 @@ int wmain(int count, wchar_t** arguments) {
         return 0;
       }
       run(0);
+      if (managed_gui_reader) run(0, true);
       return 0;
     }
     const bool complete_base_with_ui = gui_mode == L"--dx11-hdr-gui-base-ui" || gui_mode == L"--dx11-bgra-gui-base-ui";
