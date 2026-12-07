@@ -1,5 +1,7 @@
 # BG3 Vulkan: offline exact-save recognition
 
+日志输入应从调用方确认属于本局的偏移开始。OCR 的 selected 只确认目标行和唯一载入按钮同屏，选中高亮须另行确认。已有两张实机主菜单图的「载入游戏」OCR 带误识字符，精确匹配会停下；当时实机通过的是已独立确认目标后选「继续」。
+
     python -B tools/game-test/bg3_scene.py menu <existing-ocr-json> --state main
     python -B tools/game-test/bg3_scene.py menu <existing-ocr-json> --state load --target-title "<exact visible save name>"
     python -B tools/game-test/bg3_scene.py menu <existing-ocr-json> --state selected --target-title "<exact visible save name>"
