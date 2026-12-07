@@ -842,6 +842,7 @@ inline int Run(const char* project_id_path, const char* shader_path);
 inline int RunRoi(const char* project_id_path, const char* shader_path);
 inline int RunBudget(const char* project_id_path, const char* shader_path);
 inline int RunPairedBudget(const char* project_id_path, const char* shader_path, bool compose_global);
+namespace host_cost { inline int Run(const char* project_id_path); }
 }
 #endif
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
@@ -940,6 +941,9 @@ int main(int argc, char** argv) {
   }
   if (argc == 4 && std::strcmp(argv[1], "--foveated-nr-global-coexist-native") == 0) {
     return foveated_nr_native_cases::RunPairedBudget(argv[2], argv[3], true);
+  }
+  if (argc == 4 && std::strcmp(argv[1], "--foveated-nr-host-cost-native") == 0) {
+    return foveated_nr_native_cases::host_cost::Run(argv[2]);
   }
 #endif
   if (argc == 3 && std::strcmp(argv[1], "--adaptive-resource-strategy-native") == 0) {
@@ -4879,6 +4883,7 @@ void ResizeNativeTestOutput(Gpu& gpu, IDXGISwapChain3* output, ID3D12Resource* o
 #include "adaptive_resource_strategy_cases.hpp"
 #if defined(NR_NEXUS_TEST_FOVEATED_NR_NATIVE)
 #include "foveated_nr_budget_cases.hpp"
+#include "foveated_nr_host_cost_cases.hpp"
 #endif
 // addon.cpp's local alias would collide with the Vulkan stubs' nr namespace in this translation unit.
 #define nr nr_output_registration_addon
