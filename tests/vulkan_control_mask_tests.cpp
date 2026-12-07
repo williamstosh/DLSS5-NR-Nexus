@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
@@ -951,6 +952,7 @@ struct RecoveryMock {
   std::vector<RecoveryEvaluate> evaluates;
   const NVSDK_NGX_Handle* fail_handle = nullptr;
   capability::Size last_grid;
+  float present_test_red = -1.f;
 
   NVSDK_NGX_Handle* Handle(size_t index) {
     return reinterpret_cast<NVSDK_NGX_Handle*>(&handle_tokens.at(index));
@@ -1000,7 +1002,8 @@ NVSDK_NGX_Result NVSDK_CONV EvaluateRecoveryFeature(
   const reshade::api::resource_view view{vk_test::ApiHandle(neural->Resource.ImageViewInfo.ImageView)};
   const auto storage = resource_usage::unordered_access;
   const auto copy_dest = resource_usage::copy_dest;
-  const float color[] = {handle == mock.Handle(2) ? 0.875f : 0.625f, 0.25f, 0.125f, 1.f};
+  const float red = (mock.present_test_red >= 0.f ? mock.present_test_red : (handle == mock.Handle(2) ? 0.875f : 0.625f));
+  const float color[] = {red, 0.25f, 0.125f, 1.f};
   mock.command_list->barrier(1, &image, &storage, &copy_dest);
   mock.command_list->clear_unordered_access_view_float(view, color, 0, nullptr);
   mock.command_list->barrier(1, &image, &copy_dest, &storage);
@@ -1015,6 +1018,261 @@ NVSDK_NGX_Result NVSDK_CONV EvaluateRecoveryFeature(
 NVSDK_NGX_Result NVSDK_CONV ReleaseRecoveryFeature(NVSDK_NGX_Handle* handle) {
   recovery_mock->releases.push_back(handle);
   return NVSDK_NGX_Result_Success;
+}
+
+struct PresentGuideFault {
+  PFN_vkQueueSubmit next;
+  VkQueue queue;
+  VkCommandBuffer commands;
+  VkFence fence;
+  uint32_t hits = 0;
+};
+
+thread_local PresentGuideFault* guide_return_fault = nullptr;
+
+VKAPI_ATTR VkResult VKAPI_CALL RejectGuideReturn(
+    VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+  auto& fault = *guide_return_fault;
+  if (queue == fault.queue && fence == fault.fence && count == 1 && submits[0].commandBufferCount == 1
+      && submits[0].pCommandBuffers[0] == fault.commands) {
+    ++fault.hits;
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+  }
+  return fault.next(queue, count, submits, fence);
+}
+
+struct PresentImmediateQueue final : reshade::api::command_queue {
+  vk_test::VulkanContext* context;
+  vk_test::CommandList* list;
+
+  PresentImmediateQueue(vk_test::VulkanContext* context, vk_test::CommandList* list) : context(context), list(list) {}
+  uint64_t get_native() const override { return vk_test::ApiHandle(context->queue); }
+  void get_private_data(const uint8_t guid[16], uint64_t* data) const override { list->get_private_data(guid, data); }
+  void set_private_data(const uint8_t guid[16], uint64_t data) override { list->set_private_data(guid, data); }
+  reshade::api::device* get_device() override { return list->get_device(); }
+  reshade::api::command_queue_type get_type() const override { return reshade::api::command_queue_type::graphics; }
+  reshade::api::command_list* get_immediate_command_list() override { return list; }
+  void wait_idle() const override {
+    vk_test::Require(context->DeviceProc<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context->queue), "Present owner retire");
+  }
+  void flush_immediate_command_list() const override {
+    vk_test::Require(context->DeviceProc<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(context->command_buffer),
+                     "end host Present commands");
+    const VkSubmitInfo submit{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1,
+        .pCommandBuffers = &context->command_buffer};
+    vk_test::Require(addon::vk::HookedNativeSubmit<0>(context->queue, 1, &submit, VK_NULL_HANDLE),
+                     "production native host Present submission");
+    wait_idle();
+  }
+  void begin_debug_event(const char*, const float[4]) override {}
+  void end_debug_event() override {}
+  void insert_debug_marker(const char*, const float[4]) override {}
+  bool wait(reshade::api::fence, uint64_t) override { return false; }
+  bool signal(reshade::api::fence, uint64_t) override { return false; }
+  uint64_t get_timestamp_frequency() const override { return 0; }
+};
+
+void RunPresentGuideReturnFailure(const wchar_t* module_path) {
+  using namespace reshade::api;
+  using namespace renodx::addons::dlss5;
+  namespace backend = temporal_backend;
+  namespace vk = backend::vulkan;
+  using ModuleHandle = std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)>;
+  const ModuleHandle module(LoadLibraryExW(module_path, nullptr,
+      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32), FreeLibrary);
+  Check(module != nullptr, "load fixed production Vulkan guide producer");
+  const auto symbol = [&](const char* name) { return GetProcAddress(module.get(), name); };
+  const vk::EstimatorApi api{
+      .create = reinterpret_cast<backend::CreateDx12Fn>(symbol("NexusTemporalCreateDx12")),
+      .record = reinterpret_cast<backend::RecordDx12Fn>(symbol("NexusTemporalRecordDx12")),
+      .commit = reinterpret_cast<backend::CommitDx12Fn>(symbol("NexusTemporalCommitDx12")),
+      .destroy = reinterpret_cast<backend::DestroyDx12Fn>(symbol("NexusTemporalDestroyDx12")),
+      .create_native_guides = reinterpret_cast<backend::CreateDx12Fn>(symbol("NexusTemporalCreateNativeGuidesDx12")),
+      .record_native_guides = reinterpret_cast<backend::RecordWithMotionSourceDx12Fn>(
+          symbol("NexusTemporalRecordNativeGuidesDx12"))};
+  vk_test::VulkanContext context(true);
+  vk_test::Device device(&context);
+  vk_test::CommandList list(&context, &device);
+  PresentImmediateQueue queue(&context, &list);
+  constexpr VkExtent2D extent{32, 24};  // 32 RG32F texels match the 256-byte D3D12 plane pitch.
+  constexpr size_t color_bytes = extent.width * extent.height * 4;
+  constexpr size_t field_bytes = extent.width * extent.height * 8;
+  using Texture = addon::vk::PresentTexture;
+  Texture source_color(&device, extent, format::r8g8b8a8_unorm, true);
+  Texture imported_motion(&device, extent, format::r16g16_float, false);
+  Texture imported_depth(&device, extent, format::r16_float, false);
+  Buffer field = CreateHostBuffer(context, field_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+  Buffer output = CreateHostBuffer(context, color_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+  auto map = context.DeviceProc<PFN_vkMapMemory>("vkMapMemory");
+  void* field_bytes_cpu = nullptr;
+  void* output_bytes_cpu = nullptr;
+  vk_test::Require(map(context.device, field.memory, 0, field.size, 0, &field_bytes_cpu), "map exact motion plane");
+  vk_test::Require(map(context.device, output.memory, 0, output.size, 0, &output_bytes_cpu), "map final color");
+  std::memset(field_bytes_cpu, 0, field_bytes);  // Stationary but genuinely imported native motion.
+
+  auto owner = std::make_shared<addon::vk::NativeWsiDevice>();
+  owner->dispatch.submit = context.DeviceProc<PFN_vkQueueSubmit>("vkQueueSubmit");
+  addon::vk::native_wsi_queues.emplace(context.queue, owner);
+  RecoveryMock mock{.context = &context, .command_list = &list, .game_output = device.NativeImage(source_color.image)};
+  recovery_mock = &mock;
+  addon::vk::PresentWindow window;
+  window.device = {.instance = context.instance, .physical = context.physical, .device = context.device,
+      .instance_proc = context.InstanceProc<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"),
+      .device_proc = context.InstanceProc<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr"),
+      .game_queue = context.queue, .queue_family = context.queue_family};
+  // No WSI surface is needed: the owned offscreen image has the same shader-readable
+  // layout as a proxy color. The proxy identifier is never passed to a real SDK.
+  window.proxy = &window;
+  window.sdk.destroy = +[](void*) noexcept {};
+  window.extent = extent;
+  window.format = VK_FORMAT_R8G8B8A8_UNORM;
+  window.targets = {.motion = device.NativeImage(imported_motion.image),
+      .motion_view = vk_test::NativeHandle<VkImageView>(imported_motion.view.handle),
+      .depth = device.NativeImage(imported_depth.image),
+      .depth_view = vk_test::NativeHandle<VkImageView>(imported_depth.view.handle), .extent = extent};
+  const auto assets = std::filesystem::path(module_path).parent_path();
+  window.estimator = std::make_unique<vk::Estimator>(window.device, api, context.queue, extent, window.format,
+      backend::Shader{__temporal_guides.data(), __temporal_guides.size()}, assets.c_str(),
+      nullptr, nullptr, backend::AmdAnalysisSettings{}, backend::AnalysisExtent{}, false);
+  addon::hooks_enabled = false;
+  addon::enabled = true;
+  addon::stack_passes = 1;
+  addon::control_mask_enabled = false;
+  addon::look_mode = true;
+  addon::look_accumulation_mode = 1;
+  addon::vk::extension_state = 1;
+  addon::vk::runtime = {.create = CreateRecoveryFeature, .evaluate = EvaluateRecoveryFeature,
+      .release = ReleaseRecoveryFeature, .shutdown = [](VkDevice) { return NVSDK_NGX_Result_Success; },
+      .device = context.device};
+  const stage_plan::Plan plan = stage_plan::Build({.pass_count = 1, .hook_point = addon::kHookPresent});
+  const vk::NativeGuides native{.motion = {.buffer = field.buffer, .format = DXGI_FORMAT_R32G32_FLOAT, .extent = extent,
+      .row_bytes = extent.width * 8, .pixel_bytes = 8}, .motion_to_uv_x = 1.f / extent.width,
+      .motion_to_uv_y = 1.f / extent.height};
+  const auto begin = [&] {
+    Begin(context);
+    addon::vk::guide_submissions.Retire(context.command_buffer);
+    addon::vk::OnResetCommandList(&list);
+  };
+  const auto clear = resource_usage::copy_dest;
+  const auto sampled = resource_usage::shader_resource;
+  const auto copy = resource_usage::copy_source;
+  constexpr float original[4]{.551f, .222f, .101f, .76f};
+  uint64_t frame_id = 0;
+
+  const auto sample_current = [&](float neural_red, bool fail_return) {
+    ++frame_id;
+    mock.present_test_red = neural_red;
+    begin();
+    const auto prior = (frame_id == 1 ? resource_usage::undefined : sampled);
+    list.barrier(1, &source_color.image, &prior, &clear);
+    list.clear_unordered_access_view_float(source_color.view, original, 0, nullptr);
+    list.barrier(1, &source_color.image, &clear, &sampled);
+    SubmitAndWait(context);
+    const auto identity = vk_test::ApiHandle(mock.game_output);
+    window.timeline.Observe({.output = {identity, vk_test::ApiHandle(context.device), 0, 1},
+        .source = {.kind = addon::present_frame_policy::SourceKind::APPLICATION, .source = identity,
+            .generation = 1, .sequence = frame_id, .output_epoch = 1},
+        .time = {.ticks = static_cast<int64_t>(frame_id * 16'666'667), .clock = identity},
+        .region = {0, 0, extent.width, extent.height}});
+    const vk::Source source{.queue = context.queue, .color = mock.game_output,
+        .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .extent = extent, .format = window.format,
+        .source_epoch = 1, .source_sequence = frame_id, .reset = frame_id == 1};
+    const VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    const auto& slot = window.estimator->slots[frame_id % backend::RING_SIZE];
+    PresentGuideFault fault{window.estimator->submit, context.queue, slot.guide_commands, slot.guides_complete};
+    if (fail_return) {
+      guide_return_fault = &fault;
+      window.estimator->submit = RejectGuideReturn;
+    }
+    const auto receipt = window.estimator->Record(source, window.targets, present, true, &native,
+        nullptr, nullptr, {}, nullptr, backend::AmdFlowRefinement::STANDARD, std::nullopt, false, false);
+    window.estimator->submit = fault.next;
+    guide_return_fault = nullptr;
+    std::cout << "return frame=" << frame_id << " source=" << receipt.source_submitted
+              << " D3D12_signal=" << receipt.completion_value << " native=" << receipt.native_motion
+              << " motion_ready=" << receipt.dx12.motion_ready << " imported=" << receipt.guides_submitted << '\n';
+    Check(receipt.source_submitted && receipt.completion_value != 0
+              && (frame_id == 1 || (receipt.native_motion && receipt.dx12.motion_ready)),
+          "current D3D12 native motion completed recording before guide return");
+    if (fail_return) {
+      auto* const producer_fence = window.estimator->guides_ready->dx12.Get();
+      Check(SUCCEEDED(producer_fence->SetEventOnCompletion(receipt.completion_value, window.estimator->event))
+                && WaitForSingleObject(window.estimator->event, 5000) == WAIT_OBJECT_0
+                && producer_fence->GetCompletedValue() >= receipt.completion_value,
+            "D3D12 guide producer really completed, despite the Vulkan rejection");
+      Check(fault.hits == 1 && !receipt.guides_submitted && !receipt.guides.motion_ready
+                && receipt.guides.motion == VK_NULL_HANDLE && receipt.guides.source_sequence == 0,
+            "single real return submission failure exports no readable Vulkan guide");
+      Check(window.estimator->fence_status(context.device, slot.guides_complete) == VK_NOT_READY,
+            "failed guide return never signaled the Vulkan slot fence");
+    } else {
+      Check(receipt.guides_submitted && (frame_id == 1 || receipt.guides.motion_ready) && receipt.guides.source_sequence == frame_id,
+            "success publishes exact Vulkan motion provenance");
+      window.targets = receipt.guides;
+    }
+
+    begin();
+    std::shared_ptr<look::ColorDelivery> delivery;
+    const bool written = addon::vk::RecordPresentNr(&window, &queue, source, receipt.guides, plan,
+        receipt.native_motion, receipt.depth.source, true, false, receipt.motion_source, receipt.amd_analysis,
+        receipt.guides_submitted, &delivery);
+    auto status = look::Status::NONE;
+    if (delivery != nullptr) {
+      status = delivery->statuses[0];
+      // The shim uses the real queue hook/acceptance and completed image,
+      // while no real swapchain consumer exists in this offscreen test.
+      delivery->Resolve(written);
+    }
+    std::cout << "Present wrote=" << written << " history=" << static_cast<int>(status) << '\n';
+    auto& pass = addon::vk::features.at(window.nr_key).look_history[0].state;
+    pass.Poll();
+    if (fail_return) {
+      Check(written && status == look::Status::MISSING && !pass.pending.has_value()
+                && pass.accepted_motion == look::AccumulationMotion::NONE,
+            "failed import preserves the current-color delivery without advancing motion history");
+    }
+    if (!written) return std::pair{status, std::vector<uint8_t>{}};
+    begin();
+    list.barrier(1, &source_color.image, &sampled, &copy);
+    const VkBufferImageCopy region{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .imageExtent = {extent.width, extent.height, 1}};
+    context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(context.command_buffer,
+        mock.game_output, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, output.buffer, 1, &region);
+    list.barrier(1, &source_color.image, &copy, &sampled);
+    const VkMemoryBarrier host{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+    context.DeviceProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(context.command_buffer,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
+    SubmitAndWait(context);
+    const auto* first = static_cast<const uint8_t*>(output_bytes_cpu);
+    return std::pair{status, std::vector<uint8_t>(first, first + color_bytes)};
+  };
+  bool ready = false;
+  for (uint32_t i = 0; i < 6 && !ready; ++i) {
+    const auto& [status, pixels] = sample_current(.604f, false);
+    ready = status == look::Status::NATIVE && !pixels.empty();
+  }
+  Check(ready, "real returned Vulkan guide reads already-accepted history");
+  const auto [positive_status, positive_pixels] = sample_current(.581f, false);
+  Check(positive_status == look::Status::NATIVE && !positive_pixels.empty(), "second live guide return reads history");
+  const auto [failure_status, failed_pixels] = sample_current(.581f, true);
+  addon::look_accumulation_mode = 0;
+  const auto [off_status, current_only_pixels] = sample_current(.581f, false);
+  Check(off_status == look::Status::NONE && failed_pixels == current_only_pixels && failed_pixels.size() == color_bytes,
+        "failed Vulkan guide return is bit-exact current NR color versus accumulation Off");
+  // Mock Feature 18 starts from a different red/alpha, so a game-original fallthrough cannot pass.
+  Check(failed_pixels[0] != static_cast<uint8_t>(original[0] * 255.f + .5f) && !mock.evaluates.empty(),
+        "fallback contains current NR correction rather than game original");
+  std::cout << "PASS Vulkan Present guide-return failure evidence=NATIVE_GPU: one exact guide submit rejected;"
+            << " D3D12 ready, Vulkan fence unsignaled, no Look candidate, " << color_bytes / 4
+            << " bit-identical current NR RGBA pixels; positive history=1\n";
+  queue.wait_idle();
+  context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, output.memory);
+  context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, field.memory);
+  DestroyBuffer(context, &output);
+  DestroyBuffer(context, &field);
+  addon::vk::ForgetCommandList(&list);
+  addon::vk::native_wsi_queues.erase(context.queue);
 }
 
 void RunEvaluateRecovery(bool hdr_zero_prefix) {
@@ -1541,6 +1799,8 @@ int wmain(int argc, wchar_t** argv) {
       RunEvaluateRecovery(false);
     } else if (argc == 2 && std::wstring(argv[1]) == L"--evaluate-recovery-hdr") {
       RunEvaluateRecovery(true);
+    } else if (argc == 3 && std::wstring_view(argv[1]) == L"--present-guide-return-failure") {
+      RunPresentGuideReturnFailure(argv[2]);
     } else if (argc > 1 && std::wstring(argv[1]) == L"--native-ngx") {
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
       Check(argc == 3, "--native-ngx requires an existing ProjectIDPath argument");
