@@ -8,17 +8,15 @@ from PIL import Image
 
 SIZE = (3840, 2160)
 SMALL = (880, 495)
-MIN_FOCUS_MARGIN = 0.035
 REFS = {
     "title": ("title-prompt.png", ((.436, .851, .559, .887),), (.84,)),
     "main": ("main-menu.png", ((.041, .40, .25, .74),), (.86,)),
     "slot": ("manual-slot-02.png", ((.061, .511, .675, .674), (.222, .514, .462, .648),
                                   (.064, .510, .215, .668)), (.84, .90, .75)),
-    "no": ("confirm-read-02.png", ((.20, .281, .80, .454), (.430, .530, .570, .810)), (.89, .80)),
-    "yes": ("yes-highlight.png", ((.20, .281, .80, .454), (.430, .530, .570, .810)), (.89, .80)),
+    "no": ("confirm-read-02.png", ((.20, .281, .80, .454),), (.89,)),
+    "yes": ("yes-highlight.png", ((.20, .281, .80, .454),), (.89,)),
     "world": ("stationary-world.png", ((.33, .19, .68, .68), (.69, .07, .95, .72)), (.72, .67)),
 }
-OPPOSITE = {"no": "yes", "yes": "no"}
 
 
 def normalize(image, *, preview=False):
@@ -30,7 +28,7 @@ def normalize(image, *, preview=False):
 
 
 def load_references(folder, kind):
-    stages = (kind, OPPOSITE[kind]) if kind in OPPOSITE else (kind,)
+    stages = ("no", "yes") if kind == "no" else (kind,)
     result = {}
     for stage in stages:
         with Image.open(folder / REFS[stage][0]) as image:
@@ -51,14 +49,40 @@ def corr(a, b, roi):
     return float(np.corrcoef(x, y)[0, 1]) if x.std() > .1 and y.std() > .1 else -1.
 
 
+def confirm_modal(image, references, kind):
+    if image.size != SMALL:
+        return False, [-1.] * 4
+    # The caller verifies manual 02 immediately before opening this modal.
+    backdrop = corr(image, references[kind], REFS[kind][1][0])
+    actual = np.asarray(image.convert("L"), dtype=np.float32)
+    question = np.asarray(references["yes"].convert("L"), dtype=np.float32)[266:287, 378:500].ravel()
+    best = -1.
+    # The localized question raster can move slightly during the transition.
+    if question.std() > .1:
+        for dy in (-2, -1, 0, 1, 2):
+            for dx in (-2, -1, 0, 1, 2):
+                sample = actual[266 + dy:287 + dy, 378 + dx:500 + dx].ravel()
+                if sample.std() > .1:
+                    best = max(best, float(np.corrcoef(question, sample)[0, 1]))
+    pixels = np.asarray(image.convert("RGB"), dtype=np.int16)
+
+    def gold(y):
+        r, g, b = np.moveaxis(pixels[y - 5:y + 6, 376:506, :3], -1, 0)
+        return float(((r > 95) & (g > 80) & (r - b > 42) & (g - b > 35)).mean())
+
+    yes, no = gold(322), gold(351)
+    expected, other = (no, yes) if kind == "no" else (yes, no)
+    matched = backdrop >= .89 and best >= .90 and expected >= .70 and other <= .12
+    return matched, [round(score, 4) for score in (backdrop, best, yes, no)]
+
+
 def is_ref(image, references, kind):
-    """Return a match and the original per-region correlations."""
+    """Match one requested scene using the evidence specific to that stage."""
+    if kind in ("no", "yes"):
+        return confirm_modal(image, references, kind)
     _, regions, minimums = REFS[kind]
     scores = [corr(image, references[kind], region) for region in regions]
     matched = all(score >= minimum for score, minimum in zip(scores, minimums))
-    if matched and kind in OPPOSITE:
-        other = corr(image, references[OPPOSITE[kind]], regions[-1])
-        matched = scores[-1] - other >= MIN_FOCUS_MARGIN
     return matched, [round(score, 4) for score in scores]
 
 
