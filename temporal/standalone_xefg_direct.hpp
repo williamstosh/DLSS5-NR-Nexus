@@ -29,6 +29,9 @@
 #include "standalone_xefg_direct_gate_pacing.hpp"
 #include "standalone_xefg_direct_meter.hpp"
 #include "standalone_xefg_direct_wait.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "dev_xefg_stage_timing.hpp"
+#endif
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg::sdk_direct {
 
@@ -113,6 +116,29 @@ struct Submission {
   uint32_t position = 0;
   uint32_t outputs = 0;
 };
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct DriverBatchTrace {
+  uintptr_t receiver = 0;
+  uintptr_t swap_chain = 0;
+  uintptr_t queue = 0;
+  uintptr_t context = 0;
+  uint64_t generation = 0;
+  uint64_t batch = 0;
+  RelaySource source;
+  uint64_t native_frame = 0;
+  int64_t first_qpc = 0;
+  uint32_t outputs = 0;
+};
+
+struct SdkPaceTrace {
+  DriverBatchTrace batch;
+  int64_t decision_qpc = 0;
+  uint64_t gate = 0;
+  bool first_submitted = false;
+  bool reset_pending = false;
+};
+#endif
 
 class Gate {
  public:
@@ -687,7 +713,11 @@ class Controller {
     }
   }
 
-  bool SkipPace(const void* bundle, uintptr_t return_address) noexcept {
+  bool SkipPace(const void* bundle, uintptr_t return_address
+#if defined(NR_NEXUS_DEV_CONTROL)
+                , internal::SdkPaceTrace* trace
+#endif
+                ) noexcept {
     const auto address = reinterpret_cast<uintptr_t>(bundle);
     if (address == 0 || return_address != image_ + internal::QUEUED_PACE_RETURN) return false;
     uintptr_t resources = 0;
@@ -696,8 +726,16 @@ class Controller {
     if (!internal::Read(address + 0x30, &frame) || !internal::Read(address, &resources)
         || !internal::Read(address + 8, &count)) return false;
     std::shared_lock lock(mutex_);
-    return !retired_ && eligible_ && batch_ && batch_->pacing.CanSkipSdkPace()
+    const bool skipped = !retired_ && eligible_ && batch_ && batch_->pacing.CanSkipSdkPace()
         && frame == batch_->frame && resources == batch_->resources && count == batch_->count - 1;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (batch_ && frame == batch_->frame && resources == batch_->resources && count == batch_->count - 1
+        && xefg_stage_timing::Enabled()) {
+      *trace = {.batch = ReadDriverBatchTrace(), .decision_qpc = Qpc(), .gate = batch_->pacing.gate,
+                .first_submitted = batch_->pacing.first_submitted, .reset_pending = batch_->pacing.reset_pending};
+    }
+#endif
+    return skipped;
   }
 
  private:
@@ -740,6 +778,16 @@ class Controller {
     uint64_t gate = 0;
     PacingAttempt attempt = PacingAttempt::DRIVER_UNAVAILABLE;
   };
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+  // Both sites already hold mutex_ and have identified the live batch.
+  internal::DriverBatchTrace ReadDriverBatchTrace() const noexcept {
+    return {.receiver = reinterpret_cast<uintptr_t>(relay_receiver_), .swap_chain = reinterpret_cast<uintptr_t>(chain_.Get()),
+            .queue = reinterpret_cast<uintptr_t>(queue_.Get()), .context = context_.handle,
+            .generation = generation_, .batch = batch_->id, .source = batch_->source, .native_frame = batch_->frame,
+            .first_qpc = batch_->first_qpc, .outputs = batch_->count};
+  }
+#endif
 
   bool Live(uintptr_t presenter) const noexcept {
     using internal::Read;
@@ -841,20 +889,53 @@ class Controller {
       if (reset_failed_) return {.attempt = PacingAttempt::DRIVER_REJECTED};
     }
     auto batch_ticks = period_;
-    if (const auto interval_ns = gate_.Interval(); interval_ns > 0) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    bool period_from_gate = false;
+#endif
+    const auto interval_ns = gate_.Interval();
+    if (interval_ns > 0) {
       const auto from_gate = interval_ns * batch_->count * frequency / 1'000'000'000;
       if (from_gate >= frequency / 250 && from_gate <= frequency / 4) {
         batch_ticks = from_gate;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        period_from_gate = true;
+#endif
       }
     }
     const auto period_ms = static_cast<float>(1000.0 * batch_ticks / frequency);
     const auto configured = driver_.Configure(queue_.Get(), chain_.Get(), luid_, batch_->count, period_ms);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    // Keep the enabled trace write out of the NVAPI-to-Gate::Arm interval.
+    const auto trace_meter = [&](uint64_t gate) noexcept {
+      if (!configured.called || !xefg_stage_timing::Enabled()) return;
+      const auto trace = ReadDriverBatchTrace();
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGDriverBatchMeter", TraceLoggingLevel(5),
+                        TraceLoggingUInt64(trace.receiver, "Receiver"), TraceLoggingUInt64(trace.swap_chain, "SwapChain"),
+                        TraceLoggingUInt64(trace.queue, "Queue"), TraceLoggingUInt64(trace.context, "Context"),
+                        TraceLoggingUInt64(trace.generation, "Generation"), TraceLoggingUInt64(trace.batch, "Batch"),
+                        TraceLoggingUInt64(trace.source.epoch, "Epoch"), TraceLoggingUInt64(trace.source.sequence, "Sequence"),
+                        TraceLoggingUInt32(trace.source.present_id, "PresentId"), TraceLoggingUInt64(trace.native_frame, "NativeFrame"),
+                        TraceLoggingInt64(trace.first_qpc, "FirstQpc"), TraceLoggingUInt32(trace.outputs, "Outputs"),
+                        TraceLoggingUInt32(configured.target.source, "DisplaySource"), TraceLoggingInt32(configured.status, "Status"),
+                        TraceLoggingUInt32(configured.feedback, "Feedback"), TraceLoggingUInt64(gate, "Gate"),
+                        TraceLoggingFloat32(period_ms, "TimePerBatchMs"),
+                        TraceLoggingString(period_from_gate ? "GateInterval" : "CallbackCadence", "PeriodOrigin"),
+                        TraceLoggingInt64(period_, "CallbackPeriodQpc"), TraceLoggingInt64(sample, "CallbackSampleQpc"),
+                        TraceLoggingInt64(interval_ns, "GateIntervalNs"), TraceLoggingInt64(frequency, "QpcFrequency"));
+    };
+#endif
     if (!configured.accepted) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      trace_meter(0);
+#endif
       ReturnToSdk();
       return {.attempt = (configured.called || reset_failed_
           ? PacingAttempt::DRIVER_REJECTED : PacingAttempt::DRIVER_UNAVAILABLE)};
     }
     const auto value = gate_.Arm(generation_, arrival, batch_ticks, description.BufferCount, batch_->count, source);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    trace_meter(value);
+#endif
     if (value == 0) {
       ReturnToSdk();
       return {};
@@ -991,12 +1072,39 @@ __declspec(noinline) inline bool HookPace(void* presenter, const void* bundle, u
                                          const void* summary, uint32_t index) {
   const auto incoming_error = GetLastError();
   const auto owner = current_controller.load(std::memory_order_acquire);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  SdkPaceTrace trace{};
+#endif
   const bool skipped = owner && owner->Owns(presenter)
-      && owner->SkipPace(bundle, reinterpret_cast<uintptr_t>(_ReturnAddress()));
+      && owner->SkipPace(bundle, reinterpret_cast<uintptr_t>(_ReturnAddress())
+#if defined(NR_NEXUS_DEV_CONTROL)
+                         , &trace
+#endif
+      );
   SetLastError(incoming_error);
   // The locked queued-path caller ignores this result. All other calls
   // continue through the original SDK pacing function.
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto result = skipped ? false : original_pace(presenter, bundle, first_fence, summary, index);
+  if (trace.batch.batch != 0) {
+    const auto outgoing_error = GetLastError();
+    const auto& batch = trace.batch;
+    TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGSdkPace", TraceLoggingLevel(5),
+                      TraceLoggingUInt64(batch.receiver, "Receiver"), TraceLoggingUInt64(batch.swap_chain, "SwapChain"),
+                      TraceLoggingUInt64(batch.queue, "Queue"), TraceLoggingUInt64(batch.context, "Context"),
+                      TraceLoggingUInt64(batch.generation, "Generation"), TraceLoggingUInt64(batch.batch, "Batch"),
+                      TraceLoggingUInt64(batch.source.epoch, "Epoch"), TraceLoggingUInt64(batch.source.sequence, "Sequence"),
+                      TraceLoggingUInt32(batch.source.present_id, "PresentId"), TraceLoggingUInt64(batch.native_frame, "NativeFrame"),
+                      TraceLoggingInt64(batch.first_qpc, "FirstQpc"), TraceLoggingUInt32(batch.outputs, "Outputs"),
+                      TraceLoggingInt64(trace.decision_qpc, "DecisionQpc"), TraceLoggingUInt32(index, "SdkIndex"),
+                      TraceLoggingUInt64(trace.gate, "Gate"), TraceLoggingBool(trace.first_submitted, "FirstSubmitted"),
+                      TraceLoggingBool(trace.reset_pending, "ResetPending"), TraceLoggingBool(skipped, "Skipped"));
+    SetLastError(outgoing_error);
+  }
+  return result;
+#else
   return skipped ? false : original_pace(presenter, bundle, first_fence, summary, index);
+#endif
 }
 
 inline bool VerifySites(HMODULE image) noexcept {
