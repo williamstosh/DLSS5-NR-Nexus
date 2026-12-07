@@ -182,16 +182,67 @@ function Get-FgAcceptanceCompanionPlan {
     return $plan
 }
 
+function Get-FgAcceptanceOpenFileHash([IO.FileStream]$Stream) {
+    $Stream.Position = 0
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Stream))
+}
+
+function Copy-FgAcceptanceCompanionBytes([IO.FileStream]$Source, [IO.FileStream]$Target, [string]$Digest) {
+    $Source.Position = 0
+    $Target.Position = 0
+    $Source.CopyTo($Target)
+    $Target.SetLength($Target.Position)
+    $Target.Flush($true)
+    if ((Get-FgAcceptanceOpenFileHash $Target) -ne $Digest) { throw 'Temporal companion write verification failed.' }
+}
+
 function Set-FgAcceptanceCompanionFixture {
-    param($Plan)
+    param($Plan, $Original)
     if ($null -eq $Plan -or $Plan.reused) { return }
-    if ((Get-FileHash -LiteralPath $Plan.requested_path).Hash -ne $Plan.sha256 -or
-            (Get-FileHash -LiteralPath $Plan.installed_path).Hash -ne $Plan.original_sha256) {
-        throw 'Temporal companion changed before protected installation.'
+    if ($Original.path -ne $Plan.installed_path -or $Original.sha256 -ne $Plan.original_sha256) {
+        throw 'Missing original temporal companion backup.'
     }
-    Copy-Item -LiteralPath $Plan.requested_path -Destination $Plan.installed_path
-    if ((Get-FileHash -LiteralPath $Plan.installed_path).Hash -ne $Plan.sha256) {
-        throw 'Installed temporal companion hash mismatch.'
+    $source = $backup = $installed = $null
+    try {
+        $source = [IO.File]::Open($Plan.requested_path, 'Open', 'Read', 'Read')
+        $backup = [IO.File]::Open($Original.backup, 'Open', 'Read', 'Read')
+        $installed = [IO.File]::Open($Plan.installed_path, 'Open', 'ReadWrite', 'None')
+        if ((Get-FgAcceptanceOpenFileHash $source) -ne $Plan.sha256 -or
+                (Get-FgAcceptanceOpenFileHash $installed) -ne $Plan.original_sha256 -or
+                (Get-FgAcceptanceOpenFileHash $backup) -ne $Original.sha256) {
+            throw 'Temporal companion or its backup changed before protected installation.'
+        }
+        try {
+            Copy-FgAcceptanceCompanionBytes $source $installed $Plan.sha256
+        } catch {
+            $writeError = $_
+            # Keep the destination locked until our own incomplete write has been undone.
+            try { Copy-FgAcceptanceCompanionBytes $backup $installed $Original.sha256 } catch {
+                throw "Temporal companion install failed ($($writeError.Exception.Message)); its rollback failed ($($_.Exception.Message)). Preserve the original D: backup."
+            }
+            throw $writeError
+        }
+    } finally {
+        foreach ($file in @($installed, $backup, $source)) { if ($file) { $file.Dispose() } }
+    }
+}
+
+function Restore-FgAcceptanceCompanionFixture($Plan, $Original) {
+    if (-not (Test-Path -LiteralPath $Original.path -PathType Leaf)) { return $false }
+    $installed = $backup = $null
+    try {
+        $installed = [IO.File]::Open($Original.path, 'Open', 'ReadWrite', 'None')
+        $digest = Get-FgAcceptanceOpenFileHash $installed
+        if ($digest -eq $Original.sha256) { return $true }
+        if ($digest -ne $Plan.sha256) { return $false }
+        $backup = [IO.File]::Open($Original.backup, 'Open', 'Read', 'Read')
+        if ((Get-FgAcceptanceOpenFileHash $backup) -ne $Original.sha256) {
+            throw 'Original temporal companion backup no longer matches.'
+        }
+        Copy-FgAcceptanceCompanionBytes $backup $installed $Original.sha256
+        return $true
+    } finally {
+        foreach ($file in @($installed, $backup)) { if ($file) { $file.Dispose() } }
     }
 }
 
@@ -732,12 +783,11 @@ if ($taskUpdatePreferences) {
 }
 $taskChanged = $false
 try {
-    if ($taskCompanionPlan -and -not $taskCompanionPlan.reused -and
-            (Get-FileHash -LiteralPath $taskCompanionPlan.installed_path).Hash -ne $taskCompanionPlan.original_sha256) {
-        throw 'Game companion changed since the protected backup was taken.'
+    if ($taskCompanionPlan -and -not $taskCompanionPlan.reused) {
+        $taskCompanionOriginal = $taskOriginal | Where-Object { $_.path -eq $taskCompanionPlan.installed_path }
+        Set-FgAcceptanceCompanionFixture $taskCompanionPlan $taskCompanionOriginal
     }
     $taskChanged = $true
-    Set-FgAcceptanceCompanionFixture $taskCompanionPlan
     if ($taskExtensionConfig) {
         $taskExtensionText = [IO.File]::ReadAllText($taskExtensionConfig)
         [IO.File]::WriteAllText($taskExtensionConfig, (Set-XeFgExtensionLogging $taskExtensionText), [Text.UTF8Encoding]::new($false))
@@ -953,9 +1003,10 @@ try {
             try {
                 if (Test-Path -LiteralPath $taskPath -PathType Leaf) { Copy-Item -LiteralPath $taskPath -Destination (Join-Path $taskRun $taskLog) }
             } catch {
-                if (-not $taskUpdatePreferences) { throw }
+                $taskReceipt.log_collection_errors = @($taskReceipt.log_collection_errors | Where-Object { $_ })
+                $taskReceipt.log_collection_errors += @{file=$taskLog; error=$_.Exception.Message}
                 $taskReceipt.test_exit_code = 1
-                Write-Warning "Could not copy $taskLog before restoration: $($_.Exception.Message)"
+                Write-Warning ('Could not collect {0}: {1}' -f $taskLog, $_.Exception.Message) -WarningAction Continue
             }
         }
     }
@@ -986,16 +1037,17 @@ try {
                 $taskReceipt.test_exit_code = 1
             }
         }
-        $taskCompanionConflict = $false
+        $taskCompanionRestoreIssue = $null
         foreach ($taskFile in $taskOriginal) {
             if ($taskCompanionPlan -and $taskFile.path -eq $taskCompanionPlan.installed_path) {
-                $actual = if (Test-Path -LiteralPath $taskFile.path -PathType Leaf) {
-                    (Get-FileHash -LiteralPath $taskFile.path).Hash
-                } else { $null }
-                if ($actual -notin @($taskCompanionPlan.sha256, $taskFile.sha256)) {
-                    $taskCompanionConflict = $true
-                    continue
+                try {
+                    if (-not (Restore-FgAcceptanceCompanionFixture $taskCompanionPlan $taskFile)) {
+                        $taskCompanionRestoreIssue = 'Temporal companion changed outside the test; preserve its original backup and current file.'
+                    }
+                } catch {
+                    $taskCompanionRestoreIssue = "Temporal companion restore failed; preserve its original backup: $($_.Exception.Message)"
                 }
+                continue
             }
             if ($taskUpdatePreferences -and $taskFile.path -eq $taskConfig) {
                 Restore-FgAcceptanceConfigFixture $taskFile
@@ -1011,10 +1063,10 @@ try {
             Move-Item -LiteralPath $taskAddon.disabled_path -Destination $taskAddon.path
             if ((Get-FileHash -LiteralPath $taskAddon.path).Hash -ne $taskAddon.sha256) { throw 'Add-on restoration mismatch' }
         }
-        $taskReceipt.restored = -not $taskCompanionConflict
-        $taskReceipt.test_changes_restored = -not $taskCompanionConflict
-        if ($taskCompanionConflict) {
-            $taskReceipt.restore_pending = 'Temporal companion changed outside the test; preserve its original backup and current file.'
+        $taskReceipt.restored = -not $taskCompanionRestoreIssue
+        $taskReceipt.test_changes_restored = -not $taskCompanionRestoreIssue
+        if ($taskCompanionRestoreIssue) {
+            $taskReceipt.restore_pending = $taskCompanionRestoreIssue
             $taskReceipt.test_exit_code = 1
         }
         # The user wants each new project build left installed. Restore all

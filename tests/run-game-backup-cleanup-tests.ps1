@@ -6,7 +6,8 @@ $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot '../tools/run-fg-acceptance.ps1'), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw $parseErrors[0] }
 foreach ($name in @('Remove-FgAcceptanceBinaryBackups','Get-FgAcceptanceRuntimePlan',
-                    'Get-FgAcceptanceCompanionPlan','Set-FgAcceptanceCompanionFixture')) {
+                    'Get-FgAcceptanceCompanionPlan','Get-FgAcceptanceOpenFileHash','Copy-FgAcceptanceCompanionBytes',
+                    'Set-FgAcceptanceCompanionFixture','Restore-FgAcceptanceCompanionFixture')) {
     $definition = $ast.Find({param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     }, $true)
@@ -124,12 +125,42 @@ try {
     Assert-BackupTest $invalid 'Incorrect companion hash was accepted'
     $plan = Get-FgAcceptanceCompanionPlan $expect $entry $oldGame $true
     Assert-BackupTest (-not $plan.reused -and $plan.original_sha256 -eq (Get-FileHash -LiteralPath $original).Hash) 'Changed companion was not accounted for'
+    $saved = Join-Path $root 'fixture-ground-truth.dll'
+    [IO.File]::WriteAllText($saved, 'synthetic fixture original')
+    $originalRecord = @{path=$original; backup=$saved; sha256=$plan.original_sha256}
     [IO.File]::WriteAllText($original, 'synthetic external companion change')
     $invalid = $false
-    try { Set-FgAcceptanceCompanionFixture $plan } catch { $invalid = $true }
+    try { Set-FgAcceptanceCompanionFixture $plan $originalRecord } catch { $invalid = $true }
     Assert-BackupTest ($invalid -and [IO.File]::ReadAllText($original) -eq 'synthetic external companion change') 'The fixture replaced a changed original'
     [IO.File]::WriteAllText($original, 'synthetic fixture original')
-    Set-FgAcceptanceCompanionFixture $plan
+    & {
+        $copyReal = (Get-Command Copy-FgAcceptanceCompanionBytes -CommandType Function).ScriptBlock
+        $copyState = @{attempts=0; partial=$false; locked=$false}
+        function Copy-FgAcceptanceCompanionBytes([IO.FileStream]$Source, [IO.FileStream]$Target, [string]$Digest) {
+            $copyState.attempts++
+            if ($copyState.attempts -eq 1) {
+                try {
+                    $other = [IO.File]::Open($Target.Name, 'Open', 'Write', 'ReadWrite')
+                    $other.Dispose()
+                } catch { $copyState.locked = $true }
+                $Target.Position = 0
+                $Target.WriteByte(255)
+                $Target.SetLength(1)
+                $Target.Flush($true)
+                $copyState.partial = $Target.Length -eq 1
+                throw 'Synthetic partial companion write'
+            }
+            & $copyReal $Source $Target $Digest
+        }
+        $interrupted = $false
+        try { Set-FgAcceptanceCompanionFixture $plan $originalRecord } catch {
+            $interrupted = $_.Exception.Message -match 'Synthetic partial companion write'
+        }
+        Assert-BackupTest ($interrupted -and $copyState.attempts -eq 2 -and $copyState.partial -and $copyState.locked -and
+            (Get-FileHash -LiteralPath $original).Hash -eq $originalRecord.sha256 -and
+            (Get-FileHash -LiteralPath $saved).Hash -eq $originalRecord.sha256) 'Failed protected companion write did not roll back before unlocking'
+    }
+    Set-FgAcceptanceCompanionFixture $plan $originalRecord
     Assert-BackupTest ((Get-FileHash -LiteralPath $original).Hash -eq $expect.sha256) 'The actual companion installed differs from the verified candidate'
     $exact = Get-FgAcceptanceCompanionPlan $expect $entry $oldGame $true
     $timestamp = [DateTime]::UtcNow.AddDays(-2)
@@ -143,9 +174,7 @@ try {
     }, $true)
     if (-not $restore) { throw 'Missing protected file restore boundary' }
     $restoreFiles = [scriptblock]::Create($restore.Extent.Text)
-    $saved = Join-Path $root 'fixture-ground-truth.dll'
-    [IO.File]::WriteAllText($saved, 'synthetic fixture original')
-    $taskOriginal = @(@{path=$original; backup=$saved; sha256=$plan.original_sha256})
+    $taskOriginal = @($originalRecord)
     $taskCompanionPlan = $plan
     $taskChanged = $true
     $taskRunning = @()
@@ -160,6 +189,33 @@ try {
     Assert-BackupTest (-not $taskReceipt.restored -and $taskReceipt.restore_pending -and
         [IO.File]::ReadAllText($original) -eq 'synthetic different file after game' -and
         (Test-Path -LiteralPath $saved)) 'Recovery overwrote a companion change that was outside the test'
+
+    $inner = $ast.Find({param($node)
+        $node -is [Management.Automation.Language.TryStatementAst] -and $node.Finally -and
+            $node.Finally.Extent.Text -match 'restore_pending' -and $node.Finally.Extent.Text -match 'Could not collect'
+    }, $true)
+    if (-not $inner) { throw 'Missing game/log finally block' }
+    $restoreAndReport = [scriptblock]::Create(($inner.Finally.Statements.Extent.Text -join [char]10))
+    $taskRun = (New-Item -ItemType Directory -Path (Join-Path $root 'failed-log-restore')).FullName
+    $taskReceiptPath = Join-Path $taskRun 'receipt.json'
+    $taskGame = $oldGame
+    $gameLog = Join-Path $taskGame 'ReShade.log'
+    [IO.File]::WriteAllText($gameLog, 'synthetic log held open')
+    [IO.File]::WriteAllText($original, 'synthetic fixture original')
+    Set-FgAcceptanceCompanionFixture $plan $originalRecord
+    $cfg = Join-Path $taskGame 'synthetic-settings.ini'
+    $oldSettings = Join-Path $root 'fixture-settings-backup.ini'
+    [IO.File]::WriteAllText($cfg, 'synthetic test settings')
+    [IO.File]::WriteAllText($oldSettings, 'synthetic original settings')
+    $taskOriginal = @($originalRecord, @{path=$cfg; backup=$oldSettings; sha256=(Get-FileHash -LiteralPath $oldSettings).Hash})
+    $taskReceipt = [ordered]@{isolated_addons=@(); test_exit_code=0; restored=$false}
+    $held = [IO.File]::Open($gameLog, 'Open', 'Read', 'None')
+    try { . $restoreAndReport | Out-Null } finally { $held.Dispose() }
+    $reported = Get-Content -LiteralPath $taskReceiptPath -Raw | ConvertFrom-Json -AsHashtable
+    Assert-BackupTest ($reported.restored -and $reported.test_exit_code -eq 1 -and
+        $reported.log_collection_errors.Count -eq 1 -and $reported.log_collection_errors[0].file -eq 'ReShade.log' -and
+        (Get-FileHash -LiteralPath $original).Hash -eq $plan.original_sha256 -and
+        (Get-FileHash -LiteralPath $cfg).Hash -eq $taskOriginal[1].sha256) 'Log read failure skipped protected file restoration'
 
     $taskRun = New-BackupFixture 'failed-test-restored'
     $taskReceiptPath = Join-Path $taskRun 'receipt.json'
