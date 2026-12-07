@@ -100,13 +100,15 @@ def recover_launch(cfg, out, existing):
     if existing or not (out / "startup-pending.json").is_file():
         return existing
     launch = json.loads((out / "startup-pending.json").read_text(encoding="utf-8"))
-    while time.monotonic() < launch["deadline"]:
+    while True:
         owner = find_owned(cfg, launch)
         if owner:
             windows = bound_windows(owner)
             return owner | windows[0] if len(windows) == 1 else owner
-        time.sleep(.35)
-    return None
+        remaining = launch["deadline"] - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(.35, remaining))
 
 
 class SteamSession(runner.Session):

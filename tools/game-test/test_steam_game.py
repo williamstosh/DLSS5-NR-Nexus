@@ -62,6 +62,19 @@ class SteamLaunchTests(unittest.TestCase):
                              dict(pid=42, created=101, path=exe, hwnd=0, termination_authorized=True))
 
 
+    def test_expired_launch_still_checks_for_late_owned_child(self):
+        with project_temporary_directory() as temporary:
+            out = Path(temporary)
+            (out / "startup-pending.json").write_text('{"deadline": 1}', encoding="utf-8")
+            with (
+                patch.object(steam_game.time, "monotonic", return_value=2),
+                patch.object(steam_game, "find_owned", return_value={"pid": 42}) as find_owned,
+                patch.object(steam_game, "bound_windows", return_value=[]),
+            ):
+                self.assertEqual(steam_game.recover_launch({}, out, None), {"pid": 42})
+            find_owned.assert_called_once_with({}, {"deadline": 1})
+
+
 class StraySceneTests(unittest.TestCase):
     def test_gvas_zone_and_truncation(self):
         with project_temporary_directory() as temporary:
