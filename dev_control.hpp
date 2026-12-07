@@ -85,11 +85,35 @@ inline Json Snapshot() {
     if (Allowed(setting.key)) settings[setting.key] = preset_ui::ReadSetting(setting.key);
   }
   const auto plan = RequestedStagePlan();
+  const auto configuration = configuration_generation.load(std::memory_order_relaxed);
   Json passes = Json::array();
   Json masks = Json::array();
   for (uint32_t pass = 0; pass < plan.pass_count; ++pass) {
+    look::AcceptedPassReceipt look_receipt;
+    const auto look_status = look::ReadAcceptedStatus(pass, configuration, now, &look_receipt);
+    const auto& look_source = look_receipt.frame.source;
+    const auto& look_output = look_receipt.frame.output;
+    const char* history = "unobserved";
+    switch (look_status) {
+      case look::Status::BUILDING: history = "building"; break;
+      case look::Status::MISSING: history = "missing"; break;
+      case look::Status::NATIVE: history = "native"; break;
+      case look::Status::AMD: history = "amd"; break;
+      case look::Status::NVIDIA: history = "nvidia"; break;
+      case look::Status::LOW_GRID_X2: history = "low_grid_x2"; break;
+      case look::Status::TERMINAL_X2: history = "terminal_x2"; break;
+      default: break;
+    }
+    Json accumulation{{"history", history}};
+    if (look_status != look::Status::NONE) {
+      accumulation.update({{"recorded_ns", look_receipt.recorded_ns}, {"configuration", configuration},
+          {"source", {{"kind", static_cast<uint32_t>(look_source.kind)}, {"id", look_source.source},
+              {"generation", look_source.generation}, {"sequence", look_source.sequence}, {"epoch", look_source.output_epoch}}},
+          {"output", {{"swapchain", look_output.swapchain}, {"device", look_output.device}, {"generation", look_output.generation}}}});
+    }
     passes.push_back({{"pass", pass + 1}, {"requested", stage_plan::Name(plan.requested[pass])},
-        {"effective", plan.valid ? Json(stage_plan::Name(plan.effective[pass])) : Json(nullptr)}});
+        {"effective", plan.valid ? Json(stage_plan::Name(plan.effective[pass])) : Json(nullptr)},
+        {"accumulation_delivery", std::move(accumulation)}});
     const auto mask = ResolveControlMaskParameters(pass);
     masks.push_back({{"pass", pass + 1}, {"mode", mask.mode}, {"blend_mode", mask.blend_mode},
         {"rgb", mask.rgb}, {"depth_near", mask.depth_near}, {"depth_far", mask.depth_far},

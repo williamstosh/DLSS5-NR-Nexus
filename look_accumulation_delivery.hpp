@@ -39,11 +39,21 @@ struct ColorReceipt {
 };
 
 using PassStatuses = std::array<Status, 4>;
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct AcceptedPassReceipt {
+  temporal_guides::Frame frame;
+  int64_t recorded_ns = 0;
+};
+#endif
+
 struct AcceptedStatus {
   output_framerate::OutputIdentity output;
   uint64_t configuration = 0;
   int64_t recorded_ns = 0;
   PassStatuses passes{};
+#if defined(NR_NEXUS_DEV_CONTROL)
+  std::array<AcceptedPassReceipt, PassStatuses{}.size()> pass_receipts{};
+#endif
 };
 inline std::mutex accepted_status_mutex;
 inline std::array<AcceptedStatus, 8> accepted_statuses;
@@ -67,7 +77,12 @@ inline void PublishAcceptedStatus(const AcceptedStatus& sample, uint64_t generat
           *it = sample;
         } else {
           for (size_t pass = 0; pass < sample.passes.size(); ++pass) {
-            if (sample.passes[pass] != Status::NONE) it->passes[pass] = sample.passes[pass];
+            if (sample.passes[pass] != Status::NONE) {
+              it->passes[pass] = sample.passes[pass];
+#if defined(NR_NEXUS_DEV_CONTROL)
+              it->pass_receipts[pass] = sample.pass_receipts[pass];
+#endif
+            }
           }
           it->recorded_ns = sample.recorded_ns;
         }
@@ -79,8 +94,15 @@ inline void PublishAcceptedStatus(const AcceptedStatus& sample, uint64_t generat
   *allocated = sample;
 }
 
-inline Status ReadAcceptedStatus(uint32_t pass, uint64_t configuration, int64_t now) {
+inline Status ReadAcceptedStatus(uint32_t pass, uint64_t configuration, int64_t now
+#if defined(NR_NEXUS_DEV_CONTROL)
+                                 , AcceptedPassReceipt* receipt = nullptr
+#endif
+) {
   std::lock_guard lock(accepted_status_mutex);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (receipt != nullptr) *receipt = {};
+#endif
   if (pass >= PassStatuses{}.size()) return Status::NONE;
   const AcceptedStatus* selected = nullptr;
   for (const auto& sample : accepted_statuses) {
@@ -91,7 +113,16 @@ inline Status ReadAcceptedStatus(uint32_t pass, uint64_t configuration, int64_t 
     }
     selected = &sample;
   }
-  return (selected != nullptr ? selected->passes[pass] : Status::NONE);
+  if (selected == nullptr) return Status::NONE;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (receipt != nullptr) {
+    const auto& selected_pass = selected->pass_receipts[pass];
+    if (selected_pass.recorded_ns <= 0 || now < selected_pass.recorded_ns
+        || now - selected_pass.recorded_ns > 300'000'000) return Status::NONE;
+    *receipt = selected_pass;
+  }
+#endif
+  return selected->passes[pass];
 }
 
 // Only the owner retaining this claim may accept a colour group. A forgotten
@@ -114,7 +145,14 @@ struct ColorDelivery {
     if (!receipt->Resolve(color_accepted) || !color_accepted
         || !temporal_guides::Known(frame)
         || std::ranges::none_of(statuses, [](Status status) { return status != Status::NONE; })) return;
-    PublishAcceptedStatus({frame.output, configuration, recorded_ns, statuses}, ui_generation);
+    AcceptedStatus accepted{.output = frame.output, .configuration = configuration,
+        .recorded_ns = recorded_ns, .passes = statuses};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    for (size_t pass = 0; pass < statuses.size(); ++pass) {
+      if (statuses[pass] != Status::NONE) accepted.pass_receipts[pass] = {.frame = frame, .recorded_ns = recorded_ns};
+    }
+#endif
+    PublishAcceptedStatus(accepted, ui_generation);
   }
 };
 

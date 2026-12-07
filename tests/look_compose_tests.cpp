@@ -177,6 +177,33 @@ void TestStatusReceipts() {
   configure(&accepted, 44, now);
   accepted.Resolve(true);
   Check(look::ReadAcceptedStatus(0, 12, now) == look::Status::NATIVE, "actual owner receipt publishes consumed motion");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  look::AcceptedPassReceipt receipt;
+  Check(look::ReadAcceptedStatus(0, 12, now, &receipt) == look::Status::NATIVE
+            && receipt.frame.output.swapchain == 44 && receipt.frame.source.sequence == 42 && receipt.recorded_ns == now,
+        "DEV reads the actual accepted colour owner and source frame");
+  look::ColorDelivery tail;
+  constexpr int64_t tail_ns = now + 250'000'000;
+  configure(&tail, 44, tail_ns);
+  tail.frame.source.sequence = 58;
+  tail.statuses[0] = look::Status::NONE;
+  tail.statuses[1] = look::Status::BUILDING;
+  tail.Resolve(true);
+  const auto check_pass = [&](uint32_t pass, look::Status expected, uint64_t sequence) {
+    return look::ReadAcceptedStatus(pass, 12, tail_ns, &receipt) == expected && receipt.frame.source.sequence == sequence;
+  };
+  Check(check_pass(0, look::Status::NATIVE, 42) && check_pass(1, look::Status::BUILDING, 58),
+        "DEV does not ascribe a later group's frame identity to an earlier Pass");
+  Check(look::ReadAcceptedStatus(0, 12, now + 301'000'000, &receipt) == look::Status::NONE
+            && receipt.frame.source.sequence == 0,
+        "a fresh tail does not make a stale earlier Pass receipt current");
+  look::ColorDelivery second_output;
+  configure(&second_output, 92, tail_ns);
+  second_output.Resolve(true);
+  Check(look::ReadAcceptedStatus(0, 12, tail_ns, &receipt) == look::Status::NONE
+            && receipt.frame.source.sequence == 0,
+        "two live colour owners do not imply an exact selection");
+#endif
   look::ColorDelivery old_mode;
   configure(&old_mode, 44, now + 1000);
   look::InvalidateAcceptedStatuses();
