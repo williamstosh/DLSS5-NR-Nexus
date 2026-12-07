@@ -131,13 +131,12 @@ struct Runtime {
         && !paths.admit(fg_path.c_str(), ll_path.c_str(), nullptr, nullptr, paths.context)) return fail("path-reservation");
     auto runtime = std::make_shared<Runtime>();
     runtime->compatibility_capacity = compatibility_capacity;
-    const auto fg_name = fg_path.filename();
-    const auto ll_name = ll_path.filename();
     // The host reservation excludes Nexus's external SDK scanner. A module
-    // already mapped before this owner loaded it can also have foreign users.
+    // at either reserved path can still have foreign users. A module with
+    // the same basename in another directory is a different loaded image.
     const bool reserved = compatibility_capacity != 0 && paths.admit != nullptr;
-    const bool preloaded = reserved && (GetModuleHandleW(fg_name.c_str()) != nullptr
-                                        || GetModuleHandleW(ll_name.c_str()) != nullptr);
+    const bool fg_preloaded = reserved && GetModuleHandleW(fg_path.c_str()) != nullptr;
+    const bool ll_preloaded = reserved && GetModuleHandleW(ll_path.c_str()) != nullptr;
     runtime->release = paths.release;
     runtime->owner_context = paths.context;
     runtime->low_latency = LoadLibraryExW(ll_path.c_str(), nullptr,
@@ -210,8 +209,14 @@ struct Runtime {
     NR_XEFG_BIND(xellDestroyContext, low_latency);
 #undef NR_XEFG_BIND
     if (reserved) {
-      if (preloaded || GetModuleHandleW(fg_name.c_str()) != runtime->frame_generation
-          || GetModuleHandleW(ll_name.c_str()) != runtime->low_latency) {
+      if (fg_preloaded || ll_preloaded) {
+        if (paths.report_failure != nullptr) {
+          paths.report_failure("selected-image-preloaded", (fg_preloaded ? 1 : 0) | (ll_preloaded ? 2 : 0),
+                               runtime->frame_generation, runtime->low_latency);
+        }
+        runtime->image_state = compatibility::State::PRELOADED;
+      } else if (GetModuleHandleW(fg_path.c_str()) != runtime->frame_generation
+                 || GetModuleHandleW(ll_path.c_str()) != runtime->low_latency) {
         runtime->image_state = compatibility::State::PRELOADED;
       } else {
         runtime->image_state = runtime->activation_.Install(runtime->frame_generation, runtime->low_latency, fg_path,
