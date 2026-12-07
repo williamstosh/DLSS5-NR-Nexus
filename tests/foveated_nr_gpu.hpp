@@ -55,6 +55,20 @@ struct SdrCodecConstants {
 };
 static_assert(sizeof(SdrCodecConstants) == 144 && offsetof(SdrCodecConstants, x) == 80);
 
+struct GuideConstants {
+  std::array<UINT, 2> work_size;
+  std::array<float, 2> motion_to_source_uv;
+  std::array<UINT, 4> depth_view;
+  std::array<UINT, 4> motion_view;
+  std::array<float, 2> depth_sample_bias_uv;
+  std::array<float, 2> motion_sample_bias_uv;
+  std::array<float, 2> history_displacement_bias_uv;
+  std::array<float, 2> reserved{};
+  layout::FoveatedAxis x;
+  layout::FoveatedAxis y;
+};
+static_assert(sizeof(GuideConstants) == 144 && offsetof(GuideConstants, x) == 80);
+
 inline ComPtr<ID3D12Resource> MakeUav(Gpu& gpu, UINT width, UINT height, DXGI_FORMAT format) {
   const D3D12_RESOURCE_DESC dimensions{
       .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -121,11 +135,13 @@ struct Pipeline {
   ComPtr<ID3D12PipelineState> pack;
   ComPtr<ID3D12PipelineState> resolve;
 
-  enum class Program { GeometryProbe, SdrCodec };
+  enum class Program { GeometryProbe, SdrCodec, GuideRemap };
 
   explicit Pipeline(Gpu& gpu, const std::filesystem::path& shader, Program kind = Program::GeometryProbe) {
     const bool sdr_codec = kind == Program::SdrCodec;
-    const UINT words = (sdr_codec ? sizeof(SdrCodecConstants) : sizeof(Constants)) / sizeof(uint32_t);
+    const bool guides = kind == Program::GuideRemap;
+    const UINT words = (guides ? sizeof(GuideConstants) : sdr_codec ? sizeof(SdrCodecConstants) : sizeof(Constants))
+        / sizeof(uint32_t);
     const D3D12_DESCRIPTOR_RANGE ranges[]{
         {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = Binding::SRV_COUNT,
          .OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
@@ -173,7 +189,9 @@ struct Pipeline {
       Check(SUCCEEDED(gpu.device->CreateComputePipelineState(&desc, IID_PPV_ARGS(target->ReleaseAndGetAddressOf()))),
             "foveated pipeline");
     };
-    if (sdr_codec) {
+    if (guides) {
+      build(shader.parent_path() / "foveated_nr_guides.cs_5_1.hlsl", "main", &pack);
+    } else if (sdr_codec) {
       build(shader.parent_path() / "foveated_nr_sdr_encode.cs_5_1.hlsl", "main", &pack);
       build(shader.parent_path() / "foveated_nr_sdr_decode.cs_5_1.hlsl", "main", &resolve);
     } else {

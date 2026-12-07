@@ -332,6 +332,12 @@ foreach ($item in $Suite) {
     if ($item -eq 'foveated-nr' -or ($item -eq 'fg-native' -and $foveatedNrNative)) {
         $inputPaths += @('shaders/foveated_nr_probe.hlsl','shaders/foveated_nr_math.hlsli') | ForEach-Object { Join-Path $SourceRoot $_ }
     }
+    if ($item -eq 'foveated-nr') {
+        $inputPaths += @('shaders/foveated_nr_guides.cs_5_1.hlsl',
+                        'shaders/foveated_nr_sdr_encode.cs_5_1.hlsl','shaders/foveated_nr_sdr_decode.cs_5_1.hlsl',
+                        'shaders/legacy_encode.cs_5_1.hlsl','shaders/legacy_decode.cs_5_1.hlsl','shaders/legacy_common.hlsli',
+                        'shaders/codec_math.hlsli','shaders/vk_binding.hlsli') | ForEach-Object { Join-Path $SourceRoot $_ }
+    }
     if ($item -eq 'host-gui-dx12' -and $HostGuiShaderDirectory) {
         $HostGuiShaderDirectory = (Resolve-Path -LiteralPath $HostGuiShaderDirectory).Path
         $inputPaths += @('imgui_vs_4_0.cso','imgui_ps_4_0.cso') | ForEach-Object {

@@ -448,6 +448,97 @@ void CheckSdrCodec(Gpu& gpu, const std::filesystem::path& reference_shader) {
   std::cout << "PASS warp foveated SDR codec pixels=" << W * H << " compact=" << compact_w << 'x' << compact_h
             << " wrong_uniform_rejected=" << rejects_uniform << '\n';
 }
+void CheckGuideRemap(Gpu& gpu, const std::filesystem::path& reference_shader) {
+  constexpr UINT W = 17, H = 13, MOTION_W = 27, MOTION_H = 19, DEPTH_W = 31, DEPTH_H = 16;
+  constexpr DXGI_FORMAT D = DXGI_FORMAT_R32_FLOAT, M = DXGI_FORMAT_R16G16_FLOAT;
+  const GuideConstants layout_pack{
+      .work_size = {W, H}, .motion_to_source_uv = {-.033f, .038f},
+      .depth_view = {7, 5, 17, 8}, .motion_view = {2, 1, 19, 13},
+      .depth_sample_bias_uv = {.036f, -.065f}, .motion_sample_bias_uv = {-.096f, .112f},
+      .history_displacement_bias_uv = {.018f, -.021f},
+      .x = layout::MakeAxis(.42f, .12f, .13f, .33f),
+      .y = layout::MakeAxis(.62f, .18f, .12f, .49f)};
+  std::vector<float> depth(DEPTH_W * DEPTH_H);
+  std::vector<Mv> motion(MOTION_W * MOTION_H);
+  for (UINT y = 0; y < DEPTH_H; ++y) {
+    for (UINT x = 0; x < DEPTH_W; ++x) {
+      depth[y * DEPTH_W + x] = ((x + 3 * y) % 28) / 32.f;
+    }
+  }
+  for (UINT y = 0; y < MOTION_H; ++y) {
+    for (UINT x = 0; x < MOTION_W; ++x) {
+      motion[y * MOTION_W + x] = {XMConvertFloatToHalf(static_cast<int>((7 * x + 5 * y) % 11) - 5.f),
+          XMConvertFloatToHalf(static_cast<int>((2 * x + 3 * y) % 9) - 4.f)};
+    }
+  }
+  auto native_depth = gpu.Texture(DEPTH_W, DEPTH_H, D), native_motion = gpu.Texture(MOTION_W, MOTION_H, M);
+  const auto depth_upload = Upload(gpu, native_depth, depth), motion_upload = Upload(gpu, native_motion, motion);
+  auto out_depth = MakeUav(gpu, W, H, D), out_motion = MakeUav(gpu, W, H, M);
+  Binding bind{.inputs = {native_depth, native_motion}, .outputs = {out_depth, out_motion}};
+  bind.Create(gpu);
+  Pipeline shader(gpu, reference_shader, Pipeline::Program::GuideRemap);
+  shader.Record(gpu, bind, layout_pack, false, W, H, 16u);
+  auto depth_copy = gpu.CreateTextureTransfer(out_depth.Get()), motion_copy = gpu.CreateTextureTransfer(out_motion.Get());
+  gpu.Transition(out_depth.Get(), UAV, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  gpu.Transition(out_motion.Get(), UAV, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  gpu.RecordTextureReadback(out_depth.Get(), depth_copy);
+  gpu.RecordTextureReadback(out_motion.Get(), motion_copy);
+  gpu.Submit();
+  const auto actual_depth = gpu.ReadTexture(depth_copy), actual_motion = gpu.ReadTexture(motion_copy);
+  const auto sample_index = [](float u, float v, const std::array<UINT, 4>& box, UINT pitch) {
+    const UINT x = box[0] + std::min(box[2] - 1, static_cast<UINT>(std::clamp(u, 0.f, 1.f) * box[2]));
+    const UINT y = box[1] + std::min(box[3] - 1, static_cast<UINT>(std::clamp(v, 0.f, 1.f) * box[3]));
+    return y * pitch + x;
+  };
+  size_t outside = 0, different_depth_raster = 0, different_motion_raster = 0, different_jitter = 0;
+  for (UINT y = 0; y < H; ++y) {
+    for (UINT x = 0; x < W; ++x) {
+      const auto i = y * W + x;
+      const float u = (x + .5f) / W, v = (y + .5f) / H;
+      const float sx = layout::MapToSource(u, layout_pack.x), sy = layout::MapToSource(v, layout_pack.y);
+      const float dx = sx + layout_pack.depth_sample_bias_uv[0], dy = sy + layout_pack.depth_sample_bias_uv[1];
+      const float mx = sx + layout_pack.motion_sample_bias_uv[0], my = sy + layout_pack.motion_sample_bias_uv[1];
+      const float depth_value = depth[sample_index(dx, dy, layout_pack.depth_view, DEPTH_W)];
+      Check(ReadPixel<float>(actual_depth, i) == depth_value, "production spatial guide samples native depth in its own view/raster");
+      different_depth_raster += depth_value != depth[sample_index(sx, sy, layout_pack.depth_view, DEPTH_W)];
+      const auto expected = [&](float sample_x, float sample_y, bool history_bias) -> Mv {
+        float hx = -2.f, hy = -2.f;
+        if (sample_x >= 0.f && sample_x < 1.f && sample_y >= 0.f && sample_y < 1.f) {
+          const auto mv = motion[sample_index(sample_x, sample_y, layout_pack.motion_view, MOTION_W)];
+          float prior_x = sx + XMConvertHalfToFloat(mv[0]) * layout_pack.motion_to_source_uv[0];
+          float prior_y = sy + XMConvertHalfToFloat(mv[1]) * layout_pack.motion_to_source_uv[1];
+          if (history_bias) {
+            prior_x += layout_pack.history_displacement_bias_uv[0];
+            prior_y += layout_pack.history_displacement_bias_uv[1];
+          }
+          hx = layout::MapToWork(prior_x, layout_pack.x);
+          hy = layout::MapToWork(prior_y, layout_pack.y);
+        }
+        return {XMConvertFloatToHalf((hx - u) * W), XMConvertFloatToHalf((hy - v) * H)};
+      };
+      const auto measured = ReadPixel<Mv>(actual_motion, i), oracle = expected(mx, my, true);
+      for (UINT axis = 0; axis < 2; ++axis) {
+        const float received = XMConvertHalfToFloat(measured[axis]), reference = XMConvertHalfToFloat(oracle[axis]);
+        // Fixed rejection sentinels are farther away than real vectors and
+        // receive a proportionally larger representable step in FP16.
+        if (std::abs(received - reference) > std::max(.007f, std::abs(reference) * .001f)) {
+          std::cerr << "guide remap mismatch at " << x << ',' << y << " axis=" << axis
+                    << " got=" << received << " expected=" << reference << '\n';
+          Check(false, "production spatial guide maps the endpoint in signed model-pixel units");
+        }
+      }
+      outside += u + XMConvertHalfToFloat(measured[0]) / W < 0.f || u + XMConvertHalfToFloat(measured[0]) / W > 1.f
+          || v + XMConvertHalfToFloat(measured[1]) / H < 0.f || v + XMConvertHalfToFloat(measured[1]) / H > 1.f;
+      different_motion_raster += oracle != expected(sx, sy, true);
+      different_jitter += oracle != expected(mx, my, false);
+    }
+  }
+  Check(outside > 0 && different_depth_raster > W * H / 3 && different_motion_raster > W * H / 3 && different_jitter > W * H / 3,
+        "production spatial guide probe rejects clamped history, same raster, or missing jitter correction");
+  std::cout << "PASS warp foveated guides " << W * H << " outside=" << outside
+            << " wrong_depth_raster=" << different_depth_raster << " wrong_motion_raster=" << different_motion_raster
+            << " omitted_jitter_rejected=" << different_jitter << '\n';
+}
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -484,6 +575,7 @@ int wmain(int argc, wchar_t** argv) {
     CheckGpu(gpu, pipe, c);
     CheckOverlay(gpu, pipe);
     CheckSdrCodec(gpu, std::filesystem::path(argv[1]));
+    CheckGuideRemap(gpu, std::filesystem::path(argv[1]));
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "FAIL " << e.what() << '\n';
