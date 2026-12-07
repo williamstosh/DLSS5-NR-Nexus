@@ -538,10 +538,11 @@ struct Context {
   uintptr_t proxy_identity = 0;
   uintptr_t observed_receiver_identity = 0;
   HWND observed_receiver_window = nullptr;
-  // These use the existing declaration serial, but track the SDK receiver
-  // independently of frame history and SetEnabled.
-  uint64_t receiver_change = 0;
-  uint64_t receiver_read = 0;
+  // A lifecycle change invalidates entered reads. Within one lifecycle only
+  // a verified receiver observation can supersede an older one.
+  uint64_t receiver_lifecycle = 0;
+  uint64_t completed_receiver_read = 0;
+  bool receiver_changing = false;
   abi::Init init{};
   DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   std::map<uint32_t, std::shared_ptr<Frame>> frames;
@@ -1031,7 +1032,8 @@ inline ComPtr<IUnknown> D3D12SourceDeviceIdentity(IDXGISwapChain* swapchain) {
 
 enum class ReceiverOperation { INITIALIZE, GET_SWAPCHAIN, DESTROY };
 
-inline uint64_t InvalidateBridgeOff(void* handle, const char* reason, ReceiverOperation operation) {
+inline uint64_t InvalidateBridgeOff(void* handle, const char* reason, ReceiverOperation operation,
+                                    std::optional<uint64_t>* receiver_read_lifecycle = nullptr) {
   std::unique_lock lock(state.mutex);
   if (const auto it = state.contexts.find(handle); it != state.contexts.end()) {
     auto& context = *it->second;
@@ -1044,11 +1046,14 @@ inline uint64_t InvalidateBridgeOff(void* handle, const char* reason, ReceiverOp
     ClearBridgeSourceObservationsLocked(&context, reason);
     if (operation == ReceiverOperation::GET_SWAPCHAIN) {
       context.bridge_proxy_ready = false;
-      if (context.receiver_change == 0) context.receiver_read = context.bridge_declaration;
+      if (receiver_read_lifecycle != nullptr && !context.receiver_changing) {
+        *receiver_read_lifecycle = context.receiver_lifecycle;
+      }
     } else {
       context.bridge_context_ready = false;
-      context.receiver_change = context.bridge_declaration;
-      context.receiver_read = 0;
+      context.receiver_lifecycle = context.bridge_declaration;
+      context.completed_receiver_read = 0;
+      context.receiver_changing = true;
       if (operation == ReceiverOperation::INITIALIZE) {
         context.observed_receiver_identity = 0;
         context.observed_receiver_window = nullptr;
@@ -1063,8 +1068,8 @@ inline void FinishReceiverChange(void* handle, uint64_t declaration) {
   if (declaration == 0) return;
   std::unique_lock lock(state.mutex);
   if (const auto it = state.contexts.find(handle); it != state.contexts.end()
-      && it->second->receiver_change == declaration) {
-    it->second->receiver_change = 0;
+      && it->second->receiver_lifecycle == declaration) {
+    it->second->receiver_changing = false;
   }
 }
 
@@ -1273,6 +1278,7 @@ inline void Initialize(void* handle, ID3D12CommandQueue* queue, const abi::Init*
   context->bridge_context_ready = BridgeDeviceCaptureReady(
       context->bridge_application_observation, context->bridge_application_device11.Get(), true);
   context->bridge_declaration = ++state.bridge_declaration;
+  context->receiver_lifecycle = context->bridge_declaration;
 #if defined(NR_NEXUS_DEV_CONTROL)
   context->fg_environment_generation = ++state.fg_environment_generation;
 #endif
@@ -3122,7 +3128,9 @@ struct SdkHooks {
   }
   static int32_t GetSwapchain(void* handle, REFIID iid, void** output) {
     if (!stopped.load()) PinRuntimeCallback();
-    const auto declaration = InvalidateBridgeOff(handle, "proxy_observation_changed", ReceiverOperation::GET_SWAPCHAIN);
+    std::optional<uint64_t> receiver_read_lifecycle;
+    const auto declaration = InvalidateBridgeOff(handle, "proxy_observation_changed", ReceiverOperation::GET_SWAPCHAIN,
+                                                  &receiver_read_lifecycle);
     const auto status = reinterpret_cast<int32_t (*)(void*, REFIID, void**)>(modules[Index].real[2])(handle, iid, output);
     if (status == 0 && output != nullptr && *output != nullptr && !stopped.load()) {
       try {
@@ -3134,12 +3142,15 @@ struct SdkHooks {
         if (receiver_identity != 0 && SUCCEEDED(returned->QueryInterface(IID_PPV_ARGS(&receiver))) && receiver != nullptr) {
           if (FAILED(receiver->GetHwnd(&window))) window = nullptr;
         }
-        {
+        // A successful SDK query alone does not identify a new window receiver.
+        if (window != nullptr) {
           std::unique_lock lock(state.mutex);
           if (const auto it = state.contexts.find(handle); it != state.contexts.end()
-              && declaration != 0 && it->second->receiver_read == declaration && !stopped.load()) {
+              && receiver_read_lifecycle && it->second->receiver_lifecycle == *receiver_read_lifecycle
+              && declaration > it->second->completed_receiver_read && !stopped.load()) {
             // The public SDK receipt establishes the receiver even when its
             // Present hook cannot be installed or generation is disabled.
+            it->second->completed_receiver_read = declaration;
             it->second->observed_receiver_identity = receiver_identity;
             it->second->observed_receiver_window = window;
           }
@@ -3728,7 +3739,7 @@ struct SdkHooks {
       std::array<uintptr_t, 2> affected{};
       std::unique_lock lock(state.mutex);
       if (const auto it = state.contexts.find(handle); it != state.contexts.end()
-          && declaration != 0 && it->second->receiver_change == declaration) {
+          && declaration != 0 && it->second->receiver_changing && it->second->receiver_lifecycle == declaration) {
         affected = {it->second->proxy_identity, it->second->application_swapchain_identity};
         ReleaseFrames(it->second.get());
         // Keep recordings that can still replay alive; submission owns only
@@ -4786,7 +4797,7 @@ inline void Stop() noexcept {
       internal::RevokeBridgeSourceLinkLocked(context.get(), "source_observation_stopped");
       context->observed_receiver_identity = 0;
       context->observed_receiver_window = nullptr;
-      context->receiver_read = 0;
+      context->completed_receiver_read = 0;
       output_framerate::ReleaseXeFGOutput(context->output_identity);
       context->output_identity = {};
     }
