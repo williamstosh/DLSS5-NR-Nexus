@@ -521,6 +521,88 @@ int RunFoveatedStage(bool relative_v6 = false) {
         && !fallback_owner.slots[0].failed && !fallback_owner.slots[0].memory_failure,
         "compact Create refusal retries only its geometry; ordinary history and user's request survive");
     refused_spatial_create_width = refused_spatial_create_height = 0u;
+    if (!relative_v6) {
+      const auto* adaptive_source = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0x1FE52});
+      native::RegisterCreatedFeatureLocked(adaptive_source, native::kFeatureDlss, &parameters);
+      native::nr_adaptive_enabled.store(true);
+      native::nr_adaptive_selected_levels.store(2);
+      native::nr_foveated_enabled.store(true);
+      std::shared_ptr<addon::adaptive_resolution::Session> adaptive;
+      using addon::gpu_timers::SpatialLayout;
+      std::array<std::array<uint32_t, 2>, 3> measured_physical{};
+      std::array<std::array<uint32_t, 2>, 3> selected_global{};
+      for (uint32_t phase = 0; phase < 3; ++phase) {
+        const uint32_t requested_slot = phase == 1 ? 1u : 0u;
+        if (phase != 0) {
+          adaptive->Request(requested_slot, native::SteadyNowNs());
+        }
+        uint32_t steady_deliveries = 0;
+        for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 32 && steady_deliveries < 2; ++attempt) {
+          evaluations.clear();
+          auto& source_feature = native::features.at(adaptive_source);
+          ++source_feature.sr_sequence;
+          ++native::present_generation;
+          const auto completed_before = addon::gpu_timers::completed_stats[1].sequence;
+          fill(output.Get(), OUTPUT_READY, PIXEL);
+          bool recorded = false;
+          {
+            const addon::EvaluateChainScope outer;
+            recorded = native::ProcessInline(gpu.list.Get(), adaptive_source, &parameters,
+                nullptr, nullptr, nullptr, false
+#if defined(NR_NEXUS_DEV_CONTROL)
+                , false
+#endif
+                , nullptr, true);
+          }
+          gpu.Submit(Gpu::SubmissionOwner::NATIVE_HOOK, native::PollBorrowedLookDeliveries,
+                     native::PruneCompletedSubmissionUses);
+          native::ResolveAdaptiveBorrowedDeliveries();
+          native::DrainRetiredResources(true);
+          addon::gpu_timers::Poll(true, false);
+          adaptive = source_feature.adaptive_session;
+          if (adaptive == nullptr || !recorded || adaptive->failed || !adaptive->TargetReady()
+              || adaptive->status.requested != adaptive->ladder.sizes[requested_slot]
+              || adaptive->applied_generation != adaptive->status.generation) {
+            continue;
+          }
+          const auto& done = addon::gpu_timers::completed_stats[1];
+          if (!done.valid || done.sequence == completed_before) {
+            continue;
+          }
+          const auto applied = adaptive->status.applied[0];
+          const auto& receipt = done.passes[0];
+          const auto compact_size = native::FoveatedWorkSize(applied);
+          Check(adaptive->ladder.count == 2 && adaptive->status.applied == adaptive->ladder.sizes[requested_slot]
+              && receipt.state == addon::gpu_timers::SampleState::VALID
+              && receipt.spatial.layout == SpatialLayout::CENTER
+              && receipt.spatial.global_width == applied.width && receipt.spatial.global_height == applied.height
+              && receipt.width == compact_size.width && receipt.height == compact_size.height,
+              "adaptive keeps the selected uniform tier while the real completed NR work uses the matching compact dimensions");
+          Check(std::ranges::any_of(evaluations, [&](const auto& eval) {
+            return eval.input.width == compact_size.width && eval.input.height == compact_size.height
+                && eval.output.width == compact_size.width && eval.output.height == compact_size.height;
+          }), "adaptive spatial completion has a matching recorded model invocation");
+          selected_global[phase] = {applied.width, applied.height};
+          measured_physical[phase] = {receipt.width, receipt.height};
+          ++steady_deliveries;
+        }
+        if (adaptive != nullptr) {
+          std::cout << "foveated adaptive phase=" << phase << " slot=" << requested_slot
+                    << " global=" << selected_global[phase][0] << 'x' << selected_global[phase][1]
+                    << " actual=" << measured_physical[phase][0] << 'x' << measured_physical[phase][1]
+                    << " ready=" << adaptive->TargetReady() << " failed=" << adaptive->failed
+                    << " generations=" << adaptive->applied_generation << ':' << adaptive->status.generation
+                    << " deliveries=" << steady_deliveries << '\n';
+        }
+        Check(steady_deliveries == 2, "two actual compact completions attest each selected adaptive tier");
+      }
+      Check(selected_global[0] == selected_global[2] && measured_physical[0] == measured_physical[2]
+          && selected_global[1][0] < selected_global[0][0] && selected_global[1][1] < selected_global[0][1]
+          && measured_physical[1][0] < measured_physical[0][0] && measured_physical[1][1] < measured_physical[0][1],
+          "active lower tier applies additional Foveated savings and returns to the original compact upper tier");
+      native::nr_adaptive_enabled.store(false);
+      native::nr_adaptive_selected_levels.store(0);
+    }
     inspect_spatial_guides = false;
     capture_model_output = false;
     evaluations.clear();
