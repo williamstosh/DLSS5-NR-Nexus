@@ -2,11 +2,42 @@
 #pragma once
 
 #include "../temporal/standalone_xefg_dx12.hpp"
+#include "standalone_xefg_handoff_cases.hpp"
 
 namespace standalone_xefg_relay_lifetime_cases {
 namespace backend = renodx::addons::dlss5::temporal_backend;
 namespace sdk = backend::standalone_xefg;
 using backend::PacingOwner;
+
+template <typename Check>
+void RunRelayGateHandoff(const Check& check) {
+  namespace direct = sdk::sdk_direct;
+  namespace handoff = standalone_xefg_handoff_cases;
+  handoff::Fixture fixture;
+  const DXGI_SWAP_CHAIN_DESC1 description{
+      .Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
+      .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
+      .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD};
+  direct::internal::Gate gate;
+  const bool ready = SUCCEEDED(fixture.InitializeFixture(description))
+      && gate.Initialize(fixture.graphics_device.Get(), fixture.application_queue.Get())
+      && SUCCEEDED(fixture.application_queue->Wait(fixture.block_old.Get(), 1));
+  check(ready, "the relay gate is on a WARP queue with a held GPU tail");
+  if (!ready) return;
+  const auto unblock = [](ID3D12Fence* fence) { fence->Signal(1); };
+  const std::unique_ptr<ID3D12Fence, decltype(unblock)> hold(fixture.block_old.Get(), unblock);
+  const auto ticket = gate.Arm(1, direct::Qpc(), 0, 3, 4, {});
+  check(ticket != 0 && gate.HasOutstandingPass(ticket), "arm an actual gate before testing the handoff boundary");
+  if (ticket == 0) return;
+  check(handoff::Await([&] { return gate.TryOpenForHandoff(); })
+            && gate.CanAdmit() && gate.HasOutstandingPass(ticket),
+        "opening the old gate leaves admission live while its real GPU pass remains unretired");
+  const auto retry_ticket = gate.Arm(1, direct::Qpc(), 0, 3, 4, {});
+  check(retry_ticket > ticket && !gate.Retire(false) && !gate.CanAdmit(),
+        "an uncommitted handoff allows another batch and only retirement seals its admission");
+  check(SUCCEEDED(hold->Signal(1)) && handoff::Await([&] { return gate.Retire(false); }),
+        "background retirement still waits for the actual GPU pass");
+}
 
 template <typename Check>
 void Run(const Check& check) {
@@ -103,6 +134,8 @@ void Run(const Check& check) {
   check(legacy.status.interpolation_state == sdk::SettingState::APPLIED
             && legacy.status.applied_interpolations == 1 && calls.count == 3 && calls.requested == 1,
         "the existing 2x context still selects its one interpolation on the shared profile");
+
+  RunRelayGateHandoff(check);
 }
 
 }  // namespace standalone_xefg_relay_lifetime_cases

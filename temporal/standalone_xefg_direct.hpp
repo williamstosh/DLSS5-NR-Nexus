@@ -39,6 +39,14 @@ inline int64_t Qpc() noexcept {
   return QueryPerformanceCounter(&now) ? now.QuadPart : 0;
 }
 
+struct RelaySource {
+  uint64_t epoch = 0;
+  uint64_t sequence = 0;
+  uint32_t present_id = 0;
+
+  bool operator==(const RelaySource&) const = default;
+};
+
 namespace internal {
 
 inline int64_t Frequency() noexcept {
@@ -100,6 +108,9 @@ struct Submission {
   uint64_t generation = 0;
   uint64_t batch = 0;
   Role role = Role::UNKNOWN;
+  RelaySource source;
+  uint32_t position = 0;
+  uint32_t outputs = 0;
 };
 
 class Gate {
@@ -134,6 +145,14 @@ class Gate {
     }
     // The controller remains published until Retire has covered all GPU references.
     worker_.join();
+  }
+
+  bool TryOpenForHandoff() noexcept {
+    std::unique_lock lock(mutex_);
+    // Only a recorded CPU or rescue signal makes the display queue safe for
+    // a new writer. Cancelling the schedule still leaves this writer usable.
+    CancelPending();
+    return opened_ == issued_;
   }
 
   bool Retire(bool wait_for_gpu = true) noexcept {
@@ -445,11 +464,12 @@ class Controller {
     }
   }
 
-  void BeginApplicationSource(uint64_t epoch, uint64_t sequence, uint32_t sdk_present_id) noexcept {
+  void BeginApplicationSource(uint64_t epoch, uint64_t sequence, uint32_t sdk_present_id,
+                              bool base_only = false) noexcept {
     std::unique_lock lock(mutex_);
     if (retired_) return;
     application_source_ = {.epoch = epoch, .sequence = sequence, .sdk_present_id = sdk_present_id,
-                           .thread = GetCurrentThreadId()};
+                           .thread = GetCurrentThreadId(), .base_only = base_only};
   }
 
   // An empty receipt leaves the output's most recent confirmed batch intact.
@@ -479,18 +499,39 @@ class Controller {
 
   bool TryQuiesce() noexcept { return Quiesce(false); }
 
+  // The relay holds the physical submission lock across preparation and
+  // transfer, so another callback cannot install a gate between the two.
+  bool TryPrepareRelayHandoff() noexcept {
+    std::unique_lock lock(mutex_);
+    if (!bound_) return true;
+    if (FAILED(device_->GetDeviceRemovedReason()) || !gate_.TryOpenForHandoff()) return false;
+    ResetDriver();
+    return !driver_.NeedsReset();
+  }
+
+  void CommitRelayHandoff() noexcept {
+    std::unique_lock lock(mutex_);
+    if (bound_ && !retired_) {
+      StopAdmissionLocked();
+    }
+  }
+
  private:
+  void StopAdmissionLocked() noexcept {
+    retired_ = true;
+    eligible_ = false;
+    application_source_ = {};
+    relay_owner_ = PacingOwner::UNCONFIRMED;
+    ClearClock();
+    batch_.reset();
+  }
+
   bool Quiesce(bool wait_for_gpu) noexcept {
     {
       std::unique_lock lock(mutex_);
       if (!bound_) return true;
       if (!retired_) {
-        retired_ = true;
-        eligible_ = false;
-        application_source_ = {};
-        relay_owner_ = PacingOwner::UNCONFIRMED;
-        ClearClock();
-        batch_.reset();
+        StopAdmissionLocked();
       }
     }
     const bool gate_retired = gate_.Retire(wait_for_gpu);
@@ -535,6 +576,10 @@ class Controller {
       const bool claimed = application_source_.thread == GetCurrentThreadId() && !application_source_.claimed;
       if (claimed) {
         application_source_.claimed = true;
+        if (!application_source_.base_only) {
+          batch_->source = {.epoch = application_source_.epoch, .sequence = application_source_.sequence,
+                            .present_id = application_source_.sdk_present_id};
+        }
       }
       const auto admission = pacing_selection_.Admission(generated);
       const auto strict_block = pacing_selection_.StrictBlock();
@@ -558,7 +603,8 @@ class Controller {
         application_source_.attempt = *strict_block;
       }
       batch_->pacing.reset_pending = reset_failed_;
-      return {.generation = generation_, .batch = batch_->id, .role = Role::FIRST};
+      return {.generation = generation_, .batch = batch_->id, .role = Role::FIRST,
+              .source = batch_->source, .position = 0, .outputs = batch_->count};
     }
 
     if (batch_ && call.frame == batch_->frame && call.sync == batch_->sync && call.flags == batch_->flags
@@ -571,8 +617,19 @@ class Controller {
         if (batch_->pacing.gate == 0 && reset_failed_) {
           ResetDriver();
         }
-        return {.generation = generation_, .batch = batch_->id, .role = (is_extra ? Role::EXTRA : Role::BASE)};
+        return {.generation = generation_, .batch = batch_->id, .role = (is_extra ? Role::EXTRA : Role::BASE),
+                .source = batch_->source, .position = position, .outputs = batch_->count};
       }
+    }
+    // A standalone B is identifiable only in a bound, synchronous B-only
+    // request. A queued generated batch keeps its own source through its tail.
+    if (is_base && !batch_ && relay_receiver_ != nullptr && application_source_.base_only
+        && !application_source_.claimed && application_source_.thread == GetCurrentThreadId()) {
+      application_source_.claimed = true;
+      return {.generation = generation_, .role = Role::BASE,
+              .source = {.epoch = application_source_.epoch, .sequence = application_source_.sequence,
+                         .present_id = application_source_.sdk_present_id},
+              .outputs = 1};
     }
     if (is_base || batch_ || driver_.NeedsReset()) {
       RejectLocked();
@@ -663,6 +720,7 @@ class Controller {
     uint32_t next = 1;
     BatchPacing pacing{};
     std::optional<SourceHandoff> relay_meter;
+    RelaySource source;
   };
 
   struct ApplicationSource {
@@ -670,6 +728,7 @@ class Controller {
     uint64_t sequence = 0;
     uint32_t sdk_present_id = 0;
     DWORD thread = 0;
+    bool base_only = false;
     bool claimed = false;
     std::optional<BatchPacingOwner> owner;
     PacingAttempt attempt = PacingAttempt::NOT_ATTEMPTED;
@@ -882,13 +941,14 @@ inline NativePace original_pace = nullptr;
 inline auto& current_controller = *new std::atomic<std::shared_ptr<Controller>>{};
 
 struct RelayPresentScope {
-  RelayPresentScope(Controller* owner, Submission submission) noexcept
-      : owner(owner), submission(submission), previous(std::exchange(active, this)) {}
+  RelayPresentScope(Controller* owner, const IDXGISwapChain4* receiver, Submission submission) noexcept
+      : owner(owner), receiver(receiver), submission(submission), previous(std::exchange(active, this)) {}
 
   ~RelayPresentScope() { active = previous; }
 
   static inline thread_local RelayPresentScope* active = nullptr;
   Controller* const owner;
+  const IDXGISwapChain4* const receiver;
   const Submission submission;
   RelayPresentScope* const previous;
   bool submitted_to_dxgi = false;
@@ -913,7 +973,7 @@ __declspec(noinline) inline HRESULT HookPresent(void* presenter, UINT sync, UINT
     }
   }
   auto* const relay_owner = (owned && owner->RelayReceiver() != nullptr ? owner.get() : nullptr);
-  RelayPresentScope relay_scope(relay_owner, submitted);
+  RelayPresentScope relay_scope(relay_owner, relay_owner != nullptr ? relay_owner->RelayReceiver() : nullptr, submitted);
   SetLastError(incoming_error);
   const auto result = original_present(presenter, sync, flags, frame, parameters, resource, generated);
   const auto outgoing_error = GetLastError();
@@ -968,19 +1028,32 @@ inline bool VerifySites(HMODULE image) noexcept {
 
 }  // namespace internal
 
+inline const internal::Submission* CurrentRelaySubmission(const IDXGISwapChain4* receiver) noexcept {
+  const auto* scope = internal::RelayPresentScope::active;
+  if (scope == nullptr || receiver == nullptr || scope->receiver != receiver || scope->submitted_to_dxgi
+      || scope->submission.role == internal::Role::UNKNOWN) return nullptr;
+  return &scope->submission;
+}
+
 template <typename Present>
-HRESULT PresentRelay(IDXGISwapChain4* receiver, UINT sync, UINT flags, Present&& present) noexcept {
+HRESULT PresentRelay(IDXGISwapChain4* receiver, UINT sync, UINT flags, Present&& present,
+                     bool require_source = false) noexcept {
+  if (CurrentRelaySubmission(receiver) == nullptr) {
+    return (require_source ? DXGI_ERROR_WAS_STILL_DRAWING : present());
+  }
   auto* const scope = internal::RelayPresentScope::active;
-  if (scope == nullptr || scope->owner == nullptr || scope->submitted_to_dxgi
-      || scope->submission.role == internal::Role::UNKNOWN || scope->owner->RelayReceiver() != receiver) return present();
 
   scope->submitted_to_dxgi = true;
   const auto incoming_error = GetLastError();
-  scope->owner->BeforeRelayPresent(scope->submission, sync, flags);
+  if (scope->owner != nullptr) {
+    scope->owner->BeforeRelayPresent(scope->submission, sync, flags);
+  }
   SetLastError(incoming_error);
   const auto result = present();
   const auto outgoing_error = GetLastError();
-  scope->owner->After(scope->submission, Qpc(), result);
+  if (scope->owner != nullptr) {
+    scope->owner->After(scope->submission, Qpc(), result);
+  }
   SetLastError(outgoing_error);
   return result;
 }

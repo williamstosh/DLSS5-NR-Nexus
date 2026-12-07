@@ -213,8 +213,8 @@
       ],
       "commands": [],
       "producer": "The XeSS-FG menu submits and saves 2x, 3x or 4x, with 2x as the default. The independent frontend maps legacy 5x and 6x preferences to 4x and disables both entries for new requests. The lower-level receiver tests retain their wider synthetic input range.",
-      "consumer": "The Intel frontend reads that preference and converts output FPS to its minimum interval in microseconds. On eligible NVIDIA DX12 windows, a managed 2x start requests the shared 3x/4x runtime profile while initializing the legacy receiver with one interpolation. The retained receiver keeps presenting base frames while the worker creates the selected context and reuses the admitted profile when it supports the requested count. The D3D11 latency handle still exposes the accepted queue capacity before the first base frame, then relays actual SDK readiness.",
-      "success": "The paired software tests observe engine, count, interval and signed jitter mapping. The staged DX12 frontend keeps base frames ordered on the original receiver through old producer waits, physical backpressure, missing SDK counts and an unconfirmed group that fills the staging ring. The new context warms from base and resumes interpolation. Native D3D11 startup and resize qualify the application waitable handle separately.",
+      "consumer": "The Intel frontend reads that preference and converts output FPS to its minimum interval in microseconds. Managed DX12 and DX11 Bridge 2x starts request the shared 3x/4x runtime profile while initializing the legacy receiver with one interpolation. The retained physical output keeps presenting base frames while the worker creates the selected context. The managed DX11 Bridge selects the current writer for each source and preserves the physical waitable handle and its accepted queue capacity.",
+      "success": "The paired software tests observe engine, count, interval and signed jitter mapping. The staged DX12 frontend keeps base frames ordered through old producer waits, physical backpressure and uncertain SDK status. Managed DX11 validates the cold fallback, Bridge ingress, and retry of a base already accepted by the physical receiver. Native D3D11 startup and resize qualify its waitable handle separately.",
       "refusal": "A saved request does not certify a running Intel owner, SDK acceptance or an actual rate.",
       "fallback": "The existing window uses the appropriate runtime result and does not substitute a requested setting for observed output.",
       "sources": [
@@ -235,6 +235,8 @@
         ],
         ["temporal/standalone_xefg_dx12.hpp", "runtime->activation_.Install("],
         ["temporal/standalone_xefg_compatibility.hpp", "inline std::optional<Edits> PrepareEdits("],
+        ["temporal_window.hpp", "SUPPORTS_XEFG_HANDOFF_DX11"],
+        ["temporal/standalone_xefg_output.hpp", "HRESULT RegisterRelaySource("],
         ["temporal/dx11_frontend.hpp", "class FrameLatencyBridge {"],
         ["temporal/dx11_frontend.hpp", "frame_latency_bridge->EndResize(physical.Get(), result == S_OK)"],
         [
@@ -248,7 +250,7 @@
         {
           "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^Standalone XeFG owner contracts: [1-9][0-9]* checks, 0 failures$",
-          "scenarios": ["owner-submit-retry-and-retirement", "locked-xefg-image-fingerprints", "staged-dx12-fg-handoff", "staged-dx12-handoff-pending-interpolation", "staged-dx12-handoff-unresolved-status", "staged-dx12-handoff-physical-backpressure", "staged-dx12-confirmation-capacity", "staged-dx12-hot-multiplier", "cold-legacy-shared-profile", "staged-dx12-output-resize"],
+          "scenarios": ["owner-submit-retry-and-retirement", "locked-xefg-image-fingerprints", "staged-dx12-fg-handoff", "staged-dx12-handoff-pending-interpolation", "staged-dx12-handoff-unresolved-status", "staged-dx12-handoff-physical-backpressure", "staged-dx12-confirmation-capacity", "staged-dx12-hot-multiplier", "cold-legacy-shared-profile", "staged-dx12-output-resize", "managed-dx11-ingress-and-retry"],
           "expect": {
             "owner-submit-retry-and-retirement": "^Standalone XeFG owner contracts: [1-9][0-9]* checks, 0 failures$",
             "locked-xefg-image-fingerprints": "^PASS standalone XeFG locked image fingerprints evidence=CPU$",
@@ -259,7 +261,8 @@
             "staged-dx12-confirmation-capacity": "^PASS staged DX12 confirmation capacity evidence=WARP\\+MOCK$",
             "staged-dx12-hot-multiplier": "^PASS staged DX12 2x through 6x hot multiplier evidence=WARP\\+MOCK$",
             "cold-legacy-shared-profile": "^PASS cold legacy 2x uses one SDK interpolation and hot switches on one shared runtime and chain evidence=WARP\\+MOCK$",
-            "staged-dx12-output-resize": "^PASS an actual ResizeBuffers updates the staged target and restores FG on the same physical object$"
+            "staged-dx12-output-resize": "^PASS an actual ResizeBuffers updates the staged target and restores FG on the same physical object$",
+            "managed-dx11-ingress-and-retry": "^PASS managed DX11 cold refusal, Bridge ingress and already accepted B retry evidence=WARP\\+MOCK$"
           }
         },
         {
@@ -300,7 +303,7 @@
         ["temporal/standalone_xefg_direct_meter.hpp", "Receipt Configure("],
         ["temporal/standalone_xefg_direct_gate_pacing.hpp", "CanSkipSdkPace() const"],
         ["temporal/standalone_xefg_output_factory.hpp", "HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd("],
-        ["temporal/standalone_xefg_output_factory.hpp", "if (allow_sdk_queue_relay_ && wrap_output_ != nullptr)"],
+        ["temporal/standalone_xefg_output_factory.hpp", "if ((allow_sdk_queue_relay_ || require_sdk_queue_relay_) && wrap_output_ != nullptr)"],
         ["temporal/standalone_xefg_output.hpp", "HRESULT PresentOutput("],
         ["temporal/standalone_xefg_output.hpp", "HRESULT PresentRetainedBase("],
         ["temporal/standalone_xefg_output.hpp", "void Run() noexcept"],

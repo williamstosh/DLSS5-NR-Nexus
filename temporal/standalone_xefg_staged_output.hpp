@@ -37,6 +37,7 @@ struct BaseFrame {
   BaseDelivery delivery = BaseDelivery::PREPARING;
   UINT interval = 0;
   UINT flags = 0;
+  uint64_t color_version = 0;
 
   bool PhysicallyAccepted() const noexcept {
     return physical_acceptance != nullptr && physical_acceptance->load(std::memory_order_acquire);
@@ -306,16 +307,20 @@ class StagedOutput {
     }
   }
 
-  HRESULT WaitWritable(bool for_admission = false) noexcept {
+  HRESULT WaitWritable(bool for_admission = false, HANDLE cancelled = nullptr) noexcept {
     for (;;) {
       {
         std::unique_lock lock(mutex_);
+        if (cancelled != nullptr && WaitForSingleObject(cancelled, 0) == WAIT_OBJECT_0) return S_FALSE;
         if (stopping_) return DXGI_ERROR_INVALID_CALL;
         uint64_t completed = 0;
         if (const auto hr = ReadCompleted(&completed); FAILED(hr)) return hr;
         if (SlotWritable(current_, completed) && (!for_admission || HasAdmissionRoom(completed))) return S_OK;
       }
-      if (WaitForSingleObject(capacity_, INFINITE) == WAIT_FAILED) {
+      const HANDLE events[]{capacity_, cancelled};
+      const auto wait = WaitForMultipleObjects(cancelled != nullptr ? 2u : 1u, events, FALSE, INFINITE);
+      if (wait == WAIT_OBJECT_0 + 1) return S_FALSE;
+      if (wait == WAIT_FAILED) {
         Fail(HRESULT_FROM_WIN32(GetLastError()));
       }
     }
@@ -463,6 +468,16 @@ class StagedOutput {
 
   // The relay serializes the copy and physical Present under its own writer
   // lock. The virtual index is committed separately after DXGI accepts it.
+  HRESULT WaitForSdkRelayCopy(HANDLE cancelled) noexcept {
+    if (const auto result = WaitWritable(true, cancelled); result != S_OK) return result;
+    // The relay serializes its own callbacks. The selected allocator can't
+    // acquire a new reader while this callback is waiting for its old use.
+    const auto oldest = std::min_element(copies_.begin(), copies_.begin() + copy_count_, [](const auto& a, const auto& b) {
+      return a.retire < b.retire;
+    });
+    return WaitForCopy(oldest->retire, cancelled);
+  }
+
   HRESULT CopyForSdkRelay(IDXGISwapChain4* physical, PhysicalOutput* output, const void* writer,
                           bool nonblocking) noexcept {
     Transfer transfer;
@@ -807,9 +822,7 @@ class StagedOutput {
         std::unique_lock lock(mutex_);
         uint64_t completed = 0;
         if (const auto hr = ReadCompleted(&completed, fence); FAILED(hr)) return hr;
-        // Closing admission can still drain accepted frames when the owner
-        // has not signaled cancellation.
-        if (cancelled != nullptr && stopping_ && WaitForSingleObject(cancelled, 0) == WAIT_OBJECT_0) return S_FALSE;
+        if (cancelled != nullptr && WaitForSingleObject(cancelled, 0) == WAIT_OBJECT_0) return S_FALSE;
         if (completed >= value) return S_OK;
       }
       if (!registered) {
@@ -820,7 +833,7 @@ class StagedOutput {
         registered = true;
       }
       const auto outcome = WaitForMultipleObjects(event_count, events, FALSE, INFINITE);
-      if (outcome == WAIT_OBJECT_0 + 3) return S_FALSE;
+      if (outcome == WAIT_OBJECT_0 + 2 || outcome == WAIT_OBJECT_0 + 3) return S_FALSE;
       if (outcome == WAIT_FAILED) {
         const auto hr = HRESULT_FROM_WIN32(GetLastError());
         std::unique_lock lock(mutex_);

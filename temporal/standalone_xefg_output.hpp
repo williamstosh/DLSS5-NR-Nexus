@@ -103,9 +103,11 @@ class Timing : public std::enable_shared_from_this<Timing> {
   explicit Timing(ID3D12CommandQueue* source_queue, std::shared_ptr<PhysicalOutput> physical = {},
                   bool foreground_writer = true, UINT max_paced_interpolations = 1,
                   BridgeCopyOrder* bridge_copy_order = nullptr, bool pace_output = true,
-                  const void* sdk_relay_writer = nullptr, bool nexus_software = false) noexcept
+                  const void* sdk_relay_writer = nullptr, bool nexus_software = false,
+                  bool require_relay_source_ownership = false, DeviceIdentity relay_identity = nullptr) noexcept
       : physical_(std::move(physical)), foreground_writer_(foreground_writer), bridge_copy_order_(bridge_copy_order),
         sdk_relay_writer_(sdk_relay_writer),
+        require_relay_source_ownership_(require_relay_source_ownership), relay_identity_(relay_identity),
         snapshot_group_size_(sdk_relay_writer == nullptr && max_paced_interpolations > 1 ? max_paced_interpolations + 1 : 0),
         snapshot_count_(3 * snapshot_group_size_), pace_output_(pace_output && sdk_relay_writer == nullptr),
         nexus_software_(nexus_software && pace_output_ && snapshot_group_size_ >= 3),
@@ -154,6 +156,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
   }
 
   bool Available() const noexcept {
+    if (require_relay_source_ownership_ && (sdk_relay_writer_ == nullptr || source_queue_ == nullptr)) return false;
     if (sdk_relay_writer_ != nullptr) return physical_ != nullptr && physical_->ManagedHandoff() && bridge_copy_order_ == nullptr;
     return frequency_ > 0 && cancel_ != nullptr && timer_ != nullptr;
   }
@@ -177,6 +180,8 @@ class Timing : public std::enable_shared_from_this<Timing> {
   const bool foreground_writer_;
   BridgeCopyOrder* const bridge_copy_order_;
   const void* const sdk_relay_writer_;
+  const bool require_relay_source_ownership_;
+  const DeviceIdentity relay_identity_;
   const UINT snapshot_group_size_;
   // Accept a whole source while the previous two can still own in-flight snapshots.
   const UINT snapshot_count_;
@@ -519,6 +524,27 @@ class SwapChain final : public IDXGISwapChain4 {
     if (slot >= desc.BufferCount || FAILED(physical->GetBuffer(slot, IID_PPV_ARGS(&buffer)))) return S_FALSE;
     auto* wrapper = new (std::nothrow) SwapChain(physical, factory, producer, display_queue, timing, desc.Flags);
     if (wrapper == nullptr) return S_FALSE;
+    if (timing->require_relay_source_ownership_) {
+      const auto identity = [&](ID3D12CommandQueue* queue) -> const void* {
+        if (queue == nullptr) return nullptr;
+        if (timing->relay_identity_ != nullptr) return timing->relay_identity_(queue);
+        ComPtr<IUnknown> object;
+        return (SUCCEEDED(queue->QueryInterface(IID_PPV_ARGS(&object))) ? object.Get() : nullptr);
+      };
+      const auto* production = identity(producer);
+      const auto* display = identity(display_queue);
+      const auto* application = identity(timing->ApplicationQueue());
+      if (production == nullptr || display == nullptr || application == nullptr
+          || production == display || production == application || display == application) {
+        wrapper->Release();
+        return S_FALSE;
+      }
+      wrapper->relay_cancelled_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+      if (wrapper->relay_cancelled_ == nullptr) {
+        wrapper->Release();
+        return S_FALSE;
+      }
+    }
     if (FAILED(wrapper->staged_.Initialize(producer, display_queue, physical, desc.BufferCount, timing->snapshot_count_))) {
       wrapper->Release();
       return S_FALSE;
@@ -590,7 +616,7 @@ class SwapChain final : public IDXGISwapChain4 {
   }
 
   bool TryHandoffToWriter(const void* next, PhysicalOutput& output, uint64_t expected_outputs) noexcept {
-    if (next == nullptr || timing_->physical_.get() != &output) return false;
+    if (next == nullptr || timing_->physical_.get() != &output || RequiresRelaySourceOwnership()) return false;
     std::unique_lock present(present_mutex_, std::try_to_lock);
     if (!present.owns_lock()) return false;
     std::unique_lock work(work_mutex_, std::try_to_lock);
@@ -609,6 +635,129 @@ class SwapChain final : public IDXGISwapChain4 {
   }
 
   uint64_t SubmittedSequence() const noexcept { return submitted_sequence_.load(std::memory_order_acquire); }
+
+  bool RequiresRelaySourceOwnership() const noexcept { return timing_->require_relay_source_ownership_; }
+  bool RelayNeedsHandoff() const noexcept { return relay_rejected_.load(std::memory_order_acquire); }
+
+  bool HasOwedRelayBase() const noexcept {
+    if (!RequiresRelaySourceOwnership()) return false;
+    auto submission = timing_->physical_->LockSubmission();
+    return !relay_sources_.empty() && !relay_sources_.front().base.PhysicallyAccepted();
+  }
+
+  bool RetainsRelayBase(ID3D12Resource* image) noexcept {
+    if (!RequiresRelaySourceOwnership() || image == nullptr) return false;
+    auto submission = timing_->physical_->LockSubmission();
+    return std::any_of(relay_sources_.begin(), relay_sources_.end(), [image](const auto& entry) {
+      return entry.base.image.Get() == image;
+    });
+  }
+
+  // The caller preserves the registered texture contents until the relay or
+  // host has finished reading them. A physically accepted retry needs only
+  // the application receipt, which S_FALSE reports without resubmitting.
+  HRESULT RegisterRelaySource(const standalone_xefg::sdk_direct::RelaySource& source, const BaseFrame& base) noexcept {
+    if (!RequiresRelaySourceOwnership() || source.present_id == 0 || source.sequence == 0
+        || base.image == nullptr || base.ready_fence == nullptr || base.source_sequence != source.sequence
+        || (base.flags & DXGI_PRESENT_TEST) != 0) return E_INVALIDARG;
+    auto& output = *timing_->physical_;
+    auto submission = output.LockSubmission();
+    if (!output.CanPresent(WriterIdentity()) || WaitForSingleObject(relay_cancelled_.get(), 0) == WAIT_OBJECT_0) {
+      return DXGI_ERROR_INVALID_CALL;
+    }
+    if (!relay_sources_.empty()) {
+      const auto& last = relay_sources_.back();
+      if (last.source == source) {
+        if (last.base.delivery != BaseDelivery::PREPARING || last.base.image != base.image
+            || last.base.ready_fence != base.ready_fence || last.base.ready_value != base.ready_value
+            || last.base.interval != base.interval || last.base.flags != base.flags
+            || last.base.color_version != base.color_version) return DXGI_ERROR_INVALID_CALL;
+        if (last.base.PhysicallyAccepted()) return S_FALSE;
+        return (last.next_position == 0 ? S_OK : DXGI_ERROR_WAS_STILL_DRAWING);
+      }
+      if (last.base.delivery == BaseDelivery::PREPARING) return DXGI_ERROR_INVALID_CALL;
+    }
+    if (last_relay_source_.has_value() && (source.epoch < last_relay_source_->epoch
+        || (source.epoch == last_relay_source_->epoch && source.sequence <= last_relay_source_->sequence))) {
+      return DXGI_ERROR_INVALID_CALL;
+    }
+    try {
+      auto preserved = base;
+      preserved.delivery = BaseDelivery::PREPARING;
+      preserved.physical_acceptance = std::make_shared<std::atomic_bool>(false);
+      relay_sources_.push_back({.source = source, .base = std::move(preserved)});
+    } catch (...) {
+      return E_OUTOFMEMORY;
+    }
+    last_relay_source_ = source;
+    return S_OK;
+  }
+
+  void FinishRelaySource(const standalone_xefg::sdk_direct::RelaySource& source, HRESULT result) noexcept {
+    if (!RequiresRelaySourceOwnership()) return;
+    auto submission = timing_->physical_->LockSubmission();
+    if (relay_sources_.empty() || relay_sources_.back().source != source) return;
+    auto& base = relay_sources_.back().base;
+    if (result == S_OK && !base.PhysicallyAccepted()) {
+      base.delivery = BaseDelivery::SDK;
+      // A relay which stops calling back must not keep accumulating closed
+      // textures. Give normal late tails their actual ring capacity.
+      if (relay_sources_.size() >= staged_.BufferCount()) {
+        relay_rejected_.store(true, std::memory_order_release);
+      }
+    } else if (result != DXGI_ERROR_WAS_STILL_DRAWING) {
+      relay_sources_.pop_back();
+    }
+  }
+
+  void StopRelayAdmission() noexcept {
+    if (relay_cancelled_ != nullptr) {
+      SetEvent(relay_cancelled_.get());
+    }
+  }
+
+  bool RetireRelayTo(SwapChain* next, BaseFrame* retry = nullptr,
+                     standalone_xefg::sdk_direct::Controller* controller = nullptr) noexcept {
+    const auto& output = timing_->physical_;
+    if (!RequiresRelaySourceOwnership() || next == nullptr || next->timing_->physical_ != output
+        || next->timing_->sdk_relay_writer_ != nullptr) return false;
+    {
+      std::unique_lock next_work(next->work_mutex_);
+      auto submission = output->LockSubmission();
+      if (!output->CanPresent(WriterIdentity()) || !next->recovered_bases_.empty()) return false;
+      if (retry != nullptr && (relay_sources_.empty() || relay_sources_.back().base.delivery != BaseDelivery::PREPARING)) {
+        return false;
+      }
+      try {
+        for (const auto& record : relay_sources_) {
+          if (record.base.delivery != BaseDelivery::SDK || record.base.PhysicallyAccepted()) continue;
+          next->recovered_bases_.push_back(record.base);
+          next->recovered_bases_.back().delivery = BaseDelivery::HOST;
+        }
+      } catch (...) {
+        next->recovered_bases_.clear();
+        return false;
+      }
+      // Opening a gate and preparing host storage may be retried. Preserve
+      // old admission and receipts until the physical writer actually moves.
+      if ((controller != nullptr && !controller->TryPrepareRelayHandoff())
+          || !output->ChangeWriter(WriterIdentity(), next->WriterIdentity())) {
+        next->recovered_bases_.clear();
+        return false;
+      }
+      StopRelayAdmission();
+      if (controller != nullptr) {
+        controller->CommitRelayHandoff();
+      }
+      if (retry != nullptr) {
+        *retry = std::move(relay_sources_.back().base);
+      }
+      relay_sources_.clear();
+    }
+    staged_.StopAdmission();
+    next->work_changed_.notify_all();
+    return true;
+  }
 
   uint64_t AdmittedSequence() noexcept {
     if (timing_->sdk_relay_writer_ != nullptr) return SubmittedSequence();
@@ -746,6 +895,7 @@ class SwapChain final : public IDXGISwapChain4 {
   }
 
   void StopReceivingOutputs() noexcept {
+    StopRelayAdmission();
     std::unique_lock present(present_mutex_, std::defer_lock);
     if (timing_->sdk_relay_writer_ != nullptr) {
       present.lock();
@@ -810,6 +960,7 @@ class SwapChain final : public IDXGISwapChain4 {
     } else {
       present.lock();
     }
+    if (base.PhysicallyAccepted()) return S_OK;
     {
       std::unique_lock work(work_mutex_);
       // Older, already accepted bases take precedence over this retry.
@@ -843,6 +994,9 @@ class SwapChain final : public IDXGISwapChain4 {
       auto submission = output->LockSubmission();
       if (!output->CanPresent(this)) return DXGI_ERROR_INVALID_CALL;
       result = physical_->Present(base.interval, base.flags);
+      if (result == S_OK && base.physical_acceptance != nullptr) {
+        base.physical_acceptance->store(true, std::memory_order_release);
+      }
     }
     if (result != DXGI_ERROR_WAS_STILL_DRAWING) retained_copy_ = {};
     if (result == S_OK) {
@@ -1175,6 +1329,15 @@ class SwapChain final : public IDXGISwapChain4 {
     std::shared_ptr<std::atomic_bool> accepted;
   };
 
+  struct RelaySourceReceipt {
+    standalone_xefg::sdk_direct::RelaySource source;
+    BaseFrame base;
+    uint64_t generation = 0;
+    uint64_t batch = 0;
+    uint32_t outputs = 0;
+    uint32_t next_position = 0;
+  };
+
   std::shared_ptr<std::atomic_bool> TakeBaseReceiptLocked(uint64_t sequence) noexcept {
     while (!confirmed_bases_.empty() && confirmed_bases_.front().sequence <= sequence) {
       auto receipt = std::move(confirmed_bases_.front());
@@ -1261,12 +1424,57 @@ class SwapChain final : public IDXGISwapChain4 {
       const auto* const writer = WriterIdentity();
       if (!output->CanPresent(writer) || stopping_) return DXGI_ERROR_INVALID_CALL;
       if (const auto error = timing_->Failure(); FAILED(error)) return error;
-      const auto copied = staged_.CopyForSdkRelay(physical_.Get(), output, writer, nonblocking);
+      using standalone_xefg::sdk_direct::CurrentRelaySubmission;
+      using standalone_xefg::sdk_direct::internal::Role;
+      const bool require_source = RequiresRelaySourceOwnership();
+      RelaySourceReceipt* receipt = nullptr;
+      const auto* submitted = (require_source ? CurrentRelaySubmission(this) : nullptr);
+      std::unique_lock<std::shared_mutex> submission;
+      if (require_source) {
+        if (submitted == nullptr || submitted->source.present_id == 0) {
+          relay_rejected_.store(true, std::memory_order_release);
+          return DXGI_ERROR_WAS_STILL_DRAWING;
+        }
+        if (!nonblocking) {
+          const auto ready = staged_.WaitForSdkRelayCopy(relay_cancelled_.get());
+          if (ready != S_OK) return (ready == S_FALSE ? DXGI_ERROR_WAS_STILL_DRAWING : ready);
+        }
+        submission = output->LockSubmission(nonblocking);
+        if (!submission.owns_lock() || !output->CanPresent(writer)
+            || WaitForSingleObject(relay_cancelled_.get(), 0) == WAIT_OBJECT_0) return DXGI_ERROR_WAS_STILL_DRAWING;
+        // The oldest unpaid B owns the next group. The physical lane cannot
+        // let a younger group's I or B pass an unresolved older source.
+        const auto oldest = relay_sources_.begin();
+        if (oldest == relay_sources_.end() || oldest->base.PhysicallyAccepted() || oldest->source != submitted->source
+            || oldest->next_position != submitted->position || submitted->position >= submitted->outputs
+            || (submitted->role == Role::BASE) != (submitted->position + 1 == submitted->outputs)
+            || (oldest->next_position != 0 && (oldest->generation != submitted->generation
+                || oldest->batch != submitted->batch || oldest->outputs != submitted->outputs))) {
+          relay_rejected_.store(true, std::memory_order_release);
+          return DXGI_ERROR_WAS_STILL_DRAWING;
+        }
+        receipt = &*oldest;
+      }
+      // Strict relays already waited outside submission. A nonblocking
+      // copy here never holds the physical writer lock across a fence wait.
+      const auto copied = staged_.CopyForSdkRelay(physical_.Get(), output, writer, require_source || nonblocking);
       if (copied != S_OK) return copied == S_FALSE ? DXGI_ERROR_INVALID_CALL : copied;
       const auto result = standalone_xefg::sdk_direct::PresentRelay(this, interval, flags, [&] {
         return (is_present1 ? physical_->Present1(interval, flags, parameters) : physical_->Present(interval, flags));
-      });
+      }, require_source);
       if (result == S_OK) {
+        if (receipt != nullptr) {
+          receipt->generation = submitted->generation;
+          receipt->batch = submitted->batch;
+          receipt->outputs = submitted->outputs;
+          ++receipt->next_position;
+          if (submitted->role == Role::BASE) {
+            receipt->base.physical_acceptance->store(true, std::memory_order_release);
+            if (receipt->base.delivery == BaseDelivery::SDK) {
+              relay_sources_.pop_front();
+            }
+          }
+        }
         staged_.AdvanceRetainedBase();
         submitted_sequence_.fetch_add(1, std::memory_order_release);
       }
@@ -1674,6 +1882,9 @@ class SwapChain final : public IDXGISwapChain4 {
                 submitted_sequence_.store(item.sequence, std::memory_order_release);
                 if (base_acceptance != nullptr) base_acceptance->store(true, std::memory_order_release);
               }
+              if (result == S_OK && recovered.physical_acceptance != nullptr) {
+                recovered.physical_acceptance->store(true, std::memory_order_release);
+              }
               if (host_base_lane && result != S_OK && SUCCEEDED(result)) {
                 // A status without an accepted flip can be retried on the same
                 // buffer. An unexpected repeated status ends this writer before
@@ -1840,6 +2051,7 @@ class SwapChain final : public IDXGISwapChain4 {
   std::unique_ptr<void, decltype(&CloseHandle)> copy_order_stopped_{nullptr, &CloseHandle};
   std::unique_ptr<void, decltype(&CloseHandle)> tail_arrived_{nullptr, &CloseHandle};
   std::unique_ptr<void, decltype(&CloseHandle)> tail_deadline_{nullptr, &CloseHandle};
+  std::unique_ptr<void, decltype(&CloseHandle)> relay_cancelled_{nullptr, &CloseHandle};
   std::shared_mutex present_mutex_;
   std::mutex work_mutex_;
   std::condition_variable work_changed_;
@@ -1848,6 +2060,9 @@ class SwapChain final : public IDXGISwapChain4 {
   std::array<Timing::ConfirmedOutput, DXGI_MAX_SWAP_CHAIN_BUFFERS> confirmations_{};
   std::deque<BaseOutputReceipt> confirmed_bases_;
   std::deque<BaseFrame> recovered_bases_;
+  // The physical submission mutex serializes this ledger and changes of writer.
+  std::deque<RelaySourceReceipt> relay_sources_;
+  std::optional<standalone_xefg::sdk_direct::RelaySource> last_relay_source_;
   std::thread worker_;
   size_t head_ = 0;
   size_t pending_ = 0;
@@ -1863,6 +2078,7 @@ class SwapChain final : public IDXGISwapChain4 {
   std::optional<uint64_t> confirmed_sequence_;
   std::atomic_uint64_t submitted_sequence_ = 0;
   std::atomic_bool missed_base_ = false;
+  std::atomic_bool relay_rejected_ = false;
   std::atomic<ULONG> references_{1};
   std::atomic_uint64_t epoch_{1};
   UINT chain_flags_ = 0;

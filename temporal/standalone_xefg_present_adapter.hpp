@@ -76,6 +76,8 @@ struct Options {
   standalone_xefg_output::BridgeCopyOrder* bridge_copy_order = nullptr;
   standalone_xefg_output::ResizeBuffersRouteDx12 resize_buffers;
   standalone_xefg_output::OutputChangeRouteDx12 output_change;
+  // The DX11 frontend consumes the retained output, writer selection and read receipts.
+  bool managed_dx11_bridge = false;
 };
 
 enum class InputState : uint32_t { BASE_ONLY, CAMERA_UNAVAILABLE, BASE_UNAVAILABLE, INITIALIZATION_MISMATCH, GUIDES_UNAVAILABLE, TAGGED, SDK_REJECTED, DEPTH_PAIR_UNAVAILABLE };
@@ -126,6 +128,8 @@ struct Handoff {
   bool reload_compatibility = false;
   bool base_active = false;
   bool native_resize = false;
+  std::optional<sdk::Settings> refused_cold_request;
+  xefg_swapchain_result_t cold_refusal = XEFG_SWAPCHAIN_RESULT_SUCCESS;
 };
 
 struct Owner {
@@ -274,14 +278,25 @@ inline xefg_swapchain_result_t InitializeWindow(sdk::Window* window, const sdk::
     return result;
   };
   const auto requested = setup.settings.interpolations;
-  if (!sdk::RequestsNexusSoftwarePacing(setup.settings.pacing_mode, requested)
-      && native_application_queue != nullptr && setup.runtime != nullptr && setup.runtime->SupportsStagedMultiframe(requested)) {
+  const bool sdk_pacing = !sdk::RequestsNexusSoftwarePacing(setup.settings.pacing_mode, requested);
+  if (setup.managed_dx11_bridge && sdk_pacing && requested > 1
+      && (setup.runtime == nullptr || !setup.runtime->SupportsStagedMultiframe(requested))) {
+    if (observe != nullptr && setup.runtime != nullptr) {
+      observe({.requested_interpolations = requested, .image_state = setup.runtime->image_state},
+          XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED, setup.retained_output != nullptr, context);
+    }
+    return XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+  }
+  if (sdk_pacing && (native_application_queue != nullptr || setup.managed_dx11_bridge)
+      && setup.runtime != nullptr && setup.runtime->SupportsStagedMultiframe(requested)) {
     auto native = setup;
     native.sdk_native = true;
     // Intel can queue a wait for a future output here. The retained factory
     // must still be able to submit its physical copy on the creation queue
     // while this application queue is waiting for that output.
-    native.queue = native_application_queue;
+    if (!setup.managed_dx11_bridge) {
+      native.queue = native_application_queue;
+    }
     native.maximum_interpolations = requested;
     const auto result = initialize(native);
     if (result >= 0) return result;
@@ -289,6 +304,7 @@ inline xefg_swapchain_result_t InitializeWindow(sdk::Window* window, const sdk::
     // replacement keeps the host's writer and borrows the same physical chain.
     const auto closed = window->Close();
     if (closed < 0) return closed;
+    if (setup.managed_dx11_bridge) return result;
   }
   const auto result = initialize(setup);
   if (result != XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT
@@ -311,9 +327,9 @@ inline xefg_swapchain_result_t InitializeWindow(sdk::Window* window, const sdk::
   return retry;
 }
 
-inline bool ActivateHostBaseLocked(Owner& owner, bool pending_retry = false) noexcept {
+inline bool ActivateHostBaseLocked(Owner& owner, bool pending_retry = false, bool request_changed = false) noexcept {
   auto& handoff = *owner.handoff;
-  if (!owner.window->TryHandoffTo(handoff.base.Get(), pending_retry ? &handoff.retry_base : nullptr)) return false;
+  if (!owner.window->TryHandoffTo(handoff.base.Get(), pending_retry ? &handoff.retry_base : nullptr, request_changed)) return false;
   handoff.base_active = true;
   handoff.native_resize = false;
   handoff.replacement = std::move(owner.window);
@@ -328,6 +344,12 @@ inline constexpr uint32_t InitialCompatibilityCapacity(uint32_t requested, bool 
   // A managed 2x start can use the shared 3x/4x profile on the first load,
   // independently of its legacy one-interpolation context.
   return sdk::compatibility::CapacityFor(can_handoff && requested == 1 ? 2u : requested);
+}
+
+inline standalone_xefg_output::BridgeCopyOrder* ReceiverBridgeCopyOrder(const Options& options,
+                                                                      uint32_t interpolations) noexcept {
+  if (options.managed_dx11_bridge && (!options.pace_output || interpolations != 1)) return nullptr;
+  return options.bridge_copy_order;
 }
 
 inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
@@ -365,7 +387,13 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
     if (sdk::ResolvePacingAdmission(options.settings.pacing_mode, requested) == sdk::PacingAdmission::UNSUPPORTED) {
       return WindowResult::INVALID_INPUT;
     }
-    const bool can_handoff = options.select_base != nullptr && options.create_paced_output != nullptr
+    auto* application_queue = info->queue;
+    if (options.managed_dx11_bridge && options.native_application_queue != nullptr) {
+      application_queue = options.native_application_queue(info->queue);
+    }
+    const bool valid_bridge = !options.managed_dx11_bridge
+        || (application_queue != nullptr && application_queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT);
+    const bool can_handoff = valid_bridge && options.select_base != nullptr && options.create_paced_output != nullptr
                              && (info->fullscreen == nullptr || info->fullscreen->Windowed);
     bool nvidia_hardware = false;
     if (runtime == nullptr) {
@@ -386,14 +414,15 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
     ComPtr<ID3D12CommandQueue> fg_queue;
     const bool software_pacing = sdk::RequestsNexusSoftwarePacing(options.settings.pacing_mode, requested);
     const bool staged_multiframe = runtime->SupportsStagedMultiframe(requested) || software_pacing;
-    if (can_handoff && (options.pace_output || nvidia_hardware || software_pacing) && (requested == 1 || staged_multiframe)) {
+    if (can_handoff && (options.managed_dx11_bridge
+        || ((options.pace_output || nvidia_hardware || software_pacing) && (requested == 1 || staged_multiframe)))) {
       ComPtr<ID3D12Device> device;
-      if (SUCCEEDED(info->queue->GetDevice(IID_PPV_ARGS(&device)))) {
+      if (SUCCEEDED(application_queue->GetDevice(IID_PPV_ARGS(&device)))) {
         const D3D12_COMMAND_QUEUE_DESC description{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
         if (SUCCEEDED(device->CreateCommandQueue(&description, IID_PPV_ARGS(&fg_queue)))) {
           owner->handoff = std::make_unique<Handoff>();
           owner->handoff->reload_compatibility = nvidia_hardware;
-          if ((nvidia_hardware || software_pacing) && options.bridge_copy_order == nullptr
+          if (!options.managed_dx11_bridge && (nvidia_hardware || software_pacing) && options.bridge_copy_order == nullptr
               && options.native_application_queue != nullptr) {
             auto* native_queue = options.native_application_queue(info->queue);
             if (native_queue != nullptr && native_queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
@@ -403,7 +432,8 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         }
       }
     }
-    const auto initial_maximum = (can_handoff && requested == 1 && runtime->compatibility_capacity != 0
+    const auto initial_maximum = (can_handoff && requested == 1
+        && (runtime->compatibility_capacity != 0 || (options.managed_dx11_bridge && owner->handoff != nullptr))
         ? 1u : options.maximum_interpolations);
     const auto maximum_interpolations = (owner->handoff != nullptr && staged_multiframe && initial_maximum == 0
         ? requested : initial_maximum);
@@ -433,19 +463,35 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         .high_priority_display_queue = options.high_priority_display_queue,
         .pace_output = options.pace_output,
         .managed_handoff = owner->handoff != nullptr,
-        .application_queue = (owner->handoff != nullptr ? info->queue : nullptr),
-        .bridge_copy_order = options.bridge_copy_order,
+        .application_queue = (owner->handoff != nullptr ? application_queue : nullptr),
+        .bridge_copy_order = ReceiverBridgeCopyOrder(options, requested),
+        .managed_dx11_bridge = options.managed_dx11_bridge && owner->handoff != nullptr,
     };
     auto result = InitializeWindow(owner->window.get(), setup, options.observe_initialization, options.context,
         owner->handoff != nullptr ? owner->handoff->native_application_queue.Get() : nullptr);
+    if (setup.managed_dx11_bridge && requested > 1
+        && (result == XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED || result == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT)) {
+      auto& handoff = *owner->handoff;
+      handoff.refused_cold_request = setup.settings;
+      handoff.cold_refusal = result;
+      result = owner->window->Close();
+      if (result >= 0) {
+        // Nothing is published yet. Try the legacy pair on a retainable
+        // output and preserve the failed high request for diagnostics.
+        setup.settings.interpolations = 1;
+        setup.maximum_interpolations = 1;
+        setup.bridge_copy_order = ReceiverBridgeCopyOrder(options, 1);
+        result = InitializeWindow(owner->window.get(), setup, options.observe_initialization, options.context);
+      }
+    }
     if (result >= 0 && owner->handoff != nullptr) {
       auto& handoff = *owner->handoff;
       setup.retained_output = owner->window->RetainPhysicalOutput();
       if (setup.retained_output != nullptr) {
         namespace staged = standalone_xefg_output;
-        const auto timing = std::make_shared<staged::Timing>(info->queue, setup.retained_output, false);
+        const auto timing = std::make_shared<staged::Timing>(application_queue, setup.retained_output, false);
         ComPtr<IDXGISwapChain1> base;
-        if (staged::SwapChain::Wrap(setup.retained_output->Chain(), factory.Get(), info->queue,
+        if (staged::SwapChain::Wrap(setup.retained_output->Chain(), factory.Get(), application_queue,
                 setup.retained_output->DisplayQueue(), timing.get(), &base) == S_OK) {
           handoff.base = static_cast<staged::SwapChain*>(base.Get());
         }
@@ -474,6 +520,8 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
           setup.managed_handoff = false;
           setup.application_queue = nullptr;
           setup.maximum_interpolations = initial_maximum;
+          setup.bridge_copy_order = options.bridge_copy_order;
+          setup.managed_dx11_bridge = false;
           if (!options.pace_output) setup.create_paced_output = nullptr;
           result = InitializeWindow(owner->window.get(), setup, options.observe_initialization, options.context);
         }
@@ -562,8 +610,10 @@ inline void StartReplacementLocked(Owner& owner, const sdk::Settings& requested,
           } else {
             const bool exact_count = sdk::RequestsNexusSoftwarePacing(setup.settings.pacing_mode, count)
                                      || runtime->SupportsStagedMultiframe(count)
+                                     || (count == 1 && setup.managed_dx11_bridge)
                                      || (count == 1 && runtime->image_state == sdk::compatibility::State::ENABLED);
             setup.maximum_interpolations = (exact_count ? count : maximum_interpolations);
+            setup.bridge_copy_order = ReceiverBridgeCopyOrder(*options, count);
             handoff->result = InitializeWindow(handoff->replacement.get(), setup,
                                                options->observe_initialization, options->context,
                                                handoff->native_application_queue.Get());
@@ -579,18 +629,42 @@ inline void StartReplacementLocked(Owner& owner, const sdk::Settings& requested,
   }
 }
 
-inline bool SelectBase(void* context, const sdk::Settings& requested, UINT flags = DXGI_PRESENT_DO_NOT_WAIT) noexcept {
+inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags = DXGI_PRESENT_DO_NOT_WAIT) noexcept {
   auto& owner = *static_cast<Owner*>(context);
   std::unique_lock lock(owner.mutex);
   if (owner.handoff == nullptr) return false;
   auto& handoff = *owner.handoff;
   if (handoff.retry_base.image != nullptr) return true;
+  auto requested = settings;
+  if (handoff.refused_cold_request.has_value()) {
+    const auto& refused = *handoff.refused_cold_request;
+    if (requested.interpolations == refused.interpolations && requested.pacing_mode == refused.pacing_mode) {
+      // Reuse the legal fallback until the request or window changes.
+      requested.interpolations = 1;
+    } else {
+      handoff.refused_cold_request.reset();
+    }
+  }
   if (sdk::ResolvePacingAdmission(requested.pacing_mode, requested.interpolations) == sdk::PacingAdmission::UNSUPPORTED) {
     return handoff.base_active;
   }
   uint32_t maximum_interpolations = 0;
   if (!handoff.base_active) {
-    if (owner.pending || owner.deferred.has_value() || owner.prepare_failure.has_value()) return false;
+    if (owner.deferred.has_value() || owner.prepare_failure.has_value()) return false;
+    if (owner.pending) {
+      if (!handoff.setup.managed_dx11_bridge || !owner.retry_flags.has_value() || flags != *owner.retry_flags) return false;
+      const auto applied = owner.window->ReadSettings().requested;
+      if (requested.interpolations == applied.interpolations && requested.pacing_mode == applied.pacing_mode) return false;
+      if (!ActivateHostBaseLocked(owner, true, true)) return false;
+      handoff.retry_base.interval = owner.retry_interval;
+      handoff.retry_base.flags = *owner.retry_flags;
+      handoff.transition_read_fence = owner.receipt.first_read_fence;
+      owner.receipt.result = WindowResult::WARMING;
+      owner.receipt.generation_scheduled = false;
+      owner.receipt.reset_to_scratch = false;
+      StartReplacementLocked(owner, requested);
+      return true;
+    }
     owner.diagnostics.settings.requested = requested;
     const auto wait_for_tail_at_interpolations = ((flags & DXGI_PRESENT_DO_NOT_WAIT) == 0 ? requested.interpolations : 0);
     if (owner.next_present_id != 0 && !owner.window->NeedsBaseHandoff(true, wait_for_tail_at_interpolations)) {
@@ -604,8 +678,11 @@ inline bool SelectBase(void* context, const sdk::Settings& requested, UINT flags
           || requested.pacing_mode != current.requested.pacing_mode;
       const bool software_pacing = sdk::RequestsNexusSoftwarePacing(requested.pacing_mode, requested.interpolations);
       const bool changes_software_output = changes_route_request && (software_pacing != owner.window->UsesNexusSoftwareOutput());
+      const bool unsettled_relay = changes_route_request && handoff.setup.managed_dx11_bridge && native_output
+          && owner.window->HasPendingRelayOutput();
       const bool changes_native_output = native_output ? requested.interpolations <= 1
-          : changes_route_request && !software_pacing && handoff.native_application_queue != nullptr
+          : changes_route_request && !software_pacing
+              && (handoff.native_application_queue != nullptr || handoff.setup.managed_dx11_bridge)
               && runtime.SupportsStagedMultiframe(requested.interpolations);
       const bool changes_receiver = !native_output && requested.interpolations != current.applied_interpolations
           && requested.interpolations <= current.device_max_interpolations
@@ -614,7 +691,7 @@ inline bool SelectBase(void* context, const sdk::Settings& requested, UINT flags
               || (requested.interpolations == 1 && current.managed_receiver_interpolations != 0));
       // Reuse the current receiver when its staging capacity and image can
       // serve the new group. A change of resource mode needs the host handoff.
-      if (changes_compatibility || changes_receiver || changes_native_output || changes_software_output) {
+      if (changes_compatibility || changes_receiver || changes_native_output || changes_software_output || unsettled_relay) {
         owner.diagnostics.settings = current;
         owner.diagnostics.settings.requested = requested;
         owner.diagnostics.settings.interpolation_state = sdk::SettingState::RECREATE_REQUIRED;
@@ -799,8 +876,14 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
         if (receipt != nullptr) *receipt = {};
         return DXGI_ERROR_INVALID_CALL;
       }
-      const auto result = (retrying ? handoff.base->PresentRetainedBase(handoff.retry_base)
-                                    : handoff.base->Present(sync, flags));
+      HRESULT result;
+      if (retrying) {
+        // The SDK can return WAS_STILL_DRAWING after a synchronous relay
+        // already got S_OK for this B. This retry only owes the app receipt.
+        result = (handoff.retry_base.PhysicallyAccepted() ? S_OK : handoff.base->PresentRetainedBase(handoff.retry_base));
+      } else {
+        result = handoff.base->Present(sync, flags);
+      }
       if (result == S_OK) {
         ++handoff.base_outputs;
         ++owner.status.accepted_app_presents;
@@ -893,7 +976,9 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       // reusing any Intel ID from this context.
       ++owner.next_present_id;
     }
-    if (result == S_OK && owner.handoff != nullptr && !owner.window->UsesNativeOutput() && owner.window->NeedsBaseHandoff()) {
+    if (result == S_OK && owner.handoff != nullptr
+        && (!owner.window->UsesNativeOutput() || owner.handoff->setup.managed_dx11_bridge)
+        && owner.window->NeedsBaseHandoff()) {
       const auto requested = owner.diagnostics.settings.requested;
       // The returning receipt can still be read after the old Window closes.
       owner.handoff->transition_read_fence = owner.receipt.first_read_fence;
@@ -935,12 +1020,17 @@ inline HRESULT BeginResizeChecked(void* context, bool preserve_native = false) n
   HRESULT failure = S_OK;
   xefg_swapchain_result_t result;
   if (owner.handoff != nullptr) {
+    auto& handoff = *owner.handoff;
+    if (handoff.setup.managed_dx11_bridge && handoff.worker.joinable()
+        && !handoff.ready.load(std::memory_order_acquire)) {
+      owner.diagnostics.resize_begin_result = XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
+      return DXGI_ERROR_WAS_STILL_DRAWING;
+    }
     // The checked DXGI route can leave the live layout and writer in place.
     if (preserve_native && owner.window != nullptr && owner.window->HasPendingRelayOutput()) {
       owner.diagnostics.resize_begin_result = XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
       return DXGI_ERROR_WAS_STILL_DRAWING;
     }
-    auto& handoff = *owner.handoff;
     const bool native_resize = preserve_native && owner.window != nullptr && owner.window->CanResizeNativeInPlace();
     if (native_resize) {
       result = owner.window->BeginResize(&failure);
@@ -1010,6 +1100,7 @@ inline WindowResult EndResize(void* context, DXGI_COLOR_SPACE_TYPE color_space) 
     auto& setup = owner.handoff->setup;
     if (FAILED(setup.retained_output->RefreshDescription(&setup.description))) return WindowResult::FAILED;
     if (FAILED(owner.handoff->base->SetColorSpace1(color_space))) return WindowResult::FAILED;
+    owner.handoff->refused_cold_request.reset();
     setup.color_space = color_space;
     return WindowResult::READY;
   }
@@ -1060,6 +1151,11 @@ inline Diagnostics QueryDiagnostics(void* context) noexcept {
   if (owner.window != nullptr) {
     diagnostics.settings = owner.window->ReadSettings();
     diagnostics.pacing_owner = owner.window->ReadPacingOwner();
+    if (owner.handoff != nullptr && owner.handoff->refused_cold_request.has_value()) {
+      diagnostics.settings.requested = *owner.handoff->refused_cold_request;
+      diagnostics.settings.interpolation_state = sdk::SettingState::SDK_REJECTED;
+      diagnostics.settings.interpolation_result = owner.handoff->cold_refusal;
+    }
   }
   diagnostics.low_latency_enabled = diagnostics.settings.xell_low_latency_configured;
   return diagnostics;

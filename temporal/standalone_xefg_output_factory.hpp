@@ -50,8 +50,9 @@ class PhysicalOutput {
     return managed_handoff_ && writer_.compare_exchange_strong(current, replacement, std::memory_order_acq_rel);
   }
 
-  std::unique_lock<std::shared_mutex> LockSubmission() noexcept {
+  std::unique_lock<std::shared_mutex> LockSubmission(bool nonblocking = false) noexcept {
     if (!managed_handoff_) return {};
+    if (nonblocking) return std::unique_lock(submission_mutex_, std::try_to_lock);
     return std::unique_lock(submission_mutex_);
   }
 
@@ -107,7 +108,7 @@ class Factory final : public IDXGIFactory7 {
           CreatePhysical create_physical, WrapOutput wrap_output, std::shared_ptr<void> wrap_context,
           DeviceIdentity identify = nullptr, bool high_priority_display_queue = false,
           std::shared_ptr<PhysicalOutput> physical_output = {}, bool sdk_native = false,
-          bool allow_sdk_queue_relay = false) noexcept
+          bool allow_sdk_queue_relay = false, bool require_sdk_queue_relay = false) noexcept
       : window_(window),
         original_(original_factory),
         bound_output_(bound_output),
@@ -119,6 +120,7 @@ class Factory final : public IDXGIFactory7 {
         high_priority_display_queue_(high_priority_display_queue),
         physical_output_(std::move(physical_output)),
         sdk_native_(sdk_native), allow_sdk_queue_relay_(allow_sdk_queue_relay),
+        require_sdk_queue_relay_(require_sdk_queue_relay),
         retaining_output_(physical_output_ != nullptr && physical_output_->Chain() != nullptr) {
     original_.As(&factory3_);
     original_.As(&factory4_);
@@ -239,7 +241,8 @@ class Factory final : public IDXGIFactory7 {
     }
 
     const auto try_wrap = [&](IDXGISwapChain1* physical, ID3D12CommandQueue* display, bool remember) noexcept -> HRESULT {
-      if (physical_output_ != nullptr && physical_output_->ManagedHandoff() && SameObject(display, producer.Get())) {
+      if (physical_output_ != nullptr && physical_output_->ManagedHandoff()
+          && SameObject(display, producer.Get(), require_sdk_queue_relay_ ? identify_ : nullptr)) {
         return S_FALSE;
       }
       Microsoft::WRL::ComPtr<IDXGISwapChain4> physical4;
@@ -301,7 +304,7 @@ class Factory final : public IDXGIFactory7 {
         if (!SameObject(producer.Get(), physical_output_->queue_.Get(), identify_)) {
           // Intel created a new producer for this context. Keep the HWND's
           // original display queue and return a synchronous transport, if supplied.
-          if (allow_sdk_queue_relay_ && wrap_output_ != nullptr) {
+          if ((allow_sdk_queue_relay_ || require_sdk_queue_relay_) && wrap_output_ != nullptr) {
             const auto result = try_wrap(physical_output_->chain_.Get(), physical_output_->queue_.Get(), false);
             if (result == S_OK) {
               native_producer_ = producer;
@@ -312,6 +315,10 @@ class Factory final : public IDXGIFactory7 {
           }
           creation_.store(Creation::CLOSED);
           return finish("different-queue", DXGI_ERROR_UNSUPPORTED);
+        }
+        if (require_sdk_queue_relay_) {
+          creation_.store(Creation::CLOSED);
+          return finish("relay-requires-independent-queue", DXGI_ERROR_UNSUPPORTED);
         }
         const auto result = physical_output_->chain_->QueryInterface(IID_PPV_ARGS(output));
         if (SUCCEEDED(result)) native_producer_ = producer;
@@ -325,7 +332,12 @@ class Factory final : public IDXGIFactory7 {
       }
       return finish("staged-wrap", S_OK, result);
     }
-    if (sdk_native_) {
+    if (require_sdk_queue_relay_ && (!sdk_native_ || !can_try_display || physical_output_ == nullptr
+                                    || !physical_output_->ManagedHandoff() || wrap_output_ == nullptr)) {
+      creation_.store(Creation::CLOSED);
+      return DXGI_ERROR_UNSUPPORTED;
+    }
+    if (sdk_native_ && !require_sdk_queue_relay_) {
       if (!can_try_display || physical_output_ == nullptr) {
         creation_.store(Creation::CLOSED);
         return DXGI_ERROR_UNSUPPORTED;
@@ -375,10 +387,20 @@ class Factory final : public IDXGIFactory7 {
         Microsoft::WRL::ComPtr<IDXGISwapChain1> candidate;
         const auto result = create_physical_(original_.Get(), display.Get(), window, description, fullscreen,
                                              physical_output, candidate.GetAddressOf());
-        if (SUCCEEDED(result) && candidate != nullptr && try_wrap(candidate.Get(), display.Get(), true) == S_OK) return result;
+        if (SUCCEEDED(result) && candidate != nullptr && try_wrap(candidate.Get(), display.Get(), true) == S_OK) {
+          if (require_sdk_queue_relay_) {
+            native_producer_ = producer;
+          }
+          return result;
+        }
         // The HWND accepts one flip chain. Release this unpublished chain and
         // its display queue before trying the next compatible path.
       }
+    }
+
+    if (require_sdk_queue_relay_) {
+      creation_.store(Creation::CLOSED);
+      return DXGI_ERROR_UNSUPPORTED;
     }
 
     Microsoft::WRL::ComPtr<IDXGISwapChain1> physical;
@@ -515,6 +537,7 @@ class Factory final : public IDXGIFactory7 {
   const std::shared_ptr<PhysicalOutput> physical_output_;
   const bool sdk_native_;
   const bool allow_sdk_queue_relay_;
+  const bool require_sdk_queue_relay_;
   const bool retaining_output_;
   std::atomic<RetainedFactoryResult> retained_result_{};
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> native_producer_;

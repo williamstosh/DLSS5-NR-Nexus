@@ -1748,10 +1748,11 @@ inline bool PrepareIndependentWindow(
   if (standalone_xefg) {
     if (bridge_frame != nullptr ? !matches(bridge_frame) : !matches(source_frame)) return false;
     if (bridge_frame != nullptr && frame->complete_base != nullptr
+        && frame->complete_base != bridge_frame->shared_color
         && frame->producer_fence == bridge_frame->producer_fence
         && frame->producer_value == bridge_frame->producer_value) {
-      // The DX11 frontend has already waited on this value and submitted the
-      // base copy on the DIRECT queue used to initialize this XeFG owner.
+      // A prefilled buffer already has the bridge queue's copy ahead of its
+      // consumer. The managed FG receiver imports the shared source itself.
       frame->producer_fence = nullptr;
       frame->producer_value = 0;
     }
@@ -2580,10 +2581,14 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
   });
 }
 
+enum class StandaloneXeFGHandoff { NONE, DX12, DX11 };
+
 inline temporal_backend::WindowResult CreateStandaloneXeFG(
     const temporal_backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output,
-    bool managed_handoff, temporal_backend::standalone_xefg_output::BridgeCopyOrder* dx11_copy_order = nullptr) noexcept {
+    StandaloneXeFGHandoff handoff,
+    temporal_backend::standalone_xefg_output::BridgeCopyOrder* dx11_copy_order = nullptr) noexcept {
   using namespace temporal_backend;
+  const bool managed_handoff = handoff != StandaloneXeFGHandoff::NONE;
   if (window == nullptr || window->library_path == nullptr || window->description == nullptr
       || fg::xefg::OwnsStream()) return WindowResult::INVALID_INPUT;
   try {
@@ -2669,7 +2674,8 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
           },
           .output_change = {
               .set_color_space = &standalone_xefg_present::SetColorSpace,
-         }};
+          },
+          .managed_dx11_bridge = handoff == StandaloneXeFGHandoff::DX11};
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.
     if (!fg::PinRuntimeCallback() || !fg::xefg::ReserveStandaloneImages(frame_generation_path.c_str(), latency_path.c_str())) {
@@ -2715,7 +2721,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
 
 inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneXeFGWindowFunctions{
     .create = +[](const temporal_backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output) noexcept {
-      return CreateStandaloneXeFG(window, owner, output, false);
+      return CreateStandaloneXeFG(window, owner, output, StandaloneXeFGHandoff::NONE);
     },
     .prepare = +[](void* context, const temporal_backend::WindowFrameDx12* frame, temporal_backend::WindowReceiptDx12* receipt) noexcept {
       using temporal_backend::WindowResult;
@@ -2855,7 +2861,7 @@ inline HRESULT CreateIndependentDxgi(
       auto frontend_functions = functions;
       if (use_xefg && GetProcAddress(module->image, temporal_dxgi::SUPPORTS_XEFG_HANDOFF) != nullptr) {
         frontend_functions.create = +[](const CreateWindowDx12* window, void** configured, IDXGISwapChain4** chain) noexcept {
-          return CreateStandaloneXeFG(window, configured, chain, true);
+          return CreateStandaloneXeFG(window, configured, chain, StandaloneXeFGHandoff::DX12);
         };
       }
       const temporal_dxgi::CreateFrontendDx12 create{.window = window, .functions = frontend_functions, .callbacks = {.prepare = +[](const temporal_dxgi::Dx12SourceFrame* source, WindowFrameDx12* frame, void*) noexcept {
@@ -2891,9 +2897,15 @@ inline HRESULT CreateIndependentDxgi(
                                                     .submitted = AfterIndependentWindowFrame<Dx11SourceFrame>,
                                                     .context = &temporal_callbacks_active}};
       auto dx11_functions = functions;
-      if (use_xefg && standalone_xefg_dx11_copy_order.load(std::memory_order_relaxed)) {
+      if (use_xefg && GetProcAddress(module->image, SUPPORTS_XEFG_HANDOFF_DX11) != nullptr) {
         dx11_functions.create = +[](const CreateWindowDx12* window, void** configured, IDXGISwapChain4** chain) noexcept {
-          return CreateStandaloneXeFG(window, configured, chain, false, &bridge.xefg_copy_order);
+          auto* const copy_order = (standalone_xefg_dx11_copy_order.load(std::memory_order_relaxed)
+                                       ? &bridge.xefg_copy_order : nullptr);
+          return CreateStandaloneXeFG(window, configured, chain, StandaloneXeFGHandoff::DX11, copy_order);
+        };
+      } else if (use_xefg && standalone_xefg_dx11_copy_order.load(std::memory_order_relaxed)) {
+        dx11_functions.create = +[](const CreateWindowDx12* window, void** configured, IDXGISwapChain4** chain) noexcept {
+          return CreateStandaloneXeFG(window, configured, chain, StandaloneXeFGHandoff::NONE, &bridge.xefg_copy_order);
         };
       }
       if (use_xefg && module->create_configured_frontend_with_receipt11 != nullptr) {

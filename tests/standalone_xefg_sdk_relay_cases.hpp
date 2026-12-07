@@ -59,8 +59,200 @@ struct Fixture : handoff::Fixture {
   UINT physical_latency_sets = 0;
   UINT physical_latency_gets = 0;
   UINT physical_latency_waitables = 0;
+  std::atomic_uint physical_lookups = 0;
   ComPtr<ID3D12CommandQueue> sdk_application_queue;
 };
+
+template <typename Check>
+void RunOwnedSources(const Check& check, bool fifth_is_base) {
+  const auto require = [&](bool passed, const char* message) {
+    check(passed, message);
+    return passed;
+  };
+  namespace direct = sdk::sdk_direct;
+  using direct::internal::Role;
+  Fixture fixture;
+  handoff::Fixture::active = &fixture;
+  fixture.simulate_interpolation = true;
+  const DXGI_SWAP_CHAIN_DESC1 description{
+      .Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
+      .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
+      .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+  constexpr D3D12_COMMAND_QUEUE_DESC queue{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+  if (!require(SUCCEEDED(fixture.InitializeFixture(description))
+                 && SUCCEEDED(fixture.graphics_device->CreateCommandQueue(&queue, IID_PPV_ARGS(&fixture.generation_queue))),
+             "source-owned relay initializes WARP")) return;
+  fixture.proxy.Set(9, +[](handoff::cases::Mock::Com* object, UINT index, REFIID iid, void** buffer) -> HRESULT {
+    auto& fixture = static_cast<Fixture&>(handoff::Fixture::Get(object));
+    ++fixture.physical_lookups;
+    return fixture.backbuffers.at(index)->QueryInterface(iid, buffer);
+  });
+  const auto window = reinterpret_cast<HWND>(static_cast<handoff::Fixture*>(&fixture));
+  auto physical = std::make_shared<staged::PhysicalOutput>(true);
+  const int sdk_writer = 0;
+  auto timing = std::make_shared<staged::Timing>(
+      fixture.application_queue.Get(), physical, true, 1, nullptr, false, &sdk_writer, false, true);
+  ComPtr<staged::Factory> factory;
+  factory.Attach(new staged::Factory(window, fixture.factory.Get(), nullptr, fixture.graphics_device.Get(),
+      &handoff::Fixture::CreatePhysical, &staged::SwapChain::Wrap,
+      timing, nullptr, false, physical, true, true, true));
+  ComPtr<IDXGISwapChain1> relay;
+  if (!require(factory->CreateSwapChainForHwnd(fixture.generation_queue.Get(), window, &description, nullptr, nullptr, &relay)
+                 == S_OK && timing->presenter != nullptr && factory->NativeProducer() == fixture.generation_queue.Get()
+                 && fixture.creations == 1 && physical->DisplayQueue() != fixture.generation_queue.Get()
+                 && physical->DisplayQueue() != fixture.application_queue.Get(),
+             "cold source-owned relay creates an independent display queue and one physical chain")) return;
+  auto* const receiver = timing->presenter;
+  const auto host_timing = std::make_shared<staged::Timing>(fixture.application_queue.Get(), physical, false);
+  ComPtr<IDXGISwapChain1> host;
+  if (!require(staged::SwapChain::Wrap(physical->Chain(), fixture.factory.Get(), fixture.application_queue.Get(),
+                                        physical->DisplayQueue(), host_timing.get(), &host) == S_OK,
+             "host B uses separate slots on the same physical chain")) return;
+
+  const auto make_base = [&](uint64_t sequence) {
+    staged::BaseFrame result{.ready_fence = fixture.application_progress, .ready_value = sequence,
+                             .source_sequence = sequence, .color_version = 1};
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+    const auto desc = fixture.backbuffers.front()->GetDesc();
+    if (FAILED(fixture.graphics_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&result.image)))
+        || FAILED(fixture.app_marker.Begin(fixture.graphics_device.Get()))) return staged::BaseFrame{};
+    fixture.app_marker.Paint(fixture.graphics_device.Get(), result.image.Get(),
+                             fixture.marker_rtv->GetCPUDescriptorHandleForHeapStart(), static_cast<UINT>(160 + sequence));
+    if (FAILED(fixture.app_marker.Submit(fixture.application_queue.Get()))
+        || FAILED(fixture.application_queue->Signal(result.ready_fence.Get(), sequence))) return staged::BaseFrame{};
+    return result;
+  };
+  const auto emit = [&](const direct::RelaySource& source, Role role, UINT position, UINT outputs) {
+    direct::internal::RelayPresentScope scope(nullptr, receiver,
+        {.generation = 1, .batch = source.sequence, .role = role, .source = source, .position = position, .outputs = outputs});
+    return fixture.AdmitTagged(role == Role::BASE ? Output::OLD_SDK_BASE : Output::OLD_INTERPOLATION, 0, 0, relay.Get());
+  };
+  const direct::RelaySource first{.epoch = 1, .sequence = 1, .present_id = 17};
+  if (!require(receiver->RegisterRelaySource(first, make_base(1)) == S_OK
+                 && emit(first, Role::FIRST, 0, 4) == S_OK && emit(first, Role::EXTRA, 1, 4) == S_OK
+                 && emit(first, Role::EXTRA, 2, 4) == S_OK && emit(first, Role::BASE, 3, 4) == S_OK,
+             "the first source claims exactly three I and one B")) return;
+  receiver->FinishRelaySource(first, S_OK);
+  ComPtr<ID3D12Fence> held_display_read;
+  const auto unblock_display = [&held_display_read](void*) {
+    if (held_display_read != nullptr) {
+      held_display_read->Signal(1);
+    }
+  };
+  std::unique_ptr<void, decltype(unblock_display)> display_guard(&fixture, unblock_display);
+  if (!fifth_is_base) {
+    if (!require(SUCCEEDED(fixture.display_queue->Signal(fixture.display_progress.Get(), 1))
+                     && handoff::Await([&] { return fixture.display_progress->GetCompletedValue() == 1; })
+                     && receiver->SetMaximumFrameLatency(1) == S_OK
+                     && SUCCEEDED(fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE,
+                                            IID_PPV_ARGS(&held_display_read)))
+                     && SUCCEEDED(fixture.display_queue->Wait(held_display_read.Get(), 1)),
+                 "hold the next old relay read and exhaust its virtual capacity")) return;
+  }
+  const direct::RelaySource second{.epoch = 1, .sequence = 2, .present_id = 18};
+  const auto old_base = make_base(2);
+  if (!require(receiver->RegisterRelaySource(second, old_base) == S_OK
+                 && emit(second, fifth_is_base ? Role::BASE : Role::FIRST, 0, fifth_is_base ? 1 : 4) == S_OK
+                 && receiver->SubmittedSequence() == 5,
+             "the same five physical acceptances can end at either B or I1")) return;
+  receiver->FinishRelaySource(second, S_OK);
+  check(receiver->RetainsRelayBase(old_base.image.Get()) != fifth_is_base
+            && receiver->HasOwedRelayBase() != fifth_is_base,
+        "only an unpaid B keeps its snapshot reserved after the SDK application result");
+
+  if (fifth_is_base) {
+    staged::BaseFrame no_retry;
+    check(!receiver->RetireRelayTo(host_timing->presenter, &no_retry) && physical->CanPresent(&sdk_writer)
+              && !physical->CanPresent(host_timing->presenter),
+          "a handoff with no matching retry leaves the original physical writer in place");
+  }
+  const direct::RelaySource third{.epoch = 1, .sequence = 3, .present_id = 19};
+  const auto retry_base = make_base(3);
+  if (!require(receiver->RegisterRelaySource(third, retry_base) == S_OK, "register a separate application retry")) return;
+  const auto before_rejected = fixture.physical_lookups.load();
+  check(relay->Present(0, 0) == DXGI_ERROR_WAS_STILL_DRAWING && fixture.physical_lookups == before_rejected,
+        "a callback without a recognized source and role cannot acquire a physical buffer");
+  if (fifth_is_base) {
+    if (!require(emit(third, Role::BASE, 0, 1) == S_OK,
+                 "after the refused handoff the old writer still physically accepts the next B")) return;
+  } else {
+    direct::internal::RelayPresentScope scope(nullptr, receiver,
+        {.generation = 1, .batch = third.sequence, .role = Role::BASE, .source = third, .position = 0, .outputs = 1});
+    check(fixture.AdmitTagged(Output::OLD_SDK_BASE, 0, DXGI_PRESENT_DO_NOT_WAIT, relay.Get())
+              == DXGI_ERROR_WAS_STILL_DRAWING && fixture.physical_lookups == before_rejected,
+          "a younger B cannot overtake the older source's still unpaid B");
+  }
+  receiver->FinishRelaySource(third, DXGI_ERROR_WAS_STILL_DRAWING);
+  if (fifth_is_base) {
+    check(receiver->RegisterRelaySource(third, retry_base) == S_FALSE,
+          "the same retry may acknowledge its already accepted physical B without a second submit");
+  }
+
+  const auto unblock = [](ID3D12Fence* fence) { fence->Signal(1); };
+  const std::unique_ptr<ID3D12Fence, decltype(unblock)> hold(fixture.block_old.Get(), unblock);
+  if (!require(SUCCEEDED(fixture.generation_queue->Wait(hold.get(), 1))
+                 && SUCCEEDED(fixture.generation_queue->Signal(fixture.old_progress.Get(), 1)),
+             "retirement is held only on the old producer queue")) return;
+  staged::BaseFrame retry;
+  auto* const host_writer = host_timing->presenter;
+  std::atomic_bool callback_entered = false;
+  std::atomic<HRESULT> callback_result = E_PENDING;
+  std::jthread callback;
+  if (!fifth_is_base) {
+    const std::unique_ptr<void, decltype(&CloseHandle)> capacity(
+        static_cast<IDXGISwapChain2*>(receiver)->GetFrameLatencyWaitableObject(), &CloseHandle);
+    check(capacity != nullptr && WaitForSingleObject(capacity.get(), 0) == WAIT_TIMEOUT,
+          "the old relay slot is still busy before the blocking callback");
+    callback = std::jthread([&] {
+      callback_entered.store(true);
+      callback_result.store(emit(second, Role::EXTRA, 1, 4));
+    });
+    const bool callback_started = handoff::Await([&] { return callback_entered.load(); });
+    const auto completed_while_held = WaitForSingleObject(callback.native_handle(), 12);
+    check(callback_started && completed_while_held == WAIT_TIMEOUT && callback_result == E_PENDING,
+          "the old callback cannot proceed while its virtual slot is busy");
+  }
+  const bool transferred = receiver->RetireRelayTo(host_writer, &retry);
+  if (!fifth_is_base) {
+    check(handoff::Await([&] { return callback_result.load() != E_PENDING; })
+              && callback_result == DXGI_ERROR_WAS_STILL_DRAWING && held_display_read->GetCompletedValue() == 0,
+          "writer transfer cancels the old blocking callback before its copy fence can retire");
+    display_guard.reset();
+    callback.join();
+  }
+  if (!require(transferred && retry.PhysicallyAccepted() == fifth_is_base,
+             "handoff transfers the exact physical receipt of the unretired application retry")) return;
+  const auto before_late = fixture.physical_lookups.load();
+  if (fifth_is_base) {
+    check(emit(second, Role::BASE, 0, 1) != S_OK && fixture.physical_lookups == before_late,
+          "the retired writer cannot even inspect a physical backbuffer");
+  } else {
+    check(emit(second, Role::EXTRA, 1, 4) != S_OK, "a late old interpolation cannot enter the host's chain");
+    if (!require(host_writer->PresentRetainedBase(retry) == S_OK, "the host retries B3 after recovering B2")) return;
+    const auto after_retry = fixture.presented.load();
+    check(retry.PhysicallyAccepted() && host_writer->PresentRetainedBase(retry) == S_OK
+              && fixture.presented == after_retry,
+          "the host re-acknowledges its accepted retry without copying or presenting it again");
+  }
+  const auto next_base = make_base(4);
+  if (!require(host_writer->PresentRetainedBase(next_base) == S_OK
+                 && SUCCEEDED(fixture.display_queue->Signal(fixture.display_progress.Get(), 2))
+                 && handoff::Await([&] { return fixture.display_progress->GetCompletedValue() == 2; }),
+             "the host presents and its reads retire while the old producer and relay reference remain held")) return;
+  const UINT last = (fifth_is_base ? 6u : 7u);
+  check(fixture.presented == last + 1 && fixture.old_progress->GetCompletedValue() == 0 && fixture.creations == 1,
+        "the host fills only unpaid old frames and never creates a second physical chain");
+  void* mapped = nullptr;
+  const D3D12_RANGE range{5 * Fixture::MARKER_STRIDE, (last + 1) * Fixture::MARKER_STRIDE};
+  if (!require(SUCCEEDED(fixture.readback_markers->Map(0, &range, &mapped)), "map the host's accepted physical pixels")) return;
+  const auto* pixels = static_cast<const uint8_t*>(mapped);
+  check(pixels[last * Fixture::MARKER_STRIDE] == 164
+            && (fifth_is_base || (pixels[5 * Fixture::MARKER_STRIDE] == 162 && pixels[6 * Fixture::MARKER_STRIDE] == 163)),
+        "the host copies the old B pixels in source order before the next B");
+  const D3D12_RANGE unwritten{};
+  fixture.readback_markers->Unmap(0, &unwritten);
+}
 
 template <typename Check>
 void RunRetainedQueueTopology(const Check& check) {
@@ -195,6 +387,8 @@ void RunRetainedQueueTopology(const Check& check) {
 template <typename Check>
 void Run(const Check& check) {
   RunRetainedQueueTopology(check);
+  RunOwnedSources(check, true);
+  RunOwnedSources(check, false);
   Fixture fixture;
   handoff::Fixture::active = &fixture;
   const DXGI_SWAP_CHAIN_DESC1 description{
