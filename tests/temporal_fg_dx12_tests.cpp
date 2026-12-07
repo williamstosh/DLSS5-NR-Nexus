@@ -747,6 +747,11 @@ int wmain(int count, wchar_t** arguments) {
                       && peer.receiver->GetMaximumFrameLatency(&virtual_limit) == S_OK && virtual_limit == 1
                       && frontend->GetMaximumFrameLatency(&limit) == S_OK && limit == 2,
                   "An SDK receiver may change its virtual limit without changing the application's physical limit");
+          // The controlled semaphore below tests retirements. Independently
+          // verify the lifetime assumption on the actual DXGI swap chain.
+          const std::unique_ptr<void, decltype(&CloseHandle)> native_waitable(
+              peer.physical->DriverSwapchain::GetFrameLatencyWaitableObject(), &CloseHandle);
+          require(native_waitable != nullptr, "The retained DXGI chain must expose its own waitable object");
           const std::unique_ptr<void, decltype(&CloseHandle)> cached(frontend->GetFrameLatencyWaitableObject(), &CloseHandle);
           require(cached != nullptr && peer.physical->waitable_calls == 1 && peer.receiver->waitable_calls == 0,
                   "Game must cache the original physical waitable object");
@@ -793,6 +798,14 @@ int wmain(int count, wchar_t** arguments) {
           DXGI_SWAP_CHAIN_DESC1 resized{};
           require(peer.physical->GetDesc1(&resized) == S_OK && resized.Width == width + 8 && resized.Height == height + 8,
                   "The retained DXGI swapchain must have resized");
+          const auto resized_native = peer.physical->DriverSwapchain::GetFrameLatencyWaitableObject();
+          const std::unique_ptr<void, decltype(&CloseHandle)> resized_native_duplicate(
+              resized_native == native_waitable.get() ? nullptr : resized_native, &CloseHandle);
+          const auto compare_objects = reinterpret_cast<decltype(&CompareObjectHandles)>(
+              GetProcAddress(GetModuleHandleW(L"KernelBase.dll"), "CompareObjectHandles"));
+          require(resized_native != nullptr && (resized_native == native_waitable.get()
+                      || (compare_objects != nullptr && compare_objects(native_waitable.get(), resized_native))),
+                  "Real Resize must preserve the retained DXGI chain's waitable object");
           require(frontend->GetMaximumFrameLatency(&limit) == S_OK && limit == 2, "Resize must preserve physical latency limit");
           require(ReleaseSemaphore(peer.physical->capacity.get(), 1, nullptr) != FALSE
                       && WaitForSingleObject(cached.get(), 200) == WAIT_OBJECT_0,
@@ -802,7 +815,7 @@ int wmain(int count, wchar_t** arguments) {
           retire_one();
           require(peer.physical->waitable_calls == 1 && peer.receiver->waitable_calls == 0,
                   "Neither the frontend nor the game may fetch another waitable during handoff or Resize");
-          std::cout << "DX11_MANAGED_LATENCY cached=1 virtual_release=1 physical_retirements=5 resized_present=1 resize_rejected=1\n";
+          std::cout << "DX11_MANAGED_LATENCY cached=1 native_resize_identity=1 virtual_release=1 physical_retirements=5 resized_present=1 resize_rejected=1\n";
           return;
         }
 
