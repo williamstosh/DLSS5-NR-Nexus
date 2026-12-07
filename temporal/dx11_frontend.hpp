@@ -504,6 +504,7 @@ class Frontend final : public IDXGISwapChain4 {
   XeFGSelectBaseWithFlagsDx12 select_base_with_flags = nullptr;
   standalone_xefg_output::ResizeBuffersRouteDx12 resize_route;
   standalone_xefg_output::BeginWindowChangeDx11 begin_window_change_dx11 = nullptr;
+  standalone_xefg_output::BeginWindowChangeDx11 begin_explicit_resize_dx11 = nullptr;
   standalone_xefg_output::OutputChangeRouteDx12 output_change;
   XeFGDx11CopyOrderControl copy_order;
   std::optional<FrameLatencyBridge> frame_latency_bridge;
@@ -649,6 +650,7 @@ class Frontend final : public IDXGISwapChain4 {
       read_route(standalone_xefg_output::RESIZE_BUFFERS_ROUTE_DXGI, &resize_route);
       read_route(standalone_xefg_output::OUTPUT_CHANGE_ROUTE_DXGI, &output_change);
       read_route(standalone_xefg_output::BEGIN_WINDOW_CHANGE_DX11_DXGI, &begin_window_change_dx11);
+      read_route(standalone_xefg_output::BEGIN_EXPLICIT_RESIZE_DX11_DXGI, &begin_explicit_resize_dx11);
       if ((resize_route.begin == nullptr) != (resize_route.resize == nullptr)) {
         resize_route = {};
       }
@@ -812,16 +814,18 @@ class Frontend final : public IDXGISwapChain4 {
     superseded = false;
   }
 
-  HRESULT BeginWindowChange(bool preserve_native_output = false) {
+  HRESULT BeginWindowChange(bool preserve_native_output = false,
+                            standalone_xefg_output::BeginWindowChangeDx11 begin = nullptr) {
     const auto result = WaitForCopies();
     if (FAILED(result)) return result;
     if (const auto removed = device12->GetDeviceRemovedReason(); FAILED(removed)) return removed;
     unfenced_destination.Reset();
     HRESULT backend_begin = S_OK;
-    if (preserve_native_output && resize_route.begin != nullptr) {
-      backend_begin = resize_route.begin(window_owner);
-    } else if (begin_window_change_dx11 != nullptr) {
-      backend_begin = begin_window_change_dx11(window_owner);
+    if (begin == nullptr) {
+      begin = (preserve_native_output && resize_route.begin != nullptr ? resize_route.begin : begin_window_change_dx11);
+    }
+    if (begin != nullptr) {
+      backend_begin = begin(window_owner);
     } else {
       window_functions.begin_resize(window_owner);
     }
@@ -1954,7 +1958,7 @@ class Frontend final : public IDXGISwapChain4 {
     if (resize_route.begin != nullptr) {
       // A busy owner has not entered Resize. Keep its original pending
       // request and application texture intact if it declines this call.
-      const auto begin = BeginWindowChange(true);
+      const auto begin = BeginWindowChange(true, begin_explicit_resize_dx11);
       if (FAILED(begin)) return begin;
       managed_resize_started = true;
       resize_preserves_retry = begin == standalone_xefg_output::RESIZE_PRESERVES_RETRY;

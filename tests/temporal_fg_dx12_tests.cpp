@@ -392,7 +392,7 @@ struct ManagedDx11Peer {
   bool read_gui_in_prepare = false, gui_reader_on_bridge = false;
   UINT selects = 0, legacy_selects = 0, selected_flags = 0;
   UINT resize_begins = 0, resizes = 0, legacy_resize_begins = 0;
-  UINT checked_window_begins = 0;
+  UINT checked_window_begins = 0, explicit_resize_begins = 0;
   UINT prepared = 0, presents = 0, host_presents = 0, test_calls = 0, disables = 0;
   HRESULT next_resize = S_OK;
   HRESULT next_window_change = S_OK;
@@ -668,8 +668,17 @@ int wmain(int count, wchar_t** arguments) {
                 ++peer.checked_window_begins;
                 return std::exchange(peer.next_window_change, S_OK);
               };
+              const backend::standalone_xefg_output::BeginWindowChangeDx11 begin_explicit_resize = +[](void* context) noexcept {
+                auto& peer = *static_cast<ManagedDx11Peer*>(context);
+                ++peer.explicit_resize_begins;
+                return peer.app_ack_pending ? backend::standalone_xefg_output::RESIZE_PRESERVES_RETRY : S_OK;
+              };
               if (FAILED(peer.receiver->SetPrivateData(backend::standalone_xefg_output::BEGIN_WINDOW_CHANGE_DX11_DXGI,
-                                                      sizeof(begin), &begin))) return backend::WindowResult::FAILED;
+                                                      sizeof(begin), &begin))
+                  || FAILED(peer.receiver->SetPrivateData(backend::standalone_xefg_output::BEGIN_EXPLICIT_RESIZE_DX11_DXGI,
+                                                         sizeof(begin_explicit_resize), &begin_explicit_resize))) {
+                return backend::WindowResult::FAILED;
+              }
             }
             if (peer.read_gui_in_prepare && FAILED(peer.receiver->SetPrivateData(backend::HOST_GUI_COMPLETE_BASE_DXGI,
                     sizeof(backend::HOST_GUI_COMPLETE_BASE_DXGI_VERSION), &backend::HOST_GUI_COMPLETE_BASE_DXGI_VERSION))) {
@@ -802,7 +811,8 @@ int wmain(int count, wchar_t** arguments) {
                   "Repeated windowed request keeps the current HDR buffer and outstanding B");
           peer.next_resize = DXGI_ERROR_WAS_STILL_DRAWING;
           require(frontend->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, flags) == DXGI_ERROR_WAS_STILL_DRAWING
-                      && peer.resize_begins == 1 && peer.resizes == 1 && resource() == texture && identity() == attempt,
+                      && peer.explicit_resize_begins == 1 && peer.resize_begins == 0 && peer.resizes == 1
+                      && resource() == texture && identity() == attempt,
                   "An actual HDR Resize returning busy preserves the current application buffer and ticket");
           require(frontend->SetFullscreenState(FALSE, nullptr) == S_OK && identity() == attempt && peer.legacy_resize_begins == 0,
                   "Repeating the windowed request after a failed Resize still preserves the outstanding B");

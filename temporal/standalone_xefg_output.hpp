@@ -635,6 +635,12 @@ class SwapChain final : public IDXGISwapChain4 {
     return output.ChangeWriter(WriterIdentity(), next);
   }
 
+  bool CanResizeHostBaseNow() noexcept {
+    std::unique_lock lock(work_mutex_, std::try_to_lock);
+    return lock.owns_lock() && !stopping_ && SUCCEEDED(Failure())
+        && pending_ == 0 && recovered_bases_.empty() && !presenting_;
+  }
+
   bool WaitForHostBaseHandoff(uint64_t expected_outputs) {
     if (timing_->physical_ == nullptr || !timing_->physical_->ManagedHandoff() || timing_->foreground_writer_
         || timing_->sdk_relay_writer_ != nullptr) return false;

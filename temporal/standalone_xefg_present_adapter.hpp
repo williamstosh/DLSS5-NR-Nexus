@@ -77,6 +77,7 @@ struct Options {
   standalone_xefg_output::ResizeBuffersRouteDx12 resize_buffers;
   standalone_xefg_output::OutputChangeRouteDx12 output_change;
   standalone_xefg_output::BeginWindowChangeDx11 begin_window_change_dx11 = nullptr;
+  standalone_xefg_output::BeginWindowChangeDx11 begin_explicit_resize_dx11 = nullptr;
   // The DX11 frontend consumes the retained output, writer selection and read receipts.
   bool managed_dx11_bridge = false;
   standalone_xefg_output::ExternalReceiver external_receiver = nullptr;
@@ -113,6 +114,8 @@ struct DeferredFrame {
   }
 };
 
+enum class ReplacementPhase { RETIRING, INITIALIZING, COMPLETE };
+
 struct Handoff {
   ComPtr<IDXGIFactory2> factory;
   ComPtr<ID3D12CommandQueue> fg_queue;
@@ -126,6 +129,8 @@ struct Handoff {
   std::unique_ptr<sdk::Window> replacement;
   std::thread worker;
   std::atomic_bool ready{false};
+  std::atomic<ReplacementPhase> replacement_phase{ReplacementPhase::COMPLETE};
+  bool waiting_for_resize = false;
   xefg_swapchain_result_t result = XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED;
   bool reload_compatibility = false;
   bool base_active = false;
@@ -562,6 +567,10 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         handoff.base->SetPrivateData(standalone_xefg_output::BEGIN_WINDOW_CHANGE_DX11_DXGI,
                                      sizeof(options.begin_window_change_dx11), &options.begin_window_change_dx11);
       }
+      if (handoff.base != nullptr && options.managed_dx11_bridge && options.begin_explicit_resize_dx11 != nullptr) {
+        handoff.base->SetPrivateData(standalone_xefg_output::BEGIN_EXPLICIT_RESIZE_DX11_DXGI,
+                                     sizeof(options.begin_explicit_resize_dx11), &options.begin_explicit_resize_dx11);
+      }
       if (handoff.base == nullptr || FAILED(handoff.base->SetPrivateData(XEFG_SELECT_BASE_DXGI, sizeof(routes), &routes))
           || (owner->window->UsesNativeOutput() && !owner->window->TakeOutputFrom(nullptr, 0))) {
         setup.retained_output.reset();
@@ -642,6 +651,7 @@ inline void StartReplacementLocked(Owner& owner, const sdk::Settings& requested,
                                    uint32_t maximum_interpolations = 0) noexcept {
   auto* handoff = owner.handoff.get();
   if (handoff->worker.joinable()) return;
+  handoff->replacement_phase.store(ReplacementPhase::RETIRING, std::memory_order_relaxed);
   handoff->setup.settings = requested;
   owner.diagnostics.settings.requested = requested;
   owner.diagnostics.settings.interpolation_state = sdk::SettingState::WAITING;
@@ -670,6 +680,9 @@ inline void StartReplacementLocked(Owner& owner, const sdk::Settings& requested,
                                      || (count == 1 && runtime->image_state == sdk::compatibility::State::ENABLED);
             setup.maximum_interpolations = (exact_count ? count : maximum_interpolations);
             setup.bridge_copy_order = ReceiverBridgeCopyOrder(*options, count);
+            // Old Close and any runtime reload have already completed. Only
+            // this unpublished candidate can use the retained layout now.
+            handoff->replacement_phase.store(ReplacementPhase::INITIALIZING, std::memory_order_release);
             handoff->result = InitializeWindow(handoff->replacement.get(), setup,
                                                options->observe_initialization, options->context,
                                                handoff->native_application_queue.Get());
@@ -679,6 +692,8 @@ inline void StartReplacementLocked(Owner& owner, const sdk::Settings& requested,
         handoff->result = XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
       }
       handoff->ready.store(true, std::memory_order_release);
+      handoff->replacement_phase.store(ReplacementPhase::COMPLETE, std::memory_order_release);
+      handoff->replacement_phase.notify_all();
     });
   } catch (...) {
     // B keeps the writer. A subsequent source can retry starting the worker.
@@ -690,6 +705,7 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
   std::unique_lock lock(owner.mutex);
   if (owner.handoff == nullptr) return false;
   auto& handoff = *owner.handoff;
+  if (handoff.waiting_for_resize) return handoff.base_active;
   if (handoff.HasBaseRetry()) return true;
   auto requested = settings;
   if (handoff.refused_cold_request.has_value()) {
@@ -1086,7 +1102,8 @@ inline void ObservePresent(void* context, HRESULT result) noexcept {
   std::unique_lock lock(owner.mutex);
   owner.status.last_present_result = result;
 }
-inline HRESULT BeginResizeChecked(void* context, bool preserve_native = false) noexcept {
+inline HRESULT BeginResizeChecked(void* context, bool preserve_native = false,
+                                  bool explicit_dx11_resize = false) noexcept {
   if (context == nullptr) return E_INVALIDARG;
   auto& owner = *static_cast<Owner*>(context);
   std::unique_lock lock(owner.mutex);
@@ -1097,8 +1114,28 @@ inline HRESULT BeginResizeChecked(void* context, bool preserve_native = false) n
     auto& handoff = *owner.handoff;
     if (handoff.setup.managed_dx11_bridge && handoff.worker.joinable()
         && !handoff.ready.load(std::memory_order_acquire)) {
-      owner.diagnostics.resize_begin_result = XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
-      return DXGI_ERROR_WAS_STILL_DRAWING;
+      const auto busy = [&] {
+        owner.diagnostics.resize_begin_result = XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
+        return DXGI_ERROR_WAS_STILL_DRAWING;
+      };
+      auto* const base = handoff.base.Get();
+      const auto& output = handoff.setup.retained_output;
+      if (!explicit_dx11_resize || !preserve_native || !handoff.base_active || owner.window != nullptr
+          || base == nullptr || output == nullptr || !output->CanPresent(base) || handoff.waiting_for_resize
+          || handoff.worker.get_id() == std::this_thread::get_id()
+          || (handoff.HasBaseRetry() && !handoff.retry_base.PhysicallyAccepted())
+          || handoff.replacement_phase.load(std::memory_order_acquire) != ReplacementPhase::INITIALIZING
+          || !base->CanResizeHostBaseNow()) return busy();
+
+      // The candidate owns its factory and proxy during initialization.
+      // Exclude adoption while waiting, but release the owner lock for callbacks.
+      handoff.waiting_for_resize = true;
+      lock.unlock();
+      handoff.replacement_phase.wait(ReplacementPhase::INITIALIZING, std::memory_order_acquire);
+      lock.lock();
+      handoff.waiting_for_resize = false;
+      if (!handoff.ready.load(std::memory_order_acquire) || !handoff.base_active || owner.window != nullptr
+          || handoff.base.Get() != base || !output->CanPresent(base) || !base->CanResizeHostBaseNow()) return busy();
     }
     // The checked DXGI route can leave the live layout and writer in place.
     if (preserve_native && owner.window != nullptr && owner.window->HasPendingRelayOutput()) {

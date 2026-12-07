@@ -342,6 +342,192 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
 }
 
 template <typename Check>
+void RunResizeDuringReplacementInitialization(const Check& check, bool fail_physical = false) {
+  namespace adapter = handoff::adapter;
+  namespace backend = handoff::backend;
+  using Mock = handoff::cases::Mock;
+  constexpr DXGI_SWAP_CHAIN_DESC1 description{
+      .Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
+      .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
+      .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
+      .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+  const auto require = [&](bool passed, const char* message) {
+    check(passed, message);
+    return passed;
+  };
+
+  struct Observation {
+    adapter::Owner* owner = nullptr;
+    std::atomic_bool entered{false};
+    std::atomic_bool release{false};
+    std::atomic_bool reentered{false};
+    std::atomic<xefg_swapchain_result_t> result{XEFG_SWAPCHAIN_RESULT_ERROR_UNINITIALIZED};
+    decltype(sdk::Runtime::xefgSwapChainD3D12GetInitializationParameters) readback = nullptr;
+  };
+  struct ResizeFixture : Fixture {
+    Observation observation;
+  } fixture;
+  handoff::Fixture::active = &fixture;
+  if (!require(SUCCEEDED(fixture.InitializeFixture(description)), "WARP software adapter initializes")) return;
+  const auto destroy_window = [](HWND hwnd) { DestroyWindow(hwnd); };
+  const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(destroy_window)> window(
+      CreateWindowExW(WS_EX_NOACTIVATE, L"STATIC", L"DX11 retained native resize", WS_POPUP,
+                      0, 0, 32, 32, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr), destroy_window);
+  if (!require(window != nullptr, "create a hidden non-activating HWND for native DXGI")) return;
+
+  constexpr D3D12_COMMAND_QUEUE_DESC queue_desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+  ComPtr<ID3D12CommandQueue> producer, display;
+  if (!require(SUCCEEDED(fixture.graphics_device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&producer)))
+                   && SUCCEEDED(fixture.graphics_device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&display))),
+               "the retained native display, SDK producer and ingress queues are separate")) return;
+  const auto create_physical = +[](IDXGIFactory2* factory, IUnknown* queue, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1* desc,
+                                   const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* restricted,
+                                   IDXGISwapChain1** chain) noexcept {
+    return factory->CreateSwapChainForHwnd(queue, hwnd, desc, fullscreen, restricted, chain);
+  };
+  auto physical = std::make_shared<staged::PhysicalOutput>(true);
+  {
+    ComPtr<staged::Factory> factory;
+    factory.Attach(new staged::Factory(window.get(), fixture.factory.Get(), nullptr, fixture.graphics_device.Get(),
+        create_physical, nullptr, {}, nullptr, false, physical, true));
+    ComPtr<IDXGISwapChain1> created;
+    if (!require(factory->CreateSwapChainForHwnd(display.Get(), window.get(), &description, nullptr, nullptr, &created) == S_OK
+                     && physical->DisplayQueue() == display.Get(),
+                 "create the one real native DXGI chain on the retained display queue")) return;
+  }
+  auto* const native_chain = physical->Chain();
+  const auto timing = std::make_shared<staged::Timing>(fixture.application_queue.Get(), physical, false);
+  ComPtr<IDXGISwapChain1> wrapped;
+  if (!require(staged::SwapChain::Wrap(native_chain, fixture.factory.Get(), fixture.application_queue.Get(),
+                                      display.Get(), timing.get(), &wrapped) == S_OK
+                   && physical->ChangeWriter(nullptr, timing->presenter),
+               "the host owns the physical writer before the new receiver is prepared")) return;
+
+  // A controllable CPU fence keeps the production old Window's real Drain
+  // path blocked without involving the native display or application queue.
+  struct Old : Mock {
+    std::atomic_uint64_t completed_value{0};
+    std::atomic<HANDLE> completion{nullptr};
+  } old;
+  old.fence.Set(8, +[](Mock::Com* self) -> UINT64 {
+    return static_cast<Old*>(self->mock)->completed_value.load();
+  });
+  old.fence.Set(9, +[](Mock::Com* self, UINT64 value, HANDLE event) -> HRESULT {
+    auto& mock = *static_cast<Old*>(self->mock);
+    mock.completion.store(event);
+    if (mock.completed_value.load() >= value) SetEvent(event);
+    return S_OK;
+  });
+
+  adapter::Owner owner;
+  owner.options = {.resolve = &Mock::Resolve, .context = &old};
+  if (!require(old.Initialize(owner.window.get()) == XEFG_SWAPCHAIN_RESULT_SUCCESS, "initialize the old mock SDK window")) return;
+  old.auto_complete = false;
+  const auto frame = old.Frame(1);
+  backend::WindowReceiptDx12 receipt;
+  const auto submitted = adapter::Prepare(&owner, &frame, &receipt) == backend::WindowResult::READY
+      && adapter::Present(&owner, 0, 0, &receipt) == S_OK && !old.signals.empty();
+  if (!require(submitted, "submit work owned by the old SDK fence")) {
+    if (!old.signals.empty()) old.completed_value.store(old.signals.back());
+    return;
+  }
+  const auto old_tail = old.signals.back();
+  const auto release_old = [&] {
+    old.completed_value.store(old_tail);
+    if (const auto event = old.completion.load(); event != nullptr) SetEvent(event);
+  };
+  owner.handoff = std::make_unique<adapter::Handoff>();
+  auto& transition = *owner.handoff;
+  transition.setup = {.runtime = fixture.runtime, .queue = producer.Get(), .factory = fixture.factory.Get(),
+                      .window = window.get(), .description = description, .maximum_interpolations = 1,
+                      .create_paced_output = create_physical, .pace_output = false, .retained_output = physical,
+                      .managed_handoff = true, .application_queue = fixture.application_queue.Get(), .managed_dx11_bridge = true};
+  transition.base = timing->presenter;
+  transition.base_active = true;
+  transition.replacement = std::move(owner.window);
+
+  auto& observation = fixture.observation;
+  observation.owner = &owner;
+  observation.readback = fixture.runtime->xefgSwapChainD3D12GetInitializationParameters;
+  fixture.runtime->xefgSwapChainD3D12GetInitializationParameters =
+      +[](xefg_swapchain_handle_t context, xefg_swapchain_d3d12_init_params_t* parameters) {
+        auto& state = static_cast<ResizeFixture*>(handoff::Fixture::active)->observation;
+        const auto result = state.readback(context, parameters);
+        state.result.store(result);
+        state.entered.store(true);
+        state.release.wait(false);
+        backend::WindowStatusDx12 status{};
+        adapter::Query(state.owner, &status);
+        state.reentered.store(true);
+        return result;
+      };
+  const auto cleanup = [&](adapter::Owner*) {
+    release_old();
+    observation.release.store(true);
+    observation.release.notify_all();
+    if (transition.worker.joinable()) transition.worker.join();
+  };
+  const std::unique_ptr<adapter::Owner, decltype(cleanup)> finish(&owner, cleanup);
+  const auto begin = [&] { return adapter::BeginResizeChecked(&owner, true, true); };
+  adapter::StartReplacementLocked(owner, {.interpolations = 1});
+  if (!require(handoff::Await([&] { return old.completion.load() != nullptr; })
+                   && !observation.entered.load() && !transition.ready.load(),
+               "the replacement worker remains in the real old Window::Drain")) return;
+  const auto old_begin = begin();
+  check(old_begin == DXGI_ERROR_WAS_STILL_DRAWING && old.completed_value.load() == 0,
+        "old retirement is immediately busy and leaves the old fence untouched");
+
+  release_old();
+  if (!require(handoff::Await([&] { return observation.entered.load(); })
+                   && observation.result >= 0 && observation.reentered == false
+                   && old.fg_destroys == 1 && old.ll_destroys == 1 && !transition.ready.load()
+                   && physical->CanPresent(timing->presenter),
+               "old Close finished and only the real retained replacement initialization is still active")) return;
+
+  check(adapter::BeginResizeChecked(&owner, true) == DXGI_ERROR_WAS_STILL_DRAWING,
+        "automatic resize retains the worker-busy result");
+  transition.retry_base.image = fixture.backbuffers.front();
+  const auto owed_begin = begin();
+  transition.retry_base = {};
+  check(owed_begin == DXGI_ERROR_WAS_STILL_DRAWING, "an unpaid original retry still prevents waiting and any physical resize");
+
+  ComPtr<ID3D12Resource> retained_native_buffer;
+  if (fail_physical && !require(SUCCEEDED(native_chain->GetBuffer(0, IID_PPV_ARGS(&retained_native_buffer))),
+                                "hold a real native backbuffer to force the physical resize refusal")) return;
+  const auto expected = fail_physical ? DXGI_ERROR_INVALID_CALL : S_OK;
+  const auto extent = fail_physical ? 32u : 40u;
+  std::atomic<HRESULT> begun{E_PENDING};
+  HRESULT resized = E_PENDING;
+  backend::WindowResult ended = backend::WindowResult::FAILED;
+  std::jthread resize([&] {
+    begun.store(begin());
+    if (FAILED(begun.load())) return;
+    resized = adapter::ResizeBuffers(&owner, description.BufferCount, 40, 40, description.Format, description.Flags);
+    ended = adapter::EndResize(&owner, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+  });
+  const auto before = WaitForSingleObject(resize.native_handle(), 100);
+  observation.release.store(true);
+  observation.release.notify_all();
+  const bool returned = WaitForSingleObject(resize.native_handle(), 4000) == WAIT_OBJECT_0;
+  if (!returned) {
+    std::fprintf(stderr, "initialization callback or native Resize failed to return\n");
+    std::fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), 3);
+  }
+  resize.join();
+  DXGI_SWAP_CHAIN_DESC1 readback{};
+  const auto read = native_chain->GetDesc1(&readback);
+  std::printf("old=%#010lx resize-before-init-complete=%#010lx begin=%#010lx physical=%#010lx end=%d size=%ux%u callback=%d\n",
+              static_cast<unsigned long>(old_begin), static_cast<unsigned long>(before),
+              static_cast<unsigned long>(begun.load()), static_cast<unsigned long>(resized), static_cast<int>(ended),
+              readback.Width, readback.Height, observation.reentered.load());
+  check(before == WAIT_TIMEOUT && observation.reentered && begun == S_OK && resized == expected
+            && ended == backend::WindowResult::READY && read == S_OK && readback.Width == extent && readback.Height == extent
+            && physical->Chain() == native_chain && physical->CanPresent(timing->presenter),
+        "explicit host Resize waits for the new initialization without locking out its callback and actually resizes native DXGI");
+}
+
+template <typename Check>
 void RunRetainedQueueTopology(const Check& check) {
   Fixture fixture;
   handoff::Fixture::active = &fixture;
@@ -478,6 +664,8 @@ void Run(const Check& check) {
   RunOwnedSources(check, false);
   RunOwnedSources(check, true, DXGI_ERROR_INVALID_CALL);
   RunOwnedSources(check, true, S_OK);
+  RunResizeDuringReplacementInitialization(check);
+  RunResizeDuringReplacementInitialization(check, true);
   Fixture fixture;
   handoff::Fixture::active = &fixture;
   const DXGI_SWAP_CHAIN_DESC1 description{
