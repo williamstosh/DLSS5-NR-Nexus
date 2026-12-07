@@ -15,6 +15,7 @@ param(
     [switch]$StartNrDisabled,
     [switch]$EnableStreamlineFallback,
     [switch]$SrOnly,
+    [switch]$DisableOptiScalerFg,
     [switch]$CleanEnvironment,
     [switch]$BlockOptionalHudless,
     [ValidateRange(-1,1)][int]$XeFGUiComposition = -1,
@@ -55,6 +56,9 @@ if ($PSBoundParameters.ContainsKey('UpdatePreferencesPath') -and (-not $RestoreI
 }
 if ($UncapGameFps -and (-not $RestoreInstallation -or $InstallOnly)) {
     throw 'UncapGameFps requires a restored test session, not InstallOnly.'
+}
+if ($DisableOptiScalerFg -and (-not $RestoreInstallation -or $InstallOnly)) {
+    throw 'DisableOptiScalerFg requires a restored test session, not InstallOnly.'
 }
 if ($NrEditReuse -ge 0 -and (-not $RestoreInstallation -or $InstallOnly -or $ControlMaskCase -or $SrOnly -or
         $NrPreset -ne 2 -or $NrPasses -ne 1 -or $NrHookPoint -ne 2 -or
@@ -182,52 +186,55 @@ function Get-FgAcceptanceCompanionPlan {
     return $plan
 }
 
-function Get-FgAcceptanceOpenFileHash([IO.FileStream]$Stream) {
+function Get-FgAcceptanceOpenFileHash([IO.Stream]$Stream) {
     $Stream.Position = 0
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Stream))
 }
 
-function Copy-FgAcceptanceCompanionBytes([IO.FileStream]$Source, [IO.FileStream]$Target, [string]$Digest) {
+function Write-FgAcceptanceProtectedFile([IO.Stream]$Source, [IO.FileStream]$Target, [string]$Digest) {
     $Source.Position = 0
     $Target.Position = 0
     $Source.CopyTo($Target)
     $Target.SetLength($Target.Position)
     $Target.Flush($true)
-    if ((Get-FgAcceptanceOpenFileHash $Target) -ne $Digest) { throw 'Temporal companion write verification failed.' }
+    if ((Get-FgAcceptanceOpenFileHash $Target) -ne $Digest) { throw 'Protected fixture write verification failed.' }
 }
 
-function Set-FgAcceptanceCompanionFixture {
-    param($Plan, $Original)
-    if ($null -eq $Plan -or $Plan.reused) { return }
+function Set-FgAcceptanceProtectedFixture([IO.Stream]$Source, $Plan, $Original) {
     if ($Original.path -ne $Plan.installed_path -or $Original.sha256 -ne $Plan.original_sha256) {
-        throw 'Missing original temporal companion backup.'
+        throw 'Missing matching original fixture backup.'
     }
-    $source = $backup = $installed = $null
+    $backup = $installed = $null
     try {
-        $source = [IO.File]::Open($Plan.requested_path, 'Open', 'Read', 'Read')
         $backup = [IO.File]::Open($Original.backup, 'Open', 'Read', 'Read')
         $installed = [IO.File]::Open($Plan.installed_path, 'Open', 'ReadWrite', 'None')
         if ((Get-FgAcceptanceOpenFileHash $source) -ne $Plan.sha256 -or
                 (Get-FgAcceptanceOpenFileHash $installed) -ne $Plan.original_sha256 -or
                 (Get-FgAcceptanceOpenFileHash $backup) -ne $Original.sha256) {
-            throw 'Temporal companion or its backup changed before protected installation.'
+            throw 'Protected fixture or its backup changed before installation.'
         }
         try {
-            Copy-FgAcceptanceCompanionBytes $source $installed $Plan.sha256
+            Write-FgAcceptanceProtectedFile $source $installed $Plan.sha256
         } catch {
             $writeError = $_
             # Keep the destination locked until our own incomplete write has been undone.
-            try { Copy-FgAcceptanceCompanionBytes $backup $installed $Original.sha256 } catch {
-                throw "Temporal companion install failed ($($writeError.Exception.Message)); its rollback failed ($($_.Exception.Message)). Preserve the original D: backup."
+            try { Write-FgAcceptanceProtectedFile $backup $installed $Original.sha256 } catch {
+                throw "Fixture install failed ($($writeError.Exception.Message)); its rollback failed ($($_.Exception.Message)). Preserve the original D: backup."
             }
             throw $writeError
         }
     } finally {
-        foreach ($file in @($installed, $backup, $source)) { if ($file) { $file.Dispose() } }
+        foreach ($file in @($installed, $backup)) { if ($file) { $file.Dispose() } }
     }
 }
 
-function Restore-FgAcceptanceCompanionFixture($Plan, $Original) {
+function Set-FgAcceptanceCompanionFixture($Plan, $Original) {
+    if ($null -eq $Plan -or $Plan.reused) { return }
+    $source = [IO.File]::Open($Plan.requested_path, 'Open', 'Read', 'Read')
+    try { Set-FgAcceptanceProtectedFixture $source $Plan $Original } finally { $source.Dispose() }
+}
+
+function Restore-FgAcceptanceProtectedFixture($Plan, $Original) {
     if (-not (Test-Path -LiteralPath $Original.path -PathType Leaf)) { return $false }
     $installed = $backup = $null
     try {
@@ -237,9 +244,9 @@ function Restore-FgAcceptanceCompanionFixture($Plan, $Original) {
         if ($digest -ne $Plan.sha256) { return $false }
         $backup = [IO.File]::Open($Original.backup, 'Open', 'Read', 'Read')
         if ((Get-FgAcceptanceOpenFileHash $backup) -ne $Original.sha256) {
-            throw 'Original temporal companion backup no longer matches.'
+            throw 'Original protected fixture backup no longer matches.'
         }
-        Copy-FgAcceptanceCompanionBytes $backup $installed $Original.sha256
+        Write-FgAcceptanceProtectedFile $backup $installed $Original.sha256
         return $true
     } finally {
         foreach ($file in @($installed, $backup)) { if ($file) { $file.Dispose() } }
@@ -661,9 +668,10 @@ if ($NrRuntimePath) {
     $taskRuntimePlan = Get-FgAcceptanceRuntimePlan $NrRuntimePath (Join-Path $taskGame 'nvngx_dlssnr.dll')
     if (-not $taskRuntimePlan.reused) { $taskBackupFiles += Join-Path $taskGame 'nvngx_dlssnr.dll' }
 }
-if ($CleanEnvironment -or $XeFGUiComposition -ge 0 -or
+$taskOptiPath = Join-Path $taskGame 'OptiScaler.ini'
+if ($DisableOptiScalerFg -or $CleanEnvironment -or $XeFGUiComposition -ge 0 -or
     ($ControlMaskCase -and $ControlMaskCase -notin @('DepthFar','DepthFarOff'))) {
-    $taskBackupFiles += Join-Path $taskGame 'OptiScaler.ini'
+    $taskBackupFiles += $taskOptiPath
 }
 if ($CleanEnvironment) {
     $taskBackupFiles += Join-Path $taskGame 'ReShadePreset.ini'
@@ -781,6 +789,22 @@ if ($taskUpdatePreferences) {
     if ($LASTEXITCODE -ne 0) { throw 'Update preferences fixture preflight failed before installation.' }
     if ($AddonAbsentControl) { $taskFixtureArguments += '--addon-absent-control' }
 }
+$taskOptiPlan = $null
+if ($DisableOptiScalerFg) {
+    $taskOptiOriginal = $taskOriginal | Where-Object { $_.path -eq $taskOptiPath }
+    $taskOptiBytes = [IO.File]::ReadAllBytes($taskOptiOriginal.backup)
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskOptiBytes)) -ne $taskOptiOriginal.sha256) {
+        throw 'OptiScaler configuration backup hash mismatch'
+    }
+    $taskOptiUtf8 = [Text.UTF8Encoding]::new($false, $true)
+    $taskOptiText = Set-OptiFgDisabled ($taskOptiUtf8.GetString($taskOptiBytes))
+    if ($XeFGUiComposition -ge 0) { $taskOptiText = Set-XeFgUiComposition $taskOptiText ($XeFGUiComposition -eq 1) }
+    $taskOptiBytes = $taskOptiUtf8.GetBytes($taskOptiText)
+    $taskOptiPlan = @{
+        installed_path=$taskOptiPath; original_sha256=$taskOptiOriginal.sha256
+        sha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskOptiBytes))
+    }
+}
 $taskChanged = $false
 try {
     if ($taskCompanionPlan -and -not $taskCompanionPlan.reused) {
@@ -830,19 +854,23 @@ try {
             throw 'Installed NR runtime hash mismatch'
         }
     }
-    if ($ControlMaskCase -and $ControlMaskCase -notin @('DepthFar','DepthFarOff')) {
-        $taskOptiPath = Join-Path $taskGame 'OptiScaler.ini'
-        [IO.File]::WriteAllText($taskOptiPath,
-            (Set-OptiFgDisabled ([IO.File]::ReadAllText($taskOptiPath))),
-            [Text.UTF8Encoding]::new($false))
-        $taskReceipt.test_optiscaler_fg_config_sha256 = (Get-FileHash -LiteralPath $taskOptiPath).Hash
-    }
-    if ($XeFGUiComposition -ge 0) {
-        $taskOptiPath = Join-Path $taskGame 'OptiScaler.ini'
-        [IO.File]::WriteAllText($taskOptiPath,
-            (Set-XeFgUiComposition ([IO.File]::ReadAllText($taskOptiPath)) ($XeFGUiComposition -eq 1)),
-            [Text.UTF8Encoding]::new($false))
-        $taskReceipt.test_xefg_config_sha256 = (Get-FileHash -LiteralPath $taskOptiPath).Hash
+    if ($taskOptiPlan) {
+        $taskOptiStream = [IO.MemoryStream]::new($taskOptiBytes, $false)
+        try { Set-FgAcceptanceProtectedFixture $taskOptiStream $taskOptiPlan $taskOptiOriginal } finally { $taskOptiStream.Dispose() }
+        $taskReceipt.test_optiscaler_fg_config_sha256 = $taskOptiPlan.sha256
+        if ($XeFGUiComposition -ge 0) { $taskReceipt.test_xefg_config_sha256 = $taskOptiPlan.sha256 }
+    } else {
+        if ($ControlMaskCase -and $ControlMaskCase -notin @('DepthFar','DepthFarOff')) {
+            [IO.File]::WriteAllText($taskOptiPath,
+                (Set-OptiFgDisabled ([IO.File]::ReadAllText($taskOptiPath))), [Text.UTF8Encoding]::new($false))
+            $taskReceipt.test_optiscaler_fg_config_sha256 = (Get-FileHash -LiteralPath $taskOptiPath).Hash
+        }
+        if ($XeFGUiComposition -ge 0) {
+            [IO.File]::WriteAllText($taskOptiPath,
+                (Set-XeFgUiComposition ([IO.File]::ReadAllText($taskOptiPath)) ($XeFGUiComposition -eq 1)),
+                [Text.UTF8Encoding]::new($false))
+            $taskReceipt.test_xefg_config_sha256 = (Get-FileHash -LiteralPath $taskOptiPath).Hash
+        }
     }
     $taskConfigText = [IO.File]::ReadAllText($taskConfig)
     if ($IsolateOverlayKey) {
@@ -1037,15 +1065,17 @@ try {
                 $taskReceipt.test_exit_code = 1
             }
         }
-        $taskCompanionRestoreIssue = $null
+        $taskRestoreIssues = @()
         foreach ($taskFile in $taskOriginal) {
-            if ($taskCompanionPlan -and $taskFile.path -eq $taskCompanionPlan.installed_path) {
+            $taskProtectedPlan = @($taskCompanionPlan, $taskOptiPlan) | Where-Object { $_ -and $_.installed_path -eq $taskFile.path }
+            if ($taskProtectedPlan) {
+                $taskName = Split-Path -Leaf $taskFile.path
                 try {
-                    if (-not (Restore-FgAcceptanceCompanionFixture $taskCompanionPlan $taskFile)) {
-                        $taskCompanionRestoreIssue = 'Temporal companion changed outside the test; preserve its original backup and current file.'
+                    if (-not (Restore-FgAcceptanceProtectedFixture $taskProtectedPlan $taskFile)) {
+                        $taskRestoreIssues += "$taskName changed outside the test; preserve its original backup and current file."
                     }
                 } catch {
-                    $taskCompanionRestoreIssue = "Temporal companion restore failed; preserve its original backup: $($_.Exception.Message)"
+                    $taskRestoreIssues += "Restore of $taskName failed; preserve its original backup: $($_.Exception.Message)"
                 }
                 continue
             }
@@ -1063,10 +1093,10 @@ try {
             Move-Item -LiteralPath $taskAddon.disabled_path -Destination $taskAddon.path
             if ((Get-FileHash -LiteralPath $taskAddon.path).Hash -ne $taskAddon.sha256) { throw 'Add-on restoration mismatch' }
         }
-        $taskReceipt.restored = -not $taskCompanionRestoreIssue
-        $taskReceipt.test_changes_restored = -not $taskCompanionRestoreIssue
-        if ($taskCompanionRestoreIssue) {
-            $taskReceipt.restore_pending = $taskCompanionRestoreIssue
+        $taskReceipt.restored = $taskRestoreIssues.Count -eq 0
+        $taskReceipt.test_changes_restored = $taskReceipt.restored
+        if ($taskRestoreIssues.Count) {
+            $taskReceipt.restore_pending = $taskRestoreIssues -join '; '
             $taskReceipt.test_exit_code = 1
         }
         # The user wants each new project build left installed. Restore all

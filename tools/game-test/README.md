@@ -102,7 +102,7 @@ Smoke 必须每轮传 -Save 和当前存档文件名；游戏通过 ListSavedGam
 `spatial_layout=center` 表示中心优先，`regular` 表示未请求空间取样，`path/guides/resource/size/retry` 表示对应回退。
 同一已完成记录带原始时间戳时才给 `gpu_total_us`，否则为 `null`；它是 NR 整链 GPU 时间，不是屏幕帧时间。
 
-候选需要同版本 temporal companion 时，见同一冻结目录的 `nexus-temporal/nexus-temporal.dll`。验收 manifest 可选 `candidate_temporal_companion.sha256`（该文件的 SHA-256）；只允许 `-RestoreInstallation` 且原位置已有该文件。原文件先备份到 D，哈希相同则直接复用。部署及退出恢复在同一个独占文件句柄内分别核验原件、写入和哈希；部署断写时先还原，外部同期变化则保留当前文件和 D 备份。日志收集失败仍会做恢复，并在回执标记失败。未提供此项时沿用已安装版本。
+候选需要同版本 temporal companion 时，见同一冻结目录的 `nexus-temporal/nexus-temporal.dll`。验收 manifest 可选 `candidate_temporal_companion.sha256`（该文件的 SHA-256）；只允许 `-RestoreInstallation` 且原位置已有该文件。原文件先备份到 D，哈希相同则直接复用。部署和退出恢复各自持有独占文件句柄完成原件核验、写入和哈希校验；部署断写时先还原，外部同期变化则保留当前文件和 D 备份。日志收集失败仍会做恢复，并在回执标记失败。未提供此项时沿用已安装版本。
 
 在线更新使用 `Client.online_update(action, ...)` 或 `tools/dev_control.py ... online-update <action> [JSON值]`。`status` 读取更新快照，`check`、`download`、`choose_directory`、`open_directory`、`open_release` 调用玩家面板相同的正式业务入口；`auto_check` 接受布尔 `enabled`，`download_directory` 接受绝对目录 `directory`。命令请求受理与检查／下载完成分开查看，使用 `update.busy`、`check_state`、`download_state`、错误和 `completed_path` 跟踪结果。它不受 NR 开关或画质事务限制，设置由独立帧回调保存到 `[RenoDX.DLSS5.Update]`；DEV 只提供脚本通道，普通构建共用更新功能。
 
@@ -378,6 +378,7 @@ IME 等交互专项可在 `menu` 场景显式传 `-CaptureHoldSeconds 900`，只
 不能与 `-InstallOnly` 合用；新增参数不授权恢复已暂停的无人流程。
 巫师3的 P0 SR 定向可加 `-SrOnly`，在完整备份的游戏配置中临时请求关闭 RR、DLSS FG、
 XeFG 和 FSR FG；保持 HDR／分辨率。退出后完整恢复，日志须另外确认真实源 Feature 与运行路径。
+同场若配置了 OptiScaler，可追加 `-DisableOptiScalerFg` 仅临时关闭其 `[FrameGen] Enabled`，不隔离其他 add-on、设置或文件。这个覆盖必须与 `-RestoreInstallation` 同用；工具在已验证的原文件备份上生成测试设置，退出后核对并恢复。
 `-TelemetrySeconds 1` 可为短场景临时请求逐秒性能／阶段遥测，沿用完整恢复保护；默认不覆盖游戏现有值。
 
 固定场景的 XeFG 编辑复用成本对照可在同一候选下分别使用 `-NrEditReuse 0|1 -StartNrDisabled -XeFgGpuCapture -GpuTimers`，并通过既有 `-ControlMaskGpuSamples/-ControlMaskGpuSeconds/-ControlMaskGpuWarmupSeconds` 限定采样。采集器确认场景后开启 NR，等待 `control-mask-*.json` 的 `xefg_single_backbuffer_service` 终态，再关闭 NR 和退出；有效记录包含原色暂存至最终写回的 GPU 成本、刷新／复用身份及基础帧 Service 入口间隔。后者与 ReShade Present 入口间隔、XeFG SDK 输出帧计数均分别报告，不作为屏幕 scanout 测量。游戏和驱动限帧／同步按本节前置与恢复步骤处理；上述覆盖只允许完整恢复的测试会话，工具参数默认均不启用，测量窗口内不截图。

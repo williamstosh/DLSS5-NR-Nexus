@@ -6,8 +6,8 @@ $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot '../tools/run-fg-acceptance.ps1'), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw $parseErrors[0] }
 foreach ($name in @('Remove-FgAcceptanceBinaryBackups','Get-FgAcceptanceRuntimePlan',
-                    'Get-FgAcceptanceCompanionPlan','Get-FgAcceptanceOpenFileHash','Copy-FgAcceptanceCompanionBytes',
-                    'Set-FgAcceptanceCompanionFixture','Restore-FgAcceptanceCompanionFixture')) {
+                    'Get-FgAcceptanceCompanionPlan','Get-FgAcceptanceOpenFileHash','Write-FgAcceptanceProtectedFile',
+                    'Set-FgAcceptanceProtectedFixture','Set-FgAcceptanceCompanionFixture','Restore-FgAcceptanceProtectedFixture','Set-OptiFgDisabled')) {
     $definition = $ast.Find({param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     }, $true)
@@ -134,9 +134,9 @@ try {
     Assert-BackupTest ($invalid -and [IO.File]::ReadAllText($original) -eq 'synthetic external companion change') 'The fixture replaced a changed original'
     [IO.File]::WriteAllText($original, 'synthetic fixture original')
     & {
-        $copyReal = (Get-Command Copy-FgAcceptanceCompanionBytes -CommandType Function).ScriptBlock
+        $copyReal = (Get-Command Write-FgAcceptanceProtectedFile -CommandType Function).ScriptBlock
         $copyState = @{attempts=0; partial=$false; locked=$false}
-        function Copy-FgAcceptanceCompanionBytes([IO.FileStream]$Source, [IO.FileStream]$Target, [string]$Digest) {
+        function Write-FgAcceptanceProtectedFile([IO.Stream]$Source, [IO.FileStream]$Target, [string]$Digest) {
             $copyState.attempts++
             if ($copyState.attempts -eq 1) {
                 try {
@@ -216,6 +216,44 @@ try {
         $reported.log_collection_errors.Count -eq 1 -and $reported.log_collection_errors[0].file -eq 'ReShade.log' -and
         (Get-FileHash -LiteralPath $original).Hash -eq $plan.original_sha256 -and
         (Get-FileHash -LiteralPath $cfg).Hash -eq $taskOriginal[1].sha256) 'Log read failure skipped protected file restoration'
+
+    $plannedOpti = $ast.Find({param($node)
+        $node -is [Management.Automation.Language.IfStatementAst] -and
+            $node.Extent.Text.StartsWith('if ($DisableOptiScalerFg)') -and $node.Extent.Text.Contains('$taskOptiPlan =')
+    }, $true)
+    $applyOpti = $ast.Find({param($node)
+        $node -is [Management.Automation.Language.IfStatementAst] -and
+            $node.Extent.Text.StartsWith('if ($taskOptiPlan)') -and $node.Extent.Text.Contains('Set-FgAcceptanceProtectedFixture')
+    }, $true)
+    if (-not $plannedOpti -or -not $applyOpti) { throw 'Missing guarded OptiScaler fixture wiring' }
+    $planOptiFg = [scriptblock]::Create($plannedOpti.Extent.Text)
+    $disableOptiFg = [scriptblock]::Create($applyOpti.Extent.Text)
+    $taskOptiPath = Join-Path $oldGame 'OptiScaler.ini'
+    $optiSaved = Join-Path $root 'original-OptiScaler.ini'
+    $optiText = '[FrameGen]', 'Enabled = true', 'Input = Auto', '[DLSS]', 'Quality = 2', '' -join [char]10
+    [IO.File]::WriteAllText($taskOptiPath, $optiText)
+    [IO.File]::WriteAllText($optiSaved, $optiText)
+    $optiOriginal = @{path=$taskOptiPath; backup=$optiSaved; sha256=(Get-FileHash -LiteralPath $optiSaved).Hash}
+    $taskOriginal = @($optiOriginal)
+    $taskOptiPlan = $null
+    $XeFGUiComposition = -1
+    $DisableOptiScalerFg = $false
+    . $planOptiFg
+    . $disableOptiFg
+    Assert-BackupTest ($null -eq $taskOptiPlan -and [IO.File]::ReadAllText($taskOptiPath) -ceq $optiText) 'Omitting the OptiScaler switch changed the game configuration'
+    $DisableOptiScalerFg = $true
+    . $planOptiFg
+    . $disableOptiFg
+    Assert-BackupTest ([IO.File]::ReadAllText($taskOptiPath) -ceq $optiText.Replace('Enabled = true','Enabled = false') -and
+        $taskReceipt.test_optiscaler_fg_config_sha256 -eq (Get-FileHash -LiteralPath $taskOptiPath).Hash) 'Guarded OptiScaler fixture changed unrelated settings or did not verify actual bytes'
+    . $restoreFiles
+    Assert-BackupTest ($taskReceipt.restored -and (Get-FileHash -LiteralPath $taskOptiPath).Hash -eq $optiOriginal.sha256) 'OptiScaler fixture original was not restored'
+    . $disableOptiFg
+    [IO.File]::WriteAllText($taskOptiPath, $optiText + 'external edit')
+    . $restoreFiles
+    Assert-BackupTest (-not $taskReceipt.restored -and $taskReceipt.restore_pending -match 'OptiScaler.ini' -and
+        [IO.File]::ReadAllText($taskOptiPath) -ceq ($optiText + 'external edit')) 'External OptiScaler edit was overwritten'
+    $taskOptiPlan = $null
 
     $taskRun = New-BackupFixture 'failed-test-restored'
     $taskReceiptPath = Join-Path $taskRun 'receipt.json'
