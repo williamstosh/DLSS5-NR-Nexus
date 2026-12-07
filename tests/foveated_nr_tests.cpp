@@ -254,6 +254,57 @@ void CheckGpu(Gpu& gpu, Pipeline& pipe, const Constants& c) {
             << " out_of_bounds=" << outside_history << " visible_edit=" << edited_pixels
             << " feather_pixels=" << feather_pixels << " wrong_motion_view_rejected=" << distinguishes_guide_views << '\n';
 }
+
+void CheckOverlay(Gpu& gpu, Pipeline& pipeline) {
+  constexpr UINT width = 19, height = 15;
+  constexpr UINT work_width = 7, work_height = 5;
+  constexpr DXGI_FORMAT RGBA = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  const auto rgba = [](float value, float alpha) {
+    const auto half = XMConvertFloatToHalf(value);
+    return Rgba{half, half, half, XMConvertFloatToHalf(alpha)};
+  };
+  auto color = gpu.Texture(width, height, RGBA), base = gpu.Texture(width, height, RGBA);
+  auto proxy = gpu.Texture(work_width, work_height, RGBA), neural = gpu.Texture(work_width, work_height, RGBA);
+  auto target = MakeUav(gpu, width, height, RGBA);
+  const auto original = rgba(.25f, .62f), underlay = rgba(.425f, .13f), sentinel = rgba(-1.f, -1.f);
+  const auto original_transfer = Upload(gpu, color, std::vector<Rgba>(width * height, original));
+  const auto lower_transfer = Upload(gpu, base, std::vector<Rgba>(width * height, underlay));
+  const auto proxy_transfer = Upload(gpu, proxy, std::vector<Rgba>(work_width * work_height, rgba(EncodeSdr(.25f), 1.f)));
+  const auto neural_transfer = Upload(gpu, neural, std::vector<Rgba>(work_width * work_height, rgba(EncodeSdr(.65f), 1.f)));
+  auto result = gpu.CreateTextureTransfer(target.Get());
+  const std::vector<Rgba> untouched(width * height, sentinel);
+  gpu.Transition(target.Get(), UAV, D3D12_RESOURCE_STATE_COPY_DEST);
+  gpu.UploadTexture(target.Get(), result, reinterpret_cast<const uint8_t*>(untouched.data()), untouched.size() * sizeof(Rgba), result.row_bytes);
+  gpu.Transition(target.Get(), D3D12_RESOURCE_STATE_COPY_DEST, UAV);
+  const auto x = layout::MakeAxis(.5f, .2f, .1f, 1.f, .10f, .90f), y = layout::MakeAxis(.5f, .2f, .1f, 1.f, .10f, .90f);
+  const Constants c{.color_view = {0, 0, width, height}, .work_size = {work_width, work_height},
+      .feather_uv = {2.f / width, 2.f / height}, .now_x = x, .now_y = y, .prev_x = x, .prev_y = y, .resolve_box = {3, 3, 12, 9}};
+  Binding patch{.inputs = {color, nullptr, nullptr, proxy, neural, base}, .outputs = {target}};
+  patch.Create(gpu);
+  pipeline.Dispatch(gpu, patch, c, true);
+  gpu.Transition(target.Get(), UAV, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  gpu.RecordTextureReadback(target.Get(), result);
+  gpu.Submit();
+  const auto actual = gpu.ReadTexture(result);
+  for (UINT row = 0; row < height; ++row) {
+    for (UINT col = 0; col < width; ++col) {
+      const auto p = ReadPixel<Rgba>(actual, row * width + col);
+      if (col < 3 || col >= 15 || row < 3 || row >= 12) {
+        Check(p == sentinel, "ROI halo is never written into its neighboring pixels");
+        continue;
+      }
+      const auto weight = [](uint32_t edge) {
+        const float t = std::min(1.f, (.5f + edge) / 2.f);
+        return t * t * (3.f - 2.f * t);
+      };
+      const float w = weight(std::min(col - 3, 14 - col)) * weight(std::min(row - 3, 11 - row));
+      const float expected = std::lerp(XMConvertHalfToFloat(underlay[0]), .65f, w);
+      Check(p[3] == original[3] && std::abs(XMConvertHalfToFloat(p[0]) - expected) < .0012f,
+            "ROI blends two edits derived from original RGB, preserving alpha rather than multiplying the low edit");
+    }
+  }
+  std::cout << "PASS warp ROI low-layer blend and halo write extent\n";
+}
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -287,6 +338,7 @@ int wmain(int argc, wchar_t** argv) {
     c.prev_x = layout::MakeAxis(0.36f, 0.16f, 0.1f, 0.5f, 0.04f, 0.73f);
     c.feather_uv = {0.05f, 0.f};
     CheckGpu(gpu, pipe, c);
+    CheckOverlay(gpu, pipe);
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "FAIL " << e.what() << '\n';

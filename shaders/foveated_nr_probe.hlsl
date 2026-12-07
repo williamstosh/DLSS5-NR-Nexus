@@ -14,6 +14,7 @@ cbuffer Layout : register(b0) {
   FoveatedAxis now_y;
   FoveatedAxis prev_x;
   FoveatedAxis prev_y;
+  uint4 resolve_box;
 };
 
 Texture2D<float4> source_color : register(t0);
@@ -21,6 +22,7 @@ Texture2D<float> source_depth : register(t1);
 Texture2D<float2> source_motion : register(t2);
 Texture2D<float4> proxy : register(t3);
 Texture2D<float4> neural : register(t4);
+Texture2D<float4> base_scene : register(t5);
 RWTexture2D<float4> output_color : register(u0);
 RWTexture2D<float> output_depth : register(u1);
 RWTexture2D<float2> output_motion : register(u2);
@@ -88,21 +90,28 @@ void Pack(uint3 id : SV_DispatchThreadID) {
 
 [numthreads(8, 8, 1)]
 void Resolve(uint3 id : SV_DispatchThreadID) {
-  if (any(id.xy >= color_view.zw)) return;
-  const float4 original = source_color.Load(int3(id.xy + color_view.xy, 0));
-  const float2 source_uv = (float2(id.xy) + 0.5f) / float2(color_view.zw);
+  const bool overlay = all(resolve_box.zw != 0);
+  const uint2 write_size = (overlay ? resolve_box.zw : color_view.zw);
+  if (any(id.xy >= write_size)) return;
+  const uint2 dst = id.xy + (overlay ? resolve_box.xy : 0);
+  const float4 original = source_color.Load(int3(dst + color_view.xy, 0));
+  const float3 underlay = (overlay ? base_scene.Load(int3(dst, 0)).rgb : original.rgb);
+  const float2 source_uv = (float2(dst) + 0.5f) / float2(color_view.zw);
   const float2 support_lo = float2(now_x.support_begin, now_y.support_begin);
   const float2 support_hi = float2(now_x.support_end, now_y.support_end);
   const float2 support_distance = min(source_uv - support_lo, support_hi - source_uv);
   if (any(support_distance < 0.0f)) {
-    output_color[id.xy] = original;
+    output_color[dst] = float4(underlay, original.a);
     return;
   }
   const float2 work_uv = ToWork(source_uv);
   const float3 p = DecodeSdr(proxy.SampleLevel(linear_clamp, work_uv, 0.0f).rgb);
   const float3 n = DecodeSdr(neural.SampleLevel(linear_clamp, work_uv, 0.0f).rgb);
-  const float2 ramp = saturate(support_distance / max(feather_uv, 0.000001f));
+  // Halo supplies model context; only the requested, separate core is written.
+  const float2 margin = (overlay ? min(float2(id.xy) + 0.5f, float2(write_size - id.xy) - 0.5f)
+      / float2(color_view.zw) : support_distance);
+  const float2 ramp = saturate(margin / max(feather_uv, 0.000001f));
   const float2 feather = (feather_uv > 0.0f) ? ramp * ramp * (3.0f - 2.0f * ramp) : 1.0f;
   const float3 ratio = max(n, 0.0001f) / max(p, 0.0001f);
-  output_color[id.xy] = float4(original.rgb * lerp(1.0f, ratio, feather.x * feather.y), original.a);
+  output_color[dst] = float4(lerp(underlay, original.rgb * ratio, feather.x * feather.y), original.a);
 }

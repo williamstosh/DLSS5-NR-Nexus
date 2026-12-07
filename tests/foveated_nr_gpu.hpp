@@ -33,8 +33,9 @@ struct Constants {
   layout::FoveatedAxis now_y;
   layout::FoveatedAxis prev_x;
   layout::FoveatedAxis prev_y;
+  std::array<UINT, 4> resolve_box{};
 };
-static_assert(sizeof(Constants) == 208 && offsetof(Constants, now_x) == 80);
+static_assert(sizeof(Constants) == 224 && offsetof(Constants, now_x) == 80 && offsetof(Constants, resolve_box) == 208);
 
 inline ComPtr<ID3D12Resource> MakeUav(Gpu& gpu, UINT width, UINT height, DXGI_FORMAT format) {
   const D3D12_RESOURCE_DESC dimensions{
@@ -55,11 +56,11 @@ inline ComPtr<ID3D12Resource> MakeUav(Gpu& gpu, UINT width, UINT height, DXGI_FO
 }
 
 struct Binding {
-  static constexpr UINT SRV_COUNT = 5;
+  static constexpr UINT SRV_COUNT = 6;
   static constexpr UINT UAV_COUNT = 3;
   static constexpr std::array<DXGI_FORMAT, SRV_COUNT> SRV_NULL_FORMATS{
       DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT,
-      DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
+      DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
   static constexpr std::array<DXGI_FORMAT, UAV_COUNT> UAV_NULL_FORMATS{
       DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT};
 
@@ -170,8 +171,9 @@ struct Pipeline {
     gpu.list->SetPipelineState(pso);
     gpu.list->SetComputeRoot32BitConstants(0, sizeof(Constants) / sizeof(uint32_t), &constants, 0);
     gpu.list->SetComputeRootDescriptorTable(1, selection.table->GetGPUDescriptorHandleForHeapStart());
-    const UINT width = (unpack ? constants.color_view[2] : constants.work_size[0]);
-    const UINT height = (unpack ? constants.color_view[3] : constants.work_size[1]);
+    const bool overlay = constants.resolve_box[2] != 0 && constants.resolve_box[3] != 0;
+    const UINT width = (unpack ? (overlay ? constants.resolve_box[2] : constants.color_view[2]) : constants.work_size[0]);
+    const UINT height = (unpack ? (overlay ? constants.resolve_box[3] : constants.color_view[3]) : constants.work_size[1]);
     gpu.list->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1);
   }
 };
