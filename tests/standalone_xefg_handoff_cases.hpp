@@ -2939,7 +2939,15 @@ inline bool RunManagedDx11ColdCase(sdk::PacingMode mode) {
   void* context = nullptr;
   if (adapter::Create(&create, options, &context, &frontend, nullptr, nullptr, fixture.runtime)
       != backend::WindowResult::READY) return false;
+  ComPtr<ID3D12Fence> base_ready, guides_ready;
   const auto release = [&](void* value) {
+    // Release the input gates before owner destruction drains ingress.
+    if (base_ready != nullptr) {
+      base_ready->Signal(1);
+    }
+    if (guides_ready != nullptr) {
+      guides_ready->Signal(1);
+    }
     fixture.block_old->Signal(1);
     frontend.Reset();
     adapter::TryDestroy(value);
@@ -2983,14 +2991,39 @@ inline bool RunManagedDx11ColdCase(sdk::PacingMode mode) {
       || !owner.window->UsesNexusSoftwareOutput() || FAILED(fixture.generation_queue->Wait(fixture.block_old.Get(), 1))) {
     return false;
   }
+  if (FAILED(fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&base_ready)))
+      || FAILED(fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&guides_ready)))) return false;
+
   const sdk::Frame frame{
       .base = {.texture = fixture.backbuffers.back().Get(), .state = D3D12_RESOURCE_STATE_PRESENT},
-      .source_epoch = 1, .source_sequence = 1, .color_version = 1, .present_id = 1, .enabled = false};
+      .motion = {.texture = fixture.motion_texture.Get()},
+      .depth = {.texture = fixture.depth_texture.Get()},
+      .producer_fence = base_ready.Get(), .producer_value = 1,
+      .source_epoch = 1, .source_sequence = 1, .color_version = 1, .present_id = 1,
+      .camera_valid = false, .enabled = true, .do_not_wait = true,
+      .guides_fence = guides_ready.Get(), .guides_value = 1};
   sdk::Receipt receipt;
-  return owner.window->Prepare(frame, &receipt) == XEFG_SWAPCHAIN_RESULT_SUCCESS
-      && receipt.first_read_fence != nullptr && receipt.first_read_value != 0
-      && Await([&] { return receipt.first_read_fence->GetCompletedValue() >= receipt.first_read_value; })
-      && fixture.block_old->GetCompletedValue() == 0;
+  if (owner.window->Prepare(frame, &receipt) != XEFG_SWAPCHAIN_RESULT_SUCCESS
+      || !receipt.color_read_submitted || receipt.first_read_fence == nullptr || receipt.first_read_value == 0
+      || receipt.first_read_fence == base_ready.Get() || receipt.first_read_fence == guides_ready.Get()
+      || receipt.interpolation_enabled || receipt.resources_tagged) {
+    std::puts("FAIL managed DX11 camera-invalid source must submit a B-only ingress read");
+    return false;
+  }
+  const auto base_read_retired = [&] {
+    const auto completed = receipt.first_read_fence->GetCompletedValue();
+    return completed != UINT64_MAX && completed >= receipt.first_read_value;
+  };
+  if (Await(base_read_retired, std::chrono::milliseconds(75))) {
+    std::puts("FAIL managed DX11 camera-invalid B read retired before its producer");
+    return false;
+  }
+  if (FAILED(base_ready->Signal(1))) return false;
+  if (!Await(base_read_retired)) {
+    std::puts("FAIL managed DX11 camera-invalid B first read did not retire with M/D held");
+    return false;
+  }
+  return guides_ready->GetCompletedValue() == 0 && fixture.block_old->GetCompletedValue() == 0;
 }
 
 inline int Run() {

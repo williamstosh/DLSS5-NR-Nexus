@@ -1335,6 +1335,8 @@ class Window {
     }
     slot.inputs.clear();
     slot.producer_fences.clear();
+    const bool interpolation_eligible = frame.enabled && generation_available_
+                                        && frame.camera_valid && settings_.InterpolationUsable();
     const auto& early = frame.early_guides;
     const auto applied = settings_.status.applied_interpolations;
     const bool staged_guides = presenter != nullptr && max_paced_interpolations_ > 1;
@@ -1343,7 +1345,7 @@ class Window {
         && frame.depth.producer_fence == nullptr && frame.depth.producer_value == 0;
     const bool retain_early = (staged_guides || native_guides) && applied >= 2
         && applied <= compatibility::MAX_INTERPOLATIONS
-        && early != nullptr && frame.enabled && generation_available_ && frame.camera_valid && settings_.InterpolationUsable()
+        && early != nullptr && interpolation_eligible
         && frame.hudless.texture == nullptr && frame.ui.texture == nullptr
         && early->source_epoch == frame.source_epoch && early->source_sequence == frame.source_sequence
         && early->fence != nullptr && early->value != 0
@@ -1354,7 +1356,7 @@ class Window {
     if (!retain_early) frame.early_guides.reset();
     slot.early_guides = frame.early_guides;
     if (ingress_queue_ != nullptr) {
-      if (const auto result = SnapshotInputs(slot, &frame); FAILED(result)) {
+      if (const auto result = SnapshotInputs(slot, &frame, interpolation_eligible); FAILED(result)) {
         return finish(result, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
       }
       if (managed_dx11_bridge_) {
@@ -1453,8 +1455,7 @@ class Window {
       history.regions[region_index++] = {resource->offset.x, resource->offset.y, extent.x, extent.y};
     }
     const bool same_scene = accepted_history_.has_value() && history.SameScene(*accepted_history_);
-    bool interpolate = frame.enabled && generation_available_ && !same_scene
-        && settings_.InterpolationUsable() && frame.camera_valid && finite_constants
+    bool interpolate = interpolation_eligible && !same_scene && finite_constants
         && motion_extent.x != 0 && motion_extent.y != 0
         && motion_extent.x == depth_extent.x && motion_extent.y == depth_extent.y
         && SameDevice(frame.motion.texture) && SameDevice(frame.depth.texture)
@@ -2335,9 +2336,10 @@ class Window {
 
   // Snapshot on the application's queue. The old FG queue owns only these
   // copies, so its retirement cannot extend the application's color/guide reads.
-  HRESULT SnapshotInputs(Slot& slot, Frame* frame) noexcept {
+  HRESULT SnapshotInputs(Slot& slot, Frame* frame, bool interpolation_eligible) noexcept {
     if (const auto result = SealIngress(); FAILED(result)) return result;
-    if (!frame->enabled || !settings_.InterpolationUsable()) {
+    if (!interpolation_eligible) {
+      // A base-only source still needs its own color fence, but does not read the guides.
       frame->motion = {};
       frame->depth = {};
       frame->hudless = {};
