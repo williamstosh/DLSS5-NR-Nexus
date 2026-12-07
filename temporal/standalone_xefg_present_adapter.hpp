@@ -268,13 +268,20 @@ inline bool TryDestroy(void* context) noexcept {
   auto* owner = static_cast<Owner*>(context);
   std::unique_lock lock(owner->mutex);
   owner->deferred.reset();
-  if (owner->handoff != nullptr && owner->handoff->worker.joinable()) {
-    owner->handoff->worker.join();
+  auto* const handoff = owner->handoff.get();
+  const bool has_worker = handoff != nullptr && handoff->worker.joinable();
+  const bool retiring_dx11 = has_worker && handoff->setup.managed_dx11_bridge
+      && !handoff->ready.load(std::memory_order_acquire);
+  // The managed DX11 worker owns the old Window and its fence waits after
+  // handoff. Keep the owner registered for retry while that work is pending.
+  auto result = XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
+  if (!retiring_dx11) {
+    if (has_worker) handoff->worker.join();
+    if (owner->window == nullptr && handoff != nullptr) {
+      owner->window = std::move(handoff->replacement);
+    }
+    result = (owner->window != nullptr ? owner->window->Close() : XEFG_SWAPCHAIN_RESULT_SUCCESS);
   }
-  if (owner->window == nullptr && owner->handoff != nullptr) {
-    owner->window = std::move(owner->handoff->replacement);
-  }
-  const auto result = (owner->window != nullptr ? owner->window->Close() : XEFG_SWAPCHAIN_RESULT_SUCCESS);
   if (result < 0) {
     owner->diagnostics.retirement_result = result;
     const auto failure = owner->options.retirement_failure;
