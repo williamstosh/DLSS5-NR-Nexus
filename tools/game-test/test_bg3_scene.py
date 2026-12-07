@@ -1,4 +1,7 @@
+import contextlib
+import io
 import unittest
+from unittest.mock import patch
 
 import bg3_scene as bg
 
@@ -56,6 +59,19 @@ class Bg3LoadTests(unittest.TestCase):
                                    self.target)
         self.assertFalse(bg.loaded_exact_target(b"\n".join([self.request, self.enter, self.request]),
                                                 self.target))
+
+
+class CliInputTests(unittest.TestCase):
+    def test_unreadable_and_malformed_inputs_exit_2(self):
+        cases = (("read_text", {"side_effect": OSError("cannot read")}, ["menu", "ocr.json", "--state", "main"]),
+                 ("read_text", {"return_value": "["}, ["menu", "ocr.json", "--state", "main"]),
+                 ("open", {"side_effect": OSError("cannot read")}, ["scene", "session.log", "--target-id", "slot"]))
+        for func, effect, argv in cases:
+            with self.subTest(argv=argv, func=func):
+                with patch.object(bg.Path, func, **effect), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as error:
+                        bg.main(argv)
+                self.assertEqual(error.exception.code, 2)
 
 
 if __name__ == "__main__":

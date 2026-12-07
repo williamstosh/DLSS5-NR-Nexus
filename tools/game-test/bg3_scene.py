@@ -85,7 +85,10 @@ def main(argv=None):
     if args.sample == "menu":
         if args.state in ("load", "selected") and not normalize(args.target_title):
             parser.error("--target-title is required when identifying the target save")
-        rows = json.loads(args.ocr.read_text(encoding="utf-8-sig"))
+        try:
+            rows = json.loads(args.ocr.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as err:
+            parser.error(str(err))
         if isinstance(rows, dict):
             rows = rows.get("lines")
         if not isinstance(rows, list):
@@ -102,7 +105,7 @@ def main(argv=None):
             with args.log.open("rb") as stream:
                 stream.seek(args.offset)
                 matched = loaded_exact_target(stream.read(), args.target_id)
-        except ValueError as err:
+        except (OSError, ValueError) as err:
             parser.error(str(err))
         result = {"matched": matched, "scene": "load-level"}
     print(json.dumps(result, ensure_ascii=False))

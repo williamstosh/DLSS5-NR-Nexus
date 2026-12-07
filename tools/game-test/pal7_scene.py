@@ -73,8 +73,11 @@ def main(argv=None):
     if args.image:
         if args.reference is None or args.offset is not None:
             parser.error("--image needs --reference and does not accept --offset")
-        with Image.open(args.image) as seen, Image.open(args.reference) as ref:
-            hit = locate_continue(seen, ref)
+        try:
+            with Image.open(args.image) as seen, Image.open(args.reference) as ref:
+                hit = locate_continue(seen, ref)
+        except (OSError, ValueError) as err:
+            parser.error(str(err))
         result = {"scene": "continue-menu", "matched": hit is not None}
         if hit is not None:
             x, y, scores = hit
@@ -86,7 +89,7 @@ def main(argv=None):
             with args.log.open("rb") as stream:
                 stream.seek(args.offset or 0)
                 confirmed = loaded_save_110(stream.read().decode("utf-8", "replace"))
-        except ValueError as err:
+        except (OSError, ValueError) as err:
             parser.error(str(err))
         result = {"scene": "save-110-map-1001", "matched": confirmed}
     print(json.dumps(result, ensure_ascii=False))

@@ -1,4 +1,7 @@
+import contextlib
+import io
 import unittest
+from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
@@ -55,6 +58,18 @@ class LoadedLogTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pal.loaded_save_110(self.request + ".old\n" + self.loaded)
         self.assertFalse(pal.loaded_save_110("\n".join([self.request, self.loaded, self.request])))
+
+
+class CliInputTests(unittest.TestCase):
+    def test_unreadable_inputs_exit_2(self):
+        cases = ((pal.Image, "open", ["--image", "image.png", "--reference", "ref.png"]),
+                 (pal.Path, "open", ["--log", "session.log"]))
+        for owner, func, argv in cases:
+            with self.subTest(argv=argv):
+                with patch.object(owner, func, side_effect=OSError("cannot read")), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as error:
+                        pal.main(argv)
+                self.assertEqual(error.exception.code, 2)
 
 
 if __name__ == "__main__":

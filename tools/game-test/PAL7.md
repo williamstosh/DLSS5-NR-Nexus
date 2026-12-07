@@ -6,7 +6,7 @@ Run from the repository root with the same Python/Pillow/NumPy environment used 
     python -B tools/game-test/pal7_scene.py --log <isolated-session-log-suffix>
     python -B tools/game-test/pal7_scene.py --log <game-log> --offset <start-byte-of-this-session>
 
-All three commands only read files. They print a JSON receipt and return 0 on a match or 1 when it was not found. The log input must belong to a single session, starting before the save request; an old whole log can contain an unrelated successful load. The result certifies the menu shape or the logged scene, not game process ownership, NR output or the final display path. An input owner can reuse the Python functions without copying the former runner.
+All three commands only read files. They print a JSON receipt and return 0 on a match or 1 when it was not found. Unreadable input or invalid arguments return 2. The log input must belong to a single session, starting before the save request; an old whole log can contain an unrelated successful load. The result certifies the menu shape or the logged scene, not game process ownership, NR output or the final display path. An input owner can reuse the Python functions without copying the former runner.
 
 The menu matcher is specific to the observed 3840×2160 client layout. It checks the Continue glyph and both of its neighbors at the original offsets, with all three scores at least 0.90. Use the actual PAL7 title frame from the successful old pixel flow as reference (recorded reference SHA-256 c8e7bf7cce2ff9efae04a3847cf2794d4be7eb95267a98b3776a3170f2343897), or an independently confirmed frame from the same layout and language. The three scores are shape similarity, not probabilities. No screenshots or saves are checked into Git.
 
