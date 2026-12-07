@@ -356,6 +356,8 @@ inline constexpr const char* kResultTemporal =
     "Temporal stability";
 inline constexpr const char* kTemporalIndependent =
     "Works even when Adjust NR's look is off. Uses the motion already available for this frame.";
+inline constexpr const char* kLookMotionWait =
+    "NR uses the current frame while temporal stability waits for motion.";
 inline constexpr const char* kModelAutoTip =
     "Automatically follows runtime compatibility rules. The identified DLSS NR 310.9.16 selects B; other versions keep their compatible default.";
 inline constexpr const char* kModelATip =

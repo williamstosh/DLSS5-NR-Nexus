@@ -22,6 +22,64 @@ int main() {
   try {
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
     renodx::utils::directx::pD3D12SerializeRootSignature = &D3D12SerializeRootSignature;
+    {
+      namespace look = addon::look;
+      namespace health = addon::health;
+      using Status = look::Status;
+      constexpr uint64_t configuration = 41;
+      constexpr int64_t step = 200'000'000;
+      uint64_t sequence = 0;
+      int64_t now = 1'000'000'000;
+      const auto publish = [&](Status status, bool cut = false, bool accepted = true, uint32_t pass = 0) {
+        look::ColorDelivery delivery;
+        delivery.configuration = configuration;
+        delivery.recorded_ns = now += step;
+        delivery.frame = {.output = {.swapchain = 11, .device = 12, .generation = 1},
+            .source = {.source = 13, .generation = 1, .sequence = ++sequence},
+            .time = {.ticks = now, .clock = 11}, .region = {0, 0, 8, 8}, .discontinuity = cut};
+        delivery.statuses[pass] = status;
+        delivery.Resolve(accepted);
+      };
+      const auto wait = [&] { return look::ReadMotionWait(configuration, now); };
+      const auto warn = [&] {
+        health::Sample sample;
+        sample[health::Signal::kLookMotionLostSeconds] = wait().lost_seconds;
+        for (const auto& row : health::kRows) {
+          if (row.num.signals == health::Bits(health::Signal::kLookMotionLostSeconds)) {
+            return health::Judge(row, {}, sample, true).breach;
+          }
+        }
+        throw std::runtime_error("lost motion warning rule missing");
+      };
+      publish(Status::NATIVE, false, false);
+      for (int i = 0; i < 13; ++i) publish(Status::MISSING);
+      Check(wait().waiting && !warn(), "even a long cold wait stays neutral; rejected color cannot arm the warning");
+      publish(Status::BUILDING);
+      Check(wait().waiting && !warn(), "history seeding stays a normal status");
+      publish(Status::NATIVE);
+      for (int i = 0; i < 10; ++i) publish(Status::MISSING);
+      Check(wait().waiting && !warn(), "short loss after delivered history stays neutral");
+      for (int i = 0; i < 2; ++i) publish(Status::MISSING);
+      Check(wait().waiting && warn(), "sustained loss after real accepted history turns amber");
+      Check(!look::ReadMotionWait(configuration + 1, now).waiting,
+            "a different configuration cannot inherit a warning");
+      publish(Status::MISSING, true);
+      for (int i = 0; i < 13; ++i) publish(Status::MISSING);
+      Check(wait().waiting && !warn(), "a discontinuity disarms the prior warning even without a quick recovery");
+      publish(Status::NATIVE);
+      for (int i = 0; i < 12; ++i) publish(Status::MISSING);
+      Check(warn(), "an actual recovery can arm a later warning");
+      publish(Status::NATIVE);
+      Check(!wait().waiting && !warn(), "a delivered history read clears the warning immediately");
+      publish(Status::MISSING);
+      publish(Status::TERMINAL_X2);
+      Check(!wait().waiting && !warn(), "an intentional x2 suspension does not display a motion wait");
+      publish(Status::MISSING, false, true, 1);
+      Check(wait().waiting && !warn(), "another pass cannot inherit an established motion run");
+      Check(!look::ReadMotionWait(configuration, now + look::kStatusFreshNs + 1).waiting,
+            "an idle output does not keep displaying a wait");
+      look::InvalidateAcceptedStatuses();
+    }
     Gpu gpu;
     constexpr uint32_t size = native::kMotionRingSize;
     constexpr auto srv_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;

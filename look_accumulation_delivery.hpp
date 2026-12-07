@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -46,14 +47,39 @@ struct AcceptedPassReceipt {
 };
 #endif
 
+inline constexpr int64_t kStatusFreshNs = 300'000'000;
+
+inline bool RecentStatus(int64_t recorded_ns, int64_t now_ns) {
+  return recorded_ns > 0 && now_ns >= recorded_ns && now_ns - recorded_ns <= kStatusFreshNs;
+}
+
+struct AcceptedMotionRun {
+  temporal_guides::Frame last_frame;
+  int64_t last_ns = 0;
+  int64_t lost_since_ns = 0;
+  bool established = false;
+
+  void Observe(const temporal_guides::Frame& frame, int64_t recorded_ns, Status status) {
+    // Startup, cuts, and unobserved intervals can look like motion loss. Only a
+    // continuous series after a delivered use of history can start a warning.
+    const bool continues = RecentStatus(last_ns, recorded_ns) && NextAccumulationFrame(last_frame, frame);
+    if (status != Status::MISSING || !continues) {
+      lost_since_ns = 0;
+      established = status == Status::NATIVE || status == Status::AMD || status == Status::NVIDIA;
+    } else if (established && lost_since_ns == 0) {
+      lost_since_ns = recorded_ns;
+    }
+    last_frame = frame;
+    last_ns = recorded_ns;
+  }
+};
+
 struct AcceptedStatus {
   output_framerate::OutputIdentity output;
   uint64_t configuration = 0;
   int64_t recorded_ns = 0;
   PassStatuses passes{};
-#if defined(NR_NEXUS_DEV_CONTROL)
-  std::array<AcceptedPassReceipt, PassStatuses{}.size()> pass_receipts{};
-#endif
+  std::array<AcceptedMotionRun, PassStatuses{}.size()> motion_runs{};
 };
 inline std::mutex accepted_status_mutex;
 inline std::array<AcceptedStatus, 8> accepted_statuses;
@@ -65,33 +91,51 @@ inline void InvalidateAcceptedStatuses() {
   accepted_statuses = {};
 }
 
-inline void PublishAcceptedStatus(const AcceptedStatus& sample, uint64_t generation) {
+inline void PublishAcceptedStatus(const temporal_guides::Frame& frame, uint64_t configuration, int64_t recorded_ns,
+                                  const PassStatuses& statuses, uint64_t generation) {
   std::lock_guard lock(accepted_status_mutex);
   if (generation != status_generation.load(std::memory_order_relaxed)) return;
-  auto allocated = accepted_statuses.begin();
-  for (auto it = accepted_statuses.begin(); it != accepted_statuses.end(); ++it) {
-    if (it->output == sample.output) {
-      if (it->configuration != sample.configuration || it->recorded_ns <= sample.recorded_ns) {
-        // Render and post-SR can publish disjoint pass groups for one output.
-        if (it->configuration != sample.configuration || sample.recorded_ns - it->recorded_ns > 300'000'000) {
-          *it = sample;
-        } else {
-          for (size_t pass = 0; pass < sample.passes.size(); ++pass) {
-            if (sample.passes[pass] != Status::NONE) {
-              it->passes[pass] = sample.passes[pass];
-#if defined(NR_NEXUS_DEV_CONTROL)
-              it->pass_receipts[pass] = sample.pass_receipts[pass];
-#endif
-            }
-          }
-          it->recorded_ns = sample.recorded_ns;
-        }
-      }
-      return;
-    }
-    if (it->recorded_ns < allocated->recorded_ns) allocated = it;
+  auto it = std::ranges::find(accepted_statuses, frame.output, &AcceptedStatus::output);
+  if (it == accepted_statuses.end()) {
+    it = std::ranges::min_element(accepted_statuses, {}, &AcceptedStatus::recorded_ns);
   }
-  *allocated = sample;
+  const bool same_output = it->output == frame.output;
+  if (same_output && (it->recorded_ns > recorded_ns || it->configuration > configuration)) return;
+  const bool same_owner = same_output && it->configuration == configuration;
+  // Render and post-SR can publish disjoint pass groups for one output.
+  if (!same_owner || !RecentStatus(it->recorded_ns, recorded_ns)) {
+    *it = {.output = frame.output, .configuration = configuration};
+  }
+  it->recorded_ns = recorded_ns;
+  for (size_t pass = 0; pass < statuses.size(); ++pass) {
+    const Status status = statuses[pass];
+    if (status == Status::NONE) continue;
+    it->passes[pass] = status;
+    it->motion_runs[pass].Observe(frame, recorded_ns, status);
+  }
+}
+
+struct MotionWaitStatus {
+  bool waiting = false;
+  double lost_seconds = 0.;
+};
+
+inline MotionWaitStatus ReadMotionWait(uint64_t configuration, int64_t now_ns) {
+  std::lock_guard lock(accepted_status_mutex);
+  MotionWaitStatus result;
+  for (const auto& sample : accepted_statuses) {
+    if (!sample.output || sample.configuration != configuration) continue;
+    for (size_t pass = 0; pass < sample.passes.size(); ++pass) {
+      const auto& run = sample.motion_runs[pass];
+      if (!RecentStatus(run.last_ns, now_ns)) continue;
+      const auto status = sample.passes[pass];
+      result.waiting |= status == Status::BUILDING || status == Status::MISSING;
+      if (run.lost_since_ns != 0) {
+        result.lost_seconds = std::max(result.lost_seconds, (run.last_ns - run.lost_since_ns) / 1e9);
+      }
+    }
+  }
+  return result;
 }
 
 inline Status ReadAcceptedStatus(uint32_t pass, uint64_t configuration, int64_t now
@@ -106,8 +150,8 @@ inline Status ReadAcceptedStatus(uint32_t pass, uint64_t configuration, int64_t 
   if (pass >= PassStatuses{}.size()) return Status::NONE;
   const AcceptedStatus* selected = nullptr;
   for (const auto& sample : accepted_statuses) {
-    if (!sample.output || sample.configuration != configuration || sample.recorded_ns <= 0
-        || now < sample.recorded_ns || now - sample.recorded_ns > 300'000'000 || sample.passes[pass] == Status::NONE) continue;
+    if (!sample.output || sample.configuration != configuration || !RecentStatus(sample.motion_runs[pass].last_ns, now)
+        || sample.passes[pass] == Status::NONE) continue;
     if (selected != nullptr && selected->output != sample.output) {
       return Status::NONE;  // this panel has no proven selection between live owners
     }
@@ -116,10 +160,8 @@ inline Status ReadAcceptedStatus(uint32_t pass, uint64_t configuration, int64_t 
   if (selected == nullptr) return Status::NONE;
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (receipt != nullptr) {
-    const auto& selected_pass = selected->pass_receipts[pass];
-    if (selected_pass.recorded_ns <= 0 || now < selected_pass.recorded_ns
-        || now - selected_pass.recorded_ns > 300'000'000) return Status::NONE;
-    *receipt = selected_pass;
+    const auto& run = selected->motion_runs[pass];
+    *receipt = {.frame = run.last_frame, .recorded_ns = run.last_ns};
   }
 #endif
   return selected->passes[pass];
@@ -145,14 +187,7 @@ struct ColorDelivery {
     if (!receipt->Resolve(color_accepted) || !color_accepted
         || !temporal_guides::Known(frame)
         || std::ranges::none_of(statuses, [](Status status) { return status != Status::NONE; })) return;
-    AcceptedStatus accepted{.output = frame.output, .configuration = configuration,
-        .recorded_ns = recorded_ns, .passes = statuses};
-#if defined(NR_NEXUS_DEV_CONTROL)
-    for (size_t pass = 0; pass < statuses.size(); ++pass) {
-      if (statuses[pass] != Status::NONE) accepted.pass_receipts[pass] = {.frame = frame, .recorded_ns = recorded_ns};
-    }
-#endif
-    PublishAcceptedStatus(accepted, ui_generation);
+    PublishAcceptedStatus(frame, configuration, recorded_ns, statuses, ui_generation);
   }
 };
 

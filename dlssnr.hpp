@@ -29344,7 +29344,14 @@ inline int64_t health_notice_shown_ns = 0;  // lifecycle tick only
 inline constexpr int64_t kHealthNoticeNs = 6'000'000'000LL;
 inline constexpr int64_t kHealthNoticeRepeatNs = 300'000'000'000LL;
 
-inline health::Sample CollectHealthSample() {
+inline uint64_t VisibleHealthIssueMask(int64_t now_ns) {
+  const uint64_t mask = health_active_mask.load(std::memory_order_relaxed);
+  if ((mask & health::kLookMotionLossBit) == 0) return mask;
+  const auto wait = look::ReadMotionWait(configuration_generation.load(std::memory_order_relaxed), now_ns);
+  return wait.lost_seconds > health::kLookMotionWarningSeconds ? mask : mask & ~health::kLookMotionLossBit;
+}
+
+inline health::Sample CollectHealthSample(int64_t now_ns = SteadyNowNs()) {
   using health::Signal;
   const auto count = [](const std::atomic_uint64_t& counter) {
     return static_cast<double>(counter.load(std::memory_order_relaxed));
@@ -29362,6 +29369,8 @@ inline health::Sample CollectHealthSample() {
   sample[Signal::kLookStabilized] = count(look_stability_passes);
   sample[Signal::kLookMotionWanted] = count(look_motion_wanted_passes);
   sample[Signal::kLookMotionMissing] = count(look_motion_missing_passes);
+  sample[Signal::kLookMotionLostSeconds] =
+      look::ReadMotionWait(configuration_generation.load(std::memory_order_relaxed), now_ns).lost_seconds;
   sample[Signal::kLookRestarts] = count(look_history_restarts);
   sample[Signal::kWorksetsEvicted] = static_cast<double>(worksets_evicted);
   sample[Signal::kFeedTexture] = count(feed_texture_frames);
@@ -29426,7 +29435,7 @@ inline void TickHealth(int64_t now_ns, bool frame) {
   const bool rates = on_since != 0 && now_ns - on_since >= kHealthWarmupNs;
   health::Event events[health::kRowCount];
   const size_t count =
-      health_ledger.Tick(CollectHealthSample(), now_ns / 1e9, frame, rates, events,
+      health_ledger.Tick(CollectHealthSample(now_ns), now_ns / 1e9, frame, rates, events,
                          std::size(events));
   bool warned = false;
   for (size_t i = 0; i < count; ++i) {
@@ -29652,7 +29661,7 @@ inline ui::CardInputs CollectCardInputs(const NrVerdict& verdict, int64_t now_ns
   in.input_height = last_input_height.load(std::memory_order_relaxed);
   in.output_width = last_output_width.load(std::memory_order_relaxed);
   in.output_height = last_output_height.load(std::memory_order_relaxed);
-  in.issues = health::CountedIssues(health_active_mask.load(std::memory_order_relaxed));
+  in.issues = health::CountedIssues(VisibleHealthIssueMask(now_ns));
   in.nr_gpu_ms = nr_cost_gpu_ms.load(std::memory_order_relaxed);
   in.nr_present_ms = nr_cost_present_ms.load(std::memory_order_relaxed);
   in.frame_ms = nr_cost_frame_ms.load(std::memory_order_relaxed);
@@ -30217,15 +30226,16 @@ inline void OnHudOverlay(reshade::api::effect_runtime* runtime) {
   // surface, it would be.
   const int64_t notice_ns =
       health_notice_until_ns.load(std::memory_order_relaxed) - now_ns;
-  const bool notice = !pill && notice_ns > 0
-                      && hud_enabled.load(std::memory_order_relaxed);
+  const uint8_t notice_row = health_notice_row.load(std::memory_order_relaxed);
+  const bool look_motion_notice = ((uint64_t{1} << notice_row) & health::kLookMotionLossBit) != 0;
+  const bool notice = !pill && notice_ns > 0 && hud_enabled.load(std::memory_order_relaxed)
+      && (!look_motion_notice || (VisibleHealthIssueMask(now_ns) & health::kLookMotionLossBit) != 0);
   if (!profile_notice && !pill && !notice && (toast_ns <= 0 || card.tone != ui::CardTone::kGood)) return;
   // One line per kind and session: the proof the HUD was entered, which no
   // counter of the listener's registration can give.
   static std::atomic_bool logged_pill{false};
   static std::atomic_bool logged_toast{false};
   static std::atomic_bool logged_notice{false};
-  const uint8_t notice_row = health_notice_row.load(std::memory_order_relaxed);
   if (!(pill ? logged_pill : notice ? logged_notice : logged_toast).exchange(true)) {
     Log(reshade::log::level::info,
         std::string("status HUD drawn: ")
@@ -30269,8 +30279,7 @@ inline void OnHudOverlay(reshade::api::effect_runtime* runtime) {
       std::shared_lock feedback_lock(profile_feedback.mutex);
       ImGui::TextWrapped("%s", profile_feedback.message.c_str());
     } else if (notice) {
-      const uint32_t others = health::CountedIssues(
-          health_active_mask.load(std::memory_order_relaxed)) - 1u;
+      const uint32_t others = health::CountedIssues(VisibleHealthIssueMask(now_ns)) - 1u;
       ui::CardHeading({.tone = ui::CardTone::kWarn,
                        .glyph = ui::CardGlyph::kWarning,
                        .title = health::kRows[notice_row].title});
@@ -34471,12 +34480,12 @@ inline void DrawLookAccumulationStatus(const ui::PanelText& text, uint32_t pass)
     case look::Status::AMD: label = "Using AMD optical flow"; break;
     case look::Status::NVIDIA: label = "Using NVIDIA optical flow"; break;
     case look::Status::BUILDING: label = "Building history"; break;
-    case look::Status::MISSING: label = "No motion for this frame"; break;
+    case look::Status::MISSING: label = ui::text::kLookMotionWait; break;
     case look::Status::LOW_GRID_X2: label = "Low-resolution x2 takes priority"; break;
     case look::Status::TERMINAL_X2: label = "x2 edit reuse takes priority"; break;
     default: break;
   }
-  if (label != nullptr) ImGui::TextUnformatted(text.Tr(label));
+  if (label != nullptr) ImGui::TextWrapped("%s", text.Tr(label));
 }
 
 inline void DrawSectionLookResult(const ui::PanelText& text, uint32_t pass = 0, bool heading = true) {
@@ -38329,7 +38338,12 @@ inline void DrawSectionRestoreDefaults(reshade::api::effect_runtime* runtime,
 // order.  Log-tone rows are the log's alone.  Published atomics and the ini
 // list's own lock only: no runtime_mutex from the overlay.
 inline void DrawHealthIssues() {
-  const uint64_t mask = health_active_mask.load(std::memory_order_relaxed);
+  const auto now_ns = SteadyNowNs();
+  const uint64_t mask = VisibleHealthIssueMask(now_ns);
+  if (enabled.load(std::memory_order_relaxed) && (mask & health::kLookMotionLossBit) == 0
+      && look::ReadMotionWait(configuration_generation.load(std::memory_order_relaxed), now_ns).waiting) {
+    ImGui::TextWrapped("%s", ui::Tr(ui::text::kLookMotionWait));
+  }
   for (size_t i = 0; i < health::kRowCount; ++i) {
     const health::Row& row = health::kRows[i];
     if (((mask >> i) & 1u) == 0 || row.tone == health::Tone::kLog) continue;
