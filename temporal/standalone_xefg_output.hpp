@@ -660,6 +660,16 @@ class SwapChain final : public IDXGISwapChain4 {
     return !relay_sources_.empty() && !relay_sources_.front().base.PhysicallyAccepted();
   }
 
+  std::shared_ptr<std::atomic_bool> RetainAcceptedRelayRetry(
+      const standalone_xefg::sdk_direct::RelaySource& source) const noexcept {
+    if (!RequiresRelaySourceOwnership()) return {};
+    auto submission = timing_->physical_->LockSubmission();
+    if (relay_sources_.empty()) return {};
+    const auto& pending = relay_sources_.back();
+    return (pending.source == source && pending.base.delivery == BaseDelivery::PREPARING && pending.base.PhysicallyAccepted()
+        ? pending.base.physical_acceptance : nullptr);
+  }
+
   bool RetainsRelayBase(ID3D12Resource* image) noexcept {
     if (!RequiresRelaySourceOwnership() || image == nullptr) return false;
     auto submission = timing_->physical_->LockSubmission();

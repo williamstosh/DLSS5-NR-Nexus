@@ -1081,6 +1081,13 @@ class Window {
     return (relay->RequiresRelaySourceOwnership() ? relay->HasOwedRelayBase()
                                                   : relay_outputs_.HasPendingOutput(relay->SubmittedSequence()));
   }
+  std::shared_ptr<std::atomic_bool> RetainAcceptedRelayRetry() const noexcept {
+    std::shared_lock lock(mutex_);
+    auto* const relay = RelayPresenter();
+    if (relay == nullptr || !prepared_ || current_.present_result != DXGI_ERROR_WAS_STILL_DRAWING) return {};
+    return relay->RetainAcceptedRelayRetry({
+        .epoch = current_.source_epoch, .sequence = current_.source_sequence, .present_id = current_.present_id});
+  }
   IDXGISwapChain4* OutputControl() const noexcept {
     if (managed_dx11_bridge_ && UsesNativeOutput()) return RelayPresenter();
     return (UsesNativeOutput() ? physical_output_->Chain() : StagedPresenter());

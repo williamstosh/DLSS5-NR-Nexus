@@ -29,6 +29,8 @@ struct ResizeBuffersRouteDx12 {
   HRESULT (*begin)(void*) noexcept = nullptr;
   HRESULT (*resize)(void*, UINT, UINT, UINT, DXGI_FORMAT, UINT) noexcept = nullptr;
 };
+// The managed begin call has kept a physically accepted retry for a failed Resize.
+inline constexpr HRESULT RESIZE_PRESERVES_RETRY = S_FALSE;
 inline constexpr GUID RESIZE_BUFFERS_ROUTE_DXGI{0x59e2d261, 0x867b, 0x48ea, {0x92, 0x9b, 0x10, 0x48, 0x3e, 0xef, 0x28, 0xfa}};
 
 struct OutputChangeRouteDx12 {

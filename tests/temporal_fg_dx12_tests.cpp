@@ -384,6 +384,9 @@ struct ManagedDx11Peer {
   UINT prepared = 0, presents = 0, host_presents = 0, test_calls = 0, disables = 0;
   HRESULT next_resize = S_OK;
   HRESULT next_present = S_OK;
+  bool accept_base_then_busy = false;
+  bool app_ack_pending = false;
+  UINT app_acks = 0;
   backend::WindowFrameDx12 input{};
   ID3D12CommandQueue* read_queue = nullptr;
   ID3D12GraphicsCommandList* read_commands = nullptr;
@@ -562,7 +565,8 @@ int wmain(int count, wchar_t** arguments) {
     const bool managed_latency = gui_mode == L"--dx11-managed-latency";
     const bool managed_first_read = gui_mode == L"--dx11-managed-first-read";
     const bool managed_gui_reader = gui_mode == L"--dx11-managed-gui-reader";
-    const bool managed_dx11 = managed_latency || managed_first_read || managed_gui_reader;
+    const bool managed_resize_retry = gui_mode == L"--dx11-managed-resize-retry";
+    const bool managed_dx11 = managed_latency || managed_first_read || managed_gui_reader || managed_resize_retry;
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
     ComPtr<IDXGIFactory6> factory;
@@ -624,15 +628,18 @@ int wmain(int count, wchar_t** arguments) {
             };
             const backend::standalone_xefg_output::ResizeBuffersRouteDx12 resize{
                 .begin = +[](void* owner) noexcept {
-                  ++static_cast<ManagedDx11Peer*>(owner)->resize_begins;
-                  return S_OK;
+                  auto& peer = *static_cast<ManagedDx11Peer*>(owner);
+                  ++peer.resize_begins;
+                  return peer.app_ack_pending ? backend::standalone_xefg_output::RESIZE_PRESERVES_RETRY : S_OK;
                 },
                 .resize = +[](void* owner, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) noexcept {
                   auto& peer = *static_cast<ManagedDx11Peer*>(owner);
                   ++peer.resizes;
                   const auto result = std::exchange(peer.next_resize, S_OK);
                   if (result != S_OK) return result;
-                  return peer.physical->ResizeBuffers(count, width, height, format, flags);
+                  const auto resized = peer.physical->ResizeBuffers(count, width, height, format, flags);
+                  if (SUCCEEDED(resized)) peer.app_ack_pending = false;
+                  return resized;
                 }};
             if (FAILED(peer.receiver->SetPrivateData(backend::XEFG_APPLICATION_LATENCY_CHAIN_DXGI,
                                                       sizeof(latency_chain), &latency_chain))
@@ -656,6 +663,7 @@ int wmain(int count, wchar_t** arguments) {
           .prepare = +[](void* owner, const backend::WindowFrameDx12* frame, backend::WindowReceiptDx12* receipt) noexcept {
             auto& peer = *static_cast<ManagedDx11Peer*>(owner);
             ++peer.prepared;
+            peer.app_ack_pending = false;
             peer.input = *frame;
             *receipt = {.result = backend::WindowResult::READY, .source_epoch = frame->source_epoch,
                         .source_sequence = frame->source_sequence, .color_version = frame->color_version};
@@ -679,6 +687,15 @@ int wmain(int count, wchar_t** arguments) {
               return S_OK;
             }
             ++peer.presents;
+            if (std::exchange(peer.app_ack_pending, false)) {
+              ++peer.app_acks;
+              return S_OK;
+            }
+            if (std::exchange(peer.accept_base_then_busy, false)) {
+              const auto physical = peer.physical->Present(sync, flags);
+              peer.app_ack_pending = physical == S_OK;
+              return peer.app_ack_pending ? DXGI_ERROR_WAS_STILL_DRAWING : physical;
+            }
             const auto result = std::exchange(peer.next_present, S_OK);
             if (result != S_OK) return result;
             if (peer.host_base) ++peer.host_presents;
@@ -725,6 +742,51 @@ int wmain(int count, wchar_t** arguments) {
                       && SUCCEEDED(device11->CreateRenderTargetView(buffer.Get(), nullptr, &view)), "Managed DX11 application buffer");
           context11->ClearRenderTargetView(view.Get(), color.data());
         };
+
+        if (managed_resize_retry) {
+          constexpr UINT retry_flags = DXGI_PRESENT_DO_NOT_WAIT;
+          render({1.f, 0.f, 0.f, 1.f});
+          peer.accept_base_then_busy = true;
+          require(frontend->Present(0, retry_flags) == DXGI_ERROR_WAS_STILL_DRAWING
+                      && peer.app_ack_pending && peer.prepared == 1 && peer.physical->pending == 1,
+                  "The inner B is physically accepted while the tracked application source is pending");
+          const auto source = peer.input;
+          const auto read_identity = [&] {
+            backend::ApplicationFrameIdentityDxgi identity{};
+            UINT size = sizeof(identity);
+            require(frontend->GetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, &size, &identity) == S_OK,
+                    "Read the tracked frontend application attempt");
+            return identity;
+          };
+          const auto current = read_identity();
+          peer.next_resize = DXGI_ERROR_INVALID_CALL;
+          require(frontend->ResizeBuffers(0, width + 8, height + 8, DXGI_FORMAT_UNKNOWN, flags) == DXGI_ERROR_INVALID_CALL
+                      && peer.resize_begins == 1 && peer.resizes == 1 && peer.app_ack_pending,
+                  "The actual managed resize route fails after its begin preserved the app acknowledgement");
+          const auto retried = frontend->Present(0, retry_flags);
+          std::cout << "DX11_RESIZE_RETRY physical=" << peer.physical->pending << " prepares=" << peer.prepared
+                    << " acks=" << peer.app_acks << " source=" << peer.input.source_sequence << '\n';
+          require(retried == S_OK && peer.prepared == 1 && peer.physical->pending == 1 && peer.app_acks == 1
+                      && peer.input.source_epoch == source.source_epoch && peer.input.source_sequence == source.source_sequence
+                      && read_identity() == backend::ApplicationFrameIdentityDxgi{current.buffer_generation, current.application_attempt + 1},
+                  "A failed resize must acknowledge the same frontend ticket and rotate only once");
+
+          render({0.f, 1.f, 0.f, 1.f});
+          peer.accept_base_then_busy = true;
+          require(frontend->Present(0, retry_flags) == DXGI_ERROR_WAS_STILL_DRAWING && peer.app_ack_pending
+                      && peer.physical->pending == 2, "Second physical B accepted while its application result is pending");
+          require(frontend->ResizeBuffers(0, width + 8, height + 8, DXGI_FORMAT_UNKNOWN, flags) == S_OK
+                      && peer.resize_begins == 2 && peer.resizes == 2 && !peer.app_ack_pending && peer.app_acks == 1,
+                  "Successful Resize retires the old ticket without requiring the application to retry");
+          const auto before_new = peer.prepared;
+          render({0.f, 0.f, 1.f, 1.f});
+          require(frontend->Present(0, 0) == S_OK && peer.prepared == before_new + 1 && peer.app_acks == 1
+                      && peer.input.source_epoch != source.source_epoch && peer.input.source_sequence == 1,
+                  "The next application source belongs to the resized generation");
+          std::cout << "DX11_RESIZE_SUCCESS next_epoch=" << peer.input.source_epoch
+                    << " next_source=" << peer.input.source_sequence << '\n';
+          return;
+        }
 
         if (managed_latency) {
           if (flags == 0) {
@@ -1010,6 +1072,10 @@ int wmain(int count, wchar_t** arguments) {
                 "All three source frames must be admitted once and in sequence");
         std::cout << "DX11_MANAGED_FIRST_READ retry_writer_changed=1 held_producer=1 held_cross_queue_read=1 original_pixel=ff0000ff accepted=3\n";
       };
+      if (managed_resize_retry) {
+        run(0);
+        return 0;
+      }
       if (managed_latency) {
         run(waitable_flag);
         run(0);

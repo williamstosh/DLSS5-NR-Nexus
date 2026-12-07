@@ -129,8 +129,11 @@ struct Handoff {
   bool reload_compatibility = false;
   bool base_active = false;
   bool native_resize = false;
+  bool resize_preserves_retry = false;
   std::optional<sdk::Settings> refused_cold_request;
   xefg_swapchain_result_t cold_refusal = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+
+  bool HasBaseRetry() const noexcept { return retry_base.image != nullptr || retry_base.PhysicallyAccepted(); }
 };
 
 enum class RetirementScope { NONE, SDK_ONLY, WINDOW };
@@ -682,7 +685,7 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
   std::unique_lock lock(owner.mutex);
   if (owner.handoff == nullptr) return false;
   auto& handoff = *owner.handoff;
-  if (handoff.retry_base.image != nullptr) return true;
+  if (handoff.HasBaseRetry()) return true;
   auto requested = settings;
   if (handoff.refused_cold_request.has_value()) {
     const auto& refused = *handoff.refused_cold_request;
@@ -829,7 +832,7 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
   auto& owner = *static_cast<Owner*>(context);
   std::unique_lock lock(owner.mutex);
   if (owner.handoff != nullptr && owner.handoff->base_active) {
-    if (owner.handoff->retry_base.image != nullptr) {
+    if (owner.handoff->HasBaseRetry()) {
       *receipt = owner.receipt;
       return WindowResult::REPEATED;
     }
@@ -934,7 +937,7 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
     const auto present_host_base = [&] {
       auto& handoff = *owner.handoff;
       if ((flags & DXGI_PRESENT_TEST) != 0) return handoff.base->Present(sync, flags);
-      const bool retrying = handoff.retry_base.image != nullptr;
+      const bool retrying = handoff.HasBaseRetry();
       if (retrying && (sync != handoff.retry_base.interval || flags != handoff.retry_base.flags)) {
         CancelPendingLocked(&owner);
         if (receipt != nullptr) *receipt = {};
@@ -1084,6 +1087,7 @@ inline HRESULT BeginResizeChecked(void* context, bool preserve_native = false) n
   std::unique_lock lock(owner.mutex);
   HRESULT failure = S_OK;
   xefg_swapchain_result_t result;
+  bool preserve_retry = false;
   if (owner.handoff != nullptr) {
     auto& handoff = *owner.handoff;
     if (handoff.setup.managed_dx11_bridge && handoff.worker.joinable()
@@ -1107,7 +1111,25 @@ inline HRESULT BeginResizeChecked(void* context, bool preserve_native = false) n
         failure = E_FAIL;
       }
     } else {
+      std::shared_ptr<std::atomic_bool> accepted_retry;
+      if (preserve_native && handoff.setup.managed_dx11_bridge && owner.pending && owner.retry_flags.has_value()) {
+        if (handoff.retry_base.PhysicallyAccepted()) {
+          accepted_retry = handoff.retry_base.physical_acceptance;
+        } else if (owner.window != nullptr) {
+          accepted_retry = owner.window->RetainAcceptedRelayRetry();
+        }
+      }
+      preserve_retry = accepted_retry != nullptr;
       handoff.retry_base = {};
+      if (preserve_retry) {
+        // Only the app acknowledgement survives. Resize may release the old
+        // SDK, slots and images, so no retry retains an old backbuffer.
+        handoff.retry_base = {.source_sequence = owner.receipt.source_sequence,
+                              .physical_acceptance = std::move(accepted_retry),
+                              .interval = owner.retry_interval, .flags = *owner.retry_flags,
+                              .color_version = owner.receipt.color_version};
+        handoff.transition_read_fence = owner.receipt.first_read_fence;
+      }
       if (handoff.worker.joinable()) handoff.worker.join();
       if (owner.window != nullptr) handoff.replacement = std::move(owner.window);
       result = handoff.replacement->Close();
@@ -1121,23 +1143,35 @@ inline HRESULT BeginResizeChecked(void* context, bool preserve_native = false) n
           result = XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
         }
       }
-      if (result < 0) failure = E_FAIL;
+      if (result < 0) {
+        failure = E_FAIL;
+        if (preserve_retry && (result == XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS
+                               || result == XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE)) {
+          failure = DXGI_ERROR_WAS_STILL_DRAWING;
+        } else if (preserve_retry) {
+          handoff.retry_base = {};
+          preserve_retry = false;
+        }
+      }
     }
     handoff.native_resize = native_resize;
+    handoff.resize_preserves_retry = preserve_retry && SUCCEEDED(failure);
   } else {
     result = owner.window->BeginResize(&failure);
   }
   owner.diagnostics.resize_begin_result = result;
   owner.status.sdk_return_code = static_cast<uint32_t>(result);
   owner.status.enabled = false;
-  if (owner.pending || owner.deferred.has_value() || owner.prepare_failure.has_value()) {
-    ++owner.next_present_id;
+  if (!preserve_retry) {
+    if (owner.pending || owner.deferred.has_value() || owner.prepare_failure.has_value()) {
+      ++owner.next_present_id;
+    }
+    owner.pending = false;
+    owner.deferred.reset();
+    owner.prepare_failure.reset();
+    owner.retry_flags.reset();
   }
-  owner.pending = false;
-  owner.deferred.reset();
-  owner.prepare_failure.reset();
-  owner.retry_flags.reset();
-  return failure;
+  return preserve_retry && SUCCEEDED(failure) ? standalone_xefg_output::RESIZE_PRESERVES_RETRY : failure;
 }
 inline HRESULT ResizeBuffers(void* context, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) noexcept {
   if (context == nullptr) return E_INVALIDARG;
@@ -1146,12 +1180,24 @@ inline HRESULT ResizeBuffers(void* context, UINT count, UINT width, UINT height,
   if (owner.handoff == nullptr) return E_NOINTERFACE;
   auto& handoff = *owner.handoff;
   if (handoff.native_resize) return owner.window->ResizeNativeBuffers(handoff.base.Get(), count, width, height, format, flags);
-  return handoff.base->ResizeBuffers(count, width, height, format, flags);
+  const auto result = handoff.base->ResizeBuffers(count, width, height, format, flags);
+  if (SUCCEEDED(result) && handoff.resize_preserves_retry) {
+    CancelPendingLocked(&owner);
+    owner.receipt = {};
+    handoff.resize_preserves_retry = false;
+  }
+  return result;
 }
 inline HRESULT SetColorSpace(void* context, DXGI_COLOR_SPACE_TYPE space) noexcept {
   auto& owner = *static_cast<Owner*>(context);
   std::unique_lock lock(owner.mutex);
   if (owner.window != nullptr && owner.window->UsesNativeOutput()) return owner.window->SetNativeColorSpace(space);
+  if (owner.handoff->resize_preserves_retry) {
+    // A color change uses the same begin route, but ends the app attempt.
+    CancelPendingLocked(&owner);
+    owner.receipt = {};
+    owner.handoff->resize_preserves_retry = false;
+  }
   return owner.handoff->base->SetColorSpace1(space);
 }
 inline void BeginResize(void* context) noexcept {
@@ -1162,6 +1208,7 @@ inline WindowResult EndResize(void* context, DXGI_COLOR_SPACE_TYPE color_space) 
   auto& owner = *static_cast<Owner*>(context);
   std::unique_lock lock(owner.mutex);
   if (owner.handoff != nullptr && owner.handoff->base_active) {
+    owner.handoff->resize_preserves_retry = false;
     auto& setup = owner.handoff->setup;
     if (FAILED(setup.retained_output->RefreshDescription(&setup.description))) return WindowResult::FAILED;
     if (FAILED(owner.handoff->base->SetColorSpace1(color_space))) return WindowResult::FAILED;

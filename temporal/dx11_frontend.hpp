@@ -828,7 +828,7 @@ class Frontend final : public IDXGISwapChain4 {
     begin_resize_failed = FAILED(backend_begin) || FAILED(static_cast<HRESULT>(status.sdk_return_code));
     end_resize_pending = true;
     if (FAILED(backend_begin)) return backend_begin;
-    return begin_resize_failed ? E_FAIL : S_OK;
+    return begin_resize_failed ? E_FAIL : backend_begin;
   }
 
   HRESULT RecoverWindow() {
@@ -1927,6 +1927,7 @@ class Frontend final : public IDXGISwapChain4 {
     display_cadence.ClearAccepted();
     lock.unlock();
     bool managed_resize_started = false;
+    bool resize_preserves_retry = false;
     const auto finish = [&](int*) {
       if (managed_resize_started) {
         RecoverWindow();
@@ -1952,6 +1953,7 @@ class Frontend final : public IDXGISwapChain4 {
       const auto begin = BeginWindowChange(true);
       if (FAILED(begin)) return begin;
       managed_resize_started = true;
+      resize_preserves_retry = begin == standalone_xefg_output::RESIZE_PRESERVES_RETRY;
     } else if (const auto drained = WaitForCopies(); FAILED(drained)) {
       return drained;
     }
@@ -1972,6 +1974,9 @@ class Frontend final : public IDXGISwapChain4 {
       texture.Reset();
       result = sdr_storage->ResizeBuffers(0, description.Width, description.Height, DXGI_FORMAT_UNKNOWN, 0);
       const auto reacquire = sdr_storage->GetBuffer(0, IID_PPV_ARGS(&texture));
+      if (resize_preserves_retry && pending) {
+        pending_source.application_color = texture.Get();
+      }
       if (FAILED(result)) return result;
       if (FAILED(reacquire)) return reacquire;
     }
@@ -1988,7 +1993,7 @@ class Frontend final : public IDXGISwapChain4 {
       result = physical->ResizeBuffers(output.BufferCount, output.Width, output.Height, output.Format, output.Flags);
     }
     lock.lock();
-    ClearApplicationAttempt();
+    if (SUCCEEDED(result) || !resize_preserves_retry) ClearApplicationAttempt();
     if (SUCCEEDED(result)) {
       description = requested;
       physical_description = output;
@@ -2000,10 +2005,11 @@ class Frontend final : public IDXGISwapChain4 {
     } else if (old_color != nullptr) {
       // No application references survived the native probe, but its extent
       // and content still belong to the original physical window on failure.
-      // Keep the accepted base for dirty/scroll; invalidate only the old read.
       CopyUnpredicated(application_buffers[0].texture.Get(), old_color.Get());
-      ++generation;
-      display_cadence.ClearAccepted();
+      if (!resize_preserves_retry) {
+        ++generation;
+        display_cadence.ClearAccepted();
+      }
     }
     if (SUCCEEDED(begin) && frame_latency_bridge) {
       frame_latency_bridge->EndResize(physical.Get(), result == S_OK);

@@ -64,7 +64,7 @@ struct Fixture : handoff::Fixture {
 };
 
 template <typename Check>
-void RunOwnedSources(const Check& check, bool fifth_is_base) {
+void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESULT> resize_result = {}) {
   const auto require = [&](bool passed, const char* message) {
     check(passed, message);
     return passed;
@@ -189,6 +189,10 @@ void RunOwnedSources(const Check& check, bool fifth_is_base) {
           "the same retry may acknowledge its already accepted physical B without a second submit");
   }
 
+  if (resize_result.has_value()) {
+    check(receiver->RetainAcceptedRelayRetry(third) != nullptr && receiver->RetainAcceptedRelayRetry(second) == nullptr,
+          "the live relay preserves only the exactly accepted application retry");
+  }
   const auto unblock = [](ID3D12Fence* fence) { fence->Signal(1); };
   const std::unique_ptr<ID3D12Fence, decltype(unblock)> hold(fixture.block_old.Get(), unblock);
   if (!require(SUCCEEDED(fixture.generation_queue->Wait(hold.get(), 1))
@@ -223,6 +227,78 @@ void RunOwnedSources(const Check& check, bool fifth_is_base) {
   }
   if (!require(transferred && retry.PhysicallyAccepted() == fifth_is_base,
              "handoff transfers the exact physical receipt of the unretired application retry")) return;
+  if (resize_result.has_value()) {
+    if (!require(SUCCEEDED(hold->Signal(1))
+                     && handoff::Await([&] { return fixture.old_progress->GetCompletedValue() == 1; }),
+                 "retire the old producer before the resize experiment")) return;
+    relay.Reset();
+    factory.Reset();
+    fixture.next_sdk_resize = *resize_result;
+    fixture.proxy.Set(13, +[](handoff::cases::Mock::Com* object, UINT count, UINT width, UINT height,
+                               DXGI_FORMAT format, UINT flags) -> HRESULT {
+      auto& fixture = static_cast<Fixture&>(handoff::Fixture::Get(object));
+      ++fixture.physical_resizes;
+      const auto next = std::exchange(fixture.next_sdk_resize, S_OK);
+      if (FAILED(next)) return next;
+      if (count != fixture.backbuffers.size()) return DXGI_ERROR_INVALID_CALL;
+      fixture.physical_desc.Width = width;
+      fixture.physical_desc.Height = height;
+      fixture.physical_desc.Format = format;
+      fixture.physical_desc.Flags = flags;
+      return fixture.AllocateBackbuffers();
+    });
+
+    namespace adapter = handoff::adapter;
+    namespace backend = handoff::backend;
+    adapter::Owner owner;
+    owner.window.reset();
+    owner.handoff = std::make_unique<adapter::Handoff>();
+    auto& state = *owner.handoff;
+    state.setup = {.description = description, .retained_output = physical, .managed_dx11_bridge = true};
+    state.base = host_writer;
+    state.base_active = true;
+    state.replacement = std::make_unique<sdk::Window>();
+    state.retry_base = std::move(retry);
+    owner.pending = true;
+    owner.retry_interval = state.retry_base.interval;
+    owner.retry_flags = state.retry_base.flags;
+    owner.receipt = {.source_epoch = third.epoch, .source_sequence = third.sequence, .color_version = 1};
+
+    const auto before = fixture.presented.load();
+    const auto begin = adapter::BeginResizeChecked(&owner, true);
+    if (!require(SUCCEEDED(begin) && fixture.physical_resizes == 0, "begin a real resize while the acknowledged application retry is pending")) return;
+    const auto actual = adapter::ResizeBuffers(&owner, description.BufferCount, 40, 40, description.Format, description.Flags);
+    const auto end = adapter::EndResize(&owner, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    std::printf("resize begin=0x%08lx physical=0x%08lx calls=%u end=%d\n", static_cast<unsigned long>(begin), static_cast<unsigned long>(actual), fixture.physical_resizes, static_cast<int>(end));
+    if (!require(actual == *resize_result && fixture.physical_resizes == 1
+                     && end == backend::WindowResult::READY
+                     && physical->CanPresent(host_writer) && fixture.creations == 1,
+                 "the physical resize result flows through the real managed owner transaction")) return;
+
+    if (FAILED(actual)) {
+      backend::WindowReceiptDx12 app;
+      const auto result = adapter::Present(&owner, 0, 0, &app);
+      if (!require(SUCCEEDED(fixture.display_queue->Signal(fixture.display_progress.Get(), 3))
+                       && handoff::Await([&] { return fixture.display_progress->GetCompletedValue() == 3; }),
+                   "retire the post-failure retry display work")) return;
+      const bool duplicate = handoff::Await([&] { return fixture.presented.load() > before; }, std::chrono::milliseconds(75));
+      std::printf("failed-resize retry status=0x%08lx, source=%llu, before=%u, after=%u, app=%llu\n",
+                  static_cast<unsigned long>(result), static_cast<unsigned long long>(app.source_sequence),
+                  before, fixture.presented.load(), static_cast<unsigned long long>(owner.status.accepted_app_presents));
+      check(result == S_OK && !duplicate && app.source_epoch == third.epoch && app.source_sequence == third.sequence
+                && owner.status.accepted_app_presents == 1 && owner.status.last_source_sequence == third.sequence && !owner.pending,
+            "failed physical Resize retains the original app acknowledgement and never resubmits its accepted B");
+    } else {
+      const auto prepared = backend::WindowFrameDx12{.source_epoch = third.epoch + 1, .source_sequence = 1, .color_version = 2};
+      backend::WindowReceiptDx12 app;
+      check(!owner.pending && adapter::Prepare(&owner, &prepared, &app) == backend::WindowResult::DISABLED
+                && app.source_epoch == prepared.source_epoch && app.source_sequence == prepared.source_sequence
+                && app.color_version == prepared.color_version && fixture.presented == before,
+            "successful Resize discards the old ticket and permits a fresh source without an application retry");
+    }
+    return;
+  }
+
   const auto before_late = fixture.physical_lookups.load();
   if (fifth_is_base) {
     check(emit(second, Role::BASE, 0, 1) != S_OK && fixture.physical_lookups == before_late,
@@ -389,6 +465,8 @@ void Run(const Check& check) {
   RunRetainedQueueTopology(check);
   RunOwnedSources(check, true);
   RunOwnedSources(check, false);
+  RunOwnedSources(check, true, DXGI_ERROR_INVALID_CALL);
+  RunOwnedSources(check, true, S_OK);
   Fixture fixture;
   handoff::Fixture::active = &fixture;
   const DXGI_SWAP_CHAIN_DESC1 description{
