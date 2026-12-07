@@ -3,7 +3,8 @@
     {
       "id": "native-upscaled-foveated-stage",
       "state": "ready",
-      "intent": ["NRFoveatedEnabled"],
+      "intent": [],
+      "globalIntent": ["NRFoveatedEnabled"],
       "commands": [],
       "producer": "Native DX12 single-pass SDR Upscaled can select a spatial layout inside the current global NR cap.",
       "consumer": "Production input preparation and the Feature 18 call use the compact physical color, motion and depth; the SDR resolve returns the full scene.",

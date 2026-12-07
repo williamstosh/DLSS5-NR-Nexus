@@ -326,6 +326,7 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
         'adaptive-resource-strategies','native-application-frame-count','nr-edit-accumulation')
     $rows = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $settings = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $globalSettings = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $commands = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $sourceSites = @{}
     $pending = @()
@@ -337,6 +338,10 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
         }
         if ($row.state -eq 'pending') { $pending += $row.id }
         foreach ($key in $row.intent) { [void]$settings.Add($key) }
+        foreach ($key in $row['globalIntent']) {
+            if (-not $settings.Add($key)) { throw "Global formal intent is already registered: $key" }
+            [void]$globalSettings.Add($key)
+        }
         foreach ($command in $row.commands) {
             if (-not $commands.Add($command)) { throw "DEV command has duplicate owners: $command" }
         }
@@ -396,6 +401,10 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
     foreach ($directory in $catalog.Keys) {
         $keys = $catalog[$directory]
         foreach ($key in $settings) {
+            if ($directory -ceq 'presets' -and $globalSettings.Contains($key)) {
+                if ($keys -ccontains $key) { throw "Preset registration found for global formal intent: $key" }
+                continue
+            }
             if ($keys -cnotcontains $key) { throw "Missing $directory registration for formal intent: $key" }
         }
         foreach ($key in $manifest.nonGameplaySettings.Keys) {
