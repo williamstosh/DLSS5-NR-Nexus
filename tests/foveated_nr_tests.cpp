@@ -54,6 +54,23 @@ void CheckLayout() {
   }
 }
 
+void CheckGlobalScaleComposition() {
+  const auto uniform = layout::MakeAxis(.5f, .2f, .1f, 1.f);
+  const auto full_layout = layout::MakeAxis(.56f, .15f, .11f, .49f);
+  const auto crop_layout = layout::MakeAxis(.56f, .15f, .11f, 1.f, .21f, .91f);
+  constexpr std::array<uint32_t, 3> global_widths{1715, 1280, 842};
+  for (const auto width : global_widths) {
+    const auto nonuniform = layout::CompactExtent(width, full_layout);
+    const auto crop = layout::CompactExtent(width, crop_layout);
+    Check(layout::CompactExtent(width, uniform) == width, "neutral layout preserves the selected global work grid");
+    Check(nonuniform < width && crop < width, "both active layouts reduce the already selected grid");
+    Check(std::abs(static_cast<float>(nonuniform) / width - full_layout.weighted_extent) < 1.f / width
+          && std::abs(static_cast<float>(crop) / width - .7f) < 1.f / width,
+          "retains center density across fixed sizes and adaptive tiers, to integer rounding");
+  }
+  Check(layout::CompactExtent(0, full_layout) == 0, "space layout must not create work without an active global grid");
+}
+
 template<class Pixel>
 auto Upload(Gpu& gpu, const ComPtr<ID3D12Resource>& texture, const std::vector<Pixel>& pixels) {
   auto transfer = gpu.CreateTextureTransfer(texture.Get());
@@ -311,6 +328,7 @@ int wmain(int argc, wchar_t** argv) {
   if (argc != 2) return 2;
   try {
     CheckLayout();
+    CheckGlobalScaleComposition();
     std::cout << "PASS cpu weighted_density_integral\n";
     Gpu gpu(false);
     Pipeline pipe(gpu, std::filesystem::path(argv[1]));

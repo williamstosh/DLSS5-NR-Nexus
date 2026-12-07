@@ -2,7 +2,9 @@
 #define NR_NEXUS_FOVEATED_NR_MATH_HLSLI
 
 #ifdef __cplusplus
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 namespace renodx::addons::dlss5::foveated_nr {
 using std::abs;
 using std::sqrt;
@@ -87,6 +89,14 @@ inline FoveatedAxis MakeAxis(float focus, float core_half, float shoulder, float
   axis.weighted_begin = IntegrateDensity(support_begin - focus, axis);
   axis.weighted_extent = IntegrateDensity(support_end - focus, axis) - axis.weighted_begin;
   return axis;
+}
+
+// Preserve the global controller's selected density at the center. Integrating
+// the spatial density determines how many of those samples enter the model.
+inline uint32_t CompactExtent(uint32_t global_extent, const FoveatedAxis& axis) {
+  if (global_extent == 0 || !std::isfinite(axis.weighted_extent) || axis.weighted_extent <= 0.f) return global_extent;
+  const double fraction = std::min(1.0, static_cast<double>(axis.weighted_extent));
+  return std::max(1u, static_cast<uint32_t>(std::llround(global_extent * fraction)));
 }
 }  // namespace renodx::addons::dlss5::foveated_nr
 #endif
