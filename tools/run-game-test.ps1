@@ -12,7 +12,8 @@ param(
     [ValidateRange(0,2)][int]$Retries = 0,
     [switch]$Preflight,
     [switch]$ManualImeSession,
-    [switch]$AddonAbsentControl
+    [switch]$AddonAbsentControl,
+    [switch]$LocalOutputMaintenance
 )
 $ErrorActionPreference = 'Stop'
 if ($CaptureHoldSeconds -ne 0 -and ($CaptureHoldSeconds -lt 10 -or $CaptureHoldSeconds -gt 900)) {
@@ -50,5 +51,6 @@ if ($CaptureScript) { $taskArguments += @('--capture-script', $CaptureScript) }
 if ($Preflight) { $taskArguments += '--preflight' }
 if ($ManualImeSession) { $taskArguments += '--manual-ime-session' }
 if ($AddonAbsentControl) { $taskArguments += '--addon-absent-control' }
+if ($LocalOutputMaintenance) { $taskArguments += '--local-output-maintenance' }
 & $Python @taskArguments
 exit $LASTEXITCODE

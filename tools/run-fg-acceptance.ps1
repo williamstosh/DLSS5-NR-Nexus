@@ -781,7 +781,7 @@ if ($taskUpdatePreferences) {
     $taskConfigBackupLock = [IO.File]::Open($taskConfigOriginal.backup, 'Open', 'Read', 'Read')
     $taskFixtureArguments = @('-B', (Join-Path $PSScriptRoot 'game-test/runner.py'), '--target', $TargetPath,
         '--output-root', $OutputRoot, '--scenario', $Scenario, '--capture-hold-seconds', "$CaptureHoldSeconds",
-        '--update-preferences-receipt', $taskReceiptPath)
+        '--update-preferences-receipt', $taskReceiptPath, '--local-output-maintenance')
     if ($Save) { $taskFixtureArguments += @('--save', $Save) }
     if ($CaptureScript) { $taskFixtureArguments += @('--capture-script', $CaptureScript) }
     if ($ManualImeSession) { $taskFixtureArguments += '--manual-ime-session' }
@@ -1021,7 +1021,7 @@ try {
         & $Python @taskFixtureArguments
         $taskReceipt.test_exit_code = $LASTEXITCODE
     } else {
-        & (Join-Path $PSScriptRoot 'run-game-test.ps1') -Python $Python -TargetPath $TargetPath -OutputRoot $OutputRoot -Scenario $Scenario -Save $Save -CaptureHoldSeconds $CaptureHoldSeconds -CaptureScript $CaptureScript -Retries 0 -AddonAbsentControl:$AddonAbsentControl -ManualImeSession:$ManualImeSession
+        & (Join-Path $PSScriptRoot 'run-game-test.ps1') -Python $Python -TargetPath $TargetPath -OutputRoot $OutputRoot -Scenario $Scenario -Save $Save -CaptureHoldSeconds $CaptureHoldSeconds -CaptureScript $CaptureScript -Retries 0 -AddonAbsentControl:$AddonAbsentControl -ManualImeSession:$ManualImeSession -LocalOutputMaintenance:$RestoreInstallation
         $taskReceipt.test_exit_code = $LASTEXITCODE
     }
 } finally {

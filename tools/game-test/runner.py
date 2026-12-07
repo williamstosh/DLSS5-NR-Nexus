@@ -2006,6 +2006,8 @@ def main():
     parser.add_argument('--manual-ime-session', action='store_true')
     parser.add_argument('--save')
     parser.add_argument('--preflight', action='store_true')
+    parser.add_argument('--local-output-maintenance', action='store_true',
+                        help='Only clean this run; shared budget maintenance happens outside protected installation')
     parser.add_argument('--update-preferences-receipt', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--addon-absent-control', action='store_true')
     parser.add_argument('--retries', type=int, choices=range(3), default=0,
@@ -2031,7 +2033,7 @@ def main():
         parser.error('--capture-script requires nonzero capture hold and cannot use --manual-ime-session')
     script = capture_script_path(args.capture_script) if args.capture_script else None
     output_root = local_output_root(args.output_root)
-    if not (args.update_preferences_receipt and args.preflight):
+    if not args.local_output_maintenance and not (args.update_preferences_receipt and args.preflight):
         output_lifecycle.maintain_workspace(ROOT)
     control_backend = 'desktop' if args.manual_ime_session else 'script'
     cfg = resolve_target(args.game, args.platform, args.save, args.addon_absent_control,
@@ -2061,7 +2063,10 @@ def main():
     try:
         return run_trials(cfg, out, args.retries)
     finally:
-        output_lifecycle.maintain_workspace(ROOT)
+        # run_attempt still closes and maintains its own output; do not keep game
+        # files temporarily installed while rewalking unrelated historical runs.
+        if not args.local_output_maintenance:
+            output_lifecycle.maintain_workspace(ROOT)
 
 if __name__ == '__main__':
     if '--worker' in sys.argv:
