@@ -1459,9 +1459,30 @@ class SwapChain final : public IDXGISwapChain4 {
       // copy here never holds the physical writer lock across a fence wait.
       const auto copied = staged_.CopyForSdkRelay(physical_.Get(), output, writer, require_source || nonblocking);
       if (copied != S_OK) return copied == S_FALSE ? DXGI_ERROR_INVALID_CALL : copied;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const bool trace_relay = submitted != nullptr && xefg_stage_timing::Enabled();
+      int64_t present_enter = 0;
+#endif
       const auto result = standalone_xefg::sdk_direct::PresentRelay(this, interval, flags, [&] {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (trace_relay) present_enter = OutputQpc();
+#endif
         return (is_present1 ? physical_->Present1(interval, flags, parameters) : physical_->Present(interval, flags));
       }, require_source);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (trace_relay && present_enter != 0) {
+        TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGRelayPresent", TraceLoggingLevel(5),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Receiver"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(physical_.Get()), "SwapChain"),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(output->DisplayQueue()), "Queue"),
+            TraceLoggingUInt64(submitted->source.epoch, "Epoch"), TraceLoggingUInt64(submitted->source.sequence, "Sequence"),
+            TraceLoggingUInt32(submitted->source.present_id, "PresentId"), TraceLoggingUInt64(submitted->generation, "Generation"),
+            TraceLoggingUInt64(submitted->batch, "Batch"), TraceLoggingUInt32(submitted->position, "Position"),
+            TraceLoggingUInt32(submitted->outputs, "Outputs"), TraceLoggingBool(submitted->role == Role::BASE, "Base"),
+            TraceLoggingUInt64(present_enter, "PresentEnterQpc"), TraceLoggingUInt64(OutputQpc(), "PresentReturnQpc"),
+            TraceLoggingUInt32(flags, "Flags"), TraceLoggingInt32(result, "Result"));
+      }
+#endif
       if (result == S_OK) {
         if (receipt != nullptr) {
           receipt->generation = submitted->generation;

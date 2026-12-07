@@ -1908,6 +1908,20 @@ class Window {
     }
     const auto outputs = current_.sdk_present.framesPresented;
     const bool generated_output = current_.GeneratedOutputWasQueued();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (relay != nullptr && xefg_stage_timing::Enabled()) {
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGRelayStatus", TraceLoggingLevel(5),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(relay), "Receiver"),
+          TraceLoggingUInt64(current_.source_epoch, "Epoch"), TraceLoggingUInt64(current_.source_sequence, "Sequence"),
+          TraceLoggingUInt32(current_.present_id, "PresentId"), TraceLoggingBool(current_.resources_tagged, "Tagged"),
+          TraceLoggingBool(current_.present_status_valid, "StatusValid"),
+          TraceLoggingInt32(current_.present_status_result.value_or(XEFG_SWAPCHAIN_RESULT_WARNING_MISSING_PRESENT_STATUS), "StatusResult"),
+          TraceLoggingBool(current_.sdk_present.isFrameGenEnabled != 0, "Enabled"),
+          TraceLoggingInt32(current_.sdk_present.frameGenResult, "GenerationResult"),
+          TraceLoggingUInt32(applied_interpolations, "Applied"), TraceLoggingUInt32(outputs, "Outputs"),
+          TraceLoggingInt32(current_.present_result, "Result"));
+    }
+#endif
     if (RelayPresenter() != nullptr) {
       relay_outputs_.Observe(current_, applied_interpolations);
     }
