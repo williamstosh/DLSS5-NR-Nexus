@@ -393,6 +393,7 @@ struct ManagedDx11Peer {
   UINT selects = 0, legacy_selects = 0, selected_flags = 0;
   UINT resize_begins = 0, resizes = 0, legacy_resize_begins = 0;
   UINT checked_window_begins = 0, explicit_resize_begins = 0;
+  UINT test_physical_buffer_count = 0, native_resize_count = 0;
   UINT prepared = 0, presents = 0, host_presents = 0, test_calls = 0, disables = 0;
   HRESULT next_resize = S_OK;
   HRESULT next_window_change = S_OK;
@@ -581,7 +582,9 @@ int wmain(int count, wchar_t** arguments) {
     const bool managed_gui_reader = gui_mode == L"--dx11-managed-gui-reader";
     const bool managed_resize_retry = gui_mode == L"--dx11-managed-resize-retry";
     const bool managed_fullscreen_repeat = gui_mode == L"--dx11-managed-fullscreen-repeat";
-    const bool managed_dx11 = managed_latency || managed_first_read || managed_gui_reader || managed_resize_retry || managed_fullscreen_repeat;
+    const bool managed_resize_buffer_count = gui_mode == L"--dx11-managed-resize-buffer-count";
+    const bool managed_dx11 = managed_latency || managed_first_read || managed_gui_reader || managed_resize_retry
+                              || managed_fullscreen_repeat || managed_resize_buffer_count;
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
     ComPtr<IDXGIFactory6> factory;
@@ -616,8 +619,10 @@ int wmain(int count, wchar_t** arguments) {
             ComPtr<IDXGIFactory2> factory;
             ComPtr<IDXGISwapChain1> chain;
             ComPtr<IDXGISwapChain4> native;
+            auto native_description = *info->description;
+            if (peer.test_physical_buffer_count != 0) native_description.BufferCount = peer.test_physical_buffer_count;
             if (FAILED(info->factory->QueryInterface(IID_PPV_ARGS(&factory)))
-                || FAILED(factory->CreateSwapChainForHwnd(info->queue, info->window, info->description, nullptr, nullptr, &chain))
+                || FAILED(factory->CreateSwapChainForHwnd(info->queue, info->window, &native_description, nullptr, nullptr, &chain))
                 || FAILED(chain.As(&native))) return backend::WindowResult::FAILED;
             peer.physical.Attach(new (std::nothrow) Dx11CapacityChain(native.Get()));
             peer.receiver.Attach(new (std::nothrow) Dx11CapacityChain(native.Get(), &peer.receiver_access));
@@ -652,6 +657,7 @@ int wmain(int count, wchar_t** arguments) {
                   ++peer.resizes;
                   const auto result = std::exchange(peer.next_resize, S_OK);
                   if (result != S_OK) return result;
+                  peer.native_resize_count = count;
                   const auto resized = peer.physical->ResizeBuffers(count, width, height, format, flags);
                   if (SUCCEEDED(resized)) peer.app_ack_pending = false;
                   return resized;
@@ -747,14 +753,15 @@ int wmain(int count, wchar_t** arguments) {
         ManagedDx11Peer peer;
         peer.read_gui_in_prepare = managed_gui_reader;
         peer.gui_reader_on_bridge = gui_reader_on_bridge;
-        peer.enable_checked_window_change = managed_fullscreen_repeat;
+        peer.enable_checked_window_change = managed_fullscreen_repeat || managed_resize_buffer_count;
+        if (managed_resize_buffer_count) peer.test_physical_buffer_count = 3;
         const auto destroy_window = [](HWND window) { DestroyWindow(window); };
         const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(destroy_window)> hidden(
             CreateWindowExW(WS_EX_NOACTIVATE, window_class.lpszClassName, L"DX11 managed frontend fixture",
                             WS_POPUP, 0, 0, width, height, nullptr, nullptr, instance, nullptr), destroy_window);
         require(hidden != nullptr, "Managed DX11 hidden test window");
         const DXGI_SWAP_CHAIN_DESC1 description{.Width = width, .Height = height,
-            .Format = (managed_fullscreen_repeat ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM),
+            .Format = (managed_fullscreen_repeat || managed_resize_buffer_count ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM),
             .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2,
             .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
             .AlphaMode = DXGI_ALPHA_MODE_IGNORE, .Flags = flags};
@@ -777,6 +784,35 @@ int wmain(int count, wchar_t** arguments) {
                       && SUCCEEDED(device11->CreateRenderTargetView(buffer.Get(), nullptr, &view)), "Managed DX11 application buffer");
           context11->ClearRenderTargetView(view.Get(), color.data());
         };
+
+        if (managed_resize_buffer_count) {
+          DXGI_SWAP_CHAIN_DESC1 application{}, native{};
+          require(frontend->GetDesc1(&application) == S_OK && peer.physical->GetDesc1(&native) == S_OK
+                      && application.BufferCount == 2 && native.BufferCount == 3 && native.Format == description.Format,
+                  "Cold application descriptor reports two buffers while actual DXGI has three");
+          const auto resize_and_read = [&](UINT requested, UINT expected_logical, UINT expected_physical, UINT extent) {
+            const auto calls = peer.resizes;
+            const auto begin_calls = peer.explicit_resize_begins;
+            const auto result = frontend->ResizeBuffers(requested, extent, height, DXGI_FORMAT_UNKNOWN, flags);
+            const auto app_result = frontend->GetDesc1(&application);
+            const auto native_result = peer.physical->GetDesc1(&native);
+            std::cout << "DX11_RESIZE_BUFFER_COUNT requested=" << requested << " forwarded=" << peer.native_resize_count
+                      << " native=" << native.BufferCount << " logical=" << application.BufferCount
+                      << " hr=" << std::hex << result << std::dec << " width=" << native.Width << '\n';
+            return result == S_OK && peer.explicit_resize_begins == begin_calls + 1 && peer.resizes == calls + 1
+                && peer.native_resize_count == expected_physical
+                && app_result == S_OK && application.BufferCount == expected_logical && application.Width == extent
+                && native_result == S_OK && native.BufferCount == expected_physical && native.Width == extent
+                && native.Format == description.Format;
+          };
+          const bool same_count = resize_and_read(2, 2, 3, width);
+          const bool zero_count = resize_and_read(0, 2, 3, width + 8);
+          const bool explicit_change = resize_and_read(4, 4, 4, width + 8);
+          require(same_count && zero_count && explicit_change,
+                  "Repeat and zero preserve the real three-buffer ring and logical two; a real count change still applies");
+          return;
+        }
+
 
         if (managed_fullscreen_repeat) {
           BOOL fullscreen = TRUE;
