@@ -4,6 +4,8 @@ param(
     [string]$Scene = 'window',
     [string]$CandidateDirectory,
     [string]$ReferenceDirectory,
+    [ValidateSet('auto','controller','keyboard')][string]$InputMode = 'auto',
+    [string]$ControllerPath,
     [string[]]$LaunchArgument,
     [string]$CaptureScript,
     [ValidateRange(0,360)][int]$CaptureSeconds = 0,
@@ -28,6 +30,8 @@ try {
     if ($OutputRoot) { $arguments += @('--output-root', $OutputRoot) }
     if ($CandidateDirectory) { $arguments += @('--candidate-dir', $CandidateDirectory) }
     if ($ReferenceDirectory) { $arguments += @('--reference-dir', $ReferenceDirectory) }
+    $arguments += @('--input-mode', $InputMode)
+    if ($ControllerPath) { $arguments += @('--controller-path', $ControllerPath) }
     foreach ($argument in $LaunchArgument) { $arguments += "--launch-arg=$argument" }
     if ($CaptureScript) { $arguments += @('--capture-script', $CaptureScript) }
     if ($CaptureSeconds) { $arguments += @('--capture-seconds', "$CaptureSeconds") }

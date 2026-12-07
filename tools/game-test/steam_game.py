@@ -16,6 +16,7 @@ import desktop
 import normal_process
 import runner
 import stray_scene
+import virtual_controller
 
 
 PROFILES = {
@@ -183,7 +184,20 @@ class SteamSession(runner.Session):
                 frame.save(self.out / ("navigation-" + stage + ".png"))
                 self.event("stray_navigation", state=stage, scores=result)
 
-            stray_scene.navigate(references, observe, confirm, record, self.cfg["load_timeout"])
+            controller = None
+            try:
+                if self.cfg["navigation_input"] == "controller":
+                    path = Path(self.cfg["controller_path"])
+                    if runner.sha(path) != virtual_controller.VERIFIED_SHA256:
+                        raise RuntimeError("Qualified controller helper changed after preflight")
+                    controller = virtual_controller.BoundController(self.window, path, self.out)
+                    controller.attach()
+                self.event("stray_navigation_input", backend=self.cfg["navigation_input"])
+                action = (lambda: controller.press("A")) if controller else confirm
+                stray_scene.navigate(references, observe, action, record, self.cfg["load_timeout"])
+            finally:
+                if controller:
+                    controller.close()
             self.status["save_load"] = "stray_dead_city_slot_1_visual_match"
             runner.dump(self.out / "scene.json", dict(time=runner.stamp(), scene="dead-city",
                 slot=1, saved_file_sha256=self.cfg["save_sha256"], identity=self.window))
@@ -207,6 +221,25 @@ class SteamSession(runner.Session):
         self.event("steam_exit", method=method)
         if method != "normal_exit_confirmed":
             raise RuntimeError("No normal game exit: " + method)
+
+
+def input_profile(args):
+    local = runner.ROOT / ".local/game-test"
+    helper = args.controller_path or local / "xinput-readback.exe"
+    controller_refs = args.reference_dir or local / "stray-reference-pad"
+    keyboard_refs = args.reference_dir or local / "stray-reference"
+    choose_pad = args.input_mode == "controller" or (
+        args.input_mode == "auto" and (args.controller_path or (helper.is_file() and controller_refs.is_dir())))
+    if not choose_pad:
+        return dict(navigation_input="keyboard", reference_dir=str(keyboard_refs.resolve(strict=True)),
+                    navigation_input_reason=("explicit_keyboard" if args.input_mode == "keyboard"
+                                             else "verified_controller_inputs_not_configured"))
+    helper = helper.resolve(strict=True)
+    if helper.drive.upper() != "D:" or runner.sha(helper) != virtual_controller.VERIFIED_SHA256:
+        raise ValueError("Use the qualified local D: XInput helper")
+    return dict(navigation_input="controller", controller_path=str(helper),
+                navigation_input_reason="qualified_local_helper_and_references_selected",
+                reference_dir=str(controller_refs.resolve(strict=True)))
 
 
 def resolve_target(args):
@@ -247,15 +280,17 @@ def resolve_target(args):
                startup_timeout=65, load_timeout=70, capture_hold_seconds=args.capture_seconds,
                run_timeout=175 + args.capture_seconds)
     if args.scene == "dead-city":
-        reference_dir = (args.reference_dir or runner.ROOT / ".local/game-test/stray-reference").resolve(strict=True)
-        stray_scene.load_references(reference_dir)
+        cfg.update(input_profile(args))
+        if cfg.get("controller_path"):
+            cfg["lock_files"].append(cfg["controller_path"])
+        stray_scene.load_references(cfg["reference_dir"])
         first_slots = [path for path in saves if path.parent.name == "Slot_1"]
         if len(first_slots) != 1:
             raise ValueError("Dead City requires a unique installed Steam Slot 1 save")
         save = first_slots[0]
         if stray_scene.saved_zone(save) != stray_scene.DEAD_CITY:
             raise ValueError("Stray Slot 1 does not point to the supported Dead City scene")
-        cfg.update(reference_dir=str(reference_dir), save_path=str(save), save_sha256=runner.sha(save))
+        cfg.update(save_path=str(save), save_sha256=runner.sha(save))
     if args.capture_script:
         script = runner.capture_script_path(args.capture_script)
         cfg.update(capture_script=str(script), capture_script_sha256=runner.sha(script))
@@ -283,6 +318,8 @@ def main():
     parser.add_argument("--game", required=True, choices=PROFILES)
     parser.add_argument("--scene", default="window")
     parser.add_argument("--reference-dir", type=Path)
+    parser.add_argument("--input-mode", choices=("auto", "controller", "keyboard"), default="auto")
+    parser.add_argument("--controller-path", type=Path)
     parser.add_argument("--launch-arg", action="append", default=[])
     parser.add_argument("--candidate-dir", type=Path, help="Require files to match this installed candidate")
     parser.add_argument("--output-root", type=Path, default=runner.ROOT / "tmp/game-test")
@@ -293,6 +330,10 @@ def main():
     if bool(args.capture_script) != bool(args.capture_seconds) or not (
             args.capture_seconds == 0 or 10 <= args.capture_seconds <= 360):
         parser.error("Provide --capture-script and --capture-seconds (10-360) together")
+    if args.scene != "dead-city" and (args.input_mode != "auto" or args.controller_path):
+        parser.error("Controller options are only used in the Dead City scene")
+    if args.controller_path and args.input_mode == "keyboard":
+        parser.error("--controller-path requires controller or auto input")
     verify_write_scope(args.output_root)
     context = normal_process.require_normal_context()
     if args.preflight:
