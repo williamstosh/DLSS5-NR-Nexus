@@ -293,33 +293,35 @@
   check(!runtime::pass_look_result[0].follow.load() && !runtime::pass_look_result[0].mode.load()
             && has_text("NR temporal stabilization"),
         "temporal stability remains inspectable while result adjustment is off");
-  check(!find("Optical flow accumulation+").disabled,
-        "independent temporal stability remains editable with result shaping off");
+  const auto choose_stability = [&](std::string_view option) {
+    const auto row = text_item("NR temporal stabilization");
+    const auto combo = std::ranges::find_if(items, [](const auto& entry) {
+      return entry.second.label == "##look_accumulation_mode";
+    });
+    const bool dropdown = combo != items.end();
+    if (dropdown) {
+      check(!combo->second.disabled, "independent temporal stability remains editable with result shaping off");
+      click(Item{combo->second});
+    }
+    for (const auto& [id, item] : items) {
+      const bool in_control = (dropdown ? item.window != nullptr && (item.window->Flags & ImGuiWindowFlags_Popup) != 0
+          : item.window == row.window && std::abs(item.rect.GetCenter().y - row.rect.GetCenter().y) < 5.f);
+      if (item.label != option || !in_control) continue;
+      check(!item.disabled, "choice in the temporal stability row remains enabled");
+      click(Item{item});
+      return;
+    }
+    throw std::runtime_error("temporal stability choice missing: " + std::string(option));
+  };
   const auto generation = runtime::configuration_generation.load();
-  click(find("Optical flow accumulation+"));
+  choose_stability("Optical flow accumulation+");
   check(runtime::kLookResult[1].accumulation_mode.Get() == 2.f && runtime::kLookResult[0].accumulation_mode.Get() != 2.f,
         "the temporal stability choice belongs to the selected independent pass");
-  Item stability_off;
-  for (const auto& [id, item] : items) {
-    if (item.label == "Off" && std::abs(item.rect.Min.y - find("Optical flow accumulation+").rect.Min.y) < 1.f) {
-      stability_off = item;
-      break;
-    }
-  }
-  check(stability_off.id != 0, "Off belongs to the single temporal stability row");
-  click(stability_off);
+  choose_stability("Off");
   check(runtime::kLookResult[1].accumulation_mode.Get() == 0.f
             && runtime::configuration_generation.load() == generation && !runtime::pass_look_result[0].mode.load(),
         "independent temporal stability changes neither spatial Look nor the NR configuration generation");
-  Item stability_auto;
-  for (const auto& [id, item] : items) {
-    if (item.label == "Auto" && std::abs(item.rect.Min.y - stability_off.rect.Min.y) < 1.f) {
-      stability_auto = item;
-      break;
-    }
-  }
-  check(stability_auto.id != 0, "Auto is offered on the same temporal stability row");
-  click(stability_auto);
+  choose_stability("Auto");
   using AccumulationMode = renodx::addons::dlss5::look::AccumulationMode;
   check(runtime::kLookResult[1].accumulation_mode.Get() == 3.f
             && runtime::LookSettingsSnapshots(true, false, 1, true)[0].accumulation == AccumulationMode::OFF

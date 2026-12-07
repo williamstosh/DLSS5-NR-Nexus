@@ -254,9 +254,19 @@ void ImGuiTestEngineHook_ItemAdd(ImGuiContext* context, ImGuiID id, const ImRect
   }
   // BeginCombo does not emit ItemInfo in the pinned ImGui version.
   if (context->CurrentWindow != nullptr && !context->CurrentWindow->IDStack.empty()) {
+    const auto* window = context->CurrentWindow;
     for (const char* label : {"##model", "##theme", "##resolution", "##adaptive_levels", "##nr_pages"}) {
-      if (id == context->CurrentWindow->GetID(label)) {
+      if (id == window->GetID(label)) {
         items[id].label = label;
+      }
+    }
+    const auto& scope = window->IDStack;
+    if (scope.Size >= 2 && id == window->GetID("##value")) {
+      for (const auto& keys : renodx::addons::dlss5::look::kAccumulationKeys) {
+        if (scope.back() == ImHashStr(keys.mode, 0, scope[scope.Size - 2])) {
+          items[id].label = "##look_accumulation_mode";
+          break;
+        }
       }
     }
   }
