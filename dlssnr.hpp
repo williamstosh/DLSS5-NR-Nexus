@@ -1204,6 +1204,7 @@ struct BridgeAdaptiveSource {
   ID3D12Resource* output_twin = nullptr;
   uintptr_t game_output = 0;
   uint64_t game_output_generation = 0;
+  const ID3D12Resource* look_bridge_expanded_motion = nullptr;
 };
 static std::atomic_bool bridge_adaptive_experiment{false};
 static std::atomic_uint64_t bridge_adaptive_device_generation{0};
@@ -1320,6 +1321,7 @@ struct PresentTarget {
   // The depth convention of the synthetic texture actually bound by this reader.
   std::optional<bool> synthetic_depth_inverted;
   bool temporal_motion_bound = false;
+  const ID3D12Resource* look_bridge_expanded_motion = nullptr;
   ID3D12Resource* look_bound_motion = nullptr;
   std::array<uint32_t, 2> look_bound_source_size{};
   bool temporal_depth_bound = false;
@@ -11932,6 +11934,7 @@ struct LookChain {
   std::optional<std::array<float, 2>> previous_jitter;
   std::array<uint32_t, 2> motion_source_size{};
   bool motion_is_full_source_uv = false;
+  bool motion_is_bridge_expanded = false;
   ID3D12Resource* motion_resource = nullptr;
   uint32_t stage = 0;
   uint32_t color_role = 0;
@@ -12019,6 +12022,10 @@ inline void DescribeLookSource(
   chain->current_jitter = owner->look_current_jitter;
   chain->previous_jitter = owner->look_previous_jitter;
   chain->motion_resource = frame.motion;
+  const auto* expanded_motion = (present != nullptr ? present->look_bridge_expanded_motion
+      : bridge != nullptr ? bridge->look_bridge_expanded_motion : nullptr);
+  chain->motion_is_bridge_expanded =
+      chain->origin == look::AccumulationMotion::NATIVE && expanded_motion != nullptr && expanded_motion == frame.motion;
 }
 
 inline bool PrepareLookOrder(LookChain* chain, FeatureState* owner, ID3D12Device* device,
@@ -12228,10 +12235,14 @@ inline LookRoute RunLookStage(
     if (!temporal || !chain.gpu_ordered || chain.delivery == nullptr || chain.origin == look::AccumulationMotion::NONE
         || frame.motion == nullptr || frame.motion != chain.motion_resource || (reused_edit && reuse_cache == nullptr)) return;
     const auto motion_desc = frame.motion->GetDesc();
+    // The bridge widens a non-shareable RG32 texture without changing either
+    // component. Compose reads XY; arbitrary four-channel guides stay rejected.
+    const bool xy_format = motion_desc.Format == DXGI_FORMAT_R16G16_FLOAT
+        || motion_desc.Format == DXGI_FORMAT_R32G32_FLOAT
+        || (chain.motion_is_bridge_expanded && motion_desc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT);
     if (motion_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || motion_desc.Width > UINT32_MAX
         || motion_desc.DepthOrArraySize != 1 || motion_desc.SampleDesc.Count != 1
-        || (motion_desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0
-        || (motion_desc.Format != DXGI_FORMAT_R16G16_FLOAT && motion_desc.Format != DXGI_FORMAT_R32G32_FLOAT)) return;
+        || (motion_desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 || !xy_format) return;
     const bool game_raster = chain.origin == look::AccumulationMotion::NATIVE && !chain.motion_is_full_source_uv;
     const look::MotionRaster color_raster = (chain.stage == static_cast<uint32_t>(stage_plan::Stage::RENDER)
         ? look::MotionRaster::JITTERED : look::MotionRaster::UNJITTERED);

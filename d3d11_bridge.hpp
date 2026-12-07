@@ -1991,7 +1991,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         .sr_sequence = (trusted_sr ? ordered_sr->sequence : 0),
         .output_twin = (trusted_sr ? set->output12 : nullptr),
         .game_output = game_output,
-        .game_output_generation = (set->present_source.resource == game_output ? set->present_source.resource_generation : 0)};
+        .game_output_generation = (set->present_source.resource == game_output ? set->present_source.resource_generation : 0),
+        .look_bridge_expanded_motion = (set->motion_convert ? set->motion12 : nullptr)};
     output_framerate::OutputIdentity selected_output;
     fg::xefg::BridgeOffEvidence selected_off;
     adaptive_bridge = trusted_sr && nr_adaptive_enabled.load()
@@ -2491,6 +2492,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           at_present.nr_motion_source = MotionSource::UNAVAILABLE;
           if (!at_present.temporal_motion_bound && present->temporal_native_motion && bound_motion != nullptr) {
             at_present.nr_motion_source = MotionSource::NATIVE;
+            at_present.look_bridge_expanded_motion = bridge_source.look_bridge_expanded_motion;
             at_present.look_native_motion = present->temporal_native_current || !shared_policy_source;
           } else if (estimate_nr && bound_motion != nullptr && bound_motion == slot.temporal_output.motion) {
             at_present.nr_motion_source = (used_motion_source != MotionSource::UNAVAILABLE

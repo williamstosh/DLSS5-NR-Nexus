@@ -2159,6 +2159,108 @@ int main(int argc, char** argv) {
         Check(before_sr(true, true, true).second == per_frame,
             "the next original SR recovers the same ordinary Color delivery after an SR rejection");
         Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeature11Slot<0>(handle)), "Before-SR source releases through its real wrapper");
+
+        // Compare the same real shader and copy-back with and without the
+        // Bridge's lossless two-channel expansion, rather than trusting the UI.
+        namespace accumulation = renodx::addons::dlss5::look;
+        native::hook_point.store(native::kHookUpscaled);
+        native::look_accumulation_ms.store(accumulation::kAccumulationMaxMs);
+        native::edit_reuse_enabled.store(false);
+        constexpr std::array<float, 2> motion_xy{2.5f, -1.25f};
+        constexpr std::array<float, 4> foreign_rgba{motion_xy[0], motion_xy[1], 64.f, -17.f};
+        for (size_t pixel = 0; pixel < width * height; ++pixel) {
+          std::copy(motion_xy.begin(), motion_xy.end(), motion_pixels.begin() + pixel * motion_xy.size());
+          // A constant original guide isolates true coverage and motion from
+          // a photometric rejection. Keep the nonuniform original alpha.
+          output_pixels[pixel * 4] = 0x3600;
+        }
+        context->UpdateSubresource(motion.Get(), 0, nullptr, motion_pixels.data(), width * 8, 0);
+        const std::vector<std::array<float, 4>> foreign_pixels(width * height, foreign_rgba);
+        const auto foreign_guide = make_texture(width, height, DXGI_FORMAT_R32G32B32A32_FLOAT,
+            D3D11_BIND_SHADER_RESOURCE, foreign_pixels.data(), width * 16);
+        const auto seed_model = *model_rgba;
+        auto current_model = seed_model;
+        current_model[0] = DirectX::PackedVector::XMConvertFloatToHalf(.81f);
+        const auto observe_motion = [&](uintptr_t source, ID3D11Texture2D* guide,
+                                        bool expanded, bool accumulate) {
+          native::look_accumulation_mode.store(accumulate ? 1 : 0);
+          setup_parameters(true);
+          parameters.Set(NVSDK_NGX_Parameter_MotionVectors, static_cast<ID3D11Resource*>(guide));
+          source_create_result = reinterpret_cast<NVSDK_NGX_Handle*>(source);
+          Check(NVSDK_NGX_SUCCEED(native::HookedCreateFeature11Slot<0>(
+                    context.Get(), native::kFeatureDlss, &parameters, &handle)) && handle == source_create_result,
+              "fresh production SR owner for each motion-format arm");
+          *model_rgba = seed_model;
+          const auto calls_before_seed = model_calls;
+          for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 8
+                   && model_calls == calls_before_seed; ++attempt) {
+            frame();
+          }
+          const auto& set = native::bridge_sets.at(handle)[0];
+          Check(set.motion_convert == expanded && set.motion12 != nullptr
+                    && set.motion12->GetDesc().Format == DXGI_FORMAT_R32G32B32A32_FLOAT,
+              "the expanded and ordinary four-channel textures both reach the real Bridge");
+          Check(model_calls == calls_before_seed + 1, "test source seeds with one real GPU NR dispatch");
+          auto& feature = native::features.at(handle);
+          auto& history = feature.slots[0].look_history.state;
+          const auto seed_sequence = feature.sr_sequence;
+          const auto seed = consume_output();
+          const bool accepted = expanded && accumulate;
+          const auto resolve_history = [&](uint64_t sequence, bool reads_prior) {
+            if (accepted) {
+              Check(history.pending && history.pending->candidate.read_prior == reads_prior
+                        && history.pending->receipt->verdict.load() == accumulation::ColorAcceptance::ACCEPTED,
+                  "Bridge widening has a real pending history write from the accepted color tail");
+            } else {
+              Check(!history.pending, "Off and ordinary RGBA do not record a history write");
+            }
+            history.Poll();
+            Check(accepted ? (history.timeline.published != 0
+                                && history.timeline.spatial.source.sequence == sequence
+                                && history.timeline.observation.source.sequence == sequence
+                                && history.accepted_motion == accumulation::AccumulationMotion::NATIVE)
+                           : history.timeline.published == 0,
+                "only trusted, expanded XY advances both clocks after copy-back");
+          };
+          resolve_history(seed_sequence, false);
+          *model_rgba = current_model;
+          frame();
+          const auto pixels = consume_output();
+          const auto submitted = native::bridge_submitted_value.load();
+          Check(model_calls == calls_before_seed + 2 && model_observations.back().reset == 0
+                    && feature.sr_sequence == seed_sequence + 1 && submitted == set.last_value
+                    && native::bridge.fence_done12->GetCompletedValue() >= submitted && pixels != seed,
+              "the next real submission changes the observed edit and delivers without model reset");
+          resolve_history(seed_sequence + 1, true);
+          if (expanded) {
+            const auto packed = Read12(set.motion12, 16);
+            constexpr std::array<float, 4> packed_xy{motion_xy[0], motion_xy[1], 0.f, 0.f};
+            for (size_t offset = 0; offset < packed.size(); offset += 16) {
+              Check(std::memcmp(packed.data() + offset, packed_xy.data(), 16) == 0,
+                  "real Bridge expansion preserves each moving XY pair bit for bit");
+            }
+          }
+          Check(Read11(set.output11, 8) == pixels, "real D3D11 game consumer sees the final Bridge output");
+          Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeature11Slot<0>(handle)),
+              "release the real Bridge motion-format owner");
+          return pixels;
+        };
+        const auto current = observe_motion(0xD513, motion.Get(), true, false);
+        const auto foreign = observe_motion(0xD514, foreign_guide.Get(), false, true);
+        const auto accumulated = observe_motion(0xD515, motion.Get(), true, true);
+        Check(foreign == current, "unmarked RGBA with identical XY preserves the exact current edit");
+        const auto same_pixel = [&](uint32_t x, uint32_t y) {
+          const size_t offset = (size_t{y} * width + x) * 8;
+          return std::memcmp(accumulated.data() + offset, current.data() + offset, 8) == 0;
+        };
+        Check(!same_pixel(width / 2, height / 2), "an in-bounds moving pixel accumulates the prior edit");
+        Check(same_pixel(width - 1, height / 2) && same_pixel(width / 2, 0),
+            "both out-of-bounds XY edges keep exact current RGBA");
+        for (size_t alpha = 6; alpha < accumulated.size(); alpha += 8) {
+          Check(std::memcmp(accumulated.data() + alpha, current.data() + alpha, 2) == 0,
+              "lossless Bridge temporal accumulation preserves original alpha");
+        }
+        std::cout << "PASS Bridge expanded RG32 history seed/reproject/consumer, exact XY, unmarked RGBA current-only\n";
       }
       native::ReleaseBridge();
       check_debug_messages();
