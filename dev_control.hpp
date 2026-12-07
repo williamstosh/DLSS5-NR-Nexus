@@ -15,6 +15,7 @@ inline bool Allowed(std::string_view key) {
       "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
       kSetMissingDepthPolicy.key, kSetAmdFlowRefinement.key, kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
       "NRAdaptiveEnabled", "NRAdaptiveTargetFPS", "NRAdaptiveMinScale", "NRAdaptiveLevelCount", "NRAdaptiveLimitedResidency",
+      kSetFoveatedEnabled.key, kSetLookUpsample.key,
       presets::ADAPTIVE_RESOURCE_STRATEGY_KEY,
       kSetLookAccumulationMode.key, kSetLookAccumulationMs.key, kSetLookAccumulationPreSR.key,
       "NRControlMaskEnabled",
@@ -34,7 +35,8 @@ inline bool Allowed(std::string_view key) {
 
 inline bool IsReceiptOnlySetting(std::string_view key) noexcept {
   if (key == kSetMissingDepthPolicy.key || key == kSetAmdFlowRefinement.key
-      || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key) return true;
+      || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key
+      || key == kSetFoveatedEnabled.key || key == kSetLookUpsample.key) return true;
   // A mode switch reports its applied value without expanding every FG
   // trace status and its cached receipt with all four passes' settings.
   if (key.starts_with("NRPass") && key.size() > 7 && key.substr(7) == "LookFollowPass1") return true;
@@ -63,7 +65,7 @@ inline Json ProcessIdentityState() {
       {"process_created", process_known ? Json(std::to_string((uint64_t{created.dwHighDateTime} << 32) | created.dwLowDateTime)) : Json(nullptr)}};
 }
 
-inline Json Snapshot() {
+inline Json Snapshot(bool include_spatial = false) {
   auto state = ProcessIdentityState();
   state.update({{"version", kAddonVersion}, {"available", false}, {"reason", "runtime_busy"}});
   const auto roi = screenshot::GetInlineRestoreStatus();
@@ -139,13 +141,36 @@ inline Json Snapshot() {
       Json completed_passes = Json::array();
       for (const auto& pass : latest->passes) {
         if (pass.id >= kMaxNrPasses || pass.state != gpu_timers::SampleState::VALID) continue;
-        completed_passes.push_back({{"pass", pass.id + 1}, {"width", pass.width}, {"height", pass.height},
+        Json observed_pass{{"pass", pass.id + 1}, {"width", pass.width}, {"height", pass.height},
             {"model_request", pass.model}, {"internal_model", nullptr},
-            {"look_us", pass.look_measured ? Json(pass.look_us) : Json(nullptr)}, {"resolve_us", pass.resolve_us}});
+            {"look_us", pass.look_measured ? Json(pass.look_us) : Json(nullptr)}, {"resolve_us", pass.resolve_us}};
+        if (include_spatial) {
+          const char* layout = "regular";
+          using gpu_timers::SpatialLayout;
+          switch (pass.spatial.layout) {
+            case SpatialLayout::CENTER: layout = "center"; break;
+            case SpatialLayout::PATH: layout = "path"; break;
+            case SpatialLayout::GUIDES: layout = "guides"; break;
+            case SpatialLayout::RESOURCE: layout = "resource"; break;
+            case SpatialLayout::SIZE: layout = "size"; break;
+            case SpatialLayout::RETRY: layout = "retry"; break;
+            case SpatialLayout::NOT_REQUESTED: break;
+          }
+          observed_pass["spatial_layout"] = layout;
+          observed_pass["global_work_size"] = (pass.spatial.global_width != 0 && pass.spatial.global_height != 0
+              ? Json::array({pass.spatial.global_width, pass.spatial.global_height}) : Json(nullptr));
+        }
+        completed_passes.push_back(std::move(observed_pass));
       }
       completion = {{"current", true}, {"sequence", latest->sequence}, {"recorded_ns", latest->recorded_ns},
           {"completed_ns", latest->measured_ns}, {"width", latest->width}, {"height", latest->height},
           {"passes", std::move(completed_passes)}};
+      if (include_spatial) {
+        // Only a raw timing from this exact completed recording belongs to this receipt.
+        const auto& raw = gpu_timers::completed_stats[index];
+        const bool timed = raw.sequence == latest->sequence && raw.recorded_ns == latest->recorded_ns && raw.total_us != 0;
+        completion["gpu_total_us"] = (timed ? Json(raw.total_us) : Json(nullptr));
+      }
     }
     stages.push_back({{"stage", stage_plan::Name(static_cast<stage_plan::Stage>(index))},
         {"groups", stats.groups}, {"evaluates", stats.evaluates}, {"accepted", stats.accepted},
@@ -824,7 +849,13 @@ inline Json Execute(const Json& request) {
         {"state", ProcessIdentityState()}};
   }
   if (*operation == "status" || (fg_observation_action == "status" && request.size() == 3)) {
-    auto state = Snapshot();
+    const auto spatial = request.find("spatial");
+    if (*operation == "status" && spatial != request.end() && !spatial->is_boolean()) {
+      return {{"id", *id}, {"ok", false}, {"status", "rejected"}, {"reason", "invalid_spatial_status"},
+          {"state", ProcessIdentityState()}};
+    }
+    const bool include_spatial = (*operation == "status" && spatial != request.end() && spatial->get<bool>());
+    auto state = Snapshot(include_spatial);
     Json response{{"id", *id}, {"ok", true}, {"status", "observed"}, {"state", state},
         {"identity", state.value("identity", Json(nullptr))},
         {"receipt", request.contains("query_id") && last_request.is_object()
@@ -1265,8 +1296,10 @@ inline Json Execute(const Json& request) {
   response["requested"] = (resource_strategy_command ? Json{{"mode", value}} : Json{{"key", key}, {"value", value}});
   const auto* setting = preset_ui::FindSetting(key);
   const auto* rule = presets::FindRule(key);
-  if (!Allowed(key) || setting == nullptr || rule == nullptr) return finish();
-  if ((resource_strategy_command && !value.is_number_integer()) || !preset_ui::ValidateValue(*rule, value)) {
+  const bool is_foveated_toggle = setting == &kSetFoveatedEnabled;
+  if (!Allowed(key) || setting == nullptr || (rule == nullptr && !is_foveated_toggle)) return finish();
+  const bool valid_value = (is_foveated_toggle ? value.is_boolean() : preset_ui::ValidateValue(*rule, value));
+  if ((resource_strategy_command && !value.is_number_integer()) || !valid_value) {
     response["reason"] = (resource_strategy_command ? "invalid_mode" : "invalid_value");
     return finish();
   }
@@ -1339,6 +1372,12 @@ inline Json Execute(const Json& request) {
     applied = resolution_edit::Confirm();
     error = resolution_edit::error;
     resolution_edit::Cancel();
+  } else if (is_foveated_toggle) {
+    // This experimental setting is not exported as part of a quality preset.
+    if (!unchanged) {
+      setting->Commit(value.get<bool>() ? 1.f : 0.f);
+    }
+    applied = preset_ui::ReadSetting(key) == value;
   } else if (setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing) {
     if (!unchanged) {
       setting->Commit(value.get<float>());

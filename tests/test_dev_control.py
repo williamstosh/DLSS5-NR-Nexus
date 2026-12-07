@@ -46,6 +46,13 @@ class ClientTests(unittest.TestCase):
         self.transport = Transport(action)
         return dev.Client(42, '123', transport=self.transport, identity_probe=lambda pid: '123', **kw)
 
+    def test_spatial_status_is_opt_in(self):
+        client = self.client()
+        client.status(spatial=True)
+        self.assertIs(self.transport.requests[-1]['spatial'], True)
+        client.status()
+        self.assertNotIn('spatial', self.transport.requests[-1])
+
     def test_status_and_typed_single_setting_have_distinct_ids_and_bound_deadlines(self):
         client = self.client()
         client.status()

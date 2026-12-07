@@ -237,12 +237,14 @@ class Client:
                 or state['pid'] != self.pid or state.get('process_created') != self.created):
             raise ProtocolError('Development response process identity mismatch')
 
-    def status(self, *, query_id=None, deadline=None):
+    def status(self, *, query_id=None, spatial=False, deadline=None):
         deadline = deadline if deadline is not None else time.monotonic() + self.timeout
         while True:
             request = dict(id=str(uuid.uuid4()), op='status')
             if query_id is not None:
                 request['query_id'] = query_id
+            if spatial:
+                request['spatial'] = True
             response = self._request(request, deadline)
             state = response.get('state')
             if not isinstance(state, dict):
@@ -398,6 +400,7 @@ def main():
     parser.add_argument('--timeout', type=float, default=3)
     parser.add_argument('--journal', help='Write request, receipt and error JSONL to a new local file')
     parser.add_argument('--query-id', help='status only: look up an uncertain original request receipt')
+    parser.add_argument('--spatial', action='store_true', help='status only: include the completed spatial layout and stage GPU time')
     parser.add_argument('--confirm', action='store_true', help='Explicitly approve a returned configuration proposal')
     parser.add_argument('--tail-frames', type=int, help='inline-restore-roi only: capture 2–48 consecutive evaluations at the character ROI')
     parser.add_argument('--capture-id', help='Present handoff capture batch ID, required for arm and stop')
@@ -407,6 +410,8 @@ def main():
     parser.add_argument('key', nargs='?')
     parser.add_argument('value', nargs='?', help='JSON typed value')
     args = parser.parse_args()
+    if args.spatial and args.op != 'status':
+        parser.error('--spatial requires status')
     if args.tail_frames is not None and (args.op != 'inline-restore-roi' or not 2 <= args.tail_frames <= 48):
         parser.error('--tail-frames requires inline-restore-roi and a value from 2 to 48')
     if args.op != 'present-handoff-capture' and (args.capture_id is not None or args.start_on_real_guides):
@@ -460,7 +465,7 @@ def main():
         else:
             if args.key or args.value or args.confirm:
                 parser.error('status accepts no setting or confirmation')
-            response = client.status(query_id=args.query_id)
+            response = client.status(query_id=args.query_id, spatial=args.spatial)
     except Exception as error:
         if journal_file:
             journal('dev_control_error', pid=args.pid, process_created=args.process_created,
