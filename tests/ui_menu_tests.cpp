@@ -254,7 +254,7 @@ void ImGuiTestEngineHook_ItemAdd(ImGuiContext* context, ImGuiID id, const ImRect
   }
   // BeginCombo does not emit ItemInfo in the pinned ImGui version.
   if (context->CurrentWindow != nullptr && !context->CurrentWindow->IDStack.empty()) {
-    const auto* window = context->CurrentWindow;
+    auto* window = context->CurrentWindow;
     for (const char* label : {"##model", "##theme", "##resolution", "##adaptive_levels", "##nr_pages"}) {
       if (id == window->GetID(label)) {
         items[id].label = label;
