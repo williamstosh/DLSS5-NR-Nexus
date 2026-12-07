@@ -1161,7 +1161,17 @@ class SwapChain final : public IDXGISwapChain4 {
     flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     return ChangeOutput([&] {
       const auto result = staged_.ResizeBuffers(physical_.Get(), count, width, height, format, [&] {
-        return physical_->ResizeBuffers(count, width, height, format, flags);
+        const auto native = physical_->ResizeBuffers(count, width, height, format, flags);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (timing_->physical_ != nullptr && timing_->physical_->ManagedHandoff() && xefg_stage_timing::Enabled()) {
+          TraceLoggingWrite(xefg_stage_timing::Provider(), "XeFGNativeResizeBuffers", TraceLoggingLevel(5),
+              TraceLoggingUInt64(reinterpret_cast<uintptr_t>(physical_.Get()), "SwapChain"),
+              TraceLoggingUInt32(count, "BufferCount"), TraceLoggingUInt32(width, "Width"), TraceLoggingUInt32(height, "Height"),
+              TraceLoggingUInt32(static_cast<uint32_t>(format), "Format"), TraceLoggingUInt32(flags, "Flags"),
+              TraceLoggingInt32(native, "Result"));
+        }
+#endif
+        return native;
       });
       if (SUCCEEDED(result)) {
         chain_flags_ = flags;

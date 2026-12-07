@@ -1118,13 +1118,29 @@ inline HRESULT BeginResizeChecked(void* context, bool preserve_native = false,
   HRESULT failure = S_OK;
   xefg_swapchain_result_t result;
   bool preserve_retry = false;
+  const auto report = [&](const char* step, HRESULT status) noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (explicit_dx11_resize && owner.handoff != nullptr && xefg_stage_timing::Enabled()) {
+      const auto& handoff = *owner.handoff;
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "Dx11XeFGResizeBegin", TraceLoggingLevel(5),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(context), "Owner"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(handoff.setup.window), "Window"),
+          TraceLoggingUInt32(static_cast<uint32_t>(handoff.replacement_phase.load(std::memory_order_acquire)), "ReplacementPhase"),
+          TraceLoggingBool(handoff.base_active, "HostBase"), TraceLoggingString(step, "Step"),
+          TraceLoggingInt32(status, "Result"));
+    }
+#else
+    (void)step;
+#endif
+    return status;
+  };
   if (owner.handoff != nullptr) {
     auto& handoff = *owner.handoff;
     if (handoff.setup.managed_dx11_bridge && handoff.worker.joinable()
         && !handoff.ready.load(std::memory_order_acquire)) {
-      const auto busy = [&] {
+      const auto busy = [&](const char* step) {
         owner.diagnostics.resize_begin_result = XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
-        return DXGI_ERROR_WAS_STILL_DRAWING;
+        return report(step, DXGI_ERROR_WAS_STILL_DRAWING);
       };
       auto* const base = handoff.base.Get();
       const auto& output = handoff.setup.retained_output;
@@ -1133,13 +1149,14 @@ inline HRESULT BeginResizeChecked(void* context, bool preserve_native = false,
           || handoff.worker.get_id() == std::this_thread::get_id()
           || (handoff.HasBaseRetry() && !handoff.retry_base.PhysicallyAccepted())
           || handoff.replacement_phase.load(std::memory_order_acquire) != ReplacementPhase::INITIALIZING
-          || !base->CanResizeHostBaseNow()) return busy();
+          || !base->CanResizeHostBaseNow()) return busy("replacement-busy");
 
       // The candidate owns its factory and proxy during initialization. Give
       // setup a short window to finish without holding the owner lock.
       constexpr auto initialization_budget = std::chrono::milliseconds(250);
       const auto deadline = std::chrono::steady_clock::now() + initialization_budget;
       handoff.waiting_for_resize = true;
+      report("replacement-wait", S_OK);
       lock.unlock();
       bool completed = false;
       {
@@ -1150,13 +1167,16 @@ inline HRESULT BeginResizeChecked(void* context, bool preserve_native = false,
       }
       lock.lock();
       handoff.waiting_for_resize = false;
-      if (!completed || !handoff.ready.load(std::memory_order_acquire) || !handoff.base_active || owner.window != nullptr
-          || handoff.base.Get() != base || !output->CanPresent(base) || !base->CanResizeHostBaseNow()) return busy();
+      if (!completed) return busy("replacement-timeout");
+      if (!handoff.ready.load(std::memory_order_acquire) || !handoff.base_active || owner.window != nullptr
+          || handoff.base.Get() != base || !output->CanPresent(base) || !base->CanResizeHostBaseNow()) {
+        return busy("replacement-output-changed");
+      }
     }
     // The checked DXGI route can leave the live layout and writer in place.
     if (preserve_native && owner.window != nullptr && owner.window->HasPendingRelayOutput()) {
       owner.diagnostics.resize_begin_result = XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
-      return DXGI_ERROR_WAS_STILL_DRAWING;
+      return report("relay-base-outstanding", DXGI_ERROR_WAS_STILL_DRAWING);
     }
     const bool native_resize = preserve_native && owner.window != nullptr && owner.window->CanResizeNativeInPlace();
     if (native_resize) {
@@ -1164,7 +1184,7 @@ inline HRESULT BeginResizeChecked(void* context, bool preserve_native = false,
       if (failure == DXGI_ERROR_WAS_STILL_DRAWING) {
         if (result == XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS) {
           owner.diagnostics.resize_begin_result = result;
-          return failure;
+          return report("native-prepare-busy", failure);
         }
         failure = E_FAIL;
       }
@@ -1229,7 +1249,7 @@ inline HRESULT BeginResizeChecked(void* context, bool preserve_native = false,
     owner.prepare_failure.reset();
     owner.retry_flags.reset();
   }
-  return preserve_retry && SUCCEEDED(failure) ? standalone_xefg_output::RESIZE_PRESERVES_RETRY : failure;
+  return report("begin-complete", preserve_retry && SUCCEEDED(failure) ? standalone_xefg_output::RESIZE_PRESERVES_RETRY : failure);
 }
 inline HRESULT ResizeBuffers(void* context, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) noexcept {
   if (context == nullptr) return E_INVALIDARG;
