@@ -23,6 +23,7 @@ using CreatePhysical = HRESULT (*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_S
 using WrapOutput = HRESULT (*)(IDXGISwapChain4*, IDXGIFactory2* virtual_parent, ID3D12CommandQueue* producer,
                                ID3D12CommandQueue* display, void* context, IDXGISwapChain1**) noexcept;
 using DeviceIdentity = const void* (*)(IUnknown*) noexcept;
+using ExternalReceiver = bool (*)(HWND, IDXGISwapChain1*) noexcept;
 
 struct ResizeBuffersRouteDx12 {
   HRESULT (*begin)(void*) noexcept = nullptr;
@@ -108,7 +109,8 @@ class Factory final : public IDXGIFactory7 {
           CreatePhysical create_physical, WrapOutput wrap_output, std::shared_ptr<void> wrap_context,
           DeviceIdentity identify = nullptr, bool high_priority_display_queue = false,
           std::shared_ptr<PhysicalOutput> physical_output = {}, bool sdk_native = false,
-          bool allow_sdk_queue_relay = false, bool require_sdk_queue_relay = false) noexcept
+          bool allow_sdk_queue_relay = false, bool require_sdk_queue_relay = false,
+          ExternalReceiver external_receiver = nullptr) noexcept
       : window_(window),
         original_(original_factory),
         bound_output_(bound_output),
@@ -121,7 +123,8 @@ class Factory final : public IDXGIFactory7 {
         physical_output_(std::move(physical_output)),
         sdk_native_(sdk_native), allow_sdk_queue_relay_(allow_sdk_queue_relay),
         require_sdk_queue_relay_(require_sdk_queue_relay),
-        retaining_output_(physical_output_ != nullptr && physical_output_->Chain() != nullptr) {
+        retaining_output_(physical_output_ != nullptr && physical_output_->Chain() != nullptr),
+        external_receiver_(external_receiver) {
     original_.As(&factory3_);
     original_.As(&factory4_);
     original_.As(&factory5_);
@@ -135,6 +138,7 @@ class Factory final : public IDXGIFactory7 {
   }
   ID3D12CommandQueue* NativeProducer() const noexcept { return native_producer_.Get(); }
   RetainedFactoryResult ReadRetainedResult() const noexcept { return retained_result_.load(std::memory_order_relaxed); }
+  bool RefusedExternalReceiver() const noexcept { return external_receiver_refused_.load(); }
   void FinishInitialization() noexcept {
     auto available = Creation::AVAILABLE;
     creation_.compare_exchange_strong(available, Creation::CLOSED);
@@ -337,14 +341,27 @@ class Factory final : public IDXGIFactory7 {
       creation_.store(Creation::CLOSED);
       return DXGI_ERROR_UNSUPPORTED;
     }
+    const auto create_unpublished = [&](IUnknown* queue, Microsoft::WRL::ComPtr<IDXGISwapChain1>* chain) noexcept {
+      const auto result = create_physical_(original_.Get(), queue, window, description, fullscreen,
+                                           physical_output, chain->GetAddressOf());
+      if (SUCCEEDED(result) && *chain != nullptr && external_receiver_ != nullptr
+          && external_receiver_(window, chain->Get())) {
+        // Leave the external receiver to its owner and end this private
+        // creation attempt before assigning a writer or starting a worker.
+        chain->Reset();
+        external_receiver_refused_.store(true);
+        creation_.store(Creation::CLOSED);
+        return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+      }
+      return result;
+    };
     if (sdk_native_ && !require_sdk_queue_relay_) {
       if (!can_try_display || physical_output_ == nullptr) {
         creation_.store(Creation::CLOSED);
         return DXGI_ERROR_UNSUPPORTED;
       }
       Microsoft::WRL::ComPtr<IDXGISwapChain1> native;
-      const auto result = create_physical_(original_.Get(), device_or_queue, window, description, fullscreen,
-                                           physical_output, native.GetAddressOf());
+      const auto result = create_unpublished(device_or_queue, std::addressof(native));
       creation_.store(Creation::CLOSED);
       if (FAILED(result)) return result;
       Microsoft::WRL::ComPtr<IDXGISwapChain4> native4;
@@ -385,8 +402,8 @@ class Factory final : public IDXGIFactory7 {
         if (FAILED(producer_device->CreateCommandQueue(&display_description, IID_PPV_ARGS(&display)))
             || display == nullptr) continue;
         Microsoft::WRL::ComPtr<IDXGISwapChain1> candidate;
-        const auto result = create_physical_(original_.Get(), display.Get(), window, description, fullscreen,
-                                             physical_output, candidate.GetAddressOf());
+        const auto result = create_unpublished(display.Get(), std::addressof(candidate));
+        if (RefusedExternalReceiver()) return result;
         if (SUCCEEDED(result) && candidate != nullptr && try_wrap(candidate.Get(), display.Get(), true) == S_OK) {
           if (require_sdk_queue_relay_) {
             native_producer_ = producer;
@@ -404,8 +421,8 @@ class Factory final : public IDXGIFactory7 {
     }
 
     Microsoft::WRL::ComPtr<IDXGISwapChain1> physical;
-    const auto result = create_physical_(original_.Get(), device_or_queue, window, description, fullscreen,
-                                         physical_output, physical.GetAddressOf());
+    const auto result = create_unpublished(device_or_queue, std::addressof(physical));
+    if (RefusedExternalReceiver()) return result;
     if (FAILED(result)) {
       physical.Reset();
       creation_.store(Creation::AVAILABLE);
@@ -539,6 +556,8 @@ class Factory final : public IDXGIFactory7 {
   const bool allow_sdk_queue_relay_;
   const bool require_sdk_queue_relay_;
   const bool retaining_output_;
+  const ExternalReceiver external_receiver_;
+  std::atomic_bool external_receiver_refused_{false};
   std::atomic<RetainedFactoryResult> retained_result_{};
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> native_producer_;
   bool owns_physical_output_ = false;

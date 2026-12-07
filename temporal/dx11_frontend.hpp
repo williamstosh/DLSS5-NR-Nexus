@@ -513,6 +513,7 @@ class Frontend final : public IDXGISwapChain4 {
 
  public:
   HRESULT initialization = E_FAIL;
+  WindowResult creation_failure = WindowResult::FAILED;
   Frontend(const CreateFrontendDx11& information, const WindowFunctionsDx12& functions,
            PrepareDx11FrameWithReceipt prepare_with_receipt)
       : window_functions(functions) {
@@ -619,7 +620,9 @@ class Frontend final : public IDXGISwapChain4 {
     AdoptBuffers(std::move(initial_buffers), false);
     auto creation = information.window;
     creation.description = &physical_description;
-    if (window_functions.create(&creation, &window_owner, &physical) != WindowResult::READY) {
+    const auto created = window_functions.create(&creation, &window_owner, &physical);
+    if (created != WindowResult::READY) {
+      if (created == WindowResult::EXTERNAL_PENDING) creation_failure = created;
       initialization = E_FAIL;
       return;
     }
@@ -2191,7 +2194,7 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
   *output = nullptr;
   try {
     auto frontend = std::make_unique<dx11_frontend::Frontend>(*information, *functions, prepare_with_receipt);
-    if (FAILED(frontend->initialization)) return WindowResult::FAILED;
+    if (FAILED(frontend->initialization)) return frontend->creation_failure;
     *output = frontend.release();
     *owner = *output;
     return WindowResult::READY;

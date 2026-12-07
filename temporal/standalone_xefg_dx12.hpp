@@ -342,12 +342,14 @@ struct CreateInfo {
   standalone_xefg_output::BridgeCopyOrder* bridge_copy_order = nullptr;
   bool sdk_native = false;
   bool managed_dx11_bridge = false;
+  standalone_xefg_output::ExternalReceiver external_receiver = nullptr;
 };
 
 struct InitializationCapacity {
   uint32_t requested_interpolations = 0;
   bool sdk_direct = false;
   bool sdk_queue_relay = false;
+  bool foreign_physical_receiver = false;
   compatibility::State image_state = compatibility::State::STOCK;
   std::optional<uint32_t> device_max;
   std::optional<xefg_swapchain_result_t> format_query_result;
@@ -882,7 +884,7 @@ class Window {
           info.window, info.factory, info.restrict_output, device_.Get(), info.create_paced_output,
           (relay_timing_ != nullptr ? &standalone_xefg_output::SwapChain::Wrap : nullptr),
           relay_timing_, info.device_identity, info.managed_dx11_bridge && info.high_priority_display_queue,
-          physical_output_, true, relay_timing_ != nullptr, info.managed_dx11_bridge));
+           physical_output_, true, relay_timing_ != nullptr, info.managed_dx11_bridge, info.external_receiver));
       if (output_factory == nullptr) return XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
       direct_factory_ = output_factory;
     } else if (info.create_paced_output != nullptr
@@ -919,7 +921,7 @@ class Window {
           output_factory.Attach(new (std::nothrow) standalone_xefg_output::Factory(
               info.window, info.factory, info.restrict_output, device_.Get(), info.create_paced_output,
               wrap, output_timing_, info.device_identity,
-              info.high_priority_display_queue, physical_output_));
+              info.high_priority_display_queue, physical_output_, false, false, false, info.external_receiver));
         }
       } catch (const std::bad_alloc&) {
         output_timing_.reset();
@@ -935,11 +937,13 @@ class Window {
     result = runtime_->xefgSwapChainD3D12InitFromSwapChainDesc(context_, info.window, &info.description,
         info.fullscreen, queue_.Get(), factory, &initialization_);
     capacity.swap_chain_result = result;
+    capacity.foreign_physical_receiver = output_factory != nullptr && output_factory->RefusedExternalReceiver();
     capacity.retained_factory = (output_factory != nullptr ? output_factory->ReadRetainedResult()
                                                            : standalone_xefg_output::RetainedFactoryResult{});
     if (relay_timing_ != nullptr) relay_presenter_ = relay_timing_->presenter;
     capacity.sdk_queue_relay = RelayPresenter() != nullptr;
     if (output_factory != nullptr) output_factory->FinishInitialization();
+    if (capacity.foreign_physical_receiver) return XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE;
     if (output_factory == nullptr || !output_factory->Attached()) {
       output_timing_.reset();
       physical_output_.reset();

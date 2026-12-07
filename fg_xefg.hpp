@@ -536,6 +536,8 @@ struct Context {
   ComPtr<ID3D12Device> proxy_recording_device;
   ComPtr<ID3D12Fence> fence;
   uintptr_t proxy_identity = 0;
+  uintptr_t observed_receiver_identity = 0;
+  HWND observed_receiver_window = nullptr;
   abi::Init init{};
   DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   std::map<uint32_t, std::shared_ptr<Frame>> frames;
@@ -3104,12 +3106,29 @@ struct SdkHooks {
     const auto status = reinterpret_cast<int32_t (*)(void*, REFIID, void**)>(modules[Index].real[2])(handle, iid, output);
     if (status == 0 && output != nullptr && *output != nullptr && !stopped.load()) {
       try {
+        auto* const returned = static_cast<IUnknown*>(*output);
+        const auto identity = Identity(returned);
+        const auto receiver_identity = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(returned));
+        ComPtr<IDXGISwapChain1> receiver;
+        HWND window = nullptr;
+        if (receiver_identity != 0 && SUCCEEDED(returned->QueryInterface(IID_PPV_ARGS(&receiver))) && receiver != nullptr) {
+          if (FAILED(receiver->GetHwnd(&window))) window = nullptr;
+        }
+        {
+          std::unique_lock lock(state.mutex);
+          if (const auto it = state.contexts.find(handle); it != state.contexts.end()
+              && it->second->bridge_declaration == declaration) {
+            // The public SDK receipt establishes the receiver even when its
+            // Present hook cannot be installed or generation is disabled.
+            it->second->observed_receiver_identity = receiver_identity;
+            it->second->observed_receiver_window = window;
+          }
+        }
         if (!InstallProxy(static_cast<IUnknown*>(*output), modules[Index].module)) {
           reshade::log::message(reshade::log::level::warning,
               "DLSS5 FG: SDK proxy boundary unavailable; frame remains unserved");
           return status;
         }
-        const auto identity = Identity(static_cast<IUnknown*>(*output));
         ComPtr<IDXGISwapChain3> swapchain;
         ComPtr<ID3D12Resource> backbuffer;
         uint32_t backbuffer_index = UINT32_MAX;
@@ -4830,6 +4849,26 @@ inline bool OwnsStandaloneImage(HMODULE image) noexcept {
   const auto& owned = internal::standalone_images;
   return image == owned.frame_generation_image || image == owned.latency_image;
 }
+
+// The SDK observation registry covers external images. Standalone XeFG's
+// reserved image never registers its proxy here.
+inline bool HasExternalReceiver(HWND window, IDXGISwapChain1* physical = nullptr) noexcept {
+  if (window == nullptr) return false;
+  uintptr_t identity = 0;
+  if (physical != nullptr) {
+    HWND actual = nullptr;
+    if (FAILED(physical->GetHwnd(&actual)) || actual != window) return false;
+    identity = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(physical));
+  }
+  std::shared_lock lock(internal::state.mutex);
+  return std::ranges::any_of(internal::state.contexts, [&](const auto& entry) {
+    const auto& context = *entry.second;
+    const auto receiver = context.observed_receiver_identity;
+    return context.observed_receiver_window == window && receiver != 0
+           && (physical == nullptr || receiver == identity);
+  });
+}
+
 inline void Poll(bool force_discovery = true, bool reap_retired = true) {
   if (internal::stopped.load(std::memory_order_acquire)) return;
   if (!internal::sdk_detours_enabled.load(std::memory_order_acquire)) return;

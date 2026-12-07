@@ -78,6 +78,7 @@ struct Options {
   standalone_xefg_output::OutputChangeRouteDx12 output_change;
   // The DX11 frontend consumes the retained output, writer selection and read receipts.
   bool managed_dx11_bridge = false;
+  standalone_xefg_output::ExternalReceiver external_receiver = nullptr;
 };
 
 enum class InputState : uint32_t { BASE_ONLY, CAMERA_UNAVAILABLE, BASE_UNAVAILABLE, INITIALIZATION_MISMATCH, GUIDES_UNAVAILABLE, TAGGED, SDK_REJECTED, DEPTH_PAIR_UNAVAILABLE };
@@ -268,10 +269,14 @@ inline bool TryDestroy(void* context) noexcept {
 
 inline xefg_swapchain_result_t InitializeWindow(sdk::Window* window, const sdk::CreateInfo& setup,
                                                ObserveInitialization observe, void* context,
-                                               ID3D12CommandQueue* native_application_queue = nullptr) {
+                                               ID3D12CommandQueue* native_application_queue = nullptr,
+                                               bool* foreign_physical_receiver = nullptr) {
+  bool refused_external_receiver = false;
   const auto initialize = [&](const sdk::CreateInfo& configuration) {
     sdk::InitializationCapacity capacity;
     const auto result = window->Initialize(configuration, &capacity, native_application_queue);
+    refused_external_receiver = capacity.foreign_physical_receiver;
+    if (foreign_physical_receiver != nullptr) *foreign_physical_receiver = refused_external_receiver;
     if (observe != nullptr) {
       observe(capacity, result, configuration.retained_output != nullptr, context);
     }
@@ -299,7 +304,7 @@ inline xefg_swapchain_result_t InitializeWindow(sdk::Window* window, const sdk::
     }
     native.maximum_interpolations = requested;
     const auto result = initialize(native);
-    if (result >= 0) return result;
+    if (result >= 0 || refused_external_receiver) return result;
     // Release the unpublished presenter before trying the existing path. A
     // replacement keeps the host's writer and borrows the same physical chain.
     const auto closed = window->Close();
@@ -307,7 +312,7 @@ inline xefg_swapchain_result_t InitializeWindow(sdk::Window* window, const sdk::
     if (setup.managed_dx11_bridge) return result;
   }
   const auto result = initialize(setup);
-  if (result != XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT
+  if (refused_external_receiver || result != XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT
       || setup.maximum_interpolations != 0 || requested <= 1) return result;
   const auto settings = window->ReadSettings();
   if (settings.interpolation_state != sdk::SettingState::SDK_REJECTED
@@ -466,10 +471,12 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         .application_queue = (owner->handoff != nullptr ? application_queue : nullptr),
         .bridge_copy_order = ReceiverBridgeCopyOrder(options, requested),
         .managed_dx11_bridge = options.managed_dx11_bridge && owner->handoff != nullptr,
+        .external_receiver = options.external_receiver,
     };
+    bool foreign_physical_receiver = false;
     auto result = InitializeWindow(owner->window.get(), setup, options.observe_initialization, options.context,
-        owner->handoff != nullptr ? owner->handoff->native_application_queue.Get() : nullptr);
-    if (setup.managed_dx11_bridge && requested > 1
+        owner->handoff != nullptr ? owner->handoff->native_application_queue.Get() : nullptr, &foreign_physical_receiver);
+    if (!foreign_physical_receiver && setup.managed_dx11_bridge && requested > 1
         && (result == XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED || result == XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT)) {
       auto& handoff = *owner->handoff;
       handoff.refused_cold_request = setup.settings;
@@ -481,7 +488,8 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
         setup.settings.interpolations = 1;
         setup.maximum_interpolations = 1;
         setup.bridge_copy_order = ReceiverBridgeCopyOrder(options, 1);
-        result = InitializeWindow(owner->window.get(), setup, options.observe_initialization, options.context);
+        result = InitializeWindow(owner->window.get(), setup, options.observe_initialization, options.context,
+                                  nullptr, &foreign_physical_receiver);
       }
     }
     if (result >= 0 && owner->handoff != nullptr) {
@@ -523,7 +531,8 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
           setup.bridge_copy_order = options.bridge_copy_order;
           setup.managed_dx11_bridge = false;
           if (!options.pace_output) setup.create_paced_output = nullptr;
-          result = InitializeWindow(owner->window.get(), setup, options.observe_initialization, options.context);
+          result = InitializeWindow(owner->window.get(), setup, options.observe_initialization, options.context,
+                                    nullptr, &foreign_physical_receiver);
         }
       } else {
         handoff.factory = factory;
@@ -551,7 +560,7 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
     if (initialization != nullptr) *initialization = result;
     if (result < 0) {
       retire_failed_create();
-      return WindowResult::FAILED;
+      return foreign_physical_receiver ? WindowResult::EXTERNAL_PENDING : WindowResult::FAILED;
     }
     if (owner->window != nullptr) {
       owner->diagnostics.settings = owner->window->ReadSettings();

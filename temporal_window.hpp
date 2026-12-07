@@ -2078,6 +2078,7 @@ inline const char* IndependentFgStatusText(temporal_backend::WindowResult status
     case temporal_backend::WindowResult::FAILED: return "not running";
     case temporal_backend::WindowResult::HOST_GUI_FAILED: return "Host GUI composition unavailable";
     case temporal_backend::WindowResult::MEDIA_BASE_ONLY: return ui::text::kIndependentFgMediaBaseOnly;
+    case temporal_backend::WindowResult::EXTERNAL_PENDING: break;
     case temporal_backend::WindowResult::WARMING:
     case temporal_backend::WindowResult::REPEATED: return "Waiting for first valid frame";
   }
@@ -2581,14 +2582,15 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
   });
 }
 
-enum class StandaloneXeFGHandoff { NONE, DX12, DX11 };
+enum class StandaloneXeFGHandoff { NONE, DX12, DX11, DX11_LEGACY };
 
 inline temporal_backend::WindowResult CreateStandaloneXeFG(
     const temporal_backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output,
     StandaloneXeFGHandoff handoff,
     temporal_backend::standalone_xefg_output::BridgeCopyOrder* dx11_copy_order = nullptr) noexcept {
   using namespace temporal_backend;
-  const bool managed_handoff = handoff != StandaloneXeFGHandoff::NONE;
+  const bool managed_handoff = handoff == StandaloneXeFGHandoff::DX11 || handoff == StandaloneXeFGHandoff::DX12;
+  const bool dx11 = handoff == StandaloneXeFGHandoff::DX11 || handoff == StandaloneXeFGHandoff::DX11_LEGACY;
   if (window == nullptr || window->library_path == nullptr || window->description == nullptr
       || fg::xefg::OwnsStream()) return WindowResult::INVALID_INPUT;
   try {
@@ -2670,6 +2672,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
                  + " result=" + std::to_string(result)
                  + " sdk_direct=" + (capacity.sdk_direct ? "1" : "0")
                  + " sdk_queue_relay=" + (capacity.sdk_queue_relay ? "1" : "0")
+                 + (capacity.foreign_physical_receiver ? " output_admission=borrowed_external_xefg_receiver" : "")
                  + (replacing ? std::string(" retained_factory=") + capacity.retained_factory.stage
                           + " retained_factory_hr=" + value(capacity.retained_factory.factory_hr)
                           + " retained_transport_hr=" + value(capacity.retained_factory.transport_hr)
@@ -2688,7 +2691,8 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
           .output_change = {
               .set_color_space = &standalone_xefg_present::SetColorSpace,
           },
-          .managed_dx11_bridge = handoff == StandaloneXeFGHandoff::DX11};
+          .managed_dx11_bridge = handoff == StandaloneXeFGHandoff::DX11,
+          .external_receiver = dx11 ? &fg::xefg::HasExternalReceiver : nullptr};
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.
     if (!fg::PinRuntimeCallback() || !fg::xefg::ReserveStandaloneImages(frame_generation_path.c_str(), latency_path.c_str())) {
@@ -2698,6 +2702,13 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     bool retirement_deferred = false;
     HRESULT latency_result = S_OK;
     auto created = standalone_xefg_present::Create(window, options, owner, output, &initialization, &retirement_deferred);
+    if (created == WindowResult::READY && dx11 && fg::xefg::HasExternalReceiver(window->window)) {
+      // A legacy SDK path may return its own proxy without using our physical
+      // factory. A matching external receiver still owns the target HWND.
+      std::exchange(*output, nullptr)->Release();
+      retirement_deferred = !standalone_xefg_present::TryDestroy(std::exchange(*owner, nullptr));
+      created = WindowResult::EXTERNAL_PENDING;
+    }
     if (created == WindowResult::READY && bind_application_latency != nullptr) {
       const auto& staged_owner = *static_cast<standalone_xefg_present::Owner*>(*owner);
       if (const auto physical = (staged_owner.handoff != nullptr ? staged_owner.handoff->setup.retained_output
@@ -2892,6 +2903,9 @@ inline HRESULT CreateIndependentDxgi(
       if (module->create_frontend11 == nullptr || (use_xefg && module->create_configured_frontend11 == nullptr)) {
         return decline(Startup::MISSING_COMPONENTS);
       }
+      if (use_xefg && fg::xefg::HasExternalReceiver(request->window)) {
+        return decline(Startup::EXTERNAL_PENDING, L"libxess_fg.dll", "registered_external_xefg_hwnd");
+      }
       Microsoft::WRL::ComPtr<ID3D11Device> device;
       Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
       if (FAILED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&device)))) return decline(Startup::UNSUPPORTED);
@@ -2916,9 +2930,11 @@ inline HRESULT CreateIndependentDxgi(
                                        ? &bridge.xefg_copy_order : nullptr);
           return CreateStandaloneXeFG(window, configured, chain, StandaloneXeFGHandoff::DX11, copy_order);
         };
-      } else if (use_xefg && standalone_xefg_dx11_copy_order.load(std::memory_order_relaxed)) {
+      } else if (use_xefg) {
         dx11_functions.create = +[](const CreateWindowDx12* window, void** configured, IDXGISwapChain4** chain) noexcept {
-          return CreateStandaloneXeFG(window, configured, chain, StandaloneXeFGHandoff::NONE, &bridge.xefg_copy_order);
+          auto* const copy_order = (standalone_xefg_dx11_copy_order.load(std::memory_order_relaxed)
+                                       ? &bridge.xefg_copy_order : nullptr);
+          return CreateStandaloneXeFG(window, configured, chain, StandaloneXeFGHandoff::DX11_LEGACY, copy_order);
         };
       }
       if (use_xefg && module->create_configured_frontend_with_receipt11 != nullptr) {
@@ -2932,6 +2948,9 @@ inline HRESULT CreateIndependentDxgi(
     }
     if (result != WindowResult::READY || *output == nullptr) {
       if (StandaloneXeFGWindowRetiring(request->window)) return DXGI_ERROR_INVALID_CALL;
+      if (result == WindowResult::EXTERNAL_PENDING) {
+        return decline(Startup::EXTERNAL_PENDING, L"libxess_fg.dll", "external_xefg_receiver");
+      }
       return decline(result == WindowResult::INVALID_INPUT ? Startup::UNSUPPORTED : Startup::FAILED);
     }
     const uint32_t installed_engine = (use_xefg ? 1u : 0u);

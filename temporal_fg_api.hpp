@@ -105,7 +105,8 @@ enum class WindowResult : uint32_t { READY,
                                      INVALID_INPUT,
                                      FAILED,
                                      MEDIA_BASE_ONLY,
-                                     HOST_GUI_FAILED };
+                                     HOST_GUI_FAILED,
+                                     EXTERNAL_PENDING };
 
 enum class PacingOwner : uint8_t { UNCONFIRMED, NVIDIA_DRIVER, INTEL_SDK, NEXUS };
 
