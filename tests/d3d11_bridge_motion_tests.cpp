@@ -127,6 +127,8 @@ struct ModelObservation {
   ID3D12Resource* control_mask;
   float jitter_x = 0.f;
   float jitter_y = 0.f;
+  ID3D12Resource* motion = nullptr;
+  float motion_scale_x = 0.f;
 };
 std::vector<ModelObservation> model_observations;
 uint32_t fail_model_call = 0;
@@ -284,7 +286,8 @@ NVSDK_NGX_Result NVSDK_CONV MotionEvaluateModel(ID3D12GraphicsCommandList* list,
       native::GetD3D12Resource(parameters, "DLSSNR.Color")->GetDesc().Height,
       native::GetD3D12Resource(parameters, "DLSSNR.Depth"),
       native::GetD3D12Resource(parameters, "DLSSNR.ControlMask"),
-      native::GetFloat(parameters, "DLSSNR.JitterOffsetX"), native::GetFloat(parameters, "DLSSNR.JitterOffsetY")});
+      native::GetFloat(parameters, "DLSSNR.JitterOffsetX"), native::GetFloat(parameters, "DLSSNR.JitterOffsetY"),
+      native::GetD3D12Resource(parameters, "DLSSNR.MVec"), native::GetFloat(parameters, "DLSSNR.MVecScaleX")});
   if (model_calls == fail_model_call) return NVSDK_NGX_Result_Fail;
   if (fail_model_width_once != 0 && model_observations.back().width == fail_model_width_once) {
     fail_model_width_once = 0;
@@ -445,6 +448,7 @@ int main(int argc, char** argv) {
     bool ordinary_present_watchdog = false;
     bool ordinary_present_prequeue = false;
     bool edit_reuse_production = false;
+    bool foveated_upscaled = false;
     bool adaptive_case = false;
     bool adaptive_hardware = false;
     bool adaptive_native_ngx = false;
@@ -465,6 +469,8 @@ int main(int argc, char** argv) {
         ordinary_watchdog = true;
       } else if (std::strcmp(argv[arg], "--edit-reuse-production") == 0) {
         edit_reuse_production = true;
+      } else if (std::strcmp(argv[arg], "--foveated-upscaled") == 0) {
+        foveated_upscaled = true;
       } else if (std::strcmp(argv[arg], "--adaptive") == 0) {
         Check(!adaptive_case, "one explicit Bridge Adaptive condition per process");
         adaptive_case = true;
@@ -499,7 +505,14 @@ int main(int argc, char** argv) {
 #if defined(NR_NEXUS_TEST_WARP_ONLY)
     Check(warp, "hardware adapter forbidden in WARP-only Bridge test build");
 #endif
-    const bool strict_debug = ordinary_present_prequeue || ordinary_present_watchdog || ordinary_watchdog || edit_reuse_production || adaptive_case || (warp && sr_only);
+    const bool registered_upscaled = edit_reuse_production || foveated_upscaled;
+    const bool strict_debug = ordinary_present_prequeue || ordinary_present_watchdog
+        || ordinary_watchdog || registered_upscaled || adaptive_case || (warp && sr_only);
+    if (foveated_upscaled) {
+      Check(warp && !edit_reuse_production && !adaptive_case && !ordinary_watchdog && !ordinary_present_watchdog
+                && !ordinary_present_prequeue && !stage_resolution && !present_stage_resolution && !dlaa_only && !sr_only,
+          "production Bridge foveation uses only its WARP fixture");
+    }
     ComPtr<ID3D12Debug> adaptive_debug;
     if (ordinary_present_prequeue) {
       Check(!ordinary_present_watchdog && !ordinary_watchdog && !edit_reuse_production && !adaptive_case
@@ -678,8 +691,8 @@ int main(int argc, char** argv) {
     // Non-multiples of eight exercise dispatch edges; selected values cannot survive a float16 detour.
     const UINT width = (edit_reuse_production ? inline_execution_trace::WIDTH : adaptive_hardware ? 1280u : 13u);
     const UINT height = (edit_reuse_production ? inline_execution_trace::HEIGHT : adaptive_hardware ? 720u : 9u);
-    const UINT adaptive_output_width = (edit_reuse_production ? width : adaptive_hardware ? 1920u : 17u);
-    const UINT adaptive_output_height = (edit_reuse_production ? height : adaptive_hardware ? 1080u : 11u);
+    const UINT adaptive_output_width = (edit_reuse_production ? width : foveated_upscaled ? 96u : adaptive_hardware ? 1920u : 17u);
+    const UINT adaptive_output_height = (edit_reuse_production ? height : foveated_upscaled ? 64u : adaptive_hardware ? 1080u : 11u);
     const float values[]{0.f, -0.f, 0.1f, -0.375f, 65537.f, -131071.25f, 1.234567f, -8388607.f};
     std::vector<float> motion_pixels(width * height * 2);
     for (size_t i = 0; i < motion_pixels.size(); ++i) motion_pixels[i] = values[i % std::size(values)];
@@ -1768,7 +1781,7 @@ int main(int argc, char** argv) {
                 << "+MOCK dev=" << dev << " contract=strict_pair async_pending_next_frame=NOT_APPLICABLE\n";
       return 0;
     }
-    if (ordinary_watchdog || edit_reuse_production) {
+    if (ordinary_watchdog || registered_upscaled) {
       native::d3d11_swapchain_seen.store(true);
       native::dx11_route.store(native::kDx11RouteNative);
       native::dedupe_mode.store(renodx::addons::dlss5::kDedupePerEvaluate);
@@ -1776,13 +1789,19 @@ int main(int argc, char** argv) {
       native::preset.store(edit_reuse_production ? 2 : 1);
       native::intensity.store(1.f);
       native::nr_follow_input_res.store(false);
-      native::nr_resolution_scale.store(1.f);
+      native::nr_resolution_scale.store(foveated_upscaled ? .67f : 1.f);
       native::nr_adaptive_enabled.store(false);
       native::edit_reuse_enabled.store(edit_reuse_production);
+      if (foveated_upscaled) {
+        native::codec_mode.store(3);
+        native::look_upsample.store(renodx::addons::dlss5::look::kUpsampleClassic);
+        native::debug_bypass_host_look.store(false);
+        native::gpu_timers_enabled.store(true);
+      }
       native::ngx_loader_staging.nr_ready = true;
       native::ngx_loader_staging.core_ready = true;
       native::PublishNgxLoaderSymbols();
-      if (edit_reuse_production) {
+      if (registered_upscaled) {
         native::look_accumulation_mode.store(1);
         native::look_accumulation_pre_sr.store(false);
         native::feed_mode.store(1);
@@ -1800,7 +1819,7 @@ int main(int argc, char** argv) {
         const HRESULT shared = native::CreateSharedTwin(desc, desc.Format,
             D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, &shared11, &shared12);
         if (FAILED(shared)) {
-          std::fprintf(stderr, "UNVERIFIED edit-reuse-production: WARP FP16 Output sharing failed (0x%08X)\n", unsigned(shared));
+          std::fprintf(stderr, "UNVERIFIED production Bridge: WARP FP16 Output sharing failed (0x%08X)\n", unsigned(shared));
           native::ReleaseBridge();
           return 1;
         }
@@ -1820,7 +1839,7 @@ int main(int argc, char** argv) {
             int(NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes));
         parameters.Set(NVSDK_NGX_Parameter_MV_Scale_X, 1.f);
         parameters.Set(NVSDK_NGX_Parameter_MV_Scale_Y, 1.f);
-        if (edit_reuse_production) {
+        if (registered_upscaled) {
           parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, width);
           parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, height);
           parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, 0.f);
@@ -1829,7 +1848,7 @@ int main(int argc, char** argv) {
       };
       setup_parameters(true);
       auto* handle = reinterpret_cast<NVSDK_NGX_Handle*>(uintptr_t{0xD511});
-      if (edit_reuse_production) {
+      if (registered_upscaled) {
         source_create_result = handle;
         native::ngx11_slot_real[0].create = reinterpret_cast<void*>(&MotionCreateSource);
         const auto created = native::HookedCreateFeature11Slot<0>(context.Get(), native::kFeatureDlss, &parameters, &handle);
@@ -1853,11 +1872,11 @@ int main(int argc, char** argv) {
           return (sr_succeeds ? NVSDK_NGX_Result_Success : NVSDK_NGX_Result_Fail);
         };
         const auto result = native::Ngx11Evaluate(0, "ordinary Bridge SR", context.Get(), handle, &parameters, [&] {
-          return (edit_reuse_production
+          return (registered_upscaled
               ? native::Ngx11Evaluate(0, "nested Bridge SR mirror", context.Get(), handle, &parameters, mock_sr) : mock_sr());
         });
         Check(real_calls == 1 && NVSDK_NGX_SUCCEED(result) == sr_succeeds, "Bridge preserves the original MOCK SR result");
-        if (edit_reuse_production) {
+        if (registered_upscaled) {
           const auto& source = native::features.at(handle);
           const auto& plan = native::last_source_plan;
           Check(source.sr_sequence == sequence_before + 1 && plan.source_handle == handle
@@ -1886,6 +1905,94 @@ int main(int argc, char** argv) {
         WaitForGpu(consumer_tail.Get(), consumer_value);
         return Read11(consumer.Get(), 8);
       };
+
+      if (foveated_upscaled) {
+        namespace timer = renodx::addons::dlss5::gpu_timers;
+        namespace accumulation = renodx::addons::dlss5::look;
+        const auto expect_frame = [&](bool compact, int reset, timer::SpatialLayout layout) {
+          const auto before = model_calls;
+          const auto prior_gpu = timer::completed_stats[1].sequence;
+          frame();
+          auto pixels = consume_output();
+          if (model_calls == before) {
+            // Bridge separates a newly created signed-model slot from its first Evaluate.
+            timer::Poll(true, true);
+            const auto& ready = timer::completed_stats[1];
+            std::cout << "bridge foveated create-only requested=" << compact
+                      << " unchanged=" << (pixels == original) << " completed=" << prior_gpu
+                      << ':' << ready.sequence << " layout=" << static_cast<int>(ready.passes[0].spatial.layout)
+                      << " cap=" << ready.passes[0].spatial.global_width << " model=" << ready.passes[0].width
+                      << " configuration=" << ready.identity.configuration_generation << '\n';
+            Check(pixels == original, "a create-only bridge recording exposes the unchanged SR result");
+            Check(ready.sequence <= prior_gpu || ready.passes[0].spatial.layout != layout
+                      || ready.identity.configuration_generation != native::configuration_generation.load(),
+                "a newly observed timer for an earlier setting or layout does not complete the create-only frame");
+            frame();
+            pixels = consume_output();
+          }
+          Check(model_calls == before + 1 && pixels.size() == original.size() && pixels != original,
+              "one bridge model call changes the actual D3D11 consumer color");
+          for (size_t offset = 6; offset < pixels.size(); offset += 8) {
+            Check(std::memcmp(pixels.data() + offset, original.data() + offset, sizeof(uint16_t)) == 0,
+                "the handback preserves original alpha");
+          }
+          const auto& model = model_observations.back();
+          Check(model.width == (compact ? 45u : 64u) && model.height == (compact ? 30u : 43u)
+                    && model.motion != nullptr && model.depth != nullptr,
+              "the private model consumes the expected actual working size and both guides");
+          if (compact) {
+            const auto md = model.motion->GetDesc();
+            const auto dd = model.depth->GetDesc();
+            Check(md.Width == 45 && md.Height == 30 && dd.Width == 45 && dd.Height == 30
+                      && model.motion_scale_x == 1.f && model.jitter_x == 0.f && model.jitter_y == 0.f,
+                "both compact guides have model-grid coordinates and zero scalar jitter");
+            const auto& source = native::features.at(handle);
+            const auto& spatial = source.spatial_jitter;
+            Check(spatial.source_sequence == source.sr_sequence && spatial.bridge_delivery != nullptr
+                      && spatial.bridge_delivery->verdict.load() == accumulation::ColorAcceptance::ACCEPTED,
+                "the private execution advances spatial history only after native D3D11 handback");
+          }
+          if (reset >= 0) Check(model.reset == reset, "layout changes reset and the stable compact model continues");
+          Check(native::RetireBridgeRecordings(), "completed D3D11 handback releases its private list against replay");
+          native::PruneCompletedSubmissionUses();
+          timer::Poll(true, true);
+          const auto& gpu = timer::completed_stats[1];
+          std::cout << "bridge foveated handback layout=" << static_cast<int>(gpu.passes[0].spatial.layout)
+                    << " expected=" << static_cast<int>(layout) << " cap=" << gpu.passes[0].spatial.global_width
+                    << " model=" << gpu.passes[0].width << " gpu=" << prior_gpu << ':' << gpu.sequence << '\n';
+          Check(gpu.sequence > prior_gpu && gpu.valid && gpu.passes[0].spatial.layout == layout
+                    && gpu.passes[0].width == model.width
+                    && (layout == timer::SpatialLayout::NOT_REQUESTED || gpu.passes[0].spatial.global_width == 64),
+              "only the completed bridge handback contributes exact layout and working size");
+        };
+        for (uint32_t warmup = 0; warmup < native::kContractDebounceFrames + 2 && model_calls == 0; ++warmup) {
+          frame();
+          consume_output();
+        }
+        Check(model_calls == 1, "warming the registered Bridge source delivers one model");
+        timer::Poll(true, true);
+        expect_frame(false, 0, timer::SpatialLayout::NOT_REQUESTED);
+        native::nr_foveated_enabled.store(true);
+        native::configuration_generation.fetch_add(1);
+        expect_frame(true, 1, timer::SpatialLayout::CENTER);
+        expect_frame(true, 0, timer::SpatialLayout::CENTER);
+
+        const auto complete_parameters = parameters;
+        parameters.Reset();
+        setup_parameters(false);
+        expect_frame(false, -1, timer::SpatialLayout::GUIDES);
+        parameters = complete_parameters;
+        expect_frame(true, 1, timer::SpatialLayout::CENTER);
+        native::nr_foveated_enabled.store(false);
+        native::configuration_generation.fetch_add(1);
+        expect_frame(false, 1, timer::SpatialLayout::NOT_REQUESTED);
+        native::ngx11_slot_real[0].release = reinterpret_cast<void*>(&MotionReleaseSource);
+        Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeature11Slot<0>(handle)), "release the actual Bridge SR source");
+        native::ReleaseBridge();
+        check_debug_messages();
+        std::cout << "PASS foveated-bridge-upscaled WARP+MOCK cap=64x43 model=45x30 handback=accepted missing-jitter=uniform\n";
+        return 0;
+      }
 
       {
         // The stalled twin still contains the SR snapshot. An early copy can be byte-identical.

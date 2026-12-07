@@ -563,6 +563,7 @@ struct FeatureState {
     uint64_t source_generation = 0, source_sequence = 0;
     std::array<float, 2> jitter_uv{};
     std::shared_ptr<submission::RecordingStatus> recording;
+    std::shared_ptr<look::ColorReceipt> bridge_delivery;
   };
   SpatialJitterReceipt spatial_jitter;
   struct SpatialRetry {
@@ -16686,8 +16687,11 @@ inline bool RecordInline(
     spatial_v6 = (supported_linear || supported_pq) && FrameDisplayCodec(source, codec_mode.load(std::memory_order_relaxed))
         && (frame_feed_mode == 1u || (frame_feed_mode == 0u && exposure == nullptr));
   }
+  const bool current_sr_color = (bridge_source != nullptr
+      ? BridgeHasCurrentSrFrame(*bridge_source, feature, handle, device, command_list, output)
+      : successful_sr_device == device);
   const bool spatial_route = spatial_requested
-      && present == nullptr && bridge_source == nullptr && !prepare_models_only
+      && present == nullptr && (bridge_source == nullptr || current_sr_color) && !prepare_models_only
       && execution_stage == stage_plan::Stage::UPSCALED && group.begin == 0
       && (requested_stack == 1 || (requested_stack == 2 && hdr_mode == 0))
       && !plan.mixed && (hdr_mode == 0 || spatial_v6) && !control_mask_requested && !look_mode.load()
@@ -16721,7 +16725,9 @@ inline bool RecordInline(
       spatial_history_ready = prior.source_generation == feature.source_generation
           && prior.source_sequence != 0 && prior.source_sequence + 1 == feature.sr_sequence
           && prior.recording != nullptr && (prior.recording->submitted.load()
-              || submission::RecordingIdentity(command_list) == std::pair{prior.recording->list, prior.recording->generation});
+              || submission::RecordingIdentity(command_list) == std::pair{prior.recording->list, prior.recording->generation})
+          && (bridge_source == nullptr || (prior.bridge_delivery != nullptr
+              && prior.bridge_delivery->verdict.load(std::memory_order_acquire) == look::ColorAcceptance::ACCEPTED));
       const bool jitter_in_motion = (feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
       const auto mapping = look::MapAccumulationMotion({
           .origin = look::AccumulationMotion::NATIVE,
@@ -16773,9 +16779,6 @@ inline bool RecordInline(
       && output_format == DXGI_FORMAT_R16G16B16A16_FLOAT && hdr_mode == 1
       && direct_runtime_requirements.file_version == "310.9.16.0"
       && nr_model::ResolvePreset(preset.load(), 0, direct_runtime_requirements.dual_models) == 2;
-  const bool current_sr_color = (bridge_source != nullptr
-      ? BridgeHasCurrentSrFrame(*bridge_source, feature, handle, device, command_list, output)
-      : successful_sr_device == device);
   output_framerate::OutputIdentity bridge_adaptive_output;
   const bool bridge_adaptive = bridge_source != nullptr
       && BridgeAdaptiveEligible(*bridge_source, command_list, device, handle, plan, &bridge_adaptive_output);
@@ -17942,6 +17945,16 @@ inline bool RecordInline(
     for (auto& slot : feature.slots) slot.look_history.state.Invalidate();
   }
   PrepareLookOrder(&look_chain, &feature, device, command_list, IsPrivateLookRecording(command_list));
+  if (bridge_source != nullptr && spatial_requested && (spatial_active || timers_active)) {
+    // A private list can finish even when its D3D11 handoff fails. Share the
+    // adapter's color receipt for the next model frame and the cost monitor.
+    if (look_chain.delivery == nullptr) {
+      look_chain.delivery = std::make_shared<look::ColorDelivery>();
+    }
+    if (timers_active) {
+      gpu_timers::internal::segments[gpu_timers::internal::current.idx].color_delivery = look_chain.delivery->receipt;
+    }
+  }
   if (look_chain.suspended && look_chain.delivery != nullptr) {
     for (uint32_t pass = 0; pass < requested_stack; ++pass) {
       if (look_chain.settings[pass].accumulation != look::AccumulationMode::OFF) {
@@ -18574,6 +18587,7 @@ inline bool RecordInline(
           // Each same-grid pass uses the same read-only compact guides on this recording.
           if (look_chain.origin == look::AccumulationMotion::NATIVE && look_chain.motion_resource == frame.motion) {
             look_chain.motion_resource = resources.motion.Get();
+            look_chain.motion_is_bridge_expanded = false;
             look_chain.current_jitter = std::array{0.f, 0.f};
             look_chain.previous_jitter = std::array{0.f, 0.f};
           }
@@ -19667,7 +19681,8 @@ inline bool RecordInline(
   if (spatial_active && stage_scope.complete && model_evaluated && !adaptive.preparing) {
     if (SpatialRetryMatches(feature, nr_input_width, nr_input_height)) feature.spatial_retry.reset();
     feature.spatial_jitter = {.source_generation = feature.source_generation, .source_sequence = feature.sr_sequence,
-        .jitter_uv = *spatial_jitter_uv, .recording = submission::ObserveRecording(command_list)};
+        .jitter_uv = *spatial_jitter_uv, .recording = submission::ObserveRecording(command_list),
+        .bridge_delivery = (bridge_source != nullptr ? look_chain.delivery->receipt : nullptr)};
   }
   if (executed < 0) {
     // Fresh-slot maturation: NR did not run, the image passed through.

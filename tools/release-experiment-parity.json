@@ -69,6 +69,36 @@
       ]
     },
     {
+      "id": "bridge-upscaled-foveated-stage",
+      "state": "ready",
+      "intent": [],
+      "globalIntent": ["NRFoveatedEnabled"],
+      "commands": [],
+      "producer": "DX11 Bridge can consume a registered current SR output and guides from the same immediate context on its private D3D12 list.",
+      "consumer": "The actual DX11 copy handback must approve color before the next compact model can reuse its prior guide state or the cost monitor accepts a spatial sample.",
+      "success": "Both builds keep the configured 64x43 cap and send 45x30 color, motion and depth to Feature 18 while delivering full-size color and original alpha to the DX11 consumer.",
+      "refusal": "A create-only recording and an unfinished or rejected handback do not count as a completed spatial frame.",
+      "fallback": "A partial jitter pair uses the regular grid and native guides. Restoring the complete pair rebuilds the spatial model history.",
+      "sources": [
+        ["dlssnr.hpp", "prior.bridge_delivery->verdict.load"],
+        ["gpu_timers.hpp", "s.color_delivery->verdict.load"],
+        ["d3d11_bridge.hpp", "bridge_recording.look_delivery->Resolve(delivered && completed"]
+      ],
+      "cases": [
+        {
+          "suite": "bridge-motion",
+          "name": "foveated-upscaled",
+          "log": "warp-foveated-upscaled",
+          "existingTrace": true,
+          "receipt": "^PASS foveated-bridge-upscaled WARP\\+MOCK cap=64x43 model=45x30 handback=accepted missing-jitter=uniform$",
+          "scenarios": ["bridge-upscaled-spatial-delivery"],
+          "expect": {
+            "bridge-upscaled-spatial-delivery": "^(?<trace>PASS foveated-bridge-upscaled WARP\\+MOCK cap=64x43 model=45x30 handback=accepted missing-jitter=uniform)$"
+          }
+        }
+      ]
+    },
+    {
       "id": "shared-depth-policy",
       "state": "ready",
       "intent": ["NRMissingDepthPolicy"],

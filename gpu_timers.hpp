@@ -30,6 +30,7 @@
 
 #include "brand.h"
 #include "adaptive_resolution.hpp"
+#include "look_accumulation_delivery.hpp"
 #include "output_framerate.hpp"
 
 #include <algorithm>
@@ -38,6 +39,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 
 #include <d3d12.h>
@@ -186,6 +188,7 @@ struct Segment {
   uint64_t benchmark_token = 0;
 #endif
   adaptive_resolution::Frame adaptive;
+  std::shared_ptr<look::ColorReceipt> color_delivery;
   bool adaptive_stable = true;
   bool service_scope = false;
   ID3D12GraphicsCommandList* service_list = nullptr;  // Borrowed only while current.active.
@@ -402,7 +405,9 @@ inline bool Ensure(ID3D12Device* device) {
 }
 
 inline bool DeliveryReady(const Segment& s) {
-  return s.adaptive.delivery == nullptr || *s.adaptive.delivery == adaptive_resolution::DeliveryReceipt::DELIVERED;
+  return (s.adaptive.delivery == nullptr || *s.adaptive.delivery == adaptive_resolution::DeliveryReceipt::DELIVERED)
+      && (s.color_delivery == nullptr
+          || s.color_delivery->verdict.load(std::memory_order_acquire) == look::ColorAcceptance::ACCEPTED);
 }
 
 inline void PublishCompleted(const Stats& sample, uint32_t pass_begin, uint32_t pass_count) {
@@ -1027,7 +1032,9 @@ inline void Poll(bool exact_proofs, bool log) {
         if (s.completed_ns == 0) s.completed_ns = NowNs();
         // Keep the existing segment and exact proof until the consumer
         // answers. Other segments continue through this poll independently.
-        if (s.adaptive.delivery != nullptr && *s.adaptive.delivery == adaptive_resolution::DeliveryReceipt::PENDING) {
+        if ((s.adaptive.delivery != nullptr && *s.adaptive.delivery == adaptive_resolution::DeliveryReceipt::PENDING)
+            || (s.color_delivery != nullptr
+                && s.color_delivery->verdict.load(std::memory_order_acquire) == look::ColorAcceptance::PENDING)) {
           continue;
         }
       }

@@ -734,6 +734,8 @@ Feature18 Create／Evaluate 并发安全；结束后恢复环境变量。
 
 `-Suite foveated-nr -SoftwareOnly` 验证紧凑布局的坐标、采样及 GPU 写回。`-Suite fg-native -NativeCase foveated-stage-resolution -SoftwareOnly` 另用 WARP 和模型替身走实际 DX12 超分后单 Pass，核对相同全局分辨率开／关时真正送给模型的尺寸、连续历史，以及紧凑模型创建被拒后的常规回退。SDR 同阶段双 Pass 另核两个独立模型和历史、共享一份紧凑引导、前一编辑实际到达后一层、后层拒绝时当帧完整原色及后续常规回退，并保留异工作尺寸的常规链。另以自适应上档／下档／上档的实际完成回执验证两层可以同时作用：外层保留 64×43／43×29／64×43，真正求值为 45×30／30×20／45×30。夹具显式请求各档，真实游戏的 FPS 控档触发和帧时间是单独证据。同入口的 `-NativeCase foveated-stage-hdr-relative` 验证相对线性 FP16 V6 的实际紧凑输入、原 alpha、Feed v2 的常规回退，以及强制暗部补偿进入最终写回。`-NativeCase foveated-stage-hdr-scrgb,foveated-stage-hdr10` 分别核对绝对亮度 scRGB 和 10 位 PQ 的 V6 Display 紧凑输入、连续历史和原 alpha，另以同样的输入验证 Auto／Feed v2 走常规布局。上述用例均为 WARP 加模型替身。
 
+`-Suite bridge-motion -BridgeCase foveated-upscaled -SoftwareOnly` 验证 DX11 桥接超分后在两侧 WARP 设备上的同一来源：只有真实 D3D11 消费者收到紧凑结果才可发布布局与前帧证明。保留源 alpha；当当前 jitter 缺少一轴时实际送模回到常规网格，补全后重建紧凑历史。
+
 `-Suite fg-native -NativeCase foveated-nr-host-cost-native` 用真实 Feature 18 测量固定 67% 工作分辨率时，空间布局叠加后的 GPU 开销。提供 `-NativeNgxProjectIdPath`、`-NativeNgxSdkLibraryDirectory`、`-NativeNgxRuntimePath` 和 `-NativeNgxSrRuntimePath`；按原工具约定引用只读 SDK／Runtime。该用例采用确定性合成 SR 结果、原生导引和生产 NR 路径，检查每臂实际采用的尺寸、GPU 完成和历史发布。
 
 `-NativeCase foveated-nr-host-cost-v6-relative-native` 沿用同一套运行时和三臂计时方法，改用真实相对线性 FP16 V6／Feed v1 输入；另核对换用紧凑布局后的实际 HDR 模型合同、非恒等 RGB 写回和逐像素原 alpha。两项原生用例按输出目录分别保存同名 JSON。
