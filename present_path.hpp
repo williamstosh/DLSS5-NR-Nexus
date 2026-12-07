@@ -5072,6 +5072,10 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     if (motion != nullptr && guides != nullptr && motion == guides->motion) {
       recording_target.nr_motion_source = MotionSource::NATIVE;
       recording_target.look_native_motion = identified_frame && !target.warm_neutral_guides;
+      if (recording_target.look_native_motion || target.temporal_native_current) {
+        recording_target.look_native_jitter_uv = LookJitter(guides->contract);
+        recording_target.look_native_jitter_unknown = !recording_target.look_native_jitter_uv;
+      }
     } else if (motion != nullptr && slot->temporal_output.motion_ready && motion == slot->temporal_output.motion) {
       recording_target.nr_motion_source = (used_motion_source != MotionSource::UNAVAILABLE
           ? std::optional{used_motion_source} : std::nullopt);
@@ -7854,6 +7858,12 @@ inline void RunPresentPath(
   target.temporal_native_motion = guides != nullptr && native_motion_present;
   target.temporal_native_depth = guides != nullptr && native_depth_present;
   target.temporal_native_depth_source = (guides != nullptr ? guides->native_depth_source : 0);
+  if (d3d11 && target.temporal_native_current && target.temporal_native_motion) {
+    // The final color has already been de-jittered. Only the original guide's
+    // raster still needs the captured phase; neither NR nor the FG camera changes.
+    target.look_native_jitter_uv = LookJitter(guides->contract);
+    target.look_native_jitter_unknown = !target.look_native_jitter_uv;
+  }
   std::shared_ptr<const StreamlineCameraFrame> dx11_camera;
   uintptr_t dx11_camera_motion = 0, dx11_camera_depth = 0;
   if (d3d11 && target.temporal_xefg_camera && target.temporal_native_motion) {

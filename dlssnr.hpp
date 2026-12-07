@@ -1345,6 +1345,7 @@ struct PresentTarget {
   temporal_guides::Rect temporal_visible;
   bool look_native_motion = false;
   bool look_native_jitter_unknown = false;
+  std::optional<std::array<float, 2>> look_native_jitter_uv;
   present_frame_policy::Frame look_native_fg_frame;
   bool temporal_native_motion = false, temporal_native_depth = false;
   bool temporal_native_current = false;
@@ -11945,7 +11946,8 @@ struct LookChain {
   std::shared_ptr<look::ColorDelivery> delivery;
 };
 
-inline std::optional<std::array<float, 2>> LookJitter(const EvaluationContract& frame) {
+template <typename GuideContract>
+inline std::optional<std::array<float, 2>> LookJitter(const GuideContract& frame) {
   if (!frame.has_jitter || frame.input_width == 0u || frame.input_height == 0u
       || !std::isfinite(frame.jitter_x) || !std::isfinite(frame.jitter_y)) return std::nullopt;
   return std::array{frame.jitter_x / static_cast<float>(frame.input_width),
@@ -11987,7 +11989,11 @@ inline void DescribeLookSource(
     if ((present->look_native_motion || (present->temporal_native_current && present->temporal_native_motion))
         && !present->temporal_motion_bound && frame.motion != nullptr) {
       chain->origin = look::AccumulationMotion::NATIVE;
-      if (present->look_native_jitter_unknown || present->temporal_native_jitter_uv.has_value()) {
+      if (present->look_native_jitter_unknown) {
+        jitter.reset();
+      } else if (present->look_native_jitter_uv) {
+        jitter = present->look_native_jitter_uv;
+      } else if (present->temporal_native_jitter_uv) {
         jitter = present->temporal_native_jitter_uv;
       }
     } else if (present->temporal_motion_bound && present->look_bound_motion == frame.motion) {

@@ -125,6 +125,8 @@ struct ModelObservation {
   uint32_t height;
   ID3D12Resource* depth;
   ID3D12Resource* control_mask;
+  float jitter_x = 0.f;
+  float jitter_y = 0.f;
 };
 std::vector<ModelObservation> model_observations;
 uint32_t fail_model_call = 0;
@@ -281,7 +283,8 @@ NVSDK_NGX_Result NVSDK_CONV MotionEvaluateModel(ID3D12GraphicsCommandList* list,
       static_cast<uint32_t>(native::GetD3D12Resource(parameters, "DLSSNR.Color")->GetDesc().Width),
       native::GetD3D12Resource(parameters, "DLSSNR.Color")->GetDesc().Height,
       native::GetD3D12Resource(parameters, "DLSSNR.Depth"),
-      native::GetD3D12Resource(parameters, "DLSSNR.ControlMask")});
+      native::GetD3D12Resource(parameters, "DLSSNR.ControlMask"),
+      native::GetFloat(parameters, "DLSSNR.JitterOffsetX"), native::GetFloat(parameters, "DLSSNR.JitterOffsetY")});
   if (model_calls == fail_model_call) return NVSDK_NGX_Result_Fail;
   if (fail_model_width_once != 0 && model_observations.back().width == fail_model_width_once) {
     fail_model_width_once = 0;
@@ -1624,6 +1627,139 @@ int main(int argc, char** argv) {
       Check(copy_backs == copies_before + 2 && consume() == healthy_pixels,
           "the next healthy dual-Pass group consumes current pixels with Reset cleared");
       std::cout << "BRIDGE_ORDINARY_PRESENT_RECOVERY first_reset=1,1 next_reset=0,0 copies=1,1 passes=2,2\n";
+
+      // Exercise the host's real Present route, not the manually assembled
+      // PresentTarget used to stall the dual-pass queue above.
+      namespace accumulation = renodx::addons::dlss5::look;
+      namespace companion = renodx::addons::dlss5::temporal_backend::client;
+      application.queue.native = raw_context;
+      native::debug_bypass_host_look.store(false);
+      native::look_accumulation_mode.store(0);
+      {
+        std::unique_lock lock(companion::modules.mutex);
+        // The application clock requires the companion to be present. This
+        // stand-in owns no output and provides neither guides nor camera data.
+        companion::modules.current = std::make_shared<companion::Module>();
+      }
+      native::temporal_guide_estimation_enabled.store(false);
+      native::present_guides.store(native::kPresentGuidesOptional);
+      native::stack_passes.store(1);
+      native::look_accumulation_ms.store(accumulation::kAccumulationMaxMs);
+      native::dedupe_mode.store(renodx::addons::dlss5::kDedupePerEvaluate);
+      native::ngx11_slot_real[0].create = reinterpret_cast<void*>(&MotionCreateSource);
+      native::ngx11_slot_real[0].release = reinterpret_cast<void*>(&MotionReleaseSource);
+      const std::vector<std::array<float, 2>> velocities(zeros.size(), {2.5f, -1.25f});
+      const auto guide = make_texture(adaptive_output_width, adaptive_output_height, DXGI_FORMAT_R32G32_FLOAT,
+          D3D11_BIND_SHADER_RESOURCE, velocities.data(), adaptive_output_width * sizeof(velocities[0]));
+      params::OwnedParameters sr;
+      sr.Set(NVSDK_NGX_Parameter_Color, static_cast<ID3D11Resource*>(output.Get()));
+      sr.Set(NVSDK_NGX_Parameter_Output, static_cast<ID3D11Resource*>(backbuffer));
+      sr.Set(NVSDK_NGX_Parameter_MotionVectors, static_cast<ID3D11Resource*>(guide.Get()));
+      sr.Set(NVSDK_NGX_Parameter_Depth, static_cast<ID3D11Resource*>(present_depth.Get()));
+      sr.Set(NVSDK_NGX_Parameter_Width, adaptive_output_width);
+      sr.Set(NVSDK_NGX_Parameter_Height, adaptive_output_height);
+      sr.Set(NVSDK_NGX_Parameter_OutWidth, adaptive_output_width);
+      sr.Set(NVSDK_NGX_Parameter_OutHeight, adaptive_output_height);
+      sr.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
+          int(NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes));
+      sr.Set(NVSDK_NGX_Parameter_MV_Scale_X, 1.f);
+      sr.Set(NVSDK_NGX_Parameter_MV_Scale_Y, 1.f);
+      source_create_result = reinterpret_cast<NVSDK_NGX_Handle*>(uintptr_t{0xD516});
+      NVSDK_NGX_Handle* sr_handle = nullptr;
+      Check(NVSDK_NGX_SUCCEED(native::HookedCreateFeature11Slot<0>(
+                context.Get(), native::kFeatureDlss, &sr, &sr_handle)) && sr_handle == source_create_result,
+          "create the game SR source on the actual Present D3D11 device");
+      constexpr float jitter_y = -0.25f;
+      const auto present_source_frame = [&](float jitter_x, bool has_jitter_y) {
+        auto parameters = sr;
+        parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, jitter_x);
+        if (has_jitter_y) {
+          parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, jitter_y);
+        }
+        const auto calls = model_calls;
+        Check(NVSDK_NGX_SUCCEED(native::Ngx11Evaluate(0, "Present native motion fixture", context.Get(),
+                  sr_handle, &parameters, [&] {
+                    raw_context->UpdateSubresource(backbuffer, 0, nullptr, output_pixels.data(), adaptive_output_width * 8, 0);
+                    return NVSDK_NGX_Result_Success;
+                  })) && model_calls == calls,
+            "successful game SR writes the exact registered backbuffer without inline NR");
+        const auto source_sequence = native::features.at(sr_handle).sr_sequence;
+        const auto capture = std::ranges::find_if(native::present_guide_sets, [&](const auto& guides) {
+          return guides.serial != 0 && guides.source_handle == sr_handle && guides.sr_sequence == source_sequence;
+        });
+        Check(capture != std::ranges::end(native::present_guide_sets) && capture->output == identity
+                  && capture->sr_source.resource == buffer && capture->native_motion_source
+                      == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(guide.Get()))
+                  && capture->sr_context == renodx::utils::directx::NativeIdentity(raw_context)
+                  && capture->contract.has_jitter == has_jitter_y
+                  && (!has_jitter_y || (capture->contract.jitter_x == jitter_x && capture->contract.jitter_y == jitter_y)),
+            "production SR capture proves guide, output, immediate context and original jitter");
+        const auto copies = copy_backs;
+        host::Dispatch<reshade::addon_event::present>(&application.queue, &application, nullptr, nullptr, 0u, nullptr);
+        host::Dispatch<reshade::addon_event::finish_present>(&application.queue, &application);
+        Check(!stream.temporal_fg_owner && !native::EffectiveIndependentFgEnabled() && stream.temporal_source_new
+                  && stream.temporal_source.pair.current.output == identity,
+            "observed application Present remains on the ordinary FG-off owner");
+        const bool delivered = (model_calls == calls + 1 && copy_backs == copies + 1);
+        if (delivered) {
+          const auto& twins = native::bridge_sets.at(stream.Handle())[0];
+          WaitForGpu(native::bridge.fence_done12, twins.last_value);
+          Check(stream.consumed_serial == capture->serial && twins.motion_convert
+                    && native::bridge.fence_done12->GetCompletedValue() >= twins.last_value,
+              "the current native capture actually reaches the widened, completed Bridge Present");
+          Check(model_observations.back().jitter_x == 0.f && model_observations.back().jitter_y == 0.f,
+              "ordinary Present does not pass game raster jitter to the de-jittered NR model");
+        }
+        return delivered;
+      };
+      const std::array<uint16_t, 4> current_model{0x3a7b, 0x3a00, 0x3b33, 0x3b00};
+      model_rgba = current_model;
+      bool present_ready = false;
+      for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 8 && !present_ready; ++attempt) {
+        present_ready = present_source_frame(.25f, true);
+      }
+      Check(present_ready, "the production ordinary Present route reaches real single-Pass copy-back");
+      const auto current = consume();
+      Check(current != original, "the consumer reads the current edit with accumulation disabled");
+      native::look_accumulation_mode.store(1);
+      (*model_rgba)[0] = 0x3acd;
+      const auto observe_present_history = [&](float jitter_x, bool reads_prior) {
+        Check(present_source_frame(jitter_x, true), "the true ordinary Present continues delivering native-motion NR");
+        auto& feature = native::features.at(stream.Handle());
+        auto& history = feature.slots[0].look_history.state;
+        const auto& jitter = feature.look_current_jitter;
+        std::cout << "OBS Present Look application=" << stream.temporal_source.pair.current.source.sequence
+                  << " look_sequence=" << feature.look_source.pair.current.source.sequence
+                  << " jitter_x=" << (jitter ? (*jitter)[0] : -999.f)
+                  << " jitter_y=" << (jitter ? (*jitter)[1] : -999.f)
+                  << " pending=" << history.pending.has_value()
+                  << " prior=" << (history.pending && history.pending->candidate.read_prior)
+                  << " verdict=" << (history.pending ? int(history.pending->receipt->verdict.load()) : -1) << '\n';
+        Check(jitter == std::optional{std::array{jitter_x / adaptive_output_width, jitter_y / adaptive_output_height}}
+                  && history.pending && history.pending->candidate.read_prior == reads_prior
+                  && history.pending->receipt->verdict.load() == accumulation::ColorAcceptance::ACCEPTED,
+            "actual FG-off Present queues a color-accepted Look write with the native SR jitter");
+        history.Poll();
+        const auto& source = stream.temporal_source.pair.current;
+        Check(history.timeline.published != 0 && renodx::addons::dlss5::temporal_guides::SameContent(history.timeline.spatial, source)
+                  && renodx::addons::dlss5::temporal_guides::SameContent(history.timeline.observation, source)
+                  && history.accepted_motion == accumulation::AccumulationMotion::NATIVE,
+            "the consumer advances only the current application history from native motion");
+      };
+      observe_present_history(.25f, false);
+      *model_rgba = current_model;
+      observe_present_history(-.25f, true);
+      const auto accumulated = consume();
+      const auto center = (size_t{adaptive_output_height / 2} * adaptive_output_width + adaptive_output_width / 2) * 8;
+      Check(std::memcmp(accumulated.data() + center, current.data() + center, 8) != 0,
+          "the real Present consumer sees history change an interior moving pixel");
+      Check(present_source_frame(.25f, false), "a partial jitter pair keeps current-frame NR delivery");
+      auto& history = native::features.at(stream.Handle()).slots[0].look_history.state;
+      Check(!history.pending && history.timeline.observation.source.sequence
+                    < stream.temporal_source.pair.current.source.sequence && consume() == current,
+          "missing jitter on the same source leaves the previous observation and preserves exact current RGBA");
+      Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeature11Slot<0>(sr_handle)), "release the game SR through its original wrapper");
+      std::cout << "PASS FG-off D3D11 Present native SR jitter, actual history and current-only partial-jitter fallback\n";
       native::RetirePresentStream(&application);
       host::Dispatch<reshade::addon_event::destroy_swapchain>(&application, false);
       native::ReleaseBridge();

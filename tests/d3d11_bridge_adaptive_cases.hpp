@@ -29,7 +29,8 @@ struct Device final : nr::test::vk::DeviceApiStubs {
 
 struct Queue final : reshade::api::command_queue {
   Device* device = nullptr;
-  uint64_t get_native() const override { return 0; }
+  ID3D11DeviceContext* native = nullptr;
+  uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(native); }
   void get_private_data(const uint8_t[16], uint64_t*) const override { throw std::logic_error("queue data"); }
   void set_private_data(const uint8_t[16], uint64_t) override { throw std::logic_error("queue data"); }
   reshade::api::device* get_device() override { return device; }
