@@ -1,0 +1,12 @@
+# BG3 Vulkan: offline exact-save recognition
+
+    python -B tools/game-test/bg3_scene.py menu <existing-ocr-json> --state main
+    python -B tools/game-test/bg3_scene.py menu <existing-ocr-json> --state load --target-title "<exact visible save name>"
+    python -B tools/game-test/bg3_scene.py menu <existing-ocr-json> --state selected --target-title "<exact visible save name>"
+    python -B tools/game-test/bg3_scene.py scene <network-session-log-or-suffix> --target-id "<exact save request ID>" --offset <start-byte>
+
+Output is a JSON match receipt; 0 means matched and 1 means the target was not found. Input and output stay with the invoking task. The commands read saved OCR rows or a fresh, single-session network log segment. They never start a process, select a window, press a key or adjust settings. The Python entry points can be reused by a launcher which already has verified task ownership. For live input, the historical driver also required the same action and a stable point within 12 px across two successive OCR samples, plus its foreground check. The offline helper checks one sample at a time.
+
+The default main-menu route opens Load Game to pick the exact save. Pass --continue-target-proven only if the current Continue choice was verified independently. With the menu and save strings kept in the invoking task, no player's save identifier is recorded in the source. The network check requires the exact requested ID then the LoadSession to LoadLevel transition in the same suffix; it detects an unexpected request and does not establish frame generation, NR or final presentation.
+
+Evidence: the earlier BG3 Vulkan regression flow kept bg3_exact_save_menu.py with run-bg3-estimation-toggle-off.py in temporary task artifacts. Its cited windows reached the exact scene and collected receipts, but the retained Steam process records, including the inspected 16 Vulkan guide/estimation results, did not qualify the task-owned termination path. This is the reusable recognition only. The software tests exercise exact save choice, ambiguous menus, and the log ordering. Neither the historical results nor these tests establish a new unattended launcher.
