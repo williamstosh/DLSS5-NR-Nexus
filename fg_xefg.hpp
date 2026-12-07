@@ -538,6 +538,10 @@ struct Context {
   uintptr_t proxy_identity = 0;
   uintptr_t observed_receiver_identity = 0;
   HWND observed_receiver_window = nullptr;
+  // These use the existing declaration serial, but track the SDK receiver
+  // independently of frame history and SetEnabled.
+  uint64_t receiver_change = 0;
+  uint64_t receiver_read = 0;
   abi::Init init{};
   DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   std::map<uint32_t, std::shared_ptr<Frame>> frames;
@@ -1025,8 +1029,9 @@ inline ComPtr<IUnknown> D3D12SourceDeviceIdentity(IDXGISwapChain* swapchain) {
   return ComPtr<IUnknown>(renodx::utils::directx::NativeIdentity(device.Get()));
 }
 
-inline uint64_t InvalidateBridgeOff(void* handle, const char* reason,
-    bool invalidate_context = false, bool invalidate_proxy = false) {
+enum class ReceiverOperation { INITIALIZE, GET_SWAPCHAIN, DESTROY };
+
+inline uint64_t InvalidateBridgeOff(void* handle, const char* reason, ReceiverOperation operation) {
   std::unique_lock lock(state.mutex);
   if (const auto it = state.contexts.find(handle); it != state.contexts.end()) {
     auto& context = *it->second;
@@ -1035,19 +1040,32 @@ inline uint64_t InvalidateBridgeOff(void* handle, const char* reason,
     context.bridge_after_observation = {};
     context.bridge_off_reason = reason;
     context.bridge_declaration = ++state.bridge_declaration;
-    if (invalidate_context || invalidate_proxy) {
-      context.ordinary_off_epoch = 0;
-      ClearBridgeSourceObservationsLocked(&context, reason);
-    }
-    if (invalidate_context) {
-      context.bridge_context_ready = false;
-    }
-    if (invalidate_proxy) {
+    context.ordinary_off_epoch = 0;
+    ClearBridgeSourceObservationsLocked(&context, reason);
+    if (operation == ReceiverOperation::GET_SWAPCHAIN) {
       context.bridge_proxy_ready = false;
+      if (context.receiver_change == 0) context.receiver_read = context.bridge_declaration;
+    } else {
+      context.bridge_context_ready = false;
+      context.receiver_change = context.bridge_declaration;
+      context.receiver_read = 0;
+      if (operation == ReceiverOperation::INITIALIZE) {
+        context.observed_receiver_identity = 0;
+        context.observed_receiver_window = nullptr;
+      }
     }
     return context.bridge_declaration;
   }
   return 0;
+}
+
+inline void FinishReceiverChange(void* handle, uint64_t declaration) {
+  if (declaration == 0) return;
+  std::unique_lock lock(state.mutex);
+  if (const auto it = state.contexts.find(handle); it != state.contexts.end()
+      && it->second->receiver_change == declaration) {
+    it->second->receiver_change = 0;
+  }
 }
 
 inline std::shared_ptr<Frame> GetFrame(Context* context, uint32_t id) {
@@ -3031,7 +3049,7 @@ struct SdkHooks {
     }
 #endif
     if (!stopped.load()) PinRuntimeCallback();
-    InvalidateBridgeOff(handle, "context_initializing", true);
+    const auto declaration = InvalidateBridgeOff(handle, "context_initializing", ReceiverOperation::INITIALIZE);
     const auto status = reinterpret_cast<int32_t (*)(void*, ID3D12CommandQueue*, const abi::Init*)>(modules[Index].real[0])(
         handle, queue, parameters);
     if (status == 0 && modules[Index].complete && !stopped.load()) {
@@ -3046,6 +3064,7 @@ struct SdkHooks {
                    );
       } catch (...) { PublishResult(Result::FAILED); }
     }
+    FinishReceiverChange(handle, declaration);
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
     if (probe_init.owner) {
       fg_output_probe::FinishXefgInit(static_cast<uint32_t>(Index), reinterpret_cast<uintptr_t>(handle), status);
@@ -3074,7 +3093,7 @@ struct SdkHooks {
     }
 #endif
     if (!stopped.load()) PinRuntimeCallback();
-    InvalidateBridgeOff(handle, "context_initializing", true);
+    const auto declaration = InvalidateBridgeOff(handle, "context_initializing", ReceiverOperation::INITIALIZE);
     const auto status = reinterpret_cast<int32_t (*)(void*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
         const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, ID3D12CommandQueue*, IDXGIFactory2*, const abi::Init*)>(modules[Index].real[1])(
         handle, window, description, fullscreen, queue, factory, parameters);
@@ -3090,6 +3109,7 @@ struct SdkHooks {
                    );
       } catch (...) { PublishResult(Result::FAILED); }
     }
+    FinishReceiverChange(handle, declaration);
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
     if (probe_init.owner) {
       fg_output_probe::FinishXefgInit(static_cast<uint32_t>(Index), reinterpret_cast<uintptr_t>(handle), status);
@@ -3102,7 +3122,7 @@ struct SdkHooks {
   }
   static int32_t GetSwapchain(void* handle, REFIID iid, void** output) {
     if (!stopped.load()) PinRuntimeCallback();
-    const auto declaration = InvalidateBridgeOff(handle, "proxy_observation_changed", false, true);
+    const auto declaration = InvalidateBridgeOff(handle, "proxy_observation_changed", ReceiverOperation::GET_SWAPCHAIN);
     const auto status = reinterpret_cast<int32_t (*)(void*, REFIID, void**)>(modules[Index].real[2])(handle, iid, output);
     if (status == 0 && output != nullptr && *output != nullptr && !stopped.load()) {
       try {
@@ -3117,7 +3137,7 @@ struct SdkHooks {
         {
           std::unique_lock lock(state.mutex);
           if (const auto it = state.contexts.find(handle); it != state.contexts.end()
-              && it->second->bridge_declaration == declaration) {
+              && declaration != 0 && it->second->receiver_read == declaration && !stopped.load()) {
             // The public SDK receipt establishes the receiver even when its
             // Present hook cannot be installed or generation is disabled.
             it->second->observed_receiver_identity = receiver_identity;
@@ -3694,7 +3714,7 @@ struct SdkHooks {
     const std::lock_guard probe_lifecycle(fg_output_probe::xefg_lifecycle_mutex);
 #endif
     if (!stopped.load()) PinRuntimeCallback();
-    InvalidateBridgeOff(handle, "context_destroying", true);
+    const auto declaration = InvalidateBridgeOff(handle, "context_destroying", ReceiverOperation::DESTROY);
     const auto status = reinterpret_cast<int32_t (*)(void*)>(modules[Index].real[8])(handle);
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
     xefg_present_probe::Observe([&] {
@@ -3707,7 +3727,8 @@ struct SdkHooks {
     if (status == 0) {
       std::array<uintptr_t, 2> affected{};
       std::unique_lock lock(state.mutex);
-      if (const auto it = state.contexts.find(handle); it != state.contexts.end()) {
+      if (const auto it = state.contexts.find(handle); it != state.contexts.end()
+          && declaration != 0 && it->second->receiver_change == declaration) {
         affected = {it->second->proxy_identity, it->second->application_swapchain_identity};
         ReleaseFrames(it->second.get());
         // Keep recordings that can still replay alive; submission owns only
@@ -3726,6 +3747,10 @@ struct SdkHooks {
       }
       RefreshOwnership();
       ReconcileNrService();
+    } else {
+      // A failed SDK Destroy does not relinquish the verified receiver. Its
+      // owner can continue presenting B with generation disabled.
+      FinishReceiverChange(handle, declaration);
     }
     return status;
   }
@@ -4759,6 +4784,9 @@ inline void Stop() noexcept {
     temporal_callbacks = std::exchange(internal::state.temporal, {});
     for (const auto& [handle, context] : internal::state.contexts) {
       internal::RevokeBridgeSourceLinkLocked(context.get(), "source_observation_stopped");
+      context->observed_receiver_identity = 0;
+      context->observed_receiver_window = nullptr;
+      context->receiver_read = 0;
       output_framerate::ReleaseXeFGOutput(context->output_identity);
       context->output_identity = {};
     }
@@ -4853,7 +4881,7 @@ inline bool OwnsStandaloneImage(HMODULE image) noexcept {
 // The SDK observation registry covers external images. Standalone XeFG's
 // reserved image never registers its proxy here.
 inline bool HasExternalReceiver(HWND window, IDXGISwapChain1* physical = nullptr) noexcept {
-  if (window == nullptr) return false;
+  if (window == nullptr || internal::stopped.load(std::memory_order_acquire)) return false;
   uintptr_t identity = 0;
   if (physical != nullptr) {
     HWND actual = nullptr;
@@ -4861,6 +4889,7 @@ inline bool HasExternalReceiver(HWND window, IDXGISwapChain1* physical = nullptr
     identity = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(physical));
   }
   std::shared_lock lock(internal::state.mutex);
+  if (internal::stopped.load(std::memory_order_acquire)) return false;
   return std::ranges::any_of(internal::state.contexts, [&](const auto& entry) {
     const auto& context = *entry.second;
     const auto receiver = context.observed_receiver_identity;

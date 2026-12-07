@@ -2244,6 +2244,7 @@ static std::shared_mutex standalone_xefg_retirement_mutex;
 struct StandaloneXeFGRetirement {
   void* owner = nullptr;
   HWND window = nullptr;
+  temporal_backend::standalone_xefg_present::RetirementScope scope;
   bool checking = false;
 };
 static std::vector<StandaloneXeFGRetirement> standalone_xefg_retirements;
@@ -2252,14 +2253,22 @@ inline void RetainStandaloneXeFGRetirement(void* owner, xefg_swapchain_result_t,
   std::unique_lock lock(standalone_xefg_retirement_mutex);
   if (std::ranges::find(standalone_xefg_retirements, owner, &StandaloneXeFGRetirement::owner)
       == standalone_xefg_retirements.end()) {
-    standalone_xefg_retirements.push_back({.owner = owner, .window = static_cast<HWND>(window)});
+    const auto* candidate = static_cast<const temporal_backend::standalone_xefg_present::Owner*>(owner);
+    standalone_xefg_retirements.push_back({.owner = owner, .window = static_cast<HWND>(window),
+                                          .scope = candidate->retirement_scope});
   }
 }
 
-inline bool StandaloneXeFGWindowRetiring(HWND window) {
+inline auto PendingStandaloneXeFGWindowRetirement(HWND window) {
+  using Scope = temporal_backend::standalone_xefg_present::RetirementScope;
   std::shared_lock lock(standalone_xefg_retirement_mutex);
-  return std::ranges::find(standalone_xefg_retirements, window, &StandaloneXeFGRetirement::window)
-         != standalone_xefg_retirements.end();
+  auto scope = Scope::NONE;
+  for (const auto& retirement : standalone_xefg_retirements) {
+    if (retirement.window != window) continue;
+    if (retirement.scope == Scope::WINDOW) return Scope::WINDOW;
+    scope = retirement.scope;
+  }
+  return scope;
 }
 
 inline void ReleaseRestoredStandaloneXeFGImages() noexcept {
@@ -2591,8 +2600,11 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
   using namespace temporal_backend;
   const bool managed_handoff = handoff == StandaloneXeFGHandoff::DX11 || handoff == StandaloneXeFGHandoff::DX12;
   const bool dx11 = handoff == StandaloneXeFGHandoff::DX11 || handoff == StandaloneXeFGHandoff::DX11_LEGACY;
-  if (window == nullptr || window->library_path == nullptr || window->description == nullptr
-      || fg::xefg::OwnsStream()) return WindowResult::INVALID_INPUT;
+  if (window == nullptr || window->library_path == nullptr || window->description == nullptr) {
+    return WindowResult::INVALID_INPUT;
+  }
+  if (dx11 && fg::xefg::HasExternalReceiver(window->window)) return WindowResult::EXTERNAL_PENDING;
+  if (fg::xefg::OwnsStream()) return WindowResult::INVALID_INPUT;
   try {
     const auto frame_generation_path = std::filesystem::path(window->library_path).lexically_normal().make_preferred();
     const auto latency_path = frame_generation_path.parent_path() / INDEPENDENT_XELL_DX12_DLL;
@@ -2705,6 +2717,8 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     if (created == WindowResult::READY && dx11 && fg::xefg::HasExternalReceiver(window->window)) {
       // A legacy SDK path may return its own proxy without using our physical
       // factory. A matching external receiver still owns the target HWND.
+      auto* const candidate = static_cast<standalone_xefg_present::Owner*>(*owner);
+      candidate->retirement_scope = standalone_xefg_present::ClassifyExternalReadyRetirement(*candidate, window->window);
       std::exchange(*output, nullptr)->Release();
       retirement_deferred = !standalone_xefg_present::TryDestroy(std::exchange(*owner, nullptr));
       created = WindowResult::EXTERNAL_PENDING;
@@ -2821,10 +2835,24 @@ inline HRESULT CreateIndependentDxgi(
     }
     return S_FALSE;
   };
+  using RetirementScope = standalone_xefg_present::RetirementScope;
+  const auto route_retirement = [&](RetirementScope scope, WindowResult result = WindowResult::FAILED) {
+    const auto route = standalone_xefg_present::RetirementFactoryResult(scope, result);
+    if (route == S_FALSE) {
+      return decline(Startup::EXTERNAL_PENDING, L"libxess_fg.dll",
+                     scope == RetirementScope::SDK_ONLY ? "external_xefg_receiver_sdk_retiring" : "external_xefg_receiver");
+    }
+    return route;
+  };
   try {
-    if (StandaloneXeFGWindowRetiring(request->window)) {
+    const auto pending = PendingStandaloneXeFGWindowRetirement(request->window);
+    if (pending != RetirementScope::NONE) {
       RetryStandaloneXeFGRetirements();
-      if (StandaloneXeFGWindowRetiring(request->window)) return DXGI_ERROR_INVALID_CALL;
+      auto remaining = PendingStandaloneXeFGWindowRetirement(request->window);
+      // This app call already encountered an external refusal. Even if the
+      // SDK-only disposal just finished, it must not start a new private flip.
+      if (remaining == RetirementScope::NONE && pending == RetirementScope::SDK_ONLY) remaining = pending;
+      if (const auto route = route_retirement(remaining); route != S_OK) return route;
     }
     if (!EffectiveIndependentFgEnabled()) return decline(Startup::NOT_REQUESTED);
     // An upstream FG provider can reach the native factory through ReShade's
@@ -2947,10 +2975,8 @@ inline HRESULT CreateIndependentDxgi(
       }
     }
     if (result != WindowResult::READY || *output == nullptr) {
-      if (StandaloneXeFGWindowRetiring(request->window)) return DXGI_ERROR_INVALID_CALL;
-      if (result == WindowResult::EXTERNAL_PENDING) {
-        return decline(Startup::EXTERNAL_PENDING, L"libxess_fg.dll", "external_xefg_receiver");
-      }
+      if (const auto route = route_retirement(PendingStandaloneXeFGWindowRetirement(request->window), result);
+          route != S_OK) return route;
       return decline(result == WindowResult::INVALID_INPUT ? Startup::UNSUPPORTED : Startup::FAILED);
     }
     const uint32_t installed_engine = (use_xefg ? 1u : 0u);
@@ -2970,7 +2996,8 @@ inline HRESULT CreateIndependentDxgi(
     if (module->retain_frontend_module != nullptr) module->retain_frontend_module();
     return S_OK;
   } catch (...) {
-    if (StandaloneXeFGWindowRetiring(request->window)) return DXGI_ERROR_INVALID_CALL;
+    if (const auto route = route_retirement(PendingStandaloneXeFGWindowRetirement(request->window));
+        route != S_OK) return route;
     return decline(Startup::FAILED);
   }
 }

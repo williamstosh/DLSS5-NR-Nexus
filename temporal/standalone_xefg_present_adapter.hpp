@@ -133,11 +133,20 @@ struct Handoff {
   xefg_swapchain_result_t cold_refusal = XEFG_SWAPCHAIN_RESULT_SUCCESS;
 };
 
+enum class RetirementScope { NONE, SDK_ONLY, WINDOW };
+
+inline HRESULT RetirementFactoryResult(RetirementScope scope, WindowResult result = WindowResult::FAILED) noexcept {
+  if (scope == RetirementScope::WINDOW) return DXGI_ERROR_INVALID_CALL;
+  if (scope == RetirementScope::SDK_ONLY || result == WindowResult::EXTERNAL_PENDING) return S_FALSE;
+  return S_OK;
+}
+
 struct Owner {
   std::shared_mutex mutex;
   std::unique_ptr<sdk::Window> window = std::make_unique<sdk::Window>();
   std::unique_ptr<Handoff> handoff;
   Options options;
+  RetirementScope retirement_scope = RetirementScope::WINDOW;
   WindowStatusDx12 status;
   WindowObserverDx12 observer = nullptr;
   void* observer_context = nullptr;
@@ -238,6 +247,20 @@ inline HRESULT CancelPending(void* context) noexcept {
   auto* owner = static_cast<Owner*>(context);
   std::unique_lock lock(owner->mutex);
   return CancelPendingLocked(owner);
+}
+
+// Inspect the unpublished READY owner before Close can release its proxy.
+inline RetirementScope ClassifyExternalReadyRetirement(const Owner& owner, HWND window) noexcept {
+  auto retained = (owner.handoff != nullptr ? owner.handoff->setup.retained_output : nullptr);
+  if (retained == nullptr && owner.window != nullptr) retained = owner.window->RetainPhysicalOutput();
+  IDXGISwapChain1* chain = (retained != nullptr ? retained->Chain() : nullptr);
+  if (chain == nullptr && owner.window != nullptr) chain = owner.window->SwapChain();
+  // A raw SDK proxy may retain a private chain even without a PhysicalOutput.
+  // Only a confirmed external identity or an absent chain permits pass-through.
+  if (chain == nullptr || (owner.options.external_receiver != nullptr && owner.options.external_receiver(window, chain))) {
+    return RetirementScope::SDK_ONLY;
+  }
+  return RetirementScope::WINDOW;
 }
 
 inline bool TryDestroy(void* context) noexcept {
@@ -559,6 +582,9 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
     owner->diagnostics.initialization_result = result;
     if (initialization != nullptr) *initialization = result;
     if (result < 0) {
+      // The controlled factory rejected the external receiver before it
+      // retained a chain or gave a Nexus presenter the HWND.
+      if (foreign_physical_receiver) owner->retirement_scope = RetirementScope::SDK_ONLY;
       retire_failed_create();
       return foreign_physical_receiver ? WindowResult::EXTERNAL_PENDING : WindowResult::FAILED;
     }
