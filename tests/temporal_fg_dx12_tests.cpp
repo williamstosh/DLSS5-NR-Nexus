@@ -377,10 +377,10 @@ class Dx11CapacityChain final : public DriverSwapchain {
 struct ManagedDx11Peer {
   ComPtr<Dx11CapacityChain> physical, receiver;
   Dx11FrontendFaults receiver_access;
-  bool host_base = false;
+  bool request_host_base = false, host_base = false;
   UINT selects = 0, legacy_selects = 0, selected_flags = 0;
   UINT resize_begins = 0, resizes = 0, legacy_resize_begins = 0;
-  UINT prepared = 0, presents = 0, test_calls = 0, disables = 0;
+  UINT prepared = 0, presents = 0, host_presents = 0, test_calls = 0, disables = 0;
   HRESULT next_resize = S_OK;
   HRESULT next_present = S_OK;
   backend::WindowFrameDx12 input{};
@@ -600,6 +600,7 @@ int wmain(int count, wchar_t** arguments) {
               auto& peer = *static_cast<ManagedDx11Peer*>(owner);
               ++peer.selects;
               peer.selected_flags = flags;
+              peer.host_base = peer.request_host_base;
               return peer.host_base;
             };
             const backend::standalone_xefg_output::ResizeBuffersRouteDx12 resize{
@@ -648,6 +649,7 @@ int wmain(int count, wchar_t** arguments) {
             ++peer.presents;
             const auto result = std::exchange(peer.next_present, S_OK);
             if (result != S_OK) return result;
+            if (peer.host_base) ++peer.host_presents;
             if (peer.read_queue != nullptr && peer.input.source_sequence == peer.read_attempt) {
               const auto& frame = peer.input;
               if (frame.complete_base == nullptr || frame.producer_fence == nullptr || frame.producer_value == 0
@@ -744,7 +746,7 @@ int wmain(int count, wchar_t** arguments) {
                         && WaitForSingleObject(cached.get(), 0) == WAIT_TIMEOUT,
                     "One physically retired frame must wake the original handle exactly once");
           };
-          peer.host_base = true;
+          peer.request_host_base = true;
           require(frontend->Present(0, DXGI_PRESENT_TEST) == S_OK && peer.test_calls == 1 && peer.selects == 2,
                   "TEST must not consume a managed source or change writer selection");
           retire_one();
@@ -753,7 +755,7 @@ int wmain(int count, wchar_t** arguments) {
                       && peer.selected_flags == DXGI_PRESENT_DO_NOT_WAIT && peer.legacy_selects == 0,
                   "The flags-aware selector must deliver a host B without generation");
           retire_one();
-          peer.host_base = false;
+          peer.request_host_base = false;
           render({0.f, 0.f, 1.f, 1.f});
           require(frontend->Present(0, 0) == S_OK && peer.input.enabled, "A replacement FG writer accepts B on the same physical chain");
           retire_one();
@@ -849,9 +851,13 @@ int wmain(int count, wchar_t** arguments) {
                     && peer.input.color_state == D3D12_RESOURCE_STATE_COMMON
                     && peer.input.producer_fence != nullptr && peer.input.producer_value != 0,
                 "Closed source must carry its producer dependency to the other queue");
+        peer.request_host_base = true;
         require(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == S_OK && peer.prepared == 1
-                    && peer.selects == 1 && peer.input.source_sequence == 1 && samples.count == 1 && read_done->GetCompletedValue() == 0,
-                "Same-source Present retry must issue its deferred read once and preserve the pending borrow");
+                    && peer.selects == 2 && peer.selected_flags == DXGI_PRESENT_DO_NOT_WAIT && peer.legacy_selects == 0
+                    && peer.host_presents == 1 && peer.physical->pending == 1 && peer.receiver_access.get_buffer_calls == 0
+                    && peer.input.source_sequence == 1 && peer.input.complete_base == first_image
+                    && samples.count == 1 && read_done->GetCompletedValue() == 0,
+                "A matching retry must select the new writer and present the original B without preparing another source");
         require(SUCCEEDED(producer_observed->SetEventOnCompletion(1, producer_event.get()))
                     && WaitForSingleObject(producer_event.get(), 75) == WAIT_TIMEOUT
                     && peer.input.producer_fence->GetCompletedValue() < peer.input.producer_value,
@@ -860,6 +866,7 @@ int wmain(int count, wchar_t** arguments) {
                     && read_done->GetCompletedValue() == 0,
                 "Releasing the producer must allow the independent reader to reach its own hold");
 
+        peer.request_host_base = false;
         render({0.f, 1.f, 0.f, 1.f});
         require(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == S_OK && peer.input.complete_base != first_image,
                 "The next source may use a different slot while the previous first read is held");
@@ -890,7 +897,7 @@ int wmain(int count, wchar_t** arguments) {
         }
         require(peer.read_completed->GetCompletedValue() == 1 && peer.physical->pending == 3 && peer.input.source_sequence == 3,
                 "All three source frames must be admitted once and in sequence");
-        std::cout << "DX11_MANAGED_FIRST_READ deferred_retry=1 held_producer=1 held_cross_queue_read=1 original_pixel=ff0000ff accepted=3\n";
+        std::cout << "DX11_MANAGED_FIRST_READ retry_writer_changed=1 held_producer=1 held_cross_queue_read=1 original_pixel=ff0000ff accepted=3\n";
       };
       if (managed_latency) {
         run(waitable_flag);

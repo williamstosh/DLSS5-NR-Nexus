@@ -1418,6 +1418,10 @@ class Frontend final : public IDXGISwapChain4 {
         std::unique_lock lock(frame_mutex);
         ClearApplicationAttempt();
         retain_source = false;
+      } else if (select_base_with_flags != nullptr) {
+        // The owner may move this exact ticket to the host after a setting
+        // change. It retains the closed image and the original Present call.
+        select_base_with_flags(window_owner, pending_flags);
       }
     }
     if (!pending) {
