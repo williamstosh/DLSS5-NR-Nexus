@@ -85,6 +85,7 @@ inline constexpr uint32_t SDK_PACE = 0x21ee30;
 inline constexpr uint32_t FIRST_RETURN = 0x220db2;
 inline constexpr uint32_t EXTRA_RETURN = 0x2202ed;
 inline constexpr uint32_t BASE_RETURN = 0x220467;
+inline constexpr uint32_t BASE_ONLY_RETURN = 0x220a57;
 inline constexpr uint32_t QUEUED_PACE_RETURN = 0x220416;
 inline constexpr uint32_t CONTEXT_TABLE = 0x157c3a0;
 inline constexpr uint32_t CHAIN_TABLE = 0x157a980;
@@ -623,7 +624,8 @@ class Controller {
     }
     // A standalone B is identifiable only in a bound, synchronous B-only
     // request. A queued generated batch keeps its own source through its tail.
-    if (is_base && !batch_ && relay_receiver_ != nullptr && application_source_.base_only
+    const bool is_base_only = !call.generated && (site == BASE_ONLY_RETURN || is_base);
+    if (is_base_only && !batch_ && relay_receiver_ != nullptr && application_source_.base_only
         && !application_source_.claimed && application_source_.thread == GetCurrentThreadId()) {
       application_source_.claimed = true;
       return {.generation = generation_, .role = Role::BASE,
@@ -1009,6 +1011,7 @@ inline bool VerifySites(HMODULE image) noexcept {
       Site{0x220c70, 322, "F48DFD88DBB48C7D396FE4F13A0AC61AB50FB1447F17D568660DB6AC8CA68BED"},
       Site{EXTRA_RETURN - 5, 5, "B585A29EB442CEA0C2903A30D64876CCDF642E5EAF511CBA5E2CA9DA91E3ED5D"},
       Site{BASE_RETURN - 5, 5, "8ABEC3451735F6E4C43846BD1E6CB22D6FE6953CCAA2BC04277B7EB53899EF31"},
+      Site{BASE_ONLY_RETURN - 5, 5, "472CE835C7DDBC20A462A6320E5C1176EB9D1A863F287C447944FC81E31DA2CB"},
       Site{0x25c0, 5, "36AE4424862D96AD67E86EBEAA38AA78BC2A5DAC29D24CB36E12E458BEA88CD1"},
       Site{0x3100, 5, "5B31E326E811B9EB8D51A24DA5C40051172B0E68029335480AFE2CC6287A67BA"},
       Site{QUEUED_PACE_RETURN - 5, 10, "35744AD21F2E46A7962A77ADF83631B3EDB11A275469A36499FE08FF799EFEDB"},
