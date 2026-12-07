@@ -19,8 +19,9 @@ namespace native = renodx::addons::dlss5::internal;
 constexpr auto SDR = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr auto GUIDE = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
+template <typename Pixel>
 void UploadPacked(Gpu& gpu, ID3D12Resource* texture, D3D12_RESOURCE_STATES state,
-                  const std::vector<uint32_t>& pixels) {
+                  const std::vector<Pixel>& pixels) {
   const auto desc = texture->GetDesc();
   Check(pixels.size() == desc.Width * desc.Height, "host-cost upload size");
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
@@ -29,7 +30,7 @@ void UploadPacked(Gpu& gpu, ID3D12Resource* texture, D3D12_RESOURCE_STATES state
   auto upload = gpu.Buffer(bytes, D3D12_HEAP_TYPE_UPLOAD);
   uint8_t* map = nullptr;
   Check(SUCCEEDED(upload->Map(0, nullptr, reinterpret_cast<void**>(&map))), "host-cost upload map");
-  const size_t pitch = desc.Width * sizeof(uint32_t);
+  const size_t pitch = desc.Width * sizeof(Pixel);
   for (UINT y = 0; y < desc.Height; ++y) {
     std::memcpy(map + footprint.Offset + static_cast<size_t>(y) * footprint.Footprint.RowPitch,
                 pixels.data() + static_cast<size_t>(y) * desc.Width, pitch);
@@ -115,12 +116,54 @@ inline Json CompareSdr(const std::vector<uint8_t>& baseline, const std::vector<u
           {"alpha_mismatched_pixels", alpha_mismatches}};
 }
 
-inline int Run(const char* project_id_path) {
+using LinearPixel = std::array<uint16_t, 4>;
+
+inline Json CompareRelativeV6(const std::vector<uint8_t>& baseline, const std::vector<uint8_t>& other,
+                              const std::vector<LinearPixel>& source, UINT width, UINT height) {
+  Check(source.size() == static_cast<size_t>(width) * height
+      && baseline.size() == source.size() * sizeof(LinearPixel) && other.size() == baseline.size(),
+        "relative V6 readback dimensions");
+  std::array<double, 2> square{};
+  std::array<uint64_t, 2> count{};
+  uint64_t alpha_mismatches = 0, baseline_edits = 0, other_edits = 0;
+  for (UINT y = 0; y < height; ++y) {
+    for (UINT x = 0; x < width; ++x) {
+      const size_t i = static_cast<size_t>(y) * width + x;
+      LinearPixel a{}, b{};
+      std::memcpy(a.data(), baseline.data() + i * sizeof(LinearPixel), sizeof(a));
+      std::memcpy(b.data(), other.data() + i * sizeof(LinearPixel), sizeof(b));
+      double delta = 0.;
+      constexpr double weights[] = {.2126, .7152, .0722};
+      for (size_t channel = 0; channel < 3; ++channel) {
+        const float v0 = XMConvertHalfToFloat(a[channel]), v1 = XMConvertHalfToFloat(b[channel]);
+        Check(std::isfinite(v0) && std::isfinite(v1), "relative V6 delivers finite final light");
+        delta += weights[channel] * (v1 - v0);
+      }
+      const auto center = x * 100 >= width * 41 && x * 100 < width * 71
+          && y * 100 >= height * 31 && y * 100 < height * 55;
+      const auto group = center ? 0u : 1u;
+      square[group] += delta * delta;
+      ++count[group];
+      alpha_mismatches += a[3] != source[i][3] || b[3] != source[i][3];
+      baseline_edits += std::memcmp(a.data(), source[i].data(), 3 * sizeof(uint16_t)) != 0;
+      other_edits += std::memcmp(b.data(), source[i].data(), 3 * sizeof(uint16_t)) != 0;
+    }
+  }
+  Check(alpha_mismatches == 0 && baseline_edits != 0 && other_edits != 0,
+        "relative V6 vendor edit reaches the final output and retains native alpha");
+  return {{"center_rmse", std::sqrt(square[0] / count[0])}, {"periphery_rmse", std::sqrt(square[1] / count[1])},
+          {"alpha_mismatched_pixels", alpha_mismatches}, {"ordinary_edited_pixels", baseline_edits},
+          {"comparison_edited_pixels", other_edits}};
+}
+
+inline int Run(const char* project_id_path, bool relative_v6) {
   constexpr UINT W = 2560, H = 1440, GW = 1280, GH = 720, ARM_COUNT = 3;
   constexpr float SCALE = .67f;
   constexpr UINT WARM = 8, REWARM = 4, REPLAYS = 4, FRAMES = 8;
+  const auto color_format = (relative_v6 ? DXGI_FORMAT_R16G16B16A16_FLOAT : SDR);
   Json report{{"schema", "nr-nexus-foveated-host-cost/1"}, {"status", "Running"},
-      {"scope", "Production native DX12 Upscaled SDR 1 Pass, same mocked successful SR scene, real vendor Feature 18"},
+      {"scope", relative_v6 ? "Production native DX12 Upscaled relative linear FP16 V6 Display Feed v1, one pass, synthetic SR scene, true vendor Feature 18"
+                            : "Production native DX12 Upscaled SDR 1 Pass, same mocked successful SR scene, real vendor Feature 18"},
       {"timing", "the same native queue, GPU stamps after synthetic source copy, around vendor Evaluate and after production writeback; CPU and readback recorded separately"},
       {"sampling", "four reset-history replays inside one hardware process; frames within one replay are not independent repetitions"},
       {"output", {W, H}}, {"native_guides", {GW, GH}}, {"global_scale", SCALE}, {"frames", Json::array()}};
@@ -147,7 +190,7 @@ inline int Run(const char* project_id_path) {
       native::ReleaseFeatureStates();
       native::RetireAllWorksets();
       native::DrainRetiredResources(true);
-      runtime.report = {{"scope", "production native SDR stage cost"}};
+      runtime.report = {{"scope", relative_v6 ? "production relative linear V6 stage cost" : "production native SDR stage cost"}};
       runtime_closed = true;
       runtime.Shutdown();
     };
@@ -173,7 +216,13 @@ inline int Run(const char* project_id_path) {
       native::nr_adaptive_enabled = false;
       native::edit_reuse_enabled = false;
       native::control_mask_enabled = false;
-      native::codec_mode = 0;
+      native::codec_mode = (relative_v6 ? 2u : 0u);
+      if (relative_v6) {
+        native::linear_unit_nits = 0.f;
+        native::source_encoding = 0u;
+        native::display_pedestal = 0u;
+        native::feed_mode = 0u;
+      }
       native::look_mode = false;
       native::look_upsample = api::look::kUpsampleClassic;
       native::look_accumulation_mode = static_cast<uint32_t>(api::look::AccumulationMode::OPTICAL_FLOW);
@@ -194,11 +243,17 @@ inline int Run(const char* project_id_path) {
         native::DrainRetiredResources(true);
       };
 
-      auto native_color = gpu.Texture(GW, GH, SDR, GUIDE);
-      auto seed = gpu.Texture(W, H, SDR, COPY_OUT);
+      auto native_color = gpu.Texture(GW, GH, color_format, GUIDE);
+      auto seed = gpu.Texture(W, H, color_format, COPY_OUT);
       auto depth = gpu.Texture(GW, GH, DXGI_FORMAT_R32_FLOAT, GUIDE);
       auto motion = gpu.Texture(GW, GH, DXGI_FORMAT_R16G16_FLOAT, GUIDE);
-      UploadPacked(gpu, native_color.Get(), GUIDE, std::vector<uint32_t>(GW * GH, 0xff786355));
+      if (relative_v6) {
+        const LinearPixel initial{XMConvertFloatToHalf(.31f), XMConvertFloatToHalf(.42f),
+            XMConvertFloatToHalf(.61f), XMConvertFloatToHalf(.5f)};
+        UploadPacked(gpu, native_color.Get(), GUIDE, std::vector<LinearPixel>(GW * GH, initial));
+      } else {
+        UploadPacked(gpu, native_color.Get(), GUIDE, std::vector<uint32_t>(GW * GH, 0xff786355));
+      }
       UploadPacked(gpu, depth.Get(), GUIDE, std::vector<uint32_t>(GW * GH, std::bit_cast<uint32_t>(.52f)));
       UploadPacked(gpu, motion.Get(), GUIDE, std::vector<uint32_t>(GW * GH, 0x00003c00u));  // +1 render pixel x
       submit();
@@ -210,7 +265,7 @@ inline int Run(const char* project_id_path) {
         arm.name = names[i];
         arm.spatial = (i == 2);
         arm.source = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0x1FE70} + i);
-        arm.output = MakeUav(gpu, W, H, SDR);
+        arm.output = MakeUav(gpu, W, H, color_format);
         auto& p = arm.parameters;
         p.Set(NVSDK_NGX_Parameter_Color, native_color.Get());
         p.Set(NVSDK_NGX_Parameter_Output, arm.output.Get());
@@ -222,7 +277,9 @@ inline int Run(const char* project_id_path) {
         p.Set(NVSDK_NGX_Parameter_OutHeight, H);
         p.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, GW);
         p.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, GH);
-        p.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, static_cast<uint32_t>(NVSDK_NGX_DLSS_Feature_Flags_MVLowRes));
+        p.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, static_cast<uint32_t>(
+            NVSDK_NGX_DLSS_Feature_Flags_MVLowRes
+            | (relative_v6 ? NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure : 0)));
         p.Set(NVSDK_NGX_Parameter_MV_Scale_X, 1.f);
         p.Set(NVSDK_NGX_Parameter_MV_Scale_Y, 1.f);
         p.Set(NVSDK_NGX_Parameter_Reset, 0u);
@@ -238,18 +295,30 @@ inline int Run(const char* project_id_path) {
       report["resolved_global"] = {global_w, global_h};
       report["compact"] = {compact.width, compact.height};
 
-      std::vector<uint32_t> image(static_cast<size_t>(W) * H);
+      std::vector<uint32_t> image(relative_v6 ? 0u : static_cast<size_t>(W) * H);
+      std::vector<LinearPixel> linear_image(relative_v6 ? static_cast<size_t>(W) * H : 0u);
       const auto seed_frame = [&](UINT seq, bool detail) {
         ++native::present_generation;
         for (UINT y = 0; y < H; ++y) {
           for (UINT x = 0; x < W; ++x) {
             const auto v = x + 2 * seq;  // translation exactly matches native motion
             const auto l = (detail ? ((v / 5 + y / 7) & 1) * 94 : ((v / 37 + y / 33) & 1) * 52);
-            image[static_cast<size_t>(y) * W + x] = 0xff000000u | (80 + (v * 3 + y) % 88)
-                | ((63 + l + y % 32) << 8) | ((52 + (v / 16 + y / 5 + l) % 137) << 16);
+            const auto index = static_cast<size_t>(y) * W + x;
+            if (relative_v6) {
+              linear_image[index] = {XMConvertFloatToHalf((static_cast<int>(v % 83) - 13) * .008f),
+                  XMConvertFloatToHalf(.018f * (l + y % 32)), XMConvertFloatToHalf((v / 16 + y / 5 + l) % 137 * .025f),
+                  XMConvertFloatToHalf(.32f + (y % 59) * .009f)};
+            } else {
+              image[index] = 0xff000000u | (80 + (v * 3 + y) % 88)
+                  | ((63 + l + y % 32) << 8) | ((52 + (v / 16 + y / 5 + l) % 137) << 16);
+            }
           }
         }
-        UploadPacked(gpu, seed.Get(), COPY_OUT, image);
+        if (relative_v6) {
+          UploadPacked(gpu, seed.Get(), COPY_OUT, linear_image);
+        } else {
+          UploadPacked(gpu, seed.Get(), COPY_OUT, image);
+        }
       };
       const auto stage = [&](ArmState& arm, UINT seq, const GpuMarks* marks, UINT first) -> Json {
         if (const auto feature = native::features.find(arm.source); feature != native::features.end()) {
@@ -291,6 +360,7 @@ inline int Run(const char* project_id_path) {
         const auto expect_width = (arm.spatial ? compact.width : global_w);
         const auto expect_height = (arm.spatial ? compact.height : global_h);
         Check(accepted && eval.calls == 1 && NVSDK_NGX_SUCCEED(eval.result) && !slot.model_reset
+            && slot.nr_hdr_mode == (relative_v6 ? 1u : 0u)
             && slot.spatial_model == arm.spatial && applied.requested_work_width == global_w
             && applied.requested_work_height == global_h && applied.work_width == expect_width
             && applied.work_height == expect_height, "each measured arm completed its actual stable Feature 18 dimensions");
@@ -384,8 +454,15 @@ inline int Run(const char* project_id_path) {
           }
           if (sample_picture) {
             const auto reference = gpu.ReadTexture(readbacks[0]);
-            row["aa_quality"] = CompareSdr(reference, gpu.ReadTexture(readbacks[1]), W, H);
-            row["spatial_quality_vs_same_cap"] = CompareSdr(reference, gpu.ReadTexture(readbacks[2]), W, H);
+            const auto control = gpu.ReadTexture(readbacks[1]);
+            const auto spatial = gpu.ReadTexture(readbacks[2]);
+            if (relative_v6) {
+              row["aa_quality"] = CompareRelativeV6(reference, control, linear_image, W, H);
+              row["spatial_quality_vs_same_cap"] = CompareRelativeV6(reference, spatial, linear_image, W, H);
+            } else {
+              row["aa_quality"] = CompareSdr(reference, control, W, H);
+              row["spatial_quality_vs_same_cap"] = CompareSdr(reference, spatial, W, H);
+            }
           }
           report["frames"].push_back(std::move(row));
         }
@@ -398,7 +475,8 @@ inline int Run(const char* project_id_path) {
       cleanup(false);
       report["status"] = "Passed";
       save();
-      std::cout << "PASS foveated-nr-host-cost-native evidence=NATIVE_GPU+NATIVE_NGX replays=4 frames=32 order=six_balanced per_frame_look=delivered production_stage=1\n";
+      std::cout << (relative_v6 ? "PASS foveated-nr-host-cost-v6-relative-native" : "PASS foveated-nr-host-cost-native")
+                << " evidence=NATIVE_GPU+NATIVE_NGX replays=4 frames=32 order=six_balanced per_frame_look=delivered production_stage=1\n";
       return 0;
     } catch (...) {
       try {

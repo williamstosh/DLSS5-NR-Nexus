@@ -732,9 +732,11 @@ Feature18 Create／Evaluate 并发安全；结束后恢复环境变量。
 
 ## 空间分区 NR 的离线验证
 
-`-Suite foveated-nr -SoftwareOnly` 验证紧凑布局的坐标、采样及 GPU 写回。`-Suite fg-native -NativeCase foveated-stage-resolution -SoftwareOnly` 另用 WARP 和模型替身走实际 DX12 超分后单 Pass，核对相同全局分辨率开／关时真正送给模型的尺寸、连续历史，以及紧凑模型创建被拒后的常规回退。
+`-Suite foveated-nr -SoftwareOnly` 验证紧凑布局的坐标、采样及 GPU 写回。`-Suite fg-native -NativeCase foveated-stage-resolution -SoftwareOnly` 另用 WARP 和模型替身走实际 DX12 超分后单 Pass，核对相同全局分辨率开／关时真正送给模型的尺寸、连续历史，以及紧凑模型创建被拒后的常规回退。同入口的 `-NativeCase foveated-stage-hdr-relative` 验证相对线性 FP16 V6 的实际紧凑输入、原 alpha、Feed v2 的常规回退，以及强制暗部补偿进入最终写回。两项均为 WARP 加模型替身。
 
 `-Suite fg-native -NativeCase foveated-nr-host-cost-native` 用真实 Feature 18 测量固定 67% 工作分辨率时，空间布局叠加后的 GPU 开销。提供 `-NativeNgxProjectIdPath`、`-NativeNgxSdkLibraryDirectory`、`-NativeNgxRuntimePath` 和 `-NativeNgxSrRuntimePath`；按原工具约定引用只读 SDK／Runtime。该用例采用确定性合成 SR 结果、原生导引和生产 NR 路径，检查每臂实际采用的尺寸、GPU 完成和历史发布。
+
+`-NativeCase foveated-nr-host-cost-v6-relative-native` 沿用同一套运行时和三臂计时方法，改用真实相对线性 FP16 V6／Feed v1 输入；另核对换用紧凑布局后的实际 HDR 模型合同、非恒等 RGB 写回和逐像素原 alpha。两项原生用例按输出目录分别保存同名 JSON。
 
 `foveated-nr-host-cost-native.json` 记录普通 A、同设置复测 A′ 及空间 B 每帧的执行顺序、GPU 时钟与各阶段时间。总 GPU 时间从源色可用后计至写回，模型时间只围绕第 18 类 Feature 的 Evaluate。单进程内交错回放用于配平；推断误差需用独立进程的配对汇总与同口径 A/A 波动比较。该工具不采游戏帧率、实显时序或主观画质。
 

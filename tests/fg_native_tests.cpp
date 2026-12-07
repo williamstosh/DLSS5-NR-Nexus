@@ -842,7 +842,7 @@ inline int Run(const char* project_id_path, const char* shader_path);
 inline int RunRoi(const char* project_id_path, const char* shader_path);
 inline int RunBudget(const char* project_id_path, const char* shader_path);
 inline int RunPairedBudget(const char* project_id_path, const char* shader_path, bool compose_global);
-namespace host_cost { inline int Run(const char* project_id_path); }
+namespace host_cost { inline int Run(const char* project_id_path, bool relative_v6); }
 }
 #endif
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
@@ -943,7 +943,10 @@ int main(int argc, char** argv) {
     return foveated_nr_native_cases::RunPairedBudget(argv[2], argv[3], true);
   }
   if (argc == 4 && std::strcmp(argv[1], "--foveated-nr-host-cost-native") == 0) {
-    return foveated_nr_native_cases::host_cost::Run(argv[2]);
+    return foveated_nr_native_cases::host_cost::Run(argv[2], false);
+  }
+  if (argc == 4 && std::strcmp(argv[1], "--foveated-nr-host-cost-v6-relative-native") == 0) {
+    return foveated_nr_native_cases::host_cost::Run(argv[2], true);
   }
 #endif
   if (argc == 3 && std::strcmp(argv[1], "--adaptive-resource-strategy-native") == 0) {
@@ -1365,6 +1368,7 @@ int main(int argc, char** argv) {
   if (argc == 2 && std::strcmp(argv[1], "--stage-chain") == 0) return stage_execution_cases::Run();
   if (argc == 2 && std::strcmp(argv[1], "--stage-resolution") == 0) return stage_execution_cases::Run(true);
   if (argc == 2 && std::strcmp(argv[1], "--foveated-stage-resolution") == 0) return stage_execution_cases::RunFoveatedStage();
+  if (argc == 2 && std::strcmp(argv[1], "--foveated-stage-hdr-relative") == 0) return stage_execution_cases::RunFoveatedStage(true);
   if (argc == 2 && std::strcmp(argv[1], "--stage-resolution-hardware") == 0) return stage_execution_cases::Run(true, true);
   if (argc == 2 && std::strcmp(argv[1], "--native-required-menu") == 0) return RunNativeRequiredMenuTest();
   if (argc == 2 && std::strcmp(argv[1], "--native-owner-idle") == 0) return RunNativeOwnerIdleTest();

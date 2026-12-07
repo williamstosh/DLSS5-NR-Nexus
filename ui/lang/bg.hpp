@@ -2447,7 +2447,7 @@ inline constexpr Translation kBg[] = {
     {"The working size does not shrink with this layout.", "Това оформление не намалява повече работния размер."},
     {"Complete NR stage GPU time", "Време на GPU за целия етап на NR"},
     {"Foveated NR (experimental)", "Фовеално NR (експериментално)"},
-    {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible single-pass DX12 SDR Upscaled path with native motion and depth. Otherwise, NR uses the regular layout.", "Сгъстява семплите в центъра в рамките на избраната работна резолюция. Изисква класическо увеличаване, съвместим DX12 SDR с един проход след увеличаване и оригинални данни за движение и дълбочина. В останалите случаи NR използва обичайното разпределение."},
+    {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible single-pass DX12 Upscaled path with native motion and depth. Otherwise, NR uses the regular layout.", "Сгъстява семплите в центъра в рамките на избраната работна резолюция. Изисква класическо увеличаване, съвместим DX12 с един проход след увеличаване и оригинални данни за движение и дълбочина. В останалите случаи NR използва обичайното разпределение."},
     {"Adaptive resolution", "Адаптивна резолюция"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "Настройва работната резолюция на NR към целевия изходен FPS, включително генерираните кадри. Ръчните резолюции са горни граници. Не е нужна допълнителна програма."},
     {"Target output FPS", "Целеви изходен FPS"},

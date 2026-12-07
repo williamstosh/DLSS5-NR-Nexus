@@ -6,8 +6,8 @@
       "intent": [],
       "globalIntent": ["NRFoveatedEnabled"],
       "commands": [],
-      "producer": "Native DX12 single-pass SDR Upscaled can select a spatial layout inside the current global NR cap.",
-      "consumer": "Production input preparation and the Feature 18 call use the compact physical color, motion and depth; the SDR resolve returns the full scene.",
+      "producer": "Native DX12 single-pass Upscaled can select a spatial layout inside the current global NR cap for SDR or the supported relative FP16 V6 Display Feed v1 route.",
+      "consumer": "Production input preparation and the Feature 18 call use the compact physical color, motion and depth; the selected color resolve returns the full scene.",
       "success": "Both builds preserve the 67 percent requested cap, feed smaller matching GPU resources and record their default Optical Flow NR history in the compact geometry. Completed receipts retain the cap, physical grid, layout or regular fallback and GPU service time.",
       "refusal": "A change of layout resets the model history before the new layout becomes steady.",
       "fallback": "Disabling spatial mode or a genuine compact Feature 18 Create refusal restores the exact ordinary dimensions and native motion/depth input.",
@@ -27,6 +27,17 @@
           "scenarios": ["native-upscaled-spatial-mode"],
           "expect": {
             "native-upscaled-spatial-mode": "^(?<trace>PASS foveated-stage-resolution WARP\\+MOCK cap=64x43 compact-guides=yes restore=64x43 default-accumulation=on rejection-fallback=uniform)$"
+          }
+        },
+        {
+          "suite": "fg-native",
+          "name": "foveated-stage-hdr-relative",
+          "log": "foveated-stage-hdr-relative",
+          "existingTrace": true,
+          "receipt": "^PASS foveated-stage-hdr-relative WARP\\+MOCK FP16-V6 compact-guides=yes alpha-exact=yes feed2=uniform forced-pedestal=delivered$",
+          "scenarios": ["native-upscaled-spatial-v6-relative"],
+          "expect": {
+            "native-upscaled-spatial-v6-relative": "^(?<trace>PASS foveated-stage-hdr-relative WARP\\+MOCK FP16-V6 compact-guides=yes alpha-exact=yes feed2=uniform forced-pedestal=delivered)$"
           }
         }
       ]

@@ -2447,7 +2447,7 @@ inline constexpr Translation kJa[] = {
     {"The working size does not shrink with this layout.", "このレイアウトでは処理解像度はこれ以上小さくなりません。"},
     {"Complete NR stage GPU time", "NR ステージ全体の GPU 時間"},
     {"Foveated NR (experimental)", "フォビエート NR（実験的）"},
-    {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible single-pass DX12 SDR Upscaled path with native motion and depth. Otherwise, NR uses the regular layout.", "選択した作業解像度の範囲内で画面中央をより密にサンプリングします。クラシックのアップサンプリングを使用し、ネイティブのモーションと深度を備えた対応 DX12 SDR 環境で、アップスケーリング後に 1 パスで処理するときに有効です。それ以外では通常の配置を使います。"},
+    {"Sample the center more densely within the selected working resolution. Requires Classic upsampling and a compatible single-pass DX12 Upscaled path with native motion and depth. Otherwise, NR uses the regular layout.", "選択した作業解像度の範囲内で画面中央をより密にサンプリングします。クラシックのアップサンプリングを使用し、ネイティブのモーションと深度を備えた対応 DX12 環境で、アップスケーリング後に 1 パスで処理するときに有効です。それ以外では通常の配置を使います。"},
     {"Adaptive resolution", "適応解像度"},
     {"Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.", "生成フレームを含む目標出力 FPS に向けて NR の処理解像度を調整します。手動解像度が上限です。追加プログラムは不要です。"},
     {"Target output FPS", "目標出力 FPS"},

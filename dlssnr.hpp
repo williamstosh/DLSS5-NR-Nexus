@@ -894,6 +894,10 @@ struct CodecPipeline {
   ID3D12PipelineState* foveated_sdr_encode = nullptr;
   ID3D12PipelineState* foveated_sdr_decode = nullptr;
   ID3D12PipelineState* foveated_sdr_reduce_unshaped = nullptr;
+  ID3D12RootSignature* foveated_hdr_root = nullptr;
+  ID3D12PipelineState* foveated_hdr_encode = nullptr;
+  ID3D12PipelineState* foveated_hdr_resolve = nullptr;
+  ID3D12PipelineState* foveated_hdr_reduce_unshaped = nullptr;
   foveated_nr::GuidePipeline spatial_guide_pipeline;
   // Cold adaptive activation prepares the existing device cache one PSO per
   // source opportunity. Disabling automatic sizing cannot turn remaining
@@ -7124,6 +7128,10 @@ inline void VisitCodecObjects(CodecPipeline* codec, auto visit) {
   visit(codec->foveated_sdr_encode);
   visit(codec->foveated_sdr_decode);
   visit(codec->foveated_sdr_reduce_unshaped);
+  visit(codec->foveated_hdr_encode);
+  visit(codec->foveated_hdr_resolve);
+  visit(codec->foveated_hdr_reduce_unshaped);
+  visit(codec->foveated_hdr_root);
   visit(codec->encode_v6);
   visit(codec->linearize);
   visit(codec->root_signature);
@@ -7882,8 +7890,9 @@ inline bool CreateRootSignature(
   return true;
 }
 
-inline bool EnsureCodecRootSignature(ID3D12Device* device) {
-  if (codec_pipeline.root_signature != nullptr) return true;
+inline bool EnsureCodecRootSignature(ID3D12Device* device, bool spatial_hdr = false) {
+  auto*& root = (spatial_hdr ? codec_pipeline.foveated_hdr_root : codec_pipeline.root_signature);
+  if (root != nullptr) return true;
   NoteFirstDirectxInitialize();
   const char* missing = device == nullptr ? "no D3D12 device"
       : !renodx::utils::directx::Initialize()
@@ -7928,9 +7937,9 @@ inline bool EnsureCodecRootSignature(ID3D12Device* device) {
   // layer checks a shader's declared cbuffer size against exactly this.  The
   // legacy shaders declare 80 B and never read past dword 19; dwords 24..27
   // are the v6-only style highlight guard plus alignment pad.
-  // The opt-in SDR variant appends two contiguous, eight-dword axes after
-  // the legacy 20-dword layout; ordinary SDR and HDR bind the existing maps.
-  root_parameters[2].Constants.Num32BitValues = 36;
+  // Spatial SDR appends its two eight-dword axes after the 20-dword legacy
+  // constants; spatial V6 uses a separate signature with the axes after 28.
+  root_parameters[2].Constants.Num32BitValues = (spatial_hdr ? 44u : 36u);
   root_parameters[2].Constants.ShaderRegister = 0;
   root_parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
   root_parameters[3].DescriptorTable.NumDescriptorRanges = 1;
@@ -7953,8 +7962,9 @@ inline bool EnsureCodecRootSignature(ID3D12Device* device) {
       &serialized,
       &errors);
   return CreateRootSignature(
-      device, result, serialized, errors, &codec_pipeline.root_signature,
-      L"" NR_NEXUS_NAME " Control codec root signature",
+      device, result, serialized, errors, &root,
+      (spatial_hdr ? L"" NR_NEXUS_NAME " Spatial V6 codec root signature"
+                   : L"" NR_NEXUS_NAME " Control codec root signature"),
       "codec root signature serialization failed: ",
       "codec root signature creation failed with HRESULT 0x");
 }
@@ -7965,7 +7975,8 @@ inline bool CreateCodecPipelineState(
     ID3D12PipelineState** pipeline,
     const wchar_t* debug_name,
     const char* log_name,
-    ID3D12RootSignature* root_signature = codec_pipeline.root_signature) {
+    ID3D12RootSignature* root_signature = codec_pipeline.root_signature,
+    bool optional_spatial = false) {
   if (*pipeline != nullptr) return true;
   if (codec_pipeline.incremental_preparation) {
     if (codec_pipeline.preparation_failed) return false;
@@ -7988,7 +7999,10 @@ inline bool CreateCodecPipelineState(
   pipeline_trace.End();
 #endif
   if (FAILED(result) || *pipeline == nullptr) {
-    if (codec_pipeline.incremental_preparation) {
+    // An optional spatial shader must not invalidate the ordinary adaptive
+    // chain unless it exposes a shared device or memory failure.
+    if (codec_pipeline.incremental_preparation && (!optional_spatial || result == E_OUTOFMEMORY
+        || result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET)) {
       codec_pipeline.preparation_failed = true;
       if (const auto session = codec_pipeline.preparation_session.lock()) {
         session->Fail(session->status.generation);
@@ -8110,17 +8124,32 @@ inline bool EnsureControlMaskPipeline(ID3D12Device* device) {
           L"" NR_NEXUS_NAME " ControlMask generator", "ControlMask generator");
 }
 
-inline bool EnsureFoveatedSdrPipeline(ID3D12Device* device) {
-  return EnsureCodecRootSignature(device)
-      && CreateCodecPipelineState(device, __foveated_nr_sdr_encode, &codec_pipeline.foveated_sdr_encode,
-          L"" NR_NEXUS_NAME " spatial SDR encode", "spatial SDR encode")
-      && CreateCodecPipelineState(device, __foveated_nr_sdr_decode, &codec_pipeline.foveated_sdr_decode,
-          L"" NR_NEXUS_NAME " spatial SDR decode", "spatial SDR decode")
-      && CreateCodecPipelineState(device, __foveated_nr_sdr_reduce_unshaped, &codec_pipeline.foveated_sdr_reduce_unshaped,
-          L"" NR_NEXUS_NAME " spatial SDR unshaped measurement", "spatial SDR unshaped measurement")
-      && codec_pipeline.spatial_guide_pipeline.Ensure(device,
-          {std::data(__foveated_nr_guides), std::size(__foveated_nr_guides)},
-          renodx::utils::directx::pD3D12SerializeRootSignature);
+inline bool EnsureFoveatedPipeline(ID3D12Device* device, bool hdr) {
+  if (!EnsureCodecRootSignature(device, hdr)) return false;
+  if (hdr) {
+    auto* root = codec_pipeline.foveated_hdr_root;
+    if (!CreateCodecPipelineState(device, __foveated_nr_hdr_encode, &codec_pipeline.foveated_hdr_encode,
+            L"" NR_NEXUS_NAME " spatial V6 encode", "spatial V6 encode", root, true)
+        || !CreateCodecPipelineState(device, __foveated_nr_hdr_resolve, &codec_pipeline.foveated_hdr_resolve,
+            L"" NR_NEXUS_NAME " spatial V6 resolve", "spatial V6 resolve", root, true)
+        || !CreateCodecPipelineState(device, __foveated_nr_hdr_reduce_unshaped, &codec_pipeline.foveated_hdr_reduce_unshaped,
+            L"" NR_NEXUS_NAME " spatial V6 unshaped measurement", "spatial V6 unshaped measurement", root, true)) {
+      return false;
+    }
+  } else {
+    auto* root = codec_pipeline.root_signature;
+    if (!CreateCodecPipelineState(device, __foveated_nr_sdr_encode, &codec_pipeline.foveated_sdr_encode,
+            L"" NR_NEXUS_NAME " spatial SDR encode", "spatial SDR encode", root, true)
+        || !CreateCodecPipelineState(device, __foveated_nr_sdr_decode, &codec_pipeline.foveated_sdr_decode,
+            L"" NR_NEXUS_NAME " spatial SDR decode", "spatial SDR decode", root, true)
+        || !CreateCodecPipelineState(device, __foveated_nr_sdr_reduce_unshaped, &codec_pipeline.foveated_sdr_reduce_unshaped,
+            L"" NR_NEXUS_NAME " spatial SDR unshaped measurement", "spatial SDR unshaped measurement", root, true)) {
+      return false;
+    }
+  }
+  return codec_pipeline.spatial_guide_pipeline.Ensure(device,
+      {std::data(__foveated_nr_guides), std::size(__foveated_nr_guides)},
+      renodx::utils::directx::pD3D12SerializeRootSignature);
 }
 
 inline bool EnsureLegacyCodecPipeline(ID3D12Device* device) {
@@ -10678,12 +10707,12 @@ inline FeedSource SelectFeed(
     bool feed_ready,
     bool has_exposure,
     bool readable,
-    uint32_t exposure_format) {
+    uint32_t exposure_format,
+    uint32_t mode = feed_mode.load(std::memory_order_relaxed)) {
   if (current.has_pre_exposure && current.pre_exposure != 1.f
       && current.pre_exposure > 0.f && std::isfinite(current.pre_exposure)) {
     feature->pre_exposure_seen = true;
   }
-  const uint32_t mode = feed_mode.load(std::memory_order_relaxed);
   const bool auto_flag =
       ((feature->create_flags | current.create_flags)
        & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure)
@@ -10722,14 +10751,15 @@ inline FeedSource FrameFeed(
     FeatureState* feature,
     const FeatureState& current,
     const FinalResources& res,
-    ID3D12Resource* exposure) {
+    ID3D12Resource* exposure,
+    uint32_t mode = feed_mode.load(std::memory_order_relaxed)) {
   return SelectFeed(
       feature, current, res.hdr_mode, res.units,
       res.norm_scale != nullptr && codec_pipeline.exposure_scale != nullptr
           && codec_pipeline.commit_exposure != nullptr,
       exposure != nullptr,
       exposure != nullptr && ExposureViewFormat(exposure->GetDesc()) != DXGI_FORMAT_UNKNOWN,
-      exposure != nullptr ? static_cast<uint32_t>(exposure->GetDesc().Format) : 0u);
+      exposure != nullptr ? static_cast<uint32_t>(exposure->GetDesc().Format) : 0u, mode);
 }
 
 // v6 uses one of two normalization contracts:
@@ -11150,10 +11180,13 @@ inline void BindCodecV6(
     float dark_gate,
     float chroma_clamp_stops, const PresentTarget* present = nullptr,
     const HdrCommitCapture* capture = nullptr,
-    uint32_t estimated_confidence_slot = kEstimatedConfidenceRingSize) {
+    uint32_t estimated_confidence_slot = kEstimatedConfidenceRingSize,
+    const std::array<foveated_nr::FoveatedAxis, 2>* spatial_axes = nullptr) {
   ID3D12DescriptorHeap* heaps[] = {(capture != nullptr ? capture->descriptors : resources.descriptors)};
   command_list->SetDescriptorHeaps(1, heaps);
-  command_list->SetComputeRootSignature(capture != nullptr ? capture->root : codec_pipeline.root_signature);
+  auto* root = (capture != nullptr ? capture->root
+      : (spatial_axes != nullptr ? codec_pipeline.foveated_hdr_root : codec_pipeline.root_signature));
+  command_list->SetComputeRootSignature(root);
   command_list->SetPipelineState(pipeline);
   const D3D12_GPU_DESCRIPTOR_HANDLE heap_start =
       heaps[0]->GetGPUDescriptorHandleForHeapStart();
@@ -11188,6 +11221,9 @@ inline void BindCodecV6(
   }
   constants.estimated_visibility = estimated_visibility ? 1u : 0u;
   command_list->SetComputeRoot32BitConstants(2, 28, &constants, 0);
+  if (capture == nullptr && spatial_axes != nullptr) {
+    command_list->SetComputeRoot32BitConstants(2, 16, spatial_axes->data(), 28);
+  }
   if (capture != nullptr) {
     command_list->SetComputeRoot32BitConstants(3, 8, &capture->constants, 0);
     command_list->SetComputeRootDescriptorTable(4,
@@ -16629,10 +16665,21 @@ inline bool RecordInline(
   DXGI_FORMAT spatial_motion_format = DXGI_FORMAT_UNKNOWN;
   DXGI_FORMAT spatial_depth_format = DXGI_FORMAT_UNKNOWN;
   const bool spatial_requested = nr_foveated_enabled.load(std::memory_order_relaxed);
+  const uint32_t frame_feed_mode = feed_mode.load(std::memory_order_relaxed);
+  bool spatial_v6 = false;
+  if (spatial_requested && hdr_mode == 1 && output_format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+    const auto units = InterpretSourceUnits(hdr_mode);
+    const uint32_t mode = codec_mode.load(std::memory_order_relaxed);
+    // The relative scene-linear Display contract uses one consistent exposure.
+    // Feed v2 can supply a different final Commit and retains uniform sampling.
+    spatial_v6 = units.encoding == codec::Encoding::Linear && !units.absolute
+        && (mode == 2u || mode == 3u)
+        && (frame_feed_mode == 1u || (frame_feed_mode == 0u && exposure == nullptr));
+  }
   const bool spatial_route = spatial_requested
       && present == nullptr && bridge_source == nullptr && !prepare_models_only
       && execution_stage == stage_plan::Stage::UPSCALED && group.begin == 0 && requested_stack == 1
-      && !plan.mixed && hdr_mode == 0 && !control_mask_requested && !look_mode.load()
+      && !plan.mixed && (hdr_mode == 0 || spatial_v6) && !control_mask_requested && !look_mode.load()
       // Alternative full-output transports sample a uniform grid. Keep the
       // user's selected transport until it can consume spatial coordinates.
       && look_upsample.load() == look::kUpsampleClassic
@@ -16682,7 +16729,7 @@ inline bool RecordInline(
           .previous_jitter = (spatial_history_ready ? std::optional(prior.jitter_uv) : spatial_jitter_uv)});
       if (!mapping) {
         spatial_jitter_uv.reset();
-      } else if (!EnsureFoveatedSdrPipeline(device)) {
+      } else if (!EnsureFoveatedPipeline(device, spatial_v6)) {
         spatial_layout = gpu_timers::SpatialLayout::RESOURCE;
         spatial_jitter_uv.reset();
       } else {
@@ -17848,7 +17895,7 @@ inline bool RecordInline(
   frame.pre_exposure = current.pre_exposure > 0.f ? current.pre_exposure : 1.f;
   frame.exposure_scale =
       current.exposure.scale > 0.f ? current.exposure.scale : 1.f;
-  frame.feed = FrameFeed(&feature, current, res, exposure);
+  frame.feed = FrameFeed(&feature, current, res, exposure, frame_feed_mode);
   ReportGuideContract(
       &feature, "after", frame, motion_window, scale_source, motion_desc, &output_rect,
       resource_width, resource_height);
@@ -18282,7 +18329,7 @@ inline bool RecordInline(
       BindCodecV6(
           command_list,
           res,
-          codec_pipeline.encode_v6,
+          (spatial_active ? codec_pipeline.foveated_hdr_encode : codec_pipeline.encode_v6),
           srv_table_start,
           kDescriptorProxyUav,
           nr_input_width,
@@ -18301,7 +18348,7 @@ inline bool RecordInline(
           pass_color,
           v6_encoding,
           v6_dark_gate,
-          0.f, present);
+          0.f, present, nullptr, kEstimatedConfidenceRingSize, (spatial_active ? &spatial_axes : nullptr));
     } else {
       BindCodec(
           command_list,
@@ -18812,7 +18859,7 @@ inline bool RecordInline(
       BindCodecV6(
           command_list,
           res,
-          codec_pipeline.resolve_v6,
+          (spatial_active ? codec_pipeline.foveated_hdr_resolve : codec_pipeline.resolve_v6),
           route.srv_set,
           write_uav_index,
           width,
@@ -18831,7 +18878,7 @@ inline bool RecordInline(
           pass_color,
           v6_encoding,
           v6_dark_gate,
-          v6_chroma_clamp, present);
+          v6_chroma_clamp, present, nullptr, kEstimatedConfidenceRingSize, (spatial_active ? &spatial_axes : nullptr));
     } else {
       BindCodec(
           command_list,
@@ -19035,8 +19082,9 @@ inline bool RecordInline(
       // its earlier passes are already shaped into the later references.
       // A frame without the pedestal removal skips the reduce: the commit's
       // PedestalGate 0 multiplies the block means it would write by zero.
-      const bool measure_unshaped = executed == 0 && final_pass_shaped
-          && codec_pipeline.pedestal_reduce_unshaped != nullptr;
+      auto* unshaped_reduction = (spatial_active ? codec_pipeline.foveated_hdr_reduce_unshaped
+                                                : codec_pipeline.pedestal_reduce_unshaped);
+      const bool measure_unshaped = executed == 0 && final_pass_shaped && unshaped_reduction != nullptr;
       if (present_snapshot) {
         present_snapshot->hdr_statistics_unshaped = measure_unshaped;
       }
@@ -19044,8 +19092,7 @@ inline bool RecordInline(
         BindCodecV6(
             command_list,
             res,
-            measure_unshaped ? codec_pipeline.pedestal_reduce_unshaped
-                             : codec_pipeline.pedestal_reduce,
+            (measure_unshaped ? unshaped_reduction : codec_pipeline.pedestal_reduce),
             measure_unshaped ? 0u : commit_set,
             kDescriptorBlockMeanUav,
             width,
@@ -19064,7 +19111,8 @@ inline bool RecordInline(
             final_pass_color,
             v6_encoding,
             v6_dark_gate,
-            v6_chroma_clamp, present);
+            v6_chroma_clamp, present, nullptr, kEstimatedConfidenceRingSize,
+            (measure_unshaped && spatial_active ? &spatial_axes : nullptr));
         command_list->Dispatch((width + 31) / 32, (height + 31) / 32, 1);
         UavBarrier(command_list, res.block_mean);
       }
@@ -35757,7 +35805,7 @@ inline void DrawResolutionControls(const ui::PanelText& text) {
   }
   ToggleSetting(text, kSetFoveatedEnabled, "Foveated NR (experimental)",
       "Sample the center more densely within the selected working resolution. "
-      "Requires Classic upsampling and a compatible single-pass DX12 SDR Upscaled path with native motion and depth. "
+      "Requires Classic upsampling and a compatible single-pass DX12 Upscaled path with native motion and depth. "
       "Otherwise, NR uses the regular layout.");
   ToggleSetting(text, kSetAdaptiveEnabled, "Adaptive resolution",
       "Adjust NR working resolution toward your target output FPS, including generated frames. Manual resolutions are the upper limits. No extra program is required.");

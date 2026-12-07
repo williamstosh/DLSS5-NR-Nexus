@@ -1,4 +1,7 @@
 #include "vk_binding.hlsli"
+#ifdef NR_NEXUS_FOVEATED_V6
+#include "foveated_nr_math.hlsli"
+#endif
 VK_BINDING(0) Texture2D<float4> Original : register(t0);
 VK_BINDING(1) Texture2D<float4> Proxy : register(t1);
 VK_BINDING(2) Texture2D<float4> Neural : register(t2);
@@ -64,6 +67,11 @@ PUSH_CONSTANTS(CodecConstants) {
   uint DarkGateMode;
   // Dword 26: the final commit has this source's estimated confidence.
   uint EstimatedVisibility;
+#ifdef NR_NEXUS_FOVEATED_V6
+  uint SpatialConstantPad;
+  FoveatedAxis SpatialX;
+  FoveatedAxis SpatialY;
+#endif
 };
 
 // Display proxy curve (the Curve == 1 branch of v6_encode) as a function of
@@ -292,12 +300,25 @@ float3 DecodeProxyLinear(float3 encoded) {
   return SrgbDecode(encoded);
 }
 
+#ifdef NR_NEXUS_FOVEATED_V6
+float2 SpatialWorkPosition(uint2 tex_size, uint2 pixel) {
+  const float2 source_uv = (float2(pixel) + 0.5) / float2(Size);
+  const float2 work_uv = float2(MapToWork(source_uv.x, SpatialX), MapToWork(source_uv.y, SpatialY));
+  return work_uv * float2(tex_size) - 0.5;
+}
+#endif
+
 float3 SampleProxyLinearBilinear(uint2 tex_size, uint2 pixel) {
   float3 result;
+#ifdef NR_NEXUS_FOVEATED_V6
+  {
+    const float2 pos = SpatialWorkPosition(tex_size, pixel);
+#else
   if (all(tex_size == Size)) {
     result = DecodeProxyLinear(Proxy.Load(int3(pixel, 0)).rgb);
   } else {
   const float2 pos = ((float2(pixel) + 0.5) * float2(tex_size)) / float2(Size) - 0.5;
+#endif
   const int2 max_coord = int2(tex_size) - int2(1, 1);
   const int2 b0 = clamp(int2(floor(pos)), int2(0, 0), max_coord);
   const int2 b1 = min(b0 + int2(1, 1), max_coord);
@@ -314,10 +335,15 @@ float3 SampleProxyLinearBilinear(uint2 tex_size, uint2 pixel) {
 
 float3 SampleNeuralLinearBilinear(uint2 tex_size, uint2 pixel) {
   float3 result;
+#ifdef NR_NEXUS_FOVEATED_V6
+  {
+    const float2 pos = SpatialWorkPosition(tex_size, pixel);
+#else
   if (all(tex_size == Size)) {
     result = DecodeProxyLinear(Neural.Load(int3(pixel, 0)).rgb);
   } else {
   const float2 pos = ((float2(pixel) + 0.5) * float2(tex_size)) / float2(Size) - 0.5;
+#endif
   const int2 max_coord = int2(tex_size) - int2(1, 1);
   const int2 b0 = clamp(int2(floor(pos)), int2(0, 0), max_coord);
   const int2 b1 = min(b0 + int2(1, 1), max_coord);

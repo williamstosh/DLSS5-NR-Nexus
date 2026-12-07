@@ -13,6 +13,7 @@
 #include <exception>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <vector>
 
 // Included by fg_native_tests.cpp after its WARP host and model stand-ins.
@@ -81,15 +82,20 @@ inline std::vector<Evaluation> evaluations;
 inline std::map<const NVSDK_NGX_Handle*, uint32_t> presets;
 inline bool capture_model_output = false;
 inline bool inspect_spatial_guides = false;
+inline bool substitute_hdr_shadow_lift = false;
 inline uint32_t refused_spatial_create_width = 0;
 inline uint32_t refused_spatial_create_height = 0;
 inline uint32_t observed_spatial_create_refusals = 0;
 using ConstantsFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, const void*, UINT);
 inline ConstantsFn real_constants = nullptr;
 inline bool observe_constants = false;
+inline uint32_t bound_spatial_v6_axes = 0;
 
 void STDMETHODCALLTYPE ObserveConstants(ID3D12GraphicsCommandList* list, UINT index, UINT count,
                                         const void* data, UINT offset) {
+  if (observe_constants && list == model_gpu->list.Get() && index == 2 && count == 16 && offset == 28) {
+    ++bound_spatial_v6_axes;
+  }
   if (observe_constants && list == model_gpu->list.Get() && index == 2 && offset == 0 && !evaluations.empty()) {
     if (count == sizeof(addon::look::Constants) / 4) {
       addon::look::Constants constants;
@@ -161,14 +167,24 @@ NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandList* list, const NVSD
   const auto output_desc = output->GetDesc();
   Check(input_desc.Width == output_desc.Width && input_desc.Height == output_desc.Height
             && input_desc.Format == output_desc.Format, "identity model has an equal-size encoded input/output contract");
-  // Keep the existing stand-in's call/reset accounting, then replace its zero
-  // output with an identity model using real GPU data rather than a CPU oracle.
-  model_gpu->Transition(input, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  // Keep the stand-in's call/reset accounting while supplying a distinguishable edit for the dark comparison.
   model_gpu->Transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-  const D3D12_TEXTURE_COPY_LOCATION from{.pResource = input, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-  const D3D12_TEXTURE_COPY_LOCATION to{.pResource = output, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-  list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
-  model_gpu->Transition(input, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  if (substitute_hdr_shadow_lift) {
+    Check(output_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT, "shadow lift substitute uses FP16 proxy data");
+    using HalfPixel = std::array<uint16_t, 4>;
+    const std::vector<HalfPixel> lift(output_desc.Width * output_desc.Height,
+        HalfPixel{0x3B33u, 0x3B33u, 0x3B33u, 0x3800u});
+    auto transfer = model_gpu->CreateTextureTransfer(output);
+    model_gpu->UploadTexture(output, transfer, reinterpret_cast<const uint8_t*>(lift.data()),
+        lift.size() * sizeof(HalfPixel), output_desc.Width * sizeof(HalfPixel));
+    model_gpu->uploads.push_back(std::move(transfer.upload));
+  } else {
+    model_gpu->Transition(input, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    const D3D12_TEXTURE_COPY_LOCATION from{.pResource = input, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    const D3D12_TEXTURE_COPY_LOCATION to{.pResource = output, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    model_gpu->Transition(input, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  }
   model_gpu->Transition(output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   if (capture_model_output) {
     evaluations.back().output = Capture(*model_gpu, output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -177,7 +193,7 @@ NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandList* list, const NVSD
 }
 
 
-int RunFoveatedStage() {
+int RunFoveatedStage(bool relative_v6 = false) {
   try {
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
     ComPtr<ID3D12Debug> debug;
@@ -197,7 +213,12 @@ int RunFoveatedStage() {
     native::gpu_timers_enabled.store(true);
     native::edit_reuse_enabled.store(false);
     native::control_mask_enabled.store(false);
-    native::codec_mode.store(0u);  // Known SDR transport in the matching stage fixture.
+    native::codec_mode.store(relative_v6 ? 2u : 0u);
+    if (relative_v6) {
+      native::linear_unit_nits.store(0.f);
+      native::source_encoding.store(0u);
+      native::display_pedestal.store(0u);
+    }
     native::look_mode.store(false);
     native::look_upsample.store(addon::look::kUpsampleClassic);
     native::look_accumulation_mode.store(static_cast<uint32_t>(addon::look::AccumulationMode::OPTICAL_FLOW));
@@ -224,7 +245,7 @@ int RunFoveatedStage() {
     gpu.Submit(Gpu::SubmissionOwner::NATIVE_HOOK);
 
     constexpr uint32_t WIDTH = 96, HEIGHT = 64, GUIDE = 8;
-    constexpr auto COLOR = DXGI_FORMAT_R8G8B8A8_UNORM;
+    const auto COLOR = (relative_v6 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM);
     constexpr auto READY = NATIVE_INPUT_STATE;
     constexpr auto OUTPUT_READY = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     const auto texture = [&](UINT width, UINT height, DXGI_FORMAT format, D3D12_RESOURCE_STATES ready) {
@@ -238,7 +259,7 @@ int RunFoveatedStage() {
           ready, nullptr, IID_PPV_ARGS(&result))), "foveated stage texture");
       return result;
     };
-    const auto fill = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES ready, uint32_t pixel) {
+    const auto fill = [&]<typename Pixel>(ID3D12Resource* resource, D3D12_RESOURCE_STATES ready, const Pixel& pixel) {
       const auto desc = resource->GetDesc();
       D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
       uint64_t bytes = 0;
@@ -265,7 +286,13 @@ int RunFoveatedStage() {
     auto depth = texture(GUIDE, GUIDE, DXGI_FORMAT_R32_FLOAT, READY);
     auto motion = texture(GUIDE, GUIDE, DXGI_FORMAT_R16G16_FLOAT, READY);
     constexpr uint32_t PIXEL = 0x9A7C6248u;
-    fill(source.Get(), READY, PIXEL);
+    constexpr std::array<uint16_t, 4> LINEAR_PIXEL{0xB000u, 0x3800u, 0x4000u, 0x3800u};
+    constexpr std::array<uint16_t, 4> RELATIVE_DARK_PIXEL{0x1819u, 0x1819u, 0x1819u, 0x3355u};
+    if (relative_v6) {
+      fill(source.Get(), READY, LINEAR_PIXEL);
+    } else {
+      fill(source.Get(), READY, PIXEL);
+    }
     fill(depth.Get(), READY, 0x3F000000u);
     fill(motion.Get(), READY, 0u);
     gpu.Submit(Gpu::SubmissionOwner::NATIVE_HOOK);
@@ -282,7 +309,8 @@ int RunFoveatedStage() {
     parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, GUIDE);
     parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, GUIDE);
     parameters.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
-        static_cast<uint32_t>(NVSDK_NGX_DLSS_Feature_Flags_MVLowRes));
+        static_cast<uint32_t>(NVSDK_NGX_DLSS_Feature_Flags_MVLowRes
+            | (relative_v6 ? NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure : 0)));
     parameters.Set(NVSDK_NGX_Parameter_MV_Scale_X, 2.f);
     parameters.Set(NVSDK_NGX_Parameter_MV_Scale_Y, 2.f);
     parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, 0.f);
@@ -297,11 +325,28 @@ int RunFoveatedStage() {
         "fixed 67% cap leaves enough physical room for the spatial mapping");
     capture_model_output = true;
     inspect_spatial_guides = true;
-    std::array<bool, 4> published_history{};
-    uint32_t phase = 0;
-    for (const bool requested_spatial : {false, true, false, true}) {
-      const bool refusing_create = phase == 3;
-      const bool spatial = requested_spatial && !refusing_create;
+    std::unique_ptr<ConstantsObserver> constants_observer;
+    if (relative_v6) {
+      constants_observer = std::make_unique<ConstantsObserver>(gpu);
+    }
+    enum class Phase : uint32_t { UNIFORM, SPATIAL, LIFT, PEDESTAL, RESTORE, CREATE_REFUSAL, FEED_V2 };
+    std::array<bool, 7> published_history{};
+    uint16_t lowest_unrestored_dark = UINT16_MAX;
+    uint16_t highest_restored_dark = 0u;
+    for (const auto phase : {Phase::UNIFORM, Phase::SPATIAL, Phase::LIFT, Phase::PEDESTAL,
+             Phase::RESTORE, Phase::CREATE_REFUSAL, Phase::FEED_V2}) {
+      const bool compare_dark = phase == Phase::LIFT || phase == Phase::PEDESTAL;
+      const bool force_pedestal = phase == Phase::PEDESTAL;
+      const bool refusing_feed = phase == Phase::FEED_V2;
+      if ((compare_dark || refusing_feed) && !relative_v6) continue;
+      const bool refusing_create = phase == Phase::CREATE_REFUSAL;
+      const bool requested_spatial = phase != Phase::UNIFORM && phase != Phase::RESTORE;
+      const bool spatial = requested_spatial && !refusing_create && !refusing_feed;
+      substitute_hdr_shadow_lift = compare_dark;
+      if (relative_v6) {
+        native::display_pedestal.store(force_pedestal ? 1u : 0u);
+      }
+      native::feed_mode.store(refusing_feed ? 2u : 0u);
       refused_spatial_create_width = (refusing_create ? compact.width : 0u);
       refused_spatial_create_height = (refusing_create ? compact.height : 0u);
       native::nr_foveated_enabled.store(requested_spatial);
@@ -317,7 +362,12 @@ int RunFoveatedStage() {
         if (auto feature = native::features.find(source_handle); feature != native::features.end()) {
           ++feature->second.sr_sequence;
         }
-        fill(output.Get(), OUTPUT_READY, PIXEL);
+        if (relative_v6) {
+          fill(output.Get(), OUTPUT_READY, (compare_dark ? RELATIVE_DARK_PIXEL : LINEAR_PIXEL));
+        } else {
+          fill(output.Get(), OUTPUT_READY, PIXEL);
+        }
+        const auto previous_v6_axes = bound_spatial_v6_axes;
         {
           const addon::EvaluateChainScope outer;
           // The GPU upload above is this fixture's successful SR substitute.
@@ -354,7 +404,8 @@ int RunFoveatedStage() {
         const auto& first_pass = measured.passes[0];
         using addon::gpu_timers::SpatialLayout;
         const auto expected_layout = (spatial ? SpatialLayout::CENTER
-            : refusing_create ? SpatialLayout::RETRY : SpatialLayout::NOT_REQUESTED);
+            : refusing_create ? SpatialLayout::RETRY
+            : refusing_feed ? SpatialLayout::PATH : SpatialLayout::NOT_REQUESTED);
         std::cout << "foveated completed receipt state=" << static_cast<unsigned>(measured.state)
                   << " seq=" << completed_before << ':' << measured.sequence
                   << " fallback=" << static_cast<unsigned>(first_pass.spatial.layout)
@@ -375,7 +426,7 @@ int RunFoveatedStage() {
         const bool pending_before = static_cast<bool>(history.state.pending);
         history.state.Poll();
         const auto published_after = history.state.timeline.published;
-        std::cout << "foveated look history phase=" << phase << " spatial=" << spatial
+        std::cout << "foveated look history phase=" << static_cast<uint32_t>(phase) << " spatial=" << spatial
                   << " source=" << feature.sr_sequence
                   << " current=" << feature.look_source.pair.current.source.sequence
                   << " order_owner=" << static_cast<bool>(feature.look_order)
@@ -401,12 +452,42 @@ int RunFoveatedStage() {
               && eval.actual_scale == 2.f && !slot.spatial_model, "ordinary route retains original guides and scale");
         }
         const auto pixels = final.Pixels();
-        for (size_t p = 0; p < pixels.size(); p += 4) {
-          for (uint32_t channel = 0; channel < 4; ++channel) {
-            const int expected = static_cast<int>((PIXEL >> (channel * 8)) & 255u);
-            const int tolerance = (channel == 3 ? 0 : 2);
-            Check(std::abs(static_cast<int>(pixels[p + channel]) - expected) <= tolerance,
-                  "identity stand-in delivers complete original scene and exact alpha");
+        if (relative_v6) {
+          const auto axes_binds = bound_spatial_v6_axes - previous_v6_axes;
+          Check(slot.nr_hdr_mode == 1 && final.format == COLOR && final.pixel_bytes == 8
+                    && axes_binds == (spatial ? (force_pedestal ? 3u : 2u) : 0u),
+                "relative V6 binds the active HDR pack, resolve and optional unshaped reduction roots");
+          for (size_t p = 0; p < pixels.size(); p += sizeof(LINEAR_PIXEL)) {
+            std::array<uint16_t, 4> observed;
+            std::memcpy(observed.data(), pixels.data() + p, sizeof(observed));
+            if (compare_dark) {
+              Check(observed[3] == RELATIVE_DARK_PIXEL[3], "pedestal comparison preserves native alpha");
+              for (size_t channel = 0; channel < 3; ++channel) {
+                Check(observed[channel] > 0u && observed[channel] < 0x7C00u,
+                      "pedestal comparison preserves positive finite dark light");
+                if (eval.reset != 0) continue;
+                if (force_pedestal) {
+                  highest_restored_dark = std::max(highest_restored_dark, observed[channel]);
+                } else {
+                  lowest_unrestored_dark = std::min(lowest_unrestored_dark, observed[channel]);
+                }
+              }
+            } else {
+              for (size_t channel = 0; channel < observed.size(); ++channel) {
+                const int tolerance = (channel == 3 ? 0 : 4);
+                Check(std::abs(static_cast<int>(observed[channel]) - static_cast<int>(LINEAR_PIXEL[channel])) <= tolerance,
+                      "relative FP16 identity reaches the final surface, including negative light, highlights and exact alpha");
+              }
+            }
+          }
+        } else {
+          for (size_t p = 0; p < pixels.size(); p += 4) {
+            for (uint32_t channel = 0; channel < 4; ++channel) {
+              const int expected = static_cast<int>((PIXEL >> (channel * 8)) & 255u);
+              const int tolerance = (channel == 3 ? 0 : 2);
+              Check(std::abs(static_cast<int>(pixels[p + channel]) - expected) <= tolerance,
+                    "identity stand-in delivers complete original scene and exact alpha");
+            }
           }
         }
         if (!observed) {
@@ -415,14 +496,25 @@ int RunFoveatedStage() {
         }
         if (eval.reset == 0) ++steady;
       }
-      Check(observed && reset && steady == 2, "each layout reaches a stable matching model after its reset");
-      published_history[phase++] = accumulated;
+      Check(observed && (refusing_feed || compare_dark || reset) && steady == 2,
+            "each layout reaches a stable matching model after its reset when required");
+      published_history[static_cast<uint32_t>(phase)] = accumulated;
     }
-    Check(published_history[0], "ordinary layout publishes matching default optical-flow history");
-    Check(published_history[1], "the default temporal stage uses the compact guide and publishes compact history");
-    Check(published_history[2], "the restored ordinary layout publishes matching default optical-flow history");
+    const auto published = [&](Phase phase) { return published_history[static_cast<uint32_t>(phase)]; };
+    Check(published(Phase::UNIFORM), "ordinary layout publishes matching default optical-flow history");
+    Check(published(Phase::SPATIAL), "the default temporal stage uses the compact guide and publishes compact history");
+    Check(published(Phase::RESTORE), "the restored ordinary layout publishes matching default optical-flow history");
+    if (relative_v6) {
+      Check(published(Phase::FEED_V2), "the Feed v2 case keeps valid ordinary history");
+      std::cout << "foveated relative V6 shadow; source-half=" << RELATIVE_DARK_PIXEL[0]
+                << " uncorrected-min=" << lowest_unrestored_dark << " corrected-max=" << highest_restored_dark << '\n';
+      Check(published(Phase::LIFT) && published(Phase::PEDESTAL)
+                && lowest_unrestored_dark > RELATIVE_DARK_PIXEL[0] + 64u && highest_restored_dark != 0u
+                && highest_restored_dark + 64u < lowest_unrestored_dark,
+            "real unshaped reduction darkens the same lifted final output without dropping compact history");
+    }
     const auto& fallback_owner = native::features.at(source_handle);
-    Check(published_history[3] && observed_spatial_create_refusals == 1
+    Check(published(Phase::CREATE_REFUSAL) && observed_spatial_create_refusals == 1
         && native::nr_foveated_enabled.load()
         && native::SpatialRetryMatches(fallback_owner, compact.width, compact.height)
         && !native::SpatialRetryMatches(fallback_owner, compact.width + 1u, compact.height)
@@ -446,11 +538,16 @@ int RunFoveatedStage() {
     }
     std::cout << "foveated-stage-resolution NGX boundary: global=" << GLOBAL_W << 'x' << GLOBAL_H
               << " spatial=" << compact.width << 'x' << compact.height << '\n';
-    std::cout << "PASS foveated-stage-resolution WARP+MOCK cap=64x43 compact-guides=yes restore=64x43 default-accumulation=on rejection-fallback=uniform\n";
+    if (relative_v6) {
+      std::cout << "PASS foveated-stage-hdr-relative WARP+MOCK FP16-V6 compact-guides=yes alpha-exact=yes feed2=uniform forced-pedestal=delivered\n";
+    } else {
+      std::cout << "PASS foveated-stage-resolution WARP+MOCK cap=64x43 compact-guides=yes restore=64x43 default-accumulation=on rejection-fallback=uniform\n";
+    }
     return 0;
   } catch (const std::exception& error) {
     inspect_spatial_guides = false;
     capture_model_output = false;
+    substitute_hdr_shadow_lift = false;
     std::cerr << "FAIL foveated-stage-resolution: " << error.what() << '\n';
     return 1;
   }
