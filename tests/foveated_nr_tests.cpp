@@ -71,6 +71,24 @@ Pixel ReadPixel(const std::vector<uint8_t>& bytes, size_t i) {
   return value;
 }
 
+float EncodeSdr(float value) {
+  return value < .0031308f ? 12.92f * value : 1.055f * std::pow(value, 1.f / 2.4f) - .055f;
+}
+
+float DecodeSdr(float value) {
+  return value < .04045f ? value / 12.92f : std::pow((value + .055f) / 1.055f, 2.4f);
+}
+
+float SampleBlue(const std::vector<Rgba>& image, UINT width, UINT height, float u, float v) {
+  const auto x = std::clamp(u * width - .5f, 0.f, static_cast<float>(width - 1));
+  const auto y = std::clamp(v * height - .5f, 0.f, static_cast<float>(height - 1));
+  const auto x0 = static_cast<UINT>(x), y0 = static_cast<UINT>(y);
+  const auto x1 = std::min(x0 + 1, width - 1), y1 = std::min(y0 + 1, height - 1);
+  const auto at = [&](auto sx, auto sy) { return XMConvertHalfToFloat(image[sy * width + sx][2]); };
+  return std::lerp(std::lerp(at(x0, y0), at(x1, y0), x - x0),
+      std::lerp(at(x0, y1), at(x1, y1), x - x0), y - y0);
+}
+
 void CheckGpu(Gpu& gpu, Pipeline& pipe, const Constants& c) {
   constexpr UINT width = 47, height = 35;
   constexpr UINT guide_width = 31, guide_height = 21;
@@ -94,11 +112,16 @@ void CheckGpu(Gpu& gpu, Pipeline& pipe, const Constants& c) {
       z[y * guide_width + x] = (x >= guide_width / 2 ? 0.65f : 0.25f);
     }
   }
-  const std::array<float, 2> motion_pixels{-3.0f, 1.5f};
   const bool static_motion = c.temporal_jitter_delta[0] != 0.0f || c.temporal_jitter_delta[1] != 0.0f;
-  const Mv values{XMConvertFloatToHalf(static_motion ? 0.0f : motion_pixels[0]),
-                  XMConvertFloatToHalf(static_motion ? 0.0f : motion_pixels[1])};
-  const std::vector<Mv> vectors(guide_width * guide_height, values);
+  std::vector<Mv> vectors(guide_width * guide_height);
+  if (!static_motion) {
+    for (UINT y = 0; y < guide_height; ++y) {
+      for (UINT x = 0; x < guide_width; ++x) {
+        vectors[y * guide_width + x] = {XMConvertFloatToHalf(x < 13 ? -3.f : 2.f),
+                                        XMConvertFloatToHalf(y < 9 ? 1.5f : -2.5f)};
+      }
+    }
+  }
   const auto color_upload = Upload(gpu, color, colors);
   const auto depth_upload = Upload(gpu, depth, z);
   const auto motion_upload = Upload(gpu, motion, vectors);
@@ -108,19 +131,33 @@ void CheckGpu(Gpu& gpu, Pipeline& pipe, const Constants& c) {
   auto packed_depth = MakeUav(gpu, work_width, work_height, DXGI_FORMAT_R32_FLOAT);
   auto packed_motion = MakeUav(gpu, work_width, work_height, DXGI_FORMAT_R16G16_FLOAT);
   auto result = MakeUav(gpu, c.color_view[2], c.color_view[3], RGBA);
+  auto edited_result = MakeUav(gpu, c.color_view[2], c.color_view[3], RGBA);
+  auto mock_neural = gpu.Texture(work_width, work_height, RGBA);
+  std::vector<Rgba> mock_edit(work_width * work_height);
+  for (UINT y = 0; y < work_height; ++y) {
+    for (UINT x = 0; x < work_width; ++x) {
+      const float value = .48f + .17f * (x + .5f) / work_width - .13f * (y + .5f) / work_height;
+      mock_edit[y * work_width + x] = {0, 0, XMConvertFloatToHalf(EncodeSdr(value)), 0};
+    }
+  }
+  const auto mock_neural_upload = Upload(gpu, mock_neural, mock_edit);
   Binding write{.inputs = {color, depth, motion}, .outputs = {packed_color, packed_depth, packed_motion}};
   write.Create(gpu);
   Binding restore{.inputs = {color, nullptr, nullptr, packed_color, packed_color}, .outputs = {result}};
   restore.Create(gpu);
+  Binding apply{.inputs = {color, nullptr, nullptr, packed_color, mock_neural}, .outputs = {edited_result}};
+  apply.Create(gpu);
 
   pipe.Dispatch(gpu, write, c, false);
   gpu.Transition(packed_color.Get(), UAV, READ);
   pipe.Dispatch(gpu, restore, c, true);
+  pipe.Dispatch(gpu, apply, c, true);
   const auto depth_copy = gpu.CreateTextureTransfer(packed_depth.Get());
   const auto motion_copy = gpu.CreateTextureTransfer(packed_motion.Get());
   const auto result_copy = gpu.CreateTextureTransfer(result.Get());
   const auto proxy_copy = gpu.CreateTextureTransfer(packed_color.Get());
-  for (const auto& resource : {packed_depth, packed_motion, result}) {
+  const auto edited_copy = gpu.CreateTextureTransfer(edited_result.Get());
+  for (const auto& resource : {packed_depth, packed_motion, result, edited_result}) {
     gpu.Transition(resource.Get(), UAV, D3D12_RESOURCE_STATE_COPY_SOURCE);
   }
   gpu.Transition(packed_color.Get(), READ, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -128,6 +165,7 @@ void CheckGpu(Gpu& gpu, Pipeline& pipe, const Constants& c) {
   gpu.RecordTextureReadback(packed_motion.Get(), motion_copy);
   gpu.RecordTextureReadback(result.Get(), result_copy);
   gpu.RecordTextureReadback(packed_color.Get(), proxy_copy);
+  gpu.RecordTextureReadback(edited_result.Get(), edited_copy);
   gpu.Submit();
   Check(gpu.fence->GetCompletedValue() == gpu.serial && SUCCEEDED(gpu.device->GetDeviceRemovedReason()),
         "foveated geometry completion");
@@ -135,6 +173,7 @@ void CheckGpu(Gpu& gpu, Pipeline& pipe, const Constants& c) {
   const auto motion_bytes = gpu.ReadTexture(motion_copy);
   const auto result_bytes = gpu.ReadTexture(result_copy);
   const auto proxy_bytes = gpu.ReadTexture(proxy_copy);
+  const auto edited_bytes = gpu.ReadTexture(edited_copy);
   uint32_t outside_history = 0;
   for (UINT y = 0; y < work_height; ++y) {
     for (UINT x = 0; x < work_width; ++x) {
@@ -146,6 +185,9 @@ void CheckGpu(Gpu& gpu, Pipeline& pipe, const Constants& c) {
       const auto gx = c.depth_view[0] + std::min(static_cast<UINT>(u * c.depth_view[2]), c.depth_view[2] - 1u);
       const auto gy = c.depth_view[1] + std::min(static_cast<UINT>(v * c.depth_view[3]), c.depth_view[3] - 1u);
       Check(ReadPixel<float>(depth_bytes, i) == z[gy * guide_width + gx], "nearest source-domain depth step");
+      const auto mx = c.motion_view[0] + std::min(static_cast<UINT>(u * c.motion_view[2]), c.motion_view[2] - 1u);
+      const auto my = c.motion_view[1] + std::min(static_cast<UINT>(v * c.motion_view[3]), c.motion_view[3] - 1u);
+      const auto values = vectors[my * guide_width + mx];
       const float previous_x = layout::MapToWork(u + XMConvertHalfToFloat(values[0]) * c.motion_to_uv[0]
           + c.temporal_jitter_delta[0], c.prev_x);
       const float previous_y = layout::MapToWork(v + XMConvertHalfToFloat(values[1]) * c.motion_to_uv[1]
@@ -166,15 +208,43 @@ void CheckGpu(Gpu& gpu, Pipeline& pipe, const Constants& c) {
             "checker/line pack remains inside shifted color view, preserves constant channel");
     }
   }
+  size_t edited_pixels = 0, feather_pixels = 0;
+  const auto CpuFeather = [](float distance, float band) {
+    if (band == 0.f) return 1.f;
+    const auto p = std::clamp(distance / band, 0.f, 1.f);
+    return p * p * (3.f - 2.f * p);
+  };
   for (UINT y = 0; y < c.color_view[3]; ++y) {
     for (UINT x = 0; x < c.color_view[2]; ++x) {
       const auto expected = colors[(y + c.color_view[1]) * width + x + c.color_view[0]];
-      Check(ReadPixel<Rgba>(result_bytes, y * c.color_view[2] + x) == expected,
+      const size_t index = y * c.color_view[2] + x;
+      Check(ReadPixel<Rgba>(result_bytes, index) == expected,
             "identity edit and crop boundaries preserve exact original color and alpha");
+      const Rgba edited = ReadPixel<Rgba>(edited_bytes, index);
+      const float u = (x + .5f) / c.color_view[2], v = (y + .5f) / c.color_view[3];
+      const float xd = std::min(u - c.now_x.support_begin, c.now_x.support_end - u);
+      const float yd = std::min(v - c.now_y.support_begin, c.now_y.support_end - v);
+      if (xd < 0.f || yd < 0.f) {
+        Check(edited == expected, "non-identity edit leaves pixels outside support bit-exact");
+        continue;
+      }
+      const float weight = CpuFeather(xd, c.feather_uv[0]) * CpuFeather(yd, c.feather_uv[1]);
+      const float wu = ReferenceIntegral(c.now_x, c.now_x.support_begin, u) / c.now_x.weighted_extent;
+      const float wv = ReferenceIntegral(c.now_y, c.now_y.support_begin, v) / c.now_y.weighted_extent;
+      const float model = DecodeSdr(SampleBlue(mock_edit, work_width, work_height, wu, wv));
+      const float base = XMConvertHalfToFloat(expected[2]);
+      const float encoded_base = XMConvertHalfToFloat(XMConvertFloatToHalf(EncodeSdr(base)));
+      const float predicted = base * std::lerp(1.f, model / DecodeSdr(encoded_base), weight);
+      Check(std::abs(XMConvertHalfToFloat(edited[2]) - predicted) < .0011f && edited[3] == expected[3],
+            "visible non-identity edit independently checks inverse sampling, feather and original alpha");
+      edited_pixels += std::abs(predicted - base) > .007f;
+      feather_pixels += weight > .01f && weight < .99f;
     }
   }
+  Check(edited_pixels > width && (c.feather_uv[0] == 0.f || feather_pixels > 0), "non-trivial edit and feather are exercised");
   std::cout << "PASS warp round_trip pixels=" << work_width * work_height
-            << " out_of_bounds=" << outside_history << '\n';
+            << " out_of_bounds=" << outside_history << " visible_edit=" << edited_pixels
+            << " feather_pixels=" << feather_pixels << '\n';
 }
 }  // namespace
 
