@@ -836,6 +836,9 @@ void PublishOriginalFgRuntimeMock() {
 #include "late_bridge_present_cases.hpp"
 
 namespace core_parameter_family_cases { int Run(); }
+#if defined(NR_NEXUS_TEST_FOVEATED_NR_NATIVE)
+namespace foveated_nr_native_cases { inline int Run(const char* project_id_path, const char* shader_path); }
+#endif
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
 // The original handoff case reuses the ReShade Present facade below main.
 namespace present_original_handoff_cases { inline int Run(const char* project_id_path, const char* variant); }
@@ -917,6 +920,11 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--adaptive-fg-service") == 0) return adaptive_fg_service_cases::Run();
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
+#if defined(NR_NEXUS_TEST_FOVEATED_NR_NATIVE)
+  if (argc == 4 && std::strcmp(argv[1], "--foveated-nr-native") == 0) {
+    return foveated_nr_native_cases::Run(argv[2], argv[3]);
+  }
+#endif
   if (argc == 3 && std::strcmp(argv[1], "--adaptive-resource-strategy-native") == 0) {
     return adaptive_resource_strategy_cases::RunNative(argv[2]);
   }
@@ -4851,6 +4859,9 @@ void ResizeNativeTestOutput(Gpu& gpu, IDXGISwapChain3* output, ID3D12Resource* o
 #include "nr_edit_reuse_present_cases.hpp"
 #include "present_original_handoff_cases.hpp"
 #include "adaptive_resource_strategy_cases.hpp"
+#if defined(NR_NEXUS_TEST_FOVEATED_NR_NATIVE)
+#include "foveated_nr_native_cases.hpp"
+#endif
 // addon.cpp's local alias would collide with the Vulkan stubs' nr namespace in this translation unit.
 #define nr nr_output_registration_addon
 #include "output_framerate_registration_cases.hpp"
