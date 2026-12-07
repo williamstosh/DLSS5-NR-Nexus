@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1105,8 +1106,18 @@ class Window {
     if (!missed_base && (!advancing_source || max_paced_interpolations_ == 1)) return false;
     const bool wait_for_confirmed_tail = wait_for_tail_at_interpolations != 0
         && wait_for_tail_at_interpolations == settings_.status.applied_interpolations;
+    // DX11's SDK can still be handing back an already confirmed software
+    // group when the next blocking source arrives. This waits for callbacks
+    // only. GPU retirement and gate timing remain with the output worker.
+    constexpr auto dx11_software_tail_wait = std::chrono::milliseconds(4);
+    auto tail_wait = std::chrono::milliseconds(0);
+    if (wait_for_confirmed_tail) {
+      tail_wait = (managed_dx11_bridge_ && UsesNexusSoftwareOutput())
+                      ? dx11_software_tail_wait
+                      : std::chrono::milliseconds(1);
+    }
     const bool requires_handoff = missed_base
-        || !presenter->ReadyForNextStagedSource(settings_.status.applied_interpolations + 1, wait_for_confirmed_tail);
+        || !presenter->ReadyForNextStagedSource(settings_.status.applied_interpolations + 1, tail_wait);
     if (const auto failure = presenter->Failure(); FAILED(failure)) {
       return SUCCEEDED(PhysicalDeviceFailure(failure));
     }

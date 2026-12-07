@@ -37,7 +37,7 @@ enum class OldCallbacks {
   BASE, INTERPOLATION_THEN_ASYNC_BASE, SYNCHRONOUS_FOUR, SATURATE_PACED_RING, STAGED_RETRY, CONFIGURED_GROUP,
   BASE_ACKNOWLEDGEMENT, CONFIRMED_ASYNC_TAIL,
 };
-enum class TailDelivery { SHORT, MISSING, NONBLOCKING, ACTIVE_SWITCH };
+enum class TailDelivery { SHORT, DX11_LATE, MISSING, NONBLOCKING, ACTIVE_SWITCH };
 enum class PendingInterpolation { PRODUCER_FENCE, PHYSICAL_BACKPRESSURE };
 enum class ColdCapacity {
   EXACT, DEVICE_LIMIT, FORMAT_LIMIT, READBACK_LIMIT, SHARED_PROFILE, HOT_PROFILE_RETURN, LEGACY_PROFILE_FIRST,
@@ -896,13 +896,15 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
       std::array<HRESULT, 2> callbacks{E_PENDING, E_PENDING};
       std::atomic_bool ready{false};
       std::jthread deliver;
-      if (tail == TailDelivery::SHORT) {
+      const bool settles = tail == TailDelivery::SHORT || tail == TailDelivery::DX11_LATE;
+      if (settles) {
         deliver = std::jthread([&](std::stop_token stop) {
           ready.store(true);
           while (!fixture.tail_boundary_entered.load()) {
             if (stop.stop_requested()) return;
           }
-          const auto due = std::chrono::steady_clock::now() + std::chrono::microseconds(180);
+          const auto delay = std::chrono::microseconds(tail == TailDelivery::DX11_LATE ? 2200 : 180);
+          const auto due = std::chrono::steady_clock::now() + delay;
           while (std::chrono::steady_clock::now() < due) {}
           callbacks[0] = fixture.AdmitTagged(Output::OLD_INTERPOLATION, interval, source_flags, old_chain);
           callbacks[1] = fixture.AdmitTagged(Output::OLD_SDK_BASE, interval, source_flags, old_chain);
@@ -930,22 +932,25 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
       if (!check(returned_while_held && fixture.tail_boundary_flags == flags,
                  "confirmed tail: the application passes its exact flags and returns while the old producer is held")) return 1;
       const auto preserves_present_arguments = [&](UINT first, UINT count) {
+        const UINT physical_flags = fixture.requested_pacing == sdk::PacingMode::NEXUS_SOFTWARE
+                                        ? source_flags
+                                        : source_flags | DXGI_PRESENT_DO_NOT_WAIT;
         for (UINT index = first; index < first + count; ++index) {
-          if (fixture.physical_arguments[index] != std::pair{interval, source_flags | DXGI_PRESENT_DO_NOT_WAIT}) return false;
+          if (fixture.physical_arguments[index] != std::pair{interval, physical_flags}) return false;
         }
         return true;
       };
-      if (tail == TailDelivery::SHORT) {
+      if (settles) {
         if (!check(result == S_OK && !owner->handoff->base_active && fixture.initializations == 1
                        && callbacks == std::array<HRESULT, 2>{S_OK, S_OK} && !receiver->HasUnsettledOutputRange()
                        && fixture.synchronous_callbacks == 4 && fixture.presented.load() == 1,
-                   "short confirmed tail settles before source 3 enters the same SDK context, without waiting for GPU")) return 1;
+                   "confirmed tail settles before source 3 enters the same SDK context, without waiting for GPU")) return 1;
         check(SUCCEEDED(fixture.block_old->Signal(1)) && received(1 + 2 * outputs) && drain_display(2)
                   && fixture.accepted_app_submissions == 3 && fixture.presented.load() == 1 + 2 * outputs
                   && verify_markers(1, 2, 2, Output::OLD_SDK_BASE, Output::OLD_INTERPOLATION)
                   && verify_markers(4, 2, 3, Output::OLD_SDK_BASE, Output::OLD_INTERPOLATION)
                   && preserves_present_arguments(1, 2 * outputs),
-              "short tail: both complete groups preserve I order and B2/B3 reach the chain exactly once");
+              "confirmed tail: both complete groups preserve I order and B2/B3 reach the chain exactly once");
         return failures == 0 ? 0 : 1;
       }
 
@@ -3019,9 +3024,11 @@ inline int Run() {
                                            PendingInterpolation::PRODUCER_FENCE, ColdCapacity::LEGACY_PROFILE_FIRST);
   const auto confirmed_tail = [](TailDelivery tail) {
     return RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIRMED_ASYNC_TAIL, false,
-                   PendingInterpolation::PRODUCER_FENCE, ColdCapacity::EXACT, false, tail) == 0;
+                   PendingInterpolation::PRODUCER_FENCE, ColdCapacity::EXACT, false, tail,
+                   tail == TailDelivery::DX11_LATE) == 0;
   };
   const bool short_tail = confirmed_tail(TailDelivery::SHORT);
+  const bool dx11_late_tail = confirmed_tail(TailDelivery::DX11_LATE);
   const bool missing_tail = confirmed_tail(TailDelivery::MISSING);
   const bool nonblocking_tail = confirmed_tail(TailDelivery::NONBLOCKING);
   const bool active_switch_with_tail = confirmed_tail(TailDelivery::ACTIVE_SWITCH);
@@ -3113,6 +3120,6 @@ inline int Run() {
           && in_place_multiplier == 0 && shared_cold_capacity == 0 && hot_profile_return == 0 && legacy_profile_first == 0
           && snapshot_deadline == 0
           && early_guides == 0 && dx11_copy_order && managed_dx11 && cold_capacity
-          && short_tail && missing_tail && nonblocking_tail && active_switch_with_tail ? 0 : 1);
+          && short_tail && dx11_late_tail && missing_tail && nonblocking_tail && active_switch_with_tail ? 0 : 1);
 }
 }  // namespace standalone_xefg_handoff_cases

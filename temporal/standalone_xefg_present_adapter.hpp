@@ -675,16 +675,18 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
       return true;
     }
     owner.diagnostics.settings.requested = requested;
-    const auto wait_for_tail_at_interpolations = ((flags & DXGI_PRESENT_DO_NOT_WAIT) == 0 ? requested.interpolations : 0);
+    const auto current = owner.window->ReadSettings();
+    const bool changes_route_request = requested.interpolations != current.requested.interpolations
+        || requested.pacing_mode != current.requested.pacing_mode;
+    const bool may_wait_for_tail = (flags & DXGI_PRESENT_DO_NOT_WAIT) == 0
+        && (!handoff.setup.managed_dx11_bridge || !changes_route_request);
+    const auto wait_for_tail_at_interpolations = (may_wait_for_tail ? requested.interpolations : 0);
     if (owner.next_present_id != 0 && !owner.window->NeedsBaseHandoff(true, wait_for_tail_at_interpolations)) {
-      const auto current = owner.window->ReadSettings();
       const auto& runtime = *handoff.setup.runtime;
       const bool native_output = owner.window->UsesNativeOutput();
       const bool changes_compatibility = handoff.reload_compatibility
           && requested.interpolations != current.requested.interpolations
           && NeedsCompatibilityReload(&runtime, requested.interpolations);
-      const bool changes_route_request = requested.interpolations != current.requested.interpolations
-          || requested.pacing_mode != current.requested.pacing_mode;
       const bool software_pacing = sdk::RequestsNexusSoftwarePacing(requested.pacing_mode, requested.interpolations);
       const bool changes_software_output = changes_route_request && (software_pacing != owner.window->UsesNexusSoftwareOutput());
       const bool unsettled_relay = changes_route_request && handoff.setup.managed_dx11_bridge && native_output

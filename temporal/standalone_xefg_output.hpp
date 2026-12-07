@@ -867,7 +867,7 @@ class SwapChain final : public IDXGISwapChain4 {
     return HasRejectedOutput() || (confirmed_sequence_.has_value() && sequence_ != *confirmed_sequence_);
   }
 
-  bool ReadyForNextStagedSource(UINT outputs, bool wait_for_confirmed_tail) noexcept {
+  bool ReadyForNextStagedSource(UINT outputs, std::chrono::milliseconds confirmed_tail_wait) noexcept {
     std::unique_lock lock(work_mutex_);
     const auto usable = [this] {
       return !stopping_ && SUCCEEDED(Failure()) && !HasRejectedOutput() && !HasUnacceptedBase();
@@ -875,11 +875,12 @@ class SwapChain final : public IDXGISwapChain4 {
     if (!usable() || !confirmed_sequence_.has_value() || !staged_.SnapshotWritable(outputs)) return false;
     const auto confirmed = *confirmed_sequence_;
     if (sequence_ == confirmed) return true;
-    if (!wait_for_confirmed_tail || sequence_ > confirmed || tail_arrived_ == nullptr || tail_deadline_ == nullptr) return false;
+    if (confirmed_tail_wait.count() <= 0 || sequence_ > confirmed
+        || tail_arrived_ == nullptr || tail_deadline_ == nullptr) return false;
     // The previous SDK receipt already owns this range. Give its callbacks a
     // short chance to enqueue the tail. A normal Windows wait timeout can
     // round a millisecond up to a scheduler tick.
-    LARGE_INTEGER due{.QuadPart = -10'000};  // Relative 1 ms in 100 ns units.
+    LARGE_INTEGER due{.QuadPart = -10'000 * confirmed_tail_wait.count()};  // Relative 100 ns units.
     if (!ResetEvent(tail_arrived_.get())
         || !SetWaitableTimer(tail_deadline_.get(), &due, 0, nullptr, nullptr, FALSE)) return false;
     const HANDLE wake[]{tail_deadline_.get(), tail_arrived_.get()};
