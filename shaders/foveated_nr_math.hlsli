@@ -101,5 +101,24 @@ inline uint32_t CompactExtent(uint32_t global_extent, const FoveatedAxis& axis) 
 }  // namespace renodx::addons::dlss5::foveated_nr
 #endif
 
+#ifdef RENODX_VULKAN
+// Full coverage has known support endpoints. Reconstruct the integration
+// terms in the shader so two axes fit the core Vulkan push-constant budget.
+FoveatedAxis FullCoverageAxis(float4 shape) {
+  FoveatedAxis axis;
+  axis.focus = shape.x;
+  axis.core_half = shape.y;
+  axis.shoulder = shape.z;
+  axis.outer_density = shape.w;
+  axis.support_begin = 0.f;
+  axis.support_end = 1.f;
+  axis.weighted_begin = 0.f;
+  axis.weighted_extent = 0.f;
+  axis.weighted_begin = IntegrateDensity(-axis.focus, axis);
+  axis.weighted_extent = IntegrateDensity(1.f - axis.focus, axis) - axis.weighted_begin;
+  return axis;
+}
+#endif
+
 #undef NR_FOVEATED_INLINE
 #endif

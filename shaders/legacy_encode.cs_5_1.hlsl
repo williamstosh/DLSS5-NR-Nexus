@@ -21,8 +21,15 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
 #ifdef NR_NEXUS_FOVEATED_SDR
     const float2 near_work = float2(pixel) / float2(Size);
     const float2 far_work = float2(pixel + 1) / float2(Size);
-    const float2 near_source = float2(MapToSource(near_work.x, SpatialX), MapToSource(near_work.y, SpatialY));
-    const float2 far_source = float2(MapToSource(far_work.x, SpatialX), MapToSource(far_work.y, SpatialY));
+#ifdef RENODX_VULKAN
+    const FoveatedAxis x_axis = FullCoverageAxis(SpatialX);
+    const FoveatedAxis y_axis = FullCoverageAxis(SpatialY);
+#else
+    const FoveatedAxis x_axis = SpatialX;
+    const FoveatedAxis y_axis = SpatialY;
+#endif
+    const float2 near_source = float2(MapToSource(near_work.x, x_axis), MapToSource(near_work.y, y_axis));
+    const float2 far_source = float2(MapToSource(far_work.x, x_axis), MapToSource(far_work.y, y_axis));
     const float2 footprint_min = saturate(near_source) * float2(source_size);
     const float2 footprint_max = saturate(far_source) * float2(source_size);
 #else

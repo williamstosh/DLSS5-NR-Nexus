@@ -72,7 +72,7 @@ void DestroyBuffer(vk_test::VulkanContext& context, Buffer* buffer) {
   }
 }
 
-void Begin(vk_test::VulkanContext& context) {
+void Begin(vk_test::VulkanContext& context, VkCommandBufferUsageFlags usage = 0) {
   if (addon::vk::real_reset_command_buffer == nullptr) {
     addon::vk::real_reset_command_buffer =
         context.DeviceProc<PFN_vkResetCommandBuffer>("vkResetCommandBuffer");
@@ -85,6 +85,7 @@ void Begin(vk_test::VulkanContext& context) {
       addon::vk::HookedResetCommandBuffer(context.command_buffer, 0),
       "vkResetCommandBuffer");
   VkCommandBufferBeginInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  info.flags = usage;
   vk_test::Require(
       addon::vk::HookedBeginCommandBuffer(context.command_buffer, &info),
       "vkBeginCommandBuffer");
@@ -953,6 +954,16 @@ struct RecoveryMock {
   const NVSDK_NGX_Handle* fail_handle = nullptr;
   capability::Size last_grid;
   float present_test_red = -1.f;
+  struct SpatialEvaluation {
+    std::array<NVSDK_NGX_ImageViewInfo_VK, 4> images{};
+    float scale_x = 0.f;
+    float scale_y = 0.f;
+    float jitter_x = 0.f;
+    float jitter_y = 0.f;
+    bool has_jitter = false;
+  };
+  SpatialEvaluation spatial;
+  bool observe_spatial = false;
 
   NVSDK_NGX_Handle* Handle(size_t index) {
     return reinterpret_cast<NVSDK_NGX_Handle*>(&handle_tokens.at(index));
@@ -993,6 +1004,25 @@ NVSDK_NGX_Result NVSDK_CONV EvaluateRecoveryFeature(
       || neural->Resource.ImageViewInfo.Image == mock.game_output
       || std::find(mock.releases.begin(), mock.releases.end(), handle) != mock.releases.end()) {
     return NVSDK_NGX_Result_FAIL_InvalidParameter;
+  }
+  if (mock.observe_spatial) {
+    constexpr std::array keys{"DLSSNR.Color", "DLSSNR.Output", "DLSSNR.MVec", "DLSSNR.Depth"};
+    mock.spatial = {};
+    for (size_t index = 0; index < keys.size(); ++index) {
+      void* value = nullptr;
+      const_cast<NVSDK_NGX_Parameter*>(parameters)->Get(keys[index], &value);
+      const auto* resource = static_cast<const NVSDK_NGX_Resource_VK*>(value);
+      if (resource == nullptr || resource->Type != NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW) {
+        return NVSDK_NGX_Result_FAIL_InvalidParameter;
+      }
+      mock.spatial.images[index] = resource->Resource.ImageViewInfo;
+    }
+    if (!addon::GetFloatIfPresent(parameters, "DLSSNR.MVecScaleX", mock.spatial.scale_x)
+        || !addon::GetFloatIfPresent(parameters, "DLSSNR.MVecScaleY", mock.spatial.scale_y)) {
+      return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    }
+    mock.spatial.has_jitter = addon::GetFloatIfPresent(parameters, "DLSSNR.JitterOffsetX", mock.spatial.jitter_x)
+        && addon::GetFloatIfPresent(parameters, "DLSSNR.JitterOffsetY", mock.spatial.jitter_y);
   }
   mock.evaluates.push_back({handle, addon::GetInt(parameters, "DLSSNR.Reset", -1)});
   mock.last_grid = {.width = addon::GetUInt(parameters, "DLSSNR.InputWidth"),
@@ -1275,7 +1305,7 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
   addon::vk::native_wsi_queues.erase(context.queue);
 }
 
-void RunEvaluateRecovery(bool hdr_zero_prefix) {
+void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false) {
   using namespace reshade::api;
   using renodx::addons::dlss5::NrDeclineReason;
   using renodx::addons::dlss5::RuntimeLock;
@@ -1293,7 +1323,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix) {
                        context.device, &allocation, &discard_buffer), "allocate discard command buffer");
   constexpr uint32_t width = 16;
   constexpr uint32_t height = 16;
-  constexpr std::array<uint8_t, 4> sdr_color{64, 128, 192, 255};
+  const std::array<uint8_t, 4> sdr_color{64, 128, 192, static_cast<uint8_t>(foveated ? 173 : 255)};
   constexpr std::array<uint16_t, 4> hdr_color{0x3400, 0x3800, 0x3a00, 0x3c00};
   const size_t pixel_size = (hdr_zero_prefix ? sizeof(hdr_color) : sizeof(sdr_color));
   const size_t output_size = width * height * pixel_size;
@@ -1342,10 +1372,11 @@ void RunEvaluateRecovery(bool hdr_zero_prefix) {
                     .game_output = output.ngx.Resource.ImageViewInfo.Image,
                     .readback = readback.buffer, .marker_offset = output_size};
   recovery_mock = &mock;
+  mock.observe_spatial = foveated;
 
   addon::hooks_enabled = false;
   addon::enabled = true;
-  addon::stack_passes = (hdr_zero_prefix ? 2 : 3);
+  addon::stack_passes = (foveated ? 1 : hdr_zero_prefix ? 2 : 3);
   addon::chained_temporal_history = true;
   addon::workset_free_policy = 0;
   addon::control_mask_enabled = false;
@@ -1357,7 +1388,22 @@ void RunEvaluateRecovery(bool hdr_zero_prefix) {
       .release = ReleaseRecoveryFeature, .shutdown = [](VkDevice) { return NVSDK_NGX_Result_Success; },
       .device = context.device};
   renodx::addons::dlss5::bridge::OwnedParameters parameters;
-  const auto source_feature = (hdr_zero_prefix ? addon::kFeatureDlss : addon::kFeatureDlssd);
+  const auto source_feature = (hdr_zero_prefix || foveated ? addon::kFeatureDlss : addon::kFeatureDlssd);
+  if (foveated) {
+    addon::hook_point = addon::kHookUpscaled;
+    addon::nr_follow_input_res = true;
+    addon::look_upsample = renodx::addons::dlss5::look::kUpsampleClassic;
+    addon::edit_reuse_enabled = false;
+    addon::color_strength = 1.f;
+    addon::motion_scale_x_multiplier = 1.f;
+    addon::motion_scale_y_multiplier = 1.f;
+    parameters.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
+                   static_cast<int>(NVSDK_NGX_DLSS_Feature_Flags_MVJittered));
+    parameters.Set(NVSDK_NGX_Parameter_MV_Scale_X, 0.5f);
+    parameters.Set(NVSDK_NGX_Parameter_MV_Scale_Y, 0.75f);
+    parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, 0.25f);
+    parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, -0.125f);
+  }
   if (hdr_zero_prefix) {
     parameters.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, NVSDK_NGX_DLSS_Feature_Flags_IsHDR);
     addon::transfer_strength = 0.f;
@@ -1392,9 +1438,14 @@ void RunEvaluateRecovery(bool hdr_zero_prefix) {
   parameters.Set(NVSDK_NGX_Parameter_MotionVectors, &motion.ngx);
   parameters.Set(NVSDK_NGX_Parameter_Reset, 0);
 
-  const auto begin_frame = [&] {
-    Begin(context);
-    addon::vk::OnResetCommandList(&command_list);
+  const auto begin_frame = [&](bool one_time = false) {
+    if (foveated) {
+      addon::vk::OnResetCommandList(&command_list);
+      Begin(context, one_time ? VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT : 0);
+    } else {
+      Begin(context);
+      addon::vk::OnResetCommandList(&command_list);
+    }
   };
   const auto cleanup = [&] {
     context.command_buffer = discard_buffer;
@@ -1403,6 +1454,11 @@ void RunEvaluateRecovery(bool hdr_zero_prefix) {
     context.command_buffer = submit_buffer;
     begin_frame();
     addon::vk::ForgetCommandList(&command_list);
+    if (foveated) {
+      if (const auto registered_owner = addon::vk::NativeWsiDeviceFor(context.device)) {
+        addon::vk::ReleaseNativeWsiDevice(context.device, registered_owner);
+      }
+    }
     {
       RuntimeLock lock(addon::runtime_mutex);
       addon::vk::ShutdownNr(context.device);
@@ -1421,7 +1477,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix) {
   const float game_clear[] = {
       (hdr_zero_prefix ? 0.25f : sdr_color[0] / 255.f),
       (hdr_zero_prefix ? 0.5f : sdr_color[1] / 255.f),
-      (hdr_zero_prefix ? 0.75f : sdr_color[2] / 255.f), 1.f};
+      (hdr_zero_prefix ? 0.75f : sdr_color[2] / 255.f), sdr_color[3] / 255.f};
   const auto unchanged_output = [&] {
     for (size_t offset = 0; offset < output_size; offset += pixel_size) {
       if (std::memcmp(pixels + offset, expected_pixel, pixel_size) != 0) return false;
@@ -1480,6 +1536,107 @@ void RunEvaluateRecovery(bool hdr_zero_prefix) {
       command_list.barrier(1, &guide->image, &copy_dest, &sampled);
     }
     SubmitAndWait(context);
+
+    if (foveated) {
+      auto queue_owner = std::make_shared<addon::vk::NativeWsiDevice>();
+      queue_owner->dispatch.submit = context.DeviceProc<PFN_vkQueueSubmit>("vkQueueSubmit");
+      const auto get_families = context.InstanceProc<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+          "vkGetPhysicalDeviceQueueFamilyProperties");
+      uint32_t family_count = 0;
+      get_families(context.physical, &family_count, nullptr);
+      std::vector<VkQueueFamilyProperties> families(family_count);
+      get_families(context.physical, &family_count, families.data());
+      const std::array queues{VkDeviceQueueCreateInfo{
+          .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = context.queue_family,
+          .queueCount = 1}};
+      queue_owner->borrowed_primary.Capture(families, queues);
+      queue_owner->borrowed_primary.ObservePool(context.command_pool, {.queueFamilyIndex = context.queue_family});
+      queue_owner->borrowed_primary.ObserveAllocation(
+          {.commandPool = context.command_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY}, std::array{submit_buffer});
+      queue_owner->borrowed_primary.ObserveQueue(context.queue_family, 0, 0, context.queue);
+      addon::vk::native_wsi_devices.emplace(context.device, queue_owner);
+      addon::vk::native_wsi_queues.emplace(context.queue, queue_owner);
+      Check(addon::vk::BorrowedPrimaryQueue(context.device, submit_buffer) == context.queue, "own actual Vulkan fixture queue");
+
+      addon::vk::real_barrier = context.DeviceProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+      const auto frame = [&](bool spatial, bool one_time, float jitter_x) {
+        addon::nr_foveated_enabled = spatial;
+        parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, jitter_x);
+        begin_frame(one_time);
+        // Observe genuine layout transitions; a same-layout barrier cannot prove image aspects.
+        std::array<VkImageMemoryBarrier, 2> barriers{};
+        size_t barrier_index = 0;
+        for (const auto* guide : {&depth, &motion}) {
+          barriers[barrier_index++] = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+              .srcAccessMask = VK_ACCESS_SHADER_READ_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+              .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+              .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+              .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+              .image = guide->ngx.Resource.ImageViewInfo.Image,
+              .subresourceRange = guide->ngx.Resource.ImageViewInfo.SubresourceRange};
+        }
+        addon::vk::HookedBarrier(context.command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, barriers.data());
+        for (auto& barrier : barriers) std::swap(barrier.oldLayout, barrier.newLayout);
+        addon::vk::HookedBarrier(context.command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, barriers.data());
+        record_frame(&command_list, nullptr, true);
+        SubmitAndWait(context);
+        // The fixture owns the actual queue and reports only a proven submission.
+        addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+      };
+      const auto compact = addon::FoveatedWorkSize({width, height});
+      Check(compact.width < width && compact.height < height, "fixture can distinguish compact dimensions");
+      const auto verify = [&](bool spatial, int reset) {
+        Check(mock.evaluates.size() == 1 && mock.evaluates[0].reset == reset, "Vulkan model evaluated with expected reset");
+        const auto& recorded = mock.spatial;
+        const auto expected_width = (spatial ? compact.width : width);
+        const auto expected_height = (spatial ? compact.height : height);
+        Check(mock.last_grid.width == expected_width && mock.last_grid.height == expected_height,
+              "Vulkan model received expected physical grid");
+        for (const auto& image : recorded.images) {
+          const auto desc = device.get_resource_desc({vk_test::ApiHandle(image.Image)});
+          Check(image.ImageView != VK_NULL_HANDLE && image.Width == expected_width && image.Height == expected_height
+                    && desc.texture.width == image.Width && desc.texture.height == image.Height,
+                "Vulkan proxy/neural/M/D native views and backing images match the model grid");
+        }
+        Check(recorded.images[0].Format == VK_FORMAT_R16G16B16A16_SFLOAT
+                  && recorded.images[1].Format == VK_FORMAT_R16G16B16A16_SFLOAT
+                  && recorded.images[3].Format == VK_FORMAT_R32_SFLOAT
+                  && recorded.images[2].Format == (spatial ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R32G32_SFLOAT),
+              "Vulkan model received the expected actual Color/Output/M/D formats");
+        Check((recorded.images[2].Image == motion.ngx.Resource.ImageViewInfo.Image) != spatial
+                  && (recorded.images[3].Image == depth.ngx.Resource.ImageViewInfo.Image) != spatial,
+              "Vulkan compact guide bindings are physically distinct from native inputs");
+        Check(recorded.scale_x == (spatial ? 1.f : 0.5f) && recorded.scale_y == (spatial ? 1.f : 0.75f),
+              "Vulkan compact motion uses model pixels while ordinary preserves original scale");
+        if (spatial) {
+          Check(recorded.has_jitter && recorded.jitter_x == 0.f && recorded.jitter_y == 0.f,
+                "Vulkan compact jitter is absorbed into the guides");
+        }
+        for (size_t offset = 0; offset < output_size; offset += pixel_size) {
+          Check(pixels[offset + 3] == sdr_color[3] && pixels[offset] != sdr_color[0],
+                "Vulkan final output contains an actual edit and retains game alpha at every pixel");
+        }
+      };
+      frame(false, true, 0.25f);
+      Check(mock.evaluates.empty() && unchanged_output(), "ordinary Vulkan create does not edit the warmup frame");
+      frame(false, true, -0.25f);
+      verify(false, 1);
+      frame(true, true, 0.25f);
+      Check(mock.evaluates.empty() && unchanged_output(), "compact Vulkan create does not edit the warmup frame");
+      frame(true, true, -0.25f);
+      verify(true, 1);
+      frame(true, true, 0.25f);
+      verify(true, 0);
+      frame(true, false, -0.25f);
+      Check(mock.evaluates.empty() && unchanged_output(), "replayable recording falls back to ordinary Vulkan create");
+      frame(true, false, 0.25f);
+      verify(false, 1);
+      cleanup();
+      std::cout << "PASS NATIVE_GPU+MOCK: Vulkan After SR Foveated compact-guides=yes alpha-exact=yes steady=yes replay=uniform\n";
+      return;
+    }
 
     auto* const first = mock.Handle(0);
     auto* const failed = mock.Handle(1);
@@ -1799,6 +1956,8 @@ int wmain(int argc, wchar_t** argv) {
       RunEvaluateRecovery(false);
     } else if (argc == 2 && std::wstring(argv[1]) == L"--evaluate-recovery-hdr") {
       RunEvaluateRecovery(true);
+    } else if (argc == 2 && std::wstring_view(argv[1]) == L"--foveated-upscaled") {
+      RunEvaluateRecovery(false, true);
     } else if (argc == 3 && std::wstring_view(argv[1]) == L"--present-guide-return-failure") {
       RunPresentGuideReturnFailure(argv[2]);
     } else if (argc > 1 && std::wstring(argv[1]) == L"--native-ngx") {

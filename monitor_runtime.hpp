@@ -780,8 +780,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   const auto health_mask = health_active_mask.load();
   const auto plan = RequestedStagePlan();
   const auto queried = need_monitor ? QueryConfigurationCapability() : capability::Result{};
-  const auto timings = std::array{gpu_timers::stage_stats[0], gpu_timers::stage_stats[1], gpu_timers::stage_stats[2]};
-  const auto proofs = std::array{gpu_timers::execution_stats[0], gpu_timers::execution_stats[1], gpu_timers::execution_stats[2]};
+  auto timings = std::array{gpu_timers::stage_stats[0], gpu_timers::stage_stats[1], gpu_timers::stage_stats[2]};
+  auto proofs = std::array{gpu_timers::execution_stats[0], gpu_timers::execution_stats[1], gpu_timers::execution_stats[2]};
   std::array<gpu_timers::Stats, 3> completions;
   {
     std::shared_lock observation_lock(card_observation.mutex);
@@ -789,12 +789,40 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   }
   gpu_comparison::Identity current_identity;
   if (gpu_timers::comparison_settings != nullptr) gpu_timers::comparison_settings(&current_identity);
+  const bool vulkan_sr_owner = (need_monitor && owner != nullptr && cadence.owner == owner
+      && cadence.epoch == epoch && stage_source_api.load() == capability::Api::VULKAN
+      && owner->get_device() == vk::game_api_device.load()
+      && nr_foveated_enabled.load(std::memory_order_relaxed));
+  bool vulkan_spatial_current = false;
+  if (vulkan_sr_owner) {
+    vk::spatial_monitor.Poll(now);
+    const auto& sample = vk::spatial_monitor.completed;
+    const auto& identity = sample.identity;
+    const auto& facts = vk::configuration_facts;
+    const auto upside = plan.At(stage_plan::Stage::UPSCALED);
+    vulkan_spatial_current = FreshGpuSample(sample, now) && upside.count == 1 && upside.begin == sample.passes[0].id
+        && identity.source_generation == facts.source_generation && facts.source_generation != 0
+        && identity.configuration_generation == current_identity.configuration_generation
+        && identity.device_session == gpu_timers::device_session && identity.config_epoch == current_identity.config_epoch
+        && identity.settings_hash == current_identity.settings_hash && identity.resolution_hash == current_identity.resolution_hash
+        && identity.route == current_identity.route && identity.fg == current_identity.fg;
+    if (vulkan_spatial_current) {
+      constexpr auto after = static_cast<size_t>(stage_plan::Stage::UPSCALED);
+      proofs[after] = sample;
+      if (sample.total_us != 0) timings[after] = sample;
+    }
+  }
   std::array<bool, 3> timing_current{}, proof_current{}, completion_fallback{};
   std::array<const gpu_timers::Stats*, 3> adaptive_completions{};
   for (size_t stage = 0; stage < timings.size(); ++stage) {
     const auto group = plan.At(static_cast<stage_plan::Stage>(stage));
     timing_current[stage] = CurrentSelectedMonitorSample(timings[stage], group, output, now, current_identity);
     proof_current[stage] = CurrentSelectedMonitorSample(proofs[stage], group, output, now, current_identity);
+    if (vulkan_sr_owner && group.stage == stage_plan::Stage::UPSCALED) {
+      // Vulkan has a proved NR device/stage, not a DXGI output generation.
+      proof_current[stage] = vulkan_spatial_current;
+      timing_current[stage] = vulkan_spatial_current && proofs[stage].total_us != 0;
+    }
     // A newer completion can prove a different working contract while an
     // older timed recording is still fresh. Do not attach its cost to that size.
     if (timing_current[stage] && proof_current[stage] && proofs[stage].sequence > timings[stage].sequence) {
@@ -1179,7 +1207,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       if (completed == nullptr && completion_fallback[stage]) {
         completed = &completions[stage];
       }
-      if (adaptive_sizing) {
+      if (adaptive_sizing && !(vulkan_sr_owner && plan.effective[pass] == stage_plan::Stage::UPSCALED)) {
         completed = adaptive_completions[stage];
       }
       const gpu_timers::PassStats* observed_pass = nullptr;
@@ -1260,6 +1288,11 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
               row.spatial_reason += '\n';
             }
             row.spatial_reason += std::string(ui::Tr("Complete NR stage GPU time")) + ": " + stage_cost;
+            if (vulkan_sr_owner && plan.effective[pass] == stage_plan::Stage::UPSCALED) {
+              char model_cost[32];
+              std::snprintf(model_cost, sizeof(model_cost), "%.3f ms", sample.eval_us / 1000.f);
+              row.spatial_reason += std::string("\n") + ui::Tr("NR GPU") + ": " + model_cost;
+            }
           }
           row.gpu_cost = cost;
           row.gpu_state = ui::MonitorGpuState::CURRENT;

@@ -39,8 +39,13 @@ PUSH_CONSTANTS(CodecConstants) {
   // Padding.z (dword 18): the finishing SDR write has current guide and source views.
   float4 Padding;
 #ifdef NR_NEXUS_FOVEATED_SDR
+#ifdef RENODX_VULKAN
+  float4 SpatialX;
+  float4 SpatialY;
+#else
   FoveatedAxis SpatialX;
   FoveatedAxis SpatialY;
+#endif
 #endif
 };
 
@@ -176,7 +181,12 @@ float3 SampleSpatialLinear(Texture2D<float4> image, float2 work_uv, uint2 dimens
 
 float3 ResolvePixel(uint2 pixel, float3 source) {
   const float2 source_uv = (float2(pixel) + 0.5) / float2(Size);
+#ifdef RENODX_VULKAN
+  const float2 work_uv = float2(MapToWork(source_uv.x, FullCoverageAxis(SpatialX)),
+                               MapToWork(source_uv.y, FullCoverageAxis(SpatialY)));
+#else
   const float2 work_uv = float2(MapToWork(source_uv.x, SpatialX), MapToWork(source_uv.y, SpatialY));
+#endif
   const float3 proxy = SampleSpatialLinear(Proxy, work_uv, ProxySize);
   const float3 neural = SampleSpatialLinear(Neural, work_uv, NeuralSize);
   float3 resolved = source;
