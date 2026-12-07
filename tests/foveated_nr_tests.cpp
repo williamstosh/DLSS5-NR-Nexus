@@ -322,6 +322,132 @@ void CheckOverlay(Gpu& gpu, Pipeline& pipeline) {
   }
   std::cout << "PASS warp ROI low-layer blend and halo write extent\n";
 }
+void CheckSdrCodec(Gpu& gpu, const std::filesystem::path& reference_shader) {
+  constexpr UINT W = 37, H = 19, X = 7, Y = 4, BACKING_W = 51, BACKING_H = 27;
+  constexpr DXGI_FORMAT FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  const auto x_axis = layout::MakeAxis(.56f, .15f, .11f, .49f);
+  const auto y_axis = layout::MakeAxis(.43f, .12f, .11f, .52f);
+  const UINT compact_w = layout::CompactExtent(25, x_axis), compact_h = layout::CompactExtent(13, y_axis);
+  const auto rgba = [](float color, float alpha) {
+    const auto half = XMConvertFloatToHalf(color);
+    return Rgba{half, half, half, XMConvertFloatToHalf(alpha)};
+  };
+  const auto decode = [](float t) {
+    return t <= .04045f ? t / 12.92f : std::pow((t + .055f) / 1.055f, 2.4f);
+  };
+  std::vector<Rgba> source(W * H), padded(BACKING_W * BACKING_H, rgba(.99f, .90f));
+  for (UINT y = 0; y < H; ++y) {
+    for (UINT x = 0; x < W; ++x) {
+      const float color = ((x + 3 * y) % 5 == 0 ? .12f : .50f) + .005f * x;
+      const auto value = rgba(color, .12f + .13f * ((x + y) % 6));
+      source[y * W + x] = padded[(y + Y) * BACKING_W + x + X] = value;
+    }
+  }
+  Pipeline codec(gpu, reference_shader, Pipeline::Program::SdrCodec);
+  auto backing = gpu.Texture(BACKING_W, BACKING_H, FORMAT);
+  auto original = gpu.Texture(W, H, FORMAT);
+  auto proxy = MakeUav(gpu, compact_w, compact_h, FORMAT);
+  const auto backing_input = Upload(gpu, backing, padded);
+  const auto original_input = Upload(gpu, original, source);
+  Binding encode{.inputs = {backing}, .outputs = {proxy}};
+  encode.Create(gpu);
+  SdrCodecConstants state{.size = {compact_w, compact_h}, .source_size = {W, H}, .source_base = {X, Y},
+      .proxy_size = {compact_w, compact_h}, .neural_size = {compact_w, compact_h}, .x = x_axis, .y = y_axis};
+  codec.Dispatch(gpu, encode, state, false);
+  auto packed = gpu.CreateTextureTransfer(proxy.Get());
+  gpu.Transition(proxy.Get(), UAV, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  gpu.RecordTextureReadback(proxy.Get(), packed);
+  gpu.Transition(proxy.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, READ);
+  gpu.Submit();
+  const auto encoded = gpu.ReadTexture(packed);
+  for (UINT y = 0; y < compact_h; ++y) {
+    const float top = layout::MapToSource(static_cast<float>(y) / compact_h, y_axis) * H;
+    const float bottom = layout::MapToSource(static_cast<float>(y + 1) / compact_h, y_axis) * H;
+    for (UINT x = 0; x < compact_w; ++x) {
+      const float left = layout::MapToSource(static_cast<float>(x) / compact_w, x_axis) * W;
+      const float right = layout::MapToSource(static_cast<float>(x + 1) / compact_w, x_axis) * W;
+      double weighted = 0, total = 0;
+      for (UINT row = 0; row < H; ++row) {
+        const float height = std::max(0.f, std::min(bottom, row + 1.f) - std::max(top, static_cast<float>(row)));
+        if (height <= 0.f) continue;
+        for (UINT col = 0; col < W; ++col) {
+          const float width = std::max(0.f, std::min(right, col + 1.f) - std::max(left, static_cast<float>(col)));
+          const float area = width * height;
+          weighted += area * decode(XMConvertHalfToFloat(source[row * W + col][0]));
+          total += area;
+        }
+      }
+      const auto actual = ReadPixel<Rgba>(encoded, y * compact_w + x);
+      Check(std::abs(XMConvertHalfToFloat(actual[0]) - EncodeSdr(static_cast<float>(weighted / total))) < .001f
+            && actual[3] == XMConvertFloatToHalf(1.f), "real SDR encode inverse-integrates FP16 source with nonzero origin");
+    }
+  }
+
+  auto result = MakeUav(gpu, W, H, FORMAT);
+  Binding neutral{.inputs = {nullptr, proxy, proxy, original}, .outputs = {result}};
+  neutral.Create(gpu);
+  state.size = {W, H};
+  state.source_base = {};
+  codec.Dispatch(gpu, neutral, state, true);
+  auto delivered = gpu.CreateTextureTransfer(result.Get());
+  gpu.Transition(result.Get(), UAV, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  gpu.RecordTextureReadback(result.Get(), delivered);
+  gpu.Transition(result.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, UAV);
+  gpu.Submit();
+  const auto identity = gpu.ReadTexture(delivered);
+  for (size_t i = 0; i < source.size(); ++i) {
+    Check(ReadPixel<Rgba>(identity, i) == source[i], "neutral real SDR codec writes whole original exactly");
+  }
+
+  auto model = gpu.Texture(compact_w, compact_h, FORMAT);
+  const auto p = rgba(.41f, 1.f);
+  auto flat_proxy = gpu.Texture(compact_w, compact_h, FORMAT);
+  std::vector<Rgba> edits(compact_w * compact_h);
+  for (UINT y = 0; y < compact_h; ++y) {
+    for (UINT x = 0; x < compact_w; ++x) {
+      edits[y * compact_w + x] = rgba(.34f + .12f * ((x + 2 * y) % 4), 1.f);
+    }
+  }
+  const auto model_input = Upload(gpu, model, edits);
+  const auto flat_input = Upload(gpu, flat_proxy, std::vector<Rgba>(edits.size(), p));
+  Binding visibly_edited{.inputs = {nullptr, flat_proxy, model, original}, .outputs = {result}};
+  visibly_edited.Create(gpu);
+  codec.Dispatch(gpu, visibly_edited, state, true);
+  gpu.Transition(result.Get(), UAV, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  gpu.RecordTextureReadback(result.Get(), delivered);
+  gpu.Submit();
+  const auto rendered = gpu.ReadTexture(delivered);
+  const auto expect = [&](UINT x, UINT y, bool spatial) {
+    const float normal_x = (x + .5f) / W, normal_y = (y + .5f) / H;
+    const float work_x = (spatial ? layout::MapToWork(normal_x, x_axis) : normal_x) * compact_w - .5f;
+    const float work_y = (spatial ? layout::MapToWork(normal_y, y_axis) : normal_y) * compact_h - .5f;
+    const int left = static_cast<int>(std::floor(work_x)), top = static_cast<int>(std::floor(work_y));
+    const auto sample = [&](int col, int row) {
+      col = std::clamp(col, 0, static_cast<int>(compact_w) - 1);
+      row = std::clamp(row, 0, static_cast<int>(compact_h) - 1);
+      return XMConvertHalfToFloat(edits[row * compact_w + col][0]);
+    };
+    const float fx = work_x - left, fy = work_y - top;
+    const float n = std::lerp(std::lerp(sample(left, top), sample(left + 1, top), fx),
+        std::lerp(sample(left, top + 1), sample(left + 1, top + 1), fx), fy);
+    const float edited_luminance = decode(XMConvertHalfToFloat(source[y * W + x][0])) * decode(n) / decode(XMConvertHalfToFloat(p[0]));
+    return EncodeSdr(std::clamp(edited_luminance, 0.f, 1.f));
+  };
+  size_t rejects_uniform = 0;
+  for (UINT y = 0; y < H; ++y) {
+    for (UINT x = 0; x < W; ++x) {
+      const auto i = y * W + x;
+      const auto pixel = ReadPixel<Rgba>(rendered, i);
+      const float actual = XMConvertHalfToFloat(pixel[0]);
+      Check(pixel[3] == source[i][3] && std::abs(actual - expect(x, y, true)) < .0015f,
+            "real SDR decode maps the edit but preserves the original alpha");
+      rejects_uniform += std::abs(actual - expect(x, y, false)) > .015f;
+    }
+  }
+  Check(rejects_uniform > W * H / 4, "real SDR decode rejects accidental uniform sampling");
+  std::cout << "PASS warp foveated SDR codec pixels=" << W * H << " compact=" << compact_w << 'x' << compact_h
+            << " wrong_uniform_rejected=" << rejects_uniform << '\n';
+}
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -357,6 +483,7 @@ int wmain(int argc, wchar_t** argv) {
     c.feather_uv = {0.05f, 0.f};
     CheckGpu(gpu, pipe, c);
     CheckOverlay(gpu, pipe);
+    CheckSdrCodec(gpu, std::filesystem::path(argv[1]));
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "FAIL " << e.what() << '\n';

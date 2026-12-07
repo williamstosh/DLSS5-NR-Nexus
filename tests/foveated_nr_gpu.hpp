@@ -37,6 +37,24 @@ struct Constants {
 };
 static_assert(sizeof(Constants) == 224 && offsetof(Constants, now_x) == 80 && offsetof(Constants, resolve_box) == 208);
 
+struct SdrCodecConstants {
+  std::array<UINT, 2> size;
+  std::array<UINT, 2> source_size;
+  std::array<UINT, 2> source_base;
+  std::array<UINT, 2> proxy_size;
+  std::array<UINT, 2> neural_size;
+  float paper_white_scale = 1.f;
+  float transfer_strength = 1.f;
+  float color_strength = 1.f;
+  UINT hdr_mode = 0;
+  float diffuse_white_nits = 203.f;
+  UINT align_padding = 0;
+  std::array<float, 4> padding{};
+  layout::FoveatedAxis x;
+  layout::FoveatedAxis y;
+};
+static_assert(sizeof(SdrCodecConstants) == 144 && offsetof(SdrCodecConstants, x) == 80);
+
 inline ComPtr<ID3D12Resource> MakeUav(Gpu& gpu, UINT width, UINT height, DXGI_FORMAT format) {
   const D3D12_RESOURCE_DESC dimensions{
       .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -103,7 +121,11 @@ struct Pipeline {
   ComPtr<ID3D12PipelineState> pack;
   ComPtr<ID3D12PipelineState> resolve;
 
-  explicit Pipeline(Gpu& gpu, const std::filesystem::path& shader) {
+  enum class Program { GeometryProbe, SdrCodec };
+
+  explicit Pipeline(Gpu& gpu, const std::filesystem::path& shader, Program kind = Program::GeometryProbe) {
+    const bool sdr_codec = kind == Program::SdrCodec;
+    const UINT words = (sdr_codec ? sizeof(SdrCodecConstants) : sizeof(Constants)) / sizeof(uint32_t);
     const D3D12_DESCRIPTOR_RANGE ranges[]{
         {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = Binding::SRV_COUNT,
          .OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
@@ -112,7 +134,7 @@ struct Pipeline {
     };
     const D3D12_ROOT_PARAMETER parameters[]{
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-         .Constants = {.Num32BitValues = sizeof(Constants) / sizeof(uint32_t)}},
+         .Constants = {.Num32BitValues = words}},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
          .DescriptorTable = {.NumDescriptorRanges = std::size(ranges), .pDescriptorRanges = ranges}},
     };
@@ -136,9 +158,9 @@ struct Pipeline {
           "foveated root serialization");
     Check(SUCCEEDED(gpu.device->CreateRootSignature(0, signature->GetBufferPointer(),
         signature->GetBufferSize(), IID_PPV_ARGS(&root))), "foveated root signature");
-    for (const auto entry : {"Pack", "Resolve"}) {
+    const auto build = [&](const std::filesystem::path& source, const char* entry, ComPtr<ID3D12PipelineState>* target) {
       ComPtr<ID3DBlob> code, errors;
-      const auto compiled = D3DCompileFromFile(shader.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry,
+      const auto compiled = D3DCompileFromFile(source.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry,
           "cs_5_1", D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
       if (errors) {
         std::cerr << static_cast<const char*>(errors->GetBufferPointer()) << '\n';
@@ -148,13 +170,21 @@ struct Pipeline {
           .pRootSignature = root.Get(),
           .CS = {code->GetBufferPointer(), code->GetBufferSize()},
       };
-      auto& target = (entry[0] == 'P' ? pack : resolve);
-      Check(SUCCEEDED(gpu.device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&target))),
+      Check(SUCCEEDED(gpu.device->CreateComputePipelineState(&desc, IID_PPV_ARGS(target->ReleaseAndGetAddressOf()))),
             "foveated pipeline");
+    };
+    if (sdr_codec) {
+      build(shader.parent_path() / "foveated_nr_sdr_encode.cs_5_1.hlsl", "main", &pack);
+      build(shader.parent_path() / "foveated_nr_sdr_decode.cs_5_1.hlsl", "main", &resolve);
+    } else {
+      build(shader, "Pack", &pack);
+      build(shader, "Resolve", &resolve);
     }
   }
 
-  void Dispatch(Gpu& gpu, const Binding& selection, const Constants& constants, bool unpack) {
+  template <typename PushConstants>
+  void Record(Gpu& gpu, const Binding& selection, const PushConstants& constants, bool unpack,
+              UINT width, UINT height, UINT group) {
     auto* pso = (unpack ? resolve.Get() : pack.Get());
     gpu.Retain(pso);
     gpu.Retain(root.Get());
@@ -169,12 +199,20 @@ struct Pipeline {
     gpu.list->SetDescriptorHeaps(1, heaps);
     gpu.list->SetComputeRootSignature(root.Get());
     gpu.list->SetPipelineState(pso);
-    gpu.list->SetComputeRoot32BitConstants(0, sizeof(Constants) / sizeof(uint32_t), &constants, 0);
+    gpu.list->SetComputeRoot32BitConstants(0, sizeof(PushConstants) / sizeof(uint32_t), &constants, 0);
     gpu.list->SetComputeRootDescriptorTable(1, selection.table->GetGPUDescriptorHandleForHeapStart());
+    gpu.list->Dispatch((width + group - 1) / group, (height + group - 1) / group, 1);
+  }
+
+  void Dispatch(Gpu& gpu, const Binding& selection, const Constants& constants, bool unpack) {
     const bool overlay = constants.resolve_box[2] != 0 && constants.resolve_box[3] != 0;
     const UINT width = (unpack ? (overlay ? constants.resolve_box[2] : constants.color_view[2]) : constants.work_size[0]);
     const UINT height = (unpack ? (overlay ? constants.resolve_box[3] : constants.color_view[3]) : constants.work_size[1]);
-    gpu.list->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1);
+    Record(gpu, selection, constants, unpack, width, height, 8);
+  }
+
+  void Dispatch(Gpu& gpu, const Binding& selection, const SdrCodecConstants& constants, bool unpack) {
+    Record(gpu, selection, constants, unpack, constants.size[0], constants.size[1], 16);
   }
 };
 
