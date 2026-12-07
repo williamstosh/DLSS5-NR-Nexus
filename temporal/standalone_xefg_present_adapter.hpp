@@ -76,6 +76,7 @@ struct Options {
   standalone_xefg_output::BridgeCopyOrder* bridge_copy_order = nullptr;
   standalone_xefg_output::ResizeBuffersRouteDx12 resize_buffers;
   standalone_xefg_output::OutputChangeRouteDx12 output_change;
+  standalone_xefg_output::BeginWindowChangeDx11 begin_window_change_dx11 = nullptr;
   // The DX11 frontend consumes the retained output, writer selection and read receipts.
   bool managed_dx11_bridge = false;
   standalone_xefg_output::ExternalReceiver external_receiver = nullptr;
@@ -556,6 +557,10 @@ inline WindowResult Create(const CreateWindowDx12* info, const Options& options,
       if (handoff.base != nullptr && options.output_change.set_color_space != nullptr) {
         handoff.base->SetPrivateData(standalone_xefg_output::OUTPUT_CHANGE_ROUTE_DXGI,
                                      sizeof(options.output_change), &options.output_change);
+      }
+      if (handoff.base != nullptr && options.managed_dx11_bridge && options.begin_window_change_dx11 != nullptr) {
+        handoff.base->SetPrivateData(standalone_xefg_output::BEGIN_WINDOW_CHANGE_DX11_DXGI,
+                                     sizeof(options.begin_window_change_dx11), &options.begin_window_change_dx11);
       }
       if (handoff.base == nullptr || FAILED(handoff.base->SetPrivateData(XEFG_SELECT_BASE_DXGI, sizeof(routes), &routes))
           || (owner->window->UsesNativeOutput() && !owner->window->TakeOutputFrom(nullptr, 0))) {

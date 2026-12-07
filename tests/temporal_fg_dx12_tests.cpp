@@ -339,8 +339,13 @@ class Dx11CapacityChain final : public DriverSwapchain {
   std::optional<UINT> virtual_limit;
   UINT pending = 0;
   UINT waitable_calls = 0;
+  UINT fullscreen_sets = 0;
   bool fail_fullscreen_query = false;
 
+  HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL enabled, IDXGIOutput* output) override {
+    ++fullscreen_sets;
+    return DriverSwapchain::SetFullscreenState(enabled, output);
+  }
   HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL* enabled, IDXGIOutput** output) override {
     if (fail_fullscreen_query) return E_FAIL;
     return DriverSwapchain::GetFullscreenState(enabled, output);
@@ -387,11 +392,14 @@ struct ManagedDx11Peer {
   bool read_gui_in_prepare = false, gui_reader_on_bridge = false;
   UINT selects = 0, legacy_selects = 0, selected_flags = 0;
   UINT resize_begins = 0, resizes = 0, legacy_resize_begins = 0;
+  UINT checked_window_begins = 0;
   UINT prepared = 0, presents = 0, host_presents = 0, test_calls = 0, disables = 0;
   HRESULT next_resize = S_OK;
+  HRESULT next_window_change = S_OK;
   HRESULT next_present = S_OK;
   bool accept_base_then_busy = false;
   bool app_ack_pending = false;
+  bool enable_checked_window_change = false;
   UINT app_acks = 0;
   backend::WindowFrameDx12 input{};
   ID3D12CommandQueue* read_queue = nullptr;
@@ -654,6 +662,15 @@ int wmain(int count, wchar_t** arguments) {
                 || FAILED(peer.receiver->SetPrivateData(backend::XEFG_SELECT_BASE_WITH_FLAGS_DXGI, sizeof(select), &select))
                 || FAILED(peer.receiver->SetPrivateData(backend::standalone_xefg_output::RESIZE_BUFFERS_ROUTE_DXGI,
                                                        sizeof(resize), &resize))) return backend::WindowResult::FAILED;
+            if (peer.enable_checked_window_change) {
+              const backend::standalone_xefg_output::BeginWindowChangeDx11 begin = +[](void* context) noexcept {
+                auto& peer = *static_cast<ManagedDx11Peer*>(context);
+                ++peer.checked_window_begins;
+                return std::exchange(peer.next_window_change, S_OK);
+              };
+              if (FAILED(peer.receiver->SetPrivateData(backend::standalone_xefg_output::BEGIN_WINDOW_CHANGE_DX11_DXGI,
+                                                      sizeof(begin), &begin))) return backend::WindowResult::FAILED;
+            }
             if (peer.read_gui_in_prepare && FAILED(peer.receiver->SetPrivateData(backend::HOST_GUI_COMPLETE_BASE_DXGI,
                     sizeof(backend::HOST_GUI_COMPLETE_BASE_DXGI_VERSION), &backend::HOST_GUI_COMPLETE_BASE_DXGI_VERSION))) {
               return backend::WindowResult::FAILED;
@@ -721,6 +738,7 @@ int wmain(int count, wchar_t** arguments) {
         ManagedDx11Peer peer;
         peer.read_gui_in_prepare = managed_gui_reader;
         peer.gui_reader_on_bridge = gui_reader_on_bridge;
+        peer.enable_checked_window_change = managed_fullscreen_repeat;
         const auto destroy_window = [](HWND window) { DestroyWindow(window); };
         const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(destroy_window)> hidden(
             CreateWindowExW(WS_EX_NOACTIVATE, window_class.lpszClassName, L"DX11 managed frontend fixture",
@@ -788,14 +806,25 @@ int wmain(int count, wchar_t** arguments) {
                   "An actual HDR Resize returning busy preserves the current application buffer and ticket");
           require(frontend->SetFullscreenState(FALSE, nullptr) == S_OK && identity() == attempt && peer.legacy_resize_begins == 0,
                   "Repeating the windowed request after a failed Resize still preserves the outstanding B");
+          peer.physical->fail_fullscreen_query = true;
+          peer.next_window_change = DXGI_ERROR_WAS_STILL_DRAWING;
+          const auto windowed_calls = peer.receiver->fullscreen_sets;
+          const auto busy_window_change = frontend->SetFullscreenState(FALSE, nullptr);
+          std::cout << "DX11_WINDOW_CHANGE_BUSY status=" << std::hex << busy_window_change << std::dec
+                    << " checked=" << peer.checked_window_begins << " legacy=" << peer.legacy_resize_begins
+                    << " native_calls=" << peer.receiver->fullscreen_sets - windowed_calls << '\n';
+          require(busy_window_change == DXGI_ERROR_WAS_STILL_DRAWING && peer.checked_window_begins == 1
+                      && peer.legacy_resize_begins == 0 && peer.receiver->fullscreen_sets == windowed_calls
+                      && identity() == attempt && peer.app_ack_pending,
+                  "A busy full window change leaves the native state and pending request intact");
           const auto retry = frontend->Present(0, retry_flags);
           require(retry == S_OK && peer.app_acks == 1 && peer.prepared == 1 && peer.physical->pending == 1,
                   "Acknowledgement after a failed resize does not duplicate the physical B");
           std::cout << "DX11_WINDOWED_RESIZE_BUSY buffer_same=1 ticket_same=1 physical=" << peer.physical->pending
                     << " acks=" << peer.app_acks << '\n';
           const auto prior_generation = identity().buffer_generation;
-          peer.physical->fail_fullscreen_query = true;
-          require(frontend->SetFullscreenState(FALSE, nullptr) == S_OK && peer.legacy_resize_begins == 1
+          require(frontend->SetFullscreenState(FALSE, nullptr) == S_OK && peer.checked_window_begins == 2
+                      && peer.legacy_resize_begins == 0 && peer.receiver->fullscreen_sets == windowed_calls + 1
                       && identity().buffer_generation != prior_generation,
                   "An unconfirmed window mode follows the normal output change route");
           return;

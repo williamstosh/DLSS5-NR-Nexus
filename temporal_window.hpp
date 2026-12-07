@@ -2754,6 +2754,11 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
           .output_change = {
               .set_color_space = &standalone_xefg_present::SetColorSpace,
           },
+          .begin_window_change_dx11 = +[](void* context) noexcept {
+            const auto result = standalone_xefg_present::BeginResizeChecked(context);
+            RememberStandaloneXeFGSettings(context);
+            return result;
+          },
           .managed_dx11_bridge = handoff == StandaloneXeFGHandoff::DX11,
           .external_receiver = dx11 ? &fg::xefg::HasExternalReceiver : nullptr};
     // Window vtables live in the companion; these concrete calls are owned

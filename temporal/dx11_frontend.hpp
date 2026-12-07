@@ -503,6 +503,7 @@ class Frontend final : public IDXGISwapChain4 {
   XeFGHandoffDx12 xefg_handoff;
   XeFGSelectBaseWithFlagsDx12 select_base_with_flags = nullptr;
   standalone_xefg_output::ResizeBuffersRouteDx12 resize_route;
+  standalone_xefg_output::BeginWindowChangeDx11 begin_window_change_dx11 = nullptr;
   standalone_xefg_output::OutputChangeRouteDx12 output_change;
   XeFGDx11CopyOrderControl copy_order;
   std::optional<FrameLatencyBridge> frame_latency_bridge;
@@ -647,6 +648,7 @@ class Frontend final : public IDXGISwapChain4 {
       read_route(XEFG_SELECT_BASE_WITH_FLAGS_DXGI, &select_base_with_flags);
       read_route(standalone_xefg_output::RESIZE_BUFFERS_ROUTE_DXGI, &resize_route);
       read_route(standalone_xefg_output::OUTPUT_CHANGE_ROUTE_DXGI, &output_change);
+      read_route(standalone_xefg_output::BEGIN_WINDOW_CHANGE_DX11_DXGI, &begin_window_change_dx11);
       if ((resize_route.begin == nullptr) != (resize_route.resize == nullptr)) {
         resize_route = {};
       }
@@ -818,10 +820,12 @@ class Frontend final : public IDXGISwapChain4 {
     HRESULT backend_begin = S_OK;
     if (preserve_native_output && resize_route.begin != nullptr) {
       backend_begin = resize_route.begin(window_owner);
-      if (backend_begin == DXGI_ERROR_WAS_STILL_DRAWING) return backend_begin;
+    } else if (begin_window_change_dx11 != nullptr) {
+      backend_begin = begin_window_change_dx11(window_owner);
     } else {
       window_functions.begin_resize(window_owner);
     }
+    if (backend_begin == DXGI_ERROR_WAS_STILL_DRAWING) return backend_begin;
     preserve_native_output_pending = preserve_native_output;
     WindowStatusDx12 status{};
     window_functions.query(window_owner, &status);

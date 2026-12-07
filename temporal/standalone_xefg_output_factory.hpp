@@ -38,6 +38,9 @@ struct OutputChangeRouteDx12 {
 };
 inline constexpr GUID OUTPUT_CHANGE_ROUTE_DXGI{0x991c1593, 0x0638, 0x496b, {0x89, 0xb4, 0x50, 0x76, 0xea, 0x1e, 0x95, 0xaf}};
 
+using BeginWindowChangeDx11 = HRESULT (*)(void*) noexcept;
+inline constexpr GUID BEGIN_WINDOW_CHANGE_DX11_DXGI{0xfe84202b, 0x79bf, 0x4635, {0x9e, 0x28, 0xc0, 0xb8, 0x05, 0xca, 0x1f, 0x46}};
+
 class PhysicalOutput {
  public:
   explicit PhysicalOutput(bool managed_handoff = false) noexcept : managed_handoff_(managed_handoff) {}
