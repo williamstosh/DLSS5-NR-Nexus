@@ -2057,6 +2057,17 @@ class Frontend final : public IDXGISwapChain4 {
   HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL enabled, IDXGIOutput* output) override {
     std::unique_lock lock(frame_mutex);
     frame_condition.wait(lock, [&] { return !frame_active && !resizing; });
+    if (resize_route.begin != nullptr && !end_resize_pending && !enabled && output == nullptr) {
+      auto* control = OutputControl();
+      BOOL current_fullscreen = TRUE;
+      if (control->GetFullscreenState(&current_fullscreen, nullptr) == S_OK && !current_fullscreen) {
+        // A repeated windowed request does not change the layout. Keep the
+        // receiver, pending application attempt and frame history together.
+        const auto result = control->SetFullscreenState(FALSE, nullptr);
+        if (result == S_OK) fullscreen.Windowed = TRUE;
+        return result;
+      }
+    }
     const auto begin = BeginWindowChange();
     if (FAILED(begin)) {
       if (begin_resize_failed) ClearApplicationAttempt();

@@ -1090,6 +1090,18 @@ class SwapChain final : public IDXGISwapChain4 {
   }
   UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return staged_.Current(); }
   HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL enabled, IDXGIOutput* target) override {
+    if (!enabled && target == nullptr && timing_->physical_ != nullptr) {
+      std::unique_lock present(present_mutex_);
+      auto& output = *timing_->physical_;
+      auto submission = (timing_->sdk_relay_writer_ == nullptr ? output.LockSubmission() : std::unique_lock<std::shared_mutex>{});
+      BOOL current_fullscreen = TRUE;
+      if (output.CanPresent(WriterIdentity()) && physical_->GetFullscreenState(&current_fullscreen, nullptr) == S_OK
+          && !current_fullscreen) {
+        const auto result = physical_->SetFullscreenState(FALSE, nullptr);
+        if (result == S_OK) fullscreen_ = false;
+        return result;
+      }
+    }
     return ChangeOutput([&] {
       const auto result = physical_->SetFullscreenState(enabled, target);
       if (SUCCEEDED(result)) {

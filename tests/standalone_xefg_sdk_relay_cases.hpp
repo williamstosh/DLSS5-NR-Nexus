@@ -59,6 +59,7 @@ struct Fixture : handoff::Fixture {
   UINT physical_latency_sets = 0;
   UINT physical_latency_gets = 0;
   UINT physical_latency_waitables = 0;
+  UINT windowed_calls = 0;
   std::atomic_uint physical_lookups = 0;
   ComPtr<ID3D12CommandQueue> sdk_application_queue;
 };
@@ -86,6 +87,12 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
     auto& fixture = static_cast<Fixture&>(handoff::Fixture::Get(object));
     ++fixture.physical_lookups;
     return fixture.backbuffers.at(index)->QueryInterface(iid, buffer);
+  });
+  fixture.proxy.Set(10, +[](handoff::cases::Mock::Com* object, BOOL enabled, IDXGIOutput* target) -> HRESULT {
+    auto& fixture = static_cast<Fixture&>(handoff::Fixture::Get(object));
+    if (enabled || target != nullptr) return E_UNEXPECTED;
+    ++fixture.windowed_calls;
+    return DXGI_STATUS_MODE_CHANGE_IN_PROGRESS;
   });
   const auto window = reinterpret_cast<HWND>(static_cast<handoff::Fixture*>(&fixture));
   auto physical = std::make_shared<staged::PhysicalOutput>(true);
@@ -160,6 +167,10 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
   check(receiver->RetainsRelayBase(old_base.image.Get()) != fifth_is_base
             && receiver->HasOwedRelayBase() != fifth_is_base,
         "only an unpaid B keeps its snapshot reserved after the SDK application result");
+  check(host->SetFullscreenState(FALSE, nullptr) == DXGI_ERROR_INVALID_CALL && fixture.windowed_calls == 0
+            && relay->SetFullscreenState(FALSE, nullptr) == DXGI_STATUS_MODE_CHANGE_IN_PROGRESS && fixture.windowed_calls == 1
+            && receiver->HasOwedRelayBase() != fifth_is_base && physical->CanPresent(&sdk_writer),
+        "repeated windowed control preserves the current writer, outstanding B and native result");
 
   if (fifth_is_base) {
     staged::BaseFrame no_retry;

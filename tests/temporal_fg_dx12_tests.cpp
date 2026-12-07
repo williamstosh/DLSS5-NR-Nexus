@@ -339,6 +339,12 @@ class Dx11CapacityChain final : public DriverSwapchain {
   std::optional<UINT> virtual_limit;
   UINT pending = 0;
   UINT waitable_calls = 0;
+  bool fail_fullscreen_query = false;
+
+  HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL* enabled, IDXGIOutput** output) override {
+    if (fail_fullscreen_query) return E_FAIL;
+    return DriverSwapchain::GetFullscreenState(enabled, output);
+  }
 
   HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT* limit) override {
     if (!virtual_limit) return DriverSwapchain::GetMaximumFrameLatency(limit);
@@ -566,7 +572,8 @@ int wmain(int count, wchar_t** arguments) {
     const bool managed_first_read = gui_mode == L"--dx11-managed-first-read";
     const bool managed_gui_reader = gui_mode == L"--dx11-managed-gui-reader";
     const bool managed_resize_retry = gui_mode == L"--dx11-managed-resize-retry";
-    const bool managed_dx11 = managed_latency || managed_first_read || managed_gui_reader || managed_resize_retry;
+    const bool managed_fullscreen_repeat = gui_mode == L"--dx11-managed-fullscreen-repeat";
+    const bool managed_dx11 = managed_latency || managed_first_read || managed_gui_reader || managed_resize_retry || managed_fullscreen_repeat;
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
     ComPtr<IDXGIFactory6> factory;
@@ -719,7 +726,8 @@ int wmain(int count, wchar_t** arguments) {
             CreateWindowExW(WS_EX_NOACTIVATE, window_class.lpszClassName, L"DX11 managed frontend fixture",
                             WS_POPUP, 0, 0, width, height, nullptr, nullptr, instance, nullptr), destroy_window);
         require(hidden != nullptr, "Managed DX11 hidden test window");
-        const DXGI_SWAP_CHAIN_DESC1 description{.Width = width, .Height = height, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+        const DXGI_SWAP_CHAIN_DESC1 description{.Width = width, .Height = height,
+            .Format = (managed_fullscreen_repeat ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM),
             .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2,
             .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
             .AlphaMode = DXGI_ALPHA_MODE_IGNORE, .Flags = flags};
@@ -743,6 +751,55 @@ int wmain(int count, wchar_t** arguments) {
           context11->ClearRenderTargetView(view.Get(), color.data());
         };
 
+        if (managed_fullscreen_repeat) {
+          BOOL fullscreen = TRUE;
+          require(frontend->GetFullscreenState(&fullscreen, nullptr) == S_OK && fullscreen == FALSE,
+                  "The real software DXGI HWND starts windowed");
+          constexpr UINT retry_flags = DXGI_PRESENT_DO_NOT_WAIT;
+          const auto resource = [&] {
+            ComPtr<ID3D11Texture2D> buffer;
+            require(frontend->GetBuffer(0, IID_PPV_ARGS(&buffer)) == S_OK, "Read current application buffer");
+            return reinterpret_cast<uintptr_t>(buffer.Get());
+          };
+          const auto identity = [&] {
+            backend::ApplicationFrameIdentityDxgi id{};
+            UINT size = sizeof(id);
+            require(frontend->GetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, &size, &id) == S_OK,
+                    "Read application frame identity");
+            return id;
+          };
+          render({1.f, 0.f, 0.f, 1.f});
+          peer.accept_base_then_busy = true;
+          require(frontend->Present(0, retry_flags) == DXGI_ERROR_WAS_STILL_DRAWING && peer.app_ack_pending,
+                  "Hold an accepted physical B with the application reply still pending");
+          const auto texture = resource();
+          const auto attempt = identity();
+          const HRESULT first_windowed = frontend->SetFullscreenState(FALSE, nullptr);
+          std::cout << "DX11_ALREADY_WINDOWED legacy_begins=" << peer.legacy_resize_begins
+                    << " old_generation=" << attempt.buffer_generation
+                    << " new_generation=" << identity().buffer_generation
+                    << " hr=" << std::hex << first_windowed << std::dec << '\n';
+          require(first_windowed == S_OK && peer.legacy_resize_begins == 0
+                      && identity() == attempt && peer.app_ack_pending && resource() == texture,
+                  "Repeated windowed request keeps the current HDR buffer and outstanding B");
+          peer.next_resize = DXGI_ERROR_WAS_STILL_DRAWING;
+          require(frontend->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, flags) == DXGI_ERROR_WAS_STILL_DRAWING
+                      && peer.resize_begins == 1 && peer.resizes == 1 && resource() == texture && identity() == attempt,
+                  "An actual HDR Resize returning busy preserves the current application buffer and ticket");
+          require(frontend->SetFullscreenState(FALSE, nullptr) == S_OK && identity() == attempt && peer.legacy_resize_begins == 0,
+                  "Repeating the windowed request after a failed Resize still preserves the outstanding B");
+          const auto retry = frontend->Present(0, retry_flags);
+          require(retry == S_OK && peer.app_acks == 1 && peer.prepared == 1 && peer.physical->pending == 1,
+                  "Acknowledgement after a failed resize does not duplicate the physical B");
+          std::cout << "DX11_WINDOWED_RESIZE_BUSY buffer_same=1 ticket_same=1 physical=" << peer.physical->pending
+                    << " acks=" << peer.app_acks << '\n';
+          const auto prior_generation = identity().buffer_generation;
+          peer.physical->fail_fullscreen_query = true;
+          require(frontend->SetFullscreenState(FALSE, nullptr) == S_OK && peer.legacy_resize_begins == 1
+                      && identity().buffer_generation != prior_generation,
+                  "An unconfirmed window mode follows the normal output change route");
+          return;
+        }
         if (managed_resize_retry) {
           constexpr UINT retry_flags = DXGI_PRESENT_DO_NOT_WAIT;
           render({1.f, 0.f, 0.f, 1.f});
