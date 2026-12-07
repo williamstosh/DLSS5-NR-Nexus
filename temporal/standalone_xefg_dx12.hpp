@@ -1,6 +1,7 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <detours.h>
 #include <xell/xell_d3d12.h>
 #include <xess_fg/xefg_swapchain_d3d12.h>
 #include <windows.h>
@@ -20,6 +21,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <span>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -152,14 +154,32 @@ struct Runtime {
       return fail("loaded-image-ownership", 0, runtime->frame_generation, runtime->low_latency);
     }
     const auto resolve_export = [](HMODULE image, const char* name) -> FARPROC {
-      const auto address = GetProcAddress(image, name);
-      if (address == nullptr) return nullptr;
-      HMODULE owner = nullptr;
-      // An export may resolve through a forwarder to an image the backend did not bind.
-      if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                              reinterpret_cast<LPCWSTR>(address), &owner)
-          || owner != image) return nullptr;
-      return address;
+      // Resolve the admitted image's own export. A process-level loader hook
+      // can substitute an external provider's entry even for this exact handle.
+      struct Lookup {
+        std::string_view name;
+        PVOID address = nullptr;
+      } lookup{name};
+      if (!DetourEnumerateExports(image, &lookup, +[](PVOID context, ULONG, LPCSTR exported, PVOID address) -> BOOL {
+            auto& found = *static_cast<Lookup*>(context);
+            if (exported == nullptr || found.name != exported) return TRUE;
+            found.address = address;
+            return FALSE;
+          }) || lookup.address == nullptr) return nullptr;
+
+      MEMORY_BASIC_INFORMATION page{};
+      if (VirtualQuery(lookup.address, &page, sizeof(page)) == 0 || page.AllocationBase != image
+          || page.State != MEM_COMMIT || page.Type != MEM_IMAGE || (page.Protect & PAGE_GUARD) != 0) return nullptr;
+      // A forwarder is an RVA in the export directory, including its first byte.
+      const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+      const auto* pe = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const std::byte*>(image) + dos->e_lfanew);
+      const auto& exports = pe->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+      const auto offset = reinterpret_cast<uintptr_t>(lookup.address) - reinterpret_cast<uintptr_t>(image);
+      if (offset >= exports.VirtualAddress && offset - exports.VirtualAddress < exports.Size) return nullptr;
+      const auto protection = page.Protect & 0xff;
+      if (protection != PAGE_EXECUTE && protection != PAGE_EXECUTE_READ
+          && protection != PAGE_EXECUTE_READWRITE && protection != PAGE_EXECUTE_WRITECOPY) return nullptr;
+      return reinterpret_cast<FARPROC>(lookup.address);
     };
 #define NR_XEFG_BIND(name, module) \
     runtime->name = reinterpret_cast<decltype(runtime->name)>(resolve_export(runtime->module, #name)); \
