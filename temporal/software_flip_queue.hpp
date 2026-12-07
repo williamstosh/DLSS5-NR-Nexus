@@ -233,6 +233,7 @@ class SoftwareFlipQueue {
       last_epoch_ = image.epoch;
       last_generation_ = image.generation;
     }
+    SelectOwnerScope(image);
     if (first) {
       buffers_ = buffers;
       base_latency_ = latency_ = latency;
@@ -326,7 +327,7 @@ class SoftwareFlipQueue {
       if (!item.pass) pass_off_ = true;
     }
     if (issued_ == opened_) progress_ = now;
-    gates_[item.value % gates_.size()] = {.gate = item.value};
+    gates_[item.value % gates_.size()] = {.gate = item.value, .sequence = image.sequence};
     issued_ = item.value;
     SetEvent(wake_);
     return {.gate = issued_, .serial = item.serial, .handoff = item.handoff, .interval = last_interval_};
@@ -350,17 +351,18 @@ class SoftwareFlipQueue {
                        bool reanchor) noexcept {
     std::lock_guard lock(mutex_);
     const bool current = image.epoch == last_epoch_ && image.generation == last_generation_;
-    if (image.source && image.position + 1 < image.outputs) {
-      const auto first = image.sequence - image.position;
-      auto& proof = gates_[decision.gate % gates_.size()];
-      const bool matched = current && decision.gate && decision.serial == serial_.load() && proof.gate == decision.gate;
-      if (matched) proof.accepted = true;
-      if (first != latest_batch_) {
-        latest_batch_ = first;
-        applied_ = false;
-        if ((!matched || !proof.opened) && publish_) publish_(context_, image.pacing_epoch, false);
+    if (current && image.source && image.position + 1 < image.outputs) {
+      if (!decision.gate && (!decision.serial || decision.serial == serial_.load())) {
+        // A physical bypass can succeed without ever calling BeforePresent.
+        if (image.sequence > owner_sequence_) SelectOwnerScope(image);
+        PublishOutcome(image, GateOutcome::BYPASSED);
+      } else {
+        auto& proof = gates_[decision.gate % gates_.size()];
+        if (decision.serial == serial_.load() && proof.gate == decision.gate && proof.sequence == image.sequence) {
+          proof.accepted = true;
+          PublishOutcome(image, proof.outcome);
+        }
       }
-      if (matched && proof.opened) PublishApplied(image);
     }
     if (!current || decision.serial != serial_.load()) return;
     const auto gate = decision.gate;
@@ -445,17 +447,44 @@ class SoftwareFlipQueue {
   int64_t StallTicks() const noexcept { return Ticks(STALL_NS); }
 
  private:
-  // Either the physical acceptance or the paced gate opening can arrive first.
-  void PublishApplied(const Image& image) noexcept {
-    if (!applied_ && image.position + 1 < image.outputs && latest_batch_ == image.sequence - image.position) {
-      applied_ = true;
-      if (publish_) publish_(context_, image.pacing_epoch, true);
+  enum class GateOutcome { PENDING, PACED, BYPASSED };
+
+  // Keep the latest resolved physical I while a newer I has only half its proof.
+  // A completed bypass outranks every older opening, including one in the same batch.
+  void PublishOutcome(const Image& image, GateOutcome outcome) noexcept {
+    if (outcome == GateOutcome::PENDING || image.sequence <= owner_sequence_
+        || image.outputs != owner_outputs_ || image.pacing_epoch != owner_epoch_) return;
+    owner_sequence_ = image.sequence;
+    const bool applied = outcome == GateOutcome::PACED;
+    if (applied != applied_) {
+      applied_ = applied;
+      if (publish_) publish_(context_, owner_epoch_, applied);
     }
   }
 
-  struct GateProof { uint64_t gate{}; bool accepted{}, opened{}; };
+  void ResetOwner() noexcept {
+    if (applied_ && publish_) publish_(context_, owner_epoch_, false);
+    applied_ = false;
+    owner_sequence_ = 0;
+    gates_ = {};
+  }
+
+  void SelectOwnerScope(const Image& image) noexcept {
+    if (image.pacing_epoch == owner_epoch_ && image.outputs == owner_outputs_) return;
+    ResetOwner();
+    owner_epoch_ = image.pacing_epoch;
+    owner_outputs_ = image.outputs;
+    if (image.sequence) owner_sequence_ = image.sequence - 1;
+  }
+
+  struct GateProof {
+    uint64_t gate{}, sequence{};
+    bool accepted{};
+    GateOutcome outcome = GateOutcome::PENDING;
+  };
   std::array<GateProof, 64> gates_{};
-  uint64_t latest_batch_ = 0;
+  uint64_t owner_sequence_ = 0, owner_epoch_ = 0;
+  uint32_t owner_outputs_ = 0;
   bool applied_ = false;
   void* context_ = nullptr;
   Publish publish_ = nullptr;
@@ -491,6 +520,7 @@ class SoftwareFlipQueue {
   }
   HRESULT FlushLocked() noexcept {
     ++serial_;
+    ResetOwner();
     if (interrupt_) SetEvent(interrupt_);
     if (wake_) SetEvent(wake_);
     const auto reached = (issued_ != 0 ? gate_->GetCompletedValue() : 0);
@@ -523,7 +553,6 @@ class SoftwareFlipQueue {
         return (FAILED(result) ? result : DXGI_ERROR_WAS_STILL_DRAWING);
       }
     }
-    gates_ = {};
     opened_ = issued_;
     head_ = count_ = next_ = 0;
     group_ = {};
@@ -703,6 +732,11 @@ class SoftwareFlipQueue {
           continue;
         }
         opened_ = item.value; progress_ = signal;
+        auto& proof = gates_[item.value % gates_.size()];
+        if (expedited && proof.gate == item.value) {
+          proof.outcome = GateOutcome::BYPASSED;
+          if (proof.accepted) PublishOutcome(item.image, proof.outcome);
+        }
         if (active_hold_.gate == item.value) {
           active_hold_.end = signal;
           holds_[last_hold_next_] = active_hold_;
@@ -738,9 +772,9 @@ class SoftwareFlipQueue {
         std::lock_guard lock(mutex_);
         if (item.serial != serial_.load()) continue;
         auto& proof = gates_[item.value % gates_.size()];
-        if (readable && !expedited && proof.gate == item.value) {
-          proof.opened = true;
-          if (proof.accepted) PublishApplied(item.image);
+        if (!expedited && proof.gate == item.value) {
+          proof.outcome = readable ? GateOutcome::PACED : GateOutcome::BYPASSED;
+          if (proof.accepted) PublishOutcome(item.image, proof.outcome);
         }
         last_interval_ = Ticks(release.interval);
         last_opening_ = Ticks(last_open);

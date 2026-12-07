@@ -297,7 +297,8 @@ void RunSoftware(const Check& check) {
   constexpr Selection software_4{"4x Software", 3, PacingMode::NEXUS_SOFTWARE, PacingOwner::NEXUS, true};
   constexpr Selection legacy_with_preference{"2x with saved Software", 1, PacingMode::NEXUS_SOFTWARE, PacingOwner::NEXUS};
   {
-    using Gate = backend::standalone_xefg_output::SoftwareFlipQueue;
+    namespace output = backend::standalone_xefg_output;
+    using Gate = output::SoftwareFlipQueue;
     check(Gate::SupportsMode(0, DXGI_PRESENT_ALLOW_TEARING) && Gate::SupportsMode(1, 0)
               && !Gate::SupportsMode(1, DXGI_PRESENT_ALLOW_TEARING),
           "software can gate sync-one or tearing at sync-zero, and rejects sync-one with tearing");
@@ -306,15 +307,28 @@ void RunSoftware(const Check& check) {
       check(false, "software gate fixture creates independent WARP copy and display queues");
       return;
     }
-    std::atomic_uint64_t confirmed_epoch{0};
+    output::Timing timing(fixture.application_queue.Get(), fixture.physical, true, 2, nullptr, true, nullptr, true);
     Gate worker;
     auto* const copy = fixture.application_progress.Get();
     auto* const queue = fixture.original_queue;
     auto* const passed = fixture.display_progress.Get();
     worker.Initialize(fixture.original_chain, queue, copy, fixture.generation_queue.Get(), fixture.application_queue.Get(),
-        &confirmed_epoch, +[](void* context, uint64_t epoch, bool applied) noexcept {
-          static_cast<std::atomic_uint64_t*>(context)->store(applied ? epoch : 0);
+        &timing, +[](void* context, uint64_t epoch, bool applied) noexcept {
+          static_cast<output::Timing*>(context)->RecordPacingOwner(epoch, applied ? PacingOwner::NEXUS : PacingOwner::UNCONFIRMED);
         });
+    timing.BindSoftwareQueue(&worker);
+    timing.BeginApplication(true, 3);
+    timing.EndApplicationCall();
+    const auto current = timing.ConfirmedBatch(7, 3, 3);
+    const auto accept = [&](const Gate::Image& image, const Gate::Decision& decision) {
+      const auto entry = output::OutputQpc();
+      if (fixture.AdmitTagged(Output::NEW_INTERPOLATION, image.sync, image.flags, fixture.original_chain) != S_OK) return false;
+      worker.PresentAccepted(image, decision, entry, output::OutputQpc(), false);
+      return true;
+    };
+    const auto retire_copy = [&](uint64_t ready, uint64_t marker) {
+      return SUCCEEDED(copy->Signal(ready)) && handoff::Await([&] { return passed->GetCompletedValue() == marker; });
+    };
     const bool initialized = worker.Available() && SUCCEEDED(queue->Signal(passed, 1))
         && handoff::Await([&] { return passed->GetCompletedValue() == 1; });
     check(initialized, "the production software worker starts and the real WARP display queue makes progress");
@@ -334,7 +348,6 @@ void RunSoftware(const Check& check) {
           "the real software gate returns an explicit capacity refusal and does not arm the batch tail");
 
     fixture.physical_capacity_known = true;
-    constexpr uint64_t pacing_epoch = 9;
     uint64_t previous_gate = 0;
     bool released_in_order = true;
     bool separate_proofs = false;
@@ -343,34 +356,76 @@ void RunSoftware(const Check& check) {
       const uint64_t marker = ready + 1;
       // Match the receiver's queue order: the copy dependency precedes the gate.
       const bool copy_queued = SUCCEEDED(queue->Wait(copy, ready));
-      const Gate::Image image{.epoch = 1, .generation = 1, .sequence = 7 + position, .copy = ready,
-          .pacing_epoch = pacing_epoch, .source = 3, .outputs = 3, .position = position, .sync = 1};
+      const Gate::Image image{.epoch = 1, .generation = current.batch.generation, .sequence = 7 + position, .copy = ready,
+          .pacing_epoch = current.pacing_epoch, .source = 3, .outputs = 3, .position = position, .sync = 1};
       const auto gate = worker.BeforePresent(image);
       const bool armed = copy_queued && gate.gate > previous_gate && gate.bypass == Gate::Bypass::NONE
           && SUCCEEDED(queue->Signal(passed, marker)) && passed->GetCompletedValue() < marker;
       if (position == 1) {
         // I1 has opened without an acceptance. Only I2 receives a receiver S_OK.
         const bool first_open = worker.LastOpening(image) != 0;
-        const auto entry = backend::standalone_xefg_output::OutputQpc();
-        if (fixture.AdmitTagged(Output::NEW_INTERPOLATION, 1, 0, fixture.original_chain) == S_OK) {
-          worker.PresentAccepted(image, gate, entry, backend::standalone_xefg_output::OutputQpc(), false);
-          separate_proofs = first_open && confirmed_epoch.load() == 0;
-        }
+        separate_proofs = accept(image, gate) && first_open && timing.ReadPacingOwner() == PacingOwner::UNCONFIRMED;
       }
-      const bool released = SUCCEEDED(copy->Signal(ready))
-          && handoff::Await([&] { return passed->GetCompletedValue() == marker; });
+      const bool released = retire_copy(ready, marker);
       released_in_order &= armed && released;
       previous_gate = gate.gate;
       if (position == 0) {
-        released_in_order &= handoff::Await([&] { return worker.LastOpening(image) > 0; }) && confirmed_epoch.load() == 0;
+        released_in_order &= handoff::Await([&] { return worker.LastOpening(image) > 0; })
+            && timing.ReadPacingOwner() == PacingOwner::UNCONFIRMED;
       } else if (position == 1) {
-        separate_proofs &= handoff::Await([&] { return confirmed_epoch.load() == pacing_epoch; });
+        separate_proofs &= handoff::Await([&] { return timing.ReadPacingOwner() == PacingOwner::NEXUS; });
       }
       if (!released) break;
     }
-    const bool sealed = SUCCEEDED(copy->Signal(3)) && handoff::Await([&] { return worker.Seal(true) == S_OK; });
-    check(released_in_order && sealed, "three successive GPU waits pass when the real worker observes each copy fence");
+    check(released_in_order, "three successive GPU waits pass when the real worker observes each copy fence");
     check(separate_proofs, "I1 opening and I2 acceptance cannot confirm pacing until I2's own gate opens");
+
+    const Gate::Image next{.epoch = 1, .generation = current.batch.generation, .sequence = 10, .copy = 4,
+        .pacing_epoch = current.pacing_epoch, .source = 4, .outputs = 3, .sync = 1};
+    const auto previous_opening = worker.LastOpening(next);
+    const auto pending = worker.BeforePresent(next);
+    const bool queued = pending.gate > previous_gate && pending.bypass == Gate::Bypass::NONE
+        && SUCCEEDED(queue->Signal(passed, 5));
+    check(separate_proofs && queued && accept(next, pending) && copy->GetCompletedValue() == 3
+              && passed->GetCompletedValue() < 5 && worker.LastOpening(next) == previous_opening
+              && timing.ReadPacingOwner() == PacingOwner::NEXUS,
+          "an accepted I in the next batch keeps the last successful owner while its gate is still closed");
+    fixture.physical_capacity_known = false;
+    const Gate::Image bypass{.epoch = 1, .generation = current.batch.generation, .sequence = 13, .copy = 4,
+        .pacing_epoch = current.pacing_epoch, .source = 5, .outputs = 3, .sync = 1};
+    const auto refused = worker.BeforePresent(bypass);
+    check(refused.gate == 0 && refused.bypass == Gate::Bypass::CAPACITY_UNKNOWN
+              && timing.ReadPacingOwner() == PacingOwner::NEXUS && accept(bypass, refused)
+              && timing.ReadPacingOwner() == PacingOwner::UNCONFIRMED,
+          "a known bypass clears the last owner only after that interpolation reaches the physical receiver");
+    const bool next_retired = retire_copy(4, 5)
+        && handoff::Await([&] { return worker.LastOpening(next) > previous_opening; });
+    check(next_retired && timing.ReadPacingOwner() == PacingOwner::UNCONFIRMED,
+          "an older accepted interpolation opening later cannot overtake the confirmed bypass");
+
+    fixture.physical_capacity_known = true;
+    const Gate::Image recovered{.epoch = 1, .generation = current.batch.generation, .sequence = 16, .copy = 4,
+        .pacing_epoch = current.pacing_epoch, .source = 6, .outputs = 3, .sync = 1};
+    const auto replacement = worker.BeforePresent(recovered);
+    const bool recovered_owner = replacement.gate > pending.gate && accept(recovered, replacement)
+        && handoff::Await([&] { return timing.ReadPacingOwner() == PacingOwner::NEXUS; });
+
+    const Gate::Image retiring{.epoch = 1, .generation = current.batch.generation, .sequence = 19, .copy = 5,
+        .pacing_epoch = current.pacing_epoch, .source = 7, .outputs = 3, .sync = 1};
+    const auto old_gate = worker.BeforePresent(retiring);
+    const auto old_entry = output::OutputQpc();
+    const auto old_result = fixture.AdmitTagged(Output::NEW_INTERPOLATION, 1, 0, fixture.original_chain);
+    const auto old_return = output::OutputQpc();
+    timing.Suspend();
+    if (old_result == S_OK) {
+      worker.PresentAccepted(retiring, old_gate, old_entry, old_return, false);
+    }
+    const bool sealed = SUCCEEDED(copy->Signal(5)) && handoff::Await([&] { return worker.Seal(true) == S_OK; });
+    check(recovered_owner && old_gate.gate > replacement.gate && old_result == S_OK && sealed
+              && timing.ConfirmedBatch(22, 3, 8).pacing_epoch != current.pacing_epoch
+              && timing.ReadPacingOwner() == PacingOwner::UNCONFIRMED,
+          "retiring the pacing generation clears its owner and its delayed physical receipt cannot republish it");
+    timing.BindSoftwareQueue(nullptr);
   }
   {
     Fixture fixture;
@@ -389,7 +444,13 @@ void RunSoftware(const Check& check) {
     Fixture fixture;
     const bool started = fixture.Initialize(software_4) && fixture.Select(software_4);
     check(started && fixture.initializations == 1, "cold software 4x queues three I and B without starting on another route");
-    const bool switched = started && fixture.Select(software_3) && fixture.Select(software_4);
+    const bool switch_started = started && handoff::Await([&] {
+      if (adapter::SelectBase(fixture.managed, {.interpolations = 2, .pacing_mode = PacingMode::NEXUS_SOFTWARE}, 0)) return true;
+      return adapter::QueryDiagnostics(fixture.managed).settings.applied_interpolations == 2;
+    });
+    check(switch_started && adapter::QueryDiagnostics(fixture.managed).pacing_owner == PacingOwner::UNCONFIRMED,
+          "a real software 4x to 3x hot selection clears the previous owner before the next generated submit");
+    const bool switched = switch_started && fixture.Select(software_3) && fixture.Select(software_4);
     check(switched, "software 4x to 3x to 4x uses the exact I count and the original physical writer path");
     bool legacy = false;
     if (switched && fixture.Select(legacy_with_preference)) {
