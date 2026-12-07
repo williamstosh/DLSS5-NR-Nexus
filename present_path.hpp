@@ -867,6 +867,31 @@ struct OrdinaryPresentOwnerState {
 
 inline std::unordered_map<const void*, OrdinaryPresentOwnerState> ordinary_present_attempts;
 inline uint64_t ordinary_present_attempt_serial = 0;
+
+inline present_frame_policy::Frame IndependentFgSpatialFrame(
+    const PresentStream& stream, const PresentTarget& target, const OrdinaryPresentOwnerState* owner,
+    uintptr_t backbuffer, uintptr_t queue, const D3D12_RESOURCE_DESC& color) {
+  const auto& current = stream.temporal_source.pair.current;
+  if (!stream.temporal_fg_owner || !target.temporal_fg_consumer || !stream.temporal_source_new
+      || stream.temporal_source_pending || !target.temporal_native_current || !target.look_native_jitter_uv
+      || target.warm_neutral_guides || !target.ordinary_attempt || owner == nullptr
+      || target.domain != present_restore_scope::Domain::FINAL_PRESENT
+      || owner->attempt != target.ordinary_attempt || !owner->AdmitsNativeDlaa()
+      || owner->output != target.adaptive_output || owner->output != stream.application_output
+      || !temporal_guides::Known(current) || current.output != owner->output
+      || current.source.kind != present_frame_policy::SourceKind::APPLICATION
+      || current.content != temporal_guides::Content::APPLICATION
+      || target.temporal_source_generation != stream.temporal_epoch
+      || target.temporal_source_sequence != current.source.sequence
+      || owner->backbuffer != backbuffer || owner->queue != queue
+      || target.temporal_visible.x != 0 || target.temporal_visible.y != 0
+      || target.temporal_visible.width != color.Width || target.temporal_visible.height != color.Height) {
+    return {};
+  }
+  return {.kind = present_frame_policy::SourceKind::APPLICATION, .source = current.source.source,
+          .generation = stream.temporal_epoch, .sequence = current.source.sequence,
+          .output_epoch = owner->output.generation};
+}
 inline thread_local std::vector<fg::xefg::OrdinaryPresentAttempt> ordinary_present_event_attempts;
 
 inline std::unordered_map<reshade::api::effect_runtime*, uintptr_t> ordinary_present_effects_started;
@@ -4643,6 +4668,19 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   auto* depth = GetD3D12Resource(&block, NVSDK_NGX_Parameter_Depth);
   const bool base_frame = target.base_frame_epoch != 0;
   const bool identified_frame = present_frame_policy::Known(target.base_frame);
+  target.spatial_frame = {};
+  if (nr_foveated_enabled.load(std::memory_order_relaxed) && !base_frame && !mixed
+      && target.temporal_fg_consumer && stream.temporal_fg_owner && target.temporal_native_current
+      && guides != nullptr && motion != nullptr && motion == guides->motion
+      && depth != nullptr && depth == guides->depth && backbuffer != nullptr) {
+    // Use the exact application proof during both model preparation and the
+    // later color recording. Native current M/D remain the NR bindings here.
+    target.look_native_jitter_uv = LookJitter(guides->contract);
+    const auto owner = ordinary_present_attempts.find(reinterpret_cast<const void*>(target.ordinary_attempt.owner));
+    target.spatial_frame = IndependentFgSpatialFrame(
+        stream, target, (owner != ordinary_present_attempts.end() ? &owner->second : nullptr),
+        backbuffer_identity, reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(native_queue)), extent);
+  }
   target.independent_resolution_pair = target.independent_resolution_pair
       && stream.fg_multiplier == 1;
   const bool independent_pair = PresentResolutionPairAllowed(target);
@@ -5084,6 +5122,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         && target.domain == present_restore_scope::Domain::FINAL_PRESENT)) {
       recording_target.nr_color_write = &written_color;
     }
+    if (bound_motion || bound_depth) recording_target.spatial_frame = {};
     const bool accepted = ProcessInline(slot->list, handle, &block, &touched, &recording_target, &recording);
     if (!mixed && !base_frame && !identified_frame && recording.output_ready) {
       PublishPresentRestoreOwner(target.domain, target.restore_decision.reason, target.restore_contract_compatible,

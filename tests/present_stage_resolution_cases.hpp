@@ -47,6 +47,56 @@ NVSDK_NGX_Result NVSDK_CONV Evaluate(ID3D12GraphicsCommandList* list, const NVSD
 
 int Run(bool hardware) {
   try {
+    {
+      namespace policy = addon::internal::present_frame_policy;
+      constexpr uintptr_t kBackbuffer = 0x100, kQueue = 0x200;
+      const addon::output_framerate::OutputIdentity output{.swapchain = 0x300, .generation = 7};
+      native::PresentStream stream;
+      stream.temporal_fg_owner = true;
+      stream.temporal_source_new = true;
+      stream.temporal_epoch = 11;
+      stream.application_output = output;
+      stream.temporal_source.pair.current = {.output = output,
+          .source = {.kind = policy::SourceKind::APPLICATION, .source = output.swapchain,
+                     .generation = output.generation, .sequence = 19, .output_epoch = output.generation},
+          .region = {.width = 64, .height = 43}};
+      native::PresentTarget target;
+      target.domain = addon::present_restore_scope::Domain::FINAL_PRESENT;
+      target.adaptive_output = output;
+      target.ordinary_attempt = {.owner = output.swapchain, .serial = 23};
+      target.temporal_fg_consumer = true;
+      target.temporal_source_generation = stream.temporal_epoch;
+      target.temporal_source_sequence = 19;
+      target.temporal_visible = stream.temporal_source.pair.current.region;
+      target.temporal_native_current = true;
+      target.look_native_jitter_uv = {{0.01f, -0.02f}};
+      native::OrdinaryPresentOwnerState owner;
+      owner.attempt = target.ordinary_attempt;
+      owner.output = output;
+      owner.backbuffer = kBackbuffer;
+      owner.queue = kQueue;
+      owner.event_access.allowed = true;
+      owner.pre_effects_full_color = true;
+      const D3D12_RESOURCE_DESC color{.Width = 64, .Height = 43};
+      const auto proof = [&] {
+        return native::IndependentFgSpatialFrame(stream, target, &owner, kBackbuffer, kQueue, color);
+      };
+      const auto frame = proof();
+      Check(policy::Known(frame) && frame.kind == policy::SourceKind::APPLICATION && frame.source == output.swapchain
+                && frame.generation == 11 && frame.sequence == 19 && frame.output_epoch == 7,
+            "independent spatial uses the current application frame and output generation");
+      owner.backbuffer = kBackbuffer + 1;
+      Check(!policy::Known(proof()), "another backbuffer cannot admit independent spatial");
+      owner.backbuffer = kBackbuffer;
+      ++target.temporal_source_sequence;
+      Check(!policy::Known(proof()), "another sequence cannot admit independent spatial");
+      --target.temporal_source_sequence;
+      owner.producer_conflict = true;
+      Check(!policy::Known(proof()), "a competing producer cannot admit independent spatial");
+      owner.producer_conflict = false;
+      stream.temporal_fg_owner = false;
+      Check(!policy::Known(proof()), "an unowned provider request cannot admit independent spatial");
+    }
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
@@ -517,6 +567,143 @@ int Run(bool hardware) {
       }
       native::RetirePresentStream(frame.Get());
       native::DrainRetiredResources(true);
+    }
+
+    if (!hardware) {
+      // Follow the ordinary Present producer's full B into the same mock
+      // reader, after the real producer queue submitted the color write.
+      namespace policy = addon::internal::present_frame_policy;
+      namespace backend = addon::temporal_backend;
+      namespace rate = addon::output_framerate;
+      constexpr uint32_t width = 64, height = 43;
+      auto color = gpu.Texture(width, height, DXGI_FORMAT_R8G8B8A8_UNORM);
+      auto consumed = gpu.Texture(width, height, DXGI_FORMAT_R8G8B8A8_UNORM);
+      auto mv = gpu.Texture(width, height, DXGI_FORMAT_R16G16_FLOAT);
+      auto z = gpu.Texture(width, height, DXGI_FORMAT_R32_FLOAT);
+      gpu.Write(mv.Get(), 0);
+      gpu.Write(z.Get(), 0);
+      gpu.Transition(mv.Get(), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE);
+      gpu.Transition(z.Get(), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE);
+      gpu.Submit();
+      auto& stream = native::present_streams[color.Get()];
+      const auto output_key = reinterpret_cast<uintptr_t>(&stream);
+      const auto back = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color.Get()));
+      const auto queue = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(gpu.queue.Get()));
+      const std::array buffers{back};
+      rate::RegisterPresentOutput(output_key, reinterpret_cast<uintptr_t>(gpu.device.Get()), output_key, buffers);
+      const auto output = rate::MatchPresentOutput(output_key, back);
+      Check(output && rate::IsCurrentOutput(output), "independent spatial fixture registered output");
+      stream.application_output = output;
+      stream.temporal_fg_owner = true;
+      stream.temporal_source_new = true;
+      stream.temporal_epoch = 17;
+      stream.application_interval_ms = 1000.f / 60.f;
+      native::PresentGuideSet guides;
+      guides.motion = mv.Get();
+      guides.depth = z.Get();
+      guides.contract.input_width = width;
+      guides.contract.input_height = height;
+      guides.contract.has_jitter = true;
+      guides.contract.jitter_x = 0.25f;
+      guides.contract.jitter_y = -0.25f;
+      guides.contract.has_motion_scale_x = guides.contract.has_motion_scale_y = true;
+      guides.contract.motion_scale_x = guides.contract.motion_scale_y = 1.f;
+      native::PresentTarget target;
+      target.domain = addon::present_restore_scope::Domain::FINAL_PRESENT;
+      target.output_state = D3D12_RESOURCE_STATE_COMMON;
+      target.workset_key = reinterpret_cast<const ID3D12Resource*>(&stream);
+      target.swapchain_identity = output_key;
+      target.adaptive_output = output;
+      target.temporal_fg_consumer = true;
+      target.temporal_native_current = true;
+      target.temporal_delivery = &stream.temporal_delivery;
+      target.temporal_source_generation = stream.temporal_epoch;
+      target.temporal_visible = {.width = width, .height = height};
+      native::stack_passes.store(1);
+      native::nr_resolution_scale.store(1.f);
+      native::nr_foveated_enabled.store(true);
+      native::look_upsample.store(addon::look::kUpsampleClassic);
+      native::edit_reuse_enabled.store(false);
+      native::control_mask_enabled.store(false);
+      pair::stamps = {0x3a00, 0x3a00};
+      pair::production_stage_extent = width;
+      bool delivered = false;
+      for (uint32_t attempt = 1; attempt <= 32 && !delivered; ++attempt) {
+        stream.temporal_delivery = {};
+        stream.application_sequence = attempt;
+        stream.temporal_source.pair.current = {.output = output,
+            .source = {.kind = policy::SourceKind::APPLICATION, .source = output_key,
+                       .generation = output.generation, .sequence = attempt, .output_epoch = output.generation},
+            .region = target.temporal_visible};
+        target.temporal_source_sequence = attempt;
+        target.ordinary_attempt = {.owner = output_key, .serial = attempt};
+        auto& owner = native::ordinary_present_attempts[reinterpret_cast<const void*>(output_key)];
+        owner = {.attempt = target.ordinary_attempt, .output = output, .swapchain = output_key,
+                 .backbuffer = back, .queue = queue, .event_access = {.allowed = true}, .pre_effects_full_color = true};
+        pair::evaluations.clear();
+        gpu.Write(color.Get(), 96);
+        const auto original = Capture(gpu, color.Get(), D3D12_RESOURCE_STATE_COMMON);
+        gpu.Submit();
+        auto& block = native::FillPresentBlock(&stream, color.Get(), mv.Get(), z.Get(), guides.contract,
+                                                width, height, 1.f, 0);
+        auto* slot = &native::present_ring.slots[(native::present_ring.submitted + 1) % native::kPresentRing];
+        if (!native::SubmitPresentGroup(gpu.queue.Get(), nullptr, slot, stream, block, &guides, target, false, {})
+            || !stream.temporal_delivery.edited) {
+          gpu.Submit();
+          continue;
+        }
+        Check(pair::evaluations.size() == 1 && pair::evaluations.front().input.width == 45
+                  && pair::evaluations.front().input.height == 30,
+              "ordinary independent FG final B was written using one compact spatial model");
+        Check(slot->value != 0 && owner.receipt.executed && owner.receipt.output_ready && owner.receipt.group_complete,
+              "actual ordinary color owner submitted the full single group");
+        auto& delivery = stream.temporal_delivery;
+        delivery.fence = native::present_ring.fence;
+        delivery.value = slot->value;
+        // The independent guide backend is replaced by the known native test
+        // pair. The production Present owner alone published the edited bit.
+        delivery.guides.source_generation = stream.temporal_epoch;
+        delivery.guides.source_sequence = attempt;
+        delivery.guides.width = width;
+        delivery.guides.height = height;
+        delivery.guides.motion = mv.Get();
+        delivery.guides.depth = z.Get();
+        delivery.guides.motion_ready = delivery.guides.depth_ready = true;
+        backend::WindowFrameDx12 input{.final_color = color.Get(),
+            .color_state = D3D12_RESOURCE_STATE_COMMON, .producer_fence = delivery.fence.Get(),
+            .producer_value = delivery.value, .enabled = false};
+        Check(native::FillTemporalWindowFrame(&stream, delivery, &input, false, true)
+                  && input.final_color == color.Get() && input.nr_edited
+                  && input.source_epoch == stream.temporal_epoch && input.source_sequence == attempt
+                  && input.color_version == 1 && input.motion == mv.Get() && input.depth == z.Get(),
+              "the independent input carries exact source identity and full native guides with edited B");
+        Check(SUCCEEDED(gpu.queue->Wait(input.producer_fence, input.producer_value)),
+              "mock independent consumer orders its first read after the genuine color writer");
+        gpu.Transition(input.final_color, input.color_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.Transition(consumed.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        gpu.list->CopyResource(consumed.Get(), input.final_color);
+        gpu.Transition(consumed.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        gpu.Transition(input.final_color, D3D12_RESOURCE_STATE_COPY_SOURCE, input.color_state);
+        const auto written = Capture(gpu, color.Get(), D3D12_RESOURCE_STATE_COMMON);
+        const auto first_read = Capture(gpu, consumed.Get(), D3D12_RESOURCE_STATE_COMMON);
+        gpu.Submit();
+        const auto raw = original.Pixels();
+        const auto b = written.Pixels();
+        Check(b == first_read.Pixels() && b.size() == width * height * 4u,
+              "independent mock GPU first read is byte-exact with the whole edited B");
+        bool rgb_changed = false;
+        for (size_t p = 0; p < b.size(); p += 4) {
+          Check(b[p + 3] == raw[p + 3], "independent spatial final B retains original alpha");
+          rgb_changed |= b[p] != raw[p] || b[p + 1] != raw[p + 1] || b[p + 2] != raw[p + 2];
+        }
+        Check(rgb_changed, "consumer read the spatial edit rather than the original final color");
+        delivered = true;
+      }
+      Check(delivered, "ordinary independent FG spatial reached a submitted full B");
+      native::ordinary_present_attempts.erase(reinterpret_cast<const void*>(output_key));
+      native::RetirePresentStream(color.Get());
+      native::DrainRetiredResources(true);
+      std::cout << "PASS independent spatial first-read evidence=WARP+MOCK full_b_rgba=1 producer_tuple=exact\n";
     }
     Check(native::ReleasePresentRing(), "Present final ring cleanup");
     if (info != nullptr) {

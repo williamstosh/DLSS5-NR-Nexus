@@ -143,7 +143,7 @@ NVSDK_NGX_Result NVSDK_CONV EditedModel(ID3D12GraphicsCommandList* list, const N
   return result;
 }
 
-int Run() {
+int Run(bool spatial_case = false) {
   ComPtr<ID3D12InfoQueue> info;
   try {
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
@@ -152,7 +152,7 @@ int Run() {
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
       debug->EnableDebugLayer();
     }
-    constexpr uint32_t width = 16, height = 16;
+    const uint32_t width = (spatial_case ? 64u : 16u), height = (spatial_case ? 43u : 16u);
     Gpu gpu(false, width, height);
     model_gpu = &gpu;
     gpu.device.As(&info);
@@ -235,6 +235,80 @@ int Run() {
     adapter::proxies[0].real[1] = reinterpret_cast<void*>(&FakePresent1);
     xefg::Configure(&native::fg_service::Service, &native::fg_service::PrepareCapture,
                     &native::fg_service::Retire, &native::fg_service::Requested);
+    if (spatial_case) {
+      native::edit_reuse_enabled = false;
+      native::look_upsample = renodx::addons::dlss5::look::kUpsampleClassic;
+      native::nr_foveated_enabled = true;
+      auto depth = gpu.Texture(width, height, DXGI_FORMAT_R32_FLOAT);
+      auto motion = gpu.Texture(width, height, DXGI_FORMAT_R16G16_FLOAT);
+      upload(depth.Get(), std::vector<float>(width * height, .5f), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE, width * 4);
+      upload(motion.Get(), std::vector<uint32_t>(width * height, 0), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE, width * 4);
+      gpu.Submit();
+      Session session(&gpu, 3, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+      Check(Hooks::UiState(session.handle, 0) == 0, "XeFG owns one actual SDR color role");
+      session.context->color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+      static thread_local std::vector<std::array<uint32_t, 4>> spatial_models;
+      spatial_models.clear();
+      edit_model_behavior = +[](ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* model,
+                                const NVSDK_NGX_Parameter* block, PFN_NVSDK_NGX_ProgressCallback callback) {
+        const auto p = native::GetD3D12Resource(block, "DLSSNR.Color")->GetDesc();
+        const auto m = native::GetD3D12Resource(block, "DLSSNR.MVec")->GetDesc();
+        const auto d = native::GetD3D12Resource(block, "DLSSNR.Depth")->GetDesc();
+        spatial_models.push_back({static_cast<uint32_t>(p.Width), p.Height,
+            static_cast<uint32_t>(m.Width), static_cast<uint32_t>(d.Width)});
+        Check(m.Height == p.Height && d.Height == p.Height, "both XeFG NR guides use physical model height");
+        return EvaluatePresentEdit(list, model, block, callback);
+      };
+      std::vector<uint32_t> colors(width * height);
+      for (size_t i = 0; i < colors.size(); ++i) {
+        colors[i] = ((33u + static_cast<uint32_t>(i) % 180) << 24) | (104u << 16) | (146u << 8) | 112u;
+      }
+      std::vector<uint8_t> sdk_bytes;
+      uint32_t delivered = 0;
+      for (uint32_t token = 1; token <= native::kContractDebounceFrames + 12 && delivered < 2; ++token) {
+        ComPtr<ID3D12Resource> backbuffer;
+        Check(SUCCEEDED(session.proxy->GetBuffer(session.proxy->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&backbuffer))),
+              "XeFG proxy's full application Backbuffer");
+        upload(backbuffer.Get(), colors, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PRESENT, width * 4);
+        gpu.Submit();
+        for (auto [type, resource] : {std::pair{DEPTH, depth.Get()}, std::pair{MOTION, motion.Get()}}) {
+          const xefg::abi::Resource tag{.type = type, .validity = UNTIL_NEXT_PRESENT, .base = {0, 0},
+              .size = {width, height}, .resource = resource, .state = NATIVE_INPUT_STATE};
+          Check(Hooks::Resource(session.handle, gpu.list.Get(), token, &tag) == 0, "actual XeFG SDK guides");
+        }
+        const xefg::abi::Constants constants{.motion_scale_x = 1.f, .motion_scale_y = 1.f, .frame_time_ms = 1000.f / 60.f};
+        Check(Hooks::Constants(session.handle, token, &constants) == 0 && Hooks::PresentId(session.handle, token) == 0,
+              "new XeFG application ID and exact zero jitter");
+        sdk_bytes.clear();
+        const auto old_consumer = std::exchange(consume_sdk_present, [&](IDXGISwapChain* swapchain) {
+          Check(swapchain == session.proxy.Get(), "same physical proxy owns the SDK color");
+          sdk_bytes = ConsumeGeneratedOutput(&gpu, backbuffer.Get());
+        });
+        const auto result = adapter::ProxyHooks<0>::Present(session.proxy.Get(), 0, 0);
+        consume_sdk_present = old_consumer;
+        Check(result == S_OK, "original SDK present returned");
+        if (xefg::CurrentResult() != fg::Result::SUBMITTED) continue;
+        const auto& stream = native::fg_service::streams.at({false, reinterpret_cast<uintptr_t>(session.handle)});
+        Check(stream.base_frame_clock.complete && stream.base_frame_clock.frame.sequence == session.context->application_frame,
+              "the SDK accepted the same application's completed output");
+        Check(sdk_bytes.size() == colors.size() * sizeof(colors[0]), "original size was read by the SDK on its queue");
+        bool changed = false;
+        for (size_t i = 0; i < colors.size(); ++i) {
+          uint32_t out = 0;
+          std::memcpy(&out, sdk_bytes.data() + i * sizeof(out), sizeof(out));
+          Check((out >> 24) == (colors[i] >> 24), "XeFG SDK observes every original alpha");
+          changed |= out != colors[i];
+        }
+        Check(changed && spatial_models.back() == std::array<uint32_t, 4>{45, 30, 45, 45},
+              "SDK sees edited color while only NR reads compact guides");
+        ++delivered;
+      }
+      Check(delivered == 2 && spatial_models.size() == 2, "one spatial evaluate per complete real XeFG input");
+      Check(SUCCEEDED(gpu.device->GetDeviceRemovedReason()), "healthy WARP device");
+      model_gpu = nullptr;
+      std::cout << "PASS foveated-xefg-prefg WARP+MOCK model=45x30 sdk-base=64x43 alpha-exact=1 same-application=1\n";
+      return 0;
+    }
     bool sdk_failure_recovered = false;
     bool composed_group_published = false;
     for (const bool pq : {false, true}) {

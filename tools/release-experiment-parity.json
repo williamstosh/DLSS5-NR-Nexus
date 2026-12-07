@@ -72,7 +72,6 @@
       "id": "bridge-upscaled-foveated-stage",
       "state": "ready",
       "intent": [],
-      "globalIntent": ["NRFoveatedEnabled"],
       "commands": [],
       "producer": "DX11 Bridge can consume a registered current SR output and guides from the same immediate context on its private D3D12 list.",
       "consumer": "The actual DX11 copy handback must approve color before the next compact model can reuse its prior guide state or the cost monitor accepts a spatial sample.",
@@ -80,7 +79,7 @@
       "refusal": "A create-only recording and an unfinished or rejected handback do not count as a completed spatial frame.",
       "fallback": "A partial jitter pair uses the regular grid and native guides. Restoring the complete pair rebuilds the spatial model history.",
       "sources": [
-        ["dlssnr.hpp", "prior.bridge_delivery->verdict.load"],
+        ["dlssnr.hpp", "prior.delivery->verdict.load"],
         ["gpu_timers.hpp", "s.color_delivery->verdict.load"],
         ["d3d11_bridge.hpp", "bridge_recording.look_delivery->Resolve(delivered && completed"]
       ],
@@ -94,6 +93,57 @@
           "scenarios": ["bridge-upscaled-spatial-delivery"],
           "expect": {
             "bridge-upscaled-spatial-delivery": "^(?<trace>PASS foveated-bridge-upscaled WARP\\+MOCK cap=64x43 model=45x30 handback=accepted missing-jitter=uniform)$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "foveated-frame-generation-input",
+      "state": "ready",
+      "intent": [],
+      "commands": [],
+      "producer": "Native DLSS-G, external XeFG and independent FG accept a complete current SDR base image with matching real source and native guides.",
+      "consumer": "The NR model reads the compact grid, but each frame-generation consumer gets the full edited color and its original guide domain.",
+      "success": "Both builds deliver the complete edited RGB with original alpha. Native DLSS-G reuses the same base for the later generated phase; ordinary independent FG binds its own application epoch, sequence, version and producer fence.",
+      "refusal": "An unrelated output or backbuffer, stale application sequence or competing writer cannot authorize the independent FG route.",
+      "fallback": "A missing spatial input contract leaves the existing regular NR geometry and original FG behavior in place.",
+      "sources": [
+        ["dlssnr.hpp", "present_frame_policy::Known(present->spatial_frame)"],
+        ["fg_native.hpp", "target.spatial_frame = native_base_frame;"],
+        ["present_path.hpp", "target.spatial_frame = IndependentFgSpatialFrame("]
+      ],
+      "cases": [
+        {
+          "suite": "fg-native",
+          "name": "foveated-native-prefg",
+          "log": "foveated-native-prefg",
+          "existingTrace": true,
+          "receipt": "^PASS case=foveated-native-prefg evidence=WARP\\+MOCK dev={dev}$",
+          "scenarios": ["native-spatial-mfg-read"],
+          "expect": {
+            "native-spatial-mfg-read": "^(?<trace>PASS foveated-native-prefg WARP\\+MOCK model=45x30 sdk-base=64x43 alpha-exact=1 full-guides=1 same-frame-repeat=1)$"
+          }
+        },
+        {
+          "suite": "fg-native",
+          "name": "foveated-xefg-prefg",
+          "log": "foveated-xefg-prefg",
+          "existingTrace": true,
+          "receipt": "^PASS case=foveated-xefg-prefg evidence=WARP\\+MOCK dev={dev}$",
+          "scenarios": ["xefg-spatial-read"],
+          "expect": {
+            "xefg-spatial-read": "^(?<trace>PASS foveated-xefg-prefg WARP\\+MOCK model=45x30 sdk-base=64x43 alpha-exact=1 same-application=1)$"
+          }
+        },
+        {
+          "suite": "fg-native",
+          "name": "present-stage-resolution",
+          "log": "present-stage-resolution",
+          "existingTrace": true,
+          "receipt": "^PASS present-stage-resolution cases=9 hardware=0 actual-production-ring NVIDIA-NR=substituted no-game-display-performance-claim$",
+          "scenarios": ["independent-fg-spatial-first-read"],
+          "expect": {
+            "independent-fg-spatial-first-read": "^(?<trace>PASS independent spatial first-read evidence=WARP\\+MOCK full_b_rgba=1 producer_tuple=exact)$"
           }
         }
       ]

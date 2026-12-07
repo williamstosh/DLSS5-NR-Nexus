@@ -1948,8 +1948,8 @@ int main(int argc, char** argv) {
                 "both compact guides have model-grid coordinates and zero scalar jitter");
             const auto& source = native::features.at(handle);
             const auto& spatial = source.spatial_jitter;
-            Check(spatial.source_sequence == source.sr_sequence && spatial.bridge_delivery != nullptr
-                      && spatial.bridge_delivery->verdict.load() == accumulation::ColorAcceptance::ACCEPTED,
+            Check(spatial.source.sequence == source.sr_sequence && spatial.delivery != nullptr
+                      && spatial.delivery->verdict.load() == accumulation::ColorAcceptance::ACCEPTED,
                 "the private execution advances spatial history only after native D3D11 handback");
           }
           if (reset >= 0) Check(model.reset == reset, "layout changes reset and the stable compact model continues");

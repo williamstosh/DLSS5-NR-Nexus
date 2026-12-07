@@ -1167,6 +1167,18 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
     target.base_frame = base_frame;
     target.guide_mode = guide_mode;
     target.look_native_motion = use_app_motion && !warm_neutral && input.motion == motion;
+    const bool spatial_single_color = nr_foveated_enabled.load(std::memory_order_relaxed)
+        && i == 0 && !has_hudless && !coupled_ui && input.ui == nullptr
+        && !input.ui_composition && real_depth && target.look_native_motion
+        && input.position_jitter_known && target.hdr_mode == 0
+        && present_frame_policy::Known(base_frame) && base_frame.pass_count == 1 && base_frame.roles == 1;
+    if (!spatial_single_color) {
+      target.spatial_frame = {};
+    } else if (!stream->native && service_scope != nullptr && input.output && !warm_neutral
+               && std::isfinite(input.jitter_x) && std::isfinite(input.jitter_y)) {
+      target.spatial_frame = base_frame;
+      target.spatial_frame.output_epoch = input.output.generation;
+    }
     if (target.look_native_motion) {
       target.temporal_native_jitter_uv = (input.position_jitter_known
           ? std::optional{std::array{input.jitter_x / static_cast<float>(input.guide_width),
@@ -1266,11 +1278,23 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
                                    work_width, work_height, present_group.begin);
         const auto& state = feature->second;
         const auto& model = state.slots[0];
-        return state.input_width == work_width && state.input_height == work_height
+        const auto physical = (model.spatial_model
+            ? FoveatedWorkSize({.width = work_width, .height = work_height})
+            : adaptive_resolution::Sizes::value_type{.width = work_width, .height = work_height});
+        const auto physical_flags = (model.spatial_model
+            ? NrCreateFlags(contract.create_flags & ~(NVSDK_NGX_DLSS_Feature_Flags_MVJittered
+                | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes), false) : flags);
+        const bool current_spatial = !model.spatial_model || (nr_foveated_enabled.load(std::memory_order_relaxed)
+            && present_frame_policy::Known(target.spatial_frame) && !control_mask_enabled.load()
+            && !look_mode.load() && look_upsample.load() == look::kUpsampleClassic && !edit_reuse_enabled.load());
+        return current_spatial && state.input_width == work_width && state.input_height == work_height
             && state.output_width == input.color_width && state.output_height == input.color_height
             && model.handle != nullptr && model.preparation_recording == nullptr
             && model.configuration_generation == configuration && model.nr_hdr_mode == target.hdr_mode
-            && model.nr_create_flags == flags;
+            && model.nr_create_flags == physical_flags
+            && (!model.spatial_model || (model.create_input_width == physical.width
+                && model.create_input_height == physical.height && model.create_output_width == physical.width
+                && model.create_output_height == physical.height));
       };
       if (!unchanged()) {
         fg::xefg::PresentSubmissionFact preparation_fact{.reason = "model_preparation_slot_busy"};
@@ -3767,6 +3791,10 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     target.game_frame_observed = native_edit_source;
     if (native_edit_source) {
       target.base_frame = native_base_frame;
+      if (index == 1 && nr_native_guides && proved_output && native_base_frame.roles == 1) {
+        target.spatial_frame = native_base_frame;
+        target.spatial_frame.output_epoch = proved_output.generation;
+      }
     }
     // x2's one-pass/coupling/motion-raster restrictions do not define the
     // separate accumulation history. Use the same actual native frame

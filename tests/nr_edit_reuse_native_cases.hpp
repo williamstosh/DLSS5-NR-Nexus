@@ -41,16 +41,20 @@ struct FakeFrameToken final : sl::FrameToken {
   operator uint32_t() const override { return frame; }
 };
 
-int Run() {
+int Run(bool spatial_case = false) {
   ComPtr<ID3D12InfoQueue> info;
   try {
+    if (spatial_case) {
+      SetErrorMode(GetErrorMode() | SEM_NOGPFAULTERRORBOX);
+      std::cout << std::unitbuf;
+    }
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
     Check(renodx::utils::directx::Initialize(), "native edit reuse DirectX entry points");
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
       debug->EnableDebugLayer();
     }
-    constexpr uint32_t width = 16, height = 16;
+    const uint32_t width = (spatial_case ? 64u : 16u), height = (spatial_case ? 43u : 16u);
     Gpu gpu(false, width, height);
     model_gpu = &gpu;
     gpu.device.As(&info);
@@ -188,7 +192,8 @@ int Run() {
           values.size() * sizeof(values[0]), transfer.row_bytes);
       gpu.Transition(resource, D3D12_RESOURCE_STATE_COPY_DEST, NATIVE_INPUT_STATE);
     };
-    auto backbuffer = gpu.Texture(width, height, DXGI_FORMAT_R10G10B10A2_UNORM);
+    const auto color_format = (spatial_case ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R10G10B10A2_UNORM);
+    auto backbuffer = gpu.Texture(width, height, color_format);
     auto hudless = gpu.Texture(width, height, DXGI_FORMAT_R10G10B10A2_UNORM);
     auto hudless_clone = gpu.Texture(width, height, DXGI_FORMAT_R10G10B10A2_UNORM);
     auto ui = gpu.Texture(width, height, DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -204,13 +209,14 @@ int Run() {
     owner.native_output_identity = renodx::utils::directx::NativeIdentity(output.Get());
     owner.backbuffer_width = width;
     owner.backbuffer_height = height;
-    owner.backbuffer_format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    owner.backbuffer_format = color_format;
     owner.prefg_target_valid = true;
     auto& target = owner.prefg_target;
     native::SnapshotPresentRestoreConfiguration(&target);
     target.private_signed_runtime = true;
-    target.hdr_mode = 2;
-    target.units = {renodx::dlss5::codec::Encoding::Pq, true, 10000.f, true};
+    target.hdr_mode = (spatial_case ? 0 : 2);
+    target.units = (spatial_case ? renodx::dlss5::codec::SourceUnits{}
+                                : renodx::dlss5::codec::SourceUnits{renodx::dlss5::codec::Encoding::Pq, true, 10000.f, true});
     target.hdr_codec_mode = 3;
     target.hdr_curve = 1;
     target.hdr_white_nits = 200.f;
@@ -325,6 +331,129 @@ int Run() {
             "the real SDK Present scope cannot supply a deferred token after its return");
       }
     };
+    if (spatial_case) {
+      native::edit_reuse_enabled = false;
+      native::look_upsample = renodx::addons::dlss5::look::kUpsampleClassic;
+      native::nr_foveated_enabled = true;
+      native::codec_mode = 0;
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_HUDLess, static_cast<ID3D12Resource*>(nullptr));
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_UIAlpha, static_cast<ID3D12Resource*>(nullptr));
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled, 0u);
+      std::vector<uint32_t> colors(width * height);
+      std::vector<uint32_t> native_depth(width * height, 0x3f000000u);
+      std::vector<uint32_t> native_motion(width * height, 0);
+      for (uint32_t i = 0; i < colors.size(); ++i) {
+        colors[i] = ((32u + i % 180u) << 24) | ((60u + i % 90u) << 16)
+            | ((68u + i % 101u) << 8) | (53u + i % 110u);
+      }
+      upload(motion.Get(), native_motion, D3D12_RESOURCE_STATE_COMMON);
+      upload(depth.Get(), native_depth, D3D12_RESOURCE_STATE_COMMON);
+      upload(backbuffer.Get(), colors, D3D12_RESOURCE_STATE_COMMON);
+      submit();
+      struct ModelInputs {
+        uint32_t width, height;
+        bool compact_guides;
+      };
+      static thread_local std::vector<ModelInputs> evaluated;
+      static thread_local std::exception_ptr model_error;
+      evaluated.clear();
+      model_error = nullptr;
+      edit_model_behavior = +[](ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* model,
+                                const NVSDK_NGX_Parameter* block, PFN_NVSDK_NGX_ProgressCallback callback) {
+        try {
+          auto* proxy = native::GetD3D12Resource(block, "DLSSNR.Color");
+          auto* motion = native::GetD3D12Resource(block, "DLSSNR.MVec");
+          auto* depth = native::GetD3D12Resource(block, "DLSSNR.Depth");
+          Check(proxy != nullptr && motion != nullptr && depth != nullptr, "model receives all spatial inputs");
+          const auto p = proxy->GetDesc();
+          const auto m = motion->GetDesc();
+          const auto d = depth->GetDesc();
+          evaluated.push_back({static_cast<uint32_t>(p.Width), p.Height,
+              m.Width == p.Width && m.Height == p.Height && d.Width == p.Width && d.Height == p.Height
+                  && d.Format == DXGI_FORMAT_R32_FLOAT});
+          return nr_edit_reuse_gpu_cases::ConstantModel(list, model, block, callback);
+        } catch (...) {
+          model_error = std::current_exception();
+          return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
+        }
+      };
+      uint32_t delivered = 0;
+      for (uint32_t token = 1; token <= 8 && delivered < 2; ++token) {
+        upload(backbuffer.Get(), colors, NATIVE_INPUT_STATE);
+        Snapshot observed, repeated;
+        bool replaced = false;
+        std::exception_ptr callback_error;
+        const auto record = [&] {
+          parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 1u);
+          ID3D12Resource* original = nullptr;
+          {
+            const addon::RuntimeLock guard(native::runtime_mutex);
+            original = native::RunNativePreFg(gpu.list.Get(), &parameters, handle, &replaced);
+          }
+          if (replaced) {
+            auto* sdk_base = native::PreFgResource(&parameters, NVSDK_NGX_DLSSG_Parameter_Backbuffer);
+            Check(sdk_base != nullptr && sdk_base->GetDesc().Width == width && sdk_base->GetDesc().Height == height,
+                "DLSS-G receives a full-sized application color");
+            Check(native::PreFgResource(&parameters, NVSDK_NGX_DLSSG_Parameter_MVecs) == motion.Get()
+                && native::PreFgResource(&parameters, NVSDK_NGX_DLSSG_Parameter_Depth) == depth.Get(),
+                "FG retains its original full-domain input guides");
+            observed = Capture(gpu, sdk_base, NATIVE_INPUT_STATE);
+          }
+          native::RestoreNativePreFg(gpu.list.Get(), &parameters, original, true, handle, replaced);
+          if (!replaced) return;
+          const size_t before_repeat = evaluated.size();
+          parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 2u);
+          bool repeat_replaced = false;
+          {
+            const addon::RuntimeLock guard(native::runtime_mutex);
+            original = native::RunNativePreFg(gpu.list.Get(), &parameters, handle, &repeat_replaced);
+          }
+          auto* sdk_base = native::PreFgResource(&parameters, NVSDK_NGX_DLSSG_Parameter_Backbuffer);
+          if (repeat_replaced) {
+            repeated = Capture(gpu, sdk_base, NATIVE_INPUT_STATE);
+          }
+          native::RestoreNativePreFg(gpu.list.Get(), &parameters, original, true, handle, repeat_replaced);
+          Check(repeat_replaced && evaluated.size() == before_repeat,
+                "generated phase reads the existing delivery without a second model call");
+          Check(native::PreFgResource(&parameters, NVSDK_NGX_DLSSG_Parameter_Backbuffer) == backbuffer.Get()
+                && native::PreFgResource(&parameters, NVSDK_NGX_DLSSG_Parameter_MVecs) == motion.Get()
+                && native::PreFgResource(&parameters, NVSDK_NGX_DLSSG_Parameter_Depth) == depth.Get(),
+                "the Native FG wrapper restores the original SDK inputs");
+        };
+        run_sdk(token, [&] {
+          try {
+            record();
+          } catch (...) {
+            // Fixture assertions must not escape the production SDK hook.
+            callback_error = std::current_exception();
+          }
+        }, true, false);
+        if (model_error != nullptr) std::rethrow_exception(model_error);
+        if (callback_error != nullptr) std::rethrow_exception(callback_error);
+        submit();
+        check_debug();
+        if (!replaced) continue;
+        const auto pixels = observed.Pixels();
+        Check(repeated.Pixels() == pixels, "same application frame retains identical SDK inputs across MFG reads");
+        Check(pixels.size() == colors.size() * sizeof(colors[0]), "SDK readback covers the entire source");
+        bool edited = false;
+        for (size_t i = 0; i < colors.size(); ++i) {
+          uint32_t out = 0;
+          std::memcpy(&out, pixels.data() + i * sizeof(out), sizeof(out));
+          Check((out & 0xff000000u) == (colors[i] & 0xff000000u), "spatial NR preserves every original alpha");
+          edited |= out != colors[i];
+        }
+        Check(edited, "actual DLSS-G consumer receives spatially edited RGB");
+        const auto& model = evaluated.back();
+        Check(model.width == 45 && model.height == 30 && model.compact_guides,
+            "NR alone consumes a 45x30 physical model and packed guide grid");
+        ++delivered;
+      }
+      Check(delivered == 2 && evaluated.size() == 2, "one complete spatial evaluate per application frame");
+      model_gpu = nullptr;
+      std::cout << "PASS foveated-native-prefg WARP+MOCK model=45x30 sdk-base=64x43 alpha-exact=1 full-guides=1 same-frame-repeat=1\n";
+      return 0;
+    }
     constexpr uint32_t scope_token = 0x8aa;
     const auto read_sync_frame = [&] {
       return addon::fg::native_options::CurrentPresentFrame(owner.native_output_identity, backbuffer.Get());

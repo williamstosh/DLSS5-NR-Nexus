@@ -894,13 +894,19 @@ int main(int argc, char** argv) {
   if (argc == 2 && std::strcmp(argv[1], "--inline-restore-roi") == 0) return inline_restore_roi_cases::Run();
 #endif
   if (argc == 2 && std::strcmp(argv[1], "--nr-edit-reuse-native-contracts") == 0) {
-    return run_edit_reuse_case(nr_edit_reuse_native_cases::Run);
+    return run_edit_reuse_case(+[] { return nr_edit_reuse_native_cases::Run(); });
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--foveated-native-prefg") == 0) {
+    return run_edit_reuse_case(+[] { return nr_edit_reuse_native_cases::Run(true); });
   }
   if (argc == 2 && std::strcmp(argv[1], "--native-mfg-ordering") == 0) {
     return run_edit_reuse_case(native_mfg_ordering_cases::Run);
   }
   if (argc == 2 && std::strcmp(argv[1], "--nr-edit-reuse-xefg-contracts") == 0) {
-    return run_edit_reuse_case(nr_edit_reuse_xefg_cases::Run);
+    return run_edit_reuse_case(+[] { return nr_edit_reuse_xefg_cases::Run(); });
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--foveated-xefg-prefg") == 0) {
+    return run_edit_reuse_case(+[] { return nr_edit_reuse_xefg_cases::Run(true); });
   }
   if (argc == 2 && std::strcmp(argv[1], "--nr-edit-reuse-render-contracts") == 0) {
     return run_edit_reuse_case(nr_edit_reuse_render_cases::Run);

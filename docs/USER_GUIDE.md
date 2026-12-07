@@ -379,7 +379,7 @@ Every frame remains the default. When a usable Render/Upscaled or Pre-FG entry e
 
 Scale applies to width and height; 50% is about one quarter of the pixels. Render uses the available render region, Upscaled the DLSS output region and Present the presented frame. Follow input disables the slider while retaining its value. Read current actual size in settings and history in Diagnostics.
 
-**Foveated NR (experimental)**, in development builds after v0.9.2, uses more of the selected working resolution in the center and less at the edges. It can run with either a fixed scale or Adaptive resolution. Select Classic upsampling and a compatible After SR path on native DX12 or the DX11 bridge with native motion and depth. SDR supports one pass or two in a row at the same working resolution. HDR supports one pass with the Display color codec and Feed v1: compatible relative linear FP16, scRGB and HDR10 (PQ). Choose Display explicitly for scRGB or HDR10; Auto uses the regular layout for those inputs. Other paths use the regular layout. The F11 detail view shows the completed layout next to the actual model size.
+**Foveated NR (experimental)**, in development builds after v0.9.2, samples the center more densely and reduces detail around the edges. Select Classic upsampling. After SR on native DX12 or the DX11 bridge, it works with fixed or adaptive resolution and needs native motion and depth. SDR supports one pass or two consecutive passes at the same working resolution. HDR supports one pass with Display and Feed v1: compatible relative linear FP16, scRGB and HDR10 (PQ). Choose Display explicitly for scRGB or HDR10. Vulkan After SR and DX12 frame-generation input support an eligible single SDR pass; the fallback is the regular layout. F11 detail shows the completed layout beside its actual model size. These newer paths are pending game testing.
 
 <a id="en-adaptive-resolution"></a>
 
@@ -1053,7 +1053,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 比例作用于宽高，50% 约四分之一像素。Render 基准为可用渲染区域，Upscaled 为 DLSS 输出区域，Present 为呈现帧。跟随输入时禁用比例滑条，保留其保存值。设置区显示已确认的实际尺寸，历史在诊断页。
 
-**空间分区 NR（实验性）**见于 v0.9.2 之后的开发版。它在所选工作分辨率内让中心采样更密、外围更疏，可与固定比例或自适应分辨率同时使用。上采样选择「经典」，并使用具备原生运动和深度的兼容超分后路径（原生 DX12 或 DX11 桥接）。SDR 支持单 Pass，或工作分辨率相同的连续双 Pass。HDR 使用显示色彩处理和 Feed v1，支持兼容的相对线性 FP16、scRGB 与 HDR10（PQ）单 Pass。scRGB 或 HDR10 需明确选择「显示」，自动选择时沿用常规布局。其他路径沿用常规布局。F11 详细视图可在实际送模尺寸旁看到已完成帧所用的布局。
+**空间分区 NR（实验性）**见于 v0.9.2 之后的开发版。它在所选工作分辨率内给中心分配更密的采样，减少外围细节。上采样选「经典」。原生 DX12 或 DX11 桥接的超分后路径可搭配固定或自适应分辨率，需要原生运动和深度。SDR 支持单 Pass，或相同工作分辨率的连续双 Pass。HDR 支持兼容的相对线性 FP16、scRGB 和 HDR10（PQ）单 Pass，请使用「显示」色彩处理和 Feed v1；scRGB 或 HDR10 要明确选择「显示」。Vulkan 超分后和 DX12 补帧输入可用于满足条件的 SDR 单 Pass，其余沿用常规布局。F11 详细视图可看到已完成帧的布局和实际送模尺寸。新增路径待实机验证。
 
 <a id="zh-adaptive-resolution"></a>
 
