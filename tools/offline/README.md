@@ -337,7 +337,13 @@ DEV 命令 `{"op":"upscaled_replay_capture","action":"arm","output_directory":"<
 保存同一真实录制中 NR 前的 S、原生 M/D 和实际使用的 E（若有），以及帧号、时间、格式、源框、运动比例、jitter 和 Reset；
 C 缺省时清单明确为 null。采用完整、连续、录制唯一的会话；窗口视频不能代替同源输入。
 抓取上限 24–48 帧、1920×1080、1.5 GiB。原始输入通过现有产物生命周期保护、登记及收尾，仅保存进行 A/B 和必要复查的材料。
-计时另开无画质读回一轮，按同一源序列与真实提交比较。
+原生回放从仓库根调用 `tools/run-tests.ps1 -Suite fg-native -NativeCase look-chain-exit-replay -DevControlMode On`，
+传入上述 `-LookChainReplayInput` 和常规 `-NativeNgx*` 参数。两层用真实 Feature 18 执行，原超分回调直接复制已录的 S；
+这轮测试的是两层 NR，而非重新运行超分算法。每臂独立准备模型，随后按同一录制时间与 Reset 重放。
+`-LookChainReplayMode Images` 还需 `-LookChainReplayRois` 和 `-PythonExecutable`，按同一输入核帧身份和输出原件，
+生成 `quality.json` 后通过公共生命周期回收派生像素。`python -B tools/offline/look_chain_replay.py --help` 说明 ROI、移动边、
+显露侧与受光区的输入。计时用 `-LookChainReplayMode Timing` 另跑，不读回像素；记录精确 GPU 对应帧、反序 A/B 与重复 A 波动。
+回执列实际输入哈希；合成素材只验机制和在该输入上的计时。
 
 ## NR x2 编辑缓存候选
 
