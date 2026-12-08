@@ -278,8 +278,8 @@ class Window {
     Clock::time_point last_generated;
     bool interpolation_closed = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
-    uint64_t arrival_qpc = 0;
-    int64_t phase_deadline_us = 0, phase_target_us = 0;
+    uint64_t arrival_qpc = 0, base_prepared_qpc = 0;
+    int64_t phase_deadline_us = 0, phase_target_us = 0, base_target_us = 0, base_wait_us = 0;
     uint32_t considered_phases = 0, remaining_at_close = 0;
     InterpolationEnd end_reason = InterpolationEnd::NONE;
 #endif
@@ -1112,6 +1112,9 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingUInt32(pending.remaining_at_close, "RemainingPhaseMaskAtClose"),
         TraceLoggingInt64(pending.phase_deadline_us, "PhaseDeadlineFromArrivalUs"),
         TraceLoggingInt64(pending.phase_target_us, "PhaseTargetFromArrivalUs"),
+        TraceLoggingUInt64(!generated ? pending.base_prepared_qpc : 0, "BasePreparedQpc"),
+        TraceLoggingInt64(!generated ? pending.base_target_us : 0, "BaseTargetFromArrivalUs"),
+        TraceLoggingInt64(!generated ? pending.base_wait_us : 0, "BasePacingWaitUs"),
         TraceLoggingUInt64(batch != nullptr ? reinterpret_cast<uintptr_t>(pending.images->input_ready.Get()) : 0, "InputFence"),
         TraceLoggingUInt64(!generated && batch != nullptr ? batch->input_ready_at_close_qpc : 0, "InputReadyAtCloseQpc"),
         TraceLoggingUInt64(batch != nullptr ? batch->input_value : 0, "InputFenceValue"),
@@ -1187,6 +1190,8 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     receipt->first_read_fence = worker_->d3d_done.Get();
     receipt->first_read_value = pending.last_read;
   };
+  std::optional<GamePacing> game_pacing;
+  Clock::time_point base_target{};
   if (!pending.interpolation_closed && pending.batch != nullptr) {
     auto& batch = *pending.batch;
     const auto multiplier = batch.multiplier;
@@ -1205,7 +1210,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         if (scanned >= last_base_submit_begin_ && scanned <= sampled) anchor = scanned;
       }
     }
-    const GamePacing pacing(pending.source.arrival, anchor, source_period_, refresh_period_, multiplier, sync > 0);
+    const auto& pacing = game_pacing.emplace(pending.source.arrival, anchor, source_period_, refresh_period_, multiplier, sync > 0);
     const auto deadline = (batch.media ? batch.media->base_due : pacing.PhaseDeadline());
 #if defined(NR_NEXUS_DEV_CONTROL)
     const bool tracing = xefg_stage_timing::Enabled();
@@ -1307,10 +1312,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     else if (pending.next_phase >= batch.EndPhase()) CloseInterpolation(pending, InterpolationEnd::PHASES_RESOLVED);
     else if (Clock::now() >= deadline) CloseInterpolation(pending, InterpolationEnd::DEADLINE);
     if (!nonblocking && last_generated != Clock::time_point{}) {
-      const auto base_target = (batch.media ? deadline : pacing.BaseTarget(last_generated));
-      const auto wait_begin = Clock::now();
-      WaitForTarget(base_target);
-      if (!batch.media) pending.source.late_pacing_time += pacing.LateBaseWait(wait_begin, Clock::now());
+      base_target = (batch.media ? deadline : pacing.BaseTarget(last_generated));
     }
   }
   // A busy B retains this attempt and any phase still eligible before it.
@@ -1332,8 +1334,25 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     pending.last_read = last_read;
     pending.copied_to = destination;
     pending.generated_copy.reset();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (xefg_stage_timing::Enabled()) pending.base_prepared_qpc = xefg_stage_timing::Qpc();
+#endif
   }
   publish_read();
+  if (base_target != Clock::time_point{}) {
+    // Prepare the next physical buffer while the last I is being displayed.
+    // Only the B flip itself needs to wait for its pacing target.
+    const auto wait_begin = Clock::now();
+    WaitForTarget(base_target);
+    const auto waited_until = Clock::now();
+    if (!pending.batch->media) pending.source.late_pacing_time += game_pacing->LateBaseWait(wait_begin, waited_until);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (xefg_stage_timing::Enabled()) {
+      pending.base_target_us = std::chrono::duration_cast<std::chrono::microseconds>(base_target - pending.source.arrival).count();
+      pending.base_wait_us = std::chrono::duration_cast<std::chrono::microseconds>(waited_until - wait_begin).count();
+    }
+#endif
+  }
   const auto submit_begin = Clock::now();
   const auto result = PresentPhysical(pending, sync, flags, 0, current, pending.last_read);
   counters_.last_present_result = result;
