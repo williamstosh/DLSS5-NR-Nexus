@@ -333,7 +333,9 @@ Standard 在分析后回收登记的原始平面，保留 JSON、日志、预览
 这些结果分别记录为 WARP＋MOCK，和真实素材、真实模型与主观实机验收分开。
 
 DEV 命令 `{"op":"upscaled_replay_capture","action":"arm","output_directory":"<现有 D 盘项目 tmp 内目录>","frames":36}`
-只观察真实 D3D12 Upscaled、两个 1:1 SDR Pass、已绑定原生运动的输入。命令沿用现有请求 ID；`status` 查完成数，`cancel` 终止。
+只观察真实 D3D12 Upscaled、两个 1:1 Pass、已绑定原生运动和双轴 jitter 的输入。主对照用 SDR；
+补证可取实际使用线性 V6 的 FP16 原色，分别保留相对线性或已声明的 `source_unit_nits`，依据 NR 实际读到的格式和输入标尺。
+命令沿用现有请求 ID；`status` 查完成数，`cancel` 终止。
 保存同一真实录制中 NR 前的 S、原生 M/D 和实际使用的 E（若有），以及帧号、时间、格式、源框、运动比例、jitter 和 Reset；
 C 缺省时清单明确为 null。采用完整、连续、录制唯一的会话；窗口视频不能代替同源输入。
 抓取上限 24–48 帧、1920×1080、1.5 GiB。实机复用受保护 runner，将其输出根指定到项目 D 盘 `tmp/`，
@@ -343,6 +345,8 @@ C 缺省时清单明确为 null。采用完整、连续、录制唯一的会话�
 原生回放从仓库根调用 `tools/run-tests.ps1 -Suite fg-native -NativeCase look-chain-exit-replay -DevControlMode On`，
 传入上述 `-LookChainReplayInput` 和常规 `-NativeNgx*` 参数。两层用真实 Feature 18 执行，原超分回调直接复制已录的 S；
 这轮测试的是两层 NR，而非重新运行超分算法。每臂独立准备模型，随后按同一录制时间与 Reset 重放。
+FP16 回放保持录制的 V6 codec、曝光 feed、单位和归一化选项，GPU 归一化与 Look 使用相同源帧时钟。
+相对线性画质报告以源值为单位；仅有实际标尺时提供 nit 换算。该补证独立于 SDR 主对照。
 `-LookChainReplayMode Images` 还需 `-LookChainReplayRois` 和 `-PythonExecutable`，按同一输入核帧身份和输出原件，
 生成 `quality.json` 后通过公共生命周期回收派生像素。`python -B tools/offline/look_chain_replay.py --help` 说明 ROI、移动边、
 显露侧与受光区的输入。计时用 `-LookChainReplayMode Timing` 另跑，不读回像素；记录精确 GPU 对应帧、反序 A/B 与重复 A 波动。
