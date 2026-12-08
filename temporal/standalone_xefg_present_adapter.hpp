@@ -241,7 +241,8 @@ inline WindowResult PrepareResolved(Owner* owner, const sdk::Frame& frame) {
 }
 
 inline HRESULT CancelPendingLocked(Owner* owner) {
-  if (!owner->pending && !owner->deferred.has_value() && !owner->prepare_failure.has_value()) return S_OK;
+  if (!owner->pending && !owner->deferred.has_value() && !owner->prepare_failure.has_value()
+      && !owner->retry_flags.has_value()) return S_OK;
   const auto result = (owner->window != nullptr ? owner->window->CancelPending() : XEFG_SWAPCHAIN_RESULT_SUCCESS);
   owner->pending = false;
   owner->deferred.reset();
@@ -714,7 +715,9 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
   if (owner.handoff == nullptr) return false;
   auto& handoff = *owner.handoff;
   if (handoff.waiting_for_resize) return handoff.base_active;
-  if (handoff.HasBaseRetry()) return true;
+  // An ordinary host retry still lives in the host's current virtual slot.
+  // Draining previously admitted work does not settle that request.
+  if (handoff.HasBaseRetry() || (handoff.base_active && owner.retry_flags.has_value())) return true;
   auto requested = settings;
   if (handoff.refused_cold_request.has_value()) {
     const auto& refused = *handoff.refused_cold_request;
@@ -861,7 +864,7 @@ inline WindowResult Prepare(void* context, const WindowFrameDx12* frame, WindowR
   auto& owner = *static_cast<Owner*>(context);
   std::unique_lock lock(owner.mutex);
   if (owner.handoff != nullptr && owner.handoff->base_active) {
-    if (owner.handoff->HasBaseRetry()) {
+    if (owner.handoff->HasBaseRetry() || owner.retry_flags.has_value()) {
       *receipt = owner.receipt;
       return WindowResult::REPEATED;
     }
@@ -967,8 +970,12 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       auto& handoff = *owner.handoff;
       if ((flags & DXGI_PRESENT_TEST) != 0) return handoff.base->Present(sync, flags);
       const bool retrying = handoff.HasBaseRetry();
-      if (retrying && (sync != handoff.retry_base.interval || flags != handoff.retry_base.flags)) {
+      const bool different_retry = (retrying
+          ? sync != handoff.retry_base.interval || flags != handoff.retry_base.flags
+          : owner.retry_flags.has_value() && (sync != owner.retry_interval || flags != *owner.retry_flags));
+      if (different_retry) {
         CancelPendingLocked(&owner);
+        owner.receipt = {};
         if (receipt != nullptr) *receipt = {};
         return DXGI_ERROR_INVALID_CALL;
       }
@@ -990,11 +997,16 @@ inline HRESULT Present(void* context, UINT sync, UINT flags, WindowReceiptDx12* 
       }
       owner.status.last_present_result = result;
       if (receipt != nullptr) *receipt = owner.receipt;
-      if (result != DXGI_ERROR_WAS_STILL_DRAWING) {
+      if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
+        if (handoff.setup.managed_dx11_bridge && !retrying) {
+          owner.retry_flags = flags;
+          owner.retry_interval = sync;
+        }
+      } else {
+        owner.retry_flags.reset();
         if (retrying) {
           handoff.retry_base = {};
           owner.pending = false;
-          owner.retry_flags.reset();
           ++owner.next_present_id;
         }
         owner.receipt = {};

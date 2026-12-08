@@ -341,8 +341,11 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
   fixture.readback_markers->Unmap(0, &unwritten);
 }
 
+enum class HostBaseCase { NONE, RESIZE_WHILE_QUEUED, RETRY_WHILE_REPLACEMENT_READY };
+
 template <typename Check>
-void RunResizeDuringReplacementInitialization(const Check& check, bool fail_physical = false, bool timeout_case = false, bool queued_base_case = false) {
+void RunResizeDuringReplacementInitialization(const Check& check, bool fail_physical = false, bool timeout_case = false,
+                                              HostBaseCase host_base_case = HostBaseCase::NONE) {
   namespace adapter = handoff::adapter;
   namespace backend = handoff::backend;
   using Mock = handoff::cases::Mock;
@@ -484,7 +487,7 @@ void RunResizeDuringReplacementInitialization(const Check& check, bool fail_phys
                    && physical->CanPresent(timing->presenter),
                "old Close finished and only the real retained replacement initialization is still active")) return;
 
-  if (queued_base_case) {
+  if (host_base_case != HostBaseCase::NONE) {
     // Hold only physical submission, leaving the production host worker and
     // the SDK initializer independent. The real B must be admitted first.
     auto hold_physical = physical->LockSubmission();
@@ -499,6 +502,44 @@ void RunResizeDuringReplacementInitialization(const Check& check, bool fail_phys
                      && !transition.HasBaseRetry() && !timing->presenter->CanResizeHostBaseNow()
                      && native_chain->GetLastPresentCount(&held) == S_OK && held == before,
                  "the confirmed host B is admitted and cannot yet reach real DXGI")) return;
+
+    if (host_base_case == HostBaseCase::RETRY_WHILE_REPLACEMENT_READY) {
+      constexpr UINT flags = DXGI_PRESENT_DO_NOT_WAIT;
+      constexpr sdk::Settings requested{.interpolations = 1};
+      auto* const host = timing->presenter;
+      const backend::WindowFrameDx12 retry{.source_epoch = 2, .source_sequence = 3, .color_version = 1};
+      const auto slot = host->GetCurrentBackBufferIndex();
+      if (!require(host->SetMaximumFrameLatency(1) == S_OK
+                       && adapter::Prepare(&owner, &retry, &base_receipt) == backend::WindowResult::DISABLED
+                       && adapter::Present(&owner, 0, flags, &base_receipt) == DXGI_ERROR_WAS_STILL_DRAWING
+                       && base_receipt.source_sequence == retry.source_sequence && transition.base_outputs == 1
+                       && host->GetCurrentBackBufferIndex() == slot,
+                   "capacity refusal leaves the ordinary host B in the original slot")) return;
+      hold_physical.unlock();
+      observation.release.store(true);
+      observation.release.notify_all();
+      if (!require(handoff::Await([&] {
+                     return transition.ready.load() && host->CanResizeHostBaseNow()
+                         && native_chain->GetLastPresentCount(&held) == S_OK && held == before + 1;
+                   }) && transition.result >= 0,
+                   "the replacement is ready and the previously queued host B has reached DXGI")) return;
+      if (!require(adapter::SelectBase(&owner, requested, flags) && physical->CanPresent(host)
+                       && host->GetCurrentBackBufferIndex() == slot,
+                   "a ready replacement cannot claim the writer during the ordinary host retry")) return;
+      HRESULT retry_result = DXGI_ERROR_WAS_STILL_DRAWING;
+      if (!require(handoff::Await([&] {
+                     retry_result = adapter::Present(&owner, 0, flags, &base_receipt);
+                     return retry_result != DXGI_ERROR_WAS_STILL_DRAWING;
+                   }) && retry_result == S_OK && base_receipt.source_epoch == retry.source_epoch
+                       && base_receipt.source_sequence == retry.source_sequence && transition.base_outputs == 2,
+                   "the unchanged request retires with its original source receipt")) return;
+      check(handoff::Await([&] {
+              return host->CanResizeHostBaseNow() && native_chain->GetLastPresentCount(&held) == S_OK && held == before + 2;
+            }) && !adapter::SelectBase(&owner, requested, flags) && !physical->CanPresent(host)
+                && physical->Chain() == native_chain,
+            "the original chain receives the retry exactly once before the replacement takes over");
+      return;
+    }
 
     std::atomic<HRESULT> begun{E_PENDING};
     HRESULT resized = E_PENDING;
@@ -837,7 +878,8 @@ void Run(const Check& check) {
   RunResizeDuringReplacementInitialization(check);
   RunResizeDuringReplacementInitialization(check, true);
   RunResizeDuringReplacementInitialization(check, false, true);
-  RunResizeDuringReplacementInitialization(check, false, false, true);
+  RunResizeDuringReplacementInitialization(check, false, false, HostBaseCase::RESIZE_WHILE_QUEUED);
+  RunResizeDuringReplacementInitialization(check, false, false, HostBaseCase::RETRY_WHILE_REPLACEMENT_READY);
   Fixture fixture;
   handoff::Fixture::active = &fixture;
   const DXGI_SWAP_CHAIN_DESC1 description{
