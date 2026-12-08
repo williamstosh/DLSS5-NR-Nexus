@@ -55,6 +55,10 @@ inline void RunGamePacing() {
         "VFG anchors to SyncQPC only for the same nonzero B ordinal and refresh");
 
   constexpr vfg::Clock::time_point arrival{1s};
+  Check(!vfg::InPhysicalPresentInterval(arrival + 30ms, arrival + 38ms, arrival + 39ms)
+            && vfg::InPhysicalPresentInterval(arrival + 38100us, arrival + 38ms, arrival + 39ms)
+            && !vfg::InPhysicalPresentInterval(arrival + 40ms, arrival + 38ms, arrival + 39ms),
+        "VFG rejects a refresh between preparation and the actual DXGI Present call");
   constexpr auto anchor = arrival - 25ms;
   constexpr auto refresh = 3999us;
   constexpr vfg::GamePacing pacing(arrival, anchor, 25ms, refresh, 3, true);

@@ -15,6 +15,11 @@ constexpr bool MatchesPresentRefresh(uint32_t ordinal, uint32_t present_count,
   return ordinal != 0 && present_count == ordinal && present_refresh != 0 && present_refresh == clock_refresh;
 }
 
+constexpr bool InPhysicalPresentInterval(Clock::time_point scanned, Clock::time_point called,
+                                         Clock::time_point sampled) noexcept {
+  return called != Clock::time_point{} && scanned >= called && scanned <= sampled;
+}
+
 class GamePacing {
  public:
   constexpr GamePacing(Clock::time_point arrival, Clock::time_point base_anchor, Clock::duration source_period,

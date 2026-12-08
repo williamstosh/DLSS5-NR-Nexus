@@ -276,6 +276,7 @@ class Window {
     uint64_t last_read = 0;
     uint32_t next_phase = 0;
     Clock::time_point last_generated;
+    Clock::time_point last_i_call_begin;
     bool interpolation_closed = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     uint64_t arrival_qpc = 0, base_prepared_qpc = 0, previous_phase_scanned_qpc = 0;
@@ -871,7 +872,7 @@ inline Clock::time_point Window::PhysicalScanTime(
   const auto elapsed = std::chrono::duration<double>(
       static_cast<double>(qpc.QuadPart - stats.SyncQPCTime.QuadPart) / static_cast<double>(frequency.QuadPart));
   const auto scanned = sampled - std::chrono::duration_cast<Clock::duration>(elapsed);
-  if (scanned < submit_begin || scanned > sampled) return {};
+  if (!InPhysicalPresentInterval(scanned, submit_begin, sampled)) return {};
   if (observed_qpc != nullptr) *observed_qpc = static_cast<uint64_t>(stats.SyncQPCTime.QuadPart);
   return scanned;
 }
@@ -1089,6 +1090,7 @@ inline HRESULT Window::PresentPhysical(
   const bool tracing = trace::Enabled();
   const auto begin = (tracing ? trace::Qpc() : 0);
 #endif
+  const auto i_call_begin = (phase != 0 ? Clock::now() : Clock::time_point{});
   const auto result = chain_->Present(sync, flags);
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto end = (tracing ? trace::Qpc() : 0);
@@ -1096,6 +1098,7 @@ inline HRESULT Window::PresentPhysical(
   if (phase == 0 && result != DXGI_ERROR_WAS_STILL_DRAWING) {
     CloseInterpolation(pending, result == S_OK ? InterpolationEnd::BASE_PRESENTED : InterpolationEnd::BASE_FAILED);
   }
+  if (phase != 0 && result == S_OK) pending.last_i_call_begin = i_call_begin;
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (tracing) {
     UINT ordinal = 0;
@@ -1213,7 +1216,6 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
   };
   std::optional<GamePacing> game_pacing;
   Clock::time_point base_target{};
-  Clock::time_point last_i_submit_begin{};
   if (!pending.interpolation_closed && pending.batch != nullptr) {
     auto& batch = *pending.batch;
     const auto multiplier = batch.multiplier;
@@ -1311,7 +1313,6 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         }
         break;
       }
-      last_i_submit_begin = submission_begin;
       last_generated = Clock::now();
       ++generated_presents_;
       ++counters_.generated_callbacks;
@@ -1355,7 +1356,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     // Only the B flip itself needs to wait for its pacing target.
     const auto wait_begin = Clock::now();
     if (!pending.batch->media && sync == 0 && (flags & DXGI_PRESENT_ALLOW_TEARING) != 0
-        && last_i_submit_begin != Clock::time_point{}) {
+        && pending.last_i_call_begin != Clock::time_point{}) {
       const auto probe_time = game_pacing->BaseFeedbackTime(pending.last_generated);
       UINT last_i = 0;
       if (probe_time < base_target && Clock::now() < base_target && chain_->GetLastPresentCount(&last_i) == S_OK) {
@@ -1363,7 +1364,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         // Only real same-chain display feedback can release the extra slot.
         // Preserve the bounded pacing target when stats are missing or stale.
         uint64_t scanned_qpc = 0;
-        if (PhysicalScanTime(last_i, last_i_submit_begin, &scanned_qpc) != Clock::time_point{}) {
+        if (PhysicalScanTime(last_i, pending.last_i_call_begin, &scanned_qpc) != Clock::time_point{}) {
           base_target = std::min(base_target, Clock::now());
 #if defined(NR_NEXUS_DEV_CONTROL)
           pending.previous_phase_scanned_qpc = scanned_qpc;
