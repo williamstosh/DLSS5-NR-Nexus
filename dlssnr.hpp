@@ -31241,6 +31241,33 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
       line << " queued_outputs=" << facts.sdk_frames_queued << " not_displayed_measurement=1]";
     }
   }
+  if (independent_dxgi_backend.load(std::memory_order_relaxed) == kNvidiaVfgEngine
+      && RequestedIndependentFgEnabled()) {
+    const PresentStream* current = nullptr;
+    for (const auto& [_, stream] : present_streams) {
+      if (stream.temporal_fg_ui.installed_engine == ui::independent_fg_panel::Engine::NVIDIA_VFG
+          && (current == nullptr || stream.application_time_ns > current->application_time_ns)) {
+        current = &stream;
+      }
+    }
+    if (current == nullptr) {
+      line << " independent_vfg[window=unconfirmed]";
+    } else {
+      line << " independent_vfg[window=installed owns_output=" << current->temporal_fg_owner;
+      if (const auto& status = current->temporal_vfg_status) {
+        line << " generation=" << status->generation << " availability=" << static_cast<unsigned>(status->availability)
+             << " runtime_result=" << status->runtime_result;
+        if (current->temporal_fg_status.has_value()) {
+          line << " preparation=" << static_cast<unsigned>(*current->temporal_fg_status);
+        }
+        line << " model=" << status->model << " multiplier=" << status->multiplier
+             << " color_read=" << current->temporal_fg_ui.first_color_read_submitted
+             << " pair_scheduled=" << current->temporal_fg_ui.generation_scheduled
+             << " accepted_generated=" << status->generated_presents;
+      }
+      line << ']';
+    }
+  }
   if (EffectiveNativeDlaaEnabled()) {
     const auto current = std::ranges::max_element(present_streams, {},
         [](const auto& entry) { return entry.second.dlaa.owner_attempt; });

@@ -26,6 +26,7 @@
 
 #include "../brand.h"
 #include "../temporal_fg_api.hpp"
+#include "dev_xefg_stage_timing.hpp"
 #include "fg_ui_composition_dx12.hpp"
 #include "vfg_generator_dx12.hpp"
 #include "vfg_scrgb_codec_dx12.hpp"
@@ -115,6 +116,9 @@ struct Batch {
   std::atomic_uint32_t ready_phases{0};
   std::atomic_uint32_t duplicate_phases{0};
   std::array<uint64_t, vfg::MAX_OUTPUT_SLOTS> ready_values{};
+#if defined(NR_NEXUS_DEV_CONTROL)
+  std::array<uint64_t, vfg::MAX_OUTPUT_SLOTS> ready_qpc{};
+#endif
   // Written and read only by the presenting owner.
   uint64_t display_read_done = 0;
 
@@ -213,6 +217,8 @@ class Window {
   HRESULT CopyToBackbuffer(ID3D12Resource* texture, D3D12_RESOURCE_STATES state,
                            const SharedImage* image, ID3D12Resource* ui, bool nonblocking,
                            uint32_t* destination_index, uint64_t* last_read) noexcept;
+  HRESULT PresentPhysical(const Pending& pending, UINT sync, UINT flags, uint32_t phase,
+                          uint32_t buffer_index, uint64_t copy_value) noexcept;
 
   ReadSettings settings_ = nullptr;
   Settings current_settings_;
@@ -355,6 +361,9 @@ inline void RunGeneratorWorker(Worker& worker) {
               const auto output = generator->OutputSlot(result.output_slot);
               images->outputs[phase - 1] = {.buffer = output.resource, .footprint = output.footprint};
               batch.ready_values[phase - 1] = result.ready_value;
+#if defined(NR_NEXUS_DEV_CONTROL)
+              if (xefg_stage_timing::Enabled()) batch.ready_qpc[phase - 1] = xefg_stage_timing::Qpc();
+#endif
               std::unique_lock publish(worker.mutex);
               batch.ready_phases.fetch_or(1u << phase, std::memory_order_release);
               worker.wake.notify_all();
@@ -849,6 +858,45 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
   return result;
 }
 
+inline HRESULT Window::PresentPhysical(
+    [[maybe_unused]] const Pending& pending, UINT sync, UINT flags, [[maybe_unused]] uint32_t phase,
+    [[maybe_unused]] uint32_t buffer_index, [[maybe_unused]] uint64_t copy_value) noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  namespace trace = xefg_stage_timing;
+  if (trace::Enabled()) {
+    const auto begin = trace::Qpc();
+    const auto result = chain_->Present(sync, flags);
+    const auto end = trace::Qpc();
+    UINT ordinal = 0;
+    if (result == S_OK && FAILED(chain_->GetLastPresentCount(&ordinal))) ordinal = 0;
+    const auto* batch = pending.batch.get();
+    const bool generated = phase != 0 && batch != nullptr && history_.has_value();
+    TraceLoggingWrite(
+        trace::Provider(), "StandaloneVfgDx12Present", TraceLoggingLevel(5),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_.Get()), "PhysicalSwapChain"),
+        TraceLoggingUInt64(generation_, "WindowGeneration"),
+        TraceLoggingUInt64(pending.source.epoch, "SourceEpoch"),
+        TraceLoggingUInt64(pending.source.sequence, "SourceSequence"),
+        TraceLoggingUInt64(pending.source.color_version, "ColorVersion"),
+        TraceLoggingUInt64(generated ? history_->sequence : 0, "ReferenceSequence"),
+        TraceLoggingUInt32(phase, "Phase"),
+        TraceLoggingUInt32(batch != nullptr ? batch->multiplier : current_settings_.multiplier, "Multiplier"),
+        TraceLoggingUInt32(buffer_index, "PhysicalBufferIndex"),
+        TraceLoggingUInt32(ordinal, "PresentOrdinal"),
+        TraceLoggingUInt32(sync, "SyncInterval"),
+        TraceLoggingUInt32(flags, "PresentFlags"),
+        TraceLoggingInt32(result, "HResult"),
+        TraceLoggingUInt64(begin, "PresentBeginQpc"),
+        TraceLoggingUInt64(end, "PresentEndQpc"),
+        TraceLoggingUInt64(generated ? batch->ready_qpc[phase - 1] : 0, "ImageReadyQpc"),
+        TraceLoggingUInt64(reinterpret_cast<uintptr_t>(worker_->d3d_done.Get()), "CopyFence"),
+        TraceLoggingUInt64(copy_value, "CopyFenceValue"));
+    return result;
+  }
+#endif
+  return chain_->Present(sync, flags);
+}
+
 inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt) noexcept {
   if ((flags & DXGI_PRESENT_TEST) != 0) return chain_->Present(sync, flags);
   if (!pending_.has_value() || pending_->base == nullptr || receipt == nullptr) return DXGI_ERROR_INVALID_CALL;
@@ -943,7 +991,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
                                          gui, true, &destination_index, &read_done);
       if (copy != S_OK) break;
       batch.display_read_done = read_done;
-      if (chain_->Present(sync > 0 ? 1u : 0u, generated_flags) != S_OK) break;
+      if (PresentPhysical(pending, sync > 0 ? 1u : 0u, generated_flags, phase, destination_index, read_done) != S_OK) break;
       last_generated = Clock::now();
       ++generated_presents_;
       ++counters_.generated_callbacks;
@@ -975,7 +1023,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     pending.copied_to = destination;
   }
   publish_read();
-  const auto result = chain_->Present(sync, flags);
+  const auto result = PresentPhysical(pending, sync, flags, 0, current, pending.last_read);
   counters_.last_present_result = result;
   if (result == S_OK) {
     ++counters_.accepted_app_presents;
