@@ -195,14 +195,11 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
     return S_OK;
   }
 
-  // Call serially on the generation worker. The caller holds all three buffers
-  // in COMMON after their producers finish and preserves the lease through return.
-  [[nodiscard]] HRESULT Compare(ID3D12Resource* previous, ID3D12Resource* current, ID3D12Resource* generated,
-                                bool* duplicate_endpoint) noexcept {
-    if (duplicate_endpoint == nullptr) return E_POINTER;
-    *duplicate_endpoint = false;
+  // Call serially on the generation worker. All three producers must have
+  // completed, with the buffers in COMMON. Keep them read-only until retirement.
+  [[nodiscard]] HRESULT Begin(ID3D12Resource* previous, ID3D12Resource* current, ID3D12Resource* generated) noexcept {
     auto& state = state_;
-    if (state.device == nullptr || state.fence_value == UINT64_MAX - 1) return E_UNEXPECTED;
+    if (state.device == nullptr || state.pending || state.fence_value == UINT64_MAX - 1) return E_UNEXPECTED;
     for (auto* source : {previous, current, generated}) {
       if (source == nullptr) return E_INVALIDARG;
       const auto desc = source->GetDesc();
@@ -223,7 +220,8 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
       commands->ResourceBarrier(1, &barrier);
     };
     transition_flags(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    // Read-only buffer SRVs promote from COMMON and decay at completion of this batch.
+    // Buffer SRVs promote from COMMON and decay at batch completion. These
+    // reads can overlap the CUDA stream reading the same immutable endpoints.
     commands->SetComputeRootSignature(state.root.Get());
     commands->SetComputeRootShaderResourceView(1, previous->GetGPUVirtualAddress());
     commands->SetComputeRootShaderResourceView(2, current->GetGPUVirtualAddress());
@@ -250,6 +248,15 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
       if (const auto removed = state.device->GetDeviceRemovedReason(); FAILED(removed)) return removed;
       Sleep(1);
     }
+    state.pending = true;
+    return S_OK;
+  }
+
+  // Wait for the reads to retire, even if their result will be discarded.
+  [[nodiscard]] HRESULT Retire() noexcept {
+    auto& state = state_;
+    if (!state.pending) return S_OK;
+    const auto value = state.fence_value;
     if (state.fence->GetCompletedValue() < value) {
       // A null event waits on this worker. If registration fails, keep polling
       // the real fence instead of returning while the inputs are in use.
@@ -257,17 +264,29 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
     }
     uint64_t completed = 0;
     while ((completed = state.fence->GetCompletedValue()) < value) {
-      if (const auto removed = state.device->GetDeviceRemovedReason(); FAILED(removed)) return removed;
+      if (const auto removed = state.device->GetDeviceRemovedReason(); FAILED(removed)) {
+        state.pending = false;
+        return removed;
+      }
       Sleep(1);
     }
+    state.pending = false;
     if (completed == UINT64_MAX) {
       const auto removed = state.device->GetDeviceRemovedReason();
       return (FAILED(removed) ? removed : DXGI_ERROR_DEVICE_REMOVED);
     }
+    return S_OK;
+  }
 
+  [[nodiscard]] HRESULT Finish(bool* duplicate_endpoint) noexcept {
+    if (duplicate_endpoint == nullptr) return E_POINTER;
+    *duplicate_endpoint = false;
+    auto& state = state_;
+    if (!state.pending) return E_UNEXPECTED;
+    if (const auto hr = Retire(); FAILED(hr)) return hr;
     void* mapped = nullptr;
     const D3D12_RANGE reads{0, sizeof(uint32_t)};
-    hr = state.readback->Map(0, &reads, &mapped);
+    const auto hr = state.readback->Map(0, &reads, &mapped);
     if (FAILED(hr)) return hr;
     uint32_t differences = 0;
     std::memcpy(&differences, mapped, sizeof(differences));
@@ -276,6 +295,14 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
     // Zero means both endpoints equal I. Three means neither does.
     *duplicate_endpoint = differences == 1 || differences == 2;
     return S_OK;
+  }
+
+  [[nodiscard]] HRESULT Compare(ID3D12Resource* previous, ID3D12Resource* current, ID3D12Resource* generated,
+                                bool* duplicate_endpoint) noexcept {
+    if (duplicate_endpoint == nullptr) return E_POINTER;
+    *duplicate_endpoint = false;
+    if (const auto hr = Begin(previous, current, generated); FAILED(hr)) return hr;
+    return Finish(duplicate_endpoint);
   }
 
  private:
@@ -295,6 +322,7 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
     uint32_t rgb_mask = 0;
     uint64_t visible_bytes = 0;
     uint64_t fence_value = 0;
+    bool pending = false;
   };
 
   State state_;

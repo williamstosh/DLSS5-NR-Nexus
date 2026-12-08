@@ -13,17 +13,24 @@
 
 int main(int argc, char** argv) {
   try {
-    const bool pacing_only = argc == 2 && std::string_view(argv[1]) == "--pacing-only";
-    if (argc != 1 && !pacing_only) {
-      std::cerr << "Usage: standalone_vfg_window_tests [--pacing-only]\n";
+    const auto mode = (argc == 2 ? std::string_view(argv[1]) : std::string_view{});
+    const bool pacing_only = mode == "--pacing-only";
+    const bool endpoints_only = mode == "--endpoints-only";
+    if (argc != 1 && !pacing_only && !endpoints_only) {
+      std::cerr << "Usage: standalone_vfg_window_tests [--pacing-only | --endpoints-only]\n";
       return 2;
     }
-    standalone_vfg_window_cases::RunGamePacing();
+    if (!endpoints_only) standalone_vfg_window_cases::RunGamePacing();
     if (pacing_only) {
       std::cout << "PASS standalone NVIDIA VFG game pacing evidence=CPU\n";
       return 0;
     }
     d3d12_test::Gpu gpu;
+    if (endpoints_only) {
+      standalone_vfg_window_cases::RunEndpointComparison(&gpu);
+      std::cout << "PASS standalone NVIDIA VFG endpoint comparison evidence=WARP\n";
+      return 0;
+    }
     const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> window(
         CreateWindowExW(0, L"STATIC", L"NVIDIA VFG fixture", WS_OVERLAPPEDWINDOW,
                         CW_USEDEFAULT, CW_USEDEFAULT, 160, 120, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr),

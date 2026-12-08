@@ -69,6 +69,21 @@ struct SlotView {
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
 };
 
+struct PhaseSubmission {
+  Error error;
+  uint32_t phase = 0;
+  uint32_t output_slot = 0;
+  // The CUDA stream has accepted this signal. The phase is still in flight.
+  uint64_t submitted_value = 0;
+
+  explicit operator bool() const noexcept { return error.Ok() && submitted_value != 0; }
+
+  [[nodiscard]] bool Matches(const PhaseSubmission& other) const noexcept {
+    return other && submitted_value == other.submitted_value
+           && phase == other.phase && output_slot == other.output_slot;
+  }
+};
+
 struct PhaseResult {
   Error error;
   uint32_t output_slot = 0;
@@ -643,21 +658,21 @@ class Generator {
     return failure_;
   }
 
-  [[nodiscard]] PhaseResult GeneratePhase(uint32_t phase) noexcept {
-    return GeneratePhase(phase, phase - 1);
+  [[nodiscard]] PhaseSubmission SubmitPhase(uint32_t phase) noexcept {
+    return SubmitPhase(phase, phase - 1);
   }
 
-  // A successful receipt permits a D3D queue Wait on the already-completed
-  // output value. A fence advance alone never permits a physical read.
-  [[nodiscard]] PhaseResult GeneratePhase(uint32_t phase, uint32_t output_slot) noexcept {
+  // An endpoint check may be in flight for a different output slot. The next
+  // CUDA submission may rebind the SDK only after the previous Run retires.
+  [[nodiscard]] PhaseSubmission SubmitPhase(uint32_t phase, uint32_t output_slot) noexcept {
     using namespace internal;
-    if (!resources_ || GetCurrentThreadId() != worker_ || multiplier_ == 0) {
-      return {.error = {Status::INVALID_STATE, "GeneratePhase"}};
+    if (!resources_ || GetCurrentThreadId() != worker_ || multiplier_ == 0 || pending_cuda_phase_) {
+      return {.error = {Status::INVALID_STATE, "SubmitPhase"}};
     }
     if (!failure_.Ok()) return {.error = failure_};
     if (phase <= last_phase_ || phase >= multiplier_ || output_slot >= MAX_OUTPUT_SLOTS
         || (used_outputs_ & (1u << output_slot)) != 0) {
-      return {.error = {Status::INVALID_ARGUMENT, "GeneratePhase"}};
+      return {.error = {Status::INVALID_ARGUMENT, "SubmitPhase"}};
     }
     if (next_output_value_ == REMOVED_FENCE_VALUE) return {.error = {Status::INVALID_STATE, "OutputFence value"}};
 
@@ -697,11 +712,34 @@ class Generator {
       return {};
     };
     failure_ = submit();
-    const auto drained = resources.Drain();
-    if (failure_.Ok() && !drained.Ok()) {
-      failure_ = drained;
-    }
     if (!failure_.Ok()) return {.error = failure_};
+
+    last_phase_ = phase;
+    used_outputs_ |= 1u << output_slot;
+    pending_cuda_phase_ = {.phase = phase, .output_slot = output_slot, .submitted_value = output_value};
+    return pending_cuda_phase_;
+  }
+
+  // Observe the completed CUDA producer before issuing any D3D reads. This
+  // leaves the CUDA effect free for the next phase while COMPUTE checks this one.
+  [[nodiscard]] Error BeginEndpointCheck(const PhaseSubmission& submission) noexcept {
+    using namespace internal;
+    if (!resources_ || GetCurrentThreadId() != worker_ || pending_endpoint_phase_
+        || !pending_cuda_phase_.Matches(submission)) {
+      return {Status::INVALID_STATE, "BeginEndpointCheck"};
+    }
+    if (!failure_.Ok()) return failure_;
+    auto& resources = *resources_;
+    {
+      CurrentContext context(resources.cuda, resources.context);
+      if (context.status != 0) {
+        failure_ = {Status::CUDA_FAILED, "cuCtxPushCurrent_v2", context.status};
+        return failure_;
+      }
+      failure_ = resources.Drain();
+      if (!failure_.Ok()) return failure_;
+    }
+    const auto output_value = submission.submitted_value;
     auto completed = resources.output_fence->GetCompletedValue();
     if (completed < output_value) {
       // CUDA stream retirement can precede propagation of the D3D12 value.
@@ -709,45 +747,78 @@ class Generator {
       const auto observed = resources.output_fence->SetEventOnCompletion(output_value, nullptr);
       if (FAILED(observed)) {
         failure_ = {Status::OUTPUT_NOT_READY, "OutputFence", observed};
-        return {.error = failure_};
+        return failure_;
       }
       completed = resources.output_fence->GetCompletedValue();
     }
     if (completed == REMOVED_FENCE_VALUE) {
       failure_ = {Status::DEVICE_REMOVED, "OutputFence", resources.device->GetDeviceRemovedReason()};
-      return {.error = failure_};
+      return failure_;
     }
     if (completed < output_value) {
       failure_ = {Status::OUTPUT_NOT_READY, "OutputFence"};
-      return {.error = failure_};
+      return failure_;
     }
-    bool duplicate_endpoint = false;
-    // An SDK cut fallback can return either endpoint, depending on the phase.
-    // Certify distinct visible color before publishing that phase to the presenter.
-    if (const auto compared = resources.endpoints.Compare(resources.inputs[previous_slot_].buffer.Get(),
-             resources.inputs[current_slot_].buffer.Get(), output.buffer.Get(), &duplicate_endpoint);
-        FAILED(compared)) {
-      failure_ = {Status::D3D12_FAILED, "VFG endpoint comparison", compared};
-      return {.error = failure_};
+    if (const auto hr = resources.endpoints.Begin(resources.inputs[previous_slot_].buffer.Get(),
+            resources.inputs[current_slot_].buffer.Get(), resources.outputs[submission.output_slot].buffer.Get());
+        FAILED(hr)) {
+      failure_ = {Status::D3D12_FAILED, "Begin VFG endpoint comparison", hr};
+      return failure_;
     }
-    last_phase_ = phase;
-    used_outputs_ |= 1u << output_slot;
-    return {.output_slot = output_slot, .ready_value = output_value, .duplicate_endpoint = duplicate_endpoint};
+    pending_endpoint_phase_ = submission;
+    pending_cuda_phase_ = {};
+    return {};
   }
 
-  // A successful return retires the CUDA read lease for the entire pair.
-  // With an uncertain drain, keep the generation until worker teardown.
+  // The SDK can return an endpoint on a cut. Only the completed comparison
+  // can certify this output. A later phase's submit failure leaves this check valid.
+  [[nodiscard]] PhaseResult FinishEndpointCheck(const PhaseSubmission& submission) noexcept {
+    if (!resources_ || GetCurrentThreadId() != worker_ || !pending_endpoint_phase_.Matches(submission)) {
+      return {.error = {Status::INVALID_STATE, "FinishEndpointCheck"}};
+    }
+    bool duplicate_endpoint = false;
+    const auto hr = resources_->endpoints.Finish(&duplicate_endpoint);
+    pending_endpoint_phase_ = {};
+    if (FAILED(hr)) {
+      const Error error{Status::D3D12_FAILED, "Finish VFG endpoint comparison", hr};
+      if (failure_.Ok()) {
+        failure_ = error;
+      }
+      return {.error = error};
+    }
+    return {.output_slot = submission.output_slot,
+            .ready_value = submission.submitted_value,
+            .duplicate_endpoint = duplicate_endpoint};
+  }
+
+  [[nodiscard]] PhaseResult GeneratePhase(uint32_t phase) noexcept {
+    return GeneratePhase(phase, phase - 1);
+  }
+
+  [[nodiscard]] PhaseResult GeneratePhase(uint32_t phase, uint32_t output_slot) noexcept {
+    const auto submission = SubmitPhase(phase, output_slot);
+    if (!submission) return {.error = submission.error};
+    if (const auto error = BeginEndpointCheck(submission); !error.Ok()) return {.error = error};
+    return FinishEndpointCheck(submission);
+  }
+
+  // A successful return retires both CUDA and endpoint reads for this pair.
+  // The window owns any outstanding display reads.
   [[nodiscard]] Error EndPair() noexcept {
     if (!resources_ || GetCurrentThreadId() != worker_) return {Status::INVALID_STATE, "EndPair"};
     auto& resources = *resources_;
+    const auto endpoint_retired = resources.endpoints.Retire();
+    pending_endpoint_phase_ = {};
     if (resources.stream_pending) {
       internal::CurrentContext context(resources.cuda, resources.context);
       if (context.status != 0) return {Status::CUDA_FAILED, "cuCtxPushCurrent_v2", context.status};
       if (auto result = resources.Drain(); !result.Ok()) return result;
     }
+    pending_cuda_phase_ = {};
     multiplier_ = 0;
     last_phase_ = 0;
     used_outputs_ = 0;
+    if (FAILED(endpoint_retired)) return {Status::DEVICE_REMOVED, "Retire VFG endpoint comparison", endpoint_retired};
     return {};
   }
 
@@ -757,6 +828,8 @@ class Generator {
     if (!resources_) return {};
     if (GetCurrentThreadId() != worker_) return {Status::INVALID_STATE, "Close"};
     auto& resources = *resources_;
+    // Retire returns after queue completion or device removal.
+    (void)resources.endpoints.Retire();
     if (resources.context != nullptr) {
       const bool device_removed = FAILED(resources.device->GetDeviceRemovedReason());
       {
@@ -803,6 +876,8 @@ class Generator {
   std::unique_ptr<internal::Resources> resources_;
   DWORD worker_ = GetCurrentThreadId();
   Error failure_{};
+  PhaseSubmission pending_cuda_phase_{};
+  PhaseSubmission pending_endpoint_phase_{};
   uint64_t next_output_value_ = 1;
   uint32_t multiplier_ = 0;
   uint32_t previous_slot_ = 0, current_slot_ = 0;

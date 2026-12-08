@@ -16,8 +16,11 @@ class GamePacing {
       : spacing_(synchronized ? std::max(source_period / multiplier, refresh_period) : source_period / multiplier),
         minimum_spacing_(refresh_period > Clock::duration::zero() ? std::min(refresh_period, spacing_) : spacing_),
         first_target_(std::max(arrival, base_anchor + spacing_)),
-        nominal_base_(arrival + spacing_ * (multiplier - 1)),
-        base_limit_(arrival + source_period) {}
+        nominal_base_(std::min(arrival + source_period, arrival + spacing_ * (multiplier - 1))),
+        source_limit_(arrival + source_period),
+        // Unsynchronized Present can use the tail of the source period for
+        // a ready phase. Its base slot is reserved after that phase instead.
+        phase_deadline_(source_limit_ - (synchronized ? minimum_spacing_ : Clock::duration::zero())) {}
 
   [[nodiscard]] constexpr bool Valid() const noexcept {
     return spacing_ > Clock::duration::zero() && first_target_ < PhaseDeadline();
@@ -33,14 +36,26 @@ class GamePacing {
   }
 
   [[nodiscard]] constexpr Clock::time_point PhaseDeadline() const noexcept {
-    return base_limit_ - minimum_spacing_;
+    return phase_deadline_;
   }
 
   [[nodiscard]] constexpr Clock::time_point BaseTarget(Clock::time_point last_generated) const noexcept {
-    // Keep one pacing slot for B. Use the extra time only for a phase that
-    // was accepted, with at most one source period between arrival and B.
+    // Keep one pacing slot for B once an I is actually accepted. The last
+    // unsynchronized phase can move B by at most one slot past the source period.
     const auto nominal = std::min(nominal_base_, last_generated + spacing_);
-    return std::min(base_limit_, std::max(nominal, last_generated + minimum_spacing_));
+    return std::min(phase_deadline_ + minimum_spacing_, std::max(nominal, last_generated + minimum_spacing_));
+  }
+
+  [[nodiscard]] constexpr Clock::duration UnusedLatePhaseWait(Clock::time_point begin, Clock::time_point end) const noexcept {
+    const auto started = std::max(begin, source_limit_ - minimum_spacing_);
+    const auto finished = std::min(end, phase_deadline_);
+    return std::max(Clock::duration::zero(), finished - started);
+  }
+
+  [[nodiscard]] constexpr Clock::duration LateBaseWait(Clock::time_point begin, Clock::time_point end) const noexcept {
+    const auto started = std::max(begin, source_limit_);
+    const auto finished = std::min(end, phase_deadline_ + minimum_spacing_);
+    return std::max(Clock::duration::zero(), finished - started);
   }
 
  private:
@@ -48,7 +63,8 @@ class GamePacing {
   Clock::duration minimum_spacing_;
   Clock::time_point first_target_;
   Clock::time_point nominal_base_;
-  Clock::time_point base_limit_;
+  Clock::time_point source_limit_;
+  Clock::time_point phase_deadline_;
 };
 
 }  // namespace renodx::addons::dlss5::temporal_backend::standalone_vfg

@@ -84,6 +84,18 @@ inline void RunGamePacing() {
             && output_120hz.BaseTarget(first_accepted) <= arrival + 26ms,
         "VFG 120 Hz reserves the following refresh for B when I2 has no slot");
 
+  constexpr auto unsynced_limit = arrival + 26ms;
+  constexpr vfg::GamePacing unsynced_120hz(arrival, arrival - 26ms, 26ms, refresh_120hz, 3, false);
+  constexpr auto unsynced_second = unsynced_120hz.Earliest(1, first_accepted);
+  constexpr auto unsynced_base = unsynced_120hz.BaseTarget(unsynced_second);
+  Check(unsynced_120hz.Valid() && unsynced_120hz.Earliest(0, {}) <= first_accepted
+            && unsynced_120hz.PhaseDeadline() == unsynced_limit
+            && unsynced_second == first_accepted + refresh_120hz && unsynced_second < unsynced_limit,
+        "VFG sync-zero fits both I1 at 17 ms and I2 at 25.333 ms at 120 Hz");
+  Check(unsynced_base == unsynced_second + refresh_120hz
+            && unsynced_base > unsynced_limit && unsynced_base <= unsynced_limit + refresh_120hz,
+        "VFG sync-zero gives B the next slot within one refresh beyond the source period");
+
   constexpr auto late_ready = arrival + 225ms;
   constexpr auto legacy_late_deadline = arrival + (300ms / 3) * 2;
   constexpr vfg::GamePacing late_120hz(arrival, arrival - 300ms, 300ms, refresh_120hz, 3, false);
@@ -91,22 +103,42 @@ inline void RunGamePacing() {
             && late_ready < late_120hz.PhaseDeadline() && late_120hz.BaseTarget(late_ready) == late_ready + refresh_120hz,
         "VFG 120 Hz admits I1 past the old two-thirds cutoff with a slot for B");
   constexpr vfg::GamePacing late_unknown_refresh(arrival, arrival - 300ms, 300ms, {}, 3, false);
-  Check(late_unknown_refresh.PhaseDeadline() == legacy_late_deadline && late_ready >= late_unknown_refresh.PhaseDeadline(),
-        "VFG can reject a late I1 when no output refresh interval is available");
+  Check(late_unknown_refresh.Valid() && late_unknown_refresh.Earliest(0, {}) <= late_ready
+            && late_unknown_refresh.PhaseDeadline() == arrival + 300ms && late_ready < late_unknown_refresh.PhaseDeadline()
+            && late_unknown_refresh.BaseTarget(late_ready) == late_ready + 100ms,
+        "VFG sync-zero admits I1 after the old two-thirds cutoff without refresh data");
 
   constexpr vfg::GamePacing fast_unsynced(arrival, arrival - 6ms, 6ms, refresh_120hz, 3, false);
   Check(fast_unsynced.Valid() && fast_unsynced.Earliest(1, {}) == arrival + 2ms
             && fast_unsynced.Earliest(1, arrival + 1ms) == arrival + 3ms
-            && fast_unsynced.PhaseDeadline() == arrival + 4ms
-            && fast_unsynced.BaseTarget(arrival + 3ms) == arrival + 5ms,
+            && fast_unsynced.PhaseDeadline() == arrival + 6ms
+            && fast_unsynced.BaseTarget(arrival + 3ms) == arrival + 5ms
+            && fast_unsynced.BaseTarget(arrival + 5ms) == arrival + 7ms,
         "VFG sync-zero keeps T/M pacing when the source already exceeds the nominal refresh rate");
 
-  constexpr auto nominal = std::chrono::duration_cast<vfg::Clock::duration>(25ms) / 3;
-  constexpr vfg::GamePacing unknown_output(arrival, anchor, 25ms, {}, 3, false);
-  Check(unknown_output.PhaseDeadline() == arrival + 25ms - nominal
-            && unknown_output.Earliest(1, first_accepted) == first_accepted + nominal
-            && unknown_output.Earliest(1, first_accepted) >= unknown_output.PhaseDeadline(),
-        "VFG uses the source cadence when no refresh interval is known");
+  constexpr auto unknown_limit = arrival + 24ms;
+  constexpr vfg::GamePacing unknown_output(arrival, arrival - 24ms, 24ms, {}, 3, false);
+  constexpr auto unknown_second = unknown_output.Earliest(1, first_accepted);
+  constexpr auto unknown_base = unknown_output.BaseTarget(first_accepted);
+  Check(unknown_output.Valid() && unknown_output.Earliest(0, {}) <= first_accepted
+            && first_accepted < unknown_output.PhaseDeadline() && unknown_output.PhaseDeadline() == unknown_limit
+            && unknown_second == arrival + 25ms && unknown_second >= unknown_limit && unknown_base == unknown_second,
+        "VFG sync-zero with unknown refresh admits I1 at 17 ms and reserves the next slot for B");
+  Check(unknown_output.Earliest(1, arrival + 16ms) == unknown_limit
+            && unknown_output.BaseTarget(unknown_limit - 1us) == unknown_limit + 8ms - 1us,
+        "VFG sync-zero excludes I at the source deadline and caps the latest B to one nominal slot");
+
+  Check(unknown_output.UnusedLatePhaseWait(arrival, arrival + 16ms) == 0ms
+            && unknown_output.UnusedLatePhaseWait(arrival + 15ms, arrival + 20ms) == 4ms
+            && unknown_output.UnusedLatePhaseWait(arrival + 15ms, unknown_limit + 3ms) == 8ms,
+        "VFG unused phase wait counts only the final source slot and clips a late wake to the phase deadline");
+  Check(unknown_output.LateBaseWait(arrival, unknown_limit) == 0ms
+            && unknown_output.LateBaseWait(first_accepted, unknown_base) == 1ms
+            && unknown_output.LateBaseWait(unknown_limit + 2ms, unknown_limit + 10ms) == 6ms,
+        "VFG base wait counts only the extra time within the reserved slot before the first B attempt");
+  Check(output_120hz.UnusedLatePhaseWait(arrival, unsynced_limit + refresh_120hz) == 0ms
+            && output_120hz.LateBaseWait(arrival, unsynced_limit + refresh_120hz) == 0ms,
+        "VFG synchronized pacing has no late phase or base wait budget");
 }
 
 template <typename PixelType>
@@ -450,9 +482,9 @@ inline void RunLateFirstPhase(Case* test, IDXGISwapChain4* frontend, bool retry_
     CheckPresent(*test, 1, DXGI_ERROR_WAS_STILL_DRAWING, generated_pixels, "VFG physical I1 returns busy once");
   }
   CheckPresent(*test, accepted_phase, S_OK, generated_pixels,
-               "VFG admits a completed phase that still fits before the base deadline");
+               "VFG presents the late I1 before B");
   CheckPresent(*test, accepted_phase + 1, S_OK, Pixels(WIDTH, BASE_B), "late VFG phase preserves the base");
-  Check(test->present_count == accepted_phase + 2, "unfinished phases cannot hold the base beyond its deadline");
+  Check(test->present_count == accepted_phase + 2, "VFG skips the unpublished I2");
   if (retry_generated) {
     Check(test->presents[1].before == test->presents[2].before
               && (test->presents[1].flags & DXGI_PRESENT_DO_NOT_WAIT) != 0
@@ -547,7 +579,11 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   Check(images.compositor_ready, "VFG real GUI compositor");
 
   Case test{.gpu = gpu, .format = format, .fake_worker = true};
-  if (scenario == FixtureCase::LATE_FIRST_PHASE || scenario == FixtureCase::GENERATED_RETRY) {
+  if (scenario == FixtureCase::LATE_FIRST_PHASE) {
+    test.settings.multiplier = 3;
+    test.frame_time_ms = 300.f;
+    script->first_phase_delay = 225ms;
+  } else if (scenario == FixtureCase::GENERATED_RETRY) {
     test.settings.multiplier = 3;
     test.frame_time_ms = 180.f;
     script->first_phase_delay = 50ms;
@@ -924,12 +960,18 @@ inline void RunEndpointComparison(d3d12_test::Gpu* gpu) {
   Check(endpoints.Initialize(gpu->device.Get(), WIDTH, HEIGHT, ROW_PITCH, HDR10_FORMAT) == S_OK,
         "VFG endpoint shader creates on WARP");
   bool duplicate = false;
-  Check(endpoints.Compare(previous.Get(), current.Get(), copy.Get(), &duplicate) == S_OK && duplicate,
-        "VFG drops a previous endpoint despite alpha and row-padding changes");
+  Check(endpoints.Begin(previous.Get(), current.Get(), copy.Get()) == S_OK, "VFG begins endpoint comparison");
+  const auto repeated_begin = endpoints.Begin(previous.Get(), current.Get(), moved.Get());
+  const auto finished = endpoints.Finish(&duplicate);
+  Check(repeated_begin == E_UNEXPECTED && finished == S_OK && duplicate,
+        "VFG rejects a repeated Begin and finishes the original endpoint comparison despite alpha and padding changes");
   Check(endpoints.Compare(previous.Get(), current.Get(), current.Get(), &duplicate) == S_OK && duplicate,
         "VFG drops an exact copy of the next endpoint");
-  Check(endpoints.Compare(previous.Get(), current.Get(), moved.Get(), &duplicate) == S_OK && !duplicate,
-        "VFG keeps a 10-bit image change away from the sample grid");
+  Check(endpoints.Begin(previous.Get(), current.Get(), copy.Get()) == S_OK && endpoints.Retire() == S_OK,
+        "VFG retires a comparison without reading its result");
+  Check(endpoints.Begin(previous.Get(), current.Get(), moved.Get()) == S_OK
+            && endpoints.Finish(&duplicate) == S_OK && !duplicate,
+        "VFG reuses the retired comparison and keeps a 10-bit image change away from the sample grid");
   Check(endpoints.Compare(previous.Get(), previous.Get(), copy.Get(), &duplicate) == S_OK && !duplicate,
         "VFG permits the same static image when both endpoints are equal");
 }
