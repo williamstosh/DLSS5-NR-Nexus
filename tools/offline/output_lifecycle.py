@@ -101,7 +101,7 @@ def _relative_file(directory: Path, path: Path) -> tuple[str, Path]:
     return candidate.relative_to(root).as_posix(), candidate
 
 
-def initialize(directory: Path, *, game_capture: bool = False) -> None:
+def initialize(directory: Path, *, game_capture: bool = False, outer_owner: str | None = None) -> None:
     directory = directory.resolve()
     if directory.exists():
         if any(directory.iterdir()):
@@ -124,10 +124,12 @@ def initialize(directory: Path, *, game_capture: bool = False) -> None:
     }
     if game_capture:
         state["artifactKind"] = GAME_CAPTURE_KIND
+        if outer_owner is not None:
+            state["captureOuterOwner"] = outer_owner
     _write(directory, state)
 
 
-def open_game_capture(repository: Path, directory: Path) -> Path:
+def open_game_capture(repository: Path, directory: Path, *, outer_owner: str | None = None) -> Path:
     """Register a fresh game output before staging originals or starting collectors."""
     repository = repository.resolve(strict=True)
     directory = Path(os.path.abspath(directory))
@@ -136,7 +138,7 @@ def open_game_capture(repository: Path, directory: Path) -> Path:
         raise ValueError("Game output must be below this repository tmp/ or artifacts/")
     if any(_is_link(path) for path in (directory, *directory.parents)):
         raise ValueError(f"Game output crosses a reparse point: {directory}")
-    initialize(directory, game_capture=True)
+    initialize(directory, game_capture=True, outer_owner=outer_owner)
     return directory
 
 
@@ -230,6 +232,19 @@ def _game_capture_state(directory: Path) -> tuple[Path, dict[str, Any]]:
     if state.get("schema") != SCHEMA or state.get("artifactKind") != GAME_CAPTURE_KIND:
         raise RuntimeError("Expected an exact registered game output")
     return directory, state
+
+
+def resume_game_capture(directory: Path, *, collectors_stopped: bool, game_exited: bool,
+                        originals_restored: bool) -> None:
+    """Transfer a stopped controller's unfinished output after verified recovery."""
+    directory, state = _game_capture_state(directory)
+    if not all(value is True for value in (collectors_stopped, game_exited, originals_restored)):
+        raise RuntimeError("Capture cleanup requires verified stop, exit and restoration")
+    if (state.get("status") not in {"Running", "AwaitingRecovery"}
+            or _owner_active(int(state["ownerPid"]))):
+        raise RuntimeError("Expected an unfinished output with an exited controller")
+    state.update(recoveredFromOwnerPid=state["ownerPid"], ownerPid=os.getpid(), status="Running")
+    _write(directory, state)
 
 
 def _capture_bucket_files(directory: Path, bucket: str) -> Iterable[Path]:

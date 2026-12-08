@@ -183,11 +183,15 @@ class MonitorTests(unittest.TestCase):
                 elif mode == 'bad_hash':
                     self.assertTrue((motion / 'preview-error.json').exists())
 
-    def test_legacy_cleanup_only_adopts_verified_finished_runs(self):
+    def cleanup_module(self):
         with mock.patch.dict(sys.modules, runner=self.runner):
             spec = importlib.util.spec_from_file_location('_game_cleanup_under_test', HERE / 'cleanup_artifacts.py')
             cleanup = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(cleanup)
+        return cleanup
+
+    def test_legacy_cleanup_only_adopts_verified_finished_runs(self):
+        cleanup = self.cleanup_module()
         lifecycle = self.runner.output_lifecycle
         for name, verified in [('finished', True), ('unrecovered', False), ('unknown-capture', True)]:
             directory = self.root / name
@@ -464,6 +468,61 @@ class MonitorTests(unittest.TestCase):
         self.popen.side_effect = launch
         self.runner.time.sleep.side_effect = worker_progress
         return script, capture
+
+    def test_acceptance_child_waits_for_outer_deployment_restoration(self):
+        lifecycle = self.runner.output_lifecycle
+        outer = self.root / 'acceptance-fixture'
+        lifecycle.initialize(outer)
+        metadata = lifecycle._read(outer)
+        metadata['entry'] = str(self.runner.ROOT / 'tools/run-fg-acceptance.ps1')
+        lifecycle._write(outer, metadata)
+        acceptance = dict(capture_run_owner_id=metadata['runId'], test_changes_restored=False)
+        self.runner.dump(outer / 'receipt.json', acceptance)
+        self.out = outer / 'game-runs' / 'game'
+        self.configure_automatic_capture()
+        final = self.run_and_read()
+        self.assertEqual(final['guard'], 'verified_original_hashes_and_released')
+        raw = self.out / 'capture-work/frames.rgba'
+        self.assertTrue(raw.exists(), 'Inner runner released before outer deployment restore')
+        state = lifecycle._read(self.out)
+        self.assertEqual(state['status'], 'AwaitingRecovery')
+        self.assertEqual(state['captureOuterOwner'], metadata['runId'])
+        state['ownerPid'] = 2**31 - 1
+        lifecycle._write(self.out, state)
+        cleanup = self.cleanup_module()
+        with self.assertRaisesRegex(RuntimeError, 'verified stop, exit and restoration'):
+            cleanup.finish_recovered(self.out)
+        self.assertTrue(raw.exists())
+        acceptance.update(finished_utc='2026-12-08', test_changes_restored=True)
+        self.runner.dump(outer / 'receipt.json', acceptance)
+        self.assertEqual(cleanup.finish_recovered(self.out)['status'], 'Passed')
+        self.assertFalse(raw.exists())
+        self.assertTrue((self.out / 'reduced.json').exists())
+
+    def test_abandoned_controller_requires_actual_recovery_before_resuming(self):
+        lifecycle = self.runner.output_lifecycle
+        lifecycle.open_game_capture(self.runner.ROOT, self.out)
+        work = self.out / lifecycle.CAPTURE_WORK
+        work.mkdir()
+        raw = work / 'deferred.rgba'
+        raw.write_bytes(b'owned raw')
+        guard = dict(verified=True, owned_process_exited=True, collectors_stopped=False)
+        self.runner.dump(self.out / 'guard-complete.json', guard)
+        self.runner.dump(self.out / 'result.json', dict(result='failed', finished='2026-12-08',
+            guard='verified_original_hashes_and_released'))
+        self.runner.dump(self.out / 'protected-files.json', [])
+        state = lifecycle._read(self.out)
+        state['ownerPid'] = 2**31 - 1
+        lifecycle._write(self.out, state)
+        cleanup = self.cleanup_module()
+        with self.assertRaisesRegex(RuntimeError, 'verified stop, exit and restoration'):
+            cleanup.finish_recovered(self.out)
+        self.assertTrue(raw.exists())
+        guard['collectors_stopped'] = True
+        self.runner.dump(self.out / 'guard-complete.json', guard)
+        self.assertEqual(cleanup.finish_recovered(self.out)['status'], 'Failed')
+        self.assertFalse(raw.exists())
+        self.assertEqual(lifecycle._read(self.out)['recoveredFromOwnerPid'], 2**31 - 1)
 
     def test_external_capture_without_completion_keeps_its_transient_files(self):
         self.cfg['capture_hold_seconds'] = 10

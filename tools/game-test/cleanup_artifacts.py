@@ -30,7 +30,8 @@ def adopt_completed(root):
                 continue
             complete = json.loads(complete_path.read_text(encoding='utf-8-sig'))
             final = json.loads((directory / 'result.json').read_text(encoding='utf-8-sig'))
-            capture_requires_proof = (directory / 'automatic-capture-process.json').exists()
+            capture_requires_proof = any((directory / name).exists() for name in
+                                         ('capture-ready.json', 'automatic-capture-process.json'))
             capture_stopped = complete.get('collectors_stopped', not capture_requires_proof) is True
             if (not capture_stopped or complete.get('verified') is not True
                     or complete.get('owned_process_exited') is not True or final.get('guard') != 'verified_original_hashes_and_released'
@@ -56,19 +57,50 @@ def adopt_completed(root):
     return report
 
 
+def finish_recovered(directory):
+    """Resume this runner's finalization from its actual completed guard receipt."""
+    lifecycle = runner.output_lifecycle
+    directory, state = lifecycle._game_capture_state(directory)
+    if state.get('status') in {'Passed', 'Failed'}:
+        return {'status': state['status'], 'already_finalized': True}
+    guard = json.loads((directory / 'guard-complete.json').read_text(encoding='utf-8'))
+    final = json.loads((directory / 'result.json').read_text(encoding='utf-8'))
+    parent = runner.acceptance_capture_parent(directory)
+    if state.get('captureOuterOwner') != (parent[1] if parent else None):
+        raise RuntimeError('The original acceptance wrapper receipt is missing or changed')
+    outer_restored = True
+    if parent is not None:
+        acceptance = json.loads((parent[0] / 'receipt.json').read_text(encoding='utf-8-sig'))
+        outer_restored = (bool(acceptance.get('finished_utc')) and not acceptance.get('restore_pending')
+                          and acceptance.get('test_changes_restored') is True)
+    checks = dict(collectors_stopped=guard.get('collectors_stopped') is True,
+                  game_exited=guard.get('owned_process_exited') is True,
+                  originals_restored=(guard.get('verified') is True
+                                      and final.get('guard') == 'verified_original_hashes_and_released'
+                                      and bool(final.get('finished')) and outer_restored))
+    lifecycle.resume_game_capture(directory, **checks)
+    runner.finish_artifacts(directory, final, **checks)
+    result = lifecycle._read(directory)
+    return {'status': result['status'], 'cleanup_errors': result['cleanupErrors']}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
-    parser.add_argument('--close-reviewed', action='store_true',
-                        help='Close one reviewed run and release only its review-only material')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--close-reviewed', action='store_true',
+                       help='Close one reviewed run and release only its review-only material')
+    modes.add_argument('--finish-recovered', action='store_true',
+                       help='Finish one exited runner using its verified guard and any outer restoration receipt')
     args = parser.parse_args()
-    if args.close_reviewed:
+    if args.close_reviewed or args.finish_recovered:
         if not args.root.is_dir():
-            parser.error('--close-reviewed requires one existing run directory')
+            parser.error('Specify one existing run directory')
         run = runner.local_output_root(args.root)
-        result = runner.output_lifecycle.close_game_capture_review(run)
+        result = (finish_recovered(run) if args.finish_recovered
+                  else runner.output_lifecycle.close_game_capture_review(run))
         print(json.dumps(dict(**result, receipt=str(run / 'artifact-lifecycle.json'))))
-        return 1 if result['status'] == 'ReleasePending' else 0
+        return 1 if result['status'] == 'ReleasePending' or result.get('cleanup_errors') else 0
     with runner.runner_lock():
         if runner.process_inventory('witcher3.exe') or runner.process_inventory('CrashReporter.exe'):
             raise RuntimeError('Game or crash reporter is still running; preserve recovery files')

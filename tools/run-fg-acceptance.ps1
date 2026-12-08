@@ -740,6 +740,7 @@ $taskOutputState = $global:NexusTestOutputs[$taskRun]
 $taskOutputState.retainedPaths = @('backup')
 $taskOutputState | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $taskRun 'artifact-lifecycle.json') -Encoding utf8
 $taskReceiptPath = Join-Path $taskRun 'receipt.json'
+$taskGameRuns = Join-Path $taskRun 'game-runs'
 $taskOutcome = 'Failed'
 $taskConfigBackupLock = $null
 try {
@@ -792,6 +793,7 @@ $taskReceipt = [ordered]@{
     install_only=[bool]$InstallOnly
     manual_ime_session=[bool]$ManualImeSession
     candidate_retained=$false; test_changes_restored=$false
+    capture_run_owner_id=$taskOutputState.runId
     keepRawArtifacts=($env:NR_NEXUS_TEST_KEEP_RAW -eq '1')
     isolated_addons=@()
 }
@@ -806,7 +808,7 @@ if ($taskUpdatePreferences) {
     $taskConfigOriginal = $taskOriginal | Where-Object { $_.path -eq $taskConfig }
     $taskConfigBackupLock = [IO.File]::Open($taskConfigOriginal.backup, 'Open', 'Read', 'Read')
     $taskFixtureArguments = @('-B', (Join-Path $PSScriptRoot 'game-test/runner.py'), '--target', $TargetPath,
-        '--output-root', $OutputRoot, '--scenario', $Scenario, '--capture-hold-seconds', "$CaptureHoldSeconds",
+        '--output-root', $taskGameRuns, '--scenario', $Scenario, '--capture-hold-seconds', "$CaptureHoldSeconds",
         '--update-preferences-receipt', $taskReceiptPath, '--local-output-maintenance')
     if ($Save) { $taskFixtureArguments += @('--save', $Save) }
     if ($CaptureScript) { $taskFixtureArguments += @('--capture-script', $CaptureScript) }
@@ -1047,7 +1049,7 @@ try {
         & $Python @taskFixtureArguments
         $taskReceipt.test_exit_code = $LASTEXITCODE
     } else {
-        & (Join-Path $PSScriptRoot 'run-game-test.ps1') -Python $Python -TargetPath $TargetPath -OutputRoot $OutputRoot -Scenario $Scenario -Save $Save -CaptureHoldSeconds $CaptureHoldSeconds -CaptureScript $CaptureScript -Retries 0 -AddonAbsentControl:$AddonAbsentControl -ManualImeSession:$ManualImeSession -LocalOutputMaintenance:$RestoreInstallation
+        & (Join-Path $PSScriptRoot 'run-game-test.ps1') -Python $Python -TargetPath $TargetPath -OutputRoot $taskGameRuns -Scenario $Scenario -Save $Save -CaptureHoldSeconds $CaptureHoldSeconds -CaptureScript $CaptureScript -Retries 0 -AddonAbsentControl:$AddonAbsentControl -ManualImeSession:$ManualImeSession -LocalOutputMaintenance
         $taskReceipt.test_exit_code = $LASTEXITCODE
     }
 } finally {
@@ -1167,6 +1169,14 @@ if ($taskReceipt.test_exit_code -eq 0 -and ($taskReceipt.restored -or $taskRecei
         if (Test-Path -LiteralPath $taskReceiptPath -PathType Leaf) {
             $taskCleanup = Remove-FgAcceptanceBinaryBackups -ReceiptPath $taskReceiptPath -CurrentRun
             Write-Output ("ACCEPTANCE_BACKUP_CLEANUP=" + ($taskCleanup | ConvertTo-Json -Compress))
+            if ($taskReceipt.test_changes_restored -and -not $taskReceipt.restore_pending -and
+                (Test-Path -LiteralPath $taskGameRuns -PathType Container)) {
+                foreach ($taskGameRun in Get-ChildItem -LiteralPath $taskGameRuns -Directory) {
+                    if (-not (Test-Path -LiteralPath (Join-Path $taskGameRun.FullName 'artifact-lifecycle.json') -PathType Leaf)) { continue }
+                    & $Python -B (Join-Path $PSScriptRoot 'game-test/cleanup_artifacts.py') --root $taskGameRun.FullName --finish-recovered
+                    if ($LASTEXITCODE -ne 0) { Write-Warning "Game capture cleanup remains pending: $($taskGameRun.FullName)" }
+                }
+            }
         }
     } catch {
         Write-Warning "Acceptance backup cleanup stopped: $($_.Exception.Message)"

@@ -1624,6 +1624,20 @@ def summarize_motion(recording):
             image.close()
 
 
+def acceptance_capture_parent(out):
+    """An acceptance wrapper owns install restoration for its nested game run."""
+    parent = out.parent.parent
+    if out.parent.name != 'game-runs' or not parent.name.startswith('acceptance-'):
+        return None
+    owner = output_lifecycle._read(parent)
+    receipt = json.loads((parent / 'receipt.json').read_text(encoding='utf-8-sig'))
+    if (owner.get('schema') != output_lifecycle.SCHEMA
+            or Path(owner.get('entry') or '') != ROOT / 'tools/run-fg-acceptance.ps1'
+            or not owner.get('runId') or receipt.get('capture_run_owner_id') != owner['runId']):
+        raise RuntimeError('This game run has no verified matching acceptance wrapper')
+    return parent, owner['runId']
+
+
 def finish_artifacts(out, final, *, collectors_stopped, game_exited, originals_restored):
     """Release navigation captures and verified save copies after their consumers finish."""
     status = 'Failed' if final['result'] == 'failed' else 'Passed'
@@ -1661,7 +1675,8 @@ def finish_artifacts(out, final, *, collectors_stopped, game_exited, originals_r
 
 
 def run_attempt(cfg, out):
-    out = output_lifecycle.open_game_capture(ROOT, out)
+    acceptance_parent = acceptance_capture_parent(out)
+    out = output_lifecycle.open_game_capture(ROOT, out, outer_owner=acceptance_parent[1] if acceptance_parent else None)
     dump(out / 'target.json', cfg)
     source = out / 'source'
     source.mkdir()
@@ -1954,8 +1969,10 @@ def run_attempt(cfg, out):
         dump(out / 'guard-complete.json', dict(time=stamp(), verified=originals_restored,
              owned_process_exited=game_exited, collectors_stopped=collectors_stopped))
         dump(out / 'result.json', final)
+        # The wrapper still owns deployment/INI restoration after this child returns.
         finish_artifacts(out, final, collectors_stopped=collectors_stopped,
-                         game_exited=game_exited, originals_restored=originals_restored)
+                         game_exited=game_exited,
+                         originals_restored=originals_restored and acceptance_parent is None)
     return final
 
 
