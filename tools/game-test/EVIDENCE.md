@@ -45,5 +45,5 @@
 ```
 
 - `vfg_timeline.attempts` 按 PID、物理交换链、窗口代、源 epoch／序号及相位保留每次尝试。`phase=0` 为 B。`dxgi_acceptance` 取同 PID／TID／物理交换链且完全位于 Nexus 调用区间内的唯一 DXGI Start／Stop 对，并要求两侧 HRESULT 一致。省略 `--presentmon` 可只做接纳归约。返忙和随后成功保留为各自的记录。
-- `display_status` 取同 ETL 中 PID、交换链、Present Start QPC 精确相同的唯一 PresentMon 记录。只有显式丢弃才记 `dropped`。`displayed_qpc` 从该记录的显示延迟还原。`display_phase` 还要求两个同代 B 与该 I 的显示时间唯一且顺序有效。光学扫描、画面内容、完整窗倍率和跟手感须有相应的独立证据。
+  - `display_status` 取同 ETL 中 PID、交换链、Present Start QPC 精确相同的唯一 PresentMon 记录。只有显式丢弃才记 `dropped`。`displayed_qpc` 从该记录的显示延迟还原。`presentmon_render_complete_qpc` 仅在同一实显记录给出有效的渲染完成时间时填写，用于分开物理 Present 的 GPU 完成与后续翻转等待。VFG 图像就绪与 NR 输入围栏仍各用自身的时间字段。`display_phase` 还要求两个同代 B 与该 I 的显示时间唯一且顺序有效。光学扫描、画面内容、完整窗倍率和跟手感须有相应的独立证据。
 - 源进入 QPC、派发结果、可读时点、结组原因和剩余相位、输入／图像／复制围栏和延迟按原件保留。`input_cpu_observed_at_close_qpc` 属 CPU 观察。围栏完成值可判断采样时是否已达目标或设备是否移除，GPU 精确完成时点需单独关联。缺字段、丢事件、非唯一关联及缺显示行保留为未知。

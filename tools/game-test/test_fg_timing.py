@@ -209,12 +209,17 @@ class VfgTimingTests(unittest.TestCase):
 
     def test_retry_acceptance_display_and_phase_stay_separate(self):
         trace, display = self.fixture()
+        display[12, 80, 120][0]["msUntilRenderComplete"] = "1.0"
+        display[12, 80, 160][0]["msUntilRenderComplete"] = "9.0"
         result = timing.reduce_vfg_timeline(trace, display)
         before, busy, first, dropped, after = result["attempts"]
         self.assertEqual(result["dxgi_acceptance_counts"], dict(accepted=4, busy=1))
         self.assertEqual(result["display_counts"], dict(displayed=3, unknown=1, dropped=1))
         self.assertEqual((before["displayed_qpc"], first["displayed_qpc"], after["displayed_qpc"]), (105, 125, 165))
         self.assertEqual(first["display_phase"], 1 / 3)
+        self.assertEqual(first["presentmon_render_complete_qpc"], 121)
+        self.assertIsNone(after["presentmon_render_complete_qpc"])
+        self.assertIsNone(before["presentmon_render_complete_qpc"])
         self.assertEqual(first["image_ready_qpc"], busy["image_ready_qpc"])
         self.assertEqual(dropped["dxgi_acceptance"], "accepted")
         self.assertIsNone(dropped["displayed_qpc"])

@@ -1,6 +1,7 @@
 """Capture original-window VFG timing during the protected gameplay hold."""
 
 from contextlib import contextmanager
+import csv
 import ctypes as ct
 import os
 from pathlib import Path
@@ -28,6 +29,7 @@ PROVIDERS = (
 )
 PHASES = (3, 0, 2, 4)
 PIXEL_MS = 4200
+PIXEL_BASELINE_SECONDS = .25
 
 
 def clock(name="QueryPerformanceCounter"):
@@ -138,13 +140,28 @@ def sample_pixels(sampler, folder, owner, check):
                 if child.poll() is not None:
                     return movement(owner, check), f"stopped_before_capture:{child.returncode}"
                 time.sleep(.02)
+            # The sampler publishes readiness before it acquires a frame.
+            # Give it part of the existing pixel window to capture the pre-turn view.
+            before_turn = time.monotonic() + PIXEL_BASELINE_SECONDS
+            pixels = folder / "frames.bin"
+            while child.poll() is None and time.monotonic() < before_turn:
+                check()
+                if pixels.is_file() and pixels.stat().st_size > 0:
+                    break
+                time.sleep(.02)
             events = movement(owner, check)
             while child.poll() is None:
                 check()
                 time.sleep(.04)
             if child.returncode or not (folder / "capture-complete.txt").is_file():
                 return events, f"incomplete_capture:{child.returncode}"
-            return events, "captured"
+            with (folder / "frames.csv").open(newline="", encoding="ascii") as index:
+                baseline = any(
+                    row["protected_masked"] == "0"
+                    and 0 < int(row["last_present_qpc"]) <= int(row["copy_done_qpc"]) < events[0]["begin_qpc"]
+                    for row in csv.DictReader(index)
+                )
+            return events, ("captured" if baseline else "missing_pre_turn_frame")
         finally:
             if child.poll() is None:
                 (folder / "capture.stop").touch()

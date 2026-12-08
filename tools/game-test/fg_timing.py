@@ -3,7 +3,7 @@ import argparse
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 import csv
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
@@ -496,7 +496,8 @@ def reduce_vfg_timeline(trace, displays=None):
                       busy_phase_mask=get("BusyPhaseMask") if phase_close else None,
                       worker_finished_at_close={"true": True, "false": False, "1": True, "0": False}.get(worker_finished)
                       if phase_close else None,
-                      dxgi_acceptance="unknown", display_status="unknown", displayed_qpc=None, display_phase=None)
+                      dxgi_acceptance="unknown", display_status="unknown", displayed_qpc=None,
+                      presentmon_render_complete_qpc=None, display_phase=None)
         if phase == 0 and status["input_fence"] and fence_value:
             phases = work_by_batch.get((row["pid"], generation, status["input_fence"], fence_value))
             if phases:
@@ -552,6 +553,12 @@ def reduce_vfg_timeline(trace, displays=None):
             if delay.is_finite() and delay > 0:
                 attempt.update(display_status="displayed", display_mode=display.get("PresentMode"),
                                displayed_qpc=start + round(delay * trace["qpc_frequency"] / 1000))
+                try:
+                    render = Decimal(display.get("msUntilRenderComplete") or "NaN")
+                except InvalidOperation:
+                    continue
+                if render.is_finite() and 0 < render <= delay:
+                    attempt["presentmon_render_complete_qpc"] = start + round(render * trace["qpc_frequency"] / 1000)
 
     for key, same_phase in accepted_by_phase.items():
         if not key[-1] or len(same_phase) != 1:
