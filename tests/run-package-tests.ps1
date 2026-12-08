@@ -3,7 +3,8 @@ param(
     [string]$BinaryPath = (Join-Path $PSScriptRoot '../build/Release/renodx-dlss5.addon64'),
     [string]$HostRoot = (Join-Path $PSScriptRoot '../.local/renodx'),
     [string]$ReShadePackageDirectory = (Join-Path $PSScriptRoot '../.local/reshade-package/stage'),
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot ('../tmp/package-tests-' + [guid]::NewGuid().ToString('N')))
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot ('../tmp/package-tests-' + [guid]::NewGuid().ToString('N'))),
+    [ValidateNotNullOrEmpty()][string]$NvidiaVfgWheelPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -105,6 +106,18 @@ $taskArguments = @{
     OutputDirectory = (Join-Path $taskOutput 'valid')
     ExpectedTag = $taskVersion.Tag
 }
+$taskVfgExpected = [ordered]@{}
+$taskVfgLock = $null
+if ($PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) {
+    $taskArguments.NvidiaVfgWheelPath = (Resolve-Path -LiteralPath $NvidiaVfgWheelPath).Path
+    $taskVfgLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/nvidia-vfg-lock.json') -Raw | ConvertFrom-Json
+    foreach ($taskName in $taskVfgLock.runtime) {
+        $taskVfgExpected["nexus-temporal/nvidia-vfg/nvvfx/libs/$taskName"] = "nvvfx/libs/$taskName"
+    }
+    foreach ($taskName in $taskVfgLock.licenses) {
+        $taskVfgExpected["licenses/temporal/NVIDIA-VFG/$taskName"] = "nvidia_vfx-$($taskVfgLock.wheel.version).dist-info/licenses/packaging/$taskName"
+    }
+}
 $taskResult = & $taskPackage @taskArguments
 Assert-Test ($taskResult.Version -ceq $taskVersion.Version -and $taskResult.Tag -ceq $taskVersion.Tag) 'Package version mismatch.'
 Assert-Test ([IO.Path]::GetFileName($taskResult.ArchivePath) -ceq ($taskVersion.ArchiveStem + '-windows-x64.zip')) 'ArchiveStem was not reused.'
@@ -120,6 +133,7 @@ try {
     $taskExpected += @($taskReShadeNotices.notices | ForEach-Object { "licenses/ReShade/Runtime/$($_.name)" })
     $taskExpected += @($taskTemporalLock.redistributables | ForEach-Object package)
     $taskExpected += @($taskTemporalLock.licenses | ForEach-Object package)
+    $taskExpected += @($taskVfgExpected.Keys)
     $taskImageNames = @('quality', 'multipass', 'results', 'diagnostics', 'advanced', 'themes', 'presets',
         'quality-zh', 'multipass-zh', 'results-zh', 'diagnostics-zh', 'advanced-zh', 'themes-zh', 'presets-zh',
         'overview', 'overview-zh')
@@ -128,6 +142,7 @@ try {
         -not (Compare-Object $taskExpected $taskNames -CaseSensitive)) 'Complete ZIP whitelist mismatch.'
     $taskBinaries = @($taskNames | Where-Object { $_ -match '(?i)\.(addon64|dll|exe|pdb|lib|exp|ini|bin|onnx|safetensors)$' })
     $taskExpectedBinaries = @('renodx-dlss5.addon64', 'dxgi.dll', $taskCompanionName) + @($taskTemporalLock.redistributables | ForEach-Object package)
+    $taskExpectedBinaries += @($taskVfgExpected.Keys | Where-Object { $_ -clike '*.dll' })
     Assert-Test ($taskBinaries.Count -eq $taskExpectedBinaries.Count -and
         -not (Compare-Object $taskBinaries $taskExpectedBinaries -CaseSensitive)) 'Unexpected binary/config/model in ZIP.'
     $taskReShadeReceipt = Read-ZipText 'licenses/ReShade/SOURCE.json' | ConvertFrom-Json
@@ -158,6 +173,35 @@ try {
         $taskTemporalSummary.Depth.PackedGraphSHA256 -ieq $taskTemporalLock.depth.packed_graph.sha256 -and
         $taskTemporalSummary.Depth.MicrosoftOpset -eq $taskTemporalLock.depth.packed_graph.microsoft_opset -and
         $taskTemporalSummary.VisualCRuntime -ceq $taskTemporalLock.msvc.version) 'Temporal source metadata mismatch.'
+    $taskVfgSummary = $taskTemporalSummary.NvidiaVfg
+    if ($taskVfgLock) {
+        Assert-Test ($taskVfgSummary.SdkVersion -ceq $taskVfgLock.sdkVersion -and
+            $taskVfgSummary.Wheel.filename -ceq $taskVfgLock.wheel.filename -and
+            $taskVfgSummary.Wheel.url -ceq $taskVfgLock.wheel.url -and
+            $taskVfgSummary.Wheel.version -ceq $taskVfgLock.wheel.version -and
+            $taskVfgSummary.Wheel.sha256 -ceq $taskVfgLock.wheel.sha256 -and
+            $taskVfgSummary.EmbeddedModelPackage -ceq 'nexus-temporal/nvidia-vfg/nvvfx/libs/nvVFXVideoFrameGeneration.dll') 'NVIDIA VFG source metadata mismatch.'
+        Assert-Test ($taskVfgSummary.Inputs.Count -eq $taskVfgExpected.Count -and
+            -not (Compare-Object @($taskVfgExpected.Keys) @($taskVfgSummary.Inputs.package) -CaseSensitive)) 'NVIDIA VFG receipt whitelist mismatch.'
+        $taskVfgWheelZip = [IO.Compression.ZipFile]::OpenRead($taskArguments.NvidiaVfgWheelPath)
+        try {
+            foreach ($taskVfgInput in $taskVfgSummary.Inputs) {
+                $taskName = $taskVfgInput.package
+                Assert-Test ($taskVfgInput.source -ceq $taskVfgExpected[$taskName]) "NVIDIA VFG wheel path mismatch: $taskName"
+                $taskVfgSource = $taskVfgWheelZip.GetEntry($taskVfgInput.source).Open()
+                $taskVfgPacked = $taskZip.GetEntry($taskName).Open()
+                try {
+                    $taskVfgSourceHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskVfgSource))
+                    $taskVfgPackedHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskVfgPacked))
+                    Assert-Test ($taskVfgPackedHash -ceq $taskVfgSourceHash -and
+                        $taskVfgPackedHash -ceq $taskVfgInput.sha256) "NVIDIA VFG bytes changed: $taskName"
+                } finally { $taskVfgPacked.Dispose(); $taskVfgSource.Dispose() }
+            }
+        } finally { $taskVfgWheelZip.Dispose() }
+        $taskPassed++
+    } else {
+        Assert-Test ($null -eq $taskVfgSummary) 'Default archive gained optional NVIDIA VFG metadata.'
+    }
     $taskCompanionStream = $taskZip.GetEntry($taskCompanionName).Open()
     $taskHasher = [Security.Cryptography.SHA256]::Create()
     try { $taskCompanionHash = [Convert]::ToHexString($taskHasher.ComputeHash($taskCompanionStream)) }
@@ -273,10 +317,11 @@ $taskChecksumText = [IO.File]::ReadAllText($taskResult.ChecksumPath)
 Assert-Test ($taskChecksumText -ceq "$taskArchiveHash  $([IO.Path]::GetFileName($taskResult.ArchivePath))`n") 'SHA256 sidecar mismatch.'
 $taskPassed++
 
-Assert-PackageRejected $taskArguments 'Refusing to overwrite'
+$taskNegative = $taskArguments.Clone()
+$taskNegative.Remove('NvidiaVfgWheelPath')
+Assert-PackageRejected $taskNegative 'Refusing to overwrite'
 Assert-Test ((Get-FileHash -LiteralPath $taskResult.ArchivePath).Hash.ToLowerInvariant() -ceq $taskArchiveHash) 'Existing ZIP changed.'
 Assert-Test ([IO.File]::ReadAllText($taskResult.ChecksumPath) -ceq $taskChecksumText) 'Existing checksum changed.'
-$taskNegative = $taskArguments.Clone()
 $taskNegative.OutputDirectory = Join-Path $taskOutput 'rejected'
 $taskNegative.ExpectedTag = 'v999.0.0-package-mismatch'
 Assert-PackageRejected $taskNegative 'Tag must equal'
@@ -293,6 +338,9 @@ $taskNegative.ReShadePackageDirectory = $ReShadePackageDirectory
 
 $taskFakePath = Join-Path $taskOutput 'fake.addon64'
 [IO.File]::WriteAllText($taskFakePath, 'This is not a plugin.')
+$taskVfgNegative = $taskNegative.Clone()
+$taskVfgNegative.NvidiaVfgWheelPath = $taskFakePath
+Assert-PackageRejected $taskVfgNegative 'NVIDIA VFG wheel SHA-256 does not match'
 $taskNegative.BinaryPath = $taskFakePath
 Assert-PackageRejected $taskNegative 'not a PE DLL'
 

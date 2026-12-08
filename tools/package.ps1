@@ -4,7 +4,8 @@ param(
     [string]$HostRoot = (Join-Path $PSScriptRoot '../.local/renodx'),
     [string]$ReShadePackageDirectory = (Join-Path $PSScriptRoot '../.local/reshade-package/stage'),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '../dist'),
-    [string]$ExpectedTag
+    [string]$ExpectedTag,
+    [ValidateNotNullOrEmpty()][string]$NvidiaVfgWheelPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -121,6 +122,48 @@ $taskTemporalSummary = [ordered]@{
         Shape = $taskTemporalLock.depth.graph.shape; Opset = $taskTemporalLock.depth.graph.opset; License = $taskTemporalLock.depth.license}
     VisualCRuntime = $taskTemporalLock.msvc.version
     Inputs = @($taskTemporalLock.redistributables | Select-Object package, sha256)
+}
+if ($PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) {
+    $taskVfgLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/nvidia-vfg-lock.json') -Raw | ConvertFrom-Json
+    $taskVfgWheel = (Resolve-Path -LiteralPath $NvidiaVfgWheelPath).Path
+    $taskVfgEntries = [ordered]@{}
+    $taskVfgRuntimeDirectory = 'nexus-temporal/nvidia-vfg/nvvfx/libs'
+    foreach ($taskName in $taskVfgLock.runtime) {
+        $taskVfgEntries["$taskVfgRuntimeDirectory/$taskName"] = "nvvfx/libs/$taskName"
+    }
+    foreach ($taskName in $taskVfgLock.licenses) {
+        $taskVfgEntries["licenses/temporal/NVIDIA-VFG/$taskName"] = "nvidia_vfx-$($taskVfgLock.wheel.version).dist-info/licenses/packaging/$taskName"
+    }
+
+    # Verify and read the same wheel handle. The feature DLL already contains the model weights.
+    $taskVfgStream = [IO.File]::OpenRead($taskVfgWheel)
+    try {
+        $taskVfgHash = (Get-FileHash -InputStream $taskVfgStream -Algorithm SHA256).Hash
+        if ($taskVfgHash -ine $taskVfgLock.wheel.sha256) { throw 'NVIDIA VFG wheel SHA-256 does not match the pinned input.' }
+        $taskVfgStream.Position = 0
+        $taskVfgZip = [IO.Compression.ZipArchive]::new($taskVfgStream, [IO.Compression.ZipArchiveMode]::Read, $true)
+        try {
+            $taskVfgInputs = foreach ($taskName in $taskVfgEntries.Keys) {
+                $taskVfgSource = $taskVfgEntries[$taskName]
+                $taskVfgEntry = $taskVfgZip.GetEntry($taskVfgSource)
+                if ($null -eq $taskVfgEntry -or $taskVfgEntry.Length -eq 0) { throw "Missing NVIDIA VFG wheel entry: $taskVfgSource" }
+                $taskVfgReader = [IO.BinaryReader]::new($taskVfgEntry.Open())
+                try { $taskVfgBytes = $taskVfgReader.ReadBytes([int]$taskVfgEntry.Length) }
+                finally { $taskVfgReader.Dispose() }
+                if ($taskVfgBytes.Length -ne $taskVfgEntry.Length) { throw "Incomplete NVIDIA VFG wheel entry: $taskVfgSource" }
+                $taskFiles[$taskName] = $taskVfgBytes
+                [ordered]@{source = $taskVfgSource; package = $taskName;
+                    sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskVfgBytes))}
+            }
+        } finally { $taskVfgZip.Dispose() }
+    } finally { $taskVfgStream.Dispose() }
+
+    $taskTemporalSummary['NvidiaVfg'] = [ordered]@{
+        SdkVersion = $taskVfgLock.sdkVersion
+        Wheel = $taskVfgLock.wheel
+        EmbeddedModelPackage = "$taskVfgRuntimeDirectory/$($taskVfgLock.embeddedModelDll)"
+        Inputs = @($taskVfgInputs)
+    }
 }
 $taskFiles['nexus-temporal/DEPENDENCIES.json'] = [Text.Encoding]::UTF8.GetBytes(($taskTemporalSummary | ConvertTo-Json -Depth 8) + "`n")
 

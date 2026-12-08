@@ -248,7 +248,22 @@ Original texts and notices are retained under `third_party/temporal/` in the
 source tree and `licenses/temporal/` in the binary package. Legal text is not
 translated. PyTorch, torchvision, ONNX, OpenCV and their exporter environment
 are build tools only; their binaries are not included in the player package.
-No Maxine VFG runtime or model is included.
+
+### NVIDIA Maxine Video Frame Generation
+
+The local Nexus candidate with NVIDIA VFG includes the unmodified Windows x64
+NVIDIA Maxine VFX 1.3.0.0 Video Frame Generation runtime from NVIDIA's official
+[`nvidia-vfx` 0.2.0.0 package](https://pypi.nvidia.com/nvidia-vfx/).
+The source wheel is `nvidia_vfx-0.2.0.0-cp312-abi3-win_amd64.whl`. The package
+includes `cudart64_12.dll`, `NVCVImage.dll`, `nvngxruntime.dll`,
+`NVVideoEffects.dll`, and `nvVFXVideoFrameGeneration.dll` under
+`nexus-temporal/nvidia-vfg/nvvfx/libs`. The VFG model weights are embedded in
+the `MODEL_WEIGHT` PE resource of `nvVFXVideoFrameGeneration.dll`.
+
+The five original documents from the wheel are retained under
+`licenses/temporal/NVIDIA-VFG/`. They include the NVIDIA Software License
+Agreement, Product-Specific Terms for NVIDIA AI Products, NVIDIA Open Model
+License Agreements, `THIRD_PARTY.md`, and `ThirdPartyLicenses_VFX_SDK.txt`.
 
 ### NVIDIA DLSS Super Resolution runtime for Nexus DLAA
 
