@@ -263,6 +263,45 @@ int Run(bool hardware, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) {
     }
     Check(complete_frames >= 3, "B1 reaches repeated stable complete frames");
 
+    // A real full copy is not a clean-reference proof when the game writes the
+    // destination afterwards. Reuse the actual B1 route and its identity tail.
+    if (!hardware && !hdr) {
+      native::look_chain_exit_experiment = true;
+      native::pass_look_result[0].follow = true;
+      native::look_accumulation_ms = 80.f;
+      for (const auto mode : {0u, 1u, 2u}) {
+        native::look_accumulation_mode = mode;
+        native::look_chain_test_clock_ns = 20'000'000'000 + static_cast<int64_t>(mode) * 16'000'000;
+        begin();
+        const auto post = stages::Capture(gpu, back.Get(), D3D12_RESOURCE_STATE_COMMON);
+        submit();
+        Check(tail(), "the B1 identity tail still accepts the actual game-cleared color");
+        finish();
+        const auto final = stages::Capture(gpu, back.Get(), D3D12_RESOURCE_STATE_COMMON);
+        submit();
+        const auto cleared = post.Pixels();
+        Check(std::ranges::all_of(cleared, [](uint8_t sample) { return sample == 176; })
+                  && present_original.has_value() && present_original->Pixels() == cleared
+                  && final.Pixels() == cleared && stages::evaluations.size() == 2,
+              "B1 full copy followed by a game clear uses the current destination RGBA, not the preceding NR image");
+        native::PollBorrowedLookDeliveries();
+        for (const auto* owner : {handle, stream.Handle()}) {
+          const auto feature = native::features.find(owner);
+          if (feature == native::features.end()) continue;
+          for (auto& slot : feature->second.slots) {
+            slot.look_history.state.Poll();
+            const auto& history = slot.look_history.state.timeline;
+            Check(history.layout.chain_passes == 0 || history.published == 0,
+                  "B1 game clear cannot publish a full-chain history from the copied color");
+          }
+        }
+      }
+      native::look_chain_test_clock_ns = 0;
+      native::look_accumulation_mode = 0;
+      native::look_chain_exit_experiment = false;
+      std::cout << "PASS B1 Look endpoint rejects unknown post-copy clear modes=0/1/2, exact current RGBA\n";
+    }
+
     if (!hdr) {
     const auto rejected = [&](const char* expected) {
       const auto calls = model_calls;

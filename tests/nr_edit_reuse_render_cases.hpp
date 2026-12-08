@@ -64,6 +64,27 @@ NVSDK_NGX_Result NVSDK_CONV CreateSr(ID3D12GraphicsCommandList*, NVSDK_NGX_Featu
   return NVSDK_NGX_Result_Success;
 }
 
+void CopySrTiles(ID3D12GraphicsCommandList* list, ID3D12Resource* color,
+                 D3D12_RESOURCE_STATES color_state, ID3D12Resource* output,
+                 D3D12_RESOURCE_STATES output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+  model_gpu->Transition(color, color_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  if (output_state != D3D12_RESOURCE_STATE_COPY_DEST) {
+    model_gpu->Transition(output, output_state, D3D12_RESOURCE_STATE_COPY_DEST);
+  }
+  const D3D12_TEXTURE_COPY_LOCATION from{.pResource = color, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+  const D3D12_TEXTURE_COPY_LOCATION to{.pResource = output, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+  // Tile the actual Color so the cross-stage case has a fully defined SR output.
+  for (uint32_t y = 0; y < SR_SIZE; y += RENDER_SIZE) {
+    for (uint32_t x = 0; x < SR_SIZE; x += RENDER_SIZE) {
+      list->CopyTextureRegion(&to, x, y, 0, &from, nullptr);
+    }
+  }
+  if (output_state != D3D12_RESOURCE_STATE_COPY_DEST) {
+    model_gpu->Transition(output, D3D12_RESOURCE_STATE_COPY_DEST, output_state);
+  }
+  model_gpu->Transition(color, D3D12_RESOURCE_STATE_COPY_SOURCE, color_state);
+}
+
 NVSDK_NGX_Result NVSDK_CONV EvaluateSr(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
                                      const NVSDK_NGX_Parameter* parameters, PFN_NVSDK_NGX_ProgressCallback) {
   auto& consumer = *sr_consumer;
@@ -95,18 +116,7 @@ NVSDK_NGX_Result NVSDK_CONV EvaluateSr(ID3D12GraphicsCommandList* list, const NV
               && debug_list->AssertResourceState(color, 0, color_state),
           "original SR sees shader-readable game Color and replacement Color");
   }
-  model_gpu->Transition(color, color_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-  model_gpu->Transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-  const D3D12_TEXTURE_COPY_LOCATION from{.pResource = color, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-  const D3D12_TEXTURE_COPY_LOCATION to{.pResource = output, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-  // Tile the actual Color so the cross-stage case has a fully defined SR output.
-  for (uint32_t y = 0; y < SR_SIZE; y += RENDER_SIZE) {
-    for (uint32_t x = 0; x < SR_SIZE; x += RENDER_SIZE) {
-      list->CopyTextureRegion(&to, x, y, 0, &from, nullptr);
-    }
-  }
-  model_gpu->Transition(output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  model_gpu->Transition(color, D3D12_RESOURCE_STATE_COPY_SOURCE, color_state);
+  CopySrTiles(list, color, color_state, output);
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (consumer.input.nested_cpp) return NVSDK_NGX_Result_Success;
 #endif
@@ -1076,6 +1086,98 @@ int Run() {
               && post_slot.handle == post_handle && render_calls[1].reset == 0,
           "a changed Render edit seeds downstream Look without changing its model or reusing an old observation");
     std::cout << "PASS mixed Look upstream edit identity: downstream reseed without model Reset\n";
+
+    constexpr native::LookCleanSrReference clean_sr_reference{
+        .mapping = +[](ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* source,
+                       const NVSDK_NGX_Parameter* parameters) -> uint64_t {
+          if (sr_consumer == nullptr || source != sr_consumer->handle || list != model_gpu->list.Get()) {
+            return 0;
+          }
+          auto* original = native::GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Color);
+          auto* output = native::GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Output);
+          if (original != sr_consumer->game_color || output == nullptr) return 0;
+          const auto in = original->GetDesc();
+          const auto out = output->GetDesc();
+          const bool tiled_full_color = in.Width == RENDER_SIZE && in.Height == RENDER_SIZE && in.Format == COLOR_FORMAT
+              && out.Width == SR_SIZE && out.Height == SR_SIZE && out.Format == COLOR_FORMAT;
+          return tiled_full_color ? 1u : 0u;
+        },
+        .record = +[](ID3D12GraphicsCommandList* list, ID3D12Resource* original, ID3D12Resource* output) {
+          if (sr_consumer == nullptr || original != sr_consumer->game_color || !sr_consumer->swapped_color
+              || sr_consumer->calls != 1 || list != model_gpu->list.Get()) return false;
+          CopySrTiles(list, original, NATIVE_INPUT_STATE, output, D3D12_RESOURCE_STATE_COPY_DEST);
+          return true;
+        },
+    };
+    native::look_clean_sr_reference = &clean_sr_reference;
+
+    // Both branches use the same source oracles, including the real game SR
+    // callback that consumes the replacement Color. The provider mapped the
+    // untouched Color with that very same command sequence on this same list.
+    native::gpu_timers_enabled = false;
+    native::look_chain_exit_experiment = true;
+    native::look_accumulation_pre_sr = true;
+    native::look_accumulation_ms = 80.f;
+    native::kLookResult[0].mode.Store(0.f);
+    tail_look.follow = true;
+    same_stage_resolution_cases::stamps = {0x39c0, 0x3a80};
+    constexpr int64_t kPairedTimeNs = 30'000'000'000;
+    constexpr int64_t kPairedFrameNs = 16'000'000;
+    constexpr uint32_t kSample = 12 * SR_SIZE + 12;
+    std::vector<uint8_t> spatial_bytes;
+    for (const auto mode : {0u, 1u, 2u}) {
+      native::look_accumulation_mode = mode;
+      for (uint32_t sequence = 0; sequence < 2; ++sequence) {
+        native::look_chain_test_clock_ns = kPairedTimeNs + sequence * kPairedFrameNs;
+        const auto result = render_frame("same-source mapped clean SR reference",
+            {.reset = sequence == 0 ? 1 : 0, .jitter_x = 0.f, .alpha_phase = 2}, 2, true);
+        auto& owner = native::features.at(handle);
+        const auto& endpoint = owner.slots[0].look_history;
+        const auto& timeline = endpoint.state.timeline;
+        Check(owner.render_session != nullptr && owner.render_session->slots[0].look_history.state.timeline.published == 0
+                  && result.model_calls_before_sr == 1, "positive mixed exit observes only after actual SR");
+        if (mode == 0) {
+          Check(timeline.published == 0, "explicit Off never records mixed history");
+          spatial_bytes = result.sr_rgba;
+          continue;
+        }
+        Check(timeline.published != 0 && timeline.layout.chain_passes == 2
+                  && timeline.observation.time.ticks == native::look_chain_test_clock_ns
+                  && timeline.spatial.source.sequence != 0 && endpoint.width == SR_SIZE && endpoint.height == SR_SIZE,
+              "the proven mapped copy publishes a single terminal history on the larger SR grid");
+        if (mode == 1 && sequence == 0) {
+          Check(result.sr_rgba == spatial_bytes, "cold ordinary mixed exit delivers exact spatial pixels and current alpha");
+          // Sample an actual packed GPU payload, not just the receipt.
+          auto* words = endpoint.buffers[timeline.written];
+          auto readback = gpu.Buffer(3 * sizeof(uint32_t), D3D12_HEAP_TYPE_READBACK);
+          constexpr auto state_uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+          gpu.Transition(words, state_uav, D3D12_RESOURCE_STATE_COPY_SOURCE);
+          gpu.list->CopyBufferRegion(readback.Get(), 0, words, kSample * 12u, 3 * sizeof(uint32_t));
+          gpu.Transition(words, D3D12_RESOURCE_STATE_COPY_SOURCE, state_uav);
+          gpu.Submit(Gpu::SubmissionOwner::NATIVE_HOOK);
+          std::array<uint32_t, 3> packed{};
+          void* bytes = nullptr;
+          Check(SUCCEEDED(readback->Map(0, nullptr, &bytes)), "map mixed terminal packed history");
+          std::memcpy(packed.data(), bytes, sizeof(packed));
+          const D3D12_RANGE no_writes{0, 0};
+          readback->Unmap(0, &no_writes);
+          uint16_t delivered_red = 0;
+          std::memcpy(&delivered_red, result.sr_rgba.data() + kSample * sizeof(ColorPixel), sizeof(delivered_red));
+          const float expected = (DirectX::PackedVector::XMConvertHalfToFloat(delivered_red) - .25f)
+              / timeline.layout.reference_white;
+          const float stored = DirectX::PackedVector::XMConvertHalfToFloat(static_cast<uint16_t>(packed[0]));
+          Check((packed[2] >> 30) == 3u && std::abs(expected) > .005f
+                    && std::abs(stored - expected) <= std::max(.001f, std::abs(expected) * .003f),
+                "the physical mixed history is the full final edit relative to the actually copied clean color");
+        }
+      }
+    }
+    native::look_clean_sr_reference = nullptr;
+    native::look_chain_test_clock_ns = 0;
+    native::look_chain_exit_experiment = false;
+    native::look_accumulation_pre_sr = false;
+    std::cout << "PASS mixed Look known SR copy modes=0/1/2: real 16x16-to-32x32 copy and full endpoint GPU history\n";
+
 
     std::cout << "PASS two-Pass Render x2 evidence=WARP+MOCK cadence=2/0/2/0, working grids=16x16/12x12, "
                  "terminal GPU pixels, temporal layer history, tail and original SR failure recovery\n";
