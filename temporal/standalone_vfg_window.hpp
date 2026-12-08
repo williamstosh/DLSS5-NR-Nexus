@@ -120,7 +120,7 @@ struct Batch {
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::array<uint64_t, vfg::MAX_OUTPUT_SLOTS> ready_qpc{};
   std::atomic_uint64_t input_ready_qpc{0};
-  uint64_t closed_qpc = 0, input_ready_at_close_qpc = 0;
+  uint64_t closed_qpc = 0, input_ready_at_close_qpc = 0, input_completed_at_close = 0;
   uint32_t ready_at_close = 0, duplicates_at_close = 0, accepted_phases = 0, busy_phases = 0;
   bool finished_at_close = false;
 #endif
@@ -929,6 +929,9 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingUInt32(static_cast<uint32_t>(preparation_), "Preparation"),
         TraceLoggingUInt64(!generated && batch != nullptr ? batch->closed_qpc : 0, "PhaseCloseQpc"),
         TraceLoggingUInt64(!generated && batch != nullptr ? batch->input_ready_at_close_qpc : 0, "InputReadyAtCloseQpc"),
+        TraceLoggingUInt64(!generated && batch != nullptr ? batch->input_value : 0, "InputFenceValue"),
+        TraceLoggingUInt64(!generated && batch != nullptr ? batch->input_completed_at_close : 0, "InputFenceCompletedAtClose"),
+        TraceLoggingInt64(std::chrono::duration_cast<std::chrono::microseconds>(pending.source.late_pacing_time).count(), "LatePacingUs"),
         TraceLoggingUInt32(!generated && batch != nullptr ? batch->ready_at_close : 0, "ReadyPhaseMaskAtClose"),
         TraceLoggingUInt32(!generated && batch != nullptr ? batch->duplicates_at_close : 0, "DuplicatePhaseMaskAtClose"),
         TraceLoggingUInt32(!generated && batch != nullptr ? batch->accepted_phases : 0, "AcceptedPhaseMask"),
@@ -1071,6 +1074,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     if (xefg_stage_timing::Enabled()) {
       batch.closed_qpc = xefg_stage_timing::Qpc();
       batch.input_ready_at_close_qpc = batch.input_ready_qpc.load(std::memory_order_acquire);
+      batch.input_completed_at_close = pending.images->input_ready->GetCompletedValue();
       batch.ready_at_close = batch.ready_phases.load(std::memory_order_acquire);
       batch.duplicates_at_close = batch.duplicate_phases.load(std::memory_order_acquire);
       batch.finished_at_close = batch.finished.load(std::memory_order_acquire);
