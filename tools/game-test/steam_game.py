@@ -35,6 +35,12 @@ PROFILES = {
         "direct_steam_environment": True, "steam_arguments": ("-dx12",),
         "scenes": ("window", "continue"),
     },
+    "pal7": {
+        "app_id": "1543030", "install_dir": "仙剑奇侠传七",
+        "exe": "Pal7/Binaries/Win64/Pal7-Win64-Shipping.exe",
+        "save_dir": "Pal7/Saved/steam", "save_glob": "*/*.sav",
+        "scenes": ("window", "continue-103"),
+    },
     "stray": {
         "app_id": "1332010", "install_dir": "Stray",
         "exe": "Hk_project/Binaries/Win64/Stray-Win64-Shipping.exe",
@@ -181,7 +187,7 @@ class SteamSession(runner.Session):
                 self.event("window", **self.window)
                 return
             time.sleep(.4)
-        raise TimeoutError("The owned FF XV process did not open its verified window")
+        raise TimeoutError("The owned Steam game did not open its verified window")
 
     def launch(self):
         if runner.process_inventory(self.cfg["executable"]):
@@ -212,6 +218,8 @@ class SteamSession(runner.Session):
                 if not desktop.same_process(self.window):
                     raise RuntimeError("Owned game exited before its first usable window")
                 windows = bound_windows(self.window)
+                if self.cfg.get("pal7_engine_log"):
+                    windows = self.pal7_render_windows(windows)
                 if len(windows) > 1:
                     raise RuntimeError("Multiple windows belong to this game; refusing input")
                 if windows:
@@ -223,6 +231,72 @@ class SteamSession(runner.Session):
                     return
             time.sleep(.35)
         raise TimeoutError("Steam did not produce the exact game process and a window")
+
+    def pal7_render_windows(self, windows):
+        import pal7_scene
+
+        title = Path(self.cfg["install"]).name
+        matches = [window for window in windows
+                   if window["title"] == title and desktop.window_alive(window)]
+        if not matches:
+            return []
+        try:
+            with Path(self.cfg["pal7_engine_log"]).open("rb") as stream:
+                stream.seek(max(0, os.fstat(stream.fileno()).st_size - 2_500_000))
+                log = stream.read(2_500_000).decode("utf-8", "replace")
+        except FileNotFoundError:
+            return []
+        started = datetime.fromtimestamp((self.window["created"] - FILETIME_EPOCH) / 1e7)
+        return matches if pal7_scene.login_ready(log, started) else []
+
+    def pal7_continue(self):
+        import pal7_scene
+
+        save = Path(self.cfg["save_path"])
+        template = Path(self.cfg["reference_image"])
+        if runner.sha(template) != self.cfg["reference_sha256"]:
+            raise RuntimeError("PAL7 reference changed after preflight")
+        deadline = time.monotonic() + self.cfg["load_timeout"]
+        scratch = self.out / "pal7-latest-menu.png"
+        engine = Path(self.cfg["pal7_engine_log"])
+        with pal7_scene.reference_image(template) as reference:
+            while time.monotonic() < deadline:
+                desktop.capture(self.window, scratch, activate=False)
+                with pal7_scene.Image.open(scratch) as image:
+                    found = pal7_scene.locate_continue(image, reference)
+                if found is not None:
+                    break
+                time.sleep(.35)
+            else:
+                raise TimeoutError("The owned PAL7 window did not show the verified 4K Continue menu")
+        if (pal7_scene.latest_continue_save(Path(self.cfg["pal7_save_root"])) != save
+                or runner.sha(save) != self.cfg["save_sha256"]):
+            raise RuntimeError("PAL7 Continue save changed after preflight")
+        x, y, scores = found
+        with engine.open("rb") as stream:
+            initial = os.fstat(stream.fileno())
+            offset = stream.seek(0, os.SEEK_END)
+            self.event("pal7_continue", point=[x, y], scores=scores, log_offset=offset,
+                       image_sha256=runner.sha(scratch))
+            desktop.click(self.window, x, y, activate=False)
+            while time.monotonic() < deadline:
+                desktop.require_foreground(self.window, "PAL7 save confirmation")
+                current = engine.stat()
+                count = current.st_size - offset
+                if (current.st_dev, current.st_ino) != (initial.st_dev, initial.st_ino) or count < 0:
+                    raise RuntimeError("PAL7 log rotated or truncated during Continue")
+                if count > 2_500_000:
+                    raise RuntimeError("PAL7 log exceeded the bounded scene window")
+                stream.seek(offset)
+                fresh = stream.read(count).decode("utf-8", "replace").rpartition("\n")[0]
+                if pal7_scene.loaded_save_103(fresh):
+                    self.status["save_load"] = "pal7_save_103_level_001_confirmed"
+                    runner.dump(self.out / "scene.json", dict(time=runner.stamp(), scene="continue-103",
+                        save="103.sav", saved_file_sha256=self.cfg["save_sha256"], identity=self.window,
+                        observed_map="Level_001", game_log_bytes_after_click=count))
+                    return
+                time.sleep(.25)
+        raise TimeoutError("No scene receipt after the verified PAL7 Continue click")
 
     def verify_module(self):
         # Candidate matching and module loading are separate evidence; neither
@@ -273,6 +347,8 @@ class SteamSession(runner.Session):
                 time.monotonic() + self.cfg["load_timeout"], self.event)
             self.status["save_load"] = "bridge_curse_checkpoint_confirmed"
             runner.dump(self.out / "scene.json", dict(time=runner.stamp(), identity=self.window, **scene))
+        if self.cfg["steam_scene"] == "continue-103":
+            self.pal7_continue()
         if self.cfg["steam_scene"] == "hammerhead-05":
             self.ffxv_05()
         if self.cfg["steam_scene"] == "dead-city":
@@ -447,6 +523,25 @@ def resolve_target(args):
         cfg.update(direct_steam_environment=True, direct_window_prefix=profile.get("direct_window_prefix", ""))
     if args.game == "ffxv":
         configure_ffxv(cfg, args)
+    if args.game == "pal7":
+        import pal7_scene
+
+        source = Path(os.environ["LOCALAPPDATA"]) / "Pal7/Saved"
+        config = source / "Config/WindowsNoEditor/GameUserSettings.ini"
+        cfg.update(pal7_engine_log=str(source / "Logs/Pal7.log"), startup_timeout=70)
+        if config.is_file():
+            cfg["lock_files"].append(str(config))
+        if args.scene == "continue-103":
+            save = pal7_scene.latest_continue_save(savedir)
+            reference_dir = args.reference_dir or runner.ROOT / ".local/game-test/pal7-reference"
+            reference = (reference_dir / pal7_scene.CONTINUE_IMAGE).resolve(strict=True)
+            if reference.drive.upper() != "D:":
+                raise ValueError("PAL7 reference must be local to D:")
+            with pal7_scene.reference_image(reference):
+                pass
+            cfg.update(pal7_save_root=str(savedir), save_path=str(save), save_sha256=runner.sha(save),
+                       reference_image=str(reference), reference_sha256=runner.sha(reference),
+                       navigation_input="mouse")
     if args.capture_script:
         script = runner.capture_script_path(args.capture_script)
         cfg.update(capture_script=str(script), capture_script_sha256=runner.sha(script))

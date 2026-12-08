@@ -1,7 +1,8 @@
-"""Read-only PAL7 scene checks reused from the observed DX12 4K continue flow."""
+"""PAL7 scene checks reused from observed DX12 title and save flows."""
 import argparse
 import json
 import math
+import re
 from pathlib import Path, PureWindowsPath
 
 import numpy as np
@@ -12,6 +13,13 @@ CONTINUE_X = 1955
 MENU_ROWS = ((1251, 185), (1348, 250), (1650, 250))
 MENU_MIN_SCORE = 0.90
 SAVE_NAME = "110.sav"
+CONTINUE_SAVE = "103.sav"
+CONTINUE_IMAGE = "continue-4k.png"
+LOGIN_DONE = re.compile(
+    r"^\[(\d{4}\.\d{2}\.\d{2}-\d{2}\.\d{2}\.\d{2}:\d{3})\]\[\s*\d+\]"
+    r"LogLoad: Took [\d.]+ seconds to LoadMap\(/Game/Designer/Level/Login\)$")
+WORLD_ACTORS = "LogStreaming: Display: UWorld::AddToWorld: routing Initialize on actors for /Game/Designer/Level/Level_001/"
+WORLD_RENDER = "LogD3D12RHI: Creating RTPSO "
 LOAD_PREFIX = "LoadGame, Load from "
 MAP_LOADED = "Loading Done  map resoure: 1001"
 
@@ -44,6 +52,56 @@ def locate_continue(scene, reference):
     # All passing offsets are inside the same observed control.
     _, dx, dy, scores = max(possibilities)
     return CONTINUE_X + dx, MENU_ROWS[0][0] + dy, scores
+
+
+def reference_image(path):
+    with Image.open(path) as image:
+        reference = image.convert("RGB")
+    if locate_continue(reference, reference) is None:
+        raise ValueError("PAL7 reference must contain three visible glyphs in the verified 4K layout")
+    return reference
+
+
+def latest_continue_save(save_root):
+    matches = sorted(save_root.glob(f"*/{CONTINUE_SAVE}"))
+    if len(matches) != 1:
+        raise ValueError("PAL7 Continue needs a unique local 103.sav")
+    expected = matches[0]
+    peers = [p for p in expected.parent.glob("*.sav") if p.stem.isdecimal()]
+    latest_ns = max(p.stat().st_mtime_ns for p in peers)
+    newest = [p for p in peers if p.stat().st_mtime_ns == latest_ns]
+    if newest != [expected]:
+        raise ValueError("PAL7 Continue would not select the verified 103.sav")
+    return expected
+
+
+def login_ready(log, game_started):
+    earliest = game_started.strftime("%Y.%m.%d-%H.%M.%S:%f")[:-3]
+    return any(match and match[1] >= earliest
+               for match in map(LOGIN_DONE.fullmatch, log.splitlines()))
+
+
+def loaded_save_103(session_log):
+    """Match a fresh ordered save request, then real Level_001 activity or map completion."""
+    requested = False
+    actors = False
+    complete = False
+    for line in session_log.splitlines():
+        if LOAD_PREFIX in line:
+            name = PureWindowsPath(line.split(LOAD_PREFIX, 1)[1].strip()).name.casefold()
+            if name in ("global.sav", "meta_data.sav"):
+                continue
+            if name != CONTINUE_SAVE:
+                raise ValueError("PAL7 Continue opened a different save")
+            requested, actors, complete = True, False, False
+        elif requested:
+            if line.rstrip().removesuffix(".").rstrip().endswith(MAP_LOADED):
+                complete = True
+            elif WORLD_ACTORS in line:
+                actors = True
+            elif actors and WORLD_RENDER in line:
+                complete = True
+    return complete
 
 
 def loaded_save_110(session_log):

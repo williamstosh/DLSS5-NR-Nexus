@@ -1,11 +1,18 @@
 import contextlib
 import io
+from datetime import datetime
+import os
+from pathlib import Path
+import sys
 import unittest
 from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
 import pal7_scene as pal
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from project_temp import project_temporary_directory
 
 
 def menu(*, dx=0, dy=0, omit=None):
@@ -58,6 +65,48 @@ class LoadedLogTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pal.loaded_save_110(self.request + ".old\n" + self.loaded)
         self.assertFalse(pal.loaded_save_110("\n".join([self.request, self.loaded, self.request])))
+
+
+class LiveContinueTests(unittest.TestCase):
+    def test_login_is_current_and_is_the_actual_loaded_level(self):
+        line = "[2026.12.08-14.16.49:624][843]LogLoad: Took 0.139809 seconds to LoadMap(/Game/Designer/Level/Login)"
+        started = datetime(2026, 12, 8, 14, 16, 17)
+        self.assertTrue(pal.login_ready(line, started))
+        self.assertFalse(pal.login_ready(line.replace("14.16.49", "14.16.15"), started))
+        self.assertFalse(pal.login_ready(line.replace("/Login)", "/StartupMap)"), started))
+        self.assertFalse(pal.login_ready(line.replace("Took ", "LoadMap: "), started))
+
+    def test_ordered_world_on_the_verified_save(self):
+        request = r"[2026.12.08-14.18.22:034][503]Paladin_Save: !!! LoadGame, Load from C:\Local\103.sav"
+        actors = pal.WORLD_ACTORS + "LEV_001_MainQuest_Chapter01 took (less than) 29.70 ms"
+        render = pal.WORLD_RENDER + "438 shaders"
+        def confirmed(*lines):
+            return pal.loaded_save_103("\n".join(lines))
+        self.assertTrue(confirmed(request, render, actors, render))
+        self.assertTrue(confirmed(request, "  Loading Done  map resoure: 1001 . "))
+        self.assertFalse(confirmed(request, render, actors))
+        self.assertFalse(confirmed(actors, render, request))
+        self.assertFalse(confirmed(request, actors.replace("Level_001", "Level_0012"), render))
+        self.assertFalse(confirmed(request, actors, render, request))
+        with self.assertRaisesRegex(ValueError, "different save"):
+            confirmed(request, actors, render, request.replace("103.sav", "102.sav"))
+
+    def test_continue_refuses_another_newest_save_or_a_tie(self):
+        with project_temporary_directory() as temporary:
+            root = Path(temporary)
+            account = root / "account"
+            account.mkdir()
+            target = account / "103.sav"
+            older = account / "102.sav"
+            for item in (target, older):
+                item.touch()
+            os.utime(target, ns=(3000000000, 3000000000))
+            os.utime(older, ns=(2000000000, 2000000000))
+            self.assertEqual(pal.latest_continue_save(root), target)
+            for newer_time in (3000000000, 4000000000):
+                os.utime(older, ns=(newer_time, newer_time))
+                with self.assertRaisesRegex(ValueError, "would not select"):
+                    pal.latest_continue_save(root)
 
 
 class CliInputTests(unittest.TestCase):

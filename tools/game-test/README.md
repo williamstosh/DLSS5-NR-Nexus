@@ -18,7 +18,9 @@
   并保护配置和存档至进程退出。进档后可传 `-CaptureScript` 和 `-CaptureSeconds` 启动采集。
 - **最终幻想 XV Steam**：`./tools/game-test/run-steam-game.ps1 -Game ffxv -Scene hammerhead-05 -Preflight`。
   复用已实机用过的游戏直启和手柄进 05 存档流程。需要通过本地存档、配置、参考图和手柄工具预检。`window` 仅检查窗口入口；迁入版尚待正式实机验证。
-- **仙剑奇侠传 7 DX12**：见 [PAL7 场景识别](PAL7.md)。可离线识别 4K 继续画面并按本局日志核对 110 号存档和地图 1001；此工具不启动、输入或关闭游戏。
+- **仙剑奇侠传 7 Steam／DX12**：`./tools/game-test/run-steam-game.ps1 -Game pal7 -Scene continue-103 -Preflight`。
+  `window` 核验实际主窗口；`continue-103` 用 4K 菜单模板确认「继续」，核对 103 号存档加载到 Level_001，然后可采集。
+  见 [PAL7 运行方法及旧 110 对照](PAL7.md)。迁入组合已做无启动预检，首次实机待验。
 - **博德之门 3 Vulkan**：见 [BG3 场景识别](BG3.md)。复用已保存 OCR 选项与精确存档到加载地图的日志校验；此工具不启动、输入或关闭游戏。
 - **如龙 8 Xbox／4K**：见 [如龙 8 场景识别](LAD8.md)。复用载档前后六种已观察状态的图像判断；不启动、输入或关闭游戏。
 - **Luto**：见 [Luto 标题验证](LUTO.md)。复用真实采集前后的主菜单 OCR 判据，仅核标题状态，不是进档或游戏入口。

@@ -81,6 +81,28 @@ class SteamLaunchTests(unittest.TestCase):
             find_owned.assert_called_once_with({}, {"deadline": 1})
 
 
+class Pal7EntryTests(unittest.TestCase):
+    def test_match_only_the_real_window_after_its_own_login(self):
+        import datetime
+
+        with project_temporary_directory() as temporary:
+            out = Path(temporary)
+            source = out / "Pal7.log"
+            sess = steam_game.SteamSession.__new__(steam_game.SteamSession)
+            received = datetime.datetime(2026, 12, 8, 14, 16, 17).timestamp()
+            sess.window = {"created": int(received * 1e7) + steam_game.FILETIME_EPOCH}
+            sess.cfg = {"install": str(out / "Pal7 Fixture"), "pal7_engine_log": str(source)}
+            splash = {"title": "Loading"}
+            real = {"title": "Pal7 Fixture"}
+            with patch.object(steam_game.desktop, "window_alive", return_value=True):
+                self.assertEqual(sess.pal7_render_windows([splash, real]), [])
+                format_line = "[2026.12.08-{}:624][843]LogLoad: Took 0.139809 seconds to LoadMap(/Game/Designer/Level/Login)\n"
+                source.write_text(format_line.format("14.16.15"), encoding="utf-8")
+                self.assertEqual(sess.pal7_render_windows([splash, real]), [])
+                source.write_text(format_line.format("14.16.49"), encoding="utf-8")
+                self.assertEqual(sess.pal7_render_windows([splash, real]), [real])
+
+
 class StraySceneTests(unittest.TestCase):
     def test_gvas_zone_and_truncation(self):
         with project_temporary_directory() as temporary:

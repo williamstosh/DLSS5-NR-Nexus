@@ -1686,6 +1686,8 @@ def run_attempt(cfg, out):
     if cfg.get('steam_scene'):
         worker_sources += ('steam_game.py', 'stray_scene.py', 'virtual_controller.py', 'steam_tracking.py',
                            'ffxv_scene.py', 'bridge_curse_scene.py')
+        if cfg.get('game') == 'pal7':
+            worker_sources += ('pal7_scene.py',)
     for name in worker_sources:
         shutil.copyfile(HERE / name, source / name)
         sources.append(dict(name=name, sha256=sha(source / name)))
