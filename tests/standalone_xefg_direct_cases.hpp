@@ -268,19 +268,19 @@ void RunFirstGateFeedback(const Check& check) {
   const Statistics stats{1, 233, 114, 116, 105, 19, 19};
   const Retrace prior{1, 6, 101, 106};
   const Retrace next{1, 7, 106, 120};
-  check(MayOpenBeforeSchedule(next_batch, base, stats, prior, next, 121, 130, true)
-            && !MayOpenBeforeSchedule(next_batch, base, stats, prior, next, 121, 130, false)
-            && !MayOpenBeforeSchedule(next_batch, base, stats, prior, next, 119, 130, true),
-        "an early first gate requires a completed copy and the next measured retrace after B statistics");
+  check(MayOpenBeforeSchedule(next_batch, base, stats, prior, next, 121, 130)
+            && !MayOpenBeforeSchedule(next_batch, base, stats, prior, next, 119, 130)
+            && !MayOpenBeforeSchedule(next_batch, base, stats, prior, next, 130, 130),
+        "the adjacent B's measured retrace can advance the first gate before its scheduled release");
   auto stale = stats;
   ++stale.binding;
   auto other_base = base;
   ++other_base.ordinal;
   auto missed_retrace = next;
   ++missed_retrace.sequence;
-  check(!MayOpenBeforeSchedule(next_batch, base, stale, prior, next, 121, 130, true)
-            && !MayOpenBeforeSchedule(next_batch, other_base, stats, prior, next, 121, 130, true)
-            && !MayOpenBeforeSchedule(next_batch, base, stats, prior, missed_retrace, 121, 130, true),
+  check(!MayOpenBeforeSchedule(next_batch, base, stale, prior, next, 121, 130)
+            && !MayOpenBeforeSchedule(next_batch, other_base, stats, prior, next, 121, 130)
+            && !MayOpenBeforeSchedule(next_batch, base, stats, prior, missed_retrace, 121, 130),
         "a stale binding, unknown base ordinal, or discontinuous refresh cannot advance the first gate");
   BaseFrameFeedback feedback;
   feedback.Reset(1);

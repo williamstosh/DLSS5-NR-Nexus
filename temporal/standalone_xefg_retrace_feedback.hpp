@@ -63,12 +63,12 @@ constexpr bool IsSubsequentRetrace(const Retrace& prior, const Retrace& next, ui
 }
 
 // This calculation does not own the gate, queue, or display worker. Its caller
-// supplies a completed copy, the current writer's exact accepted B, a valid
-// statistics receipt, and two successive verified waits on that physical output.
+// supplies the current writer's exact accepted B, a valid statistics receipt,
+// and two successive verified waits on that physical output.
 constexpr bool MayOpenBeforeSchedule(const Source& current, const Base& base,
                                      const Statistics& stats, const Retrace& prior, const Retrace& next,
-                                     int64_t now_qpc, int64_t scheduled_qpc, bool copy_ready) noexcept {
-  return copy_ready && now_qpc < scheduled_qpc && IsNext(base.source, current)
+                                     int64_t now_qpc, int64_t scheduled_qpc) noexcept {
+  return now_qpc < scheduled_qpc && IsNext(base.source, current)
       && stats.binding == current.binding && base.ordinal != 0 && stats.ordinal == base.ordinal
       && base.receipt_qpc > 0 && stats.sampling_qpc >= base.receipt_qpc
       && stats.received_qpc >= stats.sampling_qpc && stats.received_qpc <= now_qpc
@@ -268,13 +268,13 @@ class GateFrameWitness {
     if (Active()) state_->feedback.Accept(base);
   }
 
-  bool MayOpen(const Source& source, int64_t now, int64_t scheduled, bool copy_ready) const noexcept {
-    if (!copy_ready || state_ == nullptr || !state_->OnOriginalDisplay()) return false;
+  bool MayOpen(const Source& source, int64_t now, int64_t scheduled) const noexcept {
+    if (state_ == nullptr || !state_->OnOriginalDisplay()) return false;
     const auto bound = state_->feedback.Proof();
     if (!bound) return false;
     const auto waits = observer_.Read();
     return waits && MayOpenBeforeSchedule(source, bound->accepted, bound->statistics,
-                                          waits->previous, waits->latest, now, scheduled, copy_ready);
+                                          waits->previous, waits->latest, now, scheduled);
   }
 
  private:

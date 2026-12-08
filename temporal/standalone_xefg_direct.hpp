@@ -352,8 +352,11 @@ class Gate {
         const auto now_qpc = Qpc();
         const auto now = ToNs(now_qpc);
         if (plan.PollBeforeOpen(now, completed >= value)) break;
+        // The DX11 relay queues the back-buffer copy and ready Signal ahead
+        // of the gate on the display queue. Once the prior B has scanned,
+        // signal before the copy retires to avoid stopping that queue again.
         if (item.allow_retrace && frame_witness_.MayOpen({item.source.epoch, item.source.sequence, item.source.sdk_present_id, item.generation},
-                                   now_qpc, AsQpc(plan.signal_ns), plan.ready_before_ns != 0)) {
+                                   now_qpc, AsQpc(plan.signal_ns))) {
           break;
         }
         const bool watch_ready = plan.ready_before_ns == 0;
