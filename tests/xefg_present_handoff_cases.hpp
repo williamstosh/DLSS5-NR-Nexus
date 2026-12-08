@@ -497,6 +497,10 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
         "no real Present, model evaluation, or NR submission occurred before the first color");
   warm("initial-sdk", &route, true);
   check_green("first-delivered-color-is-green", session);
+  if (native::NgxLoaderView().original_nr_exports) {
+    Check(native::BoundOriginalNrRecordingFace(gpu.device.Get()) == gpu.device.Get(),
+          "real Init and model evaluation prove the hot handoff's ordinary recording face");
+  }
   frame("on-last-scene-a", &route, scene_a, 0, false, true, true, 0);
   frame("on-menu-no-id", &route, menu, -1, false, true, true, 1);
   frame("on-menu-continued-no-id", &route, menu, -1, false, true, true, 0);

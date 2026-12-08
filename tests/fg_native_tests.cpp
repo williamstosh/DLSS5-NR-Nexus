@@ -5783,6 +5783,12 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         native::ngx_loader_staging = {};
         native::ngx_loader_staging.nr_ready = true;
         native::ngx_loader_staging.nr_module = test_module;
+        if (handoff_only) {
+          // The handoff's warm untagged Present has to inherit a real match
+          // to the ordinary provider previously initialized and evaluated.
+          native::ngx_loader_staging.original_nr_exports = true;
+          native::ngx_loader_staging.nr_image_generation = 1;
+        }
         native::ngx_loader_staging.init = native::direct_api.init;
         native::ngx_loader_staging.create = CreateModel;
         native::ngx_loader_staging.evaluate = EvaluateModel;
