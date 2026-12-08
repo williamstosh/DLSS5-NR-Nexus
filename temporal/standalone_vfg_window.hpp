@@ -478,12 +478,6 @@ inline void RunGeneratorWorker(Worker& worker) {
           if (!error.Ok()) break;
 
           const auto phase = submitted.phase;
-          const auto next_phase = phase + 1;
-          const bool has_next = next_phase < batch.EndPhase() && !batch.cancelled.load(std::memory_order_acquire);
-          // Start the next CUDA phase while the compute queue checks this
-          // one. Publish first if the next slot still needs allocation.
-          const bool overlap = has_next && generator->OutputSlot(next_phase - 1).resource != nullptr;
-          auto next = (overlap ? submit_phase(next_phase) : vfg::PhaseSubmission{});
           const auto result = generator->FinishEndpointCheck(submitted);
 #if defined(NR_NEXUS_DEV_CONTROL)
           phase_work[phase - 1].endpoint_complete = stamp();
@@ -510,8 +504,11 @@ inline void RunGeneratorWorker(Worker& worker) {
             phases.fetch_or(1u << phase, std::memory_order_release);
             worker.wake.notify_all();
           }
-          if (has_next && !overlap && !batch.cancelled.load(std::memory_order_acquire)) next = submit_phase(next_phase);
-          submitted = next;
+          const auto next_phase = phase + 1;
+          if (next_phase >= batch.EndPhase() || batch.cancelled.load(std::memory_order_acquire)) break;
+          // A warm SDK call can block for longer than the comparison. Publish
+          // this image before letting a later phase use its display opportunity.
+          submitted = submit_phase(next_phase);
           error = submitted.error;
         }
       }
