@@ -76,7 +76,9 @@ constexpr uint32_t kSlotServiceStart = kSlotCopyBackEnd + 1;
 constexpr uint32_t kSlotServiceEnd = kSlotServiceStart + 1;
 constexpr uint32_t kSlotChainLookStart = kSlotServiceEnd + 1;
 constexpr uint32_t kSlotChainLookEnd = kSlotChainLookStart + 1;
-constexpr uint32_t kSlotCount = kSlotChainLookEnd + 1;
+constexpr uint32_t kSlotChainReferenceStart = kSlotChainLookEnd + 1;
+constexpr uint32_t kSlotChainReferenceEnd = kSlotChainReferenceStart + 1;
+constexpr uint32_t kSlotCount = kSlotChainReferenceEnd + 1;
 
 // 64 slots per segment keeps the readback stride at 512 bytes, the alignment
 // ResolveQueryData requires for its buffer offset.
@@ -160,6 +162,16 @@ struct PassStats {
   SpatialWork spatial;
 };
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct AccumulationWork {
+  std::shared_ptr<const look::ColorReceipt> receipt;
+  uint32_t observation_count = 0;
+  uint32_t transport_count = 0;
+  uint32_t pass_mask = 0;
+  bool chain_exit = false;
+};
+#endif
+
 struct Segment {
   uint32_t base = 0;   // first heap slot (== index * kSlotsPerEval)
   uint32_t count = 0;  // highest slot written + 1 (the resolve range)
@@ -188,6 +200,7 @@ struct Segment {
   uint64_t diagnostic_token = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t benchmark_token = 0;
+  AccumulationWork look_work;
 #endif
   adaptive_resolution::Frame adaptive;
   std::shared_ptr<look::ColorReceipt> color_delivery;
@@ -207,6 +220,11 @@ struct Stats {
   uint32_t look_us = 0;  // part of resolve_us: the look stage's own span
   uint32_t chain_look_us = 0;  // Separate output dispatch; included in total_us.
   bool chain_look_measured = false;
+  uint32_t chain_reference_us = 0;
+  bool chain_reference_measured = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  AccumulationWork look_work;
+#endif
   uint32_t linearize_us = 0;
   uint32_t commit_us = 0;
   uint32_t copies_us = 0;
@@ -583,6 +601,24 @@ inline bool Publish(const Segment& s, bool log, const void* queue) {
       next.copies_us -= std::min(next.copies_us, next.chain_look_us);
     }
   }
+  const uint64_t reference_slots = (uint64_t{1} << kSlotChainReferenceStart) | (uint64_t{1} << kSlotChainReferenceEnd);
+  if ((s.written & reference_slots) != 0) {
+    if (!has_span(kSlotChainReferenceStart, kSlotChainReferenceEnd)
+        || q[kSlotChainReferenceStart] < q[kSlotFrameStart] || q[kSlotChainReferenceEnd] > q[kSlotCopyBackEnd]) {
+      Reject(s, SampleState::INVALID_TIMESTAMPS);
+      return false;
+    }
+    next.chain_reference_us = delta_us(kSlotChainReferenceStart, kSlotChainReferenceEnd);
+    next.chain_reference_measured = true;
+    const auto linearize_begin = ((s.written >> kSlotCopyInEnd & 1) != 0 ? kSlotCopyInEnd : kSlotFrameStart);
+    if (has_span(linearize_begin, kSlotLinearizeEnd) && q[kSlotChainReferenceStart] >= q[linearize_begin]
+        && q[kSlotChainReferenceEnd] <= q[kSlotLinearizeEnd]) {
+      next.linearize_us -= std::min(next.linearize_us, next.chain_reference_us);
+    }
+  }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  next.look_work = s.look_work;
+#endif
   next.commit_us = delta_us(kSlotCommitStart, kSlotCommitEnd);
   next.own_us = next.total_us - next.eval_us;
   next.width = s.width;
@@ -899,6 +935,22 @@ inline void MarkEditReuse(ID3D12GraphicsCommandList* command_list, uint32_t pass
 
 // The finished-color anchor bypasses every layer. Only the frame-level
 // timestamps apply to this recording.
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline void MarkAccumulation(const look::AccumulationCandidate& candidate, uint32_t first, uint32_t count,
+                             bool chain_exit, const std::shared_ptr<const look::ColorReceipt>& receipt) {
+  if (!internal::current.active || count == 0 || first >= kTimerMaxPasses || count > kTimerMaxPasses - first) return;
+  auto& work = internal::segments[internal::current.idx].look_work;
+  work.receipt = receipt;
+  work.chain_exit |= chain_exit;
+  work.pass_mask |= ((1u << count) - 1u) << first;
+  if (candidate.operation == look::AccumulationOperation::OBSERVE) {
+    ++work.observation_count;
+  } else if (candidate.read_prior) {
+    ++work.transport_count;
+  }
+}
+#endif
+
 inline void MarkGroupEditReuse(ID3D12GraphicsCommandList* command_list) {
   if (internal::current.active) {
     internal::segments[internal::current.idx].group_edit_reused = true;
@@ -1076,6 +1128,9 @@ inline void Poll(bool exact_proofs, bool log) {
                      .identity = s.comparison.identity,
                      .recorded_ns = static_cast<int64_t>(s.comparison.recorded_ns),
                      .ordinary_present_reset_epoch = s.ordinary_present_reset_epoch};
+#if defined(NR_NEXUS_DEV_CONTROL)
+          next.look_work = s.look_work;
+#endif
           std::memcpy(next.path, s.path, sizeof(next.path));
           for (uint32_t pass = 0; pass < s.pass_count; ++pass) {
             next.passes[pass].state = SampleState::VALID;

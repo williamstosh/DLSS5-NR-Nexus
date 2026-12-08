@@ -171,6 +171,18 @@ inline Json Snapshot(bool include_spatial = false) {
         const bool timed = raw.sequence == latest->sequence && raw.recorded_ns == latest->recorded_ns && raw.total_us != 0;
         completion["gpu_total_us"] = (timed ? Json(raw.total_us) : Json(nullptr));
         completion["chain_look_us"] = (timed && raw.chain_look_measured ? Json(raw.chain_look_us) : Json(nullptr));
+        completion["chain_reference_us"] = (
+            timed && raw.chain_reference_measured ? Json(raw.chain_reference_us) : Json(nullptr));
+        const auto& work = latest->look_work;
+        const bool accepted = work.receipt != nullptr && work.receipt->verdict.load() == look::ColorAcceptance::ACCEPTED;
+        Json participants = Json::array();
+        for (uint32_t pass = 0; pass < kMaxNrPasses; ++pass) {
+          if ((work.pass_mask & (1u << pass)) != 0u) participants.push_back(pass + 1u);
+        }
+        completion["look_history"] = {{"placement", work.pass_mask == 0u ? "none" : work.chain_exit ? "chain_exit" : "per_pass"},
+            {"passes", std::move(participants)}, {"color_accepted", accepted},
+            {"observations", accepted ? Json(work.observation_count) : Json(nullptr)},
+            {"transports", accepted ? Json(work.transport_count) : Json(nullptr)}};
       }
     }
     stages.push_back({{"stage", stage_plan::Name(static_cast<stage_plan::Stage>(index))},

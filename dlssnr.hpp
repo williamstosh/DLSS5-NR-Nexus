@@ -12447,6 +12447,10 @@ inline PreparedLookHistory PrepareD3D12LookHistory(
   if (!candidate) return {};
   if (had_published_history && !reused_edit && !candidate->read_prior) ++look_history_restarts;
   if (status != nullptr) *status = look::CandidateStatus(*candidate);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  gpu_timers::MarkAccumulation(*candidate, (chain.chain_passes != 0 ? chain.chain_begin : logical_pass),
+      (chain.chain_passes != 0 ? chain.chain_passes : 1u), chain.chain_passes != 0, chain.delivery->receipt);
+#endif
   history.state.pending = look::PendingAccumulation{*candidate, chain.delivery->receipt};
   auto* const half_in = history.buffers[candidate->write_half ^ 1u];
   auto* const half_out = history.buffers[candidate->write_half];
@@ -18272,7 +18276,10 @@ inline bool RecordInline(
     if (res.chain_reference != nullptr && !look_chain.suspended && look_chain.gpu_ordered) {
       auto* input = static_cast<ID3D12Resource*>(clean_sr.input);
       const auto* provider = static_cast<const LookCleanSrReference*>(clean_sr.provider);
-      if (provider->record(command_list, input, res.chain_reference)) {
+      gpu_timers::Mark(command_list, gpu_timers::kSlotChainReferenceStart);
+      const bool clean_recorded = provider->record(command_list, input, res.chain_reference);
+      gpu_timers::Mark(command_list, gpu_timers::kSlotChainReferenceEnd);
+      if (clean_recorded) {
         chain_base = res.chain_reference;
         look_chain.chain_begin = 0;
         look_chain.chain_passes = plan.pass_count;
