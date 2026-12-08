@@ -28,8 +28,7 @@ $independentCases = [ordered]@{
     'native-options-delayed'='^PASS case=native-options-delayed evidence=WARP\+MOCK dev=0$'
     'nr-edit-reuse-contracts-public'='^PASS case=nr-edit-reuse-contracts-public evidence=WARP\+MOCK dev=0$'
     'nr-edit-reuse-render-contracts'='^PASS case=nr-edit-reuse-render-contracts evidence=WARP\+MOCK dev=0$'
-    'look-chain-exit'='^PASS case=look-chain-exit evidence=WARP\+MOCK dev=0
-
+    'look-chain-exit'='^PASS case=look-chain-exit evidence=WARP\+MOCK dev=0$'
     'nr-edit-reuse-present-contracts'='^PASS case=nr-edit-reuse-present-contracts evidence=WARP\+MOCK dev=0$'
     'nr-edit-reuse-xefg-contracts'='^PASS case=nr-edit-reuse-xefg-contracts evidence=WARP\+MOCK dev=0$'
 }
