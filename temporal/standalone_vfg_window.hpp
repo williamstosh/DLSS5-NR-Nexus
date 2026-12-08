@@ -294,7 +294,8 @@ class Window {
   void WaitForTarget(Clock::time_point target) const noexcept;
   Clock::time_point PhysicalScanTime(uint32_t ordinal, Clock::time_point submit_begin) const noexcept;
   PresentFeedback ObservePredecessor(Clock::time_point from, Clock::time_point until,
-                                     uint32_t* observed_ordinal = nullptr, uint32_t* probes = nullptr) const noexcept;
+                                     uint32_t* observed_ordinal = nullptr, uint32_t* probes = nullptr,
+                                     bool follow_queued = false) const noexcept;
   Recording* StartRecording(bool nonblocking, HRESULT* result) noexcept;
   HRESULT SubmitRecording(Recording* recording, Clock::time_point target = {}, Clock::time_point deadline = {}) noexcept;
   HRESULT SealRecording() noexcept;
@@ -879,29 +880,33 @@ inline Clock::time_point Window::PhysicalScanTime(
 }
 
 inline PresentFeedback Window::ObservePredecessor(Clock::time_point from, Clock::time_point until,
-                                                  uint32_t* observed_ordinal, uint32_t* probes) const noexcept {
+                                                  uint32_t* observed_ordinal, uint32_t* probes,
+                                                  bool follow_queued) const noexcept {
   UINT ordinal = 0;
   if (from >= until || Clock::now() >= until || chain_->GetLastPresentCount(&ordinal) != S_OK || ordinal == 0) {
     return PresentFeedback::UNKNOWN;
   }
   // The present ID is display feedback. The refresh time can precede an
   // unsynchronized Present, so it cannot timestamp this observation.
-  const std::array observation_times{from, from + (until - from) / 2};
+  const auto midpoint = from + (until - from) / 2;
+  auto when = from;
   auto feedback = PresentFeedback::UNKNOWN;
-  for (auto when : observation_times) {
+  while (when < until) {
     WaitForTarget(when);
     if (Clock::now() >= until) break;
     DXGI_FRAME_STATISTICS stats{};
     const auto result = chain_->GetFrameStatistics(&stats);
     if (probes != nullptr) ++(*probes);
-    if (result != S_OK) continue;
-    const auto observed = ReadPresentFeedback(ordinal, stats.PresentCount, stats.PresentRefreshCount);
-    if (observed == PresentFeedback::UNKNOWN) continue;
-    feedback = observed;
-    if (feedback == PresentFeedback::DISPLAYED) {
+    const auto observed = (result == S_OK ? ReadPresentFeedback(ordinal, stats.PresentCount, stats.PresentRefreshCount)
+                                          : PresentFeedback::UNKNOWN);
+    if (observed == PresentFeedback::DISPLAYED) {
       if (observed_ordinal != nullptr) *observed_ordinal = ordinal;
-      break;
+      return observed;
     }
+    if (observed == PresentFeedback::QUEUED) feedback = observed;
+    // A predecessor reported as queued can still display after the second
+    // opportunistic probe. Recheck only within the caller's existing cutoff.
+    when = (follow_queued ? Clock::now() + std::chrono::milliseconds(1) : (when < midpoint ? midpoint : until));
   }
   return feedback;
 }
@@ -1331,7 +1336,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
           // is still queued. Give the predecessor the remaining opportunity
           // before placing another I behind it or handing off B.
           const auto began = Clock::now();
-          const auto observed = ObservePredecessor(earliest, deadline, &confirmed_phase);
+          const auto observed = ObservePredecessor(earliest, deadline, &confirmed_phase, nullptr, true);
           const auto after = Clock::now();
 #if defined(NR_NEXUS_DEV_CONTROL)
           if (tracing) pending.deferred_for_predecessor |= 1u << phase;
