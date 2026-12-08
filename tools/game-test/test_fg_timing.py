@@ -176,7 +176,7 @@ class TimingTests(unittest.TestCase):
 class VfgTimingTests(unittest.TestCase):
     def attempt(self, qpc, sequence=2, phase=0, result=0, **overrides):
         fields = dict(PhysicalSwapChain=80, WindowGeneration=7, SourceEpoch=6, SourceSequence=sequence,
-                      Phase=phase, Multiplier=3, ReferenceSequence=sequence - 1 if phase else 0,
+                      Phase=phase, Multiplier=4, ReferenceSequence=sequence - 1 if phase else 0,
                       HResult=result, PresentFlags=0, PresentBeginQpc=qpc - 1, PresentEndQpc=qpc + 3)
         fields.update(overrides)
         return dict(pid=12, tid=34, qpc=qpc + 4, fields={key: str(value) for key, value in fields.items()})
@@ -190,9 +190,13 @@ class VfgTimingTests(unittest.TestCase):
         busy = 0x887a000a
         trace = dict(valid=True, qpc_frequency=1000, attempts=[self.attempt(100, sequence=1),
             self.attempt(110, phase=1, result=busy - (1 << 32), ImageReadyQpc=107),
-            self.attempt(120, phase=1, ImageReadyQpc=107), self.attempt(140, phase=2, ImageReadyQpc=139),
+            self.attempt(120, phase=1, ImageReadyQpc=107, ImageFence=91, ImageFenceValue=3,
+                         ImageFenceCompletedAtPresent=4, InputFence=90, InputFenceValue=11),
+            self.attempt(140, phase=2, ImageReadyQpc=139),
             self.attempt(160, PhaseCloseQpc=155, SourceArrivalQpc=101, InputReadyAtCloseQpc=0,
-                         InputFenceValue=11, InputFenceCompletedAtClose=12, ReadyPhaseMaskAtClose=6,
+                         InputFence=90, InputFenceValue=11, InputFenceCompletedAtClose=12, ReadyPhaseMaskAtClose=6,
+                         ConsideredPhaseMask=14, SubmittedPhaseMaskAtClose=6, RemainingPhaseMaskAtClose=8,
+                         PhaseCloseReason=4, PhaseDeadlineFromArrivalUs=54000, PhaseTargetFromArrivalUs=48000,
                          BusyPhaseMask=2, AcceptedPhaseMask=6, WorkerFinishedAtClose="true")],
             dxgi=self.call(100) + self.call(110, busy) + self.call(120) + self.call(140) + self.call(160))
         display = {(12, 80, qpc): [dict(Dropped="0", msUntilDisplayed="5.0")] for qpc in (100, 110, 120, 160)}
@@ -212,6 +216,15 @@ class VfgTimingTests(unittest.TestCase):
         self.assertIsNone(dropped["displayed_qpc"])
         self.assertIsNone(busy["displayed_qpc"])
         self.assertEqual(after["input_fence_at_close"], "reached")
+        self.assertEqual((first["input_fence"], first["input_fence_value"]), (90, 11))
+        self.assertEqual((after["input_fence"], after["input_fence_completed_at_close"]), (90, 12))
+        self.assertIsNone(first["input_fence_completed_at_close"])
+        self.assertEqual((first["image_fence"], first["image_fence_value"], first["image_fence_completed_at_present"]), (91, 3, 4))
+        self.assertEqual(after["phase_close_reason"], "deadline")
+        self.assertEqual((after["considered_phase_mask"], after["submitted_phase_mask_at_close"],
+                          after["remaining_phase_mask_at_close"]), (14, 6, 8))
+        self.assertEqual((after["phase_target_from_arrival_us"], after["phase_deadline_from_arrival_us"]), (48000, 54000))
+        self.assertIsNone(before["phase_close_reason"])
         self.assertIsNone(after["input_cpu_observed_at_close_qpc"])
         self.assertNotIn("input_gpu_completed_qpc", after)
         self.assertEqual(after["busy_phase_mask"], 2)

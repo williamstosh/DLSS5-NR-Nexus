@@ -338,6 +338,8 @@ ETW_TRACE_PROVIDER = "{9e814aad-3204-11d2-9a82-006008a86939}"
 DXGI_START = {42, 55}
 DXGI_STOP = {43: 42, 56: 55}
 VFG_SOURCE_FIELDS = ("PhysicalSwapChain", "WindowGeneration", "SourceEpoch", "SourceSequence")
+VFG_CLOSE_REASONS = {1: "base_presented", 2: "base_failed", 3: "phases_resolved",
+                     4: "deadline", 5: "no_slot", 6: "output_failed"}
 
 
 def etw_int(value):
@@ -439,6 +441,8 @@ def reduce_vfg_timeline(trace, displays=None):
         begin, end = get("PresentBeginQpc"), get("PresentEndQpc")
         fence_value, completed = get("InputFenceValue") or None, get("InputFenceCompletedAtClose")
         phase_close = get("PhaseCloseQpc") or None
+        close_reason = VFG_CLOSE_REASONS.get(get("PhaseCloseReason")) if phase_close else None
+        image_value = get("ImageFenceValue") or None
         fence_at_close = None
         if phase_close and fence_value and completed is not None:
             fence_at_close = ("device_removed" if completed == (1 << 64) - 1 else
@@ -453,9 +457,18 @@ def reduce_vfg_timeline(trace, displays=None):
                       source_arrival_qpc=get("SourceArrivalQpc") or None, preparation=get("Preparation"),
                       image_ready_qpc=get("ImageReadyQpc") or None, copy_fence=get("CopyFence") or None,
                       copy_fence_value=get("CopyFenceValue") or None, input_fence=get("InputFence") or None,
-                      phase_close_qpc=phase_close, input_cpu_observed_at_close_qpc=get("InputReadyAtCloseQpc") or None,
-                      input_fence_value=fence_value, input_fence_completed_at_close=completed if fence_value else None,
+                      phase_close_qpc=phase_close, phase_close_reason=close_reason,
+                      considered_phase_mask=get("ConsideredPhaseMask"),
+                      remaining_phase_mask_at_close=get("RemainingPhaseMaskAtClose") if phase_close else None,
+                      phase_deadline_from_arrival_us=get("PhaseDeadlineFromArrivalUs"),
+                      phase_target_from_arrival_us=get("PhaseTargetFromArrivalUs"),
+                      input_cpu_observed_at_close_qpc=get("InputReadyAtCloseQpc") or None,
+                      input_fence_value=fence_value,
+                      input_fence_completed_at_close=completed if phase_close and fence_value else None,
                       input_fence_at_close=fence_at_close, late_pacing_us=get("LatePacingUs"),
+                      image_fence=get("ImageFence") or None, image_fence_value=image_value,
+                      image_fence_completed_at_present=get("ImageFenceCompletedAtPresent") if image_value else None,
+                      submitted_phase_mask_at_close=get("SubmittedPhaseMaskAtClose") if phase_close else None,
                       ready_phase_mask_at_close=get("ReadyPhaseMaskAtClose") if phase_close else None,
                       duplicate_phase_mask_at_close=get("DuplicatePhaseMaskAtClose") if phase_close else None,
                       accepted_phase_mask=get("AcceptedPhaseMask") if phase_close else None,
