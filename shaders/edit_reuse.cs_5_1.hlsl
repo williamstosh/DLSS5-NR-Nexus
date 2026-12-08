@@ -35,6 +35,7 @@ cbuffer ReuseConstants : register(b0) {
   uint HistoryVersion1;
   uint HistoryVersion2;
   uint HistoryVersion3;
+  uint SelectionIntersection;  // History3: 1 initializes the output grid, 2 only clears invalid pixels.
 };
 
 // Matches edit_reuse::ColorDomain.
@@ -101,16 +102,21 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         valid = valid && Validity.Load((uint(taps[tap].y) * Size.x + uint(taps[tap].x)) * 4u) != 0u;
       }
     }
+    if (SelectionIntersection != 0u && (SelectionIntersection == 1u || !valid)) {
+      History3.Store((pixel.y * OutputSize.x + pixel.x) * 4u, valid ? 1u : 0u);
+    }
     if (!valid) {
       Target[pixel] = Original.Load(int3(pixel, 0));
       // Each existing layer selection can force the group to original. Clear
       // the same pixel in every candidate, so a later refresh cannot restore
       // an edit that the group actually declined. Old list replays own no
       // bytes in a newer candidate.
-      InvalidateAccumulationPixel(History0, HistoryVersion0, pixel);
-      InvalidateAccumulationPixel(History1, HistoryVersion1, pixel);
-      InvalidateAccumulationPixel(History2, HistoryVersion2, pixel);
-      InvalidateAccumulationPixel(History3, HistoryVersion3, pixel);
+      if (SelectionIntersection == 0u) {
+        InvalidateAccumulationPixel(History0, HistoryVersion0, pixel);
+        InvalidateAccumulationPixel(History1, HistoryVersion1, pixel);
+        InvalidateAccumulationPixel(History2, HistoryVersion2, pixel);
+        InvalidateAccumulationPixel(History3, HistoryVersion3, pixel);
+      }
     }
     return;
   }

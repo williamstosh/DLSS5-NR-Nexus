@@ -958,6 +958,79 @@ int Run() {
       tail_look.accumulation_mode = 0;
     }
 
+    // Capture the real group validity and accepted history, including its
+    // transported zero-model frames, rather than just the render counters.
+    {
+      native::RecreateFeatures();
+      native::look_chain_exit_experiment = true;
+      tail_look.follow = true;
+      same_stage_resolution_cases::stamps = {0x3940, 0x3a80};
+      warm_pair(&full_sizes);
+      const auto read_words = [&](ID3D12Resource* buffer, uint64_t count) {
+        auto readback = gpu.Buffer(count * sizeof(uint32_t), D3D12_HEAP_TYPE_READBACK);
+        gpu.Transition(buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.list->CopyBufferRegion(readback.Get(), 0, buffer, 0, count * sizeof(uint32_t));
+        gpu.Transition(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        gpu.Submit(Gpu::SubmissionOwner::NATIVE_HOOK);
+        std::vector<uint32_t> words(count);
+        void* bytes = nullptr;
+        Check(SUCCEEDED(readback->Map(0, nullptr, &bytes)), "map chain x2 real UAV readback");
+        std::memcpy(words.data(), bytes, words.size() * sizeof(uint32_t));
+        const D3D12_RANGE no_writes{0, 0};
+        readback->Unmap(0, &no_writes);
+        return words;
+      };
+      uint64_t latest_observation = 0;
+      uint32_t transported_original = 0;
+      for (uint32_t sample = 0; sample < cadence.size(); ++sample) {
+        native::look_chain_test_clock_ns = 26'000'000'000 + sample * 16'000'000;
+        const auto wanted = native::look_stability_passes.load();
+        const auto result = render_frame("chain exit full-grid x2", {.reset = sample == 0 ? 1 : 0, .alpha_phase = sample},
+                                         cadence[sample], true);
+        auto& head = render_slots[0];
+        auto& tail = render_slots[1];
+        const auto& history = tail.look_history;
+        const auto& timeline = history.state.timeline;
+        const auto sr_sequence = native::features.at(handle).sr_sequence;
+        const bool refreshed = cadence[sample] == 2;
+        if (refreshed) latest_observation = sr_sequence;
+        std::cout << "OBS chain x2 sample=" << sample << " source=" << sr_sequence
+                  << " observation=" << timeline.observation.source.sequence << " position=" << timeline.spatial.source.sequence
+                  << " histories=" << native::look_stability_passes.load() - wanted << " models=" << result.model_calls_before_sr
+                  << " layout=" << timeline.layout.chain_passes << " published=" << timeline.published << '\n';
+        Check(result.model_calls_before_sr == cadence[sample] && head.edit_reuse->reused == !refreshed
+                  && tail.edit_reuse->reused == !refreshed && head.look_history.buffers[0] == nullptr
+                  && native::look_stability_passes.load() == wanted + 1 && timeline.layout.chain_passes == 2
+                  && timeline.published != 0 && timeline.observation.source.sequence == latest_observation
+                  && timeline.spatial.source.sequence == sr_sequence,
+              "chain x2 keeps both raw anchors and one accepted history with independent observation and position");
+        if (refreshed) continue;
+        constexpr uint32_t pixels = RENDER_SIZE * RENDER_SIZE;
+        constexpr std::array<uint16_t, 4> alphas{0x3400, 0x3600, 0x3800, 0x3900};
+        const auto a = read_words(head.edit_reuse->validity.Get(), pixels);
+        const auto b = read_words(tail.edit_reuse->validity.Get(), pixels);
+        const auto packed = read_words(history.buffers[timeline.written], pixels * 3u);
+        for (uint32_t pixel = 0; pixel < pixels; ++pixel) {
+          if (a[pixel] != 0u && b[pixel] != 0u) continue;
+          ++transported_original;
+          const ColorPixel original{0x3400, 0x3600, 0x3800, alphas[(pixel + sample) % alphas.size()]};
+          Check(result.sr_tile[pixel] == original && (packed[pixel * 3u + 2u] & (1u << 31u)) == 0u,
+                "invalid in either layer gives exact original RGBA and an invalid physical chain-history pixel");
+        }
+      }
+      Check(transported_original != 0u, "the real moving x2 fixture exercises the original-selection fallback");
+      const auto receipt = render_slots[1].look_history.state.timeline.observation.source.sequence;
+      render_frame("chain x2 original SR rejects candidate", {.reset = 1, .sr_result = NVSDK_NGX_Result_FAIL_InvalidParameter}, 2, true);
+      Check(receipt != 0u && render_slots[1].look_history.state.timeline.published == 0u
+                && !render_slots[0].edit_reuse->valid && !render_slots[1].edit_reuse->valid,
+            "original SR failure discards the only pending chain candidate and both raw anchors");
+      std::cout << "PASS chain exit full-grid x2: 2/0/2/0 real Eval, 1 history, exact original pixels="
+                << transported_original << " and true rejected SR\n";
+      native::look_chain_exit_experiment = false;
+      native::look_chain_test_clock_ns = 0;
+      tail_look.follow = false;
+    }
+
     native::look_upsample = addon::look::kUpsampleClassic;
     native::pass_resolution_mode[0] = 2;
     const std::array split_sizes{pass_sizes, std::array<uint32_t, 2>{12, RENDER_SIZE}};

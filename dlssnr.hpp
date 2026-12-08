@@ -1007,6 +1007,7 @@ constexpr uint32_t kLookSurfaceTransport = 4u;  // the up pair, the transport se
 constexpr uint32_t kLookSurfaceTrace = 8u;      // the trace block statistics
 constexpr uint32_t kLookSurfaceChainExit = 16u;
 constexpr uint32_t kLookSurfaceChainReference = 32u;
+constexpr uint32_t kLookSurfaceChainValidity = 64u;
 // legacy_encode's Padding.x (dword 16) for the explicit area-input transport:
 // SDR uses the NR pixel's linear-light area mean instead of the v7 point
 // sample.  Edge-aware (1) must keep its v7 input; v8.0.2's unversioned change
@@ -1153,6 +1154,7 @@ struct FinalResources {
   ID3D12Resource* look_output = nullptr;
   ID3D12Resource* chain_output = nullptr;
   ID3D12Resource* chain_reference = nullptr;
+  ID3D12Resource* chain_validity = nullptr;
   D3D12_RESOURCE_STATES chain_output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   D3D12_RESOURCE_STATES look_output_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   // The guided-filter bands at half the NR resolution; UAV their whole life.
@@ -6319,6 +6321,7 @@ inline void ReleaseFinalResources(FinalResources& resources) {
   ReleaseCom(resources.look_output);
   ReleaseCom(resources.chain_output);
   ReleaseCom(resources.chain_reference);
+  ReleaseCom(resources.chain_validity);
   ReleaseCom(resources.look_band_a);
   ReleaseCom(resources.look_band_b);
   ReleaseCom(resources.look_band_max_a);
@@ -6367,7 +6370,7 @@ inline const std::vector<const void*>& CollectWorksetGpuObjects(const FinalResou
   for (const FinalResources* current = &res; current != nullptr; current = current->resolution_tail) {
     const auto& res = *current;
     for (const ID3D12Resource* look_object :
-         {res.look_output, res.chain_output, res.chain_reference, res.look_band_a, res.look_band_b, res.look_band_max_a,
+         {res.look_output, res.chain_output, res.chain_reference, res.chain_validity, res.look_band_a, res.look_band_b, res.look_band_max_a,
           res.look_band_max_b, res.look_up_proxy, res.look_up_neural,
           res.look_trace_histogram, res.look_trace_blocks}) {
       if (look_object != nullptr) objects.push_back(look_object);
@@ -9469,6 +9472,12 @@ inline FinalResources* EnsureWorkset(
           &resources.chain_reference, L"" NR_NEXUS_NAME " clean SR counterpart"))) {
     look_alloc &= ~kLookSurfaceChainReference;
   }
+  if ((look_alloc & kLookSurfaceChainValidity) != 0
+      && ((look_alloc & kLookSurfaceChainExit) == 0
+          || !CreateScratchBuffer(device, uint64_t{output_width} * output_height * sizeof(uint32_t),
+                                  &resources.chain_validity, L"" NR_NEXUS_NAME " chain edit reuse validity"))) {
+    look_alloc &= ~kLookSurfaceChainValidity;
+  }
   resources.look_surfaces = look_alloc;
 
   D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
@@ -9809,7 +9818,7 @@ inline FinalResources* EnsureWorkset(
         resources.decoded_alt, resources.pre_sr_color, resources.control_mask, resources.control_mask_depth_range,
         resources.block_mean, resources.work0, resources.work_a,
         resources.work_b, resources.norm_scale, resources.norm_commit,
-        resources.look_output, resources.chain_output, resources.chain_reference, resources.look_band_a, resources.look_band_b,
+        resources.look_output, resources.chain_output, resources.chain_reference, resources.chain_validity, resources.look_band_a, resources.look_band_b,
         resources.look_band_max_a, resources.look_band_max_b, resources.look_up_proxy,
         resources.look_up_neural, resources.look_trace_histogram,
         resources.look_trace_blocks}) {
@@ -12475,8 +12484,7 @@ inline bool RecordD3D12LookChainExit(
     const LookChain& chain, const EvaluationContract& frame, NrFeatureSlot* slots,
     stage_plan::Group group, uint64_t edit_definition, uint32_t encoding, uint32_t confidence_slot,
     ID3D12Resource* raw, D3D12_RESOURCE_STATES raw_state, ID3D12Resource* source = nullptr,
-    const std::array<uint32_t, 2>& source_base = {}, D3D12_GPU_VIRTUAL_ADDRESS reuse_validity = 0,
-    edit_reuse::AccumulationWrite* selection_history = nullptr) {
+    D3D12_GPU_VIRTUAL_ADDRESS reuse_validity = 0) {
   if (chain.chain_passes == 0 || res.chain_output == nullptr || chain.suspended
       || codec_pipeline.look.chain_exit == nullptr) return false;
   const uint32_t tail = group.count - 1;
@@ -12501,7 +12509,7 @@ inline bool RecordD3D12LookChainExit(
       .uav_table = DescriptorHeapSlot(heap_gpu, kDescriptorChainUav, res.descriptor_size),
       .motion = srv,
       .history_in = res.look_trace_histogram->GetGPUVirtualAddress(),
-      .history_out = res.look_trace_histogram->GetGPUVirtualAddress()};
+      .history_out = res.look_trace_histogram->GetGPUVirtualAddress(), .reuse_validity = reuse_validity};
   const bool reused = reuse_validity != 0;
   const bool reset_model = !reused && std::ranges::any_of(std::span{slots, group.count}, [](const auto& layer) {
     return layer.model_reset && layer.model_reset_reasons != kResetEditReuseGap;
@@ -12516,12 +12524,14 @@ inline bool RecordD3D12LookChainExit(
     }
   }
   ++look_motion_wanted_passes;
-  if (prepared.write.buffer == nullptr) {
+  if (prepared.write.buffer != nullptr) {
+    ++look_stability_passes;
+  } else {
     ++look_motion_missing_passes;
-    return false;
+    // An unanchored temporal update does not displace the current color.
+    // An x2 endpoint must still apply the full stack's original selector.
+    if (!reused) return false;
   }
-  ++look_stability_passes;
-  if (selection_history != nullptr) *selection_history = prepared.write;
   const bool confidence = confidence_slot < kEstimatedConfidenceRingSize;
   if (confidence) bindings.estimated_confidence =
       DescriptorHeapSlot(heap_gpu, kDescriptorTemporalConfidence + confidence_slot, res.descriptor_size);
@@ -12529,8 +12539,11 @@ inline bool RecordD3D12LookChainExit(
       .nr_width = res.width, .nr_height = res.height, .full_width = res.width, .full_height = res.height,
       .reference_linear = res.hdr_mode != 0, .estimated_confidence = confidence}), prepared.dispatch);
   constants.mid_radius = (res.hdr_mode != 0 ? encoding : 0u);
-  constants.strength = std::bit_cast<float>(source_base[0]);
-  constants.brighten = std::bit_cast<float>(source_base[1]);
+  // Workset snapshots and the pre-SR Color are local to this extent.
+  constants.strength = constants.brighten = 0.f;
+  if (reused) {
+    constants.flags |= look::kFlagTransportOnly;
+  }
   gpu_timers::Mark(list, gpu_timers::kSlotChainLookStart);
   Transition(list, raw, raw_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   if (source == nullptr) {
@@ -16267,7 +16280,8 @@ inline EditReuseRecording PrepareEditReuseRecording(
 
 inline void RecordEditReuseWork(
     ID3D12Device* device, ID3D12GraphicsCommandList* list, NrFeatureSlot* slot,
-    EditReuseRecording* recorded, uint64_t sequence, bool allow_reuse, bool allow_motion, bool snapshot_motion = true) {
+    EditReuseRecording* recorded, uint64_t sequence, bool allow_reuse, bool allow_motion,
+    bool snapshot_motion = true, bool chain_look_continues = false) {
   auto* cache = recorded->cache;
   if (cache == nullptr || !cache->valid) return;
   if (present_frame_policy::Schedule(sequence, cache->source_sequence, cache->valid, cache->reused, allow_reuse)
@@ -16286,7 +16300,7 @@ inline void RecordEditReuseWork(
       Transition(list, cache->composed_motion.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     } else {
-      ResetAfterEditReuse(slot, LookContinuesAfterEditReuse(*slot, sequence));
+      ResetAfterEditReuse(slot, chain_look_continues || LookContinuesAfterEditReuse(*slot, sequence));
       cache->valid = false;
       ++edit_reuse_fallbacks;
     }
@@ -16414,6 +16428,13 @@ inline EditReuseGroup PrepareEditReuseGroup(
       snapshot.assign(effects.begin(), effects.end());
     }
   }
+  bool chain_look_continues = false;
+  if (group.valid && skipped && !group.terminal && look_chain.chain_passes == passes) {
+    auto& tail = slots.back().look_history.state;
+    tail.Poll();
+    chain_look_continues = tail.timeline.layout.chain_passes == passes
+        && LookContinuesAfterEditReuse(slots.back(), sequence);
+  }
   bool compose = group.valid && skipped;
   for (uint32_t pass = 0; pass < group.anchors; ++pass) {
     const auto* cache = group.layers[pass].cache;
@@ -16428,17 +16449,17 @@ inline EditReuseGroup PrepareEditReuseGroup(
   }
   if (skipped && (!compose || pending_reset || frame.frame_reset != 0)) {
     for (auto& slot : slots) {
-      ResetAfterEditReuse(&slot, LookContinuesAfterEditReuse(slot, sequence));
+      ResetAfterEditReuse(&slot, chain_look_continues || LookContinuesAfterEditReuse(slot, sequence));
     }
   }
   if (compose && !pending_reset && frame.frame_reset == 0) {
     // All layers consume the same current and skipped guide frames. One
     // composed motion image remains read-only until the last model returns.
     auto& first = group.layers[0];
-    RecordEditReuseWork(device, list, &feature->slots[0], &first, sequence, false, true);
+    RecordEditReuseWork(device, list, &feature->slots[0], &first, sequence, false, true, true, chain_look_continues);
     if (!first.composed_motion) {
       for (auto& slot : slots.subspan(1)) {
-        ResetAfterEditReuse(&slot, LookContinuesAfterEditReuse(slot, sequence));
+        ResetAfterEditReuse(&slot, chain_look_continues || LookContinuesAfterEditReuse(slot, sequence));
       }
     }
   }
@@ -17728,6 +17749,9 @@ inline bool RecordInline(
     }
   }
   const auto clean_sr = evaluate_chain.clean_sr;
+  const bool chain_reuse = edit_reuse_route_eligible && hdr_mode != 0
+      && std::ranges::all_of(std::span{pass_widths}.first(requested_stack), [width](auto w) { return w == width; })
+      && std::ranges::all_of(std::span{pass_heights}.first(requested_stack), [height](auto h) { return h == height; });
   const bool cross_requested = clean_sr.provider != nullptr && present == nullptr
       && stage_source_binding.handle == handle && group.stage == stage_plan::Stage::UPSCALED;
   const bool cross_chain = cross_requested && plan.mixed && evaluate_chain.render_complete
@@ -17740,9 +17764,9 @@ inline bool RecordInline(
             L"" NR_NEXUS_NAME " chain temporal accumulation", "chain temporal accumulation", codec_pipeline.look.root_signature)) {
       look_chain.wanted |= kLookSurfaceChainExit | kLookSurfaceChainReference | kLookSurfaceOutput;
     }
-  } else if (codec_ok && ChooseD3D12LookChainExit(device, look_chain, requested_stack,
-                 !plan.mixed && !edit_reuse_enabled.load(std::memory_order_relaxed), control_mask_eligible)) {
-    look_chain.wanted |= kLookSurfaceChainExit;
+  } else if (codec_ok && ChooseD3D12LookChainExit(
+                 device, look_chain, requested_stack, !plan.mixed, control_mask_eligible)) {
+    look_chain.wanted |= kLookSurfaceChainExit | (chain_reuse ? kLookSurfaceChainValidity : 0u);
   }
   const bool split_working_sizes = independent_pair
       && (pass_widths[1] != nr_input_width || pass_heights[1] != nr_input_height);
@@ -18214,7 +18238,8 @@ inline bool RecordInline(
   if (look_chain.suspended) {
     for (auto& slot : feature.slots) slot.look_history.state.Invalidate();
   }
-  if ((look_chain.wanted & res.look_surfaces & kLookSurfaceChainExit) != 0 && !look_chain.suspended) {
+  if ((look_chain.wanted & res.look_surfaces & kLookSurfaceChainExit) != 0 && !look_chain.suspended
+      && (!chain_reuse || res.chain_validity != nullptr)) {
     look_chain.chain_passes = requested_stack;
     look_chain.chain_begin = group.begin;
   }
@@ -19653,7 +19678,9 @@ inline bool RecordInline(
         if (edit_group.valid) {
           for (uint32_t pass = 0; pass < edit_group.anchors; ++pass) {
             const auto& layer = edit_group.layers[pass];
-            selected &= edit_reuse::Record(device, command_list, layer.cache, layer.inputs, edit_reuse::Phase::SELECT_ORIGINAL, look_selection());
+            auto* validity = (look_chain.chain_passes != 0 && !edit_group.terminal ? res.chain_validity : nullptr);
+            selected &= edit_reuse::Record(device, command_list, layer.cache, layer.inputs,
+                edit_reuse::Phase::SELECT_ORIGINAL, look_selection(), {.buffer = validity, .first = pass == 0});
           }
         } else {
           selected = edit_reuse::Record(device, command_list, edit.cache, edit.inputs, edit_reuse::Phase::SELECT_ORIGINAL, look_selection());
@@ -19759,11 +19786,13 @@ inline bool RecordInline(
              .chain_reset_epoch = chain_reset_epoch,
              .last_model_pass_reset = last_model_pass >= 0 && feature.slots[last_model_pass].model_reset});
       }
-      const bool composed_chain = executed + 1 == static_cast<int32_t>(requested_stack) && model_evaluated
-          && !edit_reuse_delivery_failed && NVSDK_NGX_SUCCEED(stack_failure)
+      auto* validity = (edit_reused && res.chain_validity != nullptr && !edit_group.terminal ? res.chain_validity : nullptr);
+      const auto reuse_validity = (validity != nullptr ? validity->GetGPUVirtualAddress() : 0);
+      const bool composed_chain = executed + 1 == static_cast<int32_t>(requested_stack)
+           && (model_evaluated || reuse_validity != 0) && !edit_reuse_delivery_failed && NVSDK_NGX_SUCCEED(stack_failure)
           && RecordD3D12LookChainExit(command_list, device, res, look_chain, one_step_look_frame,
               feature.slots, group, look_edit_definition, v6_encoding, estimated_confidence_slot,
-              res.decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, chain_base);
+              res.decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, chain_base, reuse_validity);
       auto* final_encoded = (composed_chain ? res.chain_output : res.decoded);
       Transition(
           command_list, final_encoded,
@@ -21062,9 +21091,11 @@ inline bool RecordInlinePreSR(
       look_chain.wanted |= pass_look_wanted[pass];
     }
   }
-  if (codec_ok && ChooseD3D12LookChainExit(device, look_chain, requested_stack,
-          !plan.mixed && !edit_reuse_enabled.load(std::memory_order_relaxed), control_mask_eligible)) {
-    look_chain.wanted |= kLookSurfaceChainExit;
+  const bool chain_reuse = edit_reuse_eligible && hdr_mode != 0
+      && std::ranges::all_of(std::span{pass_widths}.first(requested_stack), [width](auto w) { return w == width; })
+      && std::ranges::all_of(std::span{pass_heights}.first(requested_stack), [height](auto h) { return h == height; });
+  if (codec_ok && ChooseD3D12LookChainExit(device, look_chain, requested_stack, !plan.mixed, control_mask_eligible)) {
+    look_chain.wanted |= kLookSurfaceChainExit | (chain_reuse ? kLookSurfaceChainValidity : 0u);
   }
   if (codec_ok && look_chain_exit_experiment.load(std::memory_order_relaxed) && plan.mixed
       && !control_mask_eligible && !edit_reuse_enabled.load(std::memory_order_relaxed)
@@ -21385,6 +21416,11 @@ inline bool RecordInlinePreSR(
   // v6 audit issue 23: see ProcessInline - a rule-3 bypass frame sets
   // `executed` via copies only and must not count as a successful NR frame.
   bool model_evaluated = false;
+  if ((look_chain.wanted & res.look_surfaces & kLookSurfaceChainExit) != 0
+      && (!chain_reuse || res.chain_validity != nullptr)) {
+    look_chain.chain_passes = requested_stack;
+    look_chain.chain_begin = group.begin;
+  }
   std::array<uint64_t, 40> edit_contract{};
   EditReuseGroup edit_group;
   if (edit_reuse_eligible && same_stage_stack) {
@@ -21400,6 +21436,7 @@ inline bool RecordInlinePreSR(
     const auto decision = edit_reuse_policy::DecideGroup(std::span{layers}.first(requested_stack), v6_encoding);
     look_chain.suspended = decision.suspend_accumulation;
     look_chain.suspension_low_grid = decision.suspend_accumulation;
+    if (look_chain.suspended) look_chain.chain_passes = 0;
     if (decision.anchors != edit_reuse_policy::Anchors::NONE) {
       edit_group = PrepareEditReuseGroup(device, command_list, &feature, res, second_workset, frame, look_chain, color,
           depth_desc.Format, requested_stack, edit_sequence, chain_reset_epoch, v6_encoding, true,
@@ -21417,10 +21454,6 @@ inline bool RecordInlinePreSR(
   }
   if (look_chain.suspended) {
     for (auto& slot : feature.slots) slot.look_history.state.Invalidate();
-  }
-  if ((look_chain.wanted & res.look_surfaces & kLookSurfaceChainExit) != 0 && !look_chain.suspended) {
-    look_chain.chain_passes = requested_stack;
-    look_chain.chain_begin = group.begin;
   }
   PrepareLookOrder(&look_chain, &feature, device, command_list, IsPrivateLookRecording(command_list));
   if (look_chain.suspended && look_chain.delivery != nullptr) {
@@ -22129,10 +22162,14 @@ inline bool RecordInlinePreSR(
   const auto group_anchors = std::span{edit_group.layers}.first(edit_group.valid ? edit_group.anchors : 0u);
   const auto anchors = (same_stage_stack ? group_anchors : std::span{&single_edit, 1u});
   const bool edit_reused = (same_stage_stack ? edit_group.reuse && !group_reuse_failed : single_edit.reused);
+  auto* validity = (edit_reused && look_chain.chain_passes != 0 && !edit_group.terminal
+                    ? res.chain_validity : nullptr);
   bool selected_original = true;
   if (edit_reused) {
-    for (const auto& anchor : anchors) {
-      if (!edit_reuse::Record(device, command_list, anchor.cache, anchor.inputs, edit_reuse::Phase::SELECT_ORIGINAL, look_selection())) {
+    for (uint32_t pass = 0; pass < anchors.size(); ++pass) {
+      const auto& anchor = anchors[pass];
+      if (!edit_reuse::Record(device, command_list, anchor.cache, anchor.inputs,
+              edit_reuse::Phase::SELECT_ORIGINAL, look_selection(), {.buffer = validity, .first = pass == 0})) {
         selected_original = false;
         break;
       }
@@ -22170,9 +22207,11 @@ inline bool RecordInlinePreSR(
   if (terminal_reuse && timers_active) {
     gpu_timers::MarkGroupEditReuse(command_list);
   }
-  if (complete_stack && model_evaluated && RecordD3D12LookChainExit(command_list, device, res, look_chain,
+  const auto reuse_validity = (validity != nullptr ? validity->GetGPUVirtualAddress() : 0);
+  if (complete_stack && (model_evaluated || reuse_validity != 0)
+      && RecordD3D12LookChainExit(command_list, device, res, look_chain,
           one_step_look_frame, feature.slots, group, look_edit_definition, v6_encoding,
-          kEstimatedConfidenceRingSize, final_surface, *final_state, color)) {
+          kEstimatedConfidenceRingSize, final_surface, *final_state, color, reuse_validity)) {
     final_surface = res.chain_output;
     final_state = &res.chain_output_state;
   }

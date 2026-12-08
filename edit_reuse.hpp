@@ -125,15 +125,29 @@ struct AccumulationWrite {
   uint32_t version = 0;
 };
 
+// A separate UAV uint per output pixel, initialized by the first selection.
+struct SelectionIntersection {
+  ID3D12Resource* buffer = nullptr;
+  bool first = false;
+};
+
 inline bool Record(ID3D12Device* device, ID3D12GraphicsCommandList* list,
                    State* state, const Inputs& inputs, Phase phase,
-                   std::span<const AccumulationWrite> selection_history = {}) {
+                   std::span<const AccumulationWrite> selection_history = {},
+                   SelectionIntersection intersection = {}) {
   if (device == nullptr || list == nullptr || state == nullptr
       || inputs.width == 0 || inputs.height == 0 || inputs.motion_width == 0 || inputs.motion_height == 0) return false;
   const uint32_t output_width = (inputs.output_width != 0 ? inputs.output_width : inputs.width);
   const uint32_t output_height = (inputs.output_height != 0 ? inputs.output_height : inputs.height);
   if (!selection_history.empty() && (phase != Phase::SELECT_ORIGINAL
       || inputs.width != output_width || inputs.height != output_height || selection_history.size() > 4u)) return false;
+  if (intersection.buffer != nullptr) {
+    if (phase != Phase::SELECT_ORIGINAL || !selection_history.empty()) return false;
+    const auto desc = intersection.buffer->GetDesc();
+    const uint64_t size = static_cast<uint64_t>(output_width) * output_height * sizeof(uint32_t);
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || desc.Width < size
+        || (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0) return false;
+  }
   if (state->root == nullptr) {
     Microsoft::WRL::ComPtr<ID3DBlob> serialized, errors;
     if (FAILED(SerializeRootSignature(renodx::utils::directx::pD3D12SerializeRootSignature, &serialized, &errors))
@@ -273,7 +287,7 @@ inline bool Record(ID3D12Device* device, ID3D12GraphicsCommandList* list,
   list->SetComputeRootUnorderedAccessView(3, state->anchor->GetGPUVirtualAddress());
   list->SetComputeRootUnorderedAccessView(4, state->previous_motion->GetGPUVirtualAddress());
   list->SetComputeRootUnorderedAccessView(5, state->validity->GetGPUVirtualAddress());
-  std::array<uint32_t, 21> constants{inputs.width, inputs.height, inputs.motion_width, inputs.motion_height,
+  std::array<uint32_t, kReuseConstantCount> constants{inputs.width, inputs.height, inputs.motion_width, inputs.motion_height,
       std::bit_cast<uint32_t>(inputs.motion_scale_x), std::bit_cast<uint32_t>(inputs.motion_scale_y),
       static_cast<uint32_t>(phase), inputs.color_uses_guide_raster ? 1u : 0u,
       std::bit_cast<uint32_t>(inputs.raster_offset_x), std::bit_cast<uint32_t>(inputs.raster_offset_y),
@@ -288,9 +302,14 @@ inline bool Record(ID3D12Device* device, ID3D12GraphicsCommandList* list,
       submission::TrackUse(list, buffer);
       constants[17 + pass] = selection_history[pass].version;
     }
-    list->SetComputeRootUnorderedAccessView(7 + pass, buffer->GetGPUVirtualAddress());
+    if (pass == 3 && intersection.buffer != nullptr) {
+      buffer = intersection.buffer;
+      submission::TrackUse(list, buffer);
+      constants.back() = (intersection.first ? 1u : 2u);
+    }
+    list->SetComputeRootUnorderedAccessView(kHistoryRootBase + pass, buffer->GetGPUVirtualAddress());
   }
-  list->SetComputeRoot32BitConstants(6, static_cast<UINT>(constants.size()), constants.data(), 0);
+  list->SetComputeRoot32BitConstants(kReuseRootConstants, static_cast<UINT>(constants.size()), constants.data(), 0);
   const bool motion_phase = phase == Phase::MOTION || phase == Phase::SNAPSHOT_MOTION;
   const uint32_t dispatch_width = motion_phase ? inputs.motion_width
       : (phase == Phase::SELECT_ORIGINAL ? output_width : inputs.width);
