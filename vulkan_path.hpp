@@ -4118,6 +4118,14 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       compose.darken = std::bit_cast<float>(output_x);
       compose.max_brighten = std::bit_cast<float>(output_y);
       compose.mid_radius = (hdr_mode != 0 ? v6_encoding : 0u);
+      auto range = look::ChainOutputRange::UNORM;
+      switch (output_desc.texture.format) {
+        case format::r16g16b16a16_float: range = look::ChainOutputRange::FLOAT16; break;
+        case format::r11g11b10_float: range = look::ChainOutputRange::UFLOAT; break;
+        case format::r32g32b32a32_float: range = look::ChainOutputRange::FLOAT32; break;
+        default: break;
+      }
+      compose.halo_bright = static_cast<float>(range);
       if (look_delivery != nullptr) {
         const auto status = look_delivery->statuses[group.begin + pass];
         for (uint32_t layer = 0; layer + 1 < passes; ++layer) {

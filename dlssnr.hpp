@@ -12543,6 +12543,14 @@ inline bool RecordD3D12LookChainExit(
       .nr_width = res.width, .nr_height = res.height, .full_width = res.width, .full_height = res.height,
       .reference_linear = res.hdr_mode != 0, .estimated_confidence = confidence}), prepared.dispatch);
   constants.mid_radius = (res.hdr_mode != 0 ? encoding : 0u);
+  auto range = look::ChainOutputRange::UNORM;
+  switch (res.chain_output->GetDesc().Format) {
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: range = look::ChainOutputRange::FLOAT16; break;
+    case DXGI_FORMAT_R11G11B10_FLOAT: range = look::ChainOutputRange::UFLOAT; break;
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: range = look::ChainOutputRange::FLOAT32; break;
+    default: break;
+  }
+  constants.halo_bright = static_cast<float>(range);
   // Workset snapshots and the pre-SR Color are local to this extent.
   constants.strength = constants.brighten = 0.f;
   if (reused) {

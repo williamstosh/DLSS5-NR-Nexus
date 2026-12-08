@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <filesystem>
 #include <tuple>
 #include <vector>
 
@@ -385,6 +386,18 @@ int wmain(int argc, wchar_t** argv) {
     ComPtr<ID3D12PipelineState> program;
     Check(SUCCEEDED(gpu.device->CreateComputePipelineState(&pipe_desc, IID_PPV_ARGS(&program))), "actual shader pipeline");
 
+    const auto chain_path = std::filesystem::path(argv[1]).parent_path() / "look_chain_exit.cs_5_1.hlsl";
+    const auto chain_compiled = D3DCompileFromFile(chain_path.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        "main", "cs_5_1", D3DCOMPILE_WARNINGS_ARE_ERRORS, 0, bytes.ReleaseAndGetAddressOf(),
+        diagnostics.ReleaseAndGetAddressOf());
+    if (diagnostics != nullptr) std::cerr << static_cast<const char*>(diagnostics->GetBufferPointer()) << '\n';
+    Check(SUCCEEDED(chain_compiled), "chain exit shader compile");
+    auto chain_desc = pipe_desc;
+    chain_desc.CS = {bytes->GetBufferPointer(), bytes->GetBufferSize()};
+    ComPtr<ID3D12PipelineState> chain_program;
+    Check(SUCCEEDED(gpu.device->CreateComputePipelineState(&chain_desc, IID_PPV_ARGS(&chain_program))),
+          "actual chain exit shader pipeline");
+
     std::vector<float> seed(kPixels), next(kPixels);
     std::vector<uint16_t> m(static_cast<size_t>(kGuideWidth) * kGuideHeight * 2, XMConvertFloatToHalf(75.f));
     for (UINT y = 0; y < kHeight; ++y) {
@@ -432,7 +445,7 @@ int wmain(int argc, wchar_t** argv) {
     gpu.Submit();
 
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        .NumDescriptors = 32, .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+        .NumDescriptors = 40, .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
     ComPtr<ID3D12DescriptorHeap> heap;
     Check(SUCCEEDED(gpu.device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&heap))), "descriptor heap");
     const auto stride = gpu.device->GetDescriptorHandleIncrementSize(heap_desc.Type);
@@ -486,8 +499,8 @@ int wmain(int argc, wchar_t** argv) {
       return Dispatch{c, a};
     };
     auto dispatch = [&](ID3D12GraphicsCommandList* list, const Dispatch& c, UINT source,
-                        ID3D12Resource* history_in, ID3D12Resource* history_out, UINT conf = 22, UINT msk = 24) {
-      const look::Pipeline pipeline{.root_signature = root.Get(), .compose = program.Get()};
+                        ID3D12Resource* history_in, ID3D12Resource* history_out, UINT conf = 22, UINT msk = 24, bool chain = false) {
+      const look::Pipeline pipeline{.root_signature = root.Get(), .compose = chain ? chain_program.Get() : program.Get()};
       const look::Bindings bindings{
           .heap = heap.Get(), .codec_set = gpu_at(source), .look_set = gpu_at(source),
           .uav_table = gpu_at(12), .motion = gpu_at(21),
@@ -620,6 +633,86 @@ int wmain(int argc, wchar_t** argv) {
                 << " estimated confidence: fresh=" << cold_high << ", high history=" << warm_high
                 << ", mid history=" << warm_mid << ", low history=current, signed reveal=" << trimmed << '\n';
     }
+    for (const auto mode : {look::AccumulationMode::OPTICAL_FLOW, look::AccumulationMode::OPTICAL_FLOW_PLUS}) {
+      const auto controls = [&](uint32_t flags, UINT previous) {
+        auto result = stamp(flags, version++, previous);
+        result.a.mode = mode;
+        result.c.strength = result.c.brighten = 0.f;
+        result.c.mid_radius = 0;
+        return result;
+      };
+      const auto initial = controls(kFlags, 0);
+      dispatch(gpu.list.Get(), initial, 0, b.Get(), a.Get(), 22, 24, true);
+      const auto held = ReadHistory(gpu, a.Get());
+      const auto run = [&](UINT c, bool warm) {
+        const auto d = controls(kFlags | kConfidence, warm ? initial.a.write_version : 0u);
+        dispatch(gpu.list.Get(), d, 4, a.Get(), b.Get(), c, 24, true);
+        return color();
+      };
+      const float cold = run(22, false);
+      Equal(run(30, false), cold, 0.f, "chain confidence must not revise Raw without prior history");
+      Equal(run(31, false), cold, 0.f, "chain intermediate confidence must not revise Raw without prior history");
+      Equal(run(23, true), cold, 0.f, "chain signed reveal must reject prior history without trimming Raw again");
+      const float high = run(22, true);
+      const float mid = run(31, true);
+      Equal(run(30, true), cold, 0.f, "chain low confidence must leave the current result");
+      Check(high + .001f < mid && mid + .001f < cold, "chain confidence must affect only matched history");
+      Check(ReadHistory(gpu, a.Get()) == held, "chain controls used identical previous physical history");
+      std::cout << "WARP chain " << (mode == look::AccumulationMode::OPTICAL_FLOW ? "ordinary" : "plus")
+                << " fresh=" << cold << ", warm high=" << high << ", warm mid=" << mid << '\n';
+    }
+
+    // The same transported edit crosses 1.0: valid on a physical FP16 target,
+    // but on a physical UNORM target Raw and its alpha must survive unclamped.
+    constexpr auto unorm_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    constexpr uint32_t raw_word = 0x669e9e9eu;
+    const auto flat_half = [&](float rgb, float alpha) {
+      std::vector<uint16_t> words(kPixels * 4, XMConvertFloatToHalf(rgb));
+      for (size_t i = 3; i < words.size(); i += 4) words[i] = XMConvertFloatToHalf(alpha);
+      return Upload(gpu, kWidth, kHeight, kOutput, words);
+    };
+    auto old_base = flat_half(.8f, .4f);
+    auto old_raw = flat_half(.995f, .4f);
+    auto cur_base = flat_half(.85f, .4f);
+    auto raw_unorm = Upload(gpu, kWidth, kHeight, unorm_format, std::vector<uint32_t>(kPixels, raw_word));
+    srv(32, old_base.Get()); srv(33, old_base.Get()); srv(34, old_raw.Get()); srv(35, old_base.Get());
+    srv(36, cur_base.Get()); srv(37, cur_base.Get()); srv(38, raw_unorm.Get()); srv(39, cur_base.Get());
+    WriteWords(gpu, validity.Get(), std::vector<uint32_t>(kPixels, 1u));
+    gpu.Submit();
+    const auto range_controls = [&](uint32_t flags, UINT prior, look::ChainOutputRange range) {
+      auto d = stamp(flags, version++, prior);
+      d.c.strength = d.c.brighten = 0.f;
+      d.c.mid_radius = 1;
+      d.c.flags |= look::kFlagRefLinear;
+      d.c.halo_bright = static_cast<float>(range);
+      return d;
+    };
+    const auto range_seed = range_controls(kFlags, 0, look::ChainOutputRange::FLOAT16);
+    dispatch(gpu.list.Get(), range_seed, 32, b.Get(), a.Get(), 22, 24, true);
+    const uint32_t range_options = kFlags | kTransportOnly;
+    const auto float_arm = range_controls(range_options, range_seed.a.write_version, look::ChainOutputRange::FLOAT16);
+    dispatch(gpu.list.Get(), float_arm, 36, a.Get(), b.Get(), 22, 24, true);
+    const float float_value = color();
+    Check(float_value > 1.02f && float_value < 1.08f, "actual FP16 target accepts reconstructed >1 value");
+    auto unorm_desc = output_desc;
+    unorm_desc.Format = unorm_format;
+    auto unorm_target = DefaultUav(gpu, unorm_desc);
+    const auto unorm_readback = gpu.CreateTextureTransfer(unorm_target.Get());
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC unorm_view{.Format = unorm_format,
+        .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
+    gpu.device->CreateUnorderedAccessView(unorm_target.Get(), nullptr, &unorm_view, cpu_at(12));
+    const auto unorm_arm = range_controls(range_options, range_seed.a.write_version, look::ChainOutputRange::UNORM);
+    dispatch(gpu.list.Get(), unorm_arm, 36, a.Get(), b.Get(), 22, 24, true);
+    gpu.Transition(unorm_target.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu.RecordTextureReadback(unorm_target.Get(), unorm_readback);
+    gpu.Submit();
+    const auto range_color = gpu.ReadTexture(unorm_readback);
+    uint32_t unorm_word = 0;
+    std::memcpy(&unorm_word, range_color.data() + kTarget * 4, sizeof(unorm_word));
+    Check(unorm_word == raw_word, "actual UNORM target keeps exact RGBA Raw instead of clipping an invalid edit");
+    const auto range_history = ReadHistory(gpu, b.Get());
+    Check((range_history[kTarget * 3 + 2] & (1u << 31u)) == 0u, "range rejection clears edit-valid history");
+    std::cout << "WARP chain physical format: FP16=" << float_value << ", UNORM exact RGBA Raw\n";
     TestStatusReceipts();
     TestGroupSelection(gpu, argv[2]);
     CheckDebug(validation.Get());

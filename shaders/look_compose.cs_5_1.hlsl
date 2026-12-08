@@ -466,8 +466,14 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID,
       // the already quantized Raw is unnecessary and can change its bits.
       if (any(applied != current.delta)) {
         const float3 candidate = EncodeChainColor(linear_color);
-        const bool representable = all(isfinite(linear_color)) && all(isfinite(candidate))
-            && all(abs(candidate) <= 65504.0);
+        bool in_range = false;
+        switch ((uint)HaloBright) {
+          case 1u: in_range = all(candidate >= 0.0) && all(candidate <= 1.0); break;
+          case 2u: in_range = all(candidate >= 0.0) && all(candidate <= float3(65024.0, 65024.0, 64512.0)); break;
+          case 3u: in_range = true; break;  // FP32; the finiteness test is the storage limit.
+          default: in_range = all(abs(candidate) <= 65504.0); break;
+        }
+        const bool representable = in_range && all(isfinite(linear_color)) && all(isfinite(candidate));
         if (representable) {
           encoded = candidate;
         } else {

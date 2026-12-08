@@ -683,6 +683,7 @@ int main() {
     endpoint_constants.darken = std::bit_cast<float>(OUT_X);
     endpoint_constants.max_brighten = std::bit_cast<float>(OUT_Y);
     endpoint_constants.mid_radius = 0u;
+    endpoint_constants.halo_bright = static_cast<float>(look::ChainOutputRange::UNORM);
     const Sample chain_frame{.proxy = &clean, .neural = &raw, .motion = &neutral_motion,
         .confidence = &confidence, .mask = &mask, .reference = &clean};
     const auto write_end = fixture.NewRecording();

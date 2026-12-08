@@ -122,6 +122,10 @@ static_assert(
     "the look root signature declares exactly 35 32-bit constants");
 
 // The player's look values.  Every default is the identity.
+// Physical output range for the chain-exit variant. Its unused HaloBright
+// word carries this type without changing the per-pass shader ABI.
+enum class ChainOutputRange : uint32_t { FLOAT16, UNORM, UFLOAT, FLOAT32 };
+
 struct Settings {
   float strength = 1.f;
   float brighten = 1.f;
