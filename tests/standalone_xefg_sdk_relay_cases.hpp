@@ -167,6 +167,20 @@ void RunOwnedSources(const Check& check, bool fifth_is_base, std::optional<HRESU
   check(receiver->RetainsRelayBase(old_base.image.Get()) != fifth_is_base
             && receiver->HasOwedRelayBase() != fifth_is_base,
         "only an unpaid B keeps its snapshot reserved after the SDK application result");
+  {
+    auto submission = physical->LockSubmission();
+    std::atomic_bool checked = false;
+    bool retained = false;
+    std::jthread reader([&] {
+      retained = receiver->RetainsRelayBase(old_base.image.Get());
+      checked.store(true, std::memory_order_release);
+    });
+    const auto completed = handoff::Await([&] { return checked.load(std::memory_order_acquire); });
+    submission.unlock();
+    reader.join();
+    check(completed && retained != fifth_is_base && physical->CanPresent(&sdk_writer),
+          "ingress can check whether a B snapshot is still borrowed while physical Present owns submission");
+  }
   check(host->SetFullscreenState(FALSE, nullptr) == DXGI_ERROR_INVALID_CALL && fixture.windowed_calls == 0
             && relay->SetFullscreenState(FALSE, nullptr) == DXGI_STATUS_MODE_CHANGE_IN_PROGRESS && fixture.windowed_calls == 1
             && receiver->HasOwedRelayBase() != fifth_is_base && physical->CanPresent(&sdk_writer),

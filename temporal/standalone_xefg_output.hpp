@@ -680,7 +680,7 @@ class SwapChain final : public IDXGISwapChain4 {
 
   bool RetainsRelayBase(ID3D12Resource* image) noexcept {
     if (!RequiresRelaySourceOwnership() || image == nullptr) return false;
-    auto submission = timing_->physical_->LockSubmission();
+    std::lock_guard images(relay_images_mutex_);
     return std::any_of(relay_sources_.begin(), relay_sources_.end(), [image](const auto& entry) {
       return entry.base.image.Get() == image;
     });
@@ -718,6 +718,7 @@ class SwapChain final : public IDXGISwapChain4 {
       auto preserved = base;
       preserved.delivery = BaseDelivery::PREPARING;
       preserved.physical_acceptance = std::make_shared<std::atomic_bool>(false);
+      std::lock_guard images(relay_images_mutex_);
       relay_sources_.push_back({.source = source, .base = std::move(preserved)});
     } catch (...) {
       return E_OUTOFMEMORY;
@@ -739,6 +740,7 @@ class SwapChain final : public IDXGISwapChain4 {
         relay_rejected_.store(true, std::memory_order_release);
       }
     } else if (result != DXGI_ERROR_WAS_STILL_DRAWING) {
+      std::lock_guard images(relay_images_mutex_);
       relay_sources_.pop_back();
     }
   }
@@ -782,6 +784,7 @@ class SwapChain final : public IDXGISwapChain4 {
       if (controller != nullptr) {
         controller->CommitRelayHandoff();
       }
+      std::lock_guard images(relay_images_mutex_);
       if (retry != nullptr) {
         *retry = std::move(relay_sources_.back().base);
       }
@@ -1566,6 +1569,7 @@ class SwapChain final : public IDXGISwapChain4 {
           if (submitted->role == Role::BASE) {
             receipt->base.physical_acceptance->store(true, std::memory_order_release);
             if (receipt->base.delivery == BaseDelivery::SDK) {
+              std::lock_guard images(relay_images_mutex_);
               relay_sources_.pop_front();
             }
           }
@@ -2156,7 +2160,10 @@ class SwapChain final : public IDXGISwapChain4 {
   std::array<Timing::ConfirmedOutput, DXGI_MAX_SWAP_CHAIN_BUFFERS> confirmations_{};
   std::deque<BaseOutputReceipt> confirmed_bases_;
   std::deque<BaseFrame> recovered_bases_;
-  // The physical submission mutex serializes this ledger and changes of writer.
+  // Submission protects source order, receipts and writer changes. Ingress only
+  // checks borrowed images, so ledger membership and image moves take a separate
+  // lock inside submission, away from the physical Present call.
+  std::mutex relay_images_mutex_;
   std::deque<RelaySourceReceipt> relay_sources_;
   std::optional<standalone_xefg::sdk_direct::RelaySource> last_relay_source_;
   std::thread worker_;
