@@ -241,6 +241,9 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
 
     native::enabled = true;
     native::hooks_enabled = true;
+    // The offscreen host has no Present. Each fenced arm must actually retire
+    // before the next arm starts; do not infer a game shutdown from its resets.
+    native::shutdown_quiesce_enabled = false;
     native::dedupe_mode = addon::kDedupePerEvaluate;
     native::hook_point = native::kHookUpscaled;
     native::stack_passes = 2;
