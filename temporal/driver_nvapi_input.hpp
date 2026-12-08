@@ -34,6 +34,7 @@ struct FlipConfig {
 static_assert(sizeof(FlipConfig) == 24 && alignof(FlipConfig) == 4);
 inline constexpr uint32_t FLIP_CONFIG_VERSION = sizeof(FlipConfig) | (2u << 16);
 inline constexpr uint32_t FLIP_CONFIG_FEEDBACK_OK = 0;
+inline constexpr uint32_t FLIP_CONFIG_FEEDBACK_NO_IFLIP = 1u << 0;
 inline constexpr uint32_t MAX_FRAMES_PER_FLIP_BATCH = 8;
 
 class FlipMetering {

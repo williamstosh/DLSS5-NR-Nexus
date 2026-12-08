@@ -486,7 +486,7 @@ class Controller {
     std::unique_lock lock(mutex_);
     if (eligible && !retired_) {
       eligible_ = true;
-    } else if (eligible_ || batch_ || driver_.NeedsReset()) {
+    } else if (eligible_ || batch_ || (driver_.NeedsReset() && reset_state_ != ResetState::WAITING_FOR_INDEPENDENT_FLIP)) {
       ResetLocked();
     }
   }
@@ -629,7 +629,7 @@ class Controller {
       } else if (claimed && admission == PacingAdmission::REQUIRE_DRIVER && strict_block) {
         application_source_.attempt = *strict_block;
       }
-      batch_->pacing.reset_pending = reset_failed_;
+      batch_->pacing.reset_pending = reset_state_ != ResetState::COMPLETE;
       return {.generation = generation_, .batch = batch_->id, .role = Role::FIRST,
               .source = batch_->source, .position = 0, .outputs = batch_->count};
     }
@@ -641,7 +641,7 @@ class Controller {
           && reinterpret_cast<uintptr_t>(call.resource) == batch_->resources + position * sizeof(uintptr_t);
       if (is_extra || (is_base && position + 1 == batch_->count)) {
         ++batch_->next;
-        if (batch_->pacing.gate == 0 && reset_failed_) {
+        if (batch_->pacing.gate == 0 && reset_state_ == ResetState::FAILED) {
           ResetDriver();
         }
         return {.generation = generation_, .batch = batch_->id, .role = (is_extra ? Role::EXTRA : Role::BASE),
@@ -672,11 +672,11 @@ class Controller {
     if (const auto source = std::exchange(batch_->relay_meter, std::nullopt); source.has_value()) {
       const bool claimed = application_source_.claimed && application_source_.thread == GetCurrentThreadId();
       MeterFirst(*source, claimed, sync, flags);
-    } else if (reset_failed_) {
+    } else if (reset_state_ != ResetState::COMPLETE) {
       // Retry a refused mode-change reset before the first SDK-paced flip.
       ResetDriver();
     }
-    batch_->pacing.reset_pending = reset_failed_;
+    batch_->pacing.reset_pending = reset_state_ != ResetState::COMPLETE;
   }
 
   void After(const internal::Submission& submitted, int64_t returned, HRESULT result) noexcept {
@@ -699,7 +699,7 @@ class Controller {
     if (result != S_OK) {
       RejectLocked();
     } else if (submitted.role == Role::BASE) {
-      if (batch_->pacing.reset_pending) {
+      if (batch_->pacing.reset_pending && reset_state_ != ResetState::WAITING_FOR_INDEPENDENT_FLIP) {
         ClearClock();
       } else {
         last_first_ = batch_->first_qpc;
@@ -884,10 +884,13 @@ class Controller {
       ReturnToSdk();
       return {};
     }
-    if (reset_failed_) {
+    if (reset_state_ == ResetState::FAILED) {
       ResetDriver();
-      if (reset_failed_) return {.attempt = PacingAttempt::DRIVER_REJECTED};
+      if (reset_state_ == ResetState::FAILED) return {.attempt = PacingAttempt::DRIVER_REJECTED};
     }
+    // With no independent flip, a zero-frame request can be refused too. The
+    // next probe may replace it on the same queue and display. Configure still
+    // requires cleanup of the former target before metering a different one.
     auto batch_ticks = period_;
 #if defined(NR_NEXUS_DEV_CONTROL)
     bool period_from_gate = false;
@@ -929,9 +932,10 @@ class Controller {
       trace_meter(0);
 #endif
       ReturnToSdk();
-      return {.attempt = (configured.called || reset_failed_
+      return {.attempt = (configured.called || reset_state_ != ResetState::COMPLETE
           ? PacingAttempt::DRIVER_REJECTED : PacingAttempt::DRIVER_UNAVAILABLE)};
     }
+    reset_state_ = ResetState::COMPLETE;
     const auto value = gate_.Arm(generation_, arrival, batch_ticks, description.BufferCount, batch_->count, source);
 #if defined(NR_NEXUS_DEV_CONTROL)
     trace_meter(value);
@@ -962,9 +966,7 @@ class Controller {
   }
 
   void ResetDriver() noexcept {
-    if (driver_.NeedsReset()) {
-      reset_failed_ = !driver_.Reset(queue_.Get()).accepted;
-    }
+    reset_state_ = driver_.Reset(queue_.Get());
   }
 
   void RejectLocked() noexcept {
@@ -1006,7 +1008,8 @@ class Controller {
   bool bound_ = false;  // Immutable once published.
   bool eligible_ = false;
   bool retired_ = false;
-  bool reset_failed_ = false;
+  using ResetState = DriverMeter::ResetState;
+  ResetState reset_state_ = ResetState::COMPLETE;
   bool last_gate_pending_ = false;
 };
 

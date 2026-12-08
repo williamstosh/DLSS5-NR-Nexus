@@ -120,6 +120,18 @@ void RunFirstPresentOwnership(const Check& check) {
           "driver metering accepts the original DXGI sync interval and ordinary flip flags");
   }
   check(!direct::DriverMeter::SupportsPresent(5, 0), "invalid DXGI sync interval cannot start driver metering");
+  using Meter = direct::DriverMeter;
+  using ResetState = Meter::ResetState;
+  constexpr UINT no_independent_flip = direct::nvapi::FLIP_CONFIG_FEEDBACK_NO_IFLIP;
+  check(Meter::Receipt{.called = true, .accepted = true}.ResetResult() == ResetState::COMPLETE,
+        "a confirmed zero-frame request clears the reset state");
+  check(Meter::Receipt{.called = true, .feedback = no_independent_flip}.ResetResult()
+            == ResetState::WAITING_FOR_INDEPENDENT_FLIP,
+        "a zero-frame NO_IFLIP leaves the target pending with a distinct retry state");
+  check(Meter::Receipt{.called = true, .feedback = no_independent_flip | 2u}.ResetResult() == ResetState::FAILED
+            && Meter::Receipt{.called = true, .status = direct::nvapi::INVALID_ARGUMENT,
+                              .feedback = no_independent_flip}.ResetResult() == ResetState::FAILED,
+        "a combined feedback mask or a failed NVAPI call does not qualify for a same-target probe");
   using direct::BatchPacingOwner;
   direct::BatchPacing metered{.gate = 7};
   check(!metered.CanSkipSdkPace(), "a queued gate alone cannot skip Intel Pace");

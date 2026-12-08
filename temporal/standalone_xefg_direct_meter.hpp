@@ -34,6 +34,8 @@ class DriverMeter {
     }
   };
 
+  enum class ResetState { COMPLETE, WAITING_FOR_INDEPENDENT_FLIP, FAILED };
+
   struct Receipt {
     bool called = false;
     bool accepted = false;
@@ -41,6 +43,12 @@ class DriverMeter {
     int32_t status = nvapi::OK;
     UINT feedback = 0;
     Target target{};
+
+    constexpr ResetState ResetResult() const noexcept {
+      if (accepted) return ResetState::COMPLETE;
+      return (called && status == nvapi::OK && feedback == nvapi::FLIP_CONFIG_FEEDBACK_NO_IFLIP
+          ? ResetState::WAITING_FOR_INDEPENDENT_FLIP : ResetState::FAILED);
+    }
   };
 
   Receipt Configure(ID3D12CommandQueue* queue, IDXGISwapChain4* chain, LUID adapter, UINT outputs, float period_ms) {
@@ -98,15 +106,15 @@ class DriverMeter {
     return receipt;
   }
 
-  Receipt Reset(ID3D12CommandQueue* queue) noexcept {
-    if (!configured_) return {};
-    if (queue == nullptr) return {.status = nvapi::INVALID_ARGUMENT, .target = *configured_};
+  ResetState Reset(ID3D12CommandQueue* queue) noexcept {
+    if (!configured_) return ResetState::COMPLETE;
+    if (queue == nullptr) return ResetState::FAILED;
 
     const auto receipt = Apply(queue, *configured_, 0, -1.0f);
     if (receipt.accepted) {
       configured_.reset();
     }
-    return receipt;
+    return receipt.ResetResult();
   }
 
   bool NeedsReset() const noexcept { return configured_.has_value(); }
