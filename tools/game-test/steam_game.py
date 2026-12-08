@@ -35,6 +35,10 @@ PROFILES = {
         "direct_steam_environment": True, "steam_arguments": ("-dx12",),
         "scenes": ("window", "continue"),
     },
+    "forest": {
+        "app_id": "1326470", "install_dir": "Sons Of The Forest", "exe": "SonsOfTheForest.exe",
+        "scenes": ("window", "day-00"),
+    },
     "pal7": {
         "app_id": "1543030", "install_dir": "仙剑奇侠传七",
         "exe": "Pal7/Binaries/Win64/Pal7-Win64-Shipping.exe",
@@ -220,6 +224,8 @@ class SteamSession(runner.Session):
                 windows = bound_windows(self.window)
                 if self.cfg.get("pal7_engine_log"):
                     windows = self.pal7_render_windows(windows)
+                if self.cfg.get("game") == "forest":
+                    windows = [window for window in windows if window["title"] == "SonsOfTheForest"]
                 if len(windows) > 1:
                     raise RuntimeError("Multiple windows belong to this game; refusing input")
                 if windows:
@@ -298,6 +304,55 @@ class SteamSession(runner.Session):
                 time.sleep(.25)
         raise TimeoutError("No scene receipt after the verified PAL7 Continue click")
 
+    def forest_day_00(self):
+        import forest_scene
+
+        directory = Path(self.cfg["reference_dir"])
+        references = forest_scene.load_references(directory)
+        for name, digest in self.cfg["reference_sha256"].items():
+            if runner.sha(directory / (name + ".png")) != digest:
+                raise RuntimeError("Forest reference changed after preflight: " + name)
+        scratch = self.out / "forest-latest.png"
+        save_root = Path(self.cfg["forest_save_root"])
+        log = Path(self.cfg["forest_engine_log"])
+        before_click = None
+
+        def observe():
+            desktop.capture(self.window, scratch, activate=False)
+            with forest_scene.Image.open(scratch) as image:
+                return forest_scene.normalize(image) if image.size == forest_scene.SIZE else forest_scene.Image.new("L", (1, 1))
+
+        def click(stage, x, y):
+            nonlocal before_click
+            if stage == "saves":
+                actual = {str(p): runner.sha(p) for p in forest_scene.save_inputs(save_root)}
+                if actual != self.cfg["forest_save_sha256"]:
+                    raise RuntimeError("The verified Forest Day 00 save changed after preflight")
+                stat = log.stat()
+                before_click = (stat.st_dev, stat.st_ino, stat.st_size)
+            desktop.click(self.window, x, y, activate=False)
+            self.event("forest_input", state=stage, point=[x, y])
+
+        def loaded():
+            with log.open("rb") as stream:
+                stat = os.fstat(stream.fileno())
+                dev, ino, offset = before_click
+                count = stat.st_size - offset
+                if (stat.st_dev, stat.st_ino) != (dev, ino) or not 0 <= count <= 2_500_000:
+                    raise RuntimeError("Forest Player.log changed identity or exceeded the scene window")
+                stream.seek(offset)
+                return forest_scene.loaded_since_click(stream.read(count).decode("utf-8", "replace"))
+
+        def record(stage, image, scores):
+            image.save(self.out / ("forest-" + stage + ".png"))
+            self.event("forest_scene", state=stage, scores=scores)
+
+        scene = forest_scene.navigate(references, observe, click, record, loaded,
+                                      time.monotonic() + self.cfg["load_timeout"])
+        self.status["save_load"] = "forest_day_00_visual_and_log_confirmed"
+        runner.dump(self.out / "scene.json", dict(time=runner.stamp(), identity=self.window,
+                    save_sha256=self.cfg["forest_save_sha256"], **scene))
+
     def verify_module(self):
         # Candidate matching and module loading are separate evidence; neither
         # implies that NR or FG ran. Companions can load later, in the collector.
@@ -347,6 +402,8 @@ class SteamSession(runner.Session):
                 time.monotonic() + self.cfg["load_timeout"], self.event)
             self.status["save_load"] = "bridge_curse_checkpoint_confirmed"
             runner.dump(self.out / "scene.json", dict(time=runner.stamp(), identity=self.window, **scene))
+        if self.cfg["steam_scene"] == "day-00":
+            self.forest_day_00()
         if self.cfg["steam_scene"] == "continue-103":
             self.pal7_continue()
         if self.cfg["steam_scene"] == "hammerhead-05":
@@ -523,6 +580,28 @@ def resolve_target(args):
         cfg.update(direct_steam_environment=True, direct_window_prefix=profile.get("direct_window_prefix", ""))
     if args.game == "ffxv":
         configure_ffxv(cfg, args)
+    if args.game == "forest":
+        import forest_scene
+
+        source = Path(os.environ["USERPROFILE"]) / "AppData/LocalLow/Endnight/SonsOfTheForest"
+        settings = source / "SonsGameSettings.cfg"
+        save_tree = source / "Saves"
+        saves = sorted(path for path in save_tree.rglob("*") if path.is_file())
+        if not settings.is_file() or not saves:
+            raise ValueError("Forest installed settings or protected save tree missing")
+        cfg["lock_files"].extend(str(path) for path in [settings, *saves])
+        cfg.update(forest_save_root=str(save_tree), forest_engine_log=str(source / "Player.log"),
+                   load_timeout=115, run_timeout=205 + args.capture_seconds)
+        if args.scene == "day-00":
+            targets = forest_scene.save_inputs(save_tree)
+            directory = (args.reference_dir or runner.ROOT / ".local/game-test/forest-reference").resolve(strict=True)
+            if directory.drive.upper() != "D:":
+                raise ValueError("Forest references must be local to D:")
+            forest_scene.load_references(directory)
+            cfg.update(reference_dir=str(directory), reference_sha256={
+                           name: runner.sha(directory / (name + ".png")) for name in forest_scene.REGIONS},
+                       forest_save_sha256={str(path): runner.sha(path) for path in targets},
+                       navigation_input="mouse")
     if args.game == "pal7":
         import pal7_scene
 

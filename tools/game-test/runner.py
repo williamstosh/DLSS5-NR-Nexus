@@ -1688,6 +1688,8 @@ def run_attempt(cfg, out):
                            'ffxv_scene.py', 'bridge_curse_scene.py')
         if cfg.get('game') == 'pal7':
             worker_sources += ('pal7_scene.py',)
+        if cfg.get('game') == 'forest':
+            worker_sources += ('forest_scene.py',)
     for name in worker_sources:
         shutil.copyfile(HERE / name, source / name)
         sources.append(dict(name=name, sha256=sha(source / name)))
