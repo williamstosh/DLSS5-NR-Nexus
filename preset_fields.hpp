@@ -134,7 +134,7 @@ inline const std::vector<FieldRule>& FieldRules() {
 
       {.key = "NRHookPoint", .label = "Hook point", .group = "Hook", .minimum = 0, .maximum = 2, .category = FieldRule::QUALITY},
       {.key = "NRIndependentFG", .label = "Independent frame generation", .group = "Hook", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
-      {.key = "NRIndependentFGBackend", .label = "Independent FG engine", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
+      {.key = "NRIndependentFGBackend", .label = "Independent FG engine", .group = "Frame generation", .minimum = 0, .maximum = static_cast<uint32_t>(ui::independent_fg_panel::Engine::NVIDIA_VFG), .category = FieldRule::COMPATIBILITY},
       {.key = "NRTemporalGuideEstimation", .label = "Optical flow and depth estimation", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::EXCLUDED},
       {.key = "NRNativeDlaa", .label = "DLAA (Estimated Motion)", .group = "Quality", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
       {.key = "NRMotionEstimator", .label = "Motion estimator", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
@@ -157,6 +157,8 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NRIndependentFfxHybridSpin", .label = "Hybrid spin (timer units)", .group = "Frame generation", .minimum = 0, .maximum = 10, .category = FieldRule::COMPATIBILITY},
       {.key = "NRIndependentFfxFenceEvent", .label = "Use fence event waits", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRIndependentXeFGFrames", .label = "Intel XeSS-FG generated frames", .group = "Frame generation", .minimum = 1, .maximum = ui::independent_fg_panel::kMaxSelectableXeFGInterpolations, .category = FieldRule::COMPATIBILITY},
+      {.key = ui::independent_fg_panel::kVfgMultiplierKey, .label = "NVIDIA VFG multiplier", .group = "Frame generation", .minimum = ui::independent_fg_panel::kMinVfgMultiplier, .maximum = ui::independent_fg_panel::kMaxVfgMultiplier, .category = FieldRule::COMPATIBILITY},
+      {.key = ui::independent_fg_panel::kVfgModelKey, .label = "NVIDIA VFG model", .group = "Frame generation", .minimum = 0, .maximum = static_cast<double>(ui::independent_fg_panel::kVfgModelNames.size() - 1), .category = FieldRule::COMPATIBILITY},
       {.key = XEFG_PRESENT_PACING_KEY, .label = "XeSS-FG 2x pacing (experimental)", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = XEFG_HIGH_MULTIPLIER_PACING_KEY, .label = "Frame pacing", .group = "Frame generation", .minimum = 0, .maximum = 3, .category = FieldRule::COMPATIBILITY},
       {.key = XEFG_DX11_COPY_ORDER_KEY, .label = "DX11 copy ordering (experimental)", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},

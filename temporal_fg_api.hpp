@@ -110,6 +110,33 @@ enum class WindowResult : uint32_t { READY,
 
 enum class PacingOwner : uint8_t { UNCONFIRMED, NVIDIA_DRIVER, INTEL_SDK, NEXUS };
 
+// Private data on the native chain lets the separately built DXGI frontend
+// select isolated application buffers without changing the window-function ABI.
+inline constexpr GUID NVIDIA_VFG_PHYSICAL_OUTPUT{0x82d29896, 0x1ed2, 0x4d75, {0x96, 0x63, 0x66, 0xaf, 0x2d, 0xc0, 0x3a, 0x25}};
+inline constexpr uint32_t NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION = 1;
+inline constexpr GUID NVIDIA_VFG_RETRY_DXGI{0x96fe864f, 0xe21f, 0x451a, {0x89, 0x6f, 0x64, 0x26, 0x88, 0x9b, 0xee, 0x4c}};
+inline constexpr GUID NVIDIA_VFG_STATUS_DXGI{0x0006afac, 0x4c8d, 0x4ee7, {0xaa, 0x2f, 0xb3, 0x8d, 0xbd, 0xa5, 0xdd, 0xb5}};
+enum class VfgAvailability : uint32_t {
+  DISABLED,
+  WARMING,
+  READY,
+  MISSING_RUNTIME,
+  UNSUPPORTED_DEVICE,
+  UNSUPPORTED_COLOR,
+  MODEL_LOAD_FAILED,
+  EVALUATION_FAILED,
+};
+struct VfgStatusDxgi {
+  VfgAvailability availability = VfgAvailability::DISABLED;
+  uint32_t model = 0, multiplier = 0;
+  uint64_t generation = 0, generated_presents = 0;
+  int32_t runtime_result = 0;
+  uint32_t present_flags = 0;
+  WindowResult preparation = WindowResult::DISABLED;
+  uint64_t prepared_sources = 0, scheduled_pairs = 0;
+  bool operator==(const VfgStatusDxgi&) const = default;
+};
+
 struct WindowObservationDx12 {
   ID3D12GraphicsCommandList* commands = nullptr;
   ID3D12Resource* color = nullptr;

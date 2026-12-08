@@ -138,6 +138,7 @@
 #endif
 #include "host_gui_dx11.hpp"
 #include "host_gui_dx12.hpp"
+#include "temporal/standalone_vfg_window.hpp"
 #include "temporal/standalone_xefg_present_adapter.hpp"
 #include "temporal/standalone_xefg_virtual_camera.hpp"
 #include "temporal/standalone_source_frame.hpp"
@@ -2595,6 +2596,23 @@ inline bool EffectiveNativeDlaaEnabled() {
   return TemporalGuideEstimationEnabled() && native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
 }
 inline std::atomic_uint32_t independent_dxgi_backend{defaults::kIndependentDxgiBackend};
+inline constexpr uint32_t kNvidiaVfgEngine = static_cast<uint32_t>(ui::independent_fg_panel::Engine::NVIDIA_VFG);
+
+inline bool IndependentFgEnabledForEngine(uint32_t engine) {
+  return independent_fg_enabled.load(std::memory_order_relaxed) != 0
+      && (engine == kNvidiaVfgEngine || TemporalGuideEstimationEnabled());
+}
+
+inline bool RequestedIndependentFgEnabled() {
+  return IndependentFgEnabledForEngine(independent_dxgi_backend.load(std::memory_order_relaxed));
+}
+
+inline bool ExternalIndependentFgGuideFeedEnabled() {
+  return independent_dxgi_backend.load(std::memory_order_relaxed) != kNvidiaVfgEngine
+      && EffectiveIndependentFgEnabled();
+}
+inline std::atomic_uint32_t independent_vfg_multiplier{ui::independent_fg_panel::kDefaultVfgMultiplier};
+inline std::atomic_uint32_t independent_vfg_model{ui::independent_fg_panel::kDefaultVfgModel};
 // These preferences are sampled when creating a standalone XeFG swap chain.
 inline std::atomic_bool standalone_xefg_present_pacing{defaults::kStandaloneXeFGPresentPacing};
 inline std::atomic_bool standalone_xefg_dx11_copy_order{defaults::kStandaloneXeFGDx11CopyOrder};
@@ -2615,6 +2633,9 @@ inline constexpr std::array<std::string_view, 29> independent_temporal_parameter
     "NRIndependentFfxHybridSpin", "NRIndependentFfxFenceEvent"};
 inline constexpr size_t kDepthPersistenceCount = 2;
 inline constexpr size_t kMotionPersistenceCount = 14;
+inline constexpr std::array independent_fg_config_keys{
+    "NRIndependentFG", "NRIndependentFGBackend", "NRPresentBlockHudless", "EnableHooks",
+    ui::independent_fg_panel::kVfgMultiplierKey, ui::independent_fg_panel::kVfgModelKey};
 struct TemporalParameterSaveState {
   std::optional<double> expected;
   std::optional<double> confirmed;
@@ -2625,7 +2646,7 @@ struct TemporalParameterSaveState {
 struct IndependentFgSavedState {
   std::shared_mutex mutex;
   ui::independent_fg_panel::Settings values;
-  std::array<std::optional<uint32_t>, 4> expected;
+  std::array<std::optional<uint32_t>, independent_fg_config_keys.size()> expected;
   std::array<TemporalParameterSaveState, independent_temporal_parameters.size()> parameters;
   uint64_t revision = 0;
   bool initial_disk_observed = false;
@@ -27420,6 +27441,7 @@ inline void ObserveTemporalGuideSources(std::span<const NVSDK_NGX_Handle* const>
 // The monitor is composed after the UI adapters, but lifecycle status shares its receipt proof.
 inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::OutputIdentity& output,
     const stage_plan::Group& group, int64_t now);
+inline std::optional<std::string> ReadPresentRestoreRaw(const char* key);
 #include "present_path.hpp"
 #include "temporal_window.hpp"
 // The NGX Vulkan detours (second inclusion: the body, v8.1).
@@ -27663,7 +27685,7 @@ inline void InstallHooks() {
       CloseHandle(snap);
     }
   }
-  if (opti_ffx_seen && EffectiveIndependentFgEnabled()) {
+  if (opti_ffx_seen && ExternalIndependentFgGuideFeedEnabled()) {
     std::shared_ptr<temporal_backend::client::Module> module;
     {
       std::shared_lock lock(temporal_backend::client::modules.mutex);
@@ -28754,13 +28776,14 @@ inline void OnInitDevice(reshade::api::device* device) {
   }
   if (device != nullptr && !bridge_creating_device && hooks_enabled.load(std::memory_order_relaxed)) {
     temporal_backend::client::Load();
-    if (device->get_api() == reshade::api::device_api::d3d12
-        && EffectiveIndependentFgEnabled()) {
+    if (device->get_api() == reshade::api::device_api::d3d12 && RequestedIndependentFgEnabled()) {
       GuardHook([&] {
         auto* native = reinterpret_cast<ID3D12Device*>(device->get_native());
         renodx::utils::directx::NativeFromReShadeProxy(&native);
         if (fg::PinRuntimeCallback()) host_gui_dx12::InstallPipelineCapture(native, reshade::internal::get_reshade_module_handle());
       });
+    }
+    if (device->get_api() == reshade::api::device_api::d3d12 && ExternalIndependentFgGuideFeedEnabled()) {
       std::shared_ptr<temporal_backend::client::Module> module;
       {
         std::shared_lock lock(temporal_backend::client::modules.mutex);
@@ -28773,7 +28796,7 @@ inline void OnInitDevice(reshade::api::device* device) {
     temporal_media::mf::Install([]() noexcept {
       return temporal_callbacks_active.load(std::memory_order_acquire)
              && hooks_enabled.load(std::memory_order_relaxed)
-             && (EffectiveIndependentFgEnabled()
+             && (RequestedIndependentFgEnabled()
                  || (enabled.load(std::memory_order_relaxed)
                      && hook_point.load(std::memory_order_relaxed) == kHookPresent));
     });
@@ -28794,7 +28817,7 @@ inline void OnInitDevice(reshade::api::device* device) {
           return temporal_callbacks_active.load(std::memory_order_acquire)
                  && hooks_enabled.load(std::memory_order_relaxed)
                  && TemporalGuideEstimationEnabled()
-                 && (EffectiveIndependentFgEnabled()
+                 && (ExternalIndependentFgGuideFeedEnabled()
                      || (enabled.load(std::memory_order_relaxed)
                          && hook_point.load(std::memory_order_relaxed) == kHookPresent
                          && present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional));
@@ -32101,7 +32124,7 @@ inline void RunHostPresentColor(reshade::api::command_queue* queue, reshade::api
   std::optional<fg::xefg::ScopedSourceTemporalColor> temporal_color;
   if (queue != nullptr && swapchain != nullptr && queue->get_device() != nullptr
       && queue->get_device()->get_api() == reshade::api::device_api::d3d12
-      && EffectiveIndependentFgEnabled()) {
+      && ExternalIndependentFgGuideFeedEnabled()) {
     const auto color = swapchain->get_current_back_buffer();
     const auto output = output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), color.handle);
     temporal_color.emplace(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()), output);
@@ -32242,6 +32265,14 @@ inline void OnPresent(
     uint32_t dirty_rect_count,
     const reshade::api::rect* dirty_rects) {
   if (shutting_down.load(std::memory_order_acquire)) return;
+  if (swapchain != nullptr && swapchain->get_device() != nullptr
+      && swapchain->get_device()->get_api() == reshade::api::device_api::d3d12) {
+    auto* chain = reinterpret_cast<IDXGISwapChain*>(swapchain->get_native());
+    temporal_backend::ApplicationFrameIdentityDxgi retry;
+    UINT size = sizeof(retry);
+    if (chain != nullptr && SUCCEEDED(chain->GetPrivateData(temporal_backend::NVIDIA_VFG_RETRY_DXGI, &size, &retry))
+        && size == sizeof(retry) && retry.application_attempt != 0) return;
+  }
   ServiceD3D12DeviceMaintenance();
   CancelLateBridgePresent(swapchain);
   CancelDx12HostColor(swapchain);
@@ -32845,12 +32876,10 @@ inline void ApplySettingEffect(SettingEffect effect) {
   }
 }
 
-inline constexpr std::array independent_fg_config_keys{
-    "NRIndependentFG", "NRIndependentFGBackend", "NRPresentBlockHudless", "EnableHooks"};
-
-inline std::array<ui::independent_fg_panel::SettingState*, 4> IndependentFgConfigurationFields(
+inline std::array<ui::independent_fg_panel::SettingState*, independent_fg_config_keys.size()> IndependentFgConfigurationFields(
     ui::independent_fg_panel::Settings* values) {
-  return {&values->enabled, &values->engine, &values->xefg_single_color, &values->hook_policy};
+  return {&values->enabled, &values->engine, &values->xefg_single_color, &values->hook_policy,
+          &values->vfg_multiplier, &values->vfg_model};
 }
 
 inline constexpr uint32_t kAutomaticIndependentFgHookPolicy = UINT32_MAX;
@@ -32866,7 +32895,9 @@ inline std::optional<uint32_t> ParseIndependentFgConfigurationValue(size_t index
   uint32_t parsed = 0;
   const auto* end = value.data() + value.size();
   const auto integer = std::from_chars(value.data(), end, parsed);
-  if (integer.ec != std::errc{} || integer.ptr != end || parsed > (index == 3 ? 2u : 1u)) return {};
+  if (integer.ec != std::errc{} || integer.ptr != end || index >= independent_fg_config_keys.size()) return {};
+  const auto* rule = presets::FindRule(independent_fg_config_keys[index]);
+  if (rule == nullptr || parsed < rule->minimum || parsed > rule->maximum) return {};
   return parsed;
 }
 
@@ -33261,6 +33292,10 @@ struct Setting {
       return value >= 0.f && value <= static_cast<float>(temporal_backend::standalone_xefg::PacingMode::NEXUS_SOFTWARE)
              && std::floor(value) == value;
     }
+    if (u == &independent_dxgi_backend || u == &independent_vfg_multiplier || u == &independent_vfg_model) {
+      const auto* rule = presets::FindRule(key);
+      return rule != nullptr && value >= rule->minimum && value <= rule->maximum && std::floor(value) == value;
+    }
     return u != &xefg_interpolations || ui::independent_fg_panel::IsSelectableXeFGInterpolationCount(value);
   }
 
@@ -33332,6 +33367,12 @@ inline constexpr Setting kSetIndependentFg{
     "NRIndependentFG", &independent_fg_enabled, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetIndependentDxgiBackend{
     "NRIndependentFGBackend", &independent_dxgi_backend, defaults::kIndependentDxgiBackend, SettingEffect::kNone};
+inline constexpr Setting kSetIndependentVfgMultiplier{
+    ui::independent_fg_panel::kVfgMultiplierKey, &independent_vfg_multiplier,
+    ui::independent_fg_panel::kDefaultVfgMultiplier, SettingEffect::kNone};
+inline constexpr Setting kSetIndependentVfgModel{
+    ui::independent_fg_panel::kVfgModelKey, &independent_vfg_model,
+    ui::independent_fg_panel::kDefaultVfgModel, SettingEffect::kNone};
 inline constexpr Setting kSetTemporalGuideEstimation{
     "NRTemporalGuideEstimation", &temporal_guide_estimation_enabled, false, SettingEffect::kNone};
 inline constexpr Setting kSetNativeDlaa{"NRNativeDlaa", &native_dlaa_enabled, 0u, SettingEffect::kNone};
@@ -33979,6 +34020,7 @@ inline constexpr const Setting* kHookPointSettings[] = {
 inline constexpr const Setting* kFrameGenerationSettings[] = {
     &kSetIndependentFg, &kSetIndependentDxgiBackend, &kSetPresentFrames,
     &kSetPresentFgSource, &kSetPresentBlockHudless,
+    &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel,
     &kSetXeFGInterpolations, &kSetXeFGPresentPacing, &kSetXeFGDx11CopyOrder, &kSetXeFGDisplayQueuePriority, &kSetXeLLOutputFps,
     &kSetXeFGHighMultiplierPacing,
     &kSetFfxSafetyMargin, &kSetFfxVariance, &kSetFfxHybridSleep, &kSetFfxHybridSpin, &kSetFfxFenceEvent,
@@ -35944,29 +35986,72 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const bool external = panel::IsExternalOwner(actual.owner);
   DrawTemporalGuideEstimationToggle(text);
   const bool estimation = TemporalGuideEstimationEnabled();
-  ImGui::BeginDisabled(!estimation);
-  ToggleSetting(text, kSetIndependentFg, external
-      ? "Provide inputs to external FG" : "Independent frame generation",
-      "Generate an intermediate frame between application frames using estimated motion and depth. "
-      "Works independently of Neural Rendering. Restart the game after enabling it for the first time.");
-  ImGui::EndDisabled();
-  if (!estimation) {
-    ImGui::TextWrapped("%s", text.Tr("Enable optical flow and depth estimation to use independent frame generation."));
-  }
-  if ((runtime == nullptr || runtime->get_device()->get_api() != reshade::api::device_api::vulkan)
-      && !external) {
-    constexpr const char* kIndependentFgEngines[] = {"Intel XeSS-FG", "AMD FSR"};
+  if (!vulkan_output && !external) {
+    constexpr const char* kIndependentFgEngines[] = {
+        panel::EngineLabel(panel::Engine::INTEL_XEFG), panel::EngineLabel(panel::Engine::AMD_FSR),
+        panel::EngineLabel(panel::Engine::NVIDIA_VFG)};
     constexpr uint32_t kIndependentFgEngineValues[] = {
-        static_cast<uint32_t>(panel::Engine::INTEL_XEFG), static_cast<uint32_t>(panel::Engine::AMD_FSR)};
+        static_cast<uint32_t>(panel::Engine::INTEL_XEFG), static_cast<uint32_t>(panel::Engine::AMD_FSR),
+        static_cast<uint32_t>(panel::Engine::NVIDIA_VFG)};
     ChoiceSetting(text, kSetIndependentDxgiBackend, "Independent FG engine", kIndependentFgEngines,
         "The change takes effect after restarting the game.", {}, kIndependentFgEngineValues);
   }
-  if (estimation) DrawMissingDepthPolicy(runtime, text);
-  settings.enabled.requested = EffectiveIndependentFgEnabled() ? 1u : 0u;
   settings.engine.requested = independent_dxgi_backend.load(std::memory_order_relaxed);
+  const auto requested_engine = static_cast<panel::Engine>(settings.engine.requested);
+  const bool vfg_requested = !external && !vulkan_output && requested_engine == panel::Engine::NVIDIA_VFG;
+  const auto window_engine = actual.installed_engine.value_or(
+      actual.vfg_failure ? panel::Engine::NVIDIA_VFG : requested_engine);
+  const bool vfg_for_window = !external && !vulkan_output && window_engine == panel::Engine::NVIDIA_VFG;
+  const bool vfg_controls = vfg_requested || vfg_for_window;
+  ImGui::BeginDisabled(!estimation && !vfg_controls);
+  ToggleSetting(text, kSetIndependentFg, external
+      ? "Provide inputs to external FG" : "Independent frame generation",
+      vfg_controls ? "NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time."
+                   : "Generate an intermediate frame between application frames using estimated motion and depth. "
+                     "Works independently of Neural Rendering. Restart the game after enabling it for the first time.");
+  ImGui::EndDisabled();
+  if (!estimation && !vfg_controls) {
+    ImGui::TextWrapped("%s", text.Tr("Enable optical flow and depth estimation to use independent frame generation."));
+  }
+  if (estimation) DrawMissingDepthPolicy(runtime, text);
+  settings.enabled.requested = independent_fg_enabled.load(std::memory_order_relaxed);
   settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;
-  const auto status = panel::Project(settings, actual);
-  if (!external && !vulkan_output && (actual.owner == panel::Owner::NEXUS_XEFG || settings.engine.requested == 1u)) {
+  const auto status = panel::Project(settings, actual, estimation || vfg_for_window);
+  const auto draw_setting_status = [](const char* requested, const char* saved, const char* current) {
+    ImGui::TextWrapped("%s: %s | %s: %s | %s: %s",
+        ui::Tr("Requested"), requested, ui::Tr("Saved"), saved, ui::Tr("This window"), current);
+  };
+  if (vfg_controls) {
+    constexpr const char* kVfgMultipliers[] = {"2x", "3x", "4x", "5x", "6x", "7x", "8x"};
+    constexpr uint32_t kVfgMultiplierValues[] = {panel::kMinVfgMultiplier, 3u, 4u, 5u, 6u, 7u, panel::kMaxVfgMultiplier};
+    ImGui::TextWrapped("%s", ui::Tr("NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB."));
+    ChoiceSetting(text, kSetIndependentVfgMultiplier, "NVIDIA VFG multiplier", kVfgMultipliers, nullptr,
+                  {}, kVfgMultiplierValues);
+    const auto multiplier_label = [&](std::optional<uint32_t> multiplier) {
+      if (!multiplier || *multiplier < panel::kMinVfgMultiplier || *multiplier > panel::kMaxVfgMultiplier) {
+        return ui::Tr("Unconfirmed");
+      }
+      return ui::Tr(kVfgMultipliers[*multiplier - panel::kMinVfgMultiplier]);
+    };
+    const bool vfg_installed = actual.installed_engine == panel::Engine::NVIDIA_VFG;
+    const auto applied_multiplier = (vfg_installed ? actual.vfg_applied_multiplier : std::nullopt);
+    const auto requested_multiplier = independent_vfg_multiplier.load(std::memory_order_relaxed);
+    draw_setting_status(multiplier_label(requested_multiplier), multiplier_label(settings.vfg_multiplier.confirmed),
+                        multiplier_label(applied_multiplier));
+    ChoiceSetting(text, kSetIndependentVfgModel, "NVIDIA VFG model", panel::kVfgModelNames, nullptr);
+    const auto model_label = [](std::optional<uint32_t> model) {
+      return ui::Tr(model && *model < panel::kVfgModelNames.size() ? panel::kVfgModelNames[*model] : "Unconfirmed");
+    };
+    const auto loaded_model = (vfg_installed ? actual.vfg_loaded_model : std::nullopt);
+    const auto requested_model = independent_vfg_model.load(std::memory_order_relaxed);
+    draw_setting_status(model_label(requested_model), model_label(settings.vfg_model.confirmed), model_label(loaded_model));
+    if (vfg_installed && settings.enabled.requested != 0 && status.progress != panel::Progress::UNAVAILABLE
+        && (applied_multiplier != requested_multiplier || loaded_model != requested_model)) {
+      ImGui::TextWrapped("%s", ui::Tr("Pending confirmation"));
+    }
+  }
+  if (!external && !vulkan_output
+      && (actual.owner == panel::Owner::NEXUS_XEFG || requested_engine == panel::Engine::INTEL_XEFG)) {
     auto chosen = xefg_interpolations.load(std::memory_order_relaxed);
     ui::RowLabel("Intel XeSS-FG multiplier");
     const auto selected = std::to_string(chosen + 1u) + "x";
@@ -36067,7 +36152,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ImGui::Text("%s: %u", ui::Tr("This window"), 1'000'000u / intel->settings.xell_minimum_interval_us);
     }
   }
-  if (!external && (vulkan_output || actual.owner == panel::Owner::NEXUS_FSR || settings.engine.requested == 0u)
+  if (!external && (vulkan_output || actual.owner == panel::Owner::NEXUS_FSR || requested_engine == panel::Engine::AMD_FSR)
       && (!text.modern || ui::TreeNode("independent_ffx_pacing", ui::Tr("AMD FSR frame pacing")))) {
     SliderSetting(text, kSetFfxSafetyMargin, "Pacing safety margin (ms)", 0.f, 1.f, "%.2f",
         "Time subtracted from the presentation wait to leave headroom.");
@@ -36109,10 +36194,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       return (std::string_view(label) == "FG engine"
           ? panel::EngineLabel(static_cast<panel::Engine>(value)) : (value != 0 ? "On" : "Off"));
     };
-    ImGui::TextWrapped("%s: %s | %s: %s | %s: %s",
-        ui::Tr("Requested"), ui::Tr(value_text(setting.requested)),
-        ui::Tr("Saved"), ui::Tr(setting.confirmed ? value_text(*setting.confirmed) : "Unconfirmed"),
-        ui::Tr("This window"), ui::Tr(current));
+    draw_setting_status(ui::Tr(value_text(setting.requested)),
+                        ui::Tr(setting.confirmed ? value_text(*setting.confirmed) : "Unconfirmed"), ui::Tr(current));
   };
   if (external) {
     draw_saved("Provide inputs to external FG", settings.enabled,
@@ -36132,14 +36215,16 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   restart(status.engine_restart, "Independent FG engine");
   restart(status.single_color_restart, "XeFG single-color processing");
   restart(status.hook_restart, "Hook policy");
-  if (status.progress == panel::Progress::UNAVAILABLE || status.enable_restart) {
+  if (!external && actual.vfg_failure && status.progress == panel::Progress::UNAVAILABLE) {
+    ImGui::TextWrapped("%s", ui::Tr(panel::VfgFailureLabel(*actual.vfg_failure)));
+  } else if (status.progress == panel::Progress::UNAVAILABLE || status.enable_restart) {
     ImGui::TextWrapped("%s", ui::Tr(panel::RecoveryLabel(actual.availability)));
   }
   DrawTemporalParameterSaveStatus(std::span(independent_fg_saved.parameters).subspan<kDepthPersistenceCount + kMotionPersistenceCount>(),
       settings.enabled.awaiting_disk || settings.engine.awaiting_disk || settings.xefg_single_color.awaiting_disk
-          || settings.hook_policy.awaiting_disk,
+          || settings.hook_policy.awaiting_disk || settings.vfg_multiplier.awaiting_disk || settings.vfg_model.awaiting_disk,
       settings.enabled.save_failed || settings.engine.save_failed || settings.xefg_single_color.save_failed
-          || settings.hook_policy.save_failed);
+          || settings.hook_policy.save_failed || settings.vfg_multiplier.save_failed || settings.vfg_model.save_failed);
   const auto reported = output_framerate::Read(output, now);
   double application_fps = (reported.available && reported.source == output_framerate::Source::PRESENT ? reported.fps : 0.);
   if (application_fps <= 0. && output && runtime != nullptr) {
@@ -36167,7 +36252,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
                             || reported.source == output_framerate::Source::NATIVE_STATE)) {
     rate_detail(panel::RateBasis::SDK_ESTIMATE, reported.fps);
   }
-  if (actual.owner == panel::Owner::NEXUS_FSR || actual.owner == panel::Owner::NEXUS_XEFG) {
+  if (actual.owner == panel::Owner::NEXUS_FSR || actual.owner == panel::Owner::NEXUS_XEFG
+      || actual.owner == panel::Owner::NEXUS_VFG) {
     rate_detail(panel::RateBasis::SUBMITTED, submitted_fps);
   }
   rate_detail(panel::RateBasis::DISPLAYED, displayed_fps);
@@ -39952,7 +40038,6 @@ inline void LoadConfiguration() {
   bool saved_pre_upscale = defaults::kPreSr;
   uint32_t saved_present_guides = defaults::kPresentGuides;
   uint32_t saved_independent_fg = 0;
-  uint32_t saved_independent_dxgi_backend = defaults::kIndependentDxgiBackend;
   uint32_t saved_native_dlaa = 0;
   uint32_t saved_motion_estimator = defaults::kMotionEstimator;
   uint32_t saved_amd_analysis_detail = defaults::kAmdAnalysisDetail;
@@ -40096,7 +40181,6 @@ inline void LoadConfiguration() {
   bool saved_guide_estimation = false;
   configuration::Get(nullptr, kConfigSection, kSetTemporalGuideEstimation.key, saved_guide_estimation);
   configuration::Get(nullptr, kConfigSection, "NRIndependentFG", saved_independent_fg);
-  configuration::Get(nullptr, kConfigSection, kSetIndependentDxgiBackend.key, saved_independent_dxgi_backend);
   // The host's typed getter accepts a numeric prefix, such as "2" in
   // "2.5". The startup request must accept the same complete scalar as
   // preset import and independent persistence confirmation.
@@ -41032,8 +41116,18 @@ inline void LoadConfiguration() {
       saved_present_guides, defaults::kPresentGuides, 0u, 2u, "NRPresentGuides");
   temporal_guide_estimation_enabled.store(saved_guide_estimation);
   independent_fg_enabled = SanitizeEnumKey(saved_independent_fg, 0u, 0u, 1u, "NRIndependentFG");
-  independent_dxgi_backend = SanitizeEnumKey(saved_independent_dxgi_backend, defaults::kIndependentDxgiBackend,
-                                            0u, 1u, kSetIndependentDxgiBackend.key);
+  for (const auto* setting : {&kSetIndependentDxgiBackend, &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel}) {
+    auto value = static_cast<uint32_t>(setting->fallback);
+    if (const auto raw = ReadPresentRestoreRaw(setting->key)) {
+      const auto parsed = ParseIndependentFgConfigurationValue(*IndependentFgConfigurationIndex(setting->key), *raw);
+      if (parsed) {
+        value = *parsed;
+      } else {
+        NoteIniIssue(setting->key, "Invalid frame generation setting");
+      }
+    }
+    setting->u->store(value, std::memory_order_relaxed);
+  }
   native_dlaa_enabled = SanitizeEnumKey(saved_native_dlaa, 0u, 0u, 1u, kSetNativeDlaa.key);
   motion_estimator = SanitizeEnumKey(saved_motion_estimator, defaults::kMotionEstimator, 0u, 1u, kSetMotionEstimator.key);
   uint32_t saved_depth_policy = defaults::kMissingDepthPolicy;
@@ -41244,7 +41338,8 @@ inline void LoadConfiguration() {
   {
     const std::array requested{independent_fg_enabled.load(), independent_dxgi_backend.load(),
                                present_block_hudless.load() ? 1u : 0u,
-                               hook_mode_stored ? saved_hook_mode : kAutomaticIndependentFgHookPolicy};
+                               hook_mode_stored ? saved_hook_mode : kAutomaticIndependentFgHookPolicy,
+                               independent_vfg_multiplier.load(), independent_vfg_model.load()};
     std::unique_lock lock(independent_fg_saved.mutex);
     const auto fields = IndependentFgConfigurationFields(&independent_fg_saved.values);
     for (size_t i = 0; i < fields.size(); ++i) {

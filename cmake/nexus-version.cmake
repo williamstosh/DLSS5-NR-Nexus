@@ -44,7 +44,7 @@ function(nr_nexus_apply_version)
   # The SDK and the add-on must share the process-gate implementation for NGX.
   # Static libraries are build inputs only. No NVIDIA SR runtime is copied here.
   set(nexus_ngx_lib "${nexus_root}/.local/temporal/nvidia-ngx-a291cc7/lib/Windows_x86_64/x64")
-  target_link_libraries(dlss5 PRIVATE d3d12 dxgi mfuuid
+  target_link_libraries(dlss5 PRIVATE d3d12 d3dcompiler dxgi mfuuid
     debug "${nexus_ngx_lib}/nvsdk_ngx_s_dbg.lib"
     optimized "${nexus_ngx_lib}/nvsdk_ngx_s.lib")
   # The ordinary HLSL embed builds DXIL. Use the same locked SPIR-V bytecode

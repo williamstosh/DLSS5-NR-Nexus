@@ -76,6 +76,7 @@ struct MonitorCadence {
   output_framerate::OutputIdentity independent_registration;
   uintptr_t independent_frontend = 0;
   bool independent_xefg = false;
+  bool independent_vfg = false;
   struct PacingSample {
     uintptr_t frontend = 0;
     uint64_t generation = 0;
@@ -95,6 +96,7 @@ struct MonitorCadence {
     independent_registration = {};
     independent_frontend = 0;
     independent_xefg = false;
+    independent_vfg = false;
     pacing = {};
   }
 
@@ -571,7 +573,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   std::optional<vk::PresentDlaaReceipt> vulkan_dlaa;
   output_framerate::OutputIdentity headline_output;
   uint64_t headline_generation = 0;
-  const bool fg_requested = EffectiveIndependentFgEnabled();
+  const bool fg_requested = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
   const bool dlaa_requested = need_monitor && EffectiveNativeDlaaEnabled();
   const auto independent_registration = (output.view == 0 ? output : cadence.output_registration);
   if (!output || !independent_registration || cadence.independent_registration != independent_registration
@@ -583,7 +585,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     if (device != nullptr && device->get_api() == reshade::api::device_api::vulkan && owner->get_back_buffer_count() != 0) {
       const auto observation = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(device->get_native()),
           reinterpret_cast<VkImage>(owner->get_current_back_buffer().handle));
-      if (fg_requested && observation.independent_attached) {
+      if (EffectiveIndependentFgEnabled() && observation.independent_attached) {
         output_rates = {.submitted = observation.submitted_fps, .accepted_multiplier = observation.accepted_multiplier,
                         .independent_attached = true};
       }
@@ -601,11 +603,20 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
             cadence.independent_registration = independent_registration;
             cadence.independent_frontend = stream->second.temporal_registered_frontend;
             cadence.independent_xefg = stream->second.temporal_fg_ui.owner == ui::independent_fg_panel::Owner::NEXUS_XEFG;
+            cadence.independent_vfg = stream->second.temporal_fg_ui.owner == ui::independent_fg_panel::Owner::NEXUS_VFG;
             if (need_monitor && fg_requested && cadence.independent_xefg && cadence.independent_frontend != 0) {
               const auto& facts = stream->second.temporal_xefg_ui;
               cadence.SamplePacingOwner(cadence.independent_frontend, stream->second.temporal_fg_cadence.application_generation,
                   stream->second.temporal_fg_pacing_reset,
                   facts ? facts->pacing_owner : temporal_backend::PacingOwner::UNCONFIRMED, now);
+            } else if (need_monitor && fg_requested && cadence.independent_vfg && cadence.independent_frontend != 0) {
+              const auto& facts = stream->second.temporal_vfg_status;
+              const auto confirmed = facts.has_value() && facts->availability == temporal_backend::VfgAvailability::READY
+                  && facts->generated_presents != 0 && now >= stream->second.temporal_fg_status_ns
+                  && now - stream->second.temporal_fg_status_ns <= output_framerate::PresenterCadence::STALE_NS;
+              cadence.SamplePacingOwner(cadence.independent_frontend, stream->second.temporal_fg_cadence.application_generation,
+                  stream->second.temporal_fg_pacing_reset,
+                  confirmed ? temporal_backend::PacingOwner::NEXUS : temporal_backend::PacingOwner::UNCONFIRMED, now);
             }
           } else {
             cadence.ClearIndependentOutput();
@@ -632,7 +643,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
                 nullptr, native->application_generation, false, &rate)) {
           output_rates.accepted_output_fps = rate;
         }
-        if (read_display_intervals && cadence.independent_xefg) {
+        if (read_display_intervals && (cadence.independent_xefg || cadence.independent_vfg)) {
           output_framerate::DisplayIntervals intervals{};
           if (module != nullptr && module->read_display_intervals_dxgi != nullptr) {
             module->read_display_intervals_dxgi(reinterpret_cast<IDXGISwapChain4*>(cadence.independent_frontend),
@@ -643,7 +654,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       }
     }
   }
-  if (!need_monitor || !fg_requested || !cadence.independent_xefg || cadence.independent_frontend == 0) {
+  if (!need_monitor || !fg_requested || (!cadence.independent_xefg && !cadence.independent_vfg)
+      || cadence.independent_frontend == 0) {
     cadence.pacing = {};
   }
   std::optional<temporal_backend::PacingOwner> pacing_owner;
