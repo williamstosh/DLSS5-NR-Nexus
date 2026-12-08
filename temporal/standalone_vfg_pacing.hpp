@@ -9,6 +9,12 @@ namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 
 using Clock = std::chrono::steady_clock;
 
+constexpr bool MatchesBaseRefresh(uint32_t ordinal, uint32_t present_count,
+                                  uint32_t present_refresh, uint32_t clock_refresh) noexcept {
+  // DXGI can sample its clock on a different refresh from the one displaying B.
+  return ordinal != 0 && present_count == ordinal && present_refresh != 0 && present_refresh == clock_refresh;
+}
+
 class GamePacing {
  public:
   constexpr GamePacing(Clock::time_point arrival, Clock::time_point base_anchor, Clock::duration source_period,
@@ -37,6 +43,14 @@ class GamePacing {
 
   [[nodiscard]] constexpr Clock::time_point PhaseDeadline() const noexcept {
     return phase_deadline_;
+  }
+
+  [[nodiscard]] constexpr Clock::time_point ReadyDeadline(bool phase_submitted) const noexcept {
+    return phase_submitted ? phase_deadline_ : source_limit_ - minimum_spacing_;
+  }
+
+  [[nodiscard]] constexpr bool MissedWhileBusy(Clock::time_point now, Clock::time_point later_target) const noexcept {
+    return now >= later_target && now + minimum_spacing_ >= phase_deadline_;
   }
 
   [[nodiscard]] constexpr Clock::time_point BaseTarget(Clock::time_point last_generated) const noexcept {

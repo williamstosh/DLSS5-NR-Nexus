@@ -473,7 +473,7 @@
         ["temporal_window.hpp", ": use_vfg ? kStandaloneVfgWindowFunctions : module->window);"],
         ["temporal_window.hpp", "library = module->assets / L\"nvidia-vfg\";"],
         ["temporal_window.hpp", "if (!source.Matches(reinterpret_cast<uintptr_t>(source_frame->application)"],
-        ["temporal/standalone_vfg_window.hpp", "const auto result = PresentPhysical(pending, sync, flags, phase, destination_index, read_done);"],
+        ["temporal/standalone_vfg_window.hpp", "result = PresentPhysical(pending, sync, flags, phase, prepared->destination, prepared->read_done);"],
         ["temporal/standalone_vfg_window.hpp", "PresentPhysical(pending, sync, flags, 0, current, pending.last_read)"],
         ["temporal/standalone_vfg_window.hpp", "generator->BeginEndpointCheck(submitted)"],
         ["temporal/standalone_vfg_window.hpp", "generator->FinishEndpointCheck(submitted)"],

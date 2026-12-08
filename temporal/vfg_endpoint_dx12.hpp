@@ -196,10 +196,13 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
   }
 
   // Call serially on the generation worker. All three producers must have
-  // completed, with the buffers in COMMON. Keep them read-only until retirement.
-  [[nodiscard]] HRESULT Begin(ID3D12Resource* previous, ID3D12Resource* current, ID3D12Resource* generated) noexcept {
+  // completed, with the buffers in COMMON. If the completed producer's signal
+  // is still propagating, keep its fence and the read-only buffers alive until retirement.
+  [[nodiscard]] HRESULT Begin(ID3D12Resource* previous, ID3D12Resource* current, ID3D12Resource* generated,
+                              ID3D12Fence* producer_fence = nullptr, uint64_t producer_value = 0) noexcept {
     auto& state = state_;
     if (state.device == nullptr || state.pending || state.fence_value == UINT64_MAX - 1) return E_UNEXPECTED;
+    if (producer_fence != nullptr && (producer_value == 0 || producer_value == UINT64_MAX)) return E_INVALIDARG;
     for (auto* source : {previous, current, generated}) {
       if (source == nullptr) return E_INVALIDARG;
       const auto desc = source->GetDesc();
@@ -239,6 +242,10 @@ void CompareEndpoints(uint3 local : SV_GroupThreadID, uint3 pixel_thread : SV_Di
     hr = commands->Close();
     if (FAILED(hr)) return hr;
 
+    if (producer_fence != nullptr) {
+      hr = state.queue->Wait(producer_fence, producer_value);
+      if (FAILED(hr)) return hr;
+    }
     ID3D12CommandList* lists[]{commands};
     state.queue->ExecuteCommandLists(1, lists);
     const auto value = ++state.fence_value;

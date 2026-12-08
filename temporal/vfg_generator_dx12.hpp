@@ -99,6 +99,7 @@ using Microsoft::WRL::ComPtr;
 
 inline constexpr uint64_t REMOVED_FENCE_VALUE = UINT64_MAX;
 inline constexpr DWORD SDK_LOAD_FLAGS = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+inline constexpr int NVCV_ERR_GENERAL = -1;
 
 struct Module {
   HMODULE handle = nullptr;
@@ -150,15 +151,19 @@ inline DWORD LoadExactModule(const std::filesystem::path& path, Module* module) 
 struct CurrentContext {
   const CudaApi& api;
   int status;
+  bool pushed;
 
-  CurrentContext(const CudaApi& api, CudaContext context) : api(api), status(api.push_context(context)) {}
+  CurrentContext(const CudaApi& api, CudaContext context)
+      : api(api), status(api.push_context(context)), pushed(status == 0) {}
   CurrentContext(const CurrentContext&) = delete;
   CurrentContext& operator=(const CurrentContext&) = delete;
-  ~CurrentContext() {
-    if (status == 0) {
-      CudaContext popped = nullptr;
-      (void)api.pop_context(&popped);
-    }
+  ~CurrentContext() { (void)Pop(); }
+
+  [[nodiscard]] int Pop() noexcept {
+    if (!pushed) return status;
+    pushed = false;
+    CudaContext popped = nullptr;
+    return api.pop_context(&popped);
   }
 };
 
@@ -703,6 +708,9 @@ class Generator {
         return {Status::EVALUATION_FAILED, "DstImage0", result};
       }
       if (const int result = api.run(effect, 1); result != 0) {
+        // A generic SDK error may be local to this pair. Explicit SDK/CUDA
+        // failures retain their status until the instance is retired.
+        retryable_run_failure_ = (result == NVCV_ERR_GENERAL);
         return {Status::EVALUATION_FAILED, "NvVFX_Run", result};
       }
       const FenceSignal signal{.value = output_value};
@@ -712,6 +720,13 @@ class Generator {
       return {};
     };
     failure_ = submit();
+    if (retryable_run_failure_) {
+      // CUDA can report an asynchronous failure when popping the context.
+      if (const int result = context.Pop(); result != 0) {
+        retryable_run_failure_ = false;
+        failure_ = {Status::CUDA_FAILED, "cuCtxPopCurrent_v2", result};
+      }
+    }
     if (!failure_.Ok()) return {.error = failure_};
 
     last_phase_ = phase;
@@ -738,29 +753,24 @@ class Generator {
       }
       failure_ = resources.Drain();
       if (!failure_.Ok()) return failure_;
-    }
-    const auto output_value = submission.submitted_value;
-    auto completed = resources.output_fence->GetCompletedValue();
-    if (completed < output_value) {
-      // CUDA stream retirement can precede propagation of the D3D12 value.
-      // Only this worker waits for that already submitted external signal.
-      const auto observed = resources.output_fence->SetEventOnCompletion(output_value, nullptr);
-      if (FAILED(observed)) {
-        failure_ = {Status::OUTPUT_NOT_READY, "OutputFence", observed};
+      if (const int result = context.Pop(); result != 0) {
+        failure_ = {Status::CUDA_FAILED, "cuCtxPopCurrent_v2", result};
         return failure_;
       }
-      completed = resources.output_fence->GetCompletedValue();
     }
+    const auto output_value = submission.submitted_value;
+    const auto completed = resources.output_fence->GetCompletedValue();
     if (completed == REMOVED_FENCE_VALUE) {
-      failure_ = {Status::DEVICE_REMOVED, "OutputFence", resources.device->GetDeviceRemovedReason()};
+      const auto removed = resources.device->GetDeviceRemovedReason();
+      failure_ = {Status::DEVICE_REMOVED, "OutputFence", FAILED(removed) ? removed : DXGI_ERROR_DEVICE_REMOVED};
       return failure_;
     }
-    if (completed < output_value) {
-      failure_ = {Status::OUTPUT_NOT_READY, "OutputFence"};
-      return failure_;
-    }
+    // The CUDA signal has retired. Only the private comparison queue may need
+    // to wait for its D3D12 value to become visible.
+    auto* producer_fence = (completed < output_value ? resources.output_fence.Get() : nullptr);
     if (const auto hr = resources.endpoints.Begin(resources.inputs[previous_slot_].buffer.Get(),
-            resources.inputs[current_slot_].buffer.Get(), resources.outputs[submission.output_slot].buffer.Get());
+            resources.inputs[current_slot_].buffer.Get(), resources.outputs[submission.output_slot].buffer.Get(),
+            producer_fence, output_value);
         FAILED(hr)) {
       failure_ = {Status::D3D12_FAILED, "Begin VFG endpoint comparison", hr};
       return failure_;
@@ -773,15 +783,28 @@ class Generator {
   // The SDK can return an endpoint on a cut. Only the completed comparison
   // can certify this output. A later phase's submit failure leaves this check valid.
   [[nodiscard]] PhaseResult FinishEndpointCheck(const PhaseSubmission& submission) noexcept {
+    using namespace internal;
     if (!resources_ || GetCurrentThreadId() != worker_ || !pending_endpoint_phase_.Matches(submission)) {
       return {.error = {Status::INVALID_STATE, "FinishEndpointCheck"}};
     }
+    auto& resources = *resources_;
     bool duplicate_endpoint = false;
-    const auto hr = resources_->endpoints.Finish(&duplicate_endpoint);
+    const auto hr = resources.endpoints.Finish(&duplicate_endpoint);
     pending_endpoint_phase_ = {};
-    if (FAILED(hr)) {
-      const Error error{Status::D3D12_FAILED, "Finish VFG endpoint comparison", hr};
-      if (failure_.Ok()) {
+    const auto completed = resources.output_fence->GetCompletedValue();
+    Error error;
+    if (completed == REMOVED_FENCE_VALUE || hr == DXGI_ERROR_DEVICE_REMOVED) {
+      const auto removed = resources.device->GetDeviceRemovedReason();
+      error = {Status::DEVICE_REMOVED, "Finish VFG endpoint comparison",
+               FAILED(removed) ? removed : DXGI_ERROR_DEVICE_REMOVED};
+    } else if (FAILED(hr)) {
+      error = {Status::D3D12_FAILED, "Finish VFG endpoint comparison", hr};
+    } else if (completed < submission.submitted_value) {
+      error = {Status::OUTPUT_NOT_READY, "OutputFence"};
+    }
+    if (!error.Ok()) {
+      retryable_run_failure_ = false;
+      if (failure_.Ok() || error.status == Status::DEVICE_REMOVED) {
         failure_ = error;
       }
       return {.error = error};
@@ -802,23 +825,54 @@ class Generator {
     return FinishEndpointCheck(submission);
   }
 
-  // A successful return retires both CUDA and endpoint reads for this pair.
-  // The window owns any outstanding display reads.
-  [[nodiscard]] Error EndPair() noexcept {
+  // A successful return retires the GPU reads for this pair. The window
+  // owns any outstanding display reads. The optional flag reports when a
+  // failed Run has been cleared and the caller may attempt a fresh BindPair.
+  [[nodiscard]] Error EndPair(bool* can_retry_evaluation = nullptr) noexcept {
+    if (can_retry_evaluation != nullptr) {
+      *can_retry_evaluation = false;
+    }
     if (!resources_ || GetCurrentThreadId() != worker_) return {Status::INVALID_STATE, "EndPair"};
     auto& resources = *resources_;
-    const auto endpoint_retired = resources.endpoints.Retire();
+    if (const auto retired = resources.endpoints.Retire(); FAILED(retired)) {
+      failure_ = {Status::DEVICE_REMOVED, "Retire VFG endpoint comparison", retired};
+      return failure_;
+    }
     pending_endpoint_phase_ = {};
+    if (failure_.status == Status::DEVICE_REMOVED) return failure_;
+    Error cuda_retired;
     if (resources.stream_pending) {
       internal::CurrentContext context(resources.cuda, resources.context);
-      if (context.status != 0) return {Status::CUDA_FAILED, "cuCtxPushCurrent_v2", context.status};
-      if (auto result = resources.Drain(); !result.Ok()) return result;
+      if (context.status == 0) {
+        cuda_retired = resources.Drain();
+        if (const int result = context.Pop(); result != 0 && cuda_retired.Ok()) {
+          cuda_retired = {Status::CUDA_FAILED, "cuCtxPopCurrent_v2", result};
+        }
+      } else {
+        cuda_retired = {Status::CUDA_FAILED, "cuCtxPushCurrent_v2", context.status};
+      }
+    }
+    if (!failure_.Ok() || !cuda_retired.Ok()) {
+      if (const auto removed = resources.device->GetDeviceRemovedReason(); FAILED(removed)) {
+        failure_ = {Status::DEVICE_REMOVED, "GetDeviceRemovedReason", removed};
+        return failure_;
+      }
+    }
+    if (!cuda_retired.Ok()) {
+      failure_ = cuda_retired;
+      return failure_;
     }
     pending_cuda_phase_ = {};
     multiplier_ = 0;
     last_phase_ = 0;
     used_outputs_ = 0;
-    if (FAILED(endpoint_retired)) return {Status::DEVICE_REMOVED, "Retire VFG endpoint comparison", endpoint_retired};
+    if (retryable_run_failure_ && failure_.status == Status::EVALUATION_FAILED) {
+      failure_ = {};
+      if (can_retry_evaluation != nullptr) {
+        *can_retry_evaluation = true;
+      }
+    }
+    retryable_run_failure_ = false;
     return {};
   }
 
@@ -876,6 +930,7 @@ class Generator {
   std::unique_ptr<internal::Resources> resources_;
   DWORD worker_ = GetCurrentThreadId();
   Error failure_{};
+  bool retryable_run_failure_ = false;
   PhaseSubmission pending_cuda_phase_{};
   PhaseSubmission pending_endpoint_phase_{};
   uint64_t next_output_value_ = 1;

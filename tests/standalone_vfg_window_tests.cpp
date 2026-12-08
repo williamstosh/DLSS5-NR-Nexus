@@ -20,7 +20,10 @@ int main(int argc, char** argv) {
       std::cerr << "Usage: standalone_vfg_window_tests [--pacing-only | --endpoints-only]\n";
       return 2;
     }
-    if (!endpoints_only) standalone_vfg_window_cases::RunGamePacing();
+    if (!endpoints_only) {
+      standalone_vfg_window_cases::RunGamePacing();
+      standalone_vfg_window_cases::RunWorkerPairResults();
+    }
     if (pacing_only) {
       std::cout << "PASS standalone NVIDIA VFG game pacing evidence=CPU\n";
       return 0;
