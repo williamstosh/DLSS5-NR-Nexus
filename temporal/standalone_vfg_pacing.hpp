@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <optional>
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 
@@ -35,6 +36,12 @@ constexpr bool InPhysicalPresentInterval(Clock::time_point scanned, Clock::time_
 
 class GamePacing {
  public:
+  struct DeferredTail {
+    Clock::time_point generated;
+    Clock::time_point base_probe;
+    Clock::time_point base_limit;
+  };
+
   constexpr GamePacing(Clock::time_point arrival, Clock::time_point base_anchor, Clock::duration source_period,
                        Clock::duration refresh_period, uint32_t multiplier, bool synchronized) noexcept
       : spacing_(synchronized ? std::max(source_period / multiplier, refresh_period) : source_period / multiplier),
@@ -81,6 +88,20 @@ class GamePacing {
 
   [[nodiscard]] constexpr Clock::time_point BaseFeedbackTime(Clock::time_point last_generated) const noexcept {
     return std::max(nominal_base_, last_generated);
+  }
+
+  [[nodiscard]] constexpr std::optional<DeferredTail> BalanceDeferredTail(Clock::time_point predecessor_observed) const noexcept {
+    // Keep the B limit from an immediate tail submission. Share the time until
+    // its second ordinary feedback probe with the already readable last I.
+    const auto first_probe = BaseFeedbackTime(predecessor_observed);
+    const auto base_limit = BaseTarget(predecessor_observed);
+    if (first_probe >= base_limit) return std::nullopt;
+    const auto base_probe = first_probe + (base_limit - first_probe) / 2;
+    const auto generated = predecessor_observed + (base_probe - predecessor_observed) / 2;
+    const auto delay = generated - predecessor_observed;
+    // Leave at least as much time to submit or retry as the optional wait uses.
+    if (delay <= Clock::duration::zero() || PhaseDeadline() - generated < delay) return std::nullopt;
+    return DeferredTail{.generated = generated, .base_probe = base_probe, .base_limit = base_limit};
   }
 
   [[nodiscard]] constexpr Clock::duration UnusedLatePhaseWait(

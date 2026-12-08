@@ -50,4 +50,5 @@
 - 源进入 QPC、派发结果、可读时点、结组原因和剩余相位、输入／图像／复制围栏和延迟按原件保留。`input_cpu_observed_at_close_qpc` 属 CPU 观察。围栏完成值可判断采样时是否已达目标或设备是否移除，GPU 精确完成时点需单独关联。缺字段、丢事件、非唯一关联及缺显示行保留为未知。
   - B 的 `final_color_producer` 给出交到 VFG 的最终色生产 fence、目标值及 Prepare 入站时的非阻塞完成值快照。`separate_host_layer` 表示本源还交出了可信的独立宿主层；最终颜色无法精确追溯的媒体层仍遵守原有准入条件。VFG 私有输入的实际入队和 worker 的 CPU 就绪观察仍分别使用 `input_fence` 和 `worker_phases`。该快照与 GPU 真正完成时刻分开解读。
   - DX11 中，已确认为同帧的干净场景及独立宿主层可以更早建立生产围栏。原 B 继续在自己的生产值达标后读取。判断首相收益时对齐实际输入可读、I₁ 硬显和 B 入站到实显。
+  - `balanced_tail_base_probe_from_arrival_us` 在已确认排队前驱实际出屏后、末相成功接纳且共享了既有 B 等待时记录。用同一组 I₂、I₃ 和 B 的实显核间距，用 `base_target_from_arrival_us`、前端占用和 B 实显核实际交付。
   - 0554 等使用旧定时试验的原件保留 `queued_present_*` 字段。预定时点以源进入 QPC 为起点，实际释放按同 PID、同围栏、足够的完成值和成功返回关联。`queued_present_release_forced` 标明撤销等待时的提前放行。接纳和出屏继续使用 DXGI 与显示事件。

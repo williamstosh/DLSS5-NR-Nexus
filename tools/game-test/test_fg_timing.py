@@ -196,6 +196,7 @@ class VfgTimingTests(unittest.TestCase):
             self.attempt(160, PhaseCloseQpc=155, SourceArrivalQpc=101, InputReadyAtCloseQpc=0,
                          LastWaitPhase=3, LastPhaseWaitWakeQpc=154,
                          BasePreparedQpc=156, BaseTargetFromArrivalUs=57000, BasePacingWaitUs=1000,
+                             BalancedTailBaseProbeFromArrivalUs=56000,
                          PreviousPhaseReportedQpc=157, PreviousPhaseReportedOrdinal=24, BaseFeedbackProbes=1,
                          DeferredForPredecessorMask=8, SkippedForPredecessorMask=8,
                          InputFence=90, InputFenceValue=11, InputFenceCompletedAtClose=12, ReadyPhaseMaskAtClose=6,
@@ -240,6 +241,8 @@ class VfgTimingTests(unittest.TestCase):
         self.assertEqual(after["source_arrival_qpc"], 101)
         self.assertEqual((after["base_prepared_qpc"], after["base_target_from_arrival_us"],
                           after["base_pacing_wait_us"], after["previous_phase_reported_qpc"]), (156, 57000, 1000, 157))
+        self.assertEqual(after["balanced_tail_base_probe_from_arrival_us"], 56000)
+        self.assertNotIn("balanced_tail_base_probe_from_arrival_us", first)
         self.assertEqual((after["previous_phase_reported_ordinal"], after["base_feedback_probes"],
                           dropped["phase_feedback_ordinal"]), (24, 1, 23))
         self.assertEqual((after["deferred_for_predecessor_mask"], after["skipped_for_predecessor_mask"]), (8, 8))

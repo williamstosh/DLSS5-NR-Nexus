@@ -113,6 +113,17 @@ inline void RunGamePacing() {
             && unsynced_base > unsynced_limit && unsynced_base <= unsynced_limit + refresh_120hz,
         "VFG sync-zero gives B the next slot within one refresh beyond the source period");
   constexpr vfg::GamePacing long_four_x(arrival, arrival - 51ms, 51ms, refresh_120hz, 4, false);
+  constexpr vfg::GamePacing tail_four_x(arrival, arrival - 40ms, 40ms, 8ms, 4, false);
+  constexpr auto predecessor_observed = arrival + 35ms;
+  constexpr auto balanced = tail_four_x.BalanceDeferredTail(predecessor_observed);
+  Check(balanced && balanced->generated == arrival + 37ms && balanced->base_probe == arrival + 39ms
+            && balanced->base_limit == tail_four_x.BaseTarget(predecessor_observed)
+            && balanced->base_limit < tail_four_x.BaseTarget(balanced->generated),
+        "VFG shares an existing deferred tail wait and keeps the original B limit");
+  Check(!tail_four_x.BalanceDeferredTail(arrival + 39ms),
+        "VFG offers the immediately available late phase when a share would cross the phase deadline");
+  Check(!tail_four_x.BalanceDeferredTail(arrival + 37500us),
+        "VFG keeps the immediate phase when the proposed share leaves too little retry time");
   constexpr auto last_i = arrival + 38ms;
   Check(long_four_x.BaseFeedbackTime(last_i) == arrival + 38250us
             && long_four_x.BaseFeedbackTime(last_i) < long_four_x.BaseTarget(last_i),

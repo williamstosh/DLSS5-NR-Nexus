@@ -550,6 +550,8 @@ def reduce_vfg_timeline(trace, displays=None):
                       if phase_close else None,
                       dxgi_acceptance="unknown", display_status="unknown", displayed_qpc=None,
                       presentmon_render_complete_qpc=None, display_phase=None)
+        if phase == 0 and (balanced_tail_probe := get("BalancedTailBaseProbeFromArrivalUs")):
+            status["balanced_tail_base_probe_from_arrival_us"] = balanced_tail_probe
         if phase == 0 and status["input_fence"] and fence_value:
             phases = work_by_batch.get((row["pid"], generation, status["input_fence"], fence_value))
             if phases:

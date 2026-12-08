@@ -280,6 +280,7 @@ class Window {
     uint32_t previous_phase_reported_ordinal = 0, base_feedback_probes = 0;
     uint32_t phase_feedback_ordinal = 0, deferred_for_predecessor = 0, skipped_for_predecessor = 0;
     int64_t phase_deadline_us = 0, phase_target_us = 0, base_target_us = 0, base_wait_us = 0;
+    int64_t balanced_tail_base_probe_us = 0;
     uint32_t considered_phases = 0, remaining_at_close = 0;
     InterpolationEnd end_reason = InterpolationEnd::NONE;
 #endif
@@ -1176,6 +1177,7 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingUInt64(!generated ? pending.base_prepared_qpc : 0, "BasePreparedQpc"),
         TraceLoggingInt64(!generated ? pending.base_target_us : 0, "BaseTargetFromArrivalUs"),
         TraceLoggingInt64(!generated ? pending.base_wait_us : 0, "BasePacingWaitUs"),
+        TraceLoggingInt64(!generated ? pending.balanced_tail_base_probe_us : 0, "BalancedTailBaseProbeFromArrivalUs"),
         TraceLoggingUInt64(!generated ? pending.previous_phase_reported_qpc : 0, "PreviousPhaseReportedQpc"),
         TraceLoggingUInt32(!generated ? pending.previous_phase_reported_ordinal : 0, "PreviousPhaseReportedOrdinal"),
         TraceLoggingUInt32(!generated ? pending.base_feedback_probes : 0, "BaseFeedbackProbes"),
@@ -1264,6 +1266,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     receipt->first_read_value = pending.last_read;
   };
   std::optional<GamePacing> game_pacing;
+  std::optional<GamePacing::DeferredTail> balanced_tail;
   Clock::time_point base_target{};
   if (!pending.interpolation_closed && pending.batch != nullptr) {
     auto& batch = *pending.batch;
@@ -1337,6 +1340,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       if (!ready() || batch.cancelled.load(std::memory_order_acquire)) continue;
       if (nonblocking && Clock::now() < earliest) break;
       if (Clock::now() >= ready_deadline) continue;
+      std::optional<GamePacing::DeferredTail> deferred_tail;
       [[maybe_unused]] uint32_t confirmed_phase = 0;
       if (can_consult_previous) {
         const auto feedback = ObservePredecessor(probe_time, std::min(earliest, deadline), &confirmed_phase);
@@ -1359,6 +1363,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
             continue;
           }
           earliest = after;
+          if (phase + 1 == batch.EndPhase()) {
+            deferred_tail = pacing.BalanceDeferredTail(after);
+            if (deferred_tail) earliest = deferred_tail->generated;
+          }
         }
       }
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1396,6 +1404,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         break;
       }
       last_generated = Clock::now();
+      if (deferred_tail) balanced_tail = deferred_tail;
       ++generated_presents_;
       ++counters_.generated_callbacks;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1407,6 +1416,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     else if (Clock::now() >= deadline) CloseInterpolation(pending, InterpolationEnd::DEADLINE);
     if (!nonblocking && last_generated != Clock::time_point{}) {
       base_target = (batch.media ? deadline : pacing.BaseTarget(last_generated));
+      if (balanced_tail) base_target = std::min(base_target, balanced_tail->base_limit);
     }
   }
   // A busy B retains this attempt and any phase still eligible before it.
@@ -1438,10 +1448,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     // Only the B flip itself needs to wait for its pacing target.
     const auto wait_begin = Clock::now();
     if (!pending.batch->media && unsynchronized_feedback) {
-      const auto probe_time = game_pacing->BaseFeedbackTime(pending.last_generated);
+      const auto probe_time = (balanced_tail ? balanced_tail->base_probe : game_pacing->BaseFeedbackTime(pending.last_generated));
       uint32_t observed = 0;
       uint32_t probes = 0;
-      if (ObservePredecessor(probe_time, base_target, &observed, &probes) == PresentFeedback::DISPLAYED) {
+      if (ObservePredecessor(probe_time, base_target, &observed, &probes, balanced_tail.has_value()) == PresentFeedback::DISPLAYED) {
         base_target = std::min(base_target, Clock::now());
 #if defined(NR_NEXUS_DEV_CONTROL)
         if (xefg_stage_timing::Enabled()) {
@@ -1452,6 +1462,10 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       }
 #if defined(NR_NEXUS_DEV_CONTROL)
       pending.base_feedback_probes = probes;
+      if (balanced_tail && xefg_stage_timing::Enabled()) {
+        pending.balanced_tail_base_probe_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(probe_time - pending.source.arrival).count();
+      }
 #endif
     }
     WaitForTarget(base_target);
