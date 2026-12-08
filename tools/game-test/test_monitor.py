@@ -1,4 +1,4 @@
-"""Parent-side regression tests; never import the real desktop or launch a worker.
+"""Parent-side regression tests; no game or desktop worker launches.
 
 Run: python -B -m unittest discover -s tools/game-test -p test_monitor.py -v
 All receipts and fake profiles live in a disposable directory under project tmp/.
@@ -9,6 +9,7 @@ import importlib.util
 import io
 import importlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -588,6 +589,58 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(state['cleanup'][0]['path'], 'capture-work/frames.rgba')
         self.assertFalse((self.out / 'capture-work/frames.rgba').exists())
         self.assertTrue((self.out / 'reduced.json').exists())
+
+    def assert_new_specialist_capture(self, publish_completion):
+        script, _ = self.configure_automatic_capture()
+        script.write_text("""import json
+from pathlib import Path
+import sys
+
+out = Path(sys.argv[1])
+sys.path.insert(0, str(out / "source"))
+from output_lifecycle import require_open_game_capture
+
+require_open_game_capture(out)
+layout = json.loads((out / "target.json").read_text(encoding="utf-8"))["capture_outputs"]
+for role, name in (("intermediates", "preview.dat"), ("review_only", "original.dat")):
+    destination = out / layout[role]
+    destination.mkdir()
+    (destination / name).write_bytes(b"new specialist")
+(out / "conclusion.json").write_text("{}")
+""" + ("""
+owner = json.loads((out / "owned-process.json").read_text(encoding="utf-8"))
+(out / "capture-complete.json").write_text(json.dumps(dict(pid=owner["pid"], completed=True)))
+""" if publish_completion else ""), encoding='utf-8')
+        self.cfg['capture_script_sha256'] = self.runner.sha(script)
+        launch_worker = self.popen.side_effect
+
+        def launch(command, **kwargs):
+            if '--worker' in command:
+                return launch_worker(command, **kwargs)
+            # Execute an arbitrary, fresh collector through the same command issued by the real
+            # monitor. The game worker is the only substitute; the collector creates actual files.
+            self.assertTrue(self.locked)
+            local_env = os.environ | dict.fromkeys(('TEMP', 'TMP', 'TMPDIR'), str(self.root))
+            child = subprocess.Popen(command, cwd=self.root, env=local_env, **kwargs)
+            child.wait(timeout=10)
+            self.assertEqual(child.returncode, 0)
+            return child
+
+        self.popen.side_effect = launch
+        result = self.run_and_read()
+        state = self.runner.output_lifecycle._read(self.out)
+        self.assertEqual(result['result'], 'passed' if publish_completion else 'failed')
+        self.assertTrue((self.out / 'conclusion.json').is_file())
+        self.assertTrue((self.out / 'capture-review/original.dat').is_file())
+        self.assertEqual((self.out / 'capture-work/preview.dat').is_file(), not publish_completion)
+        self.assertEqual(state['status'], 'Passed' if publish_completion else 'AwaitingRecovery')
+        self.assertEqual(state.get('captureReviewStatus'), 'AwaitingReview' if publish_completion else None)
+
+    def test_new_specialist_uses_the_shared_receipt_and_cleanup(self):
+        self.assert_new_specialist_capture(True)
+
+    def test_new_specialist_without_verified_completion_is_protected(self):
+        self.assert_new_specialist_capture(False)
 
     def test_changed_capture_script_writes_failure_without_launch_or_retry(self):
         script, capture = self.configure_automatic_capture()
