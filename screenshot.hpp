@@ -3163,7 +3163,7 @@ constexpr std::array<const char*, 5> kReplayPlaneNames{"S", "M", "D", "E", "C"};
 
 struct ReplayFrame {
   UpscaledReplayContext context;
-  uint32_t index = 0;
+  uint32_t index = 0, frames_requested = 0;
   bool sealed = false, export_ready = false;
   uint64_t allocation_bytes = 0;
   std::array<DiagnosticPlane, 5> planes;
@@ -3201,6 +3201,7 @@ inline bool WriteUpscaledReplayFrame(const std::filesystem::path& directory, Rep
   meta.imbue(std::locale::classic());
   meta << std::setprecision(std::numeric_limits<float>::max_digits10)
        << "schema=nr-nexus-upscaled-replay-v1\nindex=" << frame.index
+       << "\nframes_requested=" << frame.frames_requested
        << "\nsource=" << c.source << "\nsource_generation=" << c.source_generation << "\nsequence=" << c.sequence
        << "\noutput=" << c.output << "\noutput_epoch=" << c.output_epoch << "\nsource_ns=" << c.source_ns
        << "\ninput_width=" << c.input_width << "\ninput_height=" << c.input_height
@@ -5854,6 +5855,7 @@ inline bool RecordUpscaledReplay(ID3D12Device* device, ID3D12GraphicsCommandList
     auto frame = std::make_unique<ReplayFrame>();
     frame->context = c;
     frame->index = replay_status.recorded;
+    frame->frames_requested = replay_status.requested;
     frame->recording = submission::ObserveRecording(list);
     if (!frame->recording || frame->recording->list == 0 || (frame->recording->list >> 63) != 0
         || frame->recording->closed.load()) return fail("recording_unknown");
