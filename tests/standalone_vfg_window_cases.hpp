@@ -1077,6 +1077,22 @@ inline void RunCancellableInputWait(d3d12_test::Gpu* gpu) {
   if (FAILED(new_signal)) worker.Cancel(next);
   Check(second.get() == S_OK && old_signal == S_OK && new_signal == S_OK && old_signal_ignored,
         "VFG accepts the next pair only after its own final color fence");
+
+  // The queue tail may fail to seal during teardown. Stopping generation
+  // cannot require the pending input or a successful queue drain.
+  worker.batch = std::make_shared<vfg::Batch>();
+  worker.batch->input_value = 3;
+  auto stopped = std::async(std::launch::async, [&] {
+    return worker.WaitForInput(fence.Get(), *worker.batch, &registered);
+  });
+  const bool still_pending = stopped.wait_for(10ms) == std::future_status::timeout;
+  worker.Stop();
+  const bool stopped_before_fence = stopped.wait_for(200ms) == std::future_status::ready;
+  const auto completed_at_stop = fence->GetCompletedValue();
+  const auto late_signal = fence->Signal(3);
+  Check(stopped.get() == S_FALSE && still_pending && stopped_before_fence && worker.stopping
+            && registered == 3 && completed_at_stop == 2 && late_signal == S_OK,
+        "VFG stop wakes the invalidated pair and a real late fence signal only retires its lease");
 }
 
 inline void RunEndpointComparison(d3d12_test::Gpu* gpu) {

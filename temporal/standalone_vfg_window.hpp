@@ -182,6 +182,13 @@ struct Worker {
         && !batch.finished.load(std::memory_order_acquire)) SetEvent(input_cancelled.get());
   }
 
+  void Stop() noexcept {
+    std::unique_lock lock(mutex);
+    stopping = true;
+    if (batch != nullptr) Cancel(*batch);
+    wake.notify_all();
+  }
+
   HRESULT WaitForInput(ID3D12Fence* fence, const Batch& batch, uint64_t* registered_value) const noexcept {
     // NvVFX_Run can block on a queued CUDA input wait. Keep this wait on the
     // worker and let a closed source pair leave before entering the SDK.
@@ -595,12 +602,10 @@ inline HRESULT Window::Initialize(ID3D12CommandQueue* queue, IDXGISwapChain4* ch
 
 inline Window::~Window() {
   if (worker_ == nullptr) return;
+  // Invalidate generation even if the subsequent D3D tail signal fails.
+  // SubmitRecording reserves its read lease before executing the work.
+  worker_->Stop();
   BeginResize();
-  {
-    std::unique_lock lock(worker_->mutex);
-    worker_->stopping = true;
-    worker_->wake.notify_all();
-  }
   if (FAILED(static_cast<HRESULT>(counters_.sdk_return_code)) && SUCCEEDED(worker_->device->GetDeviceRemovedReason())) {
     // Match the frontend's exceptional teardown contract: even a failed
     // queue tail cannot make an outstanding D3D command list safe to destroy.
