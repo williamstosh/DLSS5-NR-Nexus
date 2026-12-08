@@ -3179,8 +3179,6 @@ inline void ProcessJob(std::optional<PendingCapture> work) noexcept {
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 constexpr uint64_t kReplayMaxBytes = 1536ull * 1024 * 1024;
-constexpr uint64_t kReplayLiveBytes = 128ull * 1024 * 1024;
-constexpr uint32_t kReplayLiveFrames = 4;
 constexpr uint32_t kReplayMinFrames = 24;
 constexpr uint32_t kReplayMaxFrames = 48;
 constexpr std::array<const char*, 5> kReplayPlaneNames{"S", "M", "D", "E", "C"};
@@ -3204,7 +3202,9 @@ inline UpscaledReplayStatus replay_status;
 inline std::atomic_bool replay_armed{false};
 inline std::atomic_bool replay_job_ready{false};
 inline std::atomic_bool replay_has_live{false};
-inline std::array<std::unique_ptr<ReplayFrame>, kReplayLiveFrames> replay_slots;
+// The host may keep every recorded list reusable until after the capture.
+// One slot per requested frame preserves continuity without waiting on the render thread.
+inline std::array<std::unique_ptr<ReplayFrame>, kReplayMaxFrames> replay_slots;
 inline UpscaledReplayContext replay_first, replay_last;
 inline uint64_t replay_live_bytes = 0, replay_deadline = 0, replay_next_id = 0;
 
@@ -5890,8 +5890,6 @@ inline bool RecordUpscaledReplay(ID3D12Device* device, ID3D12GraphicsCommandList
     if (input[0].resource == nullptr || input[1].resource == nullptr || input[2].resource == nullptr
         || c.exposure_bound != (input[3].resource != nullptr)
         || c.confidence_bound != (input[4].resource != nullptr)) return fail("missing_or_unbound_plane");
-    auto pos = std::find(replay_slots.begin(), replay_slots.end(), nullptr);
-    if (pos == replay_slots.end()) return fail("capture_ring_full");
     auto frame = std::make_unique<ReplayFrame>();
     frame->context = c;
     frame->index = replay_status.recorded;
@@ -5940,7 +5938,7 @@ inline bool RecordUpscaledReplay(ID3D12Device* device, ID3D12GraphicsCommandList
       frame->allocation_bytes += plane.total_bytes;
       payload += unpadded_row * rows;
     }
-    if (replay_live_bytes + frame->allocation_bytes > kReplayLiveBytes) return fail("capture_live_budget");
+    if (replay_live_bytes + frame->allocation_bytes > kReplayMaxBytes) return fail("capture_live_budget");
     if (replay_status.payload_bytes + payload > kReplayMaxBytes) return fail("capture_disk_budget");
 
     const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_READBACK, .CreationNodeMask = 1, .VisibleNodeMask = 1};
@@ -5954,8 +5952,9 @@ inline bool RecordUpscaledReplay(ID3D12Device* device, ID3D12GraphicsCommandList
           D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&plane.readback)))) return fail("readback_allocation_failed");
     }
     // Move into the bounded owner before recording any GPU references.
-    *pos = std::move(frame);
-    auto& recorded = **pos;
+    auto& slot = replay_slots[replay_status.recorded];
+    slot = std::move(frame);
+    auto& recorded = *slot;
     replay_live_bytes += recorded.allocation_bytes;
     replay_has_live.store(true, std::memory_order_release);
     for (size_t i = 0; i != input.size(); ++i) {

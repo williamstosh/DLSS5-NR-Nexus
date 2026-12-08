@@ -801,6 +801,7 @@ static NVSDK_NGX_Result NVSDK_CONV EvaluateEditModelFixture(
 #include "look_chain_exit_replay_cases.hpp"
 #include "nr_edit_reuse_render_cases.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
+#include "look_replay_capture_cases.hpp"
 #include "nr_fg_output_marker_gpu_cases.hpp"
 #include "fg_consumer_capture_cases.hpp"
 #include "present_handoff_capture_cases.hpp"
@@ -914,6 +915,11 @@ int main(int argc, char** argv) {
   if (argc == 2 && std::strcmp(argv[1], "--foveated-xefg-prefg-hdr10") == 0) {
     return run_edit_reuse_case(+[] { return nr_edit_reuse_xefg_cases::Run(nr_edit_reuse_xefg_cases::SpatialCase::HDR10); });
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (argc == 2 && std::strcmp(argv[1], "--look-chain-replay-capture") == 0) {
+    return look_replay_capture_cases::Run();
+  }
+#endif
   if (argc == 2 && std::strcmp(argv[1], "--look-chain-exit") == 0) {
     return run_edit_reuse_case(look_chain_exit_cases::Run);
   }
