@@ -16,6 +16,8 @@ inline constexpr Translation kRu[] = {
     {"Enable optical flow and depth estimation to use independent frame generation.", "Включите оптический поток и оценку глубины, чтобы использовать независимую генерацию кадров."},
     {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "Включает оптический поток и оценку глубины Nexus для кадров без пригодных данных о движении или глубине из игры."},
     {"Depth estimator", "Оценка глубины"},
+    {"DA2 input resolution", "Входное разрешение DA2"},
+    {"Restart the game to apply. Higher resolutions use more GPU time and memory.", "Перезапустите игру, чтобы применить изменение. Более высокое разрешение требует больше времени и памяти графического процессора."},
     {"Game depth", "Глубина из игры"},
     {"Fixed plane", "Фиксированная плоскость"},
     {"DA2 every frame", "DA2 каждый кадр"},

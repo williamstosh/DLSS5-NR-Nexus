@@ -16,6 +16,8 @@ inline constexpr Translation kSl[] = {
     {"Enable optical flow and depth estimation to use independent frame generation.", "Za neodvisno ustvarjanje sličic vklopite optični tok in ocenjevanje globine."},
     {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "Vklopi optični tok in ocenjevanje globine v Nexusu za sličice brez uporabnih podatkov o gibanju ali globini iz igre."},
     {"Depth estimator", "Ocenjevalnik globine"},
+    {"DA2 input resolution", "Vhodna ločljivost DA2"},
+    {"Restart the game to apply. Higher resolutions use more GPU time and memory.", "Za uveljavitev znova zaženite igro. Višje ločljivosti zahtevajo več časa in pomnilnika grafičnega procesorja."},
     {"Game depth", "Globina iz igre"},
     {"Fixed plane", "Fiksna ravnina"},
     {"DA2 every frame", "DA2 za vsako sličico"},

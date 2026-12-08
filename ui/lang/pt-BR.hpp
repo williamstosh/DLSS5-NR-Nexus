@@ -16,6 +16,8 @@ inline constexpr Translation kPtBr[] = {
     {"Enable optical flow and depth estimation to use independent frame generation.", "Ative o fluxo óptico e a estimativa de profundidade para usar a geração independente de quadros."},
     {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "Ativa o fluxo óptico e a estimativa de profundidade do Nexus em quadros sem dados utilizáveis de movimento ou profundidade do jogo."},
     {"Depth estimator", "Estimador de profundidade"},
+    {"DA2 input resolution", "Resolução de entrada do DA2"},
+    {"Restart the game to apply. Higher resolutions use more GPU time and memory.", "Reinicie o jogo para aplicar. Resoluções maiores exigem mais tempo e memória da GPU."},
     {"Game depth", "Profundidade do jogo"},
     {"Fixed plane", "Plano fixo"},
     {"DA2 every frame", "DA2 a cada quadro"},

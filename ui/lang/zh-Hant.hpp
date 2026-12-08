@@ -16,6 +16,8 @@ inline constexpr Translation kZhHant[] = {
     {"Enable optical flow and depth estimation to use independent frame generation.", "需開啟光流與深度估算開關"},
     {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "遊戲未提供可用的動作或深度資料時，啟用 Nexus 光流與深度估算。"},
     {"Depth estimator", "深度估算器"},
+    {"DA2 input resolution", "DA2 推論解析度"},
+    {"Restart the game to apply. Higher resolutions use more GPU time and memory.", "重新啟動遊戲後生效。較高解析度會增加 GPU 處理時間和顯示記憶體用量。"},
     {"Game depth", "遊戲深度"},
     {"Fixed plane", "固定平面"},
     {"DA2 every frame", "每幀 DA2"},

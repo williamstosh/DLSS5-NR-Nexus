@@ -16,6 +16,8 @@ inline constexpr Translation kDe[] = {
     {"Enable optical flow and depth estimation to use independent frame generation.", "Aktiviere den optischen Fluss und die Tiefenschätzung, um die unabhängige Frame-Generierung zu verwenden."},
     {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "Aktiviert den optischen Fluss und die Tiefenschätzung von Nexus für Frames ohne nutzbare Bewegungs- oder Tiefendaten des Spiels."},
     {"Depth estimator", "Tiefenschätzung"},
+    {"DA2 input resolution", "DA2-Eingabeauflösung"},
+    {"Restart the game to apply. Higher resolutions use more GPU time and memory.", "Zum Anwenden das Spiel neu starten. Höhere Auflösungen benötigen mehr GPU-Zeit und Grafikspeicher."},
     {"Game depth", "Spieltiefe"},
     {"Fixed plane", "Feste Ebene"},
     {"DA2 every frame", "DA2 pro Frame"},

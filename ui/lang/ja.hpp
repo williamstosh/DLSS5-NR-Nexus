@@ -16,6 +16,8 @@ inline constexpr Translation kJa[] = {
     {"Enable optical flow and depth estimation to use independent frame generation.", "独立フレーム生成を使うには、オプティカルフローと深度推定を有効にしてください。"},
     {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "ゲームから利用可能なモーションや深度データが得られないフレームに、Nexus のオプティカルフローと深度推定を使用します。"},
     {"Depth estimator", "深度推定器"},
+    {"DA2 input resolution", "DA2 の入力解像度"},
+    {"Restart the game to apply. Higher resolutions use more GPU time and memory.", "適用するにはゲームを再起動してください。解像度が高いほど GPU の処理時間とメモリ使用量が増えます。"},
     {"Game depth", "ゲームの深度"},
     {"Fixed plane", "固定平面"},
     {"DA2 every frame", "毎フレーム DA2"},

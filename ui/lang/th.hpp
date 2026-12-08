@@ -16,6 +16,8 @@ inline constexpr Translation kTh[] = {
     {"Enable optical flow and depth estimation to use independent frame generation.", "เปิดโฟลว์เชิงแสงและการประมาณความลึกเพื่อใช้การสร้างเฟรมแบบอิสระ"},
     {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "เปิดใช้โฟลว์เชิงแสงและการประมาณความลึกของ Nexus สำหรับเฟรมที่ไม่มีข้อมูลการเคลื่อนไหวหรือความลึกจากเกมที่ใช้งานได้"},
     {"Depth estimator", "ตัวประมาณความลึก"},
+    {"DA2 input resolution", "ความละเอียดอินพุต DA2"},
+    {"Restart the game to apply. Higher resolutions use more GPU time and memory.", "เริ่มเกมใหม่เพื่อใช้การตั้งค่า ความละเอียดสูงขึ้นใช้เวลาและหน่วยความจำ GPU มากขึ้น"},
     {"Game depth", "ความลึกจากเกม"},
     {"Fixed plane", "ระนาบคงที่"},
     {"DA2 every frame", "DA2 ทุกเฟรม"},

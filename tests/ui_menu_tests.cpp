@@ -702,6 +702,20 @@ int main() {
         load_theme_case(fixture.c_str(), ui::ThemeId::CYBER_NEON);
         check(runtime::RequestedTemporalDepthPolicy() == policy, "all three explicit depth policies survive INI loading");
       }
+      for (uint32_t input = 0; input < temporal::DEPTH_MODEL_EXTENTS.size(); ++input) {
+        const auto fixture = depth_config + "NRDepthModelInput=" + std::to_string(input) + '\n';
+        load_theme_case(fixture.c_str(), ui::ThemeId::CYBER_NEON);
+        check(runtime::kSetDepthModelInput.Get() == static_cast<float>(input)
+                  && temporal::client::modules.depth_model_input == static_cast<temporal::DepthModelInput>(input),
+              "the saved DA2 input reaches the next companion load");
+      }
+      for (const char* line : {"", "NRDepthModelInput=4\n", "NRDepthModelInput=1.5\n", "NRDepthModelInput=1x\n"}) {
+        runtime::kSetDepthModelInput.Store(3.f);
+        load_theme_case((depth_config + line).c_str(), ui::ThemeId::CYBER_NEON);
+        check(runtime::kSetDepthModelInput.Get() == 0.f
+                  && temporal::client::modules.depth_model_input == temporal::DepthModelInput::ORIGINAL,
+              "missing or invalid DA2 input retains 518 x 294");
+      }
       for (const char* line : {"", "NRMissingDepthPolicy=3\n", "NRMissingDepthPolicy=1.5\n", "NRMissingDepthPolicy=1x\n"}) {
         runtime::kSetMissingDepthPolicy.Store(1.f);
         load_theme_case((depth_config + line).c_str(), ui::ThemeId::CYBER_NEON);

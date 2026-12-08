@@ -139,6 +139,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NRNativeDlaa", .label = "DLAA (Estimated Motion)", .group = "Quality", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
       {.key = "NRMotionEstimator", .label = "Motion estimator", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
       {.key = "NRMissingDepthPolicy", .label = "Depth estimator", .group = "Motion estimation", .minimum = 0, .maximum = 2, .category = FieldRule::QUALITY},
+      {.key = "NRDepthModelInput", .label = "DA2 input resolution", .group = "Motion estimation", .minimum = 0, .maximum = 3, .category = FieldRule::QUALITY},
       {.key = "NRAmdFlowRefinement", .label = "AMD flow refinement", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
       {.key = "NRAmdAnalysisDetail", .label = "AMD analysis detail", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
       {.key = "NRAmdAnalysisSize", .label = "AMD analysis size", .group = "Motion estimation", .minimum = 0, .maximum = 4, .category = FieldRule::QUALITY},

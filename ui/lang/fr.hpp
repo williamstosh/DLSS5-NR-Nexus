@@ -16,6 +16,8 @@ inline constexpr Translation kFr[] = {
     {"Enable optical flow and depth estimation to use independent frame generation.", "Activez le flux optique et l'estimation de la profondeur pour utiliser la génération d'images indépendante."},
     {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "Active le flux optique et l'estimation de la profondeur de Nexus pour les images sans données de mouvement ou de profondeur exploitables fournies par le jeu."},
     {"Depth estimator", "Estimateur de profondeur"},
+    {"DA2 input resolution", "Résolution d’entrée de DA2"},
+    {"Restart the game to apply. Higher resolutions use more GPU time and memory.", "Redémarrez le jeu pour appliquer ce réglage. Une résolution plus élevée sollicite davantage le GPU et sa mémoire."},
     {"Game depth", "Profondeur du jeu"},
     {"Fixed plane", "Plan fixe"},
     {"DA2 every frame", "DA2 à chaque image"},

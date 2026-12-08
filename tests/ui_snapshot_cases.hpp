@@ -1291,6 +1291,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(runtime::kSetMissingDepthPolicy.Get() == 0.f
                 && runtime::ReadPresentRestoreRaw(runtime::kSetMissingDepthPolicy.key) == "0",
             "the generation page changes the shared request and INI");
+      check(shows(ui::Tr("DA2 input resolution")), "the generation page draws the localized DA2 input selector");
+      choose_setting(find("open_fg_diagnostics").window, runtime::kSetDepthModelInput, "720p (1274 x 714)");
+      check(runtime::kSetDepthModelInput.Get() == 1.f
+                && runtime::ReadPresentRestoreRaw(runtime::kSetDepthModelInput.key) == "1",
+            "the generation page saves a shared DA2 input resolution");
       choose_engine(fg_panel::Engine::INTEL_XEFG, "AMD FSR");
       {
         std::shared_lock lock(runtime::independent_fg_saved.mutex);
@@ -1309,6 +1314,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       });
       check(depth_row != rendered_text.end() && runtime::kSetMissingDepthPolicy.Get() == 0.f,
             "the Neural Rendering page opens with the generation page's request");
+      check(shows(ui::Tr("DA2 input resolution")) && runtime::kSetDepthModelInput.Get() == 1.f,
+            "the Neural Rendering page shows the saved shared DA2 input resolution");
+      choose_setting(depth_row->window, runtime::kSetDepthModelInput, "518 x 294");
       choose_setting(depth_row->window, runtime::kSetMissingDepthPolicy, "DA2 every frame");
       check(runtime::kSetMissingDepthPolicy.Get() == 1.f
                 && runtime::ReadPresentRestoreRaw(runtime::kSetMissingDepthPolicy.key) == "1",
@@ -1618,6 +1626,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       const auto& estimator_label = check_motion_label("Motion estimator", "运动估算器");
       check_motion_label("Depth estimator", "深度估算器");
+      check_motion_label("DA2 input resolution", "DA2 推理分辨率");
       check_motion_label("NVOF preset", "NVIDIA光流档位");
       check_motion_label("NVOF analysis size", "NVIDIA光流分析尺寸");
       check_motion_label("NVOF output grid", "NVIDIA光流输出网格");

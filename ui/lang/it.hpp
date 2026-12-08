@@ -16,6 +16,8 @@ inline constexpr Translation kIt[] = {
     {"Enable optical flow and depth estimation to use independent frame generation.", "Attiva il flusso ottico e la stima della profondità per usare la generazione indipendente dei fotogrammi."},
     {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "Attiva il flusso ottico e la stima della profondità di Nexus per i fotogrammi in cui mancano dati di movimento o profondità utilizzabili forniti dal gioco."},
     {"Depth estimator", "Stimatore di profondità"},
+    {"DA2 input resolution", "Risoluzione di ingresso DA2"},
+    {"Restart the game to apply. Higher resolutions use more GPU time and memory.", "Riavvia il gioco per applicare la modifica. Risoluzioni più alte richiedono più tempo e memoria della GPU."},
     {"Game depth", "Profondità del gioco"},
     {"Fixed plane", "Piano fisso"},
     {"DA2 every frame", "DA2 a ogni fotogramma"},

@@ -16,6 +16,8 @@ inline constexpr Translation kTr[] = {
     {"Enable optical flow and depth estimation to use independent frame generation.", "Bağımsız kare üretimini kullanmak için optik akışı ve derinlik tahminini etkinleştirin."},
     {"Enable Nexus optical flow and depth estimation for frames without usable game guides.", "Oyundan alınan hareket veya derinlik verileri kullanılamayan kareler için Nexus optik akışını ve derinlik tahminini etkinleştirir."},
     {"Depth estimator", "Derinlik tahmincisi"},
+    {"DA2 input resolution", "DA2 giriş çözünürlüğü"},
+    {"Restart the game to apply. Higher resolutions use more GPU time and memory.", "Uygulamak için oyunu yeniden başlatın. Yüksek çözünürlükler daha fazla GPU süresi ve belleği gerektirir."},
     {"Game depth", "Oyun derinliği"},
     {"Fixed plane", "Sabit düzlem"},
     {"DA2 every frame", "Her karede DA2"},
