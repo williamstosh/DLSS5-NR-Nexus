@@ -8,6 +8,7 @@
 #include <DirectXPackedVector.h>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -16,6 +17,7 @@
 #include <stdexcept>
 #include <vector>
 #include "vulkan_test_device.hpp"
+#include <embed/vk_look_chain_exit.h>
 #include <embed/vk_look_compose.h>
 #include <look_stage.hpp>
 #include <temporal/vk_interop.hpp>
@@ -97,7 +99,7 @@ struct Fixture {
   VkDescriptorSetLayout descriptors = VK_NULL_HANDLE;
   VkPipelineLayout layout = VK_NULL_HANDLE;
   VkPipeline pipeline = VK_NULL_HANDLE;
-  VkShaderModule module = VK_NULL_HANDLE;
+  VkPipeline chain_exit = VK_NULL_HANDLE;
   uint32_t submissions = 0;
   static constexpr VkDeviceSize STAGE_CAPACITY = 512 * 1024;
   static constexpr VkDeviceSize READBACK_OFFSET = STAGE_CAPACITY / 2;
@@ -149,25 +151,30 @@ struct Fixture {
     const VkPipelineLayoutCreateInfo pl{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1, .pSetLayouts = &descriptors, .pushConstantRangeCount = 1, .pPushConstantRanges = &range};
     Require(VK(vkCreatePipelineLayout)(context.device, &pl, nullptr, &layout), "vkCreatePipelineLayout");
-    Check(__vk_look_compose.size() >= 20 && __vk_look_compose.size() % sizeof(uint32_t) == 0,
-          "missing or malformed production Compose SPIR-V");
-    std::vector<uint32_t> words(__vk_look_compose.size() / sizeof(uint32_t));
-    std::memcpy(words.data(), __vk_look_compose.data(), __vk_look_compose.size());
-    Check(words[0] == 0x07230203u, "production Compose SPIR-V magic");
-    const VkShaderModuleCreateInfo shader{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = __vk_look_compose.size(), .pCode = words.data()};
-    Require(VK(vkCreateShaderModule)(context.device, &shader, nullptr, &module), "vkCreateShaderModule");
-    const VkComputePipelineCreateInfo cp{.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main"}, .layout = layout};
-    Require(VK(vkCreateComputePipelines)(context.device, VK_NULL_HANDLE, 1, &cp, nullptr, &pipeline),
-        "vkCreateComputePipelines");
+    const auto create = [&](std::span<const uint8_t> code, VkPipeline* result) {
+      Check(code.size() >= 20 && code.size() % sizeof(uint32_t) == 0, "missing or malformed production Look SPIR-V");
+      std::vector<uint32_t> words(code.size() / sizeof(uint32_t));
+      std::memcpy(words.data(), code.data(), code.size());
+      Check(words[0] == 0x07230203u, "production Look SPIR-V magic");
+      const VkShaderModuleCreateInfo shader{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+          .codeSize = code.size(), .pCode = words.data()};
+      VkShaderModule module = VK_NULL_HANDLE;
+      Require(VK(vkCreateShaderModule)(context.device, &shader, nullptr, &module), "vkCreateShaderModule");
+      const VkComputePipelineCreateInfo cp{.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+          .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main"}, .layout = layout};
+      const VkResult created = VK(vkCreateComputePipelines)(context.device, VK_NULL_HANDLE, 1, &cp, nullptr, result);
+      VK(vkDestroyShaderModule)(context.device, module, nullptr);
+      Require(created, "vkCreateComputePipelines");
+    };
+    create(__vk_look_compose, &pipeline);
+    create(__vk_look_chain_exit, &chain_exit);
   }
 
   ~Fixture() {
     VK(vkDeviceWaitIdle)(context.device);
     if (pipeline) VK(vkDestroyPipeline)(context.device, pipeline, nullptr);
-    if (module) VK(vkDestroyShaderModule)(context.device, module, nullptr);
+    if (chain_exit) VK(vkDestroyPipeline)(context.device, chain_exit, nullptr);
     if (layout) VK(vkDestroyPipelineLayout)(context.device, layout, nullptr);
     if (descriptors) VK(vkDestroyDescriptorSetLayout)(context.device, descriptors, nullptr);
     if (fence) VK(vkDestroyFence)(context.device, fence, nullptr);
@@ -287,7 +294,8 @@ struct Fixture {
   }
 
   void RecordCompose(VkCommandBuffer cmd, const Sample& input, const Image& color,
-      const Image& band, const Image& band_ranges, const Half& write, const Half& read, const look::Constants& constants) {
+      const Image& band, const Image& band_ranges, const Half& write, const Half& read, const look::Constants& constants,
+      bool endpoint = false) {
     struct Binding { uint32_t binding; const Image* image; bool sampled; };
     const std::array bindings{
         Binding{0, input.reference == nullptr ? input.proxy : input.reference, true}, Binding{1, input.proxy, true},
@@ -311,7 +319,7 @@ struct Fixture {
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
     VK(vkCmdPipelineBarrier)(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         0, 1, &global, 0, nullptr, 0, nullptr);
-    VK(vkCmdBindPipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    VK(vkCmdBindPipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, endpoint ? chain_exit : pipeline);
     VK(vkCmdPushDescriptorSetKHR)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0,
         static_cast<uint32_t>(writes.size()), writes.data());
     VK(vkCmdPushConstants)(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
@@ -651,6 +659,49 @@ int main() {
     const auto replay = fixture.Read<Word4>(half_a.payload);
     const auto replay_stamps = fixture.Read<uint32_t>(half_a.tags);
     Check(replay == updated && replay_stamps == updated_stamps, "native A->C->A replay corrupted newer stamped physical history");
+
+    // The Vulkan endpoint's inputs are zero-origin exact-format crops; the
+    // application's output view can be larger and have a nonzero SR subrect.
+    constexpr uint32_t OUT_X = 3u, OUT_Y = 2u;
+    constexpr uint32_t OUT_WIDTH = WIDTH + OUT_X + 1u, OUT_HEIGHT = HEIGHT + OUT_Y + 1u;
+    const auto clean = fixture.CreateImage(VK_FORMAT_R8G8B8A8_UNORM, WIDTH, HEIGHT, SAMPLED);
+    const auto raw = fixture.CreateImage(VK_FORMAT_R8G8B8A8_UNORM, WIDTH, HEIGHT, SAMPLED);
+    const auto target = fixture.CreateImage(VK_FORMAT_R8G8B8A8_UNORM, OUT_WIDTH, OUT_HEIGHT, STORAGE);
+    const Half chain_a = create_half(), chain_b = create_half();
+    const std::vector<uint32_t> clean_words(PIXEL_COUNT, 0x879e7b60u);
+    std::vector<uint32_t> raw_words(PIXEL_COUNT, 0xcd886e71u);
+    raw_words[CENTER] = clean_words[CENTER];  // The two layer edits cancel exactly in the completed color.
+    const auto prepare_end = fixture.NewRecording();
+    fixture.Upload(prepare_end, clean, clean_words);
+    fixture.Upload(prepare_end, raw, raw_words);
+    for (const auto& image : {target, chain_a.payload, chain_a.tags, chain_b.payload, chain_b.tags}) {
+      fixture.ClearHistory(prepare_end, image);
+    }
+    fixture.Submit(prepare_end);
+    auto endpoint_constants = FrameConstants(1, 0, true, false);
+    endpoint_constants.strength = endpoint_constants.brighten = 0.f;
+    endpoint_constants.darken = std::bit_cast<float>(OUT_X);
+    endpoint_constants.max_brighten = std::bit_cast<float>(OUT_Y);
+    endpoint_constants.mid_radius = 0u;
+    const Sample chain_frame{.proxy = &clean, .neural = &raw, .motion = &neutral_motion,
+        .confidence = &confidence, .mask = &mask, .reference = &clean};
+    const auto write_end = fixture.NewRecording();
+    fixture.RecordCompose(write_end, chain_frame, target, band, band_ranges, chain_a, chain_b, endpoint_constants, true);
+    fixture.Submit(write_end);
+    const auto endpoint_words = fixture.Read<uint32_t>(target);
+    for (uint32_t y = 0; y < OUT_HEIGHT; ++y) {
+      for (uint32_t x = 0; x < OUT_WIDTH; ++x) {
+        const bool in_rect = x >= OUT_X && x < OUT_X + WIDTH && y >= OUT_Y && y < OUT_Y + HEIGHT;
+        Check(endpoint_words[y * OUT_WIDTH + x] == (in_rect ? raw_words[(y - OUT_Y) * WIDTH + x - OUT_X] : 0u),
+            "Vulkan end-of-chain cold Ordinary keeps all quantized Raw RGBA and writes only the target subrect");
+      }
+    }
+    const auto endpoint_payload = fixture.Read<Word4>(chain_a.payload);
+    Check((endpoint_payload[CENTER][2] & 0xc0000000u) == 0x40000000u
+          && (endpoint_payload[CENTER + 1][2] & 0xc0000000u) == 0xc0000000u
+          && fixture.Read<uint32_t>(chain_a.tags) == std::vector<uint32_t>(TAG_W * TAG_H, 1u),
+        "Vulkan chain exit uses the one physical history; an exact SDR cancellation clears only its edit");
+    std::cout << "PASS vulkan chain exit exact RGBA8, output subrect, SDR cancellation evidence=NATIVE_GPU\n";
 
     std::cout << "PASS vulkan look accumulation evidence=NATIVE_GPU: " << fixture.submissions
               << " fence-proved Vulkan submissions; " << updated.size() * 4 + updated_stamps.size()

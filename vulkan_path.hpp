@@ -222,6 +222,7 @@ enum Surface : uint32_t {
   kControlMaskDepthRange,
   kSpatialDepth,
   kSpatialMotion,
+  kChainRaw,  // Encoded, exact-format local result before the chain history.
   kSurfaceCount,
 };
 struct GuideSubmitProof;
@@ -272,6 +273,7 @@ struct RetiredNrHandle {
   uint64_t use_id = 0;
 };
 struct LookHistoryVk : BasicLookHistory<LookHistoryImage> {
+  bool chain_exit = false;
   VkQueue queue = VK_NULL_HANDLE;
   std::shared_ptr<GuideSubmitProof> initializer;
   LookUses uses;
@@ -1331,6 +1333,8 @@ inline bool ControlMaskDepthFormat(VkFormat format) {
 inline reshade::api::pipeline_layout look_layout = {};
 inline reshade::api::pipeline look_band = {};
 inline reshade::api::pipeline look_compose = {};
+inline reshade::api::pipeline look_chain_exit = {};
+inline bool look_chain_exit_failed = false;
 inline std::atomic_uint64_t nr_evaluates{0};
 // Feature-18 evaluates on Vulkan: nr_evals times the passes that ran.
 inline std::atomic_uint64_t nr_passes{0};
@@ -3264,6 +3268,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         break;
       case kStack0:
       case kStack1:
+      case kChainRaw:
         image_format = output_desc.texture.format;
         break;
       case kLookScratch:
@@ -3883,11 +3888,249 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                               estimated_depth_ready ? views[kControlMaskDepthRange] : resource_view{});
     transition(kControlMask, resource_usage::shader_resource);
   };
+  // kOriginal is the clean, cropped color for this actual stage. The
+  // stock Vulkan path does not promise that a reused control-mask scratch
+  // preserves the meaning of every layer's effective mask at the tail.
+  bool chain_exit = look_chain_exit_experiment.load(std::memory_order_relaxed)
+      && look_compose.handle != 0 && !look_chain_exit_failed && passes == stack && passes >= 2
+      && look_queue != VK_NULL_HANDLE && !control_mask_eligible
+      && result_settings[0].accumulation != look::AccumulationMode::OFF;
+  for (uint32_t pass = 0; chain_exit && pass < passes; ++pass) {
+    chain_exit = result_shapes[pass]
+        && result_settings[pass].accumulation == result_settings[0].accumulation
+        && result_settings[pass].accumulation_ms == result_settings[0].accumulation_ms
+        && (hdr_mode == 0 || PassTransferStrength(pass) > 0.f || PassColorStrength(pass) > 0.f);
+  }
+  if (chain_exit && look_chain_exit.handle == 0) {
+    shader_desc shader = {__vk_look_chain_exit.data(), __vk_look_chain_exit.size(), "main"};
+    const pipeline_subobject program{pipeline_subobject_type::compute_shader, 1, &shader};
+    if (!api_device->create_pipeline(look_layout, 1, &program, &look_chain_exit)) {
+      look_chain_exit = {};
+      look_chain_exit_failed = true;
+      Log(reshade::log::level::warning, "Vulkan chain-end temporal shader unavailable; retaining per-pass Look");
+    }
+  }
+  chain_exit = chain_exit && look_chain_exit.handle != 0 && ensure(kChainRaw);
+  if (chain_exit) {
+    for (uint32_t pass = 0; pass + 1 < passes; ++pass) RetireLookHistory(&feature, pass);
+  }
+
   float final_transfer = 0.f;
   float final_color = 0.f;
   bool any_look_shaped = false;
   uint32_t recorded_passes = 0;
   uint64_t look_definition = 14695981039346656037ull;
+  const auto dispatch_look = [&](uint32_t pass, Surface ref, const look::Settings& look_settings,
+                                 bool look_shape, bool look_bands, bool mask_bound, bool endpoint, bool spatial_only) {
+    const uint32_t look_width = endpoint ? width : model_size.width;
+    const uint32_t look_height = endpoint ? height : model_size.height;
+    const uint32_t look_groups_x = endpoint ? groups_x : model_groups_x;
+    const uint32_t look_groups_y = endpoint ? groups_y : model_groups_y;
+    LookHistoryVk& history = feature.look_history[pass];
+    history.state.Poll();
+    std::erase_if(history.uses, [](const auto& use) { return use->recording_ended.load(std::memory_order_acquire); });
+    const bool accumulation_enabled = !spatial_only && look_settings.accumulation != look::AccumulationMode::OFF;
+    if (!spatial_only) {
+      const bool resized = history.width != look_width || history.height != look_height
+          || history.mask != mask_bound || history.chain_exit != endpoint;
+      const bool reowned = (look_queue != VK_NULL_HANDLE && history.queue != look_queue)
+          || (look_source.output && history.physical_output != look_source.output);
+      const bool initializer_ended = history.initializer != nullptr
+          && history.initializer->recording_ended.load(std::memory_order_acquire);
+      if (history.initializer != nullptr && initializer_ended) {
+        if (history.initializer->latest.load(std::memory_order_acquire) == 0) RetireLookHistory(&feature, pass);
+        else history.initializer.reset();
+      }
+      if (look_settings.accumulation == look::AccumulationMode::OFF
+          || (history.buffers[0].image.handle != 0 && (resized || reowned || history.state.timeline.NeedsNewPhysicalHistory()))) {
+        RetireLookHistory(&feature, pass);
+      }
+      if (fresh_look_source && look_source.discontinuity) history.state.Invalidate();
+    }
+    if (!look_shape) return views[kNeural];
+    const look::Frame look_frame{.nr_width = look_width, .nr_height = look_height,
+        .full_width = width, .full_height = height, .reference_linear = hdr_mode != 0,
+        .estimated_confidence = visibility.handle != 0};
+    std::optional<SampledInputScope> sampled_motion;
+    std::optional<look::AccumulationMotionMap> mapping;
+    if (accumulation_enabled && look_delivery != nullptr) {
+      look_delivery->statuses[group.begin + pass] = (history.initializer == nullptr
+          ? look::Status::MISSING : look::Status::BUILDING);
+    }
+    if (accumulation_enabled && look_delivery != nullptr && history.initializer == nullptr
+        && look_origin != look::AccumulationMotion::NONE && (spatial || control_mask_motion_usable)) {
+      if (spatial) {
+        mapping = look::AccumulationMotionMap{.grid = {look_width, look_height}, .scale = {1.f, 1.f}};
+      } else {
+        const auto& rect = look_source.region;
+        const bool imported = input.vulkan_present_route;
+        const auto raster = (imported ? look::MotionRaster::UNJITTERED : look::MotionRaster::JITTERED);
+        const auto displacement = (!imported && (feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0
+            ? look::MotionRaster::JITTERED : look::MotionRaster::UNJITTERED);
+        mapping = look::MapAccumulationMotion({.origin = look_origin,
+            .units = imported ? look::MotionDisplacement::FULL_SOURCE_UV : look::MotionDisplacement::GRID_PIXELS,
+            .sample_raster = raster, .displacement_raster = displacement,
+            .sampled_region = (imported ? rect : temporal_guides::Rect{motion_x, motion_y, motion_width, motion_height}),
+            .visible_source = rect, .texture_size = {motion_info.Width, motion_info.Height},
+            .full_source_size = {resource_width, resource_height}, .work_size = {width, height},
+            .velocity_scale = (imported ? std::array{1.f, 1.f}
+                : std::array{motion_scale_x * motion_scale_x_multiplier.load(), motion_scale_y * motion_scale_y_multiplier.load()}),
+            .current_jitter = feature.ngx.look_current_jitter, .previous_jitter = feature.ngx.look_previous_jitter});
+        // Known no previous jitter is allowed to seed, but cannot read history.
+        if (!mapping && !imported && feature.ngx.look_current_jitter.has_value()
+            && !feature.ngx.look_previous_jitter.has_value()) {
+          const auto seed = feature.ngx.look_current_jitter;
+          mapping = look::MapAccumulationMotion({.origin = look_origin, .sample_raster = raster,
+              .displacement_raster = displacement, .sampled_region = {motion_x, motion_y, motion_width, motion_height},
+              .visible_source = rect, .texture_size = {motion_info.Width, motion_info.Height},
+              .full_source_size = {resource_width, resource_height}, .work_size = {width, height},
+              .velocity_scale = {motion_scale_x * motion_scale_x_multiplier.load(),
+                  motion_scale_y * motion_scale_y_multiplier.load()}, .current_jitter = seed, .previous_jitter = seed});
+        }
+        if (mapping && !imported) {
+          sampled_motion.emplace(cmd, motion);
+          if (sampled_motion->original == kLayoutUndefined) mapping.reset();
+        }
+      }
+    }
+    if (mapping && history.buffers[0].image.handle == 0) {
+      const auto make = [&](uint32_t w, uint32_t h, format fmt, resource_usage usage,
+                            resource* image, resource_view* view) {
+        return api_device->create_resource(resource_desc(w, h, 1, 1, fmt, 1, memory_heap::gpu_only, usage),
+                   nullptr, resource_usage::undefined, image)
+            && api_device->create_resource_view(*image, resource_usage::unordered_access, resource_view_desc(fmt), view);
+      };
+      bool allocated = true;
+      for (auto& half : history.buffers) {
+        allocated = allocated
+            && make(look_width, look_height, format::r32g32b32a32_uint, resource_usage::unordered_access, &half.image, &half.view)
+            && make(look_groups_x, look_groups_y, format::r32_uint,
+                       resource_usage::unordered_access | resource_usage::copy_dest, &half.tags, &half.tag_view);
+      }
+      if (allocated) {
+        history.width = look_width;
+        history.height = look_height;
+        history.mask = mask_bound;
+        history.chain_exit = endpoint;
+        history.physical_output = look_source.output;
+        history.queue = look_queue;
+        history.uses.push_back(look_proof);
+        // This command buffer owns the initial layout transition and zero.
+        // No later recording can write these halves until that old buffer
+        // is reset/freed. Its replay would otherwise discard newer pixels.
+        history.initializer = look_proof;
+        for (const auto& half : history.buffers) {
+          barrier(half.image, resource_usage::undefined, resource_usage::unordered_access);
+          barrier(half.tags, resource_usage::undefined, resource_usage::general);
+          const uint32_t zero[4]{};
+          cmd->clear_unordered_access_view_uint(half.tag_view, zero);
+          barrier(half.tags, resource_usage::general, resource_usage::unordered_access);
+        }
+      } else {
+        for (auto& half : history.buffers) {
+          DestroyLookHistoryImage(api_device, half);
+          half = {};
+        }
+        mapping.reset();
+      }
+    }
+    const float white = (workset->units.absolute && workset->units.unit_nits > 0.f
+        ? diffuse_white_nits.load(std::memory_order_relaxed) / workset->units.unit_nits : 1.f);
+    std::optional<look::AccumulationCandidate> candidate;
+    if (mapping) {
+      uint64_t edit_definition = look_definition;
+      if (endpoint) {
+        for (uint32_t value : {output_x, output_y, static_cast<uint32_t>(output_desc.texture.format), v6_encoding}) {
+          edit_definition = (edit_definition ^ value) * 1099511628211ull;
+        }
+      }
+      const look::AccumulationLayout layout{.edit_definition = edit_definition, .width = look_width, .height = look_height,
+          .pass = group.begin + pass, .stage = static_cast<uint32_t>(group.stage), .reference_white = white,
+          .mode = look_settings.accumulation, .mask = mask_bound, .chain_passes = endpoint ? passes : 0u};
+      candidate = history.state.timeline.Prepare(layout, feature.ngx.look_source.pair,
+          look::AccumulationOperation::OBSERVE, look_origin, look_settings.accumulation_ms);
+    }
+    resource_view motion_view = views[kOriginal];
+    resource_view history_views[]{views[kLookScratch], views[kLookScratch]};
+    resource_view tags[]{views[kLookTagScratch], views[kLookTagScratch]};
+    look::AccumulationDispatch accumulation;
+    if (candidate) {
+      look_delivery->statuses[group.begin + pass] = look::CandidateStatus(*candidate);
+      if (history.initializer != look_proof) history.uses.push_back(look_proof);
+      const auto& write_half = history.buffers[candidate->write_half];
+      const auto& read_half = history.buffers[candidate->write_half ^ 1u];
+      history_views[0] = write_half.view;
+      history_views[1] = read_half.view;
+      tags[0] = write_half.tag_view;
+      tags[1] = read_half.tag_view;
+      motion_view = (spatial ? views[kSpatialMotion] : resource_view{reinterpret_cast<uint64_t>(motion_info.ImageView)});
+      accumulation = {.mode = look_settings.accumulation, .read_version = candidate->read_version,
+          .write_version = candidate->write_version, .weight = candidate->history_weight,
+          .reference_white = white, .sampled_mask = mask_bound,
+          .motion_scale = {mapping->scale[0], mapping->scale[1]}, .motion_base = {mapping->base[0], mapping->base[1]},
+          .motion_grid = {mapping->grid[0], mapping->grid[1]}, .motion_sample_bias = {mapping->sample_bias[0], mapping->sample_bias[1]},
+          .motion_displacement_bias = {mapping->displacement_bias[0], mapping->displacement_bias[1]}};
+      history.state.pending = look::PendingAccumulation{*candidate, look_delivery->receipt};
+    }
+    transition(kLookScratch, resource_usage::unordered_access);
+    transition(kLookTagScratch, resource_usage::unordered_access);
+    if (endpoint) transition(kChainRaw, resource_usage::shader_resource);
+    else transition(kLookOutput, resource_usage::unordered_access);
+    if (mask_bound && candidate) transition(kControlMask, resource_usage::shader_resource);
+    if (look_bands) {
+      for (const Surface band : {kBandA, kBandB, kBandMaxA, kBandMaxB}) transition(band, resource_usage::unordered_access);
+    }
+    const resource_view look_sampled[]{views[ref], views[kProxy],
+        views[endpoint ? kChainRaw : kNeural], views[ref], motion_view};
+    const resource_view extra_sampled[]{visibility.handle != 0 ? visibility : views[kOriginal],
+        mask_bound && candidate ? views[kControlMask] : views[kOriginal]};
+    const resource_view look_storage[]{endpoint ? output_view : views[kLookOutput], views[look_bands ? kBandA : kLookOutput],
+        views[look_bands ? kBandB : kLookOutput], views[look_bands ? kBandMaxA : kLookOutput],
+        views[look_bands ? kBandMaxB : kLookOutput]};
+    const auto look_dispatch = [&](reshade::api::pipeline program, const look::Constants& values, uint32_t x, uint32_t y) {
+      const auto sampled = descriptor_type::texture_shader_resource_view;
+      const auto storage = descriptor_type::texture_unordered_access_view;
+      cmd->bind_pipeline(pipeline_stage::all_compute, program);
+      cmd->push_descriptors(shader_stage::all_compute, look_layout, 0, {{}, 0, 0, 5, sampled, look_sampled});
+      cmd->push_descriptors(shader_stage::all_compute, look_layout, 0, {{}, 16, 0, 2, sampled, extra_sampled});
+      cmd->push_descriptors(shader_stage::all_compute, look_layout, 0, {{}, 5, 0, endpoint ? 1u : 5u, storage, look_storage});
+      cmd->push_descriptors(shader_stage::all_compute, look_layout, 0, {{}, 14, 0, 2, storage, history_views});
+      cmd->push_descriptors(shader_stage::all_compute, look_layout, 0, {{}, 18, 0, 2, storage, tags});
+      cmd->push_constants(shader_stage::all_compute, look_layout, 1, 0, sizeof(look::Constants) / 4, &values);
+      cmd->dispatch(x, y, 1);
+      global_barrier();
+    };
+    if (look_bands) {
+      auto band = look::MakeConstants(look_settings, look_frame);
+      band.size[0] = (look_width + 1u) / 2u;
+      band.size[1] = (look_height + 1u) / 2u;
+      for (uint32_t mode = 0; mode < 5u; ++mode) {
+        band.mode = mode;
+        look_dispatch(look_band, band, (band.size[0] + 7u) / 8u, (band.size[1] + 7u) / 8u);
+      }
+    }
+    global_barrier();
+    auto compose = look::MakeComposeConstants(look::MakeConstants(look_settings, look_frame), accumulation);
+    if (endpoint) {
+      // The cropped U and R are already in the exact target encoding. Use the
+      // output offset only when writing the existing game image.
+      compose.strength = compose.brighten = 0.f;
+      compose.darken = std::bit_cast<float>(output_x);
+      compose.max_brighten = std::bit_cast<float>(output_y);
+      compose.mid_radius = (hdr_mode != 0 ? v6_encoding : 0u);
+      if (look_delivery != nullptr) {
+        const auto status = look_delivery->statuses[group.begin + pass];
+        for (uint32_t layer = 0; layer + 1 < passes; ++layer) {
+          look_delivery->statuses[group.begin + layer] = status;
+        }
+      }
+      look_dispatch(look_chain_exit, compose, look_groups_x, look_groups_y);
+      return output_view;
+    }
+    look_dispatch(look_compose, compose, look_groups_x, look_groups_y);
+    transition(kLookOutput, resource_usage::shader_resource);
+    return views[kLookOutput];
+  };
   for (uint32_t pass = 0; pass < passes; ++pass) {
     const look::Settings& look_settings = result_settings[pass];
     const bool look_shape = result_shapes[pass];
@@ -4033,7 +4276,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         DelaySpatialRetry(feature.ngx, model_size.width, model_size.height);
       }
       RetireNrHandle(&feature, pass);
-      feature.look_history[pass].state.Invalidate();
+      feature.look_history[chain_exit ? passes - 1u : pass].state.Invalidate();
       static std::atomic_bool logged{false};
       if (!logged.exchange(true)) {
         char text[160];
@@ -4049,189 +4292,12 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     ++recorded_passes;
     slot.fail_count = 0;
 
-    // The colour group, not Compose, decides whether the candidate is published.
-    resource_view neural_view = views[kNeural];
-    LookHistoryVk& history = feature.look_history[pass];
-    history.state.Poll();
-    std::erase_if(history.uses, [](const auto& use) { return use->recording_ended.load(std::memory_order_acquire); });
+    // Physical chain history is published only after the full color delivery.
     const bool mask_bound = pass_control_mask_eligible;
     look_definition = LookEditDefinition(look_definition, look_settings, slot,
         mask_bound ? ControlMaskIdentity(mask_parameters) : 0u, final_transfer, final_color, model_size.width, model_size.height);
-    const bool resized = history.width != model_size.width || history.height != model_size.height || history.mask != mask_bound;
-    const bool reowned = (look_queue != VK_NULL_HANDLE && history.queue != look_queue)
-        || (look_source.output && history.physical_output != look_source.output);
-    const bool initializer_ended = history.initializer != nullptr
-        && history.initializer->recording_ended.load(std::memory_order_acquire);
-    if (history.initializer != nullptr && initializer_ended) {
-      if (history.initializer->latest.load(std::memory_order_acquire) == 0) RetireLookHistory(&feature, pass);
-      else history.initializer.reset();
-    }
-    if (look_settings.accumulation == look::AccumulationMode::OFF
-        || (history.buffers[0].image.handle != 0 && (resized || reowned || history.state.timeline.NeedsNewPhysicalHistory()))) {
-      RetireLookHistory(&feature, pass);
-    }
-    if (fresh_look_source && look_source.discontinuity) history.state.Invalidate();
-    if (look_shape) {
-      any_look_shaped = true;
-      const look::Frame look_frame{.nr_width = model_size.width, .nr_height = model_size.height,
-          .full_width = width, .full_height = height, .reference_linear = hdr_mode != 0,
-          .estimated_confidence = visibility.handle != 0};
-      const bool accumulation_enabled = look_settings.accumulation != look::AccumulationMode::OFF;
-      std::optional<SampledInputScope> sampled_motion;
-      std::optional<look::AccumulationMotionMap> mapping;
-      if (accumulation_enabled && look_delivery != nullptr) {
-        look_delivery->statuses[group.begin + pass] = (history.initializer == nullptr
-            ? look::Status::MISSING : look::Status::BUILDING);
-      }
-      if (accumulation_enabled && look_delivery != nullptr && history.initializer == nullptr
-          && look_origin != look::AccumulationMotion::NONE && (spatial || control_mask_motion_usable)) {
-        if (spatial) {
-          mapping = look::AccumulationMotionMap{.grid = {model_size.width, model_size.height}, .scale = {1.f, 1.f}};
-        } else {
-          const auto& rect = look_source.region;
-          const bool imported = input.vulkan_present_route;
-          const auto raster = (imported ? look::MotionRaster::UNJITTERED : look::MotionRaster::JITTERED);
-          const auto displacement = (!imported && (feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0
-              ? look::MotionRaster::JITTERED : look::MotionRaster::UNJITTERED);
-          mapping = look::MapAccumulationMotion({.origin = look_origin,
-              .units = imported ? look::MotionDisplacement::FULL_SOURCE_UV : look::MotionDisplacement::GRID_PIXELS,
-              .sample_raster = raster, .displacement_raster = displacement,
-              .sampled_region = (imported ? rect : temporal_guides::Rect{motion_x, motion_y, motion_width, motion_height}),
-              .visible_source = rect, .texture_size = {motion_info.Width, motion_info.Height},
-              .full_source_size = {resource_width, resource_height}, .work_size = {width, height},
-              .velocity_scale = (imported ? std::array{1.f, 1.f}
-                  : std::array{motion_scale_x * motion_scale_x_multiplier.load(), motion_scale_y * motion_scale_y_multiplier.load()}),
-              .current_jitter = feature.ngx.look_current_jitter, .previous_jitter = feature.ngx.look_previous_jitter});
-          // Known no previous jitter is allowed to seed, but cannot read history.
-          if (!mapping && !imported && feature.ngx.look_current_jitter.has_value()
-              && !feature.ngx.look_previous_jitter.has_value()) {
-            const auto seed = feature.ngx.look_current_jitter;
-            mapping = look::MapAccumulationMotion({.origin = look_origin, .sample_raster = raster,
-                .displacement_raster = displacement, .sampled_region = {motion_x, motion_y, motion_width, motion_height},
-                .visible_source = rect, .texture_size = {motion_info.Width, motion_info.Height},
-                .full_source_size = {resource_width, resource_height}, .work_size = {width, height},
-                .velocity_scale = {motion_scale_x * motion_scale_x_multiplier.load(),
-                    motion_scale_y * motion_scale_y_multiplier.load()}, .current_jitter = seed, .previous_jitter = seed});
-          }
-          if (mapping && !imported) {
-            sampled_motion.emplace(cmd, motion);
-            if (sampled_motion->original == kLayoutUndefined) mapping.reset();
-          }
-        }
-      }
-      if (mapping && history.buffers[0].image.handle == 0) {
-        const auto make = [&](uint32_t w, uint32_t h, format fmt, resource_usage usage,
-                              resource* image, resource_view* view) {
-          return api_device->create_resource(resource_desc(w, h, 1, 1, fmt, 1, memory_heap::gpu_only, usage),
-                     nullptr, resource_usage::undefined, image)
-              && api_device->create_resource_view(*image, resource_usage::unordered_access, resource_view_desc(fmt), view);
-        };
-        bool allocated = true;
-        for (auto& half : history.buffers) {
-          allocated = allocated
-              && make(model_size.width, model_size.height, format::r32g32b32a32_uint, resource_usage::unordered_access, &half.image, &half.view)
-              && make(model_groups_x, model_groups_y, format::r32_uint,
-                         resource_usage::unordered_access | resource_usage::copy_dest, &half.tags, &half.tag_view);
-        }
-        if (allocated) {
-          history.width = model_size.width;
-          history.height = model_size.height;
-          history.mask = mask_bound;
-          history.physical_output = look_source.output;
-          history.queue = look_queue;
-          history.uses.push_back(look_proof);
-          // This command buffer owns the initial layout transition and zero.
-          // No later recording can write these halves until that old buffer
-          // is reset/freed. Its replay would otherwise discard newer pixels.
-          history.initializer = look_proof;
-          for (const auto& half : history.buffers) {
-            barrier(half.image, resource_usage::undefined, resource_usage::unordered_access);
-            barrier(half.tags, resource_usage::undefined, resource_usage::general);
-            const uint32_t zero[4]{};
-            cmd->clear_unordered_access_view_uint(half.tag_view, zero);
-            barrier(half.tags, resource_usage::general, resource_usage::unordered_access);
-          }
-        } else {
-          for (auto& half : history.buffers) {
-            DestroyLookHistoryImage(api_device, half);
-            half = {};
-          }
-          mapping.reset();
-        }
-      }
-      const float white = (workset->units.absolute && workset->units.unit_nits > 0.f
-          ? diffuse_white_nits.load(std::memory_order_relaxed) / workset->units.unit_nits : 1.f);
-      std::optional<look::AccumulationCandidate> candidate;
-      if (mapping) {
-        const look::AccumulationLayout layout{.edit_definition = look_definition, .width = model_size.width, .height = model_size.height,
-            .pass = pass, .stage = static_cast<uint32_t>(group.stage), .reference_white = white,
-            .mode = look_settings.accumulation, .mask = mask_bound};
-        candidate = history.state.timeline.Prepare(layout, feature.ngx.look_source.pair,
-            look::AccumulationOperation::OBSERVE, look_origin, look_settings.accumulation_ms);
-      }
-      resource_view motion_view = views[kOriginal];
-      resource_view history_views[]{views[kLookScratch], views[kLookScratch]};
-      resource_view tags[]{views[kLookTagScratch], views[kLookTagScratch]};
-      look::AccumulationDispatch accumulation;
-      if (candidate) {
-        look_delivery->statuses[group.begin + pass] = look::CandidateStatus(*candidate);
-        if (history.initializer != look_proof) history.uses.push_back(look_proof);
-        const auto& write_half = history.buffers[candidate->write_half];
-        const auto& read_half = history.buffers[candidate->write_half ^ 1u];
-        history_views[0] = write_half.view;
-        history_views[1] = read_half.view;
-        tags[0] = write_half.tag_view;
-        tags[1] = read_half.tag_view;
-        motion_view = (spatial ? views[kSpatialMotion] : resource_view{reinterpret_cast<uint64_t>(motion_info.ImageView)});
-        accumulation = {.mode = look_settings.accumulation, .read_version = candidate->read_version,
-            .write_version = candidate->write_version, .weight = candidate->history_weight,
-            .reference_white = white, .sampled_mask = mask_bound,
-            .motion_scale = {mapping->scale[0], mapping->scale[1]}, .motion_base = {mapping->base[0], mapping->base[1]},
-            .motion_grid = {mapping->grid[0], mapping->grid[1]}, .motion_sample_bias = {mapping->sample_bias[0], mapping->sample_bias[1]},
-            .motion_displacement_bias = {mapping->displacement_bias[0], mapping->displacement_bias[1]}};
-        history.state.pending = look::PendingAccumulation{*candidate, look_delivery->receipt};
-      }
-      transition(kLookScratch, resource_usage::unordered_access);
-      transition(kLookTagScratch, resource_usage::unordered_access);
-      transition(kLookOutput, resource_usage::unordered_access);
-      if (mask_bound && candidate) transition(kControlMask, resource_usage::shader_resource);
-      if (look_bands) {
-        for (const Surface band : {kBandA, kBandB, kBandMaxA, kBandMaxB}) transition(band, resource_usage::unordered_access);
-      }
-      const resource_view look_sampled[]{views[ref], views[kProxy], views[kNeural], views[ref], motion_view};
-      const resource_view extra_sampled[]{visibility.handle != 0 ? visibility : views[kOriginal],
-          mask_bound && candidate ? views[kControlMask] : views[kOriginal]};
-      const resource_view look_storage[]{views[kLookOutput], views[look_bands ? kBandA : kLookOutput],
-          views[look_bands ? kBandB : kLookOutput], views[look_bands ? kBandMaxA : kLookOutput],
-          views[look_bands ? kBandMaxB : kLookOutput]};
-      const auto look_dispatch = [&](reshade::api::pipeline program, const look::Constants& values, uint32_t x, uint32_t y) {
-        const auto sampled = descriptor_type::texture_shader_resource_view;
-        const auto storage = descriptor_type::texture_unordered_access_view;
-        cmd->bind_pipeline(pipeline_stage::all_compute, program);
-        cmd->push_descriptors(shader_stage::all_compute, look_layout, 0, {{}, 0, 0, 5, sampled, look_sampled});
-        cmd->push_descriptors(shader_stage::all_compute, look_layout, 0, {{}, 16, 0, 2, sampled, extra_sampled});
-        cmd->push_descriptors(shader_stage::all_compute, look_layout, 0, {{}, 5, 0, 5, storage, look_storage});
-        cmd->push_descriptors(shader_stage::all_compute, look_layout, 0, {{}, 14, 0, 2, storage, history_views});
-        cmd->push_descriptors(shader_stage::all_compute, look_layout, 0, {{}, 18, 0, 2, storage, tags});
-        cmd->push_constants(shader_stage::all_compute, look_layout, 1, 0, sizeof(look::Constants) / 4, &values);
-        cmd->dispatch(x, y, 1);
-        global_barrier();
-      };
-      if (look_bands) {
-        auto band = look::MakeConstants(look_settings, look_frame);
-        band.size[0] = (model_size.width + 1u) / 2u;
-        band.size[1] = (model_size.height + 1u) / 2u;
-        for (uint32_t mode = 0; mode < 5u; ++mode) {
-          band.mode = mode;
-          look_dispatch(look_band, band, (band.size[0] + 7u) / 8u, (band.size[1] + 7u) / 8u);
-        }
-      }
-      global_barrier();
-      look_dispatch(look_compose, look::MakeComposeConstants(look::MakeConstants(look_settings, look_frame), accumulation),
-          model_groups_x, model_groups_y);
-      transition(kLookOutput, resource_usage::shader_resource);
-      neural_view = views[kLookOutput];
-    }
+    any_look_shaped |= look_shape;
+    const resource_view neural_view = dispatch_look(pass, ref, look_settings, look_shape, look_bands, mask_bound, false, chain_exit);
 
     // 5. The pass's resolve: legacy into the next stack surface or, on the
     // last pass, straight into the DLSS output (GENERAL, bound as storage);
@@ -4240,8 +4306,9 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                                             hdr_mode != 0 ? scale_view : views[ref]};
     if (!to_output) transition(write, resource_usage::unordered_access);
     if (hdr_mode == 0) {
-      constants.source_base[0] = to_output ? output_x : 0;
-      constants.source_base[1] = to_output ? output_y : 0;
+      constants.source_base[0] = (to_output && !chain_exit ? output_x : 0);
+      constants.source_base[1] = (to_output && !chain_exit ? output_y : 0);
+      if (to_output && chain_exit) transition(kChainRaw, resource_usage::unordered_access);
       const auto final_visibility = (to_output ? visibility : resource_view{});
       constants.padding[2] = (final_visibility.handle != 0 ? 1.f : 0.f);
       if (spatial) {
@@ -4250,7 +4317,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         decode.codec.proxy_size[1] = decode.codec.neural_size[1] = model_size.height;
         dispatch(kSpatialDecode, resolve_views, {output_view}, &decode, 28, groups_x, groups_y);
       } else {
-        dispatch(kLegacyDecode, resolve_views, {to_output ? output_view : views[write]},
+        const auto resolve_target = (to_output ? (chain_exit ? views[kChainRaw] : output_view) : views[write]);
+        dispatch(kLegacyDecode, resolve_views, {resolve_target},
                  &constants, 20, groups_x, groups_y, final_visibility);
       }
     } else {
@@ -4274,8 +4342,9 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     // is a storage image already.  The strengths are the last pass's.
     const Surface final_surface = ((passes - 1) & 1) != 0 ? kWorkB : kWorkA;
     transition(final_surface, resource_usage::shader_resource);
+    if (chain_exit) transition(kChainRaw, resource_usage::unordered_access);
     V6CodecConstants commit = MakeV6Constants(
-        *workset, width, height, width, height, output_x, output_y, width, height, width, height,
+        *workset, width, height, width, height, chain_exit ? 0 : output_x, chain_exit ? 0 : output_y, width, height, width, height,
         frame_divisor, v6_pedestal_cap, final_transfer, final_color, v6_encoding, v6_dark_gate,
         0.f);
     commit.estimated_visibility = (visibility.handle != 0 ? 1u : 0u);
@@ -4296,7 +4365,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       transition(kBlockMean, resource_usage::unordered_access);
     }
     dispatch(feed != FeedSource::kV1 ? kCommitExposure : kCommit, commit_views,
-             {output_view, views[kBlockMean]}, &commit, 28, groups_x, groups_y, visibility);
+             {chain_exit ? views[kChainRaw] : output_view, views[kBlockMean]}, &commit, 28, groups_x, groups_y, visibility);
+  }
+  if (chain_exit) {
+    transition(kOriginal, resource_usage::shader_resource);
+    dispatch_look(passes - 1u, kOriginal, result_settings[passes - 1u], true, false, false, true, false);
   }
   // Make the output's writes visible to what the game records next.
   barrier(output_image, resource_usage::unordered_access, resource_usage::unordered_access);
@@ -4427,12 +4500,13 @@ inline void OnDestroyGameDevice() {
   codec_layout = {};
   DestroyControlMaskPipeline(device, &native_control_mask_pipeline);
   DestroyControlMaskPipeline(device, &estimated_control_mask_pipeline);
-  for (reshade::api::pipeline* program : {&look_band, &look_compose}) {
+  for (reshade::api::pipeline* program : {&look_band, &look_compose, &look_chain_exit}) {
     if (program->handle != 0) device->destroy_pipeline(*program);
     *program = {};
   }
   if (look_layout.handle != 0) device->destroy_pipeline_layout(look_layout);
   look_layout = {};
+  look_chain_exit_failed = false;
   {
     std::lock_guard lock(scale_samples_mutex);
     if (scale_readback.handle != 0) {
