@@ -959,6 +959,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(runtime::pass_stage[0].load() == (same_stage_resolution ? 0u : 2u) && runtime::pass_preset[0].load() == 2,
             "resolution editor preserves Stage and Model selection");
     }
+    ImGuiID center_area_slider_id = 0;
     if (scenario.action == "adaptive-resolution") {
       check(items.contains(find("##adaptive_minimum").id), "adaptive minimum control is drawn when enabled");
       check(runtime::nr_adaptive_target_fps.load() == 120.f && runtime::nr_adaptive_min_scale.load() == .67f,
@@ -990,7 +991,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && runtime::look_upsample.load() == original_upsample,
             "enabling foveated NR preserves upsampling, global resolution and adaptive profile");
       const auto center_scope = ImHashStr(runtime::kSetFoveatedCenterSize.key, 0, table_scope);
-      const auto center_slider = ImHashStr("##value", 0, center_scope);
+      center_area_slider_id = ImHashStr("##value", 0, center_scope);
+      const auto center_slider = center_area_slider_id;
       check(items.contains(center_slider), "the enabled foveated layout exposes its center-area slider");
       for (int attempt = 0; attempt < 4; ++attempt) {
         const auto& slider = items.at(center_slider);
@@ -1060,6 +1062,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(runtime::adaptive_feature_mode.load() == runtime::AdaptiveFeatureMode::UPPER_CAPACITY_ON_DEMAND
                 && persisted_strategy == 3 && runtime::nr_adaptive_selected_levels.load() == 6 && runtime::nr_adaptive_limited_residency.load(),
             "the real strategy control changes only the resource strategy, preserving previous residency and level count");
+      click(items.at(foveated_switch));
+      check(runtime::nr_foveated_enabled.load() && items.contains(center_slider),
+            "the combined settings preview shows the center-area slider");
     }
     ImGuiID edit_reuse_toggle_id = 0;
     if (edit_reuse_snapshot) {
@@ -2409,6 +2414,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     capture(scenario.id.c_str(), diagnostic, false);
     Json regions = Json::object();
+    if (center_area_slider_id != 0) {
+      const auto& slider = items.at(center_area_slider_id);
+      const auto label = std::ranges::find_if(rendered_text, [&](const auto& text) {
+        return text.window == slider.window && text.text == ui::Tr("Center area size");
+      });
+      check(label != rendered_text.end(), "the preview shows the localized center-area label");
+      auto bounds = slider.rect;
+      bounds.Add(label->rect);
+      check(slider.window->InnerClipRect.Contains(bounds), "the center-area controls fit in the preview");
+      regions["foveated_center_area"] = {bounds.Min.x, bounds.Min.y, bounds.Max.x, bounds.Max.y};
+    }
     if (fg_panel_snapshot) {
       const auto restart = std::ranges::find_if(rendered_text, [&](const auto& text) { return text.text == restart_line; });
       check(restart != rendered_text.end() && restart->window->InnerClipRect.Contains(restart->rect),
@@ -2606,6 +2622,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     output.close();
     check(static_cast<bool>(output), "snapshot mesh metadata write failed");
     registry["captures"].push_back(entry);
+    if (center_area_slider_id != 0) runtime::kSetFoveatedEnabled.Commit(0.f);
     if (fg_monitor_snapshot && scenario.language == 1) {
       // Use the same production overlay fixture after capturing the rate warm-up state.
       static struct {
