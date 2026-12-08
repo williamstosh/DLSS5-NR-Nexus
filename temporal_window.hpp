@@ -3137,7 +3137,11 @@ inline HRESULT CreateIndependentDxgi(
         if (create_frontend12 == nullptr) return decline(Startup::MISSING_COMPONENTS);
       } else {
         create_vfg_frontend11 = reinterpret_cast<CreateConfiguredFrontendWithReceiptDx11Fn>(
-            GetProcAddress(module->image, "NexusTemporalCreateNvidiaVfgFrontendDx11"));
+            GetProcAddress(module->image, "NexusTemporalCreateNvidiaVfgMetadataFrontendDx11"));
+        if (create_vfg_frontend11 == nullptr) {
+          create_vfg_frontend11 = reinterpret_cast<CreateConfiguredFrontendWithReceiptDx11Fn>(
+              GetProcAddress(module->image, "NexusTemporalCreateNvidiaVfgFrontendDx11"));
+        }
         if (create_vfg_frontend11 == nullptr) return decline(Startup::MISSING_COMPONENTS);
       }
       if (fg::xefg::HasExternalReceiver(request->window)) return decline(Startup::EXTERNAL_PENDING);
@@ -3233,7 +3237,15 @@ inline HRESULT CreateIndependentDxgi(
         };
       }
       if (use_vfg) {
-        result = create_vfg_frontend11(&create, &dx11_functions, &PrepareIndependentDx11Frame, &owner, output);
+        const auto prepare_metadata = +[](const Dx11SourceFrame* source, WindowFrameDx12* frame,
+                                          Dx11PrepareReceipt* receipt, void*) noexcept {
+          try {
+            return PrepareIndependentWindow(source->application, source, frame, nullptr, receipt);
+          } catch (...) {
+            return false;
+          }
+        };
+        result = create_vfg_frontend11(&create, &dx11_functions, prepare_metadata, &owner, output);
       } else if (use_xefg && module->create_configured_frontend_with_receipt11 != nullptr) {
         result = module->create_configured_frontend_with_receipt11(&create, &dx11_functions, &PrepareIndependentDx11Frame,
                                                                    &owner, output);

@@ -32,11 +32,12 @@ struct Case {
   backend::WindowFrameDx12 prepared;
   uint64_t submitted_attempt = 0;
   HRESULT submitted_result = E_PENDING;
+  ComPtr<ID3D12Fence> input_read, base_read;
   UINT present_sync = 0, present_flags = 0;
   uint32_t creations = 0, source_prepares = 0, owner_prepares = 0, submissions = 0, presents = 0, tests = 0;
 };
 
-inline void Run(d3d12_test::Gpu* gpu) {
+inline void Run(d3d12_test::Gpu* gpu, bool metadata_prepare = false) {
   const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> window(
       CreateWindowExW(WS_EX_NOACTIVATE, L"STATIC", L"NVIDIA VFG DX11 Bridge fixture", WS_POPUP,
                       0, 0, 64, 64, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr),
@@ -78,6 +79,9 @@ inline void Run(d3d12_test::Gpu* gpu) {
         state.prepared = *frame;
         *receipt = {.result = backend::WindowResult::WARMING, .source_epoch = frame->source_epoch,
                     .source_sequence = frame->source_sequence, .color_version = frame->color_version};
+        if (state.input_read != nullptr && FAILED(state.gpu->queue->Signal(state.input_read.Get(), 1))) {
+          return receipt->result = backend::WindowResult::FAILED;
+        }
         return receipt->result;
       },
       .disable = +[](void*) noexcept {},
@@ -96,6 +100,10 @@ inline void Run(d3d12_test::Gpu* gpu) {
         state.present_sync = sync;
         state.present_flags = flags;
         if (receipt == nullptr || receipt->source_sequence != state.prepared.source_sequence) return E_INVALIDARG;
+        if (state.base_read != nullptr) {
+          const auto result = state.gpu->queue->Signal(state.base_read.Get(), 1);
+          if (FAILED(result)) return result;
+        }
         return (state.presents == 1 ? DXGI_ERROR_WAS_STILL_DRAWING : S_OK);
       }};
   const DXGI_SWAP_CHAIN_DESC1 description{
@@ -125,7 +133,9 @@ inline void Run(d3d12_test::Gpu* gpu) {
   };
   ComPtr<IDXGISwapChain4> frontend;
   void* owner = nullptr;
-  const auto created = NexusTemporalCreateNvidiaVfgFrontendDx11(&create, &functions, prepare, &owner, &frontend);
+  const auto create_frontend = metadata_prepare ? &NexusTemporalCreateNvidiaVfgMetadataFrontendDx11
+                                                : &NexusTemporalCreateNvidiaVfgFrontendDx11;
+  const auto created = create_frontend(&create, &functions, prepare, &owner, &frontend);
   if (created != backend::WindowResult::READY) {
     std::cerr << "DX11 VFG WARP frontend result=" << static_cast<unsigned>(created)
               << " physical_factory_calls=" << test.creations
@@ -227,6 +237,61 @@ inline void Run(d3d12_test::Gpu* gpu) {
             && test.source.producer_value > initial_source.producer_value,
         "DX11 VFG closes the next source only after accepting the first B");
   expect_closed_color(PACKED_BLUE);
+
+  ComPtr<ID3D11Device5> fence_device;
+  ComPtr<ID3D11DeviceContext4> fence_context;
+  ComPtr<ID3D11Fence> gate11;
+  Check(device.As(&fence_device) == S_OK && context.As(&fence_context) == S_OK
+            && fence_device->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&gate11)) == S_OK,
+        "DX11 VFG creates a shared final-B gate");
+  HANDLE fence_handle = nullptr;
+  Check(gate11->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &fence_handle) == S_OK,
+        "DX11 VFG exports the test gate");
+  const std::unique_ptr<void, decltype(&CloseHandle)> shared_handle(fence_handle, CloseHandle);
+  ComPtr<ID3D12Fence> gate12;
+  Check(gpu->device->OpenSharedHandle(shared_handle.get(), IID_PPV_ARGS(&gate12)) == S_OK
+            && gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&test.input_read)) == S_OK
+            && gpu->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&test.base_read)) == S_OK,
+        "DX11 VFG opens the final-B gate and observes both queue positions");
+  const auto signal_gate = [](ID3D12Fence* fence) { fence->Signal(1); };
+  const std::unique_ptr<ID3D12Fence, decltype(signal_gate)> release_gate(gate12.Get(), signal_gate);
+  const D3D11_TEXTURE2D_DESC layer_desc{.Width = 8, .Height = 8, .MipLevels = 1, .ArraySize = 1,
+      .Format = DXGI_FORMAT_R16G16B16A16_FLOAT, .SampleDesc = {1, 0},
+      .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_RENDER_TARGET};
+  ComPtr<ID3D11Texture2D> layer;
+  Check(device->CreateTexture2D(&layer_desc, nullptr, &layer) == S_OK, "DX11 VFG prepares a separate GUI texture");
+  context->ClearRenderTargetView(view.Get(), final_color.data());
+  Check(NexusTemporalCaptureHostGuiFrontendDx11(frontend.Get(), application.Get(), layer.Get())
+            && fence_context->Wait(gate11.Get(), 1) == S_OK,
+        "DX11 VFG captures the complete clean color before the gated B");
+  context->ClearRenderTargetView(view.Get(), repaint.data());
+  Check(frontend->Present(0, nonblocking_flags) == S_OK && test.prepared.ui != nullptr
+            && test.prepared.final_color != test.prepared.complete_base
+            && test.prepared.complete_base == test.source.shared_color,
+        "DX11 VFG passes separate input layers and the actual closed B");
+  const std::unique_ptr<void, decltype(&CloseHandle)> input_ready(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
+  const std::unique_ptr<void, decltype(&CloseHandle)> base_ready(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
+  Check(input_ready != nullptr && base_ready != nullptr
+            && test.input_read->SetEventOnCompletion(1, input_ready.get()) == S_OK
+            && test.base_read->SetEventOnCompletion(1, base_ready.get()) == S_OK,
+        "DX11 VFG registers both test events");
+  if (metadata_prepare) {
+    Check(test.prepared.producer_value < test.source.producer_value
+              && WaitForSingleObject(input_ready.get(), 1000) == WAIT_OBJECT_0,
+          "DX11 VFG early input reaches the owner while final B is outstanding");
+  } else {
+    Check(test.prepared.producer_value == test.source.producer_value
+              && WaitForSingleObject(input_ready.get(), 25) == WAIT_TIMEOUT,
+          "DX11 VFG original callback retains the queued closed-B dependency");
+  }
+  Check(test.source.producer_fence->GetCompletedValue() < test.source.producer_value
+            && test.base_read->GetCompletedValue() == 0,
+        "DX11 VFG physical B reader still waits for the real producer");
+  Check(gate12->Signal(1) == S_OK && WaitForSingleObject(base_ready.get(), 1000) == WAIT_OBJECT_0
+            && test.input_read->GetCompletedValue() == 1,
+        "DX11 VFG finishes the real B after releasing its gate");
+  expect_closed_color(PACKED_BLUE);
+
   UINT physical_presents = 0;
   Check(test.physical->GetLastPresentCount(&physical_presents) == S_OK && physical_presents == 0,
         "DX11 VFG fixture never flips the physical chain");

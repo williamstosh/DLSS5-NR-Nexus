@@ -463,7 +463,7 @@
       "commands": [],
       "producer": "The saved NVIDIA VFG engine can request the original DX12 or DX11 Bridge window with guide estimation off. The frontend supplies consecutive complete SDR, HDR10 or scRGB colors from that window.",
       "consumer": "The window loads the bundled Maxine runtime or an explicit SDK override and reads the selected model and multiplier. Its scRGB path uses 10-bit PQ through Maxine and restores scRGB before the generated image is presented. Both generated and base frames use the same physical swapchain.",
-      "success": "Ordinary and DEV use the same window and present functions. A dispatched source pair keeps its eligible phases until the base delivery boundary. A blocking game present retries a busy generated flip within that phase window. CUDA waits on the enqueued final color fence on its stream. Endpoint comparison can run while the next phase evaluates into its own slot. The paired UI case checks configuration round trips, invalid values, and validation and capture of the engine, multiplier and model in presets.",
+      "success": "Ordinary and DEV use the same window and present functions. A dispatched source pair keeps its eligible phases until the base delivery boundary. A blocking game present retries a busy generated flip within that phase window. CUDA waits on the private input fence. A matched DX11 clean scene and separate host layer can prepare that input before the completed base is ready. Physical Present retains the complete base's own producer fence. The paired UI case checks configuration round trips, invalid values, and validation and capture of the engine, multiplier and model in presets.",
       "refusal": "A competing FG owner, an unsupported window or a mismatched color source prevents generation. The physical owner skips copies of distinct source endpoints and requires a timed layer for the identified media phase.",
       "fallback": "The original window continues with base frames when the SDK or a generated frame is unavailable.",
       "sources": [
@@ -475,6 +475,8 @@
         ["temporal_window.hpp", "return source.Matches(reinterpret_cast<uintptr_t>(candidate.application)"],
         ["temporal_window.hpp", "matches_closed_color(*bridge_frame, bridge_frame->shared_color)"],
         ["temporal/dx11_frontend.hpp", "NexusTemporalCreateNvidiaVfgFrontendDx11("],
+        ["temporal_window.hpp", "NexusTemporalCreateNvidiaVfgMetadataFrontendDx11"],
+        ["temporal/dx11_frontend.hpp", "input.producer_value = host_gui_ready_value;"],
         ["temporal/standalone_vfg_window.hpp", "result = PresentPhysical(pending, sync, flags, phase, prepared->destination, prepared->read_done);"],
         ["temporal/standalone_vfg_window.hpp", "PresentPhysical(pending, sync, flags, 0, current, pending.last_read)"],
         ["temporal/standalone_vfg_window.hpp", "generator->BeginEndpointCheck(submitted)"],

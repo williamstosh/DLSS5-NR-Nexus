@@ -50,6 +50,7 @@ int main(int argc, char** argv) {
       return 0;
     }
     standalone_vfg_dx11_cases::Run(&gpu);
+    standalone_vfg_dx11_cases::Run(&gpu, true);
     std::cout << "PASS standalone NVIDIA VFG DX11 Bridge source contract evidence=WARP+MOCK\n";
     if (dx11_bridge_only) return 0;
     const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> window(
