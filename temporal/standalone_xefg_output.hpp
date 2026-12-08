@@ -37,6 +37,8 @@
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_output {
 using Microsoft::WRL::ComPtr;
 
+inline constexpr GUID PROXY_LIFETIME_DATA{0x7d4deb69, 0xc8f7, 0x40e7, {0x86, 0x0d, 0xe2, 0xe1, 0x98, 0x57, 0x38, 0x03}};
+
 inline int64_t OutputQpc() noexcept {
   LARGE_INTEGER point{};
   QueryPerformanceCounter(&point);
@@ -1061,9 +1063,27 @@ class SwapChain final : public IDXGISwapChain4 {
     return physical_->SetPrivateData(name, size, data);
   }
   HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID name, const IUnknown* data) override {
+    // Intel can forward the proxy's private data to this receiver. The
+    // retained physical swap chain outlives it across a writer handoff.
+    if (name == PROXY_LIFETIME_DATA) {
+      std::lock_guard lock(work_mutex_);
+      proxy_lifetime_ = const_cast<IUnknown*>(data);
+      return S_OK;
+    }
     return physical_->SetPrivateDataInterface(name, data);
   }
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override {
+    if (name == PROXY_LIFETIME_DATA) {
+      if (size == nullptr) return E_INVALIDARG;
+      std::lock_guard lock(work_mutex_);
+      if (proxy_lifetime_ == nullptr) return DXGI_ERROR_NOT_FOUND;
+      const auto capacity = *size;
+      *size = sizeof(IUnknown*);
+      if (data == nullptr) return S_OK;
+      if (capacity < *size) return DXGI_ERROR_MORE_DATA;
+      proxy_lifetime_.CopyTo(static_cast<IUnknown**>(data));
+      return S_OK;
+    }
     return physical_->GetPrivateData(name, size, data);
   }
   HRESULT STDMETHODCALLTYPE GetParent(REFIID iid, void** value) override { return factory_->QueryInterface(iid, value); }
@@ -2115,6 +2135,7 @@ class SwapChain final : public IDXGISwapChain4 {
     }
   }
 
+  ComPtr<IUnknown> proxy_lifetime_;
   const ComPtr<IDXGISwapChain4> physical_;
   const ComPtr<IDXGIFactory2> factory_;
   const ComPtr<ID3D12CommandQueue> producer_;

@@ -10,6 +10,41 @@ namespace sdk = backend::standalone_xefg;
 using backend::PacingOwner;
 
 template <typename Check>
+void RunForwardedProxyLifetime(const Check& check) {
+  namespace handoff = standalone_xefg_handoff_cases;
+  namespace output = backend::standalone_xefg_output;
+  handoff::Fixture fixture;
+  handoff::Fixture::active = &fixture;
+  const DXGI_SWAP_CHAIN_DESC1 description{
+      .Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
+      .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
+      .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+  const auto initialized = fixture.InitializeFixture(description);
+  check(SUCCEEDED(initialized), "initialize the WARP receiver for forwarded proxy data");
+  if (FAILED(initialized)) return;
+
+  const auto timing = std::make_shared<output::Timing>(fixture.application_queue.Get(), nullptr, false);
+  sdk::ComPtr<IDXGISwapChain1> receiver;
+  const auto wrapped = output::SwapChain::Wrap(fixture.proxy.As<IDXGISwapChain4>(), fixture.factory.Get(),
+      fixture.application_queue.Get(), fixture.application_queue.Get(), timing.get(), &receiver);
+  check(wrapped == S_OK, "wrap the retained physical swap chain for receiver-local private data");
+  if (wrapped != S_OK) return;
+
+  const auto released = std::make_shared<std::atomic_bool>(false);
+  sdk::ComPtr<IUnknown> lifetime;
+  lifetime.Attach(new sdk::ProxyLifetime(released));
+  check(receiver->SetPrivateDataInterface(sdk::ProxyLifetime::PRIVATE_DATA, lifetime.Get()) == S_OK
+            && fixture.proxy_lifetime == nullptr,
+        "forwarded SDK lifetime notification belongs to the receiver, not to the physical swap chain");
+  lifetime.Reset();
+  auto external_reference = receiver;
+  receiver.Reset();
+  check(!released->load(), "the receiver notification stays alive with the outstanding proxy reference");
+  external_reference.Reset();
+  check(released->load(), "releasing the old receiver notifies retirement while the physical chain is retained");
+}
+
+template <typename Check>
 void RunRelayGateHandoff(const Check& check) {
   namespace direct = sdk::sdk_direct;
   namespace handoff = standalone_xefg_handoff_cases;
@@ -230,6 +265,7 @@ void Run(const Check& check) {
         "the existing 2x context still selects its one interpolation on the shared profile");
 
   RunDestroyDuringRetirement(check);
+  RunForwardedProxyLifetime(check);
   RunRelayGateHandoff(check);
 }
 

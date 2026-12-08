@@ -690,7 +690,7 @@ inline void Transition(ID3D12GraphicsCommandList* commands, ID3D12Resource* reso
 
 class ProxyLifetime final : public IUnknown {
  public:
-  static inline constexpr GUID PRIVATE_DATA{0x7d4deb69, 0xc8f7, 0x40e7, {0x86, 0x0d, 0xe2, 0xe1, 0x98, 0x57, 0x38, 0x03}};
+  static inline constexpr auto PRIVATE_DATA = standalone_xefg_output::PROXY_LIFETIME_DATA;
 
   explicit ProxyLifetime(std::shared_ptr<std::atomic_bool> released) noexcept : released_(std::move(released)) {}
 
@@ -2245,18 +2245,26 @@ class Window {
     depth_rebase_ = {};
     depth_rebase_available_ = false;
     swapchain_.Reset();
+    bool destroy_deferred = false;
     if (context_ != nullptr) {
       const auto result = runtime_->xefgSwapChainDestroy(context_);
       if (result == XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE) {
-        context_ = nullptr;
+        destroy_deferred = true;
         proxy_retirement_pending_ = true;
+      } else if (result < 0) {
         return result;
       }
-      if (result < 0) return result;
       context_ = nullptr;
     }
+    if (direct_controller_ != nullptr) {
+      if (!sdk_direct::Unpublish(direct_controller_)) return XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
+      direct_controller_.reset();
+    }
     if (proxy_retirement_pending_) {
-      if (proxy_released_ == nullptr || !proxy_released_->load(std::memory_order_acquire)) {
+      // The controller was borrowing this receiver. Drop our last reference
+      // after unpublishing so the SDK proxy can end the receiver's lifetime.
+      relay_presenter_.Reset();
+      if (destroy_deferred || proxy_released_ == nullptr || !proxy_released_->load(std::memory_order_acquire)) {
         return XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE;
       }
       proxy_retirement_pending_ = false;
@@ -2278,10 +2286,6 @@ class Window {
     event_ = nullptr;
     proxy_released_.reset();
     output_timing_.reset();
-    if (direct_controller_ != nullptr) {
-      if (!sdk_direct::Unpublish(direct_controller_)) return XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
-      direct_controller_.reset();
-    }
     native_window_ = nullptr;
     // The owned receiver keeps its writer and GPU storage alive until SDK
     // destruction and any deferred proxy release have both completed.
