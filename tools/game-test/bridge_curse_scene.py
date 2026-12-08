@@ -13,7 +13,9 @@ POLL_SECONDS = .22
 REFERENCES = {
     "content-screen": ((30, 19, 130, 49), .80),
     "main-menu": ((7, 39, 21, 47), .88),
-    "checkpoint": ((85, 20, 147, 66), .90),
+    # The left brick wall and doorway retain their structure when the light in
+    # the far corridor varies.
+    "checkpoint": ((4, 17, 44, 74), .90),
 }
 
 
