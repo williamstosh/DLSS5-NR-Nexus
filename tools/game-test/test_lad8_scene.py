@@ -91,6 +91,35 @@ class Lad8SceneTests(unittest.TestCase):
                 lad.normalize(preview)
         self.assertEqual(lad.is_ref(preview, {"title": sample(5)}, "title"), (False, [-1.]))
 
+    def test_navigation_commits_the_five_observed_keys_only_after_predicates(self):
+        refs = {state: sample(i) for i, state in enumerate(lad.REFS)}
+        refs.update(modal_references())
+        order = []
+        result = lad.navigate_manual_02(refs, lambda state: refs[state].copy(), order.append,
+                                        lambda state, frame, scores: order.append(state), 200.,
+                                        before_title_action=lambda: order.append("check_module"),
+                                        tick=lambda: 0.)
+        self.assertEqual(result, {"scene": "manual-02", "slot": 2})
+        self.assertEqual(order, ["title", "check_module", "ENTER", "main", "E", "slot", "E",
+                                 "no", "UP", "yes", "E", "world"])
+
+    def test_wrong_slot_refuses_to_open_the_modal_or_send_later_keys(self):
+        refs = {state: sample(i) for i, state in enumerate(lad.REFS)}
+        refs.update(modal_references())
+        now, keys = [0.], []
+        def observe(state):
+            return refs["main" if state == "slot" else state].copy()
+        with self.assertRaisesRegex(TimeoutError, "slot state"):
+            lad.navigate_manual_02(refs, observe, keys.append, lambda *args: None, 185.,
+                                  tick=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0]+s))
+        self.assertEqual(keys, ["ENTER", "E"])
+
+    def test_owner_gate_rejects_a_player_window_before_capture(self):
+        with self.assertRaisesRegex(ValueError, "independently owned"):
+            lad.run_manual_02({"pid": 7, "hwnd": 15, "path": "LikeADragon8.exe",
+                               "title": "Like a Dragon: Infinite Wealth", "termination_authorized": False},
+                              ".", 0.)
+
     def test_unreadable_image_is_a_cli_error_not_a_nonmatch(self):
         with patch.object(lad.Image, "open", side_effect=OSError("fixture read error")), contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as error:
