@@ -132,6 +132,10 @@ void RunFirstPresentOwnership(const Check& check) {
             && Meter::Receipt{.called = true, .status = direct::nvapi::INVALID_ARGUMENT,
                               .feedback = no_independent_flip}.ResetResult() == ResetState::FAILED,
         "a combined feedback mask or a failed NVAPI call does not qualify for a same-target probe");
+  check(!Meter::Receipt{.called = true, .feedback = no_independent_flip}.AddsResetTarget()
+            && Meter::Receipt{.called = true, .accepted = true}.AddsResetTarget()
+            && Meter::Receipt{.called = true, .feedback = no_independent_flip | 2u}.AddsResetTarget(),
+        "cold NO_IFLIP alone creates no reset obligation; admitted and ambiguous configurations still do");
   using direct::BatchPacingOwner;
   direct::BatchPacing metered{.gate = 7};
   check(!metered.CanSkipSdkPace(), "a queued gate alone cannot skip Intel Pace");

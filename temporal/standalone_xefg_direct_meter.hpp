@@ -49,6 +49,10 @@ class DriverMeter {
       return (called && status == nvapi::OK && feedback == nvapi::FLIP_CONFIG_FEEDBACK_NO_IFLIP
           ? ResetState::WAITING_FOR_INDEPENDENT_FLIP : ResetState::FAILED);
     }
+
+    constexpr bool AddsResetTarget() const noexcept {
+      return called && status == nvapi::OK && feedback != nvapi::FLIP_CONFIG_FEEDBACK_NO_IFLIP;
+    }
   };
 
   Receipt Configure(ID3D12CommandQueue* queue, IDXGISwapChain4* chain, LUID adapter, UINT outputs, float period_ms) {
@@ -99,8 +103,9 @@ class DriverMeter {
     if (api_->GetStatus() != nvapi::OK) return {.status = api_->GetStatus(), .target = *target};
 
     const auto receipt = Apply(queue, *target, outputs, period_ms);
-    // Keep the target for cleanup even if successful dispatch reported nonzero feedback.
-    if (receipt.status == nvapi::OK) {
+    // NO_IFLIP cannot start metering on this batch. It also cannot clear any
+    // earlier configuration, which still owns its usual reset obligation.
+    if (receipt.AddsResetTarget()) {
       configured_ = *target;
     }
     return receipt;
