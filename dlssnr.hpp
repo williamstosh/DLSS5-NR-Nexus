@@ -32312,8 +32312,9 @@ inline void OnPresent(
     uint32_t dirty_rect_count,
     const reshade::api::rect* dirty_rects) {
   if (shutting_down.load(std::memory_order_acquire)) return;
-  if (swapchain != nullptr && swapchain->get_device() != nullptr
-      && swapchain->get_device()->get_api() == reshade::api::device_api::d3d12) {
+  const auto api = (swapchain != nullptr && swapchain->get_device() != nullptr
+      ? swapchain->get_device()->get_api() : reshade::api::device_api{});
+  if (api == reshade::api::device_api::d3d11 || api == reshade::api::device_api::d3d12) {
     auto* chain = reinterpret_cast<IDXGISwapChain*>(swapchain->get_native());
     temporal_backend::ApplicationFrameIdentityDxgi retry;
     UINT size = sizeof(retry);

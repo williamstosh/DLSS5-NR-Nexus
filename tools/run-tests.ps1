@@ -277,6 +277,16 @@ foreach ($item in $Suite) {
     if ($item -in @('standalone-vfg','standalone-depth-dx11','host-gui-dx12','temporal-submission')) {
         $link += @('d3dcompiler.lib','user32.lib')
     }
+    if ($item -eq 'standalone-vfg') {
+        # The production DX11 frontend also compiles the shared FFX window entry points.
+        $ffxApiInclude = [IO.Path]::GetFullPath($FidelityFxIncludeDirectory)
+        $ffxSdk = Join-Path (Split-Path (Split-Path $ffxApiInclude -Parent) -Parent) 'sdk'
+        $vfgFfxLibraries = @('bin/ffx_sdk/ffx_backend_dx12_x64.lib', 'bin/ffx_sdk/ffx_opticalflow_x64.lib',
+            'bin/ffx_sdk/ffx_frameinterpolation_x64.lib', 'libs/pix/bin/x64/WinPixEventRuntime.lib') |
+            ForEach-Object { Join-Path $ffxSdk $_ }
+        $arguments = @($arguments | Where-Object { $_ -ne '/MT' }) + @('/MD', "/I$ffxApiInclude", "/I$ffxSdk/include")
+        $link += $vfgFfxLibraries
+    }
     if ($item -eq 'host-gui-dx12') { $arguments += "/I$ShaderIncludeDirectory" }
     if ($item -eq 'lastgasp') { $arguments += "/I$HostRoot/external/json/include" }
     if ($item -eq 'standalone-xefg') {
@@ -348,6 +358,7 @@ foreach ($item in $Suite) {
     if ($explicitMode) { $executableHash = (Get-FileHash -LiteralPath $exe).Hash }
     $dependencyFile = Join-Path $directory 'dependencies.json'
     $inputPaths = @((Join-Path $testRoot "$name.cpp"), $PSCommandPath)
+    if ($item -eq 'standalone-vfg') { $inputPaths += $vfgFfxLibraries }
     if ($item -eq 'foveated-nr' -or ($item -eq 'fg-native' -and $foveatedNrNative)) {
         $inputPaths += @('shaders/foveated_nr_probe.hlsl','shaders/foveated_nr_math.hlsli') | ForEach-Object { Join-Path $SourceRoot $_ }
     }

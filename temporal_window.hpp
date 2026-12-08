@@ -796,7 +796,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.temporal_vfg_source = {
           .frontend = reinterpret_cast<uintptr_t>(frontend),
           .application_color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
-              reinterpret_cast<ID3D12Resource*>(color.handle))),
+              reinterpret_cast<IUnknown*>(color.handle))),
           .buffer_generation = application_identity.buffer_generation,
           .application_attempt = application_identity.application_attempt,
           .source_epoch = application_identity.buffer_generation,
@@ -1034,7 +1034,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.standalone_camera_token = 0;
       stream.standalone_camera_frames = {};
     }
-    capture_pre_effects = stream.temporal_fg_owner && stream.temporal_source_new
+    capture_pre_effects = stream.temporal_fg_owner && !vfg_window && stream.temporal_source_new
                           && api == reshade::api::device_api::d3d11
                           && !stream.temporal_delivery.HasGuides(stream.temporal_epoch, sequence);
     if (capture_pre_effects && full_dx11_pre_effects_event && !stream.temporal_source_pending
@@ -1143,12 +1143,13 @@ inline void OnHostGuiOverlay(reshade::api::effect_runtime* runtime) {
          }, .context = module.get(), .lifetime = module}, queue_tracking_active.load(std::memory_order_acquire));
     return;
   }
-  if (api != reshade::api::device_api::d3d11 || !EffectiveIndependentFgEnabled()
+  if (api != reshade::api::device_api::d3d11
       || module->owns_frontend11 == nullptr || !module->owns_frontend11(frontend)) return;
   uint32_t installed_engine = UINT32_MAX;
   UINT size = sizeof(installed_engine);
   if (FAILED(frontend->GetPrivateData(kIndependentFrontendEngine, &size, &installed_engine))
-      || size != sizeof(installed_engine) || installed_engine > 1) return;
+      || size != sizeof(installed_engine) || installed_engine > kNvidiaVfgEngine
+      || !IndependentFgEnabledForEngine(installed_engine)) return;
   auto color_space = reshade::api::color_space::unknown;
   {
     RuntimeTryLock lock(runtime_mutex);
@@ -1751,14 +1752,20 @@ inline bool PrepareIndependentWindow(
   auto& stream = entry->second;
   stream.prepared_fg_motion = {};
   if (stream.temporal_fg_ui.installed_engine == ui::independent_fg_panel::Engine::NVIDIA_VFG) {
-    if (source_frame == nullptr || !IndependentFgEnabledForEngine(kNvidiaVfgEngine)
+    if (prepare_receipt != nullptr) prepare_receipt->pre_effects_not_read = true;
+    if (!IndependentFgEnabledForEngine(kNvidiaVfgEngine)
         || OtherFgOwnsTemporalOutput(stream.application_output)) return false;
     auto source = stream.temporal_vfg_source;
-    source.complete_scene = source_frame->closed_color != nullptr && source_frame->producer_fence != nullptr
-        && source_frame->producer_value != 0 && source_frame->producer_fence->GetCompletedValue() != UINT64_MAX;
-    if (!source.Matches(reinterpret_cast<uintptr_t>(source_frame->application),
-          reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(source_frame->application_color)),
-          source_frame->buffer_generation, source_frame->application_attempt, source.source_epoch, source.source_sequence)) return false;
+    const auto matches_closed_color = [&](const auto& candidate, const ID3D12Resource* closed_color) {
+      source.complete_scene = closed_color != nullptr && candidate.producer_fence != nullptr
+          && candidate.producer_value != 0 && candidate.producer_fence->GetCompletedValue() != UINT64_MAX;
+      return source.Matches(reinterpret_cast<uintptr_t>(candidate.application),
+          reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(candidate.application_color)),
+          candidate.buffer_generation, candidate.application_attempt, source.source_epoch, source.source_sequence);
+    };
+    const bool matches = (source_frame != nullptr ? matches_closed_color(*source_frame, source_frame->closed_color)
+        : bridge_frame != nullptr && matches_closed_color(*bridge_frame, bridge_frame->shared_color));
+    if (!matches) return false;
     frame->color_version = source.application_attempt;
     frame->source_time_ns = stream.application_time_ns;
     frame->frame_time_ms = stream.application_interval_ms;
@@ -3122,11 +3129,17 @@ inline HRESULT CreateIndependentDxgi(
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
     const bool dx12 = SUCCEEDED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&queue)));
     auto create_frontend12 = module->create_frontend12;
+    CreateConfiguredFrontendWithReceiptDx11Fn create_vfg_frontend11 = nullptr;
     if (use_vfg) {
-      if (!dx12) return decline(Startup::UNSUPPORTED);
-      create_frontend12 = reinterpret_cast<temporal_dxgi::CreateFrontendDx12Fn>(
-          GetProcAddress(module->image, temporal_dxgi::CREATE_NVIDIA_VFG_FRONTEND_DX12));
-      if (create_frontend12 == nullptr) return decline(Startup::MISSING_COMPONENTS);
+      if (dx12) {
+        create_frontend12 = reinterpret_cast<temporal_dxgi::CreateFrontendDx12Fn>(
+            GetProcAddress(module->image, temporal_dxgi::CREATE_NVIDIA_VFG_FRONTEND_DX12));
+        if (create_frontend12 == nullptr) return decline(Startup::MISSING_COMPONENTS);
+      } else {
+        create_vfg_frontend11 = reinterpret_cast<CreateConfiguredFrontendWithReceiptDx11Fn>(
+            GetProcAddress(module->image, "NexusTemporalCreateNvidiaVfgFrontendDx11"));
+        if (create_vfg_frontend11 == nullptr) return decline(Startup::MISSING_COMPONENTS);
+      }
       if (fg::xefg::HasExternalReceiver(request->window)) return decline(Startup::EXTERNAL_PENDING);
       constexpr wchar_t path_variable[] = L"NR_NEXUS_VFG_SDK_DIR";
       if (const auto size = GetEnvironmentVariableW(path_variable, nullptr, 0); size != 0) {
@@ -3182,7 +3195,7 @@ inline HRESULT CreateIndependentDxgi(
           }, .submitted = AfterIndependentWindowFrame<temporal_dxgi::Dx12SourceFrame>, .context = &temporal_callbacks_active}};
       result = create_frontend12(&create, &owner, output);
     } else {
-      if (module->create_frontend11 == nullptr || (use_xefg && module->create_configured_frontend11 == nullptr)) {
+      if (!use_vfg && (module->create_frontend11 == nullptr || (use_xefg && module->create_configured_frontend11 == nullptr))) {
         return decline(Startup::MISSING_COMPONENTS);
       }
       if (use_xefg && fg::xefg::HasExternalReceiver(request->window)) {
@@ -3219,7 +3232,9 @@ inline HRESULT CreateIndependentDxgi(
           return CreateStandaloneXeFG(window, configured, chain, StandaloneXeFGHandoff::DX11_LEGACY, copy_order);
         };
       }
-      if (use_xefg && module->create_configured_frontend_with_receipt11 != nullptr) {
+      if (use_vfg) {
+        result = create_vfg_frontend11(&create, &dx11_functions, &PrepareIndependentDx11Frame, &owner, output);
+      } else if (use_xefg && module->create_configured_frontend_with_receipt11 != nullptr) {
         result = module->create_configured_frontend_with_receipt11(&create, &dx11_functions, &PrepareIndependentDx11Frame,
                                                                    &owner, output);
       } else if (use_xefg) {

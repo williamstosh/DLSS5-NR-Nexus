@@ -860,16 +860,18 @@ class FrontendDx12 final : public IDXGISwapChain4 {
                     && parameters->pScrollOffset->x == pending_scroll_offset.x
                     && parameters->pScrollOffset->y == pending_scroll_offset.y));
       const auto changed_flags = flags ^ pending_flags;
-      // The VFG owner retains the closed B across callback changes. A retry
-      // can switch from polling to blocking without closing that source again.
+      // A VFG retry can change its wait and sync options while reusing the
+      // same closed B, even if the host's callback registration has changed.
       const bool same_present = nvidia_vfg_output
           ? (changed_flags & ~DXGI_PRESENT_DO_NOT_WAIT) == 0
           : changed_flags == 0 && same_callbacks;
-      if (sync != pending_sync || !same_present || application_index != pending_buffer_index || !same_regions) {
+      const bool same_source = same_present && same_regions && (nvidia_vfg_output || sync == pending_sync);
+      if (!same_source || application_index != pending_buffer_index) {
         functions.disable(window_owner);
         ClearPending();
         consume_attempt = true;
       } else if (nvidia_vfg_output) {
+        pending_sync = sync;
         pending_flags = flags;
       }
     }
