@@ -13518,16 +13518,24 @@ struct EditReuseFgEnvironment {
   uint64_t generation = 0;
 };
 
+// Caller holds runtime_mutex. Registration permits a DEV readback request;
+// only the actual typed SDK call, return and GPU receipt establish consumption.
+inline EditReuseFgEnvironment ReadNativeFgConsumerRegistrationLocked() {
+  if (fg::xefg::Enabled()) return {.reason = "xefg_route_selected"};
+  uintptr_t native_context = 0;
+  for (const auto& [handle, feature] : created_feature_ids) {
+    if (handle == nullptr || feature != NVSDK_NGX_Feature_FrameGeneration) continue;
+    if (native_context != 0) return {.reason = "multiple_native_fg_handles"};
+    native_context = reinterpret_cast<uintptr_t>(handle);
+  }
+  if (native_context == 0) return {.reason = "native_fg_handle_unobserved"};
+  return {.available = true, .reason = "native_fg_consumer_registered", .provider = 1,
+      .context = native_context, .generation = edit_reuse_native_fg_generation.load(std::memory_order_acquire)};
+}
+
 // Caller holds runtime_mutex. This metadata is never an SR-to-FG input mapping or an Off receipt.
 inline EditReuseFgEnvironment ReadEditReuseFgEnvironmentLocked() {
   EditReuseFgEnvironment environment;
-  uintptr_t native_context = 0;
-  uint32_t native_contexts = 0;
-  for (const auto& [handle, feature] : created_feature_ids) {
-    if (feature != NVSDK_NGX_Feature_FrameGeneration) continue;
-    native_context = reinterpret_cast<uintptr_t>(handle);
-    ++native_contexts;
-  }
   const bool native_on = native_fg_declaration.load() == NativeFgDeclaration::kOn && !native_fg_public_off.load();
   const auto xefg = fg::xefg::QueryEnabledContext();
   // OptiScaler can expose DLSSG input while XeFG owns output; that is one XeFG environment.
@@ -13538,11 +13546,11 @@ inline EditReuseFgEnvironment ReadEditReuseFgEnvironmentLocked() {
     environment.reason = xefg.reason;
   } else if (!native_on) {
     environment.reason = "fg_on_unobserved";
-  } else if (native_contexts != 1 || native_context == 0) {
-    environment.reason = (native_contexts == 0 ? "native_fg_handle_unobserved" : "multiple_native_fg_handles");
   } else {
-    environment = {.available = true, .reason = "native_fg_on_environment", .provider = 1,
-        .context = native_context, .generation = edit_reuse_native_fg_generation.load(std::memory_order_acquire)};
+    environment = ReadNativeFgConsumerRegistrationLocked();
+    if (environment.available) {
+      environment.reason = "native_fg_on_environment";
+    }
   }
   return environment;
 }
@@ -19434,8 +19442,8 @@ inline bool RecordInline(
       if (fg_output_marker_window.enabled && !fg_output_marker_window.stopped
           && (spatial_marker || reuse_marker) && !adaptive.preparing
           && executed + 1 == static_cast<int32_t>(requested_stack) && !NVSDK_NGX_FAILED(stack_failure)) {
-        const auto marker_environment = (spatial_marker || edit_reuse_xefg_route
-            ? ReadEditReuseFgEnvironmentLocked() : edit_fg_environment);
+        const auto marker_environment = (spatial_marker ? ReadNativeFgConsumerRegistrationLocked()
+            : (edit_reuse_xefg_route ? ReadEditReuseFgEnvironmentLocked() : edit_fg_environment));
         const auto marker_sequence = (spatial_marker ? feature.sr_sequence : edit_reuse_sequence);
         const bool route_ready = marker_environment.available
             && marker_environment.provider == (!spatial_marker && edit_reuse_xefg_route ? 2u : 1u);

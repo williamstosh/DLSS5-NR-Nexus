@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <vector>
 
@@ -37,7 +38,7 @@ inline int Run() {
     namespace control = runtime::dev_control;
     runtime::enabled = true;
     runtime::hook_point = runtime::kHookUpscaled;
-    runtime::native_fg_declaration = runtime::NativeFgDeclaration::kOn;
+    runtime::native_fg_declaration = runtime::NativeFgDeclaration::kUnknown;
     runtime::native_fg_public_off = false;
     runtime::edit_reuse_enabled = false;
     constexpr auto marker_fixture_handle = uintptr_t{0xF60011};
@@ -56,10 +57,31 @@ inline int Run() {
     Check(wrong_stack["ok"] == false && wrong_stack["reason"] == "marker_route_unavailable",
           "only the one-pass native route can arm the diagnostic");
     runtime::stack_passes = 1;
+    runtime::created_feature_ids.erase(fg);
+    const auto no_receiver = arm("foveated-marker-no-receiver");
+    Check(!no_receiver["ok"] && no_receiver["reason"] == "marker_route_unavailable",
+          "an unregistered native receiver cannot arm the marker");
+    runtime::created_feature_ids.emplace(fg, NVSDK_NGX_Feature_FrameGeneration);
+    constexpr auto other_fixture_handle = uintptr_t{0xF60012};
+    auto* const other = reinterpret_cast<const NVSDK_NGX_Handle*>(other_fixture_handle);
+    runtime::created_feature_ids.emplace(other, NVSDK_NGX_Feature_FrameGeneration);
+    const auto ambiguous = arm("foveated-marker-ambiguous-receiver");
+    Check(!ambiguous["ok"] && ambiguous["reason"] == "marker_route_unavailable",
+          "a choice between two registered native receivers cannot arm the marker");
+    runtime::created_feature_ids.erase(other);
+    Check(!runtime::ReadEditReuseFgEnvironmentLocked().available,
+          "a registered receiver does not invent the old global FG On declaration");
     const auto armed = arm("foveated-marker-arm");
     Check(armed["ok"] && armed["marker"]["mode"] == "foveated"
           && runtime::fg_output_marker_window.spatial_witness && !runtime::edit_reuse_enabled.load(),
-          "a native spatial run arms without x2 and returns the named witness");
+          "a native spatial run arms without x2 or the unrelated global declaration");
+    const auto capture = control::Execute({{"id", "foveated-native-consumer"}, {"op", "fg_consumer_capture"},
+        {"action", "arm"}, {"output_directory", std::filesystem::current_path().generic_string()},
+        {"capture_id", "foveated-native-consumer"}, {"roi", {{"x", 0}, {"y", 0}, {"width", 32}, {"height", 16}}}});
+    Check(capture["ok"] && capture["native_receiver"]["feature_handle"] == marker_fixture_handle
+              && capture["capture"]["status"] == "armed" && capture["capture"]["reason"] == "waiting_for_actual_fg_consumer",
+          "native capture names the registered feature while it awaits a real SDK call");
+    renodx::addons::dlss5::screenshot::AbortPending();
     const auto stopped = control::Execute({{"id", "foveated-marker-stop"}, {"op", "fg_output_marker"}, {"action", "stop"}});
     Check(stopped["ok"] && !runtime::fg_output_marker_window.enabled, "stop only the explicit witness");
     runtime::created_feature_ids.erase(fg);

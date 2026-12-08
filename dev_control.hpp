@@ -1148,15 +1148,15 @@ inline Json Execute(const Json& request) {
       response["reason"] = "configuration_busy";
       return finish();
     }
+    EditReuseFgEnvironment receiver;
     bool route_ready = false;
     {
       RuntimeTryLock lock(runtime_mutex);
       if (!lock.owns_lock()) {
         response["reason"] = "runtime_busy";
       } else {
-        const auto environment = ReadEditReuseFgEnvironmentLocked();
-        route_ready = enabled.load() && hook_point.load() == kHookUpscaled
-            && environment.available && environment.provider == 1;
+        receiver = ReadNativeFgConsumerRegistrationLocked();
+        route_ready = enabled.load() && hook_point.load() == kHookUpscaled && receiver.available;
         response["reason"] = "native_consumer_route_unavailable";
       }
     }
@@ -1172,6 +1172,10 @@ inline Json Execute(const Json& request) {
         response["ok"] = armed;
         response["status"] = (armed ? "armed" : "rejected");
         response["reason"] = reason;
+        if (armed) {
+          response["native_receiver"] = {{"feature_handle", receiver.context}, {"generation", receiver.generation},
+              {"evidence", "registered_native_feature_waiting_for_actual_consumer"}};
+        }
       } catch (...) {
         response["reason"] = "invalid_consumer_request";
       }
@@ -1200,7 +1204,7 @@ inline Json Execute(const Json& request) {
             ? (!nr_foveated_enabled.load() || edit_reuse_enabled.load()) : !edit_reuse_enabled.load())) {
           response["reason"] = (spatial ? "foveated_nr_not_running" : "nr_x2_not_running");
         } else {
-          const auto environment = ReadEditReuseFgEnvironmentLocked();
+          const auto environment = (spatial ? ReadNativeFgConsumerRegistrationLocked() : ReadEditReuseFgEnvironmentLocked());
           const bool native_upscaled = environment.provider == 1 && hook_point.load() == kHookUpscaled;
           const bool route = (spatial ? native_upscaled && stack_passes.load() == 1
               : ((native_upscaled && edit_reuse_fg_experiment.load())
