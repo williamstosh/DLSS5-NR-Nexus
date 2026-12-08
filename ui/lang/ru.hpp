@@ -107,7 +107,7 @@ inline constexpr Translation kRu[] = {
     {"High", "Высокий"},
     {"NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time.", "NVIDIA VFG использует последовательные цветные кадры. Перезапустите игру после первого включения."},
     {"NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB.", "NVIDIA VFG поддерживает DirectX 12 с SDR, HDR10 или scRGB."},
-    {"Install the standalone NVIDIA Maxine VFG runtime and restart the game.", "Установите отдельную среду выполнения NVIDIA Maxine VFG и перезапустите игру."},
+    {"Extract the full package with NVIDIA VFG and restart the game.", "Распакуйте полный пакет с NVIDIA VFG и перезапустите игру."},
     {"This device does not support NVIDIA VFG.", "Это устройство не поддерживает NVIDIA VFG."},
     {"NVIDIA VFG cannot use this color format.", "NVIDIA VFG не поддерживает цветовой формат этого окна."},
     {"NVIDIA VFG could not load the selected model.", "NVIDIA VFG не удалось загрузить выбранную модель."},

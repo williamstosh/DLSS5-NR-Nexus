@@ -107,7 +107,7 @@ inline constexpr Translation kJa[] = {
     {"High", "高"},
     {"NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time.", "NVIDIA VFG は連続するカラーフレームを使用します。初めて有効にした後はゲームを再起動してください。"},
     {"NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB.", "NVIDIA VFG は DirectX 12 の SDR、HDR10、scRGB に対応しています。"},
-    {"Install the standalone NVIDIA Maxine VFG runtime and restart the game.", "NVIDIA Maxine VFG の独立ランタイムをインストールし、ゲームを再起動してください。"},
+    {"Extract the full package with NVIDIA VFG and restart the game.", "NVIDIA VFG を含む完全版パッケージを展開し、ゲームを再起動してください。"},
     {"This device does not support NVIDIA VFG.", "このデバイスは NVIDIA VFG に対応していません。"},
     {"NVIDIA VFG cannot use this color format.", "このウィンドウのカラー形式は NVIDIA VFG に対応していません。"},
     {"NVIDIA VFG could not load the selected model.", "NVIDIA VFG で選択したモデルを読み込めませんでした。"},

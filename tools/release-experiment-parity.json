@@ -471,6 +471,7 @@
         ["dlssnr.hpp", "&& (engine == kNvidiaVfgEngine || TemporalGuideEstimationEnabled());"],
         ["temporal_window.hpp", "inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneVfgWindowFunctions"],
         ["temporal_window.hpp", ": use_vfg ? kStandaloneVfgWindowFunctions : module->window);"],
+        ["temporal_window.hpp", "library = module->assets / L\"nvidia-vfg\";"],
         ["temporal_window.hpp", "if (!source.Matches(reinterpret_cast<uintptr_t>(source_frame->application)"],
         ["temporal/standalone_vfg_window.hpp", "if (chain_->Present(sync > 0 ? 1u : 0u, generated_flags) != S_OK) break;"],
         ["temporal/standalone_vfg_window.hpp", "const auto result = chain_->Present(sync, flags);"]
@@ -1301,7 +1302,7 @@
     "AutoCheck": { "catalogs": ["ini"], "purpose": "Startup release checks in the independent RenoDX.DLSS5.Update section." },
     "DownloadDirectory": { "catalogs": ["ini"], "purpose": "Player-selected release ZIP directory, independent of image presets." },
     "NextAutoCheckUtc": { "catalogs": ["ini"], "purpose": "Persisted startup check cooldown in complete UTC Unix seconds." },
-    "NRIndependentVFGSdkDirectory": { "catalogs": ["ini"], "purpose": "Local installation path for the separately installed NVIDIA Maxine SDK." }
+    "NRIndependentVFGSdkDirectory": { "catalogs": ["ini"], "purpose": "Optional override of the bundled NVIDIA Maxine SDK root." }
   },
   "diagnosticCommands": {
     "status": "Snapshot readout.",

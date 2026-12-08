@@ -3111,6 +3111,9 @@ inline HRESULT CreateIndependentDxgi(
           library = std::filesystem::path(std::u8string(directory->begin(), directory->end()));
         }
       }
+      if (library.empty()) {
+        library = module->assets / L"nvidia-vfg";
+      }
     } else {
       // The Opti input uses its canonical basename; this owner uses the pinned signed image.
       library = module->assets / (use_xefg ? INDEPENDENT_XEFG_DX12_DLL : INDEPENDENT_FFX_DX12_DLL);

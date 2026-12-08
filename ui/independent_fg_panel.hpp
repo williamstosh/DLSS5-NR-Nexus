@@ -260,7 +260,7 @@ constexpr const char* RecoveryLabel(Availability availability) {
 
 constexpr const char* VfgFailureLabel(VfgFailure failure) {
   switch (failure) {
-    case VfgFailure::MISSING_RUNTIME: return "Install the standalone NVIDIA Maxine VFG runtime and restart the game.";
+    case VfgFailure::MISSING_RUNTIME: return "Extract the full package with NVIDIA VFG and restart the game.";
     case VfgFailure::UNSUPPORTED_DEVICE: return "This device does not support NVIDIA VFG.";
     case VfgFailure::UNSUPPORTED_COLOR: return "NVIDIA VFG cannot use this color format.";
     case VfgFailure::MODEL_LOAD_FAILED: return "NVIDIA VFG could not load the selected model.";

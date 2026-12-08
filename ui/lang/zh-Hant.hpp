@@ -109,7 +109,7 @@ inline constexpr Translation kZhHant[] = {
     {"High", "高"},
     {"NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time.", "NVIDIA VFG 使用相鄰的色彩影格。首次啟用後請重新啟動遊戲。"},
     {"NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB.", "NVIDIA VFG 支援 DirectX 12 的 SDR、HDR10 或 scRGB。"},
-    {"Install the standalone NVIDIA Maxine VFG runtime and restart the game.", "請另外安裝 NVIDIA Maxine VFG 執行階段，再重新啟動遊戲。"},
+    {"Extract the full package with NVIDIA VFG and restart the game.", "請解壓縮包含 NVIDIA VFG 的完整套件，再重新啟動遊戲。"},
     {"This device does not support NVIDIA VFG.", "此裝置不支援 NVIDIA VFG。"},
     {"NVIDIA VFG cannot use this color format.", "NVIDIA VFG 不支援目前視窗的色彩格式。"},
     {"NVIDIA VFG could not load the selected model.", "NVIDIA VFG 無法載入所選模型。"},

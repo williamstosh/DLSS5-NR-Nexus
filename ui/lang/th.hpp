@@ -107,7 +107,7 @@ inline constexpr Translation kTh[] = {
     {"High", "สูง"},
     {"NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time.", "NVIDIA VFG ใช้เฟรมสีที่ต่อเนื่องกัน โปรดเริ่มเกมใหม่หลังจากเปิดใช้งานครั้งแรก"},
     {"NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB.", "NVIDIA VFG รองรับ DirectX 12 ในโหมด SDR, HDR10 หรือ scRGB"},
-    {"Install the standalone NVIDIA Maxine VFG runtime and restart the game.", "ติดตั้งรันไทม์ NVIDIA Maxine VFG แยกต่างหากแล้วเริ่มเกมใหม่"},
+    {"Extract the full package with NVIDIA VFG and restart the game.", "แตกไฟล์แพ็กเกจฉบับเต็มที่มี NVIDIA VFG แล้วเริ่มเกมใหม่"},
     {"This device does not support NVIDIA VFG.", "อุปกรณ์นี้ไม่รองรับ NVIDIA VFG"},
     {"NVIDIA VFG cannot use this color format.", "NVIDIA VFG ไม่รองรับรูปแบบสีของหน้าต่างนี้"},
     {"NVIDIA VFG could not load the selected model.", "NVIDIA VFG ไม่สามารถโหลดโมเดลที่เลือกได้"},

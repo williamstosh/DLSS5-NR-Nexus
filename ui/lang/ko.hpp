@@ -107,7 +107,7 @@ inline constexpr Translation kKo[] = {
     {"High", "높음"},
     {"NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time.", "NVIDIA VFG는 연속된 컬러 프레임을 사용합니다. 처음 켠 후 게임을 다시 시작하세요."},
     {"NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB.", "NVIDIA VFG는 DirectX 12에서 SDR, HDR10 또는 scRGB를 지원합니다."},
-    {"Install the standalone NVIDIA Maxine VFG runtime and restart the game.", "별도의 NVIDIA Maxine VFG 런타임을 설치하고 게임을 다시 시작하세요."},
+    {"Extract the full package with NVIDIA VFG and restart the game.", "NVIDIA VFG가 포함된 전체 패키지의 압축을 풀고 게임을 다시 시작하세요."},
     {"This device does not support NVIDIA VFG.", "이 장치는 NVIDIA VFG를 지원하지 않습니다."},
     {"NVIDIA VFG cannot use this color format.", "NVIDIA VFG는 이 창의 색상 형식을 지원하지 않습니다."},
     {"NVIDIA VFG could not load the selected model.", "NVIDIA VFG가 선택한 모델을 불러오지 못했습니다."},

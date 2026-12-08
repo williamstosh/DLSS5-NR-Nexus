@@ -107,7 +107,7 @@ inline constexpr Translation kEs[] = {
     {"High", "Alto"},
     {"NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time.", "NVIDIA VFG usa fotogramas de color consecutivos. Reinicia el juego tras activarlo por primera vez."},
     {"NVIDIA VFG supports DirectX 12 with SDR, HDR10 or scRGB.", "NVIDIA VFG admite DirectX 12 con SDR, HDR10 o scRGB."},
-    {"Install the standalone NVIDIA Maxine VFG runtime and restart the game.", "Instala el entorno de ejecución independiente de NVIDIA Maxine VFG y reinicia el juego."},
+    {"Extract the full package with NVIDIA VFG and restart the game.", "Extrae el paquete completo con NVIDIA VFG y reinicia el juego."},
     {"This device does not support NVIDIA VFG.", "Este dispositivo no es compatible con NVIDIA VFG."},
     {"NVIDIA VFG cannot use this color format.", "NVIDIA VFG no admite el formato de color de esta ventana."},
     {"NVIDIA VFG could not load the selected model.", "NVIDIA VFG no pudo cargar el modelo seleccionado."},
