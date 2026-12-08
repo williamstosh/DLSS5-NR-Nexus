@@ -119,7 +119,7 @@ Smoke 必须每轮传 -Save 和当前存档文件名；游戏通过 ListSavedGam
 
 独立 FG 同窗口对照可用 `Client.set("NRIndependentFG", 0)` 关闭、`Client.set("NRIndependentFG", 1)` 开启，均调用正式的设置事务。先用开启配置启动一次，确认已建立所需窗口所有权；热切只改变生成请求，不将状态回执当成 FG 实际生成或显示。首次冷启动没有接管的窗口不会被事后热切替换。
 
-NVIDIA VFG 倍率可用 `Client.set("NRIndependentVFGMultiplier", 3)` 调整。该命令使用正式菜单的倍率设置，读取 `nvidia_vfg.multiplier`、模型及呈现代次确认实际生效。在已确认进档的公共 Steam runner 中，`-CaptureScript tools/game-test/vfg_capture.py -CaptureSeconds 80` 记录 3×、B-only、2×、4× 的同窗 ETL、设置回执和转镜输入。同步采样可由受保护部署配置提供 `vfg_capture.pixel_sampler` 和 `pixel_sampler_sha256`，并在 `runtime_sha256` 指定应映射的候选文件。ETL 关闭后用 [VFG 离线逐相时序](EVIDENCE.md#nvidia-vfg-原窗离线逐相时序) 关联物理接纳和显示。
+NVIDIA VFG 倍率可用 `Client.set("NRIndependentVFGMultiplier", 3)` 调整。该命令使用正式菜单的倍率设置，读取 `nvidia_vfg.multiplier`、模型及呈现代次确认实际生效。在已确认进档的公共 Steam runner 中，`-CaptureScript tools/game-test/vfg_capture.py -CaptureSeconds 80` 默认记录 3×、B-only、2×、4× 的同窗 ETL、设置回执和转镜输入。定向复验可在受保护部署配置的 `vfg_capture.multipliers` 中只指定所需顺序，例如 `[0, 2]`。同步采样可提供 `vfg_capture.pixel_sampler` 和 `pixel_sampler_sha256`，并在 `runtime_sha256` 指定应映射的候选文件。ETL 关闭后用 [VFG 离线逐相时序](EVIDENCE.md#nvidia-vfg-原窗离线逐相时序) 关联物理接纳和显示。
 
 空间取样对照用同一 DEV 接口提交 `set NRLookUpsample 2`（经典）和 `set NRFoveatedEnabled true|false`。
 `set NRFoveatedCenterSize 150` 可单独调大中心宽高（默认 100）；`NRFoveatedCenterX`、`NRFoveatedCenterY` 分别从画面左、上边缘计量（默认 56／43），`NRFoveatedTransitionWidth` 是过渡宽度占画面轴长的百分比（默认 11），三者按实际能放下的范围校验。`NRFoveatedOuterDensity` 为独立的相对外围密度（默认 100）。保持 `NRResolutionScale` 不变即可对照同一全局档。

@@ -175,6 +175,10 @@ def capture(run):
     deadline = time.monotonic() + remaining - 12
     target = read(out / "target.json")
     options = target.get("vfg_capture", {})
+    phases = options.get("multipliers", PHASES)
+    if not isinstance(phases, (list, tuple)) or not phases or not any(phases) or any(
+            type(phase) is not int or phase not in PHASES for phase in phases):
+        raise ValueError("VFG capture multipliers must include a supported generation mode")
     sampler = None
     if "pixel_sampler" in options:
         sampler = Path(options["pixel_sampler"]).resolve(strict=True)
@@ -191,11 +195,13 @@ def capture(run):
 
     check()
     rows = []
+    mapped = False
     with trace(out, owner) as receipt:
-        for multiplier in PHASES:
+        for multiplier in phases:
             changes, beginning = selected_phase(client, multiplier, check)
-            if not rows:
+            if multiplier and not mapped:
                 runner.dump(out / "vfg-mapped-modules.json", runtime_modules(owner, options.get("runtime_sha256", {})))
+                mapped = True
             time.sleep(.35)
             check()
             start = clock()
