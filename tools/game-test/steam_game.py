@@ -473,7 +473,7 @@ def main():
     context = normal_process.require_normal_context()
     if args.preflight:
         cfg = resolve_target(args)
-        cfg.update(filesystem_context=context)
+        cfg.update(filesystem_context=context, capture_outputs=runner.output_lifecycle.game_capture_layout())
         print(json.dumps(cfg, ensure_ascii=False, indent=2))
         return 0
     with runner.runner_lock():

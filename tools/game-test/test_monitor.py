@@ -524,6 +524,28 @@ class MonitorTests(unittest.TestCase):
         self.assertFalse(raw.exists())
         self.assertEqual(lifecycle._read(self.out)['recoveredFromOwnerPid'], 2**31 - 1)
 
+    def test_failed_unlink_is_retryable_after_the_exited_runner_releases_file(self):
+        lifecycle = self.runner.output_lifecycle
+        lifecycle.open_game_capture(self.runner.ROOT, self.out)
+        work = self.out / lifecycle.CAPTURE_WORK
+        work.mkdir()
+        raw = work / 'held.rgba'
+        raw.write_bytes(b'locked capture')
+        self.runner.dump(self.out / 'protected-files.json', [])
+        with mock.patch.object(Path, 'unlink', side_effect=PermissionError('locked')):
+            self.runner.finish_artifacts(self.out, dict(result='failed'), collectors_stopped=True,
+                                         game_exited=True, originals_restored=True)
+        state = lifecycle._read(self.out)
+        self.assertEqual(state['status'], 'Failed')
+        self.assertEqual(state['captureWorkCleanupStatus'], 'ReleasePending')
+        self.assertTrue(raw.exists())
+        state['ownerPid'] = 2**31 - 1
+        lifecycle._write(self.out, state)
+        outcome = self.cleanup_module().finish_recovered(self.out)
+        self.assertEqual(outcome, dict(status='Failed', work_cleanup='Released', cleanup_errors=[]))
+        self.assertFalse(raw.exists())
+        self.assertFalse(lifecycle._read(self.out)['disposables'])
+
     def test_external_capture_without_completion_keeps_its_transient_files(self):
         self.cfg['capture_hold_seconds'] = 10
         self.publish_owned = True

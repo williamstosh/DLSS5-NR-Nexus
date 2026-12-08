@@ -62,7 +62,7 @@ def finish_recovered(directory):
     lifecycle = runner.output_lifecycle
     directory, state = lifecycle._game_capture_state(directory)
     if state.get('status') in {'Passed', 'Failed'}:
-        return {'status': state['status'], 'already_finalized': True}
+        return dict(status=state['status'], **lifecycle.retry_game_capture_work(directory))
     guard = json.loads((directory / 'guard-complete.json').read_text(encoding='utf-8'))
     final = json.loads((directory / 'result.json').read_text(encoding='utf-8'))
     parent = runner.acceptance_capture_parent(directory)
@@ -81,7 +81,8 @@ def finish_recovered(directory):
     lifecycle.resume_game_capture(directory, **checks)
     runner.finish_artifacts(directory, final, **checks)
     result = lifecycle._read(directory)
-    return {'status': result['status'], 'cleanup_errors': result['cleanupErrors']}
+    return {'status': result['status'], 'work_cleanup': result.get('captureWorkCleanupStatus'),
+            'cleanup_errors': result['cleanupErrors']}
 
 
 def main():
@@ -100,7 +101,7 @@ def main():
         result = (finish_recovered(run) if args.finish_recovered
                   else runner.output_lifecycle.close_game_capture_review(run))
         print(json.dumps(dict(**result, receipt=str(run / 'artifact-lifecycle.json'))))
-        return 1 if result['status'] == 'ReleasePending' or result.get('cleanup_errors') else 0
+        return 1 if 'ReleasePending' in (result['status'], result.get('work_cleanup')) else 0
     with runner.runner_lock():
         if runner.process_inventory('witcher3.exe') or runner.process_inventory('CrashReporter.exe'):
             raise RuntimeError('Game or crash reporter is still running; preserve recovery files')

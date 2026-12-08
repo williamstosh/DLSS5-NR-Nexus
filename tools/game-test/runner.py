@@ -1677,7 +1677,7 @@ def finish_artifacts(out, final, *, collectors_stopped, game_exited, originals_r
 def run_attempt(cfg, out):
     acceptance_parent = acceptance_capture_parent(out)
     out = output_lifecycle.open_game_capture(ROOT, out, outer_owner=acceptance_parent[1] if acceptance_parent else None)
-    dump(out / 'target.json', cfg)
+    dump(out / 'target.json', dict(cfg, capture_outputs=output_lifecycle.game_capture_layout()))
     source = out / 'source'
     source.mkdir()
     sources = []
@@ -2093,7 +2093,8 @@ def main():
         raise RuntimeError('An existing crash reporter blocks launch; preserve and dismiss it first')
     if args.preflight:
         cfg['ocr_executable'] = None
-        print(json.dumps(cfg, ensure_ascii=False, indent=2))
+        print(json.dumps(dict(cfg, capture_outputs=output_lifecycle.game_capture_layout()),
+                         ensure_ascii=False, indent=2))
         return 0
     cfg['ocr_executable'] = None if args.manual_ime_session else prepare_ocr(cfg, output_root)
     out = output_root / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + os.urandom(3).hex())

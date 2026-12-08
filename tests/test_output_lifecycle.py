@@ -100,9 +100,13 @@ class OutputLifecycleTests(unittest.TestCase):
             review.mkdir()
             (work / 'repeat.bin').write_bytes(b'derived copy')
             (review / 'raw.etl').write_bytes(b'original')
+            legacy_named = run / 'source-capture.bin'
+            legacy_named.write_bytes(b'raw')
             (run / 'fixed-sample.etl').write_bytes(b'necessary evidence')
+            self.assertEqual(output_lifecycle.require_open_game_capture(run), run)
+            output_lifecycle.register_disposable(run, [legacy_named, review / 'raw.etl'])
             output_lifecycle.finish_game_capture(run, 'Passed', collectors_stopped=True, game_exited=True,
-                                                originals_restored=True)
+                                                originals_restored=True, review_only=[legacy_named])
             self.assertFalse((work / 'repeat.bin').exists())
             self.assertTrue((review / 'raw.etl').exists())
             self.assertEqual(output_lifecycle._read(run)['captureReviewStatus'], 'AwaitingReview')
@@ -112,9 +116,10 @@ class OutputLifecycleTests(unittest.TestCase):
             state['ownerPid'] = 2**31 - 1
             output_lifecycle._write(run, state)
             self.assertEqual(output_lifecycle.close_game_capture_review(run),
-                             {'status': 'Released', 'releasedFiles': 1, 'releasedBytes': 8, 'errors': []})
+                             {'status': 'Released', 'releasedFiles': 2, 'releasedBytes': 11, 'errors': []})
             self.assertEqual(output_lifecycle.close_game_capture_review(run)['releasedFiles'], 0)
             self.assertFalse((review / 'raw.etl').exists())
+            self.assertFalse(legacy_named.exists())
             self.assertTrue((run / 'fixed-sample.etl').exists())
 
     def test_review_closure_preserves_unverified_data_and_can_retry_failed_unlink(self):

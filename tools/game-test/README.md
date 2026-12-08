@@ -390,9 +390,9 @@ XeFG 和 FSR FG；保持 HDR／分辨率。退出后完整恢复，日志须另�
 
 实机采集优先走公共 runner。启动前登记本轮输出，沿用采集器既有的启动条件；正常收尾与剩余磁盘空间无关。
 
-采集脚本把派生预览、解码副本和重复写出的临时帧等中间件写入 runner 传入的 `<本轮目录>/capture-work/`；回执、归约结果及复核仍需的原始采集和必要样本放在该目录外。自动脚本及其子采集器和后处理结束，游戏退出，原件恢复核验完成后，runner 自动清理 `capture-work/`、导航截图与已恢复的冗余备份，并在 `artifact-lifecycle.json` 记录释放清单及错误。配置副本与故障样本保留。中断或缺少上述任一凭据时保留本轮目录，Python 与 PowerShell 的容量维护都不会代清。对于 FG 验收，子运行放在本轮 wrapper 的 `game-runs/`；内层只写自己的收尾凭据，外层核实真实安装／INI 已恢复后才触发释放。控制器异常退出但上述凭据随后齐备时，用 `cleanup_artifacts.py --root <准确运行目录> --finish-recovered` 续完同一轮；不依赖历史迁移。
+采集脚本把派生预览、解码副本和重复写出的临时帧等中间件写入 runner 传入的 `<本轮目录>/capture-work/`；回执、归约结果及复核仍需的原始采集和必要样本放在该目录外。自动脚本及其子采集器和后处理结束，游戏退出，原件恢复核验完成后，runner 自动清理 `capture-work/`、导航截图与已恢复的冗余备份，并在 `artifact-lifecycle.json` 记录释放清单及错误。配置副本与故障样本保留。中断或缺少上述任一凭据时保留本轮目录，Python 与 PowerShell 的容量维护都不会代清。对于 FG 验收，子运行放在本轮 wrapper 的 `game-runs/`；内层只写自己的收尾凭据，外层核实真实安装／INI 已恢复后才触发释放。控制器异常退出但上述凭据随后齐备时，用 `cleanup_artifacts.py --root <准确运行目录> --finish-recovered` 续完同一轮；不依赖历史迁移。文件锁等释放错误单独记为 `captureWorkCleanupStatus=ReleasePending`，解除后可用同一命令重试，测试结论保持不变。
 
-确需专用游戏控制器时，从 `tools/offline/output_lifecycle.py` 复用 `open_game_capture(repo, run_dir)`；先登记再备份或启动，按 `CAPTURE_WORK` 放中间件。归约／预览消费者完成后，同一控制器凭真实停采、游戏退出和原件恢复结果调用 `finish_game_capture(run_dir, outcome, collectors_stopped=..., game_exited=..., originals_restored=...)`。目录外的本轮冗余文件须逐项传入 `disposables`；需保留的样本用 `retained` 或放在工作目录外。不要把唯一可复核证据放进 `capture-work/`。
+确需专用游戏控制器时，从 `tools/offline/output_lifecycle.py` 复用 `open_game_capture(repo, run_dir)`；先登记再备份或启动，按 `CAPTURE_WORK` 放中间件。归约／预览消费者完成后，同一控制器凭真实停采、游戏退出和原件恢复结果调用 `finish_game_capture(run_dir, outcome, collectors_stopped=..., game_exited=..., originals_restored=...)`。目录外的本轮冗余文件须逐项传入 `disposables`；需保留的样本用 `retained` 或放在工作目录外。不要把唯一可复核证据放进 `capture-work/`。已有采集器若必须沿用由归约程序读取的文件名，可按文件用 `review_only` 登记；新采集直接使用上述两个目录。支持入口的预检在 `capture_outputs` 显示共同布局，旁路独立脚本须先登记本轮并接回恢复，不能靠容量维护接管。
 
 用于复核、结案后无需继续保留的原始采集写入本轮的 `capture-review/`，仍有长期价值的原件和样本另留在该目录外。实机收尾将此批记录为 `AwaitingReview`。复核结论确认后，原实施者在结案时执行以下命令；同一个结案动作释放该批暂留原件并更新原回执。失败记录为 `ReleasePending`，未完成恢复的运行拒绝结案。
 
