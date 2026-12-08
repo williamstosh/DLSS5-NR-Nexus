@@ -3931,11 +3931,6 @@ inline SkinSteering SentSkinSteering(float structure, float skin, bool auto_mask
   if (!auto_mask || !skin_independent.load()) return {structure, skin};
   return {(std::min)(structure, 1.f), skin < 0.f ? 1.f : skin};
 }
-inline bool UsesEstimatedLookMotion(std::optional<temporal_backend::MotionSourceDx12> bound_motion) {
-  using Motion = temporal_backend::MotionSourceDx12;
-  return bound_motion == Motion::AMD_ESTIMATED || bound_motion == Motion::NV_ESTIMATED;
-}
-
 // The look values one chain shapes with, read once so every pass of a frame
 // sees the same ones while the overlay may be changing them.  With Shape
 // result off every gain is the identity, and Upsampling still applies: it
@@ -3945,7 +3940,7 @@ inline bool UsesEstimatedLookMotion(std::optional<temporal_backend::MotionSource
 // Temporal stabilization is independent of the spatial gain switch. Resolve
 // each pass's inherited settings in its actual pre/post-upscaling stage.
 inline look::Settings LookSettingsSnapshot(bool post_sr, bool bypass = false, uint32_t pass = 0,
-                                           bool observe_input_mode = true, bool estimated_motion_bound = false) {
+                                           bool observe_input_mode = true) {
   look::Settings settings{.upsample = look_upsample.load()};
   // Upsampling modes 0-2 differ only after the model; the area input (3)
   // changes what the model is fed, so only crossing that boundary restarts
@@ -3987,7 +3982,7 @@ inline look::Settings LookSettingsSnapshot(bool post_sr, bool bypass = false, ui
   if (post_sr || before_allowed) {
     const auto choice = static_cast<look::AccumulationMode>(
         independent ? pass_look_result[pass - 1].accumulation_mode.load() : look_accumulation_mode.load());
-    settings.accumulation = look::ResolveAccumulationMode(choice, estimated_motion_bound);
+    settings.accumulation = look::ResolveAccumulationMode(choice);
   }
   settings.accumulation_ms = independent ? pass_look_result[pass - 1].accumulation_ms.load() : look_accumulation_ms.load();
   return settings;
@@ -3995,13 +3990,13 @@ inline look::Settings LookSettingsSnapshot(bool post_sr, bool bypass = false, ui
 // The default path reads the shared controls once, then copies the immutable
 // snapshot. Independent settings are sampled before any pass is recorded.
 inline std::array<look::Settings, kMaxNrPasses> LookSettingsSnapshots(
-    bool post_sr, bool bypass = false, uint32_t pass_offset = 0, bool estimated_motion_bound = false) {
+    bool post_sr, bool bypass = false, uint32_t pass_offset = 0) {
   std::array<look::Settings, kMaxNrPasses> settings;
-  settings[0] = LookSettingsSnapshot(post_sr, bypass, 0, true, estimated_motion_bound);
+  settings[0] = LookSettingsSnapshot(post_sr, bypass);
   for (uint32_t pass = 1; pass < kMaxNrPasses; ++pass) {
     settings[pass] = pass_look_result[pass - 1].follow.load()
                          ? settings[0]
-                         : LookSettingsSnapshot(post_sr, bypass, pass, true, estimated_motion_bound);
+                         : LookSettingsSnapshot(post_sr, bypass, pass);
     // Working resolution and transport remain common to the entire chain.
     settings[pass].upsample = settings[0].upsample;
   }
@@ -17766,12 +17761,11 @@ inline bool RecordInline(
   const bool control_mask_pipeline_ok = !control_mask_eligible
       || EnsureControlMaskPipeline(device);
   // The NR look stage (look_stage.hpp): this chain's look values and the
-  // surfaces they need, fixed before the workset is sized. Present reports
-  // which motion the model actually consumes, not the configured estimator.
+  // surfaces they need, fixed before the workset is sized. Guide provenance
+  // and validity are checked before any history use in DescribeLookSource.
   LookChain look_chain{
       .settings = (fixed_edit_look.has_value() ? *fixed_edit_look : LookSettingsSnapshots(
-          true, present != nullptr && present->diagnostic.bypass_host_look, group.begin,
-          present != nullptr && UsesEstimatedLookMotion(present->nr_motion_source))),
+          true, present != nullptr && present->diagnostic.bypass_host_look, group.begin)),
       .motion_scale = {current.motion_scale_x, current.motion_scale_y},
   };
   if (edit_reuse_low_grid) look_chain.settings[0] = *inline_look;
@@ -35006,7 +35000,7 @@ inline constexpr const char* kLookAccumulationModes[] = {
     "Off", "Optical flow accumulation", "Optical flow accumulation+", "Auto"};
 inline constexpr const char* kLookAccumulationTips[] = {
     "Off", "Optical flow accumulation", "Optical flow accumulation+",
-    "Use regular accumulation with game motion; turn it off with estimated optical flow."};
+    "Use regular accumulation with valid game motion or ready estimated optical flow. Skip history when neither matches the frame."};
 
 inline void DrawLookAccumulationStatus(const ui::PanelText& text, uint32_t pass) {
   const auto status = look::ReadAcceptedStatus(pass, configuration_generation.load(std::memory_order_relaxed), SteadyNowNs());

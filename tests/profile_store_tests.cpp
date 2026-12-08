@@ -129,7 +129,7 @@ void CheckEditAccumulationMigration(const fs::path& root, const Json& current_de
   for (std::size_t index = 0; index < 3; ++index) {
     const auto recipe = profiles::Resolve(index, empty.slots[index], defaults, Validate);
     for (const auto& keys : look::kAccumulationKeys) {
-      Check(recipe.at(keys.mode) == 1u, "Official recipes use ordinary accumulation by default on each Pass");
+      Check(recipe.at(keys.mode) == 3u, "Official recipes default to Auto on each pass");
     }
   }
 
@@ -180,13 +180,13 @@ void CheckEditAccumulationMigration(const fs::path& root, const Json& current_de
   Check(resolved["NRPass4EditAccumulationMode"] == 0u && resolved["NRPass4LookFollowPass1"] == true
             && loaded.slots[0].snapshot == resolved,
         "Dormant Pass 4 temporal choice survives inheritance and full template recomputation");
-  Check(loaded.slots[1].snapshot["NREditAccumulationMode"] == 1u
+  Check(loaded.slots[1].snapshot["NREditAccumulationMode"] == 3u
             && !loaded.slots[1].overrides.contains("NREditAccumulationMode")
             && loaded.slots[1].snapshot["NREditAccumulationMs"] == 103.f
             && loaded.slots[1].overrides["NREditAccumulationMs"] == 103.f
             && loaded.slots[1].snapshot["NRPass2EditAccumulationMode"] == 3u
-            && loaded.slots[1].overrides["NRPass2EditAccumulationMode"] == 3u,
-        "A sparse official template preserves explicit Auto but adopts ordinary for an absent choice");
+            && !loaded.slots[1].overrides.contains("NRPass2EditAccumulationMode"),
+        "A sparse official template resolves missing and legacy Auto choices to Auto while preserving the response");
   Check(loaded.slots[3].snapshot["NREditAccumulationMode"] == 1u
             && loaded.slots[3].snapshot["NREditAccumulationMs"] == 116.f
             && loaded.slots[3].snapshot["NREditAccumulationPreSR"] == true

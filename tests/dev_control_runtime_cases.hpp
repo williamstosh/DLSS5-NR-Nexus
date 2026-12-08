@@ -1272,8 +1272,7 @@
     for (const int mode : {0, 1, 2, 3}) {
       const auto receipt = set("NREditAccumulationMode", mode);
       check(receipt["ok"] && receipt["state"]["settings"]["NREditAccumulationMode"] == mode
-              && static_cast<int>(runtime::LookSettingsSnapshot(true, false, 0, false).accumulation) == (mode == 3 ? 1 : mode)
-              && static_cast<int>(runtime::LookSettingsSnapshot(true, false, 0, false, true).accumulation) == (mode == 3 ? 0 : mode),
+              && static_cast<int>(runtime::LookSettingsSnapshot(true, false, 0, false).accumulation) == (mode == 3 ? 1 : mode),
           "DEV stores explicit modes and Auto without confusing them with per-frame effective modes");
     }
     check(!set("NREditAccumulationMode", 4)["ok"].get<bool>()

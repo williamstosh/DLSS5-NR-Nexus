@@ -131,7 +131,7 @@ int main() {
       "NR temporal stabilization",
       "Optical flow accumulation",
       "Optical flow accumulation+",
-      "Use regular accumulation with game motion; turn it off with estimated optical flow.",
+      "Use regular accumulation with valid game motion or ready estimated optical flow. Skip history when neither matches the frame.",
       "Response time",
       "Also before upscaling",
       "Smooths the changes made by NR using frame-matched motion. Areas without a trusted match use this frame's result.",

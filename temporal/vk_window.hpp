@@ -543,8 +543,7 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
       .width = guides.extent.width, .height = guides.extent.height, .depth = mask_depth,
       .depth_frame = mask_depth_frame, .accepted_depth_frame = window->control_mask_depth_frame,
       .look_source = look_source, .look_queue = source.queue, .look_motion = guides.motion,
-      .look_origin = look_origin, .look_delivery = &look_delivery},
-      (guides_submitted && (guide_mask & 1u) != 0 ? std::optional{estimated_source} : std::nullopt), &evaluated_model);
+      .look_origin = look_origin, .look_delivery = &look_delivery}, &evaluated_model);
   if (result == NrDeclineReason::kCount) {
     const resource_usage write_back[]{resource_usage::copy_dest, resource_usage::copy_source};
     command->barrier(2, images, input, write_back);

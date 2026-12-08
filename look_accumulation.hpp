@@ -19,11 +19,11 @@ enum class AccumulationMode : uint32_t {
   AUTO = 3,  // Persisted choice; resolved before recording any Look work.
 };
 
-inline constexpr auto kAccumulationDefaultMode = AccumulationMode::OPTICAL_FLOW;
+inline constexpr auto kAccumulationDefaultMode = AccumulationMode::AUTO;
 
-constexpr AccumulationMode ResolveAccumulationMode(AccumulationMode choice, bool estimated_motion_bound) {
-  if (choice != AccumulationMode::AUTO) return choice;
-  return estimated_motion_bound ? AccumulationMode::OFF : AccumulationMode::OPTICAL_FLOW;
+constexpr AccumulationMode ResolveAccumulationMode(AccumulationMode choice) {
+  // Recording still requires usable motion proven for the current source frame.
+  return choice == AccumulationMode::AUTO ? AccumulationMode::OPTICAL_FLOW : choice;
 }
 
 #if defined(NR_NEXUS_CHAIN_EXIT_DEFAULT)

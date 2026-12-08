@@ -1710,23 +1710,21 @@ int main(int argc, char** argv) {
     if (test_case == "new" || test_case == "empty-section") {
       const auto after_sr = runtime::LookSettingsSnapshots(true);
       const auto before_sr = runtime::LookSettingsSnapshots(false);
-      Check(runtime::kLookResult[0].accumulation_mode.Get() == static_cast<float>(AccumulationMode::OPTICAL_FLOW)
+      Check(runtime::kLookResult[0].accumulation_mode.Get() == static_cast<float>(AccumulationMode::AUTO)
                 && after_sr[0].accumulation == AccumulationMode::OPTICAL_FLOW && after_sr[0].accumulation_ms == 80.f
                 && before_sr[0].accumulation == AccumulationMode::OFF
-                && runtime::LookSettingsSnapshots(true, false, 0, true)[0].accumulation == AccumulationMode::OPTICAL_FLOW
                 && !runtime::temporal_guide_estimation_enabled.load(),
-            "first install uses ordinary accumulation with either motion source without enabling guide estimation");
+            "first install defaults to Auto at 80 ms without enabling guide estimation or pre-SR");
     }
     if (test_case.starts_with("accumulation-")) {
       const auto check = [&] {
         const auto after_sr = runtime::LookSettingsSnapshots(true);
         const auto before_sr = runtime::LookSettingsSnapshots(false);
         if (test_case == "accumulation-existing-empty") {
-          Check(runtime::kLookResult[0].accumulation_mode.Get() == static_cast<float>(AccumulationMode::OPTICAL_FLOW)
+          Check(runtime::kLookResult[0].accumulation_mode.Get() == static_cast<float>(AccumulationMode::AUTO)
                     && after_sr[0].accumulation == AccumulationMode::OPTICAL_FLOW && after_sr[0].accumulation_ms == 103.f
-                    && before_sr[0].accumulation == AccumulationMode::OFF
-                    && runtime::LookSettingsSnapshots(true, false, 0, true)[0].accumulation == AccumulationMode::OPTICAL_FLOW,
-                "v8 without a stored choice adopts ordinary mode while keeping the 103 ms response");
+                    && before_sr[0].accumulation == AccumulationMode::OFF,
+                "v8 without a stored choice uses Auto while keeping the 103 ms response");
         } else if (test_case == "accumulation-only-legacy") {
           Check(after_sr[0].accumulation == AccumulationMode::OFF,
                 "a retired key alone is existing-install evidence and preserves the opt-out");
@@ -1734,9 +1732,8 @@ int main(int argc, char** argv) {
           Check(before_sr[0].accumulation == AccumulationMode::OFF
                     && after_sr[1].accumulation == AccumulationMode::OPTICAL_FLOW
                     && after_sr[1].accumulation_ms == 103.f && before_sr[1].accumulation == AccumulationMode::OFF
-                    && runtime::kLookResult[0].accumulation_mode.Get() == static_cast<float>(AccumulationMode::AUTO)
-                    && runtime::LookSettingsSnapshots(true, false, 0, true)[1].accumulation == AccumulationMode::OFF,
-                "the follower inherits explicit legacy Auto and still disables it for estimated motion");
+                    && runtime::kLookResult[0].accumulation_mode.Get() == static_cast<float>(AccumulationMode::AUTO),
+                "the follower keeps the explicit legacy Auto choice");
           Check(before_sr[2].accumulation == AccumulationMode::OPTICAL_FLOW && before_sr[2].accumulation_ms == 92.f,
                 "independent pass 3's active manual mode wins over legacy Detail Off");
           Check(before_sr[3].accumulation == AccumulationMode::OFF
@@ -1749,12 +1746,10 @@ int main(int argc, char** argv) {
           Check(after_sr[0].accumulation == AccumulationMode::OPTICAL_FLOW_PLUS && after_sr[0].accumulation_ms == 87.f
                     && before_sr[0].accumulation == AccumulationMode::OFF,
                 "explicit current fields independently take precedence over the legacy manual tuple");
-          const auto estimated = runtime::LookSettingsSnapshots(true, false, 0, true);
-          Check(estimated[0].accumulation == AccumulationMode::OPTICAL_FLOW_PLUS
-                    && after_sr[1].accumulation == AccumulationMode::OFF && estimated[1].accumulation == AccumulationMode::OFF
+          Check(after_sr[1].accumulation == AccumulationMode::OFF
                     && runtime::kLookResult[2].accumulation_mode.Get() == static_cast<float>(AccumulationMode::AUTO)
-                    && after_sr[2].accumulation == AccumulationMode::OPTICAL_FLOW && estimated[2].accumulation == AccumulationMode::OFF,
-                "saved Plus, Off and Auto retain their behavior and independent Pass settings");
+                    && after_sr[2].accumulation == AccumulationMode::OPTICAL_FLOW,
+                "saved Plus, Off and Auto remain distinct for independent passes");
         }
       };
       check();
@@ -1916,10 +1911,10 @@ int main(int argc, char** argv) {
       Check(Read("NRDebugBypassSdrRestore") == "0" && Read("NRDebugBypassHdrPedestal") == "0",
             "reset persists false restore bypass flags");
       Check(Read("ConfigVersion") == std::to_string(runtime::kConfigVersion), "reset preserves current schema");
-      Check(Read("NREditAccumulationMode") == "1" && Read("NRPass2EditAccumulationMode") == "1"
-                && runtime::LookSettingsSnapshots(true, false, 0, true)[0].accumulation == AccumulationMode::OPTICAL_FLOW
+      Check(Read("NREditAccumulationMode") == "3" && Read("NRPass2EditAccumulationMode") == "3"
+                && runtime::LookSettingsSnapshots(true)[0].accumulation == AccumulationMode::OPTICAL_FLOW
                 && !runtime::temporal_guide_estimation_enabled.load(),
-            "factory reset saves ordinary accumulation for both Passes without enabling the estimator");
+            "factory reset saves Auto for both passes without enabling the estimator");
       for (const auto& event : writes) {
         if (event.key == "ConfigVersion") Check(event.pair_present_at_global, "reset verifies restore defaults before stamp");
       }

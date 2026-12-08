@@ -324,9 +324,8 @@
   choose_stability("Auto");
   using AccumulationMode = renodx::addons::dlss5::look::AccumulationMode;
   check(runtime::kLookResult[1].accumulation_mode.Get() == 3.f
-            && runtime::LookSettingsSnapshots(true, false, 1, true)[0].accumulation == AccumulationMode::OFF
             && runtime::LookSettingsSnapshots(true, false, 1)[0].accumulation == AccumulationMode::OPTICAL_FLOW,
-        "the Auto UI writes the distinct choice that follows actual motion at execution");
+        "the Auto UI stores the distinct choice and requests ordinary accumulation");
 
   runtime::stack_passes = 2;
   runtime::ui_selected_pass = 0;
