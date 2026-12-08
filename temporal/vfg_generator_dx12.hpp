@@ -1,0 +1,758 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <windows.h>
+#include <winver.h>
+
+#include <d3d12.h>
+#include <wrl/client.h>
+
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include "vfg_generator_dx12_abi.hpp"
+
+namespace renodx::addons::dlss5::temporal_backend::vfg {
+
+inline constexpr uint32_t SLOT_COUNT = 3;
+
+enum class Status : uint8_t {
+  OK,
+  INVALID_ARGUMENT,
+  INPUT_NOT_READY,
+  SDK_NOT_INSTALLED,
+  SDK_LOAD_FAILED,
+  SDK_VERSION_MISMATCH,
+  ABI_UNAVAILABLE,
+  DEVICE_UNSUPPORTED,
+  DEVICE_REMOVED,
+  D3D12_FAILED,
+  CUDA_FAILED,
+  MODEL_LOAD_FAILED,
+  EVALUATION_FAILED,
+  OUTPUT_NOT_READY,
+  INVALID_STATE,
+};
+
+struct Error {
+  Status status = Status::OK;
+  const char* operation = nullptr;
+  int64_t native_code = 0;
+
+  [[nodiscard]] bool Ok() const noexcept { return status == Status::OK; }
+};
+
+struct CreateInfo {
+  ID3D12Device* device = nullptr;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  uint32_t model = 1;
+  // Absolute root of a trusted NVIDIA SDK or official nvidia-vfx installation.
+  std::filesystem::path sdk_root;
+};
+
+struct SlotView {
+  ID3D12Resource* resource = nullptr;
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+};
+
+struct PhaseResult {
+  Error error;
+  uint32_t output_slot = 0;
+  uint64_t ready_value = 0;
+
+  explicit operator bool() const noexcept { return error.Ok() && ready_value != 0; }
+};
+
+namespace internal {
+
+using Microsoft::WRL::ComPtr;
+
+inline constexpr uint64_t REMOVED_FENCE_VALUE = UINT64_MAX;
+inline constexpr DWORD SDK_LOAD_FLAGS = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+
+struct Module {
+  HMODULE handle = nullptr;
+
+  Module() = default;
+  Module(const Module&) = delete;
+  Module& operator=(const Module&) = delete;
+  ~Module() {
+    if (handle != nullptr) {
+      FreeLibrary(handle);
+    }
+  }
+};
+
+struct SharedHandle {
+  HANDLE handle = nullptr;
+
+  SharedHandle() = default;
+  SharedHandle(const SharedHandle&) = delete;
+  SharedHandle& operator=(const SharedHandle&) = delete;
+  ~SharedHandle() {
+    if (handle != nullptr) {
+      CloseHandle(handle);
+    }
+  }
+};
+
+// Maxine and its dependencies can resolve each other by basename. Reject a
+// competing installation before letting a game process bind this SDK.
+inline DWORD LoadExactModule(const std::filesystem::path& path, Module* module) {
+  const auto same_file = [&](HMODULE image) {
+    std::wstring loaded_path(32768, L'\0');
+    const auto length = GetModuleFileNameW(image, loaded_path.data(), static_cast<DWORD>(loaded_path.size()));
+    if (length == 0 || length == loaded_path.size()) return false;
+    loaded_path.resize(length);
+    std::error_code error;
+    return std::filesystem::equivalent(path, loaded_path, error);
+  };
+  Module existing;
+  if (GetModuleHandleExW(0, path.filename().c_str(), &existing.handle) && !same_file(existing.handle)) {
+    return ERROR_ALREADY_EXISTS;
+  }
+  module->handle = LoadLibraryExW(path.c_str(), nullptr, SDK_LOAD_FLAGS);
+  if (module->handle == nullptr) return GetLastError();
+  if (!same_file(module->handle)) return ERROR_ALREADY_EXISTS;
+  return ERROR_SUCCESS;
+}
+
+struct CurrentContext {
+  const CudaApi& api;
+  int status;
+
+  CurrentContext(const CudaApi& api, CudaContext context) : api(api), status(api.push_context(context)) {}
+  CurrentContext(const CurrentContext&) = delete;
+  CurrentContext& operator=(const CurrentContext&) = delete;
+  ~CurrentContext() {
+    if (status == 0) {
+      CudaContext popped = nullptr;
+      (void)api.pop_context(&popped);
+    }
+  }
+};
+
+struct Slot {
+  ComPtr<ID3D12Resource> buffer;
+  CudaMemory memory = nullptr;
+  CudaPointer pixels = 0;
+  Image image{};
+};
+
+struct Resources {
+  Module driver_module;
+  Module cudart_module;
+  Module ngx_module;
+  Module image_module;
+  Module core_module;
+  Module feature_module;
+  CudaApi cuda{};
+  VfxApi vfx{};
+  ComPtr<ID3D12Device> device;
+  ComPtr<ID3D12Fence> input_fence;
+  ComPtr<ID3D12Fence> output_fence;
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+  std::array<Slot, SLOT_COUNT> inputs{};
+  std::array<Slot, SLOT_COUNT> outputs{};
+  CudaContext context = nullptr;
+  CudaStream stream = nullptr;
+  CudaSemaphore input_semaphore = nullptr;
+  CudaSemaphore output_semaphore = nullptr;
+  Effect effect = nullptr;
+  bool stream_pending = false;
+
+  [[nodiscard]] Error Drain() noexcept {
+    if (!stream_pending) return {};
+    const int result = cuda.synchronize(stream);
+    if (result != 0) return {Status::CUDA_FAILED, "cuStreamSynchronize", result};
+    stream_pending = false;
+    return {};
+  }
+};
+
+}  // namespace internal
+
+// Create, bind, generate, retire and destroy on the same worker. Slot and
+// fence views can be shared with the window while it keeps the generation alive.
+class Generator {
+ public:
+  Generator(const Generator&) = delete;
+  Generator& operator=(const Generator&) = delete;
+  ~Generator() {
+    if (const auto error = Close(); !error.Ok()) {
+      // Failed context teardown leaves its imports and code live through process exit.
+      (void)resources_.release();
+    }
+  }
+
+  [[nodiscard]] static std::unique_ptr<Generator> Create(const CreateInfo& info, Error* error = nullptr) {
+    using namespace internal;
+    const auto fail = [&](Error failure) -> std::unique_ptr<Generator> {
+      if (error != nullptr) {
+        *error = failure;
+      }
+      return {};
+    };
+    if (error != nullptr) {
+      *error = {};
+    }
+    if (info.device == nullptr || info.width == 0 || info.height == 0
+        || info.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || info.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
+        || info.model > 2 || (info.format != DXGI_FORMAT_R8G8B8A8_UNORM && info.format != DXGI_FORMAT_B8G8R8A8_UNORM)) {
+      return fail({Status::INVALID_ARGUMENT, "CreateInfo"});
+    }
+    if (!info.sdk_root.is_absolute()) return fail({Status::SDK_NOT_INSTALLED, "SDK root"});
+    if (info.device->GetNodeCount() != 1) return fail({Status::DEVICE_UNSUPPORTED, "D3D12 node count"});
+    if (const HRESULT hr = info.device->GetDeviceRemovedReason(); FAILED(hr)) {
+      return fail({Status::DEVICE_REMOVED, "GetDeviceRemovedReason", hr});
+    }
+
+    auto generator = std::unique_ptr<Generator>(new Generator());
+    auto& resources = *generator->resources_;
+    resources.device = info.device;
+    const auto root = info.sdk_root.lexically_normal();
+    auto core_bin = root / L"bin";
+    auto feature_bin = root / L"features" / L"nvvfxvideoframegeneration" / L"bin";
+    std::error_code layout_error;
+    if (!std::filesystem::is_regular_file(core_bin / L"NVVideoEffects.dll", layout_error)) {
+      // NVIDIA's official nvidia-vfx wheel installs both parts in this directory.
+      core_bin = root / L"nvvfx" / L"libs";
+      feature_bin = core_bin;
+    }
+    const auto feature_path = feature_bin / L"nvVFXVideoFrameGeneration.dll";
+    for (const auto& path : {core_bin / L"NVVideoEffects.dll", core_bin / L"NVCVImage.dll", feature_path}) {
+      std::error_code file_error;
+      if (!std::filesystem::is_regular_file(path, file_error)) {
+        return fail({Status::SDK_NOT_INSTALLED, "Maxine Core or VFG feature", file_error.value()});
+      }
+    }
+
+    Error bind_error{};
+    const auto bind = [&]<typename Function>(HMODULE module, const char* symbol, Function* function) {
+      const auto address = GetProcAddress(module, symbol);
+      if (address == nullptr) {
+        bind_error = {Status::ABI_UNAVAILABLE, symbol, GetLastError()};
+        return false;
+      }
+      static_assert(sizeof(Function) == sizeof(address));
+      *function = std::bit_cast<Function>(address);
+      return true;
+    };
+
+    {
+      Module version_module;
+      version_module.handle = LoadLibraryExW(L"version.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+      if (version_module.handle == nullptr) return fail({Status::SDK_LOAD_FAILED, "version.dll", GetLastError()});
+      decltype(&GetFileVersionInfoSizeW) version_size = nullptr;
+      decltype(&GetFileVersionInfoW) read_version = nullptr;
+      decltype(&VerQueryValueW) query_version = nullptr;
+      if (!bind(version_module.handle, "GetFileVersionInfoSizeW", &version_size)
+          || !bind(version_module.handle, "GetFileVersionInfoW", &read_version)
+          || !bind(version_module.handle, "VerQueryValueW", &query_version)) {
+        return fail(bind_error);
+      }
+      DWORD ignored_handle = 0;
+      const DWORD size = version_size(feature_path.c_str(), &ignored_handle);
+      // The signed feature in the official 1.3.0.0 wheel has no PE version
+      // resource. Core reports its exact ABI version through NvVFX_GetVersion.
+      if (size != 0) {
+        std::vector<std::byte> version(size);
+        if (!read_version(feature_path.c_str(), 0, size, version.data())) {
+          return fail({Status::SDK_VERSION_MISMATCH, "VFG feature FileVersion", GetLastError()});
+        }
+        void* fixed_info = nullptr;
+        UINT fixed_size = 0;
+        if (!query_version(version.data(), L"\\", &fixed_info, &fixed_size)
+            || fixed_info == nullptr || fixed_size < sizeof(VS_FIXEDFILEINFO)) {
+          return fail({Status::SDK_VERSION_MISMATCH, "VFG feature FileVersion"});
+        }
+        const auto& fixed = *static_cast<const VS_FIXEDFILEINFO*>(fixed_info);
+        if (fixed.dwSignature != 0xFEEF04BD || fixed.dwFileVersionMS != MAKELONG(3, 1) || fixed.dwFileVersionLS != 0) {
+          return fail({Status::SDK_VERSION_MISMATCH, "VFG feature FileVersion"});
+        }
+      }
+    }
+    std::wstring system_directory(32768, L'\0');
+    const auto system_path_length = GetSystemDirectoryW(system_directory.data(), static_cast<UINT>(system_directory.size()));
+    if (system_path_length == 0 || system_path_length >= system_directory.size()) {
+      return fail({Status::DEVICE_UNSUPPORTED, "GetSystemDirectoryW", GetLastError()});
+    }
+    system_directory.resize(system_path_length);
+    const auto driver_path = std::filesystem::path(system_directory) / L"nvcuda.dll";
+    if (const DWORD status = LoadExactModule(driver_path, &resources.driver_module); status != ERROR_SUCCESS) {
+      return fail({Status::DEVICE_UNSUPPORTED, "nvcuda.dll", status});
+    }
+    const auto driver = resources.driver_module.handle;
+    auto& cuda = resources.cuda;
+    if (!bind(driver, "cuInit", &cuda.init)
+        || !bind(driver, "cuDeviceGetCount", &cuda.device_count)
+        || !bind(driver, "cuDeviceGet", &cuda.device_get)
+        || !bind(driver, "cuDeviceGetLuid", &cuda.device_luid)
+        || !bind(driver, "cuDeviceGetAttribute", &cuda.device_attribute)
+        || !bind(driver, "cuCtxCreate_v2", &cuda.create_context)
+        || !bind(driver, "cuCtxDestroy_v2", &cuda.destroy_context)
+        || !bind(driver, "cuCtxPushCurrent_v2", &cuda.push_context)
+        || !bind(driver, "cuCtxPopCurrent_v2", &cuda.pop_context)
+        || !bind(driver, "cuStreamCreate", &cuda.create_stream)
+        || !bind(driver, "cuStreamDestroy_v2", &cuda.destroy_stream)
+        || !bind(driver, "cuStreamSynchronize", &cuda.synchronize)
+        || !bind(driver, "cuImportExternalMemory", &cuda.import_memory)
+        || !bind(driver, "cuExternalMemoryGetMappedBuffer", &cuda.map_buffer)
+        || !bind(driver, "cuMemFree_v2", &cuda.free_buffer)
+        || !bind(driver, "cuDestroyExternalMemory", &cuda.destroy_memory)
+        || !bind(driver, "cuImportExternalSemaphore", &cuda.import_fence)
+        || !bind(driver, "cuDestroyExternalSemaphore", &cuda.destroy_fence)
+        || !bind(driver, "cuWaitExternalSemaphoresAsync", &cuda.wait)
+        || !bind(driver, "cuSignalExternalSemaphoresAsync", &cuda.signal)) {
+      return fail(bind_error);
+    }
+    if (const int result = cuda.init(0); result != 0) return fail({Status::CUDA_FAILED, "cuInit", result});
+    int device_count = 0;
+    if (const int result = cuda.device_count(&device_count); result != 0) {
+      return fail({Status::CUDA_FAILED, "cuDeviceGetCount", result});
+    }
+    const LUID luid = info.device->GetAdapterLuid();
+    int cuda_device = -1;
+    for (int ordinal = 0; ordinal < device_count; ++ordinal) {
+      int device = 0;
+      if (const int result = cuda.device_get(&device, ordinal); result != 0) {
+        return fail({Status::CUDA_FAILED, "cuDeviceGet", result});
+      }
+      std::array<char, sizeof(LUID)> cuda_luid{};
+      unsigned int nodes = 0;
+      const int result = cuda.device_luid(cuda_luid.data(), &nodes, device);
+      if (result == 0 && nodes == 1 && std::memcmp(cuda_luid.data(), &luid, sizeof(luid)) == 0) {
+        cuda_device = device;
+        break;
+      }
+    }
+    if (cuda_device == -1) return fail({Status::DEVICE_UNSUPPORTED, "CUDA/D3D12 adapter LUID or node"});
+    int major = 0;
+    int minor = 0;
+    if (const int result = cuda.device_attribute(&major, COMPUTE_CAPABILITY_MAJOR, cuda_device); result != 0) {
+      return fail({Status::CUDA_FAILED, "cuDeviceGetAttribute(compute major)", result});
+    }
+    if (const int result = cuda.device_attribute(&minor, COMPUTE_CAPABILITY_MINOR, cuda_device); result != 0) {
+      return fail({Status::CUDA_FAILED, "cuDeviceGetAttribute(compute minor)", result});
+    }
+    if (!((major == 8 && minor == 9) || major == 10 || major == 12)) {
+      return fail({Status::DEVICE_UNSUPPORTED, "CUDA compute capability", major * 10 + minor});
+    }
+
+    // Preload the SDK's cross-directory dependencies by absolute path. The
+    // pinned packages resolve any remaining local dependencies beside their DLLs.
+    const auto load_dependency = [&](const wchar_t* filename, const char* operation, Module* module) -> Error {
+      for (const auto* directory : {&core_bin, &feature_bin}) {
+        const auto path = *directory / filename;
+        std::error_code file_error;
+        if (!std::filesystem::is_regular_file(path, file_error)) continue;
+        const DWORD status = LoadExactModule(path, module);
+        if (status != ERROR_SUCCESS) return {Status::SDK_LOAD_FAILED, operation, status};
+        return {};
+      }
+      if (GetModuleHandleW(filename) != nullptr) return {Status::SDK_LOAD_FAILED, operation, ERROR_ALREADY_EXISTS};
+      return {};
+    };
+    if (auto result = load_dependency(L"cudart64_12.dll", "cudart64_12.dll", &resources.cudart_module); !result.Ok()) {
+      return fail(result);
+    }
+    if (auto result = load_dependency(L"nvngxruntime.dll", "nvngxruntime.dll", &resources.ngx_module); !result.Ok()) {
+      return fail(result);
+    }
+    if (const DWORD status = LoadExactModule(core_bin / L"NVCVImage.dll", &resources.image_module); status != ERROR_SUCCESS) {
+      return fail({Status::SDK_LOAD_FAILED, "NVCVImage.dll", status});
+    }
+    if (const DWORD status = LoadExactModule(core_bin / L"NVVideoEffects.dll", &resources.core_module); status != ERROR_SUCCESS) {
+      return fail({Status::SDK_LOAD_FAILED, "NVVideoEffects.dll", status});
+    }
+    if (const DWORD status = LoadExactModule(feature_path, &resources.feature_module); status != ERROR_SUCCESS) {
+      return fail({Status::SDK_LOAD_FAILED, "nvVFXVideoFrameGeneration.dll", status});
+    }
+    auto& vfx = resources.vfx;
+    const auto core_module = resources.core_module.handle;
+    const auto image_module = resources.image_module.handle;
+    if (!bind(core_module, "NvVFX_GetVersion", &vfx.get_version)
+        || !bind(core_module, "NvVFX_CreateEffect", &vfx.create)
+        || !bind(core_module, "NvVFX_DestroyEffect", &vfx.destroy)
+        || !bind(core_module, "NvVFX_SetCudaStream", &vfx.set_stream)
+        || !bind(core_module, "NvVFX_SetU32", &vfx.set_u32)
+        || !bind(core_module, "NvVFX_SetImage", &vfx.set_image)
+        || !bind(core_module, "NvVFX_Load", &vfx.load)
+        || !bind(core_module, "NvVFX_Run", &vfx.run)
+        || !bind(image_module, "NvCVImage_FromD3DFormat", &vfx.from_dxgi_format)
+        || !bind(image_module, "NvCVImage_Init", &vfx.init_image)) {
+      return fail(bind_error);
+    }
+    unsigned int sdk_version = 0;
+    if (const int result = vfx.get_version(&sdk_version); result != 0) {
+      return fail({Status::SDK_LOAD_FAILED, "NvVFX_GetVersion", result});
+    }
+    if (sdk_version != VFX_VERSION) return fail({Status::SDK_VERSION_MISMATCH, "NvVFX_GetVersion", sdk_version});
+
+    // An isolated context keeps cleanup and launch faults away from an
+    // unrelated user of the device's primary CUDA context.
+    if (const int result = cuda.create_context(&resources.context, BLOCKING_CONTEXT_SYNC, cuda_device); result != 0) {
+      return fail({Status::CUDA_FAILED, "cuCtxCreate_v2", result});
+    }
+    CudaContext created = nullptr;
+    if (const int result = cuda.pop_context(&created); result != 0) {
+      return fail({Status::CUDA_FAILED, "cuCtxPopCurrent_v2", result});
+    }
+    CurrentContext current(cuda, resources.context);
+    if (current.status != 0) return fail({Status::CUDA_FAILED, "cuCtxPushCurrent_v2", current.status});
+    if (const int result = cuda.create_stream(&resources.stream, NON_BLOCKING_STREAM); result != 0) {
+      return fail({Status::CUDA_FAILED, "cuStreamCreate", result});
+    }
+
+    const auto import_fence = [&](ComPtr<ID3D12Fence>* fence, CudaSemaphore* semaphore) -> Error {
+      if (const HRESULT hr = info.device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(fence->GetAddressOf())); FAILED(hr)) {
+        return {Status::D3D12_FAILED, "CreateFence", hr};
+      }
+      SharedHandle shared;
+      if (const HRESULT hr = info.device->CreateSharedHandle(fence->Get(), nullptr, GENERIC_ALL, nullptr, &shared.handle); FAILED(hr)) {
+        return {Status::D3D12_FAILED, "CreateSharedHandle(fence)", hr};
+      }
+      const FenceImport desc{.type = D3D12_FENCE_HANDLE, .win32 = {.handle = shared.handle}};
+      if (const int result = cuda.import_fence(semaphore, &desc); result != 0) {
+        return {Status::CUDA_FAILED, "cuImportExternalSemaphore", result};
+      }
+      return {};
+    };
+    if (auto result = import_fence(&resources.input_fence, &resources.input_semaphore); !result.Ok()) return fail(result);
+    if (auto result = import_fence(&resources.output_fence, &resources.output_semaphore); !result.Ok()) return fail(result);
+
+    int pixel_format = 0;
+    int component_type = 0;
+    unsigned char layout = 0;
+    if (const int result = vfx.from_dxgi_format(info.format, &pixel_format, &component_type, &layout); result != 0) {
+      return fail({Status::ABI_UNAVAILABLE, "NvCVImage_FromD3DFormat", result});
+    }
+    const D3D12_RESOURCE_DESC texture_desc{
+        .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        .Width = info.width,
+        .Height = info.height,
+        .DepthOrArraySize = 1,
+        .MipLevels = 1,
+        .Format = info.format,
+        .SampleDesc = {.Count = 1},
+        .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    };
+    uint64_t copy_bytes = 0;
+    info.device->GetCopyableFootprints(&texture_desc, 0, 1, 0, &resources.footprint, nullptr, nullptr, &copy_bytes);
+    const auto pitch = resources.footprint.Footprint.RowPitch;
+    if (copy_bytes == UINT64_MAX || copy_bytes == 0 || resources.footprint.Offset != 0 || pitch == 0) {
+      return fail({Status::D3D12_FAILED, "GetCopyableFootprints"});
+    }
+    // NVIDIA receives full pitch even for the final row, which may be only
+    // partially covered by the D3D12 copy footprint's total byte count.
+    const uint64_t buffer_bytes = static_cast<uint64_t>(pitch) * info.height;
+    const D3D12_RESOURCE_DESC buffer_desc{
+        .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+        .Width = buffer_bytes,
+        .Height = 1,
+        .DepthOrArraySize = 1,
+        .MipLevels = 1,
+        .SampleDesc = {.Count = 1},
+        .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    };
+    const auto allocation = info.device->GetResourceAllocationInfo(0, 1, &buffer_desc);
+    if (allocation.SizeInBytes == UINT64_MAX || allocation.SizeInBytes < buffer_bytes) {
+      return fail({Status::D3D12_FAILED, "GetResourceAllocationInfo"});
+    }
+    const D3D12_HEAP_PROPERTIES heap{
+        .Type = D3D12_HEAP_TYPE_DEFAULT,
+        .CreationNodeMask = 1,
+        .VisibleNodeMask = 1,
+    };
+    for (auto* ring : {&resources.inputs, &resources.outputs}) {
+      for (auto& slot : *ring) {
+        const HRESULT allocated = info.device->CreateCommittedResource(
+            &heap, D3D12_HEAP_FLAG_SHARED, &buffer_desc, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, IID_PPV_ARGS(slot.buffer.GetAddressOf()));
+        if (FAILED(allocated)) return fail({Status::D3D12_FAILED, "CreateCommittedResource", allocated});
+        SharedHandle shared;
+        const HRESULT exported = info.device->CreateSharedHandle(slot.buffer.Get(), nullptr, GENERIC_ALL, nullptr, &shared.handle);
+        if (FAILED(exported)) return fail({Status::D3D12_FAILED, "CreateSharedHandle(buffer)", exported});
+        const MemoryImport memory{
+            .type = D3D12_RESOURCE_HANDLE,
+            .win32 = {.handle = shared.handle},
+            .size = allocation.SizeInBytes,
+            .flags = DEDICATED_MEMORY,
+        };
+        if (const int result = cuda.import_memory(&slot.memory, &memory); result != 0) {
+          return fail({Status::CUDA_FAILED, "cuImportExternalMemory", result});
+        }
+        const BufferMapping mapping{.size = buffer_bytes};
+        if (const int result = cuda.map_buffer(&slot.pixels, slot.memory, &mapping); result != 0) {
+          return fail({Status::CUDA_FAILED, "cuExternalMemoryGetMappedBuffer", result});
+        }
+        if (const int result = vfx.init_image(
+                &slot.image, info.width, info.height, static_cast<int>(pitch), reinterpret_cast<void*>(slot.pixels),
+                pixel_format, component_type, layout, IMAGE_CUDA_MEMORY);
+            result != 0) {
+          return fail({Status::ABI_UNAVAILABLE, "NvCVImage_Init", result});
+        }
+      }
+    }
+
+    if (const int result = vfx.create("VideoFrameGeneration", &resources.effect); result != 0) {
+      return fail({Status::MODEL_LOAD_FAILED, "NvVFX_CreateEffect", result});
+    }
+    if (const int result = vfx.set_stream(resources.effect, "CudaStream", resources.stream); result != 0) {
+      return fail({Status::MODEL_LOAD_FAILED, "NvVFX_SetCudaStream", result});
+    }
+    for (const auto& [selector, value] : std::array{
+             std::pair{"InputWidth", info.width}, std::pair{"InputHeight", info.height}, std::pair{"Mode", info.model}}) {
+      if (const int result = vfx.set_u32(resources.effect, selector, value); result != 0) {
+        return fail({Status::MODEL_LOAD_FAILED, selector, result});
+      }
+    }
+    resources.stream_pending = true;
+    if (const int result = vfx.load(resources.effect); result != 0) {
+      return fail({Status::MODEL_LOAD_FAILED, "NvVFX_Load", result});
+    }
+    if (auto result = resources.Drain(); !result.Ok()) return fail(result);
+    return generator;
+  }
+
+  [[nodiscard]] SlotView InputSlot(uint32_t slot) const noexcept {
+    if (!resources_ || slot >= SLOT_COUNT) return {};
+    return {resources_->inputs[slot].buffer.Get(), resources_->footprint};
+  }
+
+  [[nodiscard]] SlotView OutputSlot(uint32_t slot) const noexcept {
+    if (!resources_ || slot >= SLOT_COUNT) return {};
+    return {resources_->outputs[slot].buffer.Get(), resources_->footprint};
+  }
+
+  [[nodiscard]] ID3D12Fence* InputFence() const noexcept {
+    return (resources_ ? resources_->input_fence.Get() : nullptr);
+  }
+
+  [[nodiscard]] ID3D12Fence* OutputFence() const noexcept {
+    return (resources_ ? resources_->output_fence.Get() : nullptr);
+  }
+
+  // One ordered D3D signal must cover both input copies in COMMON. The
+  // caller holds both inputs through EndPair and reserves each output through
+  // the actual D3D display read. INPUT_NOT_READY leaves the pair unbound.
+  [[nodiscard]] Error BindPair(
+      uint32_t previous, uint32_t current, uint64_t input_fence_value, uint32_t multiplier) noexcept {
+    using namespace internal;
+    if (!resources_ || GetCurrentThreadId() != worker_ || multiplier_ != 0) {
+      return {Status::INVALID_STATE, "BindPair"};
+    }
+    if (!failure_.Ok()) return failure_;
+    if (previous >= SLOT_COUNT || current >= SLOT_COUNT || previous == current || multiplier < 2 || multiplier > 4
+        || input_fence_value == 0 || input_fence_value == REMOVED_FENCE_VALUE) {
+      return {Status::INVALID_ARGUMENT, "BindPair"};
+    }
+    auto& resources = *resources_;
+    const auto completed = resources.input_fence->GetCompletedValue();
+    if (completed == REMOVED_FENCE_VALUE) {
+      failure_ = {Status::DEVICE_REMOVED, "InputFence", resources.device->GetDeviceRemovedReason()};
+      return failure_;
+    }
+    if (completed < input_fence_value) return {Status::INPUT_NOT_READY, "InputFence"};
+
+    CurrentContext context(resources.cuda, resources.context);
+    if (context.status != 0) {
+      failure_ = {Status::CUDA_FAILED, "cuCtxPushCurrent_v2", context.status};
+      return failure_;
+    }
+    const auto prepare = [&]() -> Error {
+      resources.stream_pending = true;
+      const FenceWait wait{.value = input_fence_value};
+      if (const int result = resources.cuda.wait(&resources.input_semaphore, &wait, 1, resources.stream); result != 0) {
+        return {Status::CUDA_FAILED, "cuWaitExternalSemaphoresAsync", result};
+      }
+      auto& api = resources.vfx;
+      const auto effect = resources.effect;
+      if (const int result = api.set_u32(effect, "FrameMultiplier", multiplier); result != 0) {
+        return {Status::EVALUATION_FAILED, "FrameMultiplier", result};
+      }
+      if (const int result = api.set_image(effect, "SrcImage0", &resources.inputs[previous].image); result != 0) {
+        return {Status::EVALUATION_FAILED, "SrcImage0", result};
+      }
+      if (const int result = api.set_image(effect, "SrcImage1", &resources.inputs[current].image); result != 0) {
+        return {Status::EVALUATION_FAILED, "SrcImage1", result};
+      }
+      return {};
+    };
+    // The pair retains its lease even when setup fails after the CUDA wait.
+    multiplier_ = multiplier;
+    failure_ = prepare();
+    if (!failure_.Ok() && resources.Drain().Ok()) {
+      multiplier_ = 0;
+    }
+    return failure_;
+  }
+
+  [[nodiscard]] PhaseResult GeneratePhase(uint32_t phase) noexcept {
+    return GeneratePhase(phase, phase - 1);
+  }
+
+  // A successful receipt permits a D3D queue Wait on the already-completed
+  // output value. A fence advance alone never permits a physical read.
+  [[nodiscard]] PhaseResult GeneratePhase(uint32_t phase, uint32_t output_slot) noexcept {
+    using namespace internal;
+    if (!resources_ || GetCurrentThreadId() != worker_ || multiplier_ == 0) {
+      return {.error = {Status::INVALID_STATE, "GeneratePhase"}};
+    }
+    if (!failure_.Ok()) return {.error = failure_};
+    if (phase <= last_phase_ || phase >= multiplier_ || output_slot >= SLOT_COUNT
+        || (used_outputs_ & (1u << output_slot)) != 0) {
+      return {.error = {Status::INVALID_ARGUMENT, "GeneratePhase"}};
+    }
+    if (next_output_value_ == REMOVED_FENCE_VALUE) return {.error = {Status::INVALID_STATE, "OutputFence value"}};
+
+    auto& resources = *resources_;
+    CurrentContext context(resources.cuda, resources.context);
+    if (context.status != 0) {
+      failure_ = {Status::CUDA_FAILED, "cuCtxPushCurrent_v2", context.status};
+      return {.error = failure_};
+    }
+    const auto output_value = next_output_value_++;
+    const auto submit = [&]() -> Error {
+      resources.stream_pending = true;
+      const auto effect = resources.effect;
+      auto& api = resources.vfx;
+      if (const int result = api.set_u32(effect, "FrameIndex", phase); result != 0) {
+        return {Status::EVALUATION_FAILED, "FrameIndex", result};
+      }
+      if (const int result = api.set_image(effect, "DstImage0", &resources.outputs[output_slot].image); result != 0) {
+        return {Status::EVALUATION_FAILED, "DstImage0", result};
+      }
+      if (const int result = api.run(effect, 1); result != 0) {
+        return {Status::EVALUATION_FAILED, "NvVFX_Run", result};
+      }
+      const FenceSignal signal{.value = output_value};
+      if (const int result = resources.cuda.signal(&resources.output_semaphore, &signal, 1, resources.stream); result != 0) {
+        return {Status::CUDA_FAILED, "cuSignalExternalSemaphoresAsync", result};
+      }
+      return {};
+    };
+    failure_ = submit();
+    const auto drained = resources.Drain();
+    if (failure_.Ok() && !drained.Ok()) {
+      failure_ = drained;
+    }
+    if (!failure_.Ok()) return {.error = failure_};
+    auto completed = resources.output_fence->GetCompletedValue();
+    if (completed < output_value) {
+      // CUDA stream retirement can precede propagation of the D3D12 value.
+      // Only this worker waits for that already submitted external signal.
+      const auto observed = resources.output_fence->SetEventOnCompletion(output_value, nullptr);
+      if (FAILED(observed)) {
+        failure_ = {Status::OUTPUT_NOT_READY, "OutputFence", observed};
+        return {.error = failure_};
+      }
+      completed = resources.output_fence->GetCompletedValue();
+    }
+    if (completed == REMOVED_FENCE_VALUE) {
+      failure_ = {Status::DEVICE_REMOVED, "OutputFence", resources.device->GetDeviceRemovedReason()};
+      return {.error = failure_};
+    }
+    if (completed < output_value) {
+      failure_ = {Status::OUTPUT_NOT_READY, "OutputFence"};
+      return {.error = failure_};
+    }
+    last_phase_ = phase;
+    used_outputs_ |= 1u << output_slot;
+    return {.output_slot = output_slot, .ready_value = output_value};
+  }
+
+  // A successful return retires the CUDA read lease for the entire pair.
+  // With an uncertain drain, keep the generation until worker teardown.
+  [[nodiscard]] Error EndPair() noexcept {
+    if (!resources_ || GetCurrentThreadId() != worker_) return {Status::INVALID_STATE, "EndPair"};
+    auto& resources = *resources_;
+    if (resources.stream_pending) {
+      internal::CurrentContext context(resources.cuda, resources.context);
+      if (context.status != 0) return {Status::CUDA_FAILED, "cuCtxPushCurrent_v2", context.status};
+      if (auto result = resources.Drain(); !result.Ok()) return result;
+    }
+    multiplier_ = 0;
+    last_phase_ = 0;
+    used_outputs_ = 0;
+    return {};
+  }
+
+  // Call after the window has retired all D3D reads and writes for these slots.
+  [[nodiscard]] Error Close() noexcept {
+    using namespace internal;
+    if (!resources_) return {};
+    if (GetCurrentThreadId() != worker_) return {Status::INVALID_STATE, "Close"};
+    auto& resources = *resources_;
+    if (resources.context != nullptr) {
+      const bool device_removed = FAILED(resources.device->GetDeviceRemovedReason());
+      {
+        CurrentContext context(resources.cuda, resources.context);
+        if (context.status != 0 && !device_removed) {
+          return {Status::CUDA_FAILED, "cuCtxPushCurrent_v2", context.status};
+        }
+        if (context.status == 0) {
+          if (!device_removed) {
+            if (auto result = resources.Drain(); !result.Ok()) return result;
+          }
+          if (resources.effect != nullptr) {
+            resources.vfx.destroy(resources.effect);
+            resources.effect = nullptr;
+          }
+          // Device loss can invalidate CUDA mappings before explicit cleanup.
+          if (!device_removed) {
+            for (auto* ring : {&resources.outputs, &resources.inputs}) {
+              for (auto& slot : *ring) {
+                if (slot.pixels != 0 && resources.cuda.free_buffer(slot.pixels) == 0) {
+                  slot.pixels = 0;
+                }
+                if (slot.pixels == 0 && slot.memory != nullptr && resources.cuda.destroy_memory(slot.memory) == 0) {
+                  slot.memory = nullptr;
+                }
+              }
+            }
+            for (auto* semaphore : {&resources.output_semaphore, &resources.input_semaphore}) {
+              if (*semaphore != nullptr && resources.cuda.destroy_fence(*semaphore) == 0) {
+                *semaphore = nullptr;
+              }
+            }
+            if (resources.stream != nullptr && resources.cuda.destroy_stream(resources.stream) == 0) {
+              resources.stream = nullptr;
+            }
+          }
+        }
+      }
+      const int result = resources.cuda.destroy_context(resources.context);
+      if (result != 0 && result != CUDA_CONTEXT_IS_DESTROYED && !device_removed) {
+        failure_ = {Status::CUDA_FAILED, "cuCtxDestroy_v2", result};
+        return failure_;
+      }
+    }
+    resources_.reset();
+    return {};
+  }
+
+ private:
+  Generator() : resources_(std::make_unique<internal::Resources>()) {}
+
+  std::unique_ptr<internal::Resources> resources_;
+  DWORD worker_ = GetCurrentThreadId();
+  Error failure_{};
+  uint64_t next_output_value_ = 1;
+  uint32_t multiplier_ = 0;
+  uint32_t last_phase_ = 0;
+  uint32_t used_outputs_ = 0;
+};
+
+}  // namespace renodx::addons::dlss5::temporal_backend::vfg
