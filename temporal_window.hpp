@@ -2436,7 +2436,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
           inputs->shared_depth_policy = estimated.depth_policy;
         }
       }
-      std::ranges::fill(inputs->camera.view, 0.f);
+      std::ranges::copy(standalone_xefg_camera::VirtualCamera::VIEW, inputs->camera.view);
       std::ranges::copy(projection, inputs->camera.projection);
       // Use zero SDK offsets for estimates on the presented scene raster.
       // Native motion keeps its own phase contract.
