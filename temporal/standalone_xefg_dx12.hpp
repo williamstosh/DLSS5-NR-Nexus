@@ -2356,7 +2356,7 @@ class Window {
       auto controller = std::make_shared<sdk_direct::Controller>(reinterpret_cast<uintptr_t>(runtime_->frame_generation));
       auto* const relay = RelayPresenter();
       auto* const display = (relay == nullptr ? nullptr : physical_output_->DisplayQueue());
-      if (!controller->Bind(context_, window, physical_output_->Chain(), direct_factory_->NativeProducer(), relay, display)
+      if (!controller->Bind(context_, window, physical_output_->Chain(), direct_factory_->NativeProducer(), relay, display, managed_dx11_bridge_)
           || !sdk_direct::Publish(controller)) return false;
       controller->SetPacingMode(settings_.status.requested.pacing_mode, settings_.status.requested.interpolations);
       direct_controller_ = std::move(controller);

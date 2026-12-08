@@ -29,6 +29,7 @@
 #include "standalone_xefg_direct_gate_pacing.hpp"
 #include "standalone_xefg_direct_meter.hpp"
 #include "standalone_xefg_direct_wait.hpp"
+#include "standalone_xefg_retrace_feedback.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "dev_xefg_stage_timing.hpp"
 #endif
@@ -65,6 +66,12 @@ inline int64_t ToNs(int64_t qpc) noexcept {
   if (qpc <= 0 || frequency <= 0) return 0;
   // Split quotient and remainder to preserve precision on long-running systems.
   return qpc / frequency * 1'000'000'000 + qpc % frequency * 1'000'000'000 / frequency;
+}
+
+inline int64_t AsQpc(int64_t nanoseconds) noexcept {
+  const auto frequency = Frequency();
+  if (nanoseconds <= 0 || frequency <= 0) return 0;
+  return nanoseconds / 1'000'000'000 * frequency + nanoseconds % 1'000'000'000 * frequency / 1'000'000'000;
 }
 
 template <typename T>
@@ -187,6 +194,7 @@ class Gate {
     const auto deadline = std::chrono::steady_clock::now() + 40ms;
     std::unique_lock lock(mutex_);
     retiring_ = true;
+    frame_witness_.Stop();
     CancelPending();
     while (worker_.joinable()) {
       if (FAILED(device_->GetDeviceRemovedReason())) return true;
@@ -223,7 +231,7 @@ class Gate {
   }
 
   uint64_t Arm(uint64_t generation, int64_t handoff, int64_t batch_ticks, UINT buffers,
-               uint32_t outputs, const SourceHandoff& source) noexcept {
+               uint32_t outputs, const SourceHandoff& source, bool allow_retrace = false) noexcept {
     std::unique_lock lock(mutex_);
     if (stopping_ || retiring_ || failed_ || count_ == pending_.size()
         || pass_->GetCompletedValue() == UINT64_MAX) return 0;
@@ -246,7 +254,7 @@ class Gate {
     failed_ = !pass_queued_;
     pending_[(head_ + count_) % pending_.size()] = {.generation = generation, .value = value,
         .handoff = handoff, .armed = armed, .batch_ticks = batch_ticks, .buffers = buffers,
-        .outputs = outputs, .source = source};
+        .outputs = outputs, .source = source, .allow_retrace = allow_retrace};
     ++count_;
     wake_.notify_all();
     return pass_queued_ ? value : 0;
@@ -257,9 +265,36 @@ class Gate {
     return pacing_.Interval();
   }
 
+  void StartWitness(uint64_t generation, IDXGISwapChain4* chain, HWND window) noexcept {
+    std::unique_lock lock(mutex_);
+    if (!stopping_ && !retiring_ && !failed_) {
+      try {
+        frame_witness_.Start(generation, chain, window, precise_wait_.WakeEvent());
+      } catch (const std::bad_alloc&) {
+        // The original first-gate deadline remains in effect.
+      }
+    }
+  }
+
+  void StopWitness() noexcept {
+    std::unique_lock lock(mutex_);
+    frame_witness_.Stop();
+  }
+
+  bool HasWitness() const noexcept {
+    std::shared_lock lock(mutex_);
+    return frame_witness_.Active();
+  }
+
+  void RecordBase(const retrace::Base& base) noexcept {
+    std::unique_lock lock(mutex_);
+    frame_witness_.Accept(base);
+  }
+
   void Flush() noexcept {
     std::unique_lock lock(mutex_);
     pacing_.Reset();
+    frame_witness_.Stop();
     CancelPending();
   }
 
@@ -273,6 +308,7 @@ class Gate {
     UINT buffers;
     uint32_t outputs;
     SourceHandoff source;
+    bool allow_retrace;
     bool cancelled = false;
   };
 
@@ -313,8 +349,13 @@ class Gate {
       while (!stopping_ && !retiring_ && !failed_ && !pending_[head_].cancelled) {
         const auto completed = ready_->GetCompletedValue();
         if (completed == UINT64_MAX) break;
-        const auto now = ToNs(Qpc());
+        const auto now_qpc = Qpc();
+        const auto now = ToNs(now_qpc);
         if (plan.PollBeforeOpen(now, completed >= value)) break;
+        if (item.allow_retrace && frame_witness_.MayOpen({item.source.epoch, item.source.sequence, item.source.sdk_present_id, item.generation},
+                                   now_qpc, AsQpc(plan.signal_ns), plan.ready_before_ns != 0)) {
+          break;
+        }
         const bool watch_ready = plan.ready_before_ns == 0;
         if (wait_until(plan.signal_ns, watch_ready, true)) continue;
         const auto remaining = plan.signal_ns - now;
@@ -392,6 +433,7 @@ class Gate {
   std::condition_variable_any wake_;
   std::thread worker_;
   GateWait precise_wait_;
+  retrace::GateFrameWitness frame_witness_;
   FirstGateClock pacing_;
   std::array<Item, 64> pending_{};
   size_t head_ = 0;
@@ -415,7 +457,8 @@ class Controller {
   explicit Controller(uintptr_t image) noexcept : image_(image) {}
 
   bool Bind(void* handle, HWND window, IDXGISwapChain4* factory_chain, ID3D12CommandQueue* factory_queue,
-            IDXGISwapChain4* relay_receiver = nullptr, ID3D12CommandQueue* display_queue = nullptr) {
+            IDXGISwapChain4* relay_receiver = nullptr, ID3D12CommandQueue* display_queue = nullptr,
+            bool managed_dx11 = false) {
     using internal::Read;
     if (handle == nullptr || window == nullptr || factory_chain == nullptr || factory_queue == nullptr
         || (relay_receiver == nullptr) != (display_queue == nullptr) || context_.handle != 0) return false;
@@ -445,6 +488,8 @@ class Controller {
     HWND actual = nullptr;
     if (FAILED(factory_chain->GetHwnd(&actual)) || actual != window) return false;
     chain_ = factory_chain;
+    window_ = window;
+    managed_dx11_ = managed_dx11 && relay_receiver != nullptr;
     queue_ = (display_queue == nullptr ? factory_queue : display_queue);
     relay_receiver_ = relay_receiver;
     luid_ = device_->GetAdapterLuid();
@@ -474,6 +519,7 @@ class Controller {
     std::unique_lock lock(mutex_);
     if (!pacing_selection_.Select(mode, interpolations)) return false;
     ResetLocked();
+    retrace_preferred_ = managed_dx11_ && mode == PacingMode::NVIDIA_DRIVER && interpolations > 1;
     return true;
   }
 
@@ -663,6 +709,19 @@ class Controller {
       RejectLocked();
     }
     return {};
+  }
+
+  bool NeedsRetraceBaseWitness() const noexcept {
+    std::shared_lock lock(mutex_);
+    return retrace_preferred_ && !retired_ && gate_.HasWitness();
+  }
+
+  void RecordAcceptedRelayBase(const internal::Submission& submitted, UINT ordinal, int64_t received_qpc) noexcept {
+    std::unique_lock lock(mutex_);
+    if (!retrace_preferred_ || retired_ || !batch_ || submitted.role != internal::Role::BASE
+        || submitted.generation != generation_ || submitted.batch != batch_->id || batch_->source != submitted.source) return;
+    gate_.RecordBase({{submitted.source.epoch, submitted.source.sequence, submitted.source.present_id, generation_},
+                      ordinal, received_qpc});
   }
 
   void BeforeRelayPresent(const internal::Submission& submitted, UINT sync, UINT flags) noexcept {
@@ -936,7 +995,14 @@ class Controller {
           ? PacingAttempt::DRIVER_REJECTED : PacingAttempt::DRIVER_UNAVAILABLE)};
     }
     reset_state_ = ResetState::COMPLETE;
-    const auto value = gate_.Arm(generation_, arrival, batch_ticks, description.BufferCount, batch_->count, source);
+    const auto allow_retrace = retrace::Eligible(retrace_preferred_, sync, flags);
+    if (allow_retrace) {
+      gate_.StartWitness(generation_, chain_.Get(), window_);
+    } else {
+      gate_.StopWitness();
+    }
+    const auto value = gate_.Arm(generation_, arrival, batch_ticks, description.BufferCount, batch_->count,
+                                 source, allow_retrace);
 #if defined(NR_NEXUS_DEV_CONTROL)
     trace_meter(value);
 #endif
@@ -988,6 +1054,9 @@ class Controller {
   Context context_;
   const IDXGISwapChain4* relay_receiver_ = nullptr;  // Borrowed from the Window through controller retirement.
   ComPtr<IDXGISwapChain4> chain_;
+  HWND window_ = nullptr;
+  bool managed_dx11_ = false;
+  bool retrace_preferred_ = false;
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> queue_;
   LUID luid_{};

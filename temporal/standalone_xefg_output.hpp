@@ -1544,7 +1544,28 @@ class SwapChain final : public IDXGISwapChain4 {
 #if defined(NR_NEXUS_DEV_CONTROL)
         if (trace_relay) present_enter = OutputQpc();
 #endif
-        return (is_present1 ? physical_->Present1(interval, flags, parameters) : physical_->Present(interval, flags));
+        const auto physical_result = (is_present1 ? physical_->Present1(interval, flags, parameters)
+                                                  : physical_->Present(interval, flags));
+        if (physical_result == S_OK && receipt != nullptr && submitted->role == Role::BASE && submitted->outputs > 1) {
+          const auto* scope = standalone_xefg::sdk_direct::internal::RelayPresentScope::active;
+          if (scope != nullptr && scope->receiver == this && scope->submitted_to_dxgi
+              && &scope->submission == submitted && scope->owner != nullptr) {
+            // The relay still owns the physical submission lock. Report before
+            // PresentRelay calls After, which closes the controller's batch.
+            const auto last_error = GetLastError();
+            if (scope->owner->NeedsRetraceBaseWitness()) {
+              UINT ordinal = 0;
+              if (physical_->GetLastPresentCount(&ordinal) == S_OK && ordinal != 0) {
+                const auto received_qpc = OutputQpc();
+                if (received_qpc > 0) {
+                  scope->owner->RecordAcceptedRelayBase(*submitted, ordinal, received_qpc);
+                }
+              }
+            }
+            SetLastError(last_error);
+          }
+        }
+        return physical_result;
       }, require_source);
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (trace_relay && present_enter != 0) {

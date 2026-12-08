@@ -229,6 +229,39 @@ void RunFirstPresentOwnership(const Check& check) {
 template <typename Check>
 void RunFirstGateFeedback(const Check& check) {
   constexpr int64_t MS = 1'000'000;
+  using namespace direct::retrace;
+  check(Eligible(true, 0, DXGI_PRESENT_ALLOW_TEARING)
+            && !Eligible(true, 0, 0) && !Eligible(true, 1, 0)
+            && !Eligible(false, 0, DXGI_PRESENT_ALLOW_TEARING),
+        "each strict DX11 gate takes retrace evidence only with its own qualifying Present arguments");
+  const Source next_batch{7, 51, 81, 1};
+  const Base base{{7, 50, 80, 1}, 233, 100};
+  const Statistics stats{1, 233, 114, 116, 105, 19, 19};
+  const Retrace prior{1, 6, 101, 106};
+  const Retrace next{1, 7, 106, 120};
+  check(MayOpenBeforeSchedule(next_batch, base, stats, prior, next, 121, 130, true)
+            && !MayOpenBeforeSchedule(next_batch, base, stats, prior, next, 121, 130, false)
+            && !MayOpenBeforeSchedule(next_batch, base, stats, prior, next, 119, 130, true),
+        "an early first gate requires a completed copy and the next measured retrace after B statistics");
+  auto stale = stats;
+  ++stale.binding;
+  auto other_base = base;
+  ++other_base.ordinal;
+  auto missed_retrace = next;
+  ++missed_retrace.sequence;
+  check(!MayOpenBeforeSchedule(next_batch, base, stale, prior, next, 121, 130, true)
+            && !MayOpenBeforeSchedule(next_batch, other_base, stats, prior, next, 121, 130, true)
+            && !MayOpenBeforeSchedule(next_batch, base, stats, prior, missed_retrace, 121, 130, true),
+        "a stale binding, unknown base ordinal, or discontinuous refresh cannot advance the first gate");
+  BaseFrameFeedback feedback;
+  feedback.Reset(1);
+  feedback.Accept(base);
+  feedback.Sample(feedback.Pending(), stats);
+  check(feedback.Proof().has_value(), "the monitor records exact B statistics");
+  feedback.Reset(2);
+  feedback.Sample(base, stats);
+  check(!feedback.Proof().has_value(), "retirement withdraws B evidence before an old poll can return");
+
   direct::FirstGateClock clock;
   const direct::SourceHandoff first_source{.generation = 1, .epoch = 7, .sequence = 50, .sdk_present_id = 80,
       .sdk_native_frame = 200, .outputs = 4, .handoff_ns = 100 * MS, .continuity = 1};
