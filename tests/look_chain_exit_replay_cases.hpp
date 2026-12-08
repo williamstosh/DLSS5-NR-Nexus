@@ -198,16 +198,16 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
         && fs::canonical(destination).root_name() == L"D:" && fs::is_empty(destination), "replay requires a new empty D: results directory");
 
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
-    addon::addon_module = GetModuleHandleW(nullptr);
+    native::addon_module = GetModuleHandleW(nullptr);
     Check(renodx::utils::directx::Initialize(), "initialize the native D3D12 replay host");
     Gpu gpu(true);
-    addon::PrimeNgxLoaderSymbols(gpu.device.Get());
-    Check(addon::NgxLoaderView().nr_ready && addon::NgxLoaderView().nr_requirements.file_version == "310.9.16.0",
+    native::PrimeNgxLoaderSymbols(gpu.device.Get());
+    Check(native::NgxLoaderView().nr_ready && native::NgxLoaderView().nr_requirements.file_version == "310.9.16.0",
           "load the pinned native Feature 18 runtime");
     std::ifstream project_file(project_id_path);
     std::string project_id;
     Check(std::getline(project_file, project_id) && project_id.size() == 36, "read existing NGX replay ProjectID");
-    const auto path = addon::AddonDirectory().wstring();
+    const auto path = native::AddonDirectory().wstring();
     const wchar_t* paths[]{path.c_str()};
     NVSDK_NGX_FeatureCommonInfo common{};
     common.PathListInfo = {paths, 1};
@@ -215,62 +215,62 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
     Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_Init_with_ProjectID(project_id.c_str(), NVSDK_NGX_ENGINE_TYPE_CUSTOM,
               "NR-Nexus-Look-Chain-Replay-1", path.c_str(), gpu.device.Get(), &common)),
           "initialize isolated public NGX Core");
-    addon::PrimeNgxLoaderSymbols(gpu.device.Get());
+    native::PrimeNgxLoaderSymbols(gpu.device.Get());
     {
-      std::scoped_lock lock(addon::runtime_mutex);
-      const auto& provider = addon::NgxLoaderView();
+      std::scoped_lock lock(native::runtime_mutex);
+      const auto& provider = native::NgxLoaderView();
       Check(provider.core_ready && provider.core_allocate && provider.core_destroy && provider.core_create
                 && provider.core_evaluate && provider.core_release, "resolve real native model entry points");
       // Match the owner path used by nr-edit-reuse-history: no live SR is
       // re-evaluated, but the real public Core is responsible for both Feature 18s.
-      addon::direct_api.module = provider.nr_module;
-      addon::direct_api.allocate = provider.core_allocate;
-      addon::direct_api.destroy = provider.core_destroy;
-      addon::direct_api.create = provider.core_create;
-      addon::direct_api.evaluate = provider.core_evaluate;
-      addon::direct_api.release = provider.core_release;
-      addon::direct_api.borrowed_core_context = false;
-      addon::direct_load_state = addon::DirectLoadState::Ready;
-      addon::direct_device = gpu.device.Get();
-      addon::direct_device->AddRef();
-      addon::direct_device_native = gpu.device.Get();
-      addon::direct_runtime_requirements = provider.nr_requirements;
-      addon::direct_runtime_sha256 = provider.nr_sha256;
-      Check(addon::EnsureDirectRuntime(gpu.list.Get()), "adopt initialized public NGX provider");
+      native::direct_api.module = provider.nr_module;
+      native::direct_api.allocate = provider.core_allocate;
+      native::direct_api.destroy = provider.core_destroy;
+      native::direct_api.create = provider.core_create;
+      native::direct_api.evaluate = provider.core_evaluate;
+      native::direct_api.release = provider.core_release;
+      native::direct_api.borrowed_core_context = false;
+      native::direct_load_state = native::DirectLoadState::Ready;
+      native::direct_device = gpu.device.Get();
+      native::direct_device->AddRef();
+      native::direct_device_native = gpu.device.Get();
+      native::direct_runtime_requirements = provider.nr_requirements;
+      native::direct_runtime_sha256 = provider.nr_sha256;
+      Check(native::EnsureDirectRuntime(gpu.list.Get()), "adopt initialized public NGX provider");
     }
 
-    addon::enabled = true;
-    addon::hooks_enabled = true;
-    addon::dedupe_mode = addon::kDedupePerEvaluate;
-    addon::hook_point = addon::kHookUpscaled;
-    addon::stack_passes = 2;
-    addon::preset = 1;
-    addon::pass_stage[0] = 0;
-    addon::pass_follow[0] = false;
-    addon::pass_preset[0] = 2;
-    addon::nr_follow_input_res = false;
-    addon::nr_resolution_scale = 1.f;
-    addon::pass_resolution_mode[0] = 0;
-    addon::chained_temporal_history = true;
-    addon::edit_reuse_enabled = false;
-    addon::nr_adaptive_enabled = false;
-    addon::control_mask_enabled = false;
-    addon::native_fg_public_off = true;
-    addon::native_fg_declaration = addon::NativeFgDeclaration::kOff;
-    addon::codec_mode = 0;
-    addon::feed_mode = 1;  // SDR uses the resolved V1 normalization path.
-    addon::norm_governor = 0;
-    addon::look_upsample = addon::look::kUpsampleClassic;
-    addon::look_mode = false;
-    addon::look_accumulation_ms = 80.f;
-    addon::pass_look_result[0].follow = true;
-    addon::color_strength = 1.f;
-    addon::pass_color_strength[0] = 1.f;
-    addon::gpu_timers_enabled = timing;
-    addon::cost_meter_enabled = false;
-    addon::ngx_slot_real[0].evaluate = reinterpret_cast<void*>(nr_edit_reuse_gpu_cases::CopySr);
-    Check(addon::InstallQueueCompletionHooks(gpu.queue.Get())
-        && addon::InstallCommandListStateHooks(gpu.list.Get()), "install production queue/list recording proof");
+    native::enabled = true;
+    native::hooks_enabled = true;
+    native::dedupe_mode = addon::kDedupePerEvaluate;
+    native::hook_point = native::kHookUpscaled;
+    native::stack_passes = 2;
+    native::preset = 1;
+    native::pass_stage[0] = 0;
+    native::pass_follow[0] = false;
+    native::pass_preset[0] = 2;
+    native::nr_follow_input_res = false;
+    native::nr_resolution_scale = 1.f;
+    native::pass_resolution_mode[0] = 0;
+    native::chained_temporal_history = true;
+    native::edit_reuse_enabled = false;
+    native::nr_adaptive_enabled = false;
+    native::control_mask_enabled = false;
+    native::native_fg_public_off = true;
+    native::native_fg_declaration = native::NativeFgDeclaration::kOff;
+    native::codec_mode = 0;
+    native::feed_mode = 1;  // SDR uses the resolved V1 normalization path.
+    native::norm_governor = 0;
+    native::look_upsample = addon::look::kUpsampleClassic;
+    native::look_mode = false;
+    native::look_accumulation_ms = 80.f;
+    native::pass_look_result[0].follow = true;
+    native::color_strength = 1.f;
+    native::pass_color_strength[0] = 1.f;
+    native::gpu_timers_enabled = timing;
+    native::cost_meter_enabled = false;
+    native::ngx_slot_real[0].evaluate = reinterpret_cast<void*>(nr_edit_reuse_gpu_cases::CopySr);
+    Check(native::InstallQueueCompletionHooks(gpu.queue.Get())
+        && native::InstallCommandListStateHooks(gpu.list.Get()), "install production queue/list recording proof");
 
     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     const auto make = [&](const Plane& plane, D3D12_RESOURCE_STATES state) {
@@ -344,17 +344,17 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
                 {"scope", "frozen true Upscaled inputs; real Core Feature 18; host SR callback copies the captured native SR result"},
                 {"timing", timing}, {"width", first.out_width}, {"height", first.out_height},
                 {"color_dxgi", static_cast<uint32_t>(first.planes[0].format)}, {"hdr_mode", first.encoding},
-                {"runtime_sha256", addon::direct_runtime_sha256}, {"arms", Json::array()}};
+                {"runtime_sha256", native::direct_runtime_sha256}, {"arms", Json::array()}};
     Json source_frames = Json::array();
     for (const auto& f : frames) {
       Json planes = Json::array();
       for (const auto& p : f.planes) {
-        planes.push_back(p.path.empty() ? Json(nullptr) : Json(addon::ComputeRuntimeSha256(p.path)));
+        planes.push_back(p.path.empty() ? Json(nullptr) : Json(native::ComputeRuntimeSha256(p.path)));
       }
       source_frames.push_back({{"source", f.source}, {"generation", f.source_generation}, {"sequence", f.sequence},
                                {"source_ns", f.source_ns}, {"recording", f.recording},
                                {"recording_generation", f.recording_generation},
-                               {"meta_sha256", addon::ComputeRuntimeSha256(f.metadata)}, {"plane_sha256", std::move(planes)}});
+                               {"meta_sha256", native::ComputeRuntimeSha256(f.metadata)}, {"plane_sha256", std::move(planes)}});
     }
     report["source_frames"] = std::move(source_frames);
     struct Arm {
@@ -371,28 +371,28 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
     constexpr auto stage_index = static_cast<size_t>(addon::stage_plan::Stage::UPSCALED);
     const auto submit = [](Gpu& gpu) {
       gpu.Submit(Gpu::SubmissionOwner::NATIVE_HOOK, +[] {
-        addon::PollBorrowedLookDeliveries();
+        native::PollBorrowedLookDeliveries();
         addon::gpu_timers::Poll(true, false);
-        for (auto& [_, owner] : addon::features) {
+        for (auto& [_, owner] : native::features) {
           for (auto& slot : owner.slots) slot.look_history.state.Poll();
         }
       });
     };
     const auto run_arm = [&](const Arm& arm, uintptr_t index) {
-      addon::look_chain_exit_experiment = arm.endpoint;
-      addon::look_accumulation_mode = arm.mode;
-      addon::configuration_generation.fetch_add(1);
+      native::look_chain_exit_experiment = arm.endpoint;
+      native::look_accumulation_mode = arm.mode;
+      native::configuration_generation.fetch_add(1);
       const auto* owner = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xE5100} + index);
       prepare(first);
-      addon::RegisterCreatedFeatureLocked(owner, addon::kFeatureDlss, &params);
+      native::RegisterCreatedFeatureLocked(owner, native::kFeatureDlss, &params);
       const auto evaluate = [&] {
         gpu.list->ClearState(nullptr);
-        Check(NVSDK_NGX_SUCCEED(addon::HookedEvaluateFeatureSlot<0>(gpu.list.Get(), owner, &params, nullptr)),
+        Check(NVSDK_NGX_SUCCEED(native::HookedEvaluateFeatureSlot<0>(gpu.list.Get(), owner, &params, nullptr)),
               "original captured SR color callback succeeded");
       };
       // Create the two real features before the first frozen observation.
       // The first real frozen frame sends Reset regardless of the captured cut state.
-      addon::look_chain_test_clock_ns = std::max<int64_t>(1, first.source_ns - 1);
+      native::look_chain_test_clock_ns = std::max<int64_t>(1, first.source_ns - 1);
       params.Set(NVSDK_NGX_Parameter_Reset, 1u);
       evaluate();
       submit(gpu);
@@ -401,20 +401,20 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
         const auto& f = frames[i];
         prepare(f);
         params.Set(NVSDK_NGX_Parameter_Reset, (i == 0 || f.reset) ? 1u : 0u);
-        addon::look_chain_test_clock_ns = f.source_ns;
-        const auto before = addon::stage_telemetry[stage_index].accepted;
+        native::look_chain_test_clock_ns = f.source_ns;
+        const auto before = native::stage_telemetry[stage_index].accepted;
         const auto previous_timer = addon::gpu_timers::completed_stats[stage_index].sequence;
-        const auto record_begin = addon::SteadyNowNs();
+        const auto record_begin = native::SteadyNowNs();
         evaluate();
-        const auto record_end = addon::SteadyNowNs();
+        const auto record_end = native::SteadyNowNs();
         std::optional<stage_execution_cases::Snapshot> final;
         if (!timing) final = stage_execution_cases::Capture(gpu, output.Get(), uav);
         submit(gpu);
-        const uint64_t accepted = addon::stage_telemetry[stage_index].accepted - before;
+        const uint64_t accepted = native::stage_telemetry[stage_index].accepted - before;
         Check(accepted == 2, "each accepted replay input completes both real Feature 18 calls");
         Json row{{"frame", i}, {"source_sequence", f.sequence}, {"source_ns", f.source_ns},
                  {"warmup", i < 4}, {"ngx_accepted", accepted}, {"gpu_completed", true}};
-        const auto& state = addon::features.at(owner);
+        const auto& state = native::features.at(owner);
         auto observations = Json::array();
         for (size_t n = 0; n != 2; ++n) {
           const auto& timeline = state.slots[n].look_history.state.timeline;
@@ -458,13 +458,13 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
           file.write(reinterpret_cast<const char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
           file.close();
           Check(!file.fail(), "write exact delivered color");
-          row.update({{"file", name}, {"sha256", addon::ComputeRuntimeSha256(out)}});
+          row.update({{"file", name}, {"sha256", native::ComputeRuntimeSha256(out)}});
         }
         rows.push_back(std::move(row));
-        addon::DrainRetiredResources(true);
+        native::DrainRetiredResources(true);
       }
-      addon::ForgetSourceHandleLocked(owner);
-      addon::DrainRetiredResources(true);
+      native::ForgetSourceHandleLocked(owner);
+      native::DrainRetiredResources(true);
       report["arms"].push_back({{"name", arm.name}, {"mode", arm.mode}, {"chain_exit", arm.endpoint},
                                 {"frames", std::move(rows)}});
     };
@@ -507,12 +507,12 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
                                          {"b_minus_a", summary(delta)}, {"a_repeat_abs", summary(aa)}};
       }
     }
-    addon::ngx_slot_real[0].evaluate = nullptr;
-    addon::look_chain_test_clock_ns = 0;
-    addon::look_chain_exit_experiment = false;
-    addon::direct_device->Release();
-    addon::direct_device = nullptr;
-    addon::direct_device_native = nullptr;
+    native::ngx_slot_real[0].evaluate = nullptr;
+    native::look_chain_test_clock_ns = 0;
+    native::look_chain_exit_experiment = false;
+    native::direct_device->Release();
+    native::direct_device = nullptr;
+    native::direct_device_native = nullptr;
     Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_Shutdown1(gpu.device.Get())), "close isolated public NGX Core");
     std::ofstream out(destination / "result.json", std::ios::binary);
     out << report.dump(2) << '\n';
