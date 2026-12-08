@@ -192,7 +192,7 @@ class SteamSession(runner.Session):
         if len(steam) != 1:
             raise RuntimeError("Direct Steam launch requires its exact already running client")
         executable = Path(self.cfg["executable"])
-        argv = [str(executable), *self.cfg["steam_args"]]
+        argv = [str(executable), *self.cfg.get("steam_args", ())]
         runner.dump(self.out / "startup-pending.json", dict(time=runner.stamp(), command=argv,
                     deadline=deadline, direct_child=True))
         env = os.environ | dict(SteamAppId=self.cfg["app_id"], SteamGameId=self.cfg["app_id"])
