@@ -17782,6 +17782,11 @@ inline bool RecordInline(
   }
   const bool split_working_sizes = independent_pair
       && (pass_widths[1] != nr_input_width || pass_heights[1] != nr_input_height);
+  // Separate model grids still share this group's original and final color
+  // surfaces in the first workset.
+  const uint32_t first_look_surfaces = (split_working_sizes
+      ? pass_look_wanted[0] | (look_chain.wanted & (kLookSurfaceChainExit | kLookSurfaceChainReference | kLookSurfaceChainValidity))
+      : look_chain.wanted);
   {
     if (feature.control_mask_recording != nullptr
         && feature.control_mask_recording->closed.load()
@@ -17829,7 +17834,7 @@ inline bool RecordInline(
     } allocation(spatial_active);
     return EnsureWorkset(device, handle, present != nullptr ? present->workset_key : output,
         nr_input_width, nr_input_height, width, height, output_desc.Format, hdr_mode, requested_stack,
-        split_working_sizes ? pass_look_wanted[0] : look_chain.wanted, false,
+        first_look_surfaces, false,
         present != nullptr ? &present->units : nullptr, nullptr, control_mask_eligible, &workset_rejection);
   }();
   // The NR features themselves are ensured per stack pass inside the chain
@@ -21176,6 +21181,11 @@ inline bool RecordInlinePreSR(
   }
   const bool split_working_sizes = independent_pair
       && (pass_widths[1] != nr_input_width || pass_heights[1] != nr_input_height);
+  // Separate model grids still share this group's original and final color
+  // surfaces in the first workset.
+  const uint32_t first_look_surfaces = (split_working_sizes
+      ? pass_look_wanted[0] | (look_chain.wanted & (kLookSurfaceChainExit | kLookSurfaceChainReference | kLookSurfaceChainValidity))
+      : look_chain.wanted);
   const char* workset_rejection = nullptr;
   FinalResources* workset = codec_ok && control_mask_pipeline_ok
                                 ? EnsureWorkset(
@@ -21189,7 +21199,7 @@ inline bool RecordInlinePreSR(
                                       color_desc.Format,
                                       hdr_mode,
                                       requested_stack,
-                                      split_working_sizes ? pass_look_wanted[0] : look_chain.wanted,
+                                      first_look_surfaces,
                                       true, nullptr, nullptr, control_mask_eligible, &workset_rejection)
                                 : nullptr;
   FinalResources* second_workset = nullptr;

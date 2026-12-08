@@ -153,7 +153,9 @@ int Run() {
       return DirectX::PackedVector::XMConvertFloatToHalf(static_cast<float>(v) / 255.f);
     };
     uint32_t owner_number = 0;
-    const auto arm = [&](bool endpoint, uint32_t mode) {
+    const auto arm = [&](bool endpoint, uint32_t mode, uint32_t tail_grid = 16u) {
+      native::pass_resolution_mode[0] = (tail_grid == extent ? 0u : 2u);
+      native::pass_resolution_scale[0] = static_cast<float>(tail_grid) / extent;
       native::look_chain_exit_experiment = endpoint;
       native::look_accumulation_mode = mode;
       const auto* owner = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xE4200} + owner_number++);
@@ -186,8 +188,9 @@ int Run() {
                      .look_dispatches = native::look_stability_passes.load() - dispatches0};
         for (size_t pass = 0; pass < evaluations.size(); ++pass) {
           const auto& invocation = evaluations[pass];
-          Check(invocation.preset == pass + 1 && invocation.input.width == extent && invocation.input.height == extent,
-                "Look chain preserves the actual two model presets and 1:1 working grids");
+          const uint32_t grid = (pass == 0 ? extent : tail_grid);
+          Check(invocation.preset == pass + 1 && invocation.input.width == grid && invocation.input.height == grid,
+                "Look chain preserves the actual two model presets and their resolved working grids");
           result.model_input[pass] = half_red(invocation.input);
           if (!fail_tail || pass == 0) result.model_output[pass] = half_red(invocation.output);
         }
@@ -197,6 +200,10 @@ int Run() {
           const auto& timeline = slot.look_history.state.timeline;
           if (timeline.published == 0) continue;
           Check(timeline.layout.chain_passes == (endpoint ? 2u : 0u), "history records the actual placement");
+          if (endpoint) {
+            Check(slot.look_history.width == extent && slot.look_history.height == extent,
+                  "chain endpoint maintains the actual output grid even when models differ");
+          }
           ++result.histories;
           result.observation_sequence = std::max(result.observation_sequence, timeline.observation.source.sequence);
           result.observation_ns = std::max(result.observation_ns, timeline.observation.time.ticks);
@@ -302,6 +309,10 @@ int Run() {
       Check(a_plus[index].histories == 2 && b_plus[index].histories == 1,
             "plus maintains the same A/B publication topology");
     }
+    const auto scaled_a = arm(false, 1, 12);
+    const auto scaled_b = arm(true, 1, 12);
+    Check(scaled_a[1].histories == 2 && scaled_b[1].histories == 1,
+          "a legal 16x16 and 12x12 model pair uses a single 16x16 exit in the chain arm");
     native::look_chain_exit_experiment = false;
     native::look_chain_test_clock_ns = 0;
     native::ngx_slot_real[0].evaluate = nullptr;
