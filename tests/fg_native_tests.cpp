@@ -798,6 +798,7 @@ static NVSDK_NGX_Result NVSDK_CONV EvaluateEditModelFixture(
 
 #include "nr_edit_reuse_gpu_cases.hpp"
 #include "look_chain_exit_cases.hpp"
+#include "look_chain_exit_replay_cases.hpp"
 #include "nr_edit_reuse_render_cases.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "nr_fg_output_marker_gpu_cases.hpp"
@@ -981,6 +982,14 @@ int main(int argc, char** argv) {
     return control_mask_gpu_cases::RunNativeNgx(
         argv[2], false, renodx::addons::dlss5::internal::kControlMaskRgb, false, false, false, false, true);
   }
+  if (argc == 3 && std::strcmp(argv[1], "--look-chain-replay-check") == 0) {
+    return look_chain_exit_replay_cases::CheckInput(argv[2]);
+  }
+  if (argc == 6 && std::strcmp(argv[1], "--look-chain-exit-replay") == 0) {
+    const std::string_view mode(argv[5]);
+    if (mode != "images" && mode != "timing") return 1;
+    return look_chain_exit_replay_cases::Run(argv[2], argv[3], argv[4], mode == "timing");
+  }
   if (argc == 3 && std::strcmp(argv[1], "--nr-edit-reuse-history") == 0) {
     return control_mask_gpu_cases::RunNativeNgx(
         argv[2], false, renodx::addons::dlss5::internal::kControlMaskRgb, false, false, false, true);
@@ -1039,6 +1048,8 @@ int main(int argc, char** argv) {
                     || std::strcmp(argv[1], "--bridge-xefg-original-fg-first") == 0
                     || std::strcmp(argv[1], "--original-proxy-warm") == 0
                     || std::strcmp(argv[1], "--original-proxy-present-guide-completion") == 0
+                    || std::strcmp(argv[1], "--look-chain-exit-replay") == 0
+                    || std::strcmp(argv[1], "--look-chain-replay-check") == 0
                     || std::strcmp(argv[1], "--nr-edit-reuse-history") == 0
                     || std::strcmp(argv[1], "--nr-edit-reuse-jitter") == 0
                     || std::strcmp(argv[1], "--nr-edit-reuse-cache") == 0
