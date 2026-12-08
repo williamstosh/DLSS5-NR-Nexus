@@ -166,6 +166,8 @@ struct UpscaledReplayStatus {
   uint64_t payload_bytes = 0;
   const char* phase = "idle";
   const char* reason = "";
+  const char* rejected_plane = nullptr;
+  D3D12_RESOURCE_DESC rejected_desc{};
 };
 #endif
 
@@ -1069,6 +1071,10 @@ inline uint32_t DiagnosticPixelBytes(DXGI_FORMAT format) {
     default:
       return 0;
   }
+}
+
+inline constexpr bool IsPackedDepth32(DXGI_FORMAT format) {
+  return format == DXGI_FORMAT_R32G8X24_TYPELESS || format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
 }
 
 inline bool DiagnosticFootprintValid(const DiagnosticPlane& plane) {
@@ -3270,8 +3276,11 @@ inline bool WriteUpscaledReplayFrame(const std::filesystem::path& directory, Rep
     raw.close();
     if (!raw) return false;
     meta << name << "=" << raw_path.filename().string() << '\n'
-         << name << ".dxgi=" << static_cast<uint32_t>(plane.source_format) << '\n'
-         << name << ".width=" << plane.width << '\n' << name << ".height=" << plane.height << '\n'
+         << name << ".dxgi=" << static_cast<uint32_t>(plane.source_format) << '\n';
+    if (plane.format != plane.source_format) {
+      meta << name << ".footprint_dxgi=" << static_cast<uint32_t>(plane.format) << '\n';
+    }
+    meta << name << ".width=" << plane.width << '\n' << name << ".height=" << plane.height << '\n'
          << name << ".row_bytes=" << row_bytes << '\n';
   }
   meta << "complete=1\n";
@@ -4486,7 +4495,7 @@ inline bool PrepareDiagnosticPlane(
   internal::DiagnosticPlane plane{
       .name = name, .width = width, .height = height, .footprint = footprint, .total_bytes = total_bytes, .format = desc.Format};
   plane.source_format = desc.Format;
-  if (desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS || desc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
+  if (internal::IsPackedDepth32(desc.Format)) {
     // D3D12 subresource 0 is the depth plane: its buffer footprint stores one float per pixel, without stencil.
     plane.format = footprint.Footprint.Format;
   }
@@ -5899,9 +5908,17 @@ inline bool RecordUpscaledReplay(ID3D12Device* device, ID3D12GraphicsCommandList
           })) return fail("aliased_input_planes");
       auto& plane = frame->planes[i];
       const auto desc = input[i].resource->GetDesc();
+      const bool packed_depth = i == 2u && IsPackedDepth32(desc.Format);
+      const auto reject_plane = [&](const char* reason) {
+        replay_status.rejected_plane = kReplayPlaneNames[i];
+        replay_status.rejected_desc = desc;
+        return fail(reason);
+      };
       if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width == 0 || desc.Width > 1920
           || desc.Height == 0 || desc.Height > 1080 || desc.DepthOrArraySize != 1
-          || desc.SampleDesc.Count != 1 || DiagnosticPixelBytes(desc.Format) == 0) return fail("input_plane_layout_unsupported");
+          || desc.SampleDesc.Count != 1 || (!packed_depth && DiagnosticPixelBytes(desc.Format) == 0)) {
+        return reject_plane("input_plane_layout_unsupported");
+      }
       if (i < 3 && (visible[i].width == 0 || visible[i].height == 0
           || visible[i].x >= desc.Width || visible[i].y >= desc.Height
           || visible[i].width > desc.Width - visible[i].x
@@ -5913,8 +5930,13 @@ inline bool RecordUpscaledReplay(ID3D12Device* device, ID3D12GraphicsCommandList
       uint64_t unpadded_row = 0;
       uint32_t rows = 0;
       device->GetCopyableFootprints(&desc, 0, 1, 0, &plane.footprint, &rows, &unpadded_row, &plane.total_bytes);
-      if (unpadded_row != uint64_t(plane.width) * DiagnosticPixelBytes(plane.format)
-          || rows != plane.height || !DiagnosticFootprintValid(plane)) return fail("input_plane_footprint_unsupported");
+      // Subresource zero is one 32-bit depth value, not the packed resource or the stencil plane.
+      if (packed_depth) plane.format = plane.footprint.Footprint.Format;
+      if ((packed_depth && plane.format != DXGI_FORMAT_R32_TYPELESS && plane.format != DXGI_FORMAT_R32_FLOAT)
+          || unpadded_row != uint64_t(plane.width) * DiagnosticPixelBytes(plane.format)
+          || rows != plane.height || !DiagnosticFootprintValid(plane)) {
+        return reject_plane("input_plane_footprint_unsupported");
+      }
       frame->allocation_bytes += plane.total_bytes;
       payload += unpadded_row * rows;
     }

@@ -827,12 +827,20 @@ inline Json Execute(const Json& request) {
     }
     const auto capture = screenshot::ReadUpscaledReplay();
     const auto directory = capture.directory.u8string();
-    return {{"id", *id}, {"ok", accepted}, {"status", accepted ? capture.phase : "rejected"},
+    Json result{{"id", *id}, {"ok", accepted}, {"status", accepted ? capture.phase : "rejected"},
         {"reason", accepted ? capture.reason : "invalid_or_unavailable_replay_request"},
         {"state", ProcessIdentityState()},
         {"capture", {{"directory", std::string(directory.begin(), directory.end())},
              {"requested", capture.requested}, {"recorded", capture.recorded}, {"saved", capture.saved},
              {"payload_bytes", capture.payload_bytes}, {"status", capture.phase}, {"reason", capture.reason}}}};
+    if (capture.rejected_plane != nullptr) {
+      const auto& desc = capture.rejected_desc;
+      result["capture"]["rejected_layout"] = {
+          {"plane", capture.rejected_plane}, {"dxgi", static_cast<uint32_t>(desc.Format)},
+          {"extent", {desc.Width, desc.Height}}, {"layers", desc.DepthOrArraySize},
+          {"samples", desc.SampleDesc.Count}, {"dimension", static_cast<uint32_t>(desc.Dimension)}};
+    }
+    return result;
   }
   const bool marker_operation = *operation == "fg_output_marker";
   const bool consumer_operation = *operation == "fg_consumer_capture";

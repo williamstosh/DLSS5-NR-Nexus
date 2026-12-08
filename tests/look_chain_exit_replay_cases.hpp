@@ -17,6 +17,7 @@ using Json = nlohmann::json;
 struct Plane {
   fs::path path;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  DXGI_FORMAT footprint_format = DXGI_FORMAT_UNKNOWN;
   uint32_t width = 0, height = 0, row_bytes = 0;
 };
 
@@ -164,8 +165,17 @@ std::vector<Frame> Read(const fs::path& input) {
                .width = Number<uint32_t>(fields.at(name + ".width")),
                .height = Number<uint32_t>(fields.at(name + ".height")),
                .row_bytes = Number<uint32_t>(fields.at(name + ".row_bytes"))};
+      plane.footprint_format = plane.format;
+      const auto footprint = fields.find(name + ".footprint_dxgi");
+      const bool packed_depth = addon::screenshot::internal::IsPackedDepth32(plane.format);
+      if (packed_depth || footprint != fields.end()) {
+        Check(i == 2 && packed_depth && footprint != fields.end(), "packed footprint belongs to original depth plane zero");
+        plane.footprint_format = static_cast<DXGI_FORMAT>(Number<uint32_t>(footprint->second));
+        Check(plane.footprint_format == DXGI_FORMAT_R32_TYPELESS || plane.footprint_format == DXGI_FORMAT_R32_FLOAT,
+              "packed depth plane zero must contain one 32-bit float per pixel");
+      }
       const auto pixel_bytes = (plane.format == DXGI_FORMAT_R16G16B16A16_UNORM ? 8u
-          : addon::screenshot::internal::DiagnosticPixelBytes(plane.format));
+          : addon::screenshot::internal::DiagnosticPixelBytes(plane.footprint_format));
       Check(plane.width > 0 && plane.height > 0 && plane.width <= 8192 && plane.height <= 8192 && pixel_bytes > 0
           && plane.row_bytes == plane.width * pixel_bytes && fs::canonical(plane.path).parent_path() == directory
           && fs::is_regular_file(plane.path) && fs::file_size(plane.path) == static_cast<uint64_t>(plane.row_bytes) * plane.height,
@@ -200,7 +210,8 @@ std::vector<Frame> Read(const fs::path& input) {
       for (size_t i = 0; i != f.planes.size(); ++i) {
         const auto& a = f.planes[i];
         const auto& b = first.planes[i];
-        Check(a.format == b.format && a.width == b.width && a.height == b.height, "capture reallocates a replay plane");
+        Check(a.format == b.format && a.footprint_format == b.footprint_format && a.width == b.width && a.height == b.height,
+              "capture reallocates a replay plane");
       }
     }
     frames.push_back(std::move(f));
@@ -331,7 +342,9 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
       const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
       auto format = plane.format;
       auto flags = (state == uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE);
-      if (format == DXGI_FORMAT_D32_FLOAT) flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+      if (format == DXGI_FORMAT_D32_FLOAT || addon::screenshot::internal::IsPackedDepth32(format)) {
+        flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+      }
       const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
           .Width = plane.width, .Height = plane.height, .DepthOrArraySize = 1, .MipLevels = 1,
           .Format = format, .SampleDesc = {1, 0}, .Flags = flags};
@@ -376,6 +389,12 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
       const auto upload = [&](size_t i) {
         if (textures[i] == nullptr) return;
         transfers[i] = gpu.CreateTextureTransfer(textures[i].Get());
+        const auto& plane = f.planes[i];
+        if (addon::screenshot::internal::IsPackedDepth32(plane.format)) {
+          Check(transfers[i].footprint.Footprint.Format == plane.footprint_format
+                    && transfers[i].row_bytes == plane.row_bytes,
+                "recreated packed depth has the original plane-zero footprint");
+        }
         gpu.Transition(textures[i].Get(), NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_DEST);
         gpu.UploadTexture(textures[i].Get(), transfers[i], bytes[i].data(), bytes[i].size(), f.planes[i].row_bytes);
         gpu.Transition(textures[i].Get(), D3D12_RESOURCE_STATE_COPY_DEST, NATIVE_INPUT_STATE);
