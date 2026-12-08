@@ -2121,8 +2121,8 @@ inline bool ngx_slot_used[kMaxNgxSlots] = {};
 // cleared, for the funnel's ngx_hooked rung - see CollectFunnelInputs.
 inline std::atomic_bool ngx_ever_hooked = false;
 inline HMODULE ngx_slot_module[kMaxNgxSlots] = {};
-// Modules whose detour attempt failed (no resolvable exports, or a Detours
-// failure).  Until v6.8.0-alpha29 a failure wrote the module off for the
+// Modules with D3D12 NGX exports whose detour attempt failed.
+// Until v6.8.0-alpha29 a failure wrote the module off for the
 // WHOLE SESSION, and that is a permanent-off mode: one failed install at
 // start-up cost the user Neural Rendering until they restarted the game,
 // with a log that looked healthy afterwards because the failure was named
@@ -26984,21 +26984,34 @@ inline NgxSlotGuard ngx_slot_guard[kMaxNgxSlots];
 // Copies refused because every slot was taken, each named once.
 inline std::unordered_set<HMODULE> ngx_refused_modules;
 
+inline constexpr std::array kNgx12HookExports{
+    "NVSDK_NGX_D3D12_CreateFeature",
+    "NVSDK_NGX_D3D12_EvaluateFeature",
+    "NVSDK_NGX_D3D12_EvaluateFeature_C",
+    "NVSDK_NGX_D3D12_ReleaseFeature",
+};
+
+inline bool HasNgx12HookExports(HMODULE module) {
+  return std::ranges::any_of(kNgx12HookExports, [module](const char* name) {
+    return GetProcAddress(module, name) != nullptr;
+  });
+}
+
 inline NgxSlotHooks MakeNgxHookItems(int slot) {
   return {{
-      {"NVSDK_NGX_D3D12_CreateFeature",
+      {kNgx12HookExports[0],
        reinterpret_cast<void**>(&ngx_slot_real[slot].create),
        reinterpret_cast<void*>(kNgxCreateWrappers[slot]),
        &ngx_slot_guard[slot].records[0]},
-      {"NVSDK_NGX_D3D12_EvaluateFeature",
+      {kNgx12HookExports[1],
        reinterpret_cast<void**>(&ngx_slot_real[slot].evaluate),
        reinterpret_cast<void*>(kNgxEvaluateWrappers[slot]),
        &ngx_slot_guard[slot].records[1]},
-      {"NVSDK_NGX_D3D12_EvaluateFeature_C",
+      {kNgx12HookExports[2],
        reinterpret_cast<void**>(&ngx_slot_real[slot].evaluate_c),
        reinterpret_cast<void*>(kNgxEvalCWrappers[slot]),
        &ngx_slot_guard[slot].records[2]},
-      {"NVSDK_NGX_D3D12_ReleaseFeature",
+      {kNgx12HookExports[3],
        reinterpret_cast<void**>(&ngx_slot_real[slot].release),
        reinterpret_cast<void*>(kNgxReleaseWrappers[slot]),
        &ngx_slot_guard[slot].records[3]},
@@ -27318,6 +27331,12 @@ inline bool TryHookNgxModule(
   const auto backing_off = ngx_failed_modules.find(module);
   const bool retrying = backing_off != ngx_failed_modules.end();
   if (retrying && present_generation < backing_off->second.next_attempt_present) {
+    return false;
+  }
+  if (!HasNgx12HookExports(module)) {
+    if (retrying) {
+      ngx_failed_modules.erase(backing_off);
+    }
     return false;
   }
   // A latched write-off cannot be told apart from "it worked" by any test
@@ -27717,7 +27736,9 @@ inline void InstallHooks() {
     int slot = -1;
     if (!FindNgxSlot(kNgx12Slots, candidate.module, &slot)) continue;
     if (slot < 0) {
-      NoteNgxSlotsFull(kNgx12Slots, candidate.module, candidate.log_path);
+      if (HasNgx12HookExports(candidate.module)) {
+        NoteNgxSlotsFull(kNgx12Slots, candidate.module, candidate.log_path);
+      }
       continue;
     }
     const bool primary = candidate.is_core && !primary_set;
@@ -27735,10 +27756,9 @@ inline void InstallHooks() {
         hook_surface.unknown.fetch_add(1, std::memory_order_relaxed);
         Log(reshade::log::level::warning,
             "hooked NGX module by scan: " + NarrowPath(candidate.display.c_str())
-                + " is not a known NGX core or DLSS plugin name; every nvngx*"
-                  " module except the NR runtime, frame generation and DeepDVC"
-                  " is detoured, and its calls pass through unless they are a"
-                  " DLSS evaluate");
+                + " is not a known NGX core or DLSS plugin name; D3D12 NGX exports"
+                  " in nvngx* modules are eligible except the NR runtime, frame"
+                  " generation and DeepDVC. Non-DLSS evaluates pass through");
       }
     }
   }

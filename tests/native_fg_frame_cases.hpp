@@ -189,6 +189,17 @@ inline int Run() {
   mock_calls.store(0);
   mock_result = sl::Result::eOk;
   try {
+    {
+      const HMODULE unrelated = GetModuleHandleW(L"kernel32.dll");
+      check(unrelated != nullptr, "unrelated loaded module for the D3D12 NGX probe");
+      renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+      int slot = -1;
+      check(runtime::FindNgxSlot(runtime::kNgx12Slots, unrelated, &slot) && slot >= 0,
+          "the D3D12 NGX probe has a free detour slot");
+      check(!runtime::TryHookNgxModule(unrelated, slot, false, L"kernel32.dll")
+              && !runtime::ngx_slot_used[slot] && !runtime::ngx_failed_modules.contains(unrelated),
+          "a module without D3D12 NGX exports claims no slot and schedules no retry");
+    }
     source::Activate();
     const auto generation = options::CurrentFrame(output).generation;
     check(!options::CurrentFrame(output).available, "an SDK scope cannot be invented before a real marker");
