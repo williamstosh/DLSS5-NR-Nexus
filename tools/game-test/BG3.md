@@ -12,3 +12,13 @@ Output is a JSON match receipt; 0 means matched and 1 means the target was not f
 The default main-menu route opens Load Game to pick the exact save. Pass --continue-target-proven only if the current Continue choice was verified independently. With the menu and save strings kept in the invoking task, no player's save identifier is recorded in the source. The network check requires the exact requested ID then the LoadSession to LoadLevel transition in the same suffix; it detects an unexpected request and does not establish frame generation, NR or final presentation.
 
 Evidence: the earlier BG3 Vulkan regression flow kept bg3_exact_save_menu.py with run-bg3-estimation-toggle-off.py in temporary task artifacts. Its cited windows reached the exact scene and collected receipts, but the retained Steam process records, including the inspected 16 Vulkan guide/estimation results, did not qualify the task-owned termination path. This is the reusable recognition only. The software tests exercise exact save choice, ambiguous menus, and the log ordering. Neither the historical results nor these tests establish a new unattended launcher.
+
+## Actual Vulkan After-SR source
+
+For a DEV source qualification, use After SR and temporarily enable the existing
+edit trace (NREditTrace=1). Read the fresh post-load Vulkan SR source contract
+record. It reports the observed Vulkan view and resource formats, the flags from
+the same DLSS feature's Create call, and the route's content classification.
+A flags read failure is explicit (flags_known=0); do not interpret it as SDR.
+The swapchain or Windows display HDR mode is a separate record. The source
+record precedes NR execution and does not claim any model call or presentation.

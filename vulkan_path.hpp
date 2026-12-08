@@ -319,6 +319,9 @@ struct Feature {
   reshade::api::resource commit = {};
   reshade::api::resource_view commit_view = {};
   bool commit_cleared = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bool sr_create_flags_known = false;
+#endif
 };
 inline std::unordered_map<const NVSDK_NGX_Handle*, Feature> features;
 inline std::vector<Feature> released_features;  // runtime_mutex
@@ -2888,6 +2891,21 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                    ? 2u
                    : std::max(hdr_mode, 1u);
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (edit_trace_enabled.load(std::memory_order_relaxed) && !input.vulkan_present_route
+      && group.stage == stage_plan::Stage::UPSCALED
+      && (feature.ngx.sr_sequence == 1 || feature.ngx.sr_sequence % 60 == 0)) {
+    std::ostringstream text;
+    text << "Vulkan SR source contract stage=after_sr sequence=" << feature.ngx.sr_sequence
+         << " vk_view_format=" << static_cast<uint32_t>(out.Format)
+         << " resource_format=" << static_cast<uint32_t>(output_desc.texture.format)
+         << " flags_known=" << feature.sr_create_flags_known
+         << " create_flags=" << feature.create_flags
+         << " is_hdr=" << ((feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0)
+         << " hdr_mode=" << hdr_mode << " resource=" << resource_width << 'x' << resource_height;
+    Log(reshade::log::level::info, text.str());
+  }
+#endif
   if (const NrDeclineReason decline = EnsureRuntime(
           game_device.load(std::memory_order_relaxed), input.vulkan_present_route);
       decline != NrDeclineReason::kCount) {
@@ -4784,12 +4802,23 @@ inline NVSDK_NGX_Result CreateBody(Entry entry, VkDevice device,
     return result;
   }
   int32_t flags = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bool flags_known = false;
+#endif
   if (parameters != nullptr) {
-    NVSDK_NGX_Parameter_GetI(parameters, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
-                             &flags);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto flags_result =
+#endif
+        NVSDK_NGX_Parameter_GetI(parameters, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, &flags);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    flags_known = NVSDK_NGX_SUCCEED(flags_result);
+#endif
   }
   RuntimeLock lock(runtime_mutex);
   features[*output_handle] = {feature, static_cast<uint32_t>(flags)};
+#if defined(NR_NEXUS_DEV_CONTROL)
+  features[*output_handle].sr_create_flags_known = flags_known;
+#endif
   {
     std::shared_lock lists_lock(command_lists_mutex);
     if (const auto found = command_lists.find(command_buffer); found != command_lists.end()) {
