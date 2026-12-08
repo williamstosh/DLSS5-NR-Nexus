@@ -19,11 +19,12 @@
 #include <utility>
 #include <vector>
 
+#include "vfg_configuration.hpp"
 #include "vfg_generator_dx12_abi.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::vfg {
 
-inline constexpr uint32_t SLOT_COUNT = 3;
+inline constexpr uint32_t INPUT_SLOT_COUNT = 3;
 
 enum class Status : uint8_t {
   OK,
@@ -39,6 +40,7 @@ enum class Status : uint8_t {
   CUDA_FAILED,
   MODEL_LOAD_FAILED,
   EVALUATION_FAILED,
+  OUTPUT_ALLOCATION_FAILED,
   OUTPUT_NOT_READY,
   INVALID_STATE,
 };
@@ -163,14 +165,73 @@ struct Resources {
   ComPtr<ID3D12Fence> input_fence;
   ComPtr<ID3D12Fence> output_fence;
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-  std::array<Slot, SLOT_COUNT> inputs{};
-  std::array<Slot, SLOT_COUNT> outputs{};
+  D3D12_RESOURCE_DESC buffer_desc{};
+  uint64_t allocation_bytes = 0;
+  int pixel_format = 0;
+  int component_type = 0;
+  unsigned char image_layout = 0;
+  std::array<Slot, INPUT_SLOT_COUNT> inputs{};
+  std::array<Slot, MAX_OUTPUT_SLOTS> outputs{};
   CudaContext context = nullptr;
   CudaStream stream = nullptr;
   CudaSemaphore input_semaphore = nullptr;
   CudaSemaphore output_semaphore = nullptr;
   Effect effect = nullptr;
   bool stream_pending = false;
+
+  [[nodiscard]] Error AllocateSlot(Slot& slot) noexcept {
+    const D3D12_HEAP_PROPERTIES heap{
+        .Type = D3D12_HEAP_TYPE_DEFAULT,
+        .CreationNodeMask = 1,
+        .VisibleNodeMask = 1,
+    };
+    const HRESULT allocated = device->CreateCommittedResource(
+        &heap, D3D12_HEAP_FLAG_SHARED, &buffer_desc, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(slot.buffer.GetAddressOf()));
+    if (FAILED(allocated)) return {Status::D3D12_FAILED, "CreateCommittedResource", allocated};
+    SharedHandle shared;
+    const HRESULT exported = device->CreateSharedHandle(slot.buffer.Get(), nullptr, GENERIC_ALL, nullptr, &shared.handle);
+    if (FAILED(exported)) return {Status::D3D12_FAILED, "CreateSharedHandle(buffer)", exported};
+    const MemoryImport memory{
+        .type = D3D12_RESOURCE_HANDLE,
+        .win32 = {.handle = shared.handle},
+        .size = allocation_bytes,
+        .flags = DEDICATED_MEMORY,
+    };
+    if (const int result = cuda.import_memory(&slot.memory, &memory); result != 0) {
+      return {Status::CUDA_FAILED, "cuImportExternalMemory", result};
+    }
+    const BufferMapping mapping{.size = buffer_desc.Width};
+    if (const int result = cuda.map_buffer(&slot.pixels, slot.memory, &mapping); result != 0) {
+      return {Status::CUDA_FAILED, "cuExternalMemoryGetMappedBuffer", result};
+    }
+    const auto& image = footprint.Footprint;
+    if (const int result = vfx.init_image(
+            &slot.image, image.Width, image.Height, static_cast<int>(image.RowPitch), reinterpret_cast<void*>(slot.pixels),
+            pixel_format, component_type, image_layout, IMAGE_CUDA_MEMORY);
+        result != 0) {
+      return {Status::ABI_UNAVAILABLE, "NvCVImage_Init", result};
+    }
+    return {};
+  }
+
+  [[nodiscard]] Error FreeSlot(Slot& slot) noexcept {
+    if (slot.pixels != 0) {
+      if (const int result = cuda.free_buffer(slot.pixels); result != 0) {
+        return {Status::CUDA_FAILED, "cuMemFree_v2", result};
+      }
+      slot.pixels = 0;
+    }
+    if (slot.memory != nullptr) {
+      if (const int result = cuda.destroy_memory(slot.memory); result != 0) {
+        return {Status::CUDA_FAILED, "cuDestroyExternalMemory", result};
+      }
+      slot.memory = nullptr;
+    }
+    slot.buffer.Reset();
+    slot.image = {};
+    return {};
+  }
 
   [[nodiscard]] Error Drain() noexcept {
     if (!stream_pending) return {};
@@ -209,7 +270,8 @@ class Generator {
     }
     if (info.device == nullptr || info.width == 0 || info.height == 0
         || info.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || info.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
-        || info.model > 2 || (info.format != DXGI_FORMAT_R8G8B8A8_UNORM && info.format != DXGI_FORMAT_B8G8R8A8_UNORM)) {
+        || info.model > 2 || (info.format != DXGI_FORMAT_R8G8B8A8_UNORM && info.format != DXGI_FORMAT_B8G8R8A8_UNORM
+                              && info.format != DXGI_FORMAT_R10G10B10A2_UNORM)) {
       return fail({Status::INVALID_ARGUMENT, "CreateInfo"});
     }
     if (!info.sdk_root.is_absolute()) return fail({Status::SDK_NOT_INSTALLED, "SDK root"});
@@ -432,10 +494,13 @@ class Generator {
     if (auto result = import_fence(&resources.input_fence, &resources.input_semaphore); !result.Ok()) return fail(result);
     if (auto result = import_fence(&resources.output_fence, &resources.output_semaphore); !result.Ok()) return fail(result);
 
-    int pixel_format = 0;
-    int component_type = 0;
-    unsigned char layout = 0;
-    if (const int result = vfx.from_dxgi_format(info.format, &pixel_format, &component_type, &layout); result != 0) {
+    if (info.format == DXGI_FORMAT_R10G10B10A2_UNORM) {
+      // The 1.3.0.0 DXGI helper omits the packed format accepted by NvCVImage_Init.
+      resources.pixel_format = IMAGE_RGB10A2;
+      resources.component_type = IMAGE_PACKED_32;
+      resources.image_layout = IMAGE_INTERLEAVED;
+    } else if (const int result = vfx.from_dxgi_format(
+            info.format, &resources.pixel_format, &resources.component_type, &resources.image_layout); result != 0) {
       return fail({Status::ABI_UNAVAILABLE, "NvCVImage_FromD3DFormat", result});
     }
     const D3D12_RESOURCE_DESC texture_desc{
@@ -457,7 +522,7 @@ class Generator {
     // NVIDIA receives full pitch even for the final row, which may be only
     // partially covered by the D3D12 copy footprint's total byte count.
     const uint64_t buffer_bytes = static_cast<uint64_t>(pitch) * info.height;
-    const D3D12_RESOURCE_DESC buffer_desc{
+    resources.buffer_desc = {
         .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
         .Width = buffer_bytes,
         .Height = 1,
@@ -466,44 +531,13 @@ class Generator {
         .SampleDesc = {.Count = 1},
         .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
     };
-    const auto allocation = info.device->GetResourceAllocationInfo(0, 1, &buffer_desc);
+    const auto allocation = info.device->GetResourceAllocationInfo(0, 1, &resources.buffer_desc);
     if (allocation.SizeInBytes == UINT64_MAX || allocation.SizeInBytes < buffer_bytes) {
       return fail({Status::D3D12_FAILED, "GetResourceAllocationInfo"});
     }
-    const D3D12_HEAP_PROPERTIES heap{
-        .Type = D3D12_HEAP_TYPE_DEFAULT,
-        .CreationNodeMask = 1,
-        .VisibleNodeMask = 1,
-    };
-    for (auto* ring : {&resources.inputs, &resources.outputs}) {
-      for (auto& slot : *ring) {
-        const HRESULT allocated = info.device->CreateCommittedResource(
-            &heap, D3D12_HEAP_FLAG_SHARED, &buffer_desc, D3D12_RESOURCE_STATE_COMMON,
-            nullptr, IID_PPV_ARGS(slot.buffer.GetAddressOf()));
-        if (FAILED(allocated)) return fail({Status::D3D12_FAILED, "CreateCommittedResource", allocated});
-        SharedHandle shared;
-        const HRESULT exported = info.device->CreateSharedHandle(slot.buffer.Get(), nullptr, GENERIC_ALL, nullptr, &shared.handle);
-        if (FAILED(exported)) return fail({Status::D3D12_FAILED, "CreateSharedHandle(buffer)", exported});
-        const MemoryImport memory{
-            .type = D3D12_RESOURCE_HANDLE,
-            .win32 = {.handle = shared.handle},
-            .size = allocation.SizeInBytes,
-            .flags = DEDICATED_MEMORY,
-        };
-        if (const int result = cuda.import_memory(&slot.memory, &memory); result != 0) {
-          return fail({Status::CUDA_FAILED, "cuImportExternalMemory", result});
-        }
-        const BufferMapping mapping{.size = buffer_bytes};
-        if (const int result = cuda.map_buffer(&slot.pixels, slot.memory, &mapping); result != 0) {
-          return fail({Status::CUDA_FAILED, "cuExternalMemoryGetMappedBuffer", result});
-        }
-        if (const int result = vfx.init_image(
-                &slot.image, info.width, info.height, static_cast<int>(pitch), reinterpret_cast<void*>(slot.pixels),
-                pixel_format, component_type, layout, IMAGE_CUDA_MEMORY);
-            result != 0) {
-          return fail({Status::ABI_UNAVAILABLE, "NvCVImage_Init", result});
-        }
-      }
+    resources.allocation_bytes = allocation.SizeInBytes;
+    for (auto& slot : resources.inputs) {
+      if (const auto allocated = resources.AllocateSlot(slot); !allocated.Ok()) return fail(allocated);
     }
 
     if (const int result = vfx.create("VideoFrameGeneration", &resources.effect); result != 0) {
@@ -527,12 +561,12 @@ class Generator {
   }
 
   [[nodiscard]] SlotView InputSlot(uint32_t slot) const noexcept {
-    if (!resources_ || slot >= SLOT_COUNT) return {};
+    if (!resources_ || slot >= INPUT_SLOT_COUNT) return {};
     return {resources_->inputs[slot].buffer.Get(), resources_->footprint};
   }
 
   [[nodiscard]] SlotView OutputSlot(uint32_t slot) const noexcept {
-    if (!resources_ || slot >= SLOT_COUNT) return {};
+    if (!resources_ || slot >= MAX_OUTPUT_SLOTS || resources_->outputs[slot].pixels == 0) return {};
     return {resources_->outputs[slot].buffer.Get(), resources_->footprint};
   }
 
@@ -554,7 +588,8 @@ class Generator {
       return {Status::INVALID_STATE, "BindPair"};
     }
     if (!failure_.Ok()) return failure_;
-    if (previous >= SLOT_COUNT || current >= SLOT_COUNT || previous == current || multiplier < 2 || multiplier > 4
+    if (previous >= INPUT_SLOT_COUNT || current >= INPUT_SLOT_COUNT || previous == current
+        || multiplier < MIN_MULTIPLIER || multiplier > MAX_MULTIPLIER
         || input_fence_value == 0 || input_fence_value == REMOVED_FENCE_VALUE) {
       return {Status::INVALID_ARGUMENT, "BindPair"};
     }
@@ -611,7 +646,7 @@ class Generator {
       return {.error = {Status::INVALID_STATE, "GeneratePhase"}};
     }
     if (!failure_.Ok()) return {.error = failure_};
-    if (phase <= last_phase_ || phase >= multiplier_ || output_slot >= SLOT_COUNT
+    if (phase <= last_phase_ || phase >= multiplier_ || output_slot >= MAX_OUTPUT_SLOTS
         || (used_outputs_ & (1u << output_slot)) != 0) {
       return {.error = {Status::INVALID_ARGUMENT, "GeneratePhase"}};
     }
@@ -623,6 +658,15 @@ class Generator {
       failure_ = {Status::CUDA_FAILED, "cuCtxPushCurrent_v2", context.status};
       return {.error = failure_};
     }
+    // Allocate phases on first use so a low multiplier keeps its smaller GPU working set.
+    auto& output = resources.outputs[output_slot];
+    if (output.buffer == nullptr) {
+      if (const auto allocated = resources.AllocateSlot(output); !allocated.Ok()) {
+        failure_ = resources.FreeSlot(output);
+        if (!failure_.Ok()) return {.error = failure_};
+        return {.error = {Status::OUTPUT_ALLOCATION_FAILED, allocated.operation, allocated.native_code}};
+      }
+    }
     const auto output_value = next_output_value_++;
     const auto submit = [&]() -> Error {
       resources.stream_pending = true;
@@ -631,7 +675,7 @@ class Generator {
       if (const int result = api.set_u32(effect, "FrameIndex", phase); result != 0) {
         return {Status::EVALUATION_FAILED, "FrameIndex", result};
       }
-      if (const int result = api.set_image(effect, "DstImage0", &resources.outputs[output_slot].image); result != 0) {
+      if (const int result = api.set_image(effect, "DstImage0", &output.image); result != 0) {
         return {Status::EVALUATION_FAILED, "DstImage0", result};
       }
       if (const int result = api.run(effect, 1); result != 0) {
@@ -712,16 +756,8 @@ class Generator {
           }
           // Device loss can invalidate CUDA mappings before explicit cleanup.
           if (!device_removed) {
-            for (auto* ring : {&resources.outputs, &resources.inputs}) {
-              for (auto& slot : *ring) {
-                if (slot.pixels != 0 && resources.cuda.free_buffer(slot.pixels) == 0) {
-                  slot.pixels = 0;
-                }
-                if (slot.pixels == 0 && slot.memory != nullptr && resources.cuda.destroy_memory(slot.memory) == 0) {
-                  slot.memory = nullptr;
-                }
-              }
-            }
+            for (auto& slot : resources.outputs) (void)resources.FreeSlot(slot);
+            for (auto& slot : resources.inputs) (void)resources.FreeSlot(slot);
             for (auto* semaphore : {&resources.output_semaphore, &resources.input_semaphore}) {
               if (*semaphore != nullptr && resources.cuda.destroy_fence(*semaphore) == 0) {
                 *semaphore = nullptr;

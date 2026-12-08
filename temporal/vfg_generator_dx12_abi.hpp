@@ -110,6 +110,9 @@ struct CudaApi {
 using Effect = struct EffectHandle*;
 inline constexpr unsigned int VFX_VERSION = 0x01030000;
 inline constexpr unsigned int IMAGE_CUDA_MEMORY = 1;
+inline constexpr int IMAGE_RGB10A2 = 13;
+inline constexpr int IMAGE_PACKED_32 = 11;
+inline constexpr unsigned char IMAGE_INTERLEAVED = 0;
 
 struct Image {
   unsigned int width;
