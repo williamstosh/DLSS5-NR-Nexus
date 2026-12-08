@@ -470,7 +470,7 @@ class MonitorTests(unittest.TestCase):
         self.runner.time.sleep.side_effect = worker_progress
         return script, capture
 
-    def test_acceptance_child_waits_for_outer_deployment_restoration(self):
+    def assert_acceptance_child_waits_for_outer_deployment_restoration(self, exit_code, outcome):
         lifecycle = self.runner.output_lifecycle
         outer = self.root / 'acceptance-fixture'
         lifecycle.initialize(outer)
@@ -480,9 +480,12 @@ class MonitorTests(unittest.TestCase):
         acceptance = dict(capture_run_owner_id=metadata['runId'], test_changes_restored=False)
         self.runner.dump(outer / 'receipt.json', acceptance)
         self.out = outer / 'game-runs' / 'game'
-        self.configure_automatic_capture()
+        self.configure_automatic_capture(exit_code=exit_code, complete=exit_code == 0)
         final = self.run_and_read()
         self.assertEqual(final['guard'], 'verified_original_hashes_and_released')
+        self.assertEqual(final['result'], outcome.lower())
+        guard = json.loads((self.out / 'guard-complete.json').read_text(encoding='utf-8'))
+        self.assertTrue(guard['collectors_stopped'])
         raw = self.out / 'capture-work/frames.rgba'
         self.assertTrue(raw.exists(), 'Inner runner released before outer deployment restore')
         state = lifecycle._read(self.out)
@@ -496,9 +499,18 @@ class MonitorTests(unittest.TestCase):
         self.assertTrue(raw.exists())
         acceptance.update(finished_utc='2026-12-08', test_changes_restored=True)
         self.runner.dump(outer / 'receipt.json', acceptance)
-        self.assertEqual(cleanup.finish_recovered(self.out)['status'], 'Passed')
+        self.assertEqual(cleanup.finish_recovered(self.out)['status'], outcome)
         self.assertFalse(raw.exists())
         self.assertTrue((self.out / 'reduced.json').exists())
+        if exit_code:
+            self.assertEqual(json.loads((self.out / 'capture-failed.json').read_text())['exit_code'], exit_code)
+            self.assertTrue((self.out / 'automatic-capture.log').exists())
+
+    def test_acceptance_child_waits_for_outer_deployment_restoration(self):
+        self.assert_acceptance_child_waits_for_outer_deployment_restoration(0, 'Passed')
+
+    def test_failed_capture_waits_for_outer_restore_then_remains_failed(self):
+        self.assert_acceptance_child_waits_for_outer_deployment_restoration(1, 'Failed')
 
     def test_abandoned_controller_requires_actual_recovery_before_resuming(self):
         lifecycle = self.runner.output_lifecycle
@@ -610,7 +622,7 @@ for role, name in (("intermediates", "preview.dat"), ("review_only", "original.d
 """ + ("""
 owner = json.loads((out / "owned-process.json").read_text(encoding="utf-8"))
 (out / "capture-complete.json").write_text(json.dumps(dict(pid=owner["pid"], completed=True)))
-""" if publish_completion else ""), encoding='utf-8')
+""" if publish_completion else "raise SystemExit(1)"), encoding='utf-8')
         self.cfg['capture_script_sha256'] = self.runner.sha(script)
         launch_worker = self.popen.side_effect
 
@@ -623,7 +635,7 @@ owner = json.loads((out / "owned-process.json").read_text(encoding="utf-8"))
             local_env = os.environ | dict.fromkeys(('TEMP', 'TMP', 'TMPDIR'), str(self.root))
             child = subprocess.Popen(command, cwd=self.root, env=local_env, **kwargs)
             child.wait(timeout=10)
-            self.assertEqual(child.returncode, 0)
+            self.assertEqual(child.returncode, 0 if publish_completion else 1)
             return child
 
         self.popen.side_effect = launch
@@ -632,14 +644,17 @@ owner = json.loads((out / "owned-process.json").read_text(encoding="utf-8"))
         self.assertEqual(result['result'], 'passed' if publish_completion else 'failed')
         self.assertTrue((self.out / 'conclusion.json').is_file())
         self.assertTrue((self.out / 'capture-review/original.dat').is_file())
-        self.assertEqual((self.out / 'capture-work/preview.dat').is_file(), not publish_completion)
-        self.assertEqual(state['status'], 'Passed' if publish_completion else 'AwaitingRecovery')
-        self.assertEqual(state.get('captureReviewStatus'), 'AwaitingReview' if publish_completion else None)
+        self.assertFalse((self.out / 'capture-work/preview.dat').exists())
+        self.assertEqual(state['status'], 'Passed' if publish_completion else 'Failed')
+        self.assertEqual(state['captureReviewStatus'], 'AwaitingReview')
+        if not publish_completion:
+            self.assertTrue((self.out / 'capture-failed.json').is_file())
+            self.assertTrue((self.out / 'automatic-capture.log').is_file())
 
     def test_new_specialist_uses_the_shared_receipt_and_cleanup(self):
         self.assert_new_specialist_capture(True)
 
-    def test_new_specialist_without_verified_completion_is_protected(self):
+    def test_new_specialist_exit_failure_releases_only_intermediates(self):
         self.assert_new_specialist_capture(False)
 
     def test_changed_capture_script_writes_failure_without_launch_or_retry(self):
@@ -666,9 +681,11 @@ owner = json.loads((out / "owned-process.json").read_text(encoding="utf-8"))
         self.assertFalse((self.out / 'capture-script-result.json').exists())
         self.assertEqual(self.events.count(('capture_launch', True)), 1)
         state = self.runner.output_lifecycle._read(self.out)
-        self.assertEqual(state['status'], 'AwaitingRecovery')
-        self.assertFalse(state['captureCleanupChecks']['collectorsStopped'])
-        self.assertTrue((self.out / 'capture-work/frames.rgba').exists())
+        self.assertEqual(state['status'], 'Failed')
+        self.assertTrue(state['captureCleanupChecks']['collectorsStopped'])
+        self.assertFalse((self.out / 'capture-work/frames.rgba').exists())
+        self.assertTrue((self.out / 'automatic-capture.log').exists())
+        self.assertTrue((self.out / 'reduced.json').exists())
 
     def test_nonzero_capture_exit_rejects_even_an_existing_completion(self):
         self.assert_capture_exit_failed(exit_code=3, complete=True)
@@ -777,6 +794,12 @@ owner = json.loads((out / "owned-process.json").read_text(encoding="utf-8"))
             raise subprocess.TimeoutExpired('synthetic capture', timeout)
 
         capture.wait.side_effect = failed_wait
+        if stage == 'poll':
+            def uncertain_poll():
+                if capture.returncode is None:
+                    raise OSError('synthetic capture status unavailable')
+                return capture.returncode
+            capture.poll.side_effect = uncertain_poll
         if stage == 'terminate':
             capture.terminate.side_effect = PermissionError('synthetic capture terminate failure')
         if stage == 'kill':
@@ -808,6 +831,7 @@ owner = json.loads((out / "owned-process.json").read_text(encoding="utf-8"))
             waiting += 1
             self.assertTrue(self.locked, 'File protection ended with capture still alive')
             self.assertIsNone(capture.returncode)
+            self.assertTrue((self.out / 'capture-work/frames.rgba').is_file())
             self.child.terminate.assert_not_called()
             self.desktop.terminate.assert_not_called()
             self.assertFalse((self.out / 'recovery.json').exists())
@@ -849,6 +873,13 @@ owner = json.loads((out / "owned-process.json").read_text(encoding="utf-8"))
                         self.events.index(('stop_owned', True)))
         self.assertTrue(self.popen.call_args.kwargs['stdout'].closed)
         self.assert_recovered_under_guard()
+        state = self.runner.output_lifecycle._read(self.out)
+        self.assertEqual(state['status'], 'AwaitingRecovery')
+        self.assertFalse(state['captureCleanupChecks']['collectorsStopped'])
+        self.assertTrue((self.out / 'capture-work/frames.rgba').is_file())
+
+    def test_capture_poll_uncertainty_preserves_unverified_outputs(self):
+        self.assert_failed_capture_stop_holds_protection('poll')
 
     def test_capture_initial_wait_error_holds_guard_until_capture_exits(self):
         self.assert_failed_capture_stop_holds_protection('initial_wait')

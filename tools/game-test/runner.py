@@ -1703,7 +1703,7 @@ def run_attempt(cfg, out):
     mod_installed_by_runner = False
     capture_started = False
     capture_spawned = False
-    capture_completed = False
+    capture_exited_without_stop_request = False
     capture_stopped = False
     mod_restored = True
     hang_capture_reason = None
@@ -1755,6 +1755,7 @@ def run_attempt(cfg, out):
                                 dump(out / 'capture-failed.json', dict(time=stamp(),
                                     stage='automatic_capture_start', error=repr(error)))
                         if capture_child is not None and capture_child.poll() is not None:
+                            capture_exited_without_stop_request = True
                             capture_result = capture_child.returncode
                             capture_pid = json.loads((out / 'owned-process.json').read_text(encoding='utf-8'))['pid']
                             if capture_result != 0 or not capture_complete(out, capture_pid):
@@ -1764,7 +1765,6 @@ def run_attempt(cfg, out):
                             else:
                                 dump(out / 'capture-script-result.json', dict(time=stamp(),
                                     pid=capture_pid, exit_code=capture_result))
-                                capture_completed = True
                             capture_child = None
                         ownership = out / 'owned-process.json'
                         if ownership.exists():
@@ -1818,7 +1818,8 @@ def run_attempt(cfg, out):
                             except Exception as error:
                                 note_capture_stop_error('write_' + name, error)
 
-                        if capture_is_alive():
+                        capture_exited_without_stop_request = capture_exited_without_stop_request or not capture_is_alive()
+                        if not capture_exited_without_stop_request:
                             best_effort_capture_receipt('capture-cancel.json',
                                 dict(time=stamp(), reason='protected_runner_stopping'))
                             if not wait_for_capture(5, 'cancel_wait') and capture_is_alive():
@@ -1960,12 +1961,13 @@ def run_attempt(cfg, out):
         if problem or not originals_restored or (child and child.returncode):
             final.update(result='failed', parent_problem=problem)
         game_exited = not owned or not desktop.same_process(owned)
-        # An interrupted capture script may have collector children. Its
-        # zero-exit and completion receipt are the parent-side proof here.
+        # A CaptureScript reaps its own collectors before returning, even on
+        # failure. A runner-forced or unverified stop cannot establish that.
         external_hold = (cfg.get('capture_hold_seconds') and not cfg.get('capture_script')
                          and (out / 'capture-ready.json').exists())
         external_stopped = not external_hold or (owned is not None and capture_complete(out, owned['pid']))
-        collectors_stopped = capture_stopped and external_stopped and (not capture_spawned or capture_completed)
+        collectors_stopped = (capture_stopped and external_stopped
+                              and (not capture_spawned or capture_exited_without_stop_request))
         dump(out / 'guard-complete.json', dict(time=stamp(), verified=originals_restored,
              owned_process_exited=game_exited, collectors_stopped=collectors_stopped))
         dump(out / 'result.json', final)
