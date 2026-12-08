@@ -1334,16 +1334,14 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
         } else if (feedback == PresentFeedback::QUEUED) {
           // Sync-zero DXGI may accept another image while the previous one
           // is still queued. Give the predecessor the remaining opportunity
-          // before placing another I behind it or handing off B.
-          const auto began = Clock::now();
+          // before placing another I behind it or handing off B. An accepted
+          // predecessor uses that display time even if this phase misses.
           const auto observed = ObservePredecessor(earliest, deadline, &confirmed_phase, nullptr, true);
           const auto after = Clock::now();
 #if defined(NR_NEXUS_DEV_CONTROL)
           if (tracing) pending.deferred_for_predecessor |= 1u << phase;
 #endif
           if (observed != PresentFeedback::DISPLAYED || after >= deadline) {
-            pending.source.late_pacing_time += pacing.UnusedLatePhaseWait(
-                began, after, batch.observed_input_ready.load(std::memory_order_acquire));
 #if defined(NR_NEXUS_DEV_CONTROL)
             if (tracing) pending.skipped_for_predecessor |= 1u << phase;
 #endif
