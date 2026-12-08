@@ -587,7 +587,7 @@ struct Context {
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   uint64_t generation = 0, sequence = 0, dispatched_sources = 0, requested_anchor = 0;
   uint64_t flow_sequence = 0, flow_sources = 0;
-  uint64_t feedback_sequence = 0, anchor_floor = 0;
+  uint64_t feedback_sequence = 0, uncovered_depth_sequence = 0, anchor_floor = 0;
   uint64_t depth_anchor_sequence = 0, depth_failure_sequence = 0;
   static constexpr uint64_t ANCHOR_INTERVAL = 15;
   static constexpr uint64_t EARLIEST_ANCHOR_REFRESH = 5;
@@ -1401,6 +1401,7 @@ struct Context {
       // motion sequence; its producer did not change here.
       depth_history_valid = false;
       depth_support_low = false;
+      uncovered_depth_sequence = 0;
       requested_anchor = 0;
       verified_media_anchor.reset();
       anchor_floor = input.source_sequence;
@@ -1513,6 +1514,7 @@ struct Context {
       dispatched_sources = flow_sequence = flow_sources = 0;
       depth_history_valid = false;
       depth_support_low = false;
+      uncovered_depth_sequence = 0;
       requested_anchor = 0;
       verified_media_anchor.reset();
       feedback_sequence = 0;
@@ -1560,18 +1562,20 @@ struct Context {
         }
       }
       depth_support_low = (cut_history & 0x0fu) == 0 && std::bit_cast<float>(samples[3]) < 0.65f;
-      // Sparse overlap can miss holes. Once direct reprojection is out of range,
-      // a new anchor can recover coverage that the partial history cannot supply.
-      const bool uncovered_past_direct_chain = prior.coverage_depth != nullptr
-          && samples[DEPTH_COVERAGE_OFFSET / sizeof(uint32_t)] != 0
-          && prior.feedback_sequence >= requested_anchor
-          && prior.feedback_sequence - requested_anchor >= RING_SIZE;
-      if (requested_anchor != 0 && (uncovered_past_direct_chain
-          || (depth_support_low && input.source_sequence - requested_anchor >= EARLIEST_ANCHOR_REFRESH))) {
+      if (depth_support_low && requested_anchor != 0 && input.source_sequence - requested_anchor >= EARLIEST_ANCHOR_REFRESH) {
         anchor_refresh_due = true;
+      }
+      if (prior.coverage_depth != nullptr) {
+        uncovered_depth_sequence = (samples[DEPTH_COVERAGE_OFFSET / sizeof(uint32_t)] != 0 ? prior.feedback_sequence : 0);
       }
       prior.feedback->Unmap(0, &unchanged);
     }
+    const auto needs_anchor_refresh = [&] {
+      // A newer full candidate clears only the coverage-driven request. Cuts,
+      // sparse-support requests and resets still follow their own refresh rules.
+      return anchor_refresh_due || requested_anchor == 0
+          || (uncovered_depth_sequence >= requested_anchor && uncovered_depth_sequence - requested_anchor >= RING_SIZE);
+    };
     const auto current_source = 1u - previous_source;
     auto& current = source_color[current_source];
     auto& previous = source_color[previous_source];
@@ -2091,7 +2095,7 @@ struct Context {
       }
     }
     if (infer_depth && !media_anchor && anchor_mapping
-        && (anchor_refresh_due || requested_anchor == 0 || input.source_sequence - requested_anchor >= ANCHOR_INTERVAL)) {
+        && (needs_anchor_refresh() || input.source_sequence - requested_anchor >= ANCHOR_INTERVAL)) {
       {
         std::unique_lock lock(anchor_worker->mutex);
         if (anchor_worker->initialized && !anchor_worker->busy) {
@@ -2258,7 +2262,7 @@ struct Context {
     output.media_anchor = media_anchor && use_anchor;
     // This advisory uses the confirmed Present cadence, never the decoder's order.
     stage_refresh.store(infer_depth && !output.media_anchor
-                            && (anchor_refresh_due || requested_anchor == 0
+                            && (needs_anchor_refresh()
                                 || sequence - requested_anchor >= ((depth_support_low ? EARLIEST_ANCHOR_REFRESH : ANCHOR_INTERVAL) - 1)),
                         std::memory_order_relaxed);
     receipts[input.slot] = *result;
