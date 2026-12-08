@@ -1306,6 +1306,13 @@ class Window {
     const auto wait = Wait(slot.fence_value, frame.do_not_wait);
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto slot_wait_end = slot_wait_start != 0 ? xefg_stage_timing::Qpc() : 0;
+    const bool trace_ingress = slot_wait_end != 0 && ingress_queue_ != nullptr;
+    uint64_t ingress_requested = 0;
+    uint64_t ingress_completed = 0;
+    uint64_t ingress_ready_qpc = 0;
+    uint64_t proxy_lookup_qpc = 0;
+    uint64_t proxy_ready_qpc = 0;
+    IngressSnapshotTiming ingress_snapshot{};
 #endif
     if (FAILED(wait)) {
       return finish(wait, (wait == DXGI_ERROR_WAS_STILL_DRAWING ? XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS
@@ -1316,6 +1323,12 @@ class Window {
         return finish(signal, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
       }
       const auto completed = ingress_fence_->GetCompletedValue();
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (trace_ingress) {
+        ingress_requested = slot.ingress_value;
+        ingress_completed = completed;
+      }
+#endif
       if (completed == UINT64_MAX) return finish(DXGI_ERROR_DEVICE_REMOVED, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
       if (completed < slot.ingress_value) {
         if (frame.do_not_wait) {
@@ -1326,12 +1339,23 @@ class Window {
       }
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
+    if (trace_ingress) {
+      ingress_ready_qpc = xefg_stage_timing::Qpc();
+    }
     slot.guide_sample.Collect(queue_.Get(), fence_.Get());
+    if (trace_ingress) {
+      proxy_lookup_qpc = xefg_stage_timing::Qpc();
+    }
 #endif
     ComPtr<ID3D12Resource> target;
     if (const auto get = swapchain_->GetBuffer(index, IID_PPV_ARGS(&target)); FAILED(get)) {
       return finish(get, XEFG_SWAPCHAIN_RESULT_ERROR_HRESULT_FAILURE);
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (trace_ingress) {
+      proxy_ready_qpc = xefg_stage_timing::Qpc();
+    }
+#endif
     const auto source_desc = frame.base.texture->GetDesc();
     const auto target_desc = target->GetDesc();
     const auto base_extent = Extent(frame.base);
@@ -1363,7 +1387,32 @@ class Window {
     if (!retain_early) frame.early_guides.reset();
     slot.early_guides = frame.early_guides;
     if (ingress_queue_ != nullptr) {
-      if (const auto result = SnapshotInputs(slot, &frame, interpolation_eligible); FAILED(result)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const auto result = SnapshotInputs(slot, &frame, interpolation_eligible, trace_ingress ? &ingress_snapshot : nullptr);
+      if (trace_ingress) {
+        TraceLoggingWrite(
+            xefg_stage_timing::Provider(), "StandaloneXeFGIngressPrepare", TraceLoggingLevel(5),
+            TraceLoggingPointer(ingress_queue_.Get(), "Queue"), TraceLoggingPointer(ingress_fence_.Get(), "Fence"),
+            TraceLoggingUInt64(frame.source_epoch, "Epoch"), TraceLoggingUInt64(frame.source_sequence, "Sequence"),
+            TraceLoggingUInt32(frame.present_id, "PresentId"), TraceLoggingUInt32(index, "Slot"),
+            TraceLoggingUInt64(slot_wait_end, "SlotReadyCpuQpc"), TraceLoggingUInt64(ingress_requested, "PriorFenceValue"),
+            TraceLoggingUInt64(ingress_completed, "CompletedBeforeWait"),
+            TraceLoggingUInt64(ingress_ready_qpc, "IngressSlotReadyCpuQpc"),
+            TraceLoggingUInt64(proxy_lookup_qpc, "ProxyLookupBeginCpuQpc"),
+            TraceLoggingUInt64(proxy_ready_qpc, "ProxyReadyCpuQpc"),
+            TraceLoggingUInt64(ingress_snapshot.begin_qpc, "SnapshotBeginCpuQpc"),
+            TraceLoggingUInt64(ingress_snapshot.allocator_ready_qpc, "AllocatorReadyCpuQpc"),
+            TraceLoggingUInt64(ingress_snapshot.resources_ready_qpc, "ResourcesReadyCpuQpc"),
+            TraceLoggingUInt64(xefg_stage_timing::Qpc(), "SnapshotEndCpuQpc"),
+            TraceLoggingUInt64(ingress_snapshot.allocation_ticks, "AllocationCpuTicks"),
+            TraceLoggingUInt32(ingress_snapshot.allocated_mask, "AllocatedMask"),
+            TraceLoggingBool(ingress_snapshot.retained_base, "RetainedBase"),
+            TraceLoggingInt32(result, "Result"));
+      }
+#else
+      const auto result = SnapshotInputs(slot, &frame, interpolation_eligible);
+#endif
+      if (FAILED(result)) {
         return finish(result, XEFG_SWAPCHAIN_RESULT_ERROR_DEVICE);
       }
       if (managed_dx11_bridge_) {
@@ -2345,9 +2394,29 @@ class Window {
     return result;
   }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+  struct IngressSnapshotTiming {
+    uint64_t begin_qpc = 0;
+    uint64_t allocator_ready_qpc = 0;
+    uint64_t resources_ready_qpc = 0;
+    uint64_t allocation_ticks = 0;
+    uint32_t allocated_mask = 0;
+    bool retained_base = false;
+  };
+#endif
+
   // Snapshot on the application's queue. The old FG queue owns only these
   // copies, so its retirement cannot extend the application's color/guide reads.
-  HRESULT SnapshotInputs(Slot& slot, Frame* frame, bool interpolation_eligible) noexcept {
+  HRESULT SnapshotInputs(Slot& slot, Frame* frame, bool interpolation_eligible
+#if defined(NR_NEXUS_DEV_CONTROL)
+                         , IngressSnapshotTiming* timing
+#endif
+  ) noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (timing != nullptr) {
+      timing->begin_qpc = xefg_stage_timing::Qpc();
+    }
+#endif
     if (const auto result = SealIngress(); FAILED(result)) return result;
     if (!interpolation_eligible) {
       // A base-only source still needs its own color fence, but does not read the guides.
@@ -2364,6 +2433,11 @@ class Window {
       if (FAILED(result)) return result;
     }
     if (const auto result = slot.ingress_allocator->Reset(); FAILED(result)) return result;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (timing != nullptr) {
+      timing->allocator_ready_qpc = xefg_stage_timing::Qpc();
+    }
+#endif
     const bool split_guides = frame->early_guides != nullptr;
     const std::array resources{&frame->base, split_guides ? nullptr : &frame->motion,
                                split_guides ? nullptr : &frame->depth, &frame->hudless, &frame->ui};
@@ -2381,6 +2455,11 @@ class Window {
             || std::any_of(pending_bases_.begin(), pending_bases_.end(), [&](const auto& base) {
                  return base.image == image;
                }))) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+          if (timing != nullptr) {
+            timing->retained_base = true;
+          }
+#endif
           image.Reset();
         }
       }
@@ -2395,11 +2474,27 @@ class Window {
       }
       if (image == nullptr) {
         const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+#if defined(NR_NEXUS_DEV_CONTROL)
+        const auto allocation_start = (timing != nullptr ? xefg_stage_timing::Qpc() : 0);
+#endif
         const auto result = device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
             D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&image));
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (timing != nullptr) {
+          timing->allocation_ticks += xefg_stage_timing::Qpc() - allocation_start;
+          if (SUCCEEDED(result)) {
+            timing->allocated_mask |= 1u << index;
+          }
+        }
+#endif
         if (FAILED(result)) return result;
       }
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (timing != nullptr) {
+      timing->resources_ready_qpc = xefg_stage_timing::Qpc();
+    }
+#endif
     const auto wait_source = [&](ID3D12Fence* fence, uint64_t value) noexcept {
       if (fence == nullptr || value == 0) return (fence == nullptr && value == 0 ? S_OK : E_INVALIDARG);
       const auto result = ingress_queue_->Wait(fence, value);
