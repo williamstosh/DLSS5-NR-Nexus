@@ -95,24 +95,36 @@ try {
     $suiteOutput = Join-Path $OutputDirectory 'suites'
     $ordinary = @{}
     $reusedSuites = [ordered]@{}
+    $priorOrdinary = @{}
+    if ($ResumeFrom) {
+        Assert-TestArtifactPath $ResumeFrom
+        $priorOrigins = Join-Path $ResumeFrom 'ordinary-origins.json'
+        if (Test-Path -LiteralPath $priorOrigins -PathType Leaf) {
+            $priorOrdinary = Get-Content -LiteralPath $priorOrigins -Raw | ConvertFrom-Json -AsHashtable
+        }
+    }
     $needed = @(foreach ($suite in $suites) {
         $ordinary[$suite] = Join-Path $suiteOutput $suite
-        if ($ReusableSuites.ContainsKey($suite)) {
-            $directory = [IO.Path]::GetFullPath($ReusableSuites[$suite])
+        $candidate = if ($priorOrdinary[$suite]) { $priorOrdinary[$suite] } elseif ($ResumeFrom) { Join-Path $ResumeFrom "suites/$suite" }
+        $candidates = @($ReusableSuites[$suite], $candidate) | Where-Object { $_ } | Select-Object -Unique
+        foreach ($candidate in $candidates) {
+            $directory = [IO.Path]::GetFullPath($candidate)
             Assert-TestArtifactPath $directory
             $resultPath = Join-Path $directory 'result.json'
             $inputsPath = Join-Path $directory 'inputs.json'
             # Legacy config, constants and lifecycle runners do not all emit
             # the current result and input manifests.
-            if (!(Test-Path -LiteralPath $resultPath -PathType Leaf) -or !(Test-Path -LiteralPath $inputsPath -PathType Leaf)) {
-                $suite
+            $marker = Join-Path $directory 'artifact-lifecycle.json'
+            if (!(Test-Path -LiteralPath $marker -PathType Leaf) -or
+                !(Test-Path -LiteralPath $resultPath -PathType Leaf) -or !(Test-Path -LiteralPath $inputsPath -PathType Leaf)) {
                 continue
             }
-            $state = Get-Content -LiteralPath (Join-Path $directory 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
+            $state = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json -AsHashtable
             $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json -AsHashtable
             $identity = $result['buildIdentity']
             $explicitOff = $suite -notin $explicitOffSuites -or
-                ($identity -and $identity.mode -ceq 'Off' -and $identity.softwareOnly -eq $true)
+                ($identity -and $identity.mode -ceq 'Off' -and $identity.softwareOnly -eq $true -and
+                    ($identity.source | ConvertTo-Json -Depth 5 -Compress) -ceq ($buildContext | ConvertTo-Json -Depth 5 -Compress))
             if ($state.status -ceq 'Passed' -and $state.sourceCommit -ceq $summary.sourceCommit -and
                 $result.suite -ceq $suite -and $result.build -ceq 'passed' -and $result.run -ceq 'passed' -and $explicitOff) {
                 $manifest = Get-Content -LiteralPath $inputsPath -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
@@ -122,12 +134,13 @@ try {
                 if (@($manifest).Count -and !$inputChanged.Count) {
                     $ordinary[$suite] = $directory
                     $reusedSuites[$suite] = $directory
-                    continue
+                    break
                 }
             }
         }
-        $suite
+        if (!$reusedSuites.Contains($suite)) { $suite }
     })
+    $ordinary | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'ordinary-origins.json') -Encoding utf8
     if ($needed.Count) {
         $baseRun = @{Suite=$needed; SoftwareOnly=$true; UiPreview='None'; OutputDirectory=$suiteOutput; RetentionMode='Standard'}
         if (@($needed | Where-Object { $_ -in $explicitOffSuites }).Count) { $baseRun.DevControlMode = 'Off' }
