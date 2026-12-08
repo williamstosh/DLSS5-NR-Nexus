@@ -410,6 +410,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
           && vfg_size == sizeof(vfg_version) && vfg_version == backend::NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION;
       if (require_nvidia_vfg && !nvidia_vfg_output) return;
       if (nvidia_vfg_output && functions.present == nullptr) return;
+      if (nvidia_vfg_output) UpdateFullscreenMode(exclusive);
       application_latency_chain = backend::TakeXeFGApplicationLatencyChain(swapchain.Get());
       UINT route_size = sizeof(xefg_handoff);
       if (FAILED(swapchain->GetPrivateData(backend::XEFG_SELECT_BASE_DXGI, &route_size, &xefg_handoff))
@@ -1342,12 +1343,18 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE GetParent(REFIID iid, void** value) override { return swapchain->GetParent(iid, value); }
+  void UpdateFullscreenMode(bool requested) noexcept {
+    BOOL actual = FALSE;
+    // Requests can be implemented as a windowed transition. Read the marked
+    // VFG physical chain before applying the existing exclusive-mode guard.
+    exclusive = (nvidia_vfg_output && swapchain->GetFullscreenState(&actual, nullptr) == S_OK) ? actual != FALSE : requested;
+  }
   HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL enabled, IDXGIOutput* output) override {
     std::unique_lock lock(present_mutex);
     if (const auto result = BeginWindowChange(); FAILED(result)) return result;
     const auto result = swapchain->SetFullscreenState(enabled, output);
     if (SUCCEEDED(result)) {
-      exclusive = enabled != FALSE;
+      UpdateFullscreenMode(enabled != FALSE);
       if (nvidia_vfg_output) {
         accepted_color.Reset();
       }
