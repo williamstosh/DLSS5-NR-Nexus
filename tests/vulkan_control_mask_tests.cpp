@@ -17,6 +17,8 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 #include "vulkan_test_device.hpp"
 
@@ -30,6 +32,20 @@ namespace addon = renodx::addons::dlss5::internal;
 namespace capability = renodx::addons::dlss5::capability;
 namespace stage_plan = renodx::addons::dlss5::stage_plan;
 namespace vk_test = nr::test::vk;
+
+namespace {
+std::vector<std::pair<std::string, std::string>> spatial_config_writes;
+}
+
+// Supply the configuration export used by the real Setting::Commit; this
+// standalone executable is the fixture's only ReShade module.
+extern "C" __declspec(dllexport) void ReShadeSetConfigValue(
+    void*, reshade::api::effect_runtime*, const char* section, const char* key, const char* value) {
+  if (section != nullptr && key != nullptr && value != nullptr && std::string_view(section) == addon::kConfigSection
+      && std::string_view(key).starts_with("NRFoveated")) {
+    spatial_config_writes.emplace_back(key, value);
+  }
+}
 
 namespace {
 struct Buffer {
@@ -1612,14 +1628,19 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         }
       };
       namespace spatial_layout = renodx::addons::dlss5::foveated_nr;
+      spatial_config_writes.clear();
       addon::kSetFoveatedCenterX.Commit(32.f);
       addon::kSetFoveatedCenterY.Commit(62.f);
       addon::kSetFoveatedTransitionWidth.Commit(8.f);
       addon::kSetFoveatedOuterDensity.Commit(145.f);
       const spatial_layout::LayoutSettings expected{.center_x = 32u, .center_y = 62u, .transition = 8u, .outer_density = 145u};
       const auto compact = addon::FoveatedWorkSize({width, height}, spatial_layout::MakeCenterAxes(expected));
-      Check(addon::ReadFoveatedLayout() == expected && compact.width == 13u && compact.height == 13u,
-            "the production Vulkan probe uses the confirmed offset, transition and peripheral density");
+      const std::vector<std::pair<std::string, std::string>> writes{
+          {"NRFoveatedCenterX", "32"}, {"NRFoveatedCenterY", "62"},
+          {"NRFoveatedTransitionWidth", "8"}, {"NRFoveatedOuterDensity", "145"}};
+      Check(addon::ReadFoveatedLayout() == expected && compact.width == 13u && compact.height == 13u
+                && spatial_config_writes == writes,
+            "the production Vulkan probe uses and persists the offset, transition and peripheral density");
       const auto verify = [&](bool spatial, int reset) {
         Check(mock.evaluates.size() == 1 && mock.evaluates[0].reset == reset, "Vulkan model evaluated with expected reset");
         const auto& recorded = mock.spatial;
