@@ -403,6 +403,8 @@ struct ManagedDx11Peer {
   bool enable_checked_window_change = false;
   UINT app_acks = 0;
   backend::WindowFrameDx12 input{};
+  ID3D12CommandQueue* callback_queue = nullptr;
+  ComPtr<ID3D12Fence> callback_progress;
   ID3D12CommandQueue* read_queue = nullptr;
   ID3D12GraphicsCommandList* read_commands = nullptr;
   ID3D12Fence* read_completed = nullptr;
@@ -769,10 +771,13 @@ int wmain(int count, wchar_t** arguments) {
             .application_device = device11.Get(), .application_context = context11.Get(), .bridge_device = device.Get(),
             .window = {.queue = queue.Get(), .factory = factory.Get(), .window = hidden.get(), .description = &description,
                        .library_path = L"", .observer_context = &peer},
-            .callbacks = {.prepare = +[](const backend::Dx11SourceFrame*, backend::WindowFrameDx12* frame, void*) noexcept {
+            .callbacks = {.prepare = +[](const backend::Dx11SourceFrame*, backend::WindowFrameDx12* frame, void* context) noexcept {
+              auto& configured = *static_cast<ManagedDx11Peer*>(context);
+              if (configured.callback_progress != nullptr
+                  && FAILED(configured.callback_queue->Signal(configured.callback_progress.Get(), frame->source_sequence))) return false;
               frame->enabled = true;
               return true;
-            }}};
+            }, .context = &peer}};
         ComPtr<IDXGISwapChain4> frontend;
         void* owner = nullptr;
         require(NexusTemporalCreateConfiguredFrontendDx11(&create, &functions, &owner, &frontend)
@@ -1171,6 +1176,11 @@ int wmain(int count, wchar_t** arguments) {
           return;
         }
 
+        peer.callback_queue = queue.Get();
+        require(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&peer.callback_progress))),
+                "Managed Prepare callback queue progress");
+        const std::unique_ptr<void, decltype(&CloseHandle)> callback_event(CreateEventW(nullptr, FALSE, FALSE, nullptr), &CloseHandle);
+        require(callback_event != nullptr, "Managed Prepare callback event");
         peer.next_present = DXGI_ERROR_WAS_STILL_DRAWING;
         require(SUCCEEDED(fence_context11->Wait(producer_hold11.Get(), 1)), "Hold the actual D3D11 write before first source");
         render({1.f, 0.f, 0.f, 1.f});
@@ -1182,6 +1192,9 @@ int wmain(int count, wchar_t** arguments) {
                     && peer.input.color_state == D3D12_RESOURCE_STATE_COMMON
                     && peer.input.producer_fence != nullptr && peer.input.producer_value != 0,
                 "Closed source must carry its producer dependency to the other queue");
+        require(SUCCEEDED(peer.callback_progress->SetEventOnCompletion(1, callback_event.get()))
+                    && WaitForSingleObject(callback_event.get(), 75) == WAIT_TIMEOUT,
+                "A configured Prepare callback on the bridge cannot pass the held D3D11 producer");
         peer.request_host_base = true;
         require(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == S_OK && peer.prepared == 1
                     && peer.selects == 2 && peer.selected_flags == DXGI_PRESENT_DO_NOT_WAIT && peer.legacy_selects == 0
@@ -1196,6 +1209,8 @@ int wmain(int count, wchar_t** arguments) {
         require(SUCCEEDED(producer_hold->Signal(1)) && WaitForSingleObject(producer_event.get(), 4000) == WAIT_OBJECT_0
                     && read_done->GetCompletedValue() == 0,
                 "Releasing the producer must allow the independent reader to reach its own hold");
+        require(WaitForSingleObject(callback_event.get(), 4000) == WAIT_OBJECT_0,
+                "The configured callback can proceed once the producer completes");
 
         peer.request_host_base = false;
         render({0.f, 1.f, 0.f, 1.f});
@@ -1223,7 +1238,7 @@ int wmain(int count, wchar_t** arguments) {
         }
         require(peer.read_completed->GetCompletedValue() == 1 && peer.physical->pending == 3 && peer.input.source_sequence == 3,
                 "All three source frames must be admitted once and in sequence");
-        std::cout << "DX11_MANAGED_FIRST_READ retry_writer_changed=1 held_producer=1 held_cross_queue_read=1 original_pixel=ff0000ff accepted=3\n";
+        std::cout << "DX11_MANAGED_FIRST_READ callback_ordered=1 retry_writer_changed=1 held_producer=1 held_cross_queue_read=1 original_pixel=ff0000ff accepted=3\n";
       };
       if (managed_resize_retry) {
         run(0);

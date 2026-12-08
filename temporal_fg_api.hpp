@@ -233,6 +233,9 @@ using DestroyGeneratorDx12Fn = void (*)(void*) noexcept;
 struct Dx11SourceFrame {
   IDXGISwapChain4* application = nullptr;
   ID3D11Texture2D* application_color = nullptr;
+  // Prepare can read the closed color on the Bridge queue. The frontend has
+  // already queued its producer wait there; readers on other queues wait
+  // on the supplied fence and value themselves.
   ID3D12Resource* shared_color = nullptr;
   D3D12_RESOURCE_STATES shared_state = D3D12_RESOURCE_STATE_COMMON;
   ID3D12Fence* producer_fence = nullptr;
