@@ -306,6 +306,19 @@ class VfgTimingTests(unittest.TestCase):
                          dict(frontend=94, generation=2, attempt=11, entry_qpc=103, owner_enter_qpc=108,
                               owner_return_qpc=164, return_qpc=166))
 
+    def test_dx12_base_only_joins_distinct_calls_without_source_numbers(self):
+        trace, display = self.fixture()
+        trace["attempts"] = [self.attempt(qpc, SourceEpoch=0, SourceSequence=0) for qpc in (100, 160)]
+        trace["application"] = [
+            dict(pid=12, tid=34, qpc=qpc + 7, task="Dx12ApplicationPresent",
+                 fields=dict(Frontend="94", Generation="2", Attempt=str(index), SourceEpoch="0", SourceSequence="0",
+                             EntryQpc=str(qpc - 5), OwnerEnterQpc=str(qpc - 2), OwnerReturnQpc=str(qpc + 4),
+                             ReturnQpc=str(qpc + 6), Result="0", PhysicalSwapChain="80"))
+            for index, qpc in enumerate((100, 160), start=21)
+        ]
+        records = timing.reduce_vfg_timeline(trace, display)["attempts"]
+        self.assertEqual([row["dx12_application_present"]["attempt"] for row in records], [21, 22])
+
     def test_final_color_producer_sample_does_not_replace_the_private_input_fence(self):
         trace, display = self.fixture()
         trace["attempts"][-1]["fields"].update(FinalColorProducerFence="101", FinalColorProducerValue="16",

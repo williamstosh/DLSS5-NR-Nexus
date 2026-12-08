@@ -447,9 +447,11 @@ def index_application_presents(events):
         identity = row["pid"], row["tid"], epoch, sequence
         dx12 = row.get("task") == "Dx12ApplicationPresent"
         physical = etw_int(fields.get("PhysicalSwapChain"))
-        if dx12 and not physical:
-            continue
-        if (all(identity) and all((frontend, generation, attempt, entry, owner_enter, owner_return, returned))
+        # B-only may bypass temporal source assignment. In this case the DX12
+        # owner interval and physical chain still identify the accepted flip.
+        valid_source = (bool(epoch and sequence) or (dx12 and (epoch, sequence) == (0, 0)))
+        if (all(identity[:2]) and valid_source and (not dx12 or physical)
+                and all((frontend, generation, attempt, entry, owner_enter, owner_return, returned))
                 and entry <= owner_enter <= owner_return <= returned <= row["qpc"]):
             name = "dx12_application_present" if dx12 else "dx11_application_present"
             payload = dict(frontend=frontend, generation=generation, attempt=attempt,
