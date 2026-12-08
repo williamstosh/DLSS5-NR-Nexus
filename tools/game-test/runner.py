@@ -23,6 +23,7 @@ from contextlib import contextmanager
 import msvcrt
 from PIL import Image, ImageDraw, ImageFont, ImageChops, ImageStat
 import desktop
+from receipt_json import write_json as dump
 import normal_process
 import crash_evidence
 import hang_evidence
@@ -104,26 +105,6 @@ def capture_script_complete(out, pid):
         return False
     return (isinstance(result, dict) and type(result.get('pid')) is int and result['pid'] == pid
             and type(result.get('exit_code')) is int and result['exit_code'] == 0)
-
-def dump(path, value):
-    temp = Path(str(path) + '.tmp')
-    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
-    deadline = None
-    while True:
-        try:
-            os.replace(temp, path)
-            return
-        except PermissionError as error:
-            # Windows readers without FILE_SHARE_DELETE can briefly block replacement.
-            if getattr(error, 'winerror', None) not in (5, 32):
-                raise
-            now = time.monotonic()
-            if deadline is None:
-                deadline = now + 0.5
-            remaining = deadline - now
-            if remaining <= 0:
-                raise
-            time.sleep(min(0.025, remaining))
 
 def sha(path):
     with open(path, 'rb') as stream:
@@ -1681,7 +1662,7 @@ def run_attempt(cfg, out):
     source = out / 'source'
     source.mkdir()
     sources = []
-    worker_sources = ('runner.py', 'desktop.py', 'guard.py', 'normal_process.py', 'crash_evidence.py',
+    worker_sources = ('runner.py', 'receipt_json.py', 'desktop.py', 'guard.py', 'normal_process.py', 'crash_evidence.py',
                       'hang_evidence.py', 'temporary_mod.py', 'witcher_debug.py')
     if cfg.get('steam_scene'):
         worker_sources += ('steam_game.py', 'stray_scene.py', 'virtual_controller.py', 'steam_tracking.py',
