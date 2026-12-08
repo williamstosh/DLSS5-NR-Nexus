@@ -144,7 +144,9 @@ NVIDIA VFG uses two consecutive color frames to generate intermediate frames in 
 2. In **NR Nexus → Frame generation**, select **NVIDIA VFG** as the engine (`NRIndependentFGBackend=2`), enable **Independent frame generation**, and restart the game.
 3. Set **NVIDIA VFG multiplier** (`NRIndependentVFGMultiplier`) to any whole-number multiplier from 2× to 8×. The default is **2×**. Initial runtime validation targets 2×–4×. Set **NVIDIA VFG model** (`NRIndependentVFGModel`) to **Low (0)**, **Medium (1, default)** or **High (2)**. Check **This window** for the active settings.
 
-VFG interpolates HDR frames in 10-bit PQ. For scRGB, Nexus converts the inputs to PQ and converts the generated frames back to FP16 scRGB for presentation. The game's base frames retain their original HDR signal. The game continues to show its base frames if VFG components are missing or VFG cannot generate a frame. Both HDR formats passed an original-window DX12 test on an HDR display. DX11 Bridge is pending in-game verification. Gameplay stability and visual quality are still under evaluation.
+VFG interpolates HDR frames in 10-bit PQ. For scRGB, Nexus converts the inputs to PQ and converts the generated frames back to FP16 scRGB for presentation. The game's base frames retain their original HDR signal and continue to display if VFG components are missing or a frame cannot be generated. HDR10 interpolation has been observed in games on both DirectX 12 and DX11 Bridge. scRGB has been verified in a DirectX 12 test window.
+
+With two NR passes at 4K, higher multipliers can show more frames while lowering the game's base frame rate. In DX11 Bridge testing, 4× also produced uneven spacing between generated frames.
 
 **Advanced SDK override.** To use a separate SDK installation, set an absolute path to the SDK root or the directory containing `nvvfx`. Nexus checks the `NR_NEXUS_VFG_SDK_DIR` launch environment variable first, then `NRIndependentVFGSdkDirectory` under `[RenoDX.DLSS5]` in the game's `ReShade.ini`. With neither override set, it uses the bundled runtime.
 
@@ -845,7 +847,9 @@ NVIDIA VFG 用相邻两张颜色帧生成中间画面，并在游戏原窗口呈
 2. 在 **NR Nexus → 补帧**选择 **NVIDIA VFG** 引擎（`NRIndependentFGBackend=2`），开启**独立帧生成**，然后重启游戏。
 3. **NVIDIA VFG 倍率**（`NRIndependentVFGMultiplier`）可选 2× 至 8× 的整数倍率，默认 **2×**。首轮运行验证范围为 2×–4×。**NVIDIA VFG 模型**（`NRIndependentVFGModel`）可选**低（0）**、**中（1，默认）**、**高（2）**。在**本局**查看实际生效的设置。
 
-VFG 使用 10 位 PQ 生成 HDR 中间帧。在 scRGB 模式下，Nexus 将输入转换为 PQ，再将生成帧转换回 FP16 scRGB 呈现。游戏基础帧保留原始 HDR 信号。缺少 VFG 组件或 VFG 无法生成中间帧时，游戏继续显示基础帧。两种 HDR 格式均已通过 HDR 显示器上的 DX12 原窗测试。DX11 Bridge 尚待实机验证。玩法稳定性和画质仍在验证。
+VFG 使用 10 位 PQ 生成 HDR 中间帧。在 scRGB 模式下，Nexus 将输入转换为 PQ，再将生成帧转换回 FP16 scRGB 呈现。游戏基础帧保留原始 HDR 信号，缺少 VFG 组件或某一帧无法生成时仍继续显示。HDR10 插帧已在 DirectX 12 和 DX11 Bridge 游戏中观察到实际出屏。scRGB 已在 DirectX 12 测试窗口验证。
+
+在 4K 双 Pass NR 下，提高倍数可能增加总出屏帧数，同时降低游戏基础帧率。DX11 Bridge 实测的 4× 也出现了插帧间距不均。
 
 **高级 SDK 路径覆盖。** 使用另行安装的 SDK 时，填写 SDK 根目录或 `nvvfx` 所在父目录的绝对路径。Nexus 优先使用游戏启动环境变量 `NR_NEXUS_VFG_SDK_DIR`，其次是游戏的 `ReShade.ini` 中 `[RenoDX.DLSS5]` 下的 `NRIndependentVFGSdkDirectory`，两项均未设置时使用包内运行时。
 
