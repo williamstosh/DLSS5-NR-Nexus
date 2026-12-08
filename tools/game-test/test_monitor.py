@@ -45,7 +45,7 @@ class MonitorTests(unittest.TestCase):
         self.worker_result = dict(result="passed", safe_exit="menu_exit_and_detach_confirmed")
         self.result_text = None
         self.publish_owned = False
-        self.owner = dict(pid=424242, created=123, path=self.cfg["executable"], hwnd=7)
+        self.owner = dict(pid=424242, created=123, path=self.cfg["executable"], hwnd=7, termination_authorized=True)
         self.child = mock.Mock(name="worker")
         self.child.pid = 424243
         self.child.returncode = 0
@@ -62,6 +62,7 @@ class MonitorTests(unittest.TestCase):
             window_alive=mock.Mock(return_value=True),
             process_metrics=mock.Mock(return_value=dict(created=123, cpu_seconds=0)),
             terminate=mock.Mock(side_effect=self.stop_owned),
+            close_owned_or_terminate=mock.Mock(side_effect=lambda owner, window: self.desktop.terminate(owner)),
             grant_foreground_permission=mock.Mock(return_value=dict(granted=True, error=None)),
             u=types.SimpleNamespace(IsHungAppWindow=mock.Mock(return_value=False)),
         )
@@ -122,7 +123,7 @@ class MonitorTests(unittest.TestCase):
     def test_artifact_cleanup_keeps_failure_sample_and_recovery_configuration(self):
         lifecycle = self.runner.output_lifecycle
         with mock.patch.dict(lifecycle.os.environ, {'NR_NEXUS_TEST_BUDGET_BYTES': '0', 'NR_NEXUS_TEST_KEEP_RAW': '0'}):
-            lifecycle.initialize(self.out)
+            lifecycle.open_game_capture(self.runner.ROOT, self.out)
             for name in ('ocr.png', 'menu.png', 'latest.png', 'hdr-nr-on.png'):
                 (self.out / name).write_bytes(b'image')
             (self.out / 'protected').mkdir()
@@ -135,7 +136,8 @@ class MonitorTests(unittest.TestCase):
             self.runner.dump(self.out / 'protected-files.json', [
                 dict(path='original.sav', backup_path=str(save)),
                 dict(path='ReShade.ini', backup_path=str(config))])
-            self.runner.finish_artifacts(self.out, dict(result='failed'), True)
+            self.runner.finish_artifacts(self.out, dict(result='failed'), collectors_stopped=True,
+                                         game_exited=True, originals_restored=True)
             self.assertFalse((self.out / 'ocr.png').exists())
             self.assertFalse((self.out / 'menu.png').exists())
             self.assertFalse(save.exists())
@@ -149,7 +151,8 @@ class MonitorTests(unittest.TestCase):
                     'NR_NEXUS_TEST_BUDGET_BYTES': '0',
                     'NR_NEXUS_TEST_KEEP_RAW': '1' if mode == 'keep_raw' else '0'}):
                 out = self.root / mode
-                lifecycle.initialize(out)
+                lifecycle.open_game_capture(self.runner.ROOT, out)
+                self.runner.dump(out / 'protected-files.json', [])
                 motion = out / 'motion-off'
                 (motion / 'frames').mkdir(parents=True)
                 frames = []
@@ -163,7 +166,8 @@ class MonitorTests(unittest.TestCase):
                     frames[1]['sha256'] = 'incorrect'
                 self.runner.dump(motion / 'recording.json', dict(
                     status='complete', width=16, height=9, frames=frames))
-                self.runner.finish_artifacts(out, dict(result='passed'), False)
+                self.runner.finish_artifacts(out, dict(result='passed'), collectors_stopped=True,
+                                             game_exited=True, originals_restored=True)
                 self.assertTrue((motion / 'frames/0000.jpg').exists())
                 self.assertTrue((motion / 'frames/0002.jpg').exists())
                 self.assertEqual((motion / 'frames/0001.jpg').exists(), mode != 'normal')
@@ -185,10 +189,12 @@ class MonitorTests(unittest.TestCase):
             cleanup = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(cleanup)
         lifecycle = self.runner.output_lifecycle
-        for name, verified in [('finished', True), ('unrecovered', False)]:
+        for name, verified in [('finished', True), ('unrecovered', False), ('unknown-capture', True)]:
             directory = self.root / name
             directory.mkdir()
             (directory / 'ocr.png').write_bytes(b'intermediate')
+            if name == 'unknown-capture':
+                self.runner.dump(directory / 'automatic-capture-process.json', dict(pid=42))
             self.runner.dump(directory / 'guard-complete.json', dict(verified=verified, owned_process_exited=True))
             self.runner.dump(directory / 'result.json', dict(result='failed', finished='2026-11-07',
                 guard='verified_original_hashes_and_released'))
@@ -196,9 +202,10 @@ class MonitorTests(unittest.TestCase):
         with mock.patch.dict(lifecycle.os.environ, {'NR_NEXUS_TEST_BUDGET_BYTES': '0', 'NR_NEXUS_TEST_KEEP_RAW': '0'}):
             result = cleanup.adopt_completed(self.root)
         self.assertEqual(len(result['adopted']), 1)
-        self.assertEqual(len(result['skipped']), 1)
+        self.assertEqual(len(result['skipped']), 2)
         self.assertFalse((self.root / 'finished/ocr.png').exists())
-        self.assertTrue((self.root / 'unrecovered/ocr.png').exists())
+        for name in ('unrecovered', 'unknown-capture'):
+            self.assertTrue((self.root / name / 'ocr.png').exists())
 
     def launch_worker(self, *args, **kwargs):
         self.events.append("worker_launch")
@@ -432,6 +439,10 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(command, [sys.executable, '-B', str(script), str(self.out)])
             self.assertEqual(kwargs['creationflags'], 0x08000000)
             self.assertIs(kwargs['stdout'], kwargs['stderr'])
+            work = self.out / self.runner.output_lifecycle.CAPTURE_WORK
+            work.mkdir()
+            (work / 'frames.rgba').write_bytes(b'raw frames')
+            (self.out / 'reduced.json').write_text('{}')
             if complete:
                 self.runner.dump(self.out / 'capture-complete.json',
                                  dict(pid=self.owner['pid'], completed=True))
@@ -454,6 +465,25 @@ class MonitorTests(unittest.TestCase):
         self.runner.time.sleep.side_effect = worker_progress
         return script, capture
 
+    def test_external_capture_without_completion_keeps_its_transient_files(self):
+        self.cfg['capture_hold_seconds'] = 10
+        self.publish_owned = True
+
+        def simulate_external_hold(*args, **kwargs):
+            child = self.launch_worker(*args, **kwargs)
+            self.runner.dump(self.out / 'capture-ready.json', dict(pid=self.owner['pid']))
+            work = self.out / self.runner.output_lifecycle.CAPTURE_WORK
+            work.mkdir()
+            (work / 'external.bin').write_bytes(b'not yet acknowledged')
+            return child
+
+        self.popen.side_effect = simulate_external_hold
+        self.run_and_read()
+        state = self.runner.output_lifecycle._read(self.out)
+        self.assertEqual(state['status'], 'AwaitingRecovery')
+        self.assertFalse(state['captureCleanupChecks']['collectorsStopped'])
+        self.assertTrue((self.out / 'capture-work/external.bin').exists())
+
     def test_ready_launches_automatic_capture_once_without_confirmation(self):
         script, capture = self.configure_automatic_capture()
         final = self.run_and_read()
@@ -472,6 +502,11 @@ class MonitorTests(unittest.TestCase):
         self.assertFalse(list(self.out.glob('computer-use-*.json')))
         capture.terminate.assert_not_called()
         self.assertTrue(self.popen.call_args.kwargs['stdout'].closed)
+        state = self.runner.output_lifecycle._read(self.out)
+        self.assertEqual(state['status'], 'Passed')
+        self.assertEqual(state['cleanup'][0]['path'], 'capture-work/frames.rgba')
+        self.assertFalse((self.out / 'capture-work/frames.rgba').exists())
+        self.assertTrue((self.out / 'reduced.json').exists())
 
     def test_changed_capture_script_writes_failure_without_launch_or_retry(self):
         script, capture = self.configure_automatic_capture()
@@ -496,6 +531,10 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(failure['exit_code'], exit_code)
         self.assertFalse((self.out / 'capture-script-result.json').exists())
         self.assertEqual(self.events.count(('capture_launch', True)), 1)
+        state = self.runner.output_lifecycle._read(self.out)
+        self.assertEqual(state['status'], 'AwaitingRecovery')
+        self.assertFalse(state['captureCleanupChecks']['collectorsStopped'])
+        self.assertTrue((self.out / 'capture-work/frames.rgba').exists())
 
     def test_nonzero_capture_exit_rejects_even_an_existing_completion(self):
         self.assert_capture_exit_failed(exit_code=3, complete=True)

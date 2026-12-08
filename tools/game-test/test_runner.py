@@ -250,7 +250,8 @@ class MotionPreviewTests(unittest.TestCase):
 
     def motion_recording(self, name, size=(1920, 1080), **fields):
         out = self.root / name
-        runner.output_lifecycle.initialize(out)
+        runner.output_lifecycle.open_game_capture(runner.ROOT, out)
+        runner.dump(out / 'protected-files.json', [])
         motion = out / 'motion-off'
         (motion / 'frames').mkdir(parents=True)
         frames = []
@@ -274,7 +275,8 @@ class MotionPreviewTests(unittest.TestCase):
                     'NR_NEXUS_TEST_BUDGET_BYTES': '0', 'NR_NEXUS_TEST_KEEP_RAW': '0'}):
                 fields = {} if width is None else dict(preview_width=width)
                 out, recording, frames = self.motion_recording(f'{width}-{size[0]}', size, **fields)
-                runner.finish_artifacts(out, dict(result='passed'), False)
+                runner.finish_artifacts(out, dict(result='passed'), collectors_stopped=True,
+                                        game_exited=True, originals_restored=True)
                 summary = json.loads((recording.parent / 'preview-summary.json').read_text())
                 self.assertEqual(summary['source_sha256'], runner.sha(recording))
                 self.assertTrue(summary['source_hashes_verified'])

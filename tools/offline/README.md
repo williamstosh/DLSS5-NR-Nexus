@@ -27,6 +27,7 @@ HostRoot、ShaderIncludeDirectory、Fxc、EmbedFile 参数可显式指定已有�
 不依赖逐文件登记：保留报告、复现配置、关键日志、输入和异常样本，回收截图、原始读回、
 其他大体积中间产物。backup/protected 恢复资料由专门恢复流程释放。仍在运行的 owner、嵌套活动任务和离线构建输入受到保护；
 保留资料本身超过预算时不会为满足数字而删除它们。
+带 `artifactKind: protected-game-capture` 的实机批次由其控制器凭停采、游戏退出和恢复核验完成收尾，通用维护不清其文件。
 
 专项确需完整原始数据集时，在启动前显式设置 `$env:NR_NEXUS_TEST_KEEP_RAW='1'`。
 工具将选择写入本次生命周期标记，后续维护继续尊重该选择；Full／Acceptance 本身不会开启它。

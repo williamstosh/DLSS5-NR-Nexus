@@ -41,9 +41,11 @@ ROOT = HERE.parent.parent
 PS = ['pwsh.exe', '-NoProfile', '-NonInteractive', '-Command']
 
 def local_output_root(path):
-    path = Path(path).resolve()
-    if not any(path.is_relative_to((ROOT / name).resolve()) for name in ('tmp', 'artifacts')):
+    path = Path(os.path.abspath(path))
+    if not any(path.is_relative_to(ROOT / name) for name in ('tmp', 'artifacts')):
         raise ValueError('Output must remain below this repository tmp/ or artifacts/')
+    if any(output_lifecycle._is_link(item) for item in (path, *path.parents)):
+        raise ValueError(f'Output crosses a reparse point: {path}')
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -1622,8 +1624,13 @@ def summarize_motion(recording):
             image.close()
 
 
-def finish_artifacts(out, final, guard_ok):
+def finish_artifacts(out, final, *, collectors_stopped, game_exited, originals_restored):
     """Release navigation captures and verified save copies after their consumers finish."""
+    status = 'Failed' if final['result'] == 'failed' else 'Passed'
+    checks = dict(collectors_stopped=collectors_stopped, game_exited=game_exited,
+                  originals_restored=originals_restored)
+    if not all(checks.values()):
+        return output_lifecycle.finish_game_capture(out, status, **checks)
     retained = list(out.glob('hdr-*.png')) + list(out.glob('addon-menu-*.png'))
     retained += [out / 'crash-evidence', out / 'hang-evidence', out / 'hang-evidence-manual', out / 'model-pair']
     retained += [out / name for name in (
@@ -1632,15 +1639,12 @@ def finish_artifacts(out, final, guard_ok):
     if final['result'] == 'failed':
         retained.append(out / 'latest.png')
     disposables = [path for path in out.glob('*.png') if path not in retained]
-    if guard_ok:
-        for entry in json.loads((out / 'protected-files.json').read_text(encoding='utf-8')):
-            backup = Path(entry['backup_path'])
-            if Path(entry['path']).suffix.lower() in {'.ini', '.settings', '.bak'}:
-                retained.append(backup)
-            else:
-                disposables.append(backup)
-    else:
-        retained.append(out / 'protected')
+    for entry in json.loads((out / 'protected-files.json').read_text(encoding='utf-8')):
+        backup = Path(entry['backup_path'])
+        if Path(entry['path']).suffix.lower() in {'.ini', '.settings', '.bak'}:
+            retained.append(backup)
+        else:
+            disposables.append(backup)
     for recording in out.glob('motion-*/recording.json'):
         if output_lifecycle._read(out).get('keepRawArtifacts'):
             continue
@@ -1652,13 +1656,12 @@ def finish_artifacts(out, final, guard_ok):
         except (OSError, ValueError, KeyError) as error:
             retained.append(recording.parent)
             dump(recording.parent / 'preview-error.json', dict(error=str(error)))
-    output_lifecycle.retain(out, retained)
-    output_lifecycle.register_disposable(out, disposables)
-    output_lifecycle.finish(out, 'Failed' if final['result'] == 'failed' else 'Passed')
+    return output_lifecycle.finish_game_capture(out, status, retained=retained, disposables=disposables,
+                                                **checks)
 
 
 def run_attempt(cfg, out):
-    output_lifecycle.initialize(out)
+    out = output_lifecycle.open_game_capture(ROOT, out)
     dump(out / 'target.json', cfg)
     source = out / 'source'
     source.mkdir()
@@ -1684,7 +1687,10 @@ def run_attempt(cfg, out):
     mod_lease = None
     mod_installed_by_runner = False
     capture_started = False
+    capture_spawned = False
+    capture_completed = False
     capture_stopped = False
+    mod_restored = True
     hang_capture_reason = None
     crashes_before = crash_reports()
     final = dict(result='failed', started=stamp())
@@ -1726,6 +1732,7 @@ def run_attempt(cfg, out):
                                 capture_log = (out / 'automatic-capture.log').open('w', encoding='utf-8')
                                 capture_child = subprocess.Popen([sys.executable, '-B', str(script), str(out)],
                                     stdout=capture_log, stderr=capture_log, creationflags=0x08000000)
+                                capture_spawned = True
                                 dump(out / 'automatic-capture-process.json', dict(time=stamp(),
                                     pid=capture_child.pid, script=str(script), sha256=cfg['capture_script_sha256']))
                                 desktop.grant_foreground_permission(capture_child.pid)
@@ -1742,6 +1749,7 @@ def run_attempt(cfg, out):
                             else:
                                 dump(out / 'capture-script-result.json', dict(time=stamp(),
                                     pid=capture_pid, exit_code=capture_result))
+                                capture_completed = True
                             capture_child = None
                         ownership = out / 'owned-process.json'
                         if ownership.exists():
@@ -1902,6 +1910,7 @@ def run_attempt(cfg, out):
                 dump(out / 'temporary-mod-restored.json', dict(time=stamp(), restored=True,
                     installed_by_runner=mod_installed_by_runner))
             except Exception as error:
+                mod_restored = False
                 problem = problem or 'temporary_mod_restore_failed'
                 final['temporary_mod_restore_error'] = repr(error)
                 dump(out / 'temporary-mod-restore-error.json', dict(time=stamp(), error=repr(error)))
@@ -1930,12 +1939,23 @@ def run_attempt(cfg, out):
         except Exception as error:
             problem = problem or 'diagnostic_collection_failed'
             final['diagnostic_error'] = str(error)
-        final.update(guard='verified_original_hashes_and_released' if guard_ok else 'failed', finished=stamp())
-        if problem or not guard_ok or (child and child.returncode):
+        originals_restored = guard_ok and mod_restored
+        final.update(guard='verified_original_hashes_and_released' if originals_restored else 'failed',
+                     finished=stamp())
+        if problem or not originals_restored or (child and child.returncode):
             final.update(result='failed', parent_problem=problem)
-        dump(out / 'guard-complete.json', dict(time=stamp(), verified=guard_ok, owned_process_exited=not owned or not desktop.same_process(owned)))
+        game_exited = not owned or not desktop.same_process(owned)
+        # An interrupted capture script may have collector children. Its
+        # zero-exit and completion receipt are the parent-side proof here.
+        external_hold = (cfg.get('capture_hold_seconds') and not cfg.get('capture_script')
+                         and (out / 'capture-ready.json').exists())
+        external_stopped = not external_hold or (owned is not None and capture_complete(out, owned['pid']))
+        collectors_stopped = capture_stopped and external_stopped and (not capture_spawned or capture_completed)
+        dump(out / 'guard-complete.json', dict(time=stamp(), verified=originals_restored,
+             owned_process_exited=game_exited, collectors_stopped=collectors_stopped))
         dump(out / 'result.json', final)
-        finish_artifacts(out, final, guard_ok)
+        finish_artifacts(out, final, collectors_stopped=collectors_stopped,
+                         game_exited=game_exited, originals_restored=originals_restored)
     return final
 
 

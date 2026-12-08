@@ -12,6 +12,9 @@ from typing import Any, Iterable
 
 SCHEMA = "nr-nexus-test-output/1"
 DEFAULT_BUDGET_BYTES = 10 * 1024 * 1024 * 1024
+GAME_CAPTURE_KIND = "protected-game-capture"
+CAPTURE_WORK = "capture-work"
+CAPTURE_REVIEW = "capture-review"
 
 
 def utc_now() -> str:
@@ -45,7 +48,15 @@ def _read(directory: Path) -> dict[str, Any]:
 
 
 def _write(directory: Path, state: dict[str, Any]) -> None:
-    _state_path(directory).write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    marker = _state_path(directory)
+    body = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
+    if state.get("artifactKind") != GAME_CAPTURE_KIND:
+        marker.write_text(body, encoding="utf-8")
+        return
+    pending = marker.with_name(marker.name + ".pending")
+    with pending.open("w", encoding="utf-8") as stream:
+        stream.write(body)
+    pending.replace(marker)
 
 
 def _owner_active(pid: int) -> bool:
@@ -90,14 +101,14 @@ def _relative_file(directory: Path, path: Path) -> tuple[str, Path]:
     return candidate.relative_to(root).as_posix(), candidate
 
 
-def initialize(directory: Path) -> None:
+def initialize(directory: Path, *, game_capture: bool = False) -> None:
     directory = directory.resolve()
     if directory.exists():
         if any(directory.iterdir()):
             raise FileExistsError(f"Output already exists and is not empty: {directory}")
     else:
         directory.mkdir(parents=True)
-    _write(directory, {
+    state = {
         "schema": SCHEMA,
         "runId": os.urandom(16).hex(),
         "ownerPid": os.getpid(),
@@ -110,7 +121,35 @@ def initialize(directory: Path) -> None:
         "retainedPaths": [],
         "cleanup": [],
         "cleanupErrors": [],
-    })
+    }
+    if game_capture:
+        state["artifactKind"] = GAME_CAPTURE_KIND
+    _write(directory, state)
+
+
+def open_game_capture(repository: Path, directory: Path) -> Path:
+    """Register a fresh game output before staging originals or starting collectors."""
+    repository = repository.resolve(strict=True)
+    directory = Path(os.path.abspath(directory))
+    roots = [repository / name for name in ("tmp", "artifacts")]
+    if not any(directory.is_relative_to(root) and directory != root for root in roots):
+        raise ValueError("Game output must be below this repository tmp/ or artifacts/")
+    if any(_is_link(path) for path in (directory, *directory.parents)):
+        raise ValueError(f"Game output crosses a reparse point: {directory}")
+    initialize(directory, game_capture=True)
+    return directory
+
+
+def _add_disposables(directory: Path, state: dict[str, Any], paths: Iterable[Path]) -> None:
+    records = state.setdefault("disposables", [])
+    known = {item.get("path") for item in records}
+    for path in paths:
+        relative, _ = _relative_file(directory, path)
+        if relative.casefold() == "artifact-lifecycle.json":
+            raise ValueError("Cannot release the output lifecycle receipt")
+        if relative not in known:
+            records.append({"path": relative, "kind": "raw-readback"})
+            known.add(relative)
 
 
 def register_disposable(directory: Path, paths: Iterable[Path]) -> None:
@@ -118,24 +157,22 @@ def register_disposable(directory: Path, paths: Iterable[Path]) -> None:
     state = _read(directory)
     if state.get("status") != "Running" or state.get("ownerPid") != os.getpid():
         raise RuntimeError("disposable requires the active owner of an output directory")
-    records = state.setdefault("disposables", [])
-    known = {item.get("path") for item in records}
+    _add_disposables(directory, state, paths)
+    _write(directory, state)
+
+
+def _add_retained(directory: Path, state: dict[str, Any], paths: Iterable[Path]) -> None:
     for path in paths:
         relative, _ = _relative_file(directory, path)
-        if relative not in known:
-            records.append({"path": relative, "kind": "raw-readback"})
-            known.add(relative)
-    _write(directory, state)
+        if relative not in state.setdefault("retainedPaths", []):
+            state["retainedPaths"].append(relative)
 
 
 def retain(directory: Path, paths: Iterable[Path]) -> None:
     state = _read(directory)
     if state.get("status") != "Running" or state.get("ownerPid") != os.getpid():
         raise RuntimeError("retained evidence requires the active output owner")
-    for path in paths:
-        relative, _ = _relative_file(directory, path)
-        if relative not in state.setdefault("retainedPaths", []):
-            state["retainedPaths"].append(relative)
+    _add_retained(directory, state, paths)
     _write(directory, state)
 
 
@@ -170,13 +207,98 @@ def finish(directory: Path, status: str) -> None:
         raise ValueError("lifecycle status must be Passed or Failed")
     directory = directory.resolve()
     state = _read(directory)
+    if state.get("artifactKind") == GAME_CAPTURE_KIND:
+        raise RuntimeError("Protected game outputs need verified capture finalization")
     if state.get("status") != "Running":
         return
+    _finish(directory, state, status)
+    maintain(directory.parent)
+
+
+def _finish(directory: Path, state: dict[str, Any], status: str) -> None:
     state["status"] = status
     _cleanup(directory, state)
     state["finishedUtc"] = utc_now()
     _write(directory, state)
-    maintain(directory.parent)
+
+
+def _game_capture_state(directory: Path) -> tuple[Path, dict[str, Any]]:
+    directory = Path(os.path.abspath(directory))
+    if any(_is_link(path) for path in (directory, *directory.parents, _state_path(directory))):
+        raise ValueError(f"Game output crosses a reparse point: {directory}")
+    state = _read(directory)
+    if state.get("schema") != SCHEMA or state.get("artifactKind") != GAME_CAPTURE_KIND:
+        raise RuntimeError("Expected an exact registered game output")
+    return directory, state
+
+
+def _capture_bucket_files(directory: Path, bucket: str) -> Iterable[Path]:
+    _, path = _relative_file(directory, Path(bucket))
+    if path.is_dir():
+        yield from (file for file in _walk_paths(path) if not _is_link(file) and file.is_file())
+
+
+def finish_game_capture(directory: Path, status: str, *, collectors_stopped: bool,
+                        game_exited: bool, originals_restored: bool,
+                        disposables: Iterable[Path] = (), retained: Iterable[Path] = ()) -> bool:
+    """Only the game controller can verify its collectors, process and restoration."""
+    if status not in {"Passed", "Failed"}:
+        raise ValueError("lifecycle status must be Passed or Failed")
+    directory, state = _game_capture_state(directory)
+    if (state.get("status") not in {"Running", "AwaitingRecovery"}
+            or state.get("ownerPid") != os.getpid()):
+        raise RuntimeError("Only the active protected game controller can finalize an open run")
+    checks = {"collectorsStopped": collectors_stopped is True, "gameExited": game_exited is True,
+              "originalsRestored": originals_restored is True}
+    state["captureCleanupChecks"] = checks
+    if not all(checks.values()):
+        state["status"] = "AwaitingRecovery"
+        _write(directory, state)
+        return False
+    _add_retained(directory, state, retained)
+    _add_disposables(directory, state, disposables)
+    if state.get("keepRawArtifacts") is not True:
+        # Writing below capture-work explicitly marks those files as transient.
+        _add_disposables(directory, state, _capture_bucket_files(directory, CAPTURE_WORK))
+    if any(_capture_bucket_files(directory, CAPTURE_REVIEW)):
+        state["captureReviewStatus"] = "Pinned" if state.get("keepRawArtifacts") else "AwaitingReview"
+    # Keep the verified facts and explicit inventory on disk before unlinking.
+    _write(directory, state)
+    _finish(directory, state, status)
+    return True
+
+
+def close_game_capture_review(directory: Path) -> dict[str, Any]:
+    """Release only one finished run's explicitly review-only raw material."""
+    directory, state = _game_capture_state(directory)
+    checks = state.get("captureCleanupChecks", {})
+    if (state.get("status") not in {"Passed", "Failed"} or _owner_active(int(state["ownerPid"]))
+            or any(checks.get(key) is not True for key in ("collectorsStopped", "gameExited", "originalsRestored"))):
+        raise RuntimeError("Capture has no verified exit and restoration from an exited controller")
+    review = state.get("captureReviewStatus", "NotRequested")
+    if review in {"Pinned", "NotRequested", "Released"}:
+        return {"status": review, "releasedFiles": 0, "releasedBytes": 0}
+    if review not in {"AwaitingReview", "ReleasePending"}:
+        raise RuntimeError(f"Unexpected capture review status: {review}")
+
+    # Keep earlier disposables separate: this operation is scoped to CAPTURE_REVIEW.
+    old_disposables = [item for item in state.pop("disposables", [])
+                       if not item["path"].startswith(CAPTURE_REVIEW + "/")]
+    before = len(state["cleanup"])
+    errors = len(state["cleanupErrors"])
+    _add_disposables(directory, state, _capture_bucket_files(directory, CAPTURE_REVIEW))
+    state["captureReviewStatus"] = "ReleasePending"
+    _write(directory, {**state, "disposables": old_disposables + state["disposables"]})
+    _cleanup(directory, state)
+    state["disposables"] = old_disposables + state["disposables"]
+    released = state["cleanup"][before:]
+    if len(state["cleanupErrors"]) == errors:
+        state["captureReviewStatus"] = "Released"
+        state["captureReviewClosedUtc"] = utc_now()
+    _write(directory, state)
+    return {"status": state["captureReviewStatus"], "releasedFiles": len(released),
+            "releasedBytes": sum(item["bytes"] for item in released),
+            "errors": state["cleanupErrors"][errors:]}
 
 
 def _tree_bytes(root: Path) -> int:
@@ -230,7 +352,8 @@ def _walk_paths(root: Path) -> Iterable[Path]:
 
 def _compact(directory: Path, state: dict[str, Any]) -> None:
     """Drop bulk run artifacts without relying on the disposable-file list."""
-    if state.get("keepRawArtifacts") is True or (directory / "build-manifest.json").is_file():
+    if (state.get("keepRawArtifacts") is True or state.get("artifactKind") == GAME_CAPTURE_KIND
+            or (directory / "build-manifest.json").is_file()):
         return
     items = list(_walk_paths(directory))
     if _is_link(directory) or any(_is_link(path) for path in items):
@@ -240,7 +363,7 @@ def _compact(directory: Path, state: dict[str, Any]) -> None:
     for marker in (path for path in items if path.name == "artifact-lifecycle.json"):
         nested = _read(marker.parent)
         if (nested.get("schema") != SCHEMA or nested.get("keepRawArtifacts") is True
-                or _owner_active(int(nested.get("ownerPid", 0)))):
+                or nested.get("artifactKind") == GAME_CAPTURE_KIND or _owner_active(int(nested.get("ownerPid", 0)))):
             return
         for saved in nested.get("retainedPaths", []):
             relative, _ = _relative_file(directory, marker.parent / saved)
@@ -285,8 +408,9 @@ def maintain(root: Path, limit: int | None = None) -> None:
     for marker in markers + ancestor_markers:
         try:
             state = _read(marker.parent)
+            # Controller death is not evidence the game, collectors or protected originals are safe.
             if (state.get("schema") != SCHEMA or state.get("keepRawArtifacts") is True
-                    or _owner_active(int(state.get("ownerPid", 0)))):
+                    or state.get("artifactKind") == GAME_CAPTURE_KIND or _owner_active(int(state.get("ownerPid", 0)))):
                 protected.append(marker.parent)
         except (OSError, ValueError):
             protected.append(marker.parent)

@@ -125,7 +125,8 @@ function Compress-TestOutput {
     # Compact an owned run, keeping evidence and reusable inputs at their original
     # paths. This is deliberately independent of the disposable-file inventory.
     Assert-TestArtifactPath $Directory
-    if ($State['keepRawArtifacts'] -or (Test-Path -LiteralPath (Join-Path $Directory 'build-manifest.json'))) { return }
+    if ($State['keepRawArtifacts'] -or $State['artifactKind'] -eq 'protected-game-capture' -or
+        (Test-Path -LiteralPath (Join-Path $Directory 'build-manifest.json'))) { return }
     $items = @(Get-ChildItem -LiteralPath $Directory -Recurse -Force -ErrorAction Stop)
     foreach ($item in $items) { Assert-TestArtifactPath $item.FullName }
     if (-not $State.Contains('disposables')) { $State['disposables'] = @() }
@@ -134,7 +135,7 @@ function Compress-TestOutput {
     foreach ($marker in @($items | Where-Object { $_.Name -eq 'artifact-lifecycle.json' })) {
         $nested = Get-Content -LiteralPath $marker.FullName -Raw | ConvertFrom-Json -AsHashtable
         if ($nested.schema -ne 'nr-nexus-test-output/1' -or $nested['keepRawArtifacts'] -or
-            (Test-TestOutputOwnerActive ([int]$nested.ownerPid) $nested $marker.DirectoryName)) { return }
+            $nested['artifactKind'] -eq 'protected-game-capture' -or (Test-TestOutputOwnerActive ([int]$nested.ownerPid) $nested $marker.DirectoryName)) { return }
         foreach ($record in @($nested['disposables'])) {
             if ($record.path -and $record.kind -eq 'read-only-input-link') {
                 $keep += [IO.Path]::GetRelativePath($Directory, (Join-Path $marker.DirectoryName $record.path))
@@ -187,8 +188,9 @@ function Invoke-TestOutputMaintenance {
         try {
             Assert-TestArtifactPath $_.FullName
             $metadata = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json -AsHashtable
+            # Only the game controller can release its registered capture after restoration.
             if ($metadata.schema -ne 'nr-nexus-test-output/1' -or $metadata['keepRawArtifacts'] -or
-                (Test-TestOutputOwnerActive ([int]$metadata.ownerPid) $metadata $_.DirectoryName)) { $_.DirectoryName }
+                $metadata['artifactKind'] -eq 'protected-game-capture' -or (Test-TestOutputOwnerActive ([int]$metadata.ownerPid) $metadata $_.DirectoryName)) { $_.DirectoryName }
         } catch { $candidate.DirectoryName }
     })
     $states = @()

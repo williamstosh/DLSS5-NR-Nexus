@@ -388,7 +388,21 @@ XeFG 和 FSR FG；保持 HDR／分辨率。退出后完整恢复，日志须另�
 不同才备份替换并在退出后恢复。恢复哈希核验完成且游戏／CrashReporter 已退出时自动删除冗余二进制备份，保留版本、哈希及回执；恢复未完成时继续保护备份。必须同时使用 `-RestoreInstallation`，不以创建
 参数日志代替实际网络确认或画质／性能验收。
 
-runner 与 wrapper 复用公共测试产物生命周期。结果写出后自动删除导航／OCR 截图；失败保留关键样本，恢复核验后释放存档副本，配置副本保留供验收使用。Full／Acceptance 与 Standard 同样收尾；显式 `NR_NEXUS_TEST_KEEP_RAW=1` 才保留完整数据。tmp/ 与 artifacts/ 共享默认 10 GiB 软预算（`NR_NEXUS_TEST_BUDGET_BYTES`），预算只用于额外收缩，设为 0 不影响正常收尾。活动任务、恢复材料及明确保留的证据不受预算删除。 受保护的验收 wrapper 仅收尾本轮输出根，避免临时部署期间重复遍历历史产物；共享预算维护仍由常规离线验证／发布预检执行。
+实机采集优先走公共 runner。启动前登记本轮输出，沿用采集器既有的启动条件；正常收尾与剩余磁盘空间无关。
+
+采集脚本把派生预览、解码副本和重复写出的临时帧等中间件写入 runner 传入的 `<本轮目录>/capture-work/`；回执、归约结果及复核仍需的原始采集和必要样本放在该目录外。自动脚本及其子采集器和后处理结束，游戏退出，原件恢复核验完成后，runner 自动清理 `capture-work/`、导航截图与已恢复的冗余备份，并在 `artifact-lifecycle.json` 记录释放清单及错误。配置副本与故障样本保留。中断或缺少上述任一凭据时保留本轮目录，Python 与 PowerShell 的容量维护都不会代清。
+
+确需专用游戏控制器时，从 `tools/offline/output_lifecycle.py` 复用 `open_game_capture(repo, run_dir)`；先登记再备份或启动，按 `CAPTURE_WORK` 放中间件。归约／预览消费者完成后，同一控制器凭真实停采、游戏退出和原件恢复结果调用 `finish_game_capture(run_dir, outcome, collectors_stopped=..., game_exited=..., originals_restored=...)`。目录外的本轮冗余文件须逐项传入 `disposables`；需保留的样本用 `retained` 或放在工作目录外。不要把唯一可复核证据放进 `capture-work/`。
+
+用于复核、结案后无需继续保留的原始采集写入本轮的 `capture-review/`，仍有长期价值的原件和样本另留在该目录外。实机收尾将此批记录为 `AwaitingReview`。复核结论确认后，原实施者在结案时执行以下命令；同一个结案动作释放该批暂留原件并更新原回执。失败记录为 `ReleasePending`，未完成恢复的运行拒绝结案。
+
+~~~powershell
+& $pythonPath -B ./tools/game-test/cleanup_artifacts.py --root "$runDirectory" --close-reviewed
+~~~
+
+原实施者负责停采、恢复及清理，审阅者确认需保留的原始证据及样本。任务协调者在结案时核对该回执；原实施者中断或清理仍待处理时，续接或安排接手，保留仍用于恢复与复核的文件。
+
+Full／Acceptance 与 Standard 同样收尾；确需完整原始数据时，启动前显式设 `NR_NEXUS_TEST_KEEP_RAW=1`。tmp/ 与 artifacts/ 的默认 10 GiB 共享软预算（`NR_NEXUS_TEST_BUDGET_BYTES`）只负责其余已登记测试产物的额外收缩，设为 0 不影响正常收尾。受保护的验收 wrapper 仅收尾本轮输出，避免在临时部署期间遍历历史。
 
 看门狗发现持续窗口无响应或整轮超时时，会先结束采集器及 worker，在游戏恢复前用独立进程保存 `hang-evidence/game.dmp` 和结果清单。转储通过 Windows DbgHelp 捕获线程栈、线程信息及模块，不包含完整进程内存；工具核对所属 PID、创建时间和路径，默认限时20秒。证据仅留本地，失败或超时仍继续原有受保护恢复，结果不会因此转为通过。
 
