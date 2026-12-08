@@ -863,7 +863,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       // A VFG retry can change its wait and sync options while reusing the
       // same closed B, even if the host's callback registration has changed.
       const bool same_present = nvidia_vfg_output
-          ? (changed_flags & ~DXGI_PRESENT_DO_NOT_WAIT) == 0
+          ? (changed_flags & ~backend::NVIDIA_VFG_RETRY_PACING_FLAGS) == 0
           : changed_flags == 0 && same_callbacks;
       const bool same_source = same_present && same_regions && (nvidia_vfg_output || sync == pending_sync);
       if (!same_source || application_index != pending_buffer_index) {

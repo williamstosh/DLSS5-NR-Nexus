@@ -101,7 +101,8 @@ inline void Run(d3d12_test::Gpu* gpu) {
   const DXGI_SWAP_CHAIN_DESC1 description{
       .Width = 8, .Height = 8, .Format = FORMAT, .SampleDesc = {1, 0},
       .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2,
-      .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .AlphaMode = DXGI_ALPHA_MODE_IGNORE};
+      .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .AlphaMode = DXGI_ALPHA_MODE_IGNORE,
+      .Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING};
   const backend::CreateFrontendDx11 create{
       .application_device = device.Get(), .application_context = context.Get(), .bridge_device = gpu->device.Get(),
       .window = {.queue = gpu->queue.Get(), .factory = gpu->factory.Get(), .window = window.get(),
@@ -162,9 +163,10 @@ inline void Run(d3d12_test::Gpu* gpu) {
   context->ClearRenderTargetView(view.Get(), pre_effects.data());
   Check(NexusTemporalCapturePreEffectsFrontendDx11(frontend.Get()), "DX11 VFG distinct pre-effects capture");
   context->ClearRenderTargetView(view.Get(), final_color.data());
-  Check(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING
+  constexpr UINT nonblocking_flags = DXGI_PRESENT_ALLOW_TEARING | DXGI_PRESENT_DO_NOT_WAIT;
+  Check(frontend->Present(0, nonblocking_flags) == DXGI_ERROR_WAS_STILL_DRAWING
             && test.source_prepares == 1 && test.owner_prepares == 1 && test.presents == 1 && test.submissions == 1
-            && test.present_sync == 0 && test.present_flags == DXGI_PRESENT_DO_NOT_WAIT
+            && test.present_sync == 0 && test.present_flags == nonblocking_flags
             && test.submitted_result == DXGI_ERROR_WAS_STILL_DRAWING,
         "DX11 VFG keeps B pending when physical owner returns busy");
   const auto initial_source = test.source;
@@ -211,7 +213,7 @@ inline void Run(d3d12_test::Gpu* gpu) {
             && test.submissions == 2 && test.submitted_result == S_OK
             && test.source_prepares == 1 && test.owner_prepares == 1
             && test.submitted_attempt == initial_source.application_attempt,
-        "DX11 VFG retry with changed sync and blocking mode keeps B without preparing again");
+        "DX11 VFG retry without tearing keeps the same B when switching to blocking sync");
   expect_closed_color(PACKED_GREEN);
   ComPtr<ID3D11Texture2D> current;
   size = sizeof(identity);

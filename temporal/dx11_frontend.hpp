@@ -1463,7 +1463,7 @@ class Frontend final : public IDXGISwapChain4 {
                     && parameters->pScrollOffset->x == pending_scroll_offset.x
                     && parameters->pScrollOffset->y == pending_scroll_offset.y));
       const auto changed_flags = flags ^ pending_flags;
-      const bool same_present = (nvidia_vfg_output ? (changed_flags & ~DXGI_PRESENT_DO_NOT_WAIT) == 0
+      const bool same_present = (nvidia_vfg_output ? (changed_flags & ~NVIDIA_VFG_RETRY_PACING_FLAGS) == 0
           : !superseded && callback_revision == pending_callback_revision && changed_flags == 0
             && (managed || physical->GetCurrentBackBufferIndex() == pending_buffer_index));
       const bool same_source = same_present && same_regions && (nvidia_vfg_output || sync == pending_sync);
