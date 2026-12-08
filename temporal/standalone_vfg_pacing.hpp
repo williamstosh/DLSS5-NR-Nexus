@@ -9,10 +9,14 @@ namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 
 using Clock = std::chrono::steady_clock;
 
+constexpr bool MatchesDisplayedPresent(uint32_t ordinal, uint32_t present_count, uint32_t present_refresh) noexcept {
+  return ordinal != 0 && present_count == ordinal && present_refresh != 0;
+}
+
 constexpr bool MatchesPresentRefresh(uint32_t ordinal, uint32_t present_count,
-                                  uint32_t present_refresh, uint32_t clock_refresh) noexcept {
+                                     uint32_t present_refresh, uint32_t clock_refresh) noexcept {
   // DXGI can sample its clock on a different refresh from the one displaying B.
-  return ordinal != 0 && present_count == ordinal && present_refresh != 0 && present_refresh == clock_refresh;
+  return MatchesDisplayedPresent(ordinal, present_count, present_refresh) && present_refresh == clock_refresh;
 }
 
 constexpr bool InPhysicalPresentInterval(Clock::time_point scanned, Clock::time_point called,
@@ -44,6 +48,11 @@ class GamePacing {
     // Catch up to the nominal cadence after a late phase while preserving
     // the minimum gap between physical submissions.
     return std::max(target, previous_generated + minimum_spacing_);
+  }
+
+  [[nodiscard]] constexpr Clock::time_point PhaseFeedbackTime(
+      uint32_t phase_offset, Clock::time_point previous_generated) const noexcept {
+    return std::max(first_target_ + spacing_ * phase_offset, previous_generated);
   }
 
   [[nodiscard]] constexpr Clock::time_point PhaseDeadline() const noexcept {

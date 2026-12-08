@@ -53,6 +53,9 @@ inline void RunGamePacing() {
             && !vfg::MatchesPresentRefresh(7, 7, 42, 43) && !vfg::MatchesPresentRefresh(0, 0, 42, 42)
             && !vfg::MatchesPresentRefresh(7, 7, 0, 0),
         "VFG anchors to SyncQPC only for the same nonzero B ordinal and refresh");
+  Check(vfg::MatchesDisplayedPresent(7, 7, 42) && !vfg::MatchesDisplayedPresent(7, 6, 42)
+            && !vfg::MatchesDisplayedPresent(7, 7, 0),
+        "VFG confirms display from the exact predecessor ordinal and a real refresh");
 
   constexpr vfg::Clock::time_point arrival{1s};
   Check(!vfg::InPhysicalPresentInterval(arrival + 30ms, arrival + 38ms, arrival + 39ms)
@@ -109,6 +112,9 @@ inline void RunGamePacing() {
   Check(long_four_x.BaseFeedbackTime(last_i) == arrival + 38250us
             && long_four_x.BaseFeedbackTime(last_i) < long_four_x.BaseTarget(last_i),
         "VFG can check the last I at the nominal 4x base time without advancing the unconfirmed fallback");
+  Check(long_four_x.PhaseFeedbackTime(1, arrival + 20ms) == arrival + 20ms
+            && long_four_x.Earliest(1, arrival + 20ms) == arrival + 20ms + refresh_120hz,
+        "VFG retries the late phase at the nominal target only when the predecessor is actually displayed");
 
   constexpr auto late_run = arrival + 210ms;
   constexpr auto late_ready = late_run + 15ms;

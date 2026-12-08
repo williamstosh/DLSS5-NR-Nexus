@@ -276,10 +276,11 @@ class Window {
     uint64_t last_read = 0;
     uint32_t next_phase = 0;
     Clock::time_point last_generated;
-    Clock::time_point last_i_call_begin;
     bool interpolation_closed = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
-    uint64_t arrival_qpc = 0, base_prepared_qpc = 0, previous_phase_scanned_qpc = 0;
+    uint64_t arrival_qpc = 0, base_prepared_qpc = 0, previous_phase_reported_qpc = 0;
+    uint32_t previous_phase_reported_ordinal = 0, base_feedback_probes = 0;
+    uint32_t phase_feedback_ordinal = 0;
     int64_t phase_deadline_us = 0, phase_target_us = 0, base_target_us = 0, base_wait_us = 0;
     uint32_t considered_phases = 0, remaining_at_close = 0;
     InterpolationEnd end_reason = InterpolationEnd::NONE;
@@ -291,8 +292,9 @@ class Window {
   void PublishStatus() noexcept;
   void CloseInterpolation(Pending& pending, InterpolationEnd reason) noexcept;
   void WaitForTarget(Clock::time_point target) const noexcept;
-  Clock::time_point PhysicalScanTime(uint32_t ordinal, Clock::time_point submit_begin,
-                                     uint64_t* observed_qpc = nullptr) const noexcept;
+  Clock::time_point PhysicalScanTime(uint32_t ordinal, Clock::time_point submit_begin) const noexcept;
+  bool WaitForDisplayedPresent(Clock::time_point from, Clock::time_point until,
+                               uint32_t* observed_ordinal = nullptr, uint32_t* probes = nullptr) const noexcept;
   Recording* StartRecording(bool nonblocking, HRESULT* result) noexcept;
   HRESULT SubmitRecording(Recording* recording, Clock::time_point target = {}, Clock::time_point deadline = {}) noexcept;
   HRESULT SealRecording() noexcept;
@@ -860,7 +862,7 @@ inline void Window::WaitForTarget(Clock::time_point target) const noexcept {
 }
 
 inline Clock::time_point Window::PhysicalScanTime(
-    uint32_t ordinal, Clock::time_point submit_begin, uint64_t* observed_qpc) const noexcept {
+    uint32_t ordinal, Clock::time_point submit_begin) const noexcept {
   DXGI_FRAME_STATISTICS stats{};
   if (ordinal == 0 || chain_->GetFrameStatistics(&stats) != S_OK
       || !MatchesPresentRefresh(ordinal, stats.PresentCount, stats.PresentRefreshCount, stats.SyncRefreshCount)
@@ -873,8 +875,27 @@ inline Clock::time_point Window::PhysicalScanTime(
       static_cast<double>(qpc.QuadPart - stats.SyncQPCTime.QuadPart) / static_cast<double>(frequency.QuadPart));
   const auto scanned = sampled - std::chrono::duration_cast<Clock::duration>(elapsed);
   if (!InPhysicalPresentInterval(scanned, submit_begin, sampled)) return {};
-  if (observed_qpc != nullptr) *observed_qpc = static_cast<uint64_t>(stats.SyncQPCTime.QuadPart);
   return scanned;
+}
+
+inline bool Window::WaitForDisplayedPresent(Clock::time_point from, Clock::time_point until,
+                                             uint32_t* observed_ordinal, uint32_t* probes) const noexcept {
+  UINT ordinal = 0;
+  if (from >= until || Clock::now() >= until || chain_->GetLastPresentCount(&ordinal) != S_OK || ordinal == 0) return false;
+  // The present ID is display feedback. The refresh time can precede an
+  // unsynchronized Present, so it cannot timestamp this observation.
+  const std::array observation_times{from, from + (until - from) / 2};
+  for (auto when : observation_times) {
+    WaitForTarget(when);
+    if (Clock::now() >= until) break;
+    DXGI_FRAME_STATISTICS stats{};
+    const auto result = chain_->GetFrameStatistics(&stats);
+    if (probes != nullptr) ++(*probes);
+    if (result != S_OK || !MatchesDisplayedPresent(ordinal, stats.PresentCount, stats.PresentRefreshCount)) continue;
+    if (observed_ordinal != nullptr) *observed_ordinal = ordinal;
+    return true;
+  }
+  return false;
 }
 
 inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt) {
@@ -1090,7 +1111,6 @@ inline HRESULT Window::PresentPhysical(
   const bool tracing = trace::Enabled();
   const auto begin = (tracing ? trace::Qpc() : 0);
 #endif
-  const auto i_call_begin = (phase != 0 ? Clock::now() : Clock::time_point{});
   const auto result = chain_->Present(sync, flags);
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto end = (tracing ? trace::Qpc() : 0);
@@ -1098,7 +1118,6 @@ inline HRESULT Window::PresentPhysical(
   if (phase == 0 && result != DXGI_ERROR_WAS_STILL_DRAWING) {
     CloseInterpolation(pending, result == S_OK ? InterpolationEnd::BASE_PRESENTED : InterpolationEnd::BASE_FAILED);
   }
-  if (phase != 0 && result == S_OK) pending.last_i_call_begin = i_call_begin;
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (tracing) {
     UINT ordinal = 0;
@@ -1138,7 +1157,10 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingUInt64(!generated ? pending.base_prepared_qpc : 0, "BasePreparedQpc"),
         TraceLoggingInt64(!generated ? pending.base_target_us : 0, "BaseTargetFromArrivalUs"),
         TraceLoggingInt64(!generated ? pending.base_wait_us : 0, "BasePacingWaitUs"),
-        TraceLoggingUInt64(!generated ? pending.previous_phase_scanned_qpc : 0, "PreviousPhaseScannedQpc"),
+        TraceLoggingUInt64(!generated ? pending.previous_phase_reported_qpc : 0, "PreviousPhaseReportedQpc"),
+        TraceLoggingUInt32(!generated ? pending.previous_phase_reported_ordinal : 0, "PreviousPhaseReportedOrdinal"),
+        TraceLoggingUInt32(!generated ? pending.base_feedback_probes : 0, "BaseFeedbackProbes"),
+        TraceLoggingUInt32(generated ? pending.phase_feedback_ordinal : 0, "PhaseFeedbackOrdinal"),
         TraceLoggingUInt64(batch != nullptr ? reinterpret_cast<uintptr_t>(pending.images->input_ready.Get()) : 0, "InputFence"),
         TraceLoggingUInt64(!generated && batch != nullptr ? batch->input_ready_at_close_qpc : 0, "InputReadyAtCloseQpc"),
         TraceLoggingUInt64(batch != nullptr ? batch->input_value : 0, "InputFenceValue"),
@@ -1209,6 +1231,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
   ApplySettings(settings_());
   auto& pending = *pending_;
   const bool nonblocking = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
+  const bool unsynchronized_feedback = !nonblocking && sync == 0 && (flags & DXGI_PRESENT_ALLOW_TEARING) != 0;
   const auto publish_read = [&] {
     if (pending.last_read == 0) return;
     receipt->first_read_fence = worker_->d3d_done.Get();
@@ -1237,14 +1260,16 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     for (; can_schedule && pending.next_phase < batch.EndPhase(); ++pending.next_phase) {
       const auto phase = pending.next_phase;
       if (batch.cancelled.load(std::memory_order_acquire)) break;
-      const auto earliest = (batch.media ? batch.media->target : pacing.Earliest(phase - first_phase, last_generated));
+      auto earliest = (batch.media ? batch.media->target : pacing.Earliest(phase - first_phase, last_generated));
+      const bool can_consult_previous = unsynchronized_feedback && !batch.media && last_generated != Clock::time_point{};
+      const auto probe_time = (can_consult_previous ? pacing.PhaseFeedbackTime(phase - first_phase, last_generated) : earliest);
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (tracing) {
         pending.considered_phases |= 1u << phase;
         pending.phase_target_us = std::chrono::duration_cast<std::chrono::microseconds>(earliest - pending.source.arrival).count();
       }
 #endif
-      if (earliest >= deadline || Clock::now() >= deadline) {
+      if (std::min(earliest, probe_time) >= deadline || Clock::now() >= deadline) {
         CloseInterpolation(pending, InterpolationEnd::DEADLINE);
         break;
       }
@@ -1286,6 +1311,17 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       if (!ready() || batch.cancelled.load(std::memory_order_acquire)) continue;
       if (nonblocking && Clock::now() < earliest) break;
       if (Clock::now() >= ready_deadline) continue;
+      [[maybe_unused]] uint32_t confirmed_phase = 0;
+      if (can_consult_previous && WaitForDisplayedPresent(probe_time, std::min(earliest, deadline), &confirmed_phase)) {
+        earliest = Clock::now();
+      }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (tracing) {
+        pending.phase_feedback_ordinal = confirmed_phase;
+        pending.phase_target_us = std::chrono::duration_cast<std::chrono::microseconds>(earliest - pending.source.arrival).count();
+      }
+#endif
+      if (earliest >= deadline || Clock::now() >= deadline) continue;
       const auto image_value = batch.ready_values[phase - 1];
       auto* image_fence = pending.images->image_ready.Get();
       const auto completed = image_fence->GetCompletedValue();
@@ -1355,22 +1391,22 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     // Prepare the next physical buffer while the last I is being displayed.
     // Only the B flip itself needs to wait for its pacing target.
     const auto wait_begin = Clock::now();
-    if (!pending.batch->media && sync == 0 && (flags & DXGI_PRESENT_ALLOW_TEARING) != 0
-        && pending.last_i_call_begin != Clock::time_point{}) {
+    if (!pending.batch->media && unsynchronized_feedback) {
       const auto probe_time = game_pacing->BaseFeedbackTime(pending.last_generated);
-      UINT last_i = 0;
-      if (probe_time < base_target && Clock::now() < base_target && chain_->GetLastPresentCount(&last_i) == S_OK) {
-        WaitForTarget(probe_time);
-        // Only real same-chain display feedback can release the extra slot.
-        // Preserve the bounded pacing target when stats are missing or stale.
-        uint64_t scanned_qpc = 0;
-        if (PhysicalScanTime(last_i, pending.last_i_call_begin, &scanned_qpc) != Clock::time_point{}) {
-          base_target = std::min(base_target, Clock::now());
+      uint32_t observed = 0;
+      uint32_t probes = 0;
+      if (WaitForDisplayedPresent(probe_time, base_target, &observed, &probes)) {
+        base_target = std::min(base_target, Clock::now());
 #if defined(NR_NEXUS_DEV_CONTROL)
-          pending.previous_phase_scanned_qpc = scanned_qpc;
-#endif
+        if (xefg_stage_timing::Enabled()) {
+          pending.previous_phase_reported_qpc = xefg_stage_timing::Qpc();
+          pending.previous_phase_reported_ordinal = observed;
         }
+#endif
       }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      pending.base_feedback_probes = probes;
+#endif
     }
     WaitForTarget(base_target);
     const auto waited_until = Clock::now();

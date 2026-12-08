@@ -192,11 +192,11 @@ class VfgTimingTests(unittest.TestCase):
             self.attempt(110, phase=1, result=busy - (1 << 32), ImageReadyQpc=107),
             self.attempt(120, phase=1, ImageReadyQpc=107, ImageFence=91, ImageFenceValue=3,
                          ImageFenceCompletedAtPresent=4, InputFence=90, InputFenceValue=11),
-            self.attempt(140, phase=2, ImageReadyQpc=139),
+            self.attempt(140, phase=2, ImageReadyQpc=139, PhaseFeedbackOrdinal=23),
             self.attempt(160, PhaseCloseQpc=155, SourceArrivalQpc=101, InputReadyAtCloseQpc=0,
                          LastWaitPhase=3, LastPhaseWaitWakeQpc=154,
                          BasePreparedQpc=156, BaseTargetFromArrivalUs=57000, BasePacingWaitUs=1000,
-                         PreviousPhaseScannedQpc=157,
+                         PreviousPhaseReportedQpc=157, PreviousPhaseReportedOrdinal=24, BaseFeedbackProbes=1,
                          InputFence=90, InputFenceValue=11, InputFenceCompletedAtClose=12, ReadyPhaseMaskAtClose=6,
                          ConsideredPhaseMask=14, SubmittedPhaseMaskAtClose=6, RemainingPhaseMaskAtClose=8,
                          PhaseCloseReason=4, PhaseDeadlineFromArrivalUs=54000, PhaseTargetFromArrivalUs=48000,
@@ -233,7 +233,9 @@ class VfgTimingTests(unittest.TestCase):
         self.assertEqual(after["busy_phase_mask"], 2)
         self.assertEqual(after["source_arrival_qpc"], 101)
         self.assertEqual((after["base_prepared_qpc"], after["base_target_from_arrival_us"],
-                          after["base_pacing_wait_us"], after["previous_phase_scanned_qpc"]), (156, 57000, 1000, 157))
+                          after["base_pacing_wait_us"], after["previous_phase_reported_qpc"]), (156, 57000, 1000, 157))
+        self.assertEqual((after["previous_phase_reported_ordinal"], after["base_feedback_probes"],
+                          dropped["phase_feedback_ordinal"]), (24, 1, 23))
         self.assertTrue(after["worker_finished_at_close"])
         self.assertIsNone(before["busy_phase_mask"])
 
