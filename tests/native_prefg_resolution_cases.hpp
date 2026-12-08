@@ -72,7 +72,7 @@ int Run(bool hardware) {
     native::nr_follow_input_res.store(false);
     native::feed_mode.store(0);
     native::look_mode.store(false);
-    native::detail_stability.store(1);
+    native::look_accumulation_mode.store(0);
     native::gpu_timers_enabled.store(true);
     native::chained_temporal_history.store(true);
     native::transfer_strength.store(1.f);

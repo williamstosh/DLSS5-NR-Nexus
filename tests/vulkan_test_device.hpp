@@ -33,7 +33,9 @@ uint64_t ApiHandle(T value) {
 
 class VulkanContext {
  public:
-  VulkanContext() { Initialize(); }
+  explicit VulkanContext(bool require_formatless_storage_read = false) {
+    Initialize(require_formatless_storage_read);
+  }
   VulkanContext(const VulkanContext&) = delete;
   VulkanContext& operator=(const VulkanContext&) = delete;
   ~VulkanContext() { Shutdown(); }
@@ -74,7 +76,7 @@ class VulkanContext {
   PFN_vkGetInstanceProcAddr get_instance_proc = nullptr;
   PFN_vkGetDeviceProcAddr get_device_proc = nullptr;
 
-  void Initialize() {
+  void Initialize(bool require_formatless_storage_read) {
     loader = LoadLibraryW(L"vulkan-1.dll");
     if (loader == nullptr) throw std::runtime_error("vulkan-1.dll unavailable");
     get_instance_proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
@@ -159,6 +161,12 @@ class VulkanContext {
       throw std::runtime_error("shaderStorageImageWriteWithoutFormat unavailable");
     }
     enabled_features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+    if (require_formatless_storage_read) {
+      if (supported.shaderStorageImageReadWithoutFormat != VK_TRUE) {
+        throw std::runtime_error("shaderStorageImageReadWithoutFormat unavailable");
+      }
+      enabled_features.shaderStorageImageReadWithoutFormat = VK_TRUE;
+    }
     const float priority = 1.f;
     VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     queue_info.queueFamilyIndex = queue_family;
@@ -211,8 +219,10 @@ inline VkFormat ToVkFormat(reshade::api::format value) {
   using reshade::api::format;
   switch (value) {
     case format::r8g8b8a8_unorm: return VK_FORMAT_R8G8B8A8_UNORM;
+    case format::r16_float: return VK_FORMAT_R16_SFLOAT;
     case format::r16g16_float: return VK_FORMAT_R16G16_SFLOAT;
     case format::r16g16b16a16_float: return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case format::r32_uint: return VK_FORMAT_R32_UINT;
     case format::r32_float: return VK_FORMAT_R32_SFLOAT;
     case format::r32g32_float: return VK_FORMAT_R32G32_SFLOAT;
     case format::r32g32b32a32_float: return VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -609,6 +619,25 @@ class CommandList final : public CommandListApiStubs {
     context->DeviceProc<PFN_vkCmdCopyImage>("vkCmdCopyImage")(
         context->command_buffer, device->NativeImage(source), ImageLayout(source),
         device->NativeImage(dest), ImageLayout(dest), 1, &copy);
+  }
+
+  void clear_unordered_access_view_uint(reshade::api::resource_view view,
+                                       const uint32_t values[4], uint32_t,
+                                       const reshade::api::rect*) override {
+    const reshade::api::resource image{device->ResourceForView(view)};
+    const VkClearColorValue color{.uint32 = {values[0], values[1], values[2], values[3]}};
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    const auto general = reshade::api::resource_usage::general;
+    const auto destination = reshade::api::resource_usage::copy_dest;
+    const bool from_general = ImageLayout(image) == VK_IMAGE_LAYOUT_GENERAL;
+    if (from_general) {
+      barrier(1, &image, &general, &destination);
+    }
+    context->DeviceProc<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(
+        context->command_buffer, device->NativeImage(image), ImageLayout(image), &color, 1, &range);
+    if (from_general) {
+      barrier(1, &image, &destination, &general);
+    }
   }
 
   void clear_unordered_access_view_float(reshade::api::resource_view view,

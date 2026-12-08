@@ -316,8 +316,12 @@ margin logic from MFG Unlocker
 at commit `d3cf74c23621671a1a5ca4ffbddeb8dc43d5f9f7`. Nexus binds this
 timing logic to its verified source and readiness feedback for gating the
 first generated frame. The adapted source retains the original notice.
-The [upstream license](https://github.com/dashdogy/MFG-Unlocker/blob/d3cf74c23621671a1a5ca4ffbddeb8dc43d5f9f7/LICENSE)
-is reproduced below.
+The selectable Nexus software pacing path uses the MFG Unlocker v1.7.3
+batch clock in `temporal/unlocker_pacing_meter.h`. Nexus connects the clock
+to its staged output queue to time each generated frame and the following
+base frame. The source is pinned to
+[`753953773d4925bece82f92f191d0747b9973105`](https://github.com/dashdogy/MFG-Unlocker/blob/753953773d4925bece82f92f191d0747b9973105/source/native/xess/sdk_pacing_meter.h).
+Both versions carry the following [MIT license](https://github.com/dashdogy/MFG-Unlocker/blob/753953773d4925bece82f92f191d0747b9973105/LICENSE).
 
 ```text
 MIT License

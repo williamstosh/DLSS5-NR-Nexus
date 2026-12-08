@@ -29,6 +29,10 @@
 #include "standalone_xefg_direct_gate_pacing.hpp"
 #include "standalone_xefg_direct_meter.hpp"
 #include "standalone_xefg_direct_wait.hpp"
+#include "standalone_xefg_retrace_feedback.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "dev_xefg_stage_timing.hpp"
+#endif
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg::sdk_direct {
 
@@ -38,6 +42,14 @@ inline int64_t Qpc() noexcept {
   LARGE_INTEGER now{};
   return QueryPerformanceCounter(&now) ? now.QuadPart : 0;
 }
+
+struct RelaySource {
+  uint64_t epoch = 0;
+  uint64_t sequence = 0;
+  uint32_t present_id = 0;
+
+  bool operator==(const RelaySource&) const = default;
+};
 
 namespace internal {
 
@@ -54,6 +66,12 @@ inline int64_t ToNs(int64_t qpc) noexcept {
   if (qpc <= 0 || frequency <= 0) return 0;
   // Split quotient and remainder to preserve precision on long-running systems.
   return qpc / frequency * 1'000'000'000 + qpc % frequency * 1'000'000'000 / frequency;
+}
+
+inline int64_t AsQpc(int64_t nanoseconds) noexcept {
+  const auto frequency = Frequency();
+  if (nanoseconds <= 0 || frequency <= 0) return 0;
+  return nanoseconds / 1'000'000'000 * frequency + nanoseconds % 1'000'000'000 * frequency / 1'000'000'000;
 }
 
 template <typename T>
@@ -77,6 +95,7 @@ inline constexpr uint32_t SDK_PACE = 0x21ee30;
 inline constexpr uint32_t FIRST_RETURN = 0x220db2;
 inline constexpr uint32_t EXTRA_RETURN = 0x2202ed;
 inline constexpr uint32_t BASE_RETURN = 0x220467;
+inline constexpr uint32_t BASE_ONLY_RETURN = 0x220a57;
 inline constexpr uint32_t QUEUED_PACE_RETURN = 0x220416;
 inline constexpr uint32_t CONTEXT_TABLE = 0x157c3a0;
 inline constexpr uint32_t CHAIN_TABLE = 0x157a980;
@@ -100,7 +119,33 @@ struct Submission {
   uint64_t generation = 0;
   uint64_t batch = 0;
   Role role = Role::UNKNOWN;
+  RelaySource source;
+  uint32_t position = 0;
+  uint32_t outputs = 0;
 };
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct DriverBatchTrace {
+  uintptr_t receiver = 0;
+  uintptr_t swap_chain = 0;
+  uintptr_t queue = 0;
+  uintptr_t context = 0;
+  uint64_t generation = 0;
+  uint64_t batch = 0;
+  RelaySource source;
+  uint64_t native_frame = 0;
+  int64_t first_qpc = 0;
+  uint32_t outputs = 0;
+};
+
+struct SdkPaceTrace {
+  DriverBatchTrace batch;
+  int64_t decision_qpc = 0;
+  uint64_t gate = 0;
+  bool first_submitted = false;
+  bool reset_pending = false;
+};
+#endif
 
 class Gate {
  public:
@@ -136,11 +181,20 @@ class Gate {
     worker_.join();
   }
 
+  bool TryOpenForHandoff() noexcept {
+    std::unique_lock lock(mutex_);
+    // Only a recorded CPU or rescue signal makes the display queue safe for
+    // a new writer. Cancelling the schedule still leaves this writer usable.
+    CancelPending();
+    return opened_ == issued_;
+  }
+
   bool Retire(bool wait_for_gpu = true) noexcept {
     using namespace std::chrono_literals;
     const auto deadline = std::chrono::steady_clock::now() + 40ms;
     std::unique_lock lock(mutex_);
     retiring_ = true;
+    frame_witness_.Stop();
     CancelPending();
     while (worker_.joinable()) {
       if (FAILED(device_->GetDeviceRemovedReason())) return true;
@@ -177,7 +231,7 @@ class Gate {
   }
 
   uint64_t Arm(uint64_t generation, int64_t handoff, int64_t batch_ticks, UINT buffers,
-               uint32_t outputs, const SourceHandoff& source) noexcept {
+               uint32_t outputs, const SourceHandoff& source, bool allow_retrace = false) noexcept {
     std::unique_lock lock(mutex_);
     if (stopping_ || retiring_ || failed_ || count_ == pending_.size()
         || pass_->GetCompletedValue() == UINT64_MAX) return 0;
@@ -200,7 +254,7 @@ class Gate {
     failed_ = !pass_queued_;
     pending_[(head_ + count_) % pending_.size()] = {.generation = generation, .value = value,
         .handoff = handoff, .armed = armed, .batch_ticks = batch_ticks, .buffers = buffers,
-        .outputs = outputs, .source = source};
+        .outputs = outputs, .source = source, .allow_retrace = allow_retrace};
     ++count_;
     wake_.notify_all();
     return pass_queued_ ? value : 0;
@@ -211,9 +265,36 @@ class Gate {
     return pacing_.Interval();
   }
 
+  void StartWitness(uint64_t generation, IDXGISwapChain4* chain, HWND window) noexcept {
+    std::unique_lock lock(mutex_);
+    if (!stopping_ && !retiring_ && !failed_) {
+      try {
+        frame_witness_.Start(generation, chain, window, precise_wait_.WakeEvent());
+      } catch (const std::bad_alloc&) {
+        // The original first-gate deadline remains in effect.
+      }
+    }
+  }
+
+  void StopWitness() noexcept {
+    std::unique_lock lock(mutex_);
+    frame_witness_.Stop();
+  }
+
+  bool HasWitness() const noexcept {
+    std::shared_lock lock(mutex_);
+    return frame_witness_.Active();
+  }
+
+  void RecordBase(const retrace::Base& base) noexcept {
+    std::unique_lock lock(mutex_);
+    frame_witness_.Accept(base);
+  }
+
   void Flush() noexcept {
     std::unique_lock lock(mutex_);
     pacing_.Reset();
+    frame_witness_.Stop();
     CancelPending();
   }
 
@@ -227,6 +308,7 @@ class Gate {
     UINT buffers;
     uint32_t outputs;
     SourceHandoff source;
+    bool allow_retrace;
     bool cancelled = false;
   };
 
@@ -267,8 +349,16 @@ class Gate {
       while (!stopping_ && !retiring_ && !failed_ && !pending_[head_].cancelled) {
         const auto completed = ready_->GetCompletedValue();
         if (completed == UINT64_MAX) break;
-        const auto now = ToNs(Qpc());
+        const auto now_qpc = Qpc();
+        const auto now = ToNs(now_qpc);
         if (plan.PollBeforeOpen(now, completed >= value)) break;
+        // The DX11 relay queues the back-buffer copy and ready Signal ahead
+        // of the gate on the display queue. Once the prior B has scanned,
+        // signal before the copy retires to avoid stopping that queue again.
+        if (item.allow_retrace && frame_witness_.MayOpen({item.source.epoch, item.source.sequence, item.source.sdk_present_id, item.generation},
+                                   now_qpc, AsQpc(plan.signal_ns))) {
+          break;
+        }
         const bool watch_ready = plan.ready_before_ns == 0;
         if (wait_until(plan.signal_ns, watch_ready, true)) continue;
         const auto remaining = plan.signal_ns - now;
@@ -346,6 +436,7 @@ class Gate {
   std::condition_variable_any wake_;
   std::thread worker_;
   GateWait precise_wait_;
+  retrace::GateFrameWitness frame_witness_;
   FirstGateClock pacing_;
   std::array<Item, 64> pending_{};
   size_t head_ = 0;
@@ -369,7 +460,8 @@ class Controller {
   explicit Controller(uintptr_t image) noexcept : image_(image) {}
 
   bool Bind(void* handle, HWND window, IDXGISwapChain4* factory_chain, ID3D12CommandQueue* factory_queue,
-            IDXGISwapChain4* relay_receiver = nullptr, ID3D12CommandQueue* display_queue = nullptr) {
+            IDXGISwapChain4* relay_receiver = nullptr, ID3D12CommandQueue* display_queue = nullptr,
+            bool managed_dx11 = false) {
     using internal::Read;
     if (handle == nullptr || window == nullptr || factory_chain == nullptr || factory_queue == nullptr
         || (relay_receiver == nullptr) != (display_queue == nullptr) || context_.handle != 0) return false;
@@ -399,6 +491,8 @@ class Controller {
     HWND actual = nullptr;
     if (FAILED(factory_chain->GetHwnd(&actual)) || actual != window) return false;
     chain_ = factory_chain;
+    window_ = window;
+    managed_dx11_ = managed_dx11 && relay_receiver != nullptr;
     queue_ = (display_queue == nullptr ? factory_queue : display_queue);
     relay_receiver_ = relay_receiver;
     luid_ = device_->GetAdapterLuid();
@@ -428,6 +522,7 @@ class Controller {
     std::unique_lock lock(mutex_);
     if (!pacing_selection_.Select(mode, interpolations)) return false;
     ResetLocked();
+    retrace_preferred_ = managed_dx11_ && mode == PacingMode::NVIDIA_DRIVER && interpolations > 1;
     return true;
   }
 
@@ -440,16 +535,17 @@ class Controller {
     std::unique_lock lock(mutex_);
     if (eligible && !retired_) {
       eligible_ = true;
-    } else if (eligible_ || batch_ || driver_.NeedsReset()) {
+    } else if (eligible_ || batch_ || (driver_.NeedsReset() && reset_state_ != ResetState::WAITING_FOR_INDEPENDENT_FLIP)) {
       ResetLocked();
     }
   }
 
-  void BeginApplicationSource(uint64_t epoch, uint64_t sequence, uint32_t sdk_present_id) noexcept {
+  void BeginApplicationSource(uint64_t epoch, uint64_t sequence, uint32_t sdk_present_id,
+                              bool base_only = false) noexcept {
     std::unique_lock lock(mutex_);
     if (retired_) return;
     application_source_ = {.epoch = epoch, .sequence = sequence, .sdk_present_id = sdk_present_id,
-                           .thread = GetCurrentThreadId()};
+                           .thread = GetCurrentThreadId(), .base_only = base_only};
   }
 
   // An empty receipt leaves the output's most recent confirmed batch intact.
@@ -479,18 +575,39 @@ class Controller {
 
   bool TryQuiesce() noexcept { return Quiesce(false); }
 
+  // The relay holds the physical submission lock across preparation and
+  // transfer, so another callback cannot install a gate between the two.
+  bool TryPrepareRelayHandoff() noexcept {
+    std::unique_lock lock(mutex_);
+    if (!bound_) return true;
+    if (FAILED(device_->GetDeviceRemovedReason()) || !gate_.TryOpenForHandoff()) return false;
+    ResetDriver();
+    return !driver_.NeedsReset();
+  }
+
+  void CommitRelayHandoff() noexcept {
+    std::unique_lock lock(mutex_);
+    if (bound_ && !retired_) {
+      StopAdmissionLocked();
+    }
+  }
+
  private:
+  void StopAdmissionLocked() noexcept {
+    retired_ = true;
+    eligible_ = false;
+    application_source_ = {};
+    relay_owner_ = PacingOwner::UNCONFIRMED;
+    ClearClock();
+    batch_.reset();
+  }
+
   bool Quiesce(bool wait_for_gpu) noexcept {
     {
       std::unique_lock lock(mutex_);
       if (!bound_) return true;
       if (!retired_) {
-        retired_ = true;
-        eligible_ = false;
-        application_source_ = {};
-        relay_owner_ = PacingOwner::UNCONFIRMED;
-        ClearClock();
-        batch_.reset();
+        StopAdmissionLocked();
       }
     }
     const bool gate_retired = gate_.Retire(wait_for_gpu);
@@ -535,6 +652,10 @@ class Controller {
       const bool claimed = application_source_.thread == GetCurrentThreadId() && !application_source_.claimed;
       if (claimed) {
         application_source_.claimed = true;
+        if (!application_source_.base_only) {
+          batch_->source = {.epoch = application_source_.epoch, .sequence = application_source_.sequence,
+                            .present_id = application_source_.sdk_present_id};
+        }
       }
       const auto admission = pacing_selection_.Admission(generated);
       const auto strict_block = pacing_selection_.StrictBlock();
@@ -557,8 +678,9 @@ class Controller {
       } else if (claimed && admission == PacingAdmission::REQUIRE_DRIVER && strict_block) {
         application_source_.attempt = *strict_block;
       }
-      batch_->pacing.reset_pending = reset_failed_;
-      return {.generation = generation_, .batch = batch_->id, .role = Role::FIRST};
+      batch_->pacing.reset_pending = reset_state_ != ResetState::COMPLETE;
+      return {.generation = generation_, .batch = batch_->id, .role = Role::FIRST,
+              .source = batch_->source, .position = 0, .outputs = batch_->count};
     }
 
     if (batch_ && call.frame == batch_->frame && call.sync == batch_->sync && call.flags == batch_->flags
@@ -568,16 +690,41 @@ class Controller {
           && reinterpret_cast<uintptr_t>(call.resource) == batch_->resources + position * sizeof(uintptr_t);
       if (is_extra || (is_base && position + 1 == batch_->count)) {
         ++batch_->next;
-        if (batch_->pacing.gate == 0 && reset_failed_) {
+        if (batch_->pacing.gate == 0 && reset_state_ == ResetState::FAILED) {
           ResetDriver();
         }
-        return {.generation = generation_, .batch = batch_->id, .role = (is_extra ? Role::EXTRA : Role::BASE)};
+        return {.generation = generation_, .batch = batch_->id, .role = (is_extra ? Role::EXTRA : Role::BASE),
+                .source = batch_->source, .position = position, .outputs = batch_->count};
       }
+    }
+    // A standalone B is identifiable only in a bound, synchronous B-only
+    // request. A queued generated batch keeps its own source through its tail.
+    const bool is_base_only = !call.generated && (site == BASE_ONLY_RETURN || is_base);
+    if (is_base_only && !batch_ && relay_receiver_ != nullptr && application_source_.base_only
+        && !application_source_.claimed && application_source_.thread == GetCurrentThreadId()) {
+      application_source_.claimed = true;
+      return {.generation = generation_, .role = Role::BASE,
+              .source = {.epoch = application_source_.epoch, .sequence = application_source_.sequence,
+                         .present_id = application_source_.sdk_present_id},
+              .outputs = 1};
     }
     if (is_base || batch_ || driver_.NeedsReset()) {
       RejectLocked();
     }
     return {};
+  }
+
+  bool NeedsRetraceBaseWitness() const noexcept {
+    std::shared_lock lock(mutex_);
+    return retrace_preferred_ && !retired_ && gate_.HasWitness();
+  }
+
+  void RecordAcceptedRelayBase(const internal::Submission& submitted, UINT ordinal, int64_t received_qpc) noexcept {
+    std::unique_lock lock(mutex_);
+    if (!retrace_preferred_ || retired_ || !batch_ || submitted.role != internal::Role::BASE
+        || submitted.generation != generation_ || submitted.batch != batch_->id || batch_->source != submitted.source) return;
+    gate_.RecordBase({{submitted.source.epoch, submitted.source.sequence, submitted.source.present_id, generation_},
+                      ordinal, received_qpc});
   }
 
   void BeforeRelayPresent(const internal::Submission& submitted, UINT sync, UINT flags) noexcept {
@@ -587,11 +734,11 @@ class Controller {
     if (const auto source = std::exchange(batch_->relay_meter, std::nullopt); source.has_value()) {
       const bool claimed = application_source_.claimed && application_source_.thread == GetCurrentThreadId();
       MeterFirst(*source, claimed, sync, flags);
-    } else if (reset_failed_) {
+    } else if (reset_state_ != ResetState::COMPLETE) {
       // Retry a refused mode-change reset before the first SDK-paced flip.
       ResetDriver();
     }
-    batch_->pacing.reset_pending = reset_failed_;
+    batch_->pacing.reset_pending = reset_state_ != ResetState::COMPLETE;
   }
 
   void After(const internal::Submission& submitted, int64_t returned, HRESULT result) noexcept {
@@ -614,7 +761,7 @@ class Controller {
     if (result != S_OK) {
       RejectLocked();
     } else if (submitted.role == Role::BASE) {
-      if (batch_->pacing.reset_pending) {
+      if (batch_->pacing.reset_pending && reset_state_ != ResetState::WAITING_FOR_INDEPENDENT_FLIP) {
         ClearClock();
       } else {
         last_first_ = batch_->first_qpc;
@@ -628,7 +775,11 @@ class Controller {
     }
   }
 
-  bool SkipPace(const void* bundle, uintptr_t return_address) noexcept {
+  bool SkipPace(const void* bundle, uintptr_t return_address
+#if defined(NR_NEXUS_DEV_CONTROL)
+                , internal::SdkPaceTrace* trace
+#endif
+                ) noexcept {
     const auto address = reinterpret_cast<uintptr_t>(bundle);
     if (address == 0 || return_address != image_ + internal::QUEUED_PACE_RETURN) return false;
     uintptr_t resources = 0;
@@ -637,8 +788,16 @@ class Controller {
     if (!internal::Read(address + 0x30, &frame) || !internal::Read(address, &resources)
         || !internal::Read(address + 8, &count)) return false;
     std::shared_lock lock(mutex_);
-    return !retired_ && eligible_ && batch_ && batch_->pacing.CanSkipSdkPace()
+    const bool skipped = !retired_ && eligible_ && batch_ && batch_->pacing.CanSkipSdkPace()
         && frame == batch_->frame && resources == batch_->resources && count == batch_->count - 1;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (batch_ && frame == batch_->frame && resources == batch_->resources && count == batch_->count - 1
+        && xefg_stage_timing::Enabled()) {
+      *trace = {.batch = ReadDriverBatchTrace(), .decision_qpc = Qpc(), .gate = batch_->pacing.gate,
+                .first_submitted = batch_->pacing.first_submitted, .reset_pending = batch_->pacing.reset_pending};
+    }
+#endif
+    return skipped;
   }
 
  private:
@@ -663,6 +822,7 @@ class Controller {
     uint32_t next = 1;
     BatchPacing pacing{};
     std::optional<SourceHandoff> relay_meter;
+    RelaySource source;
   };
 
   struct ApplicationSource {
@@ -670,6 +830,7 @@ class Controller {
     uint64_t sequence = 0;
     uint32_t sdk_present_id = 0;
     DWORD thread = 0;
+    bool base_only = false;
     bool claimed = false;
     std::optional<BatchPacingOwner> owner;
     PacingAttempt attempt = PacingAttempt::NOT_ATTEMPTED;
@@ -679,6 +840,16 @@ class Controller {
     uint64_t gate = 0;
     PacingAttempt attempt = PacingAttempt::DRIVER_UNAVAILABLE;
   };
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+  // Both sites already hold mutex_ and have identified the live batch.
+  internal::DriverBatchTrace ReadDriverBatchTrace() const noexcept {
+    return {.receiver = reinterpret_cast<uintptr_t>(relay_receiver_), .swap_chain = reinterpret_cast<uintptr_t>(chain_.Get()),
+            .queue = reinterpret_cast<uintptr_t>(queue_.Get()), .context = context_.handle,
+            .generation = generation_, .batch = batch_->id, .source = batch_->source, .native_frame = batch_->frame,
+            .first_qpc = batch_->first_qpc, .outputs = batch_->count};
+  }
+#endif
 
   bool Live(uintptr_t presenter) const noexcept {
     using internal::Read;
@@ -775,25 +946,69 @@ class Controller {
       ReturnToSdk();
       return {};
     }
-    if (reset_failed_) {
+    if (reset_state_ == ResetState::FAILED) {
       ResetDriver();
-      if (reset_failed_) return {.attempt = PacingAttempt::DRIVER_REJECTED};
+      if (reset_state_ == ResetState::FAILED) return {.attempt = PacingAttempt::DRIVER_REJECTED};
     }
+    // With no independent flip, a zero-frame request can be refused too. The
+    // next probe may replace it on the same queue and display. Configure still
+    // requires cleanup of the former target before metering a different one.
     auto batch_ticks = period_;
-    if (const auto interval_ns = gate_.Interval(); interval_ns > 0) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    bool period_from_gate = false;
+#endif
+    const auto interval_ns = gate_.Interval();
+    if (interval_ns > 0) {
       const auto from_gate = interval_ns * batch_->count * frequency / 1'000'000'000;
       if (from_gate >= frequency / 250 && from_gate <= frequency / 4) {
         batch_ticks = from_gate;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        period_from_gate = true;
+#endif
       }
     }
     const auto period_ms = static_cast<float>(1000.0 * batch_ticks / frequency);
     const auto configured = driver_.Configure(queue_.Get(), chain_.Get(), luid_, batch_->count, period_ms);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    // Keep the enabled trace write out of the NVAPI-to-Gate::Arm interval.
+    const auto trace_meter = [&](uint64_t gate) noexcept {
+      if (!configured.called || !xefg_stage_timing::Enabled()) return;
+      const auto trace = ReadDriverBatchTrace();
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGDriverBatchMeter", TraceLoggingLevel(5),
+                        TraceLoggingUInt64(trace.receiver, "Receiver"), TraceLoggingUInt64(trace.swap_chain, "SwapChain"),
+                        TraceLoggingUInt64(trace.queue, "Queue"), TraceLoggingUInt64(trace.context, "Context"),
+                        TraceLoggingUInt64(trace.generation, "Generation"), TraceLoggingUInt64(trace.batch, "Batch"),
+                        TraceLoggingUInt64(trace.source.epoch, "Epoch"), TraceLoggingUInt64(trace.source.sequence, "Sequence"),
+                        TraceLoggingUInt32(trace.source.present_id, "PresentId"), TraceLoggingUInt64(trace.native_frame, "NativeFrame"),
+                        TraceLoggingInt64(trace.first_qpc, "FirstQpc"), TraceLoggingUInt32(trace.outputs, "Outputs"),
+                        TraceLoggingUInt32(configured.target.source, "DisplaySource"), TraceLoggingInt32(configured.status, "Status"),
+                        TraceLoggingUInt32(configured.feedback, "Feedback"), TraceLoggingUInt64(gate, "Gate"),
+                        TraceLoggingFloat32(period_ms, "TimePerBatchMs"),
+                        TraceLoggingString(period_from_gate ? "GateInterval" : "CallbackCadence", "PeriodOrigin"),
+                        TraceLoggingInt64(period_, "CallbackPeriodQpc"), TraceLoggingInt64(sample, "CallbackSampleQpc"),
+                        TraceLoggingInt64(interval_ns, "GateIntervalNs"), TraceLoggingInt64(frequency, "QpcFrequency"));
+    };
+#endif
     if (!configured.accepted) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      trace_meter(0);
+#endif
       ReturnToSdk();
-      return {.attempt = (configured.called || reset_failed_
+      return {.attempt = (configured.called || reset_state_ != ResetState::COMPLETE
           ? PacingAttempt::DRIVER_REJECTED : PacingAttempt::DRIVER_UNAVAILABLE)};
     }
-    const auto value = gate_.Arm(generation_, arrival, batch_ticks, description.BufferCount, batch_->count, source);
+    reset_state_ = ResetState::COMPLETE;
+    const auto allow_retrace = retrace::Eligible(retrace_preferred_, sync, flags);
+    if (allow_retrace) {
+      gate_.StartWitness(generation_, chain_.Get(), window_);
+    } else {
+      gate_.StopWitness();
+    }
+    const auto value = gate_.Arm(generation_, arrival, batch_ticks, description.BufferCount, batch_->count,
+                                 source, allow_retrace);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    trace_meter(value);
+#endif
     if (value == 0) {
       ReturnToSdk();
       return {};
@@ -820,9 +1035,7 @@ class Controller {
   }
 
   void ResetDriver() noexcept {
-    if (driver_.NeedsReset()) {
-      reset_failed_ = !driver_.Reset(queue_.Get()).accepted;
-    }
+    reset_state_ = driver_.Reset(queue_.Get());
   }
 
   void RejectLocked() noexcept {
@@ -844,6 +1057,9 @@ class Controller {
   Context context_;
   const IDXGISwapChain4* relay_receiver_ = nullptr;  // Borrowed from the Window through controller retirement.
   ComPtr<IDXGISwapChain4> chain_;
+  HWND window_ = nullptr;
+  bool managed_dx11_ = false;
+  bool retrace_preferred_ = false;
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> queue_;
   LUID luid_{};
@@ -864,7 +1080,8 @@ class Controller {
   bool bound_ = false;  // Immutable once published.
   bool eligible_ = false;
   bool retired_ = false;
-  bool reset_failed_ = false;
+  using ResetState = DriverMeter::ResetState;
+  ResetState reset_state_ = ResetState::COMPLETE;
   bool last_gate_pending_ = false;
 };
 
@@ -882,13 +1099,14 @@ inline NativePace original_pace = nullptr;
 inline auto& current_controller = *new std::atomic<std::shared_ptr<Controller>>{};
 
 struct RelayPresentScope {
-  RelayPresentScope(Controller* owner, Submission submission) noexcept
-      : owner(owner), submission(submission), previous(std::exchange(active, this)) {}
+  RelayPresentScope(Controller* owner, const IDXGISwapChain4* receiver, Submission submission) noexcept
+      : owner(owner), receiver(receiver), submission(submission), previous(std::exchange(active, this)) {}
 
   ~RelayPresentScope() { active = previous; }
 
   static inline thread_local RelayPresentScope* active = nullptr;
   Controller* const owner;
+  const IDXGISwapChain4* const receiver;
   const Submission submission;
   RelayPresentScope* const previous;
   bool submitted_to_dxgi = false;
@@ -913,7 +1131,7 @@ __declspec(noinline) inline HRESULT HookPresent(void* presenter, UINT sync, UINT
     }
   }
   auto* const relay_owner = (owned && owner->RelayReceiver() != nullptr ? owner.get() : nullptr);
-  RelayPresentScope relay_scope(relay_owner, submitted);
+  RelayPresentScope relay_scope(relay_owner, relay_owner != nullptr ? relay_owner->RelayReceiver() : nullptr, submitted);
   SetLastError(incoming_error);
   const auto result = original_present(presenter, sync, flags, frame, parameters, resource, generated);
   const auto outgoing_error = GetLastError();
@@ -929,12 +1147,39 @@ __declspec(noinline) inline bool HookPace(void* presenter, const void* bundle, u
                                          const void* summary, uint32_t index) {
   const auto incoming_error = GetLastError();
   const auto owner = current_controller.load(std::memory_order_acquire);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  SdkPaceTrace trace{};
+#endif
   const bool skipped = owner && owner->Owns(presenter)
-      && owner->SkipPace(bundle, reinterpret_cast<uintptr_t>(_ReturnAddress()));
+      && owner->SkipPace(bundle, reinterpret_cast<uintptr_t>(_ReturnAddress())
+#if defined(NR_NEXUS_DEV_CONTROL)
+                         , &trace
+#endif
+      );
   SetLastError(incoming_error);
   // The locked queued-path caller ignores this result. All other calls
   // continue through the original SDK pacing function.
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto result = skipped ? false : original_pace(presenter, bundle, first_fence, summary, index);
+  if (trace.batch.batch != 0) {
+    const auto outgoing_error = GetLastError();
+    const auto& batch = trace.batch;
+    TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneXeFGSdkPace", TraceLoggingLevel(5),
+                      TraceLoggingUInt64(batch.receiver, "Receiver"), TraceLoggingUInt64(batch.swap_chain, "SwapChain"),
+                      TraceLoggingUInt64(batch.queue, "Queue"), TraceLoggingUInt64(batch.context, "Context"),
+                      TraceLoggingUInt64(batch.generation, "Generation"), TraceLoggingUInt64(batch.batch, "Batch"),
+                      TraceLoggingUInt64(batch.source.epoch, "Epoch"), TraceLoggingUInt64(batch.source.sequence, "Sequence"),
+                      TraceLoggingUInt32(batch.source.present_id, "PresentId"), TraceLoggingUInt64(batch.native_frame, "NativeFrame"),
+                      TraceLoggingInt64(batch.first_qpc, "FirstQpc"), TraceLoggingUInt32(batch.outputs, "Outputs"),
+                      TraceLoggingInt64(trace.decision_qpc, "DecisionQpc"), TraceLoggingUInt32(index, "SdkIndex"),
+                      TraceLoggingUInt64(trace.gate, "Gate"), TraceLoggingBool(trace.first_submitted, "FirstSubmitted"),
+                      TraceLoggingBool(trace.reset_pending, "ResetPending"), TraceLoggingBool(skipped, "Skipped"));
+    SetLastError(outgoing_error);
+  }
+  return result;
+#else
   return skipped ? false : original_pace(presenter, bundle, first_fence, summary, index);
+#endif
 }
 
 inline bool VerifySites(HMODULE image) noexcept {
@@ -949,6 +1194,7 @@ inline bool VerifySites(HMODULE image) noexcept {
       Site{0x220c70, 322, "F48DFD88DBB48C7D396FE4F13A0AC61AB50FB1447F17D568660DB6AC8CA68BED"},
       Site{EXTRA_RETURN - 5, 5, "B585A29EB442CEA0C2903A30D64876CCDF642E5EAF511CBA5E2CA9DA91E3ED5D"},
       Site{BASE_RETURN - 5, 5, "8ABEC3451735F6E4C43846BD1E6CB22D6FE6953CCAA2BC04277B7EB53899EF31"},
+      Site{BASE_ONLY_RETURN - 5, 5, "472CE835C7DDBC20A462A6320E5C1176EB9D1A863F287C447944FC81E31DA2CB"},
       Site{0x25c0, 5, "36AE4424862D96AD67E86EBEAA38AA78BC2A5DAC29D24CB36E12E458BEA88CD1"},
       Site{0x3100, 5, "5B31E326E811B9EB8D51A24DA5C40051172B0E68029335480AFE2CC6287A67BA"},
       Site{QUEUED_PACE_RETURN - 5, 10, "35744AD21F2E46A7962A77ADF83631B3EDB11A275469A36499FE08FF799EFEDB"},
@@ -968,19 +1214,32 @@ inline bool VerifySites(HMODULE image) noexcept {
 
 }  // namespace internal
 
+inline const internal::Submission* CurrentRelaySubmission(const IDXGISwapChain4* receiver) noexcept {
+  const auto* scope = internal::RelayPresentScope::active;
+  if (scope == nullptr || receiver == nullptr || scope->receiver != receiver || scope->submitted_to_dxgi
+      || scope->submission.role == internal::Role::UNKNOWN) return nullptr;
+  return &scope->submission;
+}
+
 template <typename Present>
-HRESULT PresentRelay(IDXGISwapChain4* receiver, UINT sync, UINT flags, Present&& present) noexcept {
+HRESULT PresentRelay(IDXGISwapChain4* receiver, UINT sync, UINT flags, Present&& present,
+                     bool require_source = false) noexcept {
+  if (CurrentRelaySubmission(receiver) == nullptr) {
+    return (require_source ? DXGI_ERROR_WAS_STILL_DRAWING : present());
+  }
   auto* const scope = internal::RelayPresentScope::active;
-  if (scope == nullptr || scope->owner == nullptr || scope->submitted_to_dxgi
-      || scope->submission.role == internal::Role::UNKNOWN || scope->owner->RelayReceiver() != receiver) return present();
 
   scope->submitted_to_dxgi = true;
   const auto incoming_error = GetLastError();
-  scope->owner->BeforeRelayPresent(scope->submission, sync, flags);
+  if (scope->owner != nullptr) {
+    scope->owner->BeforeRelayPresent(scope->submission, sync, flags);
+  }
   SetLastError(incoming_error);
   const auto result = present();
   const auto outgoing_error = GetLastError();
-  scope->owner->After(scope->submission, Qpc(), result);
+  if (scope->owner != nullptr) {
+    scope->owner->After(scope->submission, Qpc(), result);
+  }
   SetLastError(outgoing_error);
   return result;
 }

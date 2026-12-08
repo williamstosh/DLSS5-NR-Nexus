@@ -231,7 +231,7 @@ function Assert-ReleaseParitySourceSection([string]$SourceRoot, [string]$Name, $
     }
 }
 
-function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [string]$PresetRuntime, [string[]]$IniSources) {
+function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [string]$PresetRuntime, [string[]]$IniSources, [string]$LookAccumulation) {
     $aliases = @{}
     foreach ($alias in [regex]::Matches("$Config`n$Presets`n$PresetRuntime", '\bchar\s+(\w+)\[\]\s*=\s*"([A-Za-z_]\w*)"')) {
         $aliases[$alias.Groups[1].Value] = $alias.Groups[2].Value
@@ -283,6 +283,44 @@ function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [str
         })
     }
     $iniKeys += @([regex]::Matches($Config, '\{\s*"([A-Za-z_]\w*)"\s*,\s*IniKind::\w+\s*\}') | ForEach-Object { $_.Groups[1].Value })
+
+    # The spatial layout is read through an actual Settings table iteration.
+    $layoutReader = '(?s)\bfor\s*\(const auto\* setting : kFoveatedLayoutSettings\)\s*\{\s*configuration::Get\(nullptr, kConfigSection, setting->key, saved_foveated_layout\.\*setting->spatial_field\);\s*\}'
+    if ($Config -cmatch $layoutReader) {
+        $layoutTable = [regex]::Match($Config, '\bconst Setting\*\s+kFoveatedLayoutSettings\[\]\s*=\s*\{(?<members>[^{}]+)\};')
+        $iniKeys += @(foreach ($entry in [regex]::Matches($layoutTable.Groups['members'].Value, '&(\w+)')) {
+            $symbol = $entry.Groups[1].Value
+            if (-not $configSymbols.ContainsKey($symbol)) { throw "Unresolved spatial layout INI setting: $symbol" }
+            $configSymbols[$symbol]
+        })
+    }
+
+    # These real setting initializers and the indexed INI reader share one C++ key table.
+    # Count only the new keys which actually feed each catalog, not the migration-only names.
+    $accumulationFields = @([regex]::Match($LookAccumulation, '(?s)\bstruct AccumulationKeys\s*\{(?<fields>.*?)\}').Groups['fields'].Value |
+        ForEach-Object { [regex]::Matches($_, 'const char\*\s+(\w+)\s*;') } | ForEach-Object { $_.Groups[1].Value })
+    $accumulationRows = @([regex]::Matches($LookAccumulation, '(?s)\bAccumulationKeys\{(?<names>[^{}]+)\}') | ForEach-Object {
+        ,@([regex]::Matches($_.Groups['names'].Value, '"([A-Za-z_]\w*)"') | ForEach-Object { $_.Groups[1].Value })
+    })
+    foreach ($registration in [regex]::Matches($Config, '\blook::kAccumulationKeys\[(\d+)\]\.(\w+)\s*,\s*&')) {
+        $pass = [int]$registration.Groups[1].Value
+        $member = $accumulationFields.IndexOf($registration.Groups[2].Value)
+        if ($pass -ge $accumulationRows.Count -or $member -lt 0 -or $accumulationRows[$pass].Count -ne $accumulationFields.Count) {
+            throw 'Cannot resolve the NR edit accumulation settings table.'
+        }
+        $settings += $accumulationRows[$pass][$member]
+    }
+    if ($Config -cmatch '\bconst auto& keys = look::kAccumulationKeys\[pass\]') {
+        foreach ($member in 'mode','time','pre_sr') {
+            if ($Config -cnotmatch ('\bconfiguration::Get\(\s*nullptr\s*,\s*kConfigSection\s*,\s*keys\.' + $member + '\s*,')) { continue }
+            $index = $accumulationFields.IndexOf($member)
+            if ($index -lt 0) { throw "Cannot resolve NR edit accumulation INI member: $member" }
+            foreach ($row in $accumulationRows) {
+                if ($row.Count -ne $accumulationFields.Count) { throw 'Cannot resolve the NR edit accumulation INI keys.' }
+                $iniKeys += $row[$index]
+            }
+        }
+    }
     return [ordered]@{ settings=@($settings | Sort-Object -CaseSensitive -Unique)
         presets=@($presetKeys | Sort-Object -CaseSensitive -Unique)
         ini=@($iniKeys | Sort-Object -CaseSensitive -Unique) }
@@ -296,9 +334,10 @@ function Get-ReleaseParityCatalogHash([string[]]$Keys) {
 function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPending) {
     $manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'release-experiment-parity.json') -Raw | ConvertFrom-Json -AsHashtable
     $requiredRows = @('bridge-adaptive','native-prefg-present-x2','dx12-upscaled-adaptive-x2',
-        'adaptive-resource-strategies','native-application-frame-count')
+        'adaptive-resource-strategies','native-application-frame-count','nr-edit-accumulation')
     $rows = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $settings = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $globalSettings = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $commands = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $sourceSites = @{}
     $pending = @()
@@ -310,6 +349,10 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
         }
         if ($row.state -eq 'pending') { $pending += $row.id }
         foreach ($key in $row.intent) { [void]$settings.Add($key) }
+        foreach ($key in $row['globalIntent']) {
+            if (-not $settings.Add($key)) { throw "Global formal intent is already registered: $key" }
+            [void]$globalSettings.Add($key)
+        }
         foreach ($command in $row.commands) {
             if (-not $commands.Add($command)) { throw "DEV command has duplicate owners: $command" }
         }
@@ -364,10 +407,15 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
     $iniSources = @(Get-ChildItem -LiteralPath $SourceRoot -File | Where-Object Extension -in @('.hpp','.cpp') |
         Select-String -Pattern '\b(get_config_value|set_config_value|ReadPresentRestoreRaw|configuration::Get|configuration::Set)\(' -List |
         ForEach-Object { Get-Content -LiteralPath $_.Path -Raw })
-    $catalog = Get-ReleaseParitySettingCatalog $config $presets $presetRuntime $iniSources
+    $lookAccumulation = Get-Content -LiteralPath (Join-Path $SourceRoot 'look_accumulation_config.hpp') -Raw
+    $catalog = Get-ReleaseParitySettingCatalog $config $presets $presetRuntime $iniSources $lookAccumulation
     foreach ($directory in $catalog.Keys) {
         $keys = $catalog[$directory]
         foreach ($key in $settings) {
+            if ($directory -ceq 'presets' -and $globalSettings.Contains($key)) {
+                if ($keys -ccontains $key) { throw "Preset registration found for global formal intent: $key" }
+                continue
+            }
             if ($keys -cnotcontains $key) { throw "Missing $directory registration for formal intent: $key" }
         }
         foreach ($key in $manifest.nonGameplaySettings.Keys) {

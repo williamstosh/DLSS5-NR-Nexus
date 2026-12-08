@@ -150,7 +150,7 @@ int RunNative(const char* project_id_path) {
     native::stack_passes = 1;
     native::preset = 2;
     native::look_mode = false;
-    native::detail_stability = 1;
+    native::look_accumulation_mode = 0;
     native::use_auto_mask = false;
     native::control_mask_enabled = false;
     native::edit_reuse_enabled = false;

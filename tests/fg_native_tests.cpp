@@ -1,6 +1,7 @@
 #define DEBUG_LEVEL_0
 #define NR_NEXUS_TEST_SUBMISSION_FAILURE
 #define NR_NEXUS_TEST_NATIVE_SDK_CLOCK
+#define NR_NEXUS_TEST_LOOK_CHAIN_CLOCK
 #include <numeric>
 #include <windows.h>
 #include <d3d12sdklayers.h>
@@ -796,8 +797,11 @@ static NVSDK_NGX_Result NVSDK_CONV EvaluateEditModelFixture(
 }
 
 #include "nr_edit_reuse_gpu_cases.hpp"
+#include "look_chain_exit_cases.hpp"
+#include "look_chain_exit_replay_cases.hpp"
 #include "nr_edit_reuse_render_cases.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
+#include "look_replay_capture_cases.hpp"
 #include "nr_fg_output_marker_gpu_cases.hpp"
 #include "fg_consumer_capture_cases.hpp"
 #include "present_handoff_capture_cases.hpp"
@@ -836,6 +840,15 @@ void PublishOriginalFgRuntimeMock() {
 #include "late_bridge_present_cases.hpp"
 
 namespace core_parameter_family_cases { int Run(); }
+#if defined(NR_NEXUS_TEST_FOVEATED_NR_NATIVE)
+namespace foveated_nr_native_cases {
+inline int Run(const char* project_id_path, const char* shader_path);
+inline int RunRoi(const char* project_id_path, const char* shader_path);
+inline int RunBudget(const char* project_id_path, const char* shader_path);
+inline int RunPairedBudget(const char* project_id_path, const char* shader_path, bool compose_global);
+namespace host_cost { inline int Run(const char* project_id_path, bool relative_v6); }
+}
+#endif
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
 // The original handoff case reuses the ReShade Present facade below main.
 namespace present_original_handoff_cases { inline int Run(const char* project_id_path, const char* variant); }
@@ -885,13 +898,30 @@ int main(int argc, char** argv) {
   if (argc == 2 && std::strcmp(argv[1], "--inline-restore-roi") == 0) return inline_restore_roi_cases::Run();
 #endif
   if (argc == 2 && std::strcmp(argv[1], "--nr-edit-reuse-native-contracts") == 0) {
-    return run_edit_reuse_case(nr_edit_reuse_native_cases::Run);
+    return run_edit_reuse_case(+[] { return nr_edit_reuse_native_cases::Run(); });
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--foveated-native-prefg") == 0) {
+    return run_edit_reuse_case(+[] { return nr_edit_reuse_native_cases::Run(true); });
   }
   if (argc == 2 && std::strcmp(argv[1], "--native-mfg-ordering") == 0) {
     return run_edit_reuse_case(native_mfg_ordering_cases::Run);
   }
   if (argc == 2 && std::strcmp(argv[1], "--nr-edit-reuse-xefg-contracts") == 0) {
-    return run_edit_reuse_case(nr_edit_reuse_xefg_cases::Run);
+    return run_edit_reuse_case(+[] { return nr_edit_reuse_xefg_cases::Run(); });
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--foveated-xefg-prefg") == 0) {
+    return run_edit_reuse_case(+[] { return nr_edit_reuse_xefg_cases::Run(nr_edit_reuse_xefg_cases::SpatialCase::SDR); });
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--foveated-xefg-prefg-hdr10") == 0) {
+    return run_edit_reuse_case(+[] { return nr_edit_reuse_xefg_cases::Run(nr_edit_reuse_xefg_cases::SpatialCase::HDR10); });
+  }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (argc == 2 && std::strcmp(argv[1], "--look-chain-replay-capture") == 0) {
+    return look_replay_capture_cases::Run();
+  }
+#endif
+  if (argc == 2 && std::strcmp(argv[1], "--look-chain-exit") == 0) {
+    return run_edit_reuse_case(look_chain_exit_cases::Run);
   }
   if (argc == 2 && std::strcmp(argv[1], "--nr-edit-reuse-render-contracts") == 0) {
     return run_edit_reuse_case(nr_edit_reuse_render_cases::Run);
@@ -917,6 +947,29 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--adaptive-fg-service") == 0) return adaptive_fg_service_cases::Run();
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
+#if defined(NR_NEXUS_TEST_FOVEATED_NR_NATIVE)
+  if (argc == 4 && std::strcmp(argv[1], "--foveated-nr-native") == 0) {
+    return foveated_nr_native_cases::Run(argv[2], argv[3]);
+  }
+  if (argc == 4 && std::strcmp(argv[1], "--foveated-nr-roi-native") == 0) {
+    return foveated_nr_native_cases::RunRoi(argv[2], argv[3]);
+  }
+  if (argc == 4 && std::strcmp(argv[1], "--foveated-nr-budget-native") == 0) {
+    return foveated_nr_native_cases::RunBudget(argv[2], argv[3]);
+  }
+  if (argc == 4 && std::strcmp(argv[1], "--foveated-nr-budget-paired-native") == 0) {
+    return foveated_nr_native_cases::RunPairedBudget(argv[2], argv[3], false);
+  }
+  if (argc == 4 && std::strcmp(argv[1], "--foveated-nr-global-coexist-native") == 0) {
+    return foveated_nr_native_cases::RunPairedBudget(argv[2], argv[3], true);
+  }
+  if (argc == 4 && std::strcmp(argv[1], "--foveated-nr-host-cost-native") == 0) {
+    return foveated_nr_native_cases::host_cost::Run(argv[2], false);
+  }
+  if (argc == 4 && std::strcmp(argv[1], "--foveated-nr-host-cost-v6-relative-native") == 0) {
+    return foveated_nr_native_cases::host_cost::Run(argv[2], true);
+  }
+#endif
   if (argc == 3 && std::strcmp(argv[1], "--adaptive-resource-strategy-native") == 0) {
     return adaptive_resource_strategy_cases::RunNative(argv[2]);
   }
@@ -934,6 +987,14 @@ int main(int argc, char** argv) {
   if (argc == 3 && std::strcmp(argv[1], "--nr-edit-reuse-cache") == 0) {
     return control_mask_gpu_cases::RunNativeNgx(
         argv[2], false, renodx::addons::dlss5::internal::kControlMaskRgb, false, false, false, false, true);
+  }
+  if (argc == 3 && std::strcmp(argv[1], "--look-chain-replay-check") == 0) {
+    return look_chain_exit_replay_cases::CheckInput(argv[2]);
+  }
+  if (argc == 6 && std::strcmp(argv[1], "--look-chain-exit-replay") == 0) {
+    const std::string_view mode(argv[5]);
+    if (mode != "images" && mode != "timing") return 1;
+    return look_chain_exit_replay_cases::Run(argv[2], argv[3], argv[4], mode == "timing");
   }
   if (argc == 3 && std::strcmp(argv[1], "--nr-edit-reuse-history") == 0) {
     return control_mask_gpu_cases::RunNativeNgx(
@@ -993,6 +1054,8 @@ int main(int argc, char** argv) {
                     || std::strcmp(argv[1], "--bridge-xefg-original-fg-first") == 0
                     || std::strcmp(argv[1], "--original-proxy-warm") == 0
                     || std::strcmp(argv[1], "--original-proxy-present-guide-completion") == 0
+                    || std::strcmp(argv[1], "--look-chain-exit-replay") == 0
+                    || std::strcmp(argv[1], "--look-chain-replay-check") == 0
                     || std::strcmp(argv[1], "--nr-edit-reuse-history") == 0
                     || std::strcmp(argv[1], "--nr-edit-reuse-jitter") == 0
                     || std::strcmp(argv[1], "--nr-edit-reuse-cache") == 0
@@ -1041,11 +1104,14 @@ int main(int argc, char** argv) {
       struct LifetimeList final : nr::test::vk::CommandListApiStubs {
         reshade::api::device* device = nullptr;
         uint64_t identity = 0;
+        uint64_t private_data = 0;
         uint64_t get_native() const override { return identity; }
         reshade::api::device* get_device() override { return device; }
-        void get_private_data(const uint8_t[16],
-                              uint64_t* data) const override {
-          *data = 0;
+        void get_private_data(const uint8_t[16], uint64_t* data) const override {
+          *data = private_data;
+        }
+        void set_private_data(const uint8_t[16], uint64_t data) override {
+          private_data = data;
         }
       };
       LifetimeList first_list;
@@ -1090,11 +1156,15 @@ int main(int argc, char** argv) {
       feature.worksets.back().images[0] = {11};
       feature.worksets.back().views[0] = {21};
       feature.worksets.back().use_id = use_id;
-      feature.look_history_use[0] = second_use_id;
+      auto& history = feature.look_history[0];
+      history.buffers[0] = {.image = {31}, .view = {41}, .tags = {32}, .tag_view = {42}};
+      history.buffers[1] = {.image = {33}, .view = {43}, .tags = {34}, .tag_view = {44}};
+      auto look_recording = std::make_shared<native::vk::GuideSubmitProof>();
+      history.uses.push_back(look_recording);
       native::vk::OnResetCommandList(&first_list);
       native::vk::OnResetCommandList(&second_list);
       native::vk::TrackRecordedUse(&first_list, use_id);
-      native::vk::TrackRecordedUse(&second_list, second_use_id);
+      native::vk::guide_submissions.Register(reinterpret_cast<VkCommandBuffer>(second_list.identity), look_recording);
       source_result = NVSDK_NGX_Result_FAIL_InvalidParameter;
       Check(native::vk::HookedRelease<0>(
                 const_cast<NVSDK_NGX_Handle*>(source))
@@ -1131,16 +1201,23 @@ int main(int argc, char** argv) {
                 reinterpret_cast<VkCommandBuffer>(first_list.identity),
                 nullptr)
                     == reset_result
-                && native::vk::RecordedUseComplete(use_id) && !native::vk::RecordedUseComplete(second_use_id) && native::vk::released_features.size() == 1 && model_releases == 0,
+                && native::vk::RecordedUseComplete(use_id) && !look_recording->recording_ended.load()
+                && native::vk::released_features.size() == 1 && model_releases == 0 && device.destroyed_images == 0
+                && first_list.private_data != 0 && second_list.private_data == 0,
             "successful native Begin closes only its own old lifetime");
       Check(native::vk::HookedResetCommandBuffer(
                 reinterpret_cast<VkCommandBuffer>(second_list.identity), 0)
                     == reset_result
-                && native::vk::RecordedUseComplete(second_use_id) && native::vk::released_features.empty() && !native::vk::released_features_pending.load() && model_releases == 1 && device.destroyed_images == 1 && device.destroyed_views == 1 && native::vk::features.at(source).id == native::kFeatureDlssd,
-            "the final successful native reset retires the old source without "
-            "another source callback or touching its replacement");
+                && look_recording->recording_ended.load() && native::vk::released_features.empty()
+                && !native::vk::released_features_pending.load() && model_releases == 1
+                && device.destroyed_images == 5 && device.destroyed_views == 5
+                && native::vk::features.at(source).id == native::kFeatureDlssd,
+            "the final successful native reset retires both Look payload and tag halves "
+            "without another source callback or touching its replacement");
       native::vk::ForgetCommandList(&first_list);
       native::vk::ForgetCommandList(&second_list);
+      Check(first_list.private_data == 0 && second_list.private_data == 0,
+            "forgetting command lists also releases their real ReShade shadow data");
       native::vk::features.erase(source);
       std::cout << "VULKAN_SOURCE_RETIREMENT evidence=MOCK "
                    "failed_release=preserved pre_begin=unproven"
@@ -1327,6 +1404,16 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--stage-chain") == 0) return stage_execution_cases::Run();
   if (argc == 2 && std::strcmp(argv[1], "--stage-resolution") == 0) return stage_execution_cases::Run(true);
+  if (argc == 2 && std::strcmp(argv[1], "--foveated-stage-resolution") == 0) return stage_execution_cases::RunFoveatedStage();
+  if (argc == 2 && std::strcmp(argv[1], "--foveated-stage-hdr-relative") == 0) {
+    return stage_execution_cases::RunFoveatedStage(stage_execution_cases::FoveatedTestColor::RELATIVE_V6);
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--foveated-stage-hdr-scrgb") == 0) {
+    return stage_execution_cases::RunFoveatedStage(stage_execution_cases::FoveatedTestColor::SCRGB_V6);
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--foveated-stage-hdr10") == 0) {
+    return stage_execution_cases::RunFoveatedStage(stage_execution_cases::FoveatedTestColor::PQ_V6);
+  }
   if (argc == 2 && std::strcmp(argv[1], "--stage-resolution-hardware") == 0) return stage_execution_cases::Run(true, true);
   if (argc == 2 && std::strcmp(argv[1], "--native-required-menu") == 0) return RunNativeRequiredMenuTest();
   if (argc == 2 && std::strcmp(argv[1], "--native-owner-idle") == 0) return RunNativeOwnerIdleTest();
@@ -4843,6 +4930,10 @@ void ResizeNativeTestOutput(Gpu& gpu, IDXGISwapChain3* output, ID3D12Resource* o
 #include "nr_edit_reuse_present_cases.hpp"
 #include "present_original_handoff_cases.hpp"
 #include "adaptive_resource_strategy_cases.hpp"
+#if defined(NR_NEXUS_TEST_FOVEATED_NR_NATIVE)
+#include "foveated_nr_budget_cases.hpp"
+#include "foveated_nr_host_cost_cases.hpp"
+#endif
 // addon.cpp's local alias would collide with the Vulkan stubs' nr namespace in this translation unit.
 #define nr nr_output_registration_addon
 #include "output_framerate_registration_cases.hpp"
@@ -5137,8 +5228,27 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       Check(!resolve().camera.available, "an unsupported real projection cannot inherit a virtual camera");
       window.standalone_explicit_camera = {};
       Check(!resolve().camera.available, "missing real camera keeps the base when only synthetic depth is available");
-      delivery.motion_source = backend::MotionSourceDx12::AMD_ESTIMATED;
-      Check(resolve().camera.available && resolve().camera.view[0] == 0.f, "fully estimated input keeps the existing virtual camera");
+      constexpr std::array identity_view{1.f, 0.f, 0.f, 0.f,
+                                         0.f, 1.f, 0.f, 0.f,
+                                         0.f, 0.f, 1.f, 0.f,
+                                         0.f, 0.f, 0.f, 1.f};
+      for (const auto motion_source : {backend::MotionSourceDx12::AMD_ESTIMATED, backend::MotionSourceDx12::NV_ESTIMATED}) {
+        delivery.motion_source = motion_source;
+        const auto estimated = resolve();
+        Check(estimated.camera.available && std::ranges::equal(estimated.camera.view, identity_view)
+                  && estimated.camera.jitter_pixels == std::array{0.f, 0.f},
+              "fully estimated input uses an identity virtual view with zero raster jitter");
+        const auto& projection = estimated.camera.projection;
+        Check(projection[11] == 1.f && projection[15] == 0.f
+                  && std::abs(projection[10] + projection[14] / .1f - 1.f) < 1e-6f
+                  && std::abs(projection[10] + projection[14] / 100000.f) < 1e-6f
+                  && !estimated.relative_depth_device_scale,
+              "the estimated reverse-Z projection and depth domain are unchanged");
+        Check(estimated.estimate_reference_sequence == 3
+                  && estimated.shared_depth_policy == backend::DepthPolicy::FIXED_PLANE
+                  && estimated.depth.producer_fence == model_fence.Get() && estimated.depth.producer_value == 11,
+              "an identity virtual view preserves the matched estimated depth and producer dependency");
+      }
       pair.continuous = false;
       Check(!resolve().camera.available, "a broken pair never becomes interpolation eligible by filling depth");
       native::standalone_xefg_frontend.store(previous_frontend);
@@ -5673,6 +5783,12 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         native::ngx_loader_staging = {};
         native::ngx_loader_staging.nr_ready = true;
         native::ngx_loader_staging.nr_module = test_module;
+        if (handoff_only) {
+          // The handoff's warm untagged Present has to inherit a real match
+          // to the ordinary provider previously initialized and evaluated.
+          native::ngx_loader_staging.original_nr_exports = true;
+          native::ngx_loader_staging.nr_image_generation = 1;
+        }
         native::ngx_loader_staging.init = native::direct_api.init;
         native::ngx_loader_staging.create = CreateModel;
         native::ngx_loader_staging.evaluate = EvaluateModel;

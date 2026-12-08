@@ -29,7 +29,7 @@
   runtime::nr_follow_input_res = false;
   runtime::nr_resolution_scale = .67f;
   runtime::look_mode = false;
-  runtime::kLookResult[0].detail_stability.Store(0.f);
+  runtime::kLookResult[0].accumulation_mode.Store(1.f);
   panel_height = 900.f;
   font_size = 18.f;
   for (unsigned pass = 0; pass < 3; ++pass) {
@@ -230,7 +230,7 @@
 
   runtime::kModelSteering[1].local_tone.Store(.625f);
   runtime::kLookResult[1].halo.Store(.7f);
-  runtime::kLookResult[1].detail_stability.Store(2.f);
+  runtime::kLookResult[1].accumulation_mode.Store(2.f);
   frame();
   click(switch_for_label("Same as pass 1"));
   check(runtime::pass_follow[0].load() && !has_text("Local tone") && has_text(ui::text::kStyleFollows),
@@ -257,36 +257,75 @@
   reveal_result();
   click(switch_for_label(ui::text::kInheritResult));
   check(runtime::pass_look_result[0].follow.load() && has_text(ui::text::kInheritedResult)
-            && !has_text("Adjust NR's look") && !has_text("Detail stability"),
+            && !has_text("Adjust NR's look") && !has_text("Response time"),
         "r7 result inheritance shows its own Pass 1 summary and hides independent result controls");
   check(!runtime::pass_follow[0].load() && runtime::kLookResult[1].halo.Get() == .7f
-            && runtime::kLookResult[1].detail_stability.Get() == 2.f,
+            && runtime::kLookResult[1].accumulation_mode.Get() == 2.f,
         "r7 result inheritance preserves independent appearance and stored result values");
+  const auto saved_stage = runtime::pass_stage[0].exchange(2u);  // Upscaled.
+  const auto inherited_plan = runtime::RequestedStagePlan();
+  check(inherited_plan.valid && inherited_plan.effective[1] == renodx::addons::dlss5::stage_plan::Stage::UPSCALED,
+        "inherited temporal permission is tested on a post-upscaling pass");
+  const auto saved_classic = runtime::ui_classic_layout.load();
+  const float saved_pass1_pre_sr = runtime::kLookResult[0].accumulation_pre_sr.Get();
+  const float saved_pass2_pre_sr = runtime::kLookResult[1].accumulation_pre_sr.Get();
+  for (const bool classic : {false, true}) {
+    runtime::ui_classic_layout = classic;
+    for (const bool inherited_pre_sr : {false, true}) {
+      runtime::kLookResult[0].accumulation_pre_sr.Store(inherited_pre_sr ? 1.f : 0.f);
+      runtime::kLookResult[1].accumulation_pre_sr.Store(inherited_pre_sr ? 0.f : 1.f);
+      frame(); frame();
+      check(has_text(inherited_pre_sr ? "Also before upscaling: On" : "Also before upscaling: Off")
+                && !has_text(inherited_pre_sr ? "Also before upscaling: Off" : "Also before upscaling: On"),
+            "both layouts show Pass 1's inherited pre-upscaling permission, not the stored independent value");
+    }
+  }
+  runtime::ui_classic_layout = saved_classic;
+  runtime::kLookResult[0].accumulation_pre_sr.Store(saved_pass1_pre_sr);
+  runtime::kLookResult[1].accumulation_pre_sr.Store(saved_pass2_pre_sr);
+  runtime::pass_stage[0] = saved_stage;
+  frame(); frame();
   reveal_result();
   click(switch_for_label(ui::text::kInheritResult));
   click(find("expand_all"));
   ImGui::SetScrollY(settings_window(), settings_window()->ScrollMax.y);
   frame(); frame();
   check(!runtime::pass_look_result[0].follow.load() && !runtime::pass_look_result[0].mode.load()
-            && has_text("Detail stability"),
-        "r7 detail stability remains inspectable while result adjustment is off");
-  check(!find("Always").disabled, "r7 independent detail stability remains editable with result shaping off");
-  const auto generation = runtime::configuration_generation.load();
-  click(find("Always"));
-  check(runtime::kLookResult[1].detail_stability.Get() == 2.f && runtime::kLookResult[0].detail_stability.Get() != 2.f,
-        "r7 result stability choice belongs to the selected independent pass");
-  Item stability_off;
-  for (const auto& [id, item] : items) {
-    if (item.label == "Off" && std::abs(item.rect.Min.y - find("Always").rect.Min.y) < 1.f) {
-      stability_off = item;
-      break;
+            && has_text("NR temporal stabilization"),
+        "temporal stability remains inspectable while result adjustment is off");
+  const auto choose_stability = [&](std::string_view option) {
+    const auto row = text_item("NR temporal stabilization");
+    const auto combo = std::ranges::find_if(items, [](const auto& entry) {
+      return entry.second.label == "##look_accumulation_mode";
+    });
+    const bool dropdown = combo != items.end();
+    if (dropdown) {
+      check(!combo->second.disabled, "independent temporal stability remains editable with result shaping off");
+      click(Item{combo->second});
     }
-  }
-  check(stability_off.id != 0, "r7 stability Off is resolved in its own row instead of the Stabilize row");
-  click(stability_off);
-  check(runtime::kLookResult[1].detail_stability.Get() == 1.f
+    for (const auto& [id, item] : items) {
+      const bool in_control = (dropdown ? item.window != nullptr && (item.window->Flags & ImGuiWindowFlags_Popup) != 0
+          : item.window == row.window && std::abs(item.rect.GetCenter().y - row.rect.GetCenter().y) < 5.f);
+      if (item.label != option || !in_control) continue;
+      check(!item.disabled, "choice in the temporal stability row remains enabled");
+      click(Item{item});
+      return;
+    }
+    throw std::runtime_error("temporal stability choice missing: " + std::string(option));
+  };
+  const auto generation = runtime::configuration_generation.load();
+  choose_stability("Optical flow accumulation+");
+  check(runtime::kLookResult[1].accumulation_mode.Get() == 2.f && runtime::kLookResult[0].accumulation_mode.Get() != 2.f,
+        "the temporal stability choice belongs to the selected independent pass");
+  choose_stability("Off");
+  check(runtime::kLookResult[1].accumulation_mode.Get() == 0.f
             && runtime::configuration_generation.load() == generation && !runtime::pass_look_result[0].mode.load(),
-        "r7 independent detail stability does not enable result shaping or recreate the NR configuration");
+        "independent temporal stability changes neither spatial Look nor the NR configuration generation");
+  choose_stability("Auto");
+  using AccumulationMode = renodx::addons::dlss5::look::AccumulationMode;
+  check(runtime::kLookResult[1].accumulation_mode.Get() == 3.f
+            && runtime::LookSettingsSnapshots(true, false, 1)[0].accumulation == AccumulationMode::OPTICAL_FLOW,
+        "the Auto UI stores the distinct choice and requests ordinary accumulation");
 
   runtime::stack_passes = 2;
   runtime::ui_selected_pass = 0;

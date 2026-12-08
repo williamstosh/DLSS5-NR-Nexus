@@ -1,4 +1,4 @@
 #pragma once
 
 // Independent project version; update only after a verified milestone.
-#define NR_NEXUS_VERSION "0.9.2"
+#define NR_NEXUS_VERSION "1.0.0"

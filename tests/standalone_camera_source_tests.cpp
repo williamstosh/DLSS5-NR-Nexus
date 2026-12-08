@@ -16,10 +16,17 @@
 #include <string_view>
 
 #include "../temporal/standalone_camera_events.hpp"
+#include "../temporal/standalone_xefg_virtual_camera.hpp"
 
 namespace {
 namespace camera = renodx::addons::dlss5::temporal_backend::standalone_camera_source;
 using camera::internal::ListKind;
+
+using renodx::addons::dlss5::temporal_backend::standalone_xefg_camera::VirtualCamera;
+static_assert(VirtualCamera::VIEW == std::array<float, 16>{1.f, 0.f, 0.f, 0.f,
+                                                          0.f, 1.f, 0.f, 0.f,
+                                                          0.f, 0.f, 1.f, 0.f,
+                                                          0.f, 0.f, 0.f, 1.f});
 
 constexpr camera::DeviceQueue SOURCE{.device = 10, .queue = 20};
 constexpr camera::DeviceQueue OTHER_QUEUE{.device = 10, .queue = 21};

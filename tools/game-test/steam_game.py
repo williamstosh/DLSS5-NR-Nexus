@@ -1,0 +1,490 @@
+"""Reuse the protected runner for Steam games with an evidenced launch path."""
+import argparse
+import ctypes
+from pathlib import Path
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+import winreg
+
+import desktop
+import normal_process
+import runner
+import stray_scene
+import ffxv_scene
+import steam_tracking
+import virtual_controller
+
+
+PROFILES = {
+    "ffxv": {
+        "app_id": "637650", "install_dir": "FINAL FANTASY XV", "exe": "ffxv_s.exe",
+        "direct_steam_environment": True,
+        "scenes": ("window", "hammerhead-05"),
+    },
+    "bridge-curse-dx12": {
+        "app_id": "1611430", "install_dir": "TheBridgeCurse",
+        "exe": "TBC/Binaries/Win64/TBC-Win64-Shipping.exe",
+        "save_dir": "TBC/Saved/SaveGames", "save_glob": "*.sav",
+        "steam_uri": "steam://launch/1611430/option2", "required_argument": "-dx12",
+        "scenes": ("window",),
+    },
+    "stray": {
+        "app_id": "1332010", "install_dir": "Stray",
+        "exe": "Hk_project/Binaries/Win64/Stray-Win64-Shipping.exe",
+        "save_dir": "Hk_project/Saved/SaveGames",
+        "scenes": ("window", "dead-city"),
+    },
+}
+MODULES = (
+    "renodx-dlss5.addon64",
+    "nexus-temporal/nexus-temporal.dll",
+    "nexus-temporal/nexus-ffx-dx12.dll",
+)
+FILETIME_EPOCH = 116444736000000000
+
+
+def discover_install(steam, profile):
+    libraries = [steam]
+    index = steam / "steamapps/libraryfolders.vdf"
+    if index.is_file():
+        libraries += [Path(item.replace("\\\\", "\\")) for item in
+                      re.findall(r'"path"\s+"([^"]+)"', index.read_text(encoding="utf-8-sig"))]
+    matches = []
+    for library in dict.fromkeys(path.resolve() for path in libraries):
+        manifest = library / "steamapps" / ("appmanifest_" + profile["app_id"] + ".acf")
+        if not manifest.is_file():
+            continue
+        fields = dict(re.findall(r'"(appid|installdir|buildid)"\s+"([^"]+)"',
+                                 manifest.read_text(encoding="utf-8-sig")))
+        if (fields.get("appid") != profile["app_id"]
+                or fields.get("installdir") != profile["install_dir"]):
+            raise RuntimeError("Unexpected Steam app manifest: " + str(manifest))
+        install = (library / "steamapps/common" / profile["install_dir"]).resolve(strict=True)
+        exe = (install / profile["exe"]).resolve(strict=True)
+        if not exe.is_file() or not exe.is_relative_to(install):
+            raise ValueError("Steam executable escaped its install directory")
+        matches.append((install, exe, manifest, fields.get("buildid")))
+    if len(matches) != 1:
+        raise RuntimeError("Expected exactly one installed copy of this Steam game")
+    return matches[0]
+
+
+def has_flag(command, flag):
+    return len(re.findall(r'(?<!\S)(?:"' + re.escape(flag) + r'"|' + re.escape(flag) + r')(?=\s|$)',
+                          command or "")) == 1
+
+
+def find_owned(cfg, launch):
+    """The launch nonce, real Windows creation time and executable identify the child."""
+    exe = Path(cfg["executable"])
+    candidates = []
+    nonce = launch.get("nonce")
+    required_argument = nonce or launch["required_argument"]
+    for row in runner.process_inventory(exe):
+        if (not row.get("ExecutablePath") or Path(row["ExecutablePath"]) != exe
+                or not has_flag((row.get("CommandLine") or "").casefold(), required_argument.casefold())):
+            continue
+        pid = row["ProcessId"]
+        leaf, identity = runner.steam_launch_parent(pid)
+        if (not leaf or not identity or identity["created"] < launch["after"]
+                or not leaf.get("ExecutablePath") or Path(leaf["ExecutablePath"]) != exe
+                or not has_flag((leaf.get("CommandLine") or "").casefold(), required_argument.casefold())):
+            continue
+        owner = dict(pid=pid, created=identity["created"], path=str(exe), hwnd=0,
+                     termination_authorized=True)
+        if not nonce:
+            record = steam_tracking.new_tracking_record(launch["steam_log"], cfg["app_id"], pid,
+                                                        required_argument)
+            if record is None:
+                continue
+            owner["steam_tracking_record"] = record
+        if desktop.same_process(owner):
+            candidates.append(owner)
+    if len(candidates) > 1:
+        raise RuntimeError("More than one game process carried the exact launch nonce")
+    return candidates[0] if candidates else None
+
+
+def bound_windows(owner):
+    return [window for window in desktop.windows(owner["path"])
+            if window["pid"] == owner["pid"] and window["created"] == owner["created"]
+            and Path(window["path"]) == Path(owner["path"])]
+
+
+def recover_launch(cfg, out, existing):
+    # Parent watchdog can see a Steam child that appeared after the worker stopped.
+    # Use only an existing receipt for the actual request and the same nonce proof.
+    if existing or not (out / "startup-pending.json").is_file():
+        return existing
+    launch = json.loads((out / "startup-pending.json").read_text(encoding="utf-8"))
+    if launch.get("direct_child"):
+        # We cannot reconstruct the original launch handle after an interruption
+        # before the owned-process receipt. The parent keeps its protection.
+        return None
+    while True:
+        owner = find_owned(cfg, launch)
+        if owner:
+            windows = bound_windows(owner)
+            return owner | windows[0] if len(windows) == 1 else owner
+        remaining = launch["deadline"] - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(.35, remaining))
+
+
+class SteamSession(runner.Session):
+    def launch_direct_steam_game(self):
+        self.launch_started = time.monotonic()
+        deadline = self.launch_started + self.cfg["startup_timeout"]
+        # Match the verified FFXV route: the already running Steam client,
+        # the installed game EXE, and only a child-local Steam app environment.
+        expected_steam = Path(self.cfg["steam"])
+        steam = [row for row in runner.process_inventory(expected_steam)
+                 if row.get("ExecutablePath") and Path(row["ExecutablePath"]) == expected_steam]
+        if len(steam) != 1:
+            raise RuntimeError("FFXV requires its exact already running Steam client")
+        executable = Path(self.cfg["executable"])
+        argv = [str(executable)]
+        runner.dump(self.out / "startup-pending.json", dict(time=runner.stamp(), command=argv,
+                    deadline=deadline, direct_child=True))
+        env = os.environ | dict(SteamAppId=self.cfg["app_id"], SteamGameId=self.cfg["app_id"])
+        self.steam_game_child = subprocess.Popen(argv, cwd=executable.parent, env=env,
+                                                creationflags=subprocess.CREATE_NO_WINDOW)
+        pid = self.steam_game_child.pid
+        actual = desktop.process_path(pid)
+        identity = desktop.process_metrics(pid)
+        if not actual or Path(actual) != executable or not identity:
+            raise RuntimeError("The directly launched PID was not the actual FFXV executable")
+        self.window = dict(pid=pid, created=identity["created"], path=str(executable), hwnd=0,
+                           termination_authorized=True)
+        if not desktop.same_process(self.window):
+            self.window = None
+            raise RuntimeError("FFXV process identity changed before binding")
+        runner.dump(self.out / "owned-process.json", self.window)
+        self.event("steam_direct_child_bound", **self.window)
+        while time.monotonic() < deadline and self.steam_game_child.poll() is None:
+            matches = [window for window in bound_windows(self.window)
+                       if window["title"].upper().startswith("FINAL FANTASY XV")]
+            if len(matches) > 1:
+                raise RuntimeError("Multiple FF XV render windows for this process")
+            if matches and desktop.window_alive(matches[0]):
+                self.window = self.window | matches[0]
+                runner.dump(self.out / "owned-process.json", self.window)
+                self.status["startup"] = "steam_direct_child_and_window_confirmed"
+                self.event("window", **self.window)
+                return
+            time.sleep(.4)
+        raise TimeoutError("The owned FF XV process did not open its verified window")
+
+    def launch(self):
+        if runner.process_inventory(self.cfg["executable"]):
+            raise RuntimeError("Target already running before Steam request")
+        if self.cfg.get("direct_steam_environment"):
+            self.launch_direct_steam_game()
+            return
+        deadline = time.monotonic() + self.cfg["startup_timeout"]
+        if self.cfg.get("steam_uri"):
+            argv = [self.cfg["steam"], self.cfg["steam_uri"]]
+            proof = dict(steam_log=steam_tracking.log_start(self.cfg["steam"]),
+                         required_argument=self.cfg["required_argument"])
+        else:
+            flag = "-NRNexusGameplayDiag=" + secrets.token_hex(12)
+            argv = [self.cfg["steam"], "-applaunch", self.cfg["app_id"], flag, *self.cfg["steam_args"]]
+            proof = dict(nonce=flag)
+        launch = dict(time=runner.stamp(), command=argv, deadline=deadline,
+                      after=time.time_ns() // 100 + FILETIME_EPOCH, **proof)
+        runner.dump(self.out / "startup-pending.json", launch)
+        subprocess.Popen(argv, cwd=self.out, creationflags=subprocess.CREATE_NO_WINDOW)
+        while time.monotonic() < deadline:
+            if self.window is None:
+                self.window = find_owned(self.cfg, launch)
+                if self.window is not None:
+                    runner.dump(self.out / "owned-process.json", self.window)
+                    self.event("steam_launch_bound", **self.window)
+            if self.window is not None:
+                if not desktop.same_process(self.window):
+                    raise RuntimeError("Owned game exited before its first usable window")
+                windows = bound_windows(self.window)
+                if len(windows) > 1:
+                    raise RuntimeError("Multiple windows belong to this game; refusing input")
+                if windows:
+                    self.window.update(windows[0])
+                    runner.dump(self.out / "owned-process.json", self.window)
+                    self.status["startup"] = ("steam_app_tracking_and_window_confirmed" if self.cfg.get("steam_uri")
+                                              else "steam_nonce_and_window_confirmed")
+                    self.event("window", **self.window)
+                    return
+            time.sleep(.35)
+        raise TimeoutError("Steam did not produce the exact game process and a window")
+
+    def verify_module(self):
+        # Candidate matching and module loading are separate evidence; neither
+        # implies that NR or FG ran. Companions can load later, in the collector.
+        required = Path(self.cfg["executable"]).parent / MODULES[0]
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            if not desktop.same_process(self.window):
+                raise RuntimeError("Game exited before module verification")
+            mapped = {Path(path) for path in desktop.modules(self.window)}
+            if required in mapped:
+                digest = runner.sha(required)
+                if digest != self.cfg["addon_sha256"]:
+                    raise RuntimeError("Installed add-on changed after preflight")
+                runner.dump(self.out / "loaded-module.json",
+                            dict(time=runner.stamp(), path=str(required), sha256=digest, pid=self.window["pid"]))
+                self.status["mod_load"] = "mapped_path_and_disk_sha_confirmed"
+                return
+            time.sleep(.35)
+        raise TimeoutError("Expected add-on never mapped into this process")
+
+    def ffxv_05(self):
+        save = Path(self.cfg["save_path"])
+        graphics = Path(self.cfg["graphics_path"])
+        helper = Path(self.cfg["controller_path"])
+        for path, digest in ((save, self.cfg["save_sha256"]), (graphics, self.cfg["graphics_sha256"]),
+                             (helper, virtual_controller.VERIFIED_SHA256)):
+            if runner.sha(path) != digest:
+                raise RuntimeError("Qualified FF XV input changed after preflight: " + path.name)
+        references = ffxv_scene.load_references(self.cfg["reference_dir"])
+        controller = virtual_controller.BoundController(self.window, helper, self.out)
+        try:
+            # Match the observed runner's 170-second run and 12-second exit reserve
+            # for scene entry. An explicitly requested collector has its own budget.
+            ffxv_scene.navigate(self.window, self.out, references, controller,
+                                self.launch_started + 158, self.event, self.verify_module)
+        finally:
+            controller.close()
+        self.status["save_load"] = "ffxv_slot_05_hammerhead_confirmed"
+        runner.dump(self.out / "scene.json", dict(time=runner.stamp(), scene="hammerhead-05",
+                    slot=5, saved_file_sha256=self.cfg["save_sha256"], identity=self.window))
+
+    def smoke(self):
+        self.activate()
+        if self.cfg["steam_scene"] == "hammerhead-05":
+            self.ffxv_05()
+        if self.cfg["steam_scene"] == "dead-city":
+            if runner.sha(Path(self.cfg["save_path"])) != self.cfg["save_sha256"]:
+                raise RuntimeError("Stray Slot 1 changed after preflight")
+            references = stray_scene.load_references(self.cfg["reference_dir"])
+            scratch = self.out / "latest.png"
+
+            def observe():
+                desktop.require_foreground(self.window, "Stray menu observation")
+                desktop.capture(self.window, scratch, activate=False)
+                return stray_scene.image(scratch)
+
+            def confirm():
+                desktop.key(self.window, "ENTER", seconds=.12, activate=False)
+
+            def record(stage, frame, result):
+                frame.save(self.out / ("navigation-" + stage + ".png"))
+                self.event("stray_navigation", state=stage, scores=result)
+
+            controller = None
+            try:
+                if self.cfg["navigation_input"] == "controller":
+                    path = Path(self.cfg["controller_path"])
+                    if runner.sha(path) != virtual_controller.VERIFIED_SHA256:
+                        raise RuntimeError("Qualified controller helper changed after preflight")
+                    controller = virtual_controller.BoundController(self.window, path, self.out)
+                    controller.attach()
+                self.event("stray_navigation_input", backend=self.cfg["navigation_input"])
+                action = (lambda: controller.press("A")) if controller else confirm
+                stray_scene.navigate(references, observe, action, record, self.cfg["load_timeout"])
+            finally:
+                if controller:
+                    controller.close()
+            self.status["save_load"] = "stray_dead_city_slot_1_visual_match"
+            runner.dump(self.out / "scene.json", dict(time=runner.stamp(), scene="dead-city",
+                slot=1, saved_file_sha256=self.cfg["save_sha256"], identity=self.window))
+        self.verify_module()
+        self.capture_hold()
+        self.status["functionality"] = "game_entry_only_or_caller_capture"
+
+    def shutdown(self):
+        if not self.window:
+            self.status["safe_exit"] = "no_owned_window"
+            return
+        if not desktop.same_process(self.window):
+            self.status["safe_exit"] = "unexpected_exit"
+            raise RuntimeError("Owned game disappeared before an exit request")
+        if self.automation_input_blocked:
+            self.status["safe_exit"] = "protected_recovery_required_no_game_input"
+            return
+        window = self.window if self.window.get('hwnd') else None
+        method = desktop.close_owned_or_terminate(self.window, window=window)
+        self.status["safe_exit"] = method
+        self.event("steam_exit", method=method)
+        if method != "normal_exit_confirmed":
+            raise RuntimeError("No normal game exit: " + method)
+
+
+def input_profile(args):
+    local = runner.ROOT / ".local/game-test"
+    helper = args.controller_path or local / "xinput-readback.exe"
+    controller_refs = args.reference_dir or local / "stray-reference-pad"
+    keyboard_refs = args.reference_dir or local / "stray-reference"
+    choose_pad = args.input_mode == "controller" or (
+        args.input_mode == "auto" and (args.controller_path or (helper.is_file() and controller_refs.is_dir())))
+    if not choose_pad:
+        return dict(navigation_input="keyboard", reference_dir=str(keyboard_refs.resolve(strict=True)),
+                    navigation_input_reason=("explicit_keyboard" if args.input_mode == "keyboard"
+                                             else "verified_controller_inputs_not_configured"))
+    helper = helper.resolve(strict=True)
+    if helper.drive.upper() != "D:" or runner.sha(helper) != virtual_controller.VERIFIED_SHA256:
+        raise ValueError("Use the qualified local D: XInput helper")
+    return dict(navigation_input="controller", controller_path=str(helper),
+                navigation_input_reason="qualified_local_helper_and_references_selected",
+                reference_dir=str(controller_refs.resolve(strict=True)))
+
+
+def configure_ffxv(cfg, args):
+    if args.launch_arg:
+        raise ValueError("The verified FF XV direct launch uses its installed EXE without extra arguments")
+    cfg.update(direct_steam_environment=True, startup_timeout=54,
+               run_timeout=170 + args.capture_seconds)
+    if args.scene != "hammerhead-05":
+        return
+    if args.input_mode == "keyboard":
+        raise ValueError("The verified FF XV Slot 05 route uses the qualified virtual controller")
+    local = runner.ROOT / ".local/game-test"
+    reference_dir = (args.reference_dir or local / "ffxv-reference").resolve(strict=True)
+    helper = (args.controller_path or local / "xinput-readback.exe").resolve(strict=True)
+    if helper.drive.upper() != "D:" or runner.sha(helper) != virtual_controller.VERIFIED_SHA256:
+        raise ValueError("Use the qualified local D: XInput helper")
+    ffxv_scene.load_references(reference_dir)
+    docs = Path(os.environ["USERPROFILE"]) / "Documents/My Games/FINAL FANTASY XV/Steam"
+    save, graphics = ffxv_scene.resolve_05(reference_dir, docs, runner.sha)
+    cfg.update(reference_dir=str(reference_dir), controller_path=str(helper),
+               navigation_input="controller", save_path=str(save), save_sha256=runner.sha(save),
+               graphics_path=str(graphics), graphics_sha256=runner.sha(graphics))
+    cfg["lock_files"].extend(str(path) for path in (save, graphics, helper))
+
+
+def resolve_target(args):
+    profile = PROFILES[args.game]
+    if args.scene not in profile["scenes"]:
+        raise ValueError("Unsupported scene for " + args.game)
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+        steam = Path(winreg.QueryValueEx(key, "SteamPath")[0]).resolve(strict=True)
+    if not (steam / "steam.exe").is_file():
+        raise FileNotFoundError("Registered Steam executable missing")
+    install, exe, manifest, build_id = discover_install(steam, profile)
+    binary = exe.parent
+    protected = [str(path) for path in sorted(binary.glob("*.ini"))]
+    savedir = (Path(os.environ["LOCALAPPDATA"]) / profile["save_dir"]
+               if profile.get("save_dir") else None)
+    save_glob = profile.get("save_glob", "*/Slots/Slot_*/Data.sav")
+    saves = sorted(savedir.glob(save_glob)) if savedir is not None and savedir.is_dir() else []
+    protected += [str(path) for path in saves]
+    expected = {}
+    for relative in MODULES:
+        path = binary / relative
+        if relative == MODULES[0] or path.is_file():
+            expected[relative] = runner.sha(path)
+            protected.append(str(path))
+    if args.candidate_dir:
+        declared = args.candidate_dir.resolve(strict=True)
+        for relative in MODULES:
+            path = declared / relative
+            if relative == MODULES[0] or path.is_file():
+                if relative not in expected or runner.sha(path) != expected[relative]:
+                    raise ValueError("Selected candidate is not installed: " + relative)
+    cfg = dict(game=args.game, platform="steam", steam_scene=args.scene, app_id=profile["app_id"],
+               control_backend="desktop", scenario="smoke", executable=str(exe), install=str(install),
+               steam=str(steam / "steam.exe"), steam_args=args.launch_arg, steam_build_id=build_id,
+               manifest_sha256=runner.sha(manifest), lock_files=protected,
+               logs=["ReShade.log", "OptiScaler.log", "RenoDX-DLSS5-crash.log"],
+               required_module=MODULES[0], addon_sha256=expected[MODULES[0]], module_sha256=expected,
+               candidate_dir=str(args.candidate_dir.resolve()) if args.candidate_dir else None,
+               startup_timeout=65, load_timeout=70, capture_hold_seconds=args.capture_seconds,
+               run_timeout=175 + args.capture_seconds)
+    if profile.get("steam_uri"):
+        if args.launch_arg:
+            raise ValueError("This Steam launch option is fixed; app arguments are not added to its URI")
+        cfg.update(steam_uri=profile["steam_uri"], required_argument=profile["required_argument"])
+        cfg["steam_tracking_log"] = steam_tracking.log_start(cfg["steam"])["path"]
+    if args.scene == "dead-city":
+        cfg.update(input_profile(args))
+        if cfg.get("controller_path"):
+            cfg["lock_files"].append(cfg["controller_path"])
+        stray_scene.load_references(cfg["reference_dir"])
+        first_slots = [path for path in saves if path.parent.name == "Slot_1"]
+        if len(first_slots) != 1:
+            raise ValueError("Dead City requires a unique installed Steam Slot 1 save")
+        save = first_slots[0]
+        if stray_scene.saved_zone(save) != stray_scene.DEAD_CITY:
+            raise ValueError("Stray Slot 1 does not point to the supported Dead City scene")
+        cfg.update(save_path=str(save), save_sha256=runner.sha(save))
+    if profile.get("direct_steam_environment"):
+        configure_ffxv(cfg, args)
+    if args.capture_script:
+        script = runner.capture_script_path(args.capture_script)
+        cfg.update(capture_script=str(script), capture_script_sha256=runner.sha(script))
+    return cfg
+
+
+def verify_write_scope(output):
+    root = runner.ROOT.resolve(strict=True)
+    tmp = (root / "tmp").resolve(strict=True)
+    if root.drive.upper() != "D:" or tmp.parent != root:
+        raise ValueError("Expected the actual project tmp directory on D:")
+    if not output.resolve().is_relative_to(tmp):
+        raise ValueError("Output must remain in this project's D: tmp directory")
+    actual = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetTempPathW(len(actual), actual)
+    for value in (actual.value, *(os.environ.get(key) for key in ("TEMP", "TMP", "TMPDIR"))):
+        if not value or not Path(value).resolve(strict=True).is_relative_to(tmp):
+            raise ValueError("The task or Windows temporary directory is outside project tmp")
+    if not 0 < length < len(actual) or not Path.cwd().resolve().is_relative_to(root):
+        raise ValueError("Python cwd or actual Windows temporary path is unverified")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--game", required=True, choices=PROFILES)
+    parser.add_argument("--scene", default="window")
+    parser.add_argument("--reference-dir", type=Path)
+    parser.add_argument("--input-mode", choices=("auto", "controller", "keyboard"), default="auto")
+    parser.add_argument("--controller-path", type=Path)
+    parser.add_argument("--launch-arg", action="append", default=[])
+    parser.add_argument("--candidate-dir", type=Path, help="Require files to match this installed candidate")
+    parser.add_argument("--output-root", type=Path, default=runner.ROOT / "tmp/game-test")
+    parser.add_argument("--capture-script", type=Path)
+    parser.add_argument("--capture-seconds", type=int, default=0)
+    parser.add_argument("--preflight", action="store_true")
+    args = parser.parse_args()
+    if bool(args.capture_script) != bool(args.capture_seconds) or not (
+            args.capture_seconds == 0 or 10 <= args.capture_seconds <= 360):
+        parser.error("Provide --capture-script and --capture-seconds (10-360) together")
+    if args.scene not in ("dead-city", "hammerhead-05") and (args.input_mode != "auto" or args.controller_path):
+        parser.error("Controller options require the Stray Dead City or FF XV Hammerhead scene")
+    if args.controller_path and args.input_mode == "keyboard":
+        parser.error("--controller-path requires controller or auto input")
+    if not args.preflight and PROFILES[args.game].get("steam_uri"):
+        parser.error("Steam URI entry is preflight-only until launch-request ownership can be verified")
+    verify_write_scope(args.output_root)
+    context = normal_process.require_normal_context()
+    if args.preflight:
+        cfg = resolve_target(args)
+        cfg.update(filesystem_context=context, capture_outputs=runner.output_lifecycle.game_capture_layout())
+        print(json.dumps(cfg, ensure_ascii=False, indent=2))
+        return 0
+    with runner.runner_lock():
+        cfg = resolve_target(args)
+        cfg.update(filesystem_context=context)
+        if runner.process_inventory(cfg["executable"]):
+            raise RuntimeError("An existing game session cannot be adopted")
+        output = runner.local_output_root(args.output_root)
+        out = output / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(3))
+        return runner.run_trials(cfg, out, retries=0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

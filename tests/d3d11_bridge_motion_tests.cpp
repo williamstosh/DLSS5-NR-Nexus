@@ -125,6 +125,10 @@ struct ModelObservation {
   uint32_t height;
   ID3D12Resource* depth;
   ID3D12Resource* control_mask;
+  float jitter_x = 0.f;
+  float jitter_y = 0.f;
+  ID3D12Resource* motion = nullptr;
+  float motion_scale_x = 0.f;
 };
 std::vector<ModelObservation> model_observations;
 uint32_t fail_model_call = 0;
@@ -281,7 +285,9 @@ NVSDK_NGX_Result NVSDK_CONV MotionEvaluateModel(ID3D12GraphicsCommandList* list,
       static_cast<uint32_t>(native::GetD3D12Resource(parameters, "DLSSNR.Color")->GetDesc().Width),
       native::GetD3D12Resource(parameters, "DLSSNR.Color")->GetDesc().Height,
       native::GetD3D12Resource(parameters, "DLSSNR.Depth"),
-      native::GetD3D12Resource(parameters, "DLSSNR.ControlMask")});
+      native::GetD3D12Resource(parameters, "DLSSNR.ControlMask"),
+      native::GetFloat(parameters, "DLSSNR.JitterOffsetX"), native::GetFloat(parameters, "DLSSNR.JitterOffsetY"),
+      native::GetD3D12Resource(parameters, "DLSSNR.MVec"), native::GetFloat(parameters, "DLSSNR.MVecScaleX")});
   if (model_calls == fail_model_call) return NVSDK_NGX_Result_Fail;
   if (fail_model_width_once != 0 && model_observations.back().width == fail_model_width_once) {
     fail_model_width_once = 0;
@@ -442,6 +448,8 @@ int main(int argc, char** argv) {
     bool ordinary_present_watchdog = false;
     bool ordinary_present_prequeue = false;
     bool edit_reuse_production = false;
+    bool foveated_upscaled = false;
+    bool foveated_sdr_dual = false;
     bool adaptive_case = false;
     bool adaptive_hardware = false;
     bool adaptive_native_ngx = false;
@@ -462,6 +470,10 @@ int main(int argc, char** argv) {
         ordinary_watchdog = true;
       } else if (std::strcmp(argv[arg], "--edit-reuse-production") == 0) {
         edit_reuse_production = true;
+      } else if (std::strcmp(argv[arg], "--foveated-upscaled") == 0) {
+        foveated_upscaled = true;
+      } else if (std::strcmp(argv[arg], "--foveated-upscaled-sdr-dual") == 0) {
+        foveated_upscaled = foveated_sdr_dual = true;
       } else if (std::strcmp(argv[arg], "--adaptive") == 0) {
         Check(!adaptive_case, "one explicit Bridge Adaptive condition per process");
         adaptive_case = true;
@@ -496,7 +508,14 @@ int main(int argc, char** argv) {
 #if defined(NR_NEXUS_TEST_WARP_ONLY)
     Check(warp, "hardware adapter forbidden in WARP-only Bridge test build");
 #endif
-    const bool strict_debug = ordinary_present_prequeue || ordinary_present_watchdog || ordinary_watchdog || edit_reuse_production || adaptive_case || (warp && sr_only);
+    const bool registered_upscaled = edit_reuse_production || foveated_upscaled;
+    const bool strict_debug = ordinary_present_prequeue || ordinary_present_watchdog
+        || ordinary_watchdog || registered_upscaled || adaptive_case || (warp && sr_only);
+    if (foveated_upscaled) {
+      Check(warp && !edit_reuse_production && !adaptive_case && !ordinary_watchdog && !ordinary_present_watchdog
+                && !ordinary_present_prequeue && !stage_resolution && !present_stage_resolution && !dlaa_only && !sr_only,
+          "production Bridge foveation uses only its WARP fixture");
+    }
     ComPtr<ID3D12Debug> adaptive_debug;
     if (ordinary_present_prequeue) {
       Check(!ordinary_present_watchdog && !ordinary_watchdog && !edit_reuse_production && !adaptive_case
@@ -658,7 +677,7 @@ int main(int argc, char** argv) {
     native::transfer_strength.store(1.f);
     native::color_strength.store(1.f);
     native::debug_bypass_host_look.store(true);
-    native::detail_stability.store(1);
+    native::look_accumulation_mode.store(0);
     native::look_mode.store(false);
     const auto make_texture = [&](UINT width, UINT height, DXGI_FORMAT format, UINT bind,
                                   const void* data, UINT pitch) {
@@ -675,8 +694,8 @@ int main(int argc, char** argv) {
     // Non-multiples of eight exercise dispatch edges; selected values cannot survive a float16 detour.
     const UINT width = (edit_reuse_production ? inline_execution_trace::WIDTH : adaptive_hardware ? 1280u : 13u);
     const UINT height = (edit_reuse_production ? inline_execution_trace::HEIGHT : adaptive_hardware ? 720u : 9u);
-    const UINT adaptive_output_width = (edit_reuse_production ? width : adaptive_hardware ? 1920u : 17u);
-    const UINT adaptive_output_height = (edit_reuse_production ? height : adaptive_hardware ? 1080u : 11u);
+    const UINT adaptive_output_width = (edit_reuse_production ? width : foveated_upscaled ? 96u : adaptive_hardware ? 1920u : 17u);
+    const UINT adaptive_output_height = (edit_reuse_production ? height : foveated_upscaled ? 64u : adaptive_hardware ? 1080u : 11u);
     const float values[]{0.f, -0.f, 0.1f, -0.375f, 65537.f, -131071.25f, 1.234567f, -8388607.f};
     std::vector<float> motion_pixels(width * height * 2);
     for (size_t i = 0; i < motion_pixels.size(); ++i) motion_pixels[i] = values[i % std::size(values)];
@@ -717,8 +736,20 @@ int main(int argc, char** argv) {
         }
       }
     }
-    auto output = make_texture(adaptive_output_width, adaptive_output_height, DXGI_FORMAT_R16G16B16A16_FLOAT,
-        D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, output_pixels.data(), adaptive_output_width * 8);
+    const auto output_format = (foveated_sdr_dual ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const UINT output_pixel_bytes = (foveated_sdr_dual ? 4u : 8u);
+    const UINT output_pitch = adaptive_output_width * output_pixel_bytes;
+    std::vector<uint32_t> sdr_output;
+    if (foveated_sdr_dual) {
+      sdr_output.resize(adaptive_output_width * adaptive_output_height);
+      for (size_t i = 0; i < sdr_output.size(); ++i) {
+        sdr_output[i] = (i & 1u) != 0 ? 0x9A696163u : 0xCA648561u;
+      }
+    }
+    const void* sr_pixels = (foveated_sdr_dual ? static_cast<const void*>(sdr_output.data())
+                                              : static_cast<const void*>(output_pixels.data()));
+    auto output = make_texture(adaptive_output_width, adaptive_output_height, output_format,
+        D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, sr_pixels, output_pitch);
     auto motion = make_texture(width, height, DXGI_FORMAT_R32G32_FLOAT, D3D11_BIND_SHADER_RESOURCE, motion_pixels.data(), width * 8);
     auto rg16 = make_texture(width, height, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE, rg16_pixels.data(), width * 4);
     std::vector<float> depth_pixels(width * height, (edit_reuse_production ? .5f : .375f));
@@ -1624,6 +1655,139 @@ int main(int argc, char** argv) {
       Check(copy_backs == copies_before + 2 && consume() == healthy_pixels,
           "the next healthy dual-Pass group consumes current pixels with Reset cleared");
       std::cout << "BRIDGE_ORDINARY_PRESENT_RECOVERY first_reset=1,1 next_reset=0,0 copies=1,1 passes=2,2\n";
+
+      // Exercise the host's real Present route, not the manually assembled
+      // PresentTarget used to stall the dual-pass queue above.
+      namespace accumulation = renodx::addons::dlss5::look;
+      namespace companion = renodx::addons::dlss5::temporal_backend::client;
+      application.queue.native = raw_context;
+      native::debug_bypass_host_look.store(false);
+      native::look_accumulation_mode.store(0);
+      {
+        std::unique_lock lock(companion::modules.mutex);
+        // The application clock requires the companion to be present. This
+        // stand-in owns no output and provides neither guides nor camera data.
+        companion::modules.current = std::make_shared<companion::Module>();
+      }
+      native::temporal_guide_estimation_enabled.store(false);
+      native::present_guides.store(native::kPresentGuidesOptional);
+      native::stack_passes.store(1);
+      native::look_accumulation_ms.store(accumulation::kAccumulationMaxMs);
+      native::dedupe_mode.store(renodx::addons::dlss5::kDedupePerEvaluate);
+      native::ngx11_slot_real[0].create = reinterpret_cast<void*>(&MotionCreateSource);
+      native::ngx11_slot_real[0].release = reinterpret_cast<void*>(&MotionReleaseSource);
+      const std::vector<std::array<float, 2>> velocities(zeros.size(), {2.5f, -1.25f});
+      const auto guide = make_texture(adaptive_output_width, adaptive_output_height, DXGI_FORMAT_R32G32_FLOAT,
+          D3D11_BIND_SHADER_RESOURCE, velocities.data(), adaptive_output_width * sizeof(velocities[0]));
+      params::OwnedParameters sr;
+      sr.Set(NVSDK_NGX_Parameter_Color, static_cast<ID3D11Resource*>(output.Get()));
+      sr.Set(NVSDK_NGX_Parameter_Output, static_cast<ID3D11Resource*>(backbuffer));
+      sr.Set(NVSDK_NGX_Parameter_MotionVectors, static_cast<ID3D11Resource*>(guide.Get()));
+      sr.Set(NVSDK_NGX_Parameter_Depth, static_cast<ID3D11Resource*>(present_depth.Get()));
+      sr.Set(NVSDK_NGX_Parameter_Width, adaptive_output_width);
+      sr.Set(NVSDK_NGX_Parameter_Height, adaptive_output_height);
+      sr.Set(NVSDK_NGX_Parameter_OutWidth, adaptive_output_width);
+      sr.Set(NVSDK_NGX_Parameter_OutHeight, adaptive_output_height);
+      sr.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
+          int(NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes));
+      sr.Set(NVSDK_NGX_Parameter_MV_Scale_X, 1.f);
+      sr.Set(NVSDK_NGX_Parameter_MV_Scale_Y, 1.f);
+      source_create_result = reinterpret_cast<NVSDK_NGX_Handle*>(uintptr_t{0xD516});
+      NVSDK_NGX_Handle* sr_handle = nullptr;
+      Check(NVSDK_NGX_SUCCEED(native::HookedCreateFeature11Slot<0>(
+                context.Get(), native::kFeatureDlss, &sr, &sr_handle)) && sr_handle == source_create_result,
+          "create the game SR source on the actual Present D3D11 device");
+      constexpr float jitter_y = -0.25f;
+      const auto present_source_frame = [&](float jitter_x, bool has_jitter_y) {
+        auto parameters = sr;
+        parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, jitter_x);
+        if (has_jitter_y) {
+          parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, jitter_y);
+        }
+        const auto calls = model_calls;
+        Check(NVSDK_NGX_SUCCEED(native::Ngx11Evaluate(0, "Present native motion fixture", context.Get(),
+                  sr_handle, &parameters, [&] {
+                    raw_context->UpdateSubresource(backbuffer, 0, nullptr, output_pixels.data(), adaptive_output_width * 8, 0);
+                    return NVSDK_NGX_Result_Success;
+                  })) && model_calls == calls,
+            "successful game SR writes the exact registered backbuffer without inline NR");
+        const auto source_sequence = native::features.at(sr_handle).sr_sequence;
+        const auto capture = std::ranges::find_if(native::present_guide_sets, [&](const auto& guides) {
+          return guides.serial != 0 && guides.source_handle == sr_handle && guides.sr_sequence == source_sequence;
+        });
+        Check(capture != std::ranges::end(native::present_guide_sets) && capture->output == identity
+                  && capture->sr_source.resource == buffer && capture->native_motion_source
+                      == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(guide.Get()))
+                  && capture->sr_context == renodx::utils::directx::NativeIdentity(raw_context)
+                  && capture->contract.has_jitter == has_jitter_y
+                  && (!has_jitter_y || (capture->contract.jitter_x == jitter_x && capture->contract.jitter_y == jitter_y)),
+            "production SR capture proves guide, output, immediate context and original jitter");
+        const auto copies = copy_backs;
+        host::Dispatch<reshade::addon_event::present>(&application.queue, &application, nullptr, nullptr, 0u, nullptr);
+        host::Dispatch<reshade::addon_event::finish_present>(&application.queue, &application);
+        Check(!stream.temporal_fg_owner && !native::EffectiveIndependentFgEnabled() && stream.temporal_source_new
+                  && stream.temporal_source.pair.current.output == identity,
+            "observed application Present remains on the ordinary FG-off owner");
+        const bool delivered = (model_calls == calls + 1 && copy_backs == copies + 1);
+        if (delivered) {
+          const auto& twins = native::bridge_sets.at(stream.Handle())[0];
+          WaitForGpu(native::bridge.fence_done12, twins.last_value);
+          Check(stream.consumed_serial == capture->serial && twins.motion_convert
+                    && native::bridge.fence_done12->GetCompletedValue() >= twins.last_value,
+              "the current native capture actually reaches the widened, completed Bridge Present");
+          Check(model_observations.back().jitter_x == 0.f && model_observations.back().jitter_y == 0.f,
+              "ordinary Present does not pass game raster jitter to the de-jittered NR model");
+        }
+        return delivered;
+      };
+      const std::array<uint16_t, 4> current_model{0x3a7b, 0x3a00, 0x3b33, 0x3b00};
+      model_rgba = current_model;
+      bool present_ready = false;
+      for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 8 && !present_ready; ++attempt) {
+        present_ready = present_source_frame(.25f, true);
+      }
+      Check(present_ready, "the production ordinary Present route reaches real single-Pass copy-back");
+      const auto current = consume();
+      Check(current != original, "the consumer reads the current edit with accumulation disabled");
+      native::look_accumulation_mode.store(1);
+      (*model_rgba)[0] = 0x3acd;
+      const auto observe_present_history = [&](float jitter_x, bool reads_prior) {
+        Check(present_source_frame(jitter_x, true), "the true ordinary Present continues delivering native-motion NR");
+        auto& feature = native::features.at(stream.Handle());
+        auto& history = feature.slots[0].look_history.state;
+        const auto& jitter = feature.look_current_jitter;
+        std::cout << "OBS Present Look application=" << stream.temporal_source.pair.current.source.sequence
+                  << " look_sequence=" << feature.look_source.pair.current.source.sequence
+                  << " jitter_x=" << (jitter ? (*jitter)[0] : -999.f)
+                  << " jitter_y=" << (jitter ? (*jitter)[1] : -999.f)
+                  << " pending=" << history.pending.has_value()
+                  << " prior=" << (history.pending && history.pending->candidate.read_prior)
+                  << " verdict=" << (history.pending ? int(history.pending->receipt->verdict.load()) : -1) << '\n';
+        Check(jitter == std::optional{std::array{jitter_x / adaptive_output_width, jitter_y / adaptive_output_height}}
+                  && history.pending && history.pending->candidate.read_prior == reads_prior
+                  && history.pending->receipt->verdict.load() == accumulation::ColorAcceptance::ACCEPTED,
+            "actual FG-off Present queues a color-accepted Look write with the native SR jitter");
+        history.Poll();
+        const auto& source = stream.temporal_source.pair.current;
+        Check(history.timeline.published != 0 && renodx::addons::dlss5::temporal_guides::SameContent(history.timeline.spatial, source)
+                  && renodx::addons::dlss5::temporal_guides::SameContent(history.timeline.observation, source)
+                  && history.accepted_motion == accumulation::AccumulationMotion::NATIVE,
+            "the consumer advances only the current application history from native motion");
+      };
+      observe_present_history(.25f, false);
+      *model_rgba = current_model;
+      observe_present_history(-.25f, true);
+      const auto accumulated = consume();
+      const auto center = (size_t{adaptive_output_height / 2} * adaptive_output_width + adaptive_output_width / 2) * 8;
+      Check(std::memcmp(accumulated.data() + center, current.data() + center, 8) != 0,
+          "the real Present consumer sees history change an interior moving pixel");
+      Check(present_source_frame(.25f, false), "a partial jitter pair keeps current-frame NR delivery");
+      auto& history = native::features.at(stream.Handle()).slots[0].look_history.state;
+      Check(!history.pending && history.timeline.observation.source.sequence
+                    < stream.temporal_source.pair.current.source.sequence && consume() == current,
+          "missing jitter on the same source leaves the previous observation and preserves exact current RGBA");
+      Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeature11Slot<0>(sr_handle)), "release the game SR through its original wrapper");
+      std::cout << "PASS FG-off D3D11 Present native SR jitter, actual history and current-only partial-jitter fallback\n";
       native::RetirePresentStream(&application);
       host::Dispatch<reshade::addon_event::destroy_swapchain>(&application, false);
       native::ReleaseBridge();
@@ -1632,7 +1796,7 @@ int main(int argc, char** argv) {
                 << "+MOCK dev=" << dev << " contract=strict_pair async_pending_next_frame=NOT_APPLICABLE\n";
       return 0;
     }
-    if (ordinary_watchdog || edit_reuse_production) {
+    if (ordinary_watchdog || registered_upscaled) {
       native::d3d11_swapchain_seen.store(true);
       native::dx11_route.store(native::kDx11RouteNative);
       native::dedupe_mode.store(renodx::addons::dlss5::kDedupePerEvaluate);
@@ -1640,13 +1804,21 @@ int main(int argc, char** argv) {
       native::preset.store(edit_reuse_production ? 2 : 1);
       native::intensity.store(1.f);
       native::nr_follow_input_res.store(false);
-      native::nr_resolution_scale.store(1.f);
+      native::nr_resolution_scale.store(foveated_upscaled ? .67f : 1.f);
       native::nr_adaptive_enabled.store(false);
       native::edit_reuse_enabled.store(edit_reuse_production);
+      if (foveated_upscaled) {
+        native::codec_mode.store(3);
+        native::look_upsample.store(renodx::addons::dlss5::look::kUpsampleClassic);
+        native::debug_bypass_host_look.store(false);
+        native::gpu_timers_enabled.store(true);
+      }
       native::ngx_loader_staging.nr_ready = true;
       native::ngx_loader_staging.core_ready = true;
       native::PublishNgxLoaderSymbols();
-      if (edit_reuse_production) {
+      if (registered_upscaled) {
+        native::look_accumulation_mode.store(foveated_upscaled && !foveated_sdr_dual ? 0u : 1u);
+        native::look_accumulation_pre_sr.store(false);
         native::feed_mode.store(1);
         native::norm_governor.store(0);
         native::use_auto_mask.store(false);
@@ -1662,12 +1834,14 @@ int main(int argc, char** argv) {
         const HRESULT shared = native::CreateSharedTwin(desc, desc.Format,
             D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, &shared11, &shared12);
         if (FAILED(shared)) {
-          std::fprintf(stderr, "UNVERIFIED edit-reuse-production: WARP FP16 Output sharing failed (0x%08X)\n", unsigned(shared));
+          std::fprintf(stderr, "UNVERIFIED production Bridge: WARP FP16 Output sharing failed (0x%08X)\n", unsigned(shared));
           native::ReleaseBridge();
           return 1;
         }
       }
 
+      const UINT expected_passes = (foveated_sdr_dual ? 2u : 1u);
+      native::stack_passes.store(expected_passes);
       params::OwnedParameters parameters;
       const auto setup_parameters = [&](bool jitter_y) {
         parameters.Set(NVSDK_NGX_Parameter_Width, width);
@@ -1679,10 +1853,10 @@ int main(int argc, char** argv) {
         parameters.Set(NVSDK_NGX_Parameter_Depth, static_cast<ID3D11Resource*>(depth_direct.Get()));
         parameters.Set(NVSDK_NGX_Parameter_MotionVectors, static_cast<ID3D11Resource*>(rg16.Get()));
         parameters.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
-            int(NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes));
+            int(NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | (foveated_sdr_dual ? 0 : NVSDK_NGX_DLSS_Feature_Flags_IsHDR)));
         parameters.Set(NVSDK_NGX_Parameter_MV_Scale_X, 1.f);
         parameters.Set(NVSDK_NGX_Parameter_MV_Scale_Y, 1.f);
-        if (edit_reuse_production) {
+        if (registered_upscaled) {
           parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, width);
           parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, height);
           parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, 0.f);
@@ -1691,7 +1865,7 @@ int main(int argc, char** argv) {
       };
       setup_parameters(true);
       auto* handle = reinterpret_cast<NVSDK_NGX_Handle*>(uintptr_t{0xD511});
-      if (edit_reuse_production) {
+      if (registered_upscaled) {
         source_create_result = handle;
         native::ngx11_slot_real[0].create = reinterpret_cast<void*>(&MotionCreateSource);
         const auto created = native::HookedCreateFeature11Slot<0>(context.Get(), native::kFeatureDlss, &parameters, &handle);
@@ -1711,30 +1885,30 @@ int main(int argc, char** argv) {
         uint32_t real_calls = 0;
         const auto mock_sr = [&] {
           ++real_calls;
-          context->UpdateSubresource(output.Get(), 0, nullptr, output_pixels.data(), adaptive_output_width * 8, 0);
+          context->UpdateSubresource(output.Get(), 0, nullptr, sr_pixels, output_pitch, 0);
           return (sr_succeeds ? NVSDK_NGX_Result_Success : NVSDK_NGX_Result_Fail);
         };
         const auto result = native::Ngx11Evaluate(0, "ordinary Bridge SR", context.Get(), handle, &parameters, [&] {
-          return (edit_reuse_production
+          return (registered_upscaled
               ? native::Ngx11Evaluate(0, "nested Bridge SR mirror", context.Get(), handle, &parameters, mock_sr) : mock_sr());
         });
         Check(real_calls == 1 && NVSDK_NGX_SUCCEED(result) == sr_succeeds, "Bridge preserves the original MOCK SR result");
-        if (edit_reuse_production) {
+        if (registered_upscaled) {
           const auto& source = native::features.at(handle);
           const auto& plan = native::last_source_plan;
           Check(source.sr_sequence == sequence_before + 1 && plan.source_handle == handle
                     && plan.source_generation == source.source_generation && plan.plan.valid
-                    && plan.plan.At(renodx::addons::dlss5::stage_plan::Stage::UPSCALED).count == 1,
-              "one outer SR attempt advances the registered source and publishes its one-pass Upscaled plan");
+                    && plan.plan.At(renodx::addons::dlss5::stage_plan::Stage::UPSCALED).count == expected_passes,
+              "one outer SR attempt advances the registered source and publishes the requested Upscaled pass group");
         }
       };
 
       auto* const raw_context = native::bridge.context11;
-      const auto original = Read11(output.Get(), 8);
+      const auto original = Read11(output.Get(), output_pixel_bytes);
       if (edit_reuse_production) {
         Check(Read11(color.Get(), 8) != original, "Color and the original SR Output contain distinguishable RGBA");
       }
-      auto consumer = make_texture(adaptive_output_width, adaptive_output_height, DXGI_FORMAT_R16G16B16A16_FLOAT, 0, nullptr, 0);
+      auto consumer = make_texture(adaptive_output_width, adaptive_output_height, output_format, 0, nullptr, 0);
       ComPtr<ID3D11Device5> fence_device;
       ComPtr<ID3D11Fence> consumer_tail;
       Check(SUCCEEDED(device.As(&fence_device))
@@ -1746,8 +1920,121 @@ int main(int argc, char** argv) {
         Check(SUCCEEDED(raw_context->Signal(consumer_tail.Get(), ++consumer_value)), "signal after the real D3D11 consumer copy");
         raw_context->Flush();
         WaitForGpu(consumer_tail.Get(), consumer_value);
-        return Read11(consumer.Get(), 8);
+        return Read11(consumer.Get(), output_pixel_bytes);
       };
+
+      if (foveated_upscaled) {
+        namespace timer = renodx::addons::dlss5::gpu_timers;
+        namespace accumulation = renodx::addons::dlss5::look;
+        if (!foveated_sdr_dual) {
+          Check(!native::edit_reuse_enabled.load() && !native::nr_adaptive_enabled.load()
+                    && native::features.at(handle).adaptive_session == nullptr
+                    && native::LookSettingsSnapshot(true, false, 0).accumulation == accumulation::AccumulationMode::OFF,
+              "fixed-resolution HDR foveation must acquire its own ordered SR without x2, adaptive size or temporal accumulation");
+        }
+        const auto expect_frame = [&](bool compact, int reset, timer::SpatialLayout layout) {
+          auto before = model_calls;
+          auto prior_gpu = timer::completed_stats[1].sequence;
+          frame();
+          auto pixels = consume_output();
+          for (UINT preparing = 0; model_calls < before + expected_passes && preparing < expected_passes; ++preparing) {
+            // Bridge may prepare stacked slots on successive recordings before the full group runs.
+            timer::Poll(true, true);
+            const auto& ready = timer::completed_stats[1];
+            std::cout << "bridge foveated create-only requested=" << compact
+                      << " unchanged=" << (pixels == original) << " completed=" << prior_gpu
+                      << ':' << ready.sequence << " layout=" << static_cast<int>(ready.passes[0].spatial.layout)
+                      << " cap=" << ready.passes[0].spatial.global_width << " model=" << ready.passes[0].width
+                      << " configuration=" << ready.identity.configuration_generation << '\n';
+            if (model_calls == before || compact) {
+              Check(pixels == original, "a create-only or incomplete compact group exposes unchanged SR color");
+              Check(ready.sequence <= prior_gpu || ready.passes[0].spatial.layout != layout
+                        || ready.identity.configuration_generation != native::configuration_generation.load(),
+                  "a newly observed timer for an earlier setting or layout does not complete this recording");
+            }
+            before = model_calls;
+            prior_gpu = ready.sequence;
+            frame();
+            pixels = consume_output();
+          }
+          Check(model_calls == before + expected_passes && pixels.size() == original.size() && pixels != original,
+              "the complete bridge pass group changes the actual D3D11 consumer color");
+          const size_t alpha_bytes = (foveated_sdr_dual ? 1u : 2u);
+          for (size_t offset = output_pixel_bytes - alpha_bytes; offset < pixels.size(); offset += output_pixel_bytes) {
+            Check(std::memcmp(pixels.data() + offset, original.data() + offset, alpha_bytes) == 0,
+                "the handback preserves original alpha");
+          }
+          if (foveated_sdr_dual) {
+            const auto& first = model_observations[before];
+            const auto& second = model_observations[before + 1];
+            Check(first.id != second.id && first.width == second.width && first.height == second.height
+                      && (!compact || (first.motion == second.motion && first.depth == second.depth)),
+                "both passes have their own model and the compact group shares the exact guide resources");
+          }
+          const auto& model = model_observations.back();
+          Check(model.width == (compact ? 45u : 64u) && model.height == (compact ? 30u : 43u)
+                    && model.motion != nullptr && model.depth != nullptr,
+              "the private model consumes the expected actual working size and both guides");
+          if (compact) {
+            const auto md = model.motion->GetDesc();
+            const auto dd = model.depth->GetDesc();
+            Check(md.Width == 45 && md.Height == 30 && dd.Width == 45 && dd.Height == 30
+                      && model.motion_scale_x == 1.f && model.jitter_x == 0.f && model.jitter_y == 0.f,
+                "both compact guides have model-grid coordinates and zero scalar jitter");
+            const auto& source = native::features.at(handle);
+            const auto& spatial = source.spatial_jitter;
+            Check(spatial.source.sequence == source.sr_sequence && spatial.delivery != nullptr
+                      && spatial.delivery->verdict.load() == accumulation::ColorAcceptance::ACCEPTED,
+                "the private execution advances spatial history only after native D3D11 handback");
+          }
+          if (reset >= 0) Check(model.reset == reset, "layout changes reset and the stable compact model continues");
+          Check(native::RetireBridgeRecordings(), "completed D3D11 handback releases its private list against replay");
+          native::PruneCompletedSubmissionUses();
+          timer::Poll(true, true);
+          const auto& gpu = timer::completed_stats[1];
+          std::cout << "bridge foveated handback layout=" << static_cast<int>(gpu.passes[0].spatial.layout)
+                    << " expected=" << static_cast<int>(layout) << " cap=" << gpu.passes[0].spatial.global_width
+                    << " model=" << gpu.passes[0].width << " gpu=" << prior_gpu << ':' << gpu.sequence << '\n';
+          Check(gpu.sequence > prior_gpu && gpu.valid, "the completed Bridge handback advances the GPU receipt");
+          for (UINT pass = 0; pass < expected_passes; ++pass) {
+            const auto pass_layout = (pass == 0 || compact ? layout : timer::SpatialLayout::NOT_REQUESTED);
+            Check(gpu.passes[pass].spatial.layout == pass_layout && gpu.passes[pass].width == model.width
+                      && (pass_layout == timer::SpatialLayout::NOT_REQUESTED || gpu.passes[pass].spatial.global_width == 64),
+                "only the completed bridge handback contributes each pass's exact layout and working size");
+          }
+        };
+        bool warmed = false;
+        for (uint32_t warmup = 0; warmup < native::kContractDebounceFrames + 1 + expected_passes && !warmed; ++warmup) {
+          const auto before = model_calls;
+          frame();
+          const auto pixels = consume_output();
+          warmed = (model_calls == before + expected_passes && pixels != original);
+        }
+        Check(warmed, "warming the registered Bridge source delivers the requested model group");
+        timer::Poll(true, true);
+        expect_frame(false, 0, timer::SpatialLayout::NOT_REQUESTED);
+        native::nr_foveated_enabled.store(true);
+        native::configuration_generation.fetch_add(1);
+        expect_frame(true, 1, timer::SpatialLayout::CENTER);
+        expect_frame(true, 0, timer::SpatialLayout::CENTER);
+
+        const auto complete_parameters = parameters;
+        parameters.Reset();
+        setup_parameters(false);
+        expect_frame(false, -1, timer::SpatialLayout::GUIDES);
+        parameters = complete_parameters;
+        expect_frame(true, 1, timer::SpatialLayout::CENTER);
+        native::nr_foveated_enabled.store(false);
+        native::configuration_generation.fetch_add(1);
+        expect_frame(false, 1, timer::SpatialLayout::NOT_REQUESTED);
+        native::ngx11_slot_real[0].release = reinterpret_cast<void*>(&MotionReleaseSource);
+        Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeature11Slot<0>(handle)), "release the actual Bridge SR source");
+        native::ReleaseBridge();
+        check_debug_messages();
+        std::cout << (foveated_sdr_dual ? "PASS foveated-bridge-upscaled-sdr-dual WARP+MOCK cap=64x43 model=45x30 passes=2 handback=accepted missing-jitter=uniform\n"
+                                      : "PASS foveated-bridge-upscaled WARP+MOCK cap=64x43 model=45x30 handback=accepted missing-jitter=uniform\n");
+        return 0;
+      }
 
       {
         // The stalled twin still contains the SR snapshot. An early copy can be byte-identical.
@@ -1861,6 +2148,7 @@ int main(int argc, char** argv) {
           uint64_t anchor_base = 0;
           std::vector<unsigned char> refresh_pixels;
           bool monitor_deliveries_match = true;
+          uint64_t observed_edit = 0;
           parameters.Set(NVSDK_NGX_Parameter_Reset, 1);
           for (uint32_t index = 0; index < 4; ++index) {
             if (index == 1) native::d3d12_swapchain_seen.store(true);
@@ -1882,7 +2170,17 @@ int main(int argc, char** argv) {
             const auto input_signals_before = native::bridge_signals.load();
             const auto pixels = expect_frame(refresh ? 1u : 0u, index == 0 ? 1 : 0);
             parameters.Set(NVSDK_NGX_Parameter_Reset, 0);
-            const auto& feature = native::features.at(handle);
+            auto& feature = native::features.at(handle);
+            auto& history = feature.slots[0].look_history.state;
+            history.Poll();
+            if (refresh) observed_edit = feature.sr_sequence;
+            const auto& observed = history.timeline;
+            Check(observed.published != 0 && observed.spatial.source.sequence == feature.sr_sequence
+                      && observed.observation.source.sequence == observed_edit
+                      && history.accepted_motion == renodx::addons::dlss5::look::AccumulationMotion::NATIVE,
+                "after actual D3D11 copy-back, refresh observes and reuse only transports the native-motion edit history");
+            std::cout << "OBS Bridge DLSS NR Look spatial=" << observed.spatial.source.sequence
+                      << " refresh=" << observed.observation.source.sequence << " publish=" << observed.published << '\n';
             const auto& anchor = feature.slots[0].edit_reuse;
             Check(anchor != nullptr && anchor->valid && anchor->source_sequence == feature.sr_sequence
                       && anchor->anchor_generation == previous_anchor + (refresh ? 1 : 0) && anchor->reused == !refresh,
@@ -2146,6 +2444,108 @@ int main(int argc, char** argv) {
         Check(before_sr(true, true, true).second == per_frame,
             "the next original SR recovers the same ordinary Color delivery after an SR rejection");
         Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeature11Slot<0>(handle)), "Before-SR source releases through its real wrapper");
+
+        // Compare the same real shader and copy-back with and without the
+        // Bridge's lossless two-channel expansion, rather than trusting the UI.
+        namespace accumulation = renodx::addons::dlss5::look;
+        native::hook_point.store(native::kHookUpscaled);
+        native::look_accumulation_ms.store(accumulation::kAccumulationMaxMs);
+        native::edit_reuse_enabled.store(false);
+        constexpr std::array<float, 2> motion_xy{2.5f, -1.25f};
+        constexpr std::array<float, 4> foreign_rgba{motion_xy[0], motion_xy[1], 64.f, -17.f};
+        for (size_t pixel = 0; pixel < width * height; ++pixel) {
+          std::copy(motion_xy.begin(), motion_xy.end(), motion_pixels.begin() + pixel * motion_xy.size());
+          // A constant original guide isolates true coverage and motion from
+          // a photometric rejection. Keep the nonuniform original alpha.
+          output_pixels[pixel * 4] = 0x3600;
+        }
+        context->UpdateSubresource(motion.Get(), 0, nullptr, motion_pixels.data(), width * 8, 0);
+        const std::vector<std::array<float, 4>> foreign_pixels(width * height, foreign_rgba);
+        const auto foreign_guide = make_texture(width, height, DXGI_FORMAT_R32G32B32A32_FLOAT,
+            D3D11_BIND_SHADER_RESOURCE, foreign_pixels.data(), width * 16);
+        const auto seed_model = *model_rgba;
+        auto current_model = seed_model;
+        current_model[0] = DirectX::PackedVector::XMConvertFloatToHalf(.81f);
+        const auto observe_motion = [&](uintptr_t source, ID3D11Texture2D* guide,
+                                        bool expanded, bool accumulate) {
+          native::look_accumulation_mode.store(accumulate ? 1 : 0);
+          setup_parameters(true);
+          parameters.Set(NVSDK_NGX_Parameter_MotionVectors, static_cast<ID3D11Resource*>(guide));
+          source_create_result = reinterpret_cast<NVSDK_NGX_Handle*>(source);
+          Check(NVSDK_NGX_SUCCEED(native::HookedCreateFeature11Slot<0>(
+                    context.Get(), native::kFeatureDlss, &parameters, &handle)) && handle == source_create_result,
+              "fresh production SR owner for each motion-format arm");
+          *model_rgba = seed_model;
+          const auto calls_before_seed = model_calls;
+          for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 8
+                   && model_calls == calls_before_seed; ++attempt) {
+            frame();
+          }
+          const auto& set = native::bridge_sets.at(handle)[0];
+          Check(set.motion_convert == expanded && set.motion12 != nullptr
+                    && set.motion12->GetDesc().Format == DXGI_FORMAT_R32G32B32A32_FLOAT,
+              "the expanded and ordinary four-channel textures both reach the real Bridge");
+          Check(model_calls == calls_before_seed + 1, "test source seeds with one real GPU NR dispatch");
+          auto& feature = native::features.at(handle);
+          auto& history = feature.slots[0].look_history.state;
+          const auto seed_sequence = feature.sr_sequence;
+          const auto seed = consume_output();
+          const bool accepted = expanded && accumulate;
+          const auto resolve_history = [&](uint64_t sequence, bool reads_prior) {
+            if (accepted) {
+              Check(history.pending && history.pending->candidate.read_prior == reads_prior
+                        && history.pending->receipt->verdict.load() == accumulation::ColorAcceptance::ACCEPTED,
+                  "Bridge widening has a real pending history write from the accepted color tail");
+            } else {
+              Check(!history.pending, "Off and ordinary RGBA do not record a history write");
+            }
+            history.Poll();
+            Check(accepted ? (history.timeline.published != 0
+                                && history.timeline.spatial.source.sequence == sequence
+                                && history.timeline.observation.source.sequence == sequence
+                                && history.accepted_motion == accumulation::AccumulationMotion::NATIVE)
+                           : history.timeline.published == 0,
+                "only trusted, expanded XY advances both clocks after copy-back");
+          };
+          resolve_history(seed_sequence, false);
+          *model_rgba = current_model;
+          frame();
+          const auto pixels = consume_output();
+          const auto submitted = native::bridge_submitted_value.load();
+          Check(model_calls == calls_before_seed + 2 && model_observations.back().reset == 0
+                    && feature.sr_sequence == seed_sequence + 1 && submitted == set.last_value
+                    && native::bridge.fence_done12->GetCompletedValue() >= submitted && pixels != seed,
+              "the next real submission changes the observed edit and delivers without model reset");
+          resolve_history(seed_sequence + 1, true);
+          if (expanded) {
+            const auto packed = Read12(set.motion12, 16);
+            constexpr std::array<float, 4> packed_xy{motion_xy[0], motion_xy[1], 0.f, 0.f};
+            for (size_t offset = 0; offset < packed.size(); offset += 16) {
+              Check(std::memcmp(packed.data() + offset, packed_xy.data(), 16) == 0,
+                  "real Bridge expansion preserves each moving XY pair bit for bit");
+            }
+          }
+          Check(Read11(set.output11, 8) == pixels, "real D3D11 game consumer sees the final Bridge output");
+          Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeature11Slot<0>(handle)),
+              "release the real Bridge motion-format owner");
+          return pixels;
+        };
+        const auto current = observe_motion(0xD513, motion.Get(), true, false);
+        const auto foreign = observe_motion(0xD514, foreign_guide.Get(), false, true);
+        const auto accumulated = observe_motion(0xD515, motion.Get(), true, true);
+        Check(foreign == current, "unmarked RGBA with identical XY preserves the exact current edit");
+        const auto same_pixel = [&](uint32_t x, uint32_t y) {
+          const size_t offset = (size_t{y} * width + x) * 8;
+          return std::memcmp(accumulated.data() + offset, current.data() + offset, 8) == 0;
+        };
+        Check(!same_pixel(width / 2, height / 2), "an in-bounds moving pixel accumulates the prior edit");
+        Check(same_pixel(width - 1, height / 2) && same_pixel(width / 2, 0),
+            "both out-of-bounds XY edges keep exact current RGBA");
+        for (size_t alpha = 6; alpha < accumulated.size(); alpha += 8) {
+          Check(std::memcmp(accumulated.data() + alpha, current.data() + alpha, 2) == 0,
+              "lossless Bridge temporal accumulation preserves original alpha");
+        }
+        std::cout << "PASS Bridge expanded RG32 history seed/reproject/consumer, exact XY, unmarked RGBA current-only\n";
       }
       native::ReleaseBridge();
       check_debug_messages();
@@ -4058,7 +4458,7 @@ int main(int argc, char** argv) {
           Check(!history_slot.pending_reset && history_slot.pending_reset_reasons == 0,
               "ordinary after has no pending reset before the busy gate");
           // Look is bypassed here; its valid bit is a CPU recovery sentinel.
-          history_slot.look_history.valid = true;
+          history_slot.look_history.state.timeline.published = 1;
           auto& busy_slot = native::bridge.ring[(native::bridge_submitted_value.load() + 1) % native::kBridgeRing];
           const auto old_value = busy_slot.value;
           busy_slot.value = native::bridge_submitted_value.load() + native::kBridgeRing;
@@ -4071,7 +4471,7 @@ int main(int argc, char** argv) {
           Check(!delivered_reset && model_calls == calls_before_busy,
               "the only source Reset frame is rejected before model evaluation when the ring is busy");
           Check(history_slot.pending_reset && (history_slot.pending_reset_reasons & native::kResetRecovery) != 0
-                    && !history_slot.look_history.valid,
+                    && history_slot.look_history.state.timeline.published == 0,
               "ordinary after refusal preserves a recovery reset and invalidates the Look history sentinel");
           Check(after_frame_reset() == 1 && (history_slot.model_reset_reasons & native::kResetRecovery) != 0,
               "the next source Reset=0 frame resets the model after the rejected Reset=1 frame");

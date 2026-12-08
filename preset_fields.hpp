@@ -64,7 +64,7 @@ inline const std::vector<FieldRule>& FieldRules() {
     {.key = "NRPass" #PASS "Skin", .label = "Character / skin", .group = "Steering", .minimum = -1, .maximum = 1, .category = FieldRule::MULTIPASS, .pass = PASS}, \
     {.key = "NRPass" #PASS "AutoMask", .label = "Character mask", .group = "Steering", .minimum = 0, .maximum = 1, .category = FieldRule::MULTIPASS, .pass = PASS}, \
     {.key = "NRPass" #PASS "UICorrection", .label = "UI correction", .group = "Steering", .minimum = 0, .maximum = 1, .category = FieldRule::MULTIPASS, .pass = PASS}, \
-    {.key = "NRPass" #PASS "LookFollowPass1", .label = "Inherit Pass 1 result settings", .group = "Result", .minimum = 0, .maximum = 1, .category = FieldRule::MULTIPASS, .pass = PASS}, \
+    {.key = "NRPass" #PASS "LookFollowPass1", .label = "Use Pass 1 look & stability", .group = "Result", .minimum = 0, .maximum = 1, .category = FieldRule::MULTIPASS, .pass = PASS}, \
     {.key = "NRPass" #PASS "LookMode", .label = "Adjust NR's look", .group = "Result", .minimum = 0, .maximum = 1, .category = FieldRule::MULTIPASS, .pass = PASS}, \
     {.key = "NRPass" #PASS "LookStrength", .label = "Result adjustment strength", .group = "Result", .minimum = 0, .maximum = 2, .category = FieldRule::MULTIPASS, .pass = PASS}, \
     {.key = "NRPass" #PASS "LookBrighten", .label = "Brightening", .group = "Result", .minimum = 0, .maximum = 2, .category = FieldRule::MULTIPASS, .pass = PASS}, \
@@ -82,10 +82,9 @@ inline const std::vector<FieldRule>& FieldRules() {
     {.key = "NRPass" #PASS "LookHalo", .label = "Halo suppression", .group = "Result", .minimum = 0, .maximum = 1, .category = FieldRule::MULTIPASS, .pass = PASS}, \
     {.key = "NRPass" #PASS "LookHaloBrightSide", .label = "Halo next to dark objects", .group = "Result", .minimum = 0, .maximum = 1, .category = FieldRule::MULTIPASS, .pass = PASS}, \
     {.key = "NRPass" #PASS "LookDetailRadius", .label = "Detail radius", .group = "Result", .minimum = 0.25, .maximum = 4, .category = FieldRule::MULTIPASS, .pass = PASS}, \
-    {.key = "NRPass" #PASS "LookStabilize", .label = "Stabilize", .group = "Result", .minimum = 0, .maximum = 2, .category = FieldRule::MULTIPASS, .pass = PASS}, \
-    {.key = "NRPass" #PASS "LookStabilizeMs", .label = "Stabilize time", .group = "Result", .minimum = 10, .maximum = 250, .category = FieldRule::MULTIPASS, .pass = PASS}, \
-    {.key = "NRPass" #PASS "LookStabilizeDetail", .label = "Stabilize detail", .group = "Result", .minimum = 0, .maximum = 1, .category = FieldRule::MULTIPASS, .pass = PASS}, \
-    {.key = "NRPass" #PASS "DetailStability", .label = "Detail stability", .group = "Result", .minimum = 0, .maximum = 2, .category = FieldRule::MULTIPASS, .pass = PASS}
+    {.key = "NRPass" #PASS "EditAccumulationMode", .label = "NR temporal stabilization", .group = "Result", .minimum = 0, .maximum = 3, .category = FieldRule::MULTIPASS, .pass = PASS}, \
+    {.key = "NRPass" #PASS "EditAccumulationMs", .label = "Response time", .group = "Result", .minimum = 10, .maximum = 250, .category = FieldRule::MULTIPASS, .pass = PASS}, \
+    {.key = "NRPass" #PASS "EditAccumulationPreSR", .label = "Also before upscaling", .group = "Result", .minimum = 0, .maximum = 1, .category = FieldRule::MULTIPASS, .pass = PASS}
 
   static const std::vector<FieldRule> rules = {
       {.key = "NRIntensity", .label = "Model strength", .group = "Model", .minimum = 0, .maximum = 2, .category = FieldRule::QUALITY, .pass = 1},
@@ -125,10 +124,9 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NRLookHalo", .label = "Halo suppression", .group = "Result", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY, .pass = 1},
       {.key = "NRLookHaloBrightSide", .label = "Halo next to dark objects", .group = "Result", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY, .pass = 1},
       {.key = "NRLookDetailRadius", .label = "Detail radius", .group = "Result", .minimum = 0.25, .maximum = 4, .category = FieldRule::QUALITY, .pass = 1},
-      {.key = "NRLookStabilize", .label = "Stabilize", .group = "Result", .minimum = 0, .maximum = 2, .category = FieldRule::QUALITY, .pass = 1},
-      {.key = "NRLookStabilizeMs", .label = "Stabilize time", .group = "Result", .minimum = 10, .maximum = 250, .category = FieldRule::QUALITY, .pass = 1},
-      {.key = "NRLookStabilizeDetail", .label = "Stabilize detail", .group = "Result", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY, .pass = 1},
-      {.key = "NRDetailStability", .label = "Detail stability", .group = "Result", .minimum = 0, .maximum = 2, .category = FieldRule::QUALITY, .pass = 1},
+      {.key = "NREditAccumulationMode", .label = "NR temporal stabilization", .group = "Result", .minimum = 0, .maximum = 3, .category = FieldRule::QUALITY, .pass = 1},
+      {.key = "NREditAccumulationMs", .label = "Response time", .group = "Result", .minimum = 10, .maximum = 250, .category = FieldRule::QUALITY, .pass = 1},
+      {.key = "NREditAccumulationPreSR", .label = "Also before upscaling", .group = "Result", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY, .pass = 1},
       {.key = "NRPasses", .label = "Pass Count", .group = "Multi-Pass", .minimum = 1, .maximum = 4, .category = FieldRule::MULTIPASS},
       RENODX_DLSS5_PRESET_PASS_RULES(2),
       RENODX_DLSS5_PRESET_PASS_RULES(3),
@@ -159,7 +157,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NRIndependentFfxFenceEvent", .label = "Use fence event waits", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRIndependentXeFGFrames", .label = "Intel XeSS-FG generated frames", .group = "Frame generation", .minimum = 1, .maximum = ui::independent_fg_panel::kMaxSelectableXeFGInterpolations, .category = FieldRule::COMPATIBILITY},
       {.key = XEFG_PRESENT_PACING_KEY, .label = "XeSS-FG 2x pacing (experimental)", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
-      {.key = XEFG_HIGH_MULTIPLIER_PACING_KEY, .label = "Frame pacing", .group = "Frame generation", .minimum = 0, .maximum = 2, .category = FieldRule::COMPATIBILITY},
+      {.key = XEFG_HIGH_MULTIPLIER_PACING_KEY, .label = "Frame pacing", .group = "Frame generation", .minimum = 0, .maximum = 3, .category = FieldRule::COMPATIBILITY},
       {.key = XEFG_DX11_COPY_ORDER_KEY, .label = "DX11 copy ordering (experimental)", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = XEFG_DISPLAY_QUEUE_PRIORITY_KEY, .label = "XeSS-FG display queue priority", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRIndependentXeLLOutputFps", .label = "XeLL output FPS limit", .group = "Frame generation", .minimum = 0, .maximum = 1000000, .category = FieldRule::COMPATIBILITY},

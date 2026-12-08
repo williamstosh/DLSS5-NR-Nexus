@@ -6,18 +6,38 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
   if (any(pixel >= Size)) return;
   const uint2 source_size = max(SourceSize, uint2(1, 1));
   float3 proxy;
+#ifdef NR_NEXUS_FOVEATED_SDR
+  {
+#else
   [branch]
   if (Padding.x > 0.0) {
+#endif
     // Area footprint: Padding.x (dword 16) is set only by the explicit
     // Edge-aware (area input) mode.  v8.0.2 enabled this for every transport,
     // silently changing the model's SDR input under a saved Edge-aware=1.
     // The v7 point input remains the fallback and Edge-aware=1's input.
     // Area mode averages in linear light, then encodes back into the domain
     // the branches below expect.  The transport itself is unchanged.
+#ifdef NR_NEXUS_FOVEATED_SDR
+    const float2 near_work = float2(pixel) / float2(Size);
+    const float2 far_work = float2(pixel + 1) / float2(Size);
+#ifdef RENODX_VULKAN
+    const FoveatedAxis x_axis = FullCoverageAxis(SpatialX);
+    const FoveatedAxis y_axis = FullCoverageAxis(SpatialY);
+#else
+    const FoveatedAxis x_axis = SpatialX;
+    const FoveatedAxis y_axis = SpatialY;
+#endif
+    const float2 near_source = float2(MapToSource(near_work.x, x_axis), MapToSource(near_work.y, y_axis));
+    const float2 far_source = float2(MapToSource(far_work.x, x_axis), MapToSource(far_work.y, y_axis));
+    const float2 footprint_min = saturate(near_source) * float2(source_size);
+    const float2 footprint_max = saturate(far_source) * float2(source_size);
+#else
     const float2 scale = float2(source_size) / float2(Size);
     const float2 center = (float2(pixel) + 0.5) * scale;
     const float2 footprint_min = max(center - 0.5 * scale, float2(0.0, 0.0));
     const float2 footprint_max = min(center + 0.5 * scale, float2(source_size));
+#endif
     const int2 first = int2(floor(footprint_min));
     const int2 last = int2(ceil(footprint_max));
     float3 sum = float3(0.0, 0.0, 0.0);
@@ -41,12 +61,15 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     }
     const float3 mean = weight > 0.0 ? sum / weight : float3(0.0, 0.0, 0.0);
     proxy = HdrMode == 1 ? mean : HdrMode == 2 ? LinearToPQ(mean) : SrgbEncode(mean);
-  } else {
+  }
+#ifndef NR_NEXUS_FOVEATED_SDR
+  else {
     const uint2 source_pixel = SourceBase + min(
         uint2(((float2(pixel) + 0.5) * float2(source_size)) / float2(Size)),
         source_size - 1);
     proxy = max(Original.Load(int3(source_pixel, 0)).rgb, 0.0);
   }
+#endif
   if (HdrMode == 1) {
     // Scene-linear HDR (scRGB / linear FP16): normalize to paper white, soft-clip,
     // then encode to sRGB so DLSSNR sees a display-referred proxy.

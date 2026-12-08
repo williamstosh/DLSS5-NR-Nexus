@@ -10,11 +10,15 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 #include "vulkan_test_device.hpp"
 
@@ -28,6 +32,20 @@ namespace addon = renodx::addons::dlss5::internal;
 namespace capability = renodx::addons::dlss5::capability;
 namespace stage_plan = renodx::addons::dlss5::stage_plan;
 namespace vk_test = nr::test::vk;
+
+namespace {
+std::vector<std::pair<std::string, std::string>> spatial_config_writes;
+}
+
+// Supply the configuration export used by the real Setting::Commit; this
+// standalone executable is the fixture's only ReShade module.
+extern "C" __declspec(dllexport) void ReShadeSetConfigValue(
+    void*, reshade::api::effect_runtime*, const char* section, const char* key, const char* value) {
+  if (section != nullptr && key != nullptr && value != nullptr && std::string_view(section) == addon::kConfigSection
+      && std::string_view(key).starts_with("NRFoveated")) {
+    spatial_config_writes.emplace_back(key, value);
+  }
+}
 
 namespace {
 struct Buffer {
@@ -70,7 +88,7 @@ void DestroyBuffer(vk_test::VulkanContext& context, Buffer* buffer) {
   }
 }
 
-void Begin(vk_test::VulkanContext& context) {
+void Begin(vk_test::VulkanContext& context, VkCommandBufferUsageFlags usage = 0) {
   if (addon::vk::real_reset_command_buffer == nullptr) {
     addon::vk::real_reset_command_buffer =
         context.DeviceProc<PFN_vkResetCommandBuffer>("vkResetCommandBuffer");
@@ -83,6 +101,7 @@ void Begin(vk_test::VulkanContext& context) {
       addon::vk::HookedResetCommandBuffer(context.command_buffer, 0),
       "vkResetCommandBuffer");
   VkCommandBufferBeginInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  info.flags = usage;
   vk_test::Require(
       addon::vk::HookedBeginCommandBuffer(context.command_buffer, &info),
       "vkBeginCommandBuffer");
@@ -229,6 +248,7 @@ void RunNativeNgx(const wchar_t* project_id_path) {
     Check(addon::get_module_filename_iat == nullptr,
           "public SDK test starts without a caller identity IAT bridge");
     addon::addon_module = GetModuleHandleW(nullptr);
+    CheckBorrowedVulkanQueueContract();
     addon::hooks_enabled = false;
     Begin(context);
     addon::vk::OnResetCommandList(&command_list);
@@ -265,7 +285,7 @@ void RunNativeNgx(const wchar_t* project_id_path) {
     addon::transfer_strength = 1.f;
     addon::color_strength = 1.f;
     addon::look_mode = false;
-    addon::detail_stability = 1;
+    addon::look_accumulation_mode = 0;
     addon::PrimeNgxLoaderSymbols(nullptr);
     const auto& provider = addon::NgxLoaderView();
     Check(provider.nr_ready && !provider.nr_failed
@@ -949,6 +969,17 @@ struct RecoveryMock {
   std::vector<RecoveryEvaluate> evaluates;
   const NVSDK_NGX_Handle* fail_handle = nullptr;
   capability::Size last_grid;
+  float present_test_red = -1.f;
+  struct SpatialEvaluation {
+    std::array<NVSDK_NGX_ImageViewInfo_VK, 4> images{};
+    float scale_x = 0.f;
+    float scale_y = 0.f;
+    float jitter_x = 0.f;
+    float jitter_y = 0.f;
+    bool has_jitter = false;
+  };
+  SpatialEvaluation spatial;
+  bool observe_spatial = false;
 
   NVSDK_NGX_Handle* Handle(size_t index) {
     return reinterpret_cast<NVSDK_NGX_Handle*>(&handle_tokens.at(index));
@@ -990,6 +1021,25 @@ NVSDK_NGX_Result NVSDK_CONV EvaluateRecoveryFeature(
       || std::find(mock.releases.begin(), mock.releases.end(), handle) != mock.releases.end()) {
     return NVSDK_NGX_Result_FAIL_InvalidParameter;
   }
+  if (mock.observe_spatial) {
+    constexpr std::array keys{"DLSSNR.Color", "DLSSNR.Output", "DLSSNR.MVec", "DLSSNR.Depth"};
+    mock.spatial = {};
+    for (size_t index = 0; index < keys.size(); ++index) {
+      void* value = nullptr;
+      const_cast<NVSDK_NGX_Parameter*>(parameters)->Get(keys[index], &value);
+      const auto* resource = static_cast<const NVSDK_NGX_Resource_VK*>(value);
+      if (resource == nullptr || resource->Type != NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW) {
+        return NVSDK_NGX_Result_FAIL_InvalidParameter;
+      }
+      mock.spatial.images[index] = resource->Resource.ImageViewInfo;
+    }
+    if (!addon::GetFloatIfPresent(parameters, "DLSSNR.MVecScaleX", mock.spatial.scale_x)
+        || !addon::GetFloatIfPresent(parameters, "DLSSNR.MVecScaleY", mock.spatial.scale_y)) {
+      return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    }
+    mock.spatial.has_jitter = addon::GetFloatIfPresent(parameters, "DLSSNR.JitterOffsetX", mock.spatial.jitter_x)
+        && addon::GetFloatIfPresent(parameters, "DLSSNR.JitterOffsetY", mock.spatial.jitter_y);
+  }
   mock.evaluates.push_back({handle, addon::GetInt(parameters, "DLSSNR.Reset", -1)});
   mock.last_grid = {.width = addon::GetUInt(parameters, "DLSSNR.InputWidth"),
                     .height = addon::GetUInt(parameters, "DLSSNR.InputHeight")};
@@ -998,7 +1048,8 @@ NVSDK_NGX_Result NVSDK_CONV EvaluateRecoveryFeature(
   const reshade::api::resource_view view{vk_test::ApiHandle(neural->Resource.ImageViewInfo.ImageView)};
   const auto storage = resource_usage::unordered_access;
   const auto copy_dest = resource_usage::copy_dest;
-  const float color[] = {handle == mock.Handle(2) ? 0.875f : 0.625f, 0.25f, 0.125f, 1.f};
+  const float red = (mock.present_test_red >= 0.f ? mock.present_test_red : (handle == mock.Handle(2) ? 0.875f : 0.625f));
+  const float color[] = {red, 0.25f, 0.125f, 1.f};
   mock.command_list->barrier(1, &image, &storage, &copy_dest);
   mock.command_list->clear_unordered_access_view_float(view, color, 0, nullptr);
   mock.command_list->barrier(1, &image, &copy_dest, &storage);
@@ -1015,7 +1066,262 @@ NVSDK_NGX_Result NVSDK_CONV ReleaseRecoveryFeature(NVSDK_NGX_Handle* handle) {
   return NVSDK_NGX_Result_Success;
 }
 
-void RunEvaluateRecovery(bool hdr_zero_prefix) {
+struct PresentGuideFault {
+  PFN_vkQueueSubmit next;
+  VkQueue queue;
+  VkCommandBuffer commands;
+  VkFence fence;
+  uint32_t hits = 0;
+};
+
+thread_local PresentGuideFault* guide_return_fault = nullptr;
+
+VKAPI_ATTR VkResult VKAPI_CALL RejectGuideReturn(
+    VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+  auto& fault = *guide_return_fault;
+  if (queue == fault.queue && fence == fault.fence && count == 1 && submits[0].commandBufferCount == 1
+      && submits[0].pCommandBuffers[0] == fault.commands) {
+    ++fault.hits;
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+  }
+  return fault.next(queue, count, submits, fence);
+}
+
+struct PresentImmediateQueue final : reshade::api::command_queue {
+  vk_test::VulkanContext* context;
+  vk_test::CommandList* list;
+
+  PresentImmediateQueue(vk_test::VulkanContext* context, vk_test::CommandList* list) : context(context), list(list) {}
+  uint64_t get_native() const override { return vk_test::ApiHandle(context->queue); }
+  void get_private_data(const uint8_t guid[16], uint64_t* data) const override { list->get_private_data(guid, data); }
+  void set_private_data(const uint8_t guid[16], uint64_t data) override { list->set_private_data(guid, data); }
+  reshade::api::device* get_device() override { return list->get_device(); }
+  reshade::api::command_queue_type get_type() const override { return reshade::api::command_queue_type::graphics; }
+  reshade::api::command_list* get_immediate_command_list() override { return list; }
+  void wait_idle() const override {
+    vk_test::Require(context->DeviceProc<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context->queue), "Present owner retire");
+  }
+  void flush_immediate_command_list() const override {
+    vk_test::Require(context->DeviceProc<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(context->command_buffer),
+                     "end host Present commands");
+    const VkSubmitInfo submit{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1,
+        .pCommandBuffers = &context->command_buffer};
+    vk_test::Require(addon::vk::HookedNativeSubmit<0>(context->queue, 1, &submit, VK_NULL_HANDLE),
+                     "production native host Present submission");
+    wait_idle();
+  }
+  void begin_debug_event(const char*, const float[4]) override {}
+  void end_debug_event() override {}
+  void insert_debug_marker(const char*, const float[4]) override {}
+  bool wait(reshade::api::fence, uint64_t) override { return false; }
+  bool signal(reshade::api::fence, uint64_t) override { return false; }
+  uint64_t get_timestamp_frequency() const override { return 0; }
+};
+
+void RunPresentGuideReturnFailure(const wchar_t* module_path) {
+  using namespace reshade::api;
+  using namespace renodx::addons::dlss5;
+  namespace backend = temporal_backend;
+  namespace vk = backend::vulkan;
+  using ModuleHandle = std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)>;
+  const ModuleHandle module(LoadLibraryExW(module_path, nullptr,
+      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32), FreeLibrary);
+  Check(module != nullptr, "load fixed production Vulkan guide producer");
+  const auto symbol = [&](const char* name) { return GetProcAddress(module.get(), name); };
+  const vk::EstimatorApi api{
+      .create = reinterpret_cast<backend::CreateDx12Fn>(symbol("NexusTemporalCreateDx12")),
+      .record = reinterpret_cast<backend::RecordDx12Fn>(symbol("NexusTemporalRecordDx12")),
+      .commit = reinterpret_cast<backend::CommitDx12Fn>(symbol("NexusTemporalCommitDx12")),
+      .destroy = reinterpret_cast<backend::DestroyDx12Fn>(symbol("NexusTemporalDestroyDx12")),
+      .create_native_guides = reinterpret_cast<backend::CreateDx12Fn>(symbol("NexusTemporalCreateNativeGuidesDx12")),
+      .record_native_guides = reinterpret_cast<backend::RecordWithMotionSourceDx12Fn>(
+          symbol("NexusTemporalRecordNativeGuidesDx12"))};
+  vk_test::VulkanContext context(true);
+  vk_test::Device device(&context);
+  vk_test::CommandList list(&context, &device);
+  PresentImmediateQueue queue(&context, &list);
+  constexpr VkExtent2D extent{32, 24};  // 32 RG32F texels match the 256-byte D3D12 plane pitch.
+  constexpr size_t color_bytes = extent.width * extent.height * 4;
+  constexpr size_t field_bytes = extent.width * extent.height * 8;
+  using Texture = addon::vk::PresentTexture;
+  Texture source_color(&device, extent, format::r8g8b8a8_unorm, true);
+  Texture imported_motion(&device, extent, format::r16g16_float, false);
+  Texture imported_depth(&device, extent, format::r16_float, false);
+  Buffer field = CreateHostBuffer(context, field_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+  Buffer output = CreateHostBuffer(context, color_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+  auto map = context.DeviceProc<PFN_vkMapMemory>("vkMapMemory");
+  void* field_bytes_cpu = nullptr;
+  void* output_bytes_cpu = nullptr;
+  vk_test::Require(map(context.device, field.memory, 0, field.size, 0, &field_bytes_cpu), "map exact motion plane");
+  vk_test::Require(map(context.device, output.memory, 0, output.size, 0, &output_bytes_cpu), "map final color");
+  std::memset(field_bytes_cpu, 0, field_bytes);  // Stationary but genuinely imported native motion.
+
+  auto owner = std::make_shared<addon::vk::NativeWsiDevice>();
+  owner->dispatch.submit = context.DeviceProc<PFN_vkQueueSubmit>("vkQueueSubmit");
+  addon::vk::native_wsi_queues.emplace(context.queue, owner);
+  RecoveryMock mock{.context = &context, .command_list = &list, .game_output = device.NativeImage(source_color.image)};
+  recovery_mock = &mock;
+  addon::vk::PresentWindow window;
+  window.device = {.instance = context.instance, .physical = context.physical, .device = context.device,
+      .instance_proc = context.InstanceProc<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"),
+      .device_proc = context.InstanceProc<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr"),
+      .game_queue = context.queue, .queue_family = context.queue_family};
+  // No WSI surface is needed: the owned offscreen image has the same shader-readable
+  // layout as a proxy color. The proxy identifier is never passed to a real SDK.
+  window.proxy = &window;
+  window.sdk.destroy = +[](void*) noexcept {};
+  window.extent = extent;
+  window.format = VK_FORMAT_R8G8B8A8_UNORM;
+  window.targets = {.motion = device.NativeImage(imported_motion.image),
+      .motion_view = vk_test::NativeHandle<VkImageView>(imported_motion.view.handle),
+      .depth = device.NativeImage(imported_depth.image),
+      .depth_view = vk_test::NativeHandle<VkImageView>(imported_depth.view.handle), .extent = extent};
+  const auto assets = std::filesystem::path(module_path).parent_path();
+  window.estimator = std::make_unique<vk::Estimator>(window.device, api, context.queue, extent, window.format,
+      backend::Shader{__temporal_guides.data(), __temporal_guides.size()}, assets.c_str(),
+      nullptr, nullptr, backend::AmdAnalysisSettings{}, backend::AnalysisExtent{}, false);
+  addon::hooks_enabled = false;
+  addon::enabled = true;
+  addon::stack_passes = 1;
+  addon::control_mask_enabled = false;
+  addon::look_mode = true;
+  addon::look_accumulation_mode = 1;
+  addon::vk::extension_state = 1;
+  addon::vk::runtime = {.create = CreateRecoveryFeature, .evaluate = EvaluateRecoveryFeature,
+      .release = ReleaseRecoveryFeature, .shutdown = [](VkDevice) { return NVSDK_NGX_Result_Success; },
+      .device = context.device};
+  const stage_plan::Plan plan = stage_plan::Build({.pass_count = 1, .hook_point = addon::kHookPresent});
+  const vk::NativeGuides native{.motion = {.buffer = field.buffer, .format = DXGI_FORMAT_R32G32_FLOAT, .extent = extent,
+      .row_bytes = extent.width * 8, .pixel_bytes = 8}, .motion_to_uv_x = 1.f / extent.width,
+      .motion_to_uv_y = 1.f / extent.height};
+  const auto begin = [&] {
+    Begin(context);
+    addon::vk::guide_submissions.Retire(context.command_buffer);
+    addon::vk::OnResetCommandList(&list);
+  };
+  const auto clear = resource_usage::copy_dest;
+  const auto sampled = resource_usage::shader_resource;
+  const auto copy = resource_usage::copy_source;
+  constexpr float original[4]{.551f, .222f, .101f, .76f};
+  uint64_t frame_id = 0;
+
+  const auto sample_current = [&](float neural_red, bool fail_return) {
+    ++frame_id;
+    mock.present_test_red = neural_red;
+    begin();
+    const auto prior = (frame_id == 1 ? resource_usage::undefined : sampled);
+    list.barrier(1, &source_color.image, &prior, &clear);
+    list.clear_unordered_access_view_float(source_color.view, original, 0, nullptr);
+    list.barrier(1, &source_color.image, &clear, &sampled);
+    SubmitAndWait(context);
+    const auto identity = vk_test::ApiHandle(mock.game_output);
+    window.timeline.Observe({.output = {identity, vk_test::ApiHandle(context.device), 0, 1},
+        .source = {.kind = addon::present_frame_policy::SourceKind::APPLICATION, .source = identity,
+            .generation = 1, .sequence = frame_id, .output_epoch = 1},
+        .time = {.ticks = static_cast<int64_t>(frame_id * 16'666'667), .clock = identity},
+        .region = {0, 0, extent.width, extent.height}});
+    const vk::Source source{.queue = context.queue, .color = mock.game_output,
+        .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .extent = extent, .format = window.format,
+        .source_epoch = 1, .source_sequence = frame_id, .reset = frame_id == 1};
+    const VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    const auto& slot = window.estimator->slots[frame_id % backend::RING_SIZE];
+    PresentGuideFault fault{window.estimator->submit, context.queue, slot.guide_commands, slot.guides_complete};
+    if (fail_return) {
+      guide_return_fault = &fault;
+      window.estimator->submit = RejectGuideReturn;
+    }
+    const auto receipt = window.estimator->Record(source, window.targets, present, true, &native,
+        nullptr, nullptr, {}, nullptr, backend::AmdFlowRefinement::STANDARD, std::nullopt, false, false);
+    window.estimator->submit = fault.next;
+    guide_return_fault = nullptr;
+    std::cout << "return frame=" << frame_id << " source=" << receipt.source_submitted
+              << " D3D12_signal=" << receipt.completion_value << " native=" << receipt.native_motion
+              << " motion_ready=" << receipt.dx12.motion_ready << " imported=" << receipt.guides_submitted << '\n';
+    Check(receipt.source_submitted && receipt.completion_value != 0
+              && (frame_id == 1 || (receipt.native_motion && receipt.dx12.motion_ready)),
+          "current D3D12 native motion completed recording before guide return");
+    if (fail_return) {
+      auto* const producer_fence = window.estimator->guides_ready->dx12.Get();
+      Check(SUCCEEDED(producer_fence->SetEventOnCompletion(receipt.completion_value, window.estimator->event))
+                && WaitForSingleObject(window.estimator->event, 5000) == WAIT_OBJECT_0
+                && producer_fence->GetCompletedValue() >= receipt.completion_value,
+            "D3D12 guide producer really completed, despite the Vulkan rejection");
+      Check(fault.hits == 1 && !receipt.guides_submitted && !receipt.guides.motion_ready
+                && receipt.guides.motion == VK_NULL_HANDLE && receipt.guides.source_sequence == 0,
+            "single real return submission failure exports no readable Vulkan guide");
+      Check(window.estimator->fence_status(context.device, slot.guides_complete) == VK_NOT_READY,
+            "failed guide return never signaled the Vulkan slot fence");
+    } else {
+      Check(receipt.guides_submitted && (frame_id == 1 || receipt.guides.motion_ready) && receipt.guides.source_sequence == frame_id,
+            "success publishes exact Vulkan motion provenance");
+      window.targets = receipt.guides;
+    }
+
+    begin();
+    std::shared_ptr<look::ColorDelivery> delivery;
+    const bool written = addon::vk::RecordPresentNr(&window, &queue, source, receipt.guides, plan,
+        receipt.native_motion, receipt.depth.source, true, false, receipt.motion_source, receipt.amd_analysis,
+        receipt.guides_submitted, &delivery);
+    auto status = look::Status::NONE;
+    if (delivery != nullptr) {
+      status = delivery->statuses[0];
+      // The shim uses the real queue hook/acceptance and completed image,
+      // while no real swapchain consumer exists in this offscreen test.
+      delivery->Resolve(written);
+    }
+    std::cout << "Present wrote=" << written << " history=" << static_cast<int>(status) << '\n';
+    auto& pass = addon::vk::features.at(window.nr_key).look_history[0].state;
+    pass.Poll();
+    if (fail_return) {
+      Check(written && status == look::Status::MISSING && !pass.pending.has_value()
+                && pass.accepted_motion == look::AccumulationMotion::NONE,
+            "failed import preserves the current-color delivery without advancing motion history");
+    }
+    if (!written) return std::pair{status, std::vector<uint8_t>{}};
+    begin();
+    list.barrier(1, &source_color.image, &sampled, &copy);
+    const VkBufferImageCopy region{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .imageExtent = {extent.width, extent.height, 1}};
+    context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(context.command_buffer,
+        mock.game_output, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, output.buffer, 1, &region);
+    list.barrier(1, &source_color.image, &copy, &sampled);
+    const VkMemoryBarrier host{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+    context.DeviceProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(context.command_buffer,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
+    SubmitAndWait(context);
+    const auto* first = static_cast<const uint8_t*>(output_bytes_cpu);
+    return std::pair{status, std::vector<uint8_t>(first, first + color_bytes)};
+  };
+  bool ready = false;
+  for (uint32_t i = 0; i < 6 && !ready; ++i) {
+    const auto& [status, pixels] = sample_current(.604f, false);
+    ready = status == look::Status::NATIVE && !pixels.empty();
+  }
+  Check(ready, "real returned Vulkan guide reads already-accepted history");
+  const auto [positive_status, positive_pixels] = sample_current(.581f, false);
+  Check(positive_status == look::Status::NATIVE && !positive_pixels.empty(), "second live guide return reads history");
+  const auto [failure_status, failed_pixels] = sample_current(.581f, true);
+  addon::look_accumulation_mode = 0;
+  const auto [off_status, current_only_pixels] = sample_current(.581f, false);
+  Check(off_status == look::Status::NONE && failed_pixels == current_only_pixels && failed_pixels.size() == color_bytes,
+        "failed Vulkan guide return is bit-exact current NR color versus accumulation Off");
+  // Mock Feature 18 starts from a different red/alpha, so a game-original fallthrough cannot pass.
+  Check(failed_pixels[0] != static_cast<uint8_t>(original[0] * 255.f + .5f) && !mock.evaluates.empty(),
+        "fallback contains current NR correction rather than game original");
+  std::cout << "PASS Vulkan Present guide-return failure evidence=NATIVE_GPU: one exact guide submit rejected;"
+            << " D3D12 ready, Vulkan fence unsignaled, no Look candidate, " << color_bytes / 4
+            << " bit-identical current NR RGBA pixels; positive history=1\n";
+  queue.wait_idle();
+  context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, output.memory);
+  context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, field.memory);
+  DestroyBuffer(context, &output);
+  DestroyBuffer(context, &field);
+  addon::vk::ForgetCommandList(&list);
+  addon::vk::native_wsi_queues.erase(context.queue);
+}
+
+void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool foveated_monitor = false) {
   using namespace reshade::api;
   using renodx::addons::dlss5::NrDeclineReason;
   using renodx::addons::dlss5::RuntimeLock;
@@ -1033,7 +1339,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix) {
                        context.device, &allocation, &discard_buffer), "allocate discard command buffer");
   constexpr uint32_t width = 16;
   constexpr uint32_t height = 16;
-  constexpr std::array<uint8_t, 4> sdr_color{64, 128, 192, 255};
+  const std::array<uint8_t, 4> sdr_color{64, 128, 192, static_cast<uint8_t>(foveated ? 173 : 255)};
   constexpr std::array<uint16_t, 4> hdr_color{0x3400, 0x3800, 0x3a00, 0x3c00};
   const size_t pixel_size = (hdr_zero_prefix ? sizeof(hdr_color) : sizeof(sdr_color));
   const size_t output_size = width * height * pixel_size;
@@ -1082,22 +1388,38 @@ void RunEvaluateRecovery(bool hdr_zero_prefix) {
                     .game_output = output.ngx.Resource.ImageViewInfo.Image,
                     .readback = readback.buffer, .marker_offset = output_size};
   recovery_mock = &mock;
+  mock.observe_spatial = foveated;
 
   addon::hooks_enabled = false;
   addon::enabled = true;
-  addon::stack_passes = (hdr_zero_prefix ? 2 : 3);
+  addon::stack_passes = (foveated ? 1 : hdr_zero_prefix ? 2 : 3);
   addon::chained_temporal_history = true;
   addon::workset_free_policy = 0;
   addon::control_mask_enabled = false;
   addon::look_mode = false;
-  addon::detail_stability = 1;
+  addon::look_accumulation_mode = 0;
   addon::vk::extension_state = 1;
   addon::vk::runtime = {
       .create = CreateRecoveryFeature, .evaluate = EvaluateRecoveryFeature,
       .release = ReleaseRecoveryFeature, .shutdown = [](VkDevice) { return NVSDK_NGX_Result_Success; },
       .device = context.device};
   renodx::addons::dlss5::bridge::OwnedParameters parameters;
-  const auto source_feature = (hdr_zero_prefix ? addon::kFeatureDlss : addon::kFeatureDlssd);
+  const auto source_feature = (hdr_zero_prefix || foveated ? addon::kFeatureDlss : addon::kFeatureDlssd);
+  if (foveated) {
+    addon::hook_point = addon::kHookUpscaled;
+    addon::nr_follow_input_res = true;
+    addon::look_upsample = renodx::addons::dlss5::look::kUpsampleClassic;
+    addon::edit_reuse_enabled = false;
+    addon::color_strength = 1.f;
+    addon::motion_scale_x_multiplier = 1.f;
+    addon::motion_scale_y_multiplier = 1.f;
+    parameters.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
+                   static_cast<int>(NVSDK_NGX_DLSS_Feature_Flags_MVJittered));
+    parameters.Set(NVSDK_NGX_Parameter_MV_Scale_X, 0.5f);
+    parameters.Set(NVSDK_NGX_Parameter_MV_Scale_Y, 0.75f);
+    parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, 0.25f);
+    parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, -0.125f);
+  }
   if (hdr_zero_prefix) {
     parameters.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, NVSDK_NGX_DLSS_Feature_Flags_IsHDR);
     addon::transfer_strength = 0.f;
@@ -1132,9 +1454,14 @@ void RunEvaluateRecovery(bool hdr_zero_prefix) {
   parameters.Set(NVSDK_NGX_Parameter_MotionVectors, &motion.ngx);
   parameters.Set(NVSDK_NGX_Parameter_Reset, 0);
 
-  const auto begin_frame = [&] {
-    Begin(context);
-    addon::vk::OnResetCommandList(&command_list);
+  const auto begin_frame = [&](bool one_time = false) {
+    if (foveated) {
+      addon::vk::OnResetCommandList(&command_list);
+      Begin(context, one_time ? VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT : 0);
+    } else {
+      Begin(context);
+      addon::vk::OnResetCommandList(&command_list);
+    }
   };
   const auto cleanup = [&] {
     context.command_buffer = discard_buffer;
@@ -1143,6 +1470,11 @@ void RunEvaluateRecovery(bool hdr_zero_prefix) {
     context.command_buffer = submit_buffer;
     begin_frame();
     addon::vk::ForgetCommandList(&command_list);
+    if (foveated) {
+      if (const auto registered_owner = addon::vk::NativeWsiDeviceFor(context.device)) {
+        addon::vk::ReleaseNativeWsiDevice(context.device, registered_owner);
+      }
+    }
     {
       RuntimeLock lock(addon::runtime_mutex);
       addon::vk::ShutdownNr(context.device);
@@ -1161,7 +1493,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix) {
   const float game_clear[] = {
       (hdr_zero_prefix ? 0.25f : sdr_color[0] / 255.f),
       (hdr_zero_prefix ? 0.5f : sdr_color[1] / 255.f),
-      (hdr_zero_prefix ? 0.75f : sdr_color[2] / 255.f), 1.f};
+      (hdr_zero_prefix ? 0.75f : sdr_color[2] / 255.f), sdr_color[3] / 255.f};
   const auto unchanged_output = [&] {
     for (size_t offset = 0; offset < output_size; offset += pixel_size) {
       if (std::memcmp(pixels + offset, expected_pixel, pixel_size) != 0) return false;
@@ -1220,6 +1552,174 @@ void RunEvaluateRecovery(bool hdr_zero_prefix) {
       command_list.barrier(1, &guide->image, &copy_dest, &sampled);
     }
     SubmitAndWait(context);
+
+    if (foveated) {
+      auto queue_owner = std::make_shared<addon::vk::NativeWsiDevice>();
+      queue_owner->dispatch.submit = context.DeviceProc<PFN_vkQueueSubmit>("vkQueueSubmit");
+      const auto get_families = context.InstanceProc<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+          "vkGetPhysicalDeviceQueueFamilyProperties");
+      uint32_t family_count = 0;
+      get_families(context.physical, &family_count, nullptr);
+      std::vector<VkQueueFamilyProperties> families(family_count);
+      get_families(context.physical, &family_count, families.data());
+      queue_owner->dispatch.instance = context.instance;
+      queue_owner->dispatch.physical = context.physical;
+      queue_owner->dispatch.device = context.device;
+      queue_owner->dispatch.instance_proc = context.InstanceProc<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
+      queue_owner->dispatch.device_proc = context.InstanceProc<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
+      queue_owner->dispatch.game_queue = context.queue;
+      queue_owner->dispatch.queue_family = context.queue_family;
+      const std::array queues{VkDeviceQueueCreateInfo{
+          .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = context.queue_family,
+          .queueCount = 1}};
+      queue_owner->borrowed_primary.Capture(families, queues);
+      queue_owner->borrowed_primary.ObservePool(context.command_pool, {.queueFamilyIndex = context.queue_family});
+      queue_owner->borrowed_primary.ObserveAllocation(
+          {.commandPool = context.command_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY}, std::array{submit_buffer});
+      queue_owner->borrowed_primary.ObserveQueue(context.queue_family, 0, 0, context.queue);
+      addon::vk::native_wsi_devices.emplace(context.device, queue_owner);
+      addon::vk::native_wsi_queues.emplace(context.queue, queue_owner);
+      Check(addon::vk::BorrowedPrimaryQueue(context.device, submit_buffer) == context.queue, "own actual Vulkan fixture queue");
+
+      addon::vk::real_barrier = context.DeviceProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+      const auto frame = [&](bool spatial, bool one_time, float jitter_x, bool observe = false) {
+        addon::nr_foveated_enabled = spatial;
+        parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, jitter_x);
+        begin_frame(one_time);
+        // Observe genuine layout transitions; a same-layout barrier cannot prove image aspects.
+        std::array<VkImageMemoryBarrier, 2> barriers{};
+        size_t barrier_index = 0;
+        for (const auto* guide : {&depth, &motion}) {
+          barriers[barrier_index++] = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+              .srcAccessMask = VK_ACCESS_SHADER_READ_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+              .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+              .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+              .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+              .image = guide->ngx.Resource.ImageViewInfo.Image,
+              .subresourceRange = guide->ngx.Resource.ImageViewInfo.SubresourceRange};
+        }
+        addon::vk::HookedBarrier(context.command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, barriers.data());
+        for (auto& barrier : barriers) std::swap(barrier.oldLayout, barrier.newLayout);
+        addon::vk::HookedBarrier(context.command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, barriers.data());
+        record_frame(&command_list, nullptr, true);
+        auto& timing = addon::vk::spatial_monitor;
+        if (observe) {
+          Check(timing.recording != nullptr && timing.pending.valid && timing.recording->latest.load() == 0,
+                "Vulkan F11 fixture recorded a sample before submitting");
+          timing.Poll(addon::SteadyNowNs());
+          Check(!timing.completed.valid, "recording alone did not publish Vulkan F11");
+        }
+        SubmitAndWait(context);
+        // The fixture owns the actual queue and reports only a proven submission.
+        addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+        if (observe) {
+          Check(timing.recording->latest.load() != 0 && !timing.recording->recording_ended.load(),
+                "Vulkan F11 fixture accepted a real submit but did not retire the recording");
+          timing.Poll(addon::SteadyNowNs());
+          Check(!timing.completed.valid, "accepted and GPU-finished submit cannot publish before Vulkan recording retirement");
+          vk_test::Require(addon::vk::HookedResetCommandBuffer(context.command_buffer, 0),
+                           "retire measured Vulkan F11 recording");
+          Check(timing.recording->recording_ended.load(), "actual native Vulkan reset retired the measured recording");
+          timing.Poll(addon::SteadyNowNs());
+          Check(timing.recording == nullptr && timing.completed.valid && !timing.pending.valid,
+                "Vulkan F11 published its completed recording exactly once");
+        }
+      };
+      namespace spatial_layout = renodx::addons::dlss5::foveated_nr;
+      spatial_config_writes.clear();
+      addon::kSetFoveatedCenterX.Commit(32.f);
+      addon::kSetFoveatedCenterY.Commit(62.f);
+      addon::kSetFoveatedTransitionWidth.Commit(8.f);
+      addon::kSetFoveatedOuterDensity.Commit(145.f);
+      const spatial_layout::LayoutSettings expected{.center_x = 32u, .center_y = 62u, .transition = 8u, .outer_density = 145u};
+      const auto compact = addon::FoveatedWorkSize({width, height}, spatial_layout::MakeCenterAxes(expected));
+      const std::vector<std::pair<std::string, std::string>> writes{
+          {"NRFoveatedCenterX", "32"}, {"NRFoveatedCenterY", "62"},
+          {"NRFoveatedTransitionWidth", "8"}, {"NRFoveatedOuterDensity", "145"}};
+      Check(addon::ReadFoveatedLayout() == expected && compact.width == 13u && compact.height == 13u
+                && spatial_config_writes == writes,
+            "the production Vulkan probe uses and persists the offset, transition and peripheral density");
+      const auto verify = [&](bool spatial, int reset) {
+        Check(mock.evaluates.size() == 1 && mock.evaluates[0].reset == reset, "Vulkan model evaluated with expected reset");
+        const auto& recorded = mock.spatial;
+        const auto expected_width = (spatial ? compact.width : width);
+        const auto expected_height = (spatial ? compact.height : height);
+        Check(mock.last_grid.width == expected_width && mock.last_grid.height == expected_height,
+              "Vulkan model received expected physical grid");
+        for (const auto& image : recorded.images) {
+          const auto desc = device.get_resource_desc({vk_test::ApiHandle(image.Image)});
+          Check(image.ImageView != VK_NULL_HANDLE && image.Width == expected_width && image.Height == expected_height
+                    && desc.texture.width == image.Width && desc.texture.height == image.Height,
+                "Vulkan proxy/neural/M/D native views and backing images match the model grid");
+        }
+        Check(recorded.images[0].Format == VK_FORMAT_R16G16B16A16_SFLOAT
+                  && recorded.images[1].Format == VK_FORMAT_R16G16B16A16_SFLOAT
+                  && recorded.images[3].Format == VK_FORMAT_R32_SFLOAT
+                  && recorded.images[2].Format == (spatial ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R32G32_SFLOAT),
+              "Vulkan model received the expected actual Color/Output/M/D formats");
+        Check((recorded.images[2].Image == motion.ngx.Resource.ImageViewInfo.Image) != spatial
+                  && (recorded.images[3].Image == depth.ngx.Resource.ImageViewInfo.Image) != spatial,
+              "Vulkan compact guide bindings are physically distinct from native inputs");
+        Check(recorded.scale_x == (spatial ? 1.f : 0.5f) && recorded.scale_y == (spatial ? 1.f : 0.75f),
+              "Vulkan compact motion uses model pixels while ordinary preserves original scale");
+        if (spatial) {
+          Check(recorded.has_jitter && recorded.jitter_x == 0.f && recorded.jitter_y == 0.f,
+                "Vulkan compact jitter is absorbed into the guides");
+        }
+        for (size_t offset = 0; offset < output_size; offset += pixel_size) {
+          Check(pixels[offset + 3] == sdr_color[3] && pixels[offset] != sdr_color[0],
+                "Vulkan final output contains an actual edit and retains game alpha at every pixel");
+        }
+      };
+      frame(false, true, 0.25f);
+      Check(mock.evaluates.empty() && unchanged_output(), "ordinary Vulkan create does not edit the warmup frame");
+      frame(false, true, -0.25f);
+      verify(false, 1);
+      frame(true, true, 0.25f);
+      Check(mock.evaluates.empty() && unchanged_output(), "compact Vulkan create does not edit the warmup frame");
+      if (foveated_monitor) {
+        addon::monitor_requested = true;
+        frame(true, true, -0.25f, true);
+        verify(true, 1);
+        const auto& completed = addon::vk::spatial_monitor.completed;
+        const auto& pass = completed.passes[0];
+        const auto expected_layout = renodx::addons::dlss5::gpu_timers::SpatialLayout::CENTER;
+        Check(pass.spatial.layout == expected_layout && pass.spatial.global_width == width
+                  && pass.spatial.global_height == height && pass.width == mock.last_grid.width
+                  && pass.height == mock.last_grid.height
+                  && completed.identity.source_generation == feature.ngx.source_generation
+                  && completed.measured_ns >= completed.recorded_ns,
+              "Vulkan F11 exposes the completed compact model grid, unchanged global cap and actual source");
+        const bool timestamps = families.at(context.queue_family).timestampValidBits != 0;
+        if (timestamps) {
+          Check(completed.samples == 1 && completed.total_us > 0 && completed.eval_us <= completed.total_us
+                    && completed.eval_us == pass.eval_us && completed.total_us == pass.total_us,
+                "Vulkan F11 delivers real Evaluate and Total measurements on a timestamp-capable queue");
+        } else {
+          Check(completed.samples == 0 && completed.total_us == 0 && completed.eval_us == 0,
+                "Vulkan F11 retains completion without timings on a timestamp-incapable queue");
+        }
+        std::cout << "Vulkan F11: cap=" << width << 'x' << height << " model=" << pass.width << 'x' << pass.height
+                  << " timestamp_bits=" << families.at(context.queue_family).timestampValidBits
+                  << " eval_us=" << completed.eval_us << " total_us=" << completed.total_us << '\n';
+        cleanup();
+        std::cout << "PASS NATIVE_GPU+MOCK: Vulkan F11 spatial receipt submit=pending reset=confirmed physical-model=yes\n";
+        return;
+      }
+      frame(true, true, -0.25f);
+      verify(true, 1);
+      frame(true, true, 0.25f);
+      verify(true, 0);
+      frame(true, false, -0.25f);
+      Check(mock.evaluates.empty() && unchanged_output(), "replayable recording falls back to ordinary Vulkan create");
+      frame(true, false, 0.25f);
+      verify(false, 1);
+      cleanup();
+      std::cout << "PASS NATIVE_GPU+MOCK: Vulkan After SR Foveated compact-guides=yes alpha-exact=yes steady=yes replay=uniform\n";
+      return;
+    }
 
     auto* const first = mock.Handle(0);
     auto* const failed = mock.Handle(1);
@@ -1487,15 +1987,64 @@ void RunEvaluateRecovery(bool hdr_zero_prefix) {
   std::cout << "PASS NATIVE_GPU+MOCK: Vulkan wrapper configuration facts and inherited Upscaled grid\n";
   std::cout << "PASS NATIVE_GPU+MOCK: Vulkan Evaluate failure recovery and unsubmitted discard\n";
 }
+void CheckBorrowedVulkanQueueContract() {
+  using renodx::addons::dlss5::temporal::vulkan::BorrowedPrimaryQueues;
+  const std::array families{VkQueueFamilyProperties{.queueFlags = VK_QUEUE_COMPUTE_BIT, .queueCount = 2}};
+  const auto queue = vk_test::NativeHandle<VkQueue>(0x7101);
+  const auto other_queue = vk_test::NativeHandle<VkQueue>(0x7102);
+  const auto pool = vk_test::NativeHandle<VkCommandPool>(0x7103);
+  const std::array commands{vk_test::NativeHandle<VkCommandBuffer>(0x7104)};
+  const std::array secondary{vk_test::NativeHandle<VkCommandBuffer>(0x7105)};
+  const VkCommandPoolCreateInfo pool_info{.queueFamilyIndex = 0};
+  VkCommandBufferAllocateInfo allocation{.commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY};
+  for (const uint32_t count : {1u, 2u}) {
+    BorrowedPrimaryQueues queues;
+    const std::array effective_declaration{VkDeviceQueueCreateInfo{.queueFamilyIndex = 0, .queueCount = count}};
+    queues.Capture(families, effective_declaration);
+    queues.ObservePool(pool, pool_info);
+    allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    queues.ObserveAllocation(allocation, commands);
+    allocation.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+    queues.ObserveAllocation(allocation, secondary);
+    queues.ObserveQueue(0, 1, 0, other_queue);
+    Check(queues.Queue(commands[0]) == VK_NULL_HANDLE, "first visible queue was mistaken for the only queue");
+    queues.ObserveQueue(0, 0, 0, queue);
+    Check(queues.Queue(secondary[0]) == VK_NULL_HANDLE, "secondary command buffer admitted as a primary");
+    Check(queues.Queue(commands[0]) == (count == 1 ? queue : VK_NULL_HANDLE),
+          "the actual device queue census was ignored");
+    if (count != 1) continue;
+    addon::vk::GuideSubmissions submissions;
+    auto receipt = std::make_shared<addon::vk::GuideSubmitProof>();
+    receipt->expected = queues.Queue(commands[0]);
+    submissions.Register(commands[0], receipt);
+    submissions.Submitted(other_queue, commands[0]);
+    Check(receipt->latest.load() == 0, "wrong physical queue published a Vulkan recording");
+    submissions.Submitted(queue, commands[0]);
+    Check(receipt->latest.load() != 0, "same physical queue did not publish");
+    queues.ResetPool(pool, [&](VkCommandBuffer buffer) { submissions.Retire(buffer); });
+    Check(receipt->recording_ended.load() && queues.Queue(commands[0]) == queue,
+          "pool reset must end the recording, not free the command buffer");
+    queues.DestroyPool(pool, [&](VkCommandBuffer buffer) { submissions.Retire(buffer); });
+    Check(queues.Queue(commands[0]) == VK_NULL_HANDLE, "destroyed pool remained a Vulkan queue witness");
+  }
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
   try {
     addon::addon_module = GetModuleHandleW(nullptr);
+    CheckBorrowedVulkanQueueContract();
     if (argc == 2 && std::wstring(argv[1]) == L"--evaluate-recovery") {
       RunEvaluateRecovery(false);
     } else if (argc == 2 && std::wstring(argv[1]) == L"--evaluate-recovery-hdr") {
       RunEvaluateRecovery(true);
+    } else if (argc == 2 && std::wstring_view(argv[1]) == L"--foveated-upscaled") {
+      RunEvaluateRecovery(false, true);
+    } else if (argc == 2 && std::wstring_view(argv[1]) == L"--foveated-upscaled-monitor") {
+      RunEvaluateRecovery(false, true, true);
+    } else if (argc == 3 && std::wstring_view(argv[1]) == L"--present-guide-return-failure") {
+      RunPresentGuideReturnFailure(argv[2]);
     } else if (argc > 1 && std::wstring(argv[1]) == L"--native-ngx") {
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
       Check(argc == 3, "--native-ngx requires an existing ProjectIDPath argument");

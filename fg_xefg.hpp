@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -529,6 +530,47 @@ struct PresentHandoff {
   OrdinaryPresentReceipt ordinary_receipt;
 };
 
+struct ReceiverLifetime {
+  enum class Notice { ATTACHING, ATTACHED, UNAVAILABLE };
+
+  // The notice state is guarded by state.mutex. COM release only sets the flag.
+  Notice notice = Notice::ATTACHING;
+  std::atomic_bool released{false};
+
+  bool Released() const noexcept {
+    return notice == Notice::ATTACHED && released.load(std::memory_order_acquire);
+  }
+};
+
+class ReceiverLifetimeNotice final : public IUnknown {
+ public:
+  static inline constexpr GUID PRIVATE_DATA{0xa74cf85e, 0x7b34, 0x42eb, {0xa8, 0x99, 0xb8, 0xe1, 0x27, 0xb4, 0xe3, 0x8b}};
+
+  explicit ReceiverLifetimeNotice(std::shared_ptr<ReceiverLifetime> lifetime) noexcept : lifetime_(std::move(lifetime)) {}
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** output) override {
+    if (output == nullptr) return E_POINTER;
+    *output = nullptr;
+    if (iid != __uuidof(IUnknown)) return E_NOINTERFACE;
+    *output = static_cast<IUnknown*>(this);
+    AddRef();
+    return S_OK;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const auto remaining = --references_;
+    if (remaining == 0) {
+      lifetime_->released.store(true, std::memory_order_release);
+      delete this;
+    }
+    return remaining;
+  }
+
+ private:
+  std::atomic_ulong references_{1};
+  std::shared_ptr<ReceiverLifetime> lifetime_;
+};
+
 struct Context {
   ComPtr<ID3D12CommandQueue> queue;
   ComPtr<ID3D12Device> device;
@@ -536,6 +578,15 @@ struct Context {
   ComPtr<ID3D12Device> proxy_recording_device;
   ComPtr<ID3D12Fence> fence;
   uintptr_t proxy_identity = 0;
+  uintptr_t observed_receiver_identity = 0;
+  HWND observed_receiver_window = nullptr;
+  std::shared_ptr<ReceiverLifetime> observed_receiver_lifetime;
+  bool receiver_waiting_release = false;
+  // A lifecycle change invalidates entered reads. Within one lifecycle only
+  // a verified receiver observation can supersede an older one.
+  uint64_t receiver_lifecycle = 0;
+  uint64_t completed_receiver_read = 0;
+  bool receiver_changing = false;
   abi::Init init{};
   DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   std::map<uint32_t, std::shared_ptr<Frame>> frames;
@@ -676,6 +727,7 @@ struct State {
   std::shared_mutex mutex;
   std::map<void*, std::shared_ptr<Context>> contexts;
   std::vector<std::shared_ptr<Context>> retired_contexts;
+  std::map<uintptr_t, std::weak_ptr<ReceiverLifetime>> receiver_lifetimes;
   uint64_t bridge_declaration = 0;
   std::map<uintptr_t, std::shared_ptr<BridgeSourceSwapchain>> bridge_swapchains;
   uint64_t bridge_source_generation = 0;
@@ -1023,8 +1075,10 @@ inline ComPtr<IUnknown> D3D12SourceDeviceIdentity(IDXGISwapChain* swapchain) {
   return ComPtr<IUnknown>(renodx::utils::directx::NativeIdentity(device.Get()));
 }
 
-inline uint64_t InvalidateBridgeOff(void* handle, const char* reason,
-    bool invalidate_context = false, bool invalidate_proxy = false) {
+enum class ReceiverOperation { INITIALIZE, GET_SWAPCHAIN, DESTROY };
+
+inline uint64_t InvalidateBridgeOff(void* handle, const char* reason, ReceiverOperation operation,
+                                    std::optional<uint64_t>* receiver_read_lifecycle = nullptr) {
   std::unique_lock lock(state.mutex);
   if (const auto it = state.contexts.find(handle); it != state.contexts.end()) {
     auto& context = *it->second;
@@ -1033,19 +1087,36 @@ inline uint64_t InvalidateBridgeOff(void* handle, const char* reason,
     context.bridge_after_observation = {};
     context.bridge_off_reason = reason;
     context.bridge_declaration = ++state.bridge_declaration;
-    if (invalidate_context || invalidate_proxy) {
-      context.ordinary_off_epoch = 0;
-      ClearBridgeSourceObservationsLocked(&context, reason);
-    }
-    if (invalidate_context) {
-      context.bridge_context_ready = false;
-    }
-    if (invalidate_proxy) {
+    context.ordinary_off_epoch = 0;
+    ClearBridgeSourceObservationsLocked(&context, reason);
+    if (operation == ReceiverOperation::GET_SWAPCHAIN) {
       context.bridge_proxy_ready = false;
+      if (receiver_read_lifecycle != nullptr && !context.receiver_changing) {
+        *receiver_read_lifecycle = context.receiver_lifecycle;
+      }
+    } else {
+      context.bridge_context_ready = false;
+      context.receiver_lifecycle = context.bridge_declaration;
+      context.completed_receiver_read = 0;
+      context.receiver_changing = true;
+      if (operation == ReceiverOperation::INITIALIZE) {
+        context.observed_receiver_identity = 0;
+        context.observed_receiver_window = nullptr;
+        context.observed_receiver_lifetime.reset();
+      }
     }
     return context.bridge_declaration;
   }
   return 0;
+}
+
+inline void FinishReceiverChange(void* handle, uint64_t declaration) {
+  if (declaration == 0) return;
+  std::unique_lock lock(state.mutex);
+  if (const auto it = state.contexts.find(handle); it != state.contexts.end()
+      && it->second->receiver_lifecycle == declaration) {
+    it->second->receiver_changing = false;
+  }
 }
 
 inline std::shared_ptr<Frame> GetFrame(Context* context, uint32_t id) {
@@ -1060,7 +1131,7 @@ inline std::shared_ptr<Frame> GetFrame(Context* context, uint32_t id) {
   return frame;
 }
 
-inline void ReleaseFrames(Context* context) {
+inline void ReleaseFrames(Context* context, std::map<uint32_t, std::shared_ptr<Frame>>* released_frames = nullptr) {
   output_framerate::ReleaseXeFGOutput(context->output_identity);
   context->output_identity = {};
   for (const auto& [id, frame] : context->frames) {
@@ -1068,7 +1139,11 @@ inline void ReleaseFrames(Context* context) {
       if (resource.copy != nullptr) resource.copy->unproven = true;
     }
   }
-  context->frames.clear();
+  if (released_frames != nullptr) {
+    released_frames->swap(context->frames);
+  } else {
+    context->frames.clear();
+  }
   context->fresh_id = false;
   context->last_id_known = false;
   context->game_reset_high = false;
@@ -1253,6 +1328,7 @@ inline void Initialize(void* handle, ID3D12CommandQueue* queue, const abi::Init*
   context->bridge_context_ready = BridgeDeviceCaptureReady(
       context->bridge_application_observation, context->bridge_application_device11.Get(), true);
   context->bridge_declaration = ++state.bridge_declaration;
+  context->receiver_lifecycle = context->bridge_declaration;
 #if defined(NR_NEXUS_DEV_CONTROL)
   context->fg_environment_generation = ++state.fg_environment_generation;
 #endif
@@ -2529,6 +2605,8 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
     present.input.motion_scale_y = frame.constants.motion_scale_y;
     present.input.jitter_x = frame.constants.jitter_x;
     present.input.jitter_y = frame.constants.jitter_y;
+    present.input.position_jitter_known = frame.has_constants && std::isfinite(frame.constants.jitter_x)
+        && std::isfinite(frame.constants.jitter_y);
     present.input.frame_time_ms = frame.constants.frame_time_ms;
     present.input.reset = frame.constants.reset != 0;
   }
@@ -3027,7 +3105,7 @@ struct SdkHooks {
     }
 #endif
     if (!stopped.load()) PinRuntimeCallback();
-    InvalidateBridgeOff(handle, "context_initializing", true);
+    const auto declaration = InvalidateBridgeOff(handle, "context_initializing", ReceiverOperation::INITIALIZE);
     const auto status = reinterpret_cast<int32_t (*)(void*, ID3D12CommandQueue*, const abi::Init*)>(modules[Index].real[0])(
         handle, queue, parameters);
     if (status == 0 && modules[Index].complete && !stopped.load()) {
@@ -3042,6 +3120,7 @@ struct SdkHooks {
                    );
       } catch (...) { PublishResult(Result::FAILED); }
     }
+    FinishReceiverChange(handle, declaration);
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
     if (probe_init.owner) {
       fg_output_probe::FinishXefgInit(static_cast<uint32_t>(Index), reinterpret_cast<uintptr_t>(handle), status);
@@ -3070,7 +3149,7 @@ struct SdkHooks {
     }
 #endif
     if (!stopped.load()) PinRuntimeCallback();
-    InvalidateBridgeOff(handle, "context_initializing", true);
+    const auto declaration = InvalidateBridgeOff(handle, "context_initializing", ReceiverOperation::INITIALIZE);
     const auto status = reinterpret_cast<int32_t (*)(void*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
         const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, ID3D12CommandQueue*, IDXGIFactory2*, const abi::Init*)>(modules[Index].real[1])(
         handle, window, description, fullscreen, queue, factory, parameters);
@@ -3086,6 +3165,7 @@ struct SdkHooks {
                    );
       } catch (...) { PublishResult(Result::FAILED); }
     }
+    FinishReceiverChange(handle, declaration);
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
     if (probe_init.owner) {
       fg_output_probe::FinishXefgInit(static_cast<uint32_t>(Index), reinterpret_cast<uintptr_t>(handle), status);
@@ -3097,17 +3177,68 @@ struct SdkHooks {
     return status;
   }
   static int32_t GetSwapchain(void* handle, REFIID iid, void** output) {
-    if (!stopped.load()) PinRuntimeCallback();
-    const auto declaration = InvalidateBridgeOff(handle, "proxy_observation_changed", false, true);
+    const bool pinned = !stopped.load() && PinRuntimeCallback();
+    std::optional<uint64_t> receiver_read_lifecycle;
+    const auto declaration = InvalidateBridgeOff(handle, "proxy_observation_changed", ReceiverOperation::GET_SWAPCHAIN,
+                                                  &receiver_read_lifecycle);
     const auto status = reinterpret_cast<int32_t (*)(void*, REFIID, void**)>(modules[Index].real[2])(handle, iid, output);
     if (status == 0 && output != nullptr && *output != nullptr && !stopped.load()) {
       try {
+        auto* const returned = static_cast<IUnknown*>(*output);
+        const auto identity = Identity(returned);
+        auto* const native_receiver = renodx::utils::directx::NativeIdentity(returned);
+        const auto receiver_identity = reinterpret_cast<uintptr_t>(native_receiver);
+        ComPtr<IDXGISwapChain1> receiver;
+        HWND window = nullptr;
+        if (receiver_identity != 0 && SUCCEEDED(returned->QueryInterface(IID_PPV_ARGS(&receiver))) && receiver != nullptr) {
+          if (FAILED(receiver->GetHwnd(&window))) window = nullptr;
+        }
+        // A successful SDK query alone does not identify a new window receiver.
+        if (window != nullptr) {
+          std::shared_ptr<ReceiverLifetime> attach;
+          {
+            std::unique_lock lock(state.mutex);
+            if (const auto it = state.contexts.find(handle); it != state.contexts.end()
+                && receiver_read_lifecycle && it->second->receiver_lifecycle == *receiver_read_lifecycle
+                && declaration > it->second->completed_receiver_read && !stopped.load()) {
+              auto& context = *it->second;
+              // The SDK receipt still establishes the receiver if its lifetime
+              // notification or Present hook cannot be installed.
+              context.completed_receiver_read = declaration;
+              if (context.observed_receiver_identity != receiver_identity) context.observed_receiver_lifetime.reset();
+              context.observed_receiver_identity = receiver_identity;
+              context.observed_receiver_window = window;
+              if (pinned) {
+                try {
+                  auto& known = state.receiver_lifetimes[receiver_identity];
+                  auto lifetime = known.lock();
+                  if (lifetime == nullptr || lifetime->notice == ReceiverLifetime::Notice::UNAVAILABLE || lifetime->Released()) {
+                    lifetime = std::make_shared<ReceiverLifetime>();
+                    known = lifetime;
+                    attach = lifetime;
+                  }
+                  context.observed_receiver_lifetime = std::move(lifetime);
+                } catch (...) {
+                  // The receiver identity remains valid without a notification.
+                }
+              }
+            }
+          }
+          if (attach != nullptr) {
+            ComPtr<IDXGIObject> owner;
+            ComPtr<IUnknown> notice;
+            notice.Attach(new (std::nothrow) ReceiverLifetimeNotice(attach));
+            const bool installed = notice != nullptr && SUCCEEDED(native_receiver->QueryInterface(IID_PPV_ARGS(&owner)))
+                && owner != nullptr && owner->SetPrivateDataInterface(ReceiverLifetimeNotice::PRIVATE_DATA, notice.Get()) == S_OK;
+            std::unique_lock lock(state.mutex);
+            attach->notice = (installed ? ReceiverLifetime::Notice::ATTACHED : ReceiverLifetime::Notice::UNAVAILABLE);
+          }
+        }
         if (!InstallProxy(static_cast<IUnknown*>(*output), modules[Index].module)) {
           reshade::log::message(reshade::log::level::warning,
               "DLSS5 FG: SDK proxy boundary unavailable; frame remains unserved");
           return status;
         }
-        const auto identity = Identity(static_cast<IUnknown*>(*output));
         ComPtr<IDXGISwapChain3> swapchain;
         ComPtr<ID3D12Resource> backbuffer;
         uint32_t backbuffer_index = UINT32_MAX;
@@ -3673,7 +3804,7 @@ struct SdkHooks {
     const std::lock_guard probe_lifecycle(fg_output_probe::xefg_lifecycle_mutex);
 #endif
     if (!stopped.load()) PinRuntimeCallback();
-    InvalidateBridgeOff(handle, "context_destroying", true);
+    const auto declaration = InvalidateBridgeOff(handle, "context_destroying", ReceiverOperation::DESTROY);
     const auto status = reinterpret_cast<int32_t (*)(void*)>(modules[Index].real[8])(handle);
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
     xefg_present_probe::Observe([&] {
@@ -3683,21 +3814,35 @@ struct SdkHooks {
 #if defined(NR_NEXUS_DEV_CONTROL) && defined(NR_NEXUS_TEST_FG_OUTPUT_PROBE)
     fg_output_probe::DestroyXefg(static_cast<uint32_t>(Index), reinterpret_cast<uintptr_t>(handle), status);
 #endif
-    if (status == 0) {
+    constexpr int32_t pointer_still_in_use = -19;
+    const bool receiver_held = status == pointer_still_in_use;
+    if (status == 0 || receiver_held) {
       std::array<uintptr_t, 2> affected{};
+      std::map<uint32_t, std::shared_ptr<Frame>> released_frames;
       std::unique_lock lock(state.mutex);
-      if (const auto it = state.contexts.find(handle); it != state.contexts.end()) {
-        affected = {it->second->proxy_identity, it->second->application_swapchain_identity};
-        ReleaseFrames(it->second.get());
+      if (const auto it = state.contexts.find(handle); it != state.contexts.end()
+          && declaration != 0 && it->second->receiver_changing && it->second->receiver_lifecycle == declaration) {
+        auto& context = *it->second;
+        const auto& lifetime = context.observed_receiver_lifetime;
+        if (receiver_held && context.observed_receiver_identity != 0
+            && (lifetime == nullptr || lifetime->notice == ReceiverLifetime::Notice::UNAVAILABLE)) {
+          // Without a terminal notice, retain the last verified receiver.
+          context.receiver_changing = false;
+          return status;
+        }
+        context.receiver_waiting_release = receiver_held && lifetime != nullptr && !lifetime->Released();
+        affected = {context.proxy_identity, context.application_swapchain_identity};
+        ReleaseFrames(&context, &released_frames);
         // Keep recordings that can still replay alive; submission owns only
         // tokens, never COM references to their operands.
-        for (auto& surface : it->second->surfaces) surface->unproven |= !submission::ResourceReleasable(surface->texture.Get());
-        it->second->enabled = false;
-        it->second->proxy_identity = 0;
+        for (auto& surface : context.surfaces) surface->unproven |= !submission::ResourceReleasable(surface->texture.Get());
+        context.enabled = false;
+        context.proxy_identity = 0;
         state.retired_contexts.push_back(it->second);
         state.contexts.erase(it);
       }
       lock.unlock();
+      released_frames.clear();
       if (const auto invalidate = invalidate_ordinary_present.load(std::memory_order_acquire); invalidate != nullptr) {
         for (const auto output : affected) {
           if (output != 0) invalidate(output);
@@ -3705,6 +3850,10 @@ struct SdkHooks {
       }
       RefreshOwnership();
       ReconcileNrService();
+    } else {
+      // A failed SDK Destroy does not relinquish the verified receiver. Its
+      // owner can continue presenting B with generation disabled.
+      FinishReceiverChange(handle, declaration);
     }
     return status;
   }
@@ -4738,9 +4887,15 @@ inline void Stop() noexcept {
     temporal_callbacks = std::exchange(internal::state.temporal, {});
     for (const auto& [handle, context] : internal::state.contexts) {
       internal::RevokeBridgeSourceLinkLocked(context.get(), "source_observation_stopped");
+      context->observed_receiver_identity = 0;
+      context->observed_receiver_window = nullptr;
+      context->observed_receiver_lifetime.reset();
+      context->completed_receiver_read = 0;
       output_framerate::ReleaseXeFGOutput(context->output_identity);
       context->output_identity = {};
     }
+    for (const auto& context : internal::state.retired_contexts) context->receiver_waiting_release = false;
+    internal::state.receiver_lifetimes.clear();
     removed_sources.swap(internal::state.bridge_swapchains);
   }
   if (temporal_callbacks.retire != nullptr) {
@@ -4828,6 +4983,31 @@ inline bool OwnsStandaloneImage(HMODULE image) noexcept {
   const auto& owned = internal::standalone_images;
   return image == owned.frame_generation_image || image == owned.latency_image;
 }
+
+// The SDK observation registry covers external images. Standalone XeFG's
+// reserved image never registers its proxy here.
+inline bool HasExternalReceiver(HWND window, IDXGISwapChain1* physical = nullptr) noexcept {
+  if (window == nullptr || internal::stopped.load(std::memory_order_acquire)) return false;
+  uintptr_t identity = 0;
+  if (physical != nullptr) {
+    HWND actual = nullptr;
+    if (FAILED(physical->GetHwnd(&actual)) || actual != window) return false;
+    identity = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(physical));
+  }
+  std::shared_lock lock(internal::state.mutex);
+  if (internal::stopped.load(std::memory_order_acquire)) return false;
+  const auto matches = [&](const internal::Context& context) {
+    const auto receiver = context.observed_receiver_identity;
+    return context.observed_receiver_window == window && receiver != 0
+           && (physical == nullptr || receiver == identity)
+           && (context.observed_receiver_lifetime == nullptr || !context.observed_receiver_lifetime->Released());
+  };
+  return std::ranges::any_of(internal::state.contexts, [&](const auto& entry) { return matches(*entry.second); })
+      || std::ranges::any_of(internal::state.retired_contexts, [&](const auto& context) {
+           return context->receiver_waiting_release && matches(*context);
+         });
+}
+
 inline void Poll(bool force_discovery = true, bool reap_retired = true) {
   if (internal::stopped.load(std::memory_order_acquire)) return;
   if (!internal::sdk_detours_enabled.load(std::memory_order_acquire)) return;
@@ -4838,6 +5018,7 @@ inline void Poll(bool force_discovery = true, bool reap_retired = true) {
     {
       std::unique_lock lock(internal::state.mutex);
       std::erase_if(internal::state.retired_contexts, [&](const auto& context) {
+        if (context->receiver_waiting_release && !context->observed_receiver_lifetime->Released()) return false;
         if (!context->present_colors.empty()) return false;
         for (const auto& surface : context->surfaces) {
           if (!submission::ResourceReleasable(surface->texture.Get())) return false;
@@ -4849,6 +5030,7 @@ inline void Poll(bool force_discovery = true, bool reap_retired = true) {
         expired.push_back(context);
         return true;
       });
+      std::erase_if(internal::state.receiver_lifetimes, [](const auto& entry) { return entry.second.expired(); });
     }
   }
   HMODULE first = nullptr;

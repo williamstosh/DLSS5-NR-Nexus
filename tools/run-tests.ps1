@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx')]
+    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','look-motion-ring','lifecycle','bridge-motion','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -13,8 +13,12 @@ param(
     [string]$PythonExecutable,
     [ValidateSet('Auto','Quick','Full','None')][string]$UiPreview = 'Auto',
     [ValidateSet('Auto','Off','On')][string]$DevControlMode = 'Auto',
-    [ValidateSet('inline-restore-roi','control-mask','control-mask-safety','control-mask-safety-hardware','control-mask-capture','control-mask-native-ngx','control-mask-native-ngx-toggle','control-mask-native-ngx-toggle-rgb','control-mask-native-ngx-cost','control-mask-native-ngx-motion','control-mask-native-ngx-resize','nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter','control-mask-native-ngx-fg','temporal-guides-native','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff','gpu-pass-diagnostics','native-required-menu','native-owner-idle','native-options-resume','native-options-delayed','native-guide-contract','present-guide-models','late-bridge-ownership','core-parameter-family','xefg-present-handoff','xefg-ordinary-receipt-first-signal','adaptive-fg-service','adaptive-inline','adaptive-resource-strategy','adaptive-resource-strategy-native','adaptive-status','output-framerate-registration','output-framerate-sdk','vulkan-recorded-use-contract','native-present-decision','native-mfg-ordering','trace-metadata','stage-chain','stage-resolution','stage-resolution-hardware','same-stage-resolution','same-stage-resolution-hardware','render-stage-resolution','render-stage-resolution-hardware','present-stage-resolution','present-stage-resolution-hardware','native-prefg-resolution','native-prefg-resolution-hardware','native-frame-identity','same-stage-model-pair','same-stage-mixed-pair','source-lifecycle','feature-switch','feature-switch-hardware','f5-mixed','present-chain','present-chain-hardware','present-chain-scrgb','present-chain-hdr10','native-full','native-full-hardware','nr-edit-reuse-contracts','nr-edit-reuse-contracts-public','nr-edit-reuse-render-contracts','nr-edit-reuse-present-contracts','nr-edit-reuse-present-diagnostic','nr-edit-reuse-present-native','nr-edit-reuse-xefg-contracts','nr-edit-reuse-native-contracts','native-frame-source','nr-fg-output-marker','fg-consumer-capture','xefg-present-probe')]
+    [ValidateSet('inline-restore-roi','control-mask','control-mask-safety','control-mask-safety-hardware','control-mask-capture','control-mask-native-ngx','control-mask-native-ngx-toggle','control-mask-native-ngx-toggle-rgb','control-mask-native-ngx-cost','control-mask-native-ngx-motion','control-mask-native-ngx-resize','nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter','control-mask-native-ngx-fg','temporal-guides-native','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff','gpu-pass-diagnostics','native-required-menu','native-owner-idle','native-options-resume','native-options-delayed','native-guide-contract','present-guide-models','late-bridge-ownership','core-parameter-family','xefg-present-handoff','xefg-ordinary-receipt-first-signal','adaptive-fg-service','adaptive-inline','adaptive-resource-strategy','adaptive-resource-strategy-native','adaptive-status','output-framerate-registration','output-framerate-sdk','vulkan-recorded-use-contract','native-present-decision','native-mfg-ordering','trace-metadata','stage-chain','stage-resolution','foveated-stage-resolution','foveated-stage-hdr-relative','foveated-stage-hdr-scrgb','foveated-stage-hdr10','stage-resolution-hardware','same-stage-resolution','same-stage-resolution-hardware','render-stage-resolution','render-stage-resolution-hardware','present-stage-resolution','present-stage-resolution-hardware','native-prefg-resolution','native-prefg-resolution-hardware','native-frame-identity','same-stage-model-pair','same-stage-mixed-pair','source-lifecycle','feature-switch','feature-switch-hardware','f5-mixed','present-chain','present-chain-hardware','present-chain-scrgb','present-chain-hdr10','native-full','native-full-hardware','nr-edit-reuse-contracts','nr-edit-reuse-contracts-public','nr-edit-reuse-render-contracts','look-chain-exit','look-chain-exit-replay','look-chain-replay-capture','nr-edit-reuse-present-contracts','nr-edit-reuse-present-diagnostic','nr-edit-reuse-present-native','nr-edit-reuse-xefg-contracts','nr-edit-reuse-native-contracts','foveated-native-prefg','foveated-xefg-prefg','foveated-xefg-prefg-hdr10','native-frame-source','nr-fg-output-marker','fg-consumer-capture','xefg-present-probe','foveated-nr-native','foveated-nr-roi-native','foveated-nr-budget-native','foveated-nr-budget-paired-native','foveated-nr-global-coexist-native','foveated-nr-host-cost-native','foveated-nr-host-cost-v6-relative-native')]
     [string[]]$NativeCase = @(),
+    [string]$LookChainReplayInput,
+    [string]$LookChainReplayRois,
+    [ValidateSet('Images','Timing')][string]$LookChainReplayMode = 'Images',
+    [ValidateSet('foveated-upscaled','foveated-upscaled-monitor')][string]$VulkanCase,
     [switch]$VulkanNativeNgx,
     [string]$NativeNgxProjectIdPath,
     [string]$NativeNgxSdkLibraryDirectory,
@@ -23,7 +27,7 @@ param(
     [string]$FidelityFxIncludeDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/temporal/fidelityfx-v1.1.4/ffx-api/include'),
     [string]$NativeNgxRuntimePath = $(if ($env:NR_NEXUS_NGX_RUNTIME_DIR) { Join-Path $env:NR_NEXUS_NGX_RUNTIME_DIR 'nvngx_dlssnr.dll' }),
     [string]$NativeNgxSrRuntimePath,
-    [ValidateSet('dlaa','sr','stage-resolution','same-stage-resolution','render-stage-resolution','present-stage-resolution','ordinary-watchdog','ordinary-present-watchdog','ordinary-present-prequeue','edit-reuse-production','adaptive','adaptive-hardware','adaptive-native-ngx','adaptive-native-snippet')][string[]]$BridgeCase = @(),
+    [ValidateSet('dlaa','sr','stage-resolution','same-stage-resolution','render-stage-resolution','present-stage-resolution','ordinary-watchdog','ordinary-present-watchdog','ordinary-present-prequeue','edit-reuse-production','foveated-upscaled','foveated-upscaled-sdr-dual','adaptive','adaptive-hardware','adaptive-native-ngx','adaptive-native-snippet')][string[]]$BridgeCase = @(),
     [switch]$BuildOnly,
     [ValidateSet('Standard','Full','Acceptance')][string]$RetentionMode = $(if ($env:NR_NEXUS_TEST_RETENTION) { $env:NR_NEXUS_TEST_RETENTION } else { 'Standard' }),
     [switch]$SoftwareOnly
@@ -58,6 +62,8 @@ $sources = [ordered]@{
     'control-mask'='control_mask_contract_tests'
     'control-mask-execution'='control_mask_execution_tests'
     'vulkan-control-mask'='vulkan_control_mask_tests'
+    'vulkan-look-accumulation'='vulkan_look_accumulation_tests'
+    'foveated-nr'='foveated_nr_tests'
     'fg-xefg'='fg_xefg_tests'; 'fg-native'='fg_native_tests'
     'look-motion-ring'='look_motion_ring_tests'
     lifecycle='fg_lifecycle_tests'; 'bridge-motion'='d3d11_bridge_motion_tests'
@@ -78,8 +84,10 @@ $sources = [ordered]@{
 }
 $executionPolicySuites = @('edit-reuse-policy','present-frame-policy','capability-policy')
 $dependencyCheckedSuites = $executionPolicySuites + @('adaptive-resolution')
-$macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','temporal-media','temporal-opti-ffx')
-if ($Suite -contains 'all') { $Suite = @($sources.Keys) }
+$macroSuites = @('fg-native','look-motion-ring','bridge-motion','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','temporal-media','temporal-opti-ffx')
+if ($Suite -contains 'all') {
+    $Suite = @($sources.Keys | Where-Object { $_ -ne 'vulkan-look-accumulation' -or $Suite -contains $_ })
+}
 if ($DevControlMode -ne 'Auto') {
     if (-not @($Suite | Where-Object { $_ -in $macroSuites }).Count) {
         throw '-DevControlMode Off/On requires a suite with explicit ordinary/DEV support, including temporal-guides, standalone-camera or standalone-xefg.'
@@ -97,13 +105,30 @@ if ($NativeCase.Count -and $Suite -notcontains 'fg-native') { throw '-NativeCase
 $renderEditCache = $env:NR_NEXUS_TEST_NR_CACHE_ROUTE -ceq 'render' -and $NativeCase -contains 'nr-edit-reuse-cache'
 $presentEditNative = $NativeCase -contains 'nr-edit-reuse-present-native'
 if ($presentEditNative -and $SoftwareOnly) { throw 'Native NGX Present x2 requires a hardware D3D12 device.' }
+$replayLookChain = $NativeCase -contains 'look-chain-exit-replay'
+if ($replayLookChain -and $SoftwareOnly) { throw 'Look chain replay requires real native NR on a hardware D3D12 device.' }
+if ($replayLookChain -and -not $BuildOnly) {
+    if (-not $LookChainReplayInput -or -not (Test-Path -LiteralPath $LookChainReplayInput -PathType Container)) {
+        throw 'Look chain replay requires -LookChainReplayInput pointing to a complete DEV capture directory.'
+    }
+    $LookChainReplayInput = (Resolve-Path -LiteralPath $LookChainReplayInput).Path
+    if ($LookChainReplayMode -eq 'Images') {
+        if (-not $LookChainReplayRois -or -not (Test-Path -LiteralPath $LookChainReplayRois -PathType Leaf) -or -not $PythonExecutable) {
+            throw 'Look chain image replay requires -LookChainReplayRois and -PythonExecutable for reduction before raw cleanup.'
+        }
+        $LookChainReplayRois = (Resolve-Path -LiteralPath $LookChainReplayRois).Path
+    }
+}
 $resourceStrategyNative = $NativeCase -contains 'adaptive-resource-strategy-native'
+$foveatedNrNative = @($NativeCase | Where-Object { $_ -in @('foveated-nr-native','foveated-nr-roi-native','foveated-nr-budget-native','foveated-nr-budget-paired-native','foveated-nr-global-coexist-native','foveated-nr-host-cost-native','foveated-nr-host-cost-v6-relative-native') }).Count -gt 0
+if ($foveatedNrNative -and $SoftwareOnly) { throw 'Foveated NR native comparison needs physical D3D12, not WARP.' }
 if ($resourceStrategyNative -and $SoftwareOnly) { throw 'Native adaptive resource strategy requires a hardware D3D12 device.' }
 if (@($NativeCase | Where-Object {
             $_ -in @('nr-edit-reuse-history','nr-edit-reuse-jitter') -or ($_ -eq 'nr-edit-reuse-cache' -and -not $renderEditCache)
         }).Count -and -not $BuildOnly -and -not $PythonExecutable) {
     throw 'NR edit experiments require -PythonExecutable with NumPy and Pillow for paired analysis before raw cleanup.'
 }
+if ($VulkanCase -and $Suite -notcontains 'vulkan-control-mask') { throw '-VulkanCase requires -Suite vulkan-control-mask (or all).' }
 if ($VulkanNativeNgx -and $Suite -notcontains 'vulkan-control-mask') { throw '-VulkanNativeNgx requires -Suite vulkan-control-mask (or all).' }
 if ($VulkanNativeNgx -and $SoftwareOnly) { throw '-VulkanNativeNgx requires a native Vulkan GPU.' }
 $bridgeNativeNgx = @($BridgeCase | Where-Object { $_ -in @('adaptive-native-ngx','adaptive-native-snippet') }).Count -gt 0
@@ -112,8 +137,8 @@ if ($SoftwareOnly -and @($BridgeCase | Where-Object { $_ -in @('adaptive-hardwar
 }
 $nativeNgxCases = @('control-mask-native-ngx','control-mask-native-ngx-toggle','control-mask-native-ngx-toggle-rgb',
     'control-mask-native-ngx-cost','control-mask-native-ngx-motion','control-mask-native-ngx-resize','control-mask-native-ngx-fg','temporal-guides-native','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff',
-    'nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter','nr-edit-reuse-present-native',
-    'adaptive-resource-strategy-native')
+    'look-chain-exit-replay','nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter','nr-edit-reuse-present-native',
+    'adaptive-resource-strategy-native','foveated-nr-native','foveated-nr-roi-native','foveated-nr-budget-native','foveated-nr-budget-paired-native','foveated-nr-global-coexist-native','foveated-nr-host-cost-native','foveated-nr-host-cost-v6-relative-native')
 $usesNativeNgx = $bridgeNativeNgx -or $VulkanNativeNgx -or (@($NativeCase | Where-Object { $_ -in $nativeNgxCases }).Count -gt 0)
 if (@($Suite | Where-Object { $_ -in @('fg-native','vulkan-control-mask','bridge-motion') }).Count -gt 0 -and ($usesNativeNgx -or $NativeNgxSdkLibraryDirectory)) {
     if (-not $NativeNgxSdkLibraryDirectory -or
@@ -143,8 +168,8 @@ if ($usesNativeNgx) {
     if ($presentEditNative -and (-not $NativeNgxSrRuntimePath -or -not (Test-Path -LiteralPath $NativeNgxSrRuntimePath -PathType Leaf))) {
         throw 'Native NGX Present x2 requires the existing SR Runtime via -NativeNgxSrRuntimePath.'
     }
-    if ($resourceStrategyNative -and (-not $NativeNgxSrRuntimePath -or -not (Test-Path -LiteralPath $NativeNgxSrRuntimePath -PathType Leaf))) {
-        throw 'Native adaptive resource strategy requires the existing SR Runtime via -NativeNgxSrRuntimePath.'
+    if (($resourceStrategyNative -or $foveatedNrNative) -and (-not $NativeNgxSrRuntimePath -or -not (Test-Path -LiteralPath $NativeNgxSrRuntimePath -PathType Leaf))) {
+        throw 'The selected native borrow-Core fixture requires the existing SR Runtime via -NativeNgxSrRuntimePath.'
     }
 }
 if ($BridgeCase -and $Suite -notcontains 'bridge-motion') { throw '-BridgeCase requires -Suite bridge-motion (or all).' }
@@ -157,11 +182,14 @@ if (@($Suite | Where-Object { $_ -in $productionHeaderSuites }).Count -gt 0) {
         [IO.Path]::GetFileName($_) -ieq 'nvsdk_ngx_s.lib'
     } | Select-Object -First 1
     if (-not $productionNgx) { throw 'Use the current Release build project containing the production NGX link input.' }
+}
+$vulkanGpuSuites = @('vulkan-control-mask','vulkan-look-accumulation')
+if (@($Suite | Where-Object { $_ -in $productionHeaderSuites -or $_ -in $vulkanGpuSuites }).Count -gt 0) {
     if (-not $PSBoundParameters.ContainsKey('VulkanIncludeDirectory') -and -not $env:VULKAN_SDK) {
         $VulkanIncludeDirectory = & (Join-Path $PSScriptRoot 'setup-vulkan-headers.ps1')
     }
     if (-not $VulkanIncludeDirectory -or -not (Test-Path -LiteralPath (Join-Path $VulkanIncludeDirectory 'vulkan/vulkan.h'))) {
-        throw '-Suite vulkan-control-mask requires -VulkanIncludeDirectory or VULKAN_SDK.'
+        throw 'Vulkan fixtures require -VulkanIncludeDirectory or VULKAN_SDK.'
     }
     $VulkanIncludeDirectory = [IO.Path]::GetFullPath($VulkanIncludeDirectory)
 }
@@ -236,14 +264,20 @@ foreach ($item in $Suite) {
         $arguments = $common + @('/X', '/Y-', "/I$SourceRoot", "/I$msvcInclude", "/I$ucrtInclude")
         if (-not $explicitMode) { $arguments += '/UNR_NEXUS_DEV_CONTROL' }
     }
-    if ($item -in @('control-mask-execution','vulkan-control-mask')) {
+    if ($item -eq 'control-mask-execution' -or $item -in $vulkanGpuSuites) {
         $arguments += "/I$HostRoot/external/reshade/include"
     }
     $link = $libraries
+    if ($item -eq 'foveated-nr') { $link = @('d3d12.lib','dxgi.lib','d3dcompiler.lib') }
+    if ($item -eq 'vulkan-look-accumulation') {
+        $arguments += "/I$ShaderIncludeDirectory"
+        $link = @('d3d12.lib','dxgi.lib')
+    }
     if ($item -in @('standalone-depth-dx11','host-gui-dx12','temporal-submission')) {
         $link += @('d3dcompiler.lib','user32.lib')
     }
     if ($item -eq 'host-gui-dx12') { $arguments += "/I$ShaderIncludeDirectory" }
+    if ($item -eq 'lastgasp') { $arguments += "/I$HostRoot/external/json/include" }
     if ($item -eq 'standalone-xefg') {
         $intelSdkRoot = if ($NativeXeFgSdkRoot) { $NativeXeFgSdkRoot } else { Join-Path $SourceRoot '.local/temporal/intel-xess-v3.0.2' }
         if (-not (Test-Path -LiteralPath (Join-Path $intelSdkRoot 'inc/xess_fg/xefg_swapchain_d3d12.h'))) {
@@ -296,6 +330,10 @@ foreach ($item in $Suite) {
             }
             $arguments += @('/DNR_NEXUS_TEST_INTEL_SDK', "/I$sdkRoot/inc/xell", "/I$sdkRoot/inc/xess_fg")
         }
+        if ($item -eq 'fg-native' -and $foveatedNrNative) {
+            $arguments += '/DNR_NEXUS_TEST_FOVEATED_NR_NATIVE'
+            $link += 'd3dcompiler.lib'
+        }
         $link += 'mfuuid.lib'
         if ($item -eq 'bridge-motion') { $link += 'd3dcompiler.lib' }
     }
@@ -311,6 +349,15 @@ foreach ($item in $Suite) {
     if ($explicitMode) { $executableHash = (Get-FileHash -LiteralPath $exe).Hash }
     $dependencyFile = Join-Path $directory 'dependencies.json'
     $inputPaths = @((Join-Path $testRoot "$name.cpp"), $PSCommandPath)
+    if ($item -eq 'foveated-nr' -or ($item -eq 'fg-native' -and $foveatedNrNative)) {
+        $inputPaths += @('shaders/foveated_nr_probe.hlsl','shaders/foveated_nr_math.hlsli') | ForEach-Object { Join-Path $SourceRoot $_ }
+    }
+    if ($item -eq 'foveated-nr') {
+        $inputPaths += @('shaders/foveated_nr_guides.cs_5_1.hlsl',
+                        'shaders/foveated_nr_sdr_encode.cs_5_1.hlsl','shaders/foveated_nr_sdr_decode.cs_5_1.hlsl',
+                        'shaders/legacy_encode.cs_5_1.hlsl','shaders/legacy_decode.cs_5_1.hlsl','shaders/legacy_common.hlsli',
+                        'shaders/codec_math.hlsli','shaders/vk_binding.hlsli') | ForEach-Object { Join-Path $SourceRoot $_ }
+    }
     if ($item -eq 'host-gui-dx12' -and $HostGuiShaderDirectory) {
         $HostGuiShaderDirectory = (Resolve-Path -LiteralPath $HostGuiShaderDirectory).Path
         $inputPaths += @('imgui_vs_4_0.cso','imgui_ps_4_0.cso') | ForEach-Object {
@@ -369,9 +416,9 @@ foreach ($item in $Suite) {
         @{path=$_; sha256=(Get-FileHash -LiteralPath $_).Hash}
     })
     $hashes | ConvertTo-Json | Set-Content -LiteralPath "$directory/inputs.json" -Encoding utf8
-    $skipVulkanRun = -not $BuildOnly -and $SoftwareOnly -and $item -eq 'vulkan-control-mask'
+    $skipVulkanRun = -not $BuildOnly -and $SoftwareOnly -and $item -in $vulkanGpuSuites
     if ($skipVulkanRun) {
-        Write-Host 'vulkan-control-mask compiled; execution skipped under -SoftwareOnly because it requires a native Vulkan GPU and loader.'
+        Write-Host "$item compiled; execution skipped under -SoftwareOnly because it requires a native Vulkan GPU and loader."
     }
     if (-not $BuildOnly -and -not $skipVulkanRun) {
         if ($item -eq 'bridge-motion') {
@@ -407,7 +454,7 @@ foreach ($item in $Suite) {
                     Invoke-TestProcess $exe $directory $case $bridgeArguments -TimeoutMilliseconds 90000
                     continue
                 }
-                if ($case -eq 'adaptive') {
+                if ($case -in @('adaptive','foveated-upscaled','foveated-upscaled-sdr-dual')) {
                     Invoke-TestProcess $exe $directory "warp$suffix" (@('--warp') + $bridgeArguments)
                     continue
                 }
@@ -459,9 +506,12 @@ foreach ($item in $Suite) {
                             @{ path=$_; sha256=(Get-FileHash -LiteralPath $_).Hash }
                         } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $directory 'native-ngx-runtime-inputs.json') -Encoding utf8
                         $nativeArgument = "--$case"
-                        if ($case -eq 'present-original-handoff') {
+                        if ($case -in @('foveated-nr-native','foveated-nr-roi-native','foveated-nr-budget-native','foveated-nr-budget-paired-native','foveated-nr-global-coexist-native','foveated-nr-host-cost-native','foveated-nr-host-cost-v6-relative-native')) {
+                            $shaderPath = Join-Path $SourceRoot 'shaders/foveated_nr_probe.hlsl'
+                            Invoke-TestProcess $exe $directory $case @($nativeArgument, ('"' + $NativeNgxProjectIdPath + '"'), ('"' + $shaderPath + '"')) -TimeoutMilliseconds 90000
+                        } elseif ($case -eq 'present-original-handoff') {
                             $variantFailures = [Collections.Generic.List[string]]::new()
-                            foreach ($variant in @('hot','cold','core-live','core-idle','cold-recording-face','cold-native-sdk-tag','cold-unbound-sr-layout')) {
+                            foreach ($variant in @('hot','cold','core-live','core-idle','cold-recording-face','cold-native-sdk-tag','cold-unbound-sr-layout','cold-single-pass-host-face')) {
                                 $name = if ($variant -eq 'hot') { $case } else { "$case-$variant" }
                                 $variantDirectory = Join-Path $directory "$case-variants/$variant"
                                 $variantExe = Join-Path $variantDirectory ([IO.Path]::GetFileName($exe))
@@ -512,6 +562,29 @@ foreach ($item in $Suite) {
                                 }
                             }
                             if ($variantFailures.Count) { throw ($variantFailures -join [Environment]::NewLine) }
+                        } elseif ($case -eq 'look-chain-exit-replay') {
+                            $replayDirectory = Join-Path $directory ("look-chain-replay-" + $LookChainReplayMode.ToLowerInvariant())
+                            if (Test-Path -LiteralPath $replayDirectory) { throw "Replay result already exists: $replayDirectory" }
+                            [void][IO.Directory]::CreateDirectory($replayDirectory)
+                            Invoke-TestProcess $exe $replayDirectory "$case-input" @(
+                                '--look-chain-replay-check', ('"' + $LookChainReplayInput + '"')
+                            ) -TimeoutMilliseconds 30000 -DeferFailureCleanup
+                            $resultDirectory = Join-Path $replayDirectory 'result'
+                            [void][IO.Directory]::CreateDirectory($resultDirectory)
+                            Invoke-TestProcess $exe $replayDirectory $case @(
+                                $nativeArgument, ('"' + $NativeNgxProjectIdPath + '"'),
+                                ('"' + $LookChainReplayInput + '"'), ('"' + $resultDirectory + '"'),
+                                $LookChainReplayMode.ToLowerInvariant()
+                            ) -TimeoutMilliseconds 120000 -DeferFailureCleanup
+                            if ($LookChainReplayMode -eq 'Images') {
+                                $reducer = Join-Path $PSScriptRoot 'offline/look_chain_replay.py'
+                                $quality = Join-Path $replayDirectory 'quality.json'
+                                & $PythonExecutable -B $reducer $LookChainReplayInput $resultDirectory $LookChainReplayRois $quality
+                                if ($LASTEXITCODE -ne 0) { throw 'Look chain image reduction failed; keep the invalid evidence for diagnosis.' }
+                                Get-ChildItem -LiteralPath $resultDirectory -Filter '*.raw' -File | ForEach-Object {
+                                    Register-TestDisposable -Directory $directory -Path $_.FullName -Kind 'look-chain-replay-raw'
+                                }
+                            }
                         } elseif ($case -eq 'nr-edit-reuse-jitter') {
                             try {
                                 Invoke-TestProcess $exe $directory $case @($nativeArgument, $NativeNgxProjectIdPath) -TimeoutMilliseconds 90000 -DeferFailureCleanup
@@ -589,6 +662,13 @@ foreach ($item in $Suite) {
                         if (Test-Path -LiteralPath $runtimeLink) { Remove-TestReadOnlyInputLink -Directory $directory -Path $runtimeLink }
                         if ($srLinked -and (Test-Path -LiteralPath $srRuntimeLink)) { Remove-TestReadOnlyInputLink -Directory $directory -Path $srRuntimeLink }
                     }
+                } elseif ($case -eq 'look-chain-replay-capture') {
+                    Invoke-TestProcess $exe $directory $case @("--$case") -DeferFailureCleanup
+                    Get-ChildItem -LiteralPath $directory -Directory -Filter 'nr-replay-*' | ForEach-Object {
+                        Get-ChildItem -LiteralPath $_.FullName -File -Filter '*.raw' | ForEach-Object {
+                            Register-TestDisposable -Directory $directory -Path $_.FullName -Kind 'look-chain-replay-raw'
+                        }
+                    }
                 } elseif ($case -eq 'fg-consumer-capture') {
                     $consumerPassed = $false
                     try {
@@ -613,9 +693,13 @@ foreach ($item in $Suite) {
             Invoke-TestProcess $exe $directory 'test' @('--cpu')
         } elseif ($item -eq 'temporal-opti-ffx') {
             Invoke-TestProcess $exe $directory 'test' @($providerFixture)
+        } elseif ($item -eq 'foveated-nr') {
+            Invoke-TestProcess $exe $directory 'geometry-warp' @(('"' + (Join-Path $SourceRoot 'shaders/foveated_nr_probe.hlsl') + '"'))
         } elseif ($item -eq 'standalone-depth-dx11') {
             $depthShader = Join-Path $SourceRoot 'shaders/bridge_depth.cs_5_0.hlsl'
             Invoke-TestProcess $exe $directory 'test' @($depthShader, (Join-Path $SourceRoot 'shaders/bridge_motion.cs_5_0.hlsl'))
+        } elseif ($item -eq 'vulkan-control-mask' -and $VulkanCase) {
+            Invoke-TestProcess $exe $directory $VulkanCase @("--$VulkanCase")
         } elseif ($item -eq 'host-gui-dx12' -and $HostGuiShaderDirectory) {
             Invoke-TestProcess $exe $directory 'test' @($HostGuiShaderDirectory)
         } else {
@@ -637,6 +721,7 @@ foreach ($item in $Suite) {
             if ($item -eq 'vulkan-control-mask') {
                 Invoke-TestProcess $exe $directory 'evaluate-recovery' @('--evaluate-recovery')
                 Invoke-TestProcess $exe $directory 'evaluate-recovery-hdr' @('--evaluate-recovery-hdr')
+                Invoke-TestProcess $exe $directory 'foveated-upscaled' @('--foveated-upscaled')
             }
         }
         if ($item -eq 'vulkan-control-mask' -and $VulkanNativeNgx) {
@@ -683,6 +768,12 @@ foreach ($item in $Suite) {
         $result['providerFixture'] = @{ name = [IO.Path]::GetFileName($providerFixture); sha256 = $providerFixtureHash }
     }
     if ($skipVulkanRun) { $result.skip_reason = 'software_only_native_gpu_required' }
+    if ($item -eq 'vulkan-look-accumulation' -and $result.run -eq 'passed') {
+        $receipt = @(Get-Content -LiteralPath (Join-Path $directory 'test.stdout.log') |
+            Where-Object { $_ -cmatch '^PASS vulkan look accumulation evidence=NATIVE_GPU: [1-9][0-9]* fence-proved Vulkan submissions;' })
+        if ($receipt.Count -ne 1) { throw "Missing or ambiguous native Vulkan receipt: $directory/test.stdout.log" }
+        $result.evidence = 'NATIVE_GPU'
+    }
     $result | ConvertTo-Json -Depth 9 | Set-Content -LiteralPath "$directory/result.json" -Encoding utf8
     if (-not $BuildOnly) { Complete-TestOutput $directory }
 }

@@ -86,6 +86,8 @@
 
 #include <include/reshade.hpp>
 
+#include "dev_artifact_scope.hpp"
+
 namespace renodx::addons::dlss5 {
 namespace lastgasp {
 
@@ -857,12 +859,22 @@ inline void Install(HMODULE module, const char* version) {
   std::wstring dir(exe);
   const size_t slash = dir.find_last_of(L"\\/");
   if (slash != std::wstring::npos) dir.resize(slash);
-  crash_log_path = (slash != std::wstring::npos ? dir + L"\\" : L"")
+#if defined(NR_NEXUS_DEV_CONTROL)
+  dev_artifact_scope::Initialize(module);
+  const bool isolated = dev_artifact_scope::requested;
+  if (isolated) {
+    if (dev_artifact_scope::directory.empty()) return;
+    dir = dev_artifact_scope::directory.native();
+  }
+#else
+  constexpr bool isolated = false;
+#endif
+  crash_log_path = (isolated || slash != std::wstring::npos ? dir + L"\\" : L"")
                    + std::wstring(L"RenoDX-DLSS5-crash.log");
   crash_file = CreateFileW(
       crash_log_path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
       OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (crash_file == INVALID_HANDLE_VALUE) {
+  if (crash_file == INVALID_HANDLE_VALUE && !isolated) {
     // The game folder is not writable (rare): same %TEMP% fallback the debug
     // trace uses, per-process so concurrent sessions do not interleave.
     wchar_t temp[MAX_PATH] = L"";

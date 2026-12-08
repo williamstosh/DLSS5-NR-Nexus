@@ -2,11 +2,171 @@
 #pragma once
 
 #include "../temporal/standalone_xefg_dx12.hpp"
+#include "standalone_xefg_handoff_cases.hpp"
 
 namespace standalone_xefg_relay_lifetime_cases {
 namespace backend = renodx::addons::dlss5::temporal_backend;
 namespace sdk = backend::standalone_xefg;
 using backend::PacingOwner;
+
+template <typename Check>
+void RunForwardedProxyLifetime(const Check& check) {
+  namespace handoff = standalone_xefg_handoff_cases;
+  namespace output = backend::standalone_xefg_output;
+  handoff::Fixture fixture;
+  handoff::Fixture::active = &fixture;
+  const DXGI_SWAP_CHAIN_DESC1 description{
+      .Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
+      .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
+      .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+  const auto initialized = fixture.InitializeFixture(description);
+  check(SUCCEEDED(initialized), "initialize the WARP receiver for forwarded proxy data");
+  if (FAILED(initialized)) return;
+
+  const auto timing = std::make_shared<output::Timing>(fixture.application_queue.Get(), nullptr, false);
+  sdk::ComPtr<IDXGISwapChain1> receiver;
+  const auto wrapped = output::SwapChain::Wrap(fixture.proxy.As<IDXGISwapChain4>(), fixture.factory.Get(),
+      fixture.application_queue.Get(), fixture.application_queue.Get(), timing.get(), &receiver);
+  check(wrapped == S_OK, "wrap the retained physical swap chain for receiver-local private data");
+  if (wrapped != S_OK) return;
+
+  const auto released = std::make_shared<std::atomic_bool>(false);
+  sdk::ComPtr<IUnknown> lifetime;
+  lifetime.Attach(new sdk::ProxyLifetime(released));
+  check(receiver->SetPrivateDataInterface(sdk::ProxyLifetime::PRIVATE_DATA, lifetime.Get()) == S_OK
+            && fixture.proxy_lifetime == nullptr,
+        "forwarded SDK lifetime notification belongs to the receiver, not to the physical swap chain");
+  lifetime.Reset();
+  auto external_reference = receiver;
+  receiver.Reset();
+  check(!released->load(), "the receiver notification stays alive with the outstanding proxy reference");
+  external_reference.Reset();
+  check(released->load(), "releasing the old receiver notifies retirement while the physical chain is retained");
+}
+
+template <typename Check>
+void RunRelayGateHandoff(const Check& check) {
+  namespace direct = sdk::sdk_direct;
+  namespace handoff = standalone_xefg_handoff_cases;
+  handoff::Fixture fixture;
+  const DXGI_SWAP_CHAIN_DESC1 description{
+      .Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
+      .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
+      .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD};
+  direct::internal::Gate gate;
+  const bool ready = SUCCEEDED(fixture.InitializeFixture(description))
+      && gate.Initialize(fixture.graphics_device.Get(), fixture.application_queue.Get())
+      && SUCCEEDED(fixture.application_queue->Wait(fixture.block_old.Get(), 1));
+  check(ready, "the relay gate is on a WARP queue with a held GPU tail");
+  if (!ready) return;
+  const auto unblock = [](ID3D12Fence* fence) { fence->Signal(1); };
+  const std::unique_ptr<ID3D12Fence, decltype(unblock)> hold(fixture.block_old.Get(), unblock);
+  const auto ticket = gate.Arm(1, direct::Qpc(), 0, 3, 4, {});
+  check(ticket != 0 && gate.HasOutstandingPass(ticket), "arm an actual gate before testing the handoff boundary");
+  if (ticket == 0) return;
+  check(handoff::Await([&] { return gate.TryOpenForHandoff(); })
+            && gate.CanAdmit() && gate.HasOutstandingPass(ticket),
+        "opening the old gate leaves admission live while its real GPU pass remains unretired");
+  const auto retry_ticket = gate.Arm(1, direct::Qpc(), 0, 3, 4, {});
+  check(retry_ticket > ticket && !gate.Retire(false) && !gate.CanAdmit(),
+        "an uncommitted handoff allows another batch and only retirement seals its admission");
+  check(SUCCEEDED(hold->Signal(1)) && handoff::Await([&] { return gate.Retire(false); }),
+        "background retirement still waits for the actual GPU pass");
+}
+
+template <typename Check>
+void RunDestroyDuringRetirement(const Check& check) {
+  namespace handoff = standalone_xefg_handoff_cases;
+  namespace cases = standalone_xefg_owner_cases;
+  namespace adapter = backend::standalone_xefg_present;
+  struct Fixture : cases::Mock {
+    std::atomic_uint64_t retired{0};
+    std::atomic<HANDLE> completion{nullptr};
+  } fixture;
+  fixture.fence.Set(8, +[](cases::Mock::Com* self) -> UINT64 {
+    return static_cast<Fixture*>(self->mock)->retired.load();
+  });
+  fixture.fence.Set(9, +[](cases::Mock::Com* self, UINT64 value, HANDLE event) -> HRESULT {
+    auto& state = *static_cast<Fixture*>(self->mock);
+    state.completion.store(event);
+    if (state.retired.load() >= value) SetEvent(event);
+    return S_OK;
+  });
+
+  auto owner = std::make_unique<adapter::Owner>();
+  owner->options = {.resolve = &cases::Mock::Resolve, .context = &fixture};
+  if (fixture.Initialize(owner->window.get()) != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+    check(false, "initialize a CPU/mock old SDK window");
+    return;
+  }
+
+  fixture.auto_complete = false;
+  const auto frame = fixture.Frame(1);
+  backend::WindowReceiptDx12 receipt;
+  if (adapter::Prepare(owner.get(), &frame, &receipt) != backend::WindowResult::READY
+      || adapter::Present(owner.get(), 0, 0, &receipt) != S_OK || fixture.signals.empty()) {
+    if (!fixture.signals.empty()) fixture.retired.store(fixture.signals.back());
+    check(false, "submit an old source whose completion fence is still held");
+    return;
+  }
+  const auto last_use = fixture.signals.back();
+  sdk::ComPtr<IDXGISwapChain4> external_proxy = owner->window->SwapChain();
+  struct Retirement {
+    void* retained = nullptr;
+    xefg_swapchain_result_t result = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  } retirement;
+  owner->options.context = &retirement;
+  owner->options.retirement_failure = +[](void* context, xefg_swapchain_result_t result, void* state) noexcept {
+    auto& entry = *static_cast<Retirement*>(state);
+    entry = {context, result};
+  };
+  owner->handoff = std::make_unique<adapter::Handoff>();
+  auto& transition = *owner->handoff;
+  transition.base_active = true;
+  transition.setup.managed_dx11_bridge = true;
+  transition.replacement = std::move(owner->window);
+
+  // Use the actual replacement worker and Window::Drain. The CPU fence
+  // controls completion and the mock proxy independently owns its lifetime.
+  adapter::StartReplacementLocked(*owner, {.interpolations = 2});
+  const bool reached_fence = handoff::Await([&] { return fixture.completion.load() != nullptr; });
+  check(reached_fence && !transition.ready.load(), "the production replacement worker is waiting on the old fence");
+  auto* context = owner.release();
+  std::atomic_bool destroy_returned{false};
+  bool destroyed = false;
+  std::jthread caller([&] {
+    destroyed = adapter::TryDestroy(context);
+    destroy_returned.store(true);
+  });
+  const bool returned_before_fence = handoff::Await([&] { return destroy_returned.load(); }, std::chrono::milliseconds(500));
+  const auto first_result = returned_before_fence ? retirement.result : XEFG_SWAPCHAIN_RESULT_SUCCESS;
+  const auto retained_before_fence = returned_before_fence && retirement.retained == context;
+  bool owner_unlocked = false;
+  if (retained_before_fence) {
+    std::unique_lock lock(context->mutex, std::try_to_lock);
+    owner_unlocked = lock.owns_lock();
+  }
+
+  // Unblock even on the negative control so no fixture thread outlives it.
+  fixture.retired.store(last_use);
+  if (const auto completion = fixture.completion.load(); completion != nullptr) {
+    SetEvent(completion);
+  }
+  caller.join();
+  check(returned_before_fence && !destroyed && retained_before_fence && owner_unlocked
+            && first_result == XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS,
+        "TryDestroy defers a live DX11 replacement without waiting on its old fence or retaining Owner::mutex");
+  if (destroyed) return;
+
+  const bool proxy_pending = transition.ready.load(std::memory_order_acquire)
+      || handoff::Await([&] { return transition.ready.load(std::memory_order_acquire); });
+  check(proxy_pending && transition.result == XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE
+            && fixture.fg_destroys == 1 && fixture.ll_destroys == 0,
+        "after the old fence really completes the worker releases its proxy before the external reference");
+  external_proxy.Reset();
+  check(adapter::TryDestroy(context) && fixture.fg_destroys == 1 && fixture.ll_destroys == 1,
+        "returning the external proxy completes retirement without destroying FG twice");
+}
 
 template <typename Check>
 void Run(const Check& check) {
@@ -103,6 +263,10 @@ void Run(const Check& check) {
   check(legacy.status.interpolation_state == sdk::SettingState::APPLIED
             && legacy.status.applied_interpolations == 1 && calls.count == 3 && calls.requested == 1,
         "the existing 2x context still selects its one interpolation on the shared profile");
+
+  RunDestroyDuringRetirement(check);
+  RunForwardedProxyLifetime(check);
+  RunRelayGateHandoff(check);
 }
 
 }  // namespace standalone_xefg_relay_lifetime_cases

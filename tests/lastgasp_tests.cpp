@@ -4,10 +4,14 @@
  */
 #define RESHADE_ADDON 1
 #include <lastgasp.hpp>
+#include <profile_store.hpp>
 
 #include <malloc.h>
 
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 
@@ -68,6 +72,69 @@ LONGLONG LogSize() {
   LARGE_INTEGER size{};
   Check(GetFileSizeEx(reporter::crash_file, &size) != FALSE, "read isolated crash file size");
   return size.QuadPart;
+}
+
+void TestOutputScope() {
+  namespace fs = std::filesystem;
+  namespace profiles = renodx::addons::dlss5::profiles;
+  const auto run = fs::current_path();
+  const auto isolated = run / L"nr-nexus-dev-isolated-output";
+  const auto fixture_appdata = run / L"fixture-appdata";
+  constexpr auto log_name = L"RenoDX-DLSS5-crash.log";
+  constexpr auto id = "0123456789abcdef0123456789abcdef";
+  const auto module = GetModuleHandleW(nullptr);
+  Check(!fs::exists(isolated) && !fs::exists(run / log_name) && !fs::exists(fixture_appdata),
+        "expected a fresh test output directory");
+  Check(fs::create_directory(fixture_appdata)
+            && SetEnvironmentVariableW(L"LOCALAPPDATA", fixture_appdata.c_str()) != FALSE,
+        "use appdata local to this fixture process");
+  const auto normal_profile = fixture_appdata / NR_NEXUS_NAME / L"Profiles" / id / L"slots.json";
+  fs::path profile;
+  reporter::Install(module, "scope-normal");
+  Check(reporter::crash_file != nullptr && fs::equivalent(reporter::crash_log_path, run / log_name),
+        "normal attach uses the existing executable-adjacent crash log");
+  reporter::Uninstall();
+  Check(profiles::StoragePath(id, &profile) && profile == normal_profile,
+        "normal profile remains in appdata");
+
+  { std::ofstream marker(isolated); Check(marker.good(), "create invalid output opt-in"); }
+  reporter::Install(module, "scope-invalid");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(reporter::crash_file == nullptr && !profiles::StoragePath(id, &profile),
+        "invalid DEV scope cannot fall back to the live log or profile");
+#else
+  Check(reporter::crash_file != nullptr && profiles::StoragePath(id, &profile) && profile == normal_profile,
+        "ordinary build ignores an invalid DEV opt-in");
+#endif
+  reporter::Uninstall();
+  Check(fs::remove(isolated) && fs::create_directory(isolated), "replace fixture with a plain output opt-in");
+  reporter::Install(module, "scope-isolated");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(reporter::crash_file != nullptr && fs::equivalent(reporter::crash_log_path, isolated / log_name),
+        "DEV attachment writes the real crash log only in its isolated directory");
+  Check(profiles::StoragePath(id, &profile) && profile == (isolated / L"Profiles" / id / L"slots.json")
+            && fs::is_directory(profile.parent_path()),
+        "DEV profile creation stays in the same isolated directory");
+#else
+  Check(reporter::crash_file != nullptr && fs::equivalent(reporter::crash_log_path, run / log_name),
+        "ordinary attachment ignores the DEV isolated directory");
+  Check(profiles::StoragePath(id, &profile) && profile == normal_profile && fs::is_empty(isolated),
+        "ordinary profile lookup ignores the DEV isolated directory");
+#endif
+  reporter::Uninstall();
+  const auto contents = [](const auto& path) {
+    std::ifstream file(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(file), {});
+  };
+  Check(contents(run / log_name).find("scope-normal") != std::string::npos,
+        "read back the physical session header");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(contents(isolated / log_name).find("scope-isolated") != std::string::npos
+            && contents(run / log_name).find("scope-isolated") == std::string::npos
+            && contents(run / log_name).find("scope-invalid") == std::string::npos,
+        "neither isolated nor invalid DEV attach wrote the ordinary crash log");
+  std::cout << "DEV isolated crash and profile destinations verified\n";
+#endif
 }
 
 void TestSyntheticOverflow() {
@@ -163,9 +230,10 @@ extern "C" __declspec(dllexport) void ReShadeLogMessage(void*, int, const char*)
 int main(int argc, char** argv) {
   SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
   reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
-  reporter::crash_file = CreateFileW(L"synthetic-crash.log", GENERIC_READ | GENERIC_WRITE,
-      FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
   try {
+    TestOutputScope();
+    reporter::crash_file = CreateFileW(L"synthetic-crash.log", GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     Check(reporter::crash_file != INVALID_HANDLE_VALUE, "open synthetic crash file in test cwd");
     reporter::write_minidump = ObserveDump;
     TestSyntheticOverflow();

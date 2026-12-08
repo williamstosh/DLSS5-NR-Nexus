@@ -37,7 +37,7 @@ enum class OldCallbacks {
   BASE, INTERPOLATION_THEN_ASYNC_BASE, SYNCHRONOUS_FOUR, SATURATE_PACED_RING, STAGED_RETRY, CONFIGURED_GROUP,
   BASE_ACKNOWLEDGEMENT, CONFIRMED_ASYNC_TAIL,
 };
-enum class TailDelivery { SHORT, MISSING, NONBLOCKING, ACTIVE_SWITCH };
+enum class TailDelivery { SHORT, DX11_LATE, MISSING, NONBLOCKING, ACTIVE_SWITCH };
 enum class PendingInterpolation { PRODUCER_FENCE, PHYSICAL_BACKPRESSURE };
 enum class ColdCapacity {
   EXACT, DEVICE_LIMIT, FORMAT_LIMIT, READBACK_LIMIT, SHARED_PROFILE, HOT_PROFILE_RETURN, LEGACY_PROFILE_FIRST,
@@ -120,6 +120,7 @@ struct Fixture : cases::Mock {
   std::atomic_bool old_wait_enqueued{false};
   std::atomic_uint32_t presented{0}, creations{0}, initializations{0}, requested{1};
   sdk::PacingMode requested_pacing = sdk::PacingMode::DRIVER_PREFERRED;
+  bool managed_dx11_bridge = false;
   std::optional<UINT> readback_max_interpolations;
   std::atomic_uint32_t context_creations{0};
   unsigned native_queue_requests = 0;
@@ -661,7 +662,7 @@ struct Fixture : cases::Mock {
           .resize_buffers = {
               .begin = +[](void* owner) noexcept { return adapter::BeginResizeChecked(owner, true); },
               .resize = &adapter::ResizeBuffers,
-          }};
+          }, .managed_dx11_bridge = active->managed_dx11_bridge};
     if (active->unpaced_staged_receiver) {
       // Injecting a mock runtime bypasses NVIDIA detection in adapter::Create.
       // Start at the resulting managed configuration and keep its real frontend routes.
@@ -719,7 +720,7 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
                    OldCallbacks old_callbacks = OldCallbacks::BASE, bool backpressure_old_base = false,
                    PendingInterpolation pending = PendingInterpolation::PRODUCER_FENCE,
                    ColdCapacity cold_capacity = ColdCapacity::EXACT, bool verify_in_place_switch = false,
-                   TailDelivery tail = TailDelivery::SHORT) {
+                   TailDelivery tail = TailDelivery::SHORT, bool managed_dx11_retry = false) {
   unsigned failures = 0;
   const auto check = [&](bool passed, const char* name) {
     std::printf("%s %s\n", passed ? "PASS" : "FAIL", name);
@@ -731,6 +732,10 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
   fixture.simulate_interpolation = simulate_interpolation;
   fixture.injected_status = present_status;
   fixture.old_callbacks = old_callbacks;
+  if (managed_dx11_retry) {
+    fixture.managed_dx11_bridge = true;
+    fixture.requested_pacing = sdk::PacingMode::NEXUS_SOFTWARE;
+  }
   fixture.backpressure_old_base = backpressure_old_base;
   fixture.backpressure_old_interpolation = (pending == PendingInterpolation::PHYSICAL_BACKPRESSURE);
   const bool staged_retry = (old_callbacks == OldCallbacks::STAGED_RETRY);
@@ -891,13 +896,15 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
       std::array<HRESULT, 2> callbacks{E_PENDING, E_PENDING};
       std::atomic_bool ready{false};
       std::jthread deliver;
-      if (tail == TailDelivery::SHORT) {
+      const bool settles = tail == TailDelivery::SHORT || tail == TailDelivery::DX11_LATE;
+      if (settles) {
         deliver = std::jthread([&](std::stop_token stop) {
           ready.store(true);
           while (!fixture.tail_boundary_entered.load()) {
             if (stop.stop_requested()) return;
           }
-          const auto due = std::chrono::steady_clock::now() + std::chrono::microseconds(180);
+          const auto delay = std::chrono::microseconds(tail == TailDelivery::DX11_LATE ? 2200 : 180);
+          const auto due = std::chrono::steady_clock::now() + delay;
           while (std::chrono::steady_clock::now() < due) {}
           callbacks[0] = fixture.AdmitTagged(Output::OLD_INTERPOLATION, interval, source_flags, old_chain);
           callbacks[1] = fixture.AdmitTagged(Output::OLD_SDK_BASE, interval, source_flags, old_chain);
@@ -925,22 +932,25 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
       if (!check(returned_while_held && fixture.tail_boundary_flags == flags,
                  "confirmed tail: the application passes its exact flags and returns while the old producer is held")) return 1;
       const auto preserves_present_arguments = [&](UINT first, UINT count) {
+        const UINT physical_flags = fixture.requested_pacing == sdk::PacingMode::NEXUS_SOFTWARE
+                                        ? source_flags
+                                        : source_flags | DXGI_PRESENT_DO_NOT_WAIT;
         for (UINT index = first; index < first + count; ++index) {
-          if (fixture.physical_arguments[index] != std::pair{interval, source_flags | DXGI_PRESENT_DO_NOT_WAIT}) return false;
+          if (fixture.physical_arguments[index] != std::pair{interval, physical_flags}) return false;
         }
         return true;
       };
-      if (tail == TailDelivery::SHORT) {
+      if (settles) {
         if (!check(result == S_OK && !owner->handoff->base_active && fixture.initializations == 1
                        && callbacks == std::array<HRESULT, 2>{S_OK, S_OK} && !receiver->HasUnsettledOutputRange()
                        && fixture.synchronous_callbacks == 4 && fixture.presented.load() == 1,
-                   "short confirmed tail settles before source 3 enters the same SDK context, without waiting for GPU")) return 1;
+                   "confirmed tail settles before source 3 enters the same SDK context, without waiting for GPU")) return 1;
         check(SUCCEEDED(fixture.block_old->Signal(1)) && received(1 + 2 * outputs) && drain_display(2)
                   && fixture.accepted_app_submissions == 3 && fixture.presented.load() == 1 + 2 * outputs
                   && verify_markers(1, 2, 2, Output::OLD_SDK_BASE, Output::OLD_INTERPOLATION)
                   && verify_markers(4, 2, 3, Output::OLD_SDK_BASE, Output::OLD_INTERPOLATION)
                   && preserves_present_arguments(1, 2 * outputs),
-              "short tail: both complete groups preserve I order and B2/B3 reach the chain exactly once");
+              "confirmed tail: both complete groups preserve I order and B2/B3 reach the chain exactly once");
         return failures == 0 ? 0 : 1;
       }
 
@@ -1392,6 +1402,14 @@ inline int RunCase(bool simulate_interpolation, PresentStatus present_status = P
                        && owner->pending && owner->retry_flags == flags && fixture.presented.load() == 1
                        && frontend->GetCurrentBackBufferIndex() == application_index,
                    "staged retry: the SDK returns WAS after accepting I, leaving the original application source pending")) return 1;
+        if (managed_dx11_retry) {
+          fixture.requested = 2;
+          if (!check(!Fixture::SelectWithFlags(owner, 0) && !owner->handoff->base_active
+                         && owner->handoff->retry_base.image == nullptr,
+                     "managed DX11 retry: mismatched flags leave the pending request with the original writer")) return 1;
+          if (!check(Fixture::SelectWithFlags(owner, flags) && retained_is_pending(),
+                     "managed DX11 retry: SelectBase preserves the original interval, flags and B on writer transfer")) return 1;
+        }
         const auto lookups_before_retry = fixture.physical_buffer_lookups.load();
         if (!check(owner->receipt.first_read_fence != nullptr && Await([&] {
                      return owner->receipt.first_read_fence->GetCompletedValue() >= owner->receipt.first_read_value;
@@ -2262,11 +2280,26 @@ inline int RunNativeFactoryOwnershipCase() {
   if (!check(physical->RefreshDescription(&resized) == S_OK && resized.Width == 40 && resized.Height == 40,
               "refresh the original chain description after retirement and resize")) return 1;
   const int sdk_replacement_writer = 0;
+  ComPtr<ID3D12Fence> hold_host_base;
   if (!check(physical->ChangeWriter(nullptr, base_writer)
-                 && !base_writer->TryHandoffToWriter(&sdk_replacement_writer, *physical, 1)
-                 && physical->CanPresent(base_writer) && base->Present(1, 0) == S_OK
-                 && Await([&] { return fixture.presented.load() == 16 && base_writer->SubmittedSequence() == 1; }),
-             "handoff waits for one host transition B accepted on the original chain")) return 1;
+                 && fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&hold_host_base)) == S_OK
+                 && physical->DisplayQueue()->Wait(hold_host_base.Get(), 1) == S_OK,
+             "hold the display queue for the next host transition B")) return 1;
+  const bool host_queued = base->Present(1, 0) == S_OK;
+  const bool held = !base_writer->TryHandoffToWriter(&sdk_replacement_writer, *physical, 1)
+      && physical->CanPresent(base_writer) && base_writer->SubmittedSequence() == 0;
+  std::atomic_bool waiting_for_host{false};
+  bool host_drained = false;
+  std::thread wait_for_host([&] {
+    waiting_for_host.store(true, std::memory_order_release);
+    host_drained = base_writer->WaitForHostBaseHandoff(1);
+  });
+  const bool waiter_started = Await([&] { return waiting_for_host.load(std::memory_order_acquire); });
+  const auto released = hold_host_base->Signal(1);
+  wait_for_host.join();
+  if (!check(host_queued && held && waiter_started && released == S_OK && host_drained
+                 && fixture.presented.load() == 16 && base_writer->SubmittedSequence() == 1,
+             "handoff finishes the previously admitted host B while the host still owns the original chain")) return 1;
 
   auto wrong_queue_factory = open_factory(true);
   if (!check(open_chain(wrong_queue_factory.Get(), fixture.application_queue.Get(), resized, &competing_chain)
@@ -2868,6 +2901,131 @@ inline int RunDx11CopyOrderCase(CopyOrderPreference preference) {
                "both queues and the owner retire cleanly") ? 0 : 1;
 }
 
+inline bool RunManagedDx11ColdCase(sdk::PacingMode mode) {
+  namespace staged = backend::standalone_xefg_output;
+  Fixture fixture;
+  Fixture::active = &fixture;
+  constexpr DXGI_SWAP_CHAIN_DESC1 description{
+      .Width = 32, .Height = 32, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+      .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
+      .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, .Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+  constexpr uint32_t requested_interpolations = 2;
+  if (FAILED(fixture.InitializeFixture(description))) return false;
+  fixture.runtime->image_state = sdk::compatibility::State::ENABLED;
+  fixture.runtime->compatibility_capacity = 3;
+
+  const backend::CreateWindowDx12 create{
+      .queue = fixture.application_queue.Get(), .factory = fixture.factory.Get(),
+      .window = reinterpret_cast<HWND>(&fixture), .description = &description};
+  struct Initialization {
+    bool attempted_sdk = false;
+    bool sdk_refused = false;
+  } initialization;
+  const adapter::Options options{
+      .context = &initialization,
+      .settings = {.interpolations = requested_interpolations, .pacing_mode = mode},
+      .create_paced_output = &Fixture::CreatePhysical, .pace_output = false,
+      .select_base = &Fixture::Select, .select_base_with_flags = &Fixture::SelectWithFlags,
+      .observe_initialization = +[](const sdk::InitializationCapacity& capacity, xefg_swapchain_result_t result,
+                                   bool, void* context) noexcept {
+        auto& state = *static_cast<Initialization*>(context);
+        if (capacity.sdk_direct) {
+          state.attempted_sdk = true;
+          state.sdk_refused = result == XEFG_SWAPCHAIN_RESULT_ERROR_UNSUPPORTED;
+        }
+      },
+      .managed_dx11_bridge = true};
+  ComPtr<IDXGISwapChain4> frontend;
+  void* context = nullptr;
+  if (adapter::Create(&create, options, &context, &frontend, nullptr, nullptr, fixture.runtime)
+      != backend::WindowResult::READY) return false;
+  ComPtr<ID3D12Fence> base_ready, guides_ready;
+  const auto release = [&](void* value) {
+    // Release the input gates before owner destruction drains ingress.
+    if (base_ready != nullptr) {
+      base_ready->Signal(1);
+    }
+    if (guides_ready != nullptr) {
+      guides_ready->Signal(1);
+    }
+    fixture.block_old->Signal(1);
+    frontend.Reset();
+    adapter::TryDestroy(value);
+  };
+  const std::unique_ptr<void, decltype(release)> owner_scope(context, release);
+  auto& owner = *static_cast<adapter::Owner*>(context);
+  if (owner.handoff == nullptr) return false;
+  const auto& output = owner.handoff->setup.retained_output;
+  if (fixture.creations != 1 || output == nullptr || !owner.handoff->setup.managed_dx11_bridge
+      || fixture.application_queue == fixture.generation_queue || fixture.application_queue == fixture.display_queue
+      || fixture.generation_queue == fixture.display_queue || output->DisplayQueue() != fixture.display_queue.Get()
+      || owner.handoff->setup.bridge_copy_order != nullptr) return false;
+
+  const auto settings = adapter::QueryDiagnostics(context).settings;
+  if (mode == sdk::PacingMode::INTEL_SDK) {
+    // A mock without the verified SDK image cannot attach the Intel relay.
+    // Its refusal must leave the request intact and a real legacy receiver eligible.
+    if (!initialization.attempted_sdk || !initialization.sdk_refused
+        || fixture.initialized_interpolations != std::vector{1u}
+        || settings.requested.interpolations != requested_interpolations || settings.applied_interpolations != 1
+        || settings.interpolation_state != sdk::SettingState::SDK_REJECTED) return false;
+    if (!adapter::SelectBase(context, {.interpolations = requested_interpolations,
+                                      .pacing_mode = sdk::PacingMode::NEXUS_SOFTWARE})) return false;
+    // Inject the relay's transferred receipt for a B which reached DXGI
+    // before the application got WAS_STILL_DRAWING.
+    auto& retry = owner.handoff->retry_base;
+    retry = {.image = fixture.backbuffers.back(), .source_sequence = 7,
+             .physical_acceptance = std::make_shared<std::atomic_bool>(true),
+             .interval = 1, .flags = DXGI_PRESENT_DO_NOT_WAIT};
+    owner.pending = true;
+    owner.retry_flags = retry.flags;
+    owner.retry_interval = retry.interval;
+    owner.receipt.source_epoch = 1;
+    owner.receipt.source_sequence = retry.source_sequence;
+    backend::WindowReceiptDx12 receipt;
+    return adapter::Present(context, 1, DXGI_PRESENT_DO_NOT_WAIT, &receipt) == S_OK
+        && owner.status.accepted_app_presents == 1 && owner.status.last_source_sequence == 7
+        && receipt.source_sequence == 7 && fixture.presented == 0 && retry.image == nullptr;
+  }
+  if (initialization.attempted_sdk || settings.applied_interpolations != requested_interpolations
+      || !owner.window->UsesNexusSoftwareOutput() || FAILED(fixture.generation_queue->Wait(fixture.block_old.Get(), 1))) {
+    return false;
+  }
+  if (FAILED(fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&base_ready)))
+      || FAILED(fixture.graphics_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&guides_ready)))) return false;
+
+  const sdk::Frame frame{
+      .base = {.texture = fixture.backbuffers.back().Get(), .state = D3D12_RESOURCE_STATE_PRESENT},
+      .motion = {.texture = fixture.motion_texture.Get()},
+      .depth = {.texture = fixture.depth_texture.Get()},
+      .producer_fence = base_ready.Get(), .producer_value = 1,
+      .source_epoch = 1, .source_sequence = 1, .color_version = 1, .present_id = 1,
+      .camera_valid = false, .enabled = true, .do_not_wait = true,
+      .guides_fence = guides_ready.Get(), .guides_value = 1};
+  sdk::Receipt receipt;
+  if (owner.window->Prepare(frame, &receipt) != XEFG_SWAPCHAIN_RESULT_SUCCESS
+      || !receipt.color_read_submitted || receipt.first_read_fence == nullptr || receipt.first_read_value == 0
+      || receipt.first_read_fence == base_ready.Get() || receipt.first_read_fence == guides_ready.Get()
+      || receipt.interpolation_enabled || receipt.resources_tagged) {
+    std::puts("FAIL managed DX11 camera-invalid source must submit a B-only ingress read");
+    return false;
+  }
+  const auto base_read_retired = [&] {
+    const auto completed = receipt.first_read_fence->GetCompletedValue();
+    return completed != UINT64_MAX && completed >= receipt.first_read_value;
+  };
+  if (Await(base_read_retired, std::chrono::milliseconds(75))) {
+    std::puts("FAIL managed DX11 camera-invalid B read retired before its producer");
+    return false;
+  }
+  if (FAILED(base_ready->Signal(1))) return false;
+  if (!Await(base_read_retired)) {
+    std::puts("FAIL managed DX11 camera-invalid B first read did not retire with M/D held");
+    return false;
+  }
+  return guides_ready->GetCompletedValue() == 0 && fixture.block_old->GetCompletedValue() == 0;
+}
+
 inline int Run() {
   const int gate_retirement = RunFirstGateRetirementCase();
   const int native_admission = RunNativeInitializationAdmissionCase();
@@ -2884,6 +3042,9 @@ inline int Run() {
   const int confirmation_capacity = RunCase(true, PresentStatus::NORMAL, OldCallbacks::SYNCHRONOUS_FOUR);
   const int snapshot_saturation = RunCase(true, PresentStatus::NORMAL, OldCallbacks::SATURATE_PACED_RING);
   const int staged_retry = RunCase(true, PresentStatus::NORMAL, OldCallbacks::STAGED_RETRY);
+  const int managed_dx11_retry = RunCase(true, PresentStatus::NORMAL, OldCallbacks::STAGED_RETRY, false,
+                                        PendingInterpolation::PRODUCER_FENCE, ColdCapacity::EXACT, false,
+                                        TailDelivery::SHORT, true);
   const int base_acknowledgement = RunCase(true, PresentStatus::NORMAL, OldCallbacks::BASE_ACKNOWLEDGEMENT);
   const int hot_multiplier = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP);
   const int in_place_multiplier = RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIGURED_GROUP, false,
@@ -2896,9 +3057,11 @@ inline int Run() {
                                            PendingInterpolation::PRODUCER_FENCE, ColdCapacity::LEGACY_PROFILE_FIRST);
   const auto confirmed_tail = [](TailDelivery tail) {
     return RunCase(true, PresentStatus::NORMAL, OldCallbacks::CONFIRMED_ASYNC_TAIL, false,
-                   PendingInterpolation::PRODUCER_FENCE, ColdCapacity::EXACT, false, tail) == 0;
+                   PendingInterpolation::PRODUCER_FENCE, ColdCapacity::EXACT, false, tail,
+                   tail == TailDelivery::DX11_LATE) == 0;
   };
   const bool short_tail = confirmed_tail(TailDelivery::SHORT);
+  const bool dx11_late_tail = confirmed_tail(TailDelivery::DX11_LATE);
   const bool missing_tail = confirmed_tail(TailDelivery::MISSING);
   const bool nonblocking_tail = confirmed_tail(TailDelivery::NONBLOCKING);
   const bool active_switch_with_tail = confirmed_tail(TailDelivery::ACTIVE_SWITCH);
@@ -2919,6 +3082,10 @@ inline int Run() {
   const bool dx11_copy_order = RunDx11CopyOrderCase(CopyOrderPreference::OFF) == 0
       && RunDx11CopyOrderCase(CopyOrderPreference::UNCLAIMED) == 0
       && RunDx11CopyOrderCase(CopyOrderPreference::ON) == 0;
+  const bool managed_dx11 = RunManagedDx11ColdCase(sdk::PacingMode::INTEL_SDK)
+      && RunManagedDx11ColdCase(sdk::PacingMode::NEXUS_SOFTWARE);
+  std::printf("%s managed DX11 cold refusal, Bridge ingress and already accepted B retry evidence=WARP+MOCK\n",
+              managed_dx11 ? "PASS" : "FAIL");
   if (dx11_copy_order) {
     std::puts("PASS DX11 XeFG copy ordering Off, unclaimed, and On evidence=WARP+MOCK");
   }
@@ -2980,11 +3147,12 @@ inline int Run() {
   }
   return (gate_retirement == 0 && native_admission == 0 && native_factory == 0
           && capacity == 0 && pending_interpolation == 0 && physical_backpressure == 0
-          && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0 && legacy_pair == 0
+          && unresolved_status && confirmation_capacity == 0 && snapshot_saturation == 0 && staged_retry == 0
+          && managed_dx11_retry == 0 && legacy_pair == 0
           && snapshot_saturation_6x == 0 && hot_multiplier == 0 && base_acknowledgement == 0 && paced_3x == 0 && paced_4x == 0
           && in_place_multiplier == 0 && shared_cold_capacity == 0 && hot_profile_return == 0 && legacy_profile_first == 0
           && snapshot_deadline == 0
-          && early_guides == 0 && dx11_copy_order && cold_capacity
-          && short_tail && missing_tail && nonblocking_tail && active_switch_with_tail ? 0 : 1);
+          && early_guides == 0 && dx11_copy_order && managed_dx11 && cold_capacity
+          && short_tail && dx11_late_tail && missing_tail && nonblocking_tail && active_switch_with_tail ? 0 : 1);
 }
 }  // namespace standalone_xefg_handoff_cases

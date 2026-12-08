@@ -25,10 +25,13 @@ inline bool NativeParameterBorrowsResource(const ID3D12Resource* resource) {
 
 namespace fg_service {
 
+inline constexpr size_t kInitialServiceSlots = 3;
+
 struct Slot {
   present_frame_policy::Frame base_frame;
   present_frame_policy::GroupResult base_frame_group;
   AdaptiveDelivery adaptive_delivery;
+  std::array<std::shared_ptr<look::ColorDelivery>, 2> look_deliveries;
   std::pair<uint64_t, uint64_t> adaptive_recording{};
   ID3D12CommandAllocator* allocator = nullptr;
   ID3D12GraphicsCommandList* list = nullptr;
@@ -69,16 +72,27 @@ struct NativeWorkerMonitorColor {
   const void* marker = nullptr;
 };
 
+struct XefgMonitorColor {
+  MonitorDelivery delivery;
+  uint64_t fence_value = 0;
+};
+
 struct Stream {
   present_frame_policy::Clock base_frame_clock;
   MonitorDelivery monitor_delivery;
   MonitorDelivery pending_monitor_delivery;
+  uint64_t pending_monitor_fence_value = 0;
+  // One completed colour plus the private queue's possible outstanding writes.
+  // A finished GPU slot can be reset before the monitor observes its receipt.
+  std::array<XefgMonitorColor, kInitialServiceSlots + 1> xefg_monitor_colors;
+  size_t xefg_monitor_next = 0;
   // The previous accepted colour remains readable while the next recording is in flight.
   std::array<NativeWorkerMonitorColor, 3> native_worker_monitor_colors;
   uint32_t native_worker_monitor_next = 0;
   std::shared_ptr<adaptive_resolution::Session> adaptive_session;
   adaptive_resolution::Frame adaptive_frame;
   AdaptiveDelivery pending_xefg_delivery;
+  std::array<std::shared_ptr<look::ColorDelivery>, 2> pending_xefg_look;
   output_framerate::OutputIdentity xefg_delivery_output;
   bool awaiting_xefg_delivery = false;
   output_framerate::OutputIdentity warm_color_owner;
@@ -136,7 +150,7 @@ struct Stream {
   // Native inputs live as long as the game's replayable list generations,
   // which need not fit the private XeFG queue's three-slot ring. Appending
   // must preserve cached MFG slot addresses.
-  std::deque<Slot> slots{3};
+  std::deque<Slot> slots{kInitialServiceSlots};
   Slot* cached = nullptr;
   ID3D12Resource* source_backbuffer = nullptr;  // identities only
   ID3D12Resource* source_hudless = nullptr;
@@ -254,10 +268,12 @@ inline bool PrepareCapture(ID3D12GraphicsCommandList* list) noexcept {
 // history. Rebuild the feature and workset, including their GPU state ledger.
 inline void Invalidate(Stream* stream) {
   SetNativeInputObservation(stream, NativeInputObservation::NONE);
+  stream->xefg_monitor_colors = {};
   stream->native_worker_monitor_colors = {};
   stream->base_frame_clock.complete = false;
   stream->adaptive_role_unavailable = false;
   stream->native_edit_history = false;
+  if (stream->cached != nullptr) stream->cached->look_deliveries = {};
   stream->cached = nullptr;
   stream->native_pair_producer_marker = nullptr;
   stream->native_pair_recording_status.reset();
@@ -329,6 +345,7 @@ inline void CloseServiceRecordings(Stream* stream) {
     }
   }
   stream->service_stopped = true;
+  stream->xefg_monitor_colors = {};
   stream->base_frame_clock.complete = false;
 }
 
@@ -640,6 +657,7 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
   *output_ready = false;
   *recordings = {};
   slot->adaptive_delivery = {};
+  slot->look_deliveries = {};
   slot->adaptive_recording = {};
   slot->color_inputs_prepared = false;
   slot->pipeline_pending = false;
@@ -1147,6 +1165,28 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
     role.parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, warm_neutral ? 0.f : input.jitter_y);
     PresentTarget target = base;
     target.base_frame = base_frame;
+    target.guide_mode = guide_mode;
+    target.look_native_motion = use_app_motion && !warm_neutral && input.motion == motion;
+    const bool spatial_single_color = nr_foveated_enabled.load(std::memory_order_relaxed)
+        && i == 0 && !has_hudless && !coupled_ui && input.ui == nullptr
+        && !input.ui_composition && real_depth && target.look_native_motion
+        && input.position_jitter_known
+        && (target.hdr_mode == 0 || (target.hdr_mode == 2 && target.hdr_curve == 1u))
+        && present_frame_policy::Known(base_frame) && base_frame.pass_count == 1 && base_frame.roles == 1;
+    if (!spatial_single_color) {
+      target.spatial_frame = {};
+    } else if (!stream->native && service_scope != nullptr && input.output && !warm_neutral
+               && std::isfinite(input.jitter_x) && std::isfinite(input.jitter_y)) {
+      target.spatial_frame = base_frame;
+      target.spatial_frame.output_epoch = input.output.generation;
+    }
+    if (target.look_native_motion) {
+      target.temporal_native_jitter_uv = (input.position_jitter_known
+          ? std::optional{std::array{input.jitter_x / static_cast<float>(input.guide_width),
+                                   input.jitter_y / static_cast<float>(input.guide_height)}}
+          : std::nullopt);
+      target.look_native_jitter_unknown = !input.position_jitter_known;
+    }
     target.synthetic_depth_inverted = synthetic_depth_inverted;
     if (native_depth_plane) {
       target.depth_matches_color = false;
@@ -1239,11 +1279,24 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
                                    work_width, work_height, present_group.begin);
         const auto& state = feature->second;
         const auto& model = state.slots[0];
-        return state.input_width == work_width && state.input_height == work_height
+        const auto physical = (model.spatial_model
+            ? FoveatedWorkSize({.width = work_width, .height = work_height},
+                  foveated_nr::MakeCenterAxes(ReadFoveatedLayout()))
+            : adaptive_resolution::Sizes::value_type{.width = work_width, .height = work_height});
+        const auto physical_flags = (model.spatial_model
+            ? NrCreateFlags(contract.create_flags & ~(NVSDK_NGX_DLSS_Feature_Flags_MVJittered
+                | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes), target.hdr_mode != 0) : flags);
+        const bool current_spatial = !model.spatial_model || (nr_foveated_enabled.load(std::memory_order_relaxed)
+            && present_frame_policy::Known(target.spatial_frame) && !control_mask_enabled.load()
+            && !look_mode.load() && look_upsample.load() == look::kUpsampleClassic && !edit_reuse_enabled.load());
+        return current_spatial && state.input_width == work_width && state.input_height == work_height
             && state.output_width == input.color_width && state.output_height == input.color_height
             && model.handle != nullptr && model.preparation_recording == nullptr
             && model.configuration_generation == configuration && model.nr_hdr_mode == target.hdr_mode
-            && model.nr_create_flags == flags;
+            && model.nr_create_flags == physical_flags
+            && (!model.spatial_model || (model.create_input_width == physical.width
+                && model.create_input_height == physical.height && model.create_output_width == physical.width
+                && model.create_output_height == physical.height));
       };
       if (!unchanged()) {
         fg::xefg::PresentSubmissionFact preparation_fact{.reason = "model_preparation_slot_busy"};
@@ -1652,6 +1705,11 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
   *output_ready = true;
   slot->base_frame = base_frame;
   slot->base_frame_group = group_result;
+  if (group_result.complete) {
+    for (uint32_t i = 0; i < recordings->size(); ++i) {
+      if ((model_roles & (1u << i)) != 0) slot->look_deliveries[i] = (*recordings)[i].look_delivery;
+    }
+  }
   return fg::Result::PREPARED;
 }
 
@@ -1690,11 +1748,29 @@ inline void OnXeFGPresentDelivery(const fg::FrameInput& input, bool succeeded) n
     }
     const auto delivery = std::exchange(stream.pending_xefg_delivery, {});
     auto monitor_delivery = std::exchange(stream.pending_monitor_delivery, {});
-    if (succeeded && monitor_delivery.output == input.output && stream.base_frame_clock.complete
+    const auto monitor_fence_value = std::exchange(stream.pending_monitor_fence_value, 0);
+    for (const auto& claim : std::exchange(stream.pending_xefg_look, {})) {
+      if (claim != nullptr) claim->Resolve(succeeded && monitor_fence_value != 0
+          && monitor_delivery.output == input.output && stream.base_frame_clock.complete);
+    }
+    if (succeeded && monitor_fence_value != 0 && monitor_delivery.output == input.output && stream.base_frame_clock.complete
         && monitor_delivery.frame.sequence == input.application_frame) {
+      const auto& prior = stream.monitor_delivery;
+      if (prior.output != monitor_delivery.output || prior.configuration != monitor_delivery.configuration
+          || prior.reset_epoch != monitor_delivery.reset_epoch
+          || !present_frame_policy::SameSource(prior.frame, monitor_delivery.frame)
+          || prior.frame.sequence + 1 != input.application_frame) {
+        // A clean refusal never called us. The next accepted source must not
+        // resurrect colour from before that real gap while its fence is pending.
+        stream.monitor_delivery = {};
+        stream.xefg_monitor_colors = {};
+      }
       AcceptMonitorDelivery(&stream.monitor_delivery, monitor_delivery, SteadyNowNs());
+      stream.xefg_monitor_colors[stream.xefg_monitor_next] = {stream.monitor_delivery, monitor_fence_value};
+      stream.xefg_monitor_next = (stream.xefg_monitor_next + 1) % stream.xefg_monitor_colors.size();
     } else {
       stream.monitor_delivery = {};
+      stream.xefg_monitor_colors = {};
     }
     ResolveAdaptiveDelivery(delivery, succeeded);
     if (succeeded) {
@@ -1781,7 +1857,7 @@ inline fg::Result Service(const fg::FrameInput& input) noexcept {
           reinterpret_cast<uintptr_t>(backbuffer_identity));
     }
     const bool managed_color = physical_owner && fg::xefg::ServiceWriteCurrent(input);
-    const bool shared_color_configured = managed_color && WarmPresentColorConfigured();
+
     const auto ordinary = present_streams.find(reinterpret_cast<const void*>(physical_owner.swapchain));
     if (device == nullptr && managed_color && ordinary != present_streams.end()) {
       auto& proof = ordinary->second.ordinary_recording_face;
@@ -1800,6 +1876,9 @@ inline fg::Result Service(const fg::FrameInput& input) noexcept {
         proof = {};
       }
     }
+    auto* native_swapchain = input.swapchain;
+    const bool known_proxy_output = device == nullptr && renodx::utils::directx::NativeFromReShadeProxy(&native_swapchain);
+    const bool needs_recording_face = managed_color || known_proxy_output;
     Microsoft::WRL::ComPtr<ID3D12Device> host_face;
     if (device == nullptr && input.queue != queue) {
       if (FAILED(input.queue->GetDevice(IID_PPV_ARGS(&host_face)))) {
@@ -1807,40 +1886,40 @@ inline fg::Result Service(const fg::FrameInput& input) noexcept {
         return fg::Result::NOT_SERVED;
       }
       auto* native_face = host_face.Get();
-      if (!shared_color_configured || renodx::utils::directx::NativeFromReShadeProxy(&native_face)) {
+      if (!needs_recording_face || renodx::utils::directx::NativeFromReShadeProxy(&native_face)) {
         device = host_face.Get();
         face_source = "SDK queue GetDevice";
       }
     }
-    if (device == nullptr && input.native_tag_recording_device == submit_device.Get()
+    if (device == nullptr && managed_color && ordinary != present_streams.end()
+        && ordinary->second.ordinary_observed_face_owner == physical_owner) {
+      auto* const observed_face = ordinary->second.ordinary_observed_face.Get();
+      auto* native_face = observed_face;
+      if (renodx::utils::directx::NativeFromReShadeProxy(&native_face)) {
+        device = observed_face;
+        face_source = "same output ordinary host object";
+      }
+    }
+    if (device == nullptr && !known_proxy_output && input.native_tag_recording_device == submit_device.Get()
         && (direct_device == nullptr || direct_device == submit_device.Get())) {
+      // When there is no observed host face, a real native tag list is
+      // stronger evidence than the interface returned by bare DXGI GetDevice.
       device = submit_device.Get();
       face_source = "current SDK native tag list";
     }
-    if (device == nullptr && shared_color_configured) {
-      // The live proxy can expose its ReShade device even when SDK init and
-      // this frame's tags only exposed native objects. A bare DXGI device or
-      // backbuffer GetDevice only proves native ownership.
-      if (ordinary != present_streams.end() && ordinary->second.ordinary_observed_face_owner == physical_owner) {
-        auto* const observed_face = ordinary->second.ordinary_observed_face.Get();
-        auto* native_face = observed_face;
-        if (renodx::utils::directx::NativeFromReShadeProxy(&native_face)) {
-          device = observed_face;
-          face_source = "same output ordinary host object";
-        }
+    if (device == nullptr && needs_recording_face && input.swapchain != nullptr
+        && SUCCEEDED(input.swapchain->GetDevice(IID_PPV_ARGS(host_face.ReleaseAndGetAddressOf())))) {
+      auto* native_face = host_face.Get();
+      if (renodx::utils::directx::NativeFromReShadeProxy(&native_face)) {
+        device = host_face.Get();
+        face_source = "current swapchain host object";
       }
-      if (device == nullptr && input.swapchain != nullptr
-          && SUCCEEDED(input.swapchain->GetDevice(IID_PPV_ARGS(host_face.ReleaseAndGetAddressOf())))) {
-        auto* native_face = host_face.Get();
-        if (renodx::utils::directx::NativeFromReShadeProxy(&native_face)) {
-          device = host_face.Get();
-          face_source = "current swapchain host object";
-        }
-      }
-      if (device == nullptr) {
-        observe("original_runtime_recording_face_pending");
-        return fg::Result::PENDING;
-      }
+    }
+    if (device == nullptr && needs_recording_face) {
+      // A bare queue's GetDevice proves submission ownership, not the cold
+      // NGX recording ABI. Let the current frame pass through until proven.
+      observe("original_runtime_recording_face_pending");
+      return fg::Result::PENDING;
     }
     if (device == nullptr) {
       device = submit_device.Get();
@@ -1967,6 +2046,7 @@ inline fg::Result Service(const fg::FrameInput& input) noexcept {
     stream.application_frame = input.application_frame;
     ResolveAdaptiveDelivery(stream.pending_xefg_delivery, false);
     stream.pending_xefg_delivery = {};
+    stream.pending_xefg_look = {};
     stream.awaiting_xefg_delivery = false;
     stream.result = fg::Result::NOT_SERVED;
     const uint64_t completed = stream.fence->GetCompletedValue();
@@ -2456,6 +2536,7 @@ inline fg::Result Service(const fg::FrameInput& input) noexcept {
         InvalidateWarmPresentColor(shared.owner);
       }
       ResolveAdaptiveDelivery(slot->adaptive_delivery, false);
+      slot->look_deliveries = {};
       slot->quarantined = true;
       if (slot->adaptive_delivery.frame.enabled) {
         stream.base_frame_clock.complete = false;
@@ -2471,9 +2552,11 @@ inline fg::Result Service(const fg::FrameInput& input) noexcept {
     stream.result = fg::Result::SUBMITTED;
     remember_shared();
     stream.pending_xefg_delivery = std::exchange(slot->adaptive_delivery, {});
+    stream.pending_xefg_look = std::exchange(slot->look_deliveries, {});
     present_frame_policy::Publish(&stream.base_frame_clock, slot->base_frame, true, slot->base_frame_group.complete);
     stream.pending_monitor_delivery = {.output = input.output, .configuration = configuration_generation.load(),
         .reset_epoch = history_reset_epoch.load(), .frame = slot->base_frame, .consumer = MonitorConsumer::XE_FG};
+    stream.pending_monitor_fence_value = slot->fence_value;
     if (recordings[0].edit_monitor_delivery != EditReuseDelivery::NONE && nr_input.hudless == nullptr) {
       const auto surface = renodx::utils::directx::NativeIdentity(input.backbuffer);
       StoreEditReuseMonitorFrame(&stream.edit_reuse_monitor, {
@@ -3682,6 +3765,7 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     input.reset = GetUInt(parameters, NVSDK_NGX_DLSSG_Parameter_Reset) != 0;
     input.jitter_x = (has_jitter_x ? jitter_x : 0.f);
     input.jitter_y = (has_jitter_y ? jitter_y : 0.f);
+    input.position_jitter_known = has_jitter_x && has_jitter_y;
     input.application_frame = ++stream.application_frame;
     diagnostic.reason = "private_surfaces_unavailable";
     if (!fg_service::PrepareSurfaces(&stream, slot, input, coupled_ui, ui_recomposition)) return nullptr;
@@ -3709,6 +3793,29 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     target.game_frame_observed = native_edit_source;
     if (native_edit_source) {
       target.base_frame = native_base_frame;
+      if (index == 1 && nr_native_guides && proved_output && native_base_frame.roles == 1) {
+        target.spatial_frame = native_base_frame;
+        target.spatial_frame.output_epoch = proved_output.generation;
+      }
+    }
+    // x2's one-pass/coupling/motion-raster restrictions do not define the
+    // separate accumulation history. Use the same actual native frame
+    // sources, without changing cache or playback eligibility.
+    const auto look_settings = LookSettingsSnapshots(true);
+    const bool look_frame_proved = index == 1 && native_frame.available && no_game == 0 && !public_off
+        && pair_plan.At(stage_plan::Stage::PRESENT).count != 0 && finite_motion_parameters
+        && source_feature != created_feature_ids.end() && source_feature->second == NVSDK_NGX_Feature_FrameGeneration
+        && (nr_native_guides || native_depth_fallback)
+        && (!native_tag_frame || (claimed_tag_epoch != 0 && tagged_frame.epoch == claimed_tag_epoch
+            && tagged_frame.frame == tag_input_frame.frame && tagged_frame.generation == tag_input_frame.generation))
+        && std::ranges::any_of(look_settings, [](const look::Settings& settings) {
+          return settings.accumulation != look::AccumulationMode::OFF;
+        });
+    if (look_frame_proved) {
+      target.look_native_fg_frame = native_base_frame;
+      target.look_native_fg_frame.source = reinterpret_cast<uintptr_t>(owner->native_output_identity);
+      target.look_native_fg_frame.sequence = static_cast<uint64_t>(native_frame.frame) + 1;
+      target.look_native_fg_frame.reuse_edits = false;
     }
     const auto result = fg_service::Record(&stream, slot, list, input, target,
                                           &output_ready, &recordings, parameters, ui_recomposition);
@@ -3719,16 +3826,19 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     if (!slot->pipeline_pending) {
       envelope.MarkInjectionCommandsRecorded();
     }
-    if (native_edit_source) {
+    if (native_edit_source || look_frame_proved) {
       const auto current_frame = (native_tag_frame
           ? native_tag_source::CurrentFrame(hudless, list, native_frame.epoch, &tagged_roles)
           : fg::native_options::CurrentPresentFrame(owner->native_output_identity, backbuffer));
       if (!current_frame.available || current_frame.epoch != native_frame.epoch
           || current_frame.generation != native_frame.generation || current_frame.frame != native_frame.frame
           || (native_tag_frame && output_framerate::NativeViewportOutput(current_frame.viewport) != tagged_output)) {
-        fg_service::Invalidate(&stream);
-        diagnostic.reason = "native_frame_changed_during_record";
-        return nullptr;
+        slot->look_deliveries = {};
+        if (native_edit_source) {
+          fg_service::Invalidate(&stream);
+          diagnostic.reason = "native_frame_changed_during_record";
+          return nullptr;
+        }
       }
     }
     if (protect_recording && (configuration != configuration_generation.load()
@@ -4013,6 +4123,17 @@ inline void RestoreNativePreFg(ID3D12GraphicsCommandList* list,
             .owner = owner, .route_id = owner->native_route_id,
             .backbuffer = stream.source_backbuffer, .marker = stream.cached->color[0], .serial = stream.native_serial,
             .guides_unavailable = native_sdk_present_input.guides_unavailable};
+      }
+    }
+  }
+  if (matched_replacement && !redelivery && stream.cached != nullptr) {
+    for (auto& claim : std::exchange(stream.cached->look_deliveries, {})) {
+      if (claim != nullptr && succeeded && restored && current_display && same_decision
+          && stream.cached->base_frame_group.complete
+          && (!proved_consumption || stream.base_frame_clock.complete)
+          && stream.native_configuration == configuration_generation.load()) {
+        const auto recording = borrowed ? bindings->recording : (list != nullptr ? submission::ObserveRecording(list) : nullptr);
+        StageBorrowedLookDelivery(recording, std::move(claim));
       }
     }
   }

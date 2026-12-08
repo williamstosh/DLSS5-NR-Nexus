@@ -398,6 +398,7 @@ inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::Outpu
         && std::ranges::find(recording.completed_uses, sample.marker) != recording.completed_uses.end();
   };
   MonitorDelivery result;
+  const auto xefg_status = (output.view != 0 ? fg::xefg::ReadStatus(output) : std::nullopt);
   if (output.view == 0 && output_framerate::NativeMode(output).value_or(0) == 0) {
     const auto owner = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
     if (owner != present_streams.end()) {
@@ -441,14 +442,29 @@ inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::Outpu
         if (receipt.consumer == MonitorConsumer::NONE) continue;
       }
     } else {
-      if (!paired || receipt.consumer != MonitorConsumer::XE_FG || output.view == 0 || stream.service_stopped
-          || stream.awaiting_xefg_delivery || stream.application_frame != frame.sequence
-          || !fg::xefg::ServiceContextCurrent(key.second, stream.epoch) || !fg::xefg::Enabled(output)
-          || !std::ranges::any_of(stream.slots, [&](const auto& slot) {
-               return !slot.quarantined && slot.base_frame_group.complete
-                   && present_frame_policy::SameSource(frame, slot.base_frame) && frame.sequence == slot.base_frame.sequence
-                   && fence_done(stream.fence, slot.fence_value);
-             })) continue;
+      if (!xefg_status || !xefg_status->owned || xefg_status->output != output || xefg_status->epoch != stream.epoch
+          || stream.service_stopped || stream.service_exit_pending || stream.fence == nullptr
+          || !fg::xefg::ServiceContextCurrent(key.second, stream.epoch)) continue;
+      const auto outcome = xefg_status->DisplayOutcome();
+      if (outcome != fg::Result::SUBMITTED
+          && !(xefg_status->recording && xefg_status->continuing_submission)) continue;
+      const auto completed = stream.fence->GetCompletedValue();
+      if (completed == UINT64_MAX) continue;
+      receipt = {};
+      for (const auto& sample : stream.xefg_monitor_colors) {
+        const auto& accepted = sample.delivery;
+        const auto& submitted = accepted.frame;
+        const auto& pending = stream.pending_monitor_delivery.frame;
+        if ((stream.awaiting_xefg_delivery && present_frame_policy::Known(pending)
+                 && !present_frame_policy::SameSource(pending, submitted))
+            || sample.fence_value == 0 || completed < sample.fence_value
+            || accepted.consumer != MonitorConsumer::XE_FG || submitted.source != key.second
+            || submitted.generation != stream.epoch || submitted.pass_begin != group.begin || submitted.pass_count != group.count
+            || !CurrentMonitorDelivery(accepted, output, configuration, reset_epoch, submitted, now)
+            || submitted.sequence <= receipt.frame.sequence) continue;
+        receipt = accepted;
+      }
+      if (receipt.consumer == MonitorConsumer::NONE) continue;
     }
     if (result.consumer != MonitorConsumer::NONE) return {};
     result = receipt;
@@ -764,8 +780,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   const auto health_mask = health_active_mask.load();
   const auto plan = RequestedStagePlan();
   const auto queried = need_monitor ? QueryConfigurationCapability() : capability::Result{};
-  const auto timings = std::array{gpu_timers::stage_stats[0], gpu_timers::stage_stats[1], gpu_timers::stage_stats[2]};
-  const auto proofs = std::array{gpu_timers::execution_stats[0], gpu_timers::execution_stats[1], gpu_timers::execution_stats[2]};
+  auto timings = std::array{gpu_timers::stage_stats[0], gpu_timers::stage_stats[1], gpu_timers::stage_stats[2]};
+  auto proofs = std::array{gpu_timers::execution_stats[0], gpu_timers::execution_stats[1], gpu_timers::execution_stats[2]};
   std::array<gpu_timers::Stats, 3> completions;
   {
     std::shared_lock observation_lock(card_observation.mutex);
@@ -773,12 +789,40 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   }
   gpu_comparison::Identity current_identity;
   if (gpu_timers::comparison_settings != nullptr) gpu_timers::comparison_settings(&current_identity);
+  const bool vulkan_sr_owner = (need_monitor && owner != nullptr && cadence.owner == owner
+      && cadence.epoch == epoch && stage_source_api.load() == capability::Api::VULKAN
+      && owner->get_device() == vk::game_api_device.load()
+      && nr_foveated_enabled.load(std::memory_order_relaxed));
+  bool vulkan_spatial_current = false;
+  if (vulkan_sr_owner) {
+    vk::spatial_monitor.Poll(now);
+    const auto& sample = vk::spatial_monitor.completed;
+    const auto& identity = sample.identity;
+    const auto& facts = vk::configuration_facts;
+    const auto upside = plan.At(stage_plan::Stage::UPSCALED);
+    vulkan_spatial_current = FreshGpuSample(sample, now) && upside.count == 1 && upside.begin == sample.passes[0].id
+        && identity.source_generation == facts.source_generation && facts.source_generation != 0
+        && identity.configuration_generation == current_identity.configuration_generation
+        && identity.device_session == gpu_timers::device_session && identity.config_epoch == current_identity.config_epoch
+        && identity.settings_hash == current_identity.settings_hash && identity.resolution_hash == current_identity.resolution_hash
+        && identity.route == current_identity.route && identity.fg == current_identity.fg;
+    if (vulkan_spatial_current) {
+      constexpr auto after = static_cast<size_t>(stage_plan::Stage::UPSCALED);
+      proofs[after] = sample;
+      if (sample.total_us != 0) timings[after] = sample;
+    }
+  }
   std::array<bool, 3> timing_current{}, proof_current{}, completion_fallback{};
   std::array<const gpu_timers::Stats*, 3> adaptive_completions{};
   for (size_t stage = 0; stage < timings.size(); ++stage) {
     const auto group = plan.At(static_cast<stage_plan::Stage>(stage));
     timing_current[stage] = CurrentSelectedMonitorSample(timings[stage], group, output, now, current_identity);
     proof_current[stage] = CurrentSelectedMonitorSample(proofs[stage], group, output, now, current_identity);
+    if (vulkan_sr_owner && group.stage == stage_plan::Stage::UPSCALED) {
+      // Vulkan has a proved NR device/stage, not a DXGI output generation.
+      proof_current[stage] = vulkan_spatial_current;
+      timing_current[stage] = vulkan_spatial_current && proofs[stage].total_us != 0;
+    }
     // A newer completion can prove a different working contract while an
     // older timed recording is still fresh. Do not attach its cost to that size.
     if (timing_current[stage] && proof_current[stage] && proofs[stage].sequence > timings[stage].sequence) {
@@ -788,7 +832,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
         timing_current[stage] &= timed.id == completed.id && timed.model == completed.model
             && timed.width == completed.width && timed.height == completed.height
             && timed.output_width == completed.output_width && timed.output_height == completed.output_height
-            && timed.state == completed.state && timed.look_measured == completed.look_measured;
+            && timed.state == completed.state && timed.look_measured == completed.look_measured
+            && timed.spatial == completed.spatial;
       }
     }
     completion_fallback[stage] = !timing_current[stage] && !proof_current[stage]
@@ -848,7 +893,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
         const auto& a = previous.passes[pass];
         const auto& b = event.passes[pass];
         same_contract = a.id == b.id && a.model == b.model && a.width == b.width && a.height == b.height
-            && a.output_width == b.output_width && a.output_height == b.output_height && a.look_measured == b.look_measured;
+            && a.output_width == b.output_width && a.output_height == b.output_height
+            && a.look_measured == b.look_measured && a.spatial == b.spatial;
       }
       if (current && !same_contract) {
         history.values.BeginSegment();
@@ -1148,6 +1194,10 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
         row.saved_manual_limit = row.requested_size;
         row.requested_size = ui::Tr("Pending confirmation");
       }
+      const bool show_spatial = pass == 0 && nr_foveated_enabled.load(std::memory_order_relaxed);
+      if (show_spatial) {
+        row.spatial_layout = ui::Tr("Pending confirmation");
+      }
       row.execution_proof = row.actual_model_proof = ui::Tr("Pending confirmation");
       row.actual_size = ui::Tr("No current completed sample");
       const auto& timing = timings[stage];
@@ -1157,13 +1207,15 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       if (completed == nullptr && completion_fallback[stage]) {
         completed = &completions[stage];
       }
-      if (adaptive_sizing) {
+      if (adaptive_sizing && !(vulkan_sr_owner && plan.effective[pass] == stage_plan::Stage::UPSCALED)) {
         completed = adaptive_completions[stage];
       }
+      const gpu_timers::PassStats* observed_pass = nullptr;
       if (completed != nullptr) {
         for (const auto& sample : completed->passes) {
           if (sample.id != pass || sample.state != gpu_timers::SampleState::VALID
               || sample.width == 0 || sample.height == 0) continue;
+          observed_pass = &sample;
           row.created_model_request = nr_model::PresetName(sample.model);
           row.model_adjustment_reason = ui::Tr(ModelRequestAdjustmentReason(models[pass], sample.model));
           row.execution_proof = ui::Tr("GPU complete: single submission");
@@ -1191,7 +1243,26 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
                   + std::to_string(completed->height);
             }
             if (adaptive_sizing) {
+              // The adaptive controller owns the uniform cap; NR consumes the
+              // compact grid. These are distinct measurements of this receipt.
+              if (sample.spatial.global_width != 0) {
+                std::snprintf(ratio, sizeof(ratio), "%.0f%%",
+                             100.f * static_cast<float>(sample.spatial.global_width) / completed->width);
+              }
               row.requested_size = ratio;
+            }
+          }
+          if (show_spatial && sample.spatial.layout != gpu_timers::SpatialLayout::NOT_REQUESTED) {
+            using gpu_timers::SpatialLayout;
+            const auto layout = sample.spatial.layout;
+            row.spatial_layout = ui::Tr(layout == SpatialLayout::CENTER ? "Center-prioritized layout" : "Regular layout");
+            switch (layout) {
+              case SpatialLayout::PATH: row.spatial_reason = ui::Tr("The current NR path or settings require the regular layout."); break;
+              case SpatialLayout::GUIDES: row.spatial_reason = ui::Tr("This frame lacks usable motion, depth or sampling position."); break;
+              case SpatialLayout::RESOURCE:
+              case SpatialLayout::RETRY: row.spatial_reason = ui::Tr("The compact NR model is temporarily unavailable."); break;
+              case SpatialLayout::SIZE: row.spatial_reason = ui::Tr("The working size does not shrink with this layout."); break;
+              default: break;
             }
           }
           if (pass == 0) {
@@ -1206,6 +1277,23 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
               || sample.output_width == 0 || sample.output_height == 0) continue;
           char cost[64];
           std::snprintf(cost, sizeof(cost), "%.3f ms", sample.total_us / 1000.f);
+          if (show_spatial && observed_pass != nullptr
+              && observed_pass->spatial.layout != gpu_timers::SpatialLayout::NOT_REQUESTED
+              && observed_pass->spatial == sample.spatial
+              && observed_pass->width == sample.width && observed_pass->height == sample.height) {
+            char stage_cost[32];
+            std::snprintf(stage_cost, sizeof(stage_cost), "%.3f ms", timing.total_us / 1000.f);
+            row.spatial_layout += std::string("  |  ") + stage_cost;
+            if (!row.spatial_reason.empty()) {
+              row.spatial_reason += '\n';
+            }
+            row.spatial_reason += std::string(ui::Tr("Complete NR stage GPU time")) + ": " + stage_cost;
+            if (vulkan_sr_owner && plan.effective[pass] == stage_plan::Stage::UPSCALED) {
+              char model_cost[32];
+              std::snprintf(model_cost, sizeof(model_cost), "%.3f ms", sample.eval_us / 1000.f);
+              row.spatial_reason += std::string("\n") + ui::Tr("NR GPU") + ": " + model_cost;
+            }
+          }
           row.gpu_cost = cost;
           row.gpu_state = ui::MonitorGpuState::CURRENT;
         }

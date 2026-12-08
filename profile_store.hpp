@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "dev_artifact_scope.hpp"
 #include "preset_fields.hpp"
 #include "preset_store.hpp"
 
@@ -184,19 +185,29 @@ inline bool StoragePath(std::string_view game_id, std::filesystem::path* output,
     return internal::Fail(error, "Game ID must contain exactly 32 hexadecimal digits.");
   }
   try {
-    const DWORD required = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
-    if (required == 0 || required > 32768) return internal::Fail(error, "LOCALAPPDATA is unavailable or invalid.");
-    std::wstring local(required, L'\0');
-    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", local.data(), required);
-    if (length == 0 || length >= required) return internal::Fail(error, "LOCALAPPDATA changed or is invalid.");
-    local.resize(length);
+    std::filesystem::path storage_base;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (dev_artifact_scope::requested) {
+      if (dev_artifact_scope::directory.empty()) return internal::Fail(error, "Invalid isolated DEV output directory.");
+      storage_base = dev_artifact_scope::directory;
+    } else
+#endif
+    {
+      const DWORD required = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+      if (required == 0 || required > 32768) return internal::Fail(error, "LOCALAPPDATA is unavailable or invalid.");
+      std::wstring local(required, L'\0');
+      const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", local.data(), required);
+      if (length == 0 || length >= required) return internal::Fail(error, "LOCALAPPDATA changed or is invalid.");
+      local.resize(length);
+      storage_base = std::filesystem::path(local) / NR_NEXUS_NAME;
+    }
     std::string canonical_id(game_id);
     for (auto& digit : canonical_id) {
       if (digit >= 'A' && digit <= 'F') {
         digit += 'a' - 'A';
       }
     }
-    const auto directory = std::filesystem::path(local) / NR_NEXUS_NAME / L"Profiles" / canonical_id;
+    const auto directory = storage_base / L"Profiles" / canonical_id;
     std::vector<presets::internal::Handle> ancestors;
     if (!presets::internal::OpenDirectory(directory, true, &ancestors, error)) return false;
     *output = directory / L"slots.json";
@@ -245,7 +256,8 @@ inline bool Read(const std::filesystem::path& path, const Validator& validator, 
 }
 
 inline bool Write(const std::filesystem::path& path, State* state, std::uint64_t expected_revision,
-                  const Validator& validator, std::string* error = nullptr) {
+                  const Validator& validator, std::string* error = nullptr,
+                  const Validator& previous_validator = {}) {
   if (state == nullptr) return internal::Fail(error, "Missing profiles state.");
   try {
     if (!presets::internal::IsComponent(path.filename().native())) return internal::Fail(error, "Unsafe profiles filename.");
@@ -276,7 +288,9 @@ inline bool Write(const std::filesystem::path& path, State* state, std::uint64_t
       State current;
       if (!presets::internal::ReadTextFile(path, &existing_manifest, error)
           || !presets::ParseJson(existing_manifest, &current_manifest, error)
-          || !internal::Decode(current_manifest, validator, &current, error)) return false;
+          || !internal::Decode(current_manifest, previous_validator ? previous_validator : validator, &current, error)) {
+        return false;
+      }
       if (current.revision != expected_revision) return internal::Fail(error, "Profiles revision conflict; reload before saving.");
       if (current.owner != state->owner) return internal::Fail(error, "Profiles owner mismatch.");
     } else {

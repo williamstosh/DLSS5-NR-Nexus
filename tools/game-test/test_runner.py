@@ -250,7 +250,8 @@ class MotionPreviewTests(unittest.TestCase):
 
     def motion_recording(self, name, size=(1920, 1080), **fields):
         out = self.root / name
-        runner.output_lifecycle.initialize(out)
+        runner.output_lifecycle.open_game_capture(runner.ROOT, out)
+        runner.dump(out / 'protected-files.json', [])
         motion = out / 'motion-off'
         (motion / 'frames').mkdir(parents=True)
         frames = []
@@ -274,7 +275,8 @@ class MotionPreviewTests(unittest.TestCase):
                     'NR_NEXUS_TEST_BUDGET_BYTES': '0', 'NR_NEXUS_TEST_KEEP_RAW': '0'}):
                 fields = {} if width is None else dict(preview_width=width)
                 out, recording, frames = self.motion_recording(f'{width}-{size[0]}', size, **fields)
-                runner.finish_artifacts(out, dict(result='passed'), False)
+                runner.finish_artifacts(out, dict(result='passed'), collectors_stopped=True,
+                                        game_exited=True, originals_restored=True)
                 summary = json.loads((recording.parent / 'preview-summary.json').read_text())
                 self.assertEqual(summary['source_sha256'], runner.sha(recording))
                 self.assertTrue(summary['source_hashes_verified'])
@@ -1629,6 +1631,29 @@ class ScriptBackendTests(unittest.TestCase):
                     observe.assert_not_called()
                     self.assertEqual(session.window, original)
                     self.assertFalse((root / 'owned-process.json').exists())
+
+    def test_protected_run_defers_shared_maintenance_but_runs_the_same_attempt_path(self):
+        for local_output in (False, True):
+            with self.subTest(local_output=local_output), project_temporary_directory() as directory:
+                root = Path(directory)
+                argv = ['runner.py', '--scenario', 'menu', '--output-root', str(root)]
+                if local_output:
+                    argv.append('--local-output-maintenance')
+                with (
+                    mock.patch.object(runner.sys, 'argv', argv),
+                    mock.patch.object(runner.normal_process, 'require_normal_context', return_value={}),
+                    mock.patch.object(runner, 'resolve_target', return_value=dict(
+                        executable=str(root / 'game.exe'), control_backend='script')),
+                    mock.patch.object(runner, 'local_output_root', return_value=root),
+                    mock.patch.object(runner, 'process_inventory', return_value=[]),
+                    mock.patch.object(runner, 'prepare_ocr', return_value='test-ocr.exe'),
+                    mock.patch.object(runner, 'run_trials', return_value=0) as trials,
+                    mock.patch.object(runner.output_lifecycle, 'maintain_workspace') as maintain,
+                ):
+                    self.assertEqual(runner.main(), 0)
+                trials.assert_called_once()
+                self.assertEqual(trials.call_args.args[1].parent, root)
+                self.assertEqual(maintain.call_args_list, [] if local_output else [mock.call(runner.ROOT)] * 2)
 
     def test_preflight_does_not_build_startup_ocr(self):
         with project_temporary_directory() as directory:

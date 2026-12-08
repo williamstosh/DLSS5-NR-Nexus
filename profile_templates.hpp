@@ -5,16 +5,19 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
+#include "look_accumulation_config.hpp"
 #include "profile_store.hpp"
 
 namespace renodx::addons::dlss5::profiles {
 
-inline constexpr std::uint32_t TEMPLATE_VERSION = 3;
+inline constexpr std::uint32_t TEMPLATE_VERSION = 4;
 inline constexpr bool DEVELOPMENT_CANDIDATE = true;
 
 // Development candidates, not a claim of measured image quality. Runtime supplies
@@ -76,6 +79,95 @@ inline Json Resolve(std::size_t index, const Slot& slot, const Json& registered_
   Json checked;
   if (!presets::ParseJson(settings.dump(), &checked, &error)) throw std::invalid_argument(error);
   return checked;
+}
+
+// Load has already checked the old scalar types. Reconstruct the old temporal
+// settings (including the template defaults), then express just those settings
+// as overrides to the current template. Unrelated template upgrades still use
+// their current recipe plus explicit overrides.
+inline bool MigrateEditAccumulation(State* state, const Json& registered_defaults, const Validator& validator) {
+  State migrated = *state;
+  bool changed = false;
+  const auto normalize_snapshot = [](Json* settings, bool old_defaults) {
+    if (settings->empty()) return false;
+    auto migrated_settings = *settings;
+    if (old_defaults) {
+      for (const auto& keys : look::kAccumulationKeys) {
+        migrated_settings.emplace(keys.old_detail, static_cast<uint32_t>(look::LegacyDetail::AUTO));
+      }
+    }
+    look::MigrateAccumulationSettings(&migrated_settings, look::accumulation_migration::Input::COMPLETE);
+    if (migrated_settings == *settings) return false;
+    *settings = std::move(migrated_settings);
+    return true;
+  };
+
+  const auto selected = std::find(SLOT_IDS.begin(), SLOT_IDS.end(), migrated.selected);
+  const bool old_selection = selected != SLOT_IDS.end()
+      && migrated.slots[static_cast<std::size_t>(selected - SLOT_IDS.begin())].template_version < TEMPLATE_VERSION;
+  // Keep this before slot resolution: the last applied settings describe what
+  // actually ran, not what the (possibly since edited) Slot would apply now.
+  changed |= normalize_snapshot(&migrated.last_applied, old_selection);
+
+  for (std::size_t index = 0; index < migrated.slots.size(); ++index) {
+    auto& slot = migrated.slots[index];
+    if (slot.template_version > TEMPLATE_VERSION) continue;
+    const bool old_slot = slot.template_version < TEMPLATE_VERSION;
+    if (index >= 3) {
+      changed |= normalize_snapshot(&slot.snapshot, false);
+      changed |= normalize_snapshot(&slot.overrides, false);
+      if (slot.populated && old_slot) {
+        slot.template_version = TEMPLATE_VERSION;
+        changed = true;
+      }
+      continue;
+    }
+
+    if (slot.snapshot.empty() && slot.overrides.empty()) {
+      // An unused official Slot has no old intent. Do not write a manifest
+      // merely to make a new install look like it already used the Slots.
+      slot.template_version = TEMPLATE_VERSION;
+      continue;
+    }
+
+    Json old_effective = Json::object();
+    for (const auto& keys : look::kAccumulationKeys) {
+      if (!old_slot && !look::accumulation_migration::HasLegacy(slot.snapshot, keys)
+          && !look::accumulation_migration::HasLegacy(slot.overrides, keys)) continue;
+      // Keep the legacy response without turning an absent choice into an explicit Auto.
+      old_effective.emplace(keys.old_time, look::LegacyAccumulation{}.manual_ms);
+      for (const auto* key : {keys.result, keys.old_manual, keys.old_time, keys.old_manual_detail,
+                              keys.old_detail, keys.mode, keys.time, keys.pre_sr}) {
+        if (const auto value = slot.snapshot.find(key); value != slot.snapshot.end()) {
+          old_effective[key] = *value;
+        }
+        if (const auto value = slot.overrides.find(key); value != slot.overrides.end()) {
+          old_effective[key] = *value;
+        }
+      }
+    }
+    if (old_effective.empty()) continue;
+
+    look::MigrateAccumulationSettings(&old_effective, look::accumulation_migration::Input::COMPLETE);
+    const auto base = Template(index, registered_defaults);
+    for (const auto& keys : look::kAccumulationKeys) {
+      for (const auto* key : {keys.old_manual, keys.old_time, keys.old_manual_detail, keys.old_detail}) {
+        slot.overrides.erase(key);
+        slot.snapshot.erase(key);
+      }
+      for (const auto* key : {keys.mode, keys.time, keys.pre_sr}) {
+        if (const auto value = old_effective.find(key); value != old_effective.end()
+            && !slot.overrides.contains(key) && base.at(key) != *value) {
+          slot.overrides[key] = *value;
+        }
+      }
+    }
+    slot.snapshot = Resolve(index, slot, registered_defaults, validator);
+    slot.template_version = TEMPLATE_VERSION;
+    changed = true;
+  }
+  *state = std::move(migrated);
+  return changed;
 }
 
 }  // namespace renodx::addons::dlss5::profiles

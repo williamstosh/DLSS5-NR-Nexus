@@ -7,6 +7,12 @@
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg_camera {
 
 struct VirtualCamera {
+  // No native camera transform is available on the pure-estimate path.
+  static constexpr std::array<float, 16> VIEW = {1.f, 0.f, 0.f, 0.f,
+                                                 0.f, 1.f, 0.f, 0.f,
+                                                 0.f, 0.f, 1.f, 0.f,
+                                                 0.f, 0.f, 0.f, 1.f};
+
   static constexpr float NEAR_PLANE = .1f;
   static constexpr float FAR_PLANE = 100000.f;
   static constexpr float VERTICAL_FOCAL_LENGTH = 1.7320508075688772f;  // cot(60° / 2)

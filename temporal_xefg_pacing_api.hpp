@@ -7,9 +7,9 @@
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_xefg {
 
-enum class PacingMode : uint8_t { DRIVER_PREFERRED = 0, INTEL_SDK = 1, NVIDIA_DRIVER = 2 };
+enum class PacingMode : uint8_t { DRIVER_PREFERRED = 0, INTEL_SDK = 1, NVIDIA_DRIVER = 2, NEXUS_SOFTWARE = 3 };
 
-enum class PacingAdmission : uint8_t { NEXUS, INTEL_SDK, TRY_DRIVER, REQUIRE_DRIVER };
+enum class PacingAdmission : uint8_t { NEXUS, INTEL_SDK, TRY_DRIVER, REQUIRE_DRIVER, UNSUPPORTED };
 
 enum class PacingAttempt : uint8_t {
   NOT_ATTEMPTED,
@@ -20,12 +20,18 @@ enum class PacingAttempt : uint8_t {
   DRIVER_CONFIRMED,
 };
 
+constexpr bool RequestsNexusSoftwarePacing(PacingMode mode, uint32_t interpolations) noexcept {
+  return mode == PacingMode::NEXUS_SOFTWARE && (interpolations == 2 || interpolations == 3);
+}
+
 constexpr PacingAdmission ResolvePacingAdmission(PacingMode mode, uint32_t interpolations) noexcept {
   if (interpolations <= 1) return PacingAdmission::NEXUS;
   switch (mode) {
     case PacingMode::DRIVER_PREFERRED: return PacingAdmission::TRY_DRIVER;
     case PacingMode::INTEL_SDK: return PacingAdmission::INTEL_SDK;
     case PacingMode::NVIDIA_DRIVER: return PacingAdmission::REQUIRE_DRIVER;
+    case PacingMode::NEXUS_SOFTWARE:
+      return RequestsNexusSoftwarePacing(mode, interpolations) ? PacingAdmission::NEXUS : PacingAdmission::UNSUPPORTED;
   }
   return PacingAdmission::INTEL_SDK;
 }

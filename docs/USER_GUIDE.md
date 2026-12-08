@@ -4,7 +4,7 @@
 
 ## English
 
-This guide covers **v0.9.2**. Start with installation, profiles and picture comparisons, then combine up to four NR passes, independent sizes and result edits as needed. **Experimental** marks trial paths with special conditions. **Not supported yet** marks unavailable combinations. [v0.9.2 downloads and release details](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.9.2)
+This guide covers **v1.0.0**. Start with installation, profiles and picture comparisons, then combine up to four NR passes, independent sizes and result edits as needed. **Experimental** marks trial paths with special conditions. **Not supported yet** marks unavailable combinations. [v1.0.0 downloads and release details](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v1.0.0)
 
 Images are reviewed offscreen previews with example states and numbers. See each feature's text for supported paths and usage.
 
@@ -21,14 +21,14 @@ Images are reviewed offscreen previews with example states and numbers. See each
 <a id="en-install"></a>
 ### Install, upgrade and uninstall
 
-Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu). The v0.9.2 ZIP includes source-built ReShade 6.8.0 with full Add-on support for x64, the Nexus add-on, the `nexus-temporal/` dependencies and the DLSS SR file for Nexus DLAA. The full Add-on build and injection can trigger anti-cheat. Use them only in single-player environments that permit modifications.
+Use Windows x64 and check the [GPU and driver requirements](../README.md#en-gpu). The v1.0.0 ZIP includes source-built ReShade 6.8.0 with full Add-on support for x64, the Nexus add-on, the `nexus-temporal/` dependencies and the DLSS SR file for Nexus DLAA. The full Add-on build and injection can trigger anti-cheat. Use them only in single-player environments that permit modifications.
 
 #### Install ReShade and NR Nexus
 
-1. Close the game, back up existing add-ons, ReShade settings and DLLs, and download the [v0.9.2 Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.9.2). Find the actual game EXE; it may be under `Binaries/Win64`.
+1. Close the game, back up existing add-ons, ReShade settings and DLLs, and download the [v1.0.0 Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v1.0.0). Find the actual game EXE; it may be under `Binaries/Win64`.
 2. For a fresh **DX11 or DX12** setup, put the bundled **`dxgi.dll`** beside that EXE if no proxy is present. Keep its name. Retain existing proxy, ReShade or OptiScaler setups and check full Add-on support compatible with API 18. Avoid loading ReShade twice. For **Vulkan**, keep the compatible setup or select Vulkan in the [official full Add-on installer](https://reshade.me/). Renaming the bundled DLL does not configure the layer.
 3. Copy `renodx-dlss5.addon64` and the entire `nexus-temporal/` folder into the active ReShade Add-on directory. Follow `AddonPath` if set; otherwise use the actual EXE directory. Keep the bundled licenses.
-4. **For Neural Rendering:** If you do not have a compatible NR runtime, download [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v0.9.2/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip) separately. Keep the name `nvngx_dlssnr.dll` and put it beside the add-on or game EXE. The main ZIP does not include this community runtime for RTX 20–50 series.
+4. **For Neural Rendering:** If you do not have a compatible NR runtime, download [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.0.0/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip) separately. Keep the name `nvngx_dlssnr.dll` and put it beside the add-on or game EXE. The main ZIP does not include this community runtime for RTX 20–50 series.
 5. **For Nexus optical-flow DLAA:** Keep a compatible `nvngx_dlss.dll` beside the add-on, or put the bundled DLL there if absent. Keep the game's existing SR DLL. This is not `nvngx_dlssnr.dll`.
 6. Open **Home → Add-ons → NR Nexus**. To use Nexus estimates, independent FG or optical-flow DLAA, turn on **Optical flow and depth estimation**. **Version & about/Diagnostics** lists the loaded version and runtime. **F11** shows active NR and FG status. [Quick start](#en-start)
 
@@ -111,9 +111,11 @@ AMD FSR inserts at most one frame between adjacent game frames. **XeLL output FP
 
 **Frame pacing** controls who schedules Intel XeSS-FG output. At 2×, Nexus handles the frame queue. The separate experimental 2× timing switch keeps its saved value and applies after restarting the game.
 
-At 3× or 4× in a compatible NVIDIA DX12 window, **Prefer NVIDIA driver** tries driver pacing first. The Intel SDK can pace a batch the driver declines. If the SDK cannot resume direct presentation after a multiplier change, Nexus can receive and present its generated frames. Choose **Intel SDK** or **NVIDIA driver** to require that particular pacing path. If it is unavailable, the game continues with base frames. **Current pacing** shows who handled the latest confirmed interpolation on this output. Returning to 2× preserves your higher-multiplier preference.
+At 3× or 4× in a compatible NVIDIA DX11 Bridge or DX12 window, **Prefer NVIDIA driver** tries driver pacing first. The Intel SDK can pace a batch the driver declines. If the SDK cannot resume direct presentation after a multiplier change, Nexus can receive and present its generated frames. Choose **Intel SDK** or **NVIDIA driver** to require that particular pacing path. If it is unavailable, the game continues with base frames. **Current pacing** shows who handled the latest confirmed interpolation on this output. Returning to 2× preserves your higher-multiplier preference.
 
-**Intel XeSS-FG multiplier** offers 2× (default), 3× and 4×. Compatible windowed NVIDIA DX12 games can switch between them while running. The game may briefly show only its base frames during the switch. 5× and 6× are disabled because the generated frames have not consistently matched the required timing between base frames.
+Since v1.0.0, you can also select **Nexus pacing** at 3× and 4×. Intel generates the interpolated frames, and Nexus schedules each one and the following game frame individually.
+
+**Intel XeSS-FG multiplier** offers 2× (default), 3× and 4×. Compatible windowed DX11 Bridge and DX12 games can switch between them while running. The game may briefly show only its base frames during the switch. 5× and 6× are disabled because the generated frames have not consistently matched the required timing between base frames.
 
 For the best frame generation experience, set the frame rate limit in your graphics driver or RTSS to **3–4 FPS below your display’s refresh rate** and **enable VSync**. For a 120 Hz display, that is 116–117 FPS. Selecting **Prefer NVIDIA driver** or **NVIDIA driver** also allows driver pacing with in-game VSync on. F11 shows which provider handled the latest confirmed interpolation.
 
@@ -142,7 +144,7 @@ Input → Pass 1 model + result edits → Pass 2 model + result edits → … �
 
 Click a node to edit it. Pass 1 shares Quality settings. Passes 2–4 can inherit the main model, while look and result settings independently inherit Pass 1, rather than the previous pass. Working resolution can inherit the base resolution; only Stage's **Same as previous** follows the previous pass. Use the same model with different looks, or different models with shared result edits. More passes add GPU work and accumulate colour/halo changes; start with two.
 
-The Multi-Pass page separates the **Execution chain** overview from a prominent **Editing Pass N** heading, with **Run settings**, **Appearance & inheritance** and result groups. Nodes show the configured stage, resolved model and working-resolution scale. Actual working dimensions appear beside each pass's controls, or show Pending confirmation when current data is unavailable. **Expand all / Collapse all** affects advanced groups on the page or current pass; common settings stay visible, and each pass retains its own disclosure choices. Detail stability can work independently while result adjustment is off. Hover over **Temporal stability**, or expand the group, for the full rules.
+The Multi-Pass page separates the **Execution chain** overview from a prominent **Editing Pass N** heading, with **Run settings**, **Appearance & inheritance** and result groups. Nodes show the configured stage, resolved model and working-resolution scale. Actual working dimensions appear beside each pass's controls, or show Pending confirmation when current data is unavailable. **Expand all / Collapse all** affects advanced groups on the page or current pass; common settings stay visible, and each pass retains its own disclosure choices. Expand **Temporal stability** to adjust how NR smooths its changes, even while result adjustment is off.
 
 <a id="en-two-pass-example"></a>
 ##### Example: Natural base plus Cinematic second pass
@@ -377,6 +379,19 @@ Every frame remains the default. When a usable Render/Upscaled or Pre-FG entry e
 
 Scale applies to width and height; 50% is about one quarter of the pixels. Render uses the available render region, Upscaled the DLSS output region and Present the presented frame. Follow input disables the slider while retaining its value. Read current actual size in settings and history in Diagnostics.
 
+**Foveated NR** is available from v1.0.0 and off by default. Enable it to preserve more detail in a chosen area and reduce NR work toward the edges. The spatial controls are separate from working resolution.
+
+- **Center position X / Y** moves the high-detail area. The default position is **56%** from the left and **43%** from the top.
+- **Center area size** uses the default width and height at **100%**. Making it larger preserves detail over more of the image and increases NR GPU time.
+- **Transition width** controls how gradually sampling density drops toward the edges. It defaults to **11%** of each image dimension.
+- **Peripheral sampling density** adjusts the outside area separately. **100%** keeps the default density. Lower values trade edge detail for less NR GPU work.
+
+The available ranges for position, size and transition width adjust to keep the layout inside the image. Changing one leaves the other values in place. **Restore default spatial layout** resets all layout values and leaves Foveated NR enabled.
+
+Select Classic upsampling. It uses native motion and depth on eligible paths and can be combined with fixed or adaptive resolution on DX12 and the DX11 bridge. After SR on DX12 and the DX11 bridge is eligible for one SDR pass or two consecutive SDR passes at the same working resolution. Compatible HDR uses one pass with Display and Feed v1. DX12 covers relative linear FP16, scRGB and HDR10 (PQ); choose Display explicitly for scRGB or HDR10. Vulkan After SR uses one compatible SDR pass. Direct DX12 frame-generation inputs use one compatible SDR pass; external XeFG also supports a single HDR10 backbuffer with native guides, Display and Feed v1. Other configurations use the regular layout. F11 detail shows the completed layout beside its actual model size.
+
+Game testing verified Foveated NR at a fixed 67% scale in The Witcher 3 (DX12) and Stray (DX11 bridge) with one relative-linear FP16 After SR pass. The Witcher 3's native DLSS-G consumed the edited HDR10 scene at full output resolution after NR's After SR pass. A separate run verified a single HDR10 backbuffer feeding external XeFG at 4×. Same-resolution SDR two-pass passed offline software checks. The real AMD FSR SDK also received the full edited SDR base frames in a separate off-screen test. Vulkan SDR After SR passed an off-screen GPU test with the NVIDIA NR runtime. Human review of motion and HDR appearance is still pending.
+
 <a id="en-adaptive-resolution"></a>
 
 **Adaptive resolution**: Enable it in Core quality, then set **Target output FPS** and **Minimum relative scale**. Defaults are **60 FPS / 67%**, with ranges of **30–360 FPS / 33–100%**. The target includes generated frames. Each pass's manual resolution is its upper limit, and the minimum is relative to that limit. For example, a 2560×1440 upper limit at 67% gives approximately 1715×965, subject to existing stage limits. Drag the slider or enter an exact target, such as **116**, in the number box. While automatic sizing is on, working resolution and scale show read-only actual values; hover for the saved manual upper limit. Turning it off restores manual editing.
@@ -428,7 +443,7 @@ Upsampling is shared, reconstructing NR below output size. Inspect detail and st
 
 ![Result editor](images/ui/results.webp)
 
-*Basic adjustments, limits, detail/halos and temporal stability.*
+*Basic adjustments, limits and detail/halo controls. The screenshot shows the earlier stability controls.*
 
 | Group / control | Default | Range | Meaning |
 | --- | --- | --- | --- |
@@ -447,14 +462,17 @@ Upsampling is shared, reconstructing NR below output size. Inspect detail and st
 
 To reduce NR's effect in dark areas, enable **Adjust NR's look**, start with **Shadows at 0.5**, and leave Midtones and Highlights at 1. Lower Shadows toward 0 as needed. It reduces both brightness and colour changes in that range; very dark areas can retain model changes even at 0, so this does not fully disable NR there. The model still runs as usual.
 
-| Temporal control | Default / range or options | Dependency and use |
-| --- | --- | --- |
-| Detail stability | **Auto (recommended)** / Off / Always | Independent of Adjust NR's look. Auto filters on the compatible post-upscale path with usable game motion. Auto skips detail stability when NR uses estimated optical flow instead of game motion. Always still requests it, including before upscaling. Resources and compatibility checks still apply. Helps crawling or boiling fine detail. |
-| Stabilize | **Off** / Static / Motion | Requires Adjust NR's look. Averages broad changes over time; Static suits still views, Motion needs usable game motion vectors to follow motion. Can delay lighting changes. When active it replaces the automatic detail-stability filter. |
-| Stabilize time | **60 ms**, **10–250 ms** | Enabled only with Stabilize active. Longer is steadier and slower to respond. |
-| Stabilize detail | **Off** | Enabled only with Stabilize active; also smooths the small-scale change. |
+Expand **Temporal stability** in the result editor. It smooths the changes made by NR, even when **Adjust NR's look** is off. Older builds show separate **Detail stability** and **Stabilize** controls instead.
 
-Turning result edits off keeps values; **Detail stability and shared upsampling remain independently active**. Check both when viewing unfiltered output.
+| Temporal control | Default / options | Use |
+| --- | --- | --- |
+| NR temporal stabilization | **Auto** (default), **Optical flow accumulation**, **Optical flow accumulation+**, **Off** | **Auto** uses regular accumulation when the current frame has valid game motion or ready AMD/NVIDIA estimated optical flow. It skips history for frames without matching motion and leaves the estimator switch unchanged. **+** favors consistent changes over weak, short-lived ones. Saved choices are kept. |
+| Response time | **80 ms** on fresh installs; **10–250 ms** | Higher values keep the changes steadier but react more slowly to new lighting. |
+| Also before upscaling | **Off** on fresh installs | By default, stabilization applies to compatible Upscaled and Present paths. Turn this on to use it at Render too. |
+
+NR uses the game's motion for the current frame when available, or reuses AMD or NVIDIA optical flow already prepared for that frame. While temporal stability waits for motion or builds history after a cut or a change to the setup, NR still uses the current frame. An amber notice means a previously working history has lost matching motion for more than two seconds. Ordinary optical-flow confidence controls how much history is used. Unmatched areas use the current NR result, and newly revealed areas keep their own protection.
+
+Upgrading converts saved settings to the new controls without selecting **+** automatically. The old **Static** mode now follows usable motion and uses the current result when motion is missing. Partial presets that lack enough information keep the current mode; the preview shows why.
 
 #### Inheritance and history
 
@@ -465,7 +483,7 @@ Turning result edits off keeps values; **Detail stability and shared upsampling 
 | NR model: Inherit Main Model / A / B | **Inherit Main Model** | The main model selection, including Auto resolution and fallback. Independent of the other inheritance switches. |
 | Use Pass 1 mask settings | **On** | Uses Pass 1's mask mode, blend mode, RGB and depth thresholds by default. Turn it off to tune these values for this pass. |
 | Same as pass 1 | **On** | Model steering only: Style, Local tone, Model structure, Character / skin, Character mask, UI correction. It does not inherit model choice, model strength, HDR transfer, Color or result settings. Independent skin remains a chain-wide setting. |
-| Inherit Pass 1 result settings | **On** | Result enable, strength, all shaping/limit/detail/halo settings, Stabilize settings and Detail stability. Turn off to edit this pass's own result controls. Shared upsampling remains shared. |
+| Use Pass 1 look & stability | **On** | Inherits result adjustments and temporal settings from Pass 1. Turn it off to edit this pass's stored values. Stabilization follows the stage where this pass actually runs. Upsampling remains shared. |
 
 Passes 2–4 retain model strength (1, 0–2), HDR transfer (1, 0–1) and Color strength (1, 0–1), even with look inheritance. HDR controls depend on source; Independent skin is shared. Chained history defaults on; off resets extra passes every frame and can flicker, for diagnosis only.
 
@@ -546,11 +564,11 @@ Under the working-resolution controls in **Quality → Core quality**, enable **
 
 Under **Processing & compatibility → Hook point**, choose Upscaled (after SR) or Render (before SR) for eligible single-pass and same-hook multi-pass D3D12 configurations. Reuse follows the actual model request, which may be A, B or Auto resolving to a supported model. With Render, the game's SR still runs on every base frame. Ray Reconstruction uses the compatible Upscaled path.
 
-Reuse requires NR Runtime 310.9.16.0, writable HDR color for the current frame, matching depth and motion vectors, and both jitter offsets. Each offset may be up to half a render pixel. Motion vectors must exclude jitter. Multi-pass x2 with temporal filtering requires every pass to run at the hook point's full resolution. If any pass uses a smaller working resolution, the group runs every frame with its original settings. Eligible groups with mixed working resolutions and spatial-only Look can still reuse. Single-pass Upscaled can also reuse at a lower resolution with standard bilinear upsampling. It runs every frame when it needs lower-resolution Look transport. Mixed hook points and bound Region masks also run every frame. Adaptive resolution keeps its usual preparation and tier changes.
+Reuse requires NR Runtime 310.9.16.0, writable HDR color for the current frame, matching depth and motion vectors, and both jitter offsets. Each offset may be up to half a render pixel. Motion vectors must exclude jitter. Compatible full-resolution passes at the same hook point can use temporal stabilization while keeping the x2 refresh interval. When a lower working size or a group that can reuse only its final result still meets the x2 requirements, x2 takes priority and pauses accumulation for that group or tier. Single-pass Upscaled can reuse at a lower resolution with standard bilinear upsampling and neutral spatial shaping. It runs every frame when it needs lower-resolution Look transport. Mixed hook points and bound Region masks also run every frame. Adaptive resolution keeps its usual preparation and tier changes.
 
 The same reuse rules cover eligible DX11 post-SR outputs, including third-party D3D12 outputs and shared native DX11 Bridge outputs. The native Bridge copies back after GPU processing completes. Missing jitter retains regular per-frame NR; incomplete delivery keeps the game image, with a refresh on recovery.
 
-Enable **Adaptive resolution** and **x2** together to request the combination. Compatible upper sizes can keep reusing, and a real level change starts with a refresh. Lower-tier reuse in native D3D12 Upscaled requires a ready working size, one model B pass, full-frame FP16, bilinear upsampling, no active Look filtering, and FG-off evidence for the same output. If FPS data goes stale, a valid active lower size keeps its size and reuse cadence while automatic sizing waits for fresh samples. Lower tiers can fall back to per-frame processing when reuse conditions are missing. Native Bridge adaptive lower tiers use per-frame NR.
+Enable **Adaptive resolution** and **x2** together to request the combination. Compatible upper sizes can keep reusing, and a real level change starts with a refresh. Lower-tier reuse in native D3D12 Upscaled requires a ready working size, one model B pass, full-frame FP16, bilinear upsampling, neutral spatial result adjustments, and FG-off evidence for the same output. If FPS data goes stale, a valid active lower size keeps its size and reuse cadence while automatic sizing waits for fresh samples. Lower tiers can fall back to per-frame processing when reuse conditions are missing. Native Bridge adaptive lower tiers use per-frame NR.
 
 Native DLSS FG **Pre-FG Present x2** uses the same switch. Select Present and enable Pre-FG processing. Paths that identify the game frame, receive all required inputs, and use a compatible upper working size can refresh and reuse edits. Later MFG outputs for that frame can use a complete, still-valid result, including one produced by per-frame NR. Missing input evidence keeps the existing Pre-FG fallback. The Witcher 3 still has blocked early color handoff and late content-version paths. Ordinary Present keeps its default Every present policy. Dynamic quality and subjective smoothness in these combinations still need in-game review.
 
@@ -656,7 +674,7 @@ P0 Present diagnostics reproduces specific defects. Normally retain **SDR restor
 | Present SDR restore | **Off (recommended)** for new/migrated normal configurations; Legacy (inherit), Legacy Auto, Legacy Every block, Legacy Smooth | SDR Present only, when its policy is active and writable. Explicit diagnostic selections can be retained. Off avoids legacy block subtraction that can produce dark bands/text boxes. |
 | Present HDR pedestal | **Off (recommended)**; Legacy, Legacy Smooth | Only when the HDR policy and domain are active; observe the reason/read-only status. |
 | Bypass HDR pedestal | **Off**, session only | Bypasses application while retaining measurement/history; not saved. |
-| Bypass SDR restore / Bypass host look | **Off** | Isolate restoration or host shaping/detail stability. Host-look bypass retains model input sampling. |
+| Bypass SDR restore / Bypass host look | **Off** | Isolate restoration or host result adjustments and temporal stabilization. Host-look bypass retains model input sampling. |
 | Present model UI | **Inherit**; Force off, Force on | Overrides final model UI flag in Present passes; changes reset history. |
 | Present diagnostic guides | **Inherit**; Require real, Neutral | Require real declines without matching guides. |
 | Capture stage planes | **Off** | Extra same-frame diagnostic data per capture, including raw float planes. |
@@ -671,7 +689,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 ## 简体中文
 
-本指南对应 **v0.9.2**。从安装、选方案和比较画面开始，再按需组合最多四层 NR、独立尺寸和结果编辑。**实验性**表示有特殊条件的试用路径，**暂不支持**表示不可用组合。[v0.9.2 下载及版本说明](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.9.2)
+本指南对应 **v1.0.0**。从安装、选方案和比较画面开始，再按需组合最多四层 NR、独立尺寸和结果编辑。**实验性**表示有特殊条件的试用路径，**暂不支持**表示不可用组合。[v1.0.0 下载及版本说明](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v1.0.0)
 
 配图来自已审核的开发界面离屏预览，状态和数字为界面示例；各功能的安装包支持范围见正文。
 
@@ -688,14 +706,14 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 <a id="zh-install"></a>
 ### 安装、升级与卸载
 
-需要 Windows x64。请核对[显卡与驱动要求](../README.md#zh-gpu)。v0.9.2 安装包包含从源码构建的 x64 ReShade 6.8.0 完整 Add-on 版、Nexus 插件、`nexus-temporal/` 依赖及 Nexus DLAA 所用的 DLSS SR DLL。完整 Add-on 和注入可能触发反作弊，仅用于允许修改的单机环境。
+需要 Windows x64。请核对[显卡与驱动要求](../README.md#zh-gpu)。v1.0.0 安装包包含从源码构建的 x64 ReShade 6.8.0 完整 Add-on 版、Nexus 插件、`nexus-temporal/` 依赖及 Nexus DLAA 所用的 DLSS SR DLL。完整 Add-on 和注入可能触发反作弊，仅用于允许修改的单机环境。
 
 #### 安装 ReShade 和 NR Nexus
 
-1. 关闭游戏，备份已有插件、ReShade 配置和 DLL。下载 [v0.9.2 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v0.9.2)，找到游戏实际运行的 EXE，可能在 `Binaries/Win64` 等子目录。
+1. 关闭游戏，备份已有插件、ReShade 配置和 DLL。下载 [v1.0.0 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v1.0.0)，找到游戏实际运行的 EXE，可能在 `Binaries/Win64` 等子目录。
 2. **DX11 或 DX12** 首次安装、且没有图形代理时，将包内 **`dxgi.dll`** 放在实际 EXE 旁，保留文件名。已有代理、ReShade 或 OptiScaler 则保留原装法，核对兼容 API 18 的完整 Add-on 支持和实际路径，避免重复加载。**Vulkan** 沿用兼容安装，或用[官方完整 Add-on 安装程序](https://reshade.me/)选择 Vulkan；不能改名套用包内 DLL。
 3. 将 `renodx-dlss5.addon64` 和整个 `nexus-temporal/` 放到 ReShade 实际加载的 Add-on 目录。已配置 `AddonPath` 时用该路径，否则用实际 EXE 目录。保留随包许可文件。
-4. **用于神经渲染：** 没有兼容 NR runtime 时，另行下载 [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v0.9.2/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip)。将 `nvngx_dlssnr.dll` 保留原名放到插件旁或游戏 EXE 旁。主包不含此面向 RTX 20–50 系列的社区 runtime。
+4. **用于神经渲染：** 没有兼容 NR runtime 时，另行下载 [`DLSSNR-DLL-310.9.16.0-20xx-50xx.zip`](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v1.0.0/DLSSNR-DLL-310.9.16.0-20xx-50xx.zip)。将 `nvngx_dlssnr.dll` 保留原名放到插件旁或游戏 EXE 旁。主包不含此面向 RTX 20–50 系列的社区 runtime。
 5. **用于 Nexus 光流 DLAA：** 使用插件旁已有兼容的 `nvngx_dlss.dll`；没有时可放入包内文件，保留游戏自带 SR DLL。它不是 `nvngx_dlssnr.dll`。
 6. 按 **Home → Add-ons → NR Nexus** 打开菜单。需要 Nexus 估算、独立补帧或光流 DLAA 时，开启**光流和深度估算**。到**版本与关于／诊断**核对版本及 Runtime；按 **F11** 查看 NR 和补帧状态。[快速上手](#zh-start)
 
@@ -778,9 +796,11 @@ AMD FSR 在每对相邻游戏帧之间最多插入一张。**XeLL 输出帧率�
 
 **帧队列方案**用于选择谁为 Intel XeSS-FG 排帧。2× 由 Nexus 排帧。独立的 2× 实验性择时开关保留原有设置，修改后重启游戏生效。
 
-在兼容的 NVIDIA DX12 窗口下，3× 和 4× 默认采用 **NVIDIA 驱动优先**。驱动拒绝某一批时，Intel SDK 可接手排帧。切换倍率后，如果 SDK 无法恢复直接送显，Nexus 可接收并呈现 SDK 生成的帧。单选 **Intel SDK** 或 **NVIDIA 驱动** 会指定该排帧方；所选路径不可用时，游戏继续显示基础帧。下方的**当前排帧方**显示最近一批实际提交插帧的归属。切回 2× 会保留高倍率偏好。
+在兼容的 NVIDIA DX11 Bridge 或 DX12 窗口下，3× 和 4× 可选择 **NVIDIA 驱动优先**。驱动拒绝某一批时，Intel SDK 可接手排帧。切换倍率后，如果 SDK 无法恢复直接送显，Nexus 可接收并呈现 SDK 生成的帧。单选 **Intel SDK** 或 **NVIDIA 驱动** 会指定该排帧方；所选路径不可用时，游戏继续显示基础帧。下方的**当前排帧方**显示最近一批实际提交插帧的归属。切回 2× 会保留高倍率偏好。
 
- **Intel XeSS-FG 倍率**可选 2×（默认）、3× 和 4×。兼容的 NVIDIA DX12 游戏可在窗口模式下运行时换档，切换期间可能短暂只显示基础帧。5× 和 6× 暂时置灰，这两档生成的画面还不能稳定对应两张基础帧之间的各个时间点。
+从 v1.0.0 起，3× 和 4× 还可选择 **Nexus 排帧**。Intel 负责生成插帧，Nexus 为每张插帧和随后的游戏基础帧逐张安排送显。
+
+ **Intel XeSS-FG 倍率**可选 2×（默认）、3× 和 4×。兼容的 DX11 Bridge 和 DX12 游戏可在窗口模式下运行时换档，切换期间可能短暂只显示基础帧。5× 和 6× 暂时置灰，这两档生成的画面还不能稳定对应两张基础帧之间的各个时间点。
 
 使用补帧时，建议在显卡驱动或 RTSS 中将帧率上限设为**比显示器刷新率低 3–4 FPS**，并**开启垂直同步**，以获得最佳体验。例如，120 Hz 显示器可设为 116–117 FPS。选择 **NVIDIA 驱动优先**或 **NVIDIA 驱动**时，开启游戏内垂直同步也会尝试驱动排帧。按 F11 可查看最近一批已确认的插帧实际由谁排帧。
 
@@ -809,7 +829,7 @@ Nexus 独立 XeSS-FG 生效时，**F11** 和**补帧**页还会显示**实显帧
 
 点击节点选择要编辑的层。第 1 层与画质页共用设置；第 2–4 层的模型可继承主模型，外观和结果则分别独立选择继承第 1 层，均不是继承上一层。工作分辨率可继承基础分辨率；只有 Stage 的“与上一层相同”跟随上一 Pass。可以同模型不同外观，也可以不同模型共享结果编辑。增加层数会增加 GPU 工作并叠加颜色和光晕变化，建议从两层开始。
 
-叠层页分为**执行链**总览和醒目的**正在编辑 Pass N**，编辑区按**运行设置、外观与继承、结果**分组。节点显示配置阶段、解析模型和工作分辨率比例；各层实际工作尺寸紧邻参数，没有当前有效数据时显示“待确认”。**全部展开／全部收起**作用于本页或当前 Pass 的高级分组，常用设置始终可见；切换 Pass 会保留各层的折叠选择。细节稳定可在结果调整关闭时独立生效，完整规则可悬停**时域稳定**折叠头或展开该组查看。
+叠层页分为**执行链**总览和醒目的**正在编辑 Pass N**，编辑区按**运行设置、外观与继承、结果**分组。节点显示配置阶段、解析模型和工作分辨率比例；各层实际工作尺寸紧邻参数，没有当前有效数据时显示“待确认”。**全部展开／全部收起**作用于本页或当前 Pass 的高级分组，常用设置始终可见；切换 Pass 会保留各层的折叠选择。展开**时域稳定**即可调整 NR 改变量的平滑方式，关闭结果调整时也可使用。
 
 <a id="zh-two-pass-example"></a>
 ##### 实例：自然底层＋电影感第二层
@@ -1044,6 +1064,19 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 比例作用于宽高，50% 约四分之一像素。Render 基准为可用渲染区域，Upscaled 为 DLSS 输出区域，Present 为呈现帧。跟随输入时禁用比例滑条，保留其保存值。设置区显示已确认的实际尺寸，历史在诊断页。
 
+**中心画质优先**从 v1.0.0 起可用，默认关闭。开启后可在画面中指定一个区域保留更多细节，减少外围的 NR 处理开销。空间布局与工作分辨率分开调整。
+
+- **中心横向位置／中心纵向位置**移动高细节区域。横向默认距画面左边缘 **56%**，纵向默认距上边缘 **43%**。
+- **中心区域大小**在 **100%** 时使用默认宽高。调大可在更广的区域保留细节，也会增加 NR 的 GPU 耗时。
+- **过渡宽度**控制采样密度向外围降低的快慢，默认占画面各轴尺寸的 **11%**。
+- **外围采样密度**单独调整外围区域。**100%** 为默认密度，调低会减少边缘细节和 NR 的 GPU 开销。
+
+位置、大小和过渡宽度的可调范围随当前布局变化，使布局保持在画面内。调整一项时，其余值不变。选择**恢复默认空间布局**可还原所有布局参数，功能继续开启。
+
+上采样选「经典」。兼容路径需要原生运动和深度。DX12 和 DX11 桥接可同时使用固定或自适应分辨率。DX12 和 DX11 桥接的超分后路径适用于 SDR 单 Pass，或相同工作分辨率的连续双 Pass。兼容的 HDR 路径使用单 Pass、「显示」色彩处理和 Feed v1。DX12 覆盖相对线性 FP16、scRGB 和 HDR10（PQ），scRGB 或 HDR10 请明确选择「显示」。Vulkan 超分后使用兼容的 SDR 单 Pass。DX12 直接在补帧输入接入时使用兼容的 SDR 单 Pass；外部 XeFG 也可用单张 HDR10 底帧，需要原生引导、「显示」色彩处理与 Feed v1。其他配置沿用常规布局。F11 详细视图可看到已完成帧的布局和实际送模尺寸。
+
+《巫师 3》（DX12）和《Stray》（DX11 桥接）均已实机验证在固定 67% 工作分辨率下开启「中心画质优先」，使用相对线性 FP16 的超分后单 Pass。《巫师 3》的原生 DLSS-G 已实际读取超分后 NR 编辑的完整尺寸 HDR10 场景色。另一轮实机验证了外部 XeFG 在 4× 下使用空间编辑的 HDR10 单底帧。同工作分辨率的 SDR 双 Pass 通过了离线软件验证。另一次离屏测试中，真正的 AMD FSR SDK 收到了完整的 SDR 空间编辑底帧。Vulkan SDR 超分后已使用 NVIDIA NR 运行库通过显卡离屏验证。动态画面和 HDR 观感还需人工对照。
+
 <a id="zh-adaptive-resolution"></a>
 
 **自适应分辨率**：在核心画质中开启后，设置**目标输出 FPS**和**最低相对比例**，默认分别为 **60 FPS／67%**，范围为 **30–360 FPS／33–100%**。目标包含生成帧；各层手动分辨率作为上限，最低比例相对于各自上限计算。例如上限为 2560×1440，最低 67% 约为 1715×965，仍须满足原有阶段尺寸限制。目标既可拖动滑条，也可直接在数字框输入，例如 **116**。自动运行时，工作分辨率和比例显示只读的实际值；保存的手动上限可悬停查看，关闭自动后恢复原手动编辑。
@@ -1095,7 +1128,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 ![结果编辑器](images/ui/results-zh.webp)
 
-*基础调整、限制、细节与光晕、时域稳定。*
+*基础调整、限制、细节与光晕。图中的稳定控件为旧版界面。*
 
 | 分组／控件 | 默认 | 范围 | 含义 |
 | --- | --- | --- | --- |
@@ -1114,14 +1147,17 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 想减少暗部的 NR 效果，可开启**调整 NR 的外观**，先将**阴影设为 0.5**，中间调与高光保持 1，再按画面需要降至 0。阴影参数同时缩减该区域的亮暗和颜色变化；极暗处仍可能保留模型变化，设为 0 也不等于在暗部完全关闭 NR。模型仍照常运行。
 
-| 时序控件 | 默认／范围或选项 | 依赖与用途 |
-| --- | --- | --- |
-| 细节稳定（Detail stability） | **Auto／自动（推荐）**；Off／关；Always／始终 | 独立于结果调整。Auto 在兼容的放大后路径有可用游戏运动矢量时过滤。如果 NR 实际使用光流估算替代游戏运动矢量，Auto 不启用细节稳定；Always 仍可显式启用，包括在放大前。仍受资源与兼容检查限制，用于细节爬动、沸腾。 |
-| 稳定（Stabilize） | **Off**；Static／静态；Motion／运动 | 要求结果调整开启。时序平均宽广变化，静态适合静止视角，运动需要可用游戏运动矢量来跟随运动；可能延迟照明变化。开启后替代自动细节稳定过滤。 |
-| 稳定时间 | **60 ms**，**10–250 ms** | 仅稳定模式启用时可调；越长越稳，响应越慢。 |
-| 稳定细节 | **关** | 仅稳定模式启用时可调，也平滑小尺度变化。 |
+在结果编辑区展开**时域稳定**。它平滑的是 NR 带来的变化，关闭**调整 NR 的外观**后仍可使用。旧版界面会分别显示**细节稳定**和**稳定**。
 
-关闭结果调整会保留值；**细节稳定和共享上采样仍独立生效**，查看未过滤输出时也要检查它们。
+| 时域控件 | 默认／选项 | 用途 |
+| --- | --- | --- |
+| NR 时域稳定 | **自动**（默认）、**光流累积**、**光流累积+**、**关** | 本帧有有效的游戏运动矢量或已就绪的 AMD／NVIDIA 估算光流时，**自动**使用普通光流累积；缺少匹配的运动数据时只用当前帧。估算开关维持原设置。**累积+**更倾向于保留持续的变化。已保存的选择会保留。 |
+| 响应时间 | 全新安装为 **80 ms**；**10–250 ms** | 越长越稳，但响应新光照也越慢。 |
+| 也用于超分前 | 全新安装默认**关** | 默认用于兼容的超分后和 Present 路径；开启后，Render 阶段也可使用。 |
+
+NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准备好的 AMD 或 NVIDIA 光流。等待运动，或切镜、切换设置后重新建立历史时，NR 仍处理当前帧。黄色提示表示原本生效的时域稳定已连续超过两秒缺少可用运动。光流的普通置信度只影响历史占比。无法可靠匹配的区域使用当前 NR 结果，新显露区域仍有独立保护。
+
+升级会将旧设置转换为新控件，不会自动选用**累积+**。旧版**静态**模式现在也会跟随可用运动；缺少运动时使用当前帧结果。部分旧预设如果缺少判断模式所需的信息，保留当前模式，并在预览中说明原因。
 
 #### 逐层继承与历史
 
@@ -1132,7 +1168,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | NR 模型：继承主模型／A／B | **继承主模型** | 主模型选择，包括自动解析与回退；与另外两种继承独立。 |
 | 遮罩设置继承（Use Pass 1 mask settings） | **开** | 默认使用 Pass 1 的遮罩模式、混合模式、RGB 和深度阈值。关闭后可为此 Pass 分别设置这些值。 |
 | 继承第 1 层外观（Same as pass 1） | **开** | 仅模型风格参数：风格、局部色调、模型结构、人物／皮肤、人物遮罩、UI 修正。不继承模型选择、模型强度、HDR 传递、Color 或结果。独立皮肤仍是全链设置。 |
-| 继承第 1 层结果设置 | **开** | 结果开关、强度、基础／限制／细节／光晕、稳定设置与细节稳定。关闭后可编辑本层结果；上采样仍全链共用。 |
+| 继承 Pass 1 的结果与时域设置 | **开** | 继承 Pass 1 的结果调整和时域设置。关闭后可编辑本层保存的独立值。时域稳定按本层实际执行的阶段应用；上采样仍全链共用。 |
 
 即使继承外观，第 2–4 层仍有各自模型强度（1，0–2）、HDR 传递（1，0–1）、Color 强度（1，0–1）；HDR 项受来源限制，独立皮肤全链共用。链式历史默认开；关闭让额外层每帧重置，可能闪烁，仅供诊断。
 
@@ -1213,11 +1249,11 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 在**处理与兼容性 → 介入点**选择**超分后（Upscaled）**或**渲染（Render）**，可对符合条件的单层及同介入点多层组合启用 x2。模型按实际请求判断，可用 A、B 或解析为受支持模型的 Auto。Render 仍在每个基础帧运行原有 SR，Ray Reconstruction 走兼容的 Upscaled 路径。
 
-复用需要 NR Runtime 310.9.16.0、可写的当帧 HDR 颜色和匹配的深度、运动矢量及两轴 jitter 偏移。每轴偏移最大半个渲染像素，运动矢量须排除 jitter。多层使用时域滤波时，各层须使用当前介入点的完整分辨率。任一层使用更小的工作尺寸时，整组按原设置逐帧处理。仅空间 Look 的异尺寸组可在满足复用条件时使用 x2。单层 Upscaled 在较低工作尺寸且只需普通双线性缩放时也可复用，需要低格 Look 传输时则逐帧处理。跨介入点或实际绑定区域遮罩时继续逐帧处理，自适应分辨率准备与切档沿用原处理流程。
+复用需要 NR Runtime 310.9.16.0、可写的当帧 HDR 颜色和匹配的深度、运动矢量及两轴 jitter 偏移。每轴偏移最大半个渲染像素，运动矢量须排除 jitter。同介入点的全尺寸 Pass 在兼容组合下可同时使用时域稳定和 x2。较低工作尺寸或只能复用整组最后结果的组合，若仍符合 x2 条件，则优先隔帧复用，整组或本档暂停累积。低分辨率的单层 Upscaled 使用普通双线性缩放、且空间结果调整为中性时也可复用；需要低格 Look 传输时则逐帧处理。跨介入点或实际绑定区域遮罩时继续逐帧处理，自适应分辨率准备与切档沿用原处理流程。
 
 符合上述条件的 DX11 SR 后输出也适用同一复用规则，包括第三方提供的 D3D12 输出，以及原生 DX11 Bridge 的共享输出。原生 Bridge 完成 GPU 处理后才向游戏回拷；缺少 jitter 时按原设置逐帧处理，交付未完成时保留游戏原画，恢复后先刷新。
 
-同开**自适应分辨率**和 **x2** 即请求组合。合格的上限尺寸可继续复用，实际换档后先刷新。原生 DX12 超分后的低档复用需要可用的已备档、单层模型 B、全幅 FP16、双线性缩放、无实际 Look 滤波以及同一输出的 FG 关闭凭据。FPS 暂时缺测时，已合法生效的低档保留尺寸和复用节奏，自动调档等待新样本。组合条件不齐时，低档可按原路径逐帧处理。原生 Bridge 的自适应低档按逐帧处理。
+同开**自适应分辨率**和 **x2** 即请求组合。合格的上限尺寸可继续复用，实际换档后先刷新。原生 DX12 超分后的低档复用需要可用的已备档、单层模型 B、全幅 FP16、双线性缩放、空间结果调整为中性，以及同一输出的 FG 关闭凭据。FPS 暂时缺测时，已合法生效的低档保留尺寸和复用节奏，自动调档等待新样本。组合条件不齐时，低档可按原路径逐帧处理。原生 Bridge 的自适应低档按逐帧处理。
 
 原生 DLSS FG 的 **Pre-FG Present x2** 也使用同一开关。选择 Present 并启用 Pre-FG 处理后，可在帧身份可靠、游戏提供完整输入、实际使用兼容上限尺寸的路径刷新／复用。同帧后续 MFG 可以沿用仍有效的完整结果，包括逐帧生成的结果。缺少可靠输入时沿用普通 Pre-FG 退路。《巫师 3》的早侧颜色交接及晚侧整组内容版本仍有阻塞。普通 Present 保留默认「每帧」。这些组合的动态画质和主观流畅度留待人工验收。
 
@@ -1323,7 +1359,7 @@ P0 Present diagnostics 用于复现具体缺陷。日常保留 **SDR 恢复 Off�
 | Present SDR 恢复 | 新配置／正常迁移为 **Off（推荐）**；Legacy（继承）、Legacy Auto、Legacy Every block、Legacy Smooth | 仅策略有效且可写的 SDR Present；已有显式诊断选择可保留。Off 避免旧逐块扣除引起暗带／文本框。 |
 | Present HDR 底值 | **Off（推荐）**；Legacy、Legacy Smooth | 仅 HDR 策略及域有效时，查看原因和只读状态。 |
 | 绕过 HDR 底值 | **关**，仅会话 | 保留测量与历史，只跳过应用，不保存。 |
-| 绕过 SDR 恢复／宿主外观 | **关** | 分离恢复或宿主重塑／细节稳定问题，绕过宿主外观仍保留模型输入采样。 |
+| 绕过 SDR 恢复／宿主外观 | **关** | 单独排查恢复、宿主结果调整或时域稳定。绕过宿主外观仍保留模型输入采样。 |
 | Present 模型 UI | **Inherit／继承**；强制关／开 | 覆盖 Present 各层最终模型 UI 标志，改动重置历史。 |
 | Present 诊断引导 | **Inherit／继承**；要求真实／中性 | 要求真实时，缺少匹配资源即拒绝。 |
 | 捕获阶段平面 | **关** | 截图额外保存同帧诊断数据，含原始浮点平面。 |

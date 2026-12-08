@@ -42,6 +42,7 @@ struct Layer {
 struct Decision {
   Anchors anchors = Anchors::NONE;
   EditReuseBlock reason = EditReuseBlock::NONE;
+  bool suspend_accumulation = false;
 };
 
 constexpr Decision DecideGroup(std::span<const Layer> layers, uint32_t encoding) {
@@ -56,8 +57,9 @@ constexpr Decision DecideGroup(std::span<const Layer> layers, uint32_t encoding)
   if (!active_layers) return {.reason = EditReuseBlock::PASSES};
   // Codec encoding 1 is linear HDR. Temporal anchors use the full-grid
   // validity footprint across the complete group, including spatial layers.
-  if (encoding != 1u || (temporal_look && !full_working_grid)) return {.reason = EditReuseBlock::GEOMETRY};
-  return {.anchors = (temporal_look ? Anchors::PER_LAYER : Anchors::TERMINAL)};
+  if (encoding != 1u) return {.reason = EditReuseBlock::GEOMETRY};
+  if (temporal_look && full_working_grid) return {.anchors = Anchors::PER_LAYER};
+  return {.anchors = Anchors::TERMINAL, .suspend_accumulation = temporal_look};
 }
 
 }  // namespace edit_reuse_policy

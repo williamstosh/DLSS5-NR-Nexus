@@ -201,7 +201,7 @@ int main(int argc, char** argv) {
         "NRPresentHdrPedestalConfigVersion=1\r\nNRDisplayPedestal=2\r\n"
         "NRDebugBypassSdrRestore=1\r\nNRDebugBypassHdrPedestal=1\r\n";
     const std::string current_global = "ConfigVersion=" + std::to_string(runtime::kConfigVersion) + "\r\n";
-    Check(runtime::kConfigVersion == 8, "production global schema is v8");
+    Check(runtime::kConfigVersion == 9, "production global schema is v9");
     const bool migration = test_case.starts_with("pre8-");
     std::string addon;
     if (migration) {
@@ -229,6 +229,21 @@ int main(int argc, char** argv) {
                       (test_case == "pre8-malformed-sdr-version"
                            ? "NRPresentSdrRestoreConfigVersion=garbage" : "NRPresentSdrRestoreConfigVersion=99"));
       }
+    } else if (test_case == "accumulation-existing-empty") {
+      addon = "ConfigVersion=8\r\n" + policy_keys;
+    } else if (test_case == "accumulation-only-legacy") {
+      addon = "NRDetailStability=1\r\n";
+    } else if (test_case == "accumulation-layered") {
+      addon = "ConfigVersion=8\r\nNRLookMode=0\r\nNRDetailStability=0\r\n"
+              "NRPass3LookFollowPass1=0\r\nNRPass3LookMode=1\r\nNRPass3LookStabilize=1\r\n"
+              "NRPass3LookStabilizeMs=92\r\nNRPass3DetailStability=1\r\n"
+              "NRPass4LookFollowPass1=1\r\nNRPass4LookMode=1\r\nNRPass4LookStabilize=2\r\n"
+              "NRPass4LookStabilizeMs=111\r\nNRPass4DetailStability=1\r\n";
+    } else if (test_case == "accumulation-explicit-current") {
+      addon = "ConfigVersion=8\r\nNRLookMode=1\r\nNRLookStabilize=1\r\nNRLookStabilizeMs=60\r\n"
+              "NREditAccumulationMode=2\r\nNREditAccumulationMs=87\r\nNREditAccumulationPreSR=0\r\n"
+              "NRPass2LookFollowPass1=0\r\nNRPass2EditAccumulationMode=0\r\n"
+              "NRPass3LookFollowPass1=0\r\nNRPass3EditAccumulationMode=3\r\n";
     } else if (test_case == "old-arbitrary") {
       addon = "UnregisteredPersistentKnob=42\r\n";
     } else if (test_case == "old-registry") {
@@ -251,13 +266,15 @@ int main(int argc, char** argv) {
       } else if (test_case == "presets") {
         addon += "NRPresentRestoreScope=1\r\nNRPresentRestoreScopeConfigVersion=1\r\n"
                  "NeuralUplift=0\r\nNRIntensity=0.75\r\nNRPreset=1\r\nNRPasses=2\r\n"
-                 "NRLookMode=1\r\nNRLookStrength=1.4\r\nNRDetailStability=1\r\n"
+                 "NRLookMode=1\r\nNRLookStrength=1.4\r\nNREditAccumulationMode=0\r\n"
                  "NRPass4LookFollowPass1=0\r\nNRPass4LookMode=1\r\nNRPass4LookStrength=0.42\r\n"
                  "UnregisteredPersistentKnob=42\r\nEnableHooks=0\r\nDX11Source=auto\r\n";
       } else if (test_case == "scope0" || test_case == "select" || test_case == "save-fail-scope"
           || test_case == "save-fail-version" || test_case == "reset") {
         addon += "NRPresentRestoreScope=0\r\nNRPresentRestoreScopeConfigVersion=1\r\n";
-        if (test_case == "reset") addon += "UnregisteredPersistentKnob=42\r\n";
+        if (test_case == "reset") {
+          addon += "UnregisteredPersistentKnob=42\r\nNREditAccumulationMode=0\r\nNRPass2EditAccumulationMode=3\r\n";
+        }
       } else if (test_case == "scope1" || test_case == "online-update") {
         addon += "NRPresentRestoreScope=1\r\nNRPresentRestoreScopeConfigVersion=1\r\n";
       } else if (test_case == "malformed-scope") {
@@ -276,11 +293,12 @@ int main(int argc, char** argv) {
                 "NRPresentHdrPedestalPolicy=99\r\nNRPresentHdrPedestalConfigVersion=99\r\n"
                 "NRPresentRestoreScope=0\r\nNRPresentRestoreScopeConfigVersion=1\r\n";
       } else if (test_case.starts_with("pass-result-")) {
+        addon = "ConfigVersion=8\r\n" + policy_keys;
         addon += "NRPresentRestoreScope=1\r\nNRPresentRestoreScopeConfigVersion=1\r\nNRLookMode=1\r\nNRLookStrength=1.4\r\nNRLookHalo=0.3\r\nNRLookStabilize=1\r\nNRDetailStability=1\r\n";
         if (test_case == "pass-result-custom") {
           addon += "NRPass2LookFollowPass1=0\r\nNRPass2LookMode=1\r\nNRPass2LookStrength=0.4\r\nNRPass2LookHalo=0.8\r\nNRPass2LookStabilize=2\r\nNRPass2LookStabilizeMs=120\r\nNRPass2DetailStability=1\r\nNRPass3LookFollowPass1=0\r\nNRPass3LookMode=0\r\nNRPass3DetailStability=1\r\n";
         } else if (test_case == "pass-result-invalid") {
-          addon += "NRPass2LookFollowPass1=0\r\nNRPass2LookMode=1\r\nNRPass2LookStrength=nan\r\nNRPass2LookHalo=99\r\nNRPass2LookDetailRadius=-1\r\nNRPass2LookStabilize=9\r\nNRPass2LookStabilizeMs=9999\r\nNRPass2DetailStability=9\r\n";
+          addon += "NRPass2LookFollowPass1=0\r\nNRPass2LookMode=1\r\nNRPass2LookStrength=nan\r\nNRPass2LookHalo=99\r\nNRPass2LookDetailRadius=-1\r\nNRPass2LookStabilize=9\r\nNRPass2LookStabilizeMs=9999\r\nNRPass2DetailStability=9\r\nNRPass2EditAccumulationMode=99\r\nNRPass2EditAccumulationMs=9999\r\n";
         }
       } else if (test_case.starts_with("legacy-core-")) {
         addon += "NRPresentRestoreScope=1\r\nNRPresentRestoreScopeConfigVersion=1\r\n"
@@ -922,7 +940,7 @@ int main(int argc, char** argv) {
           if (setting->b != nullptr) {
             fallback = setting->fallback != 0.f;
             type = "boolean";
-          } else if (setting->u != nullptr) {
+          } else if (setting->IsInteger()) {
             fallback = static_cast<uint32_t>(setting->fallback);
             type = "integer";
           } else {
@@ -978,7 +996,9 @@ int main(int argc, char** argv) {
       }
       for (const auto& section : runtime::kSettingSections) {
         for (const auto* setting : section) {
-          Check(rule_counts[setting->key] == 1, (std::string("Registry coverage: ") + setting->key).c_str());
+          const bool global_intent = setting == &runtime::kSetFoveatedEnabled || setting->spatial_field != nullptr;
+          Check(rule_counts[setting->key] == (global_intent ? 0u : 1u),
+                (std::string("Registry coverage: ") + setting->key).c_str());
         }
       }
       for (const auto& setting : adapter::kExtraSettings) {
@@ -1143,6 +1163,32 @@ int main(int argc, char** argv) {
         }), "Missing v1 fields and unchanged raw model requests are never rewritten.");
       }
       Check(apply(quality_original.settings), "Restore configuration after four-field Quality regression.");
+      {
+        const auto original_enabled = runtime::kSetFoveatedEnabled.Get();
+        const auto original_size = runtime::kSetFoveatedCenterSize.Get();
+        runtime::kSetFoveatedEnabled.Commit(1.f);
+        runtime::kSetFoveatedCenterSize.Commit(125.f);
+        const auto layout = runtime::ReadFoveatedLayout();
+        Check(runtime::kSetFoveatedEnabled.Get() == 1.f && layout.center_size == 125u,
+              "Prepare nondefault global foveated intent through the real settings.");
+        const auto full = capture();
+        const auto slot = runtime::profile_ui::Snapshot();
+        const Json excluded{{"NRFoveatedEnabled", false}, {"NRFoveatedCenterX", 56u}, {"NRFoveatedCenterY", 43u},
+                            {"NRFoveatedTransitionWidth", 11u}, {"NRFoveatedCenterSize", 100u},
+                            {"NRFoveatedOuterDensity", 100u}};
+        for (const auto& [key, value] : excluded.items()) {
+          Check(!full.settings.contains(key) && !slot.contains(key), ("Foveated intent stays out of Full/Slot: " + key).c_str());
+        }
+        const auto ini = Bytes();
+        Check(apply(excluded) && Bytes() == ini && runtime::ReadFoveatedLayout() == layout
+                  && runtime::kSetFoveatedEnabled.Get() == 1.f,
+              "Explicit foveated values in an external Full preset leave the player's global settings untouched.");
+        runtime::LoadConfiguration();
+        Check(runtime::ReadFoveatedLayout() == layout && runtime::kSetFoveatedEnabled.Get() == 1.f,
+              "Foveated settings are read back from their own persistent configuration.");
+        runtime::kSetFoveatedCenterSize.Commit(original_size);
+        runtime::kSetFoveatedEnabled.Commit(original_enabled);
+      }
       const auto saved_passes = runtime::stack_passes.load();
       Check(apply({{"NRPasses", 1u}}), "Prepare multipass expansion preview.");
       const auto floating_passes = adapter::Preview({.scope = presets::Scope::QUALITY_MULTIPASS,
@@ -1237,7 +1283,7 @@ int main(int argc, char** argv) {
         for (const uint32_t pass_model : {1u, 2u}) {
           for (uint32_t passes = 1; passes <= 4; ++passes) {
             Check(apply({{"NRPreset", main_model}, {"NRPasses", passes}, {"NRLookMode", true}, {"NRLookStrength", 1.25f},
-                         {"NRDetailStability", 1u}, {"NRPass2Preset", pass_model}, {"NRPass3Preset", pass_model},
+                         {"NREditAccumulationMode", 0u}, {"NRPass2Preset", pass_model}, {"NRPass3Preset", pass_model},
                          {"NRPass4Preset", pass_model}, {"NRPass2FollowPass1", true},
                          {"NRPass2LookFollowPass1", true}, {"NRPass3LookFollowPass1", true}, {"NRPass4LookFollowPass1", true}}),
                   "A/A A/B B/A B/B batch applies for passes 1-4.");
@@ -1656,21 +1702,89 @@ int main(int argc, char** argv) {
         runtime::look_strength = old_strength;
       }
     }
+    using renodx::addons::dlss5::look::AccumulationMode;
+    if (test_case == "new" || test_case == "empty-section") {
+      const auto after_sr = runtime::LookSettingsSnapshots(true);
+      const auto before_sr = runtime::LookSettingsSnapshots(false);
+      Check(runtime::kLookResult[0].accumulation_mode.Get() == static_cast<float>(AccumulationMode::AUTO)
+                && after_sr[0].accumulation == AccumulationMode::OPTICAL_FLOW && after_sr[0].accumulation_ms == 80.f
+                && before_sr[0].accumulation == AccumulationMode::OFF
+                && !runtime::temporal_guide_estimation_enabled.load(),
+            "first install defaults to Auto at 80 ms without enabling guide estimation or pre-SR");
+    }
+    if (test_case.starts_with("accumulation-")) {
+      const auto check = [&] {
+        const auto after_sr = runtime::LookSettingsSnapshots(true);
+        const auto before_sr = runtime::LookSettingsSnapshots(false);
+        if (test_case == "accumulation-existing-empty") {
+          Check(runtime::kLookResult[0].accumulation_mode.Get() == static_cast<float>(AccumulationMode::AUTO)
+                    && after_sr[0].accumulation == AccumulationMode::OPTICAL_FLOW && after_sr[0].accumulation_ms == 103.f
+                    && before_sr[0].accumulation == AccumulationMode::OFF,
+                "v8 without a stored choice uses Auto while keeping the 103 ms response");
+        } else if (test_case == "accumulation-only-legacy") {
+          Check(after_sr[0].accumulation == AccumulationMode::OFF,
+                "a retired key alone is existing-install evidence and preserves the opt-out");
+        } else if (test_case == "accumulation-layered") {
+          Check(before_sr[0].accumulation == AccumulationMode::OFF
+                    && after_sr[1].accumulation == AccumulationMode::OPTICAL_FLOW
+                    && after_sr[1].accumulation_ms == 103.f && before_sr[1].accumulation == AccumulationMode::OFF
+                    && runtime::kLookResult[0].accumulation_mode.Get() == static_cast<float>(AccumulationMode::AUTO),
+                "the follower keeps the explicit legacy Auto choice");
+          Check(before_sr[2].accumulation == AccumulationMode::OPTICAL_FLOW && before_sr[2].accumulation_ms == 92.f,
+                "independent pass 3's active manual mode wins over legacy Detail Off");
+          Check(before_sr[3].accumulation == AccumulationMode::OFF
+                    && after_sr[3].accumulation_ms == 103.f
+                    && runtime::pass_look_result[2].accumulation_mode.load() == 1
+                    && runtime::pass_look_result[2].accumulation_ms.load() == 111.f
+                    && runtime::pass_look_result[2].accumulation_pre_sr.load(),
+                "pass 4 inherits without losing its dormant migrated tuple");
+        } else {
+          Check(after_sr[0].accumulation == AccumulationMode::OPTICAL_FLOW_PLUS && after_sr[0].accumulation_ms == 87.f
+                    && before_sr[0].accumulation == AccumulationMode::OFF,
+                "explicit current fields independently take precedence over the legacy manual tuple");
+          Check(after_sr[1].accumulation == AccumulationMode::OFF
+                    && runtime::kLookResult[2].accumulation_mode.Get() == static_cast<float>(AccumulationMode::AUTO)
+                    && after_sr[2].accumulation == AccumulationMode::OPTICAL_FLOW,
+                "saved Plus, Off and Auto remain distinct for independent passes");
+        }
+      };
+      check();
+      Check(Read("ConfigVersion") == std::to_string(runtime::kConfigVersion)
+                && Read("NREditAccumulationMode") != "<absent>" && Read("NREditAccumulationMs") != "<absent>"
+                && Read("NREditAccumulationPreSR") != "<absent>",
+            "migration durably writes the new choices and schema");
+      for (const auto& keys : renodx::addons::dlss5::look::kAccumulationKeys) {
+        Check(!WasWritten(keys.old_manual) && !WasWritten(keys.old_time)
+                  && !WasWritten(keys.old_manual_detail) && !WasWritten(keys.old_detail),
+              "retired input fields are never written");
+      }
+      runtime::LoadConfiguration();
+      check();
+      if (test_case == "accumulation-layered") {
+        runtime::kSetPassLookFollow[2].Commit(0.f);
+        const auto before_sr = runtime::LookSettingsSnapshots(false);
+        Check(before_sr[3].accumulation == AccumulationMode::OPTICAL_FLOW && before_sr[3].accumulation_ms == 111.f,
+              "turning inheritance off exposes the retained pass 4 configuration");
+      }
+    }
     if (test_case.starts_with("pass-result-")) {
       auto result = runtime::LookSettingsSnapshots(false);
-      Check(result[0].strength == 1.4f && result[0].halo == 0.3f && result[0].stabilize == 1u,
-            "main result controls retain the existing keys");
+      Check(result[0].strength == 1.4f && result[0].halo == 0.3f
+                && result[0].accumulation == AccumulationMode::OPTICAL_FLOW && result[0].accumulation_ms == 60.f,
+            "main result controls retain the existing spatial keys and migrate active manual stabilization");
       if (test_case == "pass-result-default") {
         for (uint32_t pass = 1; pass < runtime::kMaxNrPasses; ++pass) {
           Check(runtime::pass_look_result[pass - 1].follow.load()
                     && result[pass].strength == result[0].strength && result[pass].halo == result[0].halo
-                    && result[pass].stabilize == result[0].stabilize,
+                    && result[pass].accumulation == result[0].accumulation
+                    && result[pass].accumulation_ms == result[0].accumulation_ms,
                 "old configuration applies the shared result to every pass unchanged");
         }
       } else if (test_case == "pass-result-custom") {
-        Check(result[1].strength == 0.4f && result[1].halo == 0.8f && result[1].stabilize == 2u
-                  && result[1].stabilize_ms == 120.f, "pass 2 resolves independent gains, limits and temporal settings");
-        Check(result[2].strength == 1.f && result[2].halo == 0.f && result[2].stabilize == 0u,
+        Check(result[1].strength == 0.4f && result[1].halo == 0.8f
+                  && result[1].accumulation == AccumulationMode::OPTICAL_FLOW && result[1].accumulation_ms == 120.f,
+              "pass 2 resolves independent gains, limits and the migrated ordinary temporal mode");
+        Check(result[2].strength == 1.f && result[2].halo == 0.f && result[2].accumulation == AccumulationMode::OFF,
               "pass 3 can disable result shaping independently");
         Check(result[3].strength == result[0].strength, "pass 4 continues inheriting the main settings");
         const renodx::addons::dlss5::look::Frame frame{.nr_width = 640, .nr_height = 360, .full_width = 640, .full_height = 360};
@@ -1689,15 +1803,16 @@ int main(int argc, char** argv) {
         runtime::LoadConfiguration();
         Check(runtime::LookSettingsSnapshots(false)[1].strength == 0.4f,
               "independent result values survive a configuration reload");
-          runtime::ResetSettings({runtime::kPassLookResultSettings});
+        runtime::ResetSettings({runtime::kPassLookResultSettings});
         Check(runtime::pass_look_result[0].follow.load() && runtime::pass_look_result[0].strength.load() == 1.f,
               "result reset restores inheritance and stored defaults");
       } else {
         Check(result[1].strength == 1.f && result[1].halo == 1.f && result[1].detail_radius == 0.25f
-                  && result[1].stabilize == 0u, "invalid result values use the established defaults");
-        Check(runtime::pass_look_result[0].stabilize_ms.load() == 250.f
-                  && runtime::pass_look_result[0].detail_stability.load() == runtime::defaults::kDetailStability,
-              "invalid temporal settings are sanitized");
+                  && result[1].accumulation == AccumulationMode::OFF, "invalid result values use the established defaults");
+        Check(runtime::LookSettingsSnapshots(true)[1].accumulation == AccumulationMode::OPTICAL_FLOW
+                  && runtime::pass_look_result[0].accumulation_ms.load() == 250.f
+                  && !runtime::pass_look_result[0].accumulation_pre_sr.load(),
+              "invalid modes use legacy Auto while explicit current response is clamped");
       }
     }
     Check(reads > 0, "production load called real ReShade typed/raw boundary");
@@ -1710,7 +1825,7 @@ int main(int argc, char** argv) {
       const bool read_only = test_case == "pre8-future-scope" || test_case == "pre8-future-policy"
           || test_case == "pre8-malformed-sdr-version" || test_case == "pre8-future-sdr-version";
       if (read_only) {
-        Check(Read("ConfigVersion") == "7" && !WasWritten("ConfigVersion"), "unsupported schema is not stamped v8");
+        Check(Read("ConfigVersion") == "7" && !WasWritten("ConfigVersion"), "unsupported schema is not stamped current");
         if (test_case == "pre8-future-scope") {
           Check(Read(VERSION_KEY) == "99" && Read(SCOPE_KEY) == "0", "future scope pair preserved");
           Check(!WasWritten(SCOPE_KEY) && !WasWritten(VERSION_KEY), "future scope receives no writes");
@@ -1746,7 +1861,7 @@ int main(int argc, char** argv) {
               "migrated policies store current schemas");
         Check(Read("NRDebugBypassSdrRestore") == "0" && Read("NRDebugBypassHdrPedestal") == "0",
               "migration clears restore bypass flags");
-        Check(Read("ConfigVersion") == "8", "successful migration stamps v8");
+        Check(Read("ConfigVersion") == std::to_string(runtime::kConfigVersion), "successful migration stamps current schema");
         for (const auto& event : writes) {
           if (event.key == "ConfigVersion") Check(event.pair_present_at_global, "recommended settings verified before stamp");
         }
@@ -1791,7 +1906,11 @@ int main(int argc, char** argv) {
             "reset persists SDR Off and HDR Off");
       Check(Read("NRDebugBypassSdrRestore") == "0" && Read("NRDebugBypassHdrPedestal") == "0",
             "reset persists false restore bypass flags");
-      Check(Read("ConfigVersion") == "8", "reset preserves the current schema8 stamp");
+      Check(Read("ConfigVersion") == std::to_string(runtime::kConfigVersion), "reset preserves current schema");
+      Check(Read("NREditAccumulationMode") == "3" && Read("NRPass2EditAccumulationMode") == "3"
+                && runtime::LookSettingsSnapshots(true)[0].accumulation == AccumulationMode::OPTICAL_FLOW
+                && !runtime::temporal_guide_estimation_enabled.load(),
+            "factory reset saves Auto for both passes without enabling the estimator");
       for (const auto& event : writes) {
         if (event.key == "ConfigVersion") Check(event.pair_present_at_global, "reset verifies restore defaults before stamp");
       }
@@ -1803,6 +1922,8 @@ int main(int argc, char** argv) {
       CheckPair("1");
       Check(!Configuration().inherited && Configuration().scope == scope::Scope::FINAL_PRESENT_AND_PRE_FG,
             "model selection leaves explicit restore scope unchanged");
+    } else if (test_case.starts_with("accumulation-")) {
+      // Dedicated configuration and persistence assertions above.
     } else if (test_case == "v8-legacy-key") {
       CheckPair("0");
       Check(!Configuration().inherited && Configuration().scope == scope::Scope::FINAL_PRESENT_ONLY,
@@ -1810,7 +1931,7 @@ int main(int argc, char** argv) {
       Check(runtime::present_sdr_restore_policy.load() == 1,
             "v8 missing SDR formal policy loads Off despite legacy NRSdrBlackRestore");
       Check(Bytes() == before && std::all_of(writes.begin(), writes.end(), [](const WriteEvent& event) {
-              return event.key == "ConfigVersion" && event.value == "8";
+              return event.key == "ConfigVersion" && event.value == std::to_string(runtime::kConfigVersion);
             }), "v8 missing SDR policy preserves explicit configuration; same-version stamp is allowed");
     } else if (test_case == "new" || test_case == "empty-section" || test_case == "old-registry") {
       Check(!Configuration().inherited && Configuration().scope == scope::Scope::FINAL_PRESENT_AND_PRE_FG,

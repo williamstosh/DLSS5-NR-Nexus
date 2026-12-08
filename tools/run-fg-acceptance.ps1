@@ -15,6 +15,8 @@ param(
     [switch]$StartNrDisabled,
     [switch]$EnableStreamlineFallback,
     [switch]$SrOnly,
+    [switch]$DisableOptiScalerFg,
+    [switch]$PassThroughOptiScalerFg,
     [switch]$CleanEnvironment,
     [switch]$BlockOptionalHudless,
     [ValidateRange(-1,1)][int]$XeFGUiComposition = -1,
@@ -31,6 +33,9 @@ param(
     [ValidateRange(-1,3)][int]$NrPass3Stage = -1,
     [ValidateRange(-1,3)][int]$NrPass4Stage = -1,
     [ValidateRange(-1,1)][int]$NrEditReuse = -1,
+    [ValidateRange(-1,3)][int]$NrCodecMode = -1,
+    [ValidateRange(-1,2)][int]$NrFeedMode = -1,
+    [string]$LookReplaySourceResolution,
     [switch]$UncapGameFps,
     [switch]$XeFgGpuCapture,
     [switch]$XeFgExtensionLogging,
@@ -53,8 +58,21 @@ $ErrorActionPreference = 'Stop'
 if ($PSBoundParameters.ContainsKey('UpdatePreferencesPath') -and (-not $RestoreInstallation -or $InstallOnly)) {
     throw '-UpdatePreferencesPath requires -RestoreInstallation and a game run; -InstallOnly is not supported.'
 }
+if ($LookReplaySourceResolution -and (-not $RestoreInstallation -or $InstallOnly -or -not $SrOnly -or
+        -not $DisableOptiScalerFg -or -not $CaptureScript -or $NrHookPoint -ne 0 -or $NrPasses -ne 2 -or
+        $NrPass2Stage -ne 0 -or $NrCodecMode -ne 3 -or $NrFeedMode -ne 1 -or $StartNrDisabled -or
+        $UncapGameFps -or $ShowGameHud -or $NrEditReuse -ge 0 -or $ControlMaskCase)) {
+    throw 'Look replay source requires a restored automatic two-pass Upscaled Display/Feed v1 capture without frame generation.'
+}
 if ($UncapGameFps -and (-not $RestoreInstallation -or $InstallOnly)) {
     throw 'UncapGameFps requires a restored test session, not InstallOnly.'
+}
+if ($DisableOptiScalerFg -and (-not $RestoreInstallation -or $InstallOnly)) {
+    throw 'DisableOptiScalerFg requires a restored test session, not InstallOnly.'
+}
+if ($PassThroughOptiScalerFg -and (-not $RestoreInstallation -or $InstallOnly -or $DisableOptiScalerFg -or
+        $CleanEnvironment -or $SrOnly -or $ControlMaskCase -or $XeFGUiComposition -ge 0)) {
+    throw 'PassThroughOptiScalerFg requires a restored game run without another FG override.'
 }
 if ($NrEditReuse -ge 0 -and (-not $RestoreInstallation -or $InstallOnly -or $ControlMaskCase -or $SrOnly -or
         $NrPreset -ne 2 -or $NrPasses -ne 1 -or $NrHookPoint -ne 2 -or
@@ -144,7 +162,8 @@ if ($XeFGUiComposition -ge 0 -and (-not $RestoreInstallation -or $InstallOnly)) 
     throw 'UI Composition tests require a protected session and -RestoreInstallation'
 }
 if (($TelemetrySeconds -ge 0 -or $SrOnly -or $NrRuntimePath -or $NrPreset -ge 0 -or $NrPass2Preset -ge 0 -or $NrPasses -gt 0 -or
-        $EnableStreamlineFallback -or $NrHookPoint -ge 0 -or $NrPass2Stage -ge 0 -or $NrPass3Stage -ge 0 -or $NrPass4Stage -ge 0) -and
+        $EnableStreamlineFallback -or $NrHookPoint -ge 0 -or $NrPass2Stage -ge 0 -or $NrPass3Stage -ge 0 -or
+        $NrPass4Stage -ge 0 -or $NrCodecMode -ge 0 -or $NrFeedMode -ge 0) -and
     (-not $RestoreInstallation -or $InstallOnly)) {
     throw 'Model tests require a protected session and -RestoreInstallation; -InstallOnly is not supported.'
 }
@@ -163,6 +182,92 @@ function Get-FgAcceptanceRuntimePlan {
         reused=($requestedHash -eq $installedHash)
     }
 }
+function Get-FgAcceptanceCompanionPlan {
+    param($Expected, [string]$CandidatePath, [string]$GameDirectory, [bool]$CanRestore)
+    if ($null -eq $Expected) { return $null }
+    if (-not $CanRestore) { throw 'A temporal companion fixture requires a protected game run with -RestoreInstallation.' }
+    $relative = 'nexus-temporal/nexus-temporal.dll'
+    $source = Join-Path (Split-Path -LiteralPath $CandidatePath) $relative
+    $installed = Join-Path $GameDirectory $relative
+    if ($Expected.sha256 -notmatch '^[A-Fa-f0-9]{64}$') { throw 'The candidate temporal companion needs its SHA-256.' }
+    foreach ($path in @($source, $installed)) {
+        $file = Get-Item -LiteralPath $path
+        $directory = Get-Item -LiteralPath $file.DirectoryName
+        if ($file.PSIsContainer -or $file.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) -or
+                $directory.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw 'Invalid temporal companion file or directory.' }
+    }
+    $plan = Get-FgAcceptanceRuntimePlan $source $installed
+    if ($plan.sha256 -ne $Expected.sha256) { throw 'Frozen candidate temporal companion hash mismatch.' }
+    return $plan
+}
+
+function Get-FgAcceptanceOpenFileHash([IO.Stream]$Stream) {
+    $Stream.Position = 0
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Stream))
+}
+
+function Write-FgAcceptanceProtectedFile([IO.Stream]$Source, [IO.FileStream]$Target, [string]$Digest) {
+    $Source.Position = 0
+    $Target.Position = 0
+    $Source.CopyTo($Target)
+    $Target.SetLength($Target.Position)
+    $Target.Flush($true)
+    if ((Get-FgAcceptanceOpenFileHash $Target) -ne $Digest) { throw 'Protected fixture write verification failed.' }
+}
+
+function Set-FgAcceptanceProtectedFixture([IO.Stream]$Source, $Plan, $Original) {
+    if ($Original.path -ne $Plan.installed_path -or $Original.sha256 -ne $Plan.original_sha256) {
+        throw 'Missing matching original fixture backup.'
+    }
+    $backup = $installed = $null
+    try {
+        $backup = [IO.File]::Open($Original.backup, 'Open', 'Read', 'Read')
+        $installed = [IO.File]::Open($Plan.installed_path, 'Open', 'ReadWrite', 'None')
+        if ((Get-FgAcceptanceOpenFileHash $source) -ne $Plan.sha256 -or
+                (Get-FgAcceptanceOpenFileHash $installed) -ne $Plan.original_sha256 -or
+                (Get-FgAcceptanceOpenFileHash $backup) -ne $Original.sha256) {
+            throw 'Protected fixture or its backup changed before installation.'
+        }
+        try {
+            Write-FgAcceptanceProtectedFile $source $installed $Plan.sha256
+        } catch {
+            $writeError = $_
+            # Keep the destination locked until our own incomplete write has been undone.
+            try { Write-FgAcceptanceProtectedFile $backup $installed $Original.sha256 } catch {
+                throw "Fixture install failed ($($writeError.Exception.Message)); its rollback failed ($($_.Exception.Message)). Preserve the original D: backup."
+            }
+            throw $writeError
+        }
+    } finally {
+        foreach ($file in @($installed, $backup)) { if ($file) { $file.Dispose() } }
+    }
+}
+
+function Set-FgAcceptanceCompanionFixture($Plan, $Original) {
+    if ($null -eq $Plan -or $Plan.reused) { return }
+    $source = [IO.File]::Open($Plan.requested_path, 'Open', 'Read', 'Read')
+    try { Set-FgAcceptanceProtectedFixture $source $Plan $Original } finally { $source.Dispose() }
+}
+
+function Restore-FgAcceptanceProtectedFixture($Plan, $Original) {
+    if (-not (Test-Path -LiteralPath $Original.path -PathType Leaf)) { return $false }
+    $installed = $backup = $null
+    try {
+        $installed = [IO.File]::Open($Original.path, 'Open', 'ReadWrite', 'None')
+        $digest = Get-FgAcceptanceOpenFileHash $installed
+        if ($digest -eq $Original.sha256) { return $true }
+        if ($digest -ne $Plan.sha256) { return $false }
+        $backup = [IO.File]::Open($Original.backup, 'Open', 'Read', 'Read')
+        if ((Get-FgAcceptanceOpenFileHash $backup) -ne $Original.sha256) {
+            throw 'Original protected fixture backup no longer matches.'
+        }
+        Write-FgAcceptanceProtectedFile $backup $installed $Original.sha256
+        return $true
+    } finally {
+        foreach ($file in @($installed, $backup)) { if ($file) { $file.Dispose() } }
+    }
+}
+
 function Remove-FgAcceptanceBinaryBackups {
     param([Parameter(Mandatory)][string]$ReceiptPath, [switch]$CurrentRun, [switch]$LegacyProcessesStopped)
     # Load test-support.ps1 before calling this function independently. A legacy
@@ -238,6 +343,50 @@ function Set-WitcherUnlimitedFps([string]$Text) {
     }
     return [regex]::Replace($Text, '(?m)^LimitFPS=[0-9]+(?=\r?$)', 'LimitFPS=0')
 }
+function Get-WitcherLookReplaySettings([string]$Resolution, [bool]$RequestSdr) {
+    $size = [regex]::Match($Resolution, '^([1-9][0-9]{2,3})x([1-9][0-9]{2,3})$')
+    if (-not $size.Success -or [int]$size.Groups[1].Value -gt 1920 -or [int]$size.Groups[2].Value -gt 1080) {
+        throw 'Look replay source resolution must fit each capture plane within 1920x1080.'
+    }
+    $settings = [ordered]@{
+        Resolution='"' + $Resolution + '"'
+        EnableDLSSRR='false'; DLSSGMode='0'; XessFrameGeneration='false'; FSRFramegen='0'
+    }
+    if ($RequestSdr) { $settings.HdrEnabled = 'false' }
+    return $settings
+}
+function Set-WitcherLookReplaySettings([string]$Text, $Settings) {
+    foreach ($setting in $Settings.GetEnumerator()) {
+        $pattern = '(?m)^' + [regex]::Escape($setting.Key) + '=([^\r\n]+)(?=\r?$)'
+        if ([regex]::Matches($Text, $pattern).Count -ne 1) {
+            throw "Expected one explicit $($setting.Key) game setting"
+        }
+        $Text = [regex]::Replace($Text, $pattern, $setting.Key + '=' + $setting.Value)
+    }
+    return $Text
+}
+function Restore-WitcherLookReplaySettings([string]$Original, [string]$Current, $Settings) {
+    $conflicts = @()
+    foreach ($setting in $Settings.GetEnumerator()) {
+        $pattern = '(?m)^' + [regex]::Escape($setting.Key) + '=([^\r\n]+)(?=\r?$)'
+        $before = [regex]::Matches($Original, $pattern)
+        $after = [regex]::Matches($Current, $pattern)
+        if ($before.Count -ne 1 -or $after.Count -ne 1) {
+            $conflicts += $setting.Key
+        } elseif ($after[0].Groups[1].Value -ceq $setting.Value) {
+            $Current = $Current.Substring(0, $after[0].Index) + $before[0].Value + $Current.Substring($after[0].Index + $after[0].Length)
+        } elseif ($after[0].Value -cne $before[0].Value) {
+            $conflicts += $setting.Key
+        }
+    }
+    return @{text=$Current; conflicts=$conflicts}
+}
+function Get-NrTestColorSettings([ValidateRange(-1,3)][int]$CodecMode, [ValidateRange(-1,2)][int]$FeedMode) {
+    $settings = @{}
+    if ($CodecMode -ge 0) { $settings.NRCodecMode = $CodecMode }
+    if ($FeedMode -ge 0) { $settings.NRFeedMode = $FeedMode }
+    return $settings
+}
 function Get-NrEditReuseSettings([ValidateRange(0,1)][int]$Enabled) {
     return @{
         NREditReuse=$Enabled; NeuralUplift=1
@@ -299,7 +448,7 @@ function Set-ModelDiagnosticSection([string]$Text) {
     }
     return $Text
 }
-function Set-OptiFgDisabled([string]$Text) {
+function Set-OptiFgDisabled([string]$Text, [switch]$PassThrough) {
     $sections = [regex]::Matches($Text, '(?ms)^\[FrameGen\]\r?\n(?:(?!^\[).)*')
     if ($sections.Count -ne 1) { throw 'Expected one OptiScaler FrameGen section' }
     $section = $sections[0]
@@ -307,6 +456,16 @@ function Set-OptiFgDisabled([string]$Text) {
         throw 'Expected one explicit OptiScaler FrameGen Enabled setting'
     }
     $updated = [regex]::Replace($section.Value, '(?m)^Enabled\s*=[^\r\n]*', 'Enabled = false')
+    if ($PassThrough) {
+        # OptiScaler selects its Streamline FG interception from these routes, even when Enabled is false.
+        foreach ($key in @('FGInput','FGOutput')) {
+            $pattern = '(?im)^' + $key + '[ \t]*=[^\r\n]*'
+            if ([regex]::Matches($updated, $pattern).Count -ne 1) {
+                throw "Expected one explicit OptiScaler FrameGen $key setting"
+            }
+            $updated = [regex]::Replace($updated, $pattern, "$key = NoFG")
+        }
+    }
     return $Text.Substring(0,$section.Index) + $updated + $Text.Substring($section.Index+$section.Length)
 }
 function Copy-ControlMaskGpuEvidence([string]$Directory, [string]$OutputDirectory, [string[]]$BeforeNames, [int]$Target, [switch]$XeFg) {
@@ -559,6 +718,9 @@ $taskDll = Join-Path $taskGame 'renodx-dlss5.addon64'
 $taskConfig = Join-Path $taskGame 'ReShade.ini'
 $taskGameConfig = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'The Witcher 3/dx12user.settings'
 $taskBackupFiles = @($taskDll, $taskConfig)
+$taskCompanionPlan = Get-FgAcceptanceCompanionPlan $taskManifest.candidate_temporal_companion $taskCandidate.path $taskGame (
+    $RestoreInstallation -and -not $InstallOnly -and -not $AddonAbsentControl)
+if ($taskCompanionPlan -and -not $taskCompanionPlan.reused) { $taskBackupFiles += $taskCompanionPlan.installed_path }
 $taskExtensionConfig = $null
 if ($XeFgExtensionLogging) {
     $taskExtensionConfig = Join-Path $taskGame 'OptiScaler/plugins/XeFGUnlock.ini'
@@ -575,9 +737,10 @@ if ($NrRuntimePath) {
     $taskRuntimePlan = Get-FgAcceptanceRuntimePlan $NrRuntimePath (Join-Path $taskGame 'nvngx_dlssnr.dll')
     if (-not $taskRuntimePlan.reused) { $taskBackupFiles += Join-Path $taskGame 'nvngx_dlssnr.dll' }
 }
-if ($CleanEnvironment -or $XeFGUiComposition -ge 0 -or
+$taskOptiPath = Join-Path $taskGame 'OptiScaler.ini'
+if ($DisableOptiScalerFg -or $PassThroughOptiScalerFg -or $CleanEnvironment -or $XeFGUiComposition -ge 0 -or
     ($ControlMaskCase -and $ControlMaskCase -notin @('DepthFar','DepthFarOff'))) {
-    $taskBackupFiles += Join-Path $taskGame 'OptiScaler.ini'
+    $taskBackupFiles += $taskOptiPath
 }
 if ($CleanEnvironment) {
     $taskBackupFiles += Join-Path $taskGame 'ReShadePreset.ini'
@@ -585,6 +748,11 @@ if ($CleanEnvironment) {
 if ($SdrGameOutput -or $ShowGameHud -or $SrOnly -or $UncapGameFps) {
     if (-not (Test-Path -LiteralPath $taskGameConfig -PathType Leaf)) { throw 'Missing game HDR settings file' }
     $taskBackupFiles += $taskGameConfig
+}
+$taskLookReplaySettings = $null
+if ($LookReplaySourceResolution) {
+    $taskLookReplaySettings = Get-WitcherLookReplaySettings $LookReplaySourceResolution ([bool]$SdrGameOutput)
+    $null = Set-WitcherLookReplaySettings ([IO.File]::ReadAllText($taskGameConfig)) $taskLookReplaySettings
 }
 if ($SdrGameOutput) {
     $taskHdrMatches = [regex]::Matches([IO.File]::ReadAllText($taskGameConfig), '(?m)^HdrEnabled=(true|false)\r?$')
@@ -622,6 +790,7 @@ $taskOutputState = $global:NexusTestOutputs[$taskRun]
 $taskOutputState.retainedPaths = @('backup')
 $taskOutputState | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $taskRun 'artifact-lifecycle.json') -Encoding utf8
 $taskReceiptPath = Join-Path $taskRun 'receipt.json'
+$taskGameRuns = Join-Path $taskRun 'game-runs'
 $taskOutcome = 'Failed'
 $taskConfigBackupLock = $null
 try {
@@ -644,7 +813,9 @@ $taskReceipt = [ordered]@{
     gpu_timers_requested=[bool]$GpuTimers
     requested_telemetry_seconds=$TelemetrySeconds
     nr_model_test=@{runtime=$NrRuntimePath; main=$NrPreset; pass2=$NrPass2Preset; passes=$NrPasses}
+    nr_color_test=(Get-NrTestColorSettings $NrCodecMode $NrFeedMode)
     nr_runtime_test=$taskRuntimePlan
+    temporal_companion_test=$taskCompanionPlan
     nr_stage_test=@{hook=$NrHookPoint; pass2=$NrPass2Stage; pass3=$NrPass3Stage; pass4=$NrPass4Stage}
     nr_edit_reuse_test=$(if ($NrEditReuse -ge 0) { Get-NrEditReuseSettings $NrEditReuse } else { $null })
     control_mask_case=$ControlMaskCase
@@ -656,10 +827,12 @@ $taskReceipt = [ordered]@{
     control_mask_gpu_capture=@{target_valid_samples=$ControlMaskGpuSamples; seconds=$ControlMaskGpuSeconds; warmup_seconds=$ControlMaskGpuWarmupSeconds}
     xefg_gpu_capture=[bool]$XeFgGpuCapture
     xefg_extension_logging=[bool]$XeFgExtensionLogging
+    look_replay_game_settings=$taskLookReplaySettings
     temporary_game_sdr=[bool]$SdrGameOutput
     game_fps_limit=$(if ($UncapGameFps) { @{original=$taskOriginalFpsLimit; requested=0; configured=$false} } else { $null })
     start_nr_disabled=[bool]$StartNrDisabled
     requested_sr_only=[bool]$SrOnly
+    pass_through_optiscaler_fg_requested=[bool]$PassThroughOptiScalerFg
     clean_environment=[bool]$CleanEnvironment
     block_optional_hudless=[bool]$BlockOptionalHudless
     requested_xefg_ui_composition=$XeFGUiComposition
@@ -671,6 +844,7 @@ $taskReceipt = [ordered]@{
     install_only=[bool]$InstallOnly
     manual_ime_session=[bool]$ManualImeSession
     candidate_retained=$false; test_changes_restored=$false
+    capture_run_owner_id=$taskOutputState.runId
     keepRawArtifacts=($env:NR_NEXUS_TEST_KEEP_RAW -eq '1')
     isolated_addons=@()
 }
@@ -685,8 +859,8 @@ if ($taskUpdatePreferences) {
     $taskConfigOriginal = $taskOriginal | Where-Object { $_.path -eq $taskConfig }
     $taskConfigBackupLock = [IO.File]::Open($taskConfigOriginal.backup, 'Open', 'Read', 'Read')
     $taskFixtureArguments = @('-B', (Join-Path $PSScriptRoot 'game-test/runner.py'), '--target', $TargetPath,
-        '--output-root', $OutputRoot, '--scenario', $Scenario, '--capture-hold-seconds', "$CaptureHoldSeconds",
-        '--update-preferences-receipt', $taskReceiptPath)
+        '--output-root', $taskGameRuns, '--scenario', $Scenario, '--capture-hold-seconds', "$CaptureHoldSeconds",
+        '--update-preferences-receipt', $taskReceiptPath, '--local-output-maintenance')
     if ($Save) { $taskFixtureArguments += @('--save', $Save) }
     if ($CaptureScript) { $taskFixtureArguments += @('--capture-script', $CaptureScript) }
     if ($ManualImeSession) { $taskFixtureArguments += '--manual-ime-session' }
@@ -694,8 +868,28 @@ if ($taskUpdatePreferences) {
     if ($LASTEXITCODE -ne 0) { throw 'Update preferences fixture preflight failed before installation.' }
     if ($AddonAbsentControl) { $taskFixtureArguments += '--addon-absent-control' }
 }
+$taskOptiPlan = $null
+if ($DisableOptiScalerFg -or $PassThroughOptiScalerFg) {
+    $taskOptiOriginal = $taskOriginal | Where-Object { $_.path -eq $taskOptiPath }
+    $taskOptiBytes = [IO.File]::ReadAllBytes($taskOptiOriginal.backup)
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskOptiBytes)) -ne $taskOptiOriginal.sha256) {
+        throw 'OptiScaler configuration backup hash mismatch'
+    }
+    $taskOptiUtf8 = [Text.UTF8Encoding]::new($false, $true)
+    $taskOptiText = Set-OptiFgDisabled ($taskOptiUtf8.GetString($taskOptiBytes)) -PassThrough:$PassThroughOptiScalerFg
+    if ($XeFGUiComposition -ge 0) { $taskOptiText = Set-XeFgUiComposition $taskOptiText ($XeFGUiComposition -eq 1) }
+    $taskOptiBytes = $taskOptiUtf8.GetBytes($taskOptiText)
+    $taskOptiPlan = @{
+        installed_path=$taskOptiPath; original_sha256=$taskOptiOriginal.sha256
+        sha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskOptiBytes))
+    }
+}
 $taskChanged = $false
 try {
+    if ($taskCompanionPlan -and -not $taskCompanionPlan.reused) {
+        $taskCompanionOriginal = $taskOriginal | Where-Object { $_.path -eq $taskCompanionPlan.installed_path }
+        Set-FgAcceptanceCompanionFixture $taskCompanionPlan $taskCompanionOriginal
+    }
     $taskChanged = $true
     if ($taskExtensionConfig) {
         $taskExtensionText = [IO.File]::ReadAllText($taskExtensionConfig)
@@ -739,19 +933,23 @@ try {
             throw 'Installed NR runtime hash mismatch'
         }
     }
-    if ($ControlMaskCase -and $ControlMaskCase -notin @('DepthFar','DepthFarOff')) {
-        $taskOptiPath = Join-Path $taskGame 'OptiScaler.ini'
-        [IO.File]::WriteAllText($taskOptiPath,
-            (Set-OptiFgDisabled ([IO.File]::ReadAllText($taskOptiPath))),
-            [Text.UTF8Encoding]::new($false))
-        $taskReceipt.test_optiscaler_fg_config_sha256 = (Get-FileHash -LiteralPath $taskOptiPath).Hash
-    }
-    if ($XeFGUiComposition -ge 0) {
-        $taskOptiPath = Join-Path $taskGame 'OptiScaler.ini'
-        [IO.File]::WriteAllText($taskOptiPath,
-            (Set-XeFgUiComposition ([IO.File]::ReadAllText($taskOptiPath)) ($XeFGUiComposition -eq 1)),
-            [Text.UTF8Encoding]::new($false))
-        $taskReceipt.test_xefg_config_sha256 = (Get-FileHash -LiteralPath $taskOptiPath).Hash
+    if ($taskOptiPlan) {
+        $taskOptiStream = [IO.MemoryStream]::new($taskOptiBytes, $false)
+        try { Set-FgAcceptanceProtectedFixture $taskOptiStream $taskOptiPlan $taskOptiOriginal } finally { $taskOptiStream.Dispose() }
+        $taskReceipt.test_optiscaler_fg_config_sha256 = $taskOptiPlan.sha256
+        if ($XeFGUiComposition -ge 0) { $taskReceipt.test_xefg_config_sha256 = $taskOptiPlan.sha256 }
+    } else {
+        if ($ControlMaskCase -and $ControlMaskCase -notin @('DepthFar','DepthFarOff')) {
+            [IO.File]::WriteAllText($taskOptiPath,
+                (Set-OptiFgDisabled ([IO.File]::ReadAllText($taskOptiPath))), [Text.UTF8Encoding]::new($false))
+            $taskReceipt.test_optiscaler_fg_config_sha256 = (Get-FileHash -LiteralPath $taskOptiPath).Hash
+        }
+        if ($XeFGUiComposition -ge 0) {
+            [IO.File]::WriteAllText($taskOptiPath,
+                (Set-XeFgUiComposition ([IO.File]::ReadAllText($taskOptiPath)) ($XeFGUiComposition -eq 1)),
+                [Text.UTF8Encoding]::new($false))
+            $taskReceipt.test_xefg_config_sha256 = (Get-FileHash -LiteralPath $taskOptiPath).Hash
+        }
     }
     $taskConfigText = [IO.File]::ReadAllText($taskConfig)
     if ($IsolateOverlayKey) {
@@ -770,7 +968,7 @@ try {
     $taskSectionText = Set-FgPresentSection $taskSectionText ([bool]$BlockOptionalHudless)
     $taskSectionText = Set-XeFgDetourSetting $taskSectionText (-not [bool]$DisableXeFGSdkDetours)
     if ($EnableStreamlineFallback) { $taskSectionText = Set-StreamlineFallback $taskSectionText }
-    $taskModelSettings = @{}
+    $taskModelSettings = Get-NrTestColorSettings $NrCodecMode $NrFeedMode
     if ($TelemetrySeconds -ge 0) { $taskModelSettings.NRTelemetrySeconds = $TelemetrySeconds }
     if ($NrPreset -ge 0) { $taskModelSettings.NRPreset = $NrPreset }
     if ($NrPass2Preset -ge 0) { $taskModelSettings.NRPass2Preset = $NrPass2Preset }
@@ -779,6 +977,17 @@ try {
     if ($NrPass2Stage -ge 0) { $taskModelSettings.NRPass2Stage = $NrPass2Stage }
     if ($NrPass3Stage -ge 0) { $taskModelSettings.NRPass3Stage = $NrPass3Stage }
     if ($NrPass4Stage -ge 0) { $taskModelSettings.NRPass4Stage = $NrPass4Stage }
+    if ($taskLookReplaySettings) {
+        # Keep the title labels visible to the game runner; the original INI is restored afterward.
+        foreach ($taskSetting in @{
+            UiMonitorVisible=0; NeuralUplift=1; NRFollowInputRes=0; NRResolutionScale=1; NRPass2ResolutionMode=0
+            NRLookUpsample=2; NRColorStrength=1; NRPass2Color=1; NRSourceEncoding=0; NRLinearUnitNits=0
+            NRFoveatedEnabled=0; NRAdaptiveEnabled=0; NREditReuse=0; NRControlMaskEnabled=0; NRIndependentFG=0
+            NREditAccumulationMode=1; NREditAccumulationMs=80; NRPass2LookFollowPass1=1
+        }.GetEnumerator()) {
+            $taskModelSettings[$taskSetting.Key] = $taskSetting.Value
+        }
+    }
     if ($NrEditReuse -ge 0) {
         foreach ($taskSetting in (Get-NrEditReuseSettings $NrEditReuse).GetEnumerator()) {
             $taskModelSettings[$taskSetting.Key] = $taskSetting.Value
@@ -845,7 +1054,16 @@ try {
     } else {
         [IO.File]::WriteAllText($taskConfig, $taskConfigText, [Text.UTF8Encoding]::new($false))
     }
-    if ($SdrGameOutput) {
+    if ($taskLookReplaySettings) {
+        $taskGameConfigText = [IO.File]::ReadAllText($taskGameConfig)
+        $taskReplayOriginal = $taskOriginal | Where-Object { $_.path -eq $taskGameConfig }
+        if ((Get-FileHash -LiteralPath $taskGameConfig).Hash -ne $taskReplayOriginal.sha256) {
+            throw 'Look replay game configuration changed after backup'
+        }
+        [IO.File]::WriteAllText($taskGameConfig, (Set-WitcherLookReplaySettings $taskGameConfigText $taskLookReplaySettings),
+            [Text.UTF8Encoding]::new($false))
+        $taskReceipt.test_game_config_sha256 = (Get-FileHash -LiteralPath $taskGameConfig).Hash
+    } elseif ($SdrGameOutput) {
         $taskGameConfigText = [IO.File]::ReadAllText($taskGameConfig)
         $taskGameConfigText = [regex]::Replace($taskGameConfigText, '(?m)^HdrEnabled=(true|false)(?=\r?$)', 'HdrEnabled=false')
         [IO.File]::WriteAllText($taskGameConfig, $taskGameConfigText, [Text.UTF8Encoding]::new($false))
@@ -875,7 +1093,7 @@ try {
         [IO.File]::WriteAllText($taskGameConfig, $taskGameConfigText, [Text.UTF8Encoding]::new($false))
         $taskReceipt.test_game_config_sha256 = (Get-FileHash -LiteralPath $taskGameConfig).Hash
     }
-    if ($SrOnly) {
+    if ($SrOnly -and -not $taskLookReplaySettings) {
         $taskGameConfigText = [IO.File]::ReadAllText($taskGameConfig)
         foreach ($taskMode in @{EnableDLSSRR='false'; DLSSGMode='0'; XessFrameGeneration='false'; FSRFramegen='0'}.GetEnumerator()) {
             $taskModePattern = '(?m)^' + $taskMode.Key + '=[^\r\n]*'
@@ -902,7 +1120,7 @@ try {
         & $Python @taskFixtureArguments
         $taskReceipt.test_exit_code = $LASTEXITCODE
     } else {
-        & (Join-Path $PSScriptRoot 'run-game-test.ps1') -Python $Python -TargetPath $TargetPath -OutputRoot $OutputRoot -Scenario $Scenario -Save $Save -CaptureHoldSeconds $CaptureHoldSeconds -CaptureScript $CaptureScript -Retries 0 -AddonAbsentControl:$AddonAbsentControl -ManualImeSession:$ManualImeSession
+        & (Join-Path $PSScriptRoot 'run-game-test.ps1') -Python $Python -TargetPath $TargetPath -OutputRoot $taskGameRuns -Scenario $Scenario -Save $Save -CaptureHoldSeconds $CaptureHoldSeconds -CaptureScript $CaptureScript -Retries 0 -AddonAbsentControl:$AddonAbsentControl -ManualImeSession:$ManualImeSession -LocalOutputMaintenance
         $taskReceipt.test_exit_code = $LASTEXITCODE
     }
 } finally {
@@ -912,9 +1130,10 @@ try {
             try {
                 if (Test-Path -LiteralPath $taskPath -PathType Leaf) { Copy-Item -LiteralPath $taskPath -Destination (Join-Path $taskRun $taskLog) }
             } catch {
-                if (-not $taskUpdatePreferences) { throw }
+                $taskReceipt.log_collection_errors = @($taskReceipt.log_collection_errors | Where-Object { $_ })
+                $taskReceipt.log_collection_errors += @{file=$taskLog; error=$_.Exception.Message}
                 $taskReceipt.test_exit_code = 1
-                Write-Warning "Could not copy $taskLog before restoration: $($_.Exception.Message)"
+                Write-Warning ('Could not collect {0}: {1}' -f $taskLog, $_.Exception.Message) -WarningAction Continue
             }
         }
     }
@@ -945,7 +1164,46 @@ try {
                 $taskReceipt.test_exit_code = 1
             }
         }
+        $taskRestoreIssues = @()
         foreach ($taskFile in $taskOriginal) {
+            $taskProtectedPlan = @($taskCompanionPlan, $taskOptiPlan) | Where-Object { $_ -and $_.installed_path -eq $taskFile.path }
+            if ($taskProtectedPlan) {
+                $taskName = Split-Path -Leaf $taskFile.path
+                try {
+                    if (-not (Restore-FgAcceptanceProtectedFixture $taskProtectedPlan $taskFile)) {
+                        $taskRestoreIssues += "$taskName changed outside the test; preserve its original backup and current file."
+                    }
+                } catch {
+                    $taskRestoreIssues += "Restore of $taskName failed; preserve its original backup: $($_.Exception.Message)"
+                }
+                continue
+            }
+            if ($taskLookReplaySettings -and $taskFile.path -eq $taskGameConfig) {
+                if ((Get-FileHash -LiteralPath $taskFile.backup).Hash -ne $taskFile.sha256) {
+                    throw 'Look replay game configuration backup mismatch'
+                }
+                $currentHash = (Get-FileHash -LiteralPath $taskGameConfig).Hash
+                if ($currentHash -eq $taskReceipt.test_game_config_sha256) {
+                    Copy-Item -LiteralPath $taskFile.backup -Destination $taskGameConfig
+                    if ((Get-FileHash -LiteralPath $taskGameConfig).Hash -ne $taskFile.sha256) { throw 'Look replay restore hash mismatch' }
+                } elseif ($currentHash -ne $taskFile.sha256 -and $taskReceipt.test_game_config_sha256) {
+                    $current = [IO.File]::ReadAllText($taskGameConfig)
+                    $restore = Restore-WitcherLookReplaySettings ([IO.File]::ReadAllText($taskFile.backup)) $current $taskLookReplaySettings
+                    if ((Get-FileHash -LiteralPath $taskGameConfig).Hash -ne $currentHash) {
+                        $taskRestoreIssues += 'Game configuration changed during look replay restoration; retained untouched.'
+                    } else {
+                        if ($current -cne $restore.text) {
+                            [IO.File]::WriteAllText($taskGameConfig, $restore.text, [Text.UTF8Encoding]::new($false))
+                        }
+                        if ($restore.conflicts.Count) {
+                            $taskRestoreIssues += ('Game configuration changed outside look replay: ' + ($restore.conflicts -join ', '))
+                        }
+                    }
+                }
+                $taskReceipt.look_replay_game_config_restored_sha256 = (Get-FileHash -LiteralPath $taskGameConfig).Hash
+                $taskReceipt.look_replay_original_bytes_restored = ($taskReceipt.look_replay_game_config_restored_sha256 -eq $taskFile.sha256)
+                continue
+            }
             if ($taskUpdatePreferences -and $taskFile.path -eq $taskConfig) {
                 Restore-FgAcceptanceConfigFixture $taskFile
             } else {
@@ -960,8 +1218,12 @@ try {
             Move-Item -LiteralPath $taskAddon.disabled_path -Destination $taskAddon.path
             if ((Get-FileHash -LiteralPath $taskAddon.path).Hash -ne $taskAddon.sha256) { throw 'Add-on restoration mismatch' }
         }
-        $taskReceipt.restored = $true
-        $taskReceipt.test_changes_restored = $true
+        $taskReceipt.restored = $taskRestoreIssues.Count -eq 0
+        $taskReceipt.test_changes_restored = $taskReceipt.restored
+        if ($taskRestoreIssues.Count) {
+            $taskReceipt.restore_pending = $taskRestoreIssues -join '; '
+            $taskReceipt.test_exit_code = 1
+        }
         # The user wants each new project build left installed. Restore all
         # temporary test settings first, then retain only the DLL and its
         # selected Present input policy. External references still restore.
@@ -1004,6 +1266,14 @@ if ($taskReceipt.test_exit_code -eq 0 -and ($taskReceipt.restored -or $taskRecei
         if (Test-Path -LiteralPath $taskReceiptPath -PathType Leaf) {
             $taskCleanup = Remove-FgAcceptanceBinaryBackups -ReceiptPath $taskReceiptPath -CurrentRun
             Write-Output ("ACCEPTANCE_BACKUP_CLEANUP=" + ($taskCleanup | ConvertTo-Json -Compress))
+            if ($taskReceipt.test_changes_restored -and -not $taskReceipt.restore_pending -and
+                (Test-Path -LiteralPath $taskGameRuns -PathType Container)) {
+                foreach ($taskGameRun in Get-ChildItem -LiteralPath $taskGameRuns -Directory) {
+                    if (-not (Test-Path -LiteralPath (Join-Path $taskGameRun.FullName 'artifact-lifecycle.json') -PathType Leaf)) { continue }
+                    & $Python -B (Join-Path $PSScriptRoot 'game-test/cleanup_artifacts.py') --root $taskGameRun.FullName --finish-recovered
+                    if ($LASTEXITCODE -ne 0) { Write-Warning "Game capture cleanup remains pending: $($taskGameRun.FullName)" }
+                }
+            }
         }
     } catch {
         Write-Warning "Acceptance backup cleanup stopped: $($_.Exception.Message)"

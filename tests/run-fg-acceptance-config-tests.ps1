@@ -5,7 +5,7 @@ $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot '../tools/run-fg-acceptance.ps1'), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw $parseErrors[0] }
-foreach ($name in @('Set-FgPresentSection','Set-StreamlineFallback','Set-XeFgUiComposition','Set-XeFgExtensionLogging','Get-ControlMaskSettings','Get-NrEditReuseSettings','Set-WitcherUnlimitedFps','Set-ModelDiagnosticSection','Set-OptiFgDisabled','Copy-ControlMaskGpuEvidence')) {
+foreach ($name in @('Set-FgPresentSection','Set-StreamlineFallback','Set-XeFgUiComposition','Set-XeFgExtensionLogging','Get-ControlMaskSettings','Get-NrTestColorSettings','Get-NrEditReuseSettings','Set-WitcherUnlimitedFps','Get-WitcherLookReplaySettings','Set-WitcherLookReplaySettings','Restore-WitcherLookReplaySettings','Set-ModelDiagnosticSection','Set-OptiFgDisabled','Copy-ControlMaskGpuEvidence')) {
     $definition = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true)
     if ($null -eq $definition) { throw "Missing production transform: $name" }
     . ([scriptblock]::Create($definition.Extent.Text))
@@ -34,6 +34,40 @@ foreach ($invalidSession in @(@(), @('-RestoreInstallation','-InstallOnly'))) {
         -UncapGameFps @invalidSession 2>&1
     if ($LASTEXITCODE -eq 0 -or ($rejection -join "`n") -notmatch 'UncapGameFps requires a restored test session') {
         throw 'FPS override must reject unprotected sessions before touching installation inputs'
+    }
+}
+$replayGameFixture = "[Viewport]`r`nResolution=`"3840x2160`"`r`nFullScreenMode=1`r`nHdrEnabled=true`r`nEnableDLSSRR=true`r`nDLSSGMode=1`r`nXessFrameGeneration=true`r`nFSRFramegen=1`r`nLimitFPS=120`r`n"
+$replayPlan = Get-WitcherLookReplaySettings '1920x1080' $true
+$replayEdited = Set-WitcherLookReplaySettings $replayGameFixture $replayPlan
+if ($replayEdited -notmatch 'Resolution="1920x1080"' -or $replayEdited -notmatch 'FullScreenMode=1' -or
+        $replayEdited -notmatch 'HdrEnabled=false' -or $replayEdited -notmatch 'DLSSGMode=0' -or
+        $replayEdited -notmatch 'LimitFPS=120') { throw 'Look replay changed the wrong game settings' }
+$replayRestored = Restore-WitcherLookReplaySettings $replayGameFixture $replayEdited $replayPlan
+if ($replayRestored.conflicts.Count -or $replayRestored.text -cne $replayGameFixture) { throw 'Look replay settings did not roundtrip' }
+$replayDrift = Restore-WitcherLookReplaySettings $replayGameFixture ($replayEdited.Replace('LimitFPS=120','LimitFPS=90').Replace('1920x1080','1600x900')) $replayPlan
+if ($replayDrift.conflicts -cne 'Resolution' -or $replayDrift.text -cne $replayGameFixture.Replace('LimitFPS=120','LimitFPS=90').Replace('3840x2160','1600x900')) {
+    throw 'Look replay recovery overwrote unrelated/current settings'
+}
+foreach ($badSize in '3840x2160','1920x1200','0x1080') {
+    $rejected = $false
+    try { Get-WitcherLookReplaySettings $badSize $true | Out-Null } catch { $rejected = $true }
+    if (-not $rejected) { throw "Look replay accepted $badSize" }
+}
+$defaultColor = Get-NrTestColorSettings -1 -1
+$displayV1 = Get-NrTestColorSettings 3 1
+$legacy = Get-NrTestColorSettings 0 -1
+$feedOnly = Get-NrTestColorSettings -1 2
+if ($defaultColor.Count -ne 0 -or $displayV1.Count -ne 2 -or $displayV1.NRCodecMode -ne 3 -or $displayV1.NRFeedMode -ne 1 -or
+        $legacy.Count -ne 1 -or $legacy.NRCodecMode -ne 0 -or $feedOnly.Count -ne 1 -or $feedOnly.NRFeedMode -ne 2) {
+    throw 'Protected HDR defaults or explicit startup color overrides changed'
+}
+foreach ($optionalColor in @(@('-NrCodecMode','3'), @('-NrFeedMode','1'))) {
+    foreach ($invalidSession in @(@(), @('-RestoreInstallation','-InstallOnly'))) {
+        $rejection = & pwsh.exe -NoProfile -File (Join-Path $PSScriptRoot '../tools/run-fg-acceptance.ps1') `
+            -CandidateManifest 'unused-synthetic-candidate' -GameBinaryDirectory 'unused-synthetic-game' @optionalColor @invalidSession 2>&1
+        if ($LASTEXITCODE -eq 0 -or ($rejection -join "`n") -notmatch 'Model tests require a protected session') {
+            throw 'Color override must reject permanent installation before accessing inputs'
+        }
     }
 }
 $cacheBaseline = Get-NrEditReuseSettings 0
@@ -140,6 +174,25 @@ foreach ($invalid in @('[Other]', "[FrameGen]`n", "[FrameGen]`nEnabled=true`nEna
     try { Set-OptiFgDisabled $invalid | Out-Null } catch { $rejected = $true }
     if (-not $rejected) { throw 'Ambiguous OptiScaler FrameGen configuration accepted' }
 }
+$native = "[FrameGen]`r`nEnabled=true`r`nFGInput=dlssg`r`nFGOutput=xefg`r`n[Other]`r`nFGOutput=other`r`n"
+$nativeExpected = $native.Replace('Enabled=true','Enabled = false').Replace('FGInput=dlssg','FGInput = NoFG').Replace('FGOutput=xefg','FGOutput = NoFG')
+if ((Set-OptiFgDisabled $native -PassThrough) -cne $nativeExpected) {
+    throw 'OptiScaler FG pass-through changed unrelated settings or left an interception route selected'
+}
+foreach ($invalidNative in @($native.Replace('FGInput=dlssg',''), $native.Replace('FGOutput=xefg',"FGOutput=xefg`r`nfgoutput=nofg"))) {
+    $rejected = $false
+    try { Set-OptiFgDisabled $invalidNative -PassThrough | Out-Null } catch { $rejected = $true }
+    if (-not $rejected) { throw 'Missing or ambiguous OptiScaler native FG route accepted' }
+}
+foreach ($invalidNativeSession in @(@(), @('-RestoreInstallation','-InstallOnly'), @('-RestoreInstallation','-DisableOptiScalerFg'), @('-RestoreInstallation','-SrOnly'))) {
+    $rejection = & pwsh.exe -NoProfile -File (Join-Path $PSScriptRoot '../tools/run-fg-acceptance.ps1') `
+        -CandidateManifest 'unused-synthetic-candidate' -GameBinaryDirectory 'unused-synthetic-game' -Python 'unused-synthetic-python' `
+        -PassThroughOptiScalerFg @invalidNativeSession 2>&1
+    if ($LASTEXITCODE -eq 0 -or ($rejection -join "`n") -notmatch 'PassThroughOptiScalerFg requires a restored game run') {
+        throw 'Native FG pass-through did not reject before changing installation inputs'
+    }
+}
+$global:LASTEXITCODE = 0
 $disabled = Set-XeFgUiComposition $fixture $false
 if ($disabled -cne $fixture.Replace("[XeFG]`nUIComposition = true", "[XeFG]`nUIComposition = false")) {
     throw 'XeFG override changed unrelated sections or settings'

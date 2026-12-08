@@ -27,6 +27,7 @@ HostRoot、ShaderIncludeDirectory、Fxc、EmbedFile 参数可显式指定已有�
 不依赖逐文件登记：保留报告、复现配置、关键日志、输入和异常样本，回收截图、原始读回、
 其他大体积中间产物。backup/protected 恢复资料由专门恢复流程释放。仍在运行的 owner、嵌套活动任务和离线构建输入受到保护；
 保留资料本身超过预算时不会为满足数字而删除它们。
+带 `artifactKind: protected-game-capture` 的实机批次由其控制器凭停采、游戏退出和恢复核验完成收尾，通用维护不清其文件。
 
 专项确需完整原始数据集时，在启动前显式设置 `$env:NR_NEXUS_TEST_KEEP_RAW='1'`。
 工具将选择写入本次生命周期标记，后续维护继续尊重该选择；Full／Acceptance 本身不会开启它。
@@ -252,6 +253,8 @@ identical=true，避免不可移植的 JSON Infinity。比较工具只测给定�
 其中生产 Render／Upscaled／Present／FG 输入角色还核对非零运动的 R 与缺少来源凭据时的手动值恢复。
 `-Suite bridge-motion -BridgeCase sr` 核对 D3D11 RG16 直拷／RG32 转换后，经生产入口得到的运动 R/G/B/A；
 这些链路使用真实 GPU，NR 为 MOCK。`vulkan-control-mask` 核对 Vulkan Shader 的运动采样与深度重叠；
+`-Suite vulkan-control-mask -VulkanCase foveated-upscaled` 定向核对实际提交的小网格、辅图、原尺寸写回和可重放录制回退。
+`-Suite vulkan-control-mask -VulkanCase foveated-upscaled-monitor` 核对 F11 只在真实 Vulkan 提交并退役后发布实际模型尺寸和 GPU 时间；时间戳不受支持的队列仍只发布已交付的尺寸。
 `-VulkanNativeNgx` 另通过公开 SDK ProjectID provider 验证生产参数解析、非零偏移与 scale、
 深度重叠、OFF→ON→OFF、重放和 reset。两种原生入口都显式提供已有 SDK、ProjectID 与 Runtime，
 不回退到 snippet 身份桥；公开 provider 的失败须按实际 API 结果报告。
@@ -321,6 +324,37 @@ SR 输出与最终结果为线性 HDR；v6 proxy 与 raw neural 虽用 RGBA16F �
 数值报告不自动判定视觉通过；Evaluate 时间不包含完整编码／合成／复用成本，不能换算为游戏 FPS 收益。
 Standard 在分析后回收登记的原始平面，保留 JSON、日志、预览和配对失败样本；
 完整原始集只由显式 `NR_NEXUS_TEST_KEEP_RAW=1` 保留。使用 GPU 前应避开其他游戏或性能测试窗口。
+
+## 时域稳定：逐 Pass／链尾 A/B
+
+同源码普通构建默认逐 Pass；构建脚本的 `-LookChainExit` 只将符合条件的多 Pass 指向同一生产链尾。两个候选使用相同运行库与参数。
+`fg-native -NativeCase look-chain-exit` 验证固定时钟和真实 D3D12 提交上的两个模型调用、实际历史与交色，模型用替身。
+`nr-edit-reuse-render-contracts` 另验真正 SR 拷贝后的已知干净参考及隔帧搬运，`present-chain` 检查未知写色后保留原策略。
+这些结果分别记录为 WARP＋MOCK，和真实素材、真实模型与主观实机验收分开。
+
+DEV 命令 `{"op":"upscaled_replay_capture","action":"arm","output_directory":"<现有 D 盘项目 tmp 内目录>","frames":36}`
+只观察真实 D3D12 Upscaled、两个 1:1 Pass、已绑定原生运动和双轴 jitter 的输入。主对照用 SDR；
+补证可取实际使用线性 V6 的 FP16 原色，分别保留相对线性或已声明的 `source_unit_nits`，依据 NR 实际读到的格式和输入标尺。
+命令沿用现有请求 ID；`status` 查完成数，`cancel` 终止。
+保存同一真实录制中 NR 前的 S、原生 M/D 和实际使用的 E（若有），以及帧号、时间、格式、源框、运动比例、jitter 和 Reset；
+C 缺省时清单明确为 null。采用完整、连续、录制唯一的会话；窗口视频不能代替同源输入。
+实际深度为 DXGI 19/20（D32+Stencil）时，只保留第0面的逐像素32位浮点深度；清单同时记录原资源格式与实际复制格式。回放重建原深度资源，核对其第0面 footprint 后再上传，不读写模板面。
+一次抓取 24–48 帧，最大 1920×1080；在途读回和落盘分别限 1.5 GiB。录制未退休时保留各自槽位，
+不在渲染线程等待；确认只执行一次且已退休后才写文件。
+`fg-native -NativeCase look-chain-replay-capture -DevControlMode On -SoftwareOnly` 用 WARP 验证 36 帧连续录制、
+全量逐字读回及真实重放拒收。实机复用受保护 runner，将其输出根指定到项目 D 盘 `tmp/`，
+用本次已登记的 `capture-review/` 作为采集命令的现有父目录；其中的同源输入在离屏回放和复核前保留。
+五臂图像的派生原始色按 4 或 8 字节/像素另计峰值；输入与 48 帧 1080p FP16 输出同时在盘上时约 5.3 GiB。
+分析完成保留逐帧归约、哈希和所需样本，按[实机收尾](../game-test/README.md)结案释放其余输入。
+原生回放从仓库根调用 `tools/run-tests.ps1 -Suite fg-native -NativeCase look-chain-exit-replay -DevControlMode On`，
+传入上述 `-LookChainReplayInput` 和常规 `-NativeNgx*` 参数。两层用真实 Feature 18 执行，原超分回调直接复制已录的 S；
+这轮测试的是两层 NR，而非重新运行超分算法。每臂独立准备模型，随后按同一录制时间与 Reset 重放。
+FP16 回放保持录制的 V6 codec、曝光 feed、单位和归一化选项，GPU 归一化与 Look 使用相同源帧时钟。
+相对线性画质报告以源值为单位；仅有实际标尺时提供 nit 换算。该补证独立于 SDR 主对照。
+`-LookChainReplayMode Images` 还需 `-LookChainReplayRois` 和 `-PythonExecutable`，按同一输入核帧身份和输出原件，
+生成 `quality.json` 后通过公共生命周期回收派生像素。`python -B tools/offline/look_chain_replay.py --help` 说明 ROI、移动边、
+显露侧与受光区的输入。计时用 `-LookChainReplayMode Timing` 另跑，不读回像素；记录精确 GPU 对应帧、反序 A/B 与重复 A 波动。
+回执列实际输入哈希；合成素材只验机制和在该输入上的计时。
 
 ## NR x2 编辑缓存候选
 
@@ -729,6 +763,22 @@ Feature18 Create／Evaluate 并发安全；结束后恢复环境变量。
 该探针不改变生产尺寸策略或开启 P1；结束后恢复环境变量。
 将该开关设为 `2` 时，两种缩小请求改为给同一最大 Feature 绑定真正的小纹理，
 其余五阶段、参考输入和测量方法不变，用于单独核对物理资源布局的兼容性。
+
+## 空间分区 NR 的离线验证
+
+`-Suite foveated-nr -SoftwareOnly` 验证紧凑布局的坐标、采样及 GPU 写回，包括 32:9 超宽视口下的偏心映射、非零源原点和原 alpha。`-Suite fg-native -NativeCase foveated-stage-resolution -SoftwareOnly` 另用 WARP 和模型替身走实际 DX12 超分后单 Pass，核对相同全局分辨率开／关时真正送给模型的尺寸、连续历史，以及紧凑模型创建被拒后的常规回退。SDR 同阶段双 Pass 另核两个独立模型和历史、共享一份紧凑引导、前一编辑实际到达后一层、后层拒绝时当帧完整原色及后续常规回退，并保留异工作尺寸的常规链。另以自适应上档／下档／上档的实际完成回执验证两层可以同时作用：外层保留 64×43／43×29／64×43，真正求值为 45×30／30×20／45×30。夹具显式请求各档，真实游戏的 FPS 控档触发和帧时间是单独证据。同入口的 `-NativeCase foveated-stage-hdr-relative` 验证相对线性 FP16 V6 的实际紧凑输入、原 alpha、Feed v2 的常规回退，以及强制暗部补偿进入最终写回。`-NativeCase foveated-stage-hdr-scrgb,foveated-stage-hdr10` 分别核对绝对亮度 scRGB 和 10 位 PQ 的 V6 Display 紧凑输入、连续历史和原 alpha，另以同样的输入验证 Auto／Feed v2 走常规布局。上述用例均为 WARP 加模型替身。
+
+`-Suite bridge-motion -BridgeCase foveated-upscaled -SoftwareOnly` 验证 DX11 桥接超分后在两侧 WARP 设备上的同一来源：只有真实 D3D11 消费者收到紧凑结果才可发布布局与前帧证明。保留源 alpha；当当前 jitter 缺少一轴时实际送模回到常规网格，补全后重建紧凑历史。
+
+`-Suite fg-native -NativeCase foveated-native-prefg,foveated-xefg-prefg,present-stage-resolution -SoftwareOnly` 核对补帧消费者实际收到空间 NR 编辑的完整 SDR 画面，保留原 alpha 和原生引导域。原生 DLSS-G 核对同一基础帧的后续生成阶段不会再跑 NR；独立补帧核对真实生产 fence、帧身份和 GPU 模拟消费者的首读像素。SDK 与模型计算为替身。
+
+`-Suite fg-native -NativeCase foveated-xefg-prefg-hdr10 -SoftwareOnly` 核对同一外部 XeFG 实际提交边界：64×43 RGB10/PQ 底帧的 NR 在 45×30 网格求值，SDK 替身首读真正改过的全尺寸 PQ 底帧，保留所有 2 位 alpha 和原本 32×22 的运动、深度标签。同输入切换 Auto 或选择 Feed v2 时恢复常规 NR 网格。
+
+`-Suite fg-native -NativeCase foveated-nr-host-cost-native` 用真实 Feature 18 测量固定 67% 工作分辨率时，空间布局叠加后的 GPU 开销。提供 `-NativeNgxProjectIdPath`、`-NativeNgxSdkLibraryDirectory`、`-NativeNgxRuntimePath` 和 `-NativeNgxSrRuntimePath`；按原工具约定引用只读 SDK／Runtime。该用例采用确定性合成 SR 结果、原生导引和生产 NR 路径，检查每臂实际采用的尺寸、GPU 完成和历史发布。
+
+`-NativeCase foveated-nr-host-cost-v6-relative-native` 沿用同一套运行时和三臂计时方法，改用真实相对线性 FP16 V6／Feed v1 输入；另核对换用紧凑布局后的实际 HDR 模型合同、非恒等 RGB 写回和逐像素原 alpha。两项原生用例按输出目录分别保存同名 JSON。
+
+`foveated-nr-host-cost-native.json` 记录普通 A、同设置复测 A′ 及空间 B 每帧的执行顺序、GPU 时钟与各阶段时间。总 GPU 时间从源色可用后计至写回，模型时间只围绕第 18 类 Feature 的 Evaluate。单进程内交错回放用于配平；推断误差需用独立进程的配对汇总与同口径 A/A 波动比较。该工具不采游戏帧率、实显时序或主观画质。
 
 ## 自动回归与证据保存
 

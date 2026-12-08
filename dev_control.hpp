@@ -10,29 +10,43 @@ using Json = presets::Json;
 inline Json last_request;
 inline Json last_receipt;
 
+inline bool IsFoveatedLayoutSetting(std::string_view key) {
+  return std::ranges::any_of(kFoveatedLayoutSettings, [key](const Setting* setting) { return key == setting->key; });
+}
+
 inline bool Allowed(std::string_view key) {
   constexpr std::string_view base[] = {
       "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
       kSetMissingDepthPolicy.key, kSetAmdFlowRefinement.key, kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
       "NRAdaptiveEnabled", "NRAdaptiveTargetFPS", "NRAdaptiveMinScale", "NRAdaptiveLevelCount", "NRAdaptiveLimitedResidency",
+      kSetFoveatedEnabled.key, kSetLookUpsample.key,
       presets::ADAPTIVE_RESOURCE_STRATEGY_KEY,
+      kSetLookAccumulationMode.key, kSetLookAccumulationMs.key, kSetLookAccumulationPreSR.key,
       "NRControlMaskEnabled",
       "NRControlMaskMode", "NRControlMaskBlendMode", "NRControlMaskRed", "NRControlMaskGreen",
       "NRControlMaskBlue", "NRControlMaskDepthNear", "NRControlMaskDepthFar",
       "NRControlMaskMotionEnabled", "NRControlMaskMotionStart", "NRControlMaskMotionEnd"};
-  if (std::find(std::begin(base), std::end(base), key) != std::end(base)) return true;
+  if (std::find(std::begin(base), std::end(base), key) != std::end(base) || IsFoveatedLayoutSetting(key)) return true;
   if (key.size() < 8 || !key.starts_with("NRPass") || key[6] < '2' || key[6] > '4') return false;
   constexpr std::string_view suffixes[] = {
       "Stage", "ResolutionMode", "ResolutionScale", "ControlMaskFollowPass1", "ControlMaskMode",
       "ControlMaskBlendMode", "ControlMaskRed", "ControlMaskGreen", "ControlMaskBlue",
       "ControlMaskDepthNear", "ControlMaskDepthFar", "ControlMaskMotionEnabled",
-      "ControlMaskMotionStart", "ControlMaskMotionEnd"};
+      "ControlMaskMotionStart", "ControlMaskMotionEnd",
+      "LookFollowPass1", "EditAccumulationMode", "EditAccumulationMs", "EditAccumulationPreSR"};
   return std::find(std::begin(suffixes), std::end(suffixes), key.substr(7)) != std::end(suffixes);
 }
 
 inline bool IsReceiptOnlySetting(std::string_view key) noexcept {
-  return key == kSetMissingDepthPolicy.key || key == kSetAmdFlowRefinement.key
-      || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key;
+  if (key == kSetMissingDepthPolicy.key || key == kSetAmdFlowRefinement.key
+      || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key
+      || key == kSetFoveatedEnabled.key || key == kSetLookUpsample.key || IsFoveatedLayoutSetting(key)) return true;
+  // A mode switch reports its applied value without expanding every FG
+  // trace status and its cached receipt with all four passes' settings.
+  if (key.starts_with("NRPass") && key.size() > 7 && key.substr(7) == "LookFollowPass1") return true;
+  return std::ranges::any_of(look::kAccumulationKeys, [key](const auto& fields) {
+    return key == fields.mode || key == fields.time || key == fields.pre_sr;
+  });
 }
 
 inline Json Identity() {
@@ -55,7 +69,7 @@ inline Json ProcessIdentityState() {
       {"process_created", process_known ? Json(std::to_string((uint64_t{created.dwHighDateTime} << 32) | created.dwLowDateTime)) : Json(nullptr)}};
 }
 
-inline Json Snapshot() {
+inline Json Snapshot(bool include_spatial = false) {
   auto state = ProcessIdentityState();
   state.update({{"version", kAddonVersion}, {"available", false}, {"reason", "runtime_busy"}});
   const auto roi = screenshot::GetInlineRestoreStatus();
@@ -77,11 +91,35 @@ inline Json Snapshot() {
     if (Allowed(setting.key)) settings[setting.key] = preset_ui::ReadSetting(setting.key);
   }
   const auto plan = RequestedStagePlan();
+  const auto configuration = configuration_generation.load(std::memory_order_relaxed);
   Json passes = Json::array();
   Json masks = Json::array();
   for (uint32_t pass = 0; pass < plan.pass_count; ++pass) {
+    look::AcceptedPassReceipt look_receipt;
+    const auto look_status = look::ReadAcceptedStatus(pass, configuration, now, &look_receipt);
+    const auto& look_source = look_receipt.frame.source;
+    const auto& look_output = look_receipt.frame.output;
+    const char* history = "unobserved";
+    switch (look_status) {
+      case look::Status::BUILDING: history = "building"; break;
+      case look::Status::MISSING: history = "missing"; break;
+      case look::Status::NATIVE: history = "native"; break;
+      case look::Status::AMD: history = "amd"; break;
+      case look::Status::NVIDIA: history = "nvidia"; break;
+      case look::Status::LOW_GRID_X2: history = "low_grid_x2"; break;
+      case look::Status::TERMINAL_X2: history = "terminal_x2"; break;
+      default: break;
+    }
+    Json accumulation{{"history", history}};
+    if (look_status != look::Status::NONE) {
+      accumulation.update({{"recorded_ns", look_receipt.recorded_ns}, {"configuration", configuration},
+          {"source", {{"kind", static_cast<uint32_t>(look_source.kind)}, {"id", look_source.source},
+              {"generation", look_source.generation}, {"sequence", look_source.sequence}, {"epoch", look_source.output_epoch}}},
+          {"output", {{"swapchain", look_output.swapchain}, {"device", look_output.device}, {"generation", look_output.generation}}}});
+    }
     passes.push_back({{"pass", pass + 1}, {"requested", stage_plan::Name(plan.requested[pass])},
-        {"effective", plan.valid ? Json(stage_plan::Name(plan.effective[pass])) : Json(nullptr)}});
+        {"effective", plan.valid ? Json(stage_plan::Name(plan.effective[pass])) : Json(nullptr)},
+        {"accumulation_delivery", std::move(accumulation)}});
     const auto mask = ResolveControlMaskParameters(pass);
     masks.push_back({{"pass", pass + 1}, {"mode", mask.mode}, {"blend_mode", mask.blend_mode},
         {"rgb", mask.rgb}, {"depth_near", mask.depth_near}, {"depth_far", mask.depth_far},
@@ -107,12 +145,49 @@ inline Json Snapshot() {
       Json completed_passes = Json::array();
       for (const auto& pass : latest->passes) {
         if (pass.id >= kMaxNrPasses || pass.state != gpu_timers::SampleState::VALID) continue;
-        completed_passes.push_back({{"pass", pass.id + 1}, {"width", pass.width}, {"height", pass.height},
-            {"model_request", pass.model}, {"internal_model", nullptr}});
+        Json observed_pass{{"pass", pass.id + 1}, {"width", pass.width}, {"height", pass.height},
+            {"model_request", pass.model}, {"internal_model", nullptr},
+            {"look_us", pass.look_measured ? Json(pass.look_us) : Json(nullptr)}, {"resolve_us", pass.resolve_us}, {"eval_us", pass.eval_us}};
+        if (include_spatial) {
+          const char* layout = "regular";
+          using gpu_timers::SpatialLayout;
+          switch (pass.spatial.layout) {
+            case SpatialLayout::CENTER: layout = "center"; break;
+            case SpatialLayout::PATH: layout = "path"; break;
+            case SpatialLayout::GUIDES: layout = "guides"; break;
+            case SpatialLayout::RESOURCE: layout = "resource"; break;
+            case SpatialLayout::SIZE: layout = "size"; break;
+            case SpatialLayout::RETRY: layout = "retry"; break;
+            case SpatialLayout::NOT_REQUESTED: break;
+          }
+          observed_pass["spatial_layout"] = layout;
+          observed_pass["global_work_size"] = (pass.spatial.global_width != 0 && pass.spatial.global_height != 0
+              ? Json::array({pass.spatial.global_width, pass.spatial.global_height}) : Json(nullptr));
+        }
+        completed_passes.push_back(std::move(observed_pass));
       }
       completion = {{"current", true}, {"sequence", latest->sequence}, {"recorded_ns", latest->recorded_ns},
           {"completed_ns", latest->measured_ns}, {"width", latest->width}, {"height", latest->height},
           {"passes", std::move(completed_passes)}};
+      if (include_spatial) {
+        // Only a raw timing from this exact completed recording belongs to this receipt.
+        const auto& raw = gpu_timers::completed_stats[index];
+        const bool timed = raw.sequence == latest->sequence && raw.recorded_ns == latest->recorded_ns && raw.total_us != 0;
+        completion["gpu_total_us"] = (timed ? Json(raw.total_us) : Json(nullptr));
+        completion["chain_look_us"] = (timed && raw.chain_look_measured ? Json(raw.chain_look_us) : Json(nullptr));
+        completion["chain_reference_us"] = (
+            timed && raw.chain_reference_measured ? Json(raw.chain_reference_us) : Json(nullptr));
+        const auto& work = latest->look_work;
+        const bool accepted = work.receipt != nullptr && work.receipt->verdict.load() == look::ColorAcceptance::ACCEPTED;
+        Json participants = Json::array();
+        for (uint32_t pass = 0; pass < kMaxNrPasses; ++pass) {
+          if ((work.pass_mask & (1u << pass)) != 0u) participants.push_back(pass + 1u);
+        }
+        completion["look_history"] = {{"placement", work.pass_mask == 0u ? "none" : work.chain_exit ? "chain_exit" : "per_pass"},
+            {"passes", std::move(participants)}, {"color_accepted", accepted},
+            {"observations", accepted ? Json(work.observation_count) : Json(nullptr)},
+            {"transports", accepted ? Json(work.transport_count) : Json(nullptr)}};
+      }
     }
     stages.push_back({{"stage", stage_plan::Name(static_cast<stage_plan::Stage>(index))},
         {"groups", stats.groups}, {"evaluates", stats.evaluates}, {"accepted", stats.accepted},
@@ -738,6 +813,39 @@ inline Json Execute(const Json& request) {
     return {{"id", *id}, {"ok", true}, {"status", "observed"}, {"state", ProcessIdentityState()}, {"probe", xefg_snapshot()}};
   }
 #endif
+  if (*operation == "upscaled_replay_capture") {
+    const auto action = request.value("action", Json(nullptr));
+    bool accepted = action == "status";
+    if (action == "cancel") {
+      screenshot::CancelUpscaledReplay();
+      accepted = true;
+    } else if (action == "arm") {
+      const auto directory = request.find("output_directory");
+      const auto frames = request.find("frames");
+      if (directory != request.end() && directory->is_string() && frames != request.end()
+          && frames->is_number_unsigned() && *frames >= 24u && *frames <= 48u) {
+        const auto& utf8 = directory->get_ref<const std::string&>();
+        accepted = screenshot::StartUpscaledReplay(
+            std::filesystem::path(std::u8string(utf8.begin(), utf8.end())), frames->get<uint32_t>());
+      }
+    }
+    const auto capture = screenshot::ReadUpscaledReplay();
+    const auto directory = capture.directory.u8string();
+    Json result{{"id", *id}, {"ok", accepted}, {"status", accepted ? capture.phase : "rejected"},
+        {"reason", accepted ? capture.reason : "invalid_or_unavailable_replay_request"},
+        {"state", ProcessIdentityState()},
+        {"capture", {{"directory", std::string(directory.begin(), directory.end())},
+             {"requested", capture.requested}, {"recorded", capture.recorded}, {"saved", capture.saved},
+             {"payload_bytes", capture.payload_bytes}, {"status", capture.phase}, {"reason", capture.reason}}}};
+    if (capture.rejected_plane != nullptr) {
+      const auto& desc = capture.rejected_desc;
+      result["capture"]["rejected_layout"] = {
+          {"plane", capture.rejected_plane}, {"dxgi", static_cast<uint32_t>(desc.Format)},
+          {"extent", {desc.Width, desc.Height}}, {"layers", desc.DepthOrArraySize},
+          {"samples", desc.SampleDesc.Count}, {"dimension", static_cast<uint32_t>(desc.Dimension)}};
+    }
+    return result;
+  }
   const bool marker_operation = *operation == "fg_output_marker";
   const bool consumer_operation = *operation == "fg_consumer_capture";
   const bool benchmark_operation = *operation == "sr_benchmark";
@@ -767,6 +875,7 @@ inline Json Execute(const Json& request) {
         {"source", marker.binding.source}, {"source_generation", marker.binding.source_generation},
         {"provider", marker.binding.provider}, {"context", marker.binding.context},
         {"environment_generation", marker.binding.environment_generation},
+        {"mode", marker.spatial_witness ? "foveated" : "x2"},
         {"evidence", "marker_recording_not_GPU_completion_or_FG_pixels"}};
   };
   if (marker_operation && request.value("action", Json(nullptr)) == "status") {
@@ -791,7 +900,13 @@ inline Json Execute(const Json& request) {
         {"state", ProcessIdentityState()}};
   }
   if (*operation == "status" || (fg_observation_action == "status" && request.size() == 3)) {
-    auto state = Snapshot();
+    const auto spatial = request.find("spatial");
+    if (*operation == "status" && spatial != request.end() && !spatial->is_boolean()) {
+      return {{"id", *id}, {"ok", false}, {"status", "rejected"}, {"reason", "invalid_spatial_status"},
+          {"state", ProcessIdentityState()}};
+    }
+    const bool include_spatial = (*operation == "status" && spatial != request.end() && spatial->get<bool>());
+    auto state = Snapshot(include_spatial);
     Json response{{"id", *id}, {"ok", true}, {"status", "observed"}, {"state", state},
         {"identity", state.value("identity", Json(nullptr))},
         {"receipt", request.contains("query_id") && last_request.is_object()
@@ -1083,15 +1198,15 @@ inline Json Execute(const Json& request) {
       response["reason"] = "configuration_busy";
       return finish();
     }
+    EditReuseFgEnvironment receiver;
     bool route_ready = false;
     {
       RuntimeTryLock lock(runtime_mutex);
       if (!lock.owns_lock()) {
         response["reason"] = "runtime_busy";
       } else {
-        const auto environment = ReadEditReuseFgEnvironmentLocked();
-        route_ready = enabled.load() && hook_point.load() == kHookUpscaled
-            && environment.available && environment.provider == 1;
+        receiver = ReadNativeFgConsumerRegistrationLocked();
+        route_ready = enabled.load() && hook_point.load() == kHookUpscaled && receiver.available;
         response["reason"] = "native_consumer_route_unavailable";
       }
     }
@@ -1107,6 +1222,10 @@ inline Json Execute(const Json& request) {
         response["ok"] = armed;
         response["status"] = (armed ? "armed" : "rejected");
         response["reason"] = reason;
+        if (armed) {
+          response["native_receiver"] = {{"feature_handle", receiver.context}, {"generation", receiver.generation},
+              {"evidence", "registered_native_feature_waiting_for_actual_consumer"}};
+        }
       } catch (...) {
         response["reason"] = "invalid_consumer_request";
       }
@@ -1118,6 +1237,9 @@ inline Json Execute(const Json& request) {
     const auto action = request.find("action");
     response["reason"] = "invalid_marker_action";
     if (action == request.end() || !action->is_string() || (*action != "arm" && *action != "stop")) return finish();
+    const auto marker_mode = request.value("mode", Json("x2"));
+    if (marker_mode != "x2" && marker_mode != "foveated") return finish();
+    const bool spatial = marker_mode == "foveated";
     {
       RuntimeTryLock lock(runtime_mutex);
       if (!lock.owns_lock()) {
@@ -1128,17 +1250,19 @@ inline Json Execute(const Json& request) {
           response.update({{"ok", true}, {"status", "stopped"}, {"reason", "marker_stopped"}});
         } else if (configuration_busy) {
           response["reason"] = "configuration_busy";
-        } else if (!enabled.load() || !edit_reuse_enabled.load()) {
-          response["reason"] = "nr_x2_not_running";
+        } else if (!enabled.load() || (spatial
+            ? (!nr_foveated_enabled.load() || edit_reuse_enabled.load()) : !edit_reuse_enabled.load())) {
+          response["reason"] = (spatial ? "foveated_nr_not_running" : "nr_x2_not_running");
         } else {
-          const auto environment = ReadEditReuseFgEnvironmentLocked();
-          const bool route = (environment.provider == 1 && hook_point.load() == kHookUpscaled
-                  && edit_reuse_fg_experiment.load())
-              || (environment.provider == 2 && hook_point.load() == kHookPresent);
+          const auto environment = (spatial ? ReadNativeFgConsumerRegistrationLocked() : ReadEditReuseFgEnvironmentLocked());
+          const bool native_upscaled = environment.provider == 1 && hook_point.load() == kHookUpscaled;
+          const bool route = (spatial ? native_upscaled && stack_passes.load() == 1
+              : ((native_upscaled && edit_reuse_fg_experiment.load())
+                  || (environment.provider == 2 && hook_point.load() == kHookPresent)));
           if (!environment.available || !route) {
             response["reason"] = "marker_route_unavailable";
           } else {
-            fg_output_marker_window.Arm(SteadyNowNs());
+            fg_output_marker_window.Arm(SteadyNowNs(), spatial);
             response.update({{"ok", true}, {"status", "armed"}, {"reason", "marker_requested"}});
           }
         }
@@ -1232,8 +1356,15 @@ inline Json Execute(const Json& request) {
   response["requested"] = (resource_strategy_command ? Json{{"mode", value}} : Json{{"key", key}, {"value", value}});
   const auto* setting = preset_ui::FindSetting(key);
   const auto* rule = presets::FindRule(key);
-  if (!Allowed(key) || setting == nullptr || rule == nullptr) return finish();
-  if ((resource_strategy_command && !value.is_number_integer()) || !preset_ui::ValidateValue(*rule, value)) {
+  const bool is_foveated_toggle = setting == &kSetFoveatedEnabled;
+  const bool is_foveated_layout = (setting != nullptr && setting->spatial_field != nullptr);
+  if (!Allowed(key) || setting == nullptr || (rule == nullptr && !is_foveated_toggle && !is_foveated_layout)) return finish();
+  const bool valid_value = [&] {
+    if (is_foveated_toggle) return value.is_boolean();
+    if (is_foveated_layout) return value.is_number_integer() && setting->AcceptsValue(value.get<float>());
+    return preset_ui::ValidateValue(*rule, value);
+  }();
+  if ((resource_strategy_command && !value.is_number_integer()) || !valid_value) {
     response["reason"] = (resource_strategy_command ? "invalid_mode" : "invalid_value");
     return finish();
   }
@@ -1306,7 +1437,13 @@ inline Json Execute(const Json& request) {
     applied = resolution_edit::Confirm();
     error = resolution_edit::error;
     resolution_edit::Cancel();
-  } else if (setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing) {
+  } else if (is_foveated_toggle) {
+    // Spatial settings are global preferences, separate from quality presets.
+    if (!unchanged) {
+      setting->Commit(value.get<bool>() ? 1.f : 0.f);
+    }
+    applied = preset_ui::ReadSetting(key) == value;
+  } else if (is_foveated_layout || setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing) {
     if (!unchanged) {
       setting->Commit(value.get<float>());
     }

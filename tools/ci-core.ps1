@@ -28,6 +28,7 @@ $independentCases = [ordered]@{
     'native-options-delayed'='^PASS case=native-options-delayed evidence=WARP\+MOCK dev=0$'
     'nr-edit-reuse-contracts-public'='^PASS case=nr-edit-reuse-contracts-public evidence=WARP\+MOCK dev=0$'
     'nr-edit-reuse-render-contracts'='^PASS case=nr-edit-reuse-render-contracts evidence=WARP\+MOCK dev=0$'
+    'look-chain-exit'='^PASS case=look-chain-exit evidence=WARP\+MOCK dev=0$'
     'nr-edit-reuse-present-contracts'='^PASS case=nr-edit-reuse-present-contracts evidence=WARP\+MOCK dev=0$'
     'nr-edit-reuse-xefg-contracts'='^PASS case=nr-edit-reuse-xefg-contracts evidence=WARP\+MOCK dev=0$'
 }
@@ -59,6 +60,16 @@ try {
     })
     if ($candidateReceipt.Count -ne 1) { throw 'Candidate receipt validation contracts did not complete.' }
     $summary['candidateReceiptContracts'] = @{status='Passed'; evidence='CPU'; receipt=$candidateReceipt[0]}
+
+    $accumulation = Join-Path $OutputDirectory 'look-accumulation'
+    & (Join-Path $repo 'tests/run-look-accumulation-tests.ps1') -OutputDirectory $accumulation
+    $accumulationResult = Get-Content -LiteralPath (Join-Path $accumulation 'result.json') -Raw | ConvertFrom-Json -AsHashtable
+    $accumulationLog = Join-Path $accumulation 'warp.log'
+    if ($accumulationResult.status -cne 'passed' -or $accumulationResult.logSha256 -cne (Get-FileHash -LiteralPath $accumulationLog).Hash) {
+        throw 'NR edit accumulation requires a complete CPU and WARP receipt.'
+    }
+    $summary['lookAccumulation'] = $accumulationResult
+    $summary['lookAccumulation']['receipt'] = Get-CoreCaseReceipt 'look-accumulation' $accumulationLog         '^PASS NR edit accumulation: CPU motion/publication and [1-9][0-9]* WARP shader cases\. No NGX or game\.$'
     $registration = Get-ReleaseParityRegistration -SourceRoot $repo -AllowPending
     $summary['releaseParity'] = [ordered]@{ status='Running'; pending=$registration.pending; rows=@(); builds=@{} }
     if ($registration.pending.Count) {

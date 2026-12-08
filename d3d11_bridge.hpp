@@ -1700,7 +1700,9 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                       const PresentTarget* present = nullptr,
                       const BridgeSrAttempt* ordered_sr = nullptr,
                       const fg::xefg::OrdinaryPresentAccess* ordinary_access = nullptr,
-                      temporal_backend::AmdAnalysisUse* nr_amd_analysis = nullptr) {
+                      temporal_backend::AmdAnalysisUse* nr_amd_analysis = nullptr,
+                      const BridgeSrAttempt* pre_look_source = nullptr,
+                      std::shared_ptr<look::ColorDelivery>* pre_look_delivery = nullptr) {
   using bridge::ResourceKey;
   stage_plan::Plan plan;
   {
@@ -1713,6 +1715,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
   bool named = false;
   bool delivered = false;
   bool completed = false;
+  std::shared_ptr<look::ColorDelivery> render_look_delivery;
   bool touched = false;
   bool issued = false;
   bool independent_present_pair = false;
@@ -1988,7 +1991,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         .sr_sequence = (trusted_sr ? ordered_sr->sequence : 0),
         .output_twin = (trusted_sr ? set->output12 : nullptr),
         .game_output = game_output,
-        .game_output_generation = (set->present_source.resource == game_output ? set->present_source.resource_generation : 0)};
+        .game_output_generation = (set->present_source.resource == game_output ? set->present_source.resource_generation : 0),
+        .look_bridge_expanded_motion = (set->motion_convert ? set->motion12 : nullptr)};
     output_framerate::OutputIdentity selected_output;
     fg::xefg::BridgeOffEvidence selected_off;
     adaptive_bridge = trusted_sr && nr_adaptive_enabled.load()
@@ -2450,10 +2454,16 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       const int64_t started_ns = SteadyNowNs();
       if (pre) {
         PreSrSwap swap;
+        auto look_source = bridge_source;
+        if (pre_look_source != nullptr && pre_look_source->generation == look_source.source_generation) {
+          look_source.sr_sequence = pre_look_source->sequence;
+          swap.look_bridge_source = &look_source;
+        }
         swapped = ProcessInlinePreSR(slot.list, handle, &view, swap, &touched);
         completed = evaluate_chain.render_complete;
         if (plan.mixed && !completed) swapped = false;
         if (swapped) {
+          render_look_delivery = std::move(swap.look_delivery);
           // NR's result into the Color twin, which the game's DLSS reads.
           Transition(slot.list, set->color12, nr_twin_state,
                      D3D12_RESOURCE_STATE_COPY_DEST);
@@ -2469,6 +2479,13 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         // At the present the back buffer's twin rests where a DLSS output's
         // does, not in PRESENT.
         PresentTarget at_present = present != nullptr ? *present : PresentTarget{};
+#if defined(NR_NEXUS_DEV_CONTROL)
+        at_present.bridge_timing_source = {
+            .generation = at_present.temporal_source_generation,
+            .sequence = at_present.temporal_source_sequence,
+            .fence = reinterpret_cast<uintptr_t>(bridge.fence_done12),
+            .value = value};
+#endif
         at_present.output_state = nr_twin_state;
         at_present.d3d11_bridge = true;
         if (present != nullptr) {
@@ -2482,6 +2499,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           at_present.nr_motion_source = MotionSource::UNAVAILABLE;
           if (!at_present.temporal_motion_bound && present->temporal_native_motion && bound_motion != nullptr) {
             at_present.nr_motion_source = MotionSource::NATIVE;
+            at_present.look_bridge_expanded_motion = bridge_source.look_bridge_expanded_motion;
+            at_present.look_native_motion = present->temporal_native_current || !shared_policy_source;
           } else if (estimate_nr && bound_motion != nullptr && bound_motion == slot.temporal_output.motion) {
             at_present.nr_motion_source = (used_motion_source != MotionSource::UNAVAILABLE
                 ? std::optional{used_motion_source} : std::nullopt);
@@ -2495,13 +2514,13 @@ inline bool RunBridge(ID3D11DeviceContext* context,
             && screenshot::internal::inline_restore_active.load(std::memory_order_acquire);
         completed = ProcessInline(slot.list, handle, &view, &touched,
                                   present != nullptr ? &at_present : nullptr,
-                                  (adaptive_bridge || trusted_sr || late_composed || capture_inline_restore ? &bridge_recording : nullptr),
+                                  &bridge_recording,
                                   false, capture_inline_restore,
                                   present == nullptr ? &bridge_source : nullptr);
 #else
         completed = ProcessInline(slot.list, handle, &view, &touched,
                                   present != nullptr ? &at_present : nullptr,
-                                  (adaptive_bridge || trusted_sr || late_composed ? &bridge_recording : nullptr), false,
+                                  &bridge_recording, false,
                                   present == nullptr ? &bridge_source : nullptr);
 #endif
       }
@@ -2828,6 +2847,13 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       cpu.return_ns += SteadyNowNs() - cpu_start;
     }
   });
+  if (bridge_recording.look_delivery != nullptr) {
+    bridge_recording.look_delivery->Resolve(delivered && completed
+        && bridge_recording.output_ready && bridge_recording.group_complete);
+  }
+  if (delivered && completed && pre_look_delivery != nullptr) {
+    *pre_look_delivery = std::move(render_look_delivery);
+  }
   if (monitor_frame.device != nullptr) {
     const BridgeDeviceLock device_lock(context);
     RuntimeLock lock(runtime_mutex);
@@ -2863,7 +2889,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         }
         slot.pending_reset = true;
         slot.pending_reset_reasons |= kResetRecovery;
-        slot.look_history.valid = false;
+        slot.look_history.state.Invalidate();
       }
     }
   }
@@ -2882,7 +2908,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           if (session == nullptr) continue;
           for (auto& slot : session->slots) {
             slot.pending_reset = true;
-            slot.look_history.valid = false;
+            slot.look_history.state.Invalidate();
           }
         }
       }
@@ -2922,7 +2948,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
   // Preserve device section -> NGX turn. In the ready Upscaled route the
   // same section also prevents a later SR from overwriting our inputs.
   const auto call_real = [&](bool keep_section = false) {
-    sr_section.emplace(context);
+    if (!sr_section.has_value()) sr_section.emplace(context);
     bool ordered_sr = false;
     bool observe_camera = false;
     if (handle != nullptr && parameters != nullptr && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
@@ -2935,7 +2961,10 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
           && source->second.source_device11_identity.Get() == identity) {
         // Match the D3D12 source clock: count outer SR attempts, but lend
         // the sequence to NR only after success. A failure leaves a gap.
-        sr_attempt = {.generation = source->second.source_generation, .sequence = ++source->second.sr_sequence};
+        if (sr_attempt.sequence == 0 || sr_attempt.generation != source->second.source_generation
+            || sr_attempt.sequence != source->second.sr_sequence) {
+          sr_attempt = {.generation = source->second.source_generation, .sequence = ++source->second.sr_sequence};
+        }
         ordered_sr = keep_section && source->second.source_feature == kFeatureDlss;
         observe_camera = source->second.source_feature == kFeatureDlss
             && sr_section->OwnsSection() && streamline_output_context.camera != nullptr;
@@ -3025,9 +3054,33 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     // evaluate that fails after it is not counted a second time.
     PrimeNgxLoaderSymbols(nullptr);  // D3D11 route: no D3D12 device to derive identity from
     bridge::ScopedD3D11Redirect redirect;
-    RunBridge(context, handle, parameters, &redirect);
+    const auto group = plan.At(stage_plan::Stage::RENDER);
+    bool look_wanted = false;
+    for (uint32_t pass = group.begin; pass < group.begin + group.count; ++pass) {
+      look_wanted |= LookSettingsSnapshot(false, false, pass).accumulation != look::AccumulationMode::OFF;
+    }
+    if (look_wanted && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+      sr_section.emplace(context);
+      Microsoft::WRL::ComPtr<ID3D11Device> device;
+      context->GetDevice(&device);
+      RuntimeLock lock(runtime_mutex);
+      if (const auto source = features.find(handle);
+          sr_section->OwnsSection() && source != features.end() && EditReuseSourceConfirmed(handle, source->second)
+          && source->second.source_device11_identity.Get() == renodx::utils::directx::NativeIdentity(device.Get())) {
+        sr_attempt = {.generation = source->second.source_generation, .sequence = ++source->second.sr_sequence};
+      }
+    }
+    const auto recorded_source = sr_attempt;
+    const auto* original = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Color);
+    std::shared_ptr<look::ColorDelivery> look_delivery;
+    RunBridge(context, handle, parameters, &redirect, nullptr, nullptr, nullptr, nullptr, &recorded_source, &look_delivery);
     const NVSDK_NGX_Result result = call_real();
     redirect.Restore();
+    if (look_delivery != nullptr) {
+      look_delivery->Resolve(NVSDK_NGX_SUCCEED(result) && recorded_source.sequence == sr_attempt.sequence
+          && recorded_source.generation == sr_attempt.generation
+          && bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Color) == original);
+    }
     if (!plan.mixed) return result;
     if (NVSDK_NGX_FAILED(result) || !evaluate_chain.render_complete
         || evaluate_chain.configuration_generation != configuration_generation.load()) {
@@ -3040,7 +3093,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
           if (session == nullptr) continue;
           for (auto& slot : session->slots) {
             slot.pending_reset = true;
-            slot.look_history.valid = false;
+            slot.look_history.state.Invalidate();
           }
         }
       }
@@ -3050,8 +3103,15 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     RunBridge(context, handle, parameters, nullptr);
     return result;
   }
+  bool look_wanted = false;
+  for (uint32_t pass = 0; pass < plan.pass_count; ++pass) {
+    look_wanted |= LookSettingsSnapshot(true, false, pass).accumulation != look::AccumulationMode::OFF;
+  }
+  // Spatial sampling also needs the current SR color and guides to stay owned through the Bridge copies.
   const bool ordered_upscaled = plan.valid && !plan.mixed && plan.At(stage_plan::Stage::UPSCALED).count == plan.pass_count
-      && enabled.load() && (edit_reuse_enabled.load() || nr_adaptive_enabled.load() || has_adaptive_session)
+      && enabled.load()
+      && (edit_reuse_enabled.load() || nr_adaptive_enabled.load() || has_adaptive_session || look_wanted
+          || nr_foveated_enabled.load(std::memory_order_relaxed))
       && bridge_state.load(std::memory_order_acquire) == BridgeState::kUp && NgxLoaderView().nr_ready;
   const NVSDK_NGX_Result result = call_real(ordered_upscaled);
   if (NVSDK_NGX_FAILED(result)) {

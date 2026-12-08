@@ -1,6 +1,7 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -120,6 +121,22 @@ void RunFirstPresentOwnership(const Check& check) {
           "driver metering accepts the original DXGI sync interval and ordinary flip flags");
   }
   check(!direct::DriverMeter::SupportsPresent(5, 0), "invalid DXGI sync interval cannot start driver metering");
+  using Meter = direct::DriverMeter;
+  using ResetState = Meter::ResetState;
+  constexpr UINT no_independent_flip = direct::nvapi::FLIP_CONFIG_FEEDBACK_NO_IFLIP;
+  check(Meter::Receipt{.called = true, .accepted = true}.ResetResult() == ResetState::COMPLETE,
+        "a confirmed zero-frame request clears the reset state");
+  check(Meter::Receipt{.called = true, .feedback = no_independent_flip}.ResetResult()
+            == ResetState::WAITING_FOR_INDEPENDENT_FLIP,
+        "a zero-frame NO_IFLIP leaves the target pending with a distinct retry state");
+  check(Meter::Receipt{.called = true, .feedback = no_independent_flip | 2u}.ResetResult() == ResetState::FAILED
+            && Meter::Receipt{.called = true, .status = direct::nvapi::INVALID_ARGUMENT,
+                              .feedback = no_independent_flip}.ResetResult() == ResetState::FAILED,
+        "a combined feedback mask or a failed NVAPI call does not qualify for a same-target probe");
+  check(!Meter::Receipt{.called = true, .feedback = no_independent_flip}.AddsResetTarget()
+            && Meter::Receipt{.called = true, .accepted = true}.AddsResetTarget()
+            && Meter::Receipt{.called = true, .feedback = no_independent_flip | 2u}.AddsResetTarget(),
+        "cold NO_IFLIP alone creates no reset obligation; admitted and ambiguous configurations still do");
   using direct::BatchPacingOwner;
   direct::BatchPacing metered{.gate = 7};
   check(!metered.CanSkipSdkPace(), "a queued gate alone cannot skip Intel Pace");
@@ -212,7 +229,68 @@ void RunFirstPresentOwnership(const Check& check) {
 
 template <typename Check>
 void RunFirstGateFeedback(const Check& check) {
+  {
+    using direct::retrace::OutputRetraceObserver;
+    OutputRetraceObserver observer;
+    const auto exit_requested = std::make_shared<std::atomic<bool>>(false);
+    const auto wait_until = [](auto predicate) {
+      const auto deadline = GetTickCount64() + 1500;
+      while (!predicate() && GetTickCount64() < deadline) {
+        Sleep(1);
+      }
+      return predicate();
+    };
+    for (const auto failure : {DXGI_STATUS_OCCLUDED, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, E_FAIL}) {
+      exit_requested->store(false);
+      const bool started = observer.Start(1, [exit_requested, failure] {
+        Sleep(1);
+        return (exit_requested->load() ? failure : S_OK);
+      });
+      check(started && wait_until([&] { return observer.Read().has_value(); }),
+            "a retrace observer publishes fresh waits on the same binding");
+      check(!observer.CanStart() && !observer.Start(1, [] { return E_FAIL; }),
+            "a retrace wait already running cannot be replaced");
+      exit_requested->store(true);
+      const bool retired = wait_until([&] { return observer.CanStart(); });
+      check(retired && !observer.Running() && !observer.Read().has_value(),
+            "a failed retrace invalidates its samples and allows a same-binding restart once retired");
+    }
+  }
+
   constexpr int64_t MS = 1'000'000;
+  using namespace direct::retrace;
+  check(Eligible(true, 0, DXGI_PRESENT_ALLOW_TEARING)
+            && !Eligible(true, 0, 0) && !Eligible(true, 1, 0)
+            && !Eligible(false, 0, DXGI_PRESENT_ALLOW_TEARING),
+        "each strict DX11 gate takes retrace evidence only with its own qualifying Present arguments");
+  const Source next_batch{7, 51, 81, 1};
+  const Base base{{7, 50, 80, 1}, 233, 100};
+  const Statistics stats{1, 233, 114, 116, 105, 19, 19};
+  const Retrace prior{1, 6, 101, 106};
+  const Retrace next{1, 7, 106, 120};
+  check(MayOpenBeforeSchedule(next_batch, base, stats, prior, next, 121, 130)
+            && !MayOpenBeforeSchedule(next_batch, base, stats, prior, next, 119, 130)
+            && !MayOpenBeforeSchedule(next_batch, base, stats, prior, next, 130, 130),
+        "the adjacent B's measured retrace can advance the first gate before its scheduled release");
+  auto stale = stats;
+  ++stale.binding;
+  auto other_base = base;
+  ++other_base.ordinal;
+  auto missed_retrace = next;
+  ++missed_retrace.sequence;
+  check(!MayOpenBeforeSchedule(next_batch, base, stale, prior, next, 121, 130)
+            && !MayOpenBeforeSchedule(next_batch, other_base, stats, prior, next, 121, 130)
+            && !MayOpenBeforeSchedule(next_batch, base, stats, prior, missed_retrace, 121, 130),
+        "a stale binding, unknown base ordinal, or discontinuous refresh cannot advance the first gate");
+  BaseFrameFeedback feedback;
+  feedback.Reset(1);
+  feedback.Accept(base);
+  feedback.Sample(feedback.Pending(), stats);
+  check(feedback.Proof().has_value(), "the monitor records exact B statistics");
+  feedback.Reset(2);
+  feedback.Sample(base, stats);
+  check(!feedback.Proof().has_value(), "retirement withdraws B evidence before an old poll can return");
+
   direct::FirstGateClock clock;
   const direct::SourceHandoff first_source{.generation = 1, .epoch = 7, .sequence = 50, .sdk_present_id = 80,
       .sdk_native_frame = 200, .outputs = 4, .handoff_ns = 100 * MS, .continuity = 1};

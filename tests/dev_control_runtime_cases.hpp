@@ -537,13 +537,13 @@
     check(set(count.key, 4u)["reason"] == "invalid_value" && set(count.key, 5u)["reason"] == "invalid_value"
               && count.Get() == 3.f,
           "disabled XeFG multipliers cannot be selected through DEV");
-    for (uint32_t mode : {2u, 1u, 0u}) {
+    for (uint32_t mode : {2u, 3u, 1u, 0u}) {
       const auto reply = set(pacing.key, mode);
       check(reply["ok"] && reply["state"]["settings"][pacing.key] == mode
                 && !reply["state"]["settings"].contains(count.key) && pacing.Get() == mode,
             "the live queue command commits the same preference as the FG page");
     }
-    check(set(pacing.key, 3u)["reason"] == "invalid_value" && set(pacing.key, saved_pacing)["ok"]
+    check(set(pacing.key, 4u)["reason"] == "invalid_value" && set(pacing.key, saved_pacing)["ok"]
               && set(count.key, saved_count)["ok"],
           "invalid queue preferences leave settings recoverable");
   }
@@ -983,7 +983,8 @@
         "maximum gateway counters, the complete existing trace and its original receipt fit the unchanged pipe limit");
     std::printf("Native gateway summary bytes=%zu; full status plus receipt bytes=%zu\n",
         native_evaluate.dump().size(), maximum.dump().size());
-    for (const auto* setting : {&runtime::kSetXeFGInterpolations, &runtime::kSetXeFGHighMultiplierPacing}) {
+    for (const auto* setting : {&runtime::kSetXeFGInterpolations, &runtime::kSetXeFGHighMultiplierPacing,
+             &runtime::kSetFoveatedEnabled, &runtime::kSetLookUpsample}) {
       const auto value = runtime::preset_ui::ReadSetting(setting->key);
       const Json set_request{{"id", std::string("maximum-status-") + setting->key},
           {"op", "set"}, {"key", setting->key}, {"value", value}};
@@ -997,11 +998,12 @@
       check(receipt["ok"] && receipt["state"]["settings"][setting->key] == value && status["receipt"] == receipt
                 && !settings.contains(runtime::kSetXeFGInterpolations.key)
                 && !settings.contains(runtime::kSetXeFGHighMultiplierPacing.key)
+                && !settings.contains(runtime::kSetFoveatedEnabled.key) && !settings.contains(runtime::kSetLookUpsample.key)
                 && observation["event_count"] == 64
                 && (event_size == serialized_events
                     || (event_size == 0 && observation.value("events_in_status_without_receipt", false)))
                 && bytes < renodx::addons::dlss5::dev_control_pipe::internal::MAX_FRAME_BYTES,
-            "a maximum status query fits with the requested XeFG setting and identifies any separate trace");
+            "a maximum status query fits with the requested receipt-only setting and identifies any separate trace");
     }
     const auto plain = control::Execute({{"id", "maximum-xefg-plain"}, {"op", "status"}});
     check(plain["receipt"].is_null()
@@ -1259,6 +1261,146 @@
             && !control::Snapshot()["edit_reuse"].contains("fg_output_marker")
             && !control::Snapshot()["edit_reuse"].contains("fg_consumer_capture"),
         "marker requests do not persist settings or enlarge the ordinary status body");
+  }
+  {
+    const auto before = control::Snapshot();
+    const auto expected = runtime::preset_ui::ReadSetting("NREditAccumulationMode");
+    check(expected.is_number() && !before["settings"].contains("NREditAccumulationMode")
+            && control::Allowed("NRPass2EditAccumulationMode")
+            && control::Allowed("NRPass4LookFollowPass1") && !control::Allowed("NRLookStabilize"),
+        "DEV permits active accumulation settings through the production setting registry only");
+    for (const int mode : {0, 1, 2, 3}) {
+      const auto receipt = set("NREditAccumulationMode", mode);
+      check(receipt["ok"] && receipt["state"]["settings"]["NREditAccumulationMode"] == mode
+              && static_cast<int>(runtime::LookSettingsSnapshot(true, false, 0, false).accumulation) == (mode == 3 ? 1 : mode),
+          "DEV stores explicit modes and Auto without confusing them with per-frame effective modes");
+    }
+    check(!set("NREditAccumulationMode", 4)["ok"].get<bool>()
+            && runtime::preset_ui::ReadSetting("NREditAccumulationMode") == 3,
+        "out-of-range accumulation modes are rejected without changing production state");
+    check(set("NREditAccumulationMode", expected)["ok"], "restore the prior accumulation choice");
+  }
+  {
+    namespace addon = renodx::addons::dlss5;
+    namespace timers = addon::gpu_timers;
+    check(confirm("NRHookPoint", 0u)["ok"] && confirm("NRPasses", 1u)["ok"],
+        "spatial receipt fixture selects one Upscaled pass");
+    const auto saved_upsample = runtime::preset_ui::ReadSetting("NRLookUpsample");
+    const auto saved_scale = runtime::nr_resolution_scale.load();
+    const auto classic = set("NRLookUpsample", addon::look::kUpsampleClassic);
+    check(classic["ok"] && runtime::look_upsample == addon::look::kUpsampleClassic
+            && classic["state"]["settings"]["NRLookUpsample"] == addon::look::kUpsampleClassic,
+        "DEV selects Classic through the existing production setting");
+    const auto before = runtime::configuration_generation.load();
+    check(set("NRFoveatedEnabled", 1)["reason"] == "invalid_value" && !runtime::nr_foveated_enabled
+            && runtime::configuration_generation == before,
+        "the manual toggle accepts only a Boolean even though it is not a preset field");
+    const auto requested = set("NRFoveatedEnabled", true);
+    check(requested["ok"] && requested["state"]["settings"]["NRFoveatedEnabled"] == true
+            && runtime::nr_foveated_enabled && runtime::configuration_generation == before + 1
+            && runtime::nr_resolution_scale == saved_scale
+            && !requested["state"]["stages"][1]["completion"]["current"].get<bool>(),
+        "the spatial toggle commits without changing the global setting or inventing a completed layout");
+
+    const auto saved_completed = timers::completed_stats[1];
+    const auto saved_latest = timers::stage_stats[1];
+    const auto saved_evaluate = runtime::stage_telemetry[1].last_evaluate;
+    auto& completed = timers::completed_stats[1];
+    completed = {.total_us = 1452, .width = 3840, .height = 2160, .valid = true,
+        .state = timers::SampleState::VALID, .sequence = ++timers::internal::next_sequence,
+        .measured_ns = runtime::SteadyNowNs()};
+    completed.recorded_ns = completed.measured_ns;
+    std::strcpy(completed.path, "after");
+    runtime::comparison_ui::CaptureSettings(&completed.identity);
+    completed.identity.device_session = timers::device_session;
+    completed.identity.stable_epoch = runtime::comparison_stable_epochs[1];
+    runtime::stage_telemetry[1].last_evaluate = {};
+    completed.passes[0] = {.id = 0, .width = 1800, .height = 994,
+        .state = timers::SampleState::VALID,
+        .spatial = {.layout = timers::SpatialLayout::CENTER, .global_width = 2573, .global_height = 1447}};
+    // The overlay sample can be smoothed, but script evidence must be raw.
+    timers::stage_stats[1] = completed;
+    timers::stage_stats[1].total_us = 1300;
+    const auto read_spatial = [&]() {
+      return control::Execute({{"id", "spatial-" + std::to_string(++serial)}, {"op", "status"}, {"spatial", true}})
+          ["state"]["stages"][1]["completion"];
+    };
+    const auto plain = control::Snapshot()["stages"][1]["completion"];
+    check(plain["current"] && !plain.contains("gpu_total_us") && !plain["passes"][0].contains("spatial_layout"),
+        "ordinary status keeps the existing compact payload even during spatial execution");
+    check(control::Execute({{"id", "bad-spatial"}, {"op", "status"}, {"spatial", "true"}})["reason"]
+              == "invalid_spatial_status",
+        "the optional spatial detail flag has a Boolean wire contract");
+    const auto exact = read_spatial();
+    check(exact["current"] && exact["gpu_total_us"] == 1452
+            && exact["passes"][0]["spatial_layout"] == "center"
+            && exact["passes"][0]["global_work_size"] == Json::array({2573, 1447})
+            && exact["passes"][0]["width"] == 1800 && exact["passes"][0]["height"] == 994,
+        "one completed receipt exposes separate selected/physical grids and the raw complete-chain time");
+    completed.total_us = 0;
+    completed.passes[0].width = 2573;
+    completed.passes[0].height = 1447;
+    completed.passes[0].spatial.layout = timers::SpatialLayout::GUIDES;
+    completed.sequence = ++timers::internal::next_sequence;
+    const auto fallback = read_spatial();
+    check(fallback["current"] && fallback["gpu_total_us"].is_null()
+            && fallback["passes"][0]["spatial_layout"] == "guides"
+            && fallback["passes"][0]["width"] == 2573,
+        "a newer completed regular layout reports its reason but never borrows the older compact timing");
+    const auto old_layout_generation = runtime::configuration_generation.load();
+    check(set("NRFoveatedCenterSize", 0)["reason"] == "invalid_value"
+            && set("NRFoveatedCenterSize", 100.5)["reason"] == "invalid_value"
+            && runtime::ReadFoveatedLayout() == addon::foveated_nr::kDefaultLayout
+            && runtime::configuration_generation.load() == old_layout_generation,
+        "an invalid center area keeps the current layout and its status");
+    const auto changed_area = set("NRFoveatedCenterSize", 150u);
+    check(changed_area["ok"] && changed_area["state"]["settings"]["NRFoveatedCenterSize"] == 150u
+            && runtime::configuration_generation.load() == old_layout_generation + 1u
+            && runtime::nr_resolution_scale.load() == saved_scale
+            && !control::Snapshot()["settings"].contains("NRFoveatedCenterSize")
+            && !read_spatial()["current"].get<bool>(),
+        "the center-area setting is receipt-only, maintains the cap and invalidates the old completion");
+    check(set("NRFoveatedCenterSize", 150u)["ok"] && runtime::configuration_generation.load() == old_layout_generation + 1u,
+        "reapplying the same area does not restart NR");
+    check(set("NRFoveatedCenterSize", 100u)["ok"]
+            && runtime::configuration_generation.load() == old_layout_generation + 2u,
+        "restore the original center area");
+    check(set("NRFoveatedCenterX", 75u)["reason"] == "invalid_value"
+            && set("NRFoveatedCenterX", 73u)["ok"] && set("NRFoveatedCenterY", 24u)["ok"],
+        "position accepts a valid off-center region and rejects going beyond the current layout");
+    check(set("NRFoveatedTransitionWidth", 13u)["reason"] == "invalid_value"
+            && set("NRFoveatedTransitionWidth", 8u)["ok"] && set("NRFoveatedOuterDensity", 60u)["ok"],
+        "transition shares the fit constraint and peripheral density changes independently");
+    const addon::foveated_nr::LayoutSettings adjusted{.center_x = 73u, .center_y = 24u, .transition = 8u, .outer_density = 60u};
+    check(runtime::ReadFoveatedLayout() == adjusted
+            && runtime::configuration_generation.load() == old_layout_generation + 6u,
+        "DEV writes the same aggregate layout and advances once per valid edit");
+    for (const auto* setting : runtime::kFoveatedLayoutSettings) {
+      check(!control::Snapshot()["settings"].contains(setting->key),
+          "the configurable geometry does not expand default status responses");
+    }
+    runtime::LoadConfiguration();
+    const auto density_key = std::make_pair(std::string(runtime::kConfigSection), std::string(runtime::kSetFoveatedOuterDensity.key));
+    check(runtime::ReadFoveatedLayout() == adjusted && configuration_fixture::cache.at(density_key) == "60",
+        "the normal loader retains the saved off-center layout and its integer density");
+    configuration_fixture::cache.at(density_key) = "on";
+    runtime::LoadConfiguration();
+    auto with_default_density = adjusted;
+    with_default_density.outer_density = addon::foveated_nr::kDefaultLayout.outer_density;
+    check(runtime::ReadFoveatedLayout() == with_default_density && configuration_fixture::cache.at(density_key) == "on",
+        "invalid density text keeps the default density and is not rewritten as a Boolean");
+    const auto prior_reset = runtime::configuration_generation.load();
+    runtime::ResetSettings({runtime::kFoveatedLayoutSettings});
+    check(runtime::ReadFoveatedLayout() == addon::foveated_nr::kDefaultLayout
+            && runtime::nr_foveated_enabled.load() && runtime::configuration_generation.load() == prior_reset + 1u,
+        "bulk spatial reset restores fit and all defaults in one generation without switching off the feature");
+    check(set("NRFoveatedEnabled", false)["ok"]
+            && !read_spatial()["current"].get<bool>(),
+        "turning spatial off invalidates the prior completed layout");
+    check(set("NRLookUpsample", saved_upsample)["ok"], "restore original shared upsampling fixture setting");
+    timers::completed_stats[1] = saved_completed;
+    timers::stage_stats[1] = saved_latest;
+    runtime::stage_telemetry[1].last_evaluate = saved_evaluate;
   }
   Json receipt{{"scope", "CPU production configuration and status adapters with synthetic ReShade cache; no GPU, NGX or game"},
       {"checks", checks}, {"configuration_writes", configuration_writes}, {"final", control::Snapshot()}};

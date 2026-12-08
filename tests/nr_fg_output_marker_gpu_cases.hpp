@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <vector>
 
@@ -33,6 +34,60 @@ inline int Run() {
   try {
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
     Check(renodx::utils::directx::Initialize(), "initialize marker DirectX entry points");
+    namespace runtime = renodx::addons::dlss5::internal;
+    namespace control = runtime::dev_control;
+    runtime::enabled = true;
+    runtime::hook_point = runtime::kHookUpscaled;
+    runtime::native_fg_declaration = runtime::NativeFgDeclaration::kUnknown;
+    runtime::native_fg_public_off = false;
+    runtime::edit_reuse_enabled = false;
+    constexpr auto marker_fixture_handle = uintptr_t{0xF60011};
+    auto* const fg = reinterpret_cast<const NVSDK_NGX_Handle*>(marker_fixture_handle);
+    runtime::created_feature_ids.emplace(fg, NVSDK_NGX_Feature_FrameGeneration);
+    const auto arm = [](const char* id) {
+      return control::Execute({{"id", id}, {"op", "fg_output_marker"}, {"action", "arm"}, {"mode", "foveated"}});
+    };
+    runtime::nr_foveated_enabled = false;
+    const auto disabled = arm("foveated-marker-not-running");
+    Check(disabled["ok"] == false && disabled["reason"] == "foveated_nr_not_running",
+          "spatial intent must be active to arm the diagnostic");
+    runtime::nr_foveated_enabled = true;
+    runtime::stack_passes = 2;
+    const auto wrong_stack = arm("foveated-marker-stack");
+    Check(wrong_stack["ok"] == false && wrong_stack["reason"] == "marker_route_unavailable",
+          "only the one-pass native route can arm the diagnostic");
+    runtime::stack_passes = 1;
+    runtime::created_feature_ids.erase(fg);
+    const auto no_receiver = arm("foveated-marker-no-receiver");
+    Check(!no_receiver["ok"] && no_receiver["reason"] == "marker_route_unavailable",
+          "an unregistered native receiver cannot arm the marker");
+    runtime::created_feature_ids.emplace(fg, NVSDK_NGX_Feature_FrameGeneration);
+    constexpr auto other_fixture_handle = uintptr_t{0xF60012};
+    auto* const other = reinterpret_cast<const NVSDK_NGX_Handle*>(other_fixture_handle);
+    runtime::created_feature_ids.emplace(other, NVSDK_NGX_Feature_FrameGeneration);
+    const auto ambiguous = arm("foveated-marker-ambiguous-receiver");
+    Check(!ambiguous["ok"] && ambiguous["reason"] == "marker_route_unavailable",
+          "a choice between two registered native receivers cannot arm the marker");
+    runtime::created_feature_ids.erase(other);
+    Check(!runtime::ReadEditReuseFgEnvironmentLocked().available,
+          "a registered receiver does not invent the old global FG On declaration");
+    const auto armed = arm("foveated-marker-arm");
+    Check(armed["ok"] && armed["marker"]["mode"] == "foveated"
+          && runtime::fg_output_marker_window.spatial_witness && !runtime::edit_reuse_enabled.load(),
+          "a native spatial run arms without x2 or the unrelated global declaration");
+    const auto capture = control::Execute({{"id", "foveated-native-consumer"}, {"op", "fg_consumer_capture"},
+        {"action", "arm"}, {"output_directory", std::filesystem::current_path().generic_string()},
+        {"capture_id", "foveated-native-consumer"}, {"roi", {{"x", 0}, {"y", 0}, {"width", 32}, {"height", 16}}}});
+    Check(capture["ok"] && capture["native_receiver"]["feature_handle"] == marker_fixture_handle
+              && capture["capture"]["status"] == "armed" && capture["capture"]["reason"] == "waiting_for_actual_fg_consumer",
+          "native capture names the registered feature while it awaits a real SDK call");
+    renodx::addons::dlss5::screenshot::AbortPending();
+    const auto stopped = control::Execute({{"id", "foveated-marker-stop"}, {"op", "fg_output_marker"}, {"action", "stop"}});
+    Check(stopped["ok"] && !runtime::fg_output_marker_window.enabled, "stop only the explicit witness");
+    runtime::created_feature_ids.erase(fg);
+    runtime::nr_foveated_enabled = false;
+    std::cout << "PASS Foveated marker command scope CPU+MOCK\n";
+
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
     Gpu gpu(false);
@@ -69,8 +124,9 @@ inline int Run() {
         "marker ROI follows the documented full-target placement");
     std::array<IUnknown*, 4> objects{};
     std::vector<uint8_t> refresh;
-    for (uint32_t phase = 0; phase < 2; ++phase) {
-      Check(marker::Record(gpu.device.Get(), gpu.list.Get(), &state, target.Get(), width, height, 1, phase != 0)
+    for (uint32_t phase = 0; phase < 3; ++phase) {
+      const auto bits = (phase == 2 ? marker::SpatialPattern(0xAD) : marker::kPatternBits);
+      Check(marker::Record(gpu.device.Get(), gpu.list.Get(), &state, target.Get(), width, height, 1, phase == 1, bits)
               == marker::Result::RECORDED,
           "record a linear FP16 marker phase");
       if (phase == 0) objects = state.Objects();
@@ -88,7 +144,8 @@ inline int Run() {
       const auto bytes = gpu.ReadTexture(transfer);
       Check(bytes.size() == original.size() * sizeof(uint16_t), "marker readback retains the full FP16 target");
       // Golden cell rows, LSB at the left. Last two cells are phase complements.
-      const std::array<uint8_t, 4> rows{0xB3, 0x4E, 0xD6, static_cast<uint8_t>(phase == 0 ? 0x99 : 0x59)};
+      const std::array<uint8_t, 4> rows{static_cast<uint8_t>(phase == 2 ? 0x1E : 0xB3), 0x4E, 0xD6,
+                                        static_cast<uint8_t>(phase == 1 ? 0x59 : 0x99)};
       for (uint32_t y = 0; y < height; ++y) {
         for (uint32_t x = 0; x < width; ++x) {
           const auto pixel = static_cast<size_t>(y) * width + x;
@@ -112,7 +169,7 @@ inline int Run() {
         }
       }
       if (phase == 0) refresh = bytes;
-      else Check(bytes != refresh, "refresh and reuse markers are distinguishable in actual GPU pixels");
+      else Check(bytes != refresh, "reuse and numbered spatial markers differ from the fresh marker on the GPU");
       Check(submission::ResourceReleasable(&state), "completed and retired marker recording releases its owner");
       for (auto* object : objects) {
         Check(submission::ResourceReleasable(object), "completed and retired marker recording releases GPU objects");

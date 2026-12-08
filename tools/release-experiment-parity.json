@@ -1,6 +1,176 @@
 {
   "rows": [
     {
+      "id": "native-upscaled-foveated-stage",
+      "state": "ready",
+      "intent": [],
+      "globalIntent": ["NRFoveatedEnabled", "NRFoveatedCenterSize", "NRFoveatedCenterX", "NRFoveatedCenterY", "NRFoveatedTransitionWidth", "NRFoveatedOuterDensity"],
+      "commands": [],
+      "producer": "Native DX12 After SR can select a spatial layout inside the current global NR cap. SDR supports a single pass or a same-size serial pair. Relative FP16, absolute 80-nit scRGB and packed HDR10 PQ use one pass with V6 Display Feed v1.",
+      "consumer": "Production supplies compact physical color, motion and depth. A compatible SDR pair shares the compact guides but owns two model histories, and Pass 2 consumes the full-color result of Pass 1.",
+      "success": "Both builds preserve the 67 percent requested cap, feed smaller matching GPU resources and record their default Optical Flow NR history in the compact geometry. Completed receipts retain the cap, physical grid, layout or regular fallback and GPU service time.",
+      "refusal": "A change of layout resets the model history before the new layout becomes steady.",
+      "fallback": "Different SDR pass sizes and absolute HDR with Auto or Feed v2 use the regular layout. If a compact Create or tail Evaluate fails, that frame preserves the original scene and subsequent eligible processing resumes with the configured ordinary sizes and native guides.",
+      "sources": [
+        ["dlssnr.hpp", "inline adaptive_resolution::Sizes::value_type FoveatedWorkSize("],
+        ["dlssnr.hpp", "model_frame.spatial_motion_in_model_pixels = true;"],
+        ["gpu_timers.hpp", "SpatialWork spatial;"],
+        ["monitor_runtime.hpp", "observed_pass->spatial == sample.spatial"]
+      ],
+      "cases": [
+        {
+          "suite": "fg-native",
+          "name": "foveated-stage-resolution",
+          "log": "foveated-stage-resolution",
+          "existingTrace": true,
+          "receipt": "^PASS foveated-stage-resolution WARP\\+MOCK cap=64x43 compact-guides=yes restore=64x43 default-accumulation=on rejection-fallback=uniform$",
+          "scenarios": ["native-upscaled-spatial-mode", "native-upscaled-spatial-pair", "native-upscaled-spatial-pair-refusal", "native-upscaled-spatial-pair-recovered", "native-upscaled-spatial-pair-independent"],
+          "expect": {
+            "native-upscaled-spatial-mode": "^(?<trace>PASS foveated-stage-resolution WARP\\+MOCK cap=64x43 compact-guides=yes restore=64x43 default-accumulation=on rejection-fallback=uniform)$",
+            "native-upscaled-spatial-pair": "^(?<trace>foveated pair phase=1 layout=1 completions=2) histories=\\d+,\\d+$",
+            "native-upscaled-spatial-pair-refusal": "^(?<trace>foveated pair phase=2 layout=1 completions=1) histories=\\d+,\\d+$",
+            "native-upscaled-spatial-pair-recovered": "^(?<trace>foveated pair phase=3 layout=6 completions=2) histories=\\d+,\\d+$",
+            "native-upscaled-spatial-pair-independent": "^(?<trace>foveated pair phase=4 layout=2 completions=2) histories=\\d+,\\d+$"
+          }
+        },
+        {
+          "suite": "fg-native",
+          "name": "foveated-stage-hdr-relative",
+          "log": "foveated-stage-hdr-relative",
+          "existingTrace": true,
+          "receipt": "^PASS foveated-stage-hdr-relative WARP\\+MOCK FP16-V6 compact-guides=yes alpha-exact=yes feed2=uniform forced-pedestal=delivered$",
+          "scenarios": ["native-upscaled-spatial-v6-relative"],
+          "expect": {
+            "native-upscaled-spatial-v6-relative": "^(?<trace>PASS foveated-stage-hdr-relative WARP\\+MOCK FP16-V6 compact-guides=yes alpha-exact=yes feed2=uniform forced-pedestal=delivered)$"
+          }
+        },
+        {
+          "suite": "fg-native",
+          "name": "foveated-stage-hdr-scrgb",
+          "log": "foveated-stage-hdr-scrgb",
+          "existingTrace": true,
+          "receipt": "^PASS foveated-stage-hdr-absolute WARP\\+MOCK encoding=scRGB compact-guides=yes alpha-exact=yes auto=uniform feed2=uniform$",
+          "scenarios": ["native-upscaled-spatial-v6-scrgb"],
+          "expect": {
+            "native-upscaled-spatial-v6-scrgb": "^(?<trace>PASS foveated-stage-hdr-absolute WARP\\+MOCK encoding=scRGB compact-guides=yes alpha-exact=yes auto=uniform feed2=uniform)$"
+          }
+        },
+        {
+          "suite": "fg-native",
+          "name": "foveated-stage-hdr10",
+          "log": "foveated-stage-hdr10",
+          "existingTrace": true,
+          "receipt": "^PASS foveated-stage-hdr-absolute WARP\\+MOCK encoding=PQ10 compact-guides=yes alpha-exact=yes auto=uniform feed2=uniform$",
+          "scenarios": ["native-upscaled-spatial-v6-hdr10"],
+          "expect": {
+            "native-upscaled-spatial-v6-hdr10": "^(?<trace>PASS foveated-stage-hdr-absolute WARP\\+MOCK encoding=PQ10 compact-guides=yes alpha-exact=yes auto=uniform feed2=uniform)$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "bridge-upscaled-foveated-stage",
+      "state": "ready",
+      "intent": [],
+      "commands": [],
+      "producer": "DX11 Bridge can consume a registered current SR output and guides from the same immediate context on its private D3D12 list.",
+      "consumer": "The actual DX11 copy handback must approve color before the next compact model can reuse its prior guide state or the cost monitor accepts a spatial sample.",
+      "success": "Both builds keep the configured 64x43 cap and send 45x30 color, motion and depth to Feature 18 while delivering full-size color and original alpha to the DX11 consumer.",
+      "refusal": "A create-only recording and an unfinished or rejected handback do not count as a completed spatial frame.",
+      "fallback": "A partial jitter pair uses the regular grid and native guides. Restoring the complete pair rebuilds the spatial model history.",
+      "sources": [
+        ["dlssnr.hpp", "prior.delivery->verdict.load"],
+        ["gpu_timers.hpp", "s.color_delivery->verdict.load"],
+        ["d3d11_bridge.hpp", "bridge_recording.look_delivery->Resolve(delivered && completed"]
+      ],
+      "cases": [
+        {
+          "suite": "bridge-motion",
+          "name": "foveated-upscaled",
+          "log": "warp-foveated-upscaled",
+          "existingTrace": true,
+          "receipt": "^PASS foveated-bridge-upscaled WARP\\+MOCK cap=64x43 model=45x30 handback=accepted missing-jitter=uniform$",
+          "scenarios": ["bridge-upscaled-spatial-delivery"],
+          "expect": {
+            "bridge-upscaled-spatial-delivery": "^(?<trace>PASS foveated-bridge-upscaled WARP\\+MOCK cap=64x43 model=45x30 handback=accepted missing-jitter=uniform)$"
+          }
+        },
+        {
+          "suite": "bridge-motion",
+          "name": "foveated-upscaled-sdr-dual",
+          "log": "warp-foveated-upscaled-sdr-dual",
+          "existingTrace": true,
+          "receipt": "^PASS foveated-bridge-upscaled-sdr-dual WARP\\+MOCK cap=64x43 model=45x30 passes=2 handback=accepted missing-jitter=uniform$",
+          "scenarios": ["bridge-upscaled-sdr-dual-delivery"],
+          "expect": {
+            "bridge-upscaled-sdr-dual-delivery": "^(?<trace>PASS foveated-bridge-upscaled-sdr-dual WARP\\+MOCK cap=64x43 model=45x30 passes=2 handback=accepted missing-jitter=uniform)$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "foveated-frame-generation-input",
+      "state": "ready",
+      "intent": [],
+      "commands": [],
+      "producer": "Native DLSS-G, external XeFG and independent FG use complete current SDR bases with native guides; external XeFG also supports a single genuine HDR10 application-color base in Display / Feed v1.",
+      "consumer": "The NR model reads the compact grid, but each frame-generation consumer gets the full edited color and its original guide domain.",
+      "success": "Both builds deliver the complete edited RGB with original alpha. Native DLSS-G reuses the same base for the later generated phase; ordinary independent FG binds its own application epoch, sequence, version and producer fence.",
+      "refusal": "An unrelated output or backbuffer, stale application sequence or competing writer cannot authorize the independent FG route.",
+      "fallback": "A missing spatial input contract leaves the existing regular NR geometry and original FG behavior in place.",
+      "sources": [
+        ["dlssnr.hpp", "present_frame_policy::Known(present->spatial_frame)"],
+        ["fg_native.hpp", "target.spatial_frame = native_base_frame;"],
+        ["present_path.hpp", "target.spatial_frame = IndependentFgSpatialFrame("]
+      ],
+      "cases": [
+        {
+          "suite": "fg-native",
+          "name": "foveated-native-prefg",
+          "log": "foveated-native-prefg",
+          "existingTrace": true,
+          "receipt": "^PASS case=foveated-native-prefg evidence=WARP\\+MOCK dev={dev}$",
+          "scenarios": ["native-spatial-mfg-read"],
+          "expect": {
+            "native-spatial-mfg-read": "^(?<trace>PASS foveated-native-prefg WARP\\+MOCK model=45x30 sdk-base=64x43 alpha-exact=1 full-guides=1 same-frame-repeat=1)$"
+          }
+        },
+        {
+          "suite": "fg-native",
+          "name": "foveated-xefg-prefg",
+          "log": "foveated-xefg-prefg",
+          "existingTrace": true,
+          "receipt": "^PASS case=foveated-xefg-prefg evidence=WARP\\+MOCK dev={dev}$",
+          "scenarios": ["xefg-spatial-read"],
+          "expect": {
+            "xefg-spatial-read": "^(?<trace>PASS foveated-xefg-prefg WARP\\+MOCK model=45x30 sdk-base=64x43 alpha-exact=1 same-application=1)$"
+          }
+        },
+        {
+          "suite": "fg-native",
+          "name": "foveated-xefg-prefg-hdr10",
+          "log": "foveated-xefg-prefg-hdr10",
+          "existingTrace": true,
+          "receipt": "^PASS case=foveated-xefg-prefg-hdr10 evidence=WARP\\+MOCK dev={dev}$",
+          "scenarios": ["xefg-spatial-hdr10-read"],
+          "expect": {
+            "xefg-spatial-hdr10-read": "^(?<trace>PASS foveated-xefg-prefg-hdr10 WARP\\+MOCK model=45x30 sdk-base=64x43 alpha-exact=1 native-guides=32x22 auto=uniform feed-v2=uniform)$"
+          }
+        },
+        {
+          "suite": "fg-native",
+          "name": "present-stage-resolution",
+          "log": "present-stage-resolution",
+          "existingTrace": true,
+          "receipt": "^PASS present-stage-resolution cases=9 hardware=0 actual-production-ring NVIDIA-NR=substituted no-game-display-performance-claim$",
+          "scenarios": ["independent-fg-spatial-first-read"],
+          "expect": {
+            "independent-fg-spatial-first-read": "^(?<trace>PASS independent spatial first-read evidence=WARP\\+MOCK full_b_rgba=1 producer_tuple=exact)$"
+          }
+        }
+      ]
+    },
+    {
       "id": "shared-depth-policy",
       "state": "ready",
       "intent": ["NRMissingDepthPolicy"],
@@ -213,8 +383,8 @@
       ],
       "commands": [],
       "producer": "The XeSS-FG menu submits and saves 2x, 3x or 4x, with 2x as the default. The independent frontend maps legacy 5x and 6x preferences to 4x and disables both entries for new requests. The lower-level receiver tests retain their wider synthetic input range.",
-      "consumer": "The Intel frontend reads that preference and converts output FPS to its minimum interval in microseconds. On eligible NVIDIA DX12 windows, a managed 2x start requests the shared 3x/4x runtime profile while initializing the legacy receiver with one interpolation. The retained receiver keeps presenting base frames while the worker creates the selected context and reuses the admitted profile when it supports the requested count. The D3D11 latency handle still exposes the accepted queue capacity before the first base frame, then relays actual SDK readiness.",
-      "success": "The paired software tests observe engine, count, interval and signed jitter mapping. The staged DX12 frontend keeps base frames ordered on the original receiver through old producer waits, physical backpressure, missing SDK counts and an unconfirmed group that fills the staging ring. The new context warms from base and resumes interpolation. Native D3D11 startup and resize qualify the application waitable handle separately.",
+      "consumer": "The Intel frontend reads that preference and converts output FPS to its minimum interval in microseconds. Managed DX12 and DX11 Bridge 2x starts request the shared 3x/4x runtime profile while initializing the legacy receiver with one interpolation. The retained physical output keeps presenting base frames while the worker creates the selected context. The managed DX11 Bridge selects the current writer for each source and preserves the physical waitable handle and its accepted queue capacity.",
+      "success": "The paired software tests observe engine, count, interval and signed jitter mapping. The staged DX12 frontend keeps base frames ordered through old producer waits, physical backpressure and uncertain SDK status. Managed DX11 validates the cold fallback, Bridge ingress, and retry of a base already accepted by the physical receiver. Native D3D11 startup and resize qualify its waitable handle separately.",
       "refusal": "A saved request does not certify a running Intel owner, SDK acceptance or an actual rate.",
       "fallback": "The existing window uses the appropriate runtime result and does not substitute a requested setting for observed output.",
       "sources": [
@@ -235,6 +405,8 @@
         ],
         ["temporal/standalone_xefg_dx12.hpp", "runtime->activation_.Install("],
         ["temporal/standalone_xefg_compatibility.hpp", "inline std::optional<Edits> PrepareEdits("],
+        ["temporal_window.hpp", "SUPPORTS_XEFG_HANDOFF_DX11"],
+        ["temporal/standalone_xefg_output.hpp", "HRESULT RegisterRelaySource("],
         ["temporal/dx11_frontend.hpp", "class FrameLatencyBridge {"],
         ["temporal/dx11_frontend.hpp", "frame_latency_bridge->EndResize(physical.Get(), result == S_OK)"],
         [
@@ -248,7 +420,7 @@
         {
           "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^Standalone XeFG owner contracts: [1-9][0-9]* checks, 0 failures$",
-          "scenarios": ["owner-submit-retry-and-retirement", "locked-xefg-image-fingerprints", "staged-dx12-fg-handoff", "staged-dx12-handoff-pending-interpolation", "staged-dx12-handoff-unresolved-status", "staged-dx12-handoff-physical-backpressure", "staged-dx12-confirmation-capacity", "staged-dx12-hot-multiplier", "cold-legacy-shared-profile", "staged-dx12-output-resize"],
+          "scenarios": ["owner-submit-retry-and-retirement", "locked-xefg-image-fingerprints", "staged-dx12-fg-handoff", "staged-dx12-handoff-pending-interpolation", "staged-dx12-handoff-unresolved-status", "staged-dx12-handoff-physical-backpressure", "staged-dx12-confirmation-capacity", "staged-dx12-hot-multiplier", "cold-legacy-shared-profile", "staged-dx12-output-resize", "managed-dx11-ingress-and-retry"],
           "expect": {
             "owner-submit-retry-and-retirement": "^Standalone XeFG owner contracts: [1-9][0-9]* checks, 0 failures$",
             "locked-xefg-image-fingerprints": "^PASS standalone XeFG locked image fingerprints evidence=CPU$",
@@ -259,7 +431,8 @@
             "staged-dx12-confirmation-capacity": "^PASS staged DX12 confirmation capacity evidence=WARP\\+MOCK$",
             "staged-dx12-hot-multiplier": "^PASS staged DX12 2x through 6x hot multiplier evidence=WARP\\+MOCK$",
             "cold-legacy-shared-profile": "^PASS cold legacy 2x uses one SDK interpolation and hot switches on one shared runtime and chain evidence=WARP\\+MOCK$",
-            "staged-dx12-output-resize": "^PASS an actual ResizeBuffers updates the staged target and restores FG on the same physical object$"
+            "staged-dx12-output-resize": "^PASS an actual ResizeBuffers updates the staged target and restores FG on the same physical object$",
+            "managed-dx11-ingress-and-retry": "^PASS managed DX11 cold refusal, Bridge ingress and already accepted B retry evidence=WARP\\+MOCK$"
           }
         },
         {
@@ -287,7 +460,7 @@
       "intent": ["NRIndependentXeFGPresentPacing", "NRIndependentXeFGDisplayQueuePriority", "NRIndependentXeFGHighMultiplierPacing"],
       "commands": [],
       "producer": "The ordinary loader reads the saved Intel pacing and display queue priority preferences for the next standalone window creation.",
-      "consumer": "On eligible NVIDIA DX12 windows Intel presents high-multiplier output to the physical swap chain. The high-multiplier choice selects driver-preferred, Intel SDK, or NVIDIA driver pacing. The independent 2x receiver keeps its own frame queue and its saved timing option. F11 and the settings page read the current output's confirmed interpolation owner.",
+      "consumer": "At 3x and 4x the player can select driver-preferred, Intel SDK, NVIDIA driver, or Nexus pacing. The explicit Nexus choice routes Intel-generated frames through the software-paced writer on the original output. The independent 2x receiver keeps its own frame queue and saved timing option. F11 and the settings page read the current output's confirmed interpolation owner.",
       "success": "Matching early 3x and 4x guide snapshots can be prepared and tagged ahead of the final base dependency. The staged worker waits for the counted SDK range and the real GPU handoff before a physical Present. Confirmed groups use one cadence for each I and B. An interpolation's wait uses its slot deadline. A narrowly timed interpolation can wake early for a bounded active wait through the same target. A later interpolation can use available time while preserving the planned B target and spacing for the remaining outputs. Snapshot reuse follows the corresponding producer and reader retirements.",
       "refusal": "The high-multiplier receiver refuses a full pool without waiting for the old producer. The worker can discard confirmed interpolations that miss their deadlines. The same-chain handoff preserves the base on a refused, unsettled or retrying source. The host accepts a retained retry only after physical Present succeeds.",
       "fallback": "Driver-preferred keeps Intel pacing when the driver declines a batch. A driver-only refusal finishes any batch already started and preserves base-frame output. The staged presenter retains its existing Normal default and optional High queue priority.",
@@ -300,7 +473,7 @@
         ["temporal/standalone_xefg_direct_meter.hpp", "Receipt Configure("],
         ["temporal/standalone_xefg_direct_gate_pacing.hpp", "CanSkipSdkPace() const"],
         ["temporal/standalone_xefg_output_factory.hpp", "HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd("],
-        ["temporal/standalone_xefg_output_factory.hpp", "if (allow_sdk_queue_relay_ && wrap_output_ != nullptr)"],
+        ["temporal/standalone_xefg_output_factory.hpp", "if ((allow_sdk_queue_relay_ || require_sdk_queue_relay_) && wrap_output_ != nullptr)"],
         ["temporal/standalone_xefg_output.hpp", "HRESULT PresentOutput("],
         ["temporal/standalone_xefg_output.hpp", "HRESULT PresentRetainedBase("],
         ["temporal/standalone_xefg_output.hpp", "void Run() noexcept"],
@@ -310,6 +483,7 @@
         ["temporal/standalone_xefg_pacing_policy.hpp", "void ObserveSource("],
         ["temporal/standalone_xefg_pacing_policy.hpp", "class ConfirmedOutputPacing"],
         ["temporal/standalone_xefg_pacing_policy.hpp", "bool WaitForPacingTarget("],
+        ["temporal/software_flip_queue.hpp", "Decision BeforePresent("],
         ["temporal/display_cadence_dxgi.hpp", "RenewIntervals(HWND window, uint64_t generation)"],
         ["ui/runtime_monitor.hpp", "void DrawDisplayedFrameIntervals("]
       ],
@@ -317,8 +491,9 @@
         {
           "suite": "standalone-xefg", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^PASS standalone XeFG bounded output pacing policy$",
-          "scenarios": ["bounded-output-cadence", "confirmed-multiplier-reception", "snapshot-deadline", "early-guide-ownership", "sdk-native-first-submit", "first-gate-readiness", "sdk-native-writer", "sdk-native-admission", "sdk-native-gate-retire", "legacy-pair-pacing-attribution", "sdk-native-frontend-resize", "hot-profile-return", "sdk-native-queue-relay", "full-size-guides-after-retry", "five-state-hot-selection"],
+          "scenarios": ["bounded-output-cadence", "confirmed-multiplier-reception", "snapshot-deadline", "early-guide-ownership", "sdk-native-first-submit", "first-gate-readiness", "sdk-native-writer", "sdk-native-admission", "sdk-native-gate-retire", "legacy-pair-pacing-attribution", "sdk-native-frontend-resize", "hot-profile-return", "sdk-native-queue-relay", "full-size-guides-after-retry", "five-state-hot-selection", "software-pacing-hot-selection"],
           "expect": {
+            "software-pacing-hot-selection": "^PASS standalone XeFG software pacing selection, gate and pending base handoff evidence=WARP\\+MOCK$",
             "bounded-output-cadence": "^PASS standalone XeFG bounded output pacing policy$",
             "five-state-hot-selection": "^PASS standalone XeFG five-state directed selections \\(20\\) evidence=WARP\\+MOCK$",
             "confirmed-multiplier-reception": "^PASS staged DX12 3x and 4x paced reception evidence=WARP\\+MOCK$",
@@ -466,6 +641,60 @@
       ]
     },
     {
+      "id": "nr-edit-accumulation",
+      "state": "ready",
+      "intent": [
+        "NREditAccumulationMode", "NREditAccumulationMs", "NREditAccumulationPreSR",
+        "NRPass2EditAccumulationMode", "NRPass2EditAccumulationMs", "NRPass2EditAccumulationPreSR",
+        "NRPass3EditAccumulationMode", "NRPass3EditAccumulationMs", "NRPass3EditAccumulationPreSR",
+        "NRPass4EditAccumulationMode", "NRPass4EditAccumulationMs", "NRPass4EditAccumulationPreSR"
+      ],
+      "commands": [],
+      "producer": "The normal and DEV paths resolve the same Pass settings, base-frame identity and usable motion.",
+      "consumer": "Compose defaults to candidate history per executed Pass and color role. A comparison build can place one history at a compatible NR chain exit. The color owner accepts the complete ordered group.",
+      "success": "A real base frame records an observation; x2 reuse can carry existing history without recording a new observation. Compatible full-resolution groups retain their x2 cadence in both builds.",
+      "refusal": "A repeated, stale or generated frame cannot commit an observation. Missing motion, discarded recordings or rejected color delivery cannot publish candidate history.",
+      "fallback": "Unmatched pixels use the current spatial edit. x2 keeps its legal low-resolution or group-terminal cadence with accumulation paused.",
+      "sources": [
+        ["look_accumulation_timeline.hpp", "struct AccumulationTimeline {"],
+        ["look_accumulation_delivery.hpp", "struct ColorDelivery {"],
+        ["dlssnr.hpp", "inline void DescribeLookSource("],
+        ["dlssnr.hpp", "const auto map = look::MapAccumulationMotion(motion_input);"],
+        ["dlssnr.hpp", "inline void StageBorrowedLookDelivery("],
+        ["d3d11_bridge.hpp", "bridge_recording.look_delivery->Resolve(delivered && completed"],
+        ["vulkan_path.hpp", "look_proof->expected = look_queue;"],
+        ["temporal/vk_window.hpp", "prepared.look_delivery->Resolve(complete_base &&"],
+        ["present_path.hpp", "recording.look_delivery->Resolve(signaled && frame_ordered"],
+        ["fg_native.hpp", "std::exchange(stream.pending_xefg_look, {})"],
+        ["shaders/look_compose.cs_5_1.hlsl", "PatchMatch MatchTemporalPatch("],
+        ["preset_runtime.hpp", "look::MigrateAccumulationSettings("]
+      ],
+      "cases": [
+        {
+          "suite": "fg-native",
+          "name": "nr-edit-reuse-contracts-public",
+          "log": "nr-edit-reuse-contracts-public",
+          "receipt": "^PASS case=nr-edit-reuse-contracts-public evidence=WARP\\+MOCK dev={dev}$",
+          "existingTrace": true,
+          "scenarios": ["full-resolution-x2-cadence"],
+          "expect": {
+            "full-resolution-x2-cadence": "^PASS two-Pass Upscaled owner-free SetOptions Off/On/Off: model_calls=2/0/2/0/2, stable history, nonzero RGB, exact alpha; evidence=WARP\\+MOCK$"
+          }
+        },
+        {
+          "suite": "fg-native",
+          "name": "look-chain-exit",
+          "log": "look-chain-exit",
+          "receipt": "^PASS case=look-chain-exit evidence=WARP\\+MOCK dev={dev}$",
+          "existingTrace": true,
+          "scenarios": ["same-stage-experimental-position"],
+          "expect": {
+            "same-stage-experimental-position": "^PASS look-chain-exit evidence=WARP\\+MOCK two-actual-evaluates two-vs-one-history fixed-source-clock cancellation exact-alpha rejected-tail$"
+          }
+        }
+      ]
+    },
+    {
       "id": "d3d12-look-motion-ring",
       "state": "ready",
       "intent": [],
@@ -474,7 +703,7 @@
       "consumer": "The descriptor ring checks the slot's recorded readers before reuse, and the existing retirement path preserves displaced textures for their remaining users.",
       "success": "A completed Look recording releases its slot even when a game command list can still replay a reference to the old texture. The texture is released when its final recording ends.",
       "refusal": "Slots with in-flight or replayable descriptor readers stay occupied, and real binding failures still contribute to the missing-motion count.",
-      "fallback": "When no slot can be reused, detail stabilization continues with its existing no-motion fallback.",
+      "fallback": "When no slot can be reused, the current spatial NR result remains available without advancing accumulation history.",
       "sources": [
         ["dlssnr.hpp", "inline void ReleaseLookMotionView("],
         ["dlssnr.hpp", "submission::TrackUse(command_list, &(*res.look_motion_slots)[ring]);"]
@@ -1018,9 +1247,9 @@
     }
   ],
   "legacySettings": {
-    "settings": { "count": 259, "sha256": "2188F4D3F239D9C3BDF2ECB47C59A3D3900133445F831DB34215AF24E10E7C03" },
-    "presets": { "count": 283, "sha256": "4ACC3F4E7FAB3CB35E2122C66668C9AFB293C0A6DD52E0B8183422A7FF206FA1" },
-    "ini": { "count": 170, "sha256": "B334112E310AE66299BE73D5E8C34CC01B9987B043F3C9ECF10ED7F90EE39DC3" }
+    "settings": { "count": 243, "sha256": "13AB0E2F04BD42373B62620E952E6EDA041A4EE4AC13E36C8CDF76F1DB50ADDA" },
+    "presets": { "count": 267, "sha256": "658A9EC770D3AA7BFE6363071F9DCE97C6A51242603005DD888EBA7F40031F68" },
+    "ini": { "count": 166, "sha256": "E976A04C0D674732F8B4C8333CBF251D33F2570786685E268CE4C904E9C48F85" }
   },
   "nonGameplaySettings": {
     "AutoCheck": { "catalogs": ["ini"], "purpose": "Startup release checks in the independent RenoDX.DLSS5.Update section." },
@@ -1033,6 +1262,7 @@
     "inline_restore_roi": "Instrumentation readback.",
     "fg_consumer_capture": "FG consumer capture.",
     "present_handoff_capture": "Bounded original and final BB ROI readback for an owned protected run.",
+    "upscaled_replay_capture": "Bounded readback of accepted native Upscaled source planes for matched offline replay.",
     "fg_execution_observation": "Bounded SR, submission and FG SDK CPU observations.",
     "native_ui_alpha_preflight": "UI alpha observation."
   },

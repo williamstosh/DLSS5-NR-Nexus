@@ -149,7 +149,7 @@ enum class Signal : std::uint8_t {
   kMotionChecked,      // DLSS evaluates whose motion vectors were looked for
   kMotionMissing,      // ... and were absent
   kMotionMisfit,       // after-path evaluates whose motion window overruns
-  kLookStabilized,     // Look passes with Stabilize on
+  kLookStabilized,     // NR passes that used an ordered temporal history
   kLookMotionWanted,   // ... set to Motion
   kLookMotionMissing,  // ... that ran without motion vectors
   kLookRestarts,       // Look history restarts
@@ -179,6 +179,7 @@ enum class Signal : std::uint8_t {
   kUnprovenMib,        // addon VRAM retained without a completion proof
   kHookBypass,         // NGX copies refused (slots full) or partly detoured (rc11-hooks)
   kSlUnhookable,       // Streamline loaded but its implementation not hookable
+  kLookMotionLostSeconds,  // continuous missing motion after a delivered use of Look history
   kCount,
 };
 
@@ -195,7 +196,7 @@ inline const char* const kSignalNames[kSignalCount] = {
     "guide_exposure_unreadable", "guide_mv_jittered", "overlay_frozen",
     "vram_usage_mib",   "vram_budget_mib", "ini_issues",
     "peer_copies",      "lease_starved",  "motion_scale",     "unproven_mib",
-    "hook_bypass",      "sl_unhookable",
+    "hook_bypass",      "sl_unhookable", "look_motion_lost_seconds",
 };
 
 inline constexpr bool IsGauge(std::size_t signal) { return signal >= kFirstGauge; }
@@ -312,6 +313,8 @@ inline const char* ActorLabel(Actor actor) {
 inline constexpr const char* kModDefectFix =
     "This is a defect in the mod, not in your setup: please send ReShade.log.";
 
+inline constexpr double kLookMotionWarningSeconds = 2.;
+
 // The table.  Slugs are a FIELD CONTRACT (NR-WARN lines, lanes, the harness
 // oracle): append only, never rename.  Every warn row carries a fix; a mod
 // row names what to send.  Nothing here is red: red on the card stays
@@ -346,29 +349,20 @@ inline constexpr Row kRows[] = {
         .measure = "%.0f%% of DLSS frames had no motion vectors",
         .measure_scale = 100,
     },
-    // The SH2 case: the Look's motion ring (or any other reason the
-    // stabilizer's motion binding did not happen) - counted after every
-    // branch, so a rewrite of the ring keeps the count.
+    // The color owner confirms the history previously reached this output.
+    // A cold scene or a reset may need motion for longer and still be normal.
     {
         .slug = "look_motion_lost",  // i18n: skip
-        .rule = Rule::kShareMax,
-        .num = {.signals = Bits(Signal::kLookMotionMissing)},
-        .den = {.signals = Bits(Signal::kLookMotionWanted)},
-        .limit = 0.05,
-        .min_volume = 30,
-        .enter_s = 2,
-        .exit_s = 10,
+        .rule = Rule::kLevelMax,
+        .num = {.signals = Bits(Signal::kLookMotionLostSeconds)},
+        .limit = kLookMotionWarningSeconds,
         .tone = Tone::kWarn,
         .actor = Actor::kMod,
-        .title = "The motion stabilizer is running without motion vectors",
-        .body = "Stabilize is set to Motion, but on these frames it had no"
-                " motion vectors to follow, so it held edges in place while"
-                " the scene moved: moving edges can smear or shimmer.",
-        .fix = "Set Stabilize to Static in the Look section; it does not need"
-               " motion vectors.",
+        .title = "NR temporal stability lost usable motion",
+        .body = "These frames used current-frame NR edits because matching motion was unavailable.",
+        .fix = "Use game motion or enable optical flow estimation where supported.",
         .fix2 = kModDefectFix,
-        .measure = "%.0f%% of stabilized frames ran without motion vectors",
-        .measure_scale = 100,
+        .measure = "Matching motion unavailable for %.0f s",
     },
     {
         .slug = "motion_scale_setting",  // i18n: skip
@@ -1012,6 +1006,12 @@ inline constexpr Row kRows[] = {
 
 inline constexpr std::size_t kRowCount = std::size(kRows);
 static_assert(kRowCount <= 64, "the active mask is one 64-bit word");
+inline constexpr std::uint64_t kLookMotionLossBit = [] {
+  for (std::size_t i = 0; i < kRowCount; ++i) {
+    if (kRows[i].num.signals == Bits(Signal::kLookMotionLostSeconds)) return std::uint64_t{1} << i;
+  }
+  return std::uint64_t{0};
+}();
 
 inline bool Counted(const Row& row) { return row.tone == Tone::kWarn; }
 

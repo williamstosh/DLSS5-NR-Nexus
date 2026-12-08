@@ -61,6 +61,11 @@ int main() {
   if (standalone_xefg_selection_cases::Run(check)) {
     std::cout << "PASS standalone XeFG five-state directed selections (20) evidence=WARP+MOCK\n";
   }
+  const auto software_selection_begin = failures;
+  standalone_xefg_selection_cases::RunSoftware(check);
+  if (failures == software_selection_begin) {
+    std::cout << "PASS standalone XeFG software pacing selection, gate and pending base handoff evidence=WARP+MOCK\n";
+  }
   const bool handoff = standalone_xefg_handoff_cases::Run() == 0;
   check(handoff, "staged DX12 FG handoff under a held old fence");
   if (handoff) {

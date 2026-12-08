@@ -8,6 +8,7 @@
     {"id": "same-stage-model-pair-nvidia", "suite": "fg-native", "case": "same-stage-model-pair"},
     {"id": "same-stage-mixed-pair-warp", "suite": "fg-native", "case": "same-stage-mixed-pair"},
     {"id": "cross-stage-resolution-warp", "suite": "fg-native", "case": "stage-resolution"},
+    {"id": "native-foveated-stage-warp", "suite": "fg-native", "case": "foveated-stage-resolution"},
     {"id": "cross-stage-resolution-nvidia", "suite": "fg-native", "case": "stage-resolution-hardware"},
     {"id": "render-stage-resolution-warp", "suite": "fg-native", "case": "render-stage-resolution"},
     {"id": "render-stage-resolution-nvidia", "suite": "fg-native", "case": "render-stage-resolution-hardware"},

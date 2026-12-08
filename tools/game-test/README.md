@@ -1,4 +1,62 @@
-# 巫师3本地测试入口
+# 本地实机测试入口
+
+入口的旧实机、当前验证状态和用时口径见 [实机证据与选型](EVIDENCE.md)。
+
+## 按游戏选择入口
+
+- **巫师3 Steam／DX12**：继续使用下文的 `tools/run-game-test.ps1` 或 `tools/run-fg-acceptance.ps1`。
+  支持精确存档、脚本桥进场、指定时段自动采集和受保护退出。
+- **Stray Steam／DX11**：使用 [run-steam-game.ps1](run-steam-game.ps1)。它将原先成功的
+  Steam 直发启动参数和死城视觉导航迁入同一套保护／采集流程。`window` 验证本次实际启动、
+  前台窗口和模块绑定，不操作菜单；`dead-city` 用本地参考图确认主界面、存档卡、继续、
+  实际游戏画面，再放行采集。任何一次只操作确认属于本轮的游戏。
+- **女鬼桥 Steam／DX12**：`./tools/game-test/run-steam-game.ps1 -Game bridge-curse-dx12 -Scene window`。
+  当前仅开放 `-Preflight`：检查已实机用过的 Steam DX12 启动选项和安装身份。启动及退出需先验证进程确由本次请求创建；自动载档待迁移。
+- **最终幻想 XV Steam**：`./tools/game-test/run-steam-game.ps1 -Game ffxv -Scene hammerhead-05 -Preflight`。
+  复用已实机用过的游戏直启和手柄进 05 存档流程。需要通过本地存档、配置、参考图和手柄工具预检。`window` 仅检查窗口入口；迁入版尚待正式实机验证。
+- **仙剑奇侠传 7 DX12**：见 [PAL7 场景识别](PAL7.md)。可离线识别 4K 继续画面并按本局日志核对 110 号存档和地图 1001；此工具不启动、输入或关闭游戏。
+- **博德之门 3 Vulkan**：见 [BG3 场景识别](BG3.md)。复用已保存 OCR 选项与精确存档到加载地图的日志校验；此工具不启动、输入或关闭游戏。
+- **如龙 8 Xbox／4K**：见 [如龙 8 场景识别](LAD8.md)。复用载档前后六种已观察状态的图像判断；不启动、输入或关闭游戏。
+- **Luto**：见 [Luto 标题验证](LUTO.md)。复用真实采集前后的主菜单 OCR 判据，仅核标题状态，不是进档或游戏入口。
+- 新场景优先扩展现有入口、参数或独立采集脚本。游戏导航优先采用已经验证的虚拟手柄，
+  保留证明更可靠的专用入口（例如巫师3脚本桥）。Nexus 业务设置走 DEV 命令；
+  菜单导航输入和 Nexus 配置操作是两件事。
+
+### Stray 示例
+
+在仓库根目录运行。通常保持当前 Steam 会话，关闭正在游玩的 Stray；无需打开 Steam 属性、
+预先改启动选项或直接启动游戏 EXE。先跑无启动的预检，确认实际 Steam 库、游戏路径、
+候选哈希和采集脚本。
+
+```powershell
+./tools/game-test/run-steam-game.ps1 -Game stray -Scene window -Preflight
+./tools/game-test/run-steam-game.ps1 -Game stray -Scene dead-city
+```
+
+- 参考图默认读取私有 `.local/game-test/stray-reference/`，也可传 `-ReferenceDirectory`。
+  放同一布局下已确认的 `start-game.png`、`slot.png`、`continue.png`、`gameplay.png`；
+  `dead-city` 对应玩家本地的死城 Slot 1。换语言、布局或存档后需要对应参考图；
+  验识失败时停止导航，不靠盲按重试。项目不分发游戏截图或存档。
+- `-CandidateDirectory` 可选，核对该候选与游戏实际安装的 add-on／候选自带 companion
+  一致；省略时记录当前安装。包路径与游戏中已映射的模块路径分开取证。
+- `-LaunchArgument @('-novsync')` 按本次测量条件可选；默认沿用当前设置。
+  `-OutputRoot` 只接受本项目 D 盘 `tmp/` 下的输出路径。
+- `-CaptureScript <path> -CaptureSeconds <10..360>` 自动启动同一受保护采集壳；
+  脚本得到本轮目录，读取 `target.json`、`owned-process.json` 和 `capture-ready.json`，
+  持续核对同一 PID、FILETIME、实际前台。采集成功时写同一 PID 的
+  `capture-complete.json`（`completed: true`）并以 0 退出；两个条件同时满足才确认完成。
+  功能是否执行、真实上屏、帧率／帧节奏均以实际采集和所选指标为准。
+- Stray 默认优先已有真机读回的虚拟手柄。使用本机已配置的、与 4807 Stray /
+  FFXV 05 实机一致的 XInput helper（私有 `.local/game-test/xinput-readback.exe`）
+  及 `stray-reference-pad/` 菜单模板；可通过 `-ControllerPath` 和 `-ReferenceDirectory`
+  显式指定。工具不安装 ViGEmBus，也不分发其驱动。进入下一画面前会核对同一
+  XInput 槽的按下、松开和归中；进场后先结束本轮设备，再按原采集流程继续。
+- 显式要求手柄（`-InputMode controller`）时，缺依赖在预检失败；auto 仅在手柄私有
+  输入尚未配置时选已验证的键盘路线，结果会记录实际导航方式。已尝试连接但读回失败
+  时当轮停止，不继续盲发按键。11 月 24 日 4807 已用 A 三次进死城并采集和退出；
+  该局自动制图失败。原始导航／采集、后续离线图、迁入代码的软件回归分别记录。
+
+## 巫师3测试入口
 
 本入口支持 Steam／巫师3 DX12。自动启动先用 OCR 确认片头／标题主菜单，再通过游戏脚本桥精确加载存档及正常退出；runner 在受保护会话中临时部署本仓库的 source-only bridge Mod，使用 -net -debugscripts 与本机 loopback 调试端口通信。现有存档／配置保护、进程归属、崩溃检查、恢复流程继续复用。它不是通用游戏驱动，不包含悟空无人选档。
 
@@ -12,7 +70,7 @@ Smoke 必须每轮传 -Save 和当前存档文件名；游戏通过 ListSavedGam
 
 两个 PowerShell 入口接受 `-CaptureScript 指向 tools/ 或 tmp/ 下的 Python 脚本`，同时指定非零 `-CaptureHoldSeconds`。入口在安装前校验参数，普通桌面上下文重启保留该绝对路径。runner 预检记录脚本 SHA256，在 `CAPTURE_READY` 后复核并仅启动一次，调用形式为同一 Python 的 `-B <脚本> <本次运行目录>`，输出写 `automatic-capture.log`。该选项不能与 `ManualImeSession` 或 `InstallOnly` 搭配。
 
-采集器读取 capture-ready.json 的 automatic_foreground=true 和本次 owned-process.json，核对唯一进程／窗口身份并自动激活。动态采样与转镜期间持续核验前台和几何，失焦即停止，不在采样中反复激活。收到 capture-cancel.json 应停止输入并结束自己的采样子进程；异常写 capture-failed.json，成功收尾才写匹配 PID 的 capture-complete.json。使用 CaptureScript 时还必须由父进程观察到脚本零码退出并写 capture-script-result.json，worker 才允许请求正常退出。提前完成、失败／损坏凭据或超时不能释放门禁。恢复前先结束采集器和 worker，文件保护保持到本次游戏退出并恢复完成。
+采集器读取 capture-ready.json 的 automatic_foreground=true 和本次 owned-process.json，核对唯一进程／窗口身份并自动激活。动态采样与转镜期间持续核验前台和几何，失焦即停止，不在采样中反复激活。收到 capture-cancel.json 应停止输入；采集脚本退出前应先等本轮子采集器结束，失败时也一样。异常写 capture-failed.json，成功收尾才写匹配 PID 的 capture-complete.json。使用 CaptureScript 时还必须由父进程观察到脚本零码退出并写 capture-script-result.json，worker 才允许请求正常退出。提前完成、失败／损坏凭据或超时不能释放门禁。父进程已经观察到采集脚本自行退出时，失败仍记失败；确认游戏退出并恢复后可清理中间件，保留诊断和待复核原件。取消后的强制或未确认退出仍保留待处理产物。恢复前先结束采集器和 worker，文件保护保持到本次游戏退出并恢复完成。
 
 静态阶段采证使用 `-CaptureScript tools/game-test/static_capture.py`（入口会解析为绝对路径）。采集器直接采用 runner 传入的本次目录，核对 `target.json` 哈希、脚本哈希和 owner／ready 身份，不限定 case 目录名。先生成本轮目标副本，原目标不改：
 
@@ -37,6 +95,15 @@ Smoke 必须每轮传 -Save 和当前存档文件名；游戏通过 ListSavedGam
 `reset-nr`（Python：`Client.reset_nr()`，协议：`reset_nr`）调用现有“Reset NR feature and clear failure latch”按钮使用的 `RecreateFeatures()`，不修改画质设置。需要包含此命令的 DEV 候选；旧候选的 `invalid_operation` 是未执行，不能用同值赋值、切换其他设置或按钮代替。回执表示业务入口已执行，后续模型创建、新锚点、刷新／复用和 GPU 完成仍须分别观察。结果未知时只查询原请求回执，不重复发送 Reset。
 
 独立 FG 同窗口对照可用 `Client.set("NRIndependentFG", 0)` 关闭、`Client.set("NRIndependentFG", 1)` 开启，均调用正式的设置事务。先用开启配置启动一次，确认已建立所需窗口所有权；热切只改变生成请求，不将状态回执当成 FG 实际生成或显示。首次冷启动没有接管的窗口不会被事后热切替换。
+
+空间取样对照用同一 DEV 接口提交 `set NRLookUpsample 2`（经典）和 `set NRFoveatedEnabled true|false`。
+`set NRFoveatedCenterSize 150` 可单独调大中心宽高（默认 100）；`NRFoveatedCenterX`、`NRFoveatedCenterY` 分别从画面左、上边缘计量（默认 56／43），`NRFoveatedTransitionWidth` 是过渡宽度占画面轴长的百分比（默认 11），三者按实际能放下的范围校验。`NRFoveatedOuterDensity` 为独立的相对外围密度（默认 100）。保持 `NRResolutionScale` 不变即可对照同一全局档。
+修改回执会返回相应的设置值。用 `status --spatial` 在现有状态响应中读取空间细节；`state.stages[].completion` 中的
+`current` 为真才有已完成证据；`passes[]` 的 `global_work_size`（全局档尺寸）和 `width/height`（实际模型尺寸）独立，
+`spatial_layout=center` 表示中心优先，`regular` 表示未请求空间取样，`path/guides/resource/size/retry` 表示对应回退。
+同一已完成记录带原始时间戳时才给 `gpu_total_us`，否则为 `null`；它是 NR 整链 GPU 时间，不是屏幕帧时间。
+
+候选需要同版本 temporal companion 时，见同一冻结目录的 `nexus-temporal/nexus-temporal.dll`。验收 manifest 可选 `candidate_temporal_companion.sha256`（该文件的 SHA-256）；只允许 `-RestoreInstallation` 且原位置已有该文件。原文件先备份到 D，哈希相同则直接复用。部署和退出恢复各自持有独占文件句柄完成原件核验、写入和哈希校验；部署断写时先还原，外部同期变化则保留当前文件和 D 备份。日志收集失败仍会做恢复，并在回执标记失败。未提供此项时沿用已安装版本。
 
 在线更新使用 `Client.online_update(action, ...)` 或 `tools/dev_control.py ... online-update <action> [JSON值]`。`status` 读取更新快照，`check`、`download`、`choose_directory`、`open_directory`、`open_release` 调用玩家面板相同的正式业务入口；`auto_check` 接受布尔 `enabled`，`download_directory` 接受绝对目录 `directory`。命令请求受理与检查／下载完成分开查看，使用 `update.busy`、`check_state`、`download_state`、错误和 `completed_path` 跟踪结果。它不受 NR 开关或画质事务限制，设置由独立帧回调保存到 `[RenoDX.DLSS5.Update]`；DEV 只提供脚本通道，普通构建共用更新功能。
 
@@ -105,7 +172,8 @@ native颜色记录包含Backbuffer、HUDLess、UI及UIAlpha的身份。XeFG区�
 这些CPU观察不包含GPU完成或像素交接结论，首个SR帧之前的Tag前缀也未覆盖。源／FG环境代次变化会停止观察；缺少返回或未读到颜色角色时保留缺口，不根据临近时刻关联来源。
 离线关联使用 `python tools/game-test/fg_timing.py --trace trace.json --observation observation.json --output timing.json`。
 `observation.json` 保存 `Client.fg_execution_observation('status')` 的完整 JSON 回执，包含 `state.pid` 和 `state.edit_reuse.fg_observation`。工具核对进程身份后关联提交；溢出、缺字段和无法唯一关联的结果保留为未知。SDK 区间末次启用状态与完整区间的状态覆盖分别记录，缺状态样本时不估算整窗 SDK 帧率或倍率。
-`--cadence cadence.json` 接收同一 PID 的分窗记录：`phases` 每项包含 `name`、`start.ns`、`end.ns` 和 `sdk_intervals` 原日志行；相邻成功 SR 的 GPU 成本另由 `--benchmark` 读取。配合 `--service present-service.json` 时，分窗文件还须保留 `service_export.name`（原始 `control-mask-<pid>-<stamp>-<capture>.json` 文件名）及 `service_export.sha256`，工具先核对来源与内容再统计私有服务。与分窗文件同目录的 `<name>-display.csv` 可提供 PresentMon 显示事件；这些事件不标识逐张生成帧或物理扫描。
+`NRGpuTimers=1` 的 DEV 版在 `NRNexusXeFGGpu` 提供者启用时记录 `Dx11NrBridgeGpuStages`。该事件来自已完成的单次命令列表读回，保存同帧来源、桥返回围栏及值、GPU 时钟校准，以及整个 NR 链和各遍 Evaluate 的原始时戳。用 `SourceGeneration / SourceSequence` 关联同窗 `Dx11ApplicationPresent`，用桥返回围栏值和实际等待对象核对 DXGI 侧。Evaluate 区间含驱动调度和该遍标记之间的工作，实际颜色写回与扫描另取凭据。
+`--cadence cadence.json` 接收同一 PID 的分窗记录：`phases` 每项包含 `name`、`start.ns`、`end.ns` 和 `sdk_intervals` 原日志行；相邻成功 SR 的 GPU 成本另由 `--benchmark` 读取。配合 `--service present-service.json` 时，分窗文件还须保留 `service_export.name`（原始 `control-mask-<pid>-<stamp>-<capture>.json` 文件名）及 `service_export.sha256`，工具先核对来源与内容再统计私有服务。与分窗文件同目录的 `<name>-display.csv` 可提供 PresentMon 显示事件；工具按同一 PID 及各交换链分组，显示间隔只使用 Present 与重建 displayed 时间都落在同一 QPC 窗的事件；`displayed_events_outside_phase` 单列排除的跨阶段事件。显示事件不标识逐张生成帧或物理扫描。
 开始计时前先核对目标阶段的实际 NR 接受计数持续增长；x2 窗还须有实际刷新和复用增量。设置已应用的窗口可能仍在等待运行时切换，只有 SR 旁路的样本不纳入该阶段的 NR 性能对照。跨阶段对照先停止并导出前一份 benchmark；每份最多 16 个阶段标记（含初始 `unmarked`），转镜与静止窗口分批保存。
 原受保护 `run-fg-acceptance.ps1` 入口的 `-XeFgGpuCapture` 可配合单 Pass A、Upscaled／Present 和 `-CaptureScript` 采集同场对照；四个 GPU 诊断键由安装事务备份并恢复。已安装 XeFGUnlock 时，`-XeFgExtensionLogging` 只打开该扩展的日志，配置也纳入同一事务，保留原倍率和节奏设置。记录启用配置与实际分支回执时仍须分开判断。
 
@@ -116,6 +184,7 @@ native在游戏本次已知版本的On选项中加入官方生成帧显示标志
 标记最多覆盖128个合格源帧及3秒，区分刷新／复用；支持完成写回后的RGBA16F scRGB和RGB10A2 HDR10/PQ，保留alpha、ROI外画面及原缓存锚点。
 源或FG环境变化、时间／帧数到限和资源准备失败均停止本次标记；关闭实验也会停止。它使用工作集的实际提交与退休，正式构建不包含此入口。
 此专用构建的`fg_observation.events`仅序列化前16项并报告`serialized_event_limit`，给SDK回执保留管道空间；完整事件数量仍单独记录。
+原 DEV 操作可显式传 `mode=foveated`，只给当前原生 DLSS-G 游戏的本机超分后 FP16 空间单 Pass 写回加标记。标记对应 SR 基础帧序号，与下方真实 SDK 读回配对；空间回退时无标记。原有 x2 操作不变。
 SDK成功和标记录制不等于屏幕像素确认，XeFG生成失败还可能显示应用帧。软件像素验证沿用
 `tools/run-tests.ps1 -Suite fg-native -NativeCase nr-fg-output-marker -SoftwareOnly -UiPreview None`，使用当前生成的shader；不运行游戏或模型。
 
@@ -221,6 +290,11 @@ Windows 入口在替换安装文件前只读核对 `LocalAppData` 与已存在�
 
 已经运行的平台客户端可能保留旧启动环境；首次切换前须正常退出并从普通桌面环境重启 Steam，不接管已有游戏。预设仍保存到普通 `%LOCALAPPDATA%\NR Nexus\Presets`。在仓库根目录使用上文指定的 Python 执行 `-B tools/game-test/normal_process.py --probe` 可单独排查（正常返回0，重定向返回2，检查失败返回1）。直接调用 `runner.py` 遇到重定向会拒绝启动，应改用上述 PowerShell 入口。
 
+测试尚未安装 Nexus 的游戏时，可以使用 ReShade 已有的 `[INSTALL] BasePath` 指向独立 D 盘测试目录，在该目录存放测试版 ReShade
+配置与候选。要让 DEV 候选的早期异常日志和自动初始化的档位也留在 D 盘，在该 DEV add-on 同目录预建普通目录
+`nr-nexus-dev-isolated-output`。没有该目录的 DEV 和普通构建沿用现有路径；非法 DEV 目录不会回退写入玩家路径。该目录不重定向
+游戏存档、Steam 或 ReShade 自身的文件。只在原文件受保护、完成恢复可核验时临时设置 BasePath；定向测试为
+`tools/run-tests.ps1 -Suite lastgasp -DevControlMode Off|On`（两种模式分别执行）。
 ## 不启动游戏的回归
 
 在仓库根运行，`$pythonPath` 为已核验的解释器绝对路径：
@@ -312,6 +386,10 @@ IME 等交互专项可在 `menu` 场景显式传 `-CaptureHoldSeconds 900`，只
 不能与 `-InstallOnly` 合用；新增参数不授权恢复已暂停的无人流程。
 巫师3的 P0 SR 定向可加 `-SrOnly`，在完整备份的游戏配置中临时请求关闭 RR、DLSS FG、
 XeFG 和 FSR FG；保持 HDR／分辨率。退出后完整恢复，日志须另外确认真实源 Feature 与运行路径。
+同场若配置了 OptiScaler，可追加 `-DisableOptiScalerFg` 仅临时关闭其 `[FrameGen] Enabled`，不隔离其他 add-on、设置或文件。这个覆盖必须与 `-RestoreInstallation` 同用；工具在已验证的原文件备份上生成测试设置，退出后核对并恢复。
+同源逐 Pass／链尾对照的《巫师3》FP16 补证可用 `-LookReplaySourceResolution 1920x1080`，须配合受保护的 `-CaptureScript`、`-SrOnly -DisableOptiScalerFg -RestoreInstallation -NrHookPoint 0 -NrPasses 2 -NrPass2Stage 0 -NrCodecMode 3 -NrFeedMode 1`。仅暂调游戏内分辨率和两层 NR 设置，保留无边框和 Windows HDR；实际颜色格式、可读辅助面及逐帧尺寸由 DEV 录制清单核对。结束恢复本次配置；并发新值保留并留证。
+
+实测目标是游戏自己的 DLSS-G 时，使用 `-PassThroughOptiScalerFg -RestoreInstallation` 临时把 OptiScaler 的补帧输入和输出都设为 `NoFG`。只关 `Enabled` 会保留其已选的 DLSS-G 输入拦截。此模式保留 OptiScaler 的 DLL 和其他设置，退出后按原哈希恢复 INI；用实际 SDK 回执确认游戏启用了原生 DLSS-G。DEV 的 `fg_consumer_capture` 用 `native_receiver` 返回当次已登记的唯一句柄及代次；`armed` 表示等待实际消费。读取完成后以原始 SDK 采样中的 `feature_handle`、API 返回及 GPU 回执核对。
 `-TelemetrySeconds 1` 可为短场景临时请求逐秒性能／阶段遥测，沿用完整恢复保护；默认不覆盖游戏现有值。
 
 固定场景的 XeFG 编辑复用成本对照可在同一候选下分别使用 `-NrEditReuse 0|1 -StartNrDisabled -XeFgGpuCapture -GpuTimers`，并通过既有 `-ControlMaskGpuSamples/-ControlMaskGpuSeconds/-ControlMaskGpuWarmupSeconds` 限定采样。采集器确认场景后开启 NR，等待 `control-mask-*.json` 的 `xefg_single_backbuffer_service` 终态，再关闭 NR 和退出；有效记录包含原色暂存至最终写回的 GPU 成本、刷新／复用身份及基础帧 Service 入口间隔。后者与 ReShade Present 入口间隔、XeFG SDK 输出帧计数均分别报告，不作为屏幕 scanout 测量。游戏和驱动限帧／同步按本节前置与恢复步骤处理；上述覆盖只允许完整恢复的测试会话，工具参数默认均不启用，测量窗口内不截图。
@@ -319,7 +397,21 @@ XeFG 和 FSR FG；保持 HDR／分辨率。退出后完整恢复，日志须另�
 不同才备份替换并在退出后恢复。恢复哈希核验完成且游戏／CrashReporter 已退出时自动删除冗余二进制备份，保留版本、哈希及回执；恢复未完成时继续保护备份。必须同时使用 `-RestoreInstallation`，不以创建
 参数日志代替实际网络确认或画质／性能验收。
 
-runner 与 wrapper 复用公共测试产物生命周期。结果写出后自动删除导航／OCR 截图；失败保留关键样本，恢复核验后释放存档副本，配置副本保留供验收使用。Full／Acceptance 与 Standard 同样收尾；显式 `NR_NEXUS_TEST_KEEP_RAW=1` 才保留完整数据。tmp/ 与 artifacts/ 共享默认 10 GiB 软预算（`NR_NEXUS_TEST_BUDGET_BYTES`），预算只用于额外收缩，设为 0 不影响正常收尾。活动任务、恢复材料及明确保留的证据不受预算删除。
+实机采集优先走公共 runner。启动前登记本轮输出，沿用采集器既有的启动条件；正常收尾与剩余磁盘空间无关。
+
+采集脚本把派生预览、解码副本和重复写出的临时帧等中间件写入 runner 传入的 `<本轮目录>/capture-work/`；回执、归约结果及复核仍需的原始采集和必要样本放在该目录外。自动脚本及其子采集器和后处理结束，游戏退出，原件恢复核验完成后，runner 自动清理 `capture-work/`、导航截图与已恢复的冗余备份，并在 `artifact-lifecycle.json` 记录释放清单及错误。配置副本与故障样本保留。中断或缺少上述任一凭据时保留本轮目录，Python 与 PowerShell 的容量维护都不会代清。对于 FG 验收，子运行放在本轮 wrapper 的 `game-runs/`；内层只写自己的收尾凭据，外层核实真实安装／INI 已恢复后才触发释放。控制器异常退出但上述凭据随后齐备时，用 `cleanup_artifacts.py --root <准确运行目录> --finish-recovered` 续完同一轮；不依赖历史迁移。文件锁等释放错误单独记为 `captureWorkCleanupStatus=ReleasePending`，解除后可用同一命令重试，测试结论保持不变。
+
+确需专用游戏控制器时，从 `tools/offline/output_lifecycle.py` 复用 `open_game_capture(repo, run_dir)`；先登记再备份或启动，按 `CAPTURE_WORK` 放中间件。归约／预览消费者完成后，同一控制器凭真实停采、游戏退出和原件恢复结果调用 `finish_game_capture(run_dir, outcome, collectors_stopped=..., game_exited=..., originals_restored=...)`。目录外的本轮冗余文件须逐项传入 `disposables`；需保留的样本用 `retained` 或放在工作目录外。不要把唯一可复核证据放进 `capture-work/`。已有采集器若必须沿用旧路径，可用 `review_only` 登记本轮确切文件名，包含游戏退出后由后处理生成并供复核读取的文件；新采集直接使用上述两个目录。支持入口的预检在 `capture_outputs` 显示共同布局，旁路独立脚本须先登记本轮并接回恢复，不能靠容量维护接管。
+
+用于复核、结案后无需继续保留的原始采集写入本轮的 `capture-review/`，仍有长期价值的原件和样本另留在该目录外。实机收尾将此批记录为 `AwaitingReview`。复核结论确认后，原实施者在结案时执行以下命令；同一个结案动作释放该批暂留原件并更新原回执。失败记录为 `ReleasePending`，未完成恢复的运行拒绝结案。
+
+~~~powershell
+& $pythonPath -B ./tools/game-test/cleanup_artifacts.py --root "$runDirectory" --close-reviewed
+~~~
+
+原实施者负责停采、恢复及清理，审阅者确认需保留的原始证据及样本。任务协调者在结案时核对该回执；原实施者中断或清理仍待处理时，续接或安排接手，保留仍用于恢复与复核的文件。
+
+Full／Acceptance 与 Standard 同样收尾；确需完整原始数据时，启动前显式设 `NR_NEXUS_TEST_KEEP_RAW=1`。tmp/ 与 artifacts/ 的默认 10 GiB 共享软预算（`NR_NEXUS_TEST_BUDGET_BYTES`）只负责其余已登记测试产物的额外收缩，设为 0 不影响正常收尾。受保护的验收 wrapper 仅收尾本轮输出，避免在临时部署期间遍历历史。
 
 看门狗发现持续窗口无响应或整轮超时时，会先结束采集器及 worker，在游戏恢复前用独立进程保存 `hang-evidence/game.dmp` 和结果清单。转储通过 Windows DbgHelp 捕获线程栈、线程信息及模块，不包含完整进程内存；工具核对所属 PID、创建时间和路径，默认限时20秒。证据仅留本地，失败或超时仍继续原有受保护恢复，结果不会因此转为通过。
 
@@ -360,6 +452,8 @@ ControlMaskDepthNear 和 ControlMaskDepthFar 须成对指定，仅用于 depth-f
 性能对照前核对原 `NRPresentBlockHudless` 值：入口省略 `--block-optional-hudless` 时临时设为 `0`，传入时临时设为 `1`。应与既有验收条件一致，分别记录两个颜色面和单面路由，不能将不同路由的 FPS 直接比较；完整恢复开关会在退出后恢复原值。
 
 XeFG A/B/C 可复用同一候选和目标配置：默认 `--nr-hook-point 2` 运行 Present，`--block-optional-hudless` 仅把 AUTO Present 固定为 Backbuffer 单颜色，`--nr-hook-point 0` 选择 Upscaled 对照。可用 `--nr-passes 1|2` 在受保护会话里临时指定 Pass 数；省略时保留原配置值。每轮均显式使用 `--restore-installation`；`--gpu-timers` 开启逐颜色／Pass GPU Timer，`--telemetry-seconds 1` 记录逐秒实际 Evaluate 计数。比较时保持模型 Preset、工作分辨率、Pass 数及 HDR 条件一致；结果会分别保留应用／显示 FPS、FG 服务 Evaluate 计数、遥测和 GPU Timer 行，视觉质量仍须独立人工判断。
+
+需要固定本轮 NR 的 HDR 颜色合同，可在 `run-fg-acceptance.ps1 -RestoreInstallation` 加 `-NrCodecMode 3 -NrFeedMode 1`（显示色彩处理／Feed v1）。两项独立可选，省略保留用户设置，不能用于留装。入口在启动前设置临时 `ReShade.ini`，退出后按原保护流程恢复；`receipt.json` 的 `nr_color_test` 是请求，实际 PQ／色彩曲线及 Feed 以 `ReShade.log` 的 `frame contract` 为准。
 
 单颜色适用条件还要求 UI Composition 关闭。`--xefg-ui-composition 0|1`（PowerShell：`-XeFGUiComposition 0|1`）仅在完整恢复的受保护会话中，临时修改 `OptiScaler.ini` 已有 `[XeFG] UIComposition`；省略保留用户值，非 AUTO 或启用 UI Composition 时可能保留双链。原文件先备份，退出后整文件校验恢复，不修改 SDK 行为。入口会给临时 NR 策略写入迁移标记，使明确的单／双链测试选择不被一次性升级覆盖；生产迁移由配置测试单独验证。纯合成变换检查为 `tests/run-fg-acceptance-config-tests.ps1`。
 

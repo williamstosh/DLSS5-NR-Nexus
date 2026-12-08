@@ -21,9 +21,10 @@ inline bool Validate(std::string_view key, const Json& value) {
 }
 
 inline bool ValidateStored(std::string_view key, const Json& value) {
-  // Load repairs this field. Revision checks must also accept the old value
-  // when the worker replaces the manifest.
-  return key == kSetAmdFlowRefinement.key || Validate(key, value);
+  // Accept the pre-migration schema only on read and during checks of the
+  // revision being replaced. Outgoing snapshots use the live allowlist.
+  return key == kSetAmdFlowRefinement.key || Validate(key, value)
+      || look::ValidateRetiredAccumulationKey(key, value);
 }
 
 inline Json Snapshot(bool defaults = false) {
@@ -359,7 +360,7 @@ inline DWORD WINAPI WorkerMain(LPVOID module) {
           path = worker.path;
           saving_serial = worker.serial;
         }
-        const bool saved = data::Write(path, &saving, saving.revision, ValidateStored, &error);
+        const bool saved = data::Write(path, &saving, saving.revision, Validate, &error, ValidateStored);
         std::unique_lock lock(worker.mutex);
         if (saved) {
           worker.pending.revision = saving.revision;
@@ -538,34 +539,6 @@ inline bool ValidateSnapshotCapability(const Json& settings, std::string* error)
 
 inline bool ValidateSnapshot(const Json& settings, std::string* error) {
   return ValidateSnapshotFields(settings, error) && ValidateSnapshotCapability(settings, error);
-}
-
-// Official Slots are templates plus field-level personal overrides. When the
-// recipe version advances, refresh only the derived snapshot and provenance;
-// never discard overrides or touch custom snapshots.
-inline void MigrateOfficialTemplates() {
-  if (!loaded) return;
-  bool changed = false;
-  for (std::size_t index = 0; index < 3; ++index) {
-    auto& slot = state.slots[index];
-    if (!slot.populated || slot.template_version >= data::TEMPLATE_VERSION) continue;
-    if (slot.snapshot.empty() && slot.overrides.empty()) {
-      // Unused templates have no saved recipe to migrate. Keep first-use
-      // storage empty so Balanced initialization can own its durable commit.
-      slot.template_version = data::TEMPLATE_VERSION;
-      continue;
-    }
-    try {
-      const auto migrated = data::Resolve(index, slot, defaults_snapshot, Validate);
-      slot.snapshot = migrated;
-      slot.template_version = data::TEMPLATE_VERSION;
-      changed = true;
-    } catch (const std::exception&) {
-      // Keep the old manifest intact when a host cannot resolve the new
-      // template yet. Resolve remains backward-compatible for a later retry.
-    }
-  }
-  if (changed) Changed(true);
 }
 
 inline bool ApplySnapshot(const Json& settings, std::string* error) {
@@ -857,7 +830,7 @@ inline void RetryResetRecovery() {
 }
 
 inline void Tick() {
-  bool profile_loaded = false;
+  bool migrated_profile = false;
   {
     std::unique_lock lock(worker.mutex);
     if (worker.ready) {
@@ -890,12 +863,18 @@ inline void Tick() {
           restore_invalid_refinement(&slot.snapshot);
           restore_invalid_refinement(&slot.overrides);
         }
+        try {
+          migrated_profile = data::MigrateEditAccumulation(&state, defaults_snapshot, Validate);
+        } catch (const std::exception& exception) {
+          // A failed in-memory migration must leave the original file intact.
+          writable = false;
+          notice = exception.what();
+        }
         game_id = std::move(worker.id);
         storage_path = std::move(worker.path);
         const auto& display_name = state.slots[edit_index].name;
         std::memcpy(rename, display_name.c_str(), display_name.size() + 1);
         loaded = true;
-        profile_loaded = true;
         fresh_storage = worker.fresh;
         observed_snapshot = Snapshot();
         observed_epoch = profile_commit_epoch.load();
@@ -917,7 +896,7 @@ inline void Tick() {
       worker.wake = presets::internal::Handle();
     }
   }
-  if (profile_loaded) MigrateOfficialTemplates();
+  if (migrated_profile) Changed(true);
   if (first_install.pending) {
     if (Busy()) return;
     const auto before = first_install.before;
@@ -1152,6 +1131,7 @@ inline void Assign(int index, const Json& settings, bool select = false) {
   const int previous_active = active;
   state.slots[index].snapshot = settings;
   state.slots[index].populated = true;
+  state.slots[index].template_version = data::TEMPLATE_VERSION;
   if (select) {
     active = index;
     state.selected = std::string(data::SLOT_IDS[index]);

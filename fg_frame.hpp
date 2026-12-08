@@ -82,6 +82,7 @@ struct FrameInput {
   ID3D12Device* recording_device = nullptr;
   // Borrowed from this frame's SDK tag command list when it exposes a native device.
   ID3D12Device* native_tag_recording_device = nullptr;
+  bool position_jitter_known = false;
 };
 
 using Service = Result (*)(const FrameInput&) noexcept;

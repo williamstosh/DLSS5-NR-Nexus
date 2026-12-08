@@ -41,9 +41,11 @@ ROOT = HERE.parent.parent
 PS = ['pwsh.exe', '-NoProfile', '-NonInteractive', '-Command']
 
 def local_output_root(path):
-    path = Path(path).resolve()
-    if not any(path.is_relative_to((ROOT / name).resolve()) for name in ('tmp', 'artifacts')):
+    path = Path(os.path.abspath(path))
+    if not any(path.is_relative_to(ROOT / name) for name in ('tmp', 'artifacts')):
         raise ValueError('Output must remain below this repository tmp/ or artifacts/')
+    if any(output_lifecycle._is_link(item) for item in (path, *path.parents)):
+        raise ValueError(f'Output crosses a reparse point: {path}')
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -185,6 +187,8 @@ def update_preferences_fixture(cfg, receipt_path, *, preflight=False):
                 original_sha256=original_hash, initial_sha256=initial_hash)
 
 def protected_game_files(cfg):
+    if cfg.get('steam_scene'):
+        return [Path(path) for path in cfg['lock_files']]
     profile = Path(cfg['profile'])
     protected = [p for p in (profile / cfg['save_dir']).iterdir() if p.is_file()]
     protected += list(profile.glob('*.settings*'))
@@ -1462,7 +1466,11 @@ def focused_menu(image, obs, labels):
 
 def worker(out):
     cfg = json.loads((out / 'target.json').read_text(encoding='utf-8'))
-    session = Session(cfg, out)
+    if cfg.get('steam_scene'):
+        from steam_game import SteamSession
+        session = SteamSession(cfg, out)
+    else:
+        session = Session(cfg, out)
     try:
         session.launch()
         getattr(session, cfg['scenario'])()
@@ -1616,8 +1624,27 @@ def summarize_motion(recording):
             image.close()
 
 
-def finish_artifacts(out, final, guard_ok):
+def acceptance_capture_parent(out):
+    """An acceptance wrapper owns install restoration for its nested game run."""
+    parent = out.parent.parent
+    if out.parent.name != 'game-runs' or not parent.name.startswith('acceptance-'):
+        return None
+    owner = output_lifecycle._read(parent)
+    receipt = json.loads((parent / 'receipt.json').read_text(encoding='utf-8-sig'))
+    if (owner.get('schema') != output_lifecycle.SCHEMA
+            or Path(owner.get('entry') or '') != ROOT / 'tools/run-fg-acceptance.ps1'
+            or not owner.get('runId') or receipt.get('capture_run_owner_id') != owner['runId']):
+        raise RuntimeError('This game run has no verified matching acceptance wrapper')
+    return parent, owner['runId']
+
+
+def finish_artifacts(out, final, *, collectors_stopped, game_exited, originals_restored):
     """Release navigation captures and verified save copies after their consumers finish."""
+    status = 'Failed' if final['result'] == 'failed' else 'Passed'
+    checks = dict(collectors_stopped=collectors_stopped, game_exited=game_exited,
+                  originals_restored=originals_restored)
+    if not all(checks.values()):
+        return output_lifecycle.finish_game_capture(out, status, **checks)
     retained = list(out.glob('hdr-*.png')) + list(out.glob('addon-menu-*.png'))
     retained += [out / 'crash-evidence', out / 'hang-evidence', out / 'hang-evidence-manual', out / 'model-pair']
     retained += [out / name for name in (
@@ -1626,15 +1653,12 @@ def finish_artifacts(out, final, guard_ok):
     if final['result'] == 'failed':
         retained.append(out / 'latest.png')
     disposables = [path for path in out.glob('*.png') if path not in retained]
-    if guard_ok:
-        for entry in json.loads((out / 'protected-files.json').read_text(encoding='utf-8')):
-            backup = Path(entry['backup_path'])
-            if Path(entry['path']).suffix.lower() in {'.ini', '.settings', '.bak'}:
-                retained.append(backup)
-            else:
-                disposables.append(backup)
-    else:
-        retained.append(out / 'protected')
+    for entry in json.loads((out / 'protected-files.json').read_text(encoding='utf-8')):
+        backup = Path(entry['backup_path'])
+        if Path(entry['path']).suffix.lower() in {'.ini', '.settings', '.bak'}:
+            retained.append(backup)
+        else:
+            disposables.append(backup)
     for recording in out.glob('motion-*/recording.json'):
         if output_lifecycle._read(out).get('keepRawArtifacts'):
             continue
@@ -1646,19 +1670,22 @@ def finish_artifacts(out, final, guard_ok):
         except (OSError, ValueError, KeyError) as error:
             retained.append(recording.parent)
             dump(recording.parent / 'preview-error.json', dict(error=str(error)))
-    output_lifecycle.retain(out, retained)
-    output_lifecycle.register_disposable(out, disposables)
-    output_lifecycle.finish(out, 'Failed' if final['result'] == 'failed' else 'Passed')
+    return output_lifecycle.finish_game_capture(out, status, retained=retained, disposables=disposables,
+                                                **checks)
 
 
 def run_attempt(cfg, out):
-    output_lifecycle.initialize(out)
-    dump(out / 'target.json', cfg)
+    acceptance_parent = acceptance_capture_parent(out)
+    out = output_lifecycle.open_game_capture(ROOT, out, outer_owner=acceptance_parent[1] if acceptance_parent else None)
+    dump(out / 'target.json', dict(cfg, capture_outputs=output_lifecycle.game_capture_layout()))
     source = out / 'source'
     source.mkdir()
     sources = []
-    for name in ('runner.py', 'desktop.py', 'guard.py', 'normal_process.py', 'crash_evidence.py', 'hang_evidence.py',
-                 'temporary_mod.py', 'witcher_debug.py'):
+    worker_sources = ('runner.py', 'desktop.py', 'guard.py', 'normal_process.py', 'crash_evidence.py',
+                      'hang_evidence.py', 'temporary_mod.py', 'witcher_debug.py')
+    if cfg.get('steam_scene'):
+        worker_sources += ('steam_game.py', 'stray_scene.py', 'virtual_controller.py', 'steam_tracking.py', 'ffxv_scene.py')
+    for name in worker_sources:
         shutil.copyfile(HERE / name, source / name)
         sources.append(dict(name=name, sha256=sha(source / name)))
     bridge_source = HERE / 'mods' / 'modNRNexusTestBridge'
@@ -1675,7 +1702,10 @@ def run_attempt(cfg, out):
     mod_lease = None
     mod_installed_by_runner = False
     capture_started = False
+    capture_spawned = False
+    capture_exited_without_stop_request = False
     capture_stopped = False
+    mod_restored = True
     hang_capture_reason = None
     crashes_before = crash_reports()
     final = dict(result='failed', started=stamp())
@@ -1717,6 +1747,7 @@ def run_attempt(cfg, out):
                                 capture_log = (out / 'automatic-capture.log').open('w', encoding='utf-8')
                                 capture_child = subprocess.Popen([sys.executable, '-B', str(script), str(out)],
                                     stdout=capture_log, stderr=capture_log, creationflags=0x08000000)
+                                capture_spawned = True
                                 dump(out / 'automatic-capture-process.json', dict(time=stamp(),
                                     pid=capture_child.pid, script=str(script), sha256=cfg['capture_script_sha256']))
                                 desktop.grant_foreground_permission(capture_child.pid)
@@ -1724,6 +1755,7 @@ def run_attempt(cfg, out):
                                 dump(out / 'capture-failed.json', dict(time=stamp(),
                                     stage='automatic_capture_start', error=repr(error)))
                         if capture_child is not None and capture_child.poll() is not None:
+                            capture_exited_without_stop_request = True
                             capture_result = capture_child.returncode
                             capture_pid = json.loads((out / 'owned-process.json').read_text(encoding='utf-8'))['pid']
                             if capture_result != 0 or not capture_complete(out, capture_pid):
@@ -1786,7 +1818,8 @@ def run_attempt(cfg, out):
                             except Exception as error:
                                 note_capture_stop_error('write_' + name, error)
 
-                        if capture_is_alive():
+                        capture_exited_without_stop_request = capture_exited_without_stop_request or not capture_is_alive()
+                        if not capture_exited_without_stop_request:
                             best_effort_capture_receipt('capture-cancel.json',
                                 dict(time=stamp(), reason='protected_runner_stopping'))
                             if not wait_for_capture(5, 'cancel_wait') and capture_is_alive():
@@ -1843,6 +1876,13 @@ def run_attempt(cfg, out):
                     ownership = out / 'owned-process.json'
                     if ownership.exists():
                         owned = json.loads(ownership.read_text(encoding='utf-8'))
+                    if cfg.get('steam_scene') and not owned:
+                        from steam_game import recover_launch
+                        try:
+                            owned = recover_launch(cfg, out, owned)
+                        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+                            final['startup_attribution_error'] = str(error)
+                            problem = problem or 'startup_attribution_failed'
                     startup_deadline = pending_startup_deadline(out, owned)
                     if hang_capture_reason and owned:
                         try:
@@ -1886,6 +1926,7 @@ def run_attempt(cfg, out):
                 dump(out / 'temporary-mod-restored.json', dict(time=stamp(), restored=True,
                     installed_by_runner=mod_installed_by_runner))
             except Exception as error:
+                mod_restored = False
                 problem = problem or 'temporary_mod_restore_failed'
                 final['temporary_mod_restore_error'] = repr(error)
                 dump(out / 'temporary-mod-restore-error.json', dict(time=stamp(), error=repr(error)))
@@ -1914,12 +1955,26 @@ def run_attempt(cfg, out):
         except Exception as error:
             problem = problem or 'diagnostic_collection_failed'
             final['diagnostic_error'] = str(error)
-        final.update(guard='verified_original_hashes_and_released' if guard_ok else 'failed', finished=stamp())
-        if problem or not guard_ok or (child and child.returncode):
+        originals_restored = guard_ok and mod_restored
+        final.update(guard='verified_original_hashes_and_released' if originals_restored else 'failed',
+                     finished=stamp())
+        if problem or not originals_restored or (child and child.returncode):
             final.update(result='failed', parent_problem=problem)
-        dump(out / 'guard-complete.json', dict(time=stamp(), verified=guard_ok, owned_process_exited=not owned or not desktop.same_process(owned)))
+        game_exited = not owned or not desktop.same_process(owned)
+        # A CaptureScript reaps its own collectors before returning, even on
+        # failure. A runner-forced or unverified stop cannot establish that.
+        external_hold = (cfg.get('capture_hold_seconds') and not cfg.get('capture_script')
+                         and (out / 'capture-ready.json').exists())
+        external_stopped = not external_hold or (owned is not None and capture_complete(out, owned['pid']))
+        collectors_stopped = (capture_stopped and external_stopped
+                              and (not capture_spawned or capture_exited_without_stop_request))
+        dump(out / 'guard-complete.json', dict(time=stamp(), verified=originals_restored,
+             owned_process_exited=game_exited, collectors_stopped=collectors_stopped))
         dump(out / 'result.json', final)
-        finish_artifacts(out, final, guard_ok)
+        # The wrapper still owns deployment/INI restoration after this child returns.
+        finish_artifacts(out, final, collectors_stopped=collectors_stopped,
+                         game_exited=game_exited,
+                         originals_restored=originals_restored and acceptance_parent is None)
     return final
 
 
@@ -1990,6 +2045,8 @@ def main():
     parser.add_argument('--manual-ime-session', action='store_true')
     parser.add_argument('--save')
     parser.add_argument('--preflight', action='store_true')
+    parser.add_argument('--local-output-maintenance', action='store_true',
+                        help='Only clean this run; shared budget maintenance happens outside protected installation')
     parser.add_argument('--update-preferences-receipt', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--addon-absent-control', action='store_true')
     parser.add_argument('--retries', type=int, choices=range(3), default=0,
@@ -2015,7 +2072,7 @@ def main():
         parser.error('--capture-script requires nonzero capture hold and cannot use --manual-ime-session')
     script = capture_script_path(args.capture_script) if args.capture_script else None
     output_root = local_output_root(args.output_root)
-    if not (args.update_preferences_receipt and args.preflight):
+    if not args.local_output_maintenance and not (args.update_preferences_receipt and args.preflight):
         output_lifecycle.maintain_workspace(ROOT)
     control_backend = 'desktop' if args.manual_ime_session else 'script'
     cfg = resolve_target(args.game, args.platform, args.save, args.addon_absent_control,
@@ -2038,14 +2095,18 @@ def main():
         raise RuntimeError('An existing crash reporter blocks launch; preserve and dismiss it first')
     if args.preflight:
         cfg['ocr_executable'] = None
-        print(json.dumps(cfg, ensure_ascii=False, indent=2))
+        print(json.dumps(dict(cfg, capture_outputs=output_lifecycle.game_capture_layout()),
+                         ensure_ascii=False, indent=2))
         return 0
     cfg['ocr_executable'] = None if args.manual_ime_session else prepare_ocr(cfg, output_root)
     out = output_root / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + os.urandom(3).hex())
     try:
         return run_trials(cfg, out, args.retries)
     finally:
-        output_lifecycle.maintain_workspace(ROOT)
+        # run_attempt still closes and maintains its own output; do not keep game
+        # files temporarily installed while rewalking unrelated historical runs.
+        if not args.local_output_maintenance:
+            output_lifecycle.maintain_workspace(ROOT)
 
 if __name__ == '__main__':
     if '--worker' in sys.argv:

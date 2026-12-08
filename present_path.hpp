@@ -867,6 +867,31 @@ struct OrdinaryPresentOwnerState {
 
 inline std::unordered_map<const void*, OrdinaryPresentOwnerState> ordinary_present_attempts;
 inline uint64_t ordinary_present_attempt_serial = 0;
+
+inline present_frame_policy::Frame IndependentFgSpatialFrame(
+    const PresentStream& stream, const PresentTarget& target, const OrdinaryPresentOwnerState* owner,
+    uintptr_t backbuffer, uintptr_t queue, const D3D12_RESOURCE_DESC& color) {
+  const auto& current = stream.temporal_source.pair.current;
+  if (!stream.temporal_fg_owner || !target.temporal_fg_consumer || !stream.temporal_source_new
+      || stream.temporal_source_pending || !target.temporal_native_current || !target.look_native_jitter_uv
+      || target.warm_neutral_guides || !target.ordinary_attempt || owner == nullptr
+      || target.domain != present_restore_scope::Domain::FINAL_PRESENT
+      || owner->attempt != target.ordinary_attempt || !owner->AdmitsNativeDlaa()
+      || owner->output != target.adaptive_output || owner->output != stream.application_output
+      || !temporal_guides::Known(current) || current.output != owner->output
+      || current.source.kind != present_frame_policy::SourceKind::APPLICATION
+      || current.content != temporal_guides::Content::APPLICATION
+      || target.temporal_source_generation != stream.temporal_epoch
+      || target.temporal_source_sequence != current.source.sequence
+      || owner->backbuffer != backbuffer || owner->queue != queue
+      || target.temporal_visible.x != 0 || target.temporal_visible.y != 0
+      || target.temporal_visible.width != color.Width || target.temporal_visible.height != color.Height) {
+    return {};
+  }
+  return {.kind = present_frame_policy::SourceKind::APPLICATION, .source = current.source.source,
+          .generation = stream.temporal_epoch, .sequence = current.source.sequence,
+          .output_epoch = owner->output.generation};
+}
 inline thread_local std::vector<fg::xefg::OrdinaryPresentAttempt> ordinary_present_event_attempts;
 
 inline std::unordered_map<reshade::api::effect_runtime*, uintptr_t> ordinary_present_effects_started;
@@ -3328,16 +3353,19 @@ inline bridge::OwnedParameters& FillPresentBlock(
     PresentStream* stream, void* frame, void* motion, void* depth,
     const FeatureState& contract, uint32_t width, uint32_t height,
     float motion_share, int reset, bool neutral_model = false,
-    const NVSDK_NGX_Handle* guide_source = nullptr, const NVSDK_NGX_Handle* shared_model = nullptr) {
+    const NVSDK_NGX_Handle* guide_source = nullptr, const NVSDK_NGX_Handle* shared_model = nullptr,
+    bool ordinary_optional_guides = false) {
   const uint64_t source_generation = (guide_source != nullptr ? contract.source_generation : 0);
   if (stream->history_guide_source != guide_source
       || stream->history_guide_generation != source_generation) {
     // Present shares a model across captures. Equal dimensions and flags do
     // not make two source features (or a recreated handle) share History.
+    const bool availability_changed = (stream->history_guide_source == nullptr) != (guide_source == nullptr);
     stream->history_guide_source = guide_source;
     stream->history_guide_generation = source_generation;
     ResetPresentStreamHistory(stream, kResetSourceChange);
-    ObserveLocalHistoryReset(stage_plan::Stage::PRESENT, source_generation, kResetSourceChange);
+    ObserveLocalHistoryReset(stage_plan::Stage::PRESENT, source_generation, kResetSourceChange,
+        ordinary_optional_guides && availability_changed);
   }
   bridge::OwnedParameters& block = stream->parameters;
   block.Reset();
@@ -4640,6 +4668,19 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   auto* depth = GetD3D12Resource(&block, NVSDK_NGX_Parameter_Depth);
   const bool base_frame = target.base_frame_epoch != 0;
   const bool identified_frame = present_frame_policy::Known(target.base_frame);
+  target.spatial_frame = {};
+  if (nr_foveated_enabled.load(std::memory_order_relaxed) && !base_frame && !mixed
+      && target.temporal_fg_consumer && stream.temporal_fg_owner && target.temporal_native_current
+      && guides != nullptr && motion != nullptr && motion == guides->motion
+      && depth != nullptr && depth == guides->depth && backbuffer != nullptr) {
+    // Use the exact application proof during both model preparation and the
+    // later color recording. Native current M/D remain the NR bindings here.
+    target.look_native_jitter_uv = LookJitter(guides->contract);
+    const auto owner = ordinary_present_attempts.find(reinterpret_cast<const void*>(target.ordinary_attempt.owner));
+    target.spatial_frame = IndependentFgSpatialFrame(
+        stream, target, (owner != ordinary_present_attempts.end() ? &owner->second : nullptr),
+        backbuffer_identity, reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(native_queue)), extent);
+  }
   target.independent_resolution_pair = target.independent_resolution_pair
       && stream.fg_multiplier == 1;
   const bool independent_pair = PresentResolutionPairAllowed(target);
@@ -5068,6 +5109,11 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     recording_target.nr_motion_source = MotionSource::UNAVAILABLE;  // The default is the neutral guide.
     if (motion != nullptr && guides != nullptr && motion == guides->motion) {
       recording_target.nr_motion_source = MotionSource::NATIVE;
+      recording_target.look_native_motion = identified_frame && !target.warm_neutral_guides;
+      if (recording_target.look_native_motion || target.temporal_native_current) {
+        recording_target.look_native_jitter_uv = LookJitter(guides->contract);
+        recording_target.look_native_jitter_unknown = !recording_target.look_native_jitter_uv;
+      }
     } else if (motion != nullptr && slot->temporal_output.motion_ready && motion == slot->temporal_output.motion) {
       recording_target.nr_motion_source = (used_motion_source != MotionSource::UNAVAILABLE
           ? std::optional{used_motion_source} : std::nullopt);
@@ -5076,6 +5122,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         && target.domain == present_restore_scope::Domain::FINAL_PRESENT)) {
       recording_target.nr_color_write = &written_color;
     }
+    if (bound_motion || bound_depth) recording_target.spatial_frame = {};
     const bool accepted = ProcessInline(slot->list, handle, &block, &touched, &recording_target, &recording);
     if (!mixed && !base_frame && !identified_frame && recording.output_ready) {
       PublishPresentRestoreOwner(target.domain, target.restore_decision.reason, target.restore_contract_compatible,
@@ -5300,6 +5347,10 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   handoff_capture.Submitted(native_queue, present_ring.fence, slot->value, signaled);
 #endif
   fg::xefg::ObserveOrdinaryPresentSubmission(write_access, submission_fact);
+  if (recording.look_delivery != nullptr) {
+    recording.look_delivery->Resolve(signaled && frame_ordered
+        && recording.output_ready && recording.group_complete);
+  }
   if (target.adaptive_output && signaled && (!identified_frame || frame_ordered)
       && recording.adaptive_delivery.complete && recording.output_ready && recording.group_complete) {
     ResolveAdaptiveDelivery(recording.adaptive_delivery, true);
@@ -7810,13 +7861,15 @@ inline void RunPresentPath(
   const float motion_share = guides != nullptr && present_frames.load() == 0
       ? 1.f / static_cast<float>(stream.fg_multiplier)
       : 1.f;
+  target.ordinary_optional_guides = guides_mode == kPresentGuidesOptional && target.ordinary_attempt && output
+      && target.domain == present_restore_scope::Domain::FINAL_PRESENT;
   // The game's Reset rides the first present of its frame only.
   bridge::OwnedParameters& block = FillPresentBlock(
       &stream, d3d11 ? static_cast<void*>(back11) : back,
       d3d11 ? static_cast<void*>(motion11) : motion,
       d3d11 ? static_cast<void*>(depth11) : depth, contract, back_width, back_height,
       motion_share, new_frame ? contract.frame_reset : 0, neutral_model,
-      guides != nullptr ? guides->source_handle : nullptr);
+      guides != nullptr ? guides->source_handle : nullptr, nullptr, target.ordinary_optional_guides);
   target.workset_key = reinterpret_cast<const ID3D12Resource*>(&stream);
   const auto& temporal_pair = stream.temporal_source.pair;
   if (present_temporal_source) {
@@ -7844,6 +7897,12 @@ inline void RunPresentPath(
   target.temporal_native_motion = guides != nullptr && native_motion_present;
   target.temporal_native_depth = guides != nullptr && native_depth_present;
   target.temporal_native_depth_source = (guides != nullptr ? guides->native_depth_source : 0);
+  if (d3d11 && target.temporal_native_current && target.temporal_native_motion) {
+    // The final color has already been de-jittered. Only the original guide's
+    // raster still needs the captured phase; neither NR nor the FG camera changes.
+    target.look_native_jitter_uv = LookJitter(guides->contract);
+    target.look_native_jitter_unknown = !target.look_native_jitter_uv;
+  }
   std::shared_ptr<const StreamlineCameraFrame> dx11_camera;
   uintptr_t dx11_camera_motion = 0, dx11_camera_depth = 0;
   if (d3d11 && target.temporal_xefg_camera && target.temporal_native_motion) {

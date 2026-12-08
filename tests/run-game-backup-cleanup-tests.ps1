@@ -5,7 +5,9 @@ $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot '../tools/run-fg-acceptance.ps1'), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw $parseErrors[0] }
-foreach ($name in @('Remove-FgAcceptanceBinaryBackups','Get-FgAcceptanceRuntimePlan')) {
+foreach ($name in @('Remove-FgAcceptanceBinaryBackups','Get-FgAcceptanceRuntimePlan',
+                    'Get-FgAcceptanceCompanionPlan','Get-FgAcceptanceOpenFileHash','Write-FgAcceptanceProtectedFile',
+                    'Set-FgAcceptanceProtectedFixture','Set-FgAcceptanceCompanionFixture','Restore-FgAcceptanceProtectedFixture','Set-OptiFgDisabled')) {
     $definition = $ast.Find({param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     }, $true)
@@ -103,6 +105,166 @@ try {
     . $installRuntime
     Assert-BackupTest ((Get-FileHash $installedRuntime).Hash -eq $taskRuntimePlan.sha256) 'Changed runtime was not installed'
 
+    $bundle = Join-Path $root 'companion-fixture/bundle'
+    $oldGame = Join-Path $root 'companion-fixture/installed'
+    foreach ($dir in @($bundle, $oldGame)) {
+        [void][IO.Directory]::CreateDirectory((Join-Path $dir 'nexus-temporal'))
+    }
+    $entry = Join-Path $bundle 'renodx-dlss5.addon64'
+    $candidate = Join-Path $bundle 'nexus-temporal/nexus-temporal.dll'
+    $original = Join-Path $oldGame 'nexus-temporal/nexus-temporal.dll'
+    [IO.File]::WriteAllText($candidate, 'synthetic fixture candidate')
+    [IO.File]::WriteAllText($original, 'synthetic fixture original')
+    $expect = @{sha256=(Get-FileHash -LiteralPath $candidate).Hash}
+    Assert-BackupTest ($null -eq (Get-FgAcceptanceCompanionPlan $null $entry $oldGame $true)) 'Omitted companion changed the original deployment'
+    $invalid = $false
+    try { $null = Get-FgAcceptanceCompanionPlan $expect $entry $oldGame $false } catch { $invalid = $true }
+    Assert-BackupTest $invalid 'Companion installation was accepted without verified restore mode'
+    $invalid = $false
+    try { $null = Get-FgAcceptanceCompanionPlan @{sha256=('0' * 64)} $entry $oldGame $true } catch { $invalid = $true }
+    Assert-BackupTest $invalid 'Incorrect companion hash was accepted'
+    $plan = Get-FgAcceptanceCompanionPlan $expect $entry $oldGame $true
+    Assert-BackupTest (-not $plan.reused -and $plan.original_sha256 -eq (Get-FileHash -LiteralPath $original).Hash) 'Changed companion was not accounted for'
+    $saved = Join-Path $root 'fixture-ground-truth.dll'
+    [IO.File]::WriteAllText($saved, 'synthetic fixture original')
+    $originalRecord = @{path=$original; backup=$saved; sha256=$plan.original_sha256}
+    [IO.File]::WriteAllText($original, 'synthetic external companion change')
+    $invalid = $false
+    try { Set-FgAcceptanceCompanionFixture $plan $originalRecord } catch { $invalid = $true }
+    Assert-BackupTest ($invalid -and [IO.File]::ReadAllText($original) -eq 'synthetic external companion change') 'The fixture replaced a changed original'
+    [IO.File]::WriteAllText($original, 'synthetic fixture original')
+    & {
+        $copyReal = (Get-Command Write-FgAcceptanceProtectedFile -CommandType Function).ScriptBlock
+        $copyState = @{attempts=0; partial=$false; locked=$false}
+        function Write-FgAcceptanceProtectedFile([IO.Stream]$Source, [IO.FileStream]$Target, [string]$Digest) {
+            $copyState.attempts++
+            if ($copyState.attempts -eq 1) {
+                try {
+                    $other = [IO.File]::Open($Target.Name, 'Open', 'Write', 'ReadWrite')
+                    $other.Dispose()
+                } catch { $copyState.locked = $true }
+                $Target.Position = 0
+                $Target.WriteByte(255)
+                $Target.SetLength(1)
+                $Target.Flush($true)
+                $copyState.partial = $Target.Length -eq 1
+                throw 'Synthetic partial companion write'
+            }
+            & $copyReal $Source $Target $Digest
+        }
+        $interrupted = $false
+        try { Set-FgAcceptanceCompanionFixture $plan $originalRecord } catch {
+            $interrupted = $_.Exception.Message -match 'Synthetic partial companion write'
+        }
+        Assert-BackupTest ($interrupted -and $copyState.attempts -eq 2 -and $copyState.partial -and $copyState.locked -and
+            (Get-FileHash -LiteralPath $original).Hash -eq $originalRecord.sha256 -and
+            (Get-FileHash -LiteralPath $saved).Hash -eq $originalRecord.sha256) 'Failed protected companion write did not roll back before unlocking'
+    }
+    Set-FgAcceptanceCompanionFixture $plan $originalRecord
+    Assert-BackupTest ((Get-FileHash -LiteralPath $original).Hash -eq $expect.sha256) 'The actual companion installed differs from the verified candidate'
+    $exact = Get-FgAcceptanceCompanionPlan $expect $entry $oldGame $true
+    $timestamp = [DateTime]::UtcNow.AddDays(-2)
+    [IO.File]::SetLastWriteTimeUtc($original, $timestamp)
+    Set-FgAcceptanceCompanionFixture $exact
+    Assert-BackupTest ($exact.reused -and [IO.File]::GetLastWriteTimeUtc($original) -eq $timestamp) 'Identical companion was unexpectedly replaced'
+
+    $restore = $ast.Find({param($node)
+        $node -is [Management.Automation.Language.IfStatementAst] -and
+        $node.Extent.Text.StartsWith('if ($taskChanged -and $taskRunning.Count -eq 0)')
+    }, $true)
+    if (-not $restore) { throw 'Missing protected file restore boundary' }
+    $restoreFiles = [scriptblock]::Create($restore.Extent.Text)
+    $taskOriginal = @($originalRecord)
+    $taskCompanionPlan = $plan
+    $taskChanged = $true
+    $taskRunning = @()
+    $taskUpdatePreferences = $null
+    $RestoreInstallation = $true
+    $taskReceipt = [ordered]@{isolated_addons=@(); restored=$false}
+    . $restoreFiles
+    Assert-BackupTest ($taskReceipt.restored -and (Get-FileHash -LiteralPath $original).Hash -eq $plan.original_sha256) 'Protected exit did not restore the verified original companion'
+    [IO.File]::WriteAllText($original, 'synthetic different file after game')
+    $taskReceipt = [ordered]@{isolated_addons=@(); restored=$false}
+    . $restoreFiles
+    Assert-BackupTest (-not $taskReceipt.restored -and $taskReceipt.restore_pending -and
+        [IO.File]::ReadAllText($original) -eq 'synthetic different file after game' -and
+        (Test-Path -LiteralPath $saved)) 'Recovery overwrote a companion change that was outside the test'
+
+    $inner = $ast.Find({param($node)
+        $node -is [Management.Automation.Language.TryStatementAst] -and $node.Finally -and
+            $node.Finally.Extent.Text -match 'restore_pending' -and $node.Finally.Extent.Text -match 'Could not collect'
+    }, $true)
+    if (-not $inner) { throw 'Missing game/log finally block' }
+    $restoreAndReport = [scriptblock]::Create(($inner.Finally.Statements.Extent.Text -join [char]10))
+    $taskRun = (New-Item -ItemType Directory -Path (Join-Path $root 'failed-log-restore')).FullName
+    $taskReceiptPath = Join-Path $taskRun 'receipt.json'
+    $taskGame = $oldGame
+    $gameLog = Join-Path $taskGame 'ReShade.log'
+    [IO.File]::WriteAllText($gameLog, 'synthetic log held open')
+    [IO.File]::WriteAllText($original, 'synthetic fixture original')
+    Set-FgAcceptanceCompanionFixture $plan $originalRecord
+    $cfg = Join-Path $taskGame 'synthetic-settings.ini'
+    $oldSettings = Join-Path $root 'fixture-settings-backup.ini'
+    [IO.File]::WriteAllText($cfg, 'synthetic test settings')
+    [IO.File]::WriteAllText($oldSettings, 'synthetic original settings')
+    $taskOriginal = @($originalRecord, @{path=$cfg; backup=$oldSettings; sha256=(Get-FileHash -LiteralPath $oldSettings).Hash})
+    $taskReceipt = [ordered]@{isolated_addons=@(); test_exit_code=0; restored=$false}
+    $held = [IO.File]::Open($gameLog, 'Open', 'Read', 'None')
+    try { . $restoreAndReport | Out-Null } finally { $held.Dispose() }
+    $reported = Get-Content -LiteralPath $taskReceiptPath -Raw | ConvertFrom-Json -AsHashtable
+    Assert-BackupTest ($reported.restored -and $reported.test_exit_code -eq 1 -and
+        $reported.log_collection_errors.Count -eq 1 -and $reported.log_collection_errors[0].file -eq 'ReShade.log' -and
+        (Get-FileHash -LiteralPath $original).Hash -eq $plan.original_sha256 -and
+        (Get-FileHash -LiteralPath $cfg).Hash -eq $taskOriginal[1].sha256) 'Log read failure skipped protected file restoration'
+
+    $plannedOpti = $ast.Find({param($node)
+        $node -is [Management.Automation.Language.IfStatementAst] -and
+            $node.Extent.Text.StartsWith('if ($DisableOptiScalerFg -or $PassThroughOptiScalerFg)') -and $node.Extent.Text.Contains('$taskOptiPlan =')
+    }, $true)
+    $applyOpti = $ast.Find({param($node)
+        $node -is [Management.Automation.Language.IfStatementAst] -and
+            $node.Extent.Text.StartsWith('if ($taskOptiPlan)') -and $node.Extent.Text.Contains('Set-FgAcceptanceProtectedFixture')
+    }, $true)
+    if (-not $plannedOpti -or -not $applyOpti) { throw 'Missing guarded OptiScaler fixture wiring' }
+    $planOptiFg = [scriptblock]::Create($plannedOpti.Extent.Text)
+    $disableOptiFg = [scriptblock]::Create($applyOpti.Extent.Text)
+    $taskOptiPath = Join-Path $oldGame 'OptiScaler.ini'
+    $optiSaved = Join-Path $root 'original-OptiScaler.ini'
+    $optiText = '[FrameGen]', 'Enabled = true', 'FGInput=dlssg', 'FGOutput=xefg', '[DLSS]', 'Quality = 2', '' -join [char]10
+    [IO.File]::WriteAllText($taskOptiPath, $optiText)
+    [IO.File]::WriteAllText($optiSaved, $optiText)
+    $optiOriginal = @{path=$taskOptiPath; backup=$optiSaved; sha256=(Get-FileHash -LiteralPath $optiSaved).Hash}
+    $taskOriginal = @($optiOriginal)
+    $taskOptiPlan = $null
+    $XeFGUiComposition = -1
+    $DisableOptiScalerFg = $false
+    $PassThroughOptiScalerFg = $false
+    . $planOptiFg
+    . $disableOptiFg
+    Assert-BackupTest ($null -eq $taskOptiPlan -and [IO.File]::ReadAllText($taskOptiPath) -ceq $optiText) 'Omitting the OptiScaler switch changed the game configuration'
+    $DisableOptiScalerFg = $true
+    . $planOptiFg
+    . $disableOptiFg
+    Assert-BackupTest ([IO.File]::ReadAllText($taskOptiPath) -ceq $optiText.Replace('Enabled = true','Enabled = false') -and
+        $taskReceipt.test_optiscaler_fg_config_sha256 -eq (Get-FileHash -LiteralPath $taskOptiPath).Hash) 'Guarded OptiScaler fixture changed unrelated settings or did not verify actual bytes'
+    . $restoreFiles
+    Assert-BackupTest ($taskReceipt.restored -and (Get-FileHash -LiteralPath $taskOptiPath).Hash -eq $optiOriginal.sha256) 'OptiScaler fixture original was not restored'
+    $DisableOptiScalerFg = $false
+    $PassThroughOptiScalerFg = $true
+    . $planOptiFg
+    . $disableOptiFg
+    $nativeOpti = $optiText.Replace('Enabled = true','Enabled = false').Replace('FGInput=dlssg','FGInput = NoFG').Replace('FGOutput=xefg','FGOutput = NoFG')
+    Assert-BackupTest ([IO.File]::ReadAllText($taskOptiPath) -ceq $nativeOpti -and
+        $taskReceipt.test_optiscaler_fg_config_sha256 -eq (Get-FileHash -LiteralPath $taskOptiPath).Hash) 'OptiScaler FG pass-through did not install the exact requested bytes'
+    . $restoreFiles
+    Assert-BackupTest ($taskReceipt.restored -and (Get-FileHash -LiteralPath $taskOptiPath).Hash -eq $optiOriginal.sha256) 'OptiScaler pass-through did not restore the original'
+    . $disableOptiFg
+    [IO.File]::WriteAllText($taskOptiPath, $optiText + 'external edit')
+    . $restoreFiles
+    Assert-BackupTest (-not $taskReceipt.restored -and $taskReceipt.restore_pending -match 'OptiScaler.ini' -and
+        [IO.File]::ReadAllText($taskOptiPath) -ceq ($optiText + 'external edit')) 'External OptiScaler edit was overwritten'
+    $taskOptiPlan = $null
+
     $taskRun = New-BackupFixture 'failed-test-restored'
     $taskReceiptPath = Join-Path $taskRun 'receipt.json'
     $receiptHash = (Get-FileHash $taskReceiptPath).Hash
@@ -187,5 +349,8 @@ try {
     $env:NR_NEXUS_TEST_KEEP_RAW = $savedRaw
     $env:NR_NEXUS_TEST_BUDGET_BYTES = $savedBudget
     Remove-Item Function:Get-Process
-    if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse }
+    if (Test-Path -LiteralPath $root) {
+        Assert-TestArtifactPath $root
+        Remove-Item -LiteralPath $root -Recurse
+    }
 }

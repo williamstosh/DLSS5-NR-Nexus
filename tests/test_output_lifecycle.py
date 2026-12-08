@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import sys
 import subprocess
@@ -20,6 +21,169 @@ class OutputLifecycleTests(unittest.TestCase):
                                                               "NR_NEXUS_TEST_BUDGET_BYTES": "0"})
         environment.start()
         self.addCleanup(environment.stop)
+
+    def test_game_capture_requires_a_fresh_repository_output(self):
+        with project_temporary_directory() as temp:
+            root = Path(temp)
+            with self.assertRaises(ValueError):
+                output_lifecycle.open_game_capture(root, root / 'unmanaged/run')
+            run = output_lifecycle.open_game_capture(root, root / 'tmp/capture')
+            self.assertEqual(output_lifecycle._read(run)['artifactKind'], output_lifecycle.GAME_CAPTURE_KIND)
+            with self.assertRaises(FileExistsError):
+                output_lifecycle.open_game_capture(root, run)
+
+    def test_game_capture_cleanup_keeps_unlisted_data_and_pinned_raw(self):
+        for keep_raw in ('0', '1'):
+            with self.subTest(keep_raw=keep_raw), project_temporary_directory() as temp:
+                root = Path(temp)
+                run = root / 'tmp/capture'
+                with patch.dict(output_lifecycle.os.environ, {'NR_NEXUS_TEST_KEEP_RAW': keep_raw}):
+                    output_lifecycle.open_game_capture(root, run)
+                work = run / output_lifecycle.CAPTURE_WORK
+                work.mkdir()
+                raw, sample = work / 'raw.rgba', work / 'key-frame.rgba'
+                raw.write_bytes(b'transient')
+                sample.write_bytes(b'necessary sample')
+                (run / 'trace.etl').write_bytes(b'unique raw source')
+                (run / 'result.json').write_text('{}')
+                with self.assertRaisesRegex(RuntimeError, 'verified capture'):
+                    output_lifecycle.finish(run, 'Passed')
+                self.assertTrue(output_lifecycle.finish_game_capture(run, 'Passed',
+                    collectors_stopped=True, game_exited=True, originals_restored=True, retained=[sample]))
+                state = output_lifecycle._read(run)
+                self.assertEqual(state['status'], 'Passed')
+                self.assertEqual([record['path'] for record in state['cleanup']],
+                                 ['capture-work/raw.rgba'] if keep_raw == '0' else [])
+                state['ownerPid'] = 2**31 - 1
+                output_lifecycle._write(run, state)
+                output_lifecycle.maintain_workspace(root)
+                output_lifecycle.maintain(root / 'tmp', limit=1)
+                self.assertEqual(raw.exists(), keep_raw == '1')
+                for name in (sample, run / 'trace.etl', run / 'result.json'):
+                    self.assertTrue(name.exists(), name)
+
+    def test_game_capture_interruption_never_compresses_orphan_or_nested_runs(self):
+        for missing in ('collectors_stopped', 'game_exited', 'originals_restored', 'controller_died'):
+            with self.subTest(missing=missing), project_temporary_directory() as temp:
+                root = Path(temp)
+                parent = root / 'tmp/acceptance'
+                output_lifecycle.initialize(parent)
+                output_lifecycle.finish(parent, 'Passed')
+                parent_state = output_lifecycle._read(parent)
+                parent_state['ownerPid'] = 2**31 - 1
+                output_lifecycle._write(parent, parent_state)
+                run = parent / 'capture'
+                output_lifecycle.open_game_capture(root, run)
+                work = run / output_lifecycle.CAPTURE_WORK
+                work.mkdir()
+                raw = work / 'trace.etl'
+                raw.write_bytes(b'still needed for recovery')
+                output_lifecycle.register_disposable(run, [raw])
+                if missing != 'controller_died':
+                    checks = dict(collectors_stopped=True, game_exited=True, originals_restored=True)
+                    checks[missing] = False
+                    self.assertFalse(output_lifecycle.finish_game_capture(run, 'Failed', **checks))
+                state = output_lifecycle._read(run)
+                state['ownerPid'] = 2**31 - 1
+                output_lifecycle._write(run, state)
+                output_lifecycle._compact(parent, parent_state)
+                output_lifecycle.maintain(parent, limit=1)
+                self.assertTrue(raw.exists())
+                self.assertEqual(output_lifecycle._read(run)['status'],
+                                 'Running' if missing == 'controller_died' else 'AwaitingRecovery')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows case-insensitive paths')
+    def test_early_disposable_registration_cannot_override_review_or_retained_case(self):
+        with project_temporary_directory() as temp:
+            root = Path(temp)
+            run = output_lifecycle.open_game_capture(root, root / 'tmp/capture')
+            output_lifecycle.register_disposable(run, [
+                Path('CAPTURE-REVIEW/Foo.etl'), Path('PRODUCER.bin'), Path('CAPTURE-WORK/Keep.RGBA')])
+            work = run / 'capture-work'
+            review = run / 'capture-review'
+            work.mkdir()
+            review.mkdir()
+            raw = (review / 'foo.etl', run / 'producer.bin')
+            keep = work / 'keep.rgba'
+            for entry in (*raw, keep):
+                entry.write_bytes(b'exact filesystem identity')
+            output_lifecycle.finish_game_capture(run, 'Passed', collectors_stopped=True,
+                game_exited=True, originals_restored=True, review_only=[raw[1]], retained=[keep])
+            self.assertTrue(all(entry.is_file() for entry in (*raw, keep)))
+            state = output_lifecycle._read(run)
+            state['ownerPid'] = 2**31 - 1
+            output_lifecycle._write(run, state)
+            close = output_lifecycle.close_game_capture_review(run)
+            self.assertEqual((close['status'], close['releasedFiles']), ('Released', 2))
+            self.assertFalse(any(entry.exists() for entry in raw))
+            self.assertTrue(keep.is_file())
+
+    def test_review_closure_releases_only_the_closed_runs_review_bucket(self):
+        with project_temporary_directory() as temp:
+            root = Path(temp)
+            run = output_lifecycle.open_game_capture(root, root / 'tmp/capture')
+            work, review = (run / name for name in (output_lifecycle.CAPTURE_WORK, output_lifecycle.CAPTURE_REVIEW))
+            work.mkdir()
+            review.mkdir()
+            (work / 'repeat.bin').write_bytes(b'derived copy')
+            (review / 'raw.etl').write_bytes(b'original')
+            legacy_named = run / 'source-capture.bin'
+            legacy_named.write_bytes(b'raw')
+            (run / 'fixed-sample.etl').write_bytes(b'necessary evidence')
+            self.assertEqual(output_lifecycle.require_open_game_capture(run), run)
+            output_lifecycle.register_disposable(run, [legacy_named, review / 'raw.etl'])
+            decoded_after_exit = run / 'legacy-reducer/events.jsonl'
+            with self.assertRaises(ValueError):
+                output_lifecycle.finish_game_capture(run, 'Passed', collectors_stopped=True, game_exited=True,
+                                                    originals_restored=True, review_only=[review])
+            output_lifecycle.finish_game_capture(run, 'Passed', collectors_stopped=True, game_exited=True,
+                                                originals_restored=True, review_only=[legacy_named, decoded_after_exit])
+            decoded_after_exit.parent.mkdir()
+            decoded_after_exit.write_bytes(b'raw decode still used for review')
+            self.assertFalse((work / 'repeat.bin').exists())
+            self.assertTrue((review / 'raw.etl').exists())
+            self.assertEqual(output_lifecycle._read(run)['captureReviewStatus'], 'AwaitingReview')
+            with self.assertRaisesRegex(RuntimeError, 'exited controller'):
+                output_lifecycle.close_game_capture_review(run)
+            state = output_lifecycle._read(run)
+            state['ownerPid'] = 2**31 - 1
+            output_lifecycle._write(run, state)
+            self.assertEqual(output_lifecycle.close_game_capture_review(run),
+                             {'status': 'Released', 'releasedFiles': 3, 'releasedBytes': 43, 'errors': []})
+            self.assertEqual(output_lifecycle.close_game_capture_review(run)['releasedFiles'], 0)
+            self.assertFalse((review / 'raw.etl').exists())
+            self.assertFalse(legacy_named.exists())
+            self.assertFalse(decoded_after_exit.exists())
+            self.assertTrue((run / 'fixed-sample.etl').exists())
+
+    def test_review_closure_preserves_unverified_data_and_can_retry_failed_unlink(self):
+        for recovered in (False, True):
+            with self.subTest(recovered=recovered), project_temporary_directory() as temp:
+                root = Path(temp)
+                run = output_lifecycle.open_game_capture(root, root / 'tmp/capture')
+                review = run / output_lifecycle.CAPTURE_REVIEW
+                review.mkdir()
+                raw = review / 'raw.etl'
+                raw.write_bytes(b'original')
+                output_lifecycle.finish_game_capture(run, 'Failed', collectors_stopped=True, game_exited=True,
+                                                    originals_restored=recovered)
+                state = output_lifecycle._read(run)
+                state['ownerPid'] = 2**31 - 1
+                output_lifecycle._write(run, state)
+                if not recovered:
+                    with self.assertRaisesRegex(RuntimeError, 'no verified exit and restoration'):
+                        output_lifecycle.close_game_capture_review(run)
+                    self.assertTrue(raw.exists())
+                    continue
+                with patch.object(Path, 'unlink', side_effect=OSError('synthetic sharing violation')):
+                    failed = output_lifecycle.close_game_capture_review(run)
+                self.assertEqual(failed['status'], 'ReleasePending')
+                self.assertEqual(failed['releasedFiles'], 0)
+                self.assertEqual(len(failed['errors']), 1)
+                self.assertTrue(raw.exists())
+                self.assertEqual(output_lifecycle.close_game_capture_review(run)['status'], 'Released')
+                self.assertFalse(raw.exists())
+                self.assertFalse(output_lifecycle._read(run)['disposables'])
 
     def test_owner_query_does_not_terminate_an_active_process(self):
         process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])

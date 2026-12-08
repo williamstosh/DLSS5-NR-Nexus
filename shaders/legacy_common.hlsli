@@ -1,6 +1,9 @@
 // Vulkan (v8.1): vk_binding.hlsli (std430 puts Padding at byte 64, as the
 // D3D12 cbuffer does).
 #include "vk_binding.hlsli"
+#ifdef NR_NEXUS_FOVEATED_SDR
+#include "foveated_nr_math.hlsli"
+#endif
 VK_BINDING(0) Texture2D<float4> Original : register(t0);
 VK_BINDING(1) Texture2D<float4> Proxy : register(t1);
 VK_BINDING(2) Texture2D<float4> Neural : register(t2);
@@ -35,6 +38,15 @@ PUSH_CONSTANTS(CodecConstants) {
   // Padding.y (dword 17): legacy_apply's smooth dark-gate switch (mode 2).
   // Padding.z (dword 18): the finishing SDR write has current guide and source views.
   float4 Padding;
+#ifdef NR_NEXUS_FOVEATED_SDR
+#ifdef RENODX_VULKAN
+  float4 SpatialX;
+  float4 SpatialY;
+#else
+  FoveatedAxis SpatialX;
+  FoveatedAxis SpatialY;
+#endif
+#endif
 };
 
 #include "codec_math.hlsli"
@@ -154,6 +166,43 @@ float3 UpgradeToneMap(float3 original, float3 proxy, float3 neural) {
 // One pixel of the legacy resolve, encoded for the write surface.  Users:
 // legacy_decode, and legacy_reduce built with MEASURE_UNSHAPED (the
 // black-level restore measuring NR's own lift while the look shapes).
+#ifdef NR_NEXUS_FOVEATED_SDR
+float3 SampleSpatialLinear(Texture2D<float4> image, float2 work_uv, uint2 dimensions) {
+  const int2 last = int2(dimensions) - 1;
+  const float2 pos = work_uv * float2(dimensions) - 0.5;
+  const int2 left = int2(floor(pos));
+  const int2 hi = clamp(left + 1, 0, last);
+  const int2 lo = clamp(left, 0, last);
+  const float2 f = frac(pos);
+  const float3 a = lerp(image.Load(int3(lo, 0)).rgb, image.Load(int3(int2(hi.x, lo.y), 0)).rgb, f.x);
+  const float3 b = lerp(image.Load(int3(int2(lo.x, hi.y), 0)).rgb, image.Load(int3(hi, 0)).rgb, f.x);
+  return SrgbDecode(lerp(a, b, f.y));
+}
+
+float3 ResolvePixel(uint2 pixel, float3 source) {
+  const float2 source_uv = (float2(pixel) + 0.5) / float2(Size);
+#ifdef RENODX_VULKAN
+  const float2 work_uv = float2(MapToWork(source_uv.x, FullCoverageAxis(SpatialX)),
+                               MapToWork(source_uv.y, FullCoverageAxis(SpatialY)));
+#else
+  const float2 work_uv = float2(MapToWork(source_uv.x, SpatialX), MapToWork(source_uv.y, SpatialY));
+#endif
+  const float3 proxy = SampleSpatialLinear(Proxy, work_uv, ProxySize);
+  const float3 neural = SampleSpatialLinear(Neural, work_uv, NeuralSize);
+  float3 resolved = source;
+  // A smaller model image contains filtered color. Only transfer its edit,
+  // so a neutral model doesn't replace the original's fine detail.
+  if (any(proxy != neural)) {
+    const float3 original = SrgbDecode(source);
+    const float3 edited = original * (max(neural, 0.0001) / max(proxy, 0.0001));
+    const float old_luma = Luminance(original);
+    const float new_luma = Luminance(edited);
+    const float luma_ratio = (old_luma == 0.0 ? 1.0 : clamp(new_luma / old_luma, 0.0, 4.0));
+    resolved = SrgbEncode(lerp(original * luma_ratio, edited, ColorStrength));
+  }
+  return resolved;
+}
+#else
 float3 ResolvePixel(uint2 pixel, float3 source) {
   const uint2 proxy_size = max(ProxySize, uint2(1, 1));
   const uint2 proxy_pixel = min(
@@ -213,3 +262,4 @@ float3 ResolvePixel(uint2 pixel, float3 source) {
   }
   return encoded;
 }
+#endif

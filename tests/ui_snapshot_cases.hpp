@@ -103,6 +103,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                              .monitor_detailed = count >= 3, .monitor_trends = count == 2});
       }
     }
+    scenarios.push_back({.id = "foveated-monitor-en", .action = "r5-monitor-foveated-center", .language = 1,
+                         .width = 2100.f, .monitor_passes = 1, .monitor_width = 520.f, .monitor_detailed = true});
+    scenarios.push_back({.id = "foveated-monitor-zh", .action = "r5-monitor-foveated-retry", .language = 14,
+                         .width = 2100.f, .monitor_passes = 1, .monitor_width = 520.f, .monitor_detailed = true});
     for (float opacity : {0.f, 1.f}) {
       scenarios.push_back({.id = opacity == 0.f ? "r5-monitor-opacity0" : "r5-monitor-opacity100",
                            .action = "r5-monitor", .width = 2100.f, .monitor_passes = 2,
@@ -541,7 +545,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           namespace backend = renodx::addons::dlss5::temporal_backend;
           stream.temporal_fg_ui.owner = fg_panel::Owner::NEXUS_XEFG;
           stream.temporal_fg_ui.installed_engine = fg_panel::Engine::INTEL_XEFG;
-          stream.temporal_xefg_ui.emplace().pacing_owner = backend::PacingOwner::NVIDIA_DRIVER;
+          stream.temporal_xefg_ui.emplace().pacing_owner = backend::PacingOwner::NEXUS;
         }
         if (fg_motion_snapshot || amd_flow_snapshot) {
           namespace temporal = renodx::addons::dlss5::temporal_backend;
@@ -676,7 +680,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       if (scenario.action == "r7-results") {
         runtime::kLookResult[scenario.selected_pass].halo.Store(.7f);
-        runtime::kLookResult[scenario.selected_pass].detail_stability.Store(2.f);
+        runtime::kLookResult[scenario.selected_pass].accumulation_mode.Store(2.f);
       }
     }
     if (scenario.action.starts_with("a-")) {
@@ -741,7 +745,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       runtime::nr_follow_input_res = false;
       runtime::nr_resolution_scale = 1.f;
       runtime::look_mode = false;
-      runtime::detail_stability = 1;
+      runtime::look_accumulation_mode = 0;
       runtime::control_mask_enabled = false;
       runtime::nr_adaptive_enabled = false;
       runtime::edit_reuse_enabled = false;
@@ -843,6 +847,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 .created_model_request = model, .requested_size = "67%",
                 .actual_size = "2560x1440", .gpu_cost = "1.2 ms", .gpu_state = ui::MonitorGpuState::CURRENT};
       }
+      if (scenario.action.starts_with("r5-monitor-foveated-")) {
+        const bool centered = scenario.action == "r5-monitor-foveated-center";
+        runtime::hook_point = runtime::kHookUpscaled;
+        runtime::nr_foveated_enabled = true;
+        runtime::look_upsample = renodx::addons::dlss5::look::kUpsampleClassic;
+        runtime::look_mode = false;
+        auto& pass = window_evidence.passes.front();
+        pass.requested_stage = pass.effective_stage = ui::StageDisplayName(renodx::addons::dlss5::stage_plan::Stage::UPSCALED);
+        pass.execution_confirmed = true;
+        pass.spatial_layout = ui::Tr(centered ? "Center-prioritized layout" : "Regular layout");
+        pass.spatial_layout += (centered ? "  |  1.403 ms" : "  |  1.632 ms");
+        pass.spatial_reason = (centered ? "" : ui::Tr("The compact NR model is temporarily unavailable."));
+        pass.actual_size = (centered ? "1199 x 664 (47%)" : "1715 x 965 (67%)");
+      }
       window_evidence.gpu_scope = "Synthetic completed submission; not a performance measurement";
       window_evidence.current_limit = "Synthetic window evidence only; no game or GPU inference";
       if (scenario.action == "r3-yellow") {
@@ -941,10 +959,93 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(runtime::pass_stage[0].load() == (same_stage_resolution ? 0u : 2u) && runtime::pass_preset[0].load() == 2,
             "resolution editor preserves Stage and Model selection");
     }
+    std::array<ImGuiID, 5> spatial_slider_ids{};
     if (scenario.action == "adaptive-resolution") {
       check(items.contains(find("##adaptive_minimum").id), "adaptive minimum control is drawn when enabled");
       check(runtime::nr_adaptive_target_fps.load() == 120.f && runtime::nr_adaptive_min_scale.load() == .67f,
             "drawing adaptive controls preserves the target and relative minimum");
+      const auto& windows = ImGui::GetCurrentContext()->Windows;
+      const auto quality_window = std::find_if(windows.begin(), windows.end(), [](const ImGuiWindow* window) {
+        return window->Active && std::strstr(window->Name, "/##nr_settings_") != nullptr;
+      });
+      check(quality_window != windows.end(), "foveated control uses the production quality settings child");
+      auto* const foveated_window = *quality_window;
+      const auto table_scope = ImHashStr("##quality_columns", 0, foveated_window->ID);
+      const auto foveated_scope = ImHashStr(runtime::kSetFoveatedEnabled.key, 0, table_scope);
+      const auto foveated_switch = ImHashStr("##value", 0, foveated_scope);
+      check(items.contains(foveated_switch), "foveated request switch is drawn alongside adaptive resolution");
+      const auto foveated_pos = items.at(foveated_switch).rect.GetCenter();
+      io.AddMousePosEvent(foveated_pos.x, foveated_pos.y);
+      for (int tick = 0; tick < 40; ++tick) frame();
+      check(std::ranges::any_of(tooltip_text, [&](const std::string& line) {
+        return line.find(ui::Tr("Classic")) != std::string::npos
+            && line.find(scenario.language == 14 ? "常规布局" : "regular layout") != std::string::npos;
+      }), "hover names the Classic requirement and the regular-layout fallback");
+      const auto original_upsample = runtime::look_upsample.load();
+      const auto original = profile::Snapshot();
+      check(!runtime::nr_foveated_enabled.load(), "foveated request starts off");
+      click(items.at(foveated_switch));
+      bool persisted_foveated = false;
+      reshade::get_config_value(nullptr, runtime::kConfigSection, runtime::kSetFoveatedEnabled.key, persisted_foveated);
+      check(runtime::nr_foveated_enabled.load() && persisted_foveated && profile::Snapshot() == original
+                && runtime::look_upsample.load() == original_upsample,
+            "enabling foveated NR preserves upsampling, global resolution and adaptive profile");
+      for (size_t index = 0; index < std::size(runtime::kFoveatedLayoutSettings); ++index) {
+        const auto* setting = runtime::kFoveatedLayoutSettings[index];
+        spatial_slider_ids[index] = ImHashStr("##value", 0, ImHashStr(setting->key, 0, table_scope));
+        check(items.contains(spatial_slider_ids[index]), "all spatial controls are drawn under the same production switch");
+      }
+      const auto drag_layout = [&](const runtime::Setting& setting, bool toward_high) {
+        const auto slider_id = ImHashStr("##value", 0, ImHashStr(setting.key, 0, table_scope));
+        for (int attempt = 0; attempt < 4; ++attempt) {
+          const auto& slider = items.at(slider_id);
+          const float y = slider.rect.GetCenter().y;
+          if (y >= foveated_window->InnerClipRect.Min.y + 1.f && y < foveated_window->InnerClipRect.Max.y - 1.f) break;
+          ImGui::SetScrollY(slider.window, slider.window->Scroll.y + y - foveated_window->InnerClipRect.GetCenter().y);
+          frame();
+          frame();
+        }
+        const auto track = items.at(slider_id).rect;
+        auto expected = runtime::ReadFoveatedLayout();
+        const auto old_value = expected.*setting.spatial_field;
+        const auto old_config = runtime::configuration_generation.load();
+        const auto old_persisted = runtime::ReadPresentRestoreRaw(setting.key);
+        io.AddMousePosEvent(track.GetCenter().x, track.GetCenter().y);
+        frame();
+        io.AddMouseButtonEvent(0, true);
+        frame();
+        io.AddMousePosEvent(toward_high ? track.Max.x - 8.f : track.Min.x + 8.f, track.GetCenter().y);
+        frame();
+        const auto preview = runtime::deferred_slider_edit.preview;
+        check(runtime::deferred_slider_edit.setting == &setting && std::lround(preview) != old_value
+                  && runtime::ReadFoveatedLayout() == expected
+                  && runtime::ReadPresentRestoreRaw(setting.key) == old_persisted
+                  && runtime::configuration_generation.load() == old_config,
+              "dragging each spatial parameter only previews its value");
+        expected.*setting.spatial_field = static_cast<uint32_t>(std::lround(preview));
+        io.AddMouseButtonEvent(0, false);
+        settle();
+        uint32_t persisted = 0;
+        reshade::get_config_value(nullptr, runtime::kConfigSection, setting.key, persisted);
+        check(persisted == expected.*setting.spatial_field && runtime::ReadFoveatedLayout() == expected
+                  && runtime::configuration_generation.load() == old_config + 1u && profile::Snapshot() == original,
+              "release changes just the selected layout parameter, saves it and refreshes once");
+      };
+      drag_layout(runtime::kSetFoveatedCenterSize, true);
+      drag_layout(runtime::kSetFoveatedCenterX, false);
+      drag_layout(runtime::kSetFoveatedTransitionWidth, false);
+      drag_layout(runtime::kSetFoveatedCenterY, true);
+      drag_layout(runtime::kSetFoveatedOuterDensity, false);
+      const auto old_config = runtime::configuration_generation.load();
+      click(find(ui::Tr("Restore default spatial layout")));
+      check(runtime::ReadFoveatedLayout() == renodx::addons::dlss5::foveated_nr::kDefaultLayout
+                && runtime::nr_foveated_enabled.load() && runtime::configuration_generation.load() == old_config + 1u
+                && profile::Snapshot() == original,
+            "one real reset restores all spatial controls together and keeps the effect enabled");
+      click(items.at(foveated_switch));
+      reshade::get_config_value(nullptr, runtime::kConfigSection, runtime::kSetFoveatedEnabled.key, persisted_foveated);
+      check(!runtime::nr_foveated_enabled.load() && !persisted_foveated && profile::Snapshot() == original,
+            "disabling foveated NR restores the previous profile");
       click(find("##adaptive_levels"));
       click(find("2###adaptive_level_2"));
       check(runtime::nr_adaptive_selected_levels.load() == 2,
@@ -977,6 +1078,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(runtime::adaptive_feature_mode.load() == runtime::AdaptiveFeatureMode::UPPER_CAPACITY_ON_DEMAND
                 && persisted_strategy == 3 && runtime::nr_adaptive_selected_levels.load() == 6 && runtime::nr_adaptive_limited_residency.load(),
             "the real strategy control changes only the resource strategy, preserving previous residency and level count");
+      click(items.at(foveated_switch));
+      check(runtime::nr_foveated_enabled.load() && items.contains(spatial_slider_ids[0]),
+            "the combined settings preview shows the spatial controls");
     }
     ImGuiID edit_reuse_toggle_id = 0;
     if (edit_reuse_snapshot) {
@@ -1146,6 +1250,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       settle();
       if (scenario.language == 14) {
         check(std::string_view(ui::Tr("Frame generation")) == "补帧", "the FG page uses its Simplified Chinese translation");
+        check(std::string_view(ui::Tr("Nexus pacing")) == "Nexus 排帧", "all XeFG multipliers use the same short Nexus label");
         check(std::string_view(cap_guidance)
                   == "建议在显卡驱动或 RTSS 中将帧率上限设为比显示器刷新率低 3–4 FPS，并开启垂直同步，以获得最佳体验",
               "the always-visible FG guidance uses the exact Simplified Chinese wording");
@@ -1260,9 +1365,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       choose_setting(find("open_fg_diagnostics").window, high_multiplier_pacing, "Prefer NVIDIA driver");
       check(high_multiplier_pacing.Get() == 0.f && runtime::ReadPresentRestoreRaw(high_multiplier_pacing.key) == "0",
             "the default high-multiplier choice is available and persists");
+      multiplier.Commit(3.f);
+      settle();
+      choose_setting(find("open_fg_diagnostics").window, high_multiplier_pacing, "Nexus pacing");
+      check(high_multiplier_pacing.Get() == 3.f && runtime::ReadPresentRestoreRaw(high_multiplier_pacing.key) == "3",
+            "4x saves the explicit Nexus pacing preference");
       multiplier.Commit(1.f);
       runtime::kSetXeFGPresentPacing.Commit(saved_pacing);
       settle();
+      check(!items.contains(pacing_value) && !items.contains(explicit_driver) && high_multiplier_pacing.Get() == 3.f,
+            "2x retains its read-only pacing row and preserves the higher-multiplier Nexus preference");
       const char* priority_combo = "##independent_xefg_display_queue_priority";
       const auto& copy_order = runtime::kSetXeFGDx11CopyOrder;
       const auto copy_order_id = ImHashStr("##value", 0, ImHashStr(copy_order.key, 0, find(priority_combo).window->ID));
@@ -1364,30 +1476,44 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       check(shows(ui::Tr("Pending confirmation")), "the old 2x receipt leaves the selected 3x multiplier pending");
       const auto* base_only = ui::Tr("The selected pacing provider is unavailable. Only base frames are displayed.");
-      const auto set_pacing_receipt = [&](uint32_t interpolations, xefg::PacingMode mode, xefg::SettingState state) {
+      const auto current_pacing_is = [&](const char* value) {
+        const auto label = std::ranges::find_if(rendered_text, [&](const auto& item) {
+          return item.window == fg_window && item.text == ui::Tr("Current pacing");
+        });
+        return label != rendered_text.end() && std::next(label) != rendered_text.end()
+            && std::next(label)->window == fg_window && std::next(label)->text == value;
+      };
+      const auto set_pacing_receipt = [&](uint32_t interpolations, xefg::PacingMode mode, xefg::SettingState state,
+                                          bool unavailable) {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
         auto& receipt = *runtime::present_streams.at(window).temporal_xefg_ui;
         receipt.settings.requested = {.interpolations = interpolations, .pacing_mode = mode};
         receipt.settings.applied_interpolations = interpolations;
         receipt.settings.interpolation_state = state;
-        receipt.settings.pacing_unavailable = (state == xefg::SettingState::APPLIED);
+        receipt.settings.pacing_unavailable = unavailable;
         receipt.pacing_owner = renodx::addons::dlss5::temporal_backend::PacingOwner::NEXUS;
       };
       high_multiplier_pacing.Store(2.f);
-      set_pacing_receipt(3u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::APPLIED);
+      set_pacing_receipt(3u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::APPLIED, true);
       settle();
-      check(!shows(base_only) && !shows(ui::Tr("Nexus pacing")), "a stale pacing receipt for another multiplier stays pending");
-      set_pacing_receipt(2u, xefg::PacingMode::INTEL_SDK, xefg::SettingState::APPLIED);
+      check(current_pacing_is(ui::Tr("Pending confirmation")), "a stale pacing receipt for another multiplier stays pending");
+      set_pacing_receipt(2u, xefg::PacingMode::INTEL_SDK, xefg::SettingState::APPLIED, true);
       settle();
-      check(!shows(base_only) && !shows(ui::Tr("Nexus pacing")), "a stale pacing receipt for another choice stays pending");
-      set_pacing_receipt(2u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::APPLIED);
+      check(current_pacing_is(ui::Tr("Pending confirmation")), "a stale pacing receipt for another choice stays pending");
+      set_pacing_receipt(2u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::APPLIED, true);
       settle();
-      check(shows(base_only) && !shows(ui::Tr("Nexus pacing")), "a matching base-only receipt replaces a previous pacing owner");
-      set_pacing_receipt(2u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::RECREATE_REQUIRED);
+      check(current_pacing_is(base_only), "a matching base-only receipt replaces a previous pacing owner");
+      set_pacing_receipt(2u, xefg::PacingMode::NVIDIA_DRIVER, xefg::SettingState::RECREATE_REQUIRED, false);
       settle();
       check(shows(ui::Tr("Frame generation needs to be rebuilt for this window.")) && !shows(base_only),
             "a matching rebuild-required receipt reports the window rebuild separately");
-      high_multiplier_pacing.Store(0.f);
+      choose_setting(find("open_fg_diagnostics").window, high_multiplier_pacing, "Nexus pacing");
+      check(high_multiplier_pacing.Get() == 3.f && runtime::ReadPresentRestoreRaw(high_multiplier_pacing.key) == "3"
+                && current_pacing_is(ui::Tr("Pending confirmation")),
+            "selecting Nexus at 3x saves the choice while actual pacing awaits a matching submission");
+      set_pacing_receipt(2u, xefg::PacingMode::NEXUS_SOFTWARE, xefg::SettingState::APPLIED, false);
+      settle();
+      check(current_pacing_is(ui::Tr("Nexus pacing")), "a matching Nexus submission supplies the short current pacing label");
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
         auto& stream = runtime::present_streams.at(window);
@@ -1455,8 +1581,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       frame();
       io.AddMousePosEvent(track.Max.x - 7.f, track.GetCenter().y);
       frame();
-      check(runtime::temporal_slider_edit.setting == &runtime::kSetNvofSourcePercent
-                && runtime::temporal_slider_edit.preview > previous_scale
+      check(runtime::deferred_slider_edit.setting == &runtime::kSetNvofSourcePercent
+                && runtime::deferred_slider_edit.preview > previous_scale
                 && runtime::kSetNvofSourcePercent.Get() == previous_scale
                 && runtime::ReadPresentRestoreRaw(runtime::kSetNvofSourcePercent.key) == previous_raw_scale,
             "the real drag changes the preview without changing live or persistent configuration");
@@ -1646,13 +1772,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && summary.fg == ui::Tr("Pending confirmation")
                 && summary.fg_tip.find(ui::Tr("Waiting for first valid frame")) != std::string::npos,
             "the actual F11 monitor leaves the independent accepted rate pending during warm-up");
-      for (const auto& expected : {ui::Tr("Game FPS"), "—", ui::Tr("Pending confirmation"), ui::Tr("NVIDIA driver")}) {
+      for (const auto& expected : {ui::Tr("Game FPS"), "—", ui::Tr("Pending confirmation"), ui::Tr("Nexus pacing")}) {
         check(std::ranges::any_of(rendered_text, [&](const auto& text) {
           return text.window == monitor && text.text == expected;
         }), "F11 renders the Game FPS label, unmeasured rate and warming status");
       }
       const auto pacing = std::ranges::find_if(rendered_text, [&](const auto& text) {
-        return text.window == monitor && text.text == ui::Tr("NVIDIA driver");
+        return text.window == monitor && text.text == ui::Tr("Nexus pacing");
       });
       check(pacing != rendered_text.end() && std::ranges::any_of(rendered_text, [&](const auto& text) {
         return text.window == monitor && text.text == summary.fg && text.rect.Min.y < pacing->rect.Min.y;
@@ -2304,6 +2430,24 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     capture(scenario.id.c_str(), diagnostic, false);
     Json regions = Json::object();
+    if (spatial_slider_ids[0] != 0) {
+      const std::array labels{"Center position X", "Center position Y", "Transition width",
+                              "Center area size", "Peripheral sampling density"};
+      ImRect layout_bounds;
+      for (size_t index = 0; index < labels.size(); ++index) {
+        const auto& slider = items.at(spatial_slider_ids[index]);
+        const auto label = std::ranges::find_if(rendered_text, [&](const auto& text) {
+          return text.window == slider.window && text.text == ui::Tr(labels[index]);
+        });
+        check(label != rendered_text.end(), "the preview shows each localized spatial label");
+        auto bounds = slider.rect;
+        bounds.Add(label->rect);
+        check(slider.window->InnerClipRect.Contains(bounds), "all spatial controls fit in the preview");
+        layout_bounds.Add(bounds);
+      }
+      layout_bounds.Add(find(ui::Tr("Restore default spatial layout")).rect);
+      regions["foveated_layout"] = {layout_bounds.Min.x, layout_bounds.Min.y, layout_bounds.Max.x, layout_bounds.Max.y};
+    }
     if (fg_panel_snapshot) {
       const auto restart = std::ranges::find_if(rendered_text, [&](const auto& text) { return text.text == restart_line; });
       check(restart != rendered_text.end() && restart->window->InnerClipRect.Contains(restart->rect),
@@ -2501,6 +2645,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     output.close();
     check(static_cast<bool>(output), "snapshot mesh metadata write failed");
     registry["captures"].push_back(entry);
+    if (spatial_slider_ids[0] != 0) runtime::kSetFoveatedEnabled.Commit(0.f);
     if (fg_monitor_snapshot && scenario.language == 1) {
       // Use the same production overlay fixture after capturing the rate warm-up state.
       static struct {
@@ -2686,13 +2831,19 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       publish_batch(1, 0, false);
       settle();
       check(runtime::monitor_snapshot.monitor.summary.fps.empty()
-                && runtime::monitor_snapshot.monitor.summary.fg == ui::Tr("Pending confirmation"),
+                && runtime::monitor_snapshot.monitor.summary.fg == ui::Tr("Pending confirmation")
+                && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::UNCONFIRMED,
             "the same output view cannot keep the prior buffer generation's headline or multiplier");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        runtime::present_streams.at(owner_key).temporal_xefg_ui->pacing_owner = backend::PacingOwner::NEXUS;
+      }
       publish_groups(3);
       settle();
       check_accepted(40.);
-      check(runtime::monitor_snapshot.monitor.summary.fg == "4x",
-            "three physical I submissions and one B reach the production F11 multiplier");
+      check(runtime::monitor_snapshot.monitor.summary.fg == "4x"
+                && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::NEXUS,
+            "a matching Nexus submission supplies the 4x F11 pacing owner");
 
       constexpr uintptr_t other_window = 0xF11203;
       constexpr uintptr_t other_native = 0xF11204;

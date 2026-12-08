@@ -173,7 +173,7 @@ int Run() {
     native::codec_mode = 0;
     native::feed_mode = 0;
     native::look_mode = false;
-    native::detail_stability = 0;
+    native::look_accumulation_mode = 1;
     native::chained_temporal_history = true;
     native::transfer_strength = 1.f;
     native::color_strength = 1.f;
@@ -1992,7 +1992,7 @@ int Run() {
       restore.Atomic(&native::edit_reuse_enabled);
       restore.Atomic(&native::look_mode);
       restore.Atomic(&native::look_upsample);
-      restore.Atomic(&native::detail_stability);
+      restore.Atomic(&native::look_accumulation_mode);
       restore.Atomic(&native::stack_passes);
       restore.Atomic(&native::nr_resolution_scale);
       restore.Atomic(&native::nr_follow_input_res);
@@ -2004,7 +2004,7 @@ int Run() {
       native::nr_adaptive_min_scale = .75f;
       native::nr_adaptive_target_fps = 100.f;
       native::look_mode = false;
-      native::detail_stability = 1;
+      native::look_accumulation_mode = 0;
       native::stack_passes = 1;
       native::nr_resolution_scale = 1.f;
       native::nr_follow_input_res = false;

@@ -6,6 +6,7 @@ param(
     [ValidateSet('Debug', 'Release', 'RelWithDebInfo')][string]$Configuration = 'Release',
     [switch]$ImeDiagnostics,
     [switch]$DevControl,
+    [switch]$LookChainExit,
     [switch]$ForTest
 )
 
@@ -86,6 +87,8 @@ try {
     } finally {
         Pop-Location
     }
+    $taskCxx = '/DWIN32 /D_WINDOWS /W3 /GR /EHsc /utf-8'
+    if ($LookChainExit) { $taskCxx += ' /DNR_NEXUS_CHAIN_EXIT_DEFAULT' }
     $taskArguments = @(
         '-S', $taskSource, '-B', $taskBuild, '-G', 'Visual Studio 17 2022', '-A', 'x64',
         ('-DCMAKE_PROJECT_renodx_INCLUDE=' + (Join-Path $taskRoot 'cmake/nexus-version.cmake')),
@@ -97,7 +100,7 @@ try {
         ('-DNR_NEXUS_IME_DIAGNOSTICS=' + $(if ($ImeDiagnostics) { 'ON' } else { 'OFF' })),
         ('-DNR_NEXUS_DEV_CONTROL=' + $(if ($DevControl) { 'ON' } else { 'OFF' })),
         '-DCMAKE_SYSTEM_VERSION=10.0.26100.0',
-        '-DCMAKE_CXX_FLAGS=/DWIN32 /D_WINDOWS /W3 /GR /EHsc /utf-8',
+        ('-DCMAKE_CXX_FLAGS=' + $taskCxx),
         '-DCMAKE_MODULE_LINKER_FLAGS=/DELAYLOAD:winhttp.dll'
     )
     & $taskCmake @taskArguments

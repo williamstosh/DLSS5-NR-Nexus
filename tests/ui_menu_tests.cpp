@@ -254,9 +254,19 @@ void ImGuiTestEngineHook_ItemAdd(ImGuiContext* context, ImGuiID id, const ImRect
   }
   // BeginCombo does not emit ItemInfo in the pinned ImGui version.
   if (context->CurrentWindow != nullptr && !context->CurrentWindow->IDStack.empty()) {
+    auto* window = context->CurrentWindow;
     for (const char* label : {"##model", "##theme", "##resolution", "##adaptive_levels", "##nr_pages"}) {
-      if (id == context->CurrentWindow->GetID(label)) {
+      if (id == window->GetID(label)) {
         items[id].label = label;
+      }
+    }
+    const auto& scope = window->IDStack;
+    if (scope.Size >= 2 && id == window->GetID("##value")) {
+      for (const auto& keys : renodx::addons::dlss5::look::kAccumulationKeys) {
+        if (scope.back() == ImHashStr(keys.mode, 0, scope[scope.Size - 2])) {
+          items[id].label = "##look_accumulation_mode";
+          break;
+        }
       }
     }
   }
@@ -601,10 +611,11 @@ int main() {
       const auto* high_pacing_rule = renodx::addons::dlss5::presets::FindRule(high_pacing.key);
       check(high_pacing.Get() == 0.f && high_pacing.fallback == 0.f
                 && ui::independent_fg_panel::OwnsSetting(high_pacing.key) && high_pacing_rule != nullptr
-                && high_pacing_rule->minimum == 0 && high_pacing_rule->maximum == 2,
+                && high_pacing_rule->minimum == 0 && high_pacing_rule->maximum == 3,
             "the high-multiplier default is driver preferred and is owned by the FG profile section");
-      for (unsigned choice : {1u, 2u, 0u}) {
+      for (unsigned choice : {1u, 2u, 3u, 0u}) {
         high_pacing.Commit(static_cast<float>(choice));
+        high_pacing.Store(choice == 0u ? 1.f : 0.f);
         runtime::LoadConfiguration();
         check(high_pacing.Get() == static_cast<float>(choice)
                   && runtime::RequestedStandaloneXeFGSettings().pacing_mode == static_cast<temporal::standalone_xefg::PacingMode>(choice)
@@ -612,12 +623,13 @@ int main() {
               "each high-multiplier choice survives reload and reaches the host request independently of the old 2x switch");
       }
       high_pacing.Commit(1.5f);
-      high_pacing.Commit(3.f);
+      high_pacing.Commit(4.f);
       check(high_pacing.Get() == 0.f && runtime::ReadPresentRestoreRaw(high_pacing.key) == "0",
             "non-enum pacing values do not change the live or persisted preference");
-      for (const char* invalid : {"3", "-1", "1.5"}) {
+      for (const char* invalid : {"4", "-1", "1.5"}) {
         check(WritePrivateProfileStringA(runtime::kConfigSection, high_pacing.key, invalid, ".\\ReShade.ini") != FALSE,
               "write an out-of-domain high-multiplier preference to the test INI");
+        high_pacing.Store(3.f);
         runtime::LoadConfiguration();
         check(high_pacing.Get() == 0.f, "an invalid high-multiplier value loads driver preferred");
       }
@@ -2178,7 +2190,7 @@ int main() {
     check(has_text(ui::text::kResultStrength), "disabled result parameters cannot be inspected");
     check(!runtime::look_mode.load(), "inspecting result groups enabled result shaping");
     click(find(ui::text::kResultTemporal));
-    check(has_text("Detail stability"), "independent detail stability is missing while look is off");
+    check(has_text("NR temporal stabilization"), "independent detail stability is missing while look is off");
     runtime::look_mode = true;
     frame();
     check(has_text(ui::text::kResultStrength), "enabling result shaping lost its parameters");

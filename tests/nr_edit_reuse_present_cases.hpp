@@ -321,7 +321,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     native::feed_mode = 1;
     native::norm_governor = 0;
     native::look_mode = false;
-    native::detail_stability = 1;
+    native::look_accumulation_mode = 0;
     native::control_mask_enabled = false;
     native::use_auto_mask = false;
     native::cost_meter_enabled = false;
@@ -956,7 +956,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
         Check(source.source_generation == source_generation && delivery.source_generation == source_generation
                   && delivery.stage == addon::stage_plan::Stage::PRESENT && delivery.sequence == source.sr_sequence
                   && delivery.surface == renodx::utils::directx::NativeIdentity(back()) && slot.nr_preset == 2
-                  && !slot.look_history.valid && slot.edit_reuse != nullptr && slot.edit_reuse->valid,
+                  && slot.look_history.state.timeline.published == 0 && slot.edit_reuse != nullptr && slot.edit_reuse->valid,
               "ordinary Present uses the same actual SR source, stage, model and current Backbuffer for the group");
         Check(clock.claims == claims_prefix + index + 1 && clock.outputs == outputs_prefix + index + 1
                   && clock.frame.source == reinterpret_cast<uintptr_t>(sr_handle)
@@ -1517,7 +1517,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
           << "\nNRPasses=1\nNRPreset=2\nNRPresentPreFg=0\nNRPresentGuides=" << native::kPresentGuidesRequired
           << "\nNRPresentBlockHudlessConfigVersion=1\nNRPresentBlockHudless=1\nNRPresentUICorrection=0"
              "\nNRCodecMode=0\nNRFeedMode=1\nNRNormGovernor=0\nNRLookMode=0\nNRFollowInputRes=0"
-             "\nNRAdaptiveEnabled=0\nNRResolutionScale=1\nNRDetailStability=1\nNRControlMaskEnabled=0"
+             "\nNRAdaptiveEnabled=0\nNRResolutionScale=1\nNREditAccumulationMode=0\nNRControlMaskEnabled=0"
              "\nNRAutoMask=0\nNRCostMeter=0\nNRGpuTimers=0\nNRTransferStrength=1\nNRColorStrength=1\nNRIntensity=1"
              "\nNRChromaClamp=2\nNRDiffuseWhiteNits=200\nNRPresentWhiteNits=200\n";
       if (present_frames != nullptr) {

@@ -188,7 +188,7 @@ int Run(bool hardware, bool model_pair_only = false, bool render_stage = false) 
     native::gpu_timers_enabled.store(true);
     native::feed_mode.store(0);
     native::look_mode.store(false);
-    native::detail_stability.store(1);
+    native::look_accumulation_mode.store(0);
     native::chained_temporal_history.store(true);
     native::transfer_strength.store(1.f);
     native::color_strength.store(1.f);
@@ -303,12 +303,10 @@ int Run(bool hardware, bool model_pair_only = false, bool render_stage = false) 
         if (model_pair_only) {
           native::look_mode.store(true);
           native::look_strength.store(.5f);
-          native::look_stabilize.store(0);
           native::pass_look_result[0].follow.store(false);
           native::pass_look_result[0].mode.store(true);
           native::pass_look_result[0].strength.store(.75f);
-          native::pass_look_result[0].stabilize.store(0);
-          native::pass_look_result[0].detail_stability.store(1);
+          native::pass_look_result[0].accumulation_mode.store(0);
           native::transfer_strength.store(.25f);
           native::color_strength.store(.5f);
           native::pass_transfer_strength[0].store(.75f);

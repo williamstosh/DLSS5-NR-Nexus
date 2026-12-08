@@ -40,6 +40,8 @@ struct MonitorPass {
   MonitorGpuState gpu_state = MonitorGpuState::UNAVAILABLE;
   bool execution_confirmed = false;
   std::string stage_reason;
+  std::string spatial_layout;
+  std::string spatial_reason;
 };
 
 struct MonitorRecentHealth {
@@ -580,6 +582,12 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
             ItemTooltip(Tr("Saved manual upper limit: %s"), pass.saved_manual_limit.c_str());
           }
           field("Observed working size", pass.actual_size);
+          if (!pass.spatial_layout.empty()) {
+            field("Foveated NR", pass.spatial_layout);
+            if (!pass.spatial_reason.empty()) {
+              ItemTooltip("%s", pass.spatial_reason.c_str());
+            }
+          }
         } else {
           const std::string completion = std::string(Tr(pass.execution_confirmed
               ? "Execution confirmed" : "Pending confirmation"))

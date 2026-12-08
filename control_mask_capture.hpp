@@ -211,7 +211,7 @@ struct Pass {
   uint32_t calls = 0;
   uint32_t accepted = 0;
   uint32_t reset_reasons = 0;
-  uint32_t detail_stability = 0;
+  uint32_t edit_accumulation = 0;
   bool look = false;
   bool detail_temporal = false;
   bool refresh_capture_fused = false;
@@ -564,7 +564,7 @@ inline void Export(const std::filesystem::path& directory, const report::Redacti
         const bool timed = t.valid && g.state == gpu_timers::SampleState::VALID;
         passes.push_back({{"pass", i + 1}, {"model", p.model}, {"working_size", {p.width, p.height}},
             {"calls", p.calls}, {"accepted", p.accepted}, {"reset_reasons", p.reset_reasons},
-            {"look", p.look}, {"detail_stability", p.detail_stability}, {"detail_temporal", p.detail_temporal},
+            {"look", p.look}, {"edit_accumulation", p.edit_accumulation}, {"detail_temporal", p.detail_temporal},
             {"refresh_capture_fused", p.refresh_capture_fused},
             {"auto_mask", p.auto_mask}, {"external_mask", p.external_mask}, {"intensity", p.intensity},
             {"color_strength", p.color_strength}, {"transfer_strength", p.transfer_strength},

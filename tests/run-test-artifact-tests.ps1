@@ -138,6 +138,20 @@ Invoke-TestOutputMaintenance -Root $orphaned
 $orphanState = Get-Content -LiteralPath $orphanMarkerPath -Raw | ConvertFrom-Json
 Assert-ArtifactTest ($orphanState.status -eq 'Failed' -and -not (Test-Path -LiteralPath $orphanObject)) 'Orphaned output was safely cleaned'
 
+$interruptedCapture = Initialize-TestOutput ($OutputDirectory + '-interrupted-capture')
+$captureObject = Join-Path $interruptedCapture 'pending.etl'
+Register-TestDisposable -Directory $interruptedCapture -Path $captureObject -Kind 'raw-readback'
+[IO.File]::WriteAllText($captureObject, 'unverified capture consumed by recovery')
+$capturePath = Join-Path $interruptedCapture 'artifact-lifecycle.json'
+$captureState = Get-Content -Raw -LiteralPath $capturePath | ConvertFrom-Json -AsHashtable
+$captureState['ownerPid'] = 2147483647
+$captureState['artifactKind'] = 'protected-game-capture'
+$captureState | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $capturePath -Encoding utf8
+Invoke-TestOutputMaintenance -Root $interruptedCapture -CapacityBudgetBytes 1
+$captureState = Get-Content -Raw -LiteralPath $capturePath | ConvertFrom-Json -AsHashtable
+Assert-ArtifactTest ($captureState.status -eq 'Running' -and
+    (Test-Path -LiteralPath $captureObject)) 'Unrecovered game capture was cleaned by PowerShell maintenance'
+
 $active = Initialize-TestOutput (Join-Path $OutputDirectory 'active')
 $activeObject = Join-Path $active 'active.obj'
 Register-TestDisposable -Directory $active -Path $activeObject -Kind 'raw-readback'

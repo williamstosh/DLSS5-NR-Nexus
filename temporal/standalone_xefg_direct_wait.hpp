@@ -32,6 +32,7 @@ class GateWait {
 
   bool Available() const noexcept { return ready_ && interrupt_ && timer_; }
   HANDLE ReadyEvent() const noexcept { return ready_; }
+  HANDLE WakeEvent() const noexcept { return interrupt_; }
   void Interrupt() noexcept {
     if (interrupt_ != nullptr) {
       SetEvent(interrupt_);

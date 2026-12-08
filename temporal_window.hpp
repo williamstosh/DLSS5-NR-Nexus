@@ -1748,10 +1748,11 @@ inline bool PrepareIndependentWindow(
   if (standalone_xefg) {
     if (bridge_frame != nullptr ? !matches(bridge_frame) : !matches(source_frame)) return false;
     if (bridge_frame != nullptr && frame->complete_base != nullptr
+        && frame->complete_base != bridge_frame->shared_color
         && frame->producer_fence == bridge_frame->producer_fence
         && frame->producer_value == bridge_frame->producer_value) {
-      // The DX11 frontend has already waited on this value and submitted the
-      // base copy on the DIRECT queue used to initialize this XeFG owner.
+      // A prefilled buffer already has the bridge queue's copy ahead of its
+      // consumer. The managed FG receiver imports the shared source itself.
       frame->producer_fence = nullptr;
       frame->producer_value = 0;
     }
@@ -2077,6 +2078,7 @@ inline const char* IndependentFgStatusText(temporal_backend::WindowResult status
     case temporal_backend::WindowResult::FAILED: return "not running";
     case temporal_backend::WindowResult::HOST_GUI_FAILED: return "Host GUI composition unavailable";
     case temporal_backend::WindowResult::MEDIA_BASE_ONLY: return ui::text::kIndependentFgMediaBaseOnly;
+    case temporal_backend::WindowResult::EXTERNAL_PENDING: break;
     case temporal_backend::WindowResult::WARMING:
     case temporal_backend::WindowResult::REPEATED: return "Waiting for first valid frame";
   }
@@ -2242,35 +2244,73 @@ static std::shared_mutex standalone_xefg_retirement_mutex;
 struct StandaloneXeFGRetirement {
   void* owner = nullptr;
   HWND window = nullptr;
+  temporal_backend::standalone_xefg_present::RetirementScope scope;
   bool checking = false;
+  bool automatic = false;
 };
 static std::vector<StandaloneXeFGRetirement> standalone_xefg_retirements;
+static PTP_TIMER standalone_xefg_retirement_timer = nullptr;
+static bool standalone_xefg_retirement_armed = false;
 
-inline void RetainStandaloneXeFGRetirement(void* owner, xefg_swapchain_result_t, void* window) noexcept {
-  std::unique_lock lock(standalone_xefg_retirement_mutex);
-  if (std::ranges::find(standalone_xefg_retirements, owner, &StandaloneXeFGRetirement::owner)
-      == standalone_xefg_retirements.end()) {
-    standalone_xefg_retirements.push_back({.owner = owner, .window = static_cast<HWND>(window)});
+inline bool RetryStandaloneXeFGRetirements(bool automatic_only = false);
+inline void CALLBACK PollStandaloneXeFGRetirements(PTP_CALLBACK_INSTANCE, void*, PTP_TIMER) noexcept;
+
+// A replacement worker can finish after the game stops calling this window.
+// Poll only DX11 operations in progress. A proxy lifetime notification may run
+// from inside the final SDK Release, so it is not an async image-unload signal.
+inline void ArmStandaloneXeFGRetirementLocked() noexcept {
+  if (standalone_xefg_retirement_armed
+      || !std::ranges::any_of(standalone_xefg_retirements, &StandaloneXeFGRetirement::automatic)) return;
+  if (standalone_xefg_retirement_timer == nullptr) {
+    if (!fg::PinRuntimeCallback()) return;
+    standalone_xefg_retirement_timer = CreateThreadpoolTimer(&PollStandaloneXeFGRetirements, nullptr, nullptr);
+    if (standalone_xefg_retirement_timer == nullptr) return;
   }
+  constexpr int64_t delay = -25 * 10'000;  // Relative, in 100 ns units.
+  const auto ticks = static_cast<uint64_t>(delay);
+  FILETIME due{static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
+  standalone_xefg_retirement_armed = true;
+  SetThreadpoolTimer(standalone_xefg_retirement_timer, &due, 0, 0);
 }
 
-inline bool StandaloneXeFGWindowRetiring(HWND window) {
+inline void RetainStandaloneXeFGRetirement(void* owner, xefg_swapchain_result_t result, void* window) noexcept {
+  const auto* candidate = static_cast<const temporal_backend::standalone_xefg_present::Owner*>(owner);
+  const bool automatic = candidate->handoff != nullptr && candidate->handoff->setup.managed_dx11_bridge
+      && result == XEFG_SWAPCHAIN_RESULT_ERROR_OPERATION_IN_PROGRESS;
+  std::unique_lock lock(standalone_xefg_retirement_mutex);
+  const auto entry = std::ranges::find(standalone_xefg_retirements, owner, &StandaloneXeFGRetirement::owner);
+  if (entry == standalone_xefg_retirements.end()) {
+    standalone_xefg_retirements.push_back({.owner = owner, .window = static_cast<HWND>(window),
+                                          .scope = candidate->retirement_scope, .automatic = automatic});
+  } else {
+    entry->automatic = automatic;
+  }
+  ArmStandaloneXeFGRetirementLocked();
+}
+
+inline auto PendingStandaloneXeFGWindowRetirement(HWND window) {
+  using Scope = temporal_backend::standalone_xefg_present::RetirementScope;
   std::shared_lock lock(standalone_xefg_retirement_mutex);
-  return std::ranges::find(standalone_xefg_retirements, window, &StandaloneXeFGRetirement::window)
-         != standalone_xefg_retirements.end();
+  auto scope = Scope::NONE;
+  for (const auto& retirement : standalone_xefg_retirements) {
+    if (retirement.window != window) continue;
+    if (retirement.scope == Scope::WINDOW) return Scope::WINDOW;
+    scope = retirement.scope;
+  }
+  return scope;
 }
 
 inline void ReleaseRestoredStandaloneXeFGImages() noexcept {
   if (!temporal_backend::standalone_xefg::compatibility::HasUnrestoredImage()) fg::xefg::ReleaseStandaloneImages();
 }
 
-inline bool RetryStandaloneXeFGRetirements() {
+inline bool RetryStandaloneXeFGRetirements(bool automatic_only) {
   std::vector<void*> retiring;
   {
     std::unique_lock lock(standalone_xefg_retirement_mutex);
     retiring.reserve(standalone_xefg_retirements.size());
     for (auto& entry : standalone_xefg_retirements) {
-      if (entry.checking) continue;
+      if (entry.checking || (automatic_only && !entry.automatic)) continue;
       entry.checking = true;
       retiring.push_back(entry.owner);
     }
@@ -2278,7 +2318,10 @@ inline bool RetryStandaloneXeFGRetirements() {
   for (auto* owner : retiring) {
     // Leave the HWND reserved while TryDestroy checks the real proxy. It can
     // call the retention callback, so check it outside the registry lock.
-    const bool finished = temporal_backend::standalone_xefg_present::TryDestroy(owner);
+    const bool finished = temporal_backend::standalone_xefg_present::TryDestroy(owner, automatic_only);
+    if (finished) {
+      ReleaseRestoredStandaloneXeFGImages();
+    }
     {
       std::unique_lock lock(standalone_xefg_retirement_mutex);
       const auto entry = std::ranges::find(standalone_xefg_retirements, owner, &StandaloneXeFGRetirement::owner);
@@ -2288,12 +2331,31 @@ inline bool RetryStandaloneXeFGRetirements() {
         entry->checking = false;
       }
     }
-    if (finished) {
-      ReleaseRestoredStandaloneXeFGImages();
-    }
   }
   std::shared_lock lock(standalone_xefg_retirement_mutex);
   return standalone_xefg_retirements.empty();
+}
+
+inline void CALLBACK PollStandaloneXeFGRetirements(PTP_CALLBACK_INSTANCE, void*, PTP_TIMER) noexcept {
+  try {
+    RetryStandaloneXeFGRetirements(true);
+  } catch (...) {
+    // Factory recovery can still retry a registered owner after an allocation failure.
+  }
+  std::unique_lock lock(standalone_xefg_retirement_mutex);
+  standalone_xefg_retirement_armed = false;
+  ArmStandaloneXeFGRetirementLocked();
+}
+
+inline auto RecheckStandaloneXeFGWindowRetirement(HWND window) {
+  using Scope = temporal_backend::standalone_xefg_present::RetirementScope;
+  const auto pending = PendingStandaloneXeFGWindowRetirement(window);
+  if (pending == Scope::NONE) return pending;
+  RetryStandaloneXeFGRetirements();
+  const auto remaining = PendingStandaloneXeFGWindowRetirement(window);
+  // The call already encountered an external refusal. Even if that SDK-only
+  // retirement just finished, keep this creation with the original factory.
+  return (remaining == Scope::NONE && pending == Scope::SDK_ONLY ? pending : remaining);
 }
 
 inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12* frame, IDXGISwapChain4*,
@@ -2374,7 +2436,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
           inputs->shared_depth_policy = estimated.depth_policy;
         }
       }
-      std::ranges::fill(inputs->camera.view, 0.f);
+      std::ranges::copy(standalone_xefg_camera::VirtualCamera::VIEW, inputs->camera.view);
       std::ranges::copy(projection, inputs->camera.projection);
       // Use zero SDK offsets for estimates on the presented scene raster.
       // Native motion keeps its own phase contract.
@@ -2580,12 +2642,20 @@ inline void RememberStandaloneXeFGSettings(void* context) noexcept {
   });
 }
 
+enum class StandaloneXeFGHandoff { NONE, DX12, DX11, DX11_LEGACY };
+
 inline temporal_backend::WindowResult CreateStandaloneXeFG(
     const temporal_backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output,
-    bool managed_handoff, temporal_backend::standalone_xefg_output::BridgeCopyOrder* dx11_copy_order = nullptr) noexcept {
+    StandaloneXeFGHandoff handoff,
+    temporal_backend::standalone_xefg_output::BridgeCopyOrder* dx11_copy_order = nullptr) noexcept {
   using namespace temporal_backend;
-  if (window == nullptr || window->library_path == nullptr || window->description == nullptr
-      || fg::xefg::OwnsStream()) return WindowResult::INVALID_INPUT;
+  const bool managed_handoff = handoff == StandaloneXeFGHandoff::DX11 || handoff == StandaloneXeFGHandoff::DX12;
+  const bool dx11 = handoff == StandaloneXeFGHandoff::DX11 || handoff == StandaloneXeFGHandoff::DX11_LEGACY;
+  if (window == nullptr || window->library_path == nullptr || window->description == nullptr) {
+    return WindowResult::INVALID_INPUT;
+  }
+  if (dx11 && fg::xefg::HasExternalReceiver(window->window)) return WindowResult::EXTERNAL_PENDING;
+  if (fg::xefg::OwnsStream()) return WindowResult::INVALID_INPUT;
   try {
     const auto frame_generation_path = std::filesystem::path(window->library_path).lexically_normal().make_preferred();
     const auto latency_path = frame_generation_path.parent_path() / INDEPENDENT_XELL_DX12_DLL;
@@ -2609,7 +2679,20 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     }
     const standalone_xefg_present::Options options{
         .paths = {.frame_generation = frame_generation_path, .low_latency = latency_path,
-                  .admit = &fg::xefg::AdmitStandaloneImages},
+                  .admit = &fg::xefg::AdmitStandaloneImages,
+                  .report_failure = +[](const char* stage, int32_t status, HMODULE fg_image, HMODULE ll_image) noexcept {
+                    GuardHook([&] {
+                      const auto module_path = [](HMODULE image) {
+                        if (image == nullptr) return std::string("unmapped");
+                        std::vector<wchar_t> file(32768);
+                        const auto size = GetModuleFileNameW(image, file.data(), static_cast<DWORD>(file.size()));
+                        return size != 0 && size < file.size() ? std::filesystem::path(file.data()).string() : std::string("unavailable");
+                      };
+                      Log(reshade::log::level::warning, std::string("Independent XeFG runtime load ") + stage
+                          + " status=" + std::to_string(status) + " XeFG=" + module_path(fg_image)
+                          + " XeLL=" + module_path(ll_image));
+                    });
+                  }},
          .resolve = &ResolveStandaloneXeFGInputs, .retirement_failure = &RetainStandaloneXeFGRetirement,
          .context = window->window,
          .settings = settings,
@@ -2652,6 +2735,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
                  + " result=" + std::to_string(result)
                  + " sdk_direct=" + (capacity.sdk_direct ? "1" : "0")
                  + " sdk_queue_relay=" + (capacity.sdk_queue_relay ? "1" : "0")
+                 + (capacity.foreign_physical_receiver ? " output_admission=borrowed_external_xefg_receiver" : "")
                  + (replacing ? std::string(" retained_factory=") + capacity.retained_factory.stage
                           + " retained_factory_hr=" + value(capacity.retained_factory.factory_hr)
                           + " retained_transport_hr=" + value(capacity.retained_factory.transport_hr)
@@ -2669,7 +2753,19 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
           },
           .output_change = {
               .set_color_space = &standalone_xefg_present::SetColorSpace,
-         }};
+          },
+          .begin_window_change_dx11 = +[](void* context) noexcept {
+            const auto result = standalone_xefg_present::BeginResizeChecked(context);
+            RememberStandaloneXeFGSettings(context);
+            return result;
+          },
+          .begin_explicit_resize_dx11 = +[](void* context) noexcept {
+            const auto result = standalone_xefg_present::BeginResizeChecked(context, true, true);
+            RememberStandaloneXeFGSettings(context);
+            return result;
+          },
+          .managed_dx11_bridge = handoff == StandaloneXeFGHandoff::DX11,
+          .external_receiver = dx11 ? &fg::xefg::HasExternalReceiver : nullptr};
     // Window vtables live in the companion; these concrete calls are owned
     // by this add-on and must remain valid while the application has a window.
     if (!fg::PinRuntimeCallback() || !fg::xefg::ReserveStandaloneImages(frame_generation_path.c_str(), latency_path.c_str())) {
@@ -2679,6 +2775,15 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
     bool retirement_deferred = false;
     HRESULT latency_result = S_OK;
     auto created = standalone_xefg_present::Create(window, options, owner, output, &initialization, &retirement_deferred);
+    if (created == WindowResult::READY && dx11 && fg::xefg::HasExternalReceiver(window->window)) {
+      // A legacy SDK path may return its own proxy without using our physical
+      // factory. A matching external receiver still owns the target HWND.
+      auto* const candidate = static_cast<standalone_xefg_present::Owner*>(*owner);
+      candidate->retirement_scope = standalone_xefg_present::ClassifyExternalReadyRetirement(*candidate, window->window);
+      std::exchange(*output, nullptr)->Release();
+      retirement_deferred = !standalone_xefg_present::TryDestroy(std::exchange(*owner, nullptr));
+      created = WindowResult::EXTERNAL_PENDING;
+    }
     if (created == WindowResult::READY && bind_application_latency != nullptr) {
       const auto& staged_owner = *static_cast<standalone_xefg_present::Owner*>(*owner);
       if (const auto physical = (staged_owner.handoff != nullptr ? staged_owner.handoff->setup.retained_output
@@ -2715,7 +2820,7 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
 
 inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneXeFGWindowFunctions{
     .create = +[](const temporal_backend::CreateWindowDx12* window, void** owner, IDXGISwapChain4** output) noexcept {
-      return CreateStandaloneXeFG(window, owner, output, false);
+      return CreateStandaloneXeFG(window, owner, output, StandaloneXeFGHandoff::NONE);
     },
     .prepare = +[](void* context, const temporal_backend::WindowFrameDx12* frame, temporal_backend::WindowReceiptDx12* receipt) noexcept {
       using temporal_backend::WindowResult;
@@ -2791,11 +2896,17 @@ inline HRESULT CreateIndependentDxgi(
     }
     return S_FALSE;
   };
-  try {
-    if (StandaloneXeFGWindowRetiring(request->window)) {
-      RetryStandaloneXeFGRetirements();
-      if (StandaloneXeFGWindowRetiring(request->window)) return DXGI_ERROR_INVALID_CALL;
+  using RetirementScope = standalone_xefg_present::RetirementScope;
+  const auto route_retirement = [&](RetirementScope scope, WindowResult result = WindowResult::FAILED) {
+    const auto route = standalone_xefg_present::RetirementFactoryResult(scope, result);
+    if (route == S_FALSE) {
+      return decline(Startup::EXTERNAL_PENDING, L"libxess_fg.dll",
+                     scope == RetirementScope::SDK_ONLY ? "external_xefg_receiver_sdk_retiring" : "external_xefg_receiver");
     }
+    return route;
+  };
+  try {
+    if (const auto route = route_retirement(RecheckStandaloneXeFGWindowRetirement(request->window)); route != S_OK) return route;
     if (!EffectiveIndependentFgEnabled()) return decline(Startup::NOT_REQUESTED);
     // An upstream FG provider can reach the native factory through ReShade's
     // trampoline. Its own creation must not acquire a second presenting owner.
@@ -2855,7 +2966,7 @@ inline HRESULT CreateIndependentDxgi(
       auto frontend_functions = functions;
       if (use_xefg && GetProcAddress(module->image, temporal_dxgi::SUPPORTS_XEFG_HANDOFF) != nullptr) {
         frontend_functions.create = +[](const CreateWindowDx12* window, void** configured, IDXGISwapChain4** chain) noexcept {
-          return CreateStandaloneXeFG(window, configured, chain, true);
+          return CreateStandaloneXeFG(window, configured, chain, StandaloneXeFGHandoff::DX12);
         };
       }
       const temporal_dxgi::CreateFrontendDx12 create{.window = window, .functions = frontend_functions, .callbacks = {.prepare = +[](const temporal_dxgi::Dx12SourceFrame* source, WindowFrameDx12* frame, void*) noexcept {
@@ -2872,6 +2983,9 @@ inline HRESULT CreateIndependentDxgi(
     } else {
       if (module->create_frontend11 == nullptr || (use_xefg && module->create_configured_frontend11 == nullptr)) {
         return decline(Startup::MISSING_COMPONENTS);
+      }
+      if (use_xefg && fg::xefg::HasExternalReceiver(request->window)) {
+        return decline(Startup::EXTERNAL_PENDING, L"libxess_fg.dll", "registered_external_xefg_hwnd");
       }
       Microsoft::WRL::ComPtr<ID3D11Device> device;
       Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
@@ -2891,9 +3005,17 @@ inline HRESULT CreateIndependentDxgi(
                                                     .submitted = AfterIndependentWindowFrame<Dx11SourceFrame>,
                                                     .context = &temporal_callbacks_active}};
       auto dx11_functions = functions;
-      if (use_xefg && standalone_xefg_dx11_copy_order.load(std::memory_order_relaxed)) {
+      if (use_xefg && GetProcAddress(module->image, SUPPORTS_XEFG_HANDOFF_DX11) != nullptr) {
         dx11_functions.create = +[](const CreateWindowDx12* window, void** configured, IDXGISwapChain4** chain) noexcept {
-          return CreateStandaloneXeFG(window, configured, chain, false, &bridge.xefg_copy_order);
+          auto* const copy_order = (standalone_xefg_dx11_copy_order.load(std::memory_order_relaxed)
+                                       ? &bridge.xefg_copy_order : nullptr);
+          return CreateStandaloneXeFG(window, configured, chain, StandaloneXeFGHandoff::DX11, copy_order);
+        };
+      } else if (use_xefg) {
+        dx11_functions.create = +[](const CreateWindowDx12* window, void** configured, IDXGISwapChain4** chain) noexcept {
+          auto* const copy_order = (standalone_xefg_dx11_copy_order.load(std::memory_order_relaxed)
+                                       ? &bridge.xefg_copy_order : nullptr);
+          return CreateStandaloneXeFG(window, configured, chain, StandaloneXeFGHandoff::DX11_LEGACY, copy_order);
         };
       }
       if (use_xefg && module->create_configured_frontend_with_receipt11 != nullptr) {
@@ -2906,7 +3028,8 @@ inline HRESULT CreateIndependentDxgi(
       }
     }
     if (result != WindowResult::READY || *output == nullptr) {
-      if (StandaloneXeFGWindowRetiring(request->window)) return DXGI_ERROR_INVALID_CALL;
+      if (const auto route = route_retirement(PendingStandaloneXeFGWindowRetirement(request->window), result);
+          route != S_OK) return route;
       return decline(result == WindowResult::INVALID_INPUT ? Startup::UNSUPPORTED : Startup::FAILED);
     }
     const uint32_t installed_engine = (use_xefg ? 1u : 0u);
@@ -2926,7 +3049,8 @@ inline HRESULT CreateIndependentDxgi(
     if (module->retain_frontend_module != nullptr) module->retain_frontend_module();
     return S_OK;
   } catch (...) {
-    if (StandaloneXeFGWindowRetiring(request->window)) return DXGI_ERROR_INVALID_CALL;
+    if (const auto route = route_retirement(PendingStandaloneXeFGWindowRetirement(request->window));
+        route != S_OK) return route;
     return decline(Startup::FAILED);
   }
 }

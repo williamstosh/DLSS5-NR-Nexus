@@ -98,7 +98,7 @@ try {
         $expectation = @(
             'PENDING: production scope configuration I/O integration is not ready.',
             'Required: LoadConfiguration discovers any persistent add-on setting before writes,',
-            'loads the scope pair, and verifies recommended defaults before stamping global schema v8.',
+            'loads the scope pair, and verifies recommended defaults before stamping the current global schema.',
             "Save adapter expects: bool internal::$ScopeSaveFunction(present_restore_scope::Scope).",
             'Select a compatible actual function name with -ScopeSaveFunction; no synthetic implementation.',
             'State observed: internal::present_restore_configuration.scope (Configuration).',
@@ -154,7 +154,8 @@ try {
         'pre8-malformed-sdr-version', 'pre8-future-sdr-version', 'pre8-fail-sdr-bypass', 'v8-legacy-key', 'reset',
         'nr-model-default', 'nr-model-explicit', 'nr-model-invalid', 'nr-model-legacy',
         'nr-stage-default', 'nr-stage-explicit', 'nr-stage-invalid',
-        'pass-result-default', 'pass-result-custom', 'pass-result-invalid', 'control-mask-depth', 'presets',
+        'pass-result-default', 'pass-result-custom', 'pass-result-invalid', 'accumulation-existing-empty',
+        'accumulation-only-legacy', 'accumulation-layered', 'accumulation-explicit-current', 'control-mask-depth', 'presets',
         'nr-resolution-default', 'nr-resolution-explicit', 'nr-resolution-invalid', 'nr-resolution-adaptive', 'native-prefg-resolution-config', 'profiles', 'capability-ui',
         'legacy-core-upscaled', 'legacy-core-render', 'legacy-core-present', 'online-update')
     if ($Case.Count) {

@@ -217,6 +217,95 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
   r::configuration_generation.store(configuration + 1);
   check(read(output_a).consumer == r::MonitorConsumer::NONE, "ordinary evidence cannot cross NR configuration");
   r::configuration_generation.store(configuration);
+  {
+    const addon::RuntimeLock lock(r::runtime_mutex);
+    constexpr auto stage_id = addon::stage_plan::Stage::PRESENT;
+    constexpr uint32_t stage_index = static_cast<uint32_t>(stage_id);
+    auto& telemetry = r::stage_telemetry[stage_index];
+    const auto saved_telemetry = telemetry;
+    const auto saved_stable_epoch = r::comparison_stable_epochs[stage_index];
+    const auto saved_stable_after = r::comparison_stable_after_ns[stage_index];
+    auto& timer = timers::internal::current;
+    const auto saved_timer = timer;
+    auto& segment = timers::internal::segments[0];
+    const auto saved_comparison = segment.comparison;
+    const auto saved_reset_epoch = segment.ordinary_present_reset_epoch;
+    const auto saved_guide_serial = segment.guide_serial;
+    const auto saved_segment_sequence = segment.sequence;
+    const auto saved_sequence = timers::internal::next_sequence;
+    const auto saved_history = r::history_reset_epoch.load();
+    const auto saved_settings = timers::comparison_settings;
+    const auto saved_source_sequence = r::source_diagnostic_sequence;
+    const auto saved_enabled = r::enabled.exchange(true);
+    timers::comparison_settings = r::comparison_ui::CaptureSettings;
+    telemetry = {};
+    timer = {.active = true, .idx = 0};
+    segment.comparison = {.stage = stage_index};
+    r::comparison_ui::CaptureSettings(&segment.comparison.identity);
+    segment.comparison.identity.device_session = timers::device_session;
+    const auto plan = r::RequestedStagePlan();
+    const r::FeatureState feature{};
+    auto target = r::PresentTarget{.adaptive_output = output_a, .domain = addon::present_restore_scope::Domain::FINAL_PRESENT,
+        .diagnostic_source_generation = 17, .ordinary_optional_guides = true};
+    const auto make_proof = [&] {
+      r::BindComparisonContext(feature, feature, 0, 3840, 2160, DXGI_FORMAT_R10G10B10A2_UNORM, plan, &target);
+      segment.sequence = ++timers::internal::next_sequence;
+      const auto now = r::SteadyNowNs();
+      timers::Stats sample{.total_us = 16'000, .path = "present", .width = 3840, .height = 2160,
+          .valid = true, .state = timers::SampleState::VALID, .sequence = segment.sequence,
+          .measured_ns = now, .identity = segment.comparison.identity, .recorded_ns = now,
+          .ordinary_present_reset_epoch = segment.ordinary_present_reset_epoch};
+      for (uint32_t pass = 0; pass < group.count; ++pass) {
+        sample.passes[pass] = {.id = group.begin + pass, .width = 3840, .height = 2160, .state = timers::SampleState::VALID};
+      }
+      return sample;
+    };
+    r::NrFeatureSlot reset_slot{};
+    reset_slot.model_reset = true;
+    reset_slot.model_reset_reasons = r::kResetSourceChange;
+    const auto real_guides = make_proof();
+    r::ObserveNrEvaluation(stage_id, nullptr, feature, reset_slot, group.begin, NVSDK_NGX_Result_Success, plan, &target);
+    check(!r::CurrentGpuSample(real_guides, r::SteadyNowNs()),
+          "an accepted guide reset still breaks stable comparative cost evidence");
+    target.diagnostic_source_generation = 0;
+    r::ObserveLocalHistoryReset(stage_id, 0, r::kResetSourceChange, true);
+    r::ObserveNrEvaluation(stage_id, nullptr, feature, reset_slot, group.begin, NVSDK_NGX_Result_Success, plan, &target);
+    const auto select = [&](const timers::Stats& sample, const auto& output, int64_t now) {
+      return r::CurrentSelectedMonitorSample(sample, group, output, now, sample.identity);
+    };
+    check(select(real_guides, output_a, r::SteadyNowNs()), "Optional neutral guides retain a real completed ordinary pass group");
+    check(!select(real_guides, output_b, r::SteadyNowNs()), "retained execution cannot cross outputs");
+    const auto neutral = make_proof();
+    auto incomplete = neutral;
+    incomplete.passes[1].state = timers::SampleState::NOT_EXECUTED;
+    check(!select(incomplete, output_a, r::SteadyNowNs()), "an incomplete group still does not confirm the passes");
+    check(!select(neutral, output_a, neutral.recorded_ns + timers::internal::kSampleAgeNs + 1),
+          "execution still expires at the normal bound");
+    r::ObserveNrEvaluation(stage_id, nullptr, feature, reset_slot, group.begin,
+        NVSDK_NGX_Result_FAIL_UnableToInitializeFeature, plan, &target);
+    check(!select(neutral, output_a, r::SteadyNowNs()), "a real failure invalidates already completed ordinary execution evidence");
+    const auto recovered = make_proof();
+    check(select(recovered, output_a, r::SteadyNowNs()), "the next completed group can recover from a failure");
+    const auto obsolete = make_proof();
+    r::ObserveLocalHistoryReset(stage_id, 0, r::kResetDimensions);
+    check(!select(obsolete, output_a, r::SteadyNowNs()), "actual model geometry recreation invalidates prior execution evidence");
+    const auto before_reset = make_proof();
+    r::history_reset_epoch.store(saved_history + 1);
+    check(!select(before_reset, output_a, r::SteadyNowNs()), "a real output history epoch does not inherit previous work");
+    r::history_reset_epoch.store(saved_history);
+    timers::comparison_settings = saved_settings;
+    r::source_diagnostic_sequence = saved_source_sequence;
+    r::enabled.store(saved_enabled);
+    timers::internal::next_sequence = saved_sequence;
+    segment.sequence = saved_segment_sequence;
+    segment.guide_serial = saved_guide_serial;
+    segment.ordinary_present_reset_epoch = saved_reset_epoch;
+    segment.comparison = saved_comparison;
+    timer = saved_timer;
+    r::comparison_stable_epochs[stage_index] = saved_stable_epoch;
+    r::comparison_stable_after_ns[stage_index] = saved_stable_after;
+    telemetry = saved_telemetry;
+  }
 
   // Independent FG status is not NR acceptance, not a display count, and
   // must not be borrowed by a second output on the same graphics device.

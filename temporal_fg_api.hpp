@@ -17,6 +17,7 @@ inline constexpr GUID FIXED_BUFFER_COUNT_DXGI{0x2a5ab9a3, 0x74df, 0x4570, {0xaf,
 inline constexpr GUID XEFG_APPLICATION_LATENCY_CHAIN_DXGI{0x80c1e745, 0x94b7, 0x45d2, {0x9b, 0xb4, 0xea, 0xc3, 0x64, 0xb3, 0x63, 0x82}};
 inline constexpr GUID XEFG_SELECT_BASE_DXGI{0x35e45ce2, 0xac42, 0x48ce, {0x95, 0xac, 0xf6, 0x2d, 0x01, 0x4a, 0x00, 0xa9}};
 inline constexpr GUID XEFG_SELECT_BASE_WITH_FLAGS_DXGI{0x0d096171, 0xf35e, 0x4042, {0x80, 0x75, 0x03, 0xd2, 0x17, 0xe6, 0xa7, 0x7a}};
+inline constexpr char SUPPORTS_XEFG_HANDOFF_DX11[] = "NexusTemporalSupportsXeFGHandoffDx11";
 using XeFGSelectBaseDx12 = bool (*)(void*) noexcept;
 using XeFGSelectBaseWithFlagsDx12 = bool (*)(void*, UINT) noexcept;
 struct XeFGHandoffDx12 {
@@ -104,7 +105,8 @@ enum class WindowResult : uint32_t { READY,
                                      INVALID_INPUT,
                                      FAILED,
                                      MEDIA_BASE_ONLY,
-                                     HOST_GUI_FAILED };
+                                     HOST_GUI_FAILED,
+                                     EXTERNAL_PENDING };
 
 enum class PacingOwner : uint8_t { UNCONFIRMED, NVIDIA_DRIVER, INTEL_SDK, NEXUS };
 
@@ -231,6 +233,9 @@ using DestroyGeneratorDx12Fn = void (*)(void*) noexcept;
 struct Dx11SourceFrame {
   IDXGISwapChain4* application = nullptr;
   ID3D11Texture2D* application_color = nullptr;
+  // Prepare can read the closed color on the Bridge queue. The frontend has
+  // already queued its producer wait there; readers on other queues wait
+  // on the supplied fence and value themselves.
   ID3D12Resource* shared_color = nullptr;
   D3D12_RESOURCE_STATES shared_state = D3D12_RESOURCE_STATE_COMMON;
   ID3D12Fence* producer_fence = nullptr;

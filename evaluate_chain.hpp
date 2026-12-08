@@ -52,6 +52,17 @@ struct StageSourceState {
   bool resolutions_frozen = false;
   bool render_attempted = false;
   bool render_complete = false;
+  uint64_t render_look_definition = 0;  // Actual upstream edit of this source call.
+  // A single real SR source call can supply a clean mapping with the edited
+  // output. Opaque here: the backend owns the typed resource and recording.
+  struct CleanSrReference {
+    const void* provider = nullptr;
+    const void* recording = nullptr;
+    void* input = nullptr;
+    const void* output = nullptr;
+    uint64_t configuration = 0;
+    uint64_t mapping = 0;
+  } clean_sr;
   bool present_predecessor_attempted = false;
   uint32_t game_wrappers = 0;
   // Mirrors share marks only within one real source call. Streamline may

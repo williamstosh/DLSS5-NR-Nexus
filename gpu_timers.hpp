@@ -30,7 +30,12 @@
 
 #include "brand.h"
 #include "adaptive_resolution.hpp"
+#include "look_accumulation_delivery.hpp"
 #include "output_framerate.hpp"
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "temporal/dev_xefg_stage_timing.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -38,6 +43,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 
 #include <d3d12.h>
@@ -72,7 +78,11 @@ constexpr uint32_t kSlotCommitEnd = kSlotCommitStart + 1;
 constexpr uint32_t kSlotCopyBackEnd = kSlotCommitEnd + 1;
 constexpr uint32_t kSlotServiceStart = kSlotCopyBackEnd + 1;
 constexpr uint32_t kSlotServiceEnd = kSlotServiceStart + 1;
-constexpr uint32_t kSlotCount = kSlotServiceEnd + 1;
+constexpr uint32_t kSlotChainLookStart = kSlotServiceEnd + 1;
+constexpr uint32_t kSlotChainLookEnd = kSlotChainLookStart + 1;
+constexpr uint32_t kSlotChainReferenceStart = kSlotChainLookEnd + 1;
+constexpr uint32_t kSlotChainReferenceEnd = kSlotChainReferenceStart + 1;
+constexpr uint32_t kSlotCount = kSlotChainReferenceEnd + 1;
 
 // 64 slots per segment keeps the readback stride at 512 bytes, the alignment
 // ResolveQueryData requires for its buffer offset.
@@ -128,6 +138,16 @@ inline const char* StateText(SampleState state) {
   return "Not measured";
 }
 
+enum class SpatialLayout : uint8_t { NOT_REQUESTED, CENTER, PATH, GUIDES, RESOURCE, SIZE, RETRY };
+
+struct SpatialWork {
+  SpatialLayout layout = SpatialLayout::NOT_REQUESTED;
+  uint32_t global_width = 0;
+  uint32_t global_height = 0;
+
+  bool operator==(const SpatialWork&) const = default;
+};
+
 struct PassStats {
   uint32_t id = UINT32_MAX;  // Global pass id; timestamp slots are group-local.
   uint32_t model = 0;  // Resolved NGX creation request, not internal network proof.
@@ -143,7 +163,34 @@ struct PassStats {
   bool look_measured = false;
   SampleState state = SampleState::NOT_EXECUTED;
   bool edit_reused = false;
+  SpatialWork spatial;
 };
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct BridgeSource {
+  uint64_t generation = 0;
+  uint64_t sequence = 0;
+  uintptr_t fence = 0;
+  uint64_t value = 0;
+
+  explicit operator bool() const noexcept {
+    return generation != 0 && sequence != 0 && fence != 0 && value != 0;
+  }
+};
+
+struct BridgeClock {
+  uint64_t gpu = 0;
+  uint64_t cpu = 0;
+};
+
+struct AccumulationWork {
+  std::shared_ptr<const look::ColorReceipt> receipt;
+  uint32_t observation_count = 0;
+  uint32_t transport_count = 0;
+  uint32_t pass_mask = 0;
+  bool chain_exit = false;
+};
+#endif
 
 struct Segment {
   uint32_t base = 0;   // first heap slot (== index * kSlotsPerEval)
@@ -168,12 +215,17 @@ struct Segment {
   bool expired = false;
   uint64_t guide_serial = 0;
   uint32_t color_role = 0;  // 0: ordinary chain, 1: FG backbuffer, 2: FG HUDLess.
+  uint64_t ordinary_present_reset_epoch = 0;
   gpu_comparison::Sample comparison;
   uint64_t diagnostic_token = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t benchmark_token = 0;
+  BridgeSource bridge_source;
+  BridgeClock bridge_clock;
+  AccumulationWork look_work;
 #endif
   adaptive_resolution::Frame adaptive;
+  std::shared_ptr<look::ColorReceipt> color_delivery;
   bool adaptive_stable = true;
   bool service_scope = false;
   ID3D12GraphicsCommandList* service_list = nullptr;  // Borrowed only while current.active.
@@ -188,6 +240,13 @@ struct Stats {
   uint32_t encode_us = 0;
   uint32_t resolve_us = 0;
   uint32_t look_us = 0;  // part of resolve_us: the look stage's own span
+  uint32_t chain_look_us = 0;  // Separate output dispatch; included in total_us.
+  bool chain_look_measured = false;
+  uint32_t chain_reference_us = 0;
+  bool chain_reference_measured = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  AccumulationWork look_work;
+#endif
   uint32_t linearize_us = 0;
   uint32_t commit_us = 0;
   uint32_t copies_us = 0;
@@ -206,6 +265,7 @@ struct Stats {
   // an old completed sample merely because stage/model/dimensions are equal.
   gpu_comparison::Identity identity;
   int64_t recorded_ns = 0;
+  uint64_t ordinary_present_reset_epoch = 0;
   uint32_t service_total_us = 0;
   uint32_t staging_us = 0;
   uint32_t writeback_us = 0;
@@ -389,7 +449,9 @@ inline bool Ensure(ID3D12Device* device) {
 }
 
 inline bool DeliveryReady(const Segment& s) {
-  return s.adaptive.delivery == nullptr || *s.adaptive.delivery == adaptive_resolution::DeliveryReceipt::DELIVERED;
+  return (s.adaptive.delivery == nullptr || *s.adaptive.delivery == adaptive_resolution::DeliveryReceipt::DELIVERED)
+      && (s.color_delivery == nullptr
+          || s.color_delivery->verdict.load(std::memory_order_acquire) == look::ColorAcceptance::ACCEPTED);
 }
 
 inline void PublishCompleted(const Stats& sample, uint32_t pass_begin, uint32_t pass_count) {
@@ -455,6 +517,39 @@ inline void Reject(const Segment& s, SampleState state) {
   display_windows[StageIndex(s.path)] = {};
   if (s.sequence >= stats.sequence) stats = target;
 }
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline void TraceBridgeStages(const Segment& s, const Stats& stats, const uint64_t* timestamps,
+                              const void* queue) noexcept {
+  namespace trace = temporal_backend::xefg_stage_timing;
+  std::array<uint64_t, kTimerMaxPasses> begin{}, end{};
+  uint32_t evaluation_mask = 0;
+  for (uint32_t pass = 0; pass < s.pass_count; ++pass) {
+    const auto& work = stats.passes[pass];
+    if (work.state != SampleState::VALID || work.edit_reused) continue;
+    begin[pass] = timestamps[PassEvalStart(pass)];
+    end[pass] = timestamps[PassEvalEnd(pass)];
+    evaluation_mask |= 1u << work.id;
+  }
+  TraceLoggingWrite(
+      trace::Provider(), "Dx11NrBridgeGpuStages", TraceLoggingLevel(5),
+      TraceLoggingUInt64(s.bridge_source.generation, "SourceGeneration"),
+      TraceLoggingUInt64(s.bridge_source.sequence, "SourceSequence"),
+      TraceLoggingUInt64(s.bridge_source.fence, "BridgeFence"),
+      TraceLoggingUInt64(s.bridge_source.value, "BridgeFenceValue"),
+      TraceLoggingUInt64(reinterpret_cast<uintptr_t>(queue), "Queue"),
+      TraceLoggingUInt64(static_cast<uint64_t>(frequency), "GpuFrequency"),
+      TraceLoggingUInt64(s.bridge_clock.cpu, "CpuCalibration"),
+      TraceLoggingUInt64(s.bridge_clock.gpu, "GpuCalibration"),
+      TraceLoggingUInt64(timestamps[kSlotFrameStart], "GpuBegin"),
+      TraceLoggingUInt64(timestamps[kSlotCopyBackEnd], "GpuEnd"),
+      TraceLoggingUInt32(s.pass_begin, "PassBegin"),
+      TraceLoggingUInt32(s.pass_count, "PassCount"),
+      TraceLoggingUInt32(evaluation_mask, "EvaluationMask"),
+      TraceLoggingUInt64Array(begin.data(), s.pass_count, "EvaluateBegin"),
+      TraceLoggingUInt64Array(end.data(), s.pass_count, "EvaluateEnd"));
+}
+#endif
 
 // `log` enables NRGpuTimers' rate-limited lines. Raw diagnostics still see
 // successful GPU execution when the output consumer rejects the result.
@@ -548,6 +643,37 @@ inline bool Publish(const Segment& s, bool log, const void* queue) {
     Reject(s, SampleState::INVALID_TIMESTAMPS);
     return false;
   }
+  const uint64_t chain_slots = (uint64_t{1} << kSlotChainLookStart) | (uint64_t{1} << kSlotChainLookEnd);
+  if ((s.written & chain_slots) != 0) {
+    if (!has_span(kSlotChainLookStart, kSlotChainLookEnd)
+        || q[kSlotChainLookStart] < q[kSlotFrameStart] || q[kSlotChainLookEnd] > q[kSlotCopyBackEnd]) {
+      Reject(s, SampleState::INVALID_TIMESTAMPS);
+      return false;
+    }
+    next.chain_look_us = delta_us(kSlotChainLookStart, kSlotChainLookEnd);
+    next.chain_look_measured = true;
+    if ((s.written >> kSlotCommitEnd & 1) != 0 && q[kSlotChainLookStart] >= q[kSlotCommitEnd]) {
+      next.copies_us -= std::min(next.copies_us, next.chain_look_us);
+    }
+  }
+  const uint64_t reference_slots = (uint64_t{1} << kSlotChainReferenceStart) | (uint64_t{1} << kSlotChainReferenceEnd);
+  if ((s.written & reference_slots) != 0) {
+    if (!has_span(kSlotChainReferenceStart, kSlotChainReferenceEnd)
+        || q[kSlotChainReferenceStart] < q[kSlotFrameStart] || q[kSlotChainReferenceEnd] > q[kSlotCopyBackEnd]) {
+      Reject(s, SampleState::INVALID_TIMESTAMPS);
+      return false;
+    }
+    next.chain_reference_us = delta_us(kSlotChainReferenceStart, kSlotChainReferenceEnd);
+    next.chain_reference_measured = true;
+    const auto linearize_begin = ((s.written >> kSlotCopyInEnd & 1) != 0 ? kSlotCopyInEnd : kSlotFrameStart);
+    if (has_span(linearize_begin, kSlotLinearizeEnd) && q[kSlotChainReferenceStart] >= q[linearize_begin]
+        && q[kSlotChainReferenceEnd] <= q[kSlotLinearizeEnd]) {
+      next.linearize_us -= std::min(next.linearize_us, next.chain_reference_us);
+    }
+  }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  next.look_work = s.look_work;
+#endif
   next.commit_us = delta_us(kSlotCommitStart, kSlotCommitEnd);
   next.own_us = next.total_us - next.eval_us;
   next.width = s.width;
@@ -560,6 +686,7 @@ inline bool Publish(const Segment& s, bool log, const void* queue) {
   next.measured_ns = (s.completed_ns != 0 ? s.completed_ns : NowNs());
   next.identity = s.comparison.identity;
   next.recorded_ns = static_cast<int64_t>(s.comparison.recorded_ns);
+  next.ordinary_present_reset_epoch = s.ordinary_present_reset_epoch;
   next.queue = queue;
   next.samples = 1;
   const bool complete = s.group_edit_reused || (s.pass_count != 0 && s.pass_count <= kTimerMaxPasses
@@ -570,6 +697,9 @@ inline bool Publish(const Segment& s, bool log, const void* queue) {
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (s.benchmark_token != 0 && benchmark_observer != nullptr) benchmark_observer(next, s.benchmark_token);
+  if (complete && s.pass_count <= kTimerMaxPasses && s.bridge_clock.cpu != 0) {
+    TraceBridgeStages(s, next, q, queue);
+  }
 #endif
   if (!DeliveryReady(s)) return false;
   if (complete) {
@@ -630,7 +760,7 @@ inline bool Publish(const Segment& s, bool log, const void* queue) {
     const auto& b = next.passes[pass];
     same_contract = a.id == b.id && a.model == b.model && a.width == b.width && a.height == b.height
         && a.output_width == b.output_width && a.output_height == b.output_height
-        && a.state == b.state && a.look_measured == b.look_measured;
+        && a.state == b.state && a.look_measured == b.look_measured && a.spatial == b.spatial;
   }
   for (uint32_t i = 0; i < window.count && same_contract; ++i) {
     same_contract = next.measured_ns >= window.samples[i].measured_ns
@@ -798,11 +928,16 @@ inline bool Begin(
   s.expired = false;
   s.guide_serial = 0;
   s.color_role = 0;
+  s.ordinary_present_reset_epoch = 0;
   s.passes = {};
   s.comparison = {};
   s.diagnostic_token = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   s.benchmark_token = 0;
+  s.bridge_source = {};
+  s.bridge_clock = {};
+  // The reused query slots must not carry the previous recording's Look receipt.
+  s.look_work = {};
 #endif
   s.adaptive = {};
   s.adaptive_stable = true;
@@ -834,11 +969,11 @@ inline bool Begin(
 }
 
 inline void SetPass(uint32_t pass, uint32_t id, uint32_t model, uint32_t width,
-                    uint32_t height, uint32_t output_width, uint32_t output_height) {
+                    uint32_t height, uint32_t output_width, uint32_t output_height, SpatialWork spatial = {}) {
   if (!internal::current.active || pass >= kTimerMaxPasses) return;
   internal::segments[internal::current.idx].passes[pass] = PassStats{
       .id = id, .model = model, .width = width, .height = height,
-      .output_width = output_width, .output_height = output_height};
+      .output_width = output_width, .output_height = output_height, .spatial = spatial};
 }
 
 inline void Mark(ID3D12GraphicsCommandList* command_list, uint32_t slot) {
@@ -862,6 +997,22 @@ inline void MarkEditReuse(ID3D12GraphicsCommandList* command_list, uint32_t pass
 
 // The finished-color anchor bypasses every layer. Only the frame-level
 // timestamps apply to this recording.
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline void MarkAccumulation(const look::AccumulationCandidate& candidate, uint32_t first, uint32_t count,
+                             bool chain_exit, const std::shared_ptr<const look::ColorReceipt>& receipt) {
+  if (!internal::current.active || count == 0 || first >= kTimerMaxPasses || count > kTimerMaxPasses - first) return;
+  auto& work = internal::segments[internal::current.idx].look_work;
+  work.receipt = receipt;
+  work.chain_exit |= chain_exit;
+  work.pass_mask |= ((1u << count) - 1u) << first;
+  if (candidate.operation == look::AccumulationOperation::OBSERVE) {
+    ++work.observation_count;
+  } else if (candidate.read_prior) {
+    ++work.transport_count;
+  }
+}
+#endif
+
 inline void MarkGroupEditReuse(ID3D12GraphicsCommandList* command_list) {
   if (internal::current.active) {
     internal::segments[internal::current.idx].group_edit_reused = true;
@@ -1012,7 +1163,9 @@ inline void Poll(bool exact_proofs, bool log) {
         if (s.completed_ns == 0) s.completed_ns = NowNs();
         // Keep the existing segment and exact proof until the consumer
         // answers. Other segments continue through this poll independently.
-        if (s.adaptive.delivery != nullptr && *s.adaptive.delivery == adaptive_resolution::DeliveryReceipt::PENDING) {
+        if ((s.adaptive.delivery != nullptr && *s.adaptive.delivery == adaptive_resolution::DeliveryReceipt::PENDING)
+            || (s.color_delivery != nullptr
+                && s.color_delivery->verdict.load(std::memory_order_acquire) == look::ColorAcceptance::PENDING)) {
           continue;
         }
       }
@@ -1035,7 +1188,11 @@ inline void Poll(bool exact_proofs, bool log) {
           Stats next{.width = s.width, .height = s.height, .valid = true, .group_edit_reused = s.group_edit_reused, .passes = s.passes,
                      .state = SampleState::VALID, .sequence = s.sequence, .measured_ns = s.completed_ns,
                      .identity = s.comparison.identity,
-                     .recorded_ns = static_cast<int64_t>(s.comparison.recorded_ns)};
+                     .recorded_ns = static_cast<int64_t>(s.comparison.recorded_ns),
+                     .ordinary_present_reset_epoch = s.ordinary_present_reset_epoch};
+#if defined(NR_NEXUS_DEV_CONTROL)
+          next.look_work = s.look_work;
+#endif
           std::memcpy(next.path, s.path, sizeof(next.path));
           for (uint32_t pass = 0; pass < s.pass_count; ++pass) {
             next.passes[pass].state = SampleState::VALID;
@@ -1062,6 +1219,12 @@ inline void Poll(bool exact_proofs, bool log) {
             if (SUCCEEDED(queue->GetTimestampFrequency(&rate)) && rate != 0) {
               internal::frequency = static_cast<double>(rate);
               measured_queue = queue;
+#if defined(NR_NEXUS_DEV_CONTROL)
+              if (log && s.bridge_source && temporal_backend::xefg_stage_timing::Enabled()
+                  && FAILED(queue->GetClockCalibration(&s.bridge_clock.gpu, &s.bridge_clock.cpu))) {
+                s.bridge_clock = {};
+              }
+#endif
             }
             break;
           }
