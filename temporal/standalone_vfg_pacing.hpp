@@ -9,8 +9,17 @@ namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 
 using Clock = std::chrono::steady_clock;
 
+enum class PresentFeedback { UNKNOWN, QUEUED, DISPLAYED };
+
+constexpr PresentFeedback ReadPresentFeedback(uint32_t ordinal, uint32_t present_count, uint32_t present_refresh) noexcept {
+  if (ordinal == 0 || present_count == 0 || present_refresh == 0) return PresentFeedback::UNKNOWN;
+  const uint32_t behind = ordinal - present_count;
+  if (behind == 0) return PresentFeedback::DISPLAYED;
+  return (behind < (1u << 31) ? PresentFeedback::QUEUED : PresentFeedback::UNKNOWN);
+}
+
 constexpr bool MatchesDisplayedPresent(uint32_t ordinal, uint32_t present_count, uint32_t present_refresh) noexcept {
-  return ordinal != 0 && present_count == ordinal && present_refresh != 0;
+  return ReadPresentFeedback(ordinal, present_count, present_refresh) == PresentFeedback::DISPLAYED;
 }
 
 constexpr bool MatchesPresentRefresh(uint32_t ordinal, uint32_t present_count,

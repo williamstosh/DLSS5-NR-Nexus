@@ -197,6 +197,7 @@ class VfgTimingTests(unittest.TestCase):
                          LastWaitPhase=3, LastPhaseWaitWakeQpc=154,
                          BasePreparedQpc=156, BaseTargetFromArrivalUs=57000, BasePacingWaitUs=1000,
                          PreviousPhaseReportedQpc=157, PreviousPhaseReportedOrdinal=24, BaseFeedbackProbes=1,
+                         DeferredForPredecessorMask=8, SkippedForPredecessorMask=8,
                          InputFence=90, InputFenceValue=11, InputFenceCompletedAtClose=12, ReadyPhaseMaskAtClose=6,
                          ConsideredPhaseMask=14, SubmittedPhaseMaskAtClose=6, RemainingPhaseMaskAtClose=8,
                          PhaseCloseReason=4, PhaseDeadlineFromArrivalUs=54000, PhaseTargetFromArrivalUs=48000,
@@ -236,6 +237,7 @@ class VfgTimingTests(unittest.TestCase):
                           after["base_pacing_wait_us"], after["previous_phase_reported_qpc"]), (156, 57000, 1000, 157))
         self.assertEqual((after["previous_phase_reported_ordinal"], after["base_feedback_probes"],
                           dropped["phase_feedback_ordinal"]), (24, 1, 23))
+        self.assertEqual((after["deferred_for_predecessor_mask"], after["skipped_for_predecessor_mask"]), (8, 8))
         self.assertTrue(after["worker_finished_at_close"])
         self.assertIsNone(before["busy_phase_mask"])
 

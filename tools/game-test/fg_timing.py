@@ -481,6 +481,8 @@ def reduce_vfg_timeline(trace, displays=None):
                       previous_phase_reported_ordinal=get("PreviousPhaseReportedOrdinal") or None,
                       base_feedback_probes=get("BaseFeedbackProbes") if phase == 0 else None,
                       phase_feedback_ordinal=get("PhaseFeedbackOrdinal") or None,
+                      deferred_for_predecessor_mask=get("DeferredForPredecessorMask") if phase == 0 else None,
+                      skipped_for_predecessor_mask=get("SkippedForPredecessorMask") if phase == 0 else None,
                       input_cpu_observed_at_close_qpc=get("InputReadyAtCloseQpc") or None,
                       input_fence_value=fence_value,
                       input_fence_completed_at_close=completed if phase_close and fence_value else None,

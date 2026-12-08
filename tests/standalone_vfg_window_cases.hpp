@@ -56,6 +56,11 @@ inline void RunGamePacing() {
   Check(vfg::MatchesDisplayedPresent(7, 7, 42) && !vfg::MatchesDisplayedPresent(7, 6, 42)
             && !vfg::MatchesDisplayedPresent(7, 7, 0),
         "VFG confirms display from the exact predecessor ordinal and a real refresh");
+  Check(vfg::ReadPresentFeedback(7, 6, 42) == vfg::PresentFeedback::QUEUED
+            && vfg::ReadPresentFeedback(2, UINT32_MAX, 42) == vfg::PresentFeedback::QUEUED
+            && vfg::ReadPresentFeedback(7, 8, 42) == vfg::PresentFeedback::UNKNOWN
+            && vfg::ReadPresentFeedback(7, 6, 0) == vfg::PresentFeedback::UNKNOWN,
+        "VFG distinguishes a reported queued predecessor from missing feedback and preserves ordinal wrap");
 
   constexpr vfg::Clock::time_point arrival{1s};
   Check(!vfg::InPhysicalPresentInterval(arrival + 30ms, arrival + 38ms, arrival + 39ms)

@@ -280,7 +280,7 @@ class Window {
 #if defined(NR_NEXUS_DEV_CONTROL)
     uint64_t arrival_qpc = 0, base_prepared_qpc = 0, previous_phase_reported_qpc = 0;
     uint32_t previous_phase_reported_ordinal = 0, base_feedback_probes = 0;
-    uint32_t phase_feedback_ordinal = 0;
+    uint32_t phase_feedback_ordinal = 0, deferred_for_predecessor = 0, skipped_for_predecessor = 0;
     int64_t phase_deadline_us = 0, phase_target_us = 0, base_target_us = 0, base_wait_us = 0;
     uint32_t considered_phases = 0, remaining_at_close = 0;
     InterpolationEnd end_reason = InterpolationEnd::NONE;
@@ -293,8 +293,8 @@ class Window {
   void CloseInterpolation(Pending& pending, InterpolationEnd reason) noexcept;
   void WaitForTarget(Clock::time_point target) const noexcept;
   Clock::time_point PhysicalScanTime(uint32_t ordinal, Clock::time_point submit_begin) const noexcept;
-  bool WaitForDisplayedPresent(Clock::time_point from, Clock::time_point until,
-                               uint32_t* observed_ordinal = nullptr, uint32_t* probes = nullptr) const noexcept;
+  PresentFeedback ObservePredecessor(Clock::time_point from, Clock::time_point until,
+                                     uint32_t* observed_ordinal = nullptr, uint32_t* probes = nullptr) const noexcept;
   Recording* StartRecording(bool nonblocking, HRESULT* result) noexcept;
   HRESULT SubmitRecording(Recording* recording, Clock::time_point target = {}, Clock::time_point deadline = {}) noexcept;
   HRESULT SealRecording() noexcept;
@@ -878,24 +878,32 @@ inline Clock::time_point Window::PhysicalScanTime(
   return scanned;
 }
 
-inline bool Window::WaitForDisplayedPresent(Clock::time_point from, Clock::time_point until,
-                                             uint32_t* observed_ordinal, uint32_t* probes) const noexcept {
+inline PresentFeedback Window::ObservePredecessor(Clock::time_point from, Clock::time_point until,
+                                                  uint32_t* observed_ordinal, uint32_t* probes) const noexcept {
   UINT ordinal = 0;
-  if (from >= until || Clock::now() >= until || chain_->GetLastPresentCount(&ordinal) != S_OK || ordinal == 0) return false;
+  if (from >= until || Clock::now() >= until || chain_->GetLastPresentCount(&ordinal) != S_OK || ordinal == 0) {
+    return PresentFeedback::UNKNOWN;
+  }
   // The present ID is display feedback. The refresh time can precede an
   // unsynchronized Present, so it cannot timestamp this observation.
   const std::array observation_times{from, from + (until - from) / 2};
+  auto feedback = PresentFeedback::UNKNOWN;
   for (auto when : observation_times) {
     WaitForTarget(when);
     if (Clock::now() >= until) break;
     DXGI_FRAME_STATISTICS stats{};
     const auto result = chain_->GetFrameStatistics(&stats);
     if (probes != nullptr) ++(*probes);
-    if (result != S_OK || !MatchesDisplayedPresent(ordinal, stats.PresentCount, stats.PresentRefreshCount)) continue;
-    if (observed_ordinal != nullptr) *observed_ordinal = ordinal;
-    return true;
+    if (result != S_OK) continue;
+    const auto observed = ReadPresentFeedback(ordinal, stats.PresentCount, stats.PresentRefreshCount);
+    if (observed == PresentFeedback::UNKNOWN) continue;
+    feedback = observed;
+    if (feedback == PresentFeedback::DISPLAYED) {
+      if (observed_ordinal != nullptr) *observed_ordinal = ordinal;
+      break;
+    }
   }
-  return false;
+  return feedback;
 }
 
 inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt) {
@@ -1161,6 +1169,8 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingUInt32(!generated ? pending.previous_phase_reported_ordinal : 0, "PreviousPhaseReportedOrdinal"),
         TraceLoggingUInt32(!generated ? pending.base_feedback_probes : 0, "BaseFeedbackProbes"),
         TraceLoggingUInt32(generated ? pending.phase_feedback_ordinal : 0, "PhaseFeedbackOrdinal"),
+        TraceLoggingUInt32(!generated ? pending.deferred_for_predecessor : 0, "DeferredForPredecessorMask"),
+        TraceLoggingUInt32(!generated ? pending.skipped_for_predecessor : 0, "SkippedForPredecessorMask"),
         TraceLoggingUInt64(batch != nullptr ? reinterpret_cast<uintptr_t>(pending.images->input_ready.Get()) : 0, "InputFence"),
         TraceLoggingUInt64(!generated && batch != nullptr ? batch->input_ready_at_close_qpc : 0, "InputReadyAtCloseQpc"),
         TraceLoggingUInt64(batch != nullptr ? batch->input_value : 0, "InputFenceValue"),
@@ -1312,8 +1322,30 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       if (nonblocking && Clock::now() < earliest) break;
       if (Clock::now() >= ready_deadline) continue;
       [[maybe_unused]] uint32_t confirmed_phase = 0;
-      if (can_consult_previous && WaitForDisplayedPresent(probe_time, std::min(earliest, deadline), &confirmed_phase)) {
-        earliest = Clock::now();
+      if (can_consult_previous) {
+        const auto feedback = ObservePredecessor(probe_time, std::min(earliest, deadline), &confirmed_phase);
+        if (feedback == PresentFeedback::DISPLAYED) {
+          earliest = Clock::now();
+        } else if (feedback == PresentFeedback::QUEUED) {
+          // Sync-zero DXGI may accept another image while the previous one
+          // is still queued. Give the predecessor the remaining opportunity
+          // before placing another I behind it or handing off B.
+          const auto began = Clock::now();
+          const auto observed = ObservePredecessor(earliest, deadline, &confirmed_phase);
+          const auto after = Clock::now();
+#if defined(NR_NEXUS_DEV_CONTROL)
+          if (tracing) pending.deferred_for_predecessor |= 1u << phase;
+#endif
+          if (observed != PresentFeedback::DISPLAYED || after >= deadline) {
+            pending.source.late_pacing_time += pacing.UnusedLatePhaseWait(
+                began, after, batch.observed_input_ready.load(std::memory_order_acquire));
+#if defined(NR_NEXUS_DEV_CONTROL)
+            if (tracing) pending.skipped_for_predecessor |= 1u << phase;
+#endif
+            continue;
+          }
+          earliest = after;
+        }
       }
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (tracing) {
@@ -1395,7 +1427,7 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
       const auto probe_time = game_pacing->BaseFeedbackTime(pending.last_generated);
       uint32_t observed = 0;
       uint32_t probes = 0;
-      if (WaitForDisplayedPresent(probe_time, base_target, &observed, &probes)) {
+      if (ObservePredecessor(probe_time, base_target, &observed, &probes) == PresentFeedback::DISPLAYED) {
         base_target = std::min(base_target, Clock::now());
 #if defined(NR_NEXUS_DEV_CONTROL)
         if (xefg_stage_timing::Enabled()) {
