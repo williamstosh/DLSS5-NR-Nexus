@@ -379,7 +379,16 @@ Every frame remains the default. When a usable Render/Upscaled or Pre-FG entry e
 
 Scale applies to width and height; 50% is about one quarter of the pixels. Render uses the available render region, Upscaled the DLSS output region and Present the presented frame. Follow input disables the slider while retaining its value. Read current actual size in settings and history in Diagnostics.
 
-**Foveated NR** is an optional setting in development builds after v0.9.2 and is off by default. It keeps more detail near the center and reduces work and detail toward the edges. **Center area size** adjusts the central region independently of the working resolution. At **100%**, it uses the default width and height. Increasing it preserves detail over a larger area and costs more NR GPU time. Select Classic upsampling. It uses native motion and depth on eligible paths and can be combined with fixed or adaptive resolution on DX12 and the DX11 bridge. After SR on DX12 and the DX11 bridge is eligible for one SDR pass or two consecutive SDR passes at the same working resolution. Compatible HDR uses one pass with Display and Feed v1. DX12 covers relative linear FP16, scRGB and HDR10 (PQ); choose Display explicitly for scRGB or HDR10. Vulkan After SR uses one compatible SDR pass. Direct DX12 frame-generation inputs use one compatible SDR pass; external XeFG also supports a single HDR10 backbuffer with native guides, Display and Feed v1. Other configurations use the regular layout. F11 detail shows the completed layout beside its actual model size.
+**Foveated NR** is optional in development builds after v0.9.2 and off by default. Enable it to preserve more detail in a chosen area and reduce NR work toward the edges. The spatial controls are separate from working resolution.
+
+- **Center position X / Y** moves the high-detail area. The default position is **56%** from the left and **43%** from the top.
+- **Center area size** uses the default width and height at **100%**. Making it larger preserves detail over more of the image and increases NR GPU time.
+- **Transition width** controls how gradually sampling density drops toward the edges. It defaults to **11%** of each image dimension.
+- **Peripheral sampling density** adjusts the outside area separately. **100%** keeps the default density. Lower values trade edge detail for less NR GPU work.
+
+The available ranges for position, size and transition width adjust to keep the layout inside the image. Changing one leaves the other values in place. **Restore default spatial layout** resets all layout values and leaves Foveated NR enabled.
+
+Select Classic upsampling. It uses native motion and depth on eligible paths and can be combined with fixed or adaptive resolution on DX12 and the DX11 bridge. After SR on DX12 and the DX11 bridge is eligible for one SDR pass or two consecutive SDR passes at the same working resolution. Compatible HDR uses one pass with Display and Feed v1. DX12 covers relative linear FP16, scRGB and HDR10 (PQ); choose Display explicitly for scRGB or HDR10. Vulkan After SR uses one compatible SDR pass. Direct DX12 frame-generation inputs use one compatible SDR pass; external XeFG also supports a single HDR10 backbuffer with native guides, Display and Feed v1. Other configurations use the regular layout. F11 detail shows the completed layout beside its actual model size.
 
 Game testing verified Foveated NR at a fixed 67% scale in The Witcher 3 (DX12) and Stray (DX11 bridge) with one relative-linear FP16 After SR pass. The Witcher 3's native DLSS-G consumed the edited HDR10 scene at full output resolution after NR's After SR pass. A separate run verified a single HDR10 backbuffer feeding external XeFG at 4×. Same-resolution SDR two-pass passed offline software checks. The real AMD FSR SDK also received the full edited SDR base frames in a separate off-screen test. Vulkan SDR After SR passed an off-screen GPU test with the NVIDIA NR runtime. Human review of motion and HDR appearance is still pending.
 
@@ -1055,7 +1064,16 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 比例作用于宽高，50% 约四分之一像素。Render 基准为可用渲染区域，Upscaled 为 DLSS 输出区域，Present 为呈现帧。跟随输入时禁用比例滑条，保留其保存值。设置区显示已确认的实际尺寸，历史在诊断页。
 
-**中心画质优先**见于 v0.9.2 之后的开发版，默认关闭。开启后优先保留画面中央细节，减少外围细节和处理开销。「中心区域大小」单独调整中央区域，工作分辨率仍控制整体比例。默认 100% 对应默认宽高，调大可在更广的区域保留细节，也会增加 NR 的 GPU 耗时。上采样选「经典」。兼容路径需要原生运动和深度。DX12 和 DX11 桥接可同时使用固定或自适应分辨率。DX12 和 DX11 桥接的超分后路径适用于 SDR 单 Pass，或相同工作分辨率的连续双 Pass。兼容的 HDR 路径使用单 Pass、「显示」色彩处理和 Feed v1。DX12 覆盖相对线性 FP16、scRGB 和 HDR10（PQ），scRGB 或 HDR10 请明确选择「显示」。Vulkan 超分后使用兼容的 SDR 单 Pass。DX12 直接在补帧输入接入时使用兼容的 SDR 单 Pass；外部 XeFG 也可用单张 HDR10 底帧，需要原生引导、「显示」色彩处理与 Feed v1。其他配置沿用常规布局。F11 详细视图可看到已完成帧的布局和实际送模尺寸。
+**中心画质优先**见于 v0.9.2 之后的开发版，默认关闭。开启后可在画面中指定一个区域保留更多细节，减少外围的 NR 处理开销。空间布局与工作分辨率分开调整。
+
+- **中心横向位置／中心纵向位置**移动高细节区域。横向默认距画面左边缘 **56%**，纵向默认距上边缘 **43%**。
+- **中心区域大小**在 **100%** 时使用默认宽高。调大可在更广的区域保留细节，也会增加 NR 的 GPU 耗时。
+- **过渡宽度**控制采样密度向外围降低的快慢，默认占画面各轴尺寸的 **11%**。
+- **外围采样密度**单独调整外围区域。**100%** 为默认密度，调低会减少边缘细节和 NR 的 GPU 开销。
+
+位置、大小和过渡宽度的可调范围随当前布局变化，使布局保持在画面内。调整一项时，其余值不变。选择**恢复默认空间布局**可还原所有布局参数，功能继续开启。
+
+上采样选「经典」。兼容路径需要原生运动和深度。DX12 和 DX11 桥接可同时使用固定或自适应分辨率。DX12 和 DX11 桥接的超分后路径适用于 SDR 单 Pass，或相同工作分辨率的连续双 Pass。兼容的 HDR 路径使用单 Pass、「显示」色彩处理和 Feed v1。DX12 覆盖相对线性 FP16、scRGB 和 HDR10（PQ），scRGB 或 HDR10 请明确选择「显示」。Vulkan 超分后使用兼容的 SDR 单 Pass。DX12 直接在补帧输入接入时使用兼容的 SDR 单 Pass；外部 XeFG 也可用单张 HDR10 底帧，需要原生引导、「显示」色彩处理与 Feed v1。其他配置沿用常规布局。F11 详细视图可看到已完成帧的布局和实际送模尺寸。
 
 《巫师 3》（DX12）和《Stray》（DX11 桥接）均已实机验证在固定 67% 工作分辨率下开启「中心画质优先」，使用相对线性 FP16 的超分后单 Pass。《巫师 3》的原生 DLSS-G 已实际读取超分后 NR 编辑的完整尺寸 HDR10 场景色。另一轮实机验证了外部 XeFG 在 4× 下使用空间编辑的 HDR10 单底帧。同工作分辨率的 SDR 双 Pass 通过了离线软件验证。另一次离屏测试中，真正的 AMD FSR SDK 收到了完整的 SDR 空间编辑底帧。Vulkan SDR 超分后已使用 NVIDIA NR 运行库通过显卡离屏验证。动态画面和 HDR 观感还需人工对照。
 

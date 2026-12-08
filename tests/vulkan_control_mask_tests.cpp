@@ -1612,12 +1612,14 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         }
       };
       namespace spatial_layout = renodx::addons::dlss5::foveated_nr;
-      constexpr uint32_t CENTER_SIZE = 150u;
-      addon::nr_foveated_center_size = CENTER_SIZE;
-      const auto compact = addon::FoveatedWorkSize({width, height}, spatial_layout::MakeCenterAxes(CENTER_SIZE));
-      const auto stock = addon::FoveatedWorkSize({width, height}, spatial_layout::MakeCenterAxes());
-      Check(compact.width > stock.width && compact.height > stock.height && compact.width < width && compact.height < height,
-            "the production Vulkan probe distinguishes a larger center from stock and ordinary sizes");
+      addon::kSetFoveatedCenterX.Commit(32.f);
+      addon::kSetFoveatedCenterY.Commit(62.f);
+      addon::kSetFoveatedTransitionWidth.Commit(8.f);
+      addon::kSetFoveatedOuterDensity.Commit(145.f);
+      const spatial_layout::LayoutSettings expected{.center_x = 32u, .center_y = 62u, .transition = 8u, .outer_density = 145u};
+      const auto compact = addon::FoveatedWorkSize({width, height}, spatial_layout::MakeCenterAxes(expected));
+      Check(addon::ReadFoveatedLayout() == expected && compact.width == 13u && compact.height == 13u,
+            "the production Vulkan probe uses the confirmed offset, transition and peripheral density");
       const auto verify = [&](bool spatial, int reset) {
         Check(mock.evaluates.size() == 1 && mock.evaluates[0].reset == reset, "Vulkan model evaluated with expected reset");
         const auto& recorded = mock.spatial;

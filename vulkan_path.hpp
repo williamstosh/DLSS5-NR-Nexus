@@ -301,7 +301,7 @@ struct Feature {
     temporal_guides::Rect region;
     std::array<float, 2> jitter;
     std::shared_ptr<GuideSubmitProof> submission;
-    uint32_t center_size;
+    foveated_nr::LayoutSettings layout;
   };
   std::optional<SpatialObservation> spatial_previous;
   std::vector<RetiredNrHandle> retired_nr;
@@ -2953,8 +2953,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   const bool spatial_requested = nr_foveated_enabled.load(std::memory_order_relaxed) && !input.vulkan_present_route;
   const auto jitter = (spatial_requested ? read_jitter() : std::nullopt);
   const temporal_guides::Rect spatial_region{output_x, output_y, width, height};
-  const uint32_t spatial_center_size = nr_foveated_center_size.load(std::memory_order_relaxed);
-  const auto spatial_work_axes = (spatial_requested ? foveated_nr::MakeCenterAxes(spatial_center_size)
+  const auto spatial_settings = (spatial_requested ? ReadFoveatedLayout() : foveated_nr::kDefaultLayout);
+  const auto spatial_work_axes = (spatial_requested ? foveated_nr::MakeCenterAxes(spatial_settings)
                                                     : std::array<foveated_nr::FoveatedAxis, 2>{});
   const auto compact = (spatial_requested ? FoveatedWorkSize({width, height}, spatial_work_axes)
                                           : adaptive_resolution::Sizes::value_type{});
@@ -2995,7 +2995,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     }
     if (spatial_queue != VK_NULL_HANDLE) {
       const auto& previous = feature.spatial_previous;
-      spatial_history_ready = previous && previous->region == spatial_region && previous->center_size == spatial_center_size
+      spatial_history_ready = previous && previous->region == spatial_region && previous->layout == spatial_settings
           && previous->sequence + 1 == feature.ngx.sr_sequence && previous->submission->expected == spatial_queue
           && previous->submission->latest.load(std::memory_order_acquire) != 0;
       spatial_mapping = look::MapAccumulationMotion({
@@ -4435,7 +4435,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       feature.ngx.spatial_retry.reset();
     }
     feature.spatial_previous = Feature::SpatialObservation{
-        .sequence = feature.ngx.sr_sequence, .region = spatial_region, .jitter = *jitter, .submission = workset->spatial_use, .center_size = spatial_center_size};
+        .sequence = feature.ngx.sr_sequence, .region = spatial_region, .jitter = *jitter, .submission = workset->spatial_use, .layout = spatial_settings};
   }
   if (evaluated_model != nullptr) {
     *evaluated_model = (recorded_passes != 0);

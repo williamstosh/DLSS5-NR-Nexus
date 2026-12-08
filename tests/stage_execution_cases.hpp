@@ -360,18 +360,18 @@ int RunFoveatedStage(FoveatedTestColor color = FoveatedTestColor::SDR) {
       constants_observer = std::make_unique<ConstantsObserver>(gpu);
     }
     enum class Phase : uint32_t {
-      UNIFORM, SPATIAL, SAME_GRID_AREA, LARGER_AREA, STOCK_AREA,
+      UNIFORM, SPATIAL, SAME_GRID_POSITION, CUSTOM_LAYOUT, STOCK_AREA,
       LIFT, PEDESTAL, RESTORE, CREATE_REFUSAL, FEED_V2, ABS_AUTO_BASE, ABS_AUTO,
     };
     std::array<bool, static_cast<size_t>(Phase::ABS_AUTO) + 1u> published_history{};
     std::vector<uint8_t> absolute_auto_reference;
     uint16_t lowest_unrestored_dark = UINT16_MAX;
     uint16_t highest_restored_dark = 0u;
-    for (const auto phase : {Phase::UNIFORM, Phase::SPATIAL, Phase::SAME_GRID_AREA, Phase::LARGER_AREA,
+    for (const auto phase : {Phase::UNIFORM, Phase::SPATIAL, Phase::SAME_GRID_POSITION, Phase::CUSTOM_LAYOUT,
              Phase::STOCK_AREA, Phase::LIFT, Phase::PEDESTAL, Phase::RESTORE, Phase::CREATE_REFUSAL,
              Phase::FEED_V2, Phase::ABS_AUTO_BASE, Phase::ABS_AUTO}) {
-      const bool area_change = phase == Phase::SAME_GRID_AREA || phase == Phase::LARGER_AREA || phase == Phase::STOCK_AREA;
-      if (hdr && area_change) continue;
+      const bool layout_change = phase == Phase::SAME_GRID_POSITION || phase == Phase::CUSTOM_LAYOUT || phase == Phase::STOCK_AREA;
+      if (hdr && layout_change) continue;
       const bool compare_dark = phase == Phase::LIFT || phase == Phase::PEDESTAL;
       const bool force_pedestal = phase == Phase::PEDESTAL;
       const bool refusing_feed = phase == Phase::FEED_V2;
@@ -392,16 +392,28 @@ int RunFoveatedStage(FoveatedTestColor color = FoveatedTestColor::SDR) {
       refused_spatial_create_width = (refusing_create ? compact.width : 0u);
       refused_spatial_create_height = (refusing_create ? compact.height : 0u);
       native::nr_foveated_enabled.store(requested_spatial);
-      if (area_change) {
-        const float area = (phase == Phase::SAME_GRID_AREA ? 101.f : phase == Phase::LARGER_AREA ? 150.f : 100.f);
+      if (layout_change) {
         const auto old_configuration = native::configuration_generation.load();
-        native::kSetFoveatedCenterSize.Commit(area);
-        Check(native::nr_foveated_center_size.load() == static_cast<uint32_t>(area)
-                  && native::configuration_generation.load() == old_configuration + 1u,
-              "an accepted center-area commit advances the render configuration exactly once");
+        auto expected = addon::foveated_nr::kDefaultLayout;
+        const bool custom = phase == Phase::CUSTOM_LAYOUT;
+        if (phase == Phase::SAME_GRID_POSITION) {
+          native::kSetFoveatedCenterX.Commit(66.f);
+          expected.center_x = 66u;
+        } else if (custom) {
+          native::kSetFoveatedCenterY.Commit(31.f);
+          native::kSetFoveatedTransitionWidth.Commit(7.f);
+          native::kSetFoveatedOuterDensity.Commit(155.f);
+          native::kSetFoveatedCenterSize.Commit(120.f);
+          expected = {.center_x = 66u, .center_y = 31u, .center_size = 120u, .transition = 7u, .outer_density = 155u};
+        } else {
+          native::ResetSettings({native::kFoveatedLayoutSettings});
+        }
+        Check(native::ReadFoveatedLayout() == expected && native::nr_foveated_enabled.load()
+                  && native::configuration_generation.load() == old_configuration + (custom ? 4u : 1u),
+              "position-only and complete-layout changes advance the render configuration once per committed action");
       }
-      const uint32_t w = (phase == Phase::LARGER_AREA ? 50u : spatial ? compact.width : GLOBAL_W);
-      const uint32_t h = (phase == Phase::LARGER_AREA ? 32u : spatial ? compact.height : GLOBAL_H);
+      const uint32_t w = (phase == Phase::CUSTOM_LAYOUT ? 55u : spatial ? compact.width : GLOBAL_W);
+      const uint32_t h = (phase == Phase::CUSTOM_LAYOUT ? 38u : spatial ? compact.height : GLOBAL_H);
       bool observed = false, reset = false, accumulated = false;
       uint32_t steady = 0;
       for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 18 && steady < 2; ++attempt) {
@@ -584,8 +596,8 @@ int RunFoveatedStage(FoveatedTestColor color = FoveatedTestColor::SDR) {
     Check(published(Phase::UNIFORM), "ordinary layout publishes matching default optical-flow history");
     Check(published(Phase::SPATIAL), "the default temporal stage uses the compact guide and publishes compact history");
     if (!hdr) {
-      Check(published(Phase::SAME_GRID_AREA) && published(Phase::LARGER_AREA) && published(Phase::STOCK_AREA),
-            "a new center area publishes fresh temporal history even if rounding leaves the work grid unchanged");
+      Check(published(Phase::SAME_GRID_POSITION) && published(Phase::CUSTOM_LAYOUT) && published(Phase::STOCK_AREA),
+            "a different position resets and publishes fresh temporal history even at an unchanged work grid");
     }
     if (absolute_v6) {
       Check(published(Phase::ABS_AUTO_BASE) && published(Phase::ABS_AUTO) && published(Phase::FEED_V2),

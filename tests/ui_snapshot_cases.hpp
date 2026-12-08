@@ -959,7 +959,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(runtime::pass_stage[0].load() == (same_stage_resolution ? 0u : 2u) && runtime::pass_preset[0].load() == 2,
             "resolution editor preserves Stage and Model selection");
     }
-    ImGuiID center_area_slider_id = 0;
+    std::array<ImGuiID, 5> spatial_slider_ids{};
     if (scenario.action == "adaptive-resolution") {
       check(items.contains(find("##adaptive_minimum").id), "adaptive minimum control is drawn when enabled");
       check(runtime::nr_adaptive_target_fps.load() == 120.f && runtime::nr_adaptive_min_scale.load() == .67f,
@@ -990,42 +990,58 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(runtime::nr_foveated_enabled.load() && persisted_foveated && profile::Snapshot() == original
                 && runtime::look_upsample.load() == original_upsample,
             "enabling foveated NR preserves upsampling, global resolution and adaptive profile");
-      const auto center_scope = ImHashStr(runtime::kSetFoveatedCenterSize.key, 0, table_scope);
-      center_area_slider_id = ImHashStr("##value", 0, center_scope);
-      const auto center_slider = center_area_slider_id;
-      check(items.contains(center_slider), "the enabled foveated layout exposes its center-area slider");
-      for (int attempt = 0; attempt < 4; ++attempt) {
-        const auto& slider = items.at(center_slider);
-        const float y = slider.rect.GetCenter().y;
-        if (y >= foveated_window->InnerClipRect.Min.y + 1.f && y < foveated_window->InnerClipRect.Max.y - 1.f) break;
-        ImGui::SetScrollY(slider.window, slider.window->Scroll.y + y - foveated_window->InnerClipRect.GetCenter().y);
-        frame();
-        frame();
+      for (size_t index = 0; index < std::size(runtime::kFoveatedLayoutSettings); ++index) {
+        const auto* setting = runtime::kFoveatedLayoutSettings[index];
+        spatial_slider_ids[index] = ImHashStr("##value", 0, ImHashStr(setting->key, 0, table_scope));
+        check(items.contains(spatial_slider_ids[index]), "all spatial controls are drawn under the same production switch");
       }
-      const auto track = items.at(center_slider).rect;
-      const auto old_area = runtime::nr_foveated_center_size.load();
+      const auto drag_layout = [&](const runtime::Setting& setting, bool toward_high) {
+        const auto slider_id = ImHashStr("##value", 0, ImHashStr(setting.key, 0, table_scope));
+        for (int attempt = 0; attempt < 4; ++attempt) {
+          const auto& slider = items.at(slider_id);
+          const float y = slider.rect.GetCenter().y;
+          if (y >= foveated_window->InnerClipRect.Min.y + 1.f && y < foveated_window->InnerClipRect.Max.y - 1.f) break;
+          ImGui::SetScrollY(slider.window, slider.window->Scroll.y + y - foveated_window->InnerClipRect.GetCenter().y);
+          frame();
+          frame();
+        }
+        const auto track = items.at(slider_id).rect;
+        auto expected = runtime::ReadFoveatedLayout();
+        const auto old_value = expected.*setting.spatial_field;
+        const auto old_config = runtime::configuration_generation.load();
+        const auto old_persisted = runtime::ReadPresentRestoreRaw(setting.key);
+        io.AddMousePosEvent(track.GetCenter().x, track.GetCenter().y);
+        frame();
+        io.AddMouseButtonEvent(0, true);
+        frame();
+        io.AddMousePosEvent(toward_high ? track.Max.x - 8.f : track.Min.x + 8.f, track.GetCenter().y);
+        frame();
+        const auto preview = runtime::deferred_slider_edit.preview;
+        check(runtime::deferred_slider_edit.setting == &setting && std::lround(preview) != old_value
+                  && runtime::ReadFoveatedLayout() == expected
+                  && runtime::ReadPresentRestoreRaw(setting.key) == old_persisted
+                  && runtime::configuration_generation.load() == old_config,
+              "dragging each spatial parameter only previews its value");
+        expected.*setting.spatial_field = static_cast<uint32_t>(std::lround(preview));
+        io.AddMouseButtonEvent(0, false);
+        settle();
+        uint32_t persisted = 0;
+        reshade::get_config_value(nullptr, runtime::kConfigSection, setting.key, persisted);
+        check(persisted == expected.*setting.spatial_field && runtime::ReadFoveatedLayout() == expected
+                  && runtime::configuration_generation.load() == old_config + 1u && profile::Snapshot() == original,
+              "release changes just the selected layout parameter, saves it and refreshes once");
+      };
+      drag_layout(runtime::kSetFoveatedCenterSize, true);
+      drag_layout(runtime::kSetFoveatedCenterX, false);
+      drag_layout(runtime::kSetFoveatedTransitionWidth, false);
+      drag_layout(runtime::kSetFoveatedCenterY, true);
+      drag_layout(runtime::kSetFoveatedOuterDensity, false);
       const auto old_config = runtime::configuration_generation.load();
-      const auto old_persisted = runtime::ReadPresentRestoreRaw(runtime::kSetFoveatedCenterSize.key);
-      io.AddMousePosEvent(track.GetCenter().x, track.GetCenter().y);
-      frame();
-      io.AddMouseButtonEvent(0, true);
-      frame();
-      io.AddMousePosEvent(track.Max.x - 8.f, track.GetCenter().y);
-      frame();
-      check(runtime::deferred_slider_edit.setting == &runtime::kSetFoveatedCenterSize
-                && runtime::deferred_slider_edit.preview > old_area && runtime::nr_foveated_center_size.load() == old_area
-                && runtime::ReadPresentRestoreRaw(runtime::kSetFoveatedCenterSize.key) == old_persisted
-                && runtime::configuration_generation.load() == old_config,
-            "a real center-area drag changes the preview without updating live geometry or history");
-      io.AddMouseButtonEvent(0, false);
-      settle();
-      uint32_t persisted_area = 0;
-      reshade::get_config_value(nullptr, runtime::kConfigSection, runtime::kSetFoveatedCenterSize.key, persisted_area);
-      check(persisted_area > old_area && runtime::nr_foveated_center_size.load() == persisted_area
-                && runtime::configuration_generation.load() == old_config + 1u && profile::Snapshot() == original,
-            "release commits exactly one layout change without changing the adaptive profile");
-      runtime::kSetFoveatedCenterSize.Commit(static_cast<float>(old_area));
-      settle();
+      click(find(ui::Tr("Restore default spatial layout")));
+      check(runtime::ReadFoveatedLayout() == renodx::addons::dlss5::foveated_nr::kDefaultLayout
+                && runtime::nr_foveated_enabled.load() && runtime::configuration_generation.load() == old_config + 1u
+                && profile::Snapshot() == original,
+            "one real reset restores all spatial controls together and keeps the effect enabled");
       click(items.at(foveated_switch));
       reshade::get_config_value(nullptr, runtime::kConfigSection, runtime::kSetFoveatedEnabled.key, persisted_foveated);
       check(!runtime::nr_foveated_enabled.load() && !persisted_foveated && profile::Snapshot() == original,
@@ -1063,8 +1079,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && persisted_strategy == 3 && runtime::nr_adaptive_selected_levels.load() == 6 && runtime::nr_adaptive_limited_residency.load(),
             "the real strategy control changes only the resource strategy, preserving previous residency and level count");
       click(items.at(foveated_switch));
-      check(runtime::nr_foveated_enabled.load() && items.contains(center_slider),
-            "the combined settings preview shows the center-area slider");
+      check(runtime::nr_foveated_enabled.load() && items.contains(spatial_slider_ids[0]),
+            "the combined settings preview shows the spatial controls");
     }
     ImGuiID edit_reuse_toggle_id = 0;
     if (edit_reuse_snapshot) {
@@ -2414,16 +2430,23 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     capture(scenario.id.c_str(), diagnostic, false);
     Json regions = Json::object();
-    if (center_area_slider_id != 0) {
-      const auto& slider = items.at(center_area_slider_id);
-      const auto label = std::ranges::find_if(rendered_text, [&](const auto& text) {
-        return text.window == slider.window && text.text == ui::Tr("Center area size");
-      });
-      check(label != rendered_text.end(), "the preview shows the localized center-area label");
-      auto bounds = slider.rect;
-      bounds.Add(label->rect);
-      check(slider.window->InnerClipRect.Contains(bounds), "the center-area controls fit in the preview");
-      regions["foveated_center_area"] = {bounds.Min.x, bounds.Min.y, bounds.Max.x, bounds.Max.y};
+    if (spatial_slider_ids[0] != 0) {
+      const std::array labels{"Center position X", "Center position Y", "Transition width",
+                              "Center area size", "Peripheral sampling density"};
+      ImRect layout_bounds;
+      for (size_t index = 0; index < labels.size(); ++index) {
+        const auto& slider = items.at(spatial_slider_ids[index]);
+        const auto label = std::ranges::find_if(rendered_text, [&](const auto& text) {
+          return text.window == slider.window && text.text == ui::Tr(labels[index]);
+        });
+        check(label != rendered_text.end(), "the preview shows each localized spatial label");
+        auto bounds = slider.rect;
+        bounds.Add(label->rect);
+        check(slider.window->InnerClipRect.Contains(bounds), "all spatial controls fit in the preview");
+        layout_bounds.Add(bounds);
+      }
+      layout_bounds.Add(find(ui::Tr("Restore default spatial layout")).rect);
+      regions["foveated_layout"] = {layout_bounds.Min.x, layout_bounds.Min.y, layout_bounds.Max.x, layout_bounds.Max.y};
     }
     if (fg_panel_snapshot) {
       const auto restart = std::ranges::find_if(rendered_text, [&](const auto& text) { return text.text == restart_line; });
@@ -2622,7 +2645,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     output.close();
     check(static_cast<bool>(output), "snapshot mesh metadata write failed");
     registry["captures"].push_back(entry);
-    if (center_area_slider_id != 0) runtime::kSetFoveatedEnabled.Commit(0.f);
+    if (spatial_slider_ids[0] != 0) runtime::kSetFoveatedEnabled.Commit(0.f);
     if (fg_monitor_snapshot && scenario.language == 1) {
       // Use the same production overlay fixture after capturing the rate warm-up state.
       static struct {

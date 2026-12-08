@@ -4,7 +4,7 @@
       "id": "native-upscaled-foveated-stage",
       "state": "ready",
       "intent": [],
-      "globalIntent": ["NRFoveatedEnabled", "NRFoveatedCenterSize"],
+      "globalIntent": ["NRFoveatedEnabled", "NRFoveatedCenterSize", "NRFoveatedCenterX", "NRFoveatedCenterY", "NRFoveatedTransitionWidth", "NRFoveatedOuterDensity"],
       "commands": [],
       "producer": "Native DX12 After SR can select a spatial layout inside the current global NR cap. SDR supports a single pass or a same-size serial pair. Relative FP16, absolute 80-nit scRGB and packed HDR10 PQ use one pass with V6 Display Feed v1.",
       "consumer": "Production supplies compact physical color, motion and depth. A compatible SDR pair shares the compact guides but owns two model histories, and Pass 2 consumes the full-color result of Pass 1.",

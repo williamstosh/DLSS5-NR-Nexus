@@ -1351,7 +1351,7 @@
     const auto old_layout_generation = runtime::configuration_generation.load();
     check(set("NRFoveatedCenterSize", 0)["reason"] == "invalid_value"
             && set("NRFoveatedCenterSize", 100.5)["reason"] == "invalid_value"
-            && runtime::nr_foveated_center_size.load() == 100u
+            && runtime::ReadFoveatedLayout() == addon::foveated_nr::kDefaultLayout
             && runtime::configuration_generation.load() == old_layout_generation,
         "an invalid center area keeps the current layout and its status");
     const auto changed_area = set("NRFoveatedCenterSize", 150u);
@@ -1366,6 +1366,27 @@
     check(set("NRFoveatedCenterSize", 100u)["ok"]
             && runtime::configuration_generation.load() == old_layout_generation + 2u,
         "restore the original center area");
+    check(set("NRFoveatedCenterX", 75u)["reason"] == "invalid_value"
+            && set("NRFoveatedCenterX", 73u)["ok"] && set("NRFoveatedCenterY", 24u)["ok"],
+        "position accepts a valid off-center region and rejects going beyond the current layout");
+    check(set("NRFoveatedTransitionWidth", 13u)["reason"] == "invalid_value"
+            && set("NRFoveatedTransitionWidth", 8u)["ok"] && set("NRFoveatedOuterDensity", 60u)["ok"],
+        "transition shares the fit constraint and peripheral density changes independently");
+    const addon::foveated_nr::LayoutSettings adjusted{.center_x = 73u, .center_y = 24u, .transition = 8u, .outer_density = 60u};
+    check(runtime::ReadFoveatedLayout() == adjusted
+            && runtime::configuration_generation.load() == old_layout_generation + 6u,
+        "DEV writes the same aggregate layout and advances once per valid edit");
+    for (const auto* setting : runtime::kFoveatedLayoutSettings) {
+      check(!control::Snapshot()["settings"].contains(setting->key),
+          "the configurable geometry does not expand default status responses");
+    }
+    runtime::LoadConfiguration();
+    check(runtime::ReadFoveatedLayout() == adjusted, "the normal loader retains the saved off-center layout");
+    const auto prior_reset = runtime::configuration_generation.load();
+    runtime::ResetSettings({runtime::kFoveatedLayoutSettings});
+    check(runtime::ReadFoveatedLayout() == addon::foveated_nr::kDefaultLayout
+            && runtime::nr_foveated_enabled.load() && runtime::configuration_generation.load() == prior_reset + 1u,
+        "bulk spatial reset restores fit and all defaults in one generation without switching off the feature");
     check(set("NRFoveatedEnabled", false)["ok"]
             && !read_spatial()["current"].get<bool>(),
         "turning spatial off invalidates the prior completed layout");

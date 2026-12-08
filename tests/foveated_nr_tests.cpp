@@ -57,8 +57,9 @@ void CheckLayout() {
 
 void CheckGlobalScaleComposition() {
   const auto stock = layout::MakeCenterAxes();
-  const auto smallest = layout::MakeCenterAxes(layout::kMinCenterSizePercent);
-  const auto largest = layout::MakeCenterAxes(layout::kMaxCenterSizePercent);
+  const auto smallest = layout::MakeCenterAxes({.center_size = layout::kMinCenterSizePercent});
+  const auto max_size = layout::RangeFor(layout::kDefaultLayout, &layout::LayoutSettings::center_size).maximum;
+  const auto largest = layout::MakeCenterAxes({.center_size = max_size});
   const auto old_y = layout::MakeAxis(.43f, .12f, .11f, .52f);
   const auto old_x = layout::MakeAxis(.56f, .15f, .11f, .49f);
   Check(stock[0].weighted_extent == old_x.weighted_extent && stock[1].weighted_extent == old_y.weighted_extent
@@ -75,6 +76,24 @@ void CheckGlobalScaleComposition() {
                 && std::abs(layout::MapToSource(1.f, selected) - 1.f) < 1.e-6f,
             "both adjustable endpoints remain monotone and cover the whole frame");
     }
+  }
+  const layout::LayoutSettings moved{.center_x = 30, .center_y = 62};
+  const auto moved_axes = layout::MakeCenterAxes(moved);
+  const auto transition_limits = layout::RangeFor(moved, &layout::LayoutSettings::transition);
+  Check(transition_limits.minimum == 0u && transition_limits.maximum == 15u
+            && layout::RangeFor(moved, &layout::LayoutSettings::center_size).maximum == 126u
+            && layout::CompactExtent(2573, moved_axes[0]) == 1799 && layout::CompactExtent(1447, moved_axes[1]) == 996
+            && std::abs(layout::MapToWork(.3f, moved_axes[0]) - layout::MapToWork(.3f, stock[0])) > .1f,
+        "an off-center area uses a different mapping at the same compact size and limits its own transition");
+  const layout::LayoutSettings hard{.center_x = 16, .center_y = 16, .transition = 0, .outer_density = 40};
+  const auto hard_axes = layout::MakeCenterAxes(hard);
+  const auto diffuse = layout::MakeCenterAxes({.outer_density = layout::kMaxOuterDensityScalePercent});
+  for (size_t axis = 0; axis < stock.size(); ++axis) {
+    const auto& selected = hard_axes[axis];
+    Check(selected.shoulder == 0.f && selected.outer_density < stock[axis].outer_density
+              && std::abs(layout::MapToSource(layout::MapToWork(.75f, selected), selected) - .75f) < 1.e-6f
+              && layout::CompactExtent(1920, diffuse[axis]) == 1920,
+          "zero transition retains an invertible map while the independent maximum density becomes uniform");
   }
   const auto uniform = layout::MakeAxis(.5f, .2f, .1f, 1.f);
   const auto full_layout = layout::MakeAxis(.56f, .15f, .11f, .49f);

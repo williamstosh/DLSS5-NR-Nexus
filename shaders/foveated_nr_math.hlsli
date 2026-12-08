@@ -93,30 +93,61 @@ inline FoveatedAxis MakeAxis(float focus, float core_half, float shoulder, float
   return axis;
 }
 
-inline constexpr std::array<uint32_t, 2> kCenterFocusPercent{56u, 43u};
-inline constexpr std::array<uint32_t, 2> kCenterHalfWidthPercent{15u, 12u};
-inline constexpr std::array<uint32_t, 2> kOuterDensityPercent{49u, 52u};
-inline constexpr uint32_t kShoulderPercent = 11u;
-inline constexpr uint32_t kDefaultCenterSizePercent = 100u;
+struct LayoutSettings {
+  uint32_t center_x = 56u;
+  uint32_t center_y = 43u;
+  uint32_t center_size = 100u;
+  uint32_t transition = 11u;
+  uint32_t outer_density = 100u;
+
+  bool operator==(const LayoutSettings&) const = default;
+};
+
+using LayoutField = uint32_t LayoutSettings::*;
+
+struct LayoutRange {
+  uint32_t minimum;
+  uint32_t maximum;
+};
+
+inline constexpr LayoutSettings kDefaultLayout{};
+inline constexpr std::array<uint32_t, 2> kDefaultCoreHalfPercent{15u, 12u};
+inline constexpr std::array<uint32_t, 2> kDefaultOuterDensityPercent{49u, 52u};
 inline constexpr uint32_t kMinCenterSizePercent = 1u;
-// Keep both shoulders inside the viewport; the nearest edge determines the
-// largest usable center at the current focus and shoulder width.
-inline constexpr uint32_t kMaxCenterSizePercent = [] {
-  uint32_t maximum = UINT32_MAX;
-  for (std::size_t axis = 0; axis < kCenterFocusPercent.size(); ++axis) {
-    const auto edge = std::min(kCenterFocusPercent[axis], 100u - kCenterFocusPercent[axis]);
-    maximum = std::min(maximum, 100u * (edge - kShoulderPercent) / kCenterHalfWidthPercent[axis]);
-  }
-  return maximum;
+inline constexpr uint32_t kMaxOuterDensityScalePercent = [] {
+  const auto least_dense = std::min(kDefaultOuterDensityPercent[0], kDefaultOuterDensityPercent[1]);
+  return (10000u + least_dense - 1u) / least_dense;
 }();
 
-inline std::array<FoveatedAxis, 2> MakeCenterAxes(uint32_t size_percent = kDefaultCenterSizePercent) {
-  const float scale = static_cast<float>(std::clamp(size_percent, kMinCenterSizePercent, kMaxCenterSizePercent)) / 100.f;
+// Work in hundredths of one percent so the slider and the actual support
+// agree at the frame edges, including fractional core widths after scaling.
+inline constexpr LayoutRange RangeFor(const LayoutSettings& layout, LayoutField field) {
+  if (field == &LayoutSettings::outer_density) return {1u, kMaxOuterDensityScalePercent};
+  if (field == &LayoutSettings::center_x || field == &LayoutSettings::center_y) {
+    const auto axis = (field == &LayoutSettings::center_x ? 0u : 1u);
+    const auto margin = (kDefaultCoreHalfPercent[axis] * layout.center_size + 99u) / 100u + layout.transition;
+    return {margin, 100u - margin};
+  }
+  const auto x_room = 100u * std::min(layout.center_x, 100u - layout.center_x);
+  const auto y_room = 100u * std::min(layout.center_y, 100u - layout.center_y);
+  if (field == &LayoutSettings::transition) {
+    return {0u, std::min(x_room - kDefaultCoreHalfPercent[0] * layout.center_size,
+                         y_room - kDefaultCoreHalfPercent[1] * layout.center_size) / 100u};
+  }
+  return {kMinCenterSizePercent, std::min((x_room - 100u * layout.transition) / kDefaultCoreHalfPercent[0],
+                                         (y_room - 100u * layout.transition) / kDefaultCoreHalfPercent[1])};
+}
+
+inline std::array<FoveatedAxis, 2> MakeCenterAxes(const LayoutSettings& layout = kDefaultLayout) {
+  const std::array position{layout.center_x, layout.center_y};
+  const float scale = static_cast<float>(layout.center_size) / 100.f;
+  const float transition = static_cast<float>(layout.transition) / 100.f;
+  const float density_scale = static_cast<float>(layout.outer_density) / 100.f;
   std::array<FoveatedAxis, 2> axes{};
   for (std::size_t axis = 0; axis < axes.size(); ++axis) {
-    axes[axis] = MakeAxis(static_cast<float>(kCenterFocusPercent[axis]) / 100.f,
-        (static_cast<float>(kCenterHalfWidthPercent[axis]) / 100.f) * scale,
-        static_cast<float>(kShoulderPercent) / 100.f, static_cast<float>(kOuterDensityPercent[axis]) / 100.f);
+    axes[axis] = MakeAxis(static_cast<float>(position[axis]) / 100.f,
+        (static_cast<float>(kDefaultCoreHalfPercent[axis]) / 100.f) * scale,
+        transition, std::min(1.f, (static_cast<float>(kDefaultOuterDensityPercent[axis]) / 100.f) * density_scale));
   }
   return axes;
 }

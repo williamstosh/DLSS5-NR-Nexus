@@ -10,19 +10,23 @@ using Json = presets::Json;
 inline Json last_request;
 inline Json last_receipt;
 
+inline bool IsFoveatedLayoutSetting(std::string_view key) {
+  return std::ranges::any_of(kFoveatedLayoutSettings, [key](const Setting* setting) { return key == setting->key; });
+}
+
 inline bool Allowed(std::string_view key) {
   constexpr std::string_view base[] = {
       "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
       kSetMissingDepthPolicy.key, kSetAmdFlowRefinement.key, kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
       "NRAdaptiveEnabled", "NRAdaptiveTargetFPS", "NRAdaptiveMinScale", "NRAdaptiveLevelCount", "NRAdaptiveLimitedResidency",
-      kSetFoveatedEnabled.key, kSetFoveatedCenterSize.key, kSetLookUpsample.key,
+      kSetFoveatedEnabled.key, kSetLookUpsample.key,
       presets::ADAPTIVE_RESOURCE_STRATEGY_KEY,
       kSetLookAccumulationMode.key, kSetLookAccumulationMs.key, kSetLookAccumulationPreSR.key,
       "NRControlMaskEnabled",
       "NRControlMaskMode", "NRControlMaskBlendMode", "NRControlMaskRed", "NRControlMaskGreen",
       "NRControlMaskBlue", "NRControlMaskDepthNear", "NRControlMaskDepthFar",
       "NRControlMaskMotionEnabled", "NRControlMaskMotionStart", "NRControlMaskMotionEnd"};
-  if (std::find(std::begin(base), std::end(base), key) != std::end(base)) return true;
+  if (std::find(std::begin(base), std::end(base), key) != std::end(base) || IsFoveatedLayoutSetting(key)) return true;
   if (key.size() < 8 || !key.starts_with("NRPass") || key[6] < '2' || key[6] > '4') return false;
   constexpr std::string_view suffixes[] = {
       "Stage", "ResolutionMode", "ResolutionScale", "ControlMaskFollowPass1", "ControlMaskMode",
@@ -36,7 +40,7 @@ inline bool Allowed(std::string_view key) {
 inline bool IsReceiptOnlySetting(std::string_view key) noexcept {
   if (key == kSetMissingDepthPolicy.key || key == kSetAmdFlowRefinement.key
       || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key
-      || key == kSetFoveatedEnabled.key || key == kSetFoveatedCenterSize.key || key == kSetLookUpsample.key) return true;
+      || key == kSetFoveatedEnabled.key || key == kSetLookUpsample.key || IsFoveatedLayoutSetting(key)) return true;
   // A mode switch reports its applied value without expanding every FG
   // trace status and its cached receipt with all four passes' settings.
   if (key.starts_with("NRPass") && key.size() > 7 && key.substr(7) == "LookFollowPass1") return true;
@@ -1353,11 +1357,11 @@ inline Json Execute(const Json& request) {
   const auto* setting = preset_ui::FindSetting(key);
   const auto* rule = presets::FindRule(key);
   const bool is_foveated_toggle = setting == &kSetFoveatedEnabled;
-  const bool is_foveated_center_size = setting == &kSetFoveatedCenterSize;
-  if (!Allowed(key) || setting == nullptr || (rule == nullptr && !is_foveated_toggle && !is_foveated_center_size)) return finish();
+  const bool is_foveated_layout = (setting != nullptr && setting->spatial_field != nullptr);
+  if (!Allowed(key) || setting == nullptr || (rule == nullptr && !is_foveated_toggle && !is_foveated_layout)) return finish();
   const bool valid_value = [&] {
     if (is_foveated_toggle) return value.is_boolean();
-    if (is_foveated_center_size) return value.is_number_integer() && setting->AcceptsValue(value.get<float>());
+    if (is_foveated_layout) return value.is_number_integer() && setting->AcceptsValue(value.get<float>());
     return preset_ui::ValidateValue(*rule, value);
   }();
   if ((resource_strategy_command && !value.is_number_integer()) || !valid_value) {
@@ -1439,7 +1443,7 @@ inline Json Execute(const Json& request) {
       setting->Commit(value.get<bool>() ? 1.f : 0.f);
     }
     applied = preset_ui::ReadSetting(key) == value;
-  } else if (is_foveated_center_size || setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing) {
+  } else if (is_foveated_layout || setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing) {
     if (!unchanged) {
       setting->Commit(value.get<float>());
     }

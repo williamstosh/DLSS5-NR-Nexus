@@ -564,7 +564,7 @@ struct FeatureState {
     std::array<float, 2> jitter_uv{};
     std::shared_ptr<submission::RecordingStatus> recording;
     std::shared_ptr<look::ColorReceipt> delivery;
-    uint32_t center_size = 0;
+    foveated_nr::LayoutSettings layout;
   };
   SpatialJitterReceipt spatial_jitter;
   struct SpatialRetry {
@@ -3486,7 +3486,16 @@ inline std::atomic_bool nr_follow_input_res = defaults::kFollowInputRes;
 inline std::atomic<float> nr_resolution_scale = defaults::kResolutionScale;
 inline std::atomic_bool nr_adaptive_enabled{false};
 inline std::atomic_bool nr_foveated_enabled{false};
-inline std::atomic_uint32_t nr_foveated_center_size{foveated_nr::kDefaultCenterSizePercent};
+struct FoveatedLayoutState {
+  std::shared_mutex mutex;
+  foveated_nr::LayoutSettings value;
+};
+inline FoveatedLayoutState foveated_layout;
+
+inline foveated_nr::LayoutSettings ReadFoveatedLayout() {
+  std::shared_lock lock(foveated_layout.mutex);
+  return foveated_layout.value;
+}
 inline std::atomic<float> nr_adaptive_target_fps{60.f};
 inline std::atomic<float> nr_adaptive_min_scale{0.67f};
 inline std::atomic_uint32_t nr_adaptive_selected_levels{0};
@@ -16936,8 +16945,8 @@ inline bool RecordInline(
   DXGI_FORMAT spatial_motion_format = DXGI_FORMAT_UNKNOWN;
   DXGI_FORMAT spatial_depth_format = DXGI_FORMAT_UNKNOWN;
   const bool spatial_requested = nr_foveated_enabled.load(std::memory_order_relaxed);
-  const uint32_t spatial_center_size = nr_foveated_center_size.load(std::memory_order_relaxed);
-  const auto spatial_work_axes = (spatial_requested ? foveated_nr::MakeCenterAxes(spatial_center_size)
+  const auto spatial_settings = (spatial_requested ? ReadFoveatedLayout() : foveated_nr::kDefaultLayout);
+  const auto spatial_work_axes = (spatial_requested ? foveated_nr::MakeCenterAxes(spatial_settings)
                                                     : std::array<foveated_nr::FoveatedAxis, 2>{});
   const uint32_t frame_feed_mode = feed_mode.load(std::memory_order_relaxed);
   bool spatial_v6 = false;
@@ -17011,7 +17020,7 @@ inline bool RecordInline(
       spatial_jitter_uv.reset();
     } else {
       const auto& prior = feature.spatial_jitter;
-      spatial_history_ready = current.frame_reset == 0 && prior.center_size == spatial_center_size
+      spatial_history_ready = current.frame_reset == 0 && prior.layout == spatial_settings
           && present_frame_policy::Known(prior.source)
           && present_frame_policy::SameSource(prior.source, spatial_frame)
           && prior.source.sequence + 1 == spatial_frame.sequence
@@ -20112,7 +20121,7 @@ inline bool RecordInline(
     feature.spatial_jitter = {.source = spatial_frame, .jitter_uv = *spatial_jitter_uv,
         .recording = submission::ObserveRecording(command_list),
         .delivery = (spatial_owned_delivery ? look_chain.delivery->receipt : nullptr),
-        .center_size = spatial_center_size};
+        .layout = spatial_settings};
   }
   if (executed < 0 || spatial_group_incomplete) {
     // A warming compact group can record private work, but the game color
@@ -33088,8 +33097,12 @@ struct Setting {
   constexpr Setting(const char* name, std::atomic_bool* value, bool stock,
                     SettingEffect change)
       : key(name), b(value), fallback(stock ? 1.f : 0.f), effect(change) {}
+  constexpr Setting(const char* name, foveated_nr::LayoutField field)
+      : key(name), fallback(static_cast<float>(foveated_nr::kDefaultLayout.*field)),
+        effect(SettingEffect::kRecreate), spatial_field(field) {}
 
   float Get() const {
+    if (spatial_field != nullptr) return static_cast<float>(ReadFoveatedLayout().*spatial_field);
     if (f != nullptr) return f->load();
     if (u != nullptr) return static_cast<float>(u->load());
     return b->load() ? 1.f : 0.f;
@@ -33142,7 +33155,12 @@ struct Setting {
   // Caller owns the configuration lock; preset batches publish one epoch.
   void StoreLocked(float value) const {
     if (b == &enabled && value == 0.f) CancelAsyncAutoscalePreparation();
-    if (f != nullptr) {
+    if (spatial_field != nullptr) {
+      std::unique_lock lock(foveated_layout.mutex);
+      const auto range = foveated_nr::RangeFor(foveated_layout.value, spatial_field);
+      if (value < static_cast<float>(range.minimum) || value > static_cast<float>(range.maximum)) return;
+      foveated_layout.value.*spatial_field = static_cast<uint32_t>(std::lround(value));
+    } else if (f != nullptr) {
       f->store(value);
     } else if (u != nullptr) {
       u->store(static_cast<uint32_t>(std::lround(value)));
@@ -33168,7 +33186,9 @@ struct Setting {
       configuration::Set(nullptr, kConfigSection, key, requested);
       ConfirmIndependentFgSetting(key, requested);
     };
-    if (f != nullptr) {
+    if (spatial_field != nullptr) {
+      persist(ReadFoveatedLayout().*spatial_field);
+    } else if (f != nullptr) {
       persist(f->load());
     } else if (u != nullptr) {
       persist(u->load());
@@ -33187,7 +33207,7 @@ struct Setting {
         && !present_sdr_restore_config_writable.load(std::memory_order_relaxed)) return;
     const bool model_selection = IsModelSelection();
     const bool model_steering = IsModelSteering();
-    const bool spatial_geometry = u == &nr_foveated_center_size;
+    const bool spatial_geometry = spatial_field != nullptr;
     bool steering_changed = false;
     if (model_selection) {
       RuntimeLock lock(runtime_mutex);
@@ -33202,7 +33222,7 @@ struct Setting {
       if (requests_changed) RecreateFeaturesLocked();
     } else if (spatial_geometry) {
       RuntimeLock lock(runtime_mutex);
-      if (Get() == static_cast<float>(std::lround(value))) return;
+      if (!AcceptsValue(value) || Get() == static_cast<float>(std::lround(value))) return;
       Store(value);
       if (nr_foveated_enabled.load()) RecreateFeaturesLocked();
     } else if (model_steering) {
@@ -33227,9 +33247,9 @@ struct Setting {
   }
 
   bool AcceptsValue(float value) const noexcept {
-    if (u == &nr_foveated_center_size) {
-      return value >= static_cast<float>(foveated_nr::kMinCenterSizePercent)
-          && value <= static_cast<float>(foveated_nr::kMaxCenterSizePercent);
+    if (spatial_field != nullptr) {
+      const auto range = foveated_nr::RangeFor(ReadFoveatedLayout(), spatial_field);
+      return value >= static_cast<float>(range.minimum) && value <= static_cast<float>(range.maximum);
     }
     if (u == &standalone_xefg_high_multiplier_pacing) {
       return value >= 0.f && value <= static_cast<float>(temporal_backend::standalone_xefg::PacingMode::NEXUS_SOFTWARE)
@@ -33250,6 +33270,7 @@ struct Setting {
   std::atomic_bool* b = nullptr;
   float fallback;
   SettingEffect effect;
+  foveated_nr::LayoutField spatial_field = nullptr;
 };
 
 inline constexpr Setting kSetEnabled{
@@ -33442,8 +33463,15 @@ inline constexpr Setting kSetResolutionScale{
     SettingEffect::kNone};
 inline constexpr Setting kSetFoveatedEnabled{
     "NRFoveatedEnabled", &nr_foveated_enabled, false, SettingEffect::kRecreate};
-inline constexpr Setting kSetFoveatedCenterSize{
-    "NRFoveatedCenterSize", &nr_foveated_center_size, foveated_nr::kDefaultCenterSizePercent, SettingEffect::kRecreate};
+inline constexpr Setting kSetFoveatedCenterSize{"NRFoveatedCenterSize", &foveated_nr::LayoutSettings::center_size};
+inline constexpr Setting kSetFoveatedCenterX{"NRFoveatedCenterX", &foveated_nr::LayoutSettings::center_x};
+inline constexpr Setting kSetFoveatedCenterY{"NRFoveatedCenterY", &foveated_nr::LayoutSettings::center_y};
+inline constexpr Setting kSetFoveatedTransitionWidth{"NRFoveatedTransitionWidth", &foveated_nr::LayoutSettings::transition};
+inline constexpr Setting kSetFoveatedOuterDensity{"NRFoveatedOuterDensity", &foveated_nr::LayoutSettings::outer_density};
+// Load position before transition and size so a hand-edited INI can be fitted deterministically.
+inline constexpr const Setting* kFoveatedLayoutSettings[] = {
+    &kSetFoveatedCenterX, &kSetFoveatedCenterY, &kSetFoveatedTransitionWidth,
+    &kSetFoveatedCenterSize, &kSetFoveatedOuterDensity};
 inline constexpr Setting kSetAdaptiveEnabled{
     "NRAdaptiveEnabled", &nr_adaptive_enabled, false, SettingEffect::kNone};
 inline constexpr Setting kSetAdaptiveTargetFps{
@@ -33948,7 +33976,8 @@ inline constexpr const Setting* kFrameGenerationSettings[] = {
     &kSetFfxSafetyMargin, &kSetFfxVariance, &kSetFfxHybridSleep, &kSetFfxHybridSpin, &kSetFfxFenceEvent,
 };
 inline constexpr const Setting* kPerformanceSettings[] = {
-    &kSetFollowInputRes, &kSetResolutionScale, &kSetLookUpsample, &kSetFoveatedEnabled, &kSetFoveatedCenterSize,
+    &kSetFollowInputRes, &kSetResolutionScale, &kSetLookUpsample, &kSetFoveatedEnabled,
+    &kSetFoveatedCenterX, &kSetFoveatedCenterY, &kSetFoveatedTransitionWidth, &kSetFoveatedCenterSize, &kSetFoveatedOuterDensity,
     &kSetAdaptiveEnabled, &kSetAdaptiveTargetFps, &kSetAdaptiveMinScale, &kSetAdaptiveLevelCount,
     &kSetAdaptiveLimitedResidency, &kSetAdaptiveResourceStrategy, &kSetEditReuse};
 inline constexpr const Setting* kStackingSettings[] = {
@@ -34280,14 +34309,30 @@ inline void ResetSettings(std::initializer_list<SettingGroup> groups) {
     for (const SettingGroup& group : groups) {
       for (const Setting* setting : group) {
         if (!setting->Modified() || !setting->CanWrite()) continue;
+        if (setting->spatial_field != nullptr) {
+          spatial_geometry = true;
+          continue;
+        }
         if (setting->IsModelSelection()) {
           std::unique_lock config_lock(present_restore_configuration.mutex);
           setting->StoreLocked(setting->fallback);
         } else {
           setting->Store(setting->fallback);
-          spatial_geometry |= setting->u == &nr_foveated_center_size;
           effect = (std::max)(effect, setting->effect);
         }
+        setting->Persist();
+        DropIniIssue(setting->key);
+      }
+    }
+    if (spatial_geometry) {
+      {
+        std::unique_lock config_lock(present_restore_configuration.mutex);
+        std::unique_lock spatial_lock(foveated_layout.mutex);
+        foveated_layout.value = foveated_nr::kDefaultLayout;
+        ++present_restore_configuration.epoch;
+        monitor_settings_epoch.fetch_add(1, std::memory_order_release);
+      }
+      for (const auto* setting : kFoveatedLayoutSettings) {
         setting->Persist();
         DropIniIssue(setting->key);
       }
@@ -34299,7 +34344,7 @@ inline void ResetSettings(std::initializer_list<SettingGroup> groups) {
       RecreateFeaturesLocked();
       return;
     }
-    if (spatial_geometry) {
+    if (spatial_geometry && nr_foveated_enabled.load()) {
       RecreateFeaturesLocked();
       return;
     }
@@ -35276,7 +35321,7 @@ inline void DeferredSliderSetting(const ui::PanelText& text, const Setting& sett
     }
   }
   SettleDeferredSlider(false);
-  if (text.modern && setting.Modified()) {
+  if (text.modern && setting.Modified() && (setting.spatial_field == nullptr || setting.AcceptsValue(setting.fallback))) {
     char stock[32];
     std::snprintf(stock, sizeof(stock), ui::Tr(format), setting.fallback);
     if (ui::ResetButton("reset", stock)) {
@@ -36377,9 +36422,31 @@ inline void DrawResolutionControls(const ui::PanelText& text) {
       "Otherwise, NR uses the regular layout.");
   if (nr_foveated_enabled.load()) {
     ImGui::Indent();
-    DeferredSliderSetting(text, kSetFoveatedCenterSize, "Center area size",
-        static_cast<float>(foveated_nr::kMinCenterSizePercent), static_cast<float>(foveated_nr::kMaxCenterSizePercent), "%.0f%%",
+    const auto draw_layout_slider = [&](const Setting& setting, const char* label, const char* tooltip) {
+      const auto range = foveated_nr::RangeFor(ReadFoveatedLayout(), setting.spatial_field);
+      ImGui::BeginDisabled(range.minimum == range.maximum);
+      DeferredSliderSetting(text, setting, label, static_cast<float>(range.minimum), static_cast<float>(range.maximum),
+                            "%.0f%%", tooltip, /*wrap_label=*/true);
+      ImGui::EndDisabled();
+    };
+    draw_layout_slider(kSetFoveatedCenterSize, "Center area size",
         "100% uses the default width and height. A larger center keeps detail in more of the image and costs more NR GPU time.");
+    draw_layout_slider(kSetFoveatedCenterX, "Center position X",
+        "Position of the high-detail area, measured from the left edge of the image.");
+    draw_layout_slider(kSetFoveatedCenterY, "Center position Y",
+        "Position of the high-detail area, measured from the top edge of the image.");
+    draw_layout_slider(kSetFoveatedTransitionWidth, "Transition width",
+        "Width of the transition to lower sampling density, as a share of the image.");
+    draw_layout_slider(kSetFoveatedOuterDensity, "Peripheral sampling density",
+        "100% uses the default peripheral density. Lower values reduce edge detail and NR GPU work.");
+    ImGui::BeginDisabled(ReadFoveatedLayout() == foveated_nr::kDefaultLayout);
+    if (ImGui::TextLink(text.Tr("Restore default spatial layout"))) {
+      if (deferred_slider_edit.setting != nullptr && deferred_slider_edit.setting->spatial_field != nullptr) {
+        deferred_slider_edit = {};
+      }
+      ResetSettings({kFoveatedLayoutSettings});
+    }
+    ImGui::EndDisabled();
     ImGui::Unindent();
   }
   ToggleSetting(text, kSetAdaptiveEnabled, "Adaptive resolution",
@@ -39956,7 +40023,7 @@ inline void LoadConfiguration() {
   float saved_res_scale = defaults::kResolutionScale;
   bool saved_adaptive_enabled = false;
   bool saved_foveated_enabled = false;
-  uint32_t saved_foveated_center_size = foveated_nr::kDefaultCenterSizePercent;
+  auto saved_foveated_layout = foveated_nr::kDefaultLayout;
   float saved_adaptive_target_fps = 60.f;
   float saved_adaptive_min_scale = 0.67f;
   uint32_t saved_adaptive_selected_levels = 0u;
@@ -40314,7 +40381,9 @@ inline void LoadConfiguration() {
       nullptr, kConfigSection, "NRResolutionScale", saved_res_scale);
   configuration::Get(nullptr, kConfigSection, "NRAdaptiveEnabled", saved_adaptive_enabled);
   configuration::Get(nullptr, kConfigSection, "NRFoveatedEnabled", saved_foveated_enabled);
-  configuration::Get(nullptr, kConfigSection, "NRFoveatedCenterSize", saved_foveated_center_size);
+  for (const auto* setting : kFoveatedLayoutSettings) {
+    configuration::Get(nullptr, kConfigSection, setting->key, saved_foveated_layout.*setting->spatial_field);
+  }
   configuration::Get(nullptr, kConfigSection, "NRAdaptiveTargetFPS", saved_adaptive_target_fps);
   configuration::Get(nullptr, kConfigSection, "NRAdaptiveMinScale", saved_adaptive_min_scale);
   configuration::Get(nullptr, kConfigSection, "NRAdaptiveLevelCount", saved_adaptive_selected_levels);
@@ -40810,8 +40879,19 @@ inline void LoadConfiguration() {
       "NRResolutionScale");
   nr_adaptive_enabled = saved_adaptive_enabled;
   nr_foveated_enabled = saved_foveated_enabled;
-  nr_foveated_center_size = SanitizeEnumKey(saved_foveated_center_size, foveated_nr::kDefaultCenterSizePercent,
-      foveated_nr::kMinCenterSizePercent, foveated_nr::kMaxCenterSizePercent, "NRFoveatedCenterSize");
+  {
+    foveated_nr::LayoutSettings fitted{.center_size = foveated_nr::kMinCenterSizePercent, .transition = 0};
+    for (const auto* setting : kFoveatedLayoutSettings) {
+      const auto field = setting->spatial_field;
+      const auto range = foveated_nr::RangeFor(fitted, field);
+      const auto requested = saved_foveated_layout.*field;
+      const auto fallback = std::clamp(foveated_nr::kDefaultLayout.*field, range.minimum, range.maximum);
+      fitted.*field = SanitizeEnumKey(requested, fallback,
+                                     range.minimum, range.maximum, setting->key);
+    }
+    std::unique_lock lock(foveated_layout.mutex);
+    foveated_layout.value = fitted;
+  }
   nr_adaptive_target_fps = SanitizeFloatKey(saved_adaptive_target_fps, 60.f, 30.f, 360.f,
       "NRAdaptiveTargetFPS");
   nr_adaptive_min_scale = SanitizeFloatKey(saved_adaptive_min_scale, 0.67f, 0.33f, 1.f,

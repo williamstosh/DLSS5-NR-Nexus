@@ -55,7 +55,7 @@ inline Json ReadSetting(std::string_view key) {
     if (setting->b != nullptr) {
       return value != 0.f;
     }
-    if (setting->u != nullptr) {
+    if (setting->u != nullptr || setting->spatial_field != nullptr) {
       return static_cast<uint32_t>(value);
     }
     return value;

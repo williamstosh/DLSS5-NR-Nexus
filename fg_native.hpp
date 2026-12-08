@@ -1281,7 +1281,7 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
         const auto& model = state.slots[0];
         const auto physical = (model.spatial_model
             ? FoveatedWorkSize({.width = work_width, .height = work_height},
-                  foveated_nr::MakeCenterAxes(nr_foveated_center_size.load(std::memory_order_relaxed)))
+                  foveated_nr::MakeCenterAxes(ReadFoveatedLayout()))
             : adaptive_resolution::Sizes::value_type{.width = work_width, .height = work_height});
         const auto physical_flags = (model.spatial_model
             ? NrCreateFlags(contract.create_flags & ~(NVSDK_NGX_DLSS_Feature_Flags_MVJittered
