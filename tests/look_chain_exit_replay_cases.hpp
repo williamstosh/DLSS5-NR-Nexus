@@ -314,7 +314,7 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
       }
       // Each transfer must survive execution; keeping each upload separately
       // also avoids overwriting an upload heap with a second plane.
-      std::array<TextureTransfer, 4> transfers;
+      std::array<d3d12_test::TextureTransfer, 4> transfers;
       const auto upload = [&](size_t i) {
         if (textures[i] == nullptr) return;
         transfers[i] = gpu.CreateTextureTransfer(textures[i].Get());
