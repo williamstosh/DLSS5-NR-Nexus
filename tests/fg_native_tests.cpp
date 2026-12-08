@@ -5222,8 +5222,27 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       Check(!resolve().camera.available, "an unsupported real projection cannot inherit a virtual camera");
       window.standalone_explicit_camera = {};
       Check(!resolve().camera.available, "missing real camera keeps the base when only synthetic depth is available");
-      delivery.motion_source = backend::MotionSourceDx12::AMD_ESTIMATED;
-      Check(resolve().camera.available && resolve().camera.view[0] == 0.f, "fully estimated input keeps the existing virtual camera");
+      constexpr std::array identity_view{1.f, 0.f, 0.f, 0.f,
+                                         0.f, 1.f, 0.f, 0.f,
+                                         0.f, 0.f, 1.f, 0.f,
+                                         0.f, 0.f, 0.f, 1.f};
+      for (const auto motion_source : {backend::MotionSourceDx12::AMD_ESTIMATED, backend::MotionSourceDx12::NV_ESTIMATED}) {
+        delivery.motion_source = motion_source;
+        const auto estimated = resolve();
+        Check(estimated.camera.available && std::ranges::equal(estimated.camera.view, identity_view)
+                  && estimated.camera.jitter_pixels == std::array{0.f, 0.f},
+              "fully estimated input uses an identity virtual view with zero raster jitter");
+        const auto& projection = estimated.camera.projection;
+        Check(projection[11] == 1.f && projection[15] == 0.f
+                  && std::abs(projection[10] + projection[14] / .1f - 1.f) < 1e-6f
+                  && std::abs(projection[10] + projection[14] / 100000.f) < 1e-6f
+                  && !estimated.relative_depth_device_scale,
+              "the estimated reverse-Z projection and depth domain are unchanged");
+        Check(estimated.estimate_reference_sequence == 3
+                  && estimated.shared_depth_policy == backend::DepthPolicy::FIXED_PLANE
+                  && estimated.depth.producer_fence == model_fence.Get() && estimated.depth.producer_value == 11,
+              "an identity virtual view preserves the matched estimated depth and producer dependency");
+      }
       pair.continuous = false;
       Check(!resolve().camera.available, "a broken pair never becomes interpolation eligible by filling depth");
       native::standalone_xefg_frontend.store(previous_frontend);
