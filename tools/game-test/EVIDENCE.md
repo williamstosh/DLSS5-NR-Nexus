@@ -48,4 +48,5 @@
   - `display_status` 取同 ETL 中 PID、交换链、Present Start QPC 精确相同的唯一 PresentMon 记录。只有显式丢弃才记 `dropped`。`displayed_qpc` 从该记录的显示延迟还原。`presentmon_render_complete_qpc` 仅在同一实显记录给出有效的渲染完成时间时填写，用于分开物理 Present 的 GPU 完成与后续翻转等待。VFG 图像就绪与 NR 输入围栏仍各用自身的时间字段。`display_phase` 还要求两个同代 B 与该 I 的显示时间唯一且顺序有效。光学扫描、画面内容、完整窗倍率和跟手感须有相应的独立证据。
   - `dx11_application_present` 归属到已接纳的 B。要求 DX11 应用调用成功且与真实 B 同 PID／TID、源 epoch 和源号，物理调用完全落在唯一一条 Bridge 所有者调用内。`return_qpc - entry_qpc` 为应用调用占用，`owner_return_qpc - owner_enter_qpc` 为该调用在呈现所有者内的时间。原生 DXGI 调用及扫描各用自己的时点。旧 ETL 缺事件或关联不唯一时省略此对象。
 - 源进入 QPC、派发结果、可读时点、结组原因和剩余相位、输入／图像／复制围栏和延迟按原件保留。`input_cpu_observed_at_close_qpc` 属 CPU 观察。围栏完成值可判断采样时是否已达目标或设备是否移除，GPU 精确完成时点需单独关联。缺字段、丢事件、非唯一关联及缺显示行保留为未知。
+  - B 的 `final_color_producer` 给出交到 VFG 的最终色生产 fence、目标值及 Prepare 入站时的非阻塞完成值快照。`separate_host_layer` 表示本源还交出了可信的独立宿主层；最终颜色无法精确追溯的媒体层仍遵守原有准入条件。VFG 私有输入的实际入队和 worker 的 CPU 就绪观察仍分别使用 `input_fence` 和 `worker_phases`。该快照与 GPU 真正完成时刻分开解读。
   - 0554 等使用旧定时试验的原件保留 `queued_present_*` 字段。预定时点以源进入 QPC 为起点，实际释放按同 PID、同围栏、足够的完成值和成功返回关联。`queued_present_release_forced` 标明撤销等待时的提前放行。接纳和出屏继续使用 DXGI 与显示事件。

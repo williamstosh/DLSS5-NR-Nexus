@@ -546,6 +546,13 @@ def reduce_vfg_timeline(trace, displays=None):
             phases = work_by_batch.get((row["pid"], generation, status["input_fence"], fence_value))
             if phases:
                 status["worker_phases"] = sorted(phases, key=lambda event: event["Phase"])
+        if trace["valid"] and phase == 0:
+            producer, producer_value, producer_completed = (
+                get(name) for name in ("FinalColorProducerFence", "FinalColorProducerValue", "FinalColorProducerCompletedAtArrival"))
+            if producer and producer_value and producer_completed is not None:
+                status["final_color_producer"] = dict(
+                    fence=producer, value=producer_value, completed_at_arrival=producer_completed,
+                    separate_host_layer={"true": True, "false": False, "1": True, "0": False}.get(fields.get("SeparateHostLayer")))
         attempts.append(status)
         valid_identity = (chain and row["tid"] and None not in (generation, epoch, sequence, phase, multiplier)
                           and 0 <= phase < multiplier and (phase == 0 or status["reference_sequence"]))

@@ -291,6 +291,18 @@ class VfgTimingTests(unittest.TestCase):
         trace["application"].append(event(Frontend=95))
         self.assertNotIn("dx11_application_present", timing.reduce_vfg_timeline(trace, display)["attempts"][-1])
 
+    def test_final_color_producer_sample_does_not_replace_the_private_input_fence(self):
+        trace, display = self.fixture()
+        trace["attempts"][-1]["fields"].update(FinalColorProducerFence="101", FinalColorProducerValue="16",
+                                              FinalColorProducerCompletedAtArrival="0", SeparateHostLayer="true")
+        attempts = timing.reduce_vfg_timeline(trace, display)["attempts"]
+        self.assertNotIn("final_color_producer", attempts[0])
+        self.assertEqual(attempts[-1]["input_fence"], 90)
+        self.assertEqual(attempts[-1]["final_color_producer"],
+                         dict(fence=101, value=16, completed_at_arrival=0, separate_host_layer=True))
+        trace["valid"] = False
+        self.assertNotIn("final_color_producer", timing.reduce_vfg_timeline(trace, display)["attempts"][-1])
+
     def test_loss_holds_attribution_and_preserves_observed_results(self):
         trace, display = self.fixture()
         trace["valid"] = False

@@ -276,6 +276,7 @@ class Window {
     bool interpolation_closed = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     uint64_t arrival_qpc = 0, base_prepared_qpc = 0, previous_phase_reported_qpc = 0;
+    uint64_t final_color_producer_fence = 0, final_color_producer_value = 0, producer_completed_at_arrival = 0;
     uint32_t previous_phase_reported_ordinal = 0, base_feedback_probes = 0;
     uint32_t phase_feedback_ordinal = 0, deferred_for_predecessor = 0, skipped_for_predecessor = 0;
     int64_t phase_deadline_us = 0, phase_target_us = 0, base_target_us = 0, base_wait_us = 0;
@@ -930,6 +931,12 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
   pending.base_state = D3D12_RESOURCE_STATE_COMMON;
 #if defined(NR_NEXUS_DEV_CONTROL)
   pending.arrival_qpc = arrival_qpc;
+  if (arrival_qpc != 0 && settings.enabled && frame.enabled && frame.producer_fence != nullptr
+      && frame.producer_value != 0 && frame.final_color != nullptr) {
+    pending.final_color_producer_fence = reinterpret_cast<uintptr_t>(frame.producer_fence);
+    pending.final_color_producer_value = frame.producer_value;
+    pending.producer_completed_at_arrival = frame.producer_fence->GetCompletedValue();
+  }
 #endif
   pending.source = {.epoch = frame.source_epoch, .sequence = frame.source_sequence,
                     .color_version = frame.color_version, .layered = frame.ui != nullptr,
@@ -1153,6 +1160,10 @@ inline HRESULT Window::PresentPhysical(
         TraceLoggingUInt64(reinterpret_cast<uintptr_t>(worker_->d3d_done.Get()), "CopyFence"),
         TraceLoggingUInt64(copy_value, "CopyFenceValue"),
         TraceLoggingUInt64(pending.arrival_qpc, "SourceArrivalQpc"),
+        TraceLoggingUInt64(!generated ? pending.final_color_producer_fence : 0, "FinalColorProducerFence"),
+        TraceLoggingUInt64(!generated ? pending.final_color_producer_value : 0, "FinalColorProducerValue"),
+        TraceLoggingUInt64(!generated ? pending.producer_completed_at_arrival : 0, "FinalColorProducerCompletedAtArrival"),
+        TraceLoggingBool(!generated && pending.source.layered, "SeparateHostLayer"),
         TraceLoggingUInt32(static_cast<uint32_t>(preparation_), "Preparation"),
         TraceLoggingUInt64(!generated && batch != nullptr ? batch->closed_qpc : 0, "PhaseCloseQpc"),
         TraceLoggingUInt64(!generated && batch != nullptr ? batch->wait_wake_qpc : 0, "LastPhaseWaitWakeQpc"),
