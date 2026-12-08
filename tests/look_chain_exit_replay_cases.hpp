@@ -30,6 +30,7 @@ struct Frame {
   float scale_x = 0, scale_y = 0, jitter_x = 0, jitter_y = 0;
   float pre_exposure = 1, exposure_scale = 1, reference_white_nits = 0, codec_divisor = 0;
   bool has_jitter = false, reset = false;
+  addon::screenshot::UpscaledReplayHdrPolicy hdr;
   fs::path metadata;
 };
 
@@ -118,6 +119,31 @@ std::vector<Frame> Read(const fs::path& input) {
     f.exposure_scale = scalar("exposure_scale");
     f.reference_white_nits = scalar("reference_white_nits");
     f.codec_divisor = scalar("codec_divisor");
+    if (f.encoding == 1) {
+      f.hdr = {
+          .source_unit_nits = scalar("source_unit_nits"),
+          .model_divisor = scalar("hdr_model_divisor"),
+          .paper_white_scale = scalar("hdr_paper_white_scale"),
+          .proxy_anchor_nits = scalar("hdr_proxy_anchor_nits"),
+          .chroma_clamp_stops = scalar("hdr_chroma_clamp_stops"),
+          .norm_slew_stops = scalar("hdr_norm_slew_stops"),
+          .norm_attack_stops = scalar("hdr_norm_attack_stops"),
+          .norm_release_stops = scalar("hdr_norm_release_stops"),
+          .codec_mode = u32("hdr_codec_mode"),
+          .feed_mode = u32("hdr_feed_mode"),
+          .governor_mode = u32("hdr_governor_mode"),
+          .transfer_mode = u32("hdr_transfer_mode"),
+          .force_pedestal = boolean("hdr_force_pedestal"),
+      };
+      Check(f.hdr.source_unit_nits >= 0.f
+          && (f.hdr.source_unit_nits == 0.f ? f.hdr.model_divisor == 0.f : f.hdr.model_divisor > 0.f)
+          && f.hdr.paper_white_scale > 0.f && f.hdr.proxy_anchor_nits > 0.f && f.reference_white_nits > 0.f
+          && f.hdr.chroma_clamp_stops >= 0.f && f.hdr.norm_slew_stops >= 0.f
+          && f.hdr.norm_attack_stops >= 0.f && f.hdr.norm_release_stops >= 0.f
+          && f.hdr.codec_mode <= 3u && f.hdr.feed_mode <= 2u && f.hdr.governor_mode <= 3u
+          && f.hdr.transfer_mode <= 1u && f.feed <= 2u,
+          "linear FP16 requires the captured unit, feed and HDR normalization contract");
+    }
     f.color_rect = rect("color_rect");
     f.motion_rect = rect("motion_rect");
     f.depth_rect = rect("depth_rect");
@@ -154,19 +180,22 @@ std::vector<Frame> Read(const fs::path& input) {
         && f.planes[0].width == f.out_width && f.planes[0].height == f.out_height
         && fits(f.motion_rect, f.planes[1]) && fits(f.depth_rect, f.planes[2]),
         "replay supports the compact full output S and exact native guide rectangles");
-    Check(f.encoding == 0 && f.feed == 0
-        && (f.planes[0].format == DXGI_FORMAT_R8G8B8A8_UNORM
-            || f.planes[0].format == DXGI_FORMAT_R16G16B16A16_UNORM
-            || f.planes[0].format == DXGI_FORMAT_R16G16B16A16_FLOAT
-            || f.planes[0].format == DXGI_FORMAT_R10G10B10A2_UNORM),
-        "capture needs the fixed SDR contrast and preserves its exact physical format");
+    const DXGI_FORMAT color = f.planes[0].format;
+    const bool sdr = f.encoding == 0 && f.feed == 0
+        && (color == DXGI_FORMAT_R8G8B8A8_UNORM || color == DXGI_FORMAT_R16G16B16A16_UNORM
+            || color == DXGI_FORMAT_R10G10B10A2_UNORM);
+    const bool fp16 = f.encoding == 1 && color == DXGI_FORMAT_R16G16B16A16_FLOAT
+        && (f.planes[3].path.empty() == (f.feed != static_cast<uint32_t>(native::FeedSource::kTexture)));
+    Check((sdr || fp16) && native::FrameHdrMode(color, f.flags) == f.encoding,
+        "capture must match the physical SDR or linear FP16 format, feed, and native output contract");
     if (!frames.empty()) {
       const auto& first = frames.front();
       const auto& previous = frames.back();
       Check(f.sequence == previous.sequence + 1 && f.source_ns > previous.source_ns
           && f.source == first.source && f.source_generation == first.source_generation
           && f.output == first.output && f.output_epoch == first.output_epoch
-          && f.flags == first.flags && f.encoding == first.encoding && f.feed == first.feed,
+          && f.flags == first.flags && f.encoding == first.encoding && f.feed == first.feed
+          && (f.encoding == 0 || (f.hdr == first.hdr && f.reference_white_nits == first.reference_white_nits)),
           "capture changed source/contract, or missed an accepted source frame");
       for (size_t i = 0; i != f.planes.size(); ++i) {
         const auto& a = f.planes[i];
@@ -181,7 +210,10 @@ std::vector<Frame> Read(const fs::path& input) {
 
 int CheckInput(const char* manifest_path) {
   try {
-    std::cout << "PASS Upscaled Look replay input frames=" << Read(fs::path(manifest_path)).size() << " (no GPU)\n";
+    const auto frames = Read(fs::path(manifest_path));
+    std::cout << "PASS Upscaled Look replay input frames=" << frames.size()
+              << " encoding=" << frames.front().encoding << " source_unit_nits=" << frames.front().hdr.source_unit_nits
+              << " (no GPU)\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "FAIL Upscaled Look replay input: " << error.what() << '\n';
@@ -260,9 +292,28 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
     native::control_mask_enabled = false;
     native::native_fg_public_off = true;
     native::native_fg_declaration = native::NativeFgDeclaration::kOff;
-    native::codec_mode = 0;
-    native::feed_mode = 1;  // SDR uses the resolved V1 normalization path.
-    native::norm_governor = 0;
+    native::codec_mode = first.hdr.codec_mode;
+    native::feed_mode = first.hdr.feed_mode;
+    native::norm_governor = (first.hdr.governor_mode == 3u ? 2u : first.hdr.governor_mode);
+    if (first.encoding == 1) {
+      const auto& hdr = first.hdr;
+      native::source_encoding = 2u;  // Recorded scene-linear; do not reinterpret the raw bytes.
+      native::linear_unit_nits = hdr.source_unit_nits;
+      native::paper_white_scale = hdr.paper_white_scale;
+      native::proxy_anchor_nits = hdr.proxy_anchor_nits;
+      native::diffuse_white_nits = first.reference_white_nits;
+      native::chroma_clamp_stops = hdr.chroma_clamp_stops;
+      native::norm_slew_stops = hdr.norm_slew_stops;
+      native::norm_attack_stops = hdr.norm_attack_stops;
+      native::norm_release_stops = hdr.norm_release_stops;
+      native::norm_cut_aware = (hdr.governor_mode == 3u);
+      native::transfer_mode = hdr.transfer_mode;
+      native::display_pedestal = (hdr.force_pedestal ? 1u : 0u);
+      const native::FinalResources color_contract{.hdr_mode = static_cast<uint8_t>(first.encoding),
+          .units = native::InterpretSourceUnits(static_cast<uint8_t>(first.encoding))};
+      Check(native::FrameCodecDivisor(color_contract) == hdr.model_divisor,
+            "replay must reconstruct the effective fixed or GPU-scaled HDR divisor");
+    }
     native::look_upsample = addon::look::kUpsampleClassic;
     native::look_mode = false;
     native::look_accumulation_ms = 80.f;
@@ -304,8 +355,10 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
     params.Set(NVSDK_NGX_Parameter_OutWidth, first.out_width);
     params.Set(NVSDK_NGX_Parameter_OutHeight, first.out_height);
     const auto prepare = [&](const Frame& f) {
-      native::paper_white_scale = f.codec_divisor;
-      native::diffuse_white_nits = f.reference_white_nits;
+      if (f.encoding == 0) {
+        native::paper_white_scale = f.codec_divisor;
+        native::diffuse_white_nits = f.reference_white_nits;
+      }
       // Bound upload allocations to one source frame and keep them alive through
       // the independently completed upload. No raw copy/readback in GPU timing.
       std::array<std::vector<uint8_t>, 4> bytes;
@@ -349,7 +402,13 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
                 {"scope", "supplied Upscaled input bytes; real Core Feature 18; replay SR callback copies supplied S"},
                 {"timing", timing}, {"width", first.out_width}, {"height", first.out_height},
                 {"color_dxgi", static_cast<uint32_t>(first.planes[0].format)}, {"hdr_mode", first.encoding},
+                {"source_unit_nits", first.hdr.source_unit_nits},
                 {"runtime_sha256", native::direct_runtime_sha256}, {"arms", Json::array()}};
+    if (first.encoding == 1) {
+      report["hdr_contract"] = {{"codec_mode", first.hdr.codec_mode}, {"feed_mode", first.hdr.feed_mode},
+          {"resolved_feed", first.feed}, {"governor_mode", first.hdr.governor_mode},
+          {"model_divisor", first.hdr.model_divisor}, {"reference_white_nits", first.reference_white_nits}};
+    }
     Json source_frames = Json::array();
     for (const auto& f : frames) {
       Json planes = Json::array();
@@ -430,6 +489,10 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
         Json row{{"frame", i}, {"source_sequence", f.sequence}, {"source_ns", f.source_ns},
                  {"warmup", i < 4}, {"ngx_accepted", accepted}, {"gpu_completed", true}};
         const auto& state = native::features.at(owner);
+        if (f.encoding == 1) {
+          Check(state.logged_feed == f.feed, "native pipeline resolved the recorded HDR feed");
+          row["resolved_feed"] = state.logged_feed;
+        }
         auto observations = Json::array();
         for (size_t n = 0; n != 2; ++n) {
           const auto& timeline = state.slots[n].look_history.state.timeline;
