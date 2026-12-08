@@ -16,6 +16,7 @@ param(
     [ValidateSet('inline-restore-roi','control-mask','control-mask-safety','control-mask-safety-hardware','control-mask-capture','control-mask-native-ngx','control-mask-native-ngx-toggle','control-mask-native-ngx-toggle-rgb','control-mask-native-ngx-cost','control-mask-native-ngx-motion','control-mask-native-ngx-resize','nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter','control-mask-native-ngx-fg','temporal-guides-native','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff','gpu-pass-diagnostics','native-required-menu','native-owner-idle','native-options-resume','native-options-delayed','native-guide-contract','present-guide-models','late-bridge-ownership','core-parameter-family','xefg-present-handoff','xefg-ordinary-receipt-first-signal','adaptive-fg-service','adaptive-inline','adaptive-resource-strategy','adaptive-resource-strategy-native','adaptive-status','output-framerate-registration','output-framerate-sdk','vulkan-recorded-use-contract','native-present-decision','native-mfg-ordering','trace-metadata','stage-chain','stage-resolution','foveated-stage-resolution','foveated-stage-hdr-relative','foveated-stage-hdr-scrgb','foveated-stage-hdr10','stage-resolution-hardware','same-stage-resolution','same-stage-resolution-hardware','render-stage-resolution','render-stage-resolution-hardware','present-stage-resolution','present-stage-resolution-hardware','native-prefg-resolution','native-prefg-resolution-hardware','native-frame-identity','same-stage-model-pair','same-stage-mixed-pair','source-lifecycle','feature-switch','feature-switch-hardware','f5-mixed','present-chain','present-chain-hardware','present-chain-scrgb','present-chain-hdr10','native-full','native-full-hardware','nr-edit-reuse-contracts','nr-edit-reuse-contracts-public','nr-edit-reuse-render-contracts','look-chain-exit','look-chain-exit-replay','nr-edit-reuse-present-contracts','nr-edit-reuse-present-diagnostic','nr-edit-reuse-present-native','nr-edit-reuse-xefg-contracts','nr-edit-reuse-native-contracts','foveated-native-prefg','foveated-xefg-prefg','foveated-xefg-prefg-hdr10','native-frame-source','nr-fg-output-marker','fg-consumer-capture','xefg-present-probe','foveated-nr-native','foveated-nr-roi-native','foveated-nr-budget-native','foveated-nr-budget-paired-native','foveated-nr-global-coexist-native','foveated-nr-host-cost-native','foveated-nr-host-cost-v6-relative-native')]
     [string[]]$NativeCase = @(),
     [string]$LookChainReplayInput,
+    [string]$LookChainReplayRois,
     [ValidateSet('Images','Timing')][string]$LookChainReplayMode = 'Images',
     [ValidateSet('foveated-upscaled','foveated-upscaled-monitor')][string]$VulkanCase,
     [switch]$VulkanNativeNgx,
@@ -111,6 +112,12 @@ if ($replayLookChain -and -not $BuildOnly) {
         throw 'Look chain replay requires -LookChainReplayInput pointing to a complete DEV capture directory.'
     }
     $LookChainReplayInput = (Resolve-Path -LiteralPath $LookChainReplayInput).Path
+    if ($LookChainReplayMode -eq 'Images') {
+        if (-not $LookChainReplayRois -or -not (Test-Path -LiteralPath $LookChainReplayRois -PathType Leaf) -or -not $PythonExecutable) {
+            throw 'Look chain image replay requires -LookChainReplayRois and -PythonExecutable for reduction before raw cleanup.'
+        }
+        $LookChainReplayRois = (Resolve-Path -LiteralPath $LookChainReplayRois).Path
+    }
 }
 $resourceStrategyNative = $NativeCase -contains 'adaptive-resource-strategy-native'
 $foveatedNrNative = @($NativeCase | Where-Object { $_ -in @('foveated-nr-native','foveated-nr-roi-native','foveated-nr-budget-native','foveated-nr-budget-paired-native','foveated-nr-global-coexist-native','foveated-nr-host-cost-native','foveated-nr-host-cost-v6-relative-native') }).Count -gt 0
@@ -568,6 +575,15 @@ foreach ($item in $Suite) {
                                 ('"' + $LookChainReplayInput + '"'), ('"' + $resultDirectory + '"'),
                                 $LookChainReplayMode.ToLowerInvariant()
                             ) -TimeoutMilliseconds 120000 -DeferFailureCleanup
+                            if ($LookChainReplayMode -eq 'Images') {
+                                $reducer = Join-Path $PSScriptRoot 'offline/look_chain_replay.py'
+                                $quality = Join-Path $replayDirectory 'quality.json'
+                                & $PythonExecutable -B $reducer $LookChainReplayInput $resultDirectory $LookChainReplayRois $quality
+                                if ($LASTEXITCODE -ne 0) { throw 'Look chain image reduction failed; keep the invalid evidence for diagnosis.' }
+                                Get-ChildItem -LiteralPath $resultDirectory -Filter '*.raw' -File | ForEach-Object {
+                                    Register-TestDisposable -Directory $directory -Path $_.FullName -Kind 'look-chain-replay-raw'
+                                }
+                            }
                         } elseif ($case -eq 'nr-edit-reuse-jitter') {
                             try {
                                 Invoke-TestProcess $exe $directory $case @($nativeArgument, $NativeNgxProjectIdPath) -TimeoutMilliseconds 90000 -DeferFailureCleanup
