@@ -18,6 +18,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <shared_mutex>
 #include <thread>
@@ -76,20 +77,49 @@ struct Source {
   uint64_t epoch = 0, sequence = 0, color_version = 0;
   std::optional<uint32_t> input_slot;
   bool layered = false;
+  int64_t media_due_qpc = 0;
+  uintptr_t media_clock = 0;
   Clock::time_point arrival;
 };
+
+struct MediaMidpoint {
+  Clock::time_point target;
+  Clock::time_point base_due;
+  bool has_ui = false;
+};
+
+inline std::optional<MediaMidpoint> ResolveMediaMidpoint(int64_t previous, int64_t current, bool has_ui) noexcept {
+  if (previous <= 0 || current <= previous) return std::nullopt;
+  LARGE_INTEGER qpc{}, frequency{};
+  if (!QueryPerformanceCounter(&qpc) || !QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0) {
+    return std::nullopt;
+  }
+  const auto middle = std::midpoint(previous, current);
+  if (middle <= qpc.QuadPart || current - qpc.QuadPart > current - previous) return std::nullopt;
+  const auto now = Clock::now();
+  const auto shift = [&](int64_t target) {
+    const auto offset = std::chrono::duration<double>(static_cast<double>(target - qpc.QuadPart) / frequency.QuadPart);
+    return now + std::chrono::duration_cast<Clock::duration>(offset);
+  };
+  return MediaMidpoint{.target = shift(middle), .base_due = shift(current), .has_ui = has_ui};
+}
 
 struct Batch {
   uint64_t generation = 0;
   uint32_t previous = 0, current = 0, multiplier = vfg::DEFAULT_MULTIPLIER;
   uint64_t input_value = 0;
+  std::optional<MediaMidpoint> media;
   std::atomic_bool cancelled{false};
   std::atomic_bool finished{false};
   // A signal advanced during error cleanup does not set a ready bit.
   std::atomic_uint32_t ready_phases{0};
+  std::atomic_uint32_t duplicate_phases{0};
   std::array<uint64_t, vfg::MAX_OUTPUT_SLOTS> ready_values{};
   // Written and read only by the presenting owner.
   uint64_t display_read_done = 0;
+
+  uint32_t FirstPhase() const noexcept { return media ? multiplier / 2 : 1; }
+  uint32_t EndPhase() const noexcept { return media ? multiplier / 2 + 1 : multiplier; }
 };
 
 struct SharedImage {
@@ -310,10 +340,16 @@ inline void RunGeneratorWorker(Worker& worker) {
       if (error.Ok() && !batch.cancelled.load(std::memory_order_acquire)) {
         error = generator->BindPair(batch.previous, batch.current, batch.input_value, batch.multiplier);
         if (error.Ok()) {
-          for (uint32_t phase = 1; phase < batch.multiplier; ++phase) {
+          for (uint32_t phase = batch.FirstPhase(); phase < batch.EndPhase(); ++phase) {
             if (batch.cancelled.load(std::memory_order_acquire)) break;
             const auto result = generator->GeneratePhase(phase);
             if (result) {
+              if (result.duplicate_endpoint) {
+                std::unique_lock publish(worker.mutex);
+                batch.duplicate_phases.fetch_or(1u << phase, std::memory_order_release);
+                worker.wake.notify_all();
+                continue;
+              }
               // The generator certifies the stream and its output signal.
               // The presenter still checks the fence for this exact phase.
               const auto output = generator->OutputSlot(result.output_slot);
@@ -645,10 +681,13 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
   const auto now = Clock::now();
   const auto settings = settings_();
   ApplySettings(settings);
+  const auto media_due = (frame.media.identified && !frame.media.observed_timing ? frame.media.base_due_qpc : 0);
   if (pending_.has_value() || frame.discontinuity
       || (history_.has_value() && (history_->epoch != frame.source_epoch
           || history_->sequence + 1 != frame.source_sequence || history_->color_version >= frame.color_version
-          || history_->layered != (frame.ui != nullptr)))) {
+          || history_->layered != (frame.ui != nullptr)
+          || (history_->media_due_qpc > 0) != (media_due > 0)
+          || (media_due > 0 && (history_->media_clock != frame.media.clock || history_->media_due_qpc >= media_due))))) {
     ResetHistory();
   }
   pending_.emplace();
@@ -656,7 +695,8 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
   pending.base = frame.complete_base;
   pending.base_state = D3D12_RESOURCE_STATE_COMMON;
   pending.source = {.epoch = frame.source_epoch, .sequence = frame.source_sequence,
-                    .color_version = frame.color_version, .layered = frame.ui != nullptr, .arrival = now};
+                    .color_version = frame.color_version, .layered = frame.ui != nullptr,
+                    .media_due_qpc = media_due, .media_clock = frame.media.clock, .arrival = now};
   auto result = WindowResult::DISABLED;
   const auto prepare = [&]() -> WindowResult {
     if (pending.base == nullptr) return WindowResult::INVALID_INPUT;
@@ -664,7 +704,8 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
       if (history_.has_value() || generated_presents_ != 0) ResetHistory();
       return WindowResult::DISABLED;
     }
-    if (frame.media.identified) {
+    // The shared media contract can identify the layer only at the midpoint.
+    if (frame.media.identified && (media_due <= 0 || settings.multiplier % 2 != 0)) {
       if (history_.has_value()) ResetHistory();
       return WindowResult::MEDIA_BASE_ONLY;
     }
@@ -672,6 +713,10 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
         || settings.multiplier > vfg::MAX_MULTIPLIER || frame.final_color == nullptr || frame.source_epoch == 0
         || frame.source_sequence == 0 || frame.color_version == 0 || frame.producer_fence == nullptr
         || frame.producer_value == 0 || !MatchesSurface(frame.final_color->GetDesc(), surface_)) return WindowResult::INVALID_INPUT;
+    std::optional<MediaMidpoint> media;
+    if (media_due > 0 && !frame.do_not_wait && frame.media.interpolation_ui_known && history_.has_value()) {
+      media = ResolveMediaMidpoint(history_->media_due_qpc, media_due, frame.media.interpolation_ui != nullptr);
+    }
     if (history_.has_value() && history_->arrival < now) {
       auto observed = now - history_->arrival;
       if (frame.frame_time_ms > 0.f && std::isfinite(frame.frame_time_ms)) {
@@ -704,9 +749,10 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
     }
     if (!index.has_value()) return WindowResult::WARMING;
     auto& gui_slot = images->gui[*index];
-    if (frame.ui != nullptr) {
+    auto* gui_source = !frame.media.identified ? frame.ui : (media ? frame.media.interpolation_ui : nullptr);
+    if (gui_source != nullptr) {
       if (!images->compositor_ready || !frame.premultiplied_ui) return WindowResult::HOST_GUI_FAILED;
-      auto description = frame.ui->GetDesc();
+      auto description = gui_source->GetDesc();
       if (description.Width != surface_.width || description.Height != surface_.height
           || description.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || description.MipLevels != 1
           || description.DepthOrArraySize != 1 || description.SampleDesc.Count != 1) return WindowResult::HOST_GUI_FAILED;
@@ -758,10 +804,10 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
     } else {
       copy(frame.final_color, frame.color_state, input.buffer.Get(), &input.footprint);
     }
-    if (frame.ui != nullptr) {
-      recording->gui_source = frame.ui;
+    if (gui_source != nullptr) {
+      recording->gui_source = gui_source;
       recording->gui_destination = gui_slot;
-      copy(frame.ui, D3D12_RESOURCE_STATE_COMMON, gui_slot.Get(), nullptr);
+      copy(gui_source, D3D12_RESOURCE_STATE_COMMON, gui_slot.Get(), nullptr);
     }
     if (FAILED(SubmitRecording(recording))) return WindowResult::FAILED;
     pending.last_read = recording->value;
@@ -772,6 +818,7 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
     if (FAILED(queue_->Signal(images->input_ready.Get(), input_value_ + 1))) return WindowResult::FAILED;
     ++input_value_;
     pending.source.input_slot = index;
+    if (frame.media.identified && !media) return WindowResult::MEDIA_BASE_ONLY;
     if (frame.discontinuity || batch_busy || !history_.has_value() || !history_->input_slot.has_value()) return WindowResult::WARMING;
     auto batch = std::make_shared<Batch>();
     batch->generation = generation_;
@@ -779,6 +826,7 @@ inline WindowResult Window::Prepare(const WindowFrameDx12& frame, WindowReceiptD
     batch->current = *index;
     batch->multiplier = settings.multiplier;
     batch->input_value = input_value_;
+    batch->media = media;
     {
       std::unique_lock lock(worker_->mutex);
       if (worker_->images != images || worker_->availability != VfgAvailability::READY) return WindowResult::FAILED;
@@ -835,37 +883,60 @@ inline HRESULT Window::Present(UINT sync, UINT flags, WindowReceiptDx12* receipt
     const auto nominal_spacing = source_period_ / multiplier;
     auto spacing = nominal_spacing;
     if (sync > 0) spacing = std::max(spacing, refresh_period_);
-    const auto base_limit = pending.source.arrival + std::min(source_period_, spacing * (multiplier - 1));
-    const auto first_target = std::max(pending.source.arrival, anchor + spacing);
+    const auto source_limit = pending.source.arrival + source_period_;
+    auto base_limit = std::min(source_limit, pending.source.arrival + spacing * (multiplier - 1));
+    auto first_target = std::max(pending.source.arrival, anchor + spacing);
+    if (batch.media) {
+      first_target = batch.media->target;
+      base_limit = batch.media->base_due;
+      spacing = base_limit - first_target;
+      if (sync > 0 && spacing < refresh_period_) spacing = Clock::duration::zero();
+    }
     auto last_generated = Clock::time_point{};
     const UINT generated_flags = DXGI_PRESENT_DO_NOT_WAIT | (flags & DXGI_PRESENT_ALLOW_TEARING);
-    for (uint32_t phase = 1; phase < multiplier && spacing > Clock::duration::zero(); ++phase) {
+    const auto first_phase = batch.FirstPhase();
+    for (uint32_t phase = first_phase; phase < batch.EndPhase() && spacing > Clock::duration::zero(); ++phase) {
       if (batch.cancelled.load(std::memory_order_acquire)) break;
-      const auto target = first_target + spacing * (phase - 1);
+      const auto target = first_target + spacing * (phase - first_phase);
       const auto earliest = std::max(target, last_generated + spacing);
       if (earliest >= base_limit || Clock::now() >= base_limit) break;
-      const auto ready_deadline = std::min(base_limit, earliest + spacing / 2);
+      // A game phase may still fit after its nominal slot. The base deadline
+      // bounds the wait, and a timed media layer is eligible at its midpoint.
+      auto ready_deadline = (batch.media ? earliest : base_limit);
       const auto ready = [&] {
         return (batch.ready_phases.load(std::memory_order_acquire) & (1u << phase)) != 0;
       };
-      if (!nonblocking && !ready()) {
+      const auto duplicate = [&] {
+        return (batch.duplicate_phases.load(std::memory_order_acquire) & (1u << phase)) != 0;
+      };
+      if (!nonblocking && !ready() && !duplicate()) {
         std::unique_lock lock(worker_->mutex);
-        worker_->wake.wait_until(lock, ready_deadline, [&] {
-          return ready() || batch.finished.load(std::memory_order_acquire) || batch.cancelled.load(std::memory_order_acquire);
-        });
+        const auto phase_resolved = [&] {
+          return ready() || duplicate() || batch.finished.load(std::memory_order_acquire) || batch.cancelled.load(std::memory_order_acquire);
+        };
+        if (!worker_->wake.wait_until(lock, ready_deadline, phase_resolved)
+            && !batch.media && last_generated == Clock::time_point{} && base_limit < source_limit
+            && pending.images->input_ready->GetCompletedValue() < batch.input_value) {
+          // The same D3D queue is still producing the source that B will use.
+          // Use the remaining source period, with no second group held ahead of B.
+          base_limit = source_limit;
+          ready_deadline = base_limit;
+          worker_->wake.wait_until(lock, ready_deadline, phase_resolved);
+        }
       }
       if (!ready() || batch.cancelled.load(std::memory_order_acquire)) continue;
       if (nonblocking && Clock::now() < earliest) continue;
       if (Clock::now() >= ready_deadline) continue;
       WaitForTarget(earliest);
-      if (Clock::now() >= ready_deadline) continue;
+      if (Clock::now() >= (batch.media ? base_limit : ready_deadline)) continue;
       const auto image_value = batch.ready_values[phase - 1];
       auto* image_fence = pending.images->image_ready.Get();
       const auto completed = image_fence->GetCompletedValue();
       if (image_value == 0 || completed == UINT64_MAX || completed < image_value) continue;
       // This is an observed completed value, never a wait for future CUDA work.
       if (FAILED(queue_->Wait(image_fence, image_value))) break;
-      auto* gui = (history_->layered ? pending.images->gui[batch.previous].Get() : nullptr);
+      auto* gui = batch.media ? (batch.media->has_ui ? pending.images->gui[batch.current].Get() : nullptr)
+                              : (history_->layered ? pending.images->gui[batch.previous].Get() : nullptr);
       uint32_t destination_index = 0;
       uint64_t read_done = 0;
       const auto copy = CopyToBackbuffer(nullptr, D3D12_RESOURCE_STATE_COMMON, &pending.images->outputs[phase - 1],

@@ -696,16 +696,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.temporal_provider_consumer = provider_consumer;
     stream.temporal_frontend = (stream.temporal_fg_owner ? reinterpret_cast<uintptr_t>(frontend) : 0);
     stream.temporal_vfg_source = {};
-    if (vfg_window && stream.temporal_fg_owner) {
-      stream.temporal_vfg_source = {
-          .frontend = reinterpret_cast<uintptr_t>(frontend),
-          .application_color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
-              reinterpret_cast<ID3D12Resource*>(color.handle))),
-          .buffer_generation = application_identity.buffer_generation,
-          .application_attempt = application_identity.application_attempt,
-          .source_epoch = application_identity.buffer_generation,
-          .source_sequence = stream.application_sequence};
-    } else if (stream.temporal_vfg_status.has_value()) {
+    if ((!vfg_window || !stream.temporal_fg_owner) && stream.temporal_vfg_status.has_value()) {
       stream.temporal_vfg_status.reset();
       actual.generated_submitted = false;
       ++stream.temporal_fg_pacing_reset;
@@ -799,7 +790,18 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                                                           : space == reshade::api::color_space::scrgb  ? temporal_guides::Encoding::SCRGB
                                                                                                        : temporal_guides::Encoding::SDR)};
     const temporal_media::Resource media_resource{color.handle, 0};
+    stream.temporal_media_due = {};
     stream.temporal_media_source = temporal_media::registry.Resolve(media_resource, application);
+    if (vfg_window && stream.temporal_fg_owner) {
+      stream.temporal_vfg_source = {
+          .frontend = reinterpret_cast<uintptr_t>(frontend),
+          .application_color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
+              reinterpret_cast<ID3D12Resource*>(color.handle))),
+          .buffer_generation = application_identity.buffer_generation,
+          .application_attempt = application_identity.application_attempt,
+          .source_epoch = application_identity.buffer_generation,
+          .source_sequence = stream.application_sequence};
+    }
     if (!stream.temporal_media_source.associated) {
       stream.temporal_media_route.reset();
       if (const auto media = temporal_media::registry.Inspect(media_resource);
@@ -830,7 +832,6 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         return;
       }
     }
-    stream.temporal_media_due = {};
     if (stream.temporal_media_source.associated) {
       LARGE_INTEGER counter{}, frequency{};
       if (QueryPerformanceCounter(&counter) && QueryPerformanceFrequency(&frequency)) {
@@ -1758,14 +1759,45 @@ inline bool PrepareIndependentWindow(
     if (!source.Matches(reinterpret_cast<uintptr_t>(source_frame->application),
           reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(source_frame->application_color)),
           source_frame->buffer_generation, source_frame->application_attempt, source.source_epoch, source.source_sequence)) return false;
-    frame->source_epoch = source.source_epoch;
-    frame->source_sequence = source.source_sequence;
     frame->color_version = source.application_attempt;
     frame->source_time_ns = stream.application_time_ns;
     frame->frame_time_ms = stream.application_interval_ms;
     frame->discontinuity = stream.temporal_game_reset;
     frame->nr_edited = stream.temporal_delivery.edited;
-    frame->media.identified = stream.temporal_media_source.associated || stream.temporal_source_pending;
+    const auto& media = stream.temporal_media_source;
+    const auto& pair = stream.temporal_source.pair;
+    frame->media = {.identified = media.associated || stream.temporal_source_pending};
+    if (frame->media.identified) {
+      frame->source_time_ns = 0;
+      frame->frame_time_ms = 0.f;
+      source.source_epoch = 0;
+      source.source_sequence = 0;
+      if (media.associated && pair.current.source.sequence == media.frame.source.sequence
+          && temporal_guides::SameSequence(pair.current, media.frame)) {
+        source.source_epoch = stream.temporal_epoch;
+        source.source_sequence = media.frame.source.sequence;
+        frame->discontinuity |= stream.temporal_source_new && !pair.continuous;
+        frame->media.observed_timing = !media.metadata.public_pts;
+        if (const auto pts = media.frame.time.Seconds(); media.metadata.public_pts
+            && media.frame.time.kind == temporal_guides::ClockKind::MEDIA_PTS && pts && pts == pair.current.time.Seconds()) {
+          const auto pts_ns = *pts * 1'000'000'000.L;
+          if (pts_ns >= INT64_MIN && pts_ns < static_cast<long double>(INT64_MAX)) {
+            frame->source_time_ns = static_cast<int64_t>(pts_ns);
+            frame->frame_time_ms = temporal_guides::SourceIntervalMs(pair);
+            frame->media.base_due_qpc = stream.temporal_media_due.base_due_qpc;
+            frame->media.clock = stream.temporal_media_due.clock;
+          }
+        }
+      } else {
+        frame->discontinuity = true;
+      }
+    } else if (stream.temporal_source_new && pair.previous.content == temporal_guides::Content::MEDIA) {
+      frame->discontinuity = true;
+    }
+    frame->source_epoch = source.source_epoch;
+    frame->source_sequence = source.source_sequence;
+    stream.temporal_vfg_source.source_epoch = source.source_epoch;
+    stream.temporal_vfg_source.source_sequence = source.source_sequence;
     frame->enabled = true;
     return true;
   }

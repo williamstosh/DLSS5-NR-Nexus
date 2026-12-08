@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "vfg_configuration.hpp"
+#include "vfg_endpoint_dx12.hpp"
 #include "vfg_generator_dx12_abi.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::vfg {
@@ -72,6 +73,7 @@ struct PhaseResult {
   Error error;
   uint32_t output_slot = 0;
   uint64_t ready_value = 0;
+  bool duplicate_endpoint = false;
 
   explicit operator bool() const noexcept { return error.Ok() && ready_value != 0; }
 };
@@ -172,6 +174,7 @@ struct Resources {
   unsigned char image_layout = 0;
   std::array<Slot, INPUT_SLOT_COUNT> inputs{};
   std::array<Slot, MAX_OUTPUT_SLOTS> outputs{};
+  EndpointComparison endpoints;
   CudaContext context = nullptr;
   CudaStream stream = nullptr;
   CudaSemaphore input_semaphore = nullptr;
@@ -539,6 +542,10 @@ class Generator {
     for (auto& slot : resources.inputs) {
       if (const auto allocated = resources.AllocateSlot(slot); !allocated.Ok()) return fail(allocated);
     }
+    if (const auto result = resources.endpoints.Initialize(info.device, info.width, info.height, pitch, info.format);
+        FAILED(result)) {
+      return fail({Status::D3D12_FAILED, "Initialize endpoint comparison", result});
+    }
 
     if (const int result = vfx.create("VideoFrameGeneration", &resources.effect); result != 0) {
       return fail({Status::MODEL_LOAD_FAILED, "NvVFX_CreateEffect", result});
@@ -627,6 +634,8 @@ class Generator {
     };
     // The pair retains its lease even when setup fails after the CUDA wait.
     multiplier_ = multiplier;
+    previous_slot_ = previous;
+    current_slot_ = current;
     failure_ = prepare();
     if (!failure_.Ok() && resources.Drain().Ok()) {
       multiplier_ = 0;
@@ -712,9 +721,18 @@ class Generator {
       failure_ = {Status::OUTPUT_NOT_READY, "OutputFence"};
       return {.error = failure_};
     }
+    bool duplicate_endpoint = false;
+    // An SDK cut fallback can return either endpoint, depending on the phase.
+    // Certify distinct visible color before publishing that phase to the presenter.
+    if (const auto compared = resources.endpoints.Compare(resources.inputs[previous_slot_].buffer.Get(),
+             resources.inputs[current_slot_].buffer.Get(), output.buffer.Get(), &duplicate_endpoint);
+        FAILED(compared)) {
+      failure_ = {Status::D3D12_FAILED, "VFG endpoint comparison", compared};
+      return {.error = failure_};
+    }
     last_phase_ = phase;
     used_outputs_ |= 1u << output_slot;
-    return {.output_slot = output_slot, .ready_value = output_value};
+    return {.output_slot = output_slot, .ready_value = output_value, .duplicate_endpoint = duplicate_endpoint};
   }
 
   // A successful return retires the CUDA read lease for the entire pair.
@@ -787,6 +805,7 @@ class Generator {
   Error failure_{};
   uint64_t next_output_value_ = 1;
   uint32_t multiplier_ = 0;
+  uint32_t previous_slot_ = 0, current_slot_ = 0;
   uint32_t last_phase_ = 0;
   uint32_t used_outputs_ = 0;
 };

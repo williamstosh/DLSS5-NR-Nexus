@@ -26,7 +26,7 @@ int main() {
     constexpr int dev = 0;
 #endif
     std::cout << "PASS standalone NVIDIA VFG window evidence=WARP+MOCK dev=" << dev
-              << " phase-admission base-retry gui-retirement resize\n";
+              << " phase-admission base-retry gui-retirement resize endpoint-duplicates media-midpoint late-phase-budget\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "FAIL " << error.what() << '\n';

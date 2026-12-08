@@ -1079,7 +1079,15 @@ class FrontendDx12 final : public IDXGISwapChain4 {
                     && parameters->pDirtyRects[0].top == 0
                     && parameters->pDirtyRects[0].right == static_cast<LONG>(description.Width)
                     && parameters->pDirtyRects[0].bottom == static_cast<LONG>(description.Height))));
-        if (!gui_drawn) {
+        const bool vfg_media = nvidia_vfg_output && frame.media.identified;
+        if (vfg_media && gui_drawn) {
+          // The host GUI capture describes this base draw. Keep its baked
+          // color out of the midpoint history until a clean input is proven.
+          frame.media.base_due_qpc = 0;
+          frame.media.interpolation_ui_known = false;
+          frame.media.interpolation_ui = nullptr;
+        }
+        if (!gui_drawn || vfg_media) {
           functions.prepare(window_owner, &frame, &pending_receipt);
         } else if (gui.ticket != 0 && host_gui_capture.ticket == gui.ticket && slot.host_gui.reader == nullptr
                    && gui.application_color == reinterpret_cast<uintptr_t>(application.Get()) && full_source

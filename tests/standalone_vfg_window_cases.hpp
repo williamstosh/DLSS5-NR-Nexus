@@ -64,6 +64,7 @@ struct WorkerScript {
   std::promise<void> ready, exited;
   std::promise<std::shared_ptr<vfg::Batch>> phases_published;
   std::binary_semaphore release{0};
+  std::chrono::milliseconds first_phase_delay{};
   bool forced_release = false;
   HRESULT retirement_result = E_PENDING;
 };
@@ -95,9 +96,14 @@ inline void RunWorker(vfg::Worker& worker) {
   const bool inputs_ready = input_event != nullptr
       && SUCCEEDED(input_fence->SetEventOnCompletion(batch->input_value, input_event.get()))
       && WaitForSingleObject(input_event.get(), 1000) == WAIT_OBJECT_0;
+  if (script->first_phase_delay > 0ms) std::this_thread::sleep_for(script->first_phase_delay);
   lock.lock();
   batch->ready_values = {1, 2, 3};
-  if (inputs_ready && SUCCEEDED(script->images->image_ready->Signal(1))
+  if (inputs_ready && script->first_phase_delay > 0ms && SUCCEEDED(script->images->image_ready->Signal(1))) {
+    batch->ready_phases.store((1u << 1), std::memory_order_release);
+  } else if (inputs_ready && batch->media && SUCCEEDED(script->images->image_ready->Signal(3))) {
+    batch->ready_phases.store((1u << 1) | (1u << 2) | (1u << 3), std::memory_order_release);
+  } else if (inputs_ready && SUCCEEDED(script->images->image_ready->Signal(1))
       && SUCCEEDED(script->images->image_ready->Signal(2))) {
     // Phase 2 advanced the real timeline during cleanup without a success
     // receipt. Phase 3 has a value and a receipt but its fence is still held.
@@ -137,6 +143,8 @@ struct Case {
   DXGI_FORMAT format = FORMAT;
   DXGI_COLOR_SPACE_TYPE window_color_space = SDR_SPACE;
   vfg::Settings settings{.enabled = true, .model = 1, .multiplier = 4};
+  backend::WindowMediaTimingDx12 media;
+  float frame_time_ms = 800.f;
   std::array<PhysicalPresent, 12> presents;
   std::array<Submission, 12> submissions;
   size_t present_count = 0, submission_count = 0, preparations = 0, physical_tests = 0;
@@ -255,12 +263,13 @@ inline ComPtr<IDXGISwapChain4> OpenFrontend(Case* test, HWND window, DXGI_COLOR_
           }},
       .callbacks = {
           .prepare = +[](const dxgi::Dx12SourceFrame* source, backend::WindowFrameDx12* frame, void* context) noexcept {
-            ++static_cast<Case*>(context)->preparations;
+             auto& test = *static_cast<Case*>(context);
+             ++test.preparations;
             frame->source_epoch = source->buffer_generation;
             frame->source_sequence = source->application_attempt;
             frame->color_version = source->application_attempt;
-            // Give all three phases time even on a loaded software adapter.
-            frame->frame_time_ms = 800.f;
+             frame->frame_time_ms = test.frame_time_ms;
+             frame->media = test.media;
             frame->enabled = true;
             return true;
           },
@@ -309,7 +318,67 @@ inline void Upload(d3d12_test::Gpu* gpu, ID3D12Resource* resource, const std::ve
   gpu->Transition(resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
 }
 
-inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE color_space) {
+enum class FixtureCase { ORDINARY, MEDIA_CAPTION, MEDIA_EMPTY, LATE_FIRST_PHASE };
+
+inline void SubmitBase(Case* test, IDXGISwapChain4* frontend, const Pixel& color) {
+  ComPtr<ID3D12Resource> app;
+  Check(frontend->GetBuffer(frontend->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&app)) == S_OK, "fixture B buffer");
+  Upload(test->gpu, app.Get(), Pixels(WIDTH, color));
+  test->gpu->Submit();
+  Check(frontend->Present(0, 0) == S_OK, "fixture B accepted");
+}
+
+inline void RunMediaMidpoint(Case* test, IDXGISwapChain4* frontend, FixtureCase scenario) {
+  constexpr Pixel BASE_A{41, 75, 112, 255}, BASE_B{92, 26, 37, 255}, BASE_C{22, 106, 24, 255};
+  constexpr Pixel CAPTION{211, 191, 168, 255};
+  auto* gpu = test->gpu;
+  ComPtr<ID3D12Resource> layer;
+  if (scenario == FixtureCase::MEDIA_CAPTION) {
+    layer = gpu->Texture(WIDTH, HEIGHT, FORMAT);
+    Upload(gpu, layer.Get(), Pixels(WIDTH, CLEAR_PIXEL, &CAPTION));
+    gpu->Submit();
+  }
+  LARGE_INTEGER frequency{}, qpc{};
+  Check(QueryPerformanceFrequency(&frequency) && QueryPerformanceCounter(&qpc), "media fixture clock");
+  const auto interval = frequency.QuadPart * 4 / 5;
+  const auto first_due = qpc.QuadPart - interval / 8;
+  test->media = {.identified = true, .base_due_qpc = first_due, .clock = 1};
+  SubmitBase(test, frontend, BASE_A);
+  CheckPresent(*test, 0, S_OK, Pixels(WIDTH, BASE_A), "first media B keeps the full scene");
+  Check(test->submissions[0].receipt.result == backend::WindowResult::MEDIA_BASE_ONLY, "first media B seeds timing");
+
+  test->media.base_due_qpc += interval;
+  test->media.interpolation_ui_known = true;
+  test->media.interpolation_ui = layer.Get();
+  SubmitBase(test, frontend, BASE_B);
+  CheckPresent(*test, 1, S_OK, Pixels(WIDTH, GENERATED_COLORS[1], layer ? &CAPTION : nullptr),
+               "4x identified media presents only the trusted midpoint with its exact layer");
+  CheckPresent(*test, 2, S_OK, Pixels(WIDTH, BASE_B), "media midpoint leaves the source B untouched");
+  Check(test->present_count == 3 && test->submissions[1].receipt.generation_scheduled,
+        "media 4x omits both unproven quarter phases");
+
+  test->media.base_due_qpc += interval;
+  test->media.interpolation_ui_known = false;
+  test->media.interpolation_ui = nullptr;
+  SubmitBase(test, frontend, BASE_C);
+  CheckPresent(*test, 3, S_OK, Pixels(WIDTH, BASE_C), "media with unknown layer retains full B");
+  Check(test->present_count == 4 && !test->submissions[2].receipt.generation_scheduled,
+        "unknown layer never reuses the preceding midpoint or becomes known empty");
+}
+
+inline void RunLateFirstPhase(Case* test, IDXGISwapChain4* frontend) {
+  constexpr Pixel BASE_A{53, 69, 94, 255}, BASE_B{185, 29, 69, 255};
+  SubmitBase(test, frontend, BASE_A);
+  std::this_thread::sleep_for(80ms);
+  SubmitBase(test, frontend, BASE_B);
+  CheckPresent(*test, 1, S_OK, Pixels(WIDTH, GENERATED_COLORS[0]),
+               "VFG admits a completed phase that still fits before the base deadline");
+  CheckPresent(*test, 2, S_OK, Pixels(WIDTH, BASE_B), "late VFG phase preserves the base");
+  Check(test->present_count == 3, "unfinished phases cannot hold the base beyond its deadline");
+}
+
+inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE color_space,
+                              FixtureCase scenario = FixtureCase::ORDINARY) {
   Check(active == nullptr && IsWindow(window), "VFG requires an unused real HWND fixture");
   const auto frame_pixels = [format](UINT width, const Pixel& scene, const Pixel* left = nullptr) {
     if (format != HDR10_FORMAT) return Pixels(width, scene, left);
@@ -375,6 +444,11 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   Check(images.compositor_ready, "VFG real GUI compositor");
 
   Case test{.gpu = gpu, .format = format, .fake_worker = true};
+  if (scenario == FixtureCase::LATE_FIRST_PHASE) {
+    test.settings.multiplier = 3;
+    test.frame_time_ms = 180.f;
+    script->first_phase_delay = 50ms;
+  }
   active = &test;
   worker_script.store(script);
   bool release_requested = false;
@@ -407,6 +481,14 @@ inline void RunPhaseLifecycle(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT for
   const auto latency = frontend->GetFrameLatencyWaitableObject();
   Check(latency != nullptr && frontend->SetMaximumFrameLatency(BUFFERS) == S_OK, "VFG real frame capacity");
   const std::unique_ptr<void, decltype(&CloseHandle)> latency_handle(latency, &CloseHandle);
+  if (scenario == FixtureCase::LATE_FIRST_PHASE) {
+    RunLateFirstPhase(&test, frontend.Get());
+    return;
+  }
+  if (scenario != FixtureCase::ORDINARY) {
+    RunMediaMidpoint(&test, frontend.Get(), scenario);
+    return;
+  }
 
   const auto read_texture = [&](ID3D12Resource* resource) {
     auto transfer = gpu->CreateTextureTransfer(resource);
@@ -703,10 +785,52 @@ inline void RunMissingSdk(d3d12_test::Gpu* gpu, HWND window, DXGI_FORMAT format,
   Check(settled, "VFG reports missing runtime or an unsupported color space");
 }
 
+inline void RunEndpointComparison(d3d12_test::Gpu* gpu) {
+  constexpr UINT WIDTH = 67, HEIGHT = 11, ROW_PITCH = 512;
+  constexpr size_t WORDS = ROW_PITCH / sizeof(uint32_t);
+  constexpr size_t BYTES = ROW_PITCH * HEIGHT;
+  constexpr uint32_t A = 0xc43f1387u, B = 0xc6b3d03au;
+  const auto make_input = [&](uint32_t color, uint32_t padding, uint32_t last) {
+    auto source = gpu->Buffer(BYTES, D3D12_HEAP_TYPE_UPLOAD);
+    auto target = gpu->Buffer(BYTES, D3D12_HEAP_TYPE_DEFAULT);
+    const D3D12_RANGE no_reads{};
+    uint32_t* pixels = nullptr;
+    Check(source->Map(0, &no_reads, reinterpret_cast<void**>(&pixels)) == S_OK, "VFG endpoint upload");
+    std::fill_n(pixels, WORDS * HEIGHT, padding);
+    for (UINT row = 0; row < HEIGHT; ++row) std::fill_n(pixels + row * WORDS, WIDTH, color);
+    pixels[(HEIGHT - 1) * WORDS + WIDTH - 1] = last;
+    source->Unmap(0, nullptr);
+    gpu->list->CopyResource(target.Get(), source.Get());
+    gpu->Transition(target.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    gpu->Submit();
+    return target;
+  };
+  const auto previous = make_input(A, 0u, A);
+  const auto current = make_input(B, 0u, B);
+  const auto copy = make_input(A & 0x3fffffffu, 0xffffffffu, A & 0x3fffffffu);
+  const auto moved = make_input(A, 0u, A ^ 0x10000000u);
+  backend::vfg::EndpointComparison endpoints;
+  Check(endpoints.Initialize(gpu->device.Get(), WIDTH, HEIGHT, ROW_PITCH, HDR10_FORMAT) == S_OK,
+        "VFG endpoint shader creates on WARP");
+  bool duplicate = false;
+  Check(endpoints.Compare(previous.Get(), current.Get(), copy.Get(), &duplicate) == S_OK && duplicate,
+        "VFG drops a previous endpoint despite alpha and row-padding changes");
+  Check(endpoints.Compare(previous.Get(), current.Get(), current.Get(), &duplicate) == S_OK && duplicate,
+        "VFG drops an exact copy of the next endpoint");
+  Check(endpoints.Compare(previous.Get(), current.Get(), moved.Get(), &duplicate) == S_OK && !duplicate,
+        "VFG keeps a 10-bit image change away from the sample grid");
+  Check(endpoints.Compare(previous.Get(), previous.Get(), copy.Get(), &duplicate) == S_OK && !duplicate,
+        "VFG permits the same static image when both endpoints are equal");
+}
+
 inline void Run(d3d12_test::Gpu* gpu, HWND window) {
+  RunEndpointComparison(gpu);
   RunMissingSdk(gpu, window, FORMAT, SDR_SPACE);
   RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE);
   RunPhaseLifecycle(gpu, window, HDR10_FORMAT, HDR10_SPACE);
+  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::MEDIA_CAPTION);
+  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::MEDIA_EMPTY);
+  RunPhaseLifecycle(gpu, window, FORMAT, SDR_SPACE, FixtureCase::LATE_FIRST_PHASE);
   RunMissingSdk(gpu, window, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
 }
 }  // namespace standalone_vfg_window_cases
