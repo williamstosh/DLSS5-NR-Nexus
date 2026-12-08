@@ -7,7 +7,9 @@ Software runs Suite all, existing independent stage/resolution/FG cases,
 the core ordinary/DEV parity, and the CI evidence and Publishing tool tests.
 Core reuses exact ordinary suite receipts and independent runs when available.
 ReuseAllOutputDirectory may reuse a completed all run only when its source and
-recorded inputs still match.
+recorded inputs still match. ResumeFrom uses a prior Software output, reuses
+its verified all output and matching successful independent cases, and runs
+failed or unreached cases in a new OutputDirectory.
 NativeGpu runs real D3D12 with model stand-ins. NativeNgx requires the FG case's
 native inline handoff report and the paired full/on-demand adaptive preparation
 cost reports. NativeNgx requires an explicit SR runtime.
@@ -19,6 +21,7 @@ param(
     [ValidateSet('Software','NativeGpu','NativeNgx','CandidateAcceptance')][string]$Mode = 'Software',
     [string]$OutputDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) ('tmp/release-preflight/' + [guid]::NewGuid().ToString('N'))),
     [string]$ReuseAllOutputDirectory,
+    [string]$ResumeFrom,
     [string]$BuildProject = (Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dlss5.vcxproj'),
     [string]$ShaderIncludeDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dlss5.include'),
     [switch]$RefreshFg,
@@ -84,6 +87,76 @@ function Archive-NativeExecutable([string]$Directory) {
     }
 }
 
+function Read-IndependentCheckpoint([string]$Directory, [string]$Fingerprint) {
+    if (!$Directory) { return }
+    Assert-TestArtifactPath $Directory
+    $receiptPath = Join-Path $Directory 'checkpoint.json'
+    if (!(Test-Path -LiteralPath $receiptPath -PathType Leaf)) { return }
+    try {
+        $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json -AsHashtable
+        $state = Get-Content -LiteralPath (Join-Path $Directory 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
+        if ($state.status -cne 'Passed' -or $receipt.schema -cne 'nr-nexus-preflight-case/1' -or
+            $receipt.identity -cne $Fingerprint) { return }
+        foreach ($name in @('test.stdout.log','test.stderr.log')) {
+            if ((Get-FileHash -LiteralPath (Join-Path $Directory $name)).Hash -cne $receipt.logs[$name]) { return }
+        }
+        return $receipt
+    } catch {
+        Write-Warning "Ignoring unusable checkpoint: $Directory ($($_.Exception.Message))"
+    }
+}
+
+function Write-IndependentCheckpoint([string]$Directory, [string]$Fingerprint, [string]$SourceCommit) {
+    $receipt = @{schema='nr-nexus-preflight-case/1';identity=$Fingerprint;sourceCommit=$SourceCommit;logs=@{}}
+    foreach ($name in @('test.stdout.log','test.stderr.log')) {
+        $receipt.logs[$name] = (Get-FileHash -LiteralPath (Join-Path $Directory $name)).Hash
+    }
+    $path = Join-Path $Directory 'checkpoint.json'
+    [IO.File]::WriteAllText("$path.tmp", ($receipt | ConvertTo-Json -Depth 4))
+    [IO.File]::Move("$path.tmp", $path)
+}
+
+$resumeFg = $null
+if ($ResumeFrom) {
+    if ($Mode -ne 'Software') { throw '-ResumeFrom requires Software mode.' }
+    $ResumeFrom = [IO.Path]::GetFullPath($ResumeFrom)
+    Assert-TestArtifactPath $ResumeFrom
+    $prior = Get-Content -LiteralPath (Join-Path $ResumeFrom 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
+    if ([IO.Path]::GetFileName($prior.entry) -cne 'run-release-preflight.ps1') {
+        throw 'ResumeFrom must identify a prior release preflight.'
+    }
+    $originPath = Join-Path $ResumeFrom 'all-origin.json'
+    $priorResult = Join-Path $ResumeFrom 'result.json'
+    $origin = if (Test-Path -LiteralPath $originPath -PathType Leaf) {
+        Get-Content -LiteralPath $originPath -Raw | ConvertFrom-Json -AsHashtable
+    } elseif (Test-Path -LiteralPath $priorResult -PathType Leaf) {
+        (Get-Content -LiteralPath $priorResult -Raw | ConvertFrom-Json -AsHashtable)['allEvidence']
+    }
+    $resumeAll = if ($origin -and $origin['directory']) { $origin.directory } else { Join-Path $ResumeFrom 'all' }
+    $resumeFg = if ($origin) { $origin['fgDirectory'] }
+    $sameSetup = $true
+    if ($origin -and $origin['setup']) {
+        foreach ($key in @('BuildProject','ShaderIncludeDirectory','PythonExecutable','VulkanIncludeDirectory')) {
+            $value = Get-Variable -Name $key -ValueOnly
+            if ($PSBoundParameters.ContainsKey($key) -and $value -ne $origin.setup[$key]) { $sameSetup = $false }
+            if (!$PSBoundParameters.ContainsKey($key)) { Set-Variable -Name $key -Value $origin.setup[$key] }
+        }
+    }
+    if (!$sameSetup) { $resumeFg = $null }
+    if ($sameSetup -and !$ReuseAllOutputDirectory -and $resumeAll) {
+        Assert-TestArtifactPath $resumeAll
+        $marker = Join-Path $resumeAll 'artifact-lifecycle.json'
+        if ((Test-Path -LiteralPath $marker -PathType Leaf) -and
+            (Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json -AsHashtable).status -ceq 'Passed') {
+            $ReuseAllOutputDirectory = $resumeAll
+        }
+    }
+    $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
+    if ($OutputDirectory -eq $ResumeFrom -or $OutputDirectory.StartsWith(
+        $ResumeFrom + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Resume needs a new output directory outside the previous output.'
+    }
+}
 $OutputDirectory = Initialize-TestOutput $OutputDirectory
 $source = (& git --no-optional-locks -C $repo rev-parse HEAD).Trim()
 $previousCl = $env:CL
@@ -125,6 +198,9 @@ try {
         $compileInputs = @{BuildProject=$BuildProject; ShaderIncludeDirectory=$ShaderIncludeDirectory}
         $all = if ($ReuseAllOutputDirectory) { [IO.Path]::GetFullPath($ReuseAllOutputDirectory) } else { Join-Path $OutputDirectory 'all' }
         Assert-TestArtifactPath $all
+        $originPath = Join-Path $OutputDirectory 'all-origin.json'
+        $setup = $compileInputs + @{PythonExecutable=$PythonExecutable;VulkanIncludeDirectory=$VulkanIncludeDirectory}
+        @{directory=$all;setup=$setup} | ConvertTo-Json | Set-Content -LiteralPath $originPath -Encoding utf8
         if (-not $ReuseAllOutputDirectory) {
             $arguments = @{Suite=@('all');SoftwareOnly=$true;UiPreview='None';OutputDirectory=$all
                 RetentionMode='Standard';DevControlMode='Off'}
@@ -138,19 +214,26 @@ try {
         # actual code and dependencies, including uncommitted fixture fixes.
         & git --no-optional-locks -C $repo diff --quiet $allState.sourceCommit $source -- tools/run-tests.ps1 tests/test-support.ps1
         if ($LASTEXITCODE -ne 0) { throw 'Suite all runner changed; run a fresh all precheck.' }
-        $fgDirectory = Join-Path $all 'fg-native'
+        $originalFg = Join-Path $all 'fg-native'
+        $fgDirectory = $originalFg
+        if (!$RefreshFg -and $resumeFg -and $all -eq $resumeAll) {
+            Assert-TestArtifactPath $resumeFg
+            $fgDirectory = $resumeFg
+        }
         if ($RefreshFg) {
             $fgRoot = Join-Path $OutputDirectory 'refreshed-fg'
             # No NativeCase: preserve the default groups before additions.
             & (Join-Path $PSScriptRoot 'run-tests.ps1') -Suite fg-native -DevControlMode Off -SoftwareOnly -UiPreview None -OutputDirectory $fgRoot @compileInputs
             $fgDirectory = Join-Path $fgRoot 'fg-native'
         }
+        @{directory=$all;fgDirectory=$fgDirectory;setup=$setup} | ConvertTo-Json | Set-Content -LiteralPath $originPath -Encoding utf8
+        $differentFg = $fgDirectory -ne $originalFg
         $verified = @{}
         $checkoutEquivalent = @{}
         $inputFiles = @(Get-ChildItem -LiteralPath $all -Filter '*inputs.json' -File -Recurse | Where-Object {
-            -not $RefreshFg -or $_.DirectoryName -ne (Join-Path $all 'fg-native')
+            !$differentFg -or $_.DirectoryName -ne $originalFg
         })
-        if ($RefreshFg) { $inputFiles += Get-Item (Join-Path $fgDirectory 'inputs.json') }
+        if ($differentFg) { $inputFiles += Get-Item (Join-Path $fgDirectory 'inputs.json') }
         foreach ($file in $inputFiles) {
             $data = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json -AsHashtable
             $inputs = if ($data -is [Collections.IDictionary]) { $data['inputs'] } else { $data }
@@ -225,13 +308,47 @@ try {
         $plan += @($bridgeCases | ForEach-Object { @{name="bridge/$_";log="bridge-$_";exe=(Join-Path $all 'bridge-motion/d3d11_bridge_motion_tests.exe');arguments=@('--warp',"--$_");evidence='WARP+MOCK'} })
         foreach ($case in $plan) { $checks.Add(@{name=$case.name;status='NotRun';reason='not reached';evidence=$case.evidence}) }
         $reusableCases = @{}
+        $runnerHashes = @((Get-FileHash -LiteralPath $PSCommandPath).Hash,
+            (Get-FileHash -LiteralPath (Join-Path $repo 'tests/test-support.ps1')).Hash)
+        $runtimeIdentity = [ordered]@{
+            os=[Environment]::OSVersion.VersionString
+            architecture=[Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+            flags=@(Get-ChildItem Env:NR_NEXUS_TEST_* | Where-Object Name -NotIn @('NR_NEXUS_TEST_RETENTION','NR_NEXUS_TEST_KEEP_RAW') |
+                Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" })
+        }
+        $caseInputs = @{}
         foreach ($case in $plan) {
             $record = $checks | Where-Object name -EQ $case.name
             $caseOutput = Initialize-TestOutput (Join-Path $extra $case.log)
             $record['logs'] = $caseOutput
             try {
-                $record['executableSha256'] = (Get-FileHash $case.exe).Hash
-                Invoke-TestProcess $case.exe $caseOutput 'test' $case.arguments -TimeoutMilliseconds 180000
+                if (!$caseInputs.ContainsKey($case.exe)) {
+                    $manifest = Join-Path (Split-Path -Parent $case.exe) 'inputs.json'
+                    $caseInputs[$case.exe] = @((Get-FileHash -LiteralPath $case.exe).Hash,
+                        (Get-FileHash -LiteralPath $manifest).Hash)
+                    $built = (Get-Content -LiteralPath (Join-Path (Split-Path -Parent $case.exe) 'result.json') -Raw |
+                        ConvertFrom-Json -AsHashtable).buildIdentity
+                    if (!$built -or $built.executableSha256 -cne $caseInputs[$case.exe][0] -or
+                        $built.inputsSha256 -cne $caseInputs[$case.exe][1]) {
+                        throw "Independent case inputs differ from build receipt: $($case.exe)"
+                    }
+                }
+                $identityJson = ConvertTo-Json -InputObject @($case.name, $case.arguments, $runnerHashes,
+                    $runtimeIdentity, $caseInputs[$case.exe]) -Compress -Depth 5
+                $fingerprint = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+                    [Text.Encoding]::UTF8.GetBytes($identityJson)))
+                $record['executableSha256'] = $caseInputs[$case.exe][0]
+                $oldCase = if ($ResumeFrom) { Join-Path $ResumeFrom "independent/$($case.log)" }
+                $checkpoint = Read-IndependentCheckpoint $oldCase $fingerprint
+                if ($checkpoint) {
+                    foreach ($name in @('test.stdout.log','test.stderr.log')) {
+                        Copy-Item -LiteralPath (Join-Path $oldCase $name) -Destination (Join-Path $caseOutput $name)
+                    }
+                    $record['reusedFrom'] = $oldCase
+                } else {
+                    Invoke-TestProcess $case.exe $caseOutput 'test' $case.arguments -TimeoutMilliseconds 180000
+                }
+                Write-IndependentCheckpoint $caseOutput $fingerprint $(if ($checkpoint) { $checkpoint.sourceCommit } else { $source })
                 Complete-TestOutput $caseOutput
                 $record.status = 'Passed'; [void]$record.Remove('reason')
                 if ($case.name.StartsWith('fg/')) { $reusableCases[$case.name.Substring(3)] = $record }
@@ -261,7 +378,7 @@ try {
         }
         $core = Join-Path $OutputDirectory 'ci-core'
         & (Join-Path $PSScriptRoot 'ci-core.ps1') -OutputDirectory $core -ReusableSuites $reusableSuites `
-            -ReusableIndependentCases $reusableCases @compileInputs
+            -ReusableIndependentCases $reusableCases -ResumeFrom $(if ($ResumeFrom) { Join-Path $ResumeFrom "ci-core" }) @compileInputs
         $corePath = Join-Path $core 'result.json'
         $coreResult = Get-Content -LiteralPath $corePath -Raw | ConvertFrom-Json -AsHashtable
         $tree = (& git --no-optional-locks -C $repo rev-parse 'HEAD^{tree}').Trim()

@@ -4,7 +4,8 @@ param(
     [string]$BuildProject = (Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dlss5.vcxproj'),
     [string]$ShaderIncludeDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dlss5.include'),
     [hashtable]$ReusableSuites = @{},
-    [hashtable]$ReusableIndependentCases = @{}
+    [hashtable]$ReusableIndependentCases = @{},
+    [string]$ResumeFrom
 )
 
 $ErrorActionPreference = 'Stop'
@@ -205,9 +206,56 @@ try {
 
     $devOutput = Join-Path $OutputDirectory 'dev-suites'
     $devSuites = $explicitOffSuites + 'bridge-motion'
-    & (Join-Path $PSScriptRoot 'run-tests.ps1') -Suite $devSuites `
-        -NativeCase $devCases -BridgeCase $pairedBridgeCases -DevControlMode On `
-        -SoftwareOnly -UiPreview None -OutputDirectory $devOutput -RetentionMode Standard @compileInputs
+    $ordinaryBuilds = @{ 'bridge-motion'=$bridge }
+    foreach ($suite in $explicitOffSuites) { $ordinaryBuilds[$suite] = $ordinary[$suite] }
+    $devBuilds = @{}
+    $devReused = [ordered]@{}
+    $previousDev = @{}
+    if ($ResumeFrom -and (Test-Path -LiteralPath $ResumeFrom -PathType Container)) {
+        Assert-TestArtifactPath $ResumeFrom
+        $previousDevPath = Join-Path $ResumeFrom 'dev-origins.json'
+        if (Test-Path -LiteralPath $previousDevPath -PathType Leaf) {
+            $previousDev = Get-Content -LiteralPath $previousDevPath -Raw | ConvertFrom-Json -AsHashtable
+        }
+    }
+    $neededDev = @(foreach ($suite in $devSuites) {
+        $devBuilds[$suite] = Join-Path $devOutput $suite
+        if ($ResumeFrom) {
+            $candidate = if ($previousDev[$suite]) { $previousDev[$suite] } else { Join-Path $ResumeFrom "dev-suites/$suite" }
+            Assert-TestArtifactPath $candidate
+            $marker = Join-Path $candidate 'artifact-lifecycle.json'
+            if (Test-Path -LiteralPath $marker -PathType Leaf) {
+                try {
+                    $state = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json -AsHashtable
+                    if ($state.status -ceq 'Passed') {
+                        $pair = Assert-ReleaseParityBuildPair $suite $ordinaryBuilds[$suite] $candidate $buildContext
+                        foreach ($case in @($parityCases | Where-Object suite -CEQ $suite)) {
+                            if ($pair.On.cases -cnotcontains $case.name) { throw "Missing DEV invocation: $($case.name)" }
+                            $log = Join-Path $candidate "$($case.log).stdout.log"
+                            $null = Get-CoreCaseReceipt "$suite/$($case.name)" $log $case.receipt.Replace('{dev}', '1')
+                        }
+                        if ($suite -ceq 'fg-native') {
+                            $decisionLog = Join-Path $candidate 'native-present-decision.stdout.log'
+                            $null = Get-CoreCaseReceipt 'native-present-decision' $decisionLog '^PASS case=native-present-decision evidence=WARP\+MOCK dev=1$'
+                        }
+                        $devBuilds[$suite] = $candidate
+                        $devReused[$suite] = $candidate
+                        continue
+                    }
+                } catch { Write-Host ('Re-running DEV {0}: {1}' -f $suite,$_.Exception.Message) }
+            }
+        }
+        $suite
+    })
+    $devBuilds | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'dev-origins.json') -Encoding utf8
+    $summary['reusedDevSuites'] = $devReused
+    if ($neededDev.Count) {
+        $devRun = @{ Suite=$neededDev; DevControlMode='On'; SoftwareOnly=$true; UiPreview='None'
+            OutputDirectory=$devOutput; RetentionMode='Standard' }
+        if ($neededDev -contains 'fg-native') { $devRun.NativeCase = $devCases }
+        if ($neededDev -contains 'bridge-motion') { $devRun.BridgeCase = $pairedBridgeCases }
+        & (Join-Path $PSScriptRoot 'run-tests.ps1') @devRun @compileInputs
+    }
     $monitorPair = [ordered]@{}
     foreach ($mode in 'Off','On') {
         $suiteRoot = if ($mode -eq 'Off') { $suiteOutput } else { $devOutput }
@@ -228,14 +276,12 @@ try {
     if (($after | ConvertTo-Json -Depth 5 -Compress) -cne ($buildContext | ConvertTo-Json -Depth 5 -Compress)) {
         throw 'Core source or locked dependencies changed between the two modes.'
     }
-    $ordinaryBuilds = @{ 'bridge-motion'=$bridge }
-    foreach ($suite in $explicitOffSuites) { $ordinaryBuilds[$suite] = $ordinary[$suite] }
     foreach ($suite in $ordinaryBuilds.Keys) {
         $summary.releaseParity.builds[$suite] = Assert-ReleaseParityBuildPair $suite $ordinaryBuilds[$suite] `
-            (Join-Path $devOutput $suite) $buildContext
+            $devBuilds[$suite] $buildContext
     }
     $ordinaryBuilds['ui'] = Join-Path $suiteOutput 'ui'
-    $devController = Get-Content -LiteralPath (Join-Path $devOutput 'adaptive-resolution/result.json') -Raw | ConvertFrom-Json
+    $devController = Get-Content -LiteralPath (Join-Path $devBuilds['adaptive-resolution'] 'result.json') -Raw | ConvertFrom-Json
     if ($devController.dependency_policy -cne 'passed') { throw 'DEV controller requires STATIC dependency isolation.' }
     $devFg = Join-Path $devOutput 'fg-native'
     $summary.independent += @{name='native-present-decision';status='Passed';evidence='WARP+MOCK'
@@ -255,7 +301,7 @@ try {
                 throw "Missing ordinary invocation: $($case.suite)/$($case.name)"
             }
             $receipt = Compare-ReleaseParityCase $row.id $case (Join-Path $offDirectory $offLogName) `
-                (Join-Path $devOutput "$($case.suite)/$($case.log).stdout.log")
+                (Join-Path $devBuilds[$case.suite] "$($case.log).stdout.log")
             $receipt['suite'] = $case.suite
             $receipt['ordinaryExeSha256'] = $pair.Off.executableSha256
             $receipt['devExeSha256'] = $pair.On.executableSha256
