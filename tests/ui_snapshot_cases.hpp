@@ -1287,9 +1287,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       check(shows(scenario.language == 14 ? "深度估算器" : "Depth estimator"),
             "the generation page draws the full localized depth estimator label");
-      const auto fg_settings = find("open_fg_diagnostics").window;
-      choose_setting(fg_settings, runtime::kSetMissingDepthPolicy, "Intermittent DA2 + reprojection");
-      choose_setting(fg_settings, runtime::kSetMissingDepthPolicy, "Fixed plane");
+      choose_setting(find("open_fg_diagnostics").window, runtime::kSetMissingDepthPolicy, "Fixed plane");
       check(runtime::kSetMissingDepthPolicy.Get() == 0.f
                 && runtime::ReadPresentRestoreRaw(runtime::kSetMissingDepthPolicy.key) == "0",
             "the generation page changes the shared request and INI");

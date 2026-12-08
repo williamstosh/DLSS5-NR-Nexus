@@ -48,7 +48,7 @@ This page describes the features in v1.0.0. See the guide for compatibility cond
 
 | Feature | What you can use it for |
 | --- | --- |
-| **Estimate missing motion and choose shared depth** | Turn on **Optical flow and depth estimation** to use NVIDIA Optical Flow or AMD Optical Flow when game motion is unavailable. Present NR, Nexus DLAA and independent FG share the depth estimator: Fixed plane (default), DA2 every frame, and Intermittent DA2 + reprojection. Estimation is off by default; valid game guides can still be used. [Setup and checks](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
+| **Estimate missing motion and choose shared depth** | Turn on **Optical flow and depth estimation** to use NVIDIA Optical Flow or AMD Optical Flow when game motion is unavailable. Present NR, Nexus DLAA and independent FG share the depth estimator: Fixed plane, DA2 every frame, and Intermittent DA2 + reprojection (default). Estimation is off by default; valid game guides can still be used. [Setup and checks](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
 | **Independent frame generation** | Turn on estimation, then enable independent FG for a compatible game without active FG. It can run with NR off. Compatible DX11 Bridge/DX12 windows default to Intel XeSS-FG; Vulkan uses AMD FSR. Nexus-estimated guides are the general route. Selected DirectX paths can instead use game guides that pass their checks; native motion and depth are not a general independent FG capability. Compatible DX11 and DX12 windows can use 3× or 4× XeSS-FG with selectable pacing. With estimated optical flow, independent FG worked in menus and pre-rendered cutscenes in Mafia: Definitive Edition. [Engine, restart and status](docs/USER_GUIDE.md#en-frame-generation) |
 | **Foveated NR and optical-flow accumulation** | Prioritize detail in an adjustable area, and use motion to stabilize NR edits across frames. Both work with the other quality controls on compatible paths. [Quality controls](docs/USER_GUIDE.md#en-quality) |
 | **Nexus optical-flow DLAA** | Smooth edges at the game's output resolution without upscaling. Use it on a compatible path with the game's and other add-ons' temporal upscaling and DLAA disabled. [How to enable it](docs/USER_GUIDE.md#en-estimated-guides-and-fg) |
@@ -311,7 +311,7 @@ NR Nexus 通过 [ReShade](https://reshade.me/) 为兼容游戏提供 NVIDIA DLSS
 
 | 能力 | 玩家用途 |
 | --- | --- |
-| **补足缺失的运动矢量，共用深度设置** | 开启**光流和深度估算**之后，缺少游戏运动矢量时可用 NVIDIA 光流或 AMD 光流。Present NR、Nexus DLAA 和独立补帧共用深度估算器：固定平面（默认）、每帧 DA2 或间歇 DA2＋重投影。估算默认关闭，游戏的有效引导仍可使用。[开启与确认](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
+| **补足缺失的运动矢量，共用深度设置** | 开启**光流和深度估算**之后，缺少游戏运动矢量时可用 NVIDIA 光流或 AMD 光流。Present NR、Nexus DLAA 和独立补帧共用深度估算器：固定平面、每帧 DA2 或间歇 DA2＋重投影（默认）。估算默认关闭，游戏的有效引导仍可使用。[开启与确认](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
 | **独立补帧** | 开启估算后，为未启用其他补帧的兼容游戏开启独立补帧，关闭 NR 时也可使用。兼容 DX11 Bridge／DX12 窗口默认用 Intel XeSS-FG；Vulkan 使用 AMD FSR。独立补帧通常使用 Nexus 估算引导；部分 DirectX 路径可采用通过检查的原生引导，不是所有后端都支持原生运动和深度。兼容的 DX11／DX12 窗口可采用 3×／4× XeSS-FG，并选择排帧方案。使用估算光流时，《Mafia: Definitive Edition》的菜单和预渲染过场已实测可补帧。[引擎、重启与状态](docs/USER_GUIDE.md#zh-frame-generation) |
 | **中心画质优先与光流累积** | 在可调区域优先保留细节，并利用运动信息稳定连续帧的 NR 编辑。兼容路径下可以与其他画质控件搭配。[画质设置](docs/USER_GUIDE.md#zh-quality) |
 | **Nexus 光流 DLAA** | 在游戏输出分辨率平滑边缘，无需放大画面。适用于兼容路径，使用前关闭游戏及其他插件的时域超分和 DLAA。[开启方法](docs/USER_GUIDE.md#zh-estimated-guides-and-fg) |
