@@ -30,6 +30,7 @@ PROVIDERS = (
 PHASES = (3, 0, 2, 4)
 PIXEL_MS = 4200
 PIXEL_BASELINE_SECONDS = .25
+FIRST_TURN_SAMPLE_SECONDS = .45
 
 
 def clock(name="QueryPerformanceCounter"):
@@ -115,12 +116,13 @@ def selected_phase(client, multiplier, check):
 def movement(owner, check):
     events = []
     for delta in (180, -180):
-        for _ in range(3):
+        for pulse in range(3):
             check()
             before = clock()
             desktop.move_camera(owner, delta, 0)
             events.append(dict(dx=delta, begin_qpc=before, end_qpc=clock()))
-            time.sleep(.07)
+            # Isolate the first input in each direction before the fast-turn pulses.
+            time.sleep(FIRST_TURN_SAMPLE_SECONDS if pulse == 0 else .07)
         time.sleep(.3)
     return events
 

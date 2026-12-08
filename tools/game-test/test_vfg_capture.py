@@ -7,6 +7,17 @@ import vfg_capture
 
 
 class VfgPixelCaptureTests(unittest.TestCase):
+    def test_first_turn_input_is_isolated_in_each_direction(self):
+        owner = {"hwnd": 10, "pid": 20, "created": 30}
+        with (mock.patch.object(vfg_capture, "clock", side_effect=range(50, 62)),
+              mock.patch.object(vfg_capture.time, "sleep") as wait,
+              mock.patch.object(vfg_capture.desktop, "move_camera") as move):
+            events = vfg_capture.movement(owner, mock.Mock())
+        self.assertEqual([event["dx"] for event in events], [180, 180, 180, -180, -180, -180])
+        self.assertEqual(move.call_count, 6)
+        self.assertEqual(wait.call_args_list[::4], [mock.call(.45), mock.call(.45)])
+        self.assertEqual(events[3], {"dx": -180, "begin_qpc": 56, "end_qpc": 57})
+
     def test_pixel_receipt_requires_a_valid_frame_copied_before_input(self):
         directory = Path(__file__).resolve().parents[2] / "tmp"
         input_events = [{"begin_qpc": 100, "end_qpc": 103}]
