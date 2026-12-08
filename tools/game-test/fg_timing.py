@@ -369,7 +369,7 @@ def read_vfg_trace(path, pid):
         vfg = provider == VFG_PROVIDER and task == "StandaloneVfgDx12Present"
         worker = provider == VFG_PROVIDER and task == "StandaloneVfgDx12Work"
         release = provider == VFG_PROVIDER and task == "StandaloneVfgPresentFenceSignal"
-        application_present = provider == VFG_PROVIDER and task == "Dx11ApplicationPresent"
+        application_present = provider == VFG_PROVIDER and task in ("Dx11ApplicationPresent", "Dx12ApplicationPresent")
         native = provider == DXGI_PROVIDER and (event_id in DXGI_START or event_id in DXGI_STOP)
         if header or event_pid == pid and (vfg or worker or release or application_present or native):
             fields = {item.get("Name"): item.text for item in element.findall(f"{tag}EventData/{tag}Data")}
@@ -386,7 +386,7 @@ def read_vfg_trace(path, pid):
             elif release:
                 pacing.append(dict(row, fields=fields))
             elif application_present:
-                application.append(dict(row, fields=fields))
+                application.append(dict(row, task=task, fields=fields))
             else:
                 dxgi.append(dict(row, swapchain=etw_int(fields.get("pIDXGISwapChain")),
                                  flags=etw_int(fields.get("Flags")), sync_interval=etw_int(fields.get("SyncInterval")),
@@ -434,7 +434,7 @@ def read_vfg_display(path, pid):
     return rows
 
 
-def index_dx11_application_presents(events):
+def index_application_presents(events):
     calls = defaultdict(list)
     for row in events:
         fields = row["fields"]
@@ -445,17 +445,23 @@ def index_dx11_application_presents(events):
         entry, owner_enter, owner_return, returned = (
             etw_int(fields.get(name)) for name in ("EntryQpc", "OwnerEnterQpc", "OwnerReturnQpc", "ReturnQpc"))
         identity = row["pid"], row["tid"], epoch, sequence
+        dx12 = row.get("task") == "Dx12ApplicationPresent"
+        physical = etw_int(fields.get("PhysicalSwapChain"))
+        if dx12 and not physical:
+            continue
         if (all(identity) and all((frontend, generation, attempt, entry, owner_enter, owner_return, returned))
                 and entry <= owner_enter <= owner_return <= returned <= row["qpc"]):
-            calls[identity].append(dict(frontend=frontend, generation=generation, attempt=attempt,
-                                        entry_qpc=entry, owner_enter_qpc=owner_enter,
-                                        owner_return_qpc=owner_return, return_qpc=returned))
+            name = "dx12_application_present" if dx12 else "dx11_application_present"
+            payload = dict(frontend=frontend, generation=generation, attempt=attempt,
+                           entry_qpc=entry, owner_enter_qpc=owner_enter,
+                           owner_return_qpc=owner_return, return_qpc=returned)
+            calls[identity].append((name, physical, payload))
     return calls
 
 
 def reduce_vfg_timeline(trace, displays=None):
     indexed_calls = index_dxgi_presents(trace["dxgi"])
-    application_calls = index_dx11_application_presents(trace.get("application", []))
+    application_calls = index_application_presents(trace.get("application", []))
     native_counts = Counter((row["pid"], row["swapchain"], row["qpc"]) for row in trace["dxgi"]
                             if row["id"] in DXGI_START)
     attempts = []
@@ -591,11 +597,13 @@ def reduce_vfg_timeline(trace, displays=None):
             continue
         if attempt["phase"] == 0:
             identity = attempt["pid"], attempt["tid"], attempt["source_epoch"], attempt["source_sequence"]
-            app = [candidate for candidate in application_calls.get(identity, ())
-                   if candidate["owner_enter_qpc"] <= attempt["present_begin_qpc"]
+            app = [(name, candidate) for name, physical, candidate in application_calls.get(identity, ())
+                   if (physical is None or physical == attempt["physical_swapchain"])
+                   and candidate["owner_enter_qpc"] <= attempt["present_begin_qpc"]
                    <= attempt["present_end_qpc"] <= candidate["owner_return_qpc"]]
             if len(app) == 1:
-                attempt["dx11_application_present"] = app[0]
+                name, candidate = app[0]
+                attempt[name] = candidate
         key = tuple(attempt[name] for name in ("pid", "physical_swapchain", "window_generation", "source_epoch",
                                               "source_sequence", "phase"))
         accepted_by_phase[key].append(attempt)

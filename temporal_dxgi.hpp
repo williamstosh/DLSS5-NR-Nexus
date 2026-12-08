@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "temporal_fg_api.hpp"
+#include "temporal/dev_xefg_stage_timing.hpp"
 #include "temporal/standalone_xefg_output_factory.hpp"
 
 #if defined(NR_NEXUS_TEMPORAL_DXGI_EXPORTS) || defined(NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT)
@@ -805,6 +806,10 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   }
 
   HRESULT PresentFrame(UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    namespace trace = backend::xefg_stage_timing;
+    const auto trace_entry = (nvidia_vfg_output && trace::Enabled() ? trace::Qpc() : 0);
+#endif
     std::unique_lock present_lock(present_mutex, std::defer_lock);
     if ((flags & DXGI_PRESENT_DO_NOT_WAIT) != 0) {
       if (!present_lock.try_lock()) return DXGI_ERROR_WAS_STILL_DRAWING;
@@ -1160,11 +1165,21 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     // the application's exact flags still reach its one presenting owner.
     const bool host_gui_failed = pending_receipt.result == backend::WindowResult::HOST_GUI_FAILED;
     HRESULT result = E_FAIL;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto trace_owner_enter = (trace_entry != 0 ? trace::Qpc() : 0);
+#endif
     if (functions.present != nullptr) {
       result = functions.present(window_owner, pending_sync, pending_flags, &pending_receipt);
     } else {
       result = swapchain->Present(pending_sync, pending_flags);
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto trace_owner_return = (trace_entry != 0 ? trace::Qpc() : 0);
+    const auto trace_source_epoch = pending_receipt.source_epoch;
+    const auto trace_source_sequence = pending_receipt.source_sequence;
+    const auto trace_generation = pending_source.buffer_generation;
+    const auto trace_attempt = pending_source.application_attempt;
+#endif
     if (pending_receipt.first_read_fence != nullptr && pending_receipt.first_read_value != 0) {
       auto& slot = slots[next_slot];
       slot.reader_fence = pending_receipt.first_read_fence;
@@ -1198,6 +1213,23 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     } else if (nvidia_vfg_output) {
       nvidia_vfg_retry.store(true, std::memory_order_release);
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (trace_entry != 0) {
+      TraceLoggingWrite(
+          trace::Provider(), "Dx12ApplicationPresent", TraceLoggingLevel(5),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(this), "Frontend"),
+          TraceLoggingUInt64(reinterpret_cast<uintptr_t>(swapchain.Get()), "PhysicalSwapChain"),
+          TraceLoggingUInt64(trace_generation, "Generation"),
+          TraceLoggingUInt64(trace_attempt, "Attempt"),
+          TraceLoggingUInt64(trace_source_epoch, "SourceEpoch"),
+          TraceLoggingUInt64(trace_source_sequence, "SourceSequence"),
+          TraceLoggingUInt64(trace_entry, "EntryQpc"),
+          TraceLoggingUInt64(trace_owner_enter, "OwnerEnterQpc"),
+          TraceLoggingUInt64(trace_owner_return, "OwnerReturnQpc"),
+          TraceLoggingUInt64(trace::Qpc(), "ReturnQpc"),
+          TraceLoggingInt32(result, "Result"));
+    }
+#endif
     return result;
   }
 

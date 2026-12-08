@@ -291,6 +291,21 @@ class VfgTimingTests(unittest.TestCase):
         trace["application"].append(event(Frontend=95))
         self.assertNotIn("dx11_application_present", timing.reduce_vfg_timeline(trace, display)["attempts"][-1])
 
+    def test_dx12_application_present_checks_physical_swapchain(self):
+        trace, display = self.fixture()
+        fields = dict(Frontend="94", Generation="2", Attempt="11", SourceEpoch="6", SourceSequence="2",
+                      EntryQpc="103", OwnerEnterQpc="108", OwnerReturnQpc="164", ReturnQpc="166", Result="0")
+        event = dict(pid=12, tid=34, qpc=167, task="Dx12ApplicationPresent")
+        trace["application"] = [dict(event, fields=dict(fields, PhysicalSwapChain="80")),
+                                dict(event, fields=dict(fields, PhysicalSwapChain="81")),
+                                dict(event, fields=fields)]
+        attempts = timing.reduce_vfg_timeline(trace, display)["attempts"]
+        self.assertNotIn("dx12_application_present", attempts[2])
+        self.assertNotIn("dx11_application_present", attempts[-1])
+        self.assertEqual(attempts[-1]["dx12_application_present"],
+                         dict(frontend=94, generation=2, attempt=11, entry_qpc=103, owner_enter_qpc=108,
+                              owner_return_qpc=164, return_qpc=166))
+
     def test_final_color_producer_sample_does_not_replace_the_private_input_fence(self):
         trace, display = self.fixture()
         trace["attempts"][-1]["fields"].update(FinalColorProducerFence="101", FinalColorProducerValue="16",
