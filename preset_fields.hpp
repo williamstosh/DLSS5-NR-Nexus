@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "adaptive_resolution.hpp"
+#include "shaders/foveated_nr_math.hlsli"
 #include "ui/independent_fg_panel.hpp"
 
 namespace renodx::addons::dlss5::presets {
@@ -35,6 +36,14 @@ struct FieldRule {
 // adapters documented in docs/PRESET_FORMAT.md. NaN bounds mean nonnumeric.
 inline const std::vector<FieldRule>& FieldRules() {
   constexpr double NONNUMERIC = std::numeric_limits<double>::quiet_NaN();
+  // The centered minimum-size layout gives each slider its widest global
+  // range. Apply validates the combined geometry before writing.
+  constexpr foveated_nr::LayoutSettings widest{
+      .center_x = 50u, .center_y = 50u, .center_size = foveated_nr::kMinCenterSizePercent, .transition = 0u};
+  constexpr auto center = foveated_nr::RangeFor(widest, &foveated_nr::LayoutSettings::center_x);
+  constexpr auto size = foveated_nr::RangeFor(widest, &foveated_nr::LayoutSettings::center_size);
+  constexpr auto transition = foveated_nr::RangeFor(widest, &foveated_nr::LayoutSettings::transition);
+  constexpr auto density = foveated_nr::RangeFor(widest, &foveated_nr::LayoutSettings::outer_density);
 
 // Literal expansion keeps keys stable for borrowed FindRule results and gives
 // every additional pass exactly the same field set without owning strings.
@@ -170,6 +179,12 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NRPresentSdrRestorePolicy", .label = "Present SDR restore", .group = "HDR", .minimum = 0, .maximum = 4, .category = FieldRule::COMPATIBILITY},
       {.key = "NRFollowInputRes", .label = "Follow input resolution", .group = "Resolution", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
       {.key = "NRResolutionScale", .label = "Resolution scale", .group = "Resolution", .minimum = 0.33f, .maximum = 1, .category = FieldRule::QUALITY},
+      {.key = "NRFoveatedEnabled", .label = "Foveated NR", .group = "Resolution", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
+      {.key = "NRFoveatedCenterX", .label = "Center position X", .group = "Resolution", .minimum = center.minimum, .maximum = center.maximum, .category = FieldRule::QUALITY},
+      {.key = "NRFoveatedCenterY", .label = "Center position Y", .group = "Resolution", .minimum = center.minimum, .maximum = center.maximum, .category = FieldRule::QUALITY},
+      {.key = "NRFoveatedTransitionWidth", .label = "Transition width", .group = "Resolution", .minimum = transition.minimum, .maximum = transition.maximum, .category = FieldRule::QUALITY},
+      {.key = "NRFoveatedCenterSize", .label = "Center area size", .group = "Resolution", .minimum = size.minimum, .maximum = size.maximum, .category = FieldRule::QUALITY},
+      {.key = "NRFoveatedOuterDensity", .label = "Peripheral sampling density", .group = "Resolution", .minimum = density.minimum, .maximum = density.maximum, .category = FieldRule::QUALITY},
       {.key = "NRAdaptiveEnabled", .label = "Adaptive resolution", .group = "Resolution", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
       {.key = "NRAdaptiveTargetFPS", .label = "Target output FPS", .group = "Resolution", .minimum = 30, .maximum = 360, .category = FieldRule::QUALITY},
       {.key = "NRAdaptiveMinScale", .label = "Minimum relative scale", .group = "Resolution", .minimum = 0.33f, .maximum = 1, .category = FieldRule::QUALITY},

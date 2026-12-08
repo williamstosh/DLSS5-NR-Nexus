@@ -940,7 +940,7 @@ int main(int argc, char** argv) {
           if (setting->b != nullptr) {
             fallback = setting->fallback != 0.f;
             type = "boolean";
-          } else if (setting->u != nullptr) {
+          } else if (setting->IsInteger()) {
             fallback = static_cast<uint32_t>(setting->fallback);
             type = "integer";
           } else {
@@ -1161,6 +1161,38 @@ int main(int argc, char** argv) {
         }), "Missing v1 fields and unchanged raw model requests are never rewritten.");
       }
       Check(apply(quality_original.settings), "Restore configuration after four-field Quality regression.");
+      {
+        const auto original = capture();
+        const Json narrow{{"NRFoveatedEnabled", true}, {"NRFoveatedCenterX", 90u}, {"NRFoveatedCenterY", 30u},
+                          {"NRFoveatedTransitionWidth", 2u}, {"NRFoveatedCenterSize", 40u},
+                          {"NRFoveatedOuterDensity", 70u}};
+        Check(apply(narrow, presets::Scope::QUALITY, false), "Apply a narrow foveated layout as one quality preset.");
+        const auto narrow_preset = adapter::Capture(presets::Scope::QUALITY, Json::object());
+        for (const auto& [key, value] : narrow.items()) {
+          Check(narrow_preset.settings.contains(key) && narrow_preset.settings[key] == value,
+                ("Capture the applied foveated field: " + key).c_str());
+        }
+        const auto narrow_bytes = Bytes();
+        const auto narrow_runtime = capture().settings;
+        std::string error;
+        Check(!adapter::Apply({.scope = presets::Scope::QUALITY, .settings = {{"NRFoveatedCenterSize", 200u}}},
+                              false, true, &error)
+                  && !error.empty() && Bytes() == narrow_bytes && capture().settings == narrow_runtime,
+              "Reject an impossible partial foveated import without changing runtime or disk.");
+        Check(apply({{"NRFoveatedCenterX", 50u}, {"NRFoveatedCenterSize", 200u}}, presets::Scope::QUALITY, false),
+              "Apply a valid foveated layout even when the new width does not fit the old center.");
+        Check(adapter::ReadSetting("NRFoveatedCenterSize") == 200u
+                  && adapter::ReadSetting("NRFoveatedCenterX") == 50u,
+              "Publish both foveated edits immediately.");
+        runtime::LoadConfiguration();
+        Check(adapter::ReadSetting("NRFoveatedCenterSize") == 200u
+                  && adapter::ReadSetting("NRFoveatedCenterX") == 50u,
+              "The same foveated geometry survives reload.");
+        Check(adapter::Undo(&error) && adapter::ReadSetting("NRFoveatedCenterSize") == 40u
+                  && adapter::ReadSetting("NRFoveatedCenterX") == 90u,
+              "Undo restores both narrow foveated edits.");
+        Check(apply(original.settings), "Restore the original foveated settings for other preset cases.");
+      }
       const auto saved_passes = runtime::stack_passes.load();
       Check(apply({{"NRPasses", 1u}}), "Prepare multipass expansion preview.");
       const auto floating_passes = adapter::Preview({.scope = presets::Scope::QUALITY_MULTIPASS,

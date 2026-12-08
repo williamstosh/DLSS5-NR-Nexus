@@ -479,6 +479,8 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
     *error = "Newer or invalid game configuration is read-only.";
     return false;
   }
+  const auto previous_layout = ReadFoveatedLayout();
+  auto requested_layout = previous_layout;
   Json writes = Json::object();
   SettingEffect effect = SettingEffect::kNone;
   bool restart = false;
@@ -488,6 +490,9 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
   for (auto& row : changes) {
     const auto* setting = FindSetting(row.key);
     writes[row.key] = row.after;
+    if (setting != nullptr && setting->spatial_field != nullptr) {
+      requested_layout.*setting->spatial_field = row.after.get<uint32_t>();
+    }
     if (setting == nullptr || (!setting->IsModelSelection() && !setting->IsModelSteering())) {
       restore_configuration_changed |= setting != &kSetEditReuse;
       if (setting != nullptr) effect = (std::max)(effect, setting->effect);
@@ -528,6 +533,19 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
       effect = (std::max)(effect, SettingEffect::kHostHistory);
     }
     restart |= row.key == "EnableHooks" || row.key == "DX11Source" || row.key == "ForeignNr";
+  }
+  const bool layout_changed = requested_layout != previous_layout;
+  if (layout_changed) {
+    // Check both centers first so the remaining space calculations are valid.
+    for (const auto* setting : kFoveatedLayoutSettings) {
+      const auto field = setting->spatial_field;
+      const auto range = foveated_nr::RangeFor(requested_layout, field);
+      const auto value = requested_layout.*field;
+      if (value < range.minimum || value > range.maximum) {
+        *error = "Invalid value";
+        return false;
+      }
+    }
   }
   std::map<std::string, std::optional<std::string>> backup;
   for (const auto& [key, value] : writes.items()) {
@@ -601,6 +619,11 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
                        : "Configuration write failed; runtime unchanged. Some saved values could not be restored.");
     return false;
   }
+  if (layout_changed) {
+    std::unique_lock lock(foveated_layout.mutex);
+    foveated_layout.value = requested_layout;
+    monitor_settings_epoch.fetch_add(1, std::memory_order_release);
+  }
   for (const auto& row : changes) {
     if (const auto index = IndependentFgConfigurationIndex(row.key)) {
       std::optional<uint32_t> value;
@@ -625,7 +648,9 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
       }
     }
     if (const auto* setting = FindSetting(row.key)) {
-      setting->StoreLocked(row.after.is_boolean() ? (row.after.get<bool>() ? 1.f : 0.f) : row.after.get<float>());
+      if (setting->spatial_field == nullptr) {
+        setting->StoreLocked(row.after.is_boolean() ? (row.after.get<bool>() ? 1.f : 0.f) : row.after.get<float>());
+      }
     } else if (row.key == "UiHudAnchor" || row.key == "UiHudOffsetX" || row.key == "UiHudOffsetY") {
       auto position = GetHudPosition();
       if (row.key == "UiHudAnchor") {
