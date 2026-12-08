@@ -301,6 +301,8 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
     params.Set(NVSDK_NGX_Parameter_OutWidth, first.out_width);
     params.Set(NVSDK_NGX_Parameter_OutHeight, first.out_height);
     const auto prepare = [&](const Frame& f) {
+      native::paper_white_scale = f.codec_divisor;
+      native::diffuse_white_nits = f.reference_white_nits;
       // Bound upload allocations to one source frame and keep them alive through
       // the independently completed upload. No raw copy/readback in GPU timing.
       std::array<std::vector<uint8_t>, 4> bytes;
@@ -341,7 +343,7 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
     };
 
     Json report{{"schema", "nr-nexus-look-chain-replay-result/1"},
-                {"scope", "frozen true Upscaled inputs; real Core Feature 18; host SR callback copies the captured native SR result"},
+                {"scope", "supplied Upscaled input bytes; real Core Feature 18; replay SR callback copies supplied S"},
                 {"timing", timing}, {"width", first.out_width}, {"height", first.out_height},
                 {"color_dxgi", static_cast<uint32_t>(first.planes[0].format)}, {"hdr_mode", first.encoding},
                 {"runtime_sha256", native::direct_runtime_sha256}, {"arms", Json::array()}};
@@ -395,8 +397,10 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
       // Each live slot is first created for the next recording. Both need a
       // successful warm Evaluate before the first common, resetting sample.
       bool ready = false;
+      uint32_t feature_warmup = 0;
       params.Set(NVSDK_NGX_Parameter_Reset, 1u);
       for (uint32_t warm = 0; warm < 8u && !ready; ++warm) {
+        ++feature_warmup;
         native::look_chain_test_clock_ns = std::max<int64_t>(1, first.source_ns - 8'000'000 + warm * 1'000'000);
         const auto before = native::stage_telemetry[stage_index].accepted;
         evaluate();
@@ -474,7 +478,7 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
       native::ForgetSourceHandleLocked(owner);
       native::DrainRetiredResources(true);
       report["arms"].push_back({{"name", arm.name}, {"mode", arm.mode}, {"chain_exit", arm.endpoint},
-                                {"frames", std::move(rows)}});
+                                {"feature_warmup", feature_warmup}, {"frames", std::move(rows)}});
     };
     if (!timing) run_arm({"spatial-off", 0, false}, 0);
     for (size_t i = 0; i != arm_count; ++i) run_arm(arms[i], i + 1);
