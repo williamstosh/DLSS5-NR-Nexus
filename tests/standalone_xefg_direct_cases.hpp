@@ -1,6 +1,7 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -228,6 +229,34 @@ void RunFirstPresentOwnership(const Check& check) {
 
 template <typename Check>
 void RunFirstGateFeedback(const Check& check) {
+  {
+    using direct::retrace::OutputRetraceObserver;
+    OutputRetraceObserver observer;
+    const auto exit_requested = std::make_shared<std::atomic<bool>>(false);
+    const auto wait_until = [](auto predicate) {
+      const auto deadline = GetTickCount64() + 1500;
+      while (!predicate() && GetTickCount64() < deadline) {
+        Sleep(1);
+      }
+      return predicate();
+    };
+    for (const auto failure : {DXGI_STATUS_OCCLUDED, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, E_FAIL}) {
+      exit_requested->store(false);
+      const bool started = observer.Start(1, [exit_requested, failure] {
+        Sleep(1);
+        return (exit_requested->load() ? failure : S_OK);
+      });
+      check(started && wait_until([&] { return observer.Read().has_value(); }),
+            "a retrace observer publishes fresh waits on the same binding");
+      check(!observer.CanStart() && !observer.Start(1, [] { return E_FAIL; }),
+            "a retrace wait already running cannot be replaced");
+      exit_requested->store(true);
+      const bool retired = wait_until([&] { return observer.CanStart(); });
+      check(retired && !observer.Running() && !observer.Read().has_value(),
+            "a failed retrace invalidates its samples and allows a same-binding restart once retired");
+    }
+  }
+
   constexpr int64_t MS = 1'000'000;
   using namespace direct::retrace;
   check(Eligible(true, 0, DXGI_PRESENT_ALLOW_TEARING)

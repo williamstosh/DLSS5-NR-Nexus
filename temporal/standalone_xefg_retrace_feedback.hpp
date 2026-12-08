@@ -146,7 +146,7 @@ class OutputRetraceObserver {
   ~OutputRetraceObserver() { Stop(); }
 
   bool Start(uint64_t binding, std::function<HRESULT()> wait_for_blank, std::function<void()> observe = {}) {
-    if (binding == 0 || !wait_for_blank || (task_ != nullptr && !task_->finished.load(std::memory_order_acquire))) return false;
+    if (binding == 0 || !wait_for_blank || !CanStart()) return false;
     auto task = std::make_shared<Task>(binding, std::move(wait_for_blank), std::move(observe));
     auto parameter = std::make_unique<std::shared_ptr<Task>>(task);
     HMODULE module = nullptr;
@@ -162,6 +162,10 @@ class OutputRetraceObserver {
     CloseHandle(thread);
     task_ = std::move(task);
     return true;
+  }
+
+  bool CanStart() const noexcept {
+    return task_ == nullptr || task_->finished.load(std::memory_order_acquire);
   }
 
   bool Running() const noexcept {
@@ -237,9 +241,10 @@ class GateFrameWitness {
   ~GateFrameWitness() { Stop(); }
 
   void Start(uint64_t binding, IDXGISwapChain4* chain, HWND window, HANDLE signal) {
-    if (state_ != nullptr || GetForegroundWindow() != window) return;
-    // A previous worker that is inside DXGI keeps its own references. It
-    // cannot wake any future generation or block the current writer.
+    if (GetForegroundWindow() != window || !observer_.CanStart()) return;
+    // A failed or interrupted wait can finish without a writer transition.
+    // Rebind with fresh display and frame evidence after that worker exits.
+    state_.reset();
     HANDLE duplicate = nullptr;
     if (signal == nullptr || !DuplicateHandle(GetCurrentProcess(), signal, GetCurrentProcess(),
           &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) return;
