@@ -372,10 +372,12 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
     const auto submit = [](Gpu& gpu) {
       gpu.Submit(Gpu::SubmissionOwner::NATIVE_HOOK, +[] {
         native::PollBorrowedLookDeliveries();
-        addon::gpu_timers::Poll(true, false);
         for (auto& [_, owner] : native::features) {
           for (auto& slot : owner.slots) slot.look_history.state.Poll();
         }
+      }, +[] {
+        native::PruneCompletedSubmissionUses();
+        addon::gpu_timers::Poll(true, false);
       });
     };
     const auto run_arm = [&](const Arm& arm, uintptr_t index) {
@@ -390,12 +392,18 @@ int Run(const char* project_id_path, const char* manifest_path, const char* outp
         Check(NVSDK_NGX_SUCCEED(native::HookedEvaluateFeatureSlot<0>(gpu.list.Get(), owner, &params, nullptr)),
               "original captured SR color callback succeeded");
       };
-      // Create the two real features before the first frozen observation.
-      // The first real frozen frame sends Reset regardless of the captured cut state.
-      native::look_chain_test_clock_ns = std::max<int64_t>(1, first.source_ns - 1);
+      // Each live slot is first created for the next recording. Both need a
+      // successful warm Evaluate before the first common, resetting sample.
+      bool ready = false;
       params.Set(NVSDK_NGX_Parameter_Reset, 1u);
-      evaluate();
-      submit(gpu);
+      for (uint32_t warm = 0; warm < 8u && !ready; ++warm) {
+        native::look_chain_test_clock_ns = std::max<int64_t>(1, first.source_ns - 8'000'000 + warm * 1'000'000);
+        const auto before = native::stage_telemetry[stage_index].accepted;
+        evaluate();
+        submit(gpu);
+        ready = (native::stage_telemetry[stage_index].accepted - before == 2);
+      }
+      Check(ready, "both real Feature 18 models completed the common warmup");
       Json rows = Json::array();
       for (size_t i = 0; i != frames.size(); ++i) {
         const auto& f = frames[i];
